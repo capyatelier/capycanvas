@@ -86,6 +86,7 @@ pub enum AppInput {
         viewport: [f32; 2],
         modifiers: KeyModifiers,
         press_grant: Option<PressGrant>,
+        scene_seq: u64,
         input_ns: u64,
         now_ns: u64,
     },
@@ -93,6 +94,7 @@ pub enum AppInput {
         source: PointerSource,
         pos: [f32; 2],
         modifiers: KeyModifiers,
+        scene_seq: u64,
         input_ns: u64,
         now_ns: u64,
     },
@@ -109,6 +111,7 @@ pub enum AppInput {
         pos: [f32; 2],
         viewport: [f32; 2],
         press_grant: Option<PressGrant>,
+        scene_seq: u64,
         input_ns: u64,
         now_ns: u64,
     },
@@ -215,6 +218,9 @@ pub enum AppEvent<S = (), Q = ()> {
         key: ScrollAreaKey,
         offset_y: f32,
     },
+    ScenePresented {
+        scene_seq: u64,
+    },
     CompositorSettled {
         now_ns: u64,
     },
@@ -278,6 +284,7 @@ pub trait CtkApp: Send + 'static {
     fn handle_input(&mut self, input: AppInput) -> InputOutcome<Self::Action>;
     fn notify(&mut self, event: AppEvent<Self::Snapshot, Self::Query>) -> NotifyOutcome;
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<Self::Action>;
+    fn on_scene_submitted(&mut self, _scene_seq: u64) {}
     fn build_a11y_tree(&mut self) -> accesskit::TreeUpdate;
 
     fn set_accessibility_active(&mut self, _active: bool) -> bool {
@@ -647,6 +654,9 @@ impl<App: CtkApp> UiLoop<App> {
             UiMsg::ScrollSync { key, offset_y } => {
                 DispatchedMsg::event(AppEvent::ScrollOffsetSync { key, offset_y })
             }
+            UiMsg::ScenePresented { scene_seq } => {
+                DispatchedMsg::event(AppEvent::ScenePresented { scene_seq })
+            }
             UiMsg::CompositorSettled { scene_seq } => {
                 if scene_seq != 0 && (scene_seq != self.scene_seq || self.dirty.rebuild) {
                     return;
@@ -663,6 +673,7 @@ impl<App: CtkApp> UiLoop<App> {
                 position_logical: pos,
                 modifiers,
                 press_grant,
+                scene_seq,
                 input_ns,
                 input_seq,
             } => {
@@ -680,6 +691,7 @@ impl<App: CtkApp> UiLoop<App> {
                         viewport: vp,
                         modifiers,
                         press_grant,
+                        scene_seq,
                         input_ns,
                         now_ns: now,
                     },
@@ -688,10 +700,23 @@ impl<App: CtkApp> UiLoop<App> {
                     contact: Some((contact, phase)),
                 }
             }
-            UiMsg::PointerSecondary { source, position_logical: pos, modifiers, input_ns } => {
+            UiMsg::PointerSecondary {
+                source,
+                position_logical: pos,
+                modifiers,
+                scene_seq,
+                input_ns,
+            } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::input(
-                    AppInput::PointerSecondary { source, pos, modifiers, input_ns, now_ns: now },
+                    AppInput::PointerSecondary {
+                        source,
+                        pos,
+                        modifiers,
+                        scene_seq,
+                        input_ns,
+                        now_ns: now,
+                    },
                     input_ns,
                 )
             }
@@ -744,7 +769,15 @@ impl<App: CtkApp> UiLoop<App> {
             UiMsg::AccessibilityAction(request) => {
                 DispatchedMsg::input(AppInput::AccessibilityAction { request, now_ns: now }, now)
             }
-            UiMsg::Touch { id, phase, position_logical: pos, press_grant, input_ns, input_seq } => {
+            UiMsg::Touch {
+                id,
+                phase,
+                position_logical: pos,
+                press_grant,
+                scene_seq,
+                input_ns,
+                input_seq,
+            } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::Input {
                     input: AppInput::Touch {
@@ -753,6 +786,7 @@ impl<App: CtkApp> UiLoop<App> {
                         pos,
                         viewport: vp,
                         press_grant,
+                        scene_seq,
                         input_ns,
                         now_ns: now,
                     },
@@ -939,15 +973,12 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             let build_start = std::time::Instant::now();
             let built = self.app.build_scene(vp, sc, now_ns);
             let ui_build_ns = build_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            self.shared
-                .ui
-                .hit_regions
-                .store(Arc::new(built.scene.hit_regions.clone()));
             for action in built.actions {
                 self.action_sink.send_action(action);
             }
             self.send_effects(built.effects, latest_input_ns, 0);
             self.scene_seq = self.scene_seq.wrapping_add(1).max(1);
+            self.app.on_scene_submitted(self.scene_seq);
             let _ = self.comp_tx.send(CompMsg::Scene {
                 scene_seq: self.scene_seq,
                 scene: Arc::new(built.scene),
@@ -1156,6 +1187,7 @@ mod tests {
             position_logical: [x, 0.0],
             modifiers: KeyModifiers::default(),
             press_grant: None,
+            scene_seq: 0,
             input_ns: ns,
             input_seq: ns,
         };
@@ -1164,6 +1196,7 @@ mod tests {
             phase: PointerPhase::Move,
             position_logical: [x, 0.0],
             press_grant: None,
+            scene_seq: 0,
             input_ns: ns,
             input_seq: ns,
         };
@@ -1602,6 +1635,9 @@ mod tests {
                         },
                     )
                 }
+                AppEvent::ScenePresented { .. } => {
+                    ("scene_presented", NotifyOutcome::default())
+                }
                 AppEvent::CompositorSettled { .. } => {
                     ("compositor_settled", NotifyOutcome::rebuild(true))
                 }
@@ -1738,6 +1774,7 @@ mod tests {
             position_logical: [10.0, 20.0],
             modifiers: KeyModifiers::default(),
             press_grant: None,
+            scene_seq: 0,
             input_ns: 100,
             input_seq: 1,
         }).unwrap();
@@ -1750,6 +1787,7 @@ mod tests {
             position_logical: [10.0, 20.0],
             modifiers: KeyModifiers::default(),
             press_grant: None,
+            scene_seq: 0,
             input_ns: 110,
             input_seq: 2,
         }).unwrap();
@@ -1761,6 +1799,7 @@ mod tests {
                 source: PointerSource::Mouse { button: MouseButton::Secondary },
                 position_logical: [12.0, 14.0],
                 modifiers: KeyModifiers::default(),
+                scene_seq: 0,
                 input_ns: 120,
             },
             UiMsg::PopupPointerMotion {
@@ -1792,6 +1831,7 @@ mod tests {
                 phase: PointerPhase::Down,
                 position_logical: [15.0, 25.0],
                 press_grant: None,
+                scene_seq: 0,
                 input_ns: 150,
                 input_seq: 3,
             },
@@ -2196,6 +2236,7 @@ mod tests {
                 position_logical: [10.0, 10.0],
                 modifiers: KeyModifiers::default(),
                 press_grant: None,
+                scene_seq: 0,
                 input_ns: 100,
                 input_seq: 1,
             })

@@ -831,6 +831,7 @@ impl CtkApp for CapyCtkApp {
                 viewport,
                 modifiers,
                 press_grant,
+                scene_seq,
                 input_ns,
                 now_ns,
             } => {
@@ -847,26 +848,45 @@ impl CtkApp for CapyCtkApp {
                 }
                 .with_modifiers(modifiers)
                 .with_press_grant(press_grant);
-                let out = self.host.dispatch_pointer(ev);
+                let out = self.host.dispatch_pointer_for_scene(ev, scene_seq);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::PointerSecondary { source, pos, modifiers, input_ns, now_ns } => {
-                let out = self.host.secondary_click_with(ctk::SecondaryClickEvent {
-                    source,
-                    pos,
-                    modifiers,
-                    now_ns: input_ns,
-                });
+            AppInput::PointerSecondary {
+                source,
+                pos,
+                modifiers,
+                scene_seq,
+                input_ns,
+                now_ns,
+            } => {
+                let out = self.host.secondary_click_for_scene(
+                    ctk::SecondaryClickEvent {
+                        source,
+                        pos,
+                        modifiers,
+                        now_ns: input_ns,
+                    },
+                    scene_seq,
+                );
                 self.convert_outcome(out, now_ns)
             }
             AppInput::PointerHover { pos, source, modifiers, input_ns: _, now_ns } => {
                 let out = self.host.pointer_hover_with(pos, source, modifiers, now_ns);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::Touch { id, phase, pos, viewport, press_grant, input_ns, now_ns } => {
+            AppInput::Touch {
+                id,
+                phase,
+                pos,
+                viewport,
+                press_grant,
+                scene_seq,
+                input_ns,
+                now_ns,
+            } => {
                 let ev = PointerEvent::touch(id, phase, pos, viewport, input_ns)
                     .with_press_grant(press_grant);
-                let out = self.host.dispatch_pointer(ev);
+                let out = self.host.dispatch_pointer_for_scene(ev, scene_seq);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::Scroll { pos, delta, modifiers: _, input_ns, now_ns } => {
@@ -957,6 +977,10 @@ impl CtkApp for CapyCtkApp {
                     dirty: AppDirty { rebuild: changed, ..Default::default() },
                     scroll_sync: Some((key, self.host.scroll_offset(key))),
                 }
+            }
+            AppEvent::ScenePresented { scene_seq } => {
+                self.host.ack_scene_presented(scene_seq);
+                AppDirty::default().into()
             }
             AppEvent::CompositorSettled { now_ns } => {
                 let changed = self.host.on_compositor_settled(now_ns);
@@ -1069,6 +1093,10 @@ impl CtkApp for CapyCtkApp {
             ime_active: self.host.is_renaming_layer(),
             a11y_changed: built.a11y_changed,
         }
+    }
+
+    fn on_scene_submitted(&mut self, scene_seq: u64) {
+        self.host.record_submitted_scene(scene_seq);
     }
 
     fn active_popup(&self, slot: PopupSlot) -> Option<AppPopupDescriptor> {
@@ -1368,7 +1396,7 @@ mod tests {
             ..ctk_runtime::state::ShellLayout::default()
         }));
         let (ui_tx, ui_rx) = mpsc::channel();
-        let (raw_comp_tx, _comp_rx) = mpsc::channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
         let (action_tx, action_rx) = mpsc::channel();
         let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
         let shell = Arc::new(TestShell::default());
@@ -1395,6 +1423,15 @@ mod tests {
             let (reply_tx, reply_rx) = mpsc::channel();
             tx.send(UiMsg::App(CapyUiEvent::Sync(reply_tx), Delivery::AfterRender)).unwrap();
             reply_rx.recv_timeout(Duration::from_secs(2)).expect("ui sync");
+            for msg in comp_rx.try_iter() {
+                if let ctk_runtime::state::CompMsg::Scene { scene_seq, scene, .. } = msg {
+                    shared.ui.publish_presented_hits(scene_seq, scene.hit_regions.clone());
+                    let _ = tx.send(UiMsg::ScenePresented { scene_seq });
+                }
+            }
+            let (r2_tx, r2_rx) = mpsc::channel();
+            tx.send(UiMsg::App(CapyUiEvent::Sync(r2_tx), Delivery::AfterRender)).unwrap();
+            r2_rx.recv_timeout(Duration::from_secs(2)).expect("ui present ack sync");
         };
         let query_blend_rect = |tx: &mpsc::Sender<CapyUiMsg>| {
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -1618,6 +1655,256 @@ mod tests {
         assert!(
             !action_rx.try_iter().any(|a| matches!(a, CapyAction::Ui { .. } | CapyAction::Proof { .. })),
             "outside press must emit zero UI or paint actions"
+        );
+
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        ui_handle.join().unwrap();
+    }
+
+    #[test]
+    fn delayed_scene_presentation_routes_down_to_visible_owner_and_part() {
+        use ctk::{KeyModifiers, MouseButton};
+        use ctk_runtime::platform::{AccessibilityPlatform, LoopWaker, ShellHandle};
+        use ctk_runtime::router::{InputRouter, InputTimestamp, RouterAction, RouterInput};
+        use ctk_runtime::state::{
+            CompMsg, CompSender, Delivery, SharedState, ShellCmd, ShellUiSender, UiMsg,
+        };
+        use ctk_runtime::ui::spawn_ui_thread;
+        use layer_ui::{
+            CommandId, LayerAction, Platform, PreparedWorkspace, UiAction, UiChange, UiSession,
+            UiSnapshot, WorkspaceCapture, WorkspacePreset, regions,
+        };
+        use layer_ui_app::{
+            TargetQuery, measure_column_drawers_action, measure_header_action,
+            measure_panel_batch,
+        };
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct DummyRenderer;
+        impl layer_render::CanvasRenderer for DummyRenderer {
+            type Error = std::io::Error;
+            fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+            fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+            fn set_display_rate(&mut self, _: u32) {}
+            fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+            fn prepare_asset(
+                &mut self,
+                _: &layer_core::AssetId,
+                _: layer_render::HostImage<'_>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn release_asset(&mut self, _: &layer_core::AssetId) {}
+            fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
+        }
+
+        #[derive(Default)]
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+
+        struct NoopA11y;
+        impl AccessibilityPlatform for NoopA11y {
+            fn is_active(&self) -> bool { false }
+            fn set_focused(&mut self, _: bool) {}
+            fn set_root_bounds(&mut self, _: f64, _: f64) {}
+            fn update_tree(&mut self, _: accesskit::TreeUpdate) {}
+        }
+
+        #[derive(Default)]
+        struct NoopShell;
+        impl ShellHandle for NoopShell {
+            fn send(&self, _: ShellCmd) {}
+            fn stop(&self) {}
+        }
+
+        struct TestSink(mpsc::Sender<CapyAction>);
+        impl ctk_runtime::state::ActionSink<CapyAction> for TestSink {
+            fn send_action(&self, action: CapyAction) { let _ = self.0.send(action); }
+            fn on_request_close(&self) {}
+        }
+
+        let viewport = [1600.0_f32, 1000.0_f32];
+        let mut session = UiSession::blank_localized(
+            DummyRenderer,
+            [1600, 1000],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let layout = WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
+        let prepared = PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap();
+        let _ = session.adopt_workspace(prepared).unwrap();
+        let _ = session.finish_workspace_startup();
+        let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        let mut seq = 1u64;
+        let all_change = UiChange {
+            revision: session.state().revision,
+            regions: regions::ALL,
+            ..Default::default()
+        };
+        let mut snap = UiSnapshot::from_state(session.state(), all_change.clone(), 0)
+            .publish_session(&mut session, all_change, seq);
+        if let Ok(c) = session.dispatch(measure_header_action(&snap, 1.0)) {
+            seq += 1;
+            snap = snap.publish_session(&mut session, c, seq);
+        }
+        if let Ok(c) = session.dispatch(UiAction::MeasurePanels {
+            measurements: measure_panel_batch(&snap, viewport, 1.0, true, 1),
+        }) {
+            seq += 1;
+            snap = snap.publish_session(&mut session, c, seq);
+        }
+        if let Ok(c) = session.dispatch(measure_column_drawers_action(&snap, viewport)) {
+            seq += 1;
+            snap = snap.publish_session(&mut session, c, seq);
+        }
+        let layer_a = snap.document.layers[0].id;
+
+        let shared = Arc::new(SharedState::<UiSnapshot>::default());
+        shared.shell.layout.store(Arc::new(ctk_runtime::state::ShellLayout {
+            logical_size: [viewport[0] as u32, viewport[1] as u32],
+            configured: true,
+            ..ctk_runtime::state::ShellLayout::default()
+        }));
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let (action_tx, action_rx) = mpsc::channel();
+        let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
+        let ui_handle = spawn_ui_thread(
+            CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default())),
+            Arc::clone(&shared),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(NoopA11y)),
+            Arc::new(TestSink(action_tx)),
+            Arc::new(NoopShell),
+        );
+        let mut router = InputRouter::new(
+            shared.runtime_core(),
+            CompSender::new(mpsc::channel().0, Arc::new(NoopWaker)),
+            ShellUiSender::from_ui_tx(ui_tx.clone()),
+        );
+        let sync_only = || {
+            let (tx, rx) = mpsc::channel();
+            ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+            rx.recv_timeout(Duration::from_secs(2)).expect("ui sync");
+        };
+        let query_target = |q: TargetQuery| {
+            let (tx, rx) = mpsc::channel();
+            ui_tx.send(UiMsg::App(CapyUiEvent::QueryTarget(q, tx), Delivery::Inline)).unwrap();
+            rx.recv_timeout(Duration::from_secs(2)).expect("query").expect("rect")
+        };
+        let take_latest_scene = || {
+            let mut latest = None;
+            for msg in comp_rx.try_iter() {
+                if let CompMsg::Scene { scene_seq, scene, .. } = msg {
+                    latest = Some((scene_seq, scene));
+                }
+            }
+            latest.expect("submitted scene")
+        };
+
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        sync_only();
+        assert_eq!(shared.ui.presented_scene_seq(), 0, "unpresented scene must not publish hits");
+        let (seq_a, scene_a) = take_latest_scene();
+        shared.ui.publish_presented_hits(seq_a, scene_a.hit_regions.clone());
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: seq_a }).unwrap();
+        sync_only();
+        let row_a_rect = query_target(TargetQuery::LayerRow(layer_a));
+        let row_pixel = [row_a_rect.x + row_a_rect.width * 0.5, row_a_rect.y + row_a_rect.height * 0.5];
+        let blend_rect = query_target(TargetQuery::LayerBlend);
+        let blend_pixel = [blend_rect.x + blend_rect.width * 0.5, blend_rect.y + blend_rect.height * 0.5];
+
+        let c_add = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c_add, seq);
+        let layer_b = snap.document.layers[0].id;
+        assert_ne!(layer_a, layer_b);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        sync_only();
+        let (seq_b, scene_b) = take_latest_scene();
+        assert!(seq_b > seq_a);
+        assert_eq!(shared.ui.presented_scene_seq(), seq_a, "delayed B must keep A presented");
+
+        let _ = action_rx.try_iter().count();
+        let mods = KeyModifiers::default();
+        let mut click = |pt: [f32; 2], t: u64| -> Vec<RouterAction> {
+            let mut out = Vec::new();
+            router.handle(
+                RouterInput::PointerMove { position_logical: pt, scale: 1.0, modifiers: mods, time: InputTimestamp::same(t) },
+                |a| out.push(a),
+            );
+            router.handle(
+                RouterInput::PointerButton {
+                    button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods,
+                    press_grant: None, time: InputTimestamp::same(t + 5),
+                },
+                |a| out.push(a),
+            );
+            router.handle(
+                RouterInput::PointerButton {
+                    button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods,
+                    press_grant: None, time: InputTimestamp::same(t + 10),
+                },
+                |a| out.push(a),
+            );
+            out
+        };
+
+        let _ = click(row_pixel, 100);
+        sync_only();
+        let before_ack: Vec<UiAction> = action_rx
+            .try_iter()
+            .filter_map(|a| match a { CapyAction::Ui { action, .. } => Some(action), _ => None })
+            .collect();
+        assert!(
+            before_ack.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Select { id, .. } } if *id == layer_a)),
+            "click before B presentation must select visible layer A ({layer_a}), got {before_ack:?}"
+        );
+
+        shared.ui.publish_presented_hits(seq_b, scene_b.hit_regions.clone());
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: seq_b }).unwrap();
+        sync_only();
+        let _ = action_rx.try_iter().count();
+        let _ = click(row_pixel, 200);
+        sync_only();
+        let after_ack: Vec<UiAction> = action_rx
+            .try_iter()
+            .filter_map(|a| match a { CapyAction::Ui { action, .. } => Some(action), _ => None })
+            .collect();
+        assert!(
+            after_ack.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Select { id, .. } } if *id == layer_b)),
+            "click after B presentation must select layer B ({layer_b}), got {after_ack:?}"
+        );
+
+        let c_zen = session
+            .dispatch(UiAction::Invoke { command: CommandId::ZenMode })
+            .unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c_zen, seq);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        sync_only();
+        let (seq_c, scene_c) = take_latest_scene();
+        assert!(seq_c > seq_b);
+
+        let pre_zen = click(blend_pixel, 300);
+        assert!(
+            !pre_zen.iter().any(|a| matches!(a, RouterAction::ContentPointer { .. })),
+            "before Zen scene C is presented, blend pixel must still hit UI chrome"
+        );
+        shared.ui.publish_presented_hits(seq_c, scene_c.hit_regions.clone());
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: seq_c }).unwrap();
+        sync_only();
+        let post_zen = click(blend_pixel, 400);
+        assert!(
+            post_zen.iter().any(|a| matches!(a, RouterAction::ContentPointer { phase: PointerPhase::Down, .. })),
+            "after Zen scene C is presented, blend pixel must route to canvas content"
         );
 
         ui_tx.send(UiMsg::Shutdown).unwrap();

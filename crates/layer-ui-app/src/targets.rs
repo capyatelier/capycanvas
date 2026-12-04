@@ -22,7 +22,7 @@ use crate::panels::toolbar::toolbar_tile_tooltip;
 use crate::property_nodes::{PropertyTarget, ScenePropertyNodes, SliderTransformBinding};
 use crate::workspace::WorkspacePart;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ScenePartTables {
     pub(crate) header: RefCell<PartTable<HeaderPart>>,
     pub(crate) workspace: RefCell<PartTable<WorkspacePart>>,

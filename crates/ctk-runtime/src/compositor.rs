@@ -704,6 +704,7 @@ fn run_compositor<App: CtkApp>(
     let mut latest_scene: Option<Arc<SceneTransaction>> = None;
     let mut frame_scene: Option<SceneTransaction> = None;
     let mut current_scene_seq = 0u64;
+    let mut last_presented_scene_seq = 0u64;
     let mut fallback_scene_active = false;
     let mut motion = CompositorMotionState::new();
     let mut transform_order = LocalTransformOrder::default();
@@ -1043,7 +1044,6 @@ fn run_compositor<App: CtkApp>(
             );
             scene.full_redraw = true;
             pending_damage.mark_full();
-            shared.ui.hit_regions.store(Arc::new(scene.hit_regions.clone()));
             latest_scene = Some(Arc::new(scene));
             latest_scene_presented = false;
             fallback_scene_active = true;
@@ -1118,6 +1118,16 @@ fn run_compositor<App: CtkApp>(
             dirty = false;
             scene_replaced = false;
             latest_scene_presented = true;
+            let presented_seq = if fallback_scene_active { 0 } else { current_scene_seq };
+            if fallback_scene_active || presented_seq != last_presented_scene_seq {
+                shared
+                    .ui
+                    .publish_presented_hits(presented_seq, active_scene.hit_regions.clone());
+                last_presented_scene_seq = presented_seq;
+                if presented_seq != 0 {
+                    let _ = ui_tx.send(UiMsg::ScenePresented { scene_seq: presented_seq });
+                }
+            }
             pending_damage.clear();
             dirty_input_ns = 0;
             latest_ui_build_ns = 0;
@@ -1255,6 +1265,16 @@ fn run_compositor<App: CtkApp>(
         dirty = false;
         scene_replaced = false;
         latest_scene_presented = true;
+        let presented_seq = if fallback_scene_active { 0 } else { current_scene_seq };
+        if fallback_scene_active || presented_seq != last_presented_scene_seq {
+            shared
+                .ui
+                .publish_presented_hits(presented_seq, active_scene.hit_regions.clone());
+            last_presented_scene_seq = presented_seq;
+            if presented_seq != 0 {
+                let _ = ui_tx.send(UiMsg::ScenePresented { scene_seq: presented_seq });
+            }
+        }
         pending_damage.clear();
         dirty_input_ns = 0;
         latest_ui_build_ns = 0;

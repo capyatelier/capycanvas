@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
@@ -324,10 +325,20 @@ pub(crate) fn empty_event_ctx(state: &mut HostState) -> CapyEventCtx<'_> {
     CapyEventCtx::new(state, &[], None, 0)
 }
 
+struct SubmittedInputSnapshot {
+    scene_seq: u64,
+    hits: SceneHits,
+    parts: ScenePartTables,
+}
+
 pub struct WorkspaceHost {
     state: HostState,
     components: Components<CapyComponent>,
     damage: PodDamageTracker,
+    submitted_inputs: VecDeque<SubmittedInputSnapshot>,
+    latest_submitted_seq: u64,
+    presented_scene_seq: u64,
+    captured_input_seq: Option<u64>,
 }
 
 impl Default for WorkspaceHost {
@@ -343,7 +354,57 @@ impl WorkspaceHost {
         let keys = scene::static_component_keys(&state.panels);
         components.sync_order(&keys, CapyComponent::from_key);
         state.parts.sync_mounts(components.mounts(), &keys);
-        Self { state, components, damage: PodDamageTracker::new() }
+        Self {
+            state, components, damage: PodDamageTracker::new(),
+            submitted_inputs: VecDeque::new(), latest_submitted_seq: 0,
+            presented_scene_seq: 0, captured_input_seq: None,
+        }
+    }
+
+    pub fn record_submitted_scene(&mut self, scene_seq: u64) {
+        self.latest_submitted_seq = scene_seq;
+        self.submitted_inputs.push_back(SubmittedInputSnapshot {
+            scene_seq, hits: self.state.hits.clone(), parts: self.state.parts.clone(),
+        });
+        while self.submitted_inputs.len() > 8 {
+            if let Some(pos) = self.submitted_inputs.iter().position(|s| {
+                s.scene_seq != self.presented_scene_seq
+                    && Some(s.scene_seq) != self.captured_input_seq
+                    && s.scene_seq != self.latest_submitted_seq
+            }) {
+                self.submitted_inputs.remove(pos);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn ack_scene_presented(&mut self, scene_seq: u64) {
+        if scene_seq > self.presented_scene_seq {
+            self.presented_scene_seq = scene_seq;
+        }
+        self.prune_submitted_inputs();
+    }
+
+    fn prune_submitted_inputs(&mut self) {
+        let presented = self.presented_scene_seq;
+        let captured = self.captured_input_seq;
+        self.submitted_inputs.retain(|s| s.scene_seq >= presented || Some(s.scene_seq) == captured);
+    }
+
+    fn with_input_snapshot<R>(&mut self, seq: Option<u64>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let idx = seq
+            .filter(|&s| s != 0 && s != self.latest_submitted_seq)
+            .and_then(|s| self.submitted_inputs.iter().position(|entry| entry.scene_seq == s));
+        let Some(pos) = idx else { return f(self) };
+        let mut snap = self.submitted_inputs.remove(pos).expect("snapshot index");
+        std::mem::swap(&mut self.state.shell.hits, &mut snap.hits);
+        std::mem::swap(&mut self.state.parts, &mut snap.parts);
+        let result = f(self);
+        std::mem::swap(&mut self.state.shell.hits, &mut snap.hits);
+        std::mem::swap(&mut self.state.parts, &mut snap.parts);
+        self.submitted_inputs.insert(pos, snap);
+        result
     }
 
     pub fn set_accessibility_active(&mut self, active: bool) -> bool {
@@ -799,6 +860,31 @@ impl WorkspaceHost {
         &mut self, tool_id: u64, phase: ContactPhase, pos: [f32; 2], vp: [f32; 2], now_ns: u64,
     ) -> UiEventOutcome {
         self.dispatch_pointer(PointerEvent::pen(tool_id, map_phase(phase), pos, vp, now_ns))
+    }
+
+    pub fn secondary_click_for_scene(
+        &mut self, event: SecondaryClickEvent, scene_seq: u64,
+    ) -> UiEventOutcome {
+        let seq = (scene_seq != 0).then_some(scene_seq);
+        self.with_input_snapshot(seq, |host| host.secondary_click_with(event))
+    }
+    pub fn dispatch_pointer_for_scene(
+        &mut self, event: PointerEvent, scene_seq: u64,
+    ) -> UiEventOutcome {
+        let is_down = event.phase == PointerPhase::Down;
+        let target_seq = if is_down {
+            (scene_seq != 0).then_some(scene_seq)
+        } else {
+            self.captured_input_seq
+        };
+        let out = self.with_input_snapshot(target_seq, |host| host.dispatch_pointer(event));
+        if is_down && self.components.has_capture() {
+            self.captured_input_seq = target_seq;
+        } else if !self.components.has_capture() {
+            self.captured_input_seq = None;
+            self.prune_submitted_inputs();
+        }
+        out
     }
 
     pub fn dispatch_pointer(&mut self, event: PointerEvent) -> UiEventOutcome {

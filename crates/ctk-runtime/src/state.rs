@@ -301,15 +301,34 @@ impl ShellOwned {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct PresentedHitSnapshot {
+    pub scene_seq: u64,
+    pub regions: HitTestRegions,
+}
+
 pub struct UiOwned {
-    pub(crate) hit_regions: ArcSwap<HitTestRegions>,
+    pub(crate) presented_hits: ArcSwap<PresentedHitSnapshot>,
     pub(crate) direct_gesture: ArcSwap<Option<DirectGestureState>>,
     pub(crate) direct_scrolls: Mutex<DirectScrollState>,
 }
 
 impl UiOwned {
     pub fn set_hit_regions(&self, regions: HitTestRegions) {
-        self.hit_regions.store(Arc::new(regions));
+        self.publish_presented_hits(0, regions);
+    }
+
+    pub fn publish_presented_hits(&self, scene_seq: u64, regions: HitTestRegions) {
+        self.presented_hits
+            .store(Arc::new(PresentedHitSnapshot { scene_seq, regions }));
+    }
+
+    pub fn presented_hits(&self) -> arc_swap::Guard<Arc<PresentedHitSnapshot>> {
+        self.presented_hits.load()
+    }
+
+    pub fn presented_scene_seq(&self) -> u64 {
+        self.presented_hits.load().scene_seq
     }
 }
 
@@ -360,7 +379,7 @@ impl RuntimeCore {
                 layout: ArcSwap::from_pointee(ShellLayout::default()),
             },
             ui: UiOwned {
-                hit_regions: ArcSwap::from_pointee(HitTestRegions::default()),
+                presented_hits: ArcSwap::from_pointee(PresentedHitSnapshot::default()),
                 direct_gesture: ArcSwap::from_pointee(None),
                 direct_scrolls: Mutex::new(DirectScrollState::default()),
             },
@@ -556,6 +575,7 @@ pub enum ShellUiMsg {
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
         press_grant: Option<PressGrant>,
+        scene_seq: u64,
         input_ns: u64,
         input_seq: u64,
     },
@@ -563,6 +583,7 @@ pub enum ShellUiMsg {
         source: PointerSource,
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
+        scene_seq: u64,
         input_ns: u64,
     },
     PointerHover {
@@ -601,6 +622,7 @@ pub enum ShellUiMsg {
         phase: PointerPhase,
         position_logical: [f32; 2],
         press_grant: Option<PressGrant>,
+        scene_seq: u64,
         input_ns: u64,
         input_seq: u64,
     },
@@ -656,6 +678,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 position_logical,
                 modifiers,
                 press_grant,
+                scene_seq,
                 input_ns,
                 input_seq,
             } => UiMsg::Pointer {
@@ -664,6 +687,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 position_logical,
                 modifiers,
                 press_grant,
+                scene_seq,
                 input_ns,
                 input_seq,
             },
@@ -671,11 +695,13 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 source,
                 position_logical,
                 modifiers,
+                scene_seq,
                 input_ns,
             } => UiMsg::PointerSecondary {
                 source,
                 position_logical,
                 modifiers,
+                scene_seq,
                 input_ns,
             },
             ShellUiMsg::PointerHover {
@@ -722,6 +748,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 phase,
                 position_logical,
                 press_grant,
+                scene_seq,
                 input_ns,
                 input_seq,
             } => UiMsg::Touch {
@@ -729,6 +756,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 phase,
                 position_logical,
                 press_grant,
+                scene_seq,
                 input_ns,
                 input_seq,
             },
@@ -762,6 +790,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
         press_grant: Option<PressGrant>,
+        scene_seq: u64,
         input_ns: u64,
         input_seq: u64,
     },
@@ -769,6 +798,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         source: PointerSource,
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
+        scene_seq: u64,
         input_ns: u64,
     },
     PointerHover {
@@ -809,6 +839,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         phase: PointerPhase,
         position_logical: [f32; 2],
         press_grant: Option<PressGrant>,
+        scene_seq: u64,
         input_ns: u64,
         input_seq: u64,
     },
@@ -822,6 +853,9 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
     ScrollSync {
         key: ScrollAreaKey,
         offset_y: f32,
+    },
+    ScenePresented {
+        scene_seq: u64,
     },
     CompositorSettled {
         scene_seq: u64,
