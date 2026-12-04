@@ -1147,12 +1147,23 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
     pub fn paper_sources(&self) -> Vec<layer_core::Image> {self.engine.retained_images()}
-    fn cache_paper(&mut self, id: &str, source: layer_core::color::source::SourceImage) -> Option<layer_core::Image> {
+    fn cache_paper(
+        &mut self,
+        id: &str,
+        source: layer_core::color::source::SourceImage,
+        mask: Option<crate::paper_library::TextureMask>,
+    ) -> Option<layer_core::Image> {
         let parent=crate::paper_library::paper_image_id(id)?;
         if let Some(image)=self.engine.retained_images().into_iter().find(|image|image.id()==parent && image.storage().as_ref()==&source) {
             self.papers.retain_source(id,&image);
         }
-        self.papers.keep(id,source)
+        let image = self.papers.keep(id,source)?;
+        if let Some((width, height, pixels)) = mask
+            && let Some((width, height, shared)) = self.papers.keep_texture(id, width, height, pixels)
+        {
+            self.try_upload_texture_mask(id, width, height, &shared);
+        }
+        Some(image)
     }
     pub fn paper_image(&self, layer: u64) -> Option<Arc<layer_core::color::source::SourceImage>> {
         let (_, application) = self.paper_layer(layer).ok()?;
@@ -1171,30 +1182,81 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.request(HostRequestKind::Paper { request: PaperRequest::Load { id } })?;
         }
         self.refresh_document();
-        Ok(self.changed(regions::DOCUMENT | regions::HOST, false))
+        self.refresh_brush_settings();
+        Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::HOST, false))
     }
-    pub fn paper_loaded(&mut self, id: &str, image: layer_core::color::source::SourceImage) -> Result<UiChange, String> {
-        let image = self.cache_paper(id, image).ok_or("Invalid paper")?;
+    pub fn paper_loaded(
+        &mut self,
+        id: &str,
+        image: layer_core::color::source::SourceImage,
+        mask: Option<crate::paper_library::TextureMask>,
+    ) -> Result<UiChange, String> {
+        let image = self.cache_paper(id, image, mask).ok_or("Invalid paper")?;
+        self.papers.requested_textures.remove(id);
+        self.brush_stamps.invalidate();
+        let active_uses = self.layer_interaction.tool == LayerCanvasTool::Paint
+            && self
+                .tools
+                .brush(self.state.brush.preset)
+                .ok()
+                .and_then(|brush| brush.grain.and_then(|grain| grain.texture))
+                .is_some_and(|asset| layer_core::paper::paper_id_from_asset(&asset.0) == Some(id));
         if let Some(pending) = self.papers.pending.as_mut().filter(|pending| pending.id == id) {
             pending.image = Some(image);
         }
         self.apply_loaded_paper();
+        if active_uses {
+            self.reconfigure_active_brush()?;
+        } else {
+            self.refresh_tools();
+        }
         self.refresh_document();
-        Ok(self.changed(regions::DOCUMENT | regions::SETTINGS, true))
+        self.refresh_brush_settings();
+        Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::SETTINGS, true))
     }
-    pub fn paper_imported(&mut self, layer: Option<u64>, entries: Vec<crate::paper_library::PaperEntry>, id: &str, image: layer_core::color::source::SourceImage) -> Result<UiChange, String> {
+    pub fn paper_imported(
+        &mut self,
+        request: Option<u32>,
+        layer: Option<u64>,
+        entries: Vec<crate::paper_library::PaperEntry>,
+        id: &str,
+        image: layer_core::color::source::SourceImage,
+        mask: Option<crate::paper_library::TextureMask>,
+    ) -> Result<UiChange, String> {
         self.papers.set_entries(entries);
-        let image = self.cache_paper(id, image).ok_or("Invalid paper")?;
+        let image = self.cache_paper(id, image, mask).ok_or("Invalid paper")?;
+        self.papers.requested_textures.remove(id);
+        self.brush_stamps.invalidate();
         match layer {
             Some(layer) => {
                 self.papers.pending = Some(crate::paper_library::PendingPaper { id: id.into(), layer, epoch: self.state.document_file.epoch, image: Some(image) });
                 self.apply_loaded_paper();
             }
-            None => self.new_drawing_imported(id),
+            None => match self.papers.take_texture_import(request) {
+                crate::paper_library::BrushImportTarget::Apply(preset) => {
+                    if self.tools.type_defaults(preset).is_ok_and(|brush| crate::tool_settings::reads_texture(&brush)) {
+                        if preset == self.state.brush.preset
+                            && let Some(session) = self.brush_settings.as_mut()
+                        {
+                            session.history.break_coalescing();
+                        }
+                        let asset = layer_core::paper::paper_asset_id(id);
+                        self.tools.set_texture(preset, crate::SavedBrushTexture::Image { asset })?;
+                        if preset == self.state.brush.preset && self.layer_interaction.tool == LayerCanvasTool::Paint {
+                            self.reconfigure_active_brush()?;
+                        } else {
+                            self.refresh_tools();
+                        }
+                    }
+                }
+                crate::paper_library::BrushImportTarget::Stale => {}
+                crate::paper_library::BrushImportTarget::Other => self.new_drawing_imported(id),
+            },
         }
         self.refresh_new_drawing();
         self.refresh_document();
-        Ok(self.changed(regions::DOCUMENT | regions::SETTINGS | regions::HOST, true))
+        self.refresh_brush_settings();
+        Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::SETTINGS | regions::HOST, true))
     }
     fn filter_insertion(&self, effect: Arc<str>, destination: Option<(OccurrenceHandle, u64)>) -> Result<Option<FilterInsertion>, String> {
         if let Some((owner, epoch)) = destination {

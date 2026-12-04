@@ -8983,4 +8983,182 @@ fn multi_tip_stamp_and_preview_match_and_use_each_tip_image() {
     }
 }
 
+#[test]
+fn grain_texture_selection_changes_output_across_every_textured_brush_family() {
+    let extent = [256u32, 256];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let custom_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let custom_asset = AssetId::from(layer_core::paper::paper_asset_id(custom_id).as_str());
+    let custom_side = 32u32;
+    let mut checker = vec![0u8; (custom_side * custom_side) as usize];
+    for y in 0..custom_side {
+        for x in 0..custom_side {
+            checker[(y * custom_side + x) as usize] = if ((x / 8) + (y / 8)) % 2 == 0 { 250 } else { 15 };
+        }
+    }
+    r.prepare_asset(
+        &custom_asset,
+        HostImage {
+            width: custom_side,
+            height: custom_side,
+            stride: custom_side,
+            format: PixelFormat::R8Unorm,
+            bytes: &checker,
+        },
+    )
+    .unwrap();
+
+    let paper_a = AssetId::from(layer_core::paper::paper_asset_id("burlap").as_str());
+    let paper_b = AssetId::from(layer_core::paper::paper_asset_id("cracked_earth").as_str());
+
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let tid = target(&doc);
+    let paper_binding = doc.paper_binding(tid);
+
+    let paint_family = |r: &mut WgpuRasterizer,
+                        preset: DefaultBrushPreset,
+                        texture: Option<AssetId>,
+                        seed_bg: bool|
+     -> Vec<[f32; 4]> {
+        let mut brush = default_brush(preset);
+        brush.diameter = brush.diameter.clamp(28.0, 64.0);
+        brush.color_rgba_linear = [0.12, 0.25, 0.72, 1.0];
+        if let Some(grain) = &mut brush.grain {
+            grain.depth = grain.depth.max(0.85);
+            grain.texture = texture;
+        }
+        if let Some(bristles) = brush.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
+            bristles.load = 0.2;
+        }
+        let points: Arc<[layer_core::StrokePoint]> = (0..=24u32)
+            .map(|i| {
+                let t = i as f32 / 24.0;
+                layer_core::StrokePoint {
+                    position: Point { x: 40.0 + 176.0 * t, y: 128.0 + 18.0 * (t * std::f32::consts::TAU).sin() },
+                    pressure: 0.72,
+                    tilt: [layer_core::BrushDryMedia::WRITING_TILT_RADIANS, 0.0],
+                    twist: 0.0,
+                    elapsed_micros: i * 5_000,
+                }
+            })
+            .collect();
+        let mut stroke = layer_core::Stroke::new(StrokeId(1), tid, StrokeTool::Brush, brush.clone(), points).unwrap();
+        stroke.pen_up = true;
+        let mut dabs = Vec::new();
+        layer_engine::DabGenerator::generate(&stroke, color.space, &mut dabs);
+        let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        style.paper = Some(paper_binding.clone());
+        let mut all_dabs = Vec::new();
+        let mut batches = Vec::new();
+        if seed_bg {
+            let bg_style = stamp_style(BrushAccumulation::Uniform, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+            let bg_dabs: Vec<Dab> = (0..6)
+                .map(|i| {
+                    let c = if i % 2 == 0 { [0.85, 0.2, 0.1, 1.0] } else { [0.1, 0.75, 0.85, 1.0] };
+                    make_dab([48.0 + i as f32 * 32.0, 128.0], 70.0, c, 1.0, 1.0)
+                })
+                .collect();
+            let n = bg_dabs.len() as u32;
+            all_dabs.extend(bg_dabs);
+            batches.push(make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, n, bg_style, extent));
+        }
+        let first = all_dabs.len() as u32;
+        let count = dabs.len() as u32;
+        all_dabs.extend(dabs);
+        batches.push(make_batch(tid, 2, DabBatchKind::Persistent, true, true, first, count, style, extent));
+        submit_settled(
+            r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &all_dabs,
+                dab_batches: &batches,
+                ..packet(doc.scene(), extent)
+            },
+        );
+        canonical_pixels(r)
+    };
+
+    for (preset, seed_bg) in [
+        (DefaultBrushPreset::Paintbrush, false),
+        (DefaultBrushPreset::DualTexture, false),
+        (DefaultBrushPreset::Pencil, false),
+        (DefaultBrushPreset::Charcoal, false),
+        (DefaultBrushPreset::DryScumble, false),
+        (DefaultBrushPreset::TexturedFlat, false),
+        (DefaultBrushPreset::BristlePaintbrush, false),
+        (DefaultBrushPreset::OpaqueGouache, false),
+        (DefaultBrushPreset::GrainyBlender, true),
+        (DefaultBrushPreset::Smudge, true),
+    ] {
+        let px_a = paint_family(&mut r, preset, Some(paper_a.clone()), seed_bg);
+        let px_b = paint_family(&mut r, preset, Some(paper_b.clone()), seed_bg);
+        let px_custom = paint_family(&mut r, preset, Some(custom_asset.clone()), seed_bg);
+        let diff_ab = crate::test_support::max_error(&px_a, &px_b);
+        let diff_ac = crate::test_support::max_error(&px_a, &px_custom);
+        assert!(
+            diff_ab > 0.02,
+            "{preset:?} must change output between built-in paper textures (max diff={diff_ab})"
+        );
+        assert!(
+            diff_ac > 0.02,
+            "{preset:?} must change output with imported custom grain texture (max diff={diff_ac})"
+        );
+    }
+
+    for preset in [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::Pencil] {
+        let mut render_pad = |texture: AssetId| -> Vec<u8> {
+            let mut brush = default_brush(preset);
+            brush.diameter = 40.0;
+            if let Some(grain) = &mut brush.grain {
+                grain.depth = 0.9;
+                grain.texture = Some(texture);
+            }
+            let points: Arc<[layer_core::StrokePoint]> = (0..=20u32)
+                .map(|i| {
+                    let t = i as f32 / 20.0;
+                    layer_core::StrokePoint {
+                        position: Point { x: 24.0 + 144.0 * t, y: 64.0 },
+                        pressure: 0.75,
+                        tilt: [layer_core::BrushDryMedia::WRITING_TILT_RADIANS, 0.0],
+                        twist: 0.0,
+                        elapsed_micros: i * 5_000,
+                    }
+                })
+                .collect();
+            let mut stroke = layer_core::Stroke::new(StrokeId(1), tid, StrokeTool::Brush, brush.clone(), points).unwrap();
+            stroke.pen_up = true;
+            let mut dabs = Vec::new();
+            layer_engine::DabGenerator::generate(&stroke, color.space, &mut dabs);
+            let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+            style.paper = Some(paper_binding.clone());
+            let req = BrushStampRequest {
+                style,
+                dabs,
+                bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 192.0, y: 128.0 } },
+                shape_strength: None,
+                size: [192, 128],
+            };
+            let id = 9001;
+            loop {
+                if r.request_brush_stamp(id, &req).unwrap() {
+                    break;
+                }
+                r.advance_papers(true, None).unwrap();
+            }
+            loop {
+                if let Some(res) = r.take_brush_stamp() {
+                    return res.unwrap().bytes;
+                }
+                r.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok();
+            }
+        };
+        let a = render_pad(paper_a.clone());
+        let b = render_pad(paper_b.clone());
+        let c = render_pad(custom_asset.clone());
+        assert_ne!(a, b, "{preset:?} pad preview must change between built-in paper textures");
+        assert_ne!(a, c, "{preset:?} pad preview must change with imported custom grain texture");
+    }
+}
+
 

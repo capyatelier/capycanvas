@@ -99,9 +99,10 @@ pub use brush_settings::{
     tool_action_label, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
     BrushPenUnusedInput, BrushRowMenuItem, BrushSettingDynamic, BrushSettingRow,
     BrushSettingsAction, BrushSettingsButton, BrushSettingsChoice, BrushSettingsColor, BrushSettingsGroup,
-    BrushSettingsSection, BrushSettingsView, BrushTipImportAction, BrushTipShape,
+    BrushSettingsSection, BrushSettingsView, BrushTextureImportAction, BrushTextureTileView,
+    BrushTextureWellView, BrushTipImportAction, BrushTipShape,
     BrushTipShapeOption, BrushTipTileView, BrushTipWellView, BrushType, BrushTypeOption,
-    BrushTypeView, PenInput, SavedBrushTip,
+    BrushTypeView, PadPoint, PenInput, SavedBrushTexture, SavedBrushTip, DOCUMENT_PAPER_TEXTURE,
 };
 pub use layer_core::BrushTipOrder;
 mod toolbar_components;
@@ -121,7 +122,10 @@ pub use color::{
     HdrIntensityArc, ColorBubbleArc, ColorBubbleLayout, ColorAction, ColorEditContext, ColorComponentView, ColorHueStop, ColorArcCaption, BareColorWheel, ColorPanelFit, ColorPanelLayout, ColorPanelView, ColorReadout, ColorShape, ColorSlot, ColorSpace, ColorState,
     ColorSwatchView, PaintPairView, PaintSwatchView, ColorWheelGeometry, ColorWheelPart, okhsv_hue_parameters, render_color_field, render_hue_guide_in, render_hue_ring_f16_in,
 };
-pub use tool_settings::{ToolActionGroup, ToolActionGroupView, ToolActionRow, ToolActionRowView, ToolSetting, ToolSettingAction};
+pub use tool_settings::{
+    is_working_setting, ToolActionGroup, ToolActionGroupView, ToolActionRow, ToolActionRowView,
+    ToolSetting, ToolSettingAction, WORKING_SETTINGS,
+};
 pub use tools::{
     Tool, ToolFamily, ToolGroup, ToolPanels, ToolSetItem, ToolSetView, ToolSetPresentation, ToolMemory, ToolPreviewMetrics, TOOL_PREVIEW_METRICS, tool_set_columns, brush_catalog,
     brush_categories, brush_categories_localized, brush_catalog_localized, brush_ids, preset, OWN_BRUSH_FIRST,

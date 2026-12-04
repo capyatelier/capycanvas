@@ -183,10 +183,29 @@ async function paperStore(mode,operation) {
 async function paperLibrary(request,buffers,file) {
   const policy=(action,data=[])=>wasm.raster_worker_paper(JSON.stringify(action),data,file);
   const listed=async()=>{
-    const ids=await paperStore("readonly",store=>store.getAllKeys()),records=await paperStore("readonly",store=>store.getAll());
-    return {entries:records.map((record,i)=>({id:ids[i],name:record.name,bytes:record.png.length})),previews:records.map(record=>record.preview)};
+    const entries=[],previews=[];
+    await paperStore("readonly",store=>{
+      const cursorRequest=store.openCursor();
+      cursorRequest.onsuccess=()=>{
+        const cursor=cursorRequest.result;
+        if(!cursor)return;
+        const id=cursor.key,item=cursor.value;
+        if(typeof id==="string" && item && typeof item==="object" && typeof item.name==="string"
+          && item.png instanceof Uint8Array && item.png.length>0 && item.preview instanceof Uint8Array) {
+          entries.push({id,name:item.name,bytes:item.png.length});
+          previews.push(item.preview);
+        }
+        cursor.continue();
+      };
+      return cursorRequest;
+    });
+    return {entries,previews};
   };
-  const record=async id=>{const found=await paperStore("readonly",store=>store.get(id));if(!found)throw new Error("Unknown paper");return found;};
+  const record=async id=>{
+    const found=await paperStore("readonly",store=>store.get(id));
+    if(!found || !(found.png instanceof Uint8Array))throw new Error("Unknown paper");
+    return found;
+  };
   if(request.operation==="list")return await listed();
   if(request.operation==="rename"){
     const {name}=policy({operation:"name",name:request.name}).metadata,found=await record(request.id);

@@ -313,6 +313,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         region.refinement.edges = state.region_edges;
         region.scope = state.fill_scope;
         region.refinement.smooth_edges = state.region_smooth_edges;
+        let requests_before = self.state.requests.len();
+        self.prepare_brush_tips(&mut brush)?;
         self.engine.set_brush(brush.clone()).map_err(error)?;
         self.engine.set_paint_color(state.colors.definition());
         self.state.brush = BrushState { preset: state.preset, base, tool: tools::tool(base),
@@ -333,7 +335,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.set_tool(tool);
         self.refresh_tools();
         self.refresh_commands();
-        Ok(self.changed(regions::BRUSH | regions::DOCUMENT | regions::COMMANDS, true))
+        let mut changed = regions::BRUSH | regions::DOCUMENT | regions::COMMANDS;
+        if self.state.requests.len() > requests_before {
+            changed |= regions::HOST;
+        }
+        Ok(self.changed(changed, true))
     }
     pub fn workspace_working_state(&self) -> WorkspaceWorkingState {
         WorkspaceWorkingState { version: 1,
@@ -354,6 +360,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         tools.clear_all_changes();
         let mut brush = tools.brush_in(self.state.brush.preset, self.engine.document().composition().color.space)?;
         self.state.colors.load_paint(&mut brush, self.engine.document().composition().color.space)?;
+        let requests_before = self.state.requests.len();
+        self.prepare_brush_tips(&mut brush)?;
         self.engine.set_brush(brush.clone()).map_err(error)?;
         self.tools = tools;
         self.state.brush.diameter = brush.diameter;
@@ -361,7 +369,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.cursor.hover.reset();
         self.refresh_tools();
         self.refresh_commands();
-        Ok(self.changed(regions::BRUSH | regions::COMMANDS, false))
+        let mut changed = regions::BRUSH | regions::COMMANDS;
+        if self.state.requests.len() > requests_before {
+            changed |= regions::HOST;
+        }
+        Ok(self.changed(changed, false))
     }
 
     /// Includes every accepted edit, even while the storage worker is busy.

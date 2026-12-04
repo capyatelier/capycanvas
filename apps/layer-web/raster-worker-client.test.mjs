@@ -330,3 +330,50 @@ test('storage death rejects raster jobs and closes their single-owner connection
   const failure=assert.rejects(pending,{message:'Storage stopped'});storageFailure(Error('Storage stopped'));await failure;
   assert.equal(f.workers[0].terminated,true);assert.equal(closed,1);
 }));
+
+test('paperLibrary lists papers and tips in one transaction and drops damaged entries',async()=>{
+  const goodId='a'.repeat(64),missingPng='b'.repeat(64),badName='c'.repeat(64);
+  const rows=[
+    [goodId,{name:'Cotton',png:new Uint8Array([1,2,3]),preview:new Uint8Array([4,5])}],
+    [missingPng,{name:'Missing',preview:new Uint8Array([6])}],
+    [badName,{name:42,png:new Uint8Array([7]),preview:new Uint8Array([8])}],
+    ['d'.repeat(64),null],
+  ];
+  let transactions=0;
+  const database={objectStoreNames:{contains:()=>true},close(){},transaction(_name,_mode){
+    transactions++;
+    const transaction={error:null};
+    const store={
+      transaction,
+      openCursor(){
+        let index=0;
+        const request={result:null,error:null};
+        const step=()=>{
+          if(index<rows.length){
+            const [key,value]=rows[index++];
+            request.result={key,value,continue(){queueMicrotask(step);}};
+            request.onsuccess?.();
+          }else{
+            request.result=null;
+            request.onsuccess?.();
+            queueMicrotask(()=>transaction.oncomplete?.());
+          }
+        };
+        queueMicrotask(step);
+        return request;
+      },
+    };
+    transaction.objectStore=()=>store;
+    return transaction;
+  }};
+  const scope={Uint8Array,queueMicrotask,indexedDB:{open(){
+    const request={result:database};queueMicrotask(()=>request.onsuccess());return request;
+  }},wasm:{},self:{postMessage(){}}};
+  const source=readFileSync(new URL('./raster-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,'');
+  runInNewContext(source+'\nglobalThis.runPaperLibrary=paperLibrary;',scope);
+  const listed=await scope.runPaperLibrary({operation:'list'},[],null);
+  assert.equal(transactions,1,'listing opens a single readonly transaction');
+  assert.deepEqual(JSON.parse(JSON.stringify(listed.entries)),[{id:goodId,name:'Cotton',bytes:3}]);
+  assert.equal(listed.previews.length,1);
+  assert.deepEqual([...listed.previews[0]],[4,5]);
+});

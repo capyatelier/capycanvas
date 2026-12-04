@@ -337,7 +337,11 @@ pub(crate) fn stroke_grain_transform(
     let Some(grain) = style.grain.as_ref() else {
         return (paper.tile, paper.axes, 0.0);
     };
-    let (base_tile, base_axes) = if grain.texture.is_some() {
+    let uses_mask_extent = grain
+        .texture
+        .as_ref()
+        .is_some_and(|asset| !layer_core::paper::is_builtin_paper_asset(&asset.0));
+    let (base_tile, base_axes) = if uses_mask_extent {
         (
             [grain_extent[0].max(1) as f32, grain_extent[1].max(1) as f32, 0.0, 0.0],
             [1.0, 0.0, 0.0, 1.0],

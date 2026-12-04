@@ -364,3 +364,6 @@ brush-settings-type-watercolor = 水彩
 brush-settings-type-blender = 混合器
 brush-settings-type-liquify = 液化
 brush-settings-type-dropped = 已切换至{ $type }。已舍弃：{ $dropped }。
+brush-settings-texture-image = 图像
+brush-settings-texture-canvas-paper = 画布纸张
+brush-settings-texture-import = 导入纹理图像

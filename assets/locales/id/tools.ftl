@@ -526,3 +526,6 @@ brush-settings-type-watercolor = Cat air
 brush-settings-type-blender = Pembaur
 brush-settings-type-liquify = Cairkan
 brush-settings-type-dropped = Beralih ke { $type }. Dilepas: { $dropped }.
+brush-settings-texture-image = Gambar
+brush-settings-texture-canvas-paper = Kertas kanvas
+brush-settings-texture-import = Impor gambar tekstur

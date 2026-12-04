@@ -364,3 +364,6 @@ brush-settings-type-watercolor = 수채화
 brush-settings-type-blender = 블렌더
 brush-settings-type-liquify = 유동화
 brush-settings-type-dropped = { $type }(으)로 전환했습니다. 제외됨: { $dropped }.
+brush-settings-texture-image = 이미지
+brush-settings-texture-canvas-paper = 캔버스 종이
+brush-settings-texture-import = 질감 이미지 가져오기

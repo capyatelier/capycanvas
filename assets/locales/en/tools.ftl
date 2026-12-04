@@ -365,3 +365,6 @@ brush-settings-type-watercolor = Watercolor
 brush-settings-type-blender = Blender
 brush-settings-type-liquify = Liquify
 brush-settings-type-dropped = Switched to { $type }. Dropped: { $dropped }.
+brush-settings-texture-image = Image
+brush-settings-texture-canvas-paper = Canvas paper
+brush-settings-texture-import = Import texture image

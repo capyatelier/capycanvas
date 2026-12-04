@@ -367,3 +367,6 @@ brush-settings-type-watercolor = Акварель
 brush-settings-type-blender = Смешиватель
 brush-settings-type-liquify = Пластика
 brush-settings-type-dropped = Переключено на «{ $type }». Сброшено: { $dropped }.
+brush-settings-texture-image = Изображение
+brush-settings-texture-canvas-paper = Бумага холста
+brush-settings-texture-import = Импортировать изображение текстуры

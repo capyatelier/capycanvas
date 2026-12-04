@@ -467,6 +467,18 @@ impl ChoiceSetting {
     pub fn value(&self, brush: &BrushSnapshot) -> u8 { (self.get)(brush) }
 }
 
+pub const WORKING_SETTINGS: [&str; 3] = ["size", "flow", "strength"];
+
+pub fn is_working_setting(id: &str) -> bool {
+    WORKING_SETTINGS.contains(&id)
+}
+
+pub(crate) fn reads_texture(brush: &BrushSnapshot) -> bool {
+    brush.grain.is_some()
+        && brush.contact.is_none_or(|c| c.paper > 0.0)
+        && (brush.execution != BrushExecution::Smudge || brush.blender.kind.touches_paper())
+}
+
 fn textured(brush: &BrushSnapshot) -> bool {
     brush.is_stamp() && brush.grain.is_some()
 }

@@ -52,6 +52,86 @@ struct Section {
 
 type PadImage = Rc<RefCell<Option<(gtk::cairo::ImageSurface, [f32; 4])>>>;
 
+#[derive(Default)]
+struct PadCapture {
+    points: Vec<layer_ui::PadPoint>,
+    is_pen: bool,
+    measured_tilt: bool,
+    barrel_twist: bool,
+    start_event_ms: Option<u32>,
+    start_monotonic_us: u64,
+    last_pressure: f32,
+}
+
+impl PadCapture {
+    fn reset(&mut self, event: Option<&gtk::gdk::Event>) {
+        self.points.clear();
+        let tool = event.and_then(|e| e.device_tool());
+        self.is_pen = tool.is_some();
+        let axes = tool.as_ref().map_or(gtk::gdk::AxisFlags::empty(), |t| t.axes());
+        self.barrel_twist = axes.contains(gtk::gdk::AxisFlags::ROTATION);
+        self.measured_tilt = axes.contains(gtk::gdk::AxisFlags::XTILT)
+            || axes.contains(gtk::gdk::AxisFlags::YTILT);
+        self.start_event_ms = event
+            .map(|e| e.time())
+            .filter(|&time| time != gtk::gdk::CURRENT_TIME);
+        self.start_monotonic_us = glib::monotonic_time().max(0) as u64;
+        self.last_pressure = 1.0;
+    }
+
+    fn push(&mut self, event: Option<&gtk::gdk::Event>, x: f64, y: f64) {
+        if self.points.len() >= layer_ui::MAX_PAD_POINTS {
+            return;
+        }
+        let axis = |use_: gtk::gdk::AxisUse| event.and_then(|e| e.axis(use_)).map(|v| v as f32);
+        let pressure = if self.is_pen {
+            axis(gtk::gdk::AxisUse::Pressure)
+                .unwrap_or(self.last_pressure)
+                .clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.last_pressure = pressure;
+        let tilt = [
+            axis(gtk::gdk::AxisUse::Xtilt).unwrap_or(0.0) * std::f32::consts::FRAC_PI_2,
+            axis(gtk::gdk::AxisUse::Ytilt).unwrap_or(0.0) * std::f32::consts::FRAC_PI_2,
+        ];
+        if tilt != [0.0, 0.0] {
+            self.measured_tilt = true;
+        }
+        let twist = axis(gtk::gdk::AxisUse::Rotation).unwrap_or(0.0) * std::f32::consts::TAU;
+        let now_us = glib::monotonic_time().max(0) as u64;
+        let event_ms = event
+            .map(|e| e.time())
+            .filter(|&time| time != gtk::gdk::CURRENT_TIME);
+        let elapsed_us = match (self.start_event_ms, event_ms) {
+            (Some(start_ms), Some(ms)) => {
+                u64::from((ms.wrapping_sub(start_ms) as i32).max(0) as u32) * 1_000
+            }
+            _ => now_us.saturating_sub(self.start_monotonic_us),
+        };
+        let prev = self.points.last().map_or(0, |p| p.elapsed_micros);
+        let elapsed_micros = (elapsed_us.min(u64::from(u32::MAX)) as u32).max(prev);
+        self.points.push(layer_ui::PadPoint {
+            x: x as f32,
+            y: y as f32,
+            pressure,
+            tilt,
+            twist,
+            elapsed_micros,
+        });
+    }
+
+    fn action(&self, points: Vec<layer_ui::PadPoint>) -> BrushSettingsAction {
+        BrushSettingsAction::PadStroke {
+            points,
+            is_pen: self.is_pen,
+            measured_tilt: self.measured_tilt,
+            barrel_twist: self.barrel_twist,
+        }
+    }
+}
+
 pub struct BrushSettingsDialog {
     pub(crate) dialog: adw::Dialog,
     workspace: RefCell<Weak<Workspace>>,
@@ -82,7 +162,7 @@ pub struct BrushSettingsDialog {
     pad_image: PadImage,
     pad_request: Cell<Option<u64>>,
     pad_tick: RefCell<Option<gtk::TickCallbackId>>,
-    pad_points: Rc<RefCell<Vec<[f32; 3]>>>,
+    pad_points: Rc<RefCell<PadCapture>>,
     scroller: gtk::ScrolledWindow,
     scroll_body: gtk::Box,
     form: gtk::Box,
@@ -504,36 +584,39 @@ impl BrushSettingsDialog {
         }));
         let drag = gtk::GestureDrag::new();
         drag.set_button(0);
-        let points = self.pad_points.clone();
-        let push = move |gesture: &gtk::GestureDrag, x: f64, y: f64| {
-            let pressure = gesture.current_event().and_then(|event| event.axis(gtk::gdk::AxisUse::Pressure)).unwrap_or(1.);
-            let mut points = points.borrow_mut();
-            if points.len() < layer_ui::MAX_PAD_POINTS {
-                points.push([x as f32, y as f32, pressure.clamp(0., 1.) as f32]);
-            }
-        };
-        let push_down = push.clone();
-        let points = self.pad_points.clone();
+        let capture = self.pad_points.clone();
         drag.connect_drag_begin(move |gesture, x, y| {
-            points.borrow_mut().clear();
-            push_down(gesture, x, y);
+            let event = gesture.current_event();
+            let mut capture = capture.borrow_mut();
+            capture.reset(event.as_ref());
+            capture.push(event.as_ref(), x, y);
         });
-        let points = self.pad_points.clone();
+        let capture = self.pad_points.clone();
         drag.connect_drag_update(glib::clone!(#[strong] this, move |gesture, dx, dy| {
             let Some(this) = this.upgrade() else { return };
             let Some((x, y)) = gesture.start_point() else { return };
-            push(gesture, x + dx, y + dy);
-            if this.pad_tick.borrow().is_none() && points.borrow().len() > 1 {
-                let stroke = points.borrow().clone();
-                send(&this.workspace.borrow(), UiAction::BrushSettings { action: BrushSettingsAction::PadStroke { points: stroke } });
+            let event = gesture.current_event();
+            let mut capture = capture.borrow_mut();
+            capture.push(event.as_ref(), x + dx, y + dy);
+            if this.pad_tick.borrow().is_none() && capture.points.len() > 1 {
+                let action = capture.action(capture.points.clone());
+                drop(capture);
+                send(&this.workspace.borrow(), UiAction::BrushSettings { action });
             }
         }));
-        let points = self.pad_points.clone();
-        drag.connect_drag_end(glib::clone!(#[strong] this, move |_, _, _| {
+        let capture = self.pad_points.clone();
+        drag.connect_drag_end(glib::clone!(#[strong] this, move |gesture, dx, dy| {
             let Some(this) = this.upgrade() else { return };
-            let stroke = std::mem::take(&mut *points.borrow_mut());
-            if stroke.len() > 1 {
-                send(&this.workspace.borrow(), UiAction::BrushSettings { action: BrushSettingsAction::PadStroke { points: stroke } });
+            let event = gesture.current_event();
+            let mut capture = capture.borrow_mut();
+            if let Some((x, y)) = gesture.start_point() {
+                capture.push(event.as_ref(), x + dx, y + dy);
+            }
+            let points = std::mem::take(&mut capture.points);
+            if points.len() > 1 {
+                let action = capture.action(points);
+                drop(capture);
+                send(&this.workspace.borrow(), UiAction::BrushSettings { action });
             }
         }));
         self.pad.add_controller(drag);

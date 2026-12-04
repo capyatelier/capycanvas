@@ -2033,6 +2033,15 @@ impl StampEngine {
     }
 }
 
+fn grain_paper_identity(id: &layer_core::AssetId) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in id.0.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash.max(1)
+}
+
 fn resolve_grain_source(
     r: &WgpuRasterizer,
     style: &DabStyle,
@@ -2040,6 +2049,17 @@ fn resolve_grain_source(
     let Some(grain) = style.grain.as_ref() else {
         return Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0));
     };
+    if let Some(binding) = WgpuRasterizer::grain_paper_binding(style) {
+        if let Ok(tile) = paper::PaperTile::new(&binding.surface) {
+            let id = tile.id(&binding.surface);
+            if let Some(view) = r.papers.view(&id) {
+                let relief = r.papers.relief(&id).unwrap_or(1.0);
+                let identity = if grain.texture.is_some() { grain_paper_identity(&id) } else { 0 };
+                return Ok((view.clone(), tile.texels(), tile.grain(&binding), relief, identity));
+            }
+        }
+        return Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0));
+    }
     if let Some(asset_id) = &grain.texture {
         let mask = r.mask(asset_id)?;
         return Ok((
@@ -2049,15 +2069,6 @@ fn resolve_grain_source(
             1.0,
             mask.identity,
         ));
-    }
-    if let Some(binding) = style.paper.as_ref()
-        && let Ok(tile) = paper::PaperTile::new(&binding.surface)
-    {
-        let id = tile.id(&binding.surface);
-        if let Some(view) = r.papers.view(&id) {
-            let relief = r.papers.relief(&id).unwrap_or(1.0);
-            return Ok((view.clone(), tile.texels(), tile.grain(binding), relief, 0));
-        }
     }
     Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0))
 }
@@ -2872,6 +2883,7 @@ impl WgpuRasterizer {
             Err(_) if preview => return Ok(PixelRect::EMPTY),
             Err(err) => return Err(err),
         };
+        self.prepare_paper(&style, crate::startup::BRUSH)?;
         let (grain_view, grain_extent, paper_grain, relief, grain_identity) =
             match resolve_grain_source(self, &style) {
                 Ok(grain) => grain,

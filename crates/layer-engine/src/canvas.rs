@@ -2394,25 +2394,77 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         Ok(())
     }
 
-    fn input_brush(&self, event: &PenEvent) -> std::borrow::Cow<'_, BrushSnapshot> {
-        let brush = &self.settings.brush;
-        let untilted = !event.flags.contains(SampleFlags::MEASURED_TILT) && event.tilt_radians == [0.; 2]
+    fn resolve_brush_for_input<'a>(
+        brush: &'a BrushSnapshot,
+        event: &PenEvent,
+        input_scale: Option<f32>,
+    ) -> std::borrow::Cow<'a, BrushSnapshot> {
+        let untilted = !event.flags.contains(SampleFlags::MEASURED_TILT)
+            && event.tilt_radians == [0.; 2]
             && brush.contact.is_some_and(|contact| contact.dry.is_some());
-        if !untilted && brush.taper.for_input(event.tool.is_pen()) == brush.taper {
+        let taper = brush.taper.for_input(event.tool.is_pen());
+        let scale = input_scale.map(|scale| scale.max(f32::EPSILON));
+        if !untilted
+            && taper == brush.taper
+            && scale.is_none_or(|scale| scale == brush.stabilization.input_scale)
+        {
             return std::borrow::Cow::Borrowed(brush);
         }
-        let mut brush = brush.clone();
-        brush.taper = brush.taper.for_input(event.tool.is_pen());
-        if untilted && let Some(contact) = &mut brush.contact {
+        let mut resolved = brush.clone();
+        resolved.taper = taper;
+        if untilted && let Some(contact) = &mut resolved.contact {
             contact.dry = contact.dry.map(layer_core::BrushDryMedia::without_tilt);
         }
-        std::borrow::Cow::Owned(brush)
+        if let Some(scale) = scale {
+            resolved.stabilization.input_scale = scale;
+        }
+        std::borrow::Cow::Owned(resolved)
+    }
+
+    fn input_brush(&self, event: &PenEvent) -> std::borrow::Cow<'_, BrushSnapshot> {
+        Self::resolve_brush_for_input(&self.settings.brush, event, None)
     }
 
     pub(crate) fn stroke_brush(&self, event: &PenEvent) -> BrushSnapshot {
-        let mut brush = self.input_brush(event).into_owned();
-        brush.stabilization.input_scale = self.view.document_to_surface[0].hypot(self.view.document_to_surface[1]).max(f32::EPSILON);
-        brush
+        let input_scale = self.view.document_to_surface[0].hypot(self.view.document_to_surface[1]);
+        Self::resolve_brush_for_input(&self.settings.brush, event, Some(input_scale)).into_owned()
+    }
+
+    pub fn resolve_preview_stroke(
+        &self,
+        brush: &BrushSnapshot,
+        events: &[PenEvent],
+        surface_to_document: [f32; 6],
+        input_scale: f32,
+        apply_calibration: bool,
+    ) -> Result<(BrushSnapshot, Vec<layer_core::StrokePoint>, Vec<Dab>), layer_core::DocumentError> {
+        let Some(&first) = events.first() else {
+            return Ok((brush.clone(), Vec::new(), Vec::new()));
+        };
+        let resolved = Self::resolve_brush_for_input(brush, &first, Some(input_scale)).into_owned();
+        let transform = ViewTransform { revision: 0, surface_to_document };
+        let (pressure_curve, tilt_curve) = if apply_calibration {
+            (self.settings.pressure.clone(), self.settings.tilt.clone())
+        } else {
+            (PressureCurve::default(), crate::TiltCurve::default())
+        };
+        let mut builder = StrokeBuilder::with_capacity(events.len());
+        builder.begin_calibrated(first, transform, pressure_curve.clone(), tilt_curve);
+        for &event in &events[1..] {
+            builder.push(event, transform, pressure_curve.clone());
+        }
+        let points = builder.finish().unwrap_or_else(|| std::sync::Arc::from([]));
+        let target = self
+            .document()
+            .working
+            .target
+            .unwrap_or(SourceTarget::Paint(layer_core::authored::PaintHandle::INVALID));
+        let mut stroke = Stroke::new(StrokeId(1), target, StrokeTool::Brush, resolved, points)?;
+        stroke.barrel_twist = first.flags.contains(SampleFlags::BARREL_TWIST);
+        stroke.pen_up = true;
+        let mut dabs = Vec::new();
+        DabGenerator::generate(&stroke, self.document().composition().color.space, &mut dabs);
+        Ok((stroke.brush, stroke.points.to_vec(), dabs))
     }
 
     pub(crate) fn event_transform(&self, event: &PenEvent) -> ViewTransform {
@@ -10785,5 +10837,85 @@ mod tests {
         assert!(!non_stamp.raster_edit_pending());
         assert!(non_stamp.session_capture_pending());
         assert!(non_stamp.capture_session(1).is_err());
+    }
+
+    #[test]
+    fn resolve_preview_stroke_matches_live_canvas_stroke() {
+        for (preset, tool, taper_mode) in [
+            (DefaultBrushPreset::Pencil, ToolKind::Mouse, layer_core::TaperMode::Auto),
+            (DefaultBrushPreset::GPen, ToolKind::Mouse, layer_core::TaperMode::Auto),
+            (DefaultBrushPreset::Paintbrush, ToolKind::Pen, layer_core::TaperMode::Fixed),
+            (DefaultBrushPreset::Airbrush, ToolKind::Pen, layer_core::TaperMode::Off),
+        ] {
+            let (mut input, mut live) = engine("preview-parity", 1024, 512);
+            let mut brush = default_brush(preset);
+            brush.taper.mode = taper_mode;
+            brush.stabilization.strength = 0.25;
+            live.set_brush(brush.clone()).unwrap();
+            live.set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+            live.render_frame().unwrap();
+            let transform = *live.transforms.back().unwrap();
+            let view_revision = transform.revision;
+            let flags = SampleFlags(
+                SampleFlags::PRIMARY.0 | SampleFlags::MEASURED_TILT.0 | SampleFlags::BARREL_TWIST.0,
+            );
+            let events: Vec<PenEvent> = (0..=40u64)
+                .map(|i| {
+                    let t = i as f32 / 40.0;
+                    PenEvent {
+                        device_id: 1,
+                        sequence: i + 1,
+                        timestamp_ns: 1_000_000_000 + i * 5_000_000,
+                        view_revision,
+                        surface_position: Point {
+                            x: 80.0 + 480.0 * t,
+                            y: 256.0 + 40.0 * (std::f32::consts::TAU * t).sin(),
+                        },
+                        pressure: 0.35 + 0.65 * (std::f32::consts::PI * t).sin().max(0.0),
+                        tilt_radians: [0.55, 0.1],
+                        twist_radians: 0.4 * t,
+                        distance: 0.0,
+                        phase: if i == 0 {
+                            PenPhase::Down
+                        } else if i == 40 {
+                            PenPhase::Up
+                        } else {
+                            PenPhase::Move
+                        },
+                        tool,
+                        flags,
+                    }
+                })
+                .collect();
+            for &ev in &events {
+                input.push(ev).unwrap();
+            }
+            let mut clock = events.last().unwrap().timestamp_ns;
+            while live.completed_stroke.is_none()
+                || live.has_pending_input()
+                || live.has_pending_document_edits()
+            {
+                clock += 5_000_000;
+                live.render_frame_at(clock).unwrap();
+            }
+            let committed = live.completed_stroke.clone().expect("live stroke committed");
+            let mut live_dabs = Vec::new();
+            DabGenerator::generate(
+                &committed,
+                live.document().composition().color.space,
+                &mut live_dabs,
+            );
+            let surface_to_document = transform.surface_to_document;
+            let input_scale = live.view().document_to_surface[0].hypot(live.view().document_to_surface[1]);
+            let (_, _, preview_dabs) = live
+                .resolve_preview_stroke(&brush, &events, surface_to_document, input_scale, true)
+                .unwrap();
+            assert_eq!(preview_dabs, live_dabs, "{preset:?} {tool:?} {taper_mode:?}");
+        }
     }
 }

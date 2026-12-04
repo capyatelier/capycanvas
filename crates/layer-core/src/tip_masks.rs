@@ -21,6 +21,8 @@ pub const BUILTIN_TIPS: [&str; 7] = [
     WATERCOLOR_TIP_TEXTURE_ASSET,
 ];
 
+const BUILTIN_TIP_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/tip_previews.gray");
+
 pub fn is_builtin_tip(asset: &str) -> bool {
     BUILTIN_TIPS.contains(&asset)
 }
@@ -56,9 +58,10 @@ pub fn builtin_tip_pixels(asset: &str) -> Option<(u32, u32, Vec<u8>)> {
     Some((TIP_MASK_SIZE, TIP_MASK_SIZE, pixels))
 }
 
-pub fn builtin_tip_preview(asset: &str) -> Option<Vec<u8>> {
-    let (w, h, pixels) = builtin_tip_pixels(asset)?;
-    Some(tip_preview_pixels(w, h, &pixels))
+pub fn builtin_tip_preview(asset: &str) -> Option<&'static [u8]> {
+    let index = BUILTIN_TIPS.iter().position(|&id| id == asset)?;
+    let stride = (TIP_PREVIEW_SIZE * TIP_PREVIEW_SIZE) as usize;
+    BUILTIN_TIP_PREVIEWS.get(index * stride..(index + 1) * stride)
 }
 
 pub fn tip_preview_pixels(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
@@ -532,8 +535,10 @@ mod tests {
             assert!(pixels.iter().copied().min().unwrap_or(255) == 0, "{asset} has transparent margin");
             let preview = builtin_tip_preview(asset).expect("built-in preview");
             assert_eq!(preview.len(), (TIP_PREVIEW_SIZE * TIP_PREVIEW_SIZE) as usize);
+            assert_eq!(preview, tip_preview_pixels(w, h, &pixels).as_slice(), "{asset} preview matches assets/brushes/tip_previews.gray");
             assert!(hashes.insert(tip_identity(w, h, &pixels)), "{asset} is distinct");
         }
+        assert_eq!(BUILTIN_TIP_PREVIEWS.len(), BUILTIN_TIPS.len() * (TIP_PREVIEW_SIZE * TIP_PREVIEW_SIZE) as usize);
     }
 
     #[test]
@@ -579,5 +584,18 @@ mod tests {
         let png = encode_tip_png(w2, h2, &pixels2).unwrap();
         let (dw, dh, decoded) = decode_tip_png(&png).unwrap();
         assert_eq!((dw, dh, decoded), (w2, h2, pixels2));
+    }
+
+    #[test]
+    #[ignore = "writes assets/brushes/tip_previews.gray"]
+    fn write_builtin_tip_previews() {
+        let mut atlas = Vec::with_capacity(BUILTIN_TIPS.len() * (TIP_PREVIEW_SIZE * TIP_PREVIEW_SIZE) as usize);
+        for asset in BUILTIN_TIPS {
+            let (w, h, pixels) = builtin_tip_pixels(asset).expect("built-in pixels");
+            atlas.extend_from_slice(&tip_preview_pixels(w, h, &pixels));
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/brushes/tip_previews.gray");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, atlas).unwrap();
     }
 }

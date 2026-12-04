@@ -364,3 +364,6 @@ brush-settings-type-watercolor = Aquarell
 brush-settings-type-blender = Verblender
 brush-settings-type-liquify = Verflüssigen
 brush-settings-type-dropped = Auf { $type } umgestellt. Entfernt: { $dropped }.
+brush-settings-texture-image = Bild
+brush-settings-texture-canvas-paper = Leinwandpapier
+brush-settings-texture-import = Texturbild importieren

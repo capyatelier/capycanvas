@@ -2002,6 +2002,8 @@ fn hosts_without_brush_settings_keep_stable_toolbar_option_schemas_during_scrubs
     assert!(size.pen_range.is_some());
     assert!(gtk.state().key_settings.as_ref().is_some_and(|keys| keys.contains(&"smoothing_strength")));
     gtk.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 85.0 }).unwrap();
+    assert!(gtk.state().tool_set.subtools.iter().all(|item| !item.changed));
+    gtk.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.5 }).unwrap();
     assert!(gtk.state().tool_set.subtools.iter().any(|item| item.selected && item.changed));
     gtk.dispatch(UiAction::Layer {
         action: LayerAction::Tool {

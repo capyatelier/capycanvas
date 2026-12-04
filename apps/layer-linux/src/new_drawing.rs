@@ -1127,7 +1127,7 @@ impl NewDrawing {
     fn import_paper(&self) {
         let (Some(w), weak) = (self.workspace(), self.this.clone()) else { return };
         glib::MainContext::default().spawn_local(async move {
-            let result = crate::files::paper::run(&w, layer_ui::paper_library::PaperRequest::Import { layer: None }).await;
+            let result = crate::files::paper::run(&w, None, layer_ui::paper_library::PaperRequest::Import { layer: None }).await;
             if let Some(dialog) = weak.upgrade() { dialog.render(); }
             if let Err(error) = result { w.changed(Err(error)); }
         });
@@ -1418,7 +1418,7 @@ impl NewDrawing {
 pub(crate) async fn paper_texture(w: &Rc<Workspace>, material: &layer_ui::paper_library::PaperMaterial) -> Result<Option<layer_core::TextureSource>, String> {
     use layer_ui::paper_library::{PaperMaterial, PaperRequest};
     let PaperMaterial::Stored { id, fallback } = material else { return Ok(material.fallback()) };
-    crate::files::paper::run(w, PaperRequest::Load { id: id.clone() }).await?;
+    crate::files::paper::run(w, None, PaperRequest::Load { id: id.clone() }).await?;
     Ok(match w.gpu.borrow().as_ref().map(|g| g.session.paper_material(id)) {
         Some(PaperMaterial::Ready(texture)) => texture,
         _ => fallback.clone(),

@@ -364,3 +364,6 @@ brush-settings-type-watercolor = Acquerello
 brush-settings-type-blender = Sfumino
 brush-settings-type-liquify = Fluidifica
 brush-settings-type-dropped = Passato a { $type }. Rimossi: { $dropped }.
+brush-settings-texture-image = Immagine
+brush-settings-texture-canvas-paper = Carta della tela
+brush-settings-texture-import = Importa immagine trama

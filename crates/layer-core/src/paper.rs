@@ -9,7 +9,23 @@ pub const THROUGH_PAINT: &str = "through_paint";
 const LIGHTING: [&str; 3] = [RELIEF, LIGHT, THROUGH_PAINT];
 pub const DEFAULT_PAPER: &str = "drawing_paper";
 pub const NO_TEXTURE: &str = "none";
+pub const PAPER_ASSET_PREFIX: &str = "paper://";
+pub const DOCUMENT_PAPER_ASSET: &str = "paper://document";
 pub const DEFAULT_PAPER_PPI: f64 = 300.;
+
+pub fn paper_asset_id(id: &str) -> String {
+    format!("{PAPER_ASSET_PREFIX}{id}")
+}
+
+pub fn paper_id_from_asset(asset: &str) -> Option<&str> {
+    asset.strip_prefix(PAPER_ASSET_PREFIX)
+}
+
+pub fn is_builtin_paper_asset(asset: &str) -> bool {
+    paper_id_from_asset(asset)
+        .and_then(built_in_paper)
+        .is_some_and(|paper| paper.texture.is_some())
+}
 const MINIMUM_IMAGE_PPI: f64 = 150.;
 const MM_PER_INCH: f64 = 25.4;
 

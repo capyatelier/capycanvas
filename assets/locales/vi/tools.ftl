@@ -364,3 +364,6 @@ brush-settings-type-watercolor = Màu nước
 brush-settings-type-blender = Hòa màu
 brush-settings-type-liquify = Biến dạng lỏng
 brush-settings-type-dropped = Đã chuyển sang { $type }. Đã bỏ: { $dropped }.
+brush-settings-texture-image = Hình ảnh
+brush-settings-texture-canvas-paper = Giấy của khung vẽ
+brush-settings-texture-import = Nhập ảnh kết cấu

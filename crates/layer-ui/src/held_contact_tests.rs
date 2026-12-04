@@ -291,7 +291,7 @@ fn a_paper_that_loads_during_a_stroke_applies_after_it() {
     assert!(s.frame_demand() == layer_render::FrameDemand::Wait, "Waiting for the Paper image does not poll frames");
     s.pen(event(&s, 1, PenPhase::Down, 0.5));
     s.frame(2, 2).unwrap();
-    s.paper_loaded(&id, paper_source()).unwrap();
+    s.paper_loaded(&id, paper_source(), None).unwrap();
     assert!(s.papers.pending.is_some(), "the chosen paper waits for the stroke");
     assert!(s.paper_image(paper).is_none());
     s.pen(event(&s, 2, PenPhase::Up, 0.5));

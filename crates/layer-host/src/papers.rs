@@ -36,9 +36,36 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn parse_named_list(value: Option<&serde_json::Value>) -> Vec<Named> {
+    let Some(items) = value.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let named: Named = serde_json::from_value(item.clone()).ok()?;
+            let name = layer_ui::paper_library::paper_name(&named.name)?;
+            valid_paper_id(&named.id).then_some(Named { id: named.id, name })
+        })
+        .collect()
+}
+
+fn parse_index(bytes: &[u8]) -> Index {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Index::default();
+    };
+    let Some(object) = value.as_object() else {
+        return Index::default();
+    };
+    Index {
+        papers: parse_named_list(object.get("papers")),
+        tips: parse_named_list(object.get("tips")),
+    }
+}
+
 fn read_index(directory: &Path) -> Result<Index, String> {
     match read_bounded(&directory.join(INDEX), MAX_INDEX_BYTES) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Ok(bytes) => Ok(parse_index(&bytes)),
         Err(_) if !directory.join(INDEX).exists() => Ok(Index::default()),
         Err(error) => Err(error),
     }
@@ -56,9 +83,7 @@ fn entries(directory: &Path, index: &Index) -> Vec<PaperEntry> {
         let preview = read_bounded(&preview(directory, &named.id), size as u64).ok().filter(|p| p.len() == size)
             .or_else(|| {
                 let paper = layer_core::paper::decode_png(&read_bounded(&image(directory, &named.id), MAX_PAPER_BYTES).ok()?).ok()?;
-                let preview = layer_core::paper::image_preview(&paper).ok()?;
-                let _ = std::fs::write(self::preview(directory, &named.id), &preview);
-                Some(preview)
+                layer_core::paper::image_preview(&paper).ok()
             })?;
         Some(PaperEntry { id: named.id.clone(), name: named.name.clone(), bytes, preview: preview.into() })
     }).collect()
@@ -73,13 +98,16 @@ pub fn store(directory: &Path, paper: &SourceImage, name: &str) -> Result<(Strin
     let id = paper_identity(paper)?;
     let _guard = LIBRARY.lock().map_err(|_| "Paper library is unavailable".to_string())?;
     let mut index = read_index(directory)?;
-    if !index.papers.iter().any(|named| named.id == id) {
+    let present = index.papers.iter().any(|named| named.id == id);
+    if !present || load(directory, &id).is_err() {
         let prepared = layer_ui::paper_library::prepare_paper(&id, paper, name, &entries(directory, &index))?;
         std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
         atomic_publish(&image(directory, &id), |file| std::io::Write::write_all(file, &prepared.png).map_err(|e| e.to_string()), || Ok(()))?;
         std::fs::write(preview(directory, &id), &prepared.preview).map_err(|e| e.to_string())?;
-        index.papers.push(Named { id: id.clone(), name: prepared.name });
-        write_index(directory, &index)?;
+        if !present {
+            index.papers.push(Named { id: id.clone(), name: prepared.name });
+            write_index(directory, &index)?;
+        }
     }
     Ok((id, entries(directory, &index)))
 }
@@ -97,9 +125,7 @@ fn tip_entries(directory: &Path, index: &Index) -> Vec<PaperEntry> {
         let preview = read_bounded(&tip_preview(directory, &named.id), size as u64).ok().filter(|p| p.len() == size)
             .or_else(|| {
                 let (w, h, pixels) = layer_core::tip_masks::decode_tip_png(&read_bounded(&tip_image(directory, &named.id), MAX_PAPER_BYTES).ok()?).ok()?;
-                let preview = layer_core::tip_masks::tip_preview_pixels(w, h, &pixels);
-                let _ = std::fs::write(tip_preview(directory, &named.id), &preview);
-                Some(preview)
+                Some(layer_core::tip_masks::tip_preview_pixels(w, h, &pixels))
             })?;
         Some(PaperEntry { id: named.id.clone(), name: named.name.clone(), bytes, preview: preview.into() })
     }).collect()
@@ -114,13 +140,16 @@ pub fn store_tip(directory: &Path, width: u32, height: u32, pixels: &[u8], name:
     let id = layer_core::tip_masks::tip_identity(width, height, pixels);
     let _guard = LIBRARY.lock().map_err(|_| "Paper library is unavailable".to_string())?;
     let mut index = read_index(directory)?;
-    if !index.tips.iter().any(|named| named.id == id) {
+    let present = index.tips.iter().any(|named| named.id == id);
+    if !present || load_tip(directory, &id).is_err() {
         let prepared = layer_ui::paper_library::prepare_tip(&id, width, height, pixels, name, &tip_entries(directory, &index))?;
         std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
         atomic_publish(&tip_image(directory, &id), |file| std::io::Write::write_all(file, &prepared.png).map_err(|e| e.to_string()), || Ok(()))?;
         std::fs::write(tip_preview(directory, &id), &prepared.preview).map_err(|e| e.to_string())?;
-        index.tips.push(Named { id: id.clone(), name: prepared.name });
-        write_index(directory, &index)?;
+        if !present {
+            index.tips.push(Named { id: id.clone(), name: prepared.name });
+            write_index(directory, &index)?;
+        }
     }
     Ok((id, tip_entries(directory, &index)))
 }
@@ -214,7 +243,11 @@ impl PaperTask {
         let retained = &self.capture.retained;
         Ok(match &self.capture.action {
             None => PaperResult::Entries(list(&self.directory)?),
-            Some(PaperRequest::Load { id }) => PaperResult::Loaded(id.clone(), canonical_source(id, load(&self.directory, id)?, retained)?),
+            Some(PaperRequest::Load { id }) => {
+                let source = canonical_source(id, load(&self.directory, id)?, retained)?;
+                let mask = layer_ui::paper_library::texture_mask(&source);
+                PaperResult::Loaded(id.clone(), source, mask)
+            }
             Some(PaperRequest::Import { layer }) => {
                 let (file, name) = file.ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
                 let mut images = layer_ui::ImageImportBatch::new(Default::default(), layer_core::color::RgbSpace::ProPhoto, layer_ui::photo_decode_limits());
@@ -222,7 +255,9 @@ impl PaperTask {
                 let prepared = images.take_sources(false)?;
                 let (_, source) = prepared.first().ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
                 let (id, image, entries) = import(&self.directory, source, name, &stopped).map_err(failed)?;
-                PaperResult::Imported(*layer, id.clone(), canonical_source(&id, image, retained)?, entries)
+                let canonical = canonical_source(&id, image, retained)?;
+                let mask = layer_ui::paper_library::texture_mask(&canonical);
+                PaperResult::Imported(*layer, id.clone(), canonical, mask, entries)
             }
             Some(PaperRequest::Add { name, .. }) => {
                 let image = self.capture.image.as_ref().ok_or_else(|| failed(PaperLibraryError::Unsupported))?;
@@ -560,6 +595,54 @@ mod tests {
             reopened.session.engine().configured_brush().tip,
             layer_core::BrushTip::Mask(layer_core::AssetId::from(expected_asset.as_str()))
         );
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn damaged_index_entries_and_missing_pngs_follow_saved_state_rules() {
+        let directory = std::env::temp_dir().join(format!("capy-paper-lenient-{}", layer_core::PortableId::random()));
+        let (paper_id, _, _) = import(&directory, &photo(19), "Good Paper", &|| false).unwrap();
+        let tip_pixels = vec![180u8; 24 * 24];
+        let (tip_id, _) = store_tip(&directory, 24, 24, &tip_pixels, "Good Tip").unwrap();
+
+        let bad_id = "ab".repeat(32);
+        let damaged = serde_json::json!({
+            "future_root": 1,
+            "papers": [
+                { "id": paper_id, "name": "Good Paper", "future_field": true },
+                { "id": bad_id, "name": 42 },
+                { "id": "not-a-hash", "name": "Bad Id" },
+                "not-an-object"
+            ],
+            "tips": [
+                { "id": tip_id, "name": "Good Tip" },
+                { "id": bad_id, "name": null },
+                { "id": bad_id, "name": "   " }
+            ]
+        });
+        std::fs::write(directory.join(INDEX), serde_json::to_vec(&damaged).unwrap()).unwrap();
+
+        let listed_papers = list(&directory).unwrap();
+        assert_eq!(listed_papers.len(), 1);
+        assert_eq!(listed_papers[0].id, paper_id);
+        let listed_tips = list_tips(&directory).unwrap();
+        assert_eq!(listed_tips.len(), 1);
+        assert_eq!(listed_tips[0].id, tip_id);
+
+        std::fs::remove_file(preview(&directory, &paper_id)).unwrap();
+        std::fs::remove_file(tip_preview(&directory, &tip_id)).unwrap();
+        assert_eq!(list(&directory).unwrap()[0].preview.len(), layer_core::paper::PREVIEW_SIZE * layer_core::paper::PREVIEW_SIZE);
+        assert_eq!(list_tips(&directory).unwrap()[0].preview.len(), (layer_core::tip_masks::TIP_PREVIEW_SIZE * layer_core::tip_masks::TIP_PREVIEW_SIZE) as usize);
+        assert!(!preview(&directory, &paper_id).exists(), "listing papers must not write preview sidecars");
+        assert!(!tip_preview(&directory, &tip_id).exists(), "listing tips must not write preview sidecars");
+
+        std::fs::remove_file(tip_image(&directory, &tip_id)).unwrap();
+        assert!(list_tips(&directory).unwrap().is_empty(), "missing tip PNG is dropped when listing");
+        let (repaired_id, repaired_tips) = store_tip(&directory, 24, 24, &tip_pixels, "Good Tip").unwrap();
+        assert_eq!(repaired_id, tip_id);
+        assert!(tip_image(&directory, &tip_id).is_file(), "reimporting a tip whose PNG is missing writes the PNG");
+        assert_eq!(repaired_tips.len(), 1);
+        assert!(load_tip(&directory, &tip_id).is_ok());
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

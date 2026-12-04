@@ -364,3 +364,6 @@ brush-settings-type-watercolor = Suluboya
 brush-settings-type-blender = Karıştırıcı
 brush-settings-type-liquify = Sıvılaştır
 brush-settings-type-dropped = { $type } türüne geçildi. Kaldırılanlar: { $dropped }.
+brush-settings-texture-image = Görsel
+brush-settings-texture-canvas-paper = Tuval kâğıdı
+brush-settings-texture-import = Doku görseli içe aktar

@@ -365,3 +365,6 @@ brush-settings-type-watercolor = Aquarela
 brush-settings-type-blender = Misturador
 brush-settings-type-liquify = Dissolver
 brush-settings-type-dropped = Alterado para { $type }. Descartado: { $dropped }.
+brush-settings-texture-image = Imagem
+brush-settings-texture-canvas-paper = Papel da tela
+brush-settings-texture-import = Importar imagem de textura

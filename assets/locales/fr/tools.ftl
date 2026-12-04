@@ -364,3 +364,6 @@ brush-settings-type-watercolor = Aquarelle
 brush-settings-type-blender = Estompeur
 brush-settings-type-liquify = Fluidité
 brush-settings-type-dropped = Passé à { $type }. Ignoré : { $dropped }.
+brush-settings-texture-image = Image
+brush-settings-texture-canvas-paper = Papier de la toile
+brush-settings-texture-import = Importer une image de texture

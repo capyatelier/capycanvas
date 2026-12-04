@@ -44,10 +44,22 @@ impl Transfer {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum WorkerPaper {
-    Import { name: String, stored: Vec<PaperEntry> },
-    Store { name: String, stored: Vec<PaperEntry>, paper: Transfer },
+    Import { name: String, stored: Vec<serde_json::Value> },
+    Store { name: String, stored: Vec<serde_json::Value>, paper: Transfer },
     Load { id: String, retained: Option<Transfer> },
     Name { name: String },
+}
+
+fn parse_stored_entries(items: Vec<serde_json::Value>) -> Vec<PaperEntry> {
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let entry: PaperEntry = serde_json::from_value(item).ok()?;
+            (layer_ui::paper_library::valid_paper_id(&entry.id)
+                && layer_ui::paper_library::paper_name(&entry.name).is_some())
+            .then_some(entry)
+        })
+        .collect()
 }
 
 fn library_error(error: PaperLibraryError) -> JsValue {
@@ -63,6 +75,7 @@ fn library_error(error: PaperLibraryError) -> JsValue {
 pub fn raster_worker_paper(metadata: &str, buffers: js_sys::Array,file:Option<web_sys::Blob>) -> Result<js_sys::Object, JsValue> {
     let (metadata, buffers) = match serde_json::from_str(metadata).map_err(js)? {
         WorkerPaper::Import { name, stored } => {
+            let stored = parse_stored_entries(stored);
             let input=blob::Backing::new(file.ok_or_else(||js(UNSUPPORTED))?)?;
             if input.source.byte_len()>MAX_IMAGE_BYTES as u64 {return Err(js(UNSUPPORTED));}
             let cancelled=Default::default();
@@ -74,7 +87,10 @@ pub fn raster_worker_paper(metadata: &str, buffers: js_sys::Array,file:Option<we
             let paper = layer_ui::paper_library::library_paper(source, &|| false).map_err(library_error)?;
             prepared(&paper, &name, &stored)?
         }
-        WorkerPaper::Store { name, stored, paper } => prepared(&paper.receive(&buffers, 0).map_err(js)?, &name, &stored)?,
+        WorkerPaper::Store { name, stored, paper } => {
+            let stored = parse_stored_entries(stored);
+            prepared(&paper.receive(&buffers, 0).map_err(js)?, &name, &stored)?
+        }
         WorkerPaper::Load { id, retained } => {
             let png = buffers.get(0).dyn_into::<js_sys::Uint8Array>()?.to_vec();
             let paper = layer_ui::paper_library::stored_paper(&id, &png).map_err(js)?;
@@ -83,7 +99,11 @@ pub fn raster_worker_paper(metadata: &str, buffers: js_sys::Array,file:Option<we
             let canonical = layer_ui::paper_library::canonical_source(&id, paper, kept.as_slice()).map_err(js)?;
             let out = js_sys::Array::new();
             let paper = if kept.is_some() { None } else { Some(Transfer::send_memory(&canonical, &out).map_err(js)?) };
-            (serde_json::json!({"id": id, "retained": kept.is_some(), "paper": paper}), out)
+            let mask = layer_ui::paper_library::texture_mask(&canonical).map(|(width, height, pixels)| {
+                out.push(&js_sys::Uint8Array::from(pixels.as_ref()));
+                [width, height]
+            });
+            (serde_json::json!({"id": id, "retained": kept.is_some(), "paper": paper, "mask": mask}), out)
         }
         WorkerPaper::Name { name } => (serde_json::json!({"name": layer_ui::paper_library::paper_name(&name).ok_or_else(|| js("Name the paper"))?}), js_sys::Array::new()),
     };
@@ -103,8 +123,13 @@ fn prepared(paper: &SourceImage, name: &str, stored: &[PaperEntry]) -> Result<(s
         buffers.push(&js_sys::Uint8Array::from(stored.preview.as_slice()));
         Some(stored.name)
     };
+    let mask = layer_ui::paper_library::texture_mask(paper);
     let paper = Transfer::send_memory(paper, &buffers).map_err(js)?;
-    Ok((serde_json::json!({"id": id, "exists": exists, "name": named, "paper": paper}), buffers))
+    let mask = mask.map(|(width, height, pixels)| {
+        buffers.push(&js_sys::Uint8Array::from(pixels.as_ref()));
+        [width, height]
+    });
+    Ok((serde_json::json!({"id": id, "exists": exists, "name": named, "paper": paper, "mask": mask}), buffers))
 }
 
 #[wasm_bindgen]
@@ -121,22 +146,51 @@ pub struct WebPaperResult {
     result: Option<Result<PaperResult, String>>,
 }
 
-fn entries(reply: &JsValue) -> Result<Vec<PaperEntry>, String> {
-    let listed: Vec<PaperEntry> = serde_wasm_bindgen::from_value(js_sys::Reflect::get(reply, &js("entries")).map_err(|_| "Missing paper entries")?)
-        .map_err(|e| e.to_string())?;
-    let previews = js_sys::Reflect::get(reply, &js("previews")).map_err(|_| "Missing paper previews")?.dyn_into::<js_sys::Array>().map_err(|_| "Missing paper previews")?;
-    let size = layer_core::paper::PREVIEW_SIZE * layer_core::paper::PREVIEW_SIZE;
-    Ok(listed.into_iter().zip(previews.iter()).filter_map(|(entry, preview)| {
-        let preview = preview.dyn_into::<js_sys::Uint8Array>().ok()?.to_vec();
-        (preview.len() == size).then(|| PaperEntry { preview: preview.into(), ..entry })
-    }).collect())
+fn entries_sized(reply: &JsValue, side: usize) -> Result<Vec<PaperEntry>, String> {
+    let listed = js_sys::Reflect::get(reply, &js("entries"))
+        .map_err(|_| "Missing paper entries")?
+        .dyn_into::<js_sys::Array>()
+        .map_err(|_| "Missing paper entries")?;
+    let previews = js_sys::Reflect::get(reply, &js("previews"))
+        .map_err(|_| "Missing paper previews")?
+        .dyn_into::<js_sys::Array>()
+        .map_err(|_| "Missing paper previews")?;
+    let size = side * side;
+    Ok(listed
+        .iter()
+        .zip(previews.iter())
+        .filter_map(|(item, preview)| {
+            let entry: PaperEntry = serde_wasm_bindgen::from_value(item).ok()?;
+            if !layer_ui::paper_library::valid_paper_id(&entry.id)
+                || layer_ui::paper_library::paper_name(&entry.name).is_none()
+            {
+                return None;
+            }
+            let preview = preview.dyn_into::<js_sys::Uint8Array>().ok()?.to_vec();
+            (preview.len() == size).then(|| PaperEntry { preview: preview.into(), ..entry })
+        })
+        .collect())
 }
 
-fn paper(reply: &JsValue) -> Result<SourceImage, String> {
+fn entries(reply: &JsValue) -> Result<Vec<PaperEntry>, String> {
+    entries_sized(reply, layer_core::paper::PREVIEW_SIZE)
+}
+
+fn mask_at(metadata: &JsValue, tiles: &js_sys::Array, index: u32) -> Option<layer_ui::paper_library::TextureMask> {
+    let dims: [u32; 2] = serde_wasm_bindgen::from_value(js_sys::Reflect::get(metadata, &js("mask")).ok()?).ok()?;
+    let bytes = tiles.get(index).dyn_into::<js_sys::Uint8Array>().ok()?.to_vec();
+    (dims[0] > 0 && dims[1] > 0 && bytes.len() == (dims[0] as usize).saturating_mul(dims[1] as usize))
+        .then(|| (dims[0], dims[1], bytes.into()))
+}
+
+fn paper(reply: &JsValue) -> Result<(SourceImage, Option<layer_ui::paper_library::TextureMask>), String> {
     let metadata = js_sys::Reflect::get(reply, &js("metadata")).map_err(|_| "Missing paper")?;
     let transfer: Transfer = serde_wasm_bindgen::from_value(js_sys::Reflect::get(&metadata, &js("paper")).map_err(|_| "Missing paper")?).map_err(|e| e.to_string())?;
     let tiles = js_sys::Reflect::get(reply, &js("tiles")).map_err(|_| "Missing paper")?.dyn_into::<js_sys::Array>().map_err(|_| "Missing paper")?;
-    transfer.receive(&tiles, 0)
+    let mask_index = transfer.tiles.len() as u32;
+    let source = transfer.receive(&tiles, 0)?;
+    let mask = mask_at(&metadata, &tiles, mask_index);
+    Ok((source, mask))
 }
 
 async fn library(request: serde_json::Value, buffers: js_sys::Array,file:Option<web_sys::Blob>, localization: &layer_ui::Localizer) -> Result<JsValue, String> {
@@ -155,21 +209,31 @@ async fn library(request: serde_json::Value, buffers: js_sys::Array,file:Option<
     })
 }
 
-async fn load(id: &str, retained: &[layer_core::Image], localization: &layer_ui::Localizer) -> Result<SourceImage, String> {
+async fn load(id: &str, retained: &[layer_core::Image], localization: &layer_ui::Localizer) -> Result<(SourceImage, Option<layer_ui::paper_library::TextureMask>), String> {
     let buffers = js_sys::Array::new();
     let parent = layer_ui::paper_library::paper_image_id(id).ok_or("Unknown paper")?;
     let retained = retained.iter().find(|image| image.id() == parent);
     let transfer = match retained {Some(image)=>Some(Transfer::send(image.storage(), &buffers).await?),None=>None};
     let reply = library(serde_json::json!({"operation": "load", "id": id, "retained": transfer}), buffers,None, localization).await?;
-    let kept = js_sys::Reflect::get(&reply, &js("metadata")).ok().and_then(|m| js_sys::Reflect::get(&m, &js("retained")).ok()).and_then(|v| v.as_bool()).unwrap_or(false);
-    match retained.filter(|_| kept) { Some(image) => Ok(image.storage().as_ref().clone()), None => paper(&reply) }
+    let metadata = js_sys::Reflect::get(&reply, &js("metadata")).ok();
+    let kept = metadata.as_ref().and_then(|m| js_sys::Reflect::get(m, &js("retained")).ok()).and_then(|v| v.as_bool()).unwrap_or(false);
+    match retained.filter(|_| kept) {
+        Some(image) => {
+            let mask = metadata.as_ref().and_then(|m| {
+                let tiles = js_sys::Reflect::get(&reply, &js("tiles")).ok()?.dyn_into::<js_sys::Array>().ok()?;
+                mask_at(m, &tiles, 0)
+            });
+            Ok((image.storage().as_ref().clone(), mask))
+        }
+        None => paper(&reply),
+    }
 }
 
 /// The texture New chose; a stored paper the library cannot read falls back with a warning.
 pub(super) async fn texture(material: &PaperMaterial, retained: &[layer_core::Image], localization: &layer_ui::Localizer) -> (Option<layer_core::TextureSource>, Option<String>) {
     let PaperMaterial::Stored { id, fallback } = material else { return (material.fallback(), None) };
     match (layer_ui::paper_library::paper_image_id(id), load(id, retained, localization).await) {
-        (Some(parent), Ok(image)) => (Some(layer_core::TextureSource::Image(layer_core::Image::with_id(parent, Arc::new(image)))), None),
+        (Some(parent), Ok((image, _))) => (Some(layer_core::TextureSource::Image(layer_core::Image::with_id(parent, Arc::new(image)))), None),
         _ => (fallback.clone(), Some(layer_ui::file_open_failure(localization, &format!("{id}.png")))),
     }
 }
@@ -178,7 +242,10 @@ async fn run(capture: &PaperCapture, file: JsValue, localization: &layer_ui::Loc
     let none = js_sys::Array::new;
     Ok(match &capture.action {
         None => PaperResult::Entries(entries(&library(serde_json::json!({"operation": "list"}), none(),None, localization).await?)?),
-        Some(PaperRequest::Load { id }) => PaperResult::Loaded(id.clone(), load(id, &capture.retained, localization).await?),
+        Some(PaperRequest::Load { id }) => {
+            let (source, mask) = load(id, &capture.retained, localization).await?;
+            PaperResult::Loaded(id.clone(), source, mask)
+        }
         Some(PaperRequest::Import { layer }) => {
             let failed = || PaperLibraryError::Unsupported.message(localization);
             if file.is_null() || file.is_undefined() { return Err(failed()); }
@@ -189,8 +256,9 @@ async fn run(capture: &PaperCapture, file: JsValue, localization: &layer_ui::Loc
             let reply=library(serde_json::json!({"operation":"import","name":name}),none(),Some(file),localization).await?;
             let metadata = js_sys::Reflect::get(&reply, &js("metadata")).map_err(|_| failed())?;
             let id = js_sys::Reflect::get(&metadata, &js("id")).ok().and_then(|id| id.as_string()).ok_or_else(failed)?;
-            let image = layer_ui::paper_library::canonical_source(&id, paper(&reply)?, &capture.retained)?;
-            PaperResult::Imported(*layer, id, image, entries(&reply)?)
+            let (source, mask) = paper(&reply)?;
+            let image = layer_ui::paper_library::canonical_source(&id, source, &capture.retained)?;
+            PaperResult::Imported(*layer, id, image, mask, entries(&reply)?)
         }
         Some(PaperRequest::Add { name, .. }) => {
             let image = capture.image.as_ref().ok_or_else(|| PaperLibraryError::Unsupported.message(localization))?;

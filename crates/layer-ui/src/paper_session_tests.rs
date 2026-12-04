@@ -343,7 +343,7 @@ fn library_papers_load_when_chosen_and_new_drawings_remember_them() {
     s.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "texture".into(), value: layer_core::EffectValue::Choice(first_imported()) } }).unwrap();
     assert_eq!(paper_requests(&s), [PaperRequest::Load { id: id.clone() }]);
     assert_eq!(s.engine.checkpoint(), checkpoint, "nothing changes until the paper is read");
-    s.paper_loaded(&id, image.clone()).unwrap();
+    s.paper_loaded(&id, image.clone(), None).unwrap();
     let layer_core::TextureSource::Image(applied) = s.engine.document().paper(None).texture else { panic!("an image paper") };
     assert_eq!(*applied.storage().as_ref(), image);
     assert_eq!(applied.id(), crate::paper_library::paper_image_id(&id).unwrap());
@@ -361,7 +361,7 @@ fn library_papers_load_when_chosen_and_new_drawings_remember_them() {
     let imported = gray_paper(90);
     let imported_id = paper_identity(&imported).unwrap();
     let entries = vec![entry, PaperEntry { id: imported_id.clone(), name: "linen scan".into(), bytes: 64, preview: vec![90; 96 * 96].into() }];
-    s.paper_imported(Some(layer), entries.clone(), &imported_id, imported).unwrap();
+    s.paper_imported(None, Some(layer), entries.clone(), &imported_id, imported, None).unwrap();
     assert_eq!(paper_control(&s, "texture").value, layer_core::EffectValue::Choice(first_imported() + 1));
     assert_eq!(s.state.settings.new_document.paper.as_deref(), Some(imported_id.as_str()));
     assert!(matches!(s.new_drawing_paper(), Some(layer_core::TextureSource::Image(_))));
@@ -401,9 +401,9 @@ fn paper_rows_name_their_texture_and_previews_resolve_by_identity() {
     let image = gray_paper(40);
     let id = paper_identity(&image).unwrap();
     s.set_paper_library(vec![PaperEntry { id: id.clone(), name: "scan".into(), bytes: 64, preview: vec![7; 96 * 96].into() }]).unwrap();
-    s.paper_loaded(&id, image).unwrap();
+    s.paper_loaded(&id, image, None).unwrap();
     s.dispatch(UiAction::Effect { action: EffectAction::Set { layer, key: "texture".into(), value: layer_core::EffectValue::Choice(first_imported()) } }).unwrap();
-    s.paper_loaded(&id, gray_paper(40)).unwrap();
+    s.paper_loaded(&id, gray_paper(40), None).unwrap();
     assert_eq!(row(&s), crate::LayerPaper { id: Some(id.as_str().into()), label: "scan".into(), editable: true });
     assert_eq!(s.paper_preview(&id).as_deref(), Some(&[7; 96 * 96][..]));
     s.set_paper_library(Vec::new()).unwrap();
@@ -433,7 +433,7 @@ fn a_late_library_read_cannot_replace_a_newer_paper_choice() {
             let document = s.engine.document().clone();
             let mark = s.engine.checkpoint();
             let modified = s.state.document_file.modified;
-            s.paper_loaded(&id,image).unwrap();
+            s.paper_loaded(&id,image,None).unwrap();
             s.dispatch(UiAction::CompleteRequest { id:request,error:None }).unwrap();
             assert_live_artwork_eq(s.engine.document(),&document);
             assert_eq!(s.engine.checkpoint(),mark,"the stale read must not add history");
@@ -455,7 +455,7 @@ fn scaling_paper_preserves_the_pending_library_choice() {
         s.set_paper_library(vec![PaperEntry { id:id.clone(),name:"linen scan".into(),bytes:64,preview:vec![90;96 * 96].into() }]).unwrap();
         s.dispatch(UiAction::Effect { action:EffectAction::Set {layer,key:"texture".into(),value:layer_core::EffectValue::Choice(first_imported())} }).unwrap();
         s.dispatch(UiAction::Effect { action:EffectAction::Number {layer,key:"scale".into(),operation:NumericOperation::Value {value:1.5}} }).unwrap();
-        s.paper_loaded(&id,image.clone()).unwrap();
+        s.paper_loaded(&id,image.clone(),None).unwrap();
         assert_eq!(*s.paper_image(layer).unwrap(),image);
         assert!((paper_scale(&s)-1.5).abs()<1e-4);
     }
@@ -469,18 +469,18 @@ fn imported_and_loaded_papers_save_the_remembered_paper_through_host_requests() 
         s.dispatch(UiAction::SelectLayer {id:layer}).unwrap();
         let image=gray_paper(90);let id=paper_identity(&image).unwrap();
         let entry=PaperEntry {id:id.clone(),name:"linen scan".into(),bytes:64,preview:vec![90;96 * 96].into()};
-        if imported { s.paper_imported(Some(layer),vec![entry],&id,image).unwrap(); }
+        if imported { s.paper_imported(None,Some(layer),vec![entry],&id,image,None).unwrap(); }
         else {
             s.set_paper_library(vec![entry]).unwrap();
             s.dispatch(UiAction::Effect {action:EffectAction::Set {layer,key:"texture".into(),value:layer_core::EffectValue::Choice(first_imported())}}).unwrap();
-            s.paper_loaded(&id,image).unwrap();
+            s.paper_loaded(&id,image,None).unwrap();
         }
         assert_eq!(s.state.requests.iter().filter(|request|matches!(&request.kind,
             HostRequestKind::SaveSettings {settings} if settings.new_document.paper.as_deref()==Some(id.as_str()))).count(),1,
             "async adoption must enqueue exactly one save containing the adopted paper identity");
         let mark=s.engine.checkpoint();
         let saves=s.state.requests.iter().filter(|request|matches!(request.kind,HostRequestKind::SaveSettings {..})).count();
-        s.paper_loaded(&id,gray_paper(90)).unwrap();
+        s.paper_loaded(&id,gray_paper(90),None).unwrap();
         assert_eq!(s.engine.checkpoint(),mark);
         assert_eq!(s.state.requests.iter().filter(|request|matches!(request.kind,HostRequestKind::SaveSettings {..})).count(),saves,
             "cache-only reads must not request redundant preference writes");
@@ -499,7 +499,7 @@ fn late_remembered_library_loading_preserves_the_existing_startup_stroke() {
         let request=s.state.requests.iter().find(|request|matches!(&request.kind,HostRequestKind::Paper {..})).unwrap().id;
         stroke(&mut s,10);assert!(s.engine.can_undo());
         let before=s.engine.document().clone();let mark=s.engine.checkpoint();let modified=s.state.document_file.modified;
-        s.paper_loaded(&id,image.clone()).unwrap();s.dispatch(UiAction::CompleteRequest {id:request,error:None}).unwrap();
+        s.paper_loaded(&id,image.clone(),None).unwrap();s.dispatch(UiAction::CompleteRequest {id:request,error:None}).unwrap();
         assert_live_artwork_eq(s.engine.document(),&before);assert_eq!(s.engine.checkpoint(),mark);
         assert_eq!(s.state.document_file.modified,modified);assert!(!s.state.requests.iter().any(|item|item.id==request));
         let Some(layer_core::TextureSource::Image(warmed))=s.new_drawing_paper() else {panic!("remembered image is available only to subsequent new drawings")};
@@ -513,7 +513,7 @@ fn recovery_keeps_its_authored_paper_when_the_initial_default_was_prepared_from_
     use std::sync::Arc;
     let mut source=session(Platform::Mac);let source_layer=paper_layer(&source);
     let authored=gray_paper(90);let authored_id=paper_identity(&authored).unwrap();
-    source.paper_imported(Some(source_layer),vec![],&authored_id,authored.clone()).unwrap();
+    source.paper_imported(None,Some(source_layer),vec![],&authored_id,authored.clone(),None).unwrap();
     source.frame(1,1).unwrap();
     let expected=source.engine.document().clone();let mark=source.engine.checkpoint();
     let saved=crate::session_recovery::tests::checkpoint(&source);
@@ -529,7 +529,7 @@ fn recovery_keeps_its_authored_paper_when_the_initial_default_was_prepared_from_
     restored.frame(0,0).unwrap();restored.restore_session(recovery,false,None).unwrap();
     restored.inherit_window_state(&initial).unwrap();
     restored.set_paper_library(vec![PaperEntry {id:id.clone(),name:"Cotton".into(),bytes:64,preview:vec![10;96 * 96].into()}]).unwrap();
-    restored.paper_loaded(&id,remembered).unwrap();
+    restored.paper_loaded(&id,remembered,None).unwrap();
     assert_live_artwork_eq(restored.engine.document(),&expected);assert_eq!(restored.engine.checkpoint(),mark);
     let layer_core::TextureSource::Image(actual)=restored.engine.document().paper(None).texture else {panic!("recovered authored image")};
     assert_eq!(*actual.storage().as_ref(),authored);
@@ -545,7 +545,7 @@ fn deleted_and_readded_paper_reuses_retained_history_source_after_reload() {
         let initial = s.engine.document().clone(); let initial_checkpoint = s.engine.checkpoint();
         let source = gray_paper(37); let id = paper_identity(&source).unwrap();
         let entry = PaperEntry { id:id.clone(),name:"Cotton".into(),bytes:64,preview:vec![128;96 * 96].into() };
-        s.paper_imported(Some(layer),vec![entry.clone()],&id,source.clone()).unwrap();
+        s.paper_imported(None,Some(layer),vec![entry.clone()],&id,source.clone(),None).unwrap();
         let imported = s.engine.document().clone(); let imported_checkpoint = s.engine.checkpoint();
         s.set_paper_library(Vec::new()).unwrap();
         s.dispatch(UiAction::Effect { action:EffectAction::AddPaper { layer } }).unwrap();
@@ -555,7 +555,7 @@ fn deleted_and_readded_paper_reuses_retained_history_source_after_reload() {
         let load = s.state.requests.iter().find(|r|matches!(&r.kind,HostRequestKind::Paper { request:crate::paper_library::PaperRequest::Load { .. } })).unwrap().id;
         let decoded = layer_core::paper::decode_png(&layer_core::paper::encode_png(&source).unwrap()).unwrap();
         assert_eq!(paper_identity(&decoded).unwrap(),id);
-        s.paper_loaded(&id,decoded).unwrap();
+        s.paper_loaded(&id,decoded,None).unwrap();
         s.dispatch(UiAction::CompleteRequest { id:load,error:None }).unwrap();
         assert_eq!(s.engine.checkpoint(),imported_checkpoint); assert_live_artwork_eq(s.engine.document(),&imported);
         s.dispatch(UiAction::Effect { action:EffectAction::Reset { layer,key:"texture".into() } }).unwrap();
@@ -591,16 +591,16 @@ fn evicted_library_paper_reuses_retained_history_source_after_reload() {
         let images = (0..4).map(|n|gray_paper(20 + n * 30)).collect::<Vec<_>>();
         let ids = images.iter().map(|image|paper_identity(image).unwrap()).collect::<Vec<_>>();
         let entries = ids.iter().enumerate().map(|(n,id)|PaperEntry { id:id.clone(),name:format!("Paper {n}"),bytes:64,preview:vec![128;96 * 96].into() }).collect::<Vec<_>>();
-        s.paper_imported(Some(layer),entries,&ids[0],images[0].clone()).unwrap();
+        s.paper_imported(None,Some(layer),entries,&ids[0],images[0].clone(),None).unwrap();
         let original = s.engine.document().clone(); let checkpoint = s.engine.checkpoint();
-        for (id,image) in ids.iter().zip(&images).skip(1) { s.paper_loaded(id,image.clone()).unwrap(); }
+        for (id,image) in ids.iter().zip(&images).skip(1) { s.paper_loaded(id,image.clone(),None).unwrap(); }
         assert!(s.papers.image(&ids[0]).is_none(),"the original three-entry strong cache still evicts");
         s.dispatch(UiAction::Effect { action:EffectAction::Reset { layer,key:"texture".into() } }).unwrap();
         let reset = s.engine.checkpoint();
         s.dispatch(UiAction::Effect { action:EffectAction::Set { layer,key:"texture".into(),value:layer_core::EffectValue::Choice(first_imported()) } }).unwrap();
         let decoded = layer_core::paper::decode_png(&layer_core::paper::encode_png(&images[0]).unwrap()).unwrap();
         assert_eq!(paper_identity(&decoded).unwrap(),ids[0]);
-        s.paper_loaded(&ids[0],decoded).expect("an evicted paper must reuse the source retained by authored history");
+        s.paper_loaded(&ids[0],decoded,None).expect("an evicted paper must reuse the source retained by authored history");
         assert_live_artwork_eq(s.engine.document(),&original);
         invoke(&mut s,CommandId::Undo); assert_eq!(s.engine.checkpoint(),reset);
         invoke(&mut s,CommandId::Undo); assert_eq!(s.engine.checkpoint(),checkpoint); assert_live_artwork_eq(s.engine.document(),&original);
@@ -622,7 +622,7 @@ fn opened_and_recovered_paper_uses_destination_owners_before_inherited_cache() {
             let entry=PaperEntry {id:id.clone(),name:"Cotton".into(),bytes:64,preview:vec![128;96 * 96].into()};
             let mut authored=session(platform);let layer=paper_layer(&authored);
             authored.dispatch(UiAction::SelectLayer {id:layer}).unwrap();
-            authored.paper_imported(Some(layer),vec![entry.clone()],&id,source.clone()).unwrap();
+            authored.paper_imported(None,Some(layer),vec![entry.clone()],&id,source.clone(),None).unwrap();
             let imported=authored.engine.document().clone();
             if mode==2 {authored.dispatch(UiAction::Effect {action:EffectAction::Reset {layer,key:"texture".into()}}).unwrap();}
             authored.frame(1,1).unwrap();
@@ -650,7 +650,7 @@ fn opened_and_recovered_paper_uses_destination_owners_before_inherited_cache() {
                 .expect("an inherited cached owner must defer to the destination editor's verified Paper worker");
             assert_eq!(paper_requests(&opened).last(),Some(&crate::paper_library::PaperRequest::Load {id:id.clone()}));
             assert_eq!(opened.engine.checkpoint(),checkpoint);assert_live_artwork_eq(opened.engine.document(),&baseline);
-            opened.paper_loaded(&id,source.clone()).unwrap();
+            opened.paper_loaded(&id,source.clone(),None).unwrap();
             assert_eq!(portable(opened.engine.document()),portable(&imported));
             let applied=opened.engine.document().clone();
             if mode==2 {
@@ -674,7 +674,7 @@ fn a_library_import_from_new_drawing_becomes_its_paper_without_changing_the_draw
     let image = gray_paper(70);
     let id = paper_identity(&image).unwrap();
     let entry = PaperEntry { id: id.clone(), name: "Cotton".into(), bytes: 64, preview: vec![70; 96 * 96].into() };
-    s.paper_imported(None, vec![entry], &id, image).unwrap();
+    s.paper_imported(None, None, vec![entry], &id, image, None).unwrap();
     let Some(NewDrawingDrawerView::Paper { tiles, .. }) = s.state.new_drawing.clone().unwrap().drawer else { panic!("the paper drawer") };
     assert!(tiles.iter().any(|tile| tile.selected && tile.id.as_deref() == Some(id.as_str()) && tile.label.as_ref() == "Cotton"));
     assert_eq!(s.engine.checkpoint(), checkpoint);

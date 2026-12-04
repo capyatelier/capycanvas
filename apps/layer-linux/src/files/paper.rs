@@ -94,7 +94,7 @@ fn import(directory: PathBuf, path: PathBuf) -> Result<(String, layer_core::colo
     layer_host::papers::import(&directory, source, &name, &|| false)
 }
 
-pub(crate) async fn run(w: &Rc<Workspace>, request: PaperRequest) -> Result<(), String> {
+pub(crate) async fn run(w: &Rc<Workspace>, request_id: Option<u32>, request: PaperRequest) -> Result<(), String> {
     let directory = directory(w)?;
     let failed = |w: &Rc<Workspace>, error: PaperLibraryError| error.message(&w.localization());
     let worker = || "Paper library worker failed".to_string();
@@ -102,19 +102,22 @@ pub(crate) async fn run(w: &Rc<Workspace>, request: PaperRequest) -> Result<(), 
     match request {
         PaperRequest::Import { layer } => {
             let Some(path) = choose_image(w).await? else { return Ok(()) };
-            let (id, image, entries) = gio::spawn_blocking(move || {
+            let (id, image, mask, entries) = gio::spawn_blocking(move || {
                 let (id,image,entries)=import(directory,path)?;
                 let image=layer_host::papers::canonical_source(&id,image,&retained)?;
-                Ok::<_,PaperLibraryError>((id,image,entries))
+                let mask=layer_ui::paper_library::texture_mask(&image);
+                Ok::<_,PaperLibraryError>((id,image,mask,entries))
             }).await.map_err(|_| worker())?.map_err(|e| failed(w, e))?;
-            apply(w, |session| session.paper_imported(layer, entries, &id, image))
+            apply(w, |session| session.paper_imported(request_id, layer, entries, &id, image, mask))
         }
         PaperRequest::Load { id } => {
             let read = id.clone();
-            let image = gio::spawn_blocking(move || {
-                layer_host::papers::canonical_source(&read,layer_host::papers::load(&directory,&read)?,&retained)
+            let (image, mask) = gio::spawn_blocking(move || {
+                let image=layer_host::papers::canonical_source(&read,layer_host::papers::load(&directory,&read)?,&retained)?;
+                let mask=layer_ui::paper_library::texture_mask(&image);
+                Ok::<_,String>((image,mask))
             }).await.map_err(|_| worker())??;
-            apply(w, |session| session.paper_loaded(&id, image))
+            apply(w, |session| session.paper_loaded(&id, image, mask))
         }
         PaperRequest::Add { layer, name } => {
             let image = w.gpu.borrow().as_ref().and_then(|gpu| gpu.session.paper_image(layer)).ok_or_else(worker)?;
@@ -133,7 +136,7 @@ pub(crate) async fn run(w: &Rc<Workspace>, request: PaperRequest) -> Result<(), 
             let Some(path) = choose_tip_image(w).await? else { return Ok(()) };
             let (id, width, height, pixels, entries) = gio::spawn_blocking(move || import_tip(directory, path))
                 .await.map_err(|_| worker())?.map_err(|e| failed(w, e))?;
-            apply(w, |session| session.tip_imported(entries, &id, width, height, pixels))
+            apply(w, |session| session.tip_imported(request_id, entries, &id, width, height, pixels))
         }
         PaperRequest::LoadTip { id } => {
             let read = id.clone();

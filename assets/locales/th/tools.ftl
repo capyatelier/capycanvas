@@ -363,3 +363,6 @@ brush-settings-type-watercolor = สีน้ำ
 brush-settings-type-blender = เกลี่ยสี
 brush-settings-type-liquify = ปรับรูปทรง
 brush-settings-type-dropped = เปลี่ยนเป็น { $type } แล้ว ตัดออก: { $dropped }
+brush-settings-texture-image = รูปภาพ
+brush-settings-texture-canvas-paper = กระดาษผืนผ้าใบ
+brush-settings-texture-import = นำเข้ารูปพื้นผิว

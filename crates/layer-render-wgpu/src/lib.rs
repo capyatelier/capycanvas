@@ -2066,20 +2066,41 @@ impl WgpuRasterizer {
             .ok_or_else(|| GpuRasterError::MissingBrushMask(id.clone()))
     }
 
+    pub(crate) fn grain_paper_binding(
+        style: &layer_render::DabStyle,
+    ) -> Option<layer_core::paper::PaperBinding> {
+        let grain = style.grain.as_ref()?;
+        match &grain.texture {
+            None => style.paper.clone(),
+            Some(asset) => {
+                let id = layer_core::paper::paper_id_from_asset(&asset.0)?;
+                let texture = layer_core::paper::built_in_paper(id)?.texture.clone()?;
+                let (mapping, target_offset) = match &style.paper {
+                    Some(binding) => (binding.surface.mapping, binding.target_offset),
+                    None => (
+                        layer_core::paper::reference(
+                            [1024, 1024],
+                            [layer_core::paper::DEFAULT_PAPER_PPI; 2],
+                        )
+                        .mapping,
+                        [0; 2],
+                    ),
+                };
+                Some(layer_core::paper::PaperBinding {
+                    surface: Arc::new(layer_core::paper::PaperSurface { texture, mapping }),
+                    target_offset,
+                })
+            }
+        }
+    }
+
     fn texture_set_key(style: &layer_render::DabStyle) -> TextureSetKey {
         let white = AssetId::from(WHITE_MASK_ASSET);
         let primary = style.tip.primary_asset().cloned().unwrap_or_else(|| white.clone());
-        let grain = style
-            .grain
+        let grain = Self::grain_paper_binding(style)
             .as_ref()
-            .and_then(|g| g.texture.clone())
-            .or_else(|| {
-                style
-                    .grain
-                    .as_ref()
-                    .and(style.paper.as_ref())
-                    .and_then(paper::PaperTile::id_for)
-            })
+            .and_then(paper::PaperTile::id_for)
+            .or_else(|| style.grain.as_ref().and_then(|g| g.texture.clone()))
             .unwrap_or_else(|| white.clone());
         if style.contact.is_some_and(|c| c.bristles.is_some()) {
             return TextureSetKey {
@@ -2092,11 +2113,8 @@ impl WgpuRasterizer {
     }
 
     fn prepare_paper(&mut self, style: &layer_render::DabStyle, priority: startup::Class) -> Result<(), GpuRasterError> {
-        let (Some(g), Some(binding)) = (style.grain.as_ref(), &style.paper) else { return Ok(()) };
-        if g.texture.is_some() {
-            return Ok(());
-        }
-        self.prepare_paper_binding(binding, priority)
+        let Some(binding) = Self::grain_paper_binding(style) else { return Ok(()) };
+        self.prepare_paper_binding(&binding, priority)
     }
 
     fn prepare_paper_binding(&mut self, binding: &layer_core::paper::PaperBinding, priority: startup::Class) -> Result<(), GpuRasterError> {
@@ -2108,18 +2126,32 @@ impl WgpuRasterizer {
 
     fn paper_ready(&mut self, style: &layer_render::DabStyle, priority: startup::Class) -> Result<bool, GpuRasterError> {
         self.prepare_paper(style, priority)?;
-        if style.grain.as_ref().is_some_and(|g| g.texture.is_some()) {
-            return Ok(true);
-        }
-        Ok(style.grain.as_ref().and(style.paper.as_ref()).and_then(paper::PaperTile::id_for).is_none_or(|id| self.papers.view(&id).is_some()))
+        Ok(Self::grain_paper_binding(style)
+            .as_ref()
+            .and_then(paper::PaperTile::id_for)
+            .is_none_or(|id| self.papers.view(&id).is_some()))
     }
 
     fn paper_style(&self, style: &layer_render::DabStyle) -> (paper::Grain, f32) {
         let key = Self::texture_set_key(style);
-        style.grain.as_ref().and(style.paper.as_ref()).and_then(|binding| {
-            let tile = paper::PaperTile::new(&binding.surface).ok()?;
-            Some((tile.grain(binding), self.texture_sets.iter().find(|set| set.key == key)?.relief))
-        }).unwrap_or((paper::Grain::FLAT, 1.))
+        if let Some(binding) = Self::grain_paper_binding(style)
+            && let Ok(tile) = paper::PaperTile::new(&binding.surface)
+            && let Some(set) = self.texture_sets.iter().find(|set| set.key == key)
+        {
+            return (tile.grain(&binding), set.relief);
+        }
+        if let Some(asset) = style.grain.as_ref().and_then(|g| g.texture.as_ref())
+            && let Ok(mask) = self.mask(asset)
+        {
+            return (
+                paper::Grain {
+                    tile: [mask.extent[0].max(1) as f32, mask.extent[1].max(1) as f32, 0., 0.],
+                    axes: [1., 0., 0., 1.],
+                },
+                1.,
+            );
+        }
+        (paper::Grain::FLAT, 1.)
     }
 
     fn paper_shade(&self) -> Option<(&wgpu::TextureView, [f32; 24], bool)> {

@@ -364,3 +364,6 @@ brush-settings-type-watercolor = 水彩
 brush-settings-type-blender = ブレンダー
 brush-settings-type-liquify = ゆがみ
 brush-settings-type-dropped = { $type }に切り替えました。除外: { $dropped }。
+brush-settings-texture-image = 画像
+brush-settings-texture-canvas-paper = キャンバスの紙
+brush-settings-texture-import = テクスチャ画像を読み込む

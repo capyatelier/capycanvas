@@ -230,7 +230,7 @@ impl Workspace {
                                     crate::preferences::export_keymap(&w, name, text).await
                                 }
                                 HostRequestKind::ImportKeymap => crate::preferences::import_keymap(&w).await,
-                                HostRequestKind::Paper { request } => paper::run(&w, request).await,
+                                HostRequestKind::Paper { request: paper_request } => paper::run(&w, Some(request.id), paper_request).await,
                                 HostRequestKind::Document { .. } | HostRequestKind::Workspace { .. } => {
                                     unreachable!()
                                 }

@@ -338,6 +338,11 @@ fn complete_editing(english:&Localizer)->EditingState {
                 order: layer_core::BrushTipOrder::Reverse,
             }).unwrap();
         }
+        if crate::tool_settings::reads_texture(&defaults) {
+            editing.tools.set_texture(id, crate::SavedBrushTexture::Image {
+                asset: layer_core::paper::paper_asset_id("burlap"),
+            }).unwrap();
+        }
         editing.tools.set_curve(id,crate::PenInput::Pressure,vec![[0.,0.],[0.4,0.75],[1.,1.]]).unwrap();
         editing.tools.panel.insert(id,controls.iter().map(|control| control.id.to_owned()).rev().take(1).collect());
         editing.tools.remember(id);

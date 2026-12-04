@@ -4,8 +4,8 @@ use std::{io::BufReader, path::PathBuf, sync::{Arc, atomic::AtomicBool, mpsc}};
 
 enum Outcome {
     Entries(Vec<PaperEntry>),
-    Loaded(String, layer_core::color::source::SourceImage),
-    Imported(Option<u64>, String, layer_core::color::source::SourceImage, Vec<PaperEntry>),
+    Loaded(String, layer_core::color::source::SourceImage, Option<layer_ui::paper_library::TextureMask>),
+    Imported(Option<u64>, String, layer_core::color::source::SourceImage, Option<layer_ui::paper_library::TextureMask>, Vec<PaperEntry>),
 }
 struct Pending {
     epoch: u64,
@@ -71,7 +71,8 @@ impl Service {
             let prepared = batch.take_sources(false)?;
             let (_, source) = prepared.first().ok_or(PaperLibraryError::Unsupported)?;
             let (id, image, entries) = layer_host::papers::import(&directory, source, &name, &|| false)?;
-            Ok(Outcome::Imported(layer, id, image, entries))
+            let mask = layer_ui::paper_library::texture_mask(&image);
+            Ok(Outcome::Imported(layer, id, image, mask, entries))
         })?;
         host.invalidate_snapshot();
         Ok(())
@@ -80,7 +81,11 @@ impl Service {
         let directory = crate::storage::roots()?.papers();
         let image = match request { PaperRequest::Add { layer, .. } => host.session.paper_image(layer), _ => None };
         self.start(host, Some(id), move || Ok(match request {
-            PaperRequest::Load { id } => Outcome::Loaded(id.clone(), layer_host::papers::load(&directory, &id)?),
+            PaperRequest::Load { id } => {
+                let image = layer_host::papers::load(&directory, &id)?;
+                let mask = layer_ui::paper_library::texture_mask(&image);
+                Outcome::Loaded(id.clone(), image, mask)
+            }
             PaperRequest::Add { name, .. } => {
                 let image = image.ok_or(PaperLibraryError::Unsupported)?;
                 Outcome::Entries(layer_host::papers::store(&directory, &image, &name)?.1)
@@ -102,21 +107,21 @@ impl Service {
             let pending = self.pending.take().unwrap();
             let current = pending.epoch == host.session.state().document_file.epoch;
             let accepted = pending.request.is_none_or(|id| current && host.session.state().requests.iter().any(|request| request.id == id));
-            if let Some(id) = pending.request.filter(|_| accepted) {
-                host.dispatch(UiAction::CompleteRequest { id, error:None })?;
-            }
             let change = match result {
                 Ok(Outcome::Entries(entries)) => host.session.set_paper_library(entries).map(|_| ()),
-                Ok(Outcome::Loaded(id, image)) if accepted => host.session.paper_loaded(&id, image).map(|_| ()),
+                Ok(Outcome::Loaded(id, image, mask)) if accepted => host.session.paper_loaded(&id, image, mask).map(|_| ()),
                 Ok(Outcome::Loaded(..)) => Ok(()),
-                Ok(Outcome::Imported(layer, id, image, entries)) => {
+                Ok(Outcome::Imported(layer, id, image, mask, entries)) => {
                     if accepted {
-                        host.session.paper_imported(layer, entries, &id, image).map(|_| ())
+                        host.session.paper_imported(pending.request, layer, entries, &id, image, mask).map(|_| ())
                     } else { host.session.set_paper_library(entries).map(|_| ()) }
                 }
                 Err(error) if accepted => Err(error.message(host.session.localization())),
                 Err(_) => Ok(()),
             };
+            if let Some(id) = pending.request.filter(|_| accepted) {
+                host.dispatch(UiAction::CompleteRequest { id, error:None })?;
+            }
             self.generation = self.generation.wrapping_add(1);
             if let Err(error) = change { host.error = Some(error); }
             host.invalidate_snapshot();
@@ -208,7 +213,8 @@ mod tests {
         let mut replacement = new_host();replacement.session.inherit_window_state(&host.session).unwrap();host = replacement;
         let paper = host.session.engine().document().paper(None).texture.clone();
         let checkpoint = host.session.engine().checkpoint();let generation = service.status()["generation"].clone();
-        send.send(Ok(Outcome::Imported(Some(layer), id.clone(), image, vec![entry]))).unwrap();service.poll(&mut host).unwrap();
+        let mask = layer_ui::paper_library::texture_mask(&image);
+        send.send(Ok(Outcome::Imported(Some(layer), id.clone(), image, mask, vec![entry]))).unwrap();service.poll(&mut host).unwrap();
         assert_ne!(service.status()["generation"], generation);
         assert!(host.session.paper_preview(&id).is_some());
         assert_eq!(host.session.engine().checkpoint(), checkpoint);
@@ -232,7 +238,8 @@ mod tests {
         let send = pending(&mut service, &host, None);let image = gray();
         let id = layer_ui::paper_library::paper_identity(&image).unwrap();
         let entry = PaperEntry { id:id.clone(), name:"Library scan".into(), bytes:64, preview:vec![127; 96*96].into() };
-        send.send(Ok(Outcome::Imported(None, id.clone(), image, vec![entry]))).unwrap();service.poll(&mut host).unwrap();
+        let mask = layer_ui::paper_library::texture_mask(&image);
+        send.send(Ok(Outcome::Imported(None, id.clone(), image, mask, vec![entry]))).unwrap();service.poll(&mut host).unwrap();
         let Some(layer_ui::NewDrawingDrawerView::Paper { tiles, .. }) = host.session.new_drawing_view().unwrap().drawer.clone() else { panic!("Paper drawer closed") };
         let picked = tiles.iter().find(|tile| tile.selected).unwrap();
         assert_eq!((picked.id.as_deref(), picked.label.as_ref()), (Some(id.as_str()), "Library scan"));

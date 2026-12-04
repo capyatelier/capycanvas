@@ -164,10 +164,31 @@ pub fn canonical_source(id: &str, source: SourceImage, retained: &[Image]) -> Re
     Ok(source)
 }
 
+pub type TextureMask = (u32, u32, Arc<[u8]>);
+
+pub fn texture_mask(image: &SourceImage) -> Option<TextureMask> {
+    let [width, height] = image.extent;
+    if width == 0
+        || height == 0
+        || image.interpretation.channels != layer_core::color::source::SourceChannels::Gray
+        || image.interpretation.depth != layer_core::color::SampleDepth::U8
+    {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity((width as usize).saturating_mul(height as usize));
+    let mut rows = image.rows();
+    let mut row = vec![0u8; image.row_bytes()];
+    for y in 0..height {
+        rows.read(y, &mut row).ok()?;
+        pixels.extend_from_slice(&row[..width as usize]);
+    }
+    Some((width, height, pixels.into()))
+}
+
 pub enum PaperResult {
     Entries(Vec<PaperEntry>),
-    Loaded(String, SourceImage),
-    Imported(Option<u64>, String, SourceImage, Vec<PaperEntry>),
+    Loaded(String, SourceImage, Option<TextureMask>),
+    Imported(Option<u64>, String, SourceImage, Option<TextureMask>, Vec<PaperEntry>),
     TipEntries(Vec<PaperEntry>),
     TipLoaded(String, u32, u32, Vec<u8>),
     TipImported(String, u32, u32, Vec<u8>, Vec<PaperEntry>),
@@ -205,14 +226,14 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
         let current = capture.epoch == self.state().document_file.epoch && capture.document == self.engine().document().artwork.id;
         let applied = match result {
             Ok(PaperResult::Entries(entries)) => self.set_paper_library(entries).map(Some),
-            Ok(PaperResult::Loaded(id, image)) if !cancelled => self.paper_loaded(&id, image).map(Some),
+            Ok(PaperResult::Loaded(id, image, mask)) if !cancelled => self.paper_loaded(&id, image, mask).map(Some),
             Ok(PaperResult::Loaded(..)) => Ok(None),
-            Ok(PaperResult::Imported(layer, id, image, entries)) if current && !cancelled => self.paper_imported(layer, entries, &id, image).map(Some),
-            Ok(PaperResult::Imported(_, _, _, entries)) => self.set_paper_library(entries).map(Some),
+            Ok(PaperResult::Imported(layer, id, image, mask, entries)) if current && !cancelled => self.paper_imported(capture.request, layer, entries, &id, image, mask).map(Some),
+            Ok(PaperResult::Imported(_, _, _, _, entries)) => self.set_paper_library(entries).map(Some),
             Ok(PaperResult::TipEntries(entries)) => self.set_tip_library(entries).map(Some),
             Ok(PaperResult::TipLoaded(id, width, height, pixels)) if !cancelled => self.tip_loaded(&id, width, height, pixels).map(Some),
             Ok(PaperResult::TipLoaded(..)) => Ok(None),
-            Ok(PaperResult::TipImported(id, width, height, pixels, entries)) if !cancelled => self.tip_imported(entries, &id, width, height, pixels).map(Some),
+            Ok(PaperResult::TipImported(id, width, height, pixels, entries)) if !cancelled => self.tip_imported(capture.request, entries, &id, width, height, pixels).map(Some),
             Ok(PaperResult::TipImported(_, _, _, _, entries)) => self.set_tip_library(entries).map(Some),
             Err(_) if cancelled => Ok(None),
             Err(error) => Err(error),
@@ -249,6 +270,12 @@ fn builtin_tip_previews() -> &'static [BuiltinTipPreview] {
     })
 }
 
+pub(crate) enum BrushImportTarget {
+    Apply(u32),
+    Stale,
+    Other,
+}
+
 #[derive(Default)]
 pub(crate) struct PaperLibrary {
     pub entries: Option<Vec<PaperEntry>>,
@@ -257,9 +284,16 @@ pub(crate) struct PaperLibrary {
     pub pending: Option<PendingPaper>,
     pub prepared_default: Option<String>,
     pub tip_entries: Option<Vec<PaperEntry>>,
-    tips: BTreeMap<String, (u32, u32, Arc<[u8]>)>,
+    tips: BTreeMap<String, TextureMask>,
+    textures: BTreeMap<String, TextureMask>,
     pub uploaded_tips: std::collections::BTreeSet<String>,
     pub requested_tips: std::collections::BTreeSet<String>,
+    pub uploaded_textures: std::collections::BTreeSet<String>,
+    pub requested_textures: std::collections::BTreeSet<String>,
+    pending_tip_imports: BTreeMap<u32, u32>,
+    latest_tip_import: BTreeMap<u32, u32>,
+    pending_texture_imports: BTreeMap<u32, u32>,
+    latest_texture_import: BTreeMap<u32, u32>,
 }
 impl PaperLibrary {
     pub fn inherit(&mut self, previous: &Self) {
@@ -273,13 +307,68 @@ impl PaperLibrary {
         self.prepared_default.clone_from(&previous.prepared_default);
         self.tip_entries.clone_from(&previous.tip_entries);
         self.tips.clone_from(&previous.tips);
+        self.textures.clone_from(&previous.textures);
         self.uploaded_tips.clear();
         self.requested_tips.clear();
+        self.uploaded_textures.clear();
+        self.requested_textures.clear();
+        self.pending_tip_imports.clone_from(&previous.pending_tip_imports);
+        self.latest_tip_import.clone_from(&previous.latest_tip_import);
+        self.pending_texture_imports.clone_from(&previous.pending_texture_imports);
+        self.latest_texture_import.clone_from(&previous.latest_texture_import);
+    }
+    pub fn record_tip_import(&mut self, request: u32, brush: u32) {
+        self.pending_tip_imports.insert(request, brush);
+        self.latest_tip_import.insert(brush, request);
+    }
+    pub fn record_texture_import(&mut self, request: u32, brush: u32) {
+        self.pending_texture_imports.insert(request, brush);
+        self.latest_texture_import.insert(brush, request);
+    }
+    pub fn take_tip_import(&mut self, request: Option<u32>) -> BrushImportTarget {
+        let Some(request) = request else {
+            return BrushImportTarget::Stale;
+        };
+        let Some(brush) = self.pending_tip_imports.remove(&request) else {
+            return BrushImportTarget::Stale;
+        };
+        if self.latest_tip_import.get(&brush) == Some(&request) {
+            self.latest_tip_import.remove(&brush);
+            BrushImportTarget::Apply(brush)
+        } else {
+            BrushImportTarget::Stale
+        }
+    }
+    pub fn take_texture_import(&mut self, request: Option<u32>) -> BrushImportTarget {
+        let Some(request) = request else {
+            return BrushImportTarget::Other;
+        };
+        let Some(brush) = self.pending_texture_imports.remove(&request) else {
+            return BrushImportTarget::Other;
+        };
+        if self.latest_texture_import.get(&brush) == Some(&request) {
+            self.latest_texture_import.remove(&brush);
+            BrushImportTarget::Apply(brush)
+        } else {
+            BrushImportTarget::Stale
+        }
+    }
+    pub fn retire_import(&mut self, request: u32) {
+        if let Some(brush) = self.pending_tip_imports.remove(&request)
+            && self.latest_tip_import.get(&brush) == Some(&request)
+        {
+            self.latest_tip_import.remove(&brush);
+        }
+        if let Some(brush) = self.pending_texture_imports.remove(&request)
+            && self.latest_texture_import.get(&brush) == Some(&request)
+        {
+            self.latest_texture_import.remove(&brush);
+        }
     }
     pub fn set_tip_entries(&mut self, entries: Vec<PaperEntry>) {
         self.tip_entries = Some(entries);
     }
-    pub fn keep_tip(&mut self, id: &str, width: u32, height: u32, pixels: Vec<u8>) -> Option<(u32, u32, Arc<[u8]>)> {
+    pub fn keep_tip(&mut self, id: &str, width: u32, height: u32, pixels: Vec<u8>) -> Option<TextureMask> {
         if !valid_paper_id(id) || width == 0 || height == 0
             || pixels.len() != (width as usize).saturating_mul(height as usize)
         {
@@ -290,11 +379,30 @@ impl PaperLibrary {
         self.requested_tips.remove(id);
         Some((width, height, shared))
     }
-    pub fn tip_pixels(&self, id: &str) -> Option<(u32, u32, Arc<[u8]>)> {
+    pub fn keep_texture(&mut self, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TextureMask> {
+        if !valid_paper_id(id) || width == 0 || height == 0
+            || pixels.len() != (width as usize).saturating_mul(height as usize)
+        {
+            return None;
+        }
+        self.textures.insert(id.to_string(), (width, height, pixels.clone()));
+        self.requested_textures.remove(id);
+        Some((width, height, pixels))
+    }
+    pub fn tip_pixels(&self, id: &str) -> Option<TextureMask> {
         self.tips.get(id).cloned()
+    }
+    pub fn texture_pixels(&self, id: &str) -> Option<TextureMask> {
+        self.textures.get(id).cloned()
     }
     pub fn cached_tips(&self) -> Vec<(String, u32, u32, Arc<[u8]>)> {
         self.tips
+            .iter()
+            .map(|(id, (w, h, pixels))| (id.clone(), *w, *h, pixels.clone()))
+            .collect()
+    }
+    pub fn cached_textures(&self) -> Vec<(String, u32, u32, Arc<[u8]>)> {
+        self.textures
             .iter()
             .map(|(id, (w, h, pixels))| (id.clone(), *w, *h, pixels.clone()))
             .collect()
@@ -315,6 +423,7 @@ impl PaperLibrary {
     }
     pub fn set_entries(&mut self, entries: Vec<PaperEntry>) {
         self.images.retain(|(id, _)| entries.iter().any(|entry| entry.id == *id));
+        self.textures.retain(|id, _| entries.iter().any(|entry| entry.id == *id));
         self.sources.retain(|_, source| source.strong_count() != 0);
         self.entries = Some(entries);
     }

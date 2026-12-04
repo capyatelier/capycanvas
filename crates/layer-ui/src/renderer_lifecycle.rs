@@ -358,6 +358,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn inherit_restored_window_state(&mut self, previous: &Self) -> Result<UiChange, String> {
+        self.papers.inherit(&previous.papers);
         self.restore_editing(previous.editing_state())?;
         let change = self.inherit_window_state(previous)?;
         self.switch_contacts = Default::default();

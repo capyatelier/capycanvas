@@ -4611,11 +4611,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::CompleteRequest { id, error } => {
                 self.retire_host_request(id)?;
+                self.papers.retire_import(id);
                 self.set_host_error(error);
                 (HOST, false)
             }
             UiAction::CompleteRequestFailure { id, reason } => {
                 self.retire_host_request(id)?;
+                self.papers.retire_import(id);
                 self.set_host_error_copy(Some(DocumentHostErrorCopy::HostRequest(reason)));
                 (HOST, false)
             }
@@ -6467,6 +6469,25 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_tilt_calibration();
         if mask_mode_changed { self.refresh_document(); }
         self.refresh_shortcuts(bindings_changed);
+        self.refresh_tools();
+        Ok(())
+    }
+
+    pub(super) fn reconfigure_active_brush(&mut self) -> Result<(), String> {
+        let id = self.state.brush.preset;
+        let mut brush = self.tools.brush_in(id, self.engine.document().composition().color.space)?;
+        self.prepare_brush_tips(&mut brush)?;
+        brush.diameter = self.state.brush.diameter;
+        brush.opacity = self.state.brush.opacity;
+        let tool = stroke_paint(
+            self.state.brush.tool,
+            &self.state.colors,
+            self.engine.document().composition().color.space,
+            &mut brush,
+        )?;
+        self.engine.set_brush(brush).map_err(error)?;
+        self.engine.set_paint_color(self.state.colors.definition());
+        self.engine.set_tool(tool);
         self.refresh_tools();
         Ok(())
     }
