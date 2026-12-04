@@ -132,6 +132,7 @@ impl WgpuRasterizer {
             },
         );
         self.drain_image_decodes(&mut encoder)?;
+        if self.memory_pass_due() { self.apply_frame_grants(&mut encoder); }
         let source = if source_target.is_some_and(|source| self.tiled_sources.contains_key(&source)) {
             let mut gpu = self.thumbnails.sources.take()
                 .unwrap_or_else(|| crate::source_thumbnails::SourceThumbnails::new(self));
@@ -153,6 +154,7 @@ impl WgpuRasterizer {
             Err(error) => return Err(error),
         };
         let progressed = encoder.has_work();
+        if self.memory_pass_due() { self.apply_frame_grants(&mut encoder); }
         self.uploads.finish(&encoder);
         encoder.submit(&self.queue);
         Ok(if ready {

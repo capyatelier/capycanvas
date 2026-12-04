@@ -558,7 +558,7 @@ impl WgpuRasterizer {
     pub(crate) fn reclaim_due(&self)->bool {
         self.memory.reclaim_unanswered() && self.memory.reclaiming.borrow().as_ref().is_none_or(|(epoch,batch)|*epoch<self.memory.display.handle.reclaim_epoch() || !batch.pending_with(self.preparation_wake.as_ref()))
     }
-    fn memory_pass_due(&self)->bool {
+    pub(crate) fn memory_pass_due(&self)->bool {
         self.memory.flush_external_reports();
         let display=&self.scene_tiers.display;
         display.heap().pending()!=0 || self.victims_marked() || self.memory.retired.get()!=Some([display.heap().epoch(),display.floor()])

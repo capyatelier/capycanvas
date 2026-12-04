@@ -252,6 +252,8 @@ impl WgpuRasterizer {
         let read=read(self,&mut accepted)?;
         accepted.clone().track(encoder);
         if let Some(read)=&read && !read.encode(self,encoder,crate::residency::Class::Authored)? {return Err(GpuRasterError::NotReady);}
+        if let Some(read)=&read {read.consumed(&self.source_tiles.borrow());}
+        self.source_tiles.borrow_mut().flush_retired(encoder);
         accepted.track(encoder);Ok(read.map(SourceRead::sampled))
     }
 
