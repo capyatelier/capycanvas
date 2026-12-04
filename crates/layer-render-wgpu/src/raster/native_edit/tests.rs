@@ -1600,7 +1600,7 @@ fn a_turned_paper_gives_brushes_and_fills_the_same_tooth_one_true_period_away() 
     use crate::layer_tests::paper_shade::{TURNS, turned_surface, periods, worst_shift};
     let extent = [256; 2];
     let key = TileKey { plane: layer_core::raster::RasterPlane::Color, coordinate: [0; 2] };
-    let alpha = |pixels: &BTreeMap<TileKey, Vec<u8>>| pixels[&key].chunks_exact(4).map(|pixel| f32::from(pixel[3]) / 255.).collect::<Vec<_>>();
+    let alpha = |pixels: &BTreeMap<TileKey, Vec<u8>>| pixels[&key].as_chunks::<4>().0.iter().map(|pixel| f32::from(pixel[3]) / 255.).collect::<Vec<_>>();
     for turn in TURNS {
         let painted = |target_offset: [i64; 2]| {
             let binding = layer_core::paper::PaperBinding { surface: Arc::new(turned_surface(turn)), target_offset };

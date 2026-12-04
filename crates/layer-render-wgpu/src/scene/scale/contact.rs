@@ -18,8 +18,10 @@ pub(super) struct Contact {
     stamp_committed:IdMap<[u32;2],u64>,
     stamp_preview:BTreeSet<[u32;2]>,
     stamp_signature:Option<crate::stamp::StampOverlaySignature>,
+    #[allow(clippy::type_complexity)]
     stamp_next:Option<(IdMap<[u32;2],u64>,BTreeSet<[u32;2]>,Option<crate::stamp::StampOverlaySignature>)>,
     ahead:BTreeSet<[u32;2]>,
+    #[allow(clippy::type_complexity)]
     next:Option<(crate::raster::contents::Versions,BTreeSet<[u32;2]>,BTreeSet<[u32;2]>,BTreeSet<[u32;2]>)>,
     footprints:Vec<(PixelRect,Vec<usize>)>,
     tainted:crate::IdSet<usize>,
@@ -255,6 +257,7 @@ impl Cache {
             .flat_map(|reach|pages::coordinates(reach,level)).collect();
         coordinates.into_iter().map(|coordinate|pages::bounds(coordinate,level,extent)).collect()
     }
+    #[allow(clippy::too_many_arguments)]
     fn stroke_lead(&self,scene:&Scene,view:SceneView<'_>,target:SourceTarget,wet:bool,stamp:bool,scope:&[PixelRect],from:Option<[f32;2]>)->BTreeSet<[u32;2]> {
         let Some(source)=scene.scale_sources.entries.get(&target) else {return BTreeSet::new();};
         let mut heading=self.pointer.zip(from).map_or([0.;2],|(now,from)|[now[0]-from[0],now[1]-from[1]]);
@@ -520,7 +523,7 @@ impl Cache {
                     let mut pages=self.pages.lock().unwrap();
                     wanted.iter().filter(|(id,request)|!Self::request_ready_locked(&mut pages,scene,r,*id,request)).cloned().collect()
                 };
-                prepared=!unready.is_empty();
+                prepared = !unready.is_empty();
                 for (id,request) in unready {
                     refusal=refusal.or(self.prepare_source(scene,r,packet,encoder,id,request,class,crate::frame_demand::Allowance::Fresh,budget)?.refusal);
                 }
@@ -600,6 +603,7 @@ impl Cache {
         };
         Ok(if inputs.prepare(r)? {Ok(Claimed {pages,refill,inputs})}else {Err(None)})
     }
+    #[allow(clippy::too_many_arguments)]
     fn declare_reductions(scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,frame:&Arc<SignatureFrame>,target:SourceTarget,level:u32,tiles:&BTreeSet<[u32;2]>,
         encoder:&mut submission::CommandEncoder,
     )->Result<crate::scene::sources::Inputs,GpuRasterError> {
@@ -710,6 +714,7 @@ impl Cache {
         })?;
         Ok(contact.inputs.differing(&declared))
     }
+    #[allow(clippy::type_complexity)]
     pub(super) fn compose_contact(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,
         composes:Vec<PixelRect>,retained:u64,
     )->Result<(Vec<(PixelRect,PixelRect)>,Vec<PixelRect>),GpuRasterError> {

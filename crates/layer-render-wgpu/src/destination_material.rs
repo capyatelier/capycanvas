@@ -562,6 +562,7 @@ impl WgpuRasterizer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn transport_sources(
         &mut self,
         encoder: &mut crate::submission::CommandEncoder,

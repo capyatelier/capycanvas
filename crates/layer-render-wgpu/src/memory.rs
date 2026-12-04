@@ -16,6 +16,8 @@ pub fn new_drawing_working_bytes(viewport:[u32;2],unified:bool)->u64 {
     ram.saturating_add(if unified {(3*WORKING_BYTES).saturating_add(display)}else {0})
 }
 pub(crate) const RASTER_BUFFER_BYTES: u64 = 64 * MIB;
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+type WakeSlot = Arc<std::sync::Mutex<Option<(WakeCallback, std::sync::Weak<crate::residency::Tier>)>>>;
 
 #[cfg(test)]
 #[path = "memory_tests.rs"]
@@ -92,7 +94,7 @@ pub(super) struct Memory {
     trimmed: std::cell::Cell<Option<[u64; 2]>>,
     reclaiming: std::cell::RefCell<Option<(u64, crate::residency::Batch)>>,
     retired: std::cell::Cell<Option<[u64; 2]>>,
-    wake: Arc<std::sync::Mutex<Option<(Arc<dyn Fn() + Send + Sync>, std::sync::Weak<crate::residency::Tier>)>>>,
+    wake: WakeSlot,
     resources: Arc<std::sync::atomic::AtomicU64>,
     overdraft: std::cell::RefCell<Vec<layer_core::MemoryReservation>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -142,7 +144,7 @@ impl Memory {
         let demand = Demand {floor:working,mips:0,sources:[SOURCE_WORKING_BYTES,scene::scale::SOURCE_WORKING_BYTES+working],inputs:[0;2],resources:working};
         let display = Owner::new(factory, Kind::Scene, MemoryReport { pinned_gpu_bytes: total(demand.pinned([0;5])), demand_gpu_bytes: total(demand.pinned([0;5])), optional_gpu_bytes: u64::MAX, ..Default::default() });
         let resources = Arc::new(std::sync::atomic::AtomicU64::new(display.handle.grant().gpu_bytes));
-        let wake: Arc<std::sync::Mutex<Option<(Arc<dyn Fn() + Send + Sync>, std::sync::Weak<crate::residency::Tier>)>>> = Default::default();
+        let wake: WakeSlot = Default::default();
         let forwarded = wake.clone();
         let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let declines = parked.clone();
@@ -226,13 +228,12 @@ impl Memory {
     }
     fn demand_region(&self, scene: SceneView<'_>, extent: [u32; 2], visible: PixelRect) {
         let rounded = DocRect::from(visible).aligned(PAGE_SIZE);
-        if let Some(key) = self.demand_key.take() {
-            if key.owner == scene.owner() && key.revision == scene.revision() && key.extent == extent
+        if let Some(key) = self.demand_key.take()
+            && key.owner == scene.owner() && key.revision == scene.revision() && key.extent == extent
                 && key.scope == *scene.scope().unwrap_or(&layer_core::SceneScope::All) && key.visible == rounded {
                 self.demand_key.set(Some(key));
                 return;
             }
-        }
         self.demand_key.set(Some(DemandKey {owner: scene.owner(), revision: scene.revision(), extent,
             scope: scene.scope().cloned().unwrap_or_default(), visible: rounded}));
         let visible = rounded.in_frame(extent);

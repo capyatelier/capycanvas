@@ -49,7 +49,7 @@ fn held_capture_blends_and_releases_its_device_charge_after_completion() {
         }
         held.retain_until_complete(device,&encoder);uploads.finish_raw(&encoder);renderer.queue.submit([encoder.finish()]);
         let pixels=crate::layer_tests::page_bytes(&renderer,&texture);
-        assert!(pixels.chunks_exact(4).all(|pixel|pixel.iter().zip(expected).all(|(actual,expected)|(*actual as i32-expected).abs()<=1)));
+        assert!(pixels.as_chunks::<4>().0.iter().all(|pixel|pixel.iter().zip(expected).all(|(actual,expected)|(*actual as i32-expected).abs()<=1)));
     }
     let encoder=device.create_command_encoder(&Default::default());
     held.retain_until_complete(device,&encoder);

@@ -32,8 +32,8 @@ struct TransformOutput {
 }
 
 enum CommitPage {
-    Color {target:SourceTarget,version:layer_core::raster::ContentVersion,page:LayerPage},
-    Wetness {target:SourceTarget,version:layer_core::raster::ContentVersion,page:WatercolorWetnessPage},
+    Color {target:SourceTarget,version:layer_core::raster::ContentVersion,page:Box<LayerPage>},
+    Wetness {target:SourceTarget,version:layer_core::raster::ContentVersion,page:Box<WatercolorWetnessPage>},
 }
 impl CommitPage {
     fn key(&self)->(SourceTarget,RasterPlane,[u32;2]) {
@@ -89,8 +89,8 @@ impl PreparedTransformCommit {
             r.record_raster_write(target,page.read(Some(receipt)).ok_or(GpuRasterError::Invariant("accepted input is not readable"))?.replace(&intent,receipt))?;
             let layer=r.paint_layers.iter_mut().find(|layer|layer.id==target).ok_or(GpuRasterError::Invariant("prepared adopt state is inconsistent"))?;
             match page {
-                CommitPage::Color {mut page,..}=>{page.derived=None;page.stroke_start=None;layer.pages.retain(|page|page.coordinate!=coordinate);layer.pages.push(page);}
-                CommitPage::Wetness {page,..}=>{layer.watercolor_wetness_pages.retain(|page|page.coordinate!=coordinate);layer.watercolor_wetness_pages.push(page);}
+                CommitPage::Color {mut page,..}=>{page.derived=None;page.stroke_start=None;layer.pages.retain(|page|page.coordinate!=coordinate);layer.pages.push(*page);}
+                CommitPage::Wetness {page,..}=>{layer.watercolor_wetness_pages.retain(|page|page.coordinate!=coordinate);layer.watercolor_wetness_pages.push(*page);}
             }
         }
         Ok(self.requests.into_iter().map(|(target,index,_)|(target,index)).collect())
@@ -112,7 +112,7 @@ enum Region {
     },
     Draw {
         source: SourceTarget,
-        values: [u8; resample::UNIFORM_BYTES as usize],
+        values: Box<[u8; resample::UNIFORM_BYTES as usize]>,
         sampling: [wgpu::TextureView; 2],
         destination: wgpu::TextureView,
         texels: [u32; 4],
@@ -317,13 +317,13 @@ impl PaintTransforms {
                     if channel==0 {
                         let Some(page)=layer.pages.iter().find(|page|page.coordinate==coordinate) else {return Ok(None)};
                         if page.active().read(&version,None).is_none() {return Ok(None);}
-                        result.pages.push(CommitPage::Color {target,version,page:LayerPage {coordinate,primary:page.primary.shared_storage(),
+                        result.pages.push(CommitPage::Color {target,version,page:Box::new(LayerPage {coordinate,primary:page.primary.shared_storage(),
                             secondary:page.secondary.as_ref().map(resident::Resident::shared_storage),active_secondary:page.active_secondary,
-                            primary_needs_clear:page.primary_needs_clear,stroke_start:None,derived:None}});
+                            primary_needs_clear:page.primary_needs_clear,stroke_start:None,derived:None})});
                     } else {
                         let Some(page)=layer.watercolor_wetness_pages.iter().find(|page|page.coordinate==coordinate) else {return Ok(None)};
                         if page.surface.read(&version,None).is_none() {return Ok(None);}
-                        result.pages.push(CommitPage::Wetness {target,version,page:WatercolorWetnessPage {coordinate,surface:page.surface.shared_storage(),needs_clear:page.needs_clear}});
+                        result.pages.push(CommitPage::Wetness {target,version,page:Box::new(WatercolorWetnessPage {coordinate,surface:page.surface.shared_storage(),needs_clear:page.needs_clear})});
                     }
                 }
             }
@@ -1093,6 +1093,7 @@ impl ImageTransformState {
             && !source.is_empty()
             && selection.is_none_or(|s| selects_all(s, source))
     }
+    #[allow(clippy::too_many_arguments)]
     fn capture_source(
         &mut self,
         r: &mut WgpuRasterizer,
@@ -1211,6 +1212,7 @@ impl ImageTransformState {
             if !transform.is_identity() {required.render.push(self.scalar.render_pipeline(&Default::default(),pixel_transform::PREVIEW_TAPS));}
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn render_source(
         &mut self,
         r: &mut WgpuRasterizer,
@@ -1302,6 +1304,7 @@ impl ImageTransformState {
         }
         Ok(Some(SourcePlan { index, mesh, support, coordinates, initialize, leases, channels }))
     }
+    #[allow(clippy::too_many_arguments)]
     fn draw_mask_source(
         &mut self,r:&mut WgpuRasterizer,encoder:&mut crate::submission::CommandEncoder,
         layer:SourceTarget,transform:&layer_core::ImageTransform,taps:u32,plan:Option<SourcePlan>,preview:bool,declared:Option<&crate::scene::Capture>,
@@ -1400,6 +1403,7 @@ impl ImageTransformState {
         if !destination.page_local(coordinate).is_empty() {return capture.version(plane,page_rect(coordinate).into(),taps);}
         Ok(if cut.page_local(coordinate).is_empty() {capture.original(plane,coordinate)}else {capture.cut(plane,coordinate)})
     }
+    #[allow(clippy::too_many_arguments)]
     fn draw_source(
         &mut self,
         r: &mut WgpuRasterizer,
@@ -1578,7 +1582,7 @@ impl ImageTransformState {
 
     /// Draw each window's jobs into the atlas, in as few passes as the source
     /// cache allows, then copy each page's region to its target.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn draw_windows(
         &mut self,
         r: &mut WgpuRasterizer,
@@ -2097,7 +2101,7 @@ impl ImageTransformState {
             Some(self.mesh_geometry(&next.transform.placement, Some(tolerance)))
         } else {None};
         let input=self.reduced.as_ref().unwrap();
-        Ok(PreparedRegion(Region::Draw {source:next.target,values,sampling:input.sampling.clone(),destination:level.clone(),texels,mesh,kept:input.kept.is_some()}))
+        Ok(PreparedRegion(Region::Draw {source:next.target,values:Box::new(values),sampling:input.sampling.clone(),destination:level.clone(),texels,mesh,kept:input.kept.is_some()}))
     }
     fn display_record(&self, next: &layer_render::TransformPreview, extent: [u32; 2], placement: layer_core::Affine,
         display: pixel_transform::DisplayLevel, target: display_mips::Plan, texels: [u32; 4],

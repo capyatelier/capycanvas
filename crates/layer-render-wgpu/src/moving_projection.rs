@@ -27,6 +27,7 @@ impl MovingProjection {
         cache.filter(|projection|projection.revision==(scene.owner(),scene.revision()) && projection.format==precision.format())
             .map_or_else(||object_image_mips::MovingImages::format(precision),|projection|projection.format)
     }
+    #[allow(clippy::too_many_arguments)]
     fn matches(&self, scene: SceneView<'_>, linear: [u32;4], visible: crate::PixelRect, viewport: [u32;2], format: wgpu::TextureFormat, space: layer_core::color::RgbSpace, available: bool, failures: usize, moving:Option<layer_core::authored::OccurrenceHandle>) -> bool {
         let artwork = scene.artwork();
         self.artwork == artwork.id && self.root == artwork.root && self.objects.same_root(&artwork.objects)
@@ -37,6 +38,7 @@ impl MovingProjection {
             && self.viewport == viewport && self.format == format
             && self.space == space && self.available == available && self.failures == failures && self.moving==moving
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update(cache:&mut Option<Self>, scene:SceneView<'_>, view:layer_render::ViewState, space:layer_core::color::RgbSpace, available:bool, failed:&mut Vec<FailedImageTile>, moving:Option<layer_core::authored::OccurrenceHandle>, precision:crate::display_precision::DisplayPrecision) -> Result<bool,GpuRasterError> {
         use layer_core::authored::{Affine64, ImageInterpolation};
         let mapping=view.document_to_surface;

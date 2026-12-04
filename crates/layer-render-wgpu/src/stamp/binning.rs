@@ -155,6 +155,8 @@ pub(crate) fn native_quant_params(
     [max, scale_or_bits, curve, straight | 2]
 }
 
+/// # Safety
+/// Implementors must contain no padding or uninitialized bytes when reinterpreted as `&[u8]`.
 pub(crate) unsafe trait PodBytes: Copy {}
 unsafe impl PodBytes for u32 {}
 unsafe impl PodBytes for [u32; 2] {}

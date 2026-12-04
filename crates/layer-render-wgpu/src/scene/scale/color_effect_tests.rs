@@ -393,7 +393,8 @@ fn an_adjustment_layers_opacity_blend_and_mask_default_each_change_its_pixels_na
     };
     let base = observe(&doc);
     assert!(base.0.abs() < 2e-3, "Invert at full strength shows white paint as black: {}", base.0);
-    let changes: [(&str, f32, fn(&mut Document, OccurrenceHandle, CoverageHandle)); 3] = [
+    type EffectChange = (&'static str, f32, fn(&mut Document, OccurrenceHandle, CoverageHandle));
+    let changes: [EffectChange; 3] = [
         ("opacity", 0.5, |doc, effect, _| doc.artwork.occurrences.get_mut(effect).unwrap().opacity = 0.5),
         ("blend", 1., |doc, effect, _| doc.artwork.occurrences.get_mut(effect).unwrap().blend = layer_core::LayerBlend::Screen),
         ("mask default", 0.75, |doc, _, mask| doc.artwork.coverage.get_mut(mask).unwrap().default_coverage = 0.25),

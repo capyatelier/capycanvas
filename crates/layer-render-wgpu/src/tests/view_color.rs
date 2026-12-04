@@ -297,7 +297,7 @@ fn retained_navigator_invalidates_changed_placements_and_targets() {
     p.set_corner_radius(12.);commit(&mut p,&r);
     p.set_overviews(&r,&[]);
     commit(&mut p,&r);
-    assert!(crate::layer_tests::page_bytes(&r,&texture).chunks_exact(4).all(|pixel|pixel==[0;4]));
+    assert!(crate::layer_tests::page_bytes(&r,&texture).as_chunks::<4>().0.iter().all(|pixel|*pixel==[0;4]));
     p.set_overviews(&r,&[]);
     assert!(!p.needs_overview_present(&r,[256;2]));
     let (_,resized)=crate::create_target(r.device(),[128,256],wgpu::TextureFormat::Rgba8UnormSrgb,"resized Navigator");

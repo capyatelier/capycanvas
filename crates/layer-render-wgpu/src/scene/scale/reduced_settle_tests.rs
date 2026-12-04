@@ -171,7 +171,8 @@ fn a_stroke_held_on_its_memory_under_a_web_budget_ends_with_its_commit_or_one_no
         let angle=step as f32/count as f32*turns*std::f32::consts::TAU;
         [center[0]+radius[0]*angle.cos(),center[1]+radius[1]*angle.sin()]
     };
-    let cases:[(&str,[i64;2],layer_core::DefaultBrushPreset,f32,bool,u64,Box<dyn Fn(u64)->[f32;2]>);2]=[
+    type ReducedCase = (&'static str, [i64; 2], layer_core::DefaultBrushPreset, f32, bool, u64, Box<dyn Fn(u64) -> [f32; 2]>);
+    let cases:[ReducedCase;2]=[
         ("G-Pen on a moved photo",[2112,0],layer_core::DefaultBrushPreset::GPen,2048.,true,250,Box::new(ellipse(250,1.25,[4752.,3168.],[3963.5,1408.]))),
         ("Liquify after a primer",[0,0],layer_core::DefaultBrushPreset::LiquifyPush,512.,false,150,Box::new(ellipse(150,1.,[4752.,3168.],[2851.2,1900.8]))),
     ];

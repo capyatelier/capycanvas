@@ -914,7 +914,7 @@ mod tests {
                     }).collect::<Vec<_>>();
                     for pages in [&mut color, &mut coverage, &mut preview, &mut preview_coverage] { pages.sort_by_key(|(coordinate, _)| *coordinate); }
                     let painted = if case.preview { &preview } else { &color };
-                    assert!(painted.iter().any(|(_, bytes)| bytes.chunks_exact(16)
+                    assert!(painted.iter().any(|(_, bytes)| bytes.as_chunks::<16>().0.iter()
                         .any(|p| f32::from_le_bytes(p[12..16].try_into().unwrap()) > 0.)), "{case:?}: raw paint must be nonempty");
                     if plan.coverage {
                         assert_eq!(plan.material, MaterialOperation::Coverage, "{case:?}");
@@ -924,8 +924,8 @@ mod tests {
                         } else {
                             assert!(layer.coverage_pages.iter().any(|p| p.owner == Some(batch.stroke_id)),
                                 "{case:?}: the coverage entry must own a destination");
-                            assert!(coverage.iter().any(|(_, bytes)| bytes.chunks_exact(4)
-                                .any(|p| f32::from_le_bytes(p.try_into().unwrap()) > 0.)),
+                            assert!(coverage.iter().any(|(_, bytes)| bytes.as_chunks::<4>().0.iter()
+                                .any(|p| f32::from_le_bytes(*p) > 0.)),
                                 "{case:?}: the coverage entry must write coverage");
                         }
                     }
@@ -1157,14 +1157,13 @@ mod tests {
                     }
                     naga::Statement::Call { function, result: Some(_), .. } if in_loop => {
                         let function = &module.functions[*function];
-                        if let Some(result) = &function.result {
-                            if let naga::TypeInner::Struct { members, .. } = &module.types[result.ty].inner {
+                        if let Some(result) = &function.result
+                            && let naga::TypeInner::Struct { members, .. } = &module.types[result.ty].inner {
                                 assert!(members.iter().all(|member| !matches!(module.types[member.ty].inner,
                                     naga::TypeInner::Scalar(naga::Scalar::BOOL)
                                         | naga::TypeInner::Vector { scalar: naga::Scalar::BOOL, .. })),
                                     "loop calls {:?} returning a struct with bool members", function.name);
                             }
-                        }
                     }
                     _ => (),
                 }

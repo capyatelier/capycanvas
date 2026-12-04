@@ -253,7 +253,7 @@ impl Cache {
         for (key,wait) in &exact.blocks {self.block(key.plan().bounds,wait.clone());}
         for (region,refusal,allowance) in &exact.refusals {self.refuse(*region,refusal,*allowance);}
         let pivot_requests=self.pivot_pending_requests(scene,r,packet);
-        self.pivot_pending=!pivot_requests.is_empty();
+        self.pivot_pending = !pivot_requests.is_empty();
         if let Some(allowance)=pivot {
             let mut prepared=std::mem::take(&mut exact.pivot);
             if self.pivot_pending && prepared.refusal.is_none() {
@@ -297,12 +297,12 @@ impl Cache {
             let (mut pending,mut waiting)=(false,None);
             let mut pinned=Vec::new();
             if let Some((held,outcome))=outcomes.get(&cell) {
-                pending=*held;waiting=outcome.clone();
+                pending = *held;waiting=outcome.clone();
             } else {
                 let outcome=self.exact_unit(scene,r,packet,encoder,budget,&mut pass,&mut pinned,&cell,class,allowance)?;
                 match outcome {
                     Outcome::Committed | Outcome::Waiting(_) | Outcome::Deferred => {
-                        pending=!matches!(outcome,Outcome::Committed);
+                        pending = !matches!(outcome,Outcome::Committed);
                         waiting=match outcome {Outcome::Waiting(input)=>Some(input),_=>None};
                         outcomes.insert(cell.clone(),(pending,waiting.clone()));
                     },

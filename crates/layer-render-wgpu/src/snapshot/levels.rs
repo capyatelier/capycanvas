@@ -66,7 +66,7 @@ impl SnapshotGpu {
             if phase==0 {
                 let value=|bits:u32|f64::from(f32::from_bits(if bits>>31!=0 {bits^0x80000000} else {!bits}));
                 result.minimum=std::array::from_fn(|i|value(words[i]));result.maximum=std::array::from_fn(|i|value(words[i+3]));result.pixels=wide(6,12296);
-            } else {for c in 0..3 {for (bin,out) in result.bins[c].iter_mut().enumerate() {*out=wide(8+c*4096+bin,12297+c*4096+bin);}}}
+            } else {for (c,bins) in result.bins.iter_mut().enumerate() {for (bin,out) in bins.iter_mut().enumerate() {*out=wide(8+c*4096+bin,12297+c*4096+bin);}}}
         }
         Ok(result)
     }

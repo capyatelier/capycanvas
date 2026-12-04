@@ -968,7 +968,7 @@ impl Scene {
                 Some((limit,_)) if self.pool_bytes().saturating_add(bytes)>limit=>return Err(GpuRasterError::SourceWorkingSetExceeded),
                 Some((_,reservation))=>reservation.split(bytes).ok_or(GpuRasterError::Invariant("scratch allocation exceeds its accepted reservation"))?.charge(),
                 None if self.declaring=>self.tiers.gpu.charge(bytes),
-                None=>r.admit_tier(None,&self.tiers.gpu,crate::residency::Class::Visible,bytes,crate::frame_demand::Allowance::Fresh).map_err(|blocked|crate::frame_demand::Waiting::error(blocked))?.charge(),
+                None=>r.admit_tier(None,&self.tiers.gpu,crate::residency::Class::Visible,bytes,crate::frame_demand::Allowance::Fresh).map_err(crate::frame_demand::Waiting::error)?.charge(),
             };
             let mut page = if self.declaring { r.declared_scratch[usize::from(scalar)].sharing() }
                 else if scalar { r.create_scalar_page_surface(&self.tiers.gpu, "scene reusable scalar") } else { r.create_page_surface(&self.tiers.gpu, "scene reusable tile") };
@@ -1244,6 +1244,7 @@ impl Scene {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_stamp_into(
         &mut self,
         r: &WgpuRasterizer,
@@ -1663,6 +1664,7 @@ impl Scene {
         self.mask_tile_input(r, mask, source, offset, tile, None, accepted)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mask_tile_input(
         &mut self, r: &WgpuRasterizer, mask: &MaskUse, source: &CoverageSource,
         offset: [i64; 2], tile: [u32; 2], command: Option<(layer_masks::CommandCoverage,&layer_core::CoverageSnapshot)>,

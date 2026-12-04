@@ -744,7 +744,7 @@ fn fill_drag_with_different_auto_reaches_commits_and_reopens_the_second_seal_in_
     assert_eq!(pixel(&filled,210,20),[0;4]);
     assert_eq!(pixel(&reopened,210,20),[255,0,0,255]);
     assert_eq!(pixel(&reopened,8,70),pixel(&before,8,70));
-    for (index,ink) in before.chunks_exact(4).enumerate().filter(|(_,pixel)|pixel[3]!=0) {
+    for (index,ink) in before.as_chunks::<4>().0.iter().enumerate().filter(|(_,pixel)|pixel[3]!=0) {
         assert_eq!(&filled[index*4..][..4],ink,"committed ink {index}");
         assert_eq!(&reopened[index*4..][..4],ink,"reopened ink {index}");
     }

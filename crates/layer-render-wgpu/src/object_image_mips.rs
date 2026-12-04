@@ -429,6 +429,7 @@ impl MovingImages {
         })
     }
     pub(crate) fn buildable(&self,ready:impl Fn(&Arc<SourceImage>,[u32;2],Option<wgpu::TextureFormat>)->bool)->bool {self.ready_tile(|_|true,ready).is_some()}
+    #[allow(clippy::type_complexity)]
     pub(crate) fn wanted(&self)->Vec<(PortableId,Arc<SourceImage>,[u32;2],Class,Option<wgpu::TextureFormat>)> {
         self.order().filter_map(|entry|Some((entry,entry.source.upgrade()?))).flat_map(|(entry,source)| {
             let format=entry.encoded().then(||entry.image.texture.format());

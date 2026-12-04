@@ -811,10 +811,10 @@ mod tests {
         let mut lines=Lines::new(&r.device);
         pollster::block_on(r.device.compilation().unwrap().prepare_all([&lines.pipelines["grain_bits"]])).unwrap();
         lines.allocate(&r.device,[256;2],256,&[(0,[0,0,256,256])]).unwrap();
-        let hole=|x:u32,y:u32|x%5==0 && y%5==0;
+        let hole=|x:u32,y:u32|x.is_multiple_of(5) && y.is_multiple_of(5);
         let words:Vec<u32>=(0..256u32).flat_map(|y|(0..8u32).map(move|word|(0..32u32).filter(|bit|hole(word*32+bit,y)).fold(0,|bits,bit|bits|1<<bit))).collect();
         let mask=r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("holes in ink"),
-            contents:&words.iter().chain(std::iter::repeat(&0).take(lines.offsets[0] as usize-words.len())).flat_map(|word|word.to_ne_bytes()).collect::<Vec<_>>(),usage:wgpu::BufferUsages::STORAGE});
+            contents:&words.iter().chain(std::iter::repeat_n(&0, lines.offsets[0] as usize-words.len())).flat_map(|word|word.to_ne_bytes()).collect::<Vec<_>>(),usage:wgpu::BufferUsages::STORAGE});
         for turn in TURNS {
             let mut valleys=|target_offset:[i64;2]| {
                 let binding=layer_core::paper::PaperBinding {surface:Arc::new(turned_surface(turn)),target_offset};

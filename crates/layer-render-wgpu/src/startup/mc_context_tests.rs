@@ -68,13 +68,13 @@ fn context_fill_and_region_declarations_cover_real_requests() {
 fn selection_contact() -> layer_render::SelectionPaint {
     let mut contact = crate::layer_tests::dab([1.; 4]);
     contact.radii = [12.; 2]; contact.flow = 1.; contact.hardness = 1.;
-    let update = layer_render::SelectionPaint {
+    
+    layer_render::SelectionPaint {
         id: 1, before: Arc::new(layer_core::Selection::empty()),
         mode: layer_render::SelectionPaintMode::Add, opacity: 1., gray: 0.5,
         style: crate::tests::test_style(BrushExecution::Dry), gradient: None,
         dabs: vec![contact], enclosed: None, finish: false, restart: false,
-    };
-    update
+    }
 }
 
 #[test]

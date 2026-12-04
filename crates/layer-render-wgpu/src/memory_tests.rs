@@ -985,8 +985,8 @@ fn an_import_draining_headroom_preserves_image_and_effect_frame_working_memory()
     let bytes = pixels(&r);
     assert_eq!(bytes.len(), 128 * 128 * 16);
     let rgba = |pixel: &[u8]| std::array::from_fn::<_, 4, _>(|channel| f32::from_le_bytes(pixel[channel*4..channel*4+4].try_into().unwrap()));
-    assert!(bytes.chunks_exact(16).all(|pixel| (rgba(pixel)[3] - 1.).abs() < 1e-6));
-    assert!(bytes.chunks_exact(16).all(|pixel| rgba(pixel)[0] > 0.5));
+    assert!(bytes.as_chunks::<16>().0.iter().all(|pixel| (rgba(pixel)[3] - 1.).abs() < 1e-6));
+    assert!(bytes.as_chunks::<16>().0.iter().all(|pixel| rgba(pixel)[0] > 0.5));
     assert!(rgba(&bytes[..16])[0] > rgba(&bytes[bytes.len()-16..])[0]);
     r.set_transform_preview(Some(&layer_render::TransformPreview {
         transaction: 1, target: layer_core::SourceTarget::Paint(paint), moving: true, selection: None,
@@ -996,7 +996,7 @@ fn an_import_draining_headroom_preserves_image_and_effect_frame_working_memory()
     complete(&r);
     assert!(r.has_presentable_frame());
     let moved = pixels(&r);
-    assert!(moved.chunks_exact(16).all(|pixel| (rgba(pixel)[3] - 1.).abs() < 1e-6));
+    assert!(moved.as_chunks::<16>().0.iter().all(|pixel| (rgba(pixel)[3] - 1.).abs() < 1e-6));
     assert_ne!(moved, bytes);
 }
 
@@ -2493,7 +2493,7 @@ fn navigator_and_restore_decodes_are_not_decoded_again_at_a_fixed_view_under_a_t
     let source = decoded_source(192);
     let mut r = decoded_renderer(&source);
     let frame = packet(doc.scene(), doc.composition().size);
-    let class = |x: u32| if x % 2 == 0 { crate::residency::Class::Navigator } else { crate::residency::Class::Authored };
+    let class = |x: u32| if x.is_multiple_of(2) { crate::residency::Class::Navigator } else { crate::residency::Class::Authored };
     let mut misses = Vec::new();
     for _ in 0..3 {
         r.begin_frame_memory(frame);

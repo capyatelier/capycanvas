@@ -397,7 +397,7 @@ pub(super) fn bounds(coordinate:[u32;2],level:u32,extent:[u32;2])->PixelRect {
 }
 fn children(coordinate:[u32;2],level:u32,extent:[u32;2])->impl Iterator<Item=[u32;2]> {
     (0..2).flat_map(move|y|(0..2).map(move|x|[coordinate[0]*2+x,coordinate[1]*2+y]))
-        .filter(move|coordinate|coordinate.into_iter().zip(extent).all(|(coordinate,extent)|u64::from(*coordinate)*u64::from(PAGE_SIZE<<(level-1))<u64::from(extent)))
+        .filter(move|coordinate|coordinate.iter().zip(extent).all(|(coordinate,extent)|u64::from(*coordinate)*u64::from(PAGE_SIZE<<(level-1))<u64::from(extent)))
 }
 #[derive(Clone,Default,Debug,PartialEq,Eq)]
 pub(in crate::scene) struct PageSet {
@@ -682,7 +682,7 @@ impl Victims {
         self.windows.entry(page.window).or_default().heap.push(Victim {rank:rank(page),id:page.id});
     }
     fn used(&mut self,clock:&mut u64,page:&mut Page,class:Class) {
-        *clock+=1;page.used=*clock;page.priority=self.inflation.saturating_add(page.value);
+        *clock+=1;page.used = *clock;page.priority=self.inflation.saturating_add(page.value);
         page.demand.stamp(self.epoch,class);
         self.windows.entry(page.window).or_default().touched=self.epoch;self.touch(page);
     }
@@ -992,7 +992,7 @@ impl Store {
             .filter(|(key,page)|page.optional && !page.pinned()
                 && !siblings.iter().any(|(sibling,area)|sibling==*key && page.matches(expected,*area,required_input_level)))
             .map(|(key,page)|(rank(page),key.clone())).collect::<Vec<_>>();
-        spare.sort_by(|a,b|a.0.cmp(&b.0));
+        spare.sort_by_key(|a| a.0);
         let (mut recycled,mut covered)=(Vec::new(),0);
         missing.retain(|key| {
             let size=key.plan().size;
@@ -1505,7 +1505,7 @@ mod tests {
         display.set_limit(8*page,2*page);
         let mut store=Store::within(&display);store.victims.epoch=1;
         let mut uses=std::collections::HashMap::<Key,Vec<(u64,Class)>>::new();let mut optional=std::collections::HashSet::new();
-        let (mut seed,mut evicted)=(0x5eed_0f_9a6e_5u64,0);
+        let (mut seed,mut evicted)=(0x05ee_d0f9_a6e5_u64,0);
         for _ in 0..600 {
             store.advance_epoch();let epoch=store.victims.epoch;
             for _ in 0..8 {
@@ -2366,6 +2366,7 @@ impl Cache {
         for (coordinate,region) in &cells {drop(frame.expected_key(&Key {coordinate:*coordinate,..template.clone()},*region,input_level));}
         frame.cell_reads(target,&template.expression,plan.level,input_level,&cells)
     }
+    #[allow(clippy::type_complexity)]
     pub(super) fn key_contact_cells(&self,frame:&SignatureFrame,proven:&dyn Fn(Option<&super::contact::Witness>)->Result<(),Option<PixelRect>>) {
         let Some((_store,mut cells,template))=self.cells() else {return;};
         let (plan,input_level)=(self.plan,self.required_input_level());
@@ -3238,26 +3239,26 @@ pub(super) mod query_tests {
         let extent=document.composition().size;
         let mut frame=display_frame(document,0);frame.view.width_px=256;frame.view.height_px=256;
         r.memory_demand(frame);r.prepare_moving_projection(frame).unwrap();
-        let mut scene=Scene::new(&r).unwrap();scene.scale_sources.prepare(&r,frame,&[]);
-        let mut cache=Cache::new(&r,Request {plan:display_mips::Plan::at(extent,0),evaluation:Evaluation::Display},document.scene().order().len());
-        crate::scene::scale::tests::prepare_fixture_frame(&r,frame,&scene);
-        cache.prepare_graph(&r,frame,&scene).unwrap();
+        let mut scene=Scene::new(r).unwrap();scene.scale_sources.prepare(r,frame,&[]);
+        let mut cache=Cache::new(r,Request {plan:display_mips::Plan::at(extent,0),evaluation:Evaluation::Display},document.scene().order().len());
+        crate::scene::scale::tests::prepare_fixture_frame(r,frame,&scene);
+        cache.prepare_graph(r,frame,&scene).unwrap();
         let root=cache.graph.root.clone().unwrap();
         let near=cache.page_key(root.clone(),page_rect([0,0]));
         let far=cache.page_key(root,page_rect([31,31]));
         let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
         for key in [&near,&far] {
-            let image=cache.pages.lock().unwrap().claim(&r,key.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap();
+            let image=cache.pages.lock().unwrap().claim(r,key.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap();
             let write=cache.pages.lock().unwrap().prepare_write(key.clone(),key.plan().bounds,Accuracy::Display,key.level).unwrap();
             {let _pass=encoder.color_pass("accepted Display grant fixture",&image.view,wgpu::LoadOp::Clear(wgpu::Color::WHITE));}
             cache.pages.lock().unwrap().commit(write,0,&mut encoder);
             accept_fixture_inputs(&mut cache.pages.lock().unwrap(),key,key.plan().bounds,Evaluation::Display,vec![(key.clone(),key.plan().bounds,image)],key.level);
         }
-        encoder.submit(&r.queue);crate::test_support::complete(&r);
+        encoder.submit(&r.queue);crate::test_support::complete(r);
         let far_pin=cache.pages.lock().unwrap().pages[&far].image.clone();
         let store_bytes=cache.pages.lock().unwrap().bytes();let mip_bytes=r.moving_images.storage_bytes();
         assert!(mip_bytes>=128<<20,"real optional mip retention exceeds the working floor");
-        let report=r.display_memory_report(Some(&scene),cache.frame_memory(&r,0));
+        let report=r.display_memory_report(Some(&scene),cache.frame_memory(r,0));
         r.memory.sync_report(layer_core::MemoryOwnerKind::Scene,report);
         let budget=r.factory.memory_budget().clone();budget.flush_reports();budget.set_ram_override(Some(384<<20));budget.flush_reports();
         let pressure=budget.admit_import(budget.import_headroom_bytes()).unwrap();
@@ -3265,8 +3266,8 @@ pub(super) mod query_tests {
         assert!(r.memory.display_owner().grant().gpu_bytes<report.gpu_bytes,"the actual Core grant must fall below allocated retention");
         let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
         r.memory.invalidate_limits();r.apply_memory_grants(Some(&mut scene),Some(&mut cache),&mut encoder);
-        encoder.submit(&r.queue);crate::test_support::complete(&r);
-        let report=r.display_memory_report(Some(&scene),cache.frame_memory(&r,0));
+        encoder.submit(&r.queue);crate::test_support::complete(r);
+        let report=r.display_memory_report(Some(&scene),cache.frame_memory(r,0));
         assert!(r.moving_images.storage_bytes()<mip_bytes,"the existing optional mip victim path must reconcile at the owner boundary");
         assert!(report.gpu_bytes<=r.memory.display_owner().grant().gpu_bytes.max(report.pinned_gpu_bytes),"Display physical must reconcile within the frame completion");
         assert!(r.memory.display_owner().grant().gpu_bytes>=report.pinned_gpu_bytes);
@@ -3300,7 +3301,7 @@ pub(super) mod query_tests {
         pollster::block_on(renderer.compilation.prepare_all(renderer.scene_pipelines.for_scene(&renderer,document.scene(),&[])
             .chain(crate::startup::SourceKinds::for_scene(document.scene()).pipelines(&renderer.scene_pipelines.source)))).unwrap();
         let format=renderer.display_precision(document.scene()).format();
-        pollster::block_on(renderer.compilation.prepare_all(renderer.scene_pipelines.scale_pipelines(format).into_iter()
+        pollster::block_on(renderer.compilation.prepare_all(renderer.scene_pipelines.scale_pipelines(format)
             .chain([&renderer.scene_pipelines.scale.output(format).project,&renderer.scene_pipelines.scale.full.reduce,&renderer.scene_pipelines.constant.2,&renderer.scene_pipelines.fold.pipeline]))).unwrap();
         let mut encoder=submission::CommandEncoder::new(&renderer.device,&Default::default());
         for coordinate in page_coordinates(PixelRect::full(extent)) {
@@ -3735,10 +3736,10 @@ pub(super) mod query_tests {
         owner:OccurrenceHandle,id:layer_core::PortableId) {
         let extent=document.composition().size;
         let (plan,frame,mut scene,leaf)=regional_object_overview(renderer,document,owner);
-        let mut cache=Cache::new(&renderer,Request {plan,evaluation:Evaluation::Display},document.scene().order().len());
-        let mut commands=RegionRecords::new(&renderer);scene.begin_frame();
-        crate::scene::scale::tests::prepare_fixture_frame(&renderer,frame,&scene);
-        cache.prepare_graph(&renderer,frame,&scene).unwrap();
+        let mut cache=Cache::new(renderer,Request {plan,evaluation:Evaluation::Display},document.scene().order().len());
+        let mut commands=RegionRecords::new(renderer);scene.begin_frame();
+        crate::scene::scale::tests::prepare_fixture_frame(renderer,frame,&scene);
+        cache.prepare_graph(renderer,frame,&scene).unwrap();
         let pipelines=&renderer.scene_pipelines;let kernels=pipelines.scale.output(cache.precision.format());
         pollster::block_on(renderer.compilation.prepare_all([&pipelines.constant.2,&pipelines.fold.pipeline,&pipelines.objects.preview,&kernels.compose,&kernels.reduce_pair,&kernels.reduce])).unwrap();
         assert_eq!(leaf.child(0,leaf.window,renderer.empty_view.clone()).unwrap().key.image,id);
@@ -3748,7 +3749,7 @@ pub(super) mod query_tests {
         assert!(cache.displays(bounds([0;2],plan.level,extent)),"the overview unit must commit on the frame its regional mip inputs and halo are ready");
         assert!(!cache.displays(plan.bounds));
         let content=scene.object_spatial.content(frame.scene,owner).unwrap();
-        let canonical=scene.collection_job(&renderer,frame,owner,content,leaf.window);
+        let canonical=scene.collection_job(renderer,frame,owner,content,leaf.window);
         assert!(scene.object_results.cover(&canonical,None).0.is_empty(),"no canonical result supplies the committed preview");
     }
 
@@ -3787,11 +3788,11 @@ pub(super) mod query_tests {
         frame.view.width_px=512;frame.view.height_px=512;
         let output=create_color_target(&renderer.device,[512;2],"partial overview");
         let mut presenter=crate::test_support::float_presenter(&renderer);
-        presenter.present(&mut renderer,&output.1,frame.view,[0.18,0.18,0.18,1.]).unwrap();
+        presenter.present(&renderer,&output.1,frame.view,[0.18,0.18,0.18,1.]).unwrap();
         let surround=crate::test_support::float_pixels(&renderer,&output.0);
         renderer.presentation.showing=true;
         let validation=renderer.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        presenter.present(&mut renderer,&output.1,frame.view,[0.18,0.18,0.18,1.]).unwrap();
+        presenter.present(&renderer,&output.1,frame.view,[0.18,0.18,0.18,1.]).unwrap();
         let picture=crate::test_support::float_pixels(&renderer,&output.0);
         assert_ne!(picture[128*512+128],surround[128*512+128],"the ready page contains real source pixels");
         assert_eq!(picture[384*512+384],surround[384*512+384],"unwritten pages stay surround, without sampling their allocation");
@@ -4538,7 +4539,7 @@ pub(super) mod query_tests {
                 }
                 turns
             };
-            let _=crate::test_support::submit_ready(&mut r,edited).unwrap();
+            crate::test_support::submit_ready(&mut r,edited).unwrap();
             crate::test_support::complete(&r);
             assert!(drive(&mut r,edited)<16,"dormant navigator refusal must settle without spinning: {:?}",r.outstanding_terms());
             assert!(r.navigator.pending(),"edited navigator stays pending while refused");

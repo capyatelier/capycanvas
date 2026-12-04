@@ -25,7 +25,10 @@ fn cold_reduced_preview_retains_its_cursor_across_more_than_sixty_four_sources()
                 assert!(state.reduced.as_ref().unwrap().pending.is_some());
                 r.wait_idle().unwrap();Err(pending)
             },
-            result=>Ok(result.unwrap()),
+            result=>{
+                let _: () = result.unwrap();
+                Ok(())
+            },
         });
     assert!(state.reduced.as_ref().unwrap().pending.is_none());
     assert!(r.paint_layers.is_empty());

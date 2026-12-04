@@ -233,7 +233,7 @@ fn dry_flow_batch_dose_matches_ordered_contacts_and_closed_form() {
                     crate::test_support::submit_encoded(r, |r, encoder| {
                         let receipt = encoder.submission();
                         let write = output.overwrite(&receipt).unwrap();
-                        let binding = crate::test_support::dry_output(&r, &write);
+                        let binding = crate::test_support::dry_output(r, &write);
                         write.value().copy_from(&base.texture,base.texture.size(),encoder);
                         { let mut pass = encoder.begin_compute_pass(&Default::default());
                             let pipeline = r.pipelines.dry_material.selected_kernel(&batch.style, MaterialOperation::Deposit, false, if enabled && !reference {8192} else {0});
@@ -465,7 +465,7 @@ fn cropped_dry_dispatch_preserves_every_untouched_hdr_pixel() {
                 let source=if underpaint==[0.;4] {&r.empty_view} else {&base.view};
                 let sources=create_material_bind_group(&r.device,&r.material_layout,&[source;9],&r.dab_buffer,
                     &r.empty_scalar_view,&r.empty_view,wgpu::BindingResource::Buffer(r.material_records.binding()));
-                let job=crate::dry_material::Job {output:crate::test_support::dry_output(&r, &write),source:sources,display:None,
+                let job=crate::dry_material::Job {output:crate::test_support::dry_output(r, &write),source:sources,display:None,
                     coordinate: [0; 2],
                     coverage: false,
                     record_offset: 0,
@@ -533,7 +533,7 @@ fn cropped_display_restores_hdr_blocks_at_partial_document_edges() {
             crate::test_support::upload_written_page(&mut r.uploads,encoder,&write,&stale);
             let sources=create_material_bind_group(&r.device,&r.material_layout,&[&base.view;9],&r.dab_buffer,
                 &r.empty_scalar_view,&r.empty_view,wgpu::BindingResource::Buffer(r.material_records.binding()));
-            let output_binding=crate::test_support::dry_output(&r, &write);
+            let output_binding=crate::test_support::dry_output(r, &write);
             let display=crate::test_support::dry_display(r,&batch,[&base.view;9],&write);
             let mut needs=crate::compile::Needs::default();
             needs.style(r,&batch.style,crate::dry_material::Reach::of_dabs(std::slice::from_ref(&dab)),false,batch.kind==DabBatchKind::Preview);
@@ -1248,7 +1248,7 @@ fn partial_analytic_display_averages_current_and_stroke_start_over_the_same_foot
                 crate::test_support::submit_encoded(r,|r,encoder| {
                     let receipt=encoder.submission();let write=output.initialize(&receipt).unwrap();
                     let sources=create_material_bind_group(&r.device,&r.material_layout,&[&current.view;9],&r.dab_buffer,&r.empty_scalar_view,&background.view,wgpu::BindingResource::Buffer(r.material_records.binding()));
-                    let binding=crate::test_support::dry_output(&r, &write);
+                    let binding=crate::test_support::dry_output(r, &write);
                     let display=crate::test_support::dry_display(r,&batch,[&current.view;9],&write);
                     let mut needs=crate::compile::Needs::default();
                     needs.style(r,&batch.style,crate::dry_material::Reach::of_dabs(std::slice::from_ref(&dab)),false,batch.kind==DabBatchKind::Preview);

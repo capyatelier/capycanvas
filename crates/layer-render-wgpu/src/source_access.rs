@@ -187,6 +187,7 @@ impl WgpuRasterizer {
         self.layer_neighborhood(inputs,layer,coordinate,offsets,captured,encoder,|inputs,r,layer,at,_|inputs.raw_color(r,layer,at))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn brush_layer_neighborhood<const N:usize>(
         &mut self,inputs:&mut scene::sources::AcceptedInputs,layer:SourceTarget,coordinate:[u32;2],offsets:[Option<[i32;2]>;N],
         preview:Option<scene::PreviewStage>,captured:Option<&mut Vec<resident::Input>>,encoder:&mut crate::submission::CommandEncoder,
@@ -206,6 +207,7 @@ impl WgpuRasterizer {
         Ok(views)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn layer_neighborhood<const N:usize>(
         &mut self,inputs:&mut scene::sources::AcceptedInputs,layer:SourceTarget,coordinate:[u32;2],offsets:[Option<[i32;2]>;N],
         captured:Option<&mut Vec<resident::Input>>,encoder:&mut crate::submission::CommandEncoder,
@@ -217,6 +219,7 @@ impl WgpuRasterizer {
         Ok(views)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn layer_tiles(
         &mut self,inputs:&mut scene::sources::AcceptedInputs,layer:SourceTarget,tiles:impl Iterator<Item=(usize,[u32;2])>,views:&mut [Option<Sampled<wgpu::TextureView>>],
         mut captured:Option<&mut Vec<resident::Input>>,encoder:&mut crate::submission::CommandEncoder,

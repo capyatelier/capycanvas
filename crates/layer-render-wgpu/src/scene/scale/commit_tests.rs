@@ -86,9 +86,9 @@ fn a_ready_parent_commits_before_unrelated_cold_source_preparation_spends_its_fr
     let mut presenter=crate::test_support::float_presenter(&attempt.r);
     let output=create_color_target(&attempt.r.device,[view.width_px,view.height_px],"ready parent presentation");
     attempt.r.presentation.showing=false;
-    presenter.present(&mut attempt.r,&output.1,view,[0.18,0.18,0.18,1.]).unwrap();
+    presenter.present(&attempt.r,&output.1,view,[0.18,0.18,0.18,1.]).unwrap();
     let surround=pixels(&attempt.r,&output.0);attempt.r.presentation.showing=true;
-    presenter.present(&mut attempt.r,&output.1,view,[0.18,0.18,0.18,1.]).unwrap();
+    presenter.present(&attempt.r,&output.1,view,[0.18,0.18,0.18,1.]).unwrap();
     let shown=pixels(&attempt.r,&output.0);
     assert_ne!(shown[128*1280+640],surround[128*1280+640]);
     assert_eq!(shown[128*1280+128],surround[128*1280+128],"gated parents remain surround rather than sampling unwritten pixels");
@@ -524,7 +524,7 @@ fn a_region_larger_than_the_source_allowance_streams_its_exact_cells_within_the_
     let mut attempt=Attempt::inputs(0,1,[4*PAGE_SIZE,PAGE_SIZE],1,false,false,None);
     let mut required=crate::compile::Needs::capture_scene(&attempt.r,attempt.doc.scene(),false);
     required.render.extend(crate::startup::SourceKinds::for_scene(attempt.doc.scene()).pipelines(&attempt.r.scene_pipelines.source).cloned());
-    for format in [wgpu::TextureFormat::Rgba32Float,attempt.r.display_precision(attempt.doc.scene()).format()] {required.compute.extend(attempt.r.scene_pipelines.scale_pipelines(format).into_iter().cloned());}
+    for format in [wgpu::TextureFormat::Rgba32Float,attempt.r.display_precision(attempt.doc.scene()).format()] {required.compute.extend(attempt.r.scene_pipelines.scale_pipelines(format).cloned());}
     pollster::block_on(required.prepare(&attempt.r.compilation)).unwrap();
     attempt.store.gate.release();
     let free=attempt.r.source_tiles.borrow().free_slots();let before=attempt.r.source_tiles.borrow().allocated_slots();

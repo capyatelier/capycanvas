@@ -1052,7 +1052,7 @@ impl Cache {
             let bytes=plan.size.map(u64::from).into_iter().product::<u64>()*u64::from(r.device.working_format().block_copy_size(None).unwrap());
             let mut charge=match reservation {Some(reservation)=>reservation.split(bytes).ok_or(GpuRasterError::Invariant("display scratch exceeds its accepted reservation"))?.charge(),
                 None if self.declaring=>self.output_charge.tier().charge(bytes),
-                None=>r.admit_tier(None,self.output_charge.tier(),Class::Visible,bytes,crate::frame_demand::Allowance::Fresh).map_err(|blocked|crate::frame_demand::Waiting::error(blocked))?.charge()};
+                None=>r.admit_tier(None,self.output_charge.tier(),Class::Visible,bytes,crate::frame_demand::Allowance::Fresh).map_err(crate::frame_demand::Waiting::error)?.charge()};
             let image=if self.declaring { Image { texture: r.declared_scratch[0].texture.clone(), view: r.declared_scratch[0].view.clone(), plan } }
                 else { Image::new(r, plan, "display composition level") };
             charge.resize(image.bytes());
@@ -1276,8 +1276,8 @@ impl Cache {
             let mut sleeping=Vec::new();
             let mut accepted=accepted.into_iter();
             for (region,handle,mut sources,evaluated,node) in accepted.by_ref() {
-                if cell_plan::Footprint::captures(&node,packet.scene,self.plan.level,at_rest) && staged.replace(region)!=Some(region) {
-                    if let Err(error) = self.prepare_native(scene,r,packet,encoder,region,input) {
+                if cell_plan::Footprint::captures(&node,packet.scene,self.plan.level,at_rest) && staged.replace(region)!=Some(region)
+                    && let Err(error) = self.prepare_native(scene,r,packet,encoder,region,input) {
                         if matches!(error,GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished) {
                             blocks.push((region,waiting_on(scene,r,declarations,&error)));
                             if class(region).demanded() {self.pages.lock().unwrap().hold_inputs(&handle,sources)?;}else {self.pages.lock().unwrap().finish_inputs(&handle);}
@@ -1289,7 +1289,6 @@ impl Cache {
                         }
                         scene.discard_unencoded_jobs();return Err(error);
                     }
-                }
                 let start = scene.jobs.len();
                 let mut unit = Unit::default();
                 let input = unit_plan(input, packet.scene, region, tiled, Some(self.graph.objects()));
@@ -1777,8 +1776,7 @@ struct Unit {
 impl Unit {
     fn ready(&mut self, scene: &mut Scene, r: &mut WgpuRasterizer, encoder: &mut submission::CommandEncoder, start: usize, class: Class) -> Result<bool, GpuRasterError> {
         let ready=scene.prepare_jobs(r,encoder,start,class)?;
-        if self.waiting || !ready {return Ok(false);}
-        Ok(true)
+        Ok(!(self.waiting || !ready))
     }
     fn commit(self, cache: &mut Cache, scene: &mut Scene, encoder:&mut submission::CommandEncoder) {
         for image in self.reads {image.track(encoder);}

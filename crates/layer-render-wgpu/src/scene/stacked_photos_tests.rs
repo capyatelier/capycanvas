@@ -65,7 +65,7 @@ fn imported_fit_photos_pin_only_the_visible_demand() {
         let mut builder=SourceBuilder::new(extent,SourceInterpretation {channels:SourceChannels::Rgb,depth:SampleDepth::U8,profile:profile.clone(),profile_assumed:false},16<<20).unwrap();
         let mut row=vec![0u8;extent[0] as usize*3];
         for y in 0..extent[1] {
-            for (x,pixel) in (0..).zip(row.chunks_exact_mut(3)) {pixel.copy_from_slice(&[((x*7+seed*13)%256) as u8,((y*11+seed*17)%256) as u8,((x^y^seed)%256) as u8]);}
+            for (x,pixel) in (0..).zip(row.as_chunks_mut::<3>().0) {pixel.copy_from_slice(&[((x*7+seed*13)%256) as u8,((y*11+seed*17)%256) as u8,((x^y^seed)%256) as u8]);}
             builder.push_row(&row).unwrap();
         }
         AuthoredImage::new(Arc::new(builder.finish().unwrap()))
@@ -103,7 +103,7 @@ fn noisy_photo(seed:u32,extent:[u32;2],profile:layer_core::color::ColorProfile)-
     let mut state=0x9e37_79b9_7f4a_7c15u64^u64::from(seed).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     let mut row=vec![0u8;extent[0] as usize*3];
     for y in 0..extent[1] {
-        for (x,pixel) in (0..).zip(row.chunks_exact_mut(3)) {
+        for (x,pixel) in (0..).zip(row.as_chunks_mut::<3>().0) {
             state^=state<<13;state^=state>>7;state^=state<<17;
             pixel.copy_from_slice(&[((x*200/extent[0]) as u8).wrapping_add(state as u8&31).wrapping_add(seed as u8*7),
                 ((y*200/extent[1]) as u8).wrapping_add((state>>8) as u8&31),(((x+y)/40) as u8).wrapping_add((state>>16) as u8&31)]);

@@ -297,12 +297,11 @@ impl Prepared {
         let mut watercolor=IdMap::default();
         for target in reads.targets.iter().copied() {
             #[cfg(test)] record_read();
-            if !declared.rasters.contains_key(&target) {
-                match raster::contents::declared_versions(packet.scene,target) {Ok(versions)=>{declared.rasters.insert(target,versions);},Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=>{},Err(error)=>return Err(error)}
+            if let std::collections::hash_map::Entry::Vacant(e) = declared.rasters.entry(target) {
+                match raster::contents::declared_versions(packet.scene,target) {Ok(versions)=>{e.insert(versions);},Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_))=>{},Err(error)=>return Err(error)}
             }
-            if let Some(data)=packet.scene.raster(target).and_then(|root|root.try_data()) {
-                if let Some(style)=data.map_err(GpuRasterError::Effect)?.watercolor {watercolor.insert(target,WatercolorLayerStyle {wet_edge:style.wet_edge,burnt_edge:style.burnt_edge,edge_width:style.edge_width});}
-            }
+            if let Some(data)=packet.scene.raster(target).and_then(|root|root.try_data())
+                && let Some(style)=data.map_err(GpuRasterError::Effect)?.watercolor {watercolor.insert(target,WatercolorLayerStyle {wet_edge:style.wet_edge,burnt_edge:style.burnt_edge,edge_width:style.edge_width});}
         }
         let preview=match declared.preview.take() {
             Some(preview)=>Some(preview),
@@ -1023,6 +1022,7 @@ impl PreviewDeclaration {
     pub fn ticket_for_accepted(self:&Arc<Self>,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:PreviewStage,pass:PreviewPass,input:raster::contents::Intent)->Result<PreviewVersion,GpuRasterError> {
         Ok(PreviewVersion {declaration:self.clone(),version:self.version_for(target,plane,coordinate,stage,pass)?,input,plane,coordinate,stage,pass,complete:false})
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn ticket_for(self:&Arc<Self>,target:SourceTarget,plane:RasterPlane,coordinate:[u32;2],stage:PreviewStage,pass:PreviewPass,input:raster::contents::Intent,proofs:Vec<resident::Input>)->Result<PreviewVersion,GpuRasterError> {
         self.accept_inputs(target,plane,coordinate,stage,pass,proofs)?;
         Ok(PreviewVersion {declaration:self.clone(),version:self.version_for(target,plane,coordinate,stage,pass)?,input,plane,coordinate,stage,pass,complete:false})

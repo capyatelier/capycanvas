@@ -264,10 +264,13 @@ impl Partials {
     }
 }
 
+type StagedOriginals = (SourceTarget, Arc<layer_core::authored::PaintSource>, Arc<Mutex<Originals>>, Vec<[u32; 2]>);
+type SharedOriginals = (Arc<Mutex<Originals>>, BTreeSet<[u32; 2]>);
+
 #[derive(Default)]
 pub(super) struct OriginalDemand {
     pub atlases: u64,
-    pub staged: Vec<(SourceTarget, Arc<layer_core::authored::PaintSource>, Arc<Mutex<Originals>>, Vec<[u32; 2]>)>,
+    pub staged: Vec<StagedOriginals>,
 }
 
 struct Session {
@@ -508,7 +511,7 @@ impl Liquify {
             if !preview {session.fields.extend(outputs);}
         }
         let mut demand=OriginalDemand::default();
-        let mut shared:Vec<(Arc<Mutex<Originals>>,BTreeSet<[u32;2]>)>=Vec::new();
+        let mut shared:Vec<SharedOriginals>=Vec::new();
         for (target,session) in sessions {
             let Some(originals)=session.originals else {
                 let layout=Layout::of(packet.scene.target_extent(target));
@@ -646,6 +649,7 @@ impl Liquify {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn store(r:&WgpuRasterizer,room:&mut Option<crate::residency::Reservation>,originals:&mut Originals,coordinate:[u32;2],
         capture:layer_core::raster::ContentVersion,prior:Option<Arc<OriginalTile>>,source:Option<source_access::Sampled<source_access::RawTile>>,encoder:&mut submission::CommandEncoder,
         pending:&mut Vec<display_mips::CompleteUpdates>,writes:&mut Vec<(Arc<OriginalTile>,resident::Encoding)>)->Result<Arc<OriginalTile>,GpuRasterError> {

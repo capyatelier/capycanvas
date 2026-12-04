@@ -5,6 +5,7 @@
 //! bounded asynchronous UI thumbnails and explicit color samples are the only
 //! readbacks. Destination-aware brush stages can be added beside this
 //! fast path without changing the engine packet or duplicating pixel semantics.
+#![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 
 pub mod native_tiles;
 pub mod snapshot;
@@ -1193,6 +1194,7 @@ pub struct WgpuRasterizer {
     held_brush:Option<raster::staging::HeldBrush>,
     preview_working:Option<residency::Reservation>,
     material_holders: bindings::MaterialHolders,
+    #[allow(clippy::type_complexity)]
     material_reads: Option<IdMap<(SourceTarget,[u32;2],Option<scene::PreviewStage>),Option<(source_access::RawTile,bool)>>>,
     gathered_taps: Option<resident::Resident<PageSurface>>,
     material_jobs: Vec<MaterialJob>,
@@ -2585,6 +2587,7 @@ impl WgpuRasterizer {
         std::array::from_fn(|i| (!stored && (!center || i == 4)).then_some([i as i32 % 3 - 1, i as i32 / 3 - 1]))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn material_bind_group(
         &mut self,
         batch: &DabBatch,
@@ -2620,9 +2623,9 @@ impl WgpuRasterizer {
             if Self::tracks_stroke_start(batch) && !(declares_preview && !reads_preview) {
                 let committed_start = declaration.as_ref().is_some_and(|declaration|declaration.committed_seed(coordinate));
                 let needed = if reads_preview { !committed_start && self.preview_pages.iter().find(|page|page.coordinate==coordinate)
-                    .is_some_and(|page|page.stroke_start.as_ref().is_none_or(|start|!start.matches(batch.stroke_id,&intent,declaration.as_ref()))) }
+                    .is_some_and(|page|page.stroke_start.as_ref().is_none_or(|start|!start.matches(batch.stroke_id,intent,declaration.as_ref()))) }
                     else {self.paint_layers.iter().find(|layer|layer.id==batch.target).and_then(|layer|layer.pages.iter().find(|page|page.coordinate==coordinate))
-                        .is_some_and(|page|page.stroke_start.as_ref().is_none_or(|start|!start.state.matches(batch.stroke_id,&intent)))};
+                        .is_some_and(|page|page.stroke_start.as_ref().is_none_or(|start|!start.state.matches(batch.stroke_id,intent)))};
                 let start = if needed {
                     self.accepted_raster_output(batch.target,RasterOutput::StrokeStart(coordinate,batch.stroke_id,reads_preview))?;
                     let start=prepared_raster_output(self.take_prepared_stroke_start(batch.target, coordinate, batch.stroke_id, reads_preview))?;
@@ -2687,7 +2690,7 @@ impl WgpuRasterizer {
                         coordinate[1] as i32 + index as i32 / 3 - 1];
                     if x < 0 || y < 0 { continue; }
                     let at = [x as u32, y as u32];
-                    if let Some((start,predicted))=self.stroke_start_at(batch,at,&intent,reads_preview,declaration.as_ref()) {
+                    if let Some((start,predicted))=self.stroke_start_at(batch,at,intent,reads_preview,declaration.as_ref()) {
                         let (tile,witness)=neighborhood.brush_state(batch.target,at,scene::sources::BrushState::Start(batch.stroke_id),predicted,&start.state.version,&receipt)?;
                         let tile=tile.take(&mut complete);
                         if let Some(declaration)=accepting {
@@ -2718,7 +2721,7 @@ impl WgpuRasterizer {
                     .find(|p| p.matches(coordinate, &batch.style) && p.owner == Some(batch.stroke_id))
             })
             .map(|page| {
-                let state=page.state.as_ref().filter(|state|state.matches(batch.stroke_id,&intent)).ok_or(GpuRasterError::Invariant("prepared material bind group state is inconsistent"))?;
+                let state=page.state.as_ref().filter(|state|state.matches(batch.stroke_id,intent)).ok_or(GpuRasterError::Invariant("prepared material bind group state is inconsistent"))?;
                 let expected=if predicted_coverage.is_some() {self.preview_pass_expected(batch.target,RasterPlane::Color,coordinate,scene::PreviewStage::BeforeBatch(batch_index),scene::PreviewPass::Coverage)?}
                     else {state.version.clone()};
                 let (tile,witness)=neighborhood.brush_state(batch.target,coordinate,scene::sources::BrushState::Coverage(stroke_coverage_slabs(&batch.style),retained),predicted_coverage.is_some(),&expected,&receipt)?;
@@ -2732,7 +2735,7 @@ impl WgpuRasterizer {
                 current
             } else if pointwise(&batch.style) {
                 if batch.style.opacity<1. {
-                    if let Some((start,predicted))=self.stroke_start_at(batch,coordinate,&intent,reads_preview,declaration.as_ref()) {
+                    if let Some((start,predicted))=self.stroke_start_at(batch,coordinate,intent,reads_preview,declaration.as_ref()) {
                         let (tile,witness)=neighborhood.brush_state(batch.target,coordinate,scene::sources::BrushState::Start(batch.stroke_id),predicted,&start.state.version,&receipt)?;
                         let tile=tile.take(&mut complete);
                         if let Some(declaration)=accepting {
@@ -2745,7 +2748,7 @@ impl WgpuRasterizer {
             } else if batch.style.execution==BrushExecution::Wet {
                 let incoming=match &declaration {
                     Some(declaration)=>declaration.reservoir_input(batch_index)?,
-                    None=>(!batch.stroke_start).then(||self.reservoir.state.as_ref().filter(|state|state.matches(batch.stroke_id,&intent))
+                    None=>(!batch.stroke_start).then(||self.reservoir.state.as_ref().filter(|state|state.matches(batch.stroke_id,intent))
                         .map(|state|(state.version.clone(),false)).ok_or(GpuRasterError::Invariant("prepared material bind group state is inconsistent"))).transpose()?,
                 };
                 match incoming {
@@ -4524,11 +4527,10 @@ impl WgpuRasterizer {
         self.abandon_wet();
         self.wet_plan = Default::default();
         if let Some(reservation) = self.wet_reservation.take() { self.commit_raster_working(reservation); }
-        if (result.is_err() || self.metrics.submissions == submitted) && !had_settling {
-            if let Some(pending) = self.settling.take() {
+        if (result.is_err() || self.metrics.submissions == submitted) && !had_settling
+            && let Some(pending) = self.settling.take() {
                 pending.disarm();
             }
-        }
         self.reconcile_stamp_frame();
         self.release_original_room();
         self.end_frame_memory();

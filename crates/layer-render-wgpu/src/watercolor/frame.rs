@@ -128,7 +128,7 @@ impl WgpuRasterizer {
             if legacy.insert(target) && let Some(settlement) = self.legacy_at(packet, target) {
                 outputs.extend(settlement.outputs().iter().map(|&tile| (target, tile)));
                 required.extend(settlement.reads().iter().map(|&tile| (target, tile)));
-                plan.ops.push_back((index, Op::Settle(settlement)));
+                plan.ops.push_back((index, Op::Settle(Box::new(settlement))));
             }
             let mark = marks.entry(target).or_insert_with(|| self.wet.watermark(target));
             let skip = match Watermark::admit(*mark, batch) {
@@ -158,7 +158,7 @@ impl WgpuRasterizer {
             }
             let capture = pending.get(&target).filter(|_| packet.commit_rasters).and_then(|scene| scene.raster(target)).filter(|root| !self.wet.flushed(target, root)).cloned();
             let reset = self.resets(packet) && current.is_some();
-            let inked: BTreeSet<_> = wash.fresh.intersection(&held).copied().collect();
+            let inked: BTreeSet<_> = wash.fresh.intersection(held).copied().collect();
             let tiles = if reset || capture.is_some() { held.clone() } else { inked.clone() };
             if tiles.len() < held.len() && packet.commit_rasters && !self.wet.leased(target) {
                 let ahead = if wash.injected || current.is_some_and(|wet| !wet.frozen) { MAX_STEPS_PER_FRAME } else { 0 };

@@ -471,145 +471,6 @@ fn initialize_pages<K: Copy + Ord>(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::layer_tests::placement;
-
-    #[test]
-    fn a_fill_preview_with_an_equal_new_selection_reads_pages_named_for_that_selection() {
-        let extent=[512,256];
-        let document=placement::paint_document(extent,"Enclosed fill");
-        let target=placement::target(&document);
-        let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        r.compilation.blocking(||r.layer_masks.pipelines.initialize.compile());
-        let enclosed=||layer_core::Selection::pixels(Arc::new(layer_core::SelectionPixels::bytes(extent,[0,0,512,256],vec![255;512*256/4]).unwrap()));
-        let preview=|selection:layer_core::Selection| {
-            let mut coverage=layer_core::CoverageSnapshot::reveal_all(document.artwork.coverage.next_handle(),extent,[0;2]);
-            coverage.source.default_coverage=0.;coverage.selection=Some(selection);
-            layer_render::FillPreview {transaction:1,revision:1,target,operation:layer_core::RasterOperation {placement:layer_core::Affine::IDENTITY,coverage,
-                kind:layer_core::RasterOperationKind::Fill {color:[0.1,0.4,0.7,1.],texture:Default::default(),alpha_locked:false,edges:None,underfill:None}}}
-        };
-        for fill in [preview(enclosed()),preview(enclosed())] {
-            let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
-            r.layer_masks.prepare(&r.device,&mut encoder,(document.scene(),&[],Some(&fill)),extent,false,&mut r.selection_clip).unwrap();
-            let coverage=&fill.operation.coverage;
-            for coordinate in [[0,0],[1,0]] {
-                let name=crate::raster::contents::command_mask(&coverage.source,coverage.selection.as_ref(),coordinate).unwrap();
-                assert!(r.layer_masks.command_pages[&((target,u32::MAX,false),coordinate)].read(name,Some(&encoder.submission())).is_ok(),
-                    "the preview's page {coordinate:?} holds its own selection's name");
-            }
-            r.uploads.finish(&encoder);encoder.submit(&r.queue);
-        }
-    }
-
-    #[test]
-    fn a_mask_page_cloned_into_the_command_and_snapshot_maps_is_charged_once() {
-        let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        let (paint,resident)=(r.raster_tiers.paint.used(),r.resident_bytes());
-        let page=MaskPage::new(&r.device,&r.raster_tiers.paint);
-        let bytes=page.storage_bytes();
-        let target=SourceTarget::default();
-        r.layer_masks.pages.insert((target,[0;2]),page.clone());
-        r.layer_masks.command_pages.insert(((target,0,false),[0;2]),page.clone());
-        r.layer_masks.snapshots.entry((target,1,false)).or_default().pages.insert((target,[0;2]),page);
-        assert_eq!(r.raster_tiers.paint.used()-paint,bytes,"the mask texture is charged to the paint tier");
-        assert_eq!(r.resident_bytes()-resident,bytes,"aliases of one texture are counted once");
-    }
-
-    #[test]
-    fn background_underfill_keeps_only_band_pages_and_matches_explicit_zero_pages() {
-        let extent=[768;2];
-        let selection=|contains:fn(u32,u32)->bool| {
-            let mut words=vec![0;extent[0] as usize*extent[1] as usize/4];
-            for y in 0..extent[1] {for x in 0..extent[0] {if contains(x,y) {
-                words[((y*extent[0]+x)/4) as usize]|=255<<((x%4)*8);
-            }}}
-            layer_core::Selection::pixels(Arc::new(layer_core::SelectionPixels::bytes(extent,[0,0,768,768],words).unwrap()))
-        };
-        let background=selection(|_,_|true);
-        let band=selection(|x,y|(x==128 || x==640) && (128..=640).contains(&y)
-            || (y==128 || y==640) && (128..=640).contains(&x));
-        let mut results=Vec::new();
-        for explicit_zero in [false,true] {
-            let mut document=placement::paint_document(extent,"Background band");
-            let target=placement::target(&document);
-            placement::set_source(&mut document,layer_core::color::source::rgba8_source(extent,|_,_|[128,64,32,128]));
-            let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-            crate::test_support::submit_ready(&mut r,FramePacket {reset_layers:true,..crate::test_support::packet(document.scene(),extent)}).unwrap();
-            let mut coverage=layer_core::CoverageSnapshot::reveal_all(document.artwork.coverage.next_handle(),extent,[0;2]);
-            coverage.source.default_coverage=0.;coverage.selection=Some(background.clone());
-            let operation=layer_core::RasterOperation {placement:layer_core::Affine::IDENTITY,coverage,
-                kind:layer_core::RasterOperationKind::Fill {color:[0.1,0.4,0.7,1.],texture:Default::default(),alpha_locked:false,
-                    edges:None,underfill:Some(band.clone())}};
-            let batch=DabBatch {kind:DabBatchKind::RasterOperation(0),dab_count:0,damage:operation.bounds(extent),
-                ..crate::test_support::dab_batch(target,crate::tests::test_style(BrushExecution::Dry),layer_core::Rect::from_extent(extent))};
-            placement::paint_mut(&mut document).operations=Arc::new(vec![operation]);
-            let packet=FramePacket {dab_batches:std::slice::from_ref(&batch),..crate::test_support::packet(document.scene(),extent)};
-            r.compilation.blocking(||r.layer_masks.pipelines.initialize.compile());
-            let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
-            r.layer_masks.prepare(&r.device,&mut encoder,(packet.scene,packet.dab_batches,None),extent,false,&mut r.selection_clip).unwrap();
-            assert_eq!(r.layer_masks.command_pages.keys().filter(|(key,_)|!key.2).count(),9);
-            assert_eq!(r.layer_masks.command_pages.keys().filter(|(key,_)|key.2).count(),8);
-            assert!(!r.layer_masks.command_pages.contains_key(&((target,0,true),[1,1])));
-            if explicit_zero {
-                let mut page=MaskPage::new(&r.device,&r.raster_tiers.paint);
-                let coverage=underfill_coverage(&document.scene().operations(target).unwrap()[0]).unwrap();
-                page.clear(&mut encoder,0.,crate::raster::contents::command_mask(&coverage.source,coverage.selection.as_ref(),[1,1]).unwrap()).unwrap();
-                r.layer_masks.command_pages.insert(((target,0,true),[1,1]),page);
-            }
-            r.uploads.finish(&encoder);encoder.submit(&r.queue);
-            crate::test_support::submit_ready(&mut r,packet).unwrap();
-            let pixels=r.readback_srgb_rgba8().unwrap();
-            let center=((384*extent[0]+384)*4) as usize;
-            let edge=((384*extent[0]+128)*4) as usize;
-            assert_eq!(pixels[center+3],255);
-            assert_eq!(pixels[((384*extent[0]+128)*4+3) as usize],255);
-            assert_ne!(&pixels[center..center+4],&pixels[edge..edge+4]);
-            results.push(pixels);
-        }
-        assert_eq!(results[0],results[1]);
-    }
-
-    #[test]
-    fn a_dry_mask_completion_covers_what_the_same_painted_completion_deposits() {
-        let extent=[256;2];
-        let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::Pencil);
-        assert!(crate::dry_material::dry_flow(&style));
-        for (incoming,weight) in [([-1.,0.],1.),([1.,0.],1.),([-1.,0.],0.)] {
-            let mut document=placement::paint_document(extent,"Completion mask");
-            let mut mask=placement::reveal_all(extent,[0;2]);
-            mask.source.default_coverage=0.;
-            placement::set_mask(&mut document,mask);
-            let body=layer_render::Dab {center:layer_core::Point {x:128.,y:128.},radii:[12.;2],previous:[12.,12.,1.,0.],motion:[6.,0.],
-                contact:[1.,0.,0.,0.],previous_contact:[1.,0.,0.,0.],..crate::layer_tests::dab([1.;4])};
-            let end=[body.completion(incoming,[0.;2],weight)];
-            let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-            crate::test_support::submit_ready(&mut r,FramePacket {reset_layers:true,..crate::test_support::packet(document.scene(),extent)}).unwrap();
-            let covered=SourceTarget::Coverage(placement::mask_snapshot(&document).target);
-            let painted=placement::target(&document);
-            for (stroke,target) in [(1,covered),(2,painted)] {
-                let mut batch=crate::test_support::dab_batch(target,style.clone(),end[0].bounds());
-                batch.stroke_id=layer_core::StrokeId(stroke);
-                crate::test_support::submit_ready(&mut r,FramePacket {dabs:&end,dab_batches:std::slice::from_ref(&batch),
-                    ..crate::test_support::packet(document.scene(),extent)}).unwrap();
-            }
-            let coverage:Vec<f32>=crate::test_support::mask_page_bytes(&r,covered,[0,0]).as_chunks::<4>().0.iter().map(|v|f32::from_le_bytes(*v)).collect();
-            let page=r.paint_layers.iter().find(|layer|layer.id==painted).unwrap().pages.iter().find(|page|page.coordinate==[0,0]).unwrap();
-            let deposit=crate::test_support::float_pixels(&r,&r.read_color_page(painted,page,false,None).unwrap().value().texture);
-            let peak=deposit.iter().map(|p|p[3]).fold(0f32,f32::max);
-            assert_eq!(peak>0.1,weight>0.,"incoming={incoming:?} weight={weight}: the painted completion deposits {peak}");
-            for side in [-1f32,1.] {
-                let at=((128*PAGE_SIZE) as f32+128.+side*9.) as usize;
-                assert!((coverage[at]-deposit[at][3]).abs()<2e-3,
-                    "incoming={incoming:?} weight={weight} side={side}: mask {} against painted {}",coverage[at],deposit[at][3]);
-            }
-            let error=coverage.iter().zip(&deposit).map(|(c,p)|(c-p[3]).abs()).fold(0f32,f32::max);
-            assert!(error<2e-3,"incoming={incoming:?} weight={weight}: the mask differs from the painted completion by {error}");
-        }
-    }
-}
-
 impl WgpuRasterizer {
     #[cfg(not(target_arch="wasm32"))]
     pub(crate) fn restore_mask_page(&mut self,blob:&Arc<layer_core::raster::TileBlob>,name:layer_core::raster::ContentVersion)->Result<MaskPage,GpuRasterError> {
@@ -775,5 +636,144 @@ impl WgpuRasterizer {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layer_tests::placement;
+
+    #[test]
+    fn a_fill_preview_with_an_equal_new_selection_reads_pages_named_for_that_selection() {
+        let extent=[512,256];
+        let document=placement::paint_document(extent,"Enclosed fill");
+        let target=placement::target(&document);
+        let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        r.compilation.blocking(||r.layer_masks.pipelines.initialize.compile());
+        let enclosed=||layer_core::Selection::pixels(Arc::new(layer_core::SelectionPixels::bytes(extent,[0,0,512,256],vec![255;512*256/4]).unwrap()));
+        let preview=|selection:layer_core::Selection| {
+            let mut coverage=layer_core::CoverageSnapshot::reveal_all(document.artwork.coverage.next_handle(),extent,[0;2]);
+            coverage.source.default_coverage=0.;coverage.selection=Some(selection);
+            layer_render::FillPreview {transaction:1,revision:1,target,operation:layer_core::RasterOperation {placement:layer_core::Affine::IDENTITY,coverage,
+                kind:layer_core::RasterOperationKind::Fill {color:[0.1,0.4,0.7,1.],texture:Default::default(),alpha_locked:false,edges:None,underfill:None}}}
+        };
+        for fill in [preview(enclosed()),preview(enclosed())] {
+            let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
+            r.layer_masks.prepare(&r.device,&mut encoder,(document.scene(),&[],Some(&fill)),extent,false,&mut r.selection_clip).unwrap();
+            let coverage=&fill.operation.coverage;
+            for coordinate in [[0,0],[1,0]] {
+                let name=crate::raster::contents::command_mask(&coverage.source,coverage.selection.as_ref(),coordinate).unwrap();
+                assert!(r.layer_masks.command_pages[&((target,u32::MAX,false),coordinate)].read(name,Some(&encoder.submission())).is_ok(),
+                    "the preview's page {coordinate:?} holds its own selection's name");
+            }
+            r.uploads.finish(&encoder);encoder.submit(&r.queue);
+        }
+    }
+
+    #[test]
+    fn a_mask_page_cloned_into_the_command_and_snapshot_maps_is_charged_once() {
+        let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let (paint,resident)=(r.raster_tiers.paint.used(),r.resident_bytes());
+        let page=MaskPage::new(&r.device,&r.raster_tiers.paint);
+        let bytes=page.storage_bytes();
+        let target=SourceTarget::default();
+        r.layer_masks.pages.insert((target,[0;2]),page.clone());
+        r.layer_masks.command_pages.insert(((target,0,false),[0;2]),page.clone());
+        r.layer_masks.snapshots.entry((target,1,false)).or_default().pages.insert((target,[0;2]),page);
+        assert_eq!(r.raster_tiers.paint.used()-paint,bytes,"the mask texture is charged to the paint tier");
+        assert_eq!(r.resident_bytes()-resident,bytes,"aliases of one texture are counted once");
+    }
+
+    #[test]
+    fn background_underfill_keeps_only_band_pages_and_matches_explicit_zero_pages() {
+        let extent=[768;2];
+        let selection=|contains:fn(u32,u32)->bool| {
+            let mut words=vec![0;extent[0] as usize*extent[1] as usize/4];
+            for y in 0..extent[1] {for x in 0..extent[0] {if contains(x,y) {
+                words[((y*extent[0]+x)/4) as usize]|=255<<((x%4)*8);
+            }}}
+            layer_core::Selection::pixels(Arc::new(layer_core::SelectionPixels::bytes(extent,[0,0,768,768],words).unwrap()))
+        };
+        let background=selection(|_,_|true);
+        let band=selection(|x,y|(x==128 || x==640) && (128..=640).contains(&y)
+            || (y==128 || y==640) && (128..=640).contains(&x));
+        let mut results=Vec::new();
+        for explicit_zero in [false,true] {
+            let mut document=placement::paint_document(extent,"Background band");
+            let target=placement::target(&document);
+            placement::set_source(&mut document,layer_core::color::source::rgba8_source(extent,|_,_|[128,64,32,128]));
+            let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+            crate::test_support::submit_ready(&mut r,FramePacket {reset_layers:true,..crate::test_support::packet(document.scene(),extent)}).unwrap();
+            let mut coverage=layer_core::CoverageSnapshot::reveal_all(document.artwork.coverage.next_handle(),extent,[0;2]);
+            coverage.source.default_coverage=0.;coverage.selection=Some(background.clone());
+            let operation=layer_core::RasterOperation {placement:layer_core::Affine::IDENTITY,coverage,
+                kind:layer_core::RasterOperationKind::Fill {color:[0.1,0.4,0.7,1.],texture:Default::default(),alpha_locked:false,
+                    edges:None,underfill:Some(band.clone())}};
+            let batch=DabBatch {kind:DabBatchKind::RasterOperation(0),dab_count:0,damage:operation.bounds(extent),
+                ..crate::test_support::dab_batch(target,crate::tests::test_style(BrushExecution::Dry),layer_core::Rect::from_extent(extent))};
+            placement::paint_mut(&mut document).operations=Arc::new(vec![operation]);
+            let packet=FramePacket {dab_batches:std::slice::from_ref(&batch),..crate::test_support::packet(document.scene(),extent)};
+            r.compilation.blocking(||r.layer_masks.pipelines.initialize.compile());
+            let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
+            r.layer_masks.prepare(&r.device,&mut encoder,(packet.scene,packet.dab_batches,None),extent,false,&mut r.selection_clip).unwrap();
+            assert_eq!(r.layer_masks.command_pages.keys().filter(|(key,_)|!key.2).count(),9);
+            assert_eq!(r.layer_masks.command_pages.keys().filter(|(key,_)|key.2).count(),8);
+            assert!(!r.layer_masks.command_pages.contains_key(&((target,0,true),[1,1])));
+            if explicit_zero {
+                let mut page=MaskPage::new(&r.device,&r.raster_tiers.paint);
+                let coverage=underfill_coverage(&document.scene().operations(target).unwrap()[0]).unwrap();
+                page.clear(&mut encoder,0.,crate::raster::contents::command_mask(&coverage.source,coverage.selection.as_ref(),[1,1]).unwrap()).unwrap();
+                r.layer_masks.command_pages.insert(((target,0,true),[1,1]),page);
+            }
+            r.uploads.finish(&encoder);encoder.submit(&r.queue);
+            crate::test_support::submit_ready(&mut r,packet).unwrap();
+            let pixels=r.readback_srgb_rgba8().unwrap();
+            let center=((384*extent[0]+384)*4) as usize;
+            let edge=((384*extent[0]+128)*4) as usize;
+            assert_eq!(pixels[center+3],255);
+            assert_eq!(pixels[((384*extent[0]+128)*4+3) as usize],255);
+            assert_ne!(&pixels[center..center+4],&pixels[edge..edge+4]);
+            results.push(pixels);
+        }
+        assert_eq!(results[0],results[1]);
+    }
+
+    #[test]
+    fn a_dry_mask_completion_covers_what_the_same_painted_completion_deposits() {
+        let extent=[256;2];
+        let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::Pencil);
+        assert!(crate::dry_material::dry_flow(&style));
+        for (incoming,weight) in [([-1.,0.],1.),([1.,0.],1.),([-1.,0.],0.)] {
+            let mut document=placement::paint_document(extent,"Completion mask");
+            let mut mask=placement::reveal_all(extent,[0;2]);
+            mask.source.default_coverage=0.;
+            placement::set_mask(&mut document,mask);
+            let body=layer_render::Dab {center:layer_core::Point {x:128.,y:128.},radii:[12.;2],previous:[12.,12.,1.,0.],motion:[6.,0.],
+                contact:[1.,0.,0.,0.],previous_contact:[1.,0.,0.,0.],..crate::layer_tests::dab([1.;4])};
+            let end=[body.completion(incoming,[0.;2],weight)];
+            let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+            crate::test_support::submit_ready(&mut r,FramePacket {reset_layers:true,..crate::test_support::packet(document.scene(),extent)}).unwrap();
+            let covered=SourceTarget::Coverage(placement::mask_snapshot(&document).target);
+            let painted=placement::target(&document);
+            for (stroke,target) in [(1,covered),(2,painted)] {
+                let mut batch=crate::test_support::dab_batch(target,style.clone(),end[0].bounds());
+                batch.stroke_id=layer_core::StrokeId(stroke);
+                crate::test_support::submit_ready(&mut r,FramePacket {dabs:&end,dab_batches:std::slice::from_ref(&batch),
+                    ..crate::test_support::packet(document.scene(),extent)}).unwrap();
+            }
+            let coverage:Vec<f32>=crate::test_support::mask_page_bytes(&r,covered,[0,0]).as_chunks::<4>().0.iter().map(|v|f32::from_le_bytes(*v)).collect();
+            let page=r.paint_layers.iter().find(|layer|layer.id==painted).unwrap().pages.iter().find(|page|page.coordinate==[0,0]).unwrap();
+            let deposit=crate::test_support::float_pixels(&r,&r.read_color_page(painted,page,false,None).unwrap().value().texture);
+            let peak=deposit.iter().map(|p|p[3]).fold(0f32,f32::max);
+            assert_eq!(peak>0.1,weight>0.,"incoming={incoming:?} weight={weight}: the painted completion deposits {peak}");
+            for side in [-1f32,1.] {
+                let at=((128*PAGE_SIZE) as f32+128.+side*9.) as usize;
+                assert!((coverage[at]-deposit[at][3]).abs()<2e-3,
+                    "incoming={incoming:?} weight={weight} side={side}: mask {} against painted {}",coverage[at],deposit[at][3]);
+            }
+            let error=coverage.iter().zip(&deposit).map(|(c,p)|(c-p[3]).abs()).fold(0f32,f32::max);
+            assert!(error<2e-3,"incoming={incoming:?} weight={weight}: the mask differs from the painted completion by {error}");
+        }
     }
 }

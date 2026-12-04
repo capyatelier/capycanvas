@@ -30,7 +30,7 @@ impl Pages {
         working_scene_frame(&mut r,frame(&doc,0));
         let mut required=crate::compile::Needs::capture_scene(&r,doc.scene(),false);
         required.render.extend(crate::startup::SourceKinds::for_scene(doc.scene()).pipelines(&r.scene_pipelines.source).cloned());
-        required.compute.extend(r.scene_pipelines.scale_pipelines(r.display_precision(doc.scene()).format()).into_iter().cloned());
+        required.compute.extend(r.scene_pipelines.scale_pipelines(r.display_precision(doc.scene()).format()).cloned());
         pollster::block_on(required.prepare(&r.compilation)).unwrap();
         let (wake,wakes)=std::sync::mpsc::channel();
         r.set_preparation_wake(Arc::new(move||{let _=wake.send(());}));

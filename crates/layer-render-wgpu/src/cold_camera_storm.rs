@@ -77,7 +77,8 @@ impl EvictionLag {
     }
 }
 
-struct Reads {state:Arc<(Mutex<(usize,bool,usize)>,Condvar)>,seed:u64,profile:IoProfile}
+type ReadWaitState = (Mutex<(usize, bool, usize)>, Condvar);
+struct Reads {state:Arc<ReadWaitState>,seed:u64,profile:IoProfile}
 impl Reads {
     fn new(seed:u64,profile:IoProfile)->Self {Self {state:Arc::new((Mutex::new((0,false,0)),Condvar::new())),seed,profile}}
     fn observe(&self)->Arc<dyn Fn(u64,usize)+Send+Sync> {
@@ -130,7 +131,7 @@ fn document(fixture:Fixture,seed:u64)->Document {
                 for (index,part) in value.to_le_bytes().into_iter().enumerate() {bytes[index*4]=part%128;}
                 let width=(extent[0]-x*PAGE_SIZE).min(PAGE_SIZE) as usize;
                 let height=(extent[1]-y*PAGE_SIZE).min(PAGE_SIZE) as usize;
-                for row in bytes.chunks_exact_mut(PAGE_SIZE as usize*4).take(height) {row[width*4..].fill(0);}
+                for row in bytes.as_chunks_mut::<{ PAGE_SIZE as usize*4 }>().0.iter_mut().take(height) {row[width*4..].fill(0);}
                 bytes[height*PAGE_SIZE as usize*4..].fill(0);
                 tiles.insert(TileKey {plane:RasterPlane::Color,coordinate:[x,y]},RasterTile::backed(TileBlob::encode(descriptor,&bytes).unwrap()));
             }}

@@ -34,7 +34,7 @@ impl PendingFrame {
         native_admission: Option<raster::native_edit::NativeAdmission>,
     ) -> Self {
         let scene = frame.scene.view();
-        let owned = frame.commit_rasters.then(|| source_access::pending_rasters(scene).into_iter().map(|(_, root)| root).collect()).unwrap_or_default();
+        let owned = if frame.commit_rasters { source_access::pending_rasters(scene).into_iter().map(|(_, root)| root).collect() } else { Default::default() };
         Self { frame, view, operation, capture: None, owned, native_admission, disarmed: false }
     }
     pub fn fail(&self, error: &str) {

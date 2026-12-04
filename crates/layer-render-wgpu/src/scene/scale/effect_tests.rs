@@ -278,7 +278,6 @@ fn native_pointwise_captures_reuse_source_bindings_across_strips() {
     let target = doc.scene().order().iter().find_map(|handle| doc.scene().source_target(*handle)).unwrap();
     let mut dab = crate::tests::test_dab([extent[0] as f32 / 2., extent[1] as f32 / 2.], [0.; 4], 1.); dab.radii = [extent[0] as f32; 2];
     let held = layer_render::DabBatch { stroke_start: true, ..dab_batch(target, crate::tests::unfed_erase_style(), dab.bounds()) };
-    #[expect(clippy::mutable_key_type,reason="Texture view keys use stable resource identities")]
     let mut frames = Vec::new();
     for _ in 0..8 {
         crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&held), composite_all: false, ..frame }).unwrap();
@@ -1749,7 +1748,7 @@ fn scene_counters_match_a_structure_walk_after_seeded_allocations_and_frees() {
             _ => { if let Some(scene) = r.scene.as_ref() { scene.valid.store(false, std::sync::atomic::Ordering::Release); } }
         }
         let mut frame = packet(doc.scene(), extent);
-        let scale = 1. / (1 << (seed >> 8) % 3) as f32;
+        let scale = 1. / (1 << ((seed >> 8) % 3)) as f32;
         frame.view.document_to_surface = [scale, 0., 0., scale, 0., 0.];
         frame.composite_all = seed & 64 != 0;
         if seed & 128 != 0 { crate::memory::memory_tests::legacy_scene_frame(&mut r, frame); } else { submit_published(&mut r, frame); }

@@ -876,11 +876,11 @@ fn discarded_frames_leave_the_wash_its_writes_and_its_capture_as_they_were() {
     let contact = blue([200., 200.], 60.);
     let stroke = stroke_of(&layer, wash(), 1, &contact);
     r.test.discard_frame = true;
-    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[stroke.clone()], ..packet(layer.scene(), EXTENT) }).unwrap();
+    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: std::slice::from_ref(&stroke), ..packet(layer.scene(), EXTENT) }).unwrap();
     assert!(!r.test.discard_frame, "the painted frame was dropped");
     let target = target(&layer);
     assert!(r.wet.targets().is_empty() && r.wet.watermark(target).is_none(), "a dropped frame starts no wash");
-    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[stroke.clone()], ..packet(layer.scene(), EXTENT) }).unwrap();
+    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: std::slice::from_ref(&stroke), ..packet(layer.scene(), EXTENT) }).unwrap();
     let mut once = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     submit_ready(&mut once, FramePacket { dabs: &[contact], dab_batches: &[stroke], ..packet(layer.scene(), EXTENT) }).unwrap();
     assert!(wet_pixels(&r, target) == wet_pixels(&once, target), "the resubmitted stroke matches a single injection");

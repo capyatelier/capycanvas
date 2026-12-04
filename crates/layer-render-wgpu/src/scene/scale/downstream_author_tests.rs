@@ -55,7 +55,7 @@ fn author_after_undo(consumer:Consumer) {
         assert_eq!(actual.present(),reference.present(),"{consumer:?} at {scale}: presentation must match fresh selected history");
         match consumer {
             Consumer::Smudge=>assert!(result.values().all(|bytes|bytes.iter().all(|byte|*byte==0)),"Smudge must not pick up undone A"),
-            Consumer::LoadedOil=>assert!(result.values().any(|bytes|bytes.chunks_exact(4).any(|rgba|rgba[3]>0)),"Loaded Oil must author real B"),
+            Consumer::LoadedOil=>assert!(result.values().any(|bytes|bytes.as_chunks::<4>().0.iter().any(|rgba|rgba[3]>0)),"Loaded Oil must author real B"),
             Consumer::FloodFill=> {
                 assert_eq!(pixel(&expected,256,96),[0,0,255,255],"the fresh fill covers the former A core");
                 assert_eq!(pixel(&result,256,96),pixel(&expected,256,96),"undone A must not bound or survive the fill");

@@ -22,6 +22,7 @@ impl WindowPipelines {
         Self { reduce: Pipelines::new(device), half: Deferred::compute(device,
             "display mip window", &pipeline_layout, &shader, "copy"), layout }
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_tile(&self,r:&mut WgpuRasterizer,encoder:&mut crate::submission::CommandEncoder,
         work:&mut Image,source:&crate::source_access::TileTexture,image:&layer_core::color::source::SourceImage,coordinate:[u32;2],level:u32,
     )->Result<(),GpuRasterError> {

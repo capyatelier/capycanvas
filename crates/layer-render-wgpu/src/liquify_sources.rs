@@ -144,7 +144,10 @@ impl LiquifySources {
         let identity = Identity { owner: scene.owner(), raster: current.raster.identity(), base: current.base.clone(), original: original.as_ref().map(|source| Arc::as_ptr(source) as usize) };
         if self.identity.as_ref() != Some(&identity) {
             let mut wanted = Vec::new();
-            let known = [Some(current), original.as_deref()].into_iter().flatten().fold(true, |known, source| leaves(source, &mut wanted) && known);
+            let mut known = true;
+            for source in [Some(current), original.as_deref()].into_iter().flatten() {
+                known = leaves(source, &mut wanted) && known;
+            }
             let centre = r.scale_display.as_ref().and_then(scene::scale::Cache::pointer).unwrap_or_else(|| {
                 let shown = display_mips::view_bounds(packet.view, packet.document_extent, 0).unwrap_or(PixelRect::EMPTY);
                 [(shown.min_x() + shown.max_x()) as f32 / 2., (shown.min_y() + shown.max_y()) as f32 / 2.]

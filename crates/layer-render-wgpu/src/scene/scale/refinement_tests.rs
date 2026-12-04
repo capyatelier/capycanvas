@@ -945,12 +945,12 @@ fn published_clipped_paint_preserves_exact_pages_during_the_next_contact() {
         frame.view.document_to_surface = [0.25, 0., 0., 0.25, 0., 0.];
         frame
     }
-    fn settle(mut r: &mut WgpuRasterizer, doc: &Document) {
+    fn settle(r: &mut WgpuRasterizer, doc: &Document) {
         for step in 0..=65 {
             if r.next_frame()!=layer_render::FrameDemand::Work { break; }
             assert!(step < 65);
             r.wait_idle().unwrap();
-            crate::test_support::submit_ready(&mut r, frame(doc)).unwrap();
+            crate::test_support::submit_ready(r, frame(doc)).unwrap();
         }
         r.wait_idle().unwrap();
     }
@@ -1796,7 +1796,7 @@ fn evicting_an_exact_cells_composite_triggers_zero_fresh_captures_while_a_due_ce
     for _ in 0..8 {
         if r.scale_display.as_ref().unwrap().has_exact_window() {break;}
         refine_frame(&mut r,frame,false);
-        composed.extend(r.metrics.frame_composited_pages.drain(..));
+        composed.append(&mut r.metrics.frame_composited_pages);
     }
     assert!(composed.contains(&(0,[1,0])),"due cell B must refine");
     assert!(!composed.contains(&(0,[0,0])),"already-exact cell A must trigger zero fresh captures after composite eviction: {composed:?}");

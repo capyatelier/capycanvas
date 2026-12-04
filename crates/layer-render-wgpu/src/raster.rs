@@ -715,6 +715,7 @@ impl WgpuRasterizer {
             + self.raster_buffers.transfer.used()
     }
 
+    #[allow(clippy::type_complexity)]
     fn raster_inputs(
         &self,target:SourceTarget,submission:Option<&submission::Submission>,include:impl Fn(TileKey)->bool,
     )->Result<(BTreeMap<TileKey,crate::resident::Resident<source_access::RawTile>>,Option<RasterWatercolor>),GpuRasterError> {

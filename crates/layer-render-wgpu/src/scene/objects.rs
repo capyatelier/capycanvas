@@ -289,6 +289,7 @@ impl Scene {
         Ok(ready)
     }
     fn capture_requester(&self) -> Class { if self.object_live || self.object_query { Class::Visible } else { Class::Refinement } }
+    #[allow(clippy::type_complexity)]
     pub(super) fn canonical_cover(&mut self, r: &WgpuRasterizer, packet: FramePacket<'_>, content: &object_spatial::Content,
         request: &CollectionJob, accepted:&mut sources::AcceptedInputs, class: Class,
     ) -> Result<(Option<Vec<(wgpu::TextureView, DocRect)>>, Vec<object_cache::ObjectWait>), GpuRasterError> {
@@ -320,7 +321,8 @@ impl Scene {
             .filter(|mip|!nearest || mip.level==0)
     }
     pub(super) fn collection_preview(&mut self,r: &WgpuRasterizer, job: &CollectionJob) -> Result<Option<CollectionPreview>, GpuRasterError> {
-        let mut identities: Vec<(PortableId, SourceIdentity, u32, [u32;2], [u32;2])> = Vec::new();
+        type PreviewIdentity = (PortableId, SourceIdentity, u32, [u32; 2], [u32; 2]);
+        let mut identities: Vec<PreviewIdentity> = Vec::new();
         let mut sources = Vec::new();
         let mut objects = Vec::with_capacity(job.keys.len());
         for index in 0..job.keys.len() {

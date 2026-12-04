@@ -125,8 +125,8 @@ fn slow_jittery_pencil_keeps_clean_density_and_peak_alpha() {
     let (mut actual_max, mut clean_max) = (0u8, 0u8);
     for (i, (actual, clean)) in actual
         .rgba
-        .chunks_exact(4)
-        .zip(clean.rgba.chunks_exact(4))
+        .as_chunks::<4>().0.iter()
+        .zip(clean.rgba.as_chunks::<4>().0)
         .enumerate()
     {
         let (x, y) = (i % 256, i / 256);
@@ -254,7 +254,7 @@ fn pass(engine:&mut support::Engine,input:&mut layer_engine::InputProducer<layer
     for i in 0..=64 {
         *time+=4_000_000;
         let mut event=support::pen_sample(i,64,*time,Point {x:32.5+3.*i as f32,y:128.5});
-        event.sequence=*time;event.pressure=pressure;
+        event.sequence = *time;event.pressure=pressure;
         input.push(event).unwrap();
         if i%cadence==0 || i==64 {support::drain_input(engine,*time,true);}
     }
@@ -1515,7 +1515,7 @@ fn dry_turn_preview_frames_keep_the_outer_corner_stable() {
                 .count();
             let body = render_recorded(&mut renderer, &capless);
             visible_caps |= image.rgba != body.rgba;
-            underlying_paint |= body.rgba.chunks_exact(4).any(|p| p[3] != 0);
+            underlying_paint |= body.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
             let persistent: Vec<_> = packet
                 .batches
                 .iter()
@@ -1535,8 +1535,8 @@ fn dry_turn_preview_frames_keep_the_outer_corner_stable() {
                         && (d.center.x - vertex.x).hypot(d.center.y - vertex.y) <= 1.5
                 });
             corner_committed |= commits;
-            if step > 32 && head.y - vertex.y >= radius * 0.5 {
-                if let Some((old, old_body)) = &previous {
+            if step > 32 && head.y - vertex.y >= radius * 0.5
+                && let Some((old, old_body)) = &previous {
                     for y in 0..256 {
                         for x in 0..256 {
                             let point = [x as f32 + 0.5, y as f32 + 0.5];
@@ -1576,7 +1576,6 @@ fn dry_turn_preview_frames_keep_the_outer_corner_stable() {
                         }
                     }
                 }
-            }
             previous = Some((image, body));
         }
         assert!(
@@ -1649,13 +1648,13 @@ fn frozen_dry_ending_preserves_overlapping_committed_grip() {
     let committed = support::image(&mut engine, time);
     let maximum = frozen
         .rgba
-        .chunks_exact(4)
-        .zip(committed.rgba.chunks_exact(4))
+        .as_chunks::<4>().0.iter()
+        .zip(committed.rgba.as_chunks::<4>().0)
         .map(|(a, b)| a[3].abs_diff(b[3]))
         .max()
         .unwrap();
     assert!(
-        frozen.rgba.chunks_exact(4).any(|p| p[3] > 0),
+        frozen.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
         "the frozen preview contains paint"
     );
     assert!(
@@ -1774,7 +1773,7 @@ fn dry_rest_preview_keeps_stationary_pressure_noise_stable() {
         support::drain_input(&mut engine, time, true);
         if index >= 46 {
             let held = support::image(&mut engine, time);
-            assert!(held.rgba.chunks_exact(4).any(|pixel| pixel[3] > 0));
+            assert!(held.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
             if let Some(frozen) = &frozen {
                 frozen.assert_eq(
                     &held,

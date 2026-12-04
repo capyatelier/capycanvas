@@ -129,6 +129,7 @@ fn sdr_endpoints_and_adjacent_boundaries_match_native_transfer() {
         }
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn assert_pixels(
     actual: &[u8],
     pixels: &[[f32; 4]],

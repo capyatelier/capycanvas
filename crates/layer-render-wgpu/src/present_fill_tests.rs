@@ -47,7 +47,7 @@ fn fill_reveal_presents_before_after_and_circles_without_raster_work() {
             metrics.raster_candidate_pixels,metrics.native_restore_submissions,renderer.artwork_revision,renderer.composite_revision)
     };
     let before=capture(&mut presenter,&engine);
-    assert!(before.chunks_exact(4).all(|pixel|pixel==[0,0,255,255]));
+    assert!(before.as_chunks::<4>().0.iter().all(|pixel|*pixel==[0,0,255,255]));
     let mut coverage=reveal_all(extent,[0;2]);coverage.source.default_coverage=0.;
     coverage.selection=Some(Selection::polygon(vec![Point{x:8.,y:8.},Point{x:56.,y:8.},Point{x:56.,y:56.},Point{x:8.,y:56.}]).unwrap());
     let operation=RasterOperation {placement:Affine::IDENTITY,coverage,

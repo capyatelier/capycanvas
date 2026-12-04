@@ -336,9 +336,9 @@ fn image_window_pixels_are_local_and_never_claim_missing_source_regions() {
         assert!(images.lookup(request.id,&request.source,1,PixelRect::full(request.source.extent),request.format,r.device.working_space()).is_none());
         let bytes=crate::layer_tests::page_bytes(&r,&images.entries[0].image.texture);
         let pixels:Vec<_>=if format==wgpu::TextureFormat::Rgba16Float {
-            bytes.chunks_exact(2).map(|bytes|layer_core::color::f16::from_bits(u16::from_le_bytes(bytes.try_into().unwrap())).to_f32()).collect()
-        } else {bytes.chunks_exact(4).map(|bytes|f32::from_le_bytes(bytes.try_into().unwrap())).collect()};
-        assert!(pixels.chunks_exact(4).all(|pixel|pixel==[0.25,0.5,0.75,1.]));
+            bytes.as_chunks::<2>().0.iter().map(|bytes|layer_core::color::f16::from_bits(u16::from_le_bytes(*bytes)).to_f32()).collect()
+        } else {bytes.as_chunks::<4>().0.iter().map(|bytes|f32::from_le_bytes(*bytes)).collect()};
+        assert!(pixels.as_chunks::<4>().0.iter().all(|pixel|*pixel==[0.25,0.5,0.75,1.]));
     }
 }
 
@@ -364,8 +364,8 @@ fn window_mips_keep_transparent_partial_source_edges() {
     let image=&images.entries[0].image;
     let bytes=crate::layer_tests::page_bytes(&r,&image.texture);
     let pixel=(129*image.texture.width() as usize+128)*8;
-    let values:Vec<_>=bytes[pixel..pixel+8].chunks_exact(2)
-        .map(|bytes|layer_core::color::f16::from_bits(u16::from_le_bytes(bytes.try_into().unwrap())).to_f32()).collect();
+    let values:Vec<_>=bytes[pixel..pixel+8].as_chunks::<2>().0.iter()
+        .map(|bytes|layer_core::color::f16::from_bits(u16::from_le_bytes(*bytes)).to_f32()).collect();
     assert_eq!(values,[0.0625,0.125,0.1875,0.25]);
 }
 

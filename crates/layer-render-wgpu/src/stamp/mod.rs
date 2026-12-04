@@ -55,6 +55,7 @@ pub(crate) fn view_zoom(transform: [f32; 6]) -> f32 {
     crate::display_mips::view_scale(transform).unwrap_or(0.0) as f32
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_fast_resolve_style(
     style: &DabStyle,
     is_mask: bool,
@@ -584,8 +585,8 @@ struct ActiveSnapshot {
 
 enum FrameCheckpointState {
     Empty,
-    Replaced(StrokeResources),
-    Mutated(ActiveSnapshot),
+    Replaced(Box<StrokeResources>),
+    Mutated(Box<ActiveSnapshot>),
 }
 
 struct FrameCheckpoint {
@@ -610,6 +611,7 @@ struct MergeCheckpoint {
     prev_new_paint_len: usize,
     prev_masks_len: usize,
     prev_last_submission: Option<submission::Submission>,
+    #[allow(clippy::type_complexity)]
     prev_edge_state: Option<(u64, IdMap<[u32; 2], u64>, IdMap<[u32; 2], ContentName>)>,
     committed: Option<CommittedMergeRollback>,
 }
@@ -1009,11 +1011,11 @@ impl StampEngine {
         }
         let state = if replacing {
             match self.active.take() {
-                Some(old) => FrameCheckpointState::Replaced(old),
+                Some(old) => FrameCheckpointState::Replaced(Box::new(old)),
                 None => FrameCheckpointState::Empty,
             }
         } else if let Some(active) = &self.active {
-            FrameCheckpointState::Mutated(ActiveSnapshot {
+            FrameCheckpointState::Mutated(Box::new(ActiveSnapshot {
                 storage: active.storage,
                 reduced: active.reduced.clone(),
                 constant_rgb: active.constant_rgb,
@@ -1034,7 +1036,7 @@ impl StampEngine {
                 generation: active.generation,
                 last_submission: active.last_submission.clone(),
                 last_preview_submission: active.last_preview_submission.clone(),
-            })
+            }))
         } else {
             FrameCheckpointState::Empty
         };
@@ -1058,7 +1060,7 @@ impl StampEngine {
                         self.active = None;
                     }
                     FrameCheckpointState::Replaced(old) => {
-                        self.active = Some(old);
+                        self.active = Some(*old);
                     }
                     FrameCheckpointState::Mutated(snap) => {
                         if let Some(active) = self.active.as_mut() {
@@ -1087,7 +1089,7 @@ impl StampEngine {
                 }
             } else if cp.submission.submitted() {
                 if let FrameCheckpointState::Replaced(old) = cp.state {
-                    self.retire_stroke(old, None);
+                    self.retire_stroke(*old, None);
                 }
             } else {
                 self.frame_checkpoint = Some(cp);
@@ -1474,6 +1476,7 @@ impl StampEngine {
         reqs
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn required_storage(
         &self,
         target: SourceTarget,
@@ -1766,7 +1769,7 @@ impl StampEngine {
         if let Some(cp) = self.frame_checkpoint.take()
             && let FrameCheckpointState::Replaced(old) = cp.state
         {
-            self.retire_stroke(old, None);
+            self.retire_stroke(*old, None);
         }
         if let Some(mut mcp) = self.merge_checkpoint.take()
             && let Some(committed) = mcp.committed.take()
@@ -2225,6 +2228,7 @@ impl WgpuRasterizer {
         pass.dispatch_workgroups(64, pairs.len() as u32, 1);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_promote_reduced(
         &self,
         encoder: &mut submission::CommandEncoder,
@@ -3004,16 +3008,15 @@ impl WgpuRasterizer {
             }
         };
 
-        if preview {
-            if promote_needed
+        if preview
+            && (promote_needed
                 || (!need_new
                     && !active_empty
                     && planned_storage != self.stamp.active.as_ref().unwrap().storage)
-                || !self.pipelines.stamp.preview_ready(planned_storage, !is_float, is_mask)
+                || !self.pipelines.stamp.preview_ready(planned_storage, !is_float, is_mask))
             {
                 return Ok(PixelRect::EMPTY);
             }
-        }
 
         self.stamp.record_frame_checkpoint(encoder.submission(), need_new);
         if need_new {

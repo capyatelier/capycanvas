@@ -3,7 +3,10 @@
 //! a global cache that can keep retired tiles or stroke state alive.
 use std::sync::{Arc, Mutex, Weak};
 
-pub(super) struct CachedBinding<K, const N: usize = 1>(Mutex<[Option<Box<(K, wgpu::BindGroup)>>; N]>);
+type BindingEntry<K> = Option<Box<(K, wgpu::BindGroup)>>;
+type MaterialHolderKey = (Option<layer_core::SourceTarget>, [u32; 2]);
+
+pub(super) struct CachedBinding<K, const N: usize = 1>(Mutex<[BindingEntry<K>; N]>);
 impl<K, const N: usize> Default for CachedBinding<K, N> {
     fn default() -> Self {
         Self(Mutex::new(std::array::from_fn(|_| None)))
@@ -77,7 +80,7 @@ impl MaterialBindings {
 }
 
 #[derive(Default)]
-pub(super) struct MaterialHolders(std::collections::HashMap<(Option<layer_core::SourceTarget>, [u32; 2]), Vec<Weak<MaterialBindings>>>);
+pub(super) struct MaterialHolders(std::collections::HashMap<MaterialHolderKey, Vec<Weak<MaterialBindings>>>);
 impl MaterialHolders {
     pub fn hold(&mut self, target: Option<layer_core::SourceTarget>, coordinate: [u32; 2], bindings: &Arc<MaterialBindings>) {
         let holders = self.0.entry((target, coordinate)).or_default();

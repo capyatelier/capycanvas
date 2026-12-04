@@ -200,6 +200,7 @@ impl Scene {
             Ok(())
         })
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn capture_raw_tile(
         &mut self, r: &mut WgpuRasterizer, packet: FramePacket<'_>, coordinate: [u32; 2],
         plan: &layer_core::TransformPixelsPlan, placements:&[(RasterPlane,Arc<Placement>)], encoder: &mut crate::submission::CommandEncoder,
@@ -215,7 +216,7 @@ impl Scene {
         let mut pages = Vec::with_capacity(placements.len());
         for (plane,placement) in placements {
             let plane=*plane;
-            let page = self.placed_raw_plane(r, packet.scene, target, &placement, coordinate, plane, accepted)?;
+            let page = self.placed_raw_plane(r, packet.scene, target, placement, coordinate, plane, accepted)?;
             let held = self.own(page);
             self.encode_jobs(r, encoder)?;
             let tile = RasterTile::pending(plane.descriptor_for(r.document_color(), packet.scene.color_mode(target)));
@@ -464,7 +465,7 @@ mod tests {
         let mut scene = Scene::new(&r).unwrap();
         let command = (SourceTarget::default(), 0, false);
         for value in [0., 0.0001, 1. / 255., 0.12345, 0.5, 0.9995, 1.] {
-            let code=(value as f64*f64::from(u16::MAX)).round() as u16;
+            let code=(value*f64::from(u16::MAX)).round() as u16;
             let value=f64::from(code)/f64::from(u16::MAX);
             let tile=layer_core::raster::RasterTile::backed(layer_core::raster::TileBlob::encode(
                 layer_core::raster::RasterPlane::Mask.descriptor(color),&code.to_le_bytes().repeat((PAGE_SIZE*PAGE_SIZE) as usize)).unwrap());

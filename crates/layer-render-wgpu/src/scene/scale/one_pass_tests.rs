@@ -2,7 +2,7 @@ use super::*;
 
 fn two_layers()->layer_core::Document {
     let mut document=blank_document([512,256]);
-    let layer=paint_occurrence(&mut document,"Wash",Some(rgba8_source([512,256],|x,y|[(x/2) as u8,90,(y) as u8,140]).into()));
+    let layer=paint_occurrence(&mut document,"Wash",Some(rgba8_source([512,256],|x,y|[(x/2) as u8,90,(y) as u8,140])));
     insert_occurrence(&mut document,layer,1);document
 }
 fn store_matches_window(harness:&Harness,label:&str) {
@@ -83,7 +83,7 @@ fn a_zoom_during_contact_replans_and_both_levels_match_a_fresh_renderer_after_th
 fn zooming_back_to_fit_presents_the_held_revision_for_cells_it_has_not_composed() {
     let extent=[2048,1024];
     let mut document=blank_document(extent);
-    let layer=paint_occurrence(&mut document,"Wash",Some(rgba8_source(extent,|x,y|[(x/8) as u8,90,(y/4) as u8,255]).into()));
+    let layer=paint_occurrence(&mut document,"Wash",Some(rgba8_source(extent,|x,y|[(x/8) as u8,90,(y/4) as u8,255])));
     insert_occurrence(&mut document,layer,1);
     let mut harness=Harness::new(document);
     harness.frame([0.25,0.,0.,0.25,0.,0.]);harness.settle();let fit=harness.present();
@@ -102,7 +102,7 @@ fn zooming_back_to_fit_presents_the_held_revision_for_cells_it_has_not_composed(
 #[test]
 fn an_engine_driven_pencil_stroke_at_72_percent_over_painted_tiles_composes_patches_after_its_second_frame() {
     let mut document=blank_document([1024,768]);
-    let layer=paint_occurrence(&mut document,"Wash",Some(rgba8_source([1024,768],|x,y|[(x/4) as u8,90,(y/3) as u8,140]).into()));
+    let layer=paint_occurrence(&mut document,"Wash",Some(rgba8_source([1024,768],|x,y|[(x/4) as u8,90,(y/3) as u8,140])));
     insert_occurrence(&mut document,layer,1);
     let mut harness=Harness::new(document);
     harness.engine.set_instant_feedback(InstantFeedbackConfig {enabled:true,..Default::default()}).unwrap();
@@ -139,7 +139,7 @@ fn an_engine_driven_pencil_stroke_at_72_percent_over_painted_tiles_composes_patc
 fn a_stroke_at_actual_size_over_a_complete_window_leaves_the_overview_absorption_owed() {
     let extent=[2048,1024];
     let mut document=blank_document(extent);
-    let layer=paint_occurrence(&mut document,"Wash",Some(rgba8_source(extent,|x,y|[(x/8) as u8,90,(y/4) as u8,255]).into()));
+    let layer=paint_occurrence(&mut document,"Wash",Some(rgba8_source(extent,|x,y|[(x/8) as u8,90,(y/4) as u8,255])));
     insert_occurrence(&mut document,layer,1);
     let mut harness=Harness::new(document);
     harness.frame([1.,0.,0.,1.,-512.,-256.]);harness.settle();

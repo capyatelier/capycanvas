@@ -66,13 +66,12 @@ impl StampTestExt for StampEngine {
         self.active.as_ref().map_or(0, |a| a.display_preview_shift)
     }
     fn reclaim_completed(&mut self) {
-        if self.merge_checkpoint.as_ref().is_some_and(|mcp| mcp.submission.submitted()) {
-            if let Some(mut mcp) = self.merge_checkpoint.take()
+        if self.merge_checkpoint.as_ref().is_some_and(|mcp| mcp.submission.submitted())
+            && let Some(mut mcp) = self.merge_checkpoint.take()
                 && let Some(committed) = mcp.committed.take()
             {
                 self.retire_stroke(committed.stroke, Some(mcp.submission));
             }
-        }
         self.reconcile_pools();
         for pool in self.pools.iter_mut().flatten() {
             pool.reclaim_completed();
@@ -141,6 +140,7 @@ fn stamp_style(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_batch(
     target: SourceTarget,
     stroke_id: u64,
@@ -481,7 +481,7 @@ fn cooperative_merge_cancellation_and_atomic_publication_error() {
         &mut r,
         FramePacket {
             dabs: &red_dabs,
-            dab_batches: &[red_batch.clone()],
+            dab_batches: std::slice::from_ref(&red_batch),
             ..packet(doc.scene(), extent)
         },
     )
@@ -3506,7 +3506,6 @@ fn per_frame_stamp_display_work_is_bounded_by_frame_damage() {
         let rx = 310.0f32;
         let ry = 150.0f32;
         let steps = 80usize;
-        let mut seq = 1u64;
         let mut ts = 10_000_000u64;
         let mut max_late_pages = 0usize;
         let mut max_reads = 0u64;
@@ -3525,7 +3524,7 @@ fn per_frame_stamp_display_work_is_bounded_by_frame_damage() {
             input
                 .push(PenEvent {
                     device_id: 1,
-                    sequence: seq,
+                    sequence: step as u64 + 1,
                     timestamp_ns: ts,
                     view_revision: 0,
                     phase,
@@ -3541,7 +3540,6 @@ fn per_frame_stamp_display_work_is_bounded_by_frame_damage() {
                     flags: SampleFlags::PRIMARY,
                 })
                 .unwrap();
-            seq += 1;
             ts += 5_000_000;
             let reads_before = engine.backend().metrics.display_reduction_reads;
             let passes_before = engine.backend().metrics.command_passes;
@@ -5032,7 +5030,7 @@ fn back_to_back_stroke_after_pen_up_and_undo_bounds_merge_chunks() {
         ViewTransform, input_queue,
     };
 
-    assert!(MERGE_CHUNK_PAGES <= crate::native_tiles::MAX_BATCH_TILES);
+    const { assert!(MERGE_CHUNK_PAGES <= crate::native_tiles::MAX_BATCH_TILES); }
     let extent = [2048u32, 1024];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
     let view = crate::test_support::view(extent);
@@ -6358,7 +6356,7 @@ fn m2_recheck_gate_grain_and_preview_regressions() {
         .map(|i| {
             let cx = (i % checker_side) / 4;
             let cy = (i / checker_side) / 4;
-            if (cx + cy) % 2 == 0 { 255 } else { 0 }
+            if (cx + cy).is_multiple_of(2) { 255 } else { 0 }
         })
         .collect();
     r.prepare_asset(
@@ -7648,8 +7646,8 @@ fn addendum4_zero_copy_display_preview_combines_with_native_and_preserves_settle
                 assert_eq!(actual, Some(expected_name.stamp()));
             }
             r.stamp.reclaim_completed();
-            for m in 0..StorageMode::COUNT {
-                if let Some(pool) = &r.stamp.pools[m] {
+            for (m, pool) in r.stamp.pools.iter().enumerate() {
+                if let Some(pool) = pool {
                     assert_eq!(pool.active_slots(), 0, "leaked slots in pool {m}");
                 }
             }
@@ -7792,8 +7790,8 @@ fn addendum5_prediction_never_mutates_committed_grain_binding() {
         let center = pixel_at(&settled, extent[0], 80, 80);
         assert!(center[3] > 0.99 && center[0] > 0.85, "committed dab must keep white grain: {center:?}");
         r.stamp.reclaim_completed();
-        for m in 0..StorageMode::COUNT {
-            if let Some(pool) = &r.stamp.pools[m] {
+        for (m, pool) in r.stamp.pools.iter().enumerate() {
+            if let Some(pool) = pool {
                 assert_eq!(pool.active_slots(), 0, "leaked slots in pool {m}");
             }
         }

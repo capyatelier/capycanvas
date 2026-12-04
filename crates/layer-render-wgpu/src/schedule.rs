@@ -184,7 +184,7 @@ impl Schedule {
         };
         loop {
             let head = { let core = self.0.lock().unwrap(); core.queue.first().map(|&head| { let entry = &core.entries[&head.1]; (head, entry.class, entry.closure, entry.best_effort()) }) };
-            let Some((head, class, closure, best_effort)) = head else { return None; };
+            let (head, class, closure, best_effort) = head?;
             let crowded = |admitted: &(usize, u64)| admitted.0 > 0 && admitted.1.saturating_add(closure.total()) > working / 4;
             if best_effort && crowded(&admitted) {
                 for victim in below(head) { preempt(victim, true, &mut admitted); }

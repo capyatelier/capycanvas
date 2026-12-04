@@ -84,9 +84,7 @@ fn gpu_panel_vector_differential_keyframes_mirrors_small_panes_and_multiple_anch
             let y=(row as f32+0.5)/4.;
             let crossings: Vec<Vec<_>>=paths.iter().zip(&surface.groups).map(|(path,g)| {
                 let y=y-g.bounds[1];
-                path.iter().filter_map(|(a,b)|
-                    ((a[1]<=y && b[1]>y)||(b[1]<=y && a[1]>y)).then(||
-                        (a[0]+(y-a[1])*(b[0]-a[0])/(b[1]-a[1]),if b[1]>a[1] {1i32} else {-1i32}))).collect()
+                path.iter().filter(|&(a,b)| (a[1]<=y && b[1]>y)||(b[1]<=y && a[1]>y)).map(|(a,b)| (a[0]+(y-a[1])*(b[0]-a[0])/(b[1]-a[1]),if b[1]>a[1] {1i32} else {-1i32})).collect()
             }).collect();
             for column in -23..96 {
                 let x=(column as f32+0.5)/4.;

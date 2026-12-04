@@ -288,7 +288,7 @@ fn assert_settled(r: &mut WgpuRasterizer, frame: FramePacket<'_>, reference: &[[
     assert_settled_with(r, frame, reference, |fresh| crate::test_support::submit_settled(fresh, frame));
 }
 
-fn assert_settled_with(mut r: &mut WgpuRasterizer, frame: FramePacket<'_>, reference: &[[f32; 4]], prepare_fresh: impl FnOnce(&mut WgpuRasterizer)) {
+fn assert_settled_with(r: &mut WgpuRasterizer, frame: FramePacket<'_>, reference: &[[f32; 4]], prepare_fresh: impl FnOnce(&mut WgpuRasterizer)) {
     let revision = r.artwork_revision;
     let pages = page_coordinates(PixelRect::full(frame.document_extent)).count();
     let idle = FramePacket { composite_all: false, reset_layers: false, dabs: &[], dab_batches: &[], restore_rasters: &[], ..frame };
@@ -323,7 +323,7 @@ fn assert_settled_with(mut r: &mut WgpuRasterizer, frame: FramePacket<'_>, refer
         }
         assert!(visits < pages + 1, "refinement must finish within one visit per native page");
         r.wait_idle().unwrap();
-        crate::test_support::submit_ready(&mut r, idle).unwrap();
+        crate::test_support::submit_ready(r, idle).unwrap();
         if r.navigator.revision == navigator { visits += 1; }
         check_work(r,work);
     }
@@ -349,7 +349,7 @@ fn assert_settled_with(mut r: &mut WgpuRasterizer, frame: FramePacket<'_>, refer
     assert_presentation_mip(r);
 
     let work = r.metrics.composited_pixels;
-    crate::test_support::submit_ready(&mut r, idle).unwrap();
+    crate::test_support::submit_ready(r, idle).unwrap();
     assert_eq!(r.metrics.composited_pixels, work, "completed refinement has no further work");
 }
 
@@ -3043,7 +3043,7 @@ fn a_stroke_on_the_bottom_layer_recomposes_a_constant_number_of_planes_whatever_
         let mut doc = document_at([512, 512]);
         let bottom = primary_target(&doc);
         for index in 1..layers {
-            let layer = paint_occurrence(&mut doc, &format!("Layer {index}"), Some(rgba8_source([512; 2], move |x, y| [(x / 2) as u8, index as u8, (y / 2) as u8, 160]).into()));
+            let layer = paint_occurrence(&mut doc, &format!("Layer {index}"), Some(rgba8_source([512; 2], move |x, y| [(x / 2) as u8, index as u8, (y / 2) as u8, 160])));
             insert_occurrence(&mut doc, layer, 0);
         }
         let extent = doc.composition().size;

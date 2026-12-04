@@ -3,9 +3,10 @@ use crate::PipelineDevice;
 use std::{cell::RefCell, future::Future, pin::Pin, rc::Rc, sync::Arc};
 
 type Completion = Pin<Box<dyn Future<Output = Result<(), String>>>>;
+type CompleteCallback = Box<dyn FnOnce(&Result<(), String>)>;
 pub(super) struct Work {
     begin: Box<dyn FnOnce() -> Completion>,
-    complete: Option<Box<dyn FnOnce(&Result<(), String>)>>,
+    complete: Option<CompleteCallback>,
 }
 pub(crate) struct Coordinator {
     queue: RefCell<Queue<Work>>,
@@ -46,40 +47,41 @@ impl Coordinator {
     ) -> Pin<Box<dyn Future<Output = Result<(), GpuRasterError>>>> {
         let shared = self.clone();
         Box::pin(async move {
-            let jobs = {
+            let next = {
                 let mut queue = shared.queue.borrow_mut();
                 if queue.required != 0 {
-                    let receiver = shared.wait();
-                    drop(queue);
-                    let _ = receiver.await;
-                    return Ok(());
-                }
-                let Some(first) = queue.take(Instant::now(), allow_optional) else {
-                    if queue.optional == 0 {
-                        return Ok(());
-                    }
-                    let receiver = shared.wait();
-                    drop(queue);
-                    let _ = receiver.await;
-                    return Ok(());
-                };
-                let mut jobs = vec![first];
-                if jobs[0].class.required() && jobs[0].independent {
-                    while jobs.len() < 4 {
-                        let Some(key) = queue.selected(Instant::now(), false) else {
-                            break;
-                        };
-                        let entry = &queue.entries[&key];
-                        if !entry.independent || entry.class != jobs[0].class {
-                            break;
+                    Err(Some(shared.wait()))
+                } else if let Some(first) = queue.take(Instant::now(), allow_optional) {
+                    let mut jobs = vec![first];
+                    if jobs[0].class.required() && jobs[0].independent {
+                        while jobs.len() < 4 {
+                            let Some(key) = queue.selected(Instant::now(), false) else {
+                                break;
+                            };
+                            let entry = &queue.entries[&key];
+                            if !entry.independent || entry.class != jobs[0].class {
+                                break;
+                            }
+                            let Some(job) = queue.take(Instant::now(), false) else {
+                                break;
+                            };
+                            jobs.push(job);
                         }
-                        let Some(job) = queue.take(Instant::now(), false) else {
-                            break;
-                        };
-                        jobs.push(job);
                     }
+                    Ok(jobs)
+                } else if queue.optional == 0 {
+                    Err(None)
+                } else {
+                    Err(Some(shared.wait()))
                 }
-                jobs
+            };
+            let jobs = match next {
+                Ok(jobs) => jobs,
+                Err(Some(receiver)) => {
+                    let _ = receiver.await;
+                    return Ok(());
+                }
+                Err(None) => return Ok(()),
             };
             if !jobs[0].class.required() && jobs[0].independent {
                 let receiver = shared.wait();

@@ -100,7 +100,7 @@ fn paper_without_texture_keeps_its_color_with_raised_lighting_values() {
     let raised = render(&mut r, &document);
     assert_ne!(raised, rough);
     assert!(r.paper_shade().is_none());
-    assert!(raised.0.chunks_exact(4).all(|pixel| pixel[..3].iter().all(|value| value.abs_diff(153) <= 1) && pixel[3] == 255));
+    assert!(raised.0.as_chunks::<4>().0.iter().all(|pixel| pixel[..3].iter().all(|value| value.abs_diff(153) <= 1) && pixel[3] == 255));
     set_paper(&mut document, &[(paper::RELIEF, EffectValue::Number(0.))]);
     assert_eq!(render(&mut r, &document), raised);
 }

@@ -139,9 +139,9 @@ fn dry_preview_end_owns_its_contact_before_main_only_dabs() {
                         assert_eq!(coordinate, without_coordinate);
                         assert_eq!(coordinate, base_coordinate);
                         for (index, ((expected, actual), unowned)) in expected
-                            .chunks_exact(16)
-                            .zip(actual.chunks_exact(16))
-                            .zip(unowned.chunks_exact(16))
+                            .as_chunks::<16>().0.iter()
+                            .zip(actual.as_chunks::<16>().0)
+                            .zip(unowned.as_chunks::<16>().0)
                             .enumerate()
                         {
                             let without = &without[index * 16..index * 16 + 16];
@@ -454,7 +454,7 @@ fn dry_preview_ownership_uses_the_original_end_across_compacted_pages() {
     ]);
     let (mut owned_contribution, mut outside_main) = (0, 0);
     for (coordinate, actual) in &moving {
-        for (index, actual) in actual.chunks_exact(16).enumerate() {
+        for (index, &actual) in actual.as_chunks::<16>().0.iter().enumerate() {
             let at = index * 16;
             let pixel = |pages: &std::collections::BTreeMap<[u32; 2], Vec<u8>>| {
                 pages
@@ -605,7 +605,7 @@ fn dry_continuation_coverage(
                 wgpu::TextureFormat::Rgba32Float
             );
             page_bytes(renderer, &read.value().texture)
-                .chunks_exact(16)
+                .as_chunks::<16>().0.iter()
                 .enumerate()
                 .filter_map(|(index, pixel)| {
                     (f32::from_le_bytes(pixel[12..16].try_into().unwrap()) > 0.).then_some([
@@ -797,8 +797,8 @@ fn canonical_dry_lift(
     let mut maximum = [0u8; 4];
     let mut changed = 0;
     for (before, after) in display_before
-        .chunks_exact(4)
-        .zip(display_after.chunks_exact(4))
+        .as_chunks::<4>().0.iter()
+        .zip(display_after.as_chunks::<4>().0)
     {
         changed += usize::from(before != after);
         for c in 0..4 {
@@ -870,8 +870,8 @@ fn moving_dry_lift_now_matches_canonical_paint_outside_the_settled_contact_and_c
             let (mut outside, mut outside_paint, mut owned_paint) = (0, 0, 0);
             for (coordinate, before) in &lift.before {
                 for (index, (before, after)) in before
-                    .chunks_exact(4)
-                    .zip(lift.after[coordinate].chunks_exact(4))
+                    .as_chunks::<4>().0.iter()
+                    .zip(lift.after[coordinate].as_chunks::<4>().0)
                     .enumerate()
                 {
                     let (x, y) = (

@@ -828,7 +828,7 @@ impl WgpuRasterizer {
     }
 }
 
-#[expect(clippy::mutable_key_type, reason = "Texture equality and hashing use immutable GPU handle identities")]
+#[cfg_attr(not(target_arch = "wasm32"), expect(clippy::mutable_key_type, reason = "Texture equality and hashing use immutable GPU handle identities"))]
 fn validate_working_inputs(inputs: &[(wgpu::Texture, RasterTile, layer_core::color::LayerColorMode)]) -> Result<(), GpuRasterError> {
     let mut identities = std::collections::HashSet::new();
     for (texture, _, _) in inputs {

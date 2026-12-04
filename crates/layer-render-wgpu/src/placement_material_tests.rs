@@ -95,7 +95,7 @@ fn raw_planes(r: &mut WgpuRasterizer, document: &Document) -> Planes {
             if let Some(tile) = tile {
                 let bytes = page_bytes(r, &tile.texture);
                 let bytes = if plane == RasterPlane::WatercolorWetness && tile.texture.format() == wgpu::TextureFormat::Rgba32Float {
-                    bytes.chunks_exact(16).flat_map(|pixel| pixel[..4].iter().copied()).collect()
+                    bytes.as_chunks::<16>().0.iter().flat_map(|pixel| pixel[..4].iter().copied()).collect()
                 } else { bytes };
                 planes.insert(TileKey { plane, coordinate }, bytes);
             }

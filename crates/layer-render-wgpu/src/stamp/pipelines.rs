@@ -812,12 +812,12 @@ impl StampPipelines {
         }
     }
 
-    pub fn mode_pipelines<'a>(
-        &'a self,
+    pub fn mode_pipelines(
+        &self,
         mode: StorageMode,
         include_half: bool,
         include_mask: bool,
-    ) -> impl Iterator<Item = &'a Deferred<wgpu::ComputePipeline>> {
+    ) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
         let fast = matches!(mode, StorageMode::Scalar | StorageMode::ColorSdr);
         [
             Some(self.accum_pipeline(mode)),

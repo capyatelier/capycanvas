@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, Weak};
 use crate::residency::{Charge, Tier};
 
+type LeaseState = (HashMap<usize, Weak<KeyLease>>, Option<Charge>);
 #[derive(Default)]
-struct Registry {tier:Arc<Tier>,leases:Mutex<(HashMap<usize,Weak<KeyLease>>,Option<Charge>)>}
+struct Registry {tier:Arc<Tier>,leases:Mutex<LeaseState>}
 #[derive(Clone,Default)]
 pub(super) struct KeyLeases(Arc<Registry>);
 pub(super) struct KeyLease {keys:Arc<[objects::ObjectKey]>,registry:Arc<Registry>,_charge:Charge}

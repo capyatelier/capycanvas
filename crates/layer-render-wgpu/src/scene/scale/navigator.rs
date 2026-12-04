@@ -748,8 +748,10 @@ mod tests {
         freshness_mismatches(actual,expected,plan,format).0
     }
 
+    type FreshnessMismatch = ([u32; 2], [f32; 4], [f32; 4]);
+
     fn freshness_mismatches(actual:&[[f32;4]],expected:&[[f32;4]],plan:display_mips::Plan,format:wgpu::TextureFormat)
-        ->(Option<([u32;2],[f32;4],[f32;4])>,[usize;2]) {
+        ->(Option<FreshnessMismatch>,[usize;2]) {
         let side=1<<plan.level;
         let mut first=None;let mut halves=[0;2];
         for y in 0..plan.size[1] {for x in 0..plan.size[0] {
@@ -771,7 +773,7 @@ mod tests {
         (first,halves)
     }
 
-    fn freshness_errors(r:&WgpuRasterizer,doc:&Document)->([f32;3],Option<([u32;2],[f32;4],[f32;4])>) {
+    fn freshness_errors(r:&WgpuRasterizer,doc:&Document)->([f32;3],Option<FreshnessMismatch>) {
         let expected=freshness_reference(doc);
         let cache=r.navigator.cache.as_ref().expect("Navigator must publish an image");
         let actual=pixels(r);let format=cache.texture().format();
@@ -892,6 +894,7 @@ mod tests {
         base.artwork.occurrences.get_mut(working).unwrap().mask.as_mut().unwrap().enabled=false;
         (base,working,above)
     }
+    #[allow(clippy::type_complexity)]
     fn contact_pictures(prepared:Option<&Document>,start:&Document,later:&Document)->Vec<Vec<(&'static str,display_mips::Plan,Vec<[f32;4]>)>> {
         let extent=start.composition().size;
         let mut r=WgpuRasterizer::new_native_headless(start.composition().color).unwrap();
@@ -1210,7 +1213,7 @@ mod tests {
         while r.next_frame()==FrameDemand::Work {
             woke+=1;crate::test_support::submit_ready(&mut r,next).unwrap();crate::test_support::complete(&r);
             if woke==1 {
-                let cache=r.scale_display.as_ref().unwrap();approximate=!cache.output_complete();
+                let cache=r.scale_display.as_ref().unwrap();approximate = !cache.output_complete();
                 assert!(cache.presented_matches_expected(),"the decode's completion presents the new revision in its first frame");
             }
             assert!(std::time::Instant::now()<deadline,"the woken display settles");
@@ -1661,7 +1664,7 @@ mod tests {
             assert!(r.navigator.inherited().is_some());
             let mut needs=crate::compile::Needs::capture_scene(r,alt_doc.scene(),false);
             needs.render.extend(crate::startup::SourceKinds::for_scene(alt_doc.scene()).pipelines(&r.scene_pipelines.source).cloned());
-            needs.compute.extend(r.scene_pipelines.scale_pipelines(wgpu::TextureFormat::Rgba16Float).into_iter().cloned());
+            needs.compute.extend(r.scene_pipelines.scale_pipelines(wgpu::TextureFormat::Rgba16Float).cloned());
             pollster::block_on(needs.prepare(&r.compilation)).unwrap();
             let dummy=hdr_dab(64.,64.,&style,[0.;4]);
             let dummy_batch=tap(target,&style,2,&dummy);

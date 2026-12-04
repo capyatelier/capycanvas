@@ -229,6 +229,7 @@ impl WgpuRasterizer {
         self.material_records.upload(&self.device, &mut self.uploads, encoder, records)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn material_source_binding(
         &mut self,
         batch: &DabBatch,
@@ -255,6 +256,7 @@ impl WgpuRasterizer {
 
     /// Bind what a retouching batch copies onto page `coordinate`: the pages
     /// `mapping` reads, around the destination.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn clone_source_binding(
         &mut self,
         batch: &DabBatch,

@@ -144,7 +144,7 @@ impl Harness {
 }
 
 fn tick(serial: u64, rate: Rate) -> Tick {
-    Tick { rate, grow: serial % u64::from(rate.per_second() / 15) == 0 }
+    Tick { rate, grow: serial.is_multiple_of(u64::from(rate.per_second() / 15)) }
 }
 
 fn wash(center: [f32; 2], radius: f32) -> Dab {

@@ -50,7 +50,7 @@ fn cancelling_a_persistent_rectangle_transform_preserves_unselected_ink_across_r
         layer_core::DeviceMemoryFacts {budget_bytes:Some(4<<30),..Default::default()}).unwrap();
     let (_,mut live)=engine_on(document,r);
     let zoom=0.77849996;
-    let translation=[664.229797,204.200012];
+    let translation=[664.229_8,204.200_01];
     live.set_view(ViewState {width_px:2560,height_px:1528,
         document_to_surface:[zoom,0.,0.,zoom,translation[0],translation[1]]},ViewTransform {
         revision:1,surface_to_document:[1./zoom,0.,0.,1./zoom,-translation[0]/zoom,-translation[1]/zoom],

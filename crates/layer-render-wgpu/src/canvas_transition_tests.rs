@@ -3,7 +3,7 @@ use crate::layer_tests::placement::{paint_document, paint_mut, target};
 use crate::test_support::{packet, submit_ready, submit_settled};
 
 fn refining(r: &WgpuRasterizer) -> bool {
-    crate::scene::scale::tests::publication_pending(&r) || r.scale_display.as_ref().is_some_and(|cache| cache.has_pending_work(r))
+    crate::scene::scale::tests::publication_pending(r) || r.scale_display.as_ref().is_some_and(|cache| cache.has_pending_work(r))
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn a_second_drawing_with_other_pixels_stays_hidden_until_its_own_picture_publish
     let revision = r.composite_revision;
     let mut hidden = 0;
     crate::test_support::submit_published_observing(&mut r, packet(second.scene(), PAPER), |r| {
-        assert!(canvas(r).chunks_exact(4).zip(old.chunks_exact(4)).all(|(shown, old)| shown != old), "the first drawing's window never presents as the second drawing");
+        assert!(canvas(r).as_chunks::<4>().0.iter().zip(old.as_chunks::<4>().0).all(|(shown, old)| shown != old), "the first drawing's window never presents as the second drawing");
         if !r.showing_drawing() { hidden += 1; }
     });
     assert!(hidden > 0, "the second drawing waits for its source while the first drawing's window is still committed");

@@ -167,11 +167,11 @@ fn gpu_panel_surface_audit_glass_matches_backdrop_regions_at_odd_extents() {
             let expected = render(&mut ordinary);
             let actual = render(&mut panel);
             let mut worst = [(0, [0, 0]); 2];
-            for axis in 0..2 { for at in 28..76 {
+            for (axis, slot) in worst.iter_mut().enumerate() { for at in 28..76 {
                 let [x, y] = if axis == 0 { [at, 28] } else { [28, at] };
                 let offset = ((y * size[0] + x) * 4) as usize;
                 let error = expected[offset].abs_diff(actual[offset]);
-                if error > worst[axis].0 { worst[axis] = (error, [x, y]); }
+                if error > slot.0 { *slot = (error, [x, y]); }
             }}
             eprintln!("panel-glass size={size:?} translation={translation:?} worst x/y={worst:?}");
             for (axis, (error, point)) in worst.into_iter().enumerate() {
@@ -442,13 +442,13 @@ fn gpu_panel_surfaces_remain_finite_through_float_surface_entry_and_exit() {
     let mut presenter = ViewportPresenter::for_renderer(&renderer, format);
     for gap in [73.75, 76.999, 77., 77.001, 80., 104., 121.999, 122., 122.001, 128., 131.25] {
         let bytes = pixels(&renderer, &mut presenter, &surface(gap), 1, format);
-        for (i, value) in bytes.chunks_exact(2).enumerate() {
+        for (i, value) in bytes.as_chunks::<2>().0.iter().enumerate() {
             let bits = u16::from_le_bytes([value[0], value[1]]);
             assert_ne!(bits & 0x7c00, 0x7c00, "nonfinite half float at gap {gap}, channel {i}: {bits:#06x}");
         }
         let interior = ((64 * SIZE[0] + 112) * 8) as usize;
         let white = u16::from_le_bytes([bytes[interior], bytes[interior + 1]]);
-        assert!(white >= 0x3bfe && white <= 0x3c02, "float surface must draw the panel at gap {gap}: {white:#06x}");
+        assert!((0x3bfe..=0x3c02).contains(&white), "float surface must draw the panel at gap {gap}: {white:#06x}");
     }
 }
 
@@ -541,7 +541,7 @@ fn gpu_panel_surface_scene_replacement_clears_old_sources_and_anchor_attachments
         assert_eq!(rgb(&a, scale, 72.25, 12.25), [255; 3]);
         assert_eq!(rgb(&a, scale, 92.25, 88.25), [255; 3]);
         let empty = render(&mut presenter, &[], &target);
-        assert!(empty.chunks_exact(4).all(|p| p == [0, 0, 0, 255]), "retention={retained:?}: clearing the scene must erase every former panel pixel");
+        assert!(empty.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]), "retention={retained:?}: clearing the scene must erase every former panel pixel");
 
         let mut receiver = group([16., 80., 80., 104.]);
         receiver.color = [0., 0., 1., 1.];
@@ -606,7 +606,7 @@ fn gpu_panel_shape_cache_recovers_a_discarded_presentation() {
     pollster::block_on(presenter.prepare(&renderer)).unwrap();
     presenter.present(&renderer,&target.create_view(&Default::default()),camera(SIZE),[0.,0.,0.,1.]).unwrap();
     let replacement=mirrored(surface(77.),false);
-    presenter.set_panel_surfaces(&renderer,&[replacement.clone()]);
+    presenter.set_panel_surfaces(&renderer,std::slice::from_ref(&replacement));
     let mut discarded=renderer.device().create_command_encoder(&Default::default());
     pollster::block_on(presenter.prepare(&renderer)).unwrap();
     presenter.encode(&renderer,&mut discarded,&target.create_view(&Default::default()),camera(SIZE),[0.,0.,0.,1.]).unwrap();
@@ -757,12 +757,12 @@ fn gpu_panel_surface_linear_targets_reproduce_opaque_palette_colors() {
             let scale=if encoding==crate::SdrSurfaceColor::WindowsScrgb {layer_core::color::hdr::REFERENCE_WHITE_NITS/80.}else{1.};
             for (y,expected) in [(64,palette.panel.0),(38,palette.tabbar.0)] {
                 let offset=((y*SIZE[0]+170)*8) as usize;
-                for channel in 0..3 {
+                for (channel, &expected_channel) in expected.iter().enumerate().take(3) {
                     let at=offset+channel*2;
                     let linear=f16::from_bits(u16::from_le_bytes([bytes[at],bytes[at+1]])).to_f32()/scale;
                     let actual=RgbSpace::Srgb.encode(f64::from(linear));
-                    assert!((actual-f64::from(expected[channel])/255.).abs()<=1./255.,
-                        "{theme:?}/{encoding:?} y={y} channel={channel}: {actual} vs {}",expected[channel]);
+                    assert!((actual-f64::from(expected_channel)/255.).abs()<=1./255.,
+                        "{theme:?}/{encoding:?} y={y} channel={channel}: {actual} vs {expected_channel}");
                 }
             }
         }
@@ -821,8 +821,8 @@ fn gpu_panel_glass_crossfade_preserves_rest_and_scales_premultiplied_output() {
         scene.opacity = 0.;
         for group in &mut scene.groups { group.opacity = 0.; }
         let transparent = render(&mut presenter, &[scene]);
-        let value = |bytes: &[u8]| f16::from_bits(u16::from_le_bytes(bytes.try_into().unwrap())).to_f32();
-        for (index, ((actual, rest), background)) in half.chunks_exact(2).zip(rest.chunks_exact(2)).zip(background.chunks_exact(2)).enumerate() {
+        let value = |bytes: &[u8; 2]| f16::from_bits(u16::from_le_bytes(*bytes)).to_f32();
+        for (index, ((actual, rest), background)) in half.as_chunks::<2>().0.iter().zip(rest.as_chunks::<2>().0).zip(background.as_chunks::<2>().0).enumerate() {
             let (actual, rest, background) = (value(actual), value(rest), value(background));
             let tolerance = f16::EPSILON.to_f32() * rest.abs().max(background.abs()).max(1.);
             assert!((actual - (rest + background) * 0.5).abs() <= tolerance,

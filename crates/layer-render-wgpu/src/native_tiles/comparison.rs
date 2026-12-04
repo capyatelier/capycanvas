@@ -54,8 +54,8 @@ impl CanonicalReadback {
     pub fn changed(&self,bytes:&[u8])->Result<bool,String> {
         if bytes.len()!=RESULT_BYTES as usize {return Err("Invalid canonical comparison size".into());}
         let mut changed=false;
-        for word in bytes.chunks_exact(4) {
-            match u32::from_le_bytes(word.try_into().unwrap()) {0=>{},1=>changed=true,_=>return Err("Invalid canonical comparison result".into()),}
+        for word in bytes.as_chunks::<4>().0 {
+            match u32::from_le_bytes(*word) {0=>{},1=>changed=true,_=>return Err("Invalid canonical comparison result".into()),}
         }
         Ok(changed)
     }

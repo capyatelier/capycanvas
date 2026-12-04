@@ -5,7 +5,7 @@ pub fn wet_raster(color: layer_core::color::DocumentColor, watercolor: RasterWat
     let mut data = RasterData { watercolor: Some(watercolor), ..Default::default() };
     for coordinate in pages {
         let (mut colors, mut water) = (vec![0; (TILE_SIZE * TILE_SIZE * 4) as usize], vec![0; (TILE_SIZE * TILE_SIZE) as usize]);
-        for (index, (rgba, depth)) in colors.chunks_exact_mut(4).zip(&mut water).enumerate() {
+        for (index, (rgba, depth)) in colors.as_chunks_mut::<4>().0.iter_mut().zip(&mut water).enumerate() {
             let index = index as u32;
             if wet(coordinate[0] * TILE_SIZE + index % TILE_SIZE, coordinate[1] * TILE_SIZE + index / TILE_SIZE) {
                 rgba.copy_from_slice(&pigment);

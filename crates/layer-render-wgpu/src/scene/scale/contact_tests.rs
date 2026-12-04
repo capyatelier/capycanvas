@@ -354,7 +354,7 @@ fn a_prediction_a_blur_spreads_into_the_next_cell_is_drawn_away_at_pen_up_like_a
     let drawn=|predicted:bool| {
         let mut r=renderer(&doc);crate::test_support::submit_settled(&mut r,frame);
         batched_frame(&mut r,frame,target,&style,&kept[..1],1,0);
-        let dabs=if predicted {vec![kept[1].clone(),tip.clone()]}else {vec![kept[1].clone()]};
+        let dabs=if predicted {vec![kept[1],tip]}else {vec![kept[1]]};
         batched_frame(&mut r,frame,target,&style,&dabs,1,1);
         let cache=r.scale_display.as_ref().unwrap();
         let live=(cache.contact_id().is_some() && cache.keyless(next),display_pixels(&r)[at]);
@@ -383,7 +383,7 @@ fn a_cell_a_discarded_contact_left_unnamed_is_not_named_by_a_later_contact_after
     let dabs=[stroke_dab(100.,128.),stroke_dab(300.,128.),stroke_dab(1800.,400.),stroke_dab(1810.,400.)];
     let send=|r:&mut WgpuRasterizer,dab:Option<&layer_render::Dab>,[start,end]:[bool;2],time:f32| {
         let batch=dab.map(|dab|stroke_batch(target,dab,start,end));
-        crate::test_support::submit_ready(r,FramePacket {dabs:dab.map_or(&[][..],std::slice::from_ref),dab_batches:batch.as_ref().map_or(&[][..],std::slice::from_ref),time_seconds:time,..frame}).unwrap();
+        crate::test_support::submit_ready(r,FramePacket {dabs:dab.map_or(&[][..],std::slice::from_ref),dab_batches:batch.as_slice(),time_seconds:time,..frame}).unwrap();
         r.scale_display.as_ref().unwrap().contact_id()
     };
     let paged=|r:&mut WgpuRasterizer| {
@@ -517,7 +517,7 @@ fn a_discarded_contact_frame_is_reduced_and_composed_again_by_the_next_frame() {
     let send=|r:&mut WgpuRasterizer,dab:Option<&layer_render::Dab>,kind:layer_render::DabBatchKind,start:bool,time:f32| {
         let batch=dab.map(|dab|layer_render::DabBatch {kind,..stroke_batch(target,dab,start,false)});
         let counts=crate::test_support::PassCounts::snapshot();
-        crate::test_support::submit_ready(r,FramePacket {dabs:dab.map_or(&[][..],std::slice::from_ref),dab_batches:batch.as_ref().map_or(&[][..],std::slice::from_ref),time_seconds:time,..frame}).unwrap();
+        crate::test_support::submit_ready(r,FramePacket {dabs:dab.map_or(&[][..],std::slice::from_ref),dab_batches:batch.as_slice(),time_seconds:time,..frame}).unwrap();
         crate::test_support::PassCounts::snapshot().delta(counts)
     };
     send(&mut r,Some(&kept[0]),layer_render::DabBatchKind::Persistent,true,0.01);
@@ -648,6 +648,7 @@ fn predicted_batches(target:SourceTarget,style:&layer_render::DabStyle,stroke:u6
         ..crate::test_support::dab_batch(target,style.clone(),dabs[index].bounds())};
     [batch(layer_render::DabBatchKind::Persistent,0),batch(layer_render::DabBatchKind::Preview,1)]
 }
+#[allow(clippy::too_many_arguments)]
 fn predicted_frame(r:&mut WgpuRasterizer,frame:FramePacket<'_>,target:SourceTarget,style:&layer_render::DabStyle,stroke:u64,dabs:&[layer_render::Dab;2],start:bool,time:f32)
     ->crate::test_support::PassCounts {
     let batches=predicted_batches(target,style,stroke,dabs,start);
@@ -800,7 +801,7 @@ fn a_contact_frame_after_the_first_refreshes_the_navigator_from_the_view_window_
             if *refreshed>0 {assert!(*time-refreshed_at>=0.05-1e-4,"contact frame {step} refreshes the Navigator {}s after the last refresh",*time-refreshed_at);refreshes+=1;}
             else {assert!(*pending,"contact frame {step} keeps a Navigator it did not refresh pending");}
         }
-        if *refreshed>0 {refreshed_at=*time;}
+        if *refreshed>0 {refreshed_at = *time;}
         if checked {assert!(*time-refreshed_at<=0.06+1e-4,"contact frame {step} shows a Navigator {}s old",*time-refreshed_at);}
     }
     assert!(refreshes>=1,"the Navigator refreshes during the contact");
@@ -2845,7 +2846,7 @@ fn a_presenter_that_misses_refinement_pictures_repaints_only_what_they_changed()
         let kept_marker=kept.chunks(4).enumerate().filter(|(index,_)|marked(*index)).all(|(_,pixel)|pixel==&marker[..4]);
         (kept_marker,kept.chunks(4).zip(repainted.chunks(4)).enumerate().all(|(index,(a,b))|marked(index) || a==b))
     };
-    assert_eq!(present(&r).1,true,"the settled photo presents like a full repaint");
+    assert!(present(&r).1,"the settled photo presents like a full repaint");
     r.queue().write_texture(wgpu::TexelCopyTextureInfo {texture:&shown,mip_level:0,origin:wgpu::Origin3d::ZERO,aspect:wgpu::TextureAspect::All},&marker,
         wgpu::TexelCopyBufferLayout {offset:0,bytes_per_row:Some(32),rows_per_image:None},wgpu::Extent3d {width:8,height:8,depth_or_array_layers:1});
     for (stroke,y) in [(1,900.),(2,1150.),(3,1400.)] {

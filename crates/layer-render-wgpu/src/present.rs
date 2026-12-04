@@ -2041,7 +2041,7 @@ mod tests {
         assert!(capture.pipeline.iter().any(|pipeline|!pipeline.ready()));
         assert!(!capture.overview_pipeline.as_ref().unwrap().ready());
         let image=capture.readback_rgba8(&renderer,crate::test_support::view(extent),[0.;4]).unwrap();
-        let paper=image.bytes.chunks_exact(4).filter(|pixel|pixel.iter().all(|channel|*channel>240)).count();
+        let paper=image.bytes.as_chunks::<4>().0.iter().filter(|pixel|pixel.iter().all(|channel|*channel>240)).count();
         assert!(paper>3000,"the first ready capture contains the paper, not an unencoded target: {paper}");
         assert!(capture.pipelines_ready(&renderer));
         assert!(!renderer.compilation.is_idle(),"capture preparation does not release input admission");
@@ -2095,7 +2095,7 @@ mod tests {
         let view = ViewState { document_to_surface: [1., 0., 0., 1., 1000., 1000.], ..crate::test_support::view(extent) };
         presenter.present(&renderer, &target, view, [0.2, 0.4, 0.6, 1.]).unwrap();
         let pixels: Vec<f32> = crate::layer_tests::page_bytes(&renderer, &texture)
-            .chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            .as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let size = extent.map(|v| v as f32);
         let mut partial = 0;
         for y in 0..extent[1] {

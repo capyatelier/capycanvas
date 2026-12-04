@@ -190,7 +190,8 @@ fn seeded_optional_admissions_never_evict_an_entry_a_higher_class_used_this_fram
     const CLASSES: [Class; 6] = [Class::Authored, Class::Visible, Class::Fallback, Class::Navigator, Class::Prefetch, Class::Refinement];
     let tier = tier(64 << 10, 8 << 10);
     let notice = Arc::new(AtomicBool::new(false));
-    let mut entries: Vec<(Arc<crate::residency::Lease>, Charge, Vec<(u64, Class)>)> = Vec::new();
+    type TierEntry = (Arc<crate::residency::Lease>, Charge, Vec<(u64, Class)>);
+    let mut entries: Vec<TierEntry> = Vec::new();
     let (mut seed, mut evicted) = (0x9e37_79b9_7f4a_7c15u64, 0);
     for _ in 0..4000 {
         tier.heap().begin_frame();

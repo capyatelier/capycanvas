@@ -449,6 +449,7 @@ impl Papers {
         }
         Ok(())
     }
+    #[allow(clippy::type_complexity)]
     pub(crate) fn wanted_images(&self,held:Option<&TextureSource>)->Result<Vec<(Arc<layer_core::raster::TileBlob>,[u32;2])>,GpuRasterError> {
         let mut wanted=Vec::new();
         for bake in self.bakes.iter().filter(|bake|held!=Some(&bake.surface.texture)) {
@@ -802,6 +803,9 @@ impl Papers {
         })
     }
 }
+
+struct MappingCompletion(Arc<AtomicU8>);
+impl Drop for MappingCompletion {fn drop(&mut self) {let _=self.0.compare_exchange(MAPPING,FAILED,Ordering::AcqRel,Ordering::Acquire);}}
 
 #[cfg(test)]
 mod tests {
@@ -1255,6 +1259,3 @@ mod tests {
         }
     }
 }
-
-struct MappingCompletion(Arc<AtomicU8>);
-impl Drop for MappingCompletion {fn drop(&mut self) {let _=self.0.compare_exchange(MAPPING,FAILED,Ordering::AcqRel,Ordering::Acquire);}}

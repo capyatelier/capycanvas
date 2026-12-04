@@ -192,7 +192,10 @@ impl ObjectCache {
     fn settle_seats(&self,task:&Task,returned:Option<crate::residency::Reservation>) {
         let spare=task.holds_part && task.collection.as_ref().is_none_or(|c|c.part+1>=c.request.parts());
         let Some(group)=task.group.as_ref().filter(|_|spare || returned.is_some()) else {return;};
-        self.schedule.budget(group,|budget|{if let Some(seat)=returned {budget.vacate(seat);} if spare {budget.shed(1);}});
+        self.schedule.budget(group,|budget|{
+            if let Some(seat)=returned {budget.vacate(seat);}
+            if spare {budget.shed(1);}
+        });
     }
     fn vacate(&self,task:&mut Task) {
         if let Some(group)=&task.group {for (_,seat) in task.seats.drain(..) {let seat=seat.release();self.schedule.budget(group,|budget|budget.vacate(seat));}}
@@ -232,6 +235,7 @@ impl ObjectCache {
     }
     pub fn reset_used(&mut self) { self.frame += 1; self.used.clear(); }
     pub fn take_damage(&mut self) -> BTreeMap<DamageKey, scale::Damage> { self.damage_bytes.resize(0); std::mem::take(&mut self.damage) }
+    #[allow(clippy::type_complexity)]
     pub fn cover(&mut self, request: &CollectionJob, mut inputs:Option<&mut sources::AcceptedInputs>) -> (Vec<(wgpu::TextureView, DocRect)>, bool, Vec<DocRect>, Vec<ObjectWait>) {
         let window = request.bounds();
         let mut missing = vec![window];

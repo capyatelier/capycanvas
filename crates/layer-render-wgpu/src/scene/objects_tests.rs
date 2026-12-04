@@ -469,7 +469,7 @@ fn affine_edits_clear_vacated_bounds_and_keep_shared_source_residency() {
         assert!(r.metrics.composited_pixels - work < 768 * 256, "object movement does not replay the full frame");
         assert_eq!(r.source_cache_work()[1], misses, "affine edits share immutable decoded source tiles");
         let expected = native(&mut r, &doc, Output::Artwork(None));
-        let actual = float_pixels(&r, &r.scale_display.as_ref().unwrap().texture().clone());
+        let actual = float_pixels(&r, r.scale_display.as_ref().unwrap().texture().clone());
         assert!(crate::test_support::max_error(&actual, &expected) < 2e-5, "old and new object bounds repaint");
     }
 }
@@ -638,7 +638,7 @@ fn object_masks_attached_effects_and_clipping_follow_both_stack_evaluators() {
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
     submit_ready(&mut r, packet(doc.scene(), doc.composition().size));
     let expected = native(&mut r, &doc, Output::Artwork(None));
-    let actual = float_pixels(&r, &r.scale_display.as_ref().unwrap().texture().clone());
+    let actual = float_pixels(&r, r.scale_display.as_ref().unwrap().texture().clone());
     assert!(crate::test_support::max_error(&actual, &expected) < 2e-5);
     let pixel = actual[10 * 64 + 10];
     assert!((pixel[3] - 0.125).abs() < 2e-5, "outer properties apply once: {pixel:?}");
@@ -837,7 +837,7 @@ fn a_started_canonical_task_finishes_its_parts_under_pressure_while_queued_start
         scene.begin_frame();
         let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
         r.drain_image_decodes(&mut encoder).unwrap();
-        let empty=super::super::object_cache::ObjectCache::for_scene(&scene,false);
+        let empty=super::super::object_cache::ObjectCache::for_scene(scene,false);
         let mut cache=std::mem::replace(&mut scene.object_results,empty);
         cache.advance_with_memory(r,scene,&mut encoder,|_|allowance).unwrap();
         cache.flush_retired(&encoder);
@@ -1480,7 +1480,7 @@ fn settle_live_frames(r: &mut WgpuRasterizer, frame: FramePacket<'_>, limit: usi
     crate::test_support::submit_ready(r, frame).unwrap();
     if let Some(submitted) = settle_on_wakes(r, frame, &wakes, limit, |r| if let Some(cache)=&r.scale_display {cache.assert_pending_capacity(r);}) { return submitted; }
     panic!("object scene must settle within {limit} submissions: deferred={}, image_waiting={}, moving={}, analysis={}, results_pending={}, results_bytes={}, completed_images={}, passes={}",
-        crate::scene::scale::tests::publication_pending(&r),r.image_decode_waiting(),r.moving_images_pending(),r.analysis_dirty,
+        crate::scene::scale::tests::publication_pending(r),r.image_decode_waiting(),r.moving_images_pending(),r.analysis_dirty,
         r.scene.as_ref().is_some_and(|scene|scene.object_results.pending()),r.scene.as_ref().map_or(0,|scene|scene.object_results.bytes()),
         r.moving_images.completed_images,r.metrics.command_passes);
 }
@@ -1685,7 +1685,7 @@ fn overlapping_canonical_windows_sample_only_their_uncovered_content() {
                 r.uploads.finish(&encoder); encoder.submit(&r.queue);
                 return (taps, pieces.into_iter().map(|(_, bounds)| bounds).collect::<Vec<_>>());
             }
-            let empty=super::super::object_cache::ObjectCache::for_scene(&scene,false);
+            let empty=super::super::object_cache::ObjectCache::for_scene(scene,false);
             let mut cache=std::mem::replace(&mut scene.object_results,empty);
             {let mut work=crate::test_support::work(false);taps += cache.advance(r, scene, &mut encoder,&mut work).unwrap();}
             scene.object_results = cache;
@@ -1723,7 +1723,7 @@ fn fit_strokes_update_a_held_presenter_after_an_exact_preview() {
     assert_eq!(cache.plan.bounds,PixelRect::full(extent));
     let mut presenter=crate::test_support::float_presenter(&r);presenter.set_target_retention(crate::TargetRetention::Kept);
     let texture=create_color_target(&r.device,[384;2],"held Fit stroke");
-    presenter.present(&mut r,&texture.1,view,[0.;4]).unwrap();
+    presenter.present(&r,&texture.1,view,[0.;4]).unwrap();
     assert!(float_pixels(&r,&texture.0)[192*384+192][1]<0.01);
     let mut dab=crate::layer_tests::dab([1.,0.,1.,1.]);dab.radii=[32.;2];dab.contact=[1.,0.,0.,0.];
     let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
@@ -1731,7 +1731,7 @@ fn fit_strokes_update_a_held_presenter_after_an_exact_preview() {
         dab.center=layer_core::Point {x:x as f32,y:768.};
         let mut batch=crate::test_support::dab_batch(target,style.clone(),dab.bounds());batch.stroke_start=step==0;batch.stroke_end=step==2;
         crate::test_support::submit_ready(&mut r,FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),..frame}).unwrap();
-        r.wait_idle().unwrap();presenter.present(&mut r,&texture.1,view,[0.;4]).unwrap();
+        r.wait_idle().unwrap();presenter.present(&r,&texture.1,view,[0.;4]).unwrap();
         let pixel=float_pixels(&r,&texture.0)[192*384+x as usize/4];
         assert!(pixel[0]>0.99 && pixel[2]>0.99 && pixel[1]<0.01,"Fit frame {step} must repaint current ink in its held target: {pixel:?}");
     }
@@ -1791,7 +1791,7 @@ fn photo_navigation_presents_current_camera_within_two_submissions() {
             if !r.has_presentable_frame() || crate::scene::scale::tests::publication_pending(r)
                 || !r.artwork_frame.as_ref().is_some_and(|frame| frame.view == view) { continue; }
             if r.scene.as_ref().is_some_and(|scene| scene.object_results.pending()) {
-                assert!(crate::scene::scale::tests::publication_pending(&r) || r.selected_display_cache().unwrap().approximating(),
+                assert!(crate::scene::scale::tests::publication_pending(r) || r.selected_display_cache().unwrap().approximating(),
                     "pending canonical work must not label mip pixels exact");
             }
             if seed != 0 {
@@ -2012,7 +2012,7 @@ fn perceptual_object_completion_preserves_an_unready_capture_prefix() {
     let (_,pending)=r.source_tiles.borrow_mut().plan_exact(&r,&cold,[0;2]).unwrap();
     let pending=pending.expect("the unrelated capture input must require decoding");
     assert!(!pending.ready());
-    scene.jobs.push(Job::DecodedTile(pending.clone()));scene.source_jobs=vec![0..1];
+    scene.jobs.push(Job::DecodedTile(pending.clone()));scene.source_jobs=std::iter::once(0..1).collect();
     let ranges=scene.source_jobs.clone();
     let content=scene.object_spatial.content(doc.scene(),owner).unwrap();
     let frame=FramePacket {blend_space:layer_core::BlendSpace::Perceptual,..packet(doc.scene(),extent)};
@@ -2130,7 +2130,7 @@ fn object_counters_match_a_cache_walk_after_seeded_windows_edits_and_completions
         }
         let mut frame = packet(doc.scene(), [1024, 768]);
         frame.view.width_px = 512; frame.view.height_px = 384;
-        let scale = 0.5 / f64::from(1 << (seed >> 9) % 2) as f32 as f64;
+        let scale = 0.5 / f64::from(1 << ((seed >> 9) % 2)) as f32 as f64;
         frame.view.document_to_surface = [scale as f32, 0., 0., scale as f32, 0., 0.];
         crate::test_support::submit_ready(&mut r, FramePacket { composite_all: step == 0, reset_layers: step == 0, ..frame }).unwrap();
         if seed & 4 != 0 { r.wait_idle().unwrap(); }

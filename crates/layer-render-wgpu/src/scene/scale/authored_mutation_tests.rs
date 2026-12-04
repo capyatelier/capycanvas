@@ -271,7 +271,7 @@ fn layers()->BaseScene {
     let pixels=|descriptor:PixelDescriptor,pixel:&dyn Fn(u32,u32)->Vec<u8>|RasterTile::backed(TileBlob::encode(descriptor,
         &(0..PAGE_SIZE*PAGE_SIZE).flat_map(|index|pixel(index%PAGE_SIZE,index/PAGE_SIZE)).collect::<Vec<u8>>()).unwrap());
     let tiles=|plane:RasterPlane,descriptor:PixelDescriptor,pixel:&dyn Fn(u32,u32)->Vec<u8>|[[0,0],[1,0]].map(|coordinate|(TileKey {plane,coordinate},pixels(descriptor,pixel)));
-    let striped=|x:u32,y:u32|if (x+y)/32%2==0 {220}else {0};
+    let striped=|x:u32,y:u32|if ((x+y) / 32).is_multiple_of(2) {220}else {0};
     let backdrop=paint_occurrence(&mut doc,"Backdrop",Some(photo(extent,255)));
     let painted=paint_occurrence(&mut doc,"Painted",None);
     paint_of(&mut doc,painted).raster=RasterRevision::backed(RasterData {watercolor:None,

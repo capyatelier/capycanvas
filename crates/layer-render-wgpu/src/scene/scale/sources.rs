@@ -602,6 +602,7 @@ impl Cache {
         }
         Ok(SourceWrite {id,plan,coordinate,region,key,derived,native,scratch})
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_source(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,
         id:SourceTarget,request:SourceRequest,class:Class,allowance:crate::frame_demand::Allowance,budget:&mut WorkBudget,
     )->Result<Prepared,GpuRasterError> {
@@ -702,7 +703,6 @@ impl Scene {
         let overrides=match output {scene::Output::Source(id)=>[(id,self.raw_placement(Default::default(),PixelRect::full(packet.scene.target_extent(id)),packet.scene.target_offset(id)))].into(),_=>Default::default()};
         Ok(crate::scene::sources::Inputs::placed(crate::scene::sources::PlacementSet::new(self.placement_frame.clone(),overrides)))
     }
-    #[expect(clippy::too_many_arguments,reason="A source write records its reduction into its admitted page with the inputs that cover it")]
     fn record_write(&mut self,r:&mut WgpuRasterizer,packet:FramePacket<'_>,write:&SourceWrite,image:&pages::Held,unit:&mut Unit,
         accepted:&mut crate::scene::sources::AcceptedInputs,
     )->Result<(),GpuRasterError> {
@@ -736,6 +736,7 @@ impl Scene {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn copy_reduced_source(&self,r:&WgpuRasterizer,scene:SceneView<'_>,id:SourceTarget,extent:[u32;2],level:u32,
         region:PixelRect,output:&display_mips::Image,encoder:&mut submission::CommandEncoder,
     )->bool {

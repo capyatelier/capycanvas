@@ -711,7 +711,7 @@ pub(crate) fn submit_published_observing(r: &mut WgpuRasterizer, frame: FramePac
     let idle = FramePacket { composite_all: false, reset_layers: false, dabs: if previews.is_empty() { &[] } else { frame.dabs }, dab_batches: &previews, restore_rasters: &[], ..frame };
     submit_ready(r, frame).unwrap();
     observe(r);
-    while crate::scene::scale::tests::publication_pending(&r) {
+    while crate::scene::scale::tests::publication_pending(r) {
         assert!(std::time::Instant::now() < deadline, "deferred composition must publish");
         r.wait_idle().unwrap();
         submit_ready(r, idle).unwrap();
@@ -1318,7 +1318,7 @@ pub(crate) fn bounded_outstanding_gpu_work(r:&WgpuRasterizer)->(crate::submissio
     for _ in 0..4 {
         record(count).submit(&r.queue);
         r.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        calibrated=duration(&r);
+        calibrated=duration(r);
         if (40. ..=75.).contains(&calibrated) {break;}
         count=calibration_count(count,calibrated);
     }

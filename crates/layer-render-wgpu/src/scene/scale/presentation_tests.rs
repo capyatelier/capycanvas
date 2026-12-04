@@ -561,9 +561,9 @@ fn pass_through_edits_and_mode_changes_match_full_recomposition() {
                 transform: layer_core::ImageTransform::affine(layer_core::Affine::translation(layer_core::Point { x: 23.5, y: -11.25 })),
             };
             reference.scene = None;
-            for (mut r, all) in [(&mut incremental, false), (&mut reference, true)] {
+            for (r, all) in [(&mut incremental, false), (&mut reference, true)] {
                 r.set_transform_preview(Some(&transform)).unwrap();
-                crate::test_support::submit_ready(&mut r, FramePacket { view: v, composite_all: all, ..packet(doc.scene(), doc.composition().size) }).unwrap();
+                crate::test_support::submit_ready(r, FramePacket { view: v, composite_all: all, ..packet(doc.scene(), doc.composition().size) }).unwrap();
                 submit(r, &doc, v, false, false);
             }
             assert!(incremental.next_frame()!=layer_render::FrameDemand::Work);
@@ -811,10 +811,10 @@ fn painting_at_fit_updates_the_level_it_presents() {
             let batch = dab_batch(source_at(&doc, 0), crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen), dab.bounds());
             for kind in [DabBatchKind::Preview, DabBatchKind::Persistent] {
                 let batch = DabBatch { kind, ..batch.clone() };
-                for (mut r, view) in [(&mut painted, fit), (&mut fresh, native)] {
+                for (r, view) in [(&mut painted, fit), (&mut fresh, native)] {
                     let frame=FramePacket {view,dabs:&[dab],dab_batches:std::slice::from_ref(&batch),composite_all:false,..packet(doc.scene(),extent)};
-                    if bounded {working_scene_frame(&mut r,frame);}
-                    crate::test_support::submit_ready(&mut r,frame).unwrap();
+                    if bounded {working_scene_frame(r,frame);}
+                    crate::test_support::submit_ready(r,frame).unwrap();
                 }
                 present(&painted, &mut presenter, fit);
             }

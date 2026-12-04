@@ -34,14 +34,14 @@ pub(crate) fn fixture_factory(hardware: &RendererFactory, budget: layer_core::Me
     shared.transient_memory = Some(budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(memory_device)));
     #[cfg(not(target_arch = "wasm32"))]
     let memory=Arc::new(crate::memory_sample::fixture_sampler(budget.clone(), memory_device));
-    let factory = RendererFactory(Arc::new(Factory { adapter: hardware.adapter().clone(), adapter_summary: hardware.0.adapter_summary.clone(), device: hardware.device().clone(), queue: hardware.queue().clone(),
+    
+    RendererFactory(Arc::new(Factory { adapter: hardware.adapter().clone(), adapter_summary: hardware.0.adapter_summary.clone(), device: hardware.device().clone(), queue: hardware.queue().clone(),
         choices: Default::default(), shared, budget: budget.clone(), memory_device,
         #[cfg(target_arch = "wasm32")] memory_summary: Default::default(),
         #[cfg(not(target_arch = "wasm32"))] memory: Mutex::new(Arc::downgrade(&memory)),
         #[cfg(not(target_arch = "wasm32"))] allocator_memory: budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(memory_device)),
         #[cfg(not(target_arch = "wasm32"))] _memory_fixture: Some(memory),
-    }));
-    factory
+    }))
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key { space: layer_core::color::RgbSpace, depth: layer_core::color::SampleDepth }
@@ -71,12 +71,12 @@ impl RendererFactory {
         shared.transient_memory = Some(budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(memory_device)));
         #[cfg(not(target_arch = "wasm32"))]
         let allocator_memory = budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(memory_device));
-        let factory = Self(Arc::new(Factory { adapter_summary: Arc::new(adapter_summary(&adapter.get_info())), adapter, device: (**device).clone(), queue, choices: Default::default(), shared, budget, memory_device,
+        
+        Self(Arc::new(Factory { adapter_summary: Arc::new(adapter_summary(&adapter.get_info())), adapter, device: (**device).clone(), queue, choices: Default::default(), shared, budget, memory_device,
             #[cfg(target_arch = "wasm32")] memory_summary: Default::default(),
             #[cfg(not(target_arch = "wasm32"))] memory: Default::default(),
             #[cfg(not(target_arch = "wasm32"))] allocator_memory,
-            #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))] _memory_fixture: None }));
-        factory
+            #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))] _memory_fixture: None }))
     }
     pub(super) fn pipeline_device(&self, color: layer_core::color::DocumentColor) -> PipelineDevice {
         PipelineDevice::from(self.device().clone()).with_device_recipes(&self.0.shared)
@@ -256,6 +256,18 @@ impl Recipes {
             material_layout, edge_layout, watercolor_layout, pipelines: Arc::new(pipelines), scene, transforms, masks, selection, selection_paint, paper, display, effects: OnceLock::new(), retouch: OnceLock::new(), liquify: OnceLock::new(), paper_export: OnceLock::new(), surfaces: Mutex::new(Vec::new()), _portable: portable }
     }
 }
+fn adapter_summary(info: &wgpu::AdapterInfo) -> layer_render::GpuAdapter {
+    let api = match info.backend {
+        wgpu::Backend::Vulkan => "Vulkan",
+        wgpu::Backend::Metal => "Metal",
+        wgpu::Backend::Dx12 => "Direct3D 12",
+        wgpu::Backend::Gl => "OpenGL",
+        wgpu::Backend::BrowserWebGpu => "WebGPU",
+        _ => "",
+    };
+    let driver = [info.driver.trim(), info.driver_info.trim()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+    layer_render::GpuAdapter { name: info.name.trim().to_string(), api, driver }
+}
 
 #[cfg(test)]
 mod tests {
@@ -393,16 +405,4 @@ mod tests {
         drop(pipeline);
         drop(raw);
     }
-}
-fn adapter_summary(info: &wgpu::AdapterInfo) -> layer_render::GpuAdapter {
-    let api = match info.backend {
-        wgpu::Backend::Vulkan => "Vulkan",
-        wgpu::Backend::Metal => "Metal",
-        wgpu::Backend::Dx12 => "Direct3D 12",
-        wgpu::Backend::Gl => "OpenGL",
-        wgpu::Backend::BrowserWebGpu => "WebGPU",
-        _ => "",
-    };
-    let driver = [info.driver.trim(), info.driver_info.trim()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
-    layer_render::GpuAdapter { name: info.name.trim().to_string(), api, driver }
 }

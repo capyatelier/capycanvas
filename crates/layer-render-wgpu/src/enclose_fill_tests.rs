@@ -246,7 +246,7 @@ fn rectangles(extent: [u32; 2], boxes: &[[u32; 4]]) -> Vec<u8> {
 fn enclose_fill_six_pixel_references_match_the_host_journey() {
     let extent=[384,256];let mut document=paint_document(extent,"Six pixel reference");
     placement::set_source(&mut document,layer_core::color::source::rgba8_source(extent,|x,y| {
-        let ink=[40,150,270].into_iter().any(|left|x>=left&&x<left+90&&y>=50&&y<170&&(x<left+6||x>=left+84||y<56||y>=164));
+        let ink=[40,150,270].into_iter().any(|left|x>=left&&x<left+90&&(50..170).contains(&y)&&(x<left+6||x>=left+84||!(56..164).contains(&y)));
         if ink {[0,0,0,255]}else{[0;4]}
     }));
     let ink=target(&document);let empty=paint_document(extent,"Destination");let (_,target)=placement::append_paint(&mut document,"Destination",placement::paint(&empty).clone());
@@ -938,7 +938,7 @@ fn enclose_fill_line_middle_ignores_a_cross_shaped_thin_pocket() {
             _ => false,
         };
         let border = (16..112).contains(&x) && (24..112).contains(&y)
-            && (y < 36 || y >= 96 || !(32..96).contains(&x));
+            && (!(36..96).contains(&y) || !(32..96).contains(&x));
         [0., 0., 0., if pocket { (9 + (x + y) % 4) as f32 / 255. } else if border { 0.5 } else { 0. }]
     };
     let mut document = paint_document(extent, "Thin pocket line middle");
@@ -1125,7 +1125,7 @@ fn reference_red_flat(edges:RegionEdges,smooth:bool,stop:bool)->(RegionResult,Ve
     let extent=[128;2];let mut document=paint_document(extent,"Reference border");
     placement::set_source(&mut document,layer_core::color::source::rgba8_source(extent,|x,y| {
         let line=(24..104).contains(&x)&&(24..104).contains(&y)
-            && (x<30||x>=98||y<30||y>=98);
+            && (!(30..98).contains(&x)||!(30..98).contains(&y));
         [0,0,0,if line {255}else{0}]
     }));
     let reference=placement::occurrence_id(&document);

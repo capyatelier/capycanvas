@@ -175,7 +175,7 @@ struct LineCapture<'a> {
 impl LineCapture<'_> {
     fn capture(&mut self,r:&mut WgpuRasterizer,packet:FramePacket<'_>,index:usize,crop:PixelRect,encoder:&mut submission::CommandEncoder)->Result<source_access::Sampled<()>,GpuRasterError> {
         let captured=self.source.region_into(r,packet,crop,&self.next.0,encoder)?;
-        copy(encoder,&self.seeds,&self.next.0,[0,index as u32],[0,SIDE],[1;2]);
+        copy(encoder,self.seeds,&self.next.0,[0,index as u32],[0,SIDE],[1;2]);
         Ok(captured)
     }
     fn draw(scene:&mut Scene,r:&WgpuRasterizer,next:&Texture,target:&wgpu::TextureView,crop:PixelRect) {
@@ -229,6 +229,7 @@ impl Scene {
         })();
         self.fill_capture=Some(capture);result
     }
+    #[allow(clippy::type_complexity)]
     pub(super) fn fill_edge_page(&mut self,r:&mut WgpuRasterizer,packet:FramePacket<'_>,target:SourceTarget,operation:&layer_core::RasterOperation,coordinate:[u32;2],encoder:&mut submission::CommandEncoder)->Result<Option<source_access::Sampled<(wgpu::BindGroup,[f32;4])>>,GpuRasterError> {
         let RasterOperationKind::Fill {edges:Some(edges),..}=&operation.kind else {unreachable!();};
         let extent=packet.scene.target_extent(target);let offset=packet.scene.target_offset(target);

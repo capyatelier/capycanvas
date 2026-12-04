@@ -15,7 +15,7 @@ fn shared_ready_encode_error_discards_jobs_before_any_unit_state_commits() {
     r.ensure_document_metadata(extent,doc.scene()).unwrap();working_scene_frame(&mut r,frame);
     let mut required=crate::compile::Needs::capture_scene(&r,doc.scene(),false);
     required.render.extend(crate::startup::SourceKinds::for_scene(doc.scene()).pipelines(&r.scene_pipelines.source).cloned());
-    required.compute.extend(r.scene_pipelines.scale_pipelines(r.display_precision(doc.scene()).format()).into_iter().cloned());
+    required.compute.extend(r.scene_pipelines.scale_pipelines(r.display_precision(doc.scene()).format()).cloned());
     pollster::block_on(required.prepare(&r.compilation)).unwrap();
     let mut encoder=submission::CommandEncoder::new(&r.device,&Default::default());
     for source in &sources {for coordinate in [[0,0],[1,0]] {
@@ -119,7 +119,7 @@ fn stream_fixture(
     let mut required = crate::compile::Needs::capture_scene(&r, doc.scene(), false);
     required.render.extend(crate::startup::SourceKinds::for_scene(doc.scene()).pipelines(&r.scene_pipelines.source).cloned());
     for format in [wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba32Float] {
-        required.compute.extend(r.scene_pipelines.scale_pipelines(format).into_iter().cloned());
+        required.compute.extend(r.scene_pipelines.scale_pipelines(format).cloned());
         required.compute.push(r.scene_pipelines.scale.output(format).project.clone());
     }
     pollster::block_on(required.prepare(&r.compilation)).unwrap();
@@ -175,7 +175,7 @@ fn stream_batches_outer_clear_stall_upload_window_and_prefix_error() {
     let extent = [2 * PAGE_SIZE - 3, 2 * PAGE_SIZE - 5];
     let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
     let src = rgba8_source(extent, |x, y| [(x * 7 + y * 3) as u8, (x * 5 + 19) as u8, (y * 11 + 41) as u8, 211]);
-    let (doc, mut r, mut scene, mut cache, owner) = stream_fixture(extent, 1, &[src.clone()], &tiles[..3], &[tiles[3]]);
+    let (doc, mut r, mut scene, mut cache, owner) = stream_fixture(extent, 1, std::slice::from_ref(&src), &tiles[..3], &[tiles[3]]);
     let frame = FramePacket { blend_space: layer_core::BlendSpace::Linear, composite_all: false, ..packet(doc.scene(), extent) };
     let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
     let (key, region, requests, handle) = accept_stream(&mut cache, &mut scene, &mut r, &doc, extent, owner, &mut enc);
@@ -201,7 +201,7 @@ fn stream_batches_outer_clear_stall_upload_window_and_prefix_error() {
 
     let full = [2 * PAGE_SIZE; 2];
     let gate_src = rgba8_source(full, |x, y| [(x % 251) as u8, (y % 239) as u8, 127, 255]);
-    let (doc, mut r, mut scene, mut cache, owner) = stream_fixture(full, 1, &[gate_src.clone()], &[[0, 0], [1, 0]], &[]);
+    let (doc, mut r, mut scene, mut cache, owner) = stream_fixture(full, 1, std::slice::from_ref(&gate_src), &[[0, 0], [1, 0]], &[]);
     let frame = FramePacket { blend_space: layer_core::BlendSpace::Linear, composite_all: false, ..packet(doc.scene(), full) };
     let gate = GatedStore::new(&layer_core::raster_storage::RetainedTiles::from_sources([gate_src.as_ref()]), false);
     let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
@@ -215,7 +215,7 @@ fn stream_batches_outer_clear_stall_upload_window_and_prefix_error() {
 
     let pair = [2 * PAGE_SIZE, PAGE_SIZE];
     let pair_src = rgba8_source(pair, |x, y| [(x % 233) as u8, (y % 229) as u8, 91, 255]);
-    let (doc, mut r, mut scene, mut cache, owner) = stream_fixture(pair, 1, &[pair_src.clone()], &[[0, 0]], &[[1, 0]]);
+    let (doc, mut r, mut scene, mut cache, owner) = stream_fixture(pair, 1, std::slice::from_ref(&pair_src), &[[0, 0]], &[[1, 0]]);
     let frame = FramePacket { blend_space: layer_core::BlendSpace::Linear, composite_all: false, ..packet(doc.scene(), pair) };
     let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
     let (key, region, requests, handle) = accept_stream(&mut cache, &mut scene, &mut r, &doc, pair, owner, &mut enc);
@@ -241,7 +241,7 @@ fn stream_batches_outer_clear_stall_upload_window_and_prefix_error() {
     let outer_expr = Arc::new(graph::Expression::Color([0., 1., 0., 1.].map(f32::to_bits)));
     let outer_region = PixelRect::full(pair);
     let outer_key = cache.page_key(outer_expr.clone(), outer_region);
-    let outer_image = cache.claim_page(&mut scene, &mut r, outer_key.clone(), Class::Visible).unwrap().unwrap();
+    let outer_image = cache.claim_page(&scene, &r, outer_key.clone(), Class::Visible).unwrap().unwrap();
     let outer_write = cache.pages.lock().unwrap().prepare_write(outer_key.clone(), outer_region, pages::Accuracy::Display, 1).unwrap();
     let root_write = cache.pages.lock().unwrap().prepare_write(outer_key.clone(), outer_region, pages::Accuracy::Display, 1).unwrap();
     let outer_handle = cache.accept_parent(&mut scene, &mut r, frame, page_rect([0, 0]), &[], 0, true, std::slice::from_ref(&outer_expr), Root::Store, false, Class::Visible, Class::Prefetch, crate::frame_demand::Allowance::Fresh, None, &mut enc).unwrap().unwrap();
@@ -279,7 +279,7 @@ fn material_pass_table_and_55_pass_preload() {
     use crate::test_support::PassCounts;
     let extent = [2 * PAGE_SIZE; 2];
     let src = rgba8_source(extent, |x, y| [if x < PAGE_SIZE { 200 } else { 40 }, if y < PAGE_SIZE { 180 } else { 60 }, 100, 255]);
-    let (doc, mut r, mut scene, _cache, _owner) = stream_fixture(extent, 1, &[src.clone()], &[[0, 0], [1, 0]], &[]);
+    let (doc, mut r, mut scene, _cache, _owner) = stream_fixture(extent, 1, std::slice::from_ref(&src), &[[0, 0], [1, 0]], &[]);
     let format = r.display_precision(doc.scene()).format();
     let [v0, v1] = [[0, 0], [1, 0]].map(|c| r.source_tiles.borrow().prepared_view(&src, c).unwrap().clone());
     let [a, b, l2] = [Image::with_format(&r, display_mips::Plan::at(extent, 1), format), Image::with_format(&r, display_mips::Plan::at(extent, 1), format), Image::with_format(&r, display_mips::Plan::at(extent, 2), format)];
@@ -418,7 +418,7 @@ fn stream_flushes_outer_material_placement_before_shifted_wet_step() {
         let mut required = crate::compile::Needs::capture_scene(&r, doc.scene(), true);
         required.render.extend(crate::startup::SourceKinds::for_scene(doc.scene()).pipelines(&r.scene_pipelines.source).cloned());
         for format in [wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba32Float] {
-            required.compute.extend(r.scene_pipelines.scale_pipelines(format).into_iter().cloned());
+            required.compute.extend(r.scene_pipelines.scale_pipelines(format).cloned());
         }
         pollster::block_on(required.prepare(&r.compilation)).unwrap();
         let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());

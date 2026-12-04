@@ -66,6 +66,7 @@ std::thread_local! {
     static ACCEPTED_RESIDENT_SET:std::cell::RefCell<Vec<wgpu::TextureView>>=const {std::cell::RefCell::new(Vec::new())};
     static RESIDENT_READS:std::cell::RefCell<Vec<wgpu::TextureView>>=const {std::cell::RefCell::new(Vec::new())};
     static ACCEPTED_READ_SET:std::cell::RefCell<Vec<Key>>=const {std::cell::RefCell::new(Vec::new())};
+    #[allow(clippy::type_complexity)]
     static ACCEPTED_READ_RESULTS:std::cell::RefCell<Option<Vec<(usize,Vec<String>)>>>=const {std::cell::RefCell::new(None)};
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -519,7 +520,7 @@ impl Inputs {
     }
 }
 fn refused_wait(refused:Option<crate::residency::Blocked>)->GpuRasterError {
-    refused.map_or(GpuRasterError::Invariant("a refused admission names its need"),|blocked|crate::frame_demand::Waiting::error(blocked))
+    refused.map_or(GpuRasterError::Invariant("a refused admission names its need"),crate::frame_demand::Waiting::error)
 }
 pub(crate) trait Admitted {fn class(&self)->crate::residency::Class;}
 impl Admitted for crate::residency::Reservation {fn class(&self)->crate::residency::Class {crate::residency::Reservation::class(self)}}
@@ -551,7 +552,9 @@ pub(in crate::scene) fn declare_colors(r:&WgpuRasterizer,scene:SceneView<'_>,wan
     declare(Inputs::default(),Declaration::scene(wanted,consumer),|accepted|page_coordinates(area).try_for_each(|c|accepted.color(r,scene,id,c).map(drop)))
 }
 #[cfg(test)]
-pub(crate) struct Recording(Option<(Vec<Key>,Vec<Key>,Vec<wgpu::TextureView>,Vec<wgpu::TextureView>)>);
+type RecordedReads = (Vec<Key>, Vec<Key>, Vec<wgpu::TextureView>, Vec<wgpu::TextureView>);
+#[cfg(test)]
+pub(crate) struct Recording(Option<RecordedReads>);
 #[cfg(test)]
 pub(crate) fn record_reads(inputs:&AcceptedInputs)->Recording {
     if inputs.declaring() || !ACCEPTED_READ_RESULTS.with(|results|results.borrow().is_some()) {return Recording(None);}
@@ -1847,6 +1850,7 @@ impl DecodedTiles {
         let pending=self.pending(&view,Some(pending));
         Ok((RawTile {texture,view},pending))
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn display(&mut self, r: &WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder,
         samples:Samples,input:&TileTexture,output:&wgpu::TextureView,uniforms:&wgpu::BindGroup,offset:u32,
     ) -> Result<(), GpuRasterError> {
@@ -2207,6 +2211,7 @@ fn display_samples(p: vec2<i32>) -> vec4<f32> { let code=native_samples(p); retu
     pub(crate) fn for_format(&self, format: wgpu::TextureFormat) -> &Deferred<wgpu::RenderPipeline> {
         if Self::integer_format(format) { &self.integer } else { &self.pipeline }
     }
+    #[allow(clippy::too_many_arguments)]
     fn normalize(&self, device: &PipelineDevice, encoder: &mut crate::submission::CommandEncoder, input: &wgpu::TextureView,
         output: &wgpu::TextureView, transfer: &transfer::NativeTransfer, uniforms: &wgpu::BindGroup, offset: u32,
     ) {
@@ -2225,30 +2230,6 @@ fn display_samples(p: vec2<i32>) -> vec4<f32> { let code=native_samples(p); retu
 
 #[cfg(test)]
 pub(crate) mod tests;
-
-#[cfg(test)]
-mod grant_tests {
-    use super::*;
-    #[test]
-    fn source_color_uniform_matches_the_shader_layout() {
-        assert_eq!(std::mem::size_of::<SourceColor>(),96);
-        assert_eq!(std::mem::align_of::<SourceColor>(),16);
-        assert_eq!(std::mem::offset_of!(SourceColor,integer_max),52);
-        assert_eq!(std::mem::offset_of!(SourceColor,float_bits),64);
-        assert_eq!(std::mem::offset_of!(SourceColor,representation),80);
-        assert_eq!(std::mem::offset_of!(SourceColor,transfer),88);
-    }
-    #[test]
-    fn tiny_upload_grants_defer_a_float_tile_without_underflow() {
-        let mut cache = DecodedTiles::within(&Default::default(), Default::default());
-        cache.admit_limits(NORMALIZED_PAGE_BYTES - 1);
-        assert!(cache.uploads_full(crate::residency::Class::Visible));
-        assert!(cache.admit_upload(crate::residency::Class::Visible, NORMALIZED_PAGE_BYTES / 4).is_ok());
-        assert!(cache.admit_upload(crate::residency::Class::Visible, NORMALIZED_PAGE_BYTES).is_err());
-        cache.admit_limits(NORMALIZED_PAGE_BYTES);
-        assert!(!cache.uploads_full(crate::residency::Class::Visible));
-    }
-}
 
 pub(crate) fn encode_pending(r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder,
     pending: Arc<PendingTile>, class: crate::residency::Class,
@@ -2275,4 +2256,28 @@ pub(crate) fn encode_pending(r: &mut WgpuRasterizer, encoder: &mut crate::submis
         let bytes = r.source_tiles.get_mut().encode(&r.device, &mut r.uploads, &r.scene_pipelines.source, encoder, &pending,r.snapshot_worker, binding.as_ref())?;
         r.charge_upload(encoder, reservation, bytes)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+    #[test]
+    fn source_color_uniform_matches_the_shader_layout() {
+        assert_eq!(std::mem::size_of::<SourceColor>(),96);
+        assert_eq!(std::mem::align_of::<SourceColor>(),16);
+        assert_eq!(std::mem::offset_of!(SourceColor,integer_max),52);
+        assert_eq!(std::mem::offset_of!(SourceColor,float_bits),64);
+        assert_eq!(std::mem::offset_of!(SourceColor,representation),80);
+        assert_eq!(std::mem::offset_of!(SourceColor,transfer),88);
+    }
+    #[test]
+    fn tiny_upload_grants_defer_a_float_tile_without_underflow() {
+        let mut cache = DecodedTiles::within(&Default::default(), Default::default());
+        cache.admit_limits(NORMALIZED_PAGE_BYTES - 1);
+        assert!(cache.uploads_full(crate::residency::Class::Visible));
+        assert!(cache.admit_upload(crate::residency::Class::Visible, NORMALIZED_PAGE_BYTES / 4).is_ok());
+        assert!(cache.admit_upload(crate::residency::Class::Visible, NORMALIZED_PAGE_BYTES).is_err());
+        cache.admit_limits(NORMALIZED_PAGE_BYTES);
+        assert!(!cache.uploads_full(crate::residency::Class::Visible));
+    }
 }

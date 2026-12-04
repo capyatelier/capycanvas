@@ -22,7 +22,9 @@ impl Drop for CompileTrace<'_> {
     }
 }
 #[cfg(target_arch="wasm32")]
-thread_local! {static COMPLETION:std::cell::RefCell<(u64,Vec<std::sync::Arc<dyn Fn()+Send+Sync>>)>=Default::default();}
+type CompletionListeners = (u64, Vec<std::sync::Arc<dyn Fn() + Send + Sync>>);
+#[cfg(target_arch="wasm32")]
+thread_local! {static COMPLETION:std::cell::RefCell<CompletionListeners>=Default::default();}
 #[cfg(target_arch="wasm32")]
 trait Abandon:Send+Sync {fn abandon(&self);}
 #[cfg(target_arch="wasm32")]
@@ -36,7 +38,7 @@ pub(crate) struct DeviceLoss {
 impl DeviceLoss {
     pub(crate) fn error(&self)->Option<&crate::GpuRasterError> {self.error.get()}
     pub(crate) fn report(&self,message:String) {
-        if self.error.set(crate::GpuRasterError::WaitFailed(message)).is_err() {return;}
+        let _ = self.error.set(crate::GpuRasterError::WaitFailed(message));
         #[cfg(target_arch="wasm32")]
         {
             let tickets=std::mem::take(&mut *self.tickets.lock().unwrap());

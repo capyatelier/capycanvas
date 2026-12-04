@@ -80,7 +80,7 @@ pub(crate) fn tile_grid(extent: [u32; 2]) -> [u32; 2] { extent.map(|n| n.div_cei
 
 pub(crate) use layer_render::watercolor_footprint as footprint;
 
-pub(crate) enum Op { Drop(SourceTarget), Disown(SourceTarget), Close(SourceTarget), Backstop(SourceTarget), Settle(crate::scene::Settlement), Inject { batch: usize, skip: usize } }
+pub(crate) enum Op { Drop(SourceTarget), Disown(SourceTarget), Close(SourceTarget), Backstop(SourceTarget), Settle(Box<crate::scene::Settlement>), Inject { batch: usize, skip: usize } }
 
 #[derive(Default)]
 pub(crate) struct Writes { pub tiles: BTreeSet<[u32; 2]>, pub capture: Option<RasterRevision>, pub reset: bool, pub growth: Vec<[u32; 2]> }
@@ -195,7 +195,7 @@ impl Step {
     }
 }
 
-enum Prior { Absent, Whole(Box<WetTarget>), Stepped(Step) }
+enum Prior { Absent, Whole(Box<WetTarget>), Stepped(Box<Step>) }
 
 struct Activity { target: SourceTarget, session: u64, ticket: u64, words: Option<Arc<[u32]>> }
 
@@ -356,7 +356,7 @@ impl Wet {
     }
     fn touch_step(&mut self, target: SourceTarget) {
         let (Some(staged), Some(wet)) = (&mut self.staged, self.state.targets.get(&target)) else { return };
-        staged.targets.entry(target).or_insert_with(|| Prior::Stepped(Step::of(wet)));
+        staged.targets.entry(target).or_insert_with(|| Prior::Stepped(Box::new(Step::of(wet))));
     }
     pub(crate) fn stepping_mut(&mut self, target: SourceTarget) -> Option<&mut WetTarget> {
         self.touch_step(target);

@@ -104,7 +104,7 @@ impl Params {
             .chain(grain.tile.iter().chain(&grain.axes).map(|v| v.to_bits()))
             .chain([mode, threshold, f32::from(u8::from(alpha_locked)), 0., r, g, b, 0.].map(f32::to_bits));
         let mut bytes = [0; 128];
-        for (chunk, word) in bytes.chunks_exact_mut(4).zip(words) { chunk.copy_from_slice(&word.to_le_bytes()); }
+        for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) { chunk.copy_from_slice(&word.to_le_bytes()); }
         bytes
     }
 }
@@ -522,7 +522,7 @@ impl WetLayer {
             around[slot as usize] = std::array::from_fn(|i| self.neighbour(tile, [AXIS, DIAGONAL].as_flattened()[i]));
             let words = [tile[0], tile[1], present, 0].into_iter().chain(around[slot as usize]);
             let start = slot as usize * SLOT_BYTES;
-            for (chunk, word) in bytes[start..start + SLOT_BYTES].chunks_exact_mut(4).zip(words) { chunk.copy_from_slice(&word.to_le_bytes()); }
+            for (chunk, word) in bytes[start..start + SLOT_BYTES].as_chunks_mut::<4>().0.iter_mut().zip(words) { chunk.copy_from_slice(&word.to_le_bytes()); }
         }
         let staging = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor slot upload"), contents: &bytes, usage: wgpu::BufferUsages::COPY_SRC });
         encoder.copy_buffer_to_buffer(&staging, 0, &self.slots, 0, bytes.len() as u64);

@@ -509,7 +509,7 @@ fn a_direct_prediction_beside_saved_pigment_shows_the_pigment_and_edge_the_commi
     paint_mut(&mut layer).raster = layer_core::raster::RasterRevision::pending();
     crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[ink], dab_batches: &[stroke], ..packet(layer.scene(), extent) }).unwrap();
     let committed = r.readback_srgb_rgba8().unwrap();
-    let premultiplied = |pixels: &[u8]| pixels.chunks_exact(4).flat_map(|p| p.iter().map(move |c| u32::from(*c) * u32::from(p[3]) / 255)).collect::<Vec<_>>();
+    let premultiplied = |pixels: &[u8]| pixels.as_chunks::<4>().0.iter().flat_map(|p| p.iter().map(move |c| u32::from(*c) * u32::from(p[3]) / 255)).collect::<Vec<_>>();
     let maximum = premultiplied(&predicted).iter().zip(premultiplied(&committed)).map(|(a, b)| a.abs_diff(b)).max().unwrap();
     assert!(maximum <= 1, "the prediction shows the saved pigment and its edge as the commit does: {maximum}");
 }

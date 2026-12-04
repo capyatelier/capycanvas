@@ -522,12 +522,12 @@ fn native_alpha_reuse_raw_mask_paint_forces_unchanged_paint_cells() {
         frame.view.document_to_surface = [0.25, 0., 0., 0.25, 0., 0.];
         let mut cached = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         let mut rebuilt = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
-        for mut r in [&mut cached, &mut rebuilt] { crate::test_support::submit_settled(&mut r, frame); }
+        for r in [&mut cached, &mut rebuilt] { crate::test_support::submit_settled(r, frame); }
         let mut dab = crate::tests::test_dab([125.5, 126.5], [0.1, 0.1, 0.1, 0.6], 0.8);
         dab.radii = [13.25, 11.75];
         let paint_batch = dab_batch(paint, crate::layer_tests::preset_style(DefaultBrushPreset::GPen), dab.bounds());
-        for mut r in [&mut cached, &mut rebuilt] {
-            crate::test_support::submit_settled(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&paint_batch), ..frame });
+        for r in [&mut cached, &mut rebuilt] {
+            crate::test_support::submit_settled(r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&paint_batch), ..frame });
         }
         assert!(cached.changed_cells.as_ref().unwrap().buffer(paint, [0, 0]).is_some(), "{name} retained paint flags must be admitted before the mask write");
         let before = display_pixels(&cached);
@@ -709,10 +709,10 @@ fn native_alpha_reuse_captured_phase_change_forces_same_elapsed_recomposition() 
     let mut dab = crate::tests::test_dab([125.5, 126.5], [0.1, 0.1, 0.1, 0.6], 0.8);
     dab.radii = [13.25, 11.75];
     let batch = dab_batch(paint, crate::layer_tests::preset_style(DefaultBrushPreset::GPen), dab.bounds());
-    for mut r in [&mut cached, &mut exact] {
-        crate::test_support::submit_ready(&mut r, frame).unwrap();
-        crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
-        for _ in 0..2 { crate::test_support::submit_ready(&mut r, frame).unwrap(); r.wait_idle().unwrap(); }
+    for r in [&mut cached, &mut exact] {
+        crate::test_support::submit_ready(r, frame).unwrap();
+        crate::test_support::submit_ready(r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
+        for _ in 0..2 { crate::test_support::submit_ready(r, frame).unwrap(); r.wait_idle().unwrap(); }
     }
     assert!(scene::same_metadata(&cached, frame));
     assert!(cached.changed_cells.as_ref().unwrap().reusable(paint, [0, 0]).is_some());
@@ -972,9 +972,9 @@ fn native_alpha_reuse_stamp_edged_flow_contacts_force_native_alpha_recomposition
         let mut seed_style = crate::layer_tests::preset_style(DefaultBrushPreset::GPen);
         seed_style.blend_space = frame.blend_space;
         let seed = dab_batch(target, seed_style, dab.bounds());
-        for mut r in [&mut cached, &mut native] {
-            crate::test_support::submit_settled(&mut r, frame);
-            crate::test_support::submit_settled(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&seed), ..frame });
+        for r in [&mut cached, &mut native] {
+            crate::test_support::submit_settled(r, frame);
+            crate::test_support::submit_settled(r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&seed), ..frame });
         }
         assert!(cached.changed_cells.as_ref().unwrap().buffer(target, [0, 0]).is_some());
         let before = display_pixels(&cached);
@@ -1018,7 +1018,7 @@ fn native_alpha_reuse_zero_dab_terminal_edges_force_every_earlier_stroke_page() 
         let mut cached = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         let mut native = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         native.test.reference = true;
-        for mut r in [&mut cached, &mut native] { crate::test_support::submit_ready(&mut r, frame).unwrap(); }
+        for r in [&mut cached, &mut native] { crate::test_support::submit_ready(r, frame).unwrap(); }
         let mut style = crate::layer_tests::preset_style(DefaultBrushPreset::GPen);
         style.blend_space = frame.blend_space;
         let mut dab = crate::tests::test_dab([125.5, 126.5], [0.1, 0.2, 0.8, 0.7], 0.6);
@@ -1026,11 +1026,11 @@ fn native_alpha_reuse_zero_dab_terminal_edges_force_every_earlier_stroke_page() 
         for position in [[125.5, 126.5], [901.5, 387.5]] {
             dab.center = layer_core::Point { x: position[0], y: position[1] };
             let batch = dab_batch(target, style.clone(), dab.bounds());
-            for mut r in [&mut cached, &mut native] {
-                crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
+            for r in [&mut cached, &mut native] {
+                crate::test_support::submit_ready(r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
             }
         }
-        for mut r in [&mut cached, &mut native] { for _ in 0..2 { crate::test_support::submit_ready(&mut r, frame).unwrap(); r.wait_idle().unwrap(); } }
+        for r in [&mut cached, &mut native] { for _ in 0..2 { crate::test_support::submit_ready(r, frame).unwrap(); r.wait_idle().unwrap(); } }
         for coordinate in [[0, 0], [3, 1]] { assert!(cached.changed_cells.as_ref().unwrap().buffer(target, coordinate).is_some()); }
         style.rendering.edge_after_stroke = true;
         style.rendering.wet_edge = 0.8; style.rendering.burnt_edge = 0.4; style.rendering.edge_width = 4.;
@@ -1039,8 +1039,8 @@ fn native_alpha_reuse_zero_dab_terminal_edges_force_every_earlier_stroke_page() 
         for (step, position) in [[125.5, 126.5], [901.5, 387.5]].into_iter().enumerate() {
             dab.center = layer_core::Point { x: position[0], y: position[1] };
             batch.damage = dab.bounds(); batch.stroke_start = step == 0;
-            for mut r in [&mut cached, &mut native] {
-                crate::test_support::submit_ready(&mut r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
+            for r in [&mut cached, &mut native] {
+                crate::test_support::submit_ready(r, FramePacket { dabs: std::slice::from_ref(&dab), dab_batches: std::slice::from_ref(&batch), ..frame }).unwrap();
             }
         }
         let before = display_pixels(&cached);

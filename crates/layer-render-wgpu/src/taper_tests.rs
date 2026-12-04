@@ -96,7 +96,7 @@ fn tapered_strokes_keep_their_published_slices_when_updates_arrive_late() {
     };
     let spiral = |t: f32| {
         let angle = t * 14.;
-        ([384. + (60. + 260. * t) * angle.cos(), 384. + (60. + 260. * t) * angle.sin()], if (t * 5_000.) as u32 % 2 == 0 { 0.6 } else { 0.85 })
+        ([384. + (60. + 260. * t) * angle.cos(), 384. + (60. + 260. * t) * angle.sin()], if ((t * 5_000.) as u32).is_multiple_of(2) { 0.6 } else { 0.85 })
     };
     let fixed = BrushTaper { mode: TaperMode::Fixed, fixed_widths: [2., 3.], ..Default::default() };
     let long = BrushTaper { mode: TaperMode::Proportional, proportional_shares: [0.5, 0.5], ..Default::default() };
@@ -286,12 +286,11 @@ fn tapered_paint_materials_reduce_at_fit_without_eager_starts_and_match_replay()
                     loop {
                         e.backend_mut().wait_idle().unwrap();
                         e.render_frame_at(event.timestamp_ns).unwrap();
-                        if !replayed && is_stamp && e.backend().stamp.has_preview() {
-                            if index < 20 {
+                        if !replayed && is_stamp && e.backend().stamp.has_preview()
+                            && index < 20 {
                                 saw_precommit = true;
                                 assert_eq!(e.backend().paint_layers.iter().flat_map(|l| &l.pages).filter(|p| p.stroke_start.is_some()).count(), 0, "{preset:?} step={index}");
                             }
-                        }
                         if !replayed && !e.backend().preview_pages.is_empty() && !e.backend().preview_footprint.is_empty() {
                             saw_reduced |= e.backend().preview_level > 0;
                             assert!(e.backend().preview_level > 0, "{preset:?} step={index}");

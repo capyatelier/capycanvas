@@ -629,7 +629,7 @@ fn a_contact_reconstructs_the_same_pixels_whatever_order_its_session_kept_its_or
         assert_eq!(canvas.refused, Vec::<u64>::new(), "every contact fits");
         canvas.contents()
     };
-    let samples = |bytes: &[u8]| bytes.chunks_exact(4).map(|sample| f32::from_ne_bytes(sample.try_into().unwrap())).collect::<Vec<_>>();
+    let samples = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().map(|sample| f32::from_ne_bytes(*sample)).collect::<Vec<_>>();
     let roomy = session(false, false);
     for (history, pressed) in [(false, true), (true, false)] {
         let other = session(history, pressed);

@@ -55,7 +55,7 @@ fn crystals_third_published_shift_copies_black_across_integer_map_slope() {
         let displacement: f32=match x {63=>-4.,64=>-2.,_=>0.};
         for word in [displacement.to_bits(),0,0x00003f80,0x3f800000] {bytes.extend(word.to_ne_bytes());}
     }}
-    seed_map(&r,&tile,&bytes);
+    seed_map(&r,tile,&bytes);
     let seed=(0..65536u32).find(|&random| {
         let cell=hash(15^hash(16)^random^hash(0));
         [2654435769,2246822507].map(|salt| (24.*0.6*((hash(cell^salt)>>8) as f32/16777216.-0.5)+0.5).floor() as i32)==[2,0]
@@ -287,7 +287,7 @@ fn local_liquify_keeps_previously_deformed_untouched_pixels_in_preview_and_commi
     let before=render_seeded(&mut r,&mut doc,context,90);
     let prior=placement::paint(&doc).raster.liquify().unwrap();
     let prior_field=prior.field.as_any().downcast_ref::<Field>().unwrap();
-    let map_before=crate::layer_tests::page_bytes(&r,&map_texture(&prior_field.tiles[&[0,0]]));
+    let map_before=crate::layer_tests::page_bytes(&r,map_texture(&prior_field.tiles[&[0,0]]));
     let mut style=preset_style(DefaultBrushPreset::LiquifyPush);
     style.liquify=Some(Arc::new(layer_core::liquify::Context::for_source(placement::paint(&doc),false)));
     let mut contact=dab([0.;4]);
@@ -317,7 +317,7 @@ fn local_liquify_keeps_previously_deformed_untouched_pixels_in_preview_and_commi
     let committed=r.readback_srgb_rgba8().unwrap();
     let current=placement::paint(&doc).raster.liquify().unwrap();
     let current_field=current.field.as_any().downcast_ref::<Field>().unwrap();
-    let map_after=crate::layer_tests::page_bytes(&r,&map_texture(&current_field.tiles[&[0,0]]));
+    let map_after=crate::layer_tests::page_bytes(&r,map_texture(&current_field.tiles[&[0,0]]));
     for y in 100..150 { for x in 32..96 {
         let at=(y*256+x)*4;
         assert_eq!(&committed[at..at+4],&before[at..at+4],"untouched committed pixel {x},{y}");
@@ -398,8 +398,8 @@ fn fit_persistent_preview_preserves_untouched_prior_compression_in_same_tile() {
         ..crate::test_support::packet(doc.scene(),extent)}).unwrap();
     assert_eq!(r.preview_level,2,"the persistent tail must use the reduced Fit preview");
     let stroke=r.liquify.as_ref().unwrap().strokes.get(&target).unwrap();
-    let colored=crate::layer_tests::page_bytes(&r,&map_texture(&stroke.colored_tiles[&[0,0]]));
-    let updated=crate::layer_tests::page_bytes(&r,&map_texture(&stroke.field.tiles[&[0,0]]));
+    let colored=crate::layer_tests::page_bytes(&r,map_texture(&stroke.colored_tiles[&[0,0]]));
+    let updated=crate::layer_tests::page_bytes(&r,map_texture(&stroke.field.tiles[&[0,0]]));
     let map_changes=(96..160).flat_map(|y|(160..224).map(move |x|(x,y)))
         .filter(|&(x,y)| {let at=(y*256+x)*16;colored[at..at+16]!=updated[at..at+16]}).count();
     assert!(map_changes>0,"the persistent chunk must update the map near the dab");
@@ -452,7 +452,7 @@ fn tiny_footprint_is_bit_exact_where_local_dab_has_no_influence() {
     let before=render_seeded(&mut r,&mut doc,context,220);
     let prior=placement::paint(&doc).raster.liquify().unwrap();
     let prior_field=prior.field.as_any().downcast_ref::<Field>().unwrap();
-    let map_before=crate::layer_tests::page_bytes(&r,&map_texture(&prior_field.tiles[&[0,0]]));
+    let map_before=crate::layer_tests::page_bytes(&r,map_texture(&prior_field.tiles[&[0,0]]));
     let mut style=preset_style(DefaultBrushPreset::LiquifyPush);
     style.liquify=Some(Arc::new(layer_core::liquify::Context::for_source(placement::paint(&doc),false)));
     let mut contact=dab([0.;4]);
@@ -468,7 +468,7 @@ fn tiny_footprint_is_bit_exact_where_local_dab_has_no_influence() {
     let after=r.readback_srgb_rgba8().unwrap();
     let current=placement::paint(&doc).raster.liquify().unwrap();
     let field=current.field.as_any().downcast_ref::<Field>().unwrap();
-    let map_after=crate::layer_tests::page_bytes(&r,&map_texture(&field.tiles[&[0,0]]));
+    let map_after=crate::layer_tests::page_bytes(&r,map_texture(&field.tiles[&[0,0]]));
     for [x,y] in [[40,128],[171,108],[213,108],[171,148]] {
         let color=(y*256+x)*4;
         let map=(y*256+x)*16;
@@ -495,7 +495,7 @@ fn untouched_own_map_survives_when_it_is_in_a_later_source_chunk() {
     let seed=seeded_context(&r,&doc,|_,_|([0.375,0.],[1e-5,0.,0.,1.]));
     let (bytes,originals)={
         let field=seed.field.as_ref().unwrap().as_any().downcast_ref::<Field>().unwrap();
-        (crate::layer_tests::page_bytes(&r,&map_texture(&field.tiles[&[0,0]])),field.originals.clone())
+        (crate::layer_tests::page_bytes(&r,map_texture(&field.tiles[&[0,0]])),field.originals.clone())
     };
     let tile_bytes=|x:u32| {
         let mut tile_bytes=bytes.clone();
@@ -553,7 +553,7 @@ fn untouched_own_map_survives_when_it_is_in_a_later_source_chunk() {
         ..crate::test_support::packet(doc.scene(),extent)}).unwrap();
     let current=placement::paint(&doc).raster.liquify().unwrap();
     let field=current.field.as_any().downcast_ref::<Field>().unwrap();
-    let after=crate::layer_tests::page_bytes(&r,&map_texture(&field.tiles[&[13,0]]));
+    let after=crate::layer_tests::page_bytes(&r,map_texture(&field.tiles[&[13,0]]));
     let untouched=(20*256+20)*16;
     let own_bytes=tile_bytes(13);
     assert_eq!(&after[untouched..untouched+16],&own_bytes[untouched..untouched+16],
@@ -742,7 +742,7 @@ fn grouped_liquify_chunks_match_split_frames_in_pixels_and_map() {
         let state=placement::paint(&doc).raster.liquify().unwrap();
         let field=state.field.as_any().downcast_ref::<Field>().unwrap();
         let map=field.tiles.iter().map(|(coordinate,tile)|(*coordinate,
-            crate::layer_tests::page_bytes(&r,&map_texture(tile)))).collect::<BTreeMap<_,_>>();
+            crate::layer_tests::page_bytes(&r,map_texture(tile)))).collect::<BTreeMap<_,_>>();
         (pixels,map,passes)
     };
     let (grouped_pixels,grouped_map,grouped_passes)=render(false);
@@ -803,7 +803,7 @@ fn strong_pinch_keeps_opaque_source_when_footprint_exceeds_trace_tile() {
                 if published { "published" } else { "one stroke" });
         }
         drop(originals);
-        let map = crate::layer_tests::page_bytes(&r, &map_texture(&field.tiles[&[2, 2]]));
+        let map = crate::layer_tests::page_bytes(&r, map_texture(&field.tiles[&[2, 2]]));
         let at = (88 * 256 + 88) * 16;
         let packed = u32::from_ne_bytes(map[at + 8..at + 12].try_into().unwrap());
         let center_j = f32::from_bits((packed & 0xffff) << 16);
@@ -852,7 +852,7 @@ fn pinch_minification_keeps_transparency_at_physical_canvas_edge() {
     }
     let field = placement::paint(&doc).raster.liquify().unwrap().field.clone();
     let field = field.as_any().downcast_ref::<Field>().unwrap();
-    let map = crate::layer_tests::page_bytes(&r, &map_texture(&field.tiles[&[0, 0]]));
+    let map = crate::layer_tests::page_bytes(&r, map_texture(&field.tiles[&[0, 0]]));
     let at = (128 * 256) * 16;
     let packed = u32::from_ne_bytes(map[at + 8..at + 12].try_into().unwrap());
     let edge_j = f32::from_bits((packed & 0xffff) << 16);
@@ -1035,7 +1035,7 @@ fn fit_preview_defers_persistent_color_until_zero_dab_end_across_tiles() {
         let state=placement::paint(&doc).raster.liquify().unwrap();
         let field=state.field.as_any().downcast_ref::<Field>().unwrap();
         let maps=field.tiles.iter().map(|(coordinate,tile)|(*coordinate,
-            crate::layer_tests::page_bytes(&r,&map_texture(tile)))).collect::<BTreeMap<_,_>>();
+            crate::layer_tests::page_bytes(&r,map_texture(tile)))).collect::<BTreeMap<_,_>>();
         Some((final_colors,maps))
     };
     let (fit_colors,fit_maps)=render(true,false).unwrap();
@@ -1270,7 +1270,7 @@ fn liquify_edge_and_reconstruct_transport_the_seeded_map_and_footprint() {
         let mut batch=crate::test_support::dab_batch(placement::target(&doc),style,layer_core::Rect::from_extent([128;2]));batch.stroke_id=StrokeId(80+i as u64);
         crate::test_support::submit_ready(&mut r, FramePacket{dabs:&[contact],dab_batches:&[batch],..crate::test_support::packet(doc.scene(),extent)}).unwrap();
         let state=placement::paint(&doc).raster.liquify().unwrap();let field=state.field.as_any().downcast_ref::<Field>().unwrap();
-        let bytes=crate::layer_tests::page_bytes(&r,&map_texture(&field.tiles[&[0,0]]));
+        let bytes=crate::layer_tests::page_bytes(&r,map_texture(&field.tiles[&[0,0]]));
         let at=(72*256+64)*16;
         let words:Vec<_>=bytes[at..at+16].as_chunks::<4>().0.iter().map(|b|u32::from_ne_bytes(*b)).collect();
         let displacement=[f32::from_bits(words[0]),f32::from_bits(words[1])];
@@ -1376,7 +1376,7 @@ fn smooth_liquify_gpu_map_and_footprint_match_numerical_reference() {
             ..crate::test_support::packet(doc.scene(), [128; 2]) }).unwrap();
         let state = placement::paint(&doc).raster.liquify().unwrap();
         let field = state.field.as_any().downcast_ref::<Field>().unwrap();
-        let bytes = crate::layer_tests::page_bytes(&renderer, &map_texture(&field.tiles[&[0, 0]]));
+        let bytes = crate::layer_tests::page_bytes(&renderer, map_texture(&field.tiles[&[0, 0]]));
         for p in points {
             let (gpu_u, gpu_j) = unpack(&bytes, p);
             let target = expected(mode, p);
@@ -1420,7 +1420,7 @@ fn smooth_liquify_gpu_map_and_footprint_match_numerical_reference() {
         ..crate::test_support::packet(doc.scene(), [128; 2]) }).unwrap();
     let state = placement::paint(&doc).raster.liquify().unwrap();
     let field = state.field.as_any().downcast_ref::<Field>().unwrap();
-    let composed = crate::layer_tests::page_bytes(&renderer, &map_texture(&field.tiles[&[0, 0]]));
+    let composed = crate::layer_tests::page_bytes(&renderer, map_texture(&field.tiles[&[0, 0]]));
     for p in points {
         let s = influence(p);
         let g = [p[0] - 4. * s, p[1] + 2. * s];
@@ -1543,7 +1543,7 @@ fn sustained_pinch_preview_keeps_opaque_center_at_finite_footprint() {
         ..crate::test_support::packet(doc.scene(),extent)}).unwrap();
     let field=placement::paint(&doc).raster.liquify().unwrap().field.clone();
     let field=field.as_any().downcast_ref::<Field>().unwrap();
-    let map=crate::layer_tests::page_bytes(&r,&map_texture(&field.tiles[&[0,0]]));
+    let map=crate::layer_tests::page_bytes(&r,map_texture(&field.tiles[&[0,0]]));
     let at=(126*256+126)*16+8;
     let packed=u32::from_ne_bytes(map[at..at+4].try_into().unwrap());
     let center_j=f32::from_bits((packed&0xffff)<<16);
@@ -1603,7 +1603,7 @@ fn liquify_shaders_store_footprints_without_hlsl_matrix_member_setters() {
 }
 
 type Pages=BTreeMap<[u32;2],Vec<[f32;4]>>;
-fn row_11_photo(x:u32,y:u32)->[u8;4] {[(x%251) as u8,(y%239) as u8,((x+y)%173) as u8,if (x/23+y/29)%4==0 {0} else {255}]}
+fn row_11_photo(x:u32,y:u32)->[u8;4] {[(x%251) as u8,(y%239) as u8,((x+y)%173) as u8,if (x/23 + y/29).is_multiple_of(4) {0} else {255}]}
 fn photo_differences(pages:&Pages)->impl Iterator<Item=([u32;2],usize,[f32;4],[f32;4])>+'_ {
     pages.iter().flat_map(|(at,pixels)|pixels.iter().enumerate().map(move|(index,pixel)| {
         let code=row_11_photo(at[0]*PAGE_SIZE+index as u32%PAGE_SIZE,at[1]*PAGE_SIZE+index as u32/PAGE_SIZE);

@@ -135,6 +135,7 @@ impl Scene {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bake_output(&mut self,r:&WgpuRasterizer,source:FramePacket<'_>,coordinate:[u32;2],coverage:&layer_core::CoverageSnapshot,command:layer_masks::CommandCoverage,low:Option<SourceTarget>,accepted:&mut sources::AcceptedInputs)->Result<usize,GpuRasterError> {
                 #[cfg(test)]
                 let _record=sources::record_reads(accepted);

@@ -21,6 +21,7 @@ struct Captured {
     seals: Vec<layer_render::RegionSeal>,
     next:Option<[u32;2]>,
 }
+#[allow(clippy::too_many_arguments)]
 fn read_coverage(bytes:&[u8],extent:[u32;2],byte_coverage:bool,coverage_size:u64,underfill_offset:Option<u64>,seal_records:usize,seed_offset:Option<u64>,budget:&layer_core::MemoryBudget)->Result<Captured,GpuRasterError> {
     let read=|offset:usize|u32::from_le_bytes(bytes[offset..offset+4].try_into().unwrap());
     let count=extent[0].div_ceil(if byte_coverage {4}else{8}) as usize*extent[1] as usize;
@@ -58,6 +59,7 @@ fn read_coverage(bytes:&[u8],extent:[u32;2],byte_coverage:bool,coverage_size:u64
         stale:read(coverage_size as usize+20),extra:bytes[extra_start+seal_records*20..seed_offset.map_or(bytes.len(),|offset|offset as usize)].to_vec(),seals})
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn capture_selection<T:Send+'static>(
     device:&crate::PipelineDevice,
     budget:layer_core::MemoryBudget,

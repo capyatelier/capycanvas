@@ -201,7 +201,7 @@ fn cached_cell_keys_compose_like_an_uncached_full_plan_after_strokes_layer_edits
             ViewTransform {revision:harness.view_revision,surface_to_document:[1.,0.,0.,1.,x,0.]});
     }
     let mut document=blank_document([1024,256]);
-    let layer=paint_occurrence(&mut document,"Wash",Some(rgba8_source([1024,256],|x,y|[(x/4) as u8,90,(y/2) as u8,140]).into()));
+    let layer=paint_occurrence(&mut document,"Wash",Some(rgba8_source([1024,256],|x,y|[(x/4) as u8,90,(y/2) as u8,140])));
     insert_occurrence(&mut document,layer,1);
     let mut actual=Harness::new(document);pan(&mut actual,0.);actual.settle();
     actual.gpen(1,96.,[1.,0.,0.,1.]);actual.settle();actual.gpen(4,160.,[0.,0.,1.,1.]);actual.settle();

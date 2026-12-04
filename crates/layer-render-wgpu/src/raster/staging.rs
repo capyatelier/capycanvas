@@ -5,6 +5,7 @@ pub(crate) struct HeldBrush {
     stamps:Arc<scene::PreviewStamps>,
     residents:Arc<scene::sources::PreparedBrush>,
     state:Arc<scene::sources::PreparedState>,
+    #[allow(clippy::type_complexity)]
     tiles:BTreeMap<(SourceTarget,[u32;2]),Vec<(BrushSlot,usize)>>,
 }
 #[derive(Clone,Copy,PartialEq)]
@@ -137,7 +138,7 @@ impl SourcePage {
     }
     fn output(&self)->Output {match self {
         Self::Raster(key,_)=>match key.plane {RasterPlane::Color=>Output::Color(key.coordinate),RasterPlane::Mask=>Output::Mask(key.coordinate,0),RasterPlane::WatercolorWetness=>Output::Wetness(key.coordinate)},
-        Self::Base(c,_)=>Output::Color(*c),Self::Output(output)=>output.clone(),
+        Self::Base(c,_)=>Output::Color(*c),Self::Output(output)=>*output,
     }}
 }
 struct Request {target:SourceTarget,extent:[u32;2],before:RasterData,data:Arc<RasterData>,required:BTreeSet<[u32;2]>,base:Option<layer_core::authored::PaintBase>,replace:bool}
@@ -240,7 +241,7 @@ impl TargetRestore {
                 if let Output::StrokeStart(_,id,false)=output && fresh_starts.binary_search(&(self.target,c,*id)).is_ok() && r.empty_page(self.target,RasterPlane::Color,c,&name) {
                     self.empty_starts.insert((c,*id));
                 }
-                self.pending.push(SourcePage::Output(output.clone()));
+                self.pending.push(SourcePage::Output(*output));
             }
         }
     }
@@ -392,6 +393,7 @@ pub(crate) struct RestorePreflight {
     targets:Vec<Option<TargetRestore>>,
     failure:Option<GpuRasterError>,
     consumed:bool,
+    #[allow(clippy::type_complexity)]
     starts:Vec<(SourceTarget,[u32;2],layer_core::StrokeId,bool,resident::Resident<PageSurface>)>,
     transforms:Vec<((SourceTarget,u32),paint_transform::Plan)>,
     preview:Option<crate::residency::Reservation>,
@@ -507,7 +509,7 @@ impl WgpuRasterizer {
         let bytes=missing.iter().map(|output|output.bytes(self,level)).sum();
         if bytes==0 {self.preview_working=reserved;self.preview_pages.retain(|page|page.primary.size().width==PAGE_SIZE>>level);return Ok(());}
         let reservation=match reserved.filter(|reserved|reserved.bytes()>=bytes) {
-            Some(reserved)=>reserved,None=>self.admit_raster_working(bytes,crate::frame_demand::Allowance::Fresh).map_err(|blocked|crate::frame_demand::Waiting::error(blocked))?,
+            Some(reserved)=>reserved,None=>self.admit_raster_working(bytes,crate::frame_demand::Allowance::Fresh).map_err(crate::frame_demand::Waiting::error)?,
         };
         for output in missing {match output {
             Output::PreviewColor(coordinate)=>self.preview_pages.push(LayerPage {derived:None,coordinate,
@@ -524,6 +526,7 @@ impl WgpuRasterizer {
         self.preview_pages.retain(|page|page.primary.size().width==PAGE_SIZE>>level);
         Ok(())
     }
+    #[allow(clippy::type_complexity)]
     fn raster_outputs(&self,packet:FramePacket<'_>,plans:&[Vec<BrushTile>])
         ->(Vec<(SourceTarget,Output)>,Vec<(SourceTarget,[u32;2],layer_core::StrokeId)>,Vec<((SourceTarget,u32),paint_transform::Plan)>) {
         if packet.dab_batches.is_empty() && self.fill_preview.is_none() {

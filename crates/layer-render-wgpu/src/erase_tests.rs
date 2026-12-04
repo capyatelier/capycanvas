@@ -283,7 +283,8 @@ fn a_settled_watercolor_layer_saves_reopens_and_survives_undo_and_redo() {
         placement: layer_core::Affine::IDENTITY, coverage: reveal_all(EXTENT, [0, 0]),
         kind: RasterOperationKind::Transform(layer_core::ImageTransform::affine(layer_core::Affine::translation(Point { x: 24., y: -16. }))),
     };
-    let settles: [(&str, &dyn Fn(&mut WgpuRasterizer, &mut Document) -> Vec<RasterOperation>); 6] = [
+    type SettleCase<'a> = (&'a str, &'a dyn Fn(&mut WgpuRasterizer, &mut Document) -> Vec<RasterOperation>);
+    let settles: [SettleCase<'_>; 6] = [
         ("Clear Selected", &|_, _| erase(&[rectangle([32., 200., 96., 264.])])),
         ("Cut", &|_, _| erase(&[rectangle([224., 100., 304., 180.])])),
         ("Clear Outside", &|_, _| erase(&[Selection { inverted: true, ..rectangle([100., 20., 500., 280.]) }])),
