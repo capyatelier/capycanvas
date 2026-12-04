@@ -51,9 +51,7 @@ pub struct LabeledSlider<'a> {
 }
 
 impl LabeledSlider<'_> {
-    pub fn geometry(&self) -> LabeledSliderLayout {
-        let style = self.style;
-        let rect = self.rect;
+    pub fn layout(rect: Rect, style: &SliderStyle) -> LabeledSliderLayout {
         let label_h = style.label_height.min(rect.height * 0.48);
         let readout_w = (rect.width * 0.42).clamp(style.readout_min_width, style.readout_max_width);
         let label_w = (rect.width - readout_w - 6.0).max(12.0);
@@ -65,6 +63,10 @@ impl LabeledSlider<'_> {
             readout_rect: Rect::new(rect.max_x() - readout_w, rect.y, readout_w, label_h),
             track_rect: Rect::new(rect.x + thumb_d * 0.5, track_y, (rect.width - thumb_d).max(8.0), track_h),
         }
+    }
+
+    pub fn geometry(&self) -> LabeledSliderLayout {
+        Self::layout(self.rect, self.style)
     }
 }
 
@@ -203,9 +205,9 @@ impl AxisSlider<'_> {
         }
     }
 
-    pub fn track_rect(&self) -> Rect {
-        let (rect, track) = (self.rect, self.style.track_height);
-        if self.vertical {
+    pub fn layout_track(rect: Rect, vertical: bool, style: &SliderStyle) -> Rect {
+        let track = style.track_height;
+        if vertical {
             let track_top = rect.y + 18.0_f32.min(rect.height * 0.25) + 6.0;
             let track_h = (rect.max_y() - track_top - 8.0).max(12.0);
             Rect::new(rect.x + (rect.width - track) * 0.5, track_top, track, track_h)
@@ -214,6 +216,10 @@ impl AxisSlider<'_> {
             let track_w = (rect.max_x() - track_x - 10.0).max(16.0);
             Rect::new(track_x, rect.y + (rect.height - track) * 0.5, track_w, track)
         }
+    }
+
+    pub fn track_rect(&self) -> Rect {
+        Self::layout_track(self.rect, self.vertical, self.style)
     }
 }
 
@@ -360,5 +366,32 @@ impl Widget for ToggleSwitch<'_> {
             .radii(Radii::uniform(knob * 0.5))
             .fill(colors.accent_fg)
             .finish();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GripDots {
+    pub rect: Rect,
+    pub horizontal: bool,
+    pub color: Color,
+    pub radius: f32,
+    pub spacing: f32,
+}
+
+impl GripDots {
+    pub const fn new(rect: Rect, horizontal: bool, color: Color, radius: f32, spacing: f32) -> Self {
+        Self { rect, horizontal, color, radius, spacing }
+    }
+}
+
+impl Widget for GripDots {
+    fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
+        let (cx, cy, r) = (self.rect.x + self.rect.width * 0.5, self.rect.y + self.rect.height * 0.5, self.radius);
+        for i in -1..=1 {
+            let off = i as f32 * self.spacing;
+            let (dx, dy) = if self.horizontal { (off, 0.0) } else { (0.0, off) };
+            ctx.declare(Rect::new(cx + dx - r, cy + dy - r, r * 2.0, r * 2.0))
+                .shape(ShapeKind::Circle).radii(Radii::uniform(r)).fill(self.color).finish();
+        }
     }
 }

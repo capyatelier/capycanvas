@@ -22,7 +22,6 @@ fn last_override(out: &crate::UiEventOutcome) -> Option<(TransformId, [f32; 2])>
         _ => None,
     })
 }
-use crate::glass::{GlassOwnership, GlassSurfaceId, GlassSurfaceState};
 use crate::inventory::ElementKind;
 use crate::{
     BRUSH_STAMP_TEXTURE_BASE, HitTarget, PROOF_DIAL_TEXTURE_ID, TargetQuery, WindowControlButton,
@@ -102,47 +101,6 @@ fn snap_from(session: &mut UiSession<DummyRenderer>, prev: Option<&UiSnapshot>, 
         }
     };
     Arc::new(snap)
-}
-
-#[test]
-fn glass_ownership_handoff_prevents_premature_still_switch_and_syncs_only_when_required() {
-    let mut glass = GlassOwnership::new();
-    let panel = GlassSurfaceId::Group(16);
-
-    assert_eq!(glass.mode_for(panel), GlassMode::StillContentBlur);
-    assert!(glass.include_in_canvas_backdrops(panel));
-    assert!(!glass.need_full_cache());
-    assert!(!glass.need_subsurface_sync(false));
-    assert!(!glass.need_subsurface_sync(true));
-
-    assert!(glass.mark_moving(panel));
-    assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
-    assert!(!glass.include_in_canvas_backdrops(panel));
-    assert!(glass.need_full_cache());
-    assert!(!glass.need_subsurface_sync(false));
-    assert!(glass.need_subsurface_sync(true));
-
-    assert!(glass.mark_settled(panel, 5));
-    assert_eq!(
-        glass.state(panel),
-        GlassSurfaceState::Settling {
-            handoff_chrome_rev: 5
-        }
-    );
-    assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
-    assert!(glass.include_in_canvas_backdrops(panel));
-    assert!(glass.need_full_cache());
-    assert!(glass.need_subsurface_sync(false));
-
-    assert!(!glass.ack_chrome_presented(4));
-    assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
-
-    assert!(glass.ack_chrome_presented(5));
-    assert_eq!(glass.mode_for(panel), GlassMode::StillContentBlur);
-    assert!(glass.include_in_canvas_backdrops(panel));
-    assert!(!glass.need_full_cache());
-    assert!(!glass.need_subsurface_sync(false));
-    assert!(!glass.need_subsurface_sync(true));
 }
 
 #[test]
@@ -1608,9 +1566,9 @@ fn slider_drag_span_stays_unclamped_at_1x_and_2x() {
         let (slider, vertical) = host
             .hits()
             .iter()
-            .find_map(|(_, target)| match target {
-                HitTarget::Slider { id: crate::SliderId::ToolbarSize(_) | crate::SliderId::ToolSetting("size"), track, vertical, .. } => {
-                    Some((*track, *vertical))
+            .find_map(|(rect, target)| match target {
+                HitTarget::Slider { id: crate::SliderId::ToolbarSize(_) | crate::SliderId::ToolSetting("size"), track_offset, vertical, .. } => {
+                    Some((track_offset.translate(rect.x, rect.y), *vertical))
                 }
                 _ => None,
             })
@@ -2240,10 +2198,7 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_transform_dir
         slider_rect[0] + slider_rect[2] * 0.5,
         slider_rect[1] + slider_rect[3] * 0.5,
     ];
-    let slider_hit = host
-        .hits()
-        .hit_test_slider(slider_pt)
-        .expect("hit_test_slider");
+    let slider_hit = crate::hit::hit_test_slider(host.hits(), slider_pt).expect("hit_test_slider");
     let (_, slider_owner, _, _) = host
         .hits()
         .hit_test_owned(slider_pt)
@@ -2262,10 +2217,11 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_transform_dir
     );
 
     let grip = host.target_arr(TargetQuery::GroupGrip(Panel::Layers)).unwrap();
-    let panel_hit = host
-        .hits()
-        .hit_test_movable_panel([grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5])
-        .expect("hit_test_movable_panel");
+    let panel_hit = crate::hit::hit_test_movable_panel(
+        host.hits(),
+        [grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5],
+    )
+    .expect("hit_test_movable_panel");
     assert_eq!(panel_hit.0, layers_group);
     assert_eq!(panel_hit.1, group_tx);
 
@@ -2557,44 +2513,38 @@ fn scroll_container_selection_matches_paint_order_and_skips_non_scrollable_overl
 
     let mut hits = crate::SceneHits::new();
     let shared_rect = ctk_scene::Rect::new(100.0, 100.0, 200.0, 300.0);
-    hits.push(
+    hits.push_scroll_viewport(
         shared_rect,
-        true,
-        Some(s1),
+        s1,
         crate::ComponentKey::Panel(Panel::Brushes),
         HitTarget::ScrollArea {
             key: crate::scroll_keys::BRUSHES,
-            scroll_id: s1,
             transform_id: tx1,
             max_scroll_y: 120.0,
         },
     );
-    hits.push(
+    hits.push_scroll_viewport(
         shared_rect,
-        true,
-        Some(s2),
+        s2,
         crate::ComponentKey::Panel(Panel::Layers),
         HitTarget::ScrollArea {
             key: crate::scroll_keys::LAYERS,
-            scroll_id: s2,
             transform_id: tx2,
             max_scroll_y: 80.0,
         },
     );
-    hits.push(
+    hits.push_scroll_viewport(
         shared_rect,
-        true,
-        Some(s3),
+        s3,
         crate::ComponentKey::Panel(Panel::ToolSettings),
         HitTarget::ScrollArea {
             key: crate::scroll_keys::TOOL_SETTINGS,
-            scroll_id: s3,
             transform_id: tx3,
             max_scroll_y: 0.0,
         },
     );
     let point = [150.0, 200.0];
-    let picked = hits.hit_test_scroll(point).expect("topmost scrollable");
+    let picked = crate::hit::hit_test_scroll(&hits, point).expect("topmost scrollable");
     assert_eq!(picked.1, crate::scroll_keys::LAYERS);
 
     let targets: Vec<(ScrollAreaKey, ctk_scene::Rect, f32)> = hits

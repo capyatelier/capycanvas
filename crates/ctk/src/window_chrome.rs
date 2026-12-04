@@ -1,14 +1,18 @@
-use crate::dispatch::{DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS};
+use std::hash::{Hash, Hasher};
+
+use accesskit::{Action, ActionRequest, Node, NodeId};
+
+use crate::a11y::action_button;
+use crate::dispatch::{DoubleClickTracker, EventResponse, PointerEvent, PointerPhase};
 use crate::interaction::Interaction;
+use crate::retained::SubtreeBuilder;
 use crate::style::StateStyle;
-use crate::tree::{PaintCtx, Widget};
-use ctk_scene::{Color, Radii, Rect, ShapeKind};
+use crate::tree::{PaintCtx, Widget, paint_widget};
+use ctk_scene::{Color, EffectId, Radii, Rect, ShapeKind, TransformId};
 
 pub const FLOATING_WINDOW_CORNER_RADIUS: f32 = 15.0;
 pub const WINDOW_CONTROL_SPACING: f32 = 3.0;
 const WINDOW_DRAG_SLOP: f32 = 4.0;
-const DOUBLE_CLICK_NS: u64 = DEFAULT_DOUBLE_CLICK_NS;
-const DOUBLE_CLICK_DIST: f32 = DEFAULT_DOUBLE_CLICK_DIST;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TiledEdges {
@@ -24,7 +28,7 @@ impl TiledEdges {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WindowCapabilities {
     pub window_menu: bool,
     pub maximize: bool,
@@ -49,6 +53,8 @@ pub enum WindowControlButton {
 }
 
 impl WindowControlButton {
+    pub const ALL: [Self; 3] = [Self::Minimize, Self::Maximize, Self::Close];
+
     pub const fn index(self) -> usize {
         match self {
             Self::Minimize => 0,
@@ -107,6 +113,15 @@ pub struct WindowChromeState {
     pub capabilities: WindowCapabilities,
 }
 
+impl Hash for WindowChromeState {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.maximized.hash(state);
+        self.fullscreen.hash(state);
+        self.outer_corner_radius.to_bits().hash(state);
+        self.capabilities.hash(state);
+    }
+}
+
 impl Default for WindowChromeState {
     fn default() -> Self {
         Self {
@@ -157,62 +172,101 @@ pub struct WindowControlMetrics {
     pub spacing: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowControlLayout {
+    items: [(WindowControlButton, Rect); 3],
+    len: usize,
+}
+
+impl WindowControlLayout {
+    pub fn as_slice(&self) -> &[(WindowControlButton, Rect)] { &self.items[..self.len] }
+}
+
 impl WindowControlMetrics {
-    fn visible_buttons(chrome: WindowChromeState) -> Vec<WindowControlButton> {
-        if chrome.fullscreen {
-            return Vec::new();
-        }
-        let mut out = Vec::with_capacity(3);
-        if chrome.capabilities.minimize {
-            out.push(WindowControlButton::Minimize);
-        }
-        if chrome.capabilities.maximize {
-            out.push(WindowControlButton::Maximize);
-        }
-        out.push(WindowControlButton::Close);
-        out
+    fn visible_buttons(chrome: WindowChromeState) -> ([WindowControlButton; 3], usize) {
+        let mut items = [WindowControlButton::Close; 3];
+        if chrome.fullscreen { return (items, 0); }
+        let mut len = 0;
+        if chrome.capabilities.minimize { items[len] = WindowControlButton::Minimize; len += 1; }
+        if chrome.capabilities.maximize { items[len] = WindowControlButton::Maximize; len += 1; }
+        items[len] = WindowControlButton::Close;
+        (items, len + 1)
     }
 
     fn total_width_for(self, count: usize) -> f32 {
-        if count == 0 {
-            0.0
-        } else {
-            count as f32 * self.tile + (count - 1) as f32 * self.spacing
-        }
+        if count == 0 { 0.0 } else { count as f32 * self.tile + (count - 1) as f32 * self.spacing }
     }
 
     pub fn right_inset(self, chrome: WindowChromeState) -> f32 {
-        let count = Self::visible_buttons(chrome).len();
-        if count == 0 {
-            0.0
-        } else {
-            self.total_width_for(count) + self.margin
+        let (_, count) = Self::visible_buttons(chrome);
+        if count == 0 { 0.0 } else { self.total_width_for(count) + self.margin }
+    }
+
+    pub fn layout(self, viewport_width: f32, chrome: WindowChromeState) -> WindowControlLayout {
+        let (visible, len) = Self::visible_buttons(chrome);
+        let mut items = [(WindowControlButton::Close, Rect::ZERO); 3];
+        if len == 0 { return WindowControlLayout { items, len: 0 }; }
+        let group_x = viewport_width - self.total_width_for(len) - self.margin;
+        let step = self.tile + self.spacing;
+        for (idx, button) in visible.into_iter().take(len).enumerate() {
+            items[idx] = (button, Rect::new(group_x + step * idx as f32, self.margin, self.tile, self.tile));
+        }
+        WindowControlLayout { items, len }
+    }
+
+    pub fn buttons(self, viewport_width: f32, chrome: WindowChromeState) -> Vec<(WindowControlButton, Rect)> {
+        self.layout(viewport_width, chrome).as_slice().to_vec()
+    }
+}
+
+pub fn resolve_window_control_states(mut interaction_of: impl FnMut(WindowControlButton) -> Interaction) -> [Interaction; 3] {
+    WindowControlButton::ALL.map(|b| {
+        let raw = interaction_of(b);
+        if raw.contains(Interaction::PRESSED) && !raw.contains(Interaction::HOVER) { Interaction::NONE } else { raw }
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowControlA11yIds {
+    pub minimize: NodeId,
+    pub maximize: NodeId,
+    pub close: NodeId,
+}
+
+impl WindowControlA11yIds {
+    pub const fn id_for(self, button: WindowControlButton) -> NodeId {
+        match button {
+            WindowControlButton::Minimize => self.minimize,
+            WindowControlButton::Maximize => self.maximize,
+            WindowControlButton::Close => self.close,
         }
     }
 
-    pub fn buttons(
-        self,
-        viewport_width: f32,
-        chrome: WindowChromeState,
-    ) -> Vec<(WindowControlButton, Rect)> {
-        let visible = Self::visible_buttons(chrome);
-        if visible.is_empty() {
-            return Vec::new();
+    pub fn button_for(self, node: NodeId) -> Option<WindowControlButton> {
+        WindowControlButton::ALL.into_iter().find(|&b| self.id_for(b) == node)
+    }
+
+    pub fn declare<S: AsRef<str>>(
+        self, labels: &WindowControlLabels<S>, maximized: bool,
+        mut rect_for: impl FnMut(WindowControlButton) -> Option<Rect>, mut push: impl FnMut(NodeId, Node),
+    ) {
+        for button in WindowControlButton::ALL {
+            if let Some(rect) = rect_for(button) {
+                push(self.id_for(button), action_button(labels.label_for(button, maximized), rect));
+            }
         }
-        let total_w = self.total_width_for(visible.len());
-        let group_x = viewport_width - total_w - self.margin;
-        let group_y = self.margin;
-        let step = self.tile + self.spacing;
-        visible
-            .into_iter()
-            .enumerate()
-            .map(|(idx, button)| {
-                (
-                    button,
-                    Rect::new(group_x + step * idx as f32, group_y, self.tile, self.tile),
-                )
-            })
-            .collect()
+    }
+
+    pub fn accessibility_action<Msg>(
+        self, req: &ActionRequest, has_button: impl FnOnce(WindowControlButton) -> bool, make_msg: impl FnOnce(WindowCommand) -> Msg,
+    ) -> Option<EventResponse<Msg>> {
+        if req.action != Action::Click { return None; }
+        let button = self.button_for(req.target_node)?;
+        Some(if has_button(button) {
+            EventResponse::consumed().with_msg(make_msg(button.command()))
+        } else {
+            EventResponse::default()
+        })
     }
 }
 
@@ -271,6 +325,27 @@ pub struct WindowControls<'a> {
     pub colors: WindowControlColors,
 }
 
+impl WindowControls<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_into<T, O>(
+        metrics: WindowControlMetrics, viewport_width: f32, chrome: WindowChromeState, states: [Interaction; 3],
+        colors: WindowControlColors, effect: EffectId, emit_hits: bool, out: &mut SubtreeBuilder<T, O>,
+        mut make_hit: impl FnMut(WindowControlButton) -> T,
+    ) -> Rect {
+        let layout = metrics.layout(viewport_width, chrome);
+        let buttons = layout.as_slice();
+        let mut controls = WindowControls { buttons, metrics, maximized: chrome.maximized, states, colors };
+        paint_widget(&mut controls, &mut out.list, &mut out.clips, TransformId::ROOT, None, effect);
+        let mut bounds = Rect::ZERO;
+        for &(button, rect) in buttons {
+            bounds = if bounds.is_empty() { rect } else { bounds.union(rect) };
+            out.content_damage_base.push(rect);
+            if emit_hits { out.hits.push(rect, true, None, make_hit(button)); }
+        }
+        bounds
+    }
+}
+
 impl Widget for WindowControls<'_> {
     fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
         let disc_d = (self.metrics.tile * (2.0 / 3.0)).round();
@@ -309,7 +384,7 @@ impl Widget for WindowControls<'_> {
 pub struct WindowChromeInteraction {
     chrome: WindowChromeState,
     pending_move_origin: Option<[f32; 2]>,
-    last_drag_click: Option<([f32; 2], u64)>,
+    drag_click: DoubleClickTracker,
 }
 
 impl WindowChromeInteraction {
@@ -333,21 +408,15 @@ impl WindowChromeInteraction {
     }
 
     pub fn clear_drag_click(&mut self) {
-        self.last_drag_click = None;
+        self.drag_click.clear();
     }
 
     pub fn drag_region_down(&mut self, pos: [f32; 2], now_ns: u64) -> Option<WindowCommand> {
-        let is_double = self.last_drag_click.is_some_and(|(prev_pos, prev_ns)| {
-            now_ns.saturating_sub(prev_ns) <= DOUBLE_CLICK_NS
-                && (pos[0] - prev_pos[0]).hypot(pos[1] - prev_pos[1]) <= DOUBLE_CLICK_DIST
-        });
-        if is_double {
-            self.last_drag_click = None;
+        if self.drag_click.record((), pos, now_ns) {
             self.pending_move_origin = None;
             (!self.chrome.fullscreen && self.chrome.capabilities.maximize)
                 .then_some(WindowCommand::ToggleMaximize)
         } else {
-            self.last_drag_click = Some((pos, now_ns));
             self.pending_move_origin = Some(pos);
             None
         }
@@ -357,7 +426,7 @@ impl WindowChromeInteraction {
         let origin = self.pending_move_origin?;
         if (pos[0] - origin[0]).hypot(pos[1] - origin[1]) >= WINDOW_DRAG_SLOP {
             self.pending_move_origin = None;
-            self.last_drag_click = None;
+            self.drag_click.clear();
             Some(Some(WindowCommand::StartMove))
         } else {
             Some(None)
@@ -382,6 +451,41 @@ impl WindowChromeInteraction {
 
     pub fn clear_pending_move(&mut self) {
         self.pending_move_origin = None;
+    }
+
+    pub fn handle_pointer<Msg>(
+        &mut self, is_drag_region: bool, control: Option<WindowControlButton>,
+        event: &PointerEvent, interaction: Interaction, make_msg: impl FnOnce(WindowCommand) -> Msg,
+    ) -> Option<EventResponse<Msg>> {
+        match event.phase {
+            PointerPhase::Down if is_drag_region => Some(match self.drag_region_down(event.pos, event.now_ns) {
+                Some(cmd) => EventResponse::consumed().with_msg(make_msg(cmd)),
+                None => EventResponse::consumed().with_capture(),
+            }),
+            PointerPhase::Down if control.is_some() => {
+                self.clear_pending_move();
+                Some(EventResponse::consumed().with_capture().with_rebuild())
+            }
+            PointerPhase::Move if control.is_some() => Some(EventResponse::consumed()),
+            PointerPhase::Move => self.drag_region_move(event.pos).map(|cmd| match cmd {
+                Some(cmd) => EventResponse::consumed().with_release().with_msg(make_msg(cmd)),
+                None => EventResponse::consumed(),
+            }),
+            PointerPhase::Up => if let Some(button) = control {
+                let mut r = EventResponse::consumed().with_release().with_rebuild();
+                if interaction.contains(Interaction::HOVER) { r.messages.push(make_msg(button.command())); }
+                Some(r)
+            } else {
+                self.drag_region_up().then(|| EventResponse::consumed().with_release())
+            },
+            PointerPhase::Cancel | PointerPhase::Leave if control.is_some() => {
+                Some(EventResponse::consumed().with_release().with_rebuild())
+            }
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                self.cancel().then(|| EventResponse::consumed().with_release())
+            }
+            _ => None,
+        }
     }
 }
 
@@ -640,5 +744,60 @@ mod tests {
 
         let square = concentric_window_radii(flush_rect, base, [1200.0, 800.0], 0.0);
         assert_eq!(square, base);
+    }
+
+    #[test]
+    fn window_control_helpers_emit_a11y_states_and_pointer_commands() {
+        use crate::dispatch::{CaptureAction, MouseButton, PointerSource};
+
+        let states = resolve_window_control_states(|b| match b {
+            WindowControlButton::Minimize => Interaction::PRESSED,
+            WindowControlButton::Maximize => Interaction::HOVER,
+            WindowControlButton::Close => Interaction::PRESSED | Interaction::HOVER,
+        });
+        assert_eq!(states[0], Interaction::NONE);
+        assert_eq!(states[1], Interaction::HOVER);
+        assert_eq!(states[2], Interaction::PRESSED | Interaction::HOVER);
+
+        let mut out: SubtreeBuilder<WindowControlButton, ()> = SubtreeBuilder::new([1200.0, 800.0], 1.0, true);
+        let bounds = WindowControls::emit_into(
+            SMALL_METRICS,
+            1200.0,
+            WindowChromeState::default(),
+            states,
+            WindowControlColors { fill: [0.2; 4], border: [0.4; 4], icon: [1.0; 4] },
+            EffectId::ROOT,
+            true,
+            &mut out,
+            |b| b,
+        );
+        assert!(!bounds.is_empty());
+        assert_eq!(out.content_damage_base.len(), 3);
+        assert_eq!(out.hits.iter().count(), 3);
+
+        let ids = WindowControlA11yIds { minimize: NodeId(1), maximize: NodeId(2), close: NodeId(3) };
+        let labels = WindowControlLabels { minimize: "Min", maximize: "Max", restore: "Restore", close: "Close" };
+        let mut declared = Vec::new();
+        ids.declare(&labels, true, |b| out.hits.iter().find_map(|(r, t)| (*t == b).then_some(*r)), |id, n| declared.push((id, n)));
+        assert_eq!(declared.len(), 3);
+        assert_eq!(declared[1].1.label(), Some("Restore"));
+
+        let req = ActionRequest { action: Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: NodeId(3), data: None };
+        let resp = ids.accessibility_action(&req, |_| true, |c| c).expect("close click");
+        assert_eq!(resp.messages, vec![WindowCommand::Close]);
+
+        let mut chrome = WindowChromeInteraction::new();
+        let ev = |phase, pos| PointerEvent {
+            source: PointerSource::Mouse { button: MouseButton::Primary },
+            phase,
+            pos,
+            viewport: [1200.0, 800.0],
+            now_ns: 1_000,
+        };
+        let down = chrome.handle_pointer(false, Some(WindowControlButton::Close), &ev(PointerPhase::Down, [1180.0, 20.0]), Interaction::HOVER, |c| c).unwrap();
+        assert_eq!(down.capture, CaptureAction::Request);
+        let up = chrome.handle_pointer(false, Some(WindowControlButton::Close), &ev(PointerPhase::Up, [1180.0, 20.0]), Interaction::HOVER, |c| c).unwrap();
+        assert_eq!(up.capture, CaptureAction::Release);
+        assert_eq!(up.messages, vec![WindowCommand::Close]);
     }
 }

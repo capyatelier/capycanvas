@@ -3,14 +3,11 @@ pub(crate) mod panels;
 pub(crate) mod popups;
 pub(crate) mod toolbars;
 
-use std::fmt;
-
-use accesskit::{Action, ActionRequest, Node, NodeId, Rect as AkRect, Role, TreeUpdate};
+use accesskit::{ActionRequest, Node, NodeId, Rect as AkRect, Role, TreeUpdate};
 use ctk::EventResponse;
-use ctk::a11y::TreeBuilder;
-use ctk_scene::Rect;
+use ctk::a11y::{TreeBuilder, keyed_node};
+pub(crate) use ctk::a11y::{label_node, labeled_tab, union_non_empty};
 use layer_ui::{CommandId, Panel, UiAction};
-use serde::Serialize;
 
 use crate::hit::ComponentKey;
 use crate::host::{HostState, UiEventOutcome, WorkspaceHost};
@@ -82,11 +79,6 @@ pub const WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID: NodeId = NodeId(80_101);
 pub const WORKSPACE_CLOSE_DISCARD_NODE_ID: NodeId = NodeId(80_102);
 pub const HOST_ALERT_NODE_ID: NodeId = NodeId(80_200);
 
-fn keyed_node(base: u64, key: impl std::hash::Hash) -> NodeId {
-    let base = std::num::NonZeroU64::new(base).unwrap_or(std::num::NonZeroU64::MIN);
-    ctk::WidgetId::keyed(ctk::WidgetId::from_raw(base), key).to_accesskit()
-}
-
 pub fn slider_node_id(panel: Panel, id: &crate::SliderId) -> NodeId {
     keyed_node(SLIDER_BASE, (panel, id))
 }
@@ -99,112 +91,28 @@ pub fn toolbar_tile_node_id(panel: Panel, tile_id: u32) -> NodeId {
     keyed_node(TOOLBAR_TILE_BASE, (panel, tile_id))
 }
 
-#[derive(Debug)]
-struct VariantStringError;
-
-impl fmt::Display for VariantStringError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("expected unit enum variant")
-    }
+pub fn panel_tab_node_id(group: u32, panel: Panel) -> NodeId {
+    keyed_node(PANEL_TAB_BASE, (group, panel))
 }
 
-impl std::error::Error for VariantStringError {}
-
-impl serde::ser::Error for VariantStringError {
-    fn custom<T: fmt::Display>(_msg: T) -> Self {
-        Self
-    }
-}
-
-struct VariantStringSerializer;
-
-impl serde::Serializer for VariantStringSerializer {
-    type Ok = String;
-    type Error = VariantStringError;
-    type SerializeSeq = serde::ser::Impossible<String, VariantStringError>;
-    type SerializeTuple = serde::ser::Impossible<String, VariantStringError>;
-    type SerializeTupleStruct = serde::ser::Impossible<String, VariantStringError>;
-    type SerializeTupleVariant = serde::ser::Impossible<String, VariantStringError>;
-    type SerializeMap = serde::ser::Impossible<String, VariantStringError>;
-    type SerializeStruct = serde::ser::Impossible<String, VariantStringError>;
-    type SerializeStructVariant = serde::ser::Impossible<String, VariantStringError>;
-
-    fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
-        Ok(v.to_owned())
-    }
-
-    fn serialize_unit_variant(
-        self,
-        _name: &'static str,
-        _variant_index: u32,
-        variant: &'static str,
-    ) -> Result<Self::Ok, Self::Error> {
-        Ok(variant.to_owned())
-    }
-
-    fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_u8(self, _: u8) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_u64(self, _: u64) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_f64(self, _: f64) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_char(self, _: char) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_none(self) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, _: &T) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, _: &'static str, _: &T) -> Result<Self::Ok, Self::Error> { Err(VariantStringError) }
-    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> { Err(VariantStringError) }
-    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> { Err(VariantStringError) }
-    fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, Self::Error> { Err(VariantStringError) }
-    fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, Self::Error> { Err(VariantStringError) }
-    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> { Err(VariantStringError) }
-    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, Self::Error> { Err(VariantStringError) }
-    fn serialize_struct_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeStructVariant, Self::Error> { Err(VariantStringError) }
+pub fn column_icon_node_id(column: u32, group: u32, panel: Panel) -> NodeId {
+    keyed_node(COLUMN_ICON_BASE, (column, group, panel))
 }
 
 pub(crate) fn command_id_slug(command: CommandId) -> String {
-    command
-        .serialize(VariantStringSerializer)
-        .unwrap_or_else(|_| format!("{command:?}").to_lowercase())
+    let raw = format!("{command:?}");
+    let mut slug = String::with_capacity(raw.len() + 4);
+    for (idx, ch) in raw.char_indices() {
+        if idx > 0 && ch.is_uppercase() {
+            slug.push('_');
+        }
+        slug.push(ch.to_ascii_lowercase());
+    }
+    slug
 }
 
 pub(crate) fn panel_slug(panel: Panel) -> String {
     String::from(panel)
-}
-
-pub(crate) fn union_non_empty(acc: Rect, rect: Rect) -> Rect {
-    if acc.is_empty() { rect } else { acc.union(rect) }
-}
-
-pub(crate) fn labeled_tab(
-    author_id: impl Into<String>,
-    label: impl Into<String>,
-    bounds: AkRect,
-) -> Node {
-    let mut tab = Node::new(Role::Tab);
-    tab.set_author_id(author_id);
-    tab.set_label(label);
-    tab.set_bounds(bounds);
-    tab.add_action(Action::Click);
-    tab.add_action(Action::Focus);
-    tab
-}
-
-pub(crate) fn label_node(author_id: &str, text: &str, bounds: Rect) -> Node {
-    let mut node = Node::new(Role::Label);
-    node.set_author_id(author_id);
-    node.set_value(text);
-    node.set_label(text);
-    node.set_bounds(ctk::a11y::ak_rect(bounds));
-    node
 }
 
 pub(super) fn vp_ak_rect(vp: [f32; 2]) -> AkRect {

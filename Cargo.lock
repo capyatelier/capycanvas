@@ -2262,10 +2262,8 @@ dependencies = [
  "layer-core",
  "layer-render",
  "layer-ui",
- "libc",
  "pollster",
  "serde",
- "serde_json",
  "wgpu",
 ]
 
@@ -2277,7 +2275,9 @@ dependencies = [
  "async-io",
  "ctk",
  "ctk-headless",
+ "ctk-render",
  "ctk-runtime",
+ "ctk-scene",
  "futures-lite",
  "layer-canvas-host",
  "layer-color",
@@ -2289,6 +2289,7 @@ dependencies = [
  "layer-ui",
  "layer-ui-app",
  "layer-ui-owner",
+ "libc",
  "png 0.17.16",
  "pollster",
  "serde",

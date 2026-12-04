@@ -6,11 +6,11 @@ use layer_ui::{
     CommandId, LayerAction, LayerDropSurface, LayerFooterButton, LayerState, MessageId,
     NativeCaption, NumericControl, Panel, PanelScrollMeasurement, UiAction, UiSnapshot,
 };
-use ctk_scene::{ClipId, DrawCmd, Radii, Rect, ScrollId, TextAlign, TransformId};
+use ctk_scene::{ClipId, Radii, Rect, ScrollId, TextAlign, TransformId};
 use ctk::{
-    DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DEFAULT_DRAG_SLOP, Effect, EventResponse, GestureArbiter, GestureDecision, ImeCursorState, ImeEvent, InlineEditResult,
+    DEFAULT_DRAG_SLOP, DoubleClickTracker, Effect, EventResponse, GestureArbiter, GestureDecision, ImeCursorState, ImeEvent, InlineEditResult,
     InlineEditorGeometry, InlineEditorView, InlineTextEditor, KeyPress, PointerEvent, PointerPhase, ScrollBinding,
-    Flex, Main, ScrollFlingAnim, ScrollView, SliderGroup, Span, VirtualList, in_scroll_hit_range,
+    Flex, Main, ScrollView, SliderGroup, Span, SubtreePaint, VirtualList, in_scroll_hit_range,
     place,
 };
 use crate::SliderId;
@@ -19,14 +19,13 @@ use crate::a11y::{
     LAYER_DELETE_NODE_ID, LAYER_NAME_BASE, LAYER_NEW_NODE_ID, LAYER_ROW_BASE, LAYER_SELECTION_BASE,
     LAYER_VISIBILITY_BASE, LAYERS_LIST_NODE_ID,
 };
-use crate::hit::HitTarget;
+use crate::hit::{HitTarget, hit_test_layer_row_scrolled, hit_test_scroll};
 use crate::inventory::ElementKind;
 use crate::host::DirectGestureBinding;
 use crate::panel_ctx::{PanelContentContext, paint_compact_opacity_slider, scroll_keys};
 use crate::panels::{
     AppMsg, AppSliderGroup, PanelDeps, PanelEventCtx, PanelHostEvent, PanelMeasureContext,
     PanelView, cancel_slider_group, handle_scroll_view_pointer, handle_slider_group_pointer,
-    scroll_direct_gesture, slider_direct_gesture,
 };
 use crate::property_nodes::PropertyTarget;
 
@@ -55,7 +54,7 @@ pub struct LayersPanel {
     thumbnails: HashMap<(u64, bool), (u64, u64)>,
     inline_rename: Option<(u64, InlineTextEditor)>,
     optimistic_rename_layer: Option<u64>,
-    last_layer_click: Option<(u64, u64, [f32; 2])>,
+    last_layer_click: DoubleClickTracker<u64>,
     revision: u64,
 }
 
@@ -69,7 +68,7 @@ impl LayersPanel {
             thumbnails: HashMap::new(),
             inline_rename: None,
             optimistic_rename_layer: None,
-            last_layer_click: None,
+            last_layer_click: DoubleClickTracker::new(),
             revision: 0,
         }
     }
@@ -181,7 +180,7 @@ impl PanelView for LayersPanel {
     }
 
     fn active_direct_gesture(&self) -> Option<DirectGestureBinding> {
-        if let Some(binding) = slider_direct_gesture(&self.sliders) {
+        if let Some(binding) = self.sliders.direct_gesture() {
             return Some(binding);
         }
         if let Some(drag) = &self.row_drag {
@@ -215,7 +214,7 @@ impl PanelView for LayersPanel {
                 GestureDecision::Undecided | GestureDecision::Drag => None,
             };
         }
-        scroll_direct_gesture(&self.scroll)
+        self.scroll.direct_gesture()
     }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
@@ -243,22 +242,30 @@ impl PanelView for LayersPanel {
         &mut self,
         event: &PointerEvent,
         hit: Option<&HitTarget>,
+        hit_rect: Rect,
         ctx: &mut PanelEventCtx<'_>,
     ) -> EventResponse<AppMsg> {
-        if let Some(resp) = handle_slider_group_pointer(&mut self.sliders, event, hit, ctx) {
+        if let Some(resp) = handle_slider_group_pointer(&mut self.sliders, event, hit, hit_rect, ctx) {
             return resp;
         }
         match event.phase {
             PointerPhase::Down => match hit {
                 Some(HitTarget::LayerRenameInput { .. }) => EventResponse::consumed().with_rebuild(),
-                Some(HitTarget::LayerRow { id, transform_id, row_rect, can_swipe_left, right_swipe }) => {
-                    let is_double = self.last_layer_click.is_some_and(|(lid, prev_ns, prev_pos)| {
-                        lid == *id
-                            && event.now_ns.saturating_sub(prev_ns) <= DEFAULT_DOUBLE_CLICK_NS
-                            && (event.pos[0] - prev_pos[0]).hypot(event.pos[1] - prev_pos[1]) <= DEFAULT_DOUBLE_CLICK_DIST
-                    });
-                    if is_double {
-                        self.last_layer_click = None;
+                Some(HitTarget::LayerRow {
+                    id,
+                    transform_id,
+                    row_offset_x,
+                    row_width,
+                    can_swipe_left,
+                    right_swipe,
+                }) => {
+                    let row_rect = Rect::new(
+                        hit_rect.x + row_offset_x,
+                        hit_rect.y,
+                        *row_width,
+                        hit_rect.height,
+                    );
+                    if self.last_layer_click.record(*id, event.pos, event.now_ns) {
                         let initial = ctx
                             .snapshot
                             .and_then(|s| s.document.layers.iter().find(|l| l.id == *id))
@@ -271,20 +278,17 @@ impl PanelView for LayersPanel {
                         }))
                         .with_ime_a11y();
                     }
-                    self.last_layer_click = Some((*id, event.now_ns, event.pos));
                     let prev_swipes = self.swipe_offsets.len();
                     self.swipe_offsets.retain(|k, _| *k == *id);
                     if self.swipe_offsets.len() != prev_swipes {
                         self.revision = self.revision.wrapping_add(1);
                     }
-                    let scroll_binding = ctx
-                        .hits
-                        .hit_test_scroll(event.pos)
+                    let scroll_binding = hit_test_scroll(ctx.hits, event.pos)
                         .filter(|(_, key, ..)| *key == scroll_keys::LAYERS)
                         .map(|(_, _, scroll_id, stx, max_y, _)| (scroll_id, Some(stx), max_y, self.scroll.offset_y()));
                     self.row_drag = Some(LayerRowDrag {
                         id: *id,
-                        row_rect: *row_rect,
+                        row_rect,
                         transform_id: Some(*transform_id),
                         scroll_binding,
                         can_swipe_left: *can_swipe_left,
@@ -321,16 +325,12 @@ impl PanelView for LayersPanel {
                         GestureDecision::VerticalScroll => {
                             drag.arbiter.update_velocity(event.pos, event.now_ns);
                             if let Some((_, scroll_tx, max_y, start_y)) = drag.scroll_binding {
-                                let next_offset = (start_y - dy).clamp(0.0, max_y.max(0.0));
-                                let need_rebuild = self.scroll.sync_offset(next_offset, Some(max_y));
-                                resp.effects.push(Effect::ScrollTo(scroll_keys::LAYERS, next_offset));
-                                resp.effects.extend(scroll_tx.map(|tx| Effect::OverrideTransform(tx, [0.0, -next_offset])));
-                                resp.needs_rebuild |= need_rebuild;
+                                self.scroll.apply_offset(start_y - dy, max_y, scroll_tx, &mut resp);
                             }
                         }
                         GestureDecision::Drag => {
                             if let Some((target_id, target_rect)) =
-                                ctx.hits.hit_test_layer_row_scrolled(event.pos, ctx.scroll_offsets)
+                                hit_test_layer_row_scrolled(ctx.hits, event.pos, ctx.scroll_offsets)
                             {
                                 if target_id != drag.id {
                                     let frac = ((event.pos[1] - target_rect.y) / target_rect.height.max(1.0)).clamp(0.0, 1.0);
@@ -377,19 +377,15 @@ impl PanelView for LayersPanel {
                             resp.needs_rebuild = true;
                         }
                         GestureDecision::VerticalScroll => {
-                            if let Some((scroll_id, Some(tx), max_scroll_y, _)) = drag.scroll_binding {
-                                let vy = drag.arbiter.velocity[1];
-                                if vy.abs() >= 30.0 && max_scroll_y > 0.0 {
-                                    resp.effects.push(Effect::StartFling(ScrollFlingAnim {
-                                        key: scroll_keys::LAYERS,
-                                        scroll_id,
-                                        transform: tx,
-                                        offset_y: self.scroll.offset_y(),
-                                        velocity_y: vy.clamp(-4000.0, 4000.0),
-                                        max_scroll_y,
-                                        last_ns: event.now_ns,
-                                    }));
-                                }
+                            if let Some((scroll_id, tx, max_scroll_y, _)) = drag.scroll_binding {
+                                self.scroll.maybe_start_fling(
+                                    scroll_id,
+                                    tx,
+                                    drag.arbiter.velocity[1],
+                                    max_scroll_y,
+                                    event.now_ns,
+                                    &mut resp,
+                                );
                             }
                             self.revision = self.revision.wrapping_add(1);
                             resp.needs_rebuild = true;
@@ -584,7 +580,6 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
         let swipe_dx = state.swipe_offsets.get(&layer.id).copied().unwrap_or(0.0);
         let row_offset = if swipe_dx.abs() > 0.1 { [swipe_dx, 0.0] } else { [0.0, 0.0] };
         let row_tx = ctx.alloc_transform(PropertyTarget::LayerRow(layer.id), Some(scroll_tx), row_offset, [1.0, 1.0]);
-        ctx.layer_row_transforms.insert(layer.id, row_tx);
 
         if swipe_dx < -4.0 && !layer.swipe_actions.is_empty() {
             let action_count = layer.swipe_actions.len().min(3);
@@ -821,16 +816,15 @@ fn paint_layer_row(
     if layer.has_thumbnail && !layer.adjustment_effect {
         ctx.record(ElementKind::CustomDrawing, thumb_r, None);
         if let Some(&(cached_rev, tex_id)) = state.thumbnails.get(&(layer.id, false)) {
-            ctx.out.list.push(DrawCmd::Image {
-                rect: thumb_r,
-                texture_id: tex_id,
-                uv: [0.0, 0.0, 1.0, 1.0],
-                tint: [1.0; 4],
-                radii: Radii::uniform(theme.radius.md),
-                transform: row_tx,
-                clip: Some(scroll_clip),
-                effect: ctx.effect,
-            });
+            ctx.image(
+                thumb_r,
+                tex_id,
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0; 4],
+                Radii::uniform(theme.radius.md),
+                row_tx,
+                scroll_clip,
+            );
             if cached_rev != layer.paint_revision {
                 ctx.requested_thumbnails.push((layer.id, layer.paint_revision, false));
             }
@@ -882,16 +876,15 @@ fn paint_layer_row(
         ctx.bordered_quad(mask_r, theme.radius.input, [0.92, 0.92, 0.92, 0.35], mask_border, mask_bw, row_tx, scroll_clip);
         if let Some(mask_id) = layer.mask_id {
             if let Some(&(cached_rev, tex_id)) = state.thumbnails.get(&(mask_id, true)) {
-                ctx.out.list.push(DrawCmd::Image {
-                    rect: mask_r,
-                    texture_id: tex_id,
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    tint: [1.0, 1.0, 1.0, if layer.mask_enabled { 1.0 } else { 0.4 }],
-                    radii: Radii::uniform(theme.radius.input),
-                    transform: row_tx,
-                    clip: Some(scroll_clip),
-                    effect: ctx.effect,
-                });
+                ctx.image(
+                    mask_r,
+                    tex_id,
+                    [0.0, 0.0, 1.0, 1.0],
+                    [1.0, 1.0, 1.0, if layer.mask_enabled { 1.0 } else { 0.4 }],
+                    Radii::uniform(theme.radius.input),
+                    row_tx,
+                    scroll_clip,
+                );
                 if cached_rev != layer.mask_revision {
                     ctx.requested_thumbnails.push((mask_id, layer.mask_revision, true));
                 }
@@ -933,7 +926,6 @@ fn paint_layer_row(
         let box_h = theme.layer_rename_box_height.min(row_r.height - theme.spacing.md).max(16.0);
         let box_r = Rect::new(label_x, row_r.y + (row_r.height - box_h) * 0.5, label_w, box_h);
         let screen_box = Rect::new(box_r.x + swipe_dx, box_r.y - scroll_y, box_r.width, box_r.height);
-        *ctx.inline_rename_rect = Some(screen_box);
         ctx.record(ElementKind::TextRun, box_r, Some(geom.display_text.as_str()));
         ctx.paint_widget(&mut InlineEditorView { geometry: geom, tokens: &theme, rect: box_r }, row_tx, scroll_clip);
         if ctx.interactive {
@@ -970,7 +962,8 @@ fn paint_layer_row(
         HitTarget::LayerRow {
             id: layer.id,
             transform_id: row_tx,
-            row_rect: row_hit,
+            row_offset_x: row_r.x - body_hit.x,
+            row_width: row_r.width,
             can_swipe_left: !layer.swipe_actions.is_empty(),
             right_swipe: layer.right_swipe.clone(),
         },

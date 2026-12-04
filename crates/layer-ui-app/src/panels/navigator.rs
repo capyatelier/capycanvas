@@ -1,7 +1,7 @@
 use accesskit::{Action, Node, Role};
 use ctk::a11y::ak_rect;
-use ctk::{EventResponse, Grid, PointerEvent, PointerPhase, Span, place};
-use ctk_scene::{DrawCmd, Rect};
+use ctk::{EventResponse, Grid, PointerEvent, PointerPhase, Span, SubtreePaint, place};
+use ctk_scene::Rect;
 use layer_ui::{
     CommandId, ContactPhase, MessageId, NAVIGATOR_COMMANDS, NavigatorGeometry, Panel,
     PanelScrollMeasurement, UiAction, UiSnapshot,
@@ -70,6 +70,7 @@ impl PanelView for NavigatorPanel {
         &mut self,
         event: &PointerEvent,
         hit: Option<&HitTarget>,
+        hit_rect: Rect,
         ctx: &mut PanelEventCtx<'_>,
     ) -> EventResponse<AppMsg> {
         let nav_msg = |phase, rect: Rect, pos: [f32; 2]| {
@@ -81,11 +82,11 @@ impl PanelView for NavigatorPanel {
         };
         match event.phase {
             PointerPhase::Down => {
-                if let Some(HitTarget::NavigatorOverview { rect }) = hit {
-                    self.overview_drag = Some(*rect);
+                if let Some(HitTarget::NavigatorOverview) = hit {
+                    self.overview_drag = Some(hit_rect);
                     self.pending_release_seq = None;
                     return EventResponse::consumed()
-                        .with_msg(nav_msg(ContactPhase::Down, *rect, event.pos))
+                        .with_msg(nav_msg(ContactPhase::Down, hit_rect, event.pos))
                         .with_capture();
                 }
                 handle_action_button_pointer(event, hit)
@@ -143,7 +144,7 @@ pub fn paint_navigator_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         .unwrap_or([2048, 1536]);
     if let Some(geom) = NavigatorGeometry::new(&ctx.snapshot.camera, doc_size, [overview_r.width, overview_r.height]) {
         let img_r = Rect::new(overview_r.x + geom.image.x, overview_r.y + geom.image.y, geom.image.width, geom.image.height);
-        ctx.out.list.push(DrawCmd::PunchHole { rect: img_r, transform: ctx.tx, clip: Some(ctx.clip), effect: ctx.effect });
+        ctx.punch_hole(img_r, ctx.tx, ctx.clip);
         let world_clip = img_r.intersect(ctx.visible_clip);
         if !world_clip.is_empty() {
             let fg = ctx.snapshot.settings.palette.text.linear();
@@ -156,7 +157,7 @@ pub fn paint_navigator_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         }
     }
     if ctx.interactive {
-        ctx.out.hits.push(overview_r, true, None, HitTarget::NavigatorOverview { rect: overview_r });
+        ctx.out.hits.push(overview_r, true, None, HitTarget::NavigatorOverview);
         let snapshot = ctx.snapshot;
         ctx.declare(None, NAVIGATOR_OVERVIEW_NODE_ID, || {
             let mut nav = Node::new(Role::Canvas);

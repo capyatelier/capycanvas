@@ -5,8 +5,8 @@ use layer_ui::proof_panel::{
     sdr_pad_values, sdr_tone_pad,
 };
 use layer_ui::{ContactPhase, Panel, PanelScrollMeasurement, UiSnapshot};
-use ctk_scene::{DrawCmd, Radii, Rect, TextAlign};
-use ctk::{EventResponse, PointerEvent, PointerPhase, SliderGroup, Span, place};
+use ctk_scene::{Radii, Rect, TextAlign};
+use ctk::{EventResponse, PointerEvent, PointerPhase, SliderGroup, Span, SubtreePaint, place};
 
 use crate::SliderId;
 use crate::inventory::ElementKind;
@@ -111,20 +111,21 @@ impl PanelView for ProofPanel {
         &mut self,
         event: &PointerEvent,
         hit: Option<&HitTarget>,
+        hit_rect: Rect,
         ctx: &mut PanelEventCtx<'_>,
     ) -> EventResponse<AppMsg> {
-        if let Some(resp) = handle_slider_group_pointer(&mut self.sliders, event, hit, ctx) {
+        if let Some(resp) = handle_slider_group_pointer(&mut self.sliders, event, hit, hit_rect, ctx) {
             return resp;
         }
         match event.phase {
             PointerPhase::Down => {
-                if let Some(HitTarget::ProofDial { rect, size }) = hit {
-                    let local = [event.pos[0] - rect.x, event.pos[1] - rect.y];
+                if let Some(HitTarget::ProofDial { size }) = hit {
+                    let local = [event.pos[0] - hit_rect.x, event.pos[1] - hit_rect.y];
                     if let Some(part) = sdr_dial_hit(*size, local) {
                         let initial = ctx.snapshot.map_or_else(SdrRendition::default, |s| s.sdr_rendition);
                         let next = apply_proof_dial_point(initial, *size, part, local);
                         self.optimistic_sdr = Some((next, None));
-                        self.dial_drag = Some(ProofDialDrag { rect: *rect, size: *size, part, origin: event.pos, optimistic_recipe: next });
+                        self.dial_drag = Some(ProofDialDrag { rect: hit_rect, size: *size, part, origin: event.pos, optimistic_recipe: next });
                         self.revision = self.revision.wrapping_add(1);
                         return EventResponse::action(AppMsg::Proof(ProofAction::Dial {
                             phase: ContactPhase::Down,
@@ -227,16 +228,15 @@ pub fn paint_proof_panel(ctx: &mut PanelContentContext<'_>, body: Rect, texture_
     let disc_rect = Rect::new(dial_x + geom.field.center[0] - disc_r, dial_y + geom.field.center[1] - disc_r, disc_r * 2.0, disc_r * 2.0);
     ctx.record(ElementKind::CustomDrawing, dial_rect, Some("proof-dial"));
     if texture_ready {
-        ctx.out.list.push(DrawCmd::Image {
-            rect: disc_rect,
-            texture_id: PROOF_DIAL_TEXTURE_ID,
-            uv: [0.0, 0.0, 1.0, 1.0],
-            tint: [1.0; 4],
-            radii: Radii::uniform(disc_r),
-            transform: ctx.tx,
-            clip: Some(ctx.clip),
-            effect: ctx.effect,
-        });
+        ctx.image(
+            disc_rect,
+            PROOF_DIAL_TEXTURE_ID,
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0; 4],
+            Radii::uniform(disc_r),
+            ctx.tx,
+            ctx.clip,
+        );
     } else {
         ctx.circle(disc_rect, ctx.colors.control_fill.0, ctx.colors.border.0, theme.border.emphasis, ctx.tx, ctx.clip);
     }
@@ -283,7 +283,7 @@ pub fn paint_proof_panel(ctx: &mut PanelContentContext<'_>, body: Rect, texture_
     }
 
     if ctx.interactive {
-        ctx.out.hits.push(dial_rect, true, None, HitTarget::ProofDial { rect: dial_rect, size: dial_size });
+        ctx.out.hits.push(dial_rect, true, None, HitTarget::ProofDial { size: dial_size });
     }
 
     if has_sliders {

@@ -6,9 +6,10 @@ use layer_ui::{
     UiLanguage, UiSession, UiSnapshot, WorkspaceCapture, WorkspacePreset, regions,
 };
 use layer_ui_app::{
-    UiEventOutcome, WorkspaceHost, g0_benchmark_scene, l1_benchmark_scene, measure_header_action,
-    measure_panel_batch, register_capy_render_nodes,
+    UiEventOutcome, WorkspaceHost, measure_header_action, measure_panel_batch,
+    register_capy_render_nodes,
 };
+use layer_ui_driver::bench_scenes::{g0_benchmark_scene, l1_benchmark_scene};
 use ctk_render::{BackdropBinding, CompositorDriver, SurfaceColorSpace, UiRenderer};
 use ctk_scene::{Rect, SceneTransaction};
 use layer_ui_app::SliderId;

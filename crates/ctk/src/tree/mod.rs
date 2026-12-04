@@ -1,5 +1,6 @@
 pub mod invalidation;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
@@ -49,9 +50,14 @@ impl WidgetId {
 }
 
 #[derive(Clone, Debug)]
-pub struct StableTransformPool<K = WidgetId> {
+struct TransformPoolInner<K> {
     ids: HashMap<K, TransformId>,
     allocator: TransformIdAllocator,
+}
+
+#[derive(Clone, Debug)]
+pub struct StableTransformPool<K = WidgetId> {
+    inner: RefCell<TransformPoolInner<K>>,
 }
 
 impl<K: Eq + Hash> Default for StableTransformPool<K> {
@@ -63,25 +69,35 @@ impl<K: Eq + Hash> Default for StableTransformPool<K> {
 impl<K: Eq + Hash> StableTransformPool<K> {
     pub fn new() -> Self {
         Self {
-            ids: HashMap::new(),
-            allocator: TransformIdAllocator::new(),
+            inner: RefCell::new(TransformPoolInner {
+                ids: HashMap::new(),
+                allocator: TransformIdAllocator::new(),
+            }),
         }
     }
 
-    pub fn id_for(&mut self, key: K) -> TransformId {
-        *self.ids.entry(key).or_insert_with(|| self.allocator.alloc())
+    pub fn id_for(&self, key: K) -> TransformId {
+        let mut inner = self.inner.borrow_mut();
+        let TransformPoolInner { ids, allocator } = &mut *inner;
+        *ids.entry(key).or_insert_with(|| allocator.alloc())
     }
 
     pub fn lookup(&self, key: &K) -> Option<TransformId> {
-        self.ids.get(key).copied()
+        self.inner.borrow().ids.get(key).copied()
     }
 
     pub fn slot_count(&self) -> usize {
-        self.allocator.slot_count()
+        self.inner.borrow().allocator.slot_count()
     }
 
     pub fn seed_tree(&self, target: &mut TransformTree) {
-        self.allocator.seed_tree(target);
+        self.inner.borrow().allocator.seed_tree(target);
+    }
+
+    pub fn build_tree(&self) -> TransformTree {
+        let mut tree = TransformTree::new();
+        self.seed_tree(&mut tree);
+        tree
     }
 }
 
@@ -345,14 +361,13 @@ mod tests {
 
     #[test]
     fn paint_widget_emits_element_and_stable_transform_pool_reuses_ids() {
-        let mut pool = StableTransformPool::new();
+        let pool = StableTransformPool::new();
         let w = WidgetId::next();
         let tx = pool.id_for(w);
         assert_eq!(pool.id_for(w), tx);
         assert_eq!(pool.lookup(&w), Some(tx));
 
-        let mut transforms = TransformTree::new();
-        pool.seed_tree(&mut transforms);
+        let mut transforms = pool.build_tree();
         transforms.set_translation(tx, [10.0, 20.0]);
         transforms.resolve();
         assert_eq!(transforms.world_offset(tx), [10.0, 20.0]);

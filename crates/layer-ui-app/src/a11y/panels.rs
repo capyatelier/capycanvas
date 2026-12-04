@@ -1,7 +1,7 @@
 use accesskit::{Action, ActionData, ActionRequest, NodeId};
 use ctk::EventResponse;
 use crate::SliderId;
-use ctk::a11y::{FocusPriority, TreeBuilder};
+use ctk::a11y::{FocusPriority, TreeBuilder, parse_scaled_number, resolve_slider_action};
 use layer_ui::{
     CommandId, ContactPhase, CustomizationAction, DrawerAnchor, LayerAction, NumericOperation,
     Panel, UiAction, UiSnapshot,
@@ -9,18 +9,18 @@ use layer_ui::{
 
 use crate::drawers::{drawer_key, resolve_drawer_placement};
 use crate::hit::{ComponentKey, HitTarget, TargetQuery};
-use crate::host::{CapyCtx, HostState};
+use crate::host::{CapyCtx, CapyEventCtx, HostState};
 use crate::panel_ctx::resolve_slider_position;
 use crate::panels::AppMsg;
 use crate::panels::brushes::tool_set_list;
 use crate::theme::CAPY_TOKENS;
 
 use super::{
-    BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, COLUMN_DRAWER_BASE, COLUMN_ICON_BASE, LAYER_DELETE_NODE_ID, LAYER_NAME_BASE,
-    LAYER_NEW_NODE_ID, LAYER_RENAME_NODE_ID, LAYER_RENAME_RUN_NODE_ID, LAYER_ROW_BASE,
-    LAYER_SELECTION_BASE, LAYER_VISIBILITY_BASE, PANEL_GROUP_BASE, PANEL_TAB_BASE,
-    TOOL_DRAWER_NODE_ID, TOOL_GROUP_BASE, action_response, maybe_action_response,
-    slider_input_node_id, slider_node_id, toolbars,
+    BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, COLUMN_DRAWER_BASE, LAYER_DELETE_NODE_ID,
+    LAYER_NAME_BASE, LAYER_NEW_NODE_ID, LAYER_RENAME_NODE_ID, LAYER_RENAME_RUN_NODE_ID,
+    LAYER_ROW_BASE, LAYER_SELECTION_BASE, LAYER_VISIBILITY_BASE, PANEL_GROUP_BASE,
+    TOOL_DRAWER_NODE_ID, TOOL_GROUP_BASE, action_response, column_icon_node_id,
+    maybe_action_response, panel_tab_node_id, slider_input_node_id, slider_node_id, toolbars,
 };
 
 pub(crate) fn emit_group(id: u32, ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
@@ -44,66 +44,44 @@ pub(crate) fn emit_group(id: u32, ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<Comp
 
 pub(crate) fn action_group(
     id: u32,
-    ctx: &mut CapyCtx<'_>,
+    ctx: &mut CapyEventCtx<'_>,
     req: &ActionRequest,
 ) -> Option<EventResponse<AppMsg>> {
     if req.action != Action::Click {
         return None;
     }
-    let raw = req.target_node.0;
-    if !(PANEL_TAB_BASE..PANEL_TAB_BASE + 5_000).contains(&raw) {
-        return None;
-    }
-    let target_seq = (raw - PANEL_TAB_BASE) as usize;
     let resolved = ctx.state().resolved.as_ref()?;
-    let mut seq = 0usize;
-    for group in &resolved.groups {
-        let len = group.panels.len();
-        if group.id == id {
-            if target_seq >= seq && target_seq < seq + len {
-                let panel = group.panels[target_seq - seq];
-                return Some(action_response(UiAction::SelectPanelTab {
-                    group: group.id,
-                    panel,
-                }));
-            }
-            return None;
-        }
-        seq += len;
-    }
-    None
+    let group = resolved.groups.iter().find(|g| g.id == id)?;
+    let panel = group
+        .panels
+        .iter()
+        .copied()
+        .find(|&p| panel_tab_node_id(group.id, p) == req.target_node)?;
+    Some(action_response(UiAction::SelectPanelTab {
+        group: group.id,
+        panel,
+    }))
 }
 
 pub(crate) fn action_collapsed_column(
     column_id: u32,
-    ctx: &mut CapyCtx<'_>,
+    ctx: &mut CapyEventCtx<'_>,
     req: &ActionRequest,
 ) -> Option<EventResponse<AppMsg>> {
     if req.action != Action::Click {
         return None;
     }
-    let raw = req.target_node.0;
-    if !(COLUMN_ICON_BASE..COLUMN_ICON_BASE + 1_000).contains(&raw) {
-        return None;
-    }
-    let idx = (raw - COLUMN_ICON_BASE) as usize;
-    let found = ctx
-        .state()
-        .hits
-        .iter()
-        .filter_map(|(_, t)| match t {
-            HitTarget::CollapsedColumnIcon { column, group, panel } => Some((*column, *group, *panel)),
-            _ => None,
-        })
-        .nth(idx)?;
-    if found.0 != column_id {
-        return None;
-    }
+    let (group, panel) = ctx.state().hits.iter().find_map(|(_, t)| match t {
+        HitTarget::CollapsedColumnIcon { column, group, panel }
+            if *column == column_id
+                && column_icon_node_id(*column, *group, *panel) == req.target_node =>
+        {
+            Some((*group, *panel))
+        }
+        _ => None,
+    })?;
     Some(action_response(UiAction::Customize {
-        action: CustomizationAction::ToggleColumnDrawer {
-            group: found.1,
-            panel: found.2,
-        },
+        action: CustomizationAction::ToggleColumnDrawer { group, panel },
     }))
 }
 
@@ -178,7 +156,7 @@ fn emit_layer_rename(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>, sn
 }
 
 pub(crate) fn action_panel(
-    ctx: &mut CapyCtx<'_>,
+    ctx: &mut CapyEventCtx<'_>,
     req: &ActionRequest,
 ) -> Option<EventResponse<AppMsg>> {
     let raw = req.target_node.0;
@@ -351,28 +329,11 @@ fn apply_slider_action(
             let live = state.panels.optimistic_slider(&entry.id).unwrap_or(entry.value);
             let parsed = entry
                 .numeric
-                .resolve(
-                    f64::from(live),
-                    NumericOperation::Expression {
-                        text: text.to_string(),
-                    },
-                )
+                .resolve(f64::from(live), NumericOperation::Expression { text: text.to_string() })
                 .map(|r| r.value as f32)
                 .ok()
                 .or_else(|| {
-                    let trimmed: String = text
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))
-                        .collect();
-                    trimmed.parse::<f64>().ok().map(|v| {
-                        let unscaled = if entry.numeric.scale.abs() > 1e-9 {
-                            v / entry.numeric.scale
-                        } else {
-                            v
-                        };
-                        (unscaled as f32)
-                            .clamp(entry.numeric.min as f32, entry.numeric.max as f32)
-                    })
+                    parse_scaled_number(text, entry.numeric.scale, entry.numeric.min as f32, entry.numeric.max as f32)
                 });
             if let Some(next) = parsed {
                 return Some(apply_slider_a11y_value(state, &entry.id, next));
@@ -383,22 +344,14 @@ fn apply_slider_action(
 
     let entry = slider_hit(state, |panel, id| slider_node_id(panel, id) == req.target_node)?;
     let live = state.panels.optimistic_slider(&entry.id).unwrap_or(entry.value);
-    let min = entry.numeric.min as f32;
-    let max = entry.numeric.max as f32;
-    let next = match req.action {
-        Action::SetValue => match req.data.as_ref() {
-            Some(ActionData::NumericValue(v)) => (*v as f32).clamp(min, max),
-            _ => return Some(EventResponse::default()),
-        },
-        Action::Increment => {
-            let frac = ((live - min) / (max - min).max(1e-6) + 0.05).clamp(0.0, 1.0);
-            resolve_slider_position(&entry.numeric, live, frac)
-        }
-        Action::Decrement => {
-            let frac = ((live - min) / (max - min).max(1e-6) - 0.05).clamp(0.0, 1.0);
-            resolve_slider_position(&entry.numeric, live, frac)
-        }
-        _ => return Some(EventResponse::default()),
+    let Some(next) = resolve_slider_action(
+        req,
+        live,
+        entry.numeric.min as f32,
+        entry.numeric.max as f32,
+        |frac| resolve_slider_position(&entry.numeric, live, frac),
+    ) else {
+        return Some(EventResponse::default());
     };
     Some(apply_slider_a11y_value(state, &entry.id, next))
 }

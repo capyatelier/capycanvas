@@ -1,9 +1,14 @@
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::num::NonZeroU64;
 
 use accesskit::{
-    Action, Node, NodeId, Rect as AkRect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
+    Action, ActionData, ActionRequest, Node, NodeId, Rect as AkRect, Role, Toggled, TreeId,
+    TreeInfo, TreeUpdate,
 };
 use ctk_scene::Rect;
+
+use crate::tree::WidgetId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FocusPriority(pub u8);
@@ -32,9 +37,6 @@ impl<K: Clone> NodeOwners<K> {
     pub(crate) fn owner_of(&self, node: NodeId) -> Option<K> {
         self.owners.get(&node).cloned()
     }
-}
-
-impl<K> NodeOwners<K> {
 }
 
 #[derive(Debug)]
@@ -244,4 +246,101 @@ pub fn text_run_node(text: String, bounds: Rect) -> Node {
     run.set_character_lengths(lengths);
     run.set_bounds(ak_rect(bounds));
     run
+}
+
+pub fn keyed_node(base: u64, key: impl Hash) -> NodeId {
+    let base = NonZeroU64::new(base).unwrap_or(NonZeroU64::MIN);
+    WidgetId::keyed(WidgetId::from_raw(base), key).to_accesskit()
+}
+
+pub fn union_non_empty(acc: Rect, rect: Rect) -> Rect {
+    if acc.is_empty() { rect } else { acc.union(rect) }
+}
+
+pub fn labeled_tab(author_id: impl Into<String>, label: impl Into<String>, bounds: AkRect) -> Node {
+    let mut tab = Node::new(Role::Tab);
+    tab.set_author_id(author_id);
+    tab.set_label(label);
+    tab.set_bounds(bounds);
+    tab.add_action(Action::Click);
+    tab.add_action(Action::Focus);
+    tab
+}
+
+pub fn label_node(author_id: impl Into<String>, text: impl Into<String>, bounds: Rect) -> Node {
+    let text = text.into();
+    let mut node = Node::new(Role::Label);
+    node.set_author_id(author_id);
+    node.set_value(text.clone());
+    node.set_label(text);
+    node.set_bounds(ak_rect(bounds));
+    node
+}
+
+pub struct SliderA11ySpec<'a> {
+    pub author_id: &'a str,
+    pub label: &'a str,
+    pub hit_rect: Rect,
+    pub track: Rect,
+    pub value: f64,
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+}
+
+pub fn slider_node(spec: &SliderA11ySpec<'_>) -> Node {
+    let track_h = spec.track.height.max(16.0);
+    let bounds = if spec.track.is_empty() {
+        spec.hit_rect
+    } else {
+        Rect::new(spec.track.x, spec.track.y + (spec.track.height - track_h) * 0.5, spec.track.width, track_h)
+    };
+    let mut slider = Node::new(Role::Slider);
+    slider.set_author_id(spec.author_id);
+    slider.set_label(spec.label);
+    slider.set_bounds(ak_rect(bounds));
+    slider.set_numeric_value(spec.value);
+    slider.set_min_numeric_value(spec.min);
+    slider.set_max_numeric_value(spec.max);
+    slider.set_numeric_value_step(spec.step.max(0.01));
+    for act in [Action::SetValue, Action::Increment, Action::Decrement, Action::Focus] {
+        slider.add_action(act);
+    }
+    slider
+}
+
+pub fn slider_input_node(author_id: impl Into<String>, label: &str, formatted_value: impl Into<String>, hit_rect: Rect) -> Node {
+    let readout_w = 68.0_f32.min(hit_rect.width);
+    let readout_h = (hit_rect.height * 0.5).max(16.0).min(hit_rect.height);
+    let mut input = Node::new(Role::TextInput);
+    input.set_author_id(author_id);
+    input.set_label(format!("Edit {label}"));
+    input.set_value(formatted_value);
+    input.set_bounds(ak_rect(Rect::new(hit_rect.max_x() - readout_w, hit_rect.y, readout_w, readout_h)));
+    input.add_action(Action::SetValue);
+    input.add_action(Action::Focus);
+    input
+}
+
+pub fn parse_scaled_number(text: &str, scale: f64, min: f32, max: f32) -> Option<f32> {
+    let end = text.char_indices()
+        .find(|&(_, c)| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
+        .map_or(text.len(), |(idx, _)| idx);
+    let v = text[..end].parse::<f64>().ok()?;
+    let unscaled = if scale.abs() > 1e-9 { v / scale } else { v };
+    Some((unscaled as f32).clamp(min, max))
+}
+
+pub fn resolve_slider_action(
+    req: &ActionRequest, live: f32, min: f32, max: f32, resolve_position: impl FnOnce(f32) -> f32,
+) -> Option<f32> {
+    match req.action {
+        Action::SetValue => match req.data.as_ref()? {
+            ActionData::NumericValue(v) => Some((*v as f32).clamp(min, max)),
+            _ => None,
+        },
+        Action::Increment => Some(resolve_position(((live - min) / (max - min).max(1e-6) + 0.05).clamp(0.0, 1.0))),
+        Action::Decrement => Some(resolve_position(((live - min) / (max - min).max(1e-6) - 0.05).clamp(0.0, 1.0))),
+        _ => None,
+    }
 }

@@ -1,6 +1,6 @@
 use layer_ui::{FilterPickerAction, Panel, PanelScrollMeasurement, UiAction};
 use ctk_scene::{Rect, TextAlign};
-use ctk::{ScrollView, Span, VirtualList, place};
+use ctk::{ScrollView, Span, SubtreePaint, VirtualList, place};
 
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, scroll_keys};

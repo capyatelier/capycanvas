@@ -1,6 +1,6 @@
 use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{ak_rect, set_click_enabled};
-use ctk::{Grid, ScrollView, Span, VirtualList, in_scroll_hit_range, place};
+use ctk::{Grid, ScrollView, Span, SubtreePaint, VirtualList, in_scroll_hit_range, place};
 use ctk_scene::{Color, Rect, TextAlign};
 use layer_ui::{
     Localizer, MessageId, Panel, PanelScrollMeasurement, ToolSetItem, ToolSetPresentation, UiAction,

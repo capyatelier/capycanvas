@@ -15,6 +15,8 @@ layer-render-wgpu = { path = "../layer-render-wgpu" }
 layer-engine = { path = "../layer-engine" }
 layer-ui = { path = "../layer-ui" }
 ctk = { path = "../ctk" }
+ctk-scene = { path = "../ctk-scene" }
+ctk-render = { path = "../ctk-render" }
 layer-ui-app = { path = "../layer-ui-app" }
 layer-canvas-host = { path = "../layer-canvas-host", features = ["test-support"] }
 ctk-headless = { path = "../ctk-headless" }
@@ -28,3 +30,6 @@ wgpu.workspace = true
 zbus = { version = "5", default-features = false, features = ["async-io"] }
 async-io = "2"
 futures-lite = "2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+libc = "0.2"

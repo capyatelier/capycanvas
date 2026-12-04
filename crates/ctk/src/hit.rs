@@ -1,5 +1,8 @@
 use ctk_scene::{HitRegionBuilder, HitTestRegions, NodeId, Rect, ScrollId, ScrollOffset};
 
+use crate::dispatch::PointerPhase;
+use crate::sliders::{ScrollAreaKey, ScrollBinding};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HitShape {
     #[default]
@@ -36,12 +39,32 @@ pub struct ScrollHitOffset {
     pub delta_y: f32,
 }
 
+pub fn live_scroll_hit_offsets<'a>(
+    scrolls: impl IntoIterator<Item = (&'a ScrollAreaKey, &'a ScrollBinding)>,
+    mut built_offset: impl FnMut(ScrollAreaKey) -> f32,
+    mut current_offset: impl FnMut(ScrollAreaKey) -> f32,
+) -> Vec<ScrollHitOffset> {
+    scrolls
+        .into_iter()
+        .map(|(&key, binding)| {
+            let built = built_offset(key);
+            let current = current_offset(key).clamp(0.0, binding.max_scroll_y);
+            ScrollHitOffset {
+                scroll_id: binding.scroll_id,
+                viewport_rect: binding.viewport_rect,
+                delta_y: built - current,
+            }
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HitEntry<T> {
     pub(crate) rect: Rect,
     pub(crate) shape: HitShape,
     pub(crate) opaque: bool,
     pub(crate) scroll_id: Option<ScrollId>,
+    pub(crate) scroll_viewport: bool,
     pub(crate) target: T,
 }
 
@@ -66,6 +89,7 @@ fn circle_contains(rect: Rect, point: [f32; 2]) -> bool {
 pub struct HitRegistry<T> {
     regions: HitRegionBuilder,
     shapes: Vec<HitShape>,
+    scroll_viewports: Vec<bool>,
     targets: Vec<T>,
 }
 
@@ -74,6 +98,7 @@ impl<T> Default for HitRegistry<T> {
         Self {
             regions: HitRegionBuilder::new(),
             shapes: Vec::new(),
+            scroll_viewports: Vec::new(),
             targets: Vec::new(),
         }
     }
@@ -87,6 +112,7 @@ impl<T> HitRegistry<T> {
     pub fn clear(&mut self) {
         self.regions.clear();
         self.shapes.clear();
+        self.scroll_viewports.clear();
         self.targets.clear();
     }
 
@@ -105,7 +131,7 @@ impl<T> HitRegistry<T> {
         scroll_id: Option<ScrollId>,
         target: T,
     ) -> NodeId {
-        self.push_shaped(rect, HitShape::Rect, opaque, scroll_id, target)
+        self.push_entry(rect, HitShape::Rect, opaque, scroll_id, false, target)
     }
 
     pub fn push_circle(
@@ -115,19 +141,25 @@ impl<T> HitRegistry<T> {
         scroll_id: Option<ScrollId>,
         target: T,
     ) -> NodeId {
-        self.push_shaped(rect, HitShape::Circle, opaque, scroll_id, target)
+        self.push_entry(rect, HitShape::Circle, opaque, scroll_id, false, target)
     }
 
-    fn push_shaped(
+    pub fn push_scroll_viewport(&mut self, rect: Rect, scroll_id: ScrollId, target: T) -> NodeId {
+        self.push_entry(rect, HitShape::Rect, true, Some(scroll_id), true, target)
+    }
+
+    fn push_entry(
         &mut self,
         rect: Rect,
         shape: HitShape,
         opaque: bool,
         scroll_id: Option<ScrollId>,
+        scroll_viewport: bool,
         target: T,
     ) -> NodeId {
         let id = self.regions.push(rect, opaque, scroll_id);
         self.shapes.push(shape);
+        self.scroll_viewports.push(scroll_viewport);
         self.targets.push(target);
         id
     }
@@ -135,73 +167,55 @@ impl<T> HitRegistry<T> {
     pub(crate) fn drain_entries(&mut self) -> Vec<HitEntry<T>> {
         let regions = self.regions.drain();
         let shapes = std::mem::take(&mut self.shapes);
+        let scroll_viewports = std::mem::take(&mut self.scroll_viewports);
         let targets = std::mem::take(&mut self.targets);
         regions
             .into_iter()
             .zip(shapes)
+            .zip(scroll_viewports)
             .zip(targets)
-            .map(|((r, shape), target)| HitEntry {
+            .map(|(((r, shape), scroll_viewport), target)| HitEntry {
                 rect: r.rect,
                 shape,
                 opaque: r.opaque,
                 scroll_id: r.scroll_id,
+                scroll_viewport,
                 target,
             })
             .collect()
     }
 
     fn hit_test(&self, point: [f32; 2]) -> Option<(NodeId, &T, Rect)> {
-        self.regions
-            .iter()
-            .zip(self.shapes.iter())
-            .zip(self.targets.iter())
-            .rev()
-            .find_map(|((r, shape), t)| {
-                if !r.rect.contains(point) {
-                    return None;
-                }
-                if *shape == HitShape::Circle && !circle_contains(r.rect, point) {
-                    return None;
-                }
-                Some((r.id, t, r.rect))
-            })
+        self.hit_test_with(point, |id, rect, t| Some((id, t, *rect)))
     }
 
-    fn hit_test_matching<'a, R>(
-        &'a self,
-        point: [f32; 2],
-        mut f: impl FnMut(&'a Rect, &'a T) -> Option<R>,
-    ) -> Option<R> {
-        self.regions
-            .iter()
-            .zip(self.shapes.iter())
-            .zip(self.targets.iter())
-            .rev()
-            .find_map(|((r, shape), t)| {
-                if !r.rect.contains(point) {
-                    return None;
-                }
-                if *shape == HitShape::Circle && !circle_contains(r.rect, point) {
-                    return None;
-                }
-                f(&r.rect, t)
-            })
+    fn hit_test_matching<'a, R>(&'a self, point: [f32; 2], mut f: impl FnMut(&'a Rect, &'a T) -> Option<R>) -> Option<R> {
+        self.hit_test_with(point, |_, rect, t| f(rect, t))
+    }
+
+    fn hit_test_with<'a, R>(&'a self, point: [f32; 2], mut f: impl FnMut(NodeId, &'a Rect, &'a T) -> Option<R>) -> Option<R> {
+        self.regions.iter().zip(self.shapes.iter()).zip(self.targets.iter()).rev().find_map(|((r, shape), t)| {
+            if !r.rect.contains(point) || (*shape == HitShape::Circle && !circle_contains(r.rect, point)) {
+                return None;
+            }
+            f(r.id, &r.rect, t)
+        })
     }
 
     fn hit_test_scrolled_with<'a, R>(
         &'a self,
         point: [f32; 2],
         scrolls: &[ScrollHitOffset],
-        is_scroll_area: impl Fn(&T) -> bool,
         mut map: impl FnMut(NodeId, &'a T, Rect, f32) -> Option<R>,
     ) -> Option<R> {
         self.regions
             .iter()
             .zip(self.shapes.iter())
+            .zip(self.scroll_viewports.iter())
             .zip(self.targets.iter())
             .rev()
-            .find_map(|((r, shape), t)| {
-                let (rect, delta_y) = if is_scroll_area(t) {
+            .find_map(|(((r, shape), &is_vp), t)| {
+                let (rect, delta_y) = if is_vp {
                     (r.rect, 0.0)
                 } else if let Some(sid) = r.scroll_id {
                     if let Some(off) = scrolls.iter().find(|s| s.scroll_id == sid) {
@@ -225,6 +239,26 @@ impl<T> HitRegistry<T> {
             })
     }
 
+    fn hit_test_scroll_viewport<'a, R>(
+        &'a self,
+        point: [f32; 2],
+        mut match_vp: impl FnMut(&'a T, ScrollId, Rect) -> Option<(f32, R)>,
+    ) -> Option<R> {
+        self.regions
+            .iter()
+            .zip(self.scroll_viewports.iter())
+            .zip(self.targets.iter())
+            .rev()
+            .find_map(|((r, &is_vp), t)| {
+                if !is_vp || !r.rect.contains(point) {
+                    return None;
+                }
+                let scroll_id = r.scroll_id?;
+                let (max_scroll_y, value) = match_vp(t, scroll_id, r.rect)?;
+                (max_scroll_y > MIN_SCROLLABLE_EXTENT).then_some(value)
+            })
+    }
+
     fn find_rect(&self, pred: impl Fn(&T) -> bool) -> Option<Rect> {
         self.regions
             .iter()
@@ -243,32 +277,35 @@ impl<T> HitRegistry<T> {
             .map(|(r, t)| (&r.rect, t))
     }
 
-    fn to_hit_test_regions_clipped(
-        &self,
-        scroll_viewport: impl Fn(&T) -> Option<ScrollId>,
-    ) -> HitTestRegions {
+    pub fn iter_entries(&self) -> impl Iterator<Item = (&Rect, Option<ScrollId>, &T)> {
+        self.regions
+            .iter()
+            .zip(self.targets.iter())
+            .map(|(r, t)| (&r.rect, r.scroll_id, t))
+    }
+
+    fn to_hit_test_regions(&self) -> HitTestRegions {
         let viewports: Vec<(ScrollId, Rect)> = self
             .regions
             .iter()
-            .zip(self.targets.iter())
-            .filter_map(|(r, t)| scroll_viewport(t).map(|scroll_id| (scroll_id, r.rect)))
+            .zip(self.scroll_viewports.iter())
+            .filter_map(|(r, &is_vp)| is_vp.then_some(r.scroll_id).flatten().map(|sid| (sid, r.rect)))
             .collect();
         let clipped = self
             .regions
             .iter()
-            .zip(self.targets.iter())
-            .filter_map(|(r, t)| {
+            .zip(self.scroll_viewports.iter())
+            .filter_map(|(r, &is_vp)| {
                 let mut region = *r;
-                if scroll_viewport(t).is_none() {
-                    if let Some(sid) = region.scroll_id {
-                        if let Some((_, vp)) = viewports.iter().rev().find(|(id, _)| *id == sid) {
-                            let isect = region.rect.intersect(*vp);
-                            if isect.is_empty() {
-                                return None;
-                            }
-                            region.rect = isect;
-                        }
+                if !is_vp
+                    && let Some(sid) = region.scroll_id
+                    && let Some((_, vp)) = viewports.iter().rev().find(|(id, _)| *id == sid)
+                {
+                    let isect = region.rect.intersect(*vp);
+                    if isect.is_empty() {
+                        return None;
                     }
+                    region.rect = isect;
                 }
                 Some(region)
             })
@@ -297,181 +334,91 @@ impl<T, O> Default for OwnedHits<T, O> {
 }
 
 impl<T, O> OwnedHits<T, O> {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new() -> Self { Self::default() }
+    pub fn clear(&mut self) { self.inner.clear(); }
+    pub fn len(&self) -> usize { self.inner.len() }
+    pub fn is_empty(&self) -> bool { self.inner.is_empty() }
+
+    pub fn push(&mut self, rect: Rect, opaque: bool, scroll_id: Option<ScrollId>, owner: O, target: T) -> NodeId {
+        self.inner.push(rect, opaque, scroll_id, RoutedHit { owner, target })
     }
 
-    pub fn clear(&mut self) {
-        self.inner.clear();
+    pub fn push_shaped(&mut self, rect: Rect, shape: HitShape, opaque: bool, scroll_id: Option<ScrollId>, owner: O, target: T) -> NodeId {
+        self.inner.push_entry(rect, shape, opaque, scroll_id, false, RoutedHit { owner, target })
     }
 
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    pub fn push(
-        &mut self,
-        rect: Rect,
-        opaque: bool,
-        scroll_id: Option<ScrollId>,
-        owner: O,
-        target: T,
-    ) -> NodeId {
-        self.inner
-            .push(rect, opaque, scroll_id, RoutedHit { owner, target })
-    }
-
-    pub fn push_shaped(
-        &mut self,
-        rect: Rect,
-        shape: HitShape,
-        opaque: bool,
-        scroll_id: Option<ScrollId>,
-        owner: O,
-        target: T,
-    ) -> NodeId {
-        self.inner.push_shaped(
-            rect,
-            shape,
-            opaque,
-            scroll_id,
-            RoutedHit { owner, target },
-        )
+    pub fn push_scroll_viewport(&mut self, rect: Rect, scroll_id: ScrollId, owner: O, target: T) -> NodeId {
+        self.inner.push_scroll_viewport(rect, scroll_id, RoutedHit { owner, target })
     }
 
     pub(crate) fn splice_entries(
-        &mut self,
-        entries: &[HitEntry<T>],
-        owners: &[O],
-        offset: [f32; 2],
-        scroll_offset: ScrollOffset,
-        mut rebase_target: impl FnMut(&T, f32, f32, ScrollOffset) -> T,
-        mut fallback_owner: impl FnMut(&T) -> O,
-    ) where
-        O: Clone,
-    {
+        &mut self, entries: &[HitEntry<T>], owners: &[O], offset: [f32; 2],
+        scroll_offset: ScrollOffset, mut fallback_owner: impl FnMut(&T) -> O,
+    ) where T: Clone, O: Clone {
         let [dx, dy] = offset;
         for (idx, entry) in entries.iter().enumerate() {
             let rect = entry.rect.translate(dx, dy);
             let scroll_id = entry.scroll_id.map(|s| scroll_offset.rebase(s));
-            let target = rebase_target(&entry.target, dx, dy, scroll_offset);
-            let owner = owners
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| fallback_owner(&target));
-            self.inner.push_shaped(
-                rect,
-                entry.shape,
-                entry.opaque,
-                scroll_id,
-                RoutedHit { owner, target },
-            );
+            let target = entry.target.clone();
+            let owner = owners.get(idx).cloned().unwrap_or_else(|| fallback_owner(&target));
+            self.inner.push_entry(rect, entry.shape, entry.opaque, scroll_id, entry.scroll_viewport, RoutedHit { owner, target });
         }
     }
 
-    pub fn hit_test_owned(&self, point: [f32; 2]) -> Option<(NodeId, O, &T, Rect)>
-    where
-        O: Clone,
-    {
-        self.inner
-            .hit_test(point)
-            .map(|(node, routed, rect)| (node, routed.owner.clone(), &routed.target, rect))
+    pub fn hit_test_owned(&self, point: [f32; 2]) -> Option<(NodeId, O, &T, Rect)> where O: Clone {
+        self.inner.hit_test(point).map(|(node, r, rect)| (node, r.owner.clone(), &r.target, rect))
     }
 
-    pub fn hit_test_owned_scrolled(
-        &self,
-        point: [f32; 2],
-        scrolls: &[ScrollHitOffset],
-        is_scroll_area: impl Fn(&T) -> bool,
-        mut translate_y: impl FnMut(&T, f32) -> T,
-    ) -> Option<(NodeId, O, T, Rect)>
-    where
-        O: Clone,
-    {
-        self.hit_test_scrolled_with(
-            point,
-            scrolls,
-            is_scroll_area,
-            |node, owner, target, rect, delta_y| {
-                Some((node, owner.clone(), translate_y(target, delta_y), rect))
-            },
-        )
+    pub fn hit_test_owned_scrolled(&self, point: [f32; 2], scrolls: &[ScrollHitOffset]) -> Option<(NodeId, O, &T, Rect)> where O: Clone {
+        self.hit_test_scrolled_with(point, scrolls, |node, owner, target, rect, _| Some((node, owner.clone(), target, rect)))
     }
 
     pub fn hit_test(&self, point: [f32; 2]) -> Option<(NodeId, &T, Rect)> {
-        self.inner
-            .hit_test(point)
-            .map(|(node, routed, rect)| (node, &routed.target, rect))
+        self.inner.hit_test(point).map(|(node, r, rect)| (node, &r.target, rect))
     }
 
-    pub fn hit_test_scrolled(
-        &self,
-        point: [f32; 2],
-        scrolls: &[ScrollHitOffset],
-        is_scroll_area: impl Fn(&T) -> bool,
-        mut translate_y: impl FnMut(&T, f32) -> T,
-    ) -> Option<(NodeId, T, Rect)> {
-        self.hit_test_scrolled_with(
-            point,
-            scrolls,
-            is_scroll_area,
-            |node, _owner, target, rect, delta_y| Some((node, translate_y(target, delta_y), rect)),
-        )
+    pub fn hit_test_scrolled(&self, point: [f32; 2], scrolls: &[ScrollHitOffset]) -> Option<(NodeId, &T, Rect)> {
+        self.hit_test_scrolled_with(point, scrolls, |node, _, target, rect, _| Some((node, target, rect)))
     }
 
-    pub fn hit_test_matching<'a, R>(
-        &'a self,
-        point: [f32; 2],
-        mut f: impl FnMut(&'a Rect, &'a O, &'a T) -> Option<R>,
-    ) -> Option<R> {
-        self.inner
-            .hit_test_matching(point, |rect, routed| f(rect, &routed.owner, &routed.target))
+    pub fn hit_test_matching<'a, R>(&'a self, point: [f32; 2], mut f: impl FnMut(&'a Rect, &'a O, &'a T) -> Option<R>) -> Option<R> {
+        self.inner.hit_test_matching(point, |rect, r| f(rect, &r.owner, &r.target))
     }
 
     pub fn hit_test_scrolled_with<'a, R>(
-        &'a self,
-        point: [f32; 2],
-        scrolls: &[ScrollHitOffset],
-        is_scroll_area: impl Fn(&T) -> bool,
+        &'a self, point: [f32; 2], scrolls: &[ScrollHitOffset],
         mut map: impl FnMut(NodeId, &'a O, &'a T, Rect, f32) -> Option<R>,
     ) -> Option<R> {
-        self.inner.hit_test_scrolled_with(
-            point,
-            scrolls,
-            |routed| is_scroll_area(&routed.target),
-            |node, routed, rect, delta_y| {
-                map(node, &routed.owner, &routed.target, rect, delta_y)
-            },
-        )
+        self.inner.hit_test_scrolled_with(point, scrolls, |node, r, rect, dy| map(node, &r.owner, &r.target, rect, dy))
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&Rect, &T)> {
-        self.inner.iter().map(|(r, routed)| (r, &routed.target))
+    pub fn routed_hit_scrolled(&self, point: [f32; 2], scrolls: &[ScrollHitOffset]) -> Option<(RoutedHit<T, O>, Rect)> where T: Clone, O: Clone {
+        self.hit_test_owned_scrolled(point, scrolls).map(|(_, owner, target, rect)| (RoutedHit { owner, target: target.clone() }, rect))
     }
 
-    pub fn iter_owned(&self) -> impl Iterator<Item = (&Rect, &O, &T)> {
-        self.inner
-            .iter()
-            .map(|(r, routed)| (r, &routed.owner, &routed.target))
+    pub fn pointer_hit_scrolled(
+        &self, phase: PointerPhase, point: [f32; 2], has_capture: bool,
+        scrolls: &[ScrollHitOffset], hit_for_down: Option<(RoutedHit<T, O>, Rect)>,
+    ) -> Option<(RoutedHit<T, O>, Rect)> where T: Clone, O: Clone {
+        match phase {
+            PointerPhase::Down => hit_for_down,
+            PointerPhase::Move | PointerPhase::Up if has_capture => self.routed_hit_scrolled(point, scrolls),
+            _ => None,
+        }
     }
 
-    pub fn find_rect(&self, pred: impl Fn(&T) -> bool) -> Option<Rect> {
-        self.inner.find_rect(|routed| pred(&routed.target))
+    pub fn hit_test_scroll_viewport<'a, R>(
+        &'a self, point: [f32; 2], mut match_vp: impl FnMut(&'a O, &'a T, ScrollId, Rect) -> Option<(f32, R)>,
+    ) -> Option<R> {
+        self.inner.hit_test_scroll_viewport(point, |r, sid, rect| match_vp(&r.owner, &r.target, sid, rect))
     }
 
-    pub fn find_map<R>(&self, f: impl Fn(&T) -> Option<R>) -> Option<R> {
-        self.inner.find_map(|routed| f(&routed.target))
+    pub fn iter(&self) -> impl Iterator<Item = (&Rect, &T)> { self.inner.iter().map(|(r, h)| (r, &h.target)) }
+    pub fn iter_owned(&self) -> impl Iterator<Item = (&Rect, &O, &T)> { self.inner.iter().map(|(r, h)| (r, &h.owner, &h.target)) }
+    pub fn iter_entries(&self) -> impl Iterator<Item = (&Rect, Option<ScrollId>, &O, &T)> {
+        self.inner.iter_entries().map(|(r, sid, h)| (r, sid, &h.owner, &h.target))
     }
-
-    pub fn to_hit_test_regions_clipped(
-        &self,
-        scroll_viewport: impl Fn(&T) -> Option<ScrollId>,
-    ) -> HitTestRegions {
-        self.inner
-            .to_hit_test_regions_clipped(|routed| scroll_viewport(&routed.target))
-    }
+    pub fn find_rect(&self, pred: impl Fn(&T) -> bool) -> Option<Rect> { self.inner.find_rect(|h| pred(&h.target)) }
+    pub fn find_map<R>(&self, f: impl Fn(&T) -> Option<R>) -> Option<R> { self.inner.find_map(|h| f(&h.target)) }
+    pub fn to_hit_test_regions(&self) -> HitTestRegions { self.inner.to_hit_test_regions() }
 }

@@ -1,6 +1,6 @@
 use layer_ui::{NumericControl, Panel, PanelScrollMeasurement, TileStyle, UiAction, brush_size_presets};
 use ctk_scene::{Color, Rect, TextAlign};
-use ctk::{Grid, ScrollView, SliderGroup, Span, place};
+use ctk::{Grid, ScrollView, SliderGroup, Span, SubtreePaint, place};
 
 use crate::SliderId;
 use crate::inventory::ElementKind;

@@ -1,6 +1,4 @@
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,25 +8,24 @@ use layer_ui::{
     ApplicationMenu, Bounds, COMMAND_SEARCH_STYLE, CanvasBarView, CloseDecision, ColorAction,
     CommandId, CommandSearchAction, CommandSearchView, ContactPhase,
     CustomizationAction, DockLayout, HeaderGeometry, HeaderItem, LayoutResolveInput, Localizer,
-    MessageId, Panel, PanelVectorCache, Platform, PointerButton, ResolvedLayout, TabHit, Theme,
+    MessageId, Panel, PanelVectorCache, Platform, PointerButton, ResolvedLayout, Theme,
     ToolOption, UiAction, UiLanguage, UiSnapshot, pending_close_confirm,
 };
 use ctk_scene::{
-    ClipTree, DisplayList, EffectId, EffectTree, Radii, Rect, SceneTransaction, ScrollTree,
-    ShapeKind, Size, TextAlign, TextRun, TransformId, DrawCmd,
+    EffectId, Radii, Rect, SceneTransaction, ShapeKind, TextAlign, TransformId,
 };
 use ctk::a11y::{
-    FocusPriority, TreeBuilder, action_button, ak_rect, labeled_button, set_click_enabled,
-    text_run_node, toggled,
+    FocusPriority, TreeBuilder, ak_rect, labeled_button, set_click_enabled, text_run_node, toggled,
 };
 use ctk::text_edit::{KEYSYM_BACKSPACE, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_RETURN};
 use ctk::{
     AnimProp, AnimTarget, Animation, ColorTokens, Component, ComponentInput, Components,
     CompositorMotionState, Effect, EventResponse, ImeCursorState, ImeEvent, InlineTextEditor,
-    Interaction, KeyPress, MIN_SCROLLABLE_EXTENT, MouseButton, PointerEvent, PointerPhase,
-    PointerSource, RoutedHit, ScrollAreaKey, ScrollHitOffset, ScrollInput, StillBackdropRect,
-    SubtreeSpliceTarget, Transition, WindowChromeInteraction, WindowChromeState, WindowCommand,
-    WindowControlButton, WindowControlLabels, concentric_window_radii,
+    Interaction, KeyPress, MIN_SCROLLABLE_EXTENT, ModalDialogButton, ModalDialogProps, MouseButton,
+    PodDamageTracker, PointerEvent, PointerPhase, PointerSource, PopupStyle, RoutedHit,
+    SceneAssembly, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollInput,
+    StableTransformPool, StillBackdropRect, Transition, WindowChromeInteraction, WindowChromeState,
+    WindowCommand, WindowControlLabels, live_scroll_hit_offsets, paint_modal_dialog,
 };
 use crate::SliderId;
 
@@ -36,20 +33,17 @@ use crate::a11y;
 use crate::bubbles::{self, BubblesController};
 use crate::drawers::{DrawerComponent, DrawersController, drawer_column_group, drawer_key};
 use crate::header::{self, HeaderComponent, resolve_header_geometry_with_chrome, window_control_labels};
-use crate::hit::{ComponentKey, HitTarget, SceneHits, TargetQuery};
+use crate::hit::{ComponentKey, HitTarget, SceneHits, TargetQuery, hit_test_scroll};
 use crate::inventory::WorkspaceInventory;
-use crate::panel_ctx::{PanelRenderInput, PanelRenderOutput, scroll_keys};
+use crate::panel_ctx::{PanelRenderInput, scroll_keys};
 use crate::panels::navigator::NavigatorOverviewSpec;
 use crate::panels::{AppMsg, PanelEventCtx, PanelHostEvent, PanelRegistry, PanelView};
-use crate::popup::{
-    AppPopupKind, AppPopupModel, menu_popup, paint_app_popup_scene, tooltip_popup,
-};
-use crate::property_nodes::{PropertyNodeAllocator, ScenePropertyNodes, SliderTransformBinding};
+use crate::popup::{AppPopupModel, AppPopupStack, menu_sections};
+use crate::property_nodes::{PropertyTarget, ScenePropertyNodes, SliderTransformBinding};
 use crate::glass::{GlassOwnership, GlassSurfaceId};
 use crate::retained::{
     CHROME_DEP_CANVAS_BAR, CHROME_DEP_COMMAND_SEARCH, CHROME_DEP_HOST, CHROME_DEP_LOCALIZATION,
-    StateGenerations, SubtreeBuilder, SubtreeDamageTracker,
-    SurfaceDamageKey, bounds_bits, colors_fingerprint, rebase_group_metadata, rebase_panel_output,
+    StateGenerations, SubtreeBuilder, bounds_bits, colors_fingerprint,
 };
 use crate::theme::{
     CAPY_TOKENS, CapyTokens, default_platform,
@@ -105,9 +99,8 @@ pub(crate) struct HostState {
     pub(crate) glass: GlassOwnership,
     pub(crate) motion: CompositorMotionState,
     pub(crate) panel_vectors: PanelVectorCache,
-    pub(crate) allocator: PropertyNodeAllocator,
+    pub(crate) allocator: StableTransformPool<PropertyTarget>,
     pub(crate) property_nodes: ScenePropertyNodes,
-    pub(crate) group_tabs: HashMap<u32, (Vec<TabHit>, Bounds)>,
     pub(crate) generations: StateGenerations,
     pub(crate) last_zen_mode: bool,
     pub(crate) zen_effect_id: EffectId,
@@ -116,9 +109,7 @@ pub(crate) struct HostState {
     pub(crate) chrome_rev_counter: u64,
     pub(crate) last_viewport: [f32; 2],
     pub(crate) last_scale: f32,
-    pub(crate) active_menu_popup: Option<AppPopupModel>,
-    pub(crate) active_tooltip_popup: Option<AppPopupModel>,
-    pub(crate) next_popup_id: u64,
+    pub(crate) popups: AppPopupStack,
     pub(crate) window_chrome: WindowChromeInteraction,
     pub(crate) workspace_close_recovery_open: bool,
     pub(crate) pending_full_redraw: bool,
@@ -142,9 +133,8 @@ impl HostState {
             glass: GlassOwnership::new(),
             motion: CompositorMotionState::new(),
             panel_vectors: PanelVectorCache::default(),
-            allocator: PropertyNodeAllocator::new(),
+            allocator: StableTransformPool::new(),
             property_nodes: ScenePropertyNodes::default(),
-            group_tabs: HashMap::new(),
             generations: StateGenerations::new(),
             last_zen_mode: false,
             zen_effect_id: EffectId::ROOT,
@@ -153,9 +143,7 @@ impl HostState {
             chrome_rev_counter: 1,
             last_viewport: [1200.0, 900.0],
             last_scale: 1.0,
-            active_menu_popup: None,
-            active_tooltip_popup: None,
-            next_popup_id: 1,
+            popups: AppPopupStack::new(),
             window_chrome: WindowChromeInteraction::new(),
             workspace_close_recovery_open: false,
             pending_full_redraw: true,
@@ -216,22 +204,6 @@ impl HostState {
         let _ = self.panels.send_host_event(Panel::Layers, PanelHostEvent::SetInlineRenameText(text));
     }
 
-    pub(crate) fn activate_popup_item_response(&mut self, index: usize) -> EventResponse<AppMsg> {
-        let mut resp = EventResponse::default();
-        let item = self.active_menu_popup.as_ref().and_then(|p| p.items.get(index)).cloned();
-        if let Some(item) = item && item.enabled {
-            if let Some(action) = item.action {
-                resp.messages.push(AppMsg::Ui(action));
-            }
-            self.active_menu_popup = None;
-            resp.popup_changed = true;
-            resp.a11y_changed = true;
-            resp.needs_rebuild = true;
-            resp.consumed = true;
-        }
-        resp
-    }
-
     pub(crate) fn with_panel<R>(
         &mut self,
         panel: Panel,
@@ -266,8 +238,8 @@ impl HostState {
             TargetQuery::MainMenu => self.hits.find_rect(|t| matches!(t, HitTarget::HeaderMenuButton { menu: ApplicationMenu::Primary }))
                 .or_else(|| self.hits.find_rect(|t| matches!(t, HitTarget::HeaderMenuButton { menu: ApplicationMenu::File }))),
             TargetQuery::Menu(m) => self.hits.find_rect(|t| matches!(t, HitTarget::HeaderMenuButton { menu } if *menu == m)),
-            TargetQuery::PopupMenu => self.active_menu_popup.as_ref().map(|p| p.placed_rect(vp_rect)),
-            TargetQuery::PopupTooltip => self.active_tooltip_popup.as_ref().map(|p| p.placed_rect(vp_rect)),
+            TargetQuery::PopupMenu => self.popups.menu().map(|p| p.placed_rect(vp_rect)),
+            TargetQuery::PopupTooltip => self.popups.tooltip().map(|p| p.placed_rect(vp_rect)),
             TargetQuery::LayerRenameInput => self.hits.find_rect(|t| matches!(t, HitTarget::LayerRenameInput { .. }))
                 .or_else(|| self.panels.inline_rename_editor().map(|(_, e)| e.box_rect)),
             TargetQuery::SizeSlider => self.hits.find_rect(|t| matches!(t, HitTarget::Slider { id: SliderId::ToolbarSize(_) | SliderId::ToolSetting("size"), .. })),
@@ -276,11 +248,16 @@ impl HostState {
             TargetQuery::BrushesList => self.hits.find_rect(|t| matches!(t, HitTarget::ScrollArea { key, .. } if *key == scroll_keys::BRUSHES)),
             TargetQuery::LayersList => self.hits.find_rect(|t| matches!(t, HitTarget::ScrollArea { key, .. } if *key == scroll_keys::LAYERS)),
             TargetQuery::ProofDial => self.hits.find_rect(|t| matches!(t, HitTarget::ProofDial { .. })),
-            TargetQuery::ColorWheel => self.hits.find_map(|t| match t { HitTarget::ColorWheelStage { wheel_rect, .. } => Some(*wheel_rect), _ => None }),
-            TargetQuery::ColorHdrArc => self.hits.find_map(|t| match t { HitTarget::ColorWheelStage { stage_rect, hdr_range: Some(_), .. } => Some(*stage_rect), _ => None }),
+            TargetQuery::ColorWheel => self.hits.iter().find_map(|(rect, t)| match t {
+                HitTarget::ColorWheelStage { wheel_offset, wheel_size, .. } => {
+                    Some(Rect::new(rect.x + wheel_offset[0], rect.y + wheel_offset[1], *wheel_size, *wheel_size))
+                }
+                _ => None,
+            }),
+            TargetQuery::ColorHdrArc => self.hits.find_rect(|t| matches!(t, HitTarget::ColorWheelStage { hdr_range: Some(_), .. })),
             TargetQuery::ColorSlot(slot) => self.hits.find_rect(|t| matches!(t, HitTarget::CircleActionButton { action: UiAction::Color { action: ColorAction::Select { slot: s } } } if *s == slot)),
             TargetQuery::ColorSwap => self.hits.find_rect(|t| matches!(t, HitTarget::CircleActionButton { action: UiAction::Color { action: ColorAction::Swap } })),
-            TargetQuery::NavigatorOverview => self.hits.find_rect(|t| matches!(t, HitTarget::NavigatorOverview { .. })),
+            TargetQuery::NavigatorOverview => self.hits.find_rect(|t| matches!(t, HitTarget::NavigatorOverview)),
             TargetQuery::LayerRow(id) => self.hits.find_rect(|t| matches!(t, HitTarget::LayerRow { id: rid, .. } if *rid == id)),
             TargetQuery::RightColumnEdge => {
                 let resolved = self.resolved.as_ref()?;
@@ -314,24 +291,6 @@ impl HostState {
     }
 }
 
-pub(crate) enum HostAccess<'a> {
-    Read(&'a HostState),
-    Mut(&'a mut HostState),
-}
-
-impl Deref for HostAccess<'_> {
-    type Target = HostState;
-    fn deref(&self) -> &HostState {
-        match self { Self::Read(s) => s, Self::Mut(s) => s }
-    }
-}
-
-impl HostAccess<'_> {
-    pub(crate) fn as_mut(&mut self) -> &mut HostState {
-        match self { Self::Mut(s) => s, Self::Read(_) => unreachable!("mutable access on read-only CapyCtx") }
-    }
-}
-
 pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) snapshot: Option<&'a UiSnapshot>,
     pub(crate) effective_layout: Option<&'a DockLayout>,
@@ -343,7 +302,6 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) chrome: WindowChromeState,
     pub(crate) window_control_states: [Interaction; 3],
     pub(crate) zen_effect: EffectId,
-    pub(crate) drawer_progress: &'a HashMap<u32, f32>,
     pub(crate) panel_input: PanelRenderInput,
     pub(crate) viewport: [f32; 2],
     pub(crate) scale: f32,
@@ -351,30 +309,38 @@ pub(crate) struct BuildFrameCtx<'a> {
 }
 
 pub(crate) struct CapyCtx<'a> {
-    state: HostAccess<'a>,
+    state: &'a HostState,
     frame: Option<BuildFrameCtx<'a>>,
-    scroll_offsets: &'a [ScrollHitOffset],
     loc: Option<Arc<Localizer>>,
 }
 
 impl<'a> CapyCtx<'a> {
     fn build(state: &'a HostState, frame: BuildFrameCtx<'a>) -> Self {
-        Self { state: HostAccess::Read(state), frame: Some(frame), scroll_offsets: &[], loc: None }
+        Self { state, frame: Some(frame), loc: None }
     }
 
     fn a11y_read(state: &'a HostState) -> Self {
         let loc = state.localizer();
-        Self { state: HostAccess::Read(state), frame: None, scroll_offsets: &[], loc: Some(loc) }
+        Self { state, frame: None, loc: Some(loc) }
     }
 
-    fn event(state: &'a mut HostState, scroll_offsets: &'a [ScrollHitOffset]) -> Self {
-        Self { state: HostAccess::Mut(state), frame: None, scroll_offsets, loc: None }
-    }
-
-    pub(crate) fn state(&self) -> &HostState { &self.state }
-    pub(crate) fn state_mut(&mut self) -> &mut HostState { self.state.as_mut() }
+    pub(crate) fn state(&self) -> &HostState { self.state }
     pub(crate) fn frame(&self) -> &BuildFrameCtx<'_> { self.frame.as_ref().expect("build frame context") }
     pub(crate) fn loc(&self) -> &Localizer { self.loc.as_deref().expect("a11y localizer") }
+}
+
+pub(crate) struct CapyEventCtx<'a> {
+    state: &'a mut HostState,
+    scroll_offsets: &'a [ScrollHitOffset],
+}
+
+impl<'a> CapyEventCtx<'a> {
+    fn new(state: &'a mut HostState, scroll_offsets: &'a [ScrollHitOffset]) -> Self {
+        Self { state, scroll_offsets }
+    }
+
+    pub(crate) fn state(&self) -> &HostState { self.state }
+    pub(crate) fn state_mut(&mut self) -> &mut HostState { self.state }
 }
 
 enum CapyComponent {
@@ -411,7 +377,8 @@ impl CapyComponent {
 
 impl Component for CapyComponent {
     type Key = ComponentKey;
-    type Ctx<'a> = CapyCtx<'a>;
+    type BuildCtx<'a> = CapyCtx<'a>;
+    type EventCtx<'a> = CapyEventCtx<'a>;
     type Target = HitTarget;
     type Msg = AppMsg;
 
@@ -505,7 +472,7 @@ impl Component for CapyComponent {
 
     fn handle(
         &mut self,
-        ctx: &mut CapyCtx<'_>,
+        ctx: &mut CapyEventCtx<'_>,
         hit: Option<&RoutedHit<HitTarget, ComponentKey>>,
         hit_rect: Rect,
         input: ComponentInput<'_>,
@@ -534,23 +501,23 @@ impl Component for CapyComponent {
             (Self::Popups, ComponentInput::Key(key)) => handle_popups_key(ctx, key),
             (Self::Panel(panel), ComponentInput::Pointer(ev, _)) => {
                 let scrolls = ctx.scroll_offsets;
-                ctx.state.as_mut().with_panel(*panel, scrolls, |v, p| v.handle_pointer(ev, down_hit, p))
+                ctx.state.with_panel(*panel, scrolls, |v, p| v.handle_pointer(ev, down_hit, hit_rect, p))
             }
             (Self::Panel(panel), ComponentInput::Scroll(scroll)) => {
                 let Some(target) = hit_target else { return EventResponse::ignored(); };
-                ctx.state.as_mut().with_panel(*panel, &[], |v, p| v.handle_scroll(scroll.delta, target, p))
+                ctx.state.with_panel(*panel, &[], |v, p| v.handle_scroll(scroll.delta, target, p))
             }
             (Self::Panel(panel), ComponentInput::Key(key)) => {
-                ctx.state.as_mut().with_panel(*panel, &[], |v, p| v.handle_key(key, p))
+                ctx.state.with_panel(*panel, &[], |v, p| v.handle_key(key, p))
             }
             (Self::Panel(panel), ComponentInput::Ime(ime)) => {
-                ctx.state.as_mut().with_panel(*panel, &[], |v, p| v.handle_ime(ime, p))
+                ctx.state.with_panel(*panel, &[], |v, p| v.handle_ime(ime, p))
             }
             _ => EventResponse::ignored(),
         }
     }
 
-    fn accessibility_action(&mut self, ctx: &mut CapyCtx<'_>, req: &ActionRequest) -> Option<EventResponse<AppMsg>> {
+    fn accessibility_action(&mut self, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<EventResponse<AppMsg>> {
         match self {
             Self::Header(_) => header::accessibility_action(ctx, req),
             Self::CollapsedColumn(id) => a11y::panels::action_collapsed_column(*id, ctx, req),
@@ -566,7 +533,7 @@ impl Component for CapyComponent {
 pub struct WorkspaceHost {
     state: HostState,
     components: Components<CapyComponent>,
-    damage: SubtreeDamageTracker,
+    damage: PodDamageTracker,
 }
 
 impl Default for WorkspaceHost {
@@ -581,7 +548,7 @@ impl WorkspaceHost {
         let mut components = Components::new();
         let keys = static_component_keys(&state.panels);
         components.sync_order(&keys, CapyComponent::from_key);
-        Self { state, components, damage: SubtreeDamageTracker::new() }
+        Self { state, components, damage: PodDamageTracker::new() }
     }
 
     pub fn set_accessibility_active(&mut self, active: bool) -> bool { self.components.set_accessibility_active(active) }
@@ -595,21 +562,9 @@ impl WorkspaceHost {
     }
 
     fn window_control_states(&self) -> [Interaction; 3] {
-        [
-            WindowControlButton::Minimize,
-            WindowControlButton::Maximize,
-            WindowControlButton::Close,
-        ]
-        .map(|button| {
-            let raw = self.components.target_interaction(
-                &ComponentKey::Header,
-                &HitTarget::WindowControl { button },
-            );
-            if raw.contains(Interaction::PRESSED) && !raw.contains(Interaction::HOVER) {
-                Interaction::NONE
-            } else {
-                raw
-            }
+        ctk::resolve_window_control_states(|button| {
+            self.components
+                .target_interaction(&ComponentKey::Header, &HitTarget::WindowControl { button })
         })
     }
     pub fn command_search_query(&self) -> &str { &self.state.command_search_query }
@@ -642,8 +597,8 @@ impl WorkspaceHost {
             .map(|(_, owner, target, rect)| format!("{owner:?} {target:?} {:?}", rect.to_array()))).collect()
     }
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> { self.state.panels.optimistic_slider(id) }
-    pub fn active_menu_popup(&self) -> Option<&AppPopupModel> { self.state.active_menu_popup.as_ref() }
-    pub fn active_tooltip_popup(&self) -> Option<&AppPopupModel> { self.state.active_tooltip_popup.as_ref() }
+    pub fn active_menu_popup(&self) -> Option<&AppPopupModel> { self.state.popups.menu() }
+    pub fn active_tooltip_popup(&self) -> Option<&AppPopupModel> { self.state.popups.tooltip() }
     pub fn inline_rename_editor(&self) -> Option<&InlineTextEditor> { self.state.panels.inline_rename_editor().map(|(_, e)| e) }
     pub fn is_renaming_layer(&self) -> bool { self.state.panels.inline_rename_editor().is_some() }
     pub fn set_inline_rename_text(&mut self, text: &str) { self.state.set_inline_rename_text(text); }
@@ -660,7 +615,7 @@ impl WorkspaceHost {
     pub fn ime_state(&mut self) -> ImeCursorState { self.state.panels.ime_state() }
     pub fn target_rect(&self, target: TargetQuery) -> Option<Rect> { self.state.target_rect(target) }
     pub fn has_animating_drawers(&self) -> bool { self.state.drawers.has_animating() }
-    pub fn close_tooltip_popup(&mut self) -> bool { self.state.active_tooltip_popup.take().is_some() }
+    pub fn close_tooltip_popup(&mut self) -> bool { self.state.popups.close_tooltip() }
 
     pub fn focus_canvas(&mut self) -> bool {
         self.components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID))
@@ -715,11 +670,11 @@ impl WorkspaceHost {
     }
 
     fn live_scroll_hit_offsets(&self) -> Vec<ScrollHitOffset> {
-        self.state.property_nodes.scrolls.iter().map(|(&key, binding)| {
-            let built = self.state.panels.built_scroll_offset(key);
-            let current = self.scroll_offset(key).clamp(0.0, binding.max_scroll_y);
-            ScrollHitOffset { scroll_id: binding.scroll_id, viewport_rect: binding.viewport_rect, delta_y: built - current }
-        }).collect()
+        live_scroll_hit_offsets(
+            &self.state.property_nodes.scrolls,
+            |key| self.state.panels.built_scroll_offset(key),
+            |key| self.scroll_offset(key),
+        )
     }
 
     pub fn direct_scroll_targets(&self) -> Vec<DirectScrollTarget> {
@@ -750,81 +705,55 @@ impl WorkspaceHost {
             .or_else(|| snap.application_menu(ApplicationMenu::File))
             .or_else(|| snap.application_menu(ApplicationMenu::Primary))
         else { return false; };
-        let cancel_ev = PointerEvent {
-            source: PointerSource::Mouse { button: MouseButton::Primary },
-            phase: PointerPhase::Cancel,
-            pos: [anchor_rect.x, anchor_rect.y],
-            viewport: self.state.last_viewport,
-            now_ns: input_ns,
-        };
+        let cancel_ev = PointerEvent::cancel([anchor_rect.x, anchor_rect.y], self.state.last_viewport, input_ns);
         self.cancel_active_capture(&cancel_ev, &mut UiEventOutcome::default());
-        let id = self.state.next_popup_id;
-        self.state.next_popup_id += 1;
-        self.state.active_tooltip_popup = None;
-        self.state.active_menu_popup = Some(menu_popup(id, menu, model, anchor_rect, &CAPY_TOKENS, input_ns));
+        let style = PopupStyle::new(&CAPY_TOKENS);
+        self.state.popups.open_menu(menu, model.title.clone(), menu_sections(model), anchor_rect, &style, input_ns);
         self.components.clear_hover_for(&ComponentKey::Popups);
         true
     }
 
     pub fn close_menu_popup(&mut self) -> bool {
-        let cancel_ev = PointerEvent {
-            source: PointerSource::Mouse { button: MouseButton::Primary },
-            phase: PointerPhase::Cancel,
-            pos: [0.0, 0.0],
-            viewport: self.state.last_viewport,
-            now_ns: 0,
-        };
+        let cancel_ev = PointerEvent::cancel([0.0, 0.0], self.state.last_viewport, 0);
         self.cancel_active_capture(&cancel_ev, &mut UiEventOutcome::default());
         self.components.clear_hover_for(&ComponentKey::Popups);
-        self.state.active_menu_popup.take().is_some()
+        self.state.popups.close_menu()
     }
 
     pub fn open_tooltip_popup(&mut self, text: String, anchor_rect: Rect, input_ns: u64) -> bool {
-        if self.state.active_menu_popup.is_some() || self.has_active_drag() { return false; }
-        if let Some(existing) = &self.state.active_tooltip_popup {
-            if matches!(&existing.kind, AppPopupKind::Tooltip { text: t } if t == &text)
-                && (existing.anchor_rect.x - anchor_rect.x).abs() < 1.0
-                && (existing.anchor_rect.y - anchor_rect.y).abs() < 1.0
-            {
-                return false;
-            }
-        }
-        let id = self.state.next_popup_id;
-        self.state.next_popup_id += 1;
-        self.state.active_tooltip_popup = Some(tooltip_popup(id, text, anchor_rect, &CAPY_TOKENS, input_ns));
-        true
+        if self.has_active_drag() { return false; }
+        let style = PopupStyle::new(&CAPY_TOKENS);
+        self.state.popups.open_tooltip(text, anchor_rect, &style, input_ns)
     }
 
     pub fn dismiss_top_popup(&mut self) -> bool {
-        if self.state.active_menu_popup.take().is_some() {
+        let (changed, menu_closed) = self.state.popups.dismiss_top();
+        if menu_closed {
             self.components.clear_hover_for(&ComponentKey::Popups);
-            return true;
         }
-        self.state.active_tooltip_popup.take().is_some()
+        changed
     }
 
     pub fn dismiss_all_popups(&mut self) -> bool {
-        let a = self.state.active_menu_popup.take().is_some();
-        if a {
+        let (menu_closed, tooltip_closed) = self.state.popups.dismiss_all();
+        if menu_closed {
             self.components.clear_hover_for(&ComponentKey::Popups);
         }
-        let b = self.state.active_tooltip_popup.take().is_some();
-        a || b
+        menu_closed || tooltip_closed
     }
 
     pub fn build_popup_scene(&self, popup: &AppPopupModel, dark_override: Option<bool>, scale: f32) -> SceneTransaction {
-        let hovered = matches!(popup.kind, AppPopupKind::Menu { .. })
-            .then(|| self.hovered_popup_item())
-            .flatten();
-        paint_app_popup_scene(popup, hovered, &self.resolved_tokens(dark_override), scale)
+        let tokens = self.resolved_tokens(dark_override);
+        let style = PopupStyle::new(&tokens);
+        AppPopupStack::scene(popup, self.hovered_popup_item(), &tokens.color, &style, scale)
     }
 
     pub fn popup_pointer_motion(&mut self, pos: [f32; 2]) -> bool {
-        let Some(popup) = self.state.active_menu_popup.as_ref() else {
+        if self.state.popups.menu().is_none() {
             return false;
-        };
+        }
         let prev = self.hovered_popup_item();
-        match popup.hit_item(pos) {
+        match self.state.popups.hit_menu_item(pos) {
             Some(index) => {
                 self.components.set_hover(Some((ComponentKey::Popups, HitTarget::PopupItem { index })));
             }
@@ -836,7 +765,7 @@ impl WorkspaceHost {
     }
 
     pub fn popup_pointer_click(&mut self, pos: [f32; 2]) -> UiEventOutcome {
-        let Some(idx) = self.state.active_menu_popup.as_ref().and_then(|p| p.hit_item(pos)) else {
+        let Some(idx) = self.state.popups.hit_menu_item(pos) else {
             let mut out = UiEventOutcome::default();
             if self.close_menu_popup() {
                 out.popup_changed = true;
@@ -849,7 +778,7 @@ impl WorkspaceHost {
     }
 
     pub fn activate_popup_item(&mut self, index: usize) -> UiEventOutcome {
-        let resp = self.state.activate_popup_item_response(index);
+        let resp = self.state.popups.activate_menu_item(index, AppMsg::Ui);
         let mut out = UiEventOutcome::default();
         self.apply_event_response(resp, 0, &mut out);
         out
@@ -858,7 +787,7 @@ impl WorkspaceHost {
     pub fn pointer_hover(&mut self, pos: Option<[f32; 2]>, now_ns: u64) -> UiEventOutcome {
         let mut out = UiEventOutcome::default();
         let prev_wc = self.window_control_states();
-        if self.state.active_menu_popup.is_none() {
+        if self.state.popups.menu().is_none() {
             let next_hover = match pos {
                 Some(pt) if !self.has_active_drag() => self
                     .state
@@ -879,7 +808,7 @@ impl WorkspaceHost {
             if self.close_tooltip_popup() { out.popup_changed = true; out.a11y_changed = true; }
             return out;
         };
-        if self.state.active_menu_popup.is_some() || self.has_active_drag() {
+        if self.state.popups.menu().is_some() || self.has_active_drag() {
             if self.close_tooltip_popup() { out.popup_changed = true; out.a11y_changed = true; }
             return out;
         }
@@ -888,7 +817,7 @@ impl WorkspaceHost {
         let scrolls = self.live_scroll_hit_offsets();
         let tip = self.state.hits.hit_test_scrolled(pt, &scrolls).and_then(|(_, target, rect)| {
             let label = match target {
-                HitTarget::WindowControl { button } => Some(control_labels.label_for(button, maximized).to_owned()),
+                HitTarget::WindowControl { button } => Some(control_labels.label_for(*button, maximized).to_owned()),
                 HitTarget::ZenButton => Some("Zen Mode".to_owned()),
                 HitTarget::HeaderItem { item: HeaderItem::Settings, .. } => Some("Settings".to_owned()),
                 HitTarget::HeaderItem { item: HeaderItem::Fullscreen, .. } => Some("Fullscreen".to_owned()),
@@ -910,13 +839,7 @@ impl WorkspaceHost {
     }
 
     pub fn pointer_leave(&mut self, viewport: [f32; 2], now_ns: u64) -> UiEventOutcome {
-        let event = PointerEvent {
-            source: PointerSource::Mouse { button: MouseButton::Primary },
-            phase: PointerPhase::Leave,
-            pos: [0.0, 0.0],
-            viewport,
-            now_ns,
-        };
+        let event = PointerEvent::leave(viewport, now_ns);
         let mut out = UiEventOutcome::default();
         if self.close_tooltip_popup() { out.popup_changed = true; out.a11y_changed = true; }
         let prev_wc = self.window_control_states();
@@ -932,7 +855,7 @@ impl WorkspaceHost {
     pub fn key_event(&mut self, key: &KeyPress, now_ns: u64) -> UiEventOutcome {
         let mut out = UiEventOutcome::default();
         let popups_resp = {
-            let mut ctx = CapyCtx::event(&mut self.state, &[]);
+            let mut ctx = CapyEventCtx::new(&mut self.state, &[]);
             self.components.route_input(&ComponentKey::Popups, &mut ctx, None, Rect::ZERO, ComponentInput::Key(key))
         };
         if popups_resp.consumed {
@@ -959,7 +882,7 @@ impl WorkspaceHost {
             return out;
         }
         let resp = {
-            let mut ctx = CapyCtx::event(&mut self.state, &[]);
+            let mut ctx = CapyEventCtx::new(&mut self.state, &[]);
             self.components.route_input(&ComponentKey::Panel(Panel::Layers), &mut ctx, None, Rect::ZERO, ComponentInput::Key(key))
         };
         self.apply_event_response(resp, now_ns, &mut out);
@@ -969,7 +892,7 @@ impl WorkspaceHost {
     pub fn ime_event(&mut self, ime: &ImeEvent, now_ns: u64) -> UiEventOutcome {
         let mut out = UiEventOutcome::default();
         let resp = {
-            let mut ctx = CapyCtx::event(&mut self.state, &[]);
+            let mut ctx = CapyEventCtx::new(&mut self.state, &[]);
             self.components.route_input(&ComponentKey::Panel(Panel::Layers), &mut ctx, None, Rect::ZERO, ComponentInput::Ime(ime))
         };
         self.apply_event_response(resp, now_ns, &mut out);
@@ -983,7 +906,7 @@ impl WorkspaceHost {
 
     pub fn apply_accessibility_action(&mut self, req: ActionRequest, now_ns: u64) -> UiEventOutcome {
         let resp = {
-            let mut ctx = CapyCtx::event(&mut self.state, &[]);
+            let mut ctx = CapyEventCtx::new(&mut self.state, &[]);
             self.components.route_accessibility_action(&mut ctx, &req)
         };
         let mut out = UiEventOutcome::default();
@@ -1024,13 +947,13 @@ impl WorkspaceHost {
 
     pub fn scroll_event(&mut self, pos: [f32; 2], delta: [f32; 2], now_ns: u64) -> UiEventOutcome {
         let mut out = UiEventOutcome::default();
-        let Some((owner, key, scroll_id, transform_id, max_scroll_y, rect)) = self.state.hits.hit_test_scroll(pos) else {
+        let Some((owner, key, _scroll_id, transform_id, max_scroll_y, rect)) = hit_test_scroll(&self.state.hits, pos) else {
             return out;
         };
-        let routed = RoutedHit { owner, target: HitTarget::ScrollArea { key, scroll_id, transform_id, max_scroll_y } };
+        let routed = RoutedHit { owner, target: HitTarget::ScrollArea { key, transform_id, max_scroll_y } };
         let scroll = ScrollInput { pos, delta, now_ns };
         let resp = {
-            let mut ctx = CapyCtx::event(&mut self.state, &[]);
+            let mut ctx = CapyEventCtx::new(&mut self.state, &[]);
             self.components.route_input(&owner, &mut ctx, Some(&routed), rect, ComponentInput::Scroll(&scroll))
         };
         self.apply_event_response(resp, now_ns, &mut out);
@@ -1163,12 +1086,8 @@ impl WorkspaceHost {
 
         if event.phase == PointerPhase::Down {
             if self.close_tooltip_popup() { out.popup_changed = true; out.a11y_changed = true; }
-            let hit = self.state.hits.hit_test_owned_scrolled(event.pos, &scrolls)
-                .map(|(_, owner, target, rect)| (RoutedHit { owner, target }, rect));
-            let prev_open_menu = self.state.active_menu_popup.as_ref().and_then(|p| match &p.kind {
-                AppPopupKind::Menu { menu, .. } => Some(*menu),
-                AppPopupKind::Tooltip { .. } => None,
-            });
+            let hit = self.state.hits.routed_hit_scrolled(event.pos, &scrolls);
+            let prev_open_menu = self.state.popups.open_menu_key().copied();
             if prev_open_menu.is_some() {
                 self.close_menu_popup();
                 out.popup_changed = true;
@@ -1194,17 +1113,15 @@ impl WorkspaceHost {
         }
 
         let prev_wc = self.window_control_states();
-        let hit_for_event = match event.phase {
-            PointerPhase::Down => hit_for_down,
-            PointerPhase::Move | PointerPhase::Up if self.components.has_capture() => self
-                .state
-                .hits
-                .hit_test_owned_scrolled(event.pos, &scrolls)
-                .map(|(_, owner, target, rect)| (RoutedHit { owner, target }, rect)),
-            _ => None,
-        };
+        let hit_for_event = self.state.hits.pointer_hit_scrolled(
+            event.phase,
+            event.pos,
+            self.components.has_capture(),
+            &scrolls,
+            hit_for_down,
+        );
         let resp = {
-            let mut ctx = CapyCtx::event(&mut self.state, &scrolls);
+            let mut ctx = CapyEventCtx::new(&mut self.state, &scrolls);
             self.components.route_pointer_with_hit(&mut ctx, event, hit_for_event)
         };
         if self.window_control_states() != prev_wc {
@@ -1222,7 +1139,7 @@ impl WorkspaceHost {
 
     fn cancel_active_capture(&mut self, event: &PointerEvent, out: &mut UiEventOutcome) {
         let resp = {
-            let mut ctx = CapyCtx::event(&mut self.state, &[]);
+            let mut ctx = CapyEventCtx::new(&mut self.state, &[]);
             self.components.cancel_capture(&mut ctx, event)
         };
         let settle = resp.glass_changed;
@@ -1247,15 +1164,7 @@ impl WorkspaceHost {
                 AppMsg::OpenMenu(menu, anchor) => pending_menu = Some((menu, anchor)),
             }
         }
-        for effect in &resp.effects {
-            match *effect {
-                Effect::ScrollTo(..) => {}
-                Effect::CancelFling(key) => self.state.motion.cancel_scroll_fling(key),
-                Effect::OverrideTransform(tx, offset) => self.state.motion.set_local_offset(tx, offset),
-                Effect::ClearOverride(tx) => self.state.motion.clear_local_offset(tx),
-                Effect::StartFling(fling) => self.state.motion.start_scroll_fling(fling),
-            }
-        }
+        self.state.motion.apply_effects(&resp.effects);
         out.effects.extend(resp.effects);
         if resp.glass_changed {
             self.state.generations.bump_glass();
@@ -1264,7 +1173,7 @@ impl WorkspaceHost {
         if resp.start_window_move { out.window_command.get_or_insert(WindowCommand::StartMove); }
         out.needs_rebuild |= resp.needs_rebuild;
         out.popup_changed |= resp.popup_changed;
-        if resp.popup_changed && self.state.active_menu_popup.is_none() {
+        if resp.popup_changed && self.state.popups.menu().is_none() {
             self.components.clear_hover_for(&ComponentKey::Popups);
         }
         out.ime_changed |= resp.ime_changed;
@@ -1301,22 +1210,20 @@ impl WorkspaceHost {
 
         let chrome = self.state.window_chrome.chrome();
         let window_control_states = self.window_control_states();
-        let mut transforms = self.state.allocator.build_tree();
-        let mut clips = ClipTree::new();
-        let mut effects = EffectTree::new();
-        let mut scrolls = ScrollTree::new();
-        let mut list = DisplayList::new(Size::new(viewport[0], viewport[1]), scale)
-            .with_corner_radius(chrome.outer_corner_radius);
-        let mut hits = SceneHits::new();
-        let mut still_backdrops = Vec::new();
-        let mut panel_output = PanelRenderOutput::default();
+        let mut assembly = SceneAssembly::new(
+            self.state.allocator.build_tree(),
+            viewport,
+            scale,
+            chrome.outer_corner_radius,
+        );
+        let mut requested_thumbnails = Vec::new();
+        let mut navigator_overviews = Vec::new();
         let mut property_nodes = ScenePropertyNodes::default();
-        let mut group_tabs = HashMap::new();
 
         let snapshot = self.state.snapshot.clone();
         let snapshot_missing = snapshot.is_none();
         let zen_opacity = snapshot.as_ref().map_or(1.0, |s| if s.layout.workspace.zen_mode { 0.0 } else { 1.0 });
-        let zen_effect = effects.push(Some(EffectId::ROOT), zen_opacity);
+        let zen_effect = assembly.effects.push(Some(EffectId::ROOT), zen_opacity);
         self.state.zen_effect_id = zen_effect;
         self.damage.begin_frame();
 
@@ -1328,7 +1235,6 @@ impl WorkspaceHost {
         let colors_fp = colors_fingerprint(&tokens);
 
         let optimistic_layout_owned = self.state.workspace.optimistic_layout().cloned();
-        let mut drawer_progress = HashMap::new();
         let mut header_geom = None;
         let mut resolved_owned = None;
         let mut panel_input = PanelRenderInput::default();
@@ -1349,7 +1255,7 @@ impl WorkspaceHost {
 
             let prev_glass_rev = self.state.chrome_rev_counter;
             let mut next_rev = self.state.chrome_rev_counter.max(self.state.glass.chrome_presented() + 1);
-            drawer_progress = self.state.drawers.step_animations(now_ns, &mut self.state.glass, || {
+            self.state.drawers.step_animations(now_ns, &mut self.state.glass, || {
                 let r = next_rev;
                 next_rev += 1;
                 r
@@ -1377,14 +1283,7 @@ impl WorkspaceHost {
             optimistic_layout_owned.as_ref().unwrap_or(&s.layout.workspace.layout)
         });
         let want_inventory = inventory.is_some();
-        let mut splice = SubtreeSpliceTarget {
-            transforms: &mut transforms,
-            clips: &mut clips,
-            scrolls: &mut scrolls,
-            list: &mut list,
-            hits: &mut hits.0,
-            still_backdrops: &mut still_backdrops,
-        };
+        let mut splice = assembly.splice_target();
         let frame = BuildFrameCtx {
             snapshot: snapshot.as_deref(),
             effective_layout,
@@ -1396,7 +1295,6 @@ impl WorkspaceHost {
             chrome,
             window_control_states,
             zen_effect,
-            drawer_progress: &drawer_progress,
             panel_input,
             viewport,
             scale,
@@ -1409,16 +1307,29 @@ impl WorkspaceHost {
             viewport,
             scale,
             &mut splice,
-            HitTarget::translated_and_rebased,
-            |comp, subtree, translation, offsets| {
+            |comp, subtree, translation| {
+                let collect_output = |out: &crate::panel_ctx::PanelRenderOutput,
+                                      thumbs: &mut Vec<(u64, u64, bool)>,
+                                      overviews: &mut Vec<NavigatorOverviewSpec>| {
+                    thumbs.extend_from_slice(&out.requested_thumbnails);
+                    for ov in &out.navigator_overviews {
+                        overviews.push(NavigatorOverviewSpec {
+                            overview_rect: ov.overview_rect.translate(translation[0], translation[1]),
+                            clip_rect: ov.clip_rect.translate(translation[0], translation[1]),
+                            ..*ov
+                        });
+                    }
+                };
                 match comp {
                     CapyComponent::CollapsedColumn(id) => {
                         if let Some(tx) = subtree.root_transform { property_nodes.collapsed_columns.insert(*id, tx); }
                     }
                     CapyComponent::Group(g) => {
                         if let Some(tx) = subtree.root_transform { property_nodes.groups.insert(g.id, tx); }
-                        rebase_panel_output(&g.panel_output, translation, offsets.scroll, &mut panel_output, &mut property_nodes);
-                        rebase_group_metadata(g.id, g.group_tabs.as_ref(), g.inventory.as_ref(), translation, &mut group_tabs, inventory.as_deref_mut());
+                        collect_output(&g.panel_output, &mut requested_thumbnails, &mut navigator_overviews);
+                        if let (Some(ws_inv), Some(panel_inv)) = (inventory.as_deref_mut(), g.inventory.as_ref()) {
+                            ws_inv.insert(panel_inv.translated(translation[0], translation[1]));
+                        }
                     }
                     CapyComponent::Drawer(d) => {
                         if let Some(tx) = subtree.root_transform {
@@ -1427,71 +1338,83 @@ impl WorkspaceHost {
                                 property_nodes.groups.insert(group, tx);
                             }
                         }
-                        rebase_panel_output(&d.panel_output, translation, offsets.scroll, &mut panel_output, &mut property_nodes);
+                        collect_output(&d.panel_output, &mut requested_thumbnails, &mut navigator_overviews);
                     }
                     CapyComponent::Bubble(id) => {
                         if let Some(tx) = subtree.root_transform { property_nodes.bubbles.insert(*id, tx); }
                     }
                     _ => {}
                 }
-                damage.record_subtree(comp.key(), subtree, translation, &CAPY_TOKENS);
+                damage.record_subtree(
+                    comp.key(),
+                    subtree,
+                    translation,
+                    &CAPY_TOKENS.elevation,
+                    CAPY_TOKENS.dirty_expand_pad,
+                );
             },
         );
+
+        let mut inline_rename_rect = None;
+        for (&rect, scroll_id, _owner, target) in assembly.hits.iter_entries() {
+            match target {
+                HitTarget::ScrollArea { key, transform_id, max_scroll_y } => {
+                    if let Some(scroll_id) = scroll_id {
+                        property_nodes.scrolls.insert(*key, ScrollBinding {
+                            scroll_id,
+                            transform_id: *transform_id,
+                            viewport_rect: rect,
+                            max_scroll_y: *max_scroll_y,
+                        });
+                    }
+                }
+                HitTarget::Slider { panel, id, transform_id, track_offset, vertical, .. } => {
+                    let binding = SliderTransformBinding {
+                        transform_id: *transform_id,
+                        track: track_offset.translate(rect.x, rect.y),
+                        vertical: *vertical,
+                    };
+                    property_nodes.panel_sliders.insert((*panel, id.clone()), binding);
+                    property_nodes.sliders.insert(id.clone(), binding);
+                }
+                HitTarget::LayerRow { id, transform_id, .. } => {
+                    property_nodes.layer_rows.insert(*id, *transform_id);
+                }
+                HitTarget::LayerRenameInput { .. } => {
+                    inline_rename_rect = Some(rect);
+                }
+                _ => {}
+            }
+        }
 
         if snapshot.is_some() {
             self.state.workspace.sync_drag_transform(&property_nodes);
             for (&id, &tx) in &property_nodes.bubbles { self.state.bubbles.sync_drag_transform(id, tx); }
-            for (&key, binding) in &panel_output.scroll_bindings {
+            for (&key, binding) in &property_nodes.scrolls {
                 self.state.panels.on_scroll_built(key, *binding);
                 self.state.motion.rebind_scroll_fling(key, binding.scroll_id, binding.transform_id, binding.max_scroll_y);
             }
-            if let Some(rect) = panel_output.inline_rename_rect {
+            if let Some(rect) = inline_rename_rect {
                 let _ = self.state.panels.send_host_event(Panel::Layers, PanelHostEvent::SetInlineRenameRect { rect, scale });
             }
             self.state.header_geometry = header_geom;
             self.state.resolved = resolved_owned;
-            self.state.group_tabs = group_tabs;
         }
         self.state.property_nodes = property_nodes.clone();
 
-        if chrome.outer_corner_radius > 0.0 {
-            let vp_rect = Rect::new(0.0, 0.0, viewport[0], viewport[1]);
-            for entry in &mut still_backdrops {
-                let clipped = entry.rect.intersect(vp_rect);
-                if clipped.is_empty() {
-                    entry.rect = Rect::ZERO;
-                } else {
-                    entry.rect = clipped;
-                    entry.radii = concentric_window_radii(clipped, entry.radii, viewport, chrome.outer_corner_radius);
-                }
-            }
-            still_backdrops.retain(|entry| !entry.rect.is_empty());
-        }
-
-        transforms.resolve();
-        effects.resolve();
-        let hit_regions = hits.to_hit_test_regions();
-        self.state.hits = hits;
-
         let force_full = snapshot_missing || std::mem::take(&mut self.state.pending_full_redraw);
-        let surface_key = SurfaceDamageKey {
-            viewport_bits: [viewport[0].to_bits(), viewport[1].to_bits()],
-            scale_bits: scale.to_bits(),
-            dark,
-            chrome,
-        };
-        let (full_redraw, dirty_rects) = self.damage.finish_frame(surface_key, zen_opacity, viewport, force_full);
-
-        let mut scene = SceneTransaction {
-            display_list: Arc::new(list), transforms, clips, effects, scrolls, hit_regions, dirty_rects, full_redraw,
-        };
-        if self.state.motion.is_active() {
-            let mut motion_copy = self.state.motion.clone();
-            let step = motion_copy.apply_and_step(now_ns, &mut scene);
-            if !step.dirty_rects.is_empty() && !scene.full_redraw {
-                scene.dirty_rects.extend(step.dirty_rects);
-            }
-        }
+        let mut surface_hasher = std::collections::hash_map::DefaultHasher::new();
+        (viewport.map(f32::to_bits), scale.to_bits(), dark, chrome, zen_opacity.to_bits()).hash(&mut surface_hasher);
+        let (scene, hits, still_backdrops) = assembly.finalize(
+            viewport,
+            chrome.outer_corner_radius,
+            surface_hasher.finish(),
+            force_full,
+            now_ns,
+            &mut self.damage,
+            &self.state.motion,
+        );
+        self.state.hits = hits;
 
         BuiltScene {
             scene,
@@ -1500,8 +1423,8 @@ impl WorkspaceHost {
             need_subsurface_sync: self.state.glass.need_subsurface_sync(self.state.canvas_camera_moving),
             motion: self.state.motion.clone(),
             zen_effect,
-            requested_thumbnails: panel_output.requested_thumbnails,
-            navigator_overviews: panel_output.navigator_overviews,
+            requested_thumbnails,
+            navigator_overviews,
             property_nodes,
         }
     }
@@ -1523,7 +1446,7 @@ impl WorkspaceHost {
     }
 
     #[cfg(test)]
-    pub(crate) fn group_revisions(&self) -> HashMap<u32, u64> {
+    pub(crate) fn group_revisions(&self) -> std::collections::HashMap<u32, u64> {
         self.components.iter().filter_map(|c| match c.key() {
             ComponentKey::Group(id) => self.components.revision(&ComponentKey::Group(id)).map(|r| (id, r)),
             _ => None,
@@ -1682,7 +1605,8 @@ fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
         paint_modal_dialog(ModalDialogProps {
             viewport: f.viewport, card_w: 420.0, heading, description: spec.unsaved_description.as_ref(),
             backdrop: HitTarget::CloseConfirmBackdrop, buttons: &buttons, btn_gap: 8.0,
-            dialog_id: a11y::CLOSE_CONFIRM_DIALOG_NODE_ID, focus_id: a11y::CLOSE_CONFIRM_SAVE_NODE_ID,
+            root_id: a11y::ROOT_NODE_ID, dialog_id: a11y::CLOSE_CONFIRM_DIALOG_NODE_ID,
+            focus_id: a11y::CLOSE_CONFIRM_SAVE_NODE_ID, owner: ComponentKey::Popups,
         }, &f.tokens.color, out);
         painted = true;
     }
@@ -1696,7 +1620,8 @@ fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
             viewport: f.viewport, card_w: 400.0, heading: copy.recovery.workspace_not_saved.as_ref(),
             description: copy.recovery.close_save_failed.as_ref(),
             backdrop: HitTarget::WorkspaceCloseRecoveryBackdrop, buttons: &buttons, btn_gap: 10.0,
-            dialog_id: a11y::WORKSPACE_CLOSE_DIALOG_NODE_ID, focus_id: a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID,
+            root_id: a11y::ROOT_NODE_ID, dialog_id: a11y::WORKSPACE_CLOSE_DIALOG_NODE_ID,
+            focus_id: a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID, owner: ComponentKey::Popups,
         }, &f.tokens.color, out);
         painted = true;
     }
@@ -1711,7 +1636,7 @@ fn a11y_action(msg: AppMsg) -> EventResponse<AppMsg> {
     r
 }
 
-fn handle_popups_pointer(ctx: &mut CapyCtx<'_>, hit: Option<&HitTarget>, event: &PointerEvent) -> EventResponse<AppMsg> {
+fn handle_popups_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<&HitTarget>, event: &PointerEvent) -> EventResponse<AppMsg> {
     if event.phase != PointerPhase::Down { return EventResponse::ignored(); }
     match hit {
         Some(HitTarget::CloseConfirmBackdrop) => ctx.state().pending_close_confirm()
@@ -1745,7 +1670,7 @@ fn handle_popups_pointer(ctx: &mut CapyCtx<'_>, hit: Option<&HitTarget>, event: 
     }
 }
 
-fn handle_popups_key(ctx: &mut CapyCtx<'_>, key: &KeyPress) -> EventResponse<AppMsg> {
+fn handle_popups_key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> EventResponse<AppMsg> {
     let state = ctx.state_mut();
     if state.workspace_close_recovery_open && (key.keysym == KEYSYM_ESCAPE || key.keysym == KEYSYM_RETURN) {
         return a11y_action(AppMsg::WorkspaceCloseRecovery(false));
@@ -1758,8 +1683,7 @@ fn handle_popups_key(ctx: &mut CapyCtx<'_>, key: &KeyPress) -> EventResponse<App
         };
         if let Some(decision) = decision { return a11y_action(AppMsg::CloseConfirm(id, decision)); }
     }
-    if key.keysym == KEYSYM_ESCAPE && state.active_menu_popup.is_some() {
-        state.active_menu_popup = None;
+    if key.keysym == KEYSYM_ESCAPE && state.popups.close_menu() {
         let mut r = EventResponse::consumed();
         r.popup_changed = true;
         r.a11y_changed = true;
@@ -2006,67 +1930,6 @@ fn paint_command_search_overlay(search: &CommandSearchView, query_text: &str, lo
         bar
     });
     out.request_a11y_focus(FocusPriority::SEARCH, a11y::COMMAND_SEARCH_NODE_ID);
-}
-
-struct ModalDialogButton<'a> {
-    label: &'a str,
-    fill: [f32; 4],
-    text_color: [f32; 4],
-    target: HitTarget,
-    a11y_id: NodeId,
-}
-
-struct ModalDialogProps<'a> {
-    viewport: [f32; 2],
-    card_w: f32,
-    heading: &'a str,
-    description: &'a str,
-    backdrop: HitTarget,
-    buttons: &'a [ModalDialogButton<'a>],
-    btn_gap: f32,
-    dialog_id: NodeId,
-    focus_id: NodeId,
-}
-
-fn paint_modal_dialog(props: ModalDialogProps<'_>, colors: &ColorTokens, out: &mut SubtreeBuilder) {
-    let vp_rect = Rect::new(0.0, 0.0, props.viewport[0], props.viewport[1]);
-    out.push_quad(vp_rect, Radii::ZERO, ShapeKind::Squircle, colors.scrim.0, [0.0; 4], 0.0, TransformId::ROOT, None, EffectId::ROOT);
-    out.hits.push(vp_rect, true, None, props.backdrop);
-
-    let card_w = props.card_w.min((props.viewport[0] - 32.0).max(260.0));
-    let card_h = 172.0_f32;
-    let card = Rect::new(((props.viewport[0] - card_w) * 0.5).round(), ((props.viewport[1] - card_h) * 0.5).round(), card_w, card_h);
-    out.push_quad(card, Radii::uniform(16.0), ShapeKind::Squircle, colors.surface.0, colors.border.0, 1.0, TransformId::ROOT, None, EffectId::ROOT);
-    out.push_text(props.heading, Rect::new(card.x + 20.0, card.y + 20.0, card.width - 40.0, 24.0), 15.0, colors.text.0, 600.0, TextAlign::Start, TransformId::ROOT, None, EffectId::ROOT);
-    out.list.push(DrawCmd::TextRun(
-        TextRun::new(props.description, Rect::new(card.x + 20.0, card.y + 52.0, card.width - 40.0, 48.0), 12.5, colors.secondary_text.0, TransformId::ROOT, None, EffectId::ROOT)
-            .with_max_lines(Some(3)),
-    ));
-    let count = props.buttons.len().max(1) as f32;
-    let btn_h = 34.0;
-    let btn_w = (card.width - 40.0 - props.btn_gap * (count - 1.0)) / count;
-    let btn_y = card.max_y() - btn_h - 18.0;
-    let mut dialog_children = Vec::with_capacity(props.buttons.len());
-    for (idx, btn) in props.buttons.iter().enumerate() {
-        let r = Rect::new(card.x + 20.0 + idx as f32 * (btn_w + props.btn_gap), btn_y, btn_w, btn_h);
-        out.push_quad(r, Radii::uniform(10.0), ShapeKind::Squircle, btn.fill, colors.border.0, 1.0, TransformId::ROOT, None, EffectId::ROOT);
-        out.push_text(btn.label, Rect::new(r.x + 8.0, r.y + (r.height - 16.0) * 0.5, r.width - 16.0, 16.0), 13.0, btn.text_color, 500.0, TextAlign::Center, TransformId::ROOT, None, EffectId::ROOT);
-        out.hits.push(r, true, None, btn.target.clone());
-        out.push_a11y_owned(None, btn.a11y_id, || action_button(btn.label, r), ComponentKey::Popups);
-        dialog_children.push(btn.a11y_id);
-    }
-    if !dialog_children.is_empty() {
-        let dialog = || {
-            let mut dialog = Node::new(Role::AlertDialog);
-            dialog.set_label(props.heading);
-            dialog.set_description(props.description);
-            dialog.set_bounds(ak_rect(vp_rect));
-            dialog.set_children(dialog_children);
-            dialog
-        };
-        out.push_a11y_owned(Some(a11y::ROOT_NODE_ID), props.dialog_id, dialog, ComponentKey::Popups);
-        out.request_a11y_focus(FocusPriority::MODAL, props.focus_id);
-    }
 }
 
 fn map_button(button: PointerButton) -> MouseButton {

@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 pub mod a11y;
-pub mod bench_scenes;
 pub mod bubbles;
 pub mod color_shaders;
 pub mod drawers;
@@ -20,7 +19,6 @@ pub mod theme;
 pub mod workspace;
 
 pub use a11y::{apply_accessibility_action, build_tree_update};
-pub use bench_scenes::{BenchmarkScene, g0_benchmark_scene, l1_benchmark_scene};
 pub use bubbles::BRUSH_STAMP_TEXTURE_BASE;
 pub use color_shaders::{
     ColorControlKind, GradientBarStop, GradientInterpolation, color_control_cmd,

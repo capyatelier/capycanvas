@@ -7,18 +7,17 @@ use layer_ui::{
     ResolvedLayout, TabHit, ToolbarControl, UiAction, UiSnapshot, WorkspaceDragPresentation,
 };
 use ctk_scene::{
-    ClipId, ClipNode, Color, DisplayList, DrawCmd, EffectId, GlassMode, Radii, Rect, ShapeKind,
-    TextAlign, TransformId,
+    ClipId, ClipNode, DrawCmd, EffectId, GlassMode, Radii, Rect, ShapeKind, TextAlign, TransformId,
 };
 use ctk::a11y::{ak_rect, labeled_button};
 use ctk::{
-    DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, Effect, EventResponse, PointerEvent, PointerPhase,
-    StillBackdropRect,
+    DoubleClickTracker, Effect, EventResponse, GripDots, PointerEvent, PointerPhase,
+    StillBackdropRect, SubtreePainter, paint_widget,
 };
 pub use ctk::concentric_window_radii;
 
 use crate::a11y;
-use crate::hit::{ComponentKey, HitTarget};
+use crate::hit::{ComponentKey, HitTarget, SceneHits};
 use crate::host::{CapyCtx, DirectGestureBinding, HostState};
 use crate::inventory::PanelInventory;
 use crate::panel_ctx::{PanelA11y, PanelContentContext, PanelRenderOutput};
@@ -26,7 +25,7 @@ use crate::panels::AppMsg;
 use crate::property_nodes::{PropertyTarget, ScenePropertyNodes};
 use crate::glass::GlassSurfaceId;
 use crate::retained::{CHROME_DEP_LOCALIZATION, SubtreeBuilder, bounds_bits, rect_bits};
-use crate::theme::{CapyTokens, bounds_to_rect, rect_to_bounds};
+use crate::theme::{CAPY_TOKENS, bounds_to_rect, rect_to_bounds};
 
 #[derive(Clone, Debug)]
 enum WorkspaceChromeDrag {
@@ -108,17 +107,10 @@ enum WorkspaceClickTarget {
     Group(u32),
 }
 
-#[derive(Clone, Copy, Debug)]
-struct WorkspaceClickMemory {
-    target: WorkspaceClickTarget,
-    time_ns: u64,
-    pos: [f32; 2],
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceController {
     drag: Option<WorkspaceChromeDrag>,
-    last_click: Option<WorkspaceClickMemory>,
+    last_click: DoubleClickTracker<WorkspaceClickTarget>,
 }
 
 impl WorkspaceController {
@@ -241,26 +233,51 @@ impl WorkspaceController {
         (true, tx)
     }
 
-    fn is_double_click(&mut self, target: WorkspaceClickTarget, pos: [f32; 2], now_ns: u64) -> bool {
-        let same = self.last_click.is_some_and(|prev| {
-            prev.target == target
-                && now_ns.saturating_sub(prev.time_ns) <= DEFAULT_DOUBLE_CLICK_NS
-                && (pos[0] - prev.pos[0]).hypot(pos[1] - prev.pos[1]) <= DEFAULT_DOUBLE_CLICK_DIST
-        });
-        self.last_click = (!same).then_some(WorkspaceClickMemory { target, time_ns: now_ns, pos });
-        same
-    }
-
     pub(crate) fn handle_pointer_in(state: &mut HostState, event: &PointerEvent, hit: Option<&HitTarget>) -> EventResponse<AppMsg> {
-        let group_tabs = &state.group_tabs;
-        let all_tabs = || -> Vec<TabHit> {
-            group_tabs.values().flat_map(|(tabs, _)| tabs.iter().cloned()).collect()
+        let all_tabs = |hits: &SceneHits| -> Vec<TabHit> {
+            hits.iter()
+                .filter_map(|(rect, target)| match target {
+                    HitTarget::PanelTab { group, index, .. } => Some(TabHit {
+                        group: *group,
+                        index: *index,
+                        bounds: rect_to_bounds(*rect),
+                    }),
+                    _ => None,
+                })
+                .collect()
+        };
+        let group_tab_state = |hits: &SceneHits, resolved: Option<&ResolvedLayout>, group: u32| -> (Vec<TabHit>, Option<Bounds>) {
+            let tabs: Vec<TabHit> = hits
+                .iter()
+                .filter_map(|(rect, target)| match target {
+                    HitTarget::PanelTab { group: g, index, .. } if *g == group => Some(TabHit {
+                        group,
+                        index: *index,
+                        bounds: rect_to_bounds(*rect),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            let clip = tabs.first().and_then(|first| {
+                let width = resolved?
+                    .groups
+                    .iter()
+                    .find(|g| g.id == group)
+                    .map(|g| (g.bounds.width - CAPY_TOKENS.tab_grip_width.max(24.0)).max(32.0))?;
+                Some(Bounds {
+                    x: first.bounds.x,
+                    y: first.bounds.y,
+                    width,
+                    height: first.bounds.height,
+                })
+            });
+            (tabs, clip)
         };
 
         match event.phase {
             PointerPhase::Down => match hit {
                 Some(HitTarget::Divider { id, .. }) => {
-                    if state.workspace.is_double_click(WorkspaceClickTarget::Divider(*id), event.pos, event.now_ns) {
+                    if state.workspace.last_click.record(WorkspaceClickTarget::Divider(*id), event.pos, event.now_ns) {
                         return EventResponse::action(AppMsg::Ui(UiAction::ResetColumnWidth { id: *id, viewport: event.viewport }));
                     }
                     let Some(mut optimistic_layout) = state.snapshot.as_deref().map(|s| s.layout.workspace.layout.clone()) else {
@@ -280,11 +297,12 @@ impl WorkspaceController {
                     .with_glass_changed()
                 }
                 Some(HitTarget::GroupGrip { group, transform_id, .. }) => {
-                    if state.workspace.is_double_click(WorkspaceClickTarget::Group(*group), event.pos, event.now_ns) {
+                    if state.workspace.last_click.record(WorkspaceClickTarget::Group(*group), event.pos, event.now_ns) {
                         return EventResponse::action(AppMsg::Ui(UiAction::DoubleClickPanelHandle { group: *group, viewport: event.viewport }));
                     }
                     let tx = state.property_nodes.group_transform(*group).or(Some(*transform_id));
-                    let (frozen_tabs, tab_clip) = group_tabs.get(group).cloned().map(|(t, c)| (t, Some(c))).unwrap_or_default();
+                    let (frozen_tabs, tab_clip) = group_tab_state(&state.hits, state.resolved.as_ref(), *group);
+                    let tabs = all_tabs(&state.hits);
                     let item = DockItem::Group { group: *group };
                     state.glass.mark_moving(GlassSurfaceId::Group(*group));
                     state.workspace.drag = Some(WorkspaceChromeDrag::WorkspaceItem {
@@ -292,23 +310,24 @@ impl WorkspaceController {
                         frozen_tabs, tab_clip, started_tab_drag: false, release_pending_seq: None,
                     });
                     EventResponse::action(AppMsg::Ui(UiAction::DragWorkspace {
-                        item, phase: ContactPhase::Down, position: event.pos, viewport: event.viewport, tabs: all_tabs(),
+                        item, phase: ContactPhase::Down, position: event.pos, viewport: event.viewport, tabs,
                     }))
                     .with_capture()
                     .with_glass_changed()
                 }
-                Some(HitTarget::PanelTab { group, panel, tab_clip, transform_id, .. }) => {
+                Some(HitTarget::PanelTab { group, panel, transform_id, .. }) => {
                     let tx = state.property_nodes.group_transform(*group).or(Some(*transform_id));
-                    let frozen_tabs = group_tabs.get(group).map_or_else(Vec::new, |(t, _)| t.clone());
+                    let (frozen_tabs, tab_clip) = group_tab_state(&state.hits, state.resolved.as_ref(), *group);
+                    let tabs = all_tabs(&state.hits);
                     let item = DockItem::Panel { panel: *panel };
                     state.glass.mark_moving(GlassSurfaceId::Group(*group));
                     state.workspace.drag = Some(WorkspaceChromeDrag::WorkspaceItem {
                         item, group_id: Some(*group), transform_id: tx, origin: event.pos, current: event.pos,
-                        frozen_tabs, tab_clip: Some(*tab_clip), started_tab_drag: false, release_pending_seq: None,
+                        frozen_tabs, tab_clip, started_tab_drag: false, release_pending_seq: None,
                     });
                     EventResponse::action(AppMsg::Ui(UiAction::SelectPanelTab { group: *group, panel: *panel }))
                         .with_msg(AppMsg::Ui(UiAction::DragWorkspace {
-                            item, phase: ContactPhase::Down, position: event.pos, viewport: event.viewport, tabs: all_tabs(),
+                            item, phase: ContactPhase::Down, position: event.pos, viewport: event.viewport, tabs,
                         }))
                         .with_capture()
                         .with_glass_changed()
@@ -376,7 +395,7 @@ impl WorkspaceController {
                             }
                         }
                         resp.messages.push(AppMsg::Ui(UiAction::DragWorkspace {
-                            item: *item, phase: ContactPhase::Move, position: event.pos, viewport: event.viewport, tabs: all_tabs(),
+                            item: *item, phase: ContactPhase::Move, position: event.pos, viewport: event.viewport, tabs: all_tabs(&state.hits),
                         }));
                         resp.effects.extend(transform_id.map(|tx| Effect::OverrideTransform(tx, delta)));
                         resp
@@ -410,7 +429,7 @@ impl WorkspaceController {
                         *current = event.pos;
                         *release_pending_seq = Some(seq);
                         EventResponse::action(AppMsg::Ui(UiAction::DragWorkspace {
-                            item: *item, phase: ContactPhase::Up, position: event.pos, viewport: event.viewport, tabs: all_tabs(),
+                            item: *item, phase: ContactPhase::Up, position: event.pos, viewport: event.viewport, tabs: all_tabs(&state.hits),
                         }))
                         .with_release()
                         .with_clear_override_opt(*transform_id)
@@ -561,17 +580,6 @@ fn collapsed_column_items_fingerprint(snapshot: &UiSnapshot, column: &CollapsedC
     h.finish()
 }
 
-fn collapsed_icon_base_seq(resolved: &ResolvedLayout, column_id: u32) -> u64 {
-    resolved
-        .collapsed
-        .iter()
-        .take_while(|c| c.id != column_id)
-        .filter(|c| !bounds_to_rect(c.bounds).is_empty())
-        .flat_map(|c| c.groups.iter().flat_map(|g| g.icons.iter()))
-        .filter(|ic| !bounds_to_rect(ic.bounds).is_empty())
-        .count() as u64
-}
-
 pub(crate) fn collapsed_column_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
     resolve_collapsed_frame(ctx, id).is_some()
 }
@@ -585,7 +593,6 @@ pub(crate) fn collapsed_column_fingerprint(id: u32, ctx: &CapyCtx<'_>) -> u64 {
     bounds_bits(cf.column.grip).hash(&mut h);
     cf.radii.0.map(f32::to_bits).hash(&mut h);
     collapsed_column_items_fingerprint(cf.snapshot, cf.column).hash(&mut h);
-    f.resolved.map(|r| collapsed_icon_base_seq(r, id)).hash(&mut h);
     s.generations.stamp(CHROME_DEP_LOCALIZATION).hash(&mut h);
     std::mem::discriminant(&cf.mode).hash(&mut h);
     cf.include_in_backdrops.hash(&mut h);
@@ -607,7 +614,6 @@ pub(crate) fn build_collapsed_column(id: u32, ctx: &CapyCtx<'_>, out: &mut Subtr
         out.hits.push(cf.rect, true, None, HitTarget::CollapsedColumnBody { column: column.id, transform_id: tx });
     }
     let clip = out.clips.push(ClipNode { parent: None, rect: bounds_to_rect(column.content), radii: cf.radii, transform: tx });
-    let mut icon_seq = f.resolved.map_or(0, |r| collapsed_icon_base_seq(r, column.id));
 
     for group in &column.groups {
         let div = bounds_to_rect(group.divider);
@@ -630,8 +636,7 @@ pub(crate) fn build_collapsed_column(id: u32, ctx: &CapyCtx<'_>, out: &mut Subtr
             );
             if !cf.zen_mode {
                 out.hits.push(ir, true, None, HitTarget::CollapsedColumnIcon { column: column.id, group: group.group, panel: icon.panel });
-                let cid = NodeId(a11y::COLUMN_ICON_BASE + icon_seq);
-                icon_seq += 1;
+                let cid = a11y::column_icon_node_id(column.id, group.group, icon.panel);
                 out.push_a11y(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), cid, || {
                     labeled_button(
                         format!("column-icon-{}", a11y::panel_slug(icon.panel)),
@@ -646,7 +651,8 @@ pub(crate) fn build_collapsed_column(id: u32, ctx: &CapyCtx<'_>, out: &mut Subtr
 
     let grip_rect = bounds_to_rect(column.grip);
     if !grip_rect.is_empty() {
-        paint_grip_dots(grip_rect, GripDotsStyle { axis: Axis::Horizontal, color: colors.secondary_text.0, tx, clip: None, effect: f.zen_effect }, theme, &mut out.list);
+        let mut dots = GripDots::new(grip_rect, false, colors.secondary_text.with_alpha(theme.grip_dot_alpha), theme.grip_dot_radius, theme.grip_dot_spacing);
+        paint_widget(&mut dots, &mut out.list, &mut out.clips, tx, None, f.zen_effect);
         if !cf.zen_mode {
             out.hits.push(grip_rect, true, None, HitTarget::CollapsedColumnGrip { column: column.id, transform_id: tx });
             out.stamp_owner(ComponentKey::Workspace);
@@ -772,25 +778,15 @@ fn hash_tab_drag(group_id: u32, translation: [f32; 2], drag_pres: Option<&Worksp
     }
 }
 
-fn group_tab_base_seq(resolved: &ResolvedLayout, group_id: u32) -> u64 {
-    resolved
-        .groups
-        .iter()
-        .take_while(|g| g.id != group_id)
-        .map(|g| g.panels.len() as u64)
-        .sum()
-}
-
 pub(crate) struct GroupComponent {
     pub(crate) id: u32,
     pub(crate) panel_output: PanelRenderOutput,
-    pub(crate) group_tabs: Option<(Vec<TabHit>, Bounds)>,
     pub(crate) inventory: Option<PanelInventory>,
 }
 
 impl GroupComponent {
     pub(crate) fn new(id: u32) -> Self {
-        Self { id, panel_output: PanelRenderOutput::default(), group_tabs: None, inventory: None }
+        Self { id, panel_output: PanelRenderOutput::default(), inventory: None }
     }
 
     pub(crate) fn visible(&self, ctx: &CapyCtx<'_>) -> bool { resolve_group_frame(ctx, self.id).is_some() }
@@ -821,7 +817,6 @@ impl GroupComponent {
             bounds_bits(rh.bounds).hash(&mut h);
         }
         hash_group_tiles(gf.layout, gf.group, &mut h);
-        f.resolved.map(|r| group_tab_base_seq(r, gf.group.id)).hash(&mut h);
         s.generations.stamp(CHROME_DEP_LOCALIZATION).hash(&mut h);
         s.generations.deps_fingerprint(s.panels.deps(active_panel)).hash(&mut h);
         s.panels.state_revision(active_panel).hash(&mut h);
@@ -839,7 +834,6 @@ impl GroupComponent {
 
     pub(crate) fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
         self.panel_output = PanelRenderOutput::default();
-        self.group_tabs = None;
         self.inventory = None;
         let Some(gf) = resolve_group_frame(ctx, self.id) else { return; };
         let (f, s) = (ctx.frame(), ctx.state());
@@ -865,7 +859,6 @@ impl GroupComponent {
             region
         });
 
-        let base_tab_seq = f.resolved.map_or(0, |r| group_tab_base_seq(r, gf.group.id));
         let tab_h = if gf.group.tabs_visible { theme.tab_bar_height } else { 0.0 };
         let body_rect = Rect::new(gf.rect.x, gf.rect.y + tab_h, gf.rect.width, (gf.rect.height - tab_h).max(0.0));
 
@@ -878,8 +871,7 @@ impl GroupComponent {
         let mut tab_grip_rect: Option<Rect> = None;
         let mut tab_rects_opt: Option<Vec<Rect>> = None;
         if gf.group.tabs_visible {
-            let (tabs_meta, grip_rect, tab_rects) = paint_group_tabs(ctx, &gf, tx, group_clip, out);
-            self.group_tabs = Some(tabs_meta);
+            let (grip_rect, tab_rects) = paint_group_tabs(ctx, &gf, tx, group_clip, out);
             tab_grip_rect = Some(grip_rect);
             tab_rects_opt = Some(tab_rects);
             out.stamp_owner(ComponentKey::Workspace);
@@ -917,7 +909,7 @@ impl GroupComponent {
         if out.declares_a11y() {
             let mut tab_ids = Vec::with_capacity(gf.group.panels.len());
             for (idx, &panel) in gf.group.panels.iter().enumerate() {
-                let tid = NodeId(a11y::PANEL_TAB_BASE + base_tab_seq + idx as u64);
+                let tid = a11y::panel_tab_node_id(gf.group.id, panel);
                 let bounds = tab_rects_opt
                     .as_ref()
                     .filter(|_| gf.interactive)
@@ -941,26 +933,25 @@ impl GroupComponent {
 
         let mut panel_inv = f.want_inventory.then(|| PanelInventory::new(format!("{:?}", gf.group.active), gf.rect));
         let mut panel_ctx = PanelContentContext {
+            painter: SubtreePainter {
+                tokens: &theme.ctk,
+                colors,
+                tx,
+                clip: group_clip,
+                effect: gf.effect,
+                interactive: gf.interactive,
+                out,
+            },
             panel: gf.group.active,
             snapshot: gf.snapshot,
-            colors,
             theme,
-            tx,
-            clip: group_clip,
-            effect: gf.effect,
-            interactive: gf.interactive,
             optimistic_sdr: f.panel_input.optimistic_sdr,
             panel_scroll_offset: 0.0,
             slider_overrides: Vec::new(),
             allocator: &s.allocator,
-            out,
             a11y: PanelA11y::group(gf.group),
-            scroll_bindings: &mut self.panel_output.scroll_bindings,
-            slider_bindings: &mut self.panel_output.slider_bindings,
             requested_thumbnails: &mut self.panel_output.requested_thumbnails,
-            layer_row_transforms: &mut self.panel_output.layer_row_transforms,
             navigator_overviews: &mut self.panel_output.navigator_overviews,
-            inline_rename_rect: &mut self.panel_output.inline_rename_rect,
             inventory: panel_inv.as_mut(),
             visible_clip: body_rect,
             active_scroll_y: 0.0,
@@ -978,7 +969,8 @@ impl GroupComponent {
         if let Some(footer_grip) = gf.group.footer_grip {
             let local_grip = Rect::new(body_rect.x + footer_grip.x, body_rect.y + footer_grip.y, footer_grip.width, footer_grip.height);
             if !local_grip.is_empty() {
-                paint_grip_dots(local_grip, GripDotsStyle { axis: gf.group.axis, color: colors.secondary_text.0, tx, clip: Some(group_clip), effect: gf.effect }, theme, &mut out.list);
+                let mut dots = GripDots::new(local_grip, gf.group.axis == Axis::Vertical, colors.secondary_text.with_alpha(theme.grip_dot_alpha), theme.grip_dot_radius, theme.grip_dot_spacing);
+                paint_widget(&mut dots, &mut out.list, &mut out.clips, tx, Some(group_clip), gf.effect);
                 if gf.interactive {
                     out.hits.push(local_grip, true, None, HitTarget::GroupGrip { group: gf.group.id, panel: gf.group.active, transform_id: tx });
                 }
@@ -1014,7 +1006,7 @@ fn paint_group_tabs(
     tx: TransformId,
     group_clip: ClipId,
     builder: &mut SubtreeBuilder,
-) -> ((Vec<TabHit>, Bounds), Rect, Vec<Rect>) {
+) -> (Rect, Vec<Rect>) {
     let (colors, theme, group, rect, radii) = (&ctx.frame().tokens.color, &ctx.frame().tokens, gf.group, gf.rect, gf.radii);
     let tab_h = theme.tab_bar_height;
     builder.push_quad(Rect::new(rect.x, rect.y, rect.width, tab_h), Radii::new(radii.0[0], radii.0[1], 0.0, 0.0), ShapeKind::Squircle, colors.surface_strip.0, [0.0; 4], 0.0, tx, Some(group_clip), gf.effect);
@@ -1039,14 +1031,11 @@ fn paint_group_tabs(
 
     let tab_drag = gf.drag_pres.and_then(|d| d.tab.as_ref()).filter(|t| t.group == group.id);
     let world_origin_x = rect.x + gf.translation[0];
-    let tab_clip_bounds = Bounds { x: rect.x, y: rect.y, width: avail_tabs_w, height: tab_h };
-    let mut frozen_tabs = Vec::with_capacity(tab_count);
     let mut tab_rects = Vec::with_capacity(tab_count);
     let mut x = rect.x;
     for (idx, panel) in group.panels.iter().enumerate() {
         let w = (tab_widths[idx] * scale_w).max(theme.tab_min_width);
         let base_tab_rect = Rect::new(x, rect.y, w, tab_h);
-        frozen_tabs.push(TabHit { group: group.id, index: idx, bounds: rect_to_bounds(base_tab_rect) });
         tab_rects.push(base_tab_rect);
 
         let preview_dx = tab_drag.and_then(|td| td.preview.offsets.iter().find(|o| o.index == idx)).map_or(0.0, |o| o.x);
@@ -1085,18 +1074,22 @@ fn paint_group_tabs(
         }
 
         if gf.interactive {
-            builder.hits.push(base_tab_rect, true, None, HitTarget::PanelTab { group: group.id, panel: *panel, index: idx, tab_clip: tab_clip_bounds, transform_id: tx });
+            builder.hits.push(base_tab_rect, true, None, HitTarget::PanelTab { group: group.id, panel: *panel, index: idx, transform_id: tx });
         }
         x += w;
     }
 
     let grip_x = x.min(rect.max_x() - grip_min_w);
     let grip_rect = Rect::new(grip_x, rect.y, (rect.max_x() - grip_x).max(grip_min_w), tab_h);
-    paint_grip_dots(Rect::new(grip_rect.max_x() - 22.0, grip_rect.y, 18.0, grip_rect.height), GripDotsStyle { axis: Axis::Horizontal, color: colors.secondary_text.0, tx, clip: Some(group_clip), effect: gf.effect }, theme, &mut builder.list);
+    let mut dots = GripDots::new(
+        Rect::new(grip_rect.max_x() - 22.0, grip_rect.y, 18.0, grip_rect.height),
+        false, colors.secondary_text.with_alpha(theme.grip_dot_alpha), theme.grip_dot_radius, theme.grip_dot_spacing,
+    );
+    paint_widget(&mut dots, &mut builder.list, &mut builder.clips, tx, Some(group_clip), gf.effect);
     if gf.interactive {
         builder.hits.push(grip_rect, true, None, HitTarget::GroupGrip { group: group.id, panel: group.active, transform_id: tx });
     }
-    ((frozen_tabs, tab_clip_bounds), grip_rect, tab_rects)
+    (grip_rect, tab_rects)
 }
 
 pub(crate) fn workspace_visible(ctx: &CapyCtx<'_>) -> bool { ctx.frame().resolved.is_some() }
@@ -1181,28 +1174,4 @@ pub(crate) fn build_drop_hint(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
     let theme = &ctx.frame().tokens;
     out.push_quad(rect, Radii::uniform(theme.drop_hint_radius.max(theme.radius.md)), ShapeKind::Squircle, theme.capy_color.drop_hint_body.0, theme.capy_color.drop_hint_border.0, theme.drop_hint_border, TransformId::ROOT, None, EffectId::ROOT);
     out.base_rect = rect;
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct GripDotsStyle {
-    pub axis: Axis,
-    pub color: [f32; 4],
-    pub tx: TransformId,
-    pub clip: Option<ClipId>,
-    pub effect: EffectId,
-}
-
-pub fn paint_grip_dots(rect: Rect, style: GripDotsStyle, theme: &CapyTokens, list: &mut DisplayList) {
-    let (cx, cy) = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
-    let dot_color = Color(style.color).with_alpha(theme.grip_dot_alpha).to_array();
-    let r = theme.grip_dot_radius;
-    for i in -1..=1 {
-        let off = i as f32 * theme.grip_dot_spacing;
-        let (dx, dy) = if style.axis == Axis::Vertical { (off, 0.0) } else { (0.0, off) };
-        list.push(DrawCmd::QuadSdf {
-            rect: Rect::new(cx + dx - r, cy + dy - r, r * 2.0, r * 2.0),
-            radii: Radii::uniform(r), shape: ShapeKind::Circle, fill: dot_color,
-            border_color: [0.0; 4], border_width: 0.0, transform: style.tx, clip: style.clip, effect: style.effect,
-        });
-    }
 }

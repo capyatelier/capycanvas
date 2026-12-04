@@ -4,7 +4,7 @@ use ctk::a11y::{TreeBuilder, labeled_button};
 use layer_ui::{CommandId, MessageId, UiAction, UiSnapshot};
 
 use crate::hit::{ComponentKey, HitTarget};
-use crate::host::CapyCtx;
+use crate::host::{CapyCtx, CapyEventCtx};
 use crate::panels::AppMsg;
 
 use super::{
@@ -66,7 +66,7 @@ fn emit_view_info(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
 }
 
 pub(crate) fn action(
-    ctx: &mut CapyCtx<'_>,
+    ctx: &mut CapyEventCtx<'_>,
     req: &ActionRequest,
 ) -> Option<EventResponse<AppMsg>> {
     if req.action != Action::Click {

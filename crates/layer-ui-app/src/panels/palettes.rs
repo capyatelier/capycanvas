@@ -2,10 +2,10 @@ use layer_ui::{
     ColorAction, ColorLibraryAction, PaletteGridLayout, Panel, PanelScrollMeasurement, UiAction,
 };
 use ctk_scene::Rect;
-use ctk::{ScrollView, Span, place};
+use ctk::{ScrollView, Span, SubtreePaint, place};
 
 use crate::inventory::ElementKind;
-use crate::panel_ctx::{PanelContentContext, paint_separator_line, scroll_keys};
+use crate::panel_ctx::{PanelContentContext, scroll_keys};
 use crate::panels::{AppMsg, PanelDeps, PanelMeasureContext, PanelView, rgb_hex, srgb_from_rgb_color};
 
 pub struct PalettesPanel {
@@ -90,7 +90,7 @@ pub fn paint_palettes_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
     ctx.record(ElementKind::Icon, exp_ir, Some("pan-down-symbolic"));
     y += cell_h + theme.spacing.md;
 
-    paint_separator_line(ctx, Rect::new(body.x + pad, y, inner_w, theme.spacing.separator), ctx.tx, ctx.clip);
+    ctx.separator(Rect::new(body.x + pad, y, inner_w, theme.spacing.separator), ctx.tx, ctx.clip);
     y += 7.0;
 
     let footer_h = theme.control_height + theme.spacing.xl;
@@ -142,32 +142,30 @@ pub fn paint_palettes_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         ctx.icon(add_ir, "list-add-symbolic", ctx.colors.text.0, scroll_tx, scroll_clip);
         ctx.record(ElementKind::Button, add_r, None);
         ctx.record(ElementKind::Icon, add_ir, Some("list-add-symbolic"));
-        if ctx.interactive {
-            if let Some(pal) = active_palette {
-                ctx.out.hits.push(
-                    Rect::new(add_r.x, add_sy, add_r.width, add_r.height),
-                    true,
-                    Some(scroll_id),
-                    crate::hit::HitTarget::ActionButton {
-                        action: UiAction::Color {
-                            action: ColorAction::Library {
-                                action: ColorLibraryAction::Store {
-                                    palette: pal.id,
-                                    name: rgb_hex(ctx.snapshot.brush.colors.foreground),
-                                    color: ctx.snapshot.brush.colors.foreground,
-                                },
+        if let Some(pal) = active_palette {
+            let fg = ctx.snapshot.brush.colors.foreground;
+            ctx.push_hit(
+                Rect::new(add_r.x, add_sy, add_r.width, add_r.height),
+                Some(scroll_id),
+                crate::hit::HitTarget::ActionButton {
+                    action: UiAction::Color {
+                        action: ColorAction::Library {
+                            action: ColorLibraryAction::Store {
+                                palette: pal.id,
+                                name: rgb_hex(fg),
+                                color: fg,
                             },
                         },
                     },
-                );
-            }
+                },
+            );
         }
     }
 
     ctx.active_scroll_y = 0.0;
     ctx.visible_clip = body;
     let sep_y = scroll_vp.max_y() + theme.spacing.sm;
-    paint_separator_line(ctx, Rect::new(body.x + pad, sep_y, inner_w, theme.spacing.separator), ctx.tx, ctx.clip);
+    ctx.separator(Rect::new(body.x + pad, sep_y, inner_w, theme.spacing.separator), ctx.tx, ctx.clip);
     let foot_y = sep_y + theme.spacing.pad_compact;
     let pal_name = active_palette.map(|p| p.name.as_str()).unwrap_or("Palette");
     let sel_r = Rect::new(body.x + pad, foot_y, (inner_w * 0.48).max(64.0), theme.control_height);

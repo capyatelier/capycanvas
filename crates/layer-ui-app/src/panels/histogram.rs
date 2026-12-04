@@ -1,5 +1,5 @@
 use layer_ui::{HistogramAction, Panel, PanelScrollMeasurement, UiAction};
-use ctk::{Grid, Span, place};
+use ctk::{Grid, Span, SubtreePaint, place};
 use ctk_scene::{Rect, TextAlign};
 
 use crate::inventory::ElementKind;

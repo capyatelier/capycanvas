@@ -1,12 +1,17 @@
+use std::hash::Hash;
 use std::sync::Arc;
 
+use accesskit::{Node, NodeId, Role};
 use ctk_scene::{
-    ClipTree, Color, DisplayList, EffectId, EffectTree, HitRegionBuilder, Radii, Rect,
-    SceneTransaction, ScrollTree, Size, TextAlign, TransformId, TransformTree,
+    ClipTree, Color, DisplayList, DrawCmd, EffectId, EffectTree, HitRegionBuilder, Radii, Rect,
+    SceneTransaction, ScrollTree, ShapeKind, Size, TextAlign, TextRun, TransformId, TransformTree,
 };
 
+use crate::a11y::{FocusPriority, TreeBuilder, action_button, ak_rect, set_click_enabled, toggled};
+use crate::dispatch::EventResponse;
 use crate::interaction::Interaction;
 use crate::placement::{Placement, PlacementRequest, normalize_anchor, place_anchored};
+use crate::retained::SubtreeBuilder;
 use crate::sliders::TEXT_WEIGHT;
 use crate::style::{ColorTokens, PopupStyle, StateStyle};
 use crate::tree::{PaintCtx, Widget, paint_widget};
@@ -310,5 +315,287 @@ fn paint_menu_item<A>(
             .text(sc.as_str(), style.shortcut_font_size, TEXT_WEIGHT, sc_color, TextAlign::End)
             .max_lines(Some(1))
             .finish();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PopupStack<M, A> {
+    menu: Option<PopupModel<M, A>>,
+    tooltip: Option<PopupModel<M, A>>,
+    next_id: u64,
+}
+
+impl<M, A> Default for PopupStack<M, A> {
+    fn default() -> Self {
+        Self { menu: None, tooltip: None, next_id: 1 }
+    }
+}
+
+impl<M, A> PopupStack<M, A> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn menu(&self) -> Option<&PopupModel<M, A>> {
+        self.menu.as_ref()
+    }
+
+    pub fn tooltip(&self) -> Option<&PopupModel<M, A>> {
+        self.tooltip.as_ref()
+    }
+
+    pub fn open_menu_key(&self) -> Option<&M> {
+        match self.menu.as_ref().map(|p| &p.kind) {
+            Some(PopupKind::Menu { menu, .. }) => Some(menu),
+            _ => None,
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn open_menu(
+        &mut self, menu: M, title: String, sections: Vec<Vec<PopupItemSpec<A>>>,
+        anchor_rect: Rect, style: &PopupStyle, input_ns: u64,
+    ) -> &PopupModel<M, A> {
+        let id = self.alloc_id();
+        self.tooltip = None;
+        self.menu.insert(PopupModel::from_sections(id, menu, title, sections, anchor_rect, style, input_ns))
+    }
+
+    pub fn open_tooltip(&mut self, text: String, anchor_rect: Rect, style: &PopupStyle, input_ns: u64) -> bool {
+        if self.menu.is_some()
+            || self.tooltip.as_ref().is_some_and(|e| {
+                matches!(&e.kind, PopupKind::Tooltip { text: t } if t == &text)
+                    && (e.anchor_rect.x - anchor_rect.x).abs() < 1.0
+                    && (e.anchor_rect.y - anchor_rect.y).abs() < 1.0
+            })
+        {
+            return false;
+        }
+        let id = self.alloc_id();
+        self.tooltip = Some(PopupModel::tooltip(id, text, anchor_rect, style, input_ns));
+        true
+    }
+
+    pub fn close_menu(&mut self) -> bool { self.menu.take().is_some() }
+    pub fn close_tooltip(&mut self) -> bool { self.tooltip.take().is_some() }
+    pub fn dismiss_top(&mut self) -> (bool, bool) {
+        if self.menu.take().is_some() { (true, true) } else { (self.tooltip.take().is_some(), false) }
+    }
+    pub fn dismiss_all(&mut self) -> (bool, bool) { (self.menu.take().is_some(), self.tooltip.take().is_some()) }
+    pub fn hit_menu_item(&self, pos: [f32; 2]) -> Option<usize> { self.menu.as_ref().and_then(|p| p.hit_item(pos)) }
+
+    pub fn activate_menu_item<Msg>(&mut self, index: usize, make_msg: impl FnOnce(A) -> Msg) -> EventResponse<Msg> where A: Clone {
+        let mut resp = EventResponse::default();
+        if let Some(action) = self.menu.as_ref().and_then(|p| p.items.get(index)).filter(|i| i.enabled).map(|i| i.action.clone()) {
+            if let Some(action) = action { resp.messages.push(make_msg(action)); }
+            self.menu = None;
+            resp.popup_changed = true;
+            resp.a11y_changed = true;
+            resp.needs_rebuild = true;
+            resp.consumed = true;
+        }
+        resp
+    }
+
+    pub fn scene(popup: &PopupModel<M, A>, hovered_item: Option<usize>, colors: &ColorTokens, style: &PopupStyle, scale: f32) -> SceneTransaction {
+        let hovered = matches!(popup.kind, PopupKind::Menu { .. }).then_some(hovered_item).flatten();
+        PopupView { popup, hovered_item: hovered, colors, style, scale }.scene()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PopupA11yIds {
+    pub root: NodeId,
+    pub menu: NodeId,
+    pub item_base: u64,
+    pub tooltip: NodeId,
+}
+
+impl PopupA11yIds {
+    pub fn item_index(self, node: NodeId) -> Option<usize> {
+        (self.item_base..self.item_base + 512).contains(&node.0).then(|| (node.0 - self.item_base) as usize)
+    }
+
+    pub fn emit<M, A, K: Copy + Eq + Hash>(
+        self, stack: &PopupStack<M, A>, viewport: [f32; 2],
+        item_author_id: impl Fn(&PopupItemLayout<A>) -> String, tree: &mut TreeBuilder<K>,
+    ) {
+        let vp_rect = Rect::new(0.0, 0.0, viewport[0], viewport[1]);
+        if let Some(popup) = stack.menu() {
+            let mut item_ids = Vec::with_capacity(popup.items.len());
+            for item in &popup.items {
+                let iid = NodeId(self.item_base + item.index as u64);
+                let mut node = Node::new(Role::MenuItem);
+                node.set_author_id(item_author_id(item));
+                node.set_label(item.label.as_str());
+                node.set_bounds(ak_rect(item.rect));
+                set_click_enabled(&mut node, item.enabled);
+                if let Some(sel) = item.selected { node.set_toggled(toggled(sel)); }
+                if tree.push_node(iid, node) { item_ids.push(iid); }
+            }
+            let title = match &popup.kind {
+                PopupKind::Menu { title, .. } => title.as_str(),
+                PopupKind::Tooltip { .. } => "Menu",
+            };
+            let mut menu = Node::new(Role::Menu);
+            menu.set_label(title);
+            menu.set_bounds(ak_rect(popup.placed_rect(vp_rect)));
+            menu.set_expanded(true);
+            menu.set_children(item_ids);
+            tree.push_child(self.root, self.menu, menu);
+            tree.request_focus(FocusPriority::POPUP, self.menu);
+        }
+        if let Some(tip) = stack.tooltip() && let PopupKind::Tooltip { text } = &tip.kind {
+            let mut tooltip = Node::new(Role::Tooltip);
+            tooltip.set_label(text.as_str());
+            tooltip.set_bounds(ak_rect(tip.placed_rect(vp_rect)));
+            tree.push_child(self.root, self.tooltip, tooltip);
+        }
+    }
+}
+
+pub struct ModalDialogButton<'a, T> {
+    pub label: &'a str,
+    pub fill: [f32; 4],
+    pub text_color: [f32; 4],
+    pub target: T,
+    pub a11y_id: NodeId,
+}
+
+pub struct ModalDialogProps<'a, T, O> {
+    pub viewport: [f32; 2],
+    pub card_w: f32,
+    pub heading: &'a str,
+    pub description: &'a str,
+    pub backdrop: T,
+    pub buttons: &'a [ModalDialogButton<'a, T>],
+    pub btn_gap: f32,
+    pub root_id: NodeId,
+    pub dialog_id: NodeId,
+    pub focus_id: NodeId,
+    pub owner: O,
+}
+
+pub fn paint_modal_dialog<T: Clone, O: Copy>(props: ModalDialogProps<'_, T, O>, colors: &ColorTokens, out: &mut SubtreeBuilder<T, O>) {
+    let vp_rect = Rect::new(0.0, 0.0, props.viewport[0], props.viewport[1]);
+    out.push_quad(vp_rect, Radii::ZERO, ShapeKind::Squircle, colors.scrim.0, [0.0; 4], 0.0, TransformId::ROOT, None, EffectId::ROOT);
+    out.hits.push(vp_rect, true, None, props.backdrop);
+
+    let card_w = props.card_w.min((props.viewport[0] - 32.0).max(260.0));
+    let card_h = 172.0_f32;
+    let card = Rect::new(((props.viewport[0] - card_w) * 0.5).round(), ((props.viewport[1] - card_h) * 0.5).round(), card_w, card_h);
+    out.push_quad(card, Radii::uniform(16.0), ShapeKind::Squircle, colors.surface.0, colors.border.0, 1.0, TransformId::ROOT, None, EffectId::ROOT);
+    out.push_text(props.heading, Rect::new(card.x + 20.0, card.y + 20.0, card.width - 40.0, 24.0), 15.0, colors.text.0, 600.0, TextAlign::Start, TransformId::ROOT, None, EffectId::ROOT);
+    out.list.push(DrawCmd::TextRun(
+        TextRun::new(props.description, Rect::new(card.x + 20.0, card.y + 52.0, card.width - 40.0, 48.0), 12.5, colors.secondary_text.0, TransformId::ROOT, None, EffectId::ROOT)
+            .with_max_lines(Some(3)),
+    ));
+    let count = props.buttons.len().max(1) as f32;
+    let (btn_h, btn_w) = (34.0, (card.width - 40.0 - props.btn_gap * (count - 1.0)) / count);
+    let btn_y = card.max_y() - btn_h - 18.0;
+    let declare = out.declares_a11y();
+    let mut dialog_children = if declare { Vec::with_capacity(props.buttons.len()) } else { Vec::new() };
+    for (idx, btn) in props.buttons.iter().enumerate() {
+        let r = Rect::new(card.x + 20.0 + idx as f32 * (btn_w + props.btn_gap), btn_y, btn_w, btn_h);
+        out.push_quad(r, Radii::uniform(10.0), ShapeKind::Squircle, btn.fill, colors.border.0, 1.0, TransformId::ROOT, None, EffectId::ROOT);
+        out.push_text(btn.label, Rect::new(r.x + 8.0, r.y + (r.height - 16.0) * 0.5, r.width - 16.0, 16.0), 13.0, btn.text_color, 500.0, TextAlign::Center, TransformId::ROOT, None, EffectId::ROOT);
+        out.hits.push(r, true, None, btn.target.clone());
+        if declare {
+            out.push_a11y_owned(None, btn.a11y_id, || action_button(btn.label, r), props.owner);
+            dialog_children.push(btn.a11y_id);
+        }
+    }
+    if !dialog_children.is_empty() {
+        out.push_a11y_owned(
+            Some(props.root_id),
+            props.dialog_id,
+            || {
+                let mut dialog = Node::new(Role::AlertDialog);
+                dialog.set_label(props.heading);
+                dialog.set_description(props.description);
+                dialog.set_bounds(ak_rect(vp_rect));
+                dialog.set_children(dialog_children);
+                dialog
+            },
+            props.owner,
+        );
+        out.request_a11y_focus(FocusPriority::MODAL, props.focus_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::Tokens;
+
+    #[test]
+    fn popup_stack_opens_deduplicates_activates_and_emits_a11y() {
+        let tokens = Tokens::dark();
+        let style = PopupStyle::new(&tokens);
+        let mut stack: PopupStack<&str, u32> = PopupStack::new();
+
+        assert!(stack.open_tooltip("Tip".into(), Rect::new(10.0, 20.0, 30.0, 20.0), &style, 1));
+        assert!(!stack.open_tooltip("Tip".into(), Rect::new(10.4, 20.2, 30.0, 20.0), &style, 2));
+        assert!(stack.tooltip().is_some());
+
+        let sections = vec![vec![
+            PopupItemSpec { label: "Disabled".into(), shortcut: None, enabled: false, selected: None, has_submenu: false, action: Some(1) },
+            PopupItemSpec { label: "Save".into(), shortcut: Some("Ctrl+S".into()), enabled: true, selected: Some(true), has_submenu: false, action: Some(2) },
+        ]];
+        stack.open_menu("file", "File".into(), sections, Rect::new(8.0, 40.0, 48.0, 24.0), &style, 3);
+        assert!(stack.tooltip().is_none());
+        assert_eq!(stack.open_menu_key(), Some(&"file"));
+        assert!(!stack.open_tooltip("Blocked".into(), Rect::new(10.0, 20.0, 10.0, 10.0), &style, 4));
+
+        let ids = PopupA11yIds { root: NodeId(1), menu: NodeId(2), item_base: 100, tooltip: NodeId(3) };
+        let mut tb = TreeBuilder::<u8>::new(NodeId(1), NodeId(1));
+        ids.emit(&stack, [800.0, 600.0], |i| format!("item-{}", i.index), &mut tb);
+        let built = tb.finish(Node::new(Role::Window));
+        assert_eq!(built.update.focus, NodeId(2));
+        assert_eq!(ids.item_index(NodeId(101)), Some(1));
+
+        let disabled = stack.activate_menu_item(0, |a| a);
+        assert!(!disabled.consumed);
+        assert!(stack.menu().is_some());
+
+        let activated = stack.activate_menu_item(1, |a| a);
+        assert!(activated.consumed && activated.popup_changed);
+        assert_eq!(activated.messages, vec![2]);
+        assert!(stack.menu().is_none());
+    }
+
+    #[test]
+    fn paint_modal_dialog_emits_scrim_hits_and_alert_dialog_a11y() {
+        let tokens = Tokens::dark();
+        let mut out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([800.0, 600.0], 1.0, true);
+        let buttons = [
+            ModalDialogButton { label: "Cancel", fill: tokens.color.control_fill.0, text_color: tokens.color.text.0, target: 1, a11y_id: NodeId(11) },
+            ModalDialogButton { label: "Save", fill: tokens.color.accent.0, text_color: tokens.color.accent_fg.0, target: 2, a11y_id: NodeId(12) },
+        ];
+        paint_modal_dialog(
+            ModalDialogProps {
+                viewport: [800.0, 600.0],
+                card_w: 400.0,
+                heading: "Save?",
+                description: "Unsaved changes",
+                backdrop: 0,
+                buttons: &buttons,
+                btn_gap: 8.0,
+                root_id: NodeId(1),
+                dialog_id: NodeId(10),
+                focus_id: NodeId(12),
+                owner: 7,
+            },
+            &tokens.color,
+            &mut out,
+        );
+        assert_eq!(out.hits.iter().count(), 3);
+        let subtree = out.finish_owned(1, 7);
+        assert!(subtree.has_declared_a11y());
     }
 }

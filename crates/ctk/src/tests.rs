@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use ctk_scene::{
     ClipId, ClipNode, ClipTree, DisplayList, DrawCmd, EffectId, EffectTree, GlassMode,
-    HitTestRegions, Radii, Rect, SceneTransaction, ScrollId, ScrollNode, ScrollTree, ShapeKind,
+    HitTestRegions, Radii, Rect, SceneTransaction, ScrollNode, ScrollTree, ShapeKind,
     Size, SyncedScrollOffset, TextAlign, TransformId, TransformTree,
 };
 
@@ -339,6 +339,11 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
     assert_eq!(resp.capture, CaptureAction::Request);
     assert_eq!(resp.messages, vec![(1, PointerPhase::Down, 50.0)]);
     assert!(group.is_dragging());
+    assert!(matches!(
+        group.direct_gesture(),
+        Some(crate::DirectGestureBinding::SliderThumb { transform_id, vertical: false, .. })
+            if transform_id == tx
+    ));
 
     let cancel_ev = PointerEvent { phase: PointerPhase::Cancel, ..down_ev };
     let cancel = group
@@ -366,6 +371,11 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
     });
     let tap_down = scroll.handle_pointer(&down_ev, Some((scroll_id, scroll_tx, 200.0)), Some(42));
     assert_eq!(tap_down.capture, CaptureAction::Request);
+    assert!(matches!(
+        scroll.direct_gesture(),
+        Some(crate::DirectGestureBinding::Scroll { key, transform_id, slop_cleared: false, .. })
+            if key == ScrollAreaKey(9) && transform_id == scroll_tx
+    ));
     let tap_up = scroll.handle_pointer(&PointerEvent { phase: PointerPhase::Up, ..down_ev }, None, None);
     assert_eq!(tap_up.capture, CaptureAction::Release);
     assert_eq!(tap_up.messages, vec![42]);
@@ -374,8 +384,8 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
 #[derive(Clone, Debug, PartialEq)]
 enum ToyHit {
     Button(u32),
-    Row { id: u32, rect: Rect },
-    ScrollViewport { scroll_id: ScrollId },
+    Row { id: u32 },
+    ScrollViewport,
 }
 
 #[test]
@@ -427,15 +437,17 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
             rect: Rect::new(0.0, 0.0, 100.0, 80.0),
             shape: HitShape::Rect,
             opaque: true,
-            scroll_id: None,
-            target: ToyHit::ScrollViewport { scroll_id: local_scroll },
+            scroll_id: Some(local_scroll),
+            scroll_viewport: true,
+            target: ToyHit::ScrollViewport,
         },
         HitEntry {
             rect: Rect::new(5.0, 50.0, 90.0, 20.0),
             shape: HitShape::Rect,
             opaque: true,
             scroll_id: Some(local_scroll),
-            target: ToyHit::Row { id: 9, rect: Rect::new(5.0, 50.0, 90.0, 20.0) },
+            scroll_viewport: false,
+            target: ToyHit::Row { id: 9 },
         },
     ];
     hits.splice_entries(
@@ -443,16 +455,6 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
         &[Owner::PanelA],
         [200.0, 100.0],
         scroll_offset,
-        |t, dx, dy, offset| match t {
-            ToyHit::ScrollViewport { scroll_id } => ToyHit::ScrollViewport {
-                scroll_id: offset.rebase(*scroll_id),
-            },
-            ToyHit::Row { id, rect } => ToyHit::Row {
-                id: *id,
-                rect: rect.translate(dx, dy),
-            },
-            ToyHit::Button(id) => ToyHit::Button(*id),
-        },
         |_| Owner::PanelB,
     );
 
@@ -462,38 +464,16 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
         delta_y: -30.0,
     }];
     let (_, row_owner, row_target, row_rect) = hits
-        .hit_test_owned_scrolled(
-            [220.0, 125.0],
-            &scroll_offsets,
-            |t| matches!(t, ToyHit::ScrollViewport { .. }),
-            |t, dy| match t {
-                ToyHit::Row { id, rect } => ToyHit::Row {
-                    id: *id,
-                    rect: rect.translate(0.0, dy),
-                },
-                other => other.clone(),
-            },
-        )
+        .hit_test_owned_scrolled([220.0, 125.0], &scroll_offsets)
         .expect("scrolled row hit");
     assert_eq!(row_owner, Owner::PanelB);
     assert_eq!(row_rect, Rect::new(205.0, 120.0, 90.0, 20.0));
-    assert_eq!(
-        row_target,
-        ToyHit::Row {
-            id: 9,
-            rect: Rect::new(205.0, 120.0, 90.0, 20.0),
-        }
-    );
+    assert_eq!(*row_target, ToyHit::Row { id: 9 });
 
     let (_, vp_target, vp_hit_rect) = hits
-        .hit_test_scrolled(
-            [220.0, 155.0],
-            &scroll_offsets,
-            |t| matches!(t, ToyHit::ScrollViewport { .. }),
-            |t, _| t.clone(),
-        )
+        .hit_test_scrolled([220.0, 155.0], &scroll_offsets)
         .expect("scroll viewport stays unshifted");
-    assert_eq!(vp_target, ToyHit::ScrollViewport { scroll_id: rebased_scroll });
+    assert_eq!(*vp_target, ToyHit::ScrollViewport);
     assert_eq!(vp_hit_rect, Rect::new(200.0, 100.0, 100.0, 80.0));
 
     let matched = hits.hit_test_matching([40.0, 50.0], |_rect, owner, target| match target {
@@ -508,18 +488,20 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
     );
     assert_eq!(
         hits.find_map(|t| match t {
-            ToyHit::Row { id, .. } => Some(*id),
+            ToyHit::Row { id } => Some(*id),
             _ => None,
         }),
         Some(9)
     );
     assert_eq!(hits.iter().count(), 4);
     assert_eq!(hits.iter_owned().count(), 4);
+    assert_eq!(
+        hits.iter_entries()
+            .find_map(|(_, sid, _, t)| matches!(t, ToyHit::ScrollViewport).then_some(sid)),
+        Some(Some(rebased_scroll))
+    );
 
-    let clipped = hits.to_hit_test_regions_clipped(|t| match t {
-        ToyHit::ScrollViewport { scroll_id } => Some(*scroll_id),
-        _ => None,
-    });
+    let clipped = hits.to_hit_test_regions();
     assert_eq!(clipped.0.len(), 4);
 
     let routed = RoutedHit {
@@ -627,10 +609,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
             Rect::new(15.0, 50.0, 80.0, 20.0),
             true,
             Some(scroll0),
-            ToyHit::Row {
-                id: 5,
-                rect: Rect::new(15.0, 50.0, 80.0, 20.0),
-            },
+            ToyHit::Row { id: 5 },
         );
         builder.finish(rev, Some(root_tx), base_rect, false, |_| Owner::PanelB)
     };
@@ -697,21 +676,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         hits: &mut hits,
         still_backdrops: &mut still_backdrops,
     };
-    let offsets = subtree.splice_into(
-        [100.0, 50.0],
-        &mut target,
-        |t, dx, dy, scroll_offset| match t {
-            ToyHit::Row { id, rect } => ToyHit::Row {
-                id: *id,
-                rect: rect.translate(dx, dy),
-            },
-            ToyHit::ScrollViewport { scroll_id } => ToyHit::ScrollViewport {
-                scroll_id: scroll_offset.rebase(*scroll_id),
-            },
-            ToyHit::Button(id) => ToyHit::Button(*id),
-        },
-        |_| Owner::PanelB,
-    );
+    let offsets = subtree.splice_into([100.0, 50.0], &mut target, |_| Owner::PanelB);
     assert!(!offsets.clip.is_zero());
     assert!(!offsets.scroll.is_zero());
 
@@ -757,28 +722,11 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         delta_y: -15.0,
     }];
     let (_, row_owner, row_target, row_rect) = hits
-        .hit_test_owned_scrolled(
-            [130.0, 90.0],
-            &scroll_offsets,
-            |_| false,
-            |t, dy| match t {
-                ToyHit::Row { id, rect } => ToyHit::Row {
-                    id: *id,
-                    rect: rect.translate(0.0, dy),
-                },
-                other => other.clone(),
-            },
-        )
+        .hit_test_owned_scrolled([130.0, 90.0], &scroll_offsets)
         .expect("rebased scroll hit");
     assert_eq!(row_owner, Owner::PanelB);
     assert_eq!(row_rect, Rect::new(115.0, 85.0, 80.0, 20.0));
-    assert_eq!(
-        row_target,
-        ToyHit::Row {
-            id: 5,
-            rect: Rect::new(115.0, 85.0, 80.0, 20.0),
-        }
-    );
+    assert_eq!(*row_target, ToyHit::Row { id: 5 });
 }
 
 #[test]
@@ -935,7 +883,7 @@ enum ToyKey {
 #[derive(Clone, Debug, PartialEq)]
 enum ToyTarget {
     ButtonHit(u32),
-    SliderHit(Rect),
+    SliderHit,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -980,7 +928,8 @@ enum ToyComponent {
 
 impl crate::Component for ToyComponent {
     type Key = ToyKey;
-    type Ctx<'a> = ToyCtx<'a>;
+    type BuildCtx<'a> = ToyCtx<'a>;
+    type EventCtx<'a> = ToyCtx<'a>;
     type Target = ToyTarget;
     type Msg = ToyMsg;
 
@@ -1049,7 +998,7 @@ impl crate::Component for ToyComponent {
                     None,
                     EffectId::ROOT,
                 );
-                out.hits.push(sl.rect, true, None, ToyTarget::SliderHit(sl.rect));
+                out.hits.push(sl.rect, true, None, ToyTarget::SliderHit);
             }
         }
     }
@@ -1158,10 +1107,7 @@ fn splice_toy_scene(
         hits: &mut hits,
         still_backdrops: &mut backdrops,
     };
-    host.build_scene(ctx, [400.0, 300.0], 1.0, &mut target, |t, dx, dy, _| match t {
-        ToyTarget::ButtonHit(id) => ToyTarget::ButtonHit(*id),
-        ToyTarget::SliderHit(r) => ToyTarget::SliderHit(r.translate(dx, dy)),
-    });
+    host.build_scene(ctx, [400.0, 300.0], 1.0, &mut target);
     (transforms, list, hits)
 }
 
@@ -1539,6 +1485,19 @@ fn slider_and_control_widgets_paint_expected_commands_and_layouts() {
     };
     assert_eq!(on_pill_fill, colors.accent.0);
     assert!(on_knob_x > off_knob_x);
+
+    let mut dots = crate::GripDots {
+        rect: Rect::new(0.0, 0.0, 20.0, 30.0),
+        horizontal: true,
+        color: colors.secondary_text,
+        radius: 1.5,
+        spacing: 5.0,
+    };
+    let h_dots = paint(&mut dots, &mut clips);
+    assert_eq!(h_dots.commands.len(), 3);
+    dots.horizontal = false;
+    let v_dots = paint(&mut dots, &mut clips);
+    assert_eq!(v_dots.commands.len(), 3);
 }
 
 #[test]
@@ -1693,7 +1652,8 @@ fn retained_declared_a11y_translates_without_rebuild_and_clears_when_hidden() {
 
     impl crate::Component for DeclComp {
         type Key = u32;
-        type Ctx<'a> = DeclCtx;
+        type BuildCtx<'a> = DeclCtx;
+        type EventCtx<'a> = DeclCtx;
         type Target = ();
         type Msg = ();
 
@@ -1731,7 +1691,7 @@ fn retained_declared_a11y_translates_without_rebuild_and_clears_when_hidden() {
             hits: &mut hits,
             still_backdrops: &mut backdrops,
         };
-        host.build_scene(ctx, [400.0, 300.0], 1.0, &mut target, |t, _, _, _| *t);
+        host.build_scene(ctx, [400.0, 300.0], 1.0, &mut target);
     };
 
     let ctx0 = DeclCtx { visible: true, translation: [30.0, 40.0] };
@@ -1769,7 +1729,8 @@ fn accessibility_nodes_are_built_only_while_accessibility_is_active() {
 
     impl crate::Component for DeclComp {
         type Key = u32;
-        type Ctx<'a> = DeclCtx;
+        type BuildCtx<'a> = DeclCtx;
+        type EventCtx<'a> = DeclCtx;
         type Target = ();
         type Msg = ();
 
@@ -1802,7 +1763,7 @@ fn accessibility_nodes_are_built_only_while_accessibility_is_active() {
             hits: &mut hits,
             still_backdrops: &mut backdrops,
         };
-        host.build_scene(&ctx, [400.0, 300.0], 1.0, &mut target, |t, _, _, _| *t);
+        host.build_scene(&ctx, [400.0, 300.0], 1.0, &mut target);
     };
     let has_button = |host: &crate::Components<DeclComp>| {
         host.build_accessibility(&ctx, crate::TreeBuilder::new(NodeId(1), NodeId(1)), Node::new(Role::Window))
@@ -1877,7 +1838,7 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
         hits: &mut hits,
         still_backdrops: &mut backdrops,
     };
-    host.build_scene(&ctx, [300.0, 100.0], 1.0, &mut target, |t, _, _, _| t.clone());
+    host.build_scene(&ctx, [300.0, 100.0], 1.0, &mut target);
     let _ = host.build_accessibility(
         &ctx,
         crate::TreeBuilder::new(NodeId(1), NodeId(1)),
@@ -1895,7 +1856,7 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
     let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Move, [150.0, 20.0]));
     assert_eq!(host.interaction(&ToyKey::Slider), crate::Interaction::HOVER);
     assert_eq!(
-        host.target_interaction(&ToyKey::Slider, &ToyTarget::SliderHit(sl_rect)),
+        host.target_interaction(&ToyKey::Slider, &ToyTarget::SliderHit),
         crate::Interaction::HOVER
     );
     assert_eq!(host.interaction(&ToyKey::Button), crate::Interaction::NONE);
@@ -1947,4 +1908,181 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
     );
     let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Leave, [0.0, 0.0]));
     assert_eq!(host.interaction(&ToyKey::Button), crate::Interaction::FOCUSED);
+}
+
+#[test]
+fn subtree_painter_emits_widgets_scroll_and_hits() {
+    use crate::SubtreePaint;
+
+    let tokens = Tokens::dark();
+    let pool = crate::StableTransformPool::<u32>::new();
+    let mut out: crate::SubtreeBuilder<u32, u8> = crate::SubtreeBuilder::new([300.0, 200.0], 1.0, true);
+    let root_clip = out.clips.push(ctk_scene::ClipNode {
+        parent: None,
+        rect: Rect::new(0.0, 0.0, 300.0, 200.0),
+        radii: Radii::ZERO,
+        transform: TransformId::ROOT,
+    });
+    let mut p = crate::SubtreePainter {
+        tokens: &tokens,
+        colors: &tokens.color,
+        tx: TransformId::ROOT,
+        clip: root_clip,
+        effect: EffectId::ROOT,
+        interactive: true,
+        out: &mut out,
+    };
+    let (scroll_id, scroll_tx, scroll_clip, scroll_y) = p.begin_vertical_scroll(
+        &pool,
+        1,
+        Rect::new(0.0, 0.0, 260.0, 100.0),
+        300.0,
+        40.0,
+        |_, _| 99,
+    );
+    assert_eq!(scroll_y, 40.0);
+    let target = crate::PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y);
+    let (layout, thumb_tx) = p.labeled_slider(
+        &pool,
+        2,
+        "Size",
+        "14 px",
+        0.5,
+        Rect::new(0.0, 50.0, 240.0, 36.0),
+        target,
+    );
+    assert!(layout.track_rect.width > 0.0);
+    assert_ne!(thumb_tx, TransformId::ROOT);
+    let _ = p.menu_button(
+        Rect::new(0.0, 90.0, 240.0, 28.0),
+        Some("icon"),
+        "Action",
+        target,
+        Rect::new(0.0, 0.0, 260.0, 100.0),
+        Some(7),
+    );
+    assert!(
+        p.push_scrolled_hit(
+            Rect::new(0.0, 250.0, 240.0, 20.0),
+            Rect::new(0.0, 0.0, 260.0, 100.0),
+            scroll_id,
+            scroll_y,
+            8,
+        )
+        .is_none()
+    );
+    assert!(out.hits.iter_entries().any(|(_, sid, t)| sid == Some(scroll_id) && *t == 99));
+    assert!(out.hits.iter_entries().any(|(_, sid, t)| sid == Some(scroll_id) && *t == 7));
+    assert!(!out.list.commands.is_empty());
+}
+
+#[test]
+fn a11y_slider_helpers_populate_bounds_and_actions() {
+    use accesskit::{Action, Role};
+
+    let spec = crate::a11y::SliderA11ySpec {
+        author_id: "opacity-slider",
+        label: "Opacity",
+        value: 0.75,
+        min: 0.0,
+        max: 1.0,
+        step: 0.01,
+        hit_rect: Rect::new(10.0, 4.0, 100.0, 32.0),
+        track: Rect::new(10.0, 20.0, 100.0, 12.0),
+    };
+    let slider = crate::a11y::slider_node(&spec);
+    assert_eq!(slider.role(), Role::Slider);
+    assert_eq!(slider.author_id(), Some("opacity-slider"));
+    assert_eq!(slider.numeric_value(), Some(0.75));
+    assert!(slider.supports_action(Action::SetValue));
+    let input = crate::a11y::slider_input_node("opacity", "Opacity", "75%", spec.hit_rect);
+    assert_eq!(input.role(), Role::TextInput);
+    assert_eq!(input.label(), Some("Edit Opacity"));
+    assert_eq!(input.value(), Some("75%"));
+    assert_eq!(
+        crate::a11y::union_non_empty(Rect::ZERO, Rect::new(5.0, 6.0, 10.0, 20.0)),
+        Rect::new(5.0, 6.0, 10.0, 20.0)
+    );
+    assert_eq!(crate::a11y::parse_scaled_number("75%", 100.0, 0.0, 1.0), Some(0.75));
+    assert_eq!(crate::a11y::parse_scaled_number("abc", 100.0, 0.0, 1.0), None);
+    let set_req = accesskit::ActionRequest {
+        action: Action::SetValue,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: accesskit::NodeId(1),
+        data: Some(accesskit::ActionData::NumericValue(1.5)),
+    };
+    assert_eq!(crate::a11y::resolve_slider_action(&set_req, 0.5, 0.0, 1.0, |f| f), Some(1.0));
+    let inc_req = accesskit::ActionRequest {
+        action: Action::Increment,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: accesskit::NodeId(1),
+        data: None,
+    };
+    assert!((crate::a11y::resolve_slider_action(&inc_req, 0.5, 0.0, 1.0, |f| f).unwrap() - 0.55).abs() < 1e-5);
+}
+
+#[test]
+fn scene_assembly_finalizes_backdrops_damage_and_effects() {
+    let mut assembly = crate::SceneAssembly::<u32, u8>::new(TransformTree::new(), [400.0, 300.0], 1.0, 15.0);
+    let tx = assembly.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    assembly.still_backdrops.push(crate::StillBackdropRect {
+        rect: Rect::new(-10.0, 0.0, 110.0, 100.0),
+        radii: Radii::uniform(12.0),
+    });
+    assembly.still_backdrops.push(crate::StillBackdropRect {
+        rect: Rect::new(500.0, 0.0, 50.0, 50.0),
+        radii: Radii::uniform(12.0),
+    });
+    assembly.hits.push(Rect::new(10.0, 10.0, 80.0, 40.0), true, None, 1u8, 42u32);
+
+    let mut motion = CompositorMotionState::new();
+    motion.apply_effects(&[
+        Effect::OverrideTransform(tx, [4.0, 5.0]),
+        Effect::ClearOverride(tx),
+    ]);
+    assert!(motion.local_offsets.is_empty());
+    motion.apply_effects(&[Effect::OverrideTransform(tx, [3.0, 2.0])]);
+    assert_eq!(motion.local_offsets.get(&tx), Some(&[3.0, 2.0]));
+
+    let mut damage = crate::PodDamageTracker::new();
+    damage.begin_frame();
+    let (scene, hits, backdrops) = assembly.finalize([400.0, 300.0], 15.0, 7, false, 0, &mut damage, &motion);
+    assert!(scene.full_redraw);
+    assert_eq!(hits.iter().count(), 1);
+    assert_eq!(backdrops.len(), 1);
+    assert_eq!(backdrops[0].rect, Rect::new(0.0, 0.0, 100.0, 100.0));
+    assert_eq!(backdrops[0].radii.0[0], 15.0);
+
+    let mut scrolls = std::collections::HashMap::new();
+    let sid = ctk_scene::ScrollTree::new().push(ScrollNode {
+        offset: SyncedScrollOffset::default(),
+        content_size: Size::new(100.0, 300.0),
+        viewport_size: Size::new(100.0, 100.0),
+        transform: tx,
+    });
+    scrolls.insert(
+        ScrollAreaKey(1),
+        crate::ScrollBinding {
+            scroll_id: sid,
+            transform_id: tx,
+            viewport_rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            max_scroll_y: 200.0,
+        },
+    );
+    let offsets = crate::live_scroll_hit_offsets(&scrolls, |_| 10.0, |_| 50.0);
+    assert_eq!(offsets.len(), 1);
+    assert_eq!(offsets[0].delta_y, -40.0);
+}
+
+#[test]
+fn double_click_tracker_matches_target_interval_and_distance() {
+    let mut tracker = crate::DoubleClickTracker::new();
+    assert!(!tracker.record(1u32, [10.0, 10.0], 1_000));
+    assert!(!tracker.record(2u32, [10.0, 10.0], 2_000));
+    assert!(tracker.record(2u32, [12.0, 11.0], 3_000));
+    assert!(!tracker.record(2u32, [12.0, 11.0], 4_000));
+    assert!(!tracker.record(2u32, [30.0, 11.0], 5_000));
+    assert!(!tracker.record(2u32, [30.0, 11.0], 5_000 + crate::DEFAULT_DOUBLE_CLICK_NS + 1));
+    tracker.clear();
+    assert!(!tracker.record(2u32, [30.0, 11.0], 5_000 + crate::DEFAULT_DOUBLE_CLICK_NS + 2));
 }

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 use accesskit::{ActionRequest, Node, NodeId, TreeUpdate};
-use ctk_scene::{Rect, ScrollId, ScrollOffset, TransformId};
+use ctk_scene::{Rect, ScrollId, TransformId};
 
 use crate::a11y::{NodeOwners, TreeBuilder};
 use crate::dispatch::{
@@ -12,9 +12,9 @@ use crate::dispatch::{
 };
 use crate::hit::{OwnedHits, RoutedHit};
 use crate::interaction::Interaction;
-use crate::motion::ScrollFlingAnim;
+use crate::motion::{DirectGestureBinding, ScrollFlingAnim};
 use crate::retained::{
-    RetainedSubtree, SpliceOffsets, SubtreeBuilder, SubtreeCache, SubtreeSpliceTarget,
+    RetainedSubtree, SubtreeBuilder, SubtreeCache, SubtreeSpliceTarget,
 };
 use crate::sliders::{ScrollBinding, ScrollAreaKey, slider_thumb_offset};
 use crate::text_edit::{ImeEvent, KeyPress};
@@ -29,29 +29,30 @@ pub enum ComponentInput<'a> {
 
 pub trait Component {
     type Key: Eq + Hash + Clone;
-    type Ctx<'a>;
+    type BuildCtx<'a>;
+    type EventCtx<'a>;
     type Target;
     type Msg;
 
     fn key(&self) -> Self::Key;
 
-    fn visible(&self, _ctx: &Self::Ctx<'_>) -> bool {
+    fn visible(&self, _ctx: &Self::BuildCtx<'_>) -> bool {
         true
     }
 
-    fn translation(&self, _ctx: &Self::Ctx<'_>) -> [f32; 2] {
+    fn translation(&self, _ctx: &Self::BuildCtx<'_>) -> [f32; 2] {
         [0.0, 0.0]
     }
 
-    fn fingerprint(&self, ctx: &Self::Ctx<'_>) -> u64;
+    fn fingerprint(&self, ctx: &Self::BuildCtx<'_>) -> u64;
 
-    fn build(&mut self, ctx: &Self::Ctx<'_>, out: &mut SubtreeBuilder<Self::Target, Self::Key>);
+    fn build(&mut self, ctx: &Self::BuildCtx<'_>, out: &mut SubtreeBuilder<Self::Target, Self::Key>);
 
-    fn accessibility(&self, _ctx: &Self::Ctx<'_>, _tree: &mut TreeBuilder<Self::Key>) {}
+    fn accessibility(&self, _ctx: &Self::BuildCtx<'_>, _tree: &mut TreeBuilder<Self::Key>) {}
 
     fn handle(
         &mut self,
-        _ctx: &mut Self::Ctx<'_>,
+        _ctx: &mut Self::EventCtx<'_>,
         _hit: Option<&RoutedHit<Self::Target, Self::Key>>,
         _hit_rect: Rect,
         _input: ComponentInput<'_>,
@@ -61,7 +62,7 @@ pub trait Component {
 
     fn accessibility_action(
         &mut self,
-        _ctx: &mut Self::Ctx<'_>,
+        _ctx: &mut Self::EventCtx<'_>,
         _req: &ActionRequest,
     ) -> Option<EventResponse<Self::Msg>> {
         None
@@ -309,29 +310,26 @@ impl<C: Component> Components<C> {
 
     pub fn build_scene<'p>(
         &mut self,
-        ctx: &C::Ctx<'p>,
+        ctx: &C::BuildCtx<'p>,
         viewport: [f32; 2],
         scale: f32,
         target: &mut SubtreeSpliceTarget<'_, C::Target, C::Key>,
-        rebase_target: impl FnMut(&C::Target, f32, f32, ScrollOffset) -> C::Target,
-    ) {
-        self.build_scene_with(ctx, viewport, scale, target, rebase_target, |_, _, _, _| {});
+    ) where
+        C::Target: Clone,
+    {
+        self.build_scene_with(ctx, viewport, scale, target, |_, _, _| {});
     }
 
     pub fn build_scene_with<'p>(
         &mut self,
-        ctx: &C::Ctx<'p>,
+        ctx: &C::BuildCtx<'p>,
         viewport: [f32; 2],
         scale: f32,
         target: &mut SubtreeSpliceTarget<'_, C::Target, C::Key>,
-        mut rebase_target: impl FnMut(&C::Target, f32, f32, ScrollOffset) -> C::Target,
-        mut on_spliced: impl FnMut(
-            &C,
-            &RetainedSubtree<C::Target, C::Key>,
-            [f32; 2],
-            SpliceOffsets,
-        ),
-    ) {
+        mut on_spliced: impl FnMut(&C, &RetainedSubtree<C::Target, C::Key>, [f32; 2]),
+    ) where
+        C::Target: Clone,
+    {
         for cache in self.caches.values_mut() {
             cache.last_visible = false;
         }
@@ -352,15 +350,14 @@ impl<C: Component> Components<C> {
                 component.build(ctx, &mut builder);
                 builder.finish_owned(next_rev, key.clone())
             });
-            let offsets =
-                subtree.splice_into(translation, target, &mut rebase_target, |_| key.clone());
-            on_spliced(&*component, subtree, translation, offsets);
+            let _ = subtree.splice_into(translation, target, |_| key.clone());
+            on_spliced(&*component, subtree, translation);
         }
     }
 
     pub fn build_accessibility<'p>(
         &self,
-        ctx: &C::Ctx<'p>,
+        ctx: &C::BuildCtx<'p>,
         mut tree: TreeBuilder<C::Key>,
         root_node: Node,
     ) -> TreeUpdate {
@@ -388,7 +385,7 @@ impl<C: Component> Components<C> {
 
     pub fn route_pointer<'p>(
         &mut self,
-        ctx: &mut C::Ctx<'p>,
+        ctx: &mut C::EventCtx<'p>,
         hits: &OwnedHits<C::Target, C::Key>,
         event: PointerEvent,
     ) -> EventResponse<C::Msg>
@@ -423,7 +420,7 @@ impl<C: Component> Components<C> {
 
     pub fn route_pointer_with_hit<'p>(
         &mut self,
-        ctx: &mut C::Ctx<'p>,
+        ctx: &mut C::EventCtx<'p>,
         event: PointerEvent,
         hit: Option<ComponentHit<C>>,
     ) -> EventResponse<C::Msg>
@@ -519,7 +516,7 @@ impl<C: Component> Components<C> {
     pub fn route_input<'p>(
         &mut self,
         key: &C::Key,
-        ctx: &mut C::Ctx<'p>,
+        ctx: &mut C::EventCtx<'p>,
         hit: Option<&RoutedHit<C::Target, C::Key>>,
         hit_rect: Rect,
         input: ComponentInput<'_>,
@@ -536,7 +533,7 @@ impl<C: Component> Components<C> {
 
     pub fn cancel_capture<'p>(
         &mut self,
-        ctx: &mut C::Ctx<'p>,
+        ctx: &mut C::EventCtx<'p>,
         event: &PointerEvent,
     ) -> EventResponse<C::Msg> {
         if event.phase == PointerPhase::Leave {
@@ -569,7 +566,7 @@ impl<C: Component> Components<C> {
 
     pub fn route_accessibility_action<'p>(
         &mut self,
-        ctx: &mut C::Ctx<'p>,
+        ctx: &mut C::EventCtx<'p>,
         req: &ActionRequest,
     ) -> Option<EventResponse<C::Msg>> {
         if req.action == accesskit::Action::Focus {
@@ -659,10 +656,12 @@ impl<Id: Eq + Hash> SliderController<Id> {
         self.active.is_some()
     }
 
-    pub fn active_drag_info(&self) -> Option<(TransformId, Rect, bool)> {
-        self.active
-            .as_ref()
-            .map(|a| (a.transform_id, a.track, a.vertical))
+    pub fn direct_gesture(&self) -> Option<DirectGestureBinding> {
+        self.active.as_ref().map(|a| DirectGestureBinding::SliderThumb {
+            transform_id: a.transform_id,
+            track: a.track,
+            vertical: a.vertical,
+        })
     }
 
     fn set_value(&mut self, id: Id, value: f32, release_seq: Option<u64>) {
@@ -820,6 +819,10 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
 
     pub fn is_dragging(&self) -> bool {
         self.controller.is_dragging()
+    }
+
+    pub fn direct_gesture(&self) -> Option<DirectGestureBinding> {
+        self.controller.direct_gesture()
     }
 
     pub fn optimistic_value(&self, id: &Id) -> Option<f32> {
@@ -987,17 +990,17 @@ impl<Msg> ScrollView<Msg> {
         self.drag.is_some()
     }
 
-    pub fn active_drag_info(&self) -> Option<(ScrollAreaKey, TransformId, f32, f32, f32, bool)> {
+    pub fn direct_gesture(&self) -> Option<DirectGestureBinding> {
         let drag = self.drag.as_ref()?;
-        let tx = drag.transform_id?;
-        Some((
-            self.key,
-            tx,
-            drag.origin_y,
-            drag.start_offset_y,
-            drag.max_scroll_y,
-            drag.moved,
-        ))
+        let transform_id = drag.transform_id?;
+        Some(DirectGestureBinding::Scroll {
+            key: self.key,
+            transform_id,
+            origin_y: drag.origin_y,
+            start_offset_y: drag.start_offset_y,
+            max_scroll_y: drag.max_scroll_y,
+            slop_cleared: drag.moved,
+        })
     }
 
     pub fn sync_offset(&mut self, offset_y: f32, max_scroll_y: Option<f32>) -> bool {
@@ -1053,26 +1056,55 @@ impl<Msg> ScrollView<Msg> {
         }
     }
 
+    pub fn apply_offset(
+        &mut self,
+        offset_y: f32,
+        max_scroll_y: f32,
+        transform_id: Option<TransformId>,
+        resp: &mut EventResponse<Msg>,
+    ) {
+        let next = offset_y.clamp(0.0, max_scroll_y.max(0.0));
+        let needs_rebuild = self.sync_offset(next, Some(max_scroll_y));
+        resp.effects.push(Effect::ScrollTo(self.key, next));
+        if let Some(tx) = transform_id {
+            resp.effects.push(Effect::OverrideTransform(tx, [0.0, -next]));
+        }
+        resp.needs_rebuild |= needs_rebuild;
+    }
+
+    pub fn maybe_start_fling(
+        &self,
+        scroll_id: ScrollId,
+        transform_id: Option<TransformId>,
+        velocity_y: f32,
+        max_scroll_y: f32,
+        now_ns: u64,
+        resp: &mut EventResponse<Msg>,
+    ) {
+        if velocity_y.abs() >= 30.0
+            && max_scroll_y > 0.0
+            && let Some(tx) = transform_id
+        {
+            resp.effects.push(Effect::StartFling(ScrollFlingAnim {
+                key: self.key,
+                scroll_id,
+                transform: tx,
+                offset_y: self.offset_y,
+                velocity_y: velocity_y.clamp(-4000.0, 4000.0),
+                max_scroll_y,
+                last_ns: now_ns,
+            }));
+        }
+    }
+
     pub fn handle_wheel(
         &mut self,
         delta_y: f32,
         max_scroll_y: f32,
         transform_id: Option<TransformId>,
     ) -> EventResponse<Msg> {
-        let mut resp = EventResponse::default();
-        resp.consumed = true;
-        resp.effects.push(Effect::CancelFling(self.key));
-        let prev = self.offset_y;
-        let next = (prev + delta_y).clamp(0.0, max_scroll_y.max(0.0));
-        self.offset_y = next;
-        resp.effects.push(Effect::ScrollTo(self.key, next));
-        if let Some(tx) = transform_id {
-            resp.effects.push(Effect::OverrideTransform(tx, [0.0, -next]));
-        }
-        if (next - self.built_offset_y).abs() >= self.rebuild_threshold {
-            self.revision = self.revision.wrapping_add(1);
-            resp.needs_rebuild = true;
-        }
+        let mut resp = EventResponse::consumed().with_effect(Effect::CancelFling(self.key));
+        self.apply_offset(self.offset_y + delta_y, max_scroll_y, transform_id, &mut resp);
         resp
     }
 
@@ -1121,16 +1153,8 @@ impl<Msg> ScrollView<Msg> {
         drag.velocity_y = drag.velocity_y * 0.4 + inst_v * 0.6;
         drag.last_y = pos[1];
         drag.last_ns = now_ns;
-        let next = (drag.start_offset_y + dy_total).clamp(0.0, drag.max_scroll_y.max(0.0));
-        self.offset_y = next;
-        resp.effects.push(Effect::ScrollTo(self.key, next));
-        if let Some(tx) = drag.transform_id {
-            resp.effects.push(Effect::OverrideTransform(tx, [0.0, -next]));
-        }
-        if (next - self.built_offset_y).abs() >= self.rebuild_threshold {
-            self.revision = self.revision.wrapping_add(1);
-            resp.needs_rebuild = true;
-        }
+        let (next_y, max_y, tx) = (drag.start_offset_y + dy_total, drag.max_scroll_y, drag.transform_id);
+        self.apply_offset(next_y, max_y, tx, &mut resp);
         resp
     }
 
@@ -1148,19 +1172,7 @@ impl<Msg> ScrollView<Msg> {
                 resp.needs_rebuild = true;
             }
         } else {
-            if drag.velocity_y.abs() >= 30.0 && drag.max_scroll_y > 0.0 {
-                if let Some(tx) = drag.transform_id {
-                    resp.effects.push(Effect::StartFling(ScrollFlingAnim {
-                        key: self.key,
-                        scroll_id: drag.scroll_id,
-                        transform: tx,
-                        offset_y: self.offset_y,
-                        velocity_y: drag.velocity_y.clamp(-4000.0, 4000.0),
-                        max_scroll_y: drag.max_scroll_y,
-                        last_ns: now_ns,
-                    }));
-                }
-            }
+            self.maybe_start_fling(drag.scroll_id, drag.transform_id, drag.velocity_y, drag.max_scroll_y, now_ns, &mut resp);
             self.revision = self.revision.wrapping_add(1);
             resp.needs_rebuild = true;
         }

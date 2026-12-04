@@ -1,15 +1,17 @@
 use std::sync::Arc;
 
 use ctk_scene::{
-    ClipId, ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, GlassMode, Radii, Rect,
-    ScrollNode, ScrollOffset, ScrollTree, ShapeKind, Size, TextAlign, TextRun, TransformId,
-    TransformTree,
+    ClipId, ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, EffectTree, GlassMode,
+    Radii, Rect, SceneTransaction, ScrollNode, ScrollOffset, ScrollTree, ShapeKind, Size,
+    TextAlign, TextRun, TransformId, TransformTree,
 };
 
 use crate::a11y::{FocusPriority, TreeBuilder};
-use crate::glass::StillBackdropRect;
+use crate::glass::{StillBackdropRect, clip_concentric_backdrops};
 use crate::hit::{HitEntry, HitRegistry, OwnedHits};
+use crate::motion::CompositorMotionState;
 use crate::style::Tokens;
+use crate::tree::PodDamageTracker;
 
 #[derive(Clone, Debug)]
 pub struct DeclaredA11yNode<O> {
@@ -384,6 +386,60 @@ pub struct SubtreeSpliceTarget<'a, T, O> {
     pub still_backdrops: &'a mut Vec<StillBackdropRect>,
 }
 
+pub struct SceneAssembly<T, O> {
+    pub transforms: TransformTree,
+    pub clips: ClipTree,
+    pub effects: EffectTree,
+    pub scrolls: ScrollTree,
+    pub list: DisplayList,
+    pub hits: OwnedHits<T, O>,
+    pub still_backdrops: Vec<StillBackdropRect>,
+}
+
+impl<T, O> SceneAssembly<T, O> {
+    pub fn new(transforms: TransformTree, viewport: [f32; 2], scale: f32, outer_corner_radius: f32) -> Self {
+        Self {
+            transforms,
+            clips: ClipTree::new(),
+            effects: EffectTree::new(),
+            scrolls: ScrollTree::new(),
+            list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale).with_corner_radius(outer_corner_radius),
+            hits: OwnedHits::new(),
+            still_backdrops: Vec::new(),
+        }
+    }
+
+    pub fn splice_target(&mut self) -> SubtreeSpliceTarget<'_, T, O> {
+        SubtreeSpliceTarget {
+            transforms: &mut self.transforms, clips: &mut self.clips, scrolls: &mut self.scrolls,
+            list: &mut self.list, hits: &mut self.hits, still_backdrops: &mut self.still_backdrops,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize(
+        mut self, viewport: [f32; 2], outer_corner_radius: f32, surface_hash: u64, force_full: bool,
+        now_ns: u64, damage: &mut PodDamageTracker, motion: &CompositorMotionState,
+    ) -> (SceneTransaction, OwnedHits<T, O>, Vec<StillBackdropRect>) {
+        clip_concentric_backdrops(&mut self.still_backdrops, viewport, outer_corner_radius);
+        self.transforms.resolve();
+        self.effects.resolve();
+        let hit_regions = self.hits.to_hit_test_regions();
+        let (full_redraw, dirty_rects) = damage.finish_frame(surface_hash, viewport, force_full);
+        let mut scene = SceneTransaction {
+            display_list: Arc::new(self.list), transforms: self.transforms, clips: self.clips,
+            effects: self.effects, scrolls: self.scrolls, hit_regions, dirty_rects, full_redraw,
+        };
+        if motion.is_active() {
+            let step = motion.clone().apply_and_step(now_ns, &mut scene);
+            if !step.dirty_rects.is_empty() && !scene.full_redraw {
+                scene.dirty_rects.extend(step.dirty_rects);
+            }
+        }
+        (scene, self.hits, self.still_backdrops)
+    }
+}
+
 impl<T, O> RetainedSubtree<T, O> {
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
@@ -427,10 +483,10 @@ impl<T, O> RetainedSubtree<T, O> {
         &self,
         live_translation: [f32; 2],
         target: &mut SubtreeSpliceTarget<'_, T, O>,
-        rebase_target: impl FnMut(&T, f32, f32, ScrollOffset) -> T,
         fallback_owner: impl FnMut(&T) -> O,
     ) -> SpliceOffsets
     where
+        T: Clone,
         O: Clone,
     {
         for st in &self.transforms {
@@ -454,7 +510,6 @@ impl<T, O> RetainedSubtree<T, O> {
             &self.hit_owners,
             live_translation,
             scroll,
-            rebase_target,
             fallback_owner,
         );
 

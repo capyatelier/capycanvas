@@ -7,8 +7,8 @@ use ctk_scene::{
     TextRun, TransformId, TransformTree,
 };
 
-use crate::color_shaders::{ColorControlKind, color_control_cmd};
-use crate::theme::{CAPY_TOKENS, color_from_glass, color_from_hex, default_platform};
+use layer_ui_app::color_shaders::{ColorControlKind, color_control_cmd};
+use layer_ui_app::theme::{CAPY_TOKENS, color_from_glass, color_from_hex, default_platform};
 
 pub struct BenchmarkScene {
     pub scene: SceneTransaction,

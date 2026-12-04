@@ -1,7 +1,7 @@
 use layer_core::{EffectValue, GradientDefinition};
 use layer_ui::{Panel, PanelScrollMeasurement, ToolOption, ToolSetting, UiAction};
 use ctk_scene::{Radii, Rect, Size, TextAlign};
-use ctk::{Flex, Grid, Main, ScrollView, SliderGroup, Span, place};
+use ctk::{Flex, Grid, Main, ScrollView, SliderGroup, Span, SubtreePaint, place};
 
 use crate::SliderId;
 use crate::inventory::ElementKind;

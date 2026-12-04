@@ -5,7 +5,7 @@ use layer_ui::{
 };
 
 use crate::hit::HitTarget;
-use crate::host::CapyCtx;
+use crate::host::CapyEventCtx;
 use crate::panels::AppMsg;
 
 use super::{maybe_action_response, toolbar_tile_node_id};
@@ -53,7 +53,7 @@ pub(crate) fn toolbar_tile_label(control: ToolbarControl, snap: &UiSnapshot, loc
 }
 
 pub(crate) fn action(
-    ctx: &mut CapyCtx<'_>,
+    ctx: &mut CapyEventCtx<'_>,
     req: &ActionRequest,
 ) -> Option<EventResponse<AppMsg>> {
     if req.action != Action::Click {

@@ -1,8 +1,13 @@
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::num::NonZeroU64;
 use std::ops::BitOr;
 use std::sync::Arc;
 
 use ctk_scene::Rect;
+
+use crate::retained::RetainedSubtree;
+use crate::style::ElevationTokens;
 
 use super::WidgetId;
 
@@ -149,6 +154,46 @@ impl PodDamageTracker {
                 z_index,
             },
         );
+    }
+
+    pub fn record_subtree<T, O>(
+        &mut self,
+        key: impl Hash,
+        subtree: &RetainedSubtree<T, O>,
+        translation: [f32; 2],
+        elevation: &ElevationTokens,
+        expand_pad: f32,
+    ) {
+        if subtree.base_rect.is_empty() && subtree.content_damage_base.is_empty() {
+            return;
+        }
+        let world_bounds = subtree.base_rect.translate(translation[0], translation[1]);
+        let shadow_bounds = if subtree.content_damage_base.is_empty() {
+            elevation.shadow_bounds(world_bounds, subtree.elevated)
+        } else {
+            subtree.content_damage_base.iter().fold(Rect::ZERO, |u, r| {
+                u.union(elevation.shadow_bounds(
+                    r.translate(translation[0], translation[1]),
+                    subtree.elevated,
+                ))
+            })
+        };
+        let content_damage = if subtree.content_damage_base.is_empty() {
+            if world_bounds.is_empty() {
+                Vec::new()
+            } else {
+                vec![world_bounds.expand(expand_pad)]
+            }
+        } else {
+            subtree
+                .content_damage_base
+                .iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| r.translate(translation[0], translation[1]).expand(expand_pad))
+                .collect()
+        };
+        let id = WidgetId::keyed(WidgetId::from_raw(NonZeroU64::new(1).unwrap()), key);
+        self.record(id, subtree.revision, world_bounds, shadow_bounds, content_damage);
     }
 
     pub fn finish_frame(

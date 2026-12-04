@@ -2,13 +2,16 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use accesskit::{Action, ActionRequest, HasPopup, Node, NodeId, Rect as AkRect, Role};
-use ctk::a11y::{TreeBuilder, action_button, ak_rect, labeled_button, set_click_enabled, toggled};
+use ctk::a11y::{TreeBuilder, ak_rect, labeled_button, set_click_enabled, toggled};
 use layer_ui::{
     ApplicationMenu, CommandId, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer,
     MessageId, TitleBarRole, UiAction, UiSnapshot, WorkspaceCommand, ZenIcon,
 };
 use ctk_scene::{DrawCmd, EffectId, GlassMode, Radii, Rect, ShapeKind, TextAlign, TransformId};
-use ctk::{EventResponse, Interaction, PointerEvent, PointerPhase, StillBackdropRect, Variant};
+use ctk::{
+    EventResponse, Interaction, PointerEvent, PointerPhase, StillBackdropRect, Variant,
+    WindowControlA11yIds, WindowControls,
+};
 pub use ctk::{
     FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,
     WindowChromeState, WindowControlColors, WindowControlLabels, WindowControlMetrics,
@@ -20,12 +23,18 @@ use crate::a11y::{
     WORKSPACE_SWITCH_BASE, ZEN_NODE_ID, action_response, labeled_tab, maybe_action_response,
     union_non_empty,
 };
-use crate::hit::{ComponentKey, HitTarget, WindowCommand, WindowControlButton};
-use crate::host::CapyCtx;
+use crate::hit::{ComponentKey, HitTarget, WindowControlButton};
+use crate::host::{CapyCtx, CapyEventCtx};
 use crate::panels::AppMsg;
 use crate::glass::{GlassOwnership, GlassSurfaceId};
-use crate::retained::{SubtreeBuilder, hash_chrome};
+use crate::retained::SubtreeBuilder;
 use crate::theme::{CAPY_TOKENS, CapyTokens, InkVariant, SurfaceVariant, bounds_to_rect, selected_if};
+
+const WINDOW_CONTROL_A11Y: WindowControlA11yIds = WindowControlA11yIds {
+    minimize: WINDOW_MINIMIZE_NODE_ID,
+    maximize: WINDOW_MAXIMIZE_NODE_ID,
+    close: WINDOW_CLOSE_NODE_ID,
+};
 
 pub fn window_control_labels(localizer: &Localizer) -> WindowControlLabels<Arc<str>> {
     WindowControlLabels {
@@ -78,7 +87,7 @@ impl HeaderComponent {
         f.dark.hash(&mut h);
         f.snapshot.is_some_and(|snap| snap.layout.workspace.zen_mode).hash(&mut h);
         f.zen_effect.hash(&mut h);
-        hash_chrome(f.chrome, &mut h);
+        f.chrome.hash(&mut h);
         f.window_control_states.hash(&mut h);
         f.colors_fp.hash(&mut h);
         h.finish()
@@ -118,57 +127,43 @@ impl HeaderComponent {
             effect: EffectId::ROOT,
         });
         out.still_backdrops.push(StillBackdropRect { rect: fallback_rect, radii });
-        let mut union_bounds = fallback_rect;
         out.content_damage_base.push(fallback_rect);
-        let metrics = window_control_metrics(header_size);
-        let buttons = metrics.buttons(f.viewport[0], f.chrome);
-        let mut controls = ctk::WindowControls {
-            buttons: &buttons,
-            metrics,
-            maximized: f.chrome.maximized,
-            states: f.window_control_states,
-            colors: WindowControlColors {
+        let wc_bounds = WindowControls::emit_into(
+            window_control_metrics(header_size),
+            f.viewport[0],
+            f.chrome,
+            f.window_control_states,
+            WindowControlColors {
                 fill: colors.surface_subtle.0,
                 border: colors.border.0,
                 icon: colors.text.0,
             },
-        };
-        ctk::paint_widget(&mut controls, &mut out.list, &mut out.clips, TransformId::ROOT, None, EffectId::ROOT);
-        for (button, rect) in buttons {
-            union_bounds = union_bounds.union(rect);
-            out.content_damage_base.push(rect);
-            out.hits.push(rect, true, None, HitTarget::WindowControl { button });
-        }
-        out.base_rect = union_bounds;
+            EffectId::ROOT,
+            true,
+            out,
+            |button| HitTarget::WindowControl { button },
+        );
+        out.base_rect = union_non_empty(fallback_rect, wc_bounds);
         declare_a11y(ctx, out);
     }
 
     pub(crate) fn handle_pointer(
         &mut self,
-        ctx: &mut CapyCtx<'_>,
+        ctx: &mut CapyEventCtx<'_>,
         hit: Option<&HitTarget>,
         hit_rect: Rect,
         event: &PointerEvent,
         interaction: Interaction,
     ) -> EventResponse<AppMsg> {
+        let is_drag_region = matches!(hit, Some(HitTarget::HeaderDragRegion));
+        let control = match hit {
+            Some(HitTarget::WindowControl { button }) => Some(*button),
+            _ => None,
+        };
         match event.phase {
             PointerPhase::Down => match hit {
                 Some(HitTarget::DrawingTab { .. } | HitTarget::WorkspaceSwitch { .. }) => {
                     EventResponse::consumed().with_capture()
-                }
-                Some(HitTarget::HeaderDragRegion) => {
-                    let cmd = ctx.state_mut().window_chrome.drag_region_down(event.pos, event.now_ns);
-                    if let Some(cmd) = cmd {
-                        let mut r = EventResponse::consumed();
-                        r.messages.push(AppMsg::Window(cmd));
-                        r
-                    } else {
-                        EventResponse::consumed().with_capture()
-                    }
-                }
-                Some(HitTarget::WindowControl { .. }) => {
-                    ctx.state_mut().window_chrome.clear_pending_move();
-                    EventResponse::consumed().with_capture().with_rebuild()
                 }
                 Some(HitTarget::ZenButton) => {
                     EventResponse::action(AppMsg::Ui(UiAction::Invoke { command: CommandId::ZenMode }))
@@ -186,23 +181,21 @@ impl HeaderComponent {
                     };
                     EventResponse::action(AppMsg::Ui(action))
                 }
-                _ => EventResponse::ignored(),
+                _ => ctx
+                    .state_mut()
+                    .window_chrome
+                    .handle_pointer(is_drag_region, control, event, interaction, AppMsg::Window)
+                    .unwrap_or_else(EventResponse::ignored),
             },
             PointerPhase::Move => match hit {
-                Some(
-                    HitTarget::DrawingTab { .. }
-                    | HitTarget::WorkspaceSwitch { .. }
-                    | HitTarget::WindowControl { .. },
-                ) => EventResponse::consumed(),
-                _ => match ctx.state_mut().window_chrome.drag_region_move(event.pos) {
-                    Some(Some(cmd)) => {
-                        let mut r = EventResponse::consumed().with_release();
-                        r.messages.push(AppMsg::Window(cmd));
-                        r
-                    }
-                    Some(None) => EventResponse::consumed(),
-                    None => EventResponse::ignored().with_release(),
-                },
+                Some(HitTarget::DrawingTab { .. } | HitTarget::WorkspaceSwitch { .. }) => {
+                    EventResponse::consumed()
+                }
+                _ => ctx
+                    .state_mut()
+                    .window_chrome
+                    .handle_pointer(false, control, event, interaction, AppMsg::Window)
+                    .unwrap_or_else(|| EventResponse::ignored().with_release()),
             },
             PointerPhase::Up => {
                 let over = interaction.contains(Interaction::HOVER);
@@ -223,30 +216,22 @@ impl HeaderComponent {
                         }
                         r
                     }
-                    Some(HitTarget::WindowControl { button }) => {
-                        let mut r = EventResponse::consumed().with_release().with_rebuild();
-                        if over {
-                            r.messages.push(AppMsg::Window(button.command()));
-                        }
-                        r
-                    }
-                    _ if ctx.state_mut().window_chrome.drag_region_up() => {
-                        EventResponse::consumed().with_release()
-                    }
-                    _ => EventResponse::ignored().with_release(),
+                    _ => ctx
+                        .state_mut()
+                        .window_chrome
+                        .handle_pointer(false, control, event, interaction, AppMsg::Window)
+                        .unwrap_or_else(|| EventResponse::ignored().with_release()),
                 }
             }
             PointerPhase::Cancel | PointerPhase::Leave => match hit {
                 Some(HitTarget::DrawingTab { .. } | HitTarget::WorkspaceSwitch { .. }) => {
                     EventResponse::consumed().with_release()
                 }
-                Some(HitTarget::WindowControl { .. }) => {
-                    EventResponse::consumed().with_release().with_rebuild()
-                }
-                _ if ctx.state_mut().window_chrome.cancel() => {
-                    EventResponse::consumed().with_release()
-                }
-                _ => EventResponse::ignored().with_release(),
+                _ => ctx
+                    .state_mut()
+                    .window_chrome
+                    .handle_pointer(false, control, event, interaction, AppMsg::Window)
+                    .unwrap_or_else(|| EventResponse::ignored().with_release()),
             },
         }
     }
@@ -513,11 +498,11 @@ fn paint_header_into(
                     }
                 } else {
                     let loc = &snapshot.settings.localization;
-                    let labels: Vec<std::sync::Arc<str>> = ApplicationMenu::ALL.iter().map(|m| m.localized_label(loc)).collect();
-                    let raw_widths: Vec<f32> = labels
-                        .iter()
-                        .map(|l| (l.chars().count() as f32 * theme.header_menu_char_width + theme.header_menu_item_pad).max(theme.header_menu_item_min_width))
-                        .collect();
+                    let labels = ApplicationMenu::ALL.map(|m| m.localized_label(loc));
+                    let raw_widths = labels.each_ref().map(|l| {
+                        (l.chars().count() as f32 * theme.header_menu_char_width + theme.header_menu_item_pad)
+                            .max(theme.header_menu_item_min_width)
+                    });
                     let (pad, gap) = (theme.header_menu_bar_pad, theme.header_menu_bar_gap);
                     let avail = (rect.width - pad * 2.0 - gap * labels.len().saturating_sub(1) as f32).max(24.0);
                     let scale = (avail / raw_widths.iter().sum::<f32>().max(1.0)).min(1.0);
@@ -652,31 +637,22 @@ fn paint_header_into(
         }
     }
 
-    let metrics = window_control_metrics(size);
-    let buttons = metrics.buttons(viewport_width, chrome);
-    let mut controls = ctk::WindowControls {
-        buttons: &buttons,
-        metrics,
-        maximized: chrome.maximized,
-        states: window_control_states,
-        colors: WindowControlColors {
+    let wc_bounds = WindowControls::emit_into(
+        window_control_metrics(size),
+        viewport_width,
+        chrome,
+        window_control_states,
+        WindowControlColors {
             fill: colors.surface_subtle.0,
             border: colors.border.0,
             icon: colors.text.0,
         },
-    };
-    ctk::paint_widget(&mut controls, &mut builder.list, &mut builder.clips, TransformId::ROOT, None, zen_effect);
-    for (button, rect) in buttons {
-        union_bounds = union_bounds.union(rect);
-        builder.content_damage_base.push(rect);
-        if !zen_mode {
-            builder
-                .hits
-                .push(rect, true, None, HitTarget::WindowControl { button });
-        }
-    }
-
-    union_bounds
+        zen_effect,
+        !zen_mode,
+        builder,
+        |button| HitTarget::WindowControl { button },
+    );
+    union_non_empty(union_bounds, wc_bounds)
 }
 
 fn paint_zen_button(
@@ -791,17 +767,16 @@ fn declare_a11y(ctx: &CapyCtx<'_>, out: &mut SubtreeBuilder) {
     }
 
     let labels = window_control_labels(&loc);
-    for (id, button) in [
-        (WINDOW_MINIMIZE_NODE_ID, WindowControlButton::Minimize),
-        (WINDOW_MAXIMIZE_NODE_ID, WindowControlButton::Maximize),
-        (WINDOW_CLOSE_NODE_ID, WindowControlButton::Close),
-    ] {
-        if let Some(rect) = hit_rect(&|t| matches!(t, HitTarget::WindowControl { button: b } if *b == button))
-            && push(&mut nodes, id, action_button(labels.label_for(button, f.chrome.maximized), rect))
-        {
-            header_children.push(id);
-        }
-    }
+    WINDOW_CONTROL_A11Y.declare(
+        &labels,
+        f.chrome.maximized,
+        |button| hit_rect(&|t| matches!(t, HitTarget::WindowControl { button: b } if *b == button)),
+        |id, node| {
+            if push(&mut nodes, id, node) {
+                header_children.push(id);
+            }
+        },
+    );
 
     if header_children.is_empty() { return; }
     for (id, node) in nodes { out.push_a11y(None, id, || node); }
@@ -868,7 +843,7 @@ pub(crate) fn window_title(snap: Option<&UiSnapshot>, loc: &Localizer) -> String
 }
 
 pub(crate) fn accessibility_action(
-    ctx: &mut CapyCtx<'_>,
+    ctx: &mut CapyEventCtx<'_>,
     req: &ActionRequest,
 ) -> Option<EventResponse<AppMsg>> {
     if req.action != Action::Click {
@@ -883,25 +858,12 @@ pub(crate) fn accessibility_action(
         }));
     }
 
-    let window_control = match req.target_node {
-        WINDOW_MINIMIZE_NODE_ID => Some((WindowCommand::Minimize, WindowControlButton::Minimize)),
-        WINDOW_MAXIMIZE_NODE_ID => {
-            Some((WindowCommand::ToggleMaximize, WindowControlButton::Maximize))
-        }
-        WINDOW_CLOSE_NODE_ID => Some((WindowCommand::Close, WindowControlButton::Close)),
-        _ => None,
-    };
-    if let Some((window_cmd, button)) = window_control {
-        if state
-            .hits
-            .find_rect(|t| matches!(t, HitTarget::WindowControl { button: b } if *b == button))
-            .is_some()
-        {
-            let mut r = EventResponse::consumed();
-            r.messages.push(AppMsg::Window(window_cmd));
-            return Some(r);
-        }
-        return Some(EventResponse::default());
+    if let Some(resp) = WINDOW_CONTROL_A11Y.accessibility_action(
+        req,
+        |button| state.hits.find_rect(|t| matches!(t, HitTarget::WindowControl { button: b } if *b == button)).is_some(),
+        AppMsg::Window,
+    ) {
+        return Some(resp);
     }
 
     if (HEADER_MENU_BASE..HEADER_MENU_BASE + 16).contains(&raw) {

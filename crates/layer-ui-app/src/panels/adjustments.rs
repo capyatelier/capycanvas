@@ -1,6 +1,6 @@
 use layer_ui::{Panel, PanelScrollMeasurement};
 use ctk_scene::Rect;
-use ctk::{ScrollView, Span, VirtualList, place};
+use ctk::{ScrollView, Span, SubtreePaint, VirtualList, place};
 
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{

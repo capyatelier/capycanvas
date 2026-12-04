@@ -1,8 +1,7 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 
-use ctk::{ScrollAreaKey, ScrollBinding, StableTransformPool};
-use ctk_scene::{Rect, TransformId, TransformTree};
+use ctk::{ScrollAreaKey, ScrollBinding};
+use ctk_scene::{Rect, TransformId};
 use layer_ui::Panel;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -88,34 +87,5 @@ impl ScenePropertyNodes {
 
     pub fn layer_row_transform(&self, layer_id: u64) -> Option<TransformId> {
         self.layer_rows.get(&layer_id).copied()
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct PropertyNodeAllocator {
-    pool: RefCell<StableTransformPool<PropertyTarget>>,
-}
-
-impl PropertyNodeAllocator {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn id_for(&self, target: PropertyTarget) -> TransformId {
-        self.pool.borrow_mut().id_for(target)
-    }
-
-    pub fn lookup(&self, target: &PropertyTarget) -> Option<TransformId> {
-        self.pool.borrow().lookup(target)
-    }
-
-    pub fn slot_count(&self) -> usize {
-        self.pool.borrow().slot_count()
-    }
-
-    pub fn build_tree(&self) -> TransformTree {
-        let mut tree = TransformTree::new();
-        self.pool.borrow().seed_tree(&mut tree);
-        tree
     }
 }

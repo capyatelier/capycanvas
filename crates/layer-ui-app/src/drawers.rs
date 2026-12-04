@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use accesskit::{Node, Role};
@@ -8,7 +7,10 @@ use layer_ui::{
 };
 use ctk_scene::{ClipNode, DrawCmd, GlassMode, Radii, Rect, ShapeKind, TextAlign};
 use ctk::a11y::ak_rect;
-use ctk::{EventResponse, PointerEvent, PointerPhase, StillBackdropRect, Variant};
+use ctk::{
+    EntranceTweens, EventResponse, PointerEvent, PointerPhase, StillBackdropRect, SubtreePainter,
+    Variant,
+};
 
 use crate::a11y::{TOOL_DRAWER_NODE_ID, WORKSPACE_CONTAINER_NODE_ID};
 use crate::hit::{ComponentKey, HitTarget};
@@ -110,31 +112,42 @@ pub fn measure_column_drawers_action(snapshot: &UiSnapshot, viewport: [f32; 2]) 
     UiAction::MeasureColumnDrawers { measurements }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DrawersController {
-    anim_start: HashMap<u32, u64>,
+    tweens: EntranceTweens<u32>,
+}
+
+impl Default for DrawersController {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DrawersController {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self {
+            tweens: EntranceTweens::new(DRAWER_ANIM_DURATION_NS, CAPY_TOKENS.motion.ease_out),
+        }
+    }
 
-    pub fn has_animating(&self) -> bool { !self.anim_start.is_empty() }
+    pub fn has_animating(&self) -> bool {
+        self.tweens.has_active()
+    }
+
+    pub fn progress(&self, key: u32) -> f32 {
+        self.tweens.progress(key)
+    }
 
     pub fn sync_from_snapshot(&mut self, snapshot: &UiSnapshot, now_ns: u64, glass: &mut GlassOwnership) {
-        let active_keys: Vec<u32> = snapshot
+        let keys = snapshot
             .customization
             .drawer
             .iter()
             .chain(snapshot.customization.column_drawers.iter())
-            .map(|d| drawer_key(d.anchor))
-            .collect();
-        self.anim_start.retain(|k, _| active_keys.contains(k));
-        for key in active_keys {
-            if !self.anim_start.contains_key(&key) {
-                self.anim_start.insert(key, now_ns);
-                glass.mark_moving(GlassSurfaceId::Drawer(key));
-            }
-        }
+            .map(|d| drawer_key(d.anchor));
+        self.tweens.sync_active(keys, now_ns, |key| {
+            glass.mark_moving(GlassSurfaceId::Drawer(key));
+        });
     }
 
     pub fn step_animations(
@@ -142,23 +155,10 @@ impl DrawersController {
         now_ns: u64,
         glass: &mut GlassOwnership,
         mut next_chrome_rev: impl FnMut() -> u64,
-    ) -> HashMap<u32, f32> {
-        let mut progress = HashMap::new();
-        let mut finished = Vec::new();
-        for (&key, &start_ns) in &self.anim_start {
-            let elapsed = now_ns.saturating_sub(start_ns);
-            if elapsed >= DRAWER_ANIM_DURATION_NS {
-                progress.insert(key, 1.0);
-                finished.push(key);
-            } else {
-                progress.insert(key, CAPY_TOKENS.motion.ease_out.sample(elapsed as f32 / DRAWER_ANIM_DURATION_NS as f32));
-            }
-        }
-        for key in finished {
-            self.anim_start.remove(&key);
+    ) {
+        self.tweens.step(now_ns, |key| {
             glass.mark_settled(GlassSurfaceId::Drawer(key), next_chrome_rev());
-        }
-        progress
+        });
     }
 }
 
@@ -180,7 +180,7 @@ fn resolve_drawer_frame<'a>(ctx: &'a CapyCtx<'_>, key: u32) -> Option<ResolvedDr
     let drawer = find_drawer(snapshot, key)?;
     let theme = &f.tokens;
     let target_placement = resolve_drawer_placement(drawer, layout, f.viewport, theme)?;
-    let progress = f.drawer_progress.get(&key).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+    let progress = ctx.state().drawers.progress(key).clamp(0.0, 1.0);
     let placement = if progress < 0.999 {
         let closed = target_placement.closed();
         target_placement.interpolate_from(&closed, progress)
@@ -331,26 +331,25 @@ impl DrawerComponent {
                 let body = Rect::new(col_bounds.x, py + theme.drawer_title_gap, col_bounds.width, (per_h - theme.drawer_title_gap - theme.spacing.xs).max(0.0));
                 if body.width >= 4.0 && body.height >= 4.0 {
                     let mut panel_ctx = PanelContentContext {
+                        painter: SubtreePainter {
+                            tokens: &theme.ctk,
+                            colors,
+                            tx,
+                            clip,
+                            effect: f.zen_effect,
+                            interactive: !df.animating,
+                            out,
+                        },
                         panel: *panel,
                         snapshot: df.snapshot,
-                        colors,
                         theme,
-                        tx,
-                        clip,
-                        effect: f.zen_effect,
-                        interactive: !df.animating,
                         optimistic_sdr: f.panel_input.optimistic_sdr,
                         panel_scroll_offset: 0.0,
                         slider_overrides: Vec::new(),
                         allocator: &s.allocator,
-                        out,
                         a11y: drawer_a11y,
-                        scroll_bindings: &mut self.panel_output.scroll_bindings,
-                        slider_bindings: &mut self.panel_output.slider_bindings,
                         requested_thumbnails: &mut self.panel_output.requested_thumbnails,
-                        layer_row_transforms: &mut self.panel_output.layer_row_transforms,
                         navigator_overviews: &mut self.panel_output.navigator_overviews,
-                        inline_rename_rect: &mut self.panel_output.inline_rename_rect,
                         inventory: None,
                         visible_clip: body,
                         active_scroll_y: 0.0,

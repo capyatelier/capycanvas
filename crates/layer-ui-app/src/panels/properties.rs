@@ -6,7 +6,7 @@ use layer_ui::{
     PanelScrollMeasurement, PropertyKind, UiAction,
 };
 use ctk_scene::{Radii, Rect, TextAlign};
-use ctk::{EventResponse, PointerEvent, PointerPhase, ScrollView, SliderGroup, ToggleSwitch, WidgetStyle};
+use ctk::{EventResponse, PointerEvent, PointerPhase, ScrollView, SliderGroup, SubtreePaint, ToggleSwitch, WidgetStyle};
 use crate::SliderId;
 
 use crate::a11y::CURVE_PLOT_BASE;
@@ -107,9 +107,10 @@ impl PanelView for PropertiesPanel {
         &mut self,
         event: &PointerEvent,
         hit: Option<&HitTarget>,
+        hit_rect: Rect,
         ctx: &mut PanelEventCtx<'_>,
     ) -> EventResponse<AppMsg> {
-        if let Some(resp) = handle_slider_group_pointer(&mut self.sliders, event, hit, ctx) {
+        if let Some(resp) = handle_slider_group_pointer(&mut self.sliders, event, hit, hit_rect, ctx) {
             return resp;
         }
         match event.phase {
@@ -118,17 +119,16 @@ impl PanelView for PropertiesPanel {
                     layer_id,
                     key,
                     epoch,
-                    rect,
                     ..
                 }) = hit
                 {
-                    let point = [event.pos[0] - rect.x, event.pos[1] - rect.y];
-                    let extent = [rect.width.max(1.0), rect.height.max(1.0)];
+                    let point = [event.pos[0] - hit_rect.x, event.pos[1] - hit_rect.y];
+                    let extent = [hit_rect.width.max(1.0), hit_rect.height.max(1.0)];
                     self.curve_drag = Some(CurveDrag {
                         layer_id: *layer_id,
                         key: key.clone(),
                         epoch: *epoch,
-                        rect: *rect,
+                        rect: hit_rect,
                     });
                     return EventResponse::action(AppMsg::Ui(UiAction::CurveEditor {
                         target: CurveEditorTarget::Effect {
@@ -417,7 +417,6 @@ pub fn paint_properties_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
                                 key: control.key.clone(),
                                 label: control.label.clone(),
                                 epoch,
-                                rect: world_r,
                             },
                         );
                     }

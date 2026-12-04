@@ -34,7 +34,7 @@ use ctk::{
 use crate::SliderId;
 
 use crate::header::resolve_header_geometry;
-use crate::hit::{HitTarget, SceneHits};
+use crate::hit::{HitTarget, SceneHits, hit_test_scroll};
 use crate::host::DirectGestureBinding;
 use crate::panel_ctx::{
     PanelContentContext, resolve_slider_fill_and_text, resolve_slider_position,
@@ -182,10 +182,9 @@ pub trait PanelView: Send {
     }
 
     fn active_direct_gesture(&self) -> Option<DirectGestureBinding> {
-        if let Some(binding) = self.slider_group().and_then(slider_direct_gesture) {
-            return Some(binding);
-        }
-        self.scroll_view().and_then(scroll_direct_gesture)
+        self.slider_group()
+            .and_then(SliderGroup::direct_gesture)
+            .or_else(|| self.scroll_view().and_then(ScrollView::direct_gesture))
     }
 
     fn paint_group_body(
@@ -202,10 +201,11 @@ pub trait PanelView: Send {
         &mut self,
         event: &PointerEvent,
         hit: Option<&HitTarget>,
+        hit_rect: Rect,
         ctx: &mut PanelEventCtx<'_>,
     ) -> EventResponse<AppMsg> {
         if let Some(sg) = self.slider_group_mut() {
-            if let Some(resp) = handle_slider_group_pointer(sg, event, hit, ctx) {
+            if let Some(resp) = handle_slider_group_pointer(sg, event, hit, hit_rect, ctx) {
                 return resp;
             }
         }
@@ -509,41 +509,18 @@ impl PanelRegistry {
     }
 }
 
-pub fn slider_direct_gesture(sliders: &AppSliderGroup) -> Option<DirectGestureBinding> {
-    sliders
-        .controller()
-        .active_drag_info()
-        .map(|(transform_id, track, vertical)| DirectGestureBinding::SliderThumb {
-            transform_id,
-            track,
-            vertical,
-        })
-}
-
-pub fn scroll_direct_gesture(scroll: &ScrollView<AppMsg>) -> Option<DirectGestureBinding> {
-    let (key, transform_id, origin_y, start_offset_y, max_scroll_y, slop_cleared) =
-        scroll.active_drag_info()?;
-    Some(DirectGestureBinding::Scroll {
-        key,
-        transform_id,
-        origin_y,
-        start_offset_y,
-        max_scroll_y,
-        slop_cleared,
-    })
-}
-
 pub fn handle_slider_group_pointer(
     sliders: &mut AppSliderGroup,
     event: &PointerEvent,
     hit: Option<&HitTarget>,
+    hit_rect: Rect,
     ctx: &mut PanelEventCtx<'_>,
 ) -> Option<EventResponse<AppMsg>> {
     let slider_hit = match hit {
         Some(HitTarget::Slider {
             id,
             transform_id,
-            track,
+            track_offset,
             vertical,
             numeric,
             value,
@@ -551,7 +528,7 @@ pub fn handle_slider_group_pointer(
         }) => Some(SliderHit {
             id,
             transform_id: *transform_id,
-            track: *track,
+            track: track_offset.translate(hit_rect.x, hit_rect.y),
             vertical: *vertical,
             value: *value,
             meta: numeric,
@@ -649,15 +626,17 @@ pub fn handle_scroll_view_pointer(
     let (area, tap_msg) = if event.phase == PointerPhase::Down {
         match hit {
             Some(HitTarget::ScrollArea {
-                scroll_id,
+                key,
                 transform_id,
                 max_scroll_y,
-                ..
-            }) => (Some((*scroll_id, *transform_id, *max_scroll_y)), None),
+            }) => (
+                ctx.property_nodes
+                    .scroll_binding(*key)
+                    .map(|b| (b.scroll_id, *transform_id, *max_scroll_y)),
+                None,
+            ),
             Some(HitTarget::ActionButton { action } | HitTarget::CircleActionButton { action }) => {
-                let area = ctx
-                    .hits
-                    .hit_test_scroll(event.pos)
+                let area = hit_test_scroll(ctx.hits, event.pos)
                     .filter(|(_, key, ..)| *key == scroll.key())
                     .map(|(_, _, sid, tx, max_y, _)| (sid, tx, max_y));
                 (area, Some(AppMsg::Ui(action.clone())))

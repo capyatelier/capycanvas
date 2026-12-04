@@ -60,6 +60,45 @@ pub struct PointerEvent {
     pub now_ns: u64,
 }
 
+impl PointerEvent {
+    pub const fn cancel(pos: [f32; 2], viewport: [f32; 2], now_ns: u64) -> Self {
+        Self { source: PointerSource::Mouse { button: MouseButton::Primary }, phase: PointerPhase::Cancel, pos, viewport, now_ns }
+    }
+
+    pub const fn leave(viewport: [f32; 2], now_ns: u64) -> Self {
+        Self { source: PointerSource::Mouse { button: MouseButton::Primary }, phase: PointerPhase::Leave, pos: [0.0, 0.0], viewport, now_ns }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClickRecord<T> { target: T, pos: [f32; 2], time_ns: u64 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct DoubleClickTracker<T = ()> {
+    last: Option<ClickRecord<T>>,
+    max_interval_ns: u64,
+    max_distance: f32,
+}
+
+impl<T> Default for DoubleClickTracker<T> {
+    fn default() -> Self { Self::new() }
+}
+
+impl<T> DoubleClickTracker<T> {
+    pub const fn new() -> Self { Self { last: None, max_interval_ns: DEFAULT_DOUBLE_CLICK_NS, max_distance: DEFAULT_DOUBLE_CLICK_DIST } }
+    pub fn clear(&mut self) { self.last = None; }
+
+    pub fn record(&mut self, target: T, pos: [f32; 2], now_ns: u64) -> bool where T: PartialEq {
+        let is_double = self.last.as_ref().is_some_and(|prev| {
+            prev.target == target
+                && now_ns.saturating_sub(prev.time_ns) <= self.max_interval_ns
+                && (pos[0] - prev.pos[0]).hypot(pos[1] - prev.pos[1]) <= self.max_distance
+        });
+        self.last = (!is_double).then_some(ClickRecord { target, pos, time_ns: now_ns });
+        is_double
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollInput {
     pub pos: [f32; 2],

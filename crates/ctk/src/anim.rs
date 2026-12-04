@@ -71,6 +71,60 @@ impl Transition {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct EntranceTweens<K> {
+    active: Vec<(K, u64)>,
+    values: Vec<(K, f32)>,
+    duration_ns: u64,
+    curve: Curve,
+}
+
+impl<K: Copy + Eq> EntranceTweens<K> {
+    pub const fn new(duration_ns: u64, curve: Curve) -> Self {
+        Self { active: Vec::new(), values: Vec::new(), duration_ns, curve }
+    }
+
+    pub fn has_active(&self) -> bool { !self.active.is_empty() }
+
+    pub fn progress(&self, key: K) -> f32 {
+        self.values.iter().find_map(|&(k, p)| (k == key).then_some(p)).unwrap_or(1.0)
+    }
+
+    pub fn sync_active<I>(&mut self, keys: I, now_ns: u64, mut on_start: impl FnMut(K))
+    where I: IntoIterator<Item = K>, I::IntoIter: Clone {
+        let iter = keys.into_iter();
+        if iter.clone().next().is_none() {
+            self.active.clear();
+            self.values.clear();
+            return;
+        }
+        self.active.retain(|&(k, _)| iter.clone().any(|active| active == k));
+        self.values.retain(|&(k, _)| iter.clone().any(|active| active == k));
+        for key in iter {
+            if !self.active.iter().any(|&(k, _)| k == key) {
+                self.active.push((key, now_ns));
+                on_start(key);
+            }
+        }
+    }
+
+    pub fn step(&mut self, now_ns: u64, mut on_finish: impl FnMut(K)) {
+        self.values.clear();
+        let mut idx = 0;
+        while idx < self.active.len() {
+            let (key, start_ns) = self.active[idx];
+            let elapsed = now_ns.saturating_sub(start_ns);
+            if elapsed >= self.duration_ns {
+                self.active.remove(idx);
+                on_finish(key);
+            } else {
+                self.values.push((key, self.curve.sample(elapsed as f32 / self.duration_ns as f32)));
+                idx += 1;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +137,24 @@ mod tests {
         let expected_mid = 1.0 - 0.5_f32.powi(3);
         assert!((Curve::EASE_OUT_CUBIC.sample(0.5) - expected_mid).abs() < 1e-5);
         assert!(Curve::SPRING.sample(0.5) > 0.5);
+    }
+
+    #[test]
+    fn entrance_tweens_track_start_progress_removal_and_settlement() {
+        let mut tweens = EntranceTweens::new(200, Curve::EASE_OUT_CUBIC);
+        let mut started = Vec::new();
+        let mut finished = Vec::new();
+        tweens.sync_active([1u32, 2u32], 1_000, |k| started.push(k));
+        assert_eq!(started, vec![1, 2]);
+        assert!(tweens.has_active());
+        tweens.step(1_100, |k| finished.push(k));
+        assert!((tweens.progress(1) - Curve::EASE_OUT_CUBIC.sample(0.5)).abs() < 1e-5);
+        assert!(finished.is_empty());
+        tweens.sync_active([1u32], 1_150, |k| started.push(k));
+        assert_eq!(tweens.progress(2), 1.0);
+        tweens.step(1_200, |k| finished.push(k));
+        assert_eq!(finished, vec![1]);
+        assert!(!tweens.has_active());
+        assert_eq!(tweens.progress(1), 1.0);
     }
 }

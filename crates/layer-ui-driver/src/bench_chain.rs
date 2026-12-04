@@ -1713,7 +1713,7 @@ impl layer_render::CanvasRenderer for DummyCanvas {
 fn stroke_ellipse_stays_inside_fitted_photo_and_clear_of_chrome_at_1x_and_2x() {
     use layer_ui_owner::owner::logical_work_area;
     use layer_ui::Camera;
-    use layer_ui_app::g0_benchmark_scene;
+    use crate::bench_scenes::g0_benchmark_scene;
 
     let doc = [9504u32, 6336u32];
     let mut layout = layer_ui::WorkspacePreset::initial(layer_ui::Platform::Gtk, false)

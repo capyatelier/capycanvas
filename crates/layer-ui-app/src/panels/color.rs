@@ -8,9 +8,7 @@ use layer_ui::{
 };
 use ctk_scene::{Rect, TextAlign};
 use ctk::{
-    Span, place,
-    DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, EventResponse, PointerEvent,
-    PointerPhase,
+    DoubleClickTracker, EventResponse, PointerEvent, PointerPhase, Span, SubtreePaint, place,
 };
 
 use crate::a11y::{COLOR_WHEEL_NODE_ID, HDR_ARC_NODE_ID};
@@ -30,7 +28,7 @@ enum ColorDrag {
 
 pub struct ColorPanel {
     drag: Option<ColorDrag>,
-    last_arc_click: Option<(u64, [f32; 2])>,
+    last_arc_click: DoubleClickTracker,
     pending_release_seq: Option<u64>,
 }
 
@@ -38,7 +36,7 @@ impl ColorPanel {
     pub fn new() -> Self {
         Self {
             drag: None,
-            last_arc_click: None,
+            last_arc_click: DoubleClickTracker::new(),
             pending_release_seq: None,
         }
     }
@@ -75,23 +73,30 @@ impl PanelView for ColorPanel {
         &mut self,
         event: &PointerEvent,
         hit: Option<&HitTarget>,
+        hit_rect: Rect,
         ctx: &mut PanelEventCtx<'_>,
     ) -> EventResponse<AppMsg> {
         match event.phase {
             PointerPhase::Down => {
                 if let Some(HitTarget::ColorWheelStage {
-                    stage_rect,
                     stage_size,
-                    wheel_rect,
+                    wheel_offset,
                     wheel_size,
                     shape,
                     hdr_range,
                     hdr_sensitive,
                 }) = hit
                 {
+                    let stage_rect = hit_rect;
+                    let wheel_rect = Rect::new(
+                        hit_rect.x + wheel_offset[0],
+                        hit_rect.y + wheel_offset[1],
+                        *wheel_size,
+                        *wheel_size,
+                    );
                     let wheel_pt = [event.pos[0] - wheel_rect.x, event.pos[1] - wheel_rect.y];
                     if let Some(part) = ColorWheelGeometry::new(*wheel_size).and_then(|g| g.hit_shape(wheel_pt, *shape)) {
-                        self.drag = Some(ColorDrag::Wheel { wheel_rect: *wheel_rect, size: *wheel_size, part });
+                        self.drag = Some(ColorDrag::Wheel { wheel_rect, size: *wheel_size, part });
                         self.pending_release_seq = None;
                         return EventResponse::action(AppMsg::Ui(UiAction::ColorContact { phase: ContactPhase::Down }))
                             .with_msg(AppMsg::Ui(UiAction::Color { action: ColorAction::PickWheel { part, point: wheel_pt, size: *wheel_size } }))
@@ -102,18 +107,12 @@ impl PanelView for ColorPanel {
                     {
                         let stage_pt = [event.pos[0] - stage_rect.x, event.pos[1] - stage_rect.y];
                         if let Some(arc) = HdrIntensityArc::new(*stage_size).filter(|a| a.contains(stage_pt)) {
-                            let arc_double = self.last_arc_click.is_some_and(|(prev_ns, prev_pos)| {
-                                event.now_ns.saturating_sub(prev_ns) <= DEFAULT_DOUBLE_CLICK_NS
-                                    && (event.pos[0] - prev_pos[0]).hypot(event.pos[1] - prev_pos[1]) <= DEFAULT_DOUBLE_CLICK_DIST
-                            });
-                            if arc_double {
-                                self.last_arc_click = None;
+                            if self.last_arc_click.record((), event.pos, event.now_ns) {
                                 return EventResponse::action(AppMsg::Ui(UiAction::ColorContact { phase: ContactPhase::Down }))
                                     .with_msg(AppMsg::Ui(UiAction::Color { action: ColorAction::HdrIntensity { stops: 0.0 } }))
                                     .with_msg(AppMsg::Ui(UiAction::ColorContact { phase: ContactPhase::Up }));
                             }
-                            self.last_arc_click = Some((event.now_ns, event.pos));
-                            self.drag = Some(ColorDrag::HdrArc { stage_rect: *stage_rect, size: *stage_size, range });
+                            self.drag = Some(ColorDrag::HdrArc { stage_rect, size: *stage_size, range });
                             self.pending_release_seq = None;
                             return EventResponse::action(AppMsg::Ui(UiAction::ColorContact { phase: ContactPhase::Down }))
                                 .with_msg(AppMsg::Ui(UiAction::Color { action: ColorAction::HdrIntensity { stops: arc.value(stage_pt, range) } }))
@@ -181,7 +180,7 @@ fn paint_hdr_swatch(
     headroom: f32,
     rendition: layer_core::color::hdr::SdrRendition,
 ) {
-    ctx.out.list.push(color_control_cmd(
+    let cmd = color_control_cmd(
         rect,
         ColorControlKind::HdrSwatch,
         [
@@ -191,7 +190,8 @@ fn paint_hdr_swatch(
         ctx.tx,
         Some(ctx.clip),
         ctx.effect,
-    ));
+    );
+    ctx.push_cmd(cmd);
 }
 
 fn paint_color_marker(
@@ -259,9 +259,8 @@ pub fn paint_color_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
             true,
             None,
             HitTarget::ColorWheelStage {
-                stage_rect: stage_r,
                 stage_size: size,
-                wheel_rect: wheel_r,
+                wheel_offset: [wheel_r.x - stage_r.x, wheel_r.y - stage_r.y],
                 wheel_size: wheel_r.width,
                 shape: colors_state.shape,
                 hdr_range,
@@ -290,14 +289,15 @@ pub fn paint_color_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         }
     }
 
-    ctx.out.list.push(color_control_cmd(
+    let wheel_cmd = color_control_cmd(
         wheel_r,
         ColorControlKind::Wheel,
         [hue, shape_id, gain, headroom, ok[0], ok[1], ok[2], ok[3], rendition.exposure, rendition.headroom, 1.0, 0.0],
         ctx.tx,
         Some(ctx.clip),
         ctx.effect,
-    ));
+    );
+    ctx.push_cmd(wheel_cmd);
     ctx.record(ElementKind::CustomDrawing, wheel_r, None);
 
     if let Some(geom) = ColorWheelGeometry::new(wheel_r.width) {
@@ -322,7 +322,7 @@ pub fn paint_color_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
     {
         let base_lin = linear_srgb_from_rgb_color(colors_state.picker_base());
         let shift = if headroom > 0.0 && headroom <= 1.0 { rendition.exposure } else { 0.0 };
-        ctx.out.list.push(color_control_cmd(
+        let arc_cmd = color_control_cmd(
             stage_r,
             ColorControlKind::HdrArc,
             [
@@ -332,7 +332,8 @@ pub fn paint_color_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
             ctx.tx,
             Some(ctx.clip),
             ctx.effect,
-        ));
+        );
+        ctx.push_cmd(arc_cmd);
         let tick = arc.zero_tick(range);
         let tick_cx = origin_x + (tick[0][0] + tick[1][0]) * 0.5;
         let tick_cy = origin_y + (tick[0][1] + tick[1][1]) * 0.5;

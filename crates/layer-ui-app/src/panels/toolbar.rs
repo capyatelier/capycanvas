@@ -2,8 +2,11 @@ use layer_ui::{
     Axis, DockLayout, GroupPlacement, Panel, PanelScrollMeasurement, ToolOption, ToolOptionsStyle,
     ToolbarControl, UiAction, UiSnapshot, tool_options_layout,
 };
-use ctk_scene::{ClipNode, Radii, Rect, TextAlign};
-use ctk::{EventResponse, PointerEvent, PointerPhase, SliderGroup, SliderStyle, Span, place};
+use ctk_scene::{Radii, Rect, TextAlign};
+use ctk::{
+    EventResponse, GripDots, PointerEvent, PointerPhase, SliderGroup, SliderStyle, Span,
+    SubtreePaint, place,
+};
 
 use crate::SliderId;
 use crate::inventory::ElementKind;
@@ -20,7 +23,6 @@ use crate::panels::{
     handle_action_button_pointer, handle_slider_group_pointer,
 };
 use crate::theme::bounds_to_rect;
-use crate::workspace::{GripDotsStyle, paint_grip_dots};
 
 pub const TOOLBAR_DEPS: PanelDeps = PanelDeps::COMMANDS
     .union(PanelDeps::BRUSH_STATE)
@@ -85,9 +87,10 @@ impl PanelView for ToolbarPanel {
         &mut self,
         event: &PointerEvent,
         hit: Option<&HitTarget>,
+        hit_rect: Rect,
         ctx: &mut PanelEventCtx<'_>,
     ) -> EventResponse<AppMsg> {
-        if let Some(resp) = handle_slider_group_pointer(&mut self.sliders, event, hit, ctx) {
+        if let Some(resp) = handle_slider_group_pointer(&mut self.sliders, event, hit, hit_rect, ctx) {
             return resp;
         }
         if event.phase == PointerPhase::Down {
@@ -182,26 +185,10 @@ pub fn paint_toolbar_tiles(
     if let Some(grip) = tile_layout.grip {
         let gr = Rect::new(body.x + grip.x, body.y + grip.y, grip.width, grip.height);
         if !gr.is_empty() {
-            paint_grip_dots(
-                gr,
-                GripDotsStyle {
-                    axis: group.axis,
-                    color: ctx.colors.secondary_text.0,
-                    tx: ctx.tx,
-                    clip: Some(ctx.clip),
-                    effect: ctx.effect,
-                },
-                &theme,
-                &mut ctx.out.list,
-            );
-            if ctx.interactive {
-                ctx.out.hits.push(
-                    gr,
-                    true,
-                    None,
-                    HitTarget::GroupGrip { group: group.id, panel: group.active, transform_id: ctx.tx },
-                );
-            }
+            let dot_color = ctx.colors.secondary_text.with_alpha(theme.grip_dot_alpha);
+            ctx.paint_widget(&mut GripDots::new(gr, group.axis == Axis::Vertical, dot_color, theme.grip_dot_radius, theme.grip_dot_spacing), ctx.tx, ctx.clip);
+            let tx = ctx.tx;
+            ctx.push_hit(gr, None, HitTarget::GroupGrip { group: group.id, panel: group.active, transform_id: tx });
         }
     }
     true
@@ -264,7 +251,7 @@ pub fn paint_toolbar_tool_options(
                 let track_r = Rect::new(r.x + lw + theme.spacing.sm, r.y + (r.height - track_h) * 0.5, (r.width - lw - 44.0).max(24.0), track_h);
                 let thumb_tx = ctx.slider_thumb(&slider_id, ctx.tx, track_r, false, fill);
                 ctx.quad(track_r, track_h * 0.5, ctx.colors.control_fill.0, ctx.tx, ctx.clip);
-                let track_clip = ctx.out.clips.push(ClipNode { parent: Some(ctx.clip), rect: track_r, radii: Radii::uniform(track_h * 0.5), transform: ctx.tx });
+                let track_clip = ctx.push_clip(Some(ctx.clip), track_r, Radii::uniform(track_h * 0.5), ctx.tx);
                 ctx.quad(Rect::new(track_r.x - track_r.width, track_r.y, track_r.width, track_r.height), track_h * 0.5, ctx.colors.accent.0, thumb_tx, track_clip);
                 let vr = Rect::new(track_r.max_x() + theme.spacing.sm, r.y + (r.height - theme.typography.body.line_height) * 0.5, 36.0, theme.typography.body.line_height);
                 ctx.text(text.as_str(), vr, theme.typography.sm.size, ctx.colors.secondary_text.0, theme.typography.body.weight, TextAlign::End, Some(1), ctx.tx, ctx.clip);

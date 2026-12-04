@@ -1,9 +1,9 @@
 use layer_ui::{Panel, PanelScrollMeasurement};
 use ctk_scene::{Rect, TextAlign};
-use ctk::{Grid, ScrollView, Span, place};
+use ctk::{Grid, ScrollView, Span, SubtreePaint, place};
 
 use crate::inventory::ElementKind;
-use crate::panel_ctx::{PanelContentContext, paint_separator_line, scroll_keys};
+use crate::panel_ctx::{PanelContentContext, scroll_keys};
 use crate::panels::{AppMsg, PanelDeps, PanelMeasureContext, PanelView};
 
 pub struct StatsPanel {
@@ -90,7 +90,7 @@ pub fn paint_stats_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         y += theme.stats_row_height;
     }
 
-    paint_separator_line(ctx, Rect::new(viewport.x, y, inner_w, theme.spacing.separator), scroll_tx, scroll_clip);
+    ctx.separator(Rect::new(viewport.x, y, inner_w, theme.spacing.separator), scroll_tx, scroll_clip);
     y += 7.0;
 
     let mem_title = stats_opt
@@ -117,7 +117,7 @@ pub fn paint_stats_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
         }
     }
 
-    paint_separator_line(ctx, Rect::new(viewport.x, y, inner_w, theme.spacing.separator), scroll_tx, scroll_clip);
+    ctx.separator(Rect::new(viewport.x, y, inner_w, theme.spacing.separator), scroll_tx, scroll_clip);
     y += 7.0;
 
     let rec_r = Rect::new(viewport.x, y, inner_w, theme.control_height);

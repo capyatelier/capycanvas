@@ -4,7 +4,7 @@ use ctk_scene::{DrawCmd, EffectId, Rect, SceneTransaction, ScrollId, TransformId
 
 use crate::anim::{AnimProp, Curve, Transition};
 use crate::component::slider_fraction;
-use crate::dispatch::DEFAULT_DRAG_SLOP;
+use crate::dispatch::{DEFAULT_DRAG_SLOP, Effect};
 use crate::sliders::{ScrollAreaKey, slider_thumb_offset};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -300,6 +300,18 @@ impl CompositorMotionState {
 
     pub fn clear_all_local_offsets(&mut self) {
         self.local_offsets.clear();
+    }
+
+    pub fn apply_effects(&mut self, effects: &[Effect]) {
+        for effect in effects {
+            match *effect {
+                Effect::ScrollTo(..) => {}
+                Effect::CancelFling(key) => self.cancel_scroll_fling(key),
+                Effect::OverrideTransform(tx, offset) => self.set_local_offset(tx, offset),
+                Effect::ClearOverride(tx) => self.clear_local_offset(tx),
+                Effect::StartFling(fling) => self.start_scroll_fling(fling),
+            }
+        }
     }
 
     pub fn sync_from(&mut self, other: &CompositorMotionState) {
