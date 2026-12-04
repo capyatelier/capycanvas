@@ -37,12 +37,12 @@ impl PanelModule for BrushesPanel {
         let snapshot = ctx.snapshot;
         let (groups, subtools) =
             (&snapshot.brush.tool_set.groups, &snapshot.brush.tool_set.subtools);
-        if body.width < 24.0 || body.height < 24.0 {
+        if body.width < MIN_BODY_SIZE || body.height < MIN_BODY_SIZE {
             declare_tool_set(ctx, groups, subtools, &[]);
             return;
         }
         let m = ctx.theme.metrics;
-        let inset = Span::inset(m.spacing.panel_inset, 16.0);
+        let inset = Span::inset(m.spacing.panel_inset, MIN_VIEWPORT_SIZE);
         let list_vp = place(body, inset, inset);
         let cols = if groups.is_empty() {
             1
@@ -74,7 +74,11 @@ impl PanelModule for BrushesPanel {
             if !groups.is_empty() && !subtools.is_empty() {
                 let sep = place(
                     list_vp,
-                    Span::Fill { before: m.spacing.sm, after: m.spacing.lg - m.spacing.sm, min: 4.0 },
+                    Span::Fill {
+                        before: m.spacing.sm,
+                        after: m.spacing.lg - m.spacing.sm,
+                        min: SEPARATOR_MIN_WIDTH,
+                    },
                     Span::start(groups_h - m.spacing.pad_compact, m.spacing.separator),
                 );
                 ctx.separator(sep, CapySeparator::Border);

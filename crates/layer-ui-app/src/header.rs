@@ -20,6 +20,7 @@ use layer_ui::{
 use layer_ui_kit::components::surface::{
     GlassState, header_centered_text, header_fallback_surface, header_icon, header_pill, zen_button,
 };
+use layer_ui_kit::metrics::header::*;
 use layer_ui_kit::{
     CAPY_METRICS, CapyButton, CapyMetrics, CapySurface, CapyTabBar, CapyWindowControl,
     bounds_to_rect,
@@ -66,9 +67,9 @@ pub fn window_control_labels(localizer: &Localizer) -> WindowControlLabels<Arc<s
 
 pub fn window_control_metrics(size: HeaderSize) -> WindowControlMetrics {
     let icon_size = match size {
-        HeaderSize::Small => 16.0,
-        HeaderSize::Medium => 20.0,
-        HeaderSize::Large => 24.0,
+        HeaderSize::Small => WINDOW_CONTROL_ICON_SMALL,
+        HeaderSize::Medium => WINDOW_CONTROL_ICON_MEDIUM,
+        HeaderSize::Large => WINDOW_CONTROL_ICON_LARGE,
     };
     WindowControlMetrics {
         tile: size.tile(), margin: size.item_gap(), icon_size, spacing: WINDOW_CONTROL_SPACING,
@@ -119,7 +120,10 @@ impl HeaderComponent {
             if !strip.is_empty() { out.hit_unconditional(strip, HitTarget::HeaderDragRegion); }
             let inset = m.header_fallback_inset;
             let fallback_rect = Rect::new(
-                inset, inset, (f.viewport[0] - inset * 2.0).max(64.0), m.header_fallback_height,
+                inset,
+                inset,
+                (f.viewport[0] - inset * 2.0).max(FALLBACK_MIN_WIDTH),
+                m.header_fallback_height,
             );
             header_fallback_surface(out, &f.theme, fallback_rect);
             union_non_empty(fallback_rect, paint_window_controls(out, f, header_size, true))
@@ -200,7 +204,8 @@ fn active_document_title(snapshot: &UiSnapshot) -> String {
 }
 
 fn workspace_item_width(name: &str, m: &CapyMetrics) -> f32 {
-    (name.chars().count() as f32 * m.header_menu_char_width + 18.0).clamp(48.0, 130.0)
+    (name.chars().count() as f32 * m.header_menu_char_width + WORKSPACE_ITEM_PAD)
+        .clamp(WORKSPACE_ITEM_MIN_WIDTH, WORKSPACE_ITEM_MAX_WIDTH)
 }
 
 fn menu_item_width(label: &str, m: &CapyMetrics) -> f32 {
@@ -350,7 +355,8 @@ fn paint_header_into(
                     class: CapyButton::Ghost, rect, compact,
                     compact_icon: m.icons.menu, compact_icon_size: size.icon() as f32,
                     compact_inset: m.spacing.lg, compact_min_size: m.icon.chevron,
-                    pad: m.header_menu_bar_pad, gap: m.header_menu_bar_gap, min_item_width: 24.0,
+                    pad: m.header_menu_bar_pad, gap: m.header_menu_bar_gap,
+                    min_item_width: MENU_BAR_MIN_ITEM_WIDTH,
                     labels: &labels, raw_widths: &raw_widths, emit_hits: !zen_mode,
                 }
                 .paint(
@@ -371,16 +377,31 @@ fn paint_header_into(
                     };
                     let label = loc.text(ws_msg);
                     header_centered_text(
-                        out, theme, rect, 12.0, label.as_ref(), m.typography.label.size, false,
+                        out,
+                        theme,
+                        rect,
+                        WORKSPACE_TITLE_INSET,
+                        label.as_ref(),
+                        m.typography.label.size,
+                        false,
                     );
                 } else {
                     let active_idx = snapshot.layout.workspace_id.as_deref()
                         .and_then(|id| switcher.iter().position(|c| c.id == id));
                     PillStrip {
-                        class: CapyButton::Pill, rect, pad: m.spacing.sm, gap: m.spacing.sm,
-                        vertical_inset: m.spacing.md, min_pill_height: 20.0, min_item_width: 24.0,
-                        min_avail_width: 24.0, text_pad_x: m.spacing.sm, min_text_width: 12.0,
-                        count: switcher.len(), active_idx, emit_hits: !zen_mode,
+                        class: CapyButton::Pill,
+                        rect,
+                        pad: m.spacing.sm,
+                        gap: m.spacing.sm,
+                        vertical_inset: m.spacing.md,
+                        min_pill_height: PILL_MIN_HEIGHT,
+                        min_item_width: PILL_MIN_ITEM_WIDTH,
+                        min_avail_width: PILL_MIN_AVAIL_WIDTH,
+                        text_pad_x: m.spacing.sm,
+                        min_text_width: PILL_MIN_TEXT_WIDTH,
+                        count: switcher.len(),
+                        active_idx,
+                        emit_hits: !zen_mode,
                     }
                     .paint(
                         out, theme,
@@ -527,7 +548,7 @@ fn declare_a11y(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
 
     if header_children.is_empty() { return; }
     for (id, node) in nodes { out.a11y(None, id, || node); }
-    let header_h = f.header_geometry.map_or(44.0, |g| g.size.height());
+    let header_h = f.header_geometry.map_or(A11Y_FALLBACK_HEIGHT, |g| g.size.height());
     let bounds = AkRect::new(0.0, 0.0, f64::from(f.viewport[0]), f64::from(header_h));
     let header_label = loc.text(MessageId::NATIVE_HEADER_APPLICATION_HEADER);
     out.a11y(Some(DRAWING_WORKSPACE_ROOT_NODE_ID), HEADER_NODE_ID, || {

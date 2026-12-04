@@ -3819,8 +3819,104 @@ fn unrelated_layout_tab_switch_does_not_rebuild_untouched_panel_groups() {
     assert_eq!(revs1[&untouched_id], revs0[&untouched_id], "untouched group {untouched_id} rebuilt on unrelated tab switch");
 }
 
+fn is_policy_const_line(trimmed: &str) -> bool {
+    let rest = trimmed
+        .strip_prefix("pub(crate) ")
+        .or_else(|| trimmed.strip_prefix("pub(super) "))
+        .or_else(|| trimmed.strip_prefix("pub "))
+        .unwrap_or(trimmed);
+    rest.starts_with("const POLICY_")
+}
+
+fn disallowed_float_literals(line: &str) -> Vec<String> {
+    const ALLOW: [&str; 4] = ["0.0", "0.5", "1.0", "2.0"];
+    let trimmed = line.trim();
+    if is_policy_const_line(trimmed) {
+        return Vec::new();
+    }
+    let b = line.as_bytes();
+    let (mut i, mut out) = (0usize, Vec::new());
+    while i < b.len() {
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            break;
+        }
+        if b[i] == b'"' {
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b[i].is_ascii_digit() {
+            let preceded = i > 0
+                && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'.');
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
+                i += 1;
+            }
+            if preceded {
+                continue;
+            }
+            let mut is_float = false;
+            if i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+                is_float = true;
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
+                    i += 1;
+                }
+            }
+            if i < b.len() && matches!(b[i], b'e' | b'E') {
+                let mut j = i + 1;
+                if j < b.len() && matches!(b[j], b'+' | b'-') {
+                    j += 1;
+                }
+                if j < b.len() && b[j].is_ascii_digit() {
+                    is_float = true;
+                    i = j;
+                    while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
+                        i += 1;
+                    }
+                }
+            }
+            if is_float {
+                let raw = &line[start..i];
+                let norm: String = raw.chars().filter(|&c| c != '_').collect();
+                if !ALLOW.contains(&norm.as_str()) {
+                    out.push(norm);
+                }
+                for suffix in ["_f32", "f32", "_f64", "f64"] {
+                    if line[i..].starts_with(suffix) {
+                        i += suffix.len();
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
 #[test]
 fn layer_ui_app_boundary_scan_forbids_raw_style_and_draw_cmds() {
+    assert_eq!(
+        disallowed_float_literals("let x = 12.0 + 0.56 - 4.0_f32 + 1e-4;"),
+        vec!["12.0", "0.56", "4.0", "1e-4"],
+    );
+    assert!(disallowed_float_literals("let x = (a * 0.5 + 1.0 - 2.0).max(0.0);").is_empty());
+    assert!(disallowed_float_literals("let s = \"12.0\"; let t = pair.0 + row2_y;").is_empty());
+    assert!(disallowed_float_literals("const POLICY_SLOP: f32 = 16.0;").is_empty());
+    assert_eq!(disallowed_float_literals("const ROW_HEIGHT: f32 = 24.0;"), vec!["24.0"]);
+
     let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut stack = vec![src_dir];
     let mut files = Vec::new();
@@ -3853,8 +3949,26 @@ fn layer_ui_app_boundary_scan_forbids_raw_style_and_draw_cmds() {
     for path in files {
         let rel = path.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
+        let mut in_cfg_test_mod = false;
+        let mut brace_depth = 0usize;
         for (idx, line) in text.lines().enumerate() {
             let trimmed = line.trim();
+            if trimmed == "#[cfg(test)]" {
+                let next = text.lines().nth(idx + 1).map(str::trim).unwrap_or("");
+                if next.starts_with("mod ") && next.contains('{') {
+                    in_cfg_test_mod = true;
+                    brace_depth = 0;
+                    continue;
+                }
+            }
+            if in_cfg_test_mod {
+                brace_depth += line.bytes().filter(|&b| b == b'{').count();
+                brace_depth = brace_depth.saturating_sub(line.bytes().filter(|&b| b == b'}').count());
+                if brace_depth == 0 && line.contains('}') {
+                    in_cfg_test_mod = false;
+                }
+                continue;
+            }
             for pat in forbidden {
                 if trimmed.contains(pat) {
                     violations.push(format!("{}:{}: forbidden `{pat}`", rel.display(), idx + 1));
@@ -3878,6 +3992,14 @@ fn layer_ui_app_boundary_scan_forbids_raw_style_and_draw_cmds() {
                     "{}:{}: raw RGBA float literal",
                     rel.display(),
                     idx + 1
+                ));
+            }
+            for lit in disallowed_float_literals(line) {
+                violations.push(format!(
+                    "{}:{}: disallowed float literal `{lit}` \
+                     (use layer_ui_kit::metrics or `const POLICY_*`)",
+                    rel.display(),
+                    idx + 1,
                 ));
             }
         }

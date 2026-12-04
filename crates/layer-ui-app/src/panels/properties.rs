@@ -91,18 +91,23 @@ impl PanelModule for PropertiesPanel {
                 _ => m.control_height + m.spacing.md,
             })
             .sum();
-        let h = m.spacing.panel_inset * 2.0 + 22.0 + m.control_height + m.spacing.lg + rows_h;
+        let h = m.spacing.panel_inset * 2.0
+            + MEASURE_TITLE_HEIGHT
+            + m.control_height
+            + m.spacing.lg
+            + rows_h;
         (h, Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        if body.width < 32.0 || body.height < 32.0 {
+        if body.width < MIN_BODY_SIZE || body.height < MIN_BODY_SIZE {
             return;
         }
         let m = ctx.theme.metrics;
         let pad = m.spacing.panel_inset;
-        let inner_w = (body.width - pad * 2.0).max(16.0);
-        let viewport = Rect::new(body.x + pad, body.y + pad, inner_w, (body.height - pad * 2.0).max(16.0));
+        let inner_w = (body.width - pad * 2.0).max(MIN_VIEWPORT_SIZE);
+        let inner_h = (body.height - pad * 2.0).max(MIN_VIEWPORT_SIZE);
+        let viewport = Rect::new(body.x + pad, body.y + pad, inner_w, inner_h);
         let snapshot = ctx.snapshot;
         let props = &snapshot.document.layer_properties;
         let controls_h: f32 = props
@@ -121,10 +126,10 @@ impl PanelModule for PropertiesPanel {
         let row_step = m.control_height + m.spacing.md;
         let has_type_row = !props.layer_type.is_empty() || props.add_filter.is_some();
         let has_action_row = props.pages.len() > 1 || !props.actions.is_empty();
-        let header_h = 24.0
+        let header_h = TITLE_ROW_HEIGHT
             + if has_type_row { row_step } else { 0.0 }
             + if has_action_row { row_step } else { 0.0 };
-        let content_h = (header_h + controls_h + 12.0).max(viewport.height);
+        let content_h = (header_h + controls_h + CONTENT_BOTTOM_PAD).max(viewport.height);
 
         ctx.with_scroll(scroll_keys::PROPERTIES, viewport, content_h, |ctx, _scope| {
             let mut y = viewport.y;
@@ -140,14 +145,18 @@ impl PanelModule for PropertiesPanel {
             };
             let title_r = Rect::new(viewport.x, y, inner_w, m.typography.title.line_height);
             ctx.text(title_r, title, TextRole::Title, TextAlign::Start);
-            y += 24.0;
+            y += TITLE_ROW_HEIGHT;
 
             if has_type_row {
                 let row_h = m.control_height;
-                let btn_w =
-                    if props.add_filter.is_some() { (inner_w * 0.56).clamp(84.0, 148.0) } else { 0.0 };
+                let btn_w = if props.add_filter.is_some() {
+                    (inner_w * ADD_FILTER_WIDTH_RATIO)
+                        .clamp(ADD_FILTER_MIN_WIDTH, ADD_FILTER_MAX_WIDTH)
+                } else {
+                    0.0
+                };
                 if !props.layer_type.is_empty() {
-                    let type_w = (inner_w - btn_w - m.spacing.md).max(24.0);
+                    let type_w = (inner_w - btn_w - m.spacing.md).max(LAYER_TYPE_MIN_WIDTH);
                     let type_r = Rect::new(
                         viewport.x, y + m.spacing.pad_compact, type_w, m.typography.header.line_height,
                     );
@@ -170,18 +179,23 @@ impl PanelModule for PropertiesPanel {
                         .and_then(|id| props.pages.iter().find(|p| p.id == id))
                         .or_else(|| props.pages.first())
                         .map_or("", |p| p.label.as_str());
-                    let pw = (inner_w * 0.45).clamp(64.0, 140.0);
+                    let pw = (inner_w * PAGE_MENU_WIDTH_RATIO)
+                        .clamp(PAGE_MENU_MIN_WIDTH, PAGE_MENU_MAX_WIDTH);
                     ctx.menu_button(Rect::new(x, y, pw, row_h), None, label, None);
                     x += pw + m.spacing.sm;
                 }
                 for act in &props.actions {
-                    let aw = (act.label.len() as f32 * 7.0 + 20.0).clamp(36.0, 110.0);
+                    let aw = (act.label.len() as f32 * ACTION_BTN_CHAR_WIDTH + ACTION_BTN_PAD_X)
+                        .clamp(ACTION_BTN_MIN_WIDTH, ACTION_BTN_MAX_WIDTH);
                     if x + aw > viewport.max_x() {
                         break;
                     }
                     let ar = Rect::new(x, y, aw, row_h);
                     let tr = Rect::new(
-                        ar.x + m.spacing.md, ar.y + m.spacing.md, (ar.width - 12.0).max(8.0), label_h,
+                        ar.x + m.spacing.md,
+                        ar.y + m.spacing.md,
+                        (ar.width - m.spacing.md * 2.0).max(ACTION_BTN_TEXT_MIN_WIDTH),
+                        label_h,
                     );
                     ctx.control_button(ar, act.label.as_str(), tr, true, false);
                     ctx.push_action_hit(ar, UiAction::Effect { action: act.action.clone() });
@@ -217,7 +231,7 @@ impl PanelModule for PropertiesPanel {
                     PropertyKind::Toggle => {
                         let row_h = m.control_height;
                         let on = matches!(control.value, EffectValue::Toggle(true));
-                        let lw = (inner_w - 48.0).max(20.0);
+                        let lw = (inner_w - TOGGLE_TRAIL_RESERVE).max(TOGGLE_LABEL_MIN_WIDTH);
                         let lr = Rect::new(viewport.x, y + m.spacing.md, lw, label_h);
                         ctx.text(lr, control.label.as_str(), TextRole::Body, TextAlign::Start);
                         let sw_r = Rect::new(
@@ -243,12 +257,13 @@ impl PanelModule for PropertiesPanel {
                         let idx = match control.value { EffectValue::Choice(i) => i as usize, _ => 0 };
                         let chosen =
                             options.get(idx).or_else(|| options.first()).map_or("", |s| s.as_ref());
-                        let label_w = (inner_w * 0.42).clamp(48.0, 108.0);
+                        let label_w = (inner_w * CHOICE_LABEL_RATIO)
+                            .clamp(CHOICE_LABEL_MIN_WIDTH, CHOICE_LABEL_MAX_WIDTH);
                         let lr = Rect::new(viewport.x, y + m.spacing.md, label_w, label_h);
                         ctx.text(lr, control.label.as_str(), TextRole::Body, TextAlign::Start);
                         let dd_r = Rect::new(
                             viewport.x + label_w + m.spacing.sm, y,
-                            (inner_w - label_w - m.spacing.sm).max(40.0), row_h,
+                            (inner_w - label_w - m.spacing.sm).max(CHOICE_MENU_MIN_WIDTH), row_h,
                         );
                         let next_idx = if options.is_empty() { 0 } else { (idx + 1) % options.len() };
                         let action = (!control.disabled && layer_id != 0 && options.len() > 1).then(|| {
@@ -273,7 +288,7 @@ impl PanelModule for PropertiesPanel {
                     }
                     PropertyKind::Color { .. } => {
                         let row_h = m.control_height;
-                        let lw = (inner_w - 48.0).max(24.0);
+                        let lw = (inner_w - COLOR_TRAIL_RESERVE).max(COLOR_LABEL_MIN_WIDTH);
                         let lr = Rect::new(viewport.x, y + m.spacing.md, lw, label_h);
                         ctx.text(lr, control.label.as_str(), TextRole::Body, TextAlign::Start);
                         let sw_r = Rect::new(
@@ -321,7 +336,8 @@ impl PanelModule for PropertiesPanel {
                         let selected = control.gradient.as_ref().map(|g| g.selected);
                         ctx.gradient_bar(bar_r, Radii::uniform(m.radius.control), grad, selected);
                         ctx.record(ElementKind::CustomDrawing, bar_r, None);
-                        let lr = Rect::new(viewport.x, bar_r.max_y() + 14.0, inner_w, label_h);
+                        let lr =
+                            Rect::new(viewport.x, bar_r.max_y() + GRADIENT_LABEL_GAP, inner_w, label_h);
                         ctx.text(lr, control.label.as_str(), TextRole::Caption, TextAlign::Start);
                         y += GRADIENT_ROW_HEIGHT;
                     }

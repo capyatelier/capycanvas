@@ -11,6 +11,7 @@ use crate::panels::{
     AppMsg, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, dispatch_standard_panel_event,
 };
 
+use layer_ui_kit::metrics::panel::SEPARATOR_STEP;
 use layer_ui_kit::metrics::stats::*;
 
 pub struct StatsPanel {
@@ -29,21 +30,25 @@ impl PanelModule for StatsPanel {
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         let h = ctx.metrics.spacing.panel_inset * 2.0
-            + 72.0
-            + 54.0
-            + 96.0
+            + MEASURE_METRICS_HEIGHT
+            + MEASURE_PLOT_HEIGHT
+            + MEASURE_MEMORY_HEIGHT
             + ctx.metrics.control_height
-            + 24.0;
+            + MEASURE_FOOTER_EXTRA;
         (h, Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        if body.width < 32.0 || body.height < 48.0 {
+        if body.width < MIN_BODY_WIDTH || body.height < MIN_BODY_HEIGHT {
             return;
         }
         let m = ctx.theme.metrics;
         let pad = m.spacing.panel_inset;
-        let viewport = place(body, Span::inset(pad, 20.0), Span::inset(pad, 20.0));
+        let viewport = place(
+            body,
+            Span::inset(pad, MIN_VIEWPORT_SIZE),
+            Span::inset(pad, MIN_VIEWPORT_SIZE),
+        );
         let inner_w = viewport.width;
         let snapshot = ctx.snapshot;
         let loc = &snapshot.settings.localization;
@@ -71,7 +76,7 @@ impl PanelModule for StatsPanel {
             }
 
             ctx.separator(Rect::new(viewport.x, y, inner_w, m.spacing.separator), CapySeparator::Border);
-            y += 7.0;
+            y += SEPARATOR_STEP;
 
             let fallback_mem = loc.text(MessageId::DIAGNOSTICS_MEMORY_TITLE);
             let mem_title = stats_opt
@@ -101,13 +106,13 @@ impl PanelModule for StatsPanel {
             }
 
             ctx.separator(Rect::new(viewport.x, y, inner_w, m.spacing.separator), CapySeparator::Border);
-            y += 7.0;
+            y += SEPARATOR_STEP;
 
             let rec_label = loc.text(MessageId::NATIVE_COLOR_STROKE_RECORDING);
             let rec_r = Rect::new(viewport.x, y, inner_w, m.control_height);
             let rtr = place(
                 rec_r,
-                Span::Fill { before: m.spacing.lg, after: 16.0 - m.spacing.lg, min: 12.0 },
+                Span::inset(m.spacing.lg, REC_LABEL_MIN_WIDTH),
                 Span::start(m.spacing.md, m.typography.label.line_height),
             );
             ctx.control_button(rec_r, rec_label.as_ref(), rtr, false, false);

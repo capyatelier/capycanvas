@@ -16,6 +16,8 @@ use crate::panels::{
 
 use layer_ui_kit::metrics::tool_settings::*;
 
+const POLICY_SCROLL_OVERSCAN: f32 = 80.0;
+
 pub struct ToolSettingsPanel {
     pub(crate) sliders: AppSliderGroup,
     pub(crate) scroll: ScrollView<AppMsg>,
@@ -42,12 +44,16 @@ impl PanelModule for ToolSettingsPanel {
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        if body.width < 24.0 || body.height < 24.0 {
+        if body.width < MIN_BODY_SIZE || body.height < MIN_BODY_SIZE {
             return;
         }
         let snapshot = ctx.snapshot;
         let m = ctx.theme.metrics;
-        let viewport = place(body, Span::inset(PAD, 16.0), Span::inset(PAD, 8.0));
+        let viewport = place(
+            body,
+            Span::inset(PAD, MIN_VIEWPORT_WIDTH),
+            Span::inset(PAD, MIN_VIEWPORT_HEIGHT),
+        );
 
         let settings = &snapshot.brush.tool_settings;
         let extra = &snapshot.brush.tool_extra;
@@ -103,12 +109,19 @@ impl PanelModule for ToolSettingsPanel {
         };
         ctx.with_scroll(scroll_keys::TOOL_SETTINGS, viewport, content_h, |ctx, scope| {
             let scroll_y = scope.offset_y;
-            let column = column.window(scroll_y - 80.0, scroll_y + viewport.height + 80.0);
+            let column = column.window(
+                scroll_y - POLICY_SCROLL_OVERSCAN,
+                scroll_y + viewport.height + POLICY_SCROLL_OVERSCAN,
+            );
 
             for (idx, r) in column.place(viewport) {
                 match &rows[idx] {
                     ToolSettingsRow::Heading(title) => {
-                        let text_r = place(r, Span::FILL, Span::start(3.0, m.typography.sm.line_height));
+                        let text_r = place(
+                            r,
+                            Span::FILL,
+                            Span::start(HEADING_TOP_OFFSET, m.typography.sm.line_height),
+                        );
                         ctx.text(text_r, title, TextRole::SectionHeading, TextAlign::Start);
                     }
                     ToolSettingsRow::Setting(s) => {
@@ -122,12 +135,16 @@ impl PanelModule for ToolSettingsPanel {
                             let btn_gap = m.spacing.xs;
                             let seg_total_w = (count as f32 * btn_sz
                                 + count.saturating_sub(1) as f32 * btn_gap)
-                                .min(r.width * 0.65);
-                            let segments = Grid::new(count, btn_sz).gap(btn_gap, 0.0).min_cell(18.0);
+                                .min(r.width * LABELED_SEG_MAX_RATIO);
+                            let segments = Grid::new(count, btn_sz)
+                                .gap(btn_gap, 0.0)
+                                .min_cell(LABELED_SEG_MIN_CELL);
                             let lh = m.typography.body.line_height;
                             let label_r = Rect::new(
-                                r.x, r.y + (r.height - lh) * 0.5,
-                                (r.width - seg_total_w - m.spacing.md).max(24.0), lh,
+                                r.x,
+                                r.y + (r.height - lh) * 0.5,
+                                (r.width - seg_total_w - m.spacing.md).max(LABELED_SEG_LABEL_MIN_WIDTH),
+                                lh,
                             );
                             ctx.text(label_r, label, TextRole::Body, TextAlign::Start);
                             let (seg_x, seg_y) = (r.max_x() - seg_total_w, r.y + (r.height - btn_sz) * 0.5);
@@ -155,7 +172,7 @@ impl PanelModule for ToolSettingsPanel {
                             let sm_h = m.typography.sm.line_height;
                             let label_r = place(r, Span::FILL, Span::start(0.0, sm_h));
                             ctx.text(label_r, label, TextRole::CaptionSecondary, TextAlign::Start);
-                            let segments = Grid::new(count, 22.0).gap(m.spacing.sm, 0.0);
+                            let segments = Grid::new(count, CHOICE_SEG_HEIGHT).gap(m.spacing.sm, 0.0);
                             let seg_y = r.y + m.typography.label.line_height;
                             for (ci, item) in items.iter().enumerate() {
                                 let sr = segments.cell(r.width, ci).translate(r.x, seg_y);

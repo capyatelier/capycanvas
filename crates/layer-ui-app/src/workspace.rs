@@ -14,6 +14,7 @@ use layer_ui::{
 use layer_ui_kit::components::surface::{
     GlassState, bridge_surface, collapsed_column_icon, drop_hint_overlay, glass_surface, grip_dots,
 };
+use layer_ui_kit::metrics::{panel, workspace};
 use layer_ui_kit::{
     CAPY_METRICS, CapySeparator, CapySurface, CapyTabBar, bounds_to_rect, rect_to_bounds,
 };
@@ -31,6 +32,12 @@ use crate::retained::{
     CHROME_DEP_CUSTOMIZATION, CHROME_DEP_GLASS, CHROME_DEP_LAYOUT, CHROME_DEP_LOCALIZATION,
     CHROME_DEP_WORKSPACE_UPDATE, CapyPaintCtx, panel_deps_mask, rect_bits,
 };
+
+const POLICY_DIVIDER_EDGE_TOLERANCE: f32 = 20.0;
+const POLICY_DIVIDER_OVERLAP_TOLERANCE: f32 = 16.0;
+const POLICY_DIRECT_GESTURE_MAX_DELTA: f32 = 120.0;
+const POLICY_TAB_DRAG_THRESHOLD: f32 = 4.0;
+const POLICY_MOVE_SETTLE_EPSILON: f32 = 0.1;
 
 #[derive(Clone, Debug)]
 enum WorkspaceDragKind {
@@ -74,7 +81,10 @@ fn optimistic_floating_bounds(
         matches!(edge, ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight),
     ];
     Some(rect_to_bounds(resize_rect_by_edges(
-        bounds_to_rect(*start_bounds), drag.delta(), [layer_ui::TOOL_PANEL_MIN_WIDTH, 80.0], edges,
+        bounds_to_rect(*start_bounds),
+        drag.delta(),
+        [layer_ui::TOOL_PANEL_MIN_WIDTH, workspace::FLOATING_MIN_HEIGHT],
+        edges,
     )))
 }
 
@@ -91,8 +101,10 @@ fn group_tab_clip(
     tabs: &[TabHit], resolved: Option<&ResolvedLayout>, group: u32,
 ) -> Option<Bounds> {
     let first = tabs.first()?;
-    let width = resolved?.groups.iter().find(|g| g.id == group)
-        .map(|g| (g.bounds.width - CAPY_METRICS.tab_grip_width.max(24.0)).max(32.0))?;
+    let width = resolved?.groups.iter().find(|g| g.id == group).map(|g| {
+        let grip = CAPY_METRICS.tab_grip_width.max(workspace::TAB_GRIP_MIN_WIDTH);
+        (g.bounds.width - grip).max(workspace::TAB_CLIP_MIN_WIDTH)
+    })?;
     Some(Bounds { x: first.bounds.x, y: first.bounds.y, width, height: first.bounds.height })
 }
 
@@ -170,7 +182,7 @@ impl WorkspaceController {
                                overlaps: fn(&Bounds, Bounds) -> bool| {
                     for g in &resolved.groups {
                         if overlaps(&g.bounds, db)
-                            && (g_edge(&g.bounds) - edge).abs() <= 20.0
+                            && (g_edge(&g.bounds) - edge).abs() <= POLICY_DIVIDER_EDGE_TOLERANCE
                             && let Some(tx) = property_nodes.transform(&PropertyTarget::Group(g.id))
                         {
                             out.push(tx);
@@ -179,7 +191,8 @@ impl WorkspaceController {
                 };
                 let axis_mask = if div.axis == Axis::Horizontal {
                     let over_y = |g: &Bounds, d: Bounds| {
-                        g.y < d.y + d.height + 16.0 && g.y + g.height > d.y - 16.0
+                        g.y < d.y + d.height + POLICY_DIVIDER_OVERLAP_TOLERANCE
+                            && g.y + g.height > d.y - POLICY_DIVIDER_OVERLAP_TOLERANCE
                     };
                     collect(&mut transforms, db.x + db.width, |g| g.x, over_y);
                     if transforms.is_empty() {
@@ -188,14 +201,15 @@ impl WorkspaceController {
                     [1.0, 0.0]
                 } else {
                     let over_x = |g: &Bounds, d: Bounds| {
-                        g.x < d.x + d.width + 16.0 && g.x + g.width > d.x - 16.0
+                        g.x < d.x + d.width + POLICY_DIVIDER_OVERLAP_TOLERANCE
+                            && g.x + g.width > d.x - POLICY_DIVIDER_OVERLAP_TOLERANCE
                     };
                     collect(&mut transforms, db.y + db.height, |g| g.y, over_x);
                     [0.0, 1.0]
                 };
                 (!transforms.is_empty()).then(|| {
                     DirectGestureBinding::translate(
-                        transforms, drag.current, [0.0, 0.0], axis_mask, 120.0,
+                        transforms, drag.current, [0.0, 0.0], axis_mask, POLICY_DIRECT_GESTURE_MAX_DELTA,
                     )
                 })
             }
@@ -208,7 +222,7 @@ impl WorkspaceController {
                     ResizeEdge::Right | ResizeEdge::Bottom | ResizeEdge::BottomRight => return None,
                 };
                 Some(DirectGestureBinding::translate(
-                    vec![tx], drag.current, [0.0, 0.0], axis_mask, 120.0,
+                    vec![tx], drag.current, [0.0, 0.0], axis_mask, POLICY_DIRECT_GESTURE_MAX_DELTA,
                 ))
             }
         }
@@ -347,7 +361,9 @@ impl WorkspaceController {
                         item, frozen_tabs, tab_clip, started_tab_drag, ..
                     } => {
                         let mut resp = EventResponse::consumed().with_rebuild();
-                        if matches!(item, DockItem::Panel { .. }) && !*started_tab_drag && dist >= 4.0
+                        if matches!(item, DockItem::Panel { .. })
+                            && !*started_tab_drag
+                            && dist >= POLICY_TAB_DRAG_THRESHOLD
                             && let Some(clip) = *tab_clip
                         {
                             resp.messages.push(AppMsg::Ui(UiAction::BeginTabDrag {
@@ -614,8 +630,9 @@ fn resolve_group_frame<'a>(ctx: &'a CapyCtx<'_>, id: u32) -> Option<ResolvedGrou
 
     let effect = if group.zen_kept { EffectId::ROOT } else { f.zen_effect };
     let interactive = !zen_mode || group.zen_kept;
-    let (mut base_bounds, mut translation, mut elevated) =
-        (group.bounds, [0.0_f32, 0.0_f32], group.floating);
+    let mut base_bounds = group.bounds;
+    let mut translation: [f32; 2] = [0.0, 0.0];
+    let mut elevated = group.floating;
 
     if let Some(opt_bounds) = active_drag.and_then(|d| optimistic_floating_bounds(d, group.id)) {
         base_bounds = opt_bounds;
@@ -644,7 +661,9 @@ fn resolve_group_frame<'a>(ctx: &'a CapyCtx<'_>, id: u32) -> Option<ResolvedGrou
     let rect = bounds_to_rect(base_bounds);
     if rect.is_empty() { return None; }
 
-    let moving_now = (elevated && (translation[0].abs() > 0.1 || translation[1].abs() > 0.1))
+    let moving_now = (elevated
+        && (translation[0].abs() > POLICY_MOVE_SETTLE_EPSILON
+            || translation[1].abs() > POLICY_MOVE_SETTLE_EPSILON))
         || matches!(active_drag.map(|d| &d.kind), Some(WorkspaceDragKind::Divider { .. }))
         || (zen_mode && !group.zen_kept);
     let (glass_mode, include_in_backdrops) =
@@ -673,7 +692,7 @@ fn declare_group_a11y(
         None
     } else if let Some(gr) = tab_grip_rect {
         Some(gr)
-    } else if body_rect.width >= 4.0 && body_rect.height >= 4.0
+    } else if body_rect.width >= panel::MIN_BODY_EXTENT && body_rect.height >= panel::MIN_BODY_EXTENT
         && gf.layout.panel(gf.group.active).is_ok()
         && let Some(r) = tile_grip()
     {
@@ -693,8 +712,10 @@ fn declare_group_a11y(
 
     if !out.declares_a11y() { return; }
     let tabbar_ak = AkRect::new(
-        f64::from(gf.rect.x), f64::from(gf.rect.y),
-        f64::from(gf.rect.x + gf.rect.width), f64::from(gf.rect.y + 28.0),
+        f64::from(gf.rect.x),
+        f64::from(gf.rect.y),
+        f64::from(gf.rect.x + gf.rect.width),
+        f64::from(gf.rect.y + workspace::TAB_A11Y_BAR_HEIGHT),
     );
     let mut tab_ids = Vec::with_capacity(gf.group.panels.len());
     for (idx, &panel) in gf.group.panels.iter().enumerate() {
@@ -831,7 +852,9 @@ impl GroupComponent {
                     navigator_overviews: &mut self.panel_output.navigator_overviews,
                     inventory: panel_inv.as_mut(), visible_clip: body_rect,
                 };
-                if body_rect.width >= 4.0 && body_rect.height >= 4.0 {
+                if body_rect.width >= panel::MIN_BODY_EXTENT
+                    && body_rect.height >= panel::MIN_BODY_EXTENT
+                {
                     s.panels.paint_group_body(gf.layout, gf.group, body_rect, &mut panel_ctx);
                 }
                 self.inventory = panel_inv;
@@ -891,7 +914,7 @@ fn paint_group_tabs(
         let show_name = pres.is_none_or(|p| p.show_name);
         let label = panel.localized_label(loc);
         let natural_w = if show_name {
-            (label.len() as f32 * m.tab_char_width + 34.0)
+            (label.len() as f32 * m.tab_char_width + workspace::TAB_LABEL_EXTRA_PAD)
                 .clamp(m.tab_natural_min_width, m.tab_natural_max_width)
         } else {
             m.tab_icon_only_width

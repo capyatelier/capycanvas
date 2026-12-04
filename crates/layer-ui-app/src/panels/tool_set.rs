@@ -10,6 +10,7 @@ use crate::panels::{
     AppMsg, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, dispatch_standard_panel_event,
 };
 
+use layer_ui_kit::metrics::panel::DEFAULT_MEASURE_HEIGHT;
 use layer_ui_kit::metrics::tool_set::*;
 
 pub struct ToolSetPanel {
@@ -44,7 +45,7 @@ impl PanelModule for ToolSetPanel {
                 let h = m.spacing.panel_inset * 2.0 + view.groups.len() as f32 * stride;
                 (h, Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
             }
-            _ => (200.0, None),
+            _ => (DEFAULT_MEASURE_HEIGHT, None),
         }
     }
 
@@ -58,10 +59,10 @@ impl PanelModule for ToolSetPanel {
             _ => &snapshot.brush.tool_set,
         };
         let mut hits = Vec::new();
-        if body.width >= 24.0 && body.height >= 24.0 {
+        if body.width >= MIN_BODY_SIZE && body.height >= MIN_BODY_SIZE {
             let pres = view.presentation(panel, false);
             let m = ctx.theme.metrics;
-            let inset = Span::inset(m.spacing.panel_inset, 16.0);
+            let inset = Span::inset(m.spacing.panel_inset, MIN_VIEWPORT_SIZE);
             let list_vp = place(body, inset, inset);
             let items: &[ToolSetItem] = if pres.groups_are_rows { pres.groups } else { pres.subtools };
             let row_h = if pres.groups_are_rows { GROUP_ROW_HEIGHT } else { m.brush_row_height };

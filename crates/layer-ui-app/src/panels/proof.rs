@@ -24,6 +24,10 @@ pub const PROOF_DIAL_TEXTURE_EDGE: u32 = 256;
 
 use layer_ui_kit::metrics::proof::*;
 
+const POLICY_EXPOSURE_NORM_SCALE: f32 = 0.25;
+const POLICY_PERCENT_SCALE: f32 = 100.0;
+const POLICY_EXPOSURE_DISPLAY_SCALE: f32 = 25.0;
+
 #[derive(Clone, Copy, Debug)]
 struct ProofDialDrag {
     rect: Rect,
@@ -95,16 +99,18 @@ impl PanelModule for ProofPanel {
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         let m = ctx.metrics;
-        let h = m.spacing.panel_inset * 2.0 + ctx.inner_width.clamp(DIAL_MIN, DIAL_MAX) + 104.0;
+        let h = m.spacing.panel_inset * 2.0
+            + ctx.inner_width.clamp(DIAL_MIN, DIAL_MAX)
+            + MEASURE_SLIDERS_EXTRA;
         (h, Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        if body.width < 48.0 || body.height < 48.0 {
+        if body.width < MIN_BODY_SIZE || body.height < MIN_BODY_SIZE {
             return;
         }
         let m = ctx.theme.metrics;
-        let avail_w = (body.width - PAD * 2.0).max(32.0);
+        let avail_w = (body.width - PAD * 2.0).max(MIN_AVAIL_WIDTH);
         let has_sliders = body.height >= SLIDERS_MIN_BODY_HEIGHT;
         let sliders_h = if has_sliders { SLIDERS_RESERVE_HEIGHT } else { 0.0 };
         let dial_size = avail_w
@@ -117,14 +123,14 @@ impl PanelModule for ProofPanel {
         let recipe = effective_proof_recipe(ctx);
         let pad_fractions = sdr_tone_pad().fractions(sdr_pad_values(recipe)).map(|v| v as f32);
         let arc_fractions = [
-            ((recipe.exposure + 2.0) * 0.25).clamp(0.0, 1.0),
+            ((recipe.exposure + 2.0) * POLICY_EXPOSURE_NORM_SCALE).clamp(0.0, 1.0),
             recipe.highlight_color.clamp(0.0, 1.0),
         ];
         let percentages = [
-            recipe.contrast * 100.0,
-            recipe.balance * 100.0,
-            recipe.exposure * 25.0,
-            recipe.highlight_color * 100.0,
+            recipe.contrast * POLICY_PERCENT_SCALE,
+            recipe.balance * POLICY_PERCENT_SCALE,
+            recipe.exposure * POLICY_EXPOSURE_DISPLAY_SCALE,
+            recipe.highlight_color * POLICY_PERCENT_SCALE,
         ];
 
         ctx.record(ElementKind::CustomDrawing, dial_rect, Some("proof-dial"));

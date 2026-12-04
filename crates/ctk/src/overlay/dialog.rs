@@ -8,6 +8,93 @@ use crate::a11y::{
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::{ActionBarCatalog, DialogCatalog, TypeStyle};
+use crate::text_edit::{
+    KEYSYM_BACKSPACE, KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_RETURN, KEYSYM_UP,
+    KeyPress,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModalKeyAction {
+    Confirm,
+    Cancel,
+}
+
+pub fn classify_modal_key(key: &KeyPress) -> Option<ModalKeyAction> {
+    match key.keysym {
+        KEYSYM_ESCAPE => Some(ModalKeyAction::Cancel),
+        KEYSYM_RETURN | KEYSYM_KP_ENTER => Some(ModalKeyAction::Confirm),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchKeyAction {
+    Back,
+    Commit,
+    Move(i32),
+    QueryEdited,
+}
+
+pub fn apply_search_key(
+    key: &KeyPress, query: &mut String, allow_move: bool,
+) -> Option<SearchKeyAction> {
+    if key.keysym == KEYSYM_ESCAPE {
+        return Some(SearchKeyAction::Back);
+    }
+    if key.keysym == KEYSYM_RETURN || key.keysym == KEYSYM_KP_ENTER {
+        return Some(SearchKeyAction::Commit);
+    }
+    if allow_move && (key.keysym == KEYSYM_UP || key.keysym == KEYSYM_DOWN) {
+        return Some(SearchKeyAction::Move(if key.keysym == KEYSYM_UP { -1 } else { 1 }));
+    }
+    if key.keysym == KEYSYM_BACKSPACE {
+        query.pop();
+        return Some(SearchKeyAction::QueryEdited);
+    }
+    if !key.modifiers.ctrl
+        && !key.modifiers.alt
+        && !key.modifiers.logo
+        && !key.utf8.is_empty()
+        && key.utf8.chars().all(|c| !c.is_control())
+    {
+        query.push_str(&key.utf8);
+        return Some(SearchKeyAction::QueryEdited);
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SearchDialogState {
+    pub query: String,
+    param_key: Option<String>,
+    was_open: bool,
+}
+
+impl SearchDialogState {
+    pub fn sync(&mut self, open: bool, param_key: Option<&str>, initial_query: &str) -> Option<bool> {
+        if open {
+            let changed = !self.was_open || self.param_key.as_deref() != param_key;
+            if changed {
+                self.query.clear();
+                self.query.push_str(initial_query);
+                self.param_key = param_key.map(str::to_owned);
+            }
+            self.was_open = true;
+            changed.then_some(true)
+        } else if self.was_open {
+            self.was_open = false;
+            self.query.clear();
+            self.param_key = None;
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub fn handle_key(&mut self, key: &KeyPress, allow_move: bool) -> Option<SearchKeyAction> {
+        apply_search_key(key, &mut self.query, allow_move)
+    }
+}
 
 fn centered_line_rect(rect: Rect, pad_x: f32, min_w: Option<f32>, line_h: f32) -> Rect {
     let width = rect.width - pad_x * 2.0;
@@ -36,6 +123,14 @@ pub struct ModalDialogButton<'a, T> {
     pub text_color: Color,
     pub target: T,
     pub a11y_id: NodeId,
+}
+
+impl<'a, T> ModalDialogButton<'a, T> {
+    pub const fn new(
+        label: &'a str, fill: Color, text_color: Color, target: T, a11y_id: NodeId,
+    ) -> Self {
+        Self { label, fill, text_color, target, a11y_id }
+    }
 }
 
 pub struct ModalDialog<'a, C, T, O> {
@@ -430,5 +525,33 @@ mod tests {
         .paint(&mut PaintCtx::from_builder(&mut search_out), &theme, |_| ("Zoom In", true, 3));
         assert_eq!(search_out.hits.iter().count(), 4);
         assert!(search_out.finish_owned(1, 7).has_declared_a11y());
+    }
+
+    #[test]
+    fn modal_and_search_key_helpers_route_standard_keys() {
+        use crate::text_edit::KeyModifiers;
+        let press = |keysym: u32, utf8: &str| KeyPress {
+            keysym, utf8: utf8.to_owned(), modifiers: KeyModifiers::default(),
+        };
+        assert_eq!(classify_modal_key(&press(KEYSYM_ESCAPE, "")), Some(ModalKeyAction::Cancel));
+        assert_eq!(classify_modal_key(&press(KEYSYM_RETURN, "")), Some(ModalKeyAction::Confirm));
+        assert_eq!(classify_modal_key(&press(0x61, "a")), None);
+
+        let mut search = SearchDialogState::default();
+        assert_eq!(search.sync(true, None, "zoom"), Some(true));
+        assert_eq!(search.query, "zoom");
+        assert_eq!(search.sync(true, None, "ignored"), None);
+        assert_eq!(search.handle_key(&press(KEYSYM_DOWN, ""), true), Some(SearchKeyAction::Move(1)));
+        assert_eq!(search.handle_key(&press(KEYSYM_UP, ""), false), None);
+        assert_eq!(search.handle_key(&press(0x20, " "), true), Some(SearchKeyAction::QueryEdited));
+        assert_eq!(search.query, "zoom ");
+        assert_eq!(
+            search.handle_key(&press(KEYSYM_BACKSPACE, ""), true),
+            Some(SearchKeyAction::QueryEdited),
+        );
+        assert_eq!(search.query, "zoom");
+        assert_eq!(search.sync(false, None, ""), Some(false));
+        assert!(search.query.is_empty());
+        assert_eq!(search.sync(false, None, ""), None);
     }
 }

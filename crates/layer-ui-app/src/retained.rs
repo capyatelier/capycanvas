@@ -20,6 +20,7 @@ const DEP_CANVAS_BAR: u8 = 40;
 const DEP_WORKSPACE_UPDATE: u8 = 41;
 const DEP_BUBBLE_PLACEMENTS: u8 = 42;
 const DEP_LOCALIZATION: u8 = 43;
+const POLICY_HEADROOM_EPSILON: f32 = 1e-4;
 
 pub const CHROME_DEP_HEADER: DepMask = DepMask::bit(DEP_HEADER);
 pub const CHROME_DEP_LAYOUT: DepMask = DepMask::bit(DEP_LAYOUT);
@@ -208,7 +209,7 @@ impl StateGenerations {
             || prev.preview_sdr != next.preview_sdr
             || prev.soft_proof != next.soft_proof
             || prev.gamut_warning != next.gamut_warning
-            || (prev.display_headroom - next.display_headroom).abs() > 1e-4
+            || (prev.display_headroom - next.display_headroom).abs() > POLICY_HEADROOM_EPSILON
         {
             any_changed = true;
             dirty_deps = dirty_deps.union(PanelDeps::PROOF);
@@ -216,7 +217,7 @@ impl StateGenerations {
 
         if prev.is_float_document != next.is_float_document
             || prev.hdr_display_available != next.hdr_display_available
-            || (prev.display_headroom - next.display_headroom).abs() > 1e-4
+            || (prev.display_headroom - next.display_headroom).abs() > POLICY_HEADROOM_EPSILON
         {
             any_changed = true;
             dirty_deps = dirty_deps.union(PanelDeps::HDR);

@@ -211,6 +211,12 @@ impl<C: Component> Components<C> {
         }
     }
 
+    pub fn ensure(&mut self, key: &C::Key, create: impl FnOnce(&C::Key) -> C) {
+        if !self.index.contains_key(key) {
+            self.push(create(key));
+        }
+    }
+
     pub fn sync_order(&mut self, keys: &[C::Key], mut create: impl FnMut(&C::Key) -> C) {
         if self.entries.len() == keys.len()
             && self.entries.iter().zip(keys.iter()).all(|(e, k)| e.key() == *k)

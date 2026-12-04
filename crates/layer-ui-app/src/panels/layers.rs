@@ -42,8 +42,12 @@ pub const LAYER_THUMB_POOL_CAPACITY: usize = 96;
 
 use layer_ui_kit::metrics::layers::*;
 
-const SWIPE_REVEAL_WIDTH: f32 = 144.0;
-const SWIPE_RIGHT_THRESHOLD: f32 = 56.0;
+const POLICY_SWIPE_RIGHT_THRESHOLD: f32 = 56.0;
+const POLICY_SWIPE_RIGHT_OVERSCROLL: f32 = 24.0;
+const POLICY_SWIPE_SNAP_RATIO: f32 = 0.35;
+const POLICY_SWIPE_OFFSET_EPSILON: f32 = 0.1;
+const POLICY_SWIPE_TRAY_SHOW_THRESHOLD: f32 = 4.0;
+const POLICY_PERCENT_SCALE: f32 = 100.0;
 
 struct LayerRowDrag {
     id: u64,
@@ -128,8 +132,11 @@ impl LayersPanel {
                 GestureDecision::HorizontalSwipe => {
                     let tx = drag.transform_id?;
                     let min_x = if drag.can_swipe_left { -SWIPE_REVEAL_WIDTH } else { 0.0 };
-                    let max_x =
-                        if drag.right_swipe.is_some() { SWIPE_RIGHT_THRESHOLD + 24.0 } else { 0.0 };
+                    let max_x = if drag.right_swipe.is_some() {
+                        POLICY_SWIPE_RIGHT_THRESHOLD + POLICY_SWIPE_RIGHT_OVERSCROLL
+                    } else {
+                        0.0
+                    };
                     Some(DirectGestureBinding::Translate {
                         transforms: vec![tx], origin: drag.arbiter.origin,
                         base_offset: [0.0, 0.0], axis_mask: [1.0, 0.0],
@@ -146,7 +153,7 @@ impl LayersPanel {
         let initial = snapshot
             .and_then(|s| s.document.layers.iter().find(|l| l.id == id))
             .map_or("", |l| l.label.as_str());
-        self.inline_rename = Some((id, InlineTextEditor::new(initial, 12.0, scale)));
+        self.inline_rename = Some((id, InlineTextEditor::new(initial, RENAME_FONT_SIZE, scale)));
         self.bump();
     }
 
@@ -252,7 +259,7 @@ impl LayersPanel {
                     let dx = event.pos[0] - drag.arbiter.origin[0];
                     let dy = event.pos[1] - drag.arbiter.origin[1];
                     let can_scroll = drag.scroll_binding.is_some_and(|(_, _, max_y, _)| max_y > 0.5);
-                    let on_thumb = drag.arbiter.origin[0] <= drag.row_rect.x + 44.0;
+                    let on_thumb = drag.arbiter.origin[0] <= drag.row_rect.x + THUMB_TAP_ZONE_WIDTH;
                     let decision = drag.arbiter.arbitrate(
                         event.pos, event.source, drag.can_swipe_left,
                         drag.right_swipe.is_some(), can_scroll, on_thumb,
@@ -260,10 +267,12 @@ impl LayersPanel {
                     match decision {
                         GestureDecision::Undecided => {}
                         GestureDecision::HorizontalSwipe => {
+                            let max_right =
+                                POLICY_SWIPE_RIGHT_THRESHOLD + POLICY_SWIPE_RIGHT_OVERSCROLL;
                             let clamped = if dx < 0.0 && drag.can_swipe_left {
                                 dx.clamp(-SWIPE_REVEAL_WIDTH, 0.0)
                             } else if dx > 0.0 && drag.right_swipe.is_some() {
-                                dx.clamp(0.0, SWIPE_RIGHT_THRESHOLD + 24.0)
+                                dx.clamp(0.0, max_right)
                             } else {
                                 0.0
                             };
@@ -312,9 +321,9 @@ impl LayersPanel {
                         }
                         GestureDecision::HorizontalSwipe => {
                             let dx = event.pos[0] - drag.arbiter.origin[0];
-                            if dx <= -(SWIPE_REVEAL_WIDTH * 0.35) {
+                            if dx <= -(SWIPE_REVEAL_WIDTH * POLICY_SWIPE_SNAP_RATIO) {
                                 self.swipe_offsets.insert(drag.id, -SWIPE_REVEAL_WIDTH);
-                            } else if dx >= SWIPE_RIGHT_THRESHOLD {
+                            } else if dx >= POLICY_SWIPE_RIGHT_THRESHOLD {
                                 self.swipe_offsets.remove(&drag.id);
                                 if let Some(action) = drag.right_swipe {
                                     resp.messages.push(layer_msg(action));
@@ -416,7 +425,7 @@ impl PanelModule for LayersPanel {
     fn deps(&self) -> PanelDeps { PanelDeps::DOCUMENT_LAYERS }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-        let fixed = HEADER_HEIGHT + FOOTER_HEIGHT + 16.0;
+        let fixed = HEADER_HEIGHT + FOOTER_HEIGHT + MEASURE_EXTRA_HEIGHT;
         let stride = ctx.metrics.layer_row_stride();
         (
             fixed + ctx.snapshot.document.layers.len() as f32 * stride,
@@ -434,7 +443,7 @@ impl PanelModule for LayersPanel {
             inline_rename: rename_geom.as_ref().map(|(id, g)| (*id, g)),
         };
         let mut hits = LayersA11y::default();
-        if body.width >= 32.0 && body.height >= 48.0 {
+        if body.width >= MIN_BODY_WIDTH && body.height >= MIN_BODY_HEIGHT {
             paint_layers_content(ctx, body, &state, &mut hits);
         }
         declare_layers(ctx, hits);
@@ -573,13 +582,13 @@ fn paint_layers_content(
     let snapshot = ctx.snapshot;
     let m = ctx.theme.metrics;
     let pad = m.spacing.pad_compact;
-    let header_r = place(body, Span::inset(pad, 20.0), Span::start(pad, HEADER_HEIGHT));
+    let header_r = place(body, Span::inset(pad, HEADER_MIN_WIDTH), Span::start(pad, HEADER_HEIGHT));
     paint_layers_header(ctx, header_r);
 
-    let show_footer = body.height >= HEADER_HEIGHT + FOOTER_HEIGHT + 52.0;
+    let show_footer = body.height >= HEADER_HEIGHT + FOOTER_HEIGHT + FOOTER_SHOW_MIN_LIST_HEIGHT;
     let footer_h = if show_footer { FOOTER_HEIGHT + pad } else { 0.0 };
     let list_y = header_r.max_y() + m.spacing.sm;
-    let list_h = (body.max_y() - list_y - footer_h - pad).max(24.0);
+    let list_h = (body.max_y() - list_y - footer_h - pad).max(LIST_MIN_HEIGHT);
     let list_vp = Rect::new(header_r.x, list_y, header_r.width, list_h);
 
     let layers = &snapshot.document.layers;
@@ -594,16 +603,17 @@ fn paint_layers_content(
             let indent = (layer.depth as f32 * INDENT_STEP).min(INDENT_MAX);
             let row_r = place(
                 list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y),
-                Span::Fill { before: indent, after: 0.0, min: 32.0 },
+                Span::Fill { before: indent, after: 0.0, min: ROW_MIN_WIDTH },
                 Span::FILL,
             );
             let swipe_dx = state.swipe_offsets.get(&layer.id).copied().unwrap_or(0.0);
-            let row_offset = if swipe_dx.abs() > 0.1 { [swipe_dx, 0.0] } else { [0.0, 0.0] };
+            let row_offset =
+                if swipe_dx.abs() > POLICY_SWIPE_OFFSET_EPSILON { [swipe_dx, 0.0] } else { [0.0, 0.0] };
             let row_tx = ctx.alloc_transform(
                 PropertyTarget::LayerRow(layer.id), Some(scope.transform), row_offset, [1.0, 1.0],
             );
 
-            if swipe_dx < -4.0 && !layer.swipe_actions.is_empty() {
+            if swipe_dx < -POLICY_SWIPE_TRAY_SHOW_THRESHOLD && !layer.swipe_actions.is_empty() {
                 let action_count = layer.swipe_actions.len().min(3);
                 let btn_w = SWIPE_ACTION_WIDTH;
                 let tray_x = row_r.max_x() - action_count as f32 * btn_w;
@@ -631,7 +641,7 @@ fn paint_layers_content(
                 && drop_target == layer.id
             {
                 let line_y = if fraction < 0.5 { row_r.y - m.spacing.xs } else { row_r.max_y() + 1.0 };
-                let ind_r = Rect::new(row_r.x, line_y, row_r.width, 3.0);
+                let ind_r = Rect::new(row_r.x, line_y, row_r.width, DROP_INDICATOR_HEIGHT);
                 paint_layer_drop_indicator(&mut ctx.paint, ctx.theme, ind_r);
             }
         }
@@ -654,7 +664,8 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect) {
     let blend_w = ((rect.width - m.spacing.md) * 0.5).clamp(BLEND_MIN_WIDTH, BLEND_MAX_WIDTH);
     let blend_r = place(rect, Span::start(0.0, blend_w), Span::start(1.0, HEADER_ROW1_HEIGHT - 2.0));
     let slider_x = blend_r.max_x() + m.spacing.md;
-    let slider_r = Rect::new(slider_x, blend_r.y, (rect.max_x() - slider_x).max(36.0), blend_r.height);
+    let slider_w = (rect.max_x() - slider_x).max(OPACITY_SLIDER_MIN_WIDTH);
+    let slider_r = Rect::new(slider_x, blend_r.y, slider_w, blend_r.height);
     let default_blend;
     let blend_label = match editing {
         Some(l) => l.blend_label.as_str(),
@@ -676,7 +687,7 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect) {
         controls.opacity && editing.is_some(),
     );
 
-    let row2_y = rect.y + HEADER_ROW1_HEIGHT + 3.0;
+    let row2_y = rect.y + HEADER_ROW1_HEIGHT + HEADER_ROW2_GAP;
     let btn_sz = (rect.max_y() - row2_y).clamp(TOGGLE_MIN_SIZE, TOGGLE_MAX_SIZE);
     let toggles = [
         (
@@ -788,7 +799,7 @@ fn paint_layer_row(
         trail = m.spacing.sm;
     }
     slots = slots
-        .slot_after(trail + m.spacing.xs, Main::Fill { min: 16.0 }, Span::FILL)
+        .slot_after(trail + m.spacing.xs, Main::Fill { min: LABEL_MIN_WIDTH }, Span::FILL)
         .slot_after(m.spacing.sm, Main::Fixed(m.icon.chevron), center(m.icon.chevron));
     if layer.can_drop_below {
         slots = slots.slot_after(m.spacing.sm, Main::Fixed(m.icon.md), center(m.icon.md));
@@ -840,7 +851,8 @@ fn paint_layer_row(
         }
     }
     if layer.pass_through {
-        let corner = Span::End { inset: 13.0 - m.icon.chevron, size: m.icon.chevron };
+        let corner =
+            Span::End { inset: PASS_THROUGH_BADGE_END - m.icon.chevron, size: m.icon.chevron };
         let badge_r = place(thumb_r, corner, corner);
         layer_icon(ctx, badge_r, "layer-group-pass-through-symbolic", LayerIconTone::Normal);
     }
@@ -889,7 +901,7 @@ fn paint_layer_row(
     let subtitle = if active_rename.is_some() {
         None
     } else if opacity_override.is_some() {
-        Some(format!("{}%", (effective_opacity * 100.0).round() as i32))
+        Some(format!("{}%", (effective_opacity * POLICY_PERCENT_SCALE).round() as i32))
     } else if !layer.description.is_empty() {
         Some(layer.description.clone())
     } else {
@@ -897,7 +909,7 @@ fn paint_layer_row(
     };
 
     if let Some(geom) = active_rename {
-        let box_h = RENAME_BOX_HEIGHT.min(row_r.height - m.spacing.md).max(16.0);
+        let box_h = RENAME_BOX_HEIGHT.min(row_r.height - m.spacing.md).max(RENAME_BOX_MIN_HEIGHT);
         let box_r = Rect::new(label_x, row_r.y + (row_r.height - box_h) * 0.5, label_w, box_h);
         ctx.record(ElementKind::TextRun, box_r, Some(geom.display_text.as_str()));
         paint_layer_inline_rename(&mut ctx.paint, ctx.theme, box_r, geom);
@@ -912,7 +924,8 @@ fn paint_layer_row(
     }
 
     if let Some(sub) = subtitle {
-        let sub_r = Rect::new(label_x, row_r.y + 23.0, label_w, m.typography.sm.line_height);
+        let sub_r =
+            Rect::new(label_x, row_r.y + SUBTITLE_TOP_OFFSET, label_w, m.typography.sm.line_height);
         ctx.text(sub_r, sub.as_str(), TextRole::SmallSecondary, TextAlign::Start);
     }
 
@@ -922,7 +935,8 @@ fn paint_layer_row(
     if !ctx.interactive() || !in_scroll_hit_range(sy, row_r.height, list_vp) {
         return None;
     }
-    let body_hit = Rect::new(thumb_r.x + swipe_dx, sy, (row_r.max_x() - thumb_r.x).max(12.0), row_r.height);
+    let body_w = (row_r.max_x() - thumb_r.x).max(BODY_HIT_MIN_WIDTH);
+    let body_hit = Rect::new(thumb_r.x + swipe_dx, sy, body_w, row_r.height);
     let row_hit = Rect::new(row_r.x, sy, row_r.width, row_r.height);
     ctx.push_hit_raw(
         body_hit,
@@ -947,7 +961,7 @@ fn paint_layer_row(
 fn paint_layers_footer(ctx: &mut PanelContentContext<'_>, rect: Rect, hits: &mut LayersA11y) {
     let m = ctx.theme.metrics;
     let gap = m.spacing.xs;
-    let btn_sz = (rect.height - m.spacing.md).clamp(24.0, 28.0);
+    let btn_sz = (rect.height - m.spacing.md).clamp(FOOTER_BTN_MIN_SIZE, FOOTER_BTN_MAX_SIZE);
     let more_r = place(rect, Span::End { inset: 0.0, size: btn_sz }, Span::Center { size: btn_sz });
     let slots: Vec<_> =
         ctx.snapshot.document.layer_tools.footer.iter().filter(|s| s.shown(rect.width)).collect();

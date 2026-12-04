@@ -9,6 +9,7 @@ use layer_ui::{
     BubbleAction, BubbleGrab, BubblePlacement, CommandId, ContactPhase, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::bubble::{BubbleHitOut, paint_bubble};
+use layer_ui_kit::metrics::bubble;
 
 use crate::glass::GlassSurfaceId;
 use crate::hit::HitTarget;
@@ -89,7 +90,7 @@ impl BubblesController {
         {
             return spring.value;
         }
-        placement(snapshot, id).map_or([120.0, 120.0], |p| p.center)
+        placement(snapshot, id).map_or(bubble::FALLBACK_CENTER, |p| p.center)
     }
 
     pub fn reconcile(&mut self, acked_action_seq: u64) -> Option<TransformId> {

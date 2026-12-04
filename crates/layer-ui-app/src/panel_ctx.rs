@@ -16,6 +16,7 @@ use layer_ui_kit::components::controls::{
     ControlIconButton, TextRole, paint_control_button, paint_control_icon_button,
     paint_gradient_bar, paint_text,
 };
+use layer_ui_kit::metrics::slider;
 use layer_ui_kit::{CapyMenuButton, CapySeparator, CapySlider, CapyTheme};
 
 use crate::SliderId;
@@ -27,6 +28,9 @@ use crate::hit::{ComponentKey, HitTarget};
 use crate::inventory::{ElementKind, PanelInventory};
 use crate::panels::navigator::NavigatorOverviewSpec;
 use crate::property_nodes::PropertyTarget;
+
+const POLICY_VERTICAL_ASPECT_THRESHOLD: f32 = 1.2;
+const POLICY_SLIDER_SPAN_EPSILON: f64 = 1e-6;
 
 pub mod scroll_keys {
     use ctk::ScrollAreaKey;
@@ -319,7 +323,7 @@ impl PanelContentContext<'_> {
     pub fn numeric_slider(
         &mut self, id: SliderId, label: &str, numeric: &NumericControl, base_value: f32, rect: Rect,
     ) {
-        if rect.width < 24.0 || rect.height < 18.0 {
+        if rect.width < slider::LABELED_MIN_WIDTH || rect.height < slider::LABELED_MIN_HEIGHT {
             return;
         }
         let value = self.slider_value(&id, base_value);
@@ -342,7 +346,7 @@ impl PanelContentContext<'_> {
         &mut self, id: SliderId, numeric: &NumericControl,
         base_value: f32, rect: Rect, enabled: bool,
     ) {
-        if rect.width < 24.0 || rect.height < 14.0 {
+        if rect.width < slider::COMPACT_MIN_WIDTH || rect.height < slider::COMPACT_MIN_HEIGHT {
             return;
         }
         let value = self.slider_value(&id, base_value);
@@ -381,7 +385,8 @@ impl PanelContentContext<'_> {
         let value = self.slider_value(&slider_id, base_value);
         let (fill, _) = resolve_slider_fill_and_text(&numeric, value);
         let compact = numeric.compact_text(f64::from(value));
-        let vertical = axis == Axis::Vertical && rect.height > rect.width * 1.2;
+        let vertical =
+            axis == Axis::Vertical && rect.height > rect.width * POLICY_VERTICAL_ASPECT_THRESHOLD;
         let class = if vertical { CapySlider::AxisVertical } else { CapySlider::AxisHorizontal };
         let style = self.theme.slider_style(class, self.paint.tone, Interaction::NONE);
         let track_rect = AxisSlider::<CapySlider>::layout_track(rect, vertical, &style);
@@ -401,7 +406,7 @@ pub fn resolve_slider_fill_and_text(numeric: &NumericControl, value: f32) -> (f3
     match numeric.resolve(f64::from(value), NumericOperation::Format) {
         Ok(resolved) => (resolved.fill as f32, resolved.text),
         Err(_) => {
-            let span = (numeric.soft_max - numeric.soft_min).max(1e-6);
+            let span = (numeric.soft_max - numeric.soft_min).max(POLICY_SLIDER_SPAN_EPSILON);
             let fill = ((f64::from(value) - numeric.soft_min) / span).clamp(0.0, 1.0) as f32;
             let text = format!("{:.*}", numeric.digits as usize, f64::from(value) * numeric.scale);
             (fill, text)

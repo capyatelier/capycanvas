@@ -4,22 +4,23 @@ use std::time::Duration;
 
 use accesskit::{ActionRequest, NodeId, Role, TreeUpdate};
 use ctk::a11y::{TreeBuilder, labeled_node};
-use ctk::text_edit::{KEYSYM_BACKSPACE, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_RETURN};
+use ctk::text_edit::KEYSYM_ESCAPE;
 use ctk::{
     ActionBar, ActionBarItem, AnimProp, AnimTarget, Animation, Component, ComponentInput,
     Components, CompositorMotionState, Effect, EventResponse, ImeCursorState, ImeEvent,
-    InlineTextEditor, Interaction, KeyPress, KeyedGenerations, MenuCatalog, MenuPopup, ModalDialog,
-    ModalDialogButton, MouseButton, PodDamageTracker, PointerEvent, PointerPhase, PopupKind,
+    InlineTextEditor, Interaction, KeyPress, KeyedGenerations, MenuCatalog, ModalDialog,
+    ModalDialogButton, ModalKeyAction, MouseButton, PodDamageTracker, PointerEvent, PointerPhase,
     RoutedHit, SceneAssembly, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollInput,
-    SearchDialog, SearchDialogIds, StableTransformPool, StillBackdropRect, SurfaceTone,
-    ToastBanner, ToastCatalog, TooltipCatalog, TooltipPopup, Transition, WindowChromeState,
-    WindowCommand, WindowControlButton, WindowControlLabels, WindowOutcome, WindowShell,
-    close_menu_popup, dispatch_accessibility_action, dispatch_component_input, dispatch_leave,
+    SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, StableTransformPool,
+    StillBackdropRect, SurfaceTone, ToastBanner, ToastCatalog, TooltipCatalog, Transition,
+    WindowChromeState, WindowCommand, WindowControlButton, WindowControlLabels, WindowOutcome,
+    WindowShell, build_popup_scene, classify_modal_key, close_menu_popup,
+    dispatch_accessibility_action, dispatch_component_input, dispatch_leave,
     dispatch_pointer_event, hash_key, live_scroll_hit_offsets, open_menu_popup,
     popup_pointer_click, toast_banner_rect,
 };
 pub use ctk::{DirectGestureBinding, DirectScrollTarget};
-use ctk_scene::{Color, EffectId, Rect, SceneTransaction, TransformId};
+use ctk_scene::{EffectId, Rect, SceneTransaction, TransformId};
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
     ApplicationMenu, Bounds, COMMAND_SEARCH_STYLE, CanvasBarView, CloseDecision, ColorAction,
@@ -28,6 +29,7 @@ use layer_ui::{
     PanelVectorCache, Platform, PointerButton, ResolvedLayout, Theme, ToolOption, UiAction,
     UiLanguage, UiSnapshot, pending_close_confirm,
 };
+use layer_ui_kit::metrics::{dialog as dialog_metrics, overlay as overlay_metrics};
 use layer_ui_kit::{
     BUBBLE_SPRING, CAPY_METRICS, CapyActionBar, CapyClass, CapyDialog, CapyTheme, CapyToast,
     DRAWER_ANIM_DURATION_NS, default_platform,
@@ -61,8 +63,6 @@ use crate::workspace::{self, GroupComponent, WorkspaceController};
 
 type CapyShell = WindowShell<ApplicationMenu, UiAction, GlassSurfaceId, HitTarget, ComponentKey>;
 
-const KEYSYM_UP: u32 = 0xff52;
-const KEYSYM_DOWN: u32 = 0xff54;
 pub(crate) const ZEN_FADE_DURATION_NS: u64 = 180_000_000;
 
 #[derive(Clone, Debug, Default)]
@@ -116,9 +116,7 @@ pub(crate) struct HostState {
     pub(crate) zen_effect_id: EffectId,
     pub(crate) canvas_camera_moving: bool,
     pub(crate) workspace_close_recovery_open: bool,
-    pub(crate) command_search_query: String,
-    pub(crate) command_search_param_id: Option<String>,
-    pub(crate) command_search_was_open: bool,
+    pub(crate) command_search: SearchDialogState,
 }
 
 impl Deref for HostState {
@@ -153,8 +151,7 @@ impl HostState {
             property_nodes: ScenePropertyNodes::default(), generations: StateGenerations::new(),
             group_gens: KeyedGenerations::new(), panel_config_gens: KeyedGenerations::new(),
             last_zen_mode: false, zen_effect_id: EffectId::ROOT, canvas_camera_moving: false,
-            workspace_close_recovery_open: false, command_search_query: String::new(),
-            command_search_param_id: None, command_search_was_open: false,
+            workspace_close_recovery_open: false, command_search: SearchDialogState::default(),
         }
     }
 
@@ -173,18 +170,31 @@ impl HostState {
     }
 
     pub(crate) fn canvas_view_info_rect(&self) -> Rect {
-        let (vp, w, h) = (self.last_viewport, 96.0_f32, 24.0_f32);
+        let (vp, w, h) = (
+            self.last_viewport,
+            overlay_metrics::CAMERA_BADGE_WIDTH,
+            overlay_metrics::CAMERA_BADGE_HEIGHT,
+        );
         if let Some(resolved) = &self.resolved {
             let s = resolved.status;
-            if s.width >= 48.0 && s.height >= 16.0 {
+            if s.width >= overlay_metrics::CAMERA_BADGE_STATUS_MIN_WIDTH
+                && s.height >= overlay_metrics::CAMERA_BADGE_STATUS_MIN_HEIGHT
+            {
                 let (bw, bh) = (w.min(s.width), h.min(s.height));
                 return Rect::new(
-                    (s.x + s.width - bw - 4.0).max(s.x), (s.y + s.height - bh - 2.0).max(s.y), bw, bh,
+                    (s.x + s.width - bw - overlay_metrics::CAMERA_BADGE_STATUS_INSET_X).max(s.x),
+                    (s.y + s.height - bh - overlay_metrics::CAMERA_BADGE_STATUS_INSET_Y).max(s.y),
+                    bw,
+                    bh,
                 );
             }
         }
+        let inset = overlay_metrics::CAMERA_BADGE_VIEWPORT_INSET;
         Rect::new(
-            (vp[0] - w - 8.0).max(0.0), (vp[1] - h - 8.0).max(0.0), w.min(vp[0]), h.min(vp[1]),
+            (vp[0] - w - inset).max(0.0),
+            (vp[1] - h - inset).max(0.0),
+            w.min(vp[0]),
+            h.min(vp[1]),
         )
     }
 
@@ -298,7 +308,12 @@ impl HostState {
                         d.band && !d.fixed && d.bounds.height > d.bounds.width && d.bounds.x > middle
                     })
                     .min_by(|a, b| a.bounds.x.total_cmp(&b.bounds.x))?;
-                Some(Rect::new(d.bounds.x, d.bounds.y, d.bounds.width.max(6.0), d.bounds.height))
+                Some(Rect::new(
+                    d.bounds.x,
+                    d.bounds.y,
+                    d.bounds.width.max(overlay_metrics::DIVIDER_TARGET_MIN_WIDTH),
+                    d.bounds.height,
+                ))
             }
             Q::Drawer => h.find_rect(|t| matches!(t, H::DrawerBody { .. })),
             Q::DrawerGrip(panel) => {
@@ -603,9 +618,9 @@ impl WorkspaceHost {
     fn window_control_states(&self) -> [Interaction; 3] {
         self.state.window_control_states(&self.components)
     }
-    pub fn command_search_query(&self) -> &str { &self.state.command_search_query }
+    pub fn command_search_query(&self) -> &str { &self.state.command_search.query }
     pub fn set_command_search_query(&mut self, query: String) {
-        self.state.command_search_query = query;
+        self.state.command_search.query = query;
     }
     pub fn scroll_layer_into_view(&mut self, layer_id: u64) -> bool {
         self.state.scroll_layer_into_view(layer_id)
@@ -758,13 +773,7 @@ impl WorkspaceHost {
     pub fn build_popup_scene_with_theme(
         &self, popup: &AppPopupModel, theme: &CapyTheme, scale: f32,
     ) -> SceneTransaction {
-        match popup.kind {
-            PopupKind::Menu { .. } => MenuPopup {
-                class: CapyClass, popup, hovered_item: self.hovered_popup_item(), scale,
-            }
-            .scene(theme),
-            PopupKind::Tooltip { .. } => TooltipPopup { class: CapyClass, popup, scale }.scene(theme),
-        }
+        build_popup_scene(popup, CapyClass, CapyClass, self.hovered_popup_item(), scale, theme)
     }
 
     pub fn popup_pointer_motion(&mut self, pos: [f32; 2]) -> bool {
@@ -1017,10 +1026,10 @@ impl WorkspaceHost {
                 self.state.shell.glass.mark_moving(GlassSurfaceId::Drawer(key));
                 self.state.generations.bump_glass();
             }
-            ensure_component(&mut self.components, ComponentKey::Drawer(key));
+            self.components.ensure(&ComponentKey::Drawer(key), CapyComponent::from_key);
             for &panel in drawer.columns.iter().flatten() {
                 self.state.panels.ensure_panel(panel);
-                ensure_component(&mut self.components, ComponentKey::Panel(panel));
+                self.components.ensure(&ComponentKey::Panel(panel), CapyComponent::from_key);
             }
         }
         self.state.open_drawers = next_drawer_keys;
@@ -1042,28 +1051,22 @@ impl WorkspaceHost {
             }
         }
 
-        match next.command_search.as_ref() {
-            Some(search) => {
-                let next_param_id = search.parameter.as_ref().map(|p| p.id.clone());
-                if !self.state.command_search_was_open
-                    || next_param_id != self.state.command_search_param_id
-                {
-                    self.state.command_search_query = search.parameter.as_ref()
-                        .and_then(|p| p.parameter.as_ref().map(|pm| pm.text.clone()))
-                        .unwrap_or_else(|| search.query.clone());
-                    self.state.command_search_param_id = next_param_id;
-                    self.components.set_focus(Some(a11y::COMMAND_SEARCH_NODE_ID));
-                }
-                self.state.command_search_was_open = true;
+        let search = next.command_search.as_ref().as_ref();
+        let param_key = search.and_then(|s| s.parameter.as_ref()).map(|p| p.id.as_str());
+        let initial_query = search
+            .and_then(|s| s.parameter.as_ref())
+            .and_then(|p| p.parameter.as_ref())
+            .map(|pm| pm.text.as_str())
+            .or_else(|| search.map(|s| s.query.as_str()))
+            .unwrap_or("");
+        match self.state.command_search.sync(search.is_some(), param_key, initial_query) {
+            Some(true) => {
+                self.components.set_focus(Some(a11y::COMMAND_SEARCH_NODE_ID));
             }
-            None => if self.state.command_search_was_open {
-                self.state.command_search_was_open = false;
-                self.state.command_search_query.clear();
-                self.state.command_search_param_id = None;
-                if self.components.focused_node() == Some(a11y::COMMAND_SEARCH_NODE_ID) {
-                    self.components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID));
-                }
-            },
+            Some(false) if self.components.focused_node() == Some(a11y::COMMAND_SEARCH_NODE_ID) => {
+                self.components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID));
+            }
+            _ => {}
         }
 
         self.state.snapshot = Some(next);
@@ -1437,10 +1440,6 @@ impl WorkspaceHost {
     }
 }
 
-fn ensure_component(components: &mut Components<CapyComponent>, key: ComponentKey) {
-    if components.get(&key).is_none() { components.push(CapyComponent::from_key(&key)); }
-}
-
 fn open_menu_in(
     components: &mut Components<CapyComponent>, state: &mut HostState,
     menu: ApplicationMenu, anchor: Rect, input_ns: u64,
@@ -1563,9 +1562,10 @@ fn handle_canvas_pointer(hit: Option<&HitTarget>, event: &PointerEvent) -> Event
     if event.phase != PointerPhase::Down { return EventResponse::ignored(); }
     match hit {
         Some(HitTarget::CanvasBarAction { context, action, enabled: true, .. }) => {
-            a11y_action(AppMsg::Ui(UiAction::CanvasBarEdit {
+            EventResponse::action(AppMsg::Ui(UiAction::CanvasBarEdit {
                 context: *context, action: Box::new(action.clone()),
             }))
+            .with_a11y()
         }
         Some(HitTarget::CanvasBarAction { .. }) => EventResponse::consumed(),
         _ => EventResponse::ignored(),
@@ -1585,15 +1585,9 @@ fn popups_overlay_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
         (
             f.viewport.map(f32::to_bits), f.scale.to_bits(), f.colors_fp,
             s.workspace.optimistic_layout_key(), s.workspace_close_recovery_open,
-            s.command_search_query.as_str(),
+            s.command_search.query.as_str(),
         ),
     )
-}
-
-fn modal_btn<'a>(
-    label: &'a str, fill: Color, text_color: Color, target: HitTarget, a11y_id: NodeId,
-) -> ModalDialogButton<'a, HitTarget> {
-    ModalDialogButton { label, fill, text_color, target, a11y_id }
 }
 
 fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
@@ -1606,33 +1600,35 @@ fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
     let mut painted = false;
     if let Some(search) = snapshot.command_search.as_ref() {
         paint_command_search_overlay(
-            search, &s.command_search_query, loc, work_area, f.viewport, theme, out,
+            search, &s.command_search.query, loc, work_area, f.viewport, theme, out,
         );
         painted = true;
     }
     if let Some((req_id, heading)) = pending_close_confirm(&snapshot.host.requests) {
         let (spec, save_label) = (layer_ui::new_document_spec(loc), loc.text(MessageId::COMMON_SAVE));
         let buttons = [
-            modal_btn(
+            ModalDialogButton::new(
                 spec.cancel.as_ref(), c.control_fill, c.text,
                 HitTarget::CloseConfirmAction { id: req_id, decision: CloseDecision::Cancel },
                 a11y::CLOSE_CONFIRM_CANCEL_NODE_ID,
             ),
-            modal_btn(
+            ModalDialogButton::new(
                 spec.discard.as_ref(), c.destructive_fill, c.destructive,
                 HitTarget::CloseConfirmAction { id: req_id, decision: CloseDecision::Discard },
                 a11y::CLOSE_CONFIRM_DISCARD_NODE_ID,
             ),
-            modal_btn(
+            ModalDialogButton::new(
                 save_label.as_ref(), c.accent, c.accent_fg,
                 HitTarget::CloseConfirmAction { id: req_id, decision: CloseDecision::Save },
                 a11y::CLOSE_CONFIRM_SAVE_NODE_ID,
             ),
         ];
         ModalDialog {
-            class: CapyDialog::Modal, viewport: f.viewport, card_w: 420.0,
+            class: CapyDialog::Modal, viewport: f.viewport,
+            card_w: dialog_metrics::CLOSE_CONFIRM_CARD_WIDTH,
             heading, description: spec.unsaved_description.as_ref(),
-            backdrop: HitTarget::CloseConfirmBackdrop, buttons: &buttons, btn_gap: 8.0,
+            backdrop: HitTarget::CloseConfirmBackdrop, buttons: &buttons,
+            btn_gap: dialog_metrics::CLOSE_CONFIRM_BTN_GAP,
             root_id: a11y::ROOT_NODE_ID, dialog_id: a11y::CLOSE_CONFIRM_DIALOG_NODE_ID,
             focus_id: a11y::CLOSE_CONFIRM_SAVE_NODE_ID, owner: ComponentKey::Popups,
         }
@@ -1642,22 +1638,24 @@ fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
     if s.workspace_close_recovery_open {
         let copy = layer_ui::bootstrap_view(loc);
         let buttons = [
-            modal_btn(
+            ModalDialogButton::new(
                 copy.common.keep_open.as_ref(), c.control_fill, c.text,
                 HitTarget::WorkspaceCloseRecoveryAction { discard: false },
                 a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID,
             ),
-            modal_btn(
+            ModalDialogButton::new(
                 copy.recovery.close_without_saving.as_ref(), c.destructive_fill, c.destructive,
                 HitTarget::WorkspaceCloseRecoveryAction { discard: true },
                 a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID,
             ),
         ];
         ModalDialog {
-            class: CapyDialog::Modal, viewport: f.viewport, card_w: 400.0,
+            class: CapyDialog::Modal, viewport: f.viewport,
+            card_w: dialog_metrics::RECOVERY_CARD_WIDTH,
             heading: copy.recovery.workspace_not_saved.as_ref(),
             description: copy.recovery.close_save_failed.as_ref(),
-            backdrop: HitTarget::WorkspaceCloseRecoveryBackdrop, buttons: &buttons, btn_gap: 10.0,
+            backdrop: HitTarget::WorkspaceCloseRecoveryBackdrop, buttons: &buttons,
+            btn_gap: dialog_metrics::RECOVERY_BTN_GAP,
             root_id: a11y::ROOT_NODE_ID, dialog_id: a11y::WORKSPACE_CLOSE_DIALOG_NODE_ID,
             focus_id: a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID, owner: ComponentKey::Popups,
         }
@@ -1669,12 +1667,6 @@ fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
     }
 }
 
-fn a11y_action(msg: AppMsg) -> EventResponse<AppMsg> {
-    let mut r = EventResponse::action(msg);
-    r.a11y_changed = true;
-    r
-}
-
 fn handle_popups_pointer(
     ctx: &mut CapyEventCtx<'_>, hit: Option<&HitTarget>, event: &PointerEvent,
 ) -> EventResponse<AppMsg> {
@@ -1682,34 +1674,36 @@ fn handle_popups_pointer(
     match hit {
         Some(HitTarget::CloseConfirmBackdrop) => ctx.state().pending_close_confirm().map_or_else(
             EventResponse::ignored,
-            |(id, _)| a11y_action(AppMsg::CloseConfirm(id, CloseDecision::Cancel)),
+            |(id, _)| EventResponse::action(AppMsg::CloseConfirm(id, CloseDecision::Cancel)).with_a11y(),
         ),
         Some(HitTarget::CloseConfirmAction { id, decision }) => {
-            a11y_action(AppMsg::CloseConfirm(*id, *decision))
+            EventResponse::action(AppMsg::CloseConfirm(*id, *decision)).with_a11y()
         }
         Some(HitTarget::WorkspaceCloseRecoveryBackdrop) => {
-            a11y_action(AppMsg::WorkspaceCloseRecovery(false))
+            EventResponse::action(AppMsg::WorkspaceCloseRecovery(false)).with_a11y()
         }
         Some(HitTarget::WorkspaceCloseRecoveryAction { discard }) => {
-            a11y_action(AppMsg::WorkspaceCloseRecovery(*discard))
+            EventResponse::action(AppMsg::WorkspaceCloseRecovery(*discard)).with_a11y()
         }
         Some(HitTarget::CommandSearchBackdrop | HitTarget::CommandSearchClose) => {
-            a11y_action(AppMsg::Ui(UiAction::CommandSearch { action: CommandSearchAction::Close }))
+            EventResponse::action(AppMsg::Ui(UiAction::CommandSearch {
+                action: CommandSearchAction::Close,
+            }))
+            .with_a11y()
         }
         Some(HitTarget::CommandSearchInput) => {
-            let mut r = EventResponse::consumed().with_focus(a11y::COMMAND_SEARCH_NODE_ID);
-            r.a11y_changed = true;
-            r
+            EventResponse::consumed().with_focus(a11y::COMMAND_SEARCH_NODE_ID).with_a11y()
         }
         Some(HitTarget::CommandSearchResult { id, enabled: true, .. }) => {
             let state = ctx.state();
             let value = state.snapshot.as_deref()
                 .and_then(|s| s.command_search.as_ref().as_ref())
                 .and_then(|cs| cs.parameter.as_ref())
-                .map(|_| state.command_search_query.clone());
-            a11y_action(AppMsg::Ui(UiAction::CommandSearch {
+                .map(|_| state.command_search.query.clone());
+            EventResponse::action(AppMsg::Ui(UiAction::CommandSearch {
                 action: CommandSearchAction::Execute { id: id.clone(), value },
             }))
+            .with_a11y()
         }
         Some(HitTarget::CommandSearchResult { .. }) => EventResponse::consumed(),
         _ => EventResponse::ignored(),
@@ -1718,70 +1712,49 @@ fn handle_popups_pointer(
 
 fn handle_popups_key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> EventResponse<AppMsg> {
     let state = ctx.state_mut();
-    if state.workspace_close_recovery_open
-        && (key.keysym == KEYSYM_ESCAPE || key.keysym == KEYSYM_RETURN)
-    {
-        return a11y_action(AppMsg::WorkspaceCloseRecovery(false));
+    if state.workspace_close_recovery_open && classify_modal_key(key).is_some() {
+        return EventResponse::action(AppMsg::WorkspaceCloseRecovery(false)).with_a11y();
     }
-    if let Some((id, _)) = state.pending_close_confirm() {
-        let decision = match key.keysym {
-            KEYSYM_ESCAPE => Some(CloseDecision::Cancel),
-            KEYSYM_RETURN => Some(CloseDecision::Save),
-            _ => None,
+    if let Some((id, _)) = state.pending_close_confirm()
+        && let Some(action) = classify_modal_key(key)
+    {
+        let decision = match action {
+            ModalKeyAction::Cancel => CloseDecision::Cancel,
+            ModalKeyAction::Confirm => CloseDecision::Save,
         };
-        if let Some(decision) = decision {
-            return a11y_action(AppMsg::CloseConfirm(id, decision));
-        }
+        return EventResponse::action(AppMsg::CloseConfirm(id, decision)).with_a11y();
     }
     if key.keysym == KEYSYM_ESCAPE && state.popups.close_menu() {
-        let mut r = EventResponse::consumed();
-        r.popup_changed = true;
-        r.a11y_changed = true;
-        return r;
+        return EventResponse::consumed().with_popup_changed().with_a11y();
     }
-    if let Some(entering_param) = state.snapshot.as_deref()
+    let Some(entering_param) = state.snapshot.as_deref()
         .and_then(|s| s.command_search.as_ref().as_ref())
         .map(|s| s.parameter.is_some())
-    {
-        if key.keysym == KEYSYM_ESCAPE {
-            return a11y_action(AppMsg::Ui(UiAction::CommandSearch {
-                action: CommandSearchAction::Back,
-            }));
+    else {
+        return EventResponse::ignored();
+    };
+    let Some(action) = state.command_search.handle_key(key, !entering_param) else {
+        return EventResponse::ignored();
+    };
+    let search_action = |act| {
+        EventResponse::action(AppMsg::Ui(UiAction::CommandSearch { action: act })).with_a11y()
+    };
+    match action {
+        SearchKeyAction::Back => search_action(CommandSearchAction::Back),
+        SearchKeyAction::Commit => {
+            search_action(CommandSearchAction::Commit { text: state.command_search.query.clone() })
         }
-        if key.keysym == KEYSYM_RETURN || key.keysym == KEYSYM_KP_ENTER {
-            return a11y_action(AppMsg::Ui(UiAction::CommandSearch {
-                action: CommandSearchAction::Commit { text: state.command_search_query.clone() },
-            }));
-        }
-        if !entering_param && (key.keysym == KEYSYM_UP || key.keysym == KEYSYM_DOWN) {
-            let delta = if key.keysym == KEYSYM_UP { -1 } else { 1 };
-            return a11y_action(AppMsg::Ui(UiAction::CommandSearch {
-                action: CommandSearchAction::Move { delta },
-            }));
-        }
-        let query_edited = if key.keysym == KEYSYM_BACKSPACE {
-            state.command_search_query.pop();
-            true
-        } else if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
-            && !key.utf8.is_empty() && key.utf8.chars().all(|c| !c.is_control())
-        {
-            state.command_search_query.push_str(&key.utf8);
-            true
-        } else {
-            false
-        };
-        if query_edited {
-            let mut r = EventResponse::consumed().with_rebuild();
+        SearchKeyAction::Move(delta) => search_action(CommandSearchAction::Move { delta }),
+        SearchKeyAction::QueryEdited => {
+            let mut r = EventResponse::consumed().with_rebuild().with_a11y();
             if !entering_param {
                 r.messages.push(AppMsg::Ui(UiAction::CommandSearch {
-                    action: CommandSearchAction::Query { text: state.command_search_query.clone() },
+                    action: CommandSearchAction::Query { text: state.command_search.query.clone() },
                 }));
             }
-            r.a11y_changed = true;
-            return r;
+            r
         }
     }
-    EventResponse::ignored()
 }
 
 fn paint_canvas_bar_overlay(

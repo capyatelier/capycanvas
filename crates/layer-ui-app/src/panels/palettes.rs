@@ -16,6 +16,9 @@ use crate::panels::{
     dispatch_standard_panel_event, rgb_hex, srgb_from_rgb_color,
 };
 
+use layer_ui_kit::metrics::palettes::*;
+use layer_ui_kit::metrics::panel::SEPARATOR_STEP;
+
 pub struct PalettesPanel {
     pub(crate) scroll: ScrollView<AppMsg>,
 }
@@ -31,19 +34,23 @@ impl PanelModule for PalettesPanel {
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         let grid = PaletteGridLayout::new(ctx.inner_width.round() as i32);
         let pitch = grid.pitch as f32;
-        let viewport_h = (4.0 * pitch - 4.0).max(2.0 * pitch - 4.0);
-        let fixed = ctx.metrics.spacing.panel_inset * 2.0 + pitch + 28.0 + ctx.metrics.control_height;
+        let viewport_h = (MEASURE_VISIBLE_ROWS * pitch - MEASURE_SWATCH_GAP)
+            .max(2.0 * pitch - MEASURE_SWATCH_GAP);
+        let fixed = ctx.metrics.spacing.panel_inset * 2.0
+            + pitch
+            + MEASURE_CHROME_EXTRA
+            + ctx.metrics.control_height;
         (fixed + viewport_h, Some(PanelScrollMeasurement { fixed_height: fixed, unit_height: pitch }))
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        if body.width < 32.0 || body.height < 48.0 {
+        if body.width < MIN_BODY_WIDTH || body.height < MIN_BODY_HEIGHT {
             return;
         }
         let snapshot = ctx.snapshot;
         let m = ctx.theme.metrics;
         let pad = m.spacing.panel_inset;
-        let inner_w = (body.width - pad * 2.0).max(24.0);
+        let inner_w = (body.width - pad * 2.0).max(MIN_INNER_WIDTH);
         let library = &snapshot.brush.color_library;
         let grid = PaletteGridLayout::new(inner_w.round() as i32);
         let pitch = grid.pitch as f32;
@@ -70,7 +77,7 @@ impl PanelModule for PalettesPanel {
         y += cell_h + m.spacing.md;
 
         ctx.separator(Rect::new(body.x + pad, y, inner_w, m.spacing.separator), CapySeparator::Border);
-        y += 7.0;
+        y += SEPARATOR_STEP;
 
         let footer_h = m.control_height + m.spacing.xl;
         let scroll_vp = Rect::new(
@@ -141,14 +148,15 @@ impl PanelModule for PalettesPanel {
                 default_pal.as_ref()
             }
         };
-        let sel_r = Rect::new(body.x + pad, foot_y, (inner_w * 0.48).max(64.0), m.control_height);
+        let sel_w = (inner_w * SELECTOR_WIDTH_RATIO).max(SELECTOR_MIN_WIDTH);
+        let sel_r = Rect::new(body.x + pad, foot_y, sel_w, m.control_height);
         let sel_layout = paint_palette_selector_button(&mut ctx.paint, ctx.theme, sel_r, pal_name);
         ctx.record(ElementKind::Button, sel_r, None);
         ctx.record(ElementKind::TextRun, sel_layout.text_rect, Some(pal_name));
         ctx.record(ElementKind::Icon, sel_layout.chevron_rect, Some("pan-up-symbolic"));
 
         let info_x = sel_r.max_x() + m.spacing.md;
-        let info_w = (body.max_x() - pad - info_x).max(20.0);
+        let info_w = (body.max_x() - pad - info_x).max(INFO_MIN_WIDTH);
         let default_swatch;
         let sel_swatch_name = match active_palette
             .and_then(|p| library.selected.and_then(|id| p.swatches.iter().find(|s| s.id == id)))

@@ -7,6 +7,7 @@ use layer_ui::{
     PanelScrollMeasurement, UiAction,
 };
 use layer_ui_kit::components::charts::paint_navigator_frame;
+use layer_ui_kit::metrics::navigator::*;
 
 use crate::a11y::NAVIGATOR_OVERVIEW_NODE_ID;
 use crate::hit::HitTarget;
@@ -64,7 +65,7 @@ impl PanelModule for NavigatorPanel {
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        if body.width < 32.0 || body.height < 40.0 {
+        if body.width < MIN_BODY_WIDTH || body.height < MIN_BODY_HEIGHT {
             return;
         }
         let m = ctx.theme.metrics;
@@ -72,8 +73,8 @@ impl PanelModule for NavigatorPanel {
         let ctrl_h = m.control_height;
         let overview_r = place(
             body,
-            Span::inset(pad, 24.0),
-            Span::Fill { before: pad, after: pad + ctrl_h + m.spacing.sm, min: 24.0 },
+            Span::inset(pad, MIN_OVERVIEW_SIZE),
+            Span::Fill { before: pad, after: pad + ctrl_h + m.spacing.sm, min: MIN_OVERVIEW_SIZE },
         );
 
         let snapshot = ctx.snapshot;
@@ -117,7 +118,9 @@ impl PanelModule for NavigatorPanel {
         ctx.record(ElementKind::CustomDrawing, overview_r, None);
 
         let buttons = Rect::new(overview_r.x, overview_r.max_y() + m.spacing.sm, overview_r.width, ctrl_h);
-        let grid = Grid::new(NAVIGATOR_COMMANDS.len(), ctrl_h).gap(m.spacing.sm, 0.0).min_cell(16.0);
+        let grid = Grid::new(NAVIGATOR_COMMANDS.len(), ctrl_h)
+            .gap(m.spacing.sm, 0.0)
+            .min_cell(MIN_BUTTON_WIDTH);
         for (idx, cmd) in NAVIGATOR_COMMANDS.iter().enumerate() {
             let br = grid.cell(buttons.width, idx).translate(buttons.x, buttons.y);
             let icon = command_icon(*cmd);

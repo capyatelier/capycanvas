@@ -28,9 +28,13 @@ pub(crate) fn emit(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
     tree.push_child(CANVAS_VIEW_INFO_NODE_ID, CANVAS_CAMERA_NODE_ID, label_node("canvas-camera", &readout, view_info_rect));
 }
 
+const POLICY_PERCENT_SCALE: f32 = 100.0;
+
 fn camera_readout(snap: Option<&UiSnapshot>) -> String {
     let Some(snap) = snap else { return "100% · 0°".to_owned(); };
-    format!("{}% · {}°", (snap.camera.zoom * 100.0).round() as i32, snap.camera.rotation.to_degrees().round() as i32)
+    let zoom_pct = (snap.camera.zoom * POLICY_PERCENT_SCALE).round() as i32;
+    let deg = snap.camera.rotation.to_degrees().round() as i32;
+    format!("{zoom_pct}% · {deg}°")
 }
 
 pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<EventResponse<AppMsg>> {

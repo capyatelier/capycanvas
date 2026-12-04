@@ -35,7 +35,7 @@ impl PanelModule for FilterTypesPanel {
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        if body.width < 32.0 || body.height < 40.0 {
+        if body.width < MIN_BODY_WIDTH || body.height < MIN_BODY_HEIGHT {
             return;
         }
         let snapshot = ctx.snapshot;
@@ -45,8 +45,8 @@ impl PanelModule for FilterTypesPanel {
         let cancel_h = m.control_height + m.spacing.md;
         let list_vp = place(
             body,
-            Span::inset(pad, 20.0),
-            Span::Fill { before: pad, after: pad + cancel_h, min: 24.0 },
+            Span::inset(pad, MIN_LIST_WIDTH),
+            Span::Fill { before: pad, after: pad + cancel_h, min: MIN_LIST_HEIGHT },
         );
         let stride = ROW_HEIGHT + m.spacing.xs;
         let list = VirtualList::new(categories.len(), stride, ROW_HEIGHT);
@@ -78,7 +78,7 @@ impl PanelModule for FilterTypesPanel {
         );
         let ctr = place(
             cancel_r,
-            Span::Fill { before: m.spacing.md, after: 12.0 - m.spacing.md, min: 12.0 },
+            Span::inset(m.spacing.md, CANCEL_LABEL_MIN_WIDTH),
             Span::start(m.spacing.md, m.typography.label.line_height),
         );
         ctx.control_button(cancel_r, cancel_label.as_ref(), ctr, false, false);

@@ -10,6 +10,7 @@ use layer_ui::{
     UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::surface::{GlassState, sheet_surface_clipped};
+use layer_ui_kit::metrics::drawer;
 use layer_ui_kit::{CAPY_METRICS, CapyMetrics, CapyTabBar, bounds_to_rect};
 
 use crate::a11y::{TOOL_DRAWER_NODE_ID, WORKSPACE_CONTAINER_NODE_ID};
@@ -61,7 +62,7 @@ pub(crate) fn drawer_column_group(snapshot: &UiSnapshot, key: u32) -> Option<u32
 pub fn resolve_drawer_placement(
     drawer: &ContentDrawer, layout: &DockLayout, viewport: [f32; 2], metrics: &CapyMetrics,
 ) -> Option<DrawerPlacement> {
-    let max_h = (viewport[1] - 96.0).max(160.0);
+    let max_h = (viewport[1] - drawer::VIEWPORT_RESERVE_HEIGHT).max(drawer::MIN_MAX_HEIGHT);
     let heights: Vec<f32> = drawer.columns.iter().map(|col| {
         col.iter()
             .map(|p| drawer.body_minimum_height(*p).max(metrics.drawer_min_body_height))

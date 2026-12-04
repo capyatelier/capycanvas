@@ -34,7 +34,7 @@ impl PanelModule for AdjustmentsPanel {
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        if body.width < 32.0 || body.height < 40.0 {
+        if body.width < MIN_BODY_WIDTH || body.height < MIN_BODY_HEIGHT {
             return;
         }
         let snapshot = ctx.snapshot;
@@ -61,10 +61,10 @@ impl PanelModule for AdjustmentsPanel {
         };
 
         let hdr_h = m.control_height;
-        let header = place(body, Span::inset(pad, 20.0), Span::start(pad, hdr_h));
+        let header = place(body, Span::inset(pad, MIN_HEADER_WIDTH), Span::start(pad, hdr_h));
         let dd_r = place(
             header,
-            Span::Fill { before: 0.0, after: hdr_h + m.spacing.sm, min: 40.0 },
+            Span::Fill { before: 0.0, after: hdr_h + m.spacing.sm, min: MIN_DROPDOWN_WIDTH },
             Span::FILL,
         );
         ctx.menu_button(dd_r, Some("layer-adjustments-symbolic"), active_cat_label, None);
@@ -80,8 +80,12 @@ impl PanelModule for AdjustmentsPanel {
         );
 
         let list_y = dd_r.max_y() + m.spacing.md;
-        let list_vp =
-            Rect::new(header.x, list_y, header.width, (body.max_y() - list_y - pad).max(20.0));
+        let list_vp = Rect::new(
+            header.x,
+            list_y,
+            header.width,
+            (body.max_y() - list_y - pad).max(MIN_LIST_HEIGHT),
+        );
         let adjustments = &snapshot.document.adjustments;
         let stride = ROW_HEIGHT + m.spacing.xs;
         let list = VirtualList::new(adjustments.len(), stride, ROW_HEIGHT);

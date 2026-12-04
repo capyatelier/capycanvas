@@ -51,9 +51,10 @@ pub use motion::{
     DirectScrollTarget, ScrollFlingAnim,
 };
 pub use overlay::{
-    ActionBar, ActionBarItem, MenuPopup, ModalDialog, ModalDialogButton, PopupA11yIds,
-    PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupStack, SearchDialog,
-    SearchDialogIds, ToastBanner, TooltipPopup, toast_banner_rect,
+    ActionBar, ActionBarItem, MenuPopup, ModalDialog, ModalDialogButton, ModalKeyAction,
+    PopupA11yIds, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupStack, SearchDialog,
+    SearchDialogIds, SearchDialogState, SearchKeyAction, ToastBanner, TooltipPopup,
+    apply_search_key, build_popup_scene, classify_modal_key, toast_banner_rect,
 };
 pub use paint::{ActiveScroll, Element, PaintCtx, RingArcSpec, ScrollGuard, ScrollScope, ScrollSpec};
 pub use placement::{Placement, PlacementAlign, PlacementRequest, PlacementSide, place_anchored};

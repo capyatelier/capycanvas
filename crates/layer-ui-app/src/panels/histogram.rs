@@ -34,21 +34,21 @@ impl PanelModule for HistogramPanel {
             + t.control_height * 2.0
             + CHART_MAX_HEIGHT
             + t.typography.label.line_height
-            + 24.0
-            + t.spacing.sm * 5.0;
+            + MEASURE_LOG_ROW_HEIGHT
+            + t.spacing.sm * MEASURE_GAP_COUNT;
         (h, None)
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        if body.width < 32.0 || body.height < 64.0 {
+        if body.width < MIN_BODY_WIDTH || body.height < MIN_BODY_HEIGHT {
             return;
         }
         let waveform = self.waveform;
         let m = ctx.theme.metrics;
         let pad = m.spacing.panel_inset;
-        let content = place(body, Span::inset(pad, 24.0), Span::FILL);
+        let content = place(body, Span::inset(pad, MIN_CONTENT_WIDTH), Span::FILL);
         let inner_w = content.width;
-        let halves = Grid::new(2, m.control_height).gap(m.spacing.sm, 0.0).min_cell(32.0);
+        let halves = Grid::new(2, m.control_height).gap(m.spacing.sm, 0.0).min_cell(MIN_DROPDOWN_WIDTH);
         let snapshot = ctx.snapshot;
         let loc = &snapshot.settings.localization;
         let view = if waveform {
@@ -84,8 +84,11 @@ impl PanelModule for HistogramPanel {
         ctx.menu_button(halves.cell(inner_w, 1).translate(content.x, y), None, ch_label, Some(ch_ui));
         y += m.control_height + m.spacing.sm;
 
-        let footer_need =
-            m.typography.label.line_height + m.spacing.sm * 2.0 + 22.0 + m.control_height + pad;
+        let footer_need = m.typography.label.line_height
+            + m.spacing.sm * 2.0
+            + FOOTER_LOG_RESERVE
+            + m.control_height
+            + pad;
         let chart_h = (body.max_y() - y - footer_need).clamp(CHART_MIN_HEIGHT, CHART_MAX_HEIGHT);
         let chart_r = Rect::new(content.x, y, inner_w, chart_h);
         let bins = view
@@ -116,7 +119,7 @@ impl PanelModule for HistogramPanel {
         let log_tr = Rect::new(
             box_r.max_x() + m.spacing.md,
             log_r.y + m.spacing.xs,
-            (inner_w - 22.0).max(16.0),
+            (inner_w - LOG_LABEL_OFFSET).max(LOG_LABEL_MIN_WIDTH),
             m.typography.label.line_height,
         );
         ctx.record(ElementKind::Toggle, log_r, None);
@@ -127,14 +130,14 @@ impl PanelModule for HistogramPanel {
             HistogramAction::Logarithmic { enabled: !view.logarithmic }
         };
         ctx.push_action_hit(log_r, UiAction::Histogram { action: log_action });
-        y += 24.0;
+        y += LOG_ROW_STEP;
 
         let foot_h = m.control_height;
         let tog_w = TOGGLE_WIDTH;
         let status_r = Rect::new(
             content.x,
             y + m.spacing.md,
-            (inner_w - tog_w * 2.0 - m.spacing.lg).max(20.0),
+            (inner_w - tog_w * 2.0 - m.spacing.lg).max(STATUS_MIN_WIDTH),
             m.typography.label.line_height,
         );
         let status_text = if view.status.is_empty() {

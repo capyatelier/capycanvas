@@ -23,6 +23,14 @@ use crate::panels::{
     linear_srgb_from_rgb_color,
 };
 
+use layer_ui_kit::metrics::color::*;
+use layer_ui_kit::metrics::panel::MIN_BODY_EXTENT;
+
+const POLICY_HDR_EV_MIN: f64 = -4.0;
+const POLICY_HDR_EV_MAX: f64 = 4.0;
+const POLICY_HDR_EV_STEP: f64 = 0.1;
+const POLICY_HDR_RANGE_EPSILON: f32 = 0.0001;
+
 enum ColorDrag {
     Wheel { wheel_rect: Rect, size: f32, part: ColorWheelPart },
     HdrArc { stage_rect: Rect, size: f32, range: [f32; 2] },
@@ -68,29 +76,29 @@ impl PanelModule for ColorPanel {
     }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-        let wheel_w = ctx.inner_width.max(128.0);
+        let wheel_w = ctx.inner_width.max(MIN_MEASURE_WIDTH);
         let layout = if ctx.snapshot.is_float_document {
             ColorPanelLayout::with_hdr(wheel_w)
         } else {
             ColorPanelLayout::new(wheel_w)
         };
-        (layout.map_or(wheel_w, |l| l.height().ceil()) + 14.0, None)
+        (layout.map_or(wheel_w, |l| l.height().ceil()) + MEASURE_EXTRA_HEIGHT, None)
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        if body.width < 48.0 || body.height < 48.0 {
+        if body.width < MIN_BODY_SIZE || body.height < MIN_BODY_SIZE {
             return;
         }
         let m = ctx.theme.metrics;
         let pad = m.spacing.panel_inset;
-        let inner_w = (body.width - pad * 2.0).max(48.0);
-        let inner_h = (body.height - pad * 2.0).max(48.0);
+        let inner_w = (body.width - pad * 2.0).max(MIN_BODY_SIZE);
+        let inner_h = (body.height - pad * 2.0).max(MIN_BODY_SIZE);
         let snapshot = ctx.snapshot;
         let hdr = snapshot.is_float_document;
         let (size, layout) = if let Some(fit) = ColorPanelLayout::fit(inner_w, Some(inner_h), 0.0, hdr) {
             (fit.size, fit.layout)
         } else {
-            let fallback_size = inner_w.min(inner_h).clamp(128.0, 260.0);
+            let fallback_size = inner_w.min(inner_h).clamp(FALLBACK_MIN_SIZE, FALLBACK_MAX_SIZE);
             let layout = if hdr {
                 ColorPanelLayout::with_hdr(fallback_size)
             } else {
@@ -108,10 +116,10 @@ impl PanelModule for ColorPanel {
         let wheel_r = at(layout.wheel);
         let colors_state = &snapshot.brush.colors;
         let hue = colors_state.wheel_components()[0];
-        let shape_id = match colors_state.shape {
-            ColorShape::Circle => 0.0_f32,
-            ColorShape::Square => 1.0_f32,
-            ColorShape::Triangle => 2.0_f32,
+        let shape_id: f32 = match colors_state.shape {
+            ColorShape::Circle => 0.0,
+            ColorShape::Square => 1.0,
+            ColorShape::Triangle => 2.0,
         };
         let ok = okhsv_hue_parameters(colors_state.rgb_space(), hue);
         let ev = if hdr { colors_state.hdr_intensity() } else { 0.0 };
@@ -150,9 +158,9 @@ impl PanelModule for ColorPanel {
                     arc.set_label(&*loc.text(MessageId::NATIVE_COLOR_INTENSITY_EV));
                     arc.set_bounds(ak_rect(stage_r));
                     arc.set_numeric_value(f64::from(ev));
-                    arc.set_min_numeric_value(-4.0);
-                    arc.set_max_numeric_value(4.0);
-                    arc.set_numeric_value_step(0.1);
+                    arc.set_min_numeric_value(POLICY_HDR_EV_MIN);
+                    arc.set_max_numeric_value(POLICY_HDR_EV_MAX);
+                    arc.set_numeric_value_step(POLICY_HDR_EV_STEP);
                     arc.add_action(Action::SetValue);
                     arc
                 });
@@ -197,7 +205,8 @@ impl PanelModule for ColorPanel {
             let tick_cx = origin_x + (tick[0][0] + tick[1][0]) * 0.5;
             let tick_cy = origin_y + (tick[0][1] + tick[1][1]) * 0.5;
             paint_hdr_zero_tick(&mut ctx.paint, ctx.theme, tick_cx, tick_cy);
-            let frac = ((ev - range[0]) / (range[1] - range[0]).max(0.0001)).clamp(0.0, 1.0);
+            let span = (range[1] - range[0]).max(POLICY_HDR_RANGE_EPSILON);
+            let frac = ((ev - range[0]) / span).clamp(0.0, 1.0);
             let marker_pt = arc.point(frac);
             let ev_gain = ev.exp2();
             let ev_lin = [base_lin[0] * ev_gain, base_lin[1] * ev_gain, base_lin[2] * ev_gain, 1.0];
@@ -206,11 +215,15 @@ impl PanelModule for ColorPanel {
                 &mut ctx.paint, ctx.theme, ev_pos, arc.marker_radius, ev_lin, headroom, rendition,
             );
             let ev_text = format!("{ev:+.2} EV");
-            let cap_y = (origin_y + arc.center[1] + arc.radius + arc.width * 0.5 + 3.0)
+            let cap_y = (origin_y + arc.center[1] + arc.radius + arc.width * 0.5 + HDR_CAPTION_GAP)
                 .min(body.max_y() - m.typography.label.line_height);
             let ev_r = Rect::new(body.x + pad, cap_y, inner_w, m.typography.label.line_height);
+            let cap_size = layout
+                .intensity_caption
+                .font_size
+                .clamp(HDR_CAPTION_MIN_FONT, m.typography.label.size);
             let style = TypeStyle {
-                size: layout.intensity_caption.font_size.clamp(9.0, m.typography.label.size),
+                size: cap_size,
                 line_height: m.typography.label.line_height,
                 weight: m.typography.body.weight,
             };
@@ -254,7 +267,10 @@ impl PanelModule for ColorPanel {
             colors_state.readout.label(colors_state.shape), values[0], values[1], values[2],
         );
         let text_r = Rect::new(
-            body.x + pad, body.y + m.spacing.sm, inner_w.min(140.0), m.typography.body.line_height,
+            body.x + pad,
+            body.y + m.spacing.sm,
+            inner_w.min(READOUT_MAX_WIDTH),
+            m.typography.body.line_height,
         );
         ctx.record(ElementKind::Button, text_r, None);
         ctx.text(text_r, readout_text.as_str(), TextRole::TinySecondary, TextAlign::Center);
@@ -361,7 +377,7 @@ fn shape_icon(shape: ColorShape) -> &'static str {
 fn paint_color_icon_button(
     ctx: &mut PanelContentContext<'_>, r: Rect, icon: &'static str, action: UiAction,
 ) {
-    if r.width < 4.0 || r.height < 4.0 {
+    if r.width < MIN_BODY_EXTENT || r.height < MIN_BODY_EXTENT {
         return;
     }
     let ir = paint_circle_icon_button(&mut ctx.paint, ctx.theme, r, icon);

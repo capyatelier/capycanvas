@@ -23,6 +23,9 @@ use crate::panels::{
     cancel_slider_group, handle_action_button_pointer, handle_slider_group_pointer, rebuild_if,
 };
 
+use layer_ui_kit::metrics::panel::DEFAULT_MEASURE_HEIGHT;
+use layer_ui_kit::metrics::toolbar::*;
+
 pub const TOOLBAR_DEPS: PanelDeps = PanelDeps::COMMANDS
     .union(PanelDeps::BRUSH_STATE)
     .union(PanelDeps::BRUSH_TOOL_SETTINGS)
@@ -52,7 +55,7 @@ impl PanelModule for ToolbarPanel {
     fn deps(&self) -> PanelDeps { TOOLBAR_DEPS }
 
     fn measure(&self, _ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-        (200.0, None)
+        (DEFAULT_MEASURE_HEIGHT, None)
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
@@ -176,21 +179,28 @@ fn paint_toolbar_tool_options(
             ToolOption::Numeric(_) if vertical => [rect.width.min(tile_size), tile_size],
             ToolOption::Numeric(setting) => {
                 let lw = if style.text {
-                    (setting.label.len() as f32 * 6.8 + 8.0).clamp(36.0, 96.0)
+                    (setting.label.len() as f32 * OPTION_LABEL_CHAR_WIDTH + OPTION_LABEL_PAD_MEASURE)
+                        .clamp(OPTION_LABEL_MIN_MEASURE, OPTION_LABEL_MAX_MEASURE)
                 } else {
-                    22.0
+                    OPTION_ICON_ONLY_LABEL_WIDTH
                 };
-                let sw = if style.sliders { 92.0 } else { 48.0 };
-                [lw + sw + 44.0, row_h]
+                let sw = if style.sliders { OPTION_SLIDER_WIDTH } else { OPTION_COMPACT_WIDTH };
+                [lw + sw + OPTION_VALUE_RESERVE, row_h]
             }
             ToolOption::Choice { segmented, items, .. } => [
-                if *segmented { items.len().clamp(1, 6) as f32 * 28.0 + 8.0 } else { 104.0 },
+                if *segmented {
+                    items.len().clamp(1, 6) as f32 * OPTION_SEG_ITEM_WIDTH + OPTION_SEG_PAD
+                } else {
+                    OPTION_DROPDOWN_WIDTH
+                },
                 row_h,
             ],
             ToolOption::Action { state, .. } => {
-                [(state.label.len() as f32 * 6.5 + 24.0).clamp(tile_size, 116.0), row_h]
+                let w = (state.label.len() as f32 * OPTION_ACTION_CHAR_WIDTH + OPTION_ACTION_PAD)
+                    .clamp(tile_size, OPTION_ACTION_MAX_WIDTH);
+                [w, row_h]
             }
-            _ => [96.0, row_h],
+            _ => [OPTION_FALLBACK_WIDTH, row_h],
         })
         .collect();
     let fitted = tool_options_layout(rect.width, rect.height, axis, &sizes, btn_sz, m.spacing.sm);
@@ -204,7 +214,9 @@ fn paint_toolbar_tool_options(
                 let value = ctx.slider_value(&slider_id, setting.value);
                 let (fill, text) = resolve_slider_fill_and_text(&setting.numeric, value);
                 let lw = if style.text {
-                    (setting.label.len() as f32 * 6.8 + 4.0).clamp(32.0, (r.width * 0.4).max(32.0))
+                    let max_lw = (r.width * OPTION_LABEL_MAX_RATIO).max(OPTION_LABEL_MIN_PAINT);
+                    (setting.label.len() as f32 * OPTION_LABEL_CHAR_WIDTH + OPTION_LABEL_PAD_PAINT)
+                        .clamp(OPTION_LABEL_MIN_PAINT, max_lw)
                 } else {
                     0.0
                 };
@@ -212,8 +224,10 @@ fn paint_toolbar_tool_options(
                     ctx.theme.slider_style(CapySlider::ToolbarOption, ctx.paint.tone, Interaction::NONE);
                 let track_h = slider_style.track_height;
                 let track_r = Rect::new(
-                    r.x + lw + m.spacing.sm, r.y + (r.height - track_h) * 0.5,
-                    (r.width - lw - 44.0).max(24.0), track_h,
+                    r.x + lw + m.spacing.sm,
+                    r.y + (r.height - track_h) * 0.5,
+                    (r.width - lw - OPTION_VALUE_RESERVE).max(OPTION_TRACK_MIN_WIDTH),
+                    track_h,
                 );
                 let thumb_tx = ctx.slider_thumb(&slider_id, track_r, false, fill);
                 let label_opt = style.text.then_some(setting.label.as_ref());
@@ -233,12 +247,15 @@ fn paint_toolbar_tool_options(
             ToolOption::Choice { segmented, items, .. } => {
                 if *segmented {
                     let count = items.len().max(1);
-                    let bw = ((r.width - (count - 1) as f32 * m.spacing.xs) / count as f32).max(20.0);
+                    let bw = ((r.width - (count - 1) as f32 * m.spacing.xs) / count as f32)
+                        .max(OPTION_SEG_MIN_SIZE);
                     ctx.record(ElementKind::Segmented, r, None);
                     for (idx, item) in items.iter().enumerate() {
                         let br = Rect::new(
-                            r.x + idx as f32 * (bw + m.spacing.xs), r.y + m.spacing.sm,
-                            bw, (r.height - m.spacing.lg).max(20.0),
+                            r.x + idx as f32 * (bw + m.spacing.xs),
+                            r.y + m.spacing.sm,
+                            bw,
+                            (r.height - m.spacing.lg).max(OPTION_SEG_MIN_SIZE),
                         );
                         let spec = SegmentChipSpec {
                             rect: br, radius: m.radius.control, icon: Some(item.icon),
@@ -256,16 +273,20 @@ fn paint_toolbar_tool_options(
                 } else {
                     let sel = items.iter().find(|i| i.selected).or_else(|| items.first());
                     let label = sel.map_or("", |i| i.label.as_ref());
-                    let btn_h = (r.height - m.spacing.lg).max(22.0);
+                    let btn_h = (r.height - m.spacing.lg).max(OPTION_BTN_MIN_HEIGHT);
                     let btn_r = Rect::new(r.x, r.y + m.spacing.sm, r.width, btn_h);
                     ctx.menu_button(btn_r, sel.map(|i| i.icon), label, None);
                 }
             }
             ToolOption::Action { state, .. } => {
-                let br = Rect::new(r.x, r.y + m.spacing.sm, r.width, (r.height - m.spacing.lg).max(22.0));
+                let btn_h = (r.height - m.spacing.lg).max(OPTION_BTN_MIN_HEIGHT);
+                let br = Rect::new(r.x, r.y + m.spacing.sm, r.width, btn_h);
                 let lh = m.typography.body.line_height;
                 let tr = Rect::new(
-                    br.x + m.spacing.md, br.y + (br.height - lh) * 0.5, (br.width - 12.0).max(8.0), lh,
+                    br.x + m.spacing.md,
+                    br.y + (br.height - lh) * 0.5,
+                    (br.width - m.spacing.md * 2.0).max(OPTION_BTN_TEXT_MIN_WIDTH),
+                    lh,
                 );
                 ctx.control_button(br, state.label.as_ref(), tr, true, state.selected);
                 if state.enabled {

@@ -224,6 +224,16 @@ impl<Msg> EventResponse<Msg> {
         self
     }
 
+    pub fn with_popup_changed(mut self) -> Self {
+        self.popup_changed = true;
+        self
+    }
+
+    pub fn with_a11y(mut self) -> Self {
+        self.a11y_changed = true;
+        self
+    }
+
     pub fn with_ime_a11y(mut self) -> Self {
         self.ime_changed = true;
         self.a11y_changed = true;

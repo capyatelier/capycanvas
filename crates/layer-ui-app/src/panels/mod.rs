@@ -31,6 +31,7 @@ use layer_ui::{
     PanelMeasurementBatch, PanelMeasurementReport, PanelMetricContext, PanelScrollMeasurement,
     UiAction, UiSnapshot,
 };
+use layer_ui_kit::metrics::{panel, tabs};
 use layer_ui_kit::{CAPY_METRICS, CapyMetrics, metric_style_tag};
 
 use crate::SliderId;
@@ -582,7 +583,7 @@ pub fn measure_header_action(snapshot: &UiSnapshot, viewport_width: f32) -> UiAc
     UiAction::MeasureHeader { height, items }
 }
 
-use layer_ui_kit::metrics::tabs;
+const POLICY_MAX_METRIC_SCALE: f32 = 8.0;
 
 pub fn measure_panel_batch(
     snapshot: &UiSnapshot, viewport: [f32; 2], scale: f32, dark: bool, generation: u64,
@@ -590,7 +591,7 @@ pub fn measure_panel_batch(
     let metrics = &CAPY_METRICS;
     let registry = PanelRegistry::new();
     let context = PanelMetricContext {
-        generation: generation.max(1), scale: scale.clamp(0.5, 8.0),
+        generation: generation.max(1), scale: scale.clamp(0.5, POLICY_MAX_METRIC_SCALE),
         layout_grid: 1.0, text_scale: 1.0,
         style: metric_style_tag(snapshot.settings.platform, scale, dark),
     };
@@ -611,15 +612,19 @@ pub fn measure_panel_batch(
     let reports = requests
         .into_iter()
         .map(|request| {
-            let width = request.width.max(100.0);
+            let width = request.width.max(panel::DEFAULT_MEASURE_WIDTH);
             let measure_ctx = PanelMeasureContext {
-                snapshot, metrics, width, inner_width: (width - pad * 2.0).max(32.0), doc_size,
+                snapshot,
+                metrics,
+                width,
+                inner_width: (width - pad * 2.0).max(panel::DEFAULT_MEASURE_INNER_MIN),
+                doc_size,
             };
             let (content_height, scroll) = registry
                 .get(request.identity.panel)
-                .map_or((200.0, None), |v| v.measure(&measure_ctx));
+                .map_or((panel::DEFAULT_MEASURE_HEIGHT, None), |v| v.measure(&measure_ctx));
             let title = request.identity.panel.localized_label(&snapshot.settings.localization);
-            let tab_w = (title.len() as f32 * tabs::MEASURE_CHAR_WIDTH + 38.0)
+            let tab_w = (title.len() as f32 * tabs::MEASURE_CHAR_WIDTH + tabs::MEASURE_PAD_WIDTH)
                 .max(tabs::MEASURE_MIN_WIDTH);
             PanelMeasurementReport {
                 request,

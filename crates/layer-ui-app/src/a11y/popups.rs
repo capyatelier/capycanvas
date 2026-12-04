@@ -40,7 +40,7 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
         if let Some(ActionData::Value(val)) = req.data.as_ref() {
             let text = val.to_string();
             let state = ctx.state_mut();
-            state.command_search_query = text.clone();
+            state.command_search.query = text.clone();
             let entering_param = state.snapshot.as_deref()
                 .and_then(|s| s.command_search.as_ref().as_ref())
                 .is_some_and(|cs| cs.parameter.is_some());
@@ -62,7 +62,7 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
         let state = ctx.state();
         let target = state.snapshot.as_deref().and_then(|s| s.command_search.as_ref().as_ref()).and_then(|cs| {
             let cmd = cs.results.get(idx)?;
-            let value = cs.parameter.as_ref().map(|_| state.command_search_query.clone());
+            let value = cs.parameter.as_ref().map(|_| state.command_search.query.clone());
             Some((cmd.id.clone(), cmd.enabled, value))
         });
         if let Some((id, enabled, value)) = target {
@@ -83,9 +83,7 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
             _ => None,
         };
         if let Some(decision) = decision {
-            let mut resp = EventResponse::action(AppMsg::CloseConfirm(req_id, decision));
-            resp.a11y_changed = true;
-            return Some(resp);
+            return Some(EventResponse::action(AppMsg::CloseConfirm(req_id, decision)).with_a11y());
         }
     }
     if ctx.state().workspace_close_recovery_open {
@@ -95,9 +93,7 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
             _ => None,
         };
         if let Some(discard) = discard {
-            let mut resp = EventResponse::action(AppMsg::WorkspaceCloseRecovery(discard));
-            resp.a11y_changed = true;
-            return Some(resp);
+            return Some(EventResponse::action(AppMsg::WorkspaceCloseRecovery(discard)).with_a11y());
         }
     }
     POPUP_A11Y_IDS.item_index(req.target_node).map(|idx| ctx.state_mut().popups.activate_menu_item(idx, AppMsg::Ui))
