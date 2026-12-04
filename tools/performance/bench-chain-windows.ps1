@@ -526,6 +526,28 @@ function Clear-Selection{
   Wait-Idle
  }
 }
+function Invoke-OptionalCommand([string]$Label){
+ Navigation-Focus;[CapyRowPointer]::Chord([uint32]$review.Id,[uint16[]]@(0x11),0x4b)
+ Wait-Until {$search=Find 'command-search' -Visible;$search -and $search.Current.HasKeyboardFocus} 'Command search did not open'
+ (Control 'command-search').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($Label)
+ Wait-Until {$row=Find 'command-result-0' -Visible;$row -and $row.Current.Name -eq $Label} "Command search did not list $Label"
+ $row=Find 'command-result-0' -Visible
+ if($row -and $row.Current.IsEnabled){Invoke-Id 'command-result-0'}
+ else{[CapyRowPointer]::Key([uint32]$review.Id,0x1b)}
+ Wait-Until {!(Find 'command-search' -Visible)} "Command search did not close after $Label"
+}
+function Prepare-Stroke([string]$Label,[string]$StepId){
+ if($Label -in 'Clone Stamp','Healing Brush','Spot Healing Brush'){
+  Invoke-OptionalCommand 'Use layer below as reference'
+  Wait-Idle
+ }
+ if($Label -in 'Clone Stamp','Healing Brush'){
+  Navigation-Command 'Set Source'
+  Wait-Idle;Navigation-Focus
+  $null=Pen (@(At .25 .5)*6) "$StepId-source"
+  Wait-Idle
+ }
+}
 function Prepare-Tap([string]$Tool,[int]$Index){
  if($Tool -eq 'magic_wand'){
   Clear-Selection
@@ -707,10 +729,12 @@ $handlers=@{
  }
  stroke={param($s,$e)
   $label=$presets[[int]$s.preset];if(!$label){Skip $e "Preset $($s.preset) has no English preset name in the Windows runner";return}
+  if($s.layer){Select-Layer $s.layer}
+  elseif($active -and $chainData.documents.$active.kind -eq 'photo'){Select-TopLayer}
   Select-Preset $label
   $size=if($s.size -eq 'guarantee'){$guaranteeSize}else{[int]$s.size};Set-BrushSize $size
   $reason=Place $s;if($reason){Skip $e $reason;return}
-  if($s.layer){Select-Layer $s.layer}
+  Prepare-Stroke $label $s.id
   Wait-Idle;Navigation-Focus
   $e.extra.priming=Pen (@(At .5 .5)*20) "$($s.id)-priming"
   Wait-Idle;Navigation-Focus

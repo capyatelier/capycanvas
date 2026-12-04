@@ -303,6 +303,71 @@ Prepare-Tap 'fill' 2
             'rows': 3,
         })
 
+    def test_prepare_stroke_marks_reference_below_and_arms_clone_source(self):
+        result = self.run_functions(('Invoke-OptionalCommand', 'Prepare-Stroke'), r'''
+Add-Type -TypeDefinition @'
+public static class CapyRowPointer {
+ public static System.Collections.Generic.List<string> Calls = new System.Collections.Generic.List<string>();
+ public static void Chord(uint pid, ushort[] modifiers, ushort key) { Calls.Add("chord:" + string.Join("+", modifiers) + ":" + key); }
+ public static void Key(uint pid, ushort key) { Calls.Add("key:" + key); }
+}
+'@
+$review=[pscustomobject]@{Id=1}
+$script:events=@();$script:searchOpen=$false;$script:query='';$script:refEnabled=$true
+function Navigation-Focus{$script:events+=@('focus')}
+function Wait-Idle{$script:events+=@('idle')}
+function Wait-Until([scriptblock]$Condition,[string]$Message){
+ if([CapyRowPointer]::Calls.Contains('chord:17:75') -and !$script:searchOpen -and !$script:closed){$script:searchOpen=$true}
+ if([CapyRowPointer]::Calls.Contains('key:27')){$script:searchOpen=$false;$script:closed=$true}
+ if(!(& $Condition)){throw $Message}
+}
+function At([double]$X,[double]$Y){@([int]($X*1000),[int]($Y*1000))}
+function Pen([int[]]$Path,[string]$Name){$script:events+=@("pen:$Name:$($Path[0]),$($Path[1]):$($Path.Length)");@{}}
+function Navigation-Command([string]$Label){$script:events+=@("cmd:$Label")}
+function Invoke-Id([string]$Id){
+ $script:events+=@("invoke:$Id:$($script:query)")
+ $script:searchOpen=$false;$script:closed=$true
+}
+function Find([string]$Name,[switch]$Visible){
+ if($Name -eq 'command-search' -and $script:searchOpen){return [pscustomobject]@{Current=[pscustomobject]@{HasKeyboardFocus=$true}}}
+ if($Name -eq 'command-result-0' -and $script:searchOpen -and $script:query){
+  return [pscustomobject]@{Current=[pscustomobject]@{Name=$script:query;IsEnabled=$script:refEnabled}}
+ }
+}
+function Control([string]$Name){
+ $box=[pscustomobject]@{}
+ $box|Add-Member ScriptMethod GetCurrentPattern {
+  param($Pattern)
+  $p=[pscustomobject]@{}
+  $p|Add-Member ScriptMethod SetValue {param($v) $script:query=$v}
+  $p
+ }
+ $box
+}
+function Run-Clone([bool]$RefEnabled){
+ $script:events=@();$script:refEnabled=$RefEnabled;$script:searchOpen=$false;$script:closed=$false;$script:query=''
+ [CapyRowPointer]::Calls.Clear()
+ Prepare-Stroke 'Clone Stamp' 'draw.clone'
+ @{events=$script:events;calls=@([CapyRowPointer]::Calls)}
+}
+$first=Run-Clone $true
+$second=Run-Clone $false
+$script:events=@()
+Prepare-Stroke 'G-Pen' 'draw.gpen'
+@{first=$first;second=$second;gpen=$script:events}|ConvertTo-Json -Compress -Depth 4
+''')
+        self.assertEqual(result, {
+            'first': {
+                'events': ['focus', 'invoke:command-result-0:Use layer below as reference', 'idle', 'cmd:Set Source', 'idle', 'focus', 'pen:draw.clone-source:250,500:12', 'idle'],
+                'calls': ['chord:17:75'],
+            },
+            'second': {
+                'events': ['focus', 'idle', 'cmd:Set Source', 'idle', 'focus', 'pen:draw.clone-source:250,500:12', 'idle'],
+                'calls': ['chord:17:75', 'key:27'],
+            },
+            'gpen': [],
+        })
+
 
 class PalindromeTest(unittest.TestCase):
     def test_two_passes_run_a_b_b_a_with_each_first_pass_cold(self):
@@ -402,6 +467,19 @@ class CommandTest(unittest.TestCase):
         self.assertIn('name.Equals("Dropped",StringComparison.OrdinalIgnoreCase)', text)
         self.assertIn('if(!IsDisplayed(parts[droppedCol],shown))return true;', text)
         self.assertIn('[CapyBenchPresentMon]::IsDisplayed([string]$row.Dropped,$shown)', text)
+
+    def test_windows_runner_restores_paint_layer_and_prepares_retouching_strokes(self):
+        text = (bench.REPO / 'tools/performance/bench-chain-windows.ps1').read_text()
+        self.assertIn('function Invoke-OptionalCommand([string]$Label)', text)
+        self.assertIn('function Prepare-Stroke([string]$Label,[string]$StepId)', text)
+        self.assertIn("Invoke-OptionalCommand 'Use layer below as reference'", text)
+        self.assertIn("Navigation-Command 'Set Source'", text)
+        self.assertIn('Pen (@(At .25 .5)*6) "$StepId-source"', text)
+        stroke_block = text[text.index('stroke={param($s,$e)'):text.index('gesture={param($s,$e)')]
+        self.assertIn("elseif($active -and $chainData.documents.$active.kind -eq 'photo'){Select-TopLayer}", stroke_block)
+        self.assertIn('Prepare-Stroke $label $s.id', stroke_block)
+        self.assertLess(stroke_block.index('Select-TopLayer'), stroke_block.index('Prepare-Stroke $label $s.id'))
+        self.assertLess(stroke_block.index('Prepare-Stroke $label $s.id'), stroke_block.index('"$($s.id)-priming"'))
 
     def test_windows_runner_script_scope_variables_do_not_collide_case_insensitively(self):
         runner = bench.REPO / 'tools/performance/bench-chain-windows.ps1'
