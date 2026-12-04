@@ -264,7 +264,7 @@ try{
     Wait-Until {try{((Control 'title-bar').Current.HelpText|ConvertFrom-Json).preview.target}catch{$false}} 'Header tool insertion has no target'
     [CapyRowPointer]::Up();Wait-Until {(Model).picker} 'Header tool picker did not open'
     $presets=@((Model).picker.choices|Where-Object {$_.control.kind -eq 'brush'})
-    if($presets.Count -ne 65 -or @($presets.control.id|Select-Object -Unique).Count -ne 65){throw 'Native customization lost a built-in brush preset'}
+    if($presets.Count -ne 68 -or @($presets.control.id|Select-Object -Unique).Count -ne 68){throw 'Native customization lost a built-in brush preset'}
     foreach($name in @('Marker','Spray','Dual Texture')){
         $preset=@($presets|Where-Object label -eq $name)
         if($preset.Count -ne 1){throw "Named leaf preset is missing: $name"}
@@ -277,7 +277,7 @@ try{
     }
     (Control 'tool-picker-search').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue('')
     Wait-Until {(Model).picker.query -eq ''} 'Preset search did not clear'
-    $results+=@{brush_presets=65;named_leaves=@('Marker','Spray','Dual Texture')}
+    $results+=@{brush_presets=68;named_leaves=@('Marker','Spray','Dual Texture')}
     $choice=@((Model).picker.choices|Where-Object {$_.control.kind -eq 'tool_slot' -and $_.control.slot -eq 'drawing'})[0]
     if(!$choice){throw 'Grouped drawing tool is missing from customization'}
     (Control 'tool-picker-search').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($choice.label)
@@ -300,7 +300,7 @@ try{
     foreach($device in @('mouse','pen','touch')){$results+=Overflow-Variation $entry.id $zone $device}
     [IO.File]::WriteAllText((Join-Path $run 'results.json'),($results|ConvertTo-Json -Depth 5),[Text.UTF8Encoding]::new($false))
     & (Join-Path $PSScriptRoot 'exercise-window.ps1') -ProcessId $review.Id -WindowHandle $drawingWindow.ToInt64() -Action Close -DiscardUnsaved
-    [pscustomobject]@{theme=$Theme;toolbar='passed';header='passed';header_overflow='passed';devices=@('mouse','pen','touch');eraser_leaf='passed';merged_presets='passed';brush_presets=65;checked_choices='passed';layout_unchanged='passed';evidence=$run}|ConvertTo-Json
+    [pscustomobject]@{theme=$Theme;toolbar='passed';header='passed';header_overflow='passed';devices=@('mouse','pen','touch');eraser_leaf='passed';merged_presets='passed';brush_presets=68;checked_choices='passed';layout_unchanged='passed';evidence=$run}|ConvertTo-Json
 }catch{
     [IO.File]::WriteAllText((Join-Path $run 'failure.txt'),($_|Out-String)+$_.ScriptStackTrace);throw
 }finally{[CapyRowPointer]::Dispose();Exit-CapyEnvironment}

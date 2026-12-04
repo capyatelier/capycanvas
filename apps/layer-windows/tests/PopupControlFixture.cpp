@@ -286,7 +286,10 @@ struct Fixture:std::enable_shared_from_this<Fixture> {
             co_await wait([&]{return strip->root.IsLoaded()&&strip->root.ActualWidth()>0&&strip->root.ActualHeight()>0;},L"Color picker strip did not arrange after Show");verify();
             strip->present();verify();strip->present();verify();
             strip->hover=Point{float(Canvas::GetLeft(strip->root)+20),float(Canvas::GetTop(strip->root)+strip->root.ActualHeight()/2)};strip->present();verify();
-            surface.Width(360);surface.Height(170);co_await wait([&]{return surface.ActualWidth()==360&&surface.ActualHeight()==170;},L"Color picker strip host did not acknowledge resize");camera();strip->present();verify();
+            surface.Width(360);surface.Height(170);
+            auto scale=surface.XamlRoot().RasterizationScale();
+            auto expectedWidth=std::round(360.*scale)/scale,expectedHeight=std::round(170.*scale)/scale;
+            co_await wait([&]{return std::abs(surface.ActualWidth()-expectedWidth)<.01&&std::abs(surface.ActualHeight()-expectedHeight)<.01;},L"Color picker strip host did not acknowledge resize");camera();strip->present();verify();
             strip->hover.reset();strip->present();verify();++checks;
         }catch(...){failure=std::current_exception();}
         cleanup();if(failure)std::rethrow_exception(failure);

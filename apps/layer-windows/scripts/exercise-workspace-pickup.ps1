@@ -39,7 +39,9 @@ function CommandTileId([string]$Command,[string]$Panel='commands') {
 function Settled-Layout {
     $state=@{value=$null;count=0}
     Wait-Until {
-        $next=Layout
+        $model=Model;$presentation=Presentation
+        if($null -eq $model -or $null -eq $presentation -or $null -ne $model.workspace_update.drag -or $null -ne $presentation.workspace_update.drag){$state.value=$null;$state.count=0;return $false}
+        $next=$model.state.workspace.layout|ConvertTo-Json -Depth 90 -Compress
         if($next -eq $state.value){$state.count++}else{$state.value=$next;$state.count=0}
         $state.count -ge 3
     } 'Workspace layout did not settle'

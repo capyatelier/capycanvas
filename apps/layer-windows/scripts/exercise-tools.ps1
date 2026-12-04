@@ -111,37 +111,40 @@ function Select-Preset([int]$Preset){
     Wait-Canvas {(Model).state.brush.preset -eq $Preset -and (Model).brush_ready} "Preset $Preset did not activate"
 }
 function Select-Tool([string]$Id,[switch]$Cancel){
-    $target=@{id=$null;choose=$false}
-    Wait-Until {
-        foreach($panel in (Model).panels){
-            $tile=$panel.tiles|Where-Object {$_.control.command -eq $Id -or $_.resolved_control.command -eq $Id}|Select-Object -First 1
-            if($tile){$target.id="tile-$($panel.id)-$($tile.id)";return $true}
-        }
-        if($Id -in @('move','scale_rotate')){
+    $already=!$Cancel -and ($Id -ne 'scale_rotate') -and @((Model).state.commands|Where-Object {$_.id -eq $Id -and $_.selected}).Count -eq 1
+    if(!$already){
+        $target=@{id=$null;choose=$false}
+        Wait-Until {
             foreach($panel in (Model).panels){
-                $tile=$panel.tiles|Where-Object {$_.control.slot -eq 'operation'}|Select-Object -First 1
-                if($tile){$target.id="tile-$($panel.id)-$($tile.id)";$target.choose=$true;return $true}
+                $tile=$panel.tiles|Where-Object {$_.control.command -eq $Id -or $_.resolved_control.command -eq $Id}|Select-Object -First 1
+                if($tile){$target.id="tile-$($panel.id)-$($tile.id)";return $true}
             }
-        }
-        $false
-    } "Command has no native toolbar tile: $Id"
-    if($target.choose){
-        $bounds=(Arranged $target.id ([System.Windows.Automation.ControlType]::Button)).Current.BoundingRectangle
-        $label=((Model).state.commands|Where-Object id -eq $Id).label
-        $ownsInput=![CapyRowPointer]::Initialized
-        try{
-            if($ownsInput){[CapyRowPointer]::Initialize([uint32]$ProcessId)}
-            [void][CapyRowPointer]::SetForegroundWindow($drawingWindow)
-            [CapyRowPointer]::RightClick([int]($bounds.Left+$bounds.Width/2),[int]($bounds.Top+$bounds.Height/2))
-            $choice=Control $label ([System.Windows.Automation.ControlType]::MenuItem)
-            $choice.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
-        }finally{if($ownsInput){[CapyRowPointer]::Dispose()}}
-    }else{Invoke-Id $target.id}
-    if($Cancel){return}
-    Wait-Until {
-        if($Id -eq 'scale_rotate'){return (Model).state.layer_tools.tool -eq 'transform'}
-        @((Model).state.commands|Where-Object {$_.id -eq $Id -and $_.selected}).Count -eq 1
-    } "Tool did not activate: $Id"
+            if($Id -in @('move','scale_rotate')){
+                foreach($panel in (Model).panels){
+                    $tile=$panel.tiles|Where-Object {$_.control.slot -eq 'operation'}|Select-Object -First 1
+                    if($tile){$target.id="tile-$($panel.id)-$($tile.id)";$target.choose=$true;return $true}
+                }
+            }
+            $false
+        } "Command has no native toolbar tile: $Id"
+        if($target.choose){
+            $bounds=(Arranged $target.id ([System.Windows.Automation.ControlType]::Button)).Current.BoundingRectangle
+            $label=((Model).state.commands|Where-Object id -eq $Id).label
+            $ownsInput=![CapyRowPointer]::Initialized
+            try{
+                if($ownsInput){[CapyRowPointer]::Initialize([uint32]$ProcessId)}
+                [void][CapyRowPointer]::SetForegroundWindow($drawingWindow)
+                [CapyRowPointer]::RightClick([int]($bounds.Left+$bounds.Width/2),[int]($bounds.Top+$bounds.Height/2))
+                $choice=Control $label ([System.Windows.Automation.ControlType]::MenuItem)
+                $choice.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+            }finally{if($ownsInput){[CapyRowPointer]::Dispose()}}
+        }else{Invoke-Id $target.id}
+        if($Cancel){return}
+        Wait-Until {
+            if($Id -eq 'scale_rotate'){return (Model).state.layer_tools.tool -eq 'transform'}
+            @((Model).state.commands|Where-Object {$_.id -eq $Id -and $_.selected}).Count -eq 1
+        } "Tool did not activate: $Id"
+    }
     if((Model).state.customization.drawer){
         $canvas=$root.FindFirst([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty,'drawing-canvas'))
         $canvas.SetFocus();[CapyRowPointer]::Key($ProcessId,0x1B)

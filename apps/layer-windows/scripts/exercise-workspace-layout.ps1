@@ -37,6 +37,7 @@ function Renderer-Stats {
 }
 function Drawing-Frames { [uint64]((Renderer-Stats).frames) }
 function Idle-Fps{
+    Wait-PresentedFrame -Idle
     $snapshot=[ref]$null
     Wait-Until {$snapshot.Value=Renderer-Stats;$snapshot.Value.rows[2].value -eq '0'} 'Diagnostics did not show zero FPS after canvas activity stopped' 15
     $frames=[uint64]$snapshot.Value.frames

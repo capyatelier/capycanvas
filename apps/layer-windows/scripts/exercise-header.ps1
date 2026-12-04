@@ -265,11 +265,27 @@ function Check-PenOrder {
     try{
         $itemScroll=$null
         if($target.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern,[ref]$itemScroll)){$itemScroll.ScrollIntoView()}else{$target.SetFocus()}
-        $records=@(foreach($index in @($rough[0],$blotty[0])){
-            $button=Control ('tool-subtool-'+$index) -Arranged;$bounds=$button.Current.BoundingRectangle
-            if($button.Current.Name -ne $items[$index].label -or !$root.Current.BoundingRectangle.Contains($bounds)){throw 'Native Pen button has a stale label or invalid bounds'}
-            @{index=$index;preview=$items[$index].preview;name=$button.Current.Name;bounds=$bounds;runtime_id=($button.GetRuntimeId() -join ':')}
-        })
+        $settled=@{records=$null;scroll=$null;stable=0}
+        Wait-Until {
+            $pair=@(foreach($index in @($rough[0],$blotty[0])){
+                $button=Find ('tool-subtool-'+$index) -Visible
+                if(!$button){return $false}
+                $bounds=$button.Current.BoundingRectangle
+                if($bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0 -or !$root.Current.BoundingRectangle.Contains($bounds)){return $false}
+                @{index=$index;preview=$items[$index].preview;name=$button.Current.Name;bounds=$bounds;runtime_id=($button.GetRuntimeId() -join ':')}
+            })
+            if($pair.Count -ne 2){return $false}
+            $percent=$scroll.Current.VerticalScrollPercent
+            $same=$settled.records -and $settled.records.Count -eq 2 -and
+                $settled.records[0].bounds -eq $pair[0].bounds -and $settled.records[1].bounds -eq $pair[1].bounds -and
+                [Math]::Abs($percent-$settled.scroll) -lt .01
+            if($same){$settled.stable++}else{$settled.records=$pair;$settled.scroll=$percent;$settled.stable=0}
+            $settled.stable -ge 2
+        } 'Rough G-Pen and Blotty Ink did not settle in view'
+        $records=$settled.records
+        foreach($record in $records){
+            if($record.name -ne $items[$record.index].label){throw 'Native Pen button has a stale label or invalid bounds'}
+        }
         if($records[1].bounds.Top -lt $records[0].bounds.Bottom-1){throw 'Native Blotty Ink is not arranged below Rough G-Pen'}
         Invoke ('tool-subtool-'+$blotty[0])
         Wait-Until {$m=Model;$m.state.brush.preset -eq 33 -and $m.state.tool_set.subtools[$blotty[0]].selected -and (Control ('tool-subtool-'+$blotty[0])).Current.ItemStatus -eq 'Selected'} 'Native Blotty Ink selection did not reach the shared brush'

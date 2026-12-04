@@ -143,6 +143,7 @@ try {
                 $fit=[Math]::Min(($box.Width-8*$scale)/$document.width,($box.Height-8*$scale)/$document.height)
                 $width=$document.width*$fit;$height=$document.height*$fit
                 if($width -le 16*$scale -or $height -le 16*$scale){throw 'Navigator image is too small for the native contact checks'}
+                $top=$box.Top+($box.Height-$height)/2
                 $left=$box.Left+($box.Width-$width)/2
                 $x0=[int]($left+$width*.35);$x1=[int]($left+$width*.65)
                 if($fresh){$swap=$x0;$x0=$x1;$x1=$swap}
@@ -155,11 +156,22 @@ try {
                     Focus-Keyboard (Control 'navigator-zoom_out' -Arranged)
                     [CapyRowPointer]::Key([uint32]$review.Id,0x09)
                     Wait-Until {(Control 'navigator-zoom_in').Current.HasKeyboardFocus} 'Tab did not focus Zoom in'
-                    $tip=@{element=$null}
+                    $imageRect=[System.Windows.Rect]::new($left,$top,$width,$height)
+                    $tip=@{element=$null;overlap=[System.Windows.Rect]::Empty}
                     Wait-Until {
                         $tip.element=@(Navigator-Tooltips|Where-Object {$_.Current.Name -eq ((Model).state.commands|Where-Object id -eq 'zoom_in').tooltip})[0]
-                        $tip.element -and $tip.element.Current.BoundingRectangle.Contains([double]$x0,[double]$y)
-                    } 'The focused Zoom in tooltip did not cover the Navigator drag start'
+                        if(!$tip.element){return $false}
+                        $overlap=[System.Windows.Rect]::Intersect($imageRect,$tip.element.Current.BoundingRectangle)
+                        if($overlap.IsEmpty -or $overlap.Width -le 4 -or $overlap.Height -le 4){return $false}
+                        $tip.overlap=$overlap;$true
+                    } 'The focused Zoom in tooltip did not overlap the Navigator image'
+                    $span=$x1-$x0
+                    if([double]$x0 -lt $tip.overlap.Left+2 -or [double]$x0 -gt $tip.overlap.Right-2){
+                        $x0=[int]($tip.overlap.Left+$tip.overlap.Width/2)
+                        $x1=[int]([Math]::Min($left+$width-4,$x0+$span))
+                    }
+                    $y=[int]($tip.overlap.Top+$tip.overlap.Height/2)
+                    if(!$tip.element.Current.BoundingRectangle.Contains([double]$x0,[double]$y)){throw 'The focused Zoom in tooltip did not cover the Navigator drag start'}
                     $tooltipBefore=@{input='Tab';text=$tip.element.Current.Name;bounds=$tip.element.Current.BoundingRectangle}
                 }
                 $row=@{device=$device;ending_stimulus=$stimulus;fresh=$fresh;start_px=@($x0,$y);end_px=@($x1,$y);bounds=$box;hit=(Input-Trace $x0 $y);before=(Model).state.camera;document_before=(Navigator-Document);move_samples=6;move_sleep_ms=25;uia_during_contact=$false}

@@ -848,6 +848,32 @@ if(@($errors).Count){throw ($errors|Out-String)}
 }
 Write-Output 'Workspace pickup hold asserts on the gesture its wait accepted while the opening menu retires a UIA element.'
 
+$settledLayout=@($pickupAst.FindAll({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Settled-Layout'},$true))
+if($settledLayout.Count -ne 1){throw 'Missing actual workspace pickup settled-layout wait'}
+& {
+    . ([scriptblock]::Create($settledLayout[0].Extent.Text))
+    $samples=@{step=0;stuck=$false}
+    $expected=[pscustomobject]@{floating=@()}|ConvertTo-Json -Depth 90 -Compress
+    function Wait-Until([scriptblock]$Condition,[string]$Message){
+        for($i=0;$i -lt 16;$i++){$samples.step++;if(& $Condition){return}}
+        throw $Message
+    }
+    function Model{
+        if($samples.stuck -or $samples.step -le 5){[pscustomobject]@{workspace_update=[pscustomobject]@{drag=[pscustomobject]@{group=@{id=2}}};state=[pscustomobject]@{workspace=[pscustomobject]@{layout=[pscustomobject]@{floating=@('sizes')}}}}}
+        else{[pscustomobject]@{workspace_update=[pscustomobject]@{drag=$null};state=[pscustomobject]@{workspace=[pscustomobject]@{layout=[pscustomobject]@{floating=@()}}}}}
+    }
+    function Presentation{
+        if($samples.stuck -or $samples.step -le 4 -or $samples.step -eq 6){[pscustomobject]@{workspace_update=[pscustomobject]@{drag=[pscustomobject]@{group=@{id=2}}}}}
+        else{[pscustomobject]@{workspace_update=[pscustomobject]@{drag=$null}}}
+    }
+    $settled=Settled-Layout
+    if($settled -ne $expected -or $samples.step -ne 10){throw "Workspace settled-layout accepted an in-flight drag or wrong sample: step=$($samples.step) settled=$settled"}
+    $samples.step=0;$samples.stuck=$true;$failed=$false
+    try{$null=Settled-Layout}catch{if($_.Exception.Message -ne 'Workspace layout did not settle'){throw};$failed=$true}
+    if(!$failed){throw 'Workspace settled-layout accepted a persistent drag'}
+}
+Write-Output 'Workspace pickup settled-layout wait rejects active drag in both model and presentation before accepting the reverted layout.'
+
 $layoutAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../scripts/exercise-workspace-layout.ps1'),[ref]$tokens,[ref]$errors)
 if(@($errors).Count){throw ($errors|Out-String)}
 $idleFps=@($layoutAst.FindAll({param($node)$node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Idle-Fps'},$true))
@@ -855,6 +881,11 @@ if($idleFps.Count -ne 1){throw 'Missing actual idle Diagnostics assertion'}
 & {
     . ([scriptblock]::Create($idleFps[0].Extent.Text))
     $samples=@{}
+    function Wait-PresentedFrame([switch]$Idle){
+        if(!$Idle){throw 'Idle Diagnostics did not wait for an idle presented frame'}
+        if($samples.frameReads -ne 0){throw 'Idle Diagnostics sampled frames before waiting for an idle presented frame'}
+        $samples.waits++
+    }
     function Renderer-Stats {
         $samples.frameReads++
         if($samples.frameReads -gt 2){throw 'Idle Diagnostics read more than its before and after snapshots'}
@@ -864,13 +895,13 @@ if($idleFps.Count -ne 1){throw 'Missing actual idle Diagnostics assertion'}
     function Start-Sleep([int]$Milliseconds){if($Milliseconds -ne 1500){throw 'Idle Diagnostics changed its sample interval'};$samples.sleeps++;$samples.after=$true}
     function Wait-Until([scriptblock]$Condition,[string]$Message,[int]$Seconds){if($Seconds -ne 15 -or !(& $Condition)){throw $Message}}
     foreach($case in @(@{frames=10;fps='0';fail=$false},@{frames=11;fps='0';fail=$true},@{frames=10;fps='7';fail=$true})){
-        $samples.after=$false;$samples.frames=$case.frames;$samples.fps=$case.fps;$samples.frameReads=0;$samples.fpsReads=0;$samples.sleeps=0;$failed=$false
+        $samples.after=$false;$samples.frames=$case.frames;$samples.fps=$case.fps;$samples.waits=0;$samples.frameReads=0;$samples.fpsReads=0;$samples.sleeps=0;$failed=$false
         try{$result=Idle-Fps}catch{
             if($_.Exception.Message -ne "Idle Diagnostics created canvas drawing updates or reported active FPS: frames_before=10 frames_after=$($case.frames) fps=$($case.fps)"){throw}
             $failed=$true
         }
         if($failed -ne $case.fail -or (!$failed -and $result -ne 10)){throw 'Idle Diagnostics changed its stable, moving-frame or active-FPS verdict'}
-        if($samples.frameReads -ne 2 -or $samples.fpsReads -ne 1 -or $samples.sleeps -ne 1){throw 'Idle Diagnostics did not report its single post-interval samples'}
+        if($samples.waits -ne 1 -or $samples.frameReads -ne 2 -or $samples.fpsReads -ne 1 -or $samples.sleeps -ne 1){throw 'Idle Diagnostics did not report its single post-interval samples'}
     }
 }
 Write-Output 'Idle Diagnostics preserves stable, moving-frame and active-FPS verdicts and reports its single before/after frame and FPS samples.'
