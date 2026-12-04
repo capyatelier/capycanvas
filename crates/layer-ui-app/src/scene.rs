@@ -212,6 +212,8 @@ pub(crate) fn update_snapshot(
     let had_snapshot = state.snapshot.is_some();
     if !had_snapshot { state.pending_full_redraw = true; }
     state.platform = next.settings.platform;
+    state.motion.set_reduced_motion(next.settings.reduced_motion);
+    components.set_reduced_motion(next.settings.reduced_motion);
     let snap_changed = state.generations.update_from_snapshot(state.snapshot.as_deref(), &next);
     if let Some(prev) = state.snapshot.as_deref() && !Arc::ptr_eq(&prev.layout, &next.layout) {
         let (pl, nl) = (&prev.layout.workspace.layout, &next.layout.workspace.layout);
@@ -335,6 +337,7 @@ pub(crate) fn build_scene_inner(
     damage.begin_frame();
 
     let (dark, colors_fp) = (theme.palette.dark, theme.colors_fingerprint());
+    components.sync_transition_theme(colors_fp);
     let opt_layout = state.workspace.optimistic_layout().cloned();
     let (mut header_geom, mut resolved_owned, mut panel_input) = (None, None, PanelRenderInput::default());
 
@@ -399,7 +402,9 @@ pub(crate) fn build_scene_inner(
         zen_effect, panel_input, viewport, scale, want_inventory: inventory.is_some(),
         show_scrollbars: state.show_scrollbars(),
     };
-    components.build_scene_with(&CapyCtx::build(state, frame), viewport, scale, &mut splice, |comp, subtree, tr| {
+    components.build_scene_with_time(
+        &CapyCtx::build(state, frame), viewport, scale, now_ns, &mut splice,
+        |comp, subtree, tr| {
         if let Some(tx) = subtree.root_transform {
             let target = match comp {
                 CapyComponent::CollapsedColumn(id) => Some(PropertyTarget::CollapsedColumn(*id)),
@@ -480,7 +485,8 @@ pub(crate) fn build_scene_inner(
         need_full_cache: state.glass.need_full_cache() || state.motion.is_active(),
         need_subsurface_sync: state.glass.need_embedded_sync(state.canvas_camera_moving),
         motion: state.motion.clone(), zen_effect, requested_thumbnails, navigator_overviews,
-        property_nodes, a11y_changed: motion_settled || unmount_out.a11y_changed, actions, effects,
+        property_nodes, a11y_changed: motion_settled || unmount_out.a11y_changed,
+        animating: components.has_active_transitions(), actions, effects,
     }
 }
 

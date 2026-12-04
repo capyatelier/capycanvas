@@ -699,6 +699,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 tonal_histogram: HistogramView::default(),
                 revision: 0,
                 fullscreen: false,
+                reduced_motion: false,
+                high_contrast: false,
                 workspace: WorkspaceState::for_platform(platform),
                 phone: PhoneState { platform: Some(platform), ..Default::default() },
                 workspace_ready: false,
@@ -4531,7 +4533,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.state.fullscreen = fullscreen;
                 (if changed { DOCUMENT } else { 0 }, false)
             }
-            UiAction::SystemMotionChanged {reduced}=>(self.set_fill_motion(reduced)?,false),
+            UiAction::SystemMotionChanged { reduced } => {
+                let changed = std::mem::replace(&mut self.state.reduced_motion, reduced) != reduced;
+                (self.set_fill_motion(reduced)? | if changed { SETTINGS } else { 0 }, false)
+            }
+            UiAction::SystemContrastChanged { high_contrast } => {
+                let changed = std::mem::replace(&mut self.state.high_contrast, high_contrast) != high_contrast;
+                (if changed { SETTINGS } else { 0 }, false)
+            }
             UiAction::SystemThemeChanged { theme, accent } => {
                 self.system_theme = theme;
                 let accent_changed = std::mem::replace(&mut self.system_accent, accent) != accent;

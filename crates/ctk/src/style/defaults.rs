@@ -144,8 +144,6 @@ impl ButtonCatalog for DefaultTheme {
             radius: t.radius.control, shape: ShapeKind::Squircle,
             text_color, icon_color: text_color, text: t.typography.label,
             icon_size: t.icon.md, pad_x: t.spacing.lg, gap: t.spacing.md,
-            hover_overlay: if state.is_hovered() && !state.is_disabled() { c.control_hover }
-                else { Color::TRANSPARENT },
             transition: Some(HOVER_TR),
         }
     }

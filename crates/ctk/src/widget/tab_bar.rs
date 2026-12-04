@@ -1,3 +1,5 @@
+use std::hash::Hash;
+
 use ctk_scene::{CursorIcon, Radii, Rect, TextAlign, TextTruncate};
 
 use crate::interaction::Interaction;
@@ -156,7 +158,7 @@ pub struct DockTabBar<'a, C, S> {
 }
 
 impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
-    pub fn paint<T: PartialEq, O, Th: TabBarCatalog<Class = C>>(
+    pub fn paint<T: PartialEq + Hash, O, Th: TabBarCatalog<Class = C>>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
@@ -186,12 +188,13 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
                 .interaction_for(&hit, None)
                 .with(Interaction::SELECTED, item.active);
             let style = theme.tab_bar_style(self.class, ctx.tone, state);
+            let tab_fill = ctx.transition_fill(style.tab_fill, style.transition);
             let show_name = item.show_name && draw_r.width >= style.min_text_width;
-            if style.tab_fill.0[3] > 0.0 || style.tab_border.width > 0.0 || style.focus_ring.is_some() {
+            if tab_fill.0[3] > 0.0 || style.tab_border.width > 0.0 || style.focus_ring.is_some() {
                 let tl = if idx == 0 { self.radii.0[0] } else { style.tab_radius };
                 ctx.declare(draw_r)
                     .radii(Radii::new(tl, style.tab_radius, 0.0, 0.0))
-                    .fill(style.tab_fill)
+                    .fill(tab_fill)
                     .border(style.tab_border)
                     .focus_ring(style.focus_ring)
                     .finish();

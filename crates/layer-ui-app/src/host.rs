@@ -101,10 +101,11 @@ pub struct BuiltScene {
     pub requested_thumbnails: Vec<(u64, u64, bool)>,
     pub navigator_overviews: Vec<NavigatorOverviewSpec>,
     pub property_nodes: ScenePropertyNodes, pub a11y_changed: bool,
+    pub animating: bool,
     pub actions: Vec<UiAction>, pub effects: Vec<Effect>,
 }
 
-type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, CapyTheme);
+type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, CapyTheme);
 
 pub(crate) struct HostState {
     pub(crate) shell: CapyShell, pub(crate) parts: ScenePartTables,
@@ -118,7 +119,8 @@ pub(crate) struct HostState {
     pub(crate) group_gens: KeyedGenerations<u32>, pub(crate) panel_config_gens: KeyedGenerations<Panel>,
     pub(crate) last_zen_mode: bool, pub(crate) zen_effect_id: EffectId,
     pub(crate) canvas_camera_moving: bool, pub(crate) workspace_close_recovery_open: bool,
-    pub(crate) command_search: SearchDialogState, cached_theme: RefCell<Option<CachedTheme>>,
+    pub(crate) command_search: SearchDialogState, pub(crate) high_contrast_override: Option<bool>,
+    cached_theme: RefCell<Option<CachedTheme>>,
 }
 
 impl Deref for HostState { type Target = CapyShell; fn deref(&self) -> &CapyShell { &self.shell } }
@@ -138,7 +140,8 @@ impl HostState {
             generations: StateGenerations::new(), group_gens: KeyedGenerations::new(),
             panel_config_gens: KeyedGenerations::new(), last_zen_mode: false, zen_effect_id: EffectId::ROOT,
             canvas_camera_moving: false, workspace_close_recovery_open: false,
-            command_search: SearchDialogState::default(), cached_theme: RefCell::new(None),
+            command_search: SearchDialogState::default(), high_contrast_override: None,
+            cached_theme: RefCell::new(None),
         }
     }
     pub(crate) fn show_scrollbars(&self) -> bool { !matches!(self.platform, Platform::Ios | Platform::Android) }
@@ -385,7 +388,17 @@ impl WorkspaceHost {
     }
     pub fn ime_state(&mut self) -> ImeCursorState { self.state.panels.ime_state() }
     pub fn target_rect(&self, target: TargetQuery) -> Option<Rect> { target_rect(&self.state, target) }
-    pub fn set_reduced_motion(&mut self, reduced: bool) { self.state.motion.set_reduced_motion(reduced); }
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.state.motion.set_reduced_motion(reduced);
+        self.components.set_reduced_motion(reduced);
+    }
+    pub fn set_high_contrast(&mut self, high_contrast: bool) -> bool {
+        let prev = self.state.high_contrast_override.replace(high_contrast);
+        let changed = prev != Some(high_contrast);
+        if changed { self.state.generations.bump_theme_and_header(); }
+        changed
+    }
+    pub fn has_active_transitions(&self) -> bool { self.components.has_active_transitions() }
     pub fn close_tooltip_popup(&mut self) -> bool { self.state.popups.close_tooltip() }
     pub fn focus_canvas(&mut self) -> bool { self.components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID)) }
     pub fn set_window_chrome(&mut self, chrome: WindowChromeState) -> bool {
@@ -822,8 +835,10 @@ impl WorkspaceHost {
             Some(snap) => (Some(&snap.settings), snap.settings.platform, dark_override.unwrap_or(snap.settings.theme == Theme::Dark)),
             None => (None, self.state.platform, dark_override.unwrap_or(true)),
         };
-        if let Some((cs, cp, cd, theme)) = self.state.cached_theme.borrow().as_ref()
-            && *cp == platform && *cd == dark
+        let high_contrast = self.state.high_contrast_override
+            .unwrap_or_else(|| settings_arc.is_some_and(|s| s.high_contrast));
+        if let Some((cs, cp, cd, chc, theme)) = self.state.cached_theme.borrow().as_ref()
+            && *cp == platform && *cd == dark && *chc == high_contrast
             && match (cs, settings_arc) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false }
         { return *theme; }
         let theme_enum = if dark { Theme::Dark } else { Theme::Light };
@@ -831,8 +846,9 @@ impl WorkspaceHost {
             Some(s) if dark == (s.theme == Theme::Dark) => CapyTheme::from_palette(&s.palette, dark),
             Some(s) => CapyTheme::for_theme(&s.settings, theme_enum, platform),
             None => CapyTheme::for_theme(&layer_ui::Settings::default(), theme_enum, platform),
-        };
-        *self.state.cached_theme.borrow_mut() = Some((settings_arc.cloned(), platform, dark, computed));
+        }
+        .with_high_contrast(high_contrast);
+        *self.state.cached_theme.borrow_mut() = Some((settings_arc.cloned(), platform, dark, high_contrast, computed));
         computed
     }
 

@@ -1,3 +1,5 @@
+use std::hash::Hash;
+
 use accesskit::{Node, NodeId};
 use ctk_scene::{Color, CursorIcon, Radii, Rect, ShapeKind, TextAlign, TextTruncate};
 
@@ -51,6 +53,7 @@ impl<'a, C: Copy> Button<'a, C> {
         theme: &Th,
     ) -> Option<Rect> {
         let style = theme.button_style(self.class, ctx.tone, self.state);
+        let fill = ctx.transition_fill(style.fill, style.transition);
         let shape = self.shape_override.unwrap_or(style.shape);
         let radius = self
             .radius_override
@@ -59,7 +62,7 @@ impl<'a, C: Copy> Button<'a, C> {
         ctx.declare(self.rect)
             .shape(shape)
             .radius(radius)
-            .fill(style.fill)
+            .fill(fill)
             .border(style.border)
             .focus_ring(style.focus_ring)
             .finish();
@@ -110,7 +113,7 @@ impl<'a, C: Copy> Button<'a, C> {
         }
     }
 
-    pub fn paint_interactive<T: PartialEq, O, Th: ButtonCatalog<Class = C>>(
+    pub fn paint_interactive<T: PartialEq + Hash, O, Th: ButtonCatalog<Class = C>>(
         mut self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
@@ -144,7 +147,8 @@ impl<C: Copy> IconButton<C> {
         theme: &Th,
     ) -> Rect {
         let style = theme.button_style(self.class, ctx.tone, self.state);
-        if style.fill.0[3] > 0.0 || style.border.width > 0.0 || style.focus_ring.is_some() {
+        let fill = ctx.transition_fill(style.fill, style.transition);
+        if fill.0[3] > 0.0 || style.border.width > 0.0 || style.focus_ring.is_some() {
             let max_r = self.rect.width.min(self.rect.height) * 0.5;
             let radius = if style.shape == ShapeKind::Circle {
                 max_r
@@ -154,7 +158,7 @@ impl<C: Copy> IconButton<C> {
             ctx.declare(self.rect)
                 .shape(style.shape)
                 .radius(radius)
-                .fill(style.fill)
+                .fill(fill)
                 .border(style.border)
                 .focus_ring(style.focus_ring)
                 .finish();
@@ -242,7 +246,7 @@ impl<'a, C: Copy, S: AsRef<str>> MenuBar<'a, C, S> {
             .collect()
     }
 
-    pub fn paint<T: PartialEq, O, Th: ButtonCatalog<Class = C>>(
+    pub fn paint<T: PartialEq + Hash, O, Th: ButtonCatalog<Class = C>>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
@@ -278,13 +282,14 @@ impl<'a, C: Copy, S: AsRef<str>> MenuBar<'a, C, S> {
                 let hit = make_item_hit(idx);
                 let item_state = ctx.interaction_for(&hit, None);
                 let item_style = theme.button_style(self.class, ctx.tone, item_state);
-                if item_style.fill.0[3] > 0.0
+                let fill = ctx.transition_fill(item_style.fill, item_style.transition);
+                if fill.0[3] > 0.0
                     || item_style.border.width > 0.0
                     || item_style.focus_ring.is_some()
                 {
                     ctx.declare(item_r)
                         .radius(item_style.radius.min(item_r.height * 0.5))
-                        .fill(item_style.fill)
+                        .fill(fill)
                         .border(item_style.border)
                         .focus_ring(item_style.focus_ring)
                         .finish();
@@ -330,7 +335,7 @@ pub struct PillStrip<C> {
 }
 
 impl<C: Copy> PillStrip<C> {
-    pub fn paint<T: PartialEq, O, S: AsRef<str>, Th: ButtonCatalog<Class = C>>(
+    pub fn paint<T: PartialEq + Hash, O, S: AsRef<str>, Th: ButtonCatalog<Class = C>>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
@@ -355,10 +360,11 @@ impl<C: Copy> PillStrip<C> {
                 .interaction_for(&hit, None)
                 .with(Interaction::SELECTED, self.active_idx == Some(idx));
             let style = theme.button_style(self.class, ctx.tone, state);
-            if style.fill.0[3] > 0.0 || style.border.width > 0.0 || style.focus_ring.is_some() {
+            let fill = ctx.transition_fill(style.fill, style.transition);
+            if fill.0[3] > 0.0 || style.border.width > 0.0 || style.focus_ring.is_some() {
                 ctx.declare(item_r)
                     .radii(Radii::uniform(pill_h * 0.5))
-                    .fill(style.fill)
+                    .fill(fill)
                     .border(style.border)
                     .focus_ring(style.focus_ring)
                     .finish();

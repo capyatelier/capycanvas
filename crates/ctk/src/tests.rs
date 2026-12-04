@@ -2245,7 +2245,7 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
 fn hover_rebuilds_only_component_that_reads_interaction_and_ignores_empty_space() {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     enum HoverKey { Left, Right }
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     struct HoverTarget(u8);
     struct HoverComp { key: HoverKey, rect: Rect, target: HoverTarget, builds: usize }
     impl crate::Component for HoverComp {

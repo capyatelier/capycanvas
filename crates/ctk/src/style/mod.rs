@@ -14,7 +14,7 @@ pub use defaults::{
     DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,
     DefaultWindowControlClass,
 };
-pub use motion::{ActiveHoverOverlays, Lerp, StyleTweens};
+pub use motion::{ControlTransitions, Lerp, StyleTweens};
 pub use text_measure::{
     BuildMeasureCtx, CachedTextMeasurer, ParleyTextMeasurer, TextMeasureCache, estimate_text_width,
     with_shared_measurer,
@@ -193,7 +193,7 @@ pub struct ButtonStyle {
     pub fill: Color, pub border: Border, pub focus_ring: Option<FocusRing>,
     pub radius: f32, pub shape: ShapeKind, pub text_color: Color, pub icon_color: Color,
     pub text: TypeStyle, pub icon_size: f32, pub pad_x: f32, pub gap: f32,
-    pub hover_overlay: Color, pub transition: Option<Transition>,
+    pub transition: Option<Transition>,
 }
 
 pub trait ButtonCatalog {

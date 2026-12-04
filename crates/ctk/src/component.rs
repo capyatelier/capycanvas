@@ -18,6 +18,7 @@ use crate::mount::{MountId, MountRegistry};
 use crate::paint::PaintCtx;
 use crate::pointer::{LongPressEvent, SecondaryClickEvent, allows_drag_scroll};
 use crate::retained::{RetainedSubtree, SubtreeBuilder, SubtreeCache, SubtreeSpliceTarget};
+use crate::style::ControlTransitions;
 use crate::text_edit::{ImeEvent, KeyPress};
 use crate::update::Update;
 use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding, Scrollbar};
@@ -186,6 +187,7 @@ pub struct Components<C: Component> {
     pruned_focus_owner: Option<(C::Key, NodeId)>,
     dispatcher: InputDispatcher<C::Key>,
     interaction: InteractionState<C::Key, C::Target>,
+    transitions: RefCell<ControlTransitions<C::Key>>,
     a11y_owners: RefCell<NodeOwners<C::Key>>,
     declares_a11y: bool,
 }
@@ -201,8 +203,21 @@ impl<C: Component> Components<C> {
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), interaction: InteractionState::default(),
+            transitions: RefCell::new(ControlTransitions::new()),
             a11y_owners: RefCell::new(NodeOwners::default()), declares_a11y: true,
         }
+    }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.transitions.borrow_mut().set_reduced_motion(reduced);
+    }
+
+    pub fn sync_transition_theme(&mut self, epoch: u64) {
+        self.transitions.borrow_mut().sync_theme_epoch(epoch);
+    }
+
+    pub fn has_active_transitions(&self) -> bool {
+        self.transitions.borrow().has_active()
     }
 
     pub fn set_fallback_focus(&mut self, node: Option<NodeId>) {
@@ -288,6 +303,7 @@ impl<C: Component> Components<C> {
         self.mounts.sync_keys(keys);
         self.caches.retain(|key, _| self.index.contains_key(key));
         self.interaction.owner_revs.retain(|key, _| self.index.contains_key(key));
+        self.transitions.borrow_mut().retain_owners(|key| self.index.contains_key(key));
         self.dispatcher.clear_capture_if(|key| !self.index.contains_key(key));
         if self.interaction.hovered.as_ref().is_some_and(|(k, _)| !self.index.contains_key(k)) {
             self.interaction.clear_hovered();
@@ -554,6 +570,20 @@ impl<C: Component> Components<C> {
         viewport: [f32; 2],
         scale: f32,
         target: &mut SubtreeSpliceTarget<'_, C::Target, C::Key>,
+        on_spliced: impl FnMut(&C, &RetainedSubtree<C::Target, C::Key>, [f32; 2]),
+    ) where
+        C::Target: Clone,
+    {
+        self.build_scene_with_time(ctx, viewport, scale, 0, target, on_spliced);
+    }
+
+    pub fn build_scene_with_time<'p>(
+        &mut self,
+        ctx: &C::BuildCtx<'p>,
+        viewport: [f32; 2],
+        scale: f32,
+        now_ns: u64,
+        target: &mut SubtreeSpliceTarget<'_, C::Target, C::Key>,
         mut on_spliced: impl FnMut(&C, &RetainedSubtree<C::Target, C::Key>, [f32; 2]),
     ) where
         C::Target: Clone,
@@ -561,11 +591,13 @@ impl<C: Component> Components<C> {
         let prev_focused = self.focus.focused();
         let prev_event = prev_focused.and_then(|id| self.event_owner_of(id));
         let prev_render = prev_focused.and_then(|id| self.render_owner_of(id));
+        self.transitions.borrow_mut().step(now_ns, |owner| self.interaction.bump(owner));
         for cache in self.caches.values_mut() { cache.last_visible = false; }
         self.focus.begin_frame();
         self.focus_owners.clear();
         let declares_a11y = self.declares_a11y;
         let interaction = &self.interaction;
+        let transitions = &self.transitions;
         let focus = &mut self.focus;
         let focus_owners = &mut self.focus_owners;
         for component in &mut self.entries {
@@ -588,8 +620,12 @@ impl<C: Component> Components<C> {
                         declares_a11y,
                         interaction.snapshot(focus),
                     );
-                    let mut paint = PaintCtx::from_builder(&mut builder).with_mounts(&self.mounts);
+                    transitions.borrow_mut().set_current_owner(Some(key.clone()));
+                    let mut paint = PaintCtx::from_builder(&mut builder)
+                        .with_mounts(&self.mounts)
+                        .with_transitions(transitions, now_ns);
                     component.build(ctx, &mut paint);
+                    transitions.borrow_mut().set_current_owner(None);
                     builder.finish_owned(next_rev, key.clone())
                 },
                 |built| (fp, interaction.interaction_fp(&key, built)),

@@ -177,6 +177,10 @@ impl<T, O> SubtreeBuilder<T, O> {
         self.interaction.for_node(node)
     }
 
+    pub fn mark_used_interaction(&mut self) {
+        self.used_interaction = true;
+    }
+
     fn push_declared_a11y(
         &mut self, parent: Option<accesskit::NodeId>, id: accesskit::NodeId,
         node: impl FnOnce() -> accesskit::Node, owner: Option<O>,

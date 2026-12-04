@@ -89,9 +89,9 @@ pub use retained::{
     SubtreeSpliceTarget, SubtreeTransform, TransformRegistry, rect_bits,
 };
 pub use style::{
-    ActionBarCatalog, ActionBarStyle, ActiveHoverOverlays, Border, BorderTokens, BuildMeasureCtx,
+    ActionBarCatalog, ActionBarStyle, Border, BorderTokens, BuildMeasureCtx,
     ButtonCatalog, ButtonStyle, CachedTextMeasurer, CheckboxCatalog, CheckboxStyle, ColorTokens,
-    DefaultActionBarClass, DefaultButtonClass, DefaultClass, DefaultDialogClass,
+    ControlTransitions, DefaultActionBarClass, DefaultButtonClass, DefaultClass, DefaultDialogClass,
     DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,
     DefaultWindowControlClass, DialogCatalog, DialogStyle, ElevationTokens, FocusRing,
     GlassSurfaceStyle, IconNames, IconRole, IconTokens, Lerp, MenuButtonCatalog, MenuButtonStyle,

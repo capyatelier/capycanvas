@@ -2690,7 +2690,10 @@ fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radiu
             10_000_000,
         );
         assert!(hover_out.needs_rebuild);
-        let built_hover = host.build_scene(viewport, 1.0, Some(dark), 10_000_000);
+        let built_hover_start = host.build_scene(viewport, 1.0, Some(dark), 10_000_000);
+        assert!(built_hover_start.animating);
+        let built_hover = host.build_scene(viewport, 1.0, Some(dark), 200_000_000);
+        assert!(!built_hover.animating);
         let hover_fill = built_hover
             .scene
             .display_list
@@ -2717,7 +2720,7 @@ fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radiu
             crate::TiledEdges::default(),
             caps,
         ));
-        let built_max = host.build_scene(viewport, 1.0, Some(dark), 20_000_000);
+        let built_max = host.build_scene(viewport, 1.0, Some(dark), 210_000_000);
         assert_eq!(built_max.scene.display_list.corner_radius, 0.0);
         let max_icons: Vec<&str> = built_max
             .scene
@@ -5445,4 +5448,145 @@ fn layer_blend_button_stays_closed_while_held_and_cancels_release_outside() {
     let open_up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, bc, viewport, 21_000_000);
     assert!(open_up.popup_changed && host.active_menu_popup().is_some());
     assert!(!host.has_pointer_capture());
+}
+
+fn world_rect_of_cmd(
+    scene: &ctk_scene::SceneTransaction,
+    rect: ctk_scene::Rect,
+    transform: ctk_scene::TransformId,
+) -> ctk_scene::Rect {
+    let mut tx = [0.0f32; 2];
+    let mut cur = Some(transform);
+    while let Some(id) = cur {
+        let Some(node) = scene.transforms.get(id) else { break };
+        tx[0] += node.translation[0];
+        tx[1] += node.translation[1];
+        cur = node.parent;
+    }
+    rect.translate(tx[0], tx[1])
+}
+
+fn find_quad_at(
+    scene: &ctk_scene::SceneTransaction,
+    target: ctk_scene::Rect,
+) -> Option<([f32; 4], f32)> {
+    scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
+        DrawCmd::QuadSdf { rect, fill, border_width, transform, .. } => {
+            let wr = world_rect_of_cmd(scene, *rect, *transform);
+            ((wr.x - target.x).abs() < 1.0
+                && (wr.y - target.y).abs() < 1.0
+                && (wr.width - target.width).abs() < 1.0
+                && (wr.height - target.height).abs() < 1.0)
+                .then_some((*fill, *border_width))
+        }
+        _ => None,
+    })
+}
+
+fn find_focus_ring_around(
+    scene: &ctk_scene::SceneTransaction,
+    target: ctk_scene::Rect,
+) -> Option<([f32; 4], f32)> {
+    scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
+        DrawCmd::StrokeQuad { rect, color, width, transform, .. } => {
+            let wr = world_rect_of_cmd(scene, *rect, *transform);
+            let cx_diff = ((wr.x + wr.width * 0.5) - (target.x + target.width * 0.5)).abs();
+            let cy_diff = ((wr.y + wr.height * 0.5) - (target.y + target.height * 0.5)).abs();
+            (cx_diff < 1.0 && cy_diff < 1.0 && wr.width >= target.width && wr.height >= target.height)
+                .then_some((*color, *width))
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn live_button_transition_samples_start_midpoint_end_and_emits_zero_transparent_quads_at_rest() {
+    let viewport = [1280.0, 860.0];
+    let mut session = test_session();
+    let snap = snap_from(&mut session, None, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let rest = host.build_scene(viewport, 1.0, Some(true), 0);
+    assert!(!rest.animating);
+
+    let zen = host.target_rect(TargetQuery::Zen).expect("zen button");
+    let zc = [zen.x + zen.width * 0.5, zen.y + zen.height * 0.5];
+    assert!(find_quad_at(&rest.scene, zen).is_none());
+
+    let hover_out = host.pointer_hover(Some(zc), 10_000_000);
+    assert!(hover_out.needs_rebuild);
+    let start = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
+    assert!(start.animating);
+    let start_a = find_quad_at(&start.scene, zen).map_or(0.0, |(f, _)| f[3]);
+
+    let mid = host.build_scene(viewport, 1.0, Some(true), 85_000_000);
+    assert!(mid.animating);
+    let mid_a = find_quad_at(&mid.scene, zen).expect("mid hover quad").0[3];
+
+    let end = host.build_scene(viewport, 1.0, Some(true), 170_000_000);
+    assert!(!end.animating);
+    let end_a = find_quad_at(&end.scene, zen).expect("end hover quad").0[3];
+
+    assert!(start_a < mid_a && mid_a < end_a, "expected {start_a} < {mid_a} < {end_a}");
+
+    let _ = host.pointer_hover(None, 200_000_000);
+    let fade_start = host.build_scene(viewport, 1.0, Some(true), 200_000_000);
+    assert!(fade_start.animating);
+    let fade_mid = host.build_scene(viewport, 1.0, Some(true), 275_000_000);
+    assert!(fade_mid.animating);
+    let fade_mid_a = find_quad_at(&fade_mid.scene, zen).expect("fade mid quad").0[3];
+    assert!(fade_mid_a > 0.0 && fade_mid_a < end_a);
+
+    let fade_end = host.build_scene(viewport, 1.0, Some(true), 360_000_000);
+    assert!(!fade_end.animating);
+    assert!(find_quad_at(&fade_end.scene, zen).is_none());
+
+    let _ = session.dispatch(UiAction::SystemMotionChanged { reduced: true });
+    let snap_rm = snap_from(&mut session, Some(host.snapshot().unwrap()), 2);
+    host.update_snapshot(snap_rm, 400_000_000);
+    let _ = host.pointer_hover(Some(zc), 410_000_000);
+    let instant = host.build_scene(viewport, 1.0, Some(true), 410_000_000);
+    assert!(!instant.animating);
+    let instant_a = find_quad_at(&instant.scene, zen).expect("instant reduced-motion quad").0[3];
+    assert!((instant_a - end_a).abs() < 1e-4);
+}
+
+#[test]
+fn increased_contrast_changes_live_control_borders_and_focus_ring_in_rendered_scene() {
+    let viewport = [1280.0, 860.0];
+    let mut session = test_session();
+    let layers_group = session.state().workspace.layout.panel_group(Panel::Layers).expect("layers group");
+    let _ = session.dispatch(UiAction::SelectPanelTab { group: layers_group, panel: Panel::Layers });
+    let snap = snap_from(&mut session, None, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let blend = host.target_rect(TargetQuery::LayerBlend).expect("layer blend");
+    host.set_focused_a11y_node_keyboard(Some(crate::a11y::LAYER_BLEND_NODE_ID));
+    let normal = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
+    let (_, normal_border_w) = find_quad_at(&normal.scene, blend).expect("normal blend quad");
+    let (normal_ring_color, normal_ring_w) = find_focus_ring_around(&normal.scene, blend).expect("normal focus ring");
+    assert_eq!(normal_border_w, 0.0);
+
+    let _ = session.dispatch(UiAction::SystemContrastChanged { high_contrast: true });
+    let snap_hc = snap_from(&mut session, Some(host.snapshot().unwrap()), 2);
+    assert!(snap_hc.settings.high_contrast);
+    assert!(host.update_snapshot(snap_hc, 20_000_000));
+    let hc = host.build_scene(viewport, 1.0, Some(true), 20_000_000);
+    let (_, hc_border_w) = find_quad_at(&hc.scene, blend).expect("hc blend quad");
+    let (hc_ring_color, hc_ring_w) = find_focus_ring_around(&hc.scene, blend).expect("hc focus ring");
+    assert!(hc_border_w > 0.0);
+    assert!(hc_ring_w > normal_ring_w);
+    assert_ne!(hc_ring_color, normal_ring_color);
+
+    let _ = session.dispatch(UiAction::SystemContrastChanged { high_contrast: false });
+    let snap_off = snap_from(&mut session, Some(host.snapshot().unwrap()), 3);
+    assert!(!snap_off.settings.high_contrast);
+    assert!(host.update_snapshot(snap_off, 30_000_000));
+    let off = host.build_scene(viewport, 1.0, Some(true), 30_000_000);
+    let (_, off_border_w) = find_quad_at(&off.scene, blend).expect("off blend quad");
+    let (_, off_ring_w) = find_focus_ring_around(&off.scene, blend).expect("off focus ring");
+    assert_eq!(off_border_w, 0.0);
+    assert_eq!(off_ring_w, normal_ring_w);
 }

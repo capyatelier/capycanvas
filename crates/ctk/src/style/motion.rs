@@ -1,10 +1,10 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use ctk_scene::{Color, EffectId};
+use ctk_scene::Color;
 
-use crate::anim::{AnimProp, Transition};
-use crate::motion::{AnimTarget, Animation, CompositorMotionState};
+use crate::anim::Transition;
 use crate::style::{Border, FocusRing, Shadow};
 
 pub trait Lerp: Copy {
@@ -67,6 +67,10 @@ impl<K, V> Default for StyleTweens<K, V> {
 impl<K: Eq + Hash, V: Lerp + PartialEq> StyleTweens<K, V> {
     pub fn new() -> Self { Self::default() }
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn contains_key(&self, key: &K) -> bool { self.entries.contains_key(key) }
+    pub fn remove(&mut self, key: &K) -> bool { self.entries.remove(key).is_some() }
+    pub fn clear(&mut self) { self.entries.clear(); }
 
     pub fn set_target(&mut self, key: K, target: V, transition: Transition, now_ns: u64, reduced_motion: bool) {
         let effective = transition.effective(reduced_motion);
@@ -94,58 +98,144 @@ impl<K: Eq + Hash, V: Lerp + PartialEq> StyleTweens<K, V> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct HoverOverlaySlot { effect: EffectId, active: bool }
-
-#[derive(Clone, Debug)]
-pub struct ActiveHoverOverlays<K> { slots: HashMap<K, HoverOverlaySlot> }
-
-impl<K> Default for ActiveHoverOverlays<K> {
-    fn default() -> Self { Self { slots: HashMap::new() } }
+pub(crate) trait TransitionResolver {
+    fn resolve(&self, key: u64, target: Color, transition: Option<Transition>, now_ns: u64) -> Color;
 }
 
-impl<K: Eq + Hash + Clone> ActiveHoverOverlays<K> {
-    pub fn new() -> Self { Self::default() }
-    pub fn len(&self) -> usize { self.slots.len() }
-    pub fn is_empty(&self) -> bool { self.slots.is_empty() }
-    pub fn effect_for(&self, key: &K) -> Option<EffectId> { self.slots.get(key).map(|s| s.effect) }
+#[derive(Clone, Debug)]
+pub struct ControlTransitions<O> {
+    tweens: StyleTweens<u64, Color>,
+    last_targets: HashMap<u64, Color>,
+    key_owners: HashMap<u64, O>,
+    active_owners: HashMap<u64, O>,
+    current_owner: Option<O>,
+    reduced_motion: bool,
+    theme_epoch: u64,
+}
 
-    pub fn sync(
-        &mut self, active_key: Option<K>, transition: Transition, now_ns: u64,
-        motion: &mut CompositorMotionState, mut alloc_effect: impl FnMut() -> EffectId,
-    ) {
-        let fade_tr = Transition { prop: AnimProp::Opacity, ..transition };
-        let start_fade = |motion: &mut CompositorMotionState, fx: EffectId, to: f32, default_from: f32| {
-            let from = motion.animation(AnimTarget::Effect(fx), AnimProp::Opacity).map_or(default_from, |a| a.value[0]);
-            motion.start(Animation::tween(AnimTarget::Effect(fx), fade_tr, [from, 0.0], [to, 0.0], now_ns));
-        };
-        for (key, slot) in &mut self.slots {
-            if slot.active && active_key.as_ref() != Some(key) {
-                slot.active = false;
-                start_fade(motion, slot.effect, 0.0, 1.0);
-            }
+impl<O> Default for ControlTransitions<O> {
+    fn default() -> Self {
+        Self {
+            tweens: StyleTweens::new(),
+            last_targets: HashMap::new(),
+            key_owners: HashMap::new(),
+            active_owners: HashMap::new(),
+            current_owner: None,
+            reduced_motion: false,
+            theme_epoch: 0,
         }
-        if let Some(key) = active_key {
-            let slot = self.slots.entry(key).or_insert_with(|| HoverOverlaySlot { effect: alloc_effect(), active: false });
-            if !slot.active {
-                slot.active = true;
-                start_fade(motion, slot.effect, 1.0, 0.0);
-            }
+    }
+}
+
+impl<O: Clone> ControlTransitions<O> {
+    pub fn new() -> Self { Self::default() }
+    pub fn has_active(&self) -> bool { !self.tweens.is_empty() }
+    pub fn active_count(&self) -> usize { self.tweens.len() }
+    pub fn reduced_motion(&self) -> bool { self.reduced_motion }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            self.tweens.clear();
+            self.active_owners.clear();
         }
-        self.prune_settled(motion);
     }
 
-    pub fn prune_settled(&mut self, motion: &CompositorMotionState) {
-        self.slots.retain(|_, slot| slot.active || motion.has_active_target(AnimTarget::Effect(slot.effect)));
+    pub fn sync_theme_epoch(&mut self, epoch: u64) {
+        if self.theme_epoch != epoch {
+            self.theme_epoch = epoch;
+            self.tweens.clear();
+            self.last_targets.clear();
+            self.key_owners.clear();
+            self.active_owners.clear();
+        }
+    }
+
+    pub(crate) fn set_current_owner(&mut self, owner: Option<O>) {
+        self.current_owner = owner;
+    }
+
+    pub fn retain_owners(&mut self, mut keep: impl FnMut(&O) -> bool) {
+        self.key_owners.retain(|key, owner| {
+            if keep(owner) {
+                true
+            } else {
+                self.last_targets.remove(key);
+                self.tweens.remove(key);
+                self.active_owners.remove(key);
+                false
+            }
+        });
+    }
+
+    pub fn step(&mut self, now_ns: u64, mut bump_owner: impl FnMut(&O)) -> bool {
+        if self.tweens.is_empty() {
+            return false;
+        }
+        for owner in self.active_owners.values() {
+            bump_owner(owner);
+        }
+        let active = self.tweens.step(now_ns);
+        self.active_owners.retain(|key, _| self.tweens.contains_key(key));
+        active
+    }
+
+    pub fn resolve_for(
+        &mut self,
+        owner: &O,
+        key: u64,
+        target: Color,
+        transition: Option<Transition>,
+        now_ns: u64,
+    ) -> Color {
+        self.key_owners.insert(key, owner.clone());
+        match self.last_targets.get(&key).copied() {
+            None => {
+                self.last_targets.insert(key, target);
+                target
+            }
+            Some(prev) if prev == target => {
+                let sampled = self.tweens.sample(&key, target, now_ns);
+                if !self.tweens.contains_key(&key) {
+                    self.active_owners.remove(&key);
+                }
+                sampled
+            }
+            Some(prev) => {
+                let from = self.tweens.sample(&key, prev, now_ns);
+                self.last_targets.insert(key, target);
+                if let Some(tr) = transition
+                    && !self.reduced_motion
+                {
+                    self.tweens.start(key, from, target, tr, now_ns, false);
+                    if self.tweens.contains_key(&key) {
+                        self.active_owners.insert(key, owner.clone());
+                        return self.tweens.sample(&key, target, now_ns);
+                    }
+                }
+                self.tweens.remove(&key);
+                self.active_owners.remove(&key);
+                target
+            }
+        }
+    }
+}
+
+impl<O: Clone> TransitionResolver for RefCell<ControlTransitions<O>> {
+    fn resolve(&self, key: u64, target: Color, transition: Option<Transition>, now_ns: u64) -> Color {
+        let mut this = self.borrow_mut();
+        let Some(owner) = this.current_owner.clone() else {
+            return target;
+        };
+        this.resolve_for(&owner, key, target, transition, now_ns)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
-    use ctk_scene::EffectTree;
     use super::*;
-    use crate::anim::Curve;
+    use crate::anim::{AnimProp, Curve};
 
     #[test]
     fn lerp_covers_continuous_types_and_style_tweens_advance() {
@@ -165,23 +255,40 @@ mod tests {
     }
 
     #[test]
-    fn active_hover_overlays_hold_zero_entries_at_rest() {
-        let mut effects = EffectTree::new();
-        let mut motion = CompositorMotionState::new();
-        let mut overlays = ActiveHoverOverlays::<u32>::new();
-        let tr = Transition::new(AnimProp::Opacity, Curve::Smoothstep, Duration::from_millis(120));
+    fn control_transitions_animate_settle_prune_and_respect_reduced_motion() {
+        let mut trs = ControlTransitions::<u32>::new();
+        let tr = Transition::new(AnimProp::Opacity, Curve::Smoothstep, Duration::from_millis(150));
+        let rest = Color::TRANSPARENT;
+        let hover = Color::rgba(1.0, 1.0, 1.0, 0.10);
 
-        assert!(overlays.is_empty());
-        overlays.sync(Some(7), tr, 0, &mut motion, || effects.push(Some(EffectId::ROOT), 0.0));
-        assert_eq!(overlays.len(), 1);
-        let fx = overlays.effect_for(&7).expect("active hover effect");
-        assert!(motion.has_active_target(AnimTarget::Effect(fx)));
+        assert_eq!(trs.resolve_for(&7, 42, rest, Some(tr), 0), rest);
+        assert!(!trs.has_active());
 
-        overlays.sync(None, tr, 60_000_000, &mut motion, || effects.push(Some(EffectId::ROOT), 0.0));
-        assert_eq!(overlays.len(), 1);
-        let _ = motion.settle_elapsed_tweens(200_000_000);
-        overlays.prune_settled(&motion);
-        assert!(overlays.is_empty());
-        assert_eq!(overlays.effect_for(&7), None);
+        let start = trs.resolve_for(&7, 42, hover, Some(tr), 10_000_000);
+        assert_eq!(start, rest);
+        assert!(trs.has_active());
+
+        let mut bumped = Vec::new();
+        assert!(trs.step(85_000_000, |&o| bumped.push(o)));
+        assert_eq!(bumped, vec![7]);
+        let mid = trs.resolve_for(&7, 42, hover, Some(tr), 85_000_000);
+        assert!(mid.0[3] > rest.0[3] && mid.0[3] < hover.0[3]);
+
+        bumped.clear();
+        assert!(!trs.step(160_000_000, |&o| bumped.push(o)));
+        assert_eq!(bumped, vec![7]);
+        let end = trs.resolve_for(&7, 42, hover, Some(tr), 160_000_000);
+        assert_eq!(end, hover);
+        assert!(!trs.has_active());
+
+        let _ = trs.resolve_for(&7, 42, rest, Some(tr), 200_000_000);
+        assert!(trs.has_active());
+        trs.retain_owners(|&o| o != 7);
+        assert!(!trs.has_active());
+
+        trs.set_reduced_motion(true);
+        assert_eq!(trs.resolve_for(&9, 99, rest, Some(tr), 300_000_000), rest);
+        assert_eq!(trs.resolve_for(&9, 99, hover, Some(tr), 310_000_000), hover);
+        assert!(!trs.has_active());
     }
 }

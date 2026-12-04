@@ -20,11 +20,12 @@ impl<C: Copy> ToggleSwitch<C> {
     ) {
         let state = self.state.with(Interaction::SELECTED, self.on);
         let style = theme.toggle_style(self.class, ctx.tone, state);
+        let track_fill = ctx.transition_fill(style.track_fill, style.transition);
         let rect = self.rect;
         ctx.declare(rect)
             .shape(ShapeKind::Circle)
             .radii(Radii::uniform(rect.height * 0.5))
-            .fill(style.track_fill)
+            .fill(track_fill)
             .border(style.track_border)
             .focus_ring(style.focus_ring)
             .finish();

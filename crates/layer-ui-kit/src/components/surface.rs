@@ -117,11 +117,12 @@ pub fn zen_button<T, O>(
     let btn_class = if zen_mode { CapyButton::Accent } else { CapyButton::Header };
     let effective = state.with(Interaction::SELECTED, zen_mode);
     let style = theme.button_style(btn_class, ctx.tone, effective);
-    if !zen_mode && (style.fill.0[3] > 0.0 || style.focus_ring.is_some()) {
+    let fill = ctx.transition_fill(style.fill, style.transition);
+    if !zen_mode && (fill.0[3] > 0.0 || style.border.width > 0.0 || style.focus_ring.is_some()) {
         ctx.declare(rect)
             .shape(ShapeKind::Circle)
             .radius(radius)
-            .fill(style.fill)
+            .fill(fill)
             .border(style.border)
             .focus_ring(style.focus_ring)
             .finish();

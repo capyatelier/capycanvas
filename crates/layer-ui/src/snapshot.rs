@@ -63,6 +63,8 @@ pub struct SettingsSnapshot {
     pub hdr_display_available: bool,
     pub screen: ScreenState,
     pub gamut_warning: bool,
+    pub reduced_motion: bool,
+    pub high_contrast: bool,
     pub platform: Platform,
     pub localization: Arc<Localizer>,
 }
@@ -188,6 +190,8 @@ impl UiSnapshot {
                 hdr_display_available: state.hdr_display_available,
                 screen: state.screen.clone(),
                 gamut_warning: state.gamut_warning,
+                reduced_motion: state.reduced_motion,
+                high_contrast: state.high_contrast,
                 platform: state.platform,
                 localization: state.localization.clone(),
             }),
@@ -235,6 +239,8 @@ impl UiSnapshot {
             || self.preview_sdr != state.preview_sdr
             || self.hdr_display_available != state.hdr_display_available
             || self.gamut_warning != state.gamut_warning
+            || self.settings.reduced_motion != state.reduced_motion
+            || self.settings.high_contrast != state.high_contrast
             || (has(regions::HOST) && self.host.screen != state.screen);
         let layout_dirty = has(regions::LAYOUT | regions::BUBBLES)
             || self.workspace_ready != state.workspace_ready
@@ -323,6 +329,8 @@ impl UiSnapshot {
                     hdr_display_available: state.hdr_display_available,
                     screen: state.screen.clone(),
                     gamut_warning: state.gamut_warning,
+                    reduced_motion: state.reduced_motion,
+                    high_contrast: state.high_contrast,
                     platform: state.platform,
                     localization: state.localization.clone(),
                 })

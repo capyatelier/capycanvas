@@ -11,6 +11,7 @@ use ctk_scene::{
 };
 
 use crate::a11y::FocusPriority;
+use crate::anim::Transition;
 use crate::focus::FocusEntry;
 use crate::glass::StillBackdropRect;
 use crate::hit::in_scroll_hit_range;
@@ -18,11 +19,12 @@ use crate::interaction::Interaction;
 use crate::layout::ScrollExtent;
 use crate::mount::{MountId, MountRegistry};
 use crate::retained::{SubtreeBuilder, SubtreeTransform};
+use crate::style::motion::TransitionResolver;
 use crate::style::{
     Border, CachedTextMeasurer, FocusRing, GlassSurfaceStyle, ScrollbarCatalog, Shadow,
     SurfaceTone, TypeStyle, with_shared_measurer,
 };
-use crate::tree::StableTransformPool;
+use crate::tree::{StableTransformPool, hash_key};
 use crate::widget::scrollbar::Scrollbar;
 use crate::widget::slider::slider_thumb_offset;
 
@@ -71,6 +73,9 @@ pub struct PaintCtx<'a, T = (), O = ()> {
     scroll: Option<ActiveScroll>,
     measurer: Option<&'a RefCell<CachedTextMeasurer>>,
     mounts: Option<&'a MountRegistry<O>>,
+    transitions: Option<&'a (dyn TransitionResolver + 'a)>,
+    now_ns: u64,
+    last_control_key: Option<u64>,
 }
 
 impl<'a, T, O> PaintCtx<'a, T, O> {
@@ -79,6 +84,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             out, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
             tone: SurfaceTone::Opaque, interactive: true, show_scrollbars: true,
             scroll: None, measurer: None, mounts: None,
+            transitions: None, now_ns: 0, last_control_key: None,
         }
     }
 
@@ -89,6 +95,14 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 
     pub(crate) fn with_mounts(mut self, mounts: &'a MountRegistry<O>) -> Self {
         self.mounts = Some(mounts);
+        self
+    }
+
+    pub(crate) fn with_transitions(
+        mut self, transitions: &'a (dyn TransitionResolver + 'a), now_ns: u64,
+    ) -> Self {
+        self.transitions = Some(transitions);
+        self.now_ns = now_ns;
         self
     }
 
@@ -104,6 +118,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             out: self.out, transform: self.transform, clip: self.clip, effect: self.effect,
             tone: self.tone, interactive: self.interactive, show_scrollbars: self.show_scrollbars,
             scroll: self.scroll, measurer: self.measurer, mounts: self.mounts,
+            transitions: self.transitions, now_ns: self.now_ns, last_control_key: None,
         }
     }
 
@@ -139,8 +154,9 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 
     pub fn interaction_for(&mut self, target: &T, node: Option<NodeId>) -> Interaction
     where
-        T: PartialEq,
+        T: PartialEq + Hash,
     {
+        self.last_control_key = Some(hash_key((1u8, target, node.map(|n| n.0))));
         self.out.interaction_for(target, node)
     }
 
@@ -148,14 +164,29 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         &mut self, owner: &O, target: &T, node: Option<NodeId>,
     ) -> Interaction
     where
-        O: PartialEq,
-        T: PartialEq,
+        O: PartialEq + Hash,
+        T: PartialEq + Hash,
     {
+        self.last_control_key = Some(hash_key((2u8, owner, target, node.map(|n| n.0))));
         self.out.interaction_for_owned(owner, target, node)
     }
 
     pub fn interaction_for_node(&mut self, node: NodeId) -> Interaction {
+        self.last_control_key = Some(hash_key((3u8, node.0)));
         self.out.interaction_for_node(node)
+    }
+
+    pub fn set_transition_key(&mut self, key: u64) {
+        self.last_control_key = Some(key);
+    }
+
+    pub fn transition_fill(&mut self, target: Color, transition: Option<Transition>) -> Color {
+        let key = self.last_control_key.take();
+        let (Some(transitions), Some(key)) = (self.transitions, key) else {
+            return target;
+        };
+        self.out.mark_used_interaction();
+        transitions.resolve(key, target, transition, self.now_ns)
     }
 
     pub fn set_root_transform(&mut self, id: TransformId) { self.out.set_root_transform(id); }
@@ -328,12 +359,14 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn hit(&mut self, rect: Rect, target: T) -> Option<Rect> {
+        self.last_control_key = None;
         let (world, sid) = self.resolve_hit_rect(rect)?;
         self.out.hits.push(world, true, sid, target);
         Some(world)
     }
 
     pub fn hit_cursor(&mut self, rect: Rect, cursor: CursorIcon, target: T) -> Option<Rect> {
+        self.last_control_key = None;
         let (world, sid) = self.resolve_hit_rect(rect)?;
         self.out.hits.push_cursor(world, cursor, true, sid, target);
         Some(world)
@@ -347,12 +380,14 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         cursor: CursorIcon,
         target: T,
     ) -> Option<Rect> {
+        self.last_control_key = None;
         let (world, sid) = self.resolve_hit_rect(rect)?;
         self.out.hits.push_shaped(world, shape, radii, cursor, true, sid, target);
         Some(world)
     }
 
     pub fn circle_hit(&mut self, rect: Rect, target: T) -> Option<Rect> {
+        self.last_control_key = None;
         let (world, sid) = self.resolve_hit_rect(rect)?;
         self.out.hits.push_circle(world, true, sid, target);
         Some(world)
@@ -363,10 +398,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn hit_unconditional(&mut self, rect: Rect, target: T) {
+        self.last_control_key = None;
         self.out.hits.push(rect, true, None, target);
     }
 
     pub fn hit_unconditional_cursor(&mut self, rect: Rect, cursor: CursorIcon, target: T) {
+        self.last_control_key = None;
         self.out.hits.push_cursor(rect, cursor, true, None, target);
     }
 
@@ -378,10 +415,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         cursor: CursorIcon,
         target: T,
     ) {
+        self.last_control_key = None;
         self.out.hits.push_shaped(rect, shape, radii, cursor, true, None, target);
     }
 
     pub fn hit_raw(&mut self, rect: Rect, scroll_id: Option<ScrollId>, target: T) {
+        self.last_control_key = None;
         if self.interactive { self.out.hits.push(rect, true, scroll_id, target); }
     }
 
@@ -392,6 +431,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         cursor: CursorIcon,
         target: T,
     ) {
+        self.last_control_key = None;
         if self.interactive {
             self.out.hits.push_cursor(rect, cursor, true, scroll_id, target);
         }
@@ -417,17 +457,6 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn punch_hole(&mut self, rect: Rect) {
         self.out.list.push(DrawCmd::PunchHole {
             rect, transform: self.transform, clip: self.clip, effect: self.effect,
-        });
-    }
-
-    pub fn hover_overlay(
-        &mut self, rect: Rect, radii: Radii, shape: ShapeKind, color: Color, effect: Option<EffectId>,
-    ) {
-        let Some(effect) = effect else { return };
-        if color.0[3] <= 0.0 { return; }
-        self.out.list.push(DrawCmd::QuadSdf {
-            rect, radii, shape, fill: color.0, border_color: [0.0; 4], border_width: 0.0,
-            transform: self.transform, clip: self.clip, effect,
         });
     }
 

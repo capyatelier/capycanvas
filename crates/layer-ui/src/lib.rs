@@ -1558,6 +1558,10 @@ pub struct UiState {
     pub revision: u64,
     /// Observed native/browser window state; never stored in workspace preferences.
     pub fullscreen: bool,
+    #[serde(default)]
+    pub reduced_motion: bool,
+    #[serde(default)]
+    pub high_contrast: bool,
     pub workspace: WorkspaceState,
     pub phone: PhoneState,
     pub workspace_ready: bool,
@@ -1886,6 +1890,7 @@ pub enum UiAction {
         theme: Option<Theme>,
     },
     SystemMotionChanged {reduced:bool},
+    SystemContrastChanged { high_contrast: bool },
     SystemThemeChanged {
         theme: Theme,
         #[serde(default)]
@@ -1923,6 +1928,7 @@ impl UiAction {
         matches!(self,
             Self::PenInput { .. }
                 | Self::SystemMotionChanged { .. }
+                | Self::SystemContrastChanged { .. }
                 | Self::RestoreSavedSettings { .. }
                 | Self::CompleteRequest { .. }
                 | Self::MeasurePanels { .. }
@@ -1959,6 +1965,7 @@ impl UiAction {
                 | Self::MeasureWorkspaceBottom { .. }
                 | Self::SystemThemeChanged { .. }
                 | Self::SystemMotionChanged { .. }
+                | Self::SystemContrastChanged { .. }
                 | Self::WindowFullscreen { .. }
         )
     }

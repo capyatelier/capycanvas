@@ -21,11 +21,12 @@ impl<C: Copy> Checkbox<'_, C> {
     ) -> Rect {
         let state = self.state.with(Interaction::SELECTED, self.checked);
         let style = theme.checkbox_style(self.class, ctx.tone, state);
+        let box_fill = ctx.transition_fill(style.box_fill, style.transition);
         let box_sz = style.box_size.min(self.rect.height).min(self.rect.width);
         let box_r = Rect::new(self.rect.x, self.rect.y + (self.rect.height - box_sz) * 0.5, box_sz, box_sz);
         ctx.declare(box_r)
             .radii(Radii::uniform(style.box_radius))
-            .fill(style.box_fill)
+            .fill(box_fill)
             .border(style.box_border)
             .focus_ring(style.focus_ring)
             .finish();

@@ -48,6 +48,7 @@ impl StateGenerations {
             any = true;
             if prev.settings.theme != next.settings.theme || prev.settings.palette != next.settings.palette
                 || prev.settings.platform != next.settings.platform
+                || prev.settings.high_contrast != next.settings.high_contrast
             { self.bump_theme_and_header(); }
             if !Arc::ptr_eq(&prev.settings.localization, &next.settings.localization) {
                 self.gens.bump(PANEL_DEPS_MASK | CHROME_DEP_HEADER | CHROME_DEP_LAYOUT | CHROME_DEP_LOCALIZATION);

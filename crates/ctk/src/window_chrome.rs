@@ -7,6 +7,7 @@ use crate::dispatch::{DoubleClickTracker, PointerEvent, PointerPhase};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::WindowControlsCatalog;
+use crate::tree::hash_key;
 use crate::update::{PressGrant, Update};
 use ctk_scene::{Radii, Rect, ShapeKind};
 
@@ -281,6 +282,8 @@ impl<C: Copy> WindowControls<C> {
                 self.class_standard
             };
             let style = theme.window_controls_style(class, ctx.tone, self.states[button.index()]);
+            ctx.set_transition_key(hash_key((0x5743_u32, button.index())));
+            let disc_fill = ctx.transition_fill(style.disc_fill, style.transition);
             let disc_rect = Rect::new(
                 rect.x + (rect.width - disc_d) * 0.5,
                 rect.y + (rect.height - disc_d) * 0.5,
@@ -296,7 +299,7 @@ impl<C: Copy> WindowControls<C> {
             ctx.declare(disc_rect)
                 .shape(ShapeKind::Circle)
                 .radius(disc_d * 0.5)
-                .fill(style.disc_fill)
+                .fill(disc_fill)
                 .border(style.disc_border)
                 .focus_ring(style.focus_ring)
                 .icon(icon_name, style.icon_color, Some(self.metrics.icon_size))

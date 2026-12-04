@@ -722,8 +722,8 @@ impl CapyTheme {
 
     fn focus_ring(&self, state: Interaction) -> Option<FocusRing> {
         state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing {
-            color: self.palette.accent,
-            width: self.metrics.border.thumb,
+            color: if self.high_contrast { self.palette.text } else { self.palette.accent },
+            width: self.metrics.border.thumb + if self.high_contrast { 1.0 } else { 0.0 },
             offset: 2.0,
         })
     }
@@ -768,7 +768,6 @@ impl ButtonCatalog for CapyTheme {
             icon_size: m.icon.md,
             pad_x: m.spacing.md,
             gap: m.spacing.md,
-            hover_overlay: Color::TRANSPARENT,
             transition: Some(HOVER_TR),
         };
         let (hover_a, press_a) = match class {

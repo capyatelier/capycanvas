@@ -2401,7 +2401,7 @@ impl Workspace {
     pub fn dispatch(self: &Rc<Self>, action: UiAction) {
         if self.documents.changing.get() && !matches!(&action,
             UiAction::CompleteRequest { .. } | UiAction::RestoreSettings { .. }
-            | UiAction::SystemThemeChanged { .. } | UiAction::SystemMotionChanged { .. } | UiAction::WindowFullscreen { .. }) { return; }
+            | UiAction::SystemThemeChanged { .. } | UiAction::SystemMotionChanged { .. } | UiAction::SystemContrastChanged { .. } | UiAction::WindowFullscreen { .. }) { return; }
         if self.refreshing.get() {
             return;
         }
@@ -2437,7 +2437,7 @@ impl Workspace {
                 | UiAction::MeasurePanels { .. }
                 | UiAction::MeasureTitlebar { .. }
                 | UiAction::MeasureHeader { .. }
-                | UiAction::SystemThemeChanged { .. } | UiAction::SystemMotionChanged { .. }
+                | UiAction::SystemThemeChanged { .. } | UiAction::SystemMotionChanged { .. } | UiAction::SystemContrastChanged { .. }
                 | UiAction::RestoreSettings { .. }
                 | UiAction::WindowFullscreen { .. }
         ) && !self.workspaces.accepts_input(self)
@@ -2452,7 +2452,7 @@ impl Workspace {
                     | UiAction::MeasureColumnScroll { .. }
                     | UiAction::MeasurePanels { .. }
                     | UiAction::MeasureTitlebar { .. }
-                    | UiAction::SystemThemeChanged { .. } | UiAction::SystemMotionChanged { .. }
+                    | UiAction::SystemThemeChanged { .. } | UiAction::SystemMotionChanged { .. } | UiAction::SystemContrastChanged { .. }
                     | UiAction::RestoreSettings { .. }
                     | UiAction::WindowFullscreen { .. }
             )

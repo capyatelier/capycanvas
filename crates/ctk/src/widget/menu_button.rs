@@ -52,10 +52,11 @@ impl<C: Copy> MenuButton<'_, C> {
         theme: &Th,
     ) -> MenuButtonLayout {
         let style = theme.menu_button_style(self.class, ctx.tone, self.state);
+        let fill = ctx.transition_fill(style.fill, style.transition);
         let layout = Self::layout(self.rect, self.icon.is_some(), &style);
         ctx.declare(self.rect)
             .radii(Radii::uniform(style.radius))
-            .fill(style.fill)
+            .fill(fill)
             .border(style.border)
             .focus_ring(style.focus_ring)
             .finish();
