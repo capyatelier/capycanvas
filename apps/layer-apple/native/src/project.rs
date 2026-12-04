@@ -33,7 +33,7 @@ pub use proof::*;
 
 enum Payload {
     Package(layer_ui::PackageView),
-    Color { task: Box<ColorTask>, environment: OpenEnvironment, candidate: Option<Box<UiSession<Renderer>>> },
+    Color { task: Box<ColorTask>, environment: Box<OpenEnvironment>, candidate: Option<Box<UiSession<Renderer>>> },
     Source(Box<SourceTask>),
     Info(layer_color::DocumentInfo),
     Lookup {
@@ -50,7 +50,7 @@ enum Payload {
         environment: Option<Box<OpenEnvironment>>,
         candidate: Option<Box<UiSession<Renderer>>>,
         source: layer_ui::ImportSource,
-        imported: Option<layer_ui::ImportedDocument>,
+        imported: Option<Box<layer_ui::ImportedDocument>>,
         paper_directory: Option<std::path::PathBuf>,
         notice: Option<String>,
     },
@@ -193,7 +193,7 @@ pub unsafe extern "C" fn capy_apple_project_task(
             }
         } else if opening == 4 {
             Payload::Color { task: Box::new(ColorTask::capture(session, None, DISPLAY_SPACE)?),
-                environment: OpenEnvironment::capture(session, admission, options)?, candidate: None }
+                environment: Box::new(OpenEnvironment::capture(session, admission, options)?), candidate: None }
         } else if opening == 5 {
             Payload::Info(layer_color::DocumentInfo::capture(session.engine().document()))
         } else if opening == 6 {
@@ -616,7 +616,7 @@ unsafe fn prepare_project(task: u64, input: Result<Input<'_>, String>, name: Res
         match input {
             Input::New => {
                 let (document, warning) = context.new_drawing(paper_directory.as_deref())?;
-                *imported = Some(layer_ui::ImportedDocument::new(document, layer_ui::ImportSource::Master));
+                *imported = Some(Box::new(layer_ui::ImportedDocument::new(document, layer_ui::ImportSource::Master)));
                 *notice = warning;
             }
             Input::File(fd) => {
@@ -624,13 +624,13 @@ unsafe fn prepare_project(task: u64, input: Result<Input<'_>, String>, name: Res
                 let outcome = context.read(layer_core::Cancellable { inner: &*file, cancelled: || task.check_cancelled().is_err() },
                     layer_ui::ImportIntent::Open, &name, task.control.cancellation_flag(), layer_host::photo_reader::local)?;
                 match outcome {
-                    layer_ui::ImportOutcome::Editable(value) => *imported = Some(value),
+                    layer_ui::ImportOutcome::Editable(value) => *imported = Some(Box::new(value)),
                     layer_ui::ImportOutcome::Package(value) => {*payload = Payload::Package(layer_ui::PackageView::new(value)?);return Ok(());}
                 }
             }
             Input::Bytes(bytes) => match context.read(Cursor::new(bytes),
                 layer_ui::ImportIntent::Open,&name,task.control.cancellation_flag(),layer_host::photo_reader::local)? {
-                layer_ui::ImportOutcome::Editable(value) => *imported = Some(value),
+                layer_ui::ImportOutcome::Editable(value) => *imported = Some(Box::new(value)),
                 layer_ui::ImportOutcome::Package(value) => {*payload = Payload::Package(layer_ui::PackageView::new(value)?);return Ok(());}
             },
             Input::Assume(profile) => imported.as_mut().ok_or("No image interpretation is pending")?.interpret(profile)?,

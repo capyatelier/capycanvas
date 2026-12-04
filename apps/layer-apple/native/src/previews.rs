@@ -14,6 +14,8 @@ pub struct CapyBrushStampInfo {
     pub count: usize,
 }
 
+/// # Safety
+/// `context`, when non-null, points to a readable NUL-terminated UTF-8 JSON string for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn capy_apple_toolbar_stamp(app: u64, context: *const c_char, known_request: u64) -> u64 {
     let Some(mut app) = handles::app(app) else { return 0; };
@@ -27,6 +29,8 @@ pub unsafe extern "C" fn capy_apple_toolbar_stamp(app: u64, context: *const c_ch
     }).unwrap_or(0)
 }
 
+/// # Safety
+/// `output`, when non-null, is valid for writing a `CapyBrushStampInfo`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn capy_brush_stamp_read(stamp: u64, output: *mut CapyBrushStampInfo) -> bool {
     if output.is_null() { return false; }
@@ -38,12 +42,16 @@ pub unsafe extern "C" fn capy_brush_stamp_read(stamp: u64, output: *mut CapyBrus
     true
 }
 
+/// # Safety
+/// `output` is writable for `length` bytes for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn capy_brush_stamp_copy(stamp: u64, offset: usize, output: *mut u8, length: usize) -> bool {
     handles::shared::<layer_ui::BrushStamp>(stamp).is_some_and(|stamp|
         unsafe { layer_host::ffi::copy_bytes(&stamp.alpha, offset, output, length) })
 }
 
+/// # Safety
+/// `stamp` is a live handle returned by this library or zero, and is not used after freeing.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn capy_brush_stamp_free(stamp: u64) { handles::free::<layer_ui::BrushStamp>(stamp); }
 

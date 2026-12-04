@@ -531,7 +531,8 @@ fn a_watercolor_dab_reserves_every_tile_its_wash_can_reach() {
 #[test]
 fn an_undo_whose_handoff_fails_reports_it_and_navigates_nothing() {
     use layer_core::raster::RasterFailure;
-    let failures: [(RasterFailure, fn(SourceTarget) -> DocumentError); 2] = [
+    type FailureCase = (RasterFailure, fn(SourceTarget) -> DocumentError);
+    let failures: [FailureCase; 2] = [
         (RasterFailure::Failed("refused".into()), DocumentError::WetLayer),
         (RasterFailure::Stopped("GPU worker stopped before raster capture".into()), |_| DocumentError::RendererStopped),
     ];
@@ -586,7 +587,8 @@ fn a_handoff_with_any_stopped_root_reports_the_stop_and_otherwise_its_first_fail
 #[test]
 fn a_waiting_capture_reports_the_cause_its_root_recorded_whichever_reaches_the_engine_first() {
     use layer_core::raster::{RasterFailure, RasterRevision};
-    let producers: [(fn(&mut CanvasEngine<RecordingRenderer>, &RasterRevision), WetCaptureError); 2] = [
+    type ProducerCase = (fn(&mut CanvasEngine<RecordingRenderer>, &RasterRevision), WetCaptureError);
+    let producers: [ProducerCase; 2] = [
         (|_, root| root.fail(RasterFailure::Stopped("GPU worker stopped before raster capture".into())).unwrap(), WetCaptureError::RendererStopped),
         (|engine, root| { root.publish(Err(layer_core::MEMORY_BUDGET_EXCEEDED.into())).unwrap(); engine.discard_unsubmitted_input(); },
             WetCaptureError::Failed(layer_core::MEMORY_BUDGET_EXCEEDED.into())),

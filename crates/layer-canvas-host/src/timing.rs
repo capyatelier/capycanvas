@@ -264,7 +264,7 @@ impl Timing {
                 });
         }
     }
-    pub fn camera_feedback(&self, samples: Vec<(u64, [f32; 6], u64, u64, Option<usize>)>) {
+    pub fn camera_feedback(&self, samples: Vec<crate::surface::CameraFeedbackSample>) {
         if !samples.is_empty() {
             let mut stats = self.stats.lock().unwrap();
             for (id, matrix, artwork, chrome, queued_frames) in samples {

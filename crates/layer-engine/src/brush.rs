@@ -1263,7 +1263,7 @@ impl DabGenerator {
         if let Some(contact) = brush.contact {
             if let Some(bristles) = contact.bristles {
                 (rotation, radii, contact_tilt) = self.fan_pose(
-                    &mut evaluation.azimuth, point.point, tilt, tilt_direction, diameter, bristles, brush.angle_radians,
+                    &mut evaluation.azimuth, point.point, (tilt, tilt_direction), diameter, bristles, brush.angle_radians,
                 );
             } else if let Some(dry) = contact.dry {
                 contact_tilt = (point.point.tilt[0].hypot(point.point.tilt[1]) / std::f32::consts::FRAC_PI_2).clamp(0., 1.);
@@ -1372,8 +1372,7 @@ impl DabGenerator {
         &self,
         bristle_azimuth: &mut Option<f32>,
         point: StrokePoint,
-        tilt: f32,
-        azimuth: f32,
+        (tilt, azimuth): (f32, f32),
         diameter: f32,
         bristles: layer_core::BrushBristles,
         angle: f32,
@@ -3113,7 +3112,7 @@ mod tests {
                 curve: BrushCurve::LINEAR,
             },
         ]);
-        let stroke_points = vec![
+        let stroke_points = [
             crate::test_support::point(0.0, 0.0, 0.8, 0),
             crate::test_support::point(80.0, 0.0, 0.8, 10_000),
             crate::test_support::point(80.0, 80.0, 0.8, 20_000),

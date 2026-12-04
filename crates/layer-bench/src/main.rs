@@ -542,7 +542,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut results = Vec::with_capacity(options.scenarios.len());
     for scenario in &options.scenarios {
         eprintln!("measuring {} at {}x{}", scenario.name, WIDTH, HEIGHT);
-        let (result, mut canvas) = measure_scenario(*scenario, options.repeats)?;
+        let (result, mut canvas) = measure_scenario(scenario, options.repeats)?;
         let image_path = options.output_dir.join(format!("{}.png", scenario.name));
         canvas.write_png(&image_path)?;
         print_result(&result);

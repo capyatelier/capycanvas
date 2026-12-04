@@ -68,7 +68,7 @@ pub unsafe extern "C" fn capy_export_presets(input: i32, output: i32, request: *
             let encoded = layer_ui::ExportPresets::replace_encoded(&bytes, &expected, &next).map_err(|reason| reason.preset_message(&localization))?;
             if output < 0 { return Err("No export preferences output is open".into()); }
             let mut file = ManuallyDrop::new(unsafe { File::from_raw_fd(output) });
-            file.write_all(&encoded).map_err(|e| e.to_string())?;
+            file.write_all(encoded).map_err(|e| e.to_string())?;
             return Ok(serde_json::json!({"changed": true}));
         }
         let mut library = layer_ui::ExportPresets::restore(&bytes);

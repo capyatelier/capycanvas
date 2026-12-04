@@ -46,6 +46,9 @@ impl CanvasParent for Arc<dyn CanvasParent> {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub type CameraFeedbackSample = (u64, [f32; 6], u64, u64, Option<usize>);
+
 pub trait CanvasSurface: Send + 'static {
     fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
         None
@@ -66,7 +69,7 @@ pub trait CanvasSurface: Send + 'static {
         Vec::new()
     }
     #[cfg(any(test, feature = "test-support"))]
-    fn take_camera_feedback(&mut self) -> Vec<(u64, [f32; 6], u64, u64, Option<usize>)> {
+    fn take_camera_feedback(&mut self) -> Vec<CameraFeedbackSample> {
         Vec::new()
     }
     fn feedback_pending(&self) -> bool;

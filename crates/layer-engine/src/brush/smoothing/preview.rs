@@ -72,7 +72,7 @@ impl CurvePreview {
     pub(crate) fn remaining(&self) -> f32 {
         let Some(display) = self.current.as_ref() else { return 0. };
         let (begin, end) = (display.endpoint, display.continuation.end_time());
-        if !(end > begin) { return 0.; }
+        if end.partial_cmp(&begin) != Some(std::cmp::Ordering::Greater) { return 0.; }
         let mut previous = self.sample(begin).0;
         (1..=REMAINING_STEPS).map(|step| {
             let point = self.sample(begin + (end - begin) * f64::from(step) / f64::from(REMAINING_STEPS)).0;

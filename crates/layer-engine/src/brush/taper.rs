@@ -140,7 +140,7 @@ fn size_mapping(brush: &BrushSnapshot) -> Option<(usize, &BrushMapping)> {
         || rendering.wet_edge != 0.
         || rendering.burnt_edge != 0.
         || brush.transport.is_some()
-        || !(brush.diameter > 0.)
+        || brush.diameter.partial_cmp(&0.) != Some(std::cmp::Ordering::Greater)
     {
         return None;
     }
@@ -155,9 +155,9 @@ fn size_mapping(brush: &BrushSnapshot) -> Option<(usize, &BrushMapping)> {
     let (index, size) = sizes.next()?;
     if sizes.next().is_some()
         || size.sensor != BrushSensor::Pressure
-        || !(size.input_max > size.input_min)
-        || !(size.output_scale > 0.)
-        || size.curve.samples.windows(2).any(|pair| !(pair[1] >= pair[0]))
+        || size.input_max.partial_cmp(&size.input_min) != Some(std::cmp::Ordering::Greater)
+        || size.output_scale.partial_cmp(&0.) != Some(std::cmp::Ordering::Greater)
+        || size.curve.samples.windows(2).any(|pair| pair[1].partial_cmp(&pair[0]).is_none_or(std::cmp::Ordering::is_lt))
     {
         return None;
     }
@@ -286,7 +286,7 @@ impl Profile {
         at: impl Fn(f32) -> (f32, f32),
     ) -> Vec<f32> {
         let mut inserted = Vec::new();
-        if !(to > from) {
+        if to.partial_cmp(&from) != Some(std::cmp::Ordering::Greater) {
             return inserted;
         }
         let parameter = |distance: f32| ((distance - from) / (to - from)).clamp(0., 1.);
@@ -681,7 +681,7 @@ impl HeldStroke {
             from.point.pressure + (to.point.pressure - from.point.pressure) * t
         });
         let counted = if before.is_some_and(|before| before.pose.stroke_distance >= edge) { inner } else { inner + 1 };
-        let base = (inner < chain.len()).then(|| chain.get(inner).pose.point.pressure).unwrap_or(0.).max(entry.unwrap_or(0.));
+        let base = if inner < chain.len() { chain.get(inner).pose.point.pressure } else { 0. }.max(entry.unwrap_or(0.));
         let mut running = 0f32;
         let tail = (chain.sealed..chain.len())
             .map(|index| {

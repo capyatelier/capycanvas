@@ -35,7 +35,7 @@ pub fn generate(directory: &Path) -> Result<(), Box<dyn Error>> {
             }
             let ([width, height], mut rgba) = canvas.settled_rgba()?;
             if subtractive {
-                for pixel in rgba.chunks_exact_mut(4) {
+                for pixel in rgba.as_chunks_mut::<4>().0 {
                     let gray = ((u16::from(pixel[0]) + u16::from(pixel[1]) + u16::from(pixel[2])) / 3) as u8;
                     pixel[..3].fill(if theme == "dark" { 255 - gray } else { gray });
                 }

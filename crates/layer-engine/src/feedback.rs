@@ -1071,21 +1071,20 @@ mod tests {
         for (i, p) in [0.8, 0.6, 0.4, 0.2].into_iter().enumerate() {
             state.observe(pressure_sample(i as u64, p));
         }
-        for platform in [&[point(28., 0., 28_000)][..]] {
-            let tip = state
-                .estimate(
-                    &real,
-                    platform,
-                    20_000,
-                    IDENTITY,
-                    InstantFeedbackConfig::default(),
-                )
-                .unwrap();
-            assert!(
-                tip.point.position.x <= 14.01,
-                "release limits even a previously extended tail"
-            );
-        }
+        let platform = &[point(28., 0., 28_000)][..];
+        let tip = state
+            .estimate(
+                &real,
+                platform,
+                20_000,
+                IDENTITY,
+                InstantFeedbackConfig::default(),
+            )
+            .unwrap();
+        assert!(
+            tip.point.position.x <= 14.01,
+            "release limits even a previously extended tail"
+        );
     }
 
     #[test]

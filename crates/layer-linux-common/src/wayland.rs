@@ -122,7 +122,7 @@ struct Events {
     feedback_pending: usize,
     initial_applied: bool,
     #[cfg(any(test, feature = "test-support"))]
-    camera_feedback: Vec<(u64, [f32; 6], u64, u64, Option<usize>)>,
+    camera_feedback: Vec<layer_canvas_host::surface::CameraFeedbackSample>,
     #[cfg(any(test, feature = "test-support"))]
     next_camera_feedback: u64,
     #[cfg(any(test, feature = "test-support"))]
@@ -313,7 +313,7 @@ impl Child {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn take_camera_feedback(&mut self) -> Vec<(u64, [f32; 6], u64, u64, Option<usize>)> {
+    pub fn take_camera_feedback(&mut self) -> Vec<layer_canvas_host::surface::CameraFeedbackSample> {
         std::mem::take(&mut self.state.camera_feedback)
     }
 

@@ -64,8 +64,8 @@ fn wake_canvas(wake: &Arc<dyn WakeHost>, status: &Arc<ChromeStatus>) {
 }
 struct Replies { sender: mpsc::Sender<Reply>, wake: Arc<dyn WakeHost>, status: Arc<ChromeStatus> }
 impl Replies {
-    fn send(&self, reply: Reply) -> Result<(), mpsc::SendError<Reply>> {
-        self.sender.send(reply)?;
+    fn send(&self, reply: Reply) -> Result<(), Box<mpsc::SendError<Reply>>> {
+        self.sender.send(reply).map_err(Box::new)?;
         wake_canvas(&self.wake, &self.status);
         Ok(())
     }
@@ -666,9 +666,8 @@ impl TransitionReply {
             drop_transition_off_thread(native);
         }
         state.ready = true;
-        let forward = state.forward.take();
-        if forward.is_none() { state.value = value; }
-        else { drop(state); forward.unwrap().finish(value); return; }
+        if let Some(forward) = state.forward.take() { drop(state); forward.finish(value); return; }
+        state.value = value;
         if let Some(wake) = state.wake.take() { let _ = wake.send(Command::Wake); }
     }
 }
@@ -1096,9 +1095,7 @@ impl RenderWorker {
                     worker.preparation_wake=Some(wake);
                     worker.preparation=Some(preparation);
                     worker.run(
-                        &receiver,
-                        &chrome_requests,
-                        &reply,
+                        (&receiver, &chrome_requests, &reply),
                         &worker_telemetry,
                         &count,
                         &worker_report,
@@ -1899,11 +1896,12 @@ impl CanvasRenderer for RenderWorker {
             && (batch.stroke_end || matches!(batch.kind, layer_render::DabBatchKind::RasterOperation(_)))).map_or(layer_core::StrokeId(0), |batch| batch.stroke_id);
         let stamp_publication = packet.stamp_publication.map(|(target, revision)| (target, revision.clone()));
         let mut pending_rasters = PendingRasters::default();
-        for (target, raster) in packet
-            .commit_rasters
-            .then(|| frame_rasters(packet.scene))
-            .unwrap_or_default()
-            .into_iter()
+        for (target, raster) in (if packet.commit_rasters {
+            frame_rasters(packet.scene)
+        } else {
+            Vec::new()
+        })
+        .into_iter()
             .chain(
                 packet
                     .commit_rasters
@@ -2116,9 +2114,11 @@ impl Worker {
     }
     fn run(
         mut self,
-        receiver: &mpsc::Receiver<Command>,
-        chrome_requests: &mpsc::Receiver<ChromeUpdate>,
-        reply: &mpsc::Sender<Reply>,
+        (receiver, chrome_requests, reply): (
+            &mpsc::Receiver<Command>,
+            &mpsc::Receiver<ChromeUpdate>,
+            &mpsc::Sender<Reply>,
+        ),
         worker_telemetry: &std::sync::Mutex<layer_render::RendererTelemetry>,
         count: &Arc<AtomicUsize>,
         report: &FrameReport,
@@ -3537,7 +3537,7 @@ pub mod test_worker {
         pub fn renderer(&self) -> &WgpuRasterizer { &self.0.renderer }
         pub fn renderer_mut(&mut self) -> &mut WgpuRasterizer { &mut self.0.renderer }
         pub fn run(self, commands: &CommandReceiver, reply: &ReplySender) -> Result<(), String> {
-            self.0.run(&commands.0, &mpsc::channel().1, &reply.0, &Default::default(), &Arc::new(AtomicUsize::new(0)), &Default::default(), Arc::default())
+            self.0.run((&commands.0, &mpsc::channel().1, &reply.0), &Default::default(), &Arc::new(AtomicUsize::new(0)), &Default::default(), Arc::default())
         }
     }
 }

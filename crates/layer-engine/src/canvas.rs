@@ -4555,10 +4555,10 @@ mod tests {
         fn next_frame(&self) -> layer_render::FrameDemand {
             self.next_frame_calls.set(self.next_frame_calls.get() + 1);
             if self.open_slot_in_next_frame { self.slot_opened.set(true); }
-            if let Some(root) = &self.publish_root_in_next_frame {
-                if root.try_data().is_none() {
-                    publish_backed(root, layer_core::raster::RasterPlane::Color, self.color);
-                }
+            if let Some(root) = &self.publish_root_in_next_frame
+                && root.try_data().is_none()
+            {
+                publish_backed(root, layer_core::raster::RasterPlane::Color, self.color);
             }
             if self.publish_root_in_next_frame.as_ref().is_some_and(|root| root.try_data().is_none()) {
                 layer_render::FrameDemand::Work
@@ -8643,12 +8643,14 @@ mod tests {
         }
     }
 
+    type CappedStroke = (Vec<(StrokeId, bool, bool, u32)>, Vec<layer_render::Dab>, bool);
+
     fn draw_uncapped_or_capped(
         engine: &mut CanvasEngine<RecordingRenderer>,
         input: &mut InputProducer<PenEvent>,
         events: &[PenEvent],
         every: usize,
-    ) -> (Vec<(StrokeId, bool, bool, u32)>, Vec<layer_render::Dab>, bool) {
+    ) -> CappedStroke {
         engine.render_frame_at(events[0].timestamp_ns - 4_000_000).unwrap();
         engine.backend.saw_reset = false;
         let (mut saved, mut capped) = (Vec::new(), false);
@@ -9123,7 +9125,7 @@ mod tests {
             .filter(move |point| ink_gap(dab, *point, 0.96, 0.) <= 0.)
     }
 
-    fn near<'a>(dabs: &'a [Dab], dab: &Dab) -> Vec<Dab> {
+    fn near(dabs: &[Dab], dab: &Dab) -> Vec<Dab> {
         let (lo, hi) = ink_bounds(dab);
         dabs.iter()
             .filter(|other| {
@@ -9557,8 +9559,8 @@ mod tests {
             assert_eq!(plain_ink, tapered_ink);
             let tip = tapered.last().unwrap();
             assert!(surface_distance(tip.center, expected, [1., 0., 0., 1., 0., 0.]) < 0.01);
-            for axis in 0..2 {
-                assert!((tip.radii[axis] / plain.last().unwrap().radii[axis] - 0.75).abs() < 0.001);
+            for (tip_radius, plain_radius) in tip.radii.into_iter().zip(plain.last().unwrap().radii) {
+                assert!((tip_radius / plain_radius - 0.75).abs() < 0.001);
             }
             for dab in &tapered {
                 if let Some(original) = plain.iter().find(|p| p.center == dab.center) {
