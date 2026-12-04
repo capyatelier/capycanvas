@@ -1712,10 +1712,12 @@ impl Cell {
     fn refusal_applies(&self,refusal:&crate::residency::Blocked)->bool {self.parked_by(refusal.class())}
     fn applied_refusal(&self)->Option<&crate::residency::Blocked> {self.refusal.as_ref().filter(|refusal|self.refusal_applies(refusal))}
     fn refusal_wait(&self)->Option<&crate::residency::Blocked> {
-        self.refusal.as_ref().or_else(||self.wait.as_ref().and_then(crate::frame_demand::UnitWait::need))
+        self.wait.as_ref().and_then(crate::frame_demand::UnitWait::need).or(self.refusal.as_ref())
     }
-    fn refused(&self,r:&WgpuRasterizer)->bool {
-        self.applied_refusal().is_some() && self.wait.as_ref().is_some_and(|wait|wait.refusing() && !matches!(wait.observe(r),crate::frame_demand::Turn::Enter(_)))
+    fn refused(&self,r:&WgpuRasterizer)->bool {self.refused_for(r,true)}
+    fn refused_for(&self,r:&WgpuRasterizer,exact:bool)->bool {
+        self.applied_refusal().is_some_and(|refusal|exact || refusal.class()!=Class::Refinement)
+            && self.wait.as_ref().is_some_and(|wait|wait.refusing() && !matches!(wait.observe(r),crate::frame_demand::Turn::Enter(_)))
     }
     fn parked(&self,r:&WgpuRasterizer)->bool {
         self.refusal_wait().is_some_and(|refusal|self.refusal_applies(refusal) && !refusal.class().floor_reserved())
@@ -1975,7 +1977,7 @@ impl Cache {
             key.coordinate=coordinate;
             let expected=frame.expected_key(&key,region,input_level);
             if let Ok(expected)=&expected {cells.cells[index].select(expected);}
-            if cells.cells[index].refused(r) {selection.held=selection.held.or(hold);continue;}
+            if cells.cells[index].refused_for(r,exact) {selection.held=selection.held.or(hold);continue;}
             if cells.cells[index].sleeping() {for (lease,_) in &cells.cells[index].waits {lease.stamp(class(region));}selection.held=selection.held.or(hold);continue;}
             let cell=&mut cells.cells[index];
             match expected {
@@ -2238,9 +2240,10 @@ impl Cache {
         }
     }
     pub(super) fn follow_held(&self,r:&WgpuRasterizer,served:PixelRect,held:Option<usize>,regions:&[PixelRect])->bool {
+        let exact=self.presented==Accuracy::Exact;
         let held=held.or_else(|| {
             let (_store,cells,_)=self.cells()?;
-            Cells::reached(self.plan,served).into_iter().find(|&index|cells.cells.get(index).is_some_and(|cell|cell.refused(r)))
+            Cells::reached(self.plan,served).into_iter().find(|&index|cells.cells.get(index).is_some_and(|cell|cell.refused_for(r,exact)))
         });
         let Some(held)=held else {return false;};
         self.follow(held,regions);
@@ -2306,7 +2309,8 @@ impl Cache {
                 let cell=&mut cells.cells[index];
                 if cell.pending() && cell.refusal_applies(refusal) {
                     #[cfg(test)] let previous=cell.wait.clone();
-                    (cell.refusal,cell.wait)=(Some(refusal.clone()),Some(crate::frame_demand::UnitWait::parked(refusal.clone(),allowance)));cell.queued=true;
+                    (cell.refusal,cell.wait)=(Some(refusal.clone()),Some(crate::frame_demand::UnitWait::parked(refusal.clone(),allowance)));
+                    if refusal.class()!=Class::Refinement {cell.queued=true;}
                     cell.refused_request=cell.selected.clone();
                     #[cfg(test)] if crate::test_support::destination_wait_changed(previous.as_ref(),cell.wait.as_ref()) {crate::test_support::PassCounts {destination_wait_transitions:1,..Default::default()}.record();}
                 }
@@ -2725,6 +2729,28 @@ pub(super) mod query_tests {
             let actual=crate::test_support::float_pixels(&r,&cache.pixels.committed_root().unwrap().image.texture);
             assert!(crate::test_support::max_error(&actual,&expected)<1e-5,"the committed visible pixels survive refinement pressure: absent={absent}");
         }
+    }
+
+    #[cfg(not(target_arch="wasm32"))]
+    #[test]
+    fn a_refinement_refusal_on_untouched_display_cells_does_not_hold_an_authored_transition() {
+        let document=super::super::tests::document_at([2048,512]);
+        let (mut r,frame,_held,refused)=refinement_pressure_view(&document);
+        let cache=r.scale_display.as_ref().unwrap();
+        let edited_cell=bounds([0,0],cache.plan.level,cache.plan.extent);
+        cache.refuse(cache.plan.bounds,&refused,crate::frame_demand::Allowance::Fresh);
+        let mut edited=document.clone();
+        let target=SourceTarget::Paint(edited.artwork.paint.iter().next().unwrap().0);
+        let tile=layer_core::raster::RasterTile::backed(layer_core::raster::TileBlob::encode(
+            edited.composition().color.paint_descriptor(),&[240,20,20,255].repeat(256*256),
+        ).unwrap());
+        let mut data=layer_core::raster::RasterData::default();
+        data.tiles.insert(layer_core::raster::TileKey {plane:layer_core::raster::RasterPlane::Color,coordinate:[0,0]},tile);
+        edited.apply(layer_core::Edit::SetRaster {target,revision:layer_core::raster::RasterRevision::backed(data)}).unwrap();
+        let edited_frame=FramePacket {scene:edited.scene(),..frame};
+        crate::test_support::submit_settled(&mut r,edited_frame);
+        let cache=r.scale_display.as_ref().unwrap();
+        assert!(cache.displays(edited_cell),"an authored display transition publishes even while untouched cells have parked refinement");
     }
 
     #[cfg(not(target_arch="wasm32"))]
