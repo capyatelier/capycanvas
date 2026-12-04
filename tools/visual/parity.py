@@ -12,10 +12,18 @@ import re
 import signal
 import subprocess
 import sys
+import uuid
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw
 
-from parity_a11y import center_of, normalize_role, rect_contains_point, select_node, valid_bounds
+from parity_a11y import (
+    a11y_completeness,
+    center_of,
+    normalize_role,
+    rect_contains_point,
+    select_node,
+    valid_bounds,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 A11Y_HELPER = Path(__file__).with_name("parity_a11y.py")
@@ -131,6 +139,25 @@ KNOWN_CURSOR_NAMES = frozenset(
     }
 )
 
+CURSOR_ALIASES = {
+    "left_ptr": "default",
+    "arrow": "default",
+    "top_left_arrow": "default",
+    "hand": "pointer",
+    "hand1": "pointer",
+    "hand2": "pointer",
+    "xterm": "text",
+    "ibeam": "text",
+    "blank": "none",
+    "invisible": "none",
+    "fleur": "move",
+    "sb_h_double_arrow": "ew-resize",
+    "sb_v_double_arrow": "ns-resize",
+    "watch": "wait",
+    "forbidden": "not-allowed",
+    "crossed_circle": "not-allowed",
+}
+
 
 @dataclass(frozen=True)
 class StateSpec:
@@ -163,7 +190,6 @@ STATE_SPECS = {
             panel="Layers",
             action="hover",
             target_query="layer-blend",
-            fallback_target="active-layer-row",
             expected_cursor="default",
             compare_against_default=True,
         ),
@@ -173,7 +199,6 @@ STATE_SPECS = {
             panel="Layers",
             action="press",
             target_query="layer-blend",
-            fallback_target="active-layer-row",
             expected_cursor="default",
             compare_against_default=True,
         ),
@@ -192,7 +217,6 @@ STATE_SPECS = {
             panel="Layers",
             action="double_click_rename",
             target_query="active-layer-name",
-            fallback_target="active-layer-row",
             expected_cursor="text",
             input_region="rename-entry",
         ),
@@ -216,6 +240,11 @@ STATE_SPECS = {
         ),
     )
 }
+
+
+def generate_run_id():
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"run-{stamp}-{uuid.uuid4().hex[:8]}"
 
 
 def parse_size(raw):
@@ -294,12 +323,12 @@ def validate_output_dir(path, live_capture):
     return resolved
 
 
-def gtk_settings_ini(theme):
-    prefer_dark = 1 if theme == "dark" else 0
+def gtk_settings_ini(theme, reduced_motion=True):
+    _ = theme
+    animations = 0 if reduced_motion else 1
     lines = [
         "[Settings]",
         "gtk-theme-name=Adwaita",
-        f"gtk-application-prefer-dark-theme={prefer_dark}",
         "gtk-font-name=Adwaita Sans 11",
         "gtk-xft-antialias=1",
         "gtk-xft-hinting=1",
@@ -310,7 +339,7 @@ def gtk_settings_ini(theme):
         "gtk-cursor-theme-size=24",
         "gtk-decoration-layout=appmenu:close",
         "gtk-enable-primary-paste=false",
-        "gtk-enable-animations=0",
+        f"gtk-enable-animations={animations}",
     ]
     return "\n".join(lines) + "\n"
 
@@ -334,12 +363,12 @@ def fontconfig_xml():
 """
 
 
-def prepare_session_files(session_dir, theme):
+def prepare_session_files(session_dir, theme, reduced_motion=True):
     session_dir = Path(session_dir)
     for subdir in ("config/gtk-4.0", "cache", "state", "data", "tmp", "nvidia", "fontconfig"):
         (session_dir / subdir).mkdir(parents=True, exist_ok=True)
     ini_path = session_dir / "config" / "gtk-4.0" / "settings.ini"
-    ini_path.write_text(gtk_settings_ini(theme))
+    ini_path.write_text(gtk_settings_ini(theme, reduced_motion=reduced_motion))
     fc_path = session_dir / "fontconfig" / "fonts.conf"
     fc_path.write_text(fontconfig_xml())
     return ini_path, fc_path
@@ -360,6 +389,8 @@ def build_isolated_env(
     base_env=None,
     timeout_ms=600000,
     gtk_bin=None,
+    run_id=None,
+    reduced_motion=True,
 ):
     source_env = os.environ if base_env is None else base_env
     env = {
@@ -399,9 +430,11 @@ def build_isolated_env(
             "CAPY_PARITY_STATES": ",".join(state_names),
             "CAPY_PARITY_FIXTURE": str(fixture) if fixture else "none",
             "CAPY_PARITY_A11Y_HELPER": str(a11y_helper),
-            "CAPY_PARITY_REDUCED_MOTION": "1",
+            "CAPY_PARITY_REDUCED_MOTION": "1" if reduced_motion else "0",
         }
     )
+    if run_id is not None:
+        env["CAPY_PARITY_RUN_ID"] = str(run_id)
     if gtk_bin is not None:
         env["CAPY_PARITY_GTK_BIN"] = str(gtk_bin)
     return env
@@ -493,11 +526,13 @@ def run_host_capture(
     gpu_lock=DEFAULT_GPU_LOCK,
     use_lock=True,
     timeout_ms=600000,
+    run_id=None,
+    reduced_motion=True,
 ):
     capture_dir = Path(out_dir) / host / theme
     capture_dir.mkdir(parents=True, exist_ok=True)
     session_dir = Path(out_dir) / "session" / f"{host}-{theme}"
-    prepare_session_files(session_dir, theme)
+    prepare_session_files(session_dir, theme, reduced_motion=reduced_motion)
     runtime_tmp = session_dir / "tmp"
     ephemeral_tmp = None
     if len(str(runtime_tmp)) > 44 and Path("/mnt/localssd").is_dir():
@@ -517,6 +552,8 @@ def run_host_capture(
         session_dir=session_dir,
         executable=executable,
         timeout_ms=timeout_ms,
+        run_id=run_id,
+        reduced_motion=reduced_motion,
     )
     env["TMPDIR"] = str(runtime_tmp)
     platform_arg = "gtk" if host == "gtk" else "gpu-wayland"
@@ -629,6 +666,40 @@ def _crop_array(image, rect, scale=1.0):
     return arr[y0:y1, x0:x1], (x0, y0)
 
 
+def sample_interior_mode(image, rect, scale=1.0, inset_x_frac=0.2, inset_y_frac=0.1):
+    cropped = _crop_array(image, rect, scale)
+    if cropped is None:
+        return None
+    patch, (x0, y0) = cropped
+    h, w = patch.shape[:2]
+    ix = int(round(w * inset_x_frac)) if w >= 12 else 0
+    iy = int(round(h * inset_y_frac)) if h >= 12 else 0
+    if w - 2 * ix < 2:
+        ix = 0
+    if h - 2 * iy < 2:
+        iy = 0
+    inner = patch[iy : h - iy, ix : w - ix]
+    if inner.size == 0:
+        inner = patch
+        ix, iy = 0, 0
+    flat = inner.reshape(-1, 3)
+    vals, counts = np.unique(flat, axis=0, return_counts=True)
+    idx = int(np.argmax(counts))
+    rgb = [int(v) for v in vals[idx]]
+    matches = np.all(inner == vals[idx], axis=2)
+    ys, xs = np.nonzero(matches)
+    mid = len(ys) // 2
+    px = x0 + ix + int(xs[mid])
+    py = y0 + iy + int(ys[mid])
+    return {
+        "xy": [px, py],
+        "rgb": rgb,
+        "hex": rgb_to_hex(rgb),
+        "lab": list(srgb_to_lab(rgb)),
+        "coverage_pct": round(100.0 * float(counts[idx]) / float(len(flat)), 2),
+    }
+
+
 def sample_extreme_ink(image, rect, scale, theme):
     cropped = _crop_array(image, rect, scale)
     if cropped is None:
@@ -673,14 +744,20 @@ def compare_color_samples(gtk_sample, gpu_sample):
             "gtk": gtk_sample,
             "gpu": gpu_sample,
             "delta_rgb": None,
+            "max_channel_delta": None,
+            "exact_match": None,
             "delta_e": None,
         }
     g_rgb = gtk_sample["rgb"]
     b_rgb = gpu_sample["rgb"]
+    delta_rgb = [b_rgb[0] - g_rgb[0], b_rgb[1] - g_rgb[1], b_rgb[2] - g_rgb[2]]
+    max_channel_delta = max(abs(d) for d in delta_rgb)
     return {
         "gtk": gtk_sample,
         "gpu": gpu_sample,
-        "delta_rgb": [b_rgb[0] - g_rgb[0], b_rgb[1] - g_rgb[1], b_rgb[2] - g_rgb[2]],
+        "delta_rgb": delta_rgb,
+        "max_channel_delta": max_channel_delta,
+        "exact_match": max_channel_delta == 0,
         "delta_e": delta_e_cie76(g_rgb, b_rgb),
     }
 
@@ -700,35 +777,62 @@ def compute_shift_delta(default_sample, active_sample):
 
 def normalize_cursor(value):
     if not isinstance(value, str):
-        return "unknown"
+        return "unavailable"
     cleaned = value.strip().lower()
+    if cleaned in CURSOR_ALIASES:
+        cleaned = CURSOR_ALIASES[cleaned]
     if cleaned in KNOWN_CURSOR_NAMES:
         return cleaned
-    return "unknown"
+    return "unavailable"
 
 
 def extract_cursor(meta=None, inventory=None):
     if isinstance(meta, dict):
         direct = normalize_cursor(meta.get("cursor"))
-        if direct != "unknown":
+        if direct != "unavailable":
             return direct
     if isinstance(inventory, dict):
         direct = normalize_cursor(inventory.get("cursor"))
-        if direct != "unknown":
+        if direct != "unavailable":
             return direct
         for entry in inventory.get("picked_ancestry") or []:
             if isinstance(entry, dict):
                 candidate = normalize_cursor(entry.get("cursor"))
-                if candidate != "unknown":
+                if candidate != "unavailable":
                     return candidate
-    return "unknown"
+    return "unavailable"
 
 
-def compare_cursors(gtk_cursor, gpu_cursor):
+def compare_cursors(gtk_cursor, gpu_cursor, expected_cursor=None):
     g = normalize_cursor(gtk_cursor)
     b = normalize_cursor(gpu_cursor)
-    matched = None if ("unknown" in (g, b)) else (g == b)
-    return {"gtk": g, "gpu": b, "matched": matched}
+    exp = normalize_cursor(expected_cursor) if expected_cursor is not None else None
+    if exp == "unavailable":
+        exp = None
+    gtk_available = g != "unavailable"
+    gpu_available = b != "unavailable"
+    gtk_matches_expected = (g == exp) if (exp is not None and gtk_available) else None
+    gpu_matches_expected = (b == exp) if (exp is not None and gpu_available) else None
+    hosts_match = (g == b) if (gtk_available and gpu_available) else None
+    if not (gtk_available and gpu_available):
+        matched = None
+        status = "unavailable"
+    elif exp is not None:
+        matched = g == exp and b == exp
+        status = "matched" if matched else "mismatch"
+    else:
+        matched = g == b
+        status = "matched" if matched else "mismatch"
+    return {
+        "expected": exp,
+        "gtk": g,
+        "gpu": b,
+        "gtk_matches_expected": gtk_matches_expected,
+        "gpu_matches_expected": gpu_matches_expected,
+        "hosts_match": hosts_match,
+        "matched": matched,
+        "status": status,
+    }
 
 
 def _canonical_control_key(node):
@@ -744,7 +848,9 @@ def _canonical_control_key(node):
 
 
 def extract_actionable_nodes(a11y_doc):
-    nodes = (a11y_doc or {}).get("nodes") or []
+    if not a11y_completeness(a11y_doc)["available"]:
+        return []
+    nodes = a11y_doc.get("nodes") or []
     out = []
     seen = set()
     for node in nodes:
@@ -804,6 +910,57 @@ def _in_rect(bounds, container):
 
 
 def match_a11y_nodes(gtk_a11y, gpu_a11y, gtk_panel_rect=None, gpu_panel_rect=None):
+    gtk_info = a11y_completeness(gtk_a11y)
+    gpu_info = a11y_completeness(gpu_a11y)
+    gtk_available = gtk_info["available"]
+    gpu_available = gpu_info["available"]
+    gtk_truncated = gtk_info["truncated"]
+    gpu_truncated = gpu_info["truncated"]
+    truncated = gtk_truncated or gpu_truncated
+    available = gtk_available and gpu_available
+
+    if not available:
+        gtk_nodes = extract_actionable_nodes(gtk_a11y) if gtk_available else None
+        gpu_nodes = extract_actionable_nodes(gpu_a11y) if gpu_available else None
+        return {
+            "status": "unavailable",
+            "available": False,
+            "complete": False,
+            "truncated": truncated,
+            "gtk_available": gtk_available,
+            "gpu_available": gpu_available,
+            "gtk_truncated": gtk_truncated,
+            "gpu_truncated": gpu_truncated,
+            "gtk_reason": gtk_info["reason"],
+            "gpu_reason": gpu_info["reason"],
+            "gtk_actionable_count": len(gtk_nodes) if gtk_nodes is not None else None,
+            "gpu_actionable_count": len(gpu_nodes) if gpu_nodes is not None else None,
+            "matched_count": None,
+            "missing_on_gpu_count": None,
+            "extra_on_gpu_count": None,
+            "ambiguous_count": None,
+            "ambiguous_missing_on_gpu_count": None,
+            "ambiguous_extra_on_gpu_count": None,
+            "multiplicity_mismatch_count": None,
+            "total_missing_on_gpu_count": None,
+            "total_extra_on_gpu_count": None,
+            "max_abs_delta": None,
+            "layers_scope": {
+                "matched_count": None,
+                "missing_on_gpu_count": None,
+                "extra_on_gpu_count": None,
+                "ambiguous_count": None,
+                "ambiguous_missing_on_gpu_count": None,
+                "ambiguous_extra_on_gpu_count": None,
+                "multiplicity_mismatch_count": None,
+                "max_abs_delta": None,
+            },
+            "matched": [],
+            "missing_on_gpu": [],
+            "extra_on_gpu": [],
+            "ambiguous": [],
+        }
+
     gtk_nodes = extract_actionable_nodes(gtk_a11y)
     gpu_nodes = extract_actionable_nodes(gpu_a11y)
 
@@ -893,35 +1050,72 @@ def match_a11y_nodes(gtk_a11y, gpu_a11y, gtk_panel_rect=None, gpu_panel_rect=Non
                     }
                 )
         else:
+            in_layers = any(_in_rect(n["bounds"], gtk_panel_rect) for n in g_list) or any(
+                _in_rect(n["bounds"], gpu_panel_rect) for n in b_list
+            )
+            count_delta = len(b_list) - len(g_list)
             ambiguous.append(
                 {
                     "key": list(key),
+                    "name": g_list[0]["name"] or b_list[0]["name"],
+                    "role": key[1],
                     "gtk_count": len(g_list),
                     "gpu_count": len(b_list),
+                    "count_delta": count_delta,
+                    "multiplicity": f"{len(g_list)} vs {len(b_list)}",
+                    "missing_count": max(0, len(g_list) - len(b_list)),
+                    "extra_count": max(0, len(b_list) - len(g_list)),
+                    "in_layers": in_layers,
                     "gtk_bounds": [n["bounds"] for n in g_list],
                     "gpu_bounds": [n["bounds"] for n in b_list],
                 }
             )
 
     matched.sort(key=lambda row: (-row["delta"]["max_abs"], row["name"].casefold()))
-    max_delta = max((row["delta"]["max_abs"] for row in matched), default=0.0)
+    max_delta = max((row["delta"]["max_abs"] for row in matched), default=None)
     layers_matched = [row for row in matched if row["in_layers"]]
     layers_missing = [row for row in missing_on_gpu if row["in_layers"]]
     layers_extra = [row for row in extra_on_gpu if row["in_layers"]]
+    layers_ambiguous = [row for row in ambiguous if row["in_layers"]]
+    ambiguous_missing = sum(row["missing_count"] for row in ambiguous)
+    ambiguous_extra = sum(row["extra_count"] for row in ambiguous)
+    multiplicity_mismatch = sum(abs(row["count_delta"]) for row in ambiguous)
+    layers_ambiguous_missing = sum(row["missing_count"] for row in layers_ambiguous)
+    layers_ambiguous_extra = sum(row["extra_count"] for row in layers_ambiguous)
+    layers_multiplicity_mismatch = sum(abs(row["count_delta"]) for row in layers_ambiguous)
 
     return {
+        "status": "truncated" if truncated else "ok",
+        "available": True,
+        "complete": not truncated,
+        "truncated": truncated,
+        "gtk_available": True,
+        "gpu_available": True,
+        "gtk_truncated": gtk_truncated,
+        "gpu_truncated": gpu_truncated,
+        "gtk_reason": gtk_info["reason"],
+        "gpu_reason": gpu_info["reason"],
         "gtk_actionable_count": len(gtk_nodes),
         "gpu_actionable_count": len(gpu_nodes),
         "matched_count": len(matched),
         "missing_on_gpu_count": len(missing_on_gpu),
         "extra_on_gpu_count": len(extra_on_gpu),
         "ambiguous_count": len(ambiguous),
+        "ambiguous_missing_on_gpu_count": ambiguous_missing,
+        "ambiguous_extra_on_gpu_count": ambiguous_extra,
+        "multiplicity_mismatch_count": multiplicity_mismatch,
+        "total_missing_on_gpu_count": len(missing_on_gpu) + ambiguous_missing,
+        "total_extra_on_gpu_count": len(extra_on_gpu) + ambiguous_extra,
         "max_abs_delta": max_delta,
         "layers_scope": {
             "matched_count": len(layers_matched),
             "missing_on_gpu_count": len(layers_missing),
             "extra_on_gpu_count": len(layers_extra),
-            "max_abs_delta": max((row["delta"]["max_abs"] for row in layers_matched), default=0.0),
+            "ambiguous_count": len(layers_ambiguous),
+            "ambiguous_missing_on_gpu_count": layers_ambiguous_missing,
+            "ambiguous_extra_on_gpu_count": layers_ambiguous_extra,
+            "multiplicity_mismatch_count": layers_multiplicity_mismatch,
+            "max_abs_delta": max((row["delta"]["max_abs"] for row in layers_matched), default=None),
         },
         "matched": matched,
         "missing_on_gpu": missing_on_gpu,
@@ -930,11 +1124,78 @@ def match_a11y_nodes(gtk_a11y, gpu_a11y, gtk_panel_rect=None, gpu_panel_rect=Non
     }
 
 
-def extract_text_entries(a11y_doc, inventory_doc=None):
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _rects_overlap(a, b):
+    if not valid_bounds(a) or not valid_bounds(b):
+        return False
+    return not (
+        a[0] + a[2] <= b[0]
+        or b[0] + b[2] <= a[0]
+        or a[1] + a[3] <= b[1]
+        or b[1] + b[3] <= a[1]
+    )
+
+
+def measure_raster_text_ink(image, rect, scale=1.0, theme=None):
+    _ = theme
+    cropped = _crop_array(image, rect, scale)
+    if cropped is None:
+        return None
+    patch, (x0, y0) = cropped
+    h, w = patch.shape[:2]
+    if h >= 3 and w >= 3:
+        border = np.concatenate(
+            [
+                patch[0, :, :],
+                patch[-1, :, :],
+                patch[1:-1, 0, :],
+                patch[1:-1, -1, :],
+            ],
+            axis=0,
+        )
+    else:
+        border = patch.reshape(-1, 3)
+    vals, counts = np.unique(border, axis=0, return_counts=True)
+    bg_rgb = vals[int(np.argmax(counts))].astype(np.int16)
+    dist = np.max(np.abs(patch.astype(np.int16) - bg_rgb), axis=2)
+    ink_mask = dist >= 16
+    if not np.any(ink_mask):
+        return None
+    ys, xs = np.nonzero(ink_mask)
+    sc = float(scale) if scale and scale > 0 else 1.0
+    ink_x0 = (x0 + int(xs.min())) / sc
+    ink_y0 = (y0 + int(ys.min())) / sc
+    ink_x1 = (x0 + int(xs.max()) + 1) / sc
+    ink_y1 = (y0 + int(ys.max()) + 1) / sc
+    row_counts = np.sum(ink_mask, axis=1)
+    max_row = int(np.max(row_counts))
+    dense_rows = np.nonzero(row_counts >= max(1, int(math.ceil(max_row * 0.25))))[0]
+    baseline_row = int(dense_rows[-1]) if len(dense_rows) else int(ys.max())
+    return {
+        "ink_bounds": [
+            round(ink_x0, 2),
+            round(ink_y0, 2),
+            round(ink_x1 - ink_x0, 2),
+            round(ink_y1 - ink_y0, 2),
+        ],
+        "baseline_y": round((y0 + baseline_row + 1) / sc, 2),
+        "ink_pixels": int(np.count_nonzero(ink_mask)),
+    }
+
+
+def extract_text_entries(a11y_doc, inventory_doc=None, image=None, scale=1.0, theme=None):
     entries = collections.defaultdict(list)
+    order_index = 0
     for node in (a11y_doc or {}).get("nodes") or []:
-        bounds = node.get("text_bounds") if valid_bounds(node.get("text_bounds")) else node.get("window_bounds")
-        if not valid_bounds(bounds):
+        outer_raw = node.get("window_bounds")
+        text_raw = node.get("text_bounds")
+        outer_bounds = [round(float(v), 2) for v in outer_raw] if valid_bounds(outer_raw) else None
+        layout_bounds = [round(float(v), 2) for v in text_raw] if valid_bounds(text_raw) else None
+        bounds = layout_bounds if layout_bounds is not None else outer_bounds
+        if bounds is None:
             continue
         states = set(node.get("states") or [])
         if states and not ("visible" in states and "showing" in states):
@@ -945,10 +1206,70 @@ def extract_text_entries(a11y_doc, inventory_doc=None):
         text = (node.get("text") or node.get("name") or "").strip()
         if not text:
             continue
-        norm = [round(float(v), 2) for v in bounds]
-        source = "a11y_text_bounds" if valid_bounds(node.get("text_bounds")) else "a11y_window_bounds"
-        if not any(existing["bounds"] == norm for existing in entries[text]):
-            entries[text].append({"text": text, "bounds": norm, "source": source, "role": role})
+        source = "a11y_text_bounds" if layout_bounds is not None else "a11y_window_bounds"
+        extents_kind = "text_layout" if layout_bounds is not None else "outer_widget_only"
+        explicit_ink = [round(float(v), 2) for v in node["ink_bounds"]] if valid_bounds(node.get("ink_bounds")) else None
+        explicit_baseline = round(float(node["baseline_y"]), 2) if _is_number(node.get("baseline_y")) else None
+        path = list(node.get("path") or [])
+        nid = (node.get("id") or "").strip()
+        if any(
+            existing["bounds"] == bounds and existing["outer_bounds"] == outer_bounds
+            for existing in entries[text]
+        ):
+            continue
+        entries[text].append(
+            {
+                "text": text,
+                "id": nid,
+                "path": path,
+                "order_index": order_index,
+                "bounds": bounds,
+                "outer_bounds": outer_bounds,
+                "layout_bounds": layout_bounds,
+                "ink_bounds": explicit_ink,
+                "baseline_y": explicit_baseline,
+                "has_text_extents": layout_bounds is not None or explicit_ink is not None,
+                "extents_kind": extents_kind,
+                "source": source,
+                "role": role,
+            }
+        )
+        order_index += 1
+
+    def merge_inventory_entry(text, norm_bounds, source, extra):
+        nonlocal order_index
+        for existing in entries[text]:
+            ref = existing["outer_bounds"] or existing["bounds"]
+            if _rects_overlap(ref, norm_bounds) or _center_distance(ref, norm_bounds) <= 12.0:
+                existing["layout_bounds"] = norm_bounds
+                existing["bounds"] = norm_bounds
+                existing["source"] = source
+                existing["has_text_extents"] = True
+                existing["extents_kind"] = "text_layout"
+                for k, v in extra.items():
+                    if v is not None:
+                        existing[k] = v
+                return
+        item = {
+            "text": text,
+            "id": extra.get("id") or "",
+            "path": [],
+            "order_index": order_index,
+            "bounds": norm_bounds,
+            "outer_bounds": extra.get("outer_bounds") or norm_bounds,
+            "layout_bounds": norm_bounds,
+            "ink_bounds": extra.get("ink_bounds"),
+            "baseline_y": extra.get("baseline_y"),
+            "has_text_extents": True,
+            "extents_kind": "text_layout",
+            "source": source,
+            "role": "label",
+        }
+        for k, v in extra.items():
+            if k not in item and v is not None:
+                item[k] = v
+        entries[text].append(item)
+        order_index += 1
 
     if isinstance(inventory_doc, dict):
         for widget in inventory_doc.get("widgets") or []:
@@ -960,17 +1281,18 @@ def extract_text_entries(a11y_doc, inventory_doc=None):
                 continue
             norm = [round(float(v), 2) for v in bounds]
             layout = widget.get("label_layout")
-            entries[text].insert(
-                0,
-                {
-                    "text": text,
-                    "bounds": norm,
-                    "layout_px": list(layout) if isinstance(layout, (list, tuple)) and len(layout) == 2 else None,
-                    "font": widget.get("font"),
-                    "source": "gtk_label_inventory",
-                    "role": "label",
-                },
-            )
+            extra = {
+                "id": (widget.get("id") or "").strip(),
+                "layout_px": list(layout) if isinstance(layout, (list, tuple)) and len(layout) == 2 else None,
+                "font": widget.get("font"),
+                "ink_bounds": (
+                    [round(float(v), 2) for v in widget["ink_bounds"]]
+                    if valid_bounds(widget.get("ink_bounds"))
+                    else None
+                ),
+                "baseline_y": round(float(widget["baseline_y"]), 2) if _is_number(widget.get("baseline_y")) else None,
+            }
+            merge_inventory_entry(text, norm, "gtk_label_inventory", extra)
         panels = inventory_doc.get("panels")
         if isinstance(panels, dict):
             for panel_name, panel in panels.items():
@@ -984,16 +1306,34 @@ def extract_text_entries(a11y_doc, inventory_doc=None):
                     if not text or not valid_bounds(bounds):
                         continue
                     norm = [round(float(v), 2) for v in bounds]
-                    entries[text].insert(
-                        0,
-                        {
-                            "text": text,
-                            "bounds": norm,
-                            "panel": panel_name,
-                            "source": "gpu_text_run",
-                            "role": "label",
-                        },
-                    )
+                    extra = {
+                        "id": (elem.get("id") or "").strip(),
+                        "panel": panel_name,
+                        "ink_bounds": (
+                            [round(float(v), 2) for v in elem["ink_bounds"]]
+                            if valid_bounds(elem.get("ink_bounds"))
+                            else None
+                        ),
+                        "baseline_y": round(float(elem["baseline_y"]), 2) if _is_number(elem.get("baseline_y")) else None,
+                    }
+                    merge_inventory_entry(text, norm, "gpu_text_run", extra)
+
+    if image is not None:
+        for group in entries.values():
+            for item in group:
+                probe_rect = item["outer_bounds"] or item["bounds"]
+                measured = measure_raster_text_ink(image, probe_rect, scale=scale, theme=theme)
+                if measured is None:
+                    continue
+                item["raster_ink_bounds"] = measured["ink_bounds"]
+                item["raster_baseline_y"] = measured["baseline_y"]
+                if item["ink_bounds"] is None:
+                    item["ink_bounds"] = measured["ink_bounds"]
+                if item["baseline_y"] is None:
+                    item["baseline_y"] = measured["baseline_y"]
+                if not item["has_text_extents"]:
+                    item["has_text_extents"] = True
+                    item["extents_kind"] = "raster_ink"
     return entries
 
 
@@ -1003,39 +1343,144 @@ def _center_distance(a, b):
     return math.hypot(ca[0] - cb[0], ca[1] - cb[1])
 
 
-def match_text_extents(gtk_a11y, gpu_a11y, gtk_inv=None, gpu_inv=None, gtk_panel_rect=None, gpu_panel_rect=None):
-    gtk_entries = extract_text_entries(gtk_a11y, gtk_inv)
-    gpu_entries = extract_text_entries(gpu_a11y, gpu_inv)
+def _text_order_key(item):
+    path = tuple(item.get("path") or ())
+    return (0 if path else 1, path, item.get("order_index", 0))
+
+
+def _pair_scope_text_occurrences(g_scope, b_scope):
+    pairs = []
+    g_used = set()
+    b_used = set()
+    b_by_id = collections.defaultdict(list)
+    for b_idx, b_item in enumerate(b_scope):
+        bid = b_item.get("id") or ""
+        if bid:
+            b_by_id[bid].append(b_idx)
+    for g_idx, g_item in enumerate(g_scope):
+        gid = g_item.get("id") or ""
+        if gid and b_by_id.get(gid):
+            b_idx = b_by_id[gid].pop(0)
+            g_used.add(g_idx)
+            b_used.add(b_idx)
+            pairs.append((g_item, b_item, "id"))
+    g_rem = [g_scope[i] for i in range(len(g_scope)) if i not in g_used]
+    b_rem = [b_scope[i] for i in range(len(b_scope)) if i not in b_used]
+    g_rem.sort(key=_text_order_key)
+    b_rem.sort(key=_text_order_key)
+    for g_item, b_item in zip(g_rem, b_rem):
+        pairs.append((g_item, b_item, "order"))
+    return pairs
+
+
+def match_text_extents(
+    gtk_a11y,
+    gpu_a11y,
+    gtk_inv=None,
+    gpu_inv=None,
+    gtk_panel_rect=None,
+    gpu_panel_rect=None,
+    gtk_img=None,
+    gpu_img=None,
+    scale=1.0,
+    theme=None,
+):
+    gtk_entries = extract_text_entries(gtk_a11y, gtk_inv, image=gtk_img, scale=scale, theme=theme)
+    gpu_entries = extract_text_entries(gpu_a11y, gpu_inv, image=gpu_img, scale=scale, theme=theme)
     matched = []
     for text in sorted(set(gtk_entries) & set(gpu_entries)):
-        g_list = gtk_entries[text]
-        b_list = gpu_entries[text]
-        best_pair = None
-        for g_item in g_list:
-            g_in_layers = _in_rect(g_item["bounds"], gtk_panel_rect)
-            for b_item in b_list:
-                b_in_layers = _in_rect(b_item["bounds"], gpu_panel_rect)
-                both_in_layers = g_in_layers and b_in_layers
-                same_panel_band = g_in_layers == b_in_layers
-                dist = _center_distance(g_item["bounds"], b_item["bounds"])
-                rank = (0 if both_in_layers else (1 if same_panel_band else 2), dist)
-                if best_pair is None or rank < best_pair[0]:
-                    best_pair = (rank, g_item, b_item, both_in_layers)
-        _, g_item, b_item, both_in_layers = best_pair
-        matched.append(
-            {
-                "text": text,
-                "gtk_bounds": g_item["bounds"],
-                "gpu_bounds": b_item["bounds"],
-                "gtk_source": g_item["source"],
-                "gpu_source": b_item["source"],
-                "gtk_layout_px": g_item.get("layout_px"),
-                "gtk_font": g_item.get("font"),
-                "delta": _rect_delta(g_item["bounds"], b_item["bounds"]),
-                "in_layers": both_in_layers,
-            }
+        g_all = gtk_entries[text]
+        b_all = gpu_entries[text]
+        scopes = [
+            (
+                True,
+                [item for item in g_all if _in_rect(item["bounds"], gtk_panel_rect)],
+                [item for item in b_all if _in_rect(item["bounds"], gpu_panel_rect)],
+            ),
+            (
+                False,
+                [item for item in g_all if not _in_rect(item["bounds"], gtk_panel_rect)],
+                [item for item in b_all if not _in_rect(item["bounds"], gpu_panel_rect)],
+            ),
+        ]
+        for both_in_layers, g_scope, b_scope in scopes:
+            if not g_scope or not b_scope:
+                continue
+            scoped_pairs = _pair_scope_text_occurrences(g_scope, b_scope)
+            position_swapped = False
+            if len(scoped_pairs) >= 2:
+                g_visual = sorted(
+                    range(len(scoped_pairs)),
+                    key=lambda idx: (scoped_pairs[idx][0]["bounds"][1], scoped_pairs[idx][0]["bounds"][0]),
+                )
+                b_visual = sorted(
+                    range(len(scoped_pairs)),
+                    key=lambda idx: (scoped_pairs[idx][1]["bounds"][1], scoped_pairs[idx][1]["bounds"][0]),
+                )
+                position_swapped = g_visual != b_visual
+            for occ_idx, (g_item, b_item, match_kind) in enumerate(scoped_pairs):
+                bounds_delta = _rect_delta(g_item["bounds"], b_item["bounds"])
+                outer_delta = (
+                    _rect_delta(g_item["outer_bounds"], b_item["outer_bounds"])
+                    if g_item.get("outer_bounds") and b_item.get("outer_bounds")
+                    else None
+                )
+                ink_delta = (
+                    _rect_delta(g_item["ink_bounds"], b_item["ink_bounds"])
+                    if g_item.get("ink_bounds") and b_item.get("ink_bounds")
+                    else None
+                )
+                baseline_dy = (
+                    round(b_item["baseline_y"] - g_item["baseline_y"], 2)
+                    if g_item.get("baseline_y") is not None and b_item.get("baseline_y") is not None
+                    else None
+                )
+                matched.append(
+                    {
+                        "text": text,
+                        "occurrence_index": occ_idx,
+                        "occurrence_count_gtk": len(g_scope),
+                        "occurrence_count_gpu": len(b_scope),
+                        "match_kind": match_kind,
+                        "gtk_id": g_item.get("id") or "",
+                        "gpu_id": b_item.get("id") or "",
+                        "gtk_bounds": g_item["bounds"],
+                        "gpu_bounds": b_item["bounds"],
+                        "gtk_outer_bounds": g_item.get("outer_bounds"),
+                        "gpu_outer_bounds": b_item.get("outer_bounds"),
+                        "gtk_layout_bounds": g_item.get("layout_bounds"),
+                        "gpu_layout_bounds": b_item.get("layout_bounds"),
+                        "gtk_ink_bounds": g_item.get("ink_bounds"),
+                        "gpu_ink_bounds": b_item.get("ink_bounds"),
+                        "gtk_baseline_y": g_item.get("baseline_y"),
+                        "gpu_baseline_y": b_item.get("baseline_y"),
+                        "gtk_source": g_item["source"],
+                        "gpu_source": b_item["source"],
+                        "gtk_extents_kind": g_item["extents_kind"],
+                        "gpu_extents_kind": b_item["extents_kind"],
+                        "has_text_extents": bool(g_item["has_text_extents"] and b_item["has_text_extents"]),
+                        "gtk_layout_px": g_item.get("layout_px"),
+                        "gtk_font": g_item.get("font"),
+                        "delta": bounds_delta,
+                        "outer_delta": outer_delta,
+                        "ink_delta": ink_delta,
+                        "baseline_dy": baseline_dy,
+                        "position_swapped": position_swapped,
+                        "in_layers": both_in_layers,
+                    }
+                )
+    matched.sort(
+        key=lambda row: (
+            not row["in_layers"],
+            -max(
+                row["delta"]["max_abs"],
+                abs(row["baseline_dy"]) if row["baseline_dy"] is not None else 0.0,
+                row["ink_delta"]["max_abs"] if row["ink_delta"] is not None else 0.0,
+            ),
+            row["text"],
+            row["occurrence_index"],
         )
-    matched.sort(key=lambda row: (not row["in_layers"], -row["delta"]["max_abs"], row["text"]))
+    )
     return matched
 
 
@@ -1061,7 +1506,46 @@ def find_panel_bounds(panel_name, a11y_doc=None, inventory_doc=None, meta=None):
     return None
 
 
+def find_opener_bounds(state_spec, a11y_doc=None, meta=None):
+    if isinstance(meta, dict) and valid_bounds(meta.get("opener_rect")):
+        return [round(float(v), 2) for v in meta["opener_rect"]]
+    nodes = (a11y_doc or {}).get("nodes") or []
+    if state_spec.target_query:
+        found = select_node(nodes, state_spec.target_query)
+        if found.get("found") and valid_bounds(found.get("bounds")):
+            return [round(float(v), 2) for v in found["bounds"]]
+    return None
+
+
+def find_popup_bounds(state_spec, a11y_doc=None, meta=None):
+    if isinstance(meta, dict) and valid_bounds(meta.get("popup_rect")):
+        return [round(float(v), 2) for v in meta["popup_rect"]]
+    if state_spec.popup_region:
+        found = select_node((a11y_doc or {}).get("nodes") or [], state_spec.popup_region)
+        if found.get("found") and valid_bounds(found.get("bounds")):
+            return [round(float(v), 2) for v in found["bounds"]]
+    return None
+
+
+def find_rename_bounds(state_spec, a11y_doc=None, meta=None):
+    if isinstance(meta, dict) and valid_bounds(meta.get("rename_rect")):
+        return [round(float(v), 2) for v in meta["rename_rect"]]
+    if state_spec.input_region:
+        found = select_node((a11y_doc or {}).get("nodes") or [], state_spec.input_region)
+        if found.get("found") and valid_bounds(found.get("bounds")):
+            return [round(float(v), 2) for v in found["bounds"]]
+    return None
+
+
 def find_target_bounds(state_spec, a11y_doc=None, meta=None):
+    if state_spec.popup_region:
+        popup = find_popup_bounds(state_spec, a11y_doc, meta)
+        if popup is not None:
+            return popup
+    if state_spec.input_region:
+        rename = find_rename_bounds(state_spec, a11y_doc, meta)
+        if rename is not None:
+            return rename
     if isinstance(meta, dict) and valid_bounds(meta.get("target_rect")):
         return [round(float(v), 2) for v in meta["target_rect"]]
     nodes = (a11y_doc or {}).get("nodes") or []
@@ -1089,6 +1573,10 @@ def sample_role_colors(
     text_matches,
     baseline_gtk_img=None,
     baseline_gpu_img=None,
+    gtk_popup_rect=None,
+    gpu_popup_rect=None,
+    gtk_rename_rect=None,
+    gpu_rename_rect=None,
 ):
     roles = {}
 
@@ -1164,30 +1652,46 @@ def sample_role_colors(
         }
 
     if state_spec.popup_region:
-        gtk_popup = select_node((gtk_a11y or {}).get("nodes") or [], state_spec.popup_region)
-        gpu_popup = select_node((gpu_a11y or {}).get("nodes") or [], state_spec.popup_region)
-        gtk_p_rect = gtk_popup.get("bounds") if gtk_popup.get("found") else None
-        gpu_p_rect = gpu_popup.get("bounds") if gpu_popup.get("found") else None
-        gtk_p_probes = sample_rect_probes(gtk_img, gtk_p_rect, scale)
-        gpu_p_probes = sample_rect_probes(gpu_img, gpu_p_rect, scale)
+        gtk_p_rect = gtk_popup_rect
+        if not valid_bounds(gtk_p_rect):
+            gtk_popup = select_node((gtk_a11y or {}).get("nodes") or [], state_spec.popup_region)
+            gtk_p_rect = gtk_popup.get("bounds") if gtk_popup.get("found") else None
+        gpu_p_rect = gpu_popup_rect
+        if not valid_bounds(gpu_p_rect):
+            gpu_popup = select_node((gpu_a11y or {}).get("nodes") or [], state_spec.popup_region)
+            gpu_p_rect = gpu_popup.get("bounds") if gpu_popup.get("found") else None
         roles["popup_surface"] = compare_color_samples(
-            (gtk_p_probes or {}).get("edge_left"),
-            (gpu_p_probes or {}).get("edge_left"),
+            sample_interior_mode(gtk_img, gtk_p_rect, scale),
+            sample_interior_mode(gpu_img, gpu_p_rect, scale),
         )
 
     if state_spec.input_region:
-        gtk_inp = select_node((gtk_a11y or {}).get("nodes") or [], state_spec.input_region)
-        gpu_inp = select_node((gpu_a11y or {}).get("nodes") or [], state_spec.input_region)
-        gtk_i_rect = gtk_inp.get("bounds") if gtk_inp.get("found") else None
-        gpu_i_rect = gpu_inp.get("bounds") if gpu_inp.get("found") else None
-        gtk_i_probes = sample_rect_probes(gtk_img, gtk_i_rect, scale)
-        gpu_i_probes = sample_rect_probes(gpu_img, gpu_i_rect, scale)
+        gtk_i_rect = gtk_rename_rect
+        if not valid_bounds(gtk_i_rect):
+            gtk_inp = select_node((gtk_a11y or {}).get("nodes") or [], state_spec.input_region)
+            gtk_i_rect = gtk_inp.get("bounds") if gtk_inp.get("found") else None
+        gpu_i_rect = gpu_rename_rect
+        if not valid_bounds(gpu_i_rect):
+            gpu_inp = select_node((gpu_a11y or {}).get("nodes") or [], state_spec.input_region)
+            gpu_i_rect = gpu_inp.get("bounds") if gpu_inp.get("found") else None
         roles["rename_input_fill"] = compare_color_samples(
-            (gtk_i_probes or {}).get("edge_left"),
-            (gpu_i_probes or {}).get("edge_left"),
+            sample_interior_mode(gtk_img, gtk_i_rect, scale, inset_x_frac=0.1, inset_y_frac=0.15),
+            sample_interior_mode(gpu_img, gpu_i_rect, scale, inset_x_frac=0.1, inset_y_frac=0.15),
         )
 
     return roles
+
+
+def _flat_interior_mask(arr):
+    padded = np.pad(arr, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    flat = np.ones(arr.shape[:2], dtype=bool)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            neighbor = padded[1 + dy : 1 + dy + arr.shape[0], 1 + dx : 1 + dx + arr.shape[1]]
+            flat &= np.all(neighbor == arr, axis=2)
+    return flat
 
 
 def compute_image_diff(gtk_img, gpu_img, channel_tolerance=2):
@@ -1203,6 +1707,17 @@ def compute_image_diff(gtk_img, gpu_img, channel_tolerance=2):
             "exact_diff_pct": None,
             "tolerated_diff_pixels": None,
             "tolerated_diff_pct": None,
+            "flat_pixels": None,
+            "flat_diff_pixels": None,
+            "flat_diff_pct": None,
+            "flat_max_channel_error": None,
+            "flat_exact_match": None,
+            "edge_pixels": None,
+            "edge_exact_diff_pixels": None,
+            "edge_tolerated_diff_pixels": None,
+            "edge_tolerated_diff_pct": None,
+            "effective_diff_pixels": None,
+            "effective_diff_pct": None,
             "channel_tolerance": channel_tolerance,
             "rmse": None,
             "mean_abs_error": None,
@@ -1217,6 +1732,15 @@ def compute_image_diff(gtk_img, gpu_img, channel_tolerance=2):
     pixels = int(a.width * a.height)
     exact_diff_pixels = int(np.count_nonzero(max_per_pixel > 0))
     tolerated_diff_pixels = int(np.count_nonzero(max_per_pixel > channel_tolerance))
+    flat_mask = _flat_interior_mask(arr_a) & _flat_interior_mask(arr_b)
+    edge_mask = ~flat_mask
+    flat_pixels = int(np.count_nonzero(flat_mask))
+    edge_pixels = int(np.count_nonzero(edge_mask))
+    flat_diff_pixels = int(np.count_nonzero(flat_mask & (max_per_pixel > 0)))
+    flat_max_err = int(np.max(max_per_pixel[flat_mask])) if flat_pixels else None
+    edge_exact_diff_pixels = int(np.count_nonzero(edge_mask & (max_per_pixel > 0)))
+    edge_tolerated_diff_pixels = int(np.count_nonzero(edge_mask & (max_per_pixel > channel_tolerance)))
+    effective_diff_pixels = flat_diff_pixels + edge_tolerated_diff_pixels
     rmse = float(math.sqrt(float(np.mean(abs_diff.astype(np.float64) ** 2))))
     mean_abs = [round(float(np.mean(abs_diff[:, :, c])), 4) for c in range(3)]
     max_err = int(np.max(max_per_pixel)) if pixels else 0
@@ -1232,6 +1756,17 @@ def compute_image_diff(gtk_img, gpu_img, channel_tolerance=2):
         "exact_diff_pct": round(100.0 * exact_diff_pixels / pixels, 4) if pixels else 0.0,
         "tolerated_diff_pixels": tolerated_diff_pixels,
         "tolerated_diff_pct": round(100.0 * tolerated_diff_pixels / pixels, 4) if pixels else 0.0,
+        "flat_pixels": flat_pixels,
+        "flat_diff_pixels": flat_diff_pixels,
+        "flat_diff_pct": round(100.0 * flat_diff_pixels / flat_pixels, 4) if flat_pixels else None,
+        "flat_max_channel_error": flat_max_err,
+        "flat_exact_match": (flat_diff_pixels == 0) if flat_pixels else None,
+        "edge_pixels": edge_pixels,
+        "edge_exact_diff_pixels": edge_exact_diff_pixels,
+        "edge_tolerated_diff_pixels": edge_tolerated_diff_pixels,
+        "edge_tolerated_diff_pct": round(100.0 * edge_tolerated_diff_pixels / edge_pixels, 4) if edge_pixels else None,
+        "effective_diff_pixels": effective_diff_pixels,
+        "effective_diff_pct": round(100.0 * effective_diff_pixels / pixels, 4) if pixels else 0.0,
         "channel_tolerance": channel_tolerance,
         "rmse": round(rmse, 4),
         "mean_abs_error": mean_abs,
@@ -1336,14 +1871,209 @@ def _load_manifest_rows(theme_dir):
     if not manifest.is_file():
         return rows
     for line in manifest.read_text().splitlines():
+        if not line.strip():
+            continue
         try:
             row = json.loads(line)
         except ValueError:
+            continue
+        if not isinstance(row, dict):
             continue
         state = row.get("state")
         if state:
             rows[state] = row
     return rows
+
+
+def _normalize_fixture(value):
+    if value is None:
+        return "none"
+    text = str(value).strip()
+    if not text or text.lower() == "none":
+        return "none"
+    return str(Path(text))
+
+
+def _resolve_artifact_path(theme_dir, raw_path, default_name):
+    theme_dir = Path(theme_dir)
+    if isinstance(raw_path, str) and raw_path.strip():
+        candidate = Path(raw_path.strip())
+        if candidate.is_absolute():
+            if candidate.is_file():
+                try:
+                    if candidate.parent.resolve() == theme_dir.resolve():
+                        return candidate
+                except OSError:
+                    pass
+            local = theme_dir / candidate.name
+            if local.is_file():
+                return local
+            return candidate
+        return theme_dir / candidate
+    return theme_dir / default_name
+
+
+def _parse_logical_size(raw):
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        return None
+    if not all(_is_number(v) and float(v) > 0 for v in raw):
+        return None
+    return [int(round(float(raw[0]))), int(round(float(raw[1])))]
+
+
+def _parse_scale(raw):
+    if not _is_number(raw) or float(raw) <= 0:
+        return None
+    return round(float(raw), 4)
+
+
+def inspect_expected_cell(
+    base_dir,
+    host,
+    theme,
+    state,
+    expected_run_id=None,
+    expected_size=None,
+    expected_scale=None,
+    expected_fixture=None,
+):
+    theme_dir = Path(base_dir) / host / theme
+    manifest_rows = _load_manifest_rows(theme_dir)
+    sidecar = _read_json(theme_dir / f"{state}.meta.json")
+    default_png = theme_dir / f"{state}.png"
+    row = manifest_rows.get(state)
+
+    result = {
+        "host": host,
+        "theme": theme,
+        "state": state,
+        "valid": False,
+        "status": "missing",
+        "reasons": [],
+        "stale_sidecar": False,
+        "truncated": False,
+        "run_id": None,
+        "capture": None,
+    }
+
+    if row is None:
+        result["reasons"].append("manifest_missing")
+        if sidecar is not None or default_png.is_file():
+            result["stale_sidecar"] = True
+            result["reasons"].append("stale_sidecar_without_manifest")
+        return result
+
+    row_status = row.get("status")
+    row_run_id = (str(row["run_id"]).strip() or None) if row.get("run_id") is not None else None
+    result["status"] = str(row_status) if row_status is not None else "missing_status"
+    result["run_id"] = row_run_id
+
+    if isinstance(sidecar, dict):
+        sidecar_status = sidecar.get("status")
+        sidecar_run_id = (str(sidecar["run_id"]).strip() or None) if sidecar.get("run_id") is not None else None
+        if row_status != "captured" and sidecar_status == "captured":
+            result["stale_sidecar"] = True
+            result["reasons"].append("stale_captured_sidecar")
+        elif row_status == "captured":
+            if sidecar_status is not None and sidecar_status != "captured":
+                result["stale_sidecar"] = True
+                result["reasons"].append("sidecar_status_mismatch")
+            if row_run_id is not None and sidecar_run_id is not None and sidecar_run_id != row_run_id:
+                result["stale_sidecar"] = True
+                result["reasons"].append("sidecar_run_id_mismatch")
+
+    if expected_run_id is not None and row_run_id != expected_run_id:
+        result["reasons"].append("run_id_mismatch")
+
+    if row_status != "captured":
+        if default_png.is_file() and not result["stale_sidecar"]:
+            result["stale_sidecar"] = True
+            result["reasons"].append("stale_png_with_non_captured_manifest")
+        result["reasons"].append(f"status_{result['status']}")
+        return result
+
+    png_path = _resolve_artifact_path(theme_dir, row.get("png"), f"{state}.png")
+    if not png_path.is_file():
+        result["reasons"].append("missing_png")
+        return result
+
+    try:
+        with Image.open(png_path) as probe_img:
+            actual_px = list(probe_img.size)
+    except OSError:
+        result["reasons"].append("unreadable_png")
+        return result
+
+    scale = _parse_scale(row.get("scale"))
+    logical_size = _parse_logical_size(row.get("logical_size"))
+    if scale is None:
+        result["reasons"].append("missing_scale")
+    if logical_size is None:
+        result["reasons"].append("missing_logical_size")
+    if scale is not None and logical_size is not None:
+        exp_px = [int(round(logical_size[0] * scale)), int(round(logical_size[1] * scale))]
+        if abs(actual_px[0] - exp_px[0]) > 1 or abs(actual_px[1] - exp_px[1]) > 1:
+            result["reasons"].append("png_dimensions_mismatch")
+    if expected_scale is not None and scale is not None and abs(scale - float(expected_scale)) > 1e-6:
+        result["reasons"].append("expected_scale_mismatch")
+    if expected_size is not None and logical_size is not None and logical_size != list(expected_size):
+        result["reasons"].append("expected_viewport_mismatch")
+    if expected_fixture is not None:
+        if _normalize_fixture(row.get("fixture")) != _normalize_fixture(expected_fixture):
+            result["reasons"].append("expected_fixture_mismatch")
+
+    a11y_path = _resolve_artifact_path(theme_dir, row.get("a11y"), f"{state}.a11y.json")
+    a11y = _read_json(a11y_path)
+    a11y_info = a11y_completeness(a11y)
+    if row.get("a11y_ok") is False:
+        result["reasons"].append("a11y_failed")
+    if not a11y_info["available"]:
+        result["reasons"].append(f"a11y_{a11y_info['reason']}")
+    elif a11y_info["truncated"]:
+        result["truncated"] = True
+        result["reasons"].append("a11y_truncated")
+
+    state_spec = STATE_SPECS.get(state)
+    if state_spec is not None and a11y_info["available"]:
+        nodes = a11y.get("nodes") or []
+        if state_spec.popup_region:
+            if row.get("menu_popup_mapped") is False:
+                result["reasons"].append("popup_not_mapped")
+            if find_popup_bounds(state_spec, a11y, row) is None:
+                result["reasons"].append("popup_bounds_missing")
+        elif state_spec.action == "press":
+            if row.get("menu_popup_mapped") is True:
+                result["reasons"].append("unexpected_popup_mapped")
+            elif select_node(nodes, "blend-menu").get("found"):
+                result["reasons"].append("unexpected_popup_mapped")
+        if state_spec.input_region:
+            if row.get("rename_focused") is False or row.get("rename_editable") is False:
+                result["reasons"].append("rename_not_focused_editable")
+            rename_node = select_node(nodes, state_spec.input_region)
+            if find_rename_bounds(state_spec, a11y, row) is None:
+                result["reasons"].append("rename_bounds_missing")
+            elif rename_node.get("found"):
+                r_states = set(rename_node.get("states") or [])
+                if r_states and not ("focused" in r_states and "editable" in r_states):
+                    if not (row.get("rename_focused") is True and row.get("rename_editable") is True):
+                        result["reasons"].append("rename_not_focused_editable")
+
+    inventory = _read_json(_resolve_artifact_path(theme_dir, row.get("inventory"), f"{state}.inventory.json"))
+    if not result["reasons"]:
+        result["valid"] = True
+        result["capture"] = {
+            "host": host,
+            "theme": theme,
+            "state": state,
+            "png": png_path,
+            "actual_px": actual_px,
+            "scale": scale,
+            "logical_size": logical_size,
+            "meta": row,
+            "a11y": a11y,
+            "inventory": inventory,
+        }
+    return result
 
 
 def discover_host_captures(base_dir, host):
@@ -1356,15 +2086,24 @@ def discover_host_captures(base_dir, host):
             continue
         theme = theme_dir.name
         manifest_rows = _load_manifest_rows(theme_dir)
-        for png_path in sorted(theme_dir.glob("*.png")):
-            state = png_path.stem
+        seen_states = set(manifest_rows) | {p.stem for p in sorted(theme_dir.glob("*.png"))}
+        for state in sorted(seen_states):
             if not STATE_SLUG_RE.fullmatch(state):
                 continue
-            meta = _read_json(theme_dir / f"{state}.meta.json") or manifest_rows.get(state) or {}
-            if meta.get("status") not in (None, "captured"):
+            row = manifest_rows.get(state)
+            if row is not None:
+                if row.get("status") != "captured":
+                    continue
+                meta = row
+            else:
+                meta = _read_json(theme_dir / f"{state}.meta.json") or {}
+                if meta.get("status") not in (None, "captured"):
+                    continue
+            png_path = _resolve_artifact_path(theme_dir, meta.get("png"), f"{state}.png")
+            if not png_path.is_file():
                 continue
-            a11y = _read_json(theme_dir / f"{state}.a11y.json")
-            inventory = _read_json(theme_dir / f"{state}.inventory.json")
+            a11y = _read_json(_resolve_artifact_path(theme_dir, meta.get("a11y"), f"{state}.a11y.json"))
+            inventory = _read_json(_resolve_artifact_path(theme_dir, meta.get("inventory"), f"{state}.inventory.json"))
             captures[(theme, state)] = {
                 "host": host,
                 "theme": theme,
@@ -1378,40 +2117,74 @@ def discover_host_captures(base_dir, host):
 
 
 def render_markdown_report(report):
+    acq = report.get("acquisition") or {}
     lines = [
         "# GTK vs GPU Parity Report",
         "",
         f"- Generated: `{report['generated_at']}`",
         f"- Capture root: `{report['capture_dir']}`",
+        f"- Run ID: `{acq.get('run_id') or 'none'}`",
+        f"- Acquisition complete: `{acq.get('complete')}`",
         f"- Channel tolerance: `{report['channel_tolerance']}`",
         f"- Pairs analyzed: `{len(report['pairs'])}`",
         "",
         "## Summary",
         "",
-        "| Theme | State | Exact Diff % | Tol Diff % | RMSE | Layers Crop Diff % | Matched A11y | Missing GPU | Max Bounds Δ | Cursor (GTK / GPU) | Sheet |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+        "| Theme | State | Exact Diff % | Flat Diff % | Edge Tol % | RMSE | Layers Crop Diff % | Matched A11y | Missing GPU | Ambiguous | Max Bounds Δ | Cursor (Exp / GTK / GPU) | Sheet |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ]
 
     for pair in report["pairs"]:
         img = pair["image_diff"]
         exact_pct = f"{img['exact_diff_pct']:.2f}%" if img["exact_diff_pct"] is not None else "size mismatch"
-        tol_pct = f"{img['tolerated_diff_pct']:.2f}%" if img["tolerated_diff_pct"] is not None else "—"
+        flat_pct = f"{img['flat_diff_pct']:.2f}%" if img.get("flat_diff_pct") is not None else "—"
+        edge_pct = f"{img['edge_tolerated_diff_pct']:.2f}%" if img.get("edge_tolerated_diff_pct") is not None else "—"
         rmse = f"{img['rmse']:.2f}" if img["rmse"] is not None else "—"
         layers_crop = pair.get("layers_crop")
         crop_pct = (
-            f"{layers_crop['overlap_diff']['tolerated_diff_pct']:.2f}%"
-            if layers_crop and layers_crop["overlap_diff"]["tolerated_diff_pct"] is not None
+            f"{layers_crop['overlap_diff']['effective_diff_pct']:.2f}%"
+            if layers_crop and layers_crop["overlap_diff"].get("effective_diff_pct") is not None
             else "—"
         )
         a11y = pair["a11y"]
+        matched_str = str(a11y["matched_count"]) if a11y.get("matched_count") is not None else "unavailable"
+        missing_str = str(a11y["total_missing_on_gpu_count"]) if a11y.get("total_missing_on_gpu_count") is not None else "unavailable"
+        ambig_str = str(a11y["ambiguous_count"]) if a11y.get("ambiguous_count") is not None else "unavailable"
+        delta_str = f"{a11y['max_abs_delta']:.2f}" if a11y.get("max_abs_delta") is not None else "unavailable"
         cursor = pair["cursor"]
-        cur_str = f"{cursor['gtk']} / {cursor['gpu']}"
+        cur_str = f"{cursor.get('expected') or '—'} / {cursor['gtk']} / {cursor['gpu']} ({cursor['status']})"
         rel_pair = Path(pair["pair_png"]).name
         lines.append(
-            f"| {pair['theme']} | `{pair['state']}` | {exact_pct} | {tol_pct} | {rmse} | {crop_pct} | "
-            f"{a11y['matched_count']} | {a11y['missing_on_gpu_count']} | {a11y['max_abs_delta']:.2f} | "
+            f"| {pair['theme']} | `{pair['state']}` | {exact_pct} | {flat_pct} | {edge_pct} | {rmse} | {crop_pct} | "
+            f"{matched_str} | {missing_str} | {ambig_str} | {delta_str} | "
             f"`{cur_str}` | `{rel_pair}` |"
         )
+
+    if not acq.get("complete", True):
+        lines.extend(["", "## Acquisition Failures", ""])
+        if acq.get("missing_both"):
+            lines.append("- Missing on both hosts: " + ", ".join(f"`{t}/{s}`" for t, s in acq["missing_both"]))
+        if acq.get("skipped_cells"):
+            lines.append(
+                "- Skipped cells: "
+                + ", ".join(f"`{c['host']}/{c['theme']}/{c['state']}` ({c['status']})" for c in acq["skipped_cells"])
+            )
+        if acq.get("truncated_cells"):
+            lines.append(
+                "- Truncated a11y cells: "
+                + ", ".join(f"`{c['host']}/{c['theme']}/{c['state']}`" for c in acq["truncated_cells"])
+            )
+        if acq.get("stale_cells"):
+            lines.append(
+                "- Stale sidecar cells: "
+                + ", ".join(f"`{c['host']}/{c['theme']}/{c['state']}`" for c in acq["stale_cells"])
+            )
+        if acq.get("pair_failures"):
+            for pf in acq["pair_failures"]:
+                lines.append(f"- Pair failure `{pf['theme']}/{pf['state']}`: `{', '.join(pf['reasons'])}`")
+        if acq.get("issues"):
+            for issue in acq["issues"][:25]:
+                lines.append(f"- Issue: `{issue}`")
 
     unpaired = report.get("unpaired") or {}
     if unpaired.get("gtk_only") or unpaired.get("gpu_only"):
@@ -1424,7 +2197,10 @@ def render_markdown_report(report):
     for pair in report["pairs"]:
         lines.extend(["", f"## {pair['theme']} / `{pair['state']}`", ""])
         cursor = pair["cursor"]
-        lines.append(f"- Cursor: GTK `{cursor['gtk']}` vs GPU `{cursor['gpu']}` (matched: `{cursor['matched']}`)")
+        lines.append(
+            f"- Cursor: expected `{cursor.get('expected')}` | GTK `{cursor['gtk']}` vs GPU `{cursor['gpu']}` "
+            f"(status: `{cursor['status']}`, matched: `{cursor['matched']}`)"
+        )
         if pair.get("layers_crop"):
             lc = pair["layers_crop"]
             rd = lc["rect_delta"]
@@ -1432,10 +2208,24 @@ def render_markdown_report(report):
                 f"- Layers panel bounds: GTK `{lc['gtk_rect']}` vs GPU `{lc['gpu_rect']}` "
                 f"(dx={rd['dx']}, dy={rd['dy']}, dw={rd['dw']}, dh={rd['dh']})"
             )
+        if pair.get("opener_crop"):
+            oc = pair["opener_crop"]
+            rd = oc["rect_delta"]
+            lines.append(
+                f"- Opener bounds: GTK `{oc['gtk_rect']}` vs GPU `{oc['gpu_rect']}` "
+                f"(dx={rd['dx']}, dy={rd['dy']}, dw={rd['dw']}, dh={rd['dh']})"
+            )
+        if pair.get("menu_crop"):
+            mc = pair["menu_crop"]
+            rd = mc["rect_delta"]
+            lines.append(
+                f"- Menu surface bounds: GTK `{mc['gtk_rect']}` vs GPU `{mc['gpu_rect']}` "
+                f"(dx={rd['dx']}, dy={rd['dy']}, dw={rd['dw']}, dh={rd['dh']})"
+            )
 
         roles = pair.get("role_colors") or {}
         if roles:
-            lines.extend(["", "### Role Colors", "", "| Role | GTK | GPU | ΔRGB | ΔE |", "| --- | --- | --- | --- | ---: |"])
+            lines.extend(["", "### Role Colors", "", "| Role | GTK | GPU | ΔRGB | Exact | ΔE |", "| --- | --- | --- | --- | --- | ---: |"])
             for role_name, entry in roles.items():
                 if role_name == "state_overlay_shift":
                     g_sh = entry.get("gtk_shift")
@@ -1443,13 +2233,14 @@ def render_markdown_report(report):
                     g_txt = str(g_sh["delta_rgb"]) if g_sh else "—"
                     b_txt = str(b_sh["delta_rgb"]) if b_sh else "—"
                     diff_txt = str(entry.get("shift_delta_rgb")) if entry.get("shift_delta_rgb") is not None else "—"
-                    lines.append(f"| `{role_name}` | `{g_txt}` | `{b_txt}` | `{diff_txt}` | — |")
+                    lines.append(f"| `{role_name}` | `{g_txt}` | `{b_txt}` | `{diff_txt}` | — | — |")
                     continue
                 g_hex = entry["gtk"]["hex"] if entry.get("gtk") else "—"
                 b_hex = entry["gpu"]["hex"] if entry.get("gpu") else "—"
                 d_rgb = str(entry["delta_rgb"]) if entry.get("delta_rgb") is not None else "—"
+                exact_txt = str(entry.get("exact_match")) if entry.get("exact_match") is not None else "—"
                 d_e = f"{entry['delta_e']:.2f}" if entry.get("delta_e") is not None else "—"
-                lines.append(f"| `{role_name}` | `{g_hex}` | `{b_hex}` | `{d_rgb}` | {d_e} |")
+                lines.append(f"| `{role_name}` | `{g_hex}` | `{b_hex}` | `{d_rgb}` | `{exact_txt}` | {d_e} |")
 
         matched_controls = pair["a11y"]["matched"]
         if matched_controls:
@@ -1471,12 +2262,19 @@ def render_markdown_report(report):
 
         missing = pair["a11y"]["missing_on_gpu"]
         extra = pair["a11y"]["extra_on_gpu"]
+        ambiguous = pair["a11y"]["ambiguous"]
         if missing:
             names = ", ".join(f"`{m['name']}` ({m['role']})" for m in missing[:15])
             lines.extend(["", f"- Missing actionable nodes on GPU ({len(missing)}): {names}"])
         if extra:
             names = ", ".join(f"`{m['name']}` ({m['role']})" for m in extra[:15])
             lines.extend(["", f"- Extra actionable nodes on GPU ({len(extra)}): {names}"])
+        if ambiguous:
+            items = ", ".join(
+                f"`{a['name']}` ({a['role']}: GTK {a['gtk_count']} vs GPU {a['gpu_count']}, delta {a['count_delta']:+d})"
+                for a in ambiguous[:15]
+            )
+            lines.extend(["", f"- Ambiguous multiplicity mismatches ({len(ambiguous)}): {items}"])
 
         text_extents = pair.get("text_extents") or []
         if text_extents:
@@ -1485,102 +2283,243 @@ def render_markdown_report(report):
                     "",
                     "### Matched Text Extents",
                     "",
-                    "| Text | GTK Bounds | GPU Bounds | dx | dy | dw | dh |",
-                    "| --- | --- | --- | ---: | ---: | ---: | ---: |",
+                    "| Text | Occ | GTK Bounds | GPU Bounds | dx | dy | Baseline Δy | Swapped |",
+                    "| --- | ---: | --- | --- | ---: | ---: | ---: | --- |",
                 ]
             )
             for row in text_extents[:15]:
                 d = row["delta"]
+                b_dy = f"{row['baseline_dy']:.2f}" if row.get("baseline_dy") is not None else "—"
                 lines.append(
-                    f"| {row['text']} | `{row['gtk_bounds']}` | `{row['gpu_bounds']}` | "
-                    f"{d['dx']:.2f} | {d['dy']:.2f} | {d['dw']:.2f} | {d['dh']:.2f} |"
+                    f"| {row['text']} | {row['occurrence_index']} | `{row['gtk_bounds']}` | `{row['gpu_bounds']}` | "
+                    f"{d['dx']:.2f} | {d['dy']:.2f} | {b_dy} | `{row['position_swapped']}` |"
                 )
 
     return "\n".join(lines) + "\n"
 
 
-def compare_directory(capture_dir, out_dir=None, themes=None, states=None, channel_tolerance=2):
+def compare_directory(
+    capture_dir,
+    out_dir=None,
+    themes=None,
+    states=None,
+    hosts=None,
+    run_id=None,
+    expected_size=None,
+    expected_scale=None,
+    expected_fixture=None,
+    channel_tolerance=2,
+):
     capture_dir = Path(capture_dir).resolve()
+    explicit_out = out_dir is not None
     out_dir = capture_dir if out_dir is None else Path(out_dir).resolve()
+    run_meta = _read_json(capture_dir / "run.json") if capture_dir.is_dir() else None
+
+    expected_hosts = list(hosts) if hosts is not None else list((run_meta or {}).get("hosts") or DEFAULT_HOSTS)
+    expected_themes = list(themes) if themes is not None else list((run_meta or {}).get("themes") or DEFAULT_THEMES)
+    expected_states = list(states) if states is not None else list((run_meta or {}).get("states") or DEFAULT_STATES)
+    expected_run_id = run_id if run_id is not None else (run_meta or {}).get("run_id")
+    if expected_size is None and isinstance((run_meta or {}).get("size"), (list, tuple)):
+        expected_size = _parse_logical_size(run_meta["size"])
+    if expected_scale is None and (run_meta or {}).get("scale") is not None:
+        expected_scale = _parse_scale(run_meta["scale"])
+    if expected_fixture is None and (run_meta or {}).get("fixture") is not None:
+        expected_fixture = run_meta["fixture"]
+
+    cell_checks = {}
+    missing_cells = []
+    skipped_cells = []
+    truncated_cells = []
+    stale_cells = []
+    issues = []
+    discovered_run_ids = set()
+
+    for host in expected_hosts:
+        for theme in expected_themes:
+            for state in expected_states:
+                check = inspect_expected_cell(
+                    capture_dir,
+                    host,
+                    theme,
+                    state,
+                    expected_run_id=expected_run_id,
+                    expected_size=expected_size,
+                    expected_scale=expected_scale,
+                    expected_fixture=expected_fixture,
+                )
+                cell_checks[(host, theme, state)] = check
+                if check["run_id"] is not None:
+                    discovered_run_ids.add(check["run_id"])
+                cell_ref = {
+                    "host": host,
+                    "theme": theme,
+                    "state": state,
+                    "status": check["status"],
+                    "reasons": list(check["reasons"]),
+                }
+                if check["stale_sidecar"]:
+                    stale_cells.append(cell_ref)
+                if check["truncated"]:
+                    truncated_cells.append(cell_ref)
+                if not check["valid"]:
+                    if check["status"] == "missing":
+                        missing_cells.append(cell_ref)
+                    elif check["status"] != "captured":
+                        skipped_cells.append(cell_ref)
+                    issues.append(f"{host}/{theme}/{state}: {','.join(check['reasons'])}")
+
+    if expected_run_id is None and len(discovered_run_ids) > 1:
+        issues.append(f"run_id_mismatch: multiple run IDs {sorted(discovered_run_ids)}")
+    resolved_run_id = expected_run_id or (next(iter(discovered_run_ids)) if len(discovered_run_ids) == 1 else None)
+
+    write_outputs = capture_dir.is_dir() or explicit_out
     pairs_dir = out_dir / "pairs"
     crops_dir = pairs_dir / "crops"
-    pairs_dir.mkdir(parents=True, exist_ok=True)
-    crops_dir.mkdir(parents=True, exist_ok=True)
+    if write_outputs:
+        pairs_dir.mkdir(parents=True, exist_ok=True)
+        crops_dir.mkdir(parents=True, exist_ok=True)
 
-    gtk_caps = discover_host_captures(capture_dir, "gtk")
-    gpu_caps = discover_host_captures(capture_dir, "gpu")
-
-    allowed_themes = set(themes) if themes else None
-    allowed_states = set(states) if states else None
-
-    def keep(key):
-        theme, state = key
-        if allowed_themes and theme not in allowed_themes:
-            return False
-        if allowed_states and state not in allowed_states:
-            return False
-        return True
-
-    gtk_keys = {k for k in gtk_caps if keep(k)}
-    gpu_keys = {k for k in gpu_caps if keep(k)}
-    common_keys = sorted(gtk_keys & gpu_keys, key=lambda k: (k[0], DEFAULT_STATES.index(k[1]) if k[1] in DEFAULT_STATES else 999, k[1]))
+    valid_gtk = {
+        (theme, state): check["capture"]
+        for (host, theme, state), check in cell_checks.items()
+        if host == "gtk" and check["valid"]
+    }
+    valid_gpu = {
+        (theme, state): check["capture"]
+        for (host, theme, state), check in cell_checks.items()
+        if host == "gpu" and check["valid"]
+    }
 
     baseline_images = {}
-    for theme in VALID_THEMES:
-        if (theme, "default") in gtk_caps and (theme, "default") in gpu_caps:
+    for theme in expected_themes:
+        if (theme, "default") in valid_gtk and (theme, "default") in valid_gpu:
             baseline_images[theme] = (
-                Image.open(gtk_caps[(theme, "default")]["png"]).convert("RGB"),
-                Image.open(gpu_caps[(theme, "default")]["png"]).convert("RGB"),
+                Image.open(valid_gtk[(theme, "default")]["png"]).convert("RGB"),
+                Image.open(valid_gpu[(theme, "default")]["png"]).convert("RGB"),
             )
 
+    paired_expected = "gtk" in expected_hosts and "gpu" in expected_hosts
+    expected_pair_keys = [(theme, state) for theme in expected_themes for state in expected_states] if paired_expected else []
+    missing_both = []
+    pair_failures = []
     pair_reports = []
-    for theme, state in common_keys:
-        g_cap = gtk_caps[(theme, state)]
-        b_cap = gpu_caps[(theme, state)]
+    valid_pair_count = 0
+
+    for theme, state in expected_pair_keys:
+        g_cap = valid_gtk.get((theme, state))
+        b_cap = valid_gpu.get((theme, state))
+        if g_cap is None and b_cap is None:
+            missing_both.append([theme, state])
+            continue
+        if g_cap is None or b_cap is None:
+            continue
+
         state_spec = STATE_SPECS.get(
             state,
             StateSpec(name=state, description=state, panel="Layers", action="custom", target_query="layers-panel"),
         )
         g_img = Image.open(g_cap["png"]).convert("RGB")
         b_img = Image.open(b_cap["png"]).convert("RGB")
-        scale = float(g_cap["meta"].get("scale") or b_cap["meta"].get("scale") or 1.0)
 
+        p_reasons = []
+        g_scale = g_cap["scale"]
+        b_scale = b_cap["scale"]
+        if abs(g_scale - b_scale) > 1e-6:
+            p_reasons.append(f"scale_mismatch({g_scale} vs {b_scale})")
+        if g_cap["logical_size"] != b_cap["logical_size"]:
+            p_reasons.append(f"viewport_mismatch({g_cap['logical_size']} vs {b_cap['logical_size']})")
+        g_fix = _normalize_fixture(g_cap["meta"].get("fixture"))
+        b_fix = _normalize_fixture(b_cap["meta"].get("fixture"))
+        if g_fix != b_fix:
+            p_reasons.append(f"fixture_mismatch({g_fix} vs {b_fix})")
+        g_brush = (g_cap["meta"].get("brush_preset") or "").strip()
+        b_brush = (b_cap["meta"].get("brush_preset") or "").strip()
+        if (g_brush or b_brush) and g_brush.casefold() != b_brush.casefold():
+            p_reasons.append(f"brush_mismatch({g_brush or 'missing'} vs {b_brush or 'missing'})")
+
+        scale = g_scale
         pair_png = pairs_dir / f"{theme}-{state}.png"
         diff_png = pairs_dir / f"{theme}-{state}-diff.png"
-        equal_size = save_pair_sheet(g_img, b_img, pair_png, diff_png, label=f"{theme}/{state}")
+        equal_size = save_pair_sheet(g_img, b_img, pair_png, diff_png, label=f"{theme}/{state}") if write_outputs else (g_img.size == b_img.size)
         img_diff = compute_image_diff(g_img, b_img, channel_tolerance=channel_tolerance)
+        if not img_diff["dimensions_match"]:
+            p_reasons.append("image_dimensions_mismatch")
 
         gtk_panel_rect = find_panel_bounds(state_spec.panel, g_cap["a11y"], g_cap["inventory"], g_cap["meta"])
         gpu_panel_rect = find_panel_bounds(state_spec.panel, b_cap["a11y"], b_cap["inventory"], b_cap["meta"])
+        gtk_opener_rect = find_opener_bounds(state_spec, g_cap["a11y"], g_cap["meta"])
+        gpu_opener_rect = find_opener_bounds(state_spec, b_cap["a11y"], b_cap["meta"])
+        gtk_popup_rect = find_popup_bounds(state_spec, g_cap["a11y"], g_cap["meta"])
+        gpu_popup_rect = find_popup_bounds(state_spec, b_cap["a11y"], b_cap["meta"])
+        gtk_rename_rect = find_rename_bounds(state_spec, g_cap["a11y"], g_cap["meta"])
+        gpu_rename_rect = find_rename_bounds(state_spec, b_cap["a11y"], b_cap["meta"])
         gtk_target_rect = find_target_bounds(state_spec, g_cap["a11y"], g_cap["meta"])
         gpu_target_rect = find_target_bounds(state_spec, b_cap["a11y"], b_cap["meta"])
 
-        layers_crop = analyze_region_crop(
-            g_img,
-            b_img,
-            gtk_panel_rect,
-            gpu_panel_rect,
-            scale,
-            crops_dir / f"{theme}-{state}-layers.png",
-            crops_dir / f"{theme}-{state}-layers-diff.png",
-            label=f"{theme}/{state}/Layers",
-            channel_tolerance=channel_tolerance,
-        )
+        layers_crop = None
+        opener_crop = None
+        menu_crop = None
         active_crop = None
-        if gtk_target_rect and gpu_target_rect and gtk_target_rect != gtk_panel_rect:
-            active_crop = analyze_region_crop(
+        if write_outputs and abs(g_scale - b_scale) <= 1e-6:
+            layers_crop = analyze_region_crop(
                 g_img,
                 b_img,
-                gtk_target_rect,
-                gpu_target_rect,
+                gtk_panel_rect,
+                gpu_panel_rect,
                 scale,
-                crops_dir / f"{theme}-{state}-active.png",
-                crops_dir / f"{theme}-{state}-active-diff.png",
-                label=f"{theme}/{state}/active",
+                crops_dir / f"{theme}-{state}-layers.png",
+                crops_dir / f"{theme}-{state}-layers-diff.png",
+                label=f"{theme}/{state}/Layers",
                 channel_tolerance=channel_tolerance,
             )
+            if state_spec.popup_region:
+                if gtk_opener_rect and gpu_opener_rect:
+                    opener_crop = analyze_region_crop(
+                        g_img,
+                        b_img,
+                        gtk_opener_rect,
+                        gpu_opener_rect,
+                        scale,
+                        crops_dir / f"{theme}-{state}-opener.png",
+                        crops_dir / f"{theme}-{state}-opener-diff.png",
+                        label=f"{theme}/{state}/opener",
+                        channel_tolerance=channel_tolerance,
+                    )
+                if gtk_popup_rect and gpu_popup_rect:
+                    menu_crop = analyze_region_crop(
+                        g_img,
+                        b_img,
+                        gtk_popup_rect,
+                        gpu_popup_rect,
+                        scale,
+                        crops_dir / f"{theme}-{state}-menu.png",
+                        crops_dir / f"{theme}-{state}-menu-diff.png",
+                        label=f"{theme}/{state}/menu",
+                        channel_tolerance=channel_tolerance,
+                    )
+                active_crop = menu_crop
+            elif gtk_target_rect and gpu_target_rect and gtk_target_rect != gtk_panel_rect:
+                active_crop = analyze_region_crop(
+                    g_img,
+                    b_img,
+                    gtk_target_rect,
+                    gpu_target_rect,
+                    scale,
+                    crops_dir / f"{theme}-{state}-active.png",
+                    crops_dir / f"{theme}-{state}-active-diff.png",
+                    label=f"{theme}/{state}/active",
+                    channel_tolerance=channel_tolerance,
+                )
+
+        if layers_crop is None:
+            p_reasons.append("layers_crop_unavailable")
+        if state_spec.popup_region and menu_crop is None:
+            p_reasons.append("menu_crop_unavailable")
 
         a11y_report = match_a11y_nodes(g_cap["a11y"], b_cap["a11y"], gtk_panel_rect, gpu_panel_rect)
+        if not a11y_report["complete"] or a11y_report["max_abs_delta"] is None:
+            p_reasons.append("a11y_incomplete")
+
         text_matches = match_text_extents(
             g_cap["a11y"],
             b_cap["a11y"],
@@ -1588,6 +2527,10 @@ def compare_directory(capture_dir, out_dir=None, themes=None, states=None, chann
             b_cap["inventory"],
             gtk_panel_rect,
             gpu_panel_rect,
+            gtk_img=g_img if abs(g_scale - b_scale) <= 1e-6 else None,
+            gpu_img=b_img if abs(g_scale - b_scale) <= 1e-6 else None,
+            scale=scale,
+            theme=theme,
         )
         base_g, base_b = baseline_images.get(theme, (None, None))
         role_colors = sample_role_colors(
@@ -1605,23 +2548,46 @@ def compare_directory(capture_dir, out_dir=None, themes=None, states=None, chann
             text_matches,
             baseline_gtk_img=base_g,
             baseline_gpu_img=base_b,
+            gtk_popup_rect=gtk_popup_rect,
+            gpu_popup_rect=gpu_popup_rect,
+            gtk_rename_rect=gtk_rename_rect,
+            gpu_rename_rect=gpu_rename_rect,
         )
         cursor_report = compare_cursors(
             extract_cursor(g_cap["meta"], g_cap["inventory"]),
             extract_cursor(b_cap["meta"], b_cap["inventory"]),
+            expected_cursor=state_spec.expected_cursor,
         )
+
+        if p_reasons:
+            pair_failures.append({"theme": theme, "state": state, "reasons": p_reasons})
+            issues.append(f"pair/{theme}/{state}: {','.join(p_reasons)}")
+        else:
+            valid_pair_count += 1
 
         pair_reports.append(
             {
                 "theme": theme,
                 "state": state,
                 "scale": scale,
+                "gtk_scale": g_scale,
+                "gpu_scale": b_scale,
+                "gtk_logical_size": g_cap["logical_size"],
+                "gpu_logical_size": b_cap["logical_size"],
+                "gtk_fixture": g_fix,
+                "gpu_fixture": b_fix,
+                "gtk_brush_preset": g_brush or None,
+                "gpu_brush_preset": b_brush or None,
+                "acquisition_valid": not p_reasons,
+                "acquisition_reasons": p_reasons,
                 "gtk_png": str(g_cap["png"]),
                 "gpu_png": str(b_cap["png"]),
                 "pair_png": str(pair_png),
                 "diff_png": str(diff_png) if equal_size else None,
                 "image_diff": img_diff,
                 "layers_crop": layers_crop,
+                "opener_crop": opener_crop,
+                "menu_crop": menu_crop,
                 "active_crop": active_crop,
                 "a11y": a11y_report,
                 "text_extents": text_matches,
@@ -1630,43 +2596,118 @@ def compare_directory(capture_dir, out_dir=None, themes=None, states=None, chann
             }
         )
 
+    discovered_gtk = discover_host_captures(capture_dir, "gtk")
+    discovered_gpu = discover_host_captures(capture_dir, "gpu")
+    allowed_themes = set(expected_themes)
+    allowed_states = set(states) if states is not None else None
+
+    def keep_discovered(key):
+        theme, state = key
+        if theme not in allowed_themes:
+            return False
+        if allowed_states is not None and state not in allowed_states:
+            return False
+        return True
+
+    gtk_disc_keys = {k for k in discovered_gtk if keep_discovered(k)} | set(valid_gtk)
+    gpu_disc_keys = {k for k in discovered_gpu if keep_discovered(k)} | set(valid_gpu)
+    gtk_only = sorted(gtk_disc_keys - gpu_disc_keys)
+    gpu_only = sorted(gpu_disc_keys - gtk_disc_keys)
+
+    expected_cell_count = len(expected_hosts) * len(expected_themes) * len(expected_states)
+    captured_cell_count = sum(1 for check in cell_checks.values() if check["valid"])
+    expected_pair_count = len(expected_pair_keys)
+    acquisition_complete = (
+        len(issues) == 0
+        and len(missing_both) == 0
+        and len(missing_cells) == 0
+        and len(skipped_cells) == 0
+        and len(truncated_cells) == 0
+        and len(stale_cells) == 0
+        and len(pair_failures) == 0
+        and captured_cell_count == expected_cell_count
+        and valid_pair_count == expected_pair_count
+    )
+
+    bounds_deltas = [
+        p["a11y"]["max_abs_delta"]
+        for p in pair_reports
+        if p["a11y"].get("max_abs_delta") is not None
+    ]
+    max_bounds_delta = max(bounds_deltas) if bounds_deltas else None
+
+    acquisition = {
+        "complete": acquisition_complete,
+        "run_id": resolved_run_id,
+        "expected_hosts": expected_hosts,
+        "expected_themes": expected_themes,
+        "expected_states": expected_states,
+        "expected_cell_count": expected_cell_count,
+        "captured_cell_count": captured_cell_count,
+        "expected_pair_count": expected_pair_count,
+        "valid_pair_count": valid_pair_count,
+        "missing_both": missing_both,
+        "missing_cells": missing_cells,
+        "skipped_cells": skipped_cells,
+        "truncated_cells": truncated_cells,
+        "stale_cells": stale_cells,
+        "pair_failures": pair_failures,
+        "issues": issues,
+    }
+
     report = {
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "capture_dir": str(capture_dir),
         "out_dir": str(out_dir),
         "channel_tolerance": channel_tolerance,
+        "acquisition": acquisition,
         "summary": {
+            "run_id": resolved_run_id,
+            "acquisition_complete": acquisition_complete,
+            "expected_cell_count": expected_cell_count,
+            "captured_cell_count": captured_cell_count,
+            "expected_pair_count": expected_pair_count,
             "pair_count": len(pair_reports),
-            "gtk_only_count": len(gtk_keys - gpu_keys),
-            "gpu_only_count": len(gpu_keys - gtk_keys),
+            "valid_pair_count": valid_pair_count,
+            "gtk_only_count": len(gtk_only),
+            "gpu_only_count": len(gpu_only),
+            "missing_both_count": len(missing_both),
+            "missing_cell_count": len(missing_cells),
+            "skipped_cell_count": len(skipped_cells),
+            "truncated_cell_count": len(truncated_cells),
+            "stale_cell_count": len(stale_cells),
+            "pair_failure_count": len(pair_failures),
             "max_rmse": max(
                 (p["image_diff"]["rmse"] for p in pair_reports if p["image_diff"]["rmse"] is not None),
                 default=None,
             ),
-            "max_bounds_delta": max((p["a11y"]["max_abs_delta"] for p in pair_reports), default=0.0),
+            "max_bounds_delta": max_bounds_delta,
+            "acquisition_issues": issues,
         },
         "unpaired": {
-            "gtk_only": [list(k) for k in sorted(gtk_keys - gpu_keys)],
-            "gpu_only": [list(k) for k in sorted(gpu_keys - gtk_keys)],
+            "gtk_only": [list(k) for k in gtk_only],
+            "gpu_only": [list(k) for k in gpu_only],
         },
         "pairs": pair_reports,
     }
 
-    (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    (out_dir / "report.md").write_text(render_markdown_report(report))
+    if write_outputs:
+        (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        (out_dir / "report.md").write_text(render_markdown_report(report))
     return report
 
 
 def build_arg_parser():
     parser = argparse.ArgumentParser(description="Repeatable GTK vs GPU visual & interaction parity harness")
     parser.add_argument("--states", default=None, help="Comma-separated state slugs")
-    parser.add_argument("--themes", default=",".join(DEFAULT_THEMES), help="Comma-separated themes (light,dark)")
-    parser.add_argument("--hosts", default=",".join(DEFAULT_HOSTS), help="Comma-separated hosts (gtk,gpu)")
+    parser.add_argument("--themes", default=None, help="Comma-separated themes (light,dark)")
+    parser.add_argument("--hosts", default=None, help="Comma-separated hosts (gtk,gpu)")
     parser.add_argument("--size", default=DEFAULT_SIZE, help="Logical window size WIDTHxHEIGHT")
     parser.add_argument("--scale", type=int, default=DEFAULT_SCALE, help="Display scale 1..4")
     parser.add_argument("--fixture", default=str(DEFAULT_FIXTURE) if DEFAULT_FIXTURE.is_file() else "none")
     parser.add_argument("--out", type=Path, help="Output directory for captures, pairs, and reports")
     parser.add_argument("--compare-only", type=Path, help="Run offline analysis on an existing capture directory")
+    parser.add_argument("--run-id", default=None, help="Expected or explicit parity run identifier")
     parser.add_argument("--channel-tolerance", type=int, default=2, help="Per-channel tolerance 0..255")
     parser.add_argument("--gtk-exe", type=Path, help="Prebuilt layer-linux parity_capture test executable")
     parser.add_argument("--gpu-exe", type=Path, help="Prebuilt layer-linux-gpu parity_capture test executable")
@@ -1693,32 +2734,48 @@ def main(argv=None):
         parser.error("--channel-tolerance must be in 0..255")
 
     try:
-        themes = resolve_themes(args.themes)
         if args.compare_only is not None:
             capture_dir = args.compare_only.resolve()
-            out_dir = capture_dir if args.out is None else args.out.resolve()
-            selected_states = _split_csv(args.states) if args.states is not None else None
+            out_dir = None if args.out is None else args.out.resolve()
+            selected_themes = resolve_themes(args.themes) if args.themes is not None else None
+            selected_hosts = resolve_hosts(args.hosts) if args.hosts is not None else None
+            selected_states = [s.name for s in resolve_states(args.states)] if args.states is not None else None
             report = compare_directory(
                 capture_dir,
                 out_dir=out_dir,
-                themes=themes,
+                themes=selected_themes,
                 states=selected_states,
+                hosts=selected_hosts,
+                run_id=args.run_id,
                 channel_tolerance=args.channel_tolerance,
             )
             print(json.dumps(report["summary"], indent=2))
-            return 0
+            return 0 if report["acquisition"]["complete"] else 1
 
         if args.out is None:
             parser.error("--out is required unless --compare-only or --list-states is used")
         out_dir = validate_output_dir(args.out, live_capture=True)
         width, height = parse_size(args.size)
         scale = validate_scale(args.scale)
+        themes = resolve_themes(DEFAULT_THEMES if args.themes is None else args.themes)
         states = resolve_states(DEFAULT_STATES if args.states is None else args.states)
-        hosts = resolve_hosts(args.hosts)
+        hosts = resolve_hosts(DEFAULT_HOSTS if args.hosts is None else args.hosts)
         fixture = None if args.fixture in ("", "none") else Path(args.fixture).expanduser().resolve(strict=True)
+        run_id = args.run_id or generate_run_id()
 
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / "session").mkdir(parents=True, exist_ok=True)
+        run_manifest = {
+            "run_id": run_id,
+            "hosts": hosts,
+            "themes": themes,
+            "states": [s.name for s in states],
+            "size": [width, height],
+            "scale": scale,
+            "fixture": str(fixture) if fixture else "none",
+            "reduced_motion": True,
+        }
+        (out_dir / "run.json").write_text(json.dumps(run_manifest, indent=2) + "\n")
 
         executables = {}
         for host in hosts:
@@ -1748,6 +2805,8 @@ def main(argv=None):
                     gpu_lock=args.gpu_lock,
                     use_lock=not args.no_lock,
                     timeout_ms=args.timeout_ms,
+                    run_id=run_id,
+                    reduced_motion=True,
                 )
 
         report = compare_directory(
@@ -1755,10 +2814,15 @@ def main(argv=None):
             out_dir=out_dir,
             themes=themes,
             states=[s.name for s in states],
+            hosts=hosts,
+            run_id=run_id,
+            expected_size=[width, height],
+            expected_scale=scale,
+            expected_fixture=str(fixture) if fixture else "none",
             channel_tolerance=args.channel_tolerance,
         )
         print(json.dumps(report["summary"], indent=2))
-        return 0
+        return 0 if report["acquisition"]["complete"] else 1
     except (ValueError, OSError, RuntimeError) as err:
         parser.exit(1, f"{err}\n")
 

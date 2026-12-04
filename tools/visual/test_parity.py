@@ -14,6 +14,98 @@ import parity
 import parity_a11y
 
 
+def _scratch_dir():
+    base = Path("/mnt/localssd")
+    return tempfile.TemporaryDirectory(dir=str(base) if base.is_dir() else None, prefix="parity-test-")
+
+
+def write_synthetic_capture_cell(
+    root,
+    host,
+    theme,
+    state,
+    run_id="run-test-001",
+    scale=1,
+    logical_size=(1280, 800),
+    fixture="none",
+    brush_preset="G-Pen",
+    status="captured",
+    cursor=None,
+    a11y=None,
+    a11y_ok=True,
+    menu_popup_mapped=None,
+    rename_focused=None,
+    rename_editable=None,
+    write_png=True,
+    write_sidecar=True,
+    sidecar_override=None,
+    append_manifest=True,
+):
+    out_dir = Path(root) / host / theme
+    out_dir.mkdir(parents=True, exist_ok=True)
+    w, h = logical_size
+    px_w = int(round(w * scale))
+    px_h = int(round(h * scale))
+    png_path = out_dir / f"{state}.png"
+    if write_png:
+        img = make_synthetic_frame(w, h, theme, state, host)
+        if (px_w, px_h) != (w, h):
+            img = img.resize((px_w, px_h), Image.NEAREST)
+        img.save(png_path)
+    a11y_doc = make_synthetic_a11y(host, state) if a11y is None else a11y
+    a11y_path = out_dir / f"{state}.a11y.json"
+    if a11y_doc is not None:
+        a11y_path.write_text(json.dumps(a11y_doc))
+    if cursor is None:
+        cursor = "text" if (host == "gtk" and state == "rename-editor") else ("default" if host == "gtk" else "unavailable")
+    if menu_popup_mapped is None:
+        menu_popup_mapped = state == "blend-menu-open"
+    if rename_focused is None and state == "rename-editor":
+        rename_focused = True
+    if rename_editable is None and state == "rename-editor":
+        rename_editable = True
+    blend_x = 1036 if host == "gtk" else 1035
+    blend_y = 462 if host == "gtk" else 464
+    blend_w = 112 if host == "gtk" else 113
+    meta = {
+        "run_id": run_id,
+        "state": state,
+        "host": host,
+        "theme": theme,
+        "scale": scale,
+        "logical_size": [w, h],
+        "fixture": fixture,
+        "brush_preset": brush_preset,
+        "png": str(png_path),
+        "a11y": str(a11y_path),
+        "a11y_ok": a11y_ok,
+        "panels": {"Layers": [1030, 420, 242, 365]},
+        "menu_popup_mapped": menu_popup_mapped,
+        "cursor": cursor,
+        "status": status,
+        "exists": png_path.is_file(),
+    }
+    if state == "blend-menu-open":
+        meta["opener_rect"] = [blend_x, blend_y, blend_w, 26]
+        meta["popup_rect"] = [blend_x, blend_y + 28, 180, 120]
+        meta["target_rect"] = meta["popup_rect"]
+    elif state == "rename-editor":
+        meta["opener_rect"] = [1124, 532, 110, 18]
+        meta["rename_rect"] = [1122, 530, 120, 24]
+        meta["target_rect"] = meta["rename_rect"]
+        meta["rename_focused"] = rename_focused
+        meta["rename_editable"] = rename_editable
+    if write_sidecar:
+        sidecar_doc = dict(meta)
+        if sidecar_override:
+            sidecar_doc.update(sidecar_override)
+        (out_dir / f"{state}.meta.json").write_text(json.dumps(sidecar_doc))
+    if append_manifest:
+        with (out_dir / "manifest.jsonl").open("a") as handle:
+            handle.write(json.dumps(meta) + "\n")
+    return meta
+
+
 def make_synthetic_frame(width, height, theme, state, host):
     dark = theme == "dark"
     bg = (51, 51, 51) if dark else (184, 184, 184)
@@ -259,13 +351,13 @@ class StateAndConfigTests(unittest.TestCase):
         )
 
     def test_isolated_environment_and_matched_configs(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _scratch_dir() as tmp:
             root = Path(tmp)
             session = root / "session"
             ini_path, fc_path = parity.prepare_session_files(session, "dark")
             ini = ini_path.read_text()
             self.assertIn("gtk-theme-name=Adwaita", ini)
-            self.assertIn("gtk-application-prefer-dark-theme=1", ini)
+            self.assertNotIn("gtk-application-prefer-dark-theme", ini)
             self.assertIn("gtk-font-name=Adwaita Sans 11", ini)
             self.assertIn("gtk-enable-animations=0", ini)
             fc = fc_path.read_text()
@@ -294,6 +386,8 @@ class StateAndConfigTests(unittest.TestCase):
                 session_dir=session,
                 executable=root / "parity_capture",
                 base_env=dirty_env,
+                run_id="run-iso-42",
+                reduced_motion=True,
             )
             self.assertNotIn("DISPLAY", env)
             self.assertNotIn("WAYLAND_DISPLAY", env)
@@ -306,9 +400,11 @@ class StateAndConfigTests(unittest.TestCase):
             self.assertEqual(env["XDG_CONFIG_HOME"], str(session / "config"))
             self.assertEqual(env["GTK_A11Y"], "atspi")
             self.assertEqual(env["CAPY_PARITY_STATES"], "default,blend-menu-open")
+            self.assertEqual(env["CAPY_PARITY_RUN_ID"], "run-iso-42")
+            self.assertEqual(env["CAPY_PARITY_REDUCED_MOTION"], "1")
 
     def test_extract_cargo_test_executable(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _scratch_dir() as tmp:
             exe = Path(tmp) / "parity_capture-1234"
             exe.write_bytes(b"")
             messages = "\n".join(
@@ -341,7 +437,39 @@ class A11yAndMetricTests(unittest.TestCase):
             nodes_rename = make_synthetic_a11y(host, "rename-editor")["nodes"]
             rename = parity_a11y.select_node(nodes_rename, "rename-entry")
             self.assertTrue(rename["found"])
+            self.assertTrue(rename["focused"])
+            self.assertTrue(rename["editable"])
             self.assertEqual(rename["bounds"], [1122.0, 530.0, 120.0, 24.0])
+
+        gtk_toolbar = [
+            {
+                "path": [0, 0],
+                "role": "push button",
+                "name": "Pen (P)",
+                "id": "",
+                "states": ["visible", "showing", "pressed"],
+                "window_bounds": [6, 48, 36, 36],
+            },
+            {
+                "path": [0, 1],
+                "role": "push button",
+                "name": "Pencil (P)",
+                "id": "",
+                "states": ["visible", "showing"],
+                "window_bounds": [44, 48, 36, 36],
+            },
+            {
+                "path": [0, 2],
+                "role": "push button",
+                "name": "G-Pen",
+                "id": "brush-1",
+                "states": ["visible", "showing"],
+                "window_bounds": [94, 92, 226, 54],
+            },
+        ]
+        self.assertEqual(parity_a11y.select_node(gtk_toolbar, "tool-pen")["name"], "Pen (P)")
+        self.assertEqual(parity_a11y.select_node(gtk_toolbar, "brush-gpen")["id"], "brush-1")
+        self.assertEqual(parity_a11y.select_node(gtk_toolbar, "active-brush")["name"], "G-Pen")
 
     def test_a11y_matching_deltas_missing_and_extra_nodes(self):
         gtk_a11y = make_synthetic_a11y("gtk", "default")
@@ -442,14 +570,322 @@ class A11yAndMetricTests(unittest.TestCase):
 
     def test_cursor_extraction_and_comparison(self):
         self.assertEqual(parity.extract_cursor({"cursor": "Pointer"}), "pointer")
+        self.assertEqual(parity.extract_cursor({"cursor": "left_ptr"}), "default")
         self.assertEqual(parity.extract_cursor({"cursor": None}, {"picked_ancestry": [{"cursor": None}, {"cursor": "text"}]}), "text")
-        self.assertEqual(parity.extract_cursor({"cursor": "none (per-control; capture excludes compositor cursor)"}), "unknown")
-        self.assertEqual(parity.compare_cursors("pointer", "pointer"), {"gtk": "pointer", "gpu": "pointer", "matched": True})
-        self.assertEqual(parity.compare_cursors("text", "default"), {"gtk": "text", "gpu": "default", "matched": False})
-        self.assertEqual(parity.compare_cursors("default", "unknown"), {"gtk": "default", "gpu": "unknown", "matched": None})
+        self.assertEqual(parity.extract_cursor({"cursor": "none (per-control; capture excludes compositor cursor)"}), "unavailable")
+        self.assertEqual(
+            parity.compare_cursors("pointer", "pointer"),
+            {
+                "expected": None,
+                "gtk": "pointer",
+                "gpu": "pointer",
+                "gtk_matches_expected": None,
+                "gpu_matches_expected": None,
+                "hosts_match": True,
+                "matched": True,
+                "status": "matched",
+            },
+        )
+        self.assertEqual(
+            parity.compare_cursors("pointer", "pointer", expected_cursor="default"),
+            {
+                "expected": "default",
+                "gtk": "pointer",
+                "gpu": "pointer",
+                "gtk_matches_expected": False,
+                "gpu_matches_expected": False,
+                "hosts_match": True,
+                "matched": False,
+                "status": "mismatch",
+            },
+        )
+        self.assertEqual(
+            parity.compare_cursors("default", "default", expected_cursor="default"),
+            {
+                "expected": "default",
+                "gtk": "default",
+                "gpu": "default",
+                "gtk_matches_expected": True,
+                "gpu_matches_expected": True,
+                "hosts_match": True,
+                "matched": True,
+                "status": "matched",
+            },
+        )
+        self.assertEqual(
+            parity.compare_cursors("text", "default", expected_cursor="text"),
+            {
+                "expected": "text",
+                "gtk": "text",
+                "gpu": "default",
+                "gtk_matches_expected": True,
+                "gpu_matches_expected": False,
+                "hosts_match": False,
+                "matched": False,
+                "status": "mismatch",
+            },
+        )
+        self.assertEqual(
+            parity.compare_cursors("default", "unknown", expected_cursor="default"),
+            {
+                "expected": "default",
+                "gtk": "default",
+                "gpu": "unavailable",
+                "gtk_matches_expected": True,
+                "gpu_matches_expected": None,
+                "hosts_match": None,
+                "matched": None,
+                "status": "unavailable",
+            },
+        )
+
+    def test_match_a11y_nodes_missing_both_and_truncated_report_unavailable_incomplete(self):
+        missing_both = parity.match_a11y_nodes(None, None)
+        self.assertFalse(missing_both["available"])
+        self.assertFalse(missing_both["complete"])
+        self.assertEqual(missing_both["status"], "unavailable")
+        self.assertIsNone(missing_both["matched_count"])
+        self.assertIsNone(missing_both["missing_on_gpu_count"])
+        self.assertIsNone(missing_both["max_abs_delta"])
+        self.assertIsNone(missing_both["layers_scope"]["max_abs_delta"])
+
+        gtk_a11y = make_synthetic_a11y("gtk", "default")
+        missing_gpu = parity.match_a11y_nodes(gtk_a11y, None)
+        self.assertFalse(missing_gpu["available"])
+        self.assertFalse(missing_gpu["complete"])
+        self.assertIsNone(missing_gpu["max_abs_delta"])
+
+        gpu_truncated = make_synthetic_a11y("gpu", "default")
+        gpu_truncated["truncated"] = True
+        trunc_report = parity.match_a11y_nodes(gtk_a11y, gpu_truncated)
+        self.assertTrue(trunc_report["available"])
+        self.assertTrue(trunc_report["truncated"])
+        self.assertFalse(trunc_report["complete"])
+        self.assertEqual(trunc_report["status"], "truncated")
+
+    def test_match_a11y_nodes_duplicate_name_multiplicity_mismatch_2_vs_1(self):
+        panel_rect = [1030.0, 420.0, 242.0, 365.0]
+        gtk_a11y = {
+            "pid": 1000,
+            "found": True,
+            "truncated": False,
+            "nodes": [
+                {
+                    "path": [0, 1],
+                    "role": "push button",
+                    "name": "Duplicate action",
+                    "id": "",
+                    "states": ["visible", "showing"],
+                    "window_bounds": [1040, 460, 40, 24],
+                    "actions": ["click"],
+                },
+                {
+                    "path": [0, 2],
+                    "role": "push button",
+                    "name": "Duplicate action",
+                    "id": "",
+                    "states": ["visible", "showing"],
+                    "window_bounds": [1040, 500, 40, 24],
+                    "actions": ["click"],
+                },
+            ],
+        }
+        gpu_a11y = {
+            "pid": 2000,
+            "found": True,
+            "truncated": False,
+            "nodes": [
+                {
+                    "path": [0, 1],
+                    "role": "push button",
+                    "name": "Duplicate action",
+                    "id": "",
+                    "states": ["visible", "showing"],
+                    "window_bounds": [1040, 460, 40, 24],
+                    "actions": ["click"],
+                },
+            ],
+        }
+        report = parity.match_a11y_nodes(gtk_a11y, gpu_a11y, panel_rect, panel_rect)
+        self.assertEqual(report["matched_count"], 0)
+        self.assertEqual(report["ambiguous_count"], 1)
+        self.assertEqual(report["multiplicity_mismatch_count"], 1)
+        self.assertEqual(report["ambiguous_missing_on_gpu_count"], 1)
+        self.assertEqual(report["total_missing_on_gpu_count"], 1)
+        self.assertIsNone(report["max_abs_delta"])
+        entry = report["ambiguous"][0]
+        self.assertEqual(entry["gtk_count"], 2)
+        self.assertEqual(entry["gpu_count"], 1)
+        self.assertEqual(entry["count_delta"], -1)
+        self.assertEqual(entry["multiplicity"], "2 vs 1")
+        self.assertEqual(entry["missing_count"], 1)
+        self.assertEqual(entry["extra_count"], 0)
+        self.assertTrue(entry["in_layers"])
+
+    def test_text_baseline_shift_inside_same_outer_rect_is_detected(self):
+        outer = [100, 100, 120, 28]
+        gtk_img = Image.new("RGB", (320, 240), (237, 237, 237))
+        gpu_img = Image.new("RGB", (320, 240), (237, 237, 237))
+        ImageDraw.Draw(gtk_img).rectangle([110, 108, 178, 117], fill=(46, 46, 50))
+        ImageDraw.Draw(gpu_img).rectangle([110, 111, 178, 120], fill=(46, 46, 50))
+
+        gtk_a11y = {
+            "found": True,
+            "truncated": False,
+            "nodes": [
+                {
+                    "path": [0, 1, 0],
+                    "role": "label",
+                    "name": "Normal",
+                    "text": "Normal",
+                    "states": ["visible", "showing"],
+                    "window_bounds": outer,
+                }
+            ],
+        }
+        gpu_a11y = {
+            "found": True,
+            "truncated": False,
+            "nodes": [
+                {
+                    "path": [0, 1, 0],
+                    "role": "label",
+                    "name": "Normal",
+                    "text": "Normal",
+                    "states": ["visible", "showing"],
+                    "window_bounds": outer,
+                }
+            ],
+        }
+        panel_rect = [80.0, 80.0, 200.0, 140.0]
+
+        meta_only = parity.match_text_extents(gtk_a11y, gpu_a11y, None, None, panel_rect, panel_rect)
+        self.assertEqual(len(meta_only), 1)
+        self.assertFalse(meta_only[0]["has_text_extents"])
+        self.assertEqual(meta_only[0]["gtk_extents_kind"], "outer_widget_only")
+
+        raster_matches = parity.match_text_extents(
+            gtk_a11y,
+            gpu_a11y,
+            None,
+            None,
+            panel_rect,
+            panel_rect,
+            gtk_img=gtk_img,
+            gpu_img=gpu_img,
+            scale=1.0,
+            theme="light",
+        )
+        self.assertEqual(len(raster_matches), 1)
+        row = raster_matches[0]
+        self.assertTrue(row["has_text_extents"])
+        self.assertEqual(row["outer_delta"]["dy"], 0.0)
+        self.assertEqual(row["ink_delta"]["dy"], 3.0)
+        self.assertEqual(row["baseline_dy"], 3.0)
+
+    def test_identical_labels_exchanging_positions_are_detected(self):
+        panel_rect = [1030.0, 420.0, 242.0, 365.0]
+        gtk_a11y = {
+            "found": True,
+            "truncated": False,
+            "nodes": [
+                {
+                    "path": [0, 1, 0],
+                    "role": "label",
+                    "name": "Normal",
+                    "text": "Normal",
+                    "states": ["visible", "showing"],
+                    "window_bounds": [1048, 480, 72, 20],
+                    "text_bounds": [1050, 482, 64, 16],
+                },
+                {
+                    "path": [0, 1, 1],
+                    "role": "label",
+                    "name": "Normal",
+                    "text": "Normal",
+                    "states": ["visible", "showing"],
+                    "window_bounds": [1048, 540, 72, 20],
+                    "text_bounds": [1050, 542, 64, 16],
+                },
+            ],
+        }
+        gpu_a11y = {
+            "found": True,
+            "truncated": False,
+            "nodes": [
+                {
+                    "path": [0, 1, 0],
+                    "role": "label",
+                    "name": "Normal",
+                    "text": "Normal",
+                    "states": ["visible", "showing"],
+                    "window_bounds": [1048, 540, 72, 20],
+                    "text_bounds": [1050, 542, 64, 16],
+                },
+                {
+                    "path": [0, 1, 1],
+                    "role": "label",
+                    "name": "Normal",
+                    "text": "Normal",
+                    "states": ["visible", "showing"],
+                    "window_bounds": [1048, 480, 72, 20],
+                    "text_bounds": [1050, 482, 64, 16],
+                },
+            ],
+        }
+        matches = parity.match_text_extents(gtk_a11y, gpu_a11y, None, None, panel_rect, panel_rect)
+        normal_rows = [row for row in matches if row["text"] == "Normal"]
+        self.assertEqual(len(normal_rows), 2)
+        dys = sorted(row["delta"]["dy"] for row in normal_rows)
+        self.assertEqual(dys, [-60.0, 60.0])
+        self.assertTrue(all(row["position_swapped"] for row in normal_rows))
+
+    def test_flat_fill_one_channel_change_is_detected_while_edge_tolerance_is_separate(self):
+        flat_a = Image.new("RGB", (60, 60), (237, 237, 237))
+        flat_b = Image.new("RGB", (60, 60), (236, 237, 237))
+        diff = parity.compute_image_diff(flat_a, flat_b, channel_tolerance=2)
+        self.assertEqual(diff["tolerated_diff_pixels"], 0)
+        self.assertGreater(diff["flat_diff_pixels"], 0)
+        self.assertEqual(diff["flat_max_channel_error"], 1)
+        self.assertFalse(diff["flat_exact_match"])
+        self.assertEqual(diff["effective_diff_pixels"], diff["flat_diff_pixels"])
+
+        sample_a = parity.sample_interior_mode(flat_a, [0, 0, 60, 60], 1.0)
+        sample_b = parity.sample_interior_mode(flat_b, [0, 0, 60, 60], 1.0)
+        color_cmp = parity.compare_color_samples(sample_a, sample_b)
+        self.assertEqual(color_cmp["delta_rgb"], [-1, 0, 0])
+        self.assertEqual(color_cmp["max_channel_delta"], 1)
+        self.assertFalse(color_cmp["exact_match"])
+
+        edge_a = Image.new("RGB", (60, 60), (237, 237, 237))
+        edge_b = Image.new("RGB", (60, 60), (237, 237, 237))
+        ImageDraw.Draw(edge_a).rectangle([30, 0, 59, 59], fill=(40, 40, 40))
+        ImageDraw.Draw(edge_b).rectangle([30, 0, 59, 59], fill=(40, 40, 40))
+        for y in range(60):
+            edge_a.putpixel((29, y), (140, 140, 140))
+            edge_b.putpixel((29, y), (141, 140, 140))
+        edge_diff = parity.compute_image_diff(edge_a, edge_b, channel_tolerance=2)
+        self.assertEqual(edge_diff["flat_diff_pixels"], 0)
+        self.assertTrue(edge_diff["flat_exact_match"])
+        self.assertEqual(edge_diff["edge_exact_diff_pixels"], 60)
+        self.assertEqual(edge_diff["edge_tolerated_diff_pixels"], 0)
+        self.assertEqual(edge_diff["effective_diff_pixels"], 0)
+
+    def test_popup_interior_probe_skips_gtk_shadow_margin(self):
+        gtk_img = Image.new("RGB", (1440, 900), (183, 183, 183))
+        gpu_img = Image.new("RGB", (1440, 900), (183, 183, 183))
+        ImageDraw.Draw(gtk_img).rectangle([1132, 0, 1280, 580], fill=(236, 236, 236))
+        ImageDraw.Draw(gpu_img).rectangle([1155, 75, 1350, 899], fill=(237, 237, 237))
+        gtk_sample = parity.sample_interior_mode(gtk_img, [1109.0, -25.0, 194.0, 615.0], 1.0)
+        gpu_sample = parity.sample_interior_mode(gpu_img, [1155.0, 75.0, 196.0, 825.0], 1.0)
+        cmp_res = parity.compare_color_samples(gtk_sample, gpu_sample)
+        self.assertEqual(gtk_sample["rgb"], [236, 236, 236])
+        self.assertEqual(gpu_sample["rgb"], [237, 237, 237])
+        self.assertEqual(cmp_res["delta_rgb"], [1, 1, 1])
+        self.assertFalse(cmp_res["exact_match"])
 
     def test_pair_sheet_handles_equal_and_mismatched_dimensions(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _scratch_dir() as tmp:
             root = Path(tmp)
             a = Image.new("RGB", (40, 20), (10, 20, 30))
             b = Image.new("RGB", (40, 20), (10, 25, 30))
@@ -469,29 +905,12 @@ class A11yAndMetricTests(unittest.TestCase):
 
 class EndToEndOfflineCliTests(unittest.TestCase):
     def test_compare_only_generates_pairs_crops_and_reports_for_chunk1_states(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _scratch_dir() as tmp:
             root = Path(tmp)
             for host in ("gtk", "gpu"):
                 for theme in ("light", "dark"):
-                    out_dir = root / host / theme
-                    out_dir.mkdir(parents=True)
                     for state in parity.DEFAULT_STATES:
-                        img = make_synthetic_frame(1280, 800, theme, state, host)
-                        img.save(out_dir / f"{state}.png")
-                        a11y = make_synthetic_a11y(host, state)
-                        (out_dir / f"{state}.a11y.json").write_text(json.dumps(a11y))
-                        cursor = "text" if (host == "gtk" and state == "rename-editor") else ("default" if host == "gtk" else "unknown")
-                        meta = {
-                            "state": state,
-                            "host": host,
-                            "theme": theme,
-                            "scale": 1,
-                            "logical_size": [1280, 800],
-                            "panels": {"Layers": [1030, 420, 242, 365]},
-                            "cursor": cursor,
-                            "status": "captured",
-                        }
-                        (out_dir / f"{state}.meta.json").write_text(json.dumps(meta))
+                        write_synthetic_capture_cell(root, host, theme, state, run_id="run-e2e-1")
 
             extra_gtk = root / "gtk" / "light"
             make_synthetic_frame(1280, 800, "light", "default", "gtk").save(extra_gtk / "hovered-layer-row.png")
@@ -501,11 +920,14 @@ class EndToEndOfflineCliTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             summary = json.loads(proc.stdout)
+            self.assertTrue(summary["acquisition_complete"])
+            self.assertEqual(summary["run_id"], "run-e2e-1")
             self.assertEqual(summary["pair_count"], 10)
             self.assertEqual(summary["gtk_only_count"], 1)
             self.assertEqual(summary["gpu_only_count"], 0)
+            self.assertIsNotNone(summary["max_bounds_delta"])
 
             report_json = json.loads((root / "report.json").read_text())
             report_md = (root / "report.md").read_text()
@@ -520,14 +942,184 @@ class EndToEndOfflineCliTests(unittest.TestCase):
                     self.assertTrue((root / "pairs" / f"{theme}-{state}.png").is_file())
                     self.assertTrue((root / "pairs" / f"{theme}-{state}-diff.png").is_file())
                     self.assertTrue((root / "pairs" / "crops" / f"{theme}-{state}-layers.png").is_file())
+                self.assertTrue((root / "pairs" / "crops" / f"{theme}-blend-menu-open-opener.png").is_file())
+                self.assertTrue((root / "pairs" / "crops" / f"{theme}-blend-menu-open-menu.png").is_file())
 
             by_key = {(p["theme"], p["state"]): p for p in report_json["pairs"]}
             blend_dark = by_key[("dark", "blend-menu-open")]
+            self.assertIsNotNone(blend_dark["opener_crop"])
+            self.assertIsNotNone(blend_dark["menu_crop"])
+            self.assertNotEqual(blend_dark["opener_crop"]["gtk_rect"], blend_dark["menu_crop"]["gtk_rect"])
             self.assertIsNotNone(blend_dark["role_colors"]["popup_surface"]["delta_e"])
             self.assertGreater(blend_dark["role_colors"]["popup_surface"]["delta_e"], 1.0)
             rename_light = by_key[("light", "rename-editor")]
-            self.assertEqual(rename_light["cursor"], {"gtk": "text", "gpu": "unknown", "matched": None})
+            self.assertEqual(rename_light["cursor"]["expected"], "text")
+            self.assertEqual(rename_light["cursor"]["gtk"], "text")
+            self.assertEqual(rename_light["cursor"]["gpu"], "unavailable")
+            self.assertEqual(rename_light["cursor"]["status"], "unavailable")
+            self.assertIsNone(rename_light["cursor"]["matched"])
             self.assertIsNotNone(rename_light["role_colors"]["rename_input_fill"]["gtk"])
+
+    def test_compare_only_absent_capture_dir_exits_nonzero_and_reports_unavailable_bounds(self):
+        with _scratch_dir() as tmp:
+            absent = Path(tmp) / "does-not-exist"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "parity.py"),
+                    "--compare-only",
+                    str(absent),
+                    "--states",
+                    "blend-menu-open",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(absent.exists())
+            summary = json.loads(proc.stdout)
+            self.assertFalse(summary["acquisition_complete"])
+            self.assertEqual(summary["pair_count"], 0)
+            self.assertEqual(summary["missing_both_count"], 2)
+            self.assertEqual(summary["missing_cell_count"], 4)
+            self.assertIsNone(summary["max_bounds_delta"])
+
+    def test_stale_output_dir_skipped_manifest_overrides_prior_captured_sidecar(self):
+        with _scratch_dir() as tmp:
+            root = Path(tmp)
+            write_synthetic_capture_cell(root, "gtk", "light", "blend-menu-open", run_id="run-old")
+            write_synthetic_capture_cell(root, "gpu", "light", "blend-menu-open", run_id="run-new")
+            gtk_dir = root / "gtk" / "light"
+            skipped_row = {
+                "run_id": "run-new",
+                "state": "blend-menu-open",
+                "host": "gtk",
+                "theme": "light",
+                "scale": 1,
+                "logical_size": [1280, 800],
+                "fixture": "none",
+                "status": "skipped",
+                "exists": True,
+            }
+            with (gtk_dir / "manifest.jsonl").open("a") as handle:
+                handle.write(json.dumps(skipped_row) + "\n")
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "parity.py"),
+                    "--compare-only",
+                    str(root),
+                    "--themes",
+                    "light",
+                    "--states",
+                    "blend-menu-open",
+                    "--run-id",
+                    "run-new",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            summary = json.loads(proc.stdout)
+            self.assertFalse(summary["acquisition_complete"])
+            self.assertEqual(summary["pair_count"], 0)
+            self.assertEqual(summary["skipped_cell_count"], 1)
+            self.assertEqual(summary["stale_cell_count"], 1)
+            self.assertIsNone(summary["max_bounds_delta"])
+
+    def test_mismatched_scale_between_gtk_and_gpu_fails_acquisition(self):
+        with _scratch_dir() as tmp:
+            root = Path(tmp)
+            write_synthetic_capture_cell(root, "gtk", "light", "default", run_id="run-scale", scale=1)
+            write_synthetic_capture_cell(root, "gpu", "light", "default", run_id="run-scale", scale=2)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "parity.py"),
+                    "--compare-only",
+                    str(root),
+                    "--themes",
+                    "light",
+                    "--states",
+                    "default",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            summary = json.loads(proc.stdout)
+            self.assertFalse(summary["acquisition_complete"])
+            self.assertEqual(summary["pair_failure_count"], 1)
+            self.assertTrue(any("scale_mismatch" in issue for issue in summary["acquisition_issues"]))
+
+    def test_truncated_a11y_brush_mismatch_and_pressed_popup_fail_acquisition(self):
+        with _scratch_dir() as tmp:
+            root_trunc = Path(tmp) / "trunc"
+            write_synthetic_capture_cell(root_trunc, "gtk", "light", "default", run_id="run-t")
+            trunc_a11y = make_synthetic_a11y("gpu", "default")
+            trunc_a11y["truncated"] = True
+            write_synthetic_capture_cell(root_trunc, "gpu", "light", "default", run_id="run-t", a11y=trunc_a11y)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "parity.py"),
+                    "--compare-only",
+                    str(root_trunc),
+                    "--themes",
+                    "light",
+                    "--states",
+                    "default",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            summary = json.loads(proc.stdout)
+            self.assertFalse(summary["acquisition_complete"])
+            self.assertEqual(summary["truncated_cell_count"], 1)
+
+            root_brush = Path(tmp) / "brush"
+            write_synthetic_capture_cell(root_brush, "gtk", "light", "default", run_id="run-b", brush_preset="Pencil")
+            write_synthetic_capture_cell(root_brush, "gpu", "light", "default", run_id="run-b", brush_preset="G-Pen")
+            proc_b = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "parity.py"),
+                    "--compare-only",
+                    str(root_brush),
+                    "--themes",
+                    "light",
+                    "--states",
+                    "default",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc_b.returncode, 0)
+            summary_b = json.loads(proc_b.stdout)
+            self.assertTrue(any("brush_mismatch" in issue for issue in summary_b["acquisition_issues"]))
+
+            root_pressed = Path(tmp) / "pressed"
+            write_synthetic_capture_cell(root_pressed, "gtk", "light", "pressed", run_id="run-p", menu_popup_mapped=False)
+            write_synthetic_capture_cell(root_pressed, "gpu", "light", "pressed", run_id="run-p", menu_popup_mapped=True)
+            proc_p = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS_DIR / "parity.py"),
+                    "--compare-only",
+                    str(root_pressed),
+                    "--themes",
+                    "light",
+                    "--states",
+                    "pressed",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc_p.returncode, 0)
+            summary_p = json.loads(proc_p.stdout)
+            self.assertTrue(any("unexpected_popup_mapped" in issue for issue in summary_p["acquisition_issues"]))
 
     def test_list_states_cli_outputs_valid_json(self):
         proc = subprocess.run(

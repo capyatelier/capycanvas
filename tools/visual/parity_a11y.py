@@ -42,18 +42,65 @@ def normalize_role(role):
     return aliases.get(value, value)
 
 
-def _node_result(node):
+def _node_result(node, extra=None):
     bounds = [float(v) for v in node["window_bounds"]]
-    return {
+    states = list(node.get("states") or [])
+    result = {
         "found": True,
         "name": node.get("name") or "",
         "role": node.get("role") or "",
         "id": node.get("id") or "",
         "bounds": bounds,
         "center": center_of(bounds),
-        "states": node.get("states") or [],
+        "states": states,
+        "focused": "focused" in states,
+        "editable": "editable" in states,
         "actions": node.get("actions") or [],
         "text": node.get("text"),
+    }
+    if extra:
+        result.update(extra)
+    return result
+
+
+def a11y_completeness(a11y_doc):
+    if not isinstance(a11y_doc, dict):
+        return {
+            "available": False,
+            "found": False,
+            "truncated": False,
+            "node_count": 0,
+            "complete": False,
+            "reason": "missing",
+        }
+    found = a11y_doc.get("found") is not False
+    truncated = bool(a11y_doc.get("truncated"))
+    nodes = a11y_doc.get("nodes")
+    if not found:
+        return {
+            "available": False,
+            "found": False,
+            "truncated": truncated,
+            "node_count": 0,
+            "complete": False,
+            "reason": "not_found",
+        }
+    if not isinstance(nodes, list):
+        return {
+            "available": False,
+            "found": True,
+            "truncated": truncated,
+            "node_count": 0,
+            "complete": False,
+            "reason": "missing_nodes",
+        }
+    return {
+        "available": True,
+        "found": True,
+        "truncated": truncated,
+        "node_count": len(nodes),
+        "complete": not truncated,
+        "reason": "truncated" if truncated else "ok",
     }
 
 
@@ -224,11 +271,11 @@ def select_node(nodes, query_kind):
         return _node_result(row)
 
     if query_kind == "blend-menu":
+        items = [n for n in visible if normalize_role(n.get("role")) == "menuitem"]
         menus = [n for n in visible if normalize_role(n.get("role")) == "menu"]
         if menus:
             menus.sort(key=lambda n: n["window_bounds"][2] * n["window_bounds"][3], reverse=True)
-            return _node_result(menus[0])
-        items = [n for n in visible if normalize_role(n.get("role")) == "menuitem"]
+            return _node_result(menus[0], {"menu_item_count": len(items)})
         if items:
             x0 = min(n["window_bounds"][0] for n in items)
             y0 = min(n["window_bounds"][1] for n in items)
@@ -243,8 +290,11 @@ def select_node(nodes, query_kind):
                 "bounds": bounds,
                 "center": center_of(bounds),
                 "states": ["showing", "visible"],
+                "focused": False,
+                "editable": False,
                 "actions": [],
                 "text": None,
+                "menu_item_count": len(items),
             }
         return {"found": False}
 
@@ -256,12 +306,75 @@ def select_node(nodes, query_kind):
             role = normalize_role(node.get("role"))
             nid = (node.get("id") or "").strip().casefold()
             name = (node.get("name") or "").strip().casefold()
+            states = set(node.get("states") or [])
             if role == "text" and nid != "layer-opacity" and "opacity" not in name:
-                priority = 0 if ("rename" in nid or "rename" in name or "focused" in (node.get("states") or [])) else 1
+                if "focused" in states and "editable" in states:
+                    priority = 0
+                elif "rename" in nid or "rename" in name or "focused" in states:
+                    priority = 1
+                else:
+                    priority = 2
                 entries.append((priority, node))
         if entries:
             entries.sort(key=lambda item: (item[0], item[1]["window_bounds"][1]))
             return _node_result(entries[0][1])
+        return {"found": False}
+
+    if query_kind == "tool-pen":
+        candidates = []
+        for node in visible:
+            if normalize_role(node.get("role")) != "button":
+                continue
+            name = (node.get("name") or "").strip().casefold()
+            if name == "pen" or name.startswith("pen (") or name.startswith("pen ·"):
+                candidates.append((0 if node["window_bounds"][0] < 100 else 1, node))
+        if candidates:
+            candidates.sort(key=lambda item: (item[0], item[1]["window_bounds"][1], item[1]["window_bounds"][0]))
+            return _node_result(candidates[0][1])
+        return {"found": False}
+
+    if query_kind == "brush-gpen":
+        candidates = []
+        for node in visible:
+            role = normalize_role(node.get("role"))
+            nid = (node.get("id") or "").strip().casefold()
+            name = (node.get("name") or "").strip().casefold()
+            if nid == "brush-1" and role == "button":
+                candidates.append((0, node))
+            elif role == "button" and name == "g-pen":
+                candidates.append((1, node))
+            elif role == "label" and name == "g-pen":
+                candidates.append((2, node))
+        if candidates:
+            candidates.sort(key=lambda item: (item[0], item[1]["window_bounds"][1], item[1]["window_bounds"][0]))
+            return _node_result(candidates[0][1])
+        return {"found": False}
+
+    if query_kind == "active-brush":
+        pen_tool = select_node(visible, "tool-pen")
+        gpen_node = select_node(visible, "brush-gpen")
+        if pen_tool.get("found") and "pressed" in (pen_tool.get("states") or []) and gpen_node.get("found"):
+            return {
+                "found": True,
+                "name": "G-Pen",
+                "role": gpen_node.get("role") or "button",
+                "id": gpen_node.get("id") or "",
+                "bounds": gpen_node["bounds"],
+                "center": gpen_node["center"],
+                "states": gpen_node.get("states") or [],
+                "focused": False,
+                "editable": False,
+                "actions": gpen_node.get("actions") or [],
+                "text": "G-Pen",
+            }
+        for node in visible:
+            role = normalize_role(node.get("role"))
+            states = set(node.get("states") or [])
+            if role == "button" and "pressed" in states and node["window_bounds"][0] < 100:
+                raw_name = (node.get("name") or "").strip()
+                clean = raw_name.split(" (", 1)[0].split(" ·", 1)[0].strip()
+                if clean:
+                    return _node_result(node, {"name": clean, "text": clean})
         return {"found": False}
 
     raise ValueError(f"Unknown query kind: {query_kind}")
@@ -308,7 +421,7 @@ def enable_atspi_bus(timeout_secs=8.0):
             time.sleep(0.05)
 
 
-def collect_atspi_tree(pid, wait_secs=5.0, max_nodes=10000, max_depth=60):
+def collect_atspi_tree(pid, wait_secs=5.0, max_nodes=10000, max_depth=60, include_text_bounds=True):
     import gi
 
     gi.require_version("Atspi", "2.0")
@@ -360,24 +473,40 @@ def collect_atspi_tree(pid, wait_secs=5.0, max_nodes=10000, max_depth=60):
             role = safe(node.get_role_name)
             attrs = safe(node.get_attributes, {})
             states = safe(lambda: [s.value_nick for s in node.get_state_set().get_states()], [])
+            window_bounds = get_bounds(Atspi.CoordType.WINDOW)
+            screen_bounds = get_bounds(Atspi.CoordType.SCREEN)
+            showing = "visible" in states and "showing" in states and valid_bounds(window_bounds)
 
             text = None
             text_bounds = None
-            if safe(node.is_text, False):
-                count = safe(node.get_character_count, 0) or 0
+            if include_text_bounds and showing and safe(node.is_text, False):
+                text_iface = safe(node.get_text_iface)
+                count = (
+                    safe(lambda: text_iface.get_character_count(), 0)
+                    if text_iface is not None
+                    else safe(node.get_character_count, 0)
+                ) or 0
                 if count > 0:
                     clipped = min(count, 1000)
-                    text = safe(lambda: node.get_text(0, clipped))
-                    ext = safe(lambda: node.get_range_extents(0, min(count, 500), Atspi.CoordType.WINDOW))
+                    if text_iface is not None:
+                        text = safe(lambda: text_iface.get_text(0, clipped))
+                        ext = safe(lambda: text_iface.get_range_extents(0, min(count, 500), Atspi.CoordType.WINDOW))
+                    else:
+                        text = safe(lambda: Atspi.Text.get_text(node, 0, clipped))
+                        ext = safe(lambda: Atspi.Text.get_range_extents(node, 0, min(count, 500), Atspi.CoordType.WINDOW))
                     if ext is not None and ext.width > 0 and ext.height > 0:
                         text_bounds = [ext.x, ext.y, ext.width, ext.height]
 
             value = safe(node.get_current_value) if safe(node.is_value, False) else None
-            actions = (
-                safe(lambda: [node.get_action_name(i) for i in range(node.get_n_actions())], [])
-                if safe(node.is_action, False)
-                else []
-            )
+            actions = []
+            if safe(node.is_action, False):
+                action_iface = safe(node.get_action_iface)
+                if action_iface is not None:
+                    n_actions = safe(action_iface.get_n_actions, 0) or 0
+                    actions = safe(lambda: [action_iface.get_action_name(i) for i in range(n_actions)], [])
+                else:
+                    n_actions = safe(node.get_n_actions, 0) or 0
+                    actions = safe(lambda: [Atspi.Action.get_action_name(node, i) for i in range(n_actions)], [])
 
             rows.append(
                 {
@@ -388,8 +517,8 @@ def collect_atspi_tree(pid, wait_secs=5.0, max_nodes=10000, max_depth=60):
                     "id": safe(node.get_accessible_id),
                     "attributes": attrs,
                     "states": states,
-                    "window_bounds": get_bounds(Atspi.CoordType.WINDOW),
-                    "screen_bounds": get_bounds(Atspi.CoordType.SCREEN),
+                    "window_bounds": window_bounds,
+                    "screen_bounds": screen_bounds,
                     "value": value,
                     "text": text,
                     "text_bounds": text_bounds,
@@ -397,7 +526,10 @@ def collect_atspi_tree(pid, wait_secs=5.0, max_nodes=10000, max_depth=60):
                 }
             )
 
-            child_count = min(safe(node.get_child_count, 0) or 0, 2000)
+            raw_child_count = safe(node.get_child_count, 0) or 0
+            if raw_child_count > 2000:
+                truncated = True
+            child_count = min(raw_child_count, 2000)
             for idx in range(child_count):
                 visit(safe(lambda i=idx: node.get_child_at_index(i)), path + [idx], depth + 1)
 
@@ -440,15 +572,16 @@ def main(argv=None):
         return 0
 
     if args.command == "dump":
-        tree = collect_atspi_tree(args.pid, wait_secs=args.wait)
+        tree = collect_atspi_tree(args.pid, wait_secs=args.wait, include_text_bounds=True)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(tree, indent=2) + "\n")
         print(f"AT-SPI pid={args.pid} nodes={tree['node_count']} found={tree['found']} truncated={tree['truncated']}")
-        return 0 if tree["found"] else 1
+        return 0 if (tree["found"] and not tree["truncated"]) else 1
 
     if args.command == "query":
-        tree = collect_atspi_tree(args.pid, wait_secs=args.wait)
+        tree = collect_atspi_tree(args.pid, wait_secs=args.wait, include_text_bounds=False)
         result = select_node(tree["nodes"], args.kind) if tree["found"] else {"found": False}
+        result["truncated"] = bool(tree["truncated"])
         print(json.dumps(result))
         return 0 if result.get("found") else 1
 

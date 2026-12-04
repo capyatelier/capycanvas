@@ -1,3 +1,4 @@
+use gtk::prelude::*;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,9 @@ struct RemoteInput {
 impl RemoteInput {
     fn new() -> Self {
         Self {
-            dir: PathBuf::from(std::env::var_os("LAYER_NATIVE_INPUT_DIR").expect("LAYER_NATIVE_INPUT_DIR")),
+            dir: PathBuf::from(
+                std::env::var_os("LAYER_NATIVE_INPUT_DIR").expect("LAYER_NATIVE_INPUT_DIR"),
+            ),
             step: 0,
             timeout: Duration::from_secs(60),
         }
@@ -48,7 +51,8 @@ impl RemoteInput {
         let index = self.step;
         let path = self.dir.join(format!("step-{index}.json"));
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&events).expect("serialize events")).expect("write step tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&events).expect("serialize events"))
+            .expect("write step tmp");
         std::fs::rename(&tmp, &path).expect("publish step");
         let done = self.dir.join(format!("done-{index}"));
         let deadline = Instant::now() + self.timeout;
@@ -65,9 +69,192 @@ impl RemoteInput {
     }
 }
 
+struct ReceiptConfig<'a> {
+    out_dir: &'a Path,
+    run_id: &'a str,
+    theme: &'a str,
+    width: u32,
+    height: u32,
+    scale: u32,
+    fixture: &'a str,
+    reduced_motion: bool,
+    brush_preset: &'a str,
+}
+
+struct StateReceipt<'a> {
+    state: &'a str,
+    layers_rect: Option<[f64; 4]>,
+    opener_rect: Option<[f64; 4]>,
+    popup_rect: Option<[f64; 4]>,
+    rename_rect: Option<[f64; 4]>,
+    target_rect: Option<[f64; 4]>,
+    target_name: Option<&'a str>,
+    point: Option<[f64; 2]>,
+    menu_popup_mapped: bool,
+    rename_focused: Option<bool>,
+    rename_editable: Option<bool>,
+    cursor: &'a str,
+    cursor_source: &'a str,
+    a11y_ok: bool,
+    status: &'a str,
+    step: &'a str,
+}
+
 fn parse_size(raw: &str) -> (u32, u32) {
     let (w, h) = raw.split_once('x').expect("CAPY_PARITY_SIZE WIDTHxHEIGHT");
     (w.parse().expect("width"), h.parse().expect("height"))
+}
+
+fn parse_env_bool(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(raw) => !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"),
+        Err(_) => default,
+    }
+}
+
+fn canonical_cursor_name(raw: Option<&str>) -> Option<&'static str> {
+    let cleaned = raw?.trim().to_ascii_lowercase();
+    match cleaned.as_str() {
+        "default" | "left_ptr" | "arrow" | "top_left_arrow" => Some("default"),
+        "none" | "blank" | "invisible" => Some("none"),
+        "pointer" | "hand" | "hand1" | "hand2" => Some("pointer"),
+        "text" | "xterm" | "ibeam" => Some("text"),
+        "crosshair" => Some("crosshair"),
+        "grab" => Some("grab"),
+        "grabbing" => Some("grabbing"),
+        "move" | "fleur" => Some("move"),
+        "zoom-in" => Some("zoom-in"),
+        "zoom-out" => Some("zoom-out"),
+        "col-resize" => Some("col-resize"),
+        "row-resize" => Some("row-resize"),
+        "ew-resize" | "sb_h_double_arrow" => Some("ew-resize"),
+        "ns-resize" | "sb_v_double_arrow" => Some("ns-resize"),
+        "nwse-resize" => Some("nwse-resize"),
+        "nesw-resize" => Some("nesw-resize"),
+        "n-resize" => Some("n-resize"),
+        "s-resize" => Some("s-resize"),
+        "e-resize" => Some("e-resize"),
+        "w-resize" => Some("w-resize"),
+        "ne-resize" => Some("ne-resize"),
+        "nw-resize" => Some("nw-resize"),
+        "se-resize" => Some("se-resize"),
+        "sw-resize" => Some("sw-resize"),
+        "not-allowed" | "forbidden" | "crossed_circle" => Some("not-allowed"),
+        "all-scroll" => Some("all-scroll"),
+        "context-menu" => Some("context-menu"),
+        "help" => Some("help"),
+        "progress" => Some("progress"),
+        "wait" | "watch" => Some("wait"),
+        "cell" => Some("cell"),
+        "copy" => Some("copy"),
+        "alias" => Some("alias"),
+        "no-drop" => Some("no-drop"),
+        _ => None,
+    }
+}
+
+fn probe_widget_ancestry_cursor(widget: &gtk::Widget) -> &'static str {
+    let mut current = Some(widget.clone());
+    while let Some(node) = current {
+        if let Some(cursor) = node.cursor()
+            && let Some(token) = canonical_cursor_name(cursor.name().as_deref())
+        {
+            return token;
+        }
+        current = node.parent();
+    }
+    "default"
+}
+
+fn active_in_process_window() -> Option<gtk::Window> {
+    if !gtk::is_initialized() {
+        return None;
+    }
+    let toplevels = gtk::Window::toplevels();
+    for idx in 0..toplevels.n_items() {
+        if let Some(obj) = toplevels.item(idx)
+            && let Ok(window) = obj.downcast::<gtk::Window>()
+            && window.is_mapped()
+        {
+            return Some(window);
+        }
+    }
+    None
+}
+
+fn probe_in_process_gtk_cursor(point: Option<[f64; 2]>) -> (&'static str, &'static str) {
+    let Some(window) = active_in_process_window() else {
+        return ("unavailable", "unavailable");
+    };
+    let target = match point {
+        Some([x, y]) => window
+            .pick(x, y, gtk::PickFlags::DEFAULT)
+            .or_else(|| gtk::prelude::RootExt::focus(&window)),
+        None => gtk::prelude::RootExt::focus(&window),
+    };
+    match target {
+        Some(widget) => (probe_widget_ancestry_cursor(&widget), "gtk_widget_ancestry"),
+        None => ("unavailable", "unavailable"),
+    }
+}
+
+fn find_mapped_popover_in(widget: &gtk::Widget, root: &gtk::Widget) -> Option<[f64; 4]> {
+    if widget.is_mapped()
+        && widget.is_visible()
+        && (widget.is::<gtk::PopoverMenu>() || widget.is::<gtk::Popover>())
+        && let Some(bounds) = widget.compute_bounds(root)
+        && bounds.width() > 0.0
+        && bounds.height() > 0.0
+    {
+        return Some([
+            f64::from(bounds.x()),
+            f64::from(bounds.y()),
+            f64::from(bounds.width()),
+            f64::from(bounds.height()),
+        ]);
+    }
+    let mut child = widget.first_child();
+    while let Some(node) = child {
+        if let Some(found) = find_mapped_popover_in(&node, root) {
+            return Some(found);
+        }
+        child = node.next_sibling();
+    }
+    None
+}
+
+fn probe_in_process_mapped_popover() -> Option<[f64; 4]> {
+    let window = active_in_process_window()?;
+    let root: gtk::Widget = window.upcast();
+    find_mapped_popover_in(&root, &root)
+}
+
+fn probe_in_process_focused_entry() -> Option<[f64; 4]> {
+    let window = active_in_process_window()?;
+    let focus = gtk::prelude::RootExt::focus(&window)?;
+    if !focus.is_mapped() || !focus.is_visible() {
+        return None;
+    }
+    let editable = focus.clone().downcast::<gtk::Editable>().ok().or_else(|| {
+        focus
+            .parent()
+            .and_then(|parent| parent.downcast::<gtk::Editable>().ok())
+    })?;
+    if !editable.is_editable() {
+        return None;
+    }
+    let widget: gtk::Widget = editable.upcast();
+    let root: gtk::Widget = window.upcast();
+    let bounds = widget.compute_bounds(&root)?;
+    if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return None;
+    }
+    Some([
+        f64::from(bounds.x()),
+        f64::from(bounds.y()),
+        f64::from(bounds.width()),
+        f64::from(bounds.height()),
+    ])
 }
 
 fn enable_atspi(guards: &mut ChildGuard, helper: &Path) -> String {
@@ -89,7 +276,10 @@ fn enable_atspi(guards: &mut ChildGuard, helper: &Path) -> String {
         "parity_a11y.py enable failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let address = String::from_utf8(output.stdout).expect("utf8 bus address").trim().to_string();
+    let address = String::from_utf8(output.stdout)
+        .expect("utf8 bus address")
+        .trim()
+        .to_string();
     assert!(!address.is_empty(), "empty AT-SPI bus address");
 
     let registry = Command::new("/usr/libexec/at-spi2-registryd")
@@ -110,7 +300,11 @@ fn query_a11y(helper: &Path, bus_addr: &str, pid: u32, kind: &str, wait_secs: &s
         .output()
         .ok()?;
     let value: Value = serde_json::from_slice(&output.stdout).ok()?;
-    value.get("found").and_then(Value::as_bool).unwrap_or(false).then_some(value)
+    value
+        .get("found")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        .then_some(value)
 }
 
 fn dump_a11y(helper: &Path, bus_addr: &str, pid: u32, out_path: &Path) -> bool {
@@ -129,7 +323,13 @@ fn rect_array(node: &Value) -> Option<[f64; 4]> {
     if arr.len() != 4 {
         return None;
     }
-    Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?, arr[3].as_f64()?])
+    let rect = [
+        arr[0].as_f64()?,
+        arr[1].as_f64()?,
+        arr[2].as_f64()?,
+        arr[3].as_f64()?,
+    ];
+    (rect[2] > 0.0 && rect[3] > 0.0).then_some(rect)
 }
 
 fn center_array(node: &Value) -> Option<[f64; 2]> {
@@ -138,6 +338,97 @@ fn center_array(node: &Value) -> Option<[f64; 2]> {
         return None;
     }
     Some([arr[0].as_f64()?, arr[1].as_f64()?])
+}
+
+fn has_state(node: &Value, expected: &str) -> bool {
+    node.get("states")
+        .and_then(Value::as_array)
+        .is_some_and(|states| states.iter().any(|s| s.as_str() == Some(expected)))
+}
+
+fn node_is_mapped_menu(node: &Value) -> Option<[f64; 4]> {
+    let rect = rect_array(node)?;
+    let visible = has_state(node, "visible") && has_state(node, "showing");
+    let items = node
+        .get("menu_item_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let is_menu = node.get("role").and_then(Value::as_str) == Some("menu") || items > 0;
+    (visible && is_menu).then_some(rect)
+}
+
+fn node_is_focused_editable(node: &Value) -> Option<[f64; 4]> {
+    let rect = rect_array(node)?;
+    let visible = has_state(node, "visible") && has_state(node, "showing");
+    let focused = node
+        .get("focused")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| has_state(node, "focused"));
+    let editable = node
+        .get("editable")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| has_state(node, "editable"));
+    (visible && focused && editable).then_some(rect)
+}
+
+fn verify_mapped_popup(helper: &Path, bus_addr: &str, pid: u32) -> Option<[f64; 4]> {
+    if let Some(rect) = probe_in_process_mapped_popover() {
+        return Some(rect);
+    }
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < deadline {
+        if let Some(menu) = query_a11y(helper, bus_addr, pid, "blend-menu", "0.4")
+            && let Some(rect) = node_is_mapped_menu(&menu)
+        {
+            return Some(rect);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    None
+}
+
+fn verify_focused_rename_entry(helper: &Path, bus_addr: &str, pid: u32) -> Option<[f64; 4]> {
+    if let Some(rect) = probe_in_process_focused_entry() {
+        return Some(rect);
+    }
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < deadline {
+        if let Some(entry) = query_a11y(helper, bus_addr, pid, "rename-entry", "0.4")
+            && let Some(rect) = node_is_focused_editable(&entry)
+        {
+            return Some(rect);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    None
+}
+
+fn select_gpen_brush(input: &mut RemoteInput, helper: &Path, bus_addr: &str, pid: u32) -> String {
+    if let Some(pen) = query_a11y(helper, bus_addr, pid, "tool-pen", "2.0")
+        && let Some(pt) = center_array(&pen)
+    {
+        input.perform(json!([
+            {"point": pt},
+            {"down": true},
+            {"wait_ms": 40},
+            {"down": false},
+            {"wait_ms": 250}
+        ]));
+    }
+    if let Some(gpen) = query_a11y(helper, bus_addr, pid, "brush-gpen", "2.0")
+        && let Some(pt) = center_array(&gpen)
+    {
+        input.perform(json!([
+            {"point": pt},
+            {"down": true},
+            {"wait_ms": 40},
+            {"down": false},
+            {"wait_ms": 200}
+        ]));
+    }
+    query_a11y(helper, bus_addr, pid, "active-brush", "1.5")
+        .and_then(|node| node.get("name").and_then(Value::as_str).map(ToOwned::to_owned))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn key_tap(input: &mut RemoteInput, keysym: u32, wait_ms: u64) {
@@ -163,56 +454,99 @@ fn move_neutral(input: &mut RemoteInput, width: u32, height: u32) {
     input.perform(json!([{"point": pt}, {"wait_ms": 140}]));
 }
 
-fn write_state_receipt(
-    out_dir: &Path,
-    state: &str,
-    theme: &str,
-    width: u32,
-    height: u32,
-    scale: u32,
-    fixture: &str,
-    layers_rect: Option<[f64; 4]>,
-    target_rect: Option<[f64; 4]>,
-    target_name: Option<&str>,
-    point: Option<[f64; 2]>,
-    a11y_ok: bool,
-    status: &str,
-    step: &str,
-) {
-    let png = out_dir.join(format!("{state}.png"));
-    let a11y = out_dir.join(format!("{state}.a11y.json"));
+fn write_state_receipt(cfg: &ReceiptConfig<'_>, rec: &StateReceipt<'_>) {
+    let png = cfg.out_dir.join(format!("{}.png", rec.state));
+    let a11y = cfg.out_dir.join(format!("{}.a11y.json", rec.state));
     let mut panels = serde_json::Map::new();
-    if let Some(rect) = layers_rect {
+    if let Some(rect) = rec.layers_rect {
         panels.insert("Layers".into(), json!(rect));
     }
     let meta = json!({
-        "state": state,
+        "run_id": cfg.run_id,
+        "state": rec.state,
         "host": "gtk",
-        "theme": theme,
-        "scale": scale,
-        "logical_size": [width, height],
-        "fixture": fixture,
+        "theme": cfg.theme,
+        "scale": cfg.scale,
+        "logical_size": [cfg.width, cfg.height],
+        "fixture": cfg.fixture,
+        "reduced_motion": cfg.reduced_motion,
+        "brush_preset": cfg.brush_preset,
         "png": png,
         "a11y": a11y,
-        "a11y_ok": a11y_ok,
+        "a11y_ok": rec.a11y_ok,
         "panels": panels,
-        "target_rect": target_rect,
-        "target_name": target_name,
-        "point": point,
-        "cursor": "unknown",
-        "status": status,
-        "step": step,
+        "opener_rect": rec.opener_rect,
+        "popup_rect": rec.popup_rect,
+        "rename_rect": rec.rename_rect,
+        "target_rect": rec.target_rect,
+        "target_name": rec.target_name,
+        "point": rec.point,
+        "menu_popup_mapped": rec.menu_popup_mapped,
+        "rename_focused": rec.rename_focused,
+        "rename_editable": rec.rename_editable,
+        "cursor": rec.cursor,
+        "cursor_source": rec.cursor_source,
+        "status": rec.status,
+        "step": rec.step,
         "exists": png.is_file(),
     });
-    let meta_path = out_dir.join(format!("{state}.meta.json"));
-    std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).expect("serialize meta")).expect("write meta");
+    let meta_path = cfg.out_dir.join(format!("{}.meta.json", rec.state));
+    std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).expect("serialize meta"))
+        .expect("write meta");
     let mut manifest = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(out_dir.join("manifest.jsonl"))
+        .open(cfg.out_dir.join("manifest.jsonl"))
         .expect("open manifest");
     writeln!(manifest, "{meta}").expect("append manifest");
     manifest.flush().expect("flush manifest");
+}
+
+#[test]
+fn canonical_cursor_and_state_validators_cover_expected_contracts() {
+    assert_eq!(canonical_cursor_name(Some("left_ptr")), Some("default"));
+    assert_eq!(canonical_cursor_name(Some("hand2")), Some("pointer"));
+    assert_eq!(canonical_cursor_name(Some("xterm")), Some("text"));
+    assert_eq!(canonical_cursor_name(Some("none")), Some("none"));
+    assert_eq!(canonical_cursor_name(Some("unknown")), None);
+    assert_eq!(probe_in_process_gtk_cursor(None), ("unavailable", "unavailable"));
+
+    let menu = json!({
+        "role": "menu",
+        "bounds": [1109.0, -25.0, 194.0, 615.0],
+        "states": ["visible", "showing"],
+        "menu_item_count": 24,
+    });
+    assert_eq!(node_is_mapped_menu(&menu), Some([1109.0, -25.0, 194.0, 615.0]));
+
+    let hidden_menu = json!({
+        "role": "menu",
+        "bounds": [1109.0, -25.0, 194.0, 615.0],
+        "states": ["visible"],
+        "menu_item_count": 0,
+    });
+    assert_eq!(node_is_mapped_menu(&hidden_menu), None);
+
+    let entry = json!({
+        "role": "text",
+        "bounds": [1249.0, 632.0, 99.0, 26.0],
+        "states": ["visible", "showing", "focused", "editable"],
+        "focused": true,
+        "editable": true,
+    });
+    assert_eq!(
+        node_is_focused_editable(&entry),
+        Some([1249.0, 632.0, 99.0, 26.0])
+    );
+
+    let unfocused = json!({
+        "role": "text",
+        "bounds": [1249.0, 632.0, 99.0, 26.0],
+        "states": ["visible", "showing", "editable"],
+        "focused": false,
+        "editable": true,
+    });
+    assert_eq!(node_is_focused_editable(&unfocused), None);
 }
 
 #[test]
@@ -222,11 +556,17 @@ fn native_parity_capture() {
     assert!(wayland.starts_with("layer-bench-"), "expected isolated layer-bench-* display");
     let storage = PathBuf::from(std::env::var_os("CAPY_STORAGE_DIR").expect("CAPY_STORAGE_DIR"));
     assert_ne!(storage, PathBuf::from("/tmp"));
-    let out_dir = PathBuf::from(std::env::var_os("LAYER_NATIVE_CAPTURE_DIR").expect("LAYER_NATIVE_CAPTURE_DIR"));
+    let out_dir = PathBuf::from(
+        std::env::var_os("LAYER_NATIVE_CAPTURE_DIR").expect("LAYER_NATIVE_CAPTURE_DIR"),
+    );
     std::fs::create_dir_all(&out_dir).expect("create capture dir");
 
+    let run_id = std::env::var("CAPY_PARITY_RUN_ID").unwrap_or_default();
     let theme = std::env::var("CAPY_PARITY_THEME").unwrap_or_else(|_| "light".into());
-    let (width, height) = parse_size(&std::env::var("CAPY_PARITY_SIZE").unwrap_or_else(|_| "1280x800".into()));
+    let reduced_motion = parse_env_bool("CAPY_PARITY_REDUCED_MOTION", true);
+    let (width, height) = parse_size(
+        &std::env::var("CAPY_PARITY_SIZE").unwrap_or_else(|_| "1280x800".into()),
+    );
     let scale: u32 = std::env::var("CAPY_PARITY_SCALE")
         .unwrap_or_else(|_| "1".into())
         .parse()
@@ -240,7 +580,9 @@ fn native_parity_capture() {
         .map(ToOwned::to_owned)
         .collect();
     let fixture = std::env::var("CAPY_PARITY_FIXTURE").unwrap_or_else(|_| "none".into());
-    let a11y_helper = PathBuf::from(std::env::var_os("CAPY_PARITY_A11Y_HELPER").expect("CAPY_PARITY_A11Y_HELPER"));
+    let a11y_helper = PathBuf::from(
+        std::env::var_os("CAPY_PARITY_A11Y_HELPER").expect("CAPY_PARITY_A11Y_HELPER"),
+    );
     let gtk_bin = std::env::var_os("CAPY_PARITY_GTK_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_layer-linux")));
@@ -263,6 +605,7 @@ fn native_parity_capture() {
     cmd.arg(format!("--window-size={width}x{height}"))
         .env("GTK_A11Y", "atspi")
         .env("AT_SPI_BUS_ADDRESS", &bus_addr)
+        .env("CAPY_NATIVE_TEST_THEME", &theme)
         .env_remove("G_DEBUG");
     if fixture != "none" && !fixture.is_empty() {
         cmd.arg(&fixture);
@@ -287,32 +630,46 @@ fn native_parity_capture() {
         query_a11y(&a11y_helper, &bus_addr, pid, "layer-blend", "2.0").is_some(),
         "GTK workspace did not expose Layers blend selector within 60s"
     );
+    input.perform(json!([{"wait_ms": 200}]));
 
-    if let Some(frame) = query_a11y(&a11y_helper, &bus_addr, pid, "frame", "2.0") {
-        if let Some(bounds) = rect_array(&frame) {
-            if (bounds[2] - f64::from(width)).abs() > 2.0 || (bounds[3] - f64::from(height)).abs() > 2.0 {
-                key_chord(&mut input, 0xffeb, 0xff52, 350);
-            }
-        }
+    if let Some(frame) = query_a11y(&a11y_helper, &bus_addr, pid, "frame", "2.0")
+        && let Some(bounds) = rect_array(&frame)
+        && ((bounds[2] - f64::from(width)).abs() > 2.0
+            || (bounds[3] - f64::from(height)).abs() > 2.0)
+    {
+        key_chord(&mut input, 0xffeb, 0xff52, 350);
     }
 
     if fixture != "none" && !fixture.is_empty() {
-        if let Some(new_layer) = query_a11y(&a11y_helper, &bus_addr, pid, "new-layer", "2.0") {
-            if let Some(pt) = center_array(&new_layer) {
-                input.perform(json!([
-                    {"point": pt},
-                    {"down": true},
-                    {"wait_ms": 40},
-                    {"down": false},
-                    {"wait_ms": 250}
-                ]));
-            }
+        if let Some(new_layer) = query_a11y(&a11y_helper, &bus_addr, pid, "new-layer", "2.0")
+            && let Some(pt) = center_array(&new_layer)
+        {
+            input.perform(json!([
+                {"point": pt},
+                {"down": true},
+                {"wait_ms": 40},
+                {"down": false},
+                {"wait_ms": 250}
+            ]));
         }
         key_chord(&mut input, 0xffe3, 0x0030, 300);
     }
 
+    let brush_preset = select_gpen_brush(&mut input, &a11y_helper, &bus_addr, pid);
     move_neutral(&mut input, width, height);
     input.perform(json!([{"wait_ms": 250}]));
+
+    let cfg = ReceiptConfig {
+        out_dir: &out_dir,
+        run_id: &run_id,
+        theme: &theme,
+        width,
+        height,
+        scale,
+        fixture: &fixture,
+        reduced_motion,
+        brush_preset: &brush_preset,
+    };
 
     for state in &states {
         let layers_rect = query_a11y(&a11y_helper, &bus_addr, pid, "layers-panel", "2.0")
@@ -322,10 +679,33 @@ fn native_parity_capture() {
             "default" => {
                 move_neutral(&mut input, width, height);
                 input.perform(json!([{"wait_ms": 120}, {"capture": state}]));
-                let ok = dump_a11y(&a11y_helper, &bus_addr, pid, &out_dir.join(format!("{state}.a11y.json")));
+                let ok = dump_a11y(
+                    &a11y_helper,
+                    &bus_addr,
+                    pid,
+                    &out_dir.join(format!("{state}.a11y.json")),
+                );
+                let (cursor, cursor_source) = probe_in_process_gtk_cursor(None);
                 write_state_receipt(
-                    &out_dir, state, &theme, width, height, scale, &fixture, layers_rect,
-                    layers_rect, Some("Layers"), None, ok, "captured", "neutral pointer on matched fixture",
+                    &cfg,
+                    &StateReceipt {
+                        state,
+                        layers_rect,
+                        opener_rect: None,
+                        popup_rect: None,
+                        rename_rect: None,
+                        target_rect: layers_rect,
+                        target_name: Some("Layers"),
+                        point: None,
+                        menu_popup_mapped: false,
+                        rename_focused: None,
+                        rename_editable: None,
+                        cursor,
+                        cursor_source,
+                        a11y_ok: ok,
+                        status: "captured",
+                        step: "neutral pointer on matched fixture",
+                    },
                 );
             }
             "hovered" | "hovered-layer-row" => {
@@ -336,16 +716,56 @@ fn native_parity_capture() {
                     let rect = rect_array(&node);
                     let name = node.get("name").and_then(Value::as_str);
                     input.perform(json!([{"point": pt}, {"wait_ms": 200}, {"capture": state}]));
-                    let ok = dump_a11y(&a11y_helper, &bus_addr, pid, &out_dir.join(format!("{state}.a11y.json")));
+                    let ok = dump_a11y(
+                        &a11y_helper,
+                        &bus_addr,
+                        pid,
+                        &out_dir.join(format!("{state}.a11y.json")),
+                    );
+                    let (cursor, cursor_source) = probe_in_process_gtk_cursor(Some(pt));
                     write_state_receipt(
-                        &out_dir, state, &theme, width, height, scale, &fixture, layers_rect,
-                        rect, name, Some(pt), ok, "captured", "pointer hover on target control",
+                        &cfg,
+                        &StateReceipt {
+                            state,
+                            layers_rect,
+                            opener_rect: None,
+                            popup_rect: None,
+                            rename_rect: None,
+                            target_rect: rect,
+                            target_name: name,
+                            point: Some(pt),
+                            menu_popup_mapped: false,
+                            rename_focused: None,
+                            rename_editable: None,
+                            cursor,
+                            cursor_source,
+                            a11y_ok: ok,
+                            status: "captured",
+                            step: "pointer hover on target control",
+                        },
                     );
                     move_neutral(&mut input, width, height);
                 } else {
                     write_state_receipt(
-                        &out_dir, state, &theme, width, height, scale, &fixture, layers_rect,
-                        None, None, None, false, "skipped", "target control unavailable in AT-SPI",
+                        &cfg,
+                        &StateReceipt {
+                            state,
+                            layers_rect,
+                            opener_rect: None,
+                            popup_rect: None,
+                            rename_rect: None,
+                            target_rect: None,
+                            target_name: None,
+                            point: None,
+                            menu_popup_mapped: false,
+                            rename_focused: None,
+                            rename_editable: None,
+                            cursor: "unavailable",
+                            cursor_source: "unavailable",
+                            a11y_ok: false,
+                            status: "skipped",
+                            step: "target control unavailable in AT-SPI",
+                        },
                     );
                 }
             }
@@ -360,58 +780,151 @@ fn native_parity_capture() {
                         {"point": pt},
                         {"wait_ms": 140},
                         {"down": true},
-                        {"wait_ms": 100},
-                        {"capture": state}
+                        {"wait_ms": 100}
                     ]));
-                    let ok = dump_a11y(&a11y_helper, &bus_addr, pid, &out_dir.join(format!("{state}.a11y.json")));
+                    let popup_mapped = probe_in_process_mapped_popover().is_some()
+                        || query_a11y(&a11y_helper, &bus_addr, pid, "blend-menu", "0.3")
+                            .and_then(|menu| node_is_mapped_menu(&menu))
+                            .is_some();
+                    let (status, step, ok) = if !popup_mapped {
+                        input.perform(json!([{"capture": state}]));
+                        let dumped = dump_a11y(
+                            &a11y_helper,
+                            &bus_addr,
+                            pid,
+                            &out_dir.join(format!("{state}.a11y.json")),
+                        );
+                        ("captured", "primary button held on target control with popup closed", dumped)
+                    } else {
+                        ("skipped", "popup mapped during held press; expected held button", false)
+                    };
+                    let (cursor, cursor_source) = probe_in_process_gtk_cursor(Some(pt));
                     input.perform(json!([{"down": false}, {"wait_ms": 120}]));
                     key_tap(&mut input, 0xff1b, 180);
                     move_neutral(&mut input, width, height);
                     write_state_receipt(
-                        &out_dir, state, &theme, width, height, scale, &fixture, layers_rect,
-                        rect, name, Some(pt), ok, "captured", "primary button held on target control",
+                        &cfg,
+                        &StateReceipt {
+                            state,
+                            layers_rect,
+                            opener_rect: None,
+                            popup_rect: None,
+                            rename_rect: None,
+                            target_rect: rect,
+                            target_name: name,
+                            point: Some(pt),
+                            menu_popup_mapped: popup_mapped,
+                            rename_focused: None,
+                            rename_editable: None,
+                            cursor,
+                            cursor_source,
+                            a11y_ok: ok,
+                            status,
+                            step,
+                        },
                     );
                 } else {
                     write_state_receipt(
-                        &out_dir, state, &theme, width, height, scale, &fixture, layers_rect,
-                        None, None, None, false, "skipped", "target control unavailable in AT-SPI",
+                        &cfg,
+                        &StateReceipt {
+                            state,
+                            layers_rect,
+                            opener_rect: None,
+                            popup_rect: None,
+                            rename_rect: None,
+                            target_rect: None,
+                            target_name: None,
+                            point: None,
+                            menu_popup_mapped: false,
+                            rename_focused: None,
+                            rename_editable: None,
+                            cursor: "unavailable",
+                            cursor_source: "unavailable",
+                            a11y_ok: false,
+                            status: "skipped",
+                            step: "target control unavailable in AT-SPI",
+                        },
                     );
                 }
             }
             "blend-menu-open" => {
                 if let Some(node) = query_a11y(&a11y_helper, &bus_addr, pid, "layer-blend", "2.0") {
                     let pt = center_array(&node).unwrap();
-                    let rect = rect_array(&node);
-                    let name = node.get("name").and_then(Value::as_str);
+                    let opener_rect = rect_array(&node);
                     input.perform(json!([
                         {"point": pt},
                         {"down": true},
                         {"wait_ms": 50},
                         {"down": false},
-                        {"wait_ms": 280},
-                        {"capture": state}
+                        {"wait_ms": 280}
                     ]));
-                    let ok = dump_a11y(&a11y_helper, &bus_addr, pid, &out_dir.join(format!("{state}.a11y.json")));
+                    let popup_rect = verify_mapped_popup(&a11y_helper, &bus_addr, pid);
+                    let mapped = popup_rect.is_some();
+                    let (status, step, ok) = if mapped {
+                        input.perform(json!([{"capture": state}]));
+                        let dumped = dump_a11y(
+                            &a11y_helper,
+                            &bus_addr,
+                            pid,
+                            &out_dir.join(format!("{state}.a11y.json")),
+                        );
+                        ("captured", "verified mapped blend popup menu after clicking opener", dumped)
+                    } else {
+                        ("skipped", "blend popup menu did not map after clicking opener", false)
+                    };
+                    let (cursor, cursor_source) = probe_in_process_gtk_cursor(Some(pt));
                     key_tap(&mut input, 0xff1b, 220);
                     move_neutral(&mut input, width, height);
                     write_state_receipt(
-                        &out_dir, state, &theme, width, height, scale, &fixture, layers_rect,
-                        rect, name, Some(pt), ok, "captured", "clicked Layers blend selector to open menu",
+                        &cfg,
+                        &StateReceipt {
+                            state,
+                            layers_rect,
+                            opener_rect,
+                            popup_rect,
+                            rename_rect: None,
+                            target_rect: popup_rect,
+                            target_name: Some("Blend menu"),
+                            point: Some(pt),
+                            menu_popup_mapped: mapped,
+                            rename_focused: None,
+                            rename_editable: None,
+                            cursor,
+                            cursor_source,
+                            a11y_ok: ok,
+                            status,
+                            step,
+                        },
                     );
                 } else {
                     write_state_receipt(
-                        &out_dir, state, &theme, width, height, scale, &fixture, layers_rect,
-                        None, None, None, false, "skipped", "layer-blend unavailable in AT-SPI",
+                        &cfg,
+                        &StateReceipt {
+                            state,
+                            layers_rect,
+                            opener_rect: None,
+                            popup_rect: None,
+                            rename_rect: None,
+                            target_rect: None,
+                            target_name: None,
+                            point: None,
+                            menu_popup_mapped: false,
+                            rename_focused: None,
+                            rename_editable: None,
+                            cursor: "unavailable",
+                            cursor_source: "unavailable",
+                            a11y_ok: false,
+                            status: "skipped",
+                            step: "layer-blend unavailable in AT-SPI",
+                        },
                     );
                 }
             }
             "rename-editor" => {
-                let target = query_a11y(&a11y_helper, &bus_addr, pid, "active-layer-name", "2.0")
-                    .or_else(|| query_a11y(&a11y_helper, &bus_addr, pid, "active-layer-row", "2.0"));
+                let target = query_a11y(&a11y_helper, &bus_addr, pid, "active-layer-name", "2.0");
                 if let Some(node) = target {
                     let pt = center_array(&node).unwrap();
-                    let rect = rect_array(&node);
-                    let name = node.get("name").and_then(Value::as_str);
+                    let label_rect = rect_array(&node);
                     input.perform(json!([
                         {"point": pt},
                         {"down": true},
@@ -421,20 +934,67 @@ fn native_parity_capture() {
                         {"down": true},
                         {"wait_ms": 30},
                         {"down": false},
-                        {"wait_ms": 280},
-                        {"capture": state}
+                        {"wait_ms": 280}
                     ]));
-                    let ok = dump_a11y(&a11y_helper, &bus_addr, pid, &out_dir.join(format!("{state}.a11y.json")));
+                    let rename_rect = verify_focused_rename_entry(&a11y_helper, &bus_addr, pid);
+                    let active = rename_rect.is_some();
+                    let (status, step, ok) = if active {
+                        input.perform(json!([{"capture": state}]));
+                        let dumped = dump_a11y(
+                            &a11y_helper,
+                            &bus_addr,
+                            pid,
+                            &out_dir.join(format!("{state}.a11y.json")),
+                        );
+                        ("captured", "verified focused editable rename entry", dumped)
+                    } else {
+                        ("skipped", "focused editable rename entry did not open", false)
+                    };
+                    let (cursor, cursor_source) = probe_in_process_gtk_cursor(Some(pt));
                     key_tap(&mut input, 0xff1b, 220);
                     move_neutral(&mut input, width, height);
                     write_state_receipt(
-                        &out_dir, state, &theme, width, height, scale, &fixture, layers_rect,
-                        rect, name, Some(pt), ok, "captured", "double-clicked active layer name to open inline rename",
+                        &cfg,
+                        &StateReceipt {
+                            state,
+                            layers_rect,
+                            opener_rect: label_rect,
+                            popup_rect: None,
+                            rename_rect,
+                            target_rect: rename_rect,
+                            target_name: Some("Layer rename input"),
+                            point: Some(pt),
+                            menu_popup_mapped: false,
+                            rename_focused: Some(active),
+                            rename_editable: Some(active),
+                            cursor,
+                            cursor_source,
+                            a11y_ok: ok,
+                            status,
+                            step,
+                        },
                     );
                 } else {
                     write_state_receipt(
-                        &out_dir, state, &theme, width, height, scale, &fixture, layers_rect,
-                        None, None, None, false, "skipped", "active-layer-name unavailable in AT-SPI",
+                        &cfg,
+                        &StateReceipt {
+                            state,
+                            layers_rect,
+                            opener_rect: None,
+                            popup_rect: None,
+                            rename_rect: None,
+                            target_rect: None,
+                            target_name: None,
+                            point: None,
+                            menu_popup_mapped: false,
+                            rename_focused: Some(false),
+                            rename_editable: Some(false),
+                            cursor: "unavailable",
+                            cursor_source: "unavailable",
+                            a11y_ok: false,
+                            status: "skipped",
+                            step: "active-layer-name unavailable in AT-SPI",
+                        },
                     );
                 }
             }
