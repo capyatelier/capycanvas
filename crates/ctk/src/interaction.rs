@@ -20,6 +20,12 @@ impl Interaction {
     pub const fn is_empty(self) -> bool { self.0 == 0 }
     pub const fn contains(self, other: Self) -> bool { (self.0 & other.0) == other.0 }
     pub const fn intersects(self, other: Self) -> bool { (self.0 & other.0) != 0 }
+    pub const fn is_hovered(self) -> bool { self.contains(Self::HOVER) }
+    pub const fn is_pressed(self) -> bool { self.contains(Self::PRESSED) }
+    pub const fn is_focused(self) -> bool { self.contains(Self::FOCUSED) }
+    pub const fn is_selected(self) -> bool { self.contains(Self::SELECTED) }
+    pub const fn is_disabled(self) -> bool { self.contains(Self::DISABLED) }
+    pub const fn is_focus_visible(self) -> bool { self.contains(Self::FOCUS_VISIBLE) }
     pub fn insert(&mut self, flag: Self) { self.0 |= flag.0 & Self::MASK; }
     pub fn remove(&mut self, flag: Self) { self.0 &= !flag.0; }
     pub fn set(&mut self, flag: Self, enabled: bool) {
@@ -53,25 +59,16 @@ pub struct InteractionSnapshot<O, T> {
 }
 
 impl<O, T> Default for InteractionSnapshot<O, T> {
-    fn default() -> Self {
-        Self::empty()
-    }
+    fn default() -> Self { Self::empty() }
 }
 
 impl<O, T> InteractionSnapshot<O, T> {
     pub const fn empty() -> Self {
-        Self {
-            hovered: None,
-            pressed: None,
-            focused_node: None,
-            focus_visible: false,
-        }
+        Self { hovered: None, pressed: None, focused_node: None, focus_visible: false }
     }
 
     pub fn for_node(&self, node: NodeId) -> Interaction {
-        if self.focused_node != Some(node) {
-            return Interaction::NONE;
-        }
+        if self.focused_node != Some(node) { return Interaction::NONE; }
         Interaction::FOCUSED.with(Interaction::FOCUS_VISIBLE, self.focus_visible)
     }
 
@@ -79,14 +76,7 @@ impl<O, T> InteractionSnapshot<O, T> {
     where
         T: PartialEq,
     {
-        let mut state = node.map_or(Interaction::NONE, |id| self.for_node(id));
-        if self.hovered.as_ref().is_some_and(|(_, t)| t == target) {
-            state.insert(Interaction::HOVER);
-        }
-        if self.pressed.as_ref().is_some_and(|(_, t)| t == target) {
-            state.insert(Interaction::PRESSED);
-        }
-        state
+        self.for_matching(node, |(_, t)| t == target)
     }
 
     pub fn for_owned_target(&self, owner: &O, target: &T, node: Option<NodeId>) -> Interaction
@@ -94,13 +84,13 @@ impl<O, T> InteractionSnapshot<O, T> {
         O: PartialEq,
         T: PartialEq,
     {
+        self.for_matching(node, |(o, t)| o == owner && t == target)
+    }
+
+    fn for_matching(&self, node: Option<NodeId>, matches: impl Fn(&(O, T)) -> bool) -> Interaction {
         let mut state = node.map_or(Interaction::NONE, |id| self.for_node(id));
-        if self.hovered.as_ref().is_some_and(|(o, t)| o == owner && t == target) {
-            state.insert(Interaction::HOVER);
-        }
-        if self.pressed.as_ref().is_some_and(|(o, t)| o == owner && t == target) {
-            state.insert(Interaction::PRESSED);
-        }
+        if self.hovered.as_ref().is_some_and(&matches) { state.insert(Interaction::HOVER); }
+        if self.pressed.as_ref().is_some_and(&matches) { state.insert(Interaction::PRESSED); }
         state
     }
 }
@@ -115,9 +105,9 @@ mod tests {
         s.set(Interaction::FOCUSED, true);
         s.set(Interaction::FOCUS_VISIBLE, true);
         s.remove(Interaction::HOVER);
-        assert!(s.contains(Interaction::SELECTED | Interaction::FOCUSED | Interaction::FOCUS_VISIBLE));
-        assert!(!s.contains(Interaction::HOVER));
-        assert!(s.with(Interaction::DISABLED, true).contains(Interaction::DISABLED));
+        assert!(s.is_selected() && s.is_focused() && s.is_focus_visible());
+        assert!(!s.is_hovered() && !s.is_pressed() && !s.is_disabled());
+        assert!(s.with(Interaction::DISABLED, true).is_disabled());
     }
 
     #[test]
@@ -130,7 +120,8 @@ mod tests {
             focus_visible: true,
         };
         let state = snap.for_owned_target(&1, &"ok", Some(node));
-        assert!(state.contains(Interaction::HOVER | Interaction::PRESSED | Interaction::FOCUSED | Interaction::FOCUS_VISIBLE));
+        assert!(state.is_hovered() && state.is_pressed());
+        assert!(state.is_focused() && state.is_focus_visible());
         assert_eq!(snap.for_owned_target(&1, &"cancel", None), Interaction::NONE);
     }
 }

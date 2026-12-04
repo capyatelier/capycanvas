@@ -6,9 +6,63 @@ use ctk_render::{
     PrewarmQueue, UiRenderer,
 };
 use ctk_scene::{
-    ClipId, CustomDraw, CustomNodeId, DrawCmd, EffectId, Radii, Rect, ShapeKind, TransformId,
-    f32_key,
+    ClipId, CustomDraw, CustomNodeId, CustomParamData, CustomParams, DrawCmd, EffectId,
+    ParamReader, ParamWriter, Radii, Rect, ShapeKind, TransformId, f32_key,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ColorControlParams(pub [f32; 12]);
+
+impl CustomParamData for ColorControlParams {
+    fn encode_params(&self, dst: &mut [u8]) -> usize {
+        let mut w = ParamWriter::new(dst);
+        for v in self.0 {
+            w.write_f32(v);
+        }
+        w.finish()
+    }
+
+    fn decode_params(src: &[u8]) -> Option<Self> {
+        let mut r = ParamReader::new(src);
+        let mut out = [0.0f32; 12];
+        for slot in &mut out {
+            *slot = r.read_f32()?;
+        }
+        Some(Self(out))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct GradientBarParams {
+    radii: [f32; 4],
+    interp_id: u32,
+    checker_cell: f32,
+    count: u32,
+}
+
+impl CustomParamData for GradientBarParams {
+    fn encode_params(&self, dst: &mut [u8]) -> usize {
+        let mut w = ParamWriter::new(dst);
+        for v in self.radii {
+            w.write_f32(v);
+        }
+        w.write_u32(self.interp_id);
+        w.write_f32(self.checker_cell);
+        w.write_u32(self.count);
+        w.finish()
+    }
+
+    fn decode_params(src: &[u8]) -> Option<Self> {
+        let mut r = ParamReader::new(src);
+        let radii = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+        Some(Self {
+            radii,
+            interp_id: r.read_u32()?,
+            checker_cell: r.read_f32()?,
+            count: r.read_u32()?,
+        })
+    }
+}
 
 static COLOR_CONTROL_NODE: LazyLock<CustomNodeId> = LazyLock::new(CustomNodeId::allocate);
 static GRADIENT_BAR_NODE: LazyLock<CustomNodeId> = LazyLock::new(CustomNodeId::allocate);
@@ -115,7 +169,7 @@ pub fn color_control_cmd(
         rect,
         cache_key,
         cache_group: kind_id,
-        params,
+        params: CustomParams::encode(&ColorControlParams(params)),
         extra: None,
         transform,
         clip,
@@ -123,21 +177,33 @@ pub fn color_control_cmd(
     })
 }
 
-pub fn gradient_bar_cmd(
-    rect: Rect,
-    radii: Radii,
-    stops: &[GradientBarStop],
-    interpolation: GradientInterpolation,
-    checker_cell: f32,
-    transform: TransformId,
-    clip: Option<ClipId>,
-    effect: EffectId,
-) -> DrawCmd {
+pub struct GradientBarDraw<'a> {
+    pub rect: Rect,
+    pub radii: Radii,
+    pub stops: &'a [GradientBarStop],
+    pub interpolation: GradientInterpolation,
+    pub checker_cell: f32,
+    pub transform: TransformId,
+    pub clip: Option<ClipId>,
+    pub effect: EffectId,
+}
+
+pub fn gradient_bar_cmd(spec: GradientBarDraw<'_>) -> DrawCmd {
+    let GradientBarDraw {
+        rect,
+        radii,
+        stops,
+        interpolation,
+        checker_cell,
+        transform,
+        clip,
+        effect,
+    } = spec;
     let count = stops.len().min(32);
     let interp_id = match interpolation {
-        GradientInterpolation::Oklab => 0.0_f32,
-        GradientInterpolation::LinearRgb => 1.0_f32,
-        GradientInterpolation::Classic => 2.0_f32,
+        GradientInterpolation::Oklab => 0u32,
+        GradientInterpolation::LinearRgb => 1u32,
+        GradientInterpolation::Classic => 2u32,
     };
     let mut raw = Vec::with_capacity(count * 20);
     for stop in stops.iter().take(count) {
@@ -146,12 +212,12 @@ pub fn gradient_bar_cmd(
         }
         raw.extend_from_slice(&stop.position.clamp(0.0, 1.0).to_le_bytes());
     }
-    let params = [
+    let key_params = [
         radii.0[0],
         radii.0[1],
         radii.0[2],
         radii.0[3],
-        interp_id,
+        interp_id as f32,
         checker_cell,
         count as f32,
         0.0,
@@ -161,18 +227,24 @@ pub fn gradient_bar_cmd(
         0.0,
     ];
     let cache_key = if rect.width * rect.height >= 1024.0 && count > 0 {
-        let mut h = hash_params(2, &params);
+        let mut h = hash_params(2, &key_params);
         h = fnv1a_step(h, &raw);
         Some(h)
     } else {
         None
+    };
+    let params = GradientBarParams {
+        radii: radii.0,
+        interp_id,
+        checker_cell,
+        count: count as u32,
     };
     DrawCmd::Custom(CustomDraw {
         node: gradient_bar_node_id(),
         rect,
         cache_key,
         cache_group: 0,
-        params,
+        params: CustomParams::encode(&params),
         extra: Some(Arc::from(raw)),
         transform,
         clip,
@@ -672,14 +744,90 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+struct SlotUpload<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    layout: &'a wgpu::BindGroupLayout,
+    label: &'static str,
+    initial_cap: u64,
+    fallback_zero: bool,
+}
+
+fn upload_f32_slot<const N: usize>(
+    slot: &mut Option<CustomStorageBuffer>,
+    scratch: &mut Vec<u8>,
+    items: &[[f32; N]],
+    upload: SlotUpload<'_>,
+    allocs: &mut u64,
+) {
+    scratch.clear();
+    if items.is_empty() {
+        if !upload.fallback_zero {
+            return;
+        }
+        push_f32s(scratch, &[0.0; N]);
+    } else {
+        for item in items {
+            push_f32s(scratch, item);
+        }
+    }
+    let buf = slot.get_or_insert_with(|| {
+        *allocs = allocs.saturating_add(1);
+        CustomStorageBuffer::new(upload.device, upload.layout, upload.label, upload.initial_cap)
+    });
+    buf.upload_bytes(upload.device, upload.queue, upload.layout, scratch, allocs);
+}
+
+fn buf_capacity(buf: &Option<CustomStorageBuffer>) -> u64 {
+    buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
+}
+
+#[derive(Default)]
+struct NodeBatch<const N: usize> {
+    bake_buf: Option<CustomStorageBuffer>,
+    direct_buf: Option<CustomStorageBuffer>,
+    bake: Vec<[f32; N]>,
+    direct: Vec<[f32; N]>,
+    sorted_direct: Vec<[f32; N]>,
+}
+
+impl<const N: usize> NodeBatch<N> {
+    fn clear(&mut self) {
+        self.bake.clear();
+        self.direct.clear();
+        self.sorted_direct.clear();
+    }
+
+    fn push_bake(&mut self, inst: [f32; N]) -> u32 {
+        let idx = self.bake.len() as u32;
+        self.bake.push(inst);
+        idx
+    }
+
+    fn push_direct(&mut self, inst: [f32; N]) -> u32 {
+        let idx = self.direct.len() as u32;
+        self.direct.push(inst);
+        idx
+    }
+
+    fn compact_direct(&mut self, slices: &[(u32, u32)]) -> (u32, u32) {
+        let start = self.sorted_direct.len() as u32;
+        for &(s, c) in slices {
+            let a = s as usize;
+            self.sorted_direct.extend_from_slice(&self.direct[a..a + c as usize]);
+        }
+        (start, self.sorted_direct.len() as u32 - start)
+    }
+
+    fn gpu_bytes(&self) -> u64 {
+        buf_capacity(&self.bake_buf) + buf_capacity(&self.direct_buf)
+    }
+}
+
 #[derive(Default)]
 pub struct ColorControlNode {
     pipelines: CustomPipelineSlot,
-    bake_buf: Option<CustomStorageBuffer>,
-    direct_buf: Option<CustomStorageBuffer>,
-    bake_instances: Vec<[f32; 28]>,
-    direct_instances: Vec<[f32; 28]>,
-    sorted_direct: Vec<[f32; 28]>,
+    batch: NodeBatch<28>,
     upload_scratch: Vec<u8>,
 }
 
@@ -689,57 +837,34 @@ impl ColorControlNode {
     }
 
     fn build_instance(spec: &CustomDrawSpec<'_>) -> [f32; 28] {
-        let p = spec.cmd.params;
-        let mut params0 = [p[0], p[1], p[2], p[3]];
-        let mut params1 = [p[4], p[5], p[6], p[7]];
-        let mut params2 = [p[8], p[9], p[10], p[11]];
+        let mut p = spec.params::<ColorControlParams>().unwrap_or_default().0;
         let kind_id = spec.cmd.cache_group;
         match kind_id {
-            0 => params2[2] = spec.scale,
-            1 => params1[2] *= spec.scale,
-            3 => params0[3] *= spec.scale,
+            0 => p[10] = spec.scale,
+            1 => p[6] *= spec.scale,
+            3 => p[3] *= spec.scale,
             4 => {
-                params1[1] *= spec.scale;
-                params1[2] *= spec.scale;
-                params2[0] *= spec.scale;
-                params2[1] *= spec.scale;
+                p[5] *= spec.scale;
+                p[6] *= spec.scale;
+                p[8] *= spec.scale;
+                p[9] *= spec.scale;
             }
             5 => {
-                params1[0] *= spec.scale;
-                params1[3] *= spec.scale;
+                p[4] *= spec.scale;
+                p[7] *= spec.scale;
             }
             _ => {}
         }
         let b = spec.px_bounds.to_array();
+        let (cr, rd) = (spec.clip_rect, spec.clip_radii);
         [
-            b[0],
-            b[1],
-            b[2],
-            b[3],
-            params0[0],
-            params0[1],
-            params0[2],
-            params0[3],
-            params1[0],
-            params1[1],
-            params1[2],
-            params1[3],
-            params2[0],
-            params2[1],
-            params2[2],
-            params2[3],
-            spec.clip_rect[0],
-            spec.clip_rect[1],
-            spec.clip_rect[2],
-            spec.clip_rect[3],
-            spec.clip_radii[0],
-            spec.clip_radii[1],
-            spec.clip_radii[2],
-            spec.clip_radii[3],
-            kind_id as f32,
-            spec.opacity,
-            0.0,
-            0.0,
+            b[0], b[1], b[2], b[3],
+            p[0], p[1], p[2], p[3],
+            p[4], p[5], p[6], p[7],
+            p[8], p[9], p[10], p[11],
+            cr[0], cr[1], cr[2], cr[3],
+            rd[0], rd[1], rd[2], rd[3],
+            kind_id as f32, spec.opacity, 0.0, 0.0,
         ]
     }
 }
@@ -752,70 +877,42 @@ impl CustomRenderNode for ColorControlNode {
         queue: &mut PrewarmQueue,
     ) {
         self.pipelines.prewarm(
-            device,
-            info,
-            queue,
-            "capy color_control",
-            &[info.storage_layout],
-            Self::wgsl_body,
-            "vs_main",
-            "fs_main",
+            device, info, queue, "capy color_control", &[info.storage_layout],
+            Self::wgsl_body, "vs_main", "fs_main",
         );
     }
 
-    fn pipelines_ready(&self) -> bool {
-        self.pipelines.is_ready()
-    }
-
-    fn begin_frame(&mut self) {
-        self.bake_instances.clear();
-        self.direct_instances.clear();
-        self.sorted_direct.clear();
-    }
+    fn pipelines_ready(&self) -> bool { self.pipelines.is_ready() }
+    fn begin_frame(&mut self) { self.batch.clear(); }
 
     fn prepare_bake(
-        &mut self,
-        device: &wgpu::Device,
-        info: &CustomRenderInfo<'_>,
-        spec: &CustomDrawSpec<'_>,
+        &mut self, device: &wgpu::Device, info: &CustomRenderInfo<'_>, spec: &CustomDrawSpec<'_>,
     ) -> u32 {
         let _ = self.pipelines.ensure_bake(
-            device,
-            info,
-            "capy color_control",
-            &[info.storage_layout],
-            Self::wgsl_body,
-            "vs_main",
-            "fs_main",
+            device, info, "capy color_control", &[info.storage_layout],
+            Self::wgsl_body, "vs_main", "fs_main",
         );
-        let idx = self.bake_instances.len() as u32;
-        self.bake_instances.push(Self::build_instance(spec));
-        idx
+        self.batch.push_bake(Self::build_instance(spec))
     }
 
     fn upload_bakes(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        info: &CustomRenderInfo<'_>,
-        allocs: &mut u64,
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+        info: &CustomRenderInfo<'_>, allocs: &mut u64,
     ) {
-        if self.bake_instances.is_empty() {
-            return;
-        }
-        self.upload_scratch.clear();
-        for inst in &self.bake_instances {
-            push_f32s(&mut self.upload_scratch, inst);
-        }
-        let buf = self.bake_buf.get_or_insert_with(|| {
-            *allocs = allocs.saturating_add(1);
-            CustomStorageBuffer::new(device, info.storage_layout, "capy color bake", 2048)
-        });
-        buf.upload_bytes(device, queue, info.storage_layout, &self.upload_scratch, allocs);
+        upload_f32_slot(
+            &mut self.batch.bake_buf,
+            &mut self.upload_scratch,
+            &self.batch.bake,
+            SlotUpload {
+                device, queue, layout: info.storage_layout,
+                label: "capy color bake", initial_cap: 2048, fallback_zero: false,
+            },
+            allocs,
+        );
     }
 
     fn draw_bake<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bake_index: u32) {
-        let (Some(pipe), Some(buf)) = (self.pipelines.bake(), self.bake_buf.as_ref()) else {
+        let (Some(pipe), Some(buf)) = (self.pipelines.bake(), self.batch.bake_buf.as_ref()) else {
             return;
         };
         pass.set_pipeline(pipe);
@@ -824,82 +921,53 @@ impl CustomRenderNode for ColorControlNode {
     }
 
     fn prepare_direct(
-        &mut self,
-        device: &wgpu::Device,
-        info: &CustomRenderInfo<'_>,
-        spec: &CustomDrawSpec<'_>,
+        &mut self, device: &wgpu::Device, info: &CustomRenderInfo<'_>, spec: &CustomDrawSpec<'_>,
     ) -> u32 {
         let _ = self.pipelines.ensure_direct(
-            device,
-            info,
-            "capy color_control",
-            &[info.storage_layout],
-            Self::wgsl_body,
-            "vs_main",
-            "fs_main",
+            device, info, "capy color_control", &[info.storage_layout],
+            Self::wgsl_body, "vs_main", "fs_main",
         );
-        let idx = self.direct_instances.len() as u32;
-        self.direct_instances.push(Self::build_instance(spec));
-        idx
+        self.batch.push_direct(Self::build_instance(spec))
     }
 
     fn compact_direct(&mut self, slices: &[(u32, u32)]) -> (u32, u32) {
-        let start = self.sorted_direct.len() as u32;
-        for &(s, c) in slices {
-            let a = s as usize;
-            self.sorted_direct
-                .extend_from_slice(&self.direct_instances[a..a + c as usize]);
-        }
-        (start, self.sorted_direct.len() as u32 - start)
+        self.batch.compact_direct(slices)
     }
 
     fn upload_direct(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        info: &CustomRenderInfo<'_>,
-        allocs: &mut u64,
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+        info: &CustomRenderInfo<'_>, allocs: &mut u64,
     ) {
-        if self.sorted_direct.is_empty() {
-            return;
-        }
-        self.upload_scratch.clear();
-        for inst in &self.sorted_direct {
-            push_f32s(&mut self.upload_scratch, inst);
-        }
-        let buf = self.direct_buf.get_or_insert_with(|| {
-            *allocs = allocs.saturating_add(1);
-            CustomStorageBuffer::new(device, info.storage_layout, "capy color direct", 4096)
-        });
-        buf.upload_bytes(device, queue, info.storage_layout, &self.upload_scratch, allocs);
+        upload_f32_slot(
+            &mut self.batch.direct_buf,
+            &mut self.upload_scratch,
+            &self.batch.sorted_direct,
+            SlotUpload {
+                device, queue, layout: info.storage_layout,
+                label: "capy color direct", initial_cap: 4096, fallback_zero: false,
+            },
+            allocs,
+        );
     }
 
     fn draw_direct<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, start: u32, count: u32) {
-        let (Some(pipe), Some(buf)) = (self.pipelines.direct(), self.direct_buf.as_ref()) else {
-            return;
-        };
+        let (Some(pipe), Some(buf)) = (self.pipelines.direct(), self.batch.direct_buf.as_ref())
+        else { return; };
         pass.set_pipeline(pipe);
         pass.set_bind_group(1, buf.bind_group(), &[]);
         pass.draw(0..6, start..start + count);
     }
 
-    fn estimated_gpu_bytes(&self) -> u64 {
-        self.bake_buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
-            + self.direct_buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
-    }
+    fn estimated_gpu_bytes(&self) -> u64 { self.batch.gpu_bytes() }
 }
 
 #[derive(Default)]
 pub struct GradientBarNode {
     pipelines: CustomPipelineSlot,
-    bake_buf: Option<CustomStorageBuffer>,
+    batch: NodeBatch<24>,
     bake_stops_buf: Option<CustomStorageBuffer>,
-    direct_buf: Option<CustomStorageBuffer>,
     direct_stops_buf: Option<CustomStorageBuffer>,
-    bake_instances: Vec<[f32; 24]>,
     bake_stops: Vec<[f32; 8]>,
-    direct_instances: Vec<[f32; 24]>,
-    sorted_direct: Vec<[f32; 24]>,
     direct_stops: Vec<[f32; 8]>,
     upload_scratch: Vec<u8>,
 }
@@ -915,16 +983,11 @@ impl GradientBarNode {
         out_stops: &mut Vec<[f32; 8]>,
     ) -> (u32, u32) {
         let offset = out_stops.len() as u32;
-        let Some(bytes) = extra else {
-            return (offset, 0);
-        };
+        let Some(bytes) = extra else { return (offset, 0); };
         let mut count = 0u32;
-        for chunk in bytes.chunks_exact(20).take(32) {
-            let r = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let g = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            let b = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-            let a = f32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
-            let pos = f32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+        for chunk in bytes.as_chunks::<20>().0.iter().take(32) {
+            let f = |i| f32::from_le_bytes([chunk[i], chunk[i + 1], chunk[i + 2], chunk[i + 3]]);
+            let (r, g, b, a, pos) = (f(0), f(4), f(8), f(12), f(16));
             let coord = match interp_id {
                 0 => {
                     let lab = oklab::to_lab([f64::from(r), f64::from(g), f64::from(b)]);
@@ -944,138 +1007,79 @@ impl GradientBarNode {
     }
 
     fn build_instance(spec: &CustomDrawSpec<'_>, out_stops: &mut Vec<[f32; 8]>) -> [f32; 24] {
-        let p = spec.cmd.params;
-        let interp_id = p[4].round().max(0.0) as u32;
-        let checker_px = p[5] * spec.scale;
+        let p = spec.params::<GradientBarParams>().unwrap_or_default();
         let (stop_offset, stop_count) =
-            Self::decode_and_push_stops(spec.cmd.extra.as_deref(), interp_id, out_stops);
-        let radii = Radii([
-            p[0] * spec.scale,
-            p[1] * spec.scale,
-            p[2] * spec.scale,
-            p[3] * spec.scale,
-        ])
-        .clamped(spec.px_bounds.width, spec.px_bounds.height)
-        .0;
+            Self::decode_and_push_stops(spec.cmd.extra.as_deref(), p.interp_id, out_stops);
+        let radii = Radii(p.radii.map(|v| v * spec.scale))
+            .clamped(spec.px_bounds.width, spec.px_bounds.height)
+            .0;
         let b = spec.px_bounds.to_array();
+        let (cr, rd) = (spec.clip_rect, spec.clip_radii);
         [
-            b[0],
-            b[1],
-            b[2],
-            b[3],
-            stop_offset as f32,
-            stop_count as f32,
-            interp_id as f32,
-            checker_px,
-            -1.0,
-            0.0,
-            2.3,
-            spec.opacity,
-            radii[0],
-            radii[1],
-            radii[2],
-            radii[3],
-            spec.clip_rect[0],
-            spec.clip_rect[1],
-            spec.clip_rect[2],
-            spec.clip_rect[3],
-            spec.clip_radii[0],
-            spec.clip_radii[1],
-            spec.clip_radii[2],
-            spec.clip_radii[3],
+            b[0], b[1], b[2], b[3],
+            stop_offset as f32, stop_count as f32, p.interp_id as f32, p.checker_cell * spec.scale,
+            -1.0, 0.0, 2.3, spec.opacity,
+            radii[0], radii[1], radii[2], radii[3],
+            cr[0], cr[1], cr[2], cr[3],
+            rd[0], rd[1], rd[2], rd[3],
         ]
     }
 }
 
 impl CustomRenderNode for GradientBarNode {
     fn prewarm(
-        &mut self,
-        device: &wgpu::Device,
-        info: &CustomRenderInfo<'_>,
-        queue: &mut PrewarmQueue,
+        &mut self, device: &wgpu::Device, info: &CustomRenderInfo<'_>, queue: &mut PrewarmQueue,
     ) {
         self.pipelines.prewarm(
-            device,
-            info,
-            queue,
-            "capy gradient_bar",
-            &[info.storage_layout, info.frag_storage_layout],
-            Self::wgsl_body,
-            "vs_main",
-            "fs_main",
+            device, info, queue, "capy gradient_bar",
+            &[info.storage_layout, info.frag_storage_layout], Self::wgsl_body, "vs_main", "fs_main",
         );
     }
 
-    fn pipelines_ready(&self) -> bool {
-        self.pipelines.is_ready()
-    }
+    fn pipelines_ready(&self) -> bool { self.pipelines.is_ready() }
 
     fn begin_frame(&mut self) {
-        self.bake_instances.clear();
+        self.batch.clear();
         self.bake_stops.clear();
-        self.direct_instances.clear();
-        self.sorted_direct.clear();
         self.direct_stops.clear();
     }
 
     fn prepare_bake(
-        &mut self,
-        device: &wgpu::Device,
-        info: &CustomRenderInfo<'_>,
-        spec: &CustomDrawSpec<'_>,
+        &mut self, device: &wgpu::Device, info: &CustomRenderInfo<'_>, spec: &CustomDrawSpec<'_>,
     ) -> u32 {
         let _ = self.pipelines.ensure_bake(
-            device,
-            info,
-            "capy gradient_bar",
-            &[info.storage_layout, info.frag_storage_layout],
-            Self::wgsl_body,
-            "vs_main",
-            "fs_main",
+            device, info, "capy gradient_bar", &[info.storage_layout, info.frag_storage_layout],
+            Self::wgsl_body, "vs_main", "fs_main",
         );
-        let idx = self.bake_instances.len() as u32;
         let inst = Self::build_instance(spec, &mut self.bake_stops);
-        self.bake_instances.push(inst);
-        idx
+        self.batch.push_bake(inst)
     }
 
     fn upload_bakes(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        info: &CustomRenderInfo<'_>,
-        allocs: &mut u64,
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+        info: &CustomRenderInfo<'_>, allocs: &mut u64,
     ) {
-        if self.bake_instances.is_empty() {
+        if self.batch.bake.is_empty() {
             return;
         }
-        self.upload_scratch.clear();
-        for inst in &self.bake_instances {
-            push_f32s(&mut self.upload_scratch, inst);
-        }
-        let buf = self.bake_buf.get_or_insert_with(|| {
-            *allocs = allocs.saturating_add(1);
-            CustomStorageBuffer::new(device, info.storage_layout, "capy grad bake", 2048)
-        });
-        buf.upload_bytes(device, queue, info.storage_layout, &self.upload_scratch, allocs);
-
-        self.upload_scratch.clear();
-        if self.bake_stops.is_empty() {
-            push_f32s(&mut self.upload_scratch, &[0.0; 8]);
-        } else {
-            for s in &self.bake_stops {
-                push_f32s(&mut self.upload_scratch, s);
-            }
-        }
-        let sbuf = self.bake_stops_buf.get_or_insert_with(|| {
-            *allocs = allocs.saturating_add(1);
-            CustomStorageBuffer::new(device, info.frag_storage_layout, "capy grad bake stops", 2048)
-        });
-        sbuf.upload_bytes(
-            device,
-            queue,
-            info.frag_storage_layout,
-            &self.upload_scratch,
+        upload_f32_slot(
+            &mut self.batch.bake_buf,
+            &mut self.upload_scratch,
+            &self.batch.bake,
+            SlotUpload {
+                device, queue, layout: info.storage_layout,
+                label: "capy grad bake", initial_cap: 2048, fallback_zero: false,
+            },
+            allocs,
+        );
+        upload_f32_slot(
+            &mut self.bake_stops_buf,
+            &mut self.upload_scratch,
+            &self.bake_stops,
+            SlotUpload {
+                device, queue, layout: info.frag_storage_layout,
+                label: "capy grad bake stops", initial_cap: 2048, fallback_zero: true,
+            },
             allocs,
         );
     }
@@ -1083,11 +1087,9 @@ impl CustomRenderNode for GradientBarNode {
     fn draw_bake<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, bake_index: u32) {
         let (Some(pipe), Some(buf), Some(sbuf)) = (
             self.pipelines.bake(),
-            self.bake_buf.as_ref(),
+            self.batch.bake_buf.as_ref(),
             self.bake_stops_buf.as_ref(),
-        ) else {
-            return;
-        };
+        ) else { return; };
         pass.set_pipeline(pipe);
         pass.set_bind_group(1, buf.bind_group(), &[]);
         pass.set_bind_group(2, sbuf.bind_group(), &[]);
@@ -1095,78 +1097,45 @@ impl CustomRenderNode for GradientBarNode {
     }
 
     fn prepare_direct(
-        &mut self,
-        device: &wgpu::Device,
-        info: &CustomRenderInfo<'_>,
-        spec: &CustomDrawSpec<'_>,
+        &mut self, device: &wgpu::Device, info: &CustomRenderInfo<'_>, spec: &CustomDrawSpec<'_>,
     ) -> u32 {
         let _ = self.pipelines.ensure_direct(
-            device,
-            info,
-            "capy gradient_bar",
-            &[info.storage_layout, info.frag_storage_layout],
-            Self::wgsl_body,
-            "vs_main",
-            "fs_main",
+            device, info, "capy gradient_bar", &[info.storage_layout, info.frag_storage_layout],
+            Self::wgsl_body, "vs_main", "fs_main",
         );
-        let idx = self.direct_instances.len() as u32;
         let inst = Self::build_instance(spec, &mut self.direct_stops);
-        self.direct_instances.push(inst);
-        idx
+        self.batch.push_direct(inst)
     }
 
     fn compact_direct(&mut self, slices: &[(u32, u32)]) -> (u32, u32) {
-        let start = self.sorted_direct.len() as u32;
-        for &(s, c) in slices {
-            let a = s as usize;
-            self.sorted_direct
-                .extend_from_slice(&self.direct_instances[a..a + c as usize]);
-        }
-        (start, self.sorted_direct.len() as u32 - start)
+        self.batch.compact_direct(slices)
     }
 
     fn upload_direct(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        info: &CustomRenderInfo<'_>,
-        allocs: &mut u64,
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+        info: &CustomRenderInfo<'_>, allocs: &mut u64,
     ) {
-        if self.sorted_direct.is_empty() {
+        if self.batch.sorted_direct.is_empty() {
             return;
         }
-        self.upload_scratch.clear();
-        for inst in &self.sorted_direct {
-            push_f32s(&mut self.upload_scratch, inst);
-        }
-        let buf = self.direct_buf.get_or_insert_with(|| {
-            *allocs = allocs.saturating_add(1);
-            CustomStorageBuffer::new(device, info.storage_layout, "capy grad direct", 2048)
-        });
-        buf.upload_bytes(device, queue, info.storage_layout, &self.upload_scratch, allocs);
-
-        self.upload_scratch.clear();
-        if self.direct_stops.is_empty() {
-            push_f32s(&mut self.upload_scratch, &[0.0; 8]);
-        } else {
-            for s in &self.direct_stops {
-                push_f32s(&mut self.upload_scratch, s);
-            }
-        }
-        let sbuf = self.direct_stops_buf.get_or_insert_with(|| {
-            *allocs = allocs.saturating_add(1);
-            CustomStorageBuffer::new(
-                device,
-                info.frag_storage_layout,
-                "capy grad direct stops",
-                4096,
-            )
-        });
-        sbuf.upload_bytes(
-            device,
-            queue,
-            info.frag_storage_layout,
-            &self.upload_scratch,
+        upload_f32_slot(
+            &mut self.batch.direct_buf,
+            &mut self.upload_scratch,
+            &self.batch.sorted_direct,
+            SlotUpload {
+                device, queue, layout: info.storage_layout,
+                label: "capy grad direct", initial_cap: 2048, fallback_zero: false,
+            },
+            allocs,
+        );
+        upload_f32_slot(
+            &mut self.direct_stops_buf,
+            &mut self.upload_scratch,
+            &self.direct_stops,
+            SlotUpload {
+                device, queue, layout: info.frag_storage_layout,
+                label: "capy grad direct stops", initial_cap: 4096, fallback_zero: true,
+            },
             allocs,
         );
     }
@@ -1174,11 +1143,9 @@ impl CustomRenderNode for GradientBarNode {
     fn draw_direct<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, start: u32, count: u32) {
         let (Some(pipe), Some(buf), Some(sbuf)) = (
             self.pipelines.direct(),
-            self.direct_buf.as_ref(),
+            self.batch.direct_buf.as_ref(),
             self.direct_stops_buf.as_ref(),
-        ) else {
-            return;
-        };
+        ) else { return; };
         pass.set_pipeline(pipe);
         pass.set_bind_group(1, buf.bind_group(), &[]);
         pass.set_bind_group(2, sbuf.bind_group(), &[]);
@@ -1186,10 +1153,9 @@ impl CustomRenderNode for GradientBarNode {
     }
 
     fn estimated_gpu_bytes(&self) -> u64 {
-        self.bake_buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
-            + self.bake_stops_buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
-            + self.direct_buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
-            + self.direct_stops_buf.as_ref().map_or(0, CustomStorageBuffer::capacity)
+        self.batch.gpu_bytes()
+            + buf_capacity(&self.bake_stops_buf)
+            + buf_capacity(&self.direct_stops_buf)
     }
 }
 
@@ -1317,7 +1283,7 @@ mod gpu_tests {
         extent: [u32; 2],
     ) -> Vec<[f32; 4]> {
         let raw = readback_bytes(device, queue, texture, extent, 8);
-        raw.chunks_exact(8)
+        raw.as_chunks::<8>().0.iter()
             .map(|c| {
                 [
                     layer_core::color::f16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32(),
@@ -1336,7 +1302,7 @@ mod gpu_tests {
         extent: [u32; 2],
     ) -> Vec<[f32; 4]> {
         let raw = readback_bytes(device, queue, texture, extent, 4);
-        raw.chunks_exact(4)
+        raw.as_chunks::<4>().0.iter()
             .map(|c| {
                 let word = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                 [
@@ -1577,16 +1543,16 @@ mod gpu_tests {
             })
             .collect();
         let mut list = DisplayList::new(Size::new(320.0, 80.0), 1.0);
-        list.push(gradient_bar_cmd(
-            Rect::new(16.0, 16.0, 288.0, 32.0),
-            Radii::uniform(6.0),
-            &stops,
-            GradientInterpolation::Oklab,
-            layer_color::TRANSPARENCY_CHECKER_CELL,
-            TransformId::ROOT,
-            None,
-            EffectId::ROOT,
-        ));
+        list.push(gradient_bar_cmd(GradientBarDraw {
+            rect: Rect::new(16.0, 16.0, 288.0, 32.0),
+            radii: Radii::uniform(6.0),
+            stops: &stops,
+            interpolation: GradientInterpolation::Oklab,
+            checker_cell: layer_color::TRANSPARENCY_CHECKER_CELL,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        }));
         let tx = SceneTransaction {
             display_list: Arc::new(list),
             transforms: TransformTree::new(),

@@ -1,7 +1,11 @@
-use std::sync::Arc;
+use std::any::TypeId;
+use std::collections::HashSet;
+use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::geometry::{Radii, Rect, Size};
+use crate::geometry::{FontFamilyKind, Radii, Rect, Size, TextStyle, fnv1a_bytes};
 use crate::property::{
     ClipId, ClipTree, EffectId, EffectTree, NodeId, ScrollId, ScrollTree, TransformId,
     TransformTree,
@@ -13,22 +17,14 @@ pub struct Color(pub [f32; 4]);
 impl Color {
     pub const TRANSPARENT: Self = Self([0.0, 0.0, 0.0, 0.0]);
     pub const WHITE: Self = Self([1.0, 1.0, 1.0, 1.0]);
-
-    pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
-        Self([r, g, b, a])
-    }
+    pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self { Self([r, g, b, a]) }
 
     pub fn from_rgb_u8(rgb: [u8; 3], alpha: f32) -> Self {
         Self([f32::from(rgb[0]) / 255.0, f32::from(rgb[1]) / 255.0, f32::from(rgb[2]) / 255.0, alpha])
     }
 
-    pub const fn with_alpha(self, alpha: f32) -> Self {
-        Self([self.0[0], self.0[1], self.0[2], alpha])
-    }
-
-    pub const fn to_array(self) -> [f32; 4] {
-        self.0
-    }
+    pub const fn with_alpha(self, alpha: f32) -> Self { Self([self.0[0], self.0[1], self.0[2], alpha]) }
+    pub const fn to_array(self) -> [f32; 4] { self.0 }
 
     pub fn to_hex_rgb(self) -> String {
         let [r, g, b] = [0, 1, 2].map(|i| (self.0[i].clamp(0.0, 1.0) * 255.0).round() as u8);
@@ -36,8 +32,7 @@ impl Color {
     }
 
     pub fn alpha_over(self, overlay: Self, overlay_alpha: f32) -> Self {
-        let oa = overlay_alpha.clamp(0.0, 1.0);
-        let ba = self.0[3].clamp(0.0, 1.0);
+        let (oa, ba) = (overlay_alpha.clamp(0.0, 1.0), self.0[3].clamp(0.0, 1.0));
         let out_a = oa + ba * (1.0 - oa);
         if out_a <= 1e-6 { return Self::TRANSPARENT; }
         let inv = 1.0 / out_a;
@@ -74,17 +69,257 @@ impl CustomNodeId {
     }
 }
 
+pub const MAX_CUSTOM_PARAM_BYTES: usize = 64;
+
+pub struct ParamWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> ParamWriter<'a> {
+    pub fn new(buf: &'a mut [u8]) -> Self { Self { buf, pos: 0 } }
+    pub fn write_u8(&mut self, value: u8) { self.write_bytes(&[value]); }
+    pub fn write_u32(&mut self, value: u32) { self.write_bytes(&value.to_le_bytes()); }
+    pub fn write_i32(&mut self, value: i32) { self.write_bytes(&value.to_le_bytes()); }
+    pub fn write_f32(&mut self, value: f32) { self.write_bytes(&value.to_le_bytes()); }
+    pub fn write_f32_array<const N: usize>(&mut self, values: [f32; N]) { for v in values { self.write_f32(v); } }
+    pub fn finish(self) -> usize { self.pos }
+
+    pub fn write_bytes(&mut self, src: &[u8]) {
+        let end = self.pos + src.len();
+        assert!(end <= self.buf.len(), "CustomParamData exceeded buffer capacity");
+        self.buf[self.pos..end].copy_from_slice(src);
+        self.pos = end;
+    }
+}
+
+pub struct ParamReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ParamReader<'a> {
+    pub fn new(buf: &'a [u8]) -> Self { Self { buf, pos: 0 } }
+    pub fn read_u8(&mut self) -> Option<u8> { Some(self.read_bytes::<1>()?[0]) }
+    pub fn read_u32(&mut self) -> Option<u32> { Some(u32::from_le_bytes(self.read_bytes::<4>()?)) }
+    pub fn read_i32(&mut self) -> Option<i32> { Some(i32::from_le_bytes(self.read_bytes::<4>()?)) }
+    pub fn read_f32(&mut self) -> Option<f32> { Some(f32::from_le_bytes(self.read_bytes::<4>()?)) }
+
+    pub fn read_f32_array<const N: usize>(&mut self) -> Option<[f32; N]> {
+        let mut out = [0.0; N];
+        for slot in &mut out { *slot = self.read_f32()?; }
+        Some(out)
+    }
+
+    pub fn read_bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let end = self.pos.checked_add(N)?;
+        let slice = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        slice.try_into().ok()
+    }
+}
+
+pub trait CustomParamData: 'static + Sized {
+    fn encode_params(&self, dst: &mut [u8]) -> usize;
+    fn decode_params(src: &[u8]) -> Option<Self>;
+}
+
+impl CustomParamData for () {
+    fn encode_params(&self, _dst: &mut [u8]) -> usize { 0 }
+    fn decode_params(src: &[u8]) -> Option<Self> { src.is_empty().then_some(()) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CustomParams {
+    type_id: Option<TypeId>,
+    len: u8,
+    bytes: [u8; MAX_CUSTOM_PARAM_BYTES],
+}
+
+impl Default for CustomParams {
+    fn default() -> Self { Self::EMPTY }
+}
+
+impl CustomParams {
+    pub const EMPTY: Self = Self { type_id: None, len: 0, bytes: [0; MAX_CUSTOM_PARAM_BYTES] };
+
+    pub fn encode<T: CustomParamData>(value: &T) -> Self {
+        let mut bytes = [0u8; MAX_CUSTOM_PARAM_BYTES];
+        let len = value.encode_params(&mut bytes);
+        assert!(len <= MAX_CUSTOM_PARAM_BYTES, "CustomParamData encoded length {len} exceeds {MAX_CUSTOM_PARAM_BYTES} bytes");
+        Self { type_id: Some(TypeId::of::<T>()), len: len as u8, bytes }
+    }
+
+    pub fn decode<T: CustomParamData>(&self) -> Option<T> {
+        (self.type_id == Some(TypeId::of::<T>())).then(|| T::decode_params(self.as_bytes())).flatten()
+    }
+
+    pub const fn is_empty(&self) -> bool { self.type_id.is_none() }
+    pub const fn len(&self) -> usize { self.len as usize }
+    pub fn as_bytes(&self) -> &[u8] { &self.bytes[..usize::from(self.len)] }
+    pub const fn type_id(&self) -> Option<TypeId> { self.type_id }
+    pub fn content_hash(&self) -> u64 { fnv1a_bytes(self.as_bytes()) }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CustomDraw {
     pub node: CustomNodeId,
     pub rect: Rect,
     pub cache_key: Option<u64>,
     pub cache_group: u32,
-    pub params: [f32; 12],
+    pub params: CustomParams,
     pub extra: Option<Arc<[u8]>>,
     pub transform: TransformId,
     pub clip: Option<ClipId>,
     pub effect: EffectId,
+}
+
+#[derive(Clone, Copy, Eq)]
+pub struct IconId(&'static str);
+
+impl IconId {
+    pub const fn from_static(name: &'static str) -> Self { Self(name) }
+    pub const fn as_str(self) -> &'static str { self.0 }
+
+    pub fn intern(name: &str) -> Self {
+        static INTERNER: OnceLock<RwLock<HashSet<&'static str>>> = OnceLock::new();
+        let table = INTERNER.get_or_init(|| RwLock::new(HashSet::new()));
+        if let Ok(guard) = table.read() && let Some(&existing) = guard.get(name) {
+            return Self(existing);
+        }
+        let mut guard = table.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&existing) = guard.get(name) {
+            return Self(existing);
+        }
+        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        guard.insert(leaked);
+        Self(leaked)
+    }
+}
+
+impl PartialEq for IconId {
+    fn eq(&self, other: &Self) -> bool {
+        (std::ptr::eq(self.0.as_ptr(), other.0.as_ptr()) && self.0.len() == other.0.len()) || self.0 == other.0
+    }
+}
+impl Hash for IconId {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.0.hash(state); }
+}
+impl fmt::Debug for IconId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_tuple("IconId").field(&self.0).finish() }
+}
+impl fmt::Display for IconId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.0) }
+}
+impl AsRef<str> for IconId {
+    fn as_ref(&self) -> &str { self.0 }
+}
+impl From<&'static str> for IconId {
+    fn from(name: &'static str) -> Self { Self::from_static(name) }
+}
+
+pub const MAX_GRADIENT_STOPS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GradientStop {
+    pub offset: f32,
+    pub color: [f32; 4],
+}
+
+impl GradientStop {
+    pub const fn new(offset: f32, color: [f32; 4]) -> Self { Self { offset, color } }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GradientStops {
+    stops: [GradientStop; MAX_GRADIENT_STOPS],
+    len: u8,
+}
+
+impl GradientStops {
+    pub fn from_slice(src: &[GradientStop]) -> Self {
+        let count = src.len().min(MAX_GRADIENT_STOPS);
+        let mut stops = [GradientStop::new(0.0, [0.0; 4]); MAX_GRADIENT_STOPS];
+        stops[..count].copy_from_slice(&src[..count]);
+        stops[..count].sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        Self { stops, len: count as u8 }
+    }
+
+    pub const fn two(start_color: [f32; 4], end_color: [f32; 4]) -> Self {
+        let mut stops = [GradientStop::new(0.0, [0.0; 4]); MAX_GRADIENT_STOPS];
+        stops[0] = GradientStop::new(0.0, start_color);
+        stops[1] = GradientStop::new(1.0, end_color);
+        Self { stops, len: 2 }
+    }
+
+    pub fn as_slice(&self) -> &[GradientStop] { &self.stops[..usize::from(self.len)] }
+    pub const fn len(&self) -> usize { self.len as usize }
+    pub const fn is_empty(&self) -> bool { self.len == 0 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FillStyle {
+    Linear { start: [f32; 2], end: [f32; 2], stops: GradientStops },
+    Radial { center: [f32; 2], radius: f32, stops: GradientStops },
+    Checker { tile_size: f32, color_a: [f32; 4], color_b: [f32; 4] },
+}
+
+impl FillStyle {
+    pub const fn linear(start: [f32; 2], end: [f32; 2], stops: GradientStops) -> Self { Self::Linear { start, end, stops } }
+    pub const fn radial(center: [f32; 2], radius: f32, stops: GradientStops) -> Self { Self::Radial { center, radius, stops } }
+    pub const fn checker(tile_size: f32, color_a: [f32; 4], color_b: [f32; 4]) -> Self { Self::Checker { tile_size, color_a, color_b } }
+
+    pub fn linear_angle(angle_rad: f32, stops: GradientStops) -> Self {
+        let (dx, dy) = (angle_rad.cos(), angle_rad.sin());
+        let half = 0.5 * (dx.abs() + dy.abs());
+        Self::Linear { start: [0.5 - dx * half, 0.5 - dy * half], end: [0.5 + dx * half, 0.5 + dy * half], stops }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FillQuad {
+    pub rect: Rect,
+    pub radii: Radii,
+    pub shape: ShapeKind,
+    pub fill: FillStyle,
+    pub border_color: [f32; 4],
+    pub border_width: f32,
+    pub transform: TransformId,
+    pub clip: Option<ClipId>,
+    pub effect: EffectId,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StrokeAlign {
+    #[default]
+    Inside,
+    Center,
+    Outside,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PolylineVertex {
+    pub pos: [f32; 2],
+    pub width: f32,
+    pub color: [f32; 4],
+}
+
+impl PolylineVertex {
+    pub const fn new(pos: [f32; 2], width: f32, color: [f32; 4]) -> Self { Self { pos, width, color } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowCutout {
+    pub rect: Rect,
+    pub radii: Radii,
+    pub shape: ShapeKind,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextTruncate {
+    #[default]
+    None,
+    Ellipsis,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -105,18 +340,7 @@ pub struct PositionedGlyph {
     pub is_color: bool,
 }
 
-pub fn f32_key(v: f32) -> u32 {
-    if v == 0.0 { 0 } else { v.to_bits() }
-}
-
-fn text_hash(text: &str) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in text.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
+pub fn f32_key(v: f32) -> u32 { if v == 0.0 { 0 } else { v.to_bits() } }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
@@ -125,9 +349,13 @@ pub struct TextRun {
     pub rect: Rect,
     pub font_size: f32,
     pub font_weight: f32,
+    pub family: FontFamilyKind,
+    pub tabular_nums: bool,
+    pub line_height: Option<f32>,
     pub color: [f32; 4],
     pub align: TextAlign,
     pub max_lines: Option<u32>,
+    pub truncate: TextTruncate,
     pub transform: TransformId,
     pub clip: Option<ClipId>,
     pub effect: EffectId,
@@ -144,35 +372,42 @@ impl TextRun {
         effect: EffectId,
     ) -> Self {
         let text: Arc<str> = text.into();
-        let text_key = text_hash(&text);
+        let text_key = fnv1a_bytes(text.as_bytes());
         Self {
             text_key,
             text,
             rect,
             font_size,
             font_weight: 400.0,
+            family: FontFamilyKind::SansSerif,
+            tabular_nums: false,
+            line_height: None,
             color,
             align: TextAlign::Start,
             max_lines: None,
+            truncate: TextTruncate::None,
             transform,
             clip,
             effect,
         }
     }
 
-    pub fn with_weight(mut self, weight: f32) -> Self {
-        self.font_weight = weight;
-        self
-    }
+    pub fn with_weight(mut self, weight: f32) -> Self { self.font_weight = weight; self }
+    pub fn with_family(mut self, family: FontFamilyKind) -> Self { self.family = family; self }
+    pub fn with_tabular_nums(mut self, tabular_nums: bool) -> Self { self.tabular_nums = tabular_nums; self }
+    pub fn with_line_height(mut self, line_height: Option<f32>) -> Self { self.line_height = line_height; self }
+    pub fn with_align(mut self, align: TextAlign) -> Self { self.align = align; self }
+    pub fn with_max_lines(mut self, max_lines: Option<u32>) -> Self { self.max_lines = max_lines; self }
+    pub fn with_truncate(mut self, truncate: TextTruncate) -> Self { self.truncate = truncate; self }
 
-    pub fn with_align(mut self, align: TextAlign) -> Self {
-        self.align = align;
-        self
-    }
-
-    pub fn with_max_lines(mut self, max_lines: Option<u32>) -> Self {
-        self.max_lines = max_lines;
-        self
+    pub const fn style(&self) -> TextStyle {
+        TextStyle {
+            font_size: self.font_size,
+            font_weight: self.font_weight,
+            family: self.family,
+            tabular_nums: self.tabular_nums,
+            line_height: self.line_height,
+        }
     }
 }
 
@@ -196,6 +431,8 @@ pub enum DrawCmd {
         color: [f32; 4],
         offset: [f32; 2],
         blur_radius: f32,
+        spread: f32,
+        cutout: Option<ShadowCutout>,
         transform: TransformId,
         clip: Option<ClipId>,
         effect: EffectId,
@@ -203,10 +440,55 @@ pub enum DrawCmd {
     GlassPanel {
         rect: Rect,
         radii: Radii,
+        shape: ShapeKind,
         tint: [f32; 4],
         border_color: [f32; 4],
         border_width: f32,
         mode: GlassMode,
+        transform: TransformId,
+        clip: Option<ClipId>,
+        effect: EffectId,
+    },
+    FillQuad(Box<FillQuad>),
+    StrokeQuad {
+        rect: Rect,
+        radii: Radii,
+        shape: ShapeKind,
+        color: [f32; 4],
+        width: f32,
+        offset: f32,
+        align: StrokeAlign,
+        transform: TransformId,
+        clip: Option<ClipId>,
+        effect: EffectId,
+    },
+    RingArc {
+        center: [f32; 2],
+        radius: f32,
+        thickness: f32,
+        start_angle: f32,
+        sweep_angle: f32,
+        round_caps: bool,
+        align: StrokeAlign,
+        color: [f32; 4],
+        transform: TransformId,
+        clip: Option<ClipId>,
+        effect: EffectId,
+    },
+    ConcaveFillet {
+        rect: Rect,
+        radii: Radii,
+        shape: ShapeKind,
+        fill: [f32; 4],
+        border_color: [f32; 4],
+        border_width: f32,
+        transform: TransformId,
+        clip: Option<ClipId>,
+        effect: EffectId,
+    },
+    Polyline {
+        vertices: Arc<[PolylineVertex]>,
+        closed: bool,
         transform: TransformId,
         clip: Option<ClipId>,
         effect: EffectId,
@@ -231,7 +513,7 @@ pub enum DrawCmd {
     },
     Icon {
         rect: Rect,
-        name: &'static str,
+        icon: IconId,
         tint: [f32; 4],
         transform: TransformId,
         clip: Option<ClipId>,
@@ -247,52 +529,71 @@ pub enum DrawCmd {
 }
 
 impl DrawCmd {
-    pub fn world_bounds(&self, transforms: &TransformTree) -> Rect {
+    fn meta(&self) -> (TransformId, Option<ClipId>, EffectId) {
         match self {
-            Self::QuadSdf {
-                rect, transform, ..
-            }
-            | Self::GlassPanel {
-                rect, transform, ..
-            }
-            | Self::Image {
-                rect, transform, ..
-            }
-            | Self::Icon {
-                rect, transform, ..
-            }
-            | Self::PunchHole {
-                rect, transform, ..
-            } => transforms.transform_rect(*transform, *rect),
-            Self::Custom(draw) => transforms.transform_rect(draw.transform, draw.rect),
-            Self::ShadowSdf {
-                rect,
-                offset,
-                blur_radius,
-                transform,
-                ..
-            } => {
-                let spread = (blur_radius.max(0.0) * 2.5).ceil() + 2.0;
-                let shadow_rect = rect.translate(offset[0], offset[1]).expand(spread);
-                transforms.transform_rect(*transform, rect.union(shadow_rect))
-            }
-            Self::TextRun(run) => transforms.transform_rect(run.transform, run.rect),
-            Self::GlyphRun {
-                glyphs, transform, ..
-            } => {
-                let mut bounds = Rect::ZERO;
-                for glyph in glyphs {
-                    let g = Rect::new(
-                        glyph.x,
-                        glyph.y - glyph.size_px,
-                        glyph.size_px,
-                        glyph.size_px * 1.4,
-                    );
-                    bounds = bounds.union(g);
-                }
-                transforms.transform_rect(*transform, bounds)
-            }
+            Self::QuadSdf { transform, clip, effect, .. }
+            | Self::ShadowSdf { transform, clip, effect, .. }
+            | Self::GlassPanel { transform, clip, effect, .. }
+            | Self::StrokeQuad { transform, clip, effect, .. }
+            | Self::RingArc { transform, clip, effect, .. }
+            | Self::ConcaveFillet { transform, clip, effect, .. }
+            | Self::Polyline { transform, clip, effect, .. }
+            | Self::GlyphRun { transform, clip, effect, .. }
+            | Self::Image { transform, clip, effect, .. }
+            | Self::Icon { transform, clip, effect, .. }
+            | Self::PunchHole { transform, clip, effect, .. } => (*transform, *clip, *effect),
+            Self::FillQuad(fill) => (fill.transform, fill.clip, fill.effect),
+            Self::TextRun(run) => (run.transform, run.clip, run.effect),
+            Self::Custom(draw) => (draw.transform, draw.clip, draw.effect),
         }
+    }
+
+    pub fn transform(&self) -> TransformId { self.meta().0 }
+    pub fn clip(&self) -> Option<ClipId> { self.meta().1 }
+    pub fn effect(&self) -> EffectId { self.meta().2 }
+
+    pub fn world_bounds(&self, transforms: &TransformTree) -> Rect {
+        let local = match self {
+            Self::QuadSdf { rect, .. }
+            | Self::GlassPanel { rect, .. }
+            | Self::ConcaveFillet { rect, .. }
+            | Self::Image { rect, .. }
+            | Self::Icon { rect, .. }
+            | Self::PunchHole { rect, .. } => *rect,
+            Self::FillQuad(fill) => fill.rect,
+            Self::Custom(draw) => draw.rect,
+            Self::TextRun(run) => run.rect,
+            Self::StrokeQuad { rect, width, offset, align, .. } => {
+                let w = width.max(0.0);
+                let expand = match align {
+                    StrokeAlign::Inside => *offset,
+                    StrokeAlign::Center => *offset + w * 0.5,
+                    StrokeAlign::Outside => *offset + w,
+                };
+                rect.expand(expand.max(0.0))
+            }
+            Self::RingArc { center, radius, thickness, align, .. } => {
+                let (r, t) = (radius.max(0.0), thickness.max(0.0));
+                let outer = match align {
+                    StrokeAlign::Inside => r,
+                    StrokeAlign::Center => r + t * 0.5,
+                    StrokeAlign::Outside => r + t,
+                };
+                Rect::new(center[0] - outer, center[1] - outer, outer * 2.0, outer * 2.0)
+            }
+            Self::Polyline { vertices, .. } => vertices.iter().fold(Rect::ZERO, |b, v| {
+                let r = v.width.max(0.0) * 0.5;
+                b.union(Rect::new(v.pos[0] - r, v.pos[1] - r, r * 2.0, r * 2.0))
+            }),
+            Self::ShadowSdf { rect, offset, blur_radius, spread, .. } => {
+                let margin = (blur_radius.max(0.0) * 2.5).ceil() + spread.max(0.0) + 2.0;
+                rect.union(rect.translate(offset[0], offset[1]).expand(margin))
+            }
+            Self::GlyphRun { glyphs, .. } => glyphs.iter().fold(Rect::ZERO, |b, g| {
+                b.union(Rect::new(g.x, g.y - g.size_px, g.size_px, g.size_px * 1.4))
+            }),
+        };
+        transforms.transform_rect(self.transform(), local)
     }
 }
 
@@ -306,26 +607,14 @@ pub struct DisplayList {
 
 impl DisplayList {
     pub fn new(viewport: Size, scale: f32) -> Self {
-        Self {
-            commands: Vec::new(),
-            viewport,
-            scale,
-            corner_radius: 0.0,
-        }
+        Self { commands: Vec::new(), viewport, scale, corner_radius: 0.0 }
     }
-
     pub fn with_corner_radius(mut self, corner_radius: f32) -> Self {
         self.corner_radius = corner_radius.max(0.0);
         self
     }
-
-    pub fn push(&mut self, cmd: DrawCmd) {
-        self.commands.push(cmd);
-    }
-
-    pub fn clear(&mut self) {
-        self.commands.clear();
-    }
+    pub fn push(&mut self, cmd: DrawCmd) { self.commands.push(cmd); }
+    pub fn clear(&mut self) { self.commands.clear(); }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -362,26 +651,13 @@ impl HitRegionBuilder {
 pub struct HitTestRegions(pub Arc<[HitRegion]>);
 
 impl Default for HitTestRegions {
-    fn default() -> Self {
-        Self(Arc::from([]))
-    }
+    fn default() -> Self { Self(Arc::from([])) }
 }
 
 impl HitTestRegions {
-    pub fn from_vec(regions: Vec<HitRegion>) -> Self {
-        Self(Arc::from(regions))
-    }
-
-    pub fn hit_test(&self, point: [f32; 2]) -> Option<&HitRegion> {
-        self.0.iter().rev().find(|r| r.rect.contains(point))
-    }
-
-    pub fn opaque_at(&self, point: [f32; 2]) -> bool {
-        self.0
-            .iter()
-            .rev()
-            .any(|r| r.opaque && r.rect.contains(point))
-    }
+    pub fn from_vec(regions: Vec<HitRegion>) -> Self { Self(Arc::from(regions)) }
+    pub fn hit_test(&self, point: [f32; 2]) -> Option<&HitRegion> { self.0.iter().rev().find(|r| r.rect.contains(point)) }
+    pub fn opaque_at(&self, point: [f32; 2]) -> bool { self.0.iter().rev().any(|r| r.opaque && r.rect.contains(point)) }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -413,7 +689,7 @@ impl SceneTransaction {
     pub fn copy_from(&mut self, src: &Self) {
         self.display_list = src.display_list.clone();
         self.transforms.copy_from(&src.transforms);
-        self.clips = src.clips.clone();
+        self.clips.copy_from(&src.clips);
         self.effects.copy_from(&src.effects);
         self.scrolls.copy_from(&src.scrolls);
         self.hit_regions = src.hit_regions.clone();

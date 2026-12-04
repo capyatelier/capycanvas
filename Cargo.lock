@@ -2256,15 +2256,12 @@ version = "1.1.0"
 dependencies = [
  "accesskit",
  "ctk",
- "ctk-render",
  "ctk-scene",
- "layer-color",
  "layer-core",
  "layer-render",
  "layer-ui",
- "pollster",
+ "layer-ui-kit",
  "serde",
- "wgpu",
 ]
 
 [[package]]
@@ -2296,6 +2293,21 @@ dependencies = [
  "serde_json",
  "wgpu",
  "zbus",
+]
+
+[[package]]
+name = "layer-ui-kit"
+version = "1.1.0"
+dependencies = [
+ "accesskit",
+ "ctk",
+ "ctk-render",
+ "ctk-scene",
+ "layer-color",
+ "layer-core",
+ "layer-ui",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]

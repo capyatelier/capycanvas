@@ -1,138 +1,123 @@
 use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{labeled_node, set_click_enabled};
-use ctk::{Grid, ScrollView, Span, SubtreePaint, VirtualList, in_scroll_hit_range, place};
-use ctk_scene::{Color, Rect, TextAlign};
+use ctk::{EventResponse, Grid, ScrollView, Span, VirtualList, in_scroll_hit_range, place};
+use ctk_scene::Rect;
 use layer_ui::{
     Localizer, MessageId, Panel, PanelScrollMeasurement, ToolSetItem, ToolSetPresentation, UiAction,
 };
+use layer_ui_kit::CapySeparator;
+use layer_ui_kit::components::controls::{paint_brush_group_chip, paint_brush_subtool_row};
 
 use crate::a11y::{BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, TOOL_GROUP_BASE};
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, scroll_keys};
-use crate::panels::{AppMsg, PanelDeps, PanelMeasureContext, PanelView};
+use crate::panels::{
+    AppMsg, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, dispatch_standard_panel_event,
+};
+
+use layer_ui_kit::metrics::brushes::*;
 
 pub struct BrushesPanel {
-    scroll: ScrollView<AppMsg>,
+    pub(crate) scroll: ScrollView<AppMsg>,
 }
 
 impl BrushesPanel {
-    pub fn new() -> Self {
-        Self {
-            scroll: ScrollView::new(scroll_keys::BRUSHES),
-        }
-    }
+    pub fn new() -> Self { Self { scroll: ScrollView::new(scroll_keys::BRUSHES) } }
 }
 
-impl PanelView for BrushesPanel {
-    fn panel(&self) -> Panel {
-        Panel::Brushes
-    }
-
-    fn deps(&self) -> PanelDeps {
-        PanelDeps::BRUSH_TOOL_SET
-    }
-
-    fn scroll_view(&self) -> Option<&ScrollView<AppMsg>> {
-        Some(&self.scroll)
-    }
-
-    fn scroll_view_mut(&mut self) -> Option<&mut ScrollView<AppMsg>> {
-        Some(&mut self.scroll)
-    }
+impl PanelModule for BrushesPanel {
+    fn panel(&self) -> Panel { Panel::Brushes }
+    fn deps(&self) -> PanelDeps { PanelDeps::BRUSH_TOOL_SET }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         measure_tool_set(ctx, &ctx.snapshot.brush.tool_set.presentation(Panel::Brushes, false))
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        paint_brushes_panel(ctx, body);
+        let snapshot = ctx.snapshot;
+        let (groups, subtools) =
+            (&snapshot.brush.tool_set.groups, &snapshot.brush.tool_set.subtools);
+        if body.width < 24.0 || body.height < 24.0 {
+            declare_tool_set(ctx, groups, subtools, &[]);
+            return;
+        }
+        let m = ctx.theme.metrics;
+        let inset = Span::inset(m.spacing.panel_inset, 16.0);
+        let list_vp = place(body, inset, inset);
+        let cols = if groups.is_empty() {
+            1
+        } else {
+            ((list_vp.width / GROUP_CHIP_TARGET_WIDTH).floor() as usize)
+                .clamp(1, groups.len().min(3))
+        };
+        let grid = Grid::new(cols, m.control_height).gap(m.tile_gap, m.tile_gap);
+        let groups_h = if groups.is_empty() { 0.0 } else { grid.height(groups.len()) + m.spacing.xl };
+        let list = VirtualList::new(subtools.len(), m.brush_row_height + ROW_GAP, m.brush_row_height);
+        let mut hits = Vec::new();
+        ctx.with_scroll(scroll_keys::BRUSHES, list_vp, groups_h + list.height(), |ctx, scope| {
+            let scroll_y = scope.offset_y;
+            for (idx, group) in groups.iter().enumerate() {
+                let r = grid.cell(list_vp.width, idx).translate(list_vp.x, list_vp.y);
+                if !in_scroll_hit_range(r.y - scroll_y, r.height, list_vp) {
+                    continue;
+                }
+                let label = group.label.as_ref();
+                let (icon_r, label_r) =
+                    paint_brush_group_chip(&mut ctx.paint, ctx.theme, r, group.icon, label, group.selected);
+                ctx.record(ElementKind::Button, r, Some(label));
+                ctx.record(ElementKind::Icon, icon_r, Some(group.icon));
+                ctx.record(ElementKind::TextRun, label_r, Some(label));
+                if group.enabled && let Some(b) = ctx.push_action_hit(r, group.action.clone()) {
+                    hits.push((&group.action, b));
+                }
+            }
+            if !groups.is_empty() && !subtools.is_empty() {
+                let sep = place(
+                    list_vp,
+                    Span::Fill { before: m.spacing.sm, after: m.spacing.lg - m.spacing.sm, min: 4.0 },
+                    Span::start(groups_h - m.spacing.pad_compact, m.spacing.separator),
+                );
+                ctx.separator(sep, CapySeparator::Border);
+            }
+
+            for idx in list.rows(groups_h - scroll_y, list_vp.height) {
+                let item = &subtools[idx];
+                let row_r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y + groups_h);
+                let label = item.label.as_ref();
+                let (icon_r, name_r) = paint_brush_subtool_row(
+                    &mut ctx.paint, ctx.theme, row_r, item.icon, label, item.selected, item.enabled,
+                );
+                ctx.record(ElementKind::ListRow, row_r, Some(label));
+                ctx.record(ElementKind::Icon, icon_r, Some(item.icon));
+                ctx.record(ElementKind::TextRun, name_r, Some(label));
+                if item.enabled && let Some(b) = ctx.push_action_hit(row_r, item.action.clone()) {
+                    hits.push((&item.action, b));
+                }
+            }
+        });
+
+        declare_tool_set(ctx, groups, subtools, &hits);
+    }
+
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+        dispatch_standard_panel_event(Some(&mut self.scroll), None, event)
     }
 }
 
-pub(crate) fn measure_tool_set(ctx: &PanelMeasureContext<'_>, pres: &ToolSetPresentation<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-    let cols = ((ctx.inner_width / ctx.theme.brush_group_chip_target_width).floor() as usize)
+pub(crate) fn measure_tool_set(
+    ctx: &PanelMeasureContext<'_>, pres: &ToolSetPresentation<'_>,
+) -> (f32, Option<PanelScrollMeasurement>) {
+    let m = ctx.metrics;
+    let cols = ((ctx.inner_width / GROUP_CHIP_TARGET_WIDTH).floor() as usize)
         .clamp(1, pres.groups.len().clamp(1, 3));
     let groups_h = if pres.groups.is_empty() {
         0.0
     } else {
-        pres.groups.len().div_ceil(cols) as f32 * (ctx.theme.control_height + ctx.theme.tile_gap) + ctx.theme.spacing.xl
+        pres.groups.len().div_ceil(cols) as f32 * (m.control_height + m.tile_gap) + m.spacing.xl
     };
-    let sub_h = pres.subtools.len() as f32 * ctx.theme.brush_row_stride();
-    (ctx.theme.spacing.panel_inset * 2.0 + groups_h + sub_h, Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
-}
-
-pub fn paint_brushes_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
-    let snapshot = ctx.snapshot;
-    let (groups, subtools) = (&snapshot.brush.tool_set.groups, &snapshot.brush.tool_set.subtools);
-    if body.width < 24.0 || body.height < 24.0 {
-        declare_tool_set(ctx, groups, subtools, &[]);
-        return;
-    }
-    let theme = *ctx.theme;
-    let list_vp = place(body, Span::inset(theme.spacing.panel_inset, 16.0), Span::inset(theme.spacing.panel_inset, 16.0));
-    let cols = if groups.is_empty() {
-        1
-    } else {
-        ((list_vp.width / theme.brush_group_chip_target_width).floor() as usize).clamp(1, groups.len().min(3))
-    };
-    let grid = Grid::new(cols, theme.control_height).gap(theme.tile_gap, theme.tile_gap);
-    let groups_h = if groups.is_empty() { 0.0 } else { grid.height(groups.len()) + theme.spacing.xl };
-    let list = VirtualList::new(subtools.len(), theme.brush_row_stride(), theme.brush_row_height);
-    let (scroll_id, scroll_tx, scroll_clip, scroll_y) =
-        ctx.begin_vertical_scroll(scroll_keys::BRUSHES, list_vp, groups_h + list.height());
-    let mut hits = Vec::new();
-
-    for (idx, group) in groups.iter().enumerate() {
-        let r = grid.cell(list_vp.width, idx).translate(list_vp.x, list_vp.y);
-        if !in_scroll_hit_range(r.y - scroll_y, r.height, list_vp) {
-            continue;
-        }
-        ctx.selectable_quad(r, theme.radius.control, group.selected, theme.border.selected, scroll_tx, scroll_clip);
-        let icon_r = place(r, Span::start(theme.spacing.md, theme.icon.sm), Span::Center { size: theme.icon.sm });
-        let label_r = place(r, Span::Fill { before: 24.0, after: 4.0, min: 8.0 }, Span::Center { size: theme.typography.body.line_height });
-        let icon_tint = if group.selected { ctx.colors.accent.0 } else { ctx.colors.secondary_text.0 };
-        let text_col = if group.selected { ctx.colors.accent.0 } else { ctx.colors.text.0 };
-        ctx.icon(icon_r, group.icon, icon_tint, scroll_tx, scroll_clip);
-        ctx.label(group.label.as_ref(), label_r, theme.typography.caption.size, text_col, scroll_tx, scroll_clip);
-        ctx.record(ElementKind::Button, r, Some(group.label.as_ref()));
-        ctx.record(ElementKind::Icon, icon_r, Some(group.icon));
-        ctx.record(ElementKind::TextRun, label_r, Some(group.label.as_ref()));
-        if group.enabled {
-            hits.extend(ctx.push_scrolled_action_hit(r, list_vp, scroll_id, scroll_y, group.action.clone()).map(|b| (&group.action, b)));
-        }
-    }
-    if !groups.is_empty() && !subtools.is_empty() {
-        let sep = place(
-            list_vp,
-            Span::Fill { before: theme.spacing.sm, after: theme.spacing.lg - theme.spacing.sm, min: 4.0 },
-            Span::start(groups_h - theme.spacing.pad_compact, theme.spacing.separator),
-        );
-        ctx.quad(sep, 0.0, ctx.colors.border.0, scroll_tx, scroll_clip);
-    }
-
-    for idx in list.rows(groups_h - scroll_y, list_vp.height) {
-        let item = &subtools[idx];
-        let row_r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y + groups_h);
-        ctx.selectable_quad(row_r, theme.radius.control, item.selected, theme.border.emphasis, scroll_tx, scroll_clip);
-        let icon_r = place(row_r, Span::start(theme.spacing.lg, theme.icon.lg), Span::Center { size: theme.icon.lg });
-        let icon_tint = if item.selected { ctx.colors.accent.0 } else { ctx.colors.text.0 };
-        ctx.icon(icon_r, item.icon, icon_tint, scroll_tx, scroll_clip);
-        let name_r = place(row_r, Span::Fill { before: 32.0, after: 8.0, min: 16.0 }, Span::start(theme.spacing.md, theme.typography.label.line_height));
-        let name_col = if item.enabled { ctx.colors.text.0 } else { ctx.colors.secondary_text.0 };
-        let weight = if item.selected { theme.typography.title.weight } else { theme.typography.body.weight };
-        ctx.text(item.label.as_ref(), name_r, theme.typography.label.size, name_col, weight, TextAlign::Start, Some(1), scroll_tx, scroll_clip);
-        let stroke_bar = place(row_r, Span::Fill { before: 32.0, after: 12.0, min: 16.0 }, Span::start(26.0, theme.brush_stroke_bar_height));
-        let bar_base = if item.selected { ctx.colors.accent.0 } else { ctx.colors.secondary_text.0 };
-        ctx.quad(stroke_bar, theme.radius.sm, Color(bar_base).with_alpha(0.32).to_array(), scroll_tx, scroll_clip);
-        ctx.record(ElementKind::ListRow, row_r, Some(item.label.as_ref()));
-        ctx.record(ElementKind::Icon, icon_r, Some(item.icon));
-        ctx.record(ElementKind::TextRun, name_r, Some(item.label.as_ref()));
-        if item.enabled {
-            hits.extend(ctx.push_scrolled_action_hit(row_r, list_vp, scroll_id, scroll_y, item.action.clone()).map(|b| (&item.action, b)));
-        }
-    }
-
-    declare_tool_set(ctx, groups, subtools, &hits);
+    let sub_h = pres.subtools.len() as f32 * (m.brush_row_height + ROW_GAP);
+    let h = m.spacing.panel_inset * 2.0 + groups_h + sub_h;
+    (h, Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
 }
 
 pub(crate) fn tool_set_list(loc: &Localizer, bounds: Option<Rect>) -> Node {
@@ -140,17 +125,21 @@ pub(crate) fn tool_set_list(loc: &Localizer, bounds: Option<Rect>) -> Node {
 }
 
 pub(crate) fn declare_tool_set(
-    ctx: &mut PanelContentContext<'_>,
-    groups: &[ToolSetItem],
-    subtools: &[ToolSetItem],
-    hits: &[(&UiAction, Rect)],
+    ctx: &mut PanelContentContext<'_>, groups: &[ToolSetItem],
+    subtools: &[ToolSetItem], hits: &[(&UiAction, Rect)],
 ) {
-    if !ctx.declares_a11y() { return; }
+    if !ctx.declares_a11y() {
+        return;
+    }
     let selected = ctx.snapshot.settings.localization.text(MessageId::NATIVE_SEARCH_SELECTED);
-    let bounds_of = |item: &ToolSetItem| hits.iter().find(|(action, _)| **action == item.action).map(|&(_, r)| r);
+    let bounds_of = |item: &ToolSetItem| {
+        hits.iter().find(|(action, _)| **action == item.action).map(|&(_, r)| r)
+    };
     let button = |item: &ToolSetItem, author_id: String, bounds: Option<Rect>| {
         let mut btn = labeled_node(Role::Button, author_id, item.label.as_ref(), bounds);
-        if item.selected { btn.set_state_description(selected.as_ref()); }
+        if item.selected {
+            btn.set_state_description(selected.as_ref());
+        }
         set_click_enabled(&mut btn, item.enabled);
         btn
     };

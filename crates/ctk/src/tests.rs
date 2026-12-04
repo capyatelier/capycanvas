@@ -536,68 +536,46 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
             translation: [4.0, 6.0],
             scale: [1.0, 1.0],
         });
-        builder.push_glass_surface(
-            base_rect,
-            Radii::uniform(8.0),
-            ShapeKind::Squircle,
-            [0.2, 0.2, 0.2, 0.8],
-            [1.0, 1.0, 1.0, 0.1],
-            1.0,
-            false,
-            GlassMode::StillContentBlur,
-            true,
-            &tokens,
-            root_tx,
-            EffectId::ROOT,
-        );
-        let clip0 = builder.clips.push(ClipNode {
-            parent: None,
-            rect: base_rect,
-            radii: Radii::ZERO,
-            transform: root_tx,
-        });
-        let clip1 = builder.clips.push(ClipNode {
-            parent: Some(clip0),
-            rect: Rect::new(14.0, 24.0, 100.0, 60.0),
-            radii: Radii::ZERO,
-            transform: child_tx,
-        });
         let scroll0 = builder.scrolls.push(ScrollNode {
             offset: SyncedScrollOffset::default(),
             content_size: Size::new(120.0, 300.0),
             viewport_size: Size::new(120.0, 80.0),
             transform: child_tx,
         });
-        builder.push_quad(
-            Rect::new(15.0, 25.0, 40.0, 20.0),
-            Radii::uniform(4.0),
-            ShapeKind::Squircle,
-            [1.0, 0.0, 0.0, 1.0],
-            [0.0; 4],
-            0.0,
-            child_tx,
-            Some(clip1),
-            EffectId::ROOT,
-        );
-        builder.push_icon(
-            Rect::new(60.0, 25.0, 16.0, 16.0),
-            "star",
-            [1.0; 4],
-            child_tx,
-            Some(clip0),
-            EffectId::ROOT,
-        );
-        builder.push_text(
-            "demo",
-            Rect::new(15.0, 50.0, 80.0, 16.0),
-            12.0,
-            [1.0; 4],
-            400.0,
-            TextAlign::Start,
-            child_tx,
-            Some(clip1),
-            EffectId::ROOT,
-        );
+        {
+            let mut ctx = crate::PaintCtx::from_builder(&mut builder);
+            ctx.transform = root_tx;
+            ctx.glass_surface(
+                base_rect,
+                Radii::uniform(8.0),
+                ShapeKind::Squircle,
+                crate::GlassSurfaceStyle {
+                    tint: ctk_scene::Color([0.2, 0.2, 0.2, 0.8]),
+                    border: crate::Border::new(ctk_scene::Color([1.0, 1.0, 1.0, 0.1]), 1.0),
+                    shadow: tokens.shadow(false),
+                    radius: 8.0,
+                },
+                GlassMode::StillContentBlur,
+                true,
+            );
+            let clip0 = ctx.push_clip(None, base_rect, Radii::ZERO, root_tx);
+            let clip1 = ctx.push_clip(Some(clip0), Rect::new(14.0, 24.0, 100.0, 60.0), Radii::ZERO, child_tx);
+            ctx.transform = child_tx;
+            ctx.clip = Some(clip1);
+            ctx.declare(Rect::new(15.0, 25.0, 40.0, 20.0))
+                .radii(Radii::uniform(4.0))
+                .fill(ctk_scene::Color([1.0, 0.0, 0.0, 1.0]))
+                .finish();
+            ctx.clip = Some(clip0);
+            ctx.declare(Rect::new(60.0, 25.0, 16.0, 16.0))
+                .icon("star", ctk_scene::Color::WHITE, None)
+                .finish();
+            ctx.clip = Some(clip1);
+            ctx.declare(Rect::new(15.0, 50.0, 80.0, 16.0))
+                .text("demo", crate::TypeStyle { size: 12.0, line_height: 16.0, weight: 400.0 }, ctk_scene::Color::WHITE, TextAlign::Start)
+                .max_lines(Some(1))
+                .finish();
+        }
         builder.hits.push(
             Rect::new(15.0, 25.0, 40.0, 20.0),
             true,
@@ -859,11 +837,13 @@ fn placement_places_flips_aligns_and_clamps_within_viewport() {
     );
     assert_eq!(unclamped.rect, Rect::new(1550.0, 60.0, 200.0, 100.0));
 
+    let theme = crate::DefaultTheme::dark();
+    let tip_style = crate::TooltipCatalog::tooltip_style(&theme, crate::DefaultClass, crate::SurfaceTone::Opaque);
     let popup: crate::PopupModel<&str, ()> = crate::PopupModel::tooltip(
         1,
         "Item Tip".into(),
         Rect::new(1580.0, 985.0, 0.0, 0.0),
-        &crate::PopupStyle::new(&Tokens::dark()),
+        &tip_style,
         0,
     );
     assert_eq!(popup.anchor_rect, Rect::new(1580.0, 985.0, 1.0, 1.0));
@@ -964,41 +944,29 @@ impl crate::Component for ToyComponent {
     fn build(
         &mut self,
         _ctx: &ToyCtx<'_>,
-        out: &mut crate::SubtreeBuilder<ToyTarget, ToyKey>,
+        out: &mut crate::PaintCtx<'_, ToyTarget, ToyKey>,
     ) {
         match self {
             Self::Button(btn) => {
                 btn.builds += 1;
                 out.set_root_transform(btn.tx);
-                out.base_rect = btn.rect;
-                out.push_quad(
-                    btn.rect,
-                    Radii::uniform(6.0),
-                    ShapeKind::Squircle,
-                    [0.2, 0.4, 0.8, 1.0],
-                    [0.0; 4],
-                    0.0,
-                    btn.tx,
-                    None,
-                    EffectId::ROOT,
-                );
-                out.hits.push(btn.rect, true, None, ToyTarget::ButtonHit(7));
+                out.set_base_rect(btn.rect, false);
+                out.with_transform(btn.tx, |out| {
+                    out.declare(btn.rect)
+                        .radii(Radii::uniform(6.0))
+                        .fill(ctk_scene::Color([0.2, 0.4, 0.8, 1.0]))
+                        .hit(ToyTarget::ButtonHit(7))
+                        .finish();
+                });
             }
             Self::Slider(sl) => {
                 sl.builds += 1;
-                out.base_rect = sl.rect;
-                out.push_quad(
-                    sl.rect,
-                    Radii::uniform(4.0),
-                    ShapeKind::Squircle,
-                    [0.8, 0.3, 0.2, 1.0],
-                    [0.0; 4],
-                    0.0,
-                    TransformId::ROOT,
-                    None,
-                    EffectId::ROOT,
-                );
-                out.hits.push(sl.rect, true, None, ToyTarget::SliderHit);
+                out.set_base_rect(sl.rect, false);
+                out.declare(sl.rect)
+                    .radii(Radii::uniform(4.0))
+                    .fill(ctk_scene::Color([0.8, 0.3, 0.2, 1.0]))
+                    .hit(ToyTarget::SliderHit)
+                    .finish();
             }
         }
     }
@@ -1323,46 +1291,61 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
 
 #[test]
 fn slider_and_control_widgets_paint_expected_commands_and_layouts() {
-    let colors = Tokens::dark().color;
-    let slider_style = crate::SliderStyle::new(&Tokens::dark());
-    let widget_style = crate::WidgetStyle::new(&Tokens::dark());
+    use crate::{
+        AxisSlider, CompactSlider, DefaultClass, DefaultSliderClass, DefaultTheme, GripDots,
+        Interaction, LabeledSlider, MenuButton, MenuButtonCatalog, PaintCtx, Separator,
+        SliderCatalog, SubtreeBuilder, SurfaceTone, ToggleSwitch,
+    };
+
+    let theme = DefaultTheme::dark();
+    let colors = theme.tokens.color;
+    let slider_style = theme.slider_style(DefaultSliderClass::Compact, SurfaceTone::Opaque, Interaction::NONE);
+    let menu_style = theme.menu_button_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
     let mut transforms = TransformTree::new();
     let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
     let thumb_tx = transforms.push(Some(tx), [0.0, 0.0], [1.0, 1.0]);
-    let mut clips = ClipTree::new();
-    let clip = Some(clips.push(ClipNode {
-        parent: None,
-        rect: Rect::new(0.0, 0.0, 400.0, 300.0),
-        radii: Radii::ZERO,
-        transform: tx,
-    }));
     let mut effects = EffectTree::new();
     let effect = effects.push(Some(EffectId::ROOT), 0.9);
-    let mut list;
-    let paint = |widget: &mut dyn crate::Widget, clips: &mut ClipTree| {
-        let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
-        crate::paint_widget(widget, crate::Interaction::NONE, &mut list, clips, tx, clip, effect);
-        list
+    let paint_in = |f: &dyn Fn(&mut PaintCtx<'_, (), ()>)| {
+        let mut out: SubtreeBuilder<(), ()> =
+            SubtreeBuilder::new([400.0, 300.0], 1.0, false, crate::InteractionSnapshot::empty());
+        let root_clip = out.clips.push(ClipNode {
+            parent: None,
+            rect: Rect::new(0.0, 0.0, 400.0, 300.0),
+            radii: Radii::ZERO,
+            transform: tx,
+        });
+        {
+            let mut ctx = PaintCtx::from_builder(&mut out);
+            ctx.transform = tx;
+            ctx.clip = Some(root_clip);
+            ctx.effect = effect;
+            f(&mut ctx);
+        }
+        (out.list, out.clips, root_clip)
     };
 
     let labeled_rect = Rect::new(10.0, 20.0, 200.0, 36.0);
-    let mut labeled = crate::LabeledSlider {
-        colors: &colors,
-        style: &slider_style,
+    let labeled = LabeledSlider {
+        class: DefaultSliderClass::Labeled,
         label: "Opacity",
         readout: "50%",
         fill: 0.5,
         rect: labeled_rect,
         thumb_transform: thumb_tx,
+        state: Interaction::NONE,
     };
-    let labeled_layout = labeled.geometry();
-    list = paint(&mut labeled, &mut clips);
+    let labeled_style = theme.slider_style(DefaultSliderClass::Labeled, SurfaceTone::Opaque, Interaction::NONE);
+    let labeled_layout = LabeledSlider::<DefaultSliderClass>::layout(labeled_rect, &labeled_style);
+    let (list, _, clip_id) = paint_in(&|ctx| {
+        labeled.paint(ctx, &theme);
+    });
     assert!(labeled_layout.label_rect.max_x() < labeled_layout.readout_rect.x);
     assert!(labeled_layout.track_rect.y > labeled_layout.label_rect.y);
     assert_eq!(list.commands.len(), 5);
     assert!(matches!(
         &list.commands[0],
-        DrawCmd::TextRun(run) if run.text.as_ref() == "Opacity" && run.transform == tx && run.clip == clip && run.effect == effect
+        DrawCmd::TextRun(run) if run.text.as_ref() == "Opacity" && run.transform == tx && run.clip == Some(clip_id) && run.effect == effect
     ));
     assert!(matches!(
         &list.commands[1],
@@ -1371,36 +1354,28 @@ fn slider_and_control_widgets_paint_expected_commands_and_layouts() {
     assert!(matches!(
         &list.commands[4],
         DrawCmd::QuadSdf { shape: ShapeKind::Circle, transform, clip: c, effect: e, .. }
-            if *transform == thumb_tx && *c == clip && *e == effect
+            if *transform == thumb_tx && *c == Some(clip_id) && *e == effect
     ));
-    labeled.fill = 0.0;
-    labeled.readout = "0%";
-    assert_eq!(paint(&mut labeled, &mut clips).commands.len(), 4);
+    let labeled_zero = LabeledSlider { fill: 0.0, readout: "0%", ..labeled };
+    assert_eq!(paint_in(&|ctx| { labeled_zero.paint(ctx, &theme); }).0.commands.len(), 4);
 
-    let mut compact_clips = ClipTree::new();
-    let parent_clip = compact_clips.push(ClipNode {
-        parent: None,
-        rect: Rect::new(0.0, 0.0, 400.0, 300.0),
-        radii: Radii::ZERO,
-        transform: tx,
-    });
-    let mut compact = crate::CompactSlider {
-        colors: &colors,
-        style: &slider_style,
+    let compact = CompactSlider {
+        class: DefaultSliderClass::Compact,
         readout: "60%",
         fill: 0.6,
-        enabled: true,
         rect: Rect::new(10.0, 70.0, 90.0, 24.0),
         thumb_transform: thumb_tx,
+        state: Interaction::NONE,
     };
-    let mut compact_list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
-    crate::paint_widget(&mut compact, crate::Interaction::NONE, &mut compact_list, &mut compact_clips, tx, Some(parent_clip), effect);
+    let (compact_list, compact_clips, parent_clip) = paint_in(&|ctx| {
+        compact.paint(ctx, &theme);
+    });
     let clip_ids: Vec<ClipId> = compact_clips.ids().collect();
     assert_eq!(clip_ids.len(), 2);
     let fill_clip = clip_ids[1];
     assert_eq!(compact_clips.get(fill_clip).unwrap().parent, Some(parent_clip));
     assert_eq!(compact_list.commands.len(), 3);
-    assert_eq!(compact.text_rect().height, slider_style.compact_text_height);
+    assert_eq!(CompactSlider::<DefaultSliderClass>::text_rect(compact.rect, &slider_style).height, slider_style.readout_text.line_height);
     assert!(matches!(
         &compact_list.commands[1],
         DrawCmd::QuadSdf { transform, clip: Some(c), .. } if *transform == thumb_tx && *c == fill_clip
@@ -1409,76 +1384,81 @@ fn slider_and_control_widgets_paint_expected_commands_and_layouts() {
         &compact_list.commands[2],
         DrawCmd::TextRun(run) if run.text.as_ref() == "60%" && run.color == colors.text.0
     ));
-    compact.fill = 0.0;
-    compact.enabled = false;
-    let disabled = paint(&mut compact, &mut compact_clips);
+    let compact_disabled = CompactSlider { fill: 0.0, state: Interaction::DISABLED, ..compact };
+    let (disabled, _, _) = paint_in(&|ctx| { compact_disabled.paint(ctx, &theme); });
     assert_eq!(disabled.commands.len(), 2);
     assert!(matches!(&disabled.commands[1], DrawCmd::TextRun(run) if run.color == colors.secondary_text.0));
 
-    let mut axis = crate::AxisSlider {
-        colors: &colors,
-        style: &slider_style,
+    let axis_v = AxisSlider {
+        class: DefaultSliderClass::AxisVertical,
         readout: "48px",
         fill: 0.75,
         vertical: true,
         rect: Rect::new(10.0, 10.0, 44.0, 140.0),
         radius: 10.0,
         thumb_transform: thumb_tx,
+        state: Interaction::NONE,
     };
-    let vert_track = axis.track_rect();
-    list = paint(&mut axis, &mut clips);
+    let axis_v_style = theme.slider_style(DefaultSliderClass::AxisVertical, SurfaceTone::Opaque, Interaction::NONE);
+    let vert_track = AxisSlider::<DefaultSliderClass>::layout_track(axis_v.rect, true, &axis_v_style);
+    let (list, _, _) = paint_in(&|ctx| { axis_v.paint(ctx, &theme); });
     assert!(vert_track.height > vert_track.width);
     assert_eq!(list.commands.len(), 5);
     assert!(matches!(
         &list.commands[4],
         DrawCmd::QuadSdf { shape: ShapeKind::Circle, transform, .. } if *transform == thumb_tx
     ));
-    axis.vertical = false;
-    axis.fill = 0.25;
-    axis.rect = Rect::new(10.0, 10.0, 180.0, 36.0);
-    let horiz_track = axis.track_rect();
+    let axis_h = AxisSlider {
+        class: DefaultSliderClass::AxisHorizontal,
+        vertical: false,
+        fill: 0.25,
+        rect: Rect::new(10.0, 10.0, 180.0, 36.0),
+        ..axis_v
+    };
+    let horiz_track = AxisSlider::<DefaultSliderClass>::layout_track(axis_h.rect, false, &axis_v_style);
     assert!(horiz_track.width > horiz_track.height);
-    assert_eq!(paint(&mut axis, &mut clips).commands.len(), 5);
+    assert_eq!(paint_in(&|ctx| { axis_h.paint(ctx, &theme); }).0.commands.len(), 5);
 
     let sep_rect = Rect::new(12.0, 90.0, 160.0, 1.0);
-    list = paint(&mut crate::Separator { colors: &colors, rect: sep_rect }, &mut clips);
+    let (list, _, clip_id) = paint_in(&|ctx| {
+        Separator { class: DefaultClass, rect: sep_rect }.paint(ctx, &theme);
+    });
     assert_eq!(list.commands.len(), 1);
     assert!(matches!(
         &list.commands[0],
         DrawCmd::QuadSdf { rect, radii, fill, transform, clip: c, effect: e, .. }
-            if *rect == sep_rect && *radii == Radii::ZERO && *fill == colors.border.0 && *transform == tx && *c == clip && *e == effect
+            if *rect == sep_rect && *radii == Radii::ZERO && *fill == colors.border.0 && *transform == tx && *c == Some(clip_id) && *e == effect
     ));
 
     let menu_rect = Rect::new(10.0, 110.0, 180.0, 28.0);
-    let mut menu = crate::MenuButton {
-        colors: &colors,
-        style: &widget_style,
+    let menu = MenuButton {
+        class: DefaultClass,
         rect: menu_rect,
         icon: Some("item-icon"),
         label: "Normal",
+        state: Interaction::NONE,
     };
-    let with_icon = menu.geometry();
+    let with_icon = MenuButton::<DefaultClass>::layout(menu_rect, true, &menu_style);
     assert!(with_icon.icon_rect.is_some());
     assert!(with_icon.text_rect.x > with_icon.icon_rect.unwrap().max_x());
     assert!(with_icon.chevron_rect.x > with_icon.text_rect.max_x());
-    assert_eq!(paint(&mut menu, &mut clips).commands.len(), 4);
-    menu.icon = None;
-    menu.label = "Multiply";
-    let without_icon = menu.geometry();
+    assert_eq!(paint_in(&|ctx| { menu.paint(ctx, &theme); }).0.commands.len(), 4);
+    let menu_plain = MenuButton { icon: None, label: "Multiply", ..menu };
+    let without_icon = MenuButton::<DefaultClass>::layout(menu_rect, false, &menu_style);
     assert!(without_icon.icon_rect.is_none());
     assert_eq!(without_icon.text_rect.x, menu_rect.x + 8.0);
-    assert_eq!(paint(&mut menu, &mut clips).commands.len(), 3);
+    assert_eq!(paint_in(&|ctx| { menu_plain.paint(ctx, &theme); }).0.commands.len(), 3);
 
     let toggle_rect = Rect::new(150.0, 150.0, 40.0, 20.0);
-    let mut toggle = crate::ToggleSwitch { colors: &colors, style: &widget_style, rect: toggle_rect, on: false };
-    list = paint(&mut toggle, &mut clips);
+    let toggle_off = ToggleSwitch { class: DefaultClass, rect: toggle_rect, on: false, state: Interaction::NONE };
+    let (list, _, _) = paint_in(&|ctx| toggle_off.paint(ctx, &theme));
     let (off_pill_fill, off_knob_x) = match (&list.commands[0], &list.commands[1]) {
         (DrawCmd::QuadSdf { fill, .. }, DrawCmd::QuadSdf { rect, .. }) => (*fill, rect.x),
         _ => panic!("expected two quads for toggle switch"),
     };
     assert_eq!(off_pill_fill, colors.control_fill.0);
-    toggle.on = true;
-    list = paint(&mut toggle, &mut clips);
+    let toggle_on = ToggleSwitch { on: true, ..toggle_off };
+    let (list, _, _) = paint_in(&|ctx| toggle_on.paint(ctx, &theme));
     let (on_pill_fill, on_knob_x) = match (&list.commands[0], &list.commands[1]) {
         (DrawCmd::QuadSdf { fill, .. }, DrawCmd::QuadSdf { rect, .. }) => (*fill, rect.x),
         _ => panic!("expected two quads for toggle switch"),
@@ -1486,51 +1466,50 @@ fn slider_and_control_widgets_paint_expected_commands_and_layouts() {
     assert_eq!(on_pill_fill, colors.accent.0);
     assert!(on_knob_x > off_knob_x);
 
-    let mut dots = crate::GripDots {
-        rect: Rect::new(0.0, 0.0, 20.0, 30.0),
-        horizontal: true,
-        color: colors.secondary_text,
-        radius: 1.5,
-        spacing: 5.0,
-    };
-    let h_dots = paint(&mut dots, &mut clips);
-    assert_eq!(h_dots.commands.len(), 3);
-    dots.horizontal = false;
-    let v_dots = paint(&mut dots, &mut clips);
-    assert_eq!(v_dots.commands.len(), 3);
+    let dots_h = GripDots::new(Rect::new(0.0, 0.0, 20.0, 30.0), true, colors.secondary_text, 1.5, 5.0);
+    assert_eq!(paint_in(&|ctx| dots_h.paint(ctx)).0.commands.len(), 3);
+    let dots_v = GripDots { horizontal: false, ..dots_h };
+    assert_eq!(paint_in(&|ctx| dots_v.paint(ctx)).0.commands.len(), 3);
 }
 
 #[test]
 fn window_controls_and_popup_scene_props_paint_scenes() {
+    use crate::{
+        DefaultClass, DefaultTheme, DefaultWindowControlClass, Interaction, MenuCatalog, MenuPopup,
+        PaintCtx, SubtreeBuilder, SurfaceTone, TooltipCatalog, TooltipPopup,
+    };
+
+    let dark = DefaultTheme::dark();
+    let light = DefaultTheme::light();
     let metrics = crate::WindowControlMetrics {
         tile: 36.0,
         margin: 6.0,
         icon_size: 16.0,
         spacing: crate::WINDOW_CONTROL_SPACING,
     };
-    let wc_colors = crate::WindowControlColors {
-        fill: [0.16, 0.16, 0.18, 0.72],
-        border: [1.0, 1.0, 1.0, 0.10],
-        icon: [0.95, 0.95, 0.96, 1.0],
-    };
 
     let paint_controls = |chrome: crate::WindowChromeState| {
         let buttons = metrics.buttons(1200.0, chrome);
-        let mut list = DisplayList::new(Size::new(1200.0, 800.0), 1.0);
-        let mut controls = crate::WindowControls {
-            buttons: &buttons,
-            metrics,
-            maximized: chrome.maximized,
-            states: [
-                crate::Interaction::HOVER,
-                crate::Interaction::NONE,
-                crate::Interaction::PRESSED | crate::Interaction::HOVER,
-            ],
-            colors: wc_colors,
-            icons: crate::IconNames::GENERIC,
-        };
-        crate::paint_widget(&mut controls, crate::Interaction::NONE, &mut list, &mut ClipTree::new(), TransformId::ROOT, None, EffectId::ROOT);
-        (buttons, list)
+        let mut out: SubtreeBuilder<crate::WindowControlButton, ()> =
+            SubtreeBuilder::new([1200.0, 800.0], 1.0, false, crate::InteractionSnapshot::empty());
+        {
+            let mut ctx = PaintCtx::from_builder(&mut out);
+            crate::WindowControls {
+                class_standard: DefaultWindowControlClass::Standard,
+                class_close: DefaultWindowControlClass::Close,
+                metrics,
+                viewport_width: 1200.0,
+                chrome,
+                states: [
+                    Interaction::HOVER,
+                    Interaction::NONE,
+                    Interaction::PRESSED | Interaction::HOVER,
+                ],
+                emit_hits: false,
+            }
+            .paint(&mut ctx, &dark, |b| b);
+        }
+        (buttons, out.list)
     };
     let (buttons, list) = paint_controls(crate::WindowChromeState::default());
     assert_eq!(buttons.len(), 3);
@@ -1544,7 +1523,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
     assert!(fullscreen_buttons.is_empty());
     assert!(list.commands.is_empty());
 
-    let popup_style = crate::PopupStyle::new(&Tokens::dark());
+    let menu_style = dark.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
     let menu: crate::PopupModel<&str, u32> = crate::PopupModel::from_sections(
         1,
         "edit",
@@ -1578,18 +1557,10 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
             ],
         ],
         Rect::new(20.0, 20.0, 80.0, 28.0),
-        &popup_style,
+        &menu_style,
         10,
     );
-    let dark_colors = Tokens::dark().color;
-    let menu_scene = crate::PopupView {
-        popup: &menu,
-        hovered_item: Some(0),
-        colors: &dark_colors,
-        style: &popup_style,
-        scale: 2.0,
-    }
-    .scene();
+    let menu_scene = MenuPopup { class: DefaultClass, popup: &menu, hovered_item: Some(0), scale: 2.0 }.scene(&dark);
     assert!(menu_scene.full_redraw);
     assert_eq!(menu_scene.display_list.scale, 2.0);
     assert_eq!(menu_scene.hit_regions.0.len(), 1);
@@ -1599,7 +1570,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
         .commands
         .iter()
         .filter_map(|cmd| match cmd {
-            DrawCmd::Icon { name, .. } => Some(*name),
+            DrawCmd::Icon { icon, .. } => Some(icon.as_str()),
             _ => None,
         })
         .collect();
@@ -1615,22 +1586,15 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
         .collect();
     assert_eq!(texts, vec!["Copy", "Ctrl+C", "Transform", "Paste"]);
 
+    let tip_style = light.tooltip_style(DefaultClass, SurfaceTone::Opaque);
     let tooltip: crate::PopupModel<&str, u32> = crate::PopupModel::tooltip(
         2,
         "Item Tip".into(),
         Rect::new(40.0, 40.0, 24.0, 24.0),
-        &popup_style,
+        &tip_style,
         20,
     );
-    let light_colors = Tokens::light().color;
-    let tooltip_scene = crate::PopupView {
-        popup: &tooltip,
-        hovered_item: None,
-        colors: &light_colors,
-        style: &popup_style,
-        scale: 0.25,
-    }
-    .scene();
+    let tooltip_scene = TooltipPopup { class: DefaultClass, popup: &tooltip, scale: 0.25 }.scene(&light);
     assert_eq!(tooltip_scene.display_list.scale, 0.5);
     assert_eq!(tooltip_scene.display_list.commands.len(), 2);
     assert!(matches!(
@@ -1663,14 +1627,14 @@ fn retained_declared_a11y_translates_without_rebuild_and_clears_when_hidden() {
         fn translation(&self, ctx: &DeclCtx) -> [f32; 2] { ctx.translation }
         fn fingerprint(&self, _ctx: &DeclCtx) -> u64 { 1 }
 
-        fn build(&mut self, _ctx: &DeclCtx, out: &mut crate::SubtreeBuilder<(), u32>) {
-            out.push_a11y(Some(NodeId(1)), NodeId(10), || {
+        fn build(&mut self, _ctx: &DeclCtx, out: &mut crate::PaintCtx<'_, (), u32>) {
+            out.a11y(Some(NodeId(1)), NodeId(10), || {
                 let mut btn = Node::new(Role::Button);
                 btn.set_label("OK");
                 btn.set_bounds(accesskit::Rect::new(10.0, 20.0, 90.0, 50.0));
                 btn
             });
-            out.request_a11y_focus(crate::FocusPriority::MODAL, NodeId(10));
+            out.request_focus(crate::FocusPriority::MODAL, NodeId(10));
         }
     }
 
@@ -1738,8 +1702,8 @@ fn accessibility_nodes_are_built_only_while_accessibility_is_active() {
         fn key(&self) -> u32 { 1 }
         fn fingerprint(&self, _ctx: &DeclCtx) -> u64 { 1 }
 
-        fn build(&mut self, ctx: &DeclCtx, out: &mut crate::SubtreeBuilder<(), u32>) {
-            out.push_a11y(Some(NodeId(1)), NodeId(10), || {
+        fn build(&mut self, ctx: &DeclCtx, out: &mut crate::PaintCtx<'_, (), u32>) {
+            out.a11y(Some(NodeId(1)), NodeId(10), || {
                 ctx.constructed.set(ctx.constructed.get() + 1);
                 Node::new(Role::Button)
             });
@@ -1931,66 +1895,54 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
 }
 
 #[test]
-fn subtree_painter_emits_widgets_scroll_and_hits() {
-    use crate::SubtreePaint;
-
-    let tokens = Tokens::dark();
-    let pool = crate::StableTransformPool::<u32>::new();
-    let mut out: crate::SubtreeBuilder<u32, u8> = crate::SubtreeBuilder::new([300.0, 200.0], 1.0, true, crate::InteractionSnapshot::empty());
-    let root_clip = out.clips.push(ctk_scene::ClipNode {
-        parent: None,
-        rect: Rect::new(0.0, 0.0, 300.0, 200.0),
-        radii: Radii::ZERO,
-        transform: TransformId::ROOT,
-    });
-    let mut p = crate::SubtreePainter {
-        tokens: &tokens,
-        colors: &tokens.color,
-        tx: TransformId::ROOT,
-        clip: root_clip,
-        effect: EffectId::ROOT,
-        interactive: true,
-        out: &mut out,
+fn paint_ctx_with_scroll_emits_widgets_and_offsets_hits_automatically() {
+    use crate::{
+        DefaultClass, DefaultSliderClass, DefaultTheme, Interaction, LabeledSlider, MenuButton,
+        PaintCtx, SubtreeBuilder,
     };
-    let (scroll_id, scroll_tx, scroll_clip, scroll_y) = p.begin_vertical_scroll(
-        &pool,
-        1,
-        Rect::new(0.0, 0.0, 260.0, 100.0),
-        300.0,
-        40.0,
-        |_, _| 99,
-    );
-    assert_eq!(scroll_y, 40.0);
-    let target = crate::PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y);
-    let (layout, thumb_tx) = p.labeled_slider(
-        &pool,
-        2,
-        "Size",
-        "14 px",
-        0.5,
-        Rect::new(0.0, 50.0, 240.0, 36.0),
-        target,
-    );
-    assert!(layout.track_rect.width > 0.0);
-    assert_ne!(thumb_tx, TransformId::ROOT);
-    let _ = p.menu_button(
-        Rect::new(0.0, 90.0, 240.0, 28.0),
-        Some("icon"),
-        "Action",
-        target,
-        Rect::new(0.0, 0.0, 260.0, 100.0),
-        Some(7),
-    );
-    assert!(
-        p.push_scrolled_hit(
-            Rect::new(0.0, 250.0, 240.0, 20.0),
-            Rect::new(0.0, 0.0, 260.0, 100.0),
-            scroll_id,
-            scroll_y,
-            8,
-        )
-        .is_none()
-    );
+
+    let theme = DefaultTheme::dark();
+    let pool = crate::StableTransformPool::<u32>::new();
+    let mut out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([300.0, 200.0], 1.0, true, crate::InteractionSnapshot::empty());
+    let scroll_id = {
+        let mut ctx = PaintCtx::from_builder(&mut out);
+        let root_clip = ctx.push_clip(None, Rect::new(0.0, 0.0, 300.0, 200.0), Radii::ZERO, TransformId::ROOT);
+        ctx.clip = Some(root_clip);
+        ctx.with_scroll(
+            &pool,
+            crate::ScrollSpec { key: 1, viewport: Rect::new(0.0, 0.0, 260.0, 100.0), content_height: 300.0, offset_y: 40.0 },
+            |_, _| 99,
+            |ctx, scope| {
+            assert_eq!(scope.offset_y, 40.0);
+            let slider_r = Rect::new(0.0, 50.0, 240.0, 36.0);
+            let thumb_tx = ctx.slider_thumb(&pool, 2, slider_r, false, 0.5);
+            let layout = LabeledSlider {
+                class: DefaultSliderClass::Labeled,
+                label: "Size",
+                readout: "14 px",
+                fill: 0.5,
+                rect: slider_r,
+                thumb_transform: thumb_tx,
+                state: Interaction::NONE,
+            }
+            .paint(ctx, &theme);
+            assert!(layout.track_rect.width > 0.0);
+            assert_ne!(thumb_tx, TransformId::ROOT);
+            let btn_r = Rect::new(0.0, 90.0, 240.0, 28.0);
+            let _ = MenuButton {
+                class: DefaultClass,
+                rect: btn_r,
+                icon: Some("icon"),
+                label: "Action",
+                state: Interaction::NONE,
+            }
+            .paint(ctx, &theme);
+            let emitted = ctx.hit(btn_r, 7).expect("in-viewport scrolled hit");
+            assert_eq!(emitted.y, 50.0);
+            assert!(ctx.hit(Rect::new(0.0, 250.0, 240.0, 20.0), 8).is_none());
+            scope.scroll_id
+        })
+    };
     assert!(out.hits.iter_entries().any(|(_, sid, t)| sid == Some(scroll_id) && *t == 99));
     assert!(out.hits.iter_entries().any(|(_, sid, t)| sid == Some(scroll_id) && *t == 7));
     assert!(!out.list.commands.is_empty());
@@ -2118,23 +2070,60 @@ fn double_click_tracker_matches_target_interval_and_distance() {
 
 #[test]
 fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
-    let tokens = Tokens::dark();
+    use crate::{
+        DefaultButtonClass, DefaultClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme,
+        DocumentTabBar, MenuBar, PaintCtx, PillStrip, SheetColumn, SubtreeBuilder, SurfaceCatalog,
+        SurfaceTone, TooltipCatalog,
+    };
+
+    let theme = DefaultTheme::dark();
     assert_eq!(crate::strip_natural_width(5.0, 2.0, 100.0, [40.0, 50.0]), 102.0);
-    let mut out: crate::SubtreeBuilder<usize, ()> = crate::SubtreeBuilder::new([400.0, 48.0], 1.0, false, crate::InteractionSnapshot::empty());
-    crate::emit_menu_bar(
-        Rect::new(0.0, 0.0, 200.0, 36.0), false, 16.0, 5.0, 2.0,
-        &["File", "Edit"], &[50.0, 50.0], &tokens, EffectId::ROOT, true, &mut out,
-        || 99, |i| i,
-    );
-    assert_eq!(out.hits.iter().count(), 2);
-    crate::emit_pill_strip(
-        Rect::new(0.0, 0.0, 200.0, 36.0), 4.0, 4.0, 2, Some(1),
-        |_| 60.0, |i| if i == 0 { "A" } else { "B" },
-        &tokens, EffectId::ROOT, true, &mut out, |i| 10 + i,
-    );
-    crate::emit_document_tab_bar(
-        Rect::new(0.0, 0.0, 180.0, 36.0), "Doc", 3, &tokens, EffectId::ROOT, true, &mut out, |i| 20 + i,
-    );
+    let mut out: SubtreeBuilder<usize, ()> = SubtreeBuilder::new([400.0, 48.0], 1.0, false, crate::InteractionSnapshot::empty());
+    {
+        let mut ctx = PaintCtx::from_builder(&mut out);
+        MenuBar {
+            class: DefaultButtonClass::Ghost,
+            rect: Rect::new(0.0, 0.0, 200.0, 36.0),
+            compact: false,
+            compact_icon: "menu",
+            compact_icon_size: 16.0,
+            compact_inset: 8.0,
+            compact_min_size: 12.0,
+            pad: 5.0,
+            gap: 2.0,
+            min_item_width: 16.0,
+            labels: &["File", "Edit"],
+            raw_widths: &[50.0, 50.0],
+            emit_hits: true,
+        }
+        .paint(&mut ctx, &theme, || 99, |i| i);
+        assert_eq!(ctx.out.hits.iter().count(), 2);
+        PillStrip {
+            class: DefaultButtonClass::Pill,
+            rect: Rect::new(0.0, 0.0, 200.0, 36.0),
+            pad: 4.0,
+            gap: 4.0,
+            vertical_inset: 6.0,
+            min_pill_height: 16.0,
+            min_item_width: 16.0,
+            min_avail_width: 24.0,
+            text_pad_x: 4.0,
+            min_text_width: 8.0,
+            count: 2,
+            active_idx: Some(1),
+            emit_hits: true,
+        }
+        .paint(&mut ctx, &theme, |_| 60.0, |i| if i == 0 { "A" } else { "B" }, |i| 10 + i);
+        DocumentTabBar {
+            class: DefaultTabBarClass::Document,
+            rect: Rect::new(0.0, 0.0, 180.0, 36.0),
+            title: "Doc",
+            tab_count: 3,
+            pad_x: 12.0,
+            emit_hits: true,
+        }
+        .paint(&mut ctx, &theme, |i| 20 + i);
+    }
     assert_eq!(out.hits.iter().count(), 7);
     let down = crate::click_button_pointer(PointerPhase::Down, true, || 7u32);
     assert_eq!(down.capture, crate::dispatch::CaptureAction::Request);
@@ -2155,24 +2144,33 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     );
     let sr = crate::connected_radii(12.0, [true, false, false, true]);
     assert_eq!(sr.0, [0.0, 12.0, 12.0, 0.0]);
-    let mut sheet: crate::SubtreeBuilder<usize, ()> = crate::SubtreeBuilder::new([400.0, 400.0], 1.0, false, crate::InteractionSnapshot::empty());
-    let clip = sheet.push_sheet_surface(
-        Rect::new(20.0, 40.0, 200.0, 160.0),
-        Some(Rect::new(0.0, 40.0, 20.0, 40.0)),
-        sr,
-        ctk_scene::GlassMode::StillContentBlur,
-        true,
-        &tokens,
-        TransformId::ROOT,
-        EffectId::ROOT,
-    );
+    let mut sheet: SubtreeBuilder<usize, ()> = SubtreeBuilder::new([400.0, 400.0], 1.0, false, crate::InteractionSnapshot::empty());
+    let mut bodies = 0usize;
+    {
+        let mut ctx = PaintCtx::from_builder(&mut sheet);
+        let surf = theme.surface_style(DefaultSurfaceClass::Sheet, SurfaceTone::Glass);
+        let clip = ctx.sheet_surface(
+            Rect::new(20.0, 40.0, 200.0, 160.0),
+            Some(Rect::new(0.0, 40.0, 20.0, 40.0)),
+            sr,
+            surf,
+            ctk_scene::GlassMode::StillContentBlur,
+            true,
+        );
+        ctx.with_clip_id(Some(clip), |ctx| {
+            SheetColumn {
+                class: DefaultTabBarClass::Equal,
+                bounds: Rect::new(20.0, 48.0, 180.0, 140.0),
+                pad: 8.0,
+                title_gap: 24.0,
+                bottom_gap: 2.0,
+                count: 2,
+            }
+            .paint(ctx, &theme, |i| if i == 0 { "One" } else { "Two" }, |_, _, _| { bodies += 1; });
+        });
+    }
     assert_eq!(sheet.base_rect, Rect::new(0.0, 40.0, 220.0, 160.0));
     assert_eq!(sheet.still_backdrops.len(), 2);
-    let mut bodies = 0usize;
-    crate::emit_sheet_column(
-        Rect::new(20.0, 48.0, 180.0, 140.0), 8.0, 24.0, 2, |i| if i == 0 { "One" } else { "Two" },
-        &tokens, TransformId::ROOT, Some(clip), EffectId::ROOT, &mut sheet, |_, _, _| { bodies += 1; },
-    );
     assert_eq!(bodies, 2);
 
     let mut shell: crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey> = crate::WindowShell::new(
@@ -2184,8 +2182,8 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
         builds: 0, a11y_calls: 0, pointer_calls: 0,
     }));
     shell.hits.push(Rect::new(10.0, 10.0, 80.0, 24.0), true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
-    let style = crate::PopupStyle::new(&tokens);
-    let hover = shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, false, Some([20.0, 20.0]), &[], &style, 10, |_| Some("Tip".into()));
+    let tip_style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
+    let hover = shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, false, Some([20.0, 20.0]), &[], &tip_style, 10, |_| Some("Tip".into()));
     assert!(hover.popup_changed && shell.popups.tooltip().is_some());
     let down = crate::dispatch_pointer_event(
         &mut comps, &mut shell, &[],
@@ -2212,12 +2210,15 @@ fn hover_rebuilds_only_component_that_reads_interaction_and_ignores_empty_space(
         type Msg = ();
         fn key(&self) -> HoverKey { self.key }
         fn fingerprint(&self, _: &()) -> u64 { 1 }
-        fn build(&mut self, _: &(), out: &mut crate::SubtreeBuilder<HoverTarget, HoverKey>) {
+        fn build(&mut self, _: &(), out: &mut crate::PaintCtx<'_, HoverTarget, HoverKey>) {
             self.builds += 1;
             let state = out.interaction_for_owned(&self.key, &self.target, None);
-            let fill = if state.contains(crate::Interaction::HOVER) { [1.0; 4] } else { [0.2; 4] };
-            out.push_quad(self.rect, Radii::ZERO, ShapeKind::Squircle, fill, [0.0; 4], 0.0, TransformId::ROOT, None, EffectId::ROOT);
-            out.hits.push(self.rect, true, None, self.target);
+            let fill = if state.contains(crate::Interaction::HOVER) {
+                ctk_scene::Color::WHITE
+            } else {
+                ctk_scene::Color([0.2; 4])
+            };
+            out.declare(self.rect).fill(fill).hit(self.target).finish();
         }
     }
     let mut comps = crate::Components::new();
@@ -2243,4 +2244,52 @@ fn hover_rebuilds_only_component_that_reads_interaction_and_ignores_empty_space(
     let _ = comps.route_pointer(&mut (), &hits, PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Move, [22.0, 22.0], [200.0, 100.0], 3));
     let _ = build(&mut comps);
     assert_eq!((comps.get(&HoverKey::Left).unwrap().builds, comps.get(&HoverKey::Right).unwrap().builds), (2, 1));
+}
+
+#[test]
+fn ctk_boundary_scan_enforces_clean_toolkit_rules() {
+    use std::fs;
+    use std::path::Path;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cargo = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(!cargo.contains("layer-"), "ctk must not depend on layer-* crates");
+
+    fn strip_tests(src: &str) -> &str {
+        src.split("#[cfg(test)]").next().unwrap_or(src)
+    }
+
+    fn visit_rs(dir: &Path, f: &mut impl FnMut(&Path, &str)) {
+        for entry in fs::read_dir(dir).expect("read_dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                visit_rs(&path, f);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && path.file_name().is_none_or(|n| n != "tests.rs")
+            {
+                let content = fs::read_to_string(&path).expect("read rs");
+                f(&path, strip_tests(&content));
+            }
+        }
+    }
+
+    let forbidden_capy = ["layer_ui", "layer_core", "Capy", "capy_", "Brush", "ZenMode", "zen_mode"];
+    visit_rs(&root.join("src"), &mut |path, prod| {
+        for needle in forbidden_capy {
+            assert!(!prod.contains(needle), "{}: forbidden identifier {needle}", path.display());
+        }
+        assert!(!prod.contains("SubtreePaint"), "{}: SubtreePaint must be removed", path.display());
+        assert!(!prod.contains("SubtreePainter"), "{}: SubtreePainter must be removed", path.display());
+        assert!(!prod.contains("\npub fn emit_"), "{}: emit_* free function must be removed", path.display());
+        assert!(!prod.contains("\npub fn paint_"), "{}: paint_* free function must be removed", path.display());
+
+        let rel = path.strip_prefix(root.join("src")).unwrap().to_string_lossy();
+        if rel.starts_with("widget/") || rel.starts_with("overlay/") || rel == "window_chrome.rs" {
+            assert!(!prod.contains("too_many_arguments"), "{}: too_many_arguments allow forbidden", path.display());
+            assert!(!prod.contains("Color(["), "{}: colour literal forbidden", path.display());
+            assert!(!prod.contains("Color::rgba"), "{}: colour literal forbidden", path.display());
+            assert!(!prod.contains(".with_alpha("), "{}: alpha literal forbidden", path.display());
+            assert!(!prod.contains("\"Menu\""), "{}: hardcoded English UI string forbidden", path.display());
+        }
+    });
 }

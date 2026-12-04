@@ -1,13 +1,12 @@
 use std::hash::Hash;
 use std::sync::Arc;
 
-use ctk::{DepGenerations, DepMask, hash_key};
+use ctk::{DepGenerations, DepMask};
 pub use ctk::rect_bits;
 use layer_ui::{CommandState, UiSnapshot};
 
 use crate::hit::{ComponentKey, HitTarget};
 use crate::panels::PanelDeps;
-use crate::theme::CapyTokens;
 
 const DEP_HEADER: u8 = 32;
 const DEP_LAYOUT: u8 = 33;
@@ -237,16 +236,4 @@ fn commands_selection_changed(prev: &[CommandState], next: &[CommandState]) -> b
 
 pub type RetainedSubtree = ctk::RetainedSubtree<HitTarget, ComponentKey>;
 pub type SubtreeBuilder = ctk::SubtreeBuilder<HitTarget, ComponentKey>;
-
-pub(crate) fn colors_fingerprint(t: &CapyTokens) -> u64 {
-    let (c, x) = (&t.color, &t.capy_color);
-    hash_key((
-        c.dark,
-        [
-            c.surface, c.surface_strip, x.source_glass, c.surface_subtle, x.switcher_glass, c.selection,
-            x.document_tab_glass, c.text, c.secondary_text, c.accent, c.accent_fg, c.scrim, c.destructive,
-            c.destructive_fill, c.error, c.control_fill, c.control_hover, c.border, c.divider, c.shadow,
-            c.expanded_shadow, x.drop_hint_body, x.drop_hint_border,
-        ].map(|rgba| rgba.0.map(f32::to_bits)),
-    ))
-}
+pub type CapyPaintCtx<'a> = ctk::PaintCtx<'a, HitTarget, ComponentKey>;

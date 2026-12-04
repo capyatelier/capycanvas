@@ -1,18 +1,19 @@
 use accesskit::Role;
 use ctk::a11y::focusable_node;
-use ctk::{EventResponse, Grid, PointerEvent, PointerPhase, Span, SubtreePaint, place};
+use ctk::{EventResponse, Grid, PointerPhase, Span, place};
 use ctk_scene::Rect;
 use layer_ui::{
     CommandId, ContactPhase, MessageId, NAVIGATOR_COMMANDS, NavigatorGeometry, Panel,
-    PanelScrollMeasurement, UiAction, UiSnapshot,
+    PanelScrollMeasurement, UiAction,
 };
+use layer_ui_kit::components::charts::paint_navigator_frame;
 
 use crate::a11y::NAVIGATOR_OVERVIEW_NODE_ID;
-use crate::inventory::ElementKind;
 use crate::hit::HitTarget;
+use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppMsg, PanelDeps, PanelEventCtx, PanelMeasureContext, PanelView, handle_action_button_pointer,
+    AppMsg, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, handle_action_button_pointer,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,79 +31,14 @@ pub struct NavigatorPanel {
 
 impl NavigatorPanel {
     pub fn new() -> Self {
-        Self {
-            overview_drag: None,
-            pending_release_seq: None,
-        }
-    }
-}
-
-impl PanelView for NavigatorPanel {
-    fn panel(&self) -> Panel {
-        Panel::Navigator
+        Self { overview_drag: None, pending_release_seq: None }
     }
 
-    fn deps(&self) -> PanelDeps {
-        PanelDeps::CAMERA.union(PanelDeps::DOCUMENT_TABS)
-    }
-
-    fn has_extra_interaction(&self) -> bool {
+    pub(crate) fn has_extra_interaction(&self) -> bool {
         self.overview_drag.is_some() || self.pending_release_seq.is_some()
     }
 
-    fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-        let fixed = ctx.theme.spacing.panel_inset * 2.0 + ctx.theme.spacing.sm + ctx.theme.control_height;
-        let overview_h = (ctx.inner_width * NavigatorGeometry::overview_aspect(ctx.doc_size)).round();
-        (
-            fixed + overview_h,
-            Some(PanelScrollMeasurement {
-                fixed_height: fixed,
-                unit_height: 0.0,
-            }),
-        )
-    }
-
-    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        paint_navigator_panel(ctx, body);
-    }
-
-    fn handle_pointer(
-        &mut self,
-        event: &PointerEvent,
-        hit: Option<&HitTarget>,
-        hit_rect: Rect,
-        ctx: &mut PanelEventCtx<'_>,
-    ) -> EventResponse<AppMsg> {
-        let nav_msg = |phase, rect: Rect, pos: [f32; 2]| {
-            AppMsg::Ui(UiAction::Navigator {
-                phase,
-                position: [pos[0] - rect.x, pos[1] - rect.y],
-                viewport: [rect.width, rect.height],
-            })
-        };
-        match event.phase {
-            PointerPhase::Down => {
-                if let Some(HitTarget::NavigatorOverview) = hit {
-                    self.overview_drag = Some(hit_rect);
-                    self.pending_release_seq = None;
-                    return EventResponse::consumed()
-                        .with_msg(nav_msg(ContactPhase::Down, hit_rect, event.pos))
-                        .with_capture();
-                }
-                handle_action_button_pointer(event, hit)
-            }
-            PointerPhase::Move => self.overview_drag.map_or_else(EventResponse::default, |rect| {
-                EventResponse::consumed().with_msg(nav_msg(ContactPhase::Move, rect, event.pos))
-            }),
-            PointerPhase::Up => self.overview_drag.take().map_or_else(EventResponse::default, |rect| {
-                self.pending_release_seq = Some(ctx.alloc_action_seq());
-                EventResponse::action(nav_msg(ContactPhase::Up, rect, event.pos)).with_release()
-            }),
-            PointerPhase::Cancel | PointerPhase::Leave => self.cancel_interaction(ctx),
-        }
-    }
-
-    fn cancel_interaction(&mut self, _ctx: &mut PanelEventCtx<'_>) -> EventResponse<AppMsg> {
+    fn cancel_interaction(&mut self) -> EventResponse<AppMsg> {
         self.pending_release_seq = None;
         if self.overview_drag.take().is_none() {
             return EventResponse::default();
@@ -114,69 +50,130 @@ impl PanelView for NavigatorPanel {
         }))
         .with_release()
     }
-
-    fn reconcile(&mut self, snapshot: &UiSnapshot, _scale: f32) -> bool {
-        if self.pending_release_seq.is_some_and(|seq| snapshot.acked_action_seq >= seq) {
-            self.pending_release_seq = None;
-        }
-        false
-    }
 }
 
-pub fn paint_navigator_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
-    if body.width < 32.0 || body.height < 40.0 {
-        return;
-    }
-    let theme = *ctx.theme;
-    let pad = theme.spacing.panel_inset;
-    let ctrl_h = theme.control_height;
-    let overview_r = place(body, Span::inset(pad, 24.0), Span::Fill { before: pad, after: pad + ctrl_h + theme.spacing.sm, min: 24.0 });
+impl PanelModule for NavigatorPanel {
+    fn panel(&self) -> Panel { Panel::Navigator }
+    fn deps(&self) -> PanelDeps { PanelDeps::CAMERA.union(PanelDeps::DOCUMENT_TABS) }
 
-    ctx.bordered_quad(overview_r, theme.radius.control, ctx.colors.control_fill.0, ctx.colors.border.0, theme.border.standard, ctx.tx, ctx.clip);
-    let doc_size = ctx
-        .snapshot
-        .document
-        .tabs
-        .iter()
-        .find(|t| t.active)
-        .or_else(|| ctx.snapshot.document.tabs.first())
-        .map(|t| [t.width, t.height])
-        .unwrap_or([2048, 1536]);
-    if let Some(geom) = NavigatorGeometry::new(&ctx.snapshot.camera, doc_size, [overview_r.width, overview_r.height]) {
-        let img_r = Rect::new(overview_r.x + geom.image.x, overview_r.y + geom.image.y, geom.image.width, geom.image.height);
-        ctx.punch_hole(img_r, ctx.tx, ctx.clip);
-        let world_clip = img_r.intersect(ctx.visible_clip);
-        if !world_clip.is_empty() {
-            let fg = ctx.snapshot.settings.palette.text.linear();
-            ctx.navigator_overviews.push(NavigatorOverviewSpec {
-                overview_rect: overview_r,
-                clip_rect: world_clip,
-                opacity: if ctx.interactive { 1.0 } else { 0.0 },
-                outline_linear: [fg[0], fg[1], fg[2]],
+    fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
+        let m = ctx.metrics;
+        let fixed = m.spacing.panel_inset * 2.0 + m.spacing.sm + m.control_height;
+        let overview_h = (ctx.inner_width * NavigatorGeometry::overview_aspect(ctx.doc_size)).round();
+        (fixed + overview_h, Some(PanelScrollMeasurement { fixed_height: fixed, unit_height: 0.0 }))
+    }
+
+    fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+        if body.width < 32.0 || body.height < 40.0 {
+            return;
+        }
+        let m = ctx.theme.metrics;
+        let pad = m.spacing.panel_inset;
+        let ctrl_h = m.control_height;
+        let overview_r = place(
+            body,
+            Span::inset(pad, 24.0),
+            Span::Fill { before: pad, after: pad + ctrl_h + m.spacing.sm, min: 24.0 },
+        );
+
+        let snapshot = ctx.snapshot;
+        let doc_size = snapshot
+            .document
+            .tabs
+            .iter()
+            .find(|t| t.active)
+            .or_else(|| snapshot.document.tabs.first())
+            .map_or([2048, 1536], |t| [t.width, t.height]);
+        let hole_rect = NavigatorGeometry::new(
+            &snapshot.camera,
+            doc_size,
+            [overview_r.width, overview_r.height],
+        )
+        .map(|g| {
+            Rect::new(overview_r.x + g.image.x, overview_r.y + g.image.y, g.image.width, g.image.height)
+        });
+        paint_navigator_frame(&mut ctx.paint, ctx.theme, overview_r, hole_rect);
+        if let Some(img_r) = hole_rect {
+            let world_clip = img_r.intersect(ctx.visible_clip);
+            if !world_clip.is_empty() {
+                let fg = snapshot.settings.palette.text.linear();
+                ctx.navigator_overviews.push(NavigatorOverviewSpec {
+                    overview_rect: overview_r,
+                    clip_rect: world_clip,
+                    opacity: if ctx.interactive() { 1.0 } else { 0.0 },
+                    outline_linear: [fg[0], fg[1], fg[2]],
+                });
+            }
+        }
+        if ctx.push_hit(overview_r, HitTarget::NavigatorOverview).is_some() {
+            ctx.declare(None, NAVIGATOR_OVERVIEW_NODE_ID, || {
+                let title = snapshot
+                    .settings
+                    .localization
+                    .text(MessageId::NATIVE_COLOR_NAVIGATOR_OVERVIEW);
+                focusable_node(Role::Canvas, "navigator-overview", title.as_ref(), overview_r)
             });
         }
-    }
-    if ctx.interactive {
-        ctx.out.hits.push(overview_r, true, None, HitTarget::NavigatorOverview);
-        let snapshot = ctx.snapshot;
-        ctx.declare(None, NAVIGATOR_OVERVIEW_NODE_ID, || {
-            focusable_node(Role::Canvas, "navigator-overview", snapshot.settings.localization.text(MessageId::NATIVE_COLOR_NAVIGATOR_OVERVIEW).as_ref(), overview_r)
-        });
-    }
-    ctx.record(ElementKind::CustomDrawing, overview_r, None);
+        ctx.record(ElementKind::CustomDrawing, overview_r, None);
 
-    let buttons = Rect::new(overview_r.x, overview_r.max_y() + theme.spacing.sm, overview_r.width, ctrl_h);
-    let grid = Grid::new(NAVIGATOR_COMMANDS.len(), ctrl_h).gap(theme.spacing.sm, 0.0).min_cell(16.0);
-    for (idx, cmd) in NAVIGATOR_COMMANDS.iter().enumerate() {
-        let br = grid.cell(buttons.width, idx).translate(buttons.x, buttons.y);
-        ctx.quad(br, theme.radius.control, ctx.colors.control_fill.0, ctx.tx, ctx.clip);
-        let icon = command_icon(*cmd);
-        let isz = (br.width.min(ctrl_h) - theme.spacing.xl).clamp(theme.icon.xs, theme.icon.md);
-        let ir = place(br, Span::Center { size: isz }, Span::Center { size: isz });
-        ctx.icon(ir, icon, ctx.colors.text.0, ctx.tx, ctx.clip);
-        ctx.record(ElementKind::Button, br, None);
-        ctx.record(ElementKind::Icon, ir, Some(icon));
-        ctx.push_action_hit(br, UiAction::Invoke { command: *cmd });
+        let buttons = Rect::new(overview_r.x, overview_r.max_y() + m.spacing.sm, overview_r.width, ctrl_h);
+        let grid = Grid::new(NAVIGATOR_COMMANDS.len(), ctrl_h).gap(m.spacing.sm, 0.0).min_cell(16.0);
+        for (idx, cmd) in NAVIGATOR_COMMANDS.iter().enumerate() {
+            let br = grid.cell(buttons.width, idx).translate(buttons.x, buttons.y);
+            let icon = command_icon(*cmd);
+            let isz = (br.width.min(ctrl_h) - m.spacing.xl).clamp(m.icon.xs, m.icon.md);
+            ctx.icon_button(ElementKind::Button, br, m.radius.control, icon, isz, false, false);
+            ctx.push_action_hit(br, UiAction::Invoke { command: *cmd });
+        }
+    }
+
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+        match event {
+            PanelEvent::Pointer { event, hit, hit_rect, ctx } => {
+                let nav_msg = |phase, rect: Rect, pos: [f32; 2]| {
+                    AppMsg::Ui(UiAction::Navigator {
+                        phase,
+                        position: [pos[0] - rect.x, pos[1] - rect.y],
+                        viewport: [rect.width, rect.height],
+                    })
+                };
+                match event.phase {
+                    PointerPhase::Down => {
+                        if let Some(HitTarget::NavigatorOverview) = hit {
+                            self.overview_drag = Some(hit_rect);
+                            self.pending_release_seq = None;
+                            return EventResponse::consumed()
+                                .with_msg(nav_msg(ContactPhase::Down, hit_rect, event.pos))
+                                .with_capture();
+                        }
+                        handle_action_button_pointer(event, hit)
+                    }
+                    PointerPhase::Move => self.overview_drag.map_or_else(EventResponse::default, |r| {
+                        EventResponse::consumed().with_msg(nav_msg(ContactPhase::Move, r, event.pos))
+                    }),
+                    PointerPhase::Up => self.overview_drag.take().map_or_else(
+                        EventResponse::default,
+                        |rect| {
+                            self.pending_release_seq = Some(ctx.alloc_action_seq());
+                            EventResponse::action(nav_msg(ContactPhase::Up, rect, event.pos))
+                                .with_release()
+                        },
+                    ),
+                    PointerPhase::Cancel | PointerPhase::Leave => self.cancel_interaction(),
+                }
+            }
+            PanelEvent::Cancel => self.cancel_interaction(),
+            PanelEvent::Reconcile { snapshot, .. } => {
+                if self.pending_release_seq.is_some_and(|seq| snapshot.acked_action_seq >= seq) {
+                    self.pending_release_seq = None;
+                }
+                EventResponse::default()
+            }
+            PanelEvent::Scroll { .. }
+            | PanelEvent::Key(_)
+            | PanelEvent::Ime(_)
+            | PanelEvent::Host(_) => EventResponse::default(),
+        }
     }
 }
 

@@ -3,12 +3,12 @@ use std::sync::{Arc, OnceLock};
 use layer_ui::{Settings, Theme, ThemePalette};
 use ctk_scene::{
     ClipNode, ClipTree, Color, DisplayList, DrawCmd, EffectId, EffectTree, GlassMode,
-    HitRegionBuilder, Radii, Rect, SceneTransaction, ScrollTree, ShapeKind, Size, TextAlign,
-    TextRun, TransformId, TransformTree,
+    HitRegionBuilder, IconId, Radii, Rect, SceneTransaction, ScrollTree, ShapeKind, Size,
+    TextAlign, TextRun, TransformId, TransformTree,
 };
 
 use layer_ui_app::color_shaders::{ColorControlKind, color_control_cmd};
-use layer_ui_app::theme::{CAPY_TOKENS, color_from_glass, color_from_hex, default_platform};
+use layer_ui_app::theme::{CAPY_METRICS, color_from_glass, color_from_hex, default_platform};
 
 pub struct BenchmarkScene {
     pub scene: SceneTransaction,
@@ -35,7 +35,7 @@ pub fn g0_benchmark_scene(
     moving_panel_offset: [f32; 2],
 ) -> BenchmarkScene {
     let palette = cached_palette(dark);
-    let metrics = CAPY_TOKENS;
+    let metrics = CAPY_METRICS;
     let surface_radius = metrics.radius.surface;
 
     let vp = Size::new(viewport[0], viewport[1]);
@@ -78,6 +78,8 @@ pub fn g0_benchmark_scene(
         color: shadow_color,
         offset: [0.0, metrics.elevation.panel_offset],
         blur_radius: metrics.elevation.panel_blur,
+        spread: 0.0,
+        cutout: None,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -85,6 +87,7 @@ pub fn g0_benchmark_scene(
     list.push(DrawCmd::GlassPanel {
         rect: header_rect,
         radii: header_radii,
+        shape: ShapeKind::Squircle,
         tint: chip_glass,
         border_color,
         border_width: 1.0,
@@ -112,7 +115,7 @@ pub fn g0_benchmark_scene(
         });
         list.push(DrawCmd::Icon {
             rect: Rect::new(bx + 8.0, by + 8.0, 16.0, 16.0),
-            name: icon,
+            icon: IconId::from_static(icon),
             tint: text_color,
             transform: TransformId::ROOT,
             clip: None,
@@ -170,7 +173,7 @@ pub fn g0_benchmark_scene(
         });
         list.push(DrawCmd::Icon {
             rect: Rect::new(bx + 8.0, by + 8.0, 16.0, 16.0),
-            name: icon,
+            icon: IconId::from_static(icon),
             tint: text_color,
             transform: TransformId::ROOT,
             clip: None,
@@ -203,6 +206,8 @@ pub fn g0_benchmark_scene(
         color: shadow_color,
         offset: [0.0, metrics.elevation.panel_offset],
         blur_radius: metrics.elevation.panel_blur,
+        spread: 0.0,
+        cutout: None,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -210,6 +215,7 @@ pub fn g0_benchmark_scene(
     list.push(DrawCmd::GlassPanel {
         rect: strip_rect,
         radii: strip_radii,
+        shape: ShapeKind::Squircle,
         tint: panel_glass,
         border_color,
         border_width: 1.0,
@@ -240,7 +246,7 @@ pub fn g0_benchmark_scene(
         });
         list.push(DrawCmd::Icon {
             rect: Rect::new(tile.x + 10.0, tile.y + 10.0, 16.0, 16.0),
-            name: icon,
+            icon: IconId::from_static(icon),
             tint: if selected { accent_fg } else { text_color },
             transform: TransformId::ROOT,
             clip: None,
@@ -266,6 +272,8 @@ pub fn g0_benchmark_scene(
         color: shadow_color,
         offset: [0.0, metrics.elevation.panel_offset],
         blur_radius: metrics.elevation.panel_blur,
+        spread: 0.0,
+        cutout: None,
         transform: moving_tx,
         clip: None,
         effect: EffectId::ROOT,
@@ -273,6 +281,7 @@ pub fn g0_benchmark_scene(
     list.push(DrawCmd::GlassPanel {
         rect: layers_rect,
         radii: Radii::uniform(surface_radius),
+        shape: ShapeKind::Squircle,
         tint: panel_glass,
         border_color,
         border_width: 1.0,
@@ -310,7 +319,7 @@ pub fn g0_benchmark_scene(
     ));
     list.push(DrawCmd::Icon {
         rect: Rect::new(tab_bar.max_x() - 28.0, tab_bar.y + 8.0, 16.0, 16.0),
-        name: "add-layer",
+        icon: IconId::from_static("add-layer"),
         tint: text_color,
         transform: moving_tx,
         clip: Some(layers_clip),
@@ -382,7 +391,7 @@ pub fn g0_benchmark_scene(
         ));
         list.push(DrawCmd::Icon {
             rect: Rect::new(row_rect.max_x() - 26.0, row_rect.y + 11.0, 16.0, 16.0),
-            name: "eye",
+            icon: IconId::from_static("eye"),
             tint: text_color,
             transform: moving_tx,
             clip: Some(layers_clip),
@@ -407,6 +416,8 @@ pub fn g0_benchmark_scene(
         color: shadow_color,
         offset: [0.0, metrics.elevation.panel_offset],
         blur_radius: metrics.elevation.panel_blur,
+        spread: 0.0,
+        cutout: None,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -414,6 +425,7 @@ pub fn g0_benchmark_scene(
     list.push(DrawCmd::GlassPanel {
         rect: props_rect,
         radii: Radii::uniform(surface_radius),
+        shape: ShapeKind::Squircle,
         tint: panel_glass,
         border_color,
         border_width: 1.0,
@@ -536,7 +548,7 @@ pub fn l1_benchmark_scene(
     let mut built = g0_benchmark_scene(viewport, scale, dark, moving_panel_offset);
     let list = Arc::make_mut(&mut built.scene.display_list);
     let palette = cached_palette(dark);
-    let metrics = CAPY_TOKENS;
+    let metrics = CAPY_METRICS;
     let text_color = color_from_hex(palette.text, 1.0).to_array();
     let accent_color = color_from_hex(palette.accent, 1.0).to_array();
     let border_color = if dark {
@@ -560,6 +572,8 @@ pub fn l1_benchmark_scene(
             color: [0.0, 0.0, 0.0, metrics.elevation.expanded_opacity],
             offset: [0.0, metrics.elevation.expanded_offset],
             blur_radius: metrics.elevation.expanded_blur,
+            spread: 0.0,
+            cutout: None,
             transform: TransformId::ROOT,
             clip: None,
             effect: EffectId::ROOT,
@@ -567,6 +581,7 @@ pub fn l1_benchmark_scene(
         list.push(DrawCmd::GlassPanel {
             rect,
             radii,
+            shape: ShapeKind::Circle,
             tint: color_from_glass(palette.glass.panel).to_array(),
             border_color: if idx == 0 { accent_color } else { border_color },
             border_width: 1.5,
@@ -581,7 +596,7 @@ pub fn l1_benchmark_scene(
         });
         list.push(DrawCmd::Icon {
             rect: Rect::new(center[0] - 11.0, center[1] - 11.0, 22.0, 22.0),
-            name: if idx == 0 { "brush" } else { "colors" },
+            icon: IconId::from_static(if idx == 0 { "brush" } else { "colors" }),
             tint: text_color,
             transform: TransformId::ROOT,
             clip: None,

@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 
+use ctk_scene::{
+    FontFamilyKind, Size, TextAlign, TextMeasureRequest, TextMeasurer, TextRun, TextStyle,
+    TextTruncate, f32_key,
+};
 use etagere::{AtlasAllocator, size2};
-use ctk_scene::{Size, TextAlign, TextMeasurer, TextRun};
 use parley::{
-    Alignment, AlignmentOptions, FontContext, FontData, FontFamily, FontFamilyName, FontWeight,
-    GenericFamily, Layout, LayoutContext, PositionedLayoutItem, StyleProperty,
+    Alignment, AlignmentOptions, FontContext, FontData, FontFamily, FontFamilyName, FontFeature,
+    FontFeatures, FontWeight, GenericFamily, Layout, LayoutContext, LineHeight,
+    PositionedLayoutItem, StyleProperty,
 };
 use skrifa::bitmap::{BitmapData, BitmapStrikes, Origin as BitmapOrigin};
 use skrifa::color::{
@@ -49,11 +53,16 @@ pub(crate) struct ShapedText {
 struct TextCacheKey {
     text_key: u64,
     width_bits: u32,
+    height_bits: u32,
     size_bits: u32,
     weight_bits: u32,
     scale_bits: u32,
-    align: u8,
+    family: FontFamilyKind,
+    tabular_nums: bool,
+    line_height_bits: Option<u32>,
+    align: TextAlign,
     max_lines: u32,
+    truncate: TextTruncate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -109,8 +118,10 @@ struct InternedFont {
     has_bitmap: bool,
 }
 
-/// Shapes text with the UI font stack. The renderer draws its glyphs and layout measures it,
-/// so both agree on every line break and advance.
+static TABULAR_NUMS_FEATURE: std::sync::LazyLock<[FontFeature; 1]> = std::sync::LazyLock::new(|| {
+    [FontFeature::parse_css_list("'tnum' 1").next().unwrap().unwrap()]
+});
+
 #[derive(Default)]
 pub struct TextShaper {
     font_cx: FontContext,
@@ -121,31 +132,31 @@ impl TextShaper {
     pub(crate) fn layout(
         &mut self,
         text: &str,
-        font_size: f32,
-        font_weight: f32,
+        style: TextStyle,
         scale: f32,
         align: TextAlign,
         max_width: Option<f32>,
     ) -> Layout<()> {
-        let mut builder = self
-            .layout_cx
-            .ranged_builder(&mut self.font_cx, text, scale, true);
-        builder.push_default(StyleProperty::FontSize(font_size));
-        builder.push_default(StyleProperty::FontWeight(FontWeight::new(font_weight)));
-        builder.push_default(StyleProperty::FontFamily(FontFamily::List(
-            std::borrow::Cow::Borrowed(&[
-                FontFamilyName::Generic(GenericFamily::SansSerif),
-                FontFamilyName::Generic(GenericFamily::Emoji),
-            ]),
-        )));
+        let generic = match style.family {
+            FontFamilyKind::SansSerif => GenericFamily::SansSerif,
+            FontFamilyKind::Monospace => GenericFamily::Monospace,
+            FontFamilyKind::Serif => GenericFamily::Serif,
+        };
+        let default_families = [FontFamilyName::Generic(generic), FontFamilyName::Generic(GenericFamily::Emoji)];
+        let emoji_families = [FontFamilyName::Generic(GenericFamily::Emoji), FontFamilyName::Generic(generic)];
+
+        let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, text, scale, true);
+        builder.push_default(StyleProperty::FontSize(style.font_size));
+        builder.push_default(StyleProperty::FontWeight(FontWeight::new(style.font_weight)));
+        builder.push_default(StyleProperty::FontFamily(FontFamily::List(default_families[..].into())));
+        if style.tabular_nums {
+            builder.push_default(StyleProperty::FontFeatures(FontFeatures::List(TABULAR_NUMS_FEATURE[..].into())));
+        }
+        if let Some(lh) = style.line_height && lh > 0.0 && lh.is_finite() {
+            builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(lh)));
+        }
         for range in emoji_byte_ranges(text) {
-            builder.push(
-                StyleProperty::FontFamily(FontFamily::List(std::borrow::Cow::Borrowed(&[
-                    FontFamilyName::Generic(GenericFamily::Emoji),
-                    FontFamilyName::Generic(GenericFamily::SansSerif),
-                ]))),
-                range,
-            );
+            builder.push(StyleProperty::FontFamily(FontFamily::List(emoji_families[..].into())), range);
         }
         let mut layout: Layout<()> = builder.build(text);
         let alignment = match align {
@@ -161,8 +172,21 @@ impl TextShaper {
 
 impl TextMeasurer for TextShaper {
     fn measure(&mut self, text: &str, font_size: f32, font_weight: f32, max_width: Option<f32>) -> Size {
-        let layout = self.layout(text, font_size, font_weight, 1.0, TextAlign::Start, max_width);
+        let layout = self.layout(text, TextStyle::new(font_size).with_weight(font_weight), 1.0, TextAlign::Start, max_width);
         Size::new(layout.width(), layout.height())
+    }
+
+    fn measure_styled(&mut self, req: TextMeasureRequest<'_>) -> Size {
+        let layout = self.layout(req.text, req.style, 1.0, TextAlign::Start, req.max_width);
+        let Some(max_lines) = req.max_lines else { return Size::new(layout.width(), layout.height()); };
+        if max_lines == 0 { return Size::new(0.0, 0.0); }
+        let limit = max_lines as usize;
+        if layout.len() <= limit { return Size::new(layout.width(), layout.height()); }
+        let (w, h) = layout.lines().take(limit).fold((0.0_f32, 0.0_f32), |(w, h), line| {
+            let m = line.metrics();
+            (w.max(m.advance), h.max(m.block_max_coord))
+        });
+        Size::new(w, h)
     }
 }
 
@@ -187,51 +211,30 @@ pub struct GlyphAtlas {
 
 impl GlyphAtlas {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let alpha_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ui glyph alpha atlas"),
-            size: wgpu::Extent3d {
-                width: GLYPH_ATLAS_SIZE,
-                height: GLYPH_ATLAS_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let alpha_view = alpha_texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let color_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ui glyph color atlas"),
-            size: wgpu::Extent3d {
-                width: GLYPH_ATLAS_SIZE,
-                height: GLYPH_ATLAS_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let make_atlas = |label: &str, format: wgpu::TextureFormat| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: GLYPH_ATLAS_SIZE, height: GLYPH_ATLAS_SIZE, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            (texture, view, AtlasAllocator::new(size2(GLYPH_ATLAS_SIZE as i32, GLYPH_ATLAS_SIZE as i32)))
+        };
+        let (alpha_texture, alpha_view, alpha_allocator) = make_atlas("ui glyph alpha atlas", wgpu::TextureFormat::R8Unorm);
+        let (color_texture, color_view, color_allocator) = make_atlas("ui glyph color atlas", wgpu::TextureFormat::Rgba8Unorm);
 
         Self {
             alpha_texture,
             alpha_view,
-            alpha_allocator: AtlasAllocator::new(size2(
-                GLYPH_ATLAS_SIZE as i32,
-                GLYPH_ATLAS_SIZE as i32,
-            )),
+            alpha_allocator,
             color_texture,
             color_view,
-            color_allocator: AtlasAllocator::new(size2(
-                GLYPH_ATLAS_SIZE as i32,
-                GLYPH_ATLAS_SIZE as i32,
-            )),
+            color_allocator,
             shaper: TextShaper::default(),
             zeno_scratch: Scratch::new(),
             pen_commands: Vec::with_capacity(64),
@@ -245,51 +248,30 @@ impl GlyphAtlas {
         }
     }
 
-    pub(crate) fn alpha_view(&self) -> &wgpu::TextureView {
-        &self.alpha_view
-    }
-
-    pub(crate) fn color_view(&self) -> &wgpu::TextureView {
-        &self.color_view
-    }
-
-    pub fn shape_count(&self) -> u64 {
-        self.shape_count
-    }
-
-    pub fn raster_count(&self) -> u64 {
-        self.raster_count
-    }
-
-    pub(crate) fn estimated_bytes(&self) -> u64 {
-        let pixels = u64::from(GLYPH_ATLAS_SIZE) * u64::from(GLYPH_ATLAS_SIZE);
-        pixels + pixels * 4
-    }
+    pub(crate) fn alpha_view(&self) -> &wgpu::TextureView { &self.alpha_view }
+    pub(crate) fn color_view(&self) -> &wgpu::TextureView { &self.color_view }
+    pub fn shape_count(&self) -> u64 { self.shape_count }
+    pub fn raster_count(&self) -> u64 { self.raster_count }
+    pub(crate) fn estimated_bytes(&self) -> u64 { u64::from(GLYPH_ATLAS_SIZE) * u64::from(GLYPH_ATLAS_SIZE) * 5 }
 
     pub(crate) fn shape_text_run(&mut self, run: &TextRun, scale: f32) -> &ShapedText {
-        let max_width = if run.rect.width > 0.0 && run.rect.width.is_finite() {
-            Some(run.rect.width * scale)
-        } else {
-            None
-        };
+        let max_width = (run.rect.width > 0.0 && run.rect.width.is_finite()).then_some(run.rect.width * scale);
         let key = TextCacheKey {
             text_key: run.text_key,
-            width_bits: max_width.map_or(0, f32::to_bits),
-            size_bits: run.font_size.to_bits(),
-            weight_bits: run.font_weight.to_bits(),
-            scale_bits: scale.to_bits(),
-            align: match run.align {
-                TextAlign::Start => 0,
-                TextAlign::Center => 1,
-                TextAlign::End => 2,
-            },
+            width_bits: max_width.map_or(0, f32_key),
+            height_bits: f32_key(run.rect.height),
+            size_bits: f32_key(run.font_size),
+            weight_bits: f32_key(run.font_weight),
+            scale_bits: f32_key(scale),
+            family: run.family,
+            tabular_nums: run.tabular_nums,
+            line_height_bits: run.line_height.map(f32_key),
+            align: run.align,
             max_lines: run.max_lines.unwrap_or(0),
+            truncate: run.truncate,
         };
-
         if !self.layouts.contains_key(&key) {
-            if self.layouts.len() >= 4096 {
-                self.layouts.clear();
-            }
+            if self.layouts.len() >= 4096 { self.layouts.clear(); }
             let shaped = self.compute_layout(run, scale, max_width);
             self.layouts.insert(key, shaped);
             self.shape_count = self.shape_count.saturating_add(1);
@@ -297,61 +279,49 @@ impl GlyphAtlas {
         self.layouts.get(&key).unwrap()
     }
 
-    fn compute_layout(
-        &mut self,
-        run: &TextRun,
-        scale: f32,
-        max_width: Option<f32>,
-    ) -> ShapedText {
-        let layout = self.shaper.layout(
-            run.text.as_ref(),
-            run.font_size,
-            run.font_weight,
-            scale,
-            run.align,
-            max_width,
-        );
-
-        let mut glyphs = Vec::new();
+    fn compute_layout(&mut self, run: &TextRun, scale: f32, max_width: Option<f32>) -> ShapedText {
+        let style = run.style();
+        let mut layout = self.shaper.layout(run.text.as_ref(), style, scale, run.align, max_width);
         let max_lines = run.max_lines.unwrap_or(u32::MAX) as usize;
-        let max_y = if run.rect.height > 0.0 && run.rect.height.is_finite() {
-            Some(run.rect.height * scale + run.font_size * scale * 0.5)
-        } else {
-            None
-        };
+        let max_y = (run.rect.height > 0.0 && run.rect.height.is_finite())
+            .then_some(run.rect.height * scale + run.font_size * scale * 0.5);
 
-        for (line_idx, line) in layout.lines().enumerate() {
-            if line_idx >= max_lines {
-                break;
+        if run.truncate == TextTruncate::Ellipsis && let Some(limit_w) = max_width && limit_w > 0.0 && !run.text.is_empty() {
+            if max_lines == 0 {
+                return ShapedText { glyphs: Vec::new() };
             }
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                    continue;
-                };
-                let font_data = glyph_run.run().font();
-                let font_id = self.intern_font(font_data);
-                let size_px = glyph_run.run().font_size();
-                for glyph in glyph_run.positioned_glyphs() {
-                    if glyph.id > u16::MAX as u32 {
-                        continue;
-                    }
-                    if let Some(limit_x) = max_width && glyph.x > limit_x {
-                        continue;
-                    }
-                    if let Some(limit_y) = max_y && glyph.y > limit_y {
-                        continue;
-                    }
-                    glyphs.push(ShapedGlyph {
-                        font_id,
-                        glyph_id: glyph.id as u16,
-                        size_px,
-                        x_px: glyph.x,
-                        y_px: glyph.y,
-                    });
-                }
+            let allowed = if run.max_lines.is_some() {
+                max_lines
+            } else if let Some(limit_y) = max_y {
+                layout.lines().take_while(|line| line.metrics().baseline <= limit_y).count().max(1)
+            } else {
+                layout.len().max(1)
+            };
+            let overflows = layout.len() > allowed
+                || layout.lines().nth(allowed - 1).is_some_and(|line| line.metrics().advance > limit_w + 0.5);
+            if overflows {
+                let truncated = truncate_with_ellipsis(&mut self.shaper, run.text.as_ref(), &layout, style, scale, limit_w, allowed);
+                layout = self.shaper.layout(&truncated, style, scale, run.align, max_width);
             }
         }
 
+        let mut glyphs = Vec::new();
+        for line in layout.lines().take(max_lines) {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+                let font_id = self.intern_font(glyph_run.run().font());
+                let size_px = glyph_run.run().font_size();
+                for glyph in glyph_run.positioned_glyphs() {
+                    if glyph.id > u16::MAX as u32
+                        || max_width.is_some_and(|lx| glyph.x > lx)
+                        || max_y.is_some_and(|ly| glyph.y > ly)
+                    {
+                        continue;
+                    }
+                    glyphs.push(ShapedGlyph { font_id, glyph_id: glyph.id as u16, size_px, x_px: glyph.x, y_px: glyph.y });
+                }
+            }
+        }
         ShapedText { glyphs }
     }
 
@@ -576,39 +546,14 @@ impl GlyphAtlas {
             BitmapOrigin::BottomLeft => -(glyph.inner_bearing_y * scale + dst_h as f32),
         };
 
-        if is_alpha_only {
-            let scaled = if dst_w == src_w && dst_h == src_h {
-                raw_rgba
-            } else {
-                resize_alpha(&raw_rgba, src_w, src_h, dst_w, dst_h)
-            };
-            let uv = self.upload_alpha(queue, dst_w, dst_h, &scaled)?;
-            Some(CachedGlyph {
-                uv,
-                bearing_x,
-                bearing_y,
-                width: dst_w,
-                height: dst_h,
-                is_color: false,
-                empty: false,
-            })
+        let (uv, is_color) = if is_alpha_only {
+            let scaled = if dst_w == src_w && dst_h == src_h { raw_rgba } else { resize_bilinear::<1>(&raw_rgba, src_w, src_h, dst_w, dst_h) };
+            (self.upload_alpha(queue, dst_w, dst_h, &scaled)?, false)
         } else {
-            let scaled = if dst_w == src_w && dst_h == src_h {
-                raw_rgba
-            } else {
-                resize_rgba(&raw_rgba, src_w, src_h, dst_w, dst_h)
-            };
-            let uv = self.upload_color(queue, dst_w, dst_h, &scaled)?;
-            Some(CachedGlyph {
-                uv,
-                bearing_x,
-                bearing_y,
-                width: dst_w,
-                height: dst_h,
-                is_color: true,
-                empty: false,
-            })
-        }
+            let scaled = if dst_w == src_w && dst_h == src_h { raw_rgba } else { resize_bilinear::<4>(&raw_rgba, src_w, src_h, dst_w, dst_h) };
+            (self.upload_color(queue, dst_w, dst_h, &scaled)?, true)
+        };
+        Some(CachedGlyph { uv, bearing_x, bearing_y, width: dst_w, height: dst_h, is_color, empty: false })
     }
 
     fn try_rasterize_colr(
@@ -680,117 +625,89 @@ impl GlyphAtlas {
         })
     }
 
-    fn upload_alpha(
-        &mut self,
-        queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
-        data: &[u8],
-    ) -> Option<[f32; 4]> {
-        let alloc_w = width + GLYPH_PADDING * 2;
-        let alloc_h = height + GLYPH_PADDING * 2;
-        let alloc = self
-            .alpha_allocator
-            .allocate(size2(alloc_w as i32, alloc_h as i32))?;
-        let x = alloc.rectangle.min.x as u32 + GLYPH_PADDING;
-        let y = alloc.rectangle.min.y as u32 + GLYPH_PADDING;
-
-        let mut padded = vec![0u8; (alloc_w * alloc_h) as usize];
-        for row in 0..height {
-            let src_start = (row * width) as usize;
-            let dst_start = ((row + GLYPH_PADDING) * alloc_w + GLYPH_PADDING) as usize;
-            padded[dst_start..dst_start + width as usize]
-                .copy_from_slice(&data[src_start..src_start + width as usize]);
-        }
-
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.alpha_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: alloc.rectangle.min.x as u32,
-                    y: alloc.rectangle.min.y as u32,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &padded,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(alloc_w),
-                rows_per_image: Some(alloc_h),
-            },
-            wgpu::Extent3d {
-                width: alloc_w,
-                height: alloc_h,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let inv = 1.0 / GLYPH_ATLAS_SIZE as f32;
-        Some([
-            x as f32 * inv,
-            y as f32 * inv,
-            (x + width) as f32 * inv,
-            (y + height) as f32 * inv,
-        ])
+    fn upload_alpha(&mut self, queue: &wgpu::Queue, width: u32, height: u32, data: &[u8]) -> Option<[f32; 4]> {
+        upload_atlas_region(&mut self.alpha_allocator, &self.alpha_texture, queue, width, height, 1, data)
     }
 
-    fn upload_color(
-        &mut self,
-        queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-    ) -> Option<[f32; 4]> {
-        let alloc_w = width + GLYPH_PADDING * 2;
-        let alloc_h = height + GLYPH_PADDING * 2;
-        let alloc = self
-            .color_allocator
-            .allocate(size2(alloc_w as i32, alloc_h as i32))?;
-        let x = alloc.rectangle.min.x as u32 + GLYPH_PADDING;
-        let y = alloc.rectangle.min.y as u32 + GLYPH_PADDING;
-
-        let mut padded = vec![0u8; (alloc_w * alloc_h * 4) as usize];
-        for row in 0..height {
-            let src_start = (row * width * 4) as usize;
-            let dst_start = (((row + GLYPH_PADDING) * alloc_w + GLYPH_PADDING) * 4) as usize;
-            padded[dst_start..dst_start + (width * 4) as usize]
-                .copy_from_slice(&rgba[src_start..src_start + (width * 4) as usize]);
-        }
-
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.color_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: alloc.rectangle.min.x as u32,
-                    y: alloc.rectangle.min.y as u32,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &padded,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(alloc_w * 4),
-                rows_per_image: Some(alloc_h),
-            },
-            wgpu::Extent3d {
-                width: alloc_w,
-                height: alloc_h,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let inv = 1.0 / GLYPH_ATLAS_SIZE as f32;
-        Some([
-            x as f32 * inv,
-            y as f32 * inv,
-            (x + width) as f32 * inv,
-            (y + height) as f32 * inv,
-        ])
+    fn upload_color(&mut self, queue: &wgpu::Queue, width: u32, height: u32, rgba: &[u8]) -> Option<[f32; 4]> {
+        upload_atlas_region(&mut self.color_allocator, &self.color_texture, queue, width, height, 4, rgba)
     }
+}
+
+fn upload_atlas_region(
+    allocator: &mut AtlasAllocator,
+    texture: &wgpu::Texture,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    bpp: u32,
+    data: &[u8],
+) -> Option<[f32; 4]> {
+    let (alloc_w, alloc_h) = (width + GLYPH_PADDING * 2, height + GLYPH_PADDING * 2);
+    let alloc = allocator.allocate(size2(alloc_w as i32, alloc_h as i32))?;
+    let (ox, oy) = (alloc.rectangle.min.x as u32, alloc.rectangle.min.y as u32);
+    let (x, y) = (ox + GLYPH_PADDING, oy + GLYPH_PADDING);
+    let row_bytes = (width * bpp) as usize;
+    let mut padded = vec![0u8; (alloc_w * alloc_h * bpp) as usize];
+    for row in 0..height {
+        let src = (row * width * bpp) as usize;
+        let dst = (((row + GLYPH_PADDING) * alloc_w + GLYPH_PADDING) * bpp) as usize;
+        padded[dst..dst + row_bytes].copy_from_slice(&data[src..src + row_bytes]);
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x: ox, y: oy, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        &padded,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(alloc_w * bpp), rows_per_image: Some(alloc_h) },
+        wgpu::Extent3d { width: alloc_w, height: alloc_h, depth_or_array_layers: 1 },
+    );
+    let inv = 1.0 / GLYPH_ATLAS_SIZE as f32;
+    Some([x as f32 * inv, y as f32 * inv, (x + width) as f32 * inv, (y + height) as f32 * inv])
+}
+
+fn truncate_with_ellipsis(
+    shaper: &mut TextShaper,
+    text: &str,
+    layout: &Layout<()>,
+    style: TextStyle,
+    scale: f32,
+    limit_w: f32,
+    allowed_lines: usize,
+) -> String {
+    let last_start = layout
+        .lines()
+        .nth(allowed_lines.saturating_sub(1))
+        .map_or(0, |line| line.text_range().start.min(text.len()));
+    let prefix = &text[..last_start];
+    let tail = text[last_start..].split('\n').next().unwrap_or("");
+    let boundaries: Vec<usize> = std::iter::once(0)
+        .chain(tail.char_indices().map(|(i, c)| i + c.len_utf8()))
+        .collect();
+    let mut scratch = String::with_capacity(tail.len() + 4);
+    let (mut lo, mut hi, mut best) = (0usize, boundaries.len() - 1, 0usize);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let end = boundaries[mid];
+        scratch.clear();
+        scratch.push_str(tail[..end].trim_end());
+        scratch.push('…');
+        let probe = shaper.layout(&scratch, style, scale, TextAlign::Start, Some(limit_w));
+        let fits = probe.len() == 1
+            && probe.lines().next().is_some_and(|l| l.metrics().advance <= limit_w + 0.5);
+        if fits {
+            best = end;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    format!("{prefix}{}…", tail[..best].trim_end())
 }
 
 fn is_emoji_codepoint(ch: char) -> bool {
@@ -883,55 +800,29 @@ fn decode_png_premul_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((out, w, h))
 }
 
-fn resize_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    let mut dst = vec![0u8; (dst_w * dst_h * 4) as usize];
-    let sx = src_w as f32 / dst_w as f32;
-    let sy = src_h as f32 / dst_h as f32;
+fn resize_bilinear<const CH: usize>(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; (dst_w * dst_h) as usize * CH];
+    let (sx, sy) = (src_w as f32 / dst_w as f32, src_h as f32 / dst_h as f32);
     for y in 0..dst_h {
         let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (src_h - 1) as f32);
-        let y0 = fy.floor() as u32;
+        let (y0, wy) = (fy.floor() as u32, fy.fract());
         let y1 = (y0 + 1).min(src_h - 1);
-        let wy = fy - y0 as f32;
         for x in 0..dst_w {
             let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (src_w - 1) as f32);
-            let x0 = fx.floor() as u32;
+            let (x0, wx) = (fx.floor() as u32, fx.fract());
             let x1 = (x0 + 1).min(src_w - 1);
-            let wx = fx - x0 as f32;
-            let i00 = ((y0 * src_w + x0) * 4) as usize;
-            let i10 = ((y0 * src_w + x1) * 4) as usize;
-            let i01 = ((y1 * src_w + x0) * 4) as usize;
-            let i11 = ((y1 * src_w + x1) * 4) as usize;
-            let out_i = ((y * dst_w + x) * 4) as usize;
-            for c in 0..4 {
+            let [i00, i10, i01, i11, out_i] = [
+                (y0 * src_w + x0) as usize * CH,
+                (y0 * src_w + x1) as usize * CH,
+                (y1 * src_w + x0) as usize * CH,
+                (y1 * src_w + x1) as usize * CH,
+                (y * dst_w + x) as usize * CH,
+            ];
+            for c in 0..CH {
                 let top = src[i00 + c] as f32 * (1.0 - wx) + src[i10 + c] as f32 * wx;
                 let bot = src[i01 + c] as f32 * (1.0 - wx) + src[i11 + c] as f32 * wx;
                 dst[out_i + c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
             }
-        }
-    }
-    dst
-}
-
-fn resize_alpha(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
-    let mut dst = vec![0u8; (dst_w * dst_h) as usize];
-    let sx = src_w as f32 / dst_w as f32;
-    let sy = src_h as f32 / dst_h as f32;
-    for y in 0..dst_h {
-        let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (src_h - 1) as f32);
-        let y0 = fy.floor() as u32;
-        let y1 = (y0 + 1).min(src_h - 1);
-        let wy = fy - y0 as f32;
-        for x in 0..dst_w {
-            let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (src_w - 1) as f32);
-            let x0 = fx.floor() as u32;
-            let x1 = (x0 + 1).min(src_w - 1);
-            let wx = fx - x0 as f32;
-            let top = src[(y0 * src_w + x0) as usize] as f32 * (1.0 - wx)
-                + src[(y0 * src_w + x1) as usize] as f32 * wx;
-            let bot = src[(y1 * src_w + x0) as usize] as f32 * (1.0 - wx)
-                + src[(y1 * src_w + x1) as usize] as f32 * wx;
-            dst[(y * dst_w + x) as usize] =
-                (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
         }
     }
     dst

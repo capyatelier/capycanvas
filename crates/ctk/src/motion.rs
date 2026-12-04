@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
-use ctk_scene::{DrawCmd, EffectId, Rect, SceneTransaction, ScrollId, TransformId, TransformTree};
+use ctk_scene::{EffectId, Rect, SceneTransaction, ScrollId, TransformId, TransformTree};
 
 use crate::anim::{AnimProp, Curve, Transition};
 use crate::component::slider_fraction;
 use crate::dispatch::{DEFAULT_DRAG_SLOP, Effect};
-use crate::sliders::{ScrollAreaKey, slider_thumb_offset};
+use crate::widget::scrollbar::ScrollAreaKey;
+use crate::widget::slider::slider_thumb_offset;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DirectGestureBinding {
@@ -591,18 +592,7 @@ fn bounds_for_effect(scene: &SceneTransaction, id: EffectId) -> Rect {
 fn commands_bounds(scene: &SceneTransaction, include: impl Fn(TransformId, EffectId) -> bool) -> Rect {
     let mut union = Rect::ZERO;
     for cmd in scene.display_list.commands.iter() {
-        let (tx, fx) = match cmd {
-            DrawCmd::QuadSdf { transform, effect, .. }
-            | DrawCmd::ShadowSdf { transform, effect, .. }
-            | DrawCmd::GlassPanel { transform, effect, .. }
-            | DrawCmd::GlyphRun { transform, effect, .. }
-            | DrawCmd::Image { transform, effect, .. }
-            | DrawCmd::Icon { transform, effect, .. }
-            | DrawCmd::PunchHole { transform, effect, .. } => (*transform, *effect),
-            DrawCmd::Custom(draw) => (draw.transform, draw.effect),
-            DrawCmd::TextRun(run) => (run.transform, run.effect),
-        };
-        if include(tx, fx) {
+        if include(cmd.transform(), cmd.effect()) {
             union = union.union(cmd.world_bounds(&scene.transforms));
         }
     }

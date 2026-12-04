@@ -1,363 +1,389 @@
 use std::time::Duration;
 
-use ctk_scene::{Color, Rect};
+use ctk_scene::{Color, Rect, ShapeKind};
 
-use crate::anim::Curve;
+use crate::anim::{Curve, Transition};
 use crate::interaction::Interaction;
 
-mod widgets;
+pub mod defaults;
+pub mod motion;
+pub mod text_measure;
 
-pub use widgets::{PopupStyle, SliderStyle, WidgetStyle};
+pub use defaults::{
+    DefaultActionBarClass, DefaultButtonClass, DefaultClass, DefaultDialogClass,
+    DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,
+    DefaultWindowControlClass,
+};
+pub use motion::{ActiveHoverOverlays, Lerp, StyleTweens};
+pub use text_measure::{BuildMeasureCtx, TextMeasureCache, estimate_text_width};
 
-/// Semantic colour tokens of the resolved UI palette.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SurfaceTone { #[default] Opaque, Glass }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Border { pub color: Color, pub width: f32 }
+
+impl Border {
+    pub const NONE: Self = Self { color: Color::TRANSPARENT, width: 0.0 };
+    pub const fn new(color: Color, width: f32) -> Self { Self { color, width } }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FocusRing { pub color: Color, pub width: f32, pub offset: f32 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shadow { pub color: Color, pub offset: [f32; 2], pub blur_radius: f32 }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorTokens {
     pub dark: bool,
-    pub surface: Color,
-    pub surface_strip: Color,
-    pub surface_subtle: Color,
-    pub selection: Color,
-    pub text: Color,
-    pub secondary_text: Color,
-    pub accent: Color,
-    pub accent_fg: Color,
-    pub scrim: Color,
-    pub destructive: Color,
-    pub destructive_fill: Color,
-    pub error: Color,
-    pub control_fill: Color,
-    pub control_hover: Color,
-    pub border: Color,
-    pub divider: Color,
-    pub shadow: Color,
-    pub expanded_shadow: Color,
+    pub surface: Color, pub surface_strip: Color, pub surface_subtle: Color, pub selection: Color,
+    pub text: Color, pub secondary_text: Color, pub accent: Color, pub accent_fg: Color,
+    pub scrim: Color, pub destructive: Color, pub destructive_fill: Color, pub error: Color,
+    pub control_fill: Color, pub control_hover: Color, pub border: Color, pub divider: Color,
+    pub shadow: Color, pub expanded_shadow: Color,
 }
 
 impl ColorTokens {
     pub const fn dark_default() -> Self {
         Self {
             dark: true,
-            surface: Color([0.15, 0.16, 0.18, 0.88]),
-            surface_strip: Color([0.13, 0.14, 0.16, 0.88]),
-            surface_subtle: Color([0.18, 0.19, 0.22, 0.85]),
-            selection: Color([0.26, 0.56, 0.96, 0.28]),
-            text: Color([0.95, 0.96, 0.98, 1.0]),
-            secondary_text: Color([0.70, 0.72, 0.76, 1.0]),
-            accent: Color([0.26, 0.56, 0.96, 1.0]),
-            accent_fg: Color([1.0, 1.0, 1.0, 1.0]),
-            scrim: Color([0.0, 0.0, 0.0, 0.45]),
-            destructive: Color([0.90, 0.29, 0.29, 1.0]),
-            destructive_fill: Color([0.90, 0.29, 0.29, 0.15]),
-            error: Color([0.90, 0.29, 0.29, 1.0]),
-            control_fill: Color([1.0, 1.0, 1.0, 0.08]),
-            control_hover: Color([1.0, 1.0, 1.0, 0.14]),
-            border: Color([1.0, 1.0, 1.0, 0.10]),
-            divider: Color([1.0, 1.0, 1.0, 0.14]),
-            shadow: Color([0.0, 0.0, 0.0, 0.24]),
-            expanded_shadow: Color([0.0, 0.0, 0.0, 0.34]),
+            surface: Color([0.15, 0.16, 0.18, 0.88]), surface_strip: Color([0.13, 0.14, 0.16, 0.88]),
+            surface_subtle: Color([0.18, 0.19, 0.22, 0.85]), selection: Color([0.26, 0.56, 0.96, 0.28]),
+            text: Color([0.95, 0.96, 0.98, 1.0]), secondary_text: Color([0.70, 0.72, 0.76, 1.0]),
+            accent: Color([0.26, 0.56, 0.96, 1.0]), accent_fg: Color([1.0, 1.0, 1.0, 1.0]),
+            scrim: Color([0.0, 0.0, 0.0, 0.45]), destructive: Color([0.90, 0.29, 0.29, 1.0]),
+            destructive_fill: Color([0.90, 0.29, 0.29, 0.15]), error: Color([0.90, 0.29, 0.29, 1.0]),
+            control_fill: Color([1.0, 1.0, 1.0, 0.08]), control_hover: Color([1.0, 1.0, 1.0, 0.14]),
+            border: Color([1.0, 1.0, 1.0, 0.10]), divider: Color([1.0, 1.0, 1.0, 0.14]),
+            shadow: Color([0.0, 0.0, 0.0, 0.24]), expanded_shadow: Color([0.0, 0.0, 0.0, 0.34]),
         }
     }
 
     pub const fn light_default() -> Self {
         Self {
             dark: false,
-            surface: Color([0.97, 0.97, 0.98, 0.88]),
-            surface_strip: Color([0.94, 0.95, 0.96, 0.88]),
-            surface_subtle: Color([0.91, 0.92, 0.94, 0.85]),
-            selection: Color([0.16, 0.46, 0.88, 0.22]),
-            text: Color([0.11, 0.12, 0.14, 1.0]),
-            secondary_text: Color([0.38, 0.40, 0.44, 1.0]),
-            accent: Color([0.16, 0.46, 0.88, 1.0]),
-            accent_fg: Color([1.0, 1.0, 1.0, 1.0]),
-            scrim: Color([0.0, 0.0, 0.0, 0.30]),
-            destructive: Color([0.82, 0.20, 0.22, 1.0]),
-            destructive_fill: Color([0.82, 0.20, 0.22, 0.15]),
-            error: Color([0.82, 0.20, 0.22, 1.0]),
-            control_fill: Color([0.0, 0.0, 0.0, 0.06]),
-            control_hover: Color([0.0, 0.0, 0.0, 0.11]),
-            border: Color([0.0, 0.0, 0.0, 0.10]),
-            divider: Color([0.0, 0.0, 0.0, 0.14]),
-            shadow: Color([0.0, 0.0, 0.0, 0.24]),
-            expanded_shadow: Color([0.0, 0.0, 0.0, 0.34]),
+            surface: Color([0.97, 0.97, 0.98, 0.88]), surface_strip: Color([0.94, 0.95, 0.96, 0.88]),
+            surface_subtle: Color([0.91, 0.92, 0.94, 0.85]), selection: Color([0.16, 0.46, 0.88, 0.22]),
+            text: Color([0.11, 0.12, 0.14, 1.0]), secondary_text: Color([0.38, 0.40, 0.44, 1.0]),
+            accent: Color([0.16, 0.46, 0.88, 1.0]), accent_fg: Color([1.0, 1.0, 1.0, 1.0]),
+            scrim: Color([0.0, 0.0, 0.0, 0.30]), destructive: Color([0.82, 0.20, 0.22, 1.0]),
+            destructive_fill: Color([0.82, 0.20, 0.22, 0.15]), error: Color([0.82, 0.20, 0.22, 1.0]),
+            control_fill: Color([0.0, 0.0, 0.0, 0.06]), control_hover: Color([0.0, 0.0, 0.0, 0.11]),
+            border: Color([0.0, 0.0, 0.0, 0.10]), divider: Color([0.0, 0.0, 0.0, 0.14]),
+            shadow: Color([0.0, 0.0, 0.0, 0.24]), expanded_shadow: Color([0.0, 0.0, 0.0, 0.34]),
         }
     }
 }
 
-/// Font size, line height and weight of one text role, matching `TextRun`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TypeStyle {
-    pub size: f32,
-    pub line_height: f32,
-    pub weight: f32,
-}
+pub struct TypeStyle { pub size: f32, pub line_height: f32, pub weight: f32 }
 
-/// Text roles from extra small to title.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TypographyTokens {
-    pub xs: TypeStyle,
-    pub sm: TypeStyle,
-    pub caption: TypeStyle,
-    pub body: TypeStyle,
-    pub label: TypeStyle,
-    pub header: TypeStyle,
-    pub title: TypeStyle,
+    pub xs: TypeStyle, pub sm: TypeStyle, pub caption: TypeStyle,
+    pub body: TypeStyle, pub label: TypeStyle, pub header: TypeStyle, pub title: TypeStyle,
 }
 
-/// Gaps, paddings and panel insets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpacingTokens {
-    pub xs: f32,
-    pub sm: f32,
-    pub md: f32,
-    pub lg: f32,
-    pub xl: f32,
-    pub pad_compact: f32,
-    pub panel_inset: f32,
-    pub separator: f32,
+    pub xs: f32, pub sm: f32, pub md: f32, pub lg: f32, pub xl: f32,
+    pub pad_compact: f32, pub panel_inset: f32, pub separator: f32,
 }
 
-/// Corner radii from hairline to surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RadiusTokens {
-    pub hairline: f32,
-    pub tiny: f32,
-    pub xs: f32,
-    pub sm: f32,
-    pub input: f32,
-    pub md: f32,
-    pub control: f32,
-    pub tab: f32,
-    pub surface: f32,
+    pub hairline: f32, pub tiny: f32, pub xs: f32, pub sm: f32, pub input: f32,
+    pub md: f32, pub control: f32, pub tab: f32, pub surface: f32,
 }
 
-/// Stroke widths.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BorderTokens {
-    pub thin: f32,
-    pub standard: f32,
-    pub selected: f32,
-    pub emphasis: f32,
-    pub thumb: f32,
-}
+pub struct BorderTokens { pub thin: f32, pub standard: f32, pub selected: f32, pub emphasis: f32, pub thumb: f32 }
 
-/// Icon edge lengths.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct IconTokens {
-    pub xs: f32,
-    pub chevron: f32,
-    pub sm: f32,
-    pub md: f32,
-    pub lg: f32,
-    pub xl: f32,
-}
+pub struct IconTokens { pub xs: f32, pub chevron: f32, pub sm: f32, pub md: f32, pub lg: f32, pub xl: f32 }
 
-/// Shadow parameters for docked panels and expanded surfaces.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ElevationTokens {
-    pub panel_offset: f32,
-    pub panel_blur: f32,
-    pub panel_opacity: f32,
-    pub expanded_offset: f32,
-    pub expanded_blur: f32,
-    pub expanded_opacity: f32,
+    pub panel_offset: f32, pub panel_blur: f32, pub panel_opacity: f32,
+    pub expanded_offset: f32, pub expanded_blur: f32, pub expanded_opacity: f32,
 }
 
 impl ElevationTokens {
     pub fn shadow_bounds(&self, rect: Rect, elevated: bool) -> Rect {
         if rect.is_empty() { return Rect::ZERO; }
-        let (offset, blur) = if elevated {
-            (self.expanded_offset, self.expanded_blur)
-        } else {
-            (self.panel_offset, self.panel_blur)
-        };
+        let (offset, blur) = if elevated { (self.expanded_offset, self.expanded_blur) } else { (self.panel_offset, self.panel_blur) };
         let spread = (blur.max(0.0) * 2.5).ceil() + 2.0;
         rect.union(rect.translate(0.0, offset).expand(spread)).expand(2.0)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum IconRole {
-    Check,
-    SubmenuArrow,
-    DropdownArrow,
-    Menu,
-    WindowMinimize,
-    WindowMaximize,
-    WindowRestore,
-    WindowClose,
-}
+pub enum IconRole { Check, SubmenuArrow, DropdownArrow, Menu, WindowMinimize, WindowMaximize, WindowRestore, WindowClose }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IconNames {
-    pub check: &'static str,
-    pub submenu_arrow: &'static str,
-    pub dropdown_arrow: &'static str,
-    pub menu: &'static str,
-    pub window_minimize: &'static str,
-    pub window_maximize: &'static str,
-    pub window_restore: &'static str,
-    pub window_close: &'static str,
+    pub check: &'static str, pub submenu_arrow: &'static str, pub dropdown_arrow: &'static str, pub menu: &'static str,
+    pub window_minimize: &'static str, pub window_maximize: &'static str, pub window_restore: &'static str, pub window_close: &'static str,
 }
 
 impl IconNames {
     pub const GENERIC: Self = Self {
-        check: "check",
-        submenu_arrow: "submenu-arrow",
-        dropdown_arrow: "dropdown-arrow",
-        menu: "menu",
-        window_minimize: "minimize",
-        window_maximize: "maximize",
-        window_restore: "restore",
-        window_close: "close",
+        check: "check", submenu_arrow: "submenu-arrow", dropdown_arrow: "dropdown-arrow", menu: "menu",
+        window_minimize: "minimize", window_maximize: "maximize", window_restore: "restore", window_close: "close",
     };
 
     pub const fn name(self, role: IconRole) -> &'static str {
         match role {
-            IconRole::Check => self.check,
-            IconRole::SubmenuArrow => self.submenu_arrow,
-            IconRole::DropdownArrow => self.dropdown_arrow,
-            IconRole::Menu => self.menu,
-            IconRole::WindowMinimize => self.window_minimize,
-            IconRole::WindowMaximize => self.window_maximize,
-            IconRole::WindowRestore => self.window_restore,
-            IconRole::WindowClose => self.window_close,
+            IconRole::Check => self.check, IconRole::SubmenuArrow => self.submenu_arrow,
+            IconRole::DropdownArrow => self.dropdown_arrow, IconRole::Menu => self.menu,
+            IconRole::WindowMinimize => self.window_minimize, IconRole::WindowMaximize => self.window_maximize,
+            IconRole::WindowRestore => self.window_restore, IconRole::WindowClose => self.window_close,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MotionTokens {
-    pub transition: Duration,
-    pub ease_out: Curve,
-}
+pub struct MotionTokens { pub transition: Duration, pub ease_out: Curve }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
-    pub color: ColorTokens,
-    pub typography: TypographyTokens,
-    pub spacing: SpacingTokens,
-    pub radius: RadiusTokens,
-    pub border: BorderTokens,
-    pub icon: IconTokens,
-    pub icons: IconNames,
-    pub elevation: ElevationTokens,
-    pub motion: MotionTokens,
+    pub color: ColorTokens, pub typography: TypographyTokens, pub spacing: SpacingTokens,
+    pub radius: RadiusTokens, pub border: BorderTokens, pub icon: IconTokens,
+    pub icons: IconNames, pub elevation: ElevationTokens, pub motion: MotionTokens,
 }
 
 impl Tokens {
     pub const fn new(color: ColorTokens) -> Self {
-        const fn text(size: f32, line_height: f32, weight: f32) -> TypeStyle { TypeStyle { size, line_height, weight } }
+        const fn ts(size: f32, line_height: f32, weight: f32) -> TypeStyle { TypeStyle { size, line_height, weight } }
         Self {
             color,
             typography: TypographyTokens {
-                xs: text(10.0, 13.0, 400.0),
-                sm: text(10.5, 14.0, 400.0),
-                caption: text(11.0, 14.0, 400.0),
-                body: text(11.5, 15.0, 400.0),
-                label: text(12.0, 16.0, 500.0),
-                header: text(12.5, 18.0, 600.0),
-                title: text(13.0, 20.0, 600.0),
+                xs: ts(10.0, 13.0, 400.0), sm: ts(10.5, 14.0, 400.0), caption: ts(11.0, 14.0, 400.0),
+                body: ts(11.5, 15.0, 400.0), label: ts(12.0, 16.0, 500.0), header: ts(12.5, 18.0, 600.0),
+                title: ts(13.0, 20.0, 600.0),
             },
             spacing: SpacingTokens { xs: 2.0, sm: 4.0, md: 6.0, lg: 8.0, xl: 10.0, pad_compact: 5.0, panel_inset: 6.0, separator: 1.0 },
-            radius: RadiusTokens {
-                hairline: 0.5, tiny: 1.0, xs: 2.0, sm: 3.0, input: 5.0, md: 6.0, control: 8.0, tab: 8.0, surface: 14.0,
-            },
+            radius: RadiusTokens { hairline: 0.5, tiny: 1.0, xs: 2.0, sm: 3.0, input: 5.0, md: 6.0, control: 8.0, tab: 8.0, surface: 14.0 },
             border: BorderTokens { thin: 0.75, standard: 1.0, selected: 1.25, emphasis: 1.5, thumb: 2.0 },
             icon: IconTokens { xs: 10.0, chevron: 12.0, sm: 14.0, md: 16.0, lg: 18.0, xl: 20.0 },
             icons: IconNames::GENERIC,
-            elevation: ElevationTokens {
-                panel_offset: 2.0, panel_blur: 6.0, panel_opacity: 0.24,
-                expanded_offset: 6.0, expanded_blur: 14.0, expanded_opacity: 0.34,
-            },
-            motion: MotionTokens {
-                transition: Duration::from_millis(200),
-                ease_out: Curve::EASE_OUT_CUBIC,
-            },
+            elevation: ElevationTokens { panel_offset: 2.0, panel_blur: 6.0, panel_opacity: 0.24, expanded_offset: 6.0, expanded_blur: 14.0, expanded_opacity: 0.34 },
+            motion: MotionTokens { transition: Duration::from_millis(200), ease_out: Curve::EASE_OUT_CUBIC },
         }
-    }
-
-    pub const fn with_icons(mut self, icons: IconNames) -> Self {
-        self.icons = icons;
-        self
     }
 
     pub const fn dark() -> Self { Self::new(ColorTokens::dark_default()) }
-
-    pub const fn shadow(&self, elevated: bool) -> (Color, f32, f32) {
-        let e = self.elevation;
-        if elevated {
-            (self.color.expanded_shadow, e.expanded_offset, e.expanded_blur)
-        } else {
-            (self.color.shadow, e.panel_offset, e.panel_blur)
-        }
-    }
-
     pub const fn light() -> Self { Self::new(ColorTokens::light_default()) }
-}
 
-impl Default for Tokens {
-    fn default() -> Self { Self::dark() }
-}
-
-/// State-dependent style property resolved by typed field reads from [`Interaction`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct StateStyle<T> {
-    pub base: T,
-    pub hover: Option<T>,
-    pub pressed: Option<T>,
-    pub focused: Option<T>,
-    pub selected: Option<T>,
-    pub disabled: Option<T>,
-}
-
-impl<T> StateStyle<T> {
-    pub const fn uniform(base: T) -> Self {
-        Self { base, hover: None, pressed: None, focused: None, selected: None, disabled: None }
-    }
-
-    pub fn resolve(&self, interaction: Interaction) -> &T {
-        if interaction.contains(Interaction::DISABLED) && let Some(v) = &self.disabled { return v; }
-        if interaction.contains(Interaction::PRESSED) && let Some(v) = &self.pressed { return v; }
-        if interaction.contains(Interaction::SELECTED) && let Some(v) = &self.selected { return v; }
-        if interaction.contains(Interaction::HOVER) && let Some(v) = &self.hover { return v; }
-        if interaction.contains(Interaction::FOCUSED) && let Some(v) = &self.focused { return v; }
-        &self.base
+    pub const fn shadow(&self, elevated: bool) -> Shadow {
+        let e = self.elevation;
+        if elevated { Shadow { color: self.color.expanded_shadow, offset: [0.0, e.expanded_offset], blur_radius: e.expanded_blur } }
+        else { Shadow { color: self.color.shadow, offset: [0.0, e.panel_offset], blur_radius: e.panel_blur } }
     }
 }
 
-/// Maps a typed visual variant to resolved style data from [`Tokens`].
-pub trait Variant: Copy + Eq {
-    type Style;
-    fn resolve(self, tokens: &Tokens) -> Self::Style;
+impl Default for Tokens { fn default() -> Self { Self::dark() } }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ButtonStyle {
+    pub fill: Color, pub border: Border, pub focus_ring: Option<FocusRing>,
+    pub radius: f32, pub shape: ShapeKind, pub text_color: Color, pub icon_color: Color,
+    pub text: TypeStyle, pub icon_size: f32, pub pad_x: f32, pub gap: f32,
+    pub hover_overlay: Color, pub transition: Option<Transition>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub trait ButtonCatalog {
+    type Class: Copy + Default;
+    fn button_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ButtonStyle;
+}
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum ControlVariant { Standard }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliderStyle {
+    pub bg_fill: Color, pub bg_border: Border, pub control_radius: f32,
+    pub track_fill: Color, pub track_border: Border, pub track_filled: Color, pub track_height: f32,
+    pub thumb_fill: Color, pub thumb_border: Border, pub thumb_diameter: f32,
+    pub label_color: Color, pub readout_color: Color, pub label_text: TypeStyle, pub readout_text: TypeStyle,
+    pub text_inset_x: f32, pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>,
+}
 
-    impl Variant for ControlVariant {
-        type Style = StateStyle<Color>;
-        fn resolve(self, tokens: &Tokens) -> Self::Style {
-            StateStyle {
-                base: tokens.color.control_fill,
-                hover: Some(tokens.color.control_hover),
-                selected: Some(tokens.color.accent),
-                ..StateStyle::uniform(tokens.color.control_fill)
-            }
-        }
-    }
+pub trait SliderCatalog {
+    type Class: Copy + Default;
+    fn slider_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> SliderStyle;
+}
 
-    #[test]
-    fn tokens_match_theme_metrics_and_resolve_variants() {
-        let dark = Tokens::dark();
-        assert_eq!((dark.radius.surface, dark.elevation.panel_blur, dark.typography.body.size), (14.0, 6.0, 11.5));
-        assert_ne!(dark.color.surface, Tokens::light().color.surface);
-        let style = ControlVariant::Standard.resolve(&dark);
-        assert_eq!(*style.resolve(Interaction::NONE), dark.color.control_fill);
-        assert_eq!(*style.resolve(Interaction::HOVER), dark.color.control_hover);
-        assert_eq!(*style.resolve(Interaction::HOVER | Interaction::SELECTED), dark.color.accent);
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToggleStyle {
+    pub track_fill: Color, pub track_border: Border, pub knob_fill: Color,
+    pub knob_diameter: f32, pub width: f32, pub height: f32,
+    pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>,
+}
+
+pub trait ToggleCatalog {
+    type Class: Copy + Default;
+    fn toggle_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ToggleStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CheckboxStyle {
+    pub box_fill: Color, pub box_border: Border, pub box_radius: f32, pub box_size: f32,
+    pub check_icon: &'static str, pub check_color: Color, pub check_size: f32,
+    pub label_color: Color, pub label_text: TypeStyle, pub gap: f32,
+    pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>,
+}
+
+pub trait CheckboxCatalog {
+    type Class: Copy + Default;
+    fn checkbox_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> CheckboxStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SegmentedStyle {
+    pub container_fill: Color, pub container_border: Border, pub container_radius: f32,
+    pub pad: f32, pub gap: f32, pub item_fill: Color, pub item_border: Border, pub item_radius: f32,
+    pub text_color: Color, pub icon_color: Color, pub text: TypeStyle, pub icon_size: f32,
+    pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>,
+}
+
+pub trait SegmentedCatalog {
+    type Class: Copy + Default;
+    fn segmented_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> SegmentedStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuButtonStyle {
+    pub fill: Color, pub border: Border, pub radius: f32,
+    pub text_color: Color, pub icon_color: Color, pub chevron_color: Color,
+    pub text: TypeStyle, pub icon_size: f32, pub chevron_size: f32, pub dropdown_icon: &'static str,
+    pub pad_x: f32, pub icon_pad_x: f32, pub text_gap: f32,
+    pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>,
+}
+
+pub trait MenuButtonCatalog {
+    type Class: Copy + Default;
+    fn menu_button_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> MenuButtonStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextInputStyle {
+    pub fill: Color, pub border: Border, pub radius: f32,
+    pub text_color: Color, pub placeholder_color: Color, pub selection_fill: Color,
+    pub preedit_color: Color, pub caret_color: Color, pub caret_width: f32,
+    pub text: TypeStyle, pub pad_x: f32,
+    pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>,
+}
+
+pub trait TextInputCatalog {
+    type Class: Copy + Default;
+    fn text_input_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> TextInputStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabBarStyle {
+    pub strip_fill: Color, pub tab_fill: Color, pub tab_border: Border, pub tab_radius: f32,
+    pub text_color: Color, pub icon_color: Color, pub text: TypeStyle, pub icon_size: f32,
+    pub pad_x: f32, pub icon_gap: f32, pub grip_dot_color: Color, pub grip_dot_radius: f32,
+    pub grip_dot_spacing: f32, pub grip_min_width: f32, pub min_tab_width: f32, pub min_text_width: f32,
+    pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>,
+}
+
+pub trait TabBarCatalog {
+    type Class: Copy + Default;
+    fn tab_bar_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> TabBarStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarStyle { pub track_fill: Color, pub thumb_fill: Color, pub thickness: f32, pub transition: Option<Transition> }
+
+pub trait ScrollbarCatalog {
+    type Class: Copy + Default;
+    fn scrollbar_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ScrollbarStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeparatorStyle { pub color: Color, pub thickness: f32, pub radius: f32 }
+
+pub trait SeparatorCatalog {
+    type Class: Copy + Default;
+    fn separator_style(&self, class: Self::Class, tone: SurfaceTone) -> SeparatorStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuStyle {
+    pub surface_fill: Color, pub surface_border: Border, pub surface_radius: f32,
+    pub pad_x: f32, pub pad_y: f32, pub row_height: f32, pub separator_height: f32, pub separator_color: Color,
+    pub min_width: f32, pub max_width: f32, pub item_radius: f32, pub item_fill: Color,
+    pub text_color: Color, pub shortcut_color: Color, pub icon_color: Color, pub check_color: Color,
+    pub text: TypeStyle, pub shortcut_text: TypeStyle, pub icon_size: f32,
+    pub check_icon: &'static str, pub submenu_icon: &'static str, pub transition: Option<Transition>,
+}
+
+pub trait MenuCatalog {
+    type Class: Copy + Default;
+    fn menu_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> MenuStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TooltipStyle {
+    pub surface_fill: Color, pub surface_border: Border, pub radius: f32,
+    pub text_color: Color, pub text: TypeStyle,
+}
+
+pub trait TooltipCatalog {
+    type Class: Copy + Default;
+    fn tooltip_style(&self, class: Self::Class, tone: SurfaceTone) -> TooltipStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DialogStyle {
+    pub scrim: Color, pub surface_fill: Color, pub surface_border: Border, pub radius: f32,
+    pub heading_color: Color, pub heading: TypeStyle, pub body_color: Color, pub body: TypeStyle,
+    pub button_text: TypeStyle, pub close_icon: &'static str, pub close_fill: Color,
+    pub close_border: Border, pub close_icon_color: Color, pub row_selected_fill: Color,
+    pub row_selected_border: Border, pub row_text: TypeStyle, pub row_text_color: Color,
+    pub row_disabled_color: Color, pub input_fill: Color, pub input_border: Border, pub input_text: TypeStyle,
+}
+
+pub trait DialogCatalog {
+    type Class: Copy + Default;
+    fn dialog_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> DialogStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToastStyle { pub fill: Color, pub border: Border, pub radius: f32, pub text_color: Color, pub text: TypeStyle }
+
+pub trait ToastCatalog {
+    type Class: Copy + Default;
+    fn toast_style(&self, class: Self::Class, tone: SurfaceTone) -> ToastStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActionBarStyle {
+    pub fill: Color, pub border: Border, pub radius: f32, pub text: TypeStyle,
+    pub button_fill: Color, pub button_border: Border, pub button_text_color: Color,
+}
+
+pub trait ActionBarCatalog {
+    type Class: Copy + Default;
+    fn action_bar_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ActionBarStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowControlsStyle {
+    pub disc_fill: Color, pub disc_border: Border, pub icon_color: Color, pub icon_size: f32,
+    pub minimize_icon: &'static str, pub maximize_icon: &'static str,
+    pub restore_icon: &'static str, pub close_icon: &'static str, pub transition: Option<Transition>,
+}
+
+pub trait WindowControlsCatalog {
+    type Class: Copy + Default;
+    fn window_controls_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> WindowControlsStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassSurfaceStyle { pub tint: Color, pub border: Border, pub shadow: Shadow, pub radius: f32 }
+
+pub trait SurfaceCatalog {
+    type Class: Copy + Default;
+    fn surface_style(&self, class: Self::Class, tone: SurfaceTone) -> GlassSurfaceStyle;
 }

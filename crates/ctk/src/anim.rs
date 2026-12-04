@@ -77,11 +77,6 @@ impl Transition {
         Self { prop, curve, duration, delay: Duration::ZERO }
     }
 
-    pub const fn with_delay(mut self, delay: Duration) -> Self {
-        self.delay = delay;
-        self
-    }
-
     pub const fn effective(self, reduced_motion: bool) -> Self {
         if reduced_motion {
             Self { duration: Duration::ZERO, delay: Duration::ZERO, ..self }

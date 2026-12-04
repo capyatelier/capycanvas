@@ -1,0 +1,548 @@
+use std::hash::Hash;
+use std::sync::Arc;
+
+use accesskit::{Node, NodeId};
+use ctk_scene::{
+    ClipId, ClipNode, Color, CustomDraw, DrawCmd, EffectId, FillQuad, FillStyle, FontFamilyKind,
+    GlassMode, IconId, PolylineVertex, Radii, Rect, ScrollId, ScrollNode, ShadowCutout, ShapeKind,
+    Size, StrokeAlign, SyncedScrollOffset, TextAlign, TextRun, TextTruncate, TransformId,
+};
+
+use crate::a11y::FocusPriority;
+use crate::glass::StillBackdropRect;
+use crate::hit::in_scroll_hit_range;
+use crate::interaction::Interaction;
+use crate::layout::ScrollExtent;
+use crate::retained::{SubtreeBuilder, SubtreeTransform};
+use crate::style::{Border, FocusRing, GlassSurfaceStyle, Shadow, SurfaceTone, TypeStyle};
+use crate::tree::StableTransformPool;
+use crate::widget::slider::slider_thumb_offset;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveScroll { pub scroll_id: ScrollId, pub viewport: Rect, pub offset_y: f32 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollSpec<K> {
+    pub key: K, pub viewport: Rect, pub content_height: f32, pub offset_y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollScope {
+    pub scroll_id: ScrollId, pub transform: TransformId, pub clip: ClipId,
+    pub offset_y: f32, pub max_scroll_y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollGuard {
+    pub scope: ScrollScope,
+    prev_tx: TransformId, prev_clip: Option<ClipId>, prev_scroll: Option<ActiveScroll>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RingArcSpec {
+    pub center: [f32; 2], pub radius: f32, pub thickness: f32,
+    pub start_angle: f32, pub sweep_angle: f32,
+    pub round_caps: bool, pub align: StrokeAlign, pub color: Color,
+}
+
+pub struct PaintCtx<'a, T = (), O = ()> {
+    pub(crate) out: &'a mut SubtreeBuilder<T, O>,
+    pub transform: TransformId,
+    pub clip: Option<ClipId>,
+    pub effect: EffectId,
+    pub tone: SurfaceTone,
+    pub interactive: bool,
+    scroll: Option<ActiveScroll>,
+}
+
+impl<'a, T, O> PaintCtx<'a, T, O> {
+    pub fn from_builder(out: &'a mut SubtreeBuilder<T, O>) -> Self {
+        Self {
+            out, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            tone: SurfaceTone::Opaque, interactive: true, scroll: None,
+        }
+    }
+
+    pub fn reborrow(&mut self) -> PaintCtx<'_, T, O> {
+        PaintCtx {
+            out: self.out, transform: self.transform, clip: self.clip, effect: self.effect,
+            tone: self.tone, interactive: self.interactive, scroll: self.scroll,
+        }
+    }
+
+    pub fn active_scroll(&self) -> Option<ActiveScroll> { self.scroll }
+    pub fn scroll_y(&self) -> f32 { self.scroll.map_or(0.0, |s| s.offset_y) }
+    pub fn declares_a11y(&self) -> bool { self.out.declares_a11y() }
+
+    pub fn interaction_for(&mut self, target: &T, node: Option<NodeId>) -> Interaction
+    where
+        T: PartialEq,
+    {
+        self.out.interaction_for(target, node)
+    }
+
+    pub fn interaction_for_owned(
+        &mut self, owner: &O, target: &T, node: Option<NodeId>,
+    ) -> Interaction
+    where
+        O: PartialEq,
+        T: PartialEq,
+    {
+        self.out.interaction_for_owned(owner, target, node)
+    }
+
+    pub fn interaction_for_node(&mut self, node: NodeId) -> Interaction {
+        self.out.interaction_for_node(node)
+    }
+
+    pub fn set_root_transform(&mut self, id: TransformId) { self.out.set_root_transform(id); }
+    pub fn set_base_rect(&mut self, rect: Rect, elevated: bool) {
+        self.out.base_rect = rect;
+        self.out.elevated = elevated;
+    }
+    pub fn record_damage(&mut self, rect: Rect) { self.out.content_damage_base.push(rect); }
+    pub fn push_still_backdrop(&mut self, rect: Rect, radii: Radii) {
+        self.out.still_backdrops.push(StillBackdropRect { rect, radii });
+    }
+    pub fn stamp_owner(&mut self, owner: O) where O: Clone { self.out.stamp_owner(owner); }
+    pub fn stamp_hit_owners(&mut self, owner: impl Fn(&T) -> O) {
+        self.out.stamp_hit_owners(owner);
+    }
+
+    pub fn push_clip(
+        &mut self, parent: Option<ClipId>, rect: Rect, radii: Radii, transform: TransformId,
+    ) -> ClipId {
+        self.out.clips.push(ClipNode { parent, rect, radii, transform })
+    }
+
+    pub fn hit_iter(&self) -> impl Iterator<Item = (&Rect, &T)> { self.out.hits.iter() }
+
+    pub fn alloc_transform<K: Eq + Hash>(
+        &mut self, pool: &StableTransformPool<K>, key: K, translation: [f32; 2], scale: [f32; 2],
+    ) -> TransformId {
+        self.alloc_transform_with_parent(pool, key, Some(self.transform), translation, scale)
+    }
+
+    pub fn alloc_transform_with_parent<K: Eq + Hash>(
+        &mut self, pool: &StableTransformPool<K>, key: K,
+        parent: Option<TransformId>, translation: [f32; 2], scale: [f32; 2],
+    ) -> TransformId {
+        let id = pool.id_for(key);
+        self.out.transforms.push(SubtreeTransform { id, parent, translation, scale });
+        id
+    }
+
+    pub fn slider_thumb<K: Eq + Hash>(
+        &mut self, pool: &StableTransformPool<K>, key: K, track: Rect, vertical: bool, fill: f32,
+    ) -> TransformId {
+        let offset = slider_thumb_offset(track, vertical, fill);
+        self.alloc_transform(pool, key, offset, [1.0, 1.0])
+    }
+
+    pub fn with_transform<R>(&mut self, tx: TransformId, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.transform, tx);
+        let res = f(self);
+        self.transform = prev;
+        res
+    }
+
+    pub fn with_clip<R>(&mut self, rect: Rect, radii: Radii, f: impl FnOnce(&mut Self) -> R) -> R {
+        let clip_id = self.push_clip(self.clip, rect, radii, self.transform);
+        self.with_clip_id(Some(clip_id), f)
+    }
+
+    pub fn with_clip_id<R>(&mut self, clip: Option<ClipId>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.clip, clip);
+        let res = f(self);
+        self.clip = prev;
+        res
+    }
+
+    pub fn with_effect<R>(&mut self, effect: EffectId, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.effect, effect);
+        let res = f(self);
+        self.effect = prev;
+        res
+    }
+
+    pub fn with_tone<R>(&mut self, tone: SurfaceTone, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.tone, tone);
+        let res = f(self);
+        self.tone = prev;
+        res
+    }
+
+    pub fn with_interactive<R>(&mut self, interactive: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.interactive, interactive);
+        let res = f(self);
+        self.interactive = prev;
+        res
+    }
+
+    pub fn begin_scroll<K: Eq + Hash>(
+        &mut self,
+        pool: &StableTransformPool<K>,
+        spec: ScrollSpec<K>,
+        viewport_target: impl FnOnce(TransformId, f32) -> T,
+    ) -> ScrollGuard {
+        let ScrollSpec { key, viewport, content_height, offset_y } = spec;
+        let extent = ScrollExtent::new(
+            Size::new(viewport.width, viewport.height),
+            Size::new(viewport.width, content_height),
+            [0.0, offset_y.max(0.0)],
+        );
+        let (max_scroll_y, offset_y) = (extent.max_offset[1], extent.offset[1]);
+        let parent_tx = self.transform;
+        let scroll_tx = self.alloc_transform_with_parent(
+            pool, key, Some(parent_tx), [0.0, -offset_y], [1.0, 1.0],
+        );
+        let scroll_clip = self.push_clip(self.clip, viewport, Radii::ZERO, parent_tx);
+        let scroll_id = self.out.scrolls.push(ScrollNode {
+            offset: SyncedScrollOffset::new([0.0, offset_y]),
+            content_size: extent.content,
+            viewport_size: extent.viewport,
+            transform: scroll_tx,
+        });
+        if self.interactive {
+            let target = viewport_target(scroll_tx, max_scroll_y);
+            self.out.hits.push_scroll_viewport(viewport, scroll_id, target);
+        }
+        let prev_tx = std::mem::replace(&mut self.transform, scroll_tx);
+        let prev_clip = self.clip.replace(scroll_clip);
+        let prev_scroll = self.scroll.replace(ActiveScroll { scroll_id, viewport, offset_y });
+        let scope = ScrollScope {
+            scroll_id, transform: scroll_tx, clip: scroll_clip, offset_y, max_scroll_y,
+        };
+        ScrollGuard { scope, prev_tx, prev_clip, prev_scroll }
+    }
+
+    pub fn end_scroll(&mut self, guard: ScrollGuard) {
+        self.transform = guard.prev_tx;
+        self.clip = guard.prev_clip;
+        self.scroll = guard.prev_scroll;
+    }
+
+    pub fn with_scroll<R, K: Eq + Hash>(
+        &mut self,
+        pool: &StableTransformPool<K>,
+        spec: ScrollSpec<K>,
+        viewport_target: impl FnOnce(TransformId, f32) -> T,
+        f: impl FnOnce(&mut Self, ScrollScope) -> R,
+    ) -> R {
+        let guard = self.begin_scroll(pool, spec, viewport_target);
+        let res = f(self, guard.scope);
+        self.end_scroll(guard);
+        res
+    }
+
+    pub fn resolve_hit_rect(&self, rect: Rect) -> Option<(Rect, Option<ScrollId>)> {
+        if !self.interactive { return None; }
+        match self.scroll {
+            Some(sc) => {
+                let sy = rect.y - sc.offset_y;
+                in_scroll_hit_range(sy, rect.height, sc.viewport)
+                    .then(|| (Rect::new(rect.x, sy, rect.width, rect.height), Some(sc.scroll_id)))
+            }
+            None => Some((rect, None)),
+        }
+    }
+
+    pub fn hit(&mut self, rect: Rect, target: T) -> Option<Rect> {
+        let (world, sid) = self.resolve_hit_rect(rect)?;
+        self.out.hits.push(world, true, sid, target);
+        Some(world)
+    }
+
+    pub fn circle_hit(&mut self, rect: Rect, target: T) -> Option<Rect> {
+        let (world, sid) = self.resolve_hit_rect(rect)?;
+        self.out.hits.push_circle(world, true, sid, target);
+        Some(world)
+    }
+
+    pub fn hit_unconditional(&mut self, rect: Rect, target: T) {
+        self.out.hits.push(rect, true, None, target);
+    }
+
+    pub fn hit_raw(&mut self, rect: Rect, scroll_id: Option<ScrollId>, target: T) {
+        if self.interactive { self.out.hits.push(rect, true, scroll_id, target); }
+    }
+
+    pub fn a11y(&mut self, parent: Option<NodeId>, id: NodeId, node: impl FnOnce() -> Node) {
+        self.out.push_a11y(parent, id, node);
+    }
+
+    pub fn a11y_owned(
+        &mut self, parent: Option<NodeId>, id: NodeId, owner: O, node: impl FnOnce() -> Node,
+    ) {
+        self.out.push_a11y_owned(parent, id, node, owner);
+    }
+
+    pub fn request_focus(&mut self, priority: FocusPriority, id: NodeId) {
+        self.out.request_a11y_focus(priority, id);
+    }
+
+    pub fn custom(&mut self, draw: CustomDraw) { self.out.list.push(DrawCmd::Custom(draw)); }
+    pub fn push_cmd(&mut self, cmd: DrawCmd) { self.out.list.push(cmd); }
+
+    pub fn punch_hole(&mut self, rect: Rect) {
+        self.out.list.push(DrawCmd::PunchHole {
+            rect, transform: self.transform, clip: self.clip, effect: self.effect,
+        });
+    }
+
+    pub fn hover_overlay(
+        &mut self, rect: Rect, radii: Radii, shape: ShapeKind, color: Color, effect: Option<EffectId>,
+    ) {
+        let Some(effect) = effect else { return };
+        if color.0[3] <= 0.0 { return; }
+        self.out.list.push(DrawCmd::QuadSdf {
+            rect, radii, shape, fill: color.0, border_color: [0.0; 4], border_width: 0.0,
+            transform: self.transform, clip: self.clip, effect,
+        });
+    }
+
+    pub fn glass_surface(
+        &mut self, rect: Rect, radii: Radii, shape: ShapeKind,
+        style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
+    ) {
+        if include_in_backdrops { self.push_still_backdrop(rect, radii); }
+        self.declare(rect)
+            .shape(shape).radii(radii).shadow(style.shadow)
+            .glass(style.tint, mode).border(style.border)
+            .finish();
+    }
+
+    pub fn sheet_surface(
+        &mut self, rect: Rect, conn_rect: Option<Rect>, radii: Radii,
+        style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
+    ) -> ClipId {
+        let mut outer = rect;
+        if let Some(cr) = conn_rect {
+            outer = outer.union(cr);
+            self.declare(cr).glass(style.tint, mode).finish();
+            if include_in_backdrops { self.push_still_backdrop(cr, Radii::ZERO); }
+        }
+        self.glass_surface(rect, radii, ShapeKind::Squircle, style, mode, include_in_backdrops);
+        self.set_base_rect(outer, true);
+        self.push_clip(self.clip, rect, radii, self.transform)
+    }
+
+    pub fn ring_arc(&mut self, s: RingArcSpec) {
+        self.out.list.push(DrawCmd::RingArc {
+            center: s.center, radius: s.radius, thickness: s.thickness,
+            start_angle: s.start_angle, sweep_angle: s.sweep_angle,
+            round_caps: s.round_caps, align: s.align, color: s.color.0,
+            transform: self.transform, clip: self.clip, effect: self.effect,
+        });
+    }
+
+    pub fn polyline(&mut self, vertices: impl Into<Arc<[PolylineVertex]>>, closed: bool) {
+        self.out.list.push(DrawCmd::Polyline {
+            vertices: vertices.into(), closed,
+            transform: self.transform, clip: self.clip, effect: self.effect,
+        });
+    }
+
+    pub fn declare<'p>(&'p mut self, rect: Rect) -> Element<'p, 'a, T, O> {
+        Element {
+            ctx: self, rect, shape: ShapeKind::Squircle, radii: Radii::ZERO,
+            fill: None, fill_style: None, concave_fillet: false,
+            border: None, stroke: None, focus_ring: None,
+            shadow: None, shadow_spread: 0.0, shadow_cutout: None,
+            glass: None, image: None, icon: None, hit: None,
+            text: None, text_family: FontFamilyKind::SansSerif,
+            text_tabular_nums: false, text_truncate: TextTruncate::None, max_lines: None,
+        }
+    }
+}
+
+enum ElementHit<T> { Rect(T), Circle(T) }
+
+pub struct Element<'p, 'a, T = (), O = ()> {
+    ctx: &'p mut PaintCtx<'a, T, O>,
+    rect: Rect,
+    shape: ShapeKind,
+    radii: Radii,
+    fill: Option<Color>,
+    fill_style: Option<FillStyle>,
+    concave_fillet: bool,
+    border: Option<Border>,
+    stroke: Option<(Color, f32, f32, StrokeAlign)>,
+    focus_ring: Option<FocusRing>,
+    shadow: Option<Shadow>,
+    shadow_spread: f32,
+    shadow_cutout: Option<ShadowCutout>,
+    glass: Option<(Color, GlassMode)>,
+    image: Option<(u64, [f32; 4], Color)>,
+    text: Option<(Arc<str>, TypeStyle, Color, TextAlign)>,
+    text_family: FontFamilyKind,
+    text_tabular_nums: bool,
+    text_truncate: TextTruncate,
+    max_lines: Option<u32>,
+    icon: Option<(IconId, Color, Option<f32>)>,
+    hit: Option<ElementHit<T>>,
+}
+
+impl<T, O> Element<'_, '_, T, O> {
+    pub fn shape(mut self, shape: ShapeKind) -> Self { self.shape = shape; self }
+    pub fn radii(mut self, radii: Radii) -> Self { self.radii = radii; self }
+    pub fn radius(mut self, radius: f32) -> Self { self.radii = Radii::uniform(radius); self }
+    pub fn fill(mut self, color: Color) -> Self { self.fill = Some(color); self }
+    pub fn fill_style(mut self, style: FillStyle) -> Self { self.fill_style = Some(style); self }
+    pub fn concave_fillet(mut self) -> Self { self.concave_fillet = true; self }
+
+    pub fn border(mut self, border: Border) -> Self {
+        if border.width > 0.0 || border.color.0[3] > 0.0 { self.border = Some(border); }
+        self
+    }
+
+    pub fn stroke(mut self, color: Color, width: f32, offset: f32, align: StrokeAlign) -> Self {
+        self.stroke = Some((color, width, offset, align));
+        self
+    }
+
+    pub fn focus_ring(mut self, ring: Option<FocusRing>) -> Self { self.focus_ring = ring; self }
+    pub fn shadow(mut self, shadow: Shadow) -> Self { self.shadow = Some(shadow); self }
+    pub fn shadow_spread(mut self, spread: f32) -> Self { self.shadow_spread = spread; self }
+    pub fn shadow_cutout(mut self, cutout: ShadowCutout) -> Self {
+        self.shadow_cutout = Some(cutout);
+        self
+    }
+    pub fn glass(mut self, tint: Color, mode: GlassMode) -> Self {
+        self.glass = Some((tint, mode));
+        self
+    }
+    pub fn image(mut self, texture_id: u64, uv: [f32; 4], tint: Color) -> Self {
+        self.image = Some((texture_id, uv, tint));
+        self
+    }
+    pub fn icon(mut self, name: &'static str, tint: Color, size: Option<f32>) -> Self {
+        self.icon = Some((IconId::from_static(name), tint, size));
+        self
+    }
+    pub fn icon_id(mut self, icon: IconId, tint: Color, size: Option<f32>) -> Self {
+        self.icon = Some((icon, tint, size));
+        self
+    }
+    pub fn text(
+        mut self, text: impl Into<Arc<str>>, style: TypeStyle, color: Color, align: TextAlign,
+    ) -> Self {
+        self.text = Some((text.into(), style, color, align));
+        self
+    }
+    pub fn text_family(mut self, family: FontFamilyKind) -> Self { self.text_family = family; self }
+    pub fn text_tabular_nums(mut self, enabled: bool) -> Self {
+        self.text_tabular_nums = enabled;
+        self
+    }
+    pub fn text_truncate(mut self, truncate: TextTruncate) -> Self {
+        self.text_truncate = truncate;
+        self
+    }
+    pub fn max_lines(mut self, max_lines: Option<u32>) -> Self { self.max_lines = max_lines; self }
+    pub fn hit(mut self, target: T) -> Self { self.hit = Some(ElementHit::Rect(target)); self }
+    pub fn circle_hit(mut self, target: T) -> Self {
+        self.hit = Some(ElementHit::Circle(target));
+        self
+    }
+    pub fn a11y(self, parent: Option<NodeId>, id: NodeId, node: impl FnOnce() -> Node) -> Self {
+        self.ctx.a11y(parent, id, node);
+        self
+    }
+    pub fn a11y_owned(
+        self, parent: Option<NodeId>, id: NodeId, owner: O, node: impl FnOnce() -> Node,
+    ) -> Self {
+        self.ctx.a11y_owned(parent, id, owner, node);
+        self
+    }
+
+    pub fn finish(self) -> Option<Rect> {
+        let world = self.rect;
+        let (tx, clip, effect) = (self.ctx.transform, self.ctx.clip, self.ctx.effect);
+        let (border_color, border_width) =
+            self.border.map_or(([0.0; 4], 0.0), |b| (b.color.0, b.width));
+        let list = &mut self.ctx.out.list;
+        if let Some(sh) = self.shadow {
+            list.push(DrawCmd::ShadowSdf {
+                rect: world, radii: self.radii, shape: self.shape,
+                color: sh.color.0, offset: sh.offset, blur_radius: sh.blur_radius,
+                spread: self.shadow_spread, cutout: self.shadow_cutout,
+                transform: tx, clip, effect,
+            });
+        }
+        if let Some((tint, mode)) = self.glass {
+            list.push(DrawCmd::GlassPanel {
+                rect: world, radii: self.radii, shape: self.shape,
+                tint: tint.0, border_color, border_width, mode,
+                transform: tx, clip, effect,
+            });
+        } else if self.concave_fillet {
+            list.push(DrawCmd::ConcaveFillet {
+                rect: world, radii: self.radii, shape: self.shape,
+                fill: self.fill.map_or([0.0; 4], |c| c.0), border_color, border_width,
+                transform: tx, clip, effect,
+            });
+        } else if let Some(fill) = self.fill_style {
+            list.push(DrawCmd::FillQuad(Box::new(FillQuad {
+                rect: world, radii: self.radii, shape: self.shape,
+                fill, border_color, border_width,
+                transform: tx, clip, effect,
+            })));
+        } else if self.fill.is_some() || self.border.is_some() {
+            let fill = self.fill.map_or([0.0; 4], |c| c.0);
+            if fill[3] > 0.0 || border_width > 0.0 {
+                list.push(DrawCmd::QuadSdf {
+                    rect: world, radii: self.radii, shape: self.shape,
+                    fill, border_color, border_width,
+                    transform: tx, clip, effect,
+                });
+            }
+        }
+        if let Some((color, width, offset, align)) = self.stroke
+            && width > 0.0
+            && color.0[3] > 0.0
+        {
+            list.push(DrawCmd::StrokeQuad {
+                rect: world, radii: self.radii, shape: self.shape,
+                color: color.0, width, offset, align,
+                transform: tx, clip, effect,
+            });
+        }
+        if let Some(ring) = self.focus_ring && ring.width > 0.0 && ring.color.0[3] > 0.0 {
+            let ring_radii =
+                Radii(self.radii.0.map(|r| if r > 0.0 { r + ring.offset } else { 0.0 }));
+            list.push(DrawCmd::QuadSdf {
+                rect: world.expand(ring.offset), radii: ring_radii, shape: self.shape,
+                fill: [0.0; 4], border_color: ring.color.0, border_width: ring.width,
+                transform: tx, clip, effect,
+            });
+        }
+        if let Some((texture_id, uv, tint)) = self.image {
+            list.push(DrawCmd::Image {
+                rect: world, uv, texture_id, tint: tint.0, radii: self.radii,
+                transform: tx, clip, effect,
+            });
+        }
+        if let Some((icon, tint, sz)) = self.icon {
+            let rect = sz.map_or(world, |s| {
+                Rect::new(world.x + (world.width - s) * 0.5, world.y + (world.height - s) * 0.5, s, s)
+            });
+            list.push(DrawCmd::Icon { rect, icon, tint: tint.0, transform: tx, clip, effect });
+        }
+        if let Some((text, style, color, align)) = self.text {
+            let run = TextRun::new(text, world, style.size, color.0, tx, clip, effect)
+                .with_weight(style.weight)
+                .with_align(align)
+                .with_max_lines(self.max_lines)
+                .with_family(self.text_family)
+                .with_tabular_nums(self.text_tabular_nums)
+                .with_truncate(self.text_truncate);
+            list.push(DrawCmd::TextRun(run));
+        }
+        match self.hit {
+            Some(ElementHit::Rect(t)) => self.ctx.hit(world, t),
+            Some(ElementHit::Circle(t)) => self.ctx.circle_hit(world, t),
+            None => None,
+        }
+    }
+}

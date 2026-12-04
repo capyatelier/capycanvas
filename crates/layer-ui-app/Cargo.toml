@@ -7,17 +7,12 @@ license.workspace = true
 
 [dependencies]
 layer-core = { path = "../layer-core" }
-layer-color = { path = "../layer-color" }
 layer-ui = { path = "../layer-ui" }
+layer-ui-kit = { path = "../layer-ui-kit" }
 ctk-scene = { path = "../ctk-scene" }
-ctk-render = { path = "../ctk-render" }
 ctk = { path = "../ctk" }
-wgpu.workspace = true
 accesskit = "0.25"
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 layer-render = { path = "../layer-render" }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-pollster = "0.4"

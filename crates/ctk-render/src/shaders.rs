@@ -39,6 +39,10 @@ pub(crate) enum PipelineKind {
     Glass,
     GlassHollow,
     GlassInterior,
+    Fill,
+    Stroke,
+    Concave,
+    Polyline,
     Glyph,
     Image,
     CachedLayer,
@@ -79,6 +83,58 @@ pub(crate) struct ShadowInstance {
     pub(crate) params: [f32; 4],
     pub(crate) hole_rect: [f32; 4],
     pub(crate) outer_rect: [f32; 4],
+    pub(crate) cutout_rect: [f32; 4],
+    pub(crate) cutout_radii: [f32; 4],
+    pub(crate) extra: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FillInstance {
+    pub(crate) bounds: [f32; 4],
+    pub(crate) radii: [f32; 4],
+    pub(crate) clip_rect: [f32; 4],
+    pub(crate) clip_radii: [f32; 4],
+    pub(crate) border_color: [f32; 4],
+    pub(crate) fill_params: [f32; 4],
+    pub(crate) params: [f32; 4],
+    pub(crate) stop_offsets_0: [f32; 4],
+    pub(crate) stop_offsets_1: [f32; 4],
+    pub(crate) stop_colors: [[f32; 4]; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct StrokeInstance {
+    pub(crate) bounds: [f32; 4],
+    pub(crate) radii: [f32; 4],
+    pub(crate) color: [f32; 4],
+    pub(crate) clip_rect: [f32; 4],
+    pub(crate) clip_radii: [f32; 4],
+    pub(crate) params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ConcaveInstance {
+    pub(crate) bounds: [f32; 4],
+    pub(crate) radii: [f32; 4],
+    pub(crate) fill: [f32; 4],
+    pub(crate) border_color: [f32; 4],
+    pub(crate) clip_rect: [f32; 4],
+    pub(crate) clip_radii: [f32; 4],
+    pub(crate) params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CapsuleInstance {
+    pub(crate) endpoints: [f32; 4],
+    pub(crate) radii: [f32; 4],
+    pub(crate) color_a: [f32; 4],
+    pub(crate) color_b: [f32; 4],
+    pub(crate) clip_rect: [f32; 4],
+    pub(crate) clip_radii: [f32; 4],
 }
 
 #[repr(C)]
@@ -130,38 +186,28 @@ fn format_matrix(name: &str, m: [[f64; 3]; 3]) -> String {
 
 fn color_prelude(format: wgpu::TextureFormat, color_space: SurfaceColorSpace) -> String {
     let output_linear = format.is_srgb()
-        || matches!(
-            color_space,
-            SurfaceColorSpace::ExtendedLinearSrgb | SurfaceColorSpace::WindowsScrgb
-        );
+        || matches!(color_space, SurfaceColorSpace::ExtendedLinearSrgb | SurfaceColorSpace::WindowsScrgb);
     let output_pq = color_space == SurfaceColorSpace::Bt2100Pq;
     let output_p3 = color_space == SurfaceColorSpace::DisplayP3;
     if !output_linear && !output_pq && !output_p3 {
-        return SDR_PASSTHROUGH_WGSL.to_owned();
+        return format!("{BASE_COLOR_WGSL}\n{SDR_PASSTHROUGH_WGSL}");
     }
-    let white_scale = if color_space == SurfaceColorSpace::WindowsScrgb {
-        2.5375_f32
-    } else {
-        1.0_f32
-    };
+    let white_scale = if color_space == SurfaceColorSpace::WindowsScrgb { 2.5375_f32 } else { 1.0_f32 };
     format!(
-        "const OUTPUT_LINEAR: bool = {output_linear};\n\
+        "{BASE_COLOR_WGSL}\n\
+const OUTPUT_LINEAR: bool = {output_linear};\n\
 const OUTPUT_PQ: bool = {output_pq};\n\
 const OUTPUT_P3: bool = {output_p3};\n\
 const OUTPUT_WHITE_SCALE: f32 = {white_scale:.6};\n\
-{}\
-{}\
-{COLOR_TRANSFORM_WGSL}",
+{}{}{COLOR_TRANSFORM_WGSL}",
         format_matrix("srgb_to_p3", SRGB_TO_DISPLAY_P3),
         format_matrix("srgb_to_bt2020", SRGB_TO_BT2020),
     )
 }
 
-fn shared_prelude(color: &str) -> String {
-    format!("{color}\n{COMMON_WGSL}")
-}
+fn shared_prelude(color: &str) -> String { format!("{color}\n{COMMON_WGSL}") }
 
-const SDR_PASSTHROUGH_WGSL: &str = r#"
+const BASE_COLOR_WGSL: &str = r#"
 struct Globals {
     viewport_and_blur: vec4<f32>,
     reproj_linear: vec4<f32>,
@@ -173,17 +219,13 @@ struct Globals {
 
 fn sdr_decode_c(v: f32) -> f32 {
     let m = abs(v);
-    if m <= 0.04045 {
-        return v / 12.92;
-    }
+    if m <= 0.04045 { return v / 12.92; }
     return sign(v) * pow((m + 0.055) / 1.055, 2.4);
 }
 
 fn sdr_encode_c(v: f32) -> f32 {
     let m = abs(v);
-    if m <= 0.0031308 {
-        return v * 12.92;
-    }
+    if m <= 0.0031308 { return v * 12.92; }
     let p = pow(m, 1.0 / 2.4);
     return sign(v) * (p + 0.055 * (p - 1.0));
 }
@@ -194,26 +236,6 @@ fn sdr_decode(rgb: vec3<f32>) -> vec3<f32> {
 
 fn sdr_encode(rgb: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(sdr_encode_c(rgb.r), sdr_encode_c(rgb.g), sdr_encode_c(rgb.b));
-}
-
-fn encode_ui_rgb(srgb: vec3<f32>) -> vec3<f32> {
-    return srgb;
-}
-
-fn ui_to_output(rgba: vec4<f32>) -> vec4<f32> {
-    let a = clamp(rgba.a, 0.0, 1.0);
-    return vec4<f32>(rgba.rgb * a, a);
-}
-
-fn linear_srgb_to_output(linear_rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
-    let a = clamp(alpha, 0.0, 1.0);
-    let enc = sdr_encode(clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
-    return vec4<f32>(enc * a, a);
-}
-
-fn ui_premul_to_output(premul: vec4<f32>) -> vec4<f32> {
-    let a = clamp(premul.a, 0.0, 1.0);
-    return vec4<f32>(premul.rgb, a);
 }
 
 fn pixel_to_ndc(pixel: vec2<f32>) -> vec4<f32> {
@@ -223,12 +245,8 @@ fn pixel_to_ndc(pixel: vec2<f32>) -> vec4<f32> {
 
 fn quad_corner(vertex: u32) -> vec2<f32> {
     let corners = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
     );
     return corners[vertex];
 }
@@ -238,60 +256,36 @@ fn unpack_vec4_f16(p: vec2<u32>) -> vec4<f32> {
 }
 "#;
 
+const SDR_PASSTHROUGH_WGSL: &str = r#"
+fn encode_ui_rgb(srgb: vec3<f32>) -> vec3<f32> { return srgb; }
+
+fn ui_to_output(rgba: vec4<f32>) -> vec4<f32> {
+    let a = clamp(rgba.a, 0.0, 1.0);
+    return vec4<f32>(rgba.rgb * a, a);
+}
+
+fn linear_srgb_to_output(linear_rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
+    let a = clamp(alpha, 0.0, 1.0);
+    return vec4<f32>(sdr_encode(clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0))) * a, a);
+}
+
+fn ui_premul_to_output(premul: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(premul.rgb, clamp(premul.a, 0.0, 1.0));
+}
+"#;
+
 const COLOR_TRANSFORM_WGSL: &str = r#"
-struct Globals {
-    viewport_and_blur: vec4<f32>,
-    reproj_linear: vec4<f32>,
-    reproj_offset: vec4<f32>,
-    window_clip: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> globals: Globals;
-
-fn sdr_decode_c(v: f32) -> f32 {
-    let m = abs(v);
-    if m <= 0.04045 {
-        return v / 12.92;
-    }
-    return sign(v) * pow((m + 0.055) / 1.055, 2.4);
-}
-
-fn sdr_encode_c(v: f32) -> f32 {
-    let m = abs(v);
-    if m <= 0.0031308 {
-        return v * 12.92;
-    }
-    let p = pow(m, 1.0 / 2.4);
-    return sign(v) * (p + 0.055 * (p - 1.0));
-}
-
-fn sdr_decode(rgb: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(sdr_decode_c(rgb.r), sdr_decode_c(rgb.g), sdr_decode_c(rgb.b));
-}
-
-fn sdr_encode(rgb: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(sdr_encode_c(rgb.r), sdr_encode_c(rgb.g), sdr_encode_c(rgb.b));
-}
-
 fn pq_encode(linear_2020: vec3<f32>) -> vec3<f32> {
     let p = pow(clamp(linear_2020 * 0.0203, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2610.0 / 16384.0));
     return pow((vec3<f32>(3424.0 / 4096.0) + (2413.0 / 128.0) * p) / (vec3<f32>(1.0) + (2392.0 / 128.0) * p), vec3<f32>(2523.0 / 32.0));
 }
 
 fn encode_ui_rgb(srgb: vec3<f32>) -> vec3<f32> {
-    if !OUTPUT_LINEAR && !OUTPUT_PQ && !OUTPUT_P3 {
-        return srgb;
-    }
+    if !OUTPUT_LINEAR && !OUTPUT_PQ && !OUTPUT_P3 { return srgb; }
     var lin = sdr_decode(srgb);
-    if OUTPUT_P3 {
-        lin = srgb_to_p3(lin);
-    }
-    if OUTPUT_PQ {
-        return pq_encode(srgb_to_bt2020(lin));
-    }
-    if OUTPUT_LINEAR {
-        return lin * OUTPUT_WHITE_SCALE;
-    }
+    if OUTPUT_P3 { lin = srgb_to_p3(lin); }
+    if OUTPUT_PQ { return pq_encode(srgb_to_bt2020(lin)); }
+    if OUTPUT_LINEAR { return lin * OUTPUT_WHITE_SCALE; }
     return sdr_encode(lin);
 }
 
@@ -302,49 +296,18 @@ fn ui_to_output(rgba: vec4<f32>) -> vec4<f32> {
 
 fn linear_srgb_to_output(linear_rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
     let a = clamp(alpha, 0.0, 1.0);
-    if OUTPUT_PQ {
-        return vec4<f32>(pq_encode(srgb_to_bt2020(max(linear_rgb, vec3<f32>(0.0)))) * a, a);
-    }
+    if OUTPUT_PQ { return vec4<f32>(pq_encode(srgb_to_bt2020(max(linear_rgb, vec3<f32>(0.0)))) * a, a); }
     var lin = linear_rgb;
-    if OUTPUT_P3 {
-        lin = srgb_to_p3(lin);
-    }
-    if OUTPUT_LINEAR {
-        return vec4<f32>(lin * OUTPUT_WHITE_SCALE * a, a);
-    }
+    if OUTPUT_P3 { lin = srgb_to_p3(lin); }
+    if OUTPUT_LINEAR { return vec4<f32>(lin * OUTPUT_WHITE_SCALE * a, a); }
     return vec4<f32>(sdr_encode(clamp(lin, vec3<f32>(0.0), vec3<f32>(1.0))) * a, a);
 }
 
 fn ui_premul_to_output(premul: vec4<f32>) -> vec4<f32> {
     let a = clamp(premul.a, 0.0, 1.0);
-    if a <= 0.00001 {
-        return vec4<f32>(0.0);
-    }
-    if !OUTPUT_LINEAR && !OUTPUT_PQ && !OUTPUT_P3 {
-        return vec4<f32>(premul.rgb, a);
-    }
+    if a <= 0.00001 { return vec4<f32>(0.0); }
+    if !OUTPUT_LINEAR && !OUTPUT_PQ && !OUTPUT_P3 { return vec4<f32>(premul.rgb, a); }
     return vec4<f32>(encode_ui_rgb(premul.rgb / a) * a, a);
-}
-
-fn pixel_to_ndc(pixel: vec2<f32>) -> vec4<f32> {
-    let uv = pixel * globals.viewport_and_blur.xy;
-    return vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
-}
-
-fn quad_corner(vertex: u32) -> vec2<f32> {
-    let corners = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
-    );
-    return corners[vertex];
-}
-
-fn unpack_vec4_f16(p: vec2<u32>) -> vec4<f32> {
-    return vec4<f32>(unpack2x16float(p.x), unpack2x16float(p.y));
 }
 "#;
 
@@ -372,21 +335,43 @@ fn unpack_half_u16(p: u32) -> vec2<f32> {
 }
 
 fn shape_norm(v: vec2<f32>, is_circle: bool) -> f32 {
-    if is_circle {
-        return length(v);
-    }
-    return pnl_norm(v);
+    return select(pnl_norm(v), length(v), is_circle);
 }
 
 fn local_shape_sdf(q: vec2<f32>, half: vec2<f32>, radii: vec4<f32>, is_circle: bool) -> f32 {
-    let r_top = select(radii.x, radii.y, q.x > 0.0);
-    let r_bot = select(radii.w, radii.z, q.x > 0.0);
-    let r = select(r_top, r_bot, q.y > 0.0);
+    let r = select(select(radii.x, radii.y, q.x > 0.0), select(radii.w, radii.z, q.x > 0.0), q.y > 0.0);
     let d = abs(q) - half + vec2<f32>(r);
-    if r > 0.0 && d.x > 0.0 && d.y > 0.0 {
-        return shape_norm(d, is_circle) - r;
-    }
+    if r > 0.0 && d.x > 0.0 && d.y > 0.0 { return shape_norm(d, is_circle) - r; }
     return max(d.x, d.y) - r;
+}
+
+fn pack_shape(rect: vec4<f32>, radii: vec4<f32>) -> vec3<u32> {
+    let r = pnl_radii(rect, radii);
+    return vec3<u32>(pack_half_u16(max(rect.zw, vec2<f32>(0.0)) * 0.5), pack2x16float(r.xy), pack2x16float(r.zw));
+}
+
+fn shape_local(pixel: vec2<f32>, rect: vec4<f32>) -> vec2<f32> {
+    return pixel - (rect.xy + max(rect.zw, vec2<f32>(0.0)) * 0.5);
+}
+
+fn packed_shape_sdf(p: vec2<f32>, packed: vec3<u32>, is_circle: bool) -> f32 {
+    return local_shape_sdf(p, unpack_half_u16(packed.x), unpack_vec4_f16(packed.yz), is_circle);
+}
+
+fn clip_cov(clip_p: vec2<f32>, packed: vec3<u32>, enabled: bool) -> f32 {
+    if !enabled { return 1.0; }
+    return clamp(0.5 - packed_shape_sdf(clip_p, packed, false), 0.0, 1.0);
+}
+
+fn aa_cov(d: f32, half_w: f32) -> f32 {
+    return select(clamp(1.0 - (d + half_w), 0.0, 1.0) * (2.0 * half_w), clamp(0.5 - d, 0.0, 1.0), half_w >= 0.5);
+}
+
+fn hollow_rect(strip: u32, ex_min: vec2<f32>, ex_max: vec2<f32>, in_min: vec2<f32>, in_max: vec2<f32>) -> vec4<f32> {
+    if strip == 0u { return vec4<f32>(ex_min, ex_max.x, in_min.y); }
+    if strip == 1u { return vec4<f32>(ex_min.x, in_max.y, ex_max); }
+    if strip == 2u { return vec4<f32>(ex_min.x, in_min.y, in_min.x, in_max.y); }
+    return vec4<f32>(in_max.x, in_min.y, ex_max.x, in_max.y);
 }
 "#;
 
@@ -621,14 +606,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
 const SHADOW_SDF_WGSL: &str = r#"
 struct ShadowInstance {
-    bounds: vec4<f32>,
-    radii: vec4<f32>,
-    color: vec4<f32>,
-    clip_rect: vec4<f32>,
-    clip_radii: vec4<f32>,
-    params: vec4<f32>,
-    hole_rect: vec4<f32>,
-    outer_rect: vec4<f32>,
+    bounds: vec4<f32>, radii: vec4<f32>, color: vec4<f32>, clip_rect: vec4<f32>, clip_radii: vec4<f32>,
+    params: vec4<f32>, hole_rect: vec4<f32>, outer_rect: vec4<f32>, cutout_rect: vec4<f32>, cutout_radii: vec4<f32>, extra: vec4<f32>,
 };
 
 @group(1) @binding(0) var<storage, read> instances: array<ShadowInstance>;
@@ -637,9 +616,10 @@ struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) local_and_shadow_p: vec4<f32>,
     @location(1) @interpolate(flat) shape_packed: vec4<u32>,
-    @location(2) @interpolate(flat) color_and_flags: vec3<u32>,
-    @location(3) clip_p: vec2<f32>,
+    @location(2) @interpolate(flat) color_and_flags: vec4<u32>,
+    @location(3) clip_and_cutout_p: vec4<f32>,
     @location(4) @interpolate(flat) clip_packed: vec3<u32>,
+    @location(5) @interpolate(flat) cutout_packed: vec3<u32>,
 };
 
 @vertex
@@ -647,62 +627,49 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let inst = instances[instance];
     let strip = vertex / 6u;
     let c = quad_corner(vertex % 6u);
-    let radii = pnl_radii(inst.bounds, inst.radii);
     let blur = max(inst.params.z, 0.0);
     let min_p = inst.outer_rect.xy;
     let max_p = inst.outer_rect.zw;
     let in_min = clamp(inst.hole_rect.xy, min_p, max_p);
     let in_max = clamp(inst.hole_rect.zw, min_p, max_p);
-    let hollow = in_max.x > in_min.x && in_max.y > in_min.y;
-    var s_min = min_p;
-    var s_max = min_p;
-    if !hollow {
-        if strip == 0u {
-            s_min = min_p;
-            s_max = max_p;
-        }
+    var rect = vec4<f32>(min_p, min_p);
+    if in_max.x > in_min.x && in_max.y > in_min.y {
+        rect = hollow_rect(strip, min_p, max_p, in_min, in_max);
     } else if strip == 0u {
-        s_min = min_p;
-        s_max = vec2<f32>(max_p.x, in_min.y);
-    } else if strip == 1u {
-        s_min = vec2<f32>(min_p.x, in_max.y);
-        s_max = max_p;
-    } else if strip == 2u {
-        s_min = vec2<f32>(min_p.x, in_min.y);
-        s_max = vec2<f32>(in_min.x, in_max.y);
-    } else {
-        s_min = vec2<f32>(in_max.x, in_min.y);
-        s_max = vec2<f32>(max_p.x, in_max.y);
+        rect = vec4<f32>(min_p, max_p);
     }
-    let pixel = s_min + c * (s_max - s_min);
-    let half = inst.bounds.zw * 0.5;
-    let center = inst.bounds.xy + half;
-    let local_p = pixel - center;
-    let shadow_p = pixel - (center + inst.params.xy);
+    let pixel = mix(rect.xy, rect.zw, c);
+    let local_p = shape_local(pixel, inst.bounds);
     let inv_denom = select(1.0 / max(0.5 * blur * blur, 0.0001), -1.0, blur <= 0.001);
-    let has_clip = inst.clip_rect.z >= 0.0;
-    let flags = select(0u, 1u, inst.params.w > 0.5) | select(0u, 2u, has_clip);
-    let clip_half_xy = max(inst.clip_rect.zw, vec2<f32>(0.0)) * 0.5;
-    let clip_p = pixel - (inst.clip_rect.xy + clip_half_xy);
-    let clip_r = pnl_radii(inst.clip_rect, inst.clip_radii);
+    let flags = select(0u, 1u, inst.params.w > 0.5)
+        | select(0u, 2u, inst.clip_rect.z >= 0.0)
+        | select(0u, 4u, inst.cutout_rect.z >= 0.0)
+        | select(0u, 8u, inst.extra.y > 0.5);
     let col = vec4<f32>(encode_ui_rgb(inst.color.rgb), clamp(inst.color.a, 0.0, 1.0));
+    let shape_p = pack_shape(inst.bounds, inst.radii);
     return VertexOut(
         pixel_to_ndc(pixel),
-        vec4<f32>(local_p, shadow_p),
-        vec4<u32>(
-            pack_half_u16(half),
-            pack2x16float(radii.xy),
-            pack2x16float(radii.zw),
-            bitcast<u32>(inv_denom),
-        ),
-        vec3<u32>(pack2x16float(col.rg), pack2x16float(col.ba), flags),
-        clip_p,
-        vec3<u32>(
-            pack_half_u16(clip_half_xy),
-            pack2x16float(clip_r.xy),
-            pack2x16float(clip_r.zw),
-        ),
+        vec4<f32>(local_p, local_p - inst.params.xy),
+        vec4<u32>(shape_p, bitcast<u32>(inv_denom)),
+        vec4<u32>(pack2x16float(col.rg), pack2x16float(col.ba), flags, bitcast<u32>(inst.extra.x)),
+        vec4<f32>(shape_local(pixel, inst.clip_rect), shape_local(pixel, inst.cutout_rect)),
+        pack_shape(inst.clip_rect, inst.clip_radii),
+        pack_shape(inst.cutout_rect, inst.cutout_radii),
     );
+}
+
+fn shadow_panel_mask(in: VertexOut, half: vec2<f32>, radii: vec4<f32>, is_circle: bool) -> f32 {
+    let out_panel = abs(in.local_and_shadow_p.xy) - half;
+    if max(out_panel.x, out_panel.y) < 0.5 {
+        return 1.0 - clamp(0.5 - local_shape_sdf(in.local_and_shadow_p.xy, half, radii, is_circle), 0.0, 1.0);
+    }
+    return 1.0;
+}
+
+fn shadow_falloff(in: VertexOut, half: vec2<f32>, radii: vec4<f32>, is_circle: bool) -> f32 {
+    let d = max(local_shape_sdf(in.local_and_shadow_p.zw, half, radii, is_circle) - bitcast<f32>(in.color_and_flags.w), 0.0);
+    let inv_denom = bitcast<f32>(in.shape_packed.w);
+    return select(select(exp(-(d * d) * inv_denom), 1.0, d <= 0.0), select(0.0, 1.0, d <= 0.5), inv_denom < 0.0);
 }
 
 @fragment
@@ -711,67 +678,32 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let is_circle = (flags & 1u) != 0u;
     let half = unpack_half_u16(in.shape_packed.x);
     let radii = unpack_vec4_f16(in.shape_packed.yz);
-    let out_panel = abs(in.local_and_shadow_p.xy) - half;
-    var mask = 1.0;
-    if max(out_panel.x, out_panel.y) < 0.5 {
-        let panel_d = local_shape_sdf(in.local_and_shadow_p.xy, half, radii, is_circle);
-        mask = 1.0 - clamp(0.5 - panel_d, 0.0, 1.0);
+    var mask = shadow_panel_mask(in, half, radii, is_circle) * clip_cov(in.clip_and_cutout_p.xy, in.clip_packed, (flags & 2u) != 0u);
+    if (flags & 4u) != 0u {
+        let cutout_d = packed_shape_sdf(in.clip_and_cutout_p.zw, in.cutout_packed, (flags & 8u) != 0u);
+        mask *= 1.0 - clamp(0.5 - cutout_d, 0.0, 1.0);
     }
-    if (flags & 2u) != 0u {
-        let clip_half = unpack_half_u16(in.clip_packed.x);
-        let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
-        mask *= clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, false), 0.0, 1.0);
-    }
-    if mask <= 0.0 {
-        discard;
-    }
-    let shadow_d = max(local_shape_sdf(in.local_and_shadow_p.zw, half, radii, is_circle), 0.0);
-    let inv_denom = bitcast<f32>(in.shape_packed.w);
-    let falloff = select(
-        select(exp(-(shadow_d * shadow_d) * inv_denom), 1.0, shadow_d <= 0.0),
-        select(0.0, 1.0, shadow_d <= 0.5),
-        inv_denom < 0.0,
-    );
+    if mask <= 0.0 { discard; }
     let color_out = unpack_vec4_f16(in.color_and_flags.xy);
-    let alpha = clamp(color_out.a * falloff * mask, 0.0, 1.0);
+    let alpha = clamp(color_out.a * shadow_falloff(in, half, radii, is_circle) * mask, 0.0, 1.0);
     return vec4<f32>(color_out.rgb * alpha, alpha);
 }
 
 @fragment
 fn fs_mask(in: VertexOut) -> @location(0) vec4<f32> {
-    let flags = in.color_and_flags.z;
-    let is_circle = (flags & 1u) != 0u;
+    let is_circle = (in.color_and_flags.z & 1u) != 0u;
     let half = unpack_half_u16(in.shape_packed.x);
     let radii = unpack_vec4_f16(in.shape_packed.yz);
-    let out_panel = abs(in.local_and_shadow_p.xy) - half;
-    var mask = 1.0;
-    if max(out_panel.x, out_panel.y) < 0.5 {
-        let panel_d = local_shape_sdf(in.local_and_shadow_p.xy, half, radii, is_circle);
-        mask = 1.0 - clamp(0.5 - panel_d, 0.0, 1.0);
-    }
-    if mask <= 0.0 {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    }
-    let shadow_d = max(local_shape_sdf(in.local_and_shadow_p.zw, half, radii, is_circle), 0.0);
-    let inv_denom = bitcast<f32>(in.shape_packed.w);
-    let falloff = select(
-        select(exp(-(shadow_d * shadow_d) * inv_denom), 1.0, shadow_d <= 0.0),
-        select(0.0, 1.0, shadow_d <= 0.5),
-        inv_denom < 0.0,
-    );
-    return vec4<f32>(clamp(falloff * mask, 0.0, 1.0), 0.0, 0.0, 1.0);
+    let mask = shadow_panel_mask(in, half, radii, is_circle);
+    if mask <= 0.0 { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    return vec4<f32>(clamp(shadow_falloff(in, half, radii, is_circle) * mask, 0.0, 1.0), 0.0, 0.0, 1.0);
 }
 "#;
 
 const GLASS_WGSL: &str = r#"
 struct GlassInstance {
-    bounds: vec4<f32>,
-    radii: vec4<f32>,
-    tint: vec4<f32>,
-    border_color: vec4<f32>,
-    clip_rect: vec4<f32>,
-    clip_radii: vec4<f32>,
-    params: vec4<f32>,
+    bounds: vec4<f32>, radii: vec4<f32>, tint: vec4<f32>, border_color: vec4<f32>,
+    clip_rect: vec4<f32>, clip_radii: vec4<f32>, params: vec4<f32>,
 };
 
 @group(1) @binding(0) var<storage, read> instances: array<GlassInstance>;
@@ -791,106 +723,49 @@ struct VertexOut {
 @vertex
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
     let inst = instances[instance];
-    let strip = vertex / 6u;
     let c = quad_corner(vertex % 6u);
-    let hollow = inst.clip_rect.z < -1.5;
-    var s_min = inst.bounds.xy - vec2<f32>(1.0);
-    var s_max = inst.bounds.xy + inst.bounds.zw + vec2<f32>(1.0);
-    if hollow {
-        let ex_min = floor(s_min);
-        let ex_max = ceil(s_max);
-        let in_min = inst.clip_radii.xy;
-        let in_max = inst.clip_radii.zw;
-        if strip == 0u {
-            s_min = ex_min;
-            s_max = vec2<f32>(ex_max.x, in_min.y);
-        } else if strip == 1u {
-            s_min = vec2<f32>(ex_min.x, in_max.y);
-            s_max = ex_max;
-        } else if strip == 2u {
-            s_min = vec2<f32>(ex_min.x, in_min.y);
-            s_max = vec2<f32>(in_min.x, in_max.y);
-        } else {
-            s_min = vec2<f32>(in_max.x, in_min.y);
-            s_max = vec2<f32>(ex_max.x, in_max.y);
-        }
+    var rect = vec4<f32>(inst.bounds.xy - vec2<f32>(1.0), inst.bounds.xy + inst.bounds.zw + vec2<f32>(1.0));
+    if inst.clip_rect.z < -1.5 {
+        rect = hollow_rect(vertex / 6u, floor(rect.xy), ceil(rect.zw), inst.clip_radii.xy, inst.clip_radii.zw);
     }
-    let pixel = s_min + c * (s_max - s_min);
-    let half = inst.bounds.zw * 0.5;
-    let local_p = pixel - (inst.bounds.xy + half);
-    let radii = pnl_radii(inst.bounds, inst.radii);
+    let pixel = mix(rect.xy, rect.zw, c);
     let tf = globals.reproj_linear;
-    let off = globals.reproj_offset.xy;
-    let uv = (vec2<f32>(tf.x * pixel.x + tf.z * pixel.y, tf.y * pixel.x + tf.w * pixel.y) + off)
+    let uv = (vec2<f32>(tf.x * pixel.x + tf.z * pixel.y, tf.y * pixel.x + tf.w * pixel.y) + globals.reproj_offset.xy)
         * globals.viewport_and_blur.zw;
     let tint_out = ui_to_output(inst.tint);
     let border_out = ui_to_output(inst.border_color);
-    let sample_backdrop = inst.params.y > 0.5 && globals.reproj_offset.z > 0.5;
-    let has_clip = inst.clip_rect.z >= 0.0;
-    let has_border = inst.params.x > 0.0 && border_out.a > 0.0;
     let opacity_q = u32(round(clamp(inst.params.z, 0.0, 1.0) * 255.0)) & 0xffu;
     let border_q = u32(round(clamp(inst.params.x, 0.0, 255.0) * 16.0)) & 0xfffu;
-    let flags = select(0u, 1u, sample_backdrop)
-        | select(0u, 2u, has_clip)
-        | select(0u, 4u, has_border)
-        | (opacity_q << 8u)
-        | (border_q << 16u);
-    let clip_half_xy = max(inst.clip_rect.zw, vec2<f32>(0.0)) * 0.5;
-    let clip_p = pixel - (inst.clip_rect.xy + clip_half_xy);
-    let clip_r = pnl_radii(inst.clip_rect, inst.clip_radii);
+    let flags = select(0u, 1u, inst.params.y > 0.5 && globals.reproj_offset.z > 0.5)
+        | select(0u, 2u, inst.clip_rect.z >= 0.0)
+        | select(0u, 4u, inst.params.x > 0.0 && border_out.a > 0.0)
+        | select(0u, 8u, inst.params.w > 0.5)
+        | (opacity_q << 8u) | (border_q << 16u);
     return VertexOut(
         pixel_to_ndc(pixel),
-        local_p,
-        vec4<u32>(
-            pack_half_u16(half),
-            pack2x16float(radii.xy),
-            pack2x16float(radii.zw),
-            flags,
-        ),
-        vec4<u32>(
-            pack2x16float(tint_out.rg),
-            pack2x16float(tint_out.ba),
-            pack2x16float(border_out.rg),
-            pack2x16float(border_out.ba),
-        ),
+        shape_local(pixel, inst.bounds),
+        vec4<u32>(pack_shape(inst.bounds, inst.radii), flags),
+        vec4<u32>(pack2x16float(tint_out.rg), pack2x16float(tint_out.ba), pack2x16float(border_out.rg), pack2x16float(border_out.ba)),
         uv,
-        clip_p,
-        vec3<u32>(
-            pack_half_u16(clip_half_xy),
-            pack2x16float(clip_r.xy),
-            pack2x16float(clip_r.zw),
-        ),
+        shape_local(pixel, inst.clip_rect),
+        pack_shape(inst.clip_rect, inst.clip_radii),
     );
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let flags = in.shape_packed.w;
-    let half = unpack_half_u16(in.shape_packed.x);
-    let radii = unpack_vec4_f16(in.shape_packed.yz);
-    let d = local_shape_sdf(in.local_p, half, radii, false);
-    var outer = clamp(0.5 - d, 0.0, 1.0);
-    if (flags & 2u) != 0u {
-        let clip_half = unpack_half_u16(in.clip_packed.x);
-        let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
-        outer *= clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, false), 0.0, 1.0);
-    }
+    let d = packed_shape_sdf(in.local_p, in.shape_packed.xyz, (flags & 8u) != 0u);
+    let outer = clamp(0.5 - d, 0.0, 1.0) * clip_cov(in.clip_p, in.clip_packed, (flags & 2u) != 0u);
     let tint_out = unpack_vec4_f16(in.colors_packed.xy);
     var body = tint_out;
     if (flags & 1u) != 0u {
-        let blurred = textureSampleLevel(
-            backdrop_tex,
-            backdrop_sampler,
-            clamp(in.backdrop_uv, vec2<f32>(0.0), vec2<f32>(1.0)),
-            0.0,
-        );
-        let blur_rgb = blurred.rgb / max(blurred.a, 0.0001);
-        body = vec4<f32>(tint_out.rgb + blur_rgb * (1.0 - tint_out.a), 1.0);
+        let blurred = textureSampleLevel(backdrop_tex, backdrop_sampler, clamp(in.backdrop_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        body = vec4<f32>(tint_out.rgb + (blurred.rgb / max(blurred.a, 0.0001)) * (1.0 - tint_out.a), 1.0);
     }
     if (flags & 4u) != 0u {
         let border_w = f32((flags >> 16u) & 0xfffu) * 0.0625;
-        let inner = clamp(0.5 - (d + border_w), 0.0, 1.0);
-        let border_c = unpack_vec4_f16(in.colors_packed.zw) * (1.0 - inner);
+        let border_c = unpack_vec4_f16(in.colors_packed.zw) * (1.0 - clamp(0.5 - (d + border_w), 0.0, 1.0));
         body = border_c + body * (1.0 - border_c.a);
     }
     let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
@@ -900,12 +775,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
 const GLYPH_WGSL: &str = r#"
 struct GlyphInstance {
-    bounds: vec4<f32>,
-    uv: vec4<f32>,
-    color: vec4<f32>,
-    clip_rect: vec4<f32>,
-    clip_radii: vec4<f32>,
-    params: vec4<f32>,
+    bounds: vec4<f32>, uv: vec4<f32>, color: vec4<f32>,
+    clip_rect: vec4<f32>, clip_radii: vec4<f32>, params: vec4<f32>,
 };
 
 @group(1) @binding(0) var<storage, read> instances: array<GlyphInstance>;
@@ -926,54 +797,34 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let inst = instances[instance];
     let c = quad_corner(vertex);
     let pixel = inst.bounds.xy + c * inst.bounds.zw;
-    let uv = mix(inst.uv.xy, inst.uv.zw, c);
-    let has_clip = inst.clip_rect.z >= 0.0;
-    let flags = select(0u, 1u, inst.params.x > 0.5) | select(0u, 2u, has_clip);
-    let clip_half_xy = max(inst.clip_rect.zw, vec2<f32>(0.0)) * 0.5;
-    let clip_p = pixel - (inst.clip_rect.xy + clip_half_xy);
-    let clip_r = pnl_radii(inst.clip_rect, inst.clip_radii);
+    let flags = select(0u, 1u, inst.params.x > 0.5) | select(0u, 2u, inst.clip_rect.z >= 0.0);
     let col = vec4<f32>(encode_ui_rgb(inst.color.rgb), clamp(inst.color.a, 0.0, 1.0));
     return VertexOut(
         pixel_to_ndc(pixel),
-        uv,
+        mix(inst.uv.xy, inst.uv.zw, c),
         vec3<u32>(pack2x16float(col.rg), pack2x16float(col.ba), flags),
-        clip_p,
-        vec3<u32>(
-            pack_half_u16(clip_half_xy),
-            pack2x16float(clip_r.xy),
-            pack2x16float(clip_r.zw),
-        ),
+        shape_local(pixel, inst.clip_rect),
+        pack_shape(inst.clip_rect, inst.clip_radii),
     );
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let flags = in.color_and_flags.z;
-    var clip = 1.0;
-    if (flags & 2u) != 0u {
-        let clip_half = unpack_half_u16(in.clip_packed.x);
-        let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
-        clip *= clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, false), 0.0, 1.0);
-    }
+    let clip = clip_cov(in.clip_p, in.clip_packed, (flags & 2u) != 0u);
     let color_out = unpack_vec4_f16(in.color_and_flags.xy);
     if (flags & 1u) != 0u {
-        let sample = textureSampleLevel(color_atlas, atlas_sampler, in.uv, 0.0);
-        return ui_premul_to_output(sample) * (color_out.a * clip);
+        return ui_premul_to_output(textureSampleLevel(color_atlas, atlas_sampler, in.uv, 0.0)) * (color_out.a * clip);
     }
-    let alpha = textureSampleLevel(alpha_atlas, atlas_sampler, in.uv, 0.0).r;
-    let cov = alpha * color_out.a * clip;
+    let cov = textureSampleLevel(alpha_atlas, atlas_sampler, in.uv, 0.0).r * color_out.a * clip;
     return vec4<f32>(color_out.rgb * cov, cov);
 }
 "#;
 
 const IMAGE_WGSL: &str = r#"
 struct ImageInstance {
-    bounds: vec4<f32>,
-    uv: vec4<f32>,
-    tint: vec4<f32>,
-    radii: vec4<f32>,
-    clip_rect: vec4<f32>,
-    clip_radii: vec4<f32>,
+    bounds: vec4<f32>, uv: vec4<f32>, tint: vec4<f32>,
+    radii: vec4<f32>, clip_rect: vec4<f32>, clip_radii: vec4<f32>,
 };
 
 @group(1) @binding(0) var<storage, read> instances: array<ImageInstance>;
@@ -995,72 +846,38 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let inst = instances[instance];
     let c = quad_corner(vertex);
     let pixel = inst.bounds.xy + c * inst.bounds.zw;
-    let uv = mix(inst.uv.xy, inst.uv.zw, c);
-    let half = inst.bounds.zw * 0.5;
-    let local_p = pixel - (inst.bounds.xy + half);
     let raw_output = inst.radii.x < -0.5;
     let radii = select(pnl_radii(inst.bounds, inst.radii), vec4<f32>(0.0), raw_output);
     let has_radii = !raw_output && max(max(radii.x, radii.y), max(radii.z, radii.w)) > 0.0;
-    let has_clip = inst.clip_rect.z >= 0.0;
-    let flags = select(0u, 1u, has_radii) | select(0u, 2u, has_clip) | select(0u, 4u, raw_output);
-    let clip_half_xy = max(inst.clip_rect.zw, vec2<f32>(0.0)) * 0.5;
-    let clip_p = pixel - (inst.clip_rect.xy + clip_half_xy);
-    let clip_r = pnl_radii(inst.clip_rect, inst.clip_radii);
+    let flags = select(0u, 1u, has_radii) | select(0u, 2u, inst.clip_rect.z >= 0.0) | select(0u, 4u, raw_output);
     let tint = vec4<f32>(inst.tint.rgb * inst.tint.a, inst.tint.a);
     return VertexOut(
         pixel_to_ndc(pixel),
-        uv,
+        mix(inst.uv.xy, inst.uv.zw, c),
         vec3<u32>(pack2x16float(tint.rg), pack2x16float(tint.ba), flags),
-        local_p,
-        vec3<u32>(
-            pack_half_u16(half),
-            pack2x16float(radii.xy),
-            pack2x16float(radii.zw),
-        ),
-        clip_p,
-        vec3<u32>(
-            pack_half_u16(clip_half_xy),
-            pack2x16float(clip_r.xy),
-            pack2x16float(clip_r.zw),
-        ),
+        shape_local(pixel, inst.bounds),
+        vec3<u32>(pack_half_u16(inst.bounds.zw * 0.5), pack2x16float(radii.xy), pack2x16float(radii.zw)),
+        shape_local(pixel, inst.clip_rect),
+        pack_shape(inst.clip_rect, inst.clip_radii),
     );
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let flags = in.tint_and_flags.z;
-    var cov = 1.0;
-    if (flags & 2u) != 0u {
-        let clip_half = unpack_half_u16(in.clip_packed.x);
-        let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
-        cov *= clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, false), 0.0, 1.0);
-    }
-    if (flags & 1u) != 0u {
-        let half = unpack_half_u16(in.shape_packed.x);
-        let radii = unpack_vec4_f16(in.shape_packed.yz);
-        cov *= clamp(0.5 - local_shape_sdf(in.local_p, half, radii, false), 0.0, 1.0);
-    }
+    let cov = clip_cov(in.clip_p, in.clip_packed, (flags & 2u) != 0u)
+        * clip_cov(in.local_p, in.shape_packed, (flags & 1u) != 0u);
     let tint = unpack_vec4_f16(in.tint_and_flags.xy);
     let sample = textureSampleLevel(image_tex, image_sampler, in.uv, 0.0);
-    if (flags & 4u) != 0u {
-        return sample * (tint.a * cov);
-    }
-    let premul = vec4<f32>(sample.rgb * tint.rgb, sample.a * tint.a);
-    return ui_premul_to_output(premul) * cov;
+    if (flags & 4u) != 0u { return sample * (tint.a * cov); }
+    return ui_premul_to_output(vec4<f32>(sample.rgb * tint.rgb, sample.a * tint.a)) * cov;
 }
 "#;
 
 const PUNCH_HOLE_WGSL: &str = r#"
 struct QuadInstance {
-    bounds: vec4<f32>,
-    radii: vec4<f32>,
-    fill: vec4<f32>,
-    border_color: vec4<f32>,
-    clip_rect: vec4<f32>,
-    clip_radii: vec4<f32>,
-    params: vec4<f32>,
-    draw_rect: vec4<f32>,
-    aabb_clip: vec4<f32>,
+    bounds: vec4<f32>, radii: vec4<f32>, fill: vec4<f32>, border_color: vec4<f32>,
+    clip_rect: vec4<f32>, clip_radii: vec4<f32>, params: vec4<f32>, draw_rect: vec4<f32>, aabb_clip: vec4<f32>,
 };
 
 @group(1) @binding(0) var<storage, read> instances: array<QuadInstance>;
@@ -1074,43 +891,24 @@ struct PunchOut {
 @vertex
 fn vs_punch(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> PunchOut {
     let inst = instances[instance];
-    let c = quad_corner(vertex);
-    let pixel = inst.bounds.xy + c * inst.bounds.zw;
-    let has_clip = inst.clip_rect.z >= 0.0;
-    let clip_half = max(inst.clip_rect.zw, vec2<f32>(0.0)) * 0.5;
-    let clip_p = pixel - (inst.clip_rect.xy + clip_half);
-    let clip_r = pnl_radii(inst.clip_rect, inst.clip_radii);
+    let pixel = inst.bounds.xy + quad_corner(vertex) * inst.bounds.zw;
     return PunchOut(
         pixel_to_ndc(pixel),
-        clip_p,
-        vec4<u32>(
-            pack_half_u16(clip_half),
-            pack2x16float(clip_r.xy),
-            pack2x16float(clip_r.zw),
-            select(0u, 1u, has_clip),
-        ),
+        shape_local(pixel, inst.clip_rect),
+        vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), select(0u, 1u, inst.clip_rect.z >= 0.0)),
     );
 }
 
 @fragment
 fn fs_punch(in: PunchOut) -> @location(0) vec4<f32> {
-    if in.clip_packed.w != 0u {
-        let clip_half = unpack_half_u16(in.clip_packed.x);
-        let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
-        if local_shape_sdf(in.clip_p, clip_half, clip_radii, false) > 0.0 {
-            discard;
-        }
-    }
+    if in.clip_packed.w != 0u && packed_shape_sdf(in.clip_p, in.clip_packed.xyz, false) > 0.0 { discard; }
     return vec4<f32>(0.0, 0.0, 0.0, 0.0);
 }
 "#;
 
 const WINDOW_CORNER_MASK_WGSL: &str = r#"
 struct Globals {
-    viewport_and_blur: vec4<f32>,
-    reproj_linear: vec4<f32>,
-    reproj_offset: vec4<f32>,
-    window_clip: vec4<f32>,
+    viewport_and_blur: vec4<f32>, reproj_linear: vec4<f32>, reproj_offset: vec4<f32>, window_clip: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -1124,50 +922,402 @@ struct CornerOut {
 @vertex
 fn vs_window_corner(@builtin(vertex_index) vertex: u32) -> CornerOut {
     let corner = vertex / 6u;
-    let v = vertex % 6u;
     let corners = array<vec2<f32>, 6>(
-        vec2<f32>(0.0, 0.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(0.0, 1.0),
-        vec2<f32>(1.0, 0.0),
-        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
     );
-    let c = corners[v];
+    let c = corners[vertex % 6u];
     let w = globals.window_clip.x;
     let h = globals.window_clip.y;
     let r = min(globals.window_clip.z, 0.5 * min(w, h));
-    let span_x = min(ceil(r) + 1.0, w * 0.5);
-    let span_y = min(ceil(r) + 1.0, h * 0.5);
+    let span = min(vec2<f32>(ceil(r) + 1.0), vec2<f32>(w, h) * 0.5);
     let is_right = (corner & 1u) != 0u;
     let is_bottom = (corner & 2u) != 0u;
-    let x0 = select(0.0, w - span_x, is_right);
-    let x1 = select(span_x, ceil(w), is_right);
-    let y0 = select(0.0, h - span_y, is_bottom);
-    let y1 = select(span_y, ceil(h), is_bottom);
-    let pixel = vec2<f32>(mix(x0, x1, c.x), mix(y0, y1, c.y));
-    let qx = select(r - pixel.x, pixel.x - (w - r), is_right);
-    let qy = select(r - pixel.y, pixel.y - (h - r), is_bottom);
+    let pixel = vec2<f32>(
+        mix(select(0.0, w - span.x, is_right), select(span.x, ceil(w), is_right), c.x),
+        mix(select(0.0, h - span.y, is_bottom), select(span.y, ceil(h), is_bottom), c.y),
+    );
+    let q = vec2<f32>(select(r - pixel.x, pixel.x - (w - r), is_right), select(r - pixel.y, pixel.y - (h - r), is_bottom));
     let uv = pixel * globals.viewport_and_blur.xy;
-    let ndc = vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
-    return CornerOut(ndc, vec2<f32>(qx, qy), r);
+    return CornerOut(vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0), q, r);
 }
 
 @fragment
 fn fs_window_corner(in: CornerOut) -> @location(0) vec4<f32> {
     let d = length(max(in.q, vec2<f32>(0.0))) + min(max(in.q.x, in.q.y), 0.0) - in.radius;
-    let cov = clamp(0.5 - d, 0.0, 1.0);
-    return vec4<f32>(0.0, 0.0, 0.0, cov);
+    return vec4<f32>(0.0, 0.0, 0.0, clamp(0.5 - d, 0.0, 1.0));
 }
 "#;
+
+const FILL_WGSL: &str = r#"
+struct FillInstance {
+    bounds: vec4<f32>, radii: vec4<f32>, clip_rect: vec4<f32>, clip_radii: vec4<f32>,
+    border_color: vec4<f32>, fill_params: vec4<f32>, params: vec4<f32>,
+    stop_offsets_0: vec4<f32>, stop_offsets_1: vec4<f32>, stop_colors: array<vec4<f32>, 8>,
+};
+
+@group(1) @binding(0) var<storage, read> instances: array<FillInstance>;
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) local_p: vec2<f32>,
+    @location(1) pixel: vec2<f32>,
+    @location(2) clip_p: vec2<f32>,
+    @location(3) @interpolate(flat) inst_idx: u32,
+    @location(4) @interpolate(flat) clip_packed: vec4<u32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
+    let inst = instances[instance];
+    let pixel = mix(inst.bounds.xy - vec2<f32>(1.0), inst.bounds.xy + inst.bounds.zw + vec2<f32>(1.0), quad_corner(vertex));
+    return VertexOut(
+        pixel_to_ndc(pixel),
+        shape_local(pixel, inst.bounds),
+        pixel,
+        shape_local(pixel, inst.clip_rect),
+        instance,
+        vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), select(0u, 1u, inst.clip_rect.z >= 0.0)),
+    );
+}
+
+fn sample_fill_stops(idx: u32, t: f32) -> vec4<f32> {
+    let count = min(u32(instances[idx].params.y + 0.5), 8u);
+    if count == 0u { return vec4<f32>(0.0); }
+    if count == 1u { return ui_to_output(instances[idx].stop_colors[0]); }
+    let o0 = instances[idx].stop_offsets_0;
+    let o1 = instances[idx].stop_offsets_1;
+    var offsets = array<f32, 8>(o0.x, o0.y, o0.z, o0.w, o1.x, o1.y, o1.z, o1.w);
+    if t <= offsets[0] { return ui_to_output(instances[idx].stop_colors[0]); }
+    var prev_o = offsets[0];
+    var prev_i: u32 = 0u;
+    for (var i: u32 = 1u; i < count; i = i + 1u) {
+        let next_o = offsets[i];
+        if t <= next_o {
+            let frac = clamp((t - prev_o) / max(next_o - prev_o, 1e-6), 0.0, 1.0);
+            return mix(ui_to_output(instances[idx].stop_colors[prev_i]), ui_to_output(instances[idx].stop_colors[i]), frac);
+        }
+        prev_o = next_o;
+        prev_i = i;
+    }
+    return ui_to_output(instances[idx].stop_colors[prev_i]);
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let idx = in.inst_idx;
+    let bounds = instances[idx].bounds;
+    let fill_cfg = instances[idx].params;
+    let d = local_shape_sdf(in.local_p, bounds.zw * 0.5, pnl_radii(bounds, instances[idx].radii), fill_cfg.w > 0.5);
+    let outer = clamp(0.5 - d, 0.0, 1.0) * clip_cov(in.clip_p, in.clip_packed.xyz, in.clip_packed.w != 0u);
+    if outer <= 0.0 { discard; }
+    let kind = u32(fill_cfg.x + 0.5);
+    let fp = instances[idx].fill_params;
+    var fill_out = vec4<f32>(0.0);
+    if kind == 0u {
+        let dir = fp.zw - fp.xy;
+        let denom = dot(dir, dir);
+        fill_out = sample_fill_stops(idx, select(0.0, dot(in.pixel - fp.xy, dir) / denom, denom > 1e-6));
+    } else if kind == 1u {
+        fill_out = sample_fill_stops(idx, select(0.0, length(in.pixel - fp.xy) / fp.z, fp.z > 1e-6));
+    } else {
+        let cell = vec2<i32>(floor((in.pixel - bounds.xy) / max(fp.x, 1.0)));
+        fill_out = ui_to_output(select(instances[idx].stop_colors[0], instances[idx].stop_colors[1], ((cell.x + cell.y) & 1) != 0));
+    }
+    var out_color = fill_out;
+    let border_src = instances[idx].border_color;
+    if fill_cfg.z > 0.0 && border_src.a > 0.0 {
+        let border_c = ui_to_output(border_src) * (1.0 - clamp(0.5 - (d + fill_cfg.z), 0.0, 1.0));
+        out_color = border_c + fill_out * (1.0 - border_c.a);
+    }
+    return out_color * outer;
+}
+"#;
+
+const STROKE_WGSL: &str = r#"
+struct StrokeInstance {
+    bounds: vec4<f32>, radii: vec4<f32>, color: vec4<f32>,
+    clip_rect: vec4<f32>, clip_radii: vec4<f32>, params: vec4<f32>,
+};
+
+@group(1) @binding(0) var<storage, read> instances: array<StrokeInstance>;
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) local_p: vec2<f32>,
+    @location(1) clip_p: vec2<f32>,
+    @location(2) @interpolate(flat) shape_a: vec4<f32>,
+    @location(3) @interpolate(flat) shape_b: vec4<f32>,
+    @location(4) @interpolate(flat) color_out: vec4<f32>,
+    @location(5) @interpolate(flat) clip_packed: vec4<u32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
+    let inst = instances[instance];
+    let c = quad_corner(vertex);
+    let is_ring = inst.params.w > 0.5;
+    var pixel = vec2<f32>(0.0);
+    var local_p = vec2<f32>(0.0);
+    var shape_a = vec4<f32>(0.0);
+    var shape_b = vec4<f32>(0.0);
+    if is_ring {
+        let r_outer = inst.bounds.z + inst.bounds.w + 1.5;
+        pixel = mix(inst.bounds.xy - vec2<f32>(r_outer), inst.bounds.xy + vec2<f32>(r_outer), c);
+        local_p = pixel - inst.bounds.xy;
+        shape_a = vec4<f32>(inst.bounds.z, inst.bounds.w, inst.params.x, inst.params.y);
+        shape_b = inst.radii;
+    } else {
+        let expand = max(inst.params.y, 0.0) + 1.5;
+        pixel = mix(inst.bounds.xy - vec2<f32>(expand), inst.bounds.xy + inst.bounds.zw + vec2<f32>(expand), c);
+        local_p = shape_local(pixel, inst.bounds);
+        shape_a = vec4<f32>(inst.bounds.zw * 0.5, inst.params.x, inst.params.y);
+        shape_b = pnl_radii(inst.bounds, inst.radii);
+    }
+    let flags = select(0u, 1u, is_ring)
+        | select(0u, 2u, !is_ring && inst.params.z > 0.5)
+        | select(0u, 4u, inst.clip_rect.z >= 0.0);
+    return VertexOut(
+        pixel_to_ndc(pixel), local_p, shape_local(pixel, inst.clip_rect),
+        shape_a, shape_b, ui_to_output(inst.color),
+        vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), flags),
+    );
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let flags = in.clip_packed.w;
+    var cov = 0.0;
+    if (flags & 1u) != 0u {
+        let r_mid = in.shape_a.x;
+        let half_w = in.shape_a.y;
+        var d = abs(length(in.local_p) - r_mid) - half_w;
+        if in.shape_a.z <= 0.5 {
+            let sc = in.shape_b.zw;
+            let q = vec2<f32>(
+                in.local_p.x * in.shape_b.x + in.local_p.y * in.shape_b.y,
+                abs(-in.local_p.x * in.shape_b.y + in.local_p.y * in.shape_b.x),
+            );
+            let cross_val = sc.x * q.y - sc.y * q.x;
+            if in.shape_a.w > 0.5 {
+                d = select(length(q - sc * r_mid) - half_w, abs(length(q) - r_mid) - half_w, cross_val < 0.0);
+            } else if cross_val <= 0.0 {
+                d = max(abs(length(q) - r_mid) - half_w, cross_val);
+            } else {
+                d = length(q - sc * clamp(dot(q, sc), max(r_mid - half_w, 0.0), r_mid + half_w));
+            }
+        }
+        cov = aa_cov(d, half_w);
+    } else {
+        let d = local_shape_sdf(in.local_p, in.shape_a.xy, in.shape_b, (flags & 2u) != 0u);
+        cov = max(clamp(0.5 - (d - in.shape_a.w), 0.0, 1.0) - clamp(0.5 - (d - in.shape_a.z), 0.0, 1.0), 0.0);
+    }
+    cov *= clip_cov(in.clip_p, in.clip_packed.xyz, (flags & 4u) != 0u);
+    if cov <= 0.0 { discard; }
+    return in.color_out * cov;
+}
+"#;
+
+const CONCAVE_WGSL: &str = r#"
+struct ConcaveInstance {
+    bounds: vec4<f32>, radii: vec4<f32>, fill: vec4<f32>, border_color: vec4<f32>,
+    clip_rect: vec4<f32>, clip_radii: vec4<f32>, params: vec4<f32>,
+};
+
+@group(1) @binding(0) var<storage, read> instances: array<ConcaveInstance>;
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) local_p: vec2<f32>,
+    @location(1) clip_p: vec2<f32>,
+    @location(2) @interpolate(flat) size_and_bw: vec4<f32>,
+    @location(3) @interpolate(flat) radii: vec4<f32>,
+    @location(4) @interpolate(flat) fill_out: vec4<f32>,
+    @location(5) @interpolate(flat) border_out: vec4<f32>,
+    @location(6) @interpolate(flat) clip_packed: vec4<u32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
+    let inst = instances[instance];
+    let pixel = mix(inst.bounds.xy - vec2<f32>(1.0), inst.bounds.xy + inst.bounds.zw + vec2<f32>(1.0), quad_corner(vertex));
+    let border_out = ui_to_output(inst.border_color);
+    let flags = select(0u, 1u, inst.params.y > 0.5)
+        | select(0u, 2u, inst.clip_rect.z >= 0.0)
+        | select(0u, 4u, inst.params.x > 0.0 && border_out.a > 0.0);
+    return VertexOut(
+        pixel_to_ndc(pixel), shape_local(pixel, inst.bounds), shape_local(pixel, inst.clip_rect),
+        vec4<f32>(inst.bounds.zw * 0.5, inst.params.x, 0.0), pnl_radii(inst.bounds, inst.radii),
+        ui_to_output(inst.fill), border_out, vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), flags),
+    );
+}
+
+fn corner_arc(d_arc: f32, r: f32, corner_p: vec2<f32>, is_circle: bool) -> f32 {
+    return select(d_arc, max(d_arc, r - shape_norm(max(corner_p, vec2<f32>(0.0)), is_circle)), r > 0.0);
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let flags = in.clip_packed.w;
+    let is_circle = (flags & 1u) != 0u;
+    let half = in.size_and_bw.xy;
+    let size = half * 2.0;
+    let p = in.local_p + half;
+    let q_box = abs(in.local_p) - half;
+    let d_box = length(max(q_box, vec2<f32>(0.0))) + min(max(q_box.x, q_box.y), 0.0);
+    var d_arc = corner_arc(-1e9, in.radii.x, p, is_circle);
+    d_arc = corner_arc(d_arc, in.radii.y, vec2<f32>(size.x - p.x, p.y), is_circle);
+    d_arc = corner_arc(d_arc, in.radii.z, size - p, is_circle);
+    d_arc = corner_arc(d_arc, in.radii.w, vec2<f32>(p.x, size.y - p.y), is_circle);
+    let outer = clamp(0.5 - max(d_box, d_arc), 0.0, 1.0) * clip_cov(in.clip_p, in.clip_packed.xyz, (flags & 2u) != 0u);
+    if outer <= 0.0 { discard; }
+    var out_color = in.fill_out;
+    if (flags & 4u) != 0u {
+        let border_c = in.border_out * (1.0 - clamp(0.5 - (d_arc + in.size_and_bw.z), 0.0, 1.0));
+        out_color = border_c + in.fill_out * (1.0 - border_c.a);
+    }
+    return out_color * outer;
+}
+"#;
+
+const POLYLINE_WGSL: &str = r#"
+struct CapsuleInstance {
+    endpoints: vec4<f32>, radii: vec4<f32>, color_a: vec4<f32>, color_b: vec4<f32>,
+    clip_rect: vec4<f32>, clip_radii: vec4<f32>,
+};
+
+@group(1) @binding(0) var<storage, read> instances: array<CapsuleInstance>;
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) pixel: vec2<f32>,
+    @location(1) clip_p: vec2<f32>,
+    @location(2) @interpolate(flat) endpoints: vec4<f32>,
+    @location(3) @interpolate(flat) radii: vec2<f32>,
+    @location(4) @interpolate(flat) color_a_out: vec4<f32>,
+    @location(5) @interpolate(flat) color_b_out: vec4<f32>,
+    @location(6) @interpolate(flat) clip_packed: vec4<u32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
+    let inst = instances[instance];
+    let c = quad_corner(vertex);
+    let ra = max(inst.radii.x, 0.0);
+    let rb = max(inst.radii.y, 0.0);
+    let ba = inst.endpoints.zw - inst.endpoints.xy;
+    let h = length(ba);
+    let dir = select(vec2<f32>(1.0, 0.0), ba / max(h, 1e-4), h > 1e-4);
+    let pad = max(ra, rb) + 1.5;
+    let pixel = inst.endpoints.xy + dir * mix(-ra - 1.5, h + rb + 1.5, c.x) + vec2<f32>(-dir.y, dir.x) * mix(-pad, pad, c.y);
+    return VertexOut(
+        pixel_to_ndc(pixel), pixel, shape_local(pixel, inst.clip_rect),
+        inst.endpoints, vec2<f32>(ra, rb), ui_to_output(inst.color_a), ui_to_output(inst.color_b),
+        vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), select(0u, 1u, inst.clip_rect.z >= 0.0)),
+    );
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let pa = in.endpoints.xy;
+    let pb = in.endpoints.zw;
+    let ra = in.radii.x;
+    let rb = in.radii.y;
+    let ba = pb - pa;
+    let h = length(ba);
+    var d = 0.0;
+    var t = 0.0;
+    if h <= 1e-4 {
+        d = length(in.pixel - pa) - max(ra, rb);
+    } else if ra - rb >= h {
+        d = length(in.pixel - pa) - ra;
+    } else if rb - ra >= h {
+        d = length(in.pixel - pb) - rb;
+        t = 1.0;
+    } else {
+        let dir = ba / h;
+        let rel = in.pixel - pa;
+        let q = vec2<f32>(abs(dot(rel, vec2<f32>(-dir.y, dir.x))), dot(rel, dir));
+        t = clamp(q.y / h, 0.0, 1.0);
+        let b = (ra - rb) / h;
+        let a = sqrt(max(1.0 - b * b, 0.0));
+        let k = dot(q, vec2<f32>(-b, a));
+        if k < 0.0 { d = length(q) - ra; }
+        else if k > a * h { d = length(q - vec2<f32>(0.0, h)) - rb; }
+        else { d = dot(q, vec2<f32>(a, b)) - ra; }
+    }
+    let cov = aa_cov(d, mix(ra, rb, t)) * clip_cov(in.clip_p, in.clip_packed.xyz, in.clip_packed.w != 0u);
+    if cov <= 0.0 { discard; }
+    return mix(in.color_a_out, in.color_b_out, t) * cov;
+}
+"#;
+
+#[derive(Clone, Copy)]
+pub(crate) enum LazyKind {
+    ShadowSdf = 0,
+    Fill = 1,
+    Stroke = 2,
+    Concave = 3,
+    Polyline = 4,
+}
+
+impl LazyKind {
+    const ALL: [Self; 5] = [Self::ShadowSdf, Self::Fill, Self::Stroke, Self::Concave, Self::Polyline];
+}
+
+struct LazyPipelineSpec<'a> {
+    layout: &'a wgpu::PipelineLayout,
+    shader_prelude: &'a Arc<str>,
+    label: &'static str,
+    body: &'static str,
+    format: wgpu::TextureFormat,
+    cache: Option<&'a wgpu::PipelineCache>,
+}
+
+#[derive(Default)]
+struct LazyPipeline {
+    slot: Arc<OnceLock<wgpu::RenderPipeline>>,
+    prewarm_queued: bool,
+}
+
+impl LazyPipeline {
+    fn get(&self) -> Option<&wgpu::RenderPipeline> { self.slot.get() }
+
+    fn ensure(&self, device: &wgpu::Device, spec: LazyPipelineSpec<'_>) -> &wgpu::RenderPipeline {
+        self.slot.get_or_init(|| compile_premul_pipeline(device, spec))
+    }
+
+    fn enqueue_prewarm(&mut self, device: &wgpu::Device, spec: LazyPipelineSpec<'_>, queue: &mut PrewarmQueue) {
+        if self.prewarm_queued || self.slot.get().is_some() { return; }
+        self.prewarm_queued = true;
+        #[cfg(target_arch = "wasm32")]
+        let _ = (device, spec, queue);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (device, layout, prelude) = (device.clone(), spec.layout.clone(), Arc::clone(spec.shader_prelude));
+            let (label, body, format, cache) = (spec.label, spec.body, spec.format, spec.cache.cloned());
+            let weak = Arc::downgrade(&self.slot);
+            queue.push(move || {
+                let Some(slot) = weak.upgrade() else { return };
+                let _ = slot.get_or_init(|| {
+                    compile_premul_pipeline(&device, LazyPipelineSpec {
+                        layout: &layout, shader_prelude: &prelude, label, body, format, cache: cache.as_ref(),
+                    })
+                });
+            });
+        }
+    }
+}
 
 pub(crate) struct UiPipelines {
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) shader_prelude: Arc<str>,
     pub(crate) saved_cache: Option<wgpu::PipelineCache>,
     layout_storage_only: wgpu::PipelineLayout,
+    layout_fill: wgpu::PipelineLayout,
     pub(crate) globals_layout: wgpu::BindGroupLayout,
     pub(crate) storage_layout: wgpu::BindGroupLayout,
+    pub(crate) vertex_frag_storage_layout: wgpu::BindGroupLayout,
     pub(crate) frag_storage_layout: wgpu::BindGroupLayout,
     pub(crate) tex_sampler_layout: wgpu::BindGroupLayout,
     pub(crate) glyph_atlas_layout: wgpu::BindGroupLayout,
@@ -1177,13 +1327,88 @@ pub(crate) struct UiPipelines {
     pub(crate) punch_hole: wgpu::RenderPipeline,
     pub(crate) scissor_clear: wgpu::RenderPipeline,
     pub(crate) window_corner_mask: wgpu::RenderPipeline,
-    shadow_sdf: Arc<OnceLock<wgpu::RenderPipeline>>,
-    shadow_sdf_prewarm_queued: bool,
+    lazy: [LazyPipeline; 5],
     pub(crate) shadow_mask: wgpu::RenderPipeline,
     pub(crate) glass: wgpu::RenderPipeline,
     pub(crate) glass_interior: wgpu::RenderPipeline,
     pub(crate) glyph: wgpu::RenderPipeline,
     pub(crate) image: wgpu::RenderPipeline,
+}
+
+fn storage_bgl(device: &wgpu::Device, label: &str, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    })
+}
+
+fn tex_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+fn pipe_layout(device: &wgpu::Device, label: &str, layouts: &[Option<&wgpu::BindGroupLayout>]) -> wgpu::PipelineLayout {
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: layouts,
+        immediate_size: 0,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_render_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    vs: &str,
+    fs: &str,
+    target_format: wgpu::TextureFormat,
+    blend: wgpu::BlendState,
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState { module, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format: target_format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache,
+    })
 }
 
 impl UiPipelines {
@@ -1204,368 +1429,93 @@ impl UiPipelines {
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(
-                        std::mem::size_of::<GlobalsUniform>() as u64,
-                    ),
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<GlobalsUniform>() as u64),
                 },
                 count: None,
             }],
         });
-
-        let storage_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ui instance storage layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
+        let storage_layout = storage_bgl(device, "ui instance storage layout", wgpu::ShaderStages::VERTEX);
+        let vertex_frag_storage_layout = storage_bgl(device, "ui vertex fragment storage layout", wgpu::ShaderStages::VERTEX_FRAGMENT);
+        let frag_storage_layout = storage_bgl(device, "ui fragment storage layout", wgpu::ShaderStages::FRAGMENT);
+        let tex_sampler_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui texture sampler layout"),
+            entries: &[tex_entry(0), sampler_entry(1)],
+        });
+        let glyph_atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ui glyph atlas layout"),
+            entries: &[tex_entry(0), tex_entry(1), sampler_entry(2)],
         });
 
-        let frag_storage_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("ui fragment storage layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
+        let layout_storage_only = pipe_layout(device, "ui storage pipeline layout", &[Some(&globals_layout), Some(&storage_layout)]);
+        let layout_fill = pipe_layout(device, "ui fill pipeline layout", &[Some(&globals_layout), Some(&vertex_frag_storage_layout)]);
+        let layout_textured = pipe_layout(device, "ui textured pipeline layout", &[Some(&globals_layout), Some(&storage_layout), Some(&tex_sampler_layout)]);
+        let layout_glyph = pipe_layout(device, "ui glyph pipeline layout", &[Some(&globals_layout), Some(&storage_layout), Some(&glyph_atlas_layout)]);
+        let layout_clear = pipe_layout(device, "ui scissor clear layout", &[]);
+        let layout_globals_only = pipe_layout(device, "ui globals only layout", &[Some(&globals_layout)]);
 
-        let tex_sampler_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("ui texture sampler layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
-
-        let glyph_atlas_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("ui glyph atlas layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
-
-        let layout_storage_only =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("ui storage pipeline layout"),
-                bind_group_layouts: &[Some(&globals_layout), Some(&storage_layout)],
-                immediate_size: 0,
-            });
-        let layout_textured = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ui textured pipeline layout"),
-            bind_group_layouts: &[
-                Some(&globals_layout),
-                Some(&storage_layout),
-                Some(&tex_sampler_layout),
-            ],
-            immediate_size: 0,
-        });
-        let layout_glyph = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ui glyph pipeline layout"),
-            bind_group_layouts: &[
-                Some(&globals_layout),
-                Some(&storage_layout),
-                Some(&glyph_atlas_layout),
-            ],
-            immediate_size: 0,
-        });
-        let layout_clear = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ui scissor clear layout"),
-            bind_group_layouts: &[],
-            immediate_size: 0,
-        });
-        let layout_globals_only = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("ui globals only layout"),
-            bind_group_layouts: &[Some(&globals_layout)],
-            immediate_size: 0,
-        });
-
-        let build_module = |label: &str, body: &str| {
-            let source = format!("{prelude}\n{body}");
+        let shader = |label: &str, source: String| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             })
         };
-        let build_light_module = |label: &str, body: &str| {
-            let source = format!("{color}\n{body}");
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            })
+        let make = |label: &str, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, vs: &str, fs: &str, blend: wgpu::BlendState| {
+            create_render_pipeline(device, label, layout, module, vs, fs, format, blend, cache)
         };
-
-        let make_pipeline_with_format = |label: &str,
-                                         layout: &wgpu::PipelineLayout,
-                                         module: &wgpu::ShaderModule,
-                                         vs: &str,
-                                         fs: &str,
-                                         target_format: wgpu::TextureFormat,
-                                         blend: wgpu::BlendState| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some(vs),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache,
-            })
-        };
-        let make_pipeline = |label: &str,
-                             layout: &wgpu::PipelineLayout,
-                             module: &wgpu::ShaderModule,
-                             vs: &str,
-                             fs: &str,
-                             blend: wgpu::BlendState| {
-            make_pipeline_with_format(label, layout, module, vs, fs, format, blend)
-        };
-
         let premul = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+
         let compile_group_a = || {
-            let quad_module = build_module("ui quad_sdf", QUAD_SDF_WGSL);
-            let quad_sdf = make_pipeline(
-                "ui quad_sdf",
-                &layout_storage_only,
-                &quad_module,
-                "vs_main",
-                "fs_main",
-                premul,
-            );
-            let quad_solid_module = build_light_module("ui quad_solid", QUAD_SOLID_WGSL);
-            let quad_solid = make_pipeline(
-                "ui quad_solid",
-                &layout_storage_only,
-                &quad_solid_module,
-                "vs_solid",
-                "fs_solid",
-                premul,
-            );
-            let quad_solid_opaque = make_pipeline(
-                "ui quad_solid_opaque",
-                &layout_storage_only,
-                &quad_solid_module,
-                "vs_solid",
-                "fs_solid",
-                wgpu::BlendState::REPLACE,
-            );
-            let punch_hole_module = build_module("ui punch_hole", PUNCH_HOLE_WGSL);
-            let punch_hole = make_pipeline(
-                "ui punch_hole",
-                &layout_storage_only,
-                &punch_hole_module,
-                "vs_punch",
-                "fs_punch",
-                wgpu::BlendState::REPLACE,
-            );
-            let clear_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("ui scissor_clear"),
-                source: wgpu::ShaderSource::Wgsl(SCISSOR_CLEAR_WGSL.into()),
-            });
-            let scissor_clear = make_pipeline(
-                "ui scissor_clear",
-                &layout_clear,
-                &clear_module,
-                "vs_clear",
-                "fs_clear",
-                wgpu::BlendState::REPLACE,
-            );
-            let corner_mask_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("ui window_corner_mask"),
-                source: wgpu::ShaderSource::Wgsl(WINDOW_CORNER_MASK_WGSL.into()),
-            });
-            let corner_mask_blend = wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::SrcAlpha,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::Zero,
-                    dst_factor: wgpu::BlendFactor::SrcAlpha,
-                    operation: wgpu::BlendOperation::Add,
-                },
+            let quad_mod = shader("ui quad_sdf", format!("{prelude}\n{QUAD_SDF_WGSL}"));
+            let quad_sdf = make("ui quad_sdf", &layout_storage_only, &quad_mod, "vs_main", "fs_main", premul);
+            let solid_mod = shader("ui quad_solid", format!("{color}\n{QUAD_SOLID_WGSL}"));
+            let quad_solid = make("ui quad_solid", &layout_storage_only, &solid_mod, "vs_solid", "fs_solid", premul);
+            let quad_solid_opaque = make("ui quad_solid_opaque", &layout_storage_only, &solid_mod, "vs_solid", "fs_solid", wgpu::BlendState::REPLACE);
+            let punch_mod = shader("ui punch_hole", format!("{prelude}\n{PUNCH_HOLE_WGSL}"));
+            let punch_hole = make("ui punch_hole", &layout_storage_only, &punch_mod, "vs_punch", "fs_punch", wgpu::BlendState::REPLACE);
+            let clear_mod = shader("ui scissor_clear", SCISSOR_CLEAR_WGSL.to_owned());
+            let scissor_clear = make("ui scissor_clear", &layout_clear, &clear_mod, "vs_clear", "fs_clear", wgpu::BlendState::REPLACE);
+            let corner_mod = shader("ui window_corner_mask", WINDOW_CORNER_MASK_WGSL.to_owned());
+            let mul_src_alpha = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::SrcAlpha,
+                operation: wgpu::BlendOperation::Add,
             };
-            let window_corner_mask = make_pipeline(
-                "ui window_corner_mask",
-                &layout_globals_only,
-                &corner_mask_module,
-                "vs_window_corner",
-                "fs_window_corner",
-                corner_mask_blend,
-            );
-            let image_module = build_module("ui image", IMAGE_WGSL);
-            let image = make_pipeline(
-                "ui image",
-                &layout_textured,
-                &image_module,
-                "vs_main",
-                "fs_main",
-                premul,
-            );
-            (
-                quad_sdf,
-                quad_solid,
-                quad_solid_opaque,
-                punch_hole,
-                scissor_clear,
-                window_corner_mask,
-                image,
-            )
+            let window_corner_mask = make("ui window_corner_mask", &layout_globals_only, &corner_mod, "vs_window_corner", "fs_window_corner", wgpu::BlendState { color: mul_src_alpha, alpha: mul_src_alpha });
+            let img_mod = shader("ui image", format!("{prelude}\n{IMAGE_WGSL}"));
+            let image = make("ui image", &layout_textured, &img_mod, "vs_main", "fs_main", premul);
+            (quad_sdf, quad_solid, quad_solid_opaque, punch_hole, scissor_clear, window_corner_mask, image)
         };
         let compile_group_b = || {
-            let shadow_module = build_module("ui shadow_sdf", SHADOW_SDF_WGSL);
-            let shadow_mask = make_pipeline_with_format(
-                "ui shadow_mask",
-                &layout_storage_only,
-                &shadow_module,
-                "vs_main",
-                "fs_mask",
-                wgpu::TextureFormat::R8Unorm,
-                wgpu::BlendState::REPLACE,
-            );
-            let glass_module = build_module("ui glass", GLASS_WGSL);
-            let glass = make_pipeline(
-                "ui glass",
-                &layout_textured,
-                &glass_module,
-                "vs_main",
-                "fs_main",
-                premul,
-            );
-            let glass_interior_module =
-                build_light_module("ui glass_interior", GLASS_INTERIOR_WGSL);
-            let glass_interior = make_pipeline(
-                "ui glass_interior",
-                &layout_textured,
-                &glass_interior_module,
-                "vs_interior",
-                "fs_interior",
-                premul,
-            );
-            let glyph_module = build_module("ui glyph", GLYPH_WGSL);
-            let glyph = make_pipeline(
-                "ui glyph",
-                &layout_glyph,
-                &glyph_module,
-                "vs_main",
-                "fs_main",
-                premul,
-            );
+            let shadow_mod = shader("ui shadow_sdf", format!("{prelude}\n{SHADOW_SDF_WGSL}"));
+            let shadow_mask = create_render_pipeline(device, "ui shadow_mask", &layout_storage_only, &shadow_mod, "vs_main", "fs_mask", wgpu::TextureFormat::R8Unorm, wgpu::BlendState::REPLACE, cache);
+            let glass_mod = shader("ui glass", format!("{prelude}\n{GLASS_WGSL}"));
+            let glass = make("ui glass", &layout_textured, &glass_mod, "vs_main", "fs_main", premul);
+            let glass_int_mod = shader("ui glass_interior", format!("{color}\n{GLASS_INTERIOR_WGSL}"));
+            let glass_interior = make("ui glass_interior", &layout_textured, &glass_int_mod, "vs_interior", "fs_interior", premul);
+            let glyph_mod = shader("ui glyph", format!("{prelude}\n{GLYPH_WGSL}"));
+            let glyph = make("ui glyph", &layout_glyph, &glyph_mod, "vs_main", "fs_main", premul);
             (shadow_mask, glass, glass_interior, glyph)
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let (
-            (
-                quad_sdf,
-                quad_solid,
-                quad_solid_opaque,
-                punch_hole,
-                scissor_clear,
-                window_corner_mask,
-                image,
-            ),
-            (shadow_mask, glass, glass_interior, glyph),
-        ) = std::thread::scope(|scope| {
+        let (group_a, group_b) = std::thread::scope(|scope| {
             let handle = scope.spawn(compile_group_b);
-            let a = compile_group_a();
-            let b = handle.join().expect("ui shader compile worker panicked");
-            (a, b)
+            (compile_group_a(), handle.join().expect("ui shader compile worker panicked"))
         });
-
         #[cfg(target_arch = "wasm32")]
-        let (
-            (
-                quad_sdf,
-                quad_solid,
-                quad_solid_opaque,
-                punch_hole,
-                scissor_clear,
-                window_corner_mask,
-                image,
-            ),
-            (shadow_mask, glass, glass_interior, glyph),
-        ) = (compile_group_a(), compile_group_b());
+        let (group_a, group_b) = (compile_group_a(), compile_group_b());
+        let (quad_sdf, quad_solid, quad_solid_opaque, punch_hole, scissor_clear, window_corner_mask, image) = group_a;
+        let (shadow_mask, glass, glass_interior, glyph) = group_b;
 
         Self {
             format,
             shader_prelude: Arc::from(prelude),
             saved_cache: cache.cloned(),
             layout_storage_only,
+            layout_fill,
             globals_layout,
             storage_layout,
+            vertex_frag_storage_layout,
             frag_storage_layout,
             tex_sampler_layout,
             glyph_atlas_layout,
@@ -1575,8 +1525,7 @@ impl UiPipelines {
             punch_hole,
             scissor_clear,
             window_corner_mask,
-            shadow_sdf: Arc::new(OnceLock::new()),
-            shadow_sdf_prewarm_queued: false,
+            lazy: std::array::from_fn(|_| LazyPipeline::default()),
             shadow_mask,
             glass,
             glass_interior,
@@ -1585,97 +1534,75 @@ impl UiPipelines {
         }
     }
 
-    pub(crate) fn enqueue_shadow_sdf_prewarm(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &mut PrewarmQueue,
-    ) {
-        if self.shadow_sdf_prewarm_queued || self.shadow_sdf.get().is_some() {
-            return;
-        }
-        self.shadow_sdf_prewarm_queued = true;
-
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (device, queue);
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let device = device.clone();
-            let layout = self.layout_storage_only.clone();
-            let prelude = Arc::clone(&self.shader_prelude);
-            let format = self.format;
-            let cache = self.saved_cache.clone();
-            let weak = Arc::downgrade(&self.shadow_sdf);
-            queue.push(move || {
-                let Some(slot) = weak.upgrade() else {
-                    return;
-                };
-                let _ = slot.get_or_init(|| {
-                    compile_shadow_sdf(&device, &layout, &prelude, format, cache.as_ref())
-                });
-            });
+    fn lazy_spec(&self, kind: LazyKind) -> LazyPipelineSpec<'_> {
+        let (layout, label, body) = match kind {
+            LazyKind::ShadowSdf => (&self.layout_storage_only, "ui shadow_sdf", SHADOW_SDF_WGSL),
+            LazyKind::Fill => (&self.layout_fill, "ui fill", FILL_WGSL),
+            LazyKind::Stroke => (&self.layout_storage_only, "ui stroke", STROKE_WGSL),
+            LazyKind::Concave => (&self.layout_storage_only, "ui concave", CONCAVE_WGSL),
+            LazyKind::Polyline => (&self.layout_storage_only, "ui polyline", POLYLINE_WGSL),
+        };
+        LazyPipelineSpec {
+            layout,
+            shader_prelude: &self.shader_prelude,
+            label,
+            body,
+            format: self.format,
+            cache: self.saved_cache.as_ref(),
         }
     }
 
-    pub(crate) fn ensure_shadow_sdf(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.shadow_sdf.get_or_init(|| {
-            compile_shadow_sdf(
-                device,
-                &self.layout_storage_only,
-                &self.shader_prelude,
-                self.format,
-                self.saved_cache.as_ref(),
-            )
-        })
+    pub(crate) fn enqueue_lazy_prewarms(&mut self, device: &wgpu::Device, queue: &mut PrewarmQueue) {
+        for kind in LazyKind::ALL {
+            let (layout, label, body) = match kind {
+                LazyKind::ShadowSdf => (&self.layout_storage_only, "ui shadow_sdf", SHADOW_SDF_WGSL),
+                LazyKind::Fill => (&self.layout_fill, "ui fill", FILL_WGSL),
+                LazyKind::Stroke => (&self.layout_storage_only, "ui stroke", STROKE_WGSL),
+                LazyKind::Concave => (&self.layout_storage_only, "ui concave", CONCAVE_WGSL),
+                LazyKind::Polyline => (&self.layout_storage_only, "ui polyline", POLYLINE_WGSL),
+            };
+            let spec = LazyPipelineSpec {
+                layout,
+                shader_prelude: &self.shader_prelude,
+                label,
+                body,
+                format: self.format,
+                cache: self.saved_cache.as_ref(),
+            };
+            self.lazy[kind as usize].enqueue_prewarm(device, spec, queue);
+        }
     }
 
-    pub(crate) fn shadow_sdf(&self) -> Option<&wgpu::RenderPipeline> {
-        self.shadow_sdf.get()
+    pub(crate) fn lazy_ready(&self) -> bool {
+        self.lazy.iter().all(|p| p.get().is_some())
+    }
+
+    pub(crate) fn ensure_lazy(&self, device: &wgpu::Device, kind: LazyKind) -> &wgpu::RenderPipeline {
+        self.lazy[kind as usize].ensure(device, self.lazy_spec(kind))
+    }
+
+    pub(crate) fn lazy(&self, kind: LazyKind) -> Option<&wgpu::RenderPipeline> {
+        self.lazy[kind as usize].get()
     }
 }
 
-fn compile_shadow_sdf(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    shader_prelude: &str,
-    format: wgpu::TextureFormat,
-    cache: Option<&wgpu::PipelineCache>,
-) -> wgpu::RenderPipeline {
-    let source = format!("{shader_prelude}\n{SHADOW_SDF_WGSL}");
+fn compile_premul_pipeline(device: &wgpu::Device, spec: LazyPipelineSpec<'_>) -> wgpu::RenderPipeline {
+    let source = format!("{}\n{}", spec.shader_prelude, spec.body);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("ui shadow_sdf"),
+        label: Some(spec.label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("ui shadow_sdf"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache,
-    })
+    create_render_pipeline(
+        device,
+        spec.label,
+        spec.layout,
+        &module,
+        "vs_main",
+        "fs_main",
+        spec.format,
+        wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        spec.cache,
+    )
 }
 
 #[cfg(test)]
@@ -1705,6 +1632,10 @@ mod tests {
                 QUAD_SDF_WGSL,
                 SHADOW_SDF_WGSL,
                 GLASS_WGSL,
+                FILL_WGSL,
+                STROKE_WGSL,
+                CONCAVE_WGSL,
+                POLYLINE_WGSL,
                 GLYPH_WGSL,
                 IMAGE_WGSL,
             ] {

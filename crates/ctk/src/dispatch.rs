@@ -2,7 +2,7 @@ use accesskit::NodeId;
 use ctk_scene::TransformId;
 
 use crate::motion::ScrollFlingAnim;
-use crate::sliders::ScrollAreaKey;
+use crate::widget::scrollbar::ScrollAreaKey;
 
 pub const DEFAULT_DRAG_SLOP: f32 = 6.0;
 pub const DEFAULT_DOUBLE_CLICK_NS: u64 = 350_000_000;

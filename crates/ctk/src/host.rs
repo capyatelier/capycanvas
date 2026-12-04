@@ -11,9 +11,9 @@ use crate::glass::GlassOwnership;
 use crate::hit::{MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset};
 use crate::interaction::Interaction;
 use crate::motion::{AnimTarget, CompositorMotionState, DirectScrollTarget};
-use crate::popup::{PopupItemSpec, PopupStack};
-use crate::sliders::{ScrollAreaKey, ScrollBinding};
-use crate::style::PopupStyle;
+use crate::overlay::stack::{PopupItemSpec, PopupStack};
+use crate::style::{MenuStyle, TooltipStyle};
+use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding};
 use crate::window_chrome::{
     WindowChromeInteraction, WindowChromeState, WindowCommand, WindowControlButton,
     resolve_window_control_states,
@@ -188,11 +188,12 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_hover<C: Component<Key = O, Target = T>, Msg>(
         &mut self, components: &mut Components<C>, has_active_drag: bool, pos: Option<[f32; 2]>,
-        scrolls: &[ScrollHitOffset], style: &PopupStyle, now_ns: u64,
+        scrolls: &[ScrollHitOffset], style: &TooltipStyle, now_ns: u64,
         tooltip_for: impl FnOnce(&T) -> Option<String>,
     ) -> WindowOutcome<Msg> where O: Clone + PartialEq, T: Clone + PartialEq {
         let mut out = WindowOutcome::default();
         let prev_wc = self.window_control_states(components);
+        let prev_hover_owner = components.hovered().map(|(k, _)| k.clone());
         let hover_changed = if self.popups.menu().is_none() {
             let next_hover = pos.filter(|_| !has_active_drag)
                 .and_then(|pt| self.hits.hit_test_owned(pt).map(|(_, o, t, _)| (o, t.clone())));
@@ -200,10 +201,14 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         } else {
             components.clear_hover_if(|k, _| k != &self.popup_key)
         };
+        let next_hover_owner = components.hovered().map(|(k, _)| k.clone());
         if self.window_control_states(components) != prev_wc {
             out.needs_rebuild = true;
             self.pending_full_redraw = true;
-        } else if hover_changed {
+        } else if hover_changed
+            && (prev_hover_owner.as_ref().is_some_and(|k| components.owner_uses_interaction(k))
+                || next_hover_owner.as_ref().is_some_and(|k| components.owner_uses_interaction(k)))
+        {
             out.needs_rebuild = true;
         }
         let Some(pt) = pos.filter(|_| self.popups.menu().is_none() && !has_active_drag) else {
@@ -263,7 +268,7 @@ pub fn cancel_active_capture<C, S, PK, PM, G>(
 #[allow(clippy::too_many_arguments)]
 pub fn open_menu_popup<C, S, PK, PM, G>(
     components: &mut Components<C>, state: &mut S, key: PK, title: String,
-    sections: Vec<Vec<PopupItemSpec<PM>>>, anchor: Rect, style: &PopupStyle, input_ns: u64,
+    sections: Vec<Vec<PopupItemSpec<PM>>>, anchor: Rect, style: &MenuStyle, input_ns: u64,
     make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
 ) -> bool where C: Component, C::Target: Clone + PartialEq, G: Copy + Eq + Hash,
         S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>> {

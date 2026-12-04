@@ -13,7 +13,7 @@ use crate::host::{CapyCtx, CapyEventCtx, HostState};
 use crate::panel_ctx::resolve_slider_position;
 use crate::panels::AppMsg;
 use crate::panels::brushes::tool_set_list;
-use crate::theme::CAPY_TOKENS;
+use layer_ui_kit::CAPY_METRICS;
 
 use super::{
     BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, COLUMN_DRAWER_BASE, LAYER_DELETE_NODE_ID,
@@ -59,7 +59,7 @@ pub(crate) fn emit_drawer(key: u32, ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<Co
             _ => None,
         }));
     let Some((drawer, drawer_id)) = found else { return; };
-    if resolve_drawer_placement(drawer, &snap.layout.workspace.layout, state.last_viewport, &CAPY_TOKENS).is_none() || !tree.contains(drawer_id) { return; }
+    if resolve_drawer_placement(drawer, &snap.layout.workspace.layout, state.last_viewport, &CAPY_METRICS).is_none() || !tree.contains(drawer_id) { return; }
     for &panel in drawer.columns.iter().flatten() {
         tree.emit_keyed(ComponentKey::Panel(panel), |t| emit_panel_content(ctx, t, snap, panel, drawer_id));
     }

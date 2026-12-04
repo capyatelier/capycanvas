@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use ctk_scene::IconId;
 use etagere::{AtlasAllocator, size2};
 use resvg::tiny_skia;
 use resvg::usvg;
@@ -25,6 +26,10 @@ const WINDOW_CONTROL_ICONS: &[(&str, &str)] = &[
 
 pub trait IconSet: Send + Sync + 'static {
     fn svg(&self, name: &str) -> Option<&'static str>;
+
+    fn svg_for_id(&self, icon: IconId) -> Option<&'static str> {
+        self.svg(icon.as_str())
+    }
 }
 
 fn window_control_svg(name: &str) -> Option<&'static str> {
@@ -40,9 +45,9 @@ pub(crate) struct IconEntry {
     height: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct IconKey {
-    name: &'static str,
+    icon: IconId,
     size_px: u32,
 }
 
@@ -99,11 +104,11 @@ impl IconAtlas {
     pub(crate) fn get_or_rasterize(
         &mut self,
         queue: &wgpu::Queue,
-        name: &'static str,
+        icon: IconId,
         size_px: u32,
     ) -> Option<IconEntry> {
         let size_px = size_px.clamp(1, 256);
-        let key = IconKey { name, size_px };
+        let key = IconKey { icon, size_px };
         if let Some(&entry) = self.entries.get(&key) {
             return Some(entry);
         }
@@ -111,8 +116,8 @@ impl IconAtlas {
         let svg_src = self
             .icons
             .as_ref()
-            .and_then(|icons| icons.svg(name))
-            .or_else(|| window_control_svg(name))?;
+            .and_then(|icons| icons.svg_for_id(icon))
+            .or_else(|| window_control_svg(icon.as_str()))?;
         let normalized = svg_src.replace("currentColor", "#ffffff");
         let options = usvg::Options::default();
         let tree = usvg::Tree::from_str(&normalized, &options).ok()?;

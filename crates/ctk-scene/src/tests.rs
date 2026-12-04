@@ -302,3 +302,288 @@ fn scene_copy_shares_immutable_display_list_and_resolves_out_of_order_trees() {
     assert!(Arc::ptr_eq(&base.display_list, &working.display_list));
     assert_eq!(working.transforms.world_offset(child_tx), [105.0, 60.0]);
 }
+
+#[test]
+fn clip_tree_mutations_allocator_and_damage_diff() {
+    use crate::ClipIdAllocator;
+
+    let mut alloc = ClipIdAllocator::new();
+    let c0 = alloc.alloc();
+    let c1 = alloc.alloc();
+    assert_eq!(alloc.slot_count(), 2);
+
+    let mut clips = ClipTree::new();
+    alloc.seed_tree(&mut clips);
+    assert_eq!(clips.len(), 2);
+
+    clips.set_node(
+        c0,
+        ClipNode {
+            parent: None,
+            rect: Rect::new(10.0, 20.0, 100.0, 80.0),
+            radii: Radii::uniform(8.0),
+            transform: TransformId::ROOT,
+        },
+    );
+    clips.set_bounds(c1, Rect::new(200.0, 40.0, 60.0, 60.0), Radii::uniform(4.0));
+
+    let transforms = TransformTree::new();
+    let viewport = [400, 400];
+    let mut tracker = DamageTracker::new();
+    let mut dirty = Vec::new();
+
+    assert!(!tracker.diff_clips(&clips, &transforms, 1.0, viewport, &mut dirty));
+    assert!(dirty.is_empty());
+
+    assert!(!tracker.diff_clips(&clips, &transforms, 1.0, viewport, &mut dirty));
+    assert!(dirty.is_empty());
+
+    clips.set_bounds(c0, Rect::new(10.0, 20.0, 140.0, 120.0), Radii::uniform(12.0));
+    assert!(tracker.diff_clips(&clips, &transforms, 1.0, viewport, &mut dirty));
+    assert_eq!(dirty.len(), 1);
+    assert!(dirty[0].x <= 8 && dirty[0].max_x() >= 152 && dirty[0].max_y() >= 142);
+
+    dirty.clear();
+    clips.set_radii(c1, Radii::uniform(16.0));
+    assert!(tracker.diff_clips(&clips, &transforms, 1.0, viewport, &mut dirty));
+    assert_eq!(dirty.len(), 1);
+    assert!(dirty[0].x <= 198 && dirty[0].max_x() >= 262);
+
+    let mut cloned = ClipTree::new();
+    cloned.copy_from(&clips);
+    assert_eq!(cloned, clips);
+
+    dirty.clear();
+    assert!(!tracker.diff_clips(&cloned, &transforms, 1.0, viewport, &mut dirty));
+    assert!(dirty.is_empty());
+}
+
+#[test]
+fn custom_params_round_trip_type_safety_and_equality() {
+    use crate::{CustomParamData, CustomParams, ParamReader, ParamWriter};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct KnobParams {
+        angle: f32,
+        segments: u32,
+        mode: u8,
+    }
+
+    impl CustomParamData for KnobParams {
+        fn encode_params(&self, dst: &mut [u8]) -> usize {
+            let mut w = ParamWriter::new(dst);
+            w.write_f32(self.angle);
+            w.write_u32(self.segments);
+            w.write_u8(self.mode);
+            w.finish()
+        }
+
+        fn decode_params(src: &[u8]) -> Option<Self> {
+            let mut r = ParamReader::new(src);
+            Some(Self {
+                angle: r.read_f32()?,
+                segments: r.read_u32()?,
+                mode: r.read_u8()?,
+            })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct OtherParams(f32);
+
+    impl CustomParamData for OtherParams {
+        fn encode_params(&self, dst: &mut [u8]) -> usize {
+            let mut w = ParamWriter::new(dst);
+            w.write_f32(self.0);
+            w.finish()
+        }
+
+        fn decode_params(src: &[u8]) -> Option<Self> {
+            Some(Self(ParamReader::new(src).read_f32()?))
+        }
+    }
+
+    assert!(CustomParams::EMPTY.is_empty());
+    assert_eq!(CustomParams::EMPTY.decode::<KnobParams>(), None);
+
+    let val = KnobParams {
+        angle: 1.75,
+        segments: 12,
+        mode: 3,
+    };
+    let a = CustomParams::encode(&val);
+    let b = CustomParams::encode(&val);
+    assert_eq!(a, b);
+    assert_eq!(a.len(), 9);
+    assert_eq!(a.decode::<KnobParams>(), Some(val));
+    assert_eq!(a.decode::<OtherParams>(), None);
+    assert_eq!(a.content_hash(), b.content_hash());
+}
+
+#[test]
+fn icon_id_interns_and_matches_static_ids() {
+    use std::collections::HashSet;
+    use crate::IconId;
+
+    let static_id = IconId::from_static("window-minimize");
+    let dynamic_name = format!("{}-{}", "window", "minimize");
+    let interned_a = IconId::intern(&dynamic_name);
+    let interned_b = IconId::intern(&dynamic_name);
+
+    assert_eq!(static_id, interned_a);
+    assert_eq!(interned_a, interned_b);
+    assert!(std::ptr::eq(
+        interned_a.as_str().as_ptr(),
+        interned_b.as_str().as_ptr()
+    ));
+
+    let mut set = HashSet::new();
+    set.insert(static_id);
+    assert!(set.contains(&interned_a));
+
+    let unique = IconId::intern("custom-dynamic-brush-42");
+    assert_eq!(unique.as_str(), "custom-dynamic-brush-42");
+    assert_ne!(unique, static_id);
+}
+
+#[test]
+fn text_measure_cache_deduplicates_by_full_style_and_bounds() {
+    use crate::{FontFamilyKind, TextMeasureCache, TextMeasureRequest, TextMeasurer, TextStyle};
+
+    struct CountingMeasurer {
+        calls: usize,
+    }
+
+    impl TextMeasurer for CountingMeasurer {
+        fn measure(&mut self, text: &str, font_size: f32, _font_weight: f32, _max_width: Option<f32>) -> Size {
+            self.calls += 1;
+            Size::new(text.len() as f32 * font_size * 0.5, font_size * 1.2)
+        }
+
+        fn measure_styled(&mut self, req: TextMeasureRequest<'_>) -> Size {
+            self.calls += 1;
+            let fam_scale = match req.style.family {
+                FontFamilyKind::SansSerif => 0.5,
+                FontFamilyKind::Monospace => 0.6,
+                FontFamilyKind::Serif => 0.55,
+            };
+            let lh = req.style.line_height.unwrap_or(1.2);
+            Size::new(
+                req.text.len() as f32 * req.style.font_size * fam_scale,
+                req.style.font_size * lh,
+            )
+        }
+    }
+
+    let mut measurer = CountingMeasurer { calls: 0 };
+    let mut cache = TextMeasureCache::with_capacity(8);
+
+    let sans = TextStyle::new(14.0);
+    let req1 = TextMeasureRequest::new("1234", sans);
+    let s1 = cache.measure(&mut measurer, req1);
+    let s1_again = cache.measure(&mut measurer, req1);
+    assert_eq!(s1, s1_again);
+    assert_eq!(measurer.calls, 1);
+
+    let mono = sans.with_family(FontFamilyKind::Monospace).with_tabular_nums(true);
+    let s2 = cache.measure(&mut measurer, TextMeasureRequest::new("1234", mono));
+    assert_ne!(s1, s2);
+    assert_eq!(measurer.calls, 2);
+
+    let tall = sans.with_line_height(Some(2.0));
+    let s3 = cache.measure(&mut measurer, TextMeasureRequest::new("1234", tall));
+    assert!(s3.height > s1.height);
+    assert_eq!(measurer.calls, 3);
+}
+
+#[test]
+fn new_draw_cmd_world_bounds_and_gradient_helpers() {
+    use std::sync::Arc;
+    use crate::{FillQuad, FillStyle, GradientStop, GradientStops, PolylineVertex, ShadowCutout, StrokeAlign};
+
+    let transforms = TransformTree::new();
+
+    let stops = GradientStops::from_slice(&[
+        GradientStop::new(1.0, [0.0, 0.0, 1.0, 1.0]),
+        GradientStop::new(0.0, [1.0, 0.0, 0.0, 1.0]),
+        GradientStop::new(0.5, [0.0, 1.0, 0.0, 1.0]),
+    ]);
+    assert_eq!(stops.len(), 3);
+    assert_eq!(stops.as_slice()[0].offset, 0.0);
+    assert_eq!(stops.as_slice()[1].offset, 0.5);
+    assert_eq!(stops.as_slice()[2].offset, 1.0);
+
+    let fill_cmd = DrawCmd::FillQuad(Box::new(FillQuad {
+        rect: Rect::new(10.0, 20.0, 100.0, 40.0),
+        radii: Radii::uniform(6.0),
+        shape: ShapeKind::Squircle,
+        fill: FillStyle::linear_angle(0.0, stops),
+        border_color: [0.0; 4],
+        border_width: 0.0,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    }));
+    assert_eq!(fill_cmd.world_bounds(&transforms), Rect::new(10.0, 20.0, 100.0, 40.0));
+
+    let stroke_out = DrawCmd::StrokeQuad {
+        rect: Rect::new(20.0, 20.0, 40.0, 40.0),
+        radii: Radii::uniform(4.0),
+        shape: ShapeKind::Squircle,
+        color: [1.0; 4],
+        width: 3.0,
+        offset: 2.0,
+        align: StrokeAlign::Outside,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    assert_eq!(stroke_out.world_bounds(&transforms), Rect::new(15.0, 15.0, 50.0, 50.0));
+
+    let ring = DrawCmd::RingArc {
+        center: [50.0, 50.0],
+        radius: 20.0,
+        thickness: 4.0,
+        start_angle: 0.0,
+        sweep_angle: std::f32::consts::PI,
+        round_caps: true,
+        align: StrokeAlign::Outside,
+        color: [1.0; 4],
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    assert_eq!(ring.world_bounds(&transforms), Rect::new(26.0, 26.0, 48.0, 48.0));
+
+    let poly = DrawCmd::Polyline {
+        vertices: Arc::from([
+            PolylineVertex::new([10.0, 20.0], 4.0, [1.0; 4]),
+            PolylineVertex::new([110.0, 60.0], 12.0, [1.0; 4]),
+        ]),
+        closed: false,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    assert_eq!(poly.world_bounds(&transforms), Rect::new(8.0, 18.0, 108.0, 48.0));
+
+    let shadow = DrawCmd::ShadowSdf {
+        rect: Rect::new(40.0, 40.0, 50.0, 50.0),
+        radii: Radii::uniform(8.0),
+        shape: ShapeKind::Squircle,
+        color: [0.0, 0.0, 0.0, 0.3],
+        offset: [0.0, 0.0],
+        blur_radius: 4.0,
+        spread: 6.0,
+        cutout: Some(ShadowCutout {
+            rect: Rect::new(30.0, 40.0, 20.0, 50.0),
+            radii: Radii::ZERO,
+            shape: ShapeKind::Squircle,
+        }),
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    let sb = shadow.world_bounds(&transforms);
+    assert_eq!(sb, Rect::new(22.0, 22.0, 86.0, 86.0));
+}

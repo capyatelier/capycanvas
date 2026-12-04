@@ -1,0 +1,32 @@
+pub mod dialog;
+pub mod menu;
+pub mod stack;
+pub mod toast;
+pub mod tooltip;
+
+use std::sync::Arc;
+use ctk_scene::{EffectTree, HitRegionBuilder, Rect, SceneTransaction, ScrollTree, TransformTree};
+use crate::interaction::InteractionSnapshot;
+use crate::paint::PaintCtx;
+use crate::retained::SubtreeBuilder;
+
+pub use dialog::{ActionBar, ActionBarItem, ModalDialog, ModalDialogButton, SearchDialog, SearchDialogIds};
+pub use menu::MenuPopup;
+pub use stack::{PopupA11yIds, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupStack};
+pub use toast::{ToastBanner, toast_banner_rect};
+pub use tooltip::TooltipPopup;
+
+pub(crate) fn popup_scene(logical_size: [u32; 2], scale: f32, paint: impl FnOnce(&mut PaintCtx<'_, (), ()>)) -> SceneTransaction {
+    let (w, h) = (logical_size[0].max(1) as f32, logical_size[1].max(1) as f32);
+    let mut builder: SubtreeBuilder<(), ()> = SubtreeBuilder::new([w, h], scale.max(0.5), false, InteractionSnapshot::empty());
+    paint(&mut PaintCtx::from_builder(&mut builder));
+    let (mut transforms, mut effects) = (TransformTree::new(), EffectTree::new());
+    transforms.resolve();
+    effects.resolve();
+    let mut hits = HitRegionBuilder::new();
+    hits.push(Rect::new(0.0, 0.0, w, h), true, None);
+    SceneTransaction {
+        display_list: Arc::new(builder.list), transforms, clips: builder.clips, effects,
+        scrolls: ScrollTree::new(), hit_regions: hits.build(), dirty_rects: Vec::new(), full_redraw: true,
+    }
+}

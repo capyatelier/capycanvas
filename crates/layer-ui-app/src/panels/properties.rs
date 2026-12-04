@@ -1,25 +1,28 @@
 use accesskit::{NodeId, Role};
 use ctk::a11y::focusable_node;
+use ctk::{EventResponse, Interaction, PointerPhase, ScrollView, SliderGroup, ToggleSwitch};
+use ctk_scene::{Radii, Rect, TextAlign};
 use layer_core::{EffectValue, GradientDefinition};
 use layer_ui::{
-    ContactPhase, CurveEditorAction, CurveEditorTarget, EffectAction, LayerAction, Panel,
-    PanelScrollMeasurement, PropertyKind, UiAction,
+    ContactPhase, CurveEditorAction, CurveEditorTarget, EffectAction, LayerAction, MessageId,
+    Panel, PanelScrollMeasurement, PropertyKind, UiAction,
 };
-use ctk_scene::{Radii, Rect, TextAlign};
-use ctk::{EventResponse, PointerEvent, PointerPhase, ScrollView, SliderGroup, SubtreePaint, ToggleSwitch, WidgetStyle};
-use crate::SliderId;
+use layer_ui_kit::CapyClass;
+use layer_ui_kit::components::charts::paint_curve_plot;
+use layer_ui_kit::components::controls::{TextRole, paint_property_color_swatch};
 
+use crate::SliderId;
 use crate::a11y::CURVE_PLOT_BASE;
 use crate::hit::HitTarget;
 use crate::inventory::ElementKind;
-use crate::panel_ctx::{
-    MenuButtonRowProps, NumericSliderProps, PaintTarget, PanelContentContext,
-    paint_gradient_bar_def, paint_menu_button_row, paint_numeric_slider, scroll_keys,
-};
+use crate::panel_ctx::{PanelContentContext, scroll_keys};
 use crate::panels::{
-    AppMsg, AppSliderGroup, PanelDeps, PanelEventCtx, PanelMeasureContext, PanelView,
-    handle_scroll_view_pointer, handle_slider_group_pointer, srgb_from_rgb_color,
+    AppMsg, AppSliderGroup, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
+    dispatch_standard_panel_event, handle_scroll_view_pointer, handle_slider_group_pointer,
+    srgb_from_rgb_color,
 };
+
+use layer_ui_kit::metrics::properties::*;
 
 struct CurveDrag {
     layer_id: u64,
@@ -28,9 +31,25 @@ struct CurveDrag {
     rect: Rect,
 }
 
+impl CurveDrag {
+    fn contact_msg(&self, phase: ContactPhase, point: [f32; 2]) -> AppMsg {
+        AppMsg::Ui(UiAction::CurveEditor {
+            target: CurveEditorTarget::Effect { layer: self.layer_id, key: self.key.clone() },
+            action: CurveEditorAction::Contact {
+                epoch: self.epoch, phase, point,
+                extent: [self.rect.width.max(1.0), self.rect.height.max(1.0)],
+            },
+        })
+    }
+
+    fn local_point(&self, pos: [f32; 2]) -> [f32; 2] {
+        [pos[0] - self.rect.x, pos[1] - self.rect.y]
+    }
+}
+
 pub struct PropertiesPanel {
-    sliders: AppSliderGroup,
-    scroll: ScrollView<AppMsg>,
+    pub(crate) sliders: AppSliderGroup,
+    pub(crate) scroll: ScrollView<AppMsg>,
     curve_drag: Option<CurveDrag>,
 }
 
@@ -44,34 +63,21 @@ impl PropertiesPanel {
             curve_drag: None,
         }
     }
+
+    pub(crate) fn has_extra_interaction(&self) -> bool { self.curve_drag.is_some() }
+
+    fn cancel_curve_drag(&mut self) -> EventResponse<AppMsg> {
+        let Some(drag) = self.curve_drag.take() else { return EventResponse::default() };
+        EventResponse::action(drag.contact_msg(ContactPhase::Cancel, [0.0, 0.0])).with_release()
+    }
 }
 
-impl PanelView for PropertiesPanel {
-    fn panel(&self) -> Panel {
-        Panel::Properties
-    }
-
-    fn deps(&self) -> PanelDeps {
-        PanelDeps::DOCUMENT_PROPERTIES
-    }
-
-    fn scroll_view(&self) -> Option<&ScrollView<AppMsg>> {
-        Some(&self.scroll)
-    }
-
-    fn scroll_view_mut(&mut self) -> Option<&mut ScrollView<AppMsg>> {
-        Some(&mut self.scroll)
-    }
-
-    fn slider_group(&self) -> Option<&AppSliderGroup> {
-        Some(&self.sliders)
-    }
-
-    fn slider_group_mut(&mut self) -> Option<&mut AppSliderGroup> {
-        Some(&mut self.sliders)
-    }
+impl PanelModule for PropertiesPanel {
+    fn panel(&self) -> Panel { Panel::Properties }
+    fn deps(&self) -> PanelDeps { PanelDeps::DOCUMENT_PROPERTIES }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
+        let m = ctx.metrics;
         let rows_h: f32 = ctx
             .snapshot
             .document
@@ -79,358 +85,301 @@ impl PanelView for PropertiesPanel {
             .controls
             .iter()
             .map(|c| match c.kind {
-                PropertyKind::Number { .. } => ctx.theme.prop_number_measure_height,
-                PropertyKind::Curve => ctx.theme.prop_curve_measure_height,
-                PropertyKind::Gradient => ctx.theme.prop_gradient_measure_height,
-                _ => ctx.theme.control_height + ctx.theme.spacing.md,
+                PropertyKind::Number { .. } => NUMBER_MEASURE_HEIGHT,
+                PropertyKind::Curve => CURVE_MEASURE_HEIGHT,
+                PropertyKind::Gradient => GRADIENT_MEASURE_HEIGHT,
+                _ => m.control_height + m.spacing.md,
             })
             .sum();
-        let h = ctx.theme.spacing.panel_inset * 2.0 + 22.0 + ctx.theme.control_height + ctx.theme.spacing.lg + rows_h;
-        (
-            h,
-            Some(PanelScrollMeasurement {
-                fixed_height: 0.0,
-                unit_height: 0.0,
-            }),
-        )
-    }
-
-    fn has_extra_interaction(&self) -> bool {
-        self.curve_drag.is_some()
+        let h = m.spacing.panel_inset * 2.0 + 22.0 + m.control_height + m.spacing.lg + rows_h;
+        (h, Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        paint_properties_panel(ctx, body);
-    }
-
-    fn handle_pointer(
-        &mut self,
-        event: &PointerEvent,
-        hit: Option<&HitTarget>,
-        hit_rect: Rect,
-        ctx: &mut PanelEventCtx<'_>,
-    ) -> EventResponse<AppMsg> {
-        if let Some(resp) = handle_slider_group_pointer(&mut self.sliders, event, hit, hit_rect, ctx) {
-            return resp;
+        if body.width < 32.0 || body.height < 32.0 {
+            return;
         }
-        match event.phase {
-            PointerPhase::Down => {
-                if let Some(HitTarget::CurvePlot {
-                    layer_id,
-                    key,
-                    epoch,
-                    ..
-                }) = hit
-                {
-                    let point = [event.pos[0] - hit_rect.x, event.pos[1] - hit_rect.y];
-                    let extent = [hit_rect.width.max(1.0), hit_rect.height.max(1.0)];
-                    self.curve_drag = Some(CurveDrag {
-                        layer_id: *layer_id,
-                        key: key.clone(),
-                        epoch: *epoch,
-                        rect: hit_rect,
-                    });
-                    return EventResponse::action(AppMsg::Ui(UiAction::CurveEditor {
-                        target: CurveEditorTarget::Effect {
-                            layer: *layer_id,
-                            key: key.clone(),
-                        },
-                        action: CurveEditorAction::Contact {
-                            epoch: *epoch,
-                            phase: ContactPhase::Down,
-                            point,
-                            extent,
-                        },
-                    }))
-                    .with_capture();
+        let m = ctx.theme.metrics;
+        let pad = m.spacing.panel_inset;
+        let inner_w = (body.width - pad * 2.0).max(16.0);
+        let viewport = Rect::new(body.x + pad, body.y + pad, inner_w, (body.height - pad * 2.0).max(16.0));
+        let snapshot = ctx.snapshot;
+        let props = &snapshot.document.layer_properties;
+        let controls_h: f32 = props
+            .controls
+            .iter()
+            .map(|c| {
+                let sec = if c.section.is_some() { SECTION_HEIGHT } else { 0.0 };
+                sec + match c.kind {
+                    PropertyKind::Number { .. } => NUMBER_MEASURE_HEIGHT,
+                    PropertyKind::Curve => CURVE_ROW_HEIGHT,
+                    PropertyKind::Gradient => GRADIENT_ROW_HEIGHT,
+                    _ => m.control_height + m.spacing.md,
                 }
-            }
-            PointerPhase::Move => {
-                if let Some(drag) = self.curve_drag.as_ref() {
-                    let point = [event.pos[0] - drag.rect.x, event.pos[1] - drag.rect.y];
-                    let extent = [drag.rect.width.max(1.0), drag.rect.height.max(1.0)];
-                    return EventResponse::action(AppMsg::Ui(UiAction::CurveEditor {
-                        target: CurveEditorTarget::Effect {
-                            layer: drag.layer_id,
-                            key: drag.key.clone(),
-                        },
-                        action: CurveEditorAction::Contact {
-                            epoch: drag.epoch,
-                            phase: ContactPhase::Move,
-                            point,
-                            extent,
-                        },
-                    }));
-                }
-            }
-            PointerPhase::Up | PointerPhase::Cancel => {
-                if let Some(drag) = self.curve_drag.take() {
-                    let point = [event.pos[0] - drag.rect.x, event.pos[1] - drag.rect.y];
-                    let extent = [drag.rect.width.max(1.0), drag.rect.height.max(1.0)];
-                    let phase = if event.phase == PointerPhase::Cancel {
-                        ContactPhase::Cancel
-                    } else {
-                        ContactPhase::Up
-                    };
-                    return EventResponse::action(AppMsg::Ui(UiAction::CurveEditor {
-                        target: CurveEditorTarget::Effect {
-                            layer: drag.layer_id,
-                            key: drag.key,
-                        },
-                        action: CurveEditorAction::Contact {
-                            epoch: drag.epoch,
-                            phase,
-                            point,
-                            extent,
-                        },
-                    }));
-                }
-            }
-            PointerPhase::Leave => {}
-        }
-        handle_scroll_view_pointer(&mut self.scroll, event, hit, ctx)
-    }
-}
+            })
+            .sum();
+        let row_step = m.control_height + m.spacing.md;
+        let has_type_row = !props.layer_type.is_empty() || props.add_filter.is_some();
+        let has_action_row = props.pages.len() > 1 || !props.actions.is_empty();
+        let header_h = 24.0
+            + if has_type_row { row_step } else { 0.0 }
+            + if has_action_row { row_step } else { 0.0 };
+        let content_h = (header_h + controls_h + 12.0).max(viewport.height);
 
-pub fn paint_properties_panel(ctx: &mut PanelContentContext<'_>, body: Rect) {
-    if body.width < 32.0 || body.height < 32.0 {
-        return;
-    }
-    let theme = *ctx.theme;
-    let pad = theme.spacing.panel_inset;
-    let inner_w = (body.width - pad * 2.0).max(16.0);
-    let viewport = Rect::new(body.x + pad, body.y + pad, inner_w, (body.height - pad * 2.0).max(16.0));
-    let props = &ctx.snapshot.document.layer_properties;
-    let controls_h: f32 = props
-        .controls
-        .iter()
-        .map(|c| {
-            let sec = if c.section.is_some() { theme.prop_section_height } else { 0.0 };
-            sec + match c.kind {
-                PropertyKind::Number { .. } => theme.prop_number_measure_height,
-                PropertyKind::Curve => theme.prop_curve_row_height,
-                PropertyKind::Gradient => theme.prop_gradient_row_height,
-                _ => theme.control_height + theme.spacing.md,
-            }
-        })
-        .sum();
-    let header_h = 24.0
-        + if !props.layer_type.is_empty() || props.add_filter.is_some() { theme.control_height + theme.spacing.md } else { 0.0 }
-        + if props.pages.len() > 1 || !props.actions.is_empty() { theme.control_height + theme.spacing.md } else { 0.0 };
-    let content_h = (header_h + controls_h + 12.0).max(viewport.height);
-    let (scroll_id, scroll_tx, scroll_clip, scroll_y) =
-        ctx.begin_vertical_scroll(scroll_keys::PROPERTIES, viewport, content_h);
+        ctx.with_scroll(scroll_keys::PROPERTIES, viewport, content_h, |ctx, _scope| {
+            let mut y = viewport.y;
+            let label_h = m.typography.label.line_height;
+            let fallback_title =
+                snapshot.settings.localization.text(MessageId::WORKSPACE_PANEL_PROPERTIES);
+            let title = if !props.title.is_empty() {
+                props.title.as_str()
+            } else if !props.name.is_empty() {
+                props.name.as_str()
+            } else {
+                fallback_title.as_ref()
+            };
+            let title_r = Rect::new(viewport.x, y, inner_w, m.typography.title.line_height);
+            ctx.text(title_r, title, TextRole::Title, TextAlign::Start);
+            y += 24.0;
 
-    let mut y = viewport.y;
-    let title = if !props.title.is_empty() {
-        props.title.as_str()
-    } else if !props.name.is_empty() {
-        props.name.as_str()
-    } else {
-        "Properties"
-    };
-    let title_r = Rect::new(viewport.x, y, inner_w, theme.typography.title.line_height);
-    ctx.text(title, title_r, theme.typography.title.size, ctx.colors.text.0, theme.typography.title.weight, TextAlign::Start, Some(1), scroll_tx, scroll_clip);
-    ctx.record(ElementKind::TextRun, title_r, Some(title));
-    y += 24.0;
-
-    if !props.layer_type.is_empty() || props.add_filter.is_some() {
-        let row_h = theme.control_height;
-        let btn_w = if props.add_filter.is_some() { (inner_w * 0.56).clamp(84.0, 148.0) } else { 0.0 };
-        if !props.layer_type.is_empty() {
-            let type_r = Rect::new(viewport.x, y + theme.spacing.pad_compact, (inner_w - btn_w - theme.spacing.md).max(24.0), theme.typography.header.line_height);
-            ctx.label(props.layer_type.as_str(), type_r, theme.typography.caption.size, ctx.colors.secondary_text.0, scroll_tx, scroll_clip);
-            ctx.record(ElementKind::TextRun, type_r, Some(props.layer_type.as_str()));
-        }
-        if let Some(menu) = &props.add_filter {
-            let btn_r = Rect::new(viewport.max_x() - btn_w, y, btn_w, row_h);
-            paint_menu_button_row(ctx, MenuButtonRowProps { rect: btn_r, icon: Some("layer-add-filter-symbolic"), label: menu.title.as_str(), target: PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y), viewport, action: None });
-        }
-        y += row_h + theme.spacing.md;
-    }
-
-    if props.pages.len() > 1 || !props.actions.is_empty() {
-        let row_h = theme.control_height;
-        let mut x = viewport.x;
-        if props.pages.len() > 1 {
-            let label = props
-                .page
-                .as_deref()
-                .and_then(|id| props.pages.iter().find(|p| p.id == id))
-                .or_else(|| props.pages.first())
-                .map_or("Page", |p| p.label.as_str());
-            let pw = (inner_w * 0.45).clamp(64.0, 140.0);
-            paint_menu_button_row(ctx, MenuButtonRowProps { rect: Rect::new(x, y, pw, row_h), icon: None, label, target: PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y), viewport, action: None });
-            x += pw + theme.spacing.sm;
-        }
-        for act in &props.actions {
-            let aw = (act.label.len() as f32 * 7.0 + 20.0).clamp(36.0, 110.0);
-            if x + aw > viewport.max_x() {
-                break;
-            }
-            let ar = Rect::new(x, y, aw, row_h);
-            ctx.quad(ar, theme.radius.control, ctx.colors.control_fill.0, scroll_tx, scroll_clip);
-            let tr = Rect::new(ar.x + theme.spacing.md, ar.y + theme.spacing.md, (ar.width - 12.0).max(8.0), theme.typography.label.line_height);
-            ctx.text(act.label.as_str(), tr, theme.typography.caption.size, ctx.colors.text.0, theme.typography.body.weight, TextAlign::Center, Some(1), scroll_tx, scroll_clip);
-            ctx.record(ElementKind::Button, ar, None);
-            ctx.record(ElementKind::TextRun, tr, Some(act.label.as_str()));
-            ctx.push_scrolled_action_hit(ar, viewport, scroll_id, scroll_y, UiAction::Effect { action: act.action.clone() });
-            x += aw + theme.spacing.sm;
-        }
-        y += row_h + theme.spacing.md;
-    }
-
-    let mut last_section: Option<&str> = None;
-    let layer_id = props.layer.unwrap_or(0);
-    let widget_style = WidgetStyle::new(&theme);
-    let mut curve_seq = 0;
-    for control in &props.controls {
-        if let Some(sec) = control.section.as_deref() {
-            if last_section != Some(sec) {
-                last_section = Some(sec);
-                let sr = Rect::new(viewport.x, y + theme.spacing.xs, inner_w, theme.typography.label.line_height);
-                ctx.text(sec, sr, theme.typography.caption.size, ctx.colors.secondary_text.0, theme.typography.title.weight, TextAlign::Start, Some(1), scroll_tx, scroll_clip);
-                ctx.record(ElementKind::TextRun, sr, Some(sec));
-                y += theme.prop_section_height;
-            }
-        }
-        match &control.kind {
-            PropertyKind::Number { numeric } => {
-                let row_h = theme.prop_number_row_height;
-                let value = match control.value { EffectValue::Number(v) => v, _ => 0.0 };
-                let slider_id = if control.key == "opacity" {
-                    SliderId::LayerOpacity(layer_id)
-                } else {
-                    SliderId::LayerProperty { layer: layer_id, key: control.key.clone() }
-                };
-                paint_numeric_slider(ctx, NumericSliderProps { id: slider_id, label: control.label.as_str(), numeric, base_value: value, rect: Rect::new(viewport.x, y, inner_w, row_h), target: PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y) });
-                y += row_h + theme.spacing.sm;
-            }
-            PropertyKind::Toggle => {
-                let row_h = theme.control_height;
-                let on = matches!(control.value, EffectValue::Toggle(true));
-                let lr = Rect::new(viewport.x, y + theme.spacing.md, (inner_w - 48.0).max(20.0), theme.typography.label.line_height);
-                ctx.label(control.label.as_str(), lr, theme.typography.body.size, ctx.colors.text.0, scroll_tx, scroll_clip);
-                let sw_r = Rect::new(viewport.max_x() - theme.prop_toggle_width, y + (row_h - theme.prop_toggle_height) * 0.5, theme.prop_toggle_width, theme.prop_toggle_height);
-                let colors = ctx.colors;
-                ctx.paint_widget(&mut ToggleSwitch { colors, style: &widget_style, rect: sw_r, on }, scroll_tx, scroll_clip);
-                ctx.record(ElementKind::TextRun, lr, Some(control.label.as_str()));
-                ctx.record(ElementKind::Toggle, sw_r, None);
-                if !control.disabled && layer_id != 0 {
-                    ctx.push_scrolled_action_hit(
-                        sw_r,
-                        viewport,
-                        scroll_id,
-                        scroll_y,
-                        UiAction::Effect {
-                            action: EffectAction::Set {
-                                layer: layer_id,
-                                key: control.key.clone(),
-                                value: EffectValue::Toggle(!on),
-                            },
-                        },
+            if has_type_row {
+                let row_h = m.control_height;
+                let btn_w =
+                    if props.add_filter.is_some() { (inner_w * 0.56).clamp(84.0, 148.0) } else { 0.0 };
+                if !props.layer_type.is_empty() {
+                    let type_w = (inner_w - btn_w - m.spacing.md).max(24.0);
+                    let type_r = Rect::new(
+                        viewport.x, y + m.spacing.pad_compact, type_w, m.typography.header.line_height,
                     );
+                    ctx.text(type_r, &props.layer_type, TextRole::CaptionSecondary, TextAlign::Start);
                 }
-                y += row_h + theme.spacing.md;
+                if let Some(menu) = &props.add_filter {
+                    let btn_r = Rect::new(viewport.max_x() - btn_w, y, btn_w, row_h);
+                    ctx.menu_button(btn_r, Some("layer-add-filter-symbolic"), menu.title.as_str(), None);
+                }
+                y += row_h + m.spacing.md;
             }
-            PropertyKind::Choice { options } => {
-                let row_h = theme.control_height;
-                let idx = match control.value { EffectValue::Choice(i) => i as usize, _ => 0 };
-                let chosen = options.get(idx).or_else(|| options.first()).map_or("", |s| s.as_ref());
-                let label_w = (inner_w * 0.42).clamp(48.0, 108.0);
-                let lr = Rect::new(viewport.x, y + theme.spacing.md, label_w, theme.typography.label.line_height);
-                ctx.label(control.label.as_str(), lr, theme.typography.body.size, ctx.colors.text.0, scroll_tx, scroll_clip);
-                ctx.record(ElementKind::TextRun, lr, Some(control.label.as_str()));
-                let dd_r = Rect::new(viewport.x + label_w + theme.spacing.sm, y, (inner_w - label_w - theme.spacing.sm).max(40.0), row_h);
-                let next_idx = if options.is_empty() { 0 } else { (idx + 1) % options.len() };
-                let action = (!control.disabled && layer_id != 0 && options.len() > 1).then(|| {
-                    if control.key == "blend" {
-                        UiAction::Layer {
-                            action: LayerAction::Blend {
-                                id: layer_id,
-                                value: layer_core::LayerBlend::ALL
+
+            if has_action_row {
+                let row_h = m.control_height;
+                let mut x = viewport.x;
+                if props.pages.len() > 1 {
+                    let label = props
+                        .page
+                        .as_deref()
+                        .and_then(|id| props.pages.iter().find(|p| p.id == id))
+                        .or_else(|| props.pages.first())
+                        .map_or("", |p| p.label.as_str());
+                    let pw = (inner_w * 0.45).clamp(64.0, 140.0);
+                    ctx.menu_button(Rect::new(x, y, pw, row_h), None, label, None);
+                    x += pw + m.spacing.sm;
+                }
+                for act in &props.actions {
+                    let aw = (act.label.len() as f32 * 7.0 + 20.0).clamp(36.0, 110.0);
+                    if x + aw > viewport.max_x() {
+                        break;
+                    }
+                    let ar = Rect::new(x, y, aw, row_h);
+                    let tr = Rect::new(
+                        ar.x + m.spacing.md, ar.y + m.spacing.md, (ar.width - 12.0).max(8.0), label_h,
+                    );
+                    ctx.control_button(ar, act.label.as_str(), tr, true, false);
+                    ctx.push_action_hit(ar, UiAction::Effect { action: act.action.clone() });
+                    x += aw + m.spacing.sm;
+                }
+                y += row_h + m.spacing.md;
+            }
+
+            let mut last_section: Option<&str> = None;
+            let layer_id = props.layer.unwrap_or(0);
+            let mut curve_seq = 0;
+            for control in &props.controls {
+                if let Some(sec) = control.section.as_deref()
+                    && last_section != Some(sec)
+                {
+                    last_section = Some(sec);
+                    let sr = Rect::new(viewport.x, y + m.spacing.xs, inner_w, label_h);
+                    ctx.text(sr, sec, TextRole::SectionHeading, TextAlign::Start);
+                    y += SECTION_HEIGHT;
+                }
+                match &control.kind {
+                    PropertyKind::Number { numeric } => {
+                        let value = match control.value { EffectValue::Number(v) => v, _ => 0.0 };
+                        let slider_id = if control.key == "opacity" {
+                            SliderId::LayerOpacity(layer_id)
+                        } else {
+                            SliderId::LayerProperty { layer: layer_id, key: control.key.clone() }
+                        };
+                        let rect = Rect::new(viewport.x, y, inner_w, NUMBER_ROW_HEIGHT);
+                        ctx.numeric_slider(slider_id, control.label.as_str(), numeric, value, rect);
+                        y += NUMBER_ROW_HEIGHT + m.spacing.sm;
+                    }
+                    PropertyKind::Toggle => {
+                        let row_h = m.control_height;
+                        let on = matches!(control.value, EffectValue::Toggle(true));
+                        let lw = (inner_w - 48.0).max(20.0);
+                        let lr = Rect::new(viewport.x, y + m.spacing.md, lw, label_h);
+                        ctx.text(lr, control.label.as_str(), TextRole::Body, TextAlign::Start);
+                        let sw_r = Rect::new(
+                            viewport.max_x() - m.prop_toggle_width,
+                            y + (row_h - m.prop_toggle_height) * 0.5,
+                            m.prop_toggle_width,
+                            m.prop_toggle_height,
+                        );
+                        let state = Interaction::NONE.with(Interaction::DISABLED, control.disabled);
+                        ToggleSwitch { class: CapyClass, rect: sw_r, on, state }
+                            .paint(&mut ctx.paint, ctx.theme);
+                        ctx.record(ElementKind::Toggle, sw_r, None);
+                        if !control.disabled && layer_id != 0 {
+                            let action = EffectAction::Set {
+                                layer: layer_id, key: control.key.clone(), value: EffectValue::Toggle(!on),
+                            };
+                            ctx.push_action_hit(sw_r, UiAction::Effect { action });
+                        }
+                        y += row_h + m.spacing.md;
+                    }
+                    PropertyKind::Choice { options } => {
+                        let row_h = m.control_height;
+                        let idx = match control.value { EffectValue::Choice(i) => i as usize, _ => 0 };
+                        let chosen =
+                            options.get(idx).or_else(|| options.first()).map_or("", |s| s.as_ref());
+                        let label_w = (inner_w * 0.42).clamp(48.0, 108.0);
+                        let lr = Rect::new(viewport.x, y + m.spacing.md, label_w, label_h);
+                        ctx.text(lr, control.label.as_str(), TextRole::Body, TextAlign::Start);
+                        let dd_r = Rect::new(
+                            viewport.x + label_w + m.spacing.sm, y,
+                            (inner_w - label_w - m.spacing.sm).max(40.0), row_h,
+                        );
+                        let next_idx = if options.is_empty() { 0 } else { (idx + 1) % options.len() };
+                        let action = (!control.disabled && layer_id != 0 && options.len() > 1).then(|| {
+                            if control.key == "blend" {
+                                let blend = layer_core::LayerBlend::ALL
                                     .get(next_idx)
                                     .copied()
-                                    .unwrap_or(layer_core::LayerBlend::Normal)
-                                    .code(),
-                            },
-                        }
-                    } else {
-                        UiAction::Effect {
-                            action: EffectAction::Set {
-                                layer: layer_id,
-                                key: control.key.clone(),
-                                value: EffectValue::Choice(next_idx as u32),
-                            },
-                        }
-                    }
-                });
-                paint_menu_button_row(ctx, MenuButtonRowProps { rect: dd_r, icon: None, label: chosen, target: PaintTarget::scrolled(scroll_tx, scroll_clip, scroll_id, scroll_y), viewport, action });
-                y += row_h + theme.spacing.md;
-            }
-            PropertyKind::Color { .. } => {
-                let row_h = theme.control_height;
-                let lr = Rect::new(viewport.x, y + theme.spacing.md, (inner_w - 48.0).max(24.0), theme.typography.label.line_height);
-                ctx.label(control.label.as_str(), lr, theme.typography.body.size, ctx.colors.text.0, scroll_tx, scroll_clip);
-                let sw_r = Rect::new(viewport.max_x() - theme.prop_swatch_width, y + theme.spacing.xs, theme.prop_swatch_width, row_h - theme.spacing.sm);
-                let fill = match control.value { EffectValue::Color(c) => srgb_from_rgb_color(c), _ => [0.5, 0.5, 0.5, 1.0] };
-                ctx.bordered_quad(sw_r, theme.radius.md, fill, ctx.colors.border.0, theme.border.standard, scroll_tx, scroll_clip);
-                ctx.record(ElementKind::TextRun, lr, Some(control.label.as_str()));
-                ctx.record(ElementKind::Button, sw_r, None);
-                y += row_h + theme.spacing.md;
-            }
-            PropertyKind::Curve => {
-                let plot_r = Rect::new(viewport.x, y, inner_w, theme.prop_curve_plot_height);
-                ctx.bordered_quad(plot_r, theme.radius.control, ctx.colors.control_fill.0, ctx.colors.border.0, theme.border.standard, scroll_tx, scroll_clip);
-                let pts = if !control.plot.is_empty() { control.plot.as_slice() } else { &[[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]][..] };
-                for pt in pts.iter().step_by((pts.len() / 24).max(1)) {
-                    let px = plot_r.x + theme.spacing.md + pt[0].clamp(0.0, 1.0) * (plot_r.width - 12.0);
-                    let py = plot_r.max_y() - theme.spacing.md - pt[1].clamp(0.0, 1.0) * (plot_r.height - 12.0);
-                    ctx.circle(Rect::new(px - 2.0, py - 2.0, 4.0, 4.0), ctx.colors.accent.0, [0.0; 4], 0.0, scroll_tx, scroll_clip);
-                }
-                ctx.record(ElementKind::CustomDrawing, plot_r, None);
-                if ctx.interactive && !control.disabled && layer_id != 0 {
-                    let sy = plot_r.y - scroll_y;
-                    if sy + plot_r.height > viewport.y && sy < viewport.max_y() {
-                        let world_r = Rect::new(
-                            plot_r.x,
-                            sy,
-                            plot_r.width,
-                            plot_r.height,
-                        );
-                        let epoch = control.curve.as_ref().map_or(0, |c| c.epoch);
-                        ctx.declare(None, NodeId(CURVE_PLOT_BASE + curve_seq), || {
-                            focusable_node(Role::Canvas, format!("property-{}-curve", control.key), control.label.as_str(), world_r)
+                                    .unwrap_or(layer_core::LayerBlend::Normal);
+                                let action = LayerAction::Blend { id: layer_id, value: blend.code() };
+                                UiAction::Layer { action }
+                            } else {
+                                UiAction::Effect {
+                                    action: EffectAction::Set {
+                                        layer: layer_id, key: control.key.clone(),
+                                        value: EffectValue::Choice(next_idx as u32),
+                                    },
+                                }
+                            }
                         });
-                        curve_seq += 1;
-                        ctx.out.hits.push(
-                            world_r,
-                            true,
-                            Some(scroll_id),
-                            HitTarget::CurvePlot {
-                                layer_id,
-                                key: control.key.clone(),
-                                label: control.label.clone(),
-                                epoch,
-                            },
+                        ctx.menu_button(dd_r, None, chosen, action);
+                        y += row_h + m.spacing.md;
+                    }
+                    PropertyKind::Color { .. } => {
+                        let row_h = m.control_height;
+                        let lw = (inner_w - 48.0).max(24.0);
+                        let lr = Rect::new(viewport.x, y + m.spacing.md, lw, label_h);
+                        ctx.text(lr, control.label.as_str(), TextRole::Body, TextAlign::Start);
+                        let sw_r = Rect::new(
+                            viewport.max_x() - SWATCH_WIDTH, y + m.spacing.xs,
+                            SWATCH_WIDTH, row_h - m.spacing.sm,
                         );
+                        let color = match control.value {
+                            EffectValue::Color(c) => Some(srgb_from_rgb_color(c)),
+                            _ => None,
+                        };
+                        paint_property_color_swatch(&mut ctx.paint, ctx.theme, sw_r, color);
+                        ctx.record(ElementKind::Button, sw_r, None);
+                        y += row_h + m.spacing.md;
+                    }
+                    PropertyKind::Curve => {
+                        let plot_r = Rect::new(viewport.x, y, inner_w, CURVE_PLOT_HEIGHT);
+                        paint_curve_plot(&mut ctx.paint, ctx.theme, plot_r, control.plot.as_slice());
+                        ctx.record(ElementKind::CustomDrawing, plot_r, None);
+                        if !control.disabled && layer_id != 0 {
+                            let epoch = control.curve.as_ref().map_or(0, |c| c.epoch);
+                            let target = HitTarget::CurvePlot {
+                                layer_id, key: control.key.clone(), label: control.label.clone(), epoch,
+                            };
+                            if let Some(world_r) = ctx.push_hit(plot_r, target) {
+                                ctx.declare(None, NodeId(CURVE_PLOT_BASE + curve_seq), || {
+                                    focusable_node(
+                                        Role::Canvas, format!("property-{}-curve", control.key),
+                                        control.label.as_str(), world_r,
+                                    )
+                                });
+                                curve_seq += 1;
+                            }
+                        }
+                        let lr = Rect::new(viewport.x, plot_r.max_y() + m.spacing.sm, inner_w, label_h);
+                        ctx.text(lr, control.label.as_str(), TextRole::CaptionSecondary, TextAlign::Start);
+                        y += CURVE_ROW_HEIGHT;
+                    }
+                    PropertyKind::Gradient => {
+                        let bar_r = Rect::new(viewport.x, y, inner_w, GRADIENT_BAR_HEIGHT);
+                        let default_grad = GradientDefinition::default();
+                        let grad = match &control.value {
+                            EffectValue::Gradient(g) => g,
+                            _ => &default_grad,
+                        };
+                        let selected = control.gradient.as_ref().map(|g| g.selected);
+                        ctx.gradient_bar(bar_r, Radii::uniform(m.radius.control), grad, selected);
+                        ctx.record(ElementKind::CustomDrawing, bar_r, None);
+                        let lr = Rect::new(viewport.x, bar_r.max_y() + 14.0, inner_w, label_h);
+                        ctx.text(lr, control.label.as_str(), TextRole::Caption, TextAlign::Start);
+                        y += GRADIENT_ROW_HEIGHT;
                     }
                 }
-                let lr = Rect::new(viewport.x, plot_r.max_y() + theme.spacing.sm, inner_w, theme.typography.label.line_height);
-                ctx.label(control.label.as_str(), lr, theme.typography.caption.size, ctx.colors.secondary_text.0, scroll_tx, scroll_clip);
-                ctx.record(ElementKind::TextRun, lr, Some(control.label.as_str()));
-                y += theme.prop_curve_row_height;
             }
-            PropertyKind::Gradient => {
-                let bar_r = Rect::new(viewport.x, y, inner_w, theme.prop_gradient_bar_height);
-                let default_grad = GradientDefinition::default();
-                let grad = match &control.value { EffectValue::Gradient(g) => g, _ => &default_grad };
-                paint_gradient_bar_def(ctx, bar_r, Radii::uniform(theme.radius.control), grad, control.gradient.as_ref().map(|g| g.selected), scroll_tx, scroll_clip);
-                ctx.record(ElementKind::CustomDrawing, bar_r, None);
-                let lr = Rect::new(viewport.x, bar_r.max_y() + 14.0, inner_w, theme.typography.label.line_height);
-                ctx.label(control.label.as_str(), lr, theme.typography.caption.size, ctx.colors.text.0, scroll_tx, scroll_clip);
-                ctx.record(ElementKind::TextRun, lr, Some(control.label.as_str()));
-                y += theme.prop_gradient_row_height;
+        });
+    }
+
+    fn event(&mut self, event: PanelEvent<'_, '_>) -> EventResponse<AppMsg> {
+        match event {
+            PanelEvent::Pointer { event, hit, hit_rect, ctx } => {
+                if let Some(resp) =
+                    handle_slider_group_pointer(&mut self.sliders, event, hit, hit_rect, ctx)
+                {
+                    return resp;
+                }
+                match event.phase {
+                    PointerPhase::Down => {
+                        if let Some(HitTarget::CurvePlot { layer_id, key, epoch, .. }) = hit {
+                            let drag = CurveDrag {
+                                layer_id: *layer_id, key: key.clone(), epoch: *epoch, rect: hit_rect,
+                            };
+                            let msg = drag.contact_msg(ContactPhase::Down, drag.local_point(event.pos));
+                            self.curve_drag = Some(drag);
+                            return EventResponse::action(msg).with_capture();
+                        }
+                    }
+                    PointerPhase::Move => {
+                        if let Some(drag) = self.curve_drag.as_ref() {
+                            return EventResponse::action(
+                                drag.contact_msg(ContactPhase::Move, drag.local_point(event.pos)),
+                            );
+                        }
+                    }
+                    PointerPhase::Up | PointerPhase::Cancel => {
+                        if let Some(drag) = self.curve_drag.take() {
+                            let phase = if event.phase == PointerPhase::Cancel {
+                                ContactPhase::Cancel
+                            } else {
+                                ContactPhase::Up
+                            };
+                            let msg = drag.contact_msg(phase, drag.local_point(event.pos));
+                            return EventResponse::action(msg).with_release();
+                        }
+                    }
+                    PointerPhase::Leave => {}
+                }
+                handle_scroll_view_pointer(&mut self.scroll, event, hit, ctx)
+            }
+            PanelEvent::Cancel => {
+                let mut resp = dispatch_standard_panel_event(
+                    Some(&mut self.scroll), Some(&mut self.sliders), PanelEvent::Cancel,
+                );
+                resp.merge(self.cancel_curve_drag());
+                resp
+            }
+            other => {
+                dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders), other)
             }
         }
     }

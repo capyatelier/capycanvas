@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use ctk_scene::{CustomDraw, Rect};
+use ctk_scene::{CustomDraw, CustomParamData, Rect};
 
 pub const fn custom_cache_format(surface_format: wgpu::TextureFormat) -> wgpu::TextureFormat {
     match surface_format {
@@ -85,11 +85,37 @@ pub struct CustomDrawSpec<'a> {
     pub cmd: &'a CustomDraw,
 }
 
+impl CustomDrawSpec<'_> {
+    pub fn params<T: CustomParamData>(&self) -> Option<T> {
+        self.cmd.params.decode::<T>()
+    }
+}
+
 pub struct CustomStorageBuffer {
     label: &'static str,
     buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     capacity: u64,
+}
+
+fn create_storage_backing(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    label: &'static str,
+    capacity: u64,
+) -> (wgpu::Buffer, wgpu::BindGroup) {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: capacity,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
+    });
+    (buffer, bind_group)
 }
 
 impl CustomStorageBuffer {
@@ -100,26 +126,8 @@ impl CustomStorageBuffer {
         initial_bytes: u64,
     ) -> Self {
         let capacity = initial_bytes.max(256).next_power_of_two();
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: capacity,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-        });
-        Self {
-            label,
-            buffer,
-            bind_group,
-            capacity,
-        }
+        let (buffer, bind_group) = create_storage_backing(device, layout, label, capacity);
+        Self { label, buffer, bind_group, capacity }
     }
 
     pub fn upload_bytes(
@@ -136,32 +144,25 @@ impl CustomStorageBuffer {
         let needed = bytes.len() as u64;
         if needed > self.capacity {
             self.capacity = needed.next_power_of_two().max(self.capacity * 2);
-            self.buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(self.label),
-                size: self.capacity,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(self.label),
-                layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.buffer.as_entire_binding(),
-                }],
-            });
+            (self.buffer, self.bind_group) = create_storage_backing(device, layout, self.label, self.capacity);
             *allocs = allocs.saturating_add(1);
         }
         queue.write_buffer(&self.buffer, 0, bytes);
     }
 
-    pub fn bind_group(&self) -> &wgpu::BindGroup {
-        &self.bind_group
+    pub(crate) fn upload_slice<T: Copy>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        data: &[T],
+        allocs: &mut u64,
+    ) {
+        self.upload_bytes(device, queue, layout, crate::shaders::slice_as_bytes(data), allocs);
     }
 
-    pub fn capacity(&self) -> u64 {
-        self.capacity
-    }
+    pub fn bind_group(&self) -> &wgpu::BindGroup { &self.bind_group }
+    pub fn capacity(&self) -> u64 { self.capacity }
 }
 
 fn build_custom_layout_and_module(

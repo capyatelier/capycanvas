@@ -5,62 +5,36 @@ use accesskit::{Action, ActionRequest, Node, NodeId};
 use crate::a11y::action_button;
 use crate::dispatch::{DoubleClickTracker, EventResponse, PointerEvent, PointerPhase};
 use crate::interaction::Interaction;
-use crate::retained::SubtreeBuilder;
-use crate::style::{IconNames, IconRole, StateStyle};
-use crate::tree::{PaintCtx, Widget, paint_widget};
-use ctk_scene::{Color, EffectId, Radii, Rect, ShapeKind, TransformId};
+use crate::paint::PaintCtx;
+use crate::style::WindowControlsCatalog;
+use ctk_scene::{Radii, Rect, ShapeKind};
 
 pub const FLOATING_WINDOW_CORNER_RADIUS: f32 = 15.0;
 pub const WINDOW_CONTROL_SPACING: f32 = 3.0;
 const WINDOW_DRAG_SLOP: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TiledEdges {
-    pub left: bool,
-    pub right: bool,
-    pub top: bool,
-    pub bottom: bool,
-}
+pub struct TiledEdges { pub left: bool, pub right: bool, pub top: bool, pub bottom: bool }
 
 impl TiledEdges {
-    pub fn any(self) -> bool {
-        self.left || self.right || self.top || self.bottom
-    }
+    pub fn any(self) -> bool { self.left || self.right || self.top || self.bottom }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct WindowCapabilities {
-    pub window_menu: bool,
-    pub maximize: bool,
-    pub minimize: bool,
-}
+pub struct WindowCapabilities { pub window_menu: bool, pub maximize: bool, pub minimize: bool }
 
 impl Default for WindowCapabilities {
-    fn default() -> Self {
-        Self {
-            window_menu: true,
-            maximize: true,
-            minimize: true,
-        }
-    }
+    fn default() -> Self { Self { window_menu: true, maximize: true, minimize: true } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum WindowControlButton {
-    Minimize,
-    Maximize,
-    Close,
-}
+pub enum WindowControlButton { Minimize, Maximize, Close }
 
 impl WindowControlButton {
     pub const ALL: [Self; 3] = [Self::Minimize, Self::Maximize, Self::Close];
 
     pub const fn index(self) -> usize {
-        match self {
-            Self::Minimize => 0,
-            Self::Maximize => 1,
-            Self::Close => 2,
-        }
+        match self { Self::Minimize => 0, Self::Maximize => 1, Self::Close => 2 }
     }
 
     pub const fn command(self) -> WindowCommand {
@@ -68,15 +42,6 @@ impl WindowControlButton {
             Self::Minimize => WindowCommand::Minimize,
             Self::Maximize => WindowCommand::ToggleMaximize,
             Self::Close => WindowCommand::Close,
-        }
-    }
-
-    pub const fn icon_role(self, maximized: bool) -> IconRole {
-        match self {
-            Self::Minimize => IconRole::WindowMinimize,
-            Self::Maximize if maximized => IconRole::WindowRestore,
-            Self::Maximize => IconRole::WindowMaximize,
-            Self::Close => IconRole::WindowClose,
         }
     }
 }
@@ -92,10 +57,7 @@ pub enum WindowCommand {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowControlLabels<S = String> {
-    pub minimize: S,
-    pub maximize: S,
-    pub restore: S,
-    pub close: S,
+    pub minimize: S, pub maximize: S, pub restore: S, pub close: S,
 }
 
 impl<S: AsRef<str>> WindowControlLabels<S> {
@@ -103,11 +65,7 @@ impl<S: AsRef<str>> WindowControlLabels<S> {
         match button {
             WindowControlButton::Minimize => self.minimize.as_ref(),
             WindowControlButton::Maximize => {
-                if maximized {
-                    self.restore.as_ref()
-                } else {
-                    self.maximize.as_ref()
-                }
+                if maximized { self.restore.as_ref() } else { self.maximize.as_ref() }
             }
             WindowControlButton::Close => self.close.as_ref(),
         }
@@ -134,8 +92,7 @@ impl Hash for WindowChromeState {
 impl Default for WindowChromeState {
     fn default() -> Self {
         Self {
-            maximized: false,
-            fullscreen: false,
+            maximized: false, fullscreen: false,
             outer_corner_radius: FLOATING_WINDOW_CORNER_RADIUS,
             capabilities: WindowCapabilities::default(),
         }
@@ -144,27 +101,18 @@ impl Default for WindowChromeState {
 
 impl WindowChromeState {
     pub fn from_flags(
-        maximized: bool,
-        fullscreen: bool,
-        tiled: TiledEdges,
-        capabilities: WindowCapabilities,
+        maximized: bool, fullscreen: bool, tiled: TiledEdges, capabilities: WindowCapabilities,
     ) -> Self {
-        Self {
-            maximized,
-            fullscreen,
-            outer_corner_radius: if maximized || fullscreen || tiled.any() {
-                0.0
-            } else {
-                FLOATING_WINDOW_CORNER_RADIUS
-            },
-            capabilities,
-        }
+        let outer_corner_radius = if maximized || fullscreen || tiled.any() {
+            0.0
+        } else {
+            FLOATING_WINDOW_CORNER_RADIUS
+        };
+        Self { maximized, fullscreen, outer_corner_radius, capabilities }
     }
 
     pub fn has_button(self, button: WindowControlButton) -> bool {
-        if self.fullscreen {
-            return false;
-        }
+        if self.fullscreen { return false; }
         match button {
             WindowControlButton::Minimize => self.capabilities.minimize,
             WindowControlButton::Maximize => self.capabilities.maximize,
@@ -175,17 +123,11 @@ impl WindowChromeState {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowControlMetrics {
-    pub tile: f32,
-    pub margin: f32,
-    pub icon_size: f32,
-    pub spacing: f32,
+    pub tile: f32, pub margin: f32, pub icon_size: f32, pub spacing: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WindowControlLayout {
-    items: [(WindowControlButton, Rect); 3],
-    len: usize,
-}
+pub struct WindowControlLayout { items: [(WindowControlButton, Rect); 3], len: usize }
 
 impl WindowControlLayout {
     pub fn as_slice(&self) -> &[(WindowControlButton, Rect)] { &self.items[..self.len] }
@@ -218,20 +160,25 @@ impl WindowControlMetrics {
         let group_x = viewport_width - self.total_width_for(len) - self.margin;
         let step = self.tile + self.spacing;
         for (idx, button) in visible.into_iter().take(len).enumerate() {
-            items[idx] = (button, Rect::new(group_x + step * idx as f32, self.margin, self.tile, self.tile));
+            let rect = Rect::new(group_x + step * idx as f32, self.margin, self.tile, self.tile);
+            items[idx] = (button, rect);
         }
         WindowControlLayout { items, len }
     }
 
-    pub fn buttons(self, viewport_width: f32, chrome: WindowChromeState) -> Vec<(WindowControlButton, Rect)> {
+    pub fn buttons(
+        self, viewport_width: f32, chrome: WindowChromeState,
+    ) -> Vec<(WindowControlButton, Rect)> {
         self.layout(viewport_width, chrome).as_slice().to_vec()
     }
 }
 
-pub fn resolve_window_control_states(mut interaction_of: impl FnMut(WindowControlButton) -> Interaction) -> [Interaction; 3] {
+pub fn resolve_window_control_states(
+    mut interaction_of: impl FnMut(WindowControlButton) -> Interaction,
+) -> [Interaction; 3] {
     WindowControlButton::ALL.map(|b| {
         let raw = interaction_of(b);
-        if raw.contains(Interaction::PRESSED) && !raw.contains(Interaction::HOVER) { Interaction::NONE } else { raw }
+        if raw.is_pressed() && !raw.is_hovered() { Interaction::NONE } else { raw }
     })
 }
 
@@ -267,7 +214,10 @@ impl WindowControlA11yIds {
     }
 
     pub fn accessibility_action<Msg>(
-        self, req: &ActionRequest, has_button: impl FnOnce(WindowControlButton) -> bool, make_msg: impl FnOnce(WindowCommand) -> Msg,
+        self,
+        req: &ActionRequest,
+        has_button: impl FnOnce(WindowControlButton) -> bool,
+        make_msg: impl FnOnce(WindowCommand) -> Msg,
     ) -> Option<EventResponse<Msg>> {
         if req.action != Action::Click { return None; }
         let button = self.button_for(req.target_node)?;
@@ -277,13 +227,6 @@ impl WindowControlA11yIds {
             EventResponse::default()
         })
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WindowControlColors {
-    pub fill: [f32; 4],
-    pub border: [f32; 4],
-    pub icon: [f32; 4],
 }
 
 pub fn concentric_window_radii(
@@ -310,62 +253,59 @@ pub fn concentric_window_radii(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WindowControls<'a> {
-    pub buttons: &'a [(WindowControlButton, Rect)],
+pub struct WindowControls<C> {
+    pub class_standard: C,
+    pub class_close: C,
     pub metrics: WindowControlMetrics,
-    pub maximized: bool,
+    pub viewport_width: f32,
+    pub chrome: WindowChromeState,
     pub states: [Interaction; 3],
-    pub colors: WindowControlColors,
-    pub icons: IconNames,
+    pub emit_hits: bool,
 }
 
-impl WindowControls<'_> {
-    #[allow(clippy::too_many_arguments)]
-    pub fn emit_into<T, O>(
-        metrics: WindowControlMetrics, viewport_width: f32, chrome: WindowChromeState, states: [Interaction; 3],
-        colors: WindowControlColors, icons: IconNames, effect: EffectId, emit_hits: bool, out: &mut SubtreeBuilder<T, O>,
+impl<C: Copy> WindowControls<C> {
+    pub fn paint<T, O, Th: WindowControlsCatalog<Class = C>>(
+        &self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &Th,
         mut make_hit: impl FnMut(WindowControlButton) -> T,
     ) -> Rect {
-        let layout = metrics.layout(viewport_width, chrome);
-        let buttons = layout.as_slice();
-        let mut controls = WindowControls { buttons, metrics, maximized: chrome.maximized, states, colors, icons };
-        paint_widget(&mut controls, Interaction::NONE, &mut out.list, &mut out.clips, TransformId::ROOT, None, effect);
-        let mut bounds = Rect::ZERO;
-        for &(button, rect) in buttons {
-            bounds = if bounds.is_empty() { rect } else { bounds.union(rect) };
-            out.content_damage_base.push(rect);
-            if emit_hits { out.hits.push(rect, true, None, make_hit(button)); }
-        }
-        bounds
-    }
-}
-
-impl Widget for WindowControls<'_> {
-    fn paint(&mut self, ctx: &mut PaintCtx<'_>) {
+        let layout = self.metrics.layout(self.viewport_width, self.chrome);
         let disc_d = (self.metrics.tile * (2.0 / 3.0)).round();
-        let fill_style = StateStyle {
-            base: Color(self.colors.fill),
-            hover: Some(Color(self.colors.fill).alpha_over(Color(self.colors.icon), 0.10)),
-            pressed: Some(Color(self.colors.fill).alpha_over(Color(self.colors.icon), 0.16)),
-            ..StateStyle::uniform(Color(self.colors.fill))
-        };
-        for &(button, rect) in self.buttons {
+        let mut bounds = Rect::ZERO;
+        for &(button, rect) in layout.as_slice() {
+            let class = if button == WindowControlButton::Close {
+                self.class_close
+            } else {
+                self.class_standard
+            };
+            let style = theme.window_controls_style(class, ctx.tone, self.states[button.index()]);
             let disc_rect = Rect::new(
                 rect.x + (rect.width - disc_d) * 0.5,
                 rect.y + (rect.height - disc_d) * 0.5,
                 disc_d,
                 disc_d,
             );
-            let fill = *fill_style.resolve(self.states[button.index()]);
-            let icon_name = self.icons.name(button.icon_role(self.maximized));
+            let icon_name = match button {
+                WindowControlButton::Minimize => style.minimize_icon,
+                WindowControlButton::Maximize if self.chrome.maximized => style.restore_icon,
+                WindowControlButton::Maximize => style.maximize_icon,
+                WindowControlButton::Close => style.close_icon,
+            };
             ctx.declare(disc_rect)
                 .shape(ShapeKind::Circle)
-                .radii(Radii::uniform(disc_d * 0.5))
-                .fill(fill)
-                .border(Color(self.colors.border), 1.0)
-                .icon(icon_name, Color(self.colors.icon), Some(self.metrics.icon_size))
+                .radius(disc_d * 0.5)
+                .fill(style.disc_fill)
+                .border(style.disc_border)
+                .icon(icon_name, style.icon_color, Some(self.metrics.icon_size))
                 .finish();
+            bounds = if bounds.is_empty() { rect } else { bounds.union(rect) };
+            ctx.record_damage(rect);
+            if self.emit_hits {
+                ctx.hit_unconditional(rect, make_hit(button));
+            }
         }
+        bounds
     }
 }
 
@@ -377,28 +317,19 @@ pub struct WindowChromeInteraction {
 }
 
 impl WindowChromeInteraction {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn chrome(&self) -> WindowChromeState {
-        self.chrome
-    }
+    pub fn new() -> Self { Self::default() }
+    pub fn chrome(&self) -> WindowChromeState { self.chrome }
 
     pub fn set_chrome(&mut self, chrome: WindowChromeState) -> bool {
         let changed = self.chrome.maximized != chrome.maximized
             || self.chrome.fullscreen != chrome.fullscreen
             || self.chrome.capabilities != chrome.capabilities
             || (self.chrome.outer_corner_radius - chrome.outer_corner_radius).abs() > 1e-3;
-        if changed {
-            self.chrome = chrome;
-        }
+        if changed { self.chrome = chrome; }
         changed
     }
 
-    pub fn clear_drag_click(&mut self) {
-        self.drag_click.clear();
-    }
+    pub fn clear_drag_click(&mut self) { self.drag_click.clear(); }
 
     pub fn drag_region_down(&mut self, pos: [f32; 2], now_ns: u64) -> Option<WindowCommand> {
         if self.drag_click.record((), pos, now_ns) {
@@ -422,35 +353,27 @@ impl WindowChromeInteraction {
         }
     }
 
-    pub fn drag_region_up(&mut self) -> bool {
-        self.pending_move_origin.take().is_some()
-    }
+    pub fn drag_region_up(&mut self) -> bool { self.pending_move_origin.take().is_some() }
 
     pub fn drag_region_secondary_click(&mut self, pos: [f32; 2]) -> Option<WindowCommand> {
         self.pending_move_origin = None;
-        self.chrome
-            .capabilities
-            .window_menu
-            .then_some(WindowCommand::ShowWindowMenu { position: pos })
+        self.chrome.capabilities.window_menu.then_some(WindowCommand::ShowWindowMenu { position: pos })
     }
 
-    pub fn cancel(&mut self) -> bool {
-        self.pending_move_origin.take().is_some()
-    }
-
-    pub fn clear_pending_move(&mut self) {
-        self.pending_move_origin = None;
-    }
+    pub fn cancel(&mut self) -> bool { self.pending_move_origin.take().is_some() }
+    pub fn clear_pending_move(&mut self) { self.pending_move_origin = None; }
 
     pub fn handle_pointer<Msg>(
         &mut self, is_drag_region: bool, control: Option<WindowControlButton>,
         event: &PointerEvent, interaction: Interaction, make_msg: impl FnOnce(WindowCommand) -> Msg,
     ) -> Option<EventResponse<Msg>> {
         match event.phase {
-            PointerPhase::Down if is_drag_region => Some(match self.drag_region_down(event.pos, event.now_ns) {
-                Some(cmd) => EventResponse::consumed().with_msg(make_msg(cmd)),
-                None => EventResponse::consumed().with_capture(),
-            }),
+            PointerPhase::Down if is_drag_region => {
+                Some(match self.drag_region_down(event.pos, event.now_ns) {
+                    Some(cmd) => EventResponse::consumed().with_msg(make_msg(cmd)),
+                    None => EventResponse::consumed().with_capture(),
+                })
+            }
             PointerPhase::Down if control.is_some() => {
                 self.clear_pending_move();
                 Some(EventResponse::consumed().with_capture().with_rebuild())
@@ -462,7 +385,7 @@ impl WindowChromeInteraction {
             }),
             PointerPhase::Up => if let Some(button) = control {
                 let mut r = EventResponse::consumed().with_release().with_rebuild();
-                if interaction.contains(Interaction::HOVER) { r.messages.push(make_msg(button.command())); }
+                if interaction.is_hovered() { r.messages.push(make_msg(button.command())); }
                 Some(r)
             } else {
                 self.drag_region_up().then(|| EventResponse::consumed().with_release())
@@ -481,7 +404,6 @@ impl WindowChromeInteraction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ctk_scene::{ClipTree, DisplayList, DrawCmd, EffectId, Size, TransformId};
 
     const SMALL_METRICS: WindowControlMetrics = WindowControlMetrics {
         tile: 36.0,
@@ -586,67 +508,70 @@ mod tests {
 
     #[test]
     fn paint_window_controls_renders_light_dark_hover_press_and_restore_icon() {
-        let dark_colors = WindowControlColors {
-            fill: [0.16, 0.16, 0.18, 0.72],
-            border: [1.0, 1.0, 1.0, 0.10],
-            icon: [0.95, 0.95, 0.96, 1.0],
-        };
-        let light_colors = WindowControlColors {
-            fill: [0.94, 0.94, 0.96, 0.78],
-            border: [0.0, 0.0, 0.0, 0.10],
-            icon: [0.12, 0.12, 0.14, 1.0],
-        };
+        use crate::retained::SubtreeBuilder;
+        use crate::style::{DefaultTheme, DefaultWindowControlClass, SurfaceTone};
+        use ctk_scene::DrawCmd;
 
-        let paint = |chrome: WindowChromeState, states: [Interaction; 3], colors| {
-            let buttons = SMALL_METRICS.buttons(1200.0, chrome);
-            let mut list = DisplayList::new(Size::new(1200.0, 800.0), 1.0);
-            let mut controls = WindowControls {
-                buttons: &buttons,
+        let dark_theme = DefaultTheme::dark();
+        let light_theme = DefaultTheme::light();
+        let rest = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, SurfaceTone::Opaque, Interaction::NONE);
+        let hover = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, SurfaceTone::Opaque, Interaction::HOVER);
+        let pressed = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, SurfaceTone::Opaque, Interaction::PRESSED);
+        let focused = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, SurfaceTone::Opaque, Interaction::FOCUS_VISIBLE);
+        let selected = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, SurfaceTone::Opaque, Interaction::SELECTED);
+        let disabled = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, SurfaceTone::Opaque, Interaction::DISABLED);
+        assert_ne!(hover.disc_fill, rest.disc_fill);
+        assert_ne!(pressed.disc_fill, hover.disc_fill);
+        assert_eq!(focused.disc_fill, rest.disc_fill);
+        assert_eq!(selected.disc_fill, rest.disc_fill);
+        assert_ne!(disabled.icon_color, rest.icon_color);
+
+        let paint = |chrome: WindowChromeState, states: [Interaction; 3], theme: &DefaultTheme| {
+            let mut out: SubtreeBuilder<WindowControlButton, ()> =
+                SubtreeBuilder::new([1200.0, 800.0], 1.0, false, crate::InteractionSnapshot::empty());
+            let mut ctx = PaintCtx::from_builder(&mut out);
+            WindowControls {
+                class_standard: DefaultWindowControlClass::Standard,
+                class_close: DefaultWindowControlClass::Close,
                 metrics: SMALL_METRICS,
-                maximized: chrome.maximized,
+                viewport_width: 1200.0,
+                chrome,
                 states,
-                colors,
-                icons: IconNames::GENERIC,
-            };
-            crate::paint_widget(&mut controls, Interaction::NONE, &mut list, &mut ClipTree::new(), TransformId::ROOT, None, EffectId::ROOT);
-            list
+                emit_hits: false,
+            }
+            .paint(&mut ctx, theme, |b| b);
+            out.list
         };
         let dark_list = paint(
             WindowChromeState::default(),
             [Interaction::HOVER, Interaction::NONE, Interaction::PRESSED | Interaction::HOVER],
-            dark_colors,
+            &dark_theme,
         );
         let light_list = paint(
             WindowChromeState::from_flags(true, false, TiledEdges::default(), WindowCapabilities::default()),
             [Interaction::NONE; 3],
-            light_colors,
+            &light_theme,
         );
 
         let dark_icons: Vec<&str> = dark_list
             .commands
             .iter()
             .filter_map(|cmd| match cmd {
-                DrawCmd::Icon { name, .. } => Some(*name),
+                DrawCmd::Icon { icon, .. } => Some(icon.as_str()),
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            dark_icons,
-            vec!["minimize", "maximize", "close"]
-        );
+        assert_eq!(dark_icons, vec!["minimize", "maximize", "close"]);
 
         let light_icons: Vec<&str> = light_list
             .commands
             .iter()
             .filter_map(|cmd| match cmd {
-                DrawCmd::Icon { name, .. } => Some(*name),
+                DrawCmd::Icon { icon, .. } => Some(icon.as_str()),
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            light_icons,
-            vec!["minimize", "restore", "close"]
-        );
+        assert_eq!(light_icons, vec!["minimize", "restore", "close"]);
 
         let dark_fills: Vec<[f32; 4]> = dark_list
             .commands
@@ -659,7 +584,7 @@ mod tests {
         assert_eq!(dark_fills.len(), 3);
         assert_ne!(dark_fills[0], dark_fills[1]);
         assert_ne!(dark_fills[2], dark_fills[0]);
-        assert_eq!(dark_fills[1], dark_colors.fill);
+        assert_eq!(dark_fills[1], rest.disc_fill.0);
 
         let light_fills: Vec<[f32; 4]> = light_list
             .commands
@@ -749,19 +674,23 @@ mod tests {
         assert_eq!(states[1], Interaction::HOVER);
         assert_eq!(states[2], Interaction::PRESSED | Interaction::HOVER);
 
+        use crate::retained::SubtreeBuilder;
+        use crate::style::{DefaultTheme, DefaultWindowControlClass};
+        let theme = DefaultTheme::dark();
         let mut out: SubtreeBuilder<WindowControlButton, ()> = SubtreeBuilder::new([1200.0, 800.0], 1.0, true, crate::InteractionSnapshot::empty());
-        let bounds = WindowControls::emit_into(
-            SMALL_METRICS,
-            1200.0,
-            WindowChromeState::default(),
-            states,
-            WindowControlColors { fill: [0.2; 4], border: [0.4; 4], icon: [1.0; 4] },
-            IconNames::GENERIC,
-            EffectId::ROOT,
-            true,
-            &mut out,
-            |b| b,
-        );
+        let bounds = {
+            let mut ctx = PaintCtx::from_builder(&mut out);
+            WindowControls {
+                class_standard: DefaultWindowControlClass::Standard,
+                class_close: DefaultWindowControlClass::Close,
+                metrics: SMALL_METRICS,
+                viewport_width: 1200.0,
+                chrome: WindowChromeState::default(),
+                states,
+                emit_hits: true,
+            }
+            .paint(&mut ctx, &theme, |b| b)
+        };
         assert!(!bounds.is_empty());
         assert_eq!(out.content_damage_base.len(), 3);
         assert_eq!(out.hits.iter().count(), 3);

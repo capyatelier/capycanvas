@@ -1,8 +1,11 @@
 use std::sync::Arc;
 
 use ctk_scene::{
-    Color, CustomDraw, CustomNodeId, DisplayList, DrawCmd, EffectId, EffectTree, GlassMode,
-    HitTestRegions, Radii, Rect, SceneTransaction, ScrollTree, ShapeKind, Size, TextRun,
+    ClipNode, ClipTree, Color, CustomDraw, CustomNodeId, CustomParamData, CustomParams,
+    DisplayList, DrawCmd, EffectId, EffectTree, FillQuad, FillStyle, FontFamilyKind, GlassMode,
+    GradientStop, GradientStops, HitTestRegions, IconId, ParamReader, ParamWriter, PolylineVertex,
+    Radii, Rect, SceneTransaction, ScrollTree, ShadowCutout, ShapeKind, Size, StrokeAlign,
+    TextMeasureCache, TextMeasureRequest, TextMeasurer, TextRun, TextStyle, TextTruncate,
     TransformId, TransformTree,
 };
 
@@ -29,6 +32,8 @@ fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneT
         color: [0.0, 0.0, 0.0, 0.24],
         offset: [0.0, 4.0],
         blur_radius: 10.0,
+        spread: 0.0,
+        cutout: None,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -36,6 +41,7 @@ fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneT
     list.push(DrawCmd::GlassPanel {
         rect: left_panel,
         radii: Radii::uniform(TEST_SURFACE_RADIUS),
+        shape: ShapeKind::Squircle,
         tint: [0.16, 0.17, 0.20, 0.88],
         border_color: [1.0, 1.0, 1.0, 0.12],
         border_width: 1.0,
@@ -62,6 +68,8 @@ fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneT
         color: [0.0, 0.0, 0.0, 0.24],
         offset: [0.0, 4.0],
         blur_radius: 10.0,
+        spread: 0.0,
+        cutout: None,
         transform: moving_tx,
         clip: None,
         effect: EffectId::ROOT,
@@ -69,6 +77,7 @@ fn test_damage_scene(viewport: [f32; 2], scale: f32, offset: [f32; 2]) -> SceneT
     list.push(DrawCmd::GlassPanel {
         rect: moving_panel,
         radii: Radii::uniform(TEST_SURFACE_RADIUS),
+        shape: ShapeKind::Squircle,
         tint: [0.18, 0.19, 0.23, 0.88],
         border_color: [1.0, 1.0, 1.0, 0.14],
         border_width: 1.0,
@@ -719,6 +728,8 @@ fn shadow_sdf_is_finite_across_extreme_blur_ratios_and_surface_color_spaces() {
             color: [0.0, 0.0, 0.0, 0.16],
             offset: [0.0, 2.0],
             blur_radius: blur,
+            spread: 0.0,
+            cutout: None,
             transform: TransformId::ROOT,
             clip: None,
             effect: EffectId::ROOT,
@@ -939,6 +950,7 @@ fn option_a_moving_glass_matches_still_glass_with_zero_trailing_or_seams() {
         list.push(DrawCmd::GlassPanel {
             rect: panel_rect,
             radii: Radii::uniform(TEST_SURFACE_RADIUS),
+            shape: ShapeKind::Squircle,
             tint,
             border_color: border,
             border_width: 1.0,
@@ -1202,6 +1214,8 @@ fn cached_shadow_matches_analytical_across_panels_pills_and_rails() {
             color: [0.0, 0.0, 0.0, alpha],
             offset,
             blur_radius: blur,
+            spread: 0.0,
+            cutout: None,
             transform: TransformId::ROOT,
             clip: None,
             effect: EffectId::ROOT,
@@ -1287,6 +1301,25 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TestColorParams {
+    rgb: [f32; 3],
+}
+
+impl CustomParamData for TestColorParams {
+    fn encode_params(&self, dst: &mut [u8]) -> usize {
+        let mut w = ParamWriter::new(dst);
+        w.write_f32_array(self.rgb);
+        w.finish()
+    }
+
+    fn decode_params(src: &[u8]) -> Option<Self> {
+        Some(Self {
+            rgb: ParamReader::new(src).read_f32_array::<3>()?,
+        })
+    }
+}
+
 #[derive(Default)]
 struct TestColorNode {
     pipelines: CustomPipelineSlot,
@@ -1347,7 +1380,7 @@ impl CustomRenderNode for TestColorNode {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let idx = self.bake_data.len() as u32;
         let b = spec.px_bounds.to_array();
-        let p = spec.cmd.params;
+        let p = spec.params::<TestColorParams>().map_or([0.0; 3], |v| v.rgb);
         self.bake_data
             .push([b[0], b[1], b[2], b[3], p[0], p[1], p[2], spec.opacity]);
         idx
@@ -1396,7 +1429,7 @@ impl CustomRenderNode for TestColorNode {
         );
         let idx = self.direct_data.len() as u32;
         let b = spec.px_bounds.to_array();
-        let p = spec.cmd.params;
+        let p = spec.params::<TestColorParams>().map_or([0.0; 3], |v| v.rgb);
         self.direct_data
             .push([b[0], b[1], b[2], b[3], p[0], p[1], p[2], spec.opacity]);
         idx
@@ -1469,7 +1502,7 @@ fn custom_render_node_caches_layer_and_supports_direct_draw() {
             rect: Rect::new(16.0, 16.0, 160.0, 160.0),
             cache_key: Some(step),
             cache_group: 0,
-            params: [rgb[0], rgb[1], rgb[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            params: CustomParams::encode(&TestColorParams { rgb }),
             extra: None,
             transform: TransformId::ROOT,
             clip: None,
@@ -1480,20 +1513,7 @@ fn custom_render_node_caches_layer_and_supports_direct_draw() {
             rect: Rect::new(192.0, 192.0, 48.0, 48.0),
             cache_key: None,
             cache_group: 1,
-            params: [
-                direct_rgb[0],
-                direct_rgb[1],
-                direct_rgb[2],
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-            ],
+            params: CustomParams::encode(&TestColorParams { rgb: direct_rgb }),
             extra: None,
             transform: TransformId::ROOT,
             clip: None,
@@ -1586,7 +1606,7 @@ fn custom_cache_releases_undrawn_entries_and_respects_budget_and_cap() {
             rect,
             cache_key: Some(key),
             cache_group: 0,
-            params: [rgb[0], rgb[1], rgb[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            params: CustomParams::encode(&TestColorParams { rgb }),
             extra: None,
             transform: TransformId::ROOT,
             clip: None,
@@ -1980,4 +2000,674 @@ fn window_corner_mask_clips_floating_corners_and_preserves_square_windows() {
         sq_prof.draw_calls + 1,
         "zero radius should skip corner mask pass"
     );
+}
+
+fn empty_tx(list: DisplayList, clips: ClipTree) -> SceneTransaction {
+    SceneTransaction {
+        display_list: Arc::new(list),
+        transforms: TransformTree::new(),
+        clips,
+        effects: EffectTree::new(),
+        scrolls: ScrollTree::new(),
+        hit_regions: HitTestRegions::default(),
+        dirty_rects: Vec::new(),
+        full_redraw: true,
+    }
+}
+
+fn px_at(buf: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * width + x) * 4) as usize;
+    [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+}
+
+#[test]
+fn glass_shape_circle_differs_from_squircle_with_backdrop() {
+    let (device, queue) = headless_device();
+    let extent = [128u32, 128];
+    let (_bd_tex, bd_view, blur_size) = create_backdrop(&device, &queue, extent);
+    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION);
+
+    let render_shape = |shape: ShapeKind, mode: GlassMode| -> Vec<u8> {
+        let (tex, view) = create_target(&device, extent);
+        let renderer = UiRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SurfaceColorSpace::Srgb,
+            None,
+        );
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let mut list = DisplayList::new(Size::new(128.0, 128.0), 1.0);
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(14.0, 14.0, 100.0, 100.0),
+            radii: Radii::uniform(50.0),
+            shape,
+            tint: [0.20, 0.25, 0.35, 0.65],
+            border_color: [1.0, 1.0, 1.0, 0.3],
+            border_width: 1.0,
+            mode,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        let tx = empty_tx(list, ClipTree::new());
+        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&tx));
+        readback_rgba8(&device, &queue, &tex, extent)
+    };
+
+    for mode in [GlassMode::MovingOwnsBlur, GlassMode::StillContentBlur] {
+        let circle_px = render_shape(ShapeKind::Circle, mode);
+        let squircle_px = render_shape(ShapeKind::Squircle, mode);
+
+        let circle_corner = px_at(&circle_px, extent[0], 26, 26);
+        let squircle_corner = px_at(&squircle_px, extent[0], 26, 26);
+        assert_eq!(circle_corner[3], 0, "circle glass leaked into diagonal corner ({mode:?}): {circle_corner:?}");
+        assert!(squircle_corner[3] > 150, "squircle glass missing diagonal corner ({mode:?}): {squircle_corner:?}");
+
+        let circle_center = px_at(&circle_px, extent[0], 64, 64);
+        let squircle_center = px_at(&squircle_px, extent[0], 64, 64);
+        assert_eq!(circle_center, squircle_center);
+    }
+}
+
+#[test]
+fn fill_quad_renders_linear_radial_and_checker_with_zero_steady_allocs() {
+    let (device, queue) = headless_device();
+    let extent = [256u32, 160];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let mut list = DisplayList::new(Size::new(256.0, 160.0), 1.0);
+    let lin_stops = GradientStops::from_slice(&[
+        GradientStop::new(0.0, [1.0, 0.0, 0.0, 1.0]),
+        GradientStop::new(0.5, [0.0, 1.0, 0.0, 1.0]),
+        GradientStop::new(1.0, [0.0, 0.0, 1.0, 1.0]),
+    ]);
+    list.push(DrawCmd::FillQuad(Box::new(FillQuad {
+        rect: Rect::new(8.0, 8.0, 100.0, 40.0),
+        radii: Radii::uniform(10.0),
+        shape: ShapeKind::Squircle,
+        fill: FillStyle::linear([0.0, 0.5], [1.0, 0.5], lin_stops),
+        border_color: Color::TRANSPARENT.to_array(),
+        border_width: 0.0,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    })));
+
+    let rad_stops = GradientStops::two([1.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]);
+    list.push(DrawCmd::FillQuad(Box::new(FillQuad {
+        rect: Rect::new(128.0, 8.0, 80.0, 80.0),
+        radii: Radii::uniform(40.0),
+        shape: ShapeKind::Circle,
+        fill: FillStyle::radial([0.5, 0.5], 0.5, rad_stops),
+        border_color: Color::TRANSPARENT.to_array(),
+        border_width: 0.0,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    })));
+
+    list.push(DrawCmd::FillQuad(Box::new(FillQuad {
+        rect: Rect::new(8.0, 72.0, 64.0, 64.0),
+        radii: Radii::uniform(6.0),
+        shape: ShapeKind::Squircle,
+        fill: FillStyle::checker(8.0, [1.0, 1.0, 1.0, 1.0], [0.2, 0.2, 0.2, 1.0]),
+        border_color: Color::TRANSPARENT.to_array(),
+        border_width: 0.0,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    })));
+
+    let tx = empty_tx(list, ClipTree::new());
+    let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let prof2 = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    assert_eq!(prof2.alloc_count, 0);
+
+    let px = readback_rgba8(&device, &queue, &tex, extent);
+
+    let lin_left = px_at(&px, extent[0], 12, 28);
+    let lin_mid = px_at(&px, extent[0], 58, 28);
+    let lin_right = px_at(&px, extent[0], 104, 28);
+    let lin_corner = px_at(&px, extent[0], 8, 8);
+    assert!(lin_left[0] > 220 && lin_left[1] < 40 && lin_left[3] == 255, "lin_left={lin_left:?}");
+    assert!(lin_mid[1] > 220 && lin_mid[0] < 40 && lin_mid[2] < 40, "lin_mid={lin_mid:?}");
+    assert!(lin_right[2] > 220 && lin_right[1] < 40 && lin_right[3] == 255, "lin_right={lin_right:?}");
+    assert_eq!(lin_corner[3], 0, "lin_corner={lin_corner:?}");
+
+    let rad_center = px_at(&px, extent[0], 168, 48);
+    let rad_edge = px_at(&px, extent[0], 202, 48);
+    let rad_out = px_at(&px, extent[0], 132, 12);
+    assert!(rad_center[0] > 230 && rad_center[1] > 230 && rad_center[2] < 30, "rad_center={rad_center:?}");
+    assert!(rad_edge[2] > 180 && rad_edge[0] < 80, "rad_edge={rad_edge:?}");
+    assert_eq!(rad_out[3], 0, "rad_out={rad_out:?}");
+
+    let chk_00 = px_at(&px, extent[0], 12, 76);
+    let chk_10 = px_at(&px, extent[0], 20, 76);
+    let chk_01 = px_at(&px, extent[0], 12, 84);
+    let chk_11 = px_at(&px, extent[0], 20, 84);
+    assert!(chk_00[0] > 240 && chk_11[0] > 240, "chk light: {chk_00:?} {chk_11:?}");
+    assert!(chk_10[0] < 70 && chk_01[0] < 70 && chk_10[3] == 255, "chk dark: {chk_10:?} {chk_01:?}");
+}
+
+#[test]
+fn strokes_render_ring_arc_caps_and_offset_alignments() {
+    let (device, queue) = headless_device();
+    let extent = [288u32, 192];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let mut list = DisplayList::new(Size::new(288.0, 192.0), 1.0);
+    list.push(DrawCmd::RingArc {
+        center: [48.0, 48.0],
+        radius: 24.0,
+        thickness: 6.0,
+        start_angle: 0.0,
+        sweep_angle: std::f32::consts::TAU,
+        round_caps: false,
+        align: StrokeAlign::Center,
+        color: [1.0, 0.2, 0.2, 1.0],
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    list.push(DrawCmd::RingArc {
+        center: [144.0, 48.0],
+        radius: 24.0,
+        thickness: 8.0,
+        start_angle: 0.0,
+        sweep_angle: std::f32::consts::FRAC_PI_2,
+        round_caps: true,
+        align: StrokeAlign::Center,
+        color: [0.2, 1.0, 0.2, 1.0],
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    list.push(DrawCmd::RingArc {
+        center: [232.0, 48.0],
+        radius: 24.0,
+        thickness: 8.0,
+        start_angle: 0.0,
+        sweep_angle: std::f32::consts::FRAC_PI_2,
+        round_caps: false,
+        align: StrokeAlign::Center,
+        color: [0.2, 0.4, 1.0, 1.0],
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    list.push(DrawCmd::StrokeQuad {
+        rect: Rect::new(20.0, 116.0, 60.0, 40.0),
+        radii: Radii::uniform(6.0),
+        shape: ShapeKind::Squircle,
+        color: [1.0, 0.8, 0.1, 1.0],
+        width: 4.0,
+        offset: 0.0,
+        align: StrokeAlign::Inside,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    list.push(DrawCmd::StrokeQuad {
+        rect: Rect::new(128.0, 116.0, 60.0, 40.0),
+        radii: Radii::uniform(8.0),
+        shape: ShapeKind::Squircle,
+        color: [0.1, 0.9, 1.0, 1.0],
+        width: 4.0,
+        offset: 3.0,
+        align: StrokeAlign::Outside,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+
+    let tx = empty_tx(list, ClipTree::new());
+    let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let prof2 = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    assert_eq!(prof2.alloc_count, 0);
+
+    let px = readback_rgba8(&device, &queue, &tex, extent);
+
+    assert_eq!(px_at(&px, extent[0], 48, 48)[3], 0);
+    assert_eq!(px_at(&px, extent[0], 72, 48)[3], 255);
+    assert_eq!(px_at(&px, extent[0], 82, 48)[3], 0);
+
+    assert_eq!(px_at(&px, extent[0], 161, 65)[3], 255);
+    assert_eq!(px_at(&px, extent[0], 120, 48)[3], 0);
+    assert!(px_at(&px, extent[0], 168, 46)[3] > 200, "round cap should extend above angle 0");
+
+    assert_eq!(px_at(&px, extent[0], 249, 65)[3], 255);
+    assert_eq!(px_at(&px, extent[0], 256, 46)[3], 0, "flat cap must not extend above angle 0");
+
+    assert_eq!(px_at(&px, extent[0], 22, 136)[3], 255);
+    assert_eq!(px_at(&px, extent[0], 17, 136)[3], 0);
+    assert_eq!(px_at(&px, extent[0], 50, 136)[3], 0);
+
+    assert_eq!(px_at(&px, extent[0], 158, 136)[3], 0);
+    assert_eq!(px_at(&px, extent[0], 126, 136)[3], 0);
+    assert_eq!(px_at(&px, extent[0], 123, 136)[3], 255);
+    assert_eq!(px_at(&px, extent[0], 116, 136)[3], 0);
+}
+
+#[test]
+fn concave_fillet_renders_tab_feet_and_arc_border() {
+    let (device, queue) = headless_device();
+    let extent = [192u32, 96];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let mut list = DisplayList::new(Size::new(192.0, 96.0), 1.0);
+    list.push(DrawCmd::ConcaveFillet {
+        rect: Rect::new(16.0, 16.0, 24.0, 24.0),
+        radii: Radii::new(24.0, 0.0, 0.0, 0.0),
+        shape: ShapeKind::Squircle,
+        fill: [0.2, 0.4, 0.9, 1.0],
+        border_color: [1.0, 1.0, 1.0, 1.0],
+        border_width: 2.0,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    list.push(DrawCmd::ConcaveFillet {
+        rect: Rect::new(64.0, 16.0, 80.0, 16.0),
+        radii: Radii::new(16.0, 16.0, 0.0, 0.0),
+        shape: ShapeKind::Squircle,
+        fill: [0.15, 0.85, 0.35, 1.0],
+        border_color: Color::TRANSPARENT.to_array(),
+        border_width: 0.0,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+
+    let tx = empty_tx(list, ClipTree::new());
+    let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let prof2 = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    assert_eq!(prof2.alloc_count, 0);
+
+    let px = readback_rgba8(&device, &queue, &tex, extent);
+
+    assert_eq!(px_at(&px, extent[0], 20, 20)[3], 0);
+    assert_eq!(px_at(&px, extent[0], 28, 28)[3], 0);
+    let foot_br = px_at(&px, extent[0], 39, 39);
+    assert!(
+        foot_br[2] > 180 && foot_br[0] < 90 && foot_br[3] == 255,
+        "concave foot wedge fill wrong at BR: {foot_br:?}"
+    );
+    let foot_arc = px_at(&px, extent[0], 37, 37);
+    assert!(
+        foot_arc[0] > 180 && foot_arc[1] > 180 && foot_arc[2] > 180 && foot_arc[3] == 255,
+        "concave foot arc border missing: {foot_arc:?}"
+    );
+
+    assert_eq!(px_at(&px, extent[0], 66, 18)[3], 0);
+    assert_eq!(px_at(&px, extent[0], 141, 18)[3], 0);
+    let bridge_mid = px_at(&px, extent[0], 104, 24);
+    let left_tip = px_at(&px, extent[0], 78, 30);
+    let right_tip = px_at(&px, extent[0], 129, 30);
+    assert!(bridge_mid[1] > 180 && bridge_mid[3] == 255, "bridge_mid={bridge_mid:?}");
+    assert!(left_tip[1] > 180 && left_tip[3] == 255, "left_tip={left_tip:?}");
+    assert!(right_tip[1] > 180 && right_tip[3] == 255, "right_tip={right_tip:?}");
+}
+
+#[test]
+fn polyline_uneven_capsule_renders_tapered_wedge_and_gradient() {
+    let (device, queue) = headless_device();
+    let extent = [256u32, 128];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let mut list = DisplayList::new(Size::new(256.0, 128.0), 1.0);
+    list.push(DrawCmd::Polyline {
+        vertices: Arc::from([
+            PolylineVertex::new([24.0, 64.0], 24.0, [1.0, 0.0, 0.0, 1.0]),
+            PolylineVertex::new([224.0, 64.0], 4.0, [0.0, 0.0, 1.0, 1.0]),
+        ]),
+        closed: false,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+
+    let tx = empty_tx(list, ClipTree::new());
+    let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let prof2 = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    assert_eq!(prof2.alloc_count, 0);
+
+    let px = readback_rgba8(&device, &queue, &tex, extent);
+
+    let wide_upper = px_at(&px, extent[0], 24, 56);
+    let wide_out = px_at(&px, extent[0], 24, 48);
+    assert!(wide_upper[0] > 220 && wide_upper[3] == 255, "wide_upper={wide_upper:?}");
+    assert_eq!(wide_out[3], 0, "wide_out={wide_out:?}");
+
+    let mid_center = px_at(&px, extent[0], 124, 64);
+    let mid_in = px_at(&px, extent[0], 124, 59);
+    let mid_out = px_at(&px, extent[0], 124, 52);
+    assert!(mid_center[0] > 90 && mid_center[2] > 90 && mid_center[3] == 255, "mid_center={mid_center:?}");
+    assert_eq!(mid_in[3], 255, "mid_in={mid_in:?}");
+    assert_eq!(mid_out[3], 0, "mid_out={mid_out:?}");
+
+    let narrow_center = px_at(&px, extent[0], 224, 64);
+    let narrow_out = px_at(&px, extent[0], 224, 56);
+    assert!(narrow_center[2] > 220 && narrow_center[3] == 255, "narrow_center={narrow_center:?}");
+    assert_eq!(narrow_out[3], 0, "narrow_out={narrow_out:?}");
+}
+
+#[test]
+fn shadow_spread_expands_and_cutout_masks_joined_surface() {
+    let (device, queue) = headless_device();
+    let extent = [192u32, 192];
+
+    let render_shadow = |spread: f32, cutout: Option<ShadowCutout>| -> Vec<u8> {
+        let (tex, view) = create_target(&device, extent);
+        let renderer = UiRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            SurfaceColorSpace::Srgb,
+            None,
+        );
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let mut list = DisplayList::new(Size::new(192.0, 192.0), 1.0);
+        list.push(DrawCmd::ShadowSdf {
+            rect: Rect::new(48.0, 48.0, 64.0, 64.0),
+            radii: Radii::uniform(8.0),
+            shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.8],
+            offset: [0.0, 0.0],
+            blur_radius: 6.0,
+            spread,
+            cutout,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        let tx = empty_tx(list, ClipTree::new());
+        driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+        readback_rgba8(&device, &queue, &tex, extent)
+    };
+
+    let base_px = render_shadow(0.0, None);
+    let spread_px = render_shadow(8.0, None);
+    let cutout_px = render_shadow(
+        8.0,
+        Some(ShadowCutout {
+            rect: Rect::new(112.0, 48.0, 48.0, 64.0),
+            radii: Radii::ZERO,
+            shape: ShapeKind::Squircle,
+        }),
+    );
+
+    let left_base = px_at(&base_px, extent[0], 42, 80)[3];
+    let left_spread = px_at(&spread_px, extent[0], 42, 80)[3];
+    let left_cutout = px_at(&cutout_px, extent[0], 42, 80)[3];
+    assert!(
+        left_spread > left_base + 120,
+        "spread=8 alpha {left_spread} did not expand over spread=0 alpha {left_base}"
+    );
+    assert_eq!(left_cutout, left_spread);
+
+    let right_spread = px_at(&spread_px, extent[0], 116, 80)[3];
+    let right_cutout = px_at(&cutout_px, extent[0], 116, 80)[3];
+    assert!(right_spread > 180, "expected spread shadow on right edge: {right_spread}");
+    assert_eq!(right_cutout, 0, "cutout failed to mask joined surface: {right_cutout}");
+}
+
+#[test]
+fn animated_rounded_clip_updates_damage_and_pixels_without_rebuilding_display_list() {
+    let (device, queue) = headless_device();
+    let extent = [256u32, 160];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let mut clips = ClipTree::new();
+    let clip_id = clips.push(ClipNode {
+        parent: None,
+        rect: Rect::new(16.0, 16.0, 96.0, 96.0),
+        radii: Radii::ZERO,
+        transform: TransformId::ROOT,
+    });
+
+    let mut list = DisplayList::new(Size::new(256.0, 160.0), 1.0);
+    list.push(DrawCmd::QuadSdf {
+        rect: Rect::new(16.0, 16.0, 208.0, 112.0),
+        radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
+        fill: [0.9, 0.15, 0.15, 1.0],
+        border_color: Color::TRANSPARENT.to_array(),
+        border_width: 0.0,
+        transform: TransformId::ROOT,
+        clip: Some(clip_id),
+        effect: EffectId::ROOT,
+    });
+
+    let mut tx = empty_tx(list, clips);
+    let shared_list = tx.display_list.clone();
+
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let px0 = readback_rgba8(&device, &queue, &tex, extent);
+    assert_eq!(px_at(&px0, extent[0], 64, 64)[3], 255);
+    assert_eq!(px_at(&px0, extent[0], 18, 18)[3], 255);
+    assert_eq!(px_at(&px0, extent[0], 160, 64)[3], 0);
+
+    tx.full_redraw = false;
+    tx.dirty_rects.clear();
+    tx.clips
+        .set_bounds(clip_id, Rect::new(16.0, 16.0, 192.0, 96.0), Radii::uniform(28.0));
+    assert!(Arc::ptr_eq(&tx.display_list, &shared_list));
+
+    let p1 = driver.render(&device, &queue, &view, extent, 1, None, Some(&tx));
+    assert!(!p1.full_redraw);
+    assert!(p1.damage_px > 0);
+    let px1 = readback_rgba8(&device, &queue, &tex, extent);
+    assert_eq!(px_at(&px1, extent[0], 160, 64)[3], 255, "expanded clip did not reveal pixels");
+    assert_eq!(px_at(&px1, extent[0], 18, 18)[3], 0, "updated rounded clip radii did not clip corner");
+
+    let p2 = driver.render(&device, &queue, &view, extent, 1, None, Some(&tx));
+    assert_eq!(p2.damage_px, 0);
+    assert_eq!(p2.draw_calls, 0);
+}
+
+#[test]
+fn rich_text_style_family_tnum_line_height_ellipsis_and_measure_cache() {
+    let (device, queue) = headless_device();
+    let extent = [320u32, 220];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let mut shaper = crate::TextShaper::default();
+    let mut cache = TextMeasureCache::new();
+    let mono_style = TextStyle::new(16.0)
+        .with_family(FontFamilyKind::Monospace)
+        .with_tabular_nums(true);
+    let m_ones = cache.measure(&mut shaper, TextMeasureRequest::new("1111", mono_style));
+    let m_eights = cache.measure(&mut shaper, TextMeasureRequest::new("8888", mono_style));
+    assert!(
+        (m_ones.width - m_eights.width).abs() < 0.5,
+        "monospace tabular widths diverged: {m_ones:?} vs {m_eights:?}"
+    );
+    let m_cached = cache.measure(&mut shaper, TextMeasureRequest::new("1111", mono_style));
+    assert_eq!(m_cached, m_ones);
+    assert_eq!(cache.len(), 2);
+
+    let tight_style = TextStyle::new(14.0).with_line_height(Some(1.1));
+    let loose_style = TextStyle::new(14.0).with_line_height(Some(2.2));
+    let h_tight = shaper
+        .measure_styled(TextMeasureRequest::new("Alpha\nBeta", tight_style))
+        .height;
+    let h_loose = shaper
+        .measure_styled(TextMeasureRequest::new("Alpha\nBeta", loose_style))
+        .height;
+    assert!(
+        h_loose > h_tight * 1.5,
+        "line_height scaling ineffective: tight={h_tight} loose={h_loose}"
+    );
+
+    let ellipsis_only = TextRun::new(
+        "…",
+        Rect::new(0.0, 0.0, 60.0, 24.0),
+        14.0,
+        [1.0; 4],
+        TransformId::ROOT,
+        None,
+        EffectId::ROOT,
+    );
+    let ellipsis_glyph = driver
+        .renderer
+        .glyph_atlas
+        .shape_text_run(&ellipsis_only, 1.0)
+        .glyphs[0];
+
+    let trunc_run = TextRun::new(
+        "Unsharp Mask And Very Long Panel Control Label",
+        Rect::new(16.0, 16.0, 88.0, 24.0),
+        14.0,
+        [1.0; 4],
+        TransformId::ROOT,
+        None,
+        EffectId::ROOT,
+    )
+    .with_max_lines(Some(1))
+    .with_truncate(TextTruncate::Ellipsis);
+    let trunc_glyphs = driver
+        .renderer
+        .glyph_atlas
+        .shape_text_run(&trunc_run, 1.0)
+        .glyphs
+        .clone();
+    assert!(!trunc_glyphs.is_empty());
+    let last_g = trunc_glyphs.last().unwrap();
+    assert_eq!(
+        (last_g.font_id, last_g.glyph_id),
+        (ellipsis_glyph.font_id, ellipsis_glyph.glyph_id),
+        "truncated text did not end with ellipsis glyph"
+    );
+    for g in &trunc_glyphs {
+        assert!(g.x_px <= trunc_run.rect.width + 0.5);
+    }
+
+    let mono_run = TextRun::new(
+        "12345 88888",
+        Rect::new(16.0, 52.0, 240.0, 24.0),
+        16.0,
+        [0.9, 0.95, 1.0, 1.0],
+        TransformId::ROOT,
+        None,
+        EffectId::ROOT,
+    )
+    .with_family(FontFamilyKind::Monospace)
+    .with_tabular_nums(true);
+
+    let spaced_run = TextRun::new(
+        "Line One\nLine Two",
+        Rect::new(16.0, 92.0, 200.0, 90.0),
+        14.0,
+        [1.0, 0.9, 0.8, 1.0],
+        TransformId::ROOT,
+        None,
+        EffectId::ROOT,
+    )
+    .with_family(FontFamilyKind::Serif)
+    .with_line_height(Some(2.2));
+
+    let mut list = DisplayList::new(Size::new(320.0, 220.0), 1.0);
+    list.push(DrawCmd::TextRun(trunc_run));
+    list.push(DrawCmd::TextRun(mono_run));
+    list.push(DrawCmd::TextRun(spaced_run));
+    let tx = empty_tx(list, ClipTree::new());
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let px = readback_rgba8(&device, &queue, &tex, extent);
+    let lit = px.as_chunks::<4>().0.iter().filter(|p| p[3] > 20).count();
+    assert!(lit > 300, "rich text runs produced too few lit pixels: {lit}");
+}
+
+#[test]
+fn interned_dynamic_icon_id_rasterizes_and_renders() {
+    struct DynamicIconSet;
+
+    impl crate::IconSet for DynamicIconSet {
+        fn svg(&self, name: &str) -> Option<&'static str> {
+            (name == "dynamic-badge-7").then_some(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" fill="currentColor"/></svg>"#,
+            )
+        }
+    }
+
+    let (device, queue) = headless_device();
+    let extent = [64u32, 64];
+    let (tex, view) = create_target(&device, extent);
+    let mut renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    renderer.register_icons(Arc::new(DynamicIconSet));
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let dynamic_name = format!("dynamic-badge-{}", 7);
+    let icon = IconId::intern(&dynamic_name);
+    let mut list = DisplayList::new(Size::new(64.0, 64.0), 1.0);
+    list.push(DrawCmd::Icon {
+        rect: Rect::new(16.0, 16.0, 32.0, 32.0),
+        icon,
+        tint: [0.2, 0.9, 0.4, 1.0],
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    let tx = empty_tx(list, ClipTree::new());
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let px = readback_rgba8(&device, &queue, &tex, extent);
+
+    let center = px_at(&px, extent[0], 32, 32);
+    let outside = px_at(&px, extent[0], 4, 4);
+    assert!(center[1] > 200 && center[3] == 255, "dynamic icon center missing: {center:?}");
+    assert_eq!(outside[3], 0, "dynamic icon leaked outside rect: {outside:?}");
 }

@@ -758,7 +758,7 @@ fn virtualized_brushes_scroll_launches_compositor_fling_and_settles() {
     host.update_snapshot(snap0, 0);
     let built0 = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
     let list_rect = host.target_arr(TargetQuery::BrushesList).expect("list:brushes");
-    assert!(built0.scene.scrolls.len() >= 1);
+    assert!(!built0.scene.scrolls.is_empty());
 
     let x = list_rect[0] + list_rect[2] * 0.5;
     let y0 = list_rect[1] + list_rect[3] * 0.75;
@@ -1480,19 +1480,14 @@ fn panel_drag_2x_returns_layers_in_place_without_offsetting_source_group() {
     let mut step_touch = |phase: ContactPhase, pos: [f32; 2], t: u64| {
         let out = host.touch_event(1, phase, pos, viewport, t);
         for action in out.actions {
-            if let UiAction::DragWorkspace {
-                phase: ContactPhase::Move,
-                ref tabs,
-                ..
-            } = action
+            if let UiAction::DragWorkspace { phase: ContactPhase::Move, ref tabs, .. } = action
+                && let Some(tab16) = tabs.iter().find(|tab| tab.group == 16)
             {
-                if let Some(tab16) = tabs.iter().find(|tab| tab.group == 16) {
-                    assert!(
-                        tab16.bounds.x >= 500.0,
-                        "stationary source group 16 tab hit was dragged off-dock: {:?}",
-                        tab16.bounds
-                    );
-                }
+                assert!(
+                    tab16.bounds.x >= 500.0,
+                    "stationary source group 16 tab hit was dragged off-dock: {:?}",
+                    tab16.bounds
+                );
             }
             seq += 1;
             let _ = session.dispatch(action);
@@ -2598,7 +2593,9 @@ fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radiu
             .commands
             .iter()
             .filter_map(|cmd| match cmd {
-                DrawCmd::Icon { name, .. } if name.starts_with("window-") => Some(*name),
+                DrawCmd::Icon { icon, .. } if icon.as_str().starts_with("window-") => {
+                    Some(icon.as_str())
+                }
                 _ => None,
             })
             .collect();
@@ -2669,7 +2666,9 @@ fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radiu
             .commands
             .iter()
             .filter_map(|cmd| match cmd {
-                DrawCmd::Icon { name, .. } if name.starts_with("window-") => Some(*name),
+                DrawCmd::Icon { icon, .. } if icon.as_str().starts_with("window-") => {
+                    Some(icon.as_str())
+                }
                 _ => None,
             })
             .collect();
@@ -3602,29 +3601,6 @@ fn workspace_switcher_header_buttons_expose_toggled_state_and_switch() {
 }
 
 #[test]
-fn ctk_render_gamut_matrices_match_layer_core() {
-    let expected_p3 = layer_core::color::RgbSpace::Srgb
-        .linear_transform(layer_core::color::RgbSpace::DisplayP3);
-    let expected_bt2020 = layer_core::color::hdr::srgb_to_bt2020();
-    for (name, actual, expected) in [
-        ("srgb_to_display_p3", ctk_render::SRGB_TO_DISPLAY_P3, expected_p3),
-        ("srgb_to_bt2020", ctk_render::SRGB_TO_BT2020, expected_bt2020),
-    ] {
-        for r in 0..3 {
-            for c in 0..3 {
-                let diff = (actual[r][c] - expected[r][c]).abs();
-                assert!(
-                    diff < 1e-12,
-                    "{name}[{r}][{c}] mismatch: actual={}, expected={}, diff={diff}",
-                    actual[r][c],
-                    expected[r][c]
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn declared_workspace_and_overlay_a11y_preserves_order_and_drag_translation() {
     let mut h = A11yHarness::windows();
     let tree = h.tree();
@@ -3787,4 +3763,233 @@ fn unrelated_layout_tab_switch_does_not_rebuild_untouched_panel_groups() {
     let revs1 = host.group_revisions();
     assert!(revs1[&target_id] > revs0[&target_id], "switched group must rebuild");
     assert_eq!(revs1[&untouched_id], revs0[&untouched_id], "untouched group {untouched_id} rebuilt on unrelated tab switch");
+}
+
+#[test]
+fn layer_ui_app_boundary_scan_forbids_raw_style_and_draw_cmds() {
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![src_dir];
+    let mut files = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && path.file_name().is_some_and(|n| n != "tests.rs")
+            {
+                files.push(path);
+            }
+        }
+    }
+    assert!(files.len() >= 20, "expected full layer-ui-app source tree");
+    let forbidden = [
+        "DrawCmd::",
+        ".with_alpha(",
+        "CustomRenderNode",
+        "CapyTokens",
+        "PanelView",
+        "SubtreePaint",
+        "push_scrolled_action_hit",
+        "@fragment",
+        "@vertex",
+        "fn fs_main",
+    ];
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = path.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            for pat in forbidden {
+                if trimmed.contains(pat) {
+                    violations.push(format!("{}:{}: forbidden `{pat}`", rel.display(), idx + 1));
+                }
+            }
+            if let Some(pos) = trimmed.find(".unwrap_or(\"") {
+                let rest = &trimmed[pos + 12..];
+                if let Some(end) = rest.find('"') {
+                    let lit = &rest[..end];
+                    if lit.chars().any(|c| c.is_ascii_alphabetic()) {
+                        violations.push(format!(
+                            "{}:{}: English fallback literal `{lit}`",
+                            rel.display(),
+                            idx + 1
+                        ));
+                    }
+                }
+            }
+            if trimmed.contains("[0.0, 0.0, 0.0,") || trimmed.contains("[1.0, 1.0, 1.0,") {
+                violations.push(format!(
+                    "{}:{}: raw RGBA float literal",
+                    rel.display(),
+                    idx + 1
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "layer-ui-app boundary violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn sentinel_theme_swap_leaks_zero_layer_ui_palette_colors() {
+    use ctk::{ColorTokens, DefaultTheme, Tokens};
+    use ctk_scene::Color;
+    use layer_ui::{Settings, Theme};
+    use layer_ui_kit::theme::{color_from_glass, color_from_hex};
+    use layer_ui_kit::CapyTheme;
+
+    let sentinel_tokens = Tokens::new(ColorTokens {
+        dark: true,
+        surface: Color([0.77, 0.13, 0.67, 0.91]),
+        surface_strip: Color([0.67, 0.23, 0.57, 0.89]),
+        surface_subtle: Color([0.57, 0.33, 0.47, 0.87]),
+        selection: Color([0.81, 0.17, 0.73, 0.44]),
+        text: Color([0.93, 0.83, 0.19, 1.0]),
+        secondary_text: Color([0.73, 0.63, 0.29, 1.0]),
+        accent: Color([0.91, 0.19, 0.61, 1.0]),
+        accent_fg: Color([0.11, 0.89, 0.31, 1.0]),
+        scrim: Color([0.23, 0.07, 0.31, 0.61]),
+        destructive: Color([0.87, 0.43, 0.13, 1.0]),
+        destructive_fill: Color([0.87, 0.43, 0.13, 0.27]),
+        error: Color([0.93, 0.37, 0.17, 1.0]),
+        control_fill: Color([0.33, 0.43, 0.53, 0.37]),
+        control_hover: Color([0.43, 0.53, 0.63, 0.47]),
+        border: Color([0.53, 0.63, 0.73, 0.57]),
+        divider: Color([0.63, 0.73, 0.83, 0.67]),
+        shadow: Color([0.07, 0.17, 0.27, 0.37]),
+        expanded_shadow: Color([0.09, 0.19, 0.29, 0.47]),
+    });
+    let sentinel = CapyTheme::from_ctk_default(&DefaultTheme::from_tokens(sentinel_tokens));
+
+    let settings = Settings::default();
+    let mut forbidden_colors = Vec::new();
+    for theme in [Theme::Light, Theme::Dark] {
+        let p = settings.palette(theme, layer_ui::Platform::Gtk, None);
+        for c in [
+            color_from_glass(p.glass.panel),
+            color_from_glass(p.glass.strip),
+            color_from_glass(p.glass.chip),
+            color_from_glass(p.glass.source),
+            color_from_glass(p.glass.switcher),
+            color_from_glass(p.glass.document_tab),
+            color_from_glass(p.glass.selection),
+            color_from_hex(p.text, 1.0),
+            color_from_hex(p.settings_secondary, 1.0),
+            color_from_hex(p.accent, 1.0),
+            color_from_glass(p.control_fill),
+            color_from_glass(p.controls.hover),
+        ] {
+            if c.0[3] > 0.01 {
+                forbidden_colors.push(c.0);
+            }
+        }
+    }
+
+    let approx_eq = |a: [f32; 4], b: [f32; 4]| {
+        (0..4).all(|i| (a[i] - b[i]).abs() < 0.005)
+    };
+    let check_list = |label: &str, list: &ctk_scene::DisplayList| {
+        let mut sentinel_hits = 0usize;
+        for cmd in &list.commands {
+            let colors: Vec<[f32; 4]> = match cmd {
+                DrawCmd::QuadSdf { fill, border_color, .. } => vec![*fill, *border_color],
+                DrawCmd::FillQuad(fq) => {
+                    let mut v = vec![fq.border_color];
+                    match fq.fill {
+                        ctk_scene::FillStyle::Linear { stops, .. }
+                        | ctk_scene::FillStyle::Radial { stops, .. } => {
+                            v.extend(stops.as_slice().iter().map(|s| s.color));
+                        }
+                        ctk_scene::FillStyle::Checker { color_a, color_b, .. } => {
+                            v.push(color_a);
+                            v.push(color_b);
+                        }
+                    }
+                    v
+                }
+                DrawCmd::GlassPanel { tint, border_color, .. } => vec![*tint, *border_color],
+                DrawCmd::ShadowSdf { color, .. } => vec![*color],
+                DrawCmd::TextRun(run) => vec![run.color],
+                DrawCmd::Icon { tint, .. } => vec![*tint],
+                DrawCmd::StrokeQuad { color, .. } => vec![*color],
+                DrawCmd::RingArc { color, .. } => vec![*color],
+                DrawCmd::ConcaveFillet { fill, .. } => vec![*fill],
+                DrawCmd::Polyline { vertices, .. } => vertices.iter().map(|v| v.color).collect(),
+                _ => Vec::new(),
+            };
+            for rgba in colors {
+                if rgba[3] <= 0.001 {
+                    continue;
+                }
+                if approx_eq(rgba, sentinel.palette.text.0)
+                    || approx_eq(rgba, sentinel.palette.surface.0)
+                    || approx_eq(rgba, sentinel.palette.accent.0)
+                    || approx_eq(rgba, sentinel.palette.control_fill.0)
+                {
+                    sentinel_hits += 1;
+                }
+                for &bad in &forbidden_colors {
+                    assert!(
+                        !approx_eq(rgba, bad),
+                        "{label}: leaked layer_ui palette color {rgba:?} matching {bad:?}"
+                    );
+                }
+            }
+        }
+        assert!(sentinel_hits > 0, "{label}: expected sentinel palette colors in output");
+    };
+
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(Arc::clone(&snap), 0);
+    let built = host.build_scene_with_theme(viewport, 1.0, sentinel, 0);
+    check_list("desktop-workspace", &built.scene.display_list);
+
+    let menu_btn = host
+        .target_rect(TargetQuery::MainMenu)
+        .expect("header menu rect");
+    let _ = host.pointer_event(
+        ContactPhase::Down,
+        PointerButton::Primary,
+        [menu_btn.x + 8.0, menu_btn.y + 8.0],
+        viewport,
+        10_000_000,
+    );
+    if let Some(popup) = host.active_menu_popup().cloned() {
+        let popup_tx = host.build_popup_scene_with_theme(&popup, &sentinel, 1.0);
+        check_list("menu-popup", &popup_tx.display_list);
+    }
+
+    host.set_workspace_close_recovery(true);
+    let dialog_built = host.build_scene_with_theme(viewport, 1.0, sentinel, 20_000_000);
+    check_list("recovery-dialog", &dialog_built.scene.display_list);
+}
+
+#[test]
+fn canvas_and_non_interactive_hover_triggers_zero_ui_rebuilds() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(Arc::clone(&snap), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let header_rev0 = host.header_revision();
+    let group_revs0 = host.group_revisions();
+
+    for i in 1..=20 {
+        let pos = [450.0 + i as f32 * 8.0, 420.0 + i as f32 * 5.0];
+        let out = host.pointer_hover(Some(pos), i as u64 * 4_000_000);
+        assert!(!out.needs_rebuild, "hover over canvas at {pos:?} must not trigger UI rebuild");
+    }
+    let leave = host.pointer_hover(None, 90_000_000);
+    assert!(!leave.needs_rebuild, "hover leave from canvas must not trigger UI rebuild");
+    assert_eq!(host.header_revision(), header_rev0);
+    assert_eq!(host.group_revisions(), group_revs0);
 }

@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use crate::geometry::{Radii, Rect, Size};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -24,15 +22,11 @@ pub struct TransformIdAllocator {
 }
 
 impl Default for TransformIdAllocator {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 impl TransformIdAllocator {
-    pub const fn new() -> Self {
-        Self { next: 1 }
-    }
+    pub const fn new() -> Self { Self { next: 1 } }
 
     pub fn alloc(&mut self) -> TransformId {
         let id = TransformId(self.next);
@@ -40,15 +34,14 @@ impl TransformIdAllocator {
         id
     }
 
-    pub const fn slot_count(&self) -> usize {
-        self.next as usize
-    }
+    pub const fn slot_count(&self) -> usize { self.next as usize }
 
     pub fn seed_tree(&self, target: &mut TransformTree) {
         let count = self.slot_count();
         if target.nodes.len() < count {
-            target.nodes.reserve(count - target.nodes.len());
-            target.world_scales.reserve(count - target.world_scales.len());
+            let extra = count - target.nodes.len();
+            target.nodes.reserve(extra);
+            target.world_scales.reserve(extra);
             while target.nodes.len() < count {
                 target.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
             }
@@ -65,19 +58,12 @@ pub struct TransformNode {
 }
 
 impl Default for TransformNode {
-    fn default() -> Self {
-        Self::identity()
-    }
+    fn default() -> Self { Self::identity() }
 }
 
 impl TransformNode {
     const fn identity() -> Self {
-        Self {
-            parent: None,
-            translation: [0.0, 0.0],
-            scale: [1.0, 1.0],
-            world_offset: [0.0, 0.0],
-        }
+        Self { parent: None, translation: [0.0, 0.0], scale: [1.0, 1.0], world_offset: [0.0, 0.0] }
     }
 }
 
@@ -95,18 +81,12 @@ impl PartialEq for TransformTree {
 }
 
 impl Default for TransformTree {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 impl TransformTree {
     pub fn new() -> Self {
-        Self {
-            nodes: vec![TransformNode::identity()],
-            world_scales: vec![[1.0, 1.0]],
-            resolve_state: Vec::new(),
-        }
+        Self { nodes: vec![TransformNode::identity()], world_scales: vec![[1.0, 1.0]], resolve_state: Vec::new() }
     }
 
     pub fn copy_from(&mut self, src: &Self) {
@@ -116,41 +96,22 @@ impl TransformTree {
         self.world_scales.extend_from_slice(&src.world_scales);
     }
 
-    pub fn push(
-        &mut self,
-        parent: Option<TransformId>,
-        translation: [f32; 2],
-        scale: [f32; 2],
-    ) -> TransformId {
+    pub fn push(&mut self, parent: Option<TransformId>, translation: [f32; 2], scale: [f32; 2]) -> TransformId {
         let id = TransformId(self.nodes.len() as u32);
-        self.nodes.push(TransformNode {
-            parent,
-            translation,
-            scale,
-            world_offset: translation,
-        });
+        self.nodes.push(TransformNode { parent, translation, scale, world_offset: translation });
         self.world_scales.push(scale);
         id
     }
 
-    pub fn get(&self, id: TransformId) -> Option<&TransformNode> {
-        self.nodes.get(id.0 as usize)
-    }
-
-    pub fn get_mut(&mut self, id: TransformId) -> Option<&mut TransformNode> {
-        self.nodes.get_mut(id.0 as usize)
-    }
+    pub fn get(&self, id: TransformId) -> Option<&TransformNode> { self.nodes.get(id.0 as usize) }
+    pub fn get_mut(&mut self, id: TransformId) -> Option<&mut TransformNode> { self.nodes.get_mut(id.0 as usize) }
 
     pub fn set_translation(&mut self, id: TransformId, translation: [f32; 2]) {
-        if let Some(node) = self.nodes.get_mut(id.0 as usize) {
-            node.translation = translation;
-        }
+        if let Some(node) = self.nodes.get_mut(id.0 as usize) { node.translation = translation; }
     }
 
     pub fn set_scale(&mut self, id: TransformId, scale: [f32; 2]) {
-        if let Some(node) = self.nodes.get_mut(id.0 as usize) {
-            node.scale = scale;
-        }
+        if let Some(node) = self.nodes.get_mut(id.0 as usize) { node.scale = scale; }
     }
 
     pub fn set_node(&mut self, id: TransformId, parent: Option<TransformId>, translation: [f32; 2], scale: [f32; 2]) {
@@ -163,32 +124,24 @@ impl TransformTree {
         node.scale = scale;
     }
 
+    fn apply_parent(&mut self, index: usize, parent_offset: [f32; 2], parent_scale: [f32; 2]) {
+        let node = &mut self.nodes[index];
+        node.world_offset = [
+            parent_offset[0] + node.translation[0] * parent_scale[0],
+            parent_offset[1] + node.translation[1] * parent_scale[1],
+        ];
+        self.world_scales[index] = [parent_scale[0] * node.scale[0], parent_scale[1] * node.scale[1]];
+    }
+
     pub fn resolve(&mut self) {
         let count = self.nodes.len();
         self.world_scales.resize(count, [1.0, 1.0]);
-        let topological = self
-            .nodes
-            .iter()
-            .enumerate()
-            .all(|(i, n)| n.parent.is_none_or(|p| (p.0 as usize) < i));
-        if topological {
+        if self.nodes.iter().enumerate().all(|(i, n)| n.parent.is_none_or(|p| (p.0 as usize) < i)) {
             for i in 0..count {
-                let (parent_offset, parent_scale) = match self.nodes[i].parent {
-                    Some(pid) => {
-                        let pi = pid.0 as usize;
-                        (self.nodes[pi].world_offset, self.world_scales[pi])
-                    }
-                    None => ([0.0, 0.0], [1.0, 1.0]),
-                };
-                let node = &mut self.nodes[i];
-                node.world_offset = [
-                    parent_offset[0] + node.translation[0] * parent_scale[0],
-                    parent_offset[1] + node.translation[1] * parent_scale[1],
-                ];
-                self.world_scales[i] = [
-                    parent_scale[0] * node.scale[0],
-                    parent_scale[1] * node.scale[1],
-                ];
+                let (po, ps) = self.nodes[i]
+                    .parent
+                    .map_or(([0.0, 0.0], [1.0, 1.0]), |p| (self.nodes[p.0 as usize].world_offset, self.world_scales[p.0 as usize]));
+                self.apply_parent(i, po, ps);
             }
             return;
         }
@@ -202,12 +155,9 @@ impl TransformTree {
     }
 
     fn resolve_index(&mut self, index: usize, state: &mut [u8]) {
-        if state[index] != 0 {
-            return;
-        }
+        if state[index] != 0 { return; }
         state[index] = 1;
-        let parent = self.nodes[index].parent;
-        let (parent_offset, parent_scale) = match parent {
+        let (po, ps) = match self.nodes[index].parent {
             Some(pid) if (pid.0 as usize) < self.nodes.len() && pid.0 as usize != index => {
                 let pi = pid.0 as usize;
                 self.resolve_index(pi, state);
@@ -215,49 +165,25 @@ impl TransformTree {
             }
             _ => ([0.0, 0.0], [1.0, 1.0]),
         };
-        let node = &mut self.nodes[index];
-        node.world_offset = [
-            parent_offset[0] + node.translation[0] * parent_scale[0],
-            parent_offset[1] + node.translation[1] * parent_scale[1],
-        ];
-        self.world_scales[index] = [
-            parent_scale[0] * node.scale[0],
-            parent_scale[1] * node.scale[1],
-        ];
+        self.apply_parent(index, po, ps);
         state[index] = 2;
     }
 
     pub fn world_offset(&self, id: TransformId) -> [f32; 2] {
-        self.nodes
-            .get(id.0 as usize)
-            .map_or([0.0, 0.0], |n| n.world_offset)
+        self.nodes.get(id.0 as usize).map_or([0.0, 0.0], |n| n.world_offset)
     }
 
     pub fn world_scale(&self, id: TransformId) -> [f32; 2] {
-        self.world_scales
-            .get(id.0 as usize)
-            .copied()
-            .unwrap_or([1.0, 1.0])
+        self.world_scales.get(id.0 as usize).copied().unwrap_or([1.0, 1.0])
     }
 
     pub fn transform_rect(&self, id: TransformId, rect: Rect) -> Rect {
-        let offset = self.world_offset(id);
-        let scale = self.world_scale(id);
-        Rect::new(
-            rect.x * scale[0] + offset[0],
-            rect.y * scale[1] + offset[1],
-            rect.width * scale[0],
-            rect.height * scale[1],
-        )
+        let (offset, scale) = (self.world_offset(id), self.world_scale(id));
+        Rect::new(rect.x * scale[0] + offset[0], rect.y * scale[1] + offset[1], rect.width * scale[0], rect.height * scale[1])
     }
 
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
+    pub fn len(&self) -> usize { self.nodes.len() }
+    pub fn is_empty(&self) -> bool { self.nodes.is_empty() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -265,6 +191,35 @@ pub struct ClipId(u32);
 
 impl ClipId {
     pub const fn index(self) -> usize { self.0 as usize }
+    pub(crate) const fn from_index(index: usize) -> Self { Self(index as u32) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipIdAllocator {
+    next: u32,
+}
+
+impl Default for ClipIdAllocator {
+    fn default() -> Self { Self::new() }
+}
+
+impl ClipIdAllocator {
+    pub const fn new() -> Self { Self { next: 0 } }
+
+    pub fn alloc(&mut self) -> ClipId {
+        let id = ClipId(self.next);
+        self.next += 1;
+        id
+    }
+
+    pub const fn slot_count(&self) -> usize { self.next as usize }
+
+    pub fn seed_tree(&self, target: &mut ClipTree) {
+        let count = self.slot_count();
+        if target.nodes.len() < count {
+            target.nodes.resize(count, ClipNode::EMPTY);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -283,57 +238,72 @@ pub struct ClipNode {
     pub transform: TransformId,
 }
 
+impl ClipNode {
+    const EMPTY: Self = Self { parent: None, rect: Rect::ZERO, radii: Radii::ZERO, transform: TransformId::ROOT };
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipTree {
-    nodes: Arc<Vec<ClipNode>>,
+    nodes: Vec<ClipNode>,
 }
 
 impl ClipTree {
-    pub fn new() -> Self {
-        Self { nodes: Arc::new(Vec::new()) }
+    pub fn new() -> Self { Self { nodes: Vec::new() } }
+
+    pub fn copy_from(&mut self, src: &Self) {
+        self.nodes.clear();
+        self.nodes.extend_from_slice(&src.nodes);
     }
 
     pub fn push(&mut self, node: ClipNode) -> ClipId {
-        let nodes = Arc::make_mut(&mut self.nodes);
-        let id = ClipId(nodes.len() as u32);
-        nodes.push(node);
+        let id = ClipId(self.nodes.len() as u32);
+        self.nodes.push(node);
         id
     }
 
-    pub fn get(&self, id: ClipId) -> Option<&ClipNode> {
-        self.nodes.get(id.0 as usize)
+    pub fn get(&self, id: ClipId) -> Option<&ClipNode> { self.nodes.get(id.0 as usize) }
+    pub fn get_mut(&mut self, id: ClipId) -> Option<&mut ClipNode> { self.nodes.get_mut(id.0 as usize) }
+
+    pub fn set_bounds(&mut self, id: ClipId, rect: Rect, radii: Radii) {
+        if let Some(node) = self.nodes.get_mut(id.0 as usize) {
+            node.rect = rect;
+            node.radii = radii;
+        }
+    }
+
+    pub fn set_rect(&mut self, id: ClipId, rect: Rect) {
+        if let Some(node) = self.nodes.get_mut(id.0 as usize) { node.rect = rect; }
+    }
+
+    pub fn set_radii(&mut self, id: ClipId, radii: Radii) {
+        if let Some(node) = self.nodes.get_mut(id.0 as usize) { node.radii = radii; }
+    }
+
+    pub fn set_node(&mut self, id: ClipId, node: ClipNode) {
+        if self.nodes.len() <= id.0 as usize {
+            self.nodes.resize(id.0 as usize + 1, ClipNode::EMPTY);
+        }
+        self.nodes[id.0 as usize] = node;
     }
 
     pub fn resolved(&self, id: ClipId, transforms: &TransformTree) -> Option<(Rect, Radii)> {
         let node = self.get(id)?;
         let scale = transforms.world_scale(node.transform);
-        let avg_scale = (scale[0] + scale[1]) * 0.5;
         let mut rect = transforms.transform_rect(node.transform, node.rect);
-        let radii = node.radii.scale(avg_scale);
-        let mut parent = node.parent;
-        let mut depth = 0usize;
+        let radii = node.radii.scale((scale[0] + scale[1]) * 0.5);
+        let (mut parent, mut depth) = (node.parent, 0usize);
         while let Some(pid) = parent {
-            if depth >= self.nodes.len() {
-                break;
-            }
+            if depth >= self.nodes.len() { break; }
             depth += 1;
-            let Some(pnode) = self.get(pid) else {
-                break;
-            };
+            let Some(pnode) = self.get(pid) else { break };
             rect = rect.intersect(transforms.transform_rect(pnode.transform, pnode.rect));
             parent = pnode.parent;
         }
         Some((rect, radii))
     }
 
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
+    pub fn len(&self) -> usize { self.nodes.len() }
+    pub fn is_empty(&self) -> bool { self.nodes.is_empty() }
     pub fn nodes(&self) -> &[ClipNode] { &self.nodes }
 
     pub fn ids(&self) -> impl ExactSizeIterator<Item = ClipId> {
@@ -364,13 +334,7 @@ pub struct EffectNode {
 }
 
 impl Default for EffectNode {
-    fn default() -> Self {
-        Self {
-            parent: None,
-            opacity: 1.0,
-            effective_opacity: 1.0,
-        }
-    }
+    fn default() -> Self { Self { parent: None, opacity: 1.0, effective_opacity: 1.0 } }
 }
 
 #[derive(Clone, Debug)]
@@ -380,24 +344,15 @@ pub struct EffectTree {
 }
 
 impl PartialEq for EffectTree {
-    fn eq(&self, other: &Self) -> bool {
-        self.nodes == other.nodes
-    }
+    fn eq(&self, other: &Self) -> bool { self.nodes == other.nodes }
 }
 
 impl Default for EffectTree {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 impl EffectTree {
-    pub fn new() -> Self {
-        Self {
-            nodes: vec![EffectNode::default()],
-            resolve_state: Vec::new(),
-        }
-    }
+    pub fn new() -> Self { Self { nodes: vec![EffectNode::default()], resolve_state: Vec::new() } }
 
     pub fn copy_from(&mut self, src: &Self) {
         self.nodes.clear();
@@ -407,39 +362,23 @@ impl EffectTree {
     pub fn push(&mut self, parent: Option<EffectId>, opacity: f32) -> EffectId {
         let id = EffectId(self.nodes.len() as u32);
         let clamped = opacity.clamp(0.0, 1.0);
-        self.nodes.push(EffectNode {
-            parent,
-            opacity: clamped,
-            effective_opacity: clamped,
-        });
+        self.nodes.push(EffectNode { parent, opacity: clamped, effective_opacity: clamped });
         id
     }
 
-    pub fn get(&self, id: EffectId) -> Option<&EffectNode> {
-        self.nodes.get(id.0 as usize)
-    }
+    pub fn get(&self, id: EffectId) -> Option<&EffectNode> { self.nodes.get(id.0 as usize) }
 
     pub fn set_opacity(&mut self, id: EffectId, opacity: f32) {
-        if let Some(node) = self.nodes.get_mut(id.0 as usize) {
-            node.opacity = opacity.clamp(0.0, 1.0);
-        }
+        if let Some(node) = self.nodes.get_mut(id.0 as usize) { node.opacity = opacity.clamp(0.0, 1.0); }
     }
 
     pub fn resolve(&mut self) {
         let count = self.nodes.len();
-        let topological = self
-            .nodes
-            .iter()
-            .enumerate()
-            .all(|(i, n)| n.parent.is_none_or(|p| (p.0 as usize) < i));
-        if topological {
+        if self.nodes.iter().enumerate().all(|(i, n)| n.parent.is_none_or(|p| (p.0 as usize) < i)) {
             for i in 0..count {
-                let parent_opacity = match self.nodes[i].parent {
-                    Some(pid) => self.nodes[pid.0 as usize].effective_opacity,
-                    None => 1.0,
-                };
+                let po = self.nodes[i].parent.map_or(1.0, |p| self.nodes[p.0 as usize].effective_opacity);
                 let node = &mut self.nodes[i];
-                node.effective_opacity = (parent_opacity * node.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                node.effective_opacity = (po * node.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
             }
             return;
         }
@@ -453,11 +392,9 @@ impl EffectTree {
     }
 
     fn resolve_index(&mut self, index: usize, state: &mut [u8]) {
-        if state[index] != 0 {
-            return;
-        }
+        if state[index] != 0 { return; }
         state[index] = 1;
-        let parent_opacity = match self.nodes[index].parent {
+        let po = match self.nodes[index].parent {
             Some(pid) if (pid.0 as usize) < self.nodes.len() && pid.0 as usize != index => {
                 let pi = pid.0 as usize;
                 self.resolve_index(pi, state);
@@ -466,14 +403,12 @@ impl EffectTree {
             _ => 1.0,
         };
         let node = &mut self.nodes[index];
-        node.effective_opacity = (parent_opacity * node.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        node.effective_opacity = (po * node.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
         state[index] = 2;
     }
 
     pub fn effective_opacity(&self, id: EffectId) -> f32 {
-        self.nodes
-            .get(id.0 as usize)
-            .map_or(1.0, |n| n.effective_opacity)
+        self.nodes.get(id.0 as usize).map_or(1.0, |n| n.effective_opacity)
     }
 }
 
@@ -497,11 +432,7 @@ pub struct SyncedScrollOffset {
 
 impl SyncedScrollOffset {
     pub const fn new(base: [f32; 2]) -> Self {
-        Self {
-            base,
-            pending_delta: [0.0, 0.0],
-            active_delta: [0.0, 0.0],
-        }
+        Self { base, pending_delta: [0.0, 0.0], active_delta: [0.0, 0.0] }
     }
 
     pub fn current(&self) -> [f32; 2] {
@@ -513,10 +444,8 @@ impl SyncedScrollOffset {
 
     pub fn apply_compositor_delta(&mut self, delta: [f32; 2], max_scroll: [f32; 2]) -> [f32; 2] {
         for axis in 0..2 {
-            let max_v = max_scroll[axis].max(0.0);
-            let target =
-                (self.base[axis] + self.pending_delta[axis] + self.active_delta[axis] + delta[axis])
-                    .clamp(0.0, max_v);
+            let target = (self.base[axis] + self.pending_delta[axis] + self.active_delta[axis] + delta[axis])
+                .clamp(0.0, max_scroll[axis].max(0.0));
             self.active_delta[axis] = target - self.base[axis] - self.pending_delta[axis];
         }
         self.current()
@@ -558,9 +487,7 @@ pub struct ScrollTree {
 }
 
 impl ScrollTree {
-    pub fn new() -> Self {
-        Self { nodes: Vec::new() }
-    }
+    pub fn new() -> Self { Self { nodes: Vec::new() } }
 
     pub fn copy_from(&mut self, src: &Self) {
         self.nodes.clear();
@@ -573,23 +500,11 @@ impl ScrollTree {
         id
     }
 
-    pub fn get(&self, id: ScrollId) -> Option<&ScrollNode> {
-        self.nodes.get(id.0 as usize)
-    }
+    pub fn get(&self, id: ScrollId) -> Option<&ScrollNode> { self.nodes.get(id.0 as usize) }
+    pub fn get_mut(&mut self, id: ScrollId) -> Option<&mut ScrollNode> { self.nodes.get_mut(id.0 as usize) }
 
-    pub fn get_mut(&mut self, id: ScrollId) -> Option<&mut ScrollNode> {
-        self.nodes.get_mut(id.0 as usize)
-    }
-
-    pub fn scroll_by(
-        &mut self,
-        id: ScrollId,
-        delta: [f32; 2],
-        transforms: &mut TransformTree,
-    ) -> [f32; 2] {
-        let Some(node) = self.nodes.get_mut(id.0 as usize) else {
-            return [0.0, 0.0];
-        };
+    pub fn scroll_by(&mut self, id: ScrollId, delta: [f32; 2], transforms: &mut TransformTree) -> [f32; 2] {
+        let Some(node) = self.nodes.get_mut(id.0 as usize) else { return [0.0, 0.0] };
         let max_scroll = node.max_scroll();
         let current = node.offset.apply_compositor_delta(delta, max_scroll);
         transforms.set_translation(node.transform, [-current[0], -current[1]]);
@@ -597,14 +512,8 @@ impl ScrollTree {
         current
     }
 
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
+    pub fn len(&self) -> usize { self.nodes.len() }
+    pub fn is_empty(&self) -> bool { self.nodes.is_empty() }
     pub fn nodes(&self) -> &[ScrollNode] { &self.nodes }
 
     pub fn splice(&mut self, scrolls: &[ScrollNode]) -> ScrollOffset {
@@ -624,29 +533,11 @@ pub struct OptimisticContact {
 }
 
 impl OptimisticContact {
-    pub const fn begin(
-        widget_id: NodeId,
-        contact_gen: u64,
-        origin: [f32; 2],
-        optimistic_value: f32,
-    ) -> Self {
-        Self {
-            widget_id,
-            contact_gen,
-            origin,
-            optimistic_value,
-            release_pending_seq: None,
-        }
+    pub const fn begin(widget_id: NodeId, contact_gen: u64, origin: [f32; 2], optimistic_value: f32) -> Self {
+        Self { widget_id, contact_gen, origin, optimistic_value, release_pending_seq: None }
     }
-
-    pub fn update(&mut self, value: f32) {
-        self.optimistic_value = value;
-    }
-
-    pub fn release(&mut self, action_seq: u64) {
-        self.release_pending_seq = Some(action_seq);
-    }
-
+    pub fn update(&mut self, value: f32) { self.optimistic_value = value; }
+    pub fn release(&mut self, action_seq: u64) { self.release_pending_seq = Some(action_seq); }
     pub fn reconcile(&mut self, acked_action_seq: u64) -> bool {
         matches!(self.release_pending_seq, Some(seq) if acked_action_seq >= seq)
     }

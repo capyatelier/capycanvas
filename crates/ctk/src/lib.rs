@@ -10,22 +10,21 @@ pub mod host;
 pub mod interaction;
 pub mod layout;
 pub mod motion;
-pub mod painter;
+pub mod overlay;
+pub mod paint;
 pub mod placement;
-pub mod popup;
 pub mod retained;
-pub mod sliders;
 pub mod style;
 pub mod text_edit;
 pub mod tree;
+pub mod widget;
 pub mod window_chrome;
 
 pub use a11y::{FocusPriority, TreeBuilder};
 pub use anim::{AnimProp, Curve, Transition};
 pub use component::{
     Component, ComponentInput, Components, ScrollController, ScrollView, SliderController,
-    SliderGroup, SliderHit, cancel_controls, controls_active, controls_direct_gesture,
-    controls_revision,
+    SliderGroup, SliderHit, controls_revision,
 };
 pub use dispatch::{
     DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DEFAULT_DRAG_SLOP, DoubleClickTracker,
@@ -51,43 +50,51 @@ pub use motion::{
     AnimTarget, Animation, AnimationStepOutcome, CompositorMotionState, DirectGestureBinding,
     DirectScrollTarget, ScrollFlingAnim,
 };
-pub use painter::{PaintTarget, SubtreePaint, SubtreePainter};
-pub use placement::{Placement, PlacementAlign, PlacementRequest, PlacementSide, place_anchored};
-pub use popup::{
-    ActionBarItem, ModalDialogButton, ModalDialogProps, PopupA11yIds, PopupItemLayout,
-    PopupItemSpec, PopupKind, PopupModel, PopupStack, PopupView, SearchDialogIds,
-    SearchDialogProps, paint_action_bar, paint_modal_dialog, paint_search_dialog,
-    paint_toast_banner, toast_banner_rect,
+pub use overlay::{
+    ActionBar, ActionBarItem, MenuPopup, ModalDialog, ModalDialogButton, PopupA11yIds,
+    PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupStack, SearchDialog,
+    SearchDialogIds, ToastBanner, TooltipPopup, toast_banner_rect,
 };
+pub use paint::{ActiveScroll, Element, PaintCtx, RingArcSpec, ScrollGuard, ScrollScope, ScrollSpec};
+pub use placement::{Placement, PlacementAlign, PlacementRequest, PlacementSide, place_anchored};
 pub use retained::{
     RetainedSubtree, SceneAssembly, SliderTransformBinding, SpliceOffsets, SubtreeBuilder,
     SubtreeSpliceTarget, SubtreeTransform, TransformRegistry, rect_bits,
 };
-pub use sliders::{
-    AxisSlider, CompactSlider, DockTabItem, GripDots, LabeledSlider, LabeledSliderLayout,
-    MenuButton, MenuButtonLayout, ScrollAreaKey, ScrollBinding, Separator, ToggleSwitch,
-    connected_radii, emit_centered_icon, emit_centered_text, emit_dock_tab_bar,
-    emit_document_tab_bar, emit_equal_tab_strip, emit_menu_bar, emit_pill_strip,
-    emit_sheet_column, slider_thumb_offset,
-};
 pub use style::{
-    BorderTokens, ColorTokens, ElevationTokens, IconNames, IconRole, IconTokens, MotionTokens,
-    PopupStyle, RadiusTokens, SliderStyle, SpacingTokens, StateStyle, Tokens, TypeStyle,
-    TypographyTokens, Variant, WidgetStyle,
+    ActionBarCatalog, ActionBarStyle, ActiveHoverOverlays, Border, BorderTokens, BuildMeasureCtx,
+    ButtonCatalog, ButtonStyle, CheckboxCatalog, CheckboxStyle, ColorTokens,
+    DefaultActionBarClass, DefaultButtonClass, DefaultClass, DefaultDialogClass,
+    DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,
+    DefaultWindowControlClass, DialogCatalog, DialogStyle, ElevationTokens, FocusRing,
+    GlassSurfaceStyle, IconNames, IconRole, IconTokens, Lerp, MenuButtonCatalog, MenuButtonStyle,
+    MenuCatalog, MenuStyle, MotionTokens, RadiusTokens, ScrollbarCatalog, ScrollbarStyle,
+    SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow, SliderCatalog,
+    SliderStyle, SpacingTokens, StyleTweens, SurfaceCatalog, SurfaceTone,
+    TabBarCatalog, TabBarStyle, TextInputCatalog, TextInputStyle, TextMeasureCache, ToastCatalog,
+    ToastStyle, ToggleCatalog, ToggleStyle, Tokens, TooltipCatalog, TooltipStyle, TypeStyle,
+    TypographyTokens, WindowControlsCatalog, WindowControlsStyle, estimate_text_width,
 };
 pub use text_edit::{
-    ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineEditorView,
-    InlineTextEditor, KeyModifiers, KeyPress,
+    ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor,
+    KeyModifiers, KeyPress,
 };
 pub use tree::{
-    DepGenerations, DepMask, Element, KeyedGenerations, PaintCtx, PodDamageTracker,
-    StableTransformPool, Widget, WidgetId, hash_key, paint_widget,
+    DepGenerations, DepMask, KeyedGenerations, PodDamageTracker, StableTransformPool, WidgetId,
+    hash_key,
+};
+pub use widget::{
+    AxisSlider, Button, Checkbox, CompactSlider, DockTabBar, DockTabItem, DocumentTabBar,
+    EqualTabStrip, GripDots, IconButton, LabeledSlider, LabeledSliderLayout, MenuBar, MenuButton,
+    MenuButtonLayout, PillStrip, ScrollAreaKey, ScrollBinding, Scrollbar, SegmentedControl,
+    SegmentedItem, Separator, SheetColumn, TabBar, TextInput, TextInputView, ToggleSwitch,
+    connected_radii, slider_thumb_offset,
 };
 pub use window_chrome::{
     FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,
     WindowChromeInteraction, WindowChromeState, WindowCommand, WindowControlA11yIds,
-    WindowControlButton, WindowControlColors, WindowControlLabels, WindowControlLayout,
-    WindowControlMetrics, WindowControls, concentric_window_radii, resolve_window_control_states,
+    WindowControlButton, WindowControlLabels, WindowControlLayout, WindowControlMetrics,
+    WindowControls, concentric_window_radii, resolve_window_control_states,
 };
 
 #[cfg(test)]
