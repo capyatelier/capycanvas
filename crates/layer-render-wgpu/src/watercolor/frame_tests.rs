@@ -291,7 +291,7 @@ fn without_gpu_timestamps_cpu_headroom_raises_the_budget_only_while_completions_
     completion(&mut wet);
     wet.observe(Vec::new(), Instant::now() + period);
     assert_eq!(wet.budget(), 13, "a completion later than its share, or none by then, adds nothing");
-    wet.timed(period.as_nanos() as u64, Gpu::Paced(true));
+    wet.timed(period.as_nanos() as u64, Gpu::Completed { elapsed_ns: 1_000_000, paced: true });
     assert_eq!(wet.budget(), 7, "render-thread time over its share still halves the budget");
 }
 
@@ -299,7 +299,10 @@ fn without_gpu_timestamps_cpu_headroom_raises_the_budget_only_while_completions_
 fn only_work_completed_within_its_share_lets_the_solver_recover() {
     let mut wet = super::Wet::default();
     wet.set_display_rate(120);
-    let mut frames = |cpu_ms: u64, on_time: bool| -> Vec<u8> { (0..8).map(|_| { wet.timed(cpu_ms * 1_000_000, Gpu::Paced(on_time)); wet.strain() }).collect() };
+    let mut frames = |cpu_ms: u64, on_time: bool| -> Vec<u8> {
+        let gpu = Gpu::Completed { elapsed_ns: if on_time { 1_000_000 } else { 9_000_000 }, paced: on_time };
+        (0..8).map(|_| { wet.timed(cpu_ms * 1_000_000, gpu); wet.strain() }).collect()
+    };
     assert_eq!(frames(9, false).last(), Some(&1), "eight frames over 0.8 of the period engage strain");
     let late = frames(2, false);
     assert!(late.iter().all(|s| *s == 1), "cheap frames whose work completes late do not clear strain: {late:?}");
@@ -1547,7 +1550,7 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
     let contact = blue([128., 128.], 20.);
     let stroke = stroke_of(&layer, wash(), 1, &contact);
     let dispatch_lists = 3 * super::DISPATCH_BYTES as u64;
-    let corrected = super::WetLayer::atlas_bytes(1) + super::wet::PAGE_BYTES;
+    let corrected = super::WetLayer::atlas_bytes(single, &[[0, 0]]) + super::wet::PAGE_BYTES;
     let old = corrected - dispatch_lists;
 
     let try_reserve = |room: u64| {
@@ -1555,7 +1558,8 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
             layer.composition().color,
             layer_core::DeviceMemoryFacts { budget_bytes: Some(1 << 30), ..Default::default() },
         ).unwrap();
-        let _display = r.scene_tiers.display.charge(r.scene_tiers.display.limit().saturating_sub(r.scene_tiers.display.used()));
+        let display_room = r.scene_tiers.display.limit().saturating_sub(r.scene_tiers.display.used());
+        let _display = r.scene_tiers.display.charge(display_room.saturating_sub(room));
         r.publish_memory();
         r.factory.memory_budget().flush_reports();
         r.refresh_memory_limits();
@@ -1594,13 +1598,20 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
 
     let wet = tight.wet.target(target).unwrap();
     assert_eq!(wet.layer.resident.bytes() + wet.layer.growing.list.bytes() + wet.layer.inject_list.bytes(), dispatch_lists);
-    assert_eq!(wet.layer.bytes(), super::WetLayer::atlas_bytes(1));
+    assert_eq!(wet.layer.bytes(), super::WetLayer::atlas_bytes(single, &[[0, 0]]));
     assert_eq!(wet.charge.bytes(), wet.bytes());
-    assert!(wet.charge.bytes() >= super::WetLayer::atlas_bytes(1));
-    assert_eq!(wet.layer.growth_bytes(1), 0);
-    assert_eq!(wet.layer.growth_bytes(33), 2 * super::WetLayer::ROW_BYTES);
-    let chunk_jump = super::WetLayer::atlas_bytes(super::DISPATCH_SLOTS + 1) - super::WetLayer::atlas_bytes(super::DISPATCH_SLOTS);
-    assert_eq!(chunk_jump, 128 * super::WetLayer::ROW_BYTES + dispatch_lists);
+    assert!(wet.charge.bytes() >= super::WetLayer::atlas_bytes(single, &[[0, 0]]));
+    assert_eq!(wet.layer.growth_bytes(&[[1, 0]]), 0);
+    let carry_bytes = |rows: u32| {
+        let (_, w, h) = super::carry_f16_layout(rows * super::ATLAS_SLOTS);
+        u64::from(w) * u64::from(h) * 24
+    };
+    let extra: Vec<[u32; 2]> = (1..=32u32).map(|x| [x, 0]).collect();
+    assert_eq!(wet.layer.growth_bytes(&extra), 2 * super::WetLayer::ROW_BYTES + carry_bytes(2));
+    let many_lo = vec![[0, 0]; super::DISPATCH_SLOTS];
+    let many_hi = vec![[0, 0]; super::DISPATCH_SLOTS + 1];
+    let chunk_jump = super::WetLayer::atlas_bytes(single, &many_hi) - super::WetLayer::atlas_bytes(single, &many_lo);
+    assert_eq!(chunk_jump, 128 * super::WetLayer::ROW_BYTES + (carry_bytes(256) - carry_bytes(128)) + dispatch_lists);
 }
 
 #[test]
@@ -1785,4 +1796,1460 @@ fn slow_cpu_frame_with_missing_gpu_sample_revokes_catchup_headroom() {
     wet.timeline_mut().advance();
     assert_eq!(wet.timeline_mut().paper(), 30, "one tick advances six paper units");
     assert_eq!(wet.due_for(now_ns), 0, "excess wall-time debt is retired");
+}
+
+#[test]
+fn due_contact_tick_runs_coarse_before_inject_while_zero_tick_keeps_same_frame_contact() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let extent = [256, 256];
+    let layer = paint_document(extent, "a1 frame order");
+    let target = target(&layer);
+    let style = wash();
+
+    let first = blue([48., 48.], 20.);
+    let batch1 = stroke_of(&layer, style.clone(), 1, &first);
+    submit_ready(&mut r, FramePacket { dabs: &[first], dab_batches: &[batch1], ..packet(layer.scene(), extent) }).unwrap();
+    let zero_tick_px = live_pixels(&r, target, [0, 0]);
+    assert!(at(&zero_tick_px, [48, 48])[3] > 0.05, "zero-tick first contact preserves same-frame visibility");
+
+    std::thread::sleep(Duration::from_millis(22));
+    let mut second = ink([180., 180.], 28., [0.9, 0.1, 0.1, 1.]);
+    second.flow = 1.0;
+    second.motion = [16., 0.];
+    second.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
+    let batch2 = stroke_of(&layer, style, 2, &second);
+    submit_ready(&mut r, FramePacket { dabs: &[second], dab_batches: &[batch2], ..packet(layer.scene(), extent) }).unwrap();
+
+    let wet = r.wet.target(target).unwrap();
+    let cslot = wet.layer.coarse.tile_slot([0, 0]).unwrap();
+    let meta = float_pixels(&r, wet.layer.coarse.meta_texture());
+    let w = wet.layer.coarse.meta_texture().width() as usize;
+    let ox = (cslot % super::coarse::COARSE_SLOTS * super::coarse::COARSE_TILE) as usize;
+    let oy = (cslot / super::coarse::COARSE_SLOTS * super::coarse::COARSE_TILE) as usize;
+    let cell_9_9 = meta[(oy + 9) * w + (ox + 9)];
+    assert_eq!(cell_9_9[0], 0.0, "restriction on due contact tick must read opening dry mobility 0, got {cell_9_9:?}");
+    let after_px = live_pixels(&r, target, [0, 0]);
+    assert!(at(&after_px, [180, 180])[3] > 0.05, "new dab still injects and renders after opening coarse step");
+
+    std::thread::sleep(Duration::from_millis(22));
+    let mut third = ink([184., 180.], 28., [0.9, 0.1, 0.1, 1.]);
+    third.flow = 1.0;
+    third.motion = [16., 0.];
+    third.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
+    let batch3 = stroke_of(&layer, wash(), 3, &third);
+    submit_ready(&mut r, FramePacket { dabs: &[third], dab_batches: &[batch3], ..packet(layer.scene(), extent) }).unwrap();
+    let wet = r.wet.target(target).unwrap();
+    let meta_next = float_pixels(&r, wet.layer.coarse.meta_texture());
+    let cell_9_9_next = meta_next[(oy + 9) * w + (ox + 9)];
+    assert!(cell_9_9_next[0] > 0.2, "next due tick sees the previously injected wash in restriction: {cell_9_9_next:?}");
+}
+
+#[test]
+fn a15_forces_are_invariant_to_packet_partitioning_and_coalesced_up_clears_velocity() {
+    let extent = [512, 512];
+    let layer = paint_document(extent, "a15 partitioning");
+    let target = target(&layer);
+    let style = wash();
+
+    let mut dabs = Vec::new();
+    let motions = [[4.0f32, 0.0], [5.0, 0.0], [6.0, 0.0], [7.0, 0.0]];
+    let mut x = 180.0f32;
+    for m in motions {
+        x += m[0];
+        let mut d = blue([x, 256.], 36.);
+        d.motion = m;
+        d.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
+        dabs.push(d);
+    }
+
+    let mut seed = blue([200., 256.], 80.);
+    seed.flow = 1.0;
+    let run_partition = |chunk_size: usize| {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let seed_batch = stroke_of(&layer, style.clone(), 1, &seed);
+        submit_ready(&mut r, FramePacket { dabs: &[seed], dab_batches: &[seed_batch], commit_rasters: false, ..packet(layer.scene(), extent) }).unwrap();
+        let mut sent = 0u64;
+        for chunk in dabs.chunks(chunk_size) {
+            let batch = DabBatch {
+                stroke_id: StrokeId(2),
+                first_dab: 0,
+                dab_count: chunk.len() as u32,
+                first_stroke_dab: sent,
+                stroke_end: false,
+                style: style.clone(),
+                damage: chunk[0].bounds(),
+                ..batch(target)
+            };
+            sent += chunk.len() as u64;
+            submit_ready(&mut r, FramePacket {
+                dabs: chunk,
+                dab_batches: &[batch],
+                commit_rasters: false,
+                ..packet(layer.scene(), extent)
+            }).unwrap();
+        }
+        assert_eq!(r.wet.target(target).unwrap().layer.steps(), 0);
+        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        let mut uploads = crate::Uploads::new(&r.device, 4096);
+        let wet = r.wet.target_mut(target).unwrap();
+        wet.layer.step(&mut encoder, &mut uploads, super::Tick { grow: true }, wet.look).unwrap();
+        uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        crate::test_support::complete_device(&r.device);
+        let wet = r.wet.target(target).unwrap();
+        let u = float_pixels(&r, wet.layer.coarse.u_texture());
+        let w = wet.layer.coarse.u_texture().width() as usize;
+        let cslot = wet.layer.coarse.tile_slot([0, 0]).unwrap();
+        let ox = (cslot % super::coarse::COARSE_SLOTS * super::coarse::COARSE_TILE) as usize;
+        let oy = (cslot / super::coarse::COARSE_SLOTS * super::coarse::COARSE_TILE) as usize;
+        let mut patch = Vec::new();
+        for ly in 0..16 {
+            for lx in 0..16 {
+                patch.push(u[(oy + ly) * w + (ox + lx)]);
+            }
+        }
+        patch
+    };
+
+    let whole = run_partition(4);
+    let split = run_partition(1);
+    let peak_u = whole.iter().map(|v| v[0].hypot(v[1])).fold(0f32, f32::max);
+    let max_diff = whole.iter().zip(&split)
+        .flat_map(|(a, b)| (0..2).map(move |k| (a[k] - b[k]).abs()))
+        .fold(0f32, f32::max);
+    assert!(peak_u > 0.2, "A15 moving dabs must drive coarse velocity: peak={peak_u}");
+    assert!(max_diff < 1e-6, "1x4 and 4x1 packet partitions must produce equal coarse velocity: max_diff={max_diff}");
+
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let append = DabBatch {
+        stroke_id: StrokeId(7),
+        first_dab: 0,
+        dab_count: 2,
+        first_stroke_dab: 0,
+        stroke_end: false,
+        style: style.clone(),
+        damage: dabs[0].bounds(),
+        ..batch(target)
+    };
+    let empty_up = DabBatch {
+        stroke_id: StrokeId(7),
+        first_dab: 2,
+        dab_count: 0,
+        first_stroke_dab: 2,
+        stroke_end: true,
+        style,
+        damage: dabs[1].bounds(),
+        ..batch(target)
+    };
+    submit_ready(&mut r, FramePacket { dabs: &dabs[..2], dab_batches: &[append, empty_up], ..packet(layer.scene(), extent) }).unwrap();
+    assert!(!r.wet.target(target).unwrap().has_stroke_velocity(StrokeId(7)), "coalesced empty Up must clear stroke_velocity entry");
+}
+
+#[test]
+fn cold_wet_admission_charges_large_document_coarse_grids_and_multi_row_peak() {
+    let huge = [131_072u32, 131_072];
+    assert_eq!(super::coarse::grid_bytes(huge), 1_720_976);
+    let layer = paint_document(huge, "huge cold wet admission");
+    let contact = blue([128., 128.], 20.);
+    let stroke = stroke_of(&layer, wash(), 1, &contact);
+    let needed = super::WetLayer::atlas_bytes(huge, &[[0, 0]]) + super::wet::PAGE_BYTES;
+    let undercharged = needed - 1_000_000;
+
+    let try_reserve = |room: u64| {
+        let mut r = crate::memory::memory_tests::renderer(
+            layer.composition().color,
+            layer_core::DeviceMemoryFacts { budget_bytes: Some(1 << 30), ..Default::default() },
+        ).unwrap();
+        let display_room = r.scene_tiers.display.limit().saturating_sub(r.scene_tiers.display.used());
+        let _display = r.scene_tiers.display.charge(display_room.saturating_sub(room));
+        r.publish_memory();
+        r.factory.memory_budget().flush_reports();
+        r.refresh_memory_limits();
+        let available = r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used());
+        let _hold = r.raster_tiers.paint.charge(available.saturating_sub(room));
+        assert_eq!(r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used()), room);
+        let frame = FramePacket { dabs: &[contact], dab_batches: std::slice::from_ref(&stroke), ..packet(layer.scene(), huge) };
+        r.wet_plan = r.plan_wet(frame, false);
+        assert_eq!(r.wet_plan.bytes, needed);
+        r.reserve_wet()
+    };
+
+    assert!(!try_reserve(undercharged), "tight grant short of full 131,072^2 coarse grids must be refused");
+    assert!(try_reserve(needed), "exact grant covering full coarse grids and labels must be admitted");
+
+    let mut cold = crate::memory::memory_tests::renderer(
+        layer.composition().color,
+        layer_core::DeviceMemoryFacts { budget_bytes: Some(1 << 30), ..Default::default() },
+    ).unwrap();
+    let cold_room = needed + super::wet::PAGE_BYTES;
+    let display_room = cold.scene_tiers.display.limit().saturating_sub(cold.scene_tiers.display.used());
+    let _display = cold.scene_tiers.display.charge(display_room.saturating_sub(cold_room));
+    cold.publish_memory();
+    cold.factory.memory_budget().flush_reports();
+    cold.refresh_memory_limits();
+    let available = cold.raster_tiers.raster.limit().saturating_sub(cold.raster_tiers.raster.used());
+    let _hold = cold.raster_tiers.paint.charge(available.saturating_sub(cold_room));
+    assert_eq!(cold.raster_tiers.raster.limit().saturating_sub(cold.raster_tiers.raster.used()), cold_room);
+    let cold_frame = FramePacket { dabs: &[contact], dab_batches: std::slice::from_ref(&stroke), ..packet(layer.scene(), huge) };
+    let uploads_before = cold.uploads.memory_bytes()[0];
+    {
+        let mut measure_cold_alloc = |extent: [u32; 2]| -> Option<(u64, usize)> {
+            let mut probe_enc = crate::submission::CommandEncoder::new(&cold.device, &Default::default());
+            let mut probe_uploads = crate::Uploads::new(&cold.device, 4096);
+            let paper = cold.wet.flat_paper(&cold.device, &cold.queue);
+            pollster::block_on(cold.device.compilation().unwrap().prepare_all(super::pipelines(&cold).kernels())).unwrap();
+            crate::test_support::complete_device(&cold.device);
+            let before = cold.device.generate_allocator_report()?;
+            let before_total = before.total_allocated_bytes;
+            let before_large = before.allocations.iter().filter(|a| (600_000..=1_150_000).contains(&a.size)).count();
+            let mut probe = super::WetLayer::new_for_tiles(&cold.device, super::pipelines(&cold).clone(), paper, crate::paper::Grain::FLAT, extent, &[[0, 0]]).unwrap();
+            probe.allocate_batch(&mut probe_enc, &[[0, 0]]).unwrap();
+            probe.prepare(&mut probe_enc, &mut probe_uploads).unwrap();
+            let after = cold.device.generate_allocator_report()?;
+            let delta = after.total_allocated_bytes.saturating_sub(before_total);
+            let added_large = after.allocations.iter().filter(|a| (600_000..=1_150_000).contains(&a.size)).count().saturating_sub(before_large);
+            probe_uploads.finish(&probe_enc);
+            probe_enc.submit(&cold.queue);
+            drop(probe);
+            crate::test_support::complete_device(&cold.device);
+            Some((delta, added_large))
+        };
+        if let (Some((small_delta, small_large)), Some((huge_delta, huge_large))) = (measure_cold_alloc([512, 512]), measure_cold_alloc(huge)) {
+            let grid_extra = huge_delta.saturating_sub(small_delta);
+            let expected_grids = super::coarse::grid_bytes(huge).saturating_sub(super::coarse::grid_bytes([512, 512]));
+            assert!(
+                grid_extra <= expected_grids + 256 * 1024,
+                "131,072^2 cold grids must not allocate 1.72 MB hidden staging: grid_extra={grid_extra} expected={expected_grids} (huge_delta={huge_delta} small_delta={small_delta})"
+            );
+            assert_eq!(
+                huge_large.saturating_sub(small_large),
+                2,
+                "131,072^2 cold grids must allocate only the two persistent grids (not two extra staging buffers): huge_large={huge_large} small_large={small_large}"
+            );
+        }
+    }
+    submit_ready(&mut cold, cold_frame).unwrap();
+    let uploads_after = cold.uploads.memory_bytes()[0];
+    assert!(
+        uploads_after.saturating_sub(uploads_before) <= 128 * 1024,
+        "131,072^2 topology upload must stay incremental, not allocate 1.72 MB staging: before={uploads_before} after={uploads_after}"
+    );
+    let cold_wet = cold.wet.target(target(&layer)).unwrap();
+    assert_eq!(cold_wet.layer.bytes(), super::WetLayer::atlas_bytes(huge, &[[0, 0]]));
+    assert_eq!(cold_wet.charge.bytes(), cold_wet.bytes());
+
+    let multi_extent = [8192u32, 8192];
+    let spaced: Vec<[u32; 2]> = (0..5u32).flat_map(|y| (0..5u32).map(move |x| [x * 6, y * 6])).collect();
+    let one_tile_bytes = super::WetLayer::atlas_bytes(multi_extent, &[[0, 0]]);
+    let multi_bytes = super::WetLayer::atlas_bytes(multi_extent, &spaced);
+    assert!(
+        multi_bytes >= one_tile_bytes + 2 * super::coarse::COARSE_ROW_BYTES,
+        "cold multi-row coarse footprint must charge multi-row peak: multi={multi_bytes} one={one_tile_bytes}"
+    );
+
+    let multi_doc = paint_document(multi_extent, "warm 1-to-4 coarse growth");
+    let multi_target = target(&multi_doc);
+    let mut r = crate::memory::memory_tests::renderer(
+        multi_doc.composition().color,
+        layer_core::DeviceMemoryFacts { budget_bytes: Some(1 << 30), ..Default::default() },
+    ).unwrap();
+    let seed = blue([128., 128.], 20.);
+    let seed_batch = stroke_of(&multi_doc, wash(), 1, &seed);
+    submit_ready(&mut r, FramePacket { dabs: &[seed], dab_batches: &[seed_batch], ..packet(multi_doc.scene(), multi_extent) }).unwrap();
+
+    let dabs: Vec<_> = spaced.iter().skip(1).map(|&[tx, ty]| blue([tx as f32 * 256. + 128., ty as f32 * 256. + 128.], 20.)).collect();
+    let grow_batch = DabBatch {
+        stroke_id: StrokeId(2),
+        first_dab: 0,
+        dab_count: dabs.len() as u32,
+        first_stroke_dab: 0,
+        stroke_end: false,
+        style: wash(),
+        damage: dabs[0].bounds(),
+        ..batch(multi_target)
+    };
+    let grow_frame = FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(&grow_batch), ..packet(multi_doc.scene(), multi_extent) };
+    let planned = r.plan_wet(grow_frame, false);
+    assert!(planned.bytes >= 4 * super::coarse::COARSE_ROW_BYTES, "1->4 warm jump must reserve all 4 new coarse rows: {}", planned.bytes);
+    let room = planned.bytes + (dabs.len() as u64) * super::wet::PAGE_BYTES;
+    let display_room = r.scene_tiers.display.limit().saturating_sub(r.scene_tiers.display.used());
+    let _display = r.scene_tiers.display.charge(display_room.saturating_sub(room));
+    r.publish_memory();
+    r.factory.memory_budget().flush_reports();
+    r.refresh_memory_limits();
+    let available = r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used());
+    let _hold = r.raster_tiers.paint.charge(available.saturating_sub(room));
+    submit_ready(&mut r, grow_frame).unwrap();
+    let grown = r.wet.target(multi_target).unwrap();
+    assert_eq!(grown.layer.tiles().count(), spaced.len());
+    assert_eq!(grown.charge.bytes(), grown.bytes());
+}
+
+#[test]
+fn aba_packet_collects_due_forces_for_target_before_first_exchange() {
+    let extent = [512, 512];
+    let make_doc = || {
+        let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+        let (_, ta) = crate::test_support::add_paint(&mut artwork, "A", extent);
+        let (_, tb) = crate::test_support::add_paint(&mut artwork, "B", extent);
+        let doc = Document::from_artwork(artwork).unwrap();
+        (doc, ta, tb)
+    };
+    let run_order = |interleave_b: bool| {
+        let (doc, ta, tb) = make_doc();
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let style = wash();
+        let mut seed = blue([256., 256.], 64.);
+        seed.flow = 1.0;
+        let seed_batch = DabBatch { stroke_id: StrokeId(1), style: style.clone(), damage: seed.bounds(), ..batch(ta) };
+        submit_ready(&mut r, FramePacket { dabs: &[seed], dab_batches: &[seed_batch], ..packet(doc.scene(), extent) }).unwrap();
+        std::thread::sleep(Duration::from_millis(22));
+
+        let mut a1 = blue([256., 256.], 32.);
+        a1.motion = [0., 0.];
+        let mut b1 = ink([128., 128.], 24., [0.8, 0.2, 0.2, 1.]);
+        b1.motion = [0., 0.];
+        let mut a2 = blue([264., 256.], 32.);
+        a2.motion = [16., 0.];
+        a2.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
+
+        if interleave_b {
+            let dabs = [a1, b1, a2];
+            let batches = [
+                DabBatch { stroke_id: StrokeId(2), first_dab: 0, dab_count: 1, first_stroke_dab: 0, stroke_end: false, style: style.clone(), damage: a1.bounds(), ..batch(ta) },
+                DabBatch { stroke_id: StrokeId(3), first_dab: 1, dab_count: 1, first_stroke_dab: 0, stroke_end: false, style: style.clone(), damage: b1.bounds(), ..batch(tb) },
+                DabBatch { stroke_id: StrokeId(2), first_dab: 2, dab_count: 1, first_stroke_dab: 1, stroke_end: false, style, damage: a2.bounds(), ..batch(ta) },
+            ];
+            submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }).unwrap();
+        } else {
+            let dabs = [a1, a2];
+            let batches = [
+                DabBatch { stroke_id: StrokeId(2), first_dab: 0, dab_count: 1, first_stroke_dab: 0, stroke_end: false, style: style.clone(), damage: a1.bounds(), ..batch(ta) },
+                DabBatch { stroke_id: StrokeId(2), first_dab: 1, dab_count: 1, first_stroke_dab: 1, stroke_end: false, style, damage: a2.bounds(), ..batch(ta) },
+            ];
+            submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }).unwrap();
+        }
+        let wet = r.wet.target(ta).unwrap();
+        assert_eq!(wet.layer.steps(), 1);
+        let u = float_pixels(&r, wet.layer.coarse.u_texture());
+        let w = wet.layer.coarse.u_texture().width() as usize;
+        let cslot = wet.layer.coarse.tile_slot([0, 0]).unwrap();
+        let ox = (cslot % super::coarse::COARSE_SLOTS * super::coarse::COARSE_TILE) as usize;
+        let oy = (cslot / super::coarse::COARSE_SLOTS * super::coarse::COARSE_TILE) as usize;
+        let mut patch = Vec::new();
+        for ly in 0..16 {
+            for lx in 0..16 {
+                patch.push(u[(oy + ly) * w + (ox + lx)]);
+            }
+        }
+        patch
+    };
+
+    let aa = run_order(false);
+    let aba = run_order(true);
+    let peak_aba = aba.iter().map(|v| v[0].hypot(v[1])).fold(0f32, f32::max);
+    let max_diff = aa.iter().zip(&aba)
+        .flat_map(|(x, y)| (0..2).map(move |k| (x[k] - y[k]).abs()))
+        .fold(0f32, f32::max);
+    assert!(peak_aba > 0.2, "A/B/A moving dab must drive coarse velocity on the same tick: peak={peak_aba}");
+    assert!(max_diff < 1e-6, "A/B/A must match A/A coarse velocity at the same tick: max_diff={max_diff}");
+}
+
+#[test]
+fn contact_early_a8_cost_is_included_in_catch_up_budget_decision() {
+    let mut wet = super::wet::Wet::default();
+    wet.set_display_rate(60);
+    wet.timed(2_000_000, Gpu::Elapsed(4_000_000));
+    wet.timeline_mut().start(0);
+    wet.stepped(2_000_000);
+    assert_eq!(wet.due_for(34_000_000), 2, "2 ms lattice-only cost passes 4.17 ms 60 Hz catch-up cutoff");
+    let mut wet_full = super::wet::Wet::default();
+    wet_full.set_display_rate(60);
+    wet_full.timed(2_000_000, Gpu::Elapsed(4_000_000));
+    wet_full.timeline_mut().start(0);
+    wet_full.stepped(4_000_000 + 2_000_000);
+    assert_eq!(wet_full.due_for(34_000_000), 1, "combined 4 ms early A8 + 2 ms lattice cost must cap catch-up to 1 tick");
+
+    let extent = [512, 512];
+    let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let (_, ta) = crate::test_support::add_paint(&mut artwork, "A", extent);
+    let (_, tb) = crate::test_support::add_paint(&mut artwork, "B", extent);
+    let doc = Document::from_artwork(artwork).unwrap();
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    if !r.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) { return; }
+    let style = wash();
+    let mut seed_a = blue([256., 256.], 64.);
+    seed_a.flow = 1.0;
+    let mut seed_b = ink([256., 256.], 64., [0.8, 0.2, 0.2, 1.]);
+    seed_b.flow = 1.0;
+    let dabs = [seed_a, seed_b];
+    let batches = [
+        DabBatch { stroke_id: StrokeId(1), first_dab: 0, dab_count: 1, first_stroke_dab: 0, stroke_end: false, style: style.clone(), damage: seed_a.bounds(), ..batch(ta) },
+        DabBatch { stroke_id: StrokeId(2), first_dab: 1, dab_count: 1, first_stroke_dab: 0, stroke_end: false, style: style.clone(), damage: seed_b.bounds(), ..batch(tb) },
+    ];
+    submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }).unwrap();
+    std::thread::sleep(Duration::from_millis(22));
+
+    let mut move_a = blue([264., 256.], 32.);
+    move_a.motion = [16., 0.];
+    move_a.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
+    let mut move_b = ink([264., 256.], 32., [0.8, 0.2, 0.2, 1.]);
+    move_b.motion = [16., 0.];
+    move_b.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
+    let two_dabs = [move_a, move_b];
+    let two_batches = [
+        DabBatch { stroke_id: StrokeId(1), first_dab: 0, dab_count: 1, first_stroke_dab: 1, stroke_end: false, style: style.clone(), damage: move_a.bounds(), ..batch(ta) },
+        DabBatch { stroke_id: StrokeId(2), first_dab: 1, dab_count: 1, first_stroke_dab: 1, stroke_end: false, style: style.clone(), damage: move_b.bounds(), ..batch(tb) },
+    ];
+    submit_ready(&mut r, FramePacket { dabs: &two_dabs, dab_batches: &two_batches, ..packet(doc.scene(), extent) }).unwrap();
+    idle_in(&mut r, &doc, extent);
+    assert_eq!(r.wet.step_costs(), 0, "unmeasured second early A8 must not leak a lattice-only sample into cost history");
+
+    std::thread::sleep(Duration::from_millis(22));
+    let mut move_a2 = blue([272., 256.], 32.);
+    move_a2.motion = [16., 0.];
+    move_a2.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
+    let one_batch = [DabBatch { stroke_id: StrokeId(1), first_dab: 0, dab_count: 1, first_stroke_dab: 2, stroke_end: false, style, damage: move_a2.bounds(), ..batch(ta) }];
+    submit_ready(&mut r, FramePacket { dabs: &[move_a2], dab_batches: &one_batch, ..packet(doc.scene(), extent) }).unwrap();
+    until_in(&mut r, &doc, extent, "combined early A8 + lattice step cost sample resolves", |r| r.wet.step_costs() >= 1);
+}
+
+#[test]
+fn warm_aba_zero_tick_admission_resizes_coarse_atlas_once_in_order() {
+    let extent = [8192u32, 8192];
+    let spaced: Vec<[u32; 2]> = (0..5u32).flat_map(|y| (0..5u32).map(move |x| [x * 6, y * 6])).take(12).collect();
+    let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let (_, ta) = crate::test_support::add_paint(&mut artwork, "A", extent);
+    let (_, tb) = crate::test_support::add_paint(&mut artwork, "B", extent);
+    let doc = Document::from_artwork(artwork).unwrap();
+
+    let make_packet_data = || {
+        let mut dabs = Vec::with_capacity(12);
+        for &[tx, ty] in &spaced[1..8] {
+            dabs.push(blue([tx as f32 * 256. + 128., ty as f32 * 256. + 128.], 20.));
+        }
+        let b_dab = ink([128., 128.], 20., [0.8, 0.2, 0.2, 1.]);
+        dabs.push(b_dab);
+        for &[tx, ty] in &spaced[8..12] {
+            dabs.push(blue([tx as f32 * 256. + 128., ty as f32 * 256. + 128.], 20.));
+        }
+        let batches = vec![
+            DabBatch { stroke_id: StrokeId(2), first_dab: 0, dab_count: 7, first_stroke_dab: 0, stroke_end: false, style: wash(), damage: dabs[0].bounds(), ..batch(ta) },
+            DabBatch { stroke_id: StrokeId(3), first_dab: 7, dab_count: 1, first_stroke_dab: 0, stroke_end: false, style: dry(), damage: b_dab.bounds(), ..batch(tb) },
+            DabBatch { stroke_id: StrokeId(2), first_dab: 8, dab_count: 4, first_stroke_dab: 7, stroke_end: false, style: wash(), damage: dabs[8].bounds(), ..batch(ta) },
+        ];
+        (dabs, batches)
+    };
+
+    let seed_renderer = || {
+        let mut r = crate::memory::memory_tests::renderer(
+            doc.composition().color,
+            layer_core::DeviceMemoryFacts { budget_bytes: Some(1 << 30), ..Default::default() },
+        ).unwrap();
+        let seed = blue([128., 128.], 20.);
+        let seed_batch = DabBatch { stroke_id: StrokeId(1), style: wash(), damage: seed.bounds(), ..batch(ta) };
+        submit_ready(&mut r, FramePacket { dabs: &[seed], dab_batches: &[seed_batch], ..packet(doc.scene(), extent) }).unwrap();
+        r.wet.timeline_mut().stop();
+        assert_eq!(r.wet.target(ta).unwrap().layer.coarse_atlas_rows(), 1);
+        r
+    };
+
+    let mut r = seed_renderer();
+    let (dabs, batches) = make_packet_data();
+    let frame = FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) };
+    let planned = r.plan_wet(frame, false);
+    assert!(planned.bytes >= 4 * super::coarse::COARSE_ROW_BYTES, "planned bytes must cover 1->4 jump: {}", planned.bytes);
+    let room = planned.bytes + 13 * super::wet::PAGE_BYTES;
+    let display_room = r.scene_tiers.display.limit().saturating_sub(r.scene_tiers.display.used());
+    let _display = r.scene_tiers.display.charge(display_room.saturating_sub(room));
+    r.publish_memory();
+    r.factory.memory_budget().flush_reports();
+    r.refresh_memory_limits();
+    let available = r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used());
+    let _hold = r.raster_tiers.paint.charge(available.saturating_sub(room));
+    let now = web_time::Instant::now();
+    assert!(r.wet.timeline_mut().seal().is_none(), "frame must exercise zero-tick A/B/A path");
+    r.wet_plan = r.plan_wet(frame, false);
+    assert!(r.reserve_wet(), "tight grant must admit zero-tick A/B/A frame");
+    r.begin_wet(frame, false);
+    let mut enc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+    let before_gpu = r.device.generate_allocator_report().map(|rep| rep.total_allocated_bytes);
+    r.run_wet(0, frame, now, &mut enc).unwrap();
+    let after_a1 = r.wet.target(ta).unwrap();
+    assert_eq!(after_a1.layer.coarse_atlas_rows(), 4, "first A group must resize coarse atlas directly 1->4 once");
+    assert_eq!(after_a1.layer.tiles().count(), 8, "first A group must activate only tiles 1..=8 in order");
+    for &t in &spaced[8..12] {
+        assert!(after_a1.layer.slot(t).is_none(), "tile {t:?} from second A group must not activate before B");
+    }
+    r.run_wet(1, frame, now, &mut enc).unwrap();
+    assert_eq!(r.wet.target(ta).unwrap().layer.tiles().count(), 8);
+    r.run_wet(2, frame, now, &mut enc).unwrap();
+    let after_a2 = r.wet.target(ta).unwrap();
+    assert_eq!(after_a2.layer.coarse_atlas_rows(), 4, "second A group must not trigger a second coarse resize");
+    assert_eq!(after_a2.layer.tiles().count(), 12, "second A group must activate remaining tiles 9..=12");
+    if let Some(before) = before_gpu {
+        let delta = r.device.generate_allocator_report().unwrap().total_allocated_bytes.saturating_sub(before);
+        let one_resize_upper = planned.bytes + 512 * 1024;
+        assert!(
+            delta <= one_resize_upper,
+            "zero-tick A/B/A encoder must not retain an intermediate 2-row generation: delta={delta} limit={one_resize_upper}"
+        );
+    }
+    r.wet.abandon();
+    drop(enc);
+
+    let mut r_full = seed_renderer();
+    let full_steps_before = r_full.wet.target(ta).unwrap().layer.steps();
+    let full_frame = FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) };
+    let full_plan = r_full.plan_wet(full_frame, false);
+    let full_room = full_plan.bytes + 13 * super::wet::PAGE_BYTES;
+    let display_room = r_full.scene_tiers.display.limit().saturating_sub(r_full.scene_tiers.display.used());
+    let _display2 = r_full.scene_tiers.display.charge(display_room.saturating_sub(full_room));
+    r_full.publish_memory();
+    r_full.factory.memory_budget().flush_reports();
+    r_full.refresh_memory_limits();
+    let available = r_full.raster_tiers.raster.limit().saturating_sub(r_full.raster_tiers.raster.used());
+    let _hold2 = r_full.raster_tiers.paint.charge(available.saturating_sub(full_room));
+    submit_ready(&mut r_full, full_frame).unwrap();
+    let grown = r_full.wet.target(ta).unwrap();
+    assert_eq!(grown.layer.steps(), full_steps_before, "full submission must remain a zero-tick frame");
+    assert_eq!(grown.layer.coarse_atlas_rows(), 4);
+    assert_eq!(grown.layer.tiles().count(), 12);
+    assert_eq!(grown.charge.bytes(), grown.bytes());
+}
+
+fn drain_gpu(r: &mut WgpuRasterizer, scene: layer_core::SceneView<'_>, extent: [u32; 2]) {
+    for _ in 0..3 {
+        let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = r.poll_pending(packet(scene, extent).view);
+    }
+}
+
+#[test]
+fn budgeted_scheduler_holds_frame_budget_and_floors_at_twenty_ticks_per_second() {
+    let period = 1_000_000_000u64 / 60;
+    let non_tick = 4_666_666u64;
+    let mut cheap = super::Wet::default();
+    cheap.set_display_rate(60);
+    cheap.timeline_mut().start(0);
+    for _ in 0..8 {
+        cheap.stepped(2_000_000);
+        cheap.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick + 2_000_000), 1);
+    }
+    assert_eq!(cheap.tick_interval(), 1);
+    let mut now_ns = 0u64;
+    let mut cheap_ticks = 0u64;
+    for _ in 0..60 {
+        now_ns += period;
+        let due = cheap.due_for(now_ns + 4_000_000);
+        cheap_ticks += due;
+        for _ in 0..due { cheap.timeline_mut().advance(); }
+    }
+    assert_eq!(cheap_ticks, 60, "cheap ticks must hold full 60 Hz paper");
+    assert_eq!(cheap.timeline_mut().paper(), 360);
+
+    let mut slow2 = super::Wet::default();
+    slow2.set_display_rate(60);
+    slow2.timeline_mut().start(0);
+    for _ in 0..8 {
+        slow2.stepped(24_000_000);
+        slow2.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick + 24_000_000), 1);
+    }
+    assert_eq!(slow2.tick_interval(), 2);
+    let mut now2 = 0u64;
+    let mut ticks2 = 0u64;
+    let mut skipped2 = 0u64;
+    let mut total_gpu2 = 0u64;
+    for _ in 0..60 {
+        now2 += period;
+        let due = slow2.due_for(now2 + 4_000_000);
+        assert!(due <= 1);
+        if due == 0 { skipped2 += 1; }
+        ticks2 += due;
+        total_gpu2 += non_tick + due * 24_000_000;
+        for _ in 0..due { slow2.timeline_mut().advance(); }
+    }
+    assert_eq!((ticks2, skipped2), (30, 30), "24 ms tick over 12 ms budget must run on every 2nd frame");
+    assert_eq!(slow2.timeline_mut().paper(), 180);
+    assert!(total_gpu2 / 60 <= period + 1, "mean frame GPU must stay within 60 Hz display period");
+
+    let mut slow3 = super::Wet::default();
+    slow3.set_display_rate(60);
+    slow3.timeline_mut().start(0);
+    for _ in 0..8 {
+        slow3.stepped(36_000_000);
+        slow3.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick + 36_000_000), 1);
+    }
+    assert_eq!(slow3.tick_interval(), 3);
+    let mut now3 = 0u64;
+    let mut ticks3 = 0u64;
+    for _ in 0..60 {
+        now3 += period;
+        let due = slow3.due_for(now3 + 4_000_000);
+        ticks3 += due;
+        for _ in 0..due { slow3.timeline_mut().advance(); }
+    }
+    assert_eq!(ticks3, 20, "36 ms tick over 12 ms budget must run on every 3rd frame");
+    assert_eq!(slow3.timeline_mut().paper(), 120);
+
+    let mut extreme = super::Wet::default();
+    extreme.set_display_rate(60);
+    extreme.timeline_mut().start(0);
+    for _ in 0..8 {
+        extreme.stepped(120_000_000);
+        extreme.timed_with_steps(2_000_000, Gpu::Elapsed(period + 120_000_000), 1);
+    }
+    assert_eq!(extreme.tick_interval(), 3, "60 Hz floor must cap interval at 3 (20 ticks/s)");
+    extreme.set_display_rate(120);
+    extreme.stepped(120_000_000);
+    extreme.timed_with_steps(2_000_000, Gpu::Elapsed(120_000_000), 0);
+    assert_eq!(extreme.tick_interval(), 6, "120 Hz floor must cap interval at 6 (20 ticks/s)");
+    extreme.set_display_rate(30);
+    assert_eq!(extreme.tick_interval(), 1, "sub-40 Hz display must clamp to interval 1 without panicking");
+
+    let mut hz120 = super::Wet::default();
+    let period120 = 1_000_000_000u64 / 120;
+    hz120.set_display_rate(120);
+    hz120.timeline_mut().start(0);
+    for _ in 0..8 {
+        hz120.stepped(18_000_000);
+        hz120.timed_with_steps(1_000_000, Gpu::Elapsed(20_000_000), 1);
+    }
+    assert_eq!(hz120.tick_interval(), 3, "18 ms tick over 6.33 ms 120 Hz budget picks k=3 (40 ticks/s)");
+    let mut now120 = 0u64;
+    let mut ticks120 = 0u64;
+    for _ in 0..120 {
+        now120 += period120;
+        let due = hz120.due_for(now120 + 4_000_000);
+        ticks120 += due;
+        for _ in 0..due { hz120.timeline_mut().advance(); }
+    }
+    assert_eq!(ticks120, 40, "120 Hz display at k=3 must advance exactly 40 ticks/s without dropping extra frames");
+}
+
+fn submit_wet_at(r: &mut WgpuRasterizer, frame: FramePacket<'_>, now: web_time::Instant) {
+    r.wet_plan = r.plan_wet(frame, false);
+    assert!(r.wet_plan.failure.is_none());
+    assert!(r.reserve_wet());
+    r.begin_wet(frame, false);
+    let mut enc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+    let mut pos = 0usize;
+    let total = frame.dab_batches.len();
+    while pos <= total {
+        r.run_wet(pos, frame, now, &mut enc).unwrap();
+        pos += 1;
+    }
+    r.finish_wet(frame, now, &mut enc).unwrap();
+    r.uploads.finish(&enc);
+    enc.submit(&r.queue).unwrap();
+    r.accept_wet();
+    crate::test_support::complete_device(&r.device);
+}
+
+#[test]
+fn per_tile_cost_model_demotes_only_at_down_and_recovers_on_smaller_wash() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let extent = [256, 256];
+    let layer = paint_document(extent, "per tile ladder");
+    let t1 = target(&layer);
+    let style = wash();
+    let non_tick = 4_666_666u64;
+
+    let d1 = blue([96., 128.], 24.);
+    let b1 = DabBatch { stroke_id: StrokeId(1), style: style.clone(), damage: d1.bounds(), ..batch(t1) };
+    submit_ready(&mut r, FramePacket { dabs: &[d1], dab_batches: &[b1], ..packet(layer.scene(), extent) }).unwrap();
+    drain_gpu(&mut r, layer.scene(), extent);
+    r.wet.set_display_rate(60);
+
+    for _ in 0..16 {
+        r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
+    }
+    for _ in 0..12 {
+        r.wet.stepped_tiles(30_000_000, true, 1);
+        r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick + 30_000_000), 1);
+    }
+    assert!(r.wet.target(t1).unwrap().momentum, "heavy ticks never demote mid-stroke");
+    assert_eq!(r.wet.tick_interval(), 3, "budgeted tick schedule spaces heavy full ticks during the stroke");
+
+    let t0 = web_time::Instant::now() + Duration::from_secs(10);
+    let d2 = blue([128., 128.], 24.);
+    let s2 = DabBatch { stroke_id: StrokeId(2), style: style.clone(), damage: d2.bounds(), ..batch(t1) };
+    submit_wet_at(&mut r, FramePacket { dabs: &[d2], dab_batches: &[s2], ..packet(layer.scene(), extent) }, t0);
+    assert!(!r.wet.target(t1).unwrap().momentum, "over-budget full cost demotes at accepted Down");
+
+    for _ in 0..16 {
+        r.wet.stepped_tiles(2_000_000, false, 1);
+        r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick + 2_000_000), 1);
+    }
+    let d3 = blue([144., 128.], 24.);
+    let s3 = DabBatch { stroke_id: StrokeId(3), style: style.clone(), damage: d3.bounds(), ..batch(t1) };
+    submit_wet_at(&mut r, FramePacket { dabs: &[d3], dab_batches: &[s3], ..packet(layer.scene(), extent) }, t0 + Duration::from_millis(17));
+    assert!(!r.wet.target(t1).unwrap().momentum, "cheap 2 ms lattice ticks on the same 30 ms full footprint must never promote");
+
+    for _ in 0..16 {
+        r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
+    }
+    let s4 = DabBatch { stroke_id: StrokeId(4), style: style.clone(), damage: d3.bounds(), ..batch(t1) };
+    submit_wet_at(&mut r, FramePacket { dabs: &[d3], dab_batches: &[s4], ..packet(layer.scene(), extent) }, t0 + Duration::from_millis(34));
+    assert!(!r.wet.target(t1).unwrap().momentum, "idle zero-tick frames alone must never promote");
+
+    let mut small = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let layer2 = paint_document(extent, "small wash after large");
+    let t2 = target(&layer2);
+    small.wet.set_display_rate(60);
+    for _ in 0..16 {
+        small.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
+    }
+    for _ in 0..16 {
+        small.wet.stepped_tiles(20_000_000, true, 100);
+    }
+    let b_small = DabBatch { stroke_id: StrokeId(1), style: style.clone(), damage: d1.bounds(), ..batch(t2) };
+    submit_ready(&mut small, FramePacket { dabs: &[d1], dab_batches: &[b_small], ..packet(layer2.scene(), extent) }).unwrap();
+    drain_gpu(&mut small, layer2.scene(), extent);
+    assert!(small.wet.target(t2).unwrap().momentum, "1-tile wash after 100-tile 20 ms wash predicts 0.2 ms and keeps full mode");
+
+    let mut promo = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let layer3 = paint_document(extent, "30hz promote");
+    let t3 = target(&layer3);
+    let b_init = DabBatch { stroke_id: StrokeId(1), style: style.clone(), damage: d1.bounds(), ..batch(t3) };
+    submit_ready(&mut promo, FramePacket { dabs: &[d1], dab_batches: &[b_init], ..packet(layer3.scene(), extent) }).unwrap();
+    drain_gpu(&mut promo, layer3.scene(), extent);
+    promo.wet.set_display_rate(60);
+    for _ in 0..16 {
+        promo.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
+        promo.wet.stepped_tiles(20_000_000, true, 1);
+    }
+    let s_demote = DabBatch { stroke_id: StrokeId(2), style: style.clone(), damage: d2.bounds(), ..batch(t3) };
+    submit_wet_at(&mut promo, FramePacket { dabs: &[d2], dab_batches: &[s_demote], ..packet(layer3.scene(), extent) }, t0);
+    assert!(!promo.wet.target(t3).unwrap().momentum);
+
+    promo.wet.set_display_rate(30);
+    assert!(!promo.wet.target(t3).unwrap().momentum, "display rate change waits for next Down to promote");
+    let s_promote = DabBatch { stroke_id: StrokeId(3), style, damage: d3.bounds(), ..batch(t3) };
+    submit_wet_at(&mut promo, FramePacket { dabs: &[d3], dab_batches: &[s_promote], ..packet(layer3.scene(), extent) }, t0 + Duration::from_millis(34));
+    assert!(promo.wet.target(t3).unwrap().momentum, "20 ms full fits 0.8x of 28.6 ms 30 Hz budget and promotes at Down");
+}
+
+#[test]
+fn cost_ladder_gpu_skips_coarse_on_momentum_off_and_zeroes_velocity_on_resume() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let extent = [256, 256];
+    let layer = paint_document(extent, "cost ladder gpu");
+    let target = target(&layer);
+    let style = wash();
+    let non_tick = 2_000_000u64;
+
+    let seed = blue([96., 128.], 28.);
+    let s0 = DabBatch { stroke_id: StrokeId(1), style: style.clone(), damage: seed.bounds(), ..batch(target) };
+    submit_ready(&mut r, FramePacket { dabs: &[seed], dab_batches: &[s0], ..packet(layer.scene(), extent) }).unwrap();
+    drain_gpu(&mut r, layer.scene(), extent);
+
+    let t0 = web_time::Instant::now() + Duration::from_secs(10);
+    r.wet.timeline_mut().stop();
+    let mut d1 = blue([96., 128.], 28.);
+    d1.motion = [16., 0.];
+    let mut d2 = blue([128., 128.], 28.);
+    d2.motion = [16., 0.];
+    let s1_dabs = [d1, d2];
+    let s1 = DabBatch {
+        stroke_id: StrokeId(2),
+        first_dab: 0,
+        dab_count: 2,
+        first_stroke_dab: 0,
+        stroke_end: true,
+        style: style.clone(),
+        damage: d1.bounds().union(d2.bounds()),
+        ..batch(target)
+    };
+    submit_wet_at(&mut r, FramePacket { dabs: &s1_dabs, dab_batches: &[s1], ..packet(layer.scene(), extent) }, t0);
+    submit_wet_at(&mut r, FramePacket { dabs: &[], dab_batches: &[], ..packet(layer.scene(), extent) }, t0 + Duration::from_nanos(16_666_667));
+    assert!(r.wet.target(target).unwrap().momentum);
+    assert!(r.wet.target(target).unwrap().layer.coarse_is_moving(), "full model stroke must drive coarse flow");
+    let u_peak_s1 = float_pixels(&r, r.wet.target(target).unwrap().layer.coarse.u_texture())
+        .into_iter().map(|p| p[0].abs().max(p[1].abs())).fold(0f32, f32::max);
+    assert!(u_peak_s1 > 0.1, "full model stroke must build non-zero GPU coarse velocity: {u_peak_s1}");
+
+    r.wet.set_display_rate(120);
+    for _ in 0..16 {
+        r.wet.timed_with_steps(1_000_000, Gpu::Elapsed(non_tick), 0);
+        r.wet.stepped_tiles(8_000_000, true, 1);
+    }
+    assert!(r.wet.target(target).unwrap().momentum, "overload waits for next pen-down");
+
+    let mut d3 = ink([144., 128.], 28., [0.9, 0.1, 0.1, 1.]);
+    d3.motion = [18., 0.];
+    let s2 = DabBatch {
+        stroke_id: StrokeId(3),
+        first_dab: 0,
+        dab_count: 1,
+        first_stroke_dab: 0,
+        stroke_end: true,
+        style: style.clone(),
+        damage: d3.bounds(),
+        ..batch(target)
+    };
+    r.wet.timeline_mut().stop();
+    submit_wet_at(&mut r, FramePacket { dabs: &[d3], dab_batches: &[s2], ..packet(layer.scene(), extent) }, t0 + Duration::from_millis(40));
+    assert!(!r.wet.target(target).unwrap().momentum, "next pen-down after 8 ms full over 6.33 ms 120 Hz budget disables momentum");
+    assert_eq!(r.wet.tick_interval(), 1, "momentum-off uses lattice cost so contact rate holds");
+    assert!(!r.wet.target(target).unwrap().layer.coarse_is_moving(), "momentum-off skips pushing coarse forces");
+    let px = live_pixels(&r, target, [0, 0]);
+    assert!(at(&px, [144, 128])[3] > 0.05, "momentum-off stroke still paints and displays");
+
+    r.wet.set_display_rate(60);
+    for _ in 0..16 {
+        r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
+        r.wet.stepped_tiles(2_000_000, false, 1);
+    }
+    assert!(!r.wet.target(target).unwrap().momentum, "clear frames must not re-enable momentum mid-stroke");
+
+    let d4 = blue([128., 128.], 24.);
+    let s3 = DabBatch {
+        stroke_id: StrokeId(4),
+        first_dab: 0,
+        dab_count: 1,
+        first_stroke_dab: 0,
+        stroke_end: true,
+        style,
+        damage: d4.bounds(),
+        ..batch(target)
+    };
+    r.wet.timeline_mut().stop();
+    submit_wet_at(&mut r, FramePacket { dabs: &[d4], dab_batches: &[s3], ..packet(layer.scene(), extent) }, t0 + Duration::from_millis(60));
+    assert!(r.wet.target(target).unwrap().momentum, "next pen-down where measured 8 ms full fits 0.8x of 14.67 ms 60 Hz budget restores full model");
+    assert!(!r.wet.target(target).unwrap().layer.coarse_is_moving(), "zero-motion stroke after resume must start coarse velocity at zero");
+    let u_peak_s3 = float_pixels(&r, r.wet.target(target).unwrap().layer.coarse.u_texture())
+        .into_iter().map(|p| p[0].abs().max(p[1].abs())).fold(0f32, f32::max);
+    assert_eq!(u_peak_s3, 0.0, "re-enabling momentum must zero GPU coarse velocity texture: {u_peak_s3}");
+}
+
+#[test]
+fn abandoned_promotion_and_retry_match_clean_submission_including_capture_and_redo() {
+    let extent = [256, 256];
+    let style = wash();
+    let non_tick = 2_000_000u64;
+    let t0 = web_time::Instant::now() + Duration::from_secs(10);
+
+    let setup = |name: &str| {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let layer = paint_document(extent, name);
+        let t = target(&layer);
+        let seed = blue([96., 128.], 28.);
+        let s0 = DabBatch { stroke_id: StrokeId(1), style: style.clone(), damage: seed.bounds(), ..batch(t) };
+        submit_ready(&mut r, FramePacket { dabs: &[seed], dab_batches: &[s0], ..packet(layer.scene(), extent) }).unwrap();
+        drain_gpu(&mut r, layer.scene(), extent);
+
+        r.wet.timeline_mut().stop();
+        let mut d1 = blue([96., 128.], 28.);
+        d1.motion = [18., 0.];
+        let mut d2 = blue([128., 128.], 28.);
+        d2.motion = [18., 0.];
+        let s1 = DabBatch {
+            stroke_id: StrokeId(2),
+            first_dab: 0,
+            dab_count: 2,
+            first_stroke_dab: 0,
+            stroke_end: true,
+            style: style.clone(),
+            damage: d1.bounds().union(d2.bounds()),
+            ..batch(t)
+        };
+        submit_wet_at(&mut r, FramePacket { dabs: &[d1, d2], dab_batches: &[s1], ..packet(layer.scene(), extent) }, t0);
+        submit_wet_at(&mut r, FramePacket { dabs: &[], dab_batches: &[], ..packet(layer.scene(), extent) }, t0 + Duration::from_nanos(16_666_667));
+        assert!(float_pixels(&r, r.wet.target(t).unwrap().layer.coarse.u_texture()).iter().any(|p| p[0].abs() > 0.05));
+
+        r.wet.set_display_rate(120);
+        for _ in 0..16 {
+            r.wet.timed_with_steps(1_000_000, Gpu::Elapsed(non_tick), 0);
+            r.wet.stepped_tiles(8_000_000, true, 1);
+        }
+        let d3 = ink([144., 128.], 20., [0.8, 0.2, 0.2, 1.]);
+        let s2 = DabBatch { stroke_id: StrokeId(3), style: style.clone(), damage: d3.bounds(), ..batch(t) };
+        r.wet.timeline_mut().stop();
+        submit_wet_at(&mut r, FramePacket { dabs: &[d3], dab_batches: &[s2], ..packet(layer.scene(), extent) }, t0 + Duration::from_millis(40));
+        assert!(!r.wet.target(t).unwrap().momentum);
+
+        r.wet.set_display_rate(60);
+        for _ in 0..16 {
+            r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
+            r.wet.stepped_tiles(2_000_000, false, 1);
+        }
+        r.wet.timeline_mut().stop();
+        (r, layer, t)
+    };
+
+    let (mut clean, mut clean_doc, tc) = setup("clean promote");
+    let (mut retried, mut retry_doc, tr) = setup("abandoned promote");
+
+    let d4 = ink([120., 128.], 24., [0.1, 0.7, 0.2, 1.]);
+    let s3_clean = DabBatch { stroke_id: StrokeId(4), style: style.clone(), damage: d4.bounds(), ..batch(tc) };
+    let s3_retry = DabBatch { stroke_id: StrokeId(4), style, damage: d4.bounds(), ..batch(tr) };
+
+    let before_clean = clean_doc.clone();
+    let before_retry = retry_doc.clone();
+
+    let redo_clean = RasterRevision::pending();
+    paint_mut(&mut clean_doc).raster = redo_clean.clone();
+    submit_ready(&mut clean, FramePacket { dabs: &[d4], dab_batches: &[s3_clean], ..packet(clean_doc.scene(), extent) }).unwrap();
+    drain_gpu(&mut clean, clean_doc.scene(), extent);
+    let deadline = Instant::now() + DEADLINE;
+    while redo_clean.try_data().is_none() {
+        assert!(Instant::now() < deadline, "clean capture must complete");
+        clean.wet.timeline_mut().stop();
+        std::thread::sleep(Duration::from_millis(5));
+        idle_in(&mut clean, &clean_doc, extent);
+    }
+    assert!(redo_clean.wait_data().is_ok());
+
+    let abandoned_rev = RasterRevision::pending();
+    paint_mut(&mut retry_doc).raster = abandoned_rev.clone();
+    retried.test.discard_frame = true;
+    submit_ready(&mut retried, FramePacket { dabs: &[d4], dab_batches: &[s3_retry.clone()], ..packet(retry_doc.scene(), extent) }).unwrap();
+    assert!(!retried.test.discard_frame);
+    assert!(abandoned_rev.failed(), "abandoned frame fails its pending revision");
+    assert!(!retried.wet.target(tr).unwrap().momentum, "abandoned promotion must roll back per-wash momentum");
+
+    let redo_retry = RasterRevision::pending();
+    paint_mut(&mut retry_doc).raster = redo_retry.clone();
+    retried.wet.timeline_mut().stop();
+    submit_ready(&mut retried, FramePacket { dabs: &[d4], dab_batches: &[s3_retry], ..packet(retry_doc.scene(), extent) }).unwrap();
+    drain_gpu(&mut retried, retry_doc.scene(), extent);
+    let deadline = Instant::now() + DEADLINE;
+    while redo_retry.try_data().is_none() {
+        assert!(Instant::now() < deadline, "retried capture must complete");
+        retried.wet.timeline_mut().stop();
+        std::thread::sleep(Duration::from_millis(5));
+        idle_in(&mut retried, &retry_doc, extent);
+    }
+    assert!(redo_retry.wait_data().is_ok());
+    assert!(retried.wet.target(tr).unwrap().momentum, "retried Down must promote cleanly");
+
+    let u_clean = float_pixels(&clean, clean.wet.target(tc).unwrap().layer.coarse.u_texture());
+    let u_retry = float_pixels(&retried, retried.wet.target(tr).unwrap().layer.coarse.u_texture());
+    assert!(u_retry.iter().all(|p| p[0] == 0.0 && p[1] == 0.0), "retried promotion must still zero GPU coarse velocity");
+    assert_eq!(u_clean, u_retry);
+    let shown_clean = live_pixels(&clean, tc, [0, 0]);
+    let shown_retry = live_pixels(&retried, tr, [0, 0]);
+    assert_eq!(shown_clean, shown_retry);
+
+    let mut redo_results = Vec::new();
+    for (r, before, after, tgt) in [
+        (&mut clean, &before_clean, &clean_doc, tc),
+        (&mut retried, &before_retry, &retry_doc, tr),
+    ] {
+        for rev in [before, after] {
+            crate::test_support::submit_settled(r, FramePacket {
+                restore_rasters: &[(tgt, paint(rev).raster.clone())],
+                ..packet(rev.scene(), extent)
+            });
+        }
+        redo_results.push(stored_pixels(r, tgt, [0, 0]));
+    }
+    let clean_err = difference(&redo_results[0], &shown_clean);
+    assert!(clean_err <= STORED, "clean Redo must match captured pixels within storage quantization: err={clean_err}");
+    assert_eq!(redo_results[0], redo_results[1], "abandoned promotion + retry Redo pixels must match clean submission byte-for-byte");
+}
+
+#[test]
+fn down_decides_level_and_due_count_together_before_early_coarse_and_finish() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let extent = [256, 256];
+    let layer = paint_document(extent, "down boundary order");
+    let t = target(&layer);
+    let style = wash();
+    let non_tick = 4_666_666u64;
+
+    let mut d1 = blue([64., 128.], 24.);
+    d1.motion = [14., 0.];
+    let s1 = DabBatch { stroke_id: StrokeId(1), style: style.clone(), damage: d1.bounds(), ..batch(t) };
+    submit_ready(&mut r, FramePacket { dabs: &[d1], dab_batches: &[s1], ..packet(layer.scene(), extent) }).unwrap();
+    drain_gpu(&mut r, layer.scene(), extent);
+
+    let t0 = web_time::Instant::now() + Duration::from_secs(10);
+    r.wet.timeline_mut().stop();
+    let d_anchor = blue([64., 128.], 24.);
+    let b_anchor = DabBatch { stroke_id: StrokeId(2), first_stroke_dab: 0, stroke_end: true, style: style.clone(), damage: d_anchor.bounds(), ..batch(t) };
+    submit_wet_at(&mut r, FramePacket { dabs: &[d_anchor], dab_batches: &[b_anchor], ..packet(layer.scene(), extent) }, t0);
+    let steps_at_anchor = r.wet.target(t).unwrap().layer.steps();
+
+    r.wet.set_display_rate(60);
+    for _ in 0..16 {
+        r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
+        r.wet.stepped_tiles(16_750_000, true, 1);
+    }
+    assert_eq!(r.wet.tick_interval(), 2, "16.75 ms over 12 ms budget spaces full ticks to k=2");
+
+    let t1 = t0 + Duration::from_nanos(16_666_667);
+    submit_wet_at(&mut r, FramePacket { dabs: &[], dab_batches: &[], ..packet(layer.scene(), extent) }, t1);
+    assert_eq!(r.wet.target(t).unwrap().layer.steps(), steps_at_anchor + 1, "first paced tick at t1 runs and resets frame gap");
+    assert_eq!(r.wet.tick_interval(), 2);
+
+    let d2 = ink([176., 128.], 24., [0.9, 0.1, 0.1, 1.]);
+    let s2 = DabBatch { stroke_id: StrokeId(3), style: style.clone(), damage: d2.bounds(), ..batch(t) };
+    let frame = FramePacket { dabs: &[d2], dab_batches: &[s2], ..packet(layer.scene(), extent) };
+    r.wet_plan = r.plan_wet(frame, false);
+    assert!(r.wet_plan.failure.is_none());
+    assert!(r.reserve_wet());
+    r.begin_wet(frame, false);
+    let mut enc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+    let present_t2 = t0 + Duration::from_nanos(33_333_334);
+    r.run_wet(0, frame, present_t2, &mut enc).unwrap();
+    assert!(!r.wet.target(t).unwrap().momentum, "Down demoted before deciding due ticks");
+    assert!(!r.wet.target(t).unwrap().layer.coarse_is_moving(), "demoted Down must not collect or step coarse");
+    let steps_before_finish = r.wet.target(t).unwrap().layer.steps();
+    r.finish_wet(frame, present_t2, &mut enc).unwrap();
+    let steps_after_finish = r.wet.target(t).unwrap().layer.steps();
+    assert_eq!(steps_after_finish, steps_before_finish + 1, "post-Down lattice schedule k=1 executes 1 lattice tick cleanly without pre-Down/post-Down split");
+    r.uploads.finish(&enc);
+    enc.submit(&r.queue).unwrap();
+    r.accept_wet();
+    crate::test_support::complete_device(&r.device);
+
+    r.wet.set_display_rate(30);
+    for _ in 0..16 {
+        r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
+        r.wet.stepped_tiles(2_000_000, false, 1);
+    }
+    let mut d3 = ink([120., 128.], 24., [0.1, 0.8, 0.1, 1.]);
+    d3.motion = [16., 0.];
+    let s3 = DabBatch { stroke_id: StrokeId(4), style, damage: d3.bounds(), ..batch(t) };
+    let promo_frame = FramePacket { dabs: &[d3], dab_batches: &[s3], ..packet(layer.scene(), extent) };
+    r.wet_plan = r.plan_wet(promo_frame, false);
+    assert!(r.wet_plan.failure.is_none());
+    assert!(r.reserve_wet());
+    r.begin_wet(promo_frame, false);
+    let mut enc_p = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+    let present_t3 = t0 + Duration::from_nanos(50_000_000);
+    r.run_wet(0, promo_frame, present_t3, &mut enc_p).unwrap();
+    assert!(r.wet.target(t).unwrap().momentum, "Down promoted before collecting forces and deciding due ticks");
+    assert!(r.wet.target(t).unwrap().coarse_done_this_frame, "promoted Down must run early A8 before inject on the same due decision");
+    r.finish_wet(promo_frame, present_t3, &mut enc_p).unwrap();
+    assert_eq!(r.wet.target(t).unwrap().layer.steps(), steps_after_finish + 1, "finish consumes the same cached due count without re-running A8");
+    r.uploads.finish(&enc_p);
+    r.wet.abandon();
+}
+
+#[test]
+fn interleaved_aba_down_demotion_preserves_layer_a_forces_level_and_pixels() {
+    let extent = [256, 256];
+    let style = wash();
+    let non_tick = 4_666_666u64;
+    let t0 = web_time::Instant::now() + Duration::from_secs(10);
+
+    let make_doc = || {
+        let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+        let (_, ta) = crate::test_support::add_paint(&mut artwork, "Layer A", extent);
+        let (_, tb) = crate::test_support::add_paint(&mut artwork, "Layer B", extent);
+        (Document::from_artwork(artwork).unwrap(), ta, tb)
+    };
+
+    let run_case = |interleave_b: bool| {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let (mut doc, ta, tb) = make_doc();
+        r.wet.set_display_rate(60);
+
+        let mut a1 = blue([80., 128.], 24.);
+        a1.motion = [16., 0.];
+        let ba1 = DabBatch { stroke_id: StrokeId(1), stroke_end: false, style: style.clone(), damage: a1.bounds(), ..batch(ta) };
+        submit_ready(&mut r, FramePacket { dabs: &[a1], dab_batches: &[ba1], ..packet(doc.scene(), extent) }).unwrap();
+        drain_gpu(&mut r, doc.scene(), extent);
+        assert!(r.wet.target(ta).unwrap().momentum);
+        assert!(r.wet.target(ta).unwrap().has_stroke_velocity(StrokeId(1)));
+
+        for _ in 0..16 {
+            r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
+            r.wet.stepped_tiles(18_000_000, true, 1);
+        }
+
+        if interleave_b {
+            let mut b1 = ink([160., 128.], 24., [0.9, 0.1, 0.1, 1.]);
+            b1.motion = [-16., 0.];
+            let bb1 = DabBatch { stroke_id: StrokeId(10), stroke_end: true, style: style.clone(), damage: b1.bounds(), ..batch(tb) };
+            r.wet.timeline_mut().stop();
+            submit_ready(&mut r, FramePacket { dabs: &[b1], dab_batches: &[bb1], ..packet(doc.scene(), extent) }).unwrap();
+            drain_gpu(&mut r, doc.scene(), extent);
+            assert!(!r.wet.target(tb).unwrap().momentum, "Down on layer B demotes layer B");
+            assert!(r.wet.target(ta).unwrap().momentum, "Down on layer B must keep layer A in full mode");
+            assert!(r.wet.target(ta).unwrap().has_stroke_velocity(StrokeId(1)), "Down on layer B must preserve layer A stroke velocity");
+            assert!(r.wet.target(ta).unwrap().layer.coarse_is_moving(), "Down on layer B must preserve layer A queued forces");
+        }
+
+        let mut a2 = blue([112., 128.], 24.);
+        a2.motion = [16., 0.];
+        let ba2 = DabBatch { stroke_id: StrokeId(1), first_stroke_dab: 1, stroke_end: true, style: style.clone(), damage: a2.bounds(), ..batch(ta) };
+        r.wet.timeline_mut().stop();
+        submit_wet_at(&mut r, FramePacket { dabs: &[a2], dab_batches: &[ba2], ..packet(doc.scene(), extent) }, t0);
+
+        for tick in 0..3 {
+            let mut enc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+            let look = r.wet.target(ta).unwrap().look;
+            r.wet.target_mut(ta).unwrap().layer.step(&mut enc, &mut r.uploads, super::timeline::Tick { grow: tick == 0 }, look).unwrap();
+            r.uploads.finish(&enc);
+            enc.submit(&r.queue).unwrap();
+            let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        r.wet.reset(ta);
+        r.wet.timeline_mut().stop();
+        paint_mut(&mut doc).raster = RasterRevision::pending();
+        submit_wet_at(&mut r, FramePacket { dabs: &[], dab_batches: &[], ..packet(doc.scene(), extent) }, t0 + Duration::from_millis(20));
+        let u_a = float_pixels(&r, r.wet.target(ta).unwrap().layer.coarse.u_texture());
+        let px_a = live_pixels(&r, ta, [0, 0]);
+        (u_a, px_a)
+    };
+
+    let alone = run_case(false);
+    let interleaved = run_case(true);
+    assert_eq!(alone, interleaved, "interleaved A/B/A with B demoting must match A alone bit-for-bit at equal paper ticks");
+}
+
+#[test]
+fn interleaved_aba_same_tick_packet_matches_across_b_positions() {
+    let extent = [256, 256];
+    let style = wash();
+    let non_tick = 4_666_666u64;
+    let t0 = web_time::Instant::now() + Duration::from_secs(10);
+    let t1 = t0 + Duration::from_nanos(16_666_667);
+
+    let run = |full_cost_ns: u64, b_pos: usize| {
+        let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+        let (_, ta) = crate::test_support::add_paint(&mut artwork, "Layer A", extent);
+        let (_, tb) = crate::test_support::add_paint(&mut artwork, "Layer B", extent);
+        let doc = Document::from_artwork(artwork).unwrap();
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+
+        let seed_a = blue([72., 128.], 24.);
+        let seed_b = ink([180., 128.], 24., [0.8, 0.2, 0.2, 1.]);
+        let seed_dabs = [seed_a, seed_b];
+        let seed_batches = [
+            DabBatch { stroke_id: StrokeId(1), first_dab: 0, dab_count: 1, first_stroke_dab: 0, stroke_end: false, style: style.clone(), damage: seed_a.bounds(), ..batch(ta) },
+            DabBatch { stroke_id: StrokeId(10), first_dab: 1, dab_count: 1, first_stroke_dab: 0, stroke_end: false, style: style.clone(), damage: seed_b.bounds(), ..batch(tb) },
+        ];
+        submit_ready(&mut r, FramePacket { dabs: &seed_dabs, dab_batches: &seed_batches, ..packet(doc.scene(), extent) }).unwrap();
+        drain_gpu(&mut r, doc.scene(), extent);
+
+        r.wet.set_display_rate(60);
+        r.wet.timeline_mut().stop();
+        let anchor_a = blue([80., 128.], 24.);
+        let anchor_b = DabBatch { stroke_id: StrokeId(1), first_dab: 0, dab_count: 1, first_stroke_dab: 1, stroke_end: false, style: style.clone(), damage: anchor_a.bounds(), ..batch(ta) };
+        submit_wet_at(&mut r, FramePacket { dabs: &[anchor_a], dab_batches: &[anchor_b], ..packet(doc.scene(), extent) }, t0);
+
+        for _ in 0..16 {
+            r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
+            r.wet.stepped_tiles(full_cost_ns, true, 1);
+        }
+
+        let mut a1 = blue([96., 128.], 24.);
+        a1.motion = [16., 0.];
+        let mut a2 = blue([128., 128.], 24.);
+        a2.motion = [14., 8.];
+        let mut b1 = ink([164., 128.], 24., [0.8, 0.2, 0.2, 1.]);
+        b1.motion = [-12., 0.];
+
+        let mut dabs = Vec::with_capacity(3);
+        let mut batches = Vec::with_capacity(3);
+        let ba1 = |i| DabBatch { stroke_id: StrokeId(1), first_dab: i, dab_count: 1, first_stroke_dab: 2, stroke_end: true, style: style.clone(), damage: a1.bounds(), ..batch(ta) };
+        let ba2 = |i| DabBatch { stroke_id: StrokeId(2), first_dab: i, dab_count: 1, first_stroke_dab: 0, stroke_end: true, style: style.clone(), damage: a2.bounds(), ..batch(ta) };
+        let bb1 = |i| DabBatch { stroke_id: StrokeId(10), first_dab: i, dab_count: 1, first_stroke_dab: 1, stroke_end: true, style: style.clone(), damage: b1.bounds(), ..batch(tb) };
+        match b_pos {
+            0 => {
+                dabs.extend([b1, a1, a2]);
+                batches.extend([bb1(0), ba1(1), ba2(2)]);
+            }
+            1 => {
+                dabs.extend([a1, b1, a2]);
+                batches.extend([ba1(0), bb1(1), ba2(2)]);
+            }
+            _ => {
+                dabs.extend([a1, a2, b1]);
+                batches.extend([ba1(0), ba2(1), bb1(2)]);
+            }
+        }
+        submit_wet_at(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, t1);
+        let mom = r.wet.target(ta).unwrap().momentum;
+        let u_a = float_pixels(&r, r.wet.target(ta).unwrap().layer.coarse.u_texture());
+        let px_a = live_pixels(&r, ta, [0, 0]);
+        (mom, u_a, px_a)
+    };
+
+    let demote_before = run(18_000_000, 0);
+    let demote_between = run(18_000_000, 1);
+    let demote_after = run(18_000_000, 2);
+    assert!(!demote_before.0, "18 ms full cost must demote A on same-tick packet Down");
+    assert_eq!(demote_before, demote_between, "B between A1 and A2 must match B before [A1, A2]");
+    assert_eq!(demote_before, demote_after, "B after [A1, A2] must match B before [A1, A2]");
+
+    let full_before = run(4_000_000, 0);
+    let full_between = run(4_000_000, 1);
+    let full_after = run(4_000_000, 2);
+    assert!(full_before.0, "4 ms full cost keeps A in full mode");
+    assert_eq!(full_before, full_between, "full-mode B between A1 and A2 must match B before");
+    assert_eq!(full_before, full_after, "full-mode B after [A1, A2] must match B before");
+}
+
+#[test]
+fn renderer_without_timestamp_queries_demotes_under_sustained_late_gpu_completions() {
+    let omit = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    let mut r = pollster::block_on(WgpuRasterizer::headless(Default::default(), crate::Initialization::Headless, omit)).unwrap();
+    assert!(!r.device.features().contains(wgpu::Features::TIMESTAMP_QUERY));
+    let extent = [256, 256];
+    let layer = paint_document(extent, "no timestamps");
+    let t = target(&layer);
+    let style = wash();
+    let t0 = web_time::Instant::now() + Duration::from_secs(10);
+
+    let mut d1 = blue([96., 128.], 24.);
+    d1.motion = [16., 0.];
+    let s1 = DabBatch { stroke_id: StrokeId(1), stroke_end: false, style: style.clone(), damage: d1.bounds(), ..batch(t) };
+    submit_ready(&mut r, FramePacket { dabs: &[d1], dab_batches: &[s1], ..packet(layer.scene(), extent) }).unwrap();
+    drain_gpu(&mut r, layer.scene(), extent);
+    r.wet.set_display_rate(60);
+    assert!(r.wet.target(t).unwrap().momentum);
+
+    for _ in 0..8 {
+        let done = Arc::new(OnceLock::new());
+        let begun = web_time::Instant::now();
+        r.wet.submitted_frame(begun, Timing::Completion(done.clone()));
+        let sub = web_time::Instant::now();
+        let _ = done.set(sub + Duration::from_millis(4));
+        r.wet.observe(Vec::new(), sub + Duration::from_millis(5));
+    }
+
+    r.wet.timeline_mut().stop();
+    let d1b = blue([104., 128.], 24.);
+    let s1b = DabBatch { stroke_id: StrokeId(1), first_stroke_dab: 1, stroke_end: true, style: style.clone(), damage: d1b.bounds(), ..batch(t) };
+    submit_wet_at(&mut r, FramePacket { dabs: &[d1b], dab_batches: &[s1b], ..packet(layer.scene(), extent) }, t0);
+
+    submit_wet_at(&mut r, FramePacket { dabs: &[], dab_batches: &[], ..packet(layer.scene(), extent) }, t0 + Duration::from_nanos(16_666_667));
+    let done = Arc::new(OnceLock::new());
+    let begun = web_time::Instant::now();
+    r.wet.submitted_frame(begun, Timing::Completion(done.clone()));
+    let sub = web_time::Instant::now();
+    r.wet.observe(Vec::new(), sub + Duration::from_millis(14));
+    assert_eq!(r.wet.step_costs(), 0, "early overdue poll at +14 ms must keep receipt without recording fake 16.67 ms cost");
+    r.wet.observe(Vec::new(), sub + Duration::from_millis(20));
+    assert_eq!(r.wet.step_costs(), 0, "second poll before completion must still keep receipt unrecorded");
+
+    let _ = done.set(sub + Duration::from_millis(40));
+    r.wet.observe(Vec::new(), sub + Duration::from_millis(41));
+    assert_eq!(r.wet.step_costs(), 1, "delivery at +40 ms must record true elapsed tick cost");
+    assert!(r.wet.target(t).unwrap().momentum, "late completion holds full mode until Down");
+
+    let mut d2 = ink([144., 128.], 24., [0.9, 0.1, 0.1, 1.]);
+    d2.motion = [18., 0.];
+    let s2 = DabBatch { stroke_id: StrokeId(2), style, damage: d2.bounds(), ..batch(t) };
+    r.wet.timeline_mut().stop();
+    submit_wet_at(&mut r, FramePacket { dabs: &[d2], dab_batches: &[s2], ..packet(layer.scene(), extent) }, t0 + Duration::from_millis(60));
+    assert!(!r.wet.target(t).unwrap().momentum, "delivered 40 ms completion through Wet::observe must demote at next Down");
+    assert!(!r.wet.target(t).unwrap().layer.coarse_is_moving(), "demoted wash without timestamps must skip coarse forces");
+}
+
+#[test]
+fn budgeted_scheduler_skipped_tick_contact_frame_injects_and_displays_dabs() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let extent = [256, 256];
+    let layer = paint_document(extent, "budgeted skip contact");
+    let target = target(&layer);
+    let style = wash();
+    let non_tick = 4_666_666u64;
+    let t0 = web_time::Instant::now() + Duration::from_secs(10);
+
+    let first = blue([48., 48.], 24.);
+    let b1 = DabBatch {
+        stroke_id: StrokeId(1),
+        first_dab: 0,
+        dab_count: 1,
+        first_stroke_dab: 0,
+        stroke_end: false,
+        style: style.clone(),
+        damage: first.bounds(),
+        ..batch(target)
+    };
+    submit_ready(&mut r, FramePacket { dabs: &[first], dab_batches: &[b1], ..packet(layer.scene(), extent) }).unwrap();
+    drain_gpu(&mut r, layer.scene(), extent);
+
+    r.wet.set_display_rate(60);
+    r.wet.timeline_mut().stop();
+    let anchor = blue([56., 48.], 24.);
+    let b_anchor = DabBatch {
+        stroke_id: StrokeId(1),
+        first_dab: 0,
+        dab_count: 1,
+        first_stroke_dab: 1,
+        stroke_end: false,
+        style: style.clone(),
+        damage: anchor.bounds(),
+        ..batch(target)
+    };
+    submit_wet_at(&mut r, FramePacket { dabs: &[anchor], dab_batches: &[b_anchor], ..packet(layer.scene(), extent) }, t0);
+    let steps_anchor = r.wet.target(target).unwrap().layer.steps();
+
+    for _ in 0..16 {
+        r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
+        r.wet.stepped_tiles(24_000_000, true, 1);
+    }
+    assert_eq!(r.wet.tick_interval(), 2);
+
+    let tick_frame_dab = blue([96., 48.], 24.);
+    let b2 = DabBatch {
+        stroke_id: StrokeId(1),
+        first_dab: 0,
+        dab_count: 1,
+        first_stroke_dab: 2,
+        stroke_end: false,
+        style: style.clone(),
+        damage: tick_frame_dab.bounds(),
+        ..batch(target)
+    };
+    let t1 = t0 + Duration::from_nanos(16_666_667);
+    submit_wet_at(&mut r, FramePacket { dabs: &[tick_frame_dab], dab_batches: &[b2], ..packet(layer.scene(), extent) }, t1);
+    let steps_after_tick = r.wet.target(target).unwrap().layer.steps();
+    assert_eq!(steps_after_tick, steps_anchor + 1);
+
+    let skipped_dab = ink([192., 192.], 28., [0.9, 0.1, 0.1, 1.]);
+    let b3 = DabBatch {
+        stroke_id: StrokeId(1),
+        first_dab: 0,
+        dab_count: 1,
+        first_stroke_dab: 3,
+        stroke_end: true,
+        style,
+        damage: skipped_dab.bounds(),
+        ..batch(target)
+    };
+    let t2 = t0 + Duration::from_nanos(33_333_334);
+    submit_wet_at(&mut r, FramePacket { dabs: &[skipped_dab], dab_batches: &[b3], ..packet(layer.scene(), extent) }, t2);
+    assert_eq!(r.wet.target(target).unwrap().layer.steps(), steps_after_tick, "skipped-tick frame must present without stepping");
+    let px = live_pixels(&r, target, [0, 0]);
+    assert!(at(&px, [192, 192])[3] > 0.05, "skipped-tick contact frame must still inject and display its dab");
+
+    let t3 = t0 + Duration::from_nanos(50_000_001);
+    submit_wet_at(&mut r, FramePacket { dabs: &[], dab_batches: &[], ..packet(layer.scene(), extent) }, t3);
+    assert_eq!(r.wet.target(target).unwrap().layer.steps(), steps_after_tick + 1, "following frame resumes ticking without starving");
+}
+
+#[test]
+fn spacing_invariant_a8_force_and_stationary_stop_deceleration() {
+    let extent = [512, 512];
+    let layer = paint_document(extent, "s16 flick spacing and stop");
+    let target = target(&layer);
+    let style = wash();
+
+    let run_flick = |substeps: usize, include_stop: bool| {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut seed = Vec::new();
+        for sy in [192., 256., 320.] {
+            for sx in [128., 224., 320., 400.] {
+                let mut d = blue([sx, sy], 140.);
+                d.flow = 1.0;
+                seed.push(d);
+            }
+        }
+        let seed_batch = DabBatch {
+            stroke_id: StrokeId(1),
+            first_dab: 0,
+            dab_count: seed.len() as u32,
+            first_stroke_dab: 0,
+            stroke_end: true,
+            style: style.clone(),
+            damage: layer_core::Rect { min: layer_core::Point { x: 0.0, y: 0.0 }, max: layer_core::Point { x: 512.0, y: 512.0 } },
+            ..batch(target)
+        };
+        submit_ready(&mut r, FramePacket { dabs: &seed, dab_batches: &[seed_batch], commit_rasters: false, ..packet(layer.scene(), extent) }).unwrap();
+
+        let mut pts = Vec::new();
+        let (mut x, mut y) = (112.0f32, 288.0f32);
+        pts.push((x, y, 0.7f32));
+        for _ in 0..8 {
+            x += 15.5;
+            y -= 7.5;
+            pts.push((x, y, 0.7));
+        }
+        for _ in 0..8 {
+            x += 16.2;
+            y -= 5.8;
+            pts.push((x, y, 0.7));
+        }
+        if include_stop {
+            for p in [0.70f32, 0.48, 0.25, 0.03] {
+                pts.push((x, y, p));
+            }
+        }
+
+        let mut dabs = Vec::new();
+        for w in pts.windows(2) {
+            let (x0, y0, p0) = w[0];
+            let (x1, y1, p1) = w[1];
+            let dist = (x1 - x0).hypot(y1 - y0);
+            let n = if dist > 1e-4 { substeps } else { 1 };
+            let dt = (1.0 / 240.0) / n as f32;
+            for k in 1..=n {
+                let t = k as f32 / n as f32;
+                let cx = x0 + (x1 - x0) * t;
+                let cy = y0 + (y1 - y0) * t;
+                let mut d = blue([cx, cy], 80.);
+                d.flow = 1.0;
+                d.contact[0] = p0 + (p1 - p0) * t;
+                d.motion = [(x1 - x0) / n as f32, (y1 - y0) / n as f32];
+                d.previous_contact = [dt, p0, 0.0, 0.0];
+                dabs.push(d);
+            }
+        }
+        let mut sent = 0u64;
+        let step_chunk = (4 * substeps).max(4);
+        for (idx, chunk) in dabs.chunks(step_chunk).enumerate() {
+            let is_end = sent as usize + chunk.len() == dabs.len();
+            let b = DabBatch {
+                stroke_id: StrokeId(2),
+                first_dab: 0,
+                dab_count: chunk.len() as u32,
+                first_stroke_dab: sent,
+                stroke_end: is_end,
+                style: style.clone(),
+                damage: layer_core::Rect { min: layer_core::Point { x: 0.0, y: 0.0 }, max: layer_core::Point { x: 512.0, y: 512.0 } },
+                ..batch(target)
+            };
+            sent += chunk.len() as u64;
+            submit_ready(&mut r, FramePacket { dabs: chunk, dab_batches: &[b], commit_rasters: false, ..packet(layer.scene(), extent) }).unwrap();
+            let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+            let mut uploads = crate::Uploads::new(&r.device, 4096);
+            let wet = r.wet.target_mut(target).unwrap();
+            wet.layer.step(&mut encoder, &mut uploads, super::Tick { grow: idx % 4 == 0 }, wet.look).unwrap();
+            uploads.finish(&encoder);
+            encoder.submit(&r.queue);
+            crate::test_support::complete_device(&r.device);
+        }
+
+        let wet = r.wet.target(target).unwrap();
+        let u = float_pixels(&r, wet.layer.coarse.u_texture());
+        let w = wet.layer.coarse.u_texture().width() as usize;
+        let (mut sum_ux, mut sum_uy, mut max_ux) = (0.0f32, 0.0f32, 0.0f32);
+        for ty in 0..2u32 {
+            for tx in 0..2u32 {
+                let Some(cslot) = wet.layer.coarse.tile_slot([tx, ty]) else { continue };
+                let ox = (cslot % super::coarse::COARSE_SLOTS * super::coarse::COARSE_TILE) as usize;
+                let oy = (cslot / super::coarse::COARSE_SLOTS * super::coarse::COARSE_TILE) as usize;
+                for ly in 0..16 {
+                    for lx in 0..16 {
+                        let v = u[(oy + ly) * w + (ox + lx)];
+                        sum_ux += v[0];
+                        sum_uy += v[1];
+                        max_ux = max_ux.max(v[0]);
+                    }
+                }
+            }
+        }
+        (sum_ux, sum_uy, max_ux)
+    };
+
+    let (ux_1, uy_1, max_1) = run_flick(1, true);
+    let (ux_7, uy_7, max_7) = run_flick(7, true);
+    let (ux_nostop, _, max_nostop) = run_flick(7, false);
+
+    assert!(max_1 > 0.5, "1x flick must drive live coarse flow: max_1={max_1}");
+    let rel_max = (max_7 - max_1).abs() / max_1.max(1e-4);
+    assert!(rel_max < 0.25, "7x dense spacing must not overshoot 1x coarse velocity: max_7={max_7} vs max_1={max_1}");
+    assert!(
+        (uy_7 - uy_1).abs() < 0.35 * uy_1.abs().max(1.0) && ux_7 < ux_nostop * 0.85,
+        "stationary stop dabs must brake forward momentum and preserve downward bend: (ux_1={ux_1}, uy_1={uy_1}) (ux_7={ux_7}, uy_7={uy_7}) nostop=({ux_nostop}, {max_nostop})"
+    );
 }

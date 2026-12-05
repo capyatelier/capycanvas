@@ -11,7 +11,7 @@ const src = join(root, 'crates', 'layer-render-wgpu', 'src');
 
 async function composeWatercolorShader() {
   const parts = [
-    'const PITCH: i32 = 66;\nconst COARSE_PITCH: i32 = 18;',
+    'const PITCH: i32 = 66;',
     await readFile(join(src, 'paper_sample.wgsl'), 'utf8'),
     await readFile(join(src, 'selection_clip.wgsl'), 'utf8'),
     await readFile(join(src, 'native_tiles', 'color_mode.wgsl'), 'utf8'),
@@ -20,8 +20,9 @@ async function composeWatercolorShader() {
   return parts.map(part => `${part}\n`).join('');
 }
 
-test('composed watercolor sim.wgsl compiles cleanly in Chrome WebGPU', async () => {
+test('composed watercolor sim.wgsl and coarse.wgsl compile cleanly in Chrome WebGPU', async () => {
   const code = await composeWatercolorShader();
+  const coarseCode = await readFile(join(src, 'watercolor', 'coarse.wgsl'), 'utf8');
   const server = createServer((req, res) => {
     res.writeHead(200, {'content-type': 'text/html'});
     res.end('<!doctype html><title>wc-wgsl</title>');
@@ -54,13 +55,19 @@ test('composed watercolor sim.wgsl compiles cleanly in Chrome WebGPU', async () 
       const pipelines = [];
       if (errors.length === 0) {
         const specs = [
-          ['step', {STEP_X: 8, STEP_Y: 8}],
-          ['step', {STEP_X: 16, STEP_Y: 16}],
+          ['topo_update', {}],
+          ['clear_topo_dirty', {}],
+          ['flux_lbm', {STEP_X: 8, STEP_Y: 8}],
+          ['flux_lbm', {STEP_X: 16, STEP_Y: 16}],
+          ['settle', {STEP_X: 8, STEP_Y: 8}],
+          ['settle', {STEP_X: 16, STEP_Y: 16}],
+          ['reduce_activity', {}],
           ['grow', {}],
           ['reach_h', {}],
           ['reach_v', {}],
           ['clear_reach_dirty', {}],
-          ['bake', {}],
+          ['bake_prep', {}],
+          ['bake_sample', {}],
           ['inject', {}],
           ['spare', {}],
         ];
@@ -69,11 +76,31 @@ test('composed watercolor sim.wgsl compiles cleanly in Chrome WebGPU', async () 
           pipelines.push(entryPoint);
         }
       }
+      const coarseModule = device.createShaderModule({label: 'watercolor coarse', code: ${JSON.stringify(coarseCode)}});
+      const coarseInfo = await coarseModule.getCompilationInfo();
+      const coarseErrors = coarseInfo.messages.filter(m => m.type === 'error').map(m => ({type: m.type, lineNum: m.lineNum, linePos: m.linePos, message: m.message}));
+      const coarsePipelines = [];
+      if (coarseErrors.length === 0) {
+        const coarseEntries = [
+          'coarse_zero_stats', 'coarse_restrict', 'coarse_blur_force', 'coarse_apply_forces',
+          'coarse_advect_friction', 'coarse_vort', 'coarse_confine', 'coarse_visc', 'coarse_div',
+          'coarse_jacobi', 'coarse_project', 'coarse_tea_grad',
+          'carry_prep', 'carry_mf_b1', 'carry_disp', 'carry_fwd_fast', 'carry_fwd_hw',
+          'carry_mc_fast', 'carry_mc_hw', 'carry_sum_tiles', 'carry_scales',
+          'carry_apply_full', 'carry_reduce_act',
+        ];
+        for (const entryPoint of coarseEntries) {
+          await device.createComputePipelineAsync({layout: 'auto', compute: {module: coarseModule, entryPoint}});
+          coarsePipelines.push(entryPoint);
+        }
+      }
       device.destroy();
-      return {messages, errors, pipelines};
+      return {messages, errors, pipelines, coarseErrors, coarsePipelines};
     })()`);
     assert.deepEqual(result.errors, [], JSON.stringify(result.errors, null, 2));
-    assert.equal(result.pipelines.length, 9);
+    assert.equal(result.pipelines.length, 15);
+    assert.deepEqual(result.coarseErrors, [], JSON.stringify(result.coarseErrors, null, 2));
+    assert.equal(result.coarsePipelines.length, 23);
   } finally {
     await cdp.close();
     server.close();

@@ -840,10 +840,18 @@ impl DabGenerator {
         let dx = current.point.position.x - last.point.position.x;
         let dy = current.point.position.y - last.point.position.y;
         let distance = dx.hypot(dy);
+        let watercolor_due = brush.execution == layer_core::BrushExecution::Watercolor
+            && current.point.pressure > 0.0
+            && self.evaluation.last.is_none_or(|emitted| {
+                current.point.elapsed_micros.saturating_sub(emitted.point.elapsed_micros) >= 4_000
+            });
         if distance <= f32::EPSILON {
             if brush.contact.is_some_and(|c| c.bristles.is_some()) {
-                // A held brush can splay or roll without changing its center.
                 self.append_swept(last, current, brush, output, &mut damage);
+            } else if watercolor_due {
+                let evaluated = self.evaluate(current, brush);
+                self.emit_contacts(evaluated, brush, output, &mut damage);
+                self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing);
             }
             self.last = Some(current);
             return damage;
@@ -864,7 +872,13 @@ impl DabGenerator {
             traveled += spacing_for(evaluated.dab, evaluated.spacing);
             emitted += 1;
         }
-        self.distance_until_next = (traveled - distance).max(0.0);
+        if emitted == 0 && watercolor_due {
+            let evaluated = self.evaluate(current, brush);
+            self.emit_contacts(evaluated, brush, output, &mut damage);
+            self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing);
+        } else {
+            self.distance_until_next = (traveled - distance).max(0.0);
+        }
         self.last = Some(current);
         damage
     }
@@ -1281,6 +1295,10 @@ impl DabGenerator {
         let motion = evaluation.last.map_or([0.0; 2], |last| {
             [point.position().x - last.position().x, point.position().y - last.position().y]
         });
+        let elapsed_dt = evaluation.last.map_or(0.0, |last| {
+            point.point.elapsed_micros.saturating_sub(last.point.elapsed_micros) as f32 * 1e-6
+        });
+        let prev_pressure = evaluation.last.map_or(point.point.pressure, |last| last.point.pressure);
         if motion[0].hypot(motion[1]) > 0. {
             let length = motion[0].hypot(motion[1]);
             evaluation.edge_normal = [-motion[1] / length, motion[0] / length];
@@ -1348,6 +1366,13 @@ impl DabGenerator {
                 previous_contact: if liquify {
                     [layer_core::liquify::substeps(brush.deform.mode, radii, hardness, deformation, motion) as f32,
                         (dab_index & 0xffffff) as f32, evaluation.edge_normal[0], evaluation.edge_normal[1]]
+                } else if brush.execution == layer_core::BrushExecution::Watercolor {
+                    let tx = point.point.tilt[0].clamp(-1.55, 1.55).tan();
+                    let ty = point.point.tilt[1].clamp(-1.55, 1.55).tan();
+                    let tan_mag = tx.hypot(ty);
+                    let wc_tilt_dir = if tan_mag > 1e-6 { ty.atan2(tx) } else { 0.0 };
+                    let wc_tilt_sin = tan_mag / (1.0 + tan_mag * tan_mag).sqrt();
+                    [elapsed_dt, prev_pressure, wc_tilt_dir, wc_tilt_sin]
                 } else { [0.; 4] },
             },
             spacing: if brush.contact.is_some() {
@@ -3532,5 +3557,71 @@ mod tests {
         assert!(random.iter().all(|&i| i < 3));
         assert!(random.iter().copied().collect::<std::collections::BTreeSet<_>>().len() >= 2);
         assert_eq!(random, run(layer_core::BrushTipOrder::Random));
+    }
+
+    #[test]
+    fn watercolor_dabs_carry_sample_elapsed_dt_in_previous_contact() {
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
+        brush.diameter = 32.0;
+        brush.spacing = 0.25;
+        brush.stabilization = layer_core::BrushStabilization { strength: 0.0, ..Default::default() };
+        brush.mappings = Arc::from([]);
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(42), &brush);
+        let mut dabs = Vec::new();
+        for i in 0..10u32 {
+            generator.append(
+                crate::test_support::point(40.0 + i as f32 * 8.0, 40.0, 0.8, i * 4_167),
+                &brush,
+                &mut dabs,
+            );
+        }
+        assert!(dabs.len() >= 6, "got {} dabs", dabs.len());
+        assert_eq!(dabs[0].previous_contact[0], 0.0);
+        for dab in &dabs[1..] {
+            assert!(dab.previous_contact[0] > 0.001, "expected positive elapsed_dt, got {}", dab.previous_contact[0]);
+            let px_per_sample = dab.motion[0] / (dab.previous_contact[0] * 240.0);
+            assert!(
+                (px_per_sample - 8.0).abs() < 0.5,
+                "expected ~8 px per 240 Hz sample, got {px_per_sample} (motion={:?} dt={})",
+                dab.motion,
+                dab.previous_contact[0]
+            );
+        }
+    }
+
+    #[test]
+    fn watercolor_stationary_and_slow_contacts_emit_at_sample_interval_with_tilt() {
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::ClearWater);
+        brush.diameter = 80.0;
+        brush.spacing = 0.25;
+        brush.stabilization = layer_core::BrushStabilization { strength: 0.0, ..Default::default() };
+        brush.mappings = Arc::from([]);
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(77), &brush);
+        let alt = 70.0f32.to_radians();
+        let az = 45.0f32.to_radians();
+        let tilt = [
+            (alt.cos() * az.cos()).atan2(alt.sin()),
+            (alt.cos() * az.sin()).atan2(alt.sin()),
+        ];
+        let mut dabs = Vec::new();
+        for (i, p) in [0.7f32, 0.7, 0.48, 0.25, 0.03, 0.0].into_iter().enumerate() {
+            let mut pt = crate::test_support::point(200.0, 200.0, p, i as u32 * 4_166);
+            pt.tilt = tilt;
+            generator.append(pt, &brush, &mut dabs);
+        }
+        assert_eq!(dabs.len(), 5, "each positive-pressure stationary 240 Hz sample must emit one contact");
+        assert!(dabs[1..].iter().all(|d| d.motion == [0.0, 0.0] && d.previous_contact[0] > 0.004));
+        assert!((dabs[0].previous_contact[2] - az).abs() < 1e-4);
+        assert!((dabs[0].previous_contact[3] - alt.cos()).abs() < 1e-4);
+
+        let mut slow_dabs = Vec::new();
+        let mut slow = DabGenerator::new(RgbSpace::Srgb);
+        slow.reset_for_stroke(StrokeId(78), &brush);
+        for i in 0..5u32 {
+            slow.append(crate::test_support::point(100.0 + i as f32 * 0.2, 100.0, 0.8, i * 4_166), &brush, &mut slow_dabs);
+        }
+        assert_eq!(slow_dabs.len(), 5, "sub-spacing slow movement must emit at the 240 Hz interval");
     }
 }

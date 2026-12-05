@@ -16,14 +16,23 @@ pub(crate) struct Timeline {
     growth: u64,
     anchor: Option<(u64, u64)>,
     pace: u32,
+    frames_since_tick: u32,
 }
 
 impl Timeline {
     pub(crate) fn paper(&self) -> u64 { self.paper }
     #[cfg(test)]
     pub(crate) fn age(&mut self, units: u64) { self.paper += units; }
-    pub(crate) fn start(&mut self, contact_ns: u64) { self.anchor.get_or_insert((contact_ns, 0)); }
-    pub(crate) fn stop(&mut self) { self.anchor = None; }
+    pub(crate) fn start(&mut self, contact_ns: u64) {
+        if self.anchor.is_none() {
+            self.anchor = Some((contact_ns, 0));
+            self.frames_since_tick = u32::MAX;
+        }
+    }
+    pub(crate) fn stop(&mut self) {
+        self.anchor = None;
+        self.frames_since_tick = 0;
+    }
     #[cfg(test)]
     fn boundary(&self, ahead: u64) -> Option<u64> {
         self.anchor.map(|(base, count)| base + ((count + ahead) * SECOND_NS).div_ceil(REFERENCE_RATE))
@@ -35,25 +44,40 @@ impl Timeline {
     pub(crate) fn tick(&self) -> Tick { Tick { grow: self.paper >= self.growth } }
     #[cfg(test)]
     pub(crate) fn due(&mut self, present_ns: u64) -> u64 {
-        self.due_paced(present_ns, 0, MAX_STEPS_PER_FRAME)
+        self.due_paced(present_ns, 0, MAX_STEPS_PER_FRAME, 1)
     }
-    pub(crate) fn due_paced(&mut self, present_ns: u64, strain: u8, max_steps: u64) -> u64 {
+    pub(crate) fn due_paced(&mut self, present_ns: u64, strain: u8, max_steps: u64, interval: u64) -> u64 {
         let Some((base, count)) = self.anchor else { return 0 };
+        let interval = interval.max(1) as u32;
+        let next_gap = self.frames_since_tick.saturating_add(1);
         let interval_steps = (present_ns.saturating_sub(base) * REFERENCE_RATE / SECOND_NS).saturating_sub(count);
-        let capped = interval_steps.min(max_steps);
-        let run = if strain == 0 {
-            capped
+        if next_gap < interval {
+            self.frames_since_tick = next_gap;
+            return 0;
+        }
+        if interval_steps == 0 {
+            self.frames_since_tick = next_gap;
+            return 0;
+        }
+        let run = if interval > 1 {
+            1
         } else {
-            let period = if strain == 1 { 4 } else { 2 };
-            let mut kept = 0;
-            for _ in 0..capped {
-                self.pace = (self.pace + 1) % period;
-                if self.pace != 0 { kept += 1; }
+            let capped = interval_steps.min(max_steps);
+            if strain == 0 {
+                capped
+            } else {
+                let period = if strain == 1 { 4 } else { 2 };
+                let mut kept = 0;
+                for _ in 0..capped {
+                    self.pace = (self.pace + 1) % period;
+                    if self.pace != 0 { kept += 1; }
+                }
+                kept
             }
-            kept
         };
         let dropped = interval_steps - run;
         self.anchor = Some((base, count + dropped));
+        self.frames_since_tick = if run > 0 { 0 } else { next_gap };
         run
     }
     pub(crate) fn advance(&mut self) {

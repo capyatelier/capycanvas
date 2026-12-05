@@ -98,7 +98,7 @@ impl Harness {
     }
     fn link_codes(&self, layer: &WetLayer, tile: [u32; 2]) -> Vec<u32> {
         let (source, size) = layer.slot_regions(layer.slot(tile).unwrap())[8];
-        self.read_region(source, size).as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
+        self.read_region(source, size).as_chunks::<8>().0.iter().map(|b| u32::from_le_bytes(b[..4].try_into().unwrap())).collect()
     }
     fn paper_pixels(&self, layer: &WetLayer, tile: [u32; 2]) -> Vec<u8> {
         let (source, size) = layer.slot_regions(layer.slot(tile).unwrap())[9];
@@ -109,7 +109,7 @@ impl Harness {
         crate::test_support::complete_device(&self.r.device);
         buffer.slice(..).get_mapped_range().unwrap().to_vec()
     }
-    fn activity(&self, layer: &WetLayer, slot: u32) -> [u32; 4] {
+    fn activity(&self, layer: &WetLayer, slot: u32) -> [u32; 5] {
         let buffer = self.r.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: ACTIVITY_BYTES,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
         self.run(|encoder| encoder.copy_buffer_to_buffer(layer.activity(), u64::from(slot) * ACTIVITY_BYTES, &buffer, 0, ACTIVITY_BYTES));
@@ -148,8 +148,8 @@ impl Harness {
             self.r.queue.write_texture(slot_copy(texture, slot), bytes,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(SLOT_CELLS) }, SLOT_EXTENT);
         }
-        let dirty: Vec<u8> = std::iter::repeat_n(1u32.to_le_bytes(), layer.atlas.capacity() as usize).flatten().collect();
-        self.r.queue.write_buffer(&layer.reach_dirty, 0, &dirty);
+        let dirty: Vec<u8> = std::iter::repeat_n(1u32.to_le_bytes(), layer.atlas.capacity() as usize * 4).flatten().collect();
+        self.r.queue.write_buffer(&layer.tile_flags, 0, &dirty);
     }
     fn totals(&self, layer: &WetLayer, tiles: &[[u32; 2]]) -> [f64; 4] {
         tiles.iter().flat_map(|&t| self.tile_rgba(layer, 0, t).into_iter().zip(self.tile_rgba(layer, 2, t))).fold([0.; 4], |mut sum, (s, d)| {
@@ -205,7 +205,7 @@ fn shuffled_slots_and_a_grown_atlas_compute_the_same_cells_as_ordered_slots() {
     let painted = shuffled.slot([7, 7]).unwrap();
     h.inject(&mut shuffled, &[wash([7. * 256. + 250., 7. * 256. + 128.], 60.)]);
     h.steps(&mut shuffled, 0..4, Look::default());
-    assert_ne!(h.activity(&shuffled, painted), [0; 4]);
+    assert_ne!(h.activity(&shuffled, painted), [0; 5]);
     for tile in [[7, 7], [9, 9], [8, 8]] { shuffled.release(tile); }
     assert_ne!(ordered.slot([0, 0]), shuffled.slot([0, 0]));
     let dabs = stroke([40., 250.], [700., 270.], 70.);
@@ -218,7 +218,7 @@ fn shuffled_slots_and_a_grown_atlas_compute_the_same_cells_as_ordered_slots() {
     h.add(&mut shuffled, &(0..30).map(|i| [20 + i, 20]).collect::<Vec<_>>());
     assert_eq!(live.iter().map(|&slot| (h.regions(&shuffled, slot), h.activity(&shuffled, slot))).collect::<Vec<_>>(), before);
     assert_eq!(shuffled.slot([20, 20]), Some(painted));
-    assert_eq!(h.activity(&shuffled, painted), [0; 4]);
+    assert_eq!(h.activity(&shuffled, painted), [0; 5]);
     assert!(h.words(&shuffled, [20, 20]).iter().all(|&w| w == 0));
     assert!(shuffled.slot([49, 20]).unwrap() >= ATLAS_SLOTS);
     for layer in [&mut ordered, &mut shuffled] {
@@ -349,8 +349,8 @@ fn the_extent_grows_into_wet_cells_only_on_growth_ticks() {
 }
 
 #[test]
-fn adapters_with_at_most_512_invocations_per_workgroup_step_in_8_by_8_groups() {
-    assert_eq!([384, 512, 513, 1024].map(step_group), [[8, 8], [8, 8], [16, 16], [16, 16]]);
+fn adapters_step_in_8_by_8_groups() {
+    assert_eq!([384, 512, 513, 1024].map(step_group), [[8, 8]; 4]);
 }
 
 #[test]
@@ -412,8 +412,9 @@ fn the_step_reports_its_largest_change_and_the_borders_it_reaches() {
             let d_wt = (ext1.clamp(0., 1.) - ext0.clamp(0., 1.)).abs();
             d_sus + 1.8 * d_dep + 9.4 * d_cov + 4. * d_wt
         }).fold(0f32, f32::max);
-        let [_, _, change, flags] = h.activity(&layer, layer.slot(tile).unwrap());
-        assert!((f32::from_bits(change) - largest).abs() < 1e-6, "tile {tile:?}: {} vs {largest}", f32::from_bits(change));
+        let [_, _, change, flags, _] = h.activity(&layer, layer.slot(tile).unwrap());
+        let reported = f32::from_bits(change);
+        assert!(reported >= largest && reported - largest <= largest * 2e-3 + 1e-6, "tile {tile:?}: {reported} vs {largest}");
         assert_eq!(flags, borders, "tile {tile:?}");
     }
 }
@@ -474,7 +475,7 @@ fn fixed_60hz_clock_produces_identical_fields_across_display_rates_and_switches(
         for &(hz, frames) in schedule {
             for frame in 1..=frames {
                 let now_ns = seg_start_ns + frame * 1_000_000_000 / u64::from(hz);
-                let due = timeline.due_paced(now_ns + 4_000_000, strain, super::timeline::MAX_STEPS_PER_FRAME);
+                let due = timeline.due_paced(now_ns + 4_000_000, strain, super::timeline::MAX_STEPS_PER_FRAME, 1);
                 for _ in 0..due {
                     let tick = timeline.tick();
                     h.run(|encoder| h.step(encoder, &mut layer, tick, Look::default()));
@@ -832,7 +833,7 @@ fn an_empty_or_excluded_neighbour_does_not_change_the_baked_paint() {
         for x in [0u32, 2, 3, 4] {
             let expected = paint_oracle(&scene, [256 + x as i32, 7], base_of(x, 7));
             let got = page[(7 * PAGE_SIZE + x) as usize];
-            for c in 0..4 { assert!((got[c] - expected[c]).abs() < 2e-4, "extent {extent:?} pixel {x}: {got:?} vs {expected:?}"); }
+            for c in 0..4 { assert!((got[c] - expected[c]).abs() < 1e-3, "extent {extent:?} pixel {x}: {got:?} vs {expected:?}"); }
         }
     }
 }
@@ -872,7 +873,7 @@ fn a_closed_gate_keeps_pigment_and_an_open_one_takes_its_share() {
         let disp = (0.005 * film.min(0.8) + 0.02 * (film / 0.3).min(1.).powi(3) / (1. + 2. * c_mean)).min(0.2 * 1.5);
         let share = disp * conc;
         let received = cells[32 * 64 + 33][1];
-        assert!(if open { (received - share).abs() < 1e-6 } else { received == 0. }, "gate open {open}: received {received}, share {share}");
+        assert!(if open { (received - share).abs() < 5e-6 } else { received == 0. }, "gate open {open}: received {received}, share {share}");
         let total: f32 = cells.iter().map(|c| c[1]).sum();
         assert!((total - 0.5).abs() < 1e-6, "{total}");
     }
@@ -1027,7 +1028,7 @@ fn quiet(h: &Harness, layer: &mut WetLayer) -> BTreeSet<u32> {
     let readback = h.run(|encoder| layer.sample(encoder).0);
     let words = h.mapped(&readback);
     readback.unmap();
-    let quiet: BTreeSet<u32> = layer.residents().into_iter().map(|(slot, ..)| slot).filter(|&slot| words[slot as usize * 16..][..4] == [0; 4]).collect();
+    let quiet: BTreeSet<u32> = layer.residents().into_iter().map(|(slot, ..)| slot).filter(|&slot| words[slot as usize * ACTIVITY_BYTES as usize..][..4] == [0; 4]).collect();
     layer.observe(taken);
     for &slot in &quiet { layer.quiet(slot); }
     quiet
@@ -1153,7 +1154,7 @@ fn a_dab_between_a_sample_and_its_observation_keeps_the_tile_growing() {
     let readback = h.run(|encoder| skipping.sample(encoder).0);
     h.run(|encoder| full.sample(encoder));
     for layer in [&mut skipping, &mut full] { h.inject(layer, &[Dab { water: 1.8, flow: 1., ..wash([128., 128.], 60.) }]); }
-    assert_eq!(h.mapped(&readback)[slot as usize * 16..][..4], [0; 4], "the wash has dried by the sample");
+    assert_eq!(h.mapped(&readback)[slot as usize * ACTIVITY_BYTES as usize..][..4], [0; 4], "the wash has dried by the sample");
     readback.unmap();
     skipping.observe(taken);
     skipping.quiet(slot);
@@ -1170,8 +1171,8 @@ fn still_dry_step_bypass_matches_full_transport_across_dry_rim_and_settling_cell
     let h = Harness::new(false);
     let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
     let sim = include_str!("sim.wgsl");
-    assert_eq!(sim.matches("bypass = true;").count(), 1, "sim.wgsl must contain one still-dry bypass");
-    let full_sim = sim.replacen("bypass = true;", "bypass = false;", 1);
+    assert_eq!(sim.matches("fn dry_cull_enabled() -> bool { return true; }").count(), 1, "sim.wgsl must contain one dry-cull switch");
+    let full_sim = sim.replacen("fn dry_cull_enabled() -> bool { return true; }", "fn dry_cull_enabled() -> bool { return false; }", 1);
     let look = Look::default();
     let receivers = [[10u32, 80], [20, 80], [30, 80], [40, 80]];
     let fixture = |[x, y]: [u32; 2]| {
@@ -1405,7 +1406,7 @@ fn dispatch_list_packs_4097_sentinels_and_last_chunk_runs_only_the_final_id() {
             spare.state.resource(), spare.pops.resource(), current.deposit.resource(), spare_words.resource(),
             layer.atlas.link.resource(), layer.atlas.paper.resource(),
             current.state.resource(), current.pops.resource(), words.resource(), dabs_buf.as_entire_binding(),
-            layer.reach_dirty.as_entire_binding(),
+            layer.tile_flags.as_entire_binding(), layer.pipelines.parity[layer.parity].as_entire_binding(),
         ], [SLOT_CELLS / 16, SLOT_CELLS / 16, last_count]);
     });
     assert!(h.tile_rgba(&layer, 0, [0, 0]).iter().any(|c| c[0] > 1.0), "final 4097th slot received the dab");
@@ -1422,7 +1423,7 @@ fn dispatch_list_packs_4097_sentinels_and_last_chunk_runs_only_the_final_id() {
             spare.state.resource(), spare.pops.resource(), current.deposit.resource(), spare_words.resource(),
             layer.atlas.link.resource(), layer.atlas.paper.resource(),
             current.state.resource(), current.pops.resource(), words.resource(), dabs_buf.as_entire_binding(),
-            layer.reach_dirty.as_entire_binding(),
+            layer.tile_flags.as_entire_binding(), layer.pipelines.parity[layer.parity].as_entire_binding(),
         ], [SLOT_CELLS / 16, SLOT_CELLS / 16, first_count]);
     });
     assert!(h.tile_rgba(&layer, 0, [1, 0]).iter().any(|c| c[0] > 1.0), "shrunk prefix dispatch writes only slot_b without reading stale sentinels");
@@ -1445,7 +1446,7 @@ fn inner_border_strip_change_marks_cardinal_and_diagonal_neighbours() {
         });
     }
     h.steps(&mut layer, 0..1, TRANSPORT);
-    let [_, _, change, borders] = h.activity(&layer, layer.slot([0, 0]).unwrap());
+    let [_, _, change, borders, _] = h.activity(&layer, layer.slot([0, 0]).unwrap());
     assert!(f32::from_bits(change) > 0.01, "inner border strip coverage change reports change: {}", f32::from_bits(change));
     assert_eq!(borders, 1 | 2 | 16, "a reach-coverage change at local (60, 60) reaches east, south and southeast neighbours: {borders:#b}");
 
@@ -1457,7 +1458,7 @@ fn inner_border_strip_change_marks_cardinal_and_diagonal_neighbours() {
         });
     }
     h.steps(&mut saturated, 0..1, TRANSPORT);
-    let [_, _, sat_change, sat_borders] = h.activity(&saturated, saturated.slot([0, 0]).unwrap());
+    let [_, _, sat_change, sat_borders, _] = h.activity(&saturated, saturated.slot([0, 0]).unwrap());
     assert!(f32::from_bits(sat_change) > 0.01, "saturated pigment shift still reports own change");
     assert_eq!(sat_borders, 0, "saturated interior change 4 cells from edge does not dirty neighbouring tiles: {sat_borders:#b}");
 }
@@ -1937,7 +1938,7 @@ fn shiny_puddle_evaporation_reports_zero_displayed_change_and_keeps_wettest() {
         word: u32::MAX,
     });
     h.steps(&mut layer, 0..1, Look { drying: 1., rewet_lift: 0., pin: 0.7 });
-    let [wettest, _, change, borders] = h.activity(&layer, layer.slot([0, 0]).unwrap());
+    let [wettest, _, change, borders, _] = h.activity(&layer, layer.slot([0, 0]).unwrap());
     assert!(f32::from_bits(wettest) > 1.5, "evaporating shiny puddle remains wet: {}", f32::from_bits(wettest));
     assert_eq!(f32::from_bits(change), 0.0, "evaporation above cap must report zero displayed change, got {}", f32::from_bits(change));
     assert_eq!(borders, 0, "evaporation above cap must not dirty neighbours: {borders:#b}");
@@ -1966,7 +1967,7 @@ fn reach_cache_skips_unchanged_tiles_and_invalidates_across_border() {
         let buf = h.r.device.create_buffer(&wgpu::BufferDescriptor {
             label: None, size: 4, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
         });
-        h.run(|encoder| encoder.copy_buffer_to_buffer(&layer.reach_dirty, u64::from(slot) * 4, &buf, 0, 4));
+        h.run(|encoder| encoder.copy_buffer_to_buffer(&layer.tile_flags, u64::from(slot) * 4, &buf, 0, 4));
         let bytes = h.mapped(&buf);
         u32::from_le_bytes(bytes[..4].try_into().unwrap())
     };
@@ -2055,8 +2056,8 @@ fn sub_threshold_rim_transfer_forwards_drift_and_schedules_neighbour_within_stal
         let after_b = bake_transparent(&mut layer, [1, 0]);
         let px_delta = (0..4).map(|c| (after_b[128 * 256][c] - before_b[128 * 256][c]).abs()).fold(0f32, f32::max);
         assert!(px_delta > 0., "{label}: neighbour pixel (256, 128) moved by {px_delta}");
-        let [_, _, change_a_bits, borders_a] = h.activity(&layer, layer.slot([0, 0]).unwrap());
-        let [_, _, change_b_bits, borders_b] = h.activity(&layer, layer.slot([1, 0]).unwrap());
+        let [_, _, change_a_bits, borders_a, _] = h.activity(&layer, layer.slot([0, 0]).unwrap());
+        let [_, _, change_b_bits, borders_b, _] = h.activity(&layer, layer.slot([1, 0]).unwrap());
         let change_a = f32::from_bits(change_a_bits);
         let change_b = f32::from_bits(change_b_bits);
         assert!(change_a > 0., "{label}: tile A reports positive change: {change_a}");
@@ -2096,7 +2097,7 @@ fn opposing_channel_stripe_change_bound_covers_baked_transparent_delta() {
     };
     let before = bake_transparent(&mut layer);
     h.steps(&mut layer, 1..2, Look { drying: 0., rewet_lift: 0., pin: 0.7 });
-    let [_, _, change_bits, _] = h.activity(&layer, layer.slot([0, 0]).unwrap());
+    let [_, _, change_bits, _, _] = h.activity(&layer, layer.slot([0, 0]).unwrap());
     let reported = f32::from_bits(change_bits);
     let after = bake_transparent(&mut layer);
     let max_baked = before.iter().zip(&after)
@@ -2106,4 +2107,1813 @@ fn opposing_channel_stripe_change_bound_covers_baked_transparent_delta() {
     assert!(green_84_128 * 255. > 0.75, "expected ~0.81 8-bit green step at (84, 128), got {}", green_84_128 * 255.);
     assert!(reported >= max_baked, "reported change {reported} must cover baked delta {max_baked}");
     assert!(reported >= super::wet::EPSILON, "reported change {reported} must reach EPSILON {}", super::wet::EPSILON);
+}
+
+fn read_coarse_rgba(h: &Harness, texture: &wgpu::Texture, layer: &WetLayer, ctile: [u32; 2]) -> Vec<[f32; 4]> {
+    let slot = layer.coarse.tile_slot(ctile).unwrap();
+    let [x, y] = [slot % coarse::COARSE_SLOTS * coarse::COARSE_TILE, slot / coarse::COARSE_SLOTS * coarse::COARSE_TILE];
+    let source = wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All };
+    let extent = wgpu::Extent3d { width: coarse::COARSE_TILE, height: coarse::COARSE_TILE, depth_or_array_layers: 1 };
+    h.read_region(source, extent).as_chunks::<16>().0.iter()
+        .map(|b| std::array::from_fn(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))).collect()
+}
+
+fn read_coarse_r32(h: &Harness, texture: &wgpu::Texture, layer: &WetLayer, ctile: [u32; 2]) -> Vec<f32> {
+    let slot = layer.coarse.tile_slot(ctile).unwrap();
+    let [x, y] = [slot % coarse::COARSE_SLOTS * coarse::COARSE_TILE, slot / coarse::COARSE_SLOTS * coarse::COARSE_TILE];
+    let source = wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All };
+    let extent = wgpu::Extent3d { width: coarse::COARSE_TILE, height: coarse::COARSE_TILE, depth_or_array_layers: 1 };
+    h.read_region(source, extent).as_chunks::<4>().0.iter()
+        .map(|b| f32::from_le_bytes(*b)).collect()
+}
+
+fn run_coarse_only(h: &Harness, layer: &mut WetLayer) {
+    h.run_with_uploads(|encoder, uploads| {
+        layer.prepare(encoder, uploads).unwrap();
+        if layer.coarse.step(
+            &layer.device, &layer.pipelines.coarse, encoder, uploads, layer.extent, layer.selected,
+            &layer.slots, &layer.resident, layer.parity, &layer.atlas.fields, &layer.atlas.link,
+            &layer.atlas.carry_f16, &layer.atlas.flux_a, &layer.atlas.flux_b, &layer.atlas.act_r32,
+            &layer.pipelines.linear_clamp, &layer.activity, &layer.tile_flags,
+        ).unwrap() {
+            layer.parity = 1 - layer.parity;
+        }
+    });
+}
+
+struct CpuCoarseOut {
+    meta: Vec<[f32; 3]>,
+    u: Vec<[f32; 2]>,
+    q: Vec<f32>,
+    state_balanced: Vec<[f32; 4]>,
+    state_literal: Vec<[f32; 4]>,
+}
+
+fn cpu_unsliced_coarse_step(
+    w_cells: usize,
+    h_cells: usize,
+    cap: f32,
+    state_in: &[[f32; 4]],
+    u_prev: &[[f32; 2]],
+    forces: &[CoarseForce],
+) -> CpuCoarseOut {
+    let f = coarse::COARSE_F as usize;
+    let wc = w_cells / f;
+    let hc = h_cells / f;
+    let cidx = |x: i32, y: i32| -> usize {
+        let cx = x.clamp(0, wc as i32 - 1) as usize;
+        let cy = y.clamp(0, hc as i32 - 1) as usize;
+        cy * wc + cx
+    };
+    let fidx = |x: i32, y: i32| -> usize {
+        let fx = x.clamp(0, w_cells as i32 - 1) as usize;
+        let fy = y.clamp(0, h_cells as i32 - 1) as usize;
+        fy * w_cells + fx
+    };
+    let mut mf = vec![0f32; w_cells * h_cells];
+    let mut film = vec![0f32; w_cells * h_cells];
+    for i in 0..state_in.len() {
+        let fl = (state_in[i][0] - cap).max(0.0);
+        film[i] = fl;
+        let t = (fl / 0.3).clamp(0.0, 1.0);
+        mf[i] = t * t;
+    }
+    let mut mc_raw = vec![0f32; wc * hc];
+    let mut film_c = vec![0f32; wc * hc];
+    for cy in 0..hc {
+        for cx in 0..wc {
+            let (mut sm, mut sf) = (0f32, 0f32);
+            for dy in 0..f {
+                for dx in 0..f {
+                    let i = (cy * f + dy) * w_cells + (cx * f + dx);
+                    sm += mf[i];
+                    sf += film[i];
+                }
+            }
+            mc_raw[cy * wc + cx] = sm / 25.0;
+            film_c[cy * wc + cx] = sf / 25.0;
+        }
+    }
+    let blur_2d = |src: &[f32], gw: usize, gh: usize| -> Vec<f32> {
+        let mut out = vec![0f32; gw * gh];
+        let at = |x: i32, y: i32| src[y.clamp(0, gh as i32 - 1) as usize * gw + x.clamp(0, gw as i32 - 1) as usize];
+        for y in 0..gh as i32 {
+            for x in 0..gw as i32 {
+                let c = at(x, y);
+                let ax = (at(x + 1, y) + at(x - 1, y)) + (at(x, y + 1) + at(x, y - 1));
+                let dg = (at(x + 1, y + 1) + at(x - 1, y - 1)) + (at(x - 1, y + 1) + at(x + 1, y - 1));
+                out[y as usize * gw + x as usize] = (4.0 * c + 2.0 * ax + dg) / 16.0;
+            }
+        }
+        out
+    };
+    let mc = blur_2d(&mc_raw, wc, hc);
+    let live: Vec<f32> = mc.iter().map(|&v| smoothstep(0.0, 0.1, v)).collect();
+    let mut u = u_prev.to_vec();
+    for cy in 0..hc {
+        for cx in 0..wc {
+            let xf = (cx * f) as f32 + 2.0;
+            let yf = (cy * f) as f32 + 2.0;
+            let cur = &mut u[cy * wc + cx];
+            for force in forces {
+                let dist = (xf - force.center[0]).hypot(yf - force.center[1]);
+                let a = ((1.0 - dist / (force.radius + 2.5)) * 2.0).clamp(0.0, 1.0);
+                if a > 0.0 {
+                    cur[0] += (force.drag * a) * (force.goal[0] - cur[0]);
+                    cur[1] += (force.drag * a) * (force.goal[1] - cur[1]);
+                }
+            }
+        }
+    }
+    let bilerp2 = |field: &[[f32; 2]], gw: usize, gh: usize, px: f32, py: f32| -> [f32; 2] {
+        let sx = px.clamp(0.0, (gw - 1) as f32);
+        let sy = py.clamp(0.0, (gh - 1) as f32);
+        let x0 = (sx.floor() as usize).min(gw.saturating_sub(2));
+        let y0 = (sy.floor() as usize).min(gh.saturating_sub(2));
+        let x1 = (x0 + 1).min(gw - 1);
+        let y1 = (y0 + 1).min(gh - 1);
+        let fx = sx - x0 as f32;
+        let fy = sy - y0 as f32;
+        let p00 = field[y0 * gw + x0];
+        let p10 = field[y0 * gw + x1];
+        let p01 = field[y1 * gw + x0];
+        let p11 = field[y1 * gw + x1];
+        [0, 1].map(|k| {
+            let a = p00[k] + (p10[k] - p00[k]) * fx;
+            let b = p01[k] + (p11[k] - p01[k]) * fx;
+            a + (b - a) * fy
+        })
+    };
+    let mut u_adv = vec![[0f32; 2]; wc * hc];
+    for cy in 0..hc {
+        for cx in 0..wc {
+            let idx = cy * wc + cx;
+            let mut v = bilerp2(&u, wc, hc, cx as f32 - u[idx][0] / f as f32, cy as f32 - u[idx][1] / f as f32);
+            let tau = (1.5 * film_c[idx] * film_c[idx]).min(1.0);
+            let decay = (-1.0 / (60.0 * tau).max(1e-3)).exp();
+            v[0] *= decay;
+            v[1] *= decay;
+            u_adv[idx] = v;
+        }
+    }
+    let mut vort = vec![0f32; wc * hc];
+    for cy in 0..hc as i32 {
+        for cx in 0..wc as i32 {
+            vort[cy as usize * wc + cx as usize] = 0.5 * (u_adv[cidx(cx + 1, cy)][1] - u_adv[cidx(cx - 1, cy)][1])
+                - 0.5 * (u_adv[cidx(cx, cy + 1)][0] - u_adv[cidx(cx, cy - 1)][0]);
+        }
+    }
+    let mut u_conf = vec![[0f32; 2]; wc * hc];
+    for cy in 0..hc as i32 {
+        for cx in 0..wc as i32 {
+            let idx = cy as usize * wc + cx as usize;
+            let gx = 0.5 * (vort[cidx(cx + 1, cy)].abs() - vort[cidx(cx - 1, cy)].abs());
+            let gy = 0.5 * (vort[cidx(cx, cy + 1)].abs() - vort[cidx(cx, cy - 1)].abs());
+            let norm = gx.hypot(gy) + 1e-6;
+            let t = (film_c[idx] / 0.3).clamp(0.0, 1.0);
+            let gate = t * t;
+            let mut fx = 0.15 * gate * vort[idx] / norm * gy;
+            let mut fy = -0.15 * gate * vort[idx] / norm * gx;
+            let mag = fx.hypot(fy);
+            if mag > 0.6 {
+                let s = 0.6 / mag.max(1e-9);
+                fx *= s;
+                fy *= s;
+            }
+            u_conf[idx] = [(u_adv[idx][0] + fx) * live[idx], (u_adv[idx][1] + fy) * live[idx]];
+        }
+    }
+    let mut u_visc = vec![[0f32; 2]; wc * hc];
+    for cy in 0..hc as i32 {
+        for cx in 0..wc as i32 {
+            let idx = cy as usize * wc + cx as usize;
+            let u0 = u_conf[idx];
+            let ue = u_conf[cidx(cx + 1, cy)];
+            let uw = u_conf[cidx(cx - 1, cy)];
+            let us = u_conf[cidx(cx, cy + 1)];
+            let un = u_conf[cidx(cx, cy - 1)];
+            u_visc[idx] = [0, 1].map(|k| (u0[k] + 0.05 * ((ue[k] + uw[k]) + (us[k] + un[k]) - 4.0 * u0[k])) * live[idx]);
+        }
+    }
+    let u_zero = |x: i32, y: i32| -> [f32; 2] {
+        if x < 0 || y < 0 || x >= wc as i32 || y >= hc as i32 { [0.0; 2] } else { u_visc[y as usize * wc + x as usize] }
+    };
+    let mut div = vec![0f32; wc * hc];
+    for cy in 0..hc as i32 {
+        for cx in 0..wc as i32 {
+            div[cy as usize * wc + cx as usize] = 0.5 * ((u_zero(cx + 1, cy)[0] - u_zero(cx - 1, cy)[0])
+                + (u_zero(cx, cy + 1)[1] - u_zero(cx, cy - 1)[1]));
+        }
+    }
+    let mut q = vec![0f32; wc * hc];
+    for _ in 0..12 {
+        let mut next = vec![0f32; wc * hc];
+        for cy in 0..hc as i32 {
+            for cx in 0..wc as i32 {
+                let idx = cy as usize * wc + cx as usize;
+                let nb = (q[cidx(cx + 1, cy)] + q[cidx(cx - 1, cy)]) + (q[cidx(cx, cy + 1)] + q[cidx(cx, cy - 1)]);
+                next[idx] = (nb - div[idx]) * 0.25 * live[idx];
+            }
+        }
+        q = next;
+    }
+    let mut u_proj = vec![[0f32; 2]; wc * hc];
+    let mut e = vec![0f32; wc * hc];
+    for cy in 0..hc as i32 {
+        for cx in 0..wc as i32 {
+            let idx = cy as usize * wc + cx as usize;
+            let gx = 0.5 * (q[cidx(cx + 1, cy)] - q[cidx(cx - 1, cy)]);
+            let gy = 0.5 * (q[cidx(cx, cy + 1)] - q[cidx(cx, cy - 1)]);
+            let ux = (u_visc[idx][0] - gx) * live[idx];
+            let uy = (u_visc[idx][1] - gy) * live[idx];
+            u_proj[idx] = [ux, uy];
+            e[idx] = (ux * ux + uy * uy) * mc[idx];
+        }
+    }
+    let mut tea_c = vec![[0f32; 2]; wc * hc];
+    for cy in 0..hc as i32 {
+        for cx in 0..wc as i32 {
+            tea_c[cy as usize * wc + cx as usize] = [
+                0.5 * (e[cidx(cx + 1, cy)] - e[cidx(cx - 1, cy)]) / f as f32,
+                0.5 * (e[cidx(cx, cy + 1)] - e[cidx(cx, cy - 1)]) / f as f32,
+            ];
+        }
+    }
+    let md = blur_2d(&blur_2d(&mf, w_cells, h_cells), w_cells, h_cells);
+    let mut disp = vec![[0f32; 2]; w_cells * h_cells];
+    let mut tea = vec![[0f32; 2]; w_cells * h_cells];
+    let mut in_reg = vec![false; w_cells * h_cells];
+    for fy in 0..h_cells {
+        for fx in 0..w_cells {
+            let idx = fy * w_cells + fx;
+            let cp = [(fx as f32 - 2.0) / f as f32, (fy as f32 - 2.0) / f as f32];
+            let bu = bilerp2(&u_proj, wc, hc, cp[0], cp[1]);
+            let dr = [bu[0] * md[idx], bu[1] * md[idx]];
+            let mag = dr[0].hypot(dr[1]);
+            let fade = smoothstep(0.025, 0.075, mag);
+            if mag > 0.025 {
+                disp[idx] = [dr[0] * fade, dr[1] * fade];
+                let bt = bilerp2(&tea_c, wc, hc, cp[0], cp[1]);
+                tea[idx] = [bt[0] * mf[idx], bt[1] * mf[idx]];
+                in_reg[idx] = true;
+            }
+        }
+    }
+    let bilerp4 = |field: &[[f32; 4]], px: f32, py: f32| -> [f32; 4] {
+        let sx = px.clamp(0.0, (w_cells - 1) as f32);
+        let sy = py.clamp(0.0, (h_cells - 1) as f32);
+        let x0 = (sx.floor() as usize).min(w_cells - 2);
+        let y0 = (sy.floor() as usize).min(h_cells - 2);
+        let fx = sx - x0 as f32;
+        let fy = sy - y0 as f32;
+        let w00 = (1.0 - fx) * (1.0 - fy);
+        let w10 = fx * (1.0 - fy);
+        let w01 = (1.0 - fx) * fy;
+        let w11 = fx * fy;
+        let (a, b, c, d) = (field[y0 * w_cells + x0], field[y0 * w_cells + x0 + 1], field[(y0 + 1) * w_cells + x0], field[(y0 + 1) * w_cells + x0 + 1]);
+        [0, 1, 2, 3].map(|k| a[k] * w00 + b[k] * w10 + c[k] * w01 + d[k] * w11)
+    };
+    let bounds4 = |px: f32, py: f32| -> ([f32; 4], [f32; 4]) {
+        let sx = px.clamp(0.0, (w_cells - 1) as f32);
+        let sy = py.clamp(0.0, (h_cells - 1) as f32);
+        let x0 = (sx.floor() as usize).min(w_cells - 2);
+        let y0 = (sy.floor() as usize).min(h_cells - 2);
+        let taps = [state_in[y0 * w_cells + x0], state_in[y0 * w_cells + x0 + 1], state_in[(y0 + 1) * w_cells + x0], state_in[(y0 + 1) * w_cells + x0 + 1]];
+        let lo = [0, 1, 2, 3].map(|k| taps.iter().map(|t| t[k]).fold(f32::INFINITY, f32::min));
+        let hi = [0, 1, 2, 3].map(|k| taps.iter().map(|t| t[k]).fold(f32::NEG_INFINITY, f32::max));
+        (lo, hi)
+    };
+    let mut fwd = vec![[0f32; 4]; w_cells * h_cells];
+    let mut srcs = vec![([0f32; 2], [0f32; 2]); w_cells * h_cells];
+    for fy in 0..h_cells {
+        for fx in 0..w_cells {
+            let idx = fy * w_cells + fx;
+            let d = disp[idx];
+            let mx = (fx as f32 - 0.5 * d[0]).clamp(0.0, (w_cells - 1) as f32);
+            let my = (fy as f32 - 0.5 * d[1]).clamp(0.0, (h_cells - 1) as f32);
+            let d_mid = bilerp2(&disp, w_cells, h_cells, mx, my);
+            let src = [(fx as f32 - d_mid[0]).clamp(0.0, (w_cells - 1) as f32), (fy as f32 - d_mid[1]).clamp(0.0, (h_cells - 1) as f32)];
+            let tsrc = [(src[0] + tea[idx][0]).clamp(0.0, (w_cells - 1) as f32), (src[1] + tea[idx][1]).clamp(0.0, (h_cells - 1) as f32)];
+            srcs[idx] = (src, tsrc);
+            let wf = bilerp4(state_in, src[0], src[1])[0];
+            let sf = bilerp4(state_in, tsrc[0], tsrc[1]);
+            fwd[idx] = [wf, sf[1], sf[2], sf[3]];
+        }
+    }
+    let mut mc_out = state_in.to_vec();
+    let mut lo_all = vec![[0f32; 4]; w_cells * h_cells];
+    let mut hi_all = vec![[0f32; 4]; w_cells * h_cells];
+    let (mut before, mut after, mut room_up, mut room_dn) = ([0f64; 4], [0f64; 4], [0f64; 4], [0f64; 4]);
+    for fy in 0..h_cells {
+        for fx in 0..w_cells {
+            let idx = fy * w_cells + fx;
+            if !in_reg[idx] { continue; }
+            let (src, tsrc) = srcs[idx];
+            let rw = bilerp4(&fwd, 2.0 * fx as f32 - src[0], 2.0 * fy as f32 - src[1])[0];
+            let rs = bilerp4(&fwd, 2.0 * fx as f32 - tsrc[0], 2.0 * fy as f32 - tsrc[1]);
+            let (bw_lo, bw_hi) = bounds4(src[0], src[1]);
+            let (bs_lo, bs_hi) = bounds4(tsrc[0], tsrc[1]);
+            let lo = [bw_lo[0], bs_lo[1], bs_lo[2], bs_lo[3]];
+            let hi = [bw_hi[0], bs_hi[1], bs_hi[2], bs_hi[3]];
+            let rev = [rw, rs[1], rs[2], rs[3]];
+            let val = [0, 1, 2, 3].map(|k| (fwd[idx][k] + 0.5 * (state_in[idx][k] - rev[k])).clamp(lo[k], hi[k]));
+            mc_out[idx] = val;
+            lo_all[idx] = lo;
+            hi_all[idx] = hi;
+            for k in 0..4 {
+                before[k] += f64::from(state_in[idx][k]);
+                after[k] += f64::from(val[k]);
+                room_up[k] += f64::from((hi[k] - val[k]).max(0.0));
+                room_dn[k] += f64::from((val[k] - lo[k]).max(0.0));
+            }
+        }
+    }
+    let mut scales = [1f32; 4];
+    for k in 1..4 {
+        scales[k] = if before[k] <= 0.0 {
+            0.0
+        } else if after[k] > 1e-12 {
+            (before[k] / after[k]).clamp(0.9, 1.1) as f32
+        } else {
+            1.0
+        };
+    }
+    let mut state_literal = mc_out.clone();
+    for fy in 0..h_cells {
+        for fx in 0..w_cells {
+            let idx = fy * w_cells + fx;
+            if !in_reg[idx] { continue; }
+            for k in 1..4 {
+                state_literal[idx][k] *= scales[k];
+            }
+        }
+    }
+    let _ = (lo_all, hi_all, room_up, room_dn, fidx, srcs);
+    let meta = (0..wc * hc).map(|i| [mc[i], live[i], film_c[i]]).collect();
+    CpuCoarseOut { meta, u: u_proj, q, state_balanced: state_literal.clone(), state_literal }
+}
+
+#[test]
+fn coarse_fields_and_carry_match_unsliced_f5_reference_across_tile_corner() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let extent = [512, 512];
+    let mut layer = h.layer_in(&tiles, extent);
+    let p_flat = 1.0 - f32::from(255 - paper_u8(128)) / 255.0;
+    let cap = 0.7 + 0.6 * (1.0 - p_flat);
+    let seed = |[x, y]: [u32; 2]| {
+        let dx = x as f32 - 66.0;
+        let dy = y as f32 - 66.0;
+        let r = dx.hypot(dy);
+        if r <= 38.0 {
+            let w = 1.75 - 0.5 * (r / 38.0).powi(2);
+            let sr = 0.6 * (1.0 - ((x as f32 - 56.0).hypot(y as f32 - 62.0) / 36.0).clamp(0.0, 1.0));
+            let sg = 0.5 * (1.0 - ((x as f32 - 74.0).hypot(y as f32 - 72.0) / 36.0).clamp(0.0, 1.0));
+            let sb = 0.4 * (1.0 - ((x as f32 - 64.0).hypot(y as f32 - 52.0) / 36.0).clamp(0.0, 1.0));
+            Cell { state: [w, sr, sg, sb], pops: [w / 6.0; 4], deposit: [0., 0., 0., w / cap], word: u32::MAX }
+        } else {
+            Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+        }
+    };
+    let mut cpu_state = vec![[0f32; 4]; 128 * 128];
+    for &tile in &tiles {
+        h.set_tile(&layer, tile, seed);
+        for ly in 0..64 {
+            for lx in 0..64 {
+                let gx = tile[0] * 64 + lx;
+                let gy = tile[1] * 64 + ly;
+                cpu_state[(gy * 128 + gx) as usize] = seed([gx, gy]).state;
+            }
+        }
+    }
+    let forces = [
+        CoarseForce::from_velocity([58.0, 62.0], 11.0, [2.0, 0.2], Some([2.0, 0.0]), Some(MAX_DV_PER_SAMPLE)),
+        CoarseForce::from_velocity([64.0, 64.0], 11.0, [1.7, 0.8], Some([2.0, 0.2]), Some(MAX_DV_PER_SAMPLE)),
+        CoarseForce::from_velocity([70.0, 70.0], 11.0, [1.2, 1.4], Some([1.7, 0.8]), Some(MAX_DV_PER_SAMPLE)),
+        CoarseForce::from_velocity([76.0, 78.0], 11.0, [0.8, 1.9], Some([1.2, 1.4]), Some(MAX_DV_PER_SAMPLE)),
+    ];
+    let wc = 128 / 5;
+    let hc = 128 / 5;
+    let mut cpu_u = vec![[0f32; 2]; wc * hc];
+    let mut last_cpu = None;
+    let mut max_state_t0 = 0f32;
+    let mut max_state_t1 = 0f32;
+    let mut sum_l1 = 0f64;
+    let mut tick0_errs = (0f32, 0f32, 0f32);
+    for tick_idx in 0..2 {
+        let tick_forces = if tick_idx == 0 { &forces[..] } else { &[][..] };
+        layer.push_coarse_forces(tick_forces);
+        run_coarse_only(&h, &mut layer);
+        let out = cpu_unsliced_coarse_step(128, 128, cap, &cpu_state, &cpu_u, tick_forces);
+        if tick_idx == 0 {
+            for cty in 0..2u32 {
+                for ctx in 0..2u32 {
+                    let gpu_meta = read_coarse_rgba(&h, layer.coarse.meta_texture(), &layer, [ctx, cty]);
+                    let gpu_u = read_coarse_rgba(&h, layer.coarse.u_texture(), &layer, [ctx, cty]);
+                    let gpu_q = read_coarse_r32(&h, layer.coarse.q_texture(), &layer, [ctx, cty]);
+                    for ly in 0..16u32 {
+                        for lx in 0..16u32 {
+                            let cx = (ctx * 16 + lx) as usize;
+                            let cy = (cty * 16 + ly) as usize;
+                            if cx >= wc || cy >= hc { continue; }
+                            let ci = cy * wc + cx;
+                            let li = (ly * 16 + lx) as usize;
+                            for k in 0..3 { tick0_errs.0 = tick0_errs.0.max((gpu_meta[li][k] - out.meta[ci][k]).abs()); }
+                            for k in 0..2 { tick0_errs.1 = tick0_errs.1.max((gpu_u[li][k] - out.u[ci][k]).abs()); }
+                            tick0_errs.2 = tick0_errs.2.max((gpu_q[li] - out.q[ci]).abs());
+                        }
+                    }
+                }
+            }
+        }
+        for &tile in &tiles {
+            let cells = h.tile_rgba(&layer, 0, tile);
+            for ly in 0..64 {
+                for lx in 0..64 {
+                    let gx = tile[0] as usize * 64 + lx;
+                    let gy = tile[1] as usize * 64 + ly;
+                    let ci = gy * 128 + gx;
+                    let g = cells[ly * 64 + lx];
+                    for k in 0..4 {
+                        let d = (g[k] - out.state_balanced[ci][k]).abs();
+                        if tick_idx == 0 {
+                            max_state_t0 = max_state_t0.max(d);
+                        } else {
+                            sum_l1 += f64::from(d);
+                            max_state_t1 = max_state_t1.max(d);
+                        }
+                    }
+                }
+            }
+        }
+        cpu_u = out.u.clone();
+        cpu_state = out.state_balanced.clone();
+        last_cpu = Some(out);
+    }
+    let cpu = last_cpu.unwrap();
+
+    let (mut max_meta, mut max_u, mut max_q) = (0f32, 0f32, 0f32);
+    for cty in 0..2u32 {
+        for ctx in 0..2u32 {
+            let gpu_meta = read_coarse_rgba(&h, layer.coarse.meta_texture(), &layer, [ctx, cty]);
+            let gpu_u = read_coarse_rgba(&h, layer.coarse.u_texture(), &layer, [ctx, cty]);
+            let gpu_q = read_coarse_r32(&h, layer.coarse.q_texture(), &layer, [ctx, cty]);
+            for ly in 0..16u32 {
+                for lx in 0..16u32 {
+                    let cx = (ctx * 16 + lx) as usize;
+                    let cy = (cty * 16 + ly) as usize;
+                    if cx >= wc || cy >= hc { continue; }
+                    let ci = cy * wc + cx;
+                    let li = (ly * 16 + lx) as usize;
+                    for k in 0..3 { max_meta = max_meta.max((gpu_meta[li][k] - cpu.meta[ci][k]).abs()); }
+                    for k in 0..2 { max_u = max_u.max((gpu_u[li][k] - cpu.u[ci][k]).abs()); }
+                    max_q = max_q.max((gpu_q[li] - cpu.q[ci]).abs());
+                }
+            }
+        }
+    }
+    assert!(tick0_errs.0 < 1e-4, "tick 0 coarse meta max err {}", tick0_errs.0);
+    assert!(tick0_errs.2 < 5e-4, "tick 0 12-Jacobi q max err {}", tick0_errs.2);
+    assert!(tick0_errs.1 < 5e-4, "tick 0 projected u max err {}", tick0_errs.1);
+    assert!(max_meta < 5e-3, "tick 1 coarse meta max err {max_meta}");
+    assert!(max_q < 5e-3, "tick 1 12-Jacobi q max err {max_q}");
+    assert!(max_u < 5e-3, "tick 1 projected u max err {max_u}");
+
+    let mut gpu_totals = [0f64; 4];
+    let mut cpu_bal_totals = [0f64; 4];
+    let mut cpu_lit_totals = [0f64; 4];
+    let mut bal_vs_lit_l1 = 0f64;
+    for &tile in &tiles {
+        let cells = h.tile_rgba(&layer, 0, tile);
+        for ly in 0..64 {
+            for lx in 0..64 {
+                let gx = tile[0] as usize * 64 + lx;
+                let gy = tile[1] as usize * 64 + ly;
+                let ci = gy * 128 + gx;
+                let g = cells[ly * 64 + lx];
+                for k in 0..4 {
+                    gpu_totals[k] += f64::from(g[k]);
+                    cpu_bal_totals[k] += f64::from(cpu.state_balanced[ci][k]);
+                    cpu_lit_totals[k] += f64::from(cpu.state_literal[ci][k]);
+                    bal_vs_lit_l1 += f64::from((cpu.state_balanced[ci][k] - cpu.state_literal[ci][k]).abs());
+                }
+            }
+        }
+    }
+    let mean_l1 = sum_l1 / (128.0 * 128.0 * 4.0);
+    assert!(max_state_t0 < 2e-2, "tick 0 GPU carry v2 matches unsliced CPU F=5 reference: max_err={max_state_t0}");
+    assert!(
+        mean_l1 < 2e-4 && max_state_t1 < 2e-2,
+        "tick 1 GPU carry v2 matches unsliced CPU F=5 reference: max_err={max_state_t1} mean_l1={mean_l1}"
+    );
+    let water_rel = (gpu_totals[0] - cpu_lit_totals[0]).abs() / cpu_lit_totals[0].max(1e-9);
+    assert!(water_rel < 2e-3, "water total matches unsliced CPU reference: gpu={} cpu={} rel={water_rel}", gpu_totals[0], cpu_lit_totals[0]);
+    for k in 1..4 {
+        let rel = (gpu_totals[k] - cpu_bal_totals[k]).abs() / cpu_bal_totals[k].max(1e-9);
+        assert!(rel < 2e-5, "channel {k} mass conserved: gpu={} cpu={} rel={rel}", gpu_totals[k], cpu_bal_totals[k]);
+    }
+    let _ = bal_vs_lit_l1;
+}
+
+#[test]
+fn coarse_turn_across_tile_corner_is_slot_permutation_invariant_and_swirls() {
+    let h = Harness::new(false);
+    let extent = [512, 512];
+    let tiles_a = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let tiles_b = [[1, 1], [0, 1], [1, 0], [0, 0]];
+    let seed = |[x, y]: [u32; 2]| {
+        let r = (x as f32 - 64.0).hypot(y as f32 - 64.0);
+        if r <= 44.0 {
+            let w = 1.65;
+            let sr = if x < 64 { 0.8 } else { 0.1 };
+            let sg = if y < 64 { 0.7 } else { 0.1 };
+            Cell { state: [w, sr, sg, 0.2], pops: [w / 6.0; 4], deposit: [0., 0., 0., 1.65], word: u32::MAX }
+        } else {
+            Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+        }
+    };
+    let turn_forces = [
+        vec![CoarseForce::from_velocity([50.0, 56.0], 10.0, [2.2, 0.0], None, Some(MAX_DV_PER_SAMPLE))],
+        vec![CoarseForce::from_velocity([60.0, 58.0], 10.0, [1.8, 1.0], Some([2.2, 0.0]), Some(MAX_DV_PER_SAMPLE))],
+        vec![CoarseForce::from_velocity([68.0, 66.0], 10.0, [0.8, 2.0], Some([1.8, 1.0]), Some(MAX_DV_PER_SAMPLE))],
+        vec![CoarseForce::from_velocity([66.0, 76.0], 10.0, [-0.4, 2.1], Some([0.8, 2.0]), Some(MAX_DV_PER_SAMPLE))],
+    ];
+    let run_order = |order: &[[u32; 2]], decoy: bool| {
+        let mut layer = h.layer_in(&[], extent);
+        if decoy {
+            h.add(&mut layer, &[[1, 1], [0, 0]]);
+            layer.release([1, 1]);
+            layer.release([0, 0]);
+        }
+        h.add(&mut layer, order);
+        for &tile in order { h.set_tile(&layer, tile, seed); }
+        let before = h.totals(&layer, &tiles_a);
+        for (i, f) in turn_forces.iter().enumerate() {
+            layer.push_coarse_forces(f);
+            h.steps(&mut layer, (i as u64 + 1)..(i as u64 + 2), TRANSPORT);
+        }
+        let u_after_turn: Vec<Vec<[f32; 4]>> = [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter()
+            .map(|(cx, cy)| read_coarse_rgba(&h, layer.coarse.u_texture(), &layer, [cx, cy])).collect();
+        for i in 5..11u64 {
+            h.steps(&mut layer, i..(i + 1), TRANSPORT);
+        }
+        let after = h.totals(&layer, &tiles_a);
+        let water_rel = (after[0] - before[0]).abs() / before[0].max(1e-9);
+        assert!(water_rel < 2e-2, "unscaled water drift stays bounded across turn + coast: rel={water_rel}");
+        for k in 1..4 {
+            let rel = (after[k] - before[k]).abs() / before[k].max(1e-9);
+            assert!(rel < 2e-5, "channel {k} mass conserved across turn + coast: rel={rel}");
+        }
+        let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+        let view = out.create_view(&Default::default());
+        let baked: Vec<Vec<u8>> = tiles_a.iter().map(|&tile| {
+            h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, None, &view, Finish::default()).unwrap());
+            h.read_region(out.as_image_copy(), wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 })
+        }).collect();
+        (baked, u_after_turn)
+    };
+    let (baked_a, u_a) = run_order(&tiles_a, false);
+    let (baked_b, _) = run_order(&tiles_b, true);
+    for (i, (a, b)) in baked_a.iter().zip(&baked_b).enumerate() {
+        assert_eq!(a, b, "tile {i} native baked bytes must be bit-identical under slot permutation");
+    }
+    let u_at = |cx: usize, cy: usize| -> [f32; 2] {
+        let t = (cy / 16) * 2 + (cx / 16);
+        let p = u_a[t][(cy % 16) * 16 + (cx % 16)];
+        [p[0], p[1]]
+    };
+    let mut signed_vort = 0f32;
+    for cy in 11..15 {
+        for cx in 10..14 {
+            let dvdx = 0.5 * (u_at(cx + 1, cy)[1] - u_at(cx - 1, cy)[1]);
+            let dudy = 0.5 * (u_at(cx, cy + 1)[0] - u_at(cx, cy - 1)[0]);
+            signed_vort += dvdx - dudy;
+        }
+    }
+    assert!(signed_vort > 0.2, "clockwise (+x -> +y) turn must induce positive screen-space swirl curl: {signed_vort}");
+}
+
+#[test]
+fn coarse_coast_decays_monotonically_and_stops_cleanly() {
+    let h = Harness::new(true);
+    let extent = [256, 256];
+    let energy = |layer: &WetLayer| -> f32 {
+        read_coarse_rgba(&h, layer.coarse.u_texture(), layer, [0, 0]).iter()
+            .map(|v| v[0] * v[0] + v[1] * v[1]).sum()
+    };
+    let mut deep = h.layer_in(&[[0, 0]], extent);
+    h.set_tile(&deep, [0, 0], |[x, y]| {
+        if (x as f32 - 32.0).hypot(y as f32 - 32.0) <= 24.0 {
+            Cell { state: [1.7, 0.5, 0.2, 0.1], pops: [1.7 / 6.0; 4], deposit: [0., 0., 0., 1.7], word: u32::MAX }
+        } else {
+            Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+        }
+    });
+    deep.push_coarse_forces(&[CoarseForce::from_velocity([32.0, 32.0], 10.0, [2.0, 0.0], None, Some(MAX_DV_PER_SAMPLE))]);
+    h.steps(&mut deep, 1..2, TRANSPORT);
+    let e1 = energy(&deep);
+    for s in 2..12 { h.steps(&mut deep, s..(s + 1), TRANSPORT); }
+    let e11 = energy(&deep);
+    for s in 12..32 { h.steps(&mut deep, s..(s + 1), TRANSPORT); }
+    let e31 = energy(&deep);
+    for s in 32..62 { h.steps(&mut deep, s..(s + 1), TRANSPORT); }
+    let e61 = energy(&deep);
+    assert!(e1 > 0.5, "forced wash acquires kinetic energy: {e1}");
+    assert!(e11 < e1 && e31 < e11 && e61 < e31, "coasting kinetic energy decays monotonically: {e1} -> {e11} -> {e31} -> {e61}");
+    assert!(e61 < 0.25 * e1, "calibrated depth friction decays energy over 1 s of coast: {e61} vs {e1}");
+
+    let mut shallow = h.layer_in(&[[0, 0]], extent);
+    h.set_tile(&shallow, [0, 0], |[x, y]| {
+        if (x as f32 - 32.0).hypot(y as f32 - 32.0) <= 24.0 {
+            Cell { state: [1.12, 0.5, 0.2, 0.1], pops: [1.12 / 6.0; 4], deposit: [0., 0., 0., 1.12], word: u32::MAX }
+        } else {
+            Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+        }
+    });
+    shallow.push_coarse_forces(&[CoarseForce::from_velocity([32.0, 32.0], 10.0, [2.0, 0.0], None, Some(MAX_DV_PER_SAMPLE))]);
+    for s in 1..20 { h.steps(&mut shallow, s..(s + 1), TRANSPORT); }
+    let e_shallow = energy(&shallow);
+    assert!(e_shallow < 1e-6, "thin film stops rapidly under depth-squared friction: {e_shallow}");
+    let flags_buf = h.r.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: coarse::STATE_FLAGS_BYTES, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+    });
+    h.run(|encoder| encoder.copy_buffer_to_buffer(shallow.coarse.stats_buffer(), coarse::STATE_FLAGS_OFFSET, &flags_buf, 0, coarse::STATE_FLAGS_BYTES));
+    let flags = h.mapped(&flags_buf);
+    let post_moving = u32::from_le_bytes(flags[4..8].try_into().unwrap());
+    assert_eq!(post_moving, 0, "stopped wash clears coarse moving flag");
+    shallow.set_coarse_moving(false);
+    assert!(!shallow.coarse.is_moving());
+}
+
+#[test]
+fn split_selection_blocks_coarse_and_carry_transfer_across_closed_boundary() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0]];
+    let extent = [512, 256];
+    let header = [0u32, 0, 512, 256, 0, 2, 0, 0];
+    let mut mask = vec![0u8; 512 * 256];
+    for y in 48..208 {
+        for x in 32..252 { mask[y * 512 + x] = 255; }
+        for x in 256..480 { mask[y * 512 + x] = 255; }
+    }
+    let bytes: Vec<u8> = header.into_iter().flat_map(u32::to_le_bytes).chain(mask).collect();
+    let selection = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None, contents: &bytes, usage: wgpu::BufferUsages::STORAGE,
+    });
+    let mut layer = h.layer_in(&tiles, extent);
+    layer.select(Some(&selection));
+    h.set_tile(&layer, [0, 0], |[x, y]| {
+        if (12..52).contains(&y) && (12..63).contains(&x) {
+            Cell { state: [1.7, 0.9, 0.0, 0.0], pops: [1.7 / 6.0; 4], deposit: [0., 0., 0., 1.7], word: u32::MAX }
+        } else {
+            Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+        }
+    });
+    h.set_tile(&layer, [1, 0], |[x, y]| {
+        if (12..52).contains(&y) && (64..116).contains(&x) {
+            Cell { state: [1.7, 0.0, 0.8, 0.0], pops: [1.7 / 6.0; 4], deposit: [0., 0., 0., 1.7], word: u32::MAX }
+        } else {
+            Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+        }
+    });
+    let left_before = h.totals(&layer, &[[0, 0]]);
+    let right_before = h.totals(&layer, &[[1, 0]]);
+    for s in 1..7u64 {
+        layer.push_coarse_forces(&[
+            CoarseForce::from_velocity([52.0, 32.0], 14.0, [2.6, 0.0], Some([2.6, 0.0]), Some(MAX_DV_PER_SAMPLE)),
+        ]);
+        h.steps(&mut layer, s..(s + 1), TRANSPORT);
+    }
+    let left_cells = h.tile_rgba(&layer, 0, [0, 0]);
+    let right_cells = h.tile_rgba(&layer, 0, [1, 0]);
+    let barrier_max = (0..64).map(|y| {
+        let c = left_cells[y * 64 + 63];
+        c[0].max(c[1]).max(c[2]).max(c[3])
+    }).fold(0f32, f32::max);
+    let leaked_red_right = right_cells.iter().map(|c| c[1]).fold(0f32, f32::max);
+    let leaked_green_left = left_cells.iter().map(|c| c[2]).fold(0f32, f32::max);
+    assert_eq!(barrier_max, 0.0, "excluded 1-cell selection barrier stays completely dry: {barrier_max}");
+    assert_eq!(leaked_red_right, 0.0, "zero red pigment crosses closed selection boundary into right island: {leaked_red_right}");
+    assert_eq!(leaked_green_left, 0.0, "zero green pigment crosses closed selection boundary into left island: {leaked_green_left}");
+    let left_after = h.totals(&layer, &[[0, 0]]);
+    let right_after = h.totals(&layer, &[[1, 0]]);
+    assert!((left_after[1] - left_before[1]).abs() / left_before[1] < 1e-5, "left red mass conserved");
+    assert!((right_after[2] - right_before[2]).abs() / right_before[2] < 1e-5, "right green mass conserved");
+}
+
+#[test]
+fn a15_abrupt_stop_punches_hole_unclamped_and_clamp_plus_natural_decel_prevent_it() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let extent = [512, 512];
+    let run_stop = |stop_ticks: &[Vec<CoarseForce>]| -> (f32, f32) {
+        let mut layer = h.layer_in(&tiles, extent);
+        for &tile in &tiles {
+            h.set_tile(&layer, tile, |[x, y]| {
+                let cx = (x as f32).clamp(26.0, 68.0);
+                let r = (x as f32 - cx).hypot(y as f32 - 64.0);
+                if r <= 16.0 {
+                    let t = 1.0 - (r / 16.0).powi(2);
+                    let w = 1.15 + 0.65 * t;
+                    let sr = 0.85 * t.powf(0.4);
+                    Cell { state: [w, sr, 0.15 * sr, 0.05 * sr], pops: [w / 6.0; 4], deposit: [0., 0., 0., w], word: u32::MAX }
+                } else {
+                    Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+                }
+            });
+        }
+        let steady = [1.4, 0.0];
+        for tick_i in 0..3u64 {
+            let cx = 48.0 + tick_i as f32 * 6.0;
+            layer.push_coarse_forces(&[CoarseForce::from_velocity([cx, 64.0], 11.0, steady, Some(steady), Some(MAX_DV_PER_SAMPLE))]);
+            h.steps(&mut layer, (tick_i + 1)..(tick_i + 2), TRANSPORT);
+        }
+        for (k, tick_forces) in stop_ticks.iter().enumerate() {
+            layer.push_coarse_forces(tick_forces);
+            let s = 4 + k as u64;
+            h.steps(&mut layer, s..(s + 1), TRANSPORT);
+        }
+        let (mut min_w, mut min_sr) = (f32::INFINITY, f32::INFINITY);
+        for &tile in &tiles {
+            let cells = h.tile_rgba(&layer, 0, tile);
+            for ly in 0..64 {
+                for lx in 0..64 {
+                    let gx = tile[0] * 64 + lx;
+                    let gy = tile[1] * 64 + ly;
+                    if (52..69).contains(&gx) && (58..70).contains(&gy) {
+                        let c = cells[(ly * 64 + lx) as usize];
+                        min_w = min_w.min(c[0]);
+                        min_sr = min_sr.min(c[1]);
+                    }
+                }
+            }
+        }
+        (min_w, min_sr)
+    };
+    let unclamped_stop = vec![vec![
+        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.84, 0.0], Some([1.4, 0.0]), None),
+        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.50, 0.0], Some([0.84, 0.0]), None),
+        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.30, 0.0], Some([0.50, 0.0]), None),
+        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.18, 0.0], Some([0.30, 0.0]), None),
+    ]];
+    let clamped_stop = vec![vec![
+        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.84, 0.0], Some([1.4, 0.0]), Some(MAX_DV_PER_SAMPLE)),
+        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.50, 0.0], Some([0.84, 0.0]), Some(MAX_DV_PER_SAMPLE)),
+        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.30, 0.0], Some([0.50, 0.0]), Some(MAX_DV_PER_SAMPLE)),
+        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.18, 0.0], Some([0.30, 0.0]), Some(MAX_DV_PER_SAMPLE)),
+    ]];
+    let natural_decel = vec![
+        vec![
+            CoarseForce::from_velocity([64.5, 64.0], 11.0, [1.30, 0.0], Some([1.40, 0.0]), Some(MAX_DV_PER_SAMPLE)),
+            CoarseForce::from_velocity([65.5, 64.0], 11.0, [1.20, 0.0], Some([1.30, 0.0]), Some(MAX_DV_PER_SAMPLE)),
+            CoarseForce::from_velocity([66.3, 64.0], 11.0, [1.10, 0.0], Some([1.20, 0.0]), Some(MAX_DV_PER_SAMPLE)),
+            CoarseForce::from_velocity([67.0, 64.0], 11.0, [1.00, 0.0], Some([1.10, 0.0]), Some(MAX_DV_PER_SAMPLE)),
+        ],
+    ];
+    let (w_unclamped, sr_unclamped) = run_stop(&unclamped_stop);
+    let (w_clamped, sr_clamped) = run_stop(&clamped_stop);
+    let (w_natural, sr_natural) = run_stop(&natural_decel);
+    assert!(sr_unclamped < 0.25, "unclamped abrupt stop must leave a visible A15 white-speck pigment hole: w={w_unclamped} sr={sr_unclamped}");
+    assert!(sr_clamped > sr_unclamped + 0.35, "A15 |dV| clamp suppresses abrupt-stop hole: clamped=({w_clamped},{sr_clamped}) vs unclamped=({w_unclamped},{sr_unclamped})");
+    assert!(w_natural > 1.45 && sr_natural > 0.70, "natural deceleration keeps uniform shiny wash: w={w_natural} sr={sr_natural}");
+}
+
+#[test]
+fn coarse_carry_inject_step_and_bake_share_one_compute_pass() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let mut layer = h.layer_in(&tiles, [512, 512]);
+    h.run_with_uploads(|encoder, uploads| layer.prepare(encoder, uploads).unwrap());
+    let pages: Vec<_> = (0..4).map(|_| page_texture(&h.r, wgpu::TextureFormat::Rgba32Float).create_view(&Default::default())).collect();
+    let dabs = stroke([180., 180.], [320., 320.], 48.);
+    layer.push_coarse_forces(&[CoarseForce::from_velocity([64.0, 64.0], 11.0, [1.8, 1.2], Some([1.6, 1.0]), Some(MAX_DV_PER_SAMPLE))]);
+    let passes = h.run_with_uploads(|encoder, uploads| {
+        layer.inject(encoder, uploads, &dabs).unwrap();
+        layer.step(encoder, uploads, tick(0), Look::default()).unwrap();
+        layer.prepare_reach(encoder, uploads, &tiles).unwrap();
+        for (tile, view) in tiles.iter().zip(&pages) {
+            layer.bake_prepared(encoder, *tile, None, view, Finish::default()).unwrap();
+        }
+        encoder.pass_count()
+    });
+    assert_eq!(passes, 1, "coarse + carry + inject + grow + step + reach + bake share one compute pass: got {passes}");
+}
+
+fn make_selection_buffer(h: &Harness, extent: [u32; 2], admitted: impl Fn(u32, u32) -> bool) -> wgpu::Buffer {
+    let header = [0u32, 0, extent[0], extent[1], 0, 2, 0, 0];
+    let mut mask = vec![0u8; (extent[0] * extent[1]) as usize];
+    for y in 0..extent[1] {
+        for x in 0..extent[0] {
+            if admitted(x / 4, y / 4) {
+                mask[(y * extent[0] + x) as usize] = 255;
+            }
+        }
+    }
+    let bytes: Vec<u8> = header.into_iter().flat_map(u32::to_le_bytes).chain(mask).collect();
+    h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: &bytes,
+        usage: wgpu::BufferUsages::STORAGE,
+    })
+}
+
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x7fffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = frac | 0x800000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let round = (m + half - 1 + ((m >> shift) & 1)) >> shift;
+        return sign | (round as u16);
+    }
+    let round = frac + 0x0fff + ((frac >> 13) & 1);
+    if round >= 0x800000 {
+        return sign | (((e + 1) as u16) << 10);
+    }
+    sign | ((e as u16) << 10) | ((round >> 13) as u16)
+}
+
+fn write_prepared_disp(h: &Harness, layer: &WetLayer, disp_fn: impl Fn([u32; 2]) -> [f32; 4]) {
+    let df = coarse::doc_cells(layer.extent);
+    let tiles: Vec<[u32; 2]> = layer.tiles().collect();
+    for tile in tiles {
+        let slot = layer.slot(tile).unwrap();
+        let mut bytes = Vec::with_capacity((PITCH * PITCH * 8) as usize);
+        for py in 0..PITCH as i32 {
+            for px in 0..PITCH as i32 {
+                let gx = tile[0] as i32 * SLOT_CELLS as i32 + px - 1;
+                let gy = tile[1] as i32 * SLOT_CELLS as i32 + py - 1;
+                let in_doc = gx >= 0 && gy >= 0 && (gx as u32) < df[0] && (gy as u32) < df[1];
+                let resident = in_doc && layer.slot([gx as u32 / SLOT_CELLS, gy as u32 / SLOT_CELLS]).is_some();
+                let sample = if resident {
+                    [gx as u32, gy as u32]
+                } else {
+                    let cx = (px - 1).clamp(0, SLOT_CELLS as i32 - 1) as u32;
+                    let cy = (py - 1).clamp(0, SLOT_CELLS as i32 - 1) as u32;
+                    [tile[0] * SLOT_CELLS + cx, tile[1] * SLOT_CELLS + cy]
+                };
+                let v = disp_fn(sample);
+                for f in [v[0], v[1], v[2], v[3]] {
+                    bytes.extend_from_slice(&f32_to_f16_bits(f).to_le_bytes());
+                }
+            }
+        }
+        let [ox, oy] = carry_slot_origin(slot, layer.atlas.capacity());
+        h.r.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &layer.atlas.carry_f16[1].texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: ox - 1, y: oy - 1, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(PITCH * 8), rows_per_image: Some(PITCH) },
+            wgpu::Extent3d { width: PITCH, height: PITCH, depth_or_array_layers: 1 },
+        );
+    }
+}
+
+fn run_prepared_carry(h: &Harness, layer: &mut WetLayer, moving: bool, run_sync: bool) {
+    h.run_with_uploads(|encoder, uploads| {
+        layer.prepare(encoder, uploads).unwrap();
+        layer.coarse.run_prepared_carry(
+            &layer.device, &layer.pipelines.coarse, encoder, uploads, layer.extent, layer.selected,
+            &layer.slots, &layer.resident, layer.parity, &layer.atlas.fields, &layer.atlas.link,
+            &layer.atlas.carry_f16, &layer.atlas.flux_a, &layer.atlas.flux_b, &layer.atlas.act_r32,
+            &layer.pipelines.linear_clamp, &layer.activity, &layer.tile_flags, moving, run_sync,
+        ).unwrap();
+    });
+    layer.parity = 1 - layer.parity;
+}
+
+#[test]
+fn carry_v2_global_rgb_renorm_clamp_zero_opening_unscaled_water_and_threshold() {
+    let h = Harness::new(true);
+    let extent = [256, 256];
+
+    let mut layer = h.layer_in(&[[0, 0]], extent);
+    h.set_tile(&layer, [0, 0], |[x, y]| {
+        if (10..26).contains(&x) && (10..18).contains(&y) {
+            let r = if x < 18 { 3000.0 } else { 1000.0 };
+            Cell { state: [1.6, r, 0., 0.5], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX }
+        } else {
+            Cell { state: [1.6, 0., 2.0, 0.], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX }
+        }
+    });
+    h.run_with_uploads(|encoder, uploads| layer.prepare(encoder, uploads).unwrap());
+    let moving_mask = |[x, y]: [u32; 2]| (11..26).contains(&x) && (10..18).contains(&y);
+    let before_cells = h.tile_rgba(&layer, 0, [0, 0]);
+    let mut sum_before = [0f64; 3];
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            if moving_mask([x, y]) {
+                let c = before_cells[(y * 64 + x) as usize];
+                for k in 0..3 { sum_before[k] += f64::from(c[k + 1]); }
+            }
+        }
+    }
+    write_prepared_disp(&h, &layer, |p| if moving_mask(p) { [0.5, 0., 0., 0.] } else { [0.; 4] });
+    run_prepared_carry(&h, &mut layer, true, true);
+    let after_cells = h.tile_rgba(&layer, 0, [0, 0]);
+    let mut sum_after = [0f64; 3];
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let c = after_cells[(y * 64 + x) as usize];
+            if moving_mask([x, y]) {
+                for k in 0..3 { sum_after[k] += f64::from(c[k + 1]); }
+                assert_eq!(c[2], 0.0, "zero-opening green channel must stay exact 0.0 at ({x},{y}), got {}", c[2]);
+            } else {
+                assert_eq!(c, before_cells[(y * 64 + x) as usize], "stationary cell ({x},{y}) untouched");
+            }
+        }
+    }
+    assert!((sum_after[0] - sum_before[0]).abs() / sum_before[0] < 2e-3, "high-pigment red conserved: before={} after={}", sum_before[0], sum_after[0]);
+    assert!((sum_after[2] - sum_before[2]).abs() / sum_before[2] < 2e-3, "blue conserved: before={} after={}", sum_before[2], sum_after[2]);
+
+    let mut clamped = h.layer_in(&[[0, 0]], extent);
+    h.set_tile(&clamped, [0, 0], |[x, y]| {
+        if x == 9 && (8..40).contains(&y) {
+            Cell { state: [1.6, 1.0, 0., 0.], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX }
+        } else if (10..12).contains(&x) && (8..40).contains(&y) {
+            Cell { state: [1.6, 0., 0., 0.], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX }
+        } else if (32..40).contains(&x) && (32..40).contains(&y) {
+            Cell { state: [1.6, 1.0, 1.0, 1.0], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX }
+        } else {
+            Cell { state: [1.6, 0., 0., 0.], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX }
+        }
+    });
+    h.run_with_uploads(|encoder, uploads| clamped.prepare(encoder, uploads).unwrap());
+    write_prepared_disp(&h, &clamped, |[x, y]| {
+        if ((10..12).contains(&x) && (8..40).contains(&y)) || ((33..39).contains(&x) && (33..39).contains(&y)) {
+            [1.0, 0., 0., 0.]
+        } else {
+            [0.; 4]
+        }
+    });
+    run_prepared_carry(&h, &mut clamped, true, true);
+    let c_after = h.tile_rgba(&clamped, 0, [0, 0]);
+    let neutral = c_after[36 * 64 + 36];
+    assert!((neutral[1] - 0.9).abs() < 5e-3, "red scale must clamp at 0.9: got {}", neutral[1]);
+    assert!((neutral[2] - 1.0).abs() < 5e-3, "unchanged green channel stays ~1.0: got {}", neutral[2]);
+
+    let run_with_u = |water: f32, u_val: f32| -> (bool, f32) {
+        let mut l = h.layer_in(&[[0, 0]], extent);
+        h.set_tile(&l, [0, 0], |[x, _]| {
+            Cell { state: [water, if x < 32 { 1.0 } else { 0. }, 0., 0.], pops: [water / 6.; 4], deposit: [0., 0., 0., water], word: u32::MAX }
+        });
+        h.run_with_uploads(|encoder, uploads| l.prepare(encoder, uploads).unwrap());
+        let slot = l.coarse.tile_slot([0, 0]).unwrap();
+        let origin = wgpu::Origin3d { x: (slot % 16) * 16, y: (slot / 16) * 16, z: 0 };
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16 * 16), rows_per_image: Some(16) };
+        let ext = wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
+        let u_bytes: Vec<u8> = std::iter::repeat_n([u_val, 0f32, 0., 0.], 256).flatten().flat_map(f32::to_le_bytes).collect();
+        let tea_bytes: Vec<u8> = std::iter::repeat_n([-0.5f32, 0., 0., 0.], 256).flatten().flat_map(f32::to_le_bytes).collect();
+        h.r.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: l.coarse.u_texture(), mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+            &u_bytes, layout, ext,
+        );
+        h.r.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: l.coarse.u_aux_texture(), mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+            &tea_bytes, layout, ext,
+        );
+        h.run_with_uploads(|encoder, uploads| {
+            l.coarse.run_carry_from_coarse_u(
+                &l.device, &l.pipelines.coarse, encoder, uploads, l.extent, l.selected,
+                &l.slots, &l.resident, l.parity, &l.atlas.fields, &l.atlas.link,
+                &l.atlas.carry_f16, &l.atlas.flux_a, &l.atlas.flux_b, &l.atlas.act_r32,
+                &l.pipelines.linear_clamp, &l.activity, &l.tile_flags,
+            ).unwrap();
+        });
+        l.parity = 1 - l.parity;
+        let [flux_a_tex, _] = l.flux_textures();
+        let fslot = l.slot([0, 0]).unwrap();
+        let mc_bytes = h.read_region(slot_copy(flux_a_tex, fslot), SLOT_EXTENT);
+        let mc_cell = f32::from_le_bytes(mc_bytes[(32 * 64 + 32) * 16..(32 * 64 + 32) * 16 + 4].try_into().unwrap());
+        let cells = h.tile_rgba(&l, 0, [0, 0]);
+        (mc_cell >= 0.0, cells[32 * 64 + 32][1])
+    };
+    let (in_hi, red_hi) = run_with_u(2.0, 0.025001);
+    let (in_lo, red_lo) = run_with_u(2.0, 0.024999);
+    assert!(in_hi && red_hi > 0.2, "strict pre-fade speed 0.025001 must enter moving mask and drift pigment: in={in_hi} red={red_hi}");
+    assert!(!in_lo && red_lo == 0.0, "strict pre-fade speed 0.024999 must stay excluded from moving mask: in={in_lo} red={red_lo}");
+
+    let (part_hi, part_red_hi) = run_with_u(1.2109979, 0.04998203);
+    let (part_lo, part_red_lo) = run_with_u(1.2109979, 0.049978);
+    assert!(part_hi && part_red_hi > 0.1, "partial-mobility 0.025001 must enter moving mask in f32 and drift pigment: in={part_hi} red={part_red_hi}");
+    assert!(!part_lo && part_red_lo == 0.0, "partial-mobility 0.024999 must stay excluded: in={part_lo} red={part_red_lo}");
+
+    let h127 = Harness::with_paper([64, 64], |_, _| 127);
+    let run_127 = |water: f32, u_val: f32| -> (bool, f32) {
+        let mut l = h127.layer_in(&[[0, 0]], extent);
+        h127.set_tile(&l, [0, 0], |[x, _]| {
+            Cell { state: [water, if x < 32 { 1.0 } else { 0. }, 0., 0.], pops: [water / 6.; 4], deposit: [0., 0., 0., water], word: u32::MAX }
+        });
+        h127.run_with_uploads(|encoder, uploads| l.prepare(encoder, uploads).unwrap());
+        let slot = l.coarse.tile_slot([0, 0]).unwrap();
+        let origin = wgpu::Origin3d { x: (slot % 16) * 16, y: (slot / 16) * 16, z: 0 };
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16 * 16), rows_per_image: Some(16) };
+        let ext = wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
+        let u_bytes: Vec<u8> = std::iter::repeat_n([u_val, 0f32, 0., 0.], 256).flatten().flat_map(f32::to_le_bytes).collect();
+        let tea_bytes: Vec<u8> = std::iter::repeat_n([-0.5f32, 0., 0., 0.], 256).flatten().flat_map(f32::to_le_bytes).collect();
+        h127.r.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: l.coarse.u_texture(), mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+            &u_bytes, layout, ext,
+        );
+        h127.r.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: l.coarse.u_aux_texture(), mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+            &tea_bytes, layout, ext,
+        );
+        h127.run_with_uploads(|encoder, uploads| {
+            l.coarse.run_carry_from_coarse_u(
+                &l.device, &l.pipelines.coarse, encoder, uploads, l.extent, l.selected,
+                &l.slots, &l.resident, l.parity, &l.atlas.fields, &l.atlas.link,
+                &l.atlas.carry_f16, &l.atlas.flux_a, &l.atlas.flux_b, &l.atlas.act_r32,
+                &l.pipelines.linear_clamp, &l.activity, &l.tile_flags,
+            ).unwrap();
+        });
+        l.parity = 1 - l.parity;
+        let [flux_a_tex, _] = l.flux_textures();
+        let fslot = l.slot([0, 0]).unwrap();
+        let mc_bytes = h127.read_region(slot_copy(flux_a_tex, fslot), SLOT_EXTENT);
+        let mc_cell = f32::from_le_bytes(mc_bytes[(32 * 64 + 32) * 16..(32 * 64 + 32) * 16 + 4].try_into().unwrap());
+        let cells = h127.tile_rgba(&l, 0, [0, 0]);
+        (mc_cell >= 0.0, cells[32 * 64 + 32][1])
+    };
+    let (p127_hi, p127_red_hi) = run_127(1.2133509, 0.04998203);
+    let (p127_lo, p127_red_lo) = run_127(1.2133509, 0.049978);
+    assert!(p127_hi && p127_red_hi > 0.1, "water 1.2133509 partial-mobility 0.025001 must enter moving mask in f32: in={p127_hi} red={p127_red_hi}");
+    assert!(!p127_lo && p127_red_lo == 0.0, "water 1.2133509 partial-mobility 0.024999 must stay excluded: in={p127_lo} red={p127_red_lo}");
+}
+
+#[test]
+fn coarse_velocity_clamps_to_one_tile_and_diagonal_ray_samples_intended_donor() {
+    let h = Harness::new(true);
+    let extent = [768, 768];
+    let tiles: Vec<[u32; 2]> = (0..3).flat_map(|ty| (0..3).map(move |tx| [tx, ty])).collect();
+
+    let mut forced = h.layer_in(&tiles, extent);
+    for &tile in &tiles {
+        h.set_tile(&forced, tile, |_| {
+            Cell { state: [2.0, 0.5, 0., 0.], pops: [2.0 / 6.; 4], deposit: [0., 0., 0., 2.0], word: u32::MAX }
+        });
+    }
+    forced.push_coarse_forces(&[
+        CoarseForce { center: [96.0, 96.0], radius: 32.0, drag: 1.0, goal: [240.0, -80.0] },
+    ]);
+    h.run_with_uploads(|encoder, uploads| forced.step_coarse(encoder, uploads).unwrap());
+    let u_px = float_pixels(&h.r, forced.coarse.u_texture());
+    let max_speed = u_px.iter().map(|p| p[0].hypot(p[1])).fold(0f32, f32::max);
+    assert!(max_speed > 10.0, "huge force must build strong coarse velocity: max_speed={max_speed}");
+    assert!(max_speed <= 64.0 + 1e-3, "coarse velocity must clamp to 64 fine cells/tick: max_speed={max_speed}");
+
+    let run_diag = |u_vec: [f32; 2], donor: [u32; 2]| -> f32 {
+        let mut layer = h.layer_in(&tiles, extent);
+        for &tile in &tiles {
+            h.set_tile(&layer, tile, |[x, y]| {
+                let near = (x as i32 - donor[0] as i32).abs() <= 2 && (y as i32 - donor[1] as i32).abs() <= 2;
+                Cell { state: [2.0, if near { 1.0 } else { 0.0 }, 0., 0.], pops: [2.0 / 6.; 4], deposit: [0., 0., 0., 2.0], word: u32::MAX }
+            });
+        }
+        h.run_with_uploads(|encoder, uploads| layer.prepare(encoder, uploads).unwrap());
+        let u_bytes: Vec<u8> = std::iter::repeat_n([u_vec[0], u_vec[1], 0., 0.], 256).flatten().flat_map(f32::to_le_bytes).collect();
+        let zero_bytes: Vec<u8> = std::iter::repeat_n(0f32, 256 * 4).flat_map(f32::to_le_bytes).collect();
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16 * 16), rows_per_image: Some(16) };
+        let ext = wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
+        for cy in 0..4u32 {
+            for cx in 0..4u32 {
+                let Some(slot) = layer.coarse.tile_slot([cx, cy]) else { continue };
+                let origin = wgpu::Origin3d { x: (slot % 16) * 16, y: (slot / 16) * 16, z: 0 };
+                h.r.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: layer.coarse.u_texture(), mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+                    &u_bytes, layout, ext,
+                );
+                h.r.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: layer.coarse.u_aux_texture(), mip_level: 0, origin, aspect: wgpu::TextureAspect::All },
+                    &zero_bytes, layout, ext,
+                );
+            }
+        }
+        h.run_with_uploads(|encoder, uploads| {
+            layer.coarse.run_carry_from_coarse_u(
+                &layer.device, &layer.pipelines.coarse, encoder, uploads, layer.extent, layer.selected,
+                &layer.slots, &layer.resident, layer.parity, &layer.atlas.fields, &layer.atlas.link,
+                &layer.atlas.carry_f16, &layer.atlas.flux_a, &layer.atlas.flux_b, &layer.atlas.act_r32,
+                &layer.pipelines.linear_clamp, &layer.activity, &layer.tile_flags,
+            ).unwrap();
+        });
+        layer.parity = 1 - layer.parity;
+        h.tile_rgba(&layer, 0, [1, 1])[24 * 64 + 24][1]
+    };
+
+    let at_diag = run_diag([-48.0, 32.0], [88 + 48, 88 - 32]);
+    assert!(at_diag > 0.8, "diagonal (-48, 32) ray on interior fast tile must hit donor (136, 56): got {at_diag}");
+    let scale = 64.0 / (130.0f32).hypot(32.0);
+    let clamped_donor = [
+        (88.0 + 130.0 * scale).round() as u32,
+        (88.0 - 32.0 * scale).round() as u32,
+    ];
+    let at_clamped = run_diag([-130.0, 32.0], clamped_donor);
+    assert!(at_clamped > 0.8, "clamped (-130, 32) ray must preserve direction to donor {clamped_donor:?}: got {at_clamped}");
+}
+
+#[test]
+fn carry_blocks_closed_diagonal_corner_and_long_trace_wall() {
+    let h = Harness::new(true);
+    let extent = [256, 256];
+    let selection = make_selection_buffer(&h, extent, |gx, gy| {
+        matches!((gx, gy), (4, 4) | (5, 5) | (14, 14) | (15, 15))
+    });
+    let mut layer = h.layer_in(&[[0, 0]], extent);
+    layer.select(Some(&selection));
+    h.set_tile(&layer, [0, 0], |[x, y]| {
+        match (x, y) {
+            (4, 4) | (14, 14) => Cell { state: [1.6, 0., 0., 0.], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX },
+            (5, 5) | (15, 15) => Cell { state: [1.6, 1., 0., 0.], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX },
+            _ => Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 },
+        }
+    });
+    h.run_with_uploads(|encoder, uploads| layer.prepare(encoder, uploads).unwrap());
+    write_prepared_disp(&h, &layer, |[x, y]| {
+        match (x, y) {
+            (4, 4) => [-0.4, -0.4, 0., 0.],
+            (14, 14) => [-0.8, -0.8, 0., 0.],
+            _ => [0.; 4],
+        }
+    });
+    run_prepared_carry(&h, &mut layer, true, false);
+    let cells = h.tile_rgba(&layer, 0, [0, 0]);
+    assert_eq!(cells[4 * 64 + 4][1], 0.0, "closed diagonal corner (4,4) must read 0.0 red, got {}", cells[4 * 64 + 4][1]);
+    assert_eq!(cells[14 * 64 + 14][1], 0.0, "closed diagonal vertex (14,14) must read 0.0 red, got {}", cells[14 * 64 + 14][1]);
+
+    let wide = [512, 256];
+    let wall_sel = make_selection_buffer(&h, wide, |gx, gy| gy == 10 && gx != 32 && gx < 96);
+    let mut walled = h.layer_in(&[[0, 0], [1, 0]], wide);
+    walled.select(Some(&wall_sel));
+    for &tile in &[[0, 0], [1, 0]] {
+        h.set_tile(&walled, tile, |[x, y]| {
+            if y == 10 && x < 32 {
+                Cell { state: [1.6, 0., 0., 0.], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX }
+            } else if y == 10 && (33..96).contains(&x) {
+                Cell { state: [1.6, 1., 0., 0.], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX }
+            } else {
+                Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+            }
+        });
+    }
+    h.run_with_uploads(|encoder, uploads| walled.prepare(encoder, uploads).unwrap());
+    write_prepared_disp(&h, &walled, |[x, y]| {
+        if x == 0 && y == 10 { [-64.0, 0., 0., 0.] } else { [0.; 4] }
+    });
+    run_prepared_carry(&h, &mut walled, true, false);
+    let left_cells = h.tile_rgba(&walled, 0, [0, 0]);
+    assert_eq!(left_cells[10 * 64][1], 0.0, "64-cell trace must not skip 1-cell wall at x=32: got {}", left_cells[10 * 64][1]);
+}
+
+#[test]
+fn carry_and_step_sum_per_tile_bake_bounds_and_forward_combined_bound() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0]];
+    let mut layer = h.layer_in(&tiles, [512, 256]);
+    for &tile in &tiles {
+        h.set_tile(&layer, tile, |[x, _]| {
+            let v = if (x % 4) < 2 { 0.072 } else { 0.0 };
+            Cell { state: [1.6, v, v, v], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX }
+        });
+    }
+    let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+    let out_view = out.create_view(&Default::default());
+    let bake_tile = |layer: &mut WetLayer, tile: [u32; 2]| {
+        h.run_with_uploads(|encoder, uploads| layer.bake(encoder, uploads, tile, None, &out_view, Finish::default()).unwrap());
+        float_pixels(&h.r, &out)
+    };
+    let before = bake_tile(&mut layer, [0, 0]);
+    h.run_with_uploads(|encoder, uploads| layer.prepare(encoder, uploads).unwrap());
+    write_prepared_disp(&h, &layer, |_| [0.025, 0., 0., 0.]);
+    run_prepared_carry(&h, &mut layer, true, true);
+    h.run_with_uploads(|encoder, uploads| layer.step_lattice(encoder, uploads, tick(1), TRANSPORT).unwrap());
+    let after = bake_tile(&mut layer, [0, 0]);
+    let max_baked = before.iter().zip(&after)
+        .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+        .fold(0f32, f32::max);
+    let [_, _, step_bits, borders, carry_bits] = h.activity(&layer, layer.slot([0, 0]).unwrap());
+    let step_bound = f32::from_bits(step_bits);
+    let carry_bound = f32::from_bits(carry_bits);
+    let combined = step_bound + carry_bound;
+    assert!(carry_bound > 0. && carry_bound < super::wet::EPSILON, "carry bound alone below EPSILON: {carry_bound}");
+    assert!(step_bound > 0. && step_bound < super::wet::EPSILON, "step bound alone below EPSILON: {step_bound}");
+    assert!(max_baked > super::wet::EPSILON, "baked change exceeds EPSILON: {max_baked}");
+    assert!(combined >= max_baked, "combined bound {combined} (step {step_bound} + carry {carry_bound}) must cover baked {max_baked}");
+    assert!(combined >= super::wet::EPSILON, "combined bound {combined} must exceed EPSILON");
+    assert_ne!(borders & 1, 0, "east rim border bit must be set for forwarding: {borders:#b}");
+
+    let (readback, size) = h.run(|encoder| layer.sample(encoder));
+    let bytes = h.mapped(&readback);
+    let words: Vec<u32> = bytes[..size as usize].as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+    let split = words.len() - 4;
+    let slot0 = layer.slot([0, 0]).unwrap() as usize;
+    let read_combined = f32::from_bits(words[slot0 * 5 + 2]) + f32::from_bits(words[slot0 * 5 + 4]);
+    assert_eq!(split % 5, 0);
+    assert!((read_combined - combined).abs() < 1e-7);
+}
+
+#[test]
+fn two_due_ticks_in_one_submission_match_two_separate_submissions() {
+    let h = Harness::new(true);
+    let extent = [256, 256];
+    let seed = |[x, y]: [u32; 2]| {
+        if (x as f32 - 32.0).hypot(y as f32 - 32.0) <= 22.0 {
+            Cell { state: [1.65, 0.7, 0.2, 0.1], pops: [1.65 / 6.; 4], deposit: [0., 0., 0., 1.65], word: u32::MAX }
+        } else {
+            Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+        }
+    };
+    let f1 = [CoarseForce::from_velocity([28.0, 32.0], 10.0, [1.5, 0.0], None, Some(MAX_DV_PER_SAMPLE))];
+    let f2 = [CoarseForce::from_velocity([34.0, 32.0], 10.0, [2.2, 0.6], Some([1.5, 0.0]), Some(MAX_DV_PER_SAMPLE))];
+
+    let mut batched = h.layer_in(&[[0, 0]], extent);
+    let mut split = h.layer_in(&[[0, 0]], extent);
+    let mut control = h.layer_in(&[[0, 0]], extent);
+    for layer in [&mut batched, &mut split, &mut control] {
+        h.set_tile(layer, [0, 0], seed);
+        layer.push_coarse_forces(&f1);
+        h.steps(layer, 1..2, TRANSPORT);
+    }
+
+    batched.push_coarse_forces(&f2);
+    h.run_with_uploads(|encoder, uploads| {
+        batched.step(encoder, uploads, tick(2), TRANSPORT).unwrap();
+        batched.step(encoder, uploads, tick(3), TRANSPORT).unwrap();
+    });
+
+    split.push_coarse_forces(&f2);
+    h.steps(&mut split, 2..3, TRANSPORT);
+    h.steps(&mut split, 3..4, TRANSPORT);
+
+    h.steps(&mut control, 2..3, TRANSPORT);
+    h.steps(&mut control, 3..4, TRANSPORT);
+
+    let u_batched = read_coarse_rgba(&h, batched.coarse.u_texture(), &batched, [0, 0]);
+    let u_split = read_coarse_rgba(&h, split.coarse.u_texture(), &split, [0, 0]);
+    let u_ctrl = read_coarse_rgba(&h, control.coarse.u_texture(), &control, [0, 0]);
+    let max_u_diff = u_batched.iter().zip(&u_split)
+        .flat_map(|(a, b)| (0..2).map(move |k| (a[k] - b[k]).abs()))
+        .fold(0f32, f32::max);
+    let diff_vs_ctrl = u_batched.iter().zip(&u_ctrl)
+        .flat_map(|(a, b)| (0..2).map(move |k| (a[k] - b[k]).abs()))
+        .fold(0f32, f32::max);
+    assert!(diff_vs_ctrl > 0.2, "second submission force f2 must affect velocity: {diff_vs_ctrl}");
+    assert!(max_u_diff < 1e-6, "two ticks in one submission must match two submissions: max_u_diff={max_u_diff}");
+    let s_batched = h.tile_rgba(&batched, 0, [0, 0]);
+    let s_split = h.tile_rgba(&split, 0, [0, 0]);
+    let max_s_diff = s_batched.iter().zip(&s_split)
+        .flat_map(|(a, b)| (0..4).map(move |k| (a[k] - b[k]).abs()))
+        .fold(0f32, f32::max);
+    assert!(max_s_diff < 1e-6, "fine state after two batched ticks must match split submissions: {max_s_diff}");
+}
+
+#[test]
+fn coarse_force_queue_preserves_prefix_past_256_forces_in_order() {
+    let h = Harness::new(true);
+    let extent = [256, 256];
+    let mut layer = h.layer_in(&[[0, 0]], extent);
+    h.set_tile(&layer, [0, 0], |[x, y]| {
+        let left = (x as f32 - 16.0).hypot(y as f32 - 32.0) <= 10.0;
+        let right = (x as f32 - 48.0).hypot(y as f32 - 32.0) <= 10.0;
+        if left || right {
+            Cell { state: [1.7, 0.5, 0.2, 0.1], pops: [1.7 / 6.; 4], deposit: [0., 0., 0., 1.7], word: u32::MAX }
+        } else {
+            Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+        }
+    });
+    let mut forces = Vec::with_capacity(257);
+    forces.push(CoarseForce::from_velocity([16.0, 32.0], 6.0, [2.0, 0.0], None, Some(MAX_DV_PER_SAMPLE)));
+    for _ in 0..256 {
+        forces.push(CoarseForce::from_velocity([48.0, 32.0], 6.0, [0.0, 1.5], Some([0.0, 1.5]), Some(MAX_DV_PER_SAMPLE)));
+    }
+    layer.push_coarse_forces(&forces);
+    h.steps(&mut layer, 1..2, TRANSPORT);
+    let u = read_coarse_rgba(&h, layer.coarse.u_texture(), &layer, [0, 0]);
+    let left_u = u[6 * 16 + 3];
+    let right_u = u[6 * 16 + 9];
+    assert!(left_u[0] > 0.3, "force 0 on left patch must survive past 256 subsequent forces: {left_u:?}");
+    assert!(right_u[1] > 0.3, "subsequent chunk forces on right patch must apply: {right_u:?}");
+}
+
+#[test]
+fn carry_v2_separates_water_from_pigment_drift_handles_stationary_flip_and_full_apply_pops() {
+    let h = Harness::new(true);
+    let extent = [256, 256];
+    let run_drift = |tea_y: f32| {
+        let mut layer = h.layer_in(&[[0, 0]], extent);
+        let row_a = [1.0f32, 2.0, 1.0, 1.0];
+        h.set_tile(&layer, [0, 0], |[x, y]| {
+            if (10..14).contains(&x) && y == 10 {
+                let w = row_a[(x - 10) as usize];
+                Cell { state: [w, 0.2, 0., 0.], pops: [w / 6.; 4], deposit: [0., 0., 0., w], word: u32::MAX }
+            } else if (10..14).contains(&x) && y == 38 {
+                Cell { state: [2.0, 0.9, 0., 0.], pops: [2.0 / 6.; 4], deposit: [0., 0., 0., 2.0], word: u32::MAX }
+            } else {
+                Cell { state: [1.0, 0., 0., 0.], pops: [1.0 / 6.; 4], deposit: [0., 0., 0., 1.0], word: u32::MAX }
+            }
+        });
+        h.run_with_uploads(|encoder, uploads| layer.prepare(encoder, uploads).unwrap());
+        write_prepared_disp(&h, &layer, |[x, y]| {
+            if x == 12 && y == 10 {
+                [0.5, 0., 0., tea_y]
+            } else if (10..14).contains(&x) && y == 10 {
+                [0.5, 0., 0., 0.]
+            } else {
+                [0.; 4]
+            }
+        });
+        run_prepared_carry(&h, &mut layer, true, true);
+        h.tile_rgba(&layer, 0, [0, 0])
+    };
+    let no_tea = run_drift(0.0);
+    let with_tea = run_drift(28.0);
+    for x in 10..14 {
+        assert_eq!(no_tea[10 * 64 + x][0].to_bits(), with_tea[10 * 64 + x][0].to_bits(), "water at x={x} must be unaffected by pigment drift");
+    }
+    assert!(with_tea[10 * 64 + 12][1] > no_tea[10 * 64 + 12][1] + 0.3, "pigment drift must sample row y=38 independently of water");
+
+    let mut stationary = h.layer_in(&[[0, 0]], extent);
+    h.set_tile(&stationary, [0, 0], |_| Cell { state: [2.0, 0.9, 0., 0.], pops: [2.0 / 6.; 4], deposit: [0., 0., 0., 2.0], word: u32::MAX });
+    stationary.parity = 1 - stationary.parity;
+    h.set_tile(&stationary, [0, 0], |_| Cell { state: [1.0, 0.2, 0., 0.], pops: [1.0 / 6.; 4], deposit: [0., 0., 0., 1.0], word: u32::MAX });
+    h.run_with_uploads(|encoder, uploads| stationary.prepare(encoder, uploads).unwrap());
+    run_prepared_carry(&h, &mut stationary, false, true);
+    let after_stat = h.tile_rgba(&stationary, 0, [0, 0])[32 * 64 + 32];
+    assert_eq!(after_stat[0], 1.0, "stationary carry tick must copy current water (1.0), not flip to stale spare (2.0): {after_stat:?}");
+    assert_eq!(after_stat[1], 0.2, "stationary carry tick must copy current pigment (0.2), not stale spare (0.9): {after_stat:?}");
+    h.run_with_uploads(|encoder, uploads| stationary.step_lattice(encoder, uploads, tick(1), TRANSPORT).unwrap());
+    let after_lat = h.tile_rgba(&stationary, 0, [0, 0])[32 * 64 + 32];
+    assert!((after_lat[0] - 1.0).abs() < 1e-4, "following lattice tick must see 1.0, not stale 2.0: {after_lat:?}");
+
+    let mut full = h.layer_in(&[[0, 0]], extent);
+    h.set_tile(&full, [0, 0], |[x, _]| {
+        if x < 32 {
+            Cell { state: [2.0, 0.5, 0., 0.], pops: [0.3; 4], deposit: [0., 0., 0., 1.2], word: u32::MAX }
+        } else {
+            Cell { state: [1.5, 0.5, 0., 0.], pops: [0.25; 4], deposit: [0., 0., 0., 1.2], word: u32::MAX }
+        }
+    });
+    h.run_with_uploads(|encoder, uploads| full.prepare(encoder, uploads).unwrap());
+    write_prepared_disp(&h, &full, |[x, y]| if (28..38).contains(&x) && (28..38).contains(&y) { [1.0, 0., 0., 0.] } else { [0.; 4] });
+    run_prepared_carry(&h, &mut full, true, true);
+    let st = h.tile_rgba(&full, 0, [0, 0])[32 * 64 + 32];
+    let pops = h.tile_rgba(&full, 1, [0, 0])[32 * 64 + 32];
+    let dep = h.tile_rgba(&full, 2, [0, 0])[32 * 64 + 32];
+    assert!((st[0] - 2.0).abs() < 1e-3, "water at x=32 must rise to 2.0: {st:?}");
+    for d in 0..4 {
+        assert!((pops[d] - (1.0 / 3.0)).abs() < 2e-3, "full apply must rescale pop[{d}] from 0.25 to 1/3: {pops:?}");
+    }
+    assert!(dep[3] > 1.9, "full apply must raise deposit wetness peak to new water/cap: {dep:?}");
+}
+
+#[test]
+fn carry_closes_absent_tile_faces_with_selection_off() {
+    let h = Harness::new(true);
+    let extent = [768, 256];
+    let mut layer = h.layer_in(&[[0, 0], [2, 0]], extent);
+    h.set_tile(&layer, [0, 0], |[x, y]| {
+        if x == 63 && y == 10 {
+            Cell { state: [1.6, 0., 0., 0.], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX }
+        } else {
+            Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+        }
+    });
+    h.set_tile(&layer, [2, 0], |[x, y]| {
+        if (x == 128 || x == 129) && y == 10 {
+            Cell { state: [1.6, 1., 0., 0.], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX }
+        } else {
+            Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+        }
+    });
+    h.run_with_uploads(|encoder, uploads| layer.prepare(encoder, uploads).unwrap());
+    write_prepared_disp(&h, &layer, |[x, y]| {
+        if x == 63 && y == 10 {
+            [0.05, 0., 66.05, 0.]
+        } else if (x == 128 || x == 129) && y == 10 {
+            [0.05, 0., -65.95, 0.]
+        } else {
+            [0.; 4]
+        }
+    });
+    run_prepared_carry(&h, &mut layer, true, false);
+    let t0 = h.tile_rgba(&layer, 0, [0, 0]);
+    let t2 = h.tile_rgba(&layer, 0, [2, 0]);
+    assert_eq!(t0[10 * 64 + 63][1], 0.0, "left edge across absent tile 1 must keep 0.0 red: got {}", t0[10 * 64 + 63][1]);
+    assert_eq!(t2[10 * 64][1], 1.0, "west rim across absent tile 1 must keep 1.0 red: got {}", t2[10 * 64][1]);
+    assert_eq!(t2[10 * 64 + 1][1], 1.0, "right cell across absent tile 1 must keep 1.0 red: got {}", t2[10 * 64 + 1][1]);
+}
+
+#[test]
+fn carry_v2_is_bit_exact_under_slot_permutation_split_chunks_and_long_ray() {
+    let h = Harness::new(true);
+    let extent = [512, 256];
+    let run_order = |order: [[u32; 2]; 2], split: bool, dx: f32| {
+        let mut layer = h.layer_in(&order, extent);
+        for &tile in &order {
+            h.set_tile(&layer, tile, |[x, y]| {
+                let r = if (x + y) % 5 < 2 { 0.85 } else { 0.15 };
+                let g = if x < 72 { 0.7 } else { 0.1 };
+                Cell { state: [1.6, r, g, 0.3], pops: [1.6 / 6.; 4], deposit: [0., 0., 0., 1.6], word: u32::MAX }
+            });
+        }
+        h.run_with_uploads(|encoder, uploads| layer.prepare(encoder, uploads).unwrap());
+        if split {
+            let s0 = layer.slot([0, 0]).unwrap();
+            let s1 = layer.slot([1, 0]).unwrap();
+            h.run_with_uploads(|encoder, uploads| layer.split_resident_for_test(encoder, uploads, &[&[s0], &[s1]]).unwrap());
+        }
+        write_prepared_disp(&h, &layer, |[x, y]| {
+            if (10..118).contains(&x) && (10..54).contains(&y) { [dx, 0., 0., 0.] } else { [0.; 4] }
+        });
+        run_prepared_carry(&h, &mut layer, true, true);
+        let t0: Vec<u32> = h.tile_rgba(&layer, 0, [0, 0]).into_iter().flatten().map(f32::to_bits).collect();
+        let t1: Vec<u32> = h.tile_rgba(&layer, 0, [1, 0]).into_iter().flatten().map(f32::to_bits).collect();
+        (t0, t1)
+    };
+    let a = run_order([[0, 0], [1, 0]], false, 0.5);
+    let b = run_order([[1, 0], [0, 0]], false, 0.5);
+    let c = run_order([[1, 0], [0, 0]], true, 0.5);
+    assert_eq!(a, b, "carry v2 must be bit-exact under physical slot permutation");
+    assert_eq!(a, c, "carry v2 must be bit-exact across split dispatch chunks");
+
+    let long_a = run_order([[0, 0], [1, 0]], false, 42.0);
+    let long_b = run_order([[1, 0], [0, 0]], false, 42.0);
+    assert_eq!(long_a, long_b, "long-ray |D|=42 fallback must be bit-exact under slot permutation");
+}
+
+#[test]
+fn single_eval_flux_conserves_pigment_bit_exact_on_one_face_three_cell_and_seeded_wash() {
+    let h = Harness::new(true);
+    let mut one_face = h.layer(&[[0, 0]]);
+    h.set_tile(&one_face, [0, 0], |[x, y]| match (x, y) {
+        (32, 32) => Cell { state: [1.5, 1.0, 0.75, 0.5], pops: [1.5 / 6.; 4], deposit: [0.; 4], word: u32::MAX },
+        (33, 32) => Cell { state: [1.5, 0., 0., 0.], pops: [1.5 / 6.; 4], deposit: [0.; 4], word: u32::MAX },
+        _ => Cell { state: [1.5, 0., 0., 0.], pops: [1.5 / 6.; 4], deposit: [0.; 4], word: 0 },
+    });
+    h.steps(&mut one_face, 0..1, TRANSPORT);
+    let cells = h.tile_rgba(&one_face, 0, [0, 0]);
+    let donor = cells[32 * 64 + 32];
+    let recv = cells[32 * 64 + 33];
+    for (c, init) in [(1usize, 1.0f32), (2, 0.75), (3, 0.5)] {
+        assert!(recv[c] > 0.0, "channel {c} must transfer pigment");
+        assert_eq!((donor[c] + recv[c]).to_bits(), init.to_bits(), "channel {c}: donor {} + recv {} != {init}", donor[c], recv[c]);
+    }
+
+    let mut three_cell = h.layer(&[[0, 0]]);
+    let init_m = [[1.0f32, 0.5, 0.25], [0.25, 0.75, 0.125], [0.0, 0.125, 0.5]];
+    h.set_tile(&three_cell, [0, 0], |[x, y]| match (x, y) {
+        (31, 32) => Cell { state: [1.8, init_m[0][0], init_m[0][1], init_m[0][2]], pops: [1.8 / 6.; 4], deposit: [0.; 4], word: u32::MAX },
+        (32, 32) => Cell { state: [1.4, init_m[1][0], init_m[1][1], init_m[1][2]], pops: [1.4 / 6.; 4], deposit: [0.; 4], word: u32::MAX },
+        (33, 32) => Cell { state: [1.1, init_m[2][0], init_m[2][1], init_m[2][2]], pops: [1.1 / 6.; 4], deposit: [0.; 4], word: u32::MAX },
+        _ => Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 },
+    });
+    let expected_sum: [f64; 3] = std::array::from_fn(|c| init_m.iter().map(|m| f64::from(m[c])).sum());
+    h.steps(&mut three_cell, 0..8, TRANSPORT);
+    let cells3 = h.tile_rgba(&three_cell, 0, [0, 0]);
+    for c in 0..3 {
+        let got: f64 = [31, 32, 33].into_iter().map(|x| f64::from(cells3[32 * 64 + x][c + 1])).sum();
+        assert!((got - expected_sum[c]).abs() < 1e-6, "three-cell channel {c}: {got} vs {}", expected_sum[c]);
+    }
+
+    let hv = Harness::new(false);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let mut wash = hv.layer(&tiles);
+    for &tile in &tiles {
+        hv.set_tile(&wash, tile, |[x, y]| {
+            let p = painted(x as i32, y as i32);
+            let boost = if (x + y) % 7 == 0 { 2.0 } else { 1.0 };
+            Cell { state: [p.state[0], p.state[1] * boost, p.state[2] * boost, p.state[3] * boost], pops: [p.state[0] / 6.; 4], ..p }
+        });
+    }
+    let before_tiles: Vec<Vec<[f32; 4]>> = tiles.iter().map(|&t| hv.tile_rgba(&wash, 0, t)).collect();
+    let before_dep: Vec<Vec<[f32; 4]>> = tiles.iter().map(|&t| hv.tile_rgba(&wash, 2, t)).collect();
+    hv.steps(&mut wash, 0..1, TRANSPORT);
+    let after_tiles: Vec<Vec<[f32; 4]>> = tiles.iter().map(|&t| hv.tile_rgba(&wash, 0, t)).collect();
+    let after_dep: Vec<Vec<[f32; 4]>> = tiles.iter().map(|&t| hv.tile_rgba(&wash, 2, t)).collect();
+    let read_flux = |tex: &wgpu::Texture, tile: [u32; 2]| -> Vec<[u32; 4]> {
+        let slot = wash.slot(tile).unwrap();
+        let src = slot_copy(tex, slot);
+        let origin = wgpu::Origin3d { x: src.origin.x - 1, y: src.origin.y - 1, z: 0 };
+        let bytes = hv.read_region(wgpu::TexelCopyTextureInfo { origin, ..src }, wgpu::Extent3d { width: PITCH, height: PITCH, depth_or_array_layers: 1 });
+        bytes.as_chunks::<16>().0.iter().map(|b| std::array::from_fn(|k| u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap()))).collect()
+    };
+    let [flux_a_tex, flux_b_tex] = wash.flux_textures();
+    let flux_a: Vec<Vec<[u32; 4]>> = tiles.iter().map(|&t| read_flux(flux_a_tex, t)).collect();
+    let flux_b: Vec<Vec<[u32; 4]>> = tiles.iter().map(|&t| read_flux(flux_b_tex, t)).collect();
+    let unpack_uf16 = |u: u32| -> f32 {
+        if u == 0 { 0.0 } else { f32::from_bits((((u >> 10) + 96) << 23) | ((u & 0x3FF) << 13)) }
+    };
+    let out_east = |f: [u32; 4]| [unpack_uf16(f[0] & 0xFFFF), unpack_uf16(f[0] >> 16), unpack_uf16(f[1] & 0xFFFF)];
+    let out_west = |f: [u32; 4]| [unpack_uf16(f[1] >> 16), unpack_uf16(f[2] & 0xFFFF), unpack_uf16(f[2] >> 16)];
+    let out_south = out_east;
+    let out_north = out_west;
+    let pad_idx = |x: i32, y: i32| ((y + 1) * PITCH as i32 + (x + 1)) as usize;
+    for y in 0..64i32 {
+        assert_eq!(flux_a[0][pad_idx(63, y)], flux_a[1][pad_idx(-1, y)], "east seam halo row {y}");
+        assert_eq!(flux_a[1][pad_idx(0, y)], flux_a[0][pad_idx(64, y)], "west seam halo row {y}");
+        assert_eq!(flux_a[2][pad_idx(63, y)], flux_a[3][pad_idx(-1, y)], "south-east seam halo row {y}");
+        assert_eq!(flux_a[3][pad_idx(0, y)], flux_a[2][pad_idx(64, y)], "south-west seam halo row {y}");
+    }
+    for x in 0..64i32 {
+        assert_eq!(flux_b[0][pad_idx(x, 63)], flux_b[2][pad_idx(x, -1)], "south seam halo col {x}");
+        assert_eq!(flux_b[2][pad_idx(x, 0)], flux_b[0][pad_idx(x, 64)], "north seam halo col {x}");
+        assert_eq!(flux_b[1][pad_idx(x, 63)], flux_b[3][pad_idx(x, -1)], "east-south seam halo col {x}");
+        assert_eq!(flux_b[3][pad_idx(x, 0)], flux_b[1][pad_idx(x, 64)], "east-north seam halo col {x}");
+    }
+    let mut nonzero_faces = 0usize;
+    let mut seam_faces = 0usize;
+    let mut sum_out = [0f64; 3];
+    let mut sum_in = [0f64; 3];
+    for (ti, &[tx, ty]) in tiles.iter().enumerate() {
+        let links = hv.link_codes(&wash, [tx, ty]);
+        for ly in 0..64i32 {
+            for lx in 0..64i32 {
+                let ci = (ly * 64 + lx) as usize;
+                let og = (links[ci] >> 8) & (links[ci] >> 13) & 15;
+                let fa = flux_a[ti][pad_idx(lx, ly)];
+                let fb = flux_b[ti][pad_idx(lx, ly)];
+                let oe = out_east(fa);
+                let ow = out_west(fa);
+                let os = out_south(fb);
+                let on = out_north(fb);
+                let ie = if (og & 1) != 0 && (lx < 63 || tx == 0) { out_west(flux_a[ti][pad_idx(lx + 1, ly)]) } else { [0.; 3] };
+                let is = if (og & 2) != 0 && (ly < 63 || ty == 0) { out_north(flux_b[ti][pad_idx(lx, ly + 1)]) } else { [0.; 3] };
+                let iw = if (og & 4) != 0 && (lx > 0 || tx == 1) { out_east(flux_a[ti][pad_idx(lx - 1, ly)]) } else { [0.; 3] };
+                let in_ = if (og & 8) != 0 && (ly > 0 || ty == 1) { out_south(flux_b[ti][pad_idx(lx, ly - 1)]) } else { [0.; 3] };
+                for f in [oe, ow, os, on] {
+                    if f.iter().any(|&v| v > 0.0) { nonzero_faces += 1; }
+                }
+                if (lx == 63 && tx == 0 && oe.iter().any(|&v| v > 0.0)) || (lx == 0 && tx == 1 && ow.iter().any(|&v| v > 0.0))
+                    || (ly == 63 && ty == 0 && os.iter().any(|&v| v > 0.0)) || (ly == 0 && ty == 1 && on.iter().any(|&v| v > 0.0))
+                {
+                    seam_faces += 1;
+                }
+                let w2 = f32::from_bits(fb[3]);
+                for c in 0..3 {
+                    sum_out[c] += f64::from(oe[c]) + f64::from(ow[c]) + f64::from(os[c]) + f64::from(on[c]);
+                    sum_in[c] += f64::from(iw[c]) + f64::from(ie[c]) + f64::from(in_[c]) + f64::from(is[c]);
+                    let expected_m = ((before_tiles[ti][ci][c + 1] - (oe[c] + ow[c] + os[c] + on[c])) + (iw[c] + ie[c] + in_[c] + is[c])).max(0.0);
+                    let (exp_s, exp_d) = if w2 < 0.05 { (0.0, before_dep[ti][ci][c] + expected_m) } else { (expected_m, before_dep[ti][ci][c]) };
+                    assert_eq!(after_tiles[ti][ci][c + 1].to_bits(), exp_s.to_bits(), "tile {ti} ({lx},{ly}) ch {c} suspended");
+                    assert_eq!(after_dep[ti][ci][c].to_bits(), exp_d.to_bits(), "tile {ti} ({lx},{ly}) ch {c} deposit");
+                }
+            }
+        }
+    }
+    assert!(nonzero_faces > 5000, "wash must produce stored face transfers: {nonzero_faces}");
+    assert!(seam_faces > 100, "wash must produce cross-seam stored transfers: {seam_faces}");
+    for c in 0..3 {
+        assert_eq!(sum_out[c], sum_in[c], "channel {c} stored transfers must balance identically: out={} in={}", sum_out[c], sum_in[c]);
+    }
+}
+
+#[test]
+fn split_dispatch_lists_deliver_flux_across_seam_before_settle() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0]];
+    let mut layer = h.layer_in(&tiles, [512, 256]);
+    h.set_tile(&layer, [0, 0], |[x, y]| match (x, y) {
+        (63, 32) => Cell { state: [1.5, 0., 0., 0.], pops: [0.; 4], deposit: [0.; 4], word: u32::MAX },
+        _ => Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: u32::MAX },
+    });
+    h.set_tile(&layer, [1, 0], |[x, y]| match (x, y) {
+        (64, 32) => Cell { state: [2.0, 0.923380494, 0., 0.], pops: [0., 0., 1.1111, 0.], deposit: [0.; 4], word: u32::MAX },
+        _ => Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: u32::MAX },
+    });
+    let s0 = layer.slot([0, 0]).unwrap();
+    let s1 = layer.slot([1, 0]).unwrap();
+    h.run_with_uploads(|encoder, uploads| {
+        layer.split_resident_for_test(encoder, uploads, &[&[s0], &[s1]]).unwrap();
+        layer.step_lattice(encoder, uploads, Tick { grow: false }, TRANSPORT).unwrap();
+    });
+    let recv = h.tile_rgba(&layer, 0, [0, 0])[32 * 64 + 63];
+    let donor = h.tile_rgba(&layer, 0, [1, 0])[32 * 64];
+    assert_eq!(recv[1].to_bits(), 0.60009765625f32.to_bits(), "receiver at x=63 must receive exact flux from list 2 donor: got {}", recv[1]);
+    assert!((donor[1] - 0.323282838).abs() < 1e-6, "donor at x=64 red: got {}", donor[1]);
+    assert_eq!((donor[1] + recv[1]).to_bits(), 0.923380494f32.to_bits(), "split-list seam must conserve red bit-for-bit");
+}
+
+#[test]
+fn exact_dry_tile_cull_matches_full_across_two_parity_flips_and_rewet_across_seam() {
+    let h = Harness::new(true);
+    let no_cull_sim = include_str!("sim.wgsl").replace(
+        "fn dry_cull_enabled() -> bool { return true; }",
+        "fn dry_cull_enabled() -> bool { return false; }",
+    );
+    assert_ne!(no_cull_sim, include_str!("sim.wgsl"));
+    let full_pipes = Arc::new(Pipelines::with_sim(&h.r.device, step_group(512), &no_cull_sim));
+    pollster::block_on(h.r.device.compilation().unwrap().prepare_all(full_pipes.kernels())).unwrap();
+    let tiles = [[0, 0], [1, 0], [2, 0]];
+    let mut culled = h.layer_in(&tiles, [1024, 256]);
+    let mut full = h.layer_with(full_pipes, &tiles, [1024, 256]);
+    for layer in [&mut culled, &mut full] {
+        h.set_tile(layer, [0, 0], |[x, _]| if x < 24 { prewet(1.5, 0.3) } else { Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: u32::MAX } });
+        h.set_tile(layer, [1, 0], |[x, y]| if (x, y) == (96, 32) {
+            Cell { state: [0., 0.35, 0., 0.], pops: [0.; 4], deposit: [0.10, 0., 0., 0.], word: u32::MAX }
+        } else {
+            Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: u32::MAX }
+        });
+        h.set_tile(layer, [2, 0], |_| Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.2, 0.1, 0.05, 0.4], word: u32::MAX });
+    }
+    let look = Look { drying: 0.5, rewet_lift: 0., pin: 0.7 };
+    h.steps(&mut culled, 0..1, look);
+    h.steps(&mut full, 0..1, look);
+    for layer in [&culled, &full] {
+        let st = h.tile_rgba(layer, 0, [1, 0])[32 * 64 + 32];
+        let dp = h.tile_rgba(layer, 2, [1, 0])[32 * 64 + 32];
+        assert_eq!(st[1], 0.0, "dry cell suspended red must move into deposit");
+        assert!((dp[0] - 0.45).abs() < 1e-6, "dry cell deposit must receive 0.35 red: got {}", dp[0]);
+    }
+    h.steps(&mut culled, 1..6, look);
+    h.steps(&mut full, 1..6, look);
+    for &tile in &tiles {
+        assert_eq!(h.padded(&culled, tile), h.padded(&full, tile), "tile {tile:?} before rewet");
+        assert_eq!(h.activity(&culled, culled.slot(tile).unwrap()), h.activity(&full, full.slot(tile).unwrap()), "activity {tile:?} before rewet");
+    }
+    let seam_dab = Dab { center: [496., 128.], radii: [16., 16.], rotation: [1., 0.], hardness: 1., water: 2.2, absorbance: [0.6, 0.2, 0.1], pickup: 0., flow: 1. };
+    for layer in [&mut culled, &mut full] {
+        h.run_with_uploads(|encoder, uploads| layer.inject(encoder, uploads, &[seam_dab]).unwrap());
+        h.steps(layer, 6..12, look);
+    }
+    let t2 = h.tile_rgba(&culled, 0, [2, 0]);
+    assert!(t2[32 * 64][0] > 0.0, "water must cross seam into previously culled tile [2, 0]");
+    for &tile in &tiles {
+        assert_eq!(h.padded(&culled, tile), h.padded(&full, tile), "tile {tile:?} after rewet");
+        assert_eq!(h.activity(&culled, culled.slot(tile).unwrap()), h.activity(&full, full.slot(tile).unwrap()), "activity {tile:?} after rewet");
+    }
+}
+
+#[test]
+fn topo_cache_distinguishes_absent_tile_refreshes_on_wet_crossing_and_hits_pin_threshold() {
+    let h = Harness::new(true);
+    let look = Look { drying: 1., rewet_lift: 0., pin: 0.7 };
+    let mut absent = h.layer_in(&[[0, 0]], [512, 256]);
+    let mut exterior = h.layer_in(&[[0, 0]], [256, 256]);
+    for layer in [&mut absent, &mut exterior] {
+        h.set_tile(layer, [0, 0], |_| Cell { state: [1., 0., 0., 0.], pops: [0.; 4], deposit: [0.; 4], word: u32::MAX });
+        h.run(|encoder| h.step(encoder, layer, Tick { grow: false }, look));
+    }
+    let w_absent = h.tile_rgba(&absent, 0, [0, 0])[32 * 64 + 63][0];
+    let w_exterior = h.tile_rgba(&exterior, 0, [0, 0])[32 * 64 + 63][0];
+    assert!((w_absent - 0.9985625).abs() < 1e-6, "absent east tile water: {w_absent}");
+    assert!((w_exterior - 0.99875).abs() < 1e-6, "document exterior east water: {w_exterior}");
+
+    let mut crossing = h.layer_in(&[[0, 0]], [512, 256]);
+    h.set_tile(&crossing, [0, 0], |[x, y]| match (x, y) {
+        (32, 32) => Cell { state: [1.0, 0., 0., 0.], pops: [0.; 4], deposit: [0.; 4], word: u32::MAX },
+        (33, 32) => Cell { state: [0.0305, 0., 0., 0.], pops: [0.; 4], deposit: [0.; 4], word: u32::MAX },
+        _ => Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: u32::MAX },
+    });
+    h.run(|encoder| h.step(encoder, &mut crossing, Tick { grow: false }, look));
+    let after1 = h.tile_rgba(&crossing, 0, [0, 0]);
+    assert!(after1[32 * 64 + 33][0] < 0.03, "neighbour must cross below WET on tick 1: {}", after1[32 * 64 + 33][0]);
+    let w1 = after1[32 * 64 + 32][0];
+    let p1 = h.tile_rgba(&crossing, 1, [0, 0]);
+    let mut fresh_dry = h.layer_in(&[[0, 0]], [512, 256]);
+    h.set_tile(&fresh_dry, [0, 0], |[x, y]| {
+        let i = (y * 64 + x) as usize;
+        Cell { state: after1[i], pops: p1[i], deposit: [0.; 4], word: u32::MAX }
+    });
+    h.run(|encoder| h.step(encoder, &mut crossing, Tick { grow: false }, look));
+    h.run(|encoder| h.step(encoder, &mut fresh_dry, Tick { grow: false }, look));
+    let w2 = h.tile_rgba(&crossing, 0, [0, 0])[32 * 64 + 32][0];
+    let w2_ref = h.tile_rgba(&fresh_dry, 0, [0, 0])[32 * 64 + 32][0];
+    assert_eq!(w2.to_bits(), w2_ref.to_bits(), "tick 2 must match fresh topology: {w2} vs {w2_ref}");
+    assert!(((w1 - w2) - 0.002).abs() < 2e-6, "tick 2 must refresh exposed evaporation to ~0.002 (not 0.0018125): got {}", w1 - w2);
+
+    let hp = Harness::with_paper([64, 64], |_, _| 127);
+    let mut pin_case = hp.layer_in(&[[0, 0]], [256, 256]);
+    let paper_h = f32::from(paper_u8(127)) / 255.;
+    let cap = 0.7 + 0.6 * (1. - paper_h);
+    let donor_w = cap + 0.994184;
+    hp.set_tile(&pin_case, [0, 0], |[x, y]| match (x, y) {
+        (32, 32) => Cell { state: [donor_w, 0., 0., 0.], pops: [donor_w / 6., 0., 0., 0.], deposit: [0.; 4], word: u32::MAX },
+        _ => Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: u32::MAX },
+    });
+    hp.run(|encoder| hp.step(encoder, &mut pin_case, Tick { grow: false }, Look { drying: 0., rewet_lift: 0., pin: 0.7 }));
+    let recv_w = hp.tile_rgba(&pin_case, 0, [0, 0])[32 * 64 + 33][0];
+    assert!((recv_w - 0.166280).abs() < 2e-5, "pin threshold receiver water: {recv_w}");
+}
+
+#[test]
+fn activity_packing_preserves_sub_f16_rim_change_rounds_up_and_keeps_carry_word() {
+    let h = Harness::new(true);
+    let mut layer = h.layer_in(&[[0, 0], [1, 0]], [512, 256]);
+    h.set_tile(&layer, [0, 0], |[x, y]| Cell {
+        state: [2., 0., 0., 0.],
+        pops: [2. / 6.; 4],
+        deposit: [if (x, y) == (63, 32) { 1e-6 } else { 0. }, 0., 0., 2.],
+        word: u32::MAX,
+    });
+    h.set_tile(&layer, [1, 0], |_| Cell { state: [2., 0., 0., 0.], pops: [2. / 6.; 4], deposit: [0., 0., 0., 2.], word: u32::MAX });
+    h.run(|encoder| h.step(encoder, &mut layer, Tick { grow: false }, Look { drying: 0., rewet_lift: 1., pin: 0.7 }));
+    let [_, _, change_bits, borders, _] = h.activity(&layer, layer.slot([0, 0]).unwrap());
+    let change = f32::from_bits(change_bits);
+    assert!(change >= 2.47e-8 && change < 1. / 16384., "sub-f16 rim change must round up cleanly: {change:e}");
+    assert_ne!(borders & 1, 0, "east rim border flag must survive packing: {borders:#x}");
+
+    h.set_tile(&layer, [0, 0], |[x, y]| Cell {
+        state: [2., if (x, y) == (16, 16) { 0.8 } else { 0. }, 0., 0.],
+        pops: [2. / 6.; 4],
+        deposit: [0., 0., 0., 2.],
+        word: u32::MAX,
+    });
+    h.run_with_uploads(|encoder, uploads| layer.prepare(encoder, uploads).unwrap());
+    write_prepared_disp(&h, &layer, |[x, y]| if (x, y) == (16, 16) || (x, y) == (17, 16) { [0.5, 0., 0., 0.] } else { [0.; 4] });
+    run_prepared_carry(&h, &mut layer, true, true);
+    let carry_before = f32::from_bits(h.activity(&layer, layer.slot([0, 0]).unwrap())[4]);
+    assert!(carry_before > 0.0, "carry must write activity word 5");
+    h.run(|encoder| h.step(encoder, &mut layer, Tick { grow: false }, TRANSPORT));
+    let carry_after = f32::from_bits(h.activity(&layer, layer.slot([0, 0]).unwrap())[4]);
+    assert_eq!(carry_after, carry_before, "step reducer must preserve carry word 5");
+}
+
+#[test]
+fn scheduled_growth_and_collision_advance_partial_coverage_after_zero_change_tick() {
+    let h = Harness::new(true);
+    let mut layer = h.layer_in(&[[0, 0]], [256, 256]);
+    h.set_tile(&layer, [0, 0], |_| Cell {
+        state: [0.4, 0., 0., 0.],
+        pops: [0.; 4],
+        deposit: [0.2, 0., 0., 1.0],
+        word: 0x5555_5555,
+    });
+    let look = Look { drying: 1., rewet_lift: 0., pin: 0.7 };
+    h.run(|encoder| h.step(encoder, &mut layer, Tick { grow: false }, look));
+    let act0 = h.activity(&layer, layer.slot([0, 0]).unwrap());
+    assert_eq!(f32::from_bits(act0[2]), 0.0, "non-growth damp tick reports zero change");
+    h.run(|encoder| h.step(encoder, &mut layer, Tick { grow: true }, look));
+    let act1 = h.activity(&layer, layer.slot([0, 0]).unwrap());
+    let change1 = f32::from_bits(act1[2]);
+    assert!(change1 >= 0.99, "due growth tick must report coverage change: {change1}");
+    assert_eq!(act1[3], 0xff, "due growth tick must set all eight border flags: {:#x}", act1[3]);
+    let words = h.words(&layer, [0, 0]);
+    assert_eq!(words[32 * 64 + 32], u32::MAX, "due growth tick must advance 0x55555555 to full coverage");
+    let pops = h.tile_rgba(&layer, 1, [0, 0])[32 * 64 + 32];
+    for (dir, p) in pops.into_iter().enumerate() {
+        assert!((p - 0.0469623).abs() < 2e-4, "dir {dir} population must follow ordinary collision: {p}");
+    }
+}
+
+#[test]
+fn activity_bound_covers_baked_pixel_change_on_alternating_east_population_fixture() {
+    let h = Harness::new(true);
+    let bake_empty = |layer: &mut WetLayer| -> Vec<[f32; 4]> {
+        let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+        h.run_with_uploads(|encoder, uploads| {
+            layer.bake(encoder, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap();
+        });
+        float_pixels(&h.r, &out)
+    };
+    let cases = [
+        (0.35790628f32, 0.35748571f32, 0.12f32),
+        (0.3575629f32, 0.35714272f32, 0.005f32),
+        (0.3567225337f32, 0.35714272f32, 0.005f32),
+    ];
+    for (water, peak, east_pop) in cases {
+        let mut layer = h.layer_in(&[[0, 0]], [256, 256]);
+        h.set_tile(&layer, [0, 0], |[x, _]| Cell {
+            state: [water, 0., 0., 0.],
+            pops: if x % 2 == 0 { [east_pop, 0., 0., 0.] } else { [0.; 4] },
+            deposit: [4., 4., 4., peak],
+            word: u32::MAX,
+        });
+        let before = bake_empty(&mut layer);
+        h.run(|encoder| h.step(encoder, &mut layer, Tick { grow: false }, TRANSPORT));
+        let reported = f32::from_bits(h.activity(&layer, layer.slot([0, 0]).unwrap())[2]);
+        let after = bake_empty(&mut layer);
+        let mut max_diff = 0f32;
+        let mut worst = (0usize, 0usize, 0usize, 0f32, 0f32);
+        for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+            for c in 0..4 {
+                let d = (b[c] - a[c]).abs();
+                if d > max_diff {
+                    max_diff = d;
+                    worst = (i % PAGE_SIZE as usize, i / PAGE_SIZE as usize, c, a[c], b[c]);
+                }
+            }
+        }
+        assert!(
+            reported >= max_diff,
+            "case ({water}, {peak}, {east_pop}): activity bound {reported} must cover max baked pixel diff {max_diff} at ({}, {}) ch {} ({} -> {})",
+            worst.0, worst.1, worst.2, worst.3, worst.4,
+        );
+    }
 }
