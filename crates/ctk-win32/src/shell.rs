@@ -990,9 +990,9 @@ impl ShellState {
         }
     }
 
-    fn client_point_logical(&self, x_phys: i32, y_phys: i32) -> [f32; 2] {
+    fn client_point_logical(&self, point: [f32; 2]) -> [f32; 2] {
         let scale = OutputScale::new(self.scale.max(0.5));
-        Point::<PhysicalPx>::new(x_phys as f32, y_phys as f32)
+        Point::<PhysicalPx>::from_array(point)
             .to_logical(scale)
             .to_array()
     }
@@ -1333,7 +1333,6 @@ impl ShellState {
         }
         let entries = &entries_buf[..(count as usize).min(entries_buf.len())];
         self.sync_content_sink();
-        let scale = self.scale.max(0.5) as f32;
         let modifiers = self.cached_modifiers;
         let device = self.pen_device_for(base.sourceDevice);
         let device_id = device.device_id;
@@ -1342,7 +1341,7 @@ impl ShellState {
         for (idx, pen) in entries.iter().rev().enumerate() {
             let is_last = idx + 1 == entries.len();
             let pos_phys = self.screen_to_client_phys(pen.pointerInfo.ptPixelLocation);
-            let pos_logical = [pos_phys[0] / scale, pos_phys[1] / scale];
+            let pos_logical = self.client_point_logical(pos_phys);
             let ts = if pen.pointerInfo.PerformanceCount > 0 {
                 qpc_count_to_ns(pen.pointerInfo.PerformanceCount as i64)
             } else {
@@ -1478,11 +1477,14 @@ impl ShellState {
         if unsafe { GetPointerTouchInfo(pointer_id, &mut touch) }.is_err() {
             return;
         }
-        let pos_phys = self.screen_to_client_phys(touch.pointerInfo.ptPixelLocation);
+        self.route_touch_pointer(msg, pointer_id, &touch.pointerInfo);
+    }
+
+    fn route_touch_pointer(&mut self, msg: u32, pointer_id: u32, info: &POINTER_INFO) {
         let scale = self.scale.max(0.5) as f32;
-        let pos_logical = [pos_phys[0] / scale, pos_phys[1] / scale];
-        let time = pointer_timestamp(&touch.pointerInfo);
-        let canceled = (touch.pointerInfo.pointerFlags & POINTER_FLAG_CANCELED).0 != 0;
+        let pos_logical = self.client_point_logical(self.screen_to_client_phys(info.ptPixelLocation));
+        let time = pointer_timestamp(info);
+        let canceled = (info.pointerFlags & POINTER_FLAG_CANCELED).0 != 0;
         let phase = match msg {
             WM_POINTERDOWN => PointerPhase::Down,
             WM_POINTERUPDATE => PointerPhase::Move,
@@ -1547,7 +1549,7 @@ impl ShellState {
                 self.tracking_mouse_leave = true;
             }
         }
-        let pos_logical = self.client_point_logical(signed_lo_word(lparam), signed_hi_word(lparam));
+        let pos_logical = self.client_point_logical([signed_lo_word(lparam) as f32, signed_hi_word(lparam) as f32]);
         let now = qpc_now_ns();
         let scale = self.scale.max(0.5) as f32;
         let modifiers = self.cached_modifiers;
@@ -1563,7 +1565,7 @@ impl ShellState {
 
     fn handle_mouse_button(&mut self, button: MouseButton, pressed: bool, lparam: LPARAM) {
         self.mouse_client_input();
-        let pos_logical = self.client_point_logical(signed_lo_word(lparam), signed_hi_word(lparam));
+        let pos_logical = self.client_point_logical([signed_lo_word(lparam) as f32, signed_hi_word(lparam) as f32]);
         let now = qpc_now_ns();
         let scale = self.scale.max(0.5) as f32;
         let modifiers = self.refresh_modifiers();
@@ -1644,9 +1646,7 @@ impl ShellState {
             x: signed_lo_word(lparam),
             y: signed_hi_word(lparam),
         };
-        let pos_phys = self.screen_to_client_phys(pt);
-        let scale = self.scale.max(0.5) as f32;
-        let pos_logical = [pos_phys[0] / scale, pos_phys[1] / scale];
+        let pos_logical = self.client_point_logical(self.screen_to_client_phys(pt));
         let delta = wheel_delta(wparam) * SCROLL_LINES_PX;
         let delta_logical = if horizontal {
             [delta, 0.0]

@@ -2988,7 +2988,7 @@ fn pending_directional_claim_drains_each_contact_before_the_next_tap() {
             Some(GestureOffers::TAP | GestureOffers::DRAG)
         }
         fn directional_claim(_: &usize, _: &RoutedHit<u8, u8>, _: Rect, _: &PointerEvent) -> Option<DirectionalClaim<Self>> {
-            Some(DirectionalClaim { owner: 1, track: Box::new(|_, _, _| ClaimProgress::Pending) })
+            Some(DirectionalClaim { track: Box::new(|_, _, _| ClaimProgress::Pending) })
         }
         fn handle(&mut self, activations: &mut usize, _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
             match input {

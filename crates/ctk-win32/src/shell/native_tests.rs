@@ -19,20 +19,22 @@ static OBSERVED_CURSOR: AtomicUsize = AtomicUsize::new(usize::MAX);
 struct NativeWindow {
     ready: ShellReady<Win32EmbeddedSurface>,
     shared: Arc<RuntimeCore>,
+    ui: mpsc::Receiver<ShellUiMsg>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl NativeWindow {
-    fn new(id: &str) -> Self {
+    fn new(id: &str) -> Self { Self::with_size(id, [640, 480]) }
+    fn with_size(id: &str, initial_size: [u32; 2]) -> Self {
         let platform = Box::new(Win32RuntimePlatform::new());
         let shared = Arc::new(RuntimeCore::default());
         let (comp, _rx) = mpsc::channel();
-        let (ui, _ui_rx) = mpsc::channel();
+        let (ui, ui_rx) = mpsc::channel();
         let comp = CompSender::new(comp, platform.create_loop_waker().unwrap());
         let (ready, _, thread) = platform.spawn_shell(ShellLaunchConfig {
-            app_id: id.into(), title: id.into(), initial_size: [640, 480], min_size: [200, 200],
+            app_id: id.into(), title: id.into(), initial_size, min_size: [200, 200],
         }, shared.clone(), comp, ShellUiSender::from_channel(ui)).unwrap();
-        Self { ready, shared, thread: Some(thread) }
+        Self { ready, shared, ui: ui_rx, thread: Some(thread) }
     }
     fn hwnd(&self) -> HWND { HWND(self.ready.embedded.hwnd as _) }
     fn message(&self, msg: u32, w: usize, l: isize) {
@@ -109,4 +111,79 @@ fn captured_client_reentry_applies_the_current_native_cursor_without_setcursor()
     window.message(WM_MOUSEMOVE, 1, 30 | (30 << 16));
     assert_eq!(window.cursor(), unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap());
     window.message(WM_LBUTTONUP, 0, 30 | (30 << 16));
+}
+
+mod surface_pro { include!("../../tests/fixtures/surface_pro_taps.rs"); }
+
+const TOUCH_REPLAY: usize = 0x4354_4b54;
+
+unsafe extern "system" fn replay_touch(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let msg = unsafe { &*(l.0 as *const CWPSTRUCT) };
+        if msg.message == WM_NULL && msg.wParam.0 == TOUCH_REPLAY
+            && let Some(contact) = surface_pro::CONTACTS.get(msg.lParam.0 as usize)
+        {
+            let state = unsafe { GetWindowLongPtrW(msg.hwnd, GWLP_USERDATA) } as *const RefCell<ShellState>;
+            if let Some(cell) = unsafe { state.as_ref() } && let Ok(mut state) = cell.try_borrow_mut() {
+                let ratio = (unsafe { GetDpiForWindow(msg.hwnd) }) as f32 / 192.;
+                for &(message, wparam, flags, pixel, ticks, _, _) in contact.messages {
+                    let [x,y] = pixel.map(|p| (p as f32 * ratio).round() as i32);
+                    let mut point = POINT { x, y };
+                    if unsafe { ClientToScreen(msg.hwnd, &mut point) }.as_bool() {
+                        let id = pointer_id_from_wparam(WPARAM(wparam));
+                        let info = POINTER_INFO { pointerType: PT_TOUCH, pointerId: id,
+                            pointerFlags: windows::Win32::UI::Input::Pointer::POINTER_FLAGS(flags),
+                            ptPixelLocation: point, PerformanceCount: ticks, ..Default::default() };
+                        state.route_touch_pointer(message, id, &info);
+                    }
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, w, l) }
+}
+
+#[test]
+fn recorded_surface_pro_button_tab_and_rail_use_the_hwnd_origin_and_monitor_dpi() {
+    use windows::Win32::UI::HiDpi::{AreDpiAwarenessContextsEqual, GetWindowDpiAwarenessContext};
+
+    let window = NativeWindow::with_size("ctk.test.surface-pro-contacts", [1440, 912]);
+    let hwnd = window.hwnd();
+    unsafe { SetWindowPos(hwnd, None, 73, 91, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE) }.unwrap();
+    let client = window.client_rect();
+    assert!(client.left != 0 && client.top != 0);
+    assert!(unsafe { AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(hwnd), DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.as_bool());
+    let dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
+    let scale = dpi / 96.;
+    assert_eq!(window.shared.shell.layout.load().scale as f32, scale);
+    let mut hits = ctk_scene::HitRegionBuilder::new();
+    for contact in &surface_pro::CONTACTS {
+        let [x,y,w,h] = contact.bounds_px.map(|p| p as f32 / 2.);
+        let [px, py] = contact.messages[0].3.map(|p| (p as f32 * dpi / 192.).round() as i32);
+        assert!((0..client.right - client.left).contains(&px) && (0..client.bottom - client.top).contains(&py));
+        hits.push(Rect::new(x,y,w,h), true, None);
+    }
+    window.shared.ui.publish_presented_hits(17, hits.build());
+    let owner = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    let hook = unsafe { SetWindowsHookExW(WH_CALLWNDPROC, Some(replay_touch), None, owner) }.unwrap();
+    for (index, contact) in surface_pro::CONTACTS.iter().enumerate() {
+        window.message(WM_NULL, TOUCH_REPLAY, index as isize);
+        let events: Vec<_> = window.ui.try_iter().filter_map(|msg| match msg {
+            ShellUiMsg::Pointer { source, phase, position_logical, press_grant, presentation, input_ns, .. } =>
+                Some((source, phase, position_logical, press_grant, presentation, input_ns)),
+            _ => None,
+        }).collect();
+        let received = contact.messages.iter().filter(|m| matches!(m.6, Some(PointerPhase::Down | PointerPhase::Move | PointerPhase::Up)));
+        assert_eq!(events.len(), received.clone().count());
+        let source = PointerSource::Touch { id: index as u64 + 1 };
+        for ((actual_source, phase, point, grant, frame, device_ns), sample) in events.into_iter().zip(received) {
+            let expected_point = sample.3.map(|v| (v as f32 * dpi / 192.).round() / scale);
+            assert_eq!((actual_source, Some(phase)), (source, sample.6));
+            for (actual, expected) in point.into_iter().zip(expected_point) { assert!((actual - expected).abs() < 0.001); }
+            assert_eq!(device_ns, qpc_count_to_ns(sample.4 as i64));
+            assert_eq!(grant.is_some(), phase == PointerPhase::Down);
+            assert_eq!(frame.map(|f| f.scene_seq), (phase == PointerPhase::Down).then_some(17));
+        }
+    }
+    unsafe { UnhookWindowsHookEx(hook) }.unwrap();
 }

@@ -145,7 +145,7 @@ impl WorkspaceDrag {
 enum WorkspaceClickTarget { Divider(u32), Group(u32), CollapsedColumn(u32) }
 
 #[derive(Clone, Debug)]
-struct EdgeDrag { target: EdgeTarget, anchor: [f32;2], motion: Option<EdgeMotion> }
+struct EdgeDrag { anchor: [f32;2], motion: Option<EdgeMotion> }
 
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceController {
@@ -261,24 +261,20 @@ impl WorkspaceController {
             })??,
             _ => return None,
         };
-        let owner = match leaf.owner {
-            ComponentKey::Panel(crate::hit::PanelSlot::Group(id), _) => ComponentKey::Group(id),
-            ComponentKey::Panel(crate::hit::PanelSlot::Drawer(id), _) => ComponentKey::Drawer(id),
-            other => other,
-        };
         let inward = if let Some(W::CollapsedColumnIcon { column, .. }) = ws && snapshot.layout.workspace.layout.column_stack(column).drawers {
             Some((resolved.work_area.x + resolved.work_area.width * 0.5 - origin[0]).signum())
         } else { None };
         let rail = matches!(ws, Some(W::CollapsedColumnIcon { .. }));
-        let pressed = leaf.target;
+        let pressed = leaf.clone();
         let revision = snapshot.edge_workspace_revision;
         let mut edge = resolved.edge_grab_at(origin, kind, contact);
         if edge.is_none() && inward.is_none() { return None; }
-        Some(ctk::DirectionalClaim { owner, track: Box::new(move |ctx, ev, axis| {
+        let original = ctx.layout_arc();
+        Some(ctk::DirectionalClaim { track: Box::new(move |ctx, ev, axis| {
             if !ctx.state().snapshot.as_ref().is_some_and(|s| s.edge_workspace_revision == revision) { return P::Cancelled; }
             let dx = ev.pos[0] - origin[0];
             if axis == ctk::GestureAxis::Horizontal && inward == Some(dx.signum()) {
-                return if ctx.state().layout.hits.iter().any(|(r, h)| *h == pressed && *r == rect) { P::Accepted } else { P::Cancelled };
+                return if ctx.state().layout.hits.iter().any(|(r, h)| *h == pressed.target && *r == rect) { P::Accepted((pressed.clone(), rect)) } else { P::Cancelled };
             }
             let Some(grab) = edge.as_mut() else { return P::Declined };
             match grab.track(ev.pos) {
@@ -287,9 +283,18 @@ impl WorkspaceController {
                 EdgeGrabProgress::Claimed(target) => {
                     let current = ctx.state().layout.resolved.as_ref().and_then(|r| r.edge_grab_at(origin, kind, contact));
                     if !current.is_some_and(|live| live.source_revision(revision) == grab.source_revision(revision)) { return P::Cancelled; }
-                    ctx.state_mut().workspace.edge_drag = Some(EdgeDrag { target, anchor: grab.anchor(ev.pos),
+                    let binding = original.hits.iter_owned().find_map(|(bounds, owner, hit)| {
+                        let edge = match original.parts.workspace(*hit)? {
+                            W::Divider { id, axis, .. } => EdgeTarget::Divider { id, axis },
+                            W::FloatingResize { group, edge } => EdgeTarget::Floating { group, edge },
+                            _ => return None,
+                        };
+                        (edge == target).then_some((ctk::RoutedHit { owner: *owner, target: *hit }, *bounds))
+                    });
+                    let Some(binding) = binding else { return P::Cancelled };
+                    ctx.state_mut().workspace.edge_drag = Some(EdgeDrag { anchor: grab.anchor(ev.pos),
                         motion: (!rail).then(|| EdgeMotion::new(*grab, ev.pos, ev.now_ns)) });
-                    P::Accepted
+                    P::Accepted(binding)
                 }
             }
         }) })
@@ -342,10 +347,7 @@ impl WorkspaceController {
             PointerPhase::Move if let Some(motion) = &mut edge.motion => { motion.point = ev.pos; motion.sample(ev.now_ns) }
             _ => ev.pos,
         });
-        let target = state.workspace.edge_drag.as_ref().map(|e| match e.target {
-            EdgeTarget::Divider { id, axis } => P::Divider { id, axis, band: false },
-            EdgeTarget::Floating { group, edge } => P::FloatingResize { group, edge },
-        }).or_else(|| hit.and_then(|h| layout.parts.workspace(h)));
+        let target = hit.and_then(|h| layout.parts.workspace(h));
         match ev.phase {
             PointerPhase::Down => match target {
                 Some(P::Divider { id, .. }) => {

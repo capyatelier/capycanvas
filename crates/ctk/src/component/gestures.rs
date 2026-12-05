@@ -1,10 +1,9 @@
 use super::*;
 use contact_gestures::{Axis, Contacts, Intent, PairMotion, Phase, Policy};
 
-pub enum ClaimProgress { Pending, Declined, Accepted, Cancelled }
-type DirectionTracker<C> = dyn for<'a> FnMut(&mut <C as Component>::EventCtx<'a>, &PointerEvent, Axis) -> ClaimProgress + Send;
+pub enum ClaimProgress<T> { Pending, Declined, Accepted(T), Cancelled }
+type DirectionTracker<C> = dyn for<'a> FnMut(&mut <C as Component>::EventCtx<'a>, &PointerEvent, Axis) -> ClaimProgress<ComponentHit<C>> + Send;
 pub struct DirectionalClaim<C: Component> {
-    pub owner: C::Key,
     pub track: Box<DirectionTracker<C>>,
 }
 
@@ -211,7 +210,7 @@ impl<C: Component> Components<C> {
                 return self.route_pointer_with_hit_tracked(ctx, event, current);
             }
             let mut group = MountedContacts::new(event.source, C::gesture_policy(ctx));
-            group.directional = directional.filter(|claim| path.iter().any(|((hit,_),_)| hit.owner == claim.owner));
+            group.directional = directional;
             down_path = Some(path);
             self.gestures = Some(group);
         }
@@ -266,9 +265,9 @@ impl<C: Component> Components<C> {
                 match progress {
                     Some(ClaimProgress::Pending) => {}
                     Some(ClaimProgress::Cancelled) => g.suppressed = true,
-                    Some(ClaimProgress::Accepted) => {
-                        let owner = &g.directional.as_ref().unwrap().owner;
-                        g.winner = g.paths[0].iter().find(|((hit,_),_)| &hit.owner == owner).map(|(hit,_)| (hit.clone(), intent));
+                    Some(ClaimProgress::Accepted(binding)) => {
+                        if self.target_is_live(&binding.0.target) { g.winner = Some((binding, intent)); }
+                        else { g.suppressed = true; }
                     }
                     _ => { g.select(intent); }
                 }

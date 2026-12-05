@@ -1357,6 +1357,7 @@ impl CtkApp for CapyCtkApp {
 
 #[cfg(test)]
 mod tests {
+    mod surface_pro { include!("tests/surface_pro.rs"); }
     use ctk_runtime::state::SurfaceSize;
     use ctk_runtime::ui::OutcomeOp;
     use layer_ui::CloseDecision;
@@ -2006,9 +2007,15 @@ mod tests {
     fn measured_presentation_session(
         viewport: [f32; 2],
     ) -> (layer_ui::UiSession<TestDummyRenderer>, layer_ui::UiSnapshot, u64) {
+        let platform = Platform::Gtk;
+        measured_preset(viewport, platform, layer_ui::WorkspacePreset::initial(platform, false), 1.)
+    }
+
+    fn measured_preset(viewport: [f32; 2], platform: Platform, preset: layer_ui::WorkspacePreset, scale: f32)
+        -> (layer_ui::UiSession<TestDummyRenderer>, layer_ui::UiSnapshot, u64) {
         use layer_ui::{
-            CommandId, Platform, PreparedWorkspace, UiAction, UiChange, UiSession, UiSnapshot,
-            WorkspaceCapture, WorkspacePreset, regions,
+            CommandId, PreparedWorkspace, UiAction, UiChange, UiSession, UiSnapshot,
+            WorkspaceCapture, regions,
         };
         use layer_ui_app::{
             measure_column_drawers_action, measure_header_action, measure_panel_batch,
@@ -2017,11 +2024,11 @@ mod tests {
         let mut session = UiSession::blank_localized(
             TestDummyRenderer,
             [viewport[0] as u32, viewport[1] as u32],
-            Platform::Gtk,
+            platform,
             Localizer::shared(UiLanguage::English),
         )
         .unwrap();
-        let layout = WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
+        let layout = preset.layout(platform);
         let prepared = PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap();
         let _ = session.adopt_workspace(prepared).unwrap();
         let _ = session.finish_workspace_startup();
@@ -2034,12 +2041,12 @@ mod tests {
         };
         let mut snap = UiSnapshot::from_state(session.state(), all_change, 0)
             .publish_session(&mut session, all_change, seq);
-        if let Ok(c) = session.dispatch(measure_header_action(&snap, 1.0)) {
+        if let Ok(c) = session.dispatch(measure_header_action(&snap, scale)) {
             seq += 1;
             snap = snap.publish_session(&mut session, c, seq);
         }
         if let Ok(c) = session.dispatch(UiAction::MeasurePanels {
-            measurements: measure_panel_batch(&snap, viewport, 1.0, true, 1),
+            measurements: measure_panel_batch(&snap, viewport, scale, true, 1),
         }) {
             seq += 1;
             snap = snap.publish_session(&mut session, c, seq);
