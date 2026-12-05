@@ -38,6 +38,10 @@ motion_schema_dir="$motion_run_dir/schemas"
 mkdir "$motion_schema_dir"
 cp "$motion_schema_source/org.gnome.desktop.wm.keybindings.gschema.xml" "$motion_schema_dir/"
 printf '[org.gnome.desktop.wm.keybindings]\nactivate-window-menu=[]\n' >"$motion_schema_dir/private.gschema.override"
+if [[ ${LAYER_MOTION_AUTO_MAXIMIZE:-1} == 0 ]]; then
+    cp "$motion_schema_source/org.gnome.mutter.gschema.xml" "$motion_schema_dir/"
+    printf '[org.gnome.mutter]\nauto-maximize=false\n' >>"$motion_schema_dir/private.gschema.override"
+fi
 glib-compile-schemas "$motion_schema_dir"
 export GSETTINGS_SCHEMA_DIR="$motion_schema_dir" GSETTINGS_BACKEND=memory
 export WAYLAND_DISPLAY=layer-bench-motion

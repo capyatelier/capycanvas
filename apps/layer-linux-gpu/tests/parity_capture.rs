@@ -345,7 +345,8 @@ fn with_native_workspace(run: impl FnOnce(&CaptureContext<'_>, &mut RemoteInput,
         .expect("launch GPU app");
     app.wait_configured(Duration::from_secs(20))
         .expect("wait configured");
-    app.maximize();
+    let resize = parity_journey::resize::Plan::requested();
+    if resize.is_none() { app.maximize(); }
     wait_owner_quiet(&app, Duration::from_secs(60), Duration::from_millis(200))
         .expect("wait initial quiet");
     let _ = app.dispatch(UiAction::SetTheme { theme: Some(theme) });
@@ -369,13 +370,13 @@ fn with_native_workspace(run: impl FnOnce(&CaptureContext<'_>, &mut RemoteInput,
             .expect("open fixture photo");
         wait_owner_quiet(&app, Duration::from_secs(60), Duration::from_millis(150))
             .expect("wait photo quiet");
-        let _ = app.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        if resize.is_none() { let _ = app.dispatch(UiAction::Invoke { command: CommandId::AddLayer }); }
         quiet(&app);
         let _ = app.dispatch(UiAction::Invoke { command: CommandId::FitCanvas });
         quiet(&app);
     }
 
-    let _ = app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+    if resize.is_none() { let _ = app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }); }
     quiet(&app);
     let brush_preset = app
         .query_owner()
@@ -399,6 +400,26 @@ fn with_native_workspace(run: impl FnOnce(&CaptureContext<'_>, &mut RemoteInput,
         brush_preset: &brush_preset,
     };
 
+    if let Some(plan) = resize {
+        let (_, id) = parity_journey::workspace::workspace();
+        let button = ctx.a11y_rect(&format!("author-id:workspace-switch-{id}"));
+        plan.run(&out_dir,std::process::id(),|| {
+            let mut view = drawing_view(&app);
+            let layout = app.layout();
+            let inv = app.query_inventory().expect("mounted workspace");
+            let presented = app.shared.telemetry.window_frames.lock().unwrap().last().map(|f| f.logical_size);
+            if layout.activated && presented==Some(layout.logical_size) && inv.viewport==layout.logical_size.map(|v|v as f32) {
+                view["viewport"] = serde_json::json!(layout.logical_size);
+            }
+            view["scale"] = serde_json::json!(layout.scale);
+            view["work_area"] = serde_json::json!(inv.work_area);
+            view["workspace_buttons"] = serde_json::json!({id:button});
+            view
+        },|| app.observed_pointer().map(|p|p.map(f64::from)),|events| { input.perform(events); });
+        app.close();
+        InputDriver::finish(&input);
+        return;
+    }
     foreground::activate(|| ctx.foreground(), || {
         use parity_journey::Event::Key;
         perform_journey(&mut input, &[Key(0xffe9, true), Key(0xff1b, true), Key(0xff1b, false), Key(0xffe9, false)]);

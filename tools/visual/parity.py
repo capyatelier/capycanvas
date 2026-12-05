@@ -743,7 +743,7 @@ def _short_capture_tmp(session_tmp, prefix):
 
 def _capture_arm(host, theme, width, height, scale, states, fixture, capture_dir, session_dir,
                  executable, root, gpu_lock, use_lock, timeout_ms, run_id, reduced_motion,
-                 native_test="native_parity_capture"):
+                 native_test="native_parity_capture", window_plan=None):
     prepare_session_files(session_dir, theme, reduced_motion=reduced_motion)
     env = build_isolated_env(
         host=host,
@@ -760,6 +760,11 @@ def _capture_arm(host, theme, width, height, scale, states, fixture, capture_dir
         run_id=run_id,
         reduced_motion=reduced_motion,
     )
+    if window_plan:
+        env["CAPY_PARITY_WINDOW_STEPS"] = json.dumps(window_plan)
+        if window_plan["name"] == "live":
+            env["LAYER_MOTION_AUTO_MAXIMIZE"] = "0"
+        env["LAYER_MOTION_VIEWPORT"] = "x".join(str(v * scale) for v in window_plan["monitor"])
     session_tmp = session_dir / "tmp"
     ephemeral_tmp = _short_capture_tmp(session_tmp, f"p-{host[0]}{theme[0]}-")
     runtime_tmp = ephemeral_tmp or session_tmp
@@ -3009,6 +3014,8 @@ def build_arg_parser():
     parser.add_argument("--gpu-lock", type=Path, default=DEFAULT_GPU_LOCK, help="Exclusive lock file for GPU runs")
     parser.add_argument("--no-lock", action="store_true", help="Skip acquiring the GPU lock file")
     parser.add_argument("--timeout-ms", type=int, default=600000, help="Per-host capture timeout in milliseconds")
+    parser.add_argument("--window-sizes", nargs="?", const="all", choices=("all","live","cold"),
+                        help="Compare dock geometry on fresh windows and through a native resize; --states selects workspace defaults")
     parser.add_argument("--list-states", action="store_true", help="Print registered named states as JSON")
     return parser
 
@@ -3038,6 +3045,11 @@ def main(argv=None):
         parser.error("--channel-tolerance must be in 0..255")
 
     try:
+        if args.window_sizes:
+            import parity_resize
+            if not (args.out or args.compare_only):
+                parser.error("--window-sizes requires --out or --compare-only")
+            return parity_resize.run(args, sys.modules[__name__])
         if args.capture_sources and (not args.compare_only or not args.out):
             parser.error("--capture-sources requires --compare-only and a separate --out")
         if args.calibrate_only is not None:

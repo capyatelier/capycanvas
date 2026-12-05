@@ -1,3 +1,5 @@
+#[path = "parity_resize.rs"]
+pub mod resize;
 #[path = "parity_workspace.rs"]
 pub mod workspace;
 use std::path::{Path, PathBuf};

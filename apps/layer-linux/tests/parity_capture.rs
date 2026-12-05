@@ -349,6 +349,12 @@ impl CursorProbe {
                                 inventory
                             }).unwrap_or(Value::Null)
                         }
+                        Some("pointer") => json!(active_in_process_window().and_then(|w| {
+                            let device = gtk::prelude::WidgetExt::display(&w).default_seat()?.pointer()?;
+                            let (surface, x, y) = device.surface_at_position();
+                            let (tx,ty) = w.surface_transform();
+                            (surface? == w.surface()?).then_some([x-tx,y-ty])
+                        })),
                         Some("cursor") => json!(observed_cursor()),
                         Some("widget") => json!(query.get("name").and_then(Value::as_str).map(widget_bounds)),
                         Some("reduced_motion") => json!(gtk::Settings::default().map(|s| !s.is_gtk_enable_animations())),
@@ -728,6 +734,15 @@ fn native_parity_capture() {
         "GTK workspace did not expose Layers blend selector within 60s"
     );
     input.perform(json!([{"wait_ms": 200}]));
+
+    if let Some(plan) = parity_journey::resize::Plan::requested() {
+        plan.run(&out_dir,pid,|| cursor_probe.drawing_view(false),
+            || serde_json::from_value(cursor_probe.request(&json!({"type":"pointer"}))?).ok(),
+            |events| { input.perform(events); });
+        key_chord(&mut input, 0xffe9, 0xffc1, 200);
+        input.finish();
+        return;
+    }
 
     if let Some(frame) = query_a11y(&a11y_helper, &bus_addr, pid, "frame", "2.0")
         && let Some(bounds) = rect_array(&frame)
