@@ -161,7 +161,6 @@ pub mod proof {
 }
 
 pub mod properties {
-    pub const NUMBER_ROW_HEIGHT: f32 = 44.0;
     pub const NUMBER_MEASURE_HEIGHT: f32 = 46.0;
     pub const CURVE_PLOT_HEIGHT: f32 = 124.0;
     pub const CURVE_ROW_HEIGHT: f32 = 152.0;
@@ -171,7 +170,6 @@ pub mod properties {
     pub const MEASURE_TITLE_HEIGHT: f32 = 22.0;
     pub const MIN_BODY_SIZE: f32 = 32.0;
     pub const MIN_VIEWPORT_SIZE: f32 = 16.0;
-    pub const TITLE_ROW_HEIGHT: f32 = 24.0;
     pub const CONTENT_BOTTOM_PAD: f32 = 12.0;
     pub const ADD_FILTER_WIDTH_RATIO: f32 = 0.56;
     pub const ADD_FILTER_MIN_WIDTH: f32 = 84.0;
@@ -187,10 +185,6 @@ pub mod properties {
     pub const ACTION_BTN_TEXT_MIN_WIDTH: f32 = 8.0;
     pub const TOGGLE_TRAIL_RESERVE: f32 = 48.0;
     pub const TOGGLE_LABEL_MIN_WIDTH: f32 = 20.0;
-    pub const CHOICE_LABEL_RATIO: f32 = 0.42;
-    pub const CHOICE_LABEL_MIN_WIDTH: f32 = 48.0;
-    pub const CHOICE_LABEL_MAX_WIDTH: f32 = 108.0;
-    pub const CHOICE_MENU_MIN_WIDTH: f32 = 40.0;
     pub const COLOR_TRAIL_RESERVE: f32 = 48.0;
     pub const COLOR_LABEL_MIN_WIDTH: f32 = 24.0;
 }
@@ -255,14 +249,7 @@ pub mod tool_settings {
 }
 
 pub mod toolbar {
-    pub const OPTION_LABEL_CHAR_WIDTH: f32 = 6.8;
-    pub const OPTION_LABEL_PAD_MEASURE: f32 = 8.0;
-    pub const OPTION_LABEL_MIN_MEASURE: f32 = 36.0;
-    pub const OPTION_LABEL_MAX_MEASURE: f32 = 96.0;
-    pub const OPTION_ICON_ONLY_LABEL_WIDTH: f32 = 22.0;
-    pub const OPTION_SLIDER_WIDTH: f32 = 92.0;
     pub const OPTION_COMPACT_WIDTH: f32 = 48.0;
-    pub const OPTION_VALUE_RESERVE: f32 = 44.0;
     pub const OPTION_SEG_ITEM_WIDTH: f32 = 28.0;
     pub const OPTION_SEG_PAD: f32 = 8.0;
     pub const OPTION_DROPDOWN_WIDTH: f32 = 104.0;
@@ -270,10 +257,6 @@ pub mod toolbar {
     pub const OPTION_ACTION_PAD: f32 = 24.0;
     pub const OPTION_ACTION_MAX_WIDTH: f32 = 116.0;
     pub const OPTION_FALLBACK_WIDTH: f32 = 96.0;
-    pub const OPTION_LABEL_PAD_PAINT: f32 = 4.0;
-    pub const OPTION_LABEL_MIN_PAINT: f32 = 32.0;
-    pub const OPTION_LABEL_MAX_RATIO: f32 = 0.4;
-    pub const OPTION_TRACK_MIN_WIDTH: f32 = 24.0;
     pub const OPTION_SEG_MIN_SIZE: f32 = 20.0;
     pub const OPTION_BTN_MIN_HEIGHT: f32 = 22.0;
     pub const OPTION_BTN_TEXT_MIN_WIDTH: f32 = 8.0;

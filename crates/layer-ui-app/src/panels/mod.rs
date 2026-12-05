@@ -604,19 +604,25 @@ impl PanelRegistry {
         self.instances.get(&mount).is_some_and(|i| matches!(&i.body, PanelBody::Toolbar(t) if t.has_brush_contact()))
     }
 
-    fn toolbars_mut(&mut self) -> impl Iterator<Item = (MountId, &mut ToolbarPanel)> {
-        self.instances.iter_mut().filter_map(|(&mount, i)| match &mut i.body {
-            PanelBody::Toolbar(toolbar) => Some((mount, toolbar.as_mut())), _ => None,
+    pub(crate) fn invalidate_brush_context(&mut self) -> bool {
+        self.instances.iter_mut().fold(false, |changed, (&mount, instance)| changed | match &mut instance.body {
+            PanelBody::Toolbar(toolbar) => toolbar.invalidate_brush_context(),
+            PanelBody::ToolSettings(settings) => settings.dismiss_dynamics(mount, None),
+            _ => false,
         })
     }
-    pub(crate) fn invalidate_toolbar_brush_context(&mut self) -> bool {
-        self.toolbars_mut().fold(false, |changed, (_, toolbar)| changed | toolbar.invalidate_brush_context())
+    pub(crate) fn transient_opener(&self) -> Option<NodeId> {
+        self.instances.iter().find_map(|(&mount, i)| match &i.body {
+            PanelBody::ToolSettings(settings) => settings.dynamics_opener(mount, i.is_primary),
+            _ => None,
+        })
     }
-    pub(crate) fn dismiss_toolbar_preview(&mut self, generation: u64) -> bool {
-        self.toolbars_mut().any(|(mount, toolbar)| toolbar.preview_generation(mount) == generation && toolbar.dismiss_preview())
-    }
-    pub(crate) fn dismiss_toolbar_previews(&mut self) -> bool {
-        self.toolbars_mut().fold(false, |changed, (_, toolbar)| changed | toolbar.dismiss_preview())
+    pub(crate) fn dismiss_transient(&mut self, generation: Option<u64>) -> bool {
+        self.instances.iter_mut().fold(false, |changed, (&mount, instance)| changed | match &mut instance.body {
+            PanelBody::Toolbar(toolbar) if generation.is_none_or(|g| g == toolbar.preview_generation(mount)) => toolbar.dismiss_preview(),
+            PanelBody::ToolSettings(settings) => settings.dismiss_dynamics(mount, generation),
+            _ => false,
+        })
     }
 
     fn layers(&self, mount: MountId) -> Option<&LayersPanel> {
@@ -910,7 +916,7 @@ pub fn handle_slider_group_pointer(
             id, track: track_offset.translate(hit_rect.x, hit_rect.y),
             vertical: *vertical, value: match id {
                 SliderId::ToolSetting(name) => ctx.snapshot
-                    .and_then(|s| s.brush.tool_settings.iter().find(|field| field.id == *name))
+                    .and_then(|s| s.brush.setting(name))
                     .map_or(*value, |field| field.value),
                 _ => *value,
             }, meta: numeric,

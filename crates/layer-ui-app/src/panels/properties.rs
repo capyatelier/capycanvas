@@ -14,7 +14,8 @@ use layer_ui_kit::components::charts::{
     CurvePlotSpec, paint_curve_plot,
     visit_property_controls, PropertyPanelLayout, PropertyControlRects, paint_property_toggle,
 };
-use layer_ui_kit::components::controls::TextRole;
+use layer_ui_kit::components::controls::{TextRole, ToolNumberStyle};
+use super::tool_settings::BoundNumber;
 
 use crate::SliderId;
 use crate::a11y::CURVE_PLOT_BASE;
@@ -42,7 +43,7 @@ pub struct PropertiesPanel {
     pub(crate) scroll: ScrollView,
     curve_drag: Option<CurveDrag>,
     gradient: super::gradient::GradientEditor,
-    numbers: NumericPanelControls,
+    pub(super) numbers: NumericPanelControls,
 }
 
 impl PropertiesPanel {
@@ -116,7 +117,7 @@ impl PanelModule for PropertiesPanel {
 
             let mut curve_seq = 0;
             visit_property_controls(props, &m, layout.controls, |_, control, row, section| {
-                let rects = PropertyControlRects::compute(row, control, &m);
+                let rects = PropertyControlRects::compute(row, control, &m, layout.choice_label_width);
                 let (row_enabled, label) = (props.enabled && !control.disabled && props.layer.is_some(), control.label.as_str());
                 if let Some((sec, rect)) = section {
                     ctx.text(rect, sec, TextRole::SectionHeading, TextAlign::Start);
@@ -129,7 +130,7 @@ impl PanelModule for PropertiesPanel {
                     PropertyKind::Number { numeric } => {
                         let value = match control.value { EffectValue::Number(v) => v, _ => 0.0 };
                         let id = if control.key == "opacity" { SliderId::LayerOpacity(layer_id) } else { SliderId::LayerProperty { layer: layer_id, key: control.key.clone() } };
-                        ctx.numeric_slider(id, Some(label), numeric, value, rects.primary, row_enabled);
+                        self.numbers.paint_number(ctx, rects.primary, BoundNumber { id, label, numeric, value, style: ToolNumberStyle::Panel, dynamics: None, enabled: row_enabled });
                     }
                     PropertyKind::Toggle => {
                         let on = matches!(control.value, EffectValue::Toggle(true));

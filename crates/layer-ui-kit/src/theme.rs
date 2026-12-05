@@ -952,8 +952,8 @@ impl SliderCatalog for CapyTheme {
                 s.track_filled = neutral_fill;
                 s.track_border = Border::NONE;
                 s.thumb_diameter = 0.0;
-                s.label_text = t.caption;
-                s.readout_text = t.sm;
+                s.label_text = t.body;
+                s.readout_text = t.body;
             }
         }
         s

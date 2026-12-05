@@ -100,6 +100,9 @@ pub struct SpliceOffsets {
     pub scroll: ScrollOffset,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PaintPosition { pub commands: usize, pub hits: usize }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RetainedSubtree<T, O> {
     pub revision: u64,
@@ -110,6 +113,7 @@ pub struct RetainedSubtree<T, O> {
     transforms: Vec<SubtreeTransform>,
     pub(crate) hits: Vec<HitEntry<T>>,
     hit_owners: Vec<O>,
+    pub(crate) overlays: Vec<std::ops::Range<PaintPosition>>,
     distinct_hit_owners: Vec<O>,
     still_backdrops: Vec<StillBackdropRect>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
@@ -128,7 +132,7 @@ impl<T, O> Default for RetainedSubtree<T, O> {
         Self {
             revision: 0, root_transform: None,
             commands: Vec::new(), clips: Vec::new(), scrolls: Vec::new(), transforms: Vec::new(),
-            hits: Vec::new(), hit_owners: Vec::new(), distinct_hit_owners: Vec::new(),
+            hits: Vec::new(), hit_owners: Vec::new(), overlays: Vec::new(), distinct_hit_owners: Vec::new(),
             still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(),
             interactive_targets: Vec::new(),
@@ -161,6 +165,7 @@ pub struct SubtreeBuilder<T, O> {
     pub scrolls: ScrollTree,
     pub hits: HitRegistry<T>,
     hit_owners: Vec<O>,
+    pub(crate) overlays: Vec<std::ops::Range<PaintPosition>>,
     pub interaction: InteractionSnapshot<O, T>,
     pub transforms: Vec<SubtreeTransform>,
     pub still_backdrops: Vec<StillBackdropRect>,
@@ -184,7 +189,7 @@ impl<T, O> SubtreeBuilder<T, O> {
         Self {
             list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale),
             clips: ClipTree::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(),
-            hit_owners: Vec::new(), interaction, transforms: Vec::new(),
+            hit_owners: Vec::new(), overlays: Vec::new(), interaction, transforms: Vec::new(),
             still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(),
             interactive_targets: Vec::new(),
@@ -350,7 +355,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             revision, root_transform, commands: self.list.commands,
             clips: self.clips.nodes().to_vec(), scrolls: self.scrolls.nodes().to_vec(),
             transforms: self.transforms, hits: self.hits.drain_entries(),
-            hit_owners: self.hit_owners, distinct_hit_owners,
+            hit_owners: self.hit_owners, overlays: self.overlays, distinct_hit_owners,
             still_backdrops: self.still_backdrops,
             a11y_nodes: self.a11y_nodes, a11y_focus: self.a11y_focus,
             focus_entries: self.focus_entries,
@@ -495,19 +500,40 @@ impl<T, O> RetainedSubtree<T, O> {
         }
         let clip = target.clips.splice(&self.clips);
         let scroll = target.scrolls.splice(&self.scrolls);
-        for cmd in &self.commands {
-            target.list.push(rebase_draw_cmd_clip(cmd, clip));
+        let offsets = SpliceOffsets { clip, scroll };
+        let mut start = PaintPosition::default();
+        let mut fallback_owner = fallback_owner;
+        for range in &self.overlays {
+            self.splice_paint(start..range.start, offsets, live_translation, target, &mut fallback_owner);
+            start = range.end;
         }
-        target.hits.splice_entries(
-            &self.hits, &self.hit_owners, live_translation, scroll, fallback_owner,
-        );
+        let end = PaintPosition { commands: self.commands.len(), hits: self.hits.len() };
+        self.splice_paint(start..end, offsets, live_translation, target, &mut fallback_owner);
         for bd in &self.still_backdrops {
             target.still_backdrops.push(StillBackdropRect {
                 rect: bd.rect.translate(live_translation[0], live_translation[1]),
                 radii: bd.radii,
             });
         }
-        SpliceOffsets { clip, scroll }
+        offsets
+    }
+
+    pub(crate) fn splice_overlays(&self, offsets: SpliceOffsets, translation: [f32; 2],
+        target: &mut SubtreeSpliceTarget<'_, T, O>, mut fallback_owner: impl FnMut(&T) -> O,
+    ) where T: Clone, O: Clone {
+        for range in &self.overlays {
+            self.splice_paint(range.clone(), offsets, translation, target, &mut fallback_owner);
+        }
+    }
+
+    fn splice_paint(&self, items: std::ops::Range<PaintPosition>, offsets: SpliceOffsets, translation: [f32; 2],
+        target: &mut SubtreeSpliceTarget<'_, T, O>, fallback_owner: impl FnMut(&T) -> O,
+    ) where T: Clone, O: Clone {
+        for cmd in &self.commands[items.start.commands..items.end.commands] {
+            target.list.push(rebase_draw_cmd_clip(cmd, offsets.clip));
+        }
+        let hits = items.start.hits..items.end.hits;
+        target.hits.splice_entries(&self.hits[hits.clone()], &self.hit_owners[hits], translation, offsets.scroll, fallback_owner);
     }
 }
 

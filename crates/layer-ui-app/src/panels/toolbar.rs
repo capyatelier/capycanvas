@@ -207,7 +207,7 @@ impl ToolbarPanel {
     ) -> Option<Rect> {
         let m = ctx.theme.metrics;
         let more_r = place_tool_options(&ctx.snapshot.brush.tool_options, style, axis, rect, &m,
-            |row, r, field| self.controls.paint_field(ctx, Some(tile_id), row, r, field, None));
+            |row, r, field| { self.controls.paint_field(ctx, Some(tile_id), row, r, field, None); });
         if more_r.is_empty() { return None; }
         let part = PanelPart::ToolbarTile { tile_id, control: ToolbarControl::ToolOptions { style } };
         let more_node = ctx.scoped_node(toolbar_tile_node_id(panel, tile_id));
@@ -313,7 +313,7 @@ fn paint_brush_wedge_tile(
     }
     .paint(&mut ctx.paint, ctx.theme);
     ctx.record(ElementKind::Slider, rect, Some(compact.as_str()));
-    ctx.bind_slider(slider_id, thumb_tx, geom.travel_rect, geom.vertical, Some(geom.track_rect), None, &numeric, value);
+    ctx.bind_slider(slider_id, thumb_tx, geom.travel_rect, geom.vertical, Some(geom.track_rect), geom.track_rect, &numeric, value);
     if geom.show_value && !geom.cap_rect.is_empty() {
         bind_panel_button(ctx, geom.cap_rect, cap_key, None, title.as_ref(),
             PanelButtonOptions { author_id: Some("toolbar-slider-readout"), ..Default::default() });
@@ -340,26 +340,24 @@ fn paint_preview_overlay(
     let bm_key = hash_key((9u8, tile_id));
     let bm_state = ctx.interaction_for_action(bm_key, None);
     let vp = Rect::from_size(ctx.viewport);
-    let old_clip = ctx.paint.clip.take();
-    if let Some(pl) = paint_brush_slider_preview(&mut ctx.paint, ctx.theme, &BrushSliderPreviewSpec {
-        control, tile_style, axis, value, handle_rect, strip_rect, viewport: vp,
-        stamp_texture: stamp, bookmarked,
-        bookmark_state: bm_state, localizer: &ctx.snapshot.settings.localization,
-    }) {
-        ctx.paint.record_damage(strip_rect);
-        ctx.paint.record_damage(pl.card_rect);
-        ctx.output.toolbar_transient = Some(ctk_scene::NonmodalTransient { generation, opener, bounds: pl.card_rect });
-        ctx.push_part_raw_cursor(pl.card_rect, CursorIcon::Default, None,
-            PanelPart::Local { key: BRUSH_PREVIEW_KEY });
-        let old_visible = std::mem::replace(&mut ctx.panel_clip, vp);
-        let label = ctx.snapshot.settings.localization.text(if bookmarked {
-            MessageId::WORKSPACE_TOOLBAR_REMOVE_BOOKMARK
-        } else { MessageId::WORKSPACE_TOOLBAR_BOOKMARK_VALUE });
-        bind_panel_button(ctx, pl.bookmark_rect, bm_key, UiAction::ToggleSliderBookmark { control },
-            label.as_ref(), PanelButtonOptions { author_id: Some("slider-bookmark"), ..Default::default() });
-        ctx.panel_clip = old_visible;
-    }
-    ctx.paint.clip = old_clip;
+    ctx.with_overlay(|ctx| {
+        if let Some(pl) = paint_brush_slider_preview(&mut ctx.paint, ctx.theme, &BrushSliderPreviewSpec {
+            control, tile_style, axis, value, handle_rect, strip_rect, viewport: vp,
+            stamp_texture: stamp, bookmarked,
+            bookmark_state: bm_state, localizer: &ctx.snapshot.settings.localization,
+        }) {
+            ctx.paint.record_damage(strip_rect);
+            ctx.paint.record_damage(pl.card_rect);
+            ctx.output.panel_transient = Some(ctk_scene::NonmodalTransient { generation, opener, bounds: pl.card_rect });
+            ctx.push_part_raw_cursor(pl.card_rect, CursorIcon::Default, None,
+                PanelPart::Local { key: BRUSH_PREVIEW_KEY });
+            let label = ctx.snapshot.settings.localization.text(if bookmarked {
+                MessageId::WORKSPACE_TOOLBAR_REMOVE_BOOKMARK
+            } else { MessageId::WORKSPACE_TOOLBAR_BOOKMARK_VALUE });
+            bind_panel_button(ctx, pl.bookmark_rect, bm_key, UiAction::ToggleSliderBookmark { control },
+                label.as_ref(), PanelButtonOptions { author_id: Some("slider-bookmark"), ..Default::default() });
+        }
+    });
 }
 
 pub(crate) fn toolbar_tile_label(ctrl: ToolbarControl, snap: &UiSnapshot, loc: &Localizer) -> String {
@@ -501,8 +499,8 @@ mod tests {
         assert!(!transient.scene.hit_regions.opaque_at(canvas), "nonmodal preview must not steal canvas");
         let receipt = transient.scene.hit_regions.1.expect("nonmodal transient receipt");
         assert!(!receipt.contains(canvas));
-        assert!(host.dismiss_toolbar_preview(receipt.generation));
-        assert!(!host.dismiss_toolbar_preview(receipt.generation));
+        assert!(host.dismiss_panel_transient(receipt.generation));
+        assert!(!host.dismiss_panel_transient(receipt.generation));
         let settled = host.build_scene([1440.0, 900.0], 1.0, Some(true), 614_000_000);
         assert!(!settled.panels.requested_toolbar_stamp);
         assert!(!settled.scene.hit_regions.opaque_at(canvas));
@@ -510,7 +508,7 @@ mod tests {
         host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pos, [1440.0, 900.0], 616_000_000));
         let reopened = host.build_scene([1440.0, 900.0], 1.0, Some(true), 616_000_001);
         assert_ne!(reopened.scene.hit_regions.1.unwrap().generation, receipt.generation);
-        assert!(!host.dismiss_toolbar_preview(receipt.generation), "old presented receipt cannot dismiss a new popup");
+        assert!(!host.dismiss_panel_transient(receipt.generation), "old presented receipt cannot dismiss a new popup");
         let escape = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() }, 617_000_000);
         assert!(escape.consumed && escape.needs_rebuild);
         assert!(!host.build_scene([1440.0, 900.0], 1.0, Some(true), 618_000_000).panels.requested_toolbar_stamp);

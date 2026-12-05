@@ -63,7 +63,7 @@ pub struct PanelRenderOutput {
     pub requested_thumbnails: Vec<(u64, u64, bool)>,
     pub requested_brush_swatches: Vec<u32>,
     pub requested_toolbar_stamp: bool,
-    pub(crate) toolbar_transient: Option<ctk_scene::NonmodalTransient>,
+    pub(crate) panel_transient: Option<ctk_scene::NonmodalTransient>,
     pub requested_filter_previews: Vec<std::sync::Arc<str>>,
     pub waveform_request: Option<layer_ui::snapshot::WaveformRequest>,
     pub navigator_overviews: Vec<NavigatorOverviewSpec>,
@@ -82,7 +82,7 @@ impl PanelRenderOutput {
         self.requested_thumbnails.extend_from_slice(&other.requested_thumbnails);
         self.requested_brush_swatches.extend_from_slice(&other.requested_brush_swatches);
         self.requested_toolbar_stamp |= other.requested_toolbar_stamp;
-        if let Some(receipt) = other.toolbar_transient { self.toolbar_transient = Some(receipt.translated(dx, dy)); }
+        if let Some(receipt) = other.panel_transient { self.panel_transient = Some(receipt.translated(dx, dy)); }
         for id in &other.requested_filter_previews {
             if !self.requested_filter_previews.contains(id) { self.requested_filter_previews.push(id.clone()); }
         }
@@ -291,14 +291,10 @@ impl<'a> PanelContentContext<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn bind_slider(
         &mut self, id: SliderId, tx: TransformId, track: Rect, vertical: bool,
-        hit_rect: Option<Rect>, readout_rect: Option<Rect>, numeric: &NumericControl, value: f32,
-    ) {
-        let Some(rect) = hit_rect.filter(|_| self.paint.interactive) else { return };
+        hit_rect: Option<Rect>, accessible_track: Rect, numeric: &NumericControl, value: f32,
+    ) -> Option<LocalHit> {
+        let rect = hit_rect.filter(|_| self.paint.interactive)?;
         let (sy, scroll_id) = (self.paint.scroll_y(), self.paint.active_scroll().map(|s| s.scroll_id));
-        let a11y_track = match id {
-            SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_) => rect,
-            _ => track,
-        };
         let node = self.scoped_node(slider_node_id(self.panel, &id));
         let cursor = match id {
             SliderId::ToolSetting(_) | SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_) => CursorIcon::Default,
@@ -309,17 +305,20 @@ impl<'a> PanelContentContext<'a> {
             id: id.clone(), tx, track_offset: track.translate(-rect.x, -rect.y), vertical, numeric: numeric.clone(), value,
         };
         let hit = self.register_part(part);
-        if let Some(bounds) = readout_rect && self.declares_a11y() {
-            let input = self.scoped_node(slider_input_node_id(self.panel, &id));
-            self.declare_numeric(input, &id, numeric, value, bounds, NumericNode::Readout(hit));
-        }
-        self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Slider { track: a11y_track, hit, index: 0 });
-        if matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_)) {
+        self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Slider { track: accessible_track, hit, index: 0 });
+        if matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::Layers | Panel::Properties) {
             self.register_focus(node, hit, MountedFocus::Numeric);
         }
         self.paint.hit_raw_cursor(rect.translate(0.0, -sy), scroll_id, cursor, hit);
+        Some(hit)
     }
-    pub fn bind_numeric_readout(&mut self, node: NodeId, part: PanelPart, rect: Rect, editing: bool) -> LocalHit {
+    pub fn bind_number_input(&mut self, id: &SliderId, numeric: &NumericControl, value: f32, rect: Rect, editing: bool) {
+        let node = self.scoped_node(slider_input_node_id(self.panel, id));
+        let part = PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value };
+        let hit = self.bind_numeric_readout(node, part, rect, editing);
+        self.declare_numeric(node, id, numeric, value, rect, NumericNode::Readout(hit));
+    }
+    fn bind_numeric_readout(&mut self, node: NodeId, part: PanelPart, rect: Rect, editing: bool) -> LocalHit {
         let hit = self.register_part(part);
         self.register_focus(node, hit, if editing { MountedFocus::NumericText } else { MountedFocus::Numeric });
         self.paint.hit_cursor(rect, if editing { CursorIcon::Text } else { CursorIcon::NsResize }, hit);
@@ -376,6 +375,14 @@ impl<'a> PanelContentContext<'a> {
     pub fn visible_clip(&self) -> Rect {
         self.paint.active_scroll().map_or(self.panel_clip, |scroll| scroll.viewport)
     }
+    pub fn with_overlay(&mut self, paint: impl FnOnce(&mut Self)) {
+        let scope = self.paint.begin_overlay();
+        let clip = std::mem::replace(&mut self.panel_clip, Rect::from_size(self.viewport));
+        paint(self);
+        self.panel_clip = clip;
+        self.paint.end_overlay(scope);
+    }
+
     pub fn with_scroll<R>(
         &mut self, viewport: Rect, content_height: f32, f: impl FnOnce(&mut Self, ScrollScope) -> R,
     ) -> R {
@@ -427,20 +434,23 @@ impl<'a> PanelContentContext<'a> {
         let (pool, key) = (self.allocator, PropertyTarget::SliderThumb(self.panel_mount, id.clone()));
         let slider = PanelSliderDraw { label, readout: &readout, fill, rect, state: state.with(Interaction::DISABLED, !enabled) };
         let layout = self.with_inventory(|paint, theme, record| slider.paint(paint, theme, pool, key, record));
-        self.bind_slider(id, layout.thumb, layout.track, false, enabled.then_some(rect), Some(layout.readout), numeric, value);
+        if let Some(hit) = self.bind_slider(id.clone(), layout.thumb, layout.track, false, enabled.then_some(rect), layout.track, numeric, value) {
+            let input = self.scoped_node(slider_input_node_id(self.panel, &id));
+            self.declare_numeric(input, &id, numeric, value, layout.readout, NumericNode::Readout(hit));
+        }
     }
 }
 
 fn slider_presentation(id: &SliderId, snap: &UiSnapshot) -> (String, String, bool) {
     let text = |key| snap.settings.localization.text(key).to_string();
     match id {
-        SliderId::ToolSetting(name) => (format!("tool-setting-{name}"), snap.brush.tool_settings.iter().find(|setting| setting.id == *name)
+        SliderId::ToolSetting(name) => (format!("tool-setting-{name}"), snap.brush.setting(name)
             .map_or_else(|| (*name).to_owned(), |setting| setting.label.to_string()), true),
         SliderId::LayerOpacity(_) => ("layer-opacity".into(), text(MessageId::RESOURCES_OPACITY), true),
         SliderId::ToolbarSize(tool) => (format!("toolbar-size-{tool}"), text(MessageId::WORKSPACE_CONTROL_BRUSH_SIZE), false),
         SliderId::ToolbarStrength(tool) => (format!("toolbar-strength-{tool}"), text(MessageId::WORKSPACE_CONTROL_BRUSH_OPACITY), false),
         SliderId::LayerProperty { key, .. } => (format!("layer-property-{key}"), snap.document.layer_properties.controls.iter()
-            .find(|control| control.key == *key).map_or_else(|| key.clone(), |control| control.label.clone()), false),
+            .find(|control| control.key == *key).map_or_else(|| key.clone(), |control| control.label.clone()), true),
         SliderId::GradientPosition { target, .. } => {
             let prefix = match target { layer_ui::GradientDestination::Tool { .. } => "gradient".into(), layer_ui::GradientDestination::Effect { key, .. } => format!("gradient-{key}") };
             (format!("{prefix}-position"), text(MessageId::TOOL_CONTROL_GROUP_POSITION), true)

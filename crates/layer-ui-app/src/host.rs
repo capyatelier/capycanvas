@@ -515,12 +515,12 @@ impl WorkspaceHost {
     pub fn set_window_chrome(&mut self, chrome: WindowChromeState) -> bool {
         self.state.set_window_chrome(&mut self.components, chrome)
     }
-    pub fn dismiss_toolbar_preview(&mut self, generation: u64) -> bool {
-        self.state.panels.dismiss_toolbar_preview(generation)
+    pub fn dismiss_panel_transient(&mut self, generation: u64) -> bool {
+        self.state.panels.dismiss_transient(Some(generation))
     }
     pub fn dismiss_all_popups(&mut self) -> bool {
         let changed = self.state.dismiss_all_popups(&mut self.components)
-            | self.state.panels.dismiss_toolbar_previews();
+            | self.state.panels.dismiss_transient(None);
         if changed { self.reconcile_closed_menu(&mut WindowOutcome::default()); }
         changed
     }
@@ -816,8 +816,14 @@ impl WorkspaceHost {
             ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut win, |s| CapyEventCtx::new(s, &[], node, now_ns));
             return self.finish_outcome(win, now_ns);
         }
-        if escape && self.state.panels.dismiss_toolbar_previews() {
-            return UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() };
+        if escape {
+            if let Some(owner) = focused && !priority.contains(&focused) && self.focused_panel_editor().is_some()
+                && let Some(out) = self.route_key(owner, key, phase, now_ns) { return out; }
+            let opener = self.state.panels.transient_opener();
+            if self.state.panels.dismiss_transient(None) {
+                if opener.is_some() { self.set_focused_a11y_node_keyboard(opener); }
+                return UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() };
+            }
         }
         if let Some(owner) = focused && !priority.contains(&focused)
             && let Some(out) = self.route_key(owner, key, phase, now_ns) { return out; }
@@ -991,7 +997,7 @@ impl WorkspaceHost {
             self.inputs.release();
         }
         if toolbar_context_changed {
-            toolbar_changed |= self.state.panels.invalidate_toolbar_brush_context();
+            toolbar_changed |= self.state.panels.invalidate_brush_context();
         }
         if self.pending_layer_context.is_some()
             && self.state.snapshot.as_deref().and_then(crate::popup::active_document_id_str) != crate::popup::active_document_id_str(&next)

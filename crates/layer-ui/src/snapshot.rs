@@ -38,6 +38,11 @@ pub struct BrushSnapshot {
 }
 
 impl BrushSnapshot {
+    pub fn setting(&self, id: &str) -> Option<&ToolSetting> {
+        self.tool_settings.iter().find(|s| s.id == id).or_else(|| self.tool_settings.iter()
+            .flat_map(|s| &s.details.dynamics).map(|d| &d.setting).find(|s| s.id == id))
+    }
+
     pub fn tool_panel_settings(&self) -> impl Iterator<Item = &ToolSetting> {
         crate::toolbar_components::tool_panel_settings(&self.tool_settings, self.key_settings.as_deref())
     }

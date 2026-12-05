@@ -136,7 +136,7 @@ fn property_header_rows<'a>(width: f32, m: &CapyMetrics, parts: impl Iterator<It
         };
         let w = desired.min(width);
         if rows == 0 || x > 0.0 && x + w > width { x = 0.0; rows += 1; }
-        visit(part, Rect::new(x, (rows - 1) as f32 * (m.control_height + m.spacing.md), w, m.control_height));
+        visit(part, Rect::new(x, (rows - 1) as f32 * (m.control_height + m.spacing.sm), w, m.control_height));
         x += w + m.spacing.sm;
     }
     rows
@@ -149,6 +149,7 @@ pub struct PropertyPanelLayout<'a> {
     pub add_filter: Option<Rect>,
     pub actions: Vec<(PropertyHeaderPart<'a>, Rect)>,
     pub controls: Rect,
+    pub choice_label_width: f32,
     pub content_height: f32,
 }
 impl<'a> PropertyPanelLayout<'a> {
@@ -163,20 +164,23 @@ impl<'a> PropertyPanelLayout<'a> {
     }
     pub fn compute(viewport: Rect, props: &'a LayerPropertiesView, m: &CapyMetrics) -> Self {
         let title = Rect::new(viewport.x, viewport.y, viewport.width, m.typography.title.line_height);
-        let type_y = viewport.y + prm::TITLE_ROW_HEIGHT;
+        let type_y = title.max_y() + m.spacing.sm;
         let width = if props.add_filter.is_some() {
             (viewport.width * prm::ADD_FILTER_WIDTH_RATIO).clamp(prm::ADD_FILTER_MIN_WIDTH, prm::ADD_FILTER_MAX_WIDTH)
         } else { 0. };
         let layer_type = (!props.layer_type.is_empty()).then(|| Rect::new(viewport.x, type_y + m.spacing.pad_compact,
             (viewport.width - width - m.spacing.md).max(prm::LAYER_TYPE_MIN_WIDTH), m.typography.header.line_height));
         let add_filter = props.add_filter.as_ref().map(|_| Rect::new(viewport.max_x() - width, type_y, width, m.control_height));
-        let row_step = m.control_height + m.spacing.md;
+        let row_step = m.control_height + m.spacing.sm;
         let actions_y = type_y + if layer_type.is_some() || add_filter.is_some() { row_step } else { 0. };
         let mut actions = Vec::new();
         let action_rows = property_header_rows(viewport.width, m, props.header_parts(), |part, r| actions.push((part, r.translate(viewport.x, actions_y))));
         let controls = Rect::new(viewport.x, actions_y + action_rows as f32 * row_step, viewport.width, 0.);
         let content_height = properties_content_height(props, m, action_rows).max(viewport.height);
-        Self { viewport, title, layer_type, add_filter, actions, controls, content_height }
+        let choice_label_width = props.controls.iter().filter(|c| matches!(c.kind, PropertyKind::Choice { .. }))
+            .map(|c| super::controls::measure_text_width_shared(&c.label, m.typography.body).ceil())
+            .fold(0., f32::max).min((viewport.width - m.control_height - m.spacing.sm).max(0.));
+        Self { viewport, title, layer_type, add_filter, actions, controls, choice_label_width, content_height }
     }
 }
 
@@ -186,15 +190,16 @@ pub struct PropertyControlRects {
     pub secondary: Option<Rect>,
 }
 impl PropertyControlRects {
-    pub fn compute(row: Rect, control: &layer_ui::PropertyControl, m: &CapyMetrics) -> Self {
+    pub fn compute(row: Rect, control: &layer_ui::PropertyControl, m: &CapyMetrics, choice_label_width: f32) -> Self {
         let label = |width| Rect::new(row.x, row.y + m.spacing.md, width, m.typography.label.line_height);
         let (label, primary, secondary) = match &control.kind {
-            PropertyKind::Number { .. } => (Rect::ZERO, Rect::new(row.x, row.y, row.width, prm::NUMBER_ROW_HEIGHT), None),
+            PropertyKind::Number { .. } => (Rect::ZERO, Rect::new(row.x, row.y, row.width, layer_ui::PANEL_CONTROL_METRICS.slider_height), None),
             PropertyKind::Toggle => (label((row.width - prm::TOGGLE_TRAIL_RESERVE).max(prm::TOGGLE_LABEL_MIN_WIDTH)),
                 properties_toggle_rect(row.max_x(), row.y, m), None),
             PropertyKind::Choice { .. } => {
-                let w = (row.width * prm::CHOICE_LABEL_RATIO).clamp(prm::CHOICE_LABEL_MIN_WIDTH, prm::CHOICE_LABEL_MAX_WIDTH);
-                (label(w), Rect::new(row.x + w + m.spacing.sm, row.y, (row.width - w - m.spacing.sm).max(prm::CHOICE_MENU_MIN_WIDTH), m.control_height), None)
+                let w = choice_label_width;
+                (Rect::new(row.x, row.y, w, m.control_height), Rect::new(row.x + w + m.spacing.sm, row.y,
+                    (row.width - w - m.spacing.sm).max(0.), m.control_height), None)
             }
             PropertyKind::Color { .. } => {
                 let swatch = properties_swatch_rect(row.max_x(), row.y, m);
@@ -216,10 +221,10 @@ impl PropertyControlRects {
 
 pub fn properties_control_height(kind: &PropertyKind, m: &CapyMetrics) -> f32 {
     match kind {
-        PropertyKind::Number { .. } => prm::NUMBER_ROW_HEIGHT + m.spacing.sm,
+        PropertyKind::Number { .. } => layer_ui::PANEL_CONTROL_METRICS.slider_height + m.spacing.sm,
         PropertyKind::Curve => prm::CURVE_ROW_HEIGHT,
         PropertyKind::Gradient => super::controls::gradient_editor_height(m),
-        _ => m.control_height + m.spacing.md,
+        _ => m.control_height + m.spacing.sm,
     }
 }
 
@@ -245,7 +250,7 @@ pub fn visit_property_controls(
 
 fn properties_content_height(props: &LayerPropertiesView, m: &CapyMetrics, action_rows: usize) -> f32 {
     let has_type = !props.layer_type.is_empty() || props.add_filter.is_some();
-    prm::TITLE_ROW_HEIGHT + (m.control_height + m.spacing.md) * (usize::from(has_type) + action_rows) as f32
+    m.typography.title.line_height + m.spacing.sm + (m.control_height + m.spacing.sm) * (usize::from(has_type) + action_rows) as f32
         + visit_property_controls(props, m, Rect::ZERO, |_, _, _, _| {})
         + prm::CONTENT_BOTTOM_PAD
 }
@@ -2266,7 +2271,7 @@ mod tests {
         assert_eq!(rows[3].y, rows[2].max_y() + prm::SECTION_HEIGHT);
         assert_eq!(rows[3].max_y() - rect.y, extent);
         assert_eq!(properties_content_height(&props, m, 2),
-            prm::TITLE_ROW_HEIGHT + 2. * (m.control_height + m.spacing.md) + extent + prm::CONTENT_BOTTOM_PAD);
+            m.typography.title.line_height + m.spacing.sm + 2. * (m.control_height + m.spacing.sm) + extent + prm::CONTENT_BOTTOM_PAD);
     }
 
     struct TestComp<F>(Option<F>);

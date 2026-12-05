@@ -2182,6 +2182,42 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
 }
 
 #[test]
+fn retained_overlays_paint_and_hit_above_later_siblings() {
+    struct Surface(u8);
+    impl crate::Component for Surface {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { self.0 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
+            let panel = Rect::new(0., 0., 80., 40.);
+            if self.0 == 1 {
+                out.with_clip(Rect::new(0., 0., 5., 5.), Radii::ZERO, |out| {
+                    let scope = out.begin_overlay();
+                    out.declare(Rect::new(20., 0., 20., 40.)).fill(ctk_scene::Color::WHITE).hit(3).finish();
+                    out.end_overlay(scope);
+                });
+            }
+            out.declare(panel).fill(ctk_scene::Color::rgba(0., 0., 0., 1.)).hit(self.0).finish();
+        }
+    }
+    let mut components = crate::Components::new();
+    components.push(Surface(1));
+    components.push(Surface(2));
+    for _ in 0..2 {
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [80., 40.], 1., 0.);
+        components.build_scene(&(), [80., 40.], 1., &mut assembly.splice_target());
+        assert!(matches!(assembly.list.commands.last(), Some(ctk_scene::DrawCmd::QuadSdf { rect, clip: None, .. })
+            if *rect == Rect::new(20., 0., 20., 40.)));
+        let hit = |point| assembly.hits.hit_test_owned(point).map(|(_, owner, target, _)| (owner, *target));
+        assert_eq!(hit([30., 20.]), Some((1, 3)));
+        assert_eq!(hit([70., 20.]), Some((2, 2)));
+    }
+}
+
+#[test]
 fn hover_rebuilds_only_component_that_reads_interaction_and_ignores_empty_space() {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     enum HoverKey { Left, Right }

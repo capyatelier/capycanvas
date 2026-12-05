@@ -18,7 +18,7 @@ use crate::hit::in_scroll_hit_range;
 use crate::interaction::Interaction;
 use crate::layout::ScrollExtent;
 use crate::mount::{MountId, MountRegistry};
-use crate::retained::{SubtreeBuilder, SubtreeTransform};
+use crate::retained::{PaintPosition, SubtreeBuilder, SubtreeTransform};
 use crate::style::motion::TransitionResolver;
 use crate::style::{
     Border, CachedTextMeasurer, FocusRing, GlassSurfaceStyle, ScrollbarCatalog, Shadow,
@@ -64,6 +64,11 @@ pub struct GlassArcSpec {
     pub center: [f32; 2], pub radius: f32, pub thickness: f32,
     pub start_angle: f32, pub sweep_angle: f32,
     pub round_caps: bool, pub align: StrokeAlign, pub tint: Color, pub mode: GlassMode,
+}
+
+pub struct OverlayScope {
+    start: PaintPosition,
+    clip: Option<ClipId>,
 }
 
 pub struct PaintCtx<'a, T = (), O = ()> {
@@ -318,6 +323,24 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     ) -> TransformId {
         let offset = slider_thumb_offset(track, vertical, fill);
         self.alloc_transform(pool, key, offset, [1.0, 1.0])
+    }
+
+    fn paint_position(&self) -> PaintPosition {
+        PaintPosition { commands: self.out.list.commands.len(), hits: self.out.hits.len() }
+    }
+
+    pub fn begin_overlay(&mut self) -> OverlayScope {
+        OverlayScope { start: self.paint_position(), clip: self.clip.take() }
+    }
+
+    pub fn end_overlay(&mut self, scope: OverlayScope) {
+        self.clip = scope.clip;
+        let end = self.paint_position();
+        if scope.start == end { return; }
+        while self.out.overlays.last().is_some_and(|r| r.start.commands >= scope.start.commands && r.start.hits >= scope.start.hits) {
+            self.out.overlays.pop();
+        }
+        self.out.overlays.push(scope.start..end);
     }
 
     pub fn with_transform<R>(&mut self, tx: TransformId, f: impl FnOnce(&mut Self) -> R) -> R {

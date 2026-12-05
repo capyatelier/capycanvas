@@ -976,7 +976,7 @@ impl CtkApp for CapyCtkApp {
                 AppDirty { rebuild: changed && slot == PopupSlot::Menu, a11y: changed }.into()
             }
             AppInput::TransientDismissed { generation, .. } => {
-                let changed = self.host.dismiss_toolbar_preview(generation);
+                let changed = self.host.dismiss_panel_transient(generation);
                 AppDirty { rebuild: changed, a11y: changed }.into()
             }
             AppInput::ContentFocus { now_ns } => {

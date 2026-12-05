@@ -6,7 +6,7 @@ use ctk::{
 use ctk_scene::{CursorIcon, Radii, Rect, TextAlign};
 use layer_core::{EffectValue, GradientDefinition};
 use layer_ui::{
-    NumericKind, Panel, ToolSetting, UiAction,
+    NumericControl, NumericKind, Panel, UiAction,
 };
 use layer_ui_kit::components::controls::{
     TextRole, ToolChoiceItem, ToolChoices, ToolField, ToolNumberStyle, ToolSettingsList, build_tool_settings_rows,
@@ -51,7 +51,11 @@ pub(crate) fn tool_choice_menu<'a>(label: &str, items: impl Iterator<Item = Tool
     }).collect()] })
 }
 
+const DYNAMICS_SURFACE: u64 = 0x7072_6573_7375_7265;
+
 pub struct ToolSettingsPanel {
+    dynamics: Option<&'static str>,
+    dynamics_serial: u64,
     pub(crate) sliders: AppSliderGroup,
     pub(crate) scroll: ScrollView,
     controls: NumericPanelControls,
@@ -61,13 +65,31 @@ pub struct ToolSettingsPanel {
 impl ToolSettingsPanel {
     pub fn new(scroll_key: ScrollAreaKey, secondary: Option<ctk::MountId>) -> Self {
         Self {
+            dynamics: None, dynamics_serial: 0,
             sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::ToolSetting(_) | SliderId::GradientPosition { target: layer_ui::GradientDestination::Tool { .. }, .. })).with_hold_precision(),
             scroll: ScrollView::new(scroll_key),
             controls: NumericPanelControls::new(Panel::ToolSettings, secondary), gradient: Default::default(),
         }
     }
 
+    pub(super) fn dynamics_opener(&self, mount: ctk::MountId, primary: bool) -> Option<accesskit::NodeId> {
+        let key = PanelPartKey::Local(hash_key(("tool-setting-inputs", SliderId::ToolSetting(self.dynamics?))));
+        let node = crate::panel_ctx::panel_button_base_node(Panel::ToolSettings, &key)?;
+        Some(crate::panel_ctx::scoped_panel_node((!primary).then_some(mount), node))
+    }
 
+    fn generation(&self, mount: ctk::MountId) -> u64 { hash_key((mount, self.dynamics_serial)) }
+
+    pub(super) fn dismiss_dynamics(&mut self, mount: ctk::MountId, generation: Option<u64>) -> bool {
+        generation.is_none_or(|g| g == self.generation(mount)) && self.close_dynamics()
+    }
+
+    fn close_dynamics(&mut self) -> bool {
+        if self.dynamics.take().is_none() { return false; }
+        self.dynamics_serial = self.dynamics_serial.wrapping_add(1);
+        let _ = self.controls.state.cancel();
+        true
+    }
 }
 
 pub(super) fn content_height(snapshot: &layer_ui::UiSnapshot, width: f32, metrics: &layer_ui_kit::CapyMetrics) -> f32 {
@@ -82,12 +104,11 @@ pub(super) fn content_height(snapshot: &layer_ui::UiSnapshot, width: f32, metric
 }
 
 impl PanelModule for ToolSettingsPanel {
-    fn extra_revision(&self) -> u64 { self.controls.revision }
+    fn extra_revision(&self) -> u64 { self.controls.revision.wrapping_add(self.dynamics_serial) }
     fn has_extra_interaction(&self) -> bool { self.controls.state.has_active_drag() || self.gradient.dragging() }
     fn held_key(&self, node: accesskit::NodeId) -> Option<&ctk::HeldKey> { self.gradient.held_key(node) }
     fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::InlineTextEditor> { self.controls.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
-
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let Some(viewport) = ToolSettingsList::viewport(body) else { return };
@@ -107,46 +128,116 @@ impl PanelModule for ToolSettingsPanel {
         let brush_changed = ctx.snapshot.brush.tool_set.subtools.iter().any(|i| i.selected && i.changed)
             || ctx.snapshot.brush.tool_panels.tools.subtools.iter().any(|i| i.selected && i.changed);
 
-        ctx.with_scroll(viewport, rows.height(), |ctx, scope| {
-            rows.fields(viewport, scope.offset_y, &m, brush_changed, |idx, r, field|
-                self.controls.paint_field(ctx, None, idx, r, field, Some(&self.gradient)));
+        let opener = ctx.with_scroll(viewport, rows.height(), |ctx, scope| {
+            let mut opener = None;
+            rows.fields(viewport, scope.offset_y, &m, brush_changed, |idx, r, field| {
+                if let Some((id, anchor)) = self.controls.paint_field(ctx, None, idx, r, field, Some(&self.gradient))
+                    && Some(id) == self.dynamics {
+                    let anchor = anchor.translate(0., -scope.offset_y);
+                    if !anchor.intersect(viewport).is_empty() { opener = Some((id, anchor)); }
+                }
+            });
+            opener
         });
+        if let Some((id, anchor)) = opener && let Some(setting) = ctx.snapshot.brush.tool_panel_settings().find(|s| s.id == id) {
+            let loc = &ctx.snapshot.settings.localization;
+            let vp = Rect::from_size(ctx.viewport);
+            ctx.with_overlay(|ctx| {
+                let title = loc.text(layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS);
+                let state = ctx.interaction_for_part(&PanelPartKey::Local(DYNAMICS_SURFACE), None);
+                let popup = layer_ui_kit::components::number_row::PenDynamicsPopover::paint(&mut ctx.paint, ctx.theme,
+                    anchor, vp, &title, setting, state);
+                ctx.paint.record_damage(popup.rect);
+                ctx.output.panel_transient = Some(ctk_scene::NonmodalTransient { generation: self.generation(ctx.panel_mount), opener: anchor, bounds: popup.rect });
+                ctx.push_part_raw_cursor(popup.rect, CursorIcon::Default, None, PanelPart::Local { key: DYNAMICS_SURFACE });
+                for (i, dynamic) in setting.details.dynamics.iter().enumerate() {
+                    let amount = &dynamic.setting;
+                    self.controls.paint_number(ctx, popup.row(i), BoundNumber { id: SliderId::ToolSetting(amount.id), label: &amount.label,
+                        numeric: &amount.numeric, value: amount.value, style: ToolNumberStyle::Inline, dynamics: None, enabled: true });
+                }
+            });
+        }
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
-        self.controls.dispatch(&mut self.sliders, Some(&mut self.scroll), event, |_, e| self.gradient.event(e))
+        if let PanelEvent::Reconcile { snapshot, .. } = &event && self.dynamics.is_some_and(|id|
+            !snapshot.brush.tool_panel_settings().any(|s| s.id == id && !s.details.dynamics.is_empty())) {
+            self.close_dynamics();
+        }
+        if let PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } = &event
+            && let Some(setting) = ctx.snapshot.and_then(|s| s.brush.tool_panel_settings().find(|setting|
+                !setting.details.dynamics.is_empty() && hash_key(("tool-setting-inputs", SliderId::ToolSetting(setting.id))) == *key)) {
+            let same = self.dynamics == Some(setting.id);
+            self.close_dynamics();
+            if !same {
+                self.dynamics = Some(setting.id);
+                self.dynamics_serial = self.dynamics_serial.wrapping_add(1);
+            }
+            return Update::consumed().with_rebuild();
+        }
+        self.controls.dispatch(&mut self.sliders, Some(&mut self.scroll), event, |_, e| match e {
+            PanelEvent::Pointer { part: Some(PanelPart::Local { key: DYNAMICS_SURFACE }), .. } => Some(Update::consumed()),
+            _ => self.gradient.event(e),
+        })
     }
+}
 
+pub(super) struct PendingNumericEvent {
+    blur: Update<AppIntent>,
+    focus: Option<accesskit::NodeId>,
+}
+
+impl PendingNumericEvent {
+    pub fn finish(mut self, handled: Update<AppIntent>) -> Update<AppIntent> {
+        self.blur.merge(handled);
+        if self.blur.consumed && let Some(node) = self.focus { self.blur.push_focus(node); }
+        self.blur
+    }
 }
 
 impl NumericPanelControls {
+    pub(super) fn begin_event(&mut self, sliders: &mut AppSliderGroup, event: &mut PanelEvent<'_, '_>)
+        -> std::ops::ControlFlow<Update<AppIntent>, PendingNumericEvent> {
+        let mut pending = PendingNumericEvent { blur: Update::ignored(), focus: None };
+        if matches!(event, PanelEvent::Pointer { .. }) {
+            if let Some(result) = self.input(sliders, event) { return std::ops::ControlFlow::Break(result); }
+            if let PanelEvent::Pointer { event, part, ctx, .. } = event && event.phase == PointerPhase::Down {
+                if let Some(blur) = self.state.handle_focus_lost() { pending.blur = self.apply(sliders, blur, || ctx.alloc_action_seq()); }
+                if let Some(PanelPart::Slider { id, .. }) = part { pending.focus = Some(self.slider_node(id)); }
+            }
+        }
+        std::ops::ControlFlow::Continue(pending)
+    }
+
     pub(crate) fn dispatch(
         &mut self, sliders: &mut AppSliderGroup, scroll: Option<&mut ScrollView>, mut event: PanelEvent<'_, '_>,
         specific: impl FnOnce(&mut AppSliderGroup, &mut PanelEvent<'_, '_>) -> Option<Update<AppIntent>>,
     ) -> Update<AppIntent> {
-        let mut update = Update::ignored();
-        let mut focus = None;
-        if matches!(event, PanelEvent::Pointer { .. }) {
-            if let Some(result) = self.input(sliders, &mut event) { return result; }
-            if let PanelEvent::Pointer { event, part, ctx, .. } = &mut event && event.phase == PointerPhase::Down {
-                if let Some(blur) = self.state.handle_focus_lost() { update = self.apply(sliders, blur, || ctx.alloc_action_seq()); }
-                if let Some(PanelPart::Slider { id, .. }) = part { focus = Some(self.slider_node(id)); }
-            }
-        }
-        let specific = specific(sliders, &mut event);
-        let handled = specific.or_else(|| match event {
+        let pending = match self.begin_event(sliders, &mut event) {
+            std::ops::ControlFlow::Break(handled) => return handled,
+            std::ops::ControlFlow::Continue(pending) => pending,
+        };
+        let handled = specific(sliders, &mut event).or_else(|| match event {
             PanelEvent::Pointer { .. } => None,
             _ => self.input(sliders, &mut event),
         }).unwrap_or_else(|| dispatch_standard_panel_event(scroll, Some(sliders), event));
-        update.merge(handled);
-        if update.consumed && let Some(node) = focus { update.push_focus(node); }
-        update
+        pending.finish(handled)
     }
+}
+
+pub(crate) struct BoundNumber<'a> {
+    pub id: SliderId,
+    pub label: &'a str,
+    pub numeric: &'a NumericControl,
+    pub value: f32,
+    pub style: ToolNumberStyle,
+    pub dynamics: Option<&'a layer_ui::ToolSettingDetails>,
+    pub enabled: bool,
 }
 
 impl NumericPanelControls {
     pub(super) fn paint_field(&self, ctx: &mut PanelContentContext<'_>, tile: Option<u32>, row: usize, rect: Rect,
-        field: ToolField<'_>, gradient: Option<&super::gradient::GradientEditor>) {
+        field: ToolField<'_>, gradient: Option<&super::gradient::GradientEditor>) -> Option<(&'static str, Rect)> {
         let key = |kind, item| match (tile, item) {
             (Some(tile), Some(i)) => hash_key((kind, tile, row, i)),
             (Some(tile), None) => hash_key((kind, tile, row)),
@@ -155,7 +246,11 @@ impl NumericPanelControls {
         };
         match field {
             ToolField::Text(label, role) => ctx.text(rect, label, role, TextAlign::Start),
-            ToolField::Number(setting, style) => self.paint_number(ctx, setting, rect, style),
+            ToolField::Number(setting, style) => {
+                let anchor = self.paint_number(ctx, rect, BoundNumber { id: SliderId::ToolSetting(setting.id), label: &setting.label,
+                    numeric: &setting.numeric, value: setting.value, style, dynamics: matches!(style, ToolNumberStyle::Panel).then_some(&setting.details), enabled: true });
+                return anchor.map(|rect| (setting.id, rect));
+            }
             ToolField::Range(label, bounds, vertical) => self.paint_range(ctx, label, bounds, rect, vertical),
             ToolField::Gradient(control) => {
                 if let Some(editor) = gradient { editor.paint(ctx, rect, control, self, !control.disabled); }
@@ -170,37 +265,58 @@ impl NumericPanelControls {
                 |i| key(kind, (!matches!(items, ToolChoices::One(_))).then_some(i))),
             ToolField::Menu(label, items, kind) => paint_tool_choice_menu(ctx, rect, label, key(kind, None), items.iter()),
         }
+        None
     }
 
-    fn paint_number(&self, ctx: &mut PanelContentContext<'_>, s: &ToolSetting, rect: Rect, style: ToolNumberStyle) {
-        let id = SliderId::ToolSetting(s.id);
-        let (value, fill, mut text, mut state) = ctx.slider_eval(&id, &s.numeric, s.value);
+    pub(crate) fn paint_number(&self, ctx: &mut PanelContentContext<'_>, rect: Rect, control: BoundNumber<'_>) -> Option<Rect> {
+        let BoundNumber { id, label, numeric, value, style, dynamics, enabled } = control;
+        let (value, fill, mut text, mut state) = ctx.slider_eval(&id, numeric, value);
         let compact = matches!(style, ToolNumberStyle::Compact { .. });
-        if compact { text = s.numeric.compact_text(f64::from(value)); }
+        if compact || matches!(style, ToolNumberStyle::Toolbar { .. }) { text = numeric.compact_text(f64::from(value)); }
         let readout = ctx.scoped_node(slider_input_node_id(ctx.panel, &id));
-        let part = PanelPart::NumericReadout { id: id.clone(), numeric: s.numeric.clone(), value };
+        let part = PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value };
         let editor = self.state.editing_geometry(&id);
         let mut field_state = ctx.interaction_for(&part, Some(readout));
-        if matches!(style, ToolNumberStyle::Panel) && s.numeric.kind == NumericKind::Dial {
+        if matches!(style, ToolNumberStyle::Panel) && numeric.kind == NumericKind::Dial {
             state = ctx.interaction_for_part(&PanelPartKey::NumericDial(id.clone()), Some(readout));
             if editor.is_none() && self.state.focused_control() == Some(&id) { field_state = field_state.with(Interaction::FOCUS_VISIBLE, false); }
         }
-        let layout = NumberRowLayout::for_setting(&ctx.paint, ctx.theme, style, rect, s, editor.is_none().then_some(text.as_str()), state);
+        let mut layout = NumberRowLayout::for_control(&ctx.paint, ctx.theme, style, rect, numeric, (label, editor.is_none().then_some(text.as_str())), state);
+        let suffix = dynamics.and_then(|details| {
+            let button = layer_ui_kit::components::number_row::PenDynamicsButton::place(
+                &ctx.paint, ctx.theme, &mut layout.label_rect, label, details)?;
+            Some((button, details))
+        });
         let track = layout.track_rect.unwrap_or(rect);
-        let vertical = matches!(style, ToolNumberStyle::Compact { vertical: true });
+        let vertical = matches!(style, ToolNumberStyle::Compact { vertical: true, .. });
         let thumb = ctx.slider_thumb(&id, track, vertical, fill);
-        let row = NumberRow { layout, label: &s.label, readout: &text, mode: NumberRowMode::for_setting(style, s, fill, value, thumb),
-            row_state: state, readout_state: field_state, editor: editor.as_ref().map(|(g, _)| g), invalid: editor.as_ref().is_some_and(|(_, bad)| *bad) };
+        let row = NumberRow { layout, label, readout: &text, mode: NumberRowMode::for_control(style, numeric, fill, value, thumb),
+            row_state: state.with(Interaction::DISABLED, !enabled), readout_state: field_state.with(Interaction::DISABLED, !enabled), editor: editor.as_ref().map(|(g, _)| g), invalid: editor.as_ref().is_some_and(|(_, bad)| *bad) };
         row.paint(&mut ctx.paint, ctx.theme);
         row.inventory(rect, |kind, bounds, text| ctx.record(kind, bounds, text));
-        ctx.bind_slider(id.clone(), thumb, track, vertical, Some(layout.hit_rect), Some(layout.readout_rect), &s.numeric, value);
-        if matches!(style, ToolNumberStyle::Panel) {
-            ctx.push_part_cursor(layout.label_rect, CursorIcon::Default, PanelPart::NumericLabel { id: id.clone(), numeric: s.numeric.clone() });
+        let anchor = suffix.as_ref().map(|(button, _)| button.rect);
+        if let Some((button, details)) = suffix {
+            let key = hash_key(("tool-setting-inputs", &id));
+            let state = ctx.interaction_for_part(&PanelPartKey::Local(key), None);
+            ctx.with_inventory(|paint, theme, record| button.paint(paint, theme, state, record));
+            if let SliderId::ToolSetting(setting) = &id {
+                let author = format!("tool-setting-inputs-{setting}");
+                super::bind_panel_button(ctx, button.rect, key, None, &details.pen_tooltip, super::PanelButtonOptions {
+                    author_id: Some(&author), has_popup: true, enabled, ..Default::default()
+                });
+            }
         }
-        ctx.bind_numeric_readout(readout, part, layout.readout_rect, editor.is_some());
+        if !enabled { return None; }
+        let accessible = if matches!(style, ToolNumberStyle::Inline | ToolNumberStyle::Toolbar { .. }) { layout.hit_rect } else { track };
+        ctx.bind_slider(id.clone(), thumb, track, vertical, Some(layout.hit_rect), accessible, numeric, value);
+        if !layout.label_rect.is_empty() {
+            ctx.push_part_cursor(layout.label_rect, CursorIcon::Default, PanelPart::NumericLabel { id: id.clone(), numeric: numeric.clone() });
+        }
+        ctx.bind_number_input(&id, numeric, value, layout.readout_rect, editor.is_some());
         if let Some(dial) = layout.dial_rect {
-            ctx.push_part_cursor(dial, CursorIcon::Pointer, PanelPart::NumericDial { id, numeric: s.numeric.clone(), value });
+            ctx.push_part_cursor(dial, CursorIcon::Pointer, PanelPart::NumericDial { id, numeric: numeric.clone(), value });
         }
+        anchor
     }
 }
 

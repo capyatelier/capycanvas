@@ -411,6 +411,7 @@ pub fn paint_toolbar_option_compact_number<T, O>(
     let isz = m.icon.sm.min(rect.width - 4.0);
     let icon_r = Rect::new(rect.x + (rect.width - isz) * 0.5, rect.y + 3.0, isz, isz);
     ctx.declare(icon_r).icon(icon, fg, None).finish();
+    if value_text.is_empty() { return; }
     let lh = m.typography.xs.line_height;
     let text_r = Rect::new(rect.x + 2.0, rect.max_y() - lh - 2.0, (rect.width - 4.0).max(8.0), lh);
     ctx.declare(text_r)
@@ -418,24 +419,6 @@ pub fn paint_toolbar_option_compact_number<T, O>(
         .text_tabular_nums(true)
         .max_lines(Some(1))
         .finish();
-}
-
-pub(super) fn paint_toolbar_option_slider<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, layout: &super::number_row::NumberRowLayout,
-    label: &str, readout: &str, thumb: TransformId, state: Interaction,
-) {
-    let style = theme.slider_style(CapySlider::ToolbarOption, ctx.tone, state);
-    if !layout.label_rect.is_empty() {
-        paint_text_styled(ctx, layout.label_rect, label, style.label_text, style.label_color, TextAlign::Start, Some(1));
-    }
-    let track = layout.track_rect.expect("toolbar slider track");
-    let radii = Radii::uniform(track.height * 0.5);
-    ctx.declare(track).radii(radii).fill(style.track_fill).finish();
-    ctx.with_clip(track, radii, |ctx| ctx.with_transform(thumb, |ctx| {
-        ctx.declare(track.translate(-track.width, 0.0)).radii(radii).fill(style.track_filled).finish();
-    }));
-    ctx.declare(layout.readout_rect).text(readout, style.readout_text, style.readout_color, TextAlign::End)
-        .text_tabular_nums(true).max_lines(Some(1)).finish();
 }
 
 const LIST_TEXT_SPAN: Span = Span::Fill { before: 32.0, after: 8.0, min: 16.0 };
@@ -720,14 +703,15 @@ pub fn paint_tool_action_button<T, O>(
     let text_w = ctx.measure_text(label, style, None).width;
     let icon_w = icon.map_or(0.0, |_| m.icon.md + m.spacing.md);
     let dot_w = if changed_dot { BRUSH_SETTING_DOT_SIZE + m.spacing.md } else { 0.0 };
-    let total_w = (icon_w + text_w + dot_w).min(rect.width - m.spacing.lg * 2.0).max(8.0);
+    let pad = PANEL_CONTROL_METRICS.field_padding;
+    let total_w = (icon_w + text_w + dot_w).min(rect.width - pad * 2.0).max(0.0);
     let mut x = rect.x + (rect.width - total_w) * 0.5;
     if let Some(name) = icon {
         let ir = Rect::new(x, rect.y + (rect.height - m.icon.md) * 0.5, m.icon.md, m.icon.md);
         ctx.declare(ir).icon(name, fg, None).finish();
         x += m.icon.md + m.spacing.md;
     }
-    let avail_text_w = (rect.max_x() - m.spacing.lg - dot_w - x).max(8.0);
+    let avail_text_w = (rect.max_x() - pad - dot_w - x).max(0.0);
     let tr = Rect::new(x, rect.y + (rect.height - style.line_height) * 0.5, avail_text_w.min(text_w + 2.0), style.line_height);
     paint_text_styled(ctx, tr, label, style, fg, TextAlign::Start, Some(1));
     if changed_dot {
@@ -1214,7 +1198,9 @@ impl<'a> ToolChoices<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub enum ToolNumberStyle { Panel, Compact { vertical: bool }, Toolbar { text: bool } }
+pub enum ToolNumberStyle {
+    Panel, Inline, Compact { vertical: bool, icon: &'static str }, Toolbar { icon: Option<&'static str> },
+}
 
 pub enum ToolField<'a> {
     Text(&'a str, TextRole),
@@ -1285,14 +1271,14 @@ pub fn place_tool_options<'a>(
     use ToolField as F;
     let vertical = axis == Axis::Vertical;
     let button = if vertical { [rect.width.min(m.tile_size), m.tile_size] } else { [m.tile_size, rect.height.min(m.tile_size)] };
-    let sizes = tool_options_slot_sizes(options, style, axis, rect, m.tile_size);
+    let sizes = tool_options_slot_sizes(options, style, axis, rect, m);
     let fit = layer_ui::tool_options_layout(rect.width, rect.height, axis, &sizes, button, m.spacing.sm);
     for (i, (option, slot)) in options.iter().zip(fit.fields).enumerate() {
         let Some(slot) = slot else { continue };
         let r = bounds_to_rect(slot).translate(rect.x, rect.y);
         let inset = |min| Rect::new(r.x, r.y + m.spacing.sm, r.width, (r.height - m.spacing.lg).max(min));
         let (r, field) = match option {
-            ToolOption::Numeric(s) => (r, F::Number(s, if vertical || !style.sliders { ToolNumberStyle::Compact { vertical } } else { ToolNumberStyle::Toolbar { text: style.text } })),
+            ToolOption::Numeric(s) => (r, F::Number(s, if vertical || !style.sliders { ToolNumberStyle::Compact { vertical, icon: layer_ui::tool_setting_icon(s.id) } } else { ToolNumberStyle::Toolbar { icon: (!style.text).then(|| layer_ui::tool_setting_icon(s.id)) } })),
             ToolOption::Range { label, bounds: [lo, hi], .. } => (r, F::Range(label, [lo, hi], vertical)),
             ToolOption::Choice { segmented: true, items, .. } => {
                 let seg = if vertical { r } else { inset(tbm::OPTION_SEG_MIN_SIZE) };
@@ -1591,6 +1577,7 @@ pub fn paint_tool_controls<T, O>(
     let m = &theme.metrics;
     let gap = m.spacing.sm;
     let count = items.len().max(1);
+    let mut next_x = rect.x;
     items.iter().enumerate().map(|(index, item)| {
         let r = match style {
             ToolControlStyle::Grid { columns } => Grid::new(columns.max(1), tsm::SEG_BTN_SIZE).gap(gap, gap)
@@ -1598,6 +1585,17 @@ pub fn paint_tool_controls<T, O>(
             ToolControlStyle::Check { compact: true } => {
                 let w = (rect.width / count as f32).max(tbm::OPTION_SEG_MIN_SIZE);
                 Rect::new(rect.x + index as f32 * w, rect.y, w, rect.height)
+            }
+            ToolControlStyle::ActionRow { kind: ToolActionRow::Brush, brush_changed } => {
+                let edit = matches!(item.choice, ToolChoiceItem::Command(c) if c.id == CommandId::EditBrush);
+                let font = if edit { m.typography.header } else { m.typography.body };
+                let text = ctx.measure_text(item.choice.label(), font, None).width.ceil();
+                let icon = if item.choice.icon().is_some() { m.icon.md + m.spacing.md } else { 0. };
+                let dot = if edit && brush_changed { BRUSH_SETTING_DOT_SIZE + m.spacing.md } else { 0. };
+                let width = (text + icon + dot + 2. * PANEL_CONTROL_METRICS.field_padding).min((rect.max_x() - next_x).max(0.));
+                let r = Rect::new(next_x, rect.y, width, m.control_height);
+                next_x = r.max_x() + gap;
+                r
             }
             ToolControlStyle::ActionRow { .. } => {
                 let w = ((rect.width - gap * count.saturating_sub(1) as f32) / count as f32).max(tsm::SEG_BTN_SIZE);
@@ -1635,9 +1633,10 @@ pub fn tool_options_slot_sizes(
     style: ToolOptionsStyle,
     axis: Axis,
     rect: Rect,
-    tile_size: f32,
+    m: &CapyMetrics,
 ) -> Vec<[f32; 2]> {
     let vertical = axis == Axis::Vertical;
+    let tile_size = m.tile_size;
     let row_h = rect.height.min(tile_size);
     options
         .iter()
@@ -1646,14 +1645,11 @@ pub fn tool_options_slot_sizes(
                 [rect.width.min(tile_size), tile_size]
             }
             ToolOption::Numeric(s) => {
-                let lw = if style.text {
-                    (s.label.len() as f32 * tbm::OPTION_LABEL_CHAR_WIDTH
-                        + tbm::OPTION_LABEL_PAD_MEASURE)
-                        .clamp(tbm::OPTION_LABEL_MIN_MEASURE, tbm::OPTION_LABEL_MAX_MEASURE)
-                } else {
-                    tbm::OPTION_ICON_ONLY_LABEL_WIDTH
-                };
-                [lw + tbm::OPTION_SLIDER_WIDTH + tbm::OPTION_VALUE_RESERVE, row_h]
+                let caption = toolbar_number_label_width(&s.label, style.text, m);
+                let style = TextStyle::new(m.typography.body.size).with_weight(m.typography.body.weight).with_tabular_nums(true);
+                let value_width = with_shared_measurer(|measure| s.numeric.width_samples(true).iter().map(|value|
+                    measure.measure(TextMeasureRequest::new(value, style)).width.ceil()).fold(0., f32::max));
+                [caption + m.spacing.sm + TOOLBAR_SLIDER_WIDTH + 2. + value_width + 8., row_h]
             }
             ToolOption::Range { .. } if vertical => {
                 [rect.width.min(tile_size), (tile_size * 2.5).min(rect.height).max(tile_size)]
@@ -1685,27 +1681,10 @@ pub fn tool_options_slot_sizes(
         .collect()
 }
 
-pub fn toolbar_option_numeric_layout(
-    r: Rect,
-    label: &str,
-    show_text: bool,
-    track_h: f32,
-    spacing_sm: f32,
-) -> (f32, Rect) {
-    let lw = if show_text {
-        let max_lw = (r.width * tbm::OPTION_LABEL_MAX_RATIO).max(tbm::OPTION_LABEL_MIN_PAINT);
-        (label.len() as f32 * tbm::OPTION_LABEL_CHAR_WIDTH + tbm::OPTION_LABEL_PAD_PAINT)
-            .clamp(tbm::OPTION_LABEL_MIN_PAINT, max_lw)
-    } else {
-        0.0
-    };
-    let track_r = Rect::new(
-        r.x + lw + spacing_sm,
-        r.y + (r.height - track_h) * 0.5,
-        (r.width - lw - tbm::OPTION_VALUE_RESERVE).max(tbm::OPTION_TRACK_MIN_WIDTH),
-        track_h,
-    );
-    (lw, track_r)
+pub(super) const TOOLBAR_SLIDER_WIDTH: f32 = 60.;
+
+pub(super) fn toolbar_number_label_width(label: &str, show_text: bool, m: &CapyMetrics) -> f32 {
+    if show_text { measure_text_width_shared(label, m.typography.body).ceil() } else { m.icon.md }
 }
 
 pub fn is_toolbar_tile_drawer_open(

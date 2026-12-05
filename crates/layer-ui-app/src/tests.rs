@@ -141,6 +141,10 @@ fn test_session_for(platform: Platform) -> UiSession<DummyRenderer> {
 }
 
 pub(super) fn test_session_for_viewport(platform: Platform, viewport: [u32; 2]) -> UiSession<DummyRenderer> {
+    test_session_with_preset(platform, viewport, WorkspacePreset::initial(platform, false))
+}
+
+pub(super) fn test_session_with_preset(platform: Platform, viewport: [u32; 2], preset: WorkspacePreset) -> UiSession<DummyRenderer> {
     let mut session = UiSession::blank_localized(
         DummyRenderer::default(),
         viewport,
@@ -148,7 +152,7 @@ pub(super) fn test_session_for_viewport(platform: Platform, viewport: [u32; 2]) 
         Localizer::shared(UiLanguage::English),
     )
     .unwrap();
-    let layout = WorkspacePreset::initial(platform, false).layout(platform);
+    let layout = preset.layout(platform);
     let capture = WorkspaceCapture::from_template(&layout).unwrap();
     let prepared = PreparedWorkspace::new(capture).unwrap();
     let _ = session.adopt_workspace(prepared).unwrap();
@@ -1189,6 +1193,169 @@ fn apply_host_measurements(
         })
         .unwrap();
     snap_from(session, Some(&snap1), 2)
+}
+
+fn drawing_panel_fixture(preset: WorkspacePreset) -> (UiSession<DummyRenderer>, WorkspaceHost, crate::inventory::WorkspaceInventory) {
+    ctk::with_shared_measurer(|measurer| measurer.fonts().wait_until_ready());
+    let viewport = [1440., 900.];
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], preset);
+    session.dispatch(UiAction::Invoke { command: CommandId::Pen }).unwrap();
+    let snap = apply_host_measurements(&mut session, viewport, 1., 1);
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.set_accessibility_active(true);
+    host.update_snapshot(snap, 0);
+    let (_, inventory) = host.build_scene_with_inventory(viewport, 1., Some(true), 0);
+    (session, host, inventory)
+}
+
+fn natural_text_width(text: &str, size: f32, weight: f32, tabular: bool) -> f32 {
+    let style = ctk_scene::TextStyle::new(size).with_weight(weight).with_tabular_nums(tabular);
+    ctk::with_shared_measurer(|m| m.measure(ctk_scene::TextMeasureRequest::new(text, style)).width).ceil()
+}
+
+#[test]
+fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
+    let (mut session, mut host, inv) = drawing_panel_fixture(WorkspacePreset::Illustrator);
+    let panel = &inv.panels["ToolSettings"];
+    let tree = host.build_accessibility_tree();
+    let mut inputs = Vec::new();
+    for (field, caption) in [("Brush size", "Pressure"), ("Strength", "Pen dynamics"), ("Hardness", "Pen dynamics")] {
+        let row = panel.elements.iter().find(|e| e.kind == ElementKind::Slider && e.text.as_deref() == Some(field)).unwrap_or_else(|| panic!("Missing {field} among {:?}", panel.elements.iter().filter(|e| e.kind == ElementKind::Slider).collect::<Vec<_>>())).rect;
+        let (button, node) = tree.nodes.iter().find(|(_, node)| node.label() == Some(caption)
+            && node.bounds().is_some_and(|b| b.y0 >= f64::from(row[1]) && b.y1 <= f64::from(row[1] + row[3]))).unwrap_or_else(|| panic!("{field} caption needs its {caption} button"));
+        let b = node.bounds().unwrap();
+        assert!((b.width() - 20.).abs() <= 1. && (b.height() - 14.).abs() <= 1.);
+        assert!(b.x0 > f64::from(row[0]) && b.x1 < f64::from(row[0] + row[2]));
+        inputs.push((*button, [(b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5]));
+    }
+    let viewport = [1440., 900.];
+    let (opener, point) = inputs[2];
+    let click = |host: &mut WorkspaceHost, point, t| {
+        host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, t);
+        host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 1)
+    };
+    assert!(click(&mut host, point, 1).consumed);
+    let view = host.build_scene(viewport, 1., Some(true), 3);
+    let first = view.scene.hit_regions.1.expect("presented pen dynamics popover");
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let presented = host.presented_layout().unwrap();
+    let popup_tree = host.build_accessibility_tree();
+    let fields = popup_tree.nodes.iter().filter(|(_, node)| node.author_id().is_some_and(
+        |id| id.starts_with("tool-setting-hardness@") && !id.ends_with("-slider")));
+    for (_, node) in fields {
+        let bounds = node.bounds().unwrap();
+        let center = [(bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5];
+        let name = node.author_id().unwrap().trim_start_matches("tool-setting-");
+        let (_, _, hit, _) = presented.hits.hit_test_owned(center).expect("presented hit");
+        assert!(matches!(presented.parts.panel(*hit), Some((Panel::ToolSettings,
+            PanelPart::NumericReadout { id: crate::SliderId::ToolSetting(setting), .. })) if setting == name),
+            "{name} at {center:?} is covered by another control");
+    }
+    let field = popup_tree.nodes.iter().find(|(_, n)| n.author_id() == Some("tool-setting-hardness@pressure")).expect("editable pressure amount").1.bounds().unwrap();
+    let point = [(field.x0 + field.x1) as f32 * 0.5, (field.y0 + field.y1) as f32 * 0.5];
+    assert!(first.bounds.contains(point) && click(&mut host, point, 4).consumed);
+    assert!(host.ime_state().enabled);
+    let key = |sym, text: &str| KeyPress { keysym: sym, utf8: text.into(), modifiers: KeyModifiers::default() };
+    host.key_event(&key(0x33, "3"), 6);
+    host.key_event(&key(0x37, "7"), 7);
+    let commit = host.key_event(&key(ctk::text_edit::KEYSYM_RETURN, ""), 8);
+    let action = commit.into_ui_actions().find(|a| matches!(a, UiAction::SetToolSetting { id, .. } if id == "hardness@pressure")).expect("edited dynamic setting");
+    session.dispatch(action).unwrap();
+    let pressure = session.state().tool_settings.iter().find(|s| s.id == "hardness").unwrap().details.dynamics.iter().find(|d| d.setting.id == "hardness@pressure").unwrap();
+    assert!((pressure.setting.value - 0.37).abs() < 0.001);
+    assert!(click(&mut host, point, 9).consumed && host.ime_state().enabled);
+    host.key_event(&key(0x39, "9"), 11);
+    let cancel = host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE, ""), 12);
+    assert!(cancel.consumed && cancel.ui_actions().next().is_none() && !host.ime_state().enabled);
+    assert_eq!(host.build_scene(viewport, 1., Some(true), 13).scene.hit_regions.1.unwrap().generation, first.generation);
+    assert!(host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE, ""), 14).consumed);
+    assert!(host.build_scene(viewport, 1., Some(true), 15).scene.hit_regions.1.is_none());
+    assert_eq!(host.focused_a11y_node(), Some(opener));
+    assert!(a11y_action(&mut host, accesskit::Action::Click, opener, None, 16).consumed);
+    let second = host.build_scene(viewport, 1., Some(true), 17).scene.hit_regions.1.unwrap();
+    assert_ne!(first.generation, second.generation);
+    assert!(!host.dismiss_panel_transient(first.generation));
+    assert!(host.dismiss_panel_transient(second.generation));
+}
+
+#[test]
+fn tool_panel_places_edit_brush_at_its_natural_width_and_forwards_activation() {
+    let (_, mut host, inv) = drawing_panel_fixture(WorkspacePreset::Illustrator);
+    let panel = &inv.panels["ToolSettings"];
+    let tree = host.build_accessibility_tree();
+    let (button, node) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some("Edit Brush…")).expect("Edit Brush button");
+    let edit = node.bounds().unwrap();
+    let heading = layer_ui_kit::CAPY_METRICS.typography.header;
+    let natural = natural_text_width("Edit Brush…", heading.size, heading.weight, false);
+    let expected = natural + 16. + 6. + 2. * 6.;
+    assert!((edit.width() - f64::from(expected)).abs() <= 1. && (edit.height() - 26.).abs() <= 1., "Edit Brush {edit:?}, natural width {expected}");
+    assert!((edit.x0 - f64::from(panel.rect[0] + layer_ui::PANEL_CONTROL_METRICS.inset)).abs() <= 1.);
+    let click = a11y_action(&mut host, accesskit::Action::Click, *button, None, 1);
+    assert!(click.ui_actions().any(|a| matches!(a, UiAction::Invoke { command: CommandId::EditBrush })));
+}
+
+#[test]
+fn photo_inline_number_rows_reserve_natural_captions_full_units_and_sixty_pixel_sliders() {
+    let (_, mut host, inv) = drawing_panel_fixture(WorkspacePreset::Photographer);
+    let tree = host.build_accessibility_tree();
+    let panel = &inv.panels["Commands"];
+    for (id, label, unit) in [("flow", "Strength", " %"), ("hardness", "Hardness", " %"), ("smoothing_strength", "Smoothing", "")] {
+        let find = |suffix: &str| {
+            let author = format!("tool-setting-{id}{suffix}");
+            tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author.as_str())).unwrap_or_else(|| panic!("Missing {author} among {:?}", tree.nodes.iter().filter_map(|(_, n)| n.author_id()).filter(|v| v.starts_with("tool-setting")).collect::<Vec<_>>()))
+        };
+        let (readout, entry) = find("");
+        let (slider, track_node) = find("-slider");
+        let track = track_node.bounds().unwrap();
+        let value = entry.bounds().unwrap();
+        let left = panel.elements.iter().find(|e| e.kind == ElementKind::TextRun && e.text.as_deref() == Some(label)).unwrap().rect;
+        let painted = inv.text_runs.iter().find(|r| r.text == label && (r.rect[1] - left[1]).abs() <= 1.).expect("painted caption");
+        let text_width = |run: &crate::inventory::PaintedTextRun, tabular| natural_text_width(&run.text, run.font_size, run.font_weight, tabular);
+        let natural = text_width(painted, false);
+        assert!(left[2] + 1. >= natural, "{label} natural width {natural}, allocated {}", left[2]);
+        assert!((track.width() - 60.).abs() <= 1., "{label} slider {track:?}");
+        assert!(value.x0 >= track.x1 && (((track.y0 + track.y1) * 0.5) - ((value.y0 + value.y1) * 0.5)).abs() <= 1.);
+        let painted_value = inv.text_runs.iter().find(|run| run.rect[0] >= value.x0 as f32 - 1. && run.rect[0] < value.x1 as f32
+            && (run.rect[1] + run.rect[3] / 2. - ((value.y0 + value.y1) * 0.5) as f32).abs() < 2.
+            && run.text.ends_with(unit) && run.text.chars().next().is_some_and(|c| c.is_ascii_digit())).expect("painted numeric readout with unit");
+        assert!(painted_value.rect[2] + 1. >= text_width(painted_value, true), "{label} clipped {}", painted_value.text);
+        assert!(a11y_action(&mut host, accesskit::Action::Increment, *slider, None, 1).consumed);
+        let edited = a11y_action(&mut host, accesskit::Action::SetValue, *readout, Some(accesskit::ActionData::Value("37".into())), 2);
+        assert!(edited.consumed && edited.ui_actions().next().is_some());
+    }
+}
+
+#[test]
+fn properties_opacity_and_choices_follow_the_gtk_number_row_and_choice_pitch() {
+    let (_, mut host, inv) = drawing_panel_fixture(WorkspacePreset::Illustrator);
+    let panel = &inv.panels["Properties"];
+    let rect = |kind, label| panel.elements.iter().find(|e| e.kind == kind && e.text.as_deref() == Some(label)).expect(label).rect;
+    let normal = rect(ElementKind::MenuButton, "Normal");
+    let color = rect(ElementKind::MenuButton, "Full color");
+    let caption = rect(ElementKind::TextRun, "Opacity");
+    let tree = host.build_accessibility_tree();
+    let entry = tree.nodes.iter().find(|(_, n)| n.label() == Some("Edit Opacity") && n.bounds().is_some_and(|b|
+        b.y0 >= f64::from(panel.rect[1]) && b.y1 <= f64::from(panel.rect[1] + panel.rect[3]))).expect("Properties opacity");
+    let value = entry.1.bounds().unwrap();
+    let body = layer_ui_kit::CAPY_METRICS.typography.body;
+    let natural = natural_text_width("100 %", body.size, body.weight, true) + 2. * ctk::widget::number_field::READOUT_PAD_X;
+    assert!((value.width() - f64::from(natural)).abs() <= 1. && (value.y0 - f64::from(caption[1]) - 6.).abs() <= 1., "opacity caption {caption:?}, readout {value:?}, natural width {natural}");
+    assert!((color[1] - normal[1] - 30.).abs() <= 1. && (f64::from(normal[1]) - value.y0 - 30.).abs() <= 1.,
+            "opacity {value:?}, blend {normal:?}, color {color:?}");
+    let column = ["Blend mode", "Color mode"].map(|s| natural_text_width(s, body.size, body.weight, false));
+    assert!((normal[0] - caption[0] - column[0].max(column[1]) - 4.).abs() <= 1. && color[0] == normal[0], "shared natural caption column");
+    let edited = a11y_action(&mut host, accesskit::Action::SetValue, entry.0, Some(accesskit::ActionData::Value("37".into())), 1);
+    assert!(edited.ui_actions().any(|a| matches!(a, UiAction::SetLayerOpacity { opacity, .. } if (*opacity - 0.37).abs() < 0.001)));
+}
+
+#[test]
+fn photo_properties_shows_the_color_mode_selector_before_scrolling() {
+    let (_, _, inv) = drawing_panel_fixture(WorkspacePreset::Photographer);
+    let panel = &inv.panels["Properties"];
+    let color = panel.elements.iter().find(|e| e.kind == ElementKind::MenuButton && e.text.as_deref() == Some("Full color")).expect("visible Color mode selector").rect;
+    let visible = (panel.rect[1] + panel.rect[3] - color[1]).min(color[3]);
+    assert!(visible >= 20., "Color mode must expose its label at rest, panel {:?}, selector {color:?}", panel.rect);
 }
 
 #[test]

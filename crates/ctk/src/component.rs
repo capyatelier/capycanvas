@@ -719,6 +719,7 @@ impl<C: Component> Components<C> {
             static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             VERIFY.get_or_init(|| std::env::var_os("CTK_VERIFY_RETAINED").is_some())
         };
+        let mut overlays = Vec::new();
         for component in &mut self.entries {
             if !component.visible(ctx) { continue; }
             let key = component.key();
@@ -771,8 +772,12 @@ impl<C: Component> Components<C> {
                 let event_owner = hit_owner.cloned().unwrap_or_else(|| key.clone());
                 focus_owners.insert(entry.node, (key.clone(), event_owner));
             });
-            let _ = subtree.splice_into(translation, target, |_| key.clone());
+            let offsets = subtree.splice_into(translation, target, |_| key.clone());
+            if !subtree.overlays.is_empty() { overlays.push((key, translation, offsets)); }
             on_spliced(&*component, subtree, translation);
+        }
+        for (key, translation, offsets) in overlays {
+            self.caches[&key].subtree.splice_overlays(offsets, translation, target, |_| key.clone());
         }
         if self.focus.reconcile_mounts(&self.mounts) {
             if let Some(ref r) = prev_render { self.interaction.bump(r); }

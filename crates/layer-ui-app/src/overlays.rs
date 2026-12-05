@@ -130,7 +130,9 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let active_editor = search.as_deref().and_then(Option::as_ref)
         .and_then(|search| inputs.current_frame().state().command_search.editor().map(|editor| (search, editor)));
     let view = DialogView { area: wa, viewport, search: active_editor, pending, recovery };
+    let overlay = out.begin_overlay();
     let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view);
+    out.end_overlay(overlay);
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
 }
 
