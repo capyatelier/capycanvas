@@ -16,10 +16,9 @@ impl RecordingWork {
     }
 
     pub fn view(&self) -> RecordingButton {
-        RecordingButton {
-            phase: self.origin.as_ref().map_or(RecordingPhase::Idle, |r| r.lock().unwrap().phase()),
-            saving: self.saving,
-        }
+        let phase = if self.saving { RecordingPhase::Ready }
+            else { self.origin.as_ref().map_or(RecordingPhase::Idle, |r| r.lock().unwrap().phase()) };
+        RecordingButton { phase, saving: self.saving }
     }
 
     pub fn deadline(&self) -> Option<u64> { self.deadline }

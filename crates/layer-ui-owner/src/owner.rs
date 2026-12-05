@@ -5021,6 +5021,17 @@ mod tests {
             assert_ne!(opened.recv_timeout(wait).unwrap(), std::thread::current().id());
             assert_eq!(button.view().phase, RecordingPhase::Ready);
             assert!(button.view().saving);
+            if choice.is_none() {
+                std::thread::scope(|scope| {
+                    let guard = origin.lock().unwrap();
+                    let (published, view) = mpsc::channel();
+                    let active = &button;
+                    scope.spawn(move || published.send(active.view()).unwrap());
+                    let result = view.recv_timeout(wait);
+                    drop(guard);
+                    assert!(result.expect("button should stay readable during the worker snapshot").saving);
+                });
+            }
             assert!(button.deadline().is_none());
             trigger(&mut button, &other);
             let canceled = choice.is_none();
