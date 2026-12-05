@@ -232,20 +232,34 @@ impl CompositorTarget {
     }
 }
 
-struct PendingPopupConfigure {
-    serial: u32,
-    ack: Box<dyn PopupAck>,
-    logical_size: [u32; 2],
-    scale: f64,
-    opened_input_ns: u64,
+pub struct PendingPopupConfigure {
+    pub serial: u32,
+    pub ack: Box<dyn PopupAck>,
+    pub logical_size: [u32; 2],
+    pub scale: f64,
+    pub opened_input_ns: u64,
 }
 
-struct PooledPopupState {
-    slot: PopupSlot,
-    target: CompositorTarget,
-    format: wgpu::TextureFormat,
-    alpha_mode: wgpu::CompositeAlphaMode,
-    present_mode: wgpu::PresentMode,
+pub struct PreparedPopupRender {
+    pub generation: u64,
+    pub scene: Arc<SceneTransaction>,
+    pub configure: Option<PendingPopupConfigure>,
+    pub(crate) extent: BucketedExtent,
+    pub needs_reconfig: bool,
+    pub opened_input_ns: u64,
+}
+
+impl PreparedPopupRender {
+    pub fn logical_size(&self) -> [u32; 2] {
+        self.extent.logical
+    }
+
+    pub fn physical_size(&self) -> [u32; 2] {
+        self.extent.physical
+    }
+}
+
+pub struct PopupSlotTracker {
     current_extent: Option<BucketedExtent>,
     configured_gen: u64,
     pending_configure: Option<PendingPopupConfigure>,
@@ -256,6 +270,135 @@ struct PooledPopupState {
     opened_input_ns: u64,
     closed_gen: u64,
     dirty: bool,
+}
+
+impl Default for PopupSlotTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PopupSlotTracker {
+    pub fn new() -> Self {
+        Self {
+            current_extent: None,
+            configured_gen: 0,
+            pending_configure: None,
+            active_logical: [196, 120],
+            active_scale: 1.0,
+            scene_gen: 0,
+            scene: None,
+            opened_input_ns: 0,
+            closed_gen: 0,
+            dirty: false,
+        }
+    }
+
+    pub fn on_scene(&mut self, generation: u64, scene: Arc<SceneTransaction>, opened_input_ns: u64) {
+        if generation > self.closed_gen && generation >= self.scene_gen {
+            self.scene_gen = generation;
+            self.scene = Some(scene);
+            self.opened_input_ns = self.opened_input_ns.max(opened_input_ns);
+            self.dirty = true;
+        }
+    }
+
+    pub fn on_configure(&mut self, generation: u64, configure: PendingPopupConfigure) {
+        if generation > self.closed_gen && generation >= self.configured_gen {
+            self.configured_gen = generation;
+            self.pending_configure = Some(configure);
+            self.dirty = true;
+        }
+    }
+
+    pub fn on_close(&mut self, generation: u64) {
+        self.closed_gen = self.closed_gen.max(generation);
+        let clear_configure = self.configured_gen <= self.closed_gen;
+        if clear_configure {
+            self.pending_configure = None;
+            self.current_extent = None;
+        }
+        let clear_scene = self.scene_gen <= self.closed_gen;
+        if clear_scene {
+            self.scene = None;
+        }
+        if clear_configure || clear_scene {
+            self.dirty = false;
+        }
+    }
+
+    pub fn ready_to_render(&self) -> bool {
+        self.dirty
+            && self.configured_gen > self.closed_gen
+            && self.configured_gen == self.scene_gen
+            && self.scene.is_some()
+    }
+
+    pub fn prepare_render(&mut self) -> Option<PreparedPopupRender> {
+        if !self.ready_to_render() {
+            return None;
+        }
+        let scene = Arc::clone(self.scene.as_ref()?);
+        let configure = self.pending_configure.take();
+        if let Some(cfg) = &configure {
+            self.active_logical = cfg.logical_size;
+            self.active_scale = cfg.scale;
+            self.opened_input_ns = self.opened_input_ns.max(cfg.opened_input_ns);
+        }
+        let extent = BucketedExtent::from_logical_sticky(
+            self.active_logical,
+            self.active_scale,
+            self.current_extent,
+            false,
+        );
+        let needs_reconfig = extent.needs_reconfigure(self.current_extent);
+        Some(PreparedPopupRender {
+            generation: self.configured_gen,
+            scene,
+            configure,
+            extent,
+            needs_reconfig,
+            opened_input_ns: self.opened_input_ns,
+        })
+    }
+
+    pub fn finish_render(&mut self, prepared: &PreparedPopupRender) {
+        self.current_extent = Some(prepared.extent);
+        self.dirty = false;
+    }
+
+    pub fn scene_gen(&self) -> u64 {
+        self.scene_gen
+    }
+
+    pub fn configured_gen(&self) -> u64 {
+        self.configured_gen
+    }
+
+    pub fn closed_gen(&self) -> u64 {
+        self.closed_gen
+    }
+
+    pub fn has_scene(&self) -> bool {
+        self.scene.is_some()
+    }
+
+    pub fn has_pending_configure(&self) -> bool {
+        self.pending_configure.is_some()
+    }
+
+    pub fn has_extent(&self) -> bool {
+        self.current_extent.is_some()
+    }
+}
+
+struct PooledPopupState {
+    slot: PopupSlot,
+    target: CompositorTarget,
+    format: wgpu::TextureFormat,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    present_mode: wgpu::PresentMode,
+    tracker: PopupSlotTracker,
 }
 
 impl PooledPopupState {
@@ -296,16 +439,7 @@ impl PooledPopupState {
             format,
             alpha_mode,
             present_mode,
-            current_extent: None,
-            configured_gen: 0,
-            pending_configure: None,
-            active_logical: [196, 120],
-            active_scale: 1.0,
-            scene_gen: 0,
-            scene: None,
-            opened_input_ns: 0,
-            closed_gen: 0,
-            dirty: false,
+            tracker: PopupSlotTracker::new(),
         })
     }
 
@@ -318,28 +452,10 @@ impl PooledPopupState {
         platform: &dyn CompositorPlatform,
         shared: &SharedState<S>,
     ) {
-        if !self.dirty
-            || self.configured_gen <= self.closed_gen
-            || self.configured_gen != self.scene_gen
-        {
-            return;
-        }
-        let Some(scene) = self.scene.as_ref() else {
+        let Some(prepared) = self.tracker.prepare_render() else {
             return;
         };
-        let ack = self.pending_configure.take();
-        if let Some(cfg) = &ack {
-            self.active_logical = cfg.logical_size;
-            self.active_scale = cfg.scale;
-            self.opened_input_ns = self.opened_input_ns.max(cfg.opened_input_ns);
-        }
-        let extent = BucketedExtent::from_logical_sticky(
-            self.active_logical,
-            self.active_scale,
-            self.current_extent,
-            false,
-        );
-        let needs_reconfig = extent.needs_reconfigure(self.current_extent);
+        let extent = prepared.extent;
         let make_config = || wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: self.format,
@@ -351,7 +467,7 @@ impl PooledPopupState {
             alpha_mode: self.alpha_mode,
             view_formats: vec![self.format],
         };
-        if needs_reconfig {
+        if prepared.needs_reconfig {
             self.target.configure(device, &make_config());
         }
         let Some(frame) = self.target.acquire(device, make_config, || {}) else {
@@ -361,7 +477,7 @@ impl PooledPopupState {
             .texture()
             .create_view(&wgpu::TextureViewDescriptor::default());
         let redraw = [PixelRect::full(extent.swapchain)];
-        let _ = renderer.prepare_scene(device, queue, scene, extent.swapchain, None, None);
+        let _ = renderer.prepare_scene(device, queue, &prepared.scene, extent.swapchain, None, None);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ui popup encoder"),
         });
@@ -383,7 +499,7 @@ impl PooledPopupState {
             extent.viewport_source(),
             extent.viewport_destination(),
         );
-        if let Some(cfg) = ack {
+        if let Some(cfg) = &prepared.configure {
             cfg.ack.ack(cfg.serial, cfg.logical_size);
         }
         let now_ns = shared.now_ns();
@@ -392,8 +508,8 @@ impl PooledPopupState {
             platform,
             PendingPopupFeedback {
                 slot: self.slot,
-                generation: self.configured_gen,
-                opened_input_ns: self.opened_input_ns,
+                generation: prepared.generation,
+                opened_input_ns: prepared.opened_input_ns,
                 presented_fallback_ns: now_ns,
             },
         );
@@ -415,8 +531,7 @@ impl PooledPopupState {
         );
         platform.flush();
 
-        self.current_extent = Some(extent);
-        self.dirty = false;
+        self.tracker.finish_render(&prepared);
         match self.slot {
             PopupSlot::Menu => shared
                 .telemetry
@@ -861,12 +976,7 @@ fn run_compositor<App: CtkApp>(
                     PopupSlot::Menu => &mut menu_popup,
                     PopupSlot::Tooltip => &mut tooltip_popup,
                 };
-                if generation > target.closed_gen {
-                    target.scene_gen = generation;
-                    target.scene = Some(scene);
-                    target.opened_input_ns = target.opened_input_ns.max(opened_input_ns);
-                    target.dirty = true;
-                }
+                target.tracker.on_scene(generation, scene, opened_input_ns);
             }
             CompMsg::PopupConfigure {
                 slot,
@@ -881,28 +991,23 @@ fn run_compositor<App: CtkApp>(
                     PopupSlot::Menu => &mut menu_popup,
                     PopupSlot::Tooltip => &mut tooltip_popup,
                 };
-                if generation > target.closed_gen {
-                    target.configured_gen = generation;
-                    target.pending_configure = Some(PendingPopupConfigure {
+                target.tracker.on_configure(
+                    generation,
+                    PendingPopupConfigure {
                         serial,
                         ack,
                         logical_size,
                         scale,
                         opened_input_ns,
-                    });
-                    target.dirty = true;
-                }
+                    },
+                );
             }
             CompMsg::PopupClose { slot, generation } => {
                 let target = match slot {
                     PopupSlot::Menu => &mut menu_popup,
                     PopupSlot::Tooltip => &mut tooltip_popup,
                 };
-                target.closed_gen = target.closed_gen.max(generation);
-                target.pending_configure = None;
-                target.current_extent = None;
-                target.scene = None;
-                target.dirty = false;
+                target.tracker.on_close(generation);
             }
             CompMsg::Shutdown => {
                 shutdown = true;
@@ -1716,5 +1821,78 @@ mod tests {
             parent: None,
         });
         assert!(scene_needs_present(true, false, false, false, false, false, &clip_moved, &damage));
+    }
+
+    #[test]
+    fn late_popup_close_after_replacement_scene_and_configure_preserves_newer_generation() {
+        struct NoopAck;
+        impl PopupAck for NoopAck {
+            fn ack(&self, _: u32, _: [u32; 2]) {}
+        }
+
+        let make_scene = |w: f32, h: f32, scale: f32| {
+            Arc::new(SceneTransaction::empty(ctk_scene::Size::new(w, h), scale))
+        };
+        let make_cfg = |serial: u32, size: [u32; 2], scale: f64, ts: u64| PendingPopupConfigure {
+            serial,
+            ack: Box::new(NoopAck),
+            logical_size: size,
+            scale,
+            opened_input_ns: ts,
+        };
+
+        let mut tracker = PopupSlotTracker::new();
+        tracker.on_scene(1, make_scene(180.0, 120.0, 1.0), 10);
+        tracker.on_configure(1, make_cfg(1, [180, 120], 1.0, 10));
+        let frame_a = tracker.prepare_render().expect("gen 1 ready");
+        assert_eq!(frame_a.generation, 1);
+        tracker.finish_render(&frame_a);
+
+        tracker.on_scene(2, make_scene(220.0, 160.0, 2.0), 20);
+        tracker.on_configure(2, make_cfg(2, [220, 160], 2.0, 20));
+        tracker.on_close(1);
+
+        assert_eq!(tracker.closed_gen(), 1);
+        assert_eq!(tracker.scene_gen(), 2);
+        assert_eq!(tracker.configured_gen(), 2);
+        assert!(tracker.has_scene());
+        assert!(tracker.has_pending_configure());
+        assert!(tracker.ready_to_render());
+        let frame_b = tracker.prepare_render().expect("gen 2 survives late Close(1)");
+        assert_eq!(frame_b.generation, 2);
+        assert_eq!(frame_b.logical_size(), [220, 160]);
+        assert_eq!(frame_b.physical_size(), [440, 320]);
+        tracker.finish_render(&frame_b);
+
+        tracker.on_close(1);
+        assert!(tracker.has_extent(), "late Close(1) must not clear gen 2 extent");
+        assert!(tracker.has_scene(), "late Close(1) must not clear gen 2 scene");
+        tracker.on_scene(2, make_scene(220.0, 160.0, 2.0), 25);
+        assert!(tracker.prepare_render().is_some(), "gen 2 follow-up redraw must still render");
+
+        let mut scene_first = PopupSlotTracker::new();
+        scene_first.on_scene(1, make_scene(180.0, 120.0, 1.0), 10);
+        scene_first.on_configure(1, make_cfg(1, [180, 120], 1.0, 10));
+        let f1 = scene_first.prepare_render().unwrap();
+        scene_first.finish_render(&f1);
+
+        scene_first.on_scene(2, make_scene(240.0, 180.0, 1.0), 30);
+        scene_first.on_close(1);
+        assert!(scene_first.has_scene(), "late Close(1) must keep already-received Scene(2)");
+        assert!(!scene_first.has_extent(), "late Close(1) clears stale gen 1 extent");
+        assert!(!scene_first.ready_to_render());
+        scene_first.on_configure(2, make_cfg(3, [240, 180], 1.0, 30));
+        let f2 = scene_first.prepare_render().expect("Configure(2) pairs with preserved Scene(2)");
+        assert_eq!(f2.generation, 2);
+        assert_eq!(f2.logical_size(), [240, 180]);
+        scene_first.finish_render(&f2);
+
+        scene_first.on_close(2);
+        assert!(!scene_first.has_scene());
+        assert!(!scene_first.has_pending_configure());
+        assert!(!scene_first.has_extent());
+        scene_first.on_scene(2, make_scene(240.0, 180.0, 1.0), 40);
+        scene_first.on_configure(2, make_cfg(4, [240, 180], 1.0, 40));
+        assert!(!scene_first.ready_to_render(), "retired gen 2 must reject stale Scene(2) and Configure(2)");
     }
 }

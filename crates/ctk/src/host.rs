@@ -7,7 +7,7 @@ use ctk_scene::{CursorIcon, Rect};
 
 use crate::component::{Component, ComponentInput, Components};
 use crate::dispatch::{CaptureTransition, Effect, PointerEvent, PointerPhase, PointerSource};
-use crate::epoch::{PlatformReconciler, ShellEpochs};
+use crate::epoch::ShellEpochs;
 use crate::focus::FocusScopeKind;
 use crate::glass::GlassOwnership;
 use crate::hit::{MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset};
@@ -106,7 +106,6 @@ pub struct WindowShell<PK, PM, G, T, O> {
     pub popups: PopupStack<PK, PM>,
     pub window_chrome: WindowChromeInteraction,
     pub epochs: ShellEpochs,
-    pub reconciler: PlatformReconciler,
     pub last_viewport: [f32; 2],
     pub last_scale: f32,
     pub next_action_seq: u64,
@@ -143,7 +142,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             popups: PopupStack::new(),
             window_chrome: WindowChromeInteraction::new(),
             epochs: ShellEpochs::default(),
-            reconciler: PlatformReconciler::new(),
             last_viewport: [1200.0, 900.0],
             last_scale: 1.0,
             next_action_seq: 1,

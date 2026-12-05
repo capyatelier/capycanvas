@@ -177,7 +177,9 @@ impl HeadlessWindowState {
                 closed.push((PopupSlot::Tooltip, prev.generation));
             }
         }
-        if let Some(prev) = self.popup_mut(slot).take() {
+        if let Some(prev) = self.popup_mut(slot).take()
+            && prev.generation != generation
+        {
             closed.push((slot, prev.generation));
         }
         let size = [logical_size[0].max(1), logical_size[1].max(1)];

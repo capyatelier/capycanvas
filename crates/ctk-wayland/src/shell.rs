@@ -919,9 +919,10 @@ struct FeedbackTag {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PopupTag {
-    slot: PopupSlot,
-    generation: u64,
+pub(crate) struct PopupTag {
+    pub(crate) slot: PopupSlot,
+    pub(crate) generation: u64,
+    pub(crate) mapping_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1137,12 +1138,329 @@ impl InputSerials {
     }
 }
 
-struct ActiveWaylandPopup {
-    generation: u64,
-    xdg_surface: XdgSurface,
-    xdg_popup: XdgPopup,
-    logical_size: [u32; 2],
-    opened_input_ns: u64,
+pub(crate) struct ActivePopupMapping<S, P> {
+    pub(crate) generation: u64,
+    pub(crate) mapping_id: u64,
+    pub(crate) grab: bool,
+    pub(crate) xdg_surface: S,
+    pub(crate) xdg_popup: P,
+    pub(crate) logical_size: [u32; 2],
+    pub(crate) opened_input_ns: u64,
+}
+
+pub(crate) trait PopupSurfaceOps<S, P> {
+    fn create_popup(&mut self, spec: PopupOpenSpec, tag: PopupTag) -> (S, P);
+    fn can_reposition(&self, popup: &P) -> bool;
+    fn reposition_popup(&mut self, popup: &P, spec: PopupOpenSpec, token: u32);
+    fn destroy_popup(&mut self, slot: PopupSlot, xdg_surface: S, xdg_popup: P);
+}
+
+pub(crate) struct WaylandPopupSlots<S, P> {
+    menu: Option<ActivePopupMapping<S, P>>,
+    tooltip: Option<ActivePopupMapping<S, P>>,
+    next_mapping_id: u64,
+    next_reposition_token: u32,
+}
+
+impl<S, P> Default for WaylandPopupSlots<S, P> {
+    fn default() -> Self {
+        Self {
+            menu: None,
+            tooltip: None,
+            next_mapping_id: 1,
+            next_reposition_token: 1,
+        }
+    }
+}
+
+impl<S, P> WaylandPopupSlots<S, P> {
+    fn slot(&self, slot: PopupSlot) -> &Option<ActivePopupMapping<S, P>> {
+        match slot {
+            PopupSlot::Menu => &self.menu,
+            PopupSlot::Tooltip => &self.tooltip,
+        }
+    }
+
+    fn slot_mut(&mut self, slot: PopupSlot) -> &mut Option<ActivePopupMapping<S, P>> {
+        match slot {
+            PopupSlot::Menu => &mut self.menu,
+            PopupSlot::Tooltip => &mut self.tooltip,
+        }
+    }
+
+    pub(crate) fn is_menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    pub(crate) fn active_surface(&self, slot: PopupSlot) -> Option<PopupSurface> {
+        self.slot(slot).as_ref().map(|a| PopupSurface {
+            slot,
+            generation: a.generation,
+        })
+    }
+
+    fn alloc_mapping_id(&mut self) -> u64 {
+        let id = self.next_mapping_id;
+        self.next_mapping_id = self.next_mapping_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn alloc_reposition_token(&mut self) -> u32 {
+        let token = self.next_reposition_token;
+        self.next_reposition_token = self.next_reposition_token.wrapping_add(1).max(1);
+        token
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn close_if_generation(
+        &mut self,
+        slot: PopupSlot,
+        expected_generation: Option<u64>,
+        notify_ui: bool,
+        comp_tx: &CompSender,
+        ui_tx: &ShellUiSender,
+        router: &mut InputRouter,
+        mut set_mapped: impl FnMut(PopupSlot, bool),
+        ops: &mut impl PopupSurfaceOps<S, P>,
+    ) {
+        if let Some(expected) = expected_generation
+            && self
+                .slot(slot)
+                .as_ref()
+                .is_none_or(|active| active.generation != expected)
+        {
+            return;
+        }
+        let removed = self.slot_mut(slot).take();
+        set_mapped(slot, false);
+        router.set_popup_generation(slot, None);
+        if let Some(active) = removed {
+            let _ = comp_tx.send(CompMsg::PopupClose {
+                slot,
+                generation: active.generation,
+            });
+            ops.destroy_popup(slot, active.xdg_surface, active.xdg_popup);
+            if notify_ui {
+                ui_tx.send(ShellUiMsg::PopupDismissed {
+                    slot,
+                    generation: active.generation,
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_popup(
+        &mut self,
+        spec: PopupOpenSpec,
+        configured: bool,
+        comp_tx: &CompSender,
+        ui_tx: &ShellUiSender,
+        router: &mut InputRouter,
+        mut set_mapped: impl FnMut(PopupSlot, bool),
+        ops: &mut impl PopupSurfaceOps<S, P>,
+    ) {
+        if spec.slot == PopupSlot::Menu {
+            self.close_if_generation(
+                PopupSlot::Tooltip,
+                None,
+                false,
+                comp_tx,
+                ui_tx,
+                router,
+                &mut set_mapped,
+                ops,
+            );
+        }
+        if !configured {
+            self.close_if_generation(
+                spec.slot,
+                None,
+                false,
+                comp_tx,
+                ui_tx,
+                router,
+                &mut set_mapped,
+                ops,
+            );
+            return;
+        }
+        let size = [spec.logical_size[0].max(1), spec.logical_size[1].max(1)];
+        let same_gen = self
+            .slot(spec.slot)
+            .as_ref()
+            .is_some_and(|a| a.generation == spec.generation);
+        if same_gen {
+            let can_repo = self
+                .slot(spec.slot)
+                .as_ref()
+                .is_some_and(|a| a.grab == spec.grab && ops.can_reposition(&a.xdg_popup));
+            if can_repo {
+                let token = self.alloc_reposition_token();
+                if let Some(active) = self.slot_mut(spec.slot).as_mut() {
+                    ops.reposition_popup(&active.xdg_popup, spec, token);
+                    active.logical_size = size;
+                    active.opened_input_ns = active.opened_input_ns.max(spec.opened_input_ns);
+                }
+                router.set_popup_generation(spec.slot, Some(spec.generation));
+                return;
+            }
+            if let Some(old) = self.slot_mut(spec.slot).take() {
+                ops.destroy_popup(spec.slot, old.xdg_surface, old.xdg_popup);
+            }
+        } else if self.slot(spec.slot).is_some() {
+            self.close_if_generation(
+                spec.slot,
+                None,
+                false,
+                comp_tx,
+                ui_tx,
+                router,
+                &mut set_mapped,
+                ops,
+            );
+        }
+        let mapping_id = self.alloc_mapping_id();
+        let tag = PopupTag {
+            slot: spec.slot,
+            generation: spec.generation,
+            mapping_id,
+        };
+        let (xdg_surface, xdg_popup) = ops.create_popup(spec, tag);
+        *self.slot_mut(spec.slot) = Some(ActivePopupMapping {
+            generation: spec.generation,
+            mapping_id,
+            grab: spec.grab,
+            xdg_surface,
+            xdg_popup,
+            logical_size: size,
+            opened_input_ns: spec.opened_input_ns,
+        });
+        router.set_popup_generation(spec.slot, Some(spec.generation));
+    }
+
+    pub(crate) fn on_popup_configure(&mut self, tag: PopupTag, width: i32, height: i32) {
+        if width > 0
+            && height > 0
+            && let Some(active) = self.slot_mut(tag.slot).as_mut()
+            && active.generation == tag.generation
+            && active.mapping_id == tag.mapping_id
+        {
+            active.logical_size = [width as u32, height as u32];
+        }
+    }
+
+    pub(crate) fn matches_active(&self, tag: PopupTag) -> bool {
+        self.slot(tag.slot).as_ref().is_some_and(|active| {
+            active.generation == tag.generation && active.mapping_id == tag.mapping_id
+        })
+    }
+
+    pub(crate) fn on_surface_configure(
+        &self,
+        tag: PopupTag,
+        serial: u32,
+        ack: Box<dyn PopupAck>,
+        scale: f64,
+        comp_tx: &CompSender,
+    ) {
+        if let Some(active) = self
+            .slot(tag.slot)
+            .as_ref()
+            .filter(|a| a.generation == tag.generation && a.mapping_id == tag.mapping_id)
+        {
+            let _ = comp_tx.send(CompMsg::PopupConfigure {
+                slot: tag.slot,
+                generation: tag.generation,
+                serial,
+                ack,
+                logical_size: active.logical_size,
+                scale,
+                opened_input_ns: active.opened_input_ns,
+            });
+        }
+    }
+}
+
+struct WaylandPopupBackend<'a> {
+    wm_base: &'a XdgWmBase,
+    qh: &'a QueueHandle<ShellState>,
+    parent_xdg: &'a XdgSurface,
+    menu_surface: &'a WlSurface,
+    tooltip_surface: &'a WlSurface,
+    seat: Option<&'a WlSeat>,
+    grab_serial: Option<u32>,
+    conn: &'a Connection,
+}
+
+impl WaylandPopupBackend<'_> {
+    fn surface_for(&self, slot: PopupSlot) -> &WlSurface {
+        match slot {
+            PopupSlot::Menu => self.menu_surface,
+            PopupSlot::Tooltip => self.tooltip_surface,
+        }
+    }
+
+    fn build_positioner(&self, spec: PopupOpenSpec) -> XdgPositioner {
+        let pos = self.wm_base.create_positioner(self.qh, ());
+        let w = spec.logical_size[0].max(1) as i32;
+        let h = spec.logical_size[1].max(1) as i32;
+        let ax = spec.anchor_rect.x.round() as i32;
+        let ay = spec.anchor_rect.y.round() as i32;
+        let aw = spec.anchor_rect.width.round().max(1.0) as i32;
+        let ah = spec.anchor_rect.height.round().max(1.0) as i32;
+        pos.set_size(w, h);
+        pos.set_anchor_rect(ax, ay, aw, ah);
+        pos.set_anchor(Anchor::BottomLeft);
+        pos.set_gravity(Gravity::BottomRight);
+        pos.set_constraint_adjustment(
+            ConstraintAdjustment::FlipX
+                | ConstraintAdjustment::FlipY
+                | ConstraintAdjustment::SlideX
+                | ConstraintAdjustment::SlideY
+                | ConstraintAdjustment::ResizeX
+                | ConstraintAdjustment::ResizeY,
+        );
+        pos
+    }
+}
+
+impl PopupSurfaceOps<XdgSurface, XdgPopup> for WaylandPopupBackend<'_> {
+    fn create_popup(&mut self, spec: PopupOpenSpec, tag: PopupTag) -> (XdgSurface, XdgPopup) {
+        let pos = self.build_positioner(spec);
+        let surf = self.surface_for(spec.slot);
+        let xdg_surface = self.wm_base.get_xdg_surface(surf, self.qh, tag);
+        let xdg_popup = xdg_surface.get_popup(Some(self.parent_xdg), &pos, self.qh, tag);
+        pos.destroy();
+        if spec.grab
+            && let (Some(serial), Some(seat)) = (self.grab_serial, self.seat)
+        {
+            xdg_popup.grab(seat, serial);
+        }
+        surf.commit();
+        let _ = self.conn.flush();
+        (xdg_surface, xdg_popup)
+    }
+
+    fn can_reposition(&self, popup: &XdgPopup) -> bool {
+        popup.version() >= 3
+    }
+
+    fn reposition_popup(&mut self, popup: &XdgPopup, spec: PopupOpenSpec, token: u32) {
+        let pos = self.build_positioner(spec);
+        popup.reposition(&pos, token);
+        pos.destroy();
+        let _ = self.conn.flush();
+    }
+
+    fn destroy_popup(&mut self, slot: PopupSlot, xdg_surface: XdgSurface, xdg_popup: XdgPopup) {
+        xdg_popup.destroy();
+        xdg_surface.destroy();
+        let surf = self.surface_for(slot);
+        surf.attach(None, 0, 0);
+        surf.commit();
+        let _ = self.conn.flush();
+    }
 }
 
 #[derive(Default)]
@@ -1382,8 +1700,7 @@ struct ShellState {
     tooltip_surface: WlSurface,
     menu_viewport: Option<WpViewport>,
     tooltip_viewport: Option<WpViewport>,
-    active_menu: Option<ActiveWaylandPopup>,
-    active_tooltip: Option<ActiveWaylandPopup>,
+    popups: WaylandPopupSlots<XdgSurface, XdgPopup>,
     seat: Option<WlSeat>,
     pointer: Option<WlPointer>,
     touch: Option<WlTouch>,
@@ -1485,15 +1802,9 @@ impl ShellState {
 
     fn classify_popup_surface(&self, surface: &WlSurface) -> Option<PopupSurface> {
         if *surface == self.menu_surface {
-            self.active_menu.as_ref().map(|a| PopupSurface {
-                slot: PopupSlot::Menu,
-                generation: a.generation,
-            })
+            self.popups.active_surface(PopupSlot::Menu)
         } else if *surface == self.tooltip_surface {
-            self.active_tooltip.as_ref().map(|a| PopupSurface {
-                slot: PopupSlot::Tooltip,
-                generation: a.generation,
-            })
+            self.popups.active_surface(PopupSlot::Tooltip)
         } else {
             None
         }
@@ -1646,35 +1957,6 @@ impl ShellState {
         }));
     }
 
-    fn popup_surface_for(&self, slot: PopupSlot) -> &WlSurface {
-        match slot {
-            PopupSlot::Menu => &self.menu_surface,
-            PopupSlot::Tooltip => &self.tooltip_surface,
-        }
-    }
-
-    fn popup_slot_mut(&mut self, slot: PopupSlot) -> &mut Option<ActiveWaylandPopup> {
-        match slot {
-            PopupSlot::Menu => &mut self.active_menu,
-            PopupSlot::Tooltip => &mut self.active_tooltip,
-        }
-    }
-
-    fn set_popup_mapped_flag(&self, slot: PopupSlot, mapped: bool) {
-        match slot {
-            PopupSlot::Menu => self
-                .shared
-                .telemetry
-                .menu_popup_mapped
-                .store(mapped, Ordering::Release),
-            PopupSlot::Tooltip => self
-                .shared
-                .telemetry
-                .tooltip_popup_mapped
-                .store(mapped, Ordering::Release),
-        }
-    }
-
     fn close_popup(&mut self, slot: PopupSlot, conn: &Connection, notify_ui: bool) {
         self.close_popup_if_generation(slot, None, conn, notify_ui);
     }
@@ -1686,35 +1968,30 @@ impl ShellState {
         conn: &Connection,
         notify_ui: bool,
     ) {
-        if let Some(expected) = expected_generation
-            && self
-                .popup_slot_mut(slot)
-                .as_ref()
-                .is_none_or(|active| active.generation != expected)
-        {
-            return;
-        }
-        let removed = self.popup_slot_mut(slot).take();
-        self.set_popup_mapped_flag(slot, false);
-        self.router.set_popup_generation(slot, None);
-        if let Some(active) = removed {
-            let _ = self.comp_tx.send(CompMsg::PopupClose {
-                slot,
-                generation: active.generation,
-            });
-            active.xdg_popup.destroy();
-            active.xdg_surface.destroy();
-            let surf = self.popup_surface_for(slot);
-            surf.attach(None, 0, 0);
-            surf.commit();
-            let _ = conn.flush();
-            if notify_ui {
-                self.ui_tx.send(ShellUiMsg::PopupDismissed {
-                    slot,
-                    generation: active.generation,
-                });
-            }
-        }
+        let telemetry = Arc::clone(&self.shared.telemetry);
+        let mut backend = WaylandPopupBackend {
+            wm_base: &self.wm_base,
+            qh: &self.qh,
+            parent_xdg: &self.xdg_surface,
+            menu_surface: &self.menu_surface,
+            tooltip_surface: &self.tooltip_surface,
+            seat: self.seat.as_ref(),
+            grab_serial: None,
+            conn,
+        };
+        self.popups.close_if_generation(
+            slot,
+            expected_generation,
+            notify_ui,
+            &self.comp_tx,
+            &self.ui_tx,
+            &mut self.router,
+            |s, mapped| match s {
+                PopupSlot::Menu => telemetry.menu_popup_mapped.store(mapped, Ordering::Release),
+                PopupSlot::Tooltip => telemetry.tooltip_popup_mapped.store(mapped, Ordering::Release),
+            },
+            &mut backend,
+        );
     }
 
     fn close_all_popups(&mut self, conn: &Connection, notify_ui: bool) {
@@ -1723,59 +2000,31 @@ impl ShellState {
     }
 
     fn open_popup(&mut self, spec: PopupOpenSpec, conn: &Connection) {
-        if spec.slot == PopupSlot::Menu {
-            self.close_popup(PopupSlot::Tooltip, conn, false);
-        }
-        self.close_popup(spec.slot, conn, false);
-        if !self.shared.shell.layout.load().configured {
-            return;
-        }
-        let pos = self.wm_base.create_positioner(&self.qh, ());
-        let w = spec.logical_size[0].max(1) as i32;
-        let h = spec.logical_size[1].max(1) as i32;
-        let ax = spec.anchor_rect.x.round() as i32;
-        let ay = spec.anchor_rect.y.round() as i32;
-        let aw = spec.anchor_rect.width.round().max(1.0) as i32;
-        let ah = spec.anchor_rect.height.round().max(1.0) as i32;
-        pos.set_size(w, h);
-        pos.set_anchor_rect(ax, ay, aw, ah);
-        pos.set_anchor(Anchor::BottomLeft);
-        pos.set_gravity(Gravity::BottomRight);
-        pos.set_constraint_adjustment(
-            ConstraintAdjustment::FlipX
-                | ConstraintAdjustment::FlipY
-                | ConstraintAdjustment::SlideX
-                | ConstraintAdjustment::SlideY
-                | ConstraintAdjustment::ResizeX
-                | ConstraintAdjustment::ResizeY,
-        );
-
-        let tag = PopupTag {
-            slot: spec.slot,
-            generation: spec.generation,
+        let configured = self.shared.shell.layout.load().configured;
+        let grab_serial = spec.grab.then(|| self.serials.popup_grab_serial()).flatten();
+        let telemetry = Arc::clone(&self.shared.telemetry);
+        let mut backend = WaylandPopupBackend {
+            wm_base: &self.wm_base,
+            qh: &self.qh,
+            parent_xdg: &self.xdg_surface,
+            menu_surface: &self.menu_surface,
+            tooltip_surface: &self.tooltip_surface,
+            seat: self.seat.as_ref(),
+            grab_serial,
+            conn,
         };
-        let surf = self.popup_surface_for(spec.slot).clone();
-        let xdg_surface = self.wm_base.get_xdg_surface(&surf, &self.qh, tag);
-        let xdg_popup = xdg_surface.get_popup(Some(&self.xdg_surface), &pos, &self.qh, tag);
-        pos.destroy();
-        if spec.grab {
-            let live_serial = self.serials.popup_grab_serial();
-            if let (Some(serial), Some(seat)) = (live_serial, &self.seat) {
-                xdg_popup.grab(seat, serial);
-            }
-        }
-        surf.commit();
-        let _ = conn.flush();
-
-        *self.popup_slot_mut(spec.slot) = Some(ActiveWaylandPopup {
-            generation: spec.generation,
-            xdg_surface,
-            xdg_popup,
-            logical_size: [w as u32, h as u32],
-            opened_input_ns: spec.opened_input_ns,
-        });
-        self.router
-            .set_popup_generation(spec.slot, Some(spec.generation));
+        self.popups.open_popup(
+            spec,
+            configured,
+            &self.comp_tx,
+            &self.ui_tx,
+            &mut self.router,
+            |s, mapped| match s {
+                PopupSlot::Menu => telemetry.menu_popup_mapped.store(mapped, Ordering::Release),
+                PopupSlot::Tooltip => telemetry.tooltip_popup_mapped.store(mapped, Ordering::Release),
+            },
+            &mut backend,
+        );
     }
 
     fn sync_text_input(&mut self, conn: &Connection) {
@@ -2093,8 +2342,7 @@ fn run_shell(
         tooltip_surface,
         menu_viewport,
         tooltip_viewport,
-        active_menu: None,
-        active_tooltip: None,
+        popups: WaylandPopupSlots::default(),
         seat,
         pointer: None,
         touch: None,
@@ -2281,22 +2529,10 @@ impl Dispatch<XdgPopup, PopupTag> for ShellState {
     ) {
         match event {
             xdg_popup::Event::Configure { width, height, .. } => {
-                if width > 0 && height > 0 {
-                    if let Some(active) = state.popup_slot_mut(tag.slot).as_mut() {
-                        if active.generation == tag.generation {
-                            active.logical_size = [width as u32, height as u32];
-                        }
-                    }
-                }
+                state.popups.on_popup_configure(*tag, width, height);
             }
-            xdg_popup::Event::PopupDone => {
-                let matches_active = state
-                    .popup_slot_mut(tag.slot)
-                    .as_ref()
-                    .is_some_and(|a| a.generation == tag.generation);
-                if matches_active {
-                    state.close_popup(tag.slot, conn, true);
-                }
+            xdg_popup::Event::PopupDone if state.popups.matches_active(*tag) => {
+                state.close_popup(tag.slot, conn, true);
             }
             _ => {}
         }
@@ -2313,23 +2549,13 @@ impl Dispatch<XdgSurface, PopupTag> for ShellState {
         _qh: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
-            let scale = state.scale;
-            let active_info = state
-                .popup_slot_mut(tag.slot)
-                .as_ref()
-                .filter(|active| active.generation == tag.generation)
-                .map(|active| (active.logical_size, active.opened_input_ns));
-            if let Some((logical_size, opened_input_ns)) = active_info {
-                let _ = state.comp_tx.send(CompMsg::PopupConfigure {
-                    slot: tag.slot,
-                    generation: tag.generation,
-                    serial,
-                    ack: Box::new(WaylandPopupAck(proxy.clone())),
-                    logical_size,
-                    scale,
-                    opened_input_ns,
-                });
-            }
+            state.popups.on_surface_configure(
+                *tag,
+                serial,
+                Box::new(WaylandPopupAck(proxy.clone())),
+                state.scale,
+                &state.comp_tx,
+            );
         }
     }
 }
@@ -2847,7 +3073,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 if state.router.pointer_surface().is_none() && pressed {
                     if button == 272 {
                         if let Some(edge) = state.resize_edge_at(state.router.pointer_logical()) {
-                            if state.active_menu.is_some() {
+                            if state.popups.is_menu_open() {
                                 state.close_popup(PopupSlot::Menu, conn, true);
                             }
                             if state.start_interactive_resize(edge, serial, event_ns, conn) {
@@ -2855,7 +3081,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                             }
                         }
                         if state.router.hits_ui(state.router.pointer_logical())
-                            && state.active_menu.is_none()
+                            && !state.popups.is_menu_open()
                         {
                             let seat_id = state.seat_id();
                             press_grant = Some(state.serials.record_pointer_primary(seat_id, serial));
@@ -2942,14 +3168,14 @@ impl Dispatch<WlTouch, ()> for ShellState {
                 let mut press_grant = None;
                 if popup_surface.is_none() {
                     if let Some(edge) = state.resize_edge_at(pos) {
-                        if state.active_menu.is_some() {
+                        if state.popups.is_menu_open() {
                             state.close_popup(PopupSlot::Menu, conn, true);
                         }
                         if state.start_interactive_resize(edge, serial, event_ns, conn) {
                             return;
                         }
                     }
-                    if state.router.hits_ui(pos) && state.active_menu.is_none() {
+                    if state.router.hits_ui(pos) && !state.popups.is_menu_open() {
                         let seat_id = state.seat_id();
                         press_grant = Some(state.serials.record_touch_down(seat_id, id, serial));
                     }
@@ -3463,7 +3689,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                         let popup_surface = committed.surface.popup();
                         if phase == PenContactPhase::Down
                             && popup_surface.is_none()
-                            && state.active_menu.is_none()
+                            && !state.popups.is_menu_open()
                             && let (Some(edge), Some(serial)) = (
                                 state.resize_edge_at(committed.logical_position),
                                 committed.down_serial,
@@ -3475,7 +3701,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                         }
                         let press_grant = if phase == PenContactPhase::Down
                             && popup_surface.is_none()
-                            && state.active_menu.is_none()
+                            && !state.popups.is_menu_open()
                             && state.router.hits_ui(committed.logical_position)
                         {
                             let seat_id = state.seat_id();
@@ -4154,5 +4380,166 @@ mod tests {
                 backend: AppliedCursorBackend::ShapeProtocol(CursorShape::ColResize),
             }
         );
+    }
+
+    #[test]
+    fn same_generation_popup_relayout_keeps_popup_alive_and_renders_replacement_scenes() {
+        use ctk_runtime::compositor::{PendingPopupConfigure, PopupSlotTracker};
+        use ctk_scene::{Rect, SceneTransaction, Size};
+
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+        struct NoopAck;
+        impl PopupAck for NoopAck {
+            fn ack(&self, _: u32, _: [u32; 2]) {}
+        }
+        #[derive(Debug, PartialEq)]
+        enum RecordedPopupOp {
+            Create(PopupTag, [u32; 2]),
+            Reposition(PopupTag, [u32; 2], u32),
+            Destroy(PopupTag),
+        }
+        struct RecordingPopupOps {
+            supports_reposition: bool,
+            ops: Vec<RecordedPopupOp>,
+        }
+        impl PopupSurfaceOps<PopupTag, PopupTag> for RecordingPopupOps {
+            fn create_popup(&mut self, spec: PopupOpenSpec, tag: PopupTag) -> (PopupTag, PopupTag) {
+                self.ops.push(RecordedPopupOp::Create(tag, spec.logical_size));
+                (tag, tag)
+            }
+            fn can_reposition(&self, _: &PopupTag) -> bool {
+                self.supports_reposition
+            }
+            fn reposition_popup(&mut self, popup: &PopupTag, spec: PopupOpenSpec, token: u32) {
+                self.ops.push(RecordedPopupOp::Reposition(*popup, spec.logical_size, token));
+            }
+            fn destroy_popup(&mut self, _: PopupSlot, xdg_surface: PopupTag, _: PopupTag) {
+                self.ops.push(RecordedPopupOp::Destroy(xdg_surface));
+            }
+        }
+
+        let drain_into_tracker = |comp_rx: &mpsc::Receiver<CompMsg>, tracker: &mut PopupSlotTracker| {
+            for msg in comp_rx.try_iter() {
+                match msg {
+                    CompMsg::PopupScene { generation, scene, opened_input_ns, .. } => {
+                        tracker.on_scene(generation, scene, opened_input_ns);
+                    }
+                    CompMsg::PopupConfigure {
+                        generation,
+                        serial,
+                        ack,
+                        logical_size,
+                        scale,
+                        opened_input_ns,
+                        ..
+                    } => {
+                        tracker.on_configure(
+                            generation,
+                            PendingPopupConfigure {
+                                serial,
+                                ack,
+                                logical_size,
+                                scale,
+                                opened_input_ns,
+                            },
+                        );
+                    }
+                    CompMsg::PopupClose { generation, .. } => tracker.on_close(generation),
+                    _ => {}
+                }
+            }
+        };
+
+        for supports_reposition in [true, false] {
+            let shared = Arc::new(RuntimeCore::default());
+            let (raw_comp_tx, comp_rx) = mpsc::channel();
+            let comp_tx = CompSender::new(raw_comp_tx, Arc::new(NoopWaker));
+            let (ui_tx_raw, _ui_rx) = mpsc::channel();
+            let ui_tx = ShellUiSender::from_channel(ui_tx_raw);
+            let mut router = InputRouter::new(Arc::clone(&shared), comp_tx.clone(), ui_tx.clone());
+            let mut slots: WaylandPopupSlots<PopupTag, PopupTag> = WaylandPopupSlots::default();
+            let mut ops = RecordingPopupOps { supports_reposition, ops: Vec::new() };
+            let mut tracker = PopupSlotTracker::new();
+
+            let spec1 = PopupOpenSpec {
+                slot: PopupSlot::Menu,
+                generation: 7,
+                anchor_rect: Rect::new(100.0, 40.0, 80.0, 24.0),
+                logical_size: [200, 140],
+                grab: true,
+                opened_input_ns: 1_000,
+            };
+            slots.open_popup(spec1, true, &comp_tx, &ui_tx, &mut router, |_, _| {}, &mut ops);
+            let tag1 = PopupTag { slot: PopupSlot::Menu, generation: 7, mapping_id: 1 };
+            assert!(slots.matches_active(tag1));
+            assert_eq!(router.popup_generation(PopupSlot::Menu), Some(7));
+
+            let _ = comp_tx.send(CompMsg::PopupScene {
+                slot: PopupSlot::Menu,
+                generation: 7,
+                scene: Arc::new(SceneTransaction::empty(Size::new(200.0, 140.0), 1.0)),
+                opened_input_ns: 1_000,
+            });
+            slots.on_popup_configure(tag1, 200, 140);
+            slots.on_surface_configure(tag1, 10, Box::new(NoopAck), 1.0, &comp_tx);
+            drain_into_tracker(&comp_rx, &mut tracker);
+            let frame1 = tracker.prepare_render().expect("initial gen 7 renders");
+            assert_eq!(frame1.generation, 7);
+            assert_eq!(frame1.logical_size(), [200, 140]);
+            assert_eq!(frame1.physical_size(), [200, 140]);
+            tracker.finish_render(&frame1);
+
+            let spec2 = PopupOpenSpec {
+                slot: PopupSlot::Menu,
+                generation: 7,
+                anchor_rect: Rect::new(140.0, 60.0, 80.0, 24.0),
+                logical_size: [220, 160],
+                grab: true,
+                opened_input_ns: 2_000,
+            };
+            slots.open_popup(spec2, true, &comp_tx, &ui_tx, &mut router, |_, _| {}, &mut ops);
+            assert_eq!(router.popup_generation(PopupSlot::Menu), Some(7));
+
+            let active_tag = if supports_reposition {
+                assert!(
+                    ops.ops.iter().any(|op| matches!(op, RecordedPopupOp::Reposition(t, [220, 160], 1) if *t == tag1)),
+                    "xdg_shell v3+ must reposition live popup in-place: {:?}",
+                    ops.ops
+                );
+                assert!(
+                    !ops.ops.iter().any(|op| matches!(op, RecordedPopupOp::Destroy(_))),
+                    "in-place reposition must not destroy live popup: {:?}",
+                    ops.ops
+                );
+                tag1
+            } else {
+                let tag2 = PopupTag { slot: PopupSlot::Menu, generation: 7, mapping_id: 2 };
+                assert!(!slots.matches_active(tag1), "retired mapping tag must not match remapped popup");
+                assert!(slots.matches_active(tag2));
+                slots.on_surface_configure(tag1, 11, Box::new(NoopAck), 1.0, &comp_tx);
+                tag2
+            };
+
+            let _ = comp_tx.send(CompMsg::PopupScene {
+                slot: PopupSlot::Menu,
+                generation: 7,
+                scene: Arc::new(SceneTransaction::empty(Size::new(220.0, 160.0), 2.0)),
+                opened_input_ns: 2_000,
+            });
+            slots.on_popup_configure(active_tag, 220, 160);
+            slots.on_surface_configure(active_tag, 12, Box::new(NoopAck), 2.0, &comp_tx);
+            drain_into_tracker(&comp_rx, &mut tracker);
+
+            assert_eq!(tracker.closed_gen(), 0, "same-generation relayout must never retire generation 7");
+            let frame2 = tracker.prepare_render().expect("relayout gen 7 replacement scene must render");
+            assert_eq!(frame2.generation, 7);
+            assert_eq!(frame2.logical_size(), [220, 160]);
+            assert_eq!(frame2.physical_size(), [440, 320]);
+            tracker.finish_render(&frame2);
+        }
     }
 }
