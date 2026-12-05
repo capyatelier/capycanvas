@@ -22,7 +22,7 @@ use layer_ui::{
     PanelMeasurementBatch,
     PanelScrollMeasurement, ToolbarControl, UiAction, UiSnapshot, proof_panel::ProofAction,
 };
-use layer_ui_kit::{CAPY_METRICS, CapyMetrics, metrics::panel};
+use layer_ui_kit::{CAPY_METRICS, CapyMetrics, components::controls::BrushSwatchTexture, metrics::panel};
 
 use crate::{
     SliderId, header::resolve_header_geometry, hit::{ComponentKey, PanelSlot, SceneHits},
@@ -470,12 +470,17 @@ pub struct PanelSharedData {
 
 impl PanelSharedData {
     fn resident_brush_swatch(&self, id: u32) -> Option<BrushSwatchImage> { self.brush_swatches.get(&id)?.image }
-    pub(crate) fn brush_swatch(&self, id: u32) -> Option<(u64, u32, u32)> {
-        self.resident_brush_swatch(id).map(|i| (i.texture, i.width, i.height))
+    pub(crate) fn brush_swatch(&self, id: u32) -> Option<BrushSwatchTexture> {
+        let texture = self.resident_brush_swatch(id)?.texture;
+        Some(if id < layer_ui::OWN_BRUSH_FIRST {
+            BrushSwatchTexture::Bundled(texture)
+        } else {
+            BrushSwatchTexture::Mask(texture)
+        })
     }
     pub(crate) fn brush_swatch_revision(&self, id: u32) -> Option<u64> { self.resident_brush_swatch(id).map(|i| i.revision) }
     pub(crate) fn brush_swatch_needs_request(&self, id: u32, generation: u64) -> bool {
-        self.brush_swatches.get(&id).is_none_or(|slot| slot.image.is_none() || slot.generation != Some(generation))
+        self.brush_swatches.get(&id).is_none_or(|slot| slot.image.is_none() || id >= layer_ui::OWN_BRUSH_FIRST && slot.generation != Some(generation))
     }
     pub fn filter_preview_texture(&self, id: &str, bundled: bool) -> Option<u64> {
         self.filter_preview_textures.get(&(ctk::hash_key(id), bundled)).map(|(_, texture)| *texture)

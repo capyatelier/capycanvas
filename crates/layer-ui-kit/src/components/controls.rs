@@ -513,11 +513,30 @@ pub fn paint_brush_group_chip<T, O>(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrushSwatchTexture { Bundled(u64), Mask(u64) }
+
+impl BrushSwatchTexture {
+    pub const BUNDLED_SIZE: [u32; 2] = [layer_ui::SWATCH_FRAME[0], 2 * (layer_ui::SWATCH_FRAME[1] + 1)];
+
+    pub fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, alpha: f32) {
+        let (texture, uv, tint) = match self {
+            Self::Bundled(texture) => {
+                let span = layer_ui::SWATCH_FRAME[1] as f32 / Self::BUNDLED_SIZE[1] as f32;
+                let uv = if theme.palette.dark { [0., 1. - span, 1., 1.] } else { [0., 0., 1., span] };
+                (texture, uv, Color::WHITE)
+            }
+            Self::Mask(texture) => (texture, [0., 0., 1., 1.], theme.palette.text),
+        };
+        ctx.declare(rect).image(texture, uv, tint.with_alpha(alpha)).finish();
+    }
+}
+
 pub struct BrushPreviewRowSpec<'a> {
     pub rect: Rect,
     pub icon: &'static str,
     pub label: &'a str,
-    pub swatch: Option<(u64, u32, u32)>,
+    pub swatch: Option<BrushSwatchTexture>,
     pub changed: bool,
     pub unavailable: bool,
     pub state: Interaction,
@@ -563,22 +582,8 @@ pub fn paint_brush_preview_row<T, O>(
     let preview_rect = bounds_to_rect(preview_b).translate(spec.rect.x + pad_x, spec.rect.y);
     let caption_rect = bounds_to_rect(caption_b).translate(spec.rect.x + pad_x, spec.rect.y);
 
-    if let Some((tex, _, _)) = spec.swatch {
-        ctx.declare(preview_rect)
-            .image(tex, [0.0, 0.0, 1.0, 1.0], fg)
-            .finish();
-    } else {
-        let bar_h = m.brush_stroke_bar_height.min(preview_rect.height * 0.25).max(3.0);
-        let bar_r = Rect::new(
-            preview_rect.x + m.spacing.lg,
-            preview_rect.y + (preview_rect.height - bar_h) * 0.5,
-            (preview_rect.width - m.spacing.lg * 2.0).max(12.0),
-            bar_h,
-        );
-        ctx.declare(bar_r)
-            .radius(bar_h * 0.5)
-            .fill(c.text.with_alpha(0.16 * content_alpha))
-            .finish();
+    if let Some(swatch) = spec.swatch {
+        swatch.paint(ctx, theme, preview_rect, content_alpha);
     }
 
     let row_base = if selected { c.selection } else { c.panel_opaque };
@@ -1036,7 +1041,7 @@ impl ToolSetChoice<'_> {
         node
     }
     pub fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, state: Interaction,
-        swatch: Option<(u64, u32, u32)>, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>)) {
+        swatch: Option<BrushSwatchTexture>, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>)) {
         use super::ElementKind as E;
         let (item, rect) = (self.item, self.rect.expect("visible measured choice"));
         let state = state.with(Interaction::SELECTED, item.selected).with(Interaction::DISABLED, !item.enabled);
@@ -1899,7 +1904,7 @@ mod tests {
                     rect: Rect::new(0.0, 0.0, 226.0, 54.0),
                     icon: "brush",
                     label: "Ink Pen",
-                    swatch: Some((9001, 400, 80)),
+                    swatch: Some(BrushSwatchTexture::Bundled(9001)),
                     changed: true,
                     unavailable: false,
                     state: Interaction::SELECTED,
@@ -1914,6 +1919,33 @@ mod tests {
             _ => None,
         });
         assert_eq!(row_bg, Some(0.0));
+    }
+
+    #[test]
+    fn brush_preview_row_uses_native_theme_plane_or_tinted_custom_mask() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let paint = |swatch| capture([300., 100.], |ctx| paint_brush_preview_row(ctx, &theme, BrushPreviewRowSpec {
+                rect: Rect::new(0., 0., 226., 54.), icon: "brush", label: "Monoline",
+                swatch, changed: false, unavailable: false, state: Interaction::DISABLED,
+            }));
+            let (unloaded, pending) = paint(None);
+            for swatch in [BrushSwatchTexture::Bundled(9), BrushSwatchTexture::Mask(9)] {
+                let (layout, commands) = paint(Some(swatch));
+                assert_eq!(layout, unloaded);
+                assert!(commands.iter().filter(|c| !matches!(c, DrawCmd::Image { .. })).eq(&pending));
+                let (rect, uv, tint) = commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::Image { texture_id: 9, rect, uv, tint, .. } => Some((*rect, *uv, *tint)), _ => None,
+                }).expect("mounted row swatch");
+                assert_eq!(rect, layout.preview_rect);
+                let (expected_uv, ink) = match swatch {
+                    BrushSwatchTexture::Bundled(_) if theme.palette.dark => ([0., 82. / 162., 1., 1.], Color::WHITE),
+                    BrushSwatchTexture::Bundled(_) => ([0., 0., 1., 80. / 162.], Color::WHITE),
+                    BrushSwatchTexture::Mask(_) => ([0., 0., 1., 1.], theme.palette.text),
+                };
+                assert!(uv.iter().zip(expected_uv).all(|(a, b)| (a - b).abs() < 1e-6));
+                assert_eq!(tint, ink.with_alpha(0.45).0);
+            }
+        }
     }
 
     #[test]

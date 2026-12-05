@@ -7,8 +7,34 @@ use crate::owner_state::{BrushPixelsReady, OwnerMsg};
 use crate::pixel_work::PixelWorker;
 use ctk_runtime::state::{CompMsg, TextureKey, TexturePoolSpec};
 use layer_render::CanvasRenderer;
-use layer_ui::{BrushStamp, UiSession};
+use layer_ui::{BrushStamp, SWATCH_FRAME, Theme, UiSession};
+use layer_ui_kit::components::controls::BrushSwatchTexture;
 use std::collections::HashMap;
+
+const BUNDLED_SWATCH_REVISION: u64 = 1;
+
+fn bundled_rgba(id: u32) -> Option<Vec<u8>> {
+    let [width, height] = BrushSwatchTexture::BUNDLED_SIZE;
+    let stride = width as usize * 4;
+    let mut atlas = Vec::with_capacity(stride * height as usize);
+    for theme in [Theme::Light, Theme::Dark] {
+        let bytes = layer_ui::bundled_brush_preview(id, theme)?;
+        let (extent, mut rgba) = layer_color::photo::decode_rgba8_webp(bytes).ok()?;
+        if extent != SWATCH_FRAME { return None; }
+        for pixel in rgba.chunks_exact_mut(4) {
+            let alpha = u16::from(pixel[3]);
+            for channel in &mut pixel[..3] { *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8; }
+        }
+        if theme == Theme::Dark {
+            atlas.extend_from_slice(&rgba[..stride]);
+        }
+        atlas.extend_from_slice(&rgba);
+        if theme == Theme::Light {
+            atlas.extend_from_slice(&rgba[rgba.len() - stride..]);
+        }
+    }
+    Some(atlas)
+}
 
 pub(crate) struct BrushTextureUploads {
     worker: PixelWorker,
@@ -47,22 +73,32 @@ impl BrushTextureUploads {
         !self.swatches.is_empty() || self.preview_inflight.is_some() || self.preview_waiting.is_some()
     }
 
-    fn submit(&mut self, key: TextureKey, pool: TexturePoolSpec, stamp: BrushStamp) -> Option<u64> {
+    fn submit(&mut self, key: TextureKey, pool: TexturePoolSpec, [width, height]: [u32; 2],
+        pixels: impl FnOnce() -> Vec<u8> + Send + 'static) -> Option<u64> {
         self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
         let ticket = self.next_ticket;
         let owner = self.owner.clone();
         self.worker.submit(move || {
-            let mut rgba = Vec::with_capacity(stamp.alpha.len() * 4);
-            for a in stamp.alpha { rgba.extend_from_slice(&[a, a, a, a]); }
-            owner.send(OwnerMsg::BrushPixelsReady(BrushPixelsReady {
-                ticket, key, pool, width: stamp.width, height: stamp.height, rgba,
-            }));
+            owner.send(OwnerMsg::BrushPixelsReady(BrushPixelsReady { ticket, key, pool, width, height, rgba: pixels() }));
         }).then_some(ticket)
+    }
+
+    fn submit_mask(&mut self, key: TextureKey, pool: TexturePoolSpec, stamp: BrushStamp) -> Option<u64> {
+        self.submit(key, pool, [stamp.width, stamp.height], move || stamp.alpha.into_iter().flat_map(|a| [a; 4]).collect())
+    }
+
+    pub fn queue_bundled_swatch(&mut self, id: u32, known: Option<u64>) {
+        if known == Some(BUNDLED_SWATCH_REVISION) || self.swatch_pending(id) { return; }
+        let [w, h] = BrushSwatchTexture::BUNDLED_SIZE;
+        let key = brush_swatch_key(id, w, h, BUNDLED_SWATCH_REVISION);
+        if let Some(ticket) = self.submit(key, brush_swatch_pool(), [w, h], move || bundled_rgba(id).unwrap_or_default()) {
+            self.swatches.insert(id, ticket);
+        }
     }
 
     pub fn queue_swatch(&mut self, id: u32, stamp: BrushStamp) {
         let key = brush_swatch_key(id, stamp.width, stamp.height, stamp.request_id);
-        if let Some(ticket) = self.submit(key, brush_swatch_pool(), stamp) {
+        if let Some(ticket) = self.submit_mask(key, brush_swatch_pool(), stamp) {
             self.swatches.insert(id, ticket);
         }
     }
@@ -78,7 +114,7 @@ impl BrushTextureUploads {
         if self.preview_inflight.is_some() { return; }
         if let Some((token, stamp)) = self.preview_waiting.take() {
             let key = brush_stamp_key(token, &stamp);
-            let ticket = self.submit(key, brush_stamp_pool(), stamp);
+            let ticket = self.submit_mask(key, brush_stamp_pool(), stamp);
             self.preview_inflight = ticket;
             self.preview_expected = ticket;
         }
@@ -100,7 +136,7 @@ impl BrushTextureUploads {
             }
             _ => false,
         };
-        accepted.then_some(CompMsg::UploadTexture {
+        (accepted && !ready.rgba.is_empty()).then_some(CompMsg::UploadTexture {
             key: ready.key, pool: ready.pool, width: ready.width, height: ready.height, rgba: ready.rgba,
         })
     }
@@ -163,6 +199,38 @@ mod tests {
 
     fn stamp(alpha: u8, extent: f32, width: u32, height: u32) -> BrushStamp {
         BrushStamp { request_id: 1, pending: false, width, height, extent, view_scale: 1., alpha: vec![alpha; (width * height) as usize] }
+    }
+
+    #[test]
+    fn bundled_brush_uploads_match_every_shipped_theme_image_pixel_for_pixel() {
+        let (owner, rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
+        let mut uploads = BrushTextureUploads::new(PixelWorker::new().unwrap(), owner);
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/layer-web/brush-previews");
+        for id in layer_ui::brush_ids() {
+            uploads.queue_bundled_swatch(id, None);
+            let OwnerMsg::BrushPixelsReady(receipt) = rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!("pixel receipt") };
+            let Some(CompMsg::UploadTexture { key, pool, width, height, rgba }) = uploads.accept(receipt) else { panic!("preset {id}") };
+            assert_eq!(key.id, u64::from(id));
+            assert_eq!(pool, brush_swatch_pool());
+            assert_eq!([width, height], BrushSwatchTexture::BUNDLED_SIZE);
+            let stride = width as usize * 4;
+            assert_eq!(rgba.len(), height as usize * stride);
+            for (name, first_row) in [("light", 0), ("dark", height - SWATCH_FRAME[1])] {
+                let webp = std::fs::read(directory.join(format!("{id}-{name}.webp"))).unwrap();
+                let (size, expected) = layer_color::photo::decode_rgba8_webp(&webp).unwrap();
+                assert_eq!(size, SWATCH_FRAME, "preset {id}/{name}");
+                let start = first_row as usize * stride;
+                let pixels = &rgba[start..start + expected.len()];
+                for (i, (actual, pixel)) in pixels.chunks_exact(4).zip(expected.chunks_exact(4)).enumerate() {
+                    let alpha = f32::from(pixel[3]) / 255.;
+                    let premul = |value| (f32::from(value) * alpha).round() as u8;
+                    assert_eq!(actual, [premul(pixel[0]), premul(pixel[1]), premul(pixel[2]), pixel[3]], "preset {id}/{name} pixel {i}");
+                }
+            }
+            let seam = height as usize / 2 * stride;
+            assert_eq!(&rgba[seam - stride..seam], &rgba[seam - 2 * stride..seam - stride]);
+            assert_eq!(&rgba[seam..seam + stride], &rgba[seam + stride..seam + 2 * stride]);
+        }
     }
 
     #[test]

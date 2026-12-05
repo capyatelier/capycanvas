@@ -95,6 +95,8 @@ pub use session::tilt_calibration::{PenDeviceInfo, TiltCalibrationAction, TiltCa
 mod color;
 mod tool_settings;
 mod brush_settings;
+mod brush_previews;
+pub use brush_previews::bundled_brush_preview;
 pub use brush_settings::{
     tool_action_label, BrushMenuAction, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
     BrushPenUnusedInput, BrushRowMenuItem, BrushSettingDynamic, BrushSettingRow,

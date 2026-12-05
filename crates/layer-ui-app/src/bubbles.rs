@@ -136,7 +136,7 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
     let mut parts = crate::targets::MountedParts::take_bubble(&s.parts_builder, mount);
     out.set_root_transform(tx);
     let stamp = s.bubbles.stamp_textures.get(&id).copied();
-    let swatch = |p| s.panels.shared.brush_swatch(p).map(|s| s.0);
+    let swatch = |p| s.panels.shared.brush_swatch(p);
     let wheel_display = (layer_ui_kit::components::charts::hdr_headroom(bubble.color.is_some(), snap.preview_sdr, snap.display_headroom), snap.sdr_rendition);
     let res = out.with_transform(tx, |out| {
         let painted = paint_bubble(
@@ -328,10 +328,15 @@ mod tests {
         host.update_snapshot(snap0, 0);
         let built = host.build_scene(vp, 1., Some(true), 0);
         assert!(built.panels.requested_brush_swatches.contains(&brush));
-        assert!(host.set_brush_swatch(brush, 1, 0x1234, 64, 16));
-        let built = host.build_scene(vp, 1., Some(true), 1);
-        assert!(built.scene.display_list.commands.iter().any(|c| matches!(*c, DrawCmd::Image { texture_id: 0x1234, rect, .. }
-            if (rect.width - layer_ui::BRUSH_PILL[0] * 0.68).abs() < 0.01 && rect.height == 14.)));
+        let [w, h] = layer_ui_kit::components::controls::BrushSwatchTexture::BUNDLED_SIZE;
+        assert!(host.set_brush_swatch(brush, 1, 0x1234, w, h));
+        for (i, dark) in [true, false, true].into_iter().enumerate() {
+            let built = host.build_scene(vp, 1., Some(dark), i as u64 + 1);
+            assert!(!built.panels.requested_brush_swatches.contains(&brush));
+            assert!(built.scene.display_list.commands.iter().any(|c| matches!(*c,
+                DrawCmd::Image { texture_id: 0x1234, rect, uv, tint, .. } if (uv[1] > 0.5) == dark
+                    && tint[..3] == [1.; 3] && (rect.width - layer_ui::BRUSH_PILL[0] * 0.68).abs() < 0.01 && rect.height == 14.)));
+        }
         for phase in [ContactPhase::Down, ContactPhase::Up] {
             let update = host.pointer_event(phase, PointerButton::Primary, point, vp, 2_000_000);
             assert!(update.ui_actions().any(|action| matches!(action,

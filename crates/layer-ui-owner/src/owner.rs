@@ -826,6 +826,10 @@ fn poll_brush_swatches_for<R: CanvasRenderer>(
     let requests = std::mem::take(pending);
     let mut still_pending = Vec::new();
     for (id, known) in requests {
+        if id < layer_ui::OWN_BRUSH_FIRST {
+            uploads.queue_bundled_swatch(id, known);
+            continue;
+        }
         if uploads.swatch_pending(id) {
             still_pending.push((id, known));
             continue;
@@ -5478,16 +5482,12 @@ mod tests {
             localization,
         )
         .unwrap();
-        let brush_ids: Vec<u32> = session
-            .state()
-            .tool_set
-            .subtools
-            .iter()
-            .filter_map(|item| item.preview)
-            .take(2)
-            .collect();
-        assert_eq!(brush_ids.len(), 2);
-        let (b1, b2) = (brush_ids[0], brush_ids[1]);
+        let mut duplicate = || {
+            session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Duplicate }).unwrap();
+            session.state().brush.preset
+        };
+        let (b1, b2) = (duplicate(), duplicate());
+        assert!(b1 >= layer_ui::OWN_BRUSH_FIRST && b1 != b2);
 
         let worker = PixelWorker::new().unwrap();
         let (pixel_owner, rx) = owner_channel(Arc::new(NoopWaker));
@@ -5589,6 +5589,29 @@ mod tests {
             _ => panic!("unexpected compositor msg"),
         }
         assert!(pending.is_empty());
+
+        let monoline = layer_core::DefaultBrushPreset::Monoline as u32;
+        let mut load_monoline = |app: &mut crate::capy_app::CapyCtkApp, uploads: &mut BrushTextureUploads| {
+            for _ in 0..2 {
+                enqueue_brush_swatches(&mut pending, vec![(monoline, app.resident_brush_swatch_rev(monoline))]);
+                poll_brush_swatches_for(&mut session, &mut pending, uploads);
+                assert!(pending.is_empty());
+            }
+            let CompMsg::UploadTexture { key, width, height, rgba, .. } = next_upload(uploads) else { panic!("Monoline upload") };
+            assert_eq!([width, height], layer_ui_kit::components::controls::BrushSwatchTexture::BUNDLED_SIZE);
+            assert!(rx.try_recv().is_err());
+            app.notify(AppEvent::TextureReady { key, texture_id: base_tex });
+            enqueue_brush_swatches(&mut pending, vec![(monoline, app.resident_brush_swatch_rev(monoline))]);
+            poll_brush_swatches_for(&mut session, &mut pending, uploads);
+            assert!(!uploads.swatch_pending(monoline));
+            assert_eq!(session.renderer_mut().request_count, 3);
+            rgba
+        };
+        let first_load = load_monoline(&mut app, &mut uploads);
+        app.notify(AppEvent::TextureReady { key: brush_swatch_key(b1, w1, h1, req3), texture_id: base_tex });
+        assert_eq!(app.resident_brush_swatch_rev(monoline), None);
+        let reload = load_monoline(&mut app, &mut uploads);
+        assert!(reload == first_load, "eviction changed the immutable preview");
 
         let mut preview = BrushPreviewUpload::default();
         preview.poll(&mut session, &mut uploads);

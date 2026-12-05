@@ -151,7 +151,7 @@ pub fn paint_bubble<T, O>(
     theme: &CapyTheme,
     bubble: &BubblePresentation,
     stamp_texture: Option<(u64, f32)>,
-    brush_swatch: impl Fn(u32) -> Option<u64>,
+    brush_swatch: impl Fn(u32) -> Option<super::controls::BrushSwatchTexture>,
     wheel_display: (f32, SdrRendition),
     state: BubbleVisualState,
     glass: GlassState,
@@ -381,9 +381,9 @@ pub fn paint_bubble<T, O>(
         ctx.declare(square_at(icon_center, icon_sz))
             .icon(bubble.view.icon, c.text.with_alpha(alpha), Some(icon_sz))
             .finish();
-        if let Some(tex) = bubble.view.preview.and_then(&brush_swatch) {
+        if let Some(swatch) = bubble.view.preview.and_then(&brush_swatch) {
             let preview = Rect::new(-16.0 * scale, 7.0 * scale, 32.0 * scale, 8.0 * scale);
-            ctx.declare(preview).image(tex, [0.0, 0.0, 1.0, 1.0], c.text.with_alpha(0.78 * alpha)).finish();
+            swatch.paint(ctx, theme, preview, 0.78 * alpha);
         }
     }
 
@@ -457,9 +457,8 @@ pub fn paint_bubble<T, O>(
         let item_alpha = alpha * if item.enabled { 1. } else { BUBBLE_DISABLED_ALPHA };
         ctx.declare(r).radii(radii).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur).border(style.border).finish();
         if item.kind == ChooserKind::Brush {
-            if let Some(tex) = item.preview.and_then(&brush_swatch) {
-                ctx.declare(Rect::new(x - w * 0.34, r.y + 6. * scale, w * 0.68, 14. * scale))
-                    .image(tex, [0., 0., 1., 1.], c.text.with_alpha(item_alpha)).finish();
+            if let Some(swatch) = item.preview.and_then(&brush_swatch) {
+                swatch.paint(ctx, theme, Rect::new(x - w * 0.34, r.y + 6. * scale, w * 0.68, 14. * scale), item_alpha);
             } else if item.preview.is_none() {
                 ctx.declare(square_at([x, r.y + 13. * scale], 18. * scale)).icon(item.icon, c.text.with_alpha(item_alpha), Some(18. * scale)).finish();
             }

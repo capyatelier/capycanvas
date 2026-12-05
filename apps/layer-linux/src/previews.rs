@@ -3,31 +3,6 @@ use gtk::{gdk, gio, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 use layer_ui::Theme;
 use std::{cell::{Cell, RefCell}, collections::HashMap};
 
-macro_rules! swatches {
-    ($theme:literal) => {
-        swatches!(
-            $theme; 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-            23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
-            44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
-            65, 66, 67, 68, 69
-        )
-    };
-    ($theme:literal; $($id:literal),*) => {
-        [$((
-            $id,
-            include_bytes!(concat!("../../layer-web/brush-previews/", $id, "-", $theme, ".webp"))
-                as &'static [u8],
-        )),*]
-    };
-}
-fn bytes(id: u32, theme: Theme) -> Option<&'static [u8]> {
-    let images = if theme == Theme::Dark {
-        swatches!("dark")
-    } else {
-        swatches!("light")
-    };
-    images.into_iter().find(|(preset, _)| *preset == id).map(|(_, bytes)| bytes)
-}
 fn filter_bytes(id: &str) -> Option<&'static [u8]> {
     let swatches: &[(&str, &'static [u8])] = include!(concat!(env!("OUT_DIR"), "/filter_swatches.rs"));
     swatches.iter()
@@ -38,7 +13,7 @@ pub fn filter_texture(id: &str) -> gdk::Paintable {
     swatch(filter_bytes(id).expect("every built-in filter has a bundled preview"))
 }
 pub fn texture(id: u32, theme: Theme) -> gdk::Paintable {
-    swatch(bytes(id, theme).expect("every brush preset has a bundled preview"))
+    swatch(layer_ui::bundled_brush_preview(id, theme).expect("every brush preset has a bundled preview"))
 }
 pub fn redraw_when_loaded(paintable: &gdk::Paintable, widget: &impl IsA<gtk::Widget>) {
     if let Some(swatch) = paintable.downcast_ref::<Swatch>() && swatch.imp().texture.borrow().is_none() {
@@ -144,7 +119,7 @@ mod tests {
     fn every_brush_preset_has_a_bundled_preview_in_both_themes() {
         for choice in layer_ui::brush_catalog() {
             for theme in [layer_ui::Theme::Light, layer_ui::Theme::Dark] {
-                let bytes = super::bytes(choice.id, theme).unwrap_or_else(|| panic!("preset {} has no {theme:?} preview", choice.id));
+                let bytes = layer_ui::bundled_brush_preview(choice.id, theme).unwrap_or_else(|| panic!("preset {} has no {theme:?} preview", choice.id));
                 assert_eq!(layer_color::photo::webp_extent(bytes).unwrap(), layer_color::photo::decode_rgba8_webp(bytes).unwrap().0);
             }
         }
