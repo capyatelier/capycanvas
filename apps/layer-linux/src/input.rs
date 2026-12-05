@@ -1027,12 +1027,13 @@ impl Input {
                 && self.last.get().is_none_or(|last|p.timestamp_ns>=last.timestamp_ns)) else {return;};
             last
         } else {event};
-        let routing={
-            let mut gpu=workspace.gpu.borrow_mut();
-            let Some(routing)=gpu.as_mut().and_then(|gpu|gpu.session.filter_pen(routing)) else {return;};
-            routing
+        let (contact, routing) = {
+            let mut gpu = workspace.gpu.borrow_mut();
+            let Some(gpu) = gpu.as_mut() else { return; };
+            let Some(contact) = gpu.session.filter_pen_contact(routing) else { return; };
+            (contact, gpu.session.stroke_sample(contact))
         };
-        workspace.cursor_input(Some(routing));
+        workspace.cursor_input(Some(contact));
         if routing.phase==PenPhase::Hover {return;}
         let reply=workspace.interact(UiInput::Pointer {
             id:routing.device_id,phase:contact_phase(routing.phase),

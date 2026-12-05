@@ -799,7 +799,16 @@ fn captured_mouse_and_pen_move_the_painted_cursor_before_release() {
     let x = (area[0] + area[2] * 0.4).round() as u32;
     let y = (area[1] + area[3] * 0.5).round() as u32;
     let before = app.readback_canvas().unwrap();
+    let marker_visible = |image: &layer_render::ReadbackImage, x, y| {
+        (y + 4..y + 13).flat_map(|py| (x..x + 10).map(move |px| (px, py)))
+            .filter(|&(px, py)| {
+                let i = (py * image.stride + px * 4) as usize;
+                image.bytes[i..i + 3].iter().zip(&before.bytes[i..i + 3])
+                    .any(|(a, b)| a.abs_diff(*b) > 40)
+            }).count() >= 14
+    };
     for pen in [true, false] {
+        let revision = app.query_owner().unwrap().document_revision;
         let y = if pen { y } else { y + 40 };
         for (index, x) in [x, x + 54, x + 108].into_iter().enumerate() {
             let point = [x as f32, y as f32];
@@ -819,23 +828,27 @@ fn captured_mouse_and_pen_move_the_painted_cursor_before_release() {
             assert!(wait_until(Duration::from_secs(3), || {
                 headless.advance_ms(16);
                 let image = app.readback_canvas().unwrap();
-                (y + 4..y + 13).flat_map(|py| (x..x + 10).map(move |px| (px, py)))
-                    .filter(|&(px, py)| {
-                        let i = (py * image.stride + px * 4) as usize;
-                        image.bytes[i..i+3].iter().zip(&before.bytes[i..i+3]).any(|(a, b)| a.abs_diff(*b) > 40)
-                    }).count() >= 14
+                marker_visible(&image, x, y) && (index == 0 || !marker_visible(&image, x - 54, y))
             }), "missing painted cursor at {point:?} during {} contact", if pen { "pen" } else { "mouse" });
         }
-        let point = [(x + 108) as f32, y as f32];
+        let last_x = x + 108;
+        let point = [last_x as f32, y as f32];
         if pen {
-            headless.inject(HeadlessEvent::Pen { phase: ctk_headless::PenPhase::Up, position_logical: point,
-                pressure: 0., tilt_radians: [0.;2], twist_radians: 0., distance: 0., tool: ctk_headless::PenTool::Pen });
-            headless.inject(HeadlessEvent::PenLeave);
+            headless.inject(HeadlessEvent::Pen { phase: ctk_headless::PenPhase::Cancel, position_logical: point,
+                pressure: 0., tilt_radians: [0.; 2], twist_radians: 0., distance: 0., tool: ctk_headless::PenTool::Pen });
         } else {
             headless.pointer_release(ctk_headless::MouseButton::Primary, point);
+            headless.sync_shell();
+            headless.wait_idle(Duration::from_secs(10)).unwrap();
+            assert!(marker_visible(&app.readback_canvas().unwrap(), last_x, y), "mouse up retains hover");
+            headless.inject(HeadlessEvent::PointerLeave);
         }
         headless.sync_shell();
-        headless.wait_idle(Duration::from_secs(10)).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            headless.advance_ms(16);
+            !marker_visible(&app.readback_canvas().unwrap(), last_x, y)
+        }), "stale cursor after {}", if pen { "pen cancellation" } else { "mouse leave" });
+        assert!(headless.wait_idle(Duration::from_secs(10)).unwrap().document_revision > revision);
     }
     headless.close();
 }

@@ -743,8 +743,8 @@ impl NativeHost {
         button: PointerButton,
         preserve_token: bool,
     ) -> Result<(), String> {
-        let Some(filtered)=self.session.filter_pen(event) else {return Ok(());};
-        event=filtered;
+        let Some(physical) = self.session.filter_pen_contact(event) else { return Ok(()); };
+        event = self.session.stroke_sample(physical);
         let id = event.device_id;
         let phase = event.phase;
         let predicted = event.flags.0 & SampleFlags::PREDICTED.0 != 0;
@@ -781,11 +781,7 @@ impl NativeHost {
             event.sequence = self.sequence + 1;
         }
         if !touch && !predicted {
-            self.session.cursor_input(if phase == PenPhase::Cancel {
-                None
-            } else {
-                Some(event)
-            });
+            self.session.cursor_input(Some(PenEvent { phase: physical.phase, ..event }));
             self.dirty = true;
         }
         if paint && (self.session.engine().backend().0.is_some() || self.session.rendering_suspended()) {

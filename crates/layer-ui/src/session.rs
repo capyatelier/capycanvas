@@ -1039,8 +1039,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     /// Hover is presentation input, separate from the paint queue and UI state.
-    pub fn cursor_input(&mut self, mut event: Option<PenEvent>) {
+    pub fn cursor_input(&mut self, event: Option<PenEvent>) {
         if event.is_some_and(|event|!event.is_finite()) {return;}
+        let mut event = event.filter(|event| event.phase != PenPhase::Cancel);
         match &mut event {
             Some(event) => self.eraser_end(event),
             None if self.interaction.eraser_end => {
@@ -4922,14 +4923,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.admit_pen(event)
     }
 
-    /// Shared numerical admission before cursor, tool and recording consumers.
-    pub fn filter_pen(&mut self, mut event: PenEvent) -> Option<PenEvent> {
+    pub fn filter_pen_contact(&mut self, mut event: PenEvent) -> Option<PenEvent> {
         if event.tool == layer_engine::ToolKind::Finger && event.pressure.is_finite() { event.pressure = 1.; }
-        let finish=self.stroke_contact_active();
-        self.pen_input.filter(event).map(|mut event| {
-            if finish && event.phase==PenPhase::Cancel {event.phase=PenPhase::Up;}
-            event
-        })
+        self.pen_input.filter(event)
+    }
+
+    pub fn stroke_sample(&self, mut contact: PenEvent) -> PenEvent {
+        if contact.phase == PenPhase::Cancel && self.stroke_contact_active() {
+            contact.phase = PenPhase::Up;
+        }
+        contact
+    }
+
+    pub fn filter_pen(&mut self, event: PenEvent) -> Option<PenEvent> {
+        self.filter_pen_contact(event).map(|contact| self.stroke_sample(contact))
     }
     pub fn take_pen_cancel(&mut self, id:u64,tool:layer_engine::ToolKind) -> Option<PenEvent> {self.pen_input.cancel(id,tool)}
 

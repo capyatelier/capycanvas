@@ -2915,10 +2915,11 @@ impl OwnerLoopState {
         };
         self.rt.session.register_pen_device(&info);
         event.view_revision = self.rt.session.state().camera.revision;
-        let Some(event) = self.rt.session.filter_pen(event) else {
+        let Some(contact) = self.rt.session.filter_pen_contact(event) else {
             return;
         };
-        self.rt.session.cursor_input(Some(event));
+        let event = self.rt.session.stroke_sample(contact);
+        self.rt.session.cursor_input(Some(contact));
         let contact = match event.phase {
             PenPhase::Hover => None,
             PenPhase::Down => Some(ContactPhase::Down),
