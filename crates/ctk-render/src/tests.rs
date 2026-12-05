@@ -2645,6 +2645,68 @@ fn rich_text_style_family_tnum_line_height_ellipsis_and_measure_cache() {
 }
 
 #[test]
+fn atlas_rotation_preserves_asymmetric_glyph_and_symbol_ink_and_damage() {
+    struct Corner;
+    impl crate::IconSet for Corner {
+        fn svg(&self, _: &str) -> Option<&'static str> {
+            Some(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="M1 1h5v13h13v5H1z" fill="currentColor"/></svg>"#)
+        }
+    }
+    let (device, queue) = headless_device();
+    let extent = [152, 80];
+    let (texture, view) = create_target(&device, extent);
+    let mut renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    renderer.register_icons(Arc::new(Corner));
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let boxes = [Rect::new(11., 4., 18., 66.), Rect::new(91., 7., 22., 50.)];
+    let mut render = |degrees| {
+        let mut scene = SceneTransaction::empty(Size::new(152., 80.), 1.);
+        let transform = scene.transforms.push(Some(TransformId::ROOT), [4., 3.], [1.; 2]);
+        scene.transforms.resolve();
+        let rotation = ctk_scene::Rotation::degrees(degrees);
+        let mut letter = TextRun::new("F", boxes[0], 27., [1.; 4], transform, None, EffectId::ROOT);
+        letter.rotation = rotation;
+        let list = Arc::make_mut(&mut scene.display_list);
+        list.push(DrawCmd::TextRun(letter));
+        list.push(DrawCmd::Icon { rect: boxes[1], rotation, icon: IconId::from_static("corner"),
+            tint: [1.; 4], transform, clip: None, effect: EffectId::ROOT });
+        let bounds: Vec<_> = list.commands.iter().map(|cmd| cmd.world_bounds(&scene.transforms)).collect();
+        driver.render(&device, &queue, &view, extent, 0, None, Some(&scene));
+        (readback_rgba8(&device, &queue, &texture, extent), bounds)
+    };
+    let (upright, original_bounds) = render(0.);
+    let (tilted, damage) = render(37.);
+    let (sin, cos) = 37_f32.to_radians().sin_cos();
+    let alpha = |frame: &[u8], x: usize, y: usize| frame[4 * (y * 152 + x) + 3] >= 110;
+    for (i, bounds) in original_bounds.iter().enumerate() {
+        let center = [bounds.x + bounds.width * 0.5, bounds.y + bounds.height * 0.5];
+        let mut union = 0;
+        let mut intersection = 0;
+        let mut new_ink = 0;
+        for y in 0..80 {
+            for x in i * 76..(i + 1) * 76 {
+                let point = [x as f32 + 0.5, y as f32 + 0.5];
+                let dx = point[0] - center[0];
+                let dy = point[1] - center[1];
+                let sx = (center[0] + cos * dx + sin * dy).floor() as i32;
+                let sy = (center[1] - sin * dx + cos * dy).floor() as i32;
+                let expected = (0..152).contains(&sx) && (0..80).contains(&sy) && alpha(&upright, sx as usize, sy as usize);
+                let actual = alpha(&tilted, x, y);
+                intersection += usize::from(expected && actual);
+                union += usize::from(expected || actual);
+                if actual {
+                    assert!(damage[i].expand(1.).contains(point), "rotated ink outside damage: {point:?}");
+                    new_ink += usize::from(!bounds.contains(point));
+                }
+            }
+        }
+        assert!(union > 50 && intersection as f32 / union as f32 > 0.84,
+            "item {i}: rotated mask overlap {intersection}/{union}");
+        assert!(new_ink > 0, "no rotated ink escaped original bounds for item {i}");
+    }
+}
+
+#[test]
 fn interned_dynamic_icon_id_rasterizes_and_renders() {
     struct DynamicIconSet;
 
@@ -2673,6 +2735,7 @@ fn interned_dynamic_icon_id_rasterizes_and_renders() {
     let icon = IconId::intern(&dynamic_name);
     let mut list = DisplayList::new(Size::new(64.0, 64.0), 1.0);
     list.push(DrawCmd::Icon {
+        rotation: ctk_scene::Rotation::IDENTITY,
         rect: Rect::new(16.0, 16.0, 32.0, 32.0),
         icon,
         tint: [0.2, 0.9, 0.4, 1.0],

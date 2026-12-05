@@ -47,6 +47,7 @@ pub(crate) struct ShapedGlyph {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ShapedText {
+    pub(crate) baseline_px: f32,
     pub(crate) glyphs: Vec<ShapedGlyph>,
 }
 
@@ -339,7 +340,7 @@ impl GlyphAtlas {
 
         if run.truncate == TextTruncate::Ellipsis && let Some(limit_w) = max_width && limit_w > 0.0 && !run.text.is_empty() {
             if max_lines == 0 {
-                return ShapedText { glyphs: Vec::new() };
+                return ShapedText { glyphs: Vec::new(), baseline_px: 0. };
             }
             let allowed = if run.max_lines.is_some() {
                 max_lines
@@ -374,7 +375,7 @@ impl GlyphAtlas {
                 }
             }
         }
-        ShapedText { glyphs }
+        ShapedText { glyphs, baseline_px: layout.lines().next().map_or(0., |line| line.metrics().baseline) }
     }
 
     pub(crate) fn rasterize_glyph(

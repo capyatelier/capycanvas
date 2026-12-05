@@ -30,7 +30,6 @@ pub mod bubble {
 
 pub mod color {
     pub const MIN_BODY_SIZE: f32 = 48.0;
-    pub const HDR_CAPTION_GAP: f32 = 3.0;
     pub const HDR_CAPTION_MIN_FONT: f32 = 9.0;
     pub const READOUT_MAX_WIDTH: f32 = 140.0;
 }

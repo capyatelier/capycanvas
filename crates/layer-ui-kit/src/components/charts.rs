@@ -701,10 +701,8 @@ impl ColorPanelItem {
                 return Some("document-edit-symbolic".into());
             }
             ColorPanelButton::Readout => {
-                let vals = colors.readout_text();
-                paint_color_readout(ctx, theme, self.rect, &vals, colors.readout == layer_ui::ColorReadout::Rgb,
-                    colors.readout_out_of_gamut(layer_core::color::RgbSpace::Srgb, preview_sdr), state);
-                return vals.into_iter().next();
+                paint_color_readout(ctx, theme, self.rect, colors, preview_sdr, state);
+                return Some(colors.readout_label().to_owned());
             }
         }
         None
@@ -728,21 +726,20 @@ impl super::panel_layout::ColorPanelStage {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn paint_picker<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, body: Rect,
+    pub fn paint_picker<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
         colors: &layer_ui::ColorState, headroom: f32, rendition: SdrRendition, ev: f32, range: Option<[f32; 2]>) -> Option<(Rect, String)> {
         paint_color_wheel(ctx, theme, self.part(self.layout.wheel), colors, headroom, rendition);
-        paint_color_hdr_arc_overlay(ctx, theme, self.rect, body, 0.0, range?, ev,
+        paint_color_hdr_arc_overlay(ctx, theme, self.rect, self.layout.intensity_caption, range?, ev,
             crate::theme::linear_srgb_from_rgb_color(colors.picker_base()), headroom, rendition)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn paint_color_hdr_arc_overlay<T, O>(
+fn paint_color_hdr_arc_overlay<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     stage_r: Rect,
-    body_r: Rect,
-    edit_reserve: f32,
+    caption: layer_ui::ColorArcCaption,
     range: [f32; 2],
     ev: f32,
     base: [f32; 4],
@@ -750,8 +747,6 @@ pub fn paint_color_hdr_arc_overlay<T, O>(
     rendition: SdrRendition,
 ) -> Option<(Rect, String)> {
     let arc = layer_ui::HdrIntensityArc::new(stage_r.width)?;
-    let m = &theme.metrics;
-    let pad = m.spacing.panel_inset;
     let shift = if headroom > 0.0 && headroom <= 1.0 { rendition.exposure } else { 0.0 };
     paint_hdr_arc_cmd(ctx, stage_r, [
         base[0], base[1], base[2], range[0] + shift, range[1] + shift, arc.radius, arc.width,
@@ -763,12 +758,19 @@ pub fn paint_color_hdr_arc_overlay<T, O>(
     let g = ev.exp2();
     paint_color_marker(ctx, theme, [stage_r.x + pt[0], stage_r.y + pt[1]], arc.marker_radius, [base[0] * g, base[1] * g, base[2] * g, 1.0], headroom, rendition);
     let ev_text = format!("{ev:+.2} EV");
-    let lh = m.typography.caption.line_height;
-    let cap_y = (stage_r.y + arc.center[1] + arc.radius + arc.width * 0.5 + crate::metrics::color::HDR_CAPTION_GAP)
-        .min(body_r.max_y() - lh - edit_reserve);
-    let ev_r = Rect::new(body_r.x + pad, cap_y, (body_r.width - pad * 2.0).max(12.0), lh);
-    paint_hdr_ev_caption(ctx, theme, ev_r, &ev_text);
-    Some((ev_r, ev_text))
+    let size = caption.font_size;
+    let style = wheel_text_style(size, 400.);
+    let mut advance = |c: char| ctx.measure_text(c.encode_utf8(&mut [0; 4]), style, None).width;
+    let digit = ('0'..='9').map(&mut advance).fold(0., f32::max);
+    let widths: Vec<_> = ev_text.chars().map(|c| if c.is_ascii_digit() || c == ' ' { digit } else { advance(c) }).collect();
+    let mut bounds = Rect::ZERO;
+    for (c, [x, y, angle]) in ev_text.chars().zip(caption.glyphs(&widths)) {
+        if c != ' ' {
+            let ink = paint_arc_glyph(ctx, [stage_r.x + x, stage_r.y + y], angle, size, c, theme.palette.text.with_alpha(0.8));
+            bounds = bounds.union(ink);
+        }
+    }
+    Some((bounds, ev_text))
 }
 
 pub fn paint_proof_mode_segmented<T, O>(
@@ -879,15 +881,12 @@ pub fn paint_hdr_swatch_tile<T, O>(
     if spec.rect.is_empty() {
         return;
     }
-    if spec.halo_width > 0.0 {
-        ctx.declare(spec.rect)
-            .radii(spec.radii)
-            .shape(spec.shape)
-            .stroke(c.panel_opaque, spec.halo_width, 0.0, StrokeAlign::Outside)
-            .finish();
-    }
-    paint_swatch_fill(ctx, theme, spec);
     if spec.shape == ShapeKind::Circle {
+        ctx.declare(spec.rect).radii(spec.radii).shape(spec.shape).fill(c.panel_opaque).finish();
+        let sample = spec.rect.expand(-spec.halo_width);
+        paint_swatch_fill(ctx, theme, &HdrSwatchTileSpec {
+            rect: sample, radii: Radii::uniform(sample.width.min(sample.height) * 0.5), ..*spec
+        });
         let highlighted = (spec.selected && spec.selected_outline)
             || spec.state.contains(Interaction::HOVER)
             || spec.state.contains(Interaction::PRESSED);
@@ -898,19 +897,26 @@ pub fn paint_hdr_swatch_tile<T, O>(
             .stroke(rim_color, rim_width, -rim_width, StrokeAlign::Outside)
             .finish();
     } else {
+        if spec.halo_width > 0. {
+            ctx.declare(spec.rect).radii(spec.radii).shape(spec.shape)
+                .stroke(c.panel_opaque, spec.halo_width, 0., StrokeAlign::Outside).finish();
+        }
+        paint_swatch_fill(ctx, theme, spec);
         paint_swatch_outline(ctx, theme, spec.rect, spec.radii, spec.shape, spec.selected && spec.selected_outline, spec.state);
     }
 }
 
-fn paint_swatch_fill<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, spec: &HdrSwatchTileSpec) {
+pub(super) fn paint_swatch_fill<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, spec: &HdrSwatchTileSpec) {
     let c = &theme.palette;
     if spec.transparent_checker {
-        ctx.declare(spec.rect)
-            .fill_style(FillStyle::checker(5.0, c.checker_light.0, c.checker_dark.0))
-            .radii(spec.radii)
-            .shape(spec.shape)
-            .border(Border::new(c.text.with_alpha(0.12), 1.0))
-            .finish();
+        let [a, b] = if spec.shape == ShapeKind::Circle {
+            layer_ui::TRANSPARENCY_CHECKER.map(|gray| Color::from_rgb_u8(gray.0, 1.).0)
+        } else { [c.checker_light.0, c.checker_dark.0] };
+        let tile = ctx.declare(spec.rect).fill_style(FillStyle::checker(TRANSPARENCY_CHECKER_CELL, a, b))
+            .radii(spec.radii).shape(spec.shape);
+        if spec.shape == ShapeKind::Circle { tile.finish(); } else {
+            tile.border(Border::new(c.text.with_alpha(0.12), 1.0)).finish();
+        }
     } else if let Some(lin) = spec.linear_rgba {
         let is_circle = if spec.shape == ShapeKind::Circle { 1.0 } else { 0.0 };
         let params = [
@@ -1049,12 +1055,12 @@ pub fn paint_color_marker<T, O>(
     ];
     push_color_control(ctx, fill_r, ColorControlKind::HdrSwatch, params);
     let c = &theme.palette;
-    for (outset, color) in [(2.0_f32, c.marker_outer_ring), (1.0, c.marker_inner_ring)] {
+    for (outset, width, color) in [(2.0_f32, 4., c.marker_outer_ring), (1.0, 2., c.marker_inner_ring)] {
         let r = radius + outset;
         ctx.declare(circle_rect(center[0], center[1], r))
             .shape(ShapeKind::Circle)
             .radius(r)
-            .border(Border::new(color, 2.0))
+            .border(Border::new(color, width))
             .finish();
     }
 }
@@ -1103,9 +1109,8 @@ pub fn paint_color_utility_button<T, O>(
             .finish();
     }
     let ink = if disabled { c.secondary_text.with_alpha(0.40) } else { c.text };
-    let icon_sz = (rect.width.min(rect.height) * 0.65).clamp(12.0, theme.metrics.icon.md);
     ctx.declare(rect)
-        .icon_id(IconId::intern(icon), ink, Some(icon_sz))
+        .icon_id(IconId::intern(icon), ink, Some(16.))
         .finish();
 }
 
@@ -1124,108 +1129,61 @@ pub fn paint_color_shape_button<T, O>(
     } else if active {
         c.accent
     } else {
-        c.text.with_alpha(0.72)
-    };
-    let cx = rect.x + rect.width * 0.5;
-    let cy = rect.y + rect.height * 0.5;
-    let r = (rect.width.min(rect.height) * 0.30).clamp(4.0, 8.0);
-    let rot = rotation_deg.to_radians();
-    match shape {
-        ColorShape::Circle => {
-            ctx.ring_arc(RingArcSpec {
-                center: [cx, cy],
-                radius: r,
-                thickness: 1.5,
-                start_angle: 0.0,
-                sweep_angle: std::f32::consts::TAU,
-                round_caps: false,
-                align: StrokeAlign::Center,
-                color: ink,
-            });
-        }
-        ColorShape::Square => {
-            let (sn, cs) = rot.sin_cos();
-            let h = r * 0.85;
-            let corners = [[-h, -h], [h, -h], [h, h], [-h, h]];
-            let verts: Vec<_> = corners
-                .iter()
-                .map(|&[px, py]| {
-                    PolylineVertex::new([cx + px * cs - py * sn, cy + px * sn + py * cs], 1.5, ink.0)
-                })
-                .collect();
-            ctx.polyline(verts, true);
-        }
-        ColorShape::Triangle => {
-            let verts: Vec<_> = (0..3)
-                .map(|i| {
-                    let a = rot - std::f32::consts::FRAC_PI_2 + i as f32 * (std::f32::consts::TAU / 3.0);
-                    PolylineVertex::new([cx + r * a.cos(), cy + r * a.sin()], 1.5, ink.0)
-                })
-                .collect();
-            ctx.polyline(verts, true);
-        }
-    }
-}
-
-pub fn paint_color_readout<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    values: &[String; 3],
-    rgb_mode: bool,
-    out_of_gamut: bool,
-    state: Interaction,
-) {
-    let c = &theme.palette;
-    let ts = theme.metrics.typography.caption;
-    let ink = if state.contains(Interaction::HOVER) || state.contains(Interaction::PRESSED) {
         c.text
-    } else {
-        c.secondary_text
     };
-    let line_h = ts.line_height.max(13.0);
-    let mut y = rect.y;
-    for (idx, text) in values.iter().enumerate() {
-        let mut x = rect.x;
-        if rgb_mode {
-            let chip_r = Rect::new(x, y + (line_h - 6.0) * 0.5, 6.0, 6.0);
-            ctx.declare(chip_r)
-                .fill(c.histogram_colors[idx])
-                .radius(2.0)
-                .finish();
-            x += 9.0;
-        }
-        let avail = (rect.max_x() - x).max(8.0);
-        let tr = Rect::new(x, y, avail, line_h);
-        ctx.declare(tr)
-            .text(text.as_str(), ts, ink, TextAlign::Start)
-            .text_tabular_nums(true)
-            .text_truncate(TextTruncate::Ellipsis)
-            .finish();
-        y += line_h;
-    }
-    if out_of_gamut {
-        let badge_r = Rect::new(rect.x, y + 1.0, 14.0, 14.0);
-        ctx.declare(badge_r)
-            .fill(c.error.with_alpha(0.22))
-            .radius(7.0)
-            .finish();
-        ctx.declare(badge_r)
-            .text("!", ts, c.error, TextAlign::Center)
-            .finish();
-    }
+    let icon = match shape {
+        ColorShape::Circle => "layer-color-circle-symbolic",
+        ColorShape::Square => "layer-color-square-symbolic",
+        ColorShape::Triangle => "layer-color-triangle-symbolic",
+    };
+    ctx.declare(rect).icon(icon, ink, Some(16.)).atlas_rotation(rotation_deg).finish();
 }
 
-pub fn paint_hdr_ev_caption<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    text: &str,
-) {
-    ctx.declare(rect)
-        .text(text, theme.metrics.typography.caption, theme.palette.secondary_text, TextAlign::Center)
-        .text_tabular_nums(true)
-        .finish();
+fn wheel_text_style(size: f32, weight: f32) -> ctk::TypeStyle {
+    ctk::TypeStyle { size, line_height: size * 1.3, weight }
+}
+
+fn paint_arc_glyph<T, O>(ctx: &mut PaintCtx<'_, T, O>, baseline: [f32; 2], angle: f32, size: f32, c: char, ink: Color) -> Rect {
+    let rect = circle_rect(baseline[0], baseline[1], size);
+    ctx.declare(rect).text(c.to_string(), wheel_text_style(size, 400.), ink, TextAlign::Center)
+        .text_baseline(size).atlas_rotation(angle).finish();
+    ctk_scene::Rotation::degrees(angle).bounds(rect)
+}
+
+fn paint_color_readout<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
+    colors: &layer_ui::ColorState, preview_sdr: bool, state: Interaction) {
+    let size = rect.width * 2.;
+    let Some(arc) = colors.readout_arc(rect.width, |c, size| {
+        ctx.measure_text(c.encode_utf8(&mut [0; 4]), wheel_text_style(size, 400.), None).width
+    }) else { return };
+    let font = layer_ui::ColorArcCaption::font_size(size);
+    let style = wheel_text_style(font, 700.);
+    let ink = if state.contains(Interaction::FOCUSED) { theme.palette.accent } else { theme.palette.text };
+    let origin = [rect.x + 2., rect.y + 1.];
+    let label = colors.readout_label();
+    let label_width = ctx.measure_text(label, style, None).width;
+    let caption = Rect::new(origin[0], origin[1], rect.width - 2., font * 2.);
+    ctx.declare(caption).text(label, style, ink.with_alpha(0.9), TextAlign::Start).text_baseline(font).finish();
+    if state.contains(Interaction::FOCUSED) {
+        ctx.declare(Rect::new(rect.x + 0.25, rect.y + 0.25, label_width + 6.5, font + 5.5))
+            .radius(5.75).border(Border::new(ink, 1.5)).finish();
+    }
+    if colors.readout_out_of_gamut(layer_core::color::RgbSpace::Srgb, preview_sdr) {
+        ctx.declare(caption.translate(label_width + 4., 0.)).text("!", style, ink.with_alpha(0.9), TextAlign::Start)
+            .text_baseline(font).finish();
+    }
+    for (mark, [x, y, angle]) in arc.marks {
+        let [x, y] = [rect.x + x, rect.y + y];
+        match mark {
+            layer_ui::ColorReadoutMark::Glyph(c) => { paint_arc_glyph(ctx, [x, y], angle, arc.font_size, c, ink.with_alpha(0.8)); }
+            layer_ui::ColorReadoutMark::Channel([r, g, b]) => {
+                let chip = arc.font_size * 0.8;
+                let shift = ctk_scene::Rotation::degrees(angle).vector([0., -arc.font_size * 0.76 + chip * 0.5]);
+                let bounds = circle_rect(x + shift[0], y + shift[1], chip * 0.5);
+                ctx.declare(bounds).icon("layer-color-channel-symbolic", Color::rgba(r, g, b, 1.), None).atlas_rotation(angle).finish();
+            }
+        }
+    }
 }
 
 pub use layer_ui::{HistogramMenuKind as ScopeMenuKind, HistogramToggleKind as ScopeToggleKind};
@@ -2094,6 +2052,165 @@ mod tests {
         let drag = ColorStageContact::hit([100., 200.], 240., [10., 10., 200., 200.],
             ColorShape::Circle, None, false, [210., 310.]).unwrap();
         assert_eq!(drag.action([230., 350.]), Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [120., 140.], size: 200. }));
+    }
+
+    fn wheel_stage(width: f32) -> super::super::panel_layout::ColorPanelStage {
+        super::super::panel_layout::ColorPanelStage::fit(
+            Rect::new(18., 24., width, 310.), false, &crate::CAPY_METRICS,
+        ).unwrap()
+    }
+
+    fn wheel_button_paint(item: ColorPanelItem, colors: &layer_ui::ColorState) -> Vec<DrawCmd> {
+        paint_with(|ctx, theme| { item.paint(ctx, theme, colors, 0., SdrRendition::default(), false, Interaction::NONE); })
+    }
+
+    #[test]
+    fn color_wheel_paints_the_bold_model_caption_at_the_readout_origin() {
+        for mode in [layer_ui::ColorReadout::Shape, layer_ui::ColorReadout::Rgb] {
+            let mut colors = layer_ui::ColorState::default();
+            colors.readout = mode;
+            let item = wheel_stage(242.).buttons(&colors)[7];
+            let commands = wheel_button_paint(item, &colors);
+            let label = colors.readout_label();
+            let caption = commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::TextRun(run) if run.text.as_ref() == label => Some(run),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing wheel model caption {label}"));
+            assert_eq!(caption.font_weight, 700.);
+            assert!((caption.rect.x - (item.rect.x + 2.)).abs() <= 1.);
+            assert!((caption.rect.y - item.rect.y).abs() <= 3.);
+        }
+    }
+
+    #[test]
+    fn color_wheel_component_glyphs_follow_the_upper_left_arc_at_each_dock_width() {
+        let colors = layer_ui::ColorState::default();
+        for width in [162., 242.] {
+            let stage = wheel_stage(width);
+            let item = stage.buttons(&colors)[7];
+            let commands = wheel_button_paint(item, &colors);
+            let centers: Vec<_> = commands.iter().filter_map(|cmd| {
+                let DrawCmd::TextRun(run) = cmd else { return None };
+                let glyph = run.text.as_ref().trim();
+                if glyph.len() != 1 || !glyph.as_bytes()[0].is_ascii_digit() { return None; }
+                let point = [run.rect.x + run.rect.width * 0.5, run.rect.y + run.rect.height * 0.5];
+                let radial = [point[0] - item.rect.max_x(), point[1] - item.rect.max_y()];
+                let tangent = run.rotation.vector([1., 0.]);
+                assert!((radial[0] * tangent[0] + radial[1] * tangent[1]).abs() < 0.001);
+                assert!(radial[0] * tangent[1] - radial[1] * tangent[0] > 0.);
+                Some(point)
+            }).collect();
+            let expected_digits = colors.readout_layout_text().iter().flat_map(|text| text.chars())
+                .filter(char::is_ascii_digit).count();
+            assert_eq!(centers.len(), expected_digits, "each channel digit needs its own arc position");
+            let radius = stage.layout.readout_radius;
+            for [x, y] in &centers {
+                let distance = (item.rect.max_x() - x).hypot(item.rect.max_y() - y);
+                assert!((distance - radius).abs() <= 12., "digit at [{x}, {y}] vs arc radius {radius}");
+            }
+            let first = centers.first().unwrap();
+            let last = centers.last().unwrap();
+            assert!(last[0] - first[0] > radius * 0.35 && first[1] - last[1] > radius * 0.35);
+        }
+    }
+
+    #[test]
+    fn color_wheel_hdr_caption_follows_the_lower_arc_in_reading_order() {
+        let stage = super::super::panel_layout::ColorPanelStage::fit(
+            Rect::new(18., 24., 210., 310.), true, &crate::CAPY_METRICS,
+        ).unwrap();
+        let colors = layer_ui::ColorState::default();
+        let commands = paint_with(|ctx, theme| {
+            stage.paint_picker(ctx, theme, &colors, 4., SdrRendition::default(), 1.25, Some([-2., 3.]));
+        });
+        let mut text = String::new();
+        let caption = stage.layout.intensity_caption;
+        for cmd in commands {
+            let DrawCmd::TextRun(run) = cmd else { continue };
+            text.push_str(&run.text);
+            let dx = run.rect.x + run.rect.width * 0.5 - stage.rect.x - caption.center[0];
+            let dy = run.rect.y + run.rect.height * 0.5 - stage.rect.y - caption.center[1];
+            assert!((dx.hypot(dy) - caption.radius).abs() < 0.001 && dy > 0.);
+            let [tx, ty] = run.rotation.vector([1., 0.]);
+            assert!((dx * tx + dy * ty).abs() < 0.001 && dx * ty - dy * tx < 0.);
+        }
+        assert_eq!(text, "+1.25EV");
+    }
+
+    #[test]
+    fn color_wheel_grips_straddle_the_fill_with_four_and_two_pixel_outlines() {
+        let colors = layer_ui::ColorState::default();
+        let stage = wheel_stage(242.);
+        let commands = paint_with(|ctx, theme| {
+            stage.paint_picker(ctx, theme, &colors, 0., SdrRendition::default(), 0., None);
+        });
+        let wheel = stage.part(stage.layout.wheel);
+        let geometry = layer_ui::ColorWheelGeometry::new(wheel.width).unwrap();
+        for point in [colors.wheel_hue_marker(&geometry, colors.wheel_components()[0]), colors.wheel_marker(&geometry)] {
+            for (outset, width, color) in [(2., 4., [0.,0.,0.,0.5]), (1., 2., [1.;4])] {
+                let bounds = circle_rect(wheel.x + point[0], wheel.y + point[1], geometry.marker_radius() + outset);
+                assert!(commands.iter().any(|cmd| {
+                    let (ink, thickness) = match cmd {
+                        DrawCmd::QuadSdf { shape: ShapeKind::Circle, border_color, border_width, .. } => (border_color, border_width),
+                        DrawCmd::StrokeQuad { shape: ShapeKind::Circle, color, width, .. } => (color, width),
+                        _ => return false,
+                    };
+                    *ink == color && *thickness == width && cmd.world_bounds(&TransformTree::new()) == bounds
+                }), "missing {width}px grip ring at {bounds:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn color_wheel_swatch_paint_stays_inside_each_buttons_padding() {
+        let colors = layer_ui::ColorState::default();
+        for item in wheel_stage(242.).buttons(&colors) {
+            let ColorPanelButton::Swatch(slot) = item.kind else { continue };
+            let inset = if slot == layer_ui::ColorSlot::Foreground { 3. } else { 1. };
+            let commands = wheel_button_paint(item, &colors);
+            let rgba = match slot {
+                layer_ui::ColorSlot::Foreground => Some(colors.foreground.rgba),
+                layer_ui::ColorSlot::Background => Some(colors.background.rgba),
+                _ => None,
+            };
+            let sample = commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, shape: ShapeKind::Circle, fill, .. }
+                    if rgba.is_some_and(|wanted| fill.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 0.001)) => Some(*rect),
+                DrawCmd::Custom(draw) if crate::color_shaders::is_color_control_cmd(cmd, ColorControlKind::HdrSwatch) => Some(draw.rect),
+                DrawCmd::FillQuad(quad) if matches!(quad.fill, FillStyle::Checker { .. }) => Some(quad.rect),
+                _ => None,
+            }).expect("wheel swatch sample");
+            assert_eq!(sample, item.rect.expand(-inset), "{slot:?} sample inside its button");
+            if slot == colors.slot {
+                let ink = CapyTheme::dark_default().palette.text.0;
+                assert!(commands.iter().any(|cmd| matches!(cmd, DrawCmd::StrokeQuad { color, width, .. }
+                    if *color == ink && *width == 2. && cmd.world_bounds(&TransformTree::new()) == item.rect)));
+            }
+        }
+    }
+
+    #[test]
+    fn color_wheel_buttons_use_the_native_sixteen_pixel_symbols() {
+        let colors = layer_ui::ColorState::default();
+        let mut missing = Vec::new();
+        for item in wheel_stage(182.).buttons(&colors) {
+            let expected = match item.kind {
+                ColorPanelButton::Shape(ColorShape::Triangle, _) => "layer-color-triangle-symbolic",
+                ColorPanelButton::Shape(ColorShape::Square, _) => "layer-color-square-symbolic",
+                ColorPanelButton::Shape(ColorShape::Circle, _) => "layer-color-circle-symbolic",
+                ColorPanelButton::Edit => "document-edit-symbolic",
+                ColorPanelButton::Swap => "layer-color-swap-symbolic",
+                _ => continue,
+            };
+            let commands = wheel_button_paint(item, &colors);
+            let angle = if let ColorPanelButton::Shape(_, angle) = item.kind { angle } else { 0. };
+            if !commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, rect, rotation, .. }
+                if icon.as_str() == expected && rect.width == 16. && rect.height == 16. && *rotation == ctk_scene::Rotation::degrees(angle)
+            )) {
+                missing.push(expected);
+            }
+        }
+        assert!(missing.is_empty(), "missing 16px wheel symbols: {missing:?}");
     }
 
     #[test]

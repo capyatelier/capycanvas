@@ -344,6 +344,8 @@ pub fn f32_key(v: f32) -> u32 { if v == 0.0 { 0 } else { v.to_bits() } }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
+    pub rotation: crate::Rotation,
+    pub baseline_from_top: Option<f32>,
     pub text_key: u64,
     pub text: Arc<str>,
     pub rect: Rect,
@@ -374,6 +376,8 @@ impl TextRun {
         let text: Arc<str> = text.into();
         let text_key = fnv1a_bytes(text.as_bytes());
         Self {
+            rotation: crate::Rotation::IDENTITY,
+            baseline_from_top: None,
             text_key,
             text,
             rect,
@@ -527,6 +531,7 @@ pub enum DrawCmd {
     },
     Icon {
         rect: Rect,
+        rotation: crate::Rotation,
         icon: IconId,
         tint: [f32; 4],
         transform: TransformId,
@@ -573,8 +578,8 @@ impl DrawCmd {
             | Self::GlassPanel { rect, .. }
             | Self::ConcaveFillet { rect, .. }
             | Self::Image { rect, .. }
-            | Self::Icon { rect, .. }
             | Self::PunchHole { rect, .. } => *rect,
+            Self::Icon { rect, .. } => *rect,
             Self::FillQuad(fill) => fill.rect,
             Self::Custom(draw) => draw.rect,
             Self::TextRun(run) => run.rect,
@@ -609,7 +614,12 @@ impl DrawCmd {
                 b.union(Rect::new(g.x, g.y - g.size_px, g.size_px, g.size_px * 1.4))
             }),
         };
-        transforms.transform_rect(self.transform(), local)
+        let world = transforms.transform_rect(self.transform(), local);
+        match self {
+            Self::TextRun(run) => run.rotation.bounds(world),
+            Self::Icon { rotation, .. } => rotation.bounds(world),
+            _ => world,
+        }
     }
 }
 
@@ -821,7 +831,7 @@ impl SceneTransaction {
         self.display_list.commands.iter().filter_map(move |cmd| {
             let DrawCmd::TextRun(run) = cmd else { return None };
             if run.text.is_empty() || run.color[3] * self.effects.effective_opacity(run.effect) <= 0. { return None; }
-            let rect = self.transforms.transform_rect(run.transform, run.rect);
+            let rect = cmd.world_bounds(&self.transforms);
             let clip = run.clip.and_then(|id| self.clips.resolved(id, &self.transforms));
             let visible = clip.map_or(viewport, |(clip, _)| clip.intersect(viewport));
             (!rect.intersect(visible).is_empty()).then_some((run, rect))

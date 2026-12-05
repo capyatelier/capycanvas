@@ -114,6 +114,7 @@ pub fn g0_benchmark_scene(
             effect: EffectId::ROOT,
         });
         list.push(DrawCmd::Icon {
+            rotation: ctk_scene::Rotation::IDENTITY,
             rect: Rect::new(bx + 8.0, by + 8.0, 16.0, 16.0),
             icon: IconId::from_static(icon),
             tint: text_color,
@@ -172,6 +173,7 @@ pub fn g0_benchmark_scene(
             effect: EffectId::ROOT,
         });
         list.push(DrawCmd::Icon {
+            rotation: ctk_scene::Rotation::IDENTITY,
             rect: Rect::new(bx + 8.0, by + 8.0, 16.0, 16.0),
             icon: IconId::from_static(icon),
             tint: text_color,
@@ -245,6 +247,7 @@ pub fn g0_benchmark_scene(
             effect: EffectId::ROOT,
         });
         list.push(DrawCmd::Icon {
+            rotation: ctk_scene::Rotation::IDENTITY,
             rect: Rect::new(tile.x + 10.0, tile.y + 10.0, 16.0, 16.0),
             icon: IconId::from_static(icon),
             tint: if selected { accent_fg } else { text_color },
@@ -318,6 +321,7 @@ pub fn g0_benchmark_scene(
         .with_max_lines(Some(1)),
     ));
     list.push(DrawCmd::Icon {
+        rotation: ctk_scene::Rotation::IDENTITY,
         rect: Rect::new(tab_bar.max_x() - 28.0, tab_bar.y + 8.0, 16.0, 16.0),
         icon: IconId::from_static("add-layer"),
         tint: text_color,
@@ -390,6 +394,7 @@ pub fn g0_benchmark_scene(
             .with_max_lines(Some(1)),
         ));
         list.push(DrawCmd::Icon {
+            rotation: ctk_scene::Rotation::IDENTITY,
             rect: Rect::new(row_rect.max_x() - 26.0, row_rect.y + 11.0, 16.0, 16.0),
             icon: IconId::from_static("eye"),
             tint: text_color,
@@ -595,6 +600,7 @@ pub fn l1_benchmark_scene(
             effect: EffectId::ROOT,
         });
         list.push(DrawCmd::Icon {
+            rotation: ctk_scene::Rotation::IDENTITY,
             rect: Rect::new(center[0] - 11.0, center[1] - 11.0, 22.0, 22.0),
             icon: IconId::from_static(if idx == 0 { "brush" } else { "colors" }),
             tint: text_color,

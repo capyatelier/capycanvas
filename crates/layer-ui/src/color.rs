@@ -1236,7 +1236,7 @@ pub struct ColorArcCaption {
 }
 impl ColorArcCaption {
     const BOTTOM: f32 = 4.;
-    fn font_size(size: f32) -> f32 { (size * 0.044).clamp(9., 12.) }
+    pub fn font_size(size: f32) -> f32 { (size * 0.044).clamp(9., 12.) }
     fn new(center: [f32; 2], mut radius: f32, font_size: f32, controls: [[f32; 4]; 4]) -> Self {
         loop {
             let (mut min_angle, mut max_angle) = (0f32, std::f32::consts::PI);
@@ -1269,11 +1269,66 @@ impl ColorArcCaption {
         advances.iter().map(|advance| {
             let angle = center_angle - (cursor + advance * 0.5) / self.radius;
             cursor += advance;
-            [self.center[0] + self.radius * angle.cos(),
-                self.center[1] + self.radius * angle.sin(), angle.to_degrees() - 90.]
+            arc_baseline(self.center, self.radius, angle, -90.)
         }).collect()
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ColorReadoutMark {
+    Glyph(char),
+    Channel([f32; 3]),
+}
+
+pub struct ColorReadoutArc {
+    pub font_size: f32,
+    pub marks: Vec<(ColorReadoutMark, [f32; 3])>,
+}
+
+fn arc_baseline(center: [f32; 2], radius: f32, angle: f32, tangent: f32) -> [f32; 3] {
+    let (sin, cos) = angle.sin_cos();
+    [center[0] + radius * cos, center[1] + radius * sin, angle.to_degrees() + tangent]
+}
+
+impl ColorState {
+    pub fn readout_arc(&self, half: f32, mut measure: impl FnMut(char, f32) -> f32) -> Option<ColorReadoutArc> {
+        if !half.is_finite() || half < 64. { return None; }
+        let radius = ColorPanelLayout::channel_radius(half * 2.);
+        let mut font = ColorArcCaption::font_size(half * 2.);
+        let texts = self.readout_layout_text();
+        let rgb = self.readout == ColorReadout::Rgb;
+        let available = radius * std::f32::consts::FRAC_PI_2 - 4.;
+        let (digit, widths, total) = loop {
+            let digit = ('0'..='9').map(|c| measure(c, font)).fold(0., f32::max);
+            let widths = texts.each_ref().map(|s| s.chars().map(|c| {
+                if c.is_ascii_digit() || c == ' ' { digit } else { measure(c, font) }
+            }).sum::<f32>() + if rgb { font * 0.8 + 2. } else { 0. });
+            let total = widths.iter().sum::<f32>();
+            if total + 6. <= available || font <= 8. { break (digit, widths, total); }
+            font -= 0.25;
+        };
+        let gap = ((available - total) * 0.5).clamp(3., radius * 0.24);
+        let mut cursor = -(total + gap * 2.) * 0.5;
+        let mut marks = Vec::with_capacity(texts.iter().map(String::len).sum::<usize>() + 3);
+        let anchor = |offset: f32| arc_baseline([half; 2], radius, -135f32.to_radians() + offset / radius, 90.);
+        for (index, text) in texts.iter().enumerate() {
+            let mut along = cursor;
+            if rgb {
+                let chip = font * 0.8;
+                let ink = [[0.93, 0.31, 0.36], [0.25, 0.73, 0.43], [0.29, 0.56, 0.98]][index];
+                marks.push((ColorReadoutMark::Channel(ink), anchor(along + chip * 0.5)));
+                along += chip + 2.;
+            }
+            for c in text.chars() {
+                let advance = if c.is_ascii_digit() || c == ' ' { digit } else { measure(c, font) };
+                if c != ' ' { marks.push((ColorReadoutMark::Glyph(c), anchor(along + advance * 0.5))); }
+                along += advance;
+            }
+            cursor += widths[index] + gap;
+        }
+        Some(ColorReadoutArc { font_size: font, marks })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct BareColorWheel {
     pub wheel: f32,
@@ -1356,6 +1411,7 @@ impl ColorPanelLayout {
         }
         Some(high)
     }
+    fn channel_radius(size: f32) -> f32 { (size - 28.) * 0.49 + 6. }
     fn wheel_inset(size: f32) -> f32 {
         14. + ((176. - size) / 12.).clamp(0., 4.)
     }
@@ -1435,7 +1491,7 @@ impl ColorPanelLayout {
             }),
             shape_rotations: angles.map(|a| a + 90.),
             readout: [0., 0., c.round(), c.round()],
-            readout_radius: (size - 28.) * 0.49 + 6.,
+            readout_radius: Self::channel_radius(size),
             intensity_caption: ColorArcCaption::default(),
         })
     }

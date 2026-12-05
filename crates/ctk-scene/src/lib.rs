@@ -16,7 +16,7 @@ pub use display::{
     f32_key, rect_contains_shape,
 };
 pub use geometry::{
-    Edges, FontFamilyKind, PixelRect, Radii, Rect, Size, TextMeasureCache, TextMeasureRequest,
+    Edges, FontFamilyKind, PixelRect, Radii, Rect, Rotation, Size, TextMeasureCache, TextMeasureRequest,
     TextMeasurer, TextStyle,
 };
 pub use property::{

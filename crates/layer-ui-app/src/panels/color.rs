@@ -144,7 +144,7 @@ impl PanelModule for ColorPanel {
             });
         }
 
-        let caption = stage.paint_picker(&mut ctx.paint, ctx.theme, body, colors, headroom, rendition, ev, hdr_range);
+        let caption = stage.paint_picker(&mut ctx.paint, ctx.theme, colors, headroom, rendition, ev, hdr_range);
         ctx.record(ElementKind::CustomDrawing, wheel_r, None);
         if let Some((rect, text)) = caption {
             ctx.record(ElementKind::Slider, stage_r, None);

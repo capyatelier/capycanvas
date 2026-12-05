@@ -164,6 +164,7 @@ pub(crate) struct GlyphInstance {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ImageInstance {
+    pub(crate) rotation: [f32; 4],
     pub(crate) bounds: [f32; 4],
     pub(crate) uv: [f32; 4],
     pub(crate) tint: [f32; 4],
@@ -250,6 +251,14 @@ fn quad_corner(vertex: u32) -> vec2<f32> {
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
     );
     return corners[vertex];
+}
+
+fn atlas_pixel(bounds: vec4<f32>, corner: vec2<f32>, basis: vec2<f32>) -> vec2<f32> {
+    let offset = (corner - 0.5) * bounds.zw;
+    return bounds.xy + corner * bounds.zw + vec2<f32>(
+        basis.x * offset.x - basis.y * offset.y,
+        basis.y * offset.x + basis.x * offset.y,
+    );
 }
 
 fn unpack_vec4_f16(p: vec2<u32>) -> vec4<f32> {
@@ -873,7 +882,7 @@ struct VertexOut {
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
     let inst = instances[instance];
     let c = quad_corner(vertex);
-    let pixel = inst.bounds.xy + c * inst.bounds.zw;
+    let pixel = atlas_pixel(inst.bounds, c, inst.params.yz);
     let flags = select(0u, 1u, inst.params.x > 0.5) | select(0u, 2u, inst.clip_rect.z >= 0.0);
     let col = vec4<f32>(encode_ui_rgb(inst.color.rgb), clamp(inst.color.a, 0.0, 1.0));
     return VertexOut(
@@ -900,6 +909,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
 const IMAGE_WGSL: &str = r#"
 struct ImageInstance {
+    rotation: vec4<f32>,
     bounds: vec4<f32>, uv: vec4<f32>, tint: vec4<f32>,
     radii: vec4<f32>, clip_rect: vec4<f32>, clip_radii: vec4<f32>,
 };
@@ -922,7 +932,7 @@ struct VertexOut {
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
     let inst = instances[instance];
     let c = quad_corner(vertex);
-    let pixel = inst.bounds.xy + c * inst.bounds.zw;
+    let pixel = atlas_pixel(inst.bounds, c, inst.rotation.xy);
     let raw_output = inst.radii.x < -0.5;
     let radii = select(pnl_radii(inst.bounds, inst.radii), vec4<f32>(0.0), raw_output);
     let has_radii = !raw_output && max(max(radii.x, radii.y), max(radii.z, radii.w)) > 0.0;

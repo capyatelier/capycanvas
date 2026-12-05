@@ -654,6 +654,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             border: None, stroke: None, focus_ring: None,
             shadow: None, shadow_spread: 0.0, shadow_cutout: None,
             glass: None, image: None, icon: None, hit: None, cursor: CursorIcon::Default,
+            atlas_rotation: ctk_scene::Rotation::IDENTITY, text_baseline: None,
             text: None, text_family: FontFamilyKind::SansSerif,
             text_tabular_nums: false, text_truncate: TextTruncate::None, max_lines: None,
         }
@@ -679,6 +680,8 @@ pub struct Element<'p, 'a, T = (), O = ()> {
     glass: Option<(Color, GlassMode)>,
     image: Option<(u64, [f32; 4], Color)>,
     text: Option<(Arc<str>, TypeStyle, Color, TextAlign)>,
+    atlas_rotation: ctk_scene::Rotation,
+    text_baseline: Option<f32>,
     text_family: FontFamilyKind,
     text_tabular_nums: bool,
     text_truncate: TextTruncate,
@@ -733,6 +736,14 @@ impl<T, O> Element<'_, '_, T, O> {
         mut self, text: impl Into<Arc<str>>, style: TypeStyle, color: Color, align: TextAlign,
     ) -> Self {
         self.text = Some((text.into(), style, color, align));
+        self
+    }
+    pub fn atlas_rotation(mut self, degrees: f32) -> Self {
+        self.atlas_rotation = ctk_scene::Rotation::degrees(degrees);
+        self
+    }
+    pub fn text_baseline(mut self, from_top: f32) -> Self {
+        self.text_baseline = Some(from_top);
         self
     }
     pub fn text_family(mut self, family: FontFamilyKind) -> Self { self.text_family = family; self }
@@ -839,16 +850,18 @@ impl<T, O> Element<'_, '_, T, O> {
             let rect = sz.map_or(world, |s| {
                 Rect::new(world.x + (world.width - s) * 0.5, world.y + (world.height - s) * 0.5, s, s)
             });
-            list.push(DrawCmd::Icon { rect, icon, tint: tint.0, transform: tx, clip, effect });
+            list.push(DrawCmd::Icon { rect, rotation: self.atlas_rotation, icon, tint: tint.0, transform: tx, clip, effect });
         }
         if let Some((text, style, color, align)) = self.text {
-            let run = TextRun::new(text, world, style.size, color.0, tx, clip, effect)
+            let mut run = TextRun::new(text, world, style.size, color.0, tx, clip, effect)
                 .with_weight(style.weight)
                 .with_align(align)
                 .with_max_lines(self.max_lines)
                 .with_family(self.text_family)
                 .with_tabular_nums(self.text_tabular_nums)
                 .with_truncate(self.text_truncate);
+            run.rotation = self.atlas_rotation;
+            run.baseline_from_top = self.text_baseline;
             list.push(DrawCmd::TextRun(run));
         }
         match self.hit {

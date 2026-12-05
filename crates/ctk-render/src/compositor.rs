@@ -427,6 +427,16 @@ impl ResolvedClip {
         }
     }
 
+    fn atlas(self, rotation: ctk_scene::Rotation, rect: &mut Rect, uv: &mut [f32; 4]) -> Option<([f32; 4], [f32; 4])> {
+        if rotation == ctk_scene::Rotation::IDENTITY && let Self::Aabb(aabb) = self {
+            let (bounds, clipped_uv) = clip_uv_rect(rect.to_array(), *uv, aabb)?;
+            *rect = Rect::from_array(bounds);
+            *uv = clipped_uv;
+            return Self::Unclipped.to_shader_clip();
+        }
+        self.to_shader_clip()
+    }
+
     fn clip_inner_box(self, b: [f32; 4]) -> Option<[f32; 4]> {
         match self {
             Self::Unclipped => Some(b),
@@ -1428,6 +1438,7 @@ impl UiRenderer {
     ) {
         let start = self.images.len() as u32;
         self.images.push(ImageInstance {
+            rotation: [0.0; 4],
             bounds: [px_bounds.x - 1.0, px_bounds.y - 1.0, cw as f32, ch as f32],
             uv: [
                 0.0,
@@ -2380,25 +2391,29 @@ impl UiRenderer {
                         continue;
                     }
                     let world = tx.transforms.transform_rect(run.transform, run.rect);
-                    let run_px = world.scale(scale);
+                    let layout_px = world.scale(scale);
+                    let run_px = run.rotation.bounds(layout_px);
                     let run_clip = resolve_cached_clip(&self.resolved_clips, run.clip, run_px);
                     if matches!(run_clip, ResolvedClip::Culled) {
                         continue;
                     }
                     if let Some(cull) = damage_cull {
-                        let approx = world
-                            .expand(run.font_size.max(8.0))
-                            .to_pixel_rect(scale, target_extent);
+                        let approx = run_px.expand(run.font_size.max(8.0) * scale).to_pixel_rect(1.0, target_extent);
                         if approx.intersect(cull).is_empty() {
                             continue;
                         }
                     }
-                    let origin_px = [world.x * scale, world.y * scale];
+                    let shaped = self.glyph_atlas.shape_text_run(run, scale);
+                    let baseline_shift = run.baseline_from_top.map_or(0., |offset|
+                        offset * tx.transforms.world_scale(run.transform)[1] * scale - shaped.baseline_px);
+                    let origin_px = [layout_px.x, layout_px.y + baseline_shift];
+                    let glyphs = shaped.glyphs.clone();
+                    let pivot = [layout_px.x + layout_px.width * 0.5, layout_px.y + layout_px.height * 0.5];
+                    let [cos_delta, sin] = run.rotation.shader_basis();
                     let run_unclipped = matches!(run_clip, ResolvedClip::Unclipped);
-                    let shaped = self.glyph_atlas.shape_text_run(run, scale).glyphs.clone();
                     let start = self.glyphs.len() as u32;
                     let mut group_bounds = Rect::ZERO;
-                    for sg in shaped {
+                    for sg in glyphs {
                         let abs_x = origin_px[0] + sg.x_px;
                         let abs_y = origin_px[1] + sg.y_px;
                         let Some(cached) = self.glyph_atlas.rasterize_glyph(
@@ -2413,39 +2428,17 @@ impl UiRenderer {
                         if cached.empty || cached.width == 0 || cached.height == 0 {
                             continue;
                         }
-                        let mut gx = abs_x.floor() + cached.bearing_x;
-                        let mut gy = abs_y.round() + cached.bearing_y;
-                        let mut gw = cached.width as f32;
-                        let mut gh = cached.height as f32;
+                        let glyph = Rect::new(abs_x.floor() + cached.bearing_x, abs_y.round() + cached.bearing_y,
+                            cached.width as f32, cached.height as f32);
+                        let mut rect = run.rotation.move_center(glyph, pivot);
                         let mut uv = cached.uv;
-                        let (clip_rect, clip_radii) = if run_unclipped {
-                            ([0.0, 0.0, -1.0, -1.0], [0.0; 4])
-                        } else {
-                            match resolve_cached_clip(
-                                &self.resolved_clips,
-                                run.clip,
-                                Rect::new(gx, gy, gw, gh),
-                            ) {
-                                ResolvedClip::Culled => continue,
-                                ResolvedClip::Unclipped => ([0.0, 0.0, -1.0, -1.0], [0.0; 4]),
-                                ResolvedClip::Aabb(aabb) => {
-                                    let Some((clipped_b, clipped_uv)) =
-                                        clip_uv_rect([gx, gy, gw, gh], uv, aabb)
-                                    else {
-                                        continue;
-                                    };
-                                    gx = clipped_b[0];
-                                    gy = clipped_b[1];
-                                    gw = clipped_b[2];
-                                    gh = clipped_b[3];
-                                    uv = clipped_uv;
-                                    ([0.0, 0.0, -1.0, -1.0], [0.0; 4])
-                                }
-                                ResolvedClip::Rounded(cr, cr_r, _) => (cr, cr_r),
-                            }
+                        let ink = run.rotation.bounds(rect);
+                        let clip = if run_unclipped { ResolvedClip::Unclipped } else {
+                            resolve_cached_clip(&self.resolved_clips, run.clip, ink)
                         };
+                        let Some((clip_rect, clip_radii)) = clip.atlas(run.rotation, &mut rect, &mut uv) else { continue };
                         self.glyphs.push(GlyphInstance {
-                            bounds: [gx, gy, gw, gh],
+                            bounds: rect.to_array(),
                             uv,
                             color: [
                                 run.color[0],
@@ -2455,9 +2448,9 @@ impl UiRenderer {
                             ],
                             clip_rect,
                             clip_radii,
-                            params: [if cached.is_color { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                            params: [if cached.is_color { 1.0 } else { 0.0 }, cos_delta, sin, 0.0],
                         });
-                        group_bounds = group_bounds.union(Rect::new(gx, gy, gw, gh));
+                        group_bounds = group_bounds.union(if run.rotation == ctk_scene::Rotation::IDENTITY { rect } else { ink });
                     }
                     let count = self.glyphs.len() as u32 - start;
                     if count > 0 {
@@ -2536,6 +2529,7 @@ impl UiRenderer {
 
                 DrawCmd::Icon {
                     rect,
+                    rotation,
                     icon,
                     tint,
                     transform,
@@ -2547,12 +2541,13 @@ impl UiRenderer {
                         continue;
                     }
                     let world = tx.transforms.transform_rect(*transform, *rect);
-                    let px_bounds = world.scale(scale);
-                    let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, px_bounds);
+                    let mut px_bounds = world.scale(scale);
+                    let ink = rotation.bounds(px_bounds);
+                    let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, ink);
                     if matches!(resolved_clip, ResolvedClip::Culled) {
                         continue;
                     }
-                    let px_rect = world.to_pixel_rect(scale, target_extent);
+                    let px_rect = ink.to_pixel_rect(1.0, target_extent);
                     if let Some(cull) = damage_cull
                         && px_rect.intersect(cull).is_empty()
                     {
@@ -2562,24 +2557,13 @@ impl UiRenderer {
                     let Some(entry) = self.icon_atlas.get_or_rasterize(queue, *icon, icon_px) else {
                         continue;
                     };
-                    let mut bounds = px_bounds.to_array();
                     let mut uv = entry.uv;
-                    let (clip_rect, clip_radii) = match resolved_clip {
-                        ResolvedClip::Unclipped => ([0.0, 0.0, -1.0, -1.0], [0.0; 4]),
-                        ResolvedClip::Aabb(aabb) => {
-                            let Some((cb, cuv)) = clip_uv_rect(bounds, uv, aabb) else {
-                                continue;
-                            };
-                            bounds = cb;
-                            uv = cuv;
-                            ([0.0, 0.0, -1.0, -1.0], [0.0; 4])
-                        }
-                        ResolvedClip::Rounded(cr, cr_r, _) => (cr, cr_r),
-                        ResolvedClip::Culled => continue,
-                    };
+                    let Some((clip_rect, clip_radii)) = resolved_clip.atlas(*rotation, &mut px_bounds, &mut uv) else { continue };
+                    let [cos_delta, sin] = rotation.shader_basis();
                     let start = self.images.len() as u32;
                     self.images.push(ImageInstance {
-                        bounds,
+                        rotation: [cos_delta, sin, 0., 0.],
+                        bounds: px_bounds.to_array(),
                         uv,
                         tint: [tint[0], tint[1], tint[2], tint[3] * opacity],
                         radii: [0.0; 4],
@@ -2622,6 +2606,7 @@ impl UiRenderer {
                     };
                     let start = self.images.len() as u32;
                     self.images.push(ImageInstance {
+                        rotation: [0.0; 4],
                         bounds: px_bounds.to_array(),
                         uv: *uv,
                         tint: [tint[0], tint[1], tint[2], tint[3] * opacity],

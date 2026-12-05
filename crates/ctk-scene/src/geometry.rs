@@ -187,6 +187,47 @@ pub struct Rect {
     pub height: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rotation {
+    cos: f32,
+    sin: f32,
+}
+
+impl Default for Rotation {
+    fn default() -> Self { Self::IDENTITY }
+}
+
+impl Rotation {
+    pub const IDENTITY: Self = Self { cos: 1., sin: 0. };
+
+    pub fn degrees(angle: f32) -> Self {
+        if angle == 0. || !angle.is_finite() { return Self::IDENTITY; }
+        let (sin, cos) = angle.to_radians().sin_cos();
+        Self { cos, sin }
+    }
+
+    pub fn shader_basis(self) -> [f32; 2] { [self.cos - 1., self.sin] }
+
+    pub fn vector(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        [self.cos * x - self.sin * y, self.sin * x + self.cos * y]
+    }
+
+    pub fn move_center(self, rect: Rect, pivot: [f32; 2]) -> Rect {
+        if self == Self::IDENTITY { return rect; }
+        let dx = rect.x + rect.width * 0.5 - pivot[0];
+        let dy = rect.y + rect.height * 0.5 - pivot[1];
+        let [x, y] = self.vector([dx, dy]);
+        rect.translate(x - dx, y - dy)
+    }
+
+    pub fn bounds(self, rect: Rect) -> Rect {
+        if self == Self::IDENTITY { return rect; }
+        let w = self.cos.abs() * rect.width + self.sin.abs() * rect.height;
+        let h = self.sin.abs() * rect.width + self.cos.abs() * rect.height;
+        Rect::new(rect.x + (rect.width - w) * 0.5, rect.y + (rect.height - h) * 0.5, w, h)
+    }
+}
+
 impl Rect {
     pub const ZERO: Self = Self { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self { Self { x, y, width, height } }
