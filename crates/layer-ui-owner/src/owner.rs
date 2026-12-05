@@ -50,13 +50,13 @@ fn wall_now_ms() -> u64 {
         .as_millis() as u64
 }
 
-const CHROME_IGNORED_REGIONS: u32 = layer_ui::regions::CAMERA
-    | layer_ui::regions::COLOR_PREVIEW
+const CHROME_IGNORED_REGIONS: u32 = layer_ui::regions::COLOR_PREVIEW
     | layer_ui::regions::PRESSURE_CALIBRATION
     | layer_ui::regions::TILT_CALIBRATION
     | layer_ui::regions::CANVAS_BAR_GEOMETRY;
 
 const STROKE_DEFERRED_REGIONS: u32 = CHROME_IGNORED_REGIONS
+    | layer_ui::regions::CAMERA
     | layer_ui::regions::BRUSH
     | layer_ui::regions::DOCUMENT
     | layer_ui::regions::COMMANDS
@@ -5044,6 +5044,61 @@ mod tests {
     }
 
     #[test]
+    fn held_and_released_two_finger_camera_is_painted_in_the_mounted_readout() {
+        use layer_ui::{Platform, PreparedWorkspace, WorkspaceCapture};
+        let viewport = [1440., 900.];
+        let mut session = UiSession::blank_localized(DummyRenderer, [1440, 900], Platform::Windows,
+            Localizer::shared(UiLanguage::English)).unwrap();
+        let layout = WorkspacePreset::Photographer.layout(Platform::Windows);
+        assert!(layout.canvas_info.visible);
+        session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+        session.finish_workspace_startup();
+        session.set_viewport(viewport, [1440, 900]).unwrap();
+        session.dispatch(UiAction::SetZoom { zoom: 1. }).unwrap();
+        let all = UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        let mut snap = UiSnapshot::from_state(session.state(), all, 0).publish_session(&mut session, all, 0);
+        let mut host = layer_ui_app::WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.update_snapshot(Arc::new(snap.clone()), 0);
+        let readout = |host: &mut layer_ui_app::WorkspaceHost, ns| {
+            let frame = host.build_scene(viewport, 1., None, ns);
+            let paint = frame.scene.display_list.commands.iter().find_map(|c| match c {
+                ctk_scene::DrawCmd::TextRun(r) if r.text.contains("% · ") => Some(r.text.to_string()),
+                _ => None,
+            }).expect("mounted view-info text");
+            let tree = host.build_accessibility_tree();
+            let label = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("canvas-camera")).unwrap().1.label().unwrap();
+            assert_eq!(paint, label);
+            paint
+        };
+        assert_eq!(readout(&mut host, 0), "100% · 0°");
+        let [x, y, width, height] = session.state().camera.work_area;
+        let center = [x + width * 0.5, y + height * 0.5];
+        let contact = |dx, dy| [center[0] + dx, center[1] + dy];
+        let first = contact(-50., 0.);
+        let second = contact(50., 0.);
+        let moved = contact(92., 103.);
+        let mut readings = Vec::new();
+        for (step, (id, phase, position)) in [(1, ContactPhase::Down, first), (2, ContactPhase::Down, second),
+            (2, ContactPhase::Move, moved), (2, ContactPhase::Up, moved), (1, ContactPhase::Up, first)].into_iter().enumerate() {
+            let ns = (step as u64 + 1) * 16_000_000;
+            let change = session.canvas_touch(id, phase, position, viewport, false, ns).unwrap().change;
+            snap = snap.publish_session(&mut session, change, 0);
+            if classify_snapshot_delivery(change.regions, SnapshotSource::CanvasFrame { external_regions: change.regions },
+                false, session.engine().has_active_stroke(), false) == SnapshotDelivery::SendNow {
+                host.update_snapshot(Arc::new(snap.clone()), ns);
+            }
+            if step >= 2 {
+                let camera = &session.state().camera;
+                let expected = format!("{}% · {}°", (camera.zoom * 100.).round(), camera.rotation.to_degrees().round());
+                assert_eq!(expected, "175% · 36°", "two real contacts, step {step} {phase:?}");
+                readings.push((readout(&mut host, ns), expected));
+            }
+        }
+        assert!(readings.iter().all(|(display, camera)| display == camera), "held, first release, last release: {readings:?}");
+    }
+
+    #[test]
     fn first_admitted_pen_defers_frame_metadata_until_release() {
         let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk,
             Localizer::shared(UiLanguage::English)).unwrap();
@@ -5112,7 +5167,7 @@ mod tests {
             (layer_ui::regions::DOCUMENT, SnapshotDelivery::SendNow, SnapshotDelivery::Defer, SnapshotDelivery::Defer),
             (layer_ui::regions::COMMANDS, SnapshotDelivery::SendNow, SnapshotDelivery::Defer, SnapshotDelivery::Defer),
             (layer_ui::regions::SETTINGS, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow),
-            (layer_ui::regions::CAMERA, SnapshotDelivery::Skip, SnapshotDelivery::Skip, SnapshotDelivery::Skip),
+            (layer_ui::regions::CAMERA, SnapshotDelivery::SendNow, SnapshotDelivery::Defer, SnapshotDelivery::Defer),
             (layer_ui::regions::HOST, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow),
             (layer_ui::regions::CUSTOMIZATION, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow),
             (layer_ui::regions::COLOR_PREVIEW, SnapshotDelivery::Skip, SnapshotDelivery::Skip, SnapshotDelivery::Skip),
