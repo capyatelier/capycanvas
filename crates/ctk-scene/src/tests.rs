@@ -486,7 +486,7 @@ fn text_measure_cache_deduplicates_by_full_style_and_bounds() {
         fn measure_styled(&mut self, req: TextMeasureRequest<'_>) -> Size {
             self.calls += 1;
             let fam_scale = match req.style.family {
-                FontFamilyKind::SansSerif => 0.5,
+                FontFamilyKind::SansSerif | FontFamilyKind::Named(_) => 0.5,
                 FontFamilyKind::Monospace => 0.6,
                 FontFamilyKind::Serif => 0.55,
             };

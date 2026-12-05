@@ -35,21 +35,32 @@ pub struct FallbackQuery {
 #[derive(Clone)]
 pub struct FontPackage {
     pub blobs: Vec<Blob<u8>>,
-    pub generic: Option<GenericFamily>,
-    pub script: Option<Script>,
+    role: FontRole,
+}
+
+#[derive(Clone, Copy)]
+enum FontRole {
+    Generic(GenericFamily),
+    Script(Script),
+    Fallback,
+    Named,
 }
 
 impl FontPackage {
     pub fn generic(family: GenericFamily, blobs: Vec<Blob<u8>>) -> Self {
-        Self { blobs, generic: Some(family), script: None }
+        Self { blobs, role: FontRole::Generic(family) }
     }
 
     pub fn fallback(blobs: Vec<Blob<u8>>) -> Self {
-        Self { blobs, generic: None, script: None }
+        Self { blobs, role: FontRole::Fallback }
+    }
+
+    pub fn named(blobs: Vec<Blob<u8>>) -> Self {
+        Self { blobs, role: FontRole::Named }
     }
 
     pub fn script_fallback(script: Script, blobs: Vec<Blob<u8>>) -> Self {
-        Self { blobs, generic: None, script: Some(script) }
+        Self { blobs, role: FontRole::Script(script) }
     }
 }
 
@@ -76,6 +87,7 @@ enum WorkerMsg {
 struct SystemFontSource {
     font_cx: Option<FontContext>,
     preferred_sans: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
+    named_families: &'static [&'static str],
     layout_cx: LayoutContext<()>,
     loaded_sources: HashMap<SourceId, Blob<u8>>,
     loaded_blob_ids: HashMap<u64, Blob<u8>>,
@@ -86,6 +98,7 @@ impl SystemFontSource {
         Self {
             font_cx: None,
             preferred_sans: None,
+            named_families: &[],
             layout_cx: LayoutContext::new(),
             loaded_sources: HashMap::new(),
             loaded_blob_ids: HashMap::new(),
@@ -179,6 +192,13 @@ impl FontSource for SystemFontSource {
                 }
             }
         }
+        for &name in self.named_families {
+            let Some(family) = self.font_cx.as_mut().and_then(|cx| cx.collection.family_by_name(name)) else { continue };
+            let blobs = self.load_family_blobs(&family);
+            if !blobs.is_empty() {
+                packages.push(FontPackage::named(blobs));
+            }
+        }
         packages
     }
 
@@ -219,11 +239,7 @@ impl FontSource for SystemFontSource {
         } else {
             vec![self.resident_copy(&matched_blob)]
         };
-        Some(FontPackage {
-            blobs,
-            generic: query.is_emoji.then_some(GenericFamily::Emoji),
-            script: None,
-        })
+        Some(if query.is_emoji { FontPackage::generic(GenericFamily::Emoji, blobs) } else { FontPackage::fallback(blobs) })
     }
 }
 
@@ -341,29 +357,24 @@ impl StoreState {
         if family_ids.is_empty() {
             return (false, false);
         }
-        let mut changed = registered_new;
-        let mut primary_changed = false;
-        if is_primary && let Some(generic) = package.generic && let Some(slot) = generic_slot(generic) {
-            if push_unique(&mut self.primary_families[slot], &family_ids) || registered_new {
-                changed = true;
-                primary_changed = true;
-            }
-        } else if package.generic == Some(GenericFamily::Emoji) {
-            if push_unique(&mut self.emoji_fallbacks, &family_ids) {
-                changed = true;
-            }
-        } else if let Some(script) = package.script && is_concrete_script(script) {
-            let entry = self.script_fallbacks.entry(script).or_default();
-            if push_unique(entry, &family_ids) {
-                changed = true;
-            }
-        } else if push_unique(&mut self.fallback_families, &family_ids) {
-            changed = true;
+        if matches!(package.role, FontRole::Named) {
+            return (registered_new, registered_new);
         }
+        let primary = match package.role {
+            FontRole::Generic(family) if is_primary => generic_slot(family),
+            _ => None,
+        };
+        let families = match (primary, package.role) {
+            (Some(slot), _) => &mut self.primary_families[slot],
+            (_, FontRole::Generic(GenericFamily::Emoji)) => &mut self.emoji_fallbacks,
+            (_, FontRole::Script(script)) if is_concrete_script(script) => self.script_fallbacks.entry(script).or_default(),
+            _ => &mut self.fallback_families,
+        };
+        let changed = push_unique(families, &family_ids) || registered_new;
         if changed {
             self.rebuild_family_maps();
         }
-        (changed, primary_changed)
+        (changed, changed && primary.is_some())
     }
 
     fn rebuild_family_maps(&mut self) {
@@ -424,8 +435,7 @@ impl StoreShared {
         let new_epoch = {
             let mut state = self.state.lock().unwrap();
             for package in packages {
-                let is_primary = treat_generic_as_primary && package.generic.is_some();
-                let (pkg_changed, pkg_primary) = state.apply_package(package, is_primary);
+                let (pkg_changed, pkg_primary) = state.apply_package(package, treat_generic_as_primary);
                 changed |= pkg_changed;
                 primary_changed |= pkg_primary;
             }
@@ -662,10 +672,11 @@ pub fn shared_resident_fonts() -> &'static Arc<ResidentFontStore> {
     SHARED_RESIDENT_FONTS.get_or_init(ResidentFontStore::new_system)
 }
 
-pub fn preload_resident_fonts_with_preferred_sans(resolve: impl FnOnce() -> Option<String> + Send + 'static) {
+pub fn preload_resident_font_families(named: &'static [&'static str], resolve: impl FnOnce() -> Option<String> + Send + 'static) {
     SHARED_RESIDENT_FONTS.get_or_init(|| {
         let mut source = SystemFontSource::new();
         source.preferred_sans = Some(Box::new(resolve));
+        source.named_families = named;
         ResidentFontStore::with_source(source)
     });
 }
@@ -684,7 +695,7 @@ pub fn set_font_change_callback(callback: Option<FontChangeCallback>) {
 
 fn generic_family(kind: FontFamilyKind) -> GenericFamily {
     match kind {
-        FontFamilyKind::SansSerif => GenericFamily::SansSerif,
+        FontFamilyKind::SansSerif | FontFamilyKind::Named(_) => GenericFamily::SansSerif,
         FontFamilyKind::Monospace => GenericFamily::Monospace,
         FontFamilyKind::Serif => GenericFamily::Serif,
     }
@@ -868,14 +879,13 @@ impl TextMeasurer for ParleyTextMeasurer {
             return provisional_size(req, size, fallback_h);
         }
         let generic = generic_family(req.style.family);
-        let families = [
-            FontFamilyName::Generic(generic),
-            FontFamilyName::Generic(GenericFamily::Emoji),
-        ];
         let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, req.text, 1.0, true);
         builder.push_default(StyleProperty::FontSize(size));
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(req.style.font_weight)));
-        builder.push_default(StyleProperty::FontFamily(FontFamily::List(families[..].into())));
+        req.style.family.with_fallbacks(
+            FontFamilyName::Generic(generic), FontFamilyName::Generic(GenericFamily::Emoji), FontFamilyName::named,
+            |stack| builder.push_default(StyleProperty::FontFamily(FontFamily::List(stack.into()))),
+        );
         if req.style.tabular_nums {
             builder.push_default(StyleProperty::FontFeatures(FontFeatures::List(
                 TABULAR_NUMS_FEATURE[..].into(),
@@ -1497,6 +1507,27 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn named_system_font_is_resident_even_when_the_desktop_uses_another_family() {
+        let mut system = FontContext::new();
+        let collection = &mut system.collection;
+        if collection.family_id("Adwaita Sans").is_none() { return; }
+        let mono = collection.generic_families(GenericFamily::Monospace).next().unwrap();
+        let preferred = collection.family_name(mono).unwrap().to_owned();
+        let description = preferred.clone();
+        let mut source = SystemFontSource::new();
+        source.preferred_sans = Some(Box::new(move || Some(description)));
+        source.named_families = &["Adwaita Sans"];
+        let store = ResidentFontStore::with_source(source);
+        store.wait_until_ready();
+        let (mut resident, _, _) = store.snapshot_font_context();
+        let generic = resident.collection.generic_families(GenericFamily::SansSerif).next().unwrap();
+        assert_eq!(resident.collection.family_name(generic), Some(preferred.as_str()));
+        let named = resident.collection.family_id("Adwaita Sans").unwrap();
+        assert_ne!(named, generic);
+    }
+
+    #[test]
     fn parley_measurer_shapes_and_caches_real_text() {
         shared_resident_fonts().wait_until_ready();
         let mut cached = CachedTextMeasurer::new();
@@ -1508,6 +1539,26 @@ mod tests {
         let wide_again = cached.measure_simple("MMMMMMMM", 14.67, 400.0, None);
         assert_eq!(wide, wide_again);
         assert_eq!(cached.cache_len(), 2);
+    }
+
+    #[test]
+    fn named_face_measures_its_own_advances_and_falls_back_to_desktop_sans() {
+        let (regular, _) = latin_test_fonts();
+        let dial = build_synthetic_ttf("TestDial", "Regular", 400, 500, &[('8', 250)], &[]);
+        let store = ResidentFontStore::with_source(GuardedFontSource {
+            ui_thread: std::thread::current().id(), ui_opens: Default::default(),
+            bg_initial_opens: Default::default(), bg_fallback_opens: Default::default(),
+            initial: vec![FontPackage::named(vec![dial]), FontPackage::generic(GenericFamily::SansSerif, vec![regular])],
+            fallback_glyphs: HashMap::new(), fallback_gate: None,
+        });
+        store.wait_until_ready();
+        let mut measurer = ParleyTextMeasurer::with_fonts(store);
+        for size in [10., 20.] {
+            let mut width = |family| measurer.measure_styled(TextMeasureRequest::new("8888", TextStyle::new(size).with_family(family))).width;
+            assert!((width(FontFamilyKind::Named("TestDial")) - size).abs() < 0.01);
+            assert!((width(FontFamilyKind::SansSerif) - size * 2.8).abs() < 0.01);
+            assert_eq!(width(FontFamilyKind::Named("Unknown")), width(FontFamilyKind::SansSerif));
+        }
     }
 
     #[test]

@@ -772,7 +772,7 @@ fn paint_color_hdr_arc_overlay<T, O>(
     let ev_text = format!("{ev:+.2} EV");
     let size = caption.font_size;
     let style = wheel_text_style(size, 400.);
-    let mut advance = |c: char| ctx.measure_text(c.encode_utf8(&mut [0; 4]), style, None).width;
+    let mut advance = |c: char| wheel_text_width(ctx, c.encode_utf8(&mut [0; 4]), style);
     let digit = ('0'..='9').map(&mut advance).fold(0., f32::max);
     let widths: Vec<_> = ev_text.chars().map(|c| if c.is_ascii_digit() || c == ' ' { digit } else { advance(c) }).collect();
     let mut bounds = Rect::ZERO;
@@ -1166,6 +1166,13 @@ pub fn paint_color_shape_button<T, O>(
     ctx.declare(rect).icon(icon, ink, Some(16.)).atlas_rotation(rotation_deg).finish();
 }
 
+const WHEEL_FONT: ctk_scene::FontFamilyKind = ctk_scene::FontFamilyKind::Named(layer_ui::ColorArcCaption::FONT_FAMILY);
+
+fn wheel_text_width<T, O>(ctx: &PaintCtx<'_, T, O>, text: &str, style: ctk::TypeStyle) -> f32 {
+    let style = ctk_scene::TextStyle::from(style).with_family(WHEEL_FONT);
+    ctx.measure_styled_text(ctk_scene::TextMeasureRequest::new(text, style)).width
+}
+
 fn wheel_text_style(size: f32, weight: f32) -> ctk::TypeStyle {
     ctk::TypeStyle { size, line_height: size * 1.3, weight }
 }
@@ -1173,7 +1180,7 @@ fn wheel_text_style(size: f32, weight: f32) -> ctk::TypeStyle {
 fn paint_arc_glyph<T, O>(ctx: &mut PaintCtx<'_, T, O>, baseline: [f32; 2], angle: f32, size: f32, c: char, ink: Color) -> Rect {
     let rect = circle_rect(baseline[0], baseline[1], size);
     ctx.declare(rect).text(c.to_string(), wheel_text_style(size, 400.), ink, TextAlign::Center)
-        .text_baseline(size).atlas_rotation(angle).glyph_fragment().finish();
+        .text_family(WHEEL_FONT).text_baseline(size).atlas_rotation(angle).glyph_fragment().finish();
     ctk_scene::Rotation::degrees(angle).bounds(rect)
 }
 
@@ -1181,23 +1188,23 @@ fn paint_color_readout<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, re
     colors: &layer_ui::ColorState, preview_sdr: bool, state: Interaction) -> Option<(Rect, [Rect; 3])> {
     let size = rect.width * 2.;
     let arc = colors.readout_arc(rect.width, |c, size| {
-        ctx.measure_text(c.encode_utf8(&mut [0; 4]), wheel_text_style(size, 400.), None).width
+        wheel_text_width(ctx, c.encode_utf8(&mut [0; 4]), wheel_text_style(size, 400.))
     })?;
     let font = layer_ui::ColorArcCaption::font_size(size);
     let style = wheel_text_style(font, 700.);
     let ink = if state.contains(Interaction::FOCUSED) { theme.palette.accent } else { theme.palette.text };
     let origin = [rect.x + 2., rect.y + 1.];
     let label = colors.readout_label();
-    let label_width = ctx.measure_text(label, style, None).width;
+    let label_width = wheel_text_width(ctx, label, style);
     let caption = Rect::new(origin[0], origin[1], rect.width - 2., font * 2.);
-    ctx.declare(caption).text(label, style, ink.with_alpha(0.9), TextAlign::Start).text_baseline(font).finish();
+    ctx.declare(caption).text(label, style, ink.with_alpha(0.9), TextAlign::Start).text_family(WHEEL_FONT).text_baseline(font).finish();
     if state.contains(Interaction::FOCUSED) {
         ctx.declare(Rect::new(rect.x + 0.25, rect.y + 0.25, label_width + 6.5, font + 5.5))
             .radius(5.75).border(Border::new(ink, 1.5)).finish();
     }
     if colors.readout_out_of_gamut(layer_core::color::RgbSpace::Srgb, preview_sdr) {
         ctx.declare(caption.translate(label_width + 4., 0.)).text("!", style, ink.with_alpha(0.9), TextAlign::Start)
-            .text_baseline(font).finish();
+            .text_family(WHEEL_FONT).text_baseline(font).finish();
     }
     let mut readings = [Rect::ZERO; 3];
     for (bounds, marks) in readings.iter_mut().zip(arc.readings()) {
@@ -2033,6 +2040,7 @@ mod tests {
                 _ => None,
             }).unwrap_or_else(|| panic!("missing wheel model caption {label}"));
             assert_eq!(caption.font_weight, 700.);
+            assert!(commands.iter().filter_map(|cmd| if let DrawCmd::TextRun(run) = cmd { Some(run) } else { None }).all(|run| run.family == WHEEL_FONT));
             assert!((caption.rect.x - (item.rect.x + 2.)).abs() <= 1.);
             assert!((caption.rect.y - item.rect.y).abs() <= 3.);
         }

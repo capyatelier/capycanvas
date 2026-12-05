@@ -97,13 +97,8 @@ impl WorkspaceInventory {
         Self { viewport, scale, work_area, ..Default::default() }
     }
     pub(crate) fn record_text_runs(&mut self, scene: &ctk_scene::SceneTransaction) {
-        use ctk_scene::FontFamilyKind;
         for (run, rect) in scene.text_runs_in_view().filter(|(run, _)| !run.glyph_fragment) {
-            let family = match run.family {
-                FontFamilyKind::SansSerif => "sans-serif",
-                FontFamilyKind::Serif => "serif",
-                FontFamilyKind::Monospace => "monospace",
-            };
+            let family = run.family.name();
             self.text_runs.push(PaintedTextRun { text: run.text.to_string(), rect: rect.to_array(), font_family: family.into(),
                 font_size: run.font_size, font_weight: run.font_weight });
         }

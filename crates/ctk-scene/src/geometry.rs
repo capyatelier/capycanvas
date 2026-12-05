@@ -27,6 +27,25 @@ pub enum FontFamilyKind {
     SansSerif,
     Monospace,
     Serif,
+    Named(&'static str),
+}
+
+impl FontFamilyKind {
+    pub fn with_fallbacks<T>(self, generic: T, emoji: T, named: impl FnOnce(&'static str) -> T, apply: impl FnOnce(&[T])) {
+        match self {
+            Self::Named(name) => apply(&[named(name), generic, emoji]),
+            _ => apply(&[generic, emoji]),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SansSerif => "sans-serif",
+            Self::Monospace => "monospace",
+            Self::Serif => "serif",
+            Self::Named(name) => name,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

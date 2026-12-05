@@ -1236,6 +1236,7 @@ pub struct ColorArcCaption {
 }
 impl ColorArcCaption {
     const BOTTOM: f32 = 4.;
+    pub const FONT_FAMILY: &str = "Adwaita Sans";
     pub fn font_size(size: f32) -> f32 { (size * 0.044).clamp(9., 12.) }
     fn new(center: [f32; 2], mut radius: f32, font_size: f32, controls: [[f32; 4]; 4]) -> Self {
         loop {

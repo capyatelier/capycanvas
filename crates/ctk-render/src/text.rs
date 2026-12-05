@@ -187,17 +187,19 @@ impl TextShaper {
         max_width: Option<f32>,
     ) -> Layout<()> {
         let generic = match style.family {
-            FontFamilyKind::SansSerif => GenericFamily::SansSerif,
+            FontFamilyKind::SansSerif | FontFamilyKind::Named(_) => GenericFamily::SansSerif,
             FontFamilyKind::Monospace => GenericFamily::Monospace,
             FontFamilyKind::Serif => GenericFamily::Serif,
         };
-        let default_families = [FontFamilyName::Generic(generic), FontFamilyName::Generic(GenericFamily::Emoji)];
         let emoji_families = [FontFamilyName::Generic(GenericFamily::Emoji), FontFamilyName::Generic(generic)];
 
         let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, text, scale, true);
         builder.push_default(StyleProperty::FontSize(style.font_size));
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(style.font_weight)));
-        builder.push_default(StyleProperty::FontFamily(FontFamily::List(default_families[..].into())));
+        style.family.with_fallbacks(
+            FontFamilyName::Generic(generic), FontFamilyName::Generic(GenericFamily::Emoji), FontFamilyName::named,
+            |stack| builder.push_default(StyleProperty::FontFamily(FontFamily::List(stack.into()))),
+        );
         if style.tabular_nums {
             builder.push_default(StyleProperty::FontFeatures(FontFeatures::List(TABULAR_NUMS_FEATURE[..].into())));
         }
@@ -1231,6 +1233,30 @@ mod tests {
         let glyph = run.clusters().flat_map(|c| c.glyphs()).find(|g| g.id != 0)?;
         let coords = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(c.to_bits())).collect();
         Some((run.font().clone(), coords, GlyphId::from(glyph.id)))
+    }
+
+    #[test]
+    fn named_face_shapes_at_physical_scale_and_falls_back_to_the_desktop_font() {
+        let mut shaper = TextShaper::default();
+        let collection = &mut shaper.font_cx.collection;
+        let mono = collection.generic_families(GenericFamily::Monospace).next().expect("system monospace");
+        let requested = ["Adwaita Sans", "Segoe UI", "Helvetica Neue", "Roboto", "Noto Sans", "Liberation Sans", "DejaVu Sans", "Arial"]
+            .into_iter().find(|name| collection.family_id(name).is_some_and(|id| id != mono)).expect("system sans");
+        collection.set_generic_families(GenericFamily::SansSerif, std::iter::once(mono));
+        let mut shape = |family, scale| {
+            let layout = shaper.layout("OKLCH 29", TextStyle::new(10.).with_weight(700.).with_family(family), scale, TextAlign::Start, None);
+            let run = layout.lines().next().unwrap().runs().next().unwrap();
+            (run.font().data.id(), run.font_size(), layout.width())
+        };
+        let (id, _, width) = shape(FontFamilyKind::Named(requested), 1.);
+        for scale in [1., 2.] {
+            let named = shape(FontFamilyKind::Named(requested), scale);
+            let sans = shape(FontFamilyKind::SansSerif, scale);
+            assert_ne!(named.0, sans.0);
+            assert_eq!((named.0, named.1), (id, 10. * scale));
+            assert!((named.2 - width * scale).abs() <= 1.);
+            assert_eq!(shape(FontFamilyKind::Named("Unavailable UI Font"), scale), sans);
+        }
     }
 
     #[test]

@@ -82,7 +82,9 @@ impl GpuApp {
         INIT.call_once(|| {
             services.init_process();
             let font_services = services.clone();
-            ctk::style::text_measure::preload_resident_fonts_with_preferred_sans(move || font_services.preferred_ui_font());
+            ctk::style::text_measure::preload_resident_font_families(
+                layer_ui_kit::CapyTheme::FONT_FAMILIES, move || font_services.preferred_ui_font(),
+            );
         });
         let owner_waker = platform.create_loop_waker()?;
         let canvas_platform = services.canvas_platform();

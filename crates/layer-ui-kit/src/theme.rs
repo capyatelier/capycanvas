@@ -635,6 +635,8 @@ impl Default for CapyTheme {
 }
 
 impl CapyTheme {
+    pub const FONT_FAMILIES: &'static [&'static str] = &[layer_ui::ColorArcCaption::FONT_FAMILY];
+
     pub fn popup_menu_style(&self, attached: bool) -> MenuStyle {
         let mut style = self.menu_style(CapyClass, SurfaceTone::Opaque, Interaction::default());
         if !attached {

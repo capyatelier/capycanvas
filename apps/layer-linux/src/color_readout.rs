@@ -6,7 +6,7 @@ use layer_ui::{ColorReadoutMark, ColorState};
 use std::collections::HashMap;
 
 pub(crate) fn layout(widget: &gtk::Widget, font: f64, bold: bool, text: &str) -> pango::Layout {
-    let mut description = pango::FontDescription::from_string("Adwaita Sans");
+    let mut description = pango::FontDescription::from_string(layer_ui::ColorArcCaption::FONT_FAMILY);
     description.set_absolute_size(font * pango::SCALE as f64);
     if bold {
         description.set_weight(pango::Weight::Bold);
