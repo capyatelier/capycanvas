@@ -5673,3 +5673,20 @@ fn snapshot_begin_rename_focuses_editor_for_ime_and_enter_commit() {
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "日本"
     )));
 }
+
+#[test]
+fn programmatic_brush_selection_snaps_without_animating_ui_frames() {
+    let viewport = [1280.0, 860.0];
+    let mut session = test_session();
+    let snap0 = snap_from(&mut session, None, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap0.clone(), 0);
+    let built0 = host.build_scene(viewport, 1.0, Some(false), 0);
+    assert!(!built0.animating);
+
+    let _ = session.dispatch(UiAction::SelectBrush { id: 1 });
+    let snap1 = snap_from(&mut session, Some(&snap0), 2);
+    assert!(host.update_snapshot(snap1, 10_000_000));
+    let built1 = host.build_scene(viewport, 1.0, Some(false), 10_000_000);
+    assert!(!built1.animating);
+}

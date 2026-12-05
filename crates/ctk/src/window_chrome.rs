@@ -281,8 +281,9 @@ impl<C: Copy> WindowControls<C> {
             } else {
                 self.class_standard
             };
-            let style = theme.window_controls_style(class, ctx.tone, self.states[button.index()]);
-            ctx.set_transition_key(hash_key((0x5743_u32, button.index())));
+            let state = self.states[button.index()];
+            let style = theme.window_controls_style(class, ctx.tone, state);
+            ctx.set_transition_key(hash_key((0x5743_u32, button.index())), state);
             let disc_fill = ctx.transition_fill(style.disc_fill, style.transition);
             let disc_rect = Rect::new(
                 rect.x + (rect.width - disc_d) * 0.5,

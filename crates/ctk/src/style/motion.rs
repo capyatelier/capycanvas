@@ -99,13 +99,20 @@ impl<K: Eq + Hash, V: Lerp + PartialEq> StyleTweens<K, V> {
 }
 
 pub(crate) trait TransitionResolver {
-    fn resolve(&self, key: u64, target: Color, transition: Option<Transition>, now_ns: u64) -> Color;
+    fn resolve(
+        &self,
+        key: u64,
+        interactive_bits: u8,
+        target: Color,
+        transition: Option<Transition>,
+        now_ns: u64,
+    ) -> Color;
 }
 
 #[derive(Clone, Debug)]
 pub struct ControlTransitions<O> {
     tweens: StyleTweens<u64, Color>,
-    last_targets: HashMap<u64, Color>,
+    last_targets: HashMap<u64, (Color, u8)>,
     key_owners: HashMap<u64, O>,
     active_owners: HashMap<u64, O>,
     current_owner: Option<O>,
@@ -184,6 +191,7 @@ impl<O: Clone> ControlTransitions<O> {
         &mut self,
         owner: &O,
         key: u64,
+        interactive_bits: u8,
         target: Color,
         transition: Option<Transition>,
         now_ns: u64,
@@ -191,20 +199,25 @@ impl<O: Clone> ControlTransitions<O> {
         self.key_owners.insert(key, owner.clone());
         match self.last_targets.get(&key).copied() {
             None => {
-                self.last_targets.insert(key, target);
+                self.last_targets.insert(key, (target, interactive_bits));
                 target
             }
-            Some(prev) if prev == target => {
+            Some((prev, prev_bits)) if prev == target => {
+                if prev_bits != interactive_bits {
+                    self.last_targets.insert(key, (target, interactive_bits));
+                }
                 let sampled = self.tweens.sample(&key, target, now_ns);
                 if !self.tweens.contains_key(&key) {
                     self.active_owners.remove(&key);
                 }
                 sampled
             }
-            Some(prev) => {
+            Some((prev, prev_bits)) => {
                 let from = self.tweens.sample(&key, prev, now_ns);
-                self.last_targets.insert(key, target);
-                if let Some(tr) = transition
+                self.last_targets.insert(key, (target, interactive_bits));
+                let interactive_change = prev_bits != interactive_bits;
+                if interactive_change
+                    && let Some(tr) = transition
                     && !self.reduced_motion
                 {
                     self.tweens.start(key, from, target, tr, now_ns, false);
@@ -222,12 +235,19 @@ impl<O: Clone> ControlTransitions<O> {
 }
 
 impl<O: Clone> TransitionResolver for RefCell<ControlTransitions<O>> {
-    fn resolve(&self, key: u64, target: Color, transition: Option<Transition>, now_ns: u64) -> Color {
+    fn resolve(
+        &self,
+        key: u64,
+        interactive_bits: u8,
+        target: Color,
+        transition: Option<Transition>,
+        now_ns: u64,
+    ) -> Color {
         let mut this = self.borrow_mut();
         let Some(owner) = this.current_owner.clone() else {
             return target;
         };
-        this.resolve_for(&owner, key, target, transition, now_ns)
+        this.resolve_for(&owner, key, interactive_bits, target, transition, now_ns)
     }
 }
 
@@ -261,34 +281,39 @@ mod tests {
         let rest = Color::TRANSPARENT;
         let hover = Color::rgba(1.0, 1.0, 1.0, 0.10);
 
-        assert_eq!(trs.resolve_for(&7, 42, rest, Some(tr), 0), rest);
+        assert_eq!(trs.resolve_for(&7, 42, 0, rest, Some(tr), 0), rest);
         assert!(!trs.has_active());
 
-        let start = trs.resolve_for(&7, 42, hover, Some(tr), 10_000_000);
+        assert_eq!(trs.resolve_for(&7, 42, 0, hover, Some(tr), 5_000_000), hover);
+        assert!(!trs.has_active());
+        assert_eq!(trs.resolve_for(&7, 42, 0, rest, Some(tr), 8_000_000), rest);
+        assert!(!trs.has_active());
+
+        let start = trs.resolve_for(&7, 42, 1, hover, Some(tr), 10_000_000);
         assert_eq!(start, rest);
         assert!(trs.has_active());
 
         let mut bumped = Vec::new();
         assert!(trs.step(85_000_000, |&o| bumped.push(o)));
         assert_eq!(bumped, vec![7]);
-        let mid = trs.resolve_for(&7, 42, hover, Some(tr), 85_000_000);
+        let mid = trs.resolve_for(&7, 42, 1, hover, Some(tr), 85_000_000);
         assert!(mid.0[3] > rest.0[3] && mid.0[3] < hover.0[3]);
 
         bumped.clear();
         assert!(!trs.step(160_000_000, |&o| bumped.push(o)));
         assert_eq!(bumped, vec![7]);
-        let end = trs.resolve_for(&7, 42, hover, Some(tr), 160_000_000);
+        let end = trs.resolve_for(&7, 42, 1, hover, Some(tr), 160_000_000);
         assert_eq!(end, hover);
         assert!(!trs.has_active());
 
-        let _ = trs.resolve_for(&7, 42, rest, Some(tr), 200_000_000);
+        let _ = trs.resolve_for(&7, 42, 0, rest, Some(tr), 200_000_000);
         assert!(trs.has_active());
         trs.retain_owners(|&o| o != 7);
         assert!(!trs.has_active());
 
         trs.set_reduced_motion(true);
-        assert_eq!(trs.resolve_for(&9, 99, rest, Some(tr), 300_000_000), rest);
-        assert_eq!(trs.resolve_for(&9, 99, hover, Some(tr), 310_000_000), hover);
+        assert_eq!(trs.resolve_for(&9, 99, 0, rest, Some(tr), 300_000_000), rest);
+        assert_eq!(trs.resolve_for(&9, 99, 1, hover, Some(tr), 310_000_000), hover);
         assert!(!trs.has_active());
     }
 }

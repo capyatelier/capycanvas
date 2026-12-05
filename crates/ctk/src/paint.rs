@@ -28,6 +28,10 @@ use crate::tree::{StableTransformPool, hash_key};
 use crate::widget::scrollbar::Scrollbar;
 use crate::widget::slider::slider_thumb_offset;
 
+fn interactive_transition_bits(state: Interaction) -> u8 {
+    u8::from(state.is_hovered()) | (u8::from(state.is_pressed()) << 1)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActiveScroll { pub scroll_id: ScrollId, pub viewport: Rect, pub offset_y: f32 }
 
@@ -75,7 +79,7 @@ pub struct PaintCtx<'a, T = (), O = ()> {
     mounts: Option<&'a MountRegistry<O>>,
     transitions: Option<&'a (dyn TransitionResolver + 'a)>,
     now_ns: u64,
-    last_control_key: Option<u64>,
+    last_control_key: Option<(u64, u8)>,
 }
 
 impl<'a, T, O> PaintCtx<'a, T, O> {
@@ -156,8 +160,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     where
         T: PartialEq + Hash,
     {
-        self.last_control_key = Some(hash_key((1u8, target, node.map(|n| n.0))));
-        self.out.interaction_for(target, node)
+        let state = self.out.interaction_for(target, node);
+        self.last_control_key = Some((
+            hash_key((1u8, target, node.map(|n| n.0))),
+            interactive_transition_bits(state),
+        ));
+        state
     }
 
     pub fn interaction_for_owned(
@@ -167,26 +175,34 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         O: PartialEq + Hash,
         T: PartialEq + Hash,
     {
-        self.last_control_key = Some(hash_key((2u8, owner, target, node.map(|n| n.0))));
-        self.out.interaction_for_owned(owner, target, node)
+        let state = self.out.interaction_for_owned(owner, target, node);
+        self.last_control_key = Some((
+            hash_key((2u8, owner, target, node.map(|n| n.0))),
+            interactive_transition_bits(state),
+        ));
+        state
     }
 
     pub fn interaction_for_node(&mut self, node: NodeId) -> Interaction {
-        self.last_control_key = Some(hash_key((3u8, node.0)));
-        self.out.interaction_for_node(node)
+        let state = self.out.interaction_for_node(node);
+        self.last_control_key = Some((
+            hash_key((3u8, node.0)),
+            interactive_transition_bits(state),
+        ));
+        state
     }
 
-    pub fn set_transition_key(&mut self, key: u64) {
-        self.last_control_key = Some(key);
+    pub fn set_transition_key(&mut self, key: u64, state: Interaction) {
+        self.last_control_key = Some((key, interactive_transition_bits(state)));
     }
 
     pub fn transition_fill(&mut self, target: Color, transition: Option<Transition>) -> Color {
-        let key = self.last_control_key.take();
-        let (Some(transitions), Some(key)) = (self.transitions, key) else {
+        let entry = self.last_control_key.take();
+        let (Some(transitions), Some((key, bits))) = (self.transitions, entry) else {
             return target;
         };
         self.out.mark_used_interaction();
-        transitions.resolve(key, target, transition, self.now_ns)
+        transitions.resolve(key, bits, target, transition, self.now_ns)
     }
 
     pub fn set_root_transform(&mut self, id: TransformId) { self.out.set_root_transform(id); }
