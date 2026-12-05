@@ -1068,13 +1068,16 @@ impl<M, A> PopupStack<M, A> {
 
     pub fn surface_spec(&self, slot: crate::PopupSlot, scale: f32, theme_revision: impl FnOnce() -> u64) -> Option<crate::PopupSurfaceSpec> {
         let (model, bounds) = match slot {
-            crate::PopupSlot::Menu => (self.root_menu()?, Some(self.menu_bounds()?)),
-            crate::PopupSlot::Tooltip => (self.tooltip()?, None),
+            crate::PopupSlot::Menu => (self.root_menu()?, self.menu_bounds()?),
+            crate::PopupSlot::Tooltip => {
+                let tip = self.tooltip()?;
+                (tip, tip.placed_rect(self.viewport()))
+            }
         };
         Some(crate::PopupSurfaceSpec {
             id: model.id, anchor_rect: model.anchor_rect, opened_input_ns: model.opened_input_ns,
-            placed_origin: bounds.map(|r| [r.x, r.y]),
-            logical_size: bounds.map_or(model.logical_size, |r| [r.width.ceil() as u32, r.height.ceil() as u32]),
+            placed_origin: Some([bounds.x, bounds.y]),
+            logical_size: [bounds.width.ceil() as u32, bounds.height.ceil() as u32],
             grab: model.grab, content_rev: crate::hash_key((self.content_rev(), theme_revision())), scale_bits: scale.to_bits(),
         })
     }
@@ -1329,6 +1332,25 @@ mod tests {
         let root = &frame.nodes.iter().find(|(id, _)| *id == ids.root).unwrap().1;
         assert_eq!(root.children(), &[canvas, ids.pane_node(menu.id), dialog]);
         assert_eq!(frame.focus, ids.item_node(menu.rows_id, 0));
+    }
+
+    #[test]
+    fn tooltip_native_surface_uses_the_accessible_placement_including_edge_clamping() {
+        let ids = PopupA11yIds { root: NodeId(1), menu: NodeId(2), item_base: 300, tooltip: NodeId(4) };
+        let style = DefaultTheme::light().tooltip_style(DefaultClass, SurfaceTone::Opaque);
+        let viewport = Rect::new(0., 0., 1440., 900.);
+        let mut stack = PopupStack::<(), ()>::new();
+        stack.set_viewport(viewport);
+        for anchor in [Rect::new(700., 535., 20., 24.), Rect::new(1372., 535., 20., 24.)] {
+            stack.open_tooltip("Drag to move panel".into(), anchor, &style, 0);
+            let spec = stack.surface_spec(crate::PopupSlot::Tooltip, 1., || 0).unwrap();
+            let [width, height] = spec.logical_size.map(|n| n as f32);
+            let expected = Rect::new(anchor.x.min(viewport.width - width), anchor.max_y() + TOOLTIP_ANCHOR_GAP, width, height);
+            assert_eq!(spec.placed_origin, Some([expected.x, expected.y]));
+            let tree = ids.tree(&stack, ids.root, |item| item.label.clone()).unwrap();
+            let node = tree.nodes.iter().find(|(id, _)| *id == ids.tooltip).unwrap();
+            assert_eq!(node.1.bounds(), Some(ak_rect(expected)));
+        }
     }
 
     #[test]
