@@ -1341,10 +1341,9 @@ impl OwnerRuntime {
             Some(proof), |session| self.proof.sync(session));
         next.display_headroom = headroom;
         self.sync_tabs_snapshot(&mut next);
-        let arc = Arc::new(next.clone());
         self.snapshot = next;
         self.sync_window_title();
-        self.shared.model.snapshot.store(Arc::new(Some(arc.clone())));
+        let arc = self.share_snapshot();
         let now_ns = self.now_ns();
         let active_stroke = self.session.engine().has_active_stroke();
         let same_slot_continuous = self.in_continuous_document_edit(now_ns)
@@ -1369,6 +1368,12 @@ impl OwnerRuntime {
             }
             SnapshotDelivery::Skip => {}
         }
+    }
+
+    fn share_snapshot(&self) -> Arc<UiSnapshot> {
+        let snapshot = Arc::new(self.snapshot.clone());
+        self.shared.model.snapshot.store(Arc::new(Some(snapshot.clone())));
+        snapshot
     }
 
     fn flush_batch_snapshot(&mut self) {
@@ -2878,6 +2883,7 @@ struct OwnerLoopState {
     rt: OwnerRuntime,
     pace: FramePaceState,
     last_workspace_tick: Instant,
+    next_stats_sample_ns: u64,
     tick: TickFlags,
 }
 
@@ -3466,6 +3472,17 @@ impl ModelApp for OwnerLoopState {
                 && !self.rt.launch_probe_emitted
                 && self.rt.services.wants_launch_probe(),
         });
+        if !self.rt.session.engine().has_active_stroke() && !self.rt.session.engine().has_pending_input()
+            && self.rt.session.engine().backend().telemetry_enabled() && self.rt.awaiting_document_frame.is_none()
+        {
+            if now_wait >= self.next_stats_sample_ns {
+                self.next_stats_sample_ns = now_wait.saturating_add(200_000_000);
+                if self.rt.snapshot.refresh_renderer_stats(&self.rt.session) {
+                    let _ = self.rt.ui_tx.send(UiMsg::Snapshot(self.rt.share_snapshot()));
+                }
+            }
+            next.at(self.next_stats_sample_ns);
+        }
         if let Some(deadline) = self.rt.filter_previews.deadline() { next.at(deadline); }
         next
     }
@@ -3528,6 +3545,7 @@ fn run_owner(
         rt,
         pace: FramePaceState::default(),
         last_workspace_tick: Instant::now(),
+        next_stats_sample_ns: 0,
         tick: TickFlags::default(),
     };
     model::run(&mut state, inbox);

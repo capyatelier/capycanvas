@@ -51,32 +51,33 @@ pub struct FrameRate {
 
 #[derive(Clone, Debug)]
 pub struct TimingSamples {
-    pub values: [f32; 120],
+    pub values: [f32; Self::CAPACITY],
     pub count: u64,
 }
 impl Default for TimingSamples {
     fn default() -> Self {
         Self {
-            values: [0.; 120],
+            values: [0.; Self::CAPACITY],
             count: 0,
         }
     }
 }
 impl TimingSamples {
+    pub const CAPACITY: usize = 120;
     pub fn push(&mut self, ms: f32) {
         if ms.is_finite() && ms >= 0. {
-            self.values[self.count as usize % 120] = ms;
+            self.values[self.count as usize % Self::CAPACITY] = ms;
             self.count += 1;
         }
     }
     pub fn ordered(&self) -> Vec<f32> {
-        let n = (self.count as usize).min(120);
-        let start = if self.count >= 120 {
-            self.count as usize % 120
+        let n = (self.count as usize).min(Self::CAPACITY);
+        let start = if self.count >= Self::CAPACITY as u64 {
+            self.count as usize % Self::CAPACITY
         } else {
             0
         };
-        (0..n).map(|i| self.values[(start + i) % 120]).collect()
+        (0..n).map(|i| self.values[(start + i) % Self::CAPACITY]).collect()
     }
 }
 #[derive(Clone, Debug, Default)]

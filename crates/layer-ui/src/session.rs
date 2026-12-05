@@ -6905,31 +6905,18 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn sync_renderer_telemetry(&mut self) {
         self.prepare_region_tools();
         self.engine.backend_mut().set_clipping_preview(self.state.histogram.shadows, self.state.histogram.highlights);
-        self.engine.backend_mut().set_telemetry_enabled(
-            (self.state.workspace.layout.active_panel(Panel::Stats) == Some(Panel::Stats)
-                && self
-                    .state
-                    .workspace
-                    .layout
-                    .panel_group(Panel::Stats)
-                    .is_none_or(|g| {
-                        self.state
-                            .workspace
-                            .layout
-                            .collapsed_column_for_group(g)
-                            .is_none_or(|column| {
-                                self.state.workspace.layout.column_stack(column).open_column
-                                    == Some(column)
-                            })
-                    }))
-                || self
-                    .state
-                    .customization
-                    .drawer
-                    .iter()
-                    .chain(self.state.customization.column_drawers.iter())
-                    .any(|d| d.columns.iter().any(|c| c.contains(&Panel::Stats))),
-        );
+        let visible = self.renderer_stats_visible();
+        self.engine.backend_mut().set_telemetry_enabled(visible);
+    }
+
+    pub fn renderer_stats_visible(&self) -> bool {
+        let layout = &self.state.workspace.layout;
+        let docked = layout.active_panel(Panel::Stats) == Some(Panel::Stats)
+            && layout.panel_group(Panel::Stats).and_then(|g| layout.collapsed_column_for_group(g))
+                .is_none_or(|column| layout.column_stack(column).open_column == Some(column));
+        let popups = &self.state.customization;
+        docked || popups.drawer.iter().chain(&popups.column_drawers)
+            .any(|d| d.columns.iter().any(|c| c.contains(&Panel::Stats)))
     }
     fn changed(&mut self, regions: u32, canvas_wake: bool) -> UiChange {
         self.changed_with_canvas_bar_layout(regions, canvas_wake, None)

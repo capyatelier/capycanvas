@@ -103,11 +103,12 @@ impl WorkspaceHost {
 }
 
 #[derive(Default)]
-pub(super) struct DummyRenderer { color: layer_core::color::DocumentColor }
+pub(super) struct DummyRenderer { color: layer_core::color::DocumentColor, telemetry: layer_render::RendererTelemetry }
 
 impl layer_render::CanvasRenderer for DummyRenderer {
     type Error = std::io::Error;
     fn document_color(&self) -> layer_core::color::DocumentColor { self.color }
+    fn telemetry(&self) -> layer_render::RendererTelemetry { self.telemetry.clone() }
 
     fn wet_status(&mut self) -> layer_render::WetStatus {
         Default::default()
@@ -1678,7 +1679,7 @@ fn mounted_hdr_intensity_accessibility_edits_the_live_float_document_and_retires
         let mut document = layer_core::Document::new(layer_core::PortableId::random(), 32, 32,
             layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
         document.artwork.compositions.get_mut(document.artwork.root).unwrap().color.depth = depth;
-        let mut session = UiSession::new(DummyRenderer { color: document.composition().color }, document, [1600, 1000], Platform::Gtk).unwrap();
+        let mut session = UiSession::new(DummyRenderer { color: document.composition().color, ..Default::default() }, document, [1600, 1000], Platform::Gtk).unwrap();
         p6_show_panel(&mut session, Panel::Color);
         session.dispatch(UiAction::Color { action: ColorAction::HdrIntensity { stops: 11.5 } }).unwrap();
         let mut host = WorkspaceHost::new();
@@ -4399,6 +4400,65 @@ fn p6_stats_exposes_the_renderer_metric_labels_and_values_at_the_painted_locatio
     let (_, value_node) = tree.assert_text(&format!("stats-metric-{index}-value"), &value);
     let (name, reading) = (non_empty_bounds(label_node), non_empty_bounds(value_node));
     assert!(name.x1 <= reading.x0 && name.y0 == reading.y0 && name.y1 == reading.y1);
+}
+
+#[test]
+fn mounted_stats_receive_a_late_renderer_sample_without_layout_changes_and_settle() {
+    let mut h = A11yHarness::windows();
+    let mut hidden = (*h.snap).clone();
+    assert!(!h.session.renderer_stats_visible());
+    assert!(!hidden.refresh_renderer_stats(&h.session));
+    p6_show_panel(&mut h.session, Panel::Stats);
+    h.sync(vec![]);
+    h.tree().assert_text("stats-metric-0-value", "—");
+    let sample = &mut h.session.renderer_mut().telemetry;
+    sample.cpu.push(1.25);
+    sample.gpu_timestamps = true;
+    sample.gpu.push(0.75);
+    let mut next = (*h.snap).clone();
+    assert!(next.refresh_renderer_stats(&h.session));
+    let projection = next.stats.clone();
+    let scene = h.with_snapshot(Arc::new(next));
+    for (metric, reading) in [(0, "1.25 / 1.25 / 1.25"), (1, "0.75 / 0.75 / 0.75")] {
+        h.tree().assert_text(&format!("stats-metric-{metric}-value"), reading);
+        assert!(scene.scene.text_runs_in_view().any(|(run, _)| run.text.as_ref() == reading));
+    }
+    let mut settled = (*h.snap).clone();
+    assert!(!settled.refresh_renderer_stats(&h.session));
+    assert!(Arc::ptr_eq(&settled.stats, &projection));
+}
+
+#[test]
+fn mounted_stats_use_body_type_full_readings_and_an_unframed_timing_plot() {
+    let mut h = A11yHarness::windows();
+    p6_show_panel(&mut h.session, Panel::Stats);
+    h.sync(vec![]);
+    let mut stats = h.session.renderer_stats();
+    stats.rows[0].value = "10.32 / 25.32 / 125.32".into();
+    stats.samples = vec![1., 2.];
+    let mut snapshot = (*h.snap).clone();
+    snapshot.stats = Arc::new(Some(stats));
+    h.with_snapshot(Arc::new(snapshot));
+    let (frame, inventory) = h.host.build_scene_with_inventory(h.viewport, 1., Some(true), h.time_ns);
+    let elements = &inventory.panels["Stats"].elements;
+    let plot = elements.iter().find(|e| e.kind == crate::inventory::ElementKind::CustomDrawing).unwrap().rect;
+    let run = |name| frame.scene.text_runs_in_view().find(|(r, _)| r.text.as_ref() == name).unwrap();
+    let (cpu, cpu_rect) = run("CPU · ms");
+    let (value, reading) = run("10.32 / 25.32 / 125.32");
+    let (_, gpu_rect) = run("GPU · ms");
+    let (_, fps_rect) = run("FPS");
+    let (_, memory_rect) = run("Memory");
+    assert!((cpu.font_size - 44. / 3.).abs() < 0.01);
+    assert_eq!((cpu.font_weight, cpu_rect.height, gpu_rect.y - cpu_rect.y), (400., 18., 24.));
+    assert!(value.tabular_nums && value.color == cpu.color);
+    assert!((reading.max_x() - (plot[0] + plot[2])).abs() < 0.1);
+    let natural = ctk::style::text_measure::with_shared_measurer(|m| m.measure(
+        ctk_scene::TextMeasureRequest::new(&value.text,
+            ctk_scene::TextStyle::new(value.font_size).with_tabular_nums(true))).width);
+    assert!(reading.width >= natural, "reading {reading:?} needs {natural}px");
+    assert_eq!((plot[1] - cpu_rect.y, plot[3], fps_rect.y - plot[1], memory_rect.y - fps_rect.y), (48., 46., 52., 31.));
+    assert!(!frame.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { .. })
+        && cmd.world_bounds(&frame.scene.transforms).to_array() == plot));
 }
 
 #[test]

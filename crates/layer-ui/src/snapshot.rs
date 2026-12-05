@@ -253,6 +253,16 @@ impl UiSnapshot {
         self.toolbar_tiles.get(&(panel, id)).filter(|tile| tile.choice.control == control)
     }
 
+    pub fn refresh_renderer_stats<R: layer_render::CanvasRenderer>(&mut self, session: &UiSession<R>) -> bool {
+        if !session.renderer_stats_visible() || session.engine().has_active_stroke() || session.engine().has_pending_input() {
+            return false;
+        }
+        let view = session.renderer_stats();
+        if self.stats.as_ref().as_ref().is_some_and(|old| old.same_presentation(&view)) { return false; }
+        self.stats = Arc::new(Some(view));
+        true
+    }
+
     pub fn from_state(state: &UiState, change: UiChange, acked_action_seq: u64) -> Self {
         Self {
             revision: state.revision,
@@ -648,15 +658,8 @@ impl UiSnapshot {
             next.sdr_rendition = session.effective_sdr_rendition();
             next.is_float_document = session.engine().document().composition().color.depth.is_float();
         }
-        let stats_active = session
-            .state()
-            .workspace
-            .layout
-            .active_panel(crate::Panel::Stats)
-            == Some(crate::Panel::Stats);
-        if self.stats.is_none() || (stats_active && (mask & (regions::LAYOUT | regions::HOST)) != 0)
-        {
-            next.stats = Arc::new(Some(session.renderer_stats()));
+        if mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::SETTINGS) != 0 {
+            next.refresh_renderer_stats(session);
         }
         if self.application_menus.is_empty()
             || (mask & (regions::COMMANDS | regions::SETTINGS)) != 0

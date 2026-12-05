@@ -891,6 +891,7 @@ pub struct RenderWorker {
     quick_thumbnail: Option<layer_core::Selection>,
     pub clock: Arc<FrameClock>,
     telemetry: Arc<std::sync::Mutex<layer_render::RendererTelemetry>>,
+    observed_telemetry: std::cell::RefCell<layer_render::RendererTelemetry>,
     telemetry_enabled: bool,
     commands: mpsc::Sender<Command>,
     chrome_updates: mpsc::Sender<ChromeUpdate>,
@@ -1060,6 +1061,8 @@ impl RenderWorker {
         self.send(Command::Capture(view, tx)).map_err(error)?;
         Ok(Readback(rx))
     }
+    pub fn telemetry_enabled(&self) -> bool { self.telemetry_enabled }
+
     pub fn new_with_host(
         platform: CanvasPlatform,
         parent: impl CanvasParent + 'static,
@@ -1208,6 +1211,7 @@ impl RenderWorker {
             clock: Arc::default(),
             stroke_target: None,
             telemetry: Arc::default(),
+            observed_telemetry: Default::default(),
             telemetry_enabled: false,
             commands,
             chrome_updates,
@@ -1759,12 +1763,13 @@ impl CanvasRenderer for RenderWorker {
         }
     }
     fn telemetry(&self) -> layer_render::RendererTelemetry {
-        let mut telemetry = self.telemetry
-            .try_lock()
-            .map(|t| t.clone())
-            .unwrap_or_default();
-        telemetry.memory = self.snapshot_gpu.as_ref().and_then(|gpu| gpu.memory_snapshot());
-        telemetry.memory_budget = self.snapshot_gpu.as_ref().and_then(|gpu| gpu.budget_snapshot());
+        let mut observed = self.observed_telemetry.borrow_mut();
+        if let Ok(latest) = self.telemetry.try_lock() { observed.clone_from(&latest); }
+        let mut telemetry = observed.clone();
+        if let Some(gpu) = &self.snapshot_gpu {
+            telemetry.memory = gpu.memory_snapshot().or(telemetry.memory);
+            telemetry.memory_budget = gpu.budget_snapshot().or(telemetry.memory_budget);
+        }
         telemetry.frame_rate = self.clock.presented_fps((self.platform.monotonic_ns)())
             .map(|fps| layer_render::FrameRate { fps, source: layer_render::FrameRateSource::Presented });
         telemetry
@@ -2299,9 +2304,10 @@ impl Worker {
                 }
             }
             if queued.is_none() {
-                if telemetry_enabled && let Ok(mut snapshot) = worker_telemetry.try_lock() {
-                    *snapshot = self.renderer.telemetry();
-                    snapshot.resident_bytes += self.presenter.proof_storage_bytes();
+                if telemetry_enabled {
+                    let mut sample = self.renderer.telemetry();
+                    sample.resident_bytes += self.presenter.proof_storage_bytes();
+                    if let Ok(mut latest) = worker_telemetry.try_lock() { *latest = sample; }
                 }
                 #[cfg(any(test, feature = "test-support"))]
                 timing.presented(self.child.take_presented());

@@ -2,7 +2,7 @@
 use crate::{byte_share, byte_size, Chip, FluentArgs, Localizer, Meter, MeterRow, MeterSection, MessageId, Tip};
 use layer_render::{MemoryPeak, MemoryPool, ProcessMemoryKind, RendererTelemetry};
 use serde::Serialize;
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StatRow {
     pub label: String,
     pub value: String,
@@ -31,6 +31,23 @@ pub struct StatsView {
 }
 const STALE_SECONDS: u64 = 3;
 const BUDGET_FPS: f32 = 120.;
+impl StatsView {
+    pub const FRAME_BUDGET_MS: f32 = 1000. / BUDGET_FPS;
+
+    pub(crate) fn same_presentation(&self, other: &Self) -> bool {
+        self.rows == other.rows && self.samples == other.samples && self.memory == other.memory
+            && self.budget_ms == other.budget_ms && self.chart_label == other.chart_label
+            && self.chart_after_rows == other.chart_after_rows
+    }
+
+    pub fn timing_plot(samples: &[f32], budget_ms: f32) -> (f32, impl Iterator<Item = [f32; 2]> + '_) {
+        let scale = samples.iter().copied().fold(budget_ms, f32::max) * 1.1;
+        let y = move |ms: f32| 1. - (ms / scale).clamp(0., 1.);
+        let last = (layer_render::TimingSamples::CAPACITY - 1) as f32;
+        (y(budget_ms), samples.iter().enumerate().map(move |(i, &ms)| [i as f32 / last, y(ms)]))
+    }
+}
+
 fn gpu_name(name: &str) -> String {
     let mut name = ["(R)", "(TM)", "(tm)"].into_iter().fold(name.to_string(), |name, mark| name.replace(mark, ""));
     while name.trim_end().ends_with(')') && let Some(open) = name.rfind('(') { name.truncate(open); }
@@ -179,7 +196,7 @@ pub(super) fn view(t: RendererTelemetry, l: &Localizer) -> StatsView {
         effect_passes: t.effect_passes,
         selection_values: 0,
         selection_previews: 0,
-        budget_ms: 1000. / BUDGET_FPS,
+        budget_ms: StatsView::FRAME_BUDGET_MS,
         chart_label: milliseconds(MessageId::DIAGNOSTICS_CHART_TIP, 1000. / BUDGET_FPS, l),
         chart_after_rows: 2,
     }

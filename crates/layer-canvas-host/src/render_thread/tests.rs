@@ -63,6 +63,18 @@ impl WakeHost for ChannelWake {
     fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { let _ = self.0.send(work); }
 }
 
+#[test]
+fn diagnostics_retains_the_last_published_timings_while_the_worker_replaces_them() {
+    let (worker, _commands, _, _) = channels(Default::default());
+    worker.telemetry.lock().unwrap().cpu.push(2.);
+    assert_eq!(worker.telemetry().cpu.ordered(), [2.]);
+    let mut pending = worker.telemetry.lock().unwrap();
+    pending.cpu.push(5.);
+    assert_eq!(worker.telemetry().cpu.ordered(), [2.]);
+    drop(pending);
+    assert_eq!(worker.telemetry().cpu.ordered(), [2., 5.]);
+}
+
 fn channels(color: layer_core::color::DocumentColor) -> (RenderWorker, mpsc::Receiver<Command>, mpsc::Receiver<ChromeUpdate>, mpsc::Sender<Reply>) {
     RenderWorker::channels(CanvasPlatform::test(), color, Arc::new(NoopWake))
 }

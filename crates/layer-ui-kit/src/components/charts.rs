@@ -13,7 +13,7 @@ use layer_ui::{
 
 use crate::CapyMetrics;
 use crate::color_shaders::{ColorControlKind, color_control_cmd};
-use crate::metrics::{adjustments as am, panel as pm, properties as prm, sizes as sm, stats as stm};
+use crate::metrics::{adjustments as am, properties as prm, sizes as sm, stats as stm};
 use crate::theme::{CapyCheckbox, CapyClass, CapyMenuButton, CapySeparator, CapyTheme};
 
 pub const SWATCH_TILE_RADIUS: f32 = 4.0;
@@ -21,8 +21,6 @@ pub const PALETTE_TILE_INSET: f32 = 3.0;
 const PALETTE_ADD_ICON: &str = "list-add-symbolic";
 pub const SWATCH_FG_HALO: f32 = 3.0;
 pub const SWATCH_BG_HALO: f32 = 1.0;
-pub const STATS_FRAME_BUDGET_MS: f32 = 1000.0 / 120.0;
-pub const STATS_SECTION_HEADER_HEIGHT: f32 = 22.0;
 pub const STATS_CHIP_HEIGHT: f32 = 16.0;
 pub const PROOF_SEGMENTED_HEIGHT: f32 = 26.0;
 
@@ -256,27 +254,32 @@ fn properties_content_height(props: &LayerPropertiesView, m: &CapyMetrics, actio
 enum StatsSlot { Metric(usize), Plot, Divider, Heading, MemoryMetric(usize), MemoryMeter(usize), Recording }
 
 fn visit_stats_slots(stats: Option<&StatsView>, m: &CapyMetrics, rect: Rect, mut visit: impl FnMut(Rect, StatsSlot)) -> f32 {
-    let (rows, memory_rows, chart_after) = stats.map_or((3, 0, 2), |s| {
-        (s.rows.len(), s.memory.rows.len(), s.chart_after_rows.min(s.rows.len()))
-    });
+    let (rows, chart_after) = stats.map_or((3, 2), |s| (s.rows.len(), s.chart_after_rows.min(s.rows.len())));
+    let memory_rows = stats.map_or(&[][..], |s| s.memory.rows.as_slice());
+    let line = m.typography.body.line_height;
+    let group_gap = m.spacing.md;
     let mut y = rect.y;
     let mut row = |height, gap, slot| {
         visit(Rect::new(rect.x, y, rect.width, height), slot);
         y += height + gap;
     };
     for idx in 0..=rows {
-        if idx == chart_after { row(stm::PLOT_HEIGHT, m.spacing.md, StatsSlot::Plot); }
-        if idx < rows { row(stm::ROW_HEIGHT, 0.0, StatsSlot::Metric(idx)); }
+        if idx == chart_after { row(stm::PLOT_HEIGHT, group_gap, StatsSlot::Plot); }
+        if idx < rows { row(line, group_gap, StatsSlot::Metric(idx)); }
     }
-    let divider_gap = pm::SEPARATOR_STEP - m.spacing.separator;
-    row(m.spacing.separator, divider_gap, StatsSlot::Divider);
-    row(STATS_SECTION_HEADER_HEIGHT, m.spacing.xs, StatsSlot::Heading);
-    for idx in 0..memory_rows {
-        row(m.typography.label.line_height, 0.0, StatsSlot::MemoryMetric(idx));
-        row(stm::MEM_BAR_HEIGHT, m.spacing.md, StatsSlot::MemoryMeter(idx));
+    row(m.spacing.separator, group_gap, StatsSlot::Divider);
+    row(line, if memory_rows.is_empty() { group_gap } else { m.spacing.lg }, StatsSlot::Heading);
+    for (idx, metric) in memory_rows.iter().enumerate() {
+        let gap = if idx + 1 == memory_rows.len() { group_gap } else { m.spacing.lg };
+        if metric.meter.is_some() {
+            row(line, 3., StatsSlot::MemoryMetric(idx));
+            row(stm::MEM_BAR_HEIGHT, gap, StatsSlot::MemoryMeter(idx));
+        } else {
+            row(line, gap, StatsSlot::MemoryMetric(idx));
+        }
     }
-    row(m.spacing.separator, divider_gap, StatsSlot::Divider);
-    row(m.control_height, m.spacing.md, StatsSlot::Recording);
+    row(m.spacing.separator, group_gap, StatsSlot::Divider);
+    row(m.control_height, 0., StatsSlot::Recording);
     y - rect.y
 }
 
@@ -539,7 +542,7 @@ pub fn paint_stats_panel<T, O>(
     stats: Option<&StatsView>, loc: &Localizer, parent: accesskit::NodeId, mut record: impl FnMut(ElementKind, Rect, Option<&str>),
 ) {
     let samples = stats.map_or(&[][..], |s| s.samples.as_slice());
-    let budget = stats.map_or(STATS_FRAME_BUDGET_MS, |s| if s.budget_ms > 0.0 { s.budget_ms } else { STATS_FRAME_BUDGET_MS });
+    let budget = stats.map_or(StatsView::FRAME_BUDGET_MS, |s| if s.budget_ms > 0.0 { s.budget_ms } else { StatsView::FRAME_BUDGET_MS });
     let fallback = [("CPU · ms", "—"), ("GPU · ms", "—"), ("FPS", "—")];
     let memory_title = loc.text(MessageId::DIAGNOSTICS_MEMORY_TITLE);
     visit_stats_slots(stats, &theme.metrics, rect, |r, slot| match slot {
@@ -565,16 +568,15 @@ pub fn paint_stats_panel<T, O>(
             }
         }
         StatsSlot::Plot => {
-            paint_stats_plot_card(ctx, theme, r, samples, budget);
+            paint_stats_plot(ctx, theme, r, samples, budget);
             record(ElementKind::CustomDrawing, r, None);
         }
         StatsSlot::Divider => Separator { class: CapySeparator::Border, rect: r }.paint(ctx, theme),
         StatsSlot::Heading => {
             let title = stats.map(|s| s.memory.title.as_str()).filter(|t| !t.is_empty()).unwrap_or(memory_title.as_ref());
             let chip = stats.and_then(|s| s.memory.chip.as_ref()).map(|ch| (ch.label.as_ref(), ch.warning));
-            if let Some(text) = paint_stats_section_header(ctx, theme, r, title, chip) {
-                record(ElementKind::TextRun, text, Some(title));
-            }
+            let note = stats.map_or("", |s| s.memory.note.as_str());
+            paint_stats_section_header(ctx, theme, r, title, note, chip, &mut record);
         }
         StatsSlot::MemoryMeter(idx) => {
             if let Some(meter) = &stats.unwrap().memory.rows[idx].meter {
@@ -1552,55 +1554,27 @@ pub fn paint_flat_icon_button<T, O>(
     glyph
 }
 
-pub fn paint_stats_plot_card<T, O>(
+pub fn paint_stats_plot<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     rect: Rect,
     samples: &[f32],
     budget_ms: f32,
 ) {
-    let c = &theme.palette;
-    let m = &theme.metrics;
-    ctx.declare(rect)
-        .fill(c.surface_subtle)
-        .radius(m.radius.sm)
-        .shape(ShapeKind::Squircle)
-        .border(Border::new(c.border, 1.0))
-        .finish();
-    let inner = rect.inset(Edges::all(4.0));
-    if inner.width < 8.0 || inner.height < 8.0 {
-        return;
-    }
-    let max_ms = samples
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .fold(budget_ms, f32::max)
-        * 1.1;
-    let max_ms = max_ms.max(1.0);
-    let budget_y = inner.max_y() - (budget_ms / max_ms).clamp(0.0, 1.0) * inner.height;
-    let dash_color = c.text.with_alpha(0.30);
-    let mut dx = inner.x;
-    while dx < inner.max_x() {
-        let seg_w = (inner.max_x() - dx).min(4.0);
-        ctx.declare(Rect::new(dx, budget_y, seg_w, 1.0))
-            .fill(dash_color)
-            .finish();
-        dx += 7.0;
+    if rect.is_empty() { return; }
+    let ink = theme.palette.text;
+    let (budget_y, points) = StatsView::timing_plot(samples, budget_ms);
+    let y = rect.y + budget_y * rect.height - 0.5;
+    let mut x = rect.x;
+    while x < rect.max_x() {
+        ctx.declare(Rect::new(x, y, (rect.max_x() - x).min(3.), 1.)).fill(ink.with_alpha(0.3)).finish();
+        x += 6.;
     }
     if samples.len() >= 2 {
-        let denom = (samples.len() - 1) as f32;
-        let verts: Vec<_> = samples
-            .iter()
-            .enumerate()
-            .map(|(i, &ms)| {
-                let x = inner.x + (i as f32 / denom) * inner.width;
-                let y = inner.max_y() - (ms.max(0.0) / max_ms).clamp(0.0, 1.0) * inner.height;
-                let col = if ms > budget_ms { c.error } else { c.accent };
-                PolylineVertex::new([x, y], 1.5, col.0)
-            })
-            .collect();
-        ctx.polyline(verts, false);
+        let vertices: Vec<_> = points.map(|[x, y]| PolylineVertex::new(
+            [rect.x + x * rect.width, rect.y + y * rect.height], 1.5, ink.with_alpha(0.9).0,
+        )).collect();
+        ctx.polyline(vertices, false);
     }
 }
 
@@ -1654,9 +1628,9 @@ pub fn paint_stats_memory_bar<T, O>(
         }
     });
     if limit < 0.999 {
-        let tx = bar.x + bar.width * limit;
-        ctx.declare(Rect::new(tx, rect.y + 1.0, 1.0, (rect.height - 2.0).max(bar_h)))
-            .fill(c.text.with_alpha(0.45))
+        let tx = rect.x + (bar.width * limit).round() - 1.;
+        ctx.declare(Rect::new(tx, rect.y, 1., rect.height))
+            .fill(c.text.with_alpha(0.6))
             .finish();
     }
 }
@@ -1691,36 +1665,28 @@ fn paint_stats_metric_row<T, O>(
     warning: bool,
 ) -> (Option<Rect>, Rect) {
     let c = &theme.palette;
-    let ts = theme.metrics.typography.caption;
-    let val_w = ctx.measure_text(value, ts, Some(rect.width * 0.6)).width.max(24.0).min(rect.width * 0.6);
+    let ts = theme.metrics.typography.body;
+    let value_style = ctk_scene::TextStyle::from(ts).with_tabular_nums(true);
+    let val_w = ctx.measure_styled_text(ctk_scene::TextMeasureRequest::new(value, value_style)).width.ceil().min(rect.width);
     let val_r = Rect::new(rect.max_x() - val_w, rect.y, val_w, rect.height);
     let val_ink = if warning { c.error } else { c.text };
     ctx.declare(val_r)
         .text(value, ts, val_ink, TextAlign::End)
         .text_tabular_nums(true)
-        .text_truncate(TextTruncate::Ellipsis)
         .finish();
-    let mut right_edge = val_r.x - 4.0;
-    if let Some((chip_label, chip_warn)) = chip {
-        let cw = (ctx.measure_text(chip_label, ts, Some(72.0)).width + 10.0).min(72.0);
-        if right_edge - cw > rect.x + 28.0 {
-            let cr = Rect::new(
-                right_edge - cw,
-                rect.y + (rect.height - STATS_CHIP_HEIGHT) * 0.5,
-                cw,
-                STATS_CHIP_HEIGHT,
-            );
-            paint_stats_chip(ctx, theme, cr, chip_label, chip_warn);
-            right_edge = cr.x - 4.0;
-        }
-    }
-    let lw = (right_edge - rect.x).max(0.0);
-    let label_rect = (lw > 4.0).then(|| Rect::new(rect.x, rect.y, lw, rect.height));
+    let lead_width = (val_r.x - theme.metrics.spacing.sm - rect.x).max(0.);
+    let chip_width = chip.map_or(0., |(s, _)| ctx.measure_text(s, theme.metrics.typography.caption, None).width.ceil() + 10.);
+    let gap = if chip.is_some() { theme.metrics.spacing.md } else { 0. };
+    let name_width = ctx.measure_text(label, ts, None).width.ceil().min((lead_width - gap - chip_width).max(0.));
+    let label_rect = (name_width > 0.).then(|| Rect::new(rect.x, rect.y, name_width, rect.height));
     if let Some(bounds) = label_rect {
-        ctx.declare(bounds)
-            .text(label, ts, c.secondary_text, TextAlign::Start)
-            .text_truncate(TextTruncate::Ellipsis)
-            .finish();
+        ctx.declare(bounds).text(label, ts, c.text, TextAlign::Start)
+            .text_truncate(TextTruncate::Ellipsis).finish();
+    }
+    if let Some((label, warn)) = chip {
+        let bounds = Rect::new(rect.x + name_width + gap, rect.y + (rect.height - STATS_CHIP_HEIGHT) * 0.5,
+            chip_width.min((lead_width - gap).max(0.)), STATS_CHIP_HEIGHT);
+        paint_stats_chip(ctx, theme, bounds, label, warn);
     }
     (label_rect, val_r)
 }
@@ -1926,36 +1892,30 @@ pub fn paint_adjustment_item_row<T, O>(
     (prev_r, icon_r, text_r)
 }
 
-pub fn paint_stats_section_header<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    title: &str,
-    chip: Option<(&str, bool)>,
-) -> Option<Rect> {
-    let c = &theme.palette;
-    let ts = theme.metrics.typography.label;
-    let mut right_edge = rect.max_x();
-    if let Some((label, warn)) = chip {
-        let cw = (ctx.measure_text(label, theme.metrics.typography.caption, Some(80.0)).width + 10.0).min(80.0);
-        if right_edge - cw > rect.x + 36.0 {
-            let cr = Rect::new(
-                right_edge - cw,
-                rect.y + (rect.height - STATS_CHIP_HEIGHT) * 0.5,
-                cw,
-                STATS_CHIP_HEIGHT,
-            );
-            paint_stats_chip(ctx, theme, cr, label, warn);
-            right_edge = cr.x - 4.0;
-        }
+fn paint_stats_section_header<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, title: &str, note: &str,
+    chip: Option<(&str, bool)>, record: &mut impl FnMut(ElementKind, Rect, Option<&str>),
+) {
+    let body = theme.metrics.typography.body;
+    let heading = ctk::style::TypeStyle { weight: 600., ..body };
+    let gap = theme.metrics.spacing.md;
+    let mut right = rect.max_x();
+    if let Some((label, warning)) = chip {
+        let width = (ctx.measure_text(label, theme.metrics.typography.caption, None).width.ceil() + 10.).min(rect.width);
+        let bounds = Rect::new(right - width, rect.y + (rect.height - STATS_CHIP_HEIGHT) * 0.5, width, STATS_CHIP_HEIGHT);
+        paint_stats_chip(ctx, theme, bounds, label, warning);
+        right = bounds.x - gap;
     }
-    let lw = (right_edge - rect.x).max(0.0);
-    (lw > 4.0).then(|| {
-        let bounds = Rect::new(rect.x, rect.y, lw, rect.height);
-        ctx.declare(bounds).text(title, ts, c.text, TextAlign::Start)
-            .text_truncate(TextTruncate::Ellipsis).finish();
-        bounds
-    })
+    let mut x = rect.x;
+    for (text, style, ink) in [(title, heading, theme.palette.text), (note, body, theme.palette.secondary_text)] {
+        if text.is_empty() { continue; }
+        let width = ctx.measure_text(text, style, None).width.ceil().min((right - x).max(0.));
+        if width == 0. { break; }
+        let bounds = Rect::new(x, rect.y, width, rect.height);
+        ctx.declare(bounds).text(text, style, ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).finish();
+        record(ElementKind::TextRun, bounds, Some(text));
+        x += width + gap;
+    }
 }
 
 pub fn paint_flat_text_button<T, O>(
@@ -2407,7 +2367,7 @@ mod tests {
     fn stats_plot_and_memory_bar_render_real_data() {
         let samples = vec![4.0, 6.5, 9.2, 7.1, 8.0];
         let plot_cmds = paint_with(|ctx, t| {
-            paint_stats_plot_card(ctx, t, Rect::new(0.0, 0.0, 200.0, 46.0), &samples, STATS_FRAME_BUDGET_MS);
+            paint_stats_plot(ctx, t, Rect::new(0.0, 0.0, 200.0, 46.0), &samples, StatsView::FRAME_BUDGET_MS);
         });
         assert!(plot_cmds.iter().any(|c| matches!(c, DrawCmd::Polyline { vertices, .. } if vertices.len() == 5)));
 
@@ -2492,7 +2452,7 @@ mod tests {
                 }; 2],
             },
             samples: vec![5.0, 6.0], gpu_samples: Vec::new(), resident_bytes: 0, frames: 0, dabs: 0,
-            effect_passes: 0, selection_values: 0, selection_previews: 0, budget_ms: STATS_FRAME_BUDGET_MS,
+            effect_passes: 0, selection_values: 0, selection_previews: 0, budget_ms: StatsView::FRAME_BUDGET_MS,
             chart_label: String::new(), chart_after_rows: 2,
         };
         assert!(stats_content_height(Some(&rich), m) > base_stats);
@@ -2508,7 +2468,7 @@ mod tests {
                     _ => {},
                 });
             });
-            assert_eq!(last_button.unwrap().max_y() + m.spacing.md,
+            assert_eq!(last_button.unwrap().max_y(),
                 rect.y + stats_content_height(stats, m));
             for (bounds, value) in text_bounds {
                 assert!(cmds.iter().any(|cmd| matches!(cmd, DrawCmd::TextRun(run) if run.rect == bounds && run.text.as_ref() == value)),

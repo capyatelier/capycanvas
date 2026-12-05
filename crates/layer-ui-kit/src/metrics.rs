@@ -174,18 +174,11 @@ pub mod slider {
 }
 
 pub mod stats {
-    pub const CONTENT_HEIGHT: f32 = 260.0;
     pub const PLOT_HEIGHT: f32 = 46.0;
-    pub const ROW_HEIGHT: f32 = 22.0;
     pub const MEM_BAR_HEIGHT: f32 = 12.0;
-    pub const MEASURE_METRICS_HEIGHT: f32 = 72.0;
-    pub const MEASURE_PLOT_HEIGHT: f32 = 54.0;
-    pub const MEASURE_MEMORY_HEIGHT: f32 = 96.0;
-    pub const MEASURE_FOOTER_EXTRA: f32 = 24.0;
     pub const MIN_BODY_WIDTH: f32 = 32.0;
     pub const MIN_BODY_HEIGHT: f32 = 48.0;
     pub const MIN_VIEWPORT_SIZE: f32 = 20.0;
-    pub const REC_LABEL_MIN_WIDTH: f32 = 12.0;
 }
 
 pub mod tabs {

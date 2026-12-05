@@ -234,24 +234,24 @@ impl EffectPanels {
             stats_samples,
             move |area, cr, width, height| {
                 let samples = stats_samples.borrow();
-                let max = samples.iter().copied().fold(1000. / 120., f32::max) * 1.1;
-                let y = |ms: f32| height as f64 * (1. - (ms / max) as f64);
+                let (budget_y, points) = layer_ui::StatsView::timing_plot(&samples, layer_ui::StatsView::FRAME_BUDGET_MS);
+                let budget_y = f64::from(budget_y) * f64::from(height);
                 let c = area.color();
                 cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, 0.3);
                 cr.set_line_width(1.);
                 cr.set_dash(&[3., 3.], 0.);
-                cr.move_to(0., y(1000. / 120.));
-                cr.line_to(width as f64, y(1000. / 120.));
+                cr.move_to(0., budget_y);
+                cr.line_to(width as f64, budget_y);
                 cr.stroke().ok();
                 cr.set_dash(&[], 0.);
                 cr.set_source_rgba(c.red() as f64, c.green() as f64, c.blue() as f64, 0.9);
                 cr.set_line_width(1.5);
-                for (i, &ms) in samples.iter().enumerate() {
-                    let x = i as f64 * width as f64 / 119.;
+                for (i, [x, y]) in points.enumerate() {
+                    let (x, y) = (f64::from(x) * f64::from(width), f64::from(y) * f64::from(height));
                     if i == 0 {
-                        cr.move_to(x, y(ms));
+                        cr.move_to(x, y);
                     } else {
-                        cr.line_to(x, y(ms));
+                        cr.line_to(x, y);
                     }
                 }
                 cr.stroke().ok();
