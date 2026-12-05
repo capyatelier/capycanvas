@@ -6032,3 +6032,62 @@ fn layer_row_context_menu_targets_invoked_unselected_row_via_secondary_click_and
         "selected layer 3 must remain intact"
     );
 }
+
+#[test]
+fn stationary_pen_hold_preserves_blend_and_opacity_capture_while_layer_row_opens_menu() {
+    use ctk::LONG_PRESS_NS;
+
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let layer_id = snap.document.layers[0].id;
+
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(Arc::clone(&snap), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let blend_rect = host.target_rect(TargetQuery::LayerBlend).expect("layer blend");
+    let blend_pt = [blend_rect.x + blend_rect.width * 0.5, blend_rect.y + blend_rect.height * 0.5];
+    let down_ns = 10_000_000u64;
+    let blend_down = host.pen_event_with_tool(11, ContactPhase::Down, blend_pt, viewport, down_ns);
+    assert!(blend_down.consumed && host.has_pointer_capture());
+    assert_eq!(host.next_timer_ns(), None, "blend button must not enroll in long-press timer");
+    let blend_tick = host.tick_timers(down_ns + LONG_PRESS_NS + 50_000_000);
+    assert!(!blend_tick.popup_changed && host.active_menu_popup().is_none());
+    assert!(host.has_pointer_capture(), "stationary pen past LONG_PRESS_NS must preserve blend capture");
+    let blend_up = host.pen_event_with_tool(11, ContactPhase::Up, blend_pt, viewport, down_ns + LONG_PRESS_NS + 60_000_000);
+    assert!(blend_up.popup_changed && host.active_menu_popup().is_some(), "physical Up must open blend menu");
+    assert!(!host.has_pointer_capture());
+    assert!(host.close_menu_popup());
+
+    let slider_rect = host.target_rect(TargetQuery::LayerOpacitySlider).expect("opacity slider");
+    let slider_pt = [slider_rect.x + slider_rect.width * 0.4, slider_rect.y + slider_rect.height * 0.5];
+    let s_down_ns = 1_000_000_000u64;
+    let s_down = host.pen_event_with_tool(12, ContactPhase::Down, slider_pt, viewport, s_down_ns);
+    assert!(s_down.consumed && host.has_pointer_capture() && host.has_active_drag());
+    assert_eq!(host.next_timer_ns(), None, "opacity slider must not enroll in long-press timer");
+    let _ = host.tick_timers(s_down_ns + LONG_PRESS_NS + 50_000_000);
+    assert!(host.has_pointer_capture() && host.has_active_drag(), "stationary pen past LONG_PRESS_NS must preserve slider capture");
+    let s_up = host.pen_event_with_tool(12, ContactPhase::Up, slider_pt, viewport, s_down_ns + LONG_PRESS_NS + 60_000_000);
+    assert!(!host.has_pointer_capture());
+    assert!(
+        s_up.actions().iter().any(|a| matches!(
+            a,
+            UiAction::Effect { action: layer_ui::EffectAction::Gesture { phase: ContactPhase::Up, .. } }
+                | UiAction::SetLayerOpacity { .. }
+        )),
+        "physical Up after stationary pen hold must commit opacity slider release, got {:?}",
+        s_up.actions()
+    );
+
+    let row_rect = host.target_rect(TargetQuery::LayerRow(layer_id)).expect("layer row");
+    let row_pt = [row_rect.x + row_rect.width * 0.5, row_rect.y + row_rect.height * 0.5];
+    let r_down_ns = 2_000_000_000u64;
+    let _ = host.pen_event_with_tool(13, ContactPhase::Down, row_pt, viewport, r_down_ns);
+    let due = host.next_timer_ns().expect("layer row must still arm long-press timer");
+    assert_eq!(due, r_down_ns + LONG_PRESS_NS);
+    let r_lp = host.tick_timers(due);
+    assert!(r_lp.popup_changed && host.active_menu_popup().is_some(), "layer row long-press must still open context menu");
+    assert!(!host.has_pointer_capture());
+}

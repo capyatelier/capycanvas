@@ -64,6 +64,7 @@ pub struct Update<I = ()> {
     pub rebuild: bool,
     pub ime_changed: bool,
     pub(crate) capture: CaptureAction,
+    pub(crate) long_press: bool,
 }
 
 impl<I> Default for Update<I> {
@@ -80,6 +81,7 @@ impl<I> Update<I> {
             rebuild: false,
             ime_changed: false,
             capture: CaptureAction::None,
+            long_press: false,
         }
     }
 
@@ -90,6 +92,7 @@ impl<I> Update<I> {
             rebuild: false,
             ime_changed: false,
             capture: CaptureAction::None,
+            long_press: false,
         }
     }
 
@@ -145,6 +148,11 @@ impl<I> Update<I> {
     pub fn with_capture(mut self) -> Self {
         self.capture = CaptureAction::Request;
         self.consumed = true;
+        self
+    }
+
+    pub fn with_long_press(mut self) -> Self {
+        self.long_press = true;
         self
     }
 
@@ -246,6 +254,7 @@ impl<I> Update<I> {
             rebuild: self.rebuild,
             ime_changed: self.ime_changed,
             capture: self.capture,
+            long_press: self.long_press,
         }
     }
 
@@ -254,6 +263,7 @@ impl<I> Update<I> {
         self.consumed |= other.consumed;
         self.rebuild |= other.rebuild;
         self.ime_changed |= other.ime_changed;
+        self.long_press |= other.long_press;
         if other.capture != CaptureAction::None {
             self.capture = other.capture;
         }

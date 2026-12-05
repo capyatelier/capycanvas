@@ -461,6 +461,16 @@ impl<K> Default for InputDispatcher<K> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct DueLongPress<K> {
+    pub(crate) owner: K,
+    pub(crate) mount_id: Option<MountId>,
+    pub(crate) source: PointerSource,
+    pub(crate) pos: [f32; 2],
+    pub(crate) modifiers: KeyModifiers,
+    pub(crate) hit_rect: Rect,
+}
+
 impl<K> InputDispatcher<K> {
     pub(crate) fn new() -> Self {
         Self {
@@ -497,14 +507,34 @@ impl<K> InputDispatcher<K> {
             .is_some()
     }
 
-    pub(crate) fn take_due_long_press(&mut self, now_ns: u64) -> Option<ActiveCapture<K>> {
-        let due = self.active_capture.as_ref()?.long_press_due_ns?;
+    pub(crate) fn disarm_due_long_press(&mut self, now_ns: u64) -> Option<DueLongPress<K>>
+    where
+        K: Clone,
+    {
+        let cap = self.active_capture.as_mut()?;
+        let due = cap.long_press_due_ns?;
         if now_ns < due {
             return None;
         }
+        cap.long_press_due_ns = None;
+        Some(DueLongPress {
+            owner: cap.owner.clone(),
+            mount_id: cap.mount_id,
+            source: cap.source,
+            pos: cap.current,
+            modifiers: cap.modifiers,
+            hit_rect: cap.hit_rect,
+        })
+    }
+
+    pub(crate) fn commit_long_press(&mut self) -> Option<ActiveCapture<K>> {
         let cap = self.active_capture.take()?;
         self.long_press_consumed = Some(cap.source);
         Some(cap)
+    }
+
+    pub(crate) fn discard_stale_capture(&mut self) -> Option<PointerSource> {
+        self.active_capture.take().map(|cap| cap.source)
     }
 
     pub(crate) fn clear_capture_if(&mut self, mut pred: impl FnMut(&K) -> bool) -> bool {
@@ -599,7 +629,7 @@ impl<K> InputDispatcher<K> {
                 let resp = route_fn(owner.clone(), &event);
                 let transition = if resp.capture == CaptureAction::Request {
                     let contact_gen = self.alloc_contact_gen();
-                    let long_press_due_ns = allows_long_press(event.source)
+                    let long_press_due_ns = (resp.long_press && allows_long_press(event.source))
                         .then(|| event.now_ns.saturating_add(LONG_PRESS_NS));
                     self.active_capture = Some(ActiveCapture {
                         owner,

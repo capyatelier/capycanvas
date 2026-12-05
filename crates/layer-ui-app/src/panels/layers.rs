@@ -235,6 +235,9 @@ impl LayersPanel {
                         drop_target: None,
                     });
                     let mut upd = Update::consumed().with_capture().with_effect(Effect::CancelFling(skey));
+                    if self.inline_rename.is_none() {
+                        upd = upd.with_long_press();
+                    }
                     upd.rebuild = cleared;
                     upd
                 }

@@ -2427,7 +2427,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
                 ComponentInput::Pointer(ev, _) => match ev.phase {
                     PointerPhase::Down => {
                         self.events.push("down".into());
-                        Update::consumed().with_capture()
+                        Update::consumed().with_capture().with_long_press()
                     }
                     PointerPhase::Move => {
                         self.events.push("move".into());
@@ -2668,4 +2668,104 @@ fn ctk_boundary_scan_enforces_clean_toolkit_rules() {
             assert!(!prod.contains("\"Menu\""), "{}: hardcoded English UI string forbidden", path.display());
         }
     });
+}
+
+#[test]
+fn ignored_long_press_preserves_original_capture_through_physical_up() {
+    use crate::{
+        Component, ComponentInput, Components, DefaultClass, DefaultTheme, LONG_PRESS_NS,
+        SurfaceTone, TooltipCatalog, WindowShell,
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Key { Control, Header, Popups }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Part(u8);
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Msg { Released, Cancelled }
+
+    struct DecliningComp {
+        enroll: bool,
+    }
+    impl Component for DecliningComp {
+        type Key = Key;
+        type Target = Part;
+        type Msg = Msg;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> Key { Key::Control }
+        fn fingerprint(&self, _: &()) -> u64 { 1 }
+        fn build(&mut self, _: &(), _: &mut crate::PaintCtx<'_, Part, Key>) {}
+        fn handle(
+            &mut self,
+            _: &mut (),
+            _: Option<&RoutedHit<Part, Key>>,
+            _: Rect,
+            input: ComponentInput<'_>,
+        ) -> Update<Msg> {
+            match input {
+                ComponentInput::Pointer(ev, _) => match ev.phase {
+                    PointerPhase::Down => {
+                        let upd = Update::consumed().with_capture();
+                        if self.enroll { upd.with_long_press() } else { upd }
+                    }
+                    PointerPhase::Up => Update::intent(Msg::Released).with_release(),
+                    PointerPhase::Cancel | PointerPhase::Leave => {
+                        Update::intent(Msg::Cancelled).with_release()
+                    }
+                    PointerPhase::Move => Update::consumed(),
+                },
+                ComponentInput::LongPress(_) => Update::ignored(),
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let theme = DefaultTheme::dark();
+    let tip_style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
+    let vp = [400.0, 300.0];
+
+    for enroll in [false, true] {
+        let mut shell: WindowShell<u8, (), u8, Part, Key> =
+            WindowShell::new(Key::Header, Key::Popups, [Part(90), Part(91), Part(92)]);
+        shell.hits.push_shaped_cursor(
+            Rect::new(10.0, 10.0, 80.0, 40.0),
+            ShapeKind::Squircle,
+            Radii::ZERO,
+            CursorIcon::Pointer,
+            true,
+            None,
+            Key::Control,
+            Part(1),
+        );
+        let mut comps = Components::new();
+        comps.push(DecliningComp { enroll });
+
+        let _ = crate::dispatch_pointer_event(
+            &mut comps,
+            &mut shell,
+            &[],
+            PointerEvent::pen(5, PointerPhase::Down, [20.0, 20.0], vp, 100),
+            |_, _, _, _, _| false,
+            |_, _| (),
+        );
+        assert!(comps.has_capture());
+        assert_eq!(shell.next_timer_ns(&comps), enroll.then_some(100 + LONG_PRESS_NS));
+
+        let tick = crate::dispatch_timers(&mut comps, &mut shell, 100 + LONG_PRESS_NS, &tip_style, |_| ());
+        assert!(tick.intents_vec().is_empty());
+        assert!(comps.has_capture(), "declining LongPress (enroll={enroll}) must keep capture");
+        assert_eq!(shell.next_timer_ns(&comps), None);
+
+        let up = crate::dispatch_pointer_event(
+            &mut comps,
+            &mut shell,
+            &[],
+            PointerEvent::pen(5, PointerPhase::Up, [20.0, 20.0], vp, 100 + LONG_PRESS_NS + 50),
+            |_, _, _, _, _| false,
+            |_, _| (),
+        );
+        assert_eq!(up.intents_vec(), vec![Msg::Released]);
+        assert!(!comps.has_capture());
+    }
 }

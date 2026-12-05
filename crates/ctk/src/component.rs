@@ -163,6 +163,16 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
         self.take_pressed().map(|(owner, target)| RoutedHit { owner, target })
     }
 
+    fn pressed_routed(&self) -> Option<RoutedHit<T, K>>
+    where
+        T: Clone,
+        K: Clone,
+    {
+        self.pressed
+            .as_ref()
+            .map(|(owner, target)| RoutedHit { owner: owner.clone(), target: target.clone() })
+    }
+
     fn snapshot(&self, focus: &FocusManager) -> InteractionSnapshot<K, T>
     where
         T: Clone,
@@ -811,34 +821,51 @@ impl<C: Component> Components<C> {
     where
         C::Target: Clone,
     {
-        let Some(cap) = self.dispatcher.take_due_long_press(now_ns) else {
+        let Some(due) = self.dispatcher.disarm_due_long_press(now_ns) else {
             return (Update::ignored(), CaptureTransition::Unchanged);
         };
-        let routed = self.interaction.take_pressed_routed();
-        if cap.mount_id.is_some_and(|id| !self.mounts.is_live(id)) {
-            return (Update::ignored(), CaptureTransition::Cancelled(cap.source));
+        if due.mount_id.is_some_and(|id| !self.mounts.is_live(id)) {
+            self.interaction.take_pressed();
+            let transition = self
+                .dispatcher
+                .discard_stale_capture()
+                .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled);
+            return (Update::ignored(), transition);
         }
-        let Some(&idx) = self.index.get(&cap.owner) else {
-            return (Update::ignored(), CaptureTransition::Cancelled(cap.source));
+        let Some(&idx) = self.index.get(&due.owner) else {
+            self.interaction.take_pressed();
+            let transition = self
+                .dispatcher
+                .discard_stale_capture()
+                .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled);
+            return (Update::ignored(), transition);
         };
-        let cancel_ev = cap.cancel_event(now_ns);
-        let mut combined = self.entries[idx].handle(
-            ctx,
-            routed.as_ref(),
-            Rect::ZERO,
-            ComponentInput::Pointer(&cancel_ev, Interaction::PRESSED),
-        );
+        let routed = self.interaction.pressed_routed();
         let lp_ev = LongPressEvent {
-            source: cap.source,
-            pos: cap.current,
-            modifiers: cap.modifiers,
+            source: due.source,
+            pos: due.pos,
+            modifiers: due.modifiers,
             now_ns,
         };
         let lp_upd = self.entries[idx].handle(
             ctx,
             routed.as_ref(),
-            cap.hit_rect,
+            due.hit_rect,
             ComponentInput::LongPress(lp_ev),
+        );
+        if !lp_upd.consumed && lp_upd.ops.is_empty() {
+            return (Update::ignored(), CaptureTransition::Unchanged);
+        }
+        let Some(cap) = self.dispatcher.commit_long_press() else {
+            return (lp_upd, CaptureTransition::Unchanged);
+        };
+        let pressed = self.interaction.take_pressed_routed();
+        let cancel_ev = cap.cancel_event(now_ns);
+        let mut combined = self.entries[idx].handle(
+            ctx,
+            pressed.as_ref(),
+            Rect::ZERO,
+            ComponentInput::Pointer(&cancel_ev, Interaction::PRESSED),
         );
         combined.merge(lp_upd);
         if let Some(node) = combined.last_focus() {
