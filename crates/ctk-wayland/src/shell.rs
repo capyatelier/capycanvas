@@ -80,6 +80,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
 };
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols::xdg::foreign::zv2::client::{zxdg_exported_v2::{self, ZxdgExportedV2}, zxdg_exporter_v2::ZxdgExporterV2};
 use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
 use wayland_protocols::xdg::shell::client::xdg_positioner::{
     Anchor, ConstraintAdjustment, Gravity, XdgPositioner,
@@ -1639,6 +1640,7 @@ impl CompositorPlatform for WaylandCompositorPlatform {
 }
 
 pub struct WaylandEmbeddedSurface {
+    pub exported_toplevel: Option<String>,
     pub display_ptr: usize,
     pub surface_ptr: usize,
     pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
@@ -1686,6 +1688,7 @@ impl RuntimePlatform<WaylandEmbeddedSurface> for WaylandRuntimePlatform {
 }
 
 struct ShellState {
+    exported_toplevel: Option<String>,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
@@ -2284,6 +2287,8 @@ fn run_shell(
         .map(|mgr| mgr.get_fractional_scale(&surface, &qh, ()));
     let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
     let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
+    let _export = globals.bind::<ZxdgExporterV2, _, _>(&qh, 1..=1, ()).ok()
+        .map(|exporter| exporter.export_toplevel(&surface, &qh, ()));
     xdg_toplevel.set_title(config.title);
     xdg_toplevel.set_app_id(config.app_id);
     xdg_toplevel.set_min_size(config.min_size[0] as i32, config.min_size[1] as i32);
@@ -2331,6 +2336,7 @@ fn run_shell(
     let router = InputRouter::new(shared.clone(), comp_tx.clone(), ui_tx.clone());
     let initial_size = config.initial_size;
     let mut state = ShellState {
+        exported_toplevel: None,
         shared,
         comp_tx,
         ui_tx,
@@ -2416,6 +2422,7 @@ fn run_shell(
 
     let _ = ready_tx.send(Ok(ShellReady {
         embedded: WaylandEmbeddedSurface {
+            exported_toplevel: state.exported_toplevel.take(),
             display_ptr,
             surface_ptr,
             surface_lease: Arc::new(surface),
@@ -2490,6 +2497,13 @@ delegate_noop!(ShellState: ignore WlShm);
 delegate_noop!(ShellState: ignore WlShmPool);
 delegate_noop!(ShellState: ignore WlBuffer);
 delegate_noop!(ShellState: ignore WpViewporter);
+delegate_noop!(ShellState: ignore ZxdgExporterV2);
+
+impl Dispatch<ZxdgExportedV2, ()> for ShellState {
+    fn event(state: &mut Self, _: &ZxdgExportedV2, event: zxdg_exported_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let zxdg_exported_v2::Event::Handle { handle } = event { state.exported_toplevel = Some(handle); }
+    }
+}
 delegate_noop!(ShellState: ignore WpViewport);
 delegate_noop!(ShellState: ignore WpFractionalScaleManagerV1);
 delegate_noop!(ShellState: ignore ZwpTabletManagerV2);

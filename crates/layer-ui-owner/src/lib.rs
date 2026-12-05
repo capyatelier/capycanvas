@@ -6,6 +6,7 @@ mod filter_previews;
 mod waveform;
 mod pixel_work;
 mod proof_work;
+mod stroke_recording;
 mod brush_textures;
 
 pub use app::{CanvasHostInit, GpuApp};

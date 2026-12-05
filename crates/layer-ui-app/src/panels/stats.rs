@@ -4,6 +4,9 @@ use layer_ui_kit::components::charts::{paint_stats_panel, stats_content_height};
 use layer_ui_kit::metrics::stats::*;
 
 use crate::panel_ctx::PanelContentContext;
+use super::{PanelButtonOptions, PanelPartKey, bind_panel_button};
+
+pub(super) fn recording_key() -> u64 { ctk::hash_key("stroke-recording") }
 
 pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
     if body.width < MIN_BODY_WIDTH || body.height < MIN_BODY_HEIGHT { return; }
@@ -16,6 +19,15 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
 
     ctx.with_scroll(viewport, content_h, |ctx, _| {
         let parent = ctx.a11y_parent;
-        ctx.with_inventory(|paint, theme, record| paint_stats_panel(paint, theme, viewport, stats_opt, loc, parent, record));
+        let rect = ctx.with_inventory(|paint, theme, record| paint_stats_panel(paint, theme, viewport, stats_opt, loc, parent, record));
+        let button = ctx.snapshot.recording_button;
+        let label = layer_ui::stroke_recording_label(button.phase, loc);
+        let key = recording_key();
+        let state = ctx.interaction_for_part(&PanelPartKey::Local(key), None).with(ctk::Interaction::DISABLED, button.saving);
+        let rect = ctx.with_inventory(|paint, theme, record| layer_ui_kit::components::controls::paint_leading_panel_button(
+            paint, theme, rect, &label, state, record));
+        bind_panel_button(ctx, rect, key, None, &label, PanelButtonOptions {
+            author_id: Some("stroke-recording"), enabled: !button.saving, ..Default::default()
+        });
     });
 }

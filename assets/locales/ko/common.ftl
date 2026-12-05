@@ -456,6 +456,8 @@ native-color-stroke-recording-compression-failed = 기록을 압축하지 못했
 
 native-color-stroke-recording-save-failed = 획 기록을 저장할 수 없습니다.
 
+native-color-start-stroke-recording = 획 기록 시작
+native-color-stop-stroke-recording = 획 기록 중지
 native-color-save-stroke-recording = 획 기록 저장
 
 

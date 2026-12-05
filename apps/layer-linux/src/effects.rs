@@ -49,7 +49,7 @@ pub struct EffectPanels {
     pub stats: gtk::Box,
     recording_button: gtk::Button,
     recording_save_open: Cell<bool>,
-    recording_was_active: Cell<bool>,
+    recording_phase: Cell<layer_engine::recording::RecordingPhase>,
     page: gtk::DropDown,
     property_actions: gtk::Box,
     add_filter: gtk::MenuButton,
@@ -217,7 +217,7 @@ impl EffectPanels {
         properties.append(&body);
         let stats = gtk::Box::new(gtk::Orientation::Vertical, 6);
         stats.add_css_class("renderer-stats");
-        let recording_button = gtk::Button::with_label("Start stroke recording");
+        let recording_button = gtk::Button::new();
         recording_button.set_halign(gtk::Align::Start);
         recording_button.set_widget_name("stroke-recording");
         let stats_timings = crate::meter::MeterRows::new(6);
@@ -294,7 +294,7 @@ impl EffectPanels {
             stats,
             recording_button,
             recording_save_open: Cell::new(false),
-            recording_was_active: Cell::new(false),
+            recording_phase: Cell::default(),
             page,
             property_actions,
             add_filter,
@@ -336,8 +336,9 @@ impl EffectPanels {
             let menu = w.gpu.borrow().as_ref().and_then(|g| g.session.state().layer_properties.add_filter.clone());
             if let Some(menu) = menu { w.populate_workspace_menu(popover, menu); }
         }));
-        w.on_localization(glib::clone!(#[weak(rename_to = button)] self.recording_button, #[upgrade_or] false, move |localization| {
-            button.set_tooltip_text(Some(&layer_ui::NativeCopy::new(localization).color.record_tablet));
+        w.on_localization(glib::clone!(#[weak(rename_to = panel)] self, #[upgrade_or] false, move |localization| {
+            panel.recording_button.set_label(&layer_ui::stroke_recording_label(panel.recording_phase.get(), localization));
+            panel.recording_button.set_tooltip_text(Some(&layer_ui::NativeCopy::new(localization).color.record_tablet));
             true
         }));
         self.page.connect_selected_notify(glib::clone!(#[weak] w, #[weak(rename_to = this)] self, move |drop| {
@@ -1016,22 +1017,24 @@ impl EffectPanels {
         });
     }
     fn recording_tick(self: &Rc<Self>, w: &Rc<Workspace>) {
-        let Some(status) = w
+        let Some(phase) = w
             .gpu
             .borrow_mut()
             .as_mut()
-            .map(|g| g.session.stroke_recording().status())
+            .map(|g| g.session.stroke_recording().phase())
         else {
             return;
         };
-        let was_active = self.recording_was_active.replace(status.recording);
+        let was_active = self.recording_phase.get() == layer_engine::recording::RecordingPhase::Recording;
+        let label = layer_ui::stroke_recording_label(phase, &w.localization());
         let extra: Vec<_> = w.drawers().iter().filter_map(|d| d.effects()).collect();
         for view in std::iter::once(self).chain(extra.iter()) {
-            view.recording_button.set_label(status.label);
+            view.recording_phase.set(phase);
+            view.recording_button.set_label(&label);
             view.recording_button
                 .set_sensitive(!self.recording_save_open.get());
         }
-        if was_active && status.ready {
+        if was_active && phase == layer_engine::recording::RecordingPhase::Ready {
             self.save_recording(w);
         }
     }
@@ -1057,7 +1060,7 @@ impl EffectPanels {
         };
         match result {
             Ok(true) => {
-                self.recording_was_active.set(false);
+                self.recording_phase.set(layer_engine::recording::RecordingPhase::Ready);
                 self.save_recording(w);
             }
             Ok(false) => (),

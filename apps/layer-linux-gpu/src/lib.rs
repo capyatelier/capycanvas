@@ -8,7 +8,10 @@ use std::sync::atomic::AtomicBool;
 
 pub use layer_ui_owner::app;
 
-struct LinuxHostServices;
+mod save_file;
+
+#[derive(Default)]
+struct LinuxHostServices { portal_parent: std::sync::OnceLock<String> }
 
 fn portal_setting_string(namespace: &str, key: &str, timeout: std::time::Duration) -> Option<String> {
     let connection = zbus::blocking::connection::Builder::session().ok()?
@@ -71,6 +74,9 @@ fn preferred_gtk_ui_font() -> Option<String> {
 }
 
 impl HostServices for LinuxHostServices {
+    fn choose_save_file(&self, title: &str, suggested_name: &str) -> Result<Option<PathBuf>, String> {
+        save_file::choose(self.portal_parent.get().map(String::as_str).unwrap_or(""), title, suggested_name)
+    }
     fn init_process(&self) {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         layer_linux_common::heap::cap_arenas();
@@ -137,12 +143,16 @@ impl HostServices for LinuxHostServices {
 }
 
 pub fn launch_app(app_id: &str, initial_size: [u32; 2]) -> Result<GpuApp, String> {
+    let services = Arc::new(LinuxHostServices::default());
     GpuApp::launch_with_platform(
         app_id,
         initial_size,
-        Arc::new(LinuxHostServices),
+        services.clone(),
         Box::new(WaylandRuntimePlatform),
         |embedded: WaylandEmbeddedSurface| {
+            if let Some(handle) = embedded.exported_toplevel {
+                let _ = services.portal_parent.set(format!("wayland:{handle}"));
+            }
             let parent = Parent::from_raw(embedded.display_ptr, embedded.surface_ptr)?
                 .with_managed_opaque_region()
                 .with_viewport_crop();

@@ -538,7 +538,8 @@ use super::ElementKind;
 pub fn paint_stats_panel<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
     stats: Option<&StatsView>, loc: &Localizer, parent: accesskit::NodeId, mut record: impl FnMut(ElementKind, Rect, Option<&str>),
-) {
+) -> Rect {
+    let mut recording = Rect::default();
     let samples = stats.map_or(&[][..], |s| s.samples.as_slice());
     let budget = stats.map_or(StatsView::FRAME_BUDGET_MS, |s| if s.budget_ms > 0.0 { s.budget_ms } else { StatsView::FRAME_BUDGET_MS });
     let fallback = [("CPU · ms", "—"), ("GPU · ms", "—"), ("FPS", "—")];
@@ -582,13 +583,9 @@ pub fn paint_stats_panel<T, O>(
                 record(ElementKind::CustomDrawing, r, None);
             }
         }
-        StatsSlot::Recording => {
-            let label = loc.text(MessageId::NATIVE_COLOR_STROKE_RECORDING);
-            let text = crate::components::controls::paint_control_button(ctx, theme, r, label.as_ref(), false, Interaction::DISABLED);
-            record(ElementKind::Button, r, None);
-            record(ElementKind::TextRun, text, Some(label.as_ref()));
-        }
+        StatsSlot::Recording => recording = r,
     });
+    recording
 }
 
 pub fn properties_toggle_rect(right: f32, y: f32, m: &CapyMetrics) -> Rect {
@@ -2499,16 +2496,15 @@ mod tests {
         for (stats, width) in [(None, 20.0), (None, 220.0), (Some(&rich), 220.0)] {
             let rect = Rect::new(8.0, 12.0, width, 400.0);
             let loc = Localizer::shared(layer_ui::UiLanguage::English);
-            let mut last_button = None;
+            let mut last_button = Rect::default();
             let mut text_bounds = Vec::new();
             let cmds = paint_with(|ctx, theme| {
-                paint_stats_panel(ctx, theme, rect, stats, &loc, accesskit::NodeId(1), |kind, bounds, label| match (kind, label) {
-                    (ElementKind::Button, _) => last_button = Some(bounds),
+                last_button = paint_stats_panel(ctx, theme, rect, stats, &loc, accesskit::NodeId(1), |kind, bounds, label| match (kind, label) {
                     (ElementKind::TextRun, Some(value)) => text_bounds.push((bounds, value.to_owned())),
                     _ => {},
                 });
             });
-            assert_eq!(last_button.unwrap().max_y(),
+            assert_eq!(last_button.max_y(),
                 rect.y + stats_content_height(stats, m));
             for (bounds, value) in text_bounds {
                 assert!(cmds.iter().any(|cmd| matches!(cmd, DrawCmd::TextRun(run) if run.rect == bounds && run.text.as_ref() == value)),

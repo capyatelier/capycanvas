@@ -456,6 +456,8 @@ native-color-stroke-recording-compression-failed = 記録を圧縮できませ�
 
 native-color-stroke-recording-save-failed = ストローク記録を保存できませんでした。
 
+native-color-start-stroke-recording = ストローク記録を開始
+native-color-stop-stroke-recording = ストローク記録を停止
 native-color-save-stroke-recording = ストローク記録を保存
 
 

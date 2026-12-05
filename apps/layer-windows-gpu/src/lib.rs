@@ -4,6 +4,8 @@ pub mod storage;
 pub mod canvas;
 #[cfg(target_os = "windows")]
 pub mod display;
+#[cfg(target_os = "windows")]
+mod save_dialog;
 
 #[cfg(target_os = "windows")]
 mod host {
@@ -37,6 +39,11 @@ mod host {
             if let Ok(roots) = storage::roots() {
                 let _ = roots.clear_temp();
             }
+        }
+
+        fn choose_save_file(&self, title: &str, suggested_name: &str) -> Result<Option<PathBuf>, String> {
+            let hwnd = self.window_id.load(Ordering::Acquire);
+            crate::save_dialog::choose(hwnd, title, suggested_name).map_err(|error| error.to_string())
         }
 
         fn platform(&self) -> Platform {

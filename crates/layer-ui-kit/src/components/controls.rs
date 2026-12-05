@@ -639,6 +639,19 @@ pub fn paint_tool_set_row_styled<T, O>(
     res
 }
 
+pub fn paint_leading_panel_button<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect, label: &str, state: Interaction,
+    mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
+) -> Rect {
+    use super::ElementKind;
+    let width = ctx.measure_text(label, theme.metrics.typography.header, None).width + 2. * PANEL_CONTROL_METRICS.field_padding;
+    let rect = Rect { width: slot.width.min(width), ..slot };
+    let text = paint_tool_action_button(ctx, theme, rect, None, label, true, false, state);
+    record(ElementKind::Button, rect, None);
+    record(ElementKind::TextRun, text, Some(label));
+    rect
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_tool_action_button<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,

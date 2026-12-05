@@ -4679,6 +4679,54 @@ fn p6_stats_exposes_the_renderer_metric_labels_and_values_at_the_painted_locatio
 }
 
 #[test]
+fn mounted_stats_stroke_recording_uses_one_accessible_button_for_pointer_and_key_activation() {
+    use layer_ui::snapshot::RecordingPhase;
+    let mut h = A11yHarness::windows();
+    p6_show_panel(&mut h.session, Panel::Stats);
+    h.sync(vec![]);
+    let tree = h.tree();
+    let (id, button) = tree.invocable("stroke-recording");
+    let at = rect_center(non_empty_bounds(button));
+    let clicked = |result: crate::UiEventOutcome| matches!(result.ops.as_slice(), [AppOutputOp::Action(SessionCommand::StrokeRecording)]);
+    assert_eq!(button.label(), Some("Start stroke recording"));
+    h.pointer(ContactPhase::Down, at);
+    assert!(clicked(h.pointer(ContactPhase::Up, at)));
+    assert!(clicked(h.click(id)));
+    h.focus(id);
+    assert!(clicked(h.key(ctk::text_edit::KEYSYM_SPACE, " ", KeyModifiers::default())));
+    for (phase, saving, text) in [(RecordingPhase::Recording, false, "Stop stroke recording"),
+        (RecordingPhase::Ready, true, "Save stroke recording"), (RecordingPhase::Ready, false, "Save stroke recording")] {
+        let mut next = (*h.snap).clone();
+        next.recording_button = layer_ui::snapshot::RecordingButton { phase, saving };
+        let frame = h.with_snapshot(Arc::new(next));
+        let tree = h.tree();
+        let (updated, button) = tree.req("stroke-recording");
+        assert_eq!(id, updated);
+        assert_eq!(button.label(), Some(text));
+        assert_eq!(button.is_disabled(), saving);
+        assert!(frame.scene.text_runs_in_view().any(|(run, _)| run.text.as_ref() == text));
+        assert_eq!(clicked(h.click(id)), !saving);
+    }
+}
+
+#[test]
+fn mounted_stats_recording_label_follows_workspace_language_in_ink_and_accessibility() {
+    use layer_ui::snapshot::RecordingPhase;
+    let mut h = A11yHarness::windows();
+    p6_show_panel(&mut h.session, Panel::Stats);
+    h.session.set_localization(layer_ui::Localizer::shared(layer_ui::UiLanguage::French));
+    h.sync(vec![]);
+    for (phase, expected) in [(RecordingPhase::Idle, "Commencer l’enregistrement des traits"),
+        (RecordingPhase::Recording, "Arrêter l’enregistrement des traits"), (RecordingPhase::Ready, "Enregistrer les traits")] {
+        let mut next = (*h.snap).clone();
+        next.recording_button = layer_ui::snapshot::RecordingButton { phase, saving: false };
+        let frame = h.with_snapshot(Arc::new(next));
+        assert_eq!(h.tree().invocable("stroke-recording").1.label(), Some(expected));
+        assert!(frame.scene.text_runs_in_view().any(|(run, _)| run.text.as_ref() == expected));
+    }
+}
+
+#[test]
 fn mounted_stats_receive_a_late_renderer_sample_without_layout_changes_and_settle() {
     let mut h = A11yHarness::windows();
     let mut hidden = (*h.snap).clone();
@@ -7185,7 +7233,7 @@ fn control_button_inventory_bounds_match_exact_kit_painted_text_bounds() {
     let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
     let mut host = WorkspaceHost::new();
     host.update_snapshot(snap, 0);
-    let (_built, inv) = host.build_scene_with_inventory(viewport, 1.0, Some(true), 0);
+    let (built, inv) = host.build_scene_with_inventory(viewport, 1.0, Some(true), 0);
 
     let stats_inv = inv.panels.get("Stats").expect("Stats panel inventory");
     let btn_rect = stats_inv
@@ -7207,21 +7255,16 @@ fn control_button_inventory_bounds_match_exact_kit_painted_text_bounds() {
         .expect("control button text run inside button")
         .rect;
 
-    let style = ctk::ButtonCatalog::button_style(
-        &layer_ui_kit::CapyTheme::dark_default(),
-        layer_ui_kit::CapyButton::AccentToggle,
-        ctk::SurfaceTone::Opaque,
-        ctk::Interaction::NONE,
-    );
-    let pad = style.pad_x;
-    let expected_x = btn_rect[0] + pad;
-    let expected_w = (btn_rect[2] - pad * 2.0).max(0.0);
-    assert!((text_rect[0] - expected_x).abs() < 0.01, "text x {:?} vs kit {:?}", text_rect, expected_x);
-    assert!((text_rect[2] - expected_w).abs() < 0.01, "text w {:?} vs kit {:?}", text_rect, expected_w);
-    assert!(
-        (text_rect[3] - style.text.line_height).abs() < 0.01,
-        "text h {:?} vs kit line_height {:?}", text_rect, style.text.line_height
-    );
+    let label = "Start stroke recording";
+    let (text, painted) = built.scene.text_runs_in_view().find(|(text, _)| text.text.as_ref() == label).unwrap();
+    assert_eq!(text.font_weight, 700.);
+    assert_eq!(text_rect, painted.to_array());
+    let pad = layer_ui::PANEL_CONTROL_METRICS.field_padding;
+    let natural = ctk::style::text_measure::with_shared_measurer(|m| m.measure(
+        ctk_scene::TextMeasureRequest::new(label, ctk_scene::TextStyle::new(text.font_size).with_weight(text.font_weight))).width);
+    assert!((btn_rect[2] - natural - 2. * pad).abs() < 0.01);
+    assert!((text_rect[0] - btn_rect[0] - pad).abs() < 0.01);
+    assert!((btn_rect[2] - text_rect[2] - 2. * pad).abs() < 0.01);
 }
 
 #[test]

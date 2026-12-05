@@ -308,6 +308,8 @@ struct HeadlessHostServices {
 }
 
 impl HostServices for HeadlessHostServices {
+    fn choose_save_file(&self, _: &str, _: &str) -> Result<Option<PathBuf>, String> { Ok(None) }
+
     fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform {
         layer_linux_common::canvas::platform()
     }

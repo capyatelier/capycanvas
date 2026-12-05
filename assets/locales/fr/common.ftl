@@ -641,6 +641,8 @@ native-color-stroke-recording-compression-failed = La compression de l’enregis
 
 native-color-stroke-recording-save-failed = Impossible de sauvegarder l’enregistrement des traits.
 
+native-color-start-stroke-recording = Commencer l’enregistrement des traits
+native-color-stop-stroke-recording = Arrêter l’enregistrement des traits
 native-color-save-stroke-recording = Enregistrer les traits
 
 

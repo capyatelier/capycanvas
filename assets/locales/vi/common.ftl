@@ -632,6 +632,8 @@ native-color-stroke-recording-compression-failed = Không thể nén bản ghi
 
 native-color-stroke-recording-save-failed = Không thể lưu bản ghi nét vẽ.
 
+native-color-start-stroke-recording = Bắt đầu ghi nét vẽ
+native-color-stop-stroke-recording = Dừng ghi nét vẽ
 native-color-save-stroke-recording = Lưu bản ghi nét vẽ
 
 

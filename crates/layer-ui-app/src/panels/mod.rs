@@ -44,7 +44,7 @@ pub enum SessionCommand {
     Ui(UiAction), Proof(ProofAction),
     SelectDrawingTab(String), CloseDrawingTab(String),
     ReorderDrawingTab { id: String, before_id: Option<String> },
-    RestartCanvas,
+    StrokeRecording, RestartCanvas,
     CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool),
 }
 
@@ -509,6 +509,9 @@ impl PanelModule for StandardPanel {
         }
     }
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
+        if self.panel == Panel::Stats && matches!(event, PanelEvent::Activate { part: PanelPart::LocalButton { key }, .. } if *key == stats::recording_key()) {
+            return Update::intent(AppIntent::Session(SessionCommand::StrokeRecording));
+        }
         dispatch_standard_panel_event(self.scroll.as_mut(), self.sliders.as_mut(), event)
     }
 }

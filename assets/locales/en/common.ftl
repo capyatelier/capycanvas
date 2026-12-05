@@ -638,6 +638,8 @@ native-color-stroke-recording-compression-failed = Recording compression failed
 
 native-color-stroke-recording-save-failed = Could not save the stroke recording.
 
+native-color-start-stroke-recording = Start stroke recording
+native-color-stop-stroke-recording = Stop stroke recording
 native-color-save-stroke-recording = Save stroke recording
 
 

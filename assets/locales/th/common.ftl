@@ -408,6 +408,8 @@ native-color-stroke-recording-compression-failed = บีบอัดการ�
 
 native-color-stroke-recording-save-failed = จัดเก็บการบันทึกเส้นวาดไม่สำเร็จ
 
+native-color-start-stroke-recording = เริ่มบันทึกเส้นวาด
+native-color-stop-stroke-recording = หยุดบันทึกเส้นวาด
 native-color-save-stroke-recording = บันทึกเส้นวาดลงไฟล์
 
 

@@ -632,6 +632,8 @@ native-color-stroke-recording-compression-failed = Не удалось сжат�
 
 native-color-stroke-recording-save-failed = Не удалось сохранить запись штрихов.
 
+native-color-start-stroke-recording = Начать запись штрихов
+native-color-stop-stroke-recording = Остановить запись штрихов
 native-color-save-stroke-recording = Сохранить запись штрихов
 
 

@@ -2189,6 +2189,7 @@ dependencies = [
  "layer-ui-app",
  "layer-ui-driver",
  "layer-ui-owner",
+ "percent-encoding",
  "pollster",
  "serde_json",
  "zbus",
@@ -3079,6 +3080,12 @@ name = "pastey"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35fb2e5f958ec131621fdd531e9fc186ed768cbe395337403ae56c17a74c68ec"
+
+[[package]]
+name = "percent-encoding"
+version = "2.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "phf"

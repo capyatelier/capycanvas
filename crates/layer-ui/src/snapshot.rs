@@ -9,6 +9,7 @@ use crate::{
     UiChange, UiSession, UiState, WorkspaceChoice, WorkspaceState, WorkspaceUpdate, regions,
 };
 use std::sync::Arc;
+pub use layer_engine::recording::RecordingPhase;
 
 type ToolbarTiles = std::collections::HashMap<(crate::Panel, u32), crate::TileView>;
 
@@ -130,6 +131,12 @@ struct PrintProofInputs {
     language: crate::UiLanguage,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RecordingButton {
+    pub phase: RecordingPhase,
+    pub saving: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct UiSnapshot {
     pub revision: u64,
@@ -170,6 +177,7 @@ pub struct UiSnapshot {
     pub layer_context_receipt: Option<Arc<crate::LayerContextReceipt>>,
     pub layout_input: Arc<crate::LayoutResolveInput<'static>>,
     pub stats: Arc<Option<crate::StatsView>>,
+    pub recording_button: RecordingButton,
     pub application_menus: Arc<[(crate::ApplicationMenu, crate::ContextMenu)]>,
     pub header_items: Arc<[crate::HeaderItemView]>,
     toolbar_tiles: Arc<ToolbarTiles>,
@@ -370,6 +378,7 @@ impl UiSnapshot {
                     .with_phone(state.phone.clone()),
             ),
             stats: Arc::new(None),
+            recording_button: RecordingButton::default(),
             application_menus: Arc::from([]),
             header_items: Arc::from([]),
             toolbar_tiles: Self::resolve_toolbar_tiles(state),
@@ -569,6 +578,7 @@ impl UiSnapshot {
                 Arc::clone(&self.layout_input)
             },
             stats: Arc::clone(&self.stats),
+            recording_button: self.recording_button,
             application_menus: Arc::clone(&self.application_menus),
             header_items: self.header_items.clone(),
             toolbar_tiles: if toolbar_context_changed || has(regions::LAYOUT | regions::COMMANDS | regions::BRUSH | regions::SETTINGS | regions::CUSTOMIZATION) {

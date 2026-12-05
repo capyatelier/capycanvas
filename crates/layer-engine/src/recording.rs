@@ -101,6 +101,24 @@ pub enum StopReason {
     Size,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RecordingPhase {
+    #[default]
+    Idle,
+    Recording,
+    Ready,
+}
+
+impl RecordingPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Start stroke recording",
+            Self::Recording => "Stop stroke recording",
+            Self::Ready => "Save stroke recording",
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Status {
     pub header: &'static str,
@@ -323,8 +341,19 @@ impl Recorder {
         );
         self.reason = Some(reason);
     }
-    pub fn status(&mut self) -> Status {
+    pub fn time_remaining(&mut self) -> Option<std::time::Duration> {
         self.live();
+        self.started.map(|start| std::time::Duration::from_secs(MAX_DURATION_SECS).saturating_sub(start.elapsed()))
+    }
+
+    pub fn phase(&mut self) -> RecordingPhase {
+        if self.live() { RecordingPhase::Recording }
+        else if self.reason.is_some() { RecordingPhase::Ready }
+        else { RecordingPhase::Idle }
+    }
+
+    pub fn status(&mut self) -> Status {
+        let phase = self.phase();
         Status {
             header: std::str::from_utf8(MAGIC).unwrap(),
             recording: self.started.is_some(),
@@ -335,13 +364,7 @@ impl Recorder {
             bytes: self.data.len(),
             raw_events: self.raw_events,
             reason: self.reason,
-            label: if self.started.is_some() {
-                "Stop stroke recording"
-            } else if self.reason.is_some() {
-                "Save stroke recording"
-            } else {
-                "Start stroke recording"
-            },
+            label: phase.label(),
         }
     }
     /// Retained until successful delivery; cancelling a chooser never loses data.

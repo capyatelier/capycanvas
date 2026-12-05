@@ -415,6 +415,8 @@ native-color-stroke-recording-compression-failed = Impossibile comprimere la reg
 
 native-color-stroke-recording-save-failed = Non è stato possibile salvare la registrazione dei tratti.
 
+native-color-start-stroke-recording = Avvia registrazione dei tratti
+native-color-stop-stroke-recording = Interrompi registrazione dei tratti
 native-color-save-stroke-recording = Salva registrazione dei tratti
 
 

@@ -43,6 +43,9 @@ pub struct PreparedProof {
     pub result: Result<Arc<layer_color::ProofLut>, layer_ui::ColorFeatureError>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecordingDelivery { Saved, Cancelled }
+
 pub enum OwnerMsg {
     SystemStatus(layer_ui_kit::components::header::SystemStatus),
     WindowControlOrder(ctk::WindowControlOrder),
@@ -119,6 +122,8 @@ pub enum OwnerMsg {
     CloseDrawingTab(String),
     ReorderDrawingTab { id: String, before_id: Option<String> },
     DrawingTabOrderHistory { redo: bool },
+    StrokeRecording,
+    StrokeRecordingDelivered(Result<RecordingDelivery, String>),
     RestartCanvas,
     #[cfg(any(test, feature = "test-support"))]
     InjectStallMs(u64),

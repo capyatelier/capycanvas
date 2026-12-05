@@ -214,6 +214,7 @@ impl ChromePublisher {
 pub type CapyUiMsg = UiMsg<UiSnapshot, CapyUiEvent>;
 
 pub trait HostServices: Send + Sync + 'static {
+    fn choose_save_file(&self, title: &str, suggested_name: &str) -> Result<Option<PathBuf>, String>;
     fn init_process(&self) {}
     fn preferred_ui_font(&self) -> Option<String> { None }
     fn platform(&self) -> layer_ui::Platform {
@@ -783,6 +784,7 @@ impl CapyCtkApp {
             SessionCommand::SelectDrawingTab(id) => OwnerMsg::SelectDrawingTab(id),
             SessionCommand::CloseDrawingTab(id) => OwnerMsg::CloseDrawingTab(id),
             SessionCommand::ReorderDrawingTab { id, before_id } => OwnerMsg::ReorderDrawingTab { id, before_id },
+            SessionCommand::StrokeRecording => OwnerMsg::StrokeRecording,
             SessionCommand::RestartCanvas => OwnerMsg::RestartCanvas,
             SessionCommand::CloseConfirm(id, decision) => OwnerMsg::RespondDocumentClose { id, decision, reply: None },
             SessionCommand::WorkspaceCloseRecovery(discard) => OwnerMsg::RespondWorkspaceCloseRecovery { discard },

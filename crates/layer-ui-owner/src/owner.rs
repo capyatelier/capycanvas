@@ -554,6 +554,7 @@ struct OwnerRuntime {
     pixel_work: PixelWorker,
     proof: crate::proof_work::ProofWork,
     waveform: crate::waveform::WaveformUpload,
+    recording: crate::stroke_recording::RecordingWork,
     measurement_generation: u64,
     last_measure_style: Option<(i32, bool)>,
     last_panel_batch: Option<layer_ui::PanelMeasurementBatch>,
@@ -1212,6 +1213,16 @@ impl OwnerRuntime {
                 }
             }
         }
+    }
+
+    fn publish_recording(&mut self, result: Result<(), String>) {
+        let mut regions = 0;
+        if let Err(error) = result {
+            self.session.notify_window(error);
+            regions = layer_ui::regions::HOST;
+        }
+        self.snapshot.recording_button = self.recording.view();
+        self.publish_snapshot(UiChange { revision: self.session.state().revision, regions, ..Default::default() }, SnapshotSource::Action);
     }
 
     fn sync_tabs_snapshot(&mut self, snap: &mut UiSnapshot) {
@@ -2380,6 +2391,7 @@ impl OwnerRuntime {
             self.action_seq,
         );
         snap.display_headroom = self.session.renderer_mut().display_headroom;
+        snap.recording_button = self.snapshot.recording_button;
         self.sync_tabs_snapshot(&mut snap);
         self.snapshot = snap;
         let _ = self.sync_host_measurements();
@@ -2857,6 +2869,7 @@ impl OwnerRuntime {
             proof: crate::proof_work::ProofWork::new(pixel_work.clone(), owner_tx.clone()),
             pixel_work,
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
+            recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone()),
             measurement_generation: 0,
             last_measure_style: None,
             last_panel_batch: None,
@@ -3262,6 +3275,16 @@ impl OwnerLoopState {
                     *immediate_expedite = true;
                 }
             }
+            OwnerMsg::StrokeRecording => {
+                let now = self.rt.now_ns();
+                let result = self.rt.recording.click(self.rt.session.engine().recording.clone(),
+                    now, self.rt.services.clone(), &self.rt.localization);
+                self.rt.publish_recording(result);
+            }
+            OwnerMsg::StrokeRecordingDelivered(result) => {
+                let result = self.rt.recording.delivered(result);
+                self.rt.publish_recording(result);
+            }
             OwnerMsg::RestartCanvas => {
                 if let Err(err) = self.rt.restart_canvas(inbox) {
                     self.rt.surface_host_error(err);
@@ -3501,6 +3524,15 @@ impl ModelApp for OwnerLoopState {
                 }
             }
             next.at(self.next_stats_sample_ns);
+        }
+        if let Some(deadline) = self.rt.recording.deadline() {
+            if now_wait >= deadline || self.rt.recording.stopped() {
+                let result = self.rt.recording.check_limit(now_wait, self.rt.services.clone(), &self.rt.localization);
+                self.rt.publish_recording(result);
+                if let Some(remaining) = self.rt.recording.deadline() { next.at(remaining); }
+            } else {
+                next.at(deadline);
+            }
         }
         if let Some(deadline) = self.rt.filter_previews.deadline() { next.at(deadline); }
         next
@@ -4935,6 +4967,80 @@ mod tests {
         assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead, pace.timer_armed), (expected + period, Some(period * 3 / 4), true));
         assert!(pace.should_render(&clock, Demand::Animate, ctx(expected + 1_000_000), true, &mut expedite));
         assert!(expedite);
+    }
+
+    #[test]
+    fn stroke_recording_save_is_single_flight_keeps_its_origin_and_retries_after_cancel_and_write_failure() {
+        use crate::{owner_state::RecordingDelivery, stroke_recording::RecordingWork};
+        use layer_engine::recording::{Record, Recording, RecordingPhase};
+        struct Chooser(mpsc::Sender<std::thread::ThreadId>, std::sync::Mutex<mpsc::Receiver<Option<PathBuf>>>);
+        impl HostServices for Chooser {
+            fn choose_save_file(&self, title: &str, name: &str) -> Result<Option<PathBuf>, String> {
+                assert_eq!((title, name), ("Save stroke recording", "stroke-recording.capystrokes"));
+                self.0.send(std::thread::current().id()).unwrap();
+                Ok(self.1.lock().unwrap().recv().unwrap())
+            }
+            fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform { unreachable!() }
+            fn workspaces_dir(&self) -> Option<PathBuf> { None }
+            fn import_photo(&self, _: &Path, _: layer_ui::PhotoOpenPolicy, _: &Localizer) -> Result<(layer_core::Document, Option<DocumentLocation>), String> { unreachable!() }
+        }
+        struct Waker;
+        impl LoopWaker for Waker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        let (owner, messages) = owner_channel(Arc::new(Waker));
+        let mut button = RecordingWork::new(owner);
+        let (requests, opened) = mpsc::channel();
+        let (choices, answers) = mpsc::channel();
+        let service = Arc::new(Chooser(requests, std::sync::Mutex::new(answers)));
+        let loc = Localizer::shared(UiLanguage::English);
+        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, loc.clone()).unwrap();
+        session.set_viewport([1200., 800.], [1200, 800]).unwrap();
+        session.frame(0, 0).unwrap();
+        let origin = session.engine().recording.clone();
+        let other = Recording::default();
+        let trigger = |button: &mut RecordingWork, current: &Recording| button.click(current.clone(), 0, service.clone(), &loc).unwrap();
+        trigger(&mut button, &origin);
+        assert_eq!(button.view().phase, RecordingPhase::Recording);
+        assert!(button.deadline().is_some());
+        let [x, y, w, h] = session.state().camera.work_area;
+        for (i, phase) in [PenPhase::Down, PenPhase::Move, PenPhase::Up].into_iter().enumerate() {
+            let time = (1 + i as u64) * 16_000_000;
+            session.pen(PenEvent { device_id: 1, sequence: i as u64 + 1, timestamp_ns: time,
+                view_revision: session.state().camera.revision, surface_position: Point { x: x + w * 0.5 + i as f32 * 4., y: y + h * 0.5 },
+                pressure: 1., tilt_radians: [0.; 2], twist_radians: 0., distance: 0., phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY });
+            session.frame(time, time).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("capy-recording-{}", layer_core::PortableId::random()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("Pen sample.capystrokes");
+        std::fs::write(&file, b"old recording").unwrap();
+        other.lock().unwrap().start("another-window").unwrap();
+        other.lock().unwrap().stop(layer_engine::recording::StopReason::Manual);
+        let wait = Duration::from_secs(5);
+        for choice in [None, Some(dir.clone()), Some(file.clone())] {
+            trigger(&mut button, &other);
+            assert_ne!(opened.recv_timeout(wait).unwrap(), std::thread::current().id());
+            assert_eq!(button.view().phase, RecordingPhase::Ready);
+            assert!(button.view().saving);
+            assert!(button.deadline().is_none());
+            trigger(&mut button, &other);
+            let canceled = choice.is_none();
+            let success = choice.as_ref() == Some(&file);
+            choices.send(choice).unwrap();
+            let OwnerMsg::StrokeRecordingDelivered(result) = messages.recv_timeout(wait).unwrap() else { panic!("unexpected owner event") };
+            assert_eq!(result.is_ok(), canceled || success);
+            if canceled { assert_eq!(result, Ok(RecordingDelivery::Cancelled)); }
+            assert!(opened.try_recv().is_err());
+            assert_eq!(button.delivered(result).is_ok(), canceled || success);
+            assert!(!button.view().saving);
+            assert!(other.lock().unwrap().status().ready);
+            assert_eq!(origin.lock().unwrap().status().ready, !success);
+        }
+        let records = layer_engine::recording::read(std::fs::File::open(&file).unwrap()).unwrap();
+        assert_eq!(records.iter().filter(|r| matches!(r, Record::Raw { .. })).count(), 3);
+        assert!(records.iter().any(|r| matches!(r, Record::Begin { .. })));
+        assert!(records.iter().any(|r| matches!(r, Record::Predictor(_))));
+        assert_eq!(button.view().phase, RecordingPhase::Idle);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

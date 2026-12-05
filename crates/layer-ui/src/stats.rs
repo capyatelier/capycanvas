@@ -2,6 +2,16 @@
 use crate::{byte_share, byte_size, Chip, FluentArgs, Localizer, Meter, MeterRow, MeterSection, MessageId, Tip};
 use layer_render::{MemoryPeak, MemoryPool, ProcessMemoryKind, RendererTelemetry};
 use serde::Serialize;
+use layer_engine::recording::RecordingPhase;
+
+pub fn stroke_recording_label(phase: RecordingPhase, loc: &Localizer) -> std::sync::Arc<str> {
+    loc.text(match phase {
+        RecordingPhase::Idle => MessageId::NATIVE_COLOR_START_STROKE_RECORDING,
+        RecordingPhase::Recording => MessageId::NATIVE_COLOR_STOP_STROKE_RECORDING,
+        RecordingPhase::Ready => MessageId::NATIVE_COLOR_SAVE_STROKE_RECORDING,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StatRow {
     pub label: String,

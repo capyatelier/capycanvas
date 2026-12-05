@@ -639,6 +639,8 @@ native-color-stroke-recording-compression-failed = Die Aufzeichnung konnte nicht
 
 native-color-stroke-recording-save-failed = Die Strichaufzeichnung konnte nicht gespeichert werden.
 
+native-color-start-stroke-recording = Strichaufzeichnung starten
+native-color-stop-stroke-recording = Strichaufzeichnung stoppen
 native-color-save-stroke-recording = Strichaufzeichnung speichern
 
 

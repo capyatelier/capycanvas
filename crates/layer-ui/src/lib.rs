@@ -191,7 +191,7 @@ pub use session::{
     FilterLoadState, FilterPickerAction, FilterPickerState, LayerPropertiesView, PropertyDisclosure, LayerDrawerSizing,
     MAX_NEW_DOCUMENT_DIMENSION, LayerPaper, PaperPickerView, PaperTileView, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, new_drawing, new_document_spec,
 };
-pub use stats::{StatRow, StatsView};
+pub use stats::{StatRow, StatsView, stroke_recording_label};
 
 pub use camera::{Camera, MAX_ZOOM, MIN_ZOOM, TouchGesture};
 pub use cursor::{BrushOutline, CanvasCursor, CursorShape};

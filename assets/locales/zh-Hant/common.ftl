@@ -456,6 +456,8 @@ native-color-stroke-recording-compression-failed = 錄製壓縮失敗
 
 native-color-stroke-recording-save-failed = 無法儲存筆畫錄製檔。
 
+native-color-start-stroke-recording = 開始錄製筆畫
+native-color-stop-stroke-recording = 停止錄製筆畫
 native-color-save-stroke-recording = 儲存筆畫錄製
 
 
