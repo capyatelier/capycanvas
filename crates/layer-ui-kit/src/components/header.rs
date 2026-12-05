@@ -698,7 +698,7 @@ pub struct HeaderToolTileSpec<'a> {
     pub glyph: ControlGlyph<'a>,
     pub icon_size: f32,
     pub state: Interaction,
-    pub drawer_open: bool,
+    pub drawer_source: Option<layer_ui::DrawerSource>,
     pub group_marker_content: Option<Rect>,
 }
 
@@ -709,15 +709,11 @@ pub fn paint_header_tool_tile<T, O>(
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
     let r = spec.rect.height * 0.5;
-    let radii = if spec.drawer_open {
-        Radii::new(r, r, 0.0, 0.0)
-    } else {
-        Radii::uniform(r)
-    };
+    let radii = Radii::uniform(r).squared(spec.drawer_source.map_or([false; 4], |s| s.corners(crate::theme::rect_to_bounds(spec.rect))));
     let style = theme.button_style(CapyButton::Header, ctx.tone, spec.state);
     let base_fill = if spec.state.is_selected() {
         c.header_selection
-    } else if spec.drawer_open {
+    } else if spec.drawer_source.is_some() {
         c.open_tile_glass
     } else {
         Color::TRANSPARENT
@@ -1427,7 +1423,7 @@ mod tests {
                 let colors = ColorPair::new(&Default::default(), 1., Default::default());
                 for (y, state) in [(48., Interaction::SELECTED), (90., Interaction::DISABLED)] {
                     let rect = Rect::new(6., y, 36., 36.);
-                    let tile = ToolbarButton { rect, style: layer_ui::TileStyle::Small.into(), state, drawer_edge: None };
+                    let tile = ToolbarButton { rect, style: layer_ui::TileStyle::Small.into(), state, drawer_source: None };
                     tile.paint(ctx, &theme, &choice, colors, |_, r, name| {
                         if name == Some("layer-tool-group-symbolic") { inventory.push(r); }
                     });

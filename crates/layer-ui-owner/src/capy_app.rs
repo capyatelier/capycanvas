@@ -163,6 +163,27 @@ pub type CapySharedState = SharedState<UiSnapshot>;
 pub struct ScaledStillBackdrops {
     pub scale: f32,
     pub rects: Vec<StillBackdropRect>,
+    triangles: Vec<BackdropRegion>,
+}
+
+impl ScaledStillBackdrops {
+    fn from_scene(scale: f32, rects: Vec<StillBackdropRect>, scene: &SceneTransaction) -> Self {
+        let mut triangles = Vec::new();
+        for command in &scene.display_list.commands {
+            let ctk_scene::DrawCmd::GlassPath { origin, backdrop: Some(mesh), transform, effect, .. } = command else { continue };
+            if scene.effects.effective_opacity(*effect) <= 0. { continue; }
+            let origin = scene.transforms.transform_rect(*transform, Rect::new(origin[0], origin[1], 0., 0.));
+            let factors = scene.transforms.world_scale(*transform);
+            triangles.extend(mesh.iter().map(|t| {
+                let points = std::array::from_fn(|i| {
+                    let axis = i % 2;
+                    ([origin.x, origin.y][axis] + t.points[i] * factors[axis]) * scale
+                });
+                BackdropRegion::triangle(points, t.exterior)
+            }));
+        }
+        Self { scale, rects, triangles }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,6 +199,7 @@ impl ChromePixels {
     fn is_reposition(&self, next: &Self) -> bool {
         let same_size = |a: Rect, b: Rect| a.width == b.width && a.height == b.height;
         self.surround == next.surround && self.blur == next.blur && self.full_cache == next.full_cache
+            && self.backdrops.triangles == next.backdrops.triangles
             && self.backdrops.scale == next.backdrops.scale && self.backdrops.rects.len() == next.backdrops.rects.len()
             && self.backdrops.rects.iter().zip(&next.backdrops.rects).all(|(a, b)| same_size(a.rect, b.rect) && a.radii == b.radii)
             && self.overviews.len() == next.overviews.len() && self.overviews.iter().zip(&next.overviews).all(|(a, b)|
@@ -323,6 +345,7 @@ pub fn to_backdrop_regions(backdrops: &ScaledStillBackdrops) -> Vec<BackdropRegi
                 BackdropRegion::SQUIRCLE,
             )
         })
+        .chain(backdrops.triangles.iter().copied())
         .collect()
 }
 
@@ -1292,7 +1315,7 @@ impl CtkApp for CapyCtkApp {
             let dark = self.env_dark_override.unwrap_or(snap.settings.theme == layer_ui::Theme::Dark);
             let palette = snap.settings.palette_for(if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light });
             self.chrome.publish(ChromePixels {
-                backdrops: ScaledStillBackdrops { scale, rects: built.still_backdrops },
+                backdrops: ScaledStillBackdrops::from_scene(scale, built.still_backdrops, &built.scene),
                 full_cache: built.need_full_cache,
                 surround: palette.surround_linear,
                 blur: palette.glass.blur,
@@ -1345,6 +1368,33 @@ mod tests {
     use ctk_runtime::ui::OutcomeOp;
     use layer_ui::CloseDecision;
     use super::*;
+
+    #[test]
+    fn baked_glass_path_keeps_the_gap_after_fractional_presentation() {
+        use ctk_scene::{DisplayList, DrawCmd, EffectId, GlassMode, Size, TransformId, TransformTree};
+        use ctk_scene::display::{MaskTriangle, PathMask};
+        let mut transforms = TransformTree::new();
+        let transform = transforms.push(Some(TransformId::ROOT), [7.25, 2.5], [1.5, 1.25]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(40., 40.), 1.25);
+        list.push(DrawCmd::GlassPath {
+            rect: Rect::new(2., 4., 8., 10.), origin: [2., 4.],
+            path: Arc::new(PathMask { fill: vec![], subtract: vec![] }),
+            backdrop: Some(Arc::from([
+                MaskTriangle { points: [0., 0., 8., 0., 0., 2.], exterior: 5 },
+                MaskTriangle { points: [0., 8., 8., 10., 0., 10.], exterior: 3 },
+            ])),
+            tint: [1.; 4], mode: GlassMode::StillContentBlur, transform, clip: None, effect: EffectId::ROOT,
+        });
+        let frame = SceneTransaction { display_list: Arc::new(list), transforms, clips: Default::default(),
+            effects: Default::default(), scrolls: Default::default(), hit_regions: Default::default(),
+            dirty_rects: vec![], full_redraw: true };
+        let regions = to_backdrop_regions(&ScaledStillBackdrops::from_scene(1.25, vec![], &frame));
+        assert_eq!(regions, [
+            BackdropRegion::triangle([12.8125, 9.375, 27.8125, 9.375, 12.8125, 12.5], 5),
+            BackdropRegion::triangle([12.8125, 21.875, 27.8125, 25., 12.8125, 25.], 3),
+        ]);
+    }
 
     #[test]
     fn tool_key_matches_gtk_identity_format() {

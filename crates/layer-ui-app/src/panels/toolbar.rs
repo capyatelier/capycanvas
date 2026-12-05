@@ -13,8 +13,7 @@ use layer_ui_kit::components::brush_slider::{
     toolbar_binding_value,
 };
 use layer_ui_kit::components::controls::{
-    ToolbarButton, is_toolbar_tile_drawer_open, paint_toolbar_divider, place_tool_options,
-    toolbar_open_drawer_edge,
+    ToolbarButton, paint_toolbar_divider, place_tool_options,
 };
 use layer_ui_kit::components::surface::panel_grip;
 
@@ -102,10 +101,6 @@ impl PanelModule for ToolbarPanel {
         let Some(tile_layout) = &group.tiles else { return };
         let Ok(config) = layout.panel(group.active) else { return };
         let pres = tile_layout.presentation;
-        let cust = &ctx.snapshot.customization;
-        let drawer_edge = toolbar_open_drawer_edge(
-            cust.drawer.as_ref(), &cust.column_drawers, group.active, group.axis, group.bounds, body,
-        );
         let mut preview_target = None;
         let colors = super::color::color_pair(ctx.snapshot, ctx.optimistic_sdr);
 
@@ -134,15 +129,14 @@ impl PanelModule for ToolbarPanel {
                 continue;
             }
             let Some(view) = ctx.snapshot.toolbar_tile(group.active, tile.id, tile.control) else { continue };
-            let tile_drawer_edge = drawer_edge.filter(|_| {
-                is_toolbar_tile_drawer_open(cust.drawer.as_ref(), &cust.column_drawers, group.active, tile.id)
-            });
+            let drawer_source = ctx.drawers.iter().find(|d| d.anchor == layer_ui::DrawerAnchor::Tile { panel: group.active, tile: tile.id })
+                .and_then(|d| d.source());
             let part = PanelPart::ToolbarTile { tile_id: tile.id, control: tile.control };
             let tile_node = ctx.scoped_node(toolbar_tile_node_id(group.active, tile.id));
             let state = ctx.interaction_for(&part, Some(tile_node))
                 .with(Interaction::SELECTED, view.choice.selected)
                 .with(Interaction::DISABLED, !view.enabled);
-            let button = ToolbarButton { rect: r, style: pres, state, drawer_edge: tile_drawer_edge };
+            let button = ToolbarButton { rect: r, style: pres, state, drawer_source };
             ctx.with_inventory(|paint, theme, record| button.paint(paint, theme, &view.choice, colors, record));
             bind_toolbar_tile(ctx, group.active, r, tile.id, view);
         }

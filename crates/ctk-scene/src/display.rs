@@ -435,6 +435,23 @@ impl TextRun {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum PathSegment {
+    Move([f32; 2]), Line([f32; 2]), Cubic([[f32; 2]; 3]), Close,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathMask {
+    pub fill: Vec<PathSegment>,
+    pub subtract: Vec<PathSegment>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskTriangle {
+    pub points: [f32; 6],
+    pub exterior: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum DrawCmd {
     QuadSdf {
         rect: Rect,
@@ -471,6 +488,10 @@ pub enum DrawCmd {
         transform: TransformId,
         clip: Option<ClipId>,
         effect: EffectId,
+    },
+    GlassPath {
+        rect: Rect, origin: [f32; 2], path: Arc<PathMask>, backdrop: Option<Arc<[MaskTriangle]>>,
+        tint: [f32; 4], mode: GlassMode, transform: TransformId, clip: Option<ClipId>, effect: EffectId,
     },
     FillQuad(Box<FillQuad>),
     StrokeQuad {
@@ -576,6 +597,7 @@ impl DrawCmd {
             Self::QuadSdf { transform, clip, effect, .. }
             | Self::ShadowSdf { transform, clip, effect, .. }
             | Self::GlassPanel { transform, clip, effect, .. }
+            | Self::GlassPath { transform, clip, effect, .. }
             | Self::StrokeQuad { transform, clip, effect, .. }
             | Self::RingArc { transform, clip, effect, .. }
             | Self::GlassArc { transform, clip, effect, .. }
@@ -601,6 +623,7 @@ impl DrawCmd {
             Self::QuadSdf { rect, .. }
             | Self::StepArea { rect, .. }
             | Self::GlassPanel { rect, .. }
+            | Self::GlassPath { rect, .. }
             | Self::ConcaveFillet { rect, .. }
             | Self::Image { rect, .. }
             | Self::PunchHole { rect, .. } => *rect,

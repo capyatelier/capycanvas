@@ -300,20 +300,16 @@ impl DrawerConnection {
         shapes
     }
 }
-impl DrawerPlacement {
-    pub fn snapped(mut self, scale: f32) -> Self {
-        let snap=|b:Bounds| {let x=(b.x*scale).round()/scale;let y=(b.y*scale).round()/scale;
-            Bounds {x,y,width:((b.x+b.width)*scale).round()/scale-x,height:((b.y+b.height)*scale).round()/scale-y}};
-        let origin=self.bounds;self.bounds=snap(origin);self.anchor=snap(self.anchor);
-        for column in &mut self.columns {
-            let b=snap(Bounds {x:origin.x+column.x,y:origin.y+column.y,..*column});
-            *column=Bounds {x:b.x-self.bounds.x,y:b.y-self.bounds.y,..b};
-        }
-        self
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawerSource {
+    pub anchor: Bounds,
+    pub direction: Edge,
+}
+
+impl DrawerSource {
     /// Ancestor clipping must not round off a tile's connected corners.
     /// Only flatten container corners whose rounding reaches the originating tile.
-    pub fn source_corners(&self, container: Bounds) -> [bool; 4] {
+    pub fn corners(&self, container: Bounds) -> [bool; 4] {
         let a = self.anchor;
         let b = container;
         let [reach_x, reach_y] = match self.direction {
@@ -339,6 +335,21 @@ impl DrawerPlacement {
                 && corners[i][1] >= a.y - reach_y
                 && corners[i][1] <= a.y + a.height + reach_y
         })
+    }
+}
+
+impl DrawerPlacement {
+    pub fn snapped(mut self, scale: f32) -> Self {
+        let snap = |b: Bounds| b.snapped(scale);
+        let origin=self.bounds;self.bounds=snap(origin);self.anchor=snap(self.anchor);
+        for column in &mut self.columns {
+            let b=snap(Bounds {x:origin.x+column.x,y:origin.y+column.y,..*column});
+            *column=Bounds {x:b.x-self.bounds.x,y:b.y-self.bounds.y,..b};
+        }
+        self
+    }
+    pub fn source_corners(&self, container: Bounds) -> [bool; 4] {
+        DrawerSource { anchor: self.anchor, direction: self.direction }.corners(container)
     }
     pub fn connection(&self) -> Option<DrawerConnection> {
         if self.bounds.width <= 0. || self.bounds.height <= 0. { return None; }

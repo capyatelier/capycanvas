@@ -514,6 +514,7 @@ pub struct UiRenderer {
     quads: InstanceBatch<QuadInstance>,
     shadows: InstanceBatch<ShadowInstance>,
     glasses: InstanceBatch<GlassInstance>,
+    path_masks: crate::path_mask::PathMasks,
     fills: InstanceBatch<FillInstance>,
     strokes: InstanceBatch<StrokeInstance>,
     concaves: InstanceBatch<ConcaveInstance>,
@@ -666,6 +667,7 @@ impl UiRenderer {
             quads,
             shadows,
             glasses,
+            path_masks: Default::default(),
             fills,
             strokes,
             concaves,
@@ -2039,6 +2041,24 @@ impl UiRenderer {
                     self.push_batch(PipelineKind::ShadowSdf, 0, start, 1, px_rect);
                 }
 
+                DrawCmd::GlassPath { rect, origin, path, tint, mode, transform, clip, effect, .. } => {
+                    let world = tx.transforms.transform_rect(*transform, *rect).scale(scale);
+                    let Some((clip_rect, clip_radii, visible)) = self.prepare_item_clip(
+                        cmd_idx, *clip, world, world.expand(1.), target_extent, damage_cull) else { continue };
+                    let origin = tx.transforms.transform_rect(*transform, Rect::new(origin[0], origin[1], 0., 0.)).scale(scale);
+                    let factors = tx.transforms.world_scale(*transform).map(|v| v * scale);
+                    let crop = Rect::new(visible.x as f32, visible.y as f32, visible.width as f32, visible.height as f32);
+                    let spans = self.path_masks.spans(path, crop, [origin.x,origin.y], factors);
+                    let start = self.glasses.len() as u32;
+                    let opacity = tx.effects.effective_opacity(*effect);
+                    let blur = f32::from(*mode == GlassMode::MovingOwnsBlur && has_backdrop);
+                    for &(bounds, coverage) in spans.iter() {
+                        self.glasses.push(GlassInstance { bounds: bounds.translate(crop.x,crop.y).to_array(),
+                            radii: [0.; 4], tint: *tint, border_color: [0.; 4], clip_rect, clip_radii,
+                            params: [0., blur, opacity * coverage, 0.] });
+                    }
+                    if !spans.is_empty() { self.push_batch(PipelineKind::Glass, 0, start, spans.len() as u32, visible); }
+                }
                 DrawCmd::GlassPanel {
                     rect,
                     radii,

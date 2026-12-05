@@ -10,8 +10,7 @@ use ctk_scene::{
 use layer_core::color::RgbSpace;
 use layer_core::{ColorMixSpace, GradientDefinition};
 use layer_ui::{
-    Axis, Bounds, CommandId, CommandState, ContentDrawer,
-    DrawerAnchor, Edge, Localizer, PANEL_CONTROL_METRICS, Panel, PropertyControl,
+    Axis, CommandId, CommandState, Localizer, PANEL_CONTROL_METRICS, Panel, PropertyControl,
     TOOL_PREVIEW_METRICS, TOOLBAR_DIVIDER_INSET, TRANSPARENCY_CHECKER_CELL, ToolActionGroup,
     ToolActionRow, ToolOption, ToolOptionsStyle, ToolSetItem, ToolSetPresentation, ToolSetting,
     ToolSettingAction, ToolbarControl,
@@ -198,26 +197,19 @@ impl PanelIcon {
     }
 }
 
-pub fn drawer_origin_radii(radius: f32, edge: Edge) -> Radii {
-    match edge {
-        Edge::Right => Radii::new(radius, 0.0, 0.0, radius),
-        Edge::Left => Radii::new(0.0, radius, radius, 0.0),
-        Edge::Bottom => Radii::new(radius, radius, 0.0, 0.0),
-        Edge::Top => Radii::new(0.0, 0.0, radius, radius),
-    }
-}
-
 fn paint_tile_surface<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     rect: Rect,
     radius: f32,
     state: Interaction,
-    drawer_edge: Option<Edge>,
+    drawer_source: Option<layer_ui::DrawerSource>,
 ) {
-    if let Some(edge) = drawer_edge && !state.contains(Interaction::SELECTED) {
-        let fill = theme.state_tint(theme.palette.open_tile_glass, state, 0.08, 0.16);
-        let radii = drawer_origin_radii(radius.min(rect.width.min(rect.height) * 0.5), edge);
+    if let Some(source) = drawer_source {
+        let fill = if state.is_selected() {
+            ctk::ButtonCatalog::button_style(theme, CapyButton::Tile, ctx.tone, state).fill
+        } else { theme.state_tint(theme.palette.open_tile_glass, state, 0.08, 0.16) };
+        let radii = ctk::connected_radii(radius.min(rect.width.min(rect.height) * 0.5), source.corners(crate::theme::rect_to_bounds(rect)));
         ctx.declare(rect)
             .radii(radii)
             .fill(fill)
@@ -243,7 +235,7 @@ pub struct ToolbarButton {
     pub rect: Rect,
     pub style: layer_ui::TilePresentation,
     pub state: Interaction,
-    pub drawer_edge: Option<Edge>,
+    pub drawer_source: Option<layer_ui::DrawerSource>,
 }
 
 impl ToolbarButton {
@@ -252,7 +244,7 @@ impl ToolbarButton {
         colors: ColorPair, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
     ) {
         use super::ElementKind;
-        paint_tile_surface(ctx, theme, self.rect, self.style.tile_corner_radius, self.state, self.drawer_edge);
+        paint_tile_surface(ctx, theme, self.rect, self.style.tile_corner_radius, self.state, self.drawer_source);
         if choice.control == ToolbarControl::Color {
             let pair = colors.paint(ctx, theme, self.rect, self.style.tile_icon_size as f32, self.state);
             record(ElementKind::Button, self.rect, Some("color"));
@@ -1700,44 +1692,6 @@ pub(super) fn toolbar_number_label_width(label: &str, show_text: bool, m: &CapyM
     if show_text { measure_text_width_shared(label, m.typography.body).ceil() } else { m.icon.md }
 }
 
-pub fn is_toolbar_tile_drawer_open(
-    drawer: Option<&ContentDrawer>,
-    column_drawers: &[ContentDrawer],
-    panel: Panel,
-    tile_id: u32,
-) -> bool {
-    let matches_anchor = |a: &DrawerAnchor| {
-        matches!(a, DrawerAnchor::Tile { panel: p, tile: t } if *p == panel && *t == tile_id)
-    };
-    drawer.is_some_and(|d| matches_anchor(&d.anchor))
-        || column_drawers.iter().any(|d| matches_anchor(&d.anchor))
-}
-
-pub fn toolbar_open_drawer_edge(
-    drawer: Option<&ContentDrawer>,
-    column_drawers: &[ContentDrawer],
-    panel: Panel,
-    axis: Axis,
-    group_bounds: Bounds,
-    body: Rect,
-) -> Option<Edge> {
-    let has_any = drawer
-        .is_some_and(|d| matches!(d.anchor, DrawerAnchor::Tile { panel: p, .. } if p == panel))
-        || column_drawers
-            .iter()
-            .any(|d| matches!(d.anchor, DrawerAnchor::Tile { panel: p, .. } if p == panel));
-    if !has_any {
-        return None;
-    }
-    Some(if axis == Axis::Vertical {
-        if group_bounds.x < body.width * 2.0 { Edge::Right } else { Edge::Left }
-    } else if group_bounds.y < body.height * 2.0 {
-        Edge::Bottom
-    } else {
-        Edge::Top
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1818,7 +1772,7 @@ mod tests {
         let paint_pair = |background_active: bool, foreground: [f32; 4], headroom: f32| {
             capture([100.0, 100.0], |ctx| {
                 let pair = ToolbarButton { rect: Rect::new(4.0, 4.0, 36.0, 36.0),
-                    style: layer_ui::TileStyle::Small.into(), state: Interaction::NONE, drawer_edge: None };
+                    style: layer_ui::TileStyle::Small.into(), state: Interaction::NONE, drawer_source: None };
                 let mut colors = layer_ui::ColorState::default();
                 colors.foreground = layer_core::color::RgbColor::new(RgbSpace::Srgb, foreground).unwrap();
                 colors.background = layer_core::color::RgbColor::new(RgbSpace::Srgb, bg).unwrap();
@@ -1924,7 +1878,7 @@ mod tests {
                     let (_, commands) = capture_at_scale([width, height], scale, |ctx| {
                         ToolbarButton {
                             rect: Rect::new(0., 0., width, height), style: style.into(),
-                            state: Interaction::NONE, drawer_edge: None,
+                            state: Interaction::NONE, drawer_source: None,
                         }.paint(ctx, &theme, &choice, colors, |_, _, _| {});
                     });
                     let rect = commands.iter().find_map(|cmd| match cmd {
@@ -1951,7 +1905,7 @@ mod tests {
                 let (_, cmds) = capture_at_scale([w, h], scale, |ctx| {
                     let tile = ToolbarButton {
                         rect: Rect::new(0., 0., w, h), style: style.into(),
-                        state: Interaction::NONE, drawer_edge: None,
+                        state: Interaction::NONE, drawer_source: None,
                     };
                     tile.paint(ctx, &theme, &choice, ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
                 });
@@ -1989,7 +1943,7 @@ mod tests {
             let button = ToolbarButton { rect: Rect::new(0.0, 0.0, 108.0, 54.0),
                 style: layer_ui::TilePresentation { tile_corner_radius: 27.0, tile_icon_size: 20,
                     tile_label_bold: true, tile_label_lines: 1, ..layer_ui::TileStyle::Labeled.into() },
-                state: Interaction::DISABLED, drawer_edge: Some(Edge::Right) };
+                state: Interaction::DISABLED, drawer_source: Some(layer_ui::DrawerSource { direction: layer_ui::Edge::Right, anchor: layer_ui::Bounds { x: 0., y: 0., width: 108., height: 54. } }) };
             button.paint(ctx, &theme, &layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Brush }), ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
         });
         assert!(tile_cmds.iter().any(|c| matches!(
@@ -2004,7 +1958,7 @@ mod tests {
 
         let (_, redo) = capture([54., 54.], |ctx| {
             let button = ToolbarButton { rect: Rect::new(0., 0., 54., 54.), style: layer_ui::TileStyle::Large.into(),
-                state: Interaction::DISABLED, drawer_edge: None };
+                state: Interaction::DISABLED, drawer_source: None };
             let choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Redo });
             button.paint(ctx, &theme, &choice, ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
         });

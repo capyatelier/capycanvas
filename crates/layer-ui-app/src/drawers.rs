@@ -106,6 +106,38 @@ pub(crate) fn settle_drawer_transitions(state: &mut HostState, now_ns: u64) -> b
     !done.is_empty()
 }
 
+pub(crate) struct PresentedDrawer {
+    pub anchor: DrawerAnchor,
+    placement: DrawerPlacement,
+    geometry: DrawerSurfaceGeometry,
+}
+
+impl PresentedDrawer {
+    pub fn source(&self) -> Option<layer_ui::DrawerSource> {
+        self.geometry.connection.map(|_| layer_ui::DrawerSource { anchor: self.placement.anchor, direction: self.placement.direction })
+    }
+}
+
+pub(crate) fn presented_drawers(state: &HostState, next: Option<&UiSnapshot>, layout: Option<&layer_ui::DockLayout>,
+    viewport: [f32; 2], scale: f32, now_ns: u64) -> Vec<PresentedDrawer> {
+    let Some(next) = next else { return Vec::new() };
+    let retiring = state.drawer_transitions.iter().filter_map(|(id, transition)| {
+        let previous = transition.retiring.as_deref()?;
+        Some((find_drawer(previous, *id)?, &previous.layout.workspace.layout))
+    });
+    all_drawers(next).map(|drawer| (drawer, layout.unwrap_or(&next.layout.workspace.layout))).chain(retiring)
+        .filter_map(|(drawer, layout)| {
+            let mut placement = resolve_drawer_placement(drawer, layout, viewport, &CAPY_METRICS)?;
+            let full = placement.bounds;
+            if let Some(transition) = state.drawer_transitions.get(&DrawerId::from_anchor(drawer.anchor)) {
+                placement.bounds = transition.sample(&placement, now_ns, state.motion.reduced_motion());
+            }
+            let placement = placement.snapped(scale);
+            let geometry = DrawerSurfaceGeometry::resolve(&placement, full, &CAPY_METRICS)?;
+            Some(PresentedDrawer { anchor: drawer.anchor, placement, geometry })
+        }).collect()
+}
+
 impl MountedDockSurface {
     pub(crate) fn build_drawer(&mut self, id: DrawerId, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
         self.begin_build();
@@ -113,15 +145,11 @@ impl MountedDockSurface {
         let transition = s.drawer_transitions.get(&id);
         let retiring = transition.and_then(|t| t.retiring.as_deref());
         let Some(snapshot) = retiring.or(f.snapshot) else { return };
-        let Some(layout) = retiring.map(|s| &s.layout.workspace.layout).or(f.effective_layout) else { return };
         let Some(drawer) = find_drawer(snapshot, id) else { return };
         if drawer.tabs.is_none() { self.tabs.clear(); }
-        let (theme, m, loc) = (&f.theme, &f.theme.metrics, &snapshot.settings.localization);
-        let Some(mut placement) = resolve_drawer_placement(drawer, layout, f.viewport, m) else { return };
-        let full = placement.bounds;
-        if let Some(t) = transition { placement.bounds = t.sample(&placement, f.now_ns, s.motion.reduced_motion()); }
-        let placement = placement.snapped(f.scale);
-        let Some(geometry) = DrawerSurfaceGeometry::resolve(&placement, full, m) else { return };
+        let (theme, loc) = (&f.theme, &snapshot.settings.localization);
+        let Some(frame) = f.drawers.iter().find(|d| d.anchor == drawer.anchor) else { return };
+        let (placement, geometry) = (&frame.placement, &frame.geometry);
         let (rect, content, radii) = (geometry.rect, geometry.content, geometry.radii);
         let animating = transition.is_some();
         let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Drawer(id), animating);
@@ -136,7 +164,7 @@ impl MountedDockSurface {
         let has_tab_bar = drawer.tabs.is_some();
         compose_surface(out, s, ComponentKey::Drawer(id), PropertyTarget::Drawer(id), f.zen_effect, |out, surface| out.with_accessibility(!animating, |out| {
             let clip = drawer_surface_clipped(
-                out, theme, &geometry, glass, animating, has_tab_bar, surface.tx,
+                out, theme, geometry, glass, animating, has_tab_bar, surface.tx,
             );
             let tool = snapshot.customization.drawer.as_ref().is_some_and(|d| std::ptr::eq(d, drawer));
             let column = column_group.filter(|_| !tool);
@@ -163,7 +191,7 @@ impl MountedDockSurface {
                         now_ns: f.now_ns, reduced_motion: s.motion.reduced_motion(),
                     });
                 } else if let Some(gh) = grip_hit {
-                    let grip = dock_tab_strip_rect(rect, m).intersect(rect);
+                    let grip = dock_tab_strip_rect(rect, &theme.metrics).intersect(rect);
                     panel_grip(out, theme, grip, false);
                     if !animating && !grip.is_empty() {
                         out.hit_unconditional_cursor(grip, CursorIcon::Grab, gh);
@@ -172,7 +200,7 @@ impl MountedDockSurface {
                 }
 
                 paint_drawer_columns(out, theme, drawer, &snapshot.layout.workspace.layout,
-                    &placement, &geometry, |out, panel, body| {
+                    placement, geometry, |out, panel, body| {
                         self.panel_output.inventory_panel(f.want_inventory && !animating, panel, body);
                         paint_mounted_panel(s, f, out, PanelSlot::Drawer(id), panel, body,
                             drawer_parent, snapshot, None, &mut self.panel_output);
@@ -257,10 +285,16 @@ mod tests {
         let mut host = WorkspaceHost::new();
         let mut frame = 0;
         let mut present = |host: &mut WorkspaceHost, time| {
-            host.build_scene(vp, 1.0, Some(true), time);
+            let built = host.build_scene(vp, 1.0, Some(true), time);
             frame += 1;
             host.record_submitted_scene(frame);
             host.ack_scene_presented(frame);
+            let source = host.target_rect(TargetQuery::Collapsed(layer_ui::Panel::Layers)).unwrap();
+            built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, radii, .. } if *rect == source => Some(*radii),
+                _ => None,
+            }).is_some_and(|r| r.0.iter().filter(|&&v| v == 0.).count() == 2)
+
         };
         host.update_snapshot(initial.clone(), 0);
         present(&mut host, 0);
@@ -270,32 +304,66 @@ mod tests {
         session.dispatch(super::measure_column_drawers_action(&opened, vp)).unwrap();
         let opened = snap(&mut session, Some(&opened), 3);
         host.update_snapshot(opened.clone(), 10_000_000);
-        present(&mut host, 10_000_000);
+        assert!(!present(&mut host, 10_000_000), "a zero reveal has no source join");
         assert!(host.has_animating_drawers());
         assert!(host.target_rect(TargetQuery::Drawer).is_none(), "a zero-width reveal cannot own hits");
         let partial_time = 55_000_000;
-        present(&mut host, partial_time);
+        assert!(present(&mut host, partial_time), "the connector and its source must share the same reveal");
         let opening = host.target_rect(TargetQuery::Drawer).unwrap();
 
         toggle(&mut session);
         let closed = snap(&mut session, Some(&opened), 4);
         host.update_snapshot(closed.clone(), partial_time);
-        present(&mut host, partial_time);
+        assert!(present(&mut host, partial_time), "the connector and its source must share the same reveal");
         assert_eq!(host.target_rect(TargetQuery::Drawer), Some(opening), "closing starts from the displayed reveal");
         let closing_time = 75_000_000;
-        present(&mut host, closing_time);
+        assert!(present(&mut host, closing_time), "a retiring drawer still owns its contact");
         let closing = host.target_rect(TargetQuery::Drawer).unwrap();
         assert!(closing.width < opening.width || closing.height < opening.height);
 
         toggle(&mut session);
         let reopened = snap(&mut session, Some(&closed), 5);
         host.update_snapshot(reopened, closing_time);
-        present(&mut host, closing_time);
+        assert!(present(&mut host, closing_time), "a retiring drawer still owns its contact");
         assert_eq!(host.target_rect(TargetQuery::Drawer), Some(closing), "reopening starts from the displayed closing bounds");
         present(&mut host, 400_000_000);
         let full = host.target_rect(TargetQuery::Drawer).unwrap();
         assert!(full.width > closing.width || full.height > closing.height);
         assert!(!host.has_animating_drawers());
+    }
+
+    #[test]
+    fn dragging_a_connected_panel_withdraws_its_bridge_in_the_same_frame() {
+        let mut session = make_session();
+        let panel = layer_ui::Panel::Layers;
+        let group = session.state().workspace.layout.panel_group(panel).unwrap();
+        let vp = [1600.,1000.];
+        session.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group, collapsed: true } }).unwrap();
+        let column = session.state().workspace.layout.collapsed_column_for_group(group).unwrap();
+        session.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column, drawers: false } }).unwrap();
+        if session.state().workspace.layout.column_stack(column).open_column != Some(column) {
+            session.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group, panel } }).unwrap();
+        }
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap(&mut session, None, 1), 0);
+        let original = host.build_scene(vp, 1., Some(true), 0);
+        let attached = |scene: &crate::host::BuiltScene, origin: [f32; 2]| scene.scene.display_list.commands.iter().any(|cmd|
+            matches!(cmd, DrawCmd::GlassPath { origin: actual, .. } if *actual == origin));
+        let layout = host.resolved_layout().unwrap();
+        let connected = layout.groups.iter().find(|g| attached(&original, [g.bounds.x, g.bounds.y]))
+            .expect("an open column paints at least one connection to the collapsed rail");
+        let panel = connected.active;
+        let origin = [connected.bounds.x, connected.bounds.y];
+        let grip = host.target_rect(TargetQuery::GroupGrip(panel)).unwrap();
+        let start = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
+        host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, vp, 1_000_000);
+        host.pointer_event(ContactPhase::Move, PointerButton::Primary, [start[0] - 60., start[1]+9.], vp, 12_000_000);
+        let moved = host.build_scene(vp, 1., Some(true), 12_000_000);
+        assert_ne!(host.target_rect(TargetQuery::GroupGrip(panel)), Some(grip));
+        assert!(!attached(&moved, origin));
+        host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, start, vp, 20_000_000);
+        let restored = host.build_scene(vp, 1., Some(true), 30_000_000);
+        assert!(attached(&restored, origin));
     }
 
     #[test]

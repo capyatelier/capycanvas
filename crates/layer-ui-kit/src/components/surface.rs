@@ -1,12 +1,12 @@
 use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, focusable_node, labeled_tab, labeled_button, labeled_node};
-use ctk::glass::{ConcaveFillet, SignedGlass, backdrop_radii};
+use ctk::glass::{SignedGlass, backdrop_radii};
 use ctk::widget::tab_bar::{DockGripIcon, DockTabAllocation, TAB_FOOT_RADIUS, TabSlideTracker};
 use ctk::{Border, ButtonCatalog, DockTabBar, DockTabItem, IconButton, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
 use ctk_scene::{
     ClipId, Color, CursorIcon, GlassMode, Radii, Rect, ShadowCutout, ShapeKind, TextAlign, TransformId,
 };
-use layer_ui::{CollapsedColumnPlacement, CollapsedGroup, ContentDrawer, DrawerAnchor, DockLayout, DrawerConnection, DrawerPlacement, Edge, GroupPlacement, Localizer, Panel, PanelBridge, ResolvedLayout, MessageId, TabPresentation, WorkspaceTabPresentation};
+use layer_ui::{CollapsedGroup, ContentDrawer, DockLayout, DrawerConnection, DrawerPlacement, GroupPlacement, Localizer, Panel, ResolvedLayout, MessageId, TabPresentation, WorkspaceTabPresentation};
 use crate::CapyMetrics;
 
 use crate::components::controls::{ColorPair, ControlGlyph, paint_text_styled};
@@ -274,7 +274,7 @@ pub fn header_pill<T, O>(
     theme: &CapyTheme,
     class: CapySurface,
     rect: Rect,
-    radius: f32,
+    radii: Radii,
     glass: GlassState,
 ) -> Option<Rect> {
     let style = theme.surface_style(class, ctx.tone);
@@ -283,7 +283,7 @@ pub fn header_pill<T, O>(
     }
     ctx.glass_surface(
         rect,
-        Radii::uniform(radius),
+        radii,
         ShapeKind::Squircle,
         style,
         glass.mode,
@@ -307,65 +307,55 @@ pub fn header_fallback_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyT
     ctx.record_damage(rect);
 }
 
-pub fn bridge_surface<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    glass: GlassState,
-) {
-    let style = theme.surface_style(CapySurface::Bridge, ctx.tone);
-    SignedGlass {
-        rect,
-        radii: Radii::ZERO,
-        tint: style.tint,
-        mode: glass.mode,
-        include_in_backdrops: glass.include_in_backdrops,
-    }
-    .draw(ctx);
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelBridgeGeometry {
     pub column: u32,
     pub bounds: Rect,
+    group: u32,
     source: Rect,
-    base: Rect,
-    right: bool,
-    top: f32,
-    bottom: f32,
-    groups: Vec<u32>,
+    origin: [f32; 2],
+    path: std::sync::Arc<ctk_scene::display::PathMask>,
+    mesh: std::sync::Arc<[ctk_scene::display::MaskTriangle]>,
 }
-impl PanelBridgeGeometry {
-    pub fn resolve(column: u32, bridge: &PanelBridge) -> Option<Self> {
-        let bw = bridge.width();
-        let source = bounds_to_rect(bridge.anchor);
-        if bw <= 0.5 || source.height <= 0.0 { return None; }
-        let right = match bridge.direction { Edge::Right => true, Edge::Left => false, _ => return None };
-        let x = if right { bridge.plane - bw } else { bridge.plane };
-        let (mut env_top, mut env_bottom) = (f32::INFINITY, f32::NEG_INFINITY);
-        for receiver in &bridge.receivers {
-            env_top = env_top.min(receiver.bounds.y);
-            env_bottom = env_bottom.max(receiver.bounds.y + receiver.bounds.height);
-        }
-        if !env_top.is_finite() || !env_bottom.is_finite() {
-            (env_top, env_bottom) = (source.y, source.max_y());
-        }
-        Some(Self {
-            column, source, right,
-            bounds: Rect::new(x, source.y - bw, bw, source.height + bw * 2.0),
-            base: Rect::new(x, source.y, bw, source.height),
-            top: bw.min((source.y - env_top).max(0.0)),
-            bottom: bw.min((env_bottom - source.max_y()).max(0.0)),
-            groups: bridge.receivers.iter().map(|r| r.group).collect(),
-        })
-    }
-}
+
 #[derive(Default)]
 pub struct PanelBridgeLayout(Vec<PanelBridgeGeometry>);
+
 impl PanelBridgeLayout {
     pub fn resolve(layout: Option<&ResolvedLayout>) -> Self {
-        Self(layout.into_iter().flat_map(ResolvedLayout::panel_bridges)
-            .filter_map(|(column, _, bridge)| PanelBridgeGeometry::resolve(column, &bridge)).collect())
+        let Some(layout) = layout else { return Self::default(); };
+        let mut shapes = Vec::new();
+        for vector in &layout.vector_surfaces {
+            let Some(group) = layout.groups.iter().find(|g| g.id == vector.group) else { continue };
+            let Some(column) = layout.collapsed.iter().find(|c| c.id == vector.column) else { continue };
+            let Some((attachment, body)) = vector.attachment_commands() else { continue };
+            let origin = [group.bounds.x, group.bounds.y];
+            let mut lo = [f32::INFINITY; 2];
+            let mut hi = [f32::NEG_INFINITY; 2];
+            let mut decode = |commands: &[[i32; 7]], measure: bool| commands.iter().map(|c| {
+                let mut point = |i: usize| {
+                    let p = [c[i] as f32 / 1024., c[i+1] as f32 / 1024.];
+                    if measure { for a in 0..2 { lo[a] = lo[a].min(p[a]); hi[a] = hi[a].max(p[a]); } }
+                    p
+                };
+                use ctk_scene::display::PathSegment::*;
+                match c[0] {
+                    0 => Move(point(1)), 1 => Line(point(1)), 2 => Cubic([point(1), point(3), point(5)]), _ => Close,
+                }
+            }).collect();
+            let path = std::sync::Arc::new(ctk_scene::display::PathMask {fill: decode(attachment, true), subtract: decode(body, false)});
+            let patch = Rect::new(origin[0]+lo[0], origin[1]+lo[1], hi[0]-lo[0], hi[1]-lo[1]);
+            if patch.is_empty() { continue; }
+            let rail = bounds_to_rect(column.bounds);
+            let source = Rect::new(rail.x, patch.y, rail.width, patch.height).intersect(rail);
+            let mesh = vector.triangles.iter().map(|t| ctk_scene::display::MaskTriangle {
+                points: std::array::from_fn(|i| t[i] as f32 / 1024.),
+                exterior: t[6] as u32,
+            }).collect();
+            shapes.push(PanelBridgeGeometry { column: column.id, group: group.id, bounds: patch, source,
+                origin, path, mesh });
+        }
+        Self(shapes)
     }
     pub fn iter(&self) -> impl Iterator<Item = &PanelBridgeGeometry> { self.0.iter() }
     pub fn is_empty(&self) -> bool { self.0.is_empty() }
@@ -374,89 +364,19 @@ impl PanelBridgeLayout {
         (!rect.is_empty()).then_some(ShadowCutout { rect, radii: Radii::ZERO, shape: ShapeKind::Squircle })
     }
     pub fn group_cutout(&self, group: u32) -> Option<ShadowCutout> {
-        Self::cutout(self.iter().filter(|bridge| bridge.groups.contains(&group)).map(|bridge| bridge.bounds.union(bridge.source)))
+        Self::cutout(self.iter().filter(|g| g.group == group).map(|g| g.bounds.union(g.source)))
     }
     pub fn column_cutout(&self, column: u32) -> Option<ShadowCutout> {
-        Self::cutout(self.iter().filter(|bridge| bridge.column == column).map(|bridge| bridge.bounds))
+        Self::cutout(self.iter().filter(|g| g.column == column).map(|g| g.bounds))
     }
 }
 
-pub fn panel_bridge_surface<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, bridge: &PanelBridgeGeometry, glass: GlassState,
-) {
-    let style = theme.surface_style(CapySurface::Bridge, ctx.tone);
-    let Rect { x, y, width: bw, height: h } = bridge.base;
-    let (right, r_top, r_bot) = (bridge.right, bridge.top, bridge.bottom);
-    if r_top >= bw - 0.05 && r_bot >= bw - 0.05 {
-        let full = bridge.bounds;
-        let radii = if right {
-            Radii::new(-bw, 0.0, 0.0, -bw)
-        } else {
-            Radii::new(0.0, -bw, -bw, 0.0)
-        };
-        SignedGlass {
-            rect: full,
-            radii,
-            tint: style.tint,
-            mode: glass.mode,
-            include_in_backdrops: glass.include_in_backdrops,
-        }
-        .draw(ctx);
-        return;
-    }
-
-    SignedGlass {
-        rect: bridge.base,
-        radii: Radii::ZERO,
-        tint: style.tint,
-        mode: glass.mode,
-        include_in_backdrops: glass.include_in_backdrops,
-    }
-    .draw(ctx);
-    if r_top > 0.25 {
-        let fx = if right { x + bw - r_top } else { x };
-        let fr = Rect::new(fx, y - r_top, r_top, r_top);
-        let radii = if right {
-            Radii::new(r_top, 0.0, 0.0, 0.0)
-        } else {
-            Radii::new(0.0, r_top, 0.0, 0.0)
-        };
-        ctx.record_damage(fr);
-        ConcaveFillet { rect: fr, radii, fill: style.tint }.draw(ctx);
-    }
-    if r_bot > 0.25 {
-        let fx = if right { x + bw - r_bot } else { x };
-        let fr = Rect::new(fx, y + h, r_bot, r_bot);
-        let radii = if right {
-            Radii::new(0.0, 0.0, 0.0, r_bot)
-        } else {
-            Radii::new(0.0, 0.0, r_bot, 0.0)
-        };
-        ctx.record_damage(fr);
-        ConcaveFillet { rect: fr, radii, fill: style.tint }.draw(ctx);
-    }
-}
-
-pub fn sheet_surface_clipped<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    connector: Option<Rect>,
-    radii: Radii,
-    glass: GlassState,
-    animating: bool,
-) -> ClipId {
-    let reveal_clip = animating.then(|| {
-        let bounds = connector.map_or(rect, |cr| rect.union(cr));
-        ctx.push_clip(None, bounds, Radii::ZERO, TransformId::ROOT)
-    });
-    let style = theme.surface_style(CapySurface::Sheet, ctx.tone);
-    ctx.with_clip_id(reveal_clip, |ctx| {
-        let clip = ctx.sheet_surface(rect, connector, radii, style, glass.mode, glass.include_in_backdrops);
-        let outer = connector.map_or(rect, |cr| rect.union(cr));
-        ctx.set_base_rect(outer, false);
-        clip
-    })
+pub fn panel_bridge_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, shape: &PanelBridgeGeometry, glass: GlassState) {
+    ctx.record_damage(shape.bounds);
+    let backdrop = glass.include_in_backdrops.then(|| shape.mesh.clone());
+    ctx.push_cmd(ctk_scene::DrawCmd::GlassPath { rect: shape.bounds, origin: shape.origin, path: shape.path.clone(), backdrop,
+        tint: theme.surface_style(CapySurface::Bridge, ctx.tone).tint.0,
+        mode: glass.mode, clip: ctx.clip, effect: ctx.effect, transform: ctx.transform });
 }
 
 pub fn drawer_slide_progress(elapsed_ns: u64, reduced_motion: bool) -> f32 {
@@ -580,7 +500,7 @@ pub fn zen_button<T, O>(
 ) {
     let radius = rect.width.min(rect.height) * 0.5;
     if zen_mode {
-        header_pill(ctx, theme, CapySurface::ZenButtonActive, rect, radius, glass);
+        header_pill(ctx, theme, CapySurface::ZenButtonActive, rect, Radii::uniform(radius), glass);
     }
     let btn_class = if zen_mode { CapyButton::Accent } else { CapyButton::Header };
     let effective = state.with(Interaction::SELECTED, zen_mode);
@@ -648,32 +568,6 @@ pub fn header_centered_text<T, O>(
     paint_text_styled(ctx, tr, text, style, color, TextAlign::Center, Some(1));
 }
 
-fn square_origin_corners(mut radii: Radii, direction: Edge) -> Radii {
-    let indices = match direction {
-        Edge::Top => [0, 1], Edge::Right => [1, 2], Edge::Bottom => [2, 3], Edge::Left => [0, 3],
-    };
-    for i in indices { radii.0[i] = 0.; }
-    radii
-}
-
-pub fn collapsed_drawer_corners(
-    column: &CollapsedColumnPlacement, drawers: &[ContentDrawer], layout: Option<&DockLayout>,
-    viewport: [f32; 2], metrics: &CapyMetrics, radii: &mut Radii,
-) -> Option<(u32, Panel, Edge)> {
-    let layout = layout?;
-    for drawer in drawers {
-        if let DrawerAnchor::Column { column: c, group, origin } = drawer.anchor && c == column.id
-            && let Some(placed) = resolve_drawer_placement(drawer, layout, viewport, metrics)
-        {
-            for (r, square) in radii.0.iter_mut().zip(placed.source_corners(column.bounds)) {
-                if square { *r = 0.; }
-            }
-            return Some((group, origin, placed.direction));
-        }
-    }
-    None
-}
-
 pub struct CollapsedRailFrame<'a> {
     pub rect: Rect,
     pub radii: Radii,
@@ -681,7 +575,7 @@ pub struct CollapsedRailFrame<'a> {
     pub grip: Rect,
     pub groups: &'a [CollapsedGroup],
     pub open: bool,
-    pub open_drawer: Option<(u32, Panel, Edge)>,
+    pub open_drawer: Option<(u32, Panel, layer_ui::DrawerSource)>,
     pub glass: GlassState,
     pub cutout: Option<ShadowCutout>,
     pub interactive: bool,
@@ -712,7 +606,7 @@ pub fn paint_collapsed_rail<T: PartialEq + std::hash::Hash, O: Clone + Eq + std:
                 if visible.is_empty() { continue; }
                 let drawer = frame.open_drawer.filter(|&(g, panel, _)| g == group.group && panel == icon.panel);
                 let open = (frame.open && group.active == icon.panel) || drawer.is_some();
-                let radii = drawer.map_or(Radii(icon.corner_radii), |(_, _, edge)| square_origin_corners(Radii(icon.corner_radii), edge));
+                let radii = drawer.map_or(Radii(icon.corner_radii), |(_, _, source)| Radii(icon.corner_radii).squared(source.corners(icon.bounds)));
                 let binding = bind_icon(group.group, icon.panel);
                 let state = ctx.interaction_for_owned(&owner, &binding.hit, Some(binding.node));
                 collapsed_column_icon(ctx, theme, rect, radii, binding.icon, open, state);
@@ -820,7 +714,7 @@ mod tests {
     use super::*;
     use ctk::{Component, Components, SceneAssembly};
     use ctk_scene::{DrawCmd, TransformTree};
-    use layer_ui::{Bounds, DrawerAnchor, DrawerPlacement, Panel, PanelBridgeReceiver};
+    use layer_ui::{Bounds, DrawerAnchor, DrawerPlacement, Edge, Panel};
 
     struct PaintProbe<F>(Option<F>);
     impl<F: FnOnce(&mut PaintCtx<'_, (), u8>)> Component for PaintProbe<F> {
@@ -848,43 +742,6 @@ mod tests {
         let mut target = assembly.splice_target();
         comps.build_scene(&(), size, 1.0, &mut target);
         (out.unwrap(), assembly.list.commands)
-    }
-
-    #[test]
-    fn panel_bridge_emits_concave_signed_radii_and_partial_shoulder_fillets() {
-        let theme = CapyTheme::dark_default();
-        let glass = GlassState::new(GlassMode::StillContentBlur, true);
-        let mut bridge = PanelBridge {
-            anchor: Bounds { x: 8.0, y: 120.0, width: 36.0, height: 36.0 },
-            plane: 50.0,
-            direction: Edge::Right,
-            receivers: vec![PanelBridgeReceiver {
-                group: 1,
-                bounds: Bounds { x: 50.0, y: 80.0, width: 260.0, height: 300.0 },
-                radii: [18.0; 4],
-            }],
-        };
-        let (_, full_cmds) = capture([400.0, 400.0], |ctx| {
-            panel_bridge_surface(ctx, &theme, &PanelBridgeGeometry::resolve(1, &bridge).unwrap(), glass);
-        });
-        assert!(full_cmds.iter().any(|c| matches!(
-            *c,
-            DrawCmd::GlassPanel { rect, radii, .. }
-                if (rect.width - 6.0).abs() < 0.01
-                    && (rect.height - 48.0).abs() < 0.01
-                    && radii.0 == [-6.0, 0.0, 0.0, -6.0]
-        )));
-
-        bridge.receivers[0].bounds.y = 120.0;
-        bridge.receivers[0].bounds.height = 260.0;
-        let (_, partial_cmds) = capture([400.0, 400.0], |ctx| {
-            panel_bridge_surface(ctx, &theme, &PanelBridgeGeometry::resolve(1, &bridge).unwrap(), glass);
-        });
-        assert!(partial_cmds.iter().any(|c| matches!(
-            *c,
-            DrawCmd::ConcaveFillet { rect, radii, .. }
-                if (rect.width - 6.0).abs() < 0.01 && radii.0 == [0.0, 0.0, 0.0, 6.0]
-        )));
     }
 
     #[test]

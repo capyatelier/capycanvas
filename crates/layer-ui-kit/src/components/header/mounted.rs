@@ -4,7 +4,7 @@ use ctk::paint::{ButtonParent, MountedButton};
 use accesskit::{HasPopup, Node, NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_tab, toggle_button, union_non_empty};
 use ctk::{LocalHit, MountId, PartTable, WindowControls};
-use layer_ui::{DocumentTabs, DrawerAnchor};
+use layer_ui::DocumentTabs;
 use crate::{CapyWindowControl, bounds_to_rect, metrics::header::*};
 use crate::components::surface::{header_fallback_surface, header_pill};
 
@@ -158,7 +158,7 @@ pub struct HeaderContent<'a> {
     pub geometry: &'a HeaderGeometry,
     pub tools: &'a [layer_ui::HeaderItemView],
     pub color_pair: Option<ColorPair>,
-    pub drawer: Option<DrawerAnchor>,
+    pub drawer: Option<(u32, layer_ui::DrawerSource)>,
     pub zen_hidden: bool,
     pub open_menu: Option<ApplicationMenu>,
 }
@@ -214,7 +214,8 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
     let open_menu = content.open_menu;
     let paint_pill = |out: &mut PaintCtx<'_, LocalHit, O>, b: &mut Rect, cls: CapySurface, r: Rect, glass: GlassState| {
         *b = b.union(r); out.record_damage(r);
-        out.with_effect(f.zen_effect, |o| header_pill(o, theme, cls, r, pill_r.min(r.height * 0.5), glass))
+        out.with_effect(f.zen_effect, |o| header_pill(o, theme, cls, r,
+            ctk::connected_radii(pill_r.min(r.height * 0.5), content.drawer.map_or([false; 4], |(_, s)| s.corners(crate::theme::rect_to_bounds(r)))), glass))
     };
     let paint_zen = |out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, HeaderPart>, b: &mut Rect, ch: &mut Vec<NodeId>, r: Rect, glass: GlassState| {
         *b = b.union(r); out.record_damage(r);
@@ -338,7 +339,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             I::Menu | I::Settings | I::Fullscreen | I::Tool { .. } => {
                 let view = content.tools.iter().find(|view| view.id == id);
                 let (icon, enabled, selected, drawer_open, has_variants) = header_tool_state(item, view,
-                    fullscreen, content.settings_open, content.drawer == Some(DrawerAnchor::Header { id }), open_menu);
+                    fullscreen, content.settings_open, content.drawer.is_some_and(|(item, _)| item == id), open_menu);
                 let part = if item == I::Menu { P::MenuButton(AM::Primary) } else { P::Item { id, item } };
                 let st = controls.bind_header(out, part, rect, (!zen).then_some(enabled || has_variants), ch, || {
                     if item == I::Menu { return menu_button_node(loc, AM::Primary, rect); }
@@ -351,7 +352,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                     content.color_pair.map_or(ControlGlyph::Symbol(icon), ControlGlyph::Colors)
                 } else { ControlGlyph::Symbol(icon) };
                 paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                    rect, glyph, icon_size: size.icon() as f32, state: st, drawer_open,
+                    rect, glyph, icon_size: size.icon() as f32, state: st, drawer_source: content.drawer.filter(|_| drawer_open).map(|(_, source)| source),
                     group_marker_content: has_variants.then(|| if grouped { rect } else { rect.inset(ctk_scene::Edges::all(m.spacing.sm)) }),
                 });
             }
@@ -368,7 +369,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let st = controls.bind_header(out, P::Overflow { zone }, rect, (!zen).then_some(true), ch, || popup_button(
             format!("header-overflow-{zone}"), layer_ui::HeaderZone::ALL[zone].overflow_label(loc).as_ref(), rect));
         out.with_effect(f.zen_effect, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-            rect, glyph: ControlGlyph::Symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_open: false, group_marker_content: None,
+            rect, glyph: ControlGlyph::Symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None,
         }));
     }
     if geom.capy_item.is_none() {

@@ -414,6 +414,33 @@ fn incremental_damage_matches_full_redraw() {
 }
 
 #[test]
+fn glass_path_preserves_a_receiver_gap_and_draws_the_join_once() {
+    use ctk_scene::display::{PathMask, PathSegment::*};
+    let (device, queue) = headless_device();
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let path = Arc::new(PathMask {
+        fill: vec![Move([0.,0.]), Line([18.,0.]), Line([18.,6.]), Cubic([[8.,6.],[3.,5.],[3.,10.]]),
+            Cubic([[3.,15.],[8.,14.],[18.,14.]]), Line([18.,20.]), Line([0.,20.]), Close],
+        subtract: vec![Move([14.,0.]), Line([18.,0.]), Line([18.,20.]), Line([14.,20.]), Close],
+    });
+    for scale in [1,2] {
+        let extent = [32*scale,32*scale];
+        let (texture, view) = create_target(&device, extent);
+        let mut list = DisplayList::new(Size::new(32.,32.), scale as f32);
+        list.push(DrawCmd::GlassPath { rect: Rect::new(4.,4.,18.,20.), origin: [4.,4.], path: path.clone(), backdrop: None,
+            tint: [1.,0.,0.,0.5], mode: GlassMode::StillContentBlur, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT });
+        let scene = SceneTransaction { display_list: Arc::new(list), transforms: TransformTree::new(), clips: Default::default(),
+            effects: EffectTree::new(), scrolls: ScrollTree::new(), hit_regions: HitTestRegions::default(), dirty_rects: Vec::new(), full_redraw: true };
+        driver.render(&device,&queue,&view,extent,0,None,Some(&scene));
+        let pixels = readback_rgba8(&device,&queue,&texture,extent);
+        let alpha = |x,y| pixels[4 * ((y*scale*extent[0]+x*scale) as usize) + 3];
+        for (x,y) in [(5,14),(14,8),(14,20)] { assert!((126..=129).contains(&alpha(x,y)), "{x},{y} at {scale}x: {}", alpha(x,y)); }
+        for (x,y) in [(14,14),(20,8),(3,8)] { assert_eq!(alpha(x,y), 0, "{x},{y} at {scale}x"); }
+    }
+}
+
+#[test]
 fn histogram_pixels_have_a_continuous_translucent_plateau_and_a_fractional_peak() {
     let (device, queue) = headless_device();
     let extent = [236, 20];

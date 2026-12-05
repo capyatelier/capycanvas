@@ -16,3 +16,4 @@ pub use text::TextShaper;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+mod path_mask;

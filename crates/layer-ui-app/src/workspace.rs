@@ -15,7 +15,7 @@ use layer_ui::{
     ResizeEdge, ResolvedLayout, TabHit, UiAction, UiSnapshot, WorkspaceDragPresentation,
 };
 use layer_ui_kit::components::surface::{
-    GlassState, DockTabFrame, DockTabNodes, CollapsedRailFrame, RailIconBinding, collapsed_drawer_corners, paint_collapsed_rail, drop_hint_overlay,
+    GlassState, DockTabFrame, DockTabNodes, CollapsedRailFrame, RailIconBinding, paint_collapsed_rail, drop_hint_overlay,
     bind_panel_shell, declare_group_grip, dock_panel_shell, group_grip_rects, PanelShellNode, panel_bridge_surface, panel_grip, status_bubble_pill,
 };
 use layer_ui_kit::components::dock::{DockTabSnapshot, DockTabScroll, DockTabInput, MountedDockTabStrip, DockLayoutMotion, DockMotionId};
@@ -480,15 +480,15 @@ pub(crate) fn build_bridges(inputs: &mut crate::scene::BuildInputs<'_, '_>, out:
 fn collapsed_column<'a>(ctx: &'a CapyCtx<'_>, id: u32) -> Option<&'a CollapsedColumnPlacement> {
     ctx.frame().resolved?.collapsed.iter().find(|c| c.id == id)
 }
-fn collapsed_translation(state: &HostState, column: &CollapsedColumnPlacement) -> [f32; 2] {
-    let Some(drag) = state.workspace.drag.as_ref() else { return [0.0, 0.0] };
+fn collapsed_translation(workspace: &WorkspaceController, column: &CollapsedColumnPlacement) -> [f32; 2] {
+    let Some(drag) = workspace.drag.as_ref() else { return [0.0, 0.0] };
     let WorkspaceDragKind::WorkspaceItem { item: DockItem::Column { column: id }, origin_bounds, .. } = drag.kind.contact else { return [0.0, 0.0] };
     if id != column.id { return [0.0, 0.0]; }
     let delta = drag.delta();
     [origin_bounds.x + delta[0] - column.bounds.x, origin_bounds.y + delta[1] - column.bounds.y]
 }
 pub(crate) fn collapsed_column_translation(id: u32, ctx: &CapyCtx<'_>) -> [f32; 2] {
-    collapsed_column(ctx, id).map_or([0.0, 0.0], |column| collapsed_translation(ctx.state(), column))
+    collapsed_column(ctx, id).map_or([0.0, 0.0], |column| collapsed_translation(&ctx.state().workspace, column))
 }
 pub(crate) fn collapsed_column_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
     collapsed_column(ctx, id).is_some_and(|column| !bounds_to_rect(column.bounds).is_empty())
@@ -502,10 +502,16 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
         let column = collapsed_column(ctx, id)?;
         let rect = bounds_to_rect(column.bounds);
         let sid = GlassSurfaceId::CollapsedColumn(id);
-        let moving = f.zen_hidden || f.zen_fading || s.workspace.size_transitions.contains(DockMotionId::CollapsedColumn(id)) || collapsed_translation(s, column) != [0.0, 0.0];
+        let moving = f.zen_hidden || f.zen_fading || s.workspace.size_transitions.contains(DockMotionId::CollapsedColumn(id)) || collapsed_translation(&s.workspace, column) != [0.0, 0.0];
         let (mode, bd) = s.glass.surface_state(sid, moving);
         let mut radii = concentric_window_radii(rect, Radii(column.corner_radii), f.viewport, f.chrome.outer_corner_radius);
-        let open_drawer = collapsed_drawer_corners(column, &f.snapshot?.customization.column_drawers, f.effective_layout, f.viewport, &f.theme.metrics, &mut radii);
+        let open_drawer = f.drawers.iter().find_map(|d| match d.anchor {
+            layer_ui::DrawerAnchor::Column { column: c, group, origin } if c == id => Some((group, origin, d.source()?)),
+            _ => None,
+        });
+        if let Some((_, _, source)) = open_drawer {
+            radii = radii.squared(source.corners(column.bounds));
+        }
         Some((rect, radii, f.zen_hidden, GlassState::new(mode, bd), open_drawer, f.bridges.column_cutout(id),
             column.content, column.grip, column.groups.clone(), column.open.is_some()))
     }) else { return };
@@ -537,6 +543,29 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
     out.set_base_rect(rect, false);
 }
 
+pub(crate) fn presented_bridges(workspace: &WorkspaceController, snapshot: &UiSnapshot, mut layout: ResolvedLayout,
+    vectors: &mut layer_ui::PanelVectorCache, scale: f32) -> (ResolvedLayout, layer_ui_kit::components::surface::PanelBridgeLayout) {
+    let mut displaced = None;
+    let detached = layout.collapsed.iter_mut().find_map(|column| {
+        (collapsed_translation(workspace, column) != [0., 0.]).then(|| (column.id, column.open.take()))
+    });
+    if layout.collapsed.iter().any(|c| c.open.is_some()) {
+        for (index, group) in layout.groups.iter_mut().enumerate() {
+            let Some(p) = project_group(group, workspace, snapshot) else { continue };
+            if p.translation == [0., 0.] { continue; }
+            let bounds = layer_ui_kit::theme::rect_to_bounds(p.rect.translate(p.translation[0], p.translation[1]));
+            displaced = Some((index, std::mem::replace(&mut group.bounds, bounds)));
+            break;
+        }
+    }
+    let mut layout = layout.with_panel_bridges();
+    vectors.resolve(&mut layout, scale);
+    let shapes = layer_ui_kit::components::surface::PanelBridgeLayout::resolve(Some(&layout));
+    if let Some((index, bounds)) = displaced { layout.groups[index].bounds = bounds.snapped(scale); }
+    if let Some((id, open)) = detached && let Some(c) = layout.collapsed.iter_mut().find(|c| c.id == id) { c.open = open; }
+    (layout, shapes)
+}
+
 struct GroupProjection<'a> {
     group: &'a GroupPlacement, rect: Rect, translation: [f32; 2], elevated: bool,
     drag_pres: Option<&'a WorkspaceDragPresentation>,
@@ -546,7 +575,11 @@ fn group_projection<'a>(ctx: &'a CapyCtx<'_>, id: u32) -> Option<GroupProjection
     let (f, s) = (ctx.frame(), ctx.state());
     let snapshot = f.snapshot?;
     let group = f.resolved?.groups.iter().find(|g| g.id == id)?;
-    let (drag_pres, active_drag) = (s.workspace.drag_presentation(snapshot), s.workspace.drag.as_ref());
+    project_group(group, &s.workspace, snapshot)
+}
+
+fn project_group<'a>(group: &'a GroupPlacement, workspace: &WorkspaceController, snapshot: &'a UiSnapshot) -> Option<GroupProjection<'a>> {
+    let (drag_pres, active_drag) = (workspace.drag_presentation(snapshot), workspace.drag.as_ref());
     let drag_group = drag_pres.and_then(|d| d.group.as_ref()).filter(|p| p.id == group.id);
     let (mut bb, mut translation, mut elevated) = (group.bounds, [0.0, 0.0], group.floating);
     if let Some(p) = drag_group {
@@ -648,8 +681,11 @@ impl MountedDockSurface {
             || ((f.zen_hidden || f.zen_fading) && !g.zen_kept);
         let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Group(g.id), moving);
         let glass = GlassState::new(mode, bd);
-        let radii = concentric_window_radii(rect.translate(translation[0], translation[1]), Radii(g.corner_radii),
-            f.viewport, f.chrome.outer_corner_radius);
+        let presented = rect.translate(translation[0], translation[1]);
+        let radii = f.drawers.iter().filter_map(|d| match d.anchor {
+            layer_ui::DrawerAnchor::Tile { panel, .. } if panel == g.active => d.source(), _ => None,
+        }).fold(concentric_window_radii(presented, Radii(g.corner_radii), f.viewport, f.chrome.outer_corner_radius),
+            |r, source| r.squared(source.corners(layer_ui_kit::theme::rect_to_bounds(presented))));
         let (gid, active, slot) = (g.id, g.active, PanelSlot::Group(g.id));
         let cls = if elevated { CapySurface::PanelElevated } else { CapySurface::Panel };
         let group_node_id = NodeId(a11y::PANEL_GROUP_BASE + u64::from(gid));

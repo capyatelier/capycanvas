@@ -169,7 +169,7 @@ impl HeaderComponent {
                 else { layer_ui::MessageId::WORKSPACE_BUILTIN_PAINTER },
             zen_icon: settings.settings.zen_icon.icon(), zen_mode: layout.workspace.zen_mode, settings_open: settings.settings_open,
             zen_hidden: inputs.read(|ctx| ctx.frame().zen_hidden),
-            drawer: inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.customization.drawer.as_ref().map(|d| d.anchor))),
+            drawer: inputs.read(|ctx| ctx.frame().drawers.iter().find_map(|d| match d.anchor { DrawerAnchor::Header { id } => Some((id, d.source()?)), _ => None })),
             open_menu: inputs.read(|ctx| match ctx.state().popups.open_menu_key() { Some(AppPopupKey::Application(menu)) => Some(*menu), _ => None }),
         });
         let (mode, backdrop) = inputs.read(|ctx| ctx.state().glass.surface_state(GlassSurfaceId::Header,

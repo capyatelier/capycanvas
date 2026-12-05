@@ -747,6 +747,34 @@ fn panel_bridges_preserve_the_receivers_original_corner_radii() {
     }
 }
 
+#[test]
+fn touching_a_vertical_panel_gap_keeps_its_notch_on_both_facing_edges() {
+    for edge in [Edge::Left, Edge::Right] {
+        let mut layout = column_bridge_fixture(edge);
+        let upper = layout.groups.iter_mut().find(|g| g.id == 5).unwrap();
+        upper.bounds.y = 80.;
+        upper.bounds.height = 35.;
+        layout.groups.iter_mut().find(|g| g.id == 6).unwrap().bounds.y = 121.;
+        let mut layout = layout.with_panel_bridges();
+        crate::PanelVectorCache::default().resolve(&mut layout, 1.);
+        let filled = |x: f32, y: f32| layout.vector_surfaces.iter().any(|surface| {
+            let group = layout.groups.iter().find(|g| g.id == surface.group).unwrap();
+            let Some((attachment, _)) = surface.attachment_commands() else { return false };
+            let point = [if edge == Edge::Left { x } else { group.bounds.width - x }, y - group.bounds.y];
+            layer_render::panel_mesh(attachment).iter().any(|t| {
+                let vertices = [0,2,4].map(|i| [t[i] as f32 / 1024., t[i+1] as f32 / 1024.]);
+                (0..3).all(|i| {
+                    let a = vertices[i]; let b = vertices[(i+1)%3];
+                    (b[0]-a[0])*(point[1]-a[1]) >= (b[1]-a[1])*(point[0]-a[0])
+                })
+            })
+        });
+        assert!(filled(-5.,118.), "at the rail-facing shoulder {edge:?}");
+        assert!(!filled(-1.,118.), "inside the receiver gap {edge:?}");
+        assert!(filled(-1.,110.) && filled(-1.,126.), "above and below the gap {edge:?}");
+    }
+}
+
 fn column_bridge_fixture(edge: Edge) -> ResolvedLayout {
     let mut s = three_member_target();
     s.state.workspace.layout.bands[0].edge = edge;

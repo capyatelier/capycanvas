@@ -545,6 +545,7 @@ fn rebase_draw_cmd_clip(cmd: &DrawCmd, clip_offset: ClipOffset) -> DrawCmd {
         DrawCmd::QuadSdf { clip, .. }
         | DrawCmd::ShadowSdf { clip, .. }
         | DrawCmd::GlassPanel { clip, .. }
+        | DrawCmd::GlassPath { clip, .. }
         | DrawCmd::StrokeQuad { clip, .. }
         | DrawCmd::RingArc { clip, .. }
         | DrawCmd::GlassArc { clip, .. }

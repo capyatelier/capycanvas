@@ -308,7 +308,7 @@ fn panel_drag_publishes_mounted_transform_and_drop_hint() {
     let offset = moving.scene.transforms.get(tx_id).unwrap().translation;
     assert_ne!(tx_id, TransformId::ROOT);
     assert!((offset[0] - (target[0] - start[0])).abs() < 0.1);
-    assert!((offset[1] - (target[1] - start[1])).abs() < 0.1);
+    assert!((offset[1] - (target[1] - start[1])).abs() < 0.1, "offset={offset:?} start={start:?} target={target:?} grip={grip:?}");
     let moved_grip = host.target_arr(TargetQuery::GroupGrip(Panel::Layers)).unwrap();
     assert!((moved_grip[0] - grip[0] - offset[0]).abs() < 0.1);
     assert!((moved_grip[1] - grip[1] - offset[1]).abs() < 0.1);

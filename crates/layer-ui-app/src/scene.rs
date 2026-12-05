@@ -376,6 +376,7 @@ pub(crate) fn build_scene_inner(
     let opt_layout = state.workspace.optimistic_layout().cloned();
     let (mut header_geom, mut resolved_owned, mut optimistic_sdr) = (None, None, None);
 
+    let mut bridges = Default::default();
     let scene_keys = if let Some(snap) = snapshot.as_ref() {
         let old_motion = state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble).collect();
         state.bubbles.interaction.step_layout_motion(&snap.bubble_placements, now_ns, reduced);
@@ -390,9 +391,8 @@ pub(crate) fn build_scene_inner(
         let previous = state.layout.snapshot.as_ref().filter(|s| s.layout.workspace_id == snap.layout.workspace_id)
             .and(state.layout.resolved.as_deref());
         state.workspace.interpolate_layout(previous, &mut resolved, effective, now_ns, reduced, snap.acked_action_seq);
-        resolved = resolved.with_panel_bridges();
+        (resolved, bridges) = workspace::presented_bridges(&state.workspace, snap, resolved, &mut state.panel_vectors, scale);
         state.shell.glass.settle_finished_motion(previous_motion, state.workspace.animating_surfaces());
-        state.panel_vectors.resolve(&mut resolved, scale);
         if let Some(inv) = inventory.as_deref_mut() {
             let w = resolved.work_area;
             (inv.viewport, inv.scale, inv.work_area) = (viewport, scale, [w.x, w.y, w.width, w.height]);
@@ -428,11 +428,11 @@ pub(crate) fn build_scene_inner(
 
     let effective_layout = snapshot.as_deref().map(|s| opt_layout.as_ref().unwrap_or(&**s.layout_input));
     let mut splice = assembly.splice_target();
-    let bridges = layer_ui_kit::components::surface::PanelBridgeLayout::resolve(resolved_owned.as_ref());
+    let drawers = crate::drawers::presented_drawers(state, snapshot.as_deref(), effective_layout, viewport, scale, now_ns);
     let frame = BuildFrameCtx {
-        snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_ref(), bridges: &bridges,
+        snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_ref(), drawers: &drawers, bridges: &bridges,
         header_geometry: header_geom.as_ref(), theme, chrome,
-        zen_effect, zen_hidden, zen_fading, optimistic_sdr, viewport, scale, want_inventory: inventory.is_some(),
+        zen_effect, zen_hidden, zen_fading, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         show_scrollbars: state.show_scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
     };
     let mut tabs = workspace::previous_tabs(state).cloned().unwrap_or_default();

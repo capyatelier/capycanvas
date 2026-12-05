@@ -149,7 +149,7 @@ mod panel_bridges;
 pub use panel_bridges::{PanelBridge, PanelBridgeReceiver, PanelBridgeMeasure, PanelColumnMeasure, PanelBridgeFrame, PanelBridgePath, PanelColumnGeometry, PanelVectorSurface, PanelVectorCache};
 pub use drawers::{
     ColumnDrawerMeasurement, ContentDrawer, DrawerAnchor, PhoneDrawerAnchor, DrawerConnection, DrawerDismissal,
-    DrawerFrameQuery, DrawerFrame, DrawerColorMeasure, DrawerMenuMeasurement, DrawerMeasure, DrawerPlacement, DrawerTabs, DrawerTileMeasurement, TileAnchor, drawer_frame,
+    DrawerFrameQuery, DrawerFrame, DrawerColorMeasure, DrawerMenuMeasurement, DrawerMeasure, DrawerPlacement, DrawerSource, DrawerTabs, DrawerTileMeasurement, TileAnchor, drawer_frame,
 };
 mod interaction;
 mod layout;

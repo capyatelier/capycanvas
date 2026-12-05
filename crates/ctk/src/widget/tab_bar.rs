@@ -40,7 +40,7 @@ impl<K: Eq + Hash> TabSlideTracker<K> {
 }
 
 pub fn connected_radii(radius: f32, square_corners: [bool; 4]) -> Radii {
-    Radii([0, 1, 2, 3].map(|i| if square_corners[i] { 0.0 } else { radius }))
+    Radii::uniform(radius).squared(square_corners)
 }
 
 pub struct TabBar<'a, C, S> {

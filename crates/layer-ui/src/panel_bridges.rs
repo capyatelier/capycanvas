@@ -11,6 +11,13 @@ pub struct PanelVectorSurface {
     pub triangles: Vec<[i32; 7]>,
 }
 
+impl PanelVectorSurface {
+    pub fn attachment_commands(&self) -> Option<(&[[i32; 7]], &[[i32; 7]])> {
+        let body = self.commands.iter().rposition(|c| c[0] == 0)?;
+        (body > 0).then(|| self.commands.split_at(body))
+    }
+}
+
 #[derive(Default)]
 pub struct PanelVectorCache {
     entries: Vec<PanelVectorEntry>,
@@ -103,11 +110,7 @@ impl PanelVectorCache {
 
     pub fn resolve(&mut self,layout: &mut ResolvedLayout,scale: f32) {
         if scale>0. {
-            let snap=|b: &mut Bounds| {
-                let x=(b.x*scale).round()/scale;let y=(b.y*scale).round()/scale;
-                b.width=((b.x+b.width)*scale).round()/scale-x;
-                b.height=((b.y+b.height)*scale).round()/scale-y;b.x=x;b.y=y;
-            };
+            let snap = |b: &mut Bounds| *b = b.snapped(scale);
             for group in &mut layout.groups {snap(&mut group.bounds);}
             for column in &mut layout.collapsed {
                 snap(&mut column.bounds);snap(&mut column.content);

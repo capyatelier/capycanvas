@@ -45,20 +45,17 @@ impl ResolvedLayout {
                 .min(group.bounds.width * 0.5).min(group.bounds.height * 0.5).max(0.);
             group.corner_radii = [radius; 4];
         }
+        let bridges = self.panel_bridges();
         for column in &mut self.collapsed {
             let radius = SURFACE_RADIUS.min(column.bounds.width * 0.5).min(column.bounds.height * 0.5).max(0.);
             column.corner_radii = [radius; 4];
             let source_corners = if column.open.as_ref().is_some_and(|open| open.direction == Edge::Right) { [1, 2] } else { [0, 3] };
-            let members: Vec<_> = column.groups.iter().map(|group| group.group).collect();
             for group in &mut column.groups {
                 for icon in &mut group.icons {
                     icon.corner_radii = [icon.bounds.width.min(icon.bounds.height) * 0.5; 4];
-                    if column.open.is_none() { continue; }
-                    if icon.panel != group.active { continue; }
-                    let Some(anchor) = icon.bounds.intersection(column.content) else { continue; };
-                    if !self.groups.iter().any(|target| members.contains(&target.id)
-                        && anchor.y < target.bounds.y + target.bounds.height + WORKSPACE_SPACING
-                        && anchor.y + anchor.height > target.bounds.y - WORKSPACE_SPACING) { continue; }
+                    let Some((_, _, bridge)) = bridges.iter().find(|(id, panel, _)| *id == column.id && *panel == icon.panel)
+                        else { continue };
+                    let anchor = bridge.anchor;
                     for (corner, distance) in source_corners.into_iter().zip([
                         anchor.y - column.bounds.y, column.bounds.y + column.bounds.height - anchor.y - anchor.height,
                     ]) { column.corner_radii[corner] = column.corner_radii[corner].min(distance.max(0.)); }

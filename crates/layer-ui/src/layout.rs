@@ -1409,6 +1409,13 @@ pub struct Bounds {
     pub height: f32,
 }
 impl Bounds {
+    pub fn snapped(self, scale: f32) -> Self {
+        if scale <= 0. { return self; }
+        let snap = |v: f32| (v * scale).round() / scale;
+        let (x, y) = (snap(self.x), snap(self.y));
+        Self { x, y, width: snap(self.x + self.width) - x, height: snap(self.y + self.height) - y }
+    }
+
     pub fn slice(mut self, axis: Axis, start: f32, extent: f32) -> Self {
         if axis == Axis::Horizontal {
             self.x += start;
