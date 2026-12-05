@@ -113,6 +113,7 @@ impl ShellEpochs {
 pub struct PopupSurfaceSpec {
     pub id: u64,
     pub anchor_rect: Rect,
+    pub placed_origin: Option<[f32; 2]>,
     pub logical_size: [u32; 2],
     pub grab: bool,
     pub opened_input_ns: u64,
@@ -124,6 +125,7 @@ impl PopupSurfaceSpec {
     pub fn surface_changed(&self, prev: &Self) -> bool {
         self.id != prev.id
             || self.anchor_rect != prev.anchor_rect
+            || self.placed_origin != prev.placed_origin
             || self.logical_size != prev.logical_size
             || self.grab != prev.grab
             || self.scale_bits != prev.scale_bits

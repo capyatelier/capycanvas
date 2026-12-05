@@ -1,3 +1,4 @@
+use crate::state::{PopupGesture, PopupSurface};
 use crate::model::{self, Batch, Coalesce, Demand, Inbox, ModelApp, ModelMsg, NextWake, Route};
 use crate::platform::{AccessibilityFactory, AccessibilityPlatform, ShellHandle};
 use crate::state::{
@@ -34,6 +35,7 @@ impl AppDirty {
 pub struct AppPopupDescriptor {
     pub id: u64,
     pub anchor_rect: Rect,
+    pub placed_origin: Option<[f32; 2]>,
     pub logical_size: [u32; 2],
     pub grab: bool,
     pub opened_input_ns: u64,
@@ -45,6 +47,7 @@ impl AppPopupDescriptor {
         PopupSurfaceSpec {
             id: self.id,
             anchor_rect: self.anchor_rect,
+            placed_origin: self.placed_origin,
             logical_size: self.logical_size,
             grab: self.grab,
             opened_input_ns: self.opened_input_ns,
@@ -132,6 +135,7 @@ pub enum AppInput {
         input_ns: u64,
         now_ns: u64,
     },
+    PopupGesture { surface: PopupSurface, gesture: PopupGesture, now_ns: u64 },
     PopupMotion {
         slot: PopupSlot,
         generation: u64,
@@ -771,6 +775,11 @@ impl<App: CtkApp> UiLoop<App> {
                     input_ns,
                 )
             }
+            UiMsg::PopupGesture { surface, gesture, input_ns } => {
+                if !self.popup_generation_live(surface.slot, surface.generation) { return; }
+                self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                DispatchedMsg::input(AppInput::PopupGesture { surface, gesture, now_ns: now }, input_ns)
+            }
             UiMsg::PopupPointerMotion { slot, generation, position_logical: pos } => {
                 if !self.popup_generation_live(slot, generation) {
                     return;
@@ -1098,6 +1107,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
                             slot,
                             generation: spec.id,
                             anchor_rect: spec.anchor_rect,
+                            placed_origin: spec.placed_origin,
                             logical_size: spec.logical_size,
                             grab: spec.grab,
                             opened_input_ns: spec.opened_input_ns,
@@ -1635,6 +1645,7 @@ mod tests {
                     self.ime_enabled = true;
                     ("ime", InputOutcome::default())
                 }
+                AppInput::PopupGesture { .. } => ("popup_gesture", InputOutcome::default()),
                 AppInput::PopupMotion { .. } => {
                     self.popup_content_rev += 1;
                     ("popup_motion", InputOutcome::default())
@@ -1760,6 +1771,7 @@ mod tests {
                 .map(|id| AppPopupDescriptor {
                     id,
                     anchor_rect: self.popup_anchor,
+                    placed_origin: None,
                     logical_size: [100, 80],
                     grab: true,
                     opened_input_ns: 10,

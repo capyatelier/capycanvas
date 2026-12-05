@@ -180,6 +180,15 @@ impl HeaderItem {
         let content = if compact { short.min(full) } else { full };
         content + if editing { HEADER_GRIP } else { 0. }
     }
+    pub fn activation(self, id: u32) -> Option<UiAction> {
+        Some(match self {
+            Self::Capy => UiAction::Invoke { command: CommandId::ZenMode },
+            Self::Settings => UiAction::Invoke { command: CommandId::Settings },
+            Self::Fullscreen => UiAction::Invoke { command: CommandId::Fullscreen },
+            Self::Tool { .. } => UiAction::ActivateHeaderItem { id },
+            _ => return None,
+        })
+    }
     pub fn title_bar_role(self, documents: usize) -> TitleBarRole {
         match self {
             Self::Clock | Self::Battery | Self::Space => TitleBarRole::TitleBar,
@@ -729,7 +738,7 @@ pub struct HeaderView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_menu: Option<ContextMenu>,
 }
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HeaderItemView {
     pub menu: bool,
     pub double_click: bool,
@@ -761,6 +770,56 @@ pub struct HeaderComponentView {
     pub label: String,
     pub singleton: bool,
 }
+pub fn format_window_title(
+    tabs: &[crate::DocumentTab],
+    modified: bool,
+    app_name: &str,
+) -> String {
+    let tab_title = tabs
+        .iter()
+        .find(|t| t.active)
+        .or_else(|| tabs.first())
+        .map(|t| t.title.as_str())
+        .filter(|title| !title.is_empty());
+    match tab_title {
+        Some(title) if modified => format!("• {title} · {app_name}"),
+        Some(title) => format!("{title} · {app_name}"),
+        None => app_name.to_owned(),
+    }
+}
+
+impl UiSnapshot {
+    pub fn header_overflow_menu(&self, geometry: &HeaderGeometry, zone: usize) -> Option<ContextMenu> {
+        let hidden = geometry.hidden.get(zone)?;
+        let header = &self.layout.workspace.layout.header;
+        let loc = &self.settings.localization;
+        let title = HeaderZone::ALL[zone].overflow_label(loc).to_string();
+        let items = hidden.iter().filter_map(|id| {
+            let entry = header.entry(*id).ok()?;
+            let view = self.header_items.iter().find(|view| view.id == *id);
+            let label = view.map_or_else(|| entry.item.localized_label(loc), |v| v.label.clone());
+            use HeaderItem as I;
+            Some(match entry.item {
+                I::Menu | I::MenuLabels => ContextMenuItem::submenu(&label, self.application_menu(ApplicationMenu::Primary)?.sections.clone()),
+                I::Workspaces => ContextMenuItem::submenu(&label, self.workspace_switcher_menu.as_deref()?.sections.clone()),
+                I::Clock | I::Battery | I::Space => ContextMenuItem::submenu(&label, Vec::new()),
+                I::Capy | I::Settings | I::Fullscreen => ContextMenuItem::command(label, entry.item.activation(*id)?),
+                I::Tool { .. } if view.is_some_and(|v| v.menu) =>
+                    ContextMenuItem::submenu(&label, self.header_menus.iter().find(|(key, _)| key == id)?.1.sections.clone()),
+                I::DocumentTitle => ContextMenuItem::submenu(&label, self.drawing_selector_menu.as_deref()?.sections.clone()),
+                I::Tool { .. } => {
+                    let mut item = ContextMenuItem::command(label, entry.item.activation(*id)?);
+                    item.enabled = view.is_some_and(|v| v.enabled || v.has_variants);
+                    item.selected = view.map(|v| v.selected);
+                    item.icon = view.map(|v| std::sync::Arc::from(v.icon));
+                    item
+                }
+            })
+        }).collect();
+        Some(ContextMenu { title, sections: vec![items] })
+    }
+}
+
 impl<R: layer_render::CanvasRenderer> UiSession<R> {
     pub fn header_item_label(&self, item: HeaderItem) -> String {
         match item { HeaderItem::Tool { control } => self.header_tool_label(control), item => item.localized_label(self.localization()) }

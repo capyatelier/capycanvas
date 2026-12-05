@@ -657,6 +657,15 @@ impl ShellBridge {
         self.active_grants.retain(|_, (cid, _, _)| *cid != contact_id);
     }
 
+    fn menu_position(&self, pos: [f32; 2], captured: Option<PopupSurface>) -> Option<(PopupSurface, [f32; 2])> {
+        let menu = self.window.popup(HeadlessPopupSlot::Menu)?;
+        let surface = PopupSurface { slot: RuntimePopupSlot::Menu, generation: menu.generation };
+        let rect = ctk_scene::Rect::new(menu.origin[0], menu.origin[1], menu.logical_size[0] as f32, menu.logical_size[1] as f32);
+        if captured.map_or_else(|| rect.contains(pos), |owner| owner == surface) {
+            Some((surface, [pos[0] - rect.x, pos[1] - rect.y]))
+        } else { None }
+    }
+
     fn route_input(&mut self, input: RouterInput) {
         let mut dismiss = None;
         let sink = self.content_sink.as_ref();
@@ -680,7 +689,7 @@ impl ShellBridge {
             scale: self.window.scale,
             refresh_hz: self.clock.refresh_hz(),
             maximized: self.window.maximized,
-            fullscreen: false,
+            fullscreen: self.window.fullscreen(),
             tiled: TiledEdges::default(),
             capabilities: WindowCapabilities::default(),
             activated: self.window.activated,
@@ -829,6 +838,10 @@ impl ShellBridge {
                 let now = self.clock.now_ns();
                 self.send_configure(serial, false, false, now);
             }
+            ShellCmd::SetFullscreen(fullscreen) => {
+                let serial = self.window.set_fullscreen(fullscreen);
+                self.send_configure(serial, false, false, self.clock.now_ns());
+            }
             ShellCmd::SetLogicalSize(size) => {
                 let focus_changed = self.window.apply_configure(
                     size,
@@ -844,6 +857,7 @@ impl ShellBridge {
                 let (closed, serial, size) = self.window.open_popup(
                     slot,
                     spec.generation,
+                    spec.placed_origin.unwrap_or([spec.anchor_rect.x, spec.anchor_rect.max_y()]),
                     spec.logical_size,
                     spec.opened_input_ns,
                 );
@@ -1040,8 +1054,11 @@ impl ShellBridge {
                 position_logical,
             } => {
                 let p = to_pointer_phase(phase);
+                let captured = self.router.touch_popup(slot);
+                let popup = if p == PointerPhase::Down || captured.is_some() { self.menu_position(position_logical, captured) } else { None };
+                let (surface, pos) = popup.map_or((None, position_logical), |(ps, local)| (Some(ps), local));
                 let contact_id = (1u64 << 62) | (slot as u32 as u64);
-                let press_grant = if p == PointerPhase::Down {
+                let press_grant = if p == PointerPhase::Down && surface.is_none() {
                     Some(self.issue_grant(contact_id))
                 } else {
                     if matches!(p, PointerPhase::Up | PointerPhase::Cancel) {
@@ -1051,9 +1068,9 @@ impl ShellBridge {
                 };
                 self.route_input(RouterInput::Touch {
                     slot,
-                    surface: None,
+                    surface,
                     phase: p,
-                    position_logical: Some(position_logical),
+                    position_logical: Some(pos),
                     scale,
                     press_grant,
                     time,
@@ -1134,8 +1151,10 @@ impl ShellBridge {
                 position_logical,
                 delta_logical,
             } => {
+                let (surface, pos) = self.menu_position(position_logical, None)
+                    .map_or((None, position_logical), |(ps, local)| (Some(ps), local));
                 self.route_input(RouterInput::Scroll {
-                    position_logical: Some(position_logical),
+                    surface, position_logical: Some(pos),
                     delta_logical,
                     modifiers: self.modifiers,
                     time_ns: now,

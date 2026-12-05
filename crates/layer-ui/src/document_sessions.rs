@@ -529,6 +529,22 @@ pub struct DrawingSelector {
 }
 impl DrawingSelector {
     pub const DIALOG: crate::DialogIntent=crate::DialogIntent::editor(Some(crate::DialogPrimary::Close));
+    pub fn context_menu(&self) -> crate::ContextMenu {
+        let mut sections = self.page.sections.clone();
+        let mut close_rows = Vec::new();
+        if let Some(drawings) = sections.first_mut() {
+            for row in drawings {
+                if let Some(crate::UiAction::Phone { action: crate::PhoneAction::Drawing { id, close: false } }) = row.action.as_ref() {
+                    let label = std::mem::take(&mut row.hint);
+                    close_rows.push(crate::ContextMenuItem::command(label, crate::UiAction::Phone {
+                        action: crate::PhoneAction::Drawing { id: *id, close: true },
+                    }));
+                }
+            }
+        }
+        if !close_rows.is_empty() { sections.insert(1, close_rows); }
+        crate::ContextMenu { title: self.page.label.clone(), sections }
+    }
     pub fn new(labels: &[DocumentTabLabel], current: u64, new: &crate::CommandState, localization: &Localizer) -> Self {
         let caption = |label: &DocumentTabLabel| format!("{}{}", if label.modified { "• " } else { "" }, label.title);
         let rows = labels.iter().map(|label| {

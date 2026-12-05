@@ -375,7 +375,7 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
 
     let pen_down = PointerEvent::pen(7, PointerPhase::Down, [120.0, 24.0], [400.0, 400.0], 1_000_000);
     let tap_down = scroll.handle_pointer(&pen_down, Some((scroll_id, scroll_tx, 200.0)), Some(42));
-    assert_eq!(tap_down.capture, CaptureAction::Request);
+    assert!(tap_down.requests_capture());
     assert!(matches!(
         scroll.direct_gesture(),
         Some(crate::DirectGestureBinding::Scroll { key, transform_id, slop_cleared: false, .. })
@@ -2369,6 +2369,31 @@ fn pointer_press_rebuilds_only_interactive_component() {
         |_, _, _, _, _| false, |_, _| (),
     );
     assert!(up_interactive.needs_rebuild);
+    let leave = crate::dispatch_leave(&mut comps, &mut shell, [200.0, 100.0], 5, |_| ());
+    assert!(leave.needs_rebuild);
+    let touch = PointerEvent::touch(1, PointerPhase::Down, [20.0, 20.0], [200.0, 100.0], 6);
+    let touch_cancel = touch.with_phase(PointerPhase::Cancel);
+    let touch_down = crate::dispatch_pointer_event(&mut comps, &mut shell, &[], touch, |_, _, _, _, _| false, |_, _| ());
+    assert!(touch_down.needs_rebuild);
+    let build_fill = |comps: &mut crate::Components<PressComp>| {
+        let mut scene = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+        comps.build_scene(&(), [200.0, 100.0], 1.0, &mut scene.splice_target());
+        scene.list.commands.iter().find_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::QuadSdf { rect, fill, .. } if rect.x == 0.0 => Some(*fill),
+            _ => None,
+        }).expect("interactive button fill")
+    };
+    assert_eq!(build_fill(&mut comps), ctk_scene::Color::WHITE.0);
+    let cancel = crate::dispatch_pointer_event(&mut comps, &mut shell, &[], touch_cancel, |_, _, _, _, _| false, |_, _| ());
+    assert!(cancel.needs_rebuild);
+    assert_eq!(build_fill(&mut comps), [0.3; 4]);
+    let down = PointerEvent::touch(2, PointerPhase::Down, [20.0, 20.0], [200.0, 100.0], 8);
+    let _ = crate::dispatch_pointer_event(&mut comps, &mut shell, &[], down, |_, _, _, _, _| false, |_, _| ());
+    assert_eq!(build_fill(&mut comps), ctk_scene::Color::WHITE.0);
+    let mut cancelled = crate::WindowOutcome::default();
+    crate::cancel_active_capture(&mut comps, &mut shell, 9, &mut cancelled, |_| ());
+    assert!(cancelled.needs_rebuild);
+    assert_eq!(build_fill(&mut comps), [0.3; 4]);
 }
 
 #[test]

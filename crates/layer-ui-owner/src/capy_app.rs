@@ -1,5 +1,5 @@
 use crate::owner::OwnerSender;
-use crate::owner_state::{OwnerMsg, dark_theme_override_from_env};
+use crate::owner_state::{OwnerMsg, StatusInterest, dark_theme_override_from_env};
 use arc_swap::ArcSwap;
 use ctk::{ImeCursorState, KeyPress, MouseButton, PointerEvent, PointerPhase, StillBackdropRect};
 use ctk_render::UiRenderer;
@@ -25,10 +25,12 @@ use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
 use layer_render_wgpu::BackdropRegion;
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
-    CloseDecision, ContactPhase, DocumentLocation, Localizer, PenDeviceInfo, PointerButton,
-    UiAction, UiLanguage, UiSnapshot,
+    CloseDecision, CommandId, ContactPhase, DocumentLocation, KeyChord, Localizer, PenDeviceInfo,
+    Platform, PointerButton, Settings, UiAction, UiLanguage, UiSnapshot, shortcut_key,
 };
-use layer_ui_app::a11y::{DRAWING_CANVAS_NODE_ID, ROOT_NODE_ID};
+use layer_ui_app::a11y::{
+    DRAWING_CANVAS_NODE_ID, DRAWING_TABS_NODE_ID, ROOT_NODE_ID, drawing_tab_node_id,
+};
 use layer_ui_app::panels::navigator::NavigatorOverviewSpec;
 use layer_ui_app::{
     BRUSH_STAMP_TEXTURE_BASE, BRUSH_SWATCH_TEXTURE_BASE, LAYER_THUMB_POOL_CAPACITY,
@@ -143,6 +145,7 @@ pub enum CapyAction {
     SelectDrawingTab(String),
     CloseDrawingTab(String),
     ReorderDrawingTab { id: String, before_id: Option<String> },
+    DrawingTabOrderHistory { redo: bool },
     RestartCanvas,
     NavigatorOverviews(Vec<NavigatorOverviewSpec>),
     RequestThumbnails(Vec<(u64, u64, bool)>),
@@ -236,6 +239,7 @@ pub trait HostServices: Send + Sync + 'static {
     }
     fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform;
     fn workspaces_dir(&self) -> Option<PathBuf>;
+    fn system_status(&self) -> Option<(SystemStatus, std::time::Duration)> { None }
     fn load_saved_settings(&self) -> Option<String> {
         None
     }
@@ -398,6 +402,9 @@ impl ActionSink<CapyAction> for CapyActionSink {
             }
             CapyAction::ReorderDrawingTab { id, before_id } => {
                 self.owner.send(OwnerMsg::ReorderDrawingTab { id, before_id });
+            }
+            CapyAction::DrawingTabOrderHistory { redo } => {
+                self.owner.send(OwnerMsg::DrawingTabOrderHistory { redo });
             }
             CapyAction::RestartCanvas => {
                 self.owner.send(OwnerMsg::RestartCanvas);
@@ -590,6 +597,29 @@ pub(crate) fn key_press_to_ui_input(
     })
 }
 
+pub(crate) fn undo_redo_shortcut(
+    key: &KeyPress,
+    settings: &Settings,
+    platform: Platform,
+) -> Option<bool> {
+    let modifiers = key_modifiers_for_platform(key.modifiers, platform);
+    let Some(layer_ui::UiInput::Key { key: name, latin, .. }) =
+        key_press_to_ui_input(key, true, modifiers)
+    else {
+        return None;
+    };
+    let chord = KeyChord::new(shortcut_key(&name, latin.as_deref()), modifiers);
+    for (command, redo) in [(CommandId::Undo, false), (CommandId::Redo, true)] {
+        if settings
+            .action_keys(&UiAction::Invoke { command }, platform)
+            .contains(&chord)
+        {
+            return Some(redo);
+        }
+    }
+    None
+}
+
 pub struct CapyContentSink {
     owner: OwnerSender,
     pen_info_fn: Arc<dyn Fn(&PenDeviceDescriptor) -> Arc<PenDeviceInfo> + Send + Sync>,
@@ -754,6 +784,8 @@ pub struct CapyCtkApp {
     host: WorkspaceHost,
     non_canvas_focus: Arc<AtomicBool>,
     navigator_overviews: Vec<NavigatorOverviewSpec>,
+    status_subscription: Option<mpsc::Sender<StatusInterest>>,
+    status_visible: bool,
     chrome: ChromePublisher,
     env_dark_override: Option<bool>,
 }
@@ -766,6 +798,8 @@ impl CapyCtkApp {
             host,
             non_canvas_focus,
             navigator_overviews: Vec::new(),
+            status_subscription: None,
+            status_visible: false,
             chrome: ChromePublisher {
                 chrome,
                 owner,
@@ -775,6 +809,27 @@ impl CapyCtkApp {
             },
             env_dark_override: dark_theme_override_from_env(),
         }
+    }
+
+    pub(crate) fn with_status_subscription(mut self, tx: mpsc::Sender<StatusInterest>) -> Self {
+        self.status_subscription = Some(tx);
+        self
+    }
+
+    fn sync_status_subscription(&mut self) {
+        let visible = self.host.system_status_visible();
+        if visible != self.status_visible {
+            self.status_visible = visible;
+            if let Some(tx) = &self.status_subscription { let _ = tx.send(StatusInterest::Visible(visible)); }
+        }
+    }
+
+    fn is_drawing_tab_focused(&self) -> bool {
+        self.host.focused_a11y_node().is_some_and(|node| {
+            node == DRAWING_TABS_NODE_ID
+                || self.host.snapshot().is_some_and(|s| s.document.tabs.iter()
+                    .any(|tab| drawing_tab_node_id(&tab.id) == node))
+        })
     }
 
     fn convert_outcome(
@@ -969,7 +1024,21 @@ impl CtkApp for CapyCtkApp {
                 let consumed = out.consumed;
                 let mut outcome = self.convert_outcome(out, now_ns);
                 if !consumed && !taken {
-                    outcome.push_action(CapyAction::Key { key, input_ns });
+                    let tab_history = self.is_drawing_tab_focused().then(|| {
+                        let platform = self.host.platform();
+                        match self.host.snapshot() {
+                            Some(snap) => {
+                                undo_redo_shortcut(&key, &snap.settings.settings, snap.settings.platform)
+                            }
+                            None => undo_redo_shortcut(&key, &Settings::default(), platform),
+                        }
+                    }).flatten();
+                    if let Some(redo) = tab_history {
+                        outcome.push_action(CapyAction::DrawingTabOrderHistory { redo });
+                        outcome.consumed = true;
+                    } else {
+                        outcome.push_action(CapyAction::Key { key, input_ns });
+                    }
                 }
                 outcome
             }
@@ -977,11 +1046,20 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.ime_event(&ime, now_ns);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::PopupMotion { slot, pos, .. } => {
-                if slot == PopupSlot::Menu {
-                    let _ = self.host.popup_pointer_motion(pos);
+            AppInput::PopupGesture { surface, gesture, now_ns } if surface.slot == PopupSlot::Menu => {
+                match gesture {
+                    ctk_runtime::state::PopupGesture::Scroll { pos, delta_y } =>
+                        AppDirty { a11y: self.host.popup_scroll(pos, delta_y), ..Default::default() }.into(),
+                    ctk_runtime::state::PopupGesture::Touch { id, phase, pos } => {
+                        let out = self.host.popup_touch(id, phase, pos, now_ns);
+                        self.convert_outcome(out, now_ns)
+                    }
                 }
-                InputOutcome::default()
+            }
+            AppInput::PopupGesture { .. } => InputOutcome::default(),
+            AppInput::PopupMotion { slot, pos, .. } => {
+                let a11y = slot == PopupSlot::Menu && self.host.popup_pointer_motion(pos);
+                AppDirty { a11y, ..Default::default() }.into()
             }
             AppInput::PopupClick { slot, pos, now_ns, .. } => {
                 if slot == PopupSlot::Menu {
@@ -1016,13 +1094,20 @@ impl CtkApp for CapyCtkApp {
     fn notify(&mut self, event: AppEvent<UiSnapshot, CapyUiEvent>) -> NotifyOutcome {
         match event {
             AppEvent::Snapshot { snapshot, now_ns } => {
+                let status_changed = self.host.snapshot().is_none_or(|prev| {
+                    !Arc::ptr_eq(&prev.layout, &snapshot.layout)
+                        || prev.customization.header_editing != snapshot.customization.header_editing
+                        || prev.settings.platform != snapshot.settings.platform
+                });
                 let was_renaming = self.host.is_renaming_layer();
                 let rebuild = self.host.update_snapshot(snapshot, now_ns);
                 let ime = self.host.is_renaming_layer() != was_renaming;
+                if status_changed { self.sync_status_subscription(); }
                 AppDirty { rebuild, a11y: rebuild || ime }.into()
             }
             AppEvent::WindowChrome(chrome) => {
                 let changed = self.host.set_window_chrome(chrome);
+                if changed { self.sync_status_subscription(); }
                 AppDirty { rebuild: changed, a11y: changed }.into()
             }
             AppEvent::TextureReady { key, texture_id } => {
@@ -1193,14 +1278,15 @@ impl CtkApp for CapyCtkApp {
     }
 
     fn active_popup(&self, slot: PopupSlot) -> Option<AppPopupDescriptor> {
-        let popup = match slot {
-            PopupSlot::Menu => self.host.active_menu_popup()?,
-            PopupSlot::Tooltip => self.host.active_tooltip_popup()?,
+        let (popup, bounds) = match slot {
+            PopupSlot::Menu => { let (root, bounds) = self.host.menu_surface()?; (root, Some(bounds)) }
+            PopupSlot::Tooltip => (self.host.active_tooltip_popup()?, None),
         };
         Some(AppPopupDescriptor {
             id: popup.id,
             anchor_rect: popup.anchor_rect,
-            logical_size: popup.logical_size,
+            placed_origin: bounds.map(|r| [r.x, r.y]),
+            logical_size: bounds.map_or(popup.logical_size, |r| [r.width.ceil() as u32, r.height.ceil() as u32]),
             grab: popup.grab,
             opened_input_ns: popup.opened_input_ns,
             content_rev: self.host.popup_content_rev(self.env_dark_override),
@@ -1209,12 +1295,12 @@ impl CtkApp for CapyCtkApp {
 
     fn build_popup_scene(&mut self, slot: PopupSlot, scale: f32) -> Option<SceneTransaction> {
         let popup = match slot {
-            PopupSlot::Menu => self.host.active_menu_popup()?.clone(),
-            PopupSlot::Tooltip => self.host.active_tooltip_popup()?.clone(),
+            PopupSlot::Menu => self.host.active_menu_popup()?,
+            PopupSlot::Tooltip => self.host.active_tooltip_popup()?,
         };
         Some(
             self.host
-                .build_popup_scene(&popup, self.env_dark_override, scale),
+                .build_popup_scene(popup, self.env_dark_override, scale),
         )
     }
 
@@ -1388,7 +1474,7 @@ mod tests {
 
         struct NoopA11y;
         impl AccessibilityPlatform for NoopA11y {
-            fn is_active(&self) -> bool { false }
+            fn is_active(&self) -> bool { true }
             fn set_focused(&mut self, _: bool) {}
             fn set_root_bounds(&mut self, _: f64, _: f64) {}
             fn update_tree(&mut self, _: accesskit::TreeUpdate) {}
@@ -1512,36 +1598,41 @@ mod tests {
             ShellUiSender::from_ui_tx(ui_tx.clone()),
         );
 
+        let menu_scene = std::cell::RefCell::new(None);
         let sync_ui = |tx: &mpsc::Sender<CapyUiMsg>| {
             let (reply_tx, reply_rx) = mpsc::channel();
             tx.send(UiMsg::App(CapyUiEvent::Sync(reply_tx), Delivery::AfterRender)).unwrap();
             reply_rx.recv_timeout(Duration::from_secs(2)).expect("ui sync");
             for msg in comp_rx.try_iter() {
-                if let ctk_runtime::state::CompMsg::Scene { scene_seq, hit_regions, .. } = msg {
-                    shared.ui.publish_presented_hits_arc(scene_seq, hit_regions);
+                match msg {
+                    ctk_runtime::state::CompMsg::Scene { scene_seq, hit_regions, .. } =>
+                        shared.ui.publish_presented_hits_arc(scene_seq, hit_regions),
+                    ctk_runtime::state::CompMsg::PopupScene { slot: PopupSlot::Menu, generation, scene, .. } =>
+                        *menu_scene.borrow_mut() = Some((generation, scene)),
+                    _ => {}
                 }
             }
             let (r2_tx, r2_rx) = mpsc::channel();
             tx.send(UiMsg::App(CapyUiEvent::Sync(r2_tx), Delivery::AfterRender)).unwrap();
             r2_rx.recv_timeout(Duration::from_secs(2)).expect("ui present ack sync");
         };
-        let query_blend_rect = |tx: &mpsc::Sender<CapyUiMsg>| {
+        let query_rect = |tx: &mpsc::Sender<CapyUiMsg>, target: TargetQuery| {
             let (reply_tx, reply_rx) = mpsc::channel();
             tx.send(UiMsg::App(
-                CapyUiEvent::QueryTarget(TargetQuery::LayerBlend, reply_tx),
+                CapyUiEvent::QueryTarget(target, reply_tx),
                 Delivery::Inline,
             ))
             .unwrap();
             reply_rx
                 .recv_timeout(Duration::from_secs(2))
-                .expect("query blend rect")
-                .expect("blend rect present")
+                .expect("query target rect")
+                .expect("target rect present")
         };
 
         ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
         sync_ui(&ui_tx);
         let _ = action_rx.try_iter().count();
-        let blend_r = query_blend_rect(&ui_tx);
+        let blend_r = query_rect(&ui_tx, TargetQuery::LayerBlend);
         let bc = [blend_r.x + blend_r.width * 0.5, blend_r.y + blend_r.height * 0.5];
 
         let apply_emitted_ui_actions = |session: &mut UiSession<DummyRenderer>,
@@ -1565,25 +1656,19 @@ mod tests {
             ui_actions
         };
 
-        let blend_count = snap
-            .document
-            .layer_tools
-            .blend_menu
-            .as_ref()
-            .unwrap()
-            .sections
-            .iter()
-            .flatten()
-            .count()
-            .max(1);
-        let item_y = |spec: &PopupOpenSpec, item_idx: usize| {
-            let h = spec.logical_size[1] as f32;
-            let step = (h - 12.0) / blend_count as f32;
-            (6.0 + (item_idx as f32 + 0.5) * step).clamp(8.0, h - 8.0)
+        let row_point = |generation: u64, label: &str| -> Option<[f32; 2]> {
+            let scene = menu_scene.borrow();
+            let (id, scene) = scene.as_ref()?;
+            if *id != generation { return None; }
+            scene.display_list.commands.iter().find_map(|c| match c {
+                ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == label =>
+                    Some([run.rect.x + run.rect.width * 0.5, run.rect.y + run.rect.height * 0.5]),
+                _ => None,
+            })
         };
 
         let mods = KeyModifiers::default();
-        let (idx_m, _, val_m) = &blend_choices[0];
+        let (_, label_m, val_m) = &blend_choices[0];
         router.handle(
             RouterInput::PointerMove { position_logical: bc, scale: 1.0, modifiers: mods, time: InputTimestamp::same(10) },
             |_| {},
@@ -1606,7 +1691,7 @@ mod tests {
         let spec_m = *shell.opened.lock().unwrap().last().expect("mouse opened blend menu");
         router.set_popup_generation(PopupSlot::Menu, Some(spec_m.generation));
         let pop_m = PopupSurface { slot: PopupSlot::Menu, generation: spec_m.generation };
-        let click_m = [spec_m.logical_size[0] as f32 * 0.5, item_y(&spec_m, *idx_m)];
+        let click_m = row_point(spec_m.generation, label_m).expect("first available painted blend row");
         router.handle(
             RouterInput::PopupPointerClick {
                 slot: pop_m.slot, generation: pop_m.generation,
@@ -1632,14 +1717,14 @@ mod tests {
         sync_ui(&ui_tx);
         router.set_popup_generation(PopupSlot::Menu, None);
 
-        let (idx_p, _, _) = &blend_choices[1];
+        let (_, label_p, _) = &blend_choices[1];
         assert!(!router.route_pen(7, None, PenContactPhase::Down, bc, mods, None, 100, |_| {}));
         assert!(!router.route_pen(7, None, PenContactPhase::Up, bc, mods, None, 110, |_| {}));
         sync_ui(&ui_tx);
         let spec_p = *shell.opened.lock().unwrap().last().expect("pen opened blend menu");
         router.set_popup_generation(PopupSlot::Menu, Some(spec_p.generation));
         let pop_p = PopupSurface { slot: PopupSlot::Menu, generation: spec_p.generation };
-        let click_p = [spec_p.logical_size[0] as f32 * 0.5, item_y(&spec_p, *idx_p)];
+        let click_p = row_point(spec_p.generation, label_p).expect("second available painted blend row");
         assert!(!router.route_pen(7, Some(pop_p), PenContactPhase::Down, click_p, mods, None, 120, |_| {}));
         assert!(!router.route_pen(7, Some(pop_p), PenContactPhase::Up, click_p, mods, None, 130, |_| {}));
         sync_ui(&ui_tx);
@@ -1715,6 +1800,7 @@ mod tests {
             .unwrap();
         sync_ui(&ui_tx);
         let spec_a = *shell.opened.lock().unwrap().last().expect("a11y opened blend menu");
+        assert_ne!(spec_a.generation, spec_k.generation, "AT must open a fresh native menu");
         router.set_popup_generation(PopupSlot::Menu, Some(spec_a.generation));
         let _ = action_rx.try_iter().count();
         let mut outside_actions = Vec::new();
@@ -1748,6 +1834,59 @@ mod tests {
             !action_rx.try_iter().any(|a| matches!(a, CapyAction::Ui { .. } | CapyAction::Proof { .. })),
             "outside press must emit zero UI or paint actions"
         );
+
+        router.set_popup_generation(PopupSlot::Menu, None);
+        let menu = layer_ui::ApplicationMenu::Edit;
+        let edit = query_rect(&ui_tx, TargetQuery::Menu(menu));
+        let opener = [edit.x + edit.width * 0.5, edit.y + edit.height * 0.5];
+        router.handle(RouterInput::PointerEnter { surface: None, position_logical: opener }, |_| {});
+        for pressed in [true, false] {
+            router.handle(RouterInput::PointerButton {
+                button: MouseButton::Primary, pressed, scale: 1.0, modifiers: mods,
+                press_grant: None, time: InputTimestamp::same(325),
+            }, |_| {});
+        }
+        sync_ui(&ui_tx);
+        let before_resize = *shell.opened.lock().unwrap().last().unwrap();
+        assert_ne!(before_resize.generation, spec_a.generation);
+        ui_tx.send(UiMsg::Viewport { logical_size: [viewport[0] as u32, 300], scale: 1.0 }).unwrap();
+        sync_ui(&ui_tx);
+        let short = *shell.opened.lock().unwrap().last().unwrap();
+        assert_eq!(short.generation, before_resize.generation);
+        assert!(short.logical_size[1] <= 300, "native bounds {short:?} after resizing {before_resize:?}");
+        let surface = PopupSurface { slot: short.slot, generation: short.generation };
+        router.set_popup_generation(short.slot, Some(short.generation));
+        let menu_item = snap.application_menu(menu).unwrap().sections.iter().flatten()
+            .rfind(|item| item.enabled && item.action.is_some()).unwrap();
+        let last_label = menu_item.label.to_string();
+        let last_action = menu_item.action.clone().unwrap();
+        let point = [short.logical_size[0] as f32 * 0.5, short.logical_size[1] as f32 * 0.5];
+        let wheel = |dy| RouterInput::Scroll { surface: Some(surface), position_logical: Some(point),
+            delta_logical: [0.0, dy], modifiers: mods, time_ns: 330 };
+        assert!(row_point(short.generation, &last_label).is_none());
+        router.handle(wheel(10_000.0), |_| {});
+        sync_ui(&ui_tx);
+        assert!(row_point(short.generation, &last_label).is_some());
+        router.handle(wheel(-10_000.0), |_| {});
+        sync_ui(&ui_tx);
+        let touch = |phase, pos: [f32; 2], time_ns| RouterInput::Touch {
+            slot: 7, surface: (phase == ctk::PointerPhase::Down).then_some(surface), phase,
+            position_logical: Some(pos), scale: 1.0, press_grant: None, time: InputTimestamp::same(time_ns),
+        };
+        router.handle(touch(ctk::PointerPhase::Down, point, 340), |_| {});
+        let outside = [point[0], -1000.0];
+        router.handle(touch(ctk::PointerPhase::Move, outside, 350), |_| {});
+        router.handle(touch(ctk::PointerPhase::Up, outside, 360), |_| {});
+        sync_ui(&ui_tx);
+        assert!(!action_rx.try_iter().any(|a| matches!(a, CapyAction::Ui { .. })));
+        let bottom = row_point(short.generation, &last_label).expect("drag reveals the last enabled menu row");
+        router.handle(touch(ctk::PointerPhase::Down, bottom, 370), |_| {});
+        sync_ui(&ui_tx);
+        assert!(!action_rx.try_iter().any(|a| matches!(a, CapyAction::Ui { .. })));
+        router.handle(touch(ctk::PointerPhase::Up, bottom, 380), |_| {});
+        sync_ui(&ui_tx);
+        let actions = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
+        assert!(actions.contains(&last_action));
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
         ui_handle.join().unwrap();
@@ -2296,15 +2435,17 @@ mod tests {
             &[layer_ui::HeaderItem::Clock, layer_ui::HeaderItem::Battery],
         );
         let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let (status_tx, status_rx) = mpsc::channel();
         let mut app = CapyCtkApp::new(
             Arc::new(AtomicBool::new(false)),
             owner,
             Arc::new(CapyChrome::default()),
-        );
+        ).with_status_subscription(status_tx);
         app.set_accessibility_active(true);
         let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
         let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
 
+        assert!(status_rx.try_recv().is_err());
         let hidden_out = app.notify(AppEvent::Custom {
             query: CapyUiEvent::SystemStatus(SystemStatus {
                 clock_text: Some("09:41".into()),
@@ -2324,6 +2465,7 @@ mod tests {
             ctk::WindowCapabilities::default(),
         );
         let _ = app.notify(AppEvent::WindowChrome(fs));
+        assert!(matches!(status_rx.try_recv(), Ok(StatusInterest::Visible(true))));
         let _ = app.build_scene([1400.0, 900.0], 1.0, 2_000);
 
         let visible_out = app.notify(AppEvent::Custom {
@@ -2336,6 +2478,9 @@ mod tests {
             now_ns: 3_000,
         });
         assert!(visible_out.dirty.rebuild);
+        assert!(status_rx.try_recv().is_err());
+        let _ = app.notify(AppEvent::WindowChrome(ctk::WindowChromeState::default()));
+        assert!(matches!(status_rx.try_recv(), Ok(StatusInterest::Visible(false))));
     }
 
     #[test]

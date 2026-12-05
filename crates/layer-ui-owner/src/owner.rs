@@ -2,10 +2,10 @@ use crate::capy_app::{
     CapyChrome, CapySharedState as SharedState, CapyUiEvent, CapyUiMsg as UiMsg, HostServices,
     LaunchProbeInfo, PublishedBackdropSource, brush_swatch_key,
     brush_swatch_pool, key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key,
-    layer_thumb_pool, to_backdrop_regions, waveform_key, waveform_pool,
+    layer_thumb_pool, to_backdrop_regions, undo_redo_shortcut, waveform_key, waveform_pool,
 };
 use crate::owner_state::{
-    GesturePhase, OwnerMsg, OwnerQuery, dark_theme_override_from_env,
+    GesturePhase, OwnerMsg, OwnerQuery, StatusInterest, dark_theme_override_from_env,
 };
 use ctk_runtime::model::{
     self, Batch, Coalesce, Demand, Inbox, ModelApp, ModelMsg, NextWake, Route, coalesce,
@@ -28,7 +28,7 @@ use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
     BubbleAction, CanvasCursor, ColorAction, ColorWheelPart, ContactPhase, DocumentLocation,
     EffectAction, Localizer, NumericOperation, PointerButton, PointerKind, ResizeEdge,
-    TouchPolicy, UiAction, UiChange, UiInput, UiLanguage, UiSession, UiSnapshot, WorkspacePreset,
+    TouchPolicy, UiAction, UiChange, UiInput, UiLanguage, UiSession, UiSnapshot, WorkspacePreset, format_window_title,
 };
 use layer_ui_app::panels::navigator::NavigatorOverviewSpec;
 use layer_workspace::{Owner as WorkspaceOwner, StoreWorker, WorkspaceController, WorkspaceInput};
@@ -304,6 +304,7 @@ pub struct OwnerInit {
     pub screen: Option<layer_ui::ScreenInfo>,
     pub non_canvas_focus: Arc<AtomicBool>,
     pub chrome: Arc<CapyChrome>,
+    pub status_activity: mpsc::Sender<StatusInterest>,
 }
 
 #[derive(Clone)]
@@ -472,6 +473,9 @@ struct OwnerRuntime {
     ui_tx: mpsc::Sender<UiMsg>,
     shared: Arc<SharedState>,
     chrome: Arc<CapyChrome>,
+    status_activity: mpsc::Sender<StatusInterest>,
+    status_live_ink: bool,
+    pending_system_status: Option<layer_ui_app::SystemStatus>,
     session: UiSession<RenderWorker>,
     workspaces: Option<WorkspaceController<StoreWorker>>,
     workspace_wake_pending: Arc<AtomicBool>,
@@ -516,20 +520,500 @@ struct OwnerRuntime {
     awaiting_document_frame: Option<u64>,
     non_canvas_focus: Arc<AtomicBool>,
     navigator_overviews: Vec<NavigatorOverviewSpec>,
-    document_tabs: layer_ui::DocumentTabs,
-    tab_entries: HashMap<u64, OwnerTab>,
-    startup_tab_replaceable: bool,
+    drawing_tabs: DrawingTabStore<RenderWorker>,
     latency_trace: Option<Arc<LatencyTrace>>,
     pending_pen_sequences: Vec<u64>,
     #[cfg(any(test, feature = "test-support"))]
     all_stats: Arc<std::sync::Mutex<Vec<Arc<std::sync::Mutex<layer_canvas_host::timing::Stats>>>>>,
 }
 
-struct OwnerTab {
+struct OwnerTab<R: CanvasRenderer> {
     title: String,
     width: u32,
     height: u32,
-    parked: Option<Box<UiSession<RenderWorker>>>,
+    parked: Option<Box<UiSession<R>>>,
+}
+
+struct DrawingTabStore<R: CanvasRenderer> {
+    tabs: layer_ui::DocumentTabs,
+    entries: HashMap<u64, OwnerTab<R>>,
+    startup_replaceable: bool,
+}
+
+impl<R: CanvasRenderer> DrawingTabStore<R> {
+    fn new(session: &UiSession<R>) -> Self {
+        let tabs = layer_ui::DocumentTabs::default();
+        let mut entries = HashMap::new();
+        if let Some(tab) = session.state().tabs.first().cloned() {
+            entries.insert(
+                tabs.selected(),
+                OwnerTab {
+                    title: tab.title,
+                    width: tab.width,
+                    height: tab.height,
+                    parked: None,
+                },
+            );
+        }
+        Self {
+            tabs,
+            entries,
+            startup_replaceable: true,
+        }
+    }
+
+    fn order(&self) -> &[u64] {
+        self.tabs.order()
+    }
+
+    fn selected(&self) -> u64 {
+        self.tabs.selected()
+    }
+
+    fn selector_menu(&self, active: &UiSession<R>) -> layer_ui::ContextMenu {
+        let labels: Vec<_> = self.order().iter().filter_map(|&id| {
+            let session = if id == self.selected() { active } else { self.entries.get(&id)?.parked.as_deref()? };
+            Some(layer_ui::DocumentTabLabel::new(id, &session.state().document_file, active.localization()))
+        }).collect();
+        layer_ui::DrawingSelector::new(
+            &labels, self.selected(), &active.command(layer_ui::CommandId::NewDocument), active.localization(),
+        ).context_menu()
+    }
+
+    fn sync_snapshot(&mut self, session: &UiSession<R>, snap: &mut UiSnapshot) {
+        let selected = self.tabs.selected();
+        if let Some(active) = self.entries.get_mut(&selected) {
+            if let Some(current) = session.state().tabs.first() {
+                if active.title != current.title { active.title.clone_from(&current.title); }
+                active.width = current.width;
+                active.height = current.height;
+            }
+        }
+        let same_tabs = self.tabs.order().len() == snap.document.tabs.len()
+            && self.tabs.order().iter().zip(&snap.document.tabs).all(|(&id, prior)| {
+                self.entries.get(&id).is_some_and(|tab| prior.id.parse::<u64>().ok() == Some(id)
+                    && prior.title == tab.title && prior.width == tab.width && prior.height == tab.height
+                    && prior.active == (id == selected))
+            });
+        if !same_tabs && !self.tabs.order().is_empty() {
+            let tabs = self
+                .tabs
+                .order()
+                .iter()
+                .filter_map(|&id| {
+                    let tab = self.entries.get(&id)?;
+                    Some(layer_ui::DocumentTab {
+                        id: id.to_string(),
+                        title: tab.title.clone(),
+                        width: tab.width,
+                        height: tab.height,
+                        active: id == selected,
+                    })
+                })
+                .collect();
+            Arc::make_mut(&mut snap.document).tabs = tabs;
+        }
+    }
+
+    fn adopt_session(
+        &mut self,
+        active: &mut UiSession<R>,
+        incoming: UiSession<R>,
+        canvas_size: [u32; 2],
+        startup_drawing: bool,
+    ) {
+        let title = incoming
+            .state()
+            .tabs
+            .first()
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        let replace_current = startup_drawing
+            || (self.startup_replaceable
+                && self.tabs.order().len() == 1
+                && !active.state().document_file.modified);
+        if replace_current {
+            *active = incoming;
+            let selected = self.tabs.selected();
+            if let Some(tab) = self.entries.get_mut(&selected) {
+                tab.title = title;
+                tab.width = canvas_size[0];
+                tab.height = canvas_size[1];
+                tab.parked = None;
+            }
+            self.startup_replaceable = startup_drawing;
+        } else {
+            let mut outgoing = std::mem::replace(active, incoming);
+            let _ = outgoing.park_document();
+            let old_selected = self.tabs.selected();
+            if let Some(tab) = self.entries.get_mut(&old_selected) {
+                if let Some(current) = outgoing.state().tabs.first() {
+                    tab.title = current.title.clone();
+                    tab.width = current.width;
+                    tab.height = current.height;
+                }
+                tab.parked = Some(Box::new(outgoing));
+            }
+            let new_id = self.tabs.add();
+            self.entries.insert(
+                new_id,
+                OwnerTab {
+                    title,
+                    width: canvas_size[0],
+                    height: canvas_size[1],
+                    parked: None,
+                },
+            );
+            self.startup_replaceable = false;
+        }
+    }
+
+    fn prepare_incoming(
+        &mut self,
+        active: &mut UiSession<R>,
+        target: u64,
+        make_renderer: impl FnOnce(&mut UiSession<R>, layer_core::color::DocumentColor) -> Result<R, String>,
+        configure: impl FnOnce(&mut UiSession<R>, &UiSession<R>) -> Result<(), String>,
+    ) -> Result<Option<Box<UiSession<R>>>, String> {
+        let Some(slot) = self.entries.get_mut(&target) else { return Ok(None) };
+        let Some(mut incoming) = slot.parked.take() else { return Ok(None) };
+        let color = incoming.engine().document().composition().color;
+        let prepared = (|| {
+            let renderer = make_renderer(active, color)?;
+            incoming.replace_renderer(renderer)?;
+            configure(&mut incoming, active)
+        })();
+        if let Err(error) = prepared {
+            if !incoming.rendering_suspended() { let _ = incoming.suspend_renderer(); }
+            slot.parked = Some(incoming);
+            if !active.rendering_suspended() { let _ = active.suspend_renderer(); }
+            active.set_host_error_copy(Some(layer_ui::DocumentHostErrorCopy::Document(layer_ui::DocumentHostError::CanvasStopped)));
+            return Err(error);
+        }
+        Ok(Some(incoming))
+    }
+
+    fn select_tab(
+        &mut self,
+        active: &mut UiSession<R>,
+        target_id: &str,
+        make_renderer: impl FnOnce(&mut UiSession<R>, layer_core::color::DocumentColor) -> Result<R, String>,
+        configure: impl FnOnce(&mut UiSession<R>, &UiSession<R>) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let Some(target) = parse_tab_id(target_id) else {
+            return Ok(false);
+        };
+        if !self.tabs.order().contains(&target) || target == self.tabs.selected() {
+            return Ok(false);
+        }
+        let Some(incoming) = self.prepare_incoming(active, target, make_renderer, configure)? else {
+            return Ok(false);
+        };
+        let mut outgoing = std::mem::replace(active, *incoming);
+        let _ = outgoing.park_document();
+        let old_selected = self.tabs.selected();
+        if let Some(tab) = self.entries.get_mut(&old_selected) {
+            if let Some(current) = outgoing.state().tabs.first() {
+                tab.title = current.title.clone();
+                tab.width = current.width;
+                tab.height = current.height;
+            }
+            tab.parked = Some(Box::new(outgoing));
+        }
+        let _ = self.tabs.select(target);
+        self.startup_replaceable = false;
+        Ok(true)
+    }
+
+    fn close_active_tab(
+        &mut self,
+        active: &mut UiSession<R>,
+        make_renderer: impl FnOnce(&mut UiSession<R>, layer_core::color::DocumentColor) -> Result<R, String>,
+        configure: impl FnOnce(&mut UiSession<R>, &UiSession<R>) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        if self.tabs.order().len() <= 1 {
+            return Ok(false);
+        }
+        let old_id = self.tabs.selected();
+        let Some(next_id) = self.tabs.after_close() else {
+            return Ok(false);
+        };
+        let Some(incoming) = self.prepare_incoming(active, next_id, make_renderer, configure)? else {
+            return Err("Next drawing tab is unavailable".into());
+        };
+        *active = *incoming;
+        self.tabs.close(old_id);
+        self.entries.remove(&old_id);
+        self.startup_replaceable = false;
+        Ok(true)
+    }
+
+    fn reorder(&mut self, target_id: &str, before_id: Option<&str>) -> bool {
+        let Some(id) = parse_tab_id(target_id) else {
+            return false;
+        };
+        let before = match before_id {
+            Some(b) => match parse_tab_id(b) {
+                Some(parsed) => Some(parsed),
+                None => return false,
+            },
+            None => None,
+        };
+        self.tabs.reorder(id, before)
+    }
+
+    fn order_history(&mut self, redo: bool) -> bool {
+        let can = if redo {
+            self.tabs.can_redo()
+        } else {
+            self.tabs.can_undo()
+        };
+        if !can {
+            return false;
+        }
+        if redo {
+            self.tabs.redo();
+        } else {
+            self.tabs.undo();
+        }
+        true
+    }
+}
+
+fn service_fullscreen_requests<R: CanvasRenderer>(session: &mut UiSession<R>, shell: &dyn ShellHandle) -> Result<u32, String> {
+    let mut regions = 0;
+    while let Some((id, fullscreen)) = session.state().requests.iter().find_map(|request| {
+        match request.kind {
+            layer_ui::HostRequestKind::SetFullscreen { fullscreen } => Some((request.id, fullscreen)),
+            _ => None,
+        }
+    }) {
+        shell.send(ShellCmd::SetFullscreen(fullscreen));
+        regions |= session.dispatch(UiAction::CompleteRequest { id, error: None })?.regions;
+    }
+    Ok(regions)
+}
+
+fn sync_shell_fullscreen<R: CanvasRenderer>(session: &mut UiSession<R>, layout: &ctk_runtime::state::ShellLayout) -> Result<UiChange, String> {
+    let fullscreen = layout.fullscreen;
+    if session.state().fullscreen == fullscreen { return Ok(UiChange::default()); }
+    session.dispatch(UiAction::WindowFullscreen { fullscreen })
+}
+
+fn dispatch_session_key<R: CanvasRenderer>(
+    session: &mut UiSession<R>, key: &ctk::KeyPress, platform: layer_ui::Platform,
+) -> Option<(UiChange, bool)> {
+    let modifiers = key_modifiers_for_platform(key.modifiers, platform);
+    let press = key_press_to_ui_input(key, true, modifiers)?;
+    let release = key_press_to_ui_input(key, false, layer_ui::Modifiers::default());
+    let press_reply = session.input(press).ok()?;
+    let mut change = press_reply.change;
+    let mut handled = press_reply.handled;
+    if let Some(release_input) = release
+        && let Ok(release_reply) = session.input(release_input)
+    {
+        change.regions |= release_reply.change.regions;
+        change.canvas_wake |= release_reply.change.canvas_wake;
+        change.presentation_wake |= release_reply.change.presentation_wake;
+        change.revision = change.revision.max(release_reply.change.revision);
+        handled |= release_reply.handled;
+    }
+    Some((change, handled))
+}
+
+fn has_pending_document_request_in<R: CanvasRenderer>(session: &UiSession<R>) -> bool {
+    session
+        .state()
+        .requests
+        .iter()
+        .any(|req| matches!(req.kind, layer_ui::HostRequestKind::Document { .. }))
+}
+
+fn write_project_save_for<R: CanvasRenderer>(
+    session: &mut UiSession<R>,
+    save_id: u32,
+    location: &DocumentLocation,
+    path: &Path,
+    localization: &Localizer,
+    prepare: impl FnOnce(
+        &R,
+        &mut layer_core::ArtworkCapture,
+        &AtomicBool,
+    ) -> Result<Option<layer_core::package::codec::CapturedPreview>, String>,
+) -> Result<layer_ui::DestinationFingerprint, String> {
+    let expectation = session
+        .save_destination_expectation()
+        .filter(|expected| expected.location == *location);
+    let mut project = session.capture_project_save(save_id, location.clone())?;
+    let destination_changed =
+        layer_ui::DocumentDeliveryMessage::DestinationChanged.message(localization);
+    let cancelled = AtomicBool::new(false);
+    let preview = prepare(session.engine().backend(), &mut project, &cancelled)?;
+    let package =
+        layer_core::package::codec::PreparedPackage::prepare(&project, preview, &cancelled)?;
+    let mut fingerprint = None;
+    atomic_write_checked(
+        path,
+        |file| {
+            let mut writer = layer_ui::FingerprintWriter::new(file);
+            package.write(&mut writer, &cancelled)?;
+            fingerprint = Some(writer.finish());
+            Ok(())
+        },
+        || {
+            if let Some(expected) = &expectation {
+                let observed = layer_ui::DestinationFingerprint::observe_path(
+                    path,
+                    expected.fingerprint.as_ref(),
+                );
+                if !expected.matches(observed.as_ref()) {
+                    return Err(destination_changed.to_string());
+                }
+            }
+            Ok(())
+        },
+    )?;
+    fingerprint.ok_or_else(|| "Missing saved package fingerprint".to_owned())
+}
+
+fn service_pending_closing_save_for<R: CanvasRenderer>(
+    session: &mut UiSession<R>,
+    localization: &Localizer,
+    prepare: impl FnOnce(
+        &R,
+        &mut layer_core::ArtworkCapture,
+        &AtomicBool,
+    ) -> Result<Option<layer_core::package::codec::CapturedPreview>, String>,
+) -> Option<UiChange> {
+    let pending_save = session.state().requests.iter().find_map(|req| match &req.kind {
+        layer_ui::HostRequestKind::Document {
+            request: layer_ui::DocumentRequest::Save { location, .. },
+        } => Some((req.id, location.clone())),
+        _ => None,
+    });
+    let (save_id, location) = pending_save?;
+    let Some(loc) = location else {
+        return session.complete_document_request(save_id, Ok(false)).ok();
+    };
+    let raw_path = loc.uri.strip_prefix("file://").unwrap_or(&loc.uri);
+    if raw_path.is_empty() {
+        return session.complete_document_request(save_id, Ok(false)).ok();
+    }
+    let path = PathBuf::from(raw_path);
+    match write_project_save_for(session, save_id, &loc, &path, localization, prepare) {
+        Ok(fingerprint) => {
+            let change = session.complete_document_request(save_id, Ok(true)).ok()?;
+            let _ = session.record_destination_fingerprint(&loc, fingerprint);
+            Some(change)
+        }
+        Err(error) => session.complete_document_request(save_id, Err(error)).ok(),
+    }
+}
+
+fn close_drawing_tab_with<R: CanvasRenderer>(
+    tabs: &mut DrawingTabStore<R>,
+    session: &mut UiSession<R>,
+    target_id: &str,
+    close_open: bool,
+    select: impl FnOnce(&mut DrawingTabStore<R>, &mut UiSession<R>, &str) -> Result<bool, String>,
+) -> Result<Option<(bool, UiChange)>, String> {
+    let Some(id) = parse_tab_id(target_id) else {
+        return Ok(None);
+    };
+    if !tabs.order().contains(&id) || has_pending_document_request_in(session) || !close_open {
+        return Ok(None);
+    }
+    let was_selected = tabs.selected() == id;
+    let switched = select(tabs, session, target_id)?;
+    if !was_selected && !switched { return Ok(None); }
+    let change = session.request_document_close()?;
+    Ok(Some((switched, change)))
+}
+
+fn configure_incoming_session(
+    incoming: &mut UiSession<RenderWorker>, previous: &UiSession<RenderWorker>, geometry: Geometry,
+) -> Result<(), String> {
+    let result = (|| {
+        incoming.renderer_mut().finish_startup_catalog()?;
+        let _ = incoming.inherit_window_state(previous)?;
+        incoming.renderer_mut().geometry = Some(geometry);
+        incoming.renderer_mut().present_frames = true;
+        Ok(())
+    })();
+    if result.is_err() { let _ = incoming.renderer_mut().stop(); }
+    result
+}
+
+fn retire_session_for_switch(
+    session: &mut UiSession<RenderWorker>,
+    inbox: &mut Inbox<OwnerMsg>,
+) -> Option<CanvasTransition> {
+    let transition = session
+        .engine()
+        .backend()
+        .surface_probe_info()
+        .map(|info| info.buffer_extent)
+        .filter(|[w, h]| *w > 0 && *h > 0)
+        .map(CanvasTransition::new);
+    let retirement = if let Some(transition) = &transition {
+        session.renderer_mut().stop_for_switch(transition.clone())
+    } else {
+        session.renderer_mut().stop()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !retirement.is_complete() {
+        while let Some(msg) = inbox.try_recv() {
+            match msg {
+                OwnerMsg::LocalWork(work) => work(),
+                other => inbox.carry(other),
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    transition
+}
+
+struct WorkerSpawnEnv<'a> {
+    services: &'a Arc<dyn HostServices>,
+    parent: &'a Arc<dyn CanvasParent>,
+    surface_lease: &'a Arc<dyn std::any::Any + Send + Sync>,
+    wake: &'a Arc<dyn WakeHost>,
+    localization: &'a Arc<Localizer>,
+    latency_trace: &'a Option<Arc<LatencyTrace>>,
+    comp_tx: &'a CompSender,
+    #[cfg(any(test, feature = "test-support"))]
+    all_stats: &'a Arc<std::sync::Mutex<Vec<Arc<std::sync::Mutex<layer_canvas_host::timing::Stats>>>>>,
+}
+
+impl WorkerSpawnEnv<'_> {
+    fn spawn(
+        &self,
+        color: layer_core::color::DocumentColor,
+        transition: Option<CanvasTransition>,
+    ) -> Result<RenderWorker, String> {
+        let renderer = RenderWorker::new_with_host(
+            self.services.canvas_platform(),
+            self.parent.clone(),
+            Some(Box::new(self.surface_lease.clone())),
+            self.wake.clone(),
+            color,
+            self.localization.clone(),
+            transition,
+        )?;
+        renderer.clock.set_dedicated_owner(true);
+        renderer.set_latency_trace(self.latency_trace.clone());
+        let _ = self
+            .comp_tx
+            .send(CompMsg::SetBackdropSource(Arc::new(
+                PublishedBackdropSource(renderer.backdrop_handle()),
+            )));
+        #[cfg(any(test, feature = "test-support"))]
+        self.all_stats.lock().unwrap().push(renderer.stats.clone());
+        Ok(renderer)
+    }
 }
 
 fn parse_tab_id(id: &str) -> Option<u64> {
@@ -660,32 +1144,27 @@ impl OwnerRuntime {
     }
 
     fn sync_tabs_snapshot(&mut self, snap: &mut UiSnapshot) {
-        let selected = self.document_tabs.selected();
-        if let Some(active) = self.tab_entries.get_mut(&selected) {
-            let state = self.session.state();
-            if let Some(current) = state.tabs.first() {
-                active.title = current.title.clone();
-                active.width = current.width;
-                active.height = current.height;
+        self.drawing_tabs.sync_snapshot(&self.session, snap);
+        let prev_file = &self.snapshot.document.document_file;
+        let file = &snap.document.document_file;
+        fn new_command(snapshot: &UiSnapshot) -> Option<&layer_ui::CommandState> {
+            snapshot.commands.iter().find(|c| c.id == layer_ui::CommandId::NewDocument)
+        }
+        if snap.drawing_selector_menu.is_none()
+            || self.snapshot.document.tabs != snap.document.tabs
+            || prev_file.title() != file.title() || prev_file.modified != file.modified || prev_file.recovered != file.recovered
+            || prev_file.location.is_none() != file.location.is_none() || prev_file.unsaved_name.is_none() != file.unsaved_name.is_none()
+            || new_command(&self.snapshot) != new_command(snap)
+            || !Arc::ptr_eq(&self.snapshot.settings.localization, &snap.settings.localization)
+        {
+            let drawings = self.drawing_tabs.selector_menu(&self.session);
+            if snap.drawing_selector_menu.as_deref() != Some(&drawings) {
+                snap.drawing_selector_menu = Some(Arc::new(drawings));
             }
         }
-        if !self.document_tabs.order().is_empty() {
-            let tabs = self
-                .document_tabs
-                .order()
-                .iter()
-                .filter_map(|&id| {
-                    let tab = self.tab_entries.get(&id)?;
-                    Some(layer_ui::DocumentTab {
-                        id: id.to_string(),
-                        title: tab.title.clone(),
-                        width: tab.width,
-                        height: tab.height,
-                        active: id == selected,
-                    })
-                })
-                .collect();
-            Arc::make_mut(&mut snap.document).tabs = tabs;
+        let menu = self.workspaces.as_ref().map(|workspace| &workspace.view.switcher_menu);
+        if snap.workspace_switcher_menu.as_deref() != menu {
+            snap.workspace_switcher_menu = menu.cloned().map(Arc::new);
         }
     }
 
@@ -774,7 +1253,18 @@ impl OwnerRuntime {
         }
     }
 
-    fn publish_snapshot(&mut self, change: UiChange, force_notify_ui: bool) {
+    fn publish_snapshot(&mut self, mut change: UiChange, force_notify_ui: bool) {
+        if change.regions & layer_ui::regions::HOST != 0 {
+            match service_fullscreen_requests(&mut self.session, self.shell.as_ref()) {
+                Ok(regions) => {
+                    if regions != 0 {
+                        change.regions |= regions;
+                        change.revision = self.session.state().revision;
+                    }
+                }
+                Err(error) => self.session.set_host_error(Some(error)),
+            }
+        }
         if self.awaiting_document_frame.is_some() {
             self.pending_regions |= change.regions;
             return;
@@ -860,6 +1350,17 @@ impl OwnerRuntime {
         self.last_ui_notify_slot = slot;
         let arc = Arc::new(self.snapshot.clone());
         let _ = self.ui_tx.send(UiMsg::Snapshot(arc));
+    }
+
+    fn sync_status_activity(&mut self) {
+        let live = self.session.engine().has_active_stroke() || self.session.engine().has_pending_input();
+        if live != self.status_live_ink {
+            self.status_live_ink = live;
+            let _ = self.status_activity.send(StatusInterest::LiveInk(live));
+        }
+        if !live && let Some(status) = self.pending_system_status.take() {
+            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::SystemStatus(status), Delivery::BeforeRender));
+        }
     }
 
     fn sync_chrome_status(&mut self) {
@@ -1018,17 +1519,41 @@ impl OwnerRuntime {
         target_id: &str,
         inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<(), String> {
-        let Some(id) = parse_tab_id(target_id) else {
+        let close_open = self.close_state == WindowCloseState::Open;
+        let geom = self.geometry();
+        let env = WorkerSpawnEnv {
+            services: &self.services,
+            parent: &self.parent,
+            surface_lease: &self.surface_lease,
+            wake: &self.wake,
+            localization: &self.localization,
+            latency_trace: &self.latency_trace,
+            comp_tx: &self.comp_tx,
+            #[cfg(any(test, feature = "test-support"))]
+            all_stats: &self.all_stats,
+        };
+        let Some((switched, change)) = close_drawing_tab_with(
+            &mut self.drawing_tabs,
+            &mut self.session,
+            target_id,
+            close_open,
+            |tabs, session, tid| {
+                tabs.select_tab(
+                    session,
+                    tid,
+                    |active, color| {
+                        let transition = retire_session_for_switch(active, inbox);
+                        env.spawn(color, transition)
+                    },
+                    |incoming, prev| configure_incoming_session(incoming, prev, geom),
+                )
+            },
+        )? else {
             return Ok(());
         };
-        if !self.document_tabs.order().contains(&id)
-            || self.has_pending_document_request()
-            || self.close_state != WindowCloseState::Open
-        {
-            return Ok(());
+        if switched {
+            self.finish_active_session_swap()?;
         }
-        self.select_drawing_tab(target_id, inbox)?;
-        let change = self.session.request_document_close()?;
         self.action_seq += 1;
         self.publish_snapshot(change, true);
         self.service_document_close(inbox);
@@ -1036,17 +1561,7 @@ impl OwnerRuntime {
     }
 
     fn reorder_drawing_tab(&mut self, target_id: &str, before_id: Option<&str>) -> bool {
-        let Some(id) = parse_tab_id(target_id) else {
-            return false;
-        };
-        let before = match before_id {
-            Some(b) => match parse_tab_id(b) {
-                Some(parsed) => Some(parsed),
-                None => return false,
-            },
-            None => None,
-        };
-        if !self.document_tabs.reorder(id, before) {
+        if !self.drawing_tabs.reorder(target_id, before_id) {
             return false;
         }
         let change = UiChange {
@@ -1059,18 +1574,8 @@ impl OwnerRuntime {
     }
 
     fn drawing_tab_order_history(&mut self, redo: bool) -> bool {
-        let can = if redo {
-            self.document_tabs.can_redo()
-        } else {
-            self.document_tabs.can_undo()
-        };
-        if !can {
+        if !self.drawing_tabs.order_history(redo) {
             return false;
-        }
-        if redo {
-            self.document_tabs.redo();
-        } else {
-            self.document_tabs.undo();
         }
         let change = UiChange {
             revision: self.session.state().revision,
@@ -1345,11 +1850,25 @@ impl OwnerRuntime {
     }
 
     fn has_pending_document_request(&self) -> bool {
-        self.session
-            .state()
-            .requests
-            .iter()
-            .any(|req| matches!(req.kind, layer_ui::HostRequestKind::Document { .. }))
+        has_pending_document_request_in(&self.session)
+    }
+
+    fn report_tab_switch_failure(&mut self, error: String) {
+        eprintln!("capy-owner tab switch error: {error}");
+        if !self.session.rendering_suspended() && self.session.state().host_error.is_none() {
+            self.surface_host_error(error);
+            return;
+        }
+        self.needs_present = false;
+        self.waiting_for_worker = false;
+        self.awaiting_document_frame = None;
+        self.action_seq += 1;
+        let change = UiChange {
+            revision: self.session.state().revision,
+            regions: layer_ui::regions::HOST | layer_ui::regions::DOCUMENT | layer_ui::regions::COMMANDS | layer_ui::regions::BRUSH,
+            ..Default::default()
+        };
+        self.publish_snapshot(change, true);
     }
 
     fn request_window_close(&mut self) {
@@ -1392,10 +1911,10 @@ impl OwnerRuntime {
         {
             return;
         }
-        if self.document_tabs.order().len() > 1 {
+        if self.drawing_tabs.order().len() > 1 {
             if let Err(error) = self.close_active_tab(inbox) {
                 self.session.reset_document_close();
-                self.surface_host_error(error);
+                self.report_tab_switch_failure(error);
             }
             return;
         }
@@ -1417,96 +1936,20 @@ impl OwnerRuntime {
         }
     }
 
-    fn write_existing_project_save(
-        &mut self,
-        save_id: u32,
-        location: &DocumentLocation,
-        path: &Path,
-    ) -> Result<layer_ui::DestinationFingerprint, String> {
-        let expectation = self
-            .session
-            .save_destination_expectation()
-            .filter(|expected| expected.location == *location);
-        let mut project = self
-            .session
-            .capture_project_save(save_id, location.clone())?;
-        let context = self.session.engine().backend().capture_context()?;
-        let preview_gpu = self.session.engine().backend().snapshot_gpu().ok();
-        let destination_changed =
-            layer_ui::DocumentDeliveryMessage::DestinationChanged.message(&self.localization);
-        context.install(&mut project)?;
-        let cancelled = AtomicBool::new(false);
-        let preview = preview_gpu.and_then(|gpu| gpu.package_preview(&project, &cancelled));
-        let package = layer_core::package::codec::PreparedPackage::prepare(
-            &project,
-            preview,
-            &cancelled,
-        )?;
-        let mut fingerprint = None;
-        atomic_write_checked(
-            path,
-            |file| {
-                let mut writer = layer_ui::FingerprintWriter::new(file);
-                package.write(&mut writer, &cancelled)?;
-                fingerprint = Some(writer.finish());
-                Ok(())
-            },
-            || {
-                if let Some(expected) = &expectation {
-                    let observed = layer_ui::DestinationFingerprint::observe_path(
-                        path,
-                        expected.fingerprint.as_ref(),
-                    );
-                    if !expected.matches(observed.as_ref()) {
-                        return Err(destination_changed.clone());
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        fingerprint.ok_or_else(|| "Missing saved package fingerprint".to_owned())
-    }
-
     fn service_pending_closing_save(&mut self) {
-        let pending_save = self.session.state().requests.iter().find_map(|req| match &req.kind {
-            layer_ui::HostRequestKind::Document {
-                request: layer_ui::DocumentRequest::Save { location, .. },
-            } => Some((req.id, location.clone())),
-            _ => None,
-        });
-        let Some((save_id, location)) = pending_save else {
-            return;
-        };
-        let Some(loc) = location else {
-            if let Ok(change) = self.session.complete_document_request(save_id, Ok(false)) {
-                self.action_seq += 1;
-                self.publish_snapshot(change, true);
-            }
-            return;
-        };
-        let raw_path = loc.uri.strip_prefix("file://").unwrap_or(&loc.uri);
-        if raw_path.is_empty() {
-            if let Ok(change) = self.session.complete_document_request(save_id, Ok(false)) {
-                self.action_seq += 1;
-                self.publish_snapshot(change, true);
-            }
-            return;
-        }
-        let path = PathBuf::from(raw_path);
-        match self.write_existing_project_save(save_id, &loc, &path) {
-            Ok(fingerprint) => {
-                if let Ok(change) = self.session.complete_document_request(save_id, Ok(true)) {
-                    let _ = self.session.record_destination_fingerprint(&loc, fingerprint);
-                    self.action_seq += 1;
-                    self.publish_snapshot(change, true);
-                }
-            }
-            Err(error) => {
-                if let Ok(change) = self.session.complete_document_request(save_id, Err(error)) {
-                    self.action_seq += 1;
-                    self.publish_snapshot(change, true);
-                }
-            }
+        let change = service_pending_closing_save_for(
+            &mut self.session,
+            &self.localization,
+            |backend, project, cancelled| {
+                let context = backend.capture_context()?;
+                let preview_gpu = backend.snapshot_gpu().ok();
+                context.install(project)?;
+                Ok(preview_gpu.and_then(|gpu| gpu.package_preview(project, cancelled)))
+            },
+        );
+        if let Some(change) = change {
+            self.action_seq += 1;
+            self.publish_snapshot(change, true);
         }
     }
 
@@ -1874,27 +2317,19 @@ impl OwnerRuntime {
         key: &ctk::KeyPress,
         inbox: &mut Inbox<OwnerMsg>,
     ) -> bool {
-        let modifiers = key_modifiers_for_platform(key.modifiers, self.services.platform());
-        let Some(press) = key_press_to_ui_input(key, true, modifiers) else {
+        let Some((mut change, handled)) = dispatch_session_key(&mut self.session, key, self.services.platform()) else {
             return false;
         };
-        let release = key_press_to_ui_input(key, false, layer_ui::Modifiers::default());
-        let Ok(press_reply) = self.session.input(press) else {
-            return false;
-        };
-        let mut change = press_reply.change;
-        let mut handled = press_reply.handled;
-        if let Some(release_input) = release
-            && let Ok(release_reply) = self.session.input(release_input)
-        {
-            change.regions |= release_reply.change.regions;
-            change.canvas_wake |= release_reply.change.canvas_wake;
-            change.presentation_wake |= release_reply.change.presentation_wake;
-            change.revision = change.revision.max(release_reply.change.revision);
-            handled |= release_reply.handled;
-        }
-        if change.regions == 0 && !change.needs_present() && !handled {
-            return false;
+        if change.regions == 0 && !change.needs_present() {
+            if let Some(redo) =
+                undo_redo_shortcut(key, &self.session.state().settings, self.services.platform())
+                && self.drawing_tab_order_history(redo)
+            {
+                return true;
+            }
+            if !handled {
+                return false;
+            }
         }
         self.action_seq += 1;
         self.pending_regions |= change.regions;
@@ -1925,35 +2360,7 @@ impl OwnerRuntime {
         &mut self,
         inbox: &mut Inbox<OwnerMsg>,
     ) -> Option<CanvasTransition> {
-        let transition = self
-            .session
-            .engine()
-            .backend()
-            .surface_probe_info()
-            .map(|info| info.buffer_extent)
-            .filter(|[w, h]| *w > 0 && *h > 0)
-            .map(CanvasTransition::new);
-        let retirement = if let Some(transition) = &transition {
-            self.session
-                .renderer_mut()
-                .stop_for_switch(transition.clone())
-        } else {
-            self.session.renderer_mut().stop()
-        };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !retirement.is_complete() {
-            while let Some(msg) = inbox.try_recv() {
-                match msg {
-                    OwnerMsg::LocalWork(work) => work(),
-                    other => inbox.carry(other),
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        transition
+        retire_session_for_switch(&mut self.session, inbox)
     }
 
     fn spawn_worker_for_color(
@@ -1961,25 +2368,18 @@ impl OwnerRuntime {
         color: layer_core::color::DocumentColor,
         transition: Option<CanvasTransition>,
     ) -> Result<RenderWorker, String> {
-        let renderer = RenderWorker::new_with_host(
-            self.services.canvas_platform(),
-            self.parent.clone(),
-            Some(Box::new(self.surface_lease.clone())),
-            self.wake.clone(),
-            color,
-            self.localization.clone(),
-            transition,
-        )?;
-        renderer.clock.set_dedicated_owner(true);
-        renderer.set_latency_trace(self.latency_trace.clone());
-        let _ = self
-            .comp_tx
-            .send(CompMsg::SetBackdropSource(Arc::new(
-                PublishedBackdropSource(renderer.backdrop_handle()),
-            )));
-        #[cfg(any(test, feature = "test-support"))]
-        self.all_stats.lock().unwrap().push(renderer.stats.clone());
-        Ok(renderer)
+        WorkerSpawnEnv {
+            services: &self.services,
+            parent: &self.parent,
+            surface_lease: &self.surface_lease,
+            wake: &self.wake,
+            localization: &self.localization,
+            latency_trace: &self.latency_trace,
+            comp_tx: &self.comp_tx,
+            #[cfg(any(test, feature = "test-support"))]
+            all_stats: &self.all_stats,
+        }
+        .spawn(color, transition)
     }
 
     fn finish_active_session_swap(&mut self) -> Result<(), String> {
@@ -2055,52 +2455,8 @@ impl OwnerRuntime {
         session.renderer_mut().geometry = Some(self.geometry());
         session.renderer_mut().present_frames = true;
 
-        let title = session
-            .state()
-            .tabs
-            .first()
-            .map(|t| t.title.clone())
-            .unwrap_or_default();
-        let replace_current = startup_drawing
-            || (self.startup_tab_replaceable
-                && self.document_tabs.order().len() == 1
-                && !self.session.state().document_file.modified);
-
-        if replace_current {
-            self.session = session;
-            let selected = self.document_tabs.selected();
-            if let Some(tab) = self.tab_entries.get_mut(&selected) {
-                tab.title = title;
-                tab.width = canvas_size[0];
-                tab.height = canvas_size[1];
-                tab.parked = None;
-            }
-            self.startup_tab_replaceable = startup_drawing;
-        } else {
-            let mut outgoing = std::mem::replace(&mut self.session, session);
-            let _ = outgoing.park_document();
-            let old_selected = self.document_tabs.selected();
-            if let Some(tab) = self.tab_entries.get_mut(&old_selected) {
-                if let Some(current) = outgoing.state().tabs.first() {
-                    tab.title = current.title.clone();
-                    tab.width = current.width;
-                    tab.height = current.height;
-                }
-                tab.parked = Some(Box::new(outgoing));
-            }
-            let new_id = self.document_tabs.add();
-            self.tab_entries.insert(
-                new_id,
-                OwnerTab {
-                    title,
-                    width: canvas_size[0],
-                    height: canvas_size[1],
-                    parked: None,
-                },
-            );
-            self.startup_tab_replaceable = false;
-        }
-
+        self.drawing_tabs
+            .adopt_session(&mut self.session, session, canvas_size, startup_drawing);
         self.finish_active_session_swap()?;
         Ok(canvas_size)
     }
@@ -2110,93 +2466,61 @@ impl OwnerRuntime {
         target_id: &str,
         inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<(), String> {
-        let Some(target) = parse_tab_id(target_id) else {
-            return Ok(());
+        let geom = self.geometry();
+        let env = WorkerSpawnEnv {
+            services: &self.services,
+            parent: &self.parent,
+            surface_lease: &self.surface_lease,
+            wake: &self.wake,
+            localization: &self.localization,
+            latency_trace: &self.latency_trace,
+            comp_tx: &self.comp_tx,
+            #[cfg(any(test, feature = "test-support"))]
+            all_stats: &self.all_stats,
         };
-        if !self.document_tabs.order().contains(&target) || target == self.document_tabs.selected() {
-            return Ok(());
+        let switched = self.drawing_tabs.select_tab(
+            &mut self.session,
+            target_id,
+            |active, color| {
+                let transition = retire_session_for_switch(active, inbox);
+                env.spawn(color, transition)
+            },
+            |incoming, prev| configure_incoming_session(incoming, prev, geom),
+        )?;
+        if switched {
+            self.finish_active_session_swap()?;
         }
-        let Some(mut incoming) = self.tab_entries.get_mut(&target).and_then(|t| t.parked.take()) else {
-            return Ok(());
-        };
-        let color = incoming.engine().document().composition().color;
-        let transition = self.retire_for_switch(inbox);
-        let renderer = match self.spawn_worker_for_color(color, transition) {
-            Ok(renderer) => renderer,
-            Err(err) => {
-                if let Some(entry) = self.tab_entries.get_mut(&target) {
-                    entry.parked = Some(incoming);
-                }
-                return Err(err);
-            }
-        };
-        if let Err(err) = incoming.replace_renderer(renderer) {
-            if let Some(entry) = self.tab_entries.get_mut(&target) {
-                entry.parked = Some(incoming);
-            }
-            return Err(err);
-        }
-        incoming.renderer_mut().finish_startup_catalog()?;
-        let _ = incoming.inherit_window_state(&self.session)?;
-        incoming.renderer_mut().geometry = Some(self.geometry());
-        incoming.renderer_mut().present_frames = true;
-
-        let mut outgoing = std::mem::replace(&mut self.session, *incoming);
-        let _ = outgoing.park_document();
-        let old_selected = self.document_tabs.selected();
-        if let Some(tab) = self.tab_entries.get_mut(&old_selected) {
-            if let Some(current) = outgoing.state().tabs.first() {
-                tab.title = current.title.clone();
-                tab.width = current.width;
-                tab.height = current.height;
-            }
-            tab.parked = Some(Box::new(outgoing));
-        }
-        let _ = self.document_tabs.select(target);
-        self.startup_tab_replaceable = false;
-        self.finish_active_session_swap()
+        Ok(())
     }
 
     fn close_active_tab(
         &mut self,
         inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<(), String> {
-        if self.document_tabs.order().len() <= 1 {
-            return Ok(());
+        let geom = self.geometry();
+        let env = WorkerSpawnEnv {
+            services: &self.services,
+            parent: &self.parent,
+            surface_lease: &self.surface_lease,
+            wake: &self.wake,
+            localization: &self.localization,
+            latency_trace: &self.latency_trace,
+            comp_tx: &self.comp_tx,
+            #[cfg(any(test, feature = "test-support"))]
+            all_stats: &self.all_stats,
+        };
+        let closed = self.drawing_tabs.close_active_tab(
+            &mut self.session,
+            |active, color| {
+                let transition = retire_session_for_switch(active, inbox);
+                env.spawn(color, transition)
+            },
+            |incoming, prev| configure_incoming_session(incoming, prev, geom),
+        )?;
+        if closed {
+            self.finish_active_session_swap()?;
         }
-        let old_id = self.document_tabs.selected();
-        let Some(next_id) = self.document_tabs.after_close() else {
-            return Ok(());
-        };
-        let Some(mut incoming) = self.tab_entries.get_mut(&next_id).and_then(|t| t.parked.take()) else {
-            return Err("Next drawing tab is unavailable".into());
-        };
-        let color = incoming.engine().document().composition().color;
-        let transition = self.retire_for_switch(inbox);
-        let renderer = match self.spawn_worker_for_color(color, transition) {
-            Ok(renderer) => renderer,
-            Err(err) => {
-                if let Some(entry) = self.tab_entries.get_mut(&next_id) {
-                    entry.parked = Some(incoming);
-                }
-                return Err(err);
-            }
-        };
-        if let Err(err) = incoming.replace_renderer(renderer) {
-            if let Some(entry) = self.tab_entries.get_mut(&next_id) {
-                entry.parked = Some(incoming);
-            }
-            return Err(err);
-        }
-        incoming.renderer_mut().finish_startup_catalog()?;
-        let _ = incoming.inherit_window_state(&self.session)?;
-        incoming.renderer_mut().geometry = Some(self.geometry());
-        incoming.renderer_mut().present_frames = true;
-        self.session = *incoming;
-        self.document_tabs.close(old_id);
-        self.tab_entries.remove(&old_id);
-        self.startup_tab_replaceable = false;
-        self.finish_active_session_swap()
+        Ok(())
     }
 
     fn restart_canvas(&mut self, inbox: &mut Inbox<OwnerMsg>) -> Result<(), String> {
@@ -2502,19 +2826,7 @@ impl OwnerRuntime {
         };
         let initial_snapshot = UiSnapshot::from_state(session.state(), initial_change, 0)
             .publish_session(&mut session, initial_change, 0);
-        let document_tabs = layer_ui::DocumentTabs::default();
-        let mut tab_entries = HashMap::new();
-        if let Some(tab) = session.state().tabs.first().cloned() {
-            tab_entries.insert(
-                document_tabs.selected(),
-                OwnerTab {
-                    title: tab.title,
-                    width: tab.width,
-                    height: tab.height,
-                    parked: None,
-                },
-            );
-        }
+        let drawing_tabs = DrawingTabStore::new(&session);
         let mut rt = Self {
             parent: init.parent,
             surface_lease: init.surface_lease,
@@ -2570,10 +2882,11 @@ impl OwnerRuntime {
             awaiting_document_frame: None,
             non_canvas_focus: init.non_canvas_focus,
             chrome: init.chrome,
+            status_activity: init.status_activity,
+            status_live_ink: false,
+            pending_system_status: None,
             navigator_overviews: Vec::new(),
-            document_tabs,
-            tab_entries,
-            startup_tab_replaceable: true,
+            drawing_tabs,
             latency_trace,
             pending_pen_sequences: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
@@ -2726,7 +3039,11 @@ impl OwnerLoopState {
                 GesturePhase::End => self.rt.pinch_anchor = None,
             },
             OwnerMsg::CanvasGeometry { logical_size, scale } => {
-                let corner_radius = self.rt.shared.shell.layout.load().outer_corner_radius();
+                let layout = self.rt.shared.shell.layout.load_full();
+                let corner_radius = layout.outer_corner_radius();
+                let mut regions = sync_shell_fullscreen(&mut self.rt.session, &layout)
+                    .map_or(0, |change| change.regions);
+                self.rt.pending_regions |= regions;
                 let size_or_scale_changed = !self.rt.configured_geometry
                     || self.rt.logical_size != logical_size
                     || (self.rt.scale - scale).abs() > 1e-4;
@@ -2749,22 +3066,20 @@ impl OwnerLoopState {
                         if measured != 0 {
                             self.rt.pending_regions |= measured;
                         }
-                        if first_configure || measured != 0 {
-                            let change = UiChange {
-                                revision: self.rt.session.state().revision,
-                                regions: measured
-                                    | if first_configure {
-                                        layer_ui::regions::LAYOUT | layer_ui::regions::CAMERA
-                                    } else {
-                                        0
-                                    },
-                                ..Default::default()
-                            };
-                            self.rt.publish_snapshot(change, true);
+                        regions |= measured;
+                        if first_configure {
+                            regions |= layer_ui::regions::LAYOUT | layer_ui::regions::CAMERA;
                         }
                     }
                     self.rt.needs_present = true;
                     *immediate_expedite = true;
+                }
+                if regions != 0 {
+                    self.rt.publish_snapshot(UiChange {
+                        revision: self.rt.session.state().revision,
+                        regions,
+                        ..Default::default()
+                    }, true);
                 }
             }
             OwnerMsg::ChromeChanged => {
@@ -2823,6 +3138,7 @@ impl OwnerLoopState {
             OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
                 self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
             }
+            OwnerMsg::SystemStatus(status) => self.rt.pending_system_status = Some(status),
             OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),
             OwnerMsg::RequestBrushSwatches(ids) => self.rt.request_brush_swatches(ids),
             OwnerMsg::RequestWaveform(rev) => self.rt.request_waveform(rev),
@@ -2873,14 +3189,14 @@ impl OwnerLoopState {
             }
             OwnerMsg::SelectDrawingTab(tab_id) => {
                 if let Err(err) = self.rt.select_drawing_tab(&tab_id, inbox) {
-                    eprintln!("capy-owner select tab error: {err}");
+                    self.rt.report_tab_switch_failure(err);
                 } else {
                     *immediate_expedite = true;
                 }
             }
             OwnerMsg::CloseDrawingTab(tab_id) => {
                 if let Err(err) = self.rt.close_drawing_tab(&tab_id, inbox) {
-                    eprintln!("capy-owner close tab error: {err}");
+                    self.rt.report_tab_switch_failure(err);
                 } else {
                     *immediate_expedite = true;
                 }
@@ -2984,6 +3300,7 @@ impl ModelApp for OwnerLoopState {
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
         self.rt.sync_chrome_status();
+        self.rt.sync_status_activity();
         self.rt.poll_brush_swatches();
         self.rt.poll_waveform();
         self.rt.poll_layer_thumbnails();
@@ -3104,6 +3421,7 @@ impl ModelApp for OwnerLoopState {
         let now_wait = self.rt.now_ns();
         self.rt.pump_deferred_thumbnails(now_wait);
         self.rt.flush_deferred_ui_snapshot();
+        self.rt.sync_status_activity();
         compute_owner_wait_deadline(&OwnerWaitInput {
             now_ns: now_wait,
             period_ns,
@@ -3541,24 +3859,6 @@ fn atomic_write_checked(
     ready()?;
     std::fs::rename(&cleanup.0, path).map_err(|e| format!("Cannot replace drawing: {e}"))?;
     Ok(())
-}
-
-pub(crate) fn format_window_title(
-    tabs: &[layer_ui::DocumentTab],
-    modified: bool,
-    app_name: &str,
-) -> String {
-    let tab_title = tabs
-        .iter()
-        .find(|t| t.active)
-        .or_else(|| tabs.first())
-        .map(|t| t.title.as_str())
-        .filter(|title| !title.is_empty());
-    match tab_title {
-        Some(title) if modified => format!("• {title} · {app_name}"),
-        Some(title) => format!("{title} · {app_name}"),
-        None => app_name.to_owned(),
-    }
 }
 
 pub(crate) fn is_capy_package(path: &Path) -> bool {
@@ -4154,6 +4454,75 @@ mod tests {
             awaiting_launch_probe: true,
         });
         assert_eq!(waiting.deadline_ns(), Some(now + period));
+    }
+
+    #[test]
+    fn fullscreen_key_delivers_shared_request_to_shell_and_waits_for_configure() {
+        use ctk_runtime::ui::{AppEvent, AppInput, CtkApp, OutcomeOp};
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+        #[derive(Default)]
+        struct RecordingShell(std::sync::Mutex<Vec<bool>>);
+        impl ShellHandle for RecordingShell {
+            fn send(&self, cmd: ShellCmd) {
+                let ShellCmd::SetFullscreen(fullscreen) = cmd else { panic!("unexpected shell command") };
+                self.0.lock().unwrap().push(fullscreen);
+            }
+            fn stop(&self) {}
+        }
+        for platform in [Platform::Gtk, Platform::Windows] {
+            let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], platform,
+                Localizer::shared(UiLanguage::English)).unwrap();
+            let shell = RecordingShell::default();
+            let key = ctk::KeyPress { keysym: 0xffc8, utf8: String::new(), modifiers: Default::default() };
+            let selected = |session: &UiSession<DummyRenderer>| session.command(layer_ui::CommandId::Fullscreen).selected;
+            let mut layout = ctk_runtime::state::ShellLayout::default();
+            let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
+            let sink = crate::capy_app::CapyActionSink::new(owner.clone());
+            let mut app = crate::capy_app::CapyCtkApp::new(
+                Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+            let change = UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+            let snap = UiSnapshot::from_state(session.state(), change, 0).publish_session(&mut session, change, 0);
+            let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
+            let _ = app.build_scene([1200., 800.], 1., 0);
+            while inbox.try_recv().is_ok() {}
+            let mut press = |session: &mut UiSession<DummyRenderer>| {
+                let outcome = app.handle_input(AppInput::Key { key: key.clone(), input_ns: 1, now_ns: 1 });
+                for op in outcome.ops {
+                    if let OutcomeOp::Action(action) = op {
+                        ctk_runtime::state::ActionSink::send_action(&sink, action);
+                    }
+                }
+                let forwarded = inbox.try_iter().find_map(|msg| match msg {
+                    OwnerMsg::Key { key, .. } => Some(key),
+                    _ => None,
+                }).expect("F11 is forwarded through the real app action sink");
+                let (change, handled) = dispatch_session_key(session, &forwarded, platform).unwrap();
+                assert!(handled);
+                assert_ne!(change.regions & layer_ui::regions::HOST, 0);
+            };
+            assert!(!selected(&session));
+            press(&mut session);
+            assert_ne!(service_fullscreen_requests(&mut session, &shell).unwrap() & layer_ui::regions::HOST, 0);
+            assert_eq!(&*shell.0.lock().unwrap(), &[true]);
+            assert!(!session.state().requests.iter().any(|r| matches!(r.kind, layer_ui::HostRequestKind::SetFullscreen { .. })));
+            assert!(!selected(&session), "request acceptance is not compositor state");
+            assert_eq!(sync_shell_fullscreen(&mut session, &layout).unwrap().regions, 0);
+            layout.fullscreen = true;
+            assert_ne!(sync_shell_fullscreen(&mut session, &layout).unwrap().regions, 0);
+            assert!(selected(&session));
+            assert_eq!(sync_shell_fullscreen(&mut session, &layout).unwrap().regions, 0);
+            press(&mut session);
+            service_fullscreen_requests(&mut session, &shell).unwrap();
+            assert_eq!(&*shell.0.lock().unwrap(), &[true, false]);
+            assert!(selected(&session));
+            layout.fullscreen = false;
+            assert_ne!(sync_shell_fullscreen(&mut session, &layout).unwrap().regions, 0);
+            assert!(!selected(&session));
+        }
     }
 
     #[test]
@@ -4881,5 +5250,297 @@ mod tests {
         for aid in ["layer-new", "layer-delete", "layer-opacity", "layer-opacity-slider"] {
             assert!(find_author(aid).is_some(), "missing {aid} after CompositorSettled");
         }
+    }
+
+    #[test]
+    fn background_dirty_tab_close_decisions_last_tab_and_tab_order_history() {
+        use ctk::{KeyModifiers, KeyPress};
+        use ctk_runtime::ui::{AppEvent, AppInput, CtkApp, OutcomeOp};
+        use layer_ui::{CloseDecision, Platform};
+
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+
+        let base = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("capy-bg-tab-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = layer_core::temp_files::set_directory(dir.clone());
+
+        let localization = Localizer::shared(UiLanguage::English);
+        let make_session = |path: Option<PathBuf>, title: &str| {
+            let doc = layer_ui::new_drawing(200, 160, &localization).unwrap();
+            let loc = path.map(|p| DocumentLocation {
+                uri: format!("file://{}", p.display()),
+                name: title.to_owned(),
+            });
+            UiSession::from_project_localized(
+                DummyRenderer,
+                doc,
+                loc,
+                [800, 600],
+                Platform::Gtk,
+                localization.clone(),
+            )
+            .unwrap()
+        };
+
+        let missing_path = dir.join("missing-subdir").join("tab1.capy");
+        let valid_path = dir.join("tab1.capy");
+
+        let mut active = make_session(Some(missing_path.clone()), "tab1.capy");
+        let mut store = DrawingTabStore::new(&active);
+        store.startup_replaceable = false;
+
+        let _ = active
+            .dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer })
+            .unwrap();
+        assert!(active.state().document_file.modified);
+
+        let tab2_session = make_session(None, "tab2.capy");
+        store.adopt_session(&mut active, tab2_session, [200, 160], false);
+        assert_eq!(store.order(), &[1, 2]);
+        assert_eq!(store.selected(), 2);
+        let tab2_checkpoint = active.engine().checkpoint();
+        let failure = store.select_tab(&mut active, "1", |_, _| Err("renderer creation failed".into()), |_, _| Ok(()));
+        assert_eq!(failure.unwrap_err(), "renderer creation failed");
+        assert!(active.rendering_suspended());
+        assert!(active.state().host_error.is_some());
+        assert_eq!(store.selected(), 2);
+        assert_eq!(active.engine().checkpoint(), tab2_checkpoint);
+        assert!(store.entries[&1].parked.is_some());
+        active.replace_renderer(DummyRenderer).unwrap();
+        assert!(!active.rendering_suspended());
+        let parked = store.entries.get_mut(&1).unwrap().parked.take().unwrap();
+        assert!(close_drawing_tab_with(&mut store, &mut active, "1", true, |tabs, session, id| {
+            tabs.select_tab(session, id, |_, _| Ok(DummyRenderer), |_, _| Ok(()))
+        }).unwrap().is_none());
+        assert_eq!(store.selected(), 2);
+        assert!(!active.state().document_file.close_ready);
+        assert!(active.state().requests.is_empty());
+        store.entries.get_mut(&1).unwrap().parked = Some(parked);
+
+        assert!(store.reorder("2", Some("1")));
+        assert_eq!(store.order(), &[2, 1]);
+        assert!(store.order_history(false));
+        assert_eq!(store.order(), &[1, 2]);
+        assert!(store.order_history(true));
+        assert_eq!(store.order(), &[2, 1]);
+
+        let (owner, owner_rx) = owner_channel(Arc::new(NoopWaker));
+        let mut app = crate::capy_app::CapyCtkApp::new(
+            Arc::new(AtomicBool::new(false)),
+            owner.clone(),
+            Arc::new(CapyChrome::default()),
+        );
+        let init_change = UiChange {
+            revision: active.state().revision,
+            regions: layer_ui::regions::ALL,
+            ..Default::default()
+        };
+        let mut snap = UiSnapshot::from_state(active.state(), init_change, 0)
+            .publish_session(&mut active, init_change, 0);
+        store.sync_snapshot(&active, &mut snap);
+        let tab_node = layer_ui_app::a11y::drawing_tab_node_id(&snap.document.tabs[0].id);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
+        let _ = app.build_scene([1200.0, 800.0], 1.0, 0);
+        let _ = app.handle_input(AppInput::AccessibilityAction {
+            request: accesskit::ActionRequest {
+                action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT,
+                target_node: tab_node, data: None,
+            },
+            now_ns: 0,
+        });
+
+        let ctrl = KeyModifiers { ctrl: true, ..Default::default() };
+        let ctrl_shift = KeyModifiers { ctrl: true, shift: true, ..Default::default() };
+        let undo_out = app.handle_input(AppInput::Key {
+            key: KeyPress { keysym: b'z' as u32, utf8: String::new(), modifiers: ctrl },
+            input_ns: 1,
+            now_ns: 1,
+        });
+        assert!(undo_out.consumed);
+        assert!(undo_out.ops.iter().any(|op| matches!(
+            op,
+            OutcomeOp::Action(crate::capy_app::CapyAction::DrawingTabOrderHistory { redo: false })
+        )));
+        let redo_out = app.handle_input(AppInput::Key {
+            key: KeyPress { keysym: b'z' as u32, utf8: String::new(), modifiers: ctrl_shift },
+            input_ns: 2,
+            now_ns: 2,
+        });
+        assert!(redo_out.consumed);
+        assert!(redo_out.ops.iter().any(|op| matches!(
+            op,
+            OutcomeOp::Action(crate::capy_app::CapyAction::DrawingTabOrderHistory { redo: true })
+        )));
+        while owner_rx.try_recv().is_ok() {}
+        let sink = crate::capy_app::CapyActionSink::new(owner);
+        for out in [undo_out, redo_out] {
+            for op in out.ops {
+                if let OutcomeOp::Action(action) = op {
+                    ctk_runtime::state::ActionSink::send_action(&sink, action);
+                }
+            }
+        }
+        for (expected_redo, expected_order) in [(false, [1, 2]), (true, [2, 1])] {
+            let OwnerMsg::DrawingTabOrderHistory { redo } = owner_rx.try_recv().unwrap() else {
+                panic!("focused tab shortcut did not reach owner");
+            };
+            assert_eq!(redo, expected_redo);
+            assert!(store.order_history(redo));
+            assert_eq!(store.order(), &expected_order);
+        }
+        let menu = store.selector_menu(&active);
+        for close in [false, true] {
+            assert!(menu.sections.iter().flatten().any(|item| matches!(
+                &item.action, Some(UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id: 1, close: c } }) if *c == close
+            )));
+        }
+        assert_eq!(
+            undo_redo_shortcut(
+                &KeyPress { keysym: b'z' as u32, utf8: String::new(), modifiers: ctrl },
+                &active.state().settings,
+                Platform::Gtk,
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            undo_redo_shortcut(
+                &KeyPress { keysym: b'y' as u32, utf8: String::new(), modifiers: ctrl },
+                &active.state().settings,
+                Platform::Gtk,
+            ),
+            Some(true)
+        );
+
+        let select_dummy = |tabs: &mut DrawingTabStore<DummyRenderer>,
+                            session: &mut UiSession<DummyRenderer>,
+                            tid: &str| {
+            tabs.select_tab(
+                session,
+                tid,
+                |_, _| Ok(DummyRenderer),
+                |incoming, prev| {
+                    let _ = incoming.inherit_window_state(prev)?;
+                    Ok(())
+                },
+            )
+        };
+
+        let request_close = |tabs: &mut DrawingTabStore<DummyRenderer>,
+                             session: &mut UiSession<DummyRenderer>,
+                             tid: &str| {
+            close_drawing_tab_with(tabs, session, tid, true, select_dummy).unwrap()
+        };
+
+        let (switched, _) = request_close(&mut store, &mut active, "1").expect("close started");
+        assert!(switched);
+        assert_eq!(store.selected(), 1);
+        assert!(!active.state().document_file.close_ready);
+        let (confirm_id, _) = layer_ui::pending_close_confirm(&active.state().requests)
+            .expect("dirty background tab requests close confirm");
+        let _ = active.respond_document_close(confirm_id, CloseDecision::Cancel).unwrap();
+        assert!(!active.state().document_file.close_ready);
+        assert_eq!(store.order(), &[2, 1]);
+
+        assert!(select_dummy(&mut store, &mut active, "2").unwrap());
+        let (switched, _) = request_close(&mut store, &mut active, "1").expect("close started");
+        assert!(switched);
+        let (confirm_id, _) = layer_ui::pending_close_confirm(&active.state().requests).unwrap();
+        let _ = active.respond_document_close(confirm_id, CloseDecision::Save).unwrap();
+        let _ = service_pending_closing_save_for(&mut active, &localization, |_, _, _| Ok(None));
+        assert!(!active.state().document_file.close_ready);
+        assert_eq!(store.order(), &[2, 1]);
+
+        let valid_tab1 = make_session(Some(valid_path.clone()), "tab1.capy");
+        active = valid_tab1;
+        let _ = active
+            .dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer })
+            .unwrap();
+        assert!(select_dummy(&mut store, &mut active, "2").unwrap());
+        let (switched, _) = request_close(&mut store, &mut active, "1").expect("close started");
+        assert!(switched);
+        let (confirm_id, _) = layer_ui::pending_close_confirm(&active.state().requests).unwrap();
+        let _ = active.respond_document_close(confirm_id, CloseDecision::Save).unwrap();
+        let _ = service_pending_closing_save_for(&mut active, &localization, |_, _, _| Ok(None));
+        assert!(active.state().document_file.close_ready);
+        assert!(valid_path.is_file());
+        assert!(store
+            .close_active_tab(
+                &mut active,
+                |_, _| Ok(DummyRenderer),
+                |incoming, prev| {
+                    let _ = incoming.inherit_window_state(prev)?;
+                    Ok(())
+                },
+            )
+            .unwrap());
+        assert_eq!(store.order(), &[2]);
+        assert_eq!(store.selected(), 2);
+        assert_eq!(active.engine().checkpoint(), tab2_checkpoint);
+        assert!(!store.order_history(false));
+
+        let _ = active
+            .dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer })
+            .unwrap();
+        let tab3 = make_session(None, "tab3.capy");
+        store.adopt_session(&mut active, tab3, [200, 160], false);
+        assert_eq!(store.order(), &[2, 3]);
+        assert_eq!(store.selected(), 3);
+
+        let (switched, _) = request_close(&mut store, &mut active, "2").expect("close started");
+        assert!(switched);
+        let (confirm_id, _) = layer_ui::pending_close_confirm(&active.state().requests).unwrap();
+        let _ = active.respond_document_close(confirm_id, CloseDecision::Discard).unwrap();
+        assert!(active.state().document_file.close_ready);
+        assert!(store
+            .close_active_tab(
+                &mut active,
+                |_, _| Ok(DummyRenderer),
+                |incoming, prev| {
+                    let _ = incoming.inherit_window_state(prev)?;
+                    Ok(())
+                },
+            )
+            .unwrap());
+        assert_eq!(store.order(), &[3]);
+        assert_eq!(store.selected(), 3);
+
+        let _ = active
+            .dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer })
+            .unwrap();
+        let (switched, _) = request_close(&mut store, &mut active, "3").expect("last tab close");
+        assert!(!switched);
+        let (confirm_id, _) = layer_ui::pending_close_confirm(&active.state().requests).unwrap();
+        let _ = active.respond_document_close(confirm_id, CloseDecision::Cancel).unwrap();
+        assert!(!active.state().document_file.close_ready);
+        assert_eq!(store.order(), &[3]);
+
+        let (_, _) = request_close(&mut store, &mut active, "3").expect("last tab close again");
+        let (confirm_id, _) = layer_ui::pending_close_confirm(&active.state().requests).unwrap();
+        let _ = active.respond_document_close(confirm_id, CloseDecision::Discard).unwrap();
+        assert!(active.state().document_file.close_ready);
+        let fresh_doc = layer_ui::startup_drawing(None, &localization).unwrap();
+        let mut fresh_session = UiSession::from_project_localized(
+            DummyRenderer,
+            fresh_doc,
+            None,
+            [800, 600],
+            Platform::Gtk,
+            localization.clone(),
+        )
+        .unwrap();
+        fresh_session.mark_startup_drawing();
+        store.adopt_session(&mut active, fresh_session, [1920, 1080], true);
+        assert_eq!(store.order(), &[3]);
+        assert!(!active.state().document_file.modified);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

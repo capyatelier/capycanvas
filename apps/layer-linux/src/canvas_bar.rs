@@ -152,18 +152,24 @@ impl CanvasBar {
             self.more.update_property(&[gtk::accessible::Property::Label(&more)]);
             for ((_, field), item) in self.fields.borrow().iter().zip(view.items.iter().chain(&view.completion)) {
                 if let Some(field) = field {
+                    if let (Field::Menu(button, image, text), Some(dropdown)) = (field, item.dropdown()) {
+                        button.set_sensitive(dropdown.enabled);
+                        button.set_tooltip_text(Some(dropdown.tooltip));
+                        button.update_property(&[gtk::accessible::Property::Label(dropdown.label)]);
+                        let current = crate::icons::name(image);
+                        let icon = current.as_deref().and_then(|s| s.strip_prefix("layer-")).and_then(|s| s.strip_suffix("-symbolic"));
+                        if icon != dropdown.icon {
+                            crate::icons::set(image, dropdown.icon.map(|id| format!("layer-{id}-symbolic")).as_deref());
+                        }
+                        if text.text() != dropdown.caption { text.set_text(dropdown.caption); }
+                        text.set_visible(!item.icon_only);
+                        continue;
+                    }
                     field.update(&item.option, &localization);
-                    match field {
-                        Field::Menu(button, _, text) => {
-                            button.set_tooltip_text(Some(&item.label));
-                            button.update_property(&[gtk::accessible::Property::Label(&item.label)]);
-                            if item.menu.is_some() { text.set_text(&item.label); }
-                            text.set_visible(!item.icon_only);
-                        }
-                        Field::Action(button) => {
-                            if let Some(label) = button.child().and_then(|row| row.last_child()).and_downcast::<gtk::Label>() { label.set_text(&item.label); }
-                        }
-                        _ => (),
+                    if let Field::Action(button) = field
+                        && let Some(label) = button.child().and_then(|row| row.last_child()).and_downcast::<gtk::Label>()
+                    {
+                        label.set_text(&item.label);
                     }
                 }
             }
@@ -332,13 +338,13 @@ fn build(
         widget.set_focus_on_click(false);
         widget.set_can_focus(false);
     };
-    if let Some(menu) = item.menu {
-        let (button, image, text) = menu_button(workspace, context, menu.id(), &item.label, item.icon_only);
-        button.set_widget_name(&format!("canvas-bar-menu-{}", menu.id()));
+    if let Some(dropdown) = item.dropdown()
+        && let Some(id) = dropdown.menu.dropdown_id()
+    {
+        let (button, image, text) = menu_button(workspace, context, id, dropdown.label, item.icon_only);
+        let kind = if item.menu.is_some() { "menu" } else { "choice" };
+        button.set_widget_name(&format!("canvas-bar-{kind}-{id}"));
         unfocused(button.upcast_ref());
-        crate::icons::set(&image, Some(&format!("layer-{}-symbolic", menu.icon())));
-        text.set_text(&item.label);
-        text.set_visible(!item.icon_only);
         return (button.clone().upcast(), Some(Field::Menu(button, image, text)));
     }
     match &item.option {
@@ -360,13 +366,7 @@ fn build(
             buttons.iter().for_each(|button| unfocused(button.upcast_ref()));
             (segments.upcast(), Some(Field::Segments(buttons)))
         }
-        ToolOption::Choice { id, label, .. } => {
-            let (button, image, text) = menu_button(workspace, context, id, label, false);
-            button.set_widget_name(&format!("canvas-bar-choice-{id}"));
-            unfocused(button.upcast_ref());
-            (button.clone().upcast(), Some(Field::Menu(button, image, text)))
-        }
-        ToolOption::Checklist { .. } | ToolOption::Gradient(_) | ToolOption::Numeric(_) | ToolOption::Range { .. } => (gtk::Box::new(gtk::Orientation::Horizontal, 0).upcast(), None),
+        ToolOption::Choice { .. } | ToolOption::Checklist { .. } | ToolOption::Gradient(_) | ToolOption::Numeric(_) | ToolOption::Range { .. } => (gtk::Box::new(gtk::Orientation::Horizontal, 0).upcast(), None),
     }
 }
 

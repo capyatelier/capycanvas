@@ -274,7 +274,7 @@ impl LayersPanel {
                         can_swipe_left: *can_swipe_left, right_swipe: right_swipe.clone(),
                         arbiter: GestureArbiter::new(event.pos, event.now_ns, DEFAULT_DRAG_SLOP), drop_target: None,
                     });
-                    let mut upd = Update::consumed().with_capture().with_effect(Effect::CancelFling(skey));
+                    let mut upd = Update::consumed().with_scroll_capture(skey);
                     if self.inline_rename.is_none() {
                         upd = upd.with_long_press();
                     }

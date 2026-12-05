@@ -11,7 +11,7 @@ use crate::epoch::ShellEpochs;
 use crate::focus::FocusScopeKind;
 use crate::glass::GlassOwnership;
 use crate::hit::{MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset};
-use crate::interaction::Interaction;
+use crate::interaction::{Interaction, InteractionSnapshot};
 use crate::motion::{AnimTarget, CompositorMotionState, DirectScrollTarget};
 use crate::mount::MountId;
 use crate::overlay::stack::{PopupItemSpec, PopupStack};
@@ -293,6 +293,31 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         })
     }
 
+    fn invalidate_pointer_paint<C, Msg>(
+        &mut self, components: &Components<C>, before: &InteractionSnapshot<O, T>, out: &mut WindowOutcome<Msg>,
+    ) where
+        C: Component<Key = O, Target = T>,
+        O: PartialEq,
+        T: PartialEq + Hash,
+    {
+        let mut rebuild = false;
+        for (old, new) in [(before.hovered.as_ref(), components.hovered()), (before.pressed.as_ref(), components.pressed())] {
+            if old == new { continue; }
+            for (owner, target) in [old, new].into_iter().flatten() {
+                if owner == &self.header_key && self.window_controls.contains(target) {
+                    self.pending_full_redraw = true;
+                    rebuild = true;
+                } else if components.target_uses_interaction(owner, target) {
+                    rebuild = true;
+                }
+            }
+        }
+        if rebuild {
+            self.epochs.bump_interaction();
+            out.needs_rebuild = true;
+        }
+    }
+
     pub fn set_window_chrome<C: Component<Key = O, Target = T>>(
         &mut self,
         components: &mut Components<C>,
@@ -347,34 +372,15 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         menu || tip
     }
 
-    pub fn popup_pointer_motion<C: Component<Key = O, Target = T>>(
-        &mut self,
-        components: &mut Components<C>,
-        make_item: impl FnOnce(usize) -> T,
-        pos: [f32; 2],
-    ) -> bool
-    where
-        O: Clone,
-        T: PartialEq,
+    pub fn popup_pointer_motion(&mut self, pos: [f32; 2]) -> bool
+    where PK: Clone, PM: Clone,
     {
-        if self.popups.top_menu().is_none() {
-            return false;
-        }
-        let hit = self.popups.hit_menu_item(pos);
-        self.popups.set_highlighted_item(hit);
-        let interactive = hit.is_some_and(|idx| {
-            self.popups
-                .top_menu()
-                .and_then(|m| m.items.get(idx))
-                .is_some_and(|item| item.is_interactive())
-        });
-        let next_cursor = Some(if interactive { CursorIcon::Pointer } else { CursorIcon::Default });
-        let cursor_changed = self.set_hovered_cursor(next_cursor);
-        let hover_changed = match hit {
-            Some(index) => components.set_hover(Some((self.popup_key.clone(), make_item(index)))),
-            None => components.clear_hover_for(&self.popup_key),
-        };
-        hover_changed || cursor_changed
+        if self.popups.top_menu().is_none() { return false; }
+        let hit = self.popups.hit_pane(pos);
+        let interactive = hit.is_some_and(|(_, row)| row.is_some());
+        let changed = self.popups.hover_menu_item(hit);
+        if changed { self.epochs.bump_popup(); }
+        self.set_hovered_cursor(Some(if interactive { CursorIcon::Pointer } else { CursorIcon::Default })) || changed
     }
 
     pub fn apply_update<C: Component<Key = O>, Msg>(
@@ -426,19 +432,20 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         map_action: impl FnOnce(PM) -> Msg,
     ) -> WindowOutcome<Msg>
     where
-        PM: Clone,
+        PK: Clone, PM: Clone,
     {
-        let had_menu = self.popups.top_menu().is_some();
+        let previous_id = self.popups.top_menu().map(|m| m.id);
         let upd = self.popups.activate_menu_item(index, map_action);
         let mut out = WindowOutcome::default();
         self.apply_update(components, upd, &mut out);
-        if had_menu && self.popups.top_menu().is_none() {
+        if previous_id != self.popups.top_menu().map(|m| m.id) {
             components.clear_hover_for(&self.popup_key);
-            self.hovered_cursor = None;
             out.popup_changed = true;
             out.a11y_changed = true;
-            out.cursor_changed = true;
             self.epochs.bump_popup();
+        }
+        if previous_id.is_some() && self.popups.top_menu().is_none() {
+            out.cursor_changed = self.set_hovered_cursor(None);
         }
         out
     }
@@ -458,16 +465,15 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     ) -> WindowOutcome<Msg>
     where
         O: Clone + PartialEq,
-        T: Clone + PartialEq,
+        T: Clone + PartialEq + Hash,
     {
         let mut out = WindowOutcome::default();
         let effective_pos = pos.filter(|_| source.is_none_or(allows_hover));
         self.last_hover_source = effective_pos.and(source);
         self.last_hover_modifiers = modifiers;
         let prev_cursor = self.desired_cursor();
-        let prev_wc = self.window_control_states(components);
-        let prev_hover_owner = components.hovered().map(|(k, _)| k.clone());
-        let hover_changed = if self.popups.top_menu().is_none() {
+        let before = components.interaction_snapshot();
+        if self.popups.top_menu().is_none() {
             let next_hover = effective_pos
                 .filter(|_| !has_active_drag)
                 .and_then(|pt| {
@@ -479,22 +485,11 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
                 .filter(|_| !has_active_drag)
                 .and_then(|pt| self.hits.cursor_at(pt, scrolls));
             self.set_hovered_cursor(next_cursor);
-            components.route_hover(next_hover)
+            components.route_hover(next_hover);
         } else {
-            components.clear_hover_if(|k, _| k != &self.popup_key)
-        };
-        let next_hover_owner = components.hovered().map(|(k, _)| k.clone());
-        if self.window_control_states(components) != prev_wc {
-            out.needs_rebuild = true;
-            self.pending_full_redraw = true;
-            self.epochs.bump_interaction();
-        } else if hover_changed
-            && (prev_hover_owner.as_ref().is_some_and(|k| components.owner_uses_interaction(k))
-                || next_hover_owner.as_ref().is_some_and(|k| components.owner_uses_interaction(k)))
-        {
-            out.needs_rebuild = true;
-            self.epochs.bump_interaction();
+            components.clear_hover_if(|k, _| k != &self.popup_key);
         }
+        self.invalidate_pointer_paint(components, &before, &mut out);
         if self.desired_cursor() != prev_cursor {
             out.cursor_changed = true;
         }
@@ -597,12 +592,14 @@ pub fn cancel_active_capture<C, S, PK, PM, G>(
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
+    let before = components.interaction_snapshot();
     let (upd, transition) = {
         let mut ctx = make_ctx(state);
         components.cancel_capture_now(&mut ctx, now_ns)
     };
     let shell = state.as_mut();
     shell.apply_capture_transition(transition, None, out);
+    shell.invalidate_pointer_paint(components, &before, out);
     shell.apply_update(components, upd, out);
 }
 
@@ -632,10 +629,13 @@ where
     shell.popups.open_menu(key, title, sections, anchor, style, input_ns);
     shell.popups.set_opener(opener);
     shell.last_tooltip_key = None;
-    if !had_menu {
-        let scope_opener = opener.and_then(|(m, n)| n.map(|id| (m, id)));
+    let scope_opener = opener.and_then(|(m, n)| n.map(|id| (m, id)));
+    if had_menu {
+        components.focus_mut().replace_scope_opener(FocusScopeKind::MenuCascade, scope_opener);
+    } else {
         components.push_focus_scope(FocusScopeKind::MenuCascade, scope_opener);
     }
+    out.needs_rebuild = true;
     components.clear_hover_for(&shell.popup_key);
     if shell.set_hovered_cursor(Some(CursorIcon::Default)) {
         out.cursor_changed = true;
@@ -701,11 +701,26 @@ where
     C: Component,
     C::Target: Clone + PartialEq + Hash,
     G: Copy + Eq + Hash,
-    PM: Clone,
+    PK: Clone, PM: Clone,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
-    if let Some(idx) = state.as_mut().popups.hit_menu_item(pos) {
+    if let Some((level, hit)) = state.as_mut().popups.hit_pane(pos) {
+        let mut consumed = WindowOutcome { consumed: true, ..Default::default() };
+        let Some(idx) = hit else { return consumed };
+        let shell = state.as_mut();
+        if level + 1 < shell.popups.depth() && shell.popups.expanded_row(level) == Some(idx) {
+            return consumed;
+        }
+        if shell.popups.close_to_depth(level + 1) {
+            shell.epochs.bump_popup();
+            consumed.popup_changed = true;
+            consumed.a11y_changed = true;
+            consumed.needs_rebuild = true;
+        }
         let mut out = state.as_mut().activate_popup_item(components, idx, map_action);
+        out.popup_changed |= consumed.popup_changed;
+        out.a11y_changed |= consumed.a11y_changed;
+        out.needs_rebuild |= consumed.needs_rebuild;
         if out.popup_changed && state.as_mut().popups.top_menu().is_none() {
             let (popped, focus_upd) = {
                 let mut ctx = make_ctx(state);
@@ -749,12 +764,14 @@ where
         }
         shell.desired_cursor()
     };
+    let before = components.interaction_snapshot();
     let (upd, transition) = {
         let mut ctx = make_ctx(state);
         components.tick_long_press(&mut ctx, now_ns)
     };
     let shell = state.as_mut();
     shell.apply_capture_transition(transition, None, &mut out);
+    shell.invalidate_pointer_paint(components, &before, &mut out);
     shell.apply_update(components, upd, &mut out);
     if shell.desired_cursor() != prev_cursor {
         out.cursor_changed = true;
@@ -850,13 +867,10 @@ where
         }
         hit_for_down = hit;
     }
-    let is_touch = event.source.is_touch();
-    let prev_pressed = components.pressed().cloned();
-    let prev_hovered = components.hovered().cloned();
-    let (prev_wc, prev_cursor, hit_for_event) = {
+    let before = components.interaction_snapshot();
+    let (prev_cursor, hit_for_event) = {
         let shell = state.as_mut();
         (
-            shell.window_control_states(components),
             shell.desired_cursor(),
             shell.hits.pointer_hit_scrolled(
                 event.phase,
@@ -871,23 +885,9 @@ where
         let mut ctx = make_ctx(state, scrolls);
         components.route_pointer_with_hit_tracked(&mut ctx, event, hit_for_event)
     };
-    let next_pressed = components.pressed();
-    let next_hovered = components.hovered();
-    let pressed_changed = prev_pressed.as_ref() != next_pressed;
-    let hovered_changed = prev_hovered.as_ref() != next_hovered;
-    let interaction_rebuild = !is_touch
-        && ((pressed_changed
-            && (prev_pressed.as_ref().is_some_and(|(k, t)| components.target_uses_interaction(k, t))
-                || next_pressed.is_some_and(|(k, t)| components.target_uses_interaction(k, t))))
-            || (hovered_changed
-                && (prev_hovered.as_ref().is_some_and(|(k, t)| components.target_uses_interaction(k, t))
-                    || next_hovered.is_some_and(|(k, t)| components.target_uses_interaction(k, t)))));
     let shell = state.as_mut();
     shell.apply_capture_transition(transition, down_cursor, &mut out);
-    if shell.window_control_states(components) != prev_wc || interaction_rebuild {
-        out.needs_rebuild = true;
-        shell.epochs.bump_interaction();
-    }
+    shell.invalidate_pointer_paint(components, &before, &mut out);
     if shell.desired_cursor() != prev_cursor {
         out.cursor_changed = true;
     }
@@ -909,27 +909,24 @@ where
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
-    let (prev_wc, prev_cursor) = {
+    let prev_cursor = {
         let shell = state.as_mut();
         if shell.popups.close_tooltip() {
             out.popup_changed = true;
             out.a11y_changed = true;
             shell.epochs.bump_popup();
         }
-        (shell.window_control_states(components), shell.desired_cursor())
+        shell.desired_cursor()
     };
     cancel_active_capture(components, state, now_ns, &mut out, make_ctx);
+    let before = components.interaction_snapshot();
     components.route_hover(None);
     let shell = state.as_mut();
     shell.set_hovered_cursor(None);
     if shell.desired_cursor() != prev_cursor {
         out.cursor_changed = true;
     }
-    if shell.window_control_states(components) != prev_wc {
-        out.needs_rebuild = true;
-        shell.pending_full_redraw = true;
-        shell.epochs.bump_interaction();
-    }
+    shell.invalidate_pointer_paint(components, &before, &mut out);
     out
 }
 

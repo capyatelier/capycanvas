@@ -1405,13 +1405,16 @@ impl WaylandPopupBackend<'_> {
         let pos = self.wm_base.create_positioner(self.qh, ());
         let w = spec.logical_size[0].max(1) as i32;
         let h = spec.logical_size[1].max(1) as i32;
-        let ax = spec.anchor_rect.x.round() as i32;
-        let ay = spec.anchor_rect.y.round() as i32;
-        let aw = spec.anchor_rect.width.round().max(1.0) as i32;
-        let ah = spec.anchor_rect.height.round().max(1.0) as i32;
         pos.set_size(w, h);
-        pos.set_anchor_rect(ax, ay, aw, ah);
-        pos.set_anchor(Anchor::BottomLeft);
+        if let Some([x, y]) = spec.placed_origin {
+            pos.set_anchor_rect(x.round() as i32, y.round() as i32, 1, 1);
+            pos.set_anchor(Anchor::TopLeft);
+        } else {
+            let r = spec.anchor_rect;
+            pos.set_anchor_rect(r.x.round() as i32, r.y.round() as i32,
+                r.width.round().max(1.0) as i32, r.height.round().max(1.0) as i32);
+            pos.set_anchor(Anchor::BottomLeft);
+        }
         pos.set_gravity(Gravity::BottomRight);
         pos.set_constraint_adjustment(
             ConstraintAdjustment::FlipX
@@ -2098,6 +2101,14 @@ impl ShellState {
                     }
                     let _ = conn.flush();
                 }
+            }
+            ShellCmd::SetFullscreen(fullscreen) => {
+                if fullscreen {
+                    self.xdg_toplevel.set_fullscreen(None);
+                } else {
+                    self.xdg_toplevel.unset_fullscreen();
+                }
+                let _ = conn.flush();
             }
             ShellCmd::StartMove(grant) => {
                 let seat_id = self.seat_id();
@@ -3136,6 +3147,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 let modifiers = state.current_modifiers();
                 state.route_input(
                     RouterInput::Scroll {
+                        surface: state.router.pointer_surface(),
                         position_logical: None,
                         delta_logical,
                         modifiers,
@@ -4469,6 +4481,7 @@ mod tests {
                 slot: PopupSlot::Menu,
                 generation: 7,
                 anchor_rect: Rect::new(100.0, 40.0, 80.0, 24.0),
+                placed_origin: None,
                 logical_size: [200, 140],
                 grab: true,
                 opened_input_ns: 1_000,
@@ -4497,6 +4510,7 @@ mod tests {
                 slot: PopupSlot::Menu,
                 generation: 7,
                 anchor_rect: Rect::new(140.0, 60.0, 80.0, 24.0),
+                placed_origin: Some([12.0, 40.0]),
                 logical_size: [220, 160],
                 grab: true,
                 opened_input_ns: 2_000,

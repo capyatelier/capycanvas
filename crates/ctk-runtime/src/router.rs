@@ -1,3 +1,4 @@
+use crate::state::PopupGesture;
 use crate::state::{
     CompMsg, CompSender, DirectContact, GesturePhase, PopupSlot, PopupSurface, RuntimeCore,
     ShellUiMsg, ShellUiSender,
@@ -151,6 +152,7 @@ pub enum RouterInput {
         time_ns: u64,
     },
     Scroll {
+        surface: Option<PopupSurface>,
         position_logical: Option<[f32; 2]>,
         delta_logical: [f32; 2],
         modifiers: KeyModifiers,
@@ -284,6 +286,13 @@ impl InputRouter {
     pub fn capture_pen_for_ui(&mut self, tool_id: u64) {
         self.pen_captures
             .insert(tool_id, (self.pointer_logical, CaptureTarget::Ui));
+    }
+
+    pub fn touch_popup(&self, slot: i32) -> Option<PopupSurface> {
+        match self.touch_contacts.get(&slot)?.2 {
+            CaptureTarget::Popup(ps) if self.matches_popup(ps) => Some(ps),
+            _ => None,
+        }
     }
 
     pub fn popup_generation(&self, slot: PopupSlot) -> Option<u64> {
@@ -533,6 +542,11 @@ impl InputRouter {
                     .to_array(),
                 time_ns: time.content_ns,
             }),
+            CaptureTarget::Popup(surface) if self.matches_popup(surface) => {
+                self.note_ui_input(time.ui_ns);
+                self.ui_tx.send(ShellUiMsg::PopupGesture { surface,
+                    gesture: PopupGesture::Touch { id, phase, pos: position_logical }, input_ns: time.ui_ns });
+            }
             CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal => {}
         }
     }
@@ -775,13 +789,21 @@ impl InputRouter {
                 }
             }
             RouterInput::Scroll {
-                position_logical,
+                surface, position_logical,
                 delta_logical,
                 modifiers,
                 time_ns,
             } => {
                 let pos = position_logical.unwrap_or(self.pointer_logical);
-                if !self.hits_ui(pos)
+                if let Some(surface) = surface {
+                    if self.matches_popup(surface) && surface.slot == PopupSlot::Menu && delta_logical[1].is_finite() && delta_logical[1] != 0.0 {
+                        self.note_ui_input(time_ns);
+                        self.ui_tx.send(ShellUiMsg::PopupGesture { surface,
+                            gesture: PopupGesture::Scroll { pos, delta_y: delta_logical[1] }, input_ns: time_ns });
+                    }
+                    return;
+                }
+                if self.menu_generation.is_some() || !self.hits_ui(pos)
                     || (delta_logical[0].abs() <= 1e-4 && delta_logical[1].abs() <= 1e-4)
                 {
                     return;
@@ -829,20 +851,12 @@ impl InputRouter {
                     let contact_id = self.next_touch_id;
                     self.next_touch_id += 1;
                     if let Some(ps) = surface {
-                        let target = if ps.slot == PopupSlot::Menu && self.matches_popup(ps) {
-                            self.note_ui_input(time.ui_ns);
-                            self.ui_tx.send(ShellUiMsg::PopupPointerClick {
-                                slot: ps.slot,
-                                generation: ps.generation,
-                                source: PointerSource::Touch { id: contact_id },
-                                position_logical: pos,
-                                input_ns: time.ui_ns,
-                            });
-                            CaptureTarget::Popup(ps)
-                        } else {
-                            CaptureTarget::PopupDismissal
-                        };
-                        self.touch_contacts.insert(slot, (contact_id, pos, target));
+                        let target = if ps.slot == PopupSlot::Menu && self.matches_popup(ps) { CaptureTarget::Popup(ps) }
+                            else { CaptureTarget::PopupDismissal };
+                        if let Some((old_id, old_pos, old_target)) = self.touch_contacts.insert(slot, (contact_id, pos, target)) {
+                            self.deliver_touch(old_target, old_id, PointerPhase::Cancel, old_pos, scale, None, 0, time, &mut emit);
+                        }
+                        self.deliver_touch(target, contact_id, phase, pos, scale, None, 0, time, &mut emit);
                         return;
                     }
                     if self.menu_generation.is_some() {
@@ -1730,6 +1744,7 @@ mod tests {
             }],
         );
         f.send(RouterInput::Scroll {
+            surface: None,
             position_logical: Some([120.0, 200.0]),
             delta_logical: [0.0, 25.0],
             modifiers: KeyModifiers {

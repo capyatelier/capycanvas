@@ -67,6 +67,7 @@ impl HeadlessWindowConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ActivePopupState {
+    pub(crate) origin: [f32; 2],
     pub(crate) generation: u64,
     pub(crate) logical_size: [u32; 2],
     pub(crate) opened_input_ns: u64,
@@ -79,6 +80,7 @@ pub(crate) struct HeadlessWindowState {
     maximized_size: [u32; 2],
     pub(crate) scale: f64,
     pub(crate) maximized: bool,
+    fullscreen_restore: Option<([u32; 2], bool)>,
     pub(crate) activated: bool,
     pub(crate) configured: bool,
     pub(crate) closed: bool,
@@ -101,6 +103,7 @@ impl HeadlessWindowState {
             ],
             scale: config.clamped_scale(),
             maximized: false,
+            fullscreen_restore: None,
             activated: false,
             configured: false,
             closed: false,
@@ -150,6 +153,18 @@ impl HeadlessWindowState {
         self.next_serial()
     }
 
+    pub(crate) fn fullscreen(&self) -> bool { self.fullscreen_restore.is_some() }
+
+    pub(crate) fn set_fullscreen(&mut self, fullscreen: bool) -> u32 {
+        if fullscreen && !self.fullscreen() {
+            self.fullscreen_restore = Some((self.logical_size, self.maximized));
+            self.apply_configure(self.maximized_size, self.scale, false, self.activated);
+        } else if !fullscreen && let Some((size, maximized)) = self.fullscreen_restore.take() {
+            self.apply_configure(size, self.scale, maximized, self.activated);
+        }
+        self.next_serial()
+    }
+
     pub(crate) fn popup(&self, slot: PopupSlot) -> Option<ActivePopupState> {
         match slot {
             PopupSlot::Menu => self.active_menu,
@@ -168,6 +183,7 @@ impl HeadlessWindowState {
         &mut self,
         slot: PopupSlot,
         generation: u64,
+        origin: [f32; 2],
         logical_size: [u32; 2],
         opened_input_ns: u64,
     ) -> (Vec<(PopupSlot, u64)>, u32, [u32; 2]) {
@@ -184,7 +200,7 @@ impl HeadlessWindowState {
         }
         let size = [logical_size[0].max(1), logical_size[1].max(1)];
         *self.popup_mut(slot) = Some(ActivePopupState {
-            generation,
+            origin, generation,
             logical_size: size,
             opened_input_ns,
         });
@@ -205,5 +221,36 @@ impl HeadlessWindowState {
             closed.push((PopupSlot::Menu, menu));
         }
         closed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_restores_floating_and_maximized_geometry() {
+        let config = HeadlessWindowConfig::default().with_initial_size([1100, 800]).with_maximized_size([1800, 1000]);
+        let mut window = HeadlessWindowState::new(&config);
+        window.set_fullscreen(true);
+        assert!(window.fullscreen());
+        assert!(!window.maximized);
+        assert_eq!(window.logical_size, [1800, 1000]);
+        window.set_fullscreen(true);
+        window.set_fullscreen(false);
+        assert!(!window.fullscreen());
+        assert!(!window.maximized);
+        assert_eq!(window.logical_size, [1100, 800]);
+
+        window.maximize();
+        window.set_fullscreen(true);
+        assert!(window.fullscreen());
+        assert!(!window.maximized);
+        window.set_fullscreen(false);
+        assert!(!window.fullscreen());
+        assert!(window.maximized);
+        assert_eq!(window.logical_size, [1800, 1000]);
+        window.unmaximize();
+        assert_eq!(window.logical_size, [1100, 800]);
     }
 }

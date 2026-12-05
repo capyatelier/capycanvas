@@ -1,18 +1,114 @@
+use std::sync::Arc;
 use ctk::{
     Border, ButtonCatalog, FocusRing, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog,
-    TypeStyle, fit_strip, hash_key, with_shared_measurer,
+    TypeStyle, fit_strip, hash_key, with_shared_measurer, strip_natural_width,
+    WindowChromeState, WindowCapabilities, TiledEdges, WindowControlLabels, WindowControlMetrics,
+    WindowControlButton, WINDOW_CONTROL_SPACING,
 };
 use ctk_scene::{
     Color, CursorIcon, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest,
     TextStyle, TextTruncate,
 };
-use layer_ui::{Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement, tab_drag_moves_window};
+use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, UiSnapshot, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, UiAction, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement, tab_drag_moves_window};
 
 use crate::components::surface::GlassState;
-use crate::metrics::header::{WORKSPACE_ITEM_MAX_WIDTH, WORKSPACE_ITEM_MIN_WIDTH};
+use crate::metrics::header::{WORKSPACE_ITEM_MAX_WIDTH, WORKSPACE_ITEM_MIN_WIDTH, WINDOW_CONTROL_ICON_SMALL, WINDOW_CONTROL_ICON_MEDIUM, WINDOW_CONTROL_ICON_LARGE};
+use crate::CAPY_METRICS;
 use crate::theme::{CapyButton, CapyMetrics, CapySurface, CapyTabBar, CapyTheme, rect_to_bounds};
 
 pub use ctk_scene::Rect as HeaderRect;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemStatus {
+    pub clock_text: Option<String>,
+    pub battery: Option<layer_ui::Battery>,
+}
+
+pub fn window_control_labels(loc: &Localizer) -> WindowControlLabels<Arc<str>> {
+    WindowControlLabels {
+        minimize: loc.text(MessageId::COMMON_WINDOW_MINIMIZE),
+        maximize: loc.text(MessageId::COMMON_WINDOW_MAXIMIZE),
+        restore: loc.text(MessageId::COMMON_WINDOW_RESTORE), close: loc.text(MessageId::COMMON_CLOSE),
+    }
+}
+pub fn window_control_metrics(size: HeaderSize) -> WindowControlMetrics {
+    let icon_size = match size {
+        HeaderSize::Small => WINDOW_CONTROL_ICON_SMALL,
+        HeaderSize::Medium => WINDOW_CONTROL_ICON_MEDIUM,
+        HeaderSize::Large => WINDOW_CONTROL_ICON_LARGE,
+    };
+    WindowControlMetrics { tile: size.tile(), margin: size.item_gap(), icon_size, spacing: WINDOW_CONTROL_SPACING }
+}
+pub fn window_control_buttons(
+    size: HeaderSize, viewport_width: f32, chrome: WindowChromeState,
+) -> Vec<(WindowControlButton, Rect)> { window_control_metrics(size).buttons(viewport_width, chrome) }
+
+fn single_document_title(snap: &UiSnapshot) -> String {
+    let fallback = snap.settings.localization.text(MessageId::DOCUMENTS_UNTITLED);
+    let entry = snap.document.tabs.iter().find(|t| t.active).or_else(|| snap.document.tabs.first()).map(|t| {
+        DocumentTabEntry {
+            title: t.title.as_str(), active: t.active, modified: snap.document.document_file.modified,
+            width: t.width, height: t.height,
+        }
+    });
+    format_single_document_title(entry.as_ref(), fallback.as_ref())
+}
+
+pub fn resolve_header_geometry(snapshot: &UiSnapshot, viewport_width: f32) -> HeaderGeometry {
+    resolve_header_geometry_with_metrics(snapshot, viewport_width, &CAPY_METRICS)
+}
+pub fn resolve_header_geometry_with_metrics(
+    snapshot: &UiSnapshot, viewport_width: f32, metrics: &CapyMetrics,
+) -> HeaderGeometry {
+    let chrome = WindowChromeState::from_flags(
+        false, snapshot.layout.fullscreen, TiledEdges::default(), WindowCapabilities::default(),
+    );
+    resolve_header_geometry_with_chrome(snapshot, viewport_width, chrome, metrics)
+}
+pub fn resolve_header_geometry_with_chrome(
+    snapshot: &UiSnapshot, viewport_width: f32, chrome: WindowChromeState, m: &CapyMetrics,
+) -> HeaderGeometry {
+    resolve_header_geometry_with_status(snapshot, viewport_width, chrome, m, None)
+}
+pub fn resolve_header_geometry_with_status(
+    snapshot: &UiSnapshot, viewport_width: f32, chrome: WindowChromeState, m: &CapyMetrics,
+    status: Option<&SystemStatus>,
+) -> HeaderGeometry {
+    use HeaderItem as I;
+    let layout = &snapshot.layout.workspace.layout;
+    let projected = layout.header.projected_for(snapshot.settings.platform);
+    let (size, loc) = (projected.size, &snapshot.settings.localization);
+    let (fullscreen, editing, docs) = (chrome.fullscreen || snapshot.layout.fullscreen, snapshot.customization.header_editing, snapshot.document.tabs.len().max(1));
+    let title = single_document_title(snapshot);
+    let menus_w = strip_natural_width(
+        m.header_menu_bar_pad, m.header_menu_bar_gap, m.header_menu_bar_min_width,
+        ApplicationMenu::ALL.iter().map(|am| header_menu_item_width(am.localized_label(loc).as_ref(), m)),
+    );
+    let sw = &snapshot.layout.workspace_switcher;
+    let ws_w = if sw.is_empty() { m.header_workspaces_width } else {
+        strip_natural_width(
+            m.spacing.pad_compact, m.header_menu_bar_gap, m.header_workspaces_width,
+            sw.iter().map(|c| header_workspace_item_width(&c.name, m)),
+        )
+    };
+    let clock_w = if !fullscreen && !editing { 0.0 }
+        else if let Some(t) = status.and_then(|st| st.clock_text.as_deref()) { header_clock_measured_width(t, m) }
+        else if status.is_some() && !editing { 0.0 }
+        else { m.header_clock_width };
+    let battery_w = if (!fullscreen && !editing) || (status.is_some_and(|st| st.battery.is_none()) && !editing) { 0.0 }
+        else { size.tile() };
+    let item_metrics: Vec<HeaderMetric> = projected.entries().map(|entry| HeaderMetric {
+        id: entry.id,
+        width: match entry.item {
+            I::MenuLabels => menus_w, I::Workspaces => ws_w,
+            I::DocumentTitle if docs > 1 => HEADER_MULTI_TAB_BASE_WIDTH,
+            I::DocumentTitle => header_single_title_width(&title, m),
+            I::Clock => clock_w, I::Battery => battery_w, _ => size.tile(),
+        },
+    }).collect();
+    let right_inset = layout.titlebar_insets[1].max(window_control_metrics(size).right_inset(chrome));
+    projected.resolve_documents(viewport_width, [layout.titlebar_insets[0], right_inset], &item_metrics, editing, docs)
+}
 
 pub const HEADER_MULTI_TAB_BASE_WIDTH: f32 = 180.0;
 pub const TAB_SLIDE_DURATION_NS: u64 = 120_000_000;
@@ -51,10 +147,11 @@ const TAB_CLOSE_SIZE: f32 = 24.0;
 const TAB_CLOSE_ICON_SIZE: f32 = 12.0;
 const TAB_DIVIDER_HEIGHT_RATIO: f32 = 0.80;
 const CANVAS_BAR_HEIGHT: f32 = 36.0;
-const CANVAS_BAR_PAD_X: f32 = 5.0;
-const CANVAS_BAR_GAP: f32 = 2.0;
+const CANVAS_BAR_CLEARANCE: f32 = 5.0;
+const CANVAS_BAR_GAP: f32 = layer_ui::TILE_GAP;
 const CANVAS_BAR_TEXT_PAD_X: f32 = 10.0;
-const CANVAS_BAR_SEP_PAD: f32 = 4.0;
+const CANVAS_BAR_CAPTION_LEADING: f32 = 12.0;
+const CANVAS_BAR_CAPTION_TRAILING: f32 = 8.0;
 const CANVAS_BAR_SEP_HEIGHT: f32 = 20.0;
 const NOTICE_PAD_X: f32 = 12.0;
 const NOTICE_PAD_Y: f32 = 8.0;
@@ -393,7 +490,6 @@ pub struct DocumentTabDragState {
     anim_from: Vec<f32>,
     target_offsets: Vec<f32>,
     anim_start_ns: u64,
-    last_now_ns: u64,
     before_id: Option<String>,
     attached: bool,
     in_place: bool,
@@ -417,7 +513,6 @@ impl DocumentTabDragState {
             anim_from: vec![0.0; len],
             target_offsets: vec![0.0; len],
             anim_start_ns: now_ns,
-            last_now_ns: now_ns,
             before_id: initial_before,
             attached: true,
             in_place: true,
@@ -425,8 +520,16 @@ impl DocumentTabDragState {
         })
     }
 
-    pub fn is_dragging_for_order(&self, current_order: &[String]) -> bool {
-        self.dragging && self.order == current_order
+    pub fn begin_for_tabs(id: &str, tabs: &[layer_ui::DocumentTab], origin: [f32; 2], strip_rect: Rect, now_ns: u64) -> Option<Self> {
+        Self::begin(id.to_owned(), tabs.iter().map(|tab| tab.id.clone()).collect(), origin, strip_rect, now_ns)
+    }
+
+    fn same_order(&self, current_tabs: &[layer_ui::DocumentTab]) -> bool {
+        self.order.iter().map(String::as_str).eq(current_tabs.iter().map(|tab| tab.id.as_str()))
+    }
+
+    pub fn visual_for(&self, current_tabs: &[layer_ui::DocumentTab], now_ns: u64) -> Option<(usize, f32, Vec<f32>)> {
+        (self.dragging && self.same_order(current_tabs)).then(|| self.visual_snapshot_at(now_ns))
     }
 
     pub fn interpolated_offsets(&self, now_ns: u64) -> Vec<f32> {
@@ -440,18 +543,21 @@ impl DocumentTabDragState {
             .collect()
     }
 
-    pub fn visual_snapshot(&self) -> (usize, f32, Vec<f32>) {
-        (self.source_index, self.dragged_x, self.interpolated_offsets(self.last_now_ns))
+    pub fn visual_snapshot_at(&self, now_ns: u64) -> (usize, f32, Vec<f32>) {
+        (self.source_index, self.dragged_x, self.interpolated_offsets(now_ns))
     }
 
-    pub fn fingerprint(&self) -> u64 {
-        let offsets = self.interpolated_offsets(self.last_now_ns);
-        hash_key((
-            self.dragging,
-            self.source_index,
-            self.dragged_x.to_bits(),
-            offsets.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
-        ))
+    pub fn slide_active_at(&self, now_ns: u64) -> bool {
+        self.dragging && self.anim_from != self.target_offsets
+            && now_ns.saturating_sub(self.anim_start_ns) < TAB_SLIDE_DURATION_NS
+    }
+
+    pub fn fingerprint_at(&self, now_ns: u64) -> u64 {
+        let sampled = if self.dragging && self.anim_from != self.target_offsets {
+            now_ns.min(self.anim_start_ns.saturating_add(TAB_SLIDE_DURATION_NS))
+        } else { 0 };
+        hash_key((self.dragging, self.source_index, self.dragged_x.to_bits(),
+            self.anim_start_ns, sampled, self.before_id.as_deref()))
     }
 
     pub fn pointer_move(&mut self, pos: [f32; 2], now_ns: u64, slop: f32) -> DocumentTabDragStep {
@@ -503,14 +609,13 @@ impl DocumentTabDragState {
                 self.target_offsets = slide.offsets;
                 self.anim_start_ns = now_ns;
             }
-            self.last_now_ns = now_ns;
         }
         DocumentTabDragStep::Updated
     }
 
-    pub fn finish(self, hovered: bool, current_order: &[String]) -> DocumentTabDropOutcome {
+    pub fn finish(self, hovered: bool, current_tabs: &[layer_ui::DocumentTab]) -> DocumentTabDropOutcome {
         if self.dragging {
-            if self.attached && !self.in_place && self.order == current_order {
+            if self.attached && !self.in_place && self.same_order(current_tabs) {
                 DocumentTabDropOutcome::Reorder { id: self.id, before_id: self.before_id }
             } else {
                 DocumentTabDropOutcome::Cancel
@@ -608,11 +713,13 @@ pub fn paint_document_tabs<T, O>(
     let slot_w = rect.width / count as f32;
     let mut resolved = Vec::with_capacity(count);
     for (idx, tab) in spec.tabs.iter().enumerate() {
-        let base_r = Rect::new(rect.x + idx as f32 * slot_w, rect.y, slot_w, rect.height);
-        let close_r = document_tab_close_rect(base_r);
-        let (st, close_st) = tab_state(ctx, idx, base_r, close_r);
-        let effective = st.with(Interaction::SELECTED, tab.active);
-        resolved.push((base_r, close_r, effective, close_st));
+        let mut r = Rect::new(rect.x + idx as f32 * slot_w, rect.y, slot_w, rect.height);
+        if let Some(drag) = spec.drag {
+            r.x = if idx == drag.source_index { drag.dragged_x }
+                else { r.x + drag.offsets.get(idx).copied().unwrap_or(0.0) };
+        }
+        let (st, close_st) = tab_state(ctx, idx, r, document_tab_close_rect(r));
+        resolved.push((r, st.with(Interaction::SELECTED, tab.active), close_st));
     }
 
     let divider_h = (rect.height * TAB_DIVIDER_HEIGHT_RATIO).max(8.0);
@@ -622,14 +729,13 @@ pub fn paint_document_tabs<T, O>(
         if drag_src == Some(idx) {
             return false;
         }
-        let st = resolved[idx].2;
-        let close_st = resolved[idx].3;
+        let st = resolved[idx].1;
+        let close_st = resolved[idx].2;
         !st.is_selected() && !st.is_hovered() && !st.is_pressed() && !close_st.is_hovered() && !close_st.is_pressed()
     };
     for idx in 0..count.saturating_sub(1) {
         if tab_is_idle(idx) && tab_is_idle(idx + 1) {
-            let offset = spec.drag.and_then(|d| d.offsets.get(idx + 1).copied()).unwrap_or(0.0);
-            let div_x = resolved[idx + 1].0.x + offset - 0.5;
+            let div_x = resolved[idx + 1].0.x - 0.5;
             ctx.declare(Rect::new(div_x, divider_y, 1.0, divider_h))
                 .fill(c.border)
                 .finish();
@@ -638,9 +744,9 @@ pub fn paint_document_tabs<T, O>(
 
     let paint_one = |ctx: &mut PaintCtx<'_, T, O>, idx: usize, draw_rect: Rect| {
         let tab = &spec.tabs[idx];
-        let (_, _, state, close_state) = resolved[idx];
+        let (_, state, close_state) = resolved[idx];
         let tab_style = theme.tab_bar_style(CapyTabBar::Document, ctx.tone, state);
-        let fill = ctx.transition_fill(tab_style.tab_fill, tab_style.transition);
+        let fill = tab_style.tab_fill;
         if fill.0[3] > 0.0 || tab_style.focus_ring.is_some() {
             let mut el = ctx.declare(draw_rect).radius(pill_r);
             if fill.0[3] > 0.0 {
@@ -685,26 +791,14 @@ pub fn paint_document_tabs<T, O>(
         }
     };
 
-    if let Some(drag) = spec.drag {
-        ctx.with_clip(rect, Radii::uniform(pill_r), |ctx| {
-            for (idx, (base_r, _, _, _)) in resolved.iter().enumerate() {
-                if idx == drag.source_index {
-                    continue;
-                }
-                let dx = drag.offsets.get(idx).copied().unwrap_or(0.0);
-                paint_one(ctx, idx, base_r.translate(dx, 0.0));
-            }
-            if drag.source_index < count {
-                let mut draw_r = resolved[drag.source_index].0;
-                draw_r.x = drag.dragged_x;
-                paint_one(ctx, drag.source_index, draw_r);
-            }
-        });
-    } else {
-        for (idx, (base_r, _, _, _)) in resolved.iter().enumerate() {
-            paint_one(ctx, idx, *base_r);
+    let paint_order = |ctx: &mut PaintCtx<'_, T, O>| {
+        for (idx, (r, _, _)) in resolved.iter().enumerate() {
+            if drag_src != Some(idx) { paint_one(ctx, idx, *r); }
         }
-    }
+        if let Some(idx) = drag_src.filter(|&idx| idx < count) { paint_one(ctx, idx, resolved[idx].0); }
+    };
+    if spec.drag.is_some() { ctx.with_clip(rect, Radii::uniform(pill_r), paint_order); }
+    else { paint_order(ctx); }
 }
 
 pub struct HeaderToolTileSpec<'a> {
@@ -882,56 +976,145 @@ pub fn paint_battery_glyph<T, O>(
     BatteryGlyph { rect, battery, icon_size }.paint(ctx, theme);
 }
 
-#[derive(Clone, Debug)]
-pub struct CanvasBarControlSpec<'a> {
-    pub label: &'a str,
-    pub icon: Option<&'static str>,
-    pub icon_only: bool,
-    pub separated: bool,
-    pub accent: bool,
-    pub selected: bool,
-    pub enabled: bool,
-    pub has_menu: bool,
+#[derive(Clone, Copy, Debug)]
+pub enum CanvasBarTarget<'a> {
+    Command(CommandId),
+    Segment { group: &'static str, index: usize, last: bool, action: &'a UiAction },
+    Menu(CanvasBarMenuId),
 }
 
-impl CanvasBarControlSpec<'_> {
-    pub fn measured_width(&self, theme: &CapyTheme) -> f32 {
-        let m = &theme.metrics;
-        if self.icon_only || (self.label.is_empty() && self.icon.is_some()) {
-            return CANVAS_BAR_HEIGHT;
+impl CanvasBarTarget<'_> {
+    pub fn key(self) -> u64 {
+        match self {
+            Self::Command(id) => hash_key((0u8, std::mem::discriminant(&id))),
+            Self::Segment { group, action: UiAction::Invoke { command }, .. } =>
+                hash_key((1u8, group, std::mem::discriminant(command))),
+            Self::Segment { group, index, .. } => hash_key((2u8, group, index)),
+            Self::Menu(id) => hash_key((3u8, id)),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CanvasBarControlSpec<'a> {
+    pub target: CanvasBarTarget<'a>,
+    pub name: &'a str,
+    pub disabled_reason: Option<&'a str>,
+    pub checked: Option<bool>,
+    pub enabled: bool,
+    label: &'a str,
+    icon: Option<&'static str>,
+    icon_only: bool,
+    separated: bool,
+    accent: bool,
+}
+
+impl<'a> CanvasBarControlSpec<'a> {
+    fn more(label: &'a str) -> Self {
+        Self {
+            target: CanvasBarTarget::Menu(CanvasBarMenuId::More), label, name: label,
+            disabled_reason: None, checked: None, enabled: true, icon: Some("layer-more-symbolic"), icon_only: true,
+            separated: false, accent: false,
+        }
+    }
+
+    fn visit(item: &'a CanvasBarItem, mut push: impl FnMut(Self)) {
+        if let Some(menu) = item.dropdown() {
+            push(Self {
+                target: CanvasBarTarget::Menu(menu.menu), label: menu.caption, name: menu.label, checked: None,
+                disabled_reason: (!menu.enabled && menu.tooltip != menu.label).then_some(menu.tooltip),
+                icon: menu.icon, icon_only: item.icon_only, enabled: menu.enabled, separated: item.separated, accent: item.accent,
+            });
+            return;
+        }
+        match &item.option {
+            ToolOption::Action { state, checkable } => {
+                let icon = item.icon.or(state.icon);
+                let fallback = item.label.is_empty() && icon.is_none();
+                push(Self {
+                    target: CanvasBarTarget::Command(state.id), name: &state.label,
+                    label: if fallback { &state.label } else { &item.label },
+                    disabled_reason: state.disabled_reason.as_deref(), icon, icon_only: item.icon_only && !fallback, checked: checkable.then_some(state.selected),
+                    enabled: state.enabled, separated: item.separated, accent: item.accent,
+                });
+            }
+            ToolOption::Choice { id, items, segmented: true, .. } => {
+                for (index, choice) in items.iter().enumerate() {
+                    push(Self {
+                        target: CanvasBarTarget::Segment { group: id, index, last: index + 1 == items.len(), action: &choice.action },
+                        disabled_reason: choice.disabled_reason.as_deref(), name: &choice.label, label: &choice.label, checked: Some(choice.selected),
+                        icon: (!choice.icon.is_empty()).then_some(choice.icon), icon_only: false,
+                        enabled: choice.enabled, separated: index == 0 && item.separated, accent: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn text_padding(&self) -> f32 {
+        if matches!(self.target, CanvasBarTarget::Segment { .. }) { 8.0 } else { CANVAS_BAR_TEXT_PAD_X }
+    }
+
+    fn measured_width(&self, theme: &CapyTheme) -> f32 {
+        if self.icon_only { return CANVAS_BAR_HEIGHT; }
+        let m = &theme.metrics;
         let text_w = measure_text_style(self.label, m.typography.label, None, Some(1))[0];
         let icon_w = if self.icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
-        let menu_w = if self.has_menu { m.icon.chevron + m.spacing.sm } else { 0.0 };
-        (text_w + icon_w + menu_w + CANVAS_BAR_TEXT_PAD_X * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
+        let menu_w = if matches!(self.target, CanvasBarTarget::Menu(_)) { m.icon.chevron + m.spacing.sm } else { 0.0 };
+        (text_w + icon_w + menu_w + self.text_padding() * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
+    }
+
+    fn outer(&self) -> (f32, f32) {
+        let (leading, trailing) = match self.target {
+            CanvasBarTarget::Segment { index, last, .. } => (index == 0, last),
+            _ => (!self.icon_only, !self.icon_only),
+        };
+        let clear = |show| if show { CANVAS_BAR_CLEARANCE } else { 0.0 };
+        (clear(leading), clear(trailing))
+    }
+
+    fn space_before(&self, first: bool) -> f32 {
+        let group_gap = if first || matches!(self.target, CanvasBarTarget::Segment { index: 1.., .. }) { 0.0 } else { CANVAS_BAR_GAP };
+        group_gap + if self.separated { layer_ui::TOOLBAR_DIVIDER_SIZE + CANVAS_BAR_GAP } else { 0.0 }
+    }
+
+    fn width(&self, theme: &CapyTheme, first: bool) -> f32 {
+        let (left, right) = self.outer();
+        self.space_before(first) + left + self.measured_width(theme) + right
     }
 }
 
-pub fn measure_canvas_action_bar(
-    theme: &CapyTheme,
-    caption: Option<&str>,
-    items: &[CanvasBarControlSpec<'_>],
-) -> [f32; 2] {
-    let m = &theme.metrics;
-    let mut w = CANVAS_BAR_PAD_X * 2.0;
-    let mut first = true;
-    if let Some(cap) = caption.filter(|s| !s.is_empty()) {
-        let cw = measure_text_style(cap, m.typography.label, None, Some(1))[0];
-        w += cw + 20.0;
-        first = false;
+pub fn canvas_bar_controls<'a>(bar: &'a CanvasBarView, shown: usize, more: Option<&'a str>) -> Vec<CanvasBarControlSpec<'a>> {
+    let mut controls = Vec::with_capacity(shown + bar.completion.len() + usize::from(more.is_some()));
+    for item in bar.items.iter().take(shown) { CanvasBarControlSpec::visit(item, |control| controls.push(control)); }
+    controls.extend(more.map(CanvasBarControlSpec::more));
+    for item in &bar.completion { CanvasBarControlSpec::visit(item, |control| controls.push(control)); }
+    controls
+}
+
+fn canvas_bar_caption_width(theme: &CapyTheme, caption: Option<&str>) -> f32 {
+    caption.filter(|s| !s.is_empty()).map_or(0.0, |text|
+        measure_text_style(text, theme.metrics.typography.label, None, Some(1))[0].ceil()
+        + CANVAS_BAR_CAPTION_LEADING + CANVAS_BAR_CAPTION_TRAILING)
+}
+
+pub fn canvas_bar_measure(bar: &CanvasBarView, theme: &CapyTheme) -> layer_ui::CanvasBarMeasure {
+    let group = |items: &[CanvasBarItem]| items.iter().map(|item| {
+        let mut width = 0.0;
+        CanvasBarControlSpec::visit(item, |control| width += control.width(theme, width == 0.0));
+        width
+    }).collect();
+    layer_ui::CanvasBarMeasure {
+        context: bar.context, label: canvas_bar_caption_width(theme, bar.label.as_deref()), items: group(&bar.items),
+        completion: group(&bar.completion), more: CANVAS_BAR_HEIGHT, height: CANVAS_BAR_HEIGHT,
+        gap: CANVAS_BAR_GAP, padding: 0.0,
     }
-    for item in items {
-        if !first {
-            if item.separated {
-                w += CANVAS_BAR_SEP_PAD * 2.0 + 1.0;
-            } else {
-                w += CANVAS_BAR_GAP;
-            }
-        }
-        w += item.measured_width(theme);
-        first = false;
-    }
-    [w.ceil(), CANVAS_BAR_HEIGHT]
+}
+
+pub fn measure_canvas_action_bar(theme: &CapyTheme, caption: Option<&str>, items: &[CanvasBarControlSpec<'_>]) -> [f32; 2] {
+    let width = items.iter().fold(canvas_bar_caption_width(theme, caption), |width, control| width + control.width(theme, width == 0.0));
+    [width.ceil(), CANVAS_BAR_HEIGHT]
 }
 
 pub fn paint_canvas_action_bar<T, O>(
@@ -959,57 +1142,53 @@ pub fn paint_canvas_action_bar<T, O>(
     ctx.record_damage(bar_rect);
 
     let natural_w = measure_canvas_action_bar(theme, caption, items)[0];
-    let scale = if natural_w > bar_rect.width && natural_w > 1.0 {
-        ((bar_rect.width - CANVAS_BAR_PAD_X * 2.0).max(32.0) / (natural_w - CANVAS_BAR_PAD_X * 2.0).max(1.0)).min(1.0)
-    } else {
-        1.0
-    };
-    let mut x = bar_rect.x + CANVAS_BAR_PAD_X;
+    let scale = (bar_rect.width / natural_w.max(1.0)).min(1.0);
+    let mut x = bar_rect.x;
     let mut first = true;
     if let Some(cap) = caption.filter(|s| !s.is_empty()) {
-        let cw = measure_text_style(cap, m.typography.label, None, Some(1))[0] * scale;
+        let cw = canvas_bar_caption_width(theme, Some(cap));
         let th = m.typography.label.line_height;
-        ctx.declare(Rect::new(x + 7.0, bar_rect.y + (bar_rect.height - th) * 0.5, cw.max(12.0), th))
-            .text(cap, m.typography.label, c.text.with_alpha(CAPTION_ALPHA), TextAlign::Start)
-            .text_truncate(TextTruncate::Ellipsis)
-            .max_lines(Some(1))
-            .finish();
-        x += cw + 20.0 * scale;
+        let text_rect = Rect::new(x + CANVAS_BAR_CAPTION_LEADING * scale, bar_rect.y + (bar_rect.height - th) * 0.5,
+            (cw - CANVAS_BAR_CAPTION_LEADING - CANVAS_BAR_CAPTION_TRAILING) * scale, th);
+        ctx.declare(text_rect).text(cap, m.typography.label, c.text.with_alpha(CAPTION_ALPHA), TextAlign::Start)
+            .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+        x += cw * scale;
         first = false;
     }
 
     for (idx, item) in items.iter().enumerate() {
-        if !first {
-            if item.separated {
-                x += CANVAS_BAR_SEP_PAD;
-                let sep_r = Rect::new(
-                    x,
-                    bar_rect.y + (bar_rect.height - CANVAS_BAR_SEP_HEIGHT) * 0.5,
-                    1.0,
-                    CANVAS_BAR_SEP_HEIGHT,
-                );
-                ctx.declare(sep_r).fill(c.border).finish();
-                x += 1.0 + CANVAS_BAR_SEP_PAD;
-            } else {
-                x += CANVAS_BAR_GAP;
-            }
-        }
+        x += item.space_before(first) * scale;
         first = false;
-
-        let is_icon_tile = item.icon_only || (item.label.is_empty() && item.icon.is_some());
-        let w = (item.measured_width(theme) * scale).max(24.0);
+        if item.separated {
+            let separator = Rect::new(x - (CANVAS_BAR_GAP + layer_ui::TOOLBAR_DIVIDER_SIZE * 0.5) * scale,
+                bar_rect.y + (bar_rect.height - CANVAS_BAR_SEP_HEIGHT) * 0.5, scale, CANVAS_BAR_SEP_HEIGHT);
+            ctx.declare(separator).fill(c.border).finish();
+        }
+        let (left, right) = item.outer();
+        x += left * scale;
+        let w = item.measured_width(theme) * scale;
+        let is_icon_tile = item.icon_only;
         let tile_h = if is_icon_tile { bar_rect.height } else { m.control_height.min(bar_rect.height) };
         let item_rect = Rect::new(x, bar_rect.y + (bar_rect.height - tile_h) * 0.5, w, tile_h);
         let radius = if is_icon_tile { tile_h * 0.5 } else { m.radius.control.min(tile_h * 0.5) };
-        let state = on_item(ctx, idx, item_rect)
-            .with(Interaction::SELECTED, item.selected)
+        let radii = match item.target {
+            CanvasBarTarget::Segment { index, last, .. } => {
+                let (l, r) = (if index == 0 { radius } else { 0.0 }, if last { radius } else { 0.0 });
+                Radii::new(l, r, r, l)
+            }
+            _ => Radii::uniform(radius),
+        };
+        let has_menu = matches!(item.target, CanvasBarTarget::Menu(_));
+        let interaction = on_item(ctx, idx, item_rect);
+        let selected = item.checked.unwrap_or(interaction.is_selected());
+        let state = interaction.with(Interaction::SELECTED, selected)
             .with(Interaction::DISABLED, !item.enabled);
-        let fill_target = bar_button_fill(theme, item.accent, item.selected, state);
+        let fill_target = bar_button_fill(theme, item.accent, selected, state);
         let style = theme.button_style(CapyButton::Header, ctx.tone, state);
-        ctx.set_transition_key(hash_key((0x4342_u32, idx)), state);
+        ctx.set_transition_key(hash_key((0x4342_u32, item.target.key())), state);
         let fill = ctx.transition_fill(fill_target, style.transition);
         if fill.0[3] > 0.0 || style.focus_ring.is_some() {
-            let mut el = ctx.declare(item_rect).radius(radius);
+            let mut el = ctx.declare(item_rect).radii(radii);
             if fill.0[3] > 0.0 {
                 el = el.fill(fill);
             }
@@ -1021,7 +1200,7 @@ pub fn paint_canvas_action_bar<T, O>(
             if let Some(icon) = item.icon {
                 ctx.declare(item_rect).icon(icon, fg, Some(m.icon.md)).finish();
             }
-            if item.has_menu {
+            if has_menu && !matches!(item.target, CanvasBarTarget::Menu(CanvasBarMenuId::More)) {
                 let b = m.icon_variant_badge;
                 let badge = Rect::new(item_rect.max_x() - b - 4.0, item_rect.max_y() - b - 4.0, b, b);
                 ctx.declare(badge)
@@ -1029,24 +1208,24 @@ pub fn paint_canvas_action_bar<T, O>(
                     .finish();
             }
         } else {
-            let mut cx = item_rect.x + CANVAS_BAR_TEXT_PAD_X;
+            let mut cx = item_rect.x + item.text_padding();
             if let Some(icon) = item.icon {
                 let ir = Rect::new(cx, item_rect.y + (item_rect.height - m.icon.md) * 0.5, m.icon.md, m.icon.md);
                 ctx.declare(ir).icon(icon, fg, Some(m.icon.md)).finish();
                 cx = ir.max_x() + m.spacing.md;
             }
-            let menu_reserve = if item.has_menu { m.icon.chevron + m.spacing.sm } else { 0.0 };
-            let text_w = (item_rect.max_x() - CANVAS_BAR_TEXT_PAD_X - menu_reserve - cx).max(8.0);
+            let menu_reserve = if has_menu { m.icon.chevron + m.spacing.sm } else { 0.0 };
+            let text_w = (item_rect.max_x() - item.text_padding() - menu_reserve - cx).max(8.0);
             let th = m.typography.label.line_height;
-            let align = if item.icon.is_none() && !item.has_menu { TextAlign::Center } else { TextAlign::Start };
+            let align = if item.icon.is_none() && !has_menu { TextAlign::Center } else { TextAlign::Start };
             ctx.declare(Rect::new(cx, item_rect.y + (item_rect.height - th) * 0.5, text_w, th))
                 .text(item.label, m.typography.label, fg, align)
                 .text_truncate(TextTruncate::Ellipsis)
                 .max_lines(Some(1))
                 .finish();
-            if item.has_menu {
+            if has_menu {
                 let cr = Rect::new(
-                    item_rect.max_x() - CANVAS_BAR_TEXT_PAD_X - m.icon.chevron,
+                    item_rect.max_x() - item.text_padding() - m.icon.chevron,
                     item_rect.y + (item_rect.height - m.icon.chevron) * 0.5,
                     m.icon.chevron,
                     m.icon.chevron,
@@ -1054,7 +1233,7 @@ pub fn paint_canvas_action_bar<T, O>(
                 ctx.declare(cr).icon(m.icons.dropdown_arrow, fg, Some(m.icon.chevron)).finish();
             }
         }
-        x += w;
+        x += w + right * scale;
     }
 }
 
@@ -1405,24 +1584,13 @@ mod tests {
         let theme = CapyTheme::dark_default();
         let items = [
             CanvasBarControlSpec {
-                label: "Flip",
-                icon: Some("flip-horizontal"),
-                icon_only: true,
-                separated: false,
-                accent: false,
-                selected: true,
-                enabled: true,
-                has_menu: false,
+                target: CanvasBarTarget::Command(CommandId::TransformFlipHorizontal), label: "Flip", name: "Flip", disabled_reason: None,
+                icon: Some("flip-horizontal"), icon_only: true, separated: false, accent: false,
+                checked: Some(true), enabled: true,
             },
             CanvasBarControlSpec {
-                label: "Apply",
-                icon: None,
-                icon_only: false,
-                separated: true,
-                accent: true,
-                selected: false,
-                enabled: true,
-                has_menu: false,
+                target: CanvasBarTarget::Command(CommandId::ApplyTransform), label: "Apply", name: "Apply", disabled_reason: None,
+                icon: None, icon_only: false, separated: true, accent: true, checked: None, enabled: true,
             },
         ];
         let size = measure_canvas_action_bar(&theme, Some("Transform"), &items);

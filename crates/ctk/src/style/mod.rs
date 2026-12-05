@@ -122,23 +122,23 @@ impl ElevationTokens {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum IconRole { Check, SubmenuArrow, DropdownArrow, Menu, WindowMinimize, WindowMaximize, WindowRestore, WindowClose }
+pub enum IconRole { Check, SubmenuBack, SubmenuArrow, DropdownArrow, Menu, WindowMinimize, WindowMaximize, WindowRestore, WindowClose }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IconNames {
-    pub check: &'static str, pub submenu_arrow: &'static str, pub dropdown_arrow: &'static str, pub menu: &'static str,
+    pub check: &'static str, pub submenu_back: &'static str, pub submenu_arrow: &'static str, pub dropdown_arrow: &'static str, pub menu: &'static str,
     pub window_minimize: &'static str, pub window_maximize: &'static str, pub window_restore: &'static str, pub window_close: &'static str,
 }
 
 impl IconNames {
     pub const GENERIC: Self = Self {
-        check: "check", submenu_arrow: "submenu-arrow", dropdown_arrow: "dropdown-arrow", menu: "menu",
+        check: "check", submenu_back: "submenu-back", submenu_arrow: "submenu-arrow", dropdown_arrow: "dropdown-arrow", menu: "menu",
         window_minimize: "minimize", window_maximize: "maximize", window_restore: "restore", window_close: "close",
     };
 
     pub const fn name(self, role: IconRole) -> &'static str {
         match role {
-            IconRole::Check => self.check, IconRole::SubmenuArrow => self.submenu_arrow,
+            IconRole::Check => self.check, IconRole::SubmenuBack => self.submenu_back, IconRole::SubmenuArrow => self.submenu_arrow,
             IconRole::DropdownArrow => self.dropdown_arrow, IconRole::Menu => self.menu,
             IconRole::WindowMinimize => self.window_minimize, IconRole::WindowMaximize => self.window_maximize,
             IconRole::WindowRestore => self.window_restore, IconRole::WindowClose => self.window_close,
@@ -318,7 +318,7 @@ pub struct MenuStyle {
     pub min_width: f32, pub max_width: f32, pub item_radius: f32, pub item_fill: Color,
     pub text_color: Color, pub shortcut_color: Color, pub icon_color: Color, pub check_color: Color,
     pub text: TypeStyle, pub shortcut_text: TypeStyle, pub icon_size: f32,
-    pub check_icon: &'static str, pub submenu_icon: &'static str, pub transition: Option<Transition>,
+    pub check_icon: &'static str, pub back_icon: &'static str, pub submenu_icon: &'static str, pub transition: Option<Transition>,
 }
 
 pub trait MenuCatalog {

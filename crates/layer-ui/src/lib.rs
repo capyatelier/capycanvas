@@ -163,7 +163,7 @@ mod session;
 mod layer_relationships;
 pub use layer_relationships::{LayerAttachmentControl, LayerConnection, LayerRelation, LayerRelationKind};
 pub use session::{ToolSlotId, ToolVariant, ToolSlotMemory, GradientToolSettings, GradientDestination, GradientEdit, GradientControls};
-pub use session::{CANVAS_BAR_REAPPEAR_MS, CanvasBarContext, CanvasBarItem, CanvasBarKind, CanvasBarLayout, CanvasBarPresentation, CanvasBarMenu, CanvasBarMeasure, CanvasBarPlacement, CanvasBarSide, CanvasBarView, place_canvas_bar, COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
+pub use session::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarLayout, CanvasBarPresentation, CanvasBarMenu, CanvasBarMeasure, CanvasBarPlacement, CanvasBarSide, CanvasBarView, place_canvas_bar, COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
 pub mod keymaps;
 mod settings;
 mod saved_state;
@@ -1520,6 +1520,29 @@ impl LayerState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerContextTarget {
+    pub document_epoch: u64,
+    pub layer: u64,
+    pub mask: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerContextReceipt {
+    pub request: u64,
+    pub document_revision: u64,
+    pub target: LayerContextTarget,
+    pub menu: ContextMenu,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PropertyColorTarget {
+    pub document_epoch: u64,
+    pub property_epoch: u64,
+    pub layer: u64,
+    pub key: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LayerFillColor {
     pub key: String,
@@ -1618,6 +1641,9 @@ pub enum UiAction {
     Phone { action: PhoneAction },
     FileDrop { id: u32, intent: ImportIntent },
     ColorSlotMenu { slot: ColorSlot, library: bool },
+    LayerContextMenu { request: u64, target: LayerContextTarget },
+    PropertyColorMenu { target: PropertyColorTarget },
+    PropertyColorValue { target: PropertyColorTarget, color: layer_core::color::RgbColor },
     CurveEditor { target: CurveEditorTarget, action: CurveEditorAction },
     PressureCalibration { action: PressureCalibrationAction },
     TiltCalibration { action: TiltCalibrationAction },

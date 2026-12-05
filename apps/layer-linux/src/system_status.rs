@@ -3,7 +3,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 #[path = "battery_font.rs"]
 mod battery_font;
-use layer_linux_common::system_status::power;
+use layer_linux_common::system_status::{power, twelve_hour};
 pub(crate) use layer_ui::Battery;
 use std::{
     cell::{Cell, RefCell},
@@ -27,15 +27,6 @@ pub(crate) struct SystemStatus {
     clock_revision: Cell<u64>,
     power: RefCell<Option<glib::JoinHandle<()>>>,
     timer: RefCell<Option<glib::SourceId>>,
-}
-fn twelve_hour(preference: Option<&str>, locale_format: &str) -> bool {
-    match preference {
-        Some("12h") => true,
-        Some("24h") => false,
-        _ => ["%I", "%l", "%p", "%r"]
-            .iter()
-            .any(|p| locale_format.contains(p)),
-    }
 }
 impl SystemStatus {
     pub fn new() -> Rc<Self> {

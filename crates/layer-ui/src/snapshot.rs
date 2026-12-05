@@ -117,13 +117,35 @@ pub struct UiSnapshot {
     pub sdr_rendition: layer_core::color::hdr::SdrRendition,
     pub is_float_document: bool,
     pub display_headroom: f32,
+    pub layer_context_receipt: Option<Arc<crate::LayerContextReceipt>>,
     pub layout_input: Arc<crate::LayoutResolveInput<'static>>,
     pub stats: Arc<Option<crate::StatsView>>,
     pub application_menus: Arc<[(crate::ApplicationMenu, crate::ContextMenu)]>,
     pub layer_menus: Arc<[(u64, bool, crate::ContextMenu)]>,
+    pub header_items: Arc<[crate::HeaderItemView]>,
+    pub workspace_switcher_menu: Option<Arc<crate::ContextMenu>>,
+    pub drawing_selector_menu: Option<Arc<crate::ContextMenu>>,
+    pub header_menus: Arc<[(u32, crate::ContextMenu)]>,
+    canvas_bar_menus: Arc<[(crate::CanvasBarMenuId, crate::ContextMenu)]>,
 }
 
 impl UiSnapshot {
+    fn presented_canvas_bar(&self) -> Option<(&crate::CanvasBarView, crate::CanvasBarLayout)> {
+        let bar = self.canvas_bar.as_ref().as_ref()?;
+        let presentation = self.workspace_update.canvas_bar.filter(|p| p.context == bar.context)?;
+        Some((bar, presentation.layout?))
+    }
+
+    pub fn canvas_bar_action(&self, context: crate::CanvasBarContext, action: &crate::UiAction) -> Option<crate::CanvasBarActionState<'_>> {
+        let (bar, layout) = self.presented_canvas_bar().filter(|(bar, _)| bar.context == context)?;
+        bar.action(layout.items, action)
+    }
+
+    pub fn canvas_bar_menu(&self, context: crate::CanvasBarContext, id: crate::CanvasBarMenuId) -> Option<&crate::ContextMenu> {
+        self.presented_canvas_bar().filter(|(bar, _)| bar.context == context)?;
+        self.canvas_bar_menus.iter().find_map(|(key, menu)| (*key == id).then_some(menu))
+    }
+
     pub fn application_menu(&self, menu: crate::ApplicationMenu) -> Option<&crate::ContextMenu> {
         self.application_menus
             .iter()
@@ -147,6 +169,7 @@ impl UiSnapshot {
             fullscreen: state.fullscreen,
             settings_open: state.settings_open,
             soft_proof: state.soft_proof,
+            layer_context_receipt: None,
             preview_sdr: state.preview_sdr,
             hdr_display_available: state.hdr_display_available,
             gamut_warning: state.gamut_warning,
@@ -234,6 +257,11 @@ impl UiSnapshot {
             stats: Arc::new(None),
             application_menus: Arc::from([]),
             layer_menus: Arc::from([]),
+            header_items: Arc::from([]),
+            workspace_switcher_menu: None,
+            drawing_selector_menu: None,
+            header_menus: Arc::from([]),
+            canvas_bar_menus: Arc::from([]),
         }
     }
 
@@ -372,7 +400,7 @@ impl UiSnapshot {
             } else {
                 Arc::clone(&self.command_search)
             },
-            canvas_bar: if has(regions::CANVAS_BAR | regions::CANVAS_BAR_GEOMETRY) {
+            canvas_bar: if has(regions::CANVAS_BAR) {
                 Arc::new(state.canvas_bar.clone())
             } else {
                 Arc::clone(&self.canvas_bar)
@@ -402,6 +430,7 @@ impl UiSnapshot {
             sdr_rendition: self.sdr_rendition,
             is_float_document: self.is_float_document,
             display_headroom: self.display_headroom,
+            layer_context_receipt: self.layer_context_receipt.clone(),
             layout_input: if layout_dirty {
                 Arc::new(
                     crate::LayoutResolveInput::from(state.workspace.layout.clone())
@@ -413,6 +442,11 @@ impl UiSnapshot {
             stats: Arc::clone(&self.stats),
             application_menus: Arc::clone(&self.application_menus),
             layer_menus: Arc::clone(&self.layer_menus),
+            header_items: self.header_items.clone(),
+            workspace_switcher_menu: self.workspace_switcher_menu.clone(),
+            drawing_selector_menu: self.drawing_selector_menu.clone(),
+            header_menus: self.header_menus.clone(),
+            canvas_bar_menus: self.canvas_bar_menus.clone(),
         }
     }
 
@@ -423,6 +457,7 @@ impl UiSnapshot {
         acked_action_seq: u64,
     ) -> Self {
         let mut next = self.publish_delta(session.state(), change, acked_action_seq);
+        next.layer_context_receipt = session.layer_context_receipt.clone();
         let mask = change.regions;
         let next_ws_id = session.managed_workspace.as_ref().map(|w| w.id.as_str());
         let next_ws_switcher = session
@@ -498,6 +533,31 @@ impl UiSnapshot {
             }
             next.layer_menus = Arc::from(menus);
         }
+        if self.header_items.is_empty() || (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::BRUSH | regions::SETTINGS)) != 0 {
+            next.header_items = session.header_view_with(None).items.into();
+            next.header_menus = next.header_items.iter().filter(|item| item.menu).filter_map(|item|
+                session.context_menu(crate::ContextTarget::ToolVariants { anchor: crate::DrawerAnchor::Header { id: item.id } })
+                    .ok().map(|menu| (item.id, menu))
+            ).collect::<Vec<_>>().into();
+        }
+        let shown = |snap: &Self| snap.workspace_update.canvas_bar.and_then(|p| p.layout).map(|l| l.items);
+        if !Arc::ptr_eq(&self.canvas_bar, &next.canvas_bar)
+            || shown(self) != shown(&next)
+            || (mask & (regions::CANVAS_BAR | regions::COMMANDS | regions::SETTINGS)) != 0
+        {
+            if let Some((bar, layout)) = next.presented_canvas_bar() {
+                let shown = layout.items;
+                let mut menus: Vec<_> = bar.items.iter().take(shown).chain(&bar.completion)
+                    .filter_map(|item| {
+                        let dropdown = item.dropdown().filter(|d| d.enabled)?;
+                        Some((dropdown.menu, session.canvas_bar_item_menu(bar.context, item)?))
+                    }).collect();
+                menus.extend(session.canvas_bar_menu(bar.context, shown).map(|menu| (crate::CanvasBarMenuId::More, menu)));
+                next.canvas_bar_menus = menus.into();
+            } else if !next.canvas_bar_menus.is_empty() {
+                next.canvas_bar_menus = Arc::from([]);
+            }
+        }
         next
     }
 }
@@ -541,6 +601,9 @@ mod tests {
         assert!(Arc::ptr_eq(&initial.pressure_calibration, &camera_only.pressure_calibration));
         assert!(Arc::ptr_eq(&initial.tilt_calibration, &camera_only.tilt_calibration));
         assert_eq!(camera_only.acked_action_seq, 1);
+
+        let moved = camera_only.publish_delta(session.state(), UiChange { regions: regions::CANVAS_BAR_GEOMETRY, ..Default::default() }, 2);
+        assert!(Arc::ptr_eq(&camera_only.canvas_bar, &moved.canvas_bar));
 
         let unchanged = camera_only.publish_delta(
             session.state(),

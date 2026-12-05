@@ -303,7 +303,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tool = stroke_paint(tools::tool(base), &state.colors, space, &mut brush)?;
         let mut region = region_tools::RegionTools::default();
         region.last_fill = self.region_tools.last_fill;
-        region.reduced_motion=self.region_tools.reduced_motion;
         for (id, &value) in &state.region_values { region.restore_value(id, value).map_err(|reason| reason.message(self.localization()))?; }
         region.source = state.region_sources;
         region.stop_at_colors = state.region_stop_at_colors;

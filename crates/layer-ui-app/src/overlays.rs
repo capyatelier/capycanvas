@@ -6,16 +6,16 @@ use ctk::{
     Components, Interaction, KeyPress, LocalHit, MenuCatalog, MenuKeyOutcome, ModalDialog,
     ModalDialogButton, ModalKeyAction, MountId, PointerEvent, PointerPhase, SearchDialog,
     SearchDialogIds, SearchKeyAction, SurfaceTone, Update, classify_modal_key,
-    click_button_pointer, close_menu_popup, hash_key, open_menu_popup,
+    button_pointer_update, close_menu_popup, hash_key, open_menu_popup,
 };
 use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
-    ApplicationMenu, Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarView, CloseDecision,
+    ApplicationMenu, Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarMenuId, CanvasBarView, CloseDecision,
     CommandSearchAction, CommandSearchView, ContextMenu, Localizer, MessageId, NoticeActionId,
-    NoticePlacement, Theme, ToolOption, UiAction, pending_close_confirm, place_canvas_bar,
+    NoticePlacement, Theme, UiAction, pending_close_confirm,
 };
 use layer_ui_kit::components::header::{
-    CanvasBarControlSpec, NoticeActionSpec, measure_canvas_action_bar, paint_canvas_action_bar,
+    CanvasBarTarget, NoticeActionSpec, canvas_bar_controls, paint_canvas_action_bar,
     paint_canvas_notice, paint_host_error_banner, pointer_cursor,
 };
 use layer_ui_kit::components::surface::GlassState;
@@ -35,24 +35,33 @@ use crate::{
     scene::CapyComponent,
 };
 
+pub(crate) const NOTICE_TIMEOUT_NS: u64 = 4_000_000_000;
 const NOTICE_ACTION_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 200;
 const RESTART_CANVAS_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 300);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OverlayPart {
-    CanvasBarAction { index: usize, context: CanvasBarContext, action: UiAction, enabled: bool },
+    CanvasBarAction { key: u64, context: CanvasBarContext, action: UiAction, enabled: bool },
+    CanvasBarMenu { key: u64, context: CanvasBarContext, id: CanvasBarMenuId, enabled: bool },
     NoticeAction { notice_id: u64, action_id: NoticeActionId, enabled: bool },
     RestartCanvas,
     CloseConfirmBackdrop, CloseConfirmAction { id: u32, decision: CloseDecision },
     WorkspaceCloseRecoveryBackdrop, WorkspaceCloseRecoveryAction { discard: bool },
     CommandSearchBackdrop, CommandSearchInput, CommandSearchClose,
     CommandSearchResult { index: usize, id: String, enabled: bool },
-    PopupItem { index: usize },
 }
 impl OverlayPart {
+    pub(crate) fn canvas_node(&self) -> Option<NodeId> {
+        match self {
+            Self::CanvasBarAction { .. } | Self::CanvasBarMenu { .. } => Some(ctk::a11y::keyed_node(a11y::CANVAS_BAR_ITEM_BASE, self.part_key())),
+            Self::NoticeAction { .. } => Some(ctk::a11y::keyed_node(NOTICE_ACTION_NODE_BASE, self.part_key())),
+            Self::RestartCanvas => Some(RESTART_CANVAS_NODE_ID),
+            _ => None,
+        }
+    }
     pub fn part_key(&self) -> u64 {
         match self {
-            Self::CanvasBarAction { index, .. } => hash_key((1u8, *index)),
+            Self::CanvasBarAction { key, .. } | Self::CanvasBarMenu { key, .. } => hash_key((1u8, *key)),
             Self::CloseConfirmBackdrop => hash_key(2u8),
             Self::CloseConfirmAction { id, decision } => hash_key((3u8, *id, std::mem::discriminant(decision))),
             Self::WorkspaceCloseRecoveryBackdrop => hash_key(4u8),
@@ -61,7 +70,6 @@ impl OverlayPart {
             Self::CommandSearchInput => hash_key(7u8),
             Self::CommandSearchClose => hash_key(8u8),
             Self::CommandSearchResult { index, id, .. } => hash_key((9u8, *index, id.as_str())),
-            Self::PopupItem { index } => hash_key((10u8, *index)),
             Self::NoticeAction { notice_id, action_id, .. } => {
                 hash_key((11u8, *notice_id, std::mem::discriminant(action_id)))
             }
@@ -75,6 +83,13 @@ pub(crate) fn canvas_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
         s.canvas_bar.is_some() || s.host.host_error.is_some() || s.host.notice.is_some()
     })
 }
+fn open_canvas_menu(state: &HostState) -> Option<CanvasBarMenuId> {
+    match state.popups.open_menu_key()? {
+        AppPopupKey::CanvasBarMenu { id, .. } => Some(*id),
+        _ => None,
+    }
+}
+
 pub(crate) fn canvas_overlay_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
     let (f, s) = (ctx.frame(), ctx.state());
     if f.snapshot.is_none() { return 0; }
@@ -86,7 +101,7 @@ pub(crate) fn canvas_overlay_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
             | CHROME_DEP_THEME
             | CHROME_DEP_GLASS
             | CHROME_DEP_WORKSPACE_UPDATE,
-        (f.viewport.map(f32::to_bits), f.scale.to_bits(), f.colors_fp, f.dark),
+        (f.viewport.map(f32::to_bits), f.scale.to_bits(), f.colors_fp, f.dark, open_canvas_menu(s)),
     )
 }
 pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
@@ -106,8 +121,8 @@ pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
         paint_canvas_bar(
             bar,
             snap.workspace_update.canvas_bar,
-            wa,
-            status_bounds,
+            snap.canvas_bar_menu(bar.context, CanvasBarMenuId::More).is_some(),
+            open_canvas_menu(s),
             loc,
             theme,
             glass,
@@ -134,33 +149,31 @@ pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
             .iter()
             .map(|a| NoticeActionSpec { label: a.label.as_str(), accent: a.accent, enabled: a.enabled })
             .collect();
-        let mut action_a11y = Vec::new();
+        let mut children = Vec::new();
+        if out.declares_a11y() { children.push(a11y::CANVAS_NOTICE_TEXT_NODE_ID); }
         let nr = paint_canvas_notice(out, theme, notice.text.as_str(), &specs, base_notice, glass, |out, idx, btn_rect| {
             let act = &notice.actions[idx];
             let part = OverlayPart::NoticeAction { notice_id: notice.id, action_id: act.id, enabled: act.enabled };
+            let nid = part.canvas_node().unwrap();
             let hit = parts.register_hit(mount, part.part_key(), part);
-            let nid = NodeId(NOTICE_ACTION_NODE_BASE + idx as u64);
             let st = out.interaction_for_owned(&owner, &hit, Some(nid));
             out.hit_unconditional_cursor(btn_rect, pointer_cursor(act.enabled), hit);
+            if act.enabled { out.register_focus(ctk::FocusEntry { node: nid, mount, part_key: hit.part_key, scope: ctk::FocusScopeId::ROOT, takes_text: false, takes_space: true }); }
             if out.declares_a11y() {
-                action_a11y.push((nid, idx, btn_rect, act.label.clone(), act.enabled));
+                out.a11y_owned(None, nid, owner, || {
+                    let mut node = labeled_node(Role::Button, format!("canvas-notice-action-{idx}"), act.label.as_str(), Some(btn_rect));
+                    if let Some(reason) = &act.reason { node.set_description(reason.as_str()); }
+                    set_click_enabled(&mut node, act.enabled);
+                    node
+                });
+                children.push(nid);
             }
             st
         });
         bounds = bounds.union(nr);
-        let mut children = Vec::with_capacity(1 + action_a11y.len());
         out.a11y_owned(None, a11y::CANVAS_NOTICE_TEXT_NODE_ID, owner, || {
             a11y::label_node("canvas-notice-text", notice.text.as_str(), nr)
         });
-        children.push(a11y::CANVAS_NOTICE_TEXT_NODE_ID);
-        for (nid, idx, r, label, enabled) in action_a11y {
-            out.a11y_owned(None, nid, owner, || {
-                let mut node = labeled_node(Role::Button, format!("canvas-notice-action-{idx}"), label, Some(r));
-                set_click_enabled(&mut node, enabled);
-                node
-            });
-            children.push(nid);
-        }
         out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::CANVAS_NOTICE_NODE_ID, owner, || {
             let mut node = container_node(Role::Status, "canvas-notice", notice.name.as_str(), ak_rect(nr), children);
             node.set_description(notice.text.as_str());
@@ -184,6 +197,7 @@ pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
                 let hit = parts.register_hit(mount, part.part_key(), part);
                 let st = out.interaction_for_owned(&owner, &hit, Some(RESTART_CANVAS_NODE_ID));
                 out.hit_unconditional_cursor(btn_rect, CursorIcon::Pointer, hit);
+                out.register_focus(ctk::FocusEntry { node: RESTART_CANVAS_NODE_ID, mount, part_key: hit.part_key, scope: ctk::FocusScopeId::ROOT, takes_text: false, takes_space: true });
                 st
             },
         );
@@ -209,22 +223,39 @@ pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
 pub(crate) fn handle_canvas_pointer(
     ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent, interaction: Interaction,
 ) -> Update<AppIntent> {
-    let Some(part) = hit.and_then(|h| ctx.state().parts.canvas(h)) else {
-        return if ev.phase == PointerPhase::Down { Update::ignored() } else { Update::ignored().with_release() };
-    };
-    let intent = match part {
-        OverlayPart::CanvasBarAction { context, action, enabled: true, .. } => {
-            Some(AppIntent::Ui(UiAction::CanvasBarEdit { context, action: Box::new(action) }))
+    let state = ctx.state();
+    let down = ev.phase == PointerPhase::Down;
+    hit.and_then(|hit| state.parts.with_canvas(hit, |part| {
+        if down && matches!(part, OverlayPart::CanvasBarAction { enabled: false, .. }
+            | OverlayPart::CanvasBarMenu { enabled: false, .. } | OverlayPart::NoticeAction { enabled: false, .. }) {
+            return Update::consumed();
         }
-        OverlayPart::NoticeAction { notice_id, action_id, enabled: true } => {
-            Some(AppIntent::Ui(UiAction::Notice { id: notice_id, accept: true, action: Some(action_id) }))
+        button_pointer_update(ev.phase, interaction.is_hovered(), || {
+            canvas_part_intent(state, part, hit).map_or_else(Update::consumed, Update::intent)
+        })
+    })).unwrap_or_else(|| if down { Update::ignored() } else { Update::ignored().with_release() })
+}
+
+pub(crate) fn canvas_part_intent(state: &HostState, part: &OverlayPart, hit: LocalHit) -> Option<AppIntent> {
+    let snap = state.snapshot.as_deref()?;
+    match part {
+        OverlayPart::CanvasBarAction { context, action, enabled: true, .. }
+            if snap.canvas_bar_action(*context, action).is_some_and(|state| state.enabled) => {
+            Some(AppIntent::Ui(UiAction::CanvasBarEdit { context: *context, action: Box::new(action.clone()) }))
         }
-        OverlayPart::RestartCanvas => Some(AppIntent::RestartCanvas),
+        OverlayPart::CanvasBarMenu { context, id, enabled: true, .. } => {
+            let model = snap.canvas_bar_menu(*context, *id)?;
+            let rect = state.hits.iter().find_map(|(rect, h)| (*h == hit).then_some(*rect))?;
+            Some(AppIntent::OpenContextMenu {
+                key: AppPopupKey::CanvasBarMenu { context: *context, id: *id }, model: model.clone(), anchor: rect,
+                opener: Some((hit.mount, part.canvas_node())),
+            })
+        }
+        OverlayPart::NoticeAction { notice_id, action_id, enabled: true } if snap.host.notice.as_ref()
+            .is_some_and(|n| n.id == *notice_id && n.actions.iter().any(|a| a.id == *action_id && a.enabled)) =>
+            Some(AppIntent::Ui(UiAction::Notice { id: *notice_id, accept: true, action: Some(*action_id) })),
+        OverlayPart::RestartCanvas if snap.host.host_error.is_some() => Some(AppIntent::RestartCanvas),
         _ => None,
-    };
-    match intent {
-        Some(intent) => click_button_pointer(ev.phase, interaction.contains(Interaction::HOVER), || intent),
-        None => if ev.phase == PointerPhase::Down { Update::consumed() } else { Update::consumed().with_release() },
     }
 }
 
@@ -302,9 +333,6 @@ pub(crate) fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
         }.paint(out, theme);
         painted = true;
     }
-    if let Some(menu) = s.popups.top_menu() {
-        for index in 0..menu.items.len() { let _ = reg(OverlayPart::PopupItem { index }); }
-    }
     s.parts.put_popups(mount, parts);
     if painted { out.set_base_rect(Rect::new(0.0, 0.0, f.viewport[0], f.viewport[1]), false); }
 }
@@ -362,12 +390,6 @@ pub(crate) fn menu_style_for_state(state: &HostState) -> ctk::MenuStyle {
     theme.menu_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE)
 }
 
-pub(crate) fn sync_popup_item_parts(state: &HostState, mount: Option<MountId>) {
-    if let Some(mount) = mount.or_else(|| state.parts.popups_mount()) {
-        state.parts.sync_popup_items(mount, state.popups.top_menu().map_or(0, |m| m.items.len()));
-    }
-}
-
 pub(crate) fn handle_popups_key(
     ctx: &mut CapyEventCtx<'_>, key: &KeyPress, now_ns: u64,
 ) -> Update<AppIntent> {
@@ -383,12 +405,30 @@ pub(crate) fn handle_popups_key(
         let style = menu_style_for_state(s);
         let vp = Rect::new(0.0, 0.0, s.last_viewport[0], s.last_viewport[1]);
         return match s.popups.handle_menu_key(key, &style, vp, now_ns) {
-            MenuKeyOutcome::Moved(_) => { s.epochs.bump_popup(); Update::consumed() }
+            MenuKeyOutcome::Moved(_) => {
+                if s.popups.depth() == 1 && matches!(key.keysym, ctk::text_edit::KEYSYM_LEFT | ctk::text_edit::KEYSYM_RIGHT)
+                    && let Some(AppPopupKey::Application(current)) = s.popups.open_menu_key()
+                    && let Some(index) = ApplicationMenu::ALL.iter().position(|m| m == current)
+                {
+                    let menus = ApplicationMenu::ALL;
+                    for step in 1..menus.len() {
+                        let next = if key.keysym == ctk::text_edit::KEYSYM_RIGHT { index + step } else { index + menus.len() - step };
+                        let menu = menus[next % menus.len()];
+                        if let Some((anchor, hit)) = s.hits.iter().find(|(_, h)| matches!(s.parts.header(**h),
+                            Some(crate::header::HeaderPart::MenuButton(m)) if m == menu)) {
+                            let opener = Some((hit.mount, Some(crate::header::menu_node_id(menu))));
+                            return Update::intent(AppIntent::OpenAppMenu { menu, anchor: *anchor, opener });
+                        }
+                    }
+                }
+                s.epochs.bump_popup();
+                Update::consumed()
+            }
             MenuKeyOutcome::OpenedSubmenu | MenuKeyOutcome::ClosedSubmenu | MenuKeyOutcome::ClosedAll => {
-                sync_popup_item_parts(s, None); s.epochs.bump_popup(); Update::consumed()
+                s.epochs.bump_popup(); Update::consumed()
             }
             MenuKeyOutcome::Activated { action, .. } => {
-                sync_popup_item_parts(s, None); s.epochs.bump_popup();
+                s.epochs.bump_popup();
                 let mut upd = Update::consumed();
                 if let Some(a) = action { upd.push_intent(AppIntent::Ui(a)); }
                 upd
@@ -442,30 +482,73 @@ pub(crate) fn is_active_menu_valid(
     state: &HostState, mounts: &ctk::MountRegistry<ComponentKey>, snap: &layer_ui::UiSnapshot,
     check_hits: bool,
 ) -> bool {
+    use crate::header::HeaderPart as H;
+    if state.popups.is_opener_stale(mounts) { return false; }
+    let opener_live = |part: &dyn Fn(&H) -> bool| !check_hits || state.popups.opener().is_none() || state.find_header_rect(part).is_some();
     match state.popups.open_menu_key() {
         None => true,
+        Some(AppPopupKey::Application(menu)) => !snap.layout.workspace.zen_mode &&
+            opener_live(&|p: &H| matches!(p, H::MenuButton(m) if m == menu)),
+        Some(AppPopupKey::WorkspaceSwitcher) => snap.workspace_switcher_menu.is_some() &&
+            opener_live(&|p: &H| matches!(p, H::WorkspaceCompact)),
+        Some(AppPopupKey::DrawingSelector) => snap.drawing_selector_menu.is_some() &&
+            opener_live(&|p: &H| matches!(p, H::DrawingTabCompact { .. })),
+        Some(AppPopupKey::HeaderOverflow { zone }) => opener_live(&|p: &H| matches!(p, H::Overflow { zone: z } if z == zone)),
         Some(AppPopupKey::LayerBlend { document_id, layer_id, opener_mount }) => is_blend_opener_valid(
             state, mounts, snap, *layer_id, *opener_mount, document_id.as_deref(), check_hits,
         ),
         Some(AppPopupKey::LayerRow { document_id, layer_id, mask, opener_mount }) => {
             is_layer_row_opener_valid(mounts, snap, *layer_id, *mask, *opener_mount, document_id.as_deref())
         }
-        Some(_) => !state.popups.is_opener_stale(mounts),
+        Some(AppPopupKey::CanvasBarMenu { context, id }) => {
+            state.snapshot.as_deref().and_then(crate::popup::active_document_id_str) == crate::popup::active_document_id_str(snap)
+                && snap.canvas_bar_menu(*context, *id).is_some()
+                && (!check_hits || state.hits.iter().any(|(_, h)| state.parts.with_canvas(*h, |p| matches!(p,
+                    OverlayPart::CanvasBarMenu { context: c, id: key, enabled: true, .. } if c == context && key == id)) == Some(true)))
+        }
+        Some(_) => true,
     }
 }
 
+fn live_menu_model<'a>(snap: &'a layer_ui::UiSnapshot, key: &AppPopupKey) -> Option<&'a ContextMenu> {
+    match key {
+        AppPopupKey::Application(menu) => snap.application_menu(*menu),
+        AppPopupKey::WorkspaceSwitcher => snap.workspace_switcher_menu.as_deref(),
+        AppPopupKey::DrawingSelector => snap.drawing_selector_menu.as_deref(),
+        AppPopupKey::CanvasBarMenu { context, id } => snap.canvas_bar_menu(*context, *id),
+        AppPopupKey::LayerBlend { .. } => snap.document.layer_tools.blend_menu.as_ref(),
+        AppPopupKey::LayerRow { layer_id, mask, .. } => snap.layer_menu(*layer_id, *mask),
+        _ => None,
+    }
+}
+
+pub(crate) fn refresh_active_menu(state: &mut HostState, previous: Option<&layer_ui::UiSnapshot>) -> bool {
+    let (Some(snap), Some(key)) = (state.snapshot.as_deref(), state.popups.open_menu_key()) else { return false };
+    let current = live_menu_model(snap, key);
+    let old = previous.and_then(|prev| live_menu_model(prev, key));
+    if current == old { return false; }
+    let Some(model) = current else { return false };
+    let sections = menu_sections(model);
+    let style = menu_style_for_state(state);
+    if state.popups.refresh_menu(sections, &style) {
+        state.epochs.bump_popup();
+        true
+    } else { false }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn open_context_menu(
+pub(crate) fn open_context_menu(
     components: &mut Components<CapyComponent>, state: &mut HostState, key: AppPopupKey,
     model: &ContextMenu, anchor: Rect, input_ns: u64, opener: Option<(MountId, Option<NodeId>)>,
     out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
     let style = menu_style_for_state(state);
+    let pages = key == AppPopupKey::WorkspaceSwitcher;
     let opened = open_menu_popup(
         components, state, key, model.title.clone(), menu_sections(model),
         anchor, &style, input_ns, opener, out, empty_event_ctx,
     );
-    if opened { sync_popup_item_parts(state, components.mounts().get(&ComponentKey::Popups)); }
+    if opened { state.popups.prefer_submenu_pages(pages); }
     if out.glass_changed { state.generations.bump_glass(); }
     opened
 }
@@ -529,34 +612,16 @@ pub(crate) fn close_menu_in(
     out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
     let closed = close_menu_popup(components, state, now_ns, out, empty_event_ctx);
-    if closed {
-        sync_popup_item_parts(state, components.mounts().get(&ComponentKey::Popups));
-    }
     if out.glass_changed { state.generations.bump_glass(); }
     closed
-}
-
-struct BarItemEntry {
-    author_id: String,
-    label: String,
-    display: String,
-    icon: Option<&'static str>,
-    icon_only: bool,
-    separated: bool,
-    accent: bool,
-    checkable: bool,
-    selected: bool,
-    enabled: bool,
-    has_menu: bool,
-    action: UiAction,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_canvas_bar(
     bar: &CanvasBarView,
     presentation: Option<layer_ui::CanvasBarPresentation>,
-    work_area: Bounds,
-    status: Bounds,
+    has_more: bool,
+    open_menu: Option<CanvasBarMenuId>,
     loc: &Localizer,
     theme: &CapyTheme,
     glass: GlassState,
@@ -564,157 +629,47 @@ fn paint_canvas_bar(
     mount: MountId,
     out: &mut CapyPaintCtx<'_>,
 ) -> Option<Rect> {
-    let mut entries = Vec::new();
-    let pres_layout = presentation
-        .filter(|p| p.context == bar.context)
-        .and_then(|p| p.layout);
-    let shown_count = pres_layout.map_or(bar.items.len(), |l| l.items.min(bar.items.len()));
-    for item in bar.items.iter().take(shown_count).chain(&bar.completion) {
-        if let Some(menu) = item.menu {
-            if let ToolOption::Action { state, .. } = &item.option {
-                let lbl = item.label.to_string();
-                entries.push(BarItemEntry {
-                    author_id: format!("canvas-bar-menu-{}", menu.id()),
-                    label: lbl.clone(),
-                    display: lbl,
-                    icon: item.icon.or(state.icon).or(Some(menu.icon())),
-                    icon_only: item.icon_only,
-                    separated: item.separated,
-                    accent: item.accent,
-                    checkable: false,
-                    selected: state.selected,
-                    enabled: state.enabled,
-                    has_menu: true,
-                    action: UiAction::Invoke { command: state.id },
-                });
-            }
-            continue;
-        }
-        match &item.option {
-            ToolOption::Action { state, checkable, .. } => {
-                let icon = item.icon.or(state.icon);
-                let disp = if item.icon_only && icon.is_some() {
-                    String::new()
-                } else if !item.label.is_empty() {
-                    item.label.to_string()
-                } else if icon.is_some() {
-                    String::new()
-                } else {
-                    state.label.to_string()
-                };
-                entries.push(BarItemEntry {
-                    author_id: format!("canvas-bar-{}", a11y::command_id_slug(state.id)),
-                    label: state.label.to_string(),
-                    display: disp,
-                    icon,
-                    icon_only: item.icon_only || (item.label.is_empty() && icon.is_some()),
-                    separated: item.separated,
-                    accent: item.accent,
-                    checkable: *checkable,
-                    selected: state.selected,
-                    enabled: state.enabled,
-                    has_menu: false,
-                    action: UiAction::Invoke { command: state.id },
-                });
-            }
-            ToolOption::Choice { id, segmented: true, items: choices, .. } => {
-                for (i, e) in choices.iter().enumerate() {
-                    let lbl = e.label.to_string();
-                    let icon = (!e.icon.is_empty()).then_some(e.icon);
-                    entries.push(BarItemEntry {
-                        author_id: format!("canvas-bar-choice-{id}-{i}"),
-                        label: lbl.clone(),
-                        display: lbl,
-                        icon,
-                        icon_only: icon.is_some() && e.label.is_empty(),
-                        separated: i == 0 && item.separated,
-                        accent: false,
-                        checkable: true,
-                        selected: e.selected,
-                        enabled: e.enabled,
-                        has_menu: false,
-                        action: e.action.clone(),
-                    });
-                }
-            }
-            ToolOption::Choice { id, label, items: choices, .. } => {
-                if let Some(e) = choices.iter().find(|e| e.selected).or_else(|| choices.first()) {
-                    let icon = (!e.icon.is_empty()).then_some(e.icon).or(item.icon);
-                    entries.push(BarItemEntry {
-                        author_id: format!("canvas-bar-choice-{id}"),
-                        label: label.to_string(),
-                        display: e.label.to_string(),
-                        icon,
-                        icon_only: false,
-                        separated: item.separated,
-                        accent: false,
-                        checkable: false,
-                        selected: false,
-                        enabled: e.enabled,
-                        has_menu: true,
-                        action: e.action.clone(),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    if entries.is_empty() {
-        return None;
-    }
-
-    let specs: Vec<CanvasBarControlSpec<'_>> = entries
-        .iter()
-        .map(|e| CanvasBarControlSpec {
-            label: e.display.as_str(),
-            icon: e.icon,
-            icon_only: e.icon_only,
-            separated: e.separated,
-            accent: e.accent,
-            selected: e.selected,
-            enabled: e.enabled,
-            has_menu: e.has_menu,
-        })
-        .collect();
-    let natural = measure_canvas_action_bar(theme, bar.label.as_deref(), &specs);
-    let bar_rect = if let Some(layout) = pres_layout
-        && layout.bounds.width > 0.0
-        && layout.bounds.height > 0.0
-    {
-        bounds_to_rect(layout.bounds)
-    } else {
-        let mut area = work_area;
-        if status.height > 0.0 && status.y < area.y + area.height {
-            area.height = (status.y - area.y).max(0.0);
-        }
-        let (placed, _) = place_canvas_bar(area, &[], None, natural, bar.placement);
-        bounds_to_rect(placed)
-    };
-    if bar_rect.is_empty() {
-        return None;
-    }
+    let layout = presentation.filter(|p| p.context == bar.context)?.layout?;
+    let bar_rect = bounds_to_rect(layout.bounds);
+    if bar_rect.is_empty() { return None; }
+    let more = has_more.then(|| loc.text(MessageId::COMMON_MORE));
+    let specs = canvas_bar_controls(bar, layout.items, more.as_deref());
+    if specs.is_empty() { return None; }
 
     let owner = ComponentKey::Canvas;
     let declare = out.declares_a11y();
-    let mut bar_children = if declare { Vec::with_capacity(entries.len()) } else { Vec::new() };
+    let mut bar_children = if declare { Vec::with_capacity(specs.len()) } else { Vec::new() };
     let mut bar_a11y_bounds = Rect::ZERO;
     paint_canvas_action_bar(out, theme, bar_rect, bar.label.as_deref(), &specs, glass, |out, idx, r| {
-        let entry = &entries[idx];
-        let part = OverlayPart::CanvasBarAction {
-            index: idx,
-            context: bar.context,
-            action: entry.action.clone(),
-            enabled: entry.enabled,
+        let entry = &specs[idx];
+        let expanded = match entry.target { CanvasBarTarget::Menu(id) => Some(open_menu == Some(id)), _ => None };
+        let key = hash_key((bar.context.generation, entry.target.key()));
+        let action_part = |action| OverlayPart::CanvasBarAction { key, context: bar.context, action, enabled: entry.enabled };
+        let part = match entry.target {
+            CanvasBarTarget::Menu(id) => OverlayPart::CanvasBarMenu { key, context: bar.context, id, enabled: entry.enabled },
+            CanvasBarTarget::Command(command) => action_part(UiAction::Invoke { command }),
+            CanvasBarTarget::Segment { action, .. } => action_part(action.clone()),
         };
+        let bid = part.canvas_node().unwrap();
         let hit = parts.register_hit(mount, part.part_key(), part);
-        let bid = NodeId(a11y::CANVAS_BAR_ITEM_BASE + idx as u64);
-        let st = out.interaction_for_owned(&owner, &hit, Some(bid));
+        let st = out.interaction_for_owned(&owner, &hit, Some(bid)).with(Interaction::SELECTED, expanded == Some(true));
         out.hit_unconditional_cursor(r, pointer_cursor(entry.enabled), hit);
+        if entry.enabled { out.register_focus(ctk::FocusEntry { node: bid, mount, part_key: hit.part_key, scope: ctk::FocusScopeId::ROOT, takes_text: false, takes_space: true }); }
         if declare {
             out.a11y_owned(None, bid, owner, || {
-                let mut node = labeled_node(Role::Button, entry.author_id.clone(), entry.label.clone(), Some(r));
-                if entry.checkable {
-                    node.set_toggled(toggled(entry.selected));
+                let author = match entry.target {
+                    CanvasBarTarget::Command(command) => format!("canvas-bar-{}", a11y::command_id_slug(command)),
+                    CanvasBarTarget::Segment { group, index, .. } => format!("canvas-bar-choice-{group}-{index}"),
+                    CanvasBarTarget::Menu(CanvasBarMenuId::Named(menu)) => format!("canvas-bar-menu-{}", menu.id()),
+                    CanvasBarTarget::Menu(CanvasBarMenuId::Choice(id)) => format!("canvas-bar-choice-{id}"),
+                    CanvasBarTarget::Menu(CanvasBarMenuId::More) => "canvas-bar-more".into(),
+                };
+                let mut node = labeled_node(Role::Button, author, entry.name, Some(r));
+                if let Some(reason) = entry.disabled_reason { node.set_description(reason); }
+                if let Some(checked) = entry.checked { node.set_toggled(toggled(checked)); }
+                if let Some(expanded) = expanded {
+                    node.set_has_popup(accesskit::HasPopup::Menu);
+                    node.set_expanded(expanded);
                 }
                 set_click_enabled(&mut node, entry.enabled);
                 node
@@ -879,6 +834,24 @@ mod tests {
     }
 
     #[test]
+    fn notice_timeout_declines_only_the_same_published_notice_once() {
+        let mut session = make_session();
+        let mut snap = snapshot_of(&mut session);
+        Arc::make_mut(&mut snap.host).notice = Some(Notice {
+            id: 17, name: "Notice".into(), text: "Notice text".into(), actions: Vec::new(),
+        });
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(Arc::new(snap.clone()), 0);
+        let _ = host.build_scene([1400.0, 900.0], 1.0, Some(false), 1);
+        Arc::make_mut(&mut snap.host).notice.as_mut().unwrap().text = "Updated text".into();
+        host.update_snapshot(Arc::new(snap), NOTICE_TIMEOUT_NS / 2);
+        let is_decline = |action: &UiAction| matches!(action, UiAction::Notice { id: 17, accept: false, action: None });
+        assert!(!host.tick_timers(NOTICE_TIMEOUT_NS - 1).actions().iter().any(is_decline));
+        assert!(host.tick_timers(NOTICE_TIMEOUT_NS).actions().iter().any(is_decline));
+        assert!(!host.tick_timers(NOTICE_TIMEOUT_NS + 1).actions().iter().any(is_decline));
+    }
+
+    #[test]
     fn menu_style_for_state_tracks_light_and_dark_theme_instead_of_dark_default() {
         let mut session = make_session();
         let mut dark_snap = snapshot_of(&mut session);
@@ -914,17 +887,133 @@ mod tests {
         assert!(light_scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));
     }
 
+    const BAR_READY_NS: u64 = layer_ui::CANVAS_BAR_REAPPEAR_MS as u64 * 1_000_000 + 2;
+
+    fn mount_canvas_bar(session: &mut UiSession<TestRenderer>, dark: bool) -> (WorkspaceHost, crate::BuiltScene) {
+        let viewport = [1400.0, 900.0];
+        session.set_viewport(viewport, [1400, 900]).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.update_snapshot(Arc::new(snapshot_of(session)), 0);
+        let first = host.build_scene(viewport, 1.0, Some(dark), 0);
+        assert!(host.build_accessibility_tree().nodes.iter().all(|(_, node)| node.author_id() != Some("canvas-action-bar")));
+        let measure = first.actions.into_iter().find(|a| matches!(a, UiAction::MeasureCanvasBar { .. })).expect("bar measurement");
+        session.dispatch(measure).unwrap();
+        host.update_snapshot(Arc::new(snapshot_of(session)), 1);
+        if session.canvas_bar_presentation().is_some_and(|p| p.layout.is_none()) {
+            let due = host.next_timer_ns().expect("canvas-bar reveal deadline");
+            for action in host.tick_timers(due).actions() { session.dispatch(action).unwrap(); }
+            host.update_snapshot(Arc::new(snapshot_of(session)), due);
+        }
+        let built = host.build_scene(viewport, 1.0, Some(dark), BAR_READY_NS);
+        (host, built)
+    }
+
+    #[test]
+    fn selection_bar_adjust_and_more_open_real_shared_menus() {
+        let mut session = make_session();
+        session.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+        let (mut host, _) = mount_canvas_bar(&mut session, false);
+        let tree = host.build_accessibility_tree();
+        let node = |author: &str| tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author)).unwrap();
+        let toolbar = node("canvas-action-bar").1.bounds().unwrap();
+        assert_eq!(toolbar.x1 - toolbar.x0, 398.0);
+        let (id, adjust) = node("canvas-bar-menu-adjust");
+        let r = adjust.bounds().unwrap();
+        assert_eq!([r.x0 - toolbar.x0, r.x1 - r.x0, r.y1 - r.y0], [152.0, 36.0, 36.0]);
+        let pt = [(r.x0 + r.x1) as f32 * 0.5, (r.y0 + r.y1) as f32 * 0.5];
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], BAR_READY_NS + 2_000));
+        let out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], BAR_READY_NS + 3_000));
+        assert!(out.popup_changed);
+        assert!(matches!(host.active_menu_popup().map(|m| &m.kind), Some(ctk::PopupKind::Menu {menu: AppPopupKey::CanvasBarMenu { id, .. }, ..}) if *id == CanvasBarMenuId::Named(layer_ui::CanvasBarMenu::Adjust)));
+        assert!(host.active_menu_popup().is_some_and(|m| !m.items.is_empty()));
+        host.build_scene([1400.0, 900.0], 1.0, Some(false), BAR_READY_NS + 3_001);
+        assert_eq!(host.build_accessibility_tree().nodes.iter().find(|(n, _)| n == id).unwrap().1.is_expanded(), Some(true));
+        assert!(host.close_menu_popup());
+        let (more, _) = node("canvas-bar-more");
+        let out = host.apply_accessibility_action(accesskit::ActionRequest {
+            action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: *more, data: None,
+        }, BAR_READY_NS + 4_000);
+        assert!(out.popup_changed);
+        assert!(matches!(host.active_menu_popup().map(|m| &m.kind), Some(ctk::PopupKind::Menu {menu: AppPopupKey::CanvasBarMenu { id, .. }, ..}) if *id == CanvasBarMenuId::More));
+        assert_ne!(id, more);
+    }
+
+    #[test]
+    fn canvas_bar_locking_the_layer_closes_and_disables_the_mask_menu() {
+        let mut session = make_session();
+        session.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+        let viewport = [1400.0, 900.0];
+        let (mut host, _) = mount_canvas_bar(&mut session, true);
+        let tree = host.build_accessibility_tree();
+        let (mask, button) = tree.nodes.iter().find(|(_, node)| node.author_id() == Some("canvas-bar-menu-mask")).unwrap();
+        let click = || accesskit::ActionRequest {
+            action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: *mask, data: None,
+        };
+        assert!(button.supports_action(accesskit::Action::Click));
+        assert!(host.apply_accessibility_action(click(), BAR_READY_NS + 2).popup_changed);
+        let id = session.state().layers.iter().find(|layer| layer.editing).unwrap().id;
+        session.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Lock { id, value: true } }).unwrap();
+        host.update_snapshot(Arc::new(snapshot_of(&mut session)), BAR_READY_NS + 3);
+        host.build_scene(viewport, 1.0, Some(true), BAR_READY_NS + 4);
+        assert!(host.active_menu_popup().is_none());
+        let tree = host.build_accessibility_tree();
+        let (_, disabled) = tree.nodes.iter().find(|(n, _)| n == mask).unwrap();
+        assert!(disabled.is_disabled());
+        assert_eq!(disabled.description(), session.command_disabled_reason(CommandId::MaskSelection).as_deref());
+        assert!(!disabled.supports_action(accesskit::Action::Click));
+        host.apply_accessibility_action(click(), BAR_READY_NS + 5);
+        let r = disabled.bounds().unwrap();
+        let point = [(r.x0 + r.x1) as f32 * 0.5, (r.y0 + r.y1) as f32 * 0.5];
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, point, viewport, BAR_READY_NS + 6));
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, point, viewport, BAR_READY_NS + 7));
+        assert!(host.active_menu_popup().is_none());
+    }
+
+    #[test]
+    fn captured_canvas_action_moved_into_more_is_retired_before_the_next_paint() {
+        let mut session = make_session();
+        session.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+        let (mut host, _) = mount_canvas_bar(&mut session, false);
+        let tree = host.build_accessibility_tree();
+        let (id, button) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("canvas-bar-invert_selection")).unwrap();
+        let r = button.bounds().unwrap();
+        let point = [(r.x0 + r.x1) as f32 * 0.5, (r.y0 + r.y1) as f32 * 0.5];
+        let narrow = [900.0, 900.0];
+        assert!(point[0] < narrow[0]);
+        let pointer = |phase, viewport, t| PointerEvent::mouse(MouseButton::Primary, phase, point, viewport, BAR_READY_NS + t);
+        assert!(host.dispatch_pointer(pointer(PointerPhase::Down, [1400.0, 900.0], 1)).consumed);
+        let previous = *session.canvas_bar_presentation().unwrap();
+        session.set_viewport(narrow, [900, 900]).unwrap();
+        host.update_snapshot(Arc::new(snapshot_of(&mut session)), BAR_READY_NS + 2);
+        let mut now = BAR_READY_NS + 2;
+        if session.canvas_bar_presentation().unwrap().layout.is_none() {
+            now = host.next_timer_ns().expect("bar reveal after the resize");
+            for action in host.tick_timers(now).actions() { session.dispatch(action).unwrap(); }
+            host.update_snapshot(Arc::new(snapshot_of(&mut session)), now);
+        }
+        let current = session.canvas_bar_presentation().unwrap();
+        assert_eq!(current.context, previous.context);
+        let shown = current.layout.unwrap().items;
+        let bar = session.state().canvas_bar.as_ref().unwrap();
+        assert!(bar.items.iter().skip(shown).any(|item| matches!(&item.option,
+            layer_ui::ToolOption::Action { state, .. } if state.id == CommandId::InvertSelection)));
+        assert!(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, point, narrow, now + 1)).actions().is_empty());
+        let click = accesskit::ActionRequest {
+            action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: *id, data: None,
+        };
+        assert!(host.apply_accessibility_action(click, now + 2).actions().is_empty());
+    }
+
     #[test]
     fn canvas_action_bar_renders_icon_tiles_avoids_status_and_activates_on_release_inside() {
         let mut session = make_session();
         let _ = session.dispatch(UiAction::Invoke { command: CommandId::SelectAll });
         let _ = session.dispatch(UiAction::Invoke { command: CommandId::TransformSelectionOutline });
-        let snap = Arc::new(snapshot_of(&mut session));
-        assert!(snap.canvas_bar.is_some());
-        let mut host = WorkspaceHost::new();
-        host.set_accessibility_active(true);
-        host.update_snapshot(Arc::clone(&snap), 0);
-        let built = host.build_scene([1400.0, 900.0], 1.0, Some(true), 1_000);
+        let (mut host, built) = mount_canvas_bar(&mut session, true);
         assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })));
         let tree = host.build_accessibility_tree();
         let apply = tree
@@ -934,12 +1023,12 @@ mod tests {
             .and_then(|(_, n)| n.bounds())
             .expect("canvas-bar-apply_transform bounds");
         let pt = [(apply.x0 + apply.x1) as f32 * 0.5, (apply.y0 + apply.y1) as f32 * 0.5];
-        let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], 2_000));
+        let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], BAR_READY_NS + 2_000));
         assert!(down.ops.is_empty());
-        let up_outside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [5.0, 5.0], [1400.0, 900.0], 3_000));
+        let up_outside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [5.0, 5.0], [1400.0, 900.0], BAR_READY_NS + 3_000));
         assert!(up_outside.ops.is_empty());
-        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], 4_000));
-        let up_inside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], 5_000));
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], BAR_READY_NS + 4_000));
+        let up_inside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], BAR_READY_NS + 5_000));
         assert!(up_inside.ops.iter().any(|op| matches!(op, AppOutputOp::Ui(UiAction::CanvasBarEdit { .. }))));
     }
 }

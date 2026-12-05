@@ -6,7 +6,14 @@ use layer_ui_app::panels::navigator::NavigatorOverviewSpec;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
+#[derive(Clone, Copy)]
+pub enum StatusInterest {
+    Visible(bool),
+    LiveInk(bool),
+}
+
 pub enum OwnerMsg {
+    SystemStatus(layer_ui_app::SystemStatus),
     Pen {
         event: PenEvent,
         info: Arc<PenDeviceInfo>,

@@ -245,6 +245,7 @@ pub(crate) enum CaptureAction {
     #[default]
     None,
     Request,
+    Scroll,
     Release,
 }
 
@@ -325,17 +326,21 @@ pub fn click_button_pointer<I>(
     hovered: bool,
     on_click: impl FnOnce() -> I,
 ) -> Update<I> {
+    button_pointer_update(phase, hovered, || Update::intent(on_click()))
+}
+
+pub fn button_pointer_update<I>(
+    phase: PointerPhase, hovered: bool, on_click: impl FnOnce() -> Update<I>,
+) -> Update<I> {
     match phase {
         PointerPhase::Down => Update::consumed().with_capture(),
         PointerPhase::Move => Update::consumed(),
-        PointerPhase::Up => {
-            let mut u = Update::consumed().with_release();
-            if hovered {
-                u.push_intent(on_click());
-            }
-            u
+        PointerPhase::Up if hovered => {
+            let mut update = on_click();
+            update.consumed = true;
+            update.with_release()
         }
-        PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+        PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
     }
 }
 
@@ -431,6 +436,7 @@ pub(crate) struct ActiveCapture<K> {
     pub(crate) hit_rect: Rect,
     pub(crate) started_ns: u64,
     pub(crate) moved_past_slop: bool,
+    deferred_touch_press: bool,
     pub(crate) long_press_due_ns: Option<u64>,
 }
 
@@ -483,6 +489,10 @@ impl<K> InputDispatcher<K> {
 
     pub(crate) fn has_capture(&self) -> bool {
         self.active_capture.is_some()
+    }
+
+    pub(crate) fn shows_press(&self) -> bool {
+        self.active_capture.as_ref().is_none_or(|c| !c.deferred_touch_press)
     }
 
     pub fn captured_owner(&self) -> Option<K>
@@ -628,7 +638,7 @@ impl<K> InputDispatcher<K> {
                     return (combined, transition);
                 };
                 let resp = route_fn(owner.clone(), &event);
-                let transition = if resp.capture == CaptureAction::Request {
+                let transition = if resp.requests_capture() {
                     let contact_gen = self.alloc_contact_gen();
                     let long_press_due_ns = (resp.long_press && allows_long_press(event.source))
                         .then(|| event.now_ns.saturating_add(LONG_PRESS_NS));
@@ -644,6 +654,7 @@ impl<K> InputDispatcher<K> {
                         hit_rect,
                         started_ns: event.now_ns,
                         moved_past_slop: false,
+                        deferred_touch_press: event.source.is_touch() && resp.capture == CaptureAction::Scroll,
                         long_press_due_ns,
                     });
                     CaptureTransition::Started(event.source)

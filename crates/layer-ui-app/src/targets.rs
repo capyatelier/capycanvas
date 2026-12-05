@@ -61,12 +61,6 @@ impl ScenePartTables {
     pub(crate) fn mount_parts_ptr(&self, m: MountId) -> Option<usize> {
         self.by_mount.borrow().get(&m).map(|arc| Arc::as_ptr(arc) as usize)
     }
-    pub(crate) fn header_mount(&self) -> Option<MountId> {
-        self.by_mount.borrow().iter().find_map(|(&m, p)| matches!(p.as_ref(), MountedParts::Header(_)).then_some(m))
-    }
-    pub(crate) fn popups_mount(&self) -> Option<MountId> {
-        self.by_mount.borrow().iter().find_map(|(&m, p)| matches!(p.as_ref(), MountedParts::Popups(_)).then_some(m))
-    }
     #[cfg(test)]
     pub(crate) fn popups_len(&self) -> usize {
         self.by_mount.borrow().values().find_map(|p| match p.as_ref() {
@@ -79,7 +73,7 @@ impl ScenePartTables {
     part_slot!(take_workspace, put_workspace, Workspace, WorkspacePart);
     part_slot!(take_drawer, put_drawer, drawer, Drawer, DrawerPart, copied);
     part_slot!(take_bubble, put_bubble, bubble, Bubble, BubblePart, copied);
-    part_slot!(take_canvas, put_canvas, canvas, Canvas, OverlayPart, cloned);
+    part_slot!(take_canvas, put_canvas, Canvas, OverlayPart);
     part_slot!(take_popups, put_popups, popups, Popups, OverlayPart, cloned);
 
     pub(crate) fn take_panel(&self, m: MountId) -> PartTable<PanelPart, PanelPartKey> {
@@ -90,21 +84,6 @@ impl ScenePartTables {
     }
     pub(crate) fn put_panel(&self, m: MountId, p: Panel, t: PartTable<PanelPart, PanelPartKey>) {
         self.by_mount.borrow_mut().insert(m, Arc::new(MountedParts::Panel(p, t)));
-    }
-    pub(crate) fn sync_popup_items(&self, mount: MountId, count: usize) {
-        let mut t = self.take_popups(mount);
-        for index in 0..count {
-            let p = OverlayPart::PopupItem { index };
-            let _ = t.register_hit(mount, p.part_key(), p);
-        }
-        self.put_popups(mount, t);
-    }
-    pub(crate) fn popup_item_hit(&self, mount: MountId, index: usize) -> LocalHit {
-        let key = OverlayPart::PopupItem { index }.part_key();
-        match self.by_mount.borrow().get(&mount).map(Arc::as_ref) {
-            Some(MountedParts::Popups(t)) => t.lookup_hit(mount, key),
-            _ => None,
-        }.unwrap_or_else(|| LocalHit::probe(mount, key))
     }
     pub(crate) fn workspace(&self, hit: LocalHit) -> Option<WorkspacePart> {
         match self.by_mount.borrow().get(&hit.mount)?.as_ref() {
@@ -128,6 +107,12 @@ impl ScenePartTables {
         let map = self.by_mount.borrow();
         match map.get(&hit.mount)?.as_ref() {
             MountedParts::Header(t) => Some(f(t.resolve_hit(hit)?)),
+            _ => None,
+        }
+    }
+    pub(crate) fn with_canvas<R>(&self, hit: LocalHit, f: impl FnOnce(&OverlayPart) -> R) -> Option<R> {
+        match self.by_mount.borrow().get(&hit.mount)?.as_ref() {
+            MountedParts::Canvas(t) => Some(f(t.resolve_hit(hit)?)),
             _ => None,
         }
     }
@@ -268,12 +253,13 @@ pub(crate) fn tooltip_for(
 ) -> Option<String> {
     if let Some(tip) = parts.with_header(hit, |hp| match hp {
         HeaderPart::WindowControl(b) => Some(window_control_labels(loc).label_for(*b, max).to_owned()),
-        HeaderPart::ZenButton => Some(loc.text(MessageId::COMMAND_ZEN_MODE).to_string()),
+        HeaderPart::ZenButton => snap.and_then(|s| s.commands.iter().find(|c| c.id == layer_ui::CommandId::ZenMode)).map(|c| c.tooltip.clone()).or_else(|| Some(loc.text(MessageId::COMMAND_ZEN_MODE).to_string())),
         HeaderPart::Item { item: HeaderItem::Settings, .. } => Some(loc.text(MessageId::WORKSPACE_HEADER_SETTINGS).to_string()),
         HeaderPart::Item { item: HeaderItem::Fullscreen, .. } => Some(loc.text(MessageId::WORKSPACE_HEADER_FULLSCREEN).to_string()),
         HeaderPart::Item { item: HeaderItem::Workspaces, .. } => Some(loc.text(MessageId::WORKSPACE_WORKSPACES).to_string()),
-        HeaderPart::Item { item: HeaderItem::Tool { control }, .. } => {
-            snap.map(|s| toolbar_tile_tooltip(*control, s, loc))
+        HeaderPart::Item { id, item: HeaderItem::Tool { control } } => {
+            snap.map(|s| s.header_items.iter().find(|view| view.id == *id)
+                .map_or_else(|| toolbar_tile_tooltip(*control, s, loc), |view| view.disabled_reason.as_deref().unwrap_or(&view.label).to_owned()))
         }
         HeaderPart::DrawingTab { id } => snap
             .and_then(|s| s.document.tabs.iter().find(|t| t.id == *id))
@@ -289,6 +275,19 @@ pub(crate) fn tooltip_for(
         return Some(loc.text(MessageId::DOCUMENTS_DELIVERY_RESIZE_DOCK).to_string());
     }
     let s = snap?;
+    if let Some(tip) = parts.with_canvas(hit, |part| match part {
+        OverlayPart::CanvasBarAction { action, context, .. } =>
+            s.canvas_bar_action(*context, action).map(|state| state.tooltip.to_owned()),
+        OverlayPart::CanvasBarMenu { id: layer_ui::CanvasBarMenuId::More, .. } => Some(loc.text(MessageId::COMMON_MORE).to_string()),
+        OverlayPart::CanvasBarMenu { id, context, .. } => {
+            let bar = s.canvas_bar.as_ref().as_ref().filter(|bar| bar.context == *context)?;
+            bar.items.iter().chain(&bar.completion).filter_map(|item| item.dropdown())
+                .find(|dropdown| dropdown.menu == *id).map(|dropdown| dropdown.tooltip.to_owned())
+        }
+        OverlayPart::NoticeAction { notice_id, action_id, .. } => s.host.notice.as_ref().filter(|n| n.id == *notice_id)?
+            .actions.iter().find(|action| action.id == *action_id)?.reason.clone(),
+        _ => None,
+    }) { return tip; }
     parts.with_panel(hit, |_, part| match part {
         PanelPart::ToolbarTile { control, .. } => Some(toolbar_tile_tooltip(*control, s, loc)),
         _ => None,

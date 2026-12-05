@@ -1,12 +1,10 @@
 use accesskit::{Action, ActionData, ActionRequest};
 use ctk::a11y::{TreeBuilder, index_in_range, slugify_kebab};
 use ctk::{PopupA11yIds, Update};
-use ctk_scene::Rect;
 use layer_ui::{CloseDecision, CommandSearchAction, UiAction};
 
 use crate::hit::ComponentKey;
 use crate::host::{CapyCtx, CapyEventCtx};
-use crate::overlays::{menu_style_for_state, sync_popup_item_parts};
 use crate::panels::AppIntent;
 use crate::popup::AppPopupItemLayout;
 
@@ -56,6 +54,12 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
         }
         return Some(upd);
     }
+    let state = ctx.state_mut();
+    let before = state.popups.content_rev();
+    if let Some(update) = POPUP_A11Y_IDS.handle_action(&mut state.popups, req.target_node, req.action, AppIntent::Ui) {
+        if state.popups.content_rev() != before { state.epochs.bump_popup(); }
+        return Some(update);
+    }
     if req.action != Action::Click { return None; }
     if req.target_node == COMMAND_SEARCH_CLOSE_NODE_ID {
         return Some(action_update(UiAction::CommandSearch { action: CommandSearchAction::Close }));
@@ -96,18 +100,5 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
         };
         if let Some(d) = disc { return Some(Update::intent(AppIntent::WorkspaceCloseRecovery(d))); }
     }
-    let idx = POPUP_A11Y_IDS.resolve_item(&ctx.state().popups, req.target_node, popup_item_author_id)?;
-    let item = ctx.state().popups.top_menu()?.items.get(idx)?;
-    if !item.is_interactive() { return Some(Update::ignored()); }
-    if item.submenu.is_empty() || item.action.is_some() {
-        return Some(Update::intent(AppIntent::ActivatePopupItem(idx)));
-    }
-    let state = ctx.state_mut();
-    let style = menu_style_for_state(state);
-    let viewport = Rect::new(0.0, 0.0, state.last_viewport[0], state.last_viewport[1]);
-    if state.popups.open_submenu(idx, &style, viewport, 0) {
-        sync_popup_item_parts(state, None);
-        state.epochs.bump_popup();
-    }
-    Some(Update::consumed())
+    None
 }

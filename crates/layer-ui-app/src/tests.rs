@@ -3252,11 +3252,11 @@ impl A11yHarness {
         self.time_ns
     }
 
-    fn with_snapshot(&mut self, snap: Arc<UiSnapshot>) {
+    fn with_snapshot(&mut self, snap: Arc<UiSnapshot>) -> crate::BuiltScene {
         let t = self.tick();
         self.snap = snap;
         self.host.update_snapshot(self.snap.clone(), t);
-        let _ = self.host.build_scene(self.viewport, 1.0, Some(true), t);
+        self.host.build_scene(self.viewport, 1.0, Some(true), t)
     }
 
     fn sync(&mut self, actions: Vec<UiAction>) {
@@ -3265,7 +3265,13 @@ impl A11yHarness {
             self.seq += 1;
         }
         let next = snap_from(&mut self.session, Some(&self.snap), self.seq);
-        self.with_snapshot(next);
+        let scene = self.with_snapshot(next);
+        if let Some(measure) = scene.actions.into_iter().find(|a| matches!(a, UiAction::MeasureCanvasBar { .. })) {
+            self.session.dispatch(measure).unwrap();
+            self.seq += 1;
+            let measured = snap_from(&mut self.session, Some(&self.snap), self.seq);
+            self.with_snapshot(measured);
+        }
     }
 
     fn tree(&self) -> A11yTree {
@@ -3812,7 +3818,7 @@ fn declared_workspace_and_overlay_a11y_preserves_order_and_drag_translation() {
     let root_children = overlay_nodes[&crate::a11y::ROOT_NODE_ID].children();
     let menu_pos = root_children
         .iter()
-        .position(|id| *id == crate::a11y::POPUP_MENU_NODE_ID)
+        .position(|id| overlay_nodes[id].role() == accesskit::Role::Menu)
         .expect("popup-menu");
     let recovery_pos = root_children
         .iter()
@@ -5131,6 +5137,123 @@ fn slider_move_without_value_change_triggers_zero_rebuilds() {
 }
 
 #[test]
+fn menu_bar_arrows_switch_between_visible_headings_and_restore_focus() {
+    let mut h = A11yHarness::windows();
+    let node = h.tree().req("application-menu-file").0;
+    let edit = h.tree().req("application-menu-edit").0;
+    assert!(h.click(node).popup_changed);
+    let key = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers::default() };
+    assert!(h.host.key_event(&key(ctk::text_edit::KEYSYM_RIGHT), 2).popup_changed);
+    assert!(matches!(&h.host.active_menu_popup().unwrap().kind,
+        ctk::PopupKind::Menu { menu: crate::popup::AppPopupKey::Application(layer_ui::ApplicationMenu::Edit), .. }));
+    assert!(h.host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE), 3).popup_changed);
+    assert_eq!(h.host.focused_a11y_node(), Some(edit));
+}
+
+#[test]
+fn short_menu_reveals_keyboard_and_accessibility_rows_without_changing_the_surface() {
+    let mut h = A11yHarness::windows();
+    h.viewport = [800.0, 260.0];
+    let _ = h.host.build_scene(h.viewport, 1.0, Some(false), 1);
+    assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::Edit, ctk_scene::Rect::new(80.0, 10.0, 45.0, 22.0), 2));
+    let (pane, bounds) = h.host.menu_surface().unwrap();
+    let generation = pane.id;
+    assert!(bounds.y >= 32.0 && bounds.max_y() <= h.viewport[1]);
+    let tree = h.tree();
+    let (menu_node, menu) = tree.0.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Menu).unwrap();
+    let menu_node = *menu_node;
+    assert!(menu.scroll_y_max().unwrap() > 0.0);
+    let first = menu.children().iter().copied().find(|id| tree.0.nodes.iter().any(|(node_id,n)| node_id==id && !n.is_disabled())).unwrap();
+    let key = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers::default() };
+    assert!(h.host.key_event(&key(ctk::text_edit::KEYSYM_PAGE_DOWN), 3).consumed);
+    assert!(h.host.key_event(&key(ctk::text_edit::KEYSYM_END), 4).consumed);
+    let tree = h.tree();
+    let focus = tree.0.nodes.iter().find(|(id,_)| *id == tree.0.focus).unwrap().1.bounds().unwrap();
+    assert!(focus.y0 >= bounds.y as f64 && focus.y1 <= bounds.max_y() as f64);
+    assert!(tree.0.nodes.iter().find(|(id,_)| *id==menu_node).unwrap().1.scroll_y().unwrap() > 0.0);
+    assert!(h.a11y(accesskit::Action::ScrollIntoView, first, None).consumed);
+    let tree = h.tree();
+    assert!(tree.0.nodes.iter().find(|(id,_)| *id==first).unwrap().1.bounds().unwrap().y0 >= bounds.y as f64);
+    assert_eq!(h.host.menu_surface().unwrap().0.id, generation);
+    assert_eq!(h.host.menu_surface().unwrap().1, bounds);
+}
+
+#[test]
+fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
+    use ctk_scene::Rect;
+    let mut h = A11yHarness::windows();
+    let anchor = Rect::new(1510.0, 32.0, 42.0, 24.0);
+    assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::Image, anchor, 1));
+    let (root, root_bounds) = h.host.menu_surface().unwrap();
+    let generation = root.id;
+    let opener = root.items.iter().find(|i| i.has_submenu && i.enabled).unwrap();
+    let index = opener.index;
+    let label = opener.label.clone();
+    let opener_rect = opener.rect.translate(root_bounds.x, root_bounds.y);
+    let center = |r: Rect| [r.x + r.width / 2.0, r.y + r.height / 2.0];
+    assert!(h.host.popup_pointer_motion(center(opener.rect)));
+    let (_, wide) = h.host.menu_surface().unwrap();
+    assert!(wide.x < root_bounds.x && wide.max_x() == root_bounds.max_x());
+    let child = h.host.active_menu_popup().unwrap();
+    let first = child.items[0].label.clone();
+    let child_id = child.id;
+    let child_bounds = child.placed_rect(Rect::new(0.0, 0.0, h.viewport[0], h.viewport[1]));
+    assert_eq!(child_bounds.max_x(), root_bounds.x);
+    let scene = h.host.build_popup_scene(child, Some(false), 1.0);
+    let labels: Vec<_> = scene.display_list.commands.iter().filter_map(|c| match c {
+        ctk_scene::DrawCmd::TextRun(run) => Some(run.text.as_ref()),
+        _ => None,
+    }).collect();
+    assert!(labels.contains(&label.as_str()) && labels.contains(&first.as_str()));
+
+    let row = |tree: &accesskit::TreeUpdate, label: &str| tree.nodes.iter()
+        .find(|(_, n)| n.role() == accesskit::Role::MenuItem && n.label() == Some(label))
+        .map(|(id, n)| (*id, n.bounds().unwrap()));
+    let tree = h.host.build_accessibility_tree();
+    let (opener_id, bounds) = row(&tree, &label).unwrap();
+    let old_leaf = row(&tree, &first).unwrap().0;
+    h.viewport[1] -= 12.0;
+    let _ = h.host.build_scene(h.viewport, 1.0, Some(false), 2);
+    assert_eq!(row(&h.host.build_accessibility_tree(), &first).unwrap().0, old_leaf);
+    assert_eq!(bounds, ctk::a11y::ak_rect(opener_rect));
+    let at = center(opener_rect.translate(-wide.x, -wide.y));
+    assert!(!h.host.popup_pointer_motion(at));
+    assert_eq!(h.host.active_menu_popup().unwrap().id, child_id);
+    assert!(h.a11y(accesskit::Action::Collapse, opener_id, None).popup_changed);
+    assert_eq!(h.host.menu_surface().unwrap().0.id, generation);
+    assert_eq!(h.host.active_menu_popup().unwrap().id, generation);
+    assert!(h.a11y(accesskit::Action::Expand, opener_id, None).popup_changed);
+    assert!(h.click(old_leaf).ops.is_empty());
+    let tree = h.host.build_accessibility_tree();
+    let leaf_id = row(&tree, &first).unwrap().0;
+    assert_ne!(leaf_id, old_leaf);
+    assert!(h.a11y(accesskit::Action::Focus, leaf_id, None).consumed);
+    assert_eq!(h.host.build_accessibility_tree().focus, leaf_id);
+
+    h.viewport = [270.0, 760.0];
+    let _ = h.host.build_scene(h.viewport, 1.0, Some(true), 10);
+    let tree = h.host.build_accessibility_tree();
+    assert!(row(&tree, &label).is_none() && row(&tree, &first).is_some());
+    let child = h.host.active_menu_popup().unwrap();
+    assert!(h.host.menu_surface().unwrap().1.width <= h.viewport[0]);
+    let back = child.items.last().unwrap();
+    assert_eq!(back.icon.as_ref().map(|i| i.as_str()), Some("go-previous-symbolic"));
+    let pt = center(back.rect);
+    assert!(h.host.popup_pointer_click(pt).popup_changed);
+    let root = h.host.active_menu_popup().unwrap();
+    assert_eq!(root.id, generation);
+    let pt = center(root.items[index].rect);
+    h.host.popup_pointer_motion(pt);
+    assert_eq!(h.host.active_menu_popup().unwrap().id, generation);
+    assert!(h.host.popup_pointer_click(pt).popup_changed);
+    let escape = KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
+    assert!(h.host.key_event(&escape, 11).popup_changed);
+    assert_eq!(h.host.active_menu_popup().unwrap().id, generation);
+    assert!(h.host.key_event(&escape, 12).popup_changed);
+    assert!(h.host.menu_surface().is_none());
+}
+
+#[test]
 fn steady_popup_hover_keeps_constant_part_table_and_zero_redraws_after_transition() {
     let mut session = test_session();
     let layers_group = session.state().workspace.layout.panel_group(Panel::Layers).expect("layers group");
@@ -5148,9 +5271,8 @@ fn steady_popup_hover_keeps_constant_part_table_and_zero_redraws_after_transitio
     let open = host.pointer_event(ContactPhase::Up, PointerButton::Primary, bc, viewport, 11_000_000);
     assert!(open.popup_changed);
     let menu = host.active_menu_popup().expect("blend menu open").clone();
-    let expected_len = menu.items.len();
-    assert!(expected_len > 1);
-    assert_eq!(host.parts().popups_len(), expected_len);
+    assert!(menu.items.len() > 1);
+    assert_eq!(host.parts().popups_len(), 0);
 
     let item = menu.items.iter().find(|it| it.is_interactive()).expect("interactive menu item");
     let pt = [item.rect.x + item.rect.width * 0.5, item.rect.y + item.rect.height * 0.5];
@@ -5166,7 +5288,7 @@ fn steady_popup_hover_keeps_constant_part_table_and_zero_redraws_after_transitio
     assert_eq!(changes, 0, "steady hover over same popup item must not request redraws");
     assert_eq!(
         host.parts().popups_len(),
-        expected_len,
+        0,
         "steady popup hover must not grow popup part table"
     );
 }
@@ -6174,6 +6296,10 @@ fn a11y_popup_activation_pops_menu_focus_scope_with_and_without_opener() {
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, menu_pt, viewport, 11_000_000);
     assert!(host.control_takes_key(&key_a));
 
+    let menu_item = |host: &mut WorkspaceHost| host.build_accessibility_tree().nodes.iter().find_map(|(id, node)| {
+        (node.role() == Role::MenuItem && !node.is_disabled() && node.supports_action(Action::Click)).then_some(*id)
+    }).expect("published clickable menu item");
+    let removed_item = menu_item(&mut host);
     let mut snap_no_menu = (*snap).clone();
     let mut layout_snap = (*snap_no_menu.layout).clone();
     for zone in &mut layout_snap.workspace.layout.header.zones {
@@ -6183,17 +6309,16 @@ fn a11y_popup_activation_pops_menu_focus_scope_with_and_without_opener() {
     host.update_snapshot(Arc::new(snap_no_menu), 12_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 12_000_000);
     assert!(host.target_rect(TargetQuery::MainMenu).is_none(), "opener button must be removed");
-    assert!(host.active_menu_popup().is_some(), "menu must remain open for AT completion");
-
-    let tree_removed = host.build_accessibility_tree();
-    let item_node = tree_removed
-        .nodes
-        .iter()
-        .find_map(|(id, node)| {
-            (node.role() == Role::MenuItem && !node.is_disabled() && node.supports_action(Action::Click))
-                .then_some(*id)
-        })
-        .expect("published clickable menu item");
+    assert!(host.active_menu_popup().is_none());
+    assert!(!host.control_takes_key(&key_a));
+    assert_eq!(host.focused_a11y_node(), Some(crate::a11y::DRAWING_CANVAS_NODE_ID));
+    let stale = host.apply_accessibility_action(
+        ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: removed_item, data: None }, 12_100_000,
+    );
+    assert!(!stale.consumed && stale.actions().is_empty());
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::Edit, menu_rect, 12_200_000));
+    let item_node = menu_item(&mut host);
+    assert_ne!(item_node, removed_item);
     let picked2 = host.apply_accessibility_action(
         ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: item_node, data: None },
         13_000_000,
@@ -6205,7 +6330,7 @@ fn a11y_popup_activation_pops_menu_focus_scope_with_and_without_opener() {
     let shortcut_a2 = host.key_event(&key_a, 14_000_000);
     assert!(!shortcut_a2.consumed && shortcut_a2.actions().is_empty());
     let tab_after2 = host.key_event(&key_tab, 15_000_000);
-    assert!(tab_after2.consumed, "Tab must traverse live controls after AT menu closes with removed opener");
+    assert!(tab_after2.consumed, "Tab must traverse live controls after AT completes an openerless menu");
     assert_ne!(host.focused_a11y_node(), Some(crate::a11y::DRAWING_CANVAS_NODE_ID));
     assert!(host.focused_a11y_node().is_some());
 }

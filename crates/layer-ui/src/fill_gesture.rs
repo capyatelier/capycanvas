@@ -177,7 +177,7 @@ impl<R:CanvasRenderer> UiSession<R> {
                     self.queue_region(request,Purpose::Region {operation:Some(operation),color,basis});
                     return true;
                 }
-                if !self.region_tools.reduced_motion {
+                if !self.state.reduced_motion {
                     let center=[event.surface_position.x,event.surface_position.y];
                     let [w,h]=self.state.camera.viewport.map(|v|v as f32);
                     let radius=[[0.,0.],[w,0.],[w,h],[0.,h]].into_iter().map(|[x,y]|(x-center[0]).hypot(y-center[1])).fold(0.,f32::max);
@@ -502,7 +502,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         let view=self.region_tools.gesture.as_ref().filter(|gesture|gesture.admitted && !gesture.released).map(|gesture| {
             let tip=[gesture.point.x/scale,gesture.point.y/scale];
             let elapsed=self.region_tools.now_ns.saturating_sub(gesture.started);
-            let ring=(!self.region_tools.reduced_motion && gesture.hold.is_none() && !gesture.dragging && gesture.tool!=ToolKind::Finger && elapsed>=150_000_000)
+            let ring=(!self.state.reduced_motion && gesture.hold.is_none() && !gesture.dragging && gesture.tool!=ToolKind::Finger && elapsed>=150_000_000)
                 .then(||((elapsed-150_000_000) as f64/(u64::from(self.interaction.touch_policy.tap_ms)*1_000_000).saturating_sub(150_000_000).max(1) as f64).min(1.) as f32);
             let pill=gesture.hold.as_ref().map(|hold| {
                 let left=(hold.left-12.).max(0.);let right=(hold.right+12.).min(width);
@@ -524,10 +524,10 @@ impl<R:CanvasRenderer> UiSession<R> {
             }));
         if self.state.fill_gesture!=view {self.state.fill_gesture=view;Ok(regions::COLOR_PREVIEW)}else{Ok(0)}
     }
-    pub(in crate::session) fn set_fill_motion(&mut self,reduced:bool)->Result<u32,String> {
-        self.region_tools.reduced_motion=reduced;
-        if reduced {self.finish_fill_reveal();}
-        self.publish_fill_gesture()
+    pub(in crate::session) fn set_reduced_motion(&mut self, reduced: bool) -> Result<u32, String> {
+        let changed = std::mem::replace(&mut self.state.reduced_motion, reduced) != reduced;
+        if reduced { self.finish_fill_reveal(); }
+        Ok(self.publish_fill_gesture()? | if changed { regions::SETTINGS } else { 0 })
     }
     pub(in crate::session) fn advance_fill_gesture(&mut self,now_ns:u64)->Result<u32,String> {
         self.region_tools.now_ns=now_ns;

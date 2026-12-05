@@ -1,11 +1,9 @@
-use std::sync::Arc;
 use accesskit::{Action, ActionRequest, HasPopup, Node, NodeId, Rect as AkRect, Role};
-use ctk::a11y::{TreeBuilder, ak_rect, container_node, index_in_range, labeled_button, toggle_button};
+use ctk::a11y::{ak_rect, container_node, labeled_button, toggle_button};
 use ctk::{
     Components, FocusEntry, FocusScopeId, Interaction, LocalHit, MouseButton, MountId, PartTable,
     PointerEvent, PointerPhase, PointerSource, PressGrant, Update, WindowCommand,
-    WindowControlA11yIds, WindowControls, WindowOutcome, click_button_pointer, hash_key,
-    strip_natural_width,
+    WindowControlA11yIds, WindowControls, WindowOutcome, button_pointer_update, hash_key,
 };
 pub use ctk::{
     FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,
@@ -13,39 +11,40 @@ pub use ctk::{
 };
 use ctk_scene::{CursorIcon, Radii, Rect, ShapeKind};
 use layer_ui::{
-    ApplicationMenu, Battery, ColorPickerStyle, CommandId, DocumentTabs, DrawerAnchor,
-    HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, LayerCanvasTool, Localizer, MessageId,
-    TitleBarRole, ToolbarControl, UiAction, UiSnapshot, WorkspaceCommand,
+    ApplicationMenu, Battery, CommandId, DocumentTabs, DrawerAnchor,
+    HeaderGeometry, HeaderItem, HeaderSize, Localizer, MessageId,
+    ToolbarControl, UiAction, UiSnapshot, WorkspaceCommand,
 };
 use layer_ui_kit::components::header::{
     DocumentTabDragState, DocumentTabDragStep, DocumentTabDragVisual, DocumentTabDropOutcome,
-    DocumentTabEntry, DocumentTabsSpec, HEADER_MULTI_TAB_BASE_WIDTH, HEADER_OVERFLOW_ICON,
-    HeaderMenuBarSpec, HeaderToolTileSpec, WorkspaceSwitcherSpec, format_single_document_title,
-    header_clock_measured_width, header_menu_item_width, header_single_title_width,
+    DocumentTabEntry, DocumentTabsSpec, HEADER_OVERFLOW_ICON,
+    HeaderMenuBarSpec, HeaderToolTileSpec, WorkspaceSwitcherSpec, header_menu_item_width,
     header_workspace_item_width, paint_battery_glyph, paint_document_tabs, paint_header_clock,
     paint_header_menu_bar, paint_header_tool_tile, paint_workspace_switcher, paint_zen_button,
     pointer_cursor,
 };
+pub use layer_ui_kit::components::header::{
+    window_control_labels, window_control_metrics, window_control_buttons, resolve_header_geometry,
+    resolve_header_geometry_with_status, resolve_header_geometry_with_chrome, resolve_header_geometry_with_metrics,
+};
 use layer_ui_kit::components::surface::{GlassState, header_fallback_surface, header_pill};
 use layer_ui_kit::{
-    CAPY_METRICS, CapyMetrics, CapySurface, CapyWindowControl, bounds_to_rect, metrics::header::*,
+    CapySurface, CapyWindowControl, bounds_to_rect, metrics::header::*,
 };
 use crate::a11y::{
-    DRAWING_TAB_BASE, DRAWING_TABS_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, HEADER_MENU_BASE,
+    DRAWING_TABS_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, HEADER_MENU_BASE,
     HEADER_NODE_ID, WINDOW_CLOSE_NODE_ID, WINDOW_MAXIMIZE_NODE_ID, WINDOW_MINIMIZE_NODE_ID,
-    WORKSPACE_SWITCH_BASE, ZEN_NODE_ID, action_update, labeled_tab, maybe_action_update, union_non_empty,
+    ZEN_NODE_ID, labeled_tab, union_non_empty,
 };
 use crate::{
     glass::GlassSurfaceId, hit::{ComponentKey, WindowControlButton},
-    host::{BuildFrameCtx, CapyCtx, CapyEventCtx, HostState, SystemStatus},
+    host::{BuildFrameCtx, CapyCtx, CapyEventCtx, HostState},
     overlays::open_app_menu_in, panels::AppIntent, popup::AppPopupKey,
     retained::{CHROME_DEP_GLASS, CHROME_DEP_HEADER, CHROME_DEP_THEME, CapyPaintCtx},
     scene::CapyComponent,
 };
 
 const POLICY_DRAG_SLOP: f32 = 4.0;
-const POLICY_SIZE_EPSILON: f32 = 0.01;
-const POLICY_TENTHS_DIVISOR: f32 = 10.0;
 const POLICY_PREVIEW_BATTERY_PERCENT: u32 = 100;
 
 const WINDOW_CONTROL_A11Y: WindowControlA11yIds = WindowControlA11yIds {
@@ -84,6 +83,62 @@ impl HeaderPart {
 fn reg(parts: &mut PartTable<HeaderPart>, mount: MountId, part: HeaderPart) -> LocalHit {
     parts.register_hit(mount, part.part_key(), part)
 }
+fn part_node(part: &HeaderPart) -> NodeId {
+    match part {
+        HeaderPart::ZenButton => ZEN_NODE_ID,
+        HeaderPart::WindowControl(button) => WINDOW_CONTROL_A11Y.id_for(*button),
+        HeaderPart::MenuButton(menu) => menu_node_id(*menu),
+        HeaderPart::DrawingTab { id } => crate::a11y::drawing_tab_node_id(id),
+        _ => ctk::a11y::keyed_node(HEADER_MENU_BASE, part.part_key()),
+    }
+}
+
+pub(crate) fn header_popup(snap: &UiSnapshot, geom: Option<&HeaderGeometry>, part: &HeaderPart) -> Option<(AppPopupKey, layer_ui::ContextMenu)> {
+    use {HeaderItem as I, HeaderPart as P};
+    match part {
+        P::Item { id, item: I::Tool { .. } } => {
+            let model = snap.header_menus.iter().find(|(key, _)| key == id)?.1.clone();
+            Some((AppPopupKey::ContextMenu(hash_key(("header", *id))), model))
+        }
+        P::WorkspaceCompact => Some((AppPopupKey::WorkspaceSwitcher, snap.workspace_switcher_menu.as_deref()?.clone())),
+        P::DrawingTabCompact { .. } => Some((AppPopupKey::DrawingSelector, snap.drawing_selector_menu.as_deref()?.clone())),
+        P::Overflow { zone } => Some((AppPopupKey::HeaderOverflow { zone: *zone }, snap.header_overflow_menu(geom?, *zone)?)),
+        _ => None,
+    }
+}
+
+fn control_enabled(s: &HostState, p: &HeaderPart) -> bool {
+    let Some(snap) = s.snapshot.as_deref() else { return false; };
+    match p {
+        HeaderPart::WorkspaceSwitch { .. } | HeaderPart::WorkspaceCompact => snap.layout.workspace_ready,
+        HeaderPart::Item { id, item } => {
+            let (_, enabled, _, _, variants) = header_tool_state(snap, *id, *item, s.window_chrome.chrome(), None);
+            enabled || variants
+        }
+        _ => true,
+    }
+}
+fn control_intent(s: &HostState, p: &HeaderPart, hit: LocalHit, anchor: Rect) -> Option<AppIntent> {
+    use HeaderPart as P;
+    let snap = s.snapshot.as_deref()?;
+    if !control_enabled(s, p) { return None; }
+    let opener = Some((hit.mount, Some(part_node(p))));
+    if let Some((key, model)) = header_popup(snap, s.header_geometry.as_ref(), p) {
+        return Some(AppIntent::OpenContextMenu { key, model, anchor, opener });
+    }
+    Some(match p {
+        P::MenuButton(menu) => AppIntent::OpenAppMenu { menu: *menu, anchor, opener },
+        P::DrawingTab { id } => AppIntent::SelectDrawingTab(id.clone()),
+        P::DrawingTabClose { id } => AppIntent::CloseDrawingTab(id.clone()),
+        P::WorkspaceSwitch { id } => AppIntent::Ui(UiAction::WorkspaceManager {
+            command: WorkspaceCommand::Switch { id: id.clone() },
+        }),
+        P::Item { id, item } => AppIntent::Ui(item.activation(*id)?),
+        P::ZenButton => AppIntent::Ui(UiAction::Invoke { command: CommandId::ZenMode }),
+        _ => return None,
+    })
+}
+
 pub(crate) fn menu_node_id(menu: ApplicationMenu) -> NodeId { NodeId(HEADER_MENU_BASE + menu_idx(menu) as u64) }
 fn menu_idx(menu: ApplicationMenu) -> usize {
     ApplicationMenu::ALL.iter().position(|m| *m == menu).unwrap_or(8)
@@ -91,47 +146,36 @@ fn menu_idx(menu: ApplicationMenu) -> usize {
 fn push_a11y(out: &mut CapyPaintCtx<'_>, ch: &mut Vec<NodeId>, id: NodeId, f: impl FnOnce() -> Node) {
     if out.declares_a11y() && !ch.contains(&id) { out.a11y(None, id, f); ch.push(id); }
 }
+fn focus_part(out: &mut CapyPaintCtx<'_>, mount: MountId, part: &HeaderPart, enabled: bool) {
+    if enabled {
+        out.register_focus(FocusEntry { node: part_node(part), mount, part_key: part.part_key(), scope: FocusScopeId::ROOT, takes_text: false, takes_space: true });
+    }
+}
+fn bind_button(
+    out: &mut CapyPaintCtx<'_>, parts: &mut PartTable<HeaderPart>, mount: MountId,
+    part: &HeaderPart, rect: Rect, visible: bool, enabled: bool,
+) -> Interaction {
+    let hit = reg(parts, mount, part.clone());
+    if visible {
+        out.hit_unconditional_cursor(rect, pointer_cursor(enabled), hit);
+        focus_part(out, mount, part, enabled);
+    }
+    out.interaction_for_owned(&ComponentKey::Header, &hit, Some(part_node(part)))
+}
+fn popup_button(name: impl Into<String>, label: impl Into<String>, rect: Rect) -> Node {
+    let mut node = labeled_button(name, label, rect);
+    node.set_has_popup(HasPopup::Menu);
+    node
+}
 fn push_menu_a11y(
-    out: &mut CapyPaintCtx<'_>, mount: MountId, ch: &mut Vec<NodeId>, loc: &Localizer,
+    out: &mut CapyPaintCtx<'_>, ch: &mut Vec<NodeId>, loc: &Localizer,
     menu: ApplicationMenu, rect: Rect,
 ) {
-    let idx = menu_idx(menu);
-    let node = NodeId(HEADER_MENU_BASE + idx as u64);
-    out.register_focus(FocusEntry {
-        node, mount, part_key: HeaderPart::MenuButton(menu).part_key(),
-        scope: FocusScopeId::ROOT, takes_text: false, takes_space: true,
-    });
-    push_a11y(out, ch, node, || {
-        let mut b = labeled_button(MENU_IDS[idx], menu.localized_label(loc).as_ref(), rect);
-        b.set_has_popup(HasPopup::Menu); b
-    });
+    push_a11y(out, ch, menu_node_id(menu), || popup_button(MENU_IDS[menu_idx(menu)], menu.localized_label(loc).as_ref(), rect));
 }
 pub(crate) fn window_control_probes(mount: MountId) -> [LocalHit; 3] {
     WindowControlButton::ALL.map(|b| LocalHit::probe(mount, HeaderPart::WindowControl(b).part_key()))
 }
-pub fn window_control_labels(loc: &Localizer) -> WindowControlLabels<Arc<str>> {
-    WindowControlLabels {
-        minimize: loc.text(MessageId::COMMON_WINDOW_MINIMIZE),
-        maximize: loc.text(MessageId::COMMON_WINDOW_MAXIMIZE),
-        restore: loc.text(MessageId::COMMON_WINDOW_RESTORE), close: loc.text(MessageId::COMMON_CLOSE),
-    }
-}
-pub fn window_control_metrics(size: HeaderSize) -> WindowControlMetrics {
-    let icon_size = match size {
-        HeaderSize::Small => WINDOW_CONTROL_ICON_SMALL,
-        HeaderSize::Medium => WINDOW_CONTROL_ICON_MEDIUM,
-        HeaderSize::Large => WINDOW_CONTROL_ICON_LARGE,
-    };
-    WindowControlMetrics { tile: size.tile(), margin: size.item_gap(), icon_size, spacing: WINDOW_CONTROL_SPACING }
-}
-pub fn window_control_buttons(
-    size: HeaderSize, viewport_width: f32, chrome: WindowChromeState,
-) -> Vec<(WindowControlButton, Rect)> { window_control_metrics(size).buttons(viewport_width, chrome) }
-
-pub(crate) fn should_hover_switch_menu(open_menu: ApplicationMenu, hovered: ApplicationMenu) -> bool {
-    open_menu != ApplicationMenu::Primary && hovered != ApplicationMenu::Primary && hovered != open_menu
-}
-
 pub(crate) fn hover_switch_app_menu(
     components: &mut Components<CapyComponent>, state: &mut HostState, pos: [f32; 2],
     now_ns: u64, out: &mut WindowOutcome<AppIntent>,
@@ -140,8 +184,9 @@ pub(crate) fn hover_switch_app_menu(
     let open_menu = *open_menu;
     let Some((_, hit, hit_rect)) = state.hits.hit_test(pos) else { return false };
     let Some(HeaderPart::MenuButton(hovered)) = state.parts.header(*hit) else { return false };
-    if !should_hover_switch_menu(open_menu, hovered) { return false; }
+    if !ApplicationMenu::switches_on_hover(Some(open_menu), hovered) { return false; }
     let opener = Some((hit.mount, Some(menu_node_id(hovered))));
+    components.clear_hover_for(&ComponentKey::Header);
     open_app_menu_in(components, state, hovered, hit_rect, now_ns, opener, out)
 }
 
@@ -155,13 +200,18 @@ fn paint_window_controls(
         class_standard: CapyWindowControl::Standard, class_close: CapyWindowControl::Close, metrics,
         viewport_width: f.viewport[0], chrome: f.chrome, states: f.window_control_states, emit_hits,
     }.paint(out, &f.theme, |b| reg(parts, mount, HeaderPart::WindowControl(b)));
-    if emit_hits && out.declares_a11y() && let Some(loc) = loc {
+    if emit_hits {
         let layout = metrics.layout(f.viewport[0], f.chrome);
-        WINDOW_CONTROL_A11Y.declare(
+        for (button, _) in layout.as_slice() {
+            focus_part(out, mount, &HeaderPart::WindowControl(*button), true);
+        }
+        if out.declares_a11y() && let Some(loc) = loc {
+            WINDOW_CONTROL_A11Y.declare(
             &window_control_labels(loc), f.chrome.maximized,
             |b| layout.as_slice().iter().find(|(btn, _)| *btn == b).map(|(_, r)| *r),
             |id, node| push_a11y(out, ch, id, || node),
-        );
+            );
+        }
     }
     bounds
 }
@@ -177,109 +227,55 @@ fn header_tool_state(
             let fs = chrome.fullscreen || snap.layout.fullscreen;
             (if fs { "fullscreen-exit" } else { "fullscreen-enter" }, true, fs, false, false)
         }
-        HeaderItem::Tool { control } => {
-            let (icon, enabled, selected) = match control {
-                ToolbarControl::Command { command } => snap.commands.iter().find(|c| c.id == command)
-                    .map_or((control.icon(), false, false), |c| (c.icon.unwrap_or_else(|| control.icon()), c.enabled, c.selected)),
-                ToolbarControl::ColorPicker => (
-                    control.icon(),
-                    snap.commands.iter().find(|c| c.id == CommandId::Eyedropper).is_some_and(|c| c.enabled),
-                    snap.document.layer_tools.tool.picks_color() && snap.brush.color_picker.style == ColorPickerStyle::Glass,
-                ),
-                ToolbarControl::Brush { id: bid } => (
-                    control.icon(), true,
-                    snap.brush.brush.preset == bid && snap.document.layer_tools.tool == LayerCanvasTool::Paint,
-                ),
-                ToolbarControl::Size { tenths } => (
-                    control.icon(), true,
-                    (snap.brush.brush.diameter - tenths as f32 / POLICY_TENTHS_DIVISOR).abs() < POLICY_SIZE_EPSILON,
-                ),
-                _ => (control.icon(), true, false),
-            };
-            (icon, enabled, selected, drawer_open, control.has_variants())
-        }
+        HeaderItem::Tool { control } => snap.header_items.iter().find(|item| item.id == id)
+            .map_or((control.icon(), false, false, drawer_open, control.has_variants()), |view|
+                (view.icon, view.enabled, view.selected, drawer_open, view.has_variants)),
         _ => ("menu", true, false, false, false),
     }
 }
 
+enum HeaderPress {
+    Tab(DocumentTabDragState, Option<PressGrant>),
+    MiddleClose(String),
+    Zen([f32; 2], Option<PressGrant>),
+}
+
 #[derive(Default)]
 pub(crate) struct HeaderComponent {
-    tab_drag: Option<(DocumentTabDragState, Option<PressGrant>)>,
-    middle_close_id: Option<String>,
-    zen_press: Option<([f32; 2], Option<PressGrant>)>,
-    single_tab_rect: Option<(String, Rect)>,
+    press: Option<HeaderPress>,
     tab_strip_rect: Rect,
+    slide_active: bool,
 }
 impl HeaderComponent {
-    pub(crate) fn single_tab_rect(&self) -> Option<&(String, Rect)> {
-        self.single_tab_rect.as_ref()
+    fn tab_drag(&self) -> Option<&DocumentTabDragState> {
+        match self.press.as_ref() {
+            Some(HeaderPress::Tab(drag, _)) => Some(drag),
+            _ => None,
+        }
     }
+    pub(crate) fn has_active_slide(&self) -> bool { self.slide_active }
     pub(crate) fn fingerprint(&self, ctx: &CapyCtx<'_>) -> u64 {
         let (f, s) = (ctx.frame(), ctx.state());
         let open_menu = match s.popups.open_menu_key() {
             Some(AppPopupKey::Application(m)) => Some(menu_idx(*m)), _ => None,
         };
-        let drawer_id = f.snapshot.and_then(|sn| match sn.customization.drawer.as_ref()?.anchor {
-            DrawerAnchor::Header { id } => Some(id), _ => None,
-        });
-        let (zen_mode, zen_icon, modified, settings_open, header_editing, show_status, cmd_fp) = f.snapshot.map_or(
-            (false, 0u8, false, false, false, false, 0u64),
-            |sn| {
-                let projected = sn.layout.workspace.layout.header.projected_for(sn.settings.platform);
-                let mut header_cmds = Vec::new();
-                for e in projected.entries() {
-                    if let HeaderItem::Tool { control } = e.item {
-                        match control {
-                            ToolbarControl::Command { command } => {
-                                if let Some(c) = sn.commands.iter().find(|c| c.id == command) {
-                                    header_cmds.push((e.id, c.enabled, c.selected, c.icon));
-                                }
-                            }
-                            ToolbarControl::ColorPicker => {
-                                let en = sn.commands.iter().find(|c| c.id == CommandId::Eyedropper).is_some_and(|c| c.enabled);
-                                let sel = sn.document.layer_tools.tool.picks_color() && sn.brush.color_picker.style == ColorPickerStyle::Glass;
-                                header_cmds.push((e.id, en, sel, None));
-                            }
-                            ToolbarControl::Brush { id: bid } => {
-                                let sel = sn.brush.brush.preset == bid && sn.document.layer_tools.tool == LayerCanvasTool::Paint;
-                                header_cmds.push((e.id, true, sel, None));
-                            }
-                            ToolbarControl::Size { tenths } => {
-                                let sel = (sn.brush.brush.diameter - tenths as f32 / POLICY_TENTHS_DIVISOR).abs() < POLICY_SIZE_EPSILON;
-                                header_cmds.push((e.id, true, sel, None));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                (
-                    sn.layout.workspace.zen_mode, sn.settings.settings.zen_icon as u8,
-                    sn.document.document_file.modified, sn.settings.settings_open,
-                    sn.customization.header_editing,
-                    f.chrome.fullscreen || sn.layout.fullscreen || sn.customization.header_editing,
-                    hash_key(header_cmds),
-                )
-            },
-        );
-        let drag_fp = self.tab_drag.as_ref().map_or(0, |(d, _)| d.fingerprint());
-        let clock_fp = show_status.then_some(f.system_status.clock_text.as_deref()).flatten();
-        let bat_fp = show_status
-            .then(|| f.system_status.battery.map(|b| (b.percent, b.charging, b.low)))
-            .flatten();
         s.generations.stamp_with(
             CHROME_DEP_HEADER | CHROME_DEP_THEME | CHROME_DEP_GLASS,
-            (
-                (f.snapshot.is_some(), f.viewport[0].to_bits(), f.scale.to_bits(), f.dark, zen_mode, zen_icon, modified, settings_open, header_editing, f.zen_effect),
-                (f.chrome, f.window_control_states, f.colors_fp, open_menu, drawer_id, clock_fp, bat_fp, cmd_fp, drag_fp),
-            ),
+            (f.viewport[0].to_bits(), f.scale.to_bits(), f.dark, f.zen_effect,
+             f.chrome, f.window_control_states, f.colors_fp, open_menu,
+             self.tab_drag().map_or(0, |drag| drag.fingerprint_at(f.now_ns))),
         )
     }
     pub(crate) fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
         let (f, s) = (ctx.frame(), ctx.state());
+        self.slide_active = self.tab_drag().is_some_and(|d| d.slide_active_at(f.now_ns));
         let Some(mount) = out.mount_id(&ComponentKey::Header) else { return };
         let (mut parts, mut ch) = (s.parts.take_header(mount), Vec::new());
+        self.tab_strip_rect = Rect::ZERO;
         let bounds = if let (Some(snap), Some(geom)) = (f.snapshot, f.header_geometry) {
-            self.paint_header_into(ctx, snap, geom, &mut parts, mount, out, &mut ch)
+            paint_header_into(ctx, snap, geom, &mut parts, mount, out, &mut ch,
+                self.press.as_ref().and_then(|press| match press { HeaderPress::Tab(drag, _) => Some(drag), _ => None }),
+                &mut self.tab_strip_rect)
         } else {
             let (m, sz) = (&f.theme.metrics, HeaderSize::Small);
             let strip = Rect::new(0.0, 0.0, f.viewport[0], sz.height());
@@ -309,41 +305,18 @@ impl HeaderComponent {
         use HeaderPart as P;
         let part = hit.and_then(|h| ctx.state().parts.header(h));
         let (down, hovered) = (event.phase == PointerPhase::Down, interaction.contains(Interaction::HOVER));
-        if let Some(u) = self.handle_tab_drag_pointer(ctx, part.as_ref(), event, hovered) { return u; }
-        if let Some(u) = self.handle_zen_pointer(part.as_ref(), event, hovered) { return u; }
-        if let Some(intent) = match part.as_ref() {
-            Some(P::DrawingTabClose { id }) => Some(AppIntent::CloseDrawingTab(id.clone())),
-            Some(P::DrawingTabCompact { id }) => Some(AppIntent::Ui(UiAction::ActivateHeaderItem { id: *id })),
-            Some(P::WorkspaceSwitch { id }) => Some(AppIntent::Ui(UiAction::WorkspaceManager {
-                command: WorkspaceCommand::Switch { id: id.clone() },
-            })),
-            Some(P::Item { id, item }) => {
-                let enabled = ctx.state().snapshot.as_deref().is_none_or(|sn| {
-                    header_tool_state(sn, *id, *item, ctx.state().window_chrome.chrome(), None).1
-                });
-                if !enabled { return if down { Update::consumed() } else { Update::consumed().with_release() }; }
-                Some(AppIntent::Ui(match item {
-                    HeaderItem::Capy => UiAction::Invoke { command: CommandId::ZenMode },
-                    HeaderItem::Settings => UiAction::Invoke { command: CommandId::Settings },
-                    HeaderItem::Fullscreen => UiAction::Invoke { command: CommandId::Fullscreen },
-                    _ => UiAction::ActivateHeaderItem { id: *id },
-                }))
+        if let Some(u) = self.handle_press(ctx.state(), part.as_ref(), event, hovered) { return u; }
+        if let (Some(p), Some(hit)) = (part.as_ref(), hit)
+            && !matches!(p, P::WindowControl(_) | P::DragRegion)
+        {
+            if down && !control_enabled(ctx.state(), p) { return Update::consumed(); }
+            let intent = || control_intent(ctx.state(), p, hit, if hit_rect.is_empty() {
+                ctx.state().find_header_rect(|part| part == p).unwrap_or(hit_rect)
+            } else { hit_rect });
+            if matches!(p, P::MenuButton(_) | P::Overflow { .. } | P::WorkspaceCompact) {
+                return if down { intent().map_or_else(Update::consumed, Update::intent) } else { Update::consumed() };
             }
-            _ => None,
-        } { return click_button_pointer(event.phase, hovered, || intent); }
-        if down {
-            match part.as_ref() {
-                Some(P::MenuButton(menu)) => {
-                    let opener = hit.map(|h| (h.mount, Some(menu_node_id(*menu))));
-                    return Update::intent(AppIntent::OpenAppMenu { menu: *menu, anchor: hit_rect, opener });
-                }
-                Some(P::Overflow { .. }) => {
-                    let opener = hit.map(|h| (h.mount, Some(menu_node_id(ApplicationMenu::Primary))));
-                    return Update::intent(AppIntent::OpenAppMenu { menu: ApplicationMenu::Primary, anchor: hit_rect, opener });
-                }
-                Some(P::WorkspaceCompact) => return Update::consumed(),
-                _ => {}
-            }
+            return button_pointer_update(event.phase, hovered, || intent().map_or_else(Update::consumed, Update::intent));
         }
         let is_drag = down && matches!(&part, Some(P::DragRegion));
         let control = match part { Some(P::WindowControl(b)) => Some(b), _ => None };
@@ -352,183 +325,62 @@ impl HeaderComponent {
             .unwrap_or_else(|| if down { Update::ignored() } else { Update::ignored().with_release() })
     }
 
-    fn handle_zen_pointer(
-        &mut self, part: Option<&HeaderPart>, event: &PointerEvent, hovered: bool,
+    fn handle_press(
+        &mut self, state: &HostState, part: Option<&HeaderPart>, event: &PointerEvent, hovered: bool,
     ) -> Option<Update<AppIntent>> {
-        match event.phase {
-            PointerPhase::Down if matches!(part, Some(HeaderPart::ZenButton)) => {
-                let grant = event.take_press_grant();
-                self.zen_press = Some((event.pos, grant));
-                Some(Update::consumed().with_capture())
-            }
-            PointerPhase::Move => {
-                let (origin, grant) = self.zen_press.as_mut()?;
-                if (event.pos[0] - origin[0]).hypot(event.pos[1] - origin[1]) >= POLICY_DRAG_SLOP
-                    && let Some(g) = grant.take()
-                {
-                    self.zen_press = None;
-                    return Some(Update::intent(AppIntent::Window(WindowCommand::StartMove(g))).with_release());
-                }
-                Some(Update::consumed())
-            }
-            PointerPhase::Up => {
-                self.zen_press.take()?;
-                let mut u = Update::consumed().with_release();
-                if hovered { u.push_intent(AppIntent::Ui(UiAction::Invoke { command: CommandId::ZenMode })); }
-                Some(u)
-            }
-            PointerPhase::Cancel | PointerPhase::Leave => {
-                self.zen_press.take().map(|_| Update::consumed().with_release())
-            }
-            _ => None,
-        }
-    }
-
-    fn handle_tab_drag_pointer(
-        &mut self, ctx: &mut CapyEventCtx<'_>, part: Option<&HeaderPart>, event: &PointerEvent, hovered: bool,
-    ) -> Option<Update<AppIntent>> {
-        if matches!(event.source, PointerSource::Mouse { button: MouseButton::Middle }) {
-            return match event.phase {
-                PointerPhase::Down => {
-                    let Some(HeaderPart::DrawingTab { id }) = part else { return None };
-                    self.middle_close_id = Some(id.clone());
-                    Some(Update::consumed().with_capture())
-                }
-                PointerPhase::Up => {
-                    let id = self.middle_close_id.take()?;
-                    let mut u = Update::consumed().with_release();
-                    if hovered { u.push_intent(AppIntent::CloseDrawingTab(id)); }
-                    Some(u)
-                }
-                PointerPhase::Cancel | PointerPhase::Leave => {
-                    self.middle_close_id.take().map(|_| Update::consumed().with_release())
-                }
-                _ => None,
-            };
-        }
         match event.phase {
             PointerPhase::Down => {
-                let Some(HeaderPart::DrawingTab { id }) = part else { return None };
-                let order: Vec<String> = ctx.state().snapshot.as_deref()
-                    .map(|s| s.document.tabs.iter().map(|t| t.id.clone()).collect()).unwrap_or_default();
-                let drag = DocumentTabDragState::begin(id.clone(), order, event.pos, self.tab_strip_rect, event.now_ns)?;
-                let grant = event.take_press_grant();
-                self.tab_drag = Some((drag, grant));
+                self.press = Some(match part? {
+                    HeaderPart::DrawingTab { id } if matches!(event.source, PointerSource::Mouse { button: MouseButton::Middle }) =>
+                        HeaderPress::MiddleClose(id.clone()),
+                    HeaderPart::DrawingTab { id } => {
+                        let tabs = &state.snapshot.as_deref()?.document.tabs;
+                        let drag = DocumentTabDragState::begin_for_tabs(id, tabs, event.pos, self.tab_strip_rect, event.now_ns)?;
+                        HeaderPress::Tab(drag, event.take_press_grant())
+                    }
+                    HeaderPart::ZenButton => HeaderPress::Zen(event.pos, event.take_press_grant()),
+                    _ => return None,
+                });
                 Some(Update::consumed().with_capture())
             }
             PointerPhase::Move => {
-                let (drag, grant) = self.tab_drag.as_mut()?;
-                match drag.pointer_move(event.pos, event.now_ns, POLICY_DRAG_SLOP) {
-                    DocumentTabDragStep::MovedWindow => {
-                        let g = grant.take();
-                        self.tab_drag = None;
-                        Some(match g {
-                            Some(g) => Update::intent(AppIntent::Window(WindowCommand::StartMove(g))).with_release(),
-                            None => Update::consumed().with_release(),
-                        })
+                let grant = match self.press.as_mut()? {
+                    HeaderPress::Tab(drag, grant) => match drag.pointer_move(event.pos, event.now_ns, POLICY_DRAG_SLOP) {
+                        DocumentTabDragStep::MovedWindow => grant.take(),
+                        _ => return Some(Update::consumed()),
+                    },
+                    HeaderPress::Zen(origin, grant) => {
+                        if (event.pos[0] - origin[0]).hypot(event.pos[1] - origin[1]) < POLICY_DRAG_SLOP || grant.is_none() {
+                            return Some(Update::consumed());
+                        }
+                        grant.take()
                     }
-                    DocumentTabDragStep::Pending | DocumentTabDragStep::Updated => Some(Update::consumed()),
-                }
+                    HeaderPress::MiddleClose(_) => return Some(Update::consumed()),
+                };
+                self.press = None;
+                Some(grant.map_or_else(|| Update::consumed().with_release(),
+                    |grant| Update::intent(AppIntent::Window(WindowCommand::StartMove(grant))).with_release()))
             }
             PointerPhase::Up => {
-                let (drag, _) = self.tab_drag.take()?;
-                let current_order: Vec<String> = ctx.state().snapshot.as_deref()
-                    .map(|s| s.document.tabs.iter().map(|t| t.id.clone()).collect()).unwrap_or_default();
-                let mut u = Update::consumed().with_release();
-                match drag.finish(hovered, &current_order) {
-                    DocumentTabDropOutcome::Reorder { id, before_id } => {
-                        u.push_intent(AppIntent::ReorderDrawingTab { id, before_id });
+                let press = self.press.take()?;
+                let intent = match press {
+                    HeaderPress::MiddleClose(id) => hovered.then_some(AppIntent::CloseDrawingTab(id)),
+                    HeaderPress::Zen(..) => hovered.then_some(AppIntent::Ui(UiAction::Invoke { command: CommandId::ZenMode })),
+                    HeaderPress::Tab(drag, _) => {
+                        let tabs = state.snapshot.as_deref().map_or(&[][..], |s| s.document.tabs.as_slice());
+                        match drag.finish(hovered, tabs) {
+                            DocumentTabDropOutcome::Reorder { id, before_id } => Some(AppIntent::ReorderDrawingTab { id, before_id }),
+                            DocumentTabDropOutcome::Select { id } => Some(AppIntent::SelectDrawingTab(id)),
+                            DocumentTabDropOutcome::Cancel => None,
+                        }
                     }
-                    DocumentTabDropOutcome::Select { id } => u.push_intent(AppIntent::SelectDrawingTab(id)),
-                    DocumentTabDropOutcome::Cancel => {}
-                }
-                Some(u)
+                };
+                Some(intent.map_or_else(|| Update::consumed().with_release(), |intent| Update::intent(intent).with_release()))
             }
-            PointerPhase::Cancel | PointerPhase::Leave => {
-                self.tab_drag.take().map(|_| Update::consumed().with_release())
-            }
+            PointerPhase::Cancel | PointerPhase::Leave => self.press.take().map(|_| Update::consumed().with_release()),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint_header_into(
-        &mut self, ctx: &CapyCtx<'_>, snap: &UiSnapshot, geom: &HeaderGeometry,
-        parts: &mut PartTable<HeaderPart>, mount: MountId, out: &mut CapyPaintCtx<'_>, ch: &mut Vec<NodeId>,
-    ) -> Rect {
-        paint_header_into(
-            ctx, snap, geom, parts, mount, out, ch,
-            self.tab_drag.as_ref().map(|(d, _)| d),
-            &mut self.tab_strip_rect,
-            &mut self.single_tab_rect,
-        )
-    }
-}
-
-fn single_document_title(snap: &UiSnapshot) -> String {
-    let fallback = snap.settings.localization.text(MessageId::DOCUMENTS_UNTITLED);
-    let entry = snap.document.tabs.iter().find(|t| t.active).or_else(|| snap.document.tabs.first()).map(|t| {
-        DocumentTabEntry {
-            title: t.title.as_str(), active: t.active, modified: snap.document.document_file.modified,
-            width: t.width, height: t.height,
-        }
-    });
-    format_single_document_title(entry.as_ref(), fallback.as_ref())
-}
-
-pub fn resolve_header_geometry(snapshot: &UiSnapshot, viewport_width: f32) -> HeaderGeometry {
-    resolve_header_geometry_with_metrics(snapshot, viewport_width, &CAPY_METRICS)
-}
-pub fn resolve_header_geometry_with_metrics(
-    snapshot: &UiSnapshot, viewport_width: f32, metrics: &CapyMetrics,
-) -> HeaderGeometry {
-    let chrome = WindowChromeState::from_flags(
-        false, snapshot.layout.fullscreen, TiledEdges::default(), WindowCapabilities::default(),
-    );
-    resolve_header_geometry_with_chrome(snapshot, viewport_width, chrome, metrics)
-}
-pub fn resolve_header_geometry_with_chrome(
-    snapshot: &UiSnapshot, viewport_width: f32, chrome: WindowChromeState, m: &CapyMetrics,
-) -> HeaderGeometry {
-    resolve_header_geometry_with_status(snapshot, viewport_width, chrome, m, None)
-}
-pub fn resolve_header_geometry_with_status(
-    snapshot: &UiSnapshot, viewport_width: f32, chrome: WindowChromeState, m: &CapyMetrics,
-    status: Option<&SystemStatus>,
-) -> HeaderGeometry {
-    use HeaderItem as I;
-    let layout = &snapshot.layout.workspace.layout;
-    let projected = layout.header.projected_for(snapshot.settings.platform);
-    let (size, loc) = (projected.size, &snapshot.settings.localization);
-    let (fullscreen, editing, docs) = (chrome.fullscreen || snapshot.layout.fullscreen, snapshot.customization.header_editing, snapshot.document.tabs.len().max(1));
-    let title = single_document_title(snapshot);
-    let menus_w = strip_natural_width(
-        m.header_menu_bar_pad, m.header_menu_bar_gap, m.header_menu_bar_min_width,
-        ApplicationMenu::ALL.iter().map(|am| header_menu_item_width(am.localized_label(loc).as_ref(), m)),
-    );
-    let sw = &snapshot.layout.workspace_switcher;
-    let ws_w = if sw.is_empty() { m.header_workspaces_width } else {
-        strip_natural_width(
-            m.spacing.pad_compact, m.header_menu_bar_gap, m.header_workspaces_width,
-            sw.iter().map(|c| header_workspace_item_width(&c.name, m)),
-        )
-    };
-    let clock_w = if !fullscreen && !editing { 0.0 }
-        else if let Some(t) = status.and_then(|st| st.clock_text.as_deref()) { header_clock_measured_width(t, m) }
-        else if status.is_some() && !editing { 0.0 }
-        else { m.header_clock_width };
-    let battery_w = if (!fullscreen && !editing) || (status.is_some_and(|st| st.battery.is_none()) && !editing) { 0.0 }
-        else { size.tile() };
-    let item_metrics: Vec<HeaderMetric> = projected.entries().map(|entry| HeaderMetric {
-        id: entry.id,
-        width: match entry.item {
-            I::MenuLabels => menus_w, I::Workspaces => ws_w,
-            I::DocumentTitle if docs > 1 => HEADER_MULTI_TAB_BASE_WIDTH,
-            I::DocumentTitle => header_single_title_width(&title, m),
-            I::Clock => clock_w, I::Battery => battery_w, _ => size.tile(),
-        },
-    }).collect();
-    let right_inset = layout.titlebar_insets[1].max(window_control_metrics(size).right_inset(chrome));
-    projected.resolve_documents(viewport_width, [layout.titlebar_insets[0], right_inset], &item_metrics, editing, docs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -537,7 +389,6 @@ fn paint_header_into(
     parts: &mut PartTable<HeaderPart>, mount: MountId, out: &mut CapyPaintCtx<'_>, ch: &mut Vec<NodeId>,
     tab_drag: Option<&DocumentTabDragState>,
     tab_strip_rect: &mut Rect,
-    single_tab_rect: &mut Option<(String, Rect)>,
 ) -> Rect {
     use {ApplicationMenu as AM, HeaderItem as I, HeaderPart as P};
     let (f, s, hk) = (ctx.frame(), ctx.state(), ComponentKey::Header);
@@ -546,7 +397,7 @@ fn paint_header_into(
     let projected = layout.header.projected_for(snap.settings.platform);
     let (size, zen, loc) = (geom.size, snap.layout.workspace.zen_mode, &snap.settings.localization);
     let (fullscreen, editing) = (f.chrome.fullscreen || snap.layout.fullscreen, snap.customization.header_editing);
-    let (docs, pill_r, mut union_bounds) = (snap.document.tabs.len().max(1), size.tile() * 0.5, Rect::ZERO);
+    let (pill_r, mut union_bounds) = (size.tile() * 0.5, Rect::ZERO);
     let open_menu = match s.popups.open_menu_key() { Some(AppPopupKey::Application(menu)) => Some(*menu), _ => None };
     let paint_pill = |out: &mut CapyPaintCtx<'_>, b: &mut Rect, cls: CapySurface, r: Rect, sid: u32| {
         *b = b.union(r); out.record_damage(r);
@@ -560,6 +411,7 @@ fn paint_header_into(
         let st = out.interaction_for_owned(&hk, &hit, Some(ZEN_NODE_ID));
         paint_zen_button(out, theme, r, snap.settings.settings.zen_icon.icon(), size.capy_icon() as f32, st, GlassState::new(mode, bd));
         out.shaped_hit(r, ShapeKind::Circle, Radii::uniform(r.width.min(r.height) * 0.5), CursorIcon::Pointer, hit);
+        focus_part(out, mount, &P::ZenButton, true);
         push_a11y(out, ch, ZEN_NODE_ID, || toggle_button("zen-capy", loc.text(MessageId::COMMAND_ZEN_MODE).as_ref(), r, zen, true));
     };
     if !zen {
@@ -574,10 +426,7 @@ fn paint_header_into(
         let r = bounds_to_rect(bar.bounds);
         if !r.is_empty() { paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, r, i as u32); }
     }
-    let current_order: Vec<String> = snap.document.tabs.iter().map(|t| t.id.clone()).collect();
-    let drag_snap = tab_drag.and_then(|d| {
-        d.is_dragging_for_order(&current_order).then(|| d.visual_snapshot())
-    });
+    let drag_snap = tab_drag.and_then(|d| d.visual_for(&snap.document.tabs, f.now_ns));
     for placed in &geom.items {
         let Ok(entry) = projected.entry(placed.id) else { continue };
         let (id, item, rect) = (entry.id, entry.item, bounds_to_rect(placed.bounds));
@@ -590,16 +439,10 @@ fn paint_header_into(
             let cls = if item == I::Workspaces { CapySurface::HeaderWorkspaces } else { CapySurface::HeaderBar };
             paint_pill(out, &mut union_bounds, cls, rect, 100 + id);
         }
-        let item_hit = match item {
-            I::Menu => Some(reg(parts, mount, P::MenuButton(AM::Primary))),
-            I::Settings | I::Fullscreen | I::Tool { .. } => Some(reg(parts, mount, P::Item { id, item })),
-            _ => None,
-        };
         out.with_effect(f.zen_effect, |out| match item {
             I::DocumentTitle => {
                 let tabs = &snap.document.tabs;
                 *tab_strip_rect = rect;
-                *single_tab_rect = (tabs.len() == 1).then(|| (tabs[0].id.clone(), rect));
                 let entries: Vec<_> = tabs.iter().map(|t| DocumentTabEntry {
                     title: t.title.as_str(), active: t.active,
                     modified: t.active && snap.document.document_file.modified, width: t.width, height: t.height,
@@ -607,28 +450,35 @@ fn paint_header_into(
                 let compact = tabs.len() > 1 && DocumentTabs::compact(rect.width, tabs.len());
                 let fallback = loc.text(MessageId::DOCUMENTS_UNTITLED);
                 let drag = drag_snap.as_ref().map(|(src, dx, offsets)| DocumentTabDragVisual { source_index: *src, dragged_x: *dx, offsets });
+                let mut tab_nodes = Vec::new();
                 paint_document_tabs(out, theme, &DocumentTabsSpec { rect, tabs: &entries, compact, fallback_title: fallback.as_ref(), drag },
                     |out, idx, tab_r, close_r| {
                         if compact {
-                            let hit = reg(parts, mount, P::DrawingTabCompact { id });
-                            let st = out.interaction_for_owned(&hk, &hit, None);
-                            if !zen { out.hit_unconditional_cursor(tab_r, CursorIcon::Pointer, hit); }
+                            let p = P::DrawingTabCompact { id };
+                            let st = bind_button(out, parts, mount, &p, tab_r, !zen, true);
+                            if !zen { push_a11y(out, ch, part_node(&p), || popup_button(
+                                "drawing-tabs-compact", loc.text(MessageId::NATIVE_HEADER_DRAWINGS).as_ref(), tab_r)); }
                             return (st, Interaction::NONE);
                         }
-                        let tid = tabs[idx].id.clone();
-                        let tab_hit = reg(parts, mount, P::DrawingTab { id: tid.clone() });
-                        let tab_st = out.interaction_for_owned(&hk, &tab_hit, Some(NodeId(DRAWING_TAB_BASE + idx as u64)));
-                        if !zen { out.hit_unconditional_cursor(tab_r, CursorIcon::Pointer, tab_hit); }
+                        let tab = &tabs[idx];
+                        let tab_st = bind_button(out, parts, mount, &P::DrawingTab { id: tab.id.clone() }, tab_r, !zen, true);
+                        if !zen { bind_drawing_tab_node(out, &mut tab_nodes, tab, entries[idx].modified, tab_r); }
                         let close_st = close_r.map_or(Interaction::NONE, |cr| {
-                            let c_hit = reg(parts, mount, P::DrawingTabClose { id: tid });
-                            let cst = out.interaction_for_owned(&hk, &c_hit, None);
-                            if !zen { out.hit_unconditional_cursor(cr, CursorIcon::Pointer, c_hit); }
-                            cst
+                            let part = P::DrawingTabClose { id: tab.id.clone() };
+                            if !zen { push_a11y(out, &mut tab_nodes, part_node(&part), || labeled_button(
+                                format!("drawing-tab-close-{}", tab.id), format!("{} {}", loc.text(MessageId::COMMON_CLOSE), tab.title), cr)); }
+                            bind_button(out, parts, mount, &part, cr, !zen, true)
                         });
                         (tab_st, close_st)
                     },
                 );
-                if !zen && !tabs.is_empty() && out.declares_a11y() && !ch.contains(&DRAWING_TABS_NODE_ID) { ch.push(DRAWING_TABS_NODE_ID); }
+                if !zen && let [tab] = tabs.as_slice() {
+                    bind_drawing_tab_node(out, &mut tab_nodes, tab, entries[0].modified, rect);
+                }
+                if !tab_nodes.is_empty() {
+                    push_a11y(out, ch, DRAWING_TABS_NODE_ID, || container_node(
+                        Role::TabList, "drawing-tabs", loc.text(MessageId::NATIVE_HEADER_DRAWINGS).as_ref(), ak_rect(rect), tab_nodes));
+                }
             }
             I::MenuLabels => {
                 let compact = geom.compact.contains(&id) || rect.width < m.header_compact_menu_threshold;
@@ -641,9 +491,8 @@ fn paint_header_into(
                     labels: &labels, raw_widths: &raw_w, open_index, compact_open: open_menu == Some(AM::Primary),
                 }, |out, idx_opt, ir| {
                     let menu = idx_opt.map_or(AM::Primary, |idx| AM::ALL[idx]);
-                    let hit = reg(parts, mount, P::MenuButton(menu));
-                    let st = out.interaction_for_owned(&hk, &hit, Some(menu_node_id(menu)));
-                    if !zen { out.hit_unconditional_cursor(ir, CursorIcon::Pointer, hit); push_menu_a11y(out, mount, ch, loc, menu, ir); }
+                    let st = bind_button(out, parts, mount, &P::MenuButton(menu), ir, !zen, true);
+                    if !zen { push_menu_a11y(out, ch, loc, menu, ir); }
                     st
                 });
             }
@@ -663,50 +512,55 @@ fn paint_header_into(
                     active_idx, ready, fallback_title: fallback.as_ref(),
                 }, |out, idx_opt, pr| {
                     let Some(idx) = idx_opt else {
-                        let hit = reg(parts, mount, P::WorkspaceCompact);
-                        let st = out.interaction_for_owned(&hk, &hit, None);
-                        if !zen { out.hit_unconditional_cursor(pr, pointer_cursor(ready), hit); }
+                        let p = P::WorkspaceCompact;
+                        let st = bind_button(out, parts, mount, &p, pr, !zen, ready);
+                        if !zen { push_a11y(out, ch, part_node(&p), || popup_button(
+                            "workspace-switcher-compact", loc.text(MessageId::WORKSPACE_WORKSPACES).as_ref(), pr)); }
                         return st;
                     };
-                    let (c, nid) = (&sw[idx], NodeId(WORKSPACE_SWITCH_BASE + idx as u64));
-                    let hit = reg(parts, mount, P::WorkspaceSwitch { id: c.id.clone() });
-                    let st = out.interaction_for_owned(&hk, &hit, Some(nid));
-                    if !zen {
-                        out.hit_unconditional_cursor(pr, pointer_cursor(ready), hit);
-                        if idx < 100 {
-                            push_a11y(out, ch, nid, || toggle_button(
-                                format!("workspace-switch-{}", c.id), c.name.as_str(), pr, active_ws == Some(c.id.as_str()), ready,
-                            ));
-                        }
-                    }
+                    let c = &sw[idx];
+                    let p = P::WorkspaceSwitch { id: c.id.clone() };
+                    let st = bind_button(out, parts, mount, &p, pr, !zen, ready);
+                    if !zen && idx < 100 { push_a11y(out, ch, part_node(&p), || toggle_button(
+                        format!("workspace-switch-{}", c.id), c.name.as_str(), pr, active_ws == Some(c.id.as_str()), ready)); }
                     st
                 });
             }
             I::Clock => if let Some(t) = f.system_status.clock_text.as_deref().or(editing.then_some("12:00")) {
                 paint_header_clock(out, theme, rect, t);
+                if !zen { push_a11y(out, ch, part_node(&P::Item { id, item }), || {
+                    crate::a11y::label_node("system-clock", t, rect)
+                }); }
             },
             I::Battery => if let Some(b) = f.system_status.battery.or_else(|| editing.then_some(Battery {
                 percent: POLICY_PREVIEW_BATTERY_PERCENT, charging: false, low: false,
             })) {
                 paint_battery_glyph(out, theme, rect, b, size.icon() as f32);
+                if !zen { push_a11y(out, ch, part_node(&P::Item { id, item }), || {
+                    crate::a11y::label_node("system-battery", &format!("{} {}%", item.localized_label(loc), b.percent), rect)
+                }); }
             },
             I::Menu | I::Settings | I::Fullscreen | I::Tool { .. } => {
                 let (icon, enabled, selected, drawer_open, has_variants) = header_tool_state(snap, id, item, f.chrome, open_menu);
-                let state = item_hit.map_or(Interaction::NONE, |h| out.interaction_for_owned(&hk, &h, None))
+                let part = if item == I::Menu { P::MenuButton(AM::Primary) } else { P::Item { id, item } };
+                let st = bind_button(out, parts, mount, &part, rect, !zen, enabled || has_variants)
                     .with(Interaction::SELECTED, selected).with(Interaction::DISABLED, !enabled);
                 paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                    rect, icon, icon_size: size.icon() as f32, state, drawer_open, has_variants,
+                    rect, icon, icon_size: size.icon() as f32, state: st, drawer_open, has_variants,
                 });
+                if !zen {
+                    if item == I::Menu { push_menu_a11y(out, ch, loc, AM::Primary, rect); }
+                    else { push_a11y(out, ch, part_node(&part), || {
+                        let view = snap.header_items.iter().find(|view| view.id == id);
+                        let mut node = toggle_button(format!("header-item-{id}"),
+                            view.map_or_else(|| item.localized_label(loc), |view| view.label.clone()), rect, selected, enabled || has_variants);
+                        if view.is_some_and(|view| view.menu) { node.set_has_popup(HasPopup::Menu); }
+                        node
+                    }); }
+                }
             }
             I::Space | I::Capy => {}
         });
-        let skip_hit = matches!(item, I::Space | I::MenuLabels | I::DocumentTitle | I::Workspaces | I::Clock | I::Battery);
-        if !zen && !skip_hit && item.title_bar_role(docs) != TitleBarRole::TitleBar {
-            let enabled = header_tool_state(snap, id, item, f.chrome, open_menu).1;
-            let hit = item_hit.unwrap_or_else(|| reg(parts, mount, P::Item { id, item }));
-            out.hit_unconditional_cursor(rect, pointer_cursor(enabled), hit);
-            if item == I::Menu { push_menu_a11y(out, mount, ch, loc, AM::Primary, rect); }
-        }
     }
     for (zone, overflow) in geom.overflow.iter().enumerate() {
         let Some(ob) = overflow else { continue };
@@ -715,12 +569,13 @@ fn paint_header_into(
         if !geom.bars.iter().any(|b| b.overflow == Some(zone)) {
             paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect, 200 + zone as u32);
         }
-        let hit = reg(parts, mount, P::Overflow { zone });
-        let st = out.interaction_for_owned(&hk, &hit, None);
+        let p = P::Overflow { zone };
+        let st = bind_button(out, parts, mount, &p, rect, !zen, true);
         out.with_effect(f.zen_effect, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
             rect, icon: HEADER_OVERFLOW_ICON, icon_size: size.icon() as f32, state: st, drawer_open: false, has_variants: false,
         }));
-        if !zen { out.hit_unconditional_cursor(rect, CursorIcon::Pointer, hit); }
+        if !zen { push_a11y(out, ch, part_node(&p), || popup_button(
+            format!("header-overflow-{zone}"), layer_ui::HeaderZone::ALL[zone].overflow_label(loc).as_ref(), rect)); }
     }
     if geom.capy_item.is_none() {
         let zr = bounds_to_rect(geom.zen_button);
@@ -730,70 +585,43 @@ fn paint_header_into(
     union_non_empty(union_bounds, wc)
 }
 
-pub(crate) fn emit_drawing_tabs(
-    ctx: &CapyCtx<'_>, single_fallback: Option<&(String, Rect)>, tree: &mut TreeBuilder<ComponentKey>,
+fn bind_drawing_tab_node(
+    out: &mut CapyPaintCtx<'_>, nodes: &mut Vec<NodeId>, tab: &layer_ui::DocumentTab, modified: bool, rect: Rect,
 ) {
-    let s = ctx.state();
-    let Some(snap) = s.snapshot.as_deref() else { return };
-    let (mut ids, mut bounds) = (Vec::new(), Rect::ZERO);
-    for (idx, t) in snap.document.tabs.iter().take(96).enumerate() {
-        let Some(r) = s.find_header_rect(|p| matches!(p, HeaderPart::DrawingTab { id } if *id == t.id))
-            .or_else(|| single_fallback.and_then(|(sid, r)| (*sid == t.id).then_some(*r)))
-        else { continue };
-        let tid = NodeId(DRAWING_TAB_BASE + idx as u64);
-        let name = if t.active && snap.document.document_file.modified { format!("• {}", t.title) } else { t.title.clone() };
-        if tree.push_node(tid, labeled_tab(format!("drawing-tab-{}", t.id), name, ak_rect(r))) {
-            ids.push(tid); bounds = union_non_empty(bounds, r);
-        }
-    }
-    if !ids.is_empty() {
-        let label = snap.settings.localization.text(MessageId::NATIVE_HEADER_DRAWINGS);
-        tree.push_node(DRAWING_TABS_NODE_ID, container_node(Role::TabList, "drawing-tabs", label.as_ref(), ak_rect(bounds), ids));
-    }
+    push_a11y(out, nodes, crate::a11y::drawing_tab_node_id(&tab.id), || {
+        let name = if modified { format!("• {}", tab.title) } else { tab.title.clone() };
+        labeled_tab(format!("drawing-tab-{}", tab.id), name, ak_rect(rect))
+    });
 }
 pub(crate) fn window_title(snap: Option<&UiSnapshot>, loc: &Localizer) -> String {
     let app = layer_ui::bootstrap_view(loc).app_name;
     let Some(snap) = snap else { return app.to_string() };
-    snap.document.tabs.iter().find(|t| t.active).or_else(|| snap.document.tabs.first())
-        .map_or_else(|| app.to_string(), |t| {
-            let mark = if snap.document.document_file.modified { "• " } else { "" };
-            format!("{mark}{} · {app}", t.title)
-        })
+    layer_ui::format_window_title(&snap.document.tabs, snap.document.document_file.modified, app.as_ref())
 }
 pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
-    use {ApplicationMenu as AM, HeaderPart as P};
     if req.action != Action::Click { return None; }
     let (s, node) = (ctx.state(), req.target_node);
-    if node == ZEN_NODE_ID { return Some(action_update(UiAction::Invoke { command: CommandId::ZenMode })); }
     if let Some(resp) = WINDOW_CONTROL_A11Y.accessibility_action(
-        req, |b| s.find_header_rect(|p| matches!(p, P::WindowControl(x) if *x == b)).is_some(), AppIntent::Window,
+        req, |b| s.find_header_rect(|p| matches!(p, HeaderPart::WindowControl(x) if *x == b)).is_some(), AppIntent::Window,
     ) { return Some(resp); }
-    if let Some(idx) = index_in_range(node, HEADER_MENU_BASE, 16) {
-        let menu = AM::ALL.get(idx).copied().or((idx == 8).then_some(AM::Primary));
-        if let Some(menu) = menu && let Some(anchor) = s.find_header_rect(|p| matches!(p, P::MenuButton(m) if *m == menu)) {
-            let opener = s.parts.header_mount().map(|m| (m, Some(node)));
-            return Some(Update::intent(AppIntent::OpenAppMenu { menu, anchor, opener }));
-        }
-        return Some(Update::ignored());
+    if let Some((rect, hit, part)) = s.hits.iter().find_map(|(r, h)| {
+        let p = s.parts.header(*h)?;
+        (part_node(&p) == node).then_some((*r, *h, p))
+    }) {
+        return Some(control_intent(s, &part, hit, rect).map_or_else(Update::ignored, Update::intent));
     }
-    if let Some(idx) = index_in_range(node, DRAWING_TAB_BASE, 100) {
-        let mut r = Update::consumed();
-        if let Some(t) = s.snapshot.as_deref().and_then(|sn| sn.document.tabs.get(idx)) {
-            r.push_intent(AppIntent::SelectDrawingTab(t.id.clone()));
-        }
-        return Some(r);
-    }
-    if let Some(idx) = index_in_range(node, WORKSPACE_SWITCH_BASE, 100) {
-        let action = s.snapshot.as_deref().and_then(|sn| sn.layout.workspace_switcher.get(idx))
-            .map(|c| UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id: c.id.clone() } });
-        return Some(maybe_action_update(action));
-    }
-    None
+    let snap = s.snapshot.as_deref()?;
+    let [tab] = snap.document.tabs.as_slice() else { return None };
+    (crate::a11y::drawing_tab_node_id(&tab.id) == node)
+        .then(|| Update::intent(AppIntent::SelectDrawingTab(tab.id.clone())))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use crate::host::SystemStatus;
+    use layer_ui_kit::CAPY_METRICS;
     use crate::TargetQuery;
     use crate::host::{AppOutputOp, WorkspaceHost};
     use ctk::{PressAuthority, PressGrant};
@@ -920,13 +748,21 @@ mod tests {
         let _ = host.dispatch_pointer(down);
         let drag_to = [tab2.x + tab2.width * 0.75, t1_pt[1]];
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, drag_to, [1400.0, 800.0], 6_000));
-        let reorder_out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, drag_to, [1400.0, 800.0], 7_000));
+        let moving = host.build_scene([1400.0, 800.0], 1.0, Some(true), 6_000);
+        assert!(moving.animating);
+        let mid_ns = 6_000 + TAB_SLIDE_DURATION_NS / 2;
+        let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), mid_ns);
+        let mid = host.build_accessibility_tree();
+        let tab2_now = mid.nodes.iter().find(|(_, n)| n.author_id() == Some("drawing-tab-tab-2")).unwrap().1.bounds().unwrap();
+        assert!((tab2_now.x0 - f64::from(tab2.x)).abs() > 1.0);
+        let reorder_out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, drag_to, [1400.0, 800.0], mid_ns + 1_000));
         assert!(reorder_out.ops.iter().any(|op| matches!(op, AppOutputOp::ReorderDrawingTab { id, before_id } if id == "tab-1" && before_id.as_deref() == Some("tab-3"))));
 
-        let v_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, t1_pt, [1400.0, 800.0], 8_000)
+        let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), mid_ns + 2_000);
+        let v_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, t1_pt, [1400.0, 800.0], mid_ns + 3_000)
             .with_press_grant(Some(grant(3)));
         let _ = host.dispatch_pointer(v_down);
-        let v_out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [t1_pt[0], t1_pt[1] + 16.0], [1400.0, 800.0], 9_000));
+        let v_out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [t1_pt[0], t1_pt[1] + 16.0], [1400.0, 800.0], mid_ns + 4_000));
         assert!(v_out.ops.iter().any(|op| matches!(op, AppOutputOp::Window(WindowCommand::StartMove(_)))));
     }
 
@@ -946,21 +782,192 @@ mod tests {
     }
 
     #[test]
-    fn menu_bar_hover_switches_between_open_application_menus() {
+    fn menu_bar_hover_switches_and_restores_the_visible_opener_after_escape() {
         let (mut host, _) = make_host_with_tabs(1);
         let file_r = host.target_rect(TargetQuery::Menu(ApplicationMenu::File)).unwrap();
         let edit_r = host.target_rect(TargetQuery::Menu(ApplicationMenu::Edit)).unwrap();
+        host.set_focused_a11y_node_keyboard(Some(menu_node_id(ApplicationMenu::File)));
+        let key = |keysym| ctk::KeyPress { keysym, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
+        let opened = host.key_event(&key(ctk::text_edit::KEYSYM_RETURN), 2_000);
+        assert!(opened.popup_changed);
+        assert!(matches!(host.active_menu_popup().map(|m| &m.kind), Some(ctk::PopupKind::Menu { menu: AppPopupKey::Application(ApplicationMenu::File), .. })));
+        let painted = |scene: &crate::BuiltScene, r: Rect| scene.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+            DrawCmd::QuadSdf { rect, fill, .. } if (rect.x-r.x).abs() < 0.01 && (rect.y-r.y).abs() < 0.01
+                && (rect.width-r.width).abs() < 0.01 && (rect.height-r.height).abs() < 0.01 && fill[3] > 0.12));
+        let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), 3_000);
+        let before = host.build_scene([1400.0, 800.0], 1.0, Some(true), 1_000_000_000);
+        assert!(painted(&before, file_r));
+        assert!(!painted(&before, edit_r));
+        let hover = host.pointer_hover(Some([edit_r.x + edit_r.width * 0.5, edit_r.y + edit_r.height * 0.5]), 1_000_001_000);
+        assert!(hover.popup_changed && hover.needs_rebuild);
         assert!(edit_r.x > file_r.x);
-        assert!(should_hover_switch_menu(ApplicationMenu::File, ApplicationMenu::Edit));
-        assert!(!should_hover_switch_menu(ApplicationMenu::File, ApplicationMenu::File));
-        assert!(!should_hover_switch_menu(ApplicationMenu::Primary, ApplicationMenu::Edit));
-        assert!(!should_hover_switch_menu(ApplicationMenu::File, ApplicationMenu::Primary));
-        assert!(host.open_menu_popup(ApplicationMenu::File, file_r, 1_000));
-        assert!(host.open_menu_popup(ApplicationMenu::Edit, edit_r, 2_000));
-        assert!(matches!(
-            host.active_menu_popup().map(|m| &m.kind),
-            Some(ctk::PopupKind::Menu { menu: AppPopupKey::Application(ApplicationMenu::Edit), .. })
-        ));
+        assert!(matches!(host.active_menu_popup().map(|m| &m.kind), Some(ctk::PopupKind::Menu { menu: AppPopupKey::Application(ApplicationMenu::Edit), .. })));
+        let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), 1_000_002_000);
+        let after = host.build_scene([1400.0, 800.0], 1.0, Some(true), 2_000_000_000);
+        assert!(!painted(&after, file_r));
+        assert!(painted(&after, edit_r));
+        let closed = host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE), 2_000_001_000);
+        assert!(closed.popup_changed);
+        assert_eq!(host.focused_a11y_node(), Some(menu_node_id(ApplicationMenu::Edit)));
+        assert!(host.active_menu_popup().is_none());
+    }
+
+    #[test]
+    fn compact_workspace_and_overflow_publish_their_actual_menu_actions() {
+        let mut session = make_session();
+        for _ in 0..8 {
+            session.dispatch(layer_ui::HeaderAction::Add { zone: HeaderZone::Right, before: None,
+                item: HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::FitCanvas } },
+            }.action()).unwrap();
+        }
+        let mut snap = snapshot_of(&mut session);
+        let layout = Arc::make_mut(&mut snap.layout);
+        layout.workspace_ready = true;
+        layout.workspace_id = Some("first".into());
+        layout.workspace_switcher = vec![
+            layer_ui::WorkspaceChoice { id: "first".into(), name: "First workspace".into() },
+            layer_ui::WorkspaceChoice { id: "second".into(), name: "Second workspace".into() },
+        ];
+        snap.workspace_switcher_menu = Some(Arc::new(layer_ui::ContextMenu {
+            title: "Workspaces".into(),
+            sections: vec![layout.workspace_switcher.iter().map(|choice| layer_ui::ContextMenuItem::command(
+                choice.name.clone(), UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id: choice.id.clone() } })).collect()],
+        }));
+        let snap = Arc::new(snap);
+        let geom = resolve_header_geometry(&snap, 480.0);
+        let zone = geom.hidden.iter().position(|ids| ids.iter().any(|id| {
+            snap.layout.workspace.layout.header.entry(*id).is_ok_and(|e| matches!(e.item, HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::FitCanvas } }))
+        })).expect("hidden fit tool");
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(Arc::clone(&snap), 0);
+        let _ = host.build_scene([480.0, 800.0], 1.0, Some(true), 10_000);
+        let ov = part_node(&HeaderPart::Overflow { zone });
+        let clicked = host.apply_accessibility_action(ActionRequest {
+            action: Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: ov, data: None,
+        }, 11_000);
+        assert!(clicked.popup_changed);
+        let popup = host.active_menu_popup().expect("overflow popup");
+        assert!(matches!(&popup.kind, ctk::PopupKind::Menu { menu: AppPopupKey::HeaderOverflow { zone: actual }, .. } if *actual == zone));
+        let hidden = popup.items.iter().find(|item| item.enabled && matches!(&item.action, Some(UiAction::ActivateHeaderItem { id })
+            if snap.layout.workspace.layout.header.entry(*id).is_ok_and(|e| matches!(e.item, HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::FitCanvas } })))).expect("enabled hidden fit command");
+        let rect = hidden.rect;
+        let selected = host.popup_pointer_click([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]);
+        let action = selected.actions().into_iter().next().expect("hidden header activation");
+        session.dispatch(action).unwrap();
+        assert!(host.active_menu_popup().is_none());
+        let (key, menu) = header_popup(&snap, Some(&geom), &HeaderPart::WorkspaceCompact).unwrap();
+        assert_eq!(key, AppPopupKey::WorkspaceSwitcher);
+        assert!(menu.sections.iter().flatten().any(|item| matches!(&item.action,
+            Some(UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id } }) if id == "second")));
+    }
+
+    #[test]
+    fn compact_workspace_toggle_keeps_open_and_refreshes_the_shared_action() {
+        let mut session = make_session();
+        let mut snap = snapshot_of(&mut session);
+        let layout = Arc::make_mut(&mut snap.layout);
+        layout.workspace_ready = true;
+        layout.workspace_switcher = (0..6).map(|i| layer_ui::WorkspaceChoice {
+            id: format!("ws-{i}"), name: format!("Long workspace name {i}"),
+        }).collect();
+        layout.workspace_id = Some("ws-0".into());
+        let ws_id = layout.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Workspaces).unwrap().id;
+        let menu = |visible: bool| layer_ui::ContextMenu {
+            title: "Workspaces".into(),
+            sections: vec![vec![layer_ui::ContextMenuItem {
+                selected: Some(!visible),
+                ..layer_ui::ContextMenuItem::command("Long workspace name 1", UiAction::WorkspaceManager {
+                    command: WorkspaceCommand::ShowInSwitcher { id: "ws-1".into(), visible }
+                })
+            }]],
+        };
+        snap.workspace_switcher_menu = Some(Arc::new(menu(true)));
+        let width = (500..1400).step_by(20).map(|w| w as f32).find(|w| {
+            let geom = resolve_header_geometry(&snap, *w);
+            geom.compact.contains(&ws_id) && geom.items.iter().any(|item| item.id == ws_id)
+        }).expect("compact workspace remains visible");
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.update_snapshot(Arc::new(snap.clone()), 0);
+        let _ = host.build_scene([width, 800.0], 1.0, Some(false), 1_000);
+        let clicked = host.apply_accessibility_action(ActionRequest {
+            action: Action::Click, target_tree: accesskit::TreeId::ROOT,
+            target_node: part_node(&HeaderPart::WorkspaceCompact), data: None,
+        }, 2_000);
+        assert!(clicked.popup_changed);
+        let item = host.active_menu_popup().unwrap().items[0].rect;
+        let point = [item.x + item.width * 0.5, item.y + item.height * 0.5];
+        let out = host.popup_pointer_click(point);
+        assert!(out.actions().iter().any(|a| matches!(a, UiAction::WorkspaceManager {
+            command: WorkspaceCommand::ShowInSwitcher { visible: true, .. }
+        })));
+        assert!(host.active_menu_popup().is_some());
+        snap.workspace_switcher_menu = Some(Arc::new(menu(false)));
+        host.update_snapshot(Arc::new(snap), 3_000);
+        assert_eq!(host.active_menu_popup().unwrap().items[0].selected, Some(true));
+        let out = host.popup_pointer_click(point);
+        assert!(out.actions().iter().any(|a| matches!(a, UiAction::WorkspaceManager {
+            command: WorkspaceCommand::ShowInSwitcher { visible: false, .. }
+        })));
+    }
+
+    #[test]
+    fn compact_document_selector_selects_and_closes_the_stable_drawing_id() {
+        let mut session = make_session();
+        let mut snap = snapshot_of(&mut session);
+        let labels: Vec<_> = (1..=10).map(|id| layer_ui::DocumentTabLabel {
+            id, title: format!("Drawing {id}"), location: String::new(), uri: None, export_uri: None, modified: id == 1,
+        }).collect();
+        Arc::make_mut(&mut snap.document).tabs = labels.iter().map(|label| DocumentTab {
+            id: label.id.to_string(), title: label.title.clone(), active: label.id == 1, width: 1024, height: 768,
+        }).collect();
+        snap.drawing_selector_menu = Some(Arc::new(layer_ui::DrawingSelector::new(
+            &labels, 1, &session.command(CommandId::NewDocument), session.localization(),
+        ).context_menu()));
+        let id = snap.layout.workspace.layout.header.entries().find(|e| e.item == HeaderItem::DocumentTitle).unwrap().id;
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.update_snapshot(Arc::new(snap), 0);
+        let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), 1000);
+        let request = || ActionRequest { action: Action::Click, target_tree: accesskit::TreeId::ROOT,
+            target_node: part_node(&HeaderPart::DrawingTabCompact { id }), data: None };
+        for close in [false, true] {
+            assert!(host.apply_accessibility_action(request(), 2000).popup_changed);
+            let popup = host.active_menu_popup().unwrap();
+            assert!(matches!(&popup.kind, ctk::PopupKind::Menu { menu: AppPopupKey::DrawingSelector, .. }));
+            let row = popup.items.iter().find(|r| matches!(r.action, Some(UiAction::Phone {
+                action: layer_ui::PhoneAction::Drawing { id: 2, close: value }
+            }) if value == close)).unwrap().rect;
+            let out = host.popup_pointer_click([row.x + row.width * 0.5, row.y + row.height * 0.5]);
+            assert!(out.ops.iter().any(|op| match op {
+                AppOutputOp::CloseDrawingTab(id) => close && id == "2",
+                AppOutputOp::SelectDrawingTab(id) => !close && id == "2",
+                _ => false,
+            }));
+        }
+    }
+
+    #[test]
+    fn header_projection_changes_invalidate_once_without_per_frame_snapshot_hashing() {
+        let mut session = make_session();
+        session.dispatch(layer_ui::HeaderAction::Add {
+            zone: HeaderZone::Right, before: None,
+            item: HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } },
+        }.action()).unwrap();
+        let first = snapshot_of(&mut session);
+        let mut generations = crate::retained::StateGenerations::new();
+        generations.update_from_snapshot(None, &first);
+        let unchanged_stamp = generations.stamp(CHROME_DEP_HEADER);
+        let mut identical = first.clone();
+        identical.header_items = first.header_items.to_vec().into();
+        generations.update_from_snapshot(Some(&first), &identical);
+        assert_eq!(generations.stamp(CHROME_DEP_HEADER), unchanged_stamp);
+
+        let change = session.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+        let next = identical.publish_session(&mut session, change, 1);
+        assert_ne!(identical.header_items, next.header_items);
+        generations.update_from_snapshot(Some(&identical), &next);
+        assert_ne!(generations.stamp(CHROME_DEP_HEADER), unchanged_stamp);
     }
 
     #[test]

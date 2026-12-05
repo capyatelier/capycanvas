@@ -308,6 +308,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.finger.device = previous.finger.device;
         self.system_theme = previous.system_theme;
         self.system_accent = previous.system_accent;
+        self.state.high_contrast = previous.state.high_contrast;
+        if self.state.reduced_motion != previous.state.reduced_motion {
+            self.set_reduced_motion(previous.state.reduced_motion)?;
+        }
         self.state.workspace = previous.state.workspace.clone();
         self.state.phone = PhoneState { menu: false, menu_navigation: Default::default(), capy_drag: false, slider: None, ..previous.state.phone.clone() };
         self.state.workspace_ready = previous.state.workspace_ready;
@@ -1031,6 +1035,27 @@ mod tests {
         assert!(session.state().document_file.close_ready);
         assert!(session.rendering_suspended());
         assert!(session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).is_err());
+    }
+
+    #[test]
+    fn window_motion_and_contrast_follow_fresh_and_parked_drawings() {
+        for platform in Platform::ALL {
+            let mut first = UiSession::blank(Recorder::default(), [800, 600], platform).unwrap();
+            let mut next = UiSession::blank(Recorder::default(), [800, 600], platform).unwrap();
+            first.dispatch(UiAction::SystemMotionChanged { reduced: true }).unwrap();
+            first.dispatch(UiAction::SystemContrastChanged { high_contrast: true }).unwrap();
+            let change = next.inherit_window_state(&first).unwrap();
+            let fresh = crate::UiSnapshot::from_state(next.state(), change, 0);
+            assert!(fresh.settings.reduced_motion && fresh.settings.high_contrast, "{platform:?}");
+
+            first.frame(0, 0).unwrap();
+            first.park_document().unwrap();
+            next.dispatch(UiAction::SystemMotionChanged { reduced: false }).unwrap();
+            next.dispatch(UiAction::SystemContrastChanged { high_contrast: false }).unwrap();
+            let change = first.inherit_window_state(&next).unwrap();
+            let restored = fresh.publish_session(&mut first, change, 1);
+            assert!(!restored.settings.reduced_motion && !restored.settings.high_contrast, "{platform:?}");
+        }
     }
 
     #[test]

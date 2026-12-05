@@ -973,6 +973,7 @@ pub struct HostRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostRequestKind {
     ColorSlot { slot: crate::ColorSlot, library: bool },
+    PropertyColor { target: crate::PropertyColorTarget, color: layer_core::color::RgbColor, opaque: bool },
     AdjacentDrawing { forward: bool },
     Drawings,
     SelectDrawing { id: u64, close: bool },

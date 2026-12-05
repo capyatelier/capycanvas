@@ -50,6 +50,7 @@ pub const WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID: NodeId = NodeId(80_101);
 pub const WORKSPACE_CLOSE_DISCARD_NODE_ID: NodeId = NodeId(80_102);
 pub const HOST_ALERT_NODE_ID: NodeId = NodeId(80_200);
 
+pub fn drawing_tab_node_id(id: &str) -> NodeId { keyed_node(DRAWING_TAB_BASE, id) }
 pub fn slider_node_id(panel: Panel, id: &crate::SliderId) -> NodeId { keyed_node(SLIDER_BASE, (panel, id)) }
 pub fn slider_input_node_id(panel: Panel, id: &crate::SliderId) -> NodeId { keyed_node(SLIDER_INPUT_BASE, (panel, id)) }
 pub fn toolbar_tile_node_id(panel: Panel, tile_id: u32) -> NodeId { keyed_node(TOOLBAR_TILE_BASE, (panel, tile_id)) }
@@ -63,9 +64,6 @@ pub fn layer_visibility_node_id(mount: MountId, doc: Option<&str>, id: u64) -> N
 pub(crate) fn command_id_slug(command: CommandId) -> String { slugify_camel(&format!("{command:?}")) }
 pub(crate) fn panel_slug(panel: Panel) -> String { String::from(panel) }
 pub(crate) fn action_update(action: UiAction) -> Update<AppIntent> { Update::intent(AppIntent::Ui(action)) }
-pub(crate) fn maybe_action_update(action: Option<UiAction>) -> Update<AppIntent> {
-    action.map(action_update).unwrap_or_else(Update::ignored)
-}
 
 pub(crate) fn new_tree_builder(state: &HostState) -> (TreeBuilder<ComponentKey>, Node) {
     let (loc, vp_rect) = (state.localizer(), viewport_ak_rect(state.last_viewport));

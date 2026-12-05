@@ -657,3 +657,56 @@ fn drawing_activation_rebuilds_layer_menu_actions_with_the_current_epoch() {
     let count = next.state.layers.len(); next.dispatch(action).unwrap();
     assert_eq!(next.state.layers.len(), count + 1);
 }
+
+#[test]
+fn property_color_request_preserves_value_and_rejects_stale_accept() {
+    let (mut session, _) = filters();
+    session.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "solid_color".into() } }).unwrap();
+    let view = &session.state.layer_properties;
+    let field = view.controls.iter().find(|c| matches!(c.kind, PropertyKind::Color { .. })).unwrap();
+    let original = field.value.clone();
+    let target = crate::PropertyColorTarget {
+        document_epoch: session.state.document_file.epoch, property_epoch: view.epoch,
+        layer: view.layer.unwrap(), key: field.key.clone(),
+    };
+    session.dispatch(UiAction::PropertyColorMenu { target: target.clone() }).unwrap();
+    assert!(session.state.requests.iter().any(|r| matches!(&r.kind, crate::HostRequestKind::PropertyColor { target: actual, .. } if actual == &target)));
+    assert_eq!(session.state.layer_properties.controls.iter().find(|c| c.key == target.key).unwrap().value, original);
+    let mut stale = target.clone();
+    stale.document_epoch += 1;
+    let changed = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.25, 0.5, 0.75, 1.0]).unwrap();
+    session.dispatch(UiAction::PropertyColorValue { target: stale, color: changed }).unwrap();
+    assert_eq!(session.state.layer_properties.controls.iter().find(|c| c.key == target.key).unwrap().value, original);
+    session.dispatch(UiAction::PropertyColorValue { target: target.clone(), color: changed }).unwrap();
+    assert_eq!(session.state.layer_properties.controls.iter().find(|c| c.key == target.key).unwrap().value, layer_core::EffectValue::Color(changed));
+}
+
+#[test]
+fn unselected_row_context_menu_targets_only_that_row() {
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::AddLayer);
+    invoke(&mut s, CommandId::AddLayer);
+    let current = s.state.layer_tools.editing_layer.as_ref().unwrap().id;
+    let other = s.state.layers.iter().find(|l| l.id != current && l.can_rename && l.paper.is_none()).unwrap().id;
+    s.dispatch(UiAction::Layer { action: LayerAction::ToggleSelection { id: other } }).unwrap();
+    assert!(s.selected_layers().len() > 1);
+    let target = s.state.layers.iter().find(|l| l.id != current && l.id != other && l.can_rename && l.paper.is_none()).unwrap().id;
+    let row_actions = |menu: &ContextMenu| menu.sections.iter().flatten().filter_map(|item| item.action.clone()).collect::<Vec<_>>();
+    let single = s.layer_menu(target, false).unwrap();
+    let actions = row_actions(&single);
+    assert!(actions.contains(&UiAction::Layer { action: LayerAction::Delete { id: target } }));
+    assert!(!actions.contains(&UiAction::Layer { action: LayerAction::DeleteSelected }));
+    let epoch = s.state.document_file.epoch;
+    let target = crate::LayerContextTarget { document_epoch: epoch, layer: target, mask: false };
+    let before = crate::UiSnapshot::from_state(s.state(), UiChange { regions: regions::ALL, revision: s.state.revision, ..Default::default() }, 0);
+    let change = s.dispatch(UiAction::LayerContextMenu { request: 7, target }).unwrap();
+    let after = before.publish_session(&mut s, change, 7);
+    let receipt = after.layer_context_receipt.unwrap();
+    assert_eq!(receipt.target, target);
+    assert_eq!(receipt.request, 7);
+    assert_eq!(s.state.layer_tools.editing_layer.as_ref().unwrap().id, target.layer);
+    assert!(row_actions(&receipt.menu).contains(&UiAction::Layer { action: LayerAction::Delete { id: target.layer } }));
+    let stale = crate::LayerContextTarget { document_epoch: epoch.wrapping_add(1), ..target };
+    s.dispatch(UiAction::LayerContextMenu { request: 8, target: stale }).unwrap();
+    assert!(s.layer_context_receipt.is_none());
+}

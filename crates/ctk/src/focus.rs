@@ -194,6 +194,12 @@ impl FocusManager {
         id
     }
 
+    pub fn replace_scope_opener(&mut self, kind: FocusScopeKind, opener: Option<(MountId, NodeId)>) {
+        if let Some(scope) = self.scopes.iter_mut().rev().find(|scope| scope.kind == kind) {
+            scope.opener = opener;
+        }
+    }
+
     pub fn pop_scope<K: Eq + Hash + Clone>(
         &mut self,
         kind: FocusScopeKind,

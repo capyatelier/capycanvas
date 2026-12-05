@@ -140,11 +140,11 @@ mod tests {
         assert!(!state.maximized);
         assert_eq!(state.logical_size, [1100, 760]);
 
-        let (closed, serial, size) = state.open_popup(PopupSlot::Tooltip, 1, [120, 32], 100);
+        let (closed, serial, size) = state.open_popup(PopupSlot::Tooltip, 1, [0.0, 0.0], [120, 32], 100);
         assert!(closed.is_empty());
         assert!(serial > 0);
         assert_eq!(size, [120, 32]);
-        let (closed, _, _) = state.open_popup(PopupSlot::Menu, 2, [220, 300], 200);
+        let (closed, _, _) = state.open_popup(PopupSlot::Menu, 2, [0.0, 0.0], [220, 300], 200);
         assert_eq!(closed, vec![(PopupSlot::Tooltip, 1)]);
         assert!(state.popup(PopupSlot::Tooltip).is_none());
         assert_eq!(state.popup(PopupSlot::Menu).unwrap().generation, 2);

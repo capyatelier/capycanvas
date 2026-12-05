@@ -66,7 +66,7 @@ pub enum AppIntent {
         anchor: Rect,
         opener: Option<(MountId, Option<NodeId>)>,
     },
-    ActivatePopupItem(usize),
+    OpenContextMenu { key: crate::AppPopupKey, model: layer_ui::ContextMenu, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
     CloseActivePopup,
 }
 

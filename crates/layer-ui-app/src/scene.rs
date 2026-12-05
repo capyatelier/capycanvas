@@ -40,6 +40,12 @@ pub(crate) enum CapyComponent {
 }
 
 impl CapyComponent {
+    pub(crate) fn has_active_slide(&self) -> bool {
+        match self {
+            Self::Header(h) => h.has_active_slide(),
+            _ => false,
+        }
+    }
     pub(crate) fn from_key(key: &ComponentKey) -> Self {
         use ComponentKey as K;
         match *key {
@@ -114,7 +120,6 @@ impl Component for CapyComponent {
     }
     fn accessibility(&self, ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
         match self {
-            Self::Header(h) => header::emit_drawing_tabs(ctx, h.single_tab_rect(), tree),
             Self::Group(g) => a11y::panels::emit_group(g.id, ctx, tree),
             Self::Drawer(d) => a11y::panels::emit_drawer(d.id, ctx, tree),
             Self::Canvas => a11y::canvas::emit(ctx, tree),
@@ -134,6 +139,20 @@ impl Component for CapyComponent {
         match (self, input) {
             (Self::Header(h), I::Pointer(ev, inter)) => {
                 h.handle_pointer(ctx, hit_target, hit_rect, ev, inter)
+            }
+            (Self::Header(_), I::Key(key)) if key.modifiers == ctk::KeyModifiers::default()
+                && matches!(key.keysym, ctk::text_edit::KEYSYM_SPACE | ctk::text_edit::KEYSYM_RETURN | ctk::text_edit::KEYSYM_KP_ENTER) => {
+                let Some(node) = ctx.focused() else { return Update::ignored() };
+                header::accessibility_action(ctx, &ActionRequest {
+                    action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,
+                }).unwrap_or_else(Update::ignored)
+            }
+            (Self::Canvas, I::Key(key)) if key.modifiers == ctk::KeyModifiers::default()
+                && matches!(key.keysym, ctk::text_edit::KEYSYM_SPACE | ctk::text_edit::KEYSYM_RETURN | ctk::text_edit::KEYSYM_KP_ENTER) => {
+                let Some(node) = ctx.focused() else { return Update::ignored() };
+                a11y::canvas::action(ctx, &ActionRequest {
+                    action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,
+                }).unwrap_or_else(Update::ignored)
             }
             (Self::CollapsedColumn(_), I::Pointer(ev, _)) => {
                 workspace::handle_collapsed_column_pointer(ctx.state(), down_hit, ev)
@@ -323,8 +342,9 @@ pub(crate) fn update_snapshot(
         close_menu_in(components, state, now_ns, &mut out);
     }
 
-    state.snapshot = Some(next);
-    snap_changed || reconciled || panels_rec || stale
+    let previous = state.snapshot.replace(next);
+    let refreshed = !stale && crate::overlays::refresh_active_menu(state, previous.as_deref());
+    snap_changed || reconciled || panels_rec || stale || refreshed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -335,6 +355,7 @@ pub(crate) fn build_scene_inner(
 ) -> BuiltScene {
     let (viewport, scale) = ([viewport[0].max(1.0), viewport[1].max(1.0)], scale.max(0.5));
     (state.last_viewport, state.last_scale) = (viewport, scale);
+    state.popups.set_viewport(Rect::new(0.0, 0.0, viewport[0], viewport[1]));
     let chrome = state.window_chrome.chrome();
     let window_control_states = state.window_control_states(components);
     let mut assembly =
@@ -514,6 +535,17 @@ pub(crate) fn build_scene_inner(
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
     let (mut actions, mut effects) = (Vec::new(), Vec::new());
+    let bar_measure_key = state.generations.stamp_with(
+        crate::retained::CHROME_DEP_CANVAS_BAR | crate::retained::CHROME_DEP_THEME, snapshot.is_some());
+    if bar_measure_key != state.canvas_bar_measure_key {
+        let measure = snapshot.as_deref().and_then(|snap| snap.canvas_bar.as_ref().as_ref()
+            .map(|bar| layer_ui_kit::components::header::canvas_bar_measure(bar, &theme)));
+        if measure != state.last_canvas_bar_measure {
+            if let Some(measure) = &measure { actions.push(layer_ui::UiAction::MeasureCanvasBar { measure: measure.clone() }); }
+            state.last_canvas_bar_measure = measure;
+        }
+        state.canvas_bar_measure_key = bar_measure_key;
+    }
     for op in unmount_out.ops {
         match op {
             ctk::UpdateOp::Intent(AppIntent::Ui(a)) => actions.push(a),
@@ -528,7 +560,7 @@ pub(crate) fn build_scene_inner(
         motion: state.motion.clone(), zen_effect, requested_thumbnails, requested_brush_swatches,
         requested_waveform, navigator_overviews,
         property_nodes, a11y_changed: motion_settled || unmount_out.a11y_changed,
-        animating: components.has_active_transitions(), actions, effects,
+        animating: components.has_active_transitions() || components.iter().any(CapyComponent::has_active_slide), actions, effects,
     }
 }
 

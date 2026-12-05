@@ -10,11 +10,33 @@ pub use layer_ui_owner::app;
 
 struct LinuxHostServices;
 
+fn portal_clock_preference() -> Option<String> {
+    let connection = zbus::blocking::connection::Builder::session().ok()?
+        .method_timeout(std::time::Duration::from_secs(3)).build().ok()?;
+    let settings = zbus::blocking::Proxy::new(
+        &connection, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings",
+    ).ok()?;
+    let value: zbus::zvariant::OwnedValue =
+        settings.call("ReadOne", &("org.gnome.desktop.interface", "clock-format")).ok()?;
+    let preference: &str = (&value).try_into().ok()?;
+    matches!(preference, "12h" | "24h").then(|| preference.to_owned())
+}
+
 impl HostServices for LinuxHostServices {
     fn init_process(&self) {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         layer_linux_common::heap::cap_arenas();
         layer_linux_common::storage::clear_temporary_files();
+    }
+
+    fn system_status(&self) -> Option<(layer_ui_owner::SystemStatus, std::time::Duration)> {
+        let preference = portal_clock_preference();
+        let (clock, delay) = layer_linux_common::system_status::local_clock(preference.as_deref())?;
+        Some((layer_ui_owner::SystemStatus {
+            clock_text: Some(clock),
+            battery: layer_linux_common::system_status::power::read(Path::new("/sys/class/power_supply")),
+        }, delay))
     }
 
     fn canvas_platform(&self) -> layer_linux_common::canvas::CanvasPlatform {

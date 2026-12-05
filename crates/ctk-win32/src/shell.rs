@@ -52,23 +52,23 @@ use windows::Win32::UI::Input::Pointer::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW,
-    DefWindowProcW, DestroyCursor, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA,
-    GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT,
+    DefWindowProcW, DestroyCursor, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GWL_STYLE,
+    GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT,
     HTTOP, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
     PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PostMessageW,
     PostQuitMessage, RegisterClassExW, SC_KEYMENU, SM_CXCURSOR, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
     SM_CYSIZEFRAME, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
+    WM_SYSKEYUP, WNDCLASSEXW, WINDOWPLACEMENT, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -776,6 +776,66 @@ struct ActivePopupRect {
     rect_logical: [f32; 4],
 }
 
+#[derive(Clone, Copy)]
+struct FullscreenRestore {
+    style: u32,
+    placement: WINDOWPLACEMENT,
+}
+
+fn window_style(hwnd: HWND) -> u32 {
+    (unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) }) as u32
+}
+
+fn fullscreen_style(style: u32) -> bool {
+    style & WS_POPUP.0 != 0 && style & WS_OVERLAPPEDWINDOW.0 == 0
+}
+
+fn set_window_style(hwnd: HWND, style: u32) -> windows::core::Result<()> {
+    if unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize) } == 0 {
+        return Err(windows::core::Error::from_thread());
+    }
+    Ok(())
+}
+
+impl FullscreenRestore {
+    fn enter(hwnd: HWND) -> windows::core::Result<Self> {
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowPlacement(hwnd, &mut placement)?; }
+        let style = window_style(hwnd);
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            return Err(windows::core::Error::from_thread());
+        }
+        let restore = Self { style, placement };
+        set_window_style(hwnd, (style & !(WS_OVERLAPPEDWINDOW.0 | WS_MAXIMIZE.0 | WS_MINIMIZE.0)) | WS_POPUP.0)?;
+        let rect = info.rcMonitor;
+        if let Err(error) = unsafe {
+            SetWindowPos(hwnd, None, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE)
+        } {
+            let _ = restore.leave(hwnd);
+            return Err(error);
+        }
+        Ok(restore)
+    }
+
+    fn leave(&self, hwnd: HWND) -> windows::core::Result<()> {
+        set_window_style(hwnd, self.style)?;
+        unsafe {
+            SetWindowPlacement(hwnd, &self.placement)?;
+            SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+        }
+    }
+}
+
 struct ShellState {
     hwnd: HWND,
     hwnd_atomic: Arc<AtomicUsize>,
@@ -783,6 +843,7 @@ struct ShellState {
     logical_size: [u32; 2],
     scale: f64,
     maximized: bool,
+    fullscreen_restore: Option<FullscreenRestore>,
     resizing: bool,
     tracking_mouse_leave: bool,
     pointer_in_client: bool,
@@ -1044,7 +1105,7 @@ impl ShellState {
             scale: self.scale,
             refresh_hz,
             maximized: self.maximized,
-            fullscreen: false,
+            fullscreen: fullscreen_style(window_style(self.hwnd)),
             tiled: TiledEdges::default(),
             capabilities: caps,
             activated: prev_activated,
@@ -1080,7 +1141,10 @@ impl ShellState {
             spec.anchor_rect.width,
             spec.anchor_rect.height,
         ];
-        let rect = place_popup_logical(anchor, spec.logical_size, self.logical_size);
+        let rect = match spec.placed_origin {
+            Some([x, y]) => [x, y, spec.logical_size[0] as f32, spec.logical_size[1] as f32],
+            None => place_popup_logical(anchor, spec.logical_size, self.logical_size),
+        };
         let s = self.scale.max(0.5) as f32;
         let offset_phys = [(rect[0] * s).round(), (rect[1] * s).round()];
         let size_phys = [(rect[2] * s).round().max(1.0), (rect[3] * s).round().max(1.0)];
@@ -1161,6 +1225,35 @@ impl ShellState {
         }
     }
 
+    fn set_fullscreen(&mut self, fullscreen: bool) {
+        if fullscreen == fullscreen_style(window_style(self.hwnd)) { return; }
+        let result = if fullscreen {
+            FullscreenRestore::enter(self.hwnd).map(|restore| self.fullscreen_restore = Some(restore))
+        } else if let Some(restore) = self.fullscreen_restore {
+            restore.leave(self.hwnd).map(|()| self.fullscreen_restore = None)
+        } else {
+            return;
+        };
+        if let Err(error) = result {
+            eprintln!("Win32 fullscreen: {error}");
+        }
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut client) }.is_ok() {
+            let scale = f64::from(unsafe { GetDpiForWindow(self.hwnd) }.max(96)) / 96.0;
+            if (self.scale - scale).abs() > 1e-4 {
+                self.scale = scale;
+                self.cursors.reload_for_dpi((scale * 96.0).round() as u32);
+                if self.pointer_in_client { self.apply_cursor(); }
+            }
+            self.logical_size = [
+                (f64::from(client.right - client.left) / scale).round().max(1.0) as u32,
+                (f64::from(client.bottom - client.top) / scale).round().max(1.0) as u32,
+            ];
+        }
+        self.maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
+        self.publish_layout(qpc_now_ns());
+    }
+
     fn drain_commands(&mut self) {
         let mut cmds = Vec::new();
         while let Ok(cmd) = self.cmd_rx.try_recv() {
@@ -1183,6 +1276,7 @@ impl ShellState {
                         ShowWindow(self.hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE })
                     };
                 }
+                ShellCmd::SetFullscreen(fullscreen) => self.set_fullscreen(fullscreen),
                 ShellCmd::StartMove(grant) => {
                     if self.consume_win32_grant(grant) {
                         let _ = unsafe { ReleaseCapture() };
@@ -1207,6 +1301,7 @@ impl ShellState {
                     };
                 }
                 ShellCmd::SetLogicalSize(size) => {
+                    if fullscreen_style(window_style(self.hwnd)) { continue; }
                     let s = self.scale.max(0.5);
                     let w = (f64::from(size[0].max(self.min_size[0])) * s).round() as i32;
                     let h = (f64::from(size[1].max(self.min_size[1])) * s).round() as i32;
@@ -1474,15 +1569,15 @@ impl ShellState {
         } else {
             phase
         };
-        let (surface, routed_pos) = if phase == PointerPhase::Down {
-            if let Some((ps, local)) = self.popup_hit(pos_logical) {
-                (Some(ps), Some(local))
-            } else {
-                (None, Some(pos_logical))
-            }
+        let popup = if phase == PointerPhase::Down {
+            self.popup_hit(pos_logical)
         } else {
-            (None, Some(pos_logical))
+            self.router.touch_popup(pointer_id as i32).and_then(|ps| {
+                let active = self.menu_popup.as_ref().filter(|p| p.generation == ps.generation)?;
+                Some((ps, [pos_logical[0] - active.rect_logical[0], pos_logical[1] - active.rect_logical[1]]))
+            })
         };
+        let (surface, routed_pos) = popup.map_or((None, Some(pos_logical)), |(ps, local)| (Some(ps), Some(local)));
         let press_grant = if phase == PointerPhase::Down && surface.is_none() {
             self.clear_pointer_grant(pointer_id);
             let (press_gen, grant) = self.issue_win32_grant(u64::from(pointer_id));
@@ -1628,8 +1723,9 @@ impl ShellState {
             [0.0, -delta]
         };
         let modifiers = self.refresh_modifiers();
+        let (surface, pos) = self.popup_hit(pos_logical).map_or((None, pos_logical), |(ps, local)| (Some(ps), local));
         self.route_input(RouterInput::Scroll {
-            position_logical: Some(pos_logical),
+            surface, position_logical: Some(pos),
             delta_logical,
             modifiers,
             time_ns: qpc_now_ns(),
@@ -1657,6 +1753,7 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        if fullscreen_style(window_style(hwnd)) { return LRESULT(0); }
         let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
         if unsafe { IsZoomed(hwnd) }.as_bool() {
             let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -1679,6 +1776,7 @@ unsafe extern "system" fn wnd_proc(
         return LRESULT(0);
     }
     if msg == WM_NCHITTEST {
+        if fullscreen_style(window_style(hwnd)) { return LRESULT(HTCLIENT as isize); }
         let default = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         if default.0 as u32 == HTCLIENT && !unsafe { IsZoomed(hwnd) }.as_bool() {
             let mut rect = RECT::default();
@@ -2182,6 +2280,7 @@ fn spawn_win32_shell_thread(
                     logical_size,
                     scale,
                     maximized: false,
+                    fullscreen_restore: None,
                     resizing: false,
                     tracking_mouse_leave: false,
                     pointer_in_client: false,

@@ -156,6 +156,12 @@ impl<I> Update<I> {
         self
     }
 
+    pub fn with_scroll_capture(mut self, key: crate::ScrollAreaKey) -> Self {
+        self.capture = CaptureAction::Scroll;
+        self.consumed = true;
+        self.with_effect(Effect::CancelFling(key))
+    }
+
     pub fn with_release(mut self) -> Self {
         self.capture = CaptureAction::Release;
         self
@@ -184,7 +190,7 @@ impl<I> Update<I> {
     }
 
     pub fn requests_capture(&self) -> bool {
-        self.capture == CaptureAction::Request
+        matches!(self.capture, CaptureAction::Request | CaptureAction::Scroll)
     }
 
     pub fn releases_capture(&self) -> bool {

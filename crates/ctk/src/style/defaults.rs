@@ -381,6 +381,7 @@ impl MenuCatalog for DefaultTheme {
             shortcut_text: Self::regular_sized(t.typography.caption.size, 14.0),
             icon_size: t.icon.chevron,
             check_icon: t.icons.name(IconRole::Check),
+            back_icon: t.icons.name(IconRole::SubmenuBack),
             submenu_icon: t.icons.name(IconRole::SubmenuArrow),
             transition: Some(HOVER_TR),
         }

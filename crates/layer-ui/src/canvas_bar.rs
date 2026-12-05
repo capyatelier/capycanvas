@@ -42,7 +42,7 @@ pub struct CanvasBarContext {
 
 /// A bar item's dropdown. Hosts open it through `canvas_bar_choice_menu`
 /// with this id; a host that ignores it runs the item's primary command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CanvasBarMenu {
     Copy,
@@ -120,6 +120,55 @@ pub struct CanvasBarItem {
     pub separated: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CanvasBarMenuId {
+    Named(CanvasBarMenu),
+    Choice(&'static str),
+    More,
+}
+
+impl CanvasBarMenuId {
+    pub fn dropdown_id(self) -> Option<&'static str> {
+        match self {
+            Self::Named(menu) => Some(menu.id()),
+            Self::Choice(id) => Some(id),
+            Self::More => None,
+        }
+    }
+}
+
+pub struct CanvasBarDropdown<'a> {
+    pub menu: CanvasBarMenuId,
+    pub label: &'a str,
+    pub caption: &'a str,
+    pub tooltip: &'a str,
+    pub icon: Option<&'static str>,
+    pub enabled: bool,
+}
+
+impl CanvasBarItem {
+    pub fn dropdown(&self) -> Option<CanvasBarDropdown<'_>> {
+        if let Some(menu) = self.menu {
+            let (enabled, tooltip) = match &self.option {
+                ToolOption::Action { state, .. } => (state.enabled, state.disabled_reason.as_deref().unwrap_or(&self.label)),
+                _ => (true, self.label.as_ref()),
+            };
+            return Some(CanvasBarDropdown {
+                menu: CanvasBarMenuId::Named(menu), label: &self.label, caption: &self.label, tooltip,
+                icon: self.icon.or(Some(menu.icon())), enabled,
+            });
+        }
+        let ToolOption::Choice { id, label, segmented: false, items, .. } = &self.option else { return None };
+        let selected = items.iter().find(|item| item.selected);
+        Some(CanvasBarDropdown {
+            menu: CanvasBarMenuId::Choice(id), label, tooltip: label,
+            caption: selected.map_or("", |item| item.label.as_ref()),
+            icon: selected.map(|item| item.icon).filter(|icon| !icon.is_empty()).or(self.icon),
+            enabled: items.iter().any(|item| item.enabled),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CanvasBarView {
     pub context: CanvasBarContext,
@@ -133,16 +182,21 @@ pub struct CanvasBarView {
     pub anchor: Option<[f32; 4]>,
 }
 
+pub struct CanvasBarActionState<'a> {
+    pub enabled: bool,
+    pub tooltip: &'a str,
+}
+
 impl CanvasBarView {
-    fn actions(&self) -> impl Iterator<Item = UiAction> + '_ {
-        self.items.iter().chain(&self.completion).flat_map(|item| match &item.option {
-            ToolOption::Action { state, .. } => vec![UiAction::Invoke { command: state.id }],
-            ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } => items.iter().map(|i| i.action.clone()).collect(),
-            ToolOption::Gradient(_) | ToolOption::Numeric(_) | ToolOption::Range { .. } => Vec::new(),
+    pub(crate) fn action(&self, shown: usize, action: &UiAction) -> Option<CanvasBarActionState<'_>> {
+        self.items.iter().take(shown).chain(&self.completion).find_map(|item| match &item.option {
+            ToolOption::Action { state, .. } if matches!(action, UiAction::Invoke { command } if *command == state.id) =>
+                Some(CanvasBarActionState { enabled: state.enabled, tooltip: state.disabled_reason.as_deref().unwrap_or(&state.tooltip) }),
+            ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } => items.iter()
+                .find(|choice| &choice.action == action)
+                .map(|choice| CanvasBarActionState { enabled: choice.enabled, tooltip: choice.disabled_reason.as_deref().unwrap_or(&choice.label) }),
+            _ => None,
         })
-    }
-    pub(crate) fn allows(&self, action: &UiAction) -> bool {
-        self.actions().any(|a| a == *action)
     }
 }
 
@@ -882,7 +936,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let current = self.state.canvas_bar.as_ref();
         let allowed = current.is_some_and(|bar| {
             bar.context == context
-                && (bar.allows(&action)
+                && (bar.action(bar.items.len(), &action).is_some()
                     || bar.items.iter().filter_map(|item| item.menu).any(|menu| {
                         menu_actions(&self.canvas_bar_menu_sections(menu)).any(|a| *a == action)
                     }))
@@ -1200,20 +1254,23 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// The menu of a bar choice or bar menu shown as a dropdown.
     pub fn canvas_bar_choice_menu(&self, context: CanvasBarContext, id: &str) -> Option<ContextMenu> {
         let bar = self.state.canvas_bar.as_ref().filter(|bar| bar.context == context)?;
+        let item = bar.items.iter().chain(&bar.completion).find(|item| match item.menu {
+            Some(menu) => menu.id() == id,
+            None => matches!(&item.option, ToolOption::Choice { id: choice, .. } if *choice == id),
+        })?;
+        self.canvas_bar_item_menu(context, item)
+    }
+
+    pub(crate) fn canvas_bar_item_menu(&self, context: CanvasBarContext, item: &CanvasBarItem) -> Option<ContextMenu> {
         let wrap = |action: UiAction| UiAction::CanvasBarEdit { context, action: Box::new(action) };
-        if let Some(menu) = bar.items.iter().filter_map(|item| item.menu).find(|menu| menu.id() == id) {
+        if let Some(menu) = item.menu {
             return Some(ContextMenu {
                 title: menu.label(self.localization()).to_string(),
                 sections: wrap_sections(self.canvas_bar_menu_sections(menu), &wrap),
             });
         }
-        bar.items.iter().find_map(|item| match &item.option {
-            ToolOption::Choice { id: choice, label, items, .. } if *choice == id => Some(ContextMenu {
-                title: label.to_string(),
-                sections: vec![choice_items(items, &wrap)],
-            }),
-            _ => None,
-        })
+        let ToolOption::Choice { label, items, .. } = &item.option else { return None };
+        Some(ContextMenu { title: label.to_string(), sections: vec![choice_items(items, &wrap)] })
     }
 
     /// The More menu: items that did not fit, then the context's own menu.
@@ -1258,10 +1315,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let menus: Vec<_> = bar.items.iter().filter_map(|item| item.menu).map(|menu| self.canvas_bar_menu_sections(menu)).collect();
         let offered: Vec<&UiAction> = menus.iter().flat_map(|sections| menu_actions(sections)).chain(menu_actions(&extras)).collect();
-        let shown: Vec<UiAction> = bar.actions().collect();
+        let remaining = without_offered(context_sections, &|action| bar.action(bar.items.len(), action).is_some() || offered.contains(&action));
         let mut sections = vec![overflow.collect::<Vec<_>>()];
-        sections.extend(extras.clone());
-        sections.extend(without_offered(context_sections, &|action| shown.contains(action) || offered.contains(&action)));
+        sections.extend(extras);
+        sections.extend(remaining);
         sections.push(vec![toggle]);
         Some(
             ContextMenu {
@@ -1319,6 +1376,7 @@ fn choice_items(items: &[ToolSetItem], wrap: &impl Fn(UiAction) -> UiAction) -> 
         .iter()
         .map(|i| ContextMenuItem {
             selected: Some(i.selected),
+            enabled: i.enabled,
             ..ContextMenuItem::command(i.label.as_ref(), wrap(i.action.clone()))
         })
         .collect()

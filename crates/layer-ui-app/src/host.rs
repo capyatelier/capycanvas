@@ -34,10 +34,7 @@ use crate::glass::{GlassOwnership, GlassSurfaceId};
 use crate::header::{HeaderPart, menu_node_id, window_control_labels, window_control_probes};
 use crate::hit::{ComponentKey, DrawerId, SceneHits, TargetQuery};
 use crate::inventory::WorkspaceInventory;
-use crate::overlays::{
-    OverlayPart, close_menu_in, open_app_menu_in, open_blend_menu_in, open_layer_row_menu_in,
-    sync_popup_item_parts,
-};
+use crate::overlays::{close_menu_in, open_app_menu_in, open_blend_menu_in, open_layer_row_menu_in};
 use crate::panel_ctx::{PanelRenderInput, scroll_keys};
 use crate::panels::navigator::NavigatorOverviewSpec;
 use crate::panels::{AppIntent, PanelEventCtx, PanelModule, PanelPart, PanelRegistry};
@@ -54,11 +51,7 @@ type CapyShell = WindowShell<AppPopupKey, UiAction, GlassSurfaceId, LocalHit, Co
 
 pub(crate) const ZEN_FADE_DURATION_NS: u64 = 180_000_000;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SystemStatus {
-    pub clock_text: Option<String>,
-    pub battery: Option<layer_ui::Battery>,
-}
+pub use layer_ui_kit::components::header::SystemStatus;
 
 pub fn waveform_cache_key(snapshot: &UiSnapshot, dark: bool) -> Option<u64> {
     let view = &snapshot.histograms.waveform;
@@ -162,6 +155,10 @@ pub(crate) struct HostState {
     pub(crate) command_search: SearchDialogState, pub(crate) high_contrast_override: Option<bool>,
     pub(crate) reduced_motion_override: Option<bool>,
     pub(crate) system_status: SystemStatus,
+    pub(crate) last_canvas_bar_measure: Option<layer_ui::CanvasBarMeasure>,
+    pub(crate) canvas_bar_measure_key: u64,
+    canvas_bar_reveal: Option<(layer_ui::CanvasBarContext, u32, u64)>,
+    notice_deadline: Option<(u64, u64)>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
 }
 
@@ -185,6 +182,7 @@ impl HostState {
             command_search: SearchDialogState::default(), high_contrast_override: None,
             reduced_motion_override: None,
             system_status: SystemStatus::default(),
+            last_canvas_bar_measure: None, canvas_bar_measure_key: 0, canvas_bar_reveal: None, notice_deadline: None,
             cached_theme: RefCell::new(None),
         }
     }
@@ -373,12 +371,6 @@ impl WorkspaceHost {
         std::mem::swap(&mut self.state.shell.hits, &mut snap.hits);
         std::mem::swap(&mut self.state.parts, &mut snap.parts);
         self.submitted_inputs.insert(pos, snap);
-        if self.state.popups.top_menu().is_some() {
-            crate::overlays::sync_popup_item_parts(
-                &self.state,
-                self.components.mounts().get(&ComponentKey::Popups),
-            );
-        }
         result
     }
 
@@ -394,7 +386,11 @@ impl WorkspaceHost {
     pub fn set_canvas_cursor_hint(&mut self, cursor: CursorIcon) -> bool {
         self.state.set_canvas_cursor_hint(cursor)
     }
-    pub fn next_timer_ns(&self) -> Option<u64> { self.state.next_timer_ns(&self.components) }
+    pub fn next_timer_ns(&self) -> Option<u64> {
+        self.state.next_timer_ns(&self.components).into_iter()
+            .chain(self.state.canvas_bar_reveal.map(|(_, _, due)| due))
+            .chain(self.state.notice_deadline.map(|(_, due)| due)).min()
+    }
     pub fn last_hover_source(&self) -> Option<PointerSource> { self.state.last_hover_source() }
     pub fn last_hover_modifiers(&self) -> KeyModifiers { self.state.last_hover_modifiers() }
     pub fn command_search_query(&self) -> &str { &self.state.command_search.query }
@@ -425,10 +421,12 @@ impl WorkspaceHost {
     }
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> { self.state.panels.optimistic_slider(id) }
     pub fn active_menu_popup(&self) -> Option<&AppPopupModel> { self.state.popups.top_menu() }
+    pub fn menu_surface(&self) -> Option<(&AppPopupModel, Rect)> {
+        Some((self.state.popups.root_menu()?, self.state.popups.menu_bounds()?))
+    }
     pub fn active_tooltip_popup(&self) -> Option<&AppPopupModel> { self.state.popups.tooltip() }
     pub fn popup_content_rev(&self, dark: Option<bool>) -> u64 {
-        let hover = self.hovered_popup_item().map_or(u64::MAX, |i| i as u64);
-        ctk::hash_key((self.state.popups.content_rev(), hover, self.resolved_theme(dark).colors_fingerprint()))
+        ctk::hash_key((self.state.popups.content_rev(), self.resolved_theme(dark).colors_fingerprint()))
     }
     pub fn inline_rename_editor(&self) -> Option<&InlineTextEditor> {
         self.state.panels.inline_rename_editor().map(|(_, e)| e)
@@ -462,26 +460,22 @@ impl WorkspaceHost {
         if changed { self.state.generations.bump_theme_and_header(); }
         changed
     }
-    pub fn has_active_transitions(&self) -> bool { self.components.has_active_transitions() }
+    pub fn has_active_transitions(&self) -> bool { self.components.has_active_transitions() || self.components.iter().any(|c| c.has_active_slide()) }
     pub fn close_tooltip_popup(&mut self) -> bool { self.state.popups.close_tooltip() }
     pub fn focus_canvas(&mut self) -> bool { self.components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID)) }
     pub fn set_window_chrome(&mut self, chrome: WindowChromeState) -> bool {
         self.state.set_window_chrome(&mut self.components, chrome)
     }
     pub fn dismiss_top_popup(&mut self) -> bool {
-        let had_menu = self.state.popups.top_menu().is_some();
         let changed = self.state.dismiss_top_popup(&mut self.components);
-        if had_menu && self.state.popups.top_menu().is_none() {
-            sync_popup_item_parts(&self.state, self.components.mounts().get(&ComponentKey::Popups));
+        if changed && self.state.popups.top_menu().is_none() && self.components.focus().active_scope_kind() == FocusScopeKind::MenuCascade {
             self.pop_menu_focus_scope(&mut WindowOutcome::default());
         }
         changed
     }
     pub fn dismiss_all_popups(&mut self) -> bool {
-        let had_menu = self.state.popups.top_menu().is_some();
         let changed = self.state.dismiss_all_popups(&mut self.components);
-        if had_menu && self.state.popups.top_menu().is_none() {
-            sync_popup_item_parts(&self.state, self.components.mounts().get(&ComponentKey::Popups));
+        if changed && self.components.focus().active_scope_kind() == FocusScopeKind::MenuCascade {
             self.pop_menu_focus_scope(&mut WindowOutcome::default());
         }
         changed
@@ -506,23 +500,17 @@ impl WorkspaceHost {
             return false;
         }
         self.state.system_status = status;
-        let visible = self.state.snapshot.as_ref().is_some_and(|s| {
-            let shown = self.state.window_chrome.chrome().fullscreen
-                || s.layout.fullscreen
-                || s.customization.header_editing;
-            shown
-                && s.layout
-                    .workspace
-                    .layout
-                    .header
-                    .projected_for(s.settings.platform)
-                    .entries()
-                    .any(|e| matches!(e.item, layer_ui::HeaderItem::Clock | layer_ui::HeaderItem::Battery))
-        });
-        if visible {
-            self.state.generations.bump_header();
-        }
+        let visible = self.system_status_visible();
+        if visible { self.state.generations.bump_header(); }
         visible
+    }
+    pub fn system_status_visible(&self) -> bool {
+        self.state.snapshot.as_ref().is_some_and(|s| {
+            !s.layout.workspace.zen_mode
+                && (self.state.window_chrome.chrome().fullscreen || s.layout.fullscreen || s.customization.header_editing)
+                && s.layout.workspace.layout.header.projected_for(s.settings.platform)
+                    .entries().any(|e| matches!(e.item, layer_ui::HeaderItem::Clock | layer_ui::HeaderItem::Battery))
+        })
     }
     pub fn set_canvas_camera_moving(&mut self, moving: bool) -> bool {
         std::mem::replace(&mut self.state.canvas_camera_moving, moving) != moving
@@ -558,9 +546,21 @@ impl WorkspaceHost {
     pub fn tick_timers(&mut self, now_ns: u64) -> UiEventOutcome {
         let style = self.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
         let focused = self.components.focused_node();
-        let win = dispatch_timers(&mut self.components, &mut self.state, now_ns, &style, |s| {
+        let mut win = dispatch_timers(&mut self.components, &mut self.state, now_ns, &style, |s| {
             CapyEventCtx::new(s, &[], focused, now_ns)
         });
+        if let Some((context, hold, due)) = self.state.canvas_bar_reveal
+            && now_ns >= due
+        {
+            self.state.canvas_bar_reveal = None;
+            win.ops.push(UpdateOp::Intent(AppIntent::Ui(UiAction::RevealCanvasBar { context, hold })));
+        }
+        if let Some((id, due)) = self.state.notice_deadline
+            && now_ns >= due
+        {
+            self.state.notice_deadline = None;
+            win.ops.push(UpdateOp::Intent(AppIntent::Ui(UiAction::Notice { id, accept: false, action: None })));
+        }
         self.finish_outcome(win, now_ns)
     }
     pub fn control_takes_key(&self, key: &KeyPress) -> bool {
@@ -570,10 +570,7 @@ impl WorkspaceHost {
             || self.state.snapshot.as_ref().is_some_and(|s| s.command_search.is_some())
     }
     pub fn hovered_popup_item(&self) -> Option<usize> {
-        self.state.popups.highlighted_item().or_else(|| {
-            let (ComponentKey::Popups, hit) = self.components.hovered()? else { return None };
-            match self.state.parts.popups(*hit) { Some(OverlayPart::PopupItem { index }) => Some(index), _ => None }
-        })
+        self.state.popups.highlighted_item()
     }
     pub fn has_active_drag(&self) -> bool {
         self.components.has_capture() || self.state.workspace.has_active_interaction()
@@ -634,28 +631,13 @@ impl WorkspaceHost {
     pub fn build_popup_scene_with_theme(
         &self, popup: &AppPopupModel, theme: &CapyTheme, scale: f32,
     ) -> SceneTransaction {
-        build_popup_scene(popup, CapyClass, CapyClass, self.hovered_popup_item(), scale, theme)
+        if popup.grab && let Some(scene) = self.state.popups.menu_scene(CapyClass, scale, theme) {
+            return scene;
+        }
+        build_popup_scene(popup, CapyClass, CapyClass, None, scale, theme)
     }
     pub fn popup_pointer_motion(&mut self, pos: [f32; 2]) -> bool {
-        let Some(mount) = self.components.mounts().get(&ComponentKey::Popups) else { return false };
-        let parts = &self.state.parts;
-        let hovered = self.state.shell.popup_pointer_motion(&mut self.components, |i| parts.popup_item_hit(mount, i), pos);
-        if !hovered {
-            return false;
-        }
-        let has_submenu = self.state.popups.top_menu().is_some_and(|m| {
-            self.hovered_popup_item().is_some_and(|idx| {
-                m.items.get(idx).is_some_and(|it| it.is_interactive() && !it.submenu.is_empty())
-            })
-        });
-        if has_submenu {
-            let style = crate::overlays::menu_style_for_state(&self.state);
-            let vp = Rect::new(0.0, 0.0, self.state.last_viewport[0], self.state.last_viewport[1]);
-            if self.state.popups.hover_menu_item(pos, &style, vp, 0) {
-                crate::overlays::sync_popup_item_parts(&self.state, Some(mount));
-            }
-        }
-        true
+        self.state.shell.popup_pointer_motion(pos)
     }
     fn record_popup_rename_invoker(&mut self, opener_mount: Option<MountId>, win: &WindowOutcome<AppIntent>) {
         if let Some(mount) = opener_mount && win.ops.iter().any(|op| matches!(
@@ -670,10 +652,21 @@ impl WorkspaceHost {
         let mut win = self.state.activate_popup_item(&mut self.components, index, AppIntent::Ui);
         self.record_popup_rename_invoker(opener_mount, &win);
         if win.popup_changed && self.state.popups.top_menu().is_none() {
-            sync_popup_item_parts(&self.state, self.components.mounts().get(&ComponentKey::Popups));
             self.pop_menu_focus_scope(&mut win);
         }
         win
+    }
+    pub fn popup_scroll(&mut self, pos: [f32; 2], delta_y: f32) -> bool {
+        let changed = self.state.popups.scroll_menu(pos, delta_y);
+        if changed { self.state.epochs.bump_popup(); }
+        changed
+    }
+    pub fn popup_touch(&mut self, id: u64, phase: PointerPhase, pos: [f32; 2], now_ns: u64) -> UiEventOutcome {
+        let before = self.state.popups.content_rev();
+        if let Some(click) = self.state.popups.touch_menu(id, phase, pos, now_ns) { return self.popup_pointer_click(click); }
+        let changed = before != self.state.popups.content_rev();
+        if changed { self.state.epochs.bump_popup(); }
+        UiEventOutcome { consumed: true, popup_changed: changed, a11y_changed: changed, ..Default::default() }
     }
     pub fn popup_pointer_click(&mut self, pos: [f32; 2]) -> UiEventOutcome {
         let opener_mount = self.state.popups.opener().map(|(m, _)| m);
@@ -681,9 +674,6 @@ impl WorkspaceHost {
             &mut self.components, &mut self.state, pos, 0, AppIntent::Ui, empty_event_ctx,
         );
         self.record_popup_rename_invoker(opener_mount, &win);
-        if win.popup_changed {
-            sync_popup_item_parts(&self.state, self.components.mounts().get(&ComponentKey::Popups));
-        }
         self.finish_outcome(win, 0)
     }
     pub fn activate_popup_item(&mut self, index: usize) -> UiEventOutcome {
@@ -841,9 +831,17 @@ impl WorkspaceHost {
     }
     pub fn apply_accessibility_action(&mut self, req: ActionRequest, now_ns: u64) -> UiEventOutcome {
         let (before_ep, focused) = (self.state.epochs, self.components.focused_node());
+        let opener_mount = self.state.popups.opener().map(|(m, _)| m);
+        let had_menu = self.state.popups.top_menu().is_some();
         let mut win = dispatch_accessibility_action(
             &mut self.components, &mut self.state, &req, |s| CapyEventCtx::new(s, &[], focused, now_ns),
         );
+        self.record_popup_rename_invoker(opener_mount, &win);
+        if had_menu && self.state.popups.top_menu().is_none() {
+            self.components.clear_hover_for(&ComponentKey::Popups);
+            self.state.set_hovered_cursor(None);
+            self.pop_menu_focus_scope(&mut win);
+        }
         if self.state.epochs.popup != before_ep.popup { (win.popup_changed, win.cursor_changed) = (true, true); }
         if self.state.epochs.a11y != before_ep.a11y || win.popup_changed || win.has_intents() {
             win.a11y_changed = true;
@@ -865,6 +863,17 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
     pub fn update_snapshot(&mut self, next: Arc<UiSnapshot>, now_ns: u64) -> bool {
+        let notice_id = |snap: &UiSnapshot| snap.host.notice.as_ref().map(|notice| notice.id);
+        let notice = notice_id(&next);
+        if notice != self.state.snapshot.as_deref().and_then(notice_id) {
+            self.state.notice_deadline = notice.map(|id| (id, now_ns.saturating_add(crate::overlays::NOTICE_TIMEOUT_NS)));
+        }
+        let previous = self.state.snapshot.as_ref().and_then(|s| s.workspace_update.canvas_bar);
+        let current = next.workspace_update.canvas_bar;
+        if current != previous {
+            self.state.canvas_bar_reveal = current.filter(|p| p.layout.is_none() && p.hold.is_multiple_of(2))
+                .map(|p| (p.context, p.hold, now_ns.saturating_add(u64::from(layer_ui::CANVAS_BAR_REAPPEAR_MS) * 1_000_000)));
+        }
         scene::update_snapshot(&mut self.state, &mut self.components, next, now_ns)
     }
     pub fn pointer_event(
@@ -953,7 +962,10 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
 
-    fn finish_outcome(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
+    fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
+        if self.state.popups.top_menu().is_none() && self.components.focus().active_scope_kind() == FocusScopeKind::MenuCascade {
+            self.pop_menu_focus_scope(&mut win);
+        }
         let mut out = UiEventOutcome::default();
         self.merge_outcome(win, now_ns, &mut out);
         out
@@ -969,6 +981,12 @@ impl WorkspaceHost {
                 UpdateOp::WindowCommand(c) => out.ops.push(AppOutputOp::Window(c)),
                 UpdateOp::Focus(_) => {}
                 UpdateOp::Intent(intent) => match intent {
+                    AppIntent::Ui(UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id, close } }) =>
+                        out.ops.push(if close { AppOutputOp::CloseDrawingTab(id.to_string()) } else { AppOutputOp::SelectDrawingTab(id.to_string()) }),
+                    AppIntent::Ui(a @ UiAction::Notice { id, .. }) => {
+                        if self.state.notice_deadline.is_some_and(|(pending, _)| pending == id) { self.state.notice_deadline = None; }
+                        out.ops.push(AppOutputOp::Ui(a));
+                    }
                     AppIntent::Ui(a) => out.ops.push(AppOutputOp::Ui(a)),
                     AppIntent::Proof(a) => out.ops.push(AppOutputOp::Proof(a)),
                     AppIntent::Window(c) => out.ops.push(AppOutputOp::Window(c)),
@@ -986,6 +1004,12 @@ impl WorkspaceHost {
                             &mut self.components, &mut self.state, menu, anchor, now_ns, opener, &mut nested,
                         ) { self.merge_outcome(nested, now_ns, out); }
                     }
+                    AppIntent::OpenContextMenu { key, model, anchor, opener } => {
+                        let mut nested = WindowOutcome::default();
+                        if crate::overlays::open_context_menu(
+                            &mut self.components, &mut self.state, key, &model, anchor, now_ns, opener, &mut nested,
+                        ) { self.merge_outcome(nested, now_ns, out); }
+                    }
                     AppIntent::OpenLayerBlendMenu { document_id, layer_id, anchor, opener } => {
                         let mut nested = WindowOutcome::default();
                         if open_blend_menu_in(
@@ -997,10 +1021,6 @@ impl WorkspaceHost {
                         if open_layer_row_menu_in(
                             &mut self.components, &mut self.state, document_id, layer_id, mask, anchor, now_ns, opener, &mut nested,
                         ) { self.merge_outcome(nested, now_ns, out); }
-                    }
-                    AppIntent::ActivatePopupItem(index) => {
-                        let nested = self.activate_popup_item_outcome(index);
-                        self.merge_outcome(nested, now_ns, out);
                     }
                     AppIntent::CloseActivePopup => {
                         let mut nested = WindowOutcome::default();

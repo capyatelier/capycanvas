@@ -43,6 +43,41 @@ mod host {
             Platform::Windows
         }
 
+        fn system_status(&self) -> Option<(layer_ui_owner::SystemStatus, Duration)> {
+            use windows::{
+                Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS},
+                Win32::System::{Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS}, SystemInformation::GetLocalTime},
+                core::PCWSTR,
+            };
+            let now = unsafe { GetLocalTime() };
+            let mut text = [0u16; 128];
+            let n = unsafe { GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(&now), PCWSTR::null(), Some(&mut text)) };
+            let clock_text = (n > 1).then(|| String::from_utf16_lossy(&text[..n as usize - 1]));
+            let mut power = SYSTEM_POWER_STATUS::default();
+            let battery = (unsafe { GetSystemPowerStatus(&mut power) }.is_ok()
+                && power.BatteryFlag & 128 == 0 && power.BatteryLifePercent <= 100).then(|| {
+                    let charge = if power.BatteryFlag & 8 != 0 {
+                        layer_ui::BatteryCharge::Charging
+                    } else if power.BatteryLifePercent == 100 && power.ACLineStatus == 1 {
+                        layer_ui::BatteryCharge::Full
+                    } else if power.ACLineStatus == 0 {
+                        layer_ui::BatteryCharge::Discharging
+                    } else if power.ACLineStatus == 1 {
+                        layer_ui::BatteryCharge::Idle
+                    } else {
+                        layer_ui::BatteryCharge::Unknown
+                    };
+                    layer_ui::Battery::from_readings(&[layer_ui::BatteryReading {
+                        fraction: f64::from(power.BatteryLifePercent) / 100.,
+                        full_wh: None,
+                        charge,
+                        low: power.BatteryFlag & (2 | 4) != 0,
+                    }])
+                }).flatten();
+            let until_minute = 60_000 - u64::from(now.wSecond) * 1000 - u64::from(now.wMilliseconds);
+            Some((layer_ui_owner::SystemStatus { clock_text, battery }, Duration::from_millis(until_minute.max(1))))
+        }
+
         fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform {
             layer_windows_common::canvas::platform(ctk_win32::qpc_now_ns, thread_cpu_ms)
         }

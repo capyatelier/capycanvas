@@ -31,11 +31,18 @@ pub struct PopupSurface {
     pub generation: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PopupGesture {
+    Scroll { pos: [f32; 2], delta_y: f32 },
+    Touch { id: u64, phase: PointerPhase, pos: [f32; 2] },
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PopupOpenSpec {
     pub slot: PopupSlot,
     pub generation: u64,
     pub anchor_rect: Rect,
+    pub placed_origin: Option<[f32; 2]>,
     pub logical_size: [u32; 2],
     pub grab: bool,
     pub opened_input_ns: u64,
@@ -640,6 +647,7 @@ pub enum ShellUiMsg {
         modifiers: KeyModifiers,
         input_ns: u64,
     },
+    PopupGesture { surface: PopupSurface, gesture: PopupGesture, input_ns: u64 },
     PopupPointerMotion {
         slot: PopupSlot,
         generation: u64,
@@ -763,6 +771,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 modifiers,
                 input_ns,
             },
+            ShellUiMsg::PopupGesture { surface, gesture, input_ns } => UiMsg::PopupGesture { surface, gesture, input_ns },
             ShellUiMsg::PopupPointerMotion {
                 slot,
                 generation,
@@ -855,6 +864,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         modifiers: KeyModifiers,
         input_ns: u64,
     },
+    PopupGesture { surface: PopupSurface, gesture: PopupGesture, input_ns: u64 },
     PopupPointerMotion {
         slot: PopupSlot,
         generation: u64,
@@ -930,6 +940,7 @@ pub enum ShellCmd {
     Maximize,
     Unmaximize,
     ToggleMaximize,
+    SetFullscreen(bool),
     StartMove(PressGrant),
     ShowWindowMenu([f32; 2]),
     SetLogicalSize([u32; 2]),

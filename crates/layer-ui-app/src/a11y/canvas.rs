@@ -1,17 +1,16 @@
 use accesskit::{Action, ActionRequest, Role};
 use ctk::Update;
-use ctk::a11y::{TreeBuilder, index_in_range, labeled_button, labeled_node, viewport_ak_rect};
+use ctk::a11y::{TreeBuilder, labeled_button, labeled_node, viewport_ak_rect};
 use ctk_scene::Rect;
 use layer_ui::{CommandId, MessageId, ResolvedLayout, UiAction, UiSnapshot};
 use layer_ui_kit::metrics::overlay as om;
 
 use crate::hit::ComponentKey;
 use crate::host::{CapyCtx, CapyEventCtx};
-use crate::overlays::OverlayPart;
 use crate::panels::AppIntent;
 
 use super::{
-    CANVAS_BAR_ITEM_BASE, CANVAS_CAMERA_NODE_ID, CANVAS_VIEW_INFO_NODE_ID, DRAWING_CANVAS_NODE_ID,
+    CANVAS_CAMERA_NODE_ID, CANVAS_VIEW_INFO_NODE_ID, DRAWING_CANVAS_NODE_ID,
     DRAWING_WORKSPACE_ROOT_NODE_ID, WORKSPACE_CONTAINER_NODE_ID, label_node,
 };
 
@@ -76,40 +75,10 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
     if req.target_node == CANVAS_VIEW_INFO_NODE_ID {
         return Some(Update::intent(AppIntent::Ui(UiAction::Invoke { command: CommandId::FitCanvas })));
     }
-    if req.target_node == accesskit::NodeId(CANVAS_BAR_ITEM_BASE + 300) {
-        return Some(Update::intent(AppIntent::RestartCanvas));
-    }
-    if let Some(idx) = index_in_range(req.target_node, CANVAS_BAR_ITEM_BASE + 200, 100) {
-        let state = ctx.state();
-        let hit = state.hits.iter().filter_map(|(_, h)| match state.parts.canvas(*h) {
-            Some(OverlayPart::NoticeAction { notice_id, action_id, enabled }) => Some((notice_id, action_id, enabled)),
-            _ => None,
-        }).nth(idx);
-        let mut upd = Update::ignored();
-        if let Some((notice_id, action_id, enabled)) = hit {
-            if enabled {
-                upd.push_intent(AppIntent::Ui(UiAction::Notice {
-                    id: notice_id, accept: true, action: Some(action_id),
-                }));
-            }
-            upd.consumed = true;
-        }
-        return Some(upd);
-    }
-    let idx = index_in_range(req.target_node, CANVAS_BAR_ITEM_BASE, 100)?;
     let state = ctx.state();
-    let hit = state.hits.iter().filter_map(|(_, h)| match state.parts.canvas(*h) {
-        Some(OverlayPart::CanvasBarAction { context, action, enabled, .. }) => Some((context, action, enabled)),
-        _ => None,
-    }).nth(idx);
-    let mut upd = Update::ignored();
-    if let Some((context, action, enabled)) = hit {
-        if enabled {
-            upd.push_intent(AppIntent::Ui(UiAction::CanvasBarEdit {
-                context, action: Box::new(action),
-            }));
-        }
-        upd.consumed = true;
-    }
-    Some(upd)
+    state.hits.iter().find_map(|(_, hit)| state.parts.with_canvas(*hit, |part| {
+        (part.canvas_node() == Some(req.target_node)).then(|| {
+            crate::overlays::canvas_part_intent(state, part, *hit).map_or_else(Update::consumed, Update::intent)
+        })
+    }).flatten())
 }

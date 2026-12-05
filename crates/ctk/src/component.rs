@@ -173,13 +173,13 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
             .map(|(owner, target)| RoutedHit { owner: owner.clone(), target: target.clone() })
     }
 
-    fn snapshot(&self, focus: &FocusManager) -> InteractionSnapshot<K, T>
+    fn snapshot(&self, focus: &FocusManager, show_press: bool) -> InteractionSnapshot<K, T>
     where
         T: Clone,
     {
         InteractionSnapshot {
             hovered: self.hovered.clone(),
-            pressed: self.pressed.clone(),
+            pressed: self.pressed.as_ref().filter(|_| show_press).cloned(),
             focused_node: focus.focused(),
             focus_visible: focus.focus_visible(),
         }
@@ -361,7 +361,9 @@ impl<C: Component> Components<C> {
         self.a11y_owners.borrow().owner_of(node)
     }
     pub fn hovered(&self) -> Option<&(C::Key, C::Target)> { self.interaction.hovered.as_ref() }
-    pub fn pressed(&self) -> Option<&(C::Key, C::Target)> { self.interaction.pressed.as_ref() }
+    pub fn pressed(&self) -> Option<&(C::Key, C::Target)> {
+        self.interaction.pressed.as_ref().filter(|_| self.dispatcher.shows_press())
+    }
     pub fn focused_node(&self) -> Option<NodeId> { self.focus.focused() }
     pub fn focus_visible(&self) -> bool { self.focus.focus_visible() }
 
@@ -496,13 +498,13 @@ impl<C: Component> Components<C> {
     where
         C::Target: Clone,
     {
-        self.interaction.snapshot(&self.focus)
+        self.interaction.snapshot(&self.focus, self.dispatcher.shows_press())
     }
 
     fn hover_press_state(&self, pred: impl Fn(&(C::Key, C::Target)) -> bool) -> Interaction {
         Interaction::NONE
             .with(Interaction::HOVER, self.interaction.hovered.as_ref().is_some_and(&pred))
-            .with(Interaction::PRESSED, self.interaction.pressed.as_ref().is_some_and(&pred))
+            .with(Interaction::PRESSED, self.pressed().is_some_and(&pred))
     }
 
     pub fn interaction(&self, key: &C::Key) -> Interaction {
@@ -637,7 +639,7 @@ impl<C: Component> Components<C> {
                         viewport,
                         scale,
                         declares_a11y,
-                        interaction.snapshot(focus),
+                        interaction.snapshot(focus, self.dispatcher.shows_press()),
                     );
                     transitions.borrow_mut().set_current_owner(Some(key.clone()));
                     let mut paint = PaintCtx::from_builder(&mut builder)
@@ -954,6 +956,18 @@ impl<C: Component> Components<C> {
         &mut self, ctx: &mut C::EventCtx<'p>, req: &ActionRequest,
     ) -> Option<Update<C::Msg>> {
         if req.action == accesskit::Action::Focus {
+            if !self.focus.contains_entry(req.target_node) {
+                match self.event_owner_of(req.target_node) {
+                    Some(owner) => {
+                        let &idx = self.index.get(&owner)?;
+                        if let Some(update) = self.entries[idx].accessibility_action(ctx, req) {
+                            return Some(update);
+                        }
+                    }
+                    None if Some(req.target_node) != self.fallback_focus => return None,
+                    None => {}
+                }
+            }
             let prev_render = self.focused_render_owner();
             let (changed, mut lost) =
                 self.transition_focus(ctx, Some(req.target_node), FocusModality::Keyboard);
@@ -1491,7 +1505,7 @@ impl<Msg> ScrollView<Msg> {
             moved: false,
             pending_tap_msg,
         });
-        Update::consumed().with_capture().with_effect(Effect::CancelFling(self.key))
+        Update::consumed().with_scroll_capture(self.key)
     }
 
     pub(crate) fn move_drag(&mut self, pos: [f32; 2], now_ns: u64) -> Update<Msg> {

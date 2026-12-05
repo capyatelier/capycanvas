@@ -189,6 +189,10 @@ impl Workspace {
                                     else { crate::color_editor::show(&w, slot); }
                                     Ok(())
                                 }
+                                HostRequestKind::PropertyColor { target, color, opaque } => {
+                                    crate::color_editor::edit_property(&w, target, color, opaque);
+                                    Ok(())
+                                }
                                 HostRequestKind::Drawings => {
                                     w.show_drawings();
                                     Ok(())

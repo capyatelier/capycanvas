@@ -1301,6 +1301,12 @@ pub(crate) fn edit_fill(workspace: &Rc<Workspace>, layer: u64, fill: layer_ui::L
     });
 }
 
+pub(crate) fn edit_property(workspace: &Rc<Workspace>, target: layer_ui::PropertyColorTarget, color: RgbColor, opaque: bool) {
+    choose_opaque(workspace, color, opaque, move |workspace, color| {
+        workspace.dispatch(UiAction::PropertyColorValue { target, color });
+    });
+}
+
 fn choose_opaque(workspace: &Rc<Workspace>, definition: RgbColor, opaque: bool, accepted: impl FnOnce(&Rc<Workspace>, RgbColor) + 'static) {
     let Some(draft) = workspace.gpu.borrow().as_ref().map(|g| ColorEditor::for_color(g.session.state().display_colors(), definition, opaque)) else {
         return;

@@ -43,6 +43,20 @@ impl StateGenerations {
     pub fn update_from_snapshot(&mut self, prev: Option<&UiSnapshot>, next: &UiSnapshot) -> bool {
         let Some(prev) = prev else { self.gens.bump_all(); return true; };
         let (mut any, mut deps) = (prev.acked_action_seq != next.acked_action_seq, PanelDeps::NONE);
+        let header_drawer = |snap: &UiSnapshot| match snap.customization.drawer.as_ref().map(|d| d.anchor) {
+            Some(layer_ui::DrawerAnchor::Header { id }) => Some(id),
+            _ => None,
+        };
+        if (!Arc::ptr_eq(&prev.header_items, &next.header_items) && prev.header_items != next.header_items)
+            || prev.settings.settings.zen_icon != next.settings.settings.zen_icon
+            || prev.settings.settings_open != next.settings.settings_open
+            || prev.document.document_file.modified != next.document.document_file.modified
+            || header_drawer(prev) != header_drawer(next)
+        {
+            self.bump_header();
+            any = true;
+        }
+
         let mut add = |cond: bool, d: PanelDeps| if cond { deps = deps.union(d); };
 
         if !Arc::ptr_eq(&prev.settings, &next.settings) {

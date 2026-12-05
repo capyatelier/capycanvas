@@ -3,7 +3,7 @@ use crate::capy_app::{
     FrameClockAdapter, HostServices,
 };
 use crate::owner::{OwnerInit, OwnerSender, owner_channel, spawn_owner_thread};
-use crate::owner_state::{OwnerMsg, OwnerQuery};
+use crate::owner_state::{OwnerMsg, OwnerQuery, StatusInterest};
 use ctk_runtime::app::CtkAppHost;
 use ctk_runtime::platform::{RuntimePlatform, ShellLaunchConfig};
 use ctk_runtime::router::PenDeviceDescriptor;
@@ -65,6 +65,7 @@ pub struct GpuApp {
     pub owner: OwnerSender,
     host: CtkAppHost<CapyCtkApp>,
     owner_thread: Option<JoinHandle<()>>,
+    status_thread: Option<JoinHandle<()>>,
     closed: bool,
 }
 
@@ -94,9 +95,11 @@ impl GpuApp {
         let non_canvas_focus = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (owner, owner_rx) = owner_channel(owner_waker.clone());
         let chrome = Arc::default();
+        let (status_tx, status_rx) = mpsc::channel();
         let (mut host, embedded) = CtkAppHost::launch(
             config,
-            CapyCtkApp::new(Arc::clone(&non_canvas_focus), owner.clone(), Arc::clone(&chrome)),
+            CapyCtkApp::new(Arc::clone(&non_canvas_focus), owner.clone(), Arc::clone(&chrome))
+                .with_status_subscription(status_tx.clone()),
             Arc::new(CapyActionSink::new(owner.clone())),
             Arc::new(CapyGpuFactory(canvas_platform)),
             ui_clock,
@@ -105,6 +108,8 @@ impl GpuApp {
         )?;
 
         let canvas_init = make_canvas_host(embedded)?;
+        let status_services = services.clone();
+        let status_owner = owner.clone();
         let owner_thread = spawn_owner_thread(
             OwnerInit {
                 parent: canvas_init.parent,
@@ -117,6 +122,7 @@ impl GpuApp {
                 screen: canvas_init.screen,
                 non_canvas_focus,
                 chrome,
+                status_activity: status_tx,
             },
             owner.clone(),
             owner_rx,
@@ -127,6 +133,12 @@ impl GpuApp {
 
         host.bind_content_sink(Arc::new(CapyContentSink::new(owner.clone(), canvas_init.pen_info_fn)));
 
+        let status_thread = std::thread::Builder::new().name("capy-status".into()).spawn(move || {
+            run_system_status(status_rx, || status_services.system_status(), |status| {
+                status_owner.send(OwnerMsg::SystemStatus(status));
+                true
+            });
+        }).ok();
         lease.disarm();
         let shared = host.shared.clone();
         Ok(Self {
@@ -134,6 +146,7 @@ impl GpuApp {
             owner,
             host,
             owner_thread: Some(owner_thread),
+            status_thread,
             closed: false,
         })
     }
@@ -334,12 +347,81 @@ impl GpuApp {
             let _ = t.join();
         }
         self.host.finish_shutdown();
+        if let Some(t) = self.status_thread.take() { let _ = t.join(); }
         release_gpu_lifecycle();
+    }
+}
+
+fn run_system_status(
+    rx: mpsc::Receiver<StatusInterest>,
+    mut sample: impl FnMut() -> Option<(layer_ui_app::SystemStatus, Duration)>,
+    mut publish: impl FnMut(layer_ui_app::SystemStatus) -> bool,
+) {
+    let mut visible = false;
+    let mut live_ink = false;
+    let mut last = None;
+    let mut deadline: Option<std::time::Instant> = None;
+    loop {
+        let request = if !visible || live_ink {
+            match rx.recv() { Ok(request) => Some(request), Err(_) => break }
+        } else if let Some(due) = deadline {
+            match rx.recv_timeout(due.saturating_duration_since(std::time::Instant::now())) {
+                Ok(request) => Some(request),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else { None };
+        match request {
+            Some(StatusInterest::Visible(value)) => {
+                if visible != value { visible = value; last = None; deadline = None; }
+                continue;
+            }
+            Some(StatusInterest::LiveInk(value)) => {
+                if live_ink != value { live_ink = value; deadline = None; }
+                continue;
+            }
+            None => {}
+        }
+        let Some((status, delay)) = sample() else { break };
+        deadline = Some(std::time::Instant::now() + delay.max(Duration::from_millis(1)));
+        if last.as_ref() != Some(&status) {
+            last = Some(status.clone());
+            if !publish(status) { break; }
+        }
     }
 }
 
 impl Drop for GpuApp {
     fn drop(&mut self) {
         self.shutdown_inner();
+    }
+}
+
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn status_worker_samples_only_visible_subscription_and_restarts_on_reopen() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(StatusInterest::Visible(false)).unwrap();
+        tx.send(StatusInterest::Visible(true)).unwrap();
+        tx.send(StatusInterest::LiveInk(true)).unwrap();
+        tx.send(StatusInterest::Visible(false)).unwrap();
+        tx.send(StatusInterest::Visible(true)).unwrap();
+        tx.send(StatusInterest::LiveInk(false)).unwrap();
+        drop(tx);
+        let mut samples = 0;
+        let mut published = Vec::new();
+        run_system_status(rx, || {
+            samples += 1;
+            Some((layer_ui_app::SystemStatus { clock_text: Some("12:34".into()), battery: None }, Duration::from_secs(60)))
+        }, |status| {
+            published.push(status);
+            true
+        });
+        assert_eq!(samples, 2);
+        assert_eq!(published.len(), 2);
     }
 }

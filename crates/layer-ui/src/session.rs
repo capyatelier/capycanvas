@@ -154,7 +154,7 @@ pub use object_editing::{object_handle, object_token};
 pub use source_edit::SourceUse;
 pub use clipboard::{clipboard_document, clipboard_color_changes, ClipboardCapture, LARGE_CLIP_PIXELS, PasteMode, PixelClip};
 pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
-pub use canvas_bar::{CANVAS_BAR_REAPPEAR_MS, CanvasBarContext, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarSide, CanvasBarView, place_canvas_bar};
+pub use canvas_bar::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarSide, CanvasBarView, place_canvas_bar};
 pub use art_layers::{
     GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropHint, LayerDropPosition, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, layer_footer_overflow,
 };
@@ -321,6 +321,7 @@ pub struct UiSession<R: CanvasRenderer> {
     papers: crate::paper_library::PaperLibrary,
     object_motion: Option<object_motion::ObjectMotion>,
     property_editor:effects::PropertyEditorState,
+    pub(crate) layer_context_receipt: Option<std::sync::Arc<crate::LayerContextReceipt>>,
     sdr_gesture: Option<layer_core::color::hdr::SdrRendition>,
     last_proof_mode: Option<ProofMode>,
     proof_setup_pending: bool,
@@ -615,6 +616,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             papers: Default::default(),
             object_motion: None,
             property_editor:Default::default(),
+            layer_context_receipt: None,
             sdr_gesture: None,
             last_proof_mode: None,
             proof_setup_pending: false,
@@ -3550,6 +3552,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_chrome();
                 (LAYOUT | CUSTOMIZATION | COMMANDS | cancelled, false)
             }
+            UiAction::PropertyColorMenu { target } => {
+                self.require_idle()?;
+                if let Some((color, opaque)) = self.property_color_target(&target) {
+                    self.request(HostRequestKind::PropertyColor { target, color, opaque })?;
+                }
+                (HOST, false)
+            }
+            UiAction::PropertyColorValue { target, color } => {
+                if self.property_color_target(&target).is_some() {
+                    return self.dispatch(UiAction::Effect { action: EffectAction::Set {
+                        layer: target.layer, key: target.key, value: layer_core::EffectValue::Color(color),
+                    } });
+                }
+                (0, false)
+            }
             UiAction::ColorSlotMenu { slot, library } => {
                 self.color_slot_menu(slot)?;
                 if library {
@@ -3822,6 +3839,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.frequency_separation_action(action)?;
                 (if radius { 0 } else { DOCUMENT | BRUSH | COMMANDS }, true)
+            }
+            UiAction::LayerContextMenu { request, target } => {
+                self.layer_context_receipt = None;
+                if self.state.document_file.epoch != target.document_epoch { (0, false) }
+                else {
+                    self.require_idle()?;
+                    self.layer_action(LayerAction::Context { id: target.layer, mask: target.mask })?;
+                    self.refresh_document();
+                    let menu = self.layer_menu(target.layer, target.mask)?;
+                    self.layer_context_receipt = Some(std::sync::Arc::new(crate::LayerContextReceipt { request, document_revision: self.engine.document().revision, target, menu }));
+                    (DOCUMENT | BRUSH, true)
+                }
             }
             UiAction::Layer { action } => {
                 self.require_idle()?;
@@ -4533,10 +4562,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.state.fullscreen = fullscreen;
                 (if changed { DOCUMENT } else { 0 }, false)
             }
-            UiAction::SystemMotionChanged { reduced } => {
-                let changed = std::mem::replace(&mut self.state.reduced_motion, reduced) != reduced;
-                (self.set_fill_motion(reduced)? | if changed { SETTINGS } else { 0 }, false)
-            }
+            UiAction::SystemMotionChanged { reduced } => (self.set_reduced_motion(reduced)?, false),
             UiAction::SystemContrastChanged { high_contrast } => {
                 let changed = std::mem::replace(&mut self.state.high_contrast, high_contrast) != high_contrast;
                 (if changed { SETTINGS } else { 0 }, false)
@@ -6498,6 +6524,16 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn queue_host_request(&mut self, id: u32, kind: HostRequestKind) {
         self.state.requests.push(HostRequest { id, kind });
         self.host_requests_changed = true;
+    }
+    fn property_color_target(&self, target: &crate::PropertyColorTarget) -> Option<(layer_core::color::RgbColor, bool)> {
+        let view = &self.state.layer_properties;
+        if self.state.document_file.epoch != target.document_epoch || view.epoch != target.property_epoch
+            || view.layer != Some(target.layer) || !view.enabled { return None; }
+        let control = view.controls.iter().find(|c| c.key == target.key && !c.disabled)?;
+        match (&control.kind, &control.value) {
+            (crate::PropertyKind::Color { opaque }, layer_core::EffectValue::Color(color)) => Some((*color, *opaque)),
+            _ => None,
+        }
     }
     fn request(&mut self, kind: HostRequestKind) -> Result<(), String> {
         let id = self.reserve_request_id()?;

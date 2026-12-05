@@ -32,6 +32,7 @@ const HOVER_TR: Transition =
 
 pub const CAPY_ICONS: IconNames = IconNames {
     check: "object-select-symbolic",
+    submenu_back: "go-previous-symbolic",
     submenu_arrow: "go-next-symbolic",
     dropdown_arrow: "pan-down-symbolic",
     menu: "menu",

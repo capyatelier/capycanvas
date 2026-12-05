@@ -4,6 +4,7 @@ pub mod owner;
 pub mod owner_state;
 
 pub use app::{CanvasHostInit, GpuApp};
+pub use layer_ui_app::SystemStatus;
 pub use capy_app::{
     CapyAction, CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState,
     CapyUiEvent, CapyUiMsg, FrameClockAdapter, HostServices, LaunchProbeInfo,
