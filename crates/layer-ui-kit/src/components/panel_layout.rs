@@ -61,6 +61,7 @@ impl ColorPanelStage {
 pub enum ListPanel { Adjustments { split: bool }, FilterTypes, Navigator }
 
 pub struct ListPanelLayout {
+    pub viewport: Rect,
     pub content: Rect,
     pub controls: Rect,
 }
@@ -83,7 +84,9 @@ impl ListPanel {
     }
 
     pub fn navigator_height(width: f32, document: [u32; 2], m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
-        (Self::Navigator.fixed_height(m) + (width * layer_ui::NavigatorGeometry::overview_aspect(document)).round(), None)
+        let fixed_height = Self::Navigator.fixed_height(m);
+        let overview = (width * layer_ui::NavigatorGeometry::overview_aspect(document)).round();
+        (fixed_height + overview, Some(PanelScrollMeasurement { fixed_height, unit_height: 0. }))
     }
     pub fn layout(self, body: Rect, m: &CapyMetrics) -> Option<ListPanelLayout> {
         let (min_body, min_content) = match self {
@@ -103,11 +106,21 @@ impl ListPanel {
         };
         let content = place(body, across, Span::Fill { before, after, min: min_content[1] });
         let top = if matches!(self, Self::Adjustments { .. }) { body.y + pad } else { content.max_y() + gap };
-        Some(ListPanelLayout { content, controls: Rect::new(content.x, top, content.width, m.control_height) })
+        let viewport = match self {
+            Self::Adjustments { split } => {
+                let y = if split { body.y } else { content.y };
+                Rect::new(body.x, y, body.width, body.max_y() - y)
+            }
+            _ => content,
+        };
+        Some(ListPanelLayout { viewport, content, controls: Rect::new(content.x, top, content.width, m.control_height) })
     }
 }
 
 impl ListPanelLayout {
+    pub fn scroll_height(&self, inner_height: f32) -> f32 {
+        self.viewport.height + (inner_height - self.content.height).max(0.)
+    }
     pub fn adjustment_fields(&self, m: &CapyMetrics) -> (Rect, Rect) {
         let field = place(self.controls, Span::Fill { before: 0.0, after: self.controls.height + m.spacing.sm, min: adjustments::MIN_DROPDOWN_WIDTH }, Span::FILL);
         let search = Rect::new(field.max_x() + m.spacing.sm, field.y, field.height, field.height);

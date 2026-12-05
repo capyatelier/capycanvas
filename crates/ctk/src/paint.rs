@@ -437,17 +437,18 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         &mut self,
         guard: ScrollGuard,
         viewport: Rect,
-        content_height: f32,
         class: C,
         state: Interaction,
+        presentation: crate::widget::ScrollbarPresentation,
         theme: &Th,
     ) -> Option<Rect> {
         let offset_y = guard.scope.offset_y;
+        let content_height = viewport.height + guard.scope.max_scroll_y;
         self.end_scroll(guard);
         if content_height <= viewport.height + 1.0 {
             return None;
         }
-        Scrollbar { class, viewport, content_height, offset_y, state }.paint(self, theme, crate::widget::ScrollbarPresentation::Overlay)
+        Scrollbar { class, viewport, content_height, offset_y, state }.paint(self, theme, presentation)
             .map(|thumb| Rect::new(thumb.x, viewport.y, (viewport.max_x() - thumb.x).max(thumb.width), viewport.height))
     }
 

@@ -83,14 +83,13 @@ impl PanelModule for AdjustmentsPanel {
             self.toggle_node.set(ctx.button_node(&PanelPartKey::Local(search_k)));
             bind_panel_button(ctx, search_r, search_k, None, picker.search_label.as_ref(), PanelButtonOptions { toggled: Some(self.search.opened()), ..Default::default() });
         }
-        let list_vp = panel.content;
         let adjustments = &snapshot.document.adjustments;
         if adjustments.is_empty() {
             ctx.text(panel.empty_label(&m), picker.empty_label.as_ref(), TextRole::CaptionSecondary, TextAlign::Center);
         } else {
-            let layout = AdjustmentsLayout::compute(adjustments, !split, list_vp.width, &m);
-            ctx.with_scroll(list_vp, layout.content_height.max(list_vp.height), |ctx, scope| {
-                for (row, r, visible) in layout.rows(list_vp, scope.offset_y) {
+            let layout = AdjustmentsLayout::compute(adjustments, !split, panel.content.width, &m);
+            ctx.with_scroll(panel.viewport, panel.scroll_height(layout.content_height), |ctx, scope| {
+                for (row, r, visible) in layout.rows(panel.content, panel.viewport, scope.offset_y) {
                     let item = match row {
                         AdjustmentRow::Category(item) => {
                             let (icon, label) = paint_category_heading(&mut ctx.paint, ctx.theme, r, item);

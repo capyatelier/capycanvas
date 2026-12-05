@@ -143,7 +143,6 @@ pub mod properties {
     pub const MEASURE_TITLE_HEIGHT: f32 = 22.0;
     pub const MIN_BODY_SIZE: f32 = 32.0;
     pub const MIN_VIEWPORT_SIZE: f32 = 16.0;
-    pub const CONTENT_BOTTOM_PAD: f32 = 12.0;
     pub const ADD_FILTER_WIDTH_RATIO: f32 = 0.56;
     pub const ADD_FILTER_MIN_WIDTH: f32 = 84.0;
     pub const ADD_FILTER_MAX_WIDTH: f32 = 148.0;

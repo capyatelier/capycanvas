@@ -110,7 +110,7 @@ pub(crate) fn paint_mounted_panel<'a>(
             snapshot, group, theme: &f.theme,
             optimistic_sdr: f.optimistic_sdr, scroll_state: None,
             slider_overrides: None, allocator: &s.allocator, a11y_parent,
-            output, panel_clip: body, viewport: f.viewport, show_scrollbars: f.show_scrollbars,
+            output, panel_clip: body, viewport: f.viewport, scrollbar: f.show_scrollbars.then_some(ctk::widget::ScrollbarPresentation::Overlay),
         };
         let card = pctx.bubble_card().map(|(id, card)| (id, card, BubbleCardLayout::compute(body, card.full, card.properties,
             card.full && !card.properties && !snapshot.document.layer_properties.disclosure.summary.is_empty(), &f.theme.metrics)));
@@ -176,7 +176,7 @@ pub struct PanelContentContext<'a> {
     pub optimistic_sdr: Option<SdrRendition>, pub(crate) scroll_state: Option<&'a ScrollView>,
     pub(crate) slider_overrides: Option<&'a AppSliderGroup>, pub allocator: &'a StableTransformPool<PropertyTarget>,
     pub a11y_parent: NodeId, pub output: &'a mut PanelRenderOutput,
-    pub(crate) panel_clip: Rect, pub viewport: [f32; 2], pub show_scrollbars: bool,
+    pub(crate) panel_clip: Rect, pub viewport: [f32; 2], pub(crate) scrollbar: Option<ctk::widget::ScrollbarPresentation>,
 }
 
 pub(crate) use ctk::paint::MountedFocus;
@@ -395,12 +395,12 @@ impl<'a> PanelContentContext<'a> {
         });
         let scope = guard.scope;
         let res = f(self, scope);
-        if self.show_scrollbars && scope.max_scroll_y > 0.5 {
+        if let Some(presentation) = self.scrollbar && scope.max_scroll_y > 0.5 {
             let bar = PanelPart::Scrollbar {
                 key, track: viewport, content_height,
             };
             let state = self.interaction_for(&bar, None);
-            if let Some(band) = self.paint.end_scroll_with_bar(guard, viewport, content_height, CapyClass, state, self.theme) {
+            if let Some(band) = self.paint.end_scroll_with_bar(guard, viewport, CapyClass, state, presentation, self.theme) {
                 self.push_part_cursor(band, CursorIcon::Pointer, bar);
             }
         } else {

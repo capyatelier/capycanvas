@@ -1210,6 +1210,34 @@ fn drawing_panel_fixture(preset: WorkspacePreset) -> (UiSession<DummyRenderer>, 
 }
 
 #[test]
+fn paint_navigator_shares_the_column_with_properties_and_layers() {
+    let platform = Platform::Gtk;
+    let viewport = [1440., 900.];
+    let loc = Localizer::shared(UiLanguage::English);
+    let document = layer_core::Document::new(layer_core::PortableId::random(), 4248, 2832,
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+    let mut session = UiSession::new_localized(DummyRenderer::default(), document, [1440, 900], platform, loc).unwrap();
+    let layout = WorkspacePreset::Illustrator.layout(platform);
+    session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+    session.finish_workspace_startup();
+    let snapshot = apply_host_measurements(&mut session, viewport, 1., 1);
+    let measurement = snapshot.layout.workspace.layout.measurements.iter()
+        .find(|m| m.panel == Panel::Navigator).unwrap();
+    assert_eq!(measurement.scroll, Some(layer_ui::PanelScrollMeasurement { fixed_height: 46., unit_height: 0. }));
+    let mut host = WorkspaceHost::with_platform(platform);
+    host.update_snapshot(snapshot, 0);
+    for dark in [false, true] {
+        let (_, inventory) = host.build_scene_with_inventory(viewport, 1., Some(dark), 0);
+        let nav = &inventory.panels["Navigator"];
+        assert_eq!(nav.rect, [1150., 48., 242., 226.]);
+        let overview = nav.elements.iter().find(|e| e.kind == ElementKind::CustomDrawing).unwrap();
+        assert_eq!(overview.rect, [1158., 92., 226., 144.]);
+        assert_eq!(inventory.panels["Properties"].rect[1], 280.);
+        assert_eq!(inventory.panels["Layers"].rect[1], 529.);
+    }
+}
+
+#[test]
 fn mounted_navigator_uses_the_native_command_cells_and_grip_ink() {
     use ctk_scene::Rect;
     let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Illustrator);
@@ -1466,11 +1494,53 @@ fn properties_opacity_and_choices_follow_the_gtk_number_row_and_choice_pitch() {
 
 #[test]
 fn photo_properties_shows_the_color_mode_selector_before_scrolling() {
-    let (_, _, inv) = drawing_panel_fixture(WorkspacePreset::Photographer);
-    let panel = &inv.panels["Properties"];
-    let color = panel.elements.iter().find(|e| e.kind == ElementKind::MenuButton && e.text.as_deref() == Some("Full color")).expect("visible Color mode selector").rect;
-    let visible = (panel.rect[1] + panel.rect[3] - color[1]).min(color[3]);
-    assert!(visible >= 20., "Color mode must expose its label at rest, panel {:?}, selector {color:?}", panel.rect);
+    for mouse_at_mount in [false, true] {
+        let viewport = [1440., 900.];
+        let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Painter);
+        let neutral = [720., 450.];
+        if mouse_at_mount { host.pointer_hover(Some(neutral), 1); }
+        let mut photo = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Photographer);
+        host.update_snapshot(apply_host_measurements(&mut photo, viewport, 1., 2), 2);
+        let (built, inv) = host.build_scene_with_inventory(viewport, 1., Some(true), 3);
+        let [x, y, width, height] = inv.panels["Properties"].rect;
+        let bottom = y + height;
+
+        let run = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(r) if r.text.as_ref() == "Full color" && world_rect_of_cmd(&built.scene, r.rect, r.transform).x >= x => Some(r),
+            _ => None,
+        }).expect("painted Color mode choice");
+        let (clip, _) = built.scene.clips.resolved(run.clip.unwrap(), &built.scene.transforms).unwrap();
+        let rect = world_rect_of_cmd(&built.scene, run.rect, run.transform);
+        assert_eq!(clip.max_y(), bottom, "choice {rect:?} clipped at {clip:?}, panel bottom {bottom}");
+        assert!(rect.intersect(clip).height >= rect.height - 1., "visible choice label {rect:?}, clip {clip:?}");
+        let (band, track, content_height) = host.latest_layout().hits.iter().find_map(|(band, hit)| match host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::Scrollbar { key, track, content_height })) if key == crate::panel_ctx::scroll_keys::PROPERTIES => Some((*band, track, content_height)),
+            _ => None,
+        }).expect("overflow mounts the Properties scrollbar");
+        assert_eq!((band.max_x(), track.max_y()), (x + width, bottom));
+        assert_eq!(content_height - track.height, 13., "native Properties scroll range");
+        let thumb_visible = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().any(|cmd| {
+            let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return false };
+            let r = world_rect_of_cmd(&built.scene, *rect, *transform);
+            r.max_x() == band.max_x() - 2. && r.y >= track.y && r.max_y() <= bottom &&
+                r.width <= 6. && r.height > track.height * 0.75 && r.height < track.height
+        });
+        assert_eq!(thumb_visible(&built), mouse_at_mount);
+        if !mouse_at_mount {
+            host.pointer_hover_with(Some(neutral), Some(ctk::PointerSource::Pen { tool_id: 1 }), KeyModifiers::default(), 3);
+            assert!(host.pointer_hover(Some(neutral), 3).needs_rebuild);
+        }
+        assert!(thumb_visible(&host.build_scene(viewport, 1., Some(true), 3)), "mouse reveals a preexisting or newly mapped scroller");
+        assert!(host.pointer_hover_with(Some(neutral), Some(ctk::PointerSource::Pen { tool_id: 1 }), KeyModifiers::default(), 4).needs_rebuild);
+        assert!(!thumb_visible(&host.build_scene(viewport, 1., Some(true), 5)));
+        assert!(!host.pointer_hover_with(Some(neutral), Some(ctk::PointerSource::Pen { tool_id: 1 }), KeyModifiers::default(), 5).needs_rebuild);
+        assert!(host.pointer_hover(Some(neutral), 6).needs_rebuild);
+        assert!(thumb_visible(&host.build_scene(viewport, 1., Some(true), 7)));
+        let edge = [band.max_x() - 3., band.y + 30.];
+        host.pointer_hover(Some(edge), 8);
+        host.pointer_hover(Some(neutral), 9);
+        assert!(!thumb_visible(&host.build_scene(viewport, 1., Some(true), 10)), "leaving the scroller hides its overlay");
+    }
 }
 
 #[test]
@@ -8444,8 +8514,10 @@ fn photo_filters_scene(filtered: bool) -> (crate::BuiltScene, crate::WorkspaceIn
     let snap = apply_host_measurements(&mut session, viewport, 1., 1);
     let choice = snap.document.adjustments.first().expect("first visible filter").clone();
     let mut host = WorkspaceHost::new();
+    for (index, item) in snap.document.adjustments.iter().enumerate() {
+        host.set_filter_preview_texture(ctk::hash_key(item.id.as_ref()), item.bundled_preview, 1, 23_456 + index as u64);
+    }
     host.update_snapshot(snap, 0);
-    host.set_filter_preview_texture(ctk::hash_key(choice.id.as_ref()), choice.bundled_preview, 1, 23_456);
     let (scene, inventory) = host.build_scene_with_inventory(viewport, 1., Some(true), 0);
     (scene, inventory, choice)
 }
@@ -8486,6 +8558,15 @@ fn photo_filters_cards_show_the_inset_preview_at_its_native_aspect_and_end_align
         DrawCmd::TextRun(run) if run.text == choice.label => Some(run),
         _ => None,
     }).expect("mounted filter caption");
+    let panel = &inventory.panels["Adjustments"];
+    let bottom = panel.rect[1] + panel.rect[3];
+    let (strip, clip) = commands.iter().find_map(|cmd| {
+        let DrawCmd::Image { texture_id, rect, clip: Some(id), transform, .. } = cmd else { return None; };
+        let strip = world_rect_of_cmd(&scene.scene, *rect, *transform);
+        (*texture_id >= 23_456 && strip.y < bottom && strip.max_y() > bottom && strip.x > panel.rect[0])
+            .then(|| (strip, scene.scene.clips.resolved(*id, &scene.scene.transforms).unwrap().0))
+    }).expect("painted partial filter preview");
+    assert_eq!(strip.intersect(clip).max_y(), bottom, "truncated filter strip {strip:?}, clip {clip:?}");
     assert_eq!(title.align, ctk_scene::TextAlign::End);
     assert_eq!(title.font_weight, 700.);
     assert_eq!(row.rect[2] - preview.width, 2. * layer_ui::PANEL_GROUP_SPACING);

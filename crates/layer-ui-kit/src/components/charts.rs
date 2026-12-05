@@ -148,34 +148,33 @@ pub struct PropertyPanelLayout<'a> {
     pub content_height: f32,
 }
 impl<'a> PropertyPanelLayout<'a> {
-    pub fn measured_height(props: &LayerPropertiesView, width: f32, m: &CapyMetrics) -> f32 {
-        let rows = property_header_rows(width, m, props.header_parts(), |_, _| {});
-        m.spacing.panel_inset * 2.0 + properties_content_height(props, m, rows)
+    pub fn measured_height(props: &LayerPropertiesView, content_width: f32, m: &CapyMetrics) -> f32 {
+        let rows = property_header_rows(content_width, m, props.header_parts(), |_, _| {});
+        properties_content_height(props, m, rows)
     }
-    pub fn viewport(body: Rect, m: &CapyMetrics) -> Option<Rect> {
-        if body.width < prm::MIN_BODY_SIZE || body.height < prm::MIN_BODY_SIZE { return None; }
+
+    pub fn compute(viewport: Rect, props: &'a LayerPropertiesView, m: &CapyMetrics) -> Option<Self> {
+        if viewport.width < prm::MIN_BODY_SIZE || viewport.height < prm::MIN_BODY_SIZE { return None; }
         let inset = Span::inset(m.spacing.panel_inset, prm::MIN_VIEWPORT_SIZE);
-        Some(place(body, inset, inset))
-    }
-    pub fn compute(viewport: Rect, props: &'a LayerPropertiesView, m: &CapyMetrics) -> Self {
-        let title = Rect::new(viewport.x, viewport.y, viewport.width, m.typography.title.line_height);
+        let content = place(viewport, inset, inset);
+        let title = Rect::new(content.x, content.y, content.width, m.typography.title.line_height);
         let type_y = title.max_y() + m.spacing.sm;
         let width = if props.add_filter.is_some() {
-            (viewport.width * prm::ADD_FILTER_WIDTH_RATIO).clamp(prm::ADD_FILTER_MIN_WIDTH, prm::ADD_FILTER_MAX_WIDTH)
+            (content.width * prm::ADD_FILTER_WIDTH_RATIO).clamp(prm::ADD_FILTER_MIN_WIDTH, prm::ADD_FILTER_MAX_WIDTH)
         } else { 0. };
-        let layer_type = (!props.layer_type.is_empty()).then(|| Rect::new(viewport.x, type_y + m.spacing.pad_compact,
-            (viewport.width - width - m.spacing.md).max(prm::LAYER_TYPE_MIN_WIDTH), m.typography.header.line_height));
-        let add_filter = props.add_filter.as_ref().map(|_| Rect::new(viewport.max_x() - width, type_y, width, m.control_height));
+        let layer_type = (!props.layer_type.is_empty()).then(|| Rect::new(content.x, type_y + m.spacing.pad_compact,
+            (content.width - width - m.spacing.md).max(prm::LAYER_TYPE_MIN_WIDTH), m.typography.header.line_height));
+        let add_filter = props.add_filter.as_ref().map(|_| Rect::new(content.max_x() - width, type_y, width, m.control_height));
         let row_step = m.control_height + m.spacing.sm;
         let actions_y = type_y + if layer_type.is_some() || add_filter.is_some() { row_step } else { 0. };
         let mut actions = Vec::new();
-        let action_rows = property_header_rows(viewport.width, m, props.header_parts(), |part, r| actions.push((part, r.translate(viewport.x, actions_y))));
-        let controls = Rect::new(viewport.x, actions_y + action_rows as f32 * row_step, viewport.width, 0.);
+        let action_rows = property_header_rows(content.width, m, props.header_parts(), |part, r| actions.push((part, r.translate(content.x, actions_y))));
+        let controls = Rect::new(content.x, actions_y + action_rows as f32 * row_step, content.width, 0.);
         let content_height = properties_content_height(props, m, action_rows).max(viewport.height);
         let choice_label_width = props.controls.iter().filter(|c| matches!(c.kind, PropertyKind::Choice { .. }))
             .map(|c| super::controls::measure_text_width_shared(&c.label, m.typography.body).ceil())
-            .fold(0., f32::max).min((viewport.width - m.control_height - m.spacing.sm).max(0.));
-        Self { viewport, title, layer_type, add_filter, actions, controls, choice_label_width, content_height }
+            .fold(0., f32::max).min((content.width - m.control_height - m.spacing.sm).max(0.));
+        Some(Self { viewport, title, layer_type, add_filter, actions, controls, choice_label_width, content_height })
     }
 }
 
@@ -245,9 +244,11 @@ pub fn visit_property_controls(
 
 fn properties_content_height(props: &LayerPropertiesView, m: &CapyMetrics, action_rows: usize) -> f32 {
     let has_type = !props.layer_type.is_empty() || props.add_filter.is_some();
-    m.typography.title.line_height + m.spacing.sm + (m.control_height + m.spacing.sm) * (usize::from(has_type) + action_rows) as f32
-        + visit_property_controls(props, m, Rect::ZERO, |_, _, _, _| {})
-        + prm::CONTENT_BOTTOM_PAD
+    let row_gap = m.spacing.sm;
+    let trailing_gap = if props.controls.last().is_some_and(|c| matches!(c.kind, PropertyKind::Curve | PropertyKind::Gradient)) { 0. } else { row_gap };
+    2. * m.spacing.panel_inset + m.typography.title.line_height + row_gap
+        + (m.control_height + row_gap) * (usize::from(has_type) + action_rows) as f32
+        + visit_property_controls(props, m, Rect::ZERO, |_, _, _, _| {}) - trailing_gap
 }
 
 #[derive(Clone, Copy, Hash)]
@@ -877,17 +878,17 @@ impl<'a> AdjustmentsLayout<'a> {
         else { self.card_height + self.gap }
     }
 
-    pub fn rows(&self, viewport: Rect, offset: f32) -> impl Iterator<Item = (AdjustmentRow<'a>, Rect, bool)> + '_ {
+    pub fn rows(&self, content: Rect, viewport: Rect, offset: f32) -> impl Iterator<Item = (AdjustmentRow<'a>, Rect, bool)> + '_ {
         let rows = self.items.iter().enumerate().flat_map(|(i, item)| {
             let heading = self.show_headings && (i == 0 || self.items[i - 1].category != item.category);
             heading.then_some((AdjustmentRow::Category(item), self.heading_height)).into_iter()
                 .chain(std::iter::once((AdjustmentRow::Filter(item), self.card_height)))
         });
         rows.scan(0., move |y, (row, height)| {
-            let rect = Rect::new(viewport.x, viewport.y + *y, viewport.width, height);
+            let rect = Rect::new(content.x, content.y + *y, content.width, height);
             let end = *y + height;
-            let visible = end > offset && *y < offset + viewport.height;
-            let near = end >= offset - self.card_height && *y <= offset + viewport.height + self.card_height;
+            let visible = rect.max_y() > viewport.y + offset && rect.y < viewport.max_y() + offset;
+            let near = rect.max_y() >= viewport.y + offset - self.card_height && rect.y <= viewport.max_y() + offset + self.card_height;
             *y = end + self.gap;
             Some(near.then_some((row, rect, visible)))
         }).flatten()
@@ -2210,7 +2211,7 @@ mod tests {
         assert_eq!(rows[3].y, rows[2].max_y() + prm::SECTION_HEIGHT);
         assert_eq!(rows[3].max_y() - rect.y, extent);
         assert_eq!(properties_content_height(&props, m, 2),
-            m.typography.title.line_height + m.spacing.sm + 2. * (m.control_height + m.spacing.sm) + extent + prm::CONTENT_BOTTOM_PAD);
+            2. * m.spacing.panel_inset + m.typography.title.line_height + 2. * (m.control_height + m.spacing.sm) + extent);
     }
 
     struct TestComp<F>(Option<F>);

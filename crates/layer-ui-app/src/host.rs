@@ -712,11 +712,13 @@ impl WorkspaceHost {
         self.sync_popup_viewport(layout.viewport);
         let (focused, now_ns) = (self.components.focused_node(), event.now_ns);
         let ctx_layout = layout.clone();
-        let win = dispatch_secondary_click(
+        let scrollbar_changed = self.state.panels.observe_pointer(event.source);
+        let mut win = dispatch_secondary_click(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
             |_, h| matches!(layout.parts.header(*h), Some(HeaderPart::DragRegion)),
             |s, sc| CapyEventCtx::with_layout(s, ctx_layout, sc, focused, now_ns),
         );
+        win.needs_rebuild |= scrollbar_changed;
         self.finish_outcome(win, now_ns)
     }
     pub fn pointer_hover_with(
@@ -724,15 +726,19 @@ impl WorkspaceHost {
         modifiers: KeyModifiers, now_ns: u64,
     ) -> UiEventOutcome {
         let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
+        let scrollbar_changed = source.is_some_and(|s| self.state.panels.observe_pointer(s));
         let drag = self.has_active_drag();
         if let Some(pt) = pos.filter(|_| source.is_none_or(ctk::allows_hover)) && !drag {
             let mut hover_menu_out = WindowOutcome::default();
             if crate::header::hover_switch_app_menu(&mut self.components, &mut self.state, &layout, pt, now_ns, &mut hover_menu_out) {
                 self.state.shell.remember_hover(pos, source, modifiers);
+                hover_menu_out.needs_rebuild |= scrollbar_changed;
                 return self.finish_outcome(hover_menu_out, now_ns);
             }
         }
-        self.derive_hover(&layout, pos, source, modifiers, now_ns)
+        let mut out = self.derive_hover(&layout, pos, source, modifiers, now_ns);
+        out.needs_rebuild |= scrollbar_changed;
+        out
     }
     pub fn presented_hover(
         &mut self, sample: Option<([f32; 2], PointerSource, KeyModifiers)>, now_ns: u64,
@@ -1040,6 +1046,7 @@ impl WorkspaceHost {
         let had_capture = self.components.has_capture();
         let geometry_seq = if down || scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
         let Some(layout) = self.input_layout_at(geometry_seq, captured) else { return UiEventOutcome::default() };
+        let scrollbar_changed = self.state.panels.observe_pointer(event.source);
         let origin = if down {
             self.pending_layer_context = None;
             self.sync_popup_viewport(layout.viewport);
@@ -1082,6 +1089,7 @@ impl WorkspaceHost {
             },
             |s, sc| CapyEventCtx::with_contact(s, ctx_layout, origin, sc, focused, now_ns),
         );
+        win.needs_rebuild |= scrollbar_changed;
         if win.has_intents() { win.needs_rebuild = true; }
         let out = self.finish_outcome(win, now_ns);
         if down && self.components.has_capture() && !had_capture { self.inputs.capture(scene_seq, layout); }
@@ -1089,6 +1097,7 @@ impl WorkspaceHost {
     }
 
     fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
+        win.needs_rebuild |= self.state.panels.update_scroll_hover(self.components.hovered().map(|(_, hit)| hit.mount));
         self.reconcile_closed_menu(&mut win);
         if !self.components.has_capture() { self.inputs.release(); }
         let mut out = UiEventOutcome::default();
