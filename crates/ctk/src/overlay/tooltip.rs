@@ -38,7 +38,7 @@ impl<C: Copy, M, A> TooltipPopup<'_, C, M, A> {
     }
 
     pub fn scene<Th: TooltipCatalog<Class = C>>(&self, theme: &Th) -> SceneTransaction {
-        popup_scene(self.popup.logical_size, self.scale, |ctx| self.paint(ctx, theme))
+        popup_scene(self.popup.logical_size, self.scale, |ctx, _| self.paint(ctx, theme))
     }
 }
 

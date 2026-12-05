@@ -259,6 +259,11 @@ impl Rotation {
 }
 
 impl Rect {
+    pub fn shadow_bounds(self, offset: [f32; 2], blur_radius: f32, spread: f32) -> Rect {
+        let margin = (blur_radius.max(0.) * 2.5).ceil() + spread.max(0.) + 2.;
+        self.union(self.translate(offset[0], offset[1]).expand(margin))
+    }
+
     pub const ZERO: Self = Self { x: 0.0, y: 0.0, width: 0.0, height: 0.0 };
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self { Self { x, y, width, height } }
 

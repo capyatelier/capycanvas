@@ -206,10 +206,15 @@ pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Upda
 }
 
 fn menu_style_for_state(state: &HostState, key: Option<&AppPopupKey>) -> ctk::MenuStyle {
-    let attached = matches!(key, Some(AppPopupKey::Application(_) | AppPopupKey::LayerBlend { .. }
-        | AppPopupKey::WorkspaceSwitcher | AppPopupKey::DrawingSelector
-        | AppPopupKey::HeaderOverflow { .. } | AppPopupKey::CanvasBarMenu { .. }));
-    state.resolved_theme(None).popup_menu_style(attached)
+    use layer_ui::MenuTarget;
+    let presentation = match key {
+        Some(AppPopupKey::Application(_) | AppPopupKey::LayerBlend { .. } | AppPopupKey::WorkspaceSwitcher
+            | AppPopupKey::DrawingSelector | AppPopupKey::HeaderOverflow { .. }) => Some(MenuTarget::Button.presentation()),
+        Some(AppPopupKey::CanvasBarMenu { .. }) => Some(MenuTarget::CanvasBar.presentation()),
+        Some(AppPopupKey::ColorContext { target, .. }) => Some(target.presentation()),
+        _ => None,
+    };
+    state.resolved_theme(None).popup_menu_style(presentation)
 }
 
 pub(crate) fn handle_popups_key(

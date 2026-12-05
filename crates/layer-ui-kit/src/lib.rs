@@ -55,6 +55,32 @@ mod tests {
     }
 
     #[test]
+    fn popup_menu_uses_native_rows_foreground_and_registered_pointer_in_both_themes() {
+        let icons = crate::icons::capy_icons();
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let style = theme.popup_menu_style(Some(layer_ui::MenuTarget::Button.presentation()));
+            assert_eq!((style.row_height, style.pad_x, style.item_pad_x, style.shortcut_gap), (32., 7., 12., 12.));
+            assert_eq!(style.surface_shape, ctk_scene::ShapeKind::Circle);
+            assert_eq!(style.text_color, theme.palette.view_foreground);
+            assert_eq!(style.separator_color, theme.palette.border);
+            assert_eq!(style.submenu_color.0[3], style.text_color.0[3] * 0.30);
+            assert_eq!(style.icon_size, 16.);
+            assert_eq!(style.shortcut_color.0[3], style.text_color.0[3] * 0.55);
+            let disabled = theme.menu_style(CapyClass, SurfaceTone::Opaque, Interaction::DISABLED);
+            assert_eq!(disabled.text_color.0[3], style.text_color.0[3] * 0.5);
+            assert_eq!(disabled.shortcut_color.0[3], disabled.text_color.0[3] * 0.55);
+            assert!(theme.popup_menu_style(Some(layer_ui::MenuTarget::LayerRow.presentation())).pointer_icon.is_none());
+            let svg = icons.svg(style.pointer_icon.unwrap()).unwrap().replace("currentColor", "#ffffff");
+            let tree = resvg::usvg::Tree::from_str(&svg, &Default::default()).unwrap();
+            let mut pixels = resvg::tiny_skia::Pixmap::new(24, 24).unwrap();
+            resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
+            let row_ink = |y| (0..24).filter(|x| pixels.pixel(*x, y).unwrap().alpha() >= 128).count();
+            assert!(row_ink(1) < row_ink(6) && row_ink(6) < row_ink(11));
+            assert_eq!(row_ink(1), row_ink(22));
+        }
+    }
+
+    #[test]
     fn layer_ui_kit_single_source_and_state_boundary_scan() {
         ui_boundary::scan();
     }

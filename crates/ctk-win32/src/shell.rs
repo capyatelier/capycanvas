@@ -779,6 +779,7 @@ impl Drop for Win32CursorCache {
 }
 
 struct ActivePopupRect {
+    input_region: Option<ctk_scene::HitTestRegions>,
     generation: u64,
     rect_logical: [f32; 4],
 }
@@ -1081,6 +1082,7 @@ impl ShellState {
                 let local = Point::<WindowLogical>::from_array(pos_logical)
                     .to_popup_local(rect)
                     .to_array();
+                if menu.input_region.as_ref().is_some_and(|hits| hits.hit_test(local).is_none()) { return None; }
                 return Some((
                     PopupSurface {
                         slot: PopupSlot::Menu,
@@ -1155,6 +1157,7 @@ impl ShellState {
         }
         self.commit_popup_placement();
         let active = ActivePopupRect {
+            input_region: spec.input_region,
             generation: spec.generation,
             rect_logical: rect,
         };

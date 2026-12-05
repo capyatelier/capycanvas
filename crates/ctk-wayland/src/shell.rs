@@ -39,6 +39,7 @@ use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
+use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_shm::{self, WlShm};
@@ -1150,9 +1151,9 @@ pub(crate) struct ActivePopupMapping<S, P> {
 }
 
 pub(crate) trait PopupSurfaceOps<S, P> {
-    fn create_popup(&mut self, spec: PopupOpenSpec, tag: PopupTag) -> (S, P);
+    fn create_popup(&mut self, spec: &PopupOpenSpec, tag: PopupTag) -> (S, P);
     fn can_reposition(&self, popup: &P) -> bool;
-    fn reposition_popup(&mut self, popup: &P, spec: PopupOpenSpec, token: u32);
+    fn reposition_popup(&mut self, popup: &P, spec: &PopupOpenSpec, token: u32);
     fn destroy_popup(&mut self, slot: PopupSlot, xdg_surface: S, xdg_popup: P);
 }
 
@@ -1299,7 +1300,7 @@ impl<S, P> WaylandPopupSlots<S, P> {
             if can_repo {
                 let token = self.alloc_reposition_token();
                 if let Some(active) = self.slot_mut(spec.slot).as_mut() {
-                    ops.reposition_popup(&active.xdg_popup, spec, token);
+                    ops.reposition_popup(&active.xdg_popup, &spec, token);
                     active.logical_size = size;
                     active.opened_input_ns = active.opened_input_ns.max(spec.opened_input_ns);
                 }
@@ -1327,7 +1328,7 @@ impl<S, P> WaylandPopupSlots<S, P> {
             generation: spec.generation,
             mapping_id,
         };
-        let (xdg_surface, xdg_popup) = ops.create_popup(spec, tag);
+        let (xdg_surface, xdg_popup) = ops.create_popup(&spec, tag);
         *self.slot_mut(spec.slot) = Some(ActivePopupMapping {
             generation: spec.generation,
             mapping_id,
@@ -1384,6 +1385,7 @@ impl<S, P> WaylandPopupSlots<S, P> {
 }
 
 struct WaylandPopupBackend<'a> {
+    compositor: &'a WlCompositor,
     wm_base: &'a XdgWmBase,
     qh: &'a QueueHandle<ShellState>,
     parent_xdg: &'a XdgSurface,
@@ -1402,7 +1404,23 @@ impl WaylandPopupBackend<'_> {
         }
     }
 
-    fn build_positioner(&self, spec: PopupOpenSpec) -> XdgPositioner {
+    fn set_input_region(&self, spec: &PopupOpenSpec) {
+        let surface = self.surface_for(spec.slot);
+        let region = spec.input_region.as_ref().map(|input| {
+            let region = self.compositor.create_region(self.qh, ());
+            for hit in input.0.iter() {
+                let r = hit.rect;
+                let [x, y] = [(r.x - 0.5).ceil() as i32, (r.y - 0.5).ceil() as i32];
+                let [right, bottom] = [(r.max_x() - 0.5).ceil() as i32, (r.max_y() - 0.5).ceil() as i32];
+                if right > x && bottom > y { region.add(x, y, right-x, bottom-y); }
+            }
+            region
+        });
+        surface.set_input_region(region.as_ref());
+        if let Some(region) = region { region.destroy(); }
+    }
+
+    fn build_positioner(&self, spec: &PopupOpenSpec) -> XdgPositioner {
         let pos = self.wm_base.create_positioner(self.qh, ());
         let w = spec.logical_size[0].max(1) as i32;
         let h = spec.logical_size[1].max(1) as i32;
@@ -1417,20 +1435,20 @@ impl WaylandPopupBackend<'_> {
             pos.set_anchor(Anchor::BottomLeft);
         }
         pos.set_gravity(Gravity::BottomRight);
-        pos.set_constraint_adjustment(
-            ConstraintAdjustment::FlipX
-                | ConstraintAdjustment::FlipY
-                | ConstraintAdjustment::SlideX
-                | ConstraintAdjustment::SlideY
-                | ConstraintAdjustment::ResizeX
-                | ConstraintAdjustment::ResizeY,
-        );
+        if spec.placed_origin.is_none() {
+            pos.set_constraint_adjustment(
+                ConstraintAdjustment::FlipX | ConstraintAdjustment::FlipY
+                    | ConstraintAdjustment::SlideX | ConstraintAdjustment::SlideY
+                    | ConstraintAdjustment::ResizeX | ConstraintAdjustment::ResizeY,
+            );
+        }
         pos
     }
 }
 
 impl PopupSurfaceOps<XdgSurface, XdgPopup> for WaylandPopupBackend<'_> {
-    fn create_popup(&mut self, spec: PopupOpenSpec, tag: PopupTag) -> (XdgSurface, XdgPopup) {
+    fn create_popup(&mut self, spec: &PopupOpenSpec, tag: PopupTag) -> (XdgSurface, XdgPopup) {
+        self.set_input_region(spec);
         let pos = self.build_positioner(spec);
         let surf = self.surface_for(spec.slot);
         let xdg_surface = self.wm_base.get_xdg_surface(surf, self.qh, tag);
@@ -1450,7 +1468,8 @@ impl PopupSurfaceOps<XdgSurface, XdgPopup> for WaylandPopupBackend<'_> {
         popup.version() >= 3
     }
 
-    fn reposition_popup(&mut self, popup: &XdgPopup, spec: PopupOpenSpec, token: u32) {
+    fn reposition_popup(&mut self, popup: &XdgPopup, spec: &PopupOpenSpec, token: u32) {
+        self.set_input_region(spec);
         let pos = self.build_positioner(spec);
         popup.reposition(&pos, token);
         pos.destroy();
@@ -1987,6 +2006,7 @@ impl ShellState {
     ) {
         let telemetry = Arc::clone(&self.shared.telemetry);
         let mut backend = WaylandPopupBackend {
+            compositor: &self.wl_compositor,
             wm_base: &self.wm_base,
             qh: &self.qh,
             parent_xdg: &self.xdg_surface,
@@ -2021,6 +2041,7 @@ impl ShellState {
         let grab_serial = spec.grab.then(|| self.serials.popup_grab_serial()).flatten();
         let telemetry = Arc::clone(&self.shared.telemetry);
         let mut backend = WaylandPopupBackend {
+            compositor: &self.wl_compositor,
             wm_base: &self.wm_base,
             qh: &self.qh,
             parent_xdg: &self.xdg_surface,
@@ -2493,6 +2514,7 @@ fn run_shell(
 }
 
 delegate_noop!(ShellState: ignore WlCompositor);
+delegate_noop!(ShellState: ignore WlRegion);
 delegate_noop!(ShellState: ignore WlShm);
 delegate_noop!(ShellState: ignore WlShmPool);
 delegate_noop!(ShellState: ignore WlBuffer);
@@ -4443,14 +4465,14 @@ mod tests {
             ops: Vec<RecordedPopupOp>,
         }
         impl PopupSurfaceOps<PopupTag, PopupTag> for RecordingPopupOps {
-            fn create_popup(&mut self, spec: PopupOpenSpec, tag: PopupTag) -> (PopupTag, PopupTag) {
+            fn create_popup(&mut self, spec: &PopupOpenSpec, tag: PopupTag) -> (PopupTag, PopupTag) {
                 self.ops.push(RecordedPopupOp::Create(tag, spec.logical_size));
                 (tag, tag)
             }
             fn can_reposition(&self, _: &PopupTag) -> bool {
                 self.supports_reposition
             }
-            fn reposition_popup(&mut self, popup: &PopupTag, spec: PopupOpenSpec, token: u32) {
+            fn reposition_popup(&mut self, popup: &PopupTag, spec: &PopupOpenSpec, token: u32) {
                 self.ops.push(RecordedPopupOp::Reposition(*popup, spec.logical_size, token));
             }
             fn destroy_popup(&mut self, _: PopupSlot, xdg_surface: PopupTag, _: PopupTag) {
@@ -4502,6 +4524,7 @@ mod tests {
             let mut tracker = PopupSlotTracker::new();
 
             let spec1 = PopupOpenSpec {
+                input_region: None,
                 slot: PopupSlot::Menu,
                 generation: 7,
                 anchor_rect: Rect::new(100.0, 40.0, 80.0, 24.0),
@@ -4531,6 +4554,7 @@ mod tests {
             tracker.finish_render(&frame1);
 
             let spec2 = PopupOpenSpec {
+                input_region: None,
                 slot: PopupSlot::Menu,
                 generation: 7,
                 anchor_rect: Rect::new(140.0, 60.0, 80.0, 24.0),

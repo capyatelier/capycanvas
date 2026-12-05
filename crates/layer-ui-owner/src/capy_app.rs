@@ -1704,7 +1704,7 @@ mod tests {
             |_| {},
         );
         sync_ui(&ui_tx);
-        let spec_m = *shell.opened.lock().unwrap().last().expect("mouse opened blend menu");
+        let spec_m = shell.opened.lock().unwrap().last().cloned().expect("mouse opened blend menu");
         router.set_popup_generation(PopupSlot::Menu, Some(spec_m.generation));
         let pop_m = PopupSurface { slot: PopupSlot::Menu, generation: spec_m.generation };
         let click_m = row_point(spec_m.generation, label_m).expect("first available painted blend row");
@@ -1737,7 +1737,7 @@ mod tests {
         assert!(!router.route_pen(7, None, PenContactPhase::Down, bc, mods, None, 100, |_| {}));
         assert!(!router.route_pen(7, None, PenContactPhase::Up, bc, mods, None, 110, |_| {}));
         sync_ui(&ui_tx);
-        let spec_p = *shell.opened.lock().unwrap().last().expect("pen opened blend menu");
+        let spec_p = shell.opened.lock().unwrap().last().cloned().expect("pen opened blend menu");
         router.set_popup_generation(PopupSlot::Menu, Some(spec_p.generation));
         let pop_p = PopupSurface { slot: PopupSlot::Menu, generation: spec_p.generation };
         let click_p = row_point(spec_p.generation, label_p).expect("second available painted blend row");
@@ -1774,7 +1774,7 @@ mod tests {
             |_| {},
         );
         sync_ui(&ui_tx);
-        let spec_k = *shell.opened.lock().unwrap().last().expect("keyboard opened blend menu");
+        let spec_k = shell.opened.lock().unwrap().last().cloned().expect("keyboard opened blend menu");
         router.set_popup_generation(PopupSlot::Menu, Some(spec_k.generation));
         for step in 0..2 {
             router.handle(
@@ -1815,7 +1815,7 @@ mod tests {
             }))
             .unwrap();
         sync_ui(&ui_tx);
-        let spec_a = *shell.opened.lock().unwrap().last().expect("a11y opened blend menu");
+        let spec_a = shell.opened.lock().unwrap().last().cloned().expect("a11y opened blend menu");
         assert_ne!(spec_a.generation, spec_k.generation, "AT must open a fresh native menu");
         router.set_popup_generation(PopupSlot::Menu, Some(spec_a.generation));
         let _ = action_rx.try_iter().count();
@@ -1863,13 +1863,13 @@ mod tests {
             }, |_| {});
         }
         sync_ui(&ui_tx);
-        let before_resize = *shell.opened.lock().unwrap().last().unwrap();
+        let before_resize = shell.opened.lock().unwrap().last().cloned().unwrap();
         assert_ne!(before_resize.generation, spec_a.generation);
         ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, logical_size: [viewport[0] as u32, 300], scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default() })).unwrap();
         sync_ui(&ui_tx);
         let resize_actions = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(resize_actions.iter().all(|a| matches!(a, UiAction::MeasureHeader { .. } | UiAction::MeasureCanvasBar { .. })), "resize emitted {resize_actions:?}");
-        let short = *shell.opened.lock().unwrap().last().unwrap();
+        let short = shell.opened.lock().unwrap().last().cloned().unwrap();
         assert_eq!(short.generation, before_resize.generation);
         assert!(short.logical_size[1] <= 300, "native bounds {short:?} after resizing {before_resize:?}");
         let surface = PopupSurface { slot: short.slot, generation: short.generation };

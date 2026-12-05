@@ -33,8 +33,9 @@ pub enum PopupGesture {
     Touch { id: u64, phase: PointerPhase, pos: [f32; 2] },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PopupOpenSpec {
+    pub input_region: Option<HitTestRegions>,
     pub slot: PopupSlot,
     pub generation: u64,
     pub anchor_rect: Rect,

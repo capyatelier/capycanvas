@@ -788,7 +788,7 @@ mod tests {
         let hidden = popup.items.iter().find(|item| item.enabled && matches!(&item.action, Some(UiAction::ActivateHeaderItem { id })
             if snap.layout.workspace.layout.header.entry(*id).is_ok_and(|e| matches!(e.item, HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::FitCanvas } })))).expect("enabled hidden fit command");
         let rect = hidden.rect;
-        let selected = host.popup_pointer_click([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]);
+        let selected = host.popup_pointer_click(host.menu_row_center(rect));
         let action = selected.into_ui_actions().next().expect("hidden header activation");
         session.dispatch(action).unwrap();
         assert!(host.active_menu_popup().is_none());
@@ -852,7 +852,7 @@ mod tests {
         }, 2_000);
         assert!(clicked.popup_changed);
         let item = host.active_menu_popup().unwrap().items[0].rect;
-        let point = [item.x + item.width * 0.5, item.y + item.height * 0.5];
+        let point = host.menu_row_center(item);
         let out = host.popup_pointer_click(point);
         assert!(out.ui_actions().any(|a| matches!(a, UiAction::WorkspaceManager {
             command: WorkspaceCommand::ShowInSwitcher { visible: true, .. }
@@ -924,7 +924,7 @@ mod tests {
             let row = popup.items.iter().find(|r| matches!(r.action, Some(UiAction::Phone {
                 action: layer_ui::PhoneAction::Drawing { id: 2, close: value }
             }) if value == close)).unwrap().rect;
-            let out = host.popup_pointer_click([row.x + row.width * 0.5, row.y + row.height * 0.5]);
+            let out = host.popup_pointer_click(host.menu_row_center(row));
             assert!(out.ops.iter().any(|op| match op {
                 AppOutputOp::Action(SessionCommand::CloseDrawingTab(id)) => close && id == "2",
                 AppOutputOp::Action(SessionCommand::SelectDrawingTab(id)) => !close && id == "2",

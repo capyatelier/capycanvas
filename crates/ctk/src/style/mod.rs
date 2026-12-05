@@ -123,8 +123,7 @@ impl ElevationTokens {
     pub fn shadow_bounds(&self, rect: Rect, elevated: bool) -> Rect {
         if rect.is_empty() { return Rect::ZERO; }
         let (offset, blur) = if elevated { (self.expanded_offset, self.expanded_blur) } else { (self.panel_offset, self.panel_blur) };
-        let spread = (blur.max(0.0) * 2.5).ceil() + 2.0;
-        rect.union(rect.translate(0.0, offset).expand(spread)).expand(2.0)
+        rect.shadow_bounds([0., offset], blur, 0.).expand(2.)
     }
 }
 
@@ -344,13 +343,20 @@ pub trait SeparatorCatalog {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MenuStyle {
-    pub surface_fill: Color, pub surface_border: Border, pub surface_shadow: Shadow, pub surface_radius: f32,
+    pub surface_fill: Color, pub surface_border: Border, pub surface_shadow: Shadow, pub surface_radius: f32, pub surface_shape: ShapeKind,
     pub pad_x: f32, pub pad_y: f32, pub row_height: f32, pub separator_height: f32, pub separator_color: Color,
-    pub anchor_align: crate::PlacementAlign, pub anchor_gap: f32,
+    pub anchor_align: crate::PlacementAlign, pub anchor_gap: f32, pub pointer_icon: Option<&'static str>,
+    pub item_pad_x: f32, pub shortcut_gap: f32,
     pub min_width: f32, pub max_width: f32, pub item_radius: f32, pub item_fill: Color,
-    pub text_color: Color, pub shortcut_color: Color, pub icon_color: Color, pub check_color: Color,
+    pub text_color: Color, pub shortcut_color: Color, pub icon_color: Color, pub submenu_color: Color, pub check_color: Color,
     pub text: TypeStyle, pub shortcut_text: TypeStyle, pub icon_size: f32,
     pub check_icon: &'static str, pub back_icon: &'static str, pub submenu_icon: &'static str, pub transition: Option<Transition>,
+}
+
+impl MenuStyle {
+    pub(crate) fn label_offset(self, gutter_slots: u8) -> f32 {
+        self.item_pad_x + f32::from(gutter_slots) * (self.icon_size + 6.)
+    }
 }
 
 pub trait MenuCatalog {

@@ -632,8 +632,7 @@ impl DrawCmd {
                 b.union(Rect::new(v.pos[0] - r, v.pos[1] - r, r * 2.0, r * 2.0))
             }),
             Self::ShadowSdf { rect, offset, blur_radius, spread, .. } => {
-                let margin = (blur_radius.max(0.0) * 2.5).ceil() + spread.max(0.0) + 2.0;
-                rect.union(rect.translate(offset[0], offset[1]).expand(margin))
+                rect.shadow_bounds(*offset, *blur_radius, *spread)
             }
             Self::GlyphRun { glyphs, .. } => glyphs.iter().fold(Rect::ZERO, |b, g| {
                 b.union(Rect::new(g.x, g.y - g.size_px, g.size_px, g.size_px * 1.4))

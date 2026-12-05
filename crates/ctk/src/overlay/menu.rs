@@ -2,7 +2,7 @@ use ctk_scene::{Radii, Rect, SceneTransaction, TextAlign, TextTruncate};
 
 use crate::interaction::Interaction;
 use crate::overlay::popup_scene;
-use crate::overlay::stack::{PopupItemLayout, PopupModel};
+use crate::overlay::stack::{MenuPointer, PopupItemLayout, PopupModel};
 use crate::paint::PaintCtx;
 use crate::style::{FocusRing, MenuCatalog, TypeStyle};
 
@@ -25,11 +25,15 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
         origin: [f32; 2],
         focus_visible: bool,
     ) {
-        let base = theme.menu_style(self.class, ctx.tone, Interaction::NONE);
-        let [ox, oy] = origin;
         let [w, h] = self.popup.logical_size.map(|v| v.max(1) as f32);
-        let mut surface = ctx
-            .declare(Rect::new(ox, oy, w, h))
+        self.paint_pane(ctx, theme, Rect::new(origin[0], origin[1], w, h), None, focus_visible);
+    }
+
+    pub(super) fn paint_pane<T, O, Th: MenuCatalog<Class = C>>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, pane: Rect, pointer: Option<MenuPointer>, focus_visible: bool,
+    ) {
+        let base = theme.menu_style(self.class, ctx.tone, Interaction::NONE);
+        let mut surface = ctx.declare(pane).shape(base.surface_shape)
             .radii(Radii::uniform(base.surface_radius))
             .fill(base.surface_fill)
             .border(base.surface_border);
@@ -37,12 +41,29 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
             surface = surface.shadow(base.surface_shadow);
         }
         surface.finish();
-        let oy = oy - self.popup.scroll_y;
+        if let Some(pointer) = pointer {
+            ctx.with_clip(pointer.clip, Radii::ZERO, |ctx| {
+                let border = base.surface_border;
+                let outline = base.surface_fill.alpha_over(border.color, border.color.0[3]);
+                ctx.declare(pointer.diamond).icon(pointer.icon, outline, None).finish();
+                let inner = pointer.diamond.expand(-border.width * std::f32::consts::SQRT_2);
+                ctx.declare(inner).icon(pointer.icon, base.surface_fill, None).finish();
+            });
+        }
+        let rows = self.popup.row_viewport().translate(pane.x, pane.y);
+        ctx.with_clip(rows, Radii::uniform((base.surface_radius - (rows.y-pane.y)).max(0.)), |ctx| self.paint_rows(ctx, theme, pane, focus_visible));
+    }
+
+    fn paint_rows<T, O, Th: MenuCatalog<Class = C>>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, pane: Rect, focus_visible: bool,
+    ) {
+        let base = theme.menu_style(self.class, ctx.tone, Interaction::NONE);
+        let (ox, oy, w, h) = (pane.x, pane.y - self.popup.scroll_y, pane.width, pane.height);
         for &sep_y in &self.popup.separator_ys {
             let sep = Rect::new(
-                ox + base.pad_x + 4.0,
+                ox + base.pad_x,
                 oy + sep_y - 0.5,
-                (w - base.pad_x * 2.0 - 8.0).max(8.0),
+                (w - base.pad_x * 2.0).max(0.),
                 1.0,
             );
             ctx.declare(sep)
@@ -62,7 +83,12 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
     }
 
     pub fn scene<Th: MenuCatalog<Class = C>>(&self, theme: &Th) -> SceneTransaction {
-        popup_scene(self.popup.logical_size, self.scale, |ctx| self.paint(ctx, theme))
+        popup_scene(self.popup.logical_size, self.scale, |ctx, hits| {
+            self.paint(ctx, theme);
+            let [w,h] = self.popup.logical_size;
+            super::stack::MenuBody::new(Rect::new(0., 0., w as f32, h as f32),
+                &theme.menu_style(self.class, ctx.tone, Interaction::NONE)).add_input(hits);
+        })
     }
 }
 
@@ -84,9 +110,9 @@ fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
             weight: 600.0,
         };
         let rect = Rect::new(
-            item_rect.x + 10.0,
+            item_rect.x + style.item_pad_x,
             item_rect.y + (item_rect.height - heading_style.line_height) * 0.5,
-            (item_rect.width - 20.0).max(16.0),
+            (item_rect.width - 2. * style.item_pad_x).max(0.),
             heading_style.line_height,
         );
         ctx.declare(rect)
@@ -110,10 +136,10 @@ fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
     }
     let check_tint = if item.enabled { style.check_color } else { style.text_color };
     let icon_tint = if item.enabled { style.icon_color } else { style.text_color };
-    let shortcut_tint = if item.enabled { style.shortcut_color } else { style.text_color };
+    let shortcut_tint = style.shortcut_color;
     let gutter_y = item_rect.y + (item_rect.height - style.icon_size) * 0.5;
-    let first_r = Rect::new(item_rect.x + 8.0, gutter_y, style.icon_size, style.icon_size);
-    let label_x = if item.section_has_dual_gutter {
+    let first_r = Rect::new(item_rect.x + style.item_pad_x, gutter_y, style.icon_size, style.icon_size);
+    let slots = if item.section_has_dual_gutter {
         let second_r = Rect::new(first_r.max_x() + 6.0, gutter_y, style.icon_size, style.icon_size);
         if item.selected == Some(true) {
             ctx.declare(first_r).icon(style.check_icon, check_tint, None).finish();
@@ -121,26 +147,28 @@ fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
         if let Some(icon) = item.icon {
             ctx.declare(second_r).icon_id(icon, icon_tint, None).finish();
         }
-        second_r.max_x() + 6.0
+        2
     } else if item.section_has_gutter {
         if item.selected == Some(true) {
             ctx.declare(first_r).icon(style.check_icon, check_tint, None).finish();
         } else if let Some(icon) = item.icon {
             ctx.declare(first_r).icon_id(icon, icon_tint, None).finish();
         }
-        first_r.max_x() + 6.0
+        1
     } else {
-        item_rect.x + 10.0
+        0
     };
+    let label_x = item_rect.x + style.label_offset(slots);
+    let end = item_rect.max_x() - style.item_pad_x;
     let right_reserve = if item.has_submenu {
-        style.icon_size + 12.0
+        style.icon_size + 6.
     } else if let Some(sc) = &item.shortcut {
         let sc_w = ctx.measure_text(sc.as_str(), style.shortcut_text, None).width;
-        (sc_w + 16.0).min(item_rect.width * 0.42)
+        (sc_w + style.shortcut_gap).min((end - label_x).max(0.))
     } else {
-        10.0
+        0.
     };
-    let (label_w, label_h) = ((item_rect.max_x() - right_reserve - label_x).max(16.0), style.text.line_height);
+    let (label_w, label_h) = ((end - right_reserve - label_x).max(0.), style.text.line_height);
     ctx.declare(Rect::new(label_x, item_rect.y + (item_rect.height - label_h) * 0.5, label_w, label_h))
         .text(item.label.as_str(), style.text, style.text_color, TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis)
@@ -148,16 +176,16 @@ fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
         .finish();
     if item.has_submenu {
         let ar = Rect::new(
-            item_rect.max_x() - style.icon_size - 6.0,
+            end - style.icon_size,
             item_rect.y + (item_rect.height - style.icon_size) * 0.5,
             style.icon_size,
             style.icon_size,
         );
-        ctx.declare(ar).icon(style.submenu_icon, icon_tint, None).finish();
+        ctx.declare(ar).icon(style.submenu_icon, style.submenu_color, None).finish();
     } else if let Some(sc) = &item.shortcut {
-        let (sc_w, sc_h) = ((right_reserve - 8.0).max(12.0), style.shortcut_text.line_height);
+        let (sc_w, sc_h) = ((right_reserve - style.shortcut_gap).max(0.), style.shortcut_text.line_height);
         ctx.declare(Rect::new(
-            item_rect.max_x() - sc_w - 8.0,
+            end - sc_w,
             item_rect.y + (item_rect.height - sc_h) * 0.5,
             sc_w,
             sc_h,

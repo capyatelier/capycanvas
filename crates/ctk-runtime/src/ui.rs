@@ -576,6 +576,12 @@ pub(crate) struct FramePlatform {
     tooltip: Option<Arc<SceneTransaction>>,
 }
 
+impl FramePlatform {
+    fn popup(&self, slot: PopupSlot) -> Option<&Arc<SceneTransaction>> {
+        match slot { PopupSlot::Menu => self.menu.as_ref(), PopupSlot::Tooltip => self.tooltip.as_ref() }
+    }
+}
+
 struct UiLoop<App: CtkApp> {
     app: App,
     shared: Arc<SharedState<App::Snapshot>>,
@@ -1133,7 +1139,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             presented.map(|frame| self.capture_presented_pointer(frame, sc))
         };
         if let Some(platform) = platform {
-            self.parent_platform = Some((parent_seq, Arc::clone(&platform)));
+            let previous_platform = self.parent_platform.replace((parent_seq, Arc::clone(&platform)));
             let diff = self.reconciler.reconcile(&platform.desired);
 
             for (slot, prev, changed) in [
@@ -1143,12 +1149,16 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
                 let Some(next) = changed else { continue };
                 match next {
                     Some(spec) => {
-                        let open_surface = prev.is_none_or(|p| spec.surface_changed(&p));
+                        let scene = platform.popup(slot);
+                        let old_scene = previous_platform.as_ref().and_then(|(_, p)| p.popup(slot));
+                        let input_changed = old_scene.map(|s| &s.hit_regions) != scene.map(|s| &s.hit_regions);
+                        let open_surface = input_changed || prev.is_none_or(|p| spec.surface_changed(&p));
                         let rebuild_scene = open_surface || prev.is_none_or(|p| spec.content_changed(&p));
                         if open_surface {
                             self.shell.send(ShellCmd::OpenPopup(PopupOpenSpec {
                                 slot,
                                 generation: spec.id,
+                                input_region: scene.map(|s| s.hit_regions.clone()),
                                 anchor_rect: spec.anchor_rect,
                                 placed_origin: spec.placed_origin,
                                 logical_size: spec.logical_size,
@@ -1157,12 +1167,12 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
                             }));
                         }
                         if rebuild_scene
-                            && let Some(scene) = match slot { PopupSlot::Menu => &platform.menu, PopupSlot::Tooltip => &platform.tooltip }
+                            && let Some(scene) = scene
                         {
                             let _ = self.comp_tx.send(CompMsg::PopupScene {
                                 slot,
                                 generation: spec.id,
-                                scene: Arc::clone(scene),
+                                scene: scene.clone(),
                                 opened_input_ns: spec.opened_input_ns,
                             });
                         }

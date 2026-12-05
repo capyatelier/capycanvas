@@ -24,15 +24,14 @@ pub use tooltip::TooltipPopup;
 
 pub fn pointer_anchor([x, y]: [f32; 2]) -> Rect { Rect::new(x, y, 1.0, 1.0) }
 
-pub(crate) fn popup_scene(logical_size: [u32; 2], scale: f32, paint: impl FnOnce(&mut PaintCtx<'_, (), ()>)) -> SceneTransaction {
+pub(crate) fn popup_scene(logical_size: [u32; 2], scale: f32, paint: impl FnOnce(&mut PaintCtx<'_, (), ()>, &mut HitRegionBuilder)) -> SceneTransaction {
     let (w, h) = (logical_size[0].max(1) as f32, logical_size[1].max(1) as f32);
     let mut builder: SubtreeBuilder<(), ()> = SubtreeBuilder::new([w, h], scale.max(0.5), false, InteractionSnapshot::empty());
-    paint(&mut PaintCtx::from_builder(&mut builder));
+    let mut hits = HitRegionBuilder::new();
+    paint(&mut PaintCtx::from_builder(&mut builder), &mut hits);
     let (mut transforms, mut effects) = (TransformTree::new(), EffectTree::new());
     transforms.resolve();
     effects.resolve();
-    let mut hits = HitRegionBuilder::new();
-    hits.push(Rect::new(0.0, 0.0, w, h), true, None);
     SceneTransaction {
         display_list: Arc::new(builder.list), transforms, clips: builder.clips, effects,
         scrolls: ScrollTree::new(), hit_regions: hits.build(), dirty_rects: Vec::new(), full_redraw: true,

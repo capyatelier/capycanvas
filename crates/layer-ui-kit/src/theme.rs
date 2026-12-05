@@ -637,11 +637,15 @@ impl Default for CapyTheme {
 impl CapyTheme {
     pub const FONT_FAMILIES: &'static [&'static str] = &[layer_ui::ColorArcCaption::FONT_FAMILY];
 
-    pub fn popup_menu_style(&self, attached: bool) -> MenuStyle {
+    pub fn popup_menu_style(&self, presentation: Option<layer_ui::MenuPresentation>) -> MenuStyle {
         let mut style = self.menu_style(CapyClass, SurfaceTone::Opaque, Interaction::default());
-        if !attached {
-            style.anchor_align = ctk::PlacementAlign::Start;
-            style.anchor_gap = 0.0;
+        if presentation.is_some_and(|p| p.has_arrow) {
+            style.pointer_icon = Some("layer-menu-pointer-symbolic");
+        } else {
+            style.anchor_gap = 0.;
+            if !presentation.is_some_and(|p| p.anchor == layer_ui::MenuAnchor::Widget) {
+                style.anchor_align = ctk::PlacementAlign::Start;
+            }
         }
         style
     }
@@ -1230,13 +1234,21 @@ impl MenuCatalog for CapyTheme {
         s.pad_y = 7.0;
         s.separator_height = 13.0;
         s.surface_radius = 15.0;
+        s.surface_shape = ctk_scene::ShapeKind::Circle;
         s.item_radius = 9.0;
+        s.item_pad_x = 12.;
+        s.shortcut_gap = 12.;
         s.text = m.typography.body;
         s.shortcut_text = m.typography.body;
-        s.check_color = c.text;
-        if state.contains(Interaction::DISABLED) {
-            s.text_color = c.text.with_alpha(0.5);
-        }
+        let foreground = c.view_foreground;
+        let opacity = if state.contains(Interaction::DISABLED) { 0.5 } else { 1. };
+        s.text_color = foreground.with_alpha(foreground.0[3] * opacity);
+        s.check_color = s.text_color;
+        s.icon_color = s.text_color;
+        s.shortcut_color = foreground.with_alpha(s.text_color.0[3] * 0.55);
+        s.separator_color = c.border;
+        s.icon_size = m.icon.md;
+        s.submenu_color = foreground.with_alpha(s.text_color.0[3] * 0.30);
         if state.contains(Interaction::PRESSED) {
             s.item_fill = c.text.with_alpha(0.16);
         } else if state.contains(Interaction::HOVER) {

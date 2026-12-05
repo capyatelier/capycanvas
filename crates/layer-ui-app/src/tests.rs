@@ -91,6 +91,11 @@ impl WorkspaceHost {
     pub(super) fn scroll_event(&mut self, pos: [f32; 2], delta: [f32; 2], now: u64) -> crate::UiEventOutcome {
         self.scroll_event_for_scene(pos, delta, KeyModifiers::default(), now, 0, None)
     }
+    pub(crate) fn menu_row_center(&self, row: ctk_scene::Rect) -> [f32; 2] {
+        let body = self.target_rect(TargetQuery::PopupMenu).unwrap();
+        let surface = self.menu_placement().unwrap().1;
+        [body.x - surface.x + row.x + row.width * 0.5, body.y - surface.y + row.y + row.height * 0.5]
+    }
     fn menu_placement(&self) -> Option<(u64, ctk_scene::Rect)> {
         let surface = self.popup_surface(ctk::PopupSlot::Menu, None, 1.)?;
         let [x, y] = surface.placed_origin?;
@@ -2226,10 +2231,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
     let popup_scene = host.popup_scene(ctk::PopupSlot::Menu, Some(true), 1.0).unwrap();
     assert!(!popup_scene.display_list.commands.is_empty());
     let enabled_item = popup.items.iter().find(|i| i.enabled).expect("enabled menu item");
-    let item_center = [
-        enabled_item.rect.x + enabled_item.rect.width * 0.5,
-        enabled_item.rect.y + enabled_item.rect.height * 0.5,
-    ];
+    let item_center = host.menu_row_center(enabled_item.rect);
     assert!(host.popup_pointer_motion(item_center));
     let hovered_tree = host.native_popup_a11y().expect("native menu");
     let hovered = hovered_tree.nodes.iter().find(|(id, _)| *id == hovered_tree.focus).unwrap();
@@ -6779,6 +6781,60 @@ fn slider_move_without_value_change_triggers_zero_rebuilds() {
 }
 
 #[test]
+fn menu_bar_pointer_follows_each_opener_without_shifting_menu_rows() {
+    let mut h = A11yHarness::windows();
+    for opener in ["application-menu-file", "application-menu-edit"] {
+        let node = h.tree().req(opener).0;
+        assert!(h.click(node).popup_changed);
+        let menu = h.host.active_menu_popup().unwrap();
+        let body = menu.placed_rect(ctk_scene::Rect::new(0., 0., h.viewport[0], h.viewport[1]));
+        let anchor = menu.anchor_rect;
+        let item = menu.items.iter().find(|i| i.enabled && i.action.is_some() && i.submenu.is_empty()).unwrap();
+        let row = item.rect;
+        let action = item.action.clone().unwrap();
+        let popup = h.host.popup_surface(ctk::PopupSlot::Menu, None, 1.).unwrap();
+        let [sx, sy] = popup.placed_origin.unwrap();
+        assert!(sy <= body.y - 12., "native surface must include the pointer above the menu body: surface={sy}, body={body:?}");
+        let point = [anchor.x + anchor.width * 0.5 - sx, body.y - sy - 5.];
+        let scene = h.host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.).unwrap();
+        assert!(scene.display_list.commands.iter().any(|c| matches!(c,
+            ctk_scene::DrawCmd::Icon { icon, rect, .. } if icon.as_str() == "layer-menu-pointer-symbolic" && rect.contains(point)
+        )), "the actual popup scene must point to {opener}");
+        assert!(scene.hit_regions.opaque_at(point));
+        let neighboring_opener = [point[0] + 35., point[1]];
+        assert!(!scene.hit_regions.opaque_at(neighboring_opener), "the shadow must pass input to the neighboring opener");
+        h.host.popup_pointer_motion(point);
+        let result = h.host.popup_pointer_click([body.x - sx + row.x + 4., body.y - sy + row.max_y() - 1.]);
+        assert!(result.ui_actions().any(|a| *a == action));
+        assert!(h.host.active_menu_popup().is_none());
+    }
+}
+
+#[test]
+fn all_menu_bar_headings_mount_the_live_labels_shortcuts_and_enabled_commands() {
+    let mut h = A11yHarness::windows();
+    for key in layer_ui::ApplicationMenu::ALL {
+        let model = h.session.application_menu(key);
+        let rect = h.host.target_rect(TargetQuery::Menu(key)).unwrap();
+        assert!(h.host.open_menu_popup(key, rect, 10));
+        let menu = h.host.active_menu_popup().unwrap();
+        let expected: Vec<_> = model.sections.iter().flatten().collect();
+        assert_eq!(menu.items.len(), expected.len(), "{key:?}");
+        for (row, item) in menu.items.iter().zip(expected) {
+            assert_eq!(row.label, item.label);
+            assert_eq!(row.enabled, item.enabled && !item.is_heading(), "{}", item.label);
+            assert_eq!(row.selected, item.selected);
+            assert_eq!(row.has_submenu, !item.sections.is_empty());
+            let shortcut = item.bindings.first().map(|key| key.localized_label(Platform::Windows, h.session.localization()))
+                .or_else(|| (!item.hint.is_empty()).then(|| item.hint.clone()));
+            assert_eq!(row.shortcut, shortcut, "{}", item.label);
+        }
+        h.host.key_event(&KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE,
+            utf8: String::new(), modifiers: KeyModifiers::default() }, 11);
+    }
+}
+
+#[test]
 fn menu_bar_arrows_switch_between_visible_headings_and_restore_focus() {
     let mut h = A11yHarness::windows();
     let node = h.tree().req("application-menu-file").0;
@@ -6798,7 +6854,8 @@ fn short_menu_reveals_keyboard_and_accessibility_rows_without_changing_the_surfa
     h.viewport = [800.0, 260.0];
     let _ = h.host.build_scene(h.viewport, 1.0, Some(false), 1);
     assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::Edit, ctk_scene::Rect::new(80.0, 10.0, 45.0, 22.0), 2));
-    let (generation, bounds) = h.host.menu_placement().unwrap();
+    let (generation, surface) = h.host.menu_placement().unwrap();
+    let bounds = h.host.target_rect(TargetQuery::PopupMenu).unwrap();
     assert!(bounds.y >= 32.0 && bounds.max_y() <= h.viewport[1]);
     let tree = h.tree();
     let (menu_node, menu) = tree.0.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Menu).unwrap();
@@ -6816,7 +6873,8 @@ fn short_menu_reveals_keyboard_and_accessibility_rows_without_changing_the_surfa
     let tree = h.tree();
     assert!(tree.0.nodes.iter().find(|(id,_)| *id==first).unwrap().1.bounds().unwrap().y0 >= bounds.y as f64);
     assert_eq!(h.host.menu_placement().unwrap().0, generation);
-    assert_eq!(h.host.menu_placement().unwrap().1, bounds);
+    assert_eq!(h.host.menu_placement().unwrap().1, surface);
+    assert_eq!(h.host.target_rect(TargetQuery::PopupMenu), Some(bounds));
 }
 
 #[test]
@@ -6825,16 +6883,17 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     let mut h = A11yHarness::windows();
     let anchor = Rect::new(1510.0, 32.0, 42.0, 24.0);
     assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::Image, anchor, 1));
-    let (generation, root_bounds) = h.host.menu_placement().unwrap();
+    let (generation, root_surface) = h.host.menu_placement().unwrap();
+    let root_bounds = h.host.target_rect(TargetQuery::PopupMenu).unwrap();
     let root = h.host.active_menu_popup().unwrap();
     let opener = root.items.iter().find(|i| i.has_submenu && i.enabled).unwrap();
     let index = opener.index;
     let label = opener.label.clone();
     let opener_rect = opener.rect.translate(root_bounds.x, root_bounds.y);
     let center = |r: Rect| [r.x + r.width / 2.0, r.y + r.height / 2.0];
-    assert!(h.host.popup_pointer_motion(center(opener.rect)));
+    assert!(h.host.popup_pointer_motion(h.host.menu_row_center(opener.rect)));
     let (_, wide) = h.host.menu_placement().unwrap();
-    assert!(wide.x < root_bounds.x && wide.max_x() == root_bounds.max_x());
+    assert!(wide.x < root_surface.x && wide.max_x() == root_surface.max_x());
     let child = h.host.active_menu_popup().unwrap();
     let first = child.items[0].label.clone();
     let child_id = child.id;
@@ -6879,11 +6938,11 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     assert!(h.host.menu_placement().unwrap().1.width <= h.viewport[0]);
     let back = child.items.last().unwrap();
     assert_eq!(back.icon.as_ref().map(|i| i.as_str()), Some("go-previous-symbolic"));
-    let pt = center(back.rect);
+    let pt = h.host.menu_row_center(back.rect);
     assert!(h.host.popup_pointer_click(pt).popup_changed);
     let root = h.host.active_menu_popup().unwrap();
     assert_eq!(root.id, generation);
-    let pt = center(root.items[index].rect);
+    let pt = h.host.menu_row_center(root.items[index].rect);
     h.host.popup_pointer_motion(pt);
     assert_eq!(h.host.active_menu_popup().unwrap().id, generation);
     assert!(h.host.popup_pointer_click(pt).popup_changed);
@@ -6916,7 +6975,7 @@ fn steady_popup_hover_keeps_constant_part_table_and_zero_redraws_after_transitio
     assert_eq!(host.popups_len(), 0);
 
     let item = menu.items.iter().find(|it| it.is_interactive()).expect("interactive menu item");
-    let pt = [item.rect.x + item.rect.width * 0.5, item.rect.y + item.rect.height * 0.5];
+    let pt = host.menu_row_center(item.rect);
     let first = host.popup_pointer_motion(pt);
     assert!(first);
     let mut changes = 0usize;
@@ -7809,13 +7868,13 @@ fn presented_layout_keeps_semantics_and_popup_anchor_on_the_prior_frame() {
     assert_eq!(host.active_menu_popup().unwrap().anchor_rect, blend);
     let a_bounds = ctk_scene::Rect::new(0., 0., a_view[0], a_view[1]);
     let b_bounds = ctk_scene::Rect::new(0., 0., b_view[0], b_view[1]);
-    let placed_a = host.menu_placement().unwrap().1;
+    let placed_a = host.target_rect(TargetQuery::PopupMenu).unwrap();
     assert_eq!(placed_a, host.active_menu_popup().unwrap().placed_rect(a_bounds));
     assert_eq!(placed_a.intersect(a_bounds), placed_a);
     assert!(host.ack_scene_presented_retaining(2, 2), "presented resize must reflow open popup");
     let next = host.target_rect(TargetQuery::LayerBlend).expect("frame B blend");
     assert_ne!(next, blend, "both geometry reads must follow the presentation");
-    assert_eq!(host.menu_placement().unwrap().1, host.active_menu_popup().unwrap().placed_rect(b_bounds));
+    assert_eq!(host.target_rect(TargetQuery::PopupMenu).unwrap(), host.active_menu_popup().unwrap().placed_rect(b_bounds));
     let popup = host.native_popup_a11y().expect("applied popup receipt");
     let leaf = popup.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::MenuItem).unwrap().0;
     host.close_menu_popup();
@@ -7948,10 +8007,7 @@ fn layer_row_context_menu_targets_invoked_unselected_row_via_secondary_click_and
     let delete_rect = assert_row1_destructive_actions(&host);
     let _ = host.pen_event_with_tool(7, ContactPhase::Up, pt1, viewport, due + 1_000_000);
 
-    let click_delete = host.popup_pointer_click([
-        delete_rect.x + delete_rect.width * 0.5,
-        delete_rect.y + delete_rect.height * 0.5,
-    ]);
+    let click_delete = host.popup_pointer_click(host.menu_row_center(delete_rect));
     assert!(click_delete.ui_actions().eq([&UiAction::Layer { action: LayerAction::Delete { id: layer_1 } }]));
     for action in click_delete.into_ui_actions() {
         let _ = session.dispatch(action).unwrap();
@@ -8537,7 +8593,7 @@ fn p6_proof_pending_print_and_external_off_follow_shared_mode() {
     assert!(a11y_click(&mut host, *profile, 1).popup_changed);
     let popup = host.active_menu_popup().unwrap();
     let item = popup.items.iter().find(|item| matches!(item.action, Some(UiAction::PrintProof { edit: PrintProofEdit::Profile { space: RgbSpace::Srgb }, .. }))).unwrap();
-    let out = host.popup_pointer_click([item.rect.x + item.rect.width * 0.5, item.rect.y + item.rect.height * 0.5]);
+    let out = host.popup_pointer_click(host.menu_row_center(item.rect));
     assert!(out.ui_actions().any(|a| matches!(a, UiAction::PrintProof { document_epoch, edit: PrintProofEdit::Profile { space: RgbSpace::Srgb }, .. } if *document_epoch == snapshot.document.document_file.epoch)));
     let mut proof = ProofRecipe::new("Printer".into(), ColorProfile::Builtin(RgbSpace::Srgb));
     proof.conversion.intent = RenderingIntent::AbsoluteColorimetric;
@@ -8741,7 +8797,7 @@ fn p6_row_context_selects_clicked_nonactive_layer_and_rejects_stale_receipt() {
     host.update_snapshot(snap, 8_000_000);
     let popup = host.active_menu_popup().expect("live row menu after stale reply");
     let delete = popup.items.iter().find(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::Delete { id } }) if id == target)).unwrap().rect;
-    let point = [delete.x + delete.width * 0.5, delete.y + delete.height * 0.5];
+    let point = host.menu_row_center(delete);
     let result = host.popup_pointer_click(point);
     assert!(result.ui_actions().eq([&UiAction::Layer { action: LayerAction::Delete { id: target } }]));
     session.dispatch(result.into_ui_actions().next_back().unwrap()).unwrap();
@@ -9140,7 +9196,7 @@ fn p6_gradient_journey(panel: Panel) {
     let menu = host.active_menu_popup().expect("gradient interpolation menu");
     let choice = menu.items.iter().find(|item| matches!(item.action, Some(UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Interpolation { value }, .. } }) if value == desired)).unwrap().rect;
     now += 1_000_000;
-    let out = host.popup_pointer_click([choice.x + choice.width * 0.5, choice.y + choice.height * 0.5]);
+    let out = host.popup_pointer_click(host.menu_row_center(choice));
     apply(&mut host, &mut session, &mut snapshot, out, now);
     assert_eq!(p6_gradient_value(&session, panel).interpolation, desired);
     let tree = host.build_accessibility_tree();
@@ -9277,7 +9333,7 @@ fn p6_palette_swatch_context_renames_clicked_color_after_owner_selection_and_ret
     let menu = host.active_menu_popup().unwrap();
     assert!(menu.items.iter().any(|item| matches!(item.action, Some(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Remove { id } } }) if id == clicked)));
     let rename = menu.items.iter().find(|item| matches!(item.action, Some(UiAction::PaletteCommand { command: PaletteCommand::RenameColor { id }, .. }) if id == clicked)).unwrap().rect;
-    let picked = host.popup_pointer_click([rename.x + rename.width * 0.5, rename.y + rename.height * 0.5]);
+    let picked = host.popup_pointer_click(host.menu_row_center(rename));
     let action = picked.into_ui_actions().find(|a| matches!(a, UiAction::PaletteCommand { command: PaletteCommand::RenameColor { id }, .. } if *id == clicked)).expect("clicked swatch rename action");
     assert!(!host.text_input_active(), "editor must wait for selection receipt");
     host.update_snapshot(snapshot.clone(), 4_000_000);
@@ -9310,7 +9366,7 @@ fn p6_palette_swatch_context_renames_clicked_color_after_owner_selection_and_ret
     host.pen_event_with_tool(12, ContactPhase::Up, point, viewport, due + 1_000_000);
     let menu = host.active_menu_popup().expect("swatch hold opens menu without selecting/reordering");
     let remove = menu.items.iter().find(|item| matches!(item.action, Some(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Remove { id } } }) if id == clicked)).unwrap().rect;
-    let removed = host.popup_pointer_click([remove.x + remove.width * 0.5, remove.y + remove.height * 0.5]);
+    let removed = host.popup_pointer_click(host.menu_row_center(remove));
     assert!(removed.ui_actions().eq([&library(ColorLibraryAction::Remove { id: clicked })]));
     session.dispatch(removed.into_ui_actions().next_back().unwrap()).unwrap();
     assert!(session.state().color_library.swatch(clicked).is_none());
@@ -9349,7 +9405,7 @@ fn mounted_color_slots_and_wheel_use_the_owner_context_and_restore_focus() {
     assert_menu(&host, &menu);
     assert_eq!(session.state().display_colors().slot, ColorSlot::Foreground);
     let edit_row = host.active_menu_popup().unwrap().items[0].rect;
-    let pick = host.popup_pointer_click([edit_row.x + edit_row.width * 0.5, edit_row.y + edit_row.height * 0.5]);
+    let pick = host.popup_pointer_click(host.menu_row_center(edit_row));
     assert!(pick.ui_actions().eq([&UiAction::ColorSlotMenu { slot, library: false }]));
     assert_eq!(host.focused_a11y_node(), Some(node));
     host.build_scene(viewport, 1.0, Some(true), 2_000_000);
