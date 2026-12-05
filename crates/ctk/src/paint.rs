@@ -7,7 +7,7 @@ use ctk_scene::{
     ClipId, ClipNode, Color, CursorIcon, CustomDraw, DrawCmd, EffectId, FillQuad, FillStyle,
     FontFamilyKind, GlassMode, IconId, PolylineVertex, Radii, Rect, ScrollId, ScrollNode,
     ShadowCutout, ShapeKind, Size, StrokeAlign, SyncedScrollOffset, TextAlign, TextMeasureRequest,
-    TextRun, TextTruncate, TransformId,
+    TextRun, TextTruncate, TextWrap, TransformId,
 };
 
 use crate::a11y::FocusPriority;
@@ -680,7 +680,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             shadow: None, shadow_spread: 0.0, shadow_cutout: None,
             glass: None, image: None, icon: None, hit: None, cursor: CursorIcon::Default,
             atlas_rotation: ctk_scene::Rotation::IDENTITY, text_baseline: None, glyph_fragment: false,
-            text: None, text_family: FontFamilyKind::SansSerif,
+            text: None, text_family: FontFamilyKind::SansSerif, text_wrap: TextWrap::Word,
             text_tabular_nums: false, text_truncate: TextTruncate::None, max_lines: None,
         }
     }
@@ -709,6 +709,7 @@ pub struct Element<'p, 'a, T = (), O = ()> {
     text_baseline: Option<f32>,
     glyph_fragment: bool,
     text_family: FontFamilyKind,
+    text_wrap: TextWrap,
     text_tabular_nums: bool,
     text_truncate: TextTruncate,
     max_lines: Option<u32>,
@@ -774,6 +775,7 @@ impl<T, O> Element<'_, '_, T, O> {
         self
     }
     pub fn text_family(mut self, family: FontFamilyKind) -> Self { self.text_family = family; self }
+    pub fn text_wrap(mut self, wrap: TextWrap) -> Self { self.text_wrap = wrap; self }
     pub fn text_tabular_nums(mut self, enabled: bool) -> Self {
         self.text_tabular_nums = enabled;
         self
@@ -884,7 +886,7 @@ impl<T, O> Element<'_, '_, T, O> {
                 .with_weight(style.weight)
                 .with_align(align)
                 .with_max_lines(self.max_lines)
-                .with_family(self.text_family)
+                .with_family(self.text_family).with_wrap(self.text_wrap)
                 .with_tabular_nums(self.text_tabular_nums)
                 .with_truncate(self.text_truncate);
             run.glyph_fragment = self.glyph_fragment;

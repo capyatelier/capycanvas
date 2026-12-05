@@ -280,32 +280,21 @@ impl ToolbarButton {
             .min(self.rect.height - m.spacing.lg)
             .max(m.icon.xs);
         if self.style.tile_label_lines > 0 {
-            let pad = m.spacing.lg;
-            let icon_r = Rect::new(
-                self.rect.x + pad,
-                self.rect.y + (self.rect.height - isz) * 0.5,
-                isz,
-                isz,
-            );
+            let slot = Rect::new(self.rect.x, self.rect.y, layer_ui::TILE_SIZE.min(self.rect.width), self.rect.height);
+            let icon_r = centered_square(slot, isz);
             let style = if self.style.tile_label_bold { m.typography.header } else { m.typography.body };
             let text_h = (style.line_height * self.style.tile_label_lines as f32).min(self.rect.height - m.spacing.sm);
-            let tx = icon_r.max_x() + m.spacing.md;
+            let tx = slot.max_x();
             let text_r = Rect::new(
                 tx,
                 self.rect.y + (self.rect.height - text_h) * 0.5,
-                (self.rect.max_x() - tx - pad).max(8.0),
+                (self.rect.max_x() - tx - m.spacing.sm).max(0.0),
                 text_h,
             );
             ctx.declare(icon_r).icon(icon, tint, None).finish();
-            paint_text_styled(
-                ctx,
-                text_r,
-                label,
-                style,
-                tint,
-                TextAlign::Start,
-                Some(self.style.tile_label_lines),
-            );
+            ctx.declare(text_r).text(label, style, tint, TextAlign::Start)
+                .text_wrap(ctk_scene::TextWrap::WordChar)
+                .max_lines(Some(self.style.tile_label_lines)).text_truncate(TextTruncate::Ellipsis).finish();
             record(ElementKind::Icon, icon_r, Some(icon));
             record(ElementKind::TextRun, text_r, Some(label));
         } else {
@@ -1775,14 +1764,18 @@ mod tests {
     }
 
     fn capture<R>(size: [f32; 2], f: impl FnOnce(&mut PaintCtx<'_, (), u8>) -> R) -> (R, Vec<DrawCmd>) {
+        capture_at_scale(size, 1.0, f)
+    }
+
+    fn capture_at_scale<R>(size: [f32; 2], scale: f32, f: impl FnOnce(&mut PaintCtx<'_, (), u8>) -> R) -> (R, Vec<DrawCmd>) {
         let mut out = None;
         let mut comps = Components::new();
         comps.push(PaintProbe(Some(|ctx: &mut PaintCtx<'_, (), u8>| {
             out = Some(f(ctx));
         })));
-        let mut assembly = SceneAssembly::new(TransformTree::new(), size, 1.0, 0.0);
+        let mut assembly = SceneAssembly::new(TransformTree::new(), size, scale, 0.0);
         let mut target = assembly.splice_target();
-        comps.build_scene(&(), size, 1.0, &mut target);
+        comps.build_scene(&(), size, scale, &mut target);
         (out.unwrap(), assembly.list.commands)
     }
 
@@ -1879,6 +1872,49 @@ mod tests {
                 };
                 assert!(uv.iter().zip(expected_uv).all(|(a, b)| (a - b).abs() < 1e-6));
                 assert_eq!(tint, ink.with_alpha(0.45).0);
+            }
+        }
+    }
+
+    #[test]
+    fn labeled_toolbar_tiles_reserve_a_tile_column_for_the_icon() {
+        let theme = CapyTheme::dark_default();
+        let mut choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Brush });
+        choice.label = "Unterbelichtete Bildbereiche aufhellen".into();
+        let mut shaper = ctk_render::TextShaper::default();
+        for style in [layer_ui::TileStyle::MediumLabeled, layer_ui::TileStyle::Labeled] {
+            let [w, h] = style.size();
+            for scale in [1., 2.] {
+                let (_, cmds) = capture_at_scale([w, h], scale, |ctx| {
+                    let tile = ToolbarButton {
+                        rect: Rect::new(0., 0., w, h), style: style.into(),
+                        state: Interaction::NONE, drawer_edge: None,
+                    };
+                    tile.paint(ctx, &theme, &choice, ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
+                });
+                let icon = cmds.iter().find_map(|cmd| match cmd {
+                    DrawCmd::Icon { rect, icon, .. } if icon.as_str() == choice.icon => Some(*rect),
+                    _ => None,
+                }).unwrap();
+                let label = cmds.iter().find_map(|cmd| match cmd {
+                    DrawCmd::TextRun(run) if run.text.as_ref() == choice.label.as_str() => Some(run),
+                    _ => None,
+                }).unwrap();
+                assert_eq!(icon, Rect::new(10., (h - 16.) / 2., 16., 16.));
+                assert_eq!((label.rect.x, label.rect.max_x()), (36., w - 4.));
+                assert_eq!(label.max_lines, Some(style.label_lines()));
+                assert_eq!(label.truncate, TextTruncate::Ellipsis);
+                let mut physical = label.style();
+                physical.font_size *= scale;
+                let request = ctk_scene::TextMeasureRequest::new(&label.text, physical)
+                    .with_max_width(Some(label.rect.width * scale));
+                let measure = |shaper: &mut ctk_render::TextShaper, lines| {
+                    ctk_scene::TextMeasurer::measure_styled(shaper, request.with_max_lines(lines))
+                };
+                let one_line = measure(&mut shaper, Some(1));
+                let wrapped = measure(&mut shaper, label.max_lines);
+                assert!(wrapped.height > one_line.height && wrapped.width <= label.rect.width * scale + 1.);
+                assert!(measure(&mut shaper, None).height > wrapped.height);
             }
         }
     }

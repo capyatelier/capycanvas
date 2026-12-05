@@ -60,6 +60,7 @@ struct TextCacheKey {
     weight_bits: u32,
     scale_bits: u32,
     family: FontFamilyKind,
+    wrap: ctk_scene::TextWrap,
     tabular_nums: bool,
     line_height_bits: Option<u32>,
     align: TextAlign,
@@ -200,6 +201,9 @@ impl TextShaper {
             FontFamilyName::Generic(generic), FontFamilyName::Generic(GenericFamily::Emoji), FontFamilyName::named,
             |stack| builder.push_default(StyleProperty::FontFamily(FontFamily::List(stack.into()))),
         );
+        if style.wrap == ctk_scene::TextWrap::WordChar {
+            builder.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::BreakWord));
+        }
         if style.tabular_nums {
             builder.push_default(StyleProperty::FontFeatures(FontFeatures::List(TABULAR_NUMS_FEATURE[..].into())));
         }
@@ -318,6 +322,7 @@ impl GlyphAtlas {
             weight_bits: f32_key(run.font_weight),
             scale_bits: f32_key(scale),
             family: run.family,
+            wrap: run.wrap,
             tabular_nums: run.tabular_nums,
             line_height_bits: run.line_height.map(f32_key),
             align: run.align,

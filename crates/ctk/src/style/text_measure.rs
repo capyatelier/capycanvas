@@ -886,6 +886,9 @@ impl TextMeasurer for ParleyTextMeasurer {
             FontFamilyName::Generic(generic), FontFamilyName::Generic(GenericFamily::Emoji), FontFamilyName::named,
             |stack| builder.push_default(StyleProperty::FontFamily(FontFamily::List(stack.into()))),
         );
+        if req.style.wrap == ctk_scene::TextWrap::WordChar {
+            builder.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::BreakWord));
+        }
         if req.style.tabular_nums {
             builder.push_default(StyleProperty::FontFeatures(FontFeatures::List(
                 TABULAR_NUMS_FEATURE[..].into(),
@@ -1559,6 +1562,27 @@ mod tests {
             assert!((width(FontFamilyKind::SansSerif) - size * 2.8).abs() < 0.01);
             assert_eq!(width(FontFamilyKind::Named("Unknown")), width(FontFamilyKind::SansSerif));
         }
+    }
+
+    #[test]
+    fn cached_layout_breaks_long_words_only_when_the_text_style_requests_it() {
+        let (font, _) = latin_test_fonts();
+        let store = ResidentFontStore::with_source(GuardedFontSource {
+            ui_thread: std::thread::current().id(), ui_opens: Default::default(),
+            bg_initial_opens: Default::default(), bg_fallback_opens: Default::default(),
+            initial: vec![FontPackage::generic(GenericFamily::SansSerif, vec![font])],
+            fallback_glyphs: HashMap::new(), fallback_gate: None,
+        });
+        store.wait_until_ready();
+        let mut cached = CachedTextMeasurer::with_fonts(store);
+        let mut measure = cached.as_ctx();
+        let style = TextStyle::new(10.);
+        let run = |style| TextMeasureRequest::new("88888888", style).with_max_width(Some(28.));
+        let whole = measure.measure_styled(run(style));
+        let wrapped = measure.measure_styled(run(style.with_wrap(ctk_scene::TextWrap::WordChar)));
+        assert_eq!((whole.width, wrapped.width), (56., 28.));
+        assert!(wrapped.height > whole.height);
+        assert_eq!(measure.measure_styled(run(style)), whole);
     }
 
     #[test]

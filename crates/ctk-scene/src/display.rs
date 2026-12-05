@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::geometry::{FontFamilyKind, Radii, Rect, Size, TextStyle, fnv1a_bytes};
+use crate::geometry::{FontFamilyKind, Radii, Rect, Size, TextStyle, TextWrap, fnv1a_bytes};
 use crate::property::{
     ClipId, ClipTree, EffectId, EffectTree, NodeId, ScrollId, ScrollTree, TransformId,
     TransformTree,
@@ -366,6 +366,7 @@ pub struct TextRun {
     pub font_size: f32,
     pub font_weight: f32,
     pub family: FontFamilyKind,
+    pub wrap: TextWrap,
     pub tabular_nums: bool,
     pub line_height: Option<f32>,
     pub color: [f32; 4],
@@ -399,6 +400,7 @@ impl TextRun {
             font_size,
             font_weight: 400.0,
             family: FontFamilyKind::SansSerif,
+            wrap: TextWrap::Word,
             tabular_nums: false,
             line_height: None,
             color,
@@ -413,6 +415,7 @@ impl TextRun {
 
     pub fn with_weight(mut self, weight: f32) -> Self { self.font_weight = weight; self }
     pub fn with_family(mut self, family: FontFamilyKind) -> Self { self.family = family; self }
+    pub fn with_wrap(mut self, wrap: TextWrap) -> Self { self.wrap = wrap; self }
     pub fn with_tabular_nums(mut self, tabular_nums: bool) -> Self { self.tabular_nums = tabular_nums; self }
     pub fn with_line_height(mut self, line_height: Option<f32>) -> Self { self.line_height = line_height; self }
     pub fn with_align(mut self, align: TextAlign) -> Self { self.align = align; self }
@@ -424,6 +427,7 @@ impl TextRun {
             font_size: self.font_size,
             font_weight: self.font_weight,
             family: self.family,
+            wrap: self.wrap,
             tabular_nums: self.tabular_nums,
             line_height: self.line_height,
         }

@@ -48,11 +48,19 @@ impl FontFamilyKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextWrap {
+    #[default]
+    Word,
+    WordChar,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextStyle {
     pub font_size: f32,
     pub font_weight: f32,
     pub family: FontFamilyKind,
+    pub wrap: TextWrap,
     pub tabular_nums: bool,
     pub line_height: Option<f32>,
 }
@@ -63,10 +71,11 @@ impl Default for TextStyle {
 
 impl TextStyle {
     pub const fn new(font_size: f32) -> Self {
-        Self { font_size, font_weight: 400.0, family: FontFamilyKind::SansSerif, tabular_nums: false, line_height: None }
+        Self { font_size, font_weight: 400.0, family: FontFamilyKind::SansSerif, wrap: TextWrap::Word, tabular_nums: false, line_height: None }
     }
     pub const fn with_weight(mut self, font_weight: f32) -> Self { self.font_weight = font_weight; self }
     pub const fn with_family(mut self, family: FontFamilyKind) -> Self { self.family = family; self }
+    pub const fn with_wrap(mut self, wrap: TextWrap) -> Self { self.wrap = wrap; self }
     pub const fn with_tabular_nums(mut self, tabular_nums: bool) -> Self { self.tabular_nums = tabular_nums; self }
     pub const fn with_line_height(mut self, line_height: Option<f32>) -> Self { self.line_height = line_height; self }
 }
@@ -104,6 +113,7 @@ struct TextMeasureKey {
     size_bits: u32,
     weight_bits: u32,
     family: FontFamilyKind,
+    wrap: TextWrap,
     tabular_nums: bool,
     line_height_bits: Option<u32>,
     max_width_bits: Option<u32>,
@@ -134,6 +144,7 @@ impl TextMeasureCache {
             size_bits: f32_key(req.style.font_size),
             weight_bits: f32_key(req.style.font_weight),
             family: req.style.family,
+            wrap: req.style.wrap,
             tabular_nums: req.style.tabular_nums,
             line_height_bits: req.style.line_height.map(f32_key),
             max_width_bits: req.max_width.map(f32_key),

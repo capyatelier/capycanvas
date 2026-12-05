@@ -17,7 +17,7 @@ pub use display::{
 };
 pub use geometry::{
     Edges, FontFamilyKind, PixelRect, Radii, Rect, Rotation, Size, TextMeasureCache, TextMeasureRequest,
-    TextMeasurer, TextStyle,
+    TextMeasurer, TextStyle, TextWrap,
 };
 pub use property::{
     ClipId, ClipIdAllocator, ClipNode, ClipOffset, ClipTree, EffectId, EffectTree, NodeId,
