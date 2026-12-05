@@ -171,10 +171,11 @@ impl<C: Copy> DocumentTabBar<'_, C> {
     }
 }
 
-pub struct DockTabItem<S> {
+pub struct DockTabItem<S, I = &'static str> {
     pub natural_w: f32,
     pub label: S,
-    pub icon: &'static str,
+    pub icon: I,
+    pub icon_size: f32,
     pub active: bool,
     pub show_icon: bool,
     pub show_name: bool,
@@ -201,20 +202,19 @@ impl DockGripIcon {
     }
 }
 
-pub struct DockTabBar<'a, C, S> {
+pub struct DockTabBar<'a, C, S, I = &'static str> {
     pub class: C,
     pub rect: Rect,
     pub radii: Radii,
     pub top_radius: f32,
     pub foot_radius: f32,
-    pub icon_size: f32,
     pub grip_size: [f32; 2],
     pub grip_icon: DockGripIcon,
     pub grip_color: Option<Color>,
     pub glass_mode: Option<GlassMode>,
     pub dragging: bool,
     pub scroll_offset: f32,
-    pub items: &'a [DockTabItem<S>],
+    pub items: &'a [DockTabItem<S, I>],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -300,8 +300,19 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
-        mut make_tab_hit: impl FnMut(usize) -> T,
+        make_tab_hit: impl FnMut(usize) -> T,
         drag_hit: T, grip_hit: T,
+    ) -> DockTabAllocation {
+        self.paint_with_icons(ctx, theme, make_tab_hit, drag_hit, grip_hit, |ctx, icon, rect, tint, _| {
+            ctx.declare(rect).icon(icon, tint, Some(rect.width)).finish();
+        })
+    }
+}
+
+impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
+    pub fn paint_with_icons<T: PartialEq + Hash, O, Th: TabBarCatalog<Class = C>>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, mut make_tab_hit: impl FnMut(usize) -> T,
+        drag_hit: T, grip_hit: T, paint_icon: impl Fn(&mut PaintCtx<'_, T, O>, I, Rect, Color, Interaction),
     ) -> DockTabAllocation {
         let base = theme.tab_bar_measure_style(self.class, ctx.tone);
         let grip_slot_w = self.grip_size[0].clamp(0.0, self.rect.width.max(0.0));
@@ -315,7 +326,6 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
             self.rect.height,
         );
         let top_radius = if self.top_radius > 0.0 { self.top_radius } else { base.tab_radius };
-        let icon_sz = if self.icon_size > 0.0 { self.icon_size } else { base.icon_size };
         let foot_r = self.foot_radius.min(self.rect.height).max(0.0);
 
         struct PreparedTab<T> {
@@ -451,16 +461,16 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
             }
 
             let paint_content = |ctx: &mut PaintCtx<'_, T, O>,
-                                 item: &DockTabItem<S>,
+                                 item: &DockTabItem<S, I>,
                                  draw_r: Rect,
-                                 style: &crate::style::TabBarStyle| {
+                                 style: &crate::style::TabBarStyle, state: Interaction| {
                 let show_name = item.show_name && draw_r.width >= style.min_text_width;
                 let mut cx = draw_r.x + style.pad_x;
                 if item.show_icon {
-                    let sz = icon_sz.min(draw_r.height).min(draw_r.width);
+                    let sz = item.icon_size.min(draw_r.height).min(draw_r.width);
                     let ix = if show_name { cx } else { draw_r.x + (draw_r.width - sz) * 0.5 };
                     let ir = Rect::new(ix, draw_r.y + (draw_r.height - sz) * 0.5, sz, sz);
-                    ctx.declare(ir).icon(item.icon, style.icon_color, Some(sz)).finish();
+                    paint_icon(ctx, item.icon, ir, style.icon_color, state);
                     cx += sz + style.icon_gap;
                 }
                 if show_name {
@@ -524,7 +534,7 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
                             }
                         }
                     }
-                    paint_content(ctx, item, entry.draw_r, &style);
+                    paint_content(ctx, item, entry.draw_r, &style, state);
                     if !entry.hit_r.is_empty() {
                         ctx.hit_cursor(entry.hit_r, tab_cursor, entry.hit);
                     }
@@ -543,7 +553,7 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
                             .focus_ring(Some(ring))
                             .finish();
                     }
-                    paint_content(ctx, item, entry.draw_r, &style);
+                    paint_content(ctx, item, entry.draw_r, &style, state);
                 }
             });
 
@@ -553,7 +563,7 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
                     let state = ctx.interaction_for(&entry.hit, None)
                         .with(Interaction::SELECTED, item.active);
                     let style = theme.tab_bar_style(self.class, ctx.tone, state);
-                    paint_content(ctx, item, entry.draw_r, &style);
+                    paint_content(ctx, item, entry.draw_r, &style, state);
                 }
                 let hit_r = if entry.dragged { entry.base_r.intersect(self.rect) } else { entry.hit_r };
                 if !hit_r.is_empty() {
@@ -706,6 +716,7 @@ mod tests {
                 natural_w: 84.0,
                 label: "Color",
                 icon: "color-symbolic",
+                icon_size: 16.0,
                 active: false,
                 show_icon: true,
                 show_name: true,
@@ -717,6 +728,7 @@ mod tests {
                 natural_w: 92.0,
                 label: "Layers",
                 icon: "layers-symbolic",
+                icon_size: 16.0,
                 active: true,
                 show_icon: true,
                 show_name: true,
@@ -728,6 +740,7 @@ mod tests {
                 natural_w: 88.0,
                 label: "Brushes",
                 icon: "brushes-symbolic",
+                icon_size: 16.0,
                 active: false,
                 show_icon: true,
                 show_name: true,
@@ -747,7 +760,6 @@ mod tests {
             radii: Radii::uniform(18.0),
             top_radius: 18.0,
             foot_radius: TAB_FOOT_RADIUS,
-            icon_size: 16.0,
             grip_size: [20.0, 24.0],
             grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
             grip_color: Some(Color::rgba(1.0, 1.0, 1.0, 0.65)),
@@ -836,6 +848,7 @@ mod tests {
                 natural_w: 110.0,
                 label: "Layers",
                 icon: "layers-symbolic",
+                icon_size: 16.0,
                 active: true,
                 show_icon: true,
                 show_name: true,
@@ -847,6 +860,7 @@ mod tests {
                 natural_w: 110.0,
                 label: "Adjustments",
                 icon: "adjustments-symbolic",
+                icon_size: 16.0,
                 active: false,
                 show_icon: true,
                 show_name: true,
@@ -863,7 +877,6 @@ mod tests {
             radii: Radii::uniform(18.0),
             top_radius: 18.0,
             foot_radius: TAB_FOOT_RADIUS,
-            icon_size: 16.0,
             grip_size: [20.0, 24.0],
             grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
             grip_color: None,

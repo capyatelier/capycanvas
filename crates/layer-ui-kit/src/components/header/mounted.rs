@@ -348,8 +348,8 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                     node
                 }).with(Interaction::SELECTED, selected).with(Interaction::DISABLED, !enabled);
                 let glyph = if view.and_then(|v| v.resolved_control) == Some(layer_ui::ToolbarControl::Color) {
-                    content.color_pair.map_or(HeaderGlyph::Symbol(icon), HeaderGlyph::Colors)
-                } else { HeaderGlyph::Symbol(icon) };
+                    content.color_pair.map_or(ControlGlyph::Symbol(icon), ControlGlyph::Colors)
+                } else { ControlGlyph::Symbol(icon) };
                 paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
                     rect, glyph, icon_size: size.icon() as f32, state: st, drawer_open,
                     group_marker_content: has_variants.then(|| if grouped { rect } else { rect.inset(ctk_scene::Edges::all(m.spacing.sm)) }),
@@ -368,7 +368,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let st = controls.bind_header(out, P::Overflow { zone }, rect, (!zen).then_some(true), ch, || popup_button(
             format!("header-overflow-{zone}"), layer_ui::HeaderZone::ALL[zone].overflow_label(loc).as_ref(), rect));
         out.with_effect(f.zen_effect, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-            rect, glyph: HeaderGlyph::Symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_open: false, group_marker_content: None,
+            rect, glyph: ControlGlyph::Symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_open: false, group_marker_content: None,
         }));
     }
     if geom.capy_item.is_none() {

@@ -17,7 +17,7 @@ use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, Header
 
 use crate::components::surface::GlassState;
 use crate::metrics::header::WORKSPACE_ITEM_MAX_WIDTH;
-use super::controls::{ColorPair, paint_tool_group_marker};
+use super::controls::{ColorPair, ControlGlyph, paint_tool_group_marker};
 #[cfg(test)]
 use crate::CAPY_METRICS;
 use crate::theme::{CapyButton, CapyMetrics, CapySurface, CapyTabBar, CapyTheme, rect_to_bounds};
@@ -693,11 +693,9 @@ pub fn paint_document_tabs<T, O>(
     else { paint_order(ctx); }
 }
 
-pub enum HeaderGlyph<'a> { Symbol(&'a str), Colors(ColorPair) }
-
 pub struct HeaderToolTileSpec<'a> {
     pub rect: Rect,
-    pub glyph: HeaderGlyph<'a>,
+    pub glyph: ControlGlyph<'a>,
     pub icon_size: f32,
     pub state: Interaction,
     pub drawer_open: bool,
@@ -738,8 +736,8 @@ pub fn paint_header_tool_tile<T, O>(
     };
     let icon_sz = spec.icon_size.min(spec.rect.height - m.spacing.md).max(m.icon.sm);
     match spec.glyph {
-        HeaderGlyph::Symbol(icon) => { ctx.declare(spec.rect).icon_id(ctk_scene::IconId::intern(icon), tint, Some(icon_sz)).finish(); }
-        HeaderGlyph::Colors(pair) => { pair.paint(ctx, theme, spec.rect, icon_sz, spec.state); }
+        ControlGlyph::Symbol(icon) => { ctx.declare(spec.rect).icon_id(ctk_scene::IconId::intern(icon), tint, Some(icon_sz)).finish(); }
+        ControlGlyph::Colors(pair) => { pair.paint(ctx, theme, spec.rect, icon_sz, spec.state); }
     }
     if let Some(content) = spec.group_marker_content {
         paint_tool_group_marker(ctx, theme, content, c.text);

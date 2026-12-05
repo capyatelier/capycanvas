@@ -318,16 +318,23 @@ pub struct ColorPair {
 }
 
 impl ColorPair {
+    pub const NATURAL_SIZE: f32 = 16.;
+
     pub fn new(colors: &layer_ui::ColorState, headroom: f32, rendition: layer_core::color::hdr::SdrRendition) -> Self {
         Self { colors: [colors.foreground, colors.background], background_on_top: colors.front_swatch() == layer_ui::ColorSlot::Background,
             headroom, rendition }
     }
 
     pub(super) fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, icon_size: f32, state: Interaction) -> Rect {
-        use super::charts::{HdrSwatchTileSpec, paint_swatch_fill};
         let side = icon_size.min(rect.width.min(rect.height) - theme.metrics.spacing.sm).max(12.);
         let bounds = centered_square(rect, side);
-        let scale = side / 16.;
+        self.paint_at(ctx, theme, bounds, state);
+        bounds
+    }
+
+    fn paint_at<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, bounds: Rect, state: Interaction) {
+        use super::charts::{HdrSwatchTileSpec, paint_swatch_fill};
+        let scale = bounds.width / Self::NATURAL_SIZE;
         for i in if self.background_on_top { [0, 1] } else { [1, 0] } {
             let (centre, radius) = [(6.75, 6.), (11., 4.25)][i];
             let offset = (centre - radius) * scale;
@@ -339,7 +346,18 @@ impl ColorPair {
             ctx.declare(disc).shape(ShapeKind::Circle).radius(r)
                 .stroke(theme.palette.text, scale, 0., ctk_scene::StrokeAlign::Center).finish();
         }
-        bounds
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ControlGlyph<'a> { Symbol(&'a str), Colors(ColorPair) }
+
+impl ControlGlyph<'_> {
+    pub(super) fn paint_at<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, bounds: Rect, tint: Color, state: Interaction) {
+        match self {
+            Self::Symbol(icon) => { ctx.declare(bounds).icon_id(ctk_scene::IconId::intern(icon), tint, Some(bounds.width)).finish(); }
+            Self::Colors(pair) => pair.paint_at(ctx, theme, bounds, state),
+        }
     }
 }
 

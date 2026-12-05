@@ -9,7 +9,7 @@ use ctk_scene::{
 use layer_ui::{CollapsedColumnPlacement, CollapsedGroup, ContentDrawer, DrawerAnchor, DockLayout, DrawerConnection, DrawerPlacement, Edge, GroupPlacement, Localizer, Panel, PanelBridge, ResolvedLayout, MessageId, TabPresentation, WorkspaceTabPresentation};
 use crate::CapyMetrics;
 
-use crate::components::controls::paint_text_styled;
+use crate::components::controls::{ColorPair, ControlGlyph, paint_text_styled};
 use crate::theme::{CapyButton, CapySurface, CapyTabBar, CapyTheme, bounds_to_rect};
 
 const TAB_GRIP_ICON: DockGripIcon = DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: -2. };
@@ -19,11 +19,11 @@ pub fn tab_grip_color(theme: &CapyTheme) -> Color {
     theme.palette.text.with_alpha(TAB_GRIP_ALPHA)
 }
 
-pub fn dock_tab_width(theme: &CapyTheme, tone: SurfaceTone, text_width: f32, show_icon: bool, show_name: bool) -> f32 {
+fn dock_tab_width(theme: &CapyTheme, tone: SurfaceTone, text_width: f32, icon_size: f32, show_icon: bool, show_name: bool) -> f32 {
     let m = &theme.metrics;
     if show_name {
         let style = theme.tab_bar_measure_style(CapyTabBar::Dock, tone);
-        DockTabBar::natural_item_width(text_width, show_icon, m.icon.sm, &style)
+        DockTabBar::natural_item_width(text_width, show_icon, icon_size, &style)
             .max(m.tab_natural_min_width)
     } else {
         m.tab_icon_only_width
@@ -38,7 +38,7 @@ pub fn dock_tab_widths(theme: &CapyTheme, label: &str) -> [f32; 2] {
 
 fn dock_tab_items<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, frame: &DockTabFrame<'_>, slides: &mut TabSlideTracker<Panel>,
-) -> Vec<DockTabItem<String>> {
+) -> Vec<DockTabItem<String, ControlGlyph<'static>>> {
     let DockTabFrame { layout, localizer: loc, panels, active, presentations, drag, now_ns, reduced_motion, translation, .. } = *frame;
     if drag.is_none() { slides.clear(); }
     else { slides.retain(|p| panels.contains(p)); }
@@ -49,9 +49,14 @@ fn dock_tab_items<T, O>(
         let show_icon = presentation.is_none_or(|p| p.show_icon);
         let show_name = presentation.is_none_or(|p| p.show_name);
         let width = if show_name { ctx.measure_text(&label, style.text, None).width } else { 0.0 };
+        let (icon, icon_size) = if icon == layer_ui::ToolbarControl::Color.icon() {
+            (ControlGlyph::Colors(frame.colors), ColorPair::NATURAL_SIZE)
+        } else {
+            (ControlGlyph::Symbol(icon), theme.metrics.icon.sm)
+        };
         let mut item = DockTabItem {
-            natural_w: dock_tab_width(theme, ctx.tone, width, show_icon, show_name),
-            label, icon, active: panel == active, show_icon, show_name,
+            natural_w: dock_tab_width(theme, ctx.tone, width, icon_size, show_icon, show_name),
+            label, icon, icon_size, active: panel == active, show_icon, show_name,
             hover_bottom: presentation.map_or([0, 0], |p| p.hover_bottom),
             preview_dx: 0.0, dragged_x_w: None,
         };
@@ -67,15 +72,15 @@ fn dock_tab_items<T, O>(
     }).collect()
 }
 
-pub fn dock_tab_bar<'a, S>(
+fn dock_tab_bar<'a, S, I>(
     theme: &CapyTheme, rect: Rect, radii: Radii, glass_mode: GlassMode,
-    items: &'a [DockTabItem<S>], scroll_offset: f32, dragging: bool,
-) -> DockTabBar<'a, CapyTabBar, S> {
+    items: &'a [DockTabItem<S, I>], scroll_offset: f32, dragging: bool,
+) -> DockTabBar<'a, CapyTabBar, S, I> {
     let m = &theme.metrics;
     DockTabBar {
         class: CapyTabBar::Dock,
         rect, radii, top_radius: m.radius.surface, foot_radius: TAB_FOOT_RADIUS,
-        icon_size: m.icon.sm, grip_size: [m.tab_grip_width, layer_ui::PANEL_CONTROL_METRICS.tab_grip_height], grip_icon: TAB_GRIP_ICON,
+        grip_size: [m.tab_grip_width, layer_ui::PANEL_CONTROL_METRICS.tab_grip_height], grip_icon: TAB_GRIP_ICON,
         grip_color: Some(tab_grip_color(theme)), glass_mode: Some(glass_mode),
         dragging, scroll_offset, items,
     }
@@ -86,6 +91,7 @@ pub struct DockTabFrame<'a> {
     pub rect: Rect,
     pub radii: Radii,
     pub glass: GlassMode,
+    pub colors: ColorPair,
     pub layout: &'a DockLayout,
     pub localizer: &'a Localizer,
     pub panels: &'a [Panel],
@@ -113,7 +119,8 @@ pub fn paint_dock_tabs<T: PartialEq + std::hash::Hash, O>(
     let (tab_hit, drag_hit, grip_hit) = hits;
     let items = dock_tab_items(ctx, theme, &frame, slides);
     let allocation = dock_tab_bar(theme, dock_tab_strip_rect(frame.rect, &theme.metrics), frame.radii, frame.glass, &items,
-        scroll_offset, frame.dragging).paint(ctx, theme, tab_hit, drag_hit, grip_hit);
+        scroll_offset, frame.dragging).paint_with_icons(ctx, theme, tab_hit, drag_hit, grip_hit,
+            |ctx, icon, bounds, tint, state| icon.paint_at(ctx, theme, bounds, tint, state));
     if let Some(nodes) = nodes && ctx.declares_a11y() && ctx.interactive {
         if let Some((grip, group)) = nodes.grip {
             declare_group_grip(ctx, nodes.parent, grip, group, allocation.grip, frame.localizer);

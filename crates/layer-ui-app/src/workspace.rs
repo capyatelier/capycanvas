@@ -668,6 +668,7 @@ impl MountedDockSurface {
                     paint_mounted_tabs(&mut self.tabs, s, out, theme, surface, DockTabMount {
                         group: gid, parent: group_node_id, drag, grip, grip_node: true, accessible: true,
                     }, DockTabFrame {
+                        colors: crate::panels::color::color_pair(snapshot, f.optimistic_sdr),
                         rect, radii, glass: glass.mode, layout, localizer: loc,
                         panels: &g.panels, active, presentations: &g.tab_presentations,
                         drag: tab_drag, translation,
@@ -910,6 +911,38 @@ mod tests {
             assert!(stale.ui_actions().next().is_none(), "old workspace divider hit must not mutate the new owner");
             assert!(!host.has_pointer_capture());
         }
+    }
+
+    #[test]
+    fn color_and_palettes_tabs_allocate_their_mounted_artwork() {
+        ctk::with_shared_measurer(|measurer| measurer.fonts().wait_until_ready());
+        let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let snapshot = crate::tests::apply_host_measurements(&mut session, [1440., 900.], 1., 1);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snapshot.clone(), 0);
+        let scene = host.build_scene([1440., 900.], 1., Some(false), 0);
+        let color = host.target_rect(TargetQuery::Tab(Panel::Color)).unwrap();
+        let palettes = host.target_rect(TargetQuery::Tab(Panel::Palettes)).unwrap();
+        assert_eq!(color.max_x(), palettes.x);
+        let group = snapshot.layout.workspace.layout.panel_group(Panel::Color).unwrap();
+        let transform = host.latest_layout().group_grip_transform(group).unwrap();
+        let theme = layer_ui_kit::CapyTheme::light_default();
+        for (panel, tab, icon_width) in [(Panel::Color, color, 16.), (Panel::Palettes, palettes, 14.)] {
+            let (label, _) = snapshot.layout.workspace.layout.panel_label_icon(panel, &snapshot.settings.localization);
+            let text_width = ctk::with_shared_measurer(|m| m.measure(ctk_scene::TextMeasureRequest::new(
+                &label, theme.metrics.typography.header.into())).width.ceil());
+            assert_eq!(tab.width, 8. + icon_width + 6. + text_width + 8.);
+            assert!(scene.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+                DrawCmd::TextRun(run) if run.transform == transform && run.text.as_ref() == label
+                    && run.rect.x == tab.x + 8. + icon_width + 6. && run.rect.y >= tab.y && run.rect.y < tab.max_y())));
+        }
+        let discs: Vec<_> = scene.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect, shape: ctk_scene::ShapeKind::Circle, transform: tx, .. }
+                if *tx == transform && rect.x >= color.x + 8. && rect.max_x() <= color.x + 24.
+                    && rect.y >= color.y && rect.max_y() <= color.max_y() => Some(rect.width),
+            _ => None,
+        }).collect();
+        assert!(discs.contains(&12.) && discs.contains(&8.5), "managed color pair {discs:?}");
     }
 
     #[test]
