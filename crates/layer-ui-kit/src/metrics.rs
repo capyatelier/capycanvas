@@ -148,7 +148,6 @@ pub mod overlay {
 }
 
 pub mod palettes {
-    pub const MEASURE_CHROME_EXTRA: f32 = 28.0;
     pub const MIN_BODY_WIDTH: f32 = 32.0;
     pub const MIN_BODY_HEIGHT: f32 = 48.0;
     pub const MIN_INNER_WIDTH: f32 = 24.0;

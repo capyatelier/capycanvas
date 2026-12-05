@@ -1202,7 +1202,7 @@ fn paint_left_stack_fits_actual_palette_and_color_body_at_native_capture_size() 
         .filter(|r| matches!(r.request.identity.panel, Panel::Color | Panel::Palettes))
         .map(|r| (r.request.identity.panel, r.body)).collect();
     assert_eq!(reports.iter().map(|(p, body)| (*p, body.unwrap().content_height)).collect::<Vec<_>>(),
-        [(Panel::Color, 242.), (Panel::Palettes, 218. + layer_ui_kit::CAPY_METRICS.typography.caption.line_height)]);
+        [(Panel::Color, 242.), (Panel::Palettes, 231.)]);
     let mut host = WorkspaceHost::new();
     host.update_snapshot(snap, 0);
     let (_, inventory) = host.build_scene_with_inventory(viewport, 1., Some(true), 0);

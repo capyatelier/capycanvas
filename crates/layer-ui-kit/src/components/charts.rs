@@ -18,6 +18,7 @@ use crate::theme::{CapyCheckbox, CapyClass, CapyMenuButton, CapySeparator, CapyT
 
 pub const SWATCH_TILE_RADIUS: f32 = 4.0;
 pub const PALETTE_TILE_INSET: f32 = 3.0;
+const PALETTE_ADD_ICON: &str = "list-add-symbolic";
 pub const SWATCH_FG_HALO: f32 = 3.0;
 pub const SWATCH_BG_HALO: f32 = 1.0;
 pub const CATEGORY_HEADING_HEIGHT: f32 = 24.0;
@@ -377,7 +378,8 @@ impl PalettePanelRects {
     }
     pub fn measured_height(grid: PaletteGridLayout, count: usize, m: &CapyMetrics) -> (f32, layer_ui::PanelScrollMeasurement) {
         let pitch = grid.pitch as f32;
-        let fixed = m.spacing.panel_inset * 2.0 + pitch + crate::metrics::palettes::MEASURE_CHROME_EXTRA + PaletteInfoRects::height(m);
+        let fixed = m.spacing.panel_inset * 2. + grid.height_for_rows(1) as f32
+            + 4. * m.spacing.md + 2. * m.spacing.separator + PaletteInfoRects::height(m);
         (fixed + grid.preferred_viewport_height(count) as f32, layer_ui::PanelScrollMeasurement { fixed_height: fixed, unit_height: pitch })
     }
     pub fn footer_widths<T, O>(
@@ -393,29 +395,30 @@ impl PalettePanelRects {
         let prefix = palette.char_indices().nth(SELECTOR_MAX_CHARS).map_or(palette, |(end, _)| &palette[..end]);
         let overhead = layout.text_rect.x + (sample.max_x() - layout.chevron_rect.x) + style.text_gap;
         let selector = (ctx.measure_text(prefix, style.text, None).width + overhead).ceil();
-        let info = (ctx.measure_text(name, m.typography.label, None).width + 2. * m.spacing.md)
+        let info = (ctx.measure_text(name, m.typography.body, None).width + 2. * m.spacing.md)
             .max(ctx.measure_text(detail, m.typography.caption, None).width + m.spacing.md).ceil();
         [selector, info]
     }
-    pub fn compute(body: Rect, hist_rows: usize, grid: PaletteGridLayout, [selector, info]: [f32; 2], m: &CapyMetrics) -> Self {
-        let (pitch, gap, cell_h) = (grid.pitch as f32, PaletteGridLayout::GAP as f32, (grid.pitch - PaletteGridLayout::GAP).max(12) as f32);
+    pub fn compute(body: Rect, hist_rows: usize, grid: PaletteGridLayout, swatches: usize, [selector, info]: [f32; 2], m: &CapyMetrics) -> Self {
         let pad = m.spacing.panel_inset;
         let (x, inner_w) = (body.x + pad, (body.width - pad * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH));
-        let hist_y = body.y + pad;
-        let sep1_y = hist_y + hist_rows as f32 * pitch - gap + m.spacing.md;
-        let scroll_y = sep1_y + pm::SEPARATOR_STEP;
-        let scroll_vp = Rect::new(x, scroll_y, inner_w, (body.max_y() - scroll_y - (PaletteInfoRects::height(m) + m.spacing.xl) - pad).max(cell_h));
-        let sep2_y = scroll_vp.max_y() + m.spacing.sm;
-        let foot_y = sep2_y + m.spacing.pad_compact;
+        let history = Rect::new(x, body.y + pad, inner_w, grid.height_for_rows(hist_rows) as f32);
+        let sep1_y = history.max_y() + m.spacing.md;
+        let scroll_y = sep1_y + m.spacing.separator + m.spacing.md;
+        let footer_height = PaletteInfoRects::height(m);
+        let foot_y = body.max_y() - pad - footer_height;
+        let sep2_y = foot_y - m.spacing.md - m.spacing.separator;
+        let scroll_height = (sep2_y - m.spacing.md - scroll_y).max(0.).min(grid.preferred_viewport_height(swatches) as f32);
+        let scroll_vp = Rect::new(x, scroll_y, inner_w, scroll_height);
         let available = (inner_w - m.spacing.sm).max(0.);
         let min = crate::metrics::palettes::SELECTOR_MIN_WIDTH.min(available);
         let max = (available - crate::metrics::palettes::INFO_MIN_WIDTH).max(min);
         let sel_w = if selector + info <= available { selector } else { available * selector / (selector + info).max(1.) }.clamp(min, max);
-        let sel_r = Rect::new(x, foot_y + m.typography.caption.line_height * 0.5, sel_w, m.control_height);
+        let sel_r = Rect::new(x, foot_y + ((footer_height - m.control_height) * 0.5).floor(), sel_w, m.control_height);
         let info_x = sel_r.max_x() + m.spacing.sm;
-        let info = PaletteInfoRects::compute(Rect::new(info_x, foot_y, (body.max_x() - pad - info_x).max(crate::metrics::palettes::INFO_MIN_WIDTH), PaletteInfoRects::height(m)), m);
+        let info = PaletteInfoRects::compute(Rect::new(info_x, foot_y, (body.max_x() - pad - info_x).max(crate::metrics::palettes::INFO_MIN_WIDTH), footer_height), m);
         let divider = |y| Rect::new(x, y, inner_w, m.spacing.separator);
-        Self { history: Rect::new(x, hist_y, inner_w, hist_rows as f32 * pitch - gap), history_divider: divider(sep1_y),
+        Self { history, history_divider: divider(sep1_y),
             scroll_vp, scroll_divider: divider(sep2_y), sel_r, info }
     }
 }
@@ -433,7 +436,7 @@ impl PaletteCell<'_> {
     pub fn icon(self) -> Option<&'static str> {
         match self {
             Self::Expand { expanded } => Some(if expanded { "pan-up-symbolic" } else { "pan-down-symbolic" }),
-            Self::Add { .. } => Some("layer-plus-symbolic"),
+            Self::Add { .. } => Some(PALETTE_ADD_ICON),
             _ => None,
         }
     }
@@ -481,7 +484,7 @@ impl<'a> PalettePanelPaint<'a> {
         let detail = layer_ui::ColorLibrary::color_detail(spec.colors);
         let grid = PalettePanelRects::grid(body.width, m);
         let widths = PalettePanelRects::footer_widths(ctx, theme, body, &palette.name, &name, &detail, spec.selector_state);
-        let rects = PalettePanelRects::compute(body, Self::history_rows(spec.expanded), grid, widths, m);
+        let rects = PalettePanelRects::compute(body, Self::history_rows(spec.expanded), grid, palette.swatches.len() + 1, widths, m);
         Some(Self { rects, palette, name, detail, grid, history: &spec.library.history, expanded: spec.expanded, selected })
     }
 
@@ -1007,7 +1010,7 @@ pub fn paint_palette_add_tile<T, O>(
         .shape(ShapeKind::Squircle)
         .finish();
     ctx.declare(inner)
-        .icon_id(IconId::intern("layer-plus-symbolic"), ink, Some(m.icon.sm))
+        .icon(PALETTE_ADD_ICON, ink, Some(m.icon.sm))
         .finish();
 }
 
@@ -2009,22 +2012,26 @@ pub struct PaletteInfoRects {
     pub detail: Rect,
 }
 impl PaletteInfoRects {
-    pub fn height(m: &CapyMetrics) -> f32 { m.control_height + m.typography.caption.line_height }
+    pub fn height(m: &CapyMetrics) -> f32 { m.control_height + (m.typography.caption.size * 1.4).ceil() }
     pub fn compute(rect: Rect, m: &CapyMetrics) -> Self {
         let name = Rect::new(rect.x, rect.y, rect.width, m.control_height);
-        let detail = Rect::new(rect.x, name.max_y(), (rect.width - m.spacing.md).max(0.), m.typography.caption.line_height);
+        let detail = Rect::new(rect.x, name.max_y(), (rect.width - m.spacing.md).max(0.), (rect.height - name.height).max(0.));
         Self { name, detail }
     }
-    pub fn paint_detail<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, detail: &str) {
-        ctx.declare(self.detail).text(detail, theme.metrics.typography.caption, theme.palette.secondary_text, TextAlign::End)
-            .text_tabular_nums(true).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+    pub fn paint_detail<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, detail: &str) -> Rect {
+        let style = theme.metrics.typography.caption;
+        let text = place(self.detail, Span::FILL, Span::Center { size: style.line_height });
+        ctx.declare(text).text(detail, style, theme.palette.text.with_alpha(0.55), TextAlign::End)
+            .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+        text
     }
-    pub fn paint_name<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, title: &str, state: Interaction) {
+    pub fn paint_name<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, title: &str, state: Interaction) -> Rect {
         let m = &theme.metrics;
         let ink = paint_flat_button_background(ctx, theme, self.name, state);
-        let text = place(self.name, Span::inset(m.spacing.md, 0.), Span::FILL);
-        ctx.declare(text).text(title, m.typography.label, ink, TextAlign::End)
+        let text = place(self.name, Span::inset(m.spacing.md, 0.), Span::Center { size: m.typography.body.line_height });
+        ctx.declare(text).text(title, m.typography.body, ink, TextAlign::End)
             .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+        text
     }
 }
 
@@ -2494,19 +2501,47 @@ mod tests {
     }
 
     #[test]
-    fn palette_footer_reserves_the_actual_menu_and_caption_widths() {
-        let _ = paint_with(|ctx, t| {
-            let m = &t.metrics;
-            let body = Rect::new(0., 0., 242., 278.);
-            let grid = PalettePanelRects::grid(body.width, m);
-            let state = Interaction::default();
-            let widths = PalettePanelRects::footer_widths(ctx, t, body, "Ocean Study", "Charcoal", "#2E2E2E", state);
-            let rects = PalettePanelRects::compute(body, 1, grid, widths, m);
-            assert!(rects.sel_r.width >= widths[0] && rects.info.name.width >= widths[1]);
-            let layout = super::super::controls::paint_panel_menu(ctx, t, CapyMenuButton::PaletteSelector, rects.sel_r, None, "Ocean Study", state, |_, _, _| {});
-            let text_width = ctx.measure_text("Ocean Study", m.typography.caption, None).width;
-            assert!(layout.text_rect.width >= text_width, "mounted menu label must fit: {:?} vs {text_width}", layout.text_rect);
-        });
+    fn palette_footer_uses_native_line_boxes_and_menu_direction_in_both_themes() {
+        use ctk::style::{MenuButtonCatalog, SurfaceTone};
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let m = &theme.metrics;
+            let plan = paint_with(|ctx, _| {
+                let body = Rect::new(86., 652., 242., 242.);
+                let grid = PalettePanelRects::grid(body.width, m);
+                let state = Interaction::default();
+                let style = theme.menu_button_style(CapyMenuButton::PaletteSelector, SurfaceTone::Opaque, state);
+                assert_eq!(style.text, m.typography.body);
+                let widths = PalettePanelRects::footer_widths(ctx, &theme, body, "Ocean Study", "Charcoal", "#2E2E2E", state);
+                let rects = PalettePanelRects::compute(body, 1, grid, 18, widths, m);
+                assert_eq!(rects.scroll_vp, Rect::new(94., 707., 226., 110.));
+                assert_eq!(rects.history_divider, Rect::new(94., 700., 226., 1.));
+                assert_eq!(rects.scroll_divider, Rect::new(94., 834., 226., 1.));
+                assert_eq!(rects.info.name.y, 841.);
+                assert_eq!(rects.info.detail.y, 867.);
+                assert_eq!(rects.info.detail.max_y(), 886.);
+                assert_eq!(rects.sel_r.y, 850.);
+                let menu = super::super::controls::paint_panel_menu(ctx, &theme, CapyMenuButton::PaletteSelector,
+                    rects.sel_r, None, "Ocean Study", state, |_, _, _| {});
+                assert_eq!(menu.text_rect.x, 100.);
+                assert_eq!(menu.chevron_rect.width, 14.);
+                let advance = ctx.measure_text("Ocean Study", style.text, None).width.ceil();
+                assert_eq!(menu.chevron_rect.x, 100. + advance + 4.);
+                let native = MenuButton::<CapyMenuButton>::layout(Rect::new(94., 850., 120., 26.), false, &style);
+                assert_eq!(native.chevron_rect, Rect::new(194., 856., 14., 14.));
+                assert_eq!(menu.chevron_rect.x - menu.text_rect.max_x(), 4.);
+                let icons = crate::capy_icons();
+                assert_eq!(icons.svg(menu.chevron_icon).unwrap(), icons.svg("layer-pan-up-symbolic").unwrap());
+                assert_ne!(icons.svg(menu.chevron_icon), icons.svg("pan-down-symbolic"));
+                rects.info.paint_name(ctx, &theme, "Charcoal", state);
+                rects.info.paint_detail(ctx, &theme, "#2E2E2E");
+            });
+            let runs: Vec<_> = plan.iter().filter_map(|c| if let DrawCmd::TextRun(r) = c { Some(r) } else { None }).collect();
+            assert_eq!(runs[1].font_weight, 400.);
+            assert_eq!(runs[1].rect.max_x(), 314.);
+            assert_eq!(runs[1].rect.y, 845.);
+            assert_eq!(runs[2].font_size, m.typography.caption.size);
+            assert_eq!(runs[2].color, theme.palette.text.with_alpha(0.55).0);
+        }
     }
 
     #[test]
@@ -2536,6 +2571,6 @@ mod tests {
             DrawCmd::QuadSdf { fill, radii, shape: ShapeKind::Squircle, .. }
                 if *fill == theme.palette.text_input_fill.0 && *radii == Radii::uniform(theme.metrics.radius.control)
         )));
-        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-plus-symbolic")));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, rect, .. } if icon.as_str() == "list-add-symbolic" && rect.width == 14.)));
     }
 }

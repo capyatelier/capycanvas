@@ -225,15 +225,15 @@ impl PanelModule for PalettesPanel {
         bind_context_menu(ctx, rects.sel_r, sel_k, pal_name, library.selector_menu(loc));
 
         let sw_name = &plan.name;
-        rects.info.paint_detail(&mut ctx.paint, ctx.theme, &plan.detail);
-        ctx.record(ElementKind::TextRun, rects.info.detail, Some(&plan.detail));
+        let detail = rects.info.paint_detail(&mut ctx.paint, ctx.theme, &plan.detail);
+        ctx.record(ElementKind::TextRun, detail, Some(&plan.detail));
         if !self.editor.paint(ctx, rects.info.name, sw_name) {
             let key = info_row_key();
             let enabled = !colors.transparent();
             let info_st = ctx.interaction_for_part(&PanelPartKey::Local(key), None).with(Interaction::DISABLED, !enabled);
             let name_r = rects.info.name;
-            rects.info.paint_name(&mut ctx.paint, ctx.theme, sw_name, info_st);
-            ctx.record(ElementKind::TextRun, name_r, Some(sw_name));
+            let text = rects.info.paint_name(&mut ctx.paint, ctx.theme, sw_name, info_st);
+            ctx.record(ElementKind::TextRun, text, Some(sw_name));
             let node = ctx.button_node(&PanelPartKey::Local(key)).unwrap();
             let target = NameTarget::new(snapshot, colors.definition(), plan.selected, node);
             bind_button_target(ctx, name_r, PanelPart::PaletteName { target }, node, sw_name, PanelButtonOptions { enabled, cursor: CursorIcon::Text, ..Default::default() });

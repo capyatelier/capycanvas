@@ -7,14 +7,14 @@ const CAPY_ICONS: &[(&str, &str, &str)] = include!(concat!(env!("OUT_DIR"), "/ca
 
 fn resolve_icon_alias(name: &str) -> &str {
     match name {
-        "list-add-symbolic" => "add-layer",
         "folder-new-symbolic" | "folder-symbolic" => "folder",
         "insert-image-symbolic" => "image",
         "user-trash-symbolic" => "delete",
         "system-search-symbolic" => "search",
         "edit-undo-symbolic" => "undo",
         "document-edit-symbolic" => "pencil",
-        "pan-down-symbolic" | "pan-up-symbolic" | "pan-end-symbolic" => "chevron-down",
+        "pan-down-symbolic" => "chevron-down",
+        "pan-end-symbolic" => "go-next",
         "view-refresh-symbolic" => "rotate-right",
         "zoom-in-symbolic" => "zoom-in",
         "zoom-out-symbolic" => "zoom-out",

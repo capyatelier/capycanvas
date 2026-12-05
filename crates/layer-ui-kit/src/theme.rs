@@ -1070,10 +1070,11 @@ impl MenuButtonCatalog for CapyTheme {
             CapyMenuButton::PaletteSelector => {
                 s.fill = self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
                 s.border = Border::NONE;
-                s.text = m.typography.caption;
+                s.text = m.typography.body;
                 s.chevron_size = m.icon.sm;
+                s.chevron_color = s.text_color;
                 s.dropdown_icon = "pan-up-symbolic";
-                s.text_gap = m.spacing.md;
+                s.text_gap = m.spacing.sm;
             }
         }
         s
