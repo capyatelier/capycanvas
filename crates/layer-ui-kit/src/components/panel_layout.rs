@@ -5,6 +5,35 @@ use crate::CapyMetrics;
 use crate::metrics::{adjustments, filter_types, layers, navigator, proof};
 use super::charts::PROOF_SEGMENTED_HEIGHT;
 
+pub struct PanelMeasurementStyle {
+    context: layer_ui::PanelMetricContext,
+    theme: crate::CapyTheme,
+}
+
+impl PanelMeasurementStyle {
+    pub fn new(platform: layer_ui::Platform, scale: f32, dark: bool, generation: u64) -> Self {
+        let context = layer_ui::PanelMetricContext { generation: generation.max(1), scale: scale.clamp(0.5, 8.0),
+            layout_grid: 1.0, text_scale: 1.0, style: crate::metric_style_tag(platform, scale, dark) };
+        let theme = if dark { crate::CapyTheme::dark_default() } else { crate::CapyTheme::light_default() };
+        Self { context, theme }
+    }
+
+    pub fn measure(self, layout: &layer_ui::LayoutResolveInput<'_>, viewport: [f32; 2],
+        mut body: impl FnMut(layer_ui::Panel, f32, &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>),
+        mut tab_label: impl FnMut(layer_ui::Panel) -> String,
+    ) -> layer_ui::PanelMeasurementBatch {
+        use crate::metrics::panel;
+        use layer_ui::{PanelBodyMeasurement, PanelMeasurementBatch};
+        let requests = layout.panel_measurement_requests(viewport, &self.context).unwrap_or_default();
+        PanelMeasurementBatch::measure(self.context, requests, |panel, width| {
+            let width = width.max(panel::DEFAULT_MEASURE_WIDTH);
+            let inner = (width - self.theme.metrics.spacing.panel_inset * 2.).max(panel::DEFAULT_MEASURE_INNER_MIN);
+            let (content_height, scroll) = body(panel, inner, &self.theme.metrics);
+            Some(PanelBodyMeasurement { actual_width: width, content_height, scroll })
+        }, |panel| Some(super::surface::dock_tab_widths(&self.theme, &tab_label(panel))))
+    }
+}
+
 pub struct ColorPanelStage {
     pub rect: Rect,
     pub layout: layer_ui::ColorPanelLayout,
@@ -40,7 +69,15 @@ impl ListPanel {
     fn gap(self, m: &CapyMetrics) -> f32 {
         match self { Self::Navigator => m.spacing.sm, _ => m.spacing.md }
     }
-    pub fn measure(self, m: &CapyMetrics) -> PanelScrollMeasurement {
+    pub fn measure_rows(self, rows: usize, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
+        let scroll = self.measure(m);
+        (scroll.fixed_height + rows as f32 * scroll.unit_height, matches!(self, Self::Adjustments).then_some(scroll))
+    }
+    pub fn navigator_height(width: f32, document: [u32; 2], m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
+        let scroll = Self::Navigator.measure(m);
+        (scroll.fixed_height + (width * layer_ui::NavigatorGeometry::overview_aspect(document)).round(), Some(scroll))
+    }
+    fn measure(self, m: &CapyMetrics) -> PanelScrollMeasurement {
         let unit_height = match self {
             Self::Adjustments => adjustments::MEASURE_UNIT,
             Self::FilterTypes => filter_types::ROW_HEIGHT + m.spacing.xs,

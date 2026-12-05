@@ -1916,7 +1916,6 @@ fn a11y_slider_helpers_populate_bounds_and_actions() {
 #[test]
 fn scene_assembly_finalizes_backdrops_damage_and_effects() {
     let mut assembly = crate::SceneAssembly::<u32, u8>::new(TransformTree::new(), [400.0, 300.0], 1.0, 15.0);
-    let tx = assembly.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
     assembly.still_backdrops.push(crate::StillBackdropRect {
         rect: Rect::new(-10.0, 0.0, 110.0, 100.0),
         radii: Radii::uniform(12.0),
@@ -1936,26 +1935,38 @@ fn scene_assembly_finalizes_backdrops_damage_and_effects() {
     assert_eq!(backdrops.len(), 1);
     assert_eq!(backdrops[0].rect, Rect::new(0.0, 0.0, 100.0, 100.0));
     assert_eq!(backdrops[0].radii.0[0], 15.0);
+}
 
-    let mut scrolls = std::collections::HashMap::new();
-    let sid = ctk_scene::ScrollTree::new().push(ScrollNode {
-        offset: SyncedScrollOffset::default(),
+#[test]
+fn mounted_scroll_viewports_preserve_paint_order_and_route_reused_keys_to_the_hit_scroll() {
+    let mut scrolls = ctk_scene::ScrollTree::new();
+    let node = ScrollNode {
+        offset: SyncedScrollOffset::new([0.0, 10.0]),
         content_size: Size::new(100.0, 300.0),
         viewport_size: Size::new(100.0, 100.0),
-        transform: tx,
-    });
-    scrolls.insert(
-        ScrollAreaKey(1),
-        crate::ScrollBinding {
-            scroll_id: sid,
-            transform_id: tx,
-            viewport_rect: Rect::new(0.0, 0.0, 100.0, 100.0),
-            max_scroll_y: 200.0,
-        },
-    );
-    let offsets = crate::live_scroll_hit_offsets(&scrolls, |_| 10.0, |_| 50.0);
-    assert_eq!(offsets.len(), 1);
-    assert_eq!(offsets[0].delta_y, -40.0);
+        transform: TransformId::ROOT,
+    };
+    let lower = scrolls.push(node);
+    let upper = scrolls.push(ScrollNode { offset: SyncedScrollOffset::new([0.0, 20.0]), ..node });
+    let idle = scrolls.push(ScrollNode { content_size: node.viewport_size, offset: SyncedScrollOffset::default(), ..node });
+    let key = ScrollAreaKey(1);
+    let mut hits = crate::OwnedHits::new();
+    hits.push_scroll_viewport(Rect::new(0., 0., 100., 100.), lower, 1, key);
+    hits.push_scroll_viewport(Rect::new(50., 0., 100., 100.), upper, 2, key);
+    hits.push_scroll_viewport(Rect::new(0., 0., 100., 100.), idle, 3, ScrollAreaKey(2));
+    hits.push(Rect::new(0., 0., 200., 100.), true, Some(upper), 4, key);
+    let bindings = hits.scroll_bindings(&scrolls, |key| Some(*key));
+    for (point, owner, scroll) in [([20., 10.], 1, lower), ([70., 10.], 2, upper)] {
+        let (hit, hit_key, binding) = bindings.hit_test(point).unwrap();
+        assert_eq!((hit.owner, hit_key, binding.scroll_id), (owner, key, scroll));
+    }
+    assert!(bindings.hit_test([170., 10.]).is_none());
+    assert_eq!(bindings.get(&key).unwrap().scroll_id, upper);
+    let direct = bindings.direct_targets(|_| 50.);
+    assert_eq!(direct.iter().map(|t| t.scroll_id).collect::<Vec<_>>(), [lower, upper]);
+    let mut offsets = Vec::new();
+    bindings.fill_hit_offsets(|k| (k == key).then_some(50.), &mut offsets);
+    assert_eq!(offsets.iter().map(|o| o.delta_y).collect::<Vec<_>>(), [-40., -30., 0.]);
 }
 
 #[test]

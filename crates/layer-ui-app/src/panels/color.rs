@@ -7,7 +7,7 @@ use layer_ui::{
     ContactPhase, HdrIntensityArc, MessageId,
     UiAction,
 };
-use layer_ui_kit::components::charts::{ColorPanelButton, hdr_headroom};
+use layer_ui_kit::components::charts::{ColorPanelButton, HdrSwatchTileSpec, hdr_headroom, paint_hdr_swatch_tile};
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
 
 use crate::a11y::{COLOR_WHEEL_NODE_ID, HDR_ARC_NODE_ID};
@@ -17,6 +17,22 @@ use crate::panels::{
     AppIntent, PanelEvent, PanelEventCtx, PanelModule, PanelPart,
     bind_panel_button, PanelButtonOptions,
 };
+
+impl PanelContentContext<'_> {
+    pub(super) fn color_display(&self) -> (f32, layer_core::color::hdr::SdrRendition) {
+        let snapshot = self.snapshot;
+        (hdr_headroom(snapshot.is_float_document, snapshot.preview_sdr, snapshot.display_headroom),
+            self.optimistic_sdr.unwrap_or(snapshot.sdr_rendition))
+    }
+
+    pub(super) fn color_swatch(&mut self, rect: Rect, color: Option<layer_core::color::RgbColor>, key: u64, enabled: bool, label: &str) {
+        let (headroom, rendition) = self.color_display();
+        let rgba = color.map(layer_ui_kit::theme::linear_srgb_from_rgb_color);
+        let spec = HdrSwatchTileSpec::tile(rect, rgba, headroom, rendition, false, false, self.action_state(key, enabled));
+        paint_hdr_swatch_tile(&mut self.paint, self.theme, &spec);
+        self.record(ElementKind::Button, rect, Some(label));
+    }
+}
 
 #[derive(PartialEq)]
 enum ColorClick { Intensity(layer_ui::ColorEditContext), Slot(layer_ui::ColorEditContext) }
@@ -92,8 +108,7 @@ impl PanelModule for ColorPanel {
 
         let wheel_r = stage.part(layout.wheel);
         let ev = if hdr { colors.hdr_intensity() } else { 0.0 };
-        let headroom = hdr_headroom(hdr, snapshot.preview_sdr, snapshot.display_headroom);
-        let rendition = ctx.optimistic_sdr.unwrap_or(snapshot.sdr_rendition);
+        let (headroom, rendition) = ctx.color_display();
         let hdr_range = hdr.then(|| HdrIntensityArc::range(ev, colors.hdr_depth()));
 
         let stage_part = PanelPart::ColorWheelStage {

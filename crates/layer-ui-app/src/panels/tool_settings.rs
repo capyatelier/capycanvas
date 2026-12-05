@@ -1,15 +1,15 @@
 use ctk::{
-    Flex, ImeCursorState, Interaction, Main,
-    PointerPhase, ScrollAreaKey, ScrollView, SliderGroup, Span,
-    Update, hash_key, place,
+    ImeCursorState, Interaction,
+    PointerPhase, ScrollAreaKey, ScrollView, SliderGroup,
+    Update, hash_key,
 };
-use ctk_scene::{CursorIcon, Radii, Rect, Size, TextAlign};
+use ctk_scene::{CursorIcon, Radii, Rect, TextAlign};
 use layer_core::{EffectValue, GradientDefinition};
 use layer_ui::{
     NumericKind, Panel, ToolSetting, UiAction,
 };
 use layer_ui_kit::components::controls::{
-    TextRole, ToolChoiceItem, ToolChoices, ToolField, ToolNumberStyle, ToolSettingsRow, build_tool_settings_rows,
+    TextRole, ToolChoiceItem, ToolChoices, ToolField, ToolNumberStyle, ToolSettingsList, build_tool_settings_rows,
     labeled_control_rows,
 };
 use layer_ui_kit::components::number_row::{
@@ -22,14 +22,15 @@ use crate::a11y::slider_input_node_id;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelMeasureContext,
+    AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent,
     PanelModule, PanelPart, PanelPartKey,
     dispatch_standard_panel_event, paint_labeled_context_menu_button, paint_tool_choice_menu, paint_tool_controls,
 };
 
-fn snapshot_tool_settings_rows(snap: &layer_ui::UiSnapshot) -> Vec<ToolSettingsRow<'_>> {
-    build_tool_settings_rows(snap.brush.tool_panel_settings(), &snap.brush.tool_extra,
-        &snap.brush.tool_actions, &snap.commands, &snap.settings.localization)
+fn tool_list(snapshot: &layer_ui::UiSnapshot, width: f32, gap: f32) -> ToolSettingsList<'_> {
+    let brush = &snapshot.brush;
+    let rows = build_tool_settings_rows(brush.tool_panel_settings(), &brush.tool_extra, &brush.tool_actions, &snapshot.commands, &snapshot.settings.localization);
+    ToolSettingsList::new(rows, width, gap)
 }
 
 pub(crate) fn choice_action(choice: ToolChoiceItem<'_>) -> UiAction {
@@ -50,8 +51,6 @@ pub(crate) fn tool_choice_menu<'a>(label: &str, items: impl Iterator<Item = Tool
     }).collect()] })
 }
 
-const POLICY_SCROLL_OVERSCAN: f32 = 80.0;
-
 pub struct ToolSettingsPanel {
     pub(crate) sliders: AppSliderGroup,
     pub(crate) scroll: ScrollView,
@@ -60,27 +59,26 @@ pub struct ToolSettingsPanel {
 }
 
 impl ToolSettingsPanel {
-    pub fn new(scroll_key: ScrollAreaKey) -> Self {
+    pub fn new(scroll_key: ScrollAreaKey, secondary: Option<ctk::MountId>) -> Self {
         Self {
             sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::ToolSetting(_) | SliderId::GradientPosition { target: layer_ui::GradientDestination::Tool { .. }, .. })).with_hold_precision(),
             scroll: ScrollView::new(scroll_key),
-            controls: NumericPanelControls::new(Panel::ToolSettings), gradient: Default::default(),
+            controls: NumericPanelControls::new(Panel::ToolSettings, secondary), gradient: Default::default(),
         }
     }
 
 
 }
 
-pub(super) fn content_height(ctx: &PanelMeasureContext<'_>) -> f32 {
-    let gap = ctx.metrics.spacing.sm;
-    let content = if ctx.snapshot.document.layer_tools.tool.picks_color() {
-        let rows = if ctx.snapshot.brush.color_picker.calibrating { 1. } else { 2. };
+pub(super) fn content_height(snapshot: &layer_ui::UiSnapshot, width: f32, metrics: &layer_ui_kit::CapyMetrics) -> f32 {
+    let gap = metrics.spacing.sm;
+    let content = if snapshot.document.layer_tools.tool.picks_color() {
+        let rows = if snapshot.brush.color_picker.calibrating { 1. } else { 2. };
         rows * MEASURE_ROW_HEIGHT
     } else {
-        snapshot_tool_settings_rows(ctx.snapshot)
-            .iter().map(|row| row.height(ctx.inner_width, gap) + gap).sum()
+        tool_list(snapshot, width, gap).height()
     };
-    ctx.metrics.spacing.panel_inset * 2. + content
+    metrics.spacing.panel_inset * 2. + content
 }
 
 impl PanelModule for ToolSettingsPanel {
@@ -92,12 +90,8 @@ impl PanelModule for ToolSettingsPanel {
 
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        self.controls.scope(ctx);
-        if body.width < MIN_BODY_SIZE || body.height < MIN_BODY_SIZE { return; }
+        let Some(viewport) = ToolSettingsList::viewport(body) else { return };
         let m = ctx.theme.metrics;
-        let viewport = place(
-            body, Span::inset(PAD, MIN_VIEWPORT_WIDTH), Span::inset(PAD, MIN_VIEWPORT_HEIGHT),
-        );
         if ctx.snapshot.document.layer_tools.tool.picks_color() {
             let menus: Vec<_> = ctx.snapshot.brush.color_picker.panel_choices(&ctx.snapshot.settings.localization).collect();
             let rows = labeled_control_rows(&ctx.paint, ctx.theme, viewport, menus.iter().map(|(_, label, _)| label.as_ref()));
@@ -109,22 +103,13 @@ impl PanelModule for ToolSettingsPanel {
             }
             return;
         }
-        let rows = snapshot_tool_settings_rows(ctx.snapshot);
-        let row_gap = m.spacing.sm;
-        let column = rows.iter().fold(Flex::column().gap(row_gap), |f, row| {
-            f.slot(Main::Fixed(row.height(viewport.width, row_gap)), Span::FILL)
-        });
-        let content_h = if rows.is_empty() { 0.0 }
-            else { column.arrange(Size::new(viewport.width, f32::INFINITY)).2 + row_gap };
+        let rows = tool_list(ctx.snapshot, viewport.width, m.spacing.sm);
         let brush_changed = ctx.snapshot.brush.tool_set.subtools.iter().any(|i| i.selected && i.changed)
             || ctx.snapshot.brush.tool_panels.tools.subtools.iter().any(|i| i.selected && i.changed);
 
-        ctx.with_scroll(viewport, content_h, |ctx, scope| {
-            let y0 = scope.offset_y - POLICY_SCROLL_OVERSCAN;
-            let column = column.window(y0, scope.offset_y + viewport.height + POLICY_SCROLL_OVERSCAN);
-            for (idx, r) in column.place(viewport) {
-                rows[idx].place(r, &m, brush_changed, |r, field| self.controls.paint_field(ctx, None, idx, r, field, Some(&self.gradient)));
-            }
+        ctx.with_scroll(viewport, rows.height(), |ctx, scope| {
+            rows.fields(viewport, scope.offset_y, &m, brush_changed, |idx, r, field|
+                self.controls.paint_field(ctx, None, idx, r, field, Some(&self.gradient)));
         });
     }
 
@@ -485,7 +470,7 @@ mod tests {
         host.build_scene(viewport, 1.0, Some(true), 10);
         let node = slider_input_node_id(Panel::ToolSettings, &SliderId::ToolSetting("size"));
         let key = crate::panel_ctx::scroll_keys::TOOL_SETTINGS;
-        let offset = host.latest_layout().property_nodes.scroll(key).unwrap().max_scroll_y.min(8.0);
+        let offset = host.latest_layout().scroll_bindings.get(&key).unwrap().max_scroll_y.min(8.0);
         assert!(offset > 0.0);
         let caret = |host: &mut WorkspaceHost, time| {
             host.set_focused_a11y_node_keyboard(Some(node));

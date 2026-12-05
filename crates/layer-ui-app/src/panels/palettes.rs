@@ -12,9 +12,9 @@ use layer_ui::{
 };
 use layer_ui_kit::CapySeparator;
 use layer_ui_kit::components::charts::{
-    PalettePanelPaint, PalettePanelPaintSpec, PaletteCell, PaletteSwatchGeometry, hdr_headroom,
+    PalettePanelPaint, PalettePanelPaintSpec, PaletteCell, PaletteSwatchGeometry,
 };
-use layer_ui_kit::components::controls::paint_palette_selector_button;
+use layer_ui_kit::components::controls::paint_panel_menu;
 use super::text_input::{EditEnd, PanelTextInput};
 
 use crate::inventory::ElementKind;
@@ -204,9 +204,7 @@ impl PanelModule for PalettesPanel {
             library, colors, localizer: loc, expanded: self.history_expanded, selector_state: sel_st,
         }) else { return; };
         let rects = &plan.rects;
-        let headroom = hdr_headroom(snapshot.is_float_document, snapshot.preview_sdr, snapshot.display_headroom);
-        let rendition = ctx.optimistic_sdr.unwrap_or(snapshot.sdr_rendition);
-        let display = (headroom, rendition);
+        let display = ctx.color_display();
         for (rect, cell) in plan.history_cells() {
             paint_palette_cell(ctx, rect, cell, display, CursorIcon::Pointer);
         }
@@ -223,10 +221,7 @@ impl PanelModule for PalettesPanel {
 
         ctx.separator(rects.scroll_divider, CapySeparator::Border);
         let pal_name = &plan.palette.name;
-        let sel_l = paint_palette_selector_button(&mut ctx.paint, ctx.theme, rects.sel_r, pal_name, sel_st);
-        ctx.record(ElementKind::MenuButton, rects.sel_r, Some(pal_name));
-        ctx.record(ElementKind::TextRun, sel_l.text_rect, Some(pal_name));
-        ctx.record(ElementKind::Icon, sel_l.chevron_rect, Some("pan-up-symbolic"));
+        ctx.with_inventory(|paint, theme, record| paint_panel_menu(paint, theme, layer_ui_kit::CapyMenuButton::PaletteSelector, rects.sel_r, None, pal_name, sel_st, record));
         bind_context_menu(ctx, rects.sel_r, sel_k, pal_name, library.selector_menu(loc));
 
         let sw_name = &plan.name;

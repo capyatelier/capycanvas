@@ -1,5 +1,5 @@
 use ctk::{
-    Border, Button, Checkbox, Grid, IconButton, Interaction, MenuButton, MenuButtonLayout,
+    Border, Button, Checkbox, Grid, Interaction, MenuButton, MenuButtonLayout,
     PaintCtx, SegmentedControl, SegmentedItem, Separator, SliderCatalog, Span, TypeStyle,
     place, with_shared_measurer,
 };
@@ -32,8 +32,18 @@ pub fn paint_separator<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, re
     Separator { class, rect }.paint(ctx, theme);
 }
 
-pub fn paint_standard_menu_button<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, icon: Option<&'static str>, label: &str, state: Interaction) -> MenuButtonLayout {
-    MenuButton { class: CapyMenuButton::Standard, rect, icon, label, state }.paint(ctx, theme)
+#[allow(clippy::too_many_arguments)]
+pub fn paint_panel_menu<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, class: CapyMenuButton, rect: Rect,
+    icon: Option<&'static str>, label: &str, state: Interaction, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
+) -> MenuButtonLayout {
+    use super::ElementKind;
+    let layout = MenuButton { class, rect, icon, label, state }.paint(ctx, theme);
+    if let (Some(icon), Some(bounds)) = (icon, layout.icon_rect) { record(ElementKind::Icon, bounds, Some(icon)); }
+    record(ElementKind::MenuButton, rect, Some(label));
+    record(ElementKind::TextRun, layout.text_rect, Some(label));
+    record(ElementKind::Icon, layout.chevron_rect, Some(layout.chevron_icon));
+    layout
 }
 
 pub struct PanelSliderDraw<'a> {
@@ -170,52 +180,35 @@ pub fn paint_control_button<T, O>(
         .unwrap_or(rect)
 }
 
-pub struct ControlIconButton {
-    pub rect: Rect,
-    pub radius: f32,
-    pub icon: &'static str,
-    pub icon_rect: Rect,
-    pub state: Interaction,
-    pub secondary_icon: bool,
-}
-
-pub fn paint_control_icon_button<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    btn: ControlIconButton,
-) {
-    paint_tile_bg(ctx, theme, btn.rect, btn.radius, btn.state);
+fn paint_control_icon_button<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, icon: &'static str, state: Interaction) -> Rect {
+    let icon_rect = centered_square(rect, theme.metrics.icon.md);
+    paint_tile_bg(ctx, theme, rect, theme.metrics.radius.control, state);
     let c = &theme.palette;
-    let tint = if btn.state.contains(Interaction::DISABLED) {
-        c.secondary_text.with_alpha(0.4)
-    } else if btn.state.contains(Interaction::SELECTED) {
-        c.accent
-    } else if btn.secondary_icon {
-        c.secondary_text
-    } else {
-        c.text
-    };
-    ctx.declare(btn.icon_rect).icon(btn.icon, tint, None).finish();
+    let tint = if state.contains(Interaction::DISABLED) { c.secondary_text.with_alpha(0.4) }
+        else if state.contains(Interaction::SELECTED) { c.accent } else { c.text };
+    ctx.declare(icon_rect).icon(icon, tint, None).finish();
+    icon_rect
 }
 
-pub fn paint_circle_icon_button<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    icon: &'static str,
-    state: Interaction,
-) -> Rect {
-    let m = &theme.metrics;
-    IconButton {
-        class: CapyButton::CircleIcon,
-        rect,
-        icon,
-        preferred_size: m.icon.md,
-        inset: m.spacing.lg,
-        min_size: m.icon.xs,
-        state,
+pub enum PanelIcon {
+    Standard(&'static str),
+    Flat { icon: &'static str, selected: bool },
+}
+
+impl PanelIcon {
+    pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, state: Interaction,
+        mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
+    ) {
+        let (icon, icon_rect, label) = match *self {
+            Self::Standard(icon) => (icon, paint_control_icon_button(ctx, theme, rect, icon, state), None),
+            Self::Flat { icon, selected } => {
+                super::charts::paint_flat_icon_button(ctx, theme, rect, icon, theme.metrics.icon.md, state.with(Interaction::SELECTED, selected));
+                (icon, rect, Some(icon))
+            }
+        };
+        record(super::ElementKind::Button, rect, label);
+        record(super::ElementKind::Icon, icon_rect, Some(icon));
     }
-    .paint(ctx, theme)
 }
 
 pub fn drawer_origin_radii(radius: f32, edge: Edge) -> Radii {
@@ -248,133 +241,133 @@ fn paint_tile_surface<T, O>(
     paint_tile_bg(ctx, theme, rect, radius, state);
 }
 
-pub struct ToolbarTileStyledSpec<'a> {
+pub struct ToolbarButton {
     pub rect: Rect,
-    pub radius: f32,
-    pub icon: &'static str,
-    pub icon_size: f32,
-    pub state: Interaction,
-    pub has_variants: bool,
-    pub drawer_edge: Option<Edge>,
-    pub label: Option<&'a str>,
-    pub label_lines: u32,
-    pub label_bold: bool,
-}
-
-pub fn paint_toolbar_tile_styled<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    spec: ToolbarTileStyledSpec<'_>,
-) -> (Rect, Option<Rect>, Option<Rect>) {
-    let (m, c) = (&theme.metrics, &theme.palette);
-    paint_tile_surface(ctx, theme, spec.rect, spec.radius, spec.state, spec.drawer_edge);
-    let disabled = spec.state.contains(Interaction::DISABLED);
-    let tint = if disabled { c.text.with_alpha(0.45) } else { c.text };
-    let isz = spec
-        .icon_size
-        .min(spec.rect.width - m.spacing.lg)
-        .min(spec.rect.height - m.spacing.lg)
-        .max(m.icon.xs);
-    let (icon_rect, label_rect) = if let Some(label) = spec.label && spec.label_lines > 0 {
-        let pad = m.spacing.lg;
-        let icon_r = Rect::new(
-            spec.rect.x + pad,
-            spec.rect.y + (spec.rect.height - isz) * 0.5,
-            isz,
-            isz,
-        );
-        let style = if spec.label_bold { m.typography.header } else { m.typography.body };
-        let text_h = (style.line_height * spec.label_lines as f32).min(spec.rect.height - m.spacing.sm);
-        let tx = icon_r.max_x() + m.spacing.md;
-        let text_r = Rect::new(
-            tx,
-            spec.rect.y + (spec.rect.height - text_h) * 0.5,
-            (spec.rect.max_x() - tx - pad).max(8.0),
-            text_h,
-        );
-        ctx.declare(icon_r).icon(spec.icon, tint, None).finish();
-        paint_text_styled(
-            ctx,
-            text_r,
-            label,
-            style,
-            tint,
-            TextAlign::Start,
-            Some(spec.label_lines),
-        );
-        (icon_r, Some(text_r))
-    } else {
-        let icon_r = centered_square(spec.rect, isz);
-        ctx.declare(icon_r).icon(spec.icon, tint, None).finish();
-        (icon_r, None)
-    };
-    let badge_rect = spec.has_variants.then(|| {
-        let tri = m.icon_variant_badge.min(spec.rect.width * 0.35).min(spec.rect.height * 0.35);
-        let tri_r = Rect::new(
-            spec.rect.max_x() - tri - m.spacing.xs,
-            spec.rect.max_y() - tri - m.spacing.xs,
-            tri,
-            tri,
-        );
-        let badge_tint = if disabled {
-            c.secondary_text.with_alpha(0.35)
-        } else {
-            c.secondary_text.with_alpha(0.75)
-        };
-        ctx.declare(tri_r).icon("layer-tool-group-symbolic", badge_tint, None).finish();
-        tri_r
-    });
-    (icon_rect, badge_rect, label_rect)
-}
-
-pub struct ToolbarColorPairSpec {
-    pub rect: Rect,
-    pub radius: f32,
-    pub icon_size: f32,
+    pub style: layer_ui::TilePresentation,
     pub state: Interaction,
     pub drawer_edge: Option<Edge>,
-    pub foreground: [f32; 4],
-    pub background: [f32; 4],
-    pub background_active: bool,
 }
 
-pub fn paint_toolbar_color_pair<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    spec: ToolbarColorPairSpec,
-) -> Rect {
-    let (m, c) = (&theme.metrics, &theme.palette);
-    paint_tile_surface(ctx, theme, spec.rect, spec.radius, spec.state, spec.drawer_edge);
-    let max_span = (spec.rect.width.min(spec.rect.height) - m.spacing.sm).max(12.0);
-    let side = spec.icon_size.min(max_span).max(12.0);
-    let scale = side / 16.0;
-    let ox = spec.rect.x + (spec.rect.width - side) * 0.5;
-    let oy = spec.rect.y + (spec.rect.height - side) * 0.5;
-    let circles = [
-        ([6.75, 6.75], 6.0_f32, spec.foreground),
-        ([11.0, 11.0], 4.25_f32, spec.background),
-    ];
-    let order = if spec.background_active { [0usize, 1] } else { [1, 0] };
-    let border = Border::new(c.text.with_alpha(0.6), m.border.standard);
-    let checker =
-        FillStyle::checker(TRANSPARENCY_CHECKER_CELL * 0.5, c.checker_light.0, c.checker_dark.0);
-    for idx in order {
-        let ([cx, cy], r_base, rgba) = circles[idx];
-        let r = r_base * scale;
-        let cr = Rect::new(ox + cx * scale - r, oy + cy * scale - r, r * 2.0, r * 2.0);
-        ctx.declare(cr)
-            .shape(ShapeKind::Circle)
-            .radius(r)
-            .fill_style(checker)
-            .finish();
-        ctx.declare(cr)
-            .shape(ShapeKind::Circle)
-            .radius(r)
-            .fill(Color(rgba))
-            .border(border)
-            .finish();
+impl ToolbarButton {
+    pub fn paint<T, O>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, control: ToolbarControl,
+        colors: &layer_ui::ColorState, label: Option<&str>, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
+    ) {
+        use super::ElementKind;
+        paint_tile_surface(ctx, theme, self.rect, self.style.tile_corner_radius, self.state, self.drawer_edge);
+        if control == ToolbarControl::Color {
+            let foreground = crate::theme::srgb_from_rgb_color(colors.foreground);
+            let background = crate::theme::srgb_from_rgb_color(colors.background);
+            let pair = self.paint_color_pair(ctx, theme, foreground, background, colors.slot == layer_ui::ColorSlot::Background);
+            record(ElementKind::Button, self.rect, Some("color"));
+            record(ElementKind::CustomDrawing, pair, None);
+            return;
+        }
+        let icon = control.icon();
+        record(ElementKind::Button, self.rect, Some(icon));
+        self.paint_icon(ctx, theme, icon, label, control.has_variants(), record);
     }
-    Rect::new(ox, oy, side, side)
+
+    fn paint_icon<T, O>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, icon: &'static str,
+        label: Option<&str>, has_variants: bool, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
+    ) {
+        use super::ElementKind;
+        let (m, c) = (&theme.metrics, &theme.palette);
+        let disabled = self.state.contains(Interaction::DISABLED);
+        let tint = if disabled { c.text.with_alpha(0.45) } else { c.text };
+        let isz = (self.style.tile_icon_size as f32)
+            .min(self.rect.width - m.spacing.lg)
+            .min(self.rect.height - m.spacing.lg)
+            .max(m.icon.xs);
+        if let Some(label) = label && self.style.tile_label_lines > 0 {
+            let pad = m.spacing.lg;
+            let icon_r = Rect::new(
+                self.rect.x + pad,
+                self.rect.y + (self.rect.height - isz) * 0.5,
+                isz,
+                isz,
+            );
+            let style = if self.style.tile_label_bold { m.typography.header } else { m.typography.body };
+            let text_h = (style.line_height * self.style.tile_label_lines as f32).min(self.rect.height - m.spacing.sm);
+            let tx = icon_r.max_x() + m.spacing.md;
+            let text_r = Rect::new(
+                tx,
+                self.rect.y + (self.rect.height - text_h) * 0.5,
+                (self.rect.max_x() - tx - pad).max(8.0),
+                text_h,
+            );
+            ctx.declare(icon_r).icon(icon, tint, None).finish();
+            paint_text_styled(
+                ctx,
+                text_r,
+                label,
+                style,
+                tint,
+                TextAlign::Start,
+                Some(self.style.tile_label_lines),
+            );
+            record(ElementKind::Icon, icon_r, Some(icon));
+            record(ElementKind::TextRun, text_r, Some(label));
+        } else {
+            let icon_r = centered_square(self.rect, isz);
+            ctx.declare(icon_r).icon(icon, tint, None).finish();
+            record(ElementKind::Icon, icon_r, Some(icon));
+        }
+        if has_variants {
+            let tri = m.icon_variant_badge.min(self.rect.width * 0.35).min(self.rect.height * 0.35);
+            let tri_r = Rect::new(
+                self.rect.max_x() - tri - m.spacing.xs,
+                self.rect.max_y() - tri - m.spacing.xs,
+                tri,
+                tri,
+            );
+            let badge_tint = if disabled {
+                c.secondary_text.with_alpha(0.35)
+            } else {
+                c.secondary_text.with_alpha(0.75)
+            };
+            ctx.declare(tri_r).icon("layer-tool-group-symbolic", badge_tint, None).finish();
+            record(ElementKind::Icon, tri_r, Some("layer-tool-group-symbolic"));
+        }
+    }
+
+    fn paint_color_pair<T, O>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
+        foreground: [f32; 4], background: [f32; 4], background_active: bool,
+    ) -> Rect {
+        let (m, c) = (&theme.metrics, &theme.palette);
+        let max_span = (self.rect.width.min(self.rect.height) - m.spacing.sm).max(12.0);
+        let side = (self.style.tile_icon_size as f32).min(max_span).max(12.0);
+        let scale = side / 16.0;
+        let ox = self.rect.x + (self.rect.width - side) * 0.5;
+        let oy = self.rect.y + (self.rect.height - side) * 0.5;
+        let circles = [
+            ([6.75, 6.75], 6.0_f32, foreground),
+            ([11.0, 11.0], 4.25_f32, background),
+        ];
+        let order = if background_active { [0usize, 1] } else { [1, 0] };
+        let border = Border::new(c.text.with_alpha(0.6), m.border.standard);
+        let checker =
+            FillStyle::checker(TRANSPARENCY_CHECKER_CELL * 0.5, c.checker_light.0, c.checker_dark.0);
+        for idx in order {
+            let ([cx, cy], r_base, rgba) = circles[idx];
+            let r = r_base * scale;
+            let cr = Rect::new(ox + cx * scale - r, oy + cy * scale - r, r * 2.0, r * 2.0);
+            ctx.declare(cr)
+                .shape(ShapeKind::Circle)
+                .radius(r)
+                .fill_style(checker)
+                .finish();
+            ctx.declare(cr)
+                .shape(ShapeKind::Circle)
+                .radius(r)
+                .fill(Color(rgba))
+                .border(border)
+                .finish();
+        }
+        Rect::new(ox, oy, side, side)
+    }
 }
 
 pub fn paint_toolbar_divider<T, O>(
@@ -443,74 +436,6 @@ pub(super) fn paint_toolbar_option_slider<T, O>(
     }));
     ctx.declare(layout.readout_rect).text(readout, style.readout_text, style.readout_color, TextAlign::End)
         .text_tabular_nums(true).max_lines(Some(1)).finish();
-}
-
-pub fn paint_blend_menu_button<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    label: &str,
-    state: Interaction,
-) -> MenuButtonLayout {
-    MenuButton { class: CapyMenuButton::LayerBlend, rect, icon: None, label, state }.paint(ctx, theme)
-}
-
-pub fn paint_palette_selector_button<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    label: &str,
-    state: Interaction,
-) -> MenuButtonLayout {
-    MenuButton { class: CapyMenuButton::PaletteSelector, rect, icon: None, label, state }.paint(ctx, theme)
-}
-
-pub fn paint_property_color_swatch<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    color: Option<[f32; 4]>,
-) {
-    let (m, c) = (&theme.metrics, &theme.palette);
-    let fill = color.map_or(c.default_swatch_fallback, Color);
-    ctx.declare(rect).radius(m.radius.md).fill(fill).border(theme.std_border(c.border)).finish();
-}
-
-pub fn paint_size_preset_tile<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    preview_diameter: f32,
-    label: &str,
-    state: Interaction,
-) -> (Rect, Rect) {
-    let (m, c) = (&theme.metrics, &theme.palette);
-    Button::new(CapyButton::Tile, rect).state(state).paint(ctx, theme);
-    let dot_d = preview_diameter.clamp(2.0, (rect.width - m.spacing.lg).min(24.0));
-    let dot_r = Rect::new(
-        rect.x + (rect.width - dot_d) * 0.5,
-        rect.y + (26.0 - dot_d) * 0.5 + m.spacing.xs,
-        dot_d,
-        dot_d,
-    );
-    let fg = if state.contains(Interaction::SELECTED) { c.accent } else { c.text };
-    ctx.declare(dot_r)
-        .shape(ShapeKind::Circle)
-        .radius(dot_d * 0.5)
-        .fill(fg.with_alpha(0.75))
-        .finish();
-    let xs_lh = m.typography.xs.line_height;
-    let label_r = place(
-        rect,
-        Span::Fill { before: m.spacing.xs, after: m.spacing.sm - m.spacing.xs, min: 8.0 },
-        Span::End { inset: m.spacing.xs, size: xs_lh },
-    );
-    ctx.declare(label_r)
-        .text(label, m.typography.xs, fg, TextAlign::Center)
-        .text_tabular_nums(true)
-        .max_lines(Some(1))
-        .finish();
-    (dot_r, label_r)
 }
 
 const LIST_TEXT_SPAN: Span = Span::Fill { before: 32.0, after: 8.0, min: 16.0 };
@@ -871,42 +796,6 @@ pub fn paint_filter_type_row<T, O>(
     )
 }
 
-pub fn paint_adjustment_row<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    icon: &'static str,
-    label: &str,
-    state: Interaction,
-) -> (Rect, Rect, Rect) {
-    let (m, c) = (&theme.metrics, &theme.palette);
-    Button::new(CapyButton::ListRow, rect).state(state).paint(ctx, theme);
-    let prev_r = place(
-        rect,
-        Span::Fill { before: m.spacing.sm, after: m.spacing.lg - m.spacing.sm, min: 12.0 },
-        Span::start(m.spacing.sm, m.adjustment_preview_height),
-    );
-    ctx.declare(prev_r)
-        .radius(m.radius.input)
-        .fill(c.accent.with_alpha(0.18))
-        .border(Border::new(c.border, m.border.thin))
-        .finish();
-    let icon_r = place(
-        rect,
-        Span::start(m.spacing.lg, m.icon.sm),
-        Span::End { inset: 20.0 - m.icon.sm, size: m.icon.sm },
-    );
-    ctx.declare(icon_r).icon(icon, c.text, None).finish();
-    let lh = m.typography.header.line_height;
-    let text_r = place(
-        rect,
-        Span::Fill { before: 26.0, after: 8.0, min: 16.0 },
-        Span::End { inset: 21.0 - lh, size: lh },
-    );
-    paint_text_styled(ctx, text_r, label, m.typography.header, c.text, TextAlign::End, Some(1));
-    (prev_r, icon_r, text_r)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GradientBarGeometry {
     pub rect: Rect,
@@ -1221,6 +1110,46 @@ pub enum ToolSettingsRow<'a> {
     Action { state: &'a CommandState, checkable: bool },
     CommandGroup { label: String, segmented: bool, commands: Vec<&'a CommandState> },
     ActionRow { row_kind: ToolActionRow, commands: Vec<&'a CommandState> },
+}
+
+pub struct ToolSettingsList<'a> {
+    rows: Vec<ToolSettingsRow<'a>>,
+    width: f32,
+    gap: f32,
+}
+
+impl<'a> ToolSettingsList<'a> {
+    pub fn viewport(body: Rect) -> Option<Rect> {
+        (body.width >= tsm::MIN_BODY_SIZE && body.height >= tsm::MIN_BODY_SIZE).then(||
+            place(body, Span::inset(tsm::PAD, tsm::MIN_VIEWPORT_WIDTH), Span::inset(tsm::PAD, tsm::MIN_VIEWPORT_HEIGHT)))
+    }
+
+    pub fn new(rows: Vec<ToolSettingsRow<'a>>, width: f32, gap: f32) -> Self {
+        Self { rows, width, gap }
+    }
+
+    fn row_extent(&self, row: &ToolSettingsRow<'_>, top: f32) -> (f32, f32) {
+        let height = row.height(self.width, self.gap);
+        (height, top + height + self.gap)
+    }
+
+    pub fn height(&self) -> f32 {
+        self.rows.iter().fold(0., |top, row| self.row_extent(row, top).1)
+    }
+
+    pub fn fields(&self, viewport: Rect, scroll: f32, m: &CapyMetrics, brush_changed: bool, mut visit: impl FnMut(usize, Rect, ToolField<'_>)) {
+        const OVERSCAN: f32 = 80.;
+        let mut top = 0.;
+        for (i, row) in self.rows.iter().enumerate() {
+            if top > scroll + viewport.height + OVERSCAN { break; }
+            let (height, next_top) = self.row_extent(row, top);
+            if top + height >= scroll - OVERSCAN {
+                let rect = Rect::new(viewport.x, viewport.y + top, self.width, height);
+                row.place(rect, m, brush_changed, |bounds, field| visit(i, bounds, field));
+            }
+            top = next_top;
+        }
+    }
 }
 
 impl ToolSettingsRow<'_> {
@@ -1619,17 +1548,28 @@ pub struct ToolControlItem<'a> {
     pub state: Interaction,
 }
 
-pub struct ToolControlPainted {
-    pub index: usize,
-    pub rect: Rect,
-    pub icon_rect: Option<Rect>,
-    pub text_rect: Option<Rect>,
+impl ToolControlStyle {
+    pub fn selected(self, choice: ToolChoiceItem<'_>) -> Option<bool> {
+        matches!(self, Self::Segmented { .. } | Self::Grid { .. }).then(|| choice.selected())
+    }
+
+    pub fn toggled(self, choice: ToolChoiceItem<'_>) -> Option<bool> {
+        matches!(self, Self::Check { .. }).then(|| choice.selected())
+    }
 }
 
 pub fn paint_tool_controls<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
-    style: ToolControlStyle, items: &[ToolControlItem<'_>],
-) -> Vec<ToolControlPainted> {
+    style: ToolControlStyle, items: &[ToolControlItem<'_>], mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
+) -> Vec<Rect> {
+    use super::ElementKind;
+    if matches!(style, ToolControlStyle::Segmented { .. }) { record(ElementKind::Segmented, rect, None); }
+    let mut record_choice = |choice: ToolChoiceItem, rect, icon_rect, text_rect| {
+        let kind = if style.selected(choice).is_some() || style.toggled(choice).is_some() { ElementKind::Toggle } else { ElementKind::Button };
+        record(kind, rect, Some(choice.label()));
+        if let Some(r) = icon_rect { record(ElementKind::Icon, r, choice.icon()); }
+        if let Some(r) = text_rect { record(ElementKind::TextRun, r, Some(choice.label())); }
+    };
     if let ToolControlStyle::Segmented { vertical } = style {
         let segments: Vec<_> = items.iter().map(|i| SegmentedItem {
             label: i.choice.icon().is_none().then_some(i.choice.label()), icon: i.choice.icon(),
@@ -1638,7 +1578,8 @@ pub fn paint_tool_controls<T, O>(
         let mut painted = Vec::with_capacity(items.len());
         SegmentedControl { class: CapyClass, rect, items: &segments }.paint_linked(ctx, theme, vertical, |index, rect, _| {
             let has_icon = items[index].choice.icon().is_some();
-            painted.push(ToolControlPainted { index, rect, icon_rect: has_icon.then_some(rect), text_rect: (!has_icon).then_some(rect) });
+            record_choice(items[index].choice, rect, has_icon.then_some(rect), (!has_icon).then_some(rect));
+            painted.push(rect);
         });
         return painted;
     }
@@ -1671,10 +1612,7 @@ pub fn paint_tool_controls<T, O>(
             ToolControlStyle::Button => (None, Some(paint_control_button(ctx, theme, r, choice.label(), true, state))),
             ToolControlStyle::ActionRow { kind, brush_changed } => {
                 if kind.icon_only() && let Some(icon) = choice.icon() {
-                    let ir = centered_square(r, m.icon.md);
-                    paint_control_icon_button(ctx, theme, ControlIconButton { rect: r, radius: m.radius.control, icon,
-                        icon_rect: ir, state, secondary_icon: false });
-                    (Some(ir), None)
+                    (Some(paint_control_icon_button(ctx, theme, r, icon, state)), None)
                 } else {
                     let edit = matches!(choice, ToolChoiceItem::Command(c) if c.id == CommandId::EditBrush);
                     (None, Some(paint_tool_action_button(ctx, theme, r, choice.icon(), choice.label(), edit, edit && brush_changed, state)))
@@ -1682,7 +1620,8 @@ pub fn paint_tool_controls<T, O>(
             }
             ToolControlStyle::Segmented { .. } => unreachable!(),
         };
-        ToolControlPainted { index, rect: r, icon_rect, text_rect }
+        record_choice(choice, r, icon_rect, text_rect);
+        r
     }).collect()
 }
 
@@ -1920,20 +1859,13 @@ mod tests {
 
         let paint_pair = |background_active: bool| {
             capture([100.0, 100.0], |ctx| {
-                paint_toolbar_color_pair(
-                    ctx,
-                    &theme,
-                    ToolbarColorPairSpec {
-                        rect: Rect::new(4.0, 4.0, 36.0, 36.0),
-                        radius: 18.0,
-                        icon_size: 20.0,
-                        state: Interaction::default(),
-                        drawer_edge: None,
-                        foreground: fg,
-                        background: bg,
-                        background_active,
-                    },
-                )
+                let pair = ToolbarButton { rect: Rect::new(4.0, 4.0, 36.0, 36.0),
+                    style: layer_ui::TileStyle::Small.into(), state: Interaction::NONE, drawer_edge: None };
+                let mut colors = layer_ui::ColorState::default();
+                colors.foreground = layer_core::color::RgbColor::new(RgbSpace::Srgb, fg).unwrap();
+                colors.background = layer_core::color::RgbColor::new(RgbSpace::Srgb, bg).unwrap();
+                colors.slot = if background_active { layer_ui::ColorSlot::Background } else { layer_ui::ColorSlot::Foreground };
+                pair.paint(ctx, &theme, ToolbarControl::Color, &colors, None, |_, _, _| {});
             })
             .1
         };
@@ -1988,22 +1920,11 @@ mod tests {
     fn toolbar_tile_drawer_open_labeled_disabled_divider_and_action_dot_match_gtk() {
         let theme = CapyTheme::dark_default();
         let (_, tile_cmds) = capture([200.0, 100.0], |ctx| {
-            paint_toolbar_tile_styled(
-                ctx,
-                &theme,
-                ToolbarTileStyledSpec {
-                    rect: Rect::new(0.0, 0.0, 108.0, 54.0),
-                    radius: 27.0,
-                    icon: "brush",
-                    icon_size: 20.0,
-                    state: Interaction::DISABLED,
-                    has_variants: true,
-                    drawer_edge: Some(Edge::Right),
-                    label: Some("Brush"),
-                    label_lines: 1,
-                    label_bold: true,
-                },
-            )
+            let button = ToolbarButton { rect: Rect::new(0.0, 0.0, 108.0, 54.0),
+                style: layer_ui::TilePresentation { tile_corner_radius: 27.0, tile_icon_size: 20,
+                    tile_label_bold: true, tile_label_lines: 1, ..layer_ui::TileStyle::Labeled.into() },
+                state: Interaction::DISABLED, drawer_edge: Some(Edge::Right) };
+            button.paint(ctx, &theme, ToolbarControl::Command { command: CommandId::Brush }, &Default::default(), Some("Brush"), |_, _, _| {});
         });
         assert!(tile_cmds.iter().any(|c| matches!(
             c,

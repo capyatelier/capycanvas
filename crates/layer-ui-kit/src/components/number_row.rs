@@ -25,6 +25,54 @@ const READOUT_GAP: f32 = 4.0;
 const LABEL_GAP: f32 = 6.0;
 const MIN_FILL_PX: f32 = 1.5;
 
+pub fn resolve_slider_fill_and_text(numeric: &NumericControl, value: f32) -> (f32, String) {
+    match numeric.resolve(f64::from(value), NumericOperation::Format) {
+        Ok(resolved) => (resolved.fill as f32, resolved.text),
+        Err(_) => {
+            let span = (numeric.soft_max - numeric.soft_min).max(1e-6);
+            let fill = ((f64::from(value) - numeric.soft_min) / span).clamp(0.0, 1.0) as f32;
+            let text = format!("{:.*}", numeric.digits as usize, f64::from(value) * numeric.scale);
+            (fill, text)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum NumericNode {
+    Slider { track: Rect, hit: ctk::LocalHit, index: u8 },
+    Readout(ctk::LocalHit),
+    Standalone(Option<ctk::LocalHit>),
+}
+
+impl NumericNode {
+    pub fn binding(self) -> Option<(ctk::LocalHit, u8, bool)> {
+        match self {
+            Self::Slider { hit, index, .. } => Some((hit, index, false)),
+            Self::Readout(hit) | Self::Standalone(Some(hit)) => Some((hit, 0, true)),
+            Self::Standalone(None) => None,
+        }
+    }
+
+    pub fn build(self, (author, label, editable): (String, String, bool), numeric: &NumericControl, value: f32,
+        bounds: Rect, loc: &layer_ui::Localizer,
+    ) -> Option<(Rect, accesskit::Node)> {
+        use ctk::a11y::{SliderA11ySpec, slider_node, value_input_node};
+        match self {
+            Self::Slider { track, .. } => {
+                let spec = SliderA11ySpec { author_id: &format!("{author}-slider"), label: &label, hit_rect: bounds, track,
+                    value: f64::from(value), min: numeric.min, max: numeric.max, step: numeric.step };
+                Some((spec.bounds(), slider_node(&spec)))
+            }
+            Self::Readout(_) if !editable => None,
+            Self::Readout(_) | Self::Standalone(_) => {
+                let label = if matches!(self, Self::Readout(_)) { layer_ui::NumericLabels::new(&label, loc).edit } else { label };
+                let node = value_input_node(if editable { author } else { String::new() }, label, resolve_slider_fill_and_text(numeric, value).1, bounds, self.binding().is_some());
+                Some((bounds, node))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct NumericControlPolicy(pub NumericControl);
 
@@ -336,6 +384,17 @@ pub struct RangeSliderRowLayout {
 }
 
 impl RangeSliderRow<'_> {
+    pub fn paint_oriented<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, vertical: bool,
+        mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
+    ) -> RangeSliderRowLayout {
+        use super::ElementKind;
+        let layout = if vertical { self.paint_vertical(ctx, theme) } else { self.paint(ctx, theme) };
+        record(ElementKind::Slider, layout.slider_rect, Some(self.label));
+        if !layout.label_rect.is_empty() { record(ElementKind::TextRun, layout.label_rect, Some(self.label)); }
+        record(ElementKind::TextRun, layout.readout_rect, Some(self.readout));
+        layout
+    }
+
     pub fn slider_rect(rect: Rect, theme: &CapyTheme) -> Rect {
         let header_h = theme.metrics.typography.body.line_height + 2.0;
         let sh = (rect.height - header_h).max(16.0);

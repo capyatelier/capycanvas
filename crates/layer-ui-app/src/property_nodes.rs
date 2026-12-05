@@ -1,6 +1,4 @@
 use ctk::{MountId, ScrollAreaKey};
-pub use ctk::{SliderTransformBinding, TransformRegistry};
-use layer_ui::Panel;
 
 use crate::hit::DrawerId;
 
@@ -24,5 +22,3 @@ pub(crate) enum PropertyTarget {
     Scroll(ScrollAreaKey),
     SliderThumb(MountId, SliderId),
 }
-
-pub(crate) type ScenePropertyNodes = TransformRegistry<PropertyTarget, (Panel, SliderId)>;

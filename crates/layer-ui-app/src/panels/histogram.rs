@@ -10,6 +10,17 @@ use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{paint_context_menu_button, bind_panel_button, PanelButtonOptions};
 
+impl PanelContentContext<'_> {
+    pub(super) fn status_label(&mut self, rect: Rect, base: u64, author: impl FnOnce() -> String, status: &str) {
+        if !self.declares_a11y() { return; }
+        let Some((world, _)) = self.paint.resolve_hit_rect(rect) else { return };
+        let bounds = world.intersect(self.visible_clip());
+        if bounds.is_empty() { return; }
+        let node = self.scoped_node(accesskit::NodeId(base));
+        self.declare(None, node, || ctk::a11y::labeled_node(accesskit::Role::Label, author(), status, Some(bounds)));
+    }
+}
+
 pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect, waveform: bool) {
     let m = ctx.theme.metrics;
     let Some(rects) = ScopePanelRects::compute(body, &m) else { return; };
@@ -50,14 +61,9 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect, waveform: boo
     paint_toggle(ctx, &log);
     let status = if view.status.is_empty() { view.description.as_str() } else { view.status.as_ref() };
     ctx.text(rects.status, status, TextRole::SmallSecondary, TextAlign::Start);
-    if ctx.declares_a11y() && !status.is_empty() && let Some((world, _)) = ctx.paint.resolve_hit_rect(rects.status) {
-        let world = world.intersect(ctx.visible_clip());
-        if !world.is_empty() {
-            let node = ctx.scoped_node(accesskit::NodeId(hash_key(("scope-status", waveform))));
-            ctx.declare(None, node, || ctk::a11y::labeled_node(accesskit::Role::Label, format!("{prefix}-status"), status, Some(world)));
-        }
+    if !status.is_empty() {
+        ctx.status_label(rects.status, hash_key(("scope-status", waveform)), || format!("{prefix}-status"), status);
     }
-
     paint_toggle(ctx, &shadows);
     paint_toggle(ctx, &highlights);
 }

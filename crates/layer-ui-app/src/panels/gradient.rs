@@ -3,10 +3,10 @@ use ctk::{Interaction, PointerEvent, PointerPhase, Update, hash_key};
 use ctk_scene::{CursorIcon, Radii, Rect, TextAlign};
 use layer_core::EffectValue;
 use layer_ui::{ContactPhase, GradientColorTarget, GradientDestination, GradientEdit, GradientStopContact, GradientTrack, MessageId, NumericControl, NumericOperation, PropertyControl, UiAction};
-use layer_ui_kit::components::{charts::{HdrSwatchTileSpec, hdr_headroom, paint_hdr_swatch_tile}, controls::{GradientEditorLayout, TextRole}, number_row::paint_numeric_readout};
+use layer_ui_kit::components::{controls::{GradientEditorLayout, TextRole}, number_row::paint_numeric_readout};
 
 use crate::{SliderId, a11y::slider_input_node_id, inventory::ElementKind, panel_ctx::{PanelContentContext, resolve_slider_fill_and_text}, targets::A11yBinding};
-use super::{AppIntent, NumericPanelControls, PanelButtonOptions, PanelIcon, PanelEvent, PanelPart, PanelPartKey, bind_panel_button, paint_panel_icon_button, linear_srgb_from_rgb_color, selected_choice_menu, paint_context_menu_button};
+use super::{AppIntent, NumericPanelControls, PanelButtonOptions, PanelIcon, PanelEvent, PanelPart, PanelPartKey, bind_panel_button, paint_panel_icon_button, selected_choice_menu, paint_context_menu_button};
 
 const POLICY_GRADIENT_FAST_STEPS: f64 = 10.0;
 
@@ -176,12 +176,7 @@ impl GradientEditor {
         ctx.record(ElementKind::TextRun, layout.position, Some(&readout));
         ctx.bind_standalone_numeric(id, layout.position, &numeric, position, interior, editing.is_some());
         button(ctx, layout.remove, &loc.text(MessageId::NATIVE_COLOR_REMOVE_STOP), "layer-minus-symbolic", "remove", GradientEdit::remove_stop(model.selected), interior);
-        let headroom = hdr_headroom(snapshot.is_float_document, snapshot.preview_sdr, snapshot.display_headroom);
-        let rendition = ctx.optimistic_sdr.unwrap_or(snapshot.sdr_rendition);
-        let state = ctx.action_state(key("color"), enabled);
-        let spec = HdrSwatchTileSpec::tile(layout.color, Some(linear_srgb_from_rgb_color(stop.color)), headroom, rendition, false, false, state);
-        paint_hdr_swatch_tile(&mut ctx.paint, ctx.theme, &spec);
-        ctx.record(ElementKind::Button, layout.color, Some(control.label.as_str()));
+        ctx.color_swatch(layout.color, Some(stop.color), key("color"), enabled, &control.label);
         let color_target = GradientColorTarget { document_epoch: snapshot.document.document_file.epoch, destination: model.destination.clone(), index: model.selected, original: gradient.clone() };
         let color_author = ctx.declares_a11y().then(|| author("stop-color"));
         bind_panel_button(ctx, layout.color, key("color"), UiAction::GradientColorMenu { target: color_target }, &loc.text(MessageId::NATIVE_COLOR_EDIT), PanelButtonOptions { enabled, author_id: color_author.as_deref(), ..Default::default() });

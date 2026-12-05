@@ -29,8 +29,6 @@ use crate::overlays::{
 };
 use crate::panel_ctx::PanelRenderOutput;
 use crate::panels::{AppIntent, PanelEvent};
-use crate::property_nodes::{PropertyTarget, ScenePropertyNodes};
-use crate::targets::extract_scene_bindings;
 use crate::workspace::{self, MountedDockSurface, WorkspaceController};
 
 pub(crate) enum CapyComponent {
@@ -354,7 +352,6 @@ pub(crate) fn build_scene_inner(
     let mut assembly =
         SceneAssembly::new(state.allocator.build_tree(), viewport, scale, chrome.outer_corner_radius);
     let mut output = PanelRenderOutput::default();
-    let mut property_nodes = ScenePropertyNodes::default();
 
     let snapshot = state.snapshot.clone();
     let (mut motion_settled, snapshot_missing) = (false, snapshot.is_none());
@@ -380,16 +377,10 @@ pub(crate) fn build_scene_inner(
     let (mut header_geom, mut resolved_owned, mut optimistic_sdr) = (None, None, None);
 
     let scene_keys = if let Some(snap) = snapshot.as_ref() {
-        let old_motion: Vec<_> = state.bubbles.interaction.motion_ids().collect();
+        let old_motion = state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble).collect();
         state.bubbles.interaction.step_layout_motion(&snap.bubble_placements, now_ns, reduced);
-        let new_motion: Vec<_> = state.bubbles.interaction.motion_ids().collect();
-        for id in &new_motion {
-            state.glass.mark_moving(GlassSurfaceId::Bubble(*id));
-        }
-        for id in old_motion.into_iter().filter(|id| !new_motion.contains(id)) {
-            state.glass.mark_settled(GlassSurfaceId::Bubble(id));
-            motion_settled = true;
-        }
+        motion_settled |= state.shell.glass.settle_finished_motion(old_motion,
+            state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble));
         header_geom = Some(resolve_header_geometry_with_order(
             snap, viewport[0], chrome, &theme.metrics, Some(&state.system_status), state.window_control_order,
         ));
@@ -400,13 +391,7 @@ pub(crate) fn build_scene_inner(
             .and(state.layout.resolved.as_deref());
         state.workspace.interpolate_layout(previous, &mut resolved, effective, now_ns, reduced, snap.acked_action_seq);
         resolved = resolved.with_panel_bridges();
-        let current_motion: Vec<_> = state.workspace.animating_surfaces().collect();
-        for &id in &current_motion {
-            state.shell.glass.mark_moving(id);
-        }
-        for id in previous_motion.into_iter().filter(|id| !current_motion.contains(id)) {
-            state.shell.glass.mark_settled(id);
-        }
+        state.shell.glass.settle_finished_motion(previous_motion, state.workspace.animating_surfaces());
         state.panel_vectors.resolve(&mut resolved, scale);
         if let Some(inv) = inventory.as_deref_mut() {
             let w = resolved.work_area;
@@ -455,23 +440,6 @@ pub(crate) fn build_scene_inner(
     components.build_scene_with_time(
         &CapyCtx::build(state, frame), viewport, scale, now_ns, &mut splice,
         |comp, subtree, tr| {
-        if let Some(tx) = subtree.root_transform {
-            let target = match comp {
-                CapyComponent::CollapsedColumn(id) => Some(PropertyTarget::CollapsedColumn(*id)),
-                CapyComponent::Group(id, _) => Some(PropertyTarget::Group(*id)),
-                CapyComponent::Drawer(id, _) => {
-                    if let DrawerId::Column { group, .. } = *id
-                        && !state.drawer_transitions.get(id).is_some_and(|t| t.retiring.is_some())
-                    {
-                        property_nodes.insert_transform(PropertyTarget::Group(group), tx);
-                    }
-                    Some(PropertyTarget::Drawer(*id))
-                }
-                CapyComponent::Bubble(b) => Some(PropertyTarget::Bubble(b.id)),
-                _ => None,
-            };
-            if let Some(t) = target { property_nodes.insert_transform(t, tx); }
-        }
         let (panel_out, tab_allocation) = match comp {
             CapyComponent::Group(_, surface) | CapyComponent::Drawer(_, surface) => (Some(&surface.panel_output), surface.tabs.allocation()),
             CapyComponent::Bubble(b) => (b.panel_output.as_deref(), None),
@@ -488,11 +456,8 @@ pub(crate) fn build_scene_inner(
     DockTabSnapshot::retain_live(&mut tabs, &live_tab_groups);
     state.workspace.tabs.finish_frame();
     let parts = crate::targets::ScenePartTables(state.parts_builder.snapshot());
-    extract_scene_bindings(&assembly.hits, &parts, &mut property_nodes);
+    let scroll_bindings = assembly.hits.scroll_bindings(&assembly.scrolls, |hit| parts.scroll_key(*hit));
     state.panels.sync_rename_box();
-    let built_scroll_offsets = property_nodes.scrolls.iter().filter_map(|(&key, binding)| {
-        assembly.scrolls.get(binding.scroll_id).map(|node| (key, node.offset.current()[1]))
-    }).collect::<std::collections::HashMap<_, _>>();
     let mut scroll_damage = Vec::new();
     if let Some(snap) = snapshot.as_deref() {
         for id in snap.bubbles.iter().flat_map(|b| b.view.brush_previews()) {
@@ -509,11 +474,10 @@ pub(crate) fn build_scene_inner(
             );
         }
         state.panels.shared.desired_waveform_key = output.waveform_request.as_ref().map(|source| source.revision);
-        for (&key, b) in &property_nodes.scrolls {
-            let Some(&baked) = built_scroll_offsets.get(&key) else { continue; };
-            let live = state.panels.on_scroll_built(key, *b, baked);
-            if live != baked {
-                assembly.scrolls.scroll_by(b.scroll_id, [0., live - baked], &mut assembly.transforms);
+        for (&key, b) in scroll_bindings.iter() {
+            let live = state.panels.on_scroll_built(key, *b);
+            if live != b.built_offset_y {
+                assembly.scrolls.scroll_by(b.scroll_id, [0., live - b.built_offset_y], &mut assembly.transforms);
                 scroll_damage.push(b.viewport_rect);
             }
             state.motion.rebind_scroll_fling(key, b.scroll_id, b.transform_id, b.max_scroll_y);
@@ -553,8 +517,7 @@ pub(crate) fn build_scene_inner(
         hits: Arc::new(hits), parts, tabs, resolved: resolved_owned.map(Arc::new),
         header_geometry: header_geom, optimistic_layout: opt_layout.map(Arc::new), snapshot: state.snapshot.clone(),
         maximized: chrome.maximized, zen_hidden, scale, viewport,
-        built_scroll_offsets,
-        property_nodes: Arc::new(property_nodes), sampled_scroll_offsets: None, semantics: None,
+        scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, semantics: None,
     });
     components.reconcile_long_press_target(&state.layout.hits);
     let pruned_upd = components.drain_pruned_focus(&mut CapyEventCtx::new(

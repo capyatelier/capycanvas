@@ -1,17 +1,12 @@
 use std::collections::HashMap;
-use ctk::style::RetainedTweens;
-use accesskit::NodeId;
 
-use ctk::{
-    DEFAULT_DRAG_SLOP, DoubleClickTracker, Interaction, LocalHit, OptimisticDrag, PointerEvent, PointerPhase, Update,
-};
+use ctk::{LocalHit, PointerEvent, PointerPhase, Update};
 use layer_ui::{
-    BubbleAction, BubbleAdjustment, BubbleCard, BubbleGrab, BubbleHit, BubblePlacement, BubblePresentation, ContactPhase, Panel, UiAction, UiSnapshot,
+    BubbleAction, BubbleAdjustment, BubbleCard, BubbleGrab, BubbleHit, BubblePresentation, ContactPhase, Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::{
-    metrics::bubble,
     components::bubble::{
-        BubbleA11y, BubbleVisualState, bubble_lift_transition, bubble_pose, paint_bubble,
+        BubbleA11y, BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction, paint_bubble,
     },
     components::surface::GlassState,
 };
@@ -31,181 +26,18 @@ const BUBBLE_NODE_BASE: u64 = 85_000;
 
 pub use layer_ui_kit::components::bubble::BubblePart;
 
-#[derive(Clone, Copy, Debug)]
-struct BubbleFace { id: u32, center: [f32; 2], scale: f32, hit: BubbleHit }
-
-#[derive(Clone, Debug)]
-enum BubbleContact {
-    Face { drag: OptimisticDrag<BubbleFace>, moving: bool },
-    Adjust {
-        id: u32,
-        center: [f32; 2],
-        scale: f32,
-        part: BubbleAdjustment,
-    },
-}
-
-fn shift(c: [f32; 2], d: [f32; 2]) -> [f32; 2] { [c[0] + d[0], c[1] + d[1]] }
-fn local_of(pos: [f32; 2], center: [f32; 2], scale: f32) -> [f32; 2] { [(pos[0] - center[0]) / scale, (pos[1] - center[1]) / scale] }
-fn drag_action(id: u32, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2]) -> BubbleAction {
-    BubbleAction::Drag { grab: BubbleGrab::Bubble { id }, phase, position, viewport }
-}
-fn bubble_placement(placements: &[BubblePlacement], id: u32) -> Option<&BubblePlacement> {
-    placements.iter().find(|p| p.id == id)
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct BubbleInteraction {
-    contact: Option<BubbleContact>,
-    lift: RetainedTweens<u32, f32>,
-    last_adjust_click: DoubleClickTracker<BubblePart>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BubbleInputEffect { #[default] None, BeginFace(u32), Remove(u32), Grabbing }
-
-pub struct BubbleDown<'a> {
-    part: BubblePart,
-    pose: ([f32; 2], f32),
-    presented: &'a BubblePresentation,
-}
-
-impl BubbleInteraction {
-    pub fn has_active_interaction(&self) -> bool { self.contact.is_some() }
-    pub fn reconcile(&mut self, acked_action_seq: u64) -> bool {
-        if matches!(&self.contact, Some(BubbleContact::Face { drag, moving: true }) if drag.is_acknowledged(acked_action_seq)) {
-            self.contact = None;
-            true
-        } else { false }
+impl BubbleBinding for AppIntent {
+    fn tap(id: u32, position: [f32; 2]) -> Self {
+        Self::from(UiAction::Bubble { action: BubbleAction::Tap { id, position } })
     }
-    fn project_placement(&self, mut placement: BubblePlacement) -> BubblePlacement {
-        if let Some(BubbleContact::Face { drag, moving: true }) = self.contact.as_ref() && drag.kind.id == placement.id {
-            placement.center = shift(drag.kind.center, drag.delta());
-            placement.lifted = !drag.is_released();
-        }
-        placement
+    fn drag(id: u32, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2]) -> Self {
+        Self::from(UiAction::Bubble { action: BubbleAction::Drag { grab: BubbleGrab::Bubble { id }, phase, position, viewport } })
     }
-    fn placement_for(&self, id: u32, placements: &[BubblePlacement]) -> BubblePlacement {
-        self.project_placement(bubble_placement(placements, id).copied().unwrap_or(BubblePlacement {
-            id, center: bubble::FALLBACK_CENTER, lifted: false, homing: false,
-        }))
+    fn adjust(id: u32, part: BubbleAdjustment, phase: ContactPhase, local: [f32; 2]) -> Self {
+        Self::from(UiAction::Bubble { action: part.action(id, phase, local) })
     }
-    pub fn step_layout_motion(&mut self, placements: &[BubblePlacement], now_ns: u64, reduced: bool) {
-        self.lift.retain(|id| bubble_placement(placements, *id).is_some());
-        let transition = bubble_lift_transition();
-        for &p in placements {
-            let target = self.project_placement(p).lift_scale();
-            self.lift.set_target(p.id, target, target, transition, now_ns, reduced);
-        }
-        self.lift.step(now_ns);
-    }
-    pub fn has_layout_motion(&self) -> bool { self.motion_ids().next().is_some() }
-    pub fn motion_ids(&self) -> impl Iterator<Item=u32> + '_ { self.lift.active().copied() }
-    pub fn visual_state(
-        &self, id: u32, placements: &[BubblePlacement], ids: BubbleA11y,
-        mut probe: impl FnMut(BubblePart, NodeId) -> Interaction,
-    ) -> BubbleVisualState {
-        let placement = self.placement_for(id, placements);
-        let (lifted, homing) = (placement.lifted, placement.homing);
-        let held = match self.contact.as_ref() {
-            Some(BubbleContact::Face { drag, moving: false }) if drag.kind.id == id => Some(drag.kind.hit),
-            _ => None,
-        };
-        let mut state_of = |part: BubblePart, node| {
-            let state = probe(part, node);
-            if lifted || held.is_some() {
-                state.with(Interaction::HOVER, false).with(Interaction::PRESSED, !lifted && held == Some(part.hit()))
-            } else { state }
-        };
-        BubbleVisualState {
-            face: state_of(BubblePart::Face { id }, ids.root),
-            history_halves: [0, 1].map(|index| state_of(BubblePart::HistoryHalf { id, index }, ids.half(index))),
-            lifted, homing, lift_scale: self.lift.sample(&id, placement.lift_scale()),
-        }
-    }
-    pub fn handle_pointer(
-        &mut self, event: &PointerEvent, down: Option<BubbleDown<'_>>, live: &[BubblePresentation],
-        next_action_seq: impl FnOnce() -> u64, effect: &mut BubbleInputEffect,
-    ) -> Update<BubbleAction> {
-        use {BubbleAction as A, ContactPhase as C};
-        let (pos, act) = (event.pos, Update::intent);
-        match event.phase {
-            PointerPhase::Down => {
-                let Some(BubbleDown { part, pose: (center, scale), presented }) = down else { return Update::ignored(); };
-                let id = part.id();
-                let hit = part.hit();
-                if hit.face_contact() {
-                    *effect = BubbleInputEffect::BeginFace(id);
-                    self.contact = Some(BubbleContact::Face {
-                        drag: OptimisticDrag::start(BubbleFace { id, center, scale, hit }, pos),
-                        moving: false,
-                    });
-                    return Update::consumed().with_capture();
-                }
-                let local = local_of(pos, center, scale);
-                if let Some(action) = hit.reset_action(id, local).filter(|_| self.last_adjust_click.record(part, pos, event.now_ns)) {
-                    return act(action);
-                }
-                let wheel = if hit == BubbleHit::Wheel {
-                    let Some((layout, colors)) = presented.view.color.zip(presented.wheel.as_ref()) else { return Update::ignored(); };
-                    layout.wheel_hit(local, colors.shape)
-                } else { None };
-                let Some(part) = BubbleAdjustment::for_hit(hit, wheel) else { return Update::consumed(); };
-                self.contact = Some(BubbleContact::Adjust { id, center, scale, part });
-                act(part.action(id, C::Down, local)).with_capture()
-            }
-            PointerPhase::Move | PointerPhase::Up => {
-                let up = event.phase == PointerPhase::Up;
-                let phase = if up { C::Up } else { C::Move };
-                match self.contact.as_mut() {
-                    Some(BubbleContact::Face { drag, moving }) => {
-                        if drag.is_released() { return Update::ignored(); }
-                        let BubbleFace { id, center, scale, hit } = drag.kind;
-                        drag.move_to(pos);
-                        let within_slop = drag.distance() < DEFAULT_DRAG_SLOP;
-                        if !*moving {
-                            if up {
-                                self.contact = None;
-                                *effect = BubbleInputEffect::Remove(id);
-                                let local = local_of(pos, center, scale);
-                                let eligible = live.iter().find(|b| b.view.id == id).is_some_and(|b| b.view.accepts_face_tap(hit, local));
-                                return if within_slop && eligible { act(A::Tap { id, position: local }).with_release() }
-                                    else { Update::consumed().with_release() };
-                            }
-                            if within_slop { return Update::consumed(); }
-                            *moving = true;
-                            *effect = BubbleInputEffect::Grabbing;
-                            return act(drag_action(id, C::Down, drag.origin, event.viewport))
-                                .with_intent(drag_action(id, C::Move, pos, event.viewport));
-                        }
-                        let update = act(drag_action(id, phase, pos, event.viewport));
-                        if up {
-                            drag.release(pos, next_action_seq());
-                            update.with_release()
-                        } else { update }
-                    }
-                    Some(BubbleContact::Adjust { id, center, scale, part }) => {
-                        let update = act(part.action(*id, phase, local_of(pos, *center, *scale)));
-                        if up {
-                            self.contact = None;
-                            update.with_release()
-                        } else {
-                            if matches!(part, BubbleAdjustment::Ring | BubbleAdjustment::Intensity) { self.last_adjust_click.clear(); }
-                            update
-                        }
-                    }
-                    None => Update::ignored(),
-                }
-            }
-            PointerPhase::Cancel | PointerPhase::Leave => {
-                match self.contact.take() {
-                    Some(BubbleContact::Face { moving: false, .. }) => Update::consumed().with_release(),
-                    Some(BubbleContact::Face { drag, moving: true }) => act(drag_action(drag.kind.id, C::Cancel, pos, event.viewport)).with_release(),
-                    Some(BubbleContact::Adjust { id, center, scale, part }) => act(part.action(id, C::Cancel, local_of(pos, center, scale))).with_release(),
-                    None => Update::ignored(),
-                }
-            }
-        }
+    fn reset(id: u32, hit: BubbleHit, local: [f32; 2]) -> Option<Self> {
+        hit.reset_action(id, local).map(|action| Self::from(UiAction::Bubble { action }))
     }
 }
 
@@ -243,18 +75,18 @@ impl BubblesController {
             let part = layout.parts.bubble(hit?)?;
             let presented = layout.snapshot.as_deref()?.bubbles.iter().find(|b| b.view.id == part.id())?;
             let rect = crate::targets::bubble_face_rect(layout, part.id())?;
-            Some(BubbleDown { part, presented, pose: bubble_pose(rect, presented) })
+            Some(BubbleDown { part, presented, face: rect })
         }).flatten();
         let live: &[BubblePresentation] = state.snapshot.as_deref().map_or(&[], |s| &s.bubbles[..]);
-        let mut effect = BubbleInputEffect::default();
+        let mut effect = BubbleFeedback::default();
         let update = state.bubbles.interaction.handle_pointer(event, down, live, || state.shell.next_action_seq(), &mut effect);
         match effect {
-            BubbleInputEffect::None => {}
-            BubbleInputEffect::BeginFace(id) => { state.glass.mark_moving(GlassSurfaceId::Bubble(id)); }
-            BubbleInputEffect::Remove(id) => { state.glass.remove(GlassSurfaceId::Bubble(id)); }
-            BubbleInputEffect::Grabbing => { state.shell.set_capture_cursor(Some(ctk_scene::CursorIcon::Grabbing)); }
+            BubbleFeedback::None => {}
+            BubbleFeedback::BeginFace(id) => { state.glass.mark_moving(GlassSurfaceId::Bubble(id)); }
+            BubbleFeedback::Remove(id) => { state.glass.remove(GlassSurfaceId::Bubble(id)); }
+            BubbleFeedback::Grabbing => { state.shell.set_capture_cursor(Some(ctk_scene::CursorIcon::Grabbing)); }
         }
-        update.map(|action| AppIntent::from(UiAction::Bubble { action }))
+        update
     }
 }
 
@@ -338,7 +170,7 @@ pub(crate) fn accessibility_action(
 ) -> Option<Update<AppIntent>> {
     let bubble = ctx.state().snapshot.as_deref()?.bubbles.iter().find(|b| b.view.id == id)?;
     BubbleA11y::new(a11y::WORKSPACE_CONTAINER_NODE_ID, id, BUBBLE_NODE_BASE)
-        .tap(bubble, req).map(|update| update.map(|(id, position)| AppIntent::from(UiAction::Bubble { action: BubbleAction::Tap { id, position } })))
+        .tap(bubble, req)
 }
 
 #[cfg(test)]
@@ -722,6 +554,11 @@ mod tests {
         let bc = [brect.x + brect.width * 0.5, brect.y + brect.height * 0.5];
         host.pointer_hover(Some(bc), 500_000);
         assert_eq!(host.desired_cursor(), ctk_scene::CursorIcon::Default);
+        assert!(host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, vp, 600_000).consumed);
+        assert!(host.build_scene(vp, 1.0, Some(true), 700_000).need_full_cache);
+        let cancel = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, bc, vp, 800_000);
+        assert!(cancel.consumed && cancel.ui_actions().next().is_none());
+        assert!(!host.build_scene(vp, 1.0, Some(true), 900_000).need_full_cache);
         let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, vp, 1_000_000);
         assert!(down.consumed && down.ui_actions().next().is_none());
         assert_eq!(host.desired_cursor(), ctk_scene::CursorIcon::Default);
@@ -783,6 +620,8 @@ mod tests {
     #[test]
     fn face_press_ends_at_drag_slop_without_losing_drag() {
         use super::*;
+        use accesskit::NodeId;
+        use ctk::{DEFAULT_DRAG_SLOP, Interaction};
         let mut session = make_session();
         let id = spawn_bubble(&mut session, BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } }, [500., 360.]);
         let snapshot = snap(&mut session, None, 1);
@@ -790,23 +629,25 @@ mod tests {
         let ids = BubbleA11y::new(NodeId(2), id, 100);
         let face = BubblePart::Face { id };
         let mut interaction = BubbleInteraction::default();
-        let mut effect = BubbleInputEffect::default();
-        let input = |part: Option<BubblePart>| part.map(|part| BubbleDown { part, pose: ([100., 100.], 1.), presented: &bubbles[0] });
-        let down = interaction.handle_pointer(&PointerEvent::touch(1, PointerPhase::Down, [100., 100.], [240., 240.], 0), input(Some(face)), bubbles, || 1, &mut effect);
+        let mut effect = BubbleFeedback::default();
+        let [w, h] = bubbles[0].view.face;
+        let face_rect = ctk_scene::Rect::new(100. - w * 0.5, 100. - h * 0.5, w, h);
+        let input = |part: Option<BubblePart>| part.map(|part| BubbleDown { part, face: face_rect, presented: &bubbles[0] });
+        let down = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Down, [100., 100.], [240., 240.], 0), input(Some(face)), bubbles, || 1, &mut effect);
         assert!(down.consumed && down.ops.is_empty());
         let visual = |interaction: &BubbleInteraction| interaction.visual_state(id, &snapshot.bubble_placements, ids, |_, _| Interaction::HOVER);
         assert_eq!(visual(&interaction).face, Interaction::PRESSED);
         interaction.step_layout_motion(&snapshot.bubble_placements, 0, false);
-        let moved = interaction.handle_pointer(&PointerEvent::touch(1, PointerPhase::Move, [100. + DEFAULT_DRAG_SLOP + 1., 100.], [240., 240.], 1), input(None), bubbles, || 1, &mut effect);
+        let moved = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Move, [100. + DEFAULT_DRAG_SLOP + 1., 100.], [240., 240.], 1), input(None), bubbles, || 1, &mut effect);
         assert_eq!(moved.ops.len(), 2);
-        assert!(visual(&interaction).lifted && effect == BubbleInputEffect::Grabbing);
+        assert!(visual(&interaction).lifted && effect == BubbleFeedback::Grabbing);
         assert_eq!(visual(&interaction).face, Interaction::NONE);
         interaction.step_layout_motion(&snapshot.bubble_placements, 1, false);
         interaction.step_layout_motion(&snapshot.bubble_placements, 60_000_001, false);
         assert!(visual(&interaction).lift_scale > 1.);
         assert!(visual(&interaction).lift_scale < layer_ui::BUBBLE_LIFTED_SCALE);
         let release_pos = [100. + DEFAULT_DRAG_SLOP + 11., 100.];
-        let up = interaction.handle_pointer(&PointerEvent::touch(1, PointerPhase::Up, release_pos, [240., 240.], 61_000_000),
+        let up = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Up, release_pos, [240., 240.], 61_000_000),
             input(None), bubbles, || 8, &mut effect);
         assert!(up.consumed && up.ops.len() == 1);
         assert_eq!(interaction.placement_for(id, &snapshot.bubble_placements).center, release_pos);

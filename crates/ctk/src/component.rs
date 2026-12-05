@@ -1517,10 +1517,6 @@ impl ScrollView {
         needs_rebuild
     }
 
-    pub fn on_binding(&mut self, binding: ScrollBinding, built_offset_y: f32) {
-        self.on_built(binding.scroll_id, binding.transform_id, binding.max_scroll_y, built_offset_y);
-    }
-
     pub fn handle_scrollbar_pointer<Msg>(
         &mut self,
         event: &PointerEvent,
@@ -1615,7 +1611,8 @@ impl ScrollView {
         }
     }
 
-    fn on_built(&mut self, scroll_id: ScrollId, transform_id: TransformId, max_scroll_y: f32, built_offset_y: f32) {
+    pub fn on_binding(&mut self, binding: ScrollBinding) {
+        let ScrollBinding { scroll_id, transform_id, max_scroll_y, built_offset_y, .. } = binding;
         self.offset_y = self.offset_y.clamp(0.0, max_scroll_y.max(0.0));
         self.built_offset_y = built_offset_y.clamp(0.0, max_scroll_y.max(0.0));
         if let Some(drag) = self.drag.as_mut() {

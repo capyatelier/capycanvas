@@ -4,6 +4,17 @@ use ctk_scene::Rect;
 
 pub use layer_ui_kit::components::ElementKind;
 
+impl crate::panel_ctx::PanelContentContext<'_> {
+    pub(crate) fn with_inventory<R>(&mut self, draw: impl FnOnce(
+        &mut crate::retained::CapyPaintCtx<'_>, &layer_ui_kit::CapyTheme,
+        &mut dyn FnMut(ElementKind, Rect, Option<&str>),
+    ) -> R) -> R {
+        let clip = self.visible_clip();
+        let mut record = PanelInventory::recorder(self.output.inventory.as_mut(), self.paint.scroll_y(), clip);
+        draw(&mut self.paint, self.theme, &mut record)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InventoryElement {
     pub kind: ElementKind,

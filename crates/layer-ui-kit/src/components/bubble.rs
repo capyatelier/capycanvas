@@ -1,3 +1,6 @@
+mod contact;
+pub use contact::{BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction};
+
 use accesskit::{NodeId, Role};
 use ctk::{Update, Border, GlassArcSpec, Interaction, PaintCtx, RingArcSpec, Shadow, SurfaceCatalog, hash_key};
 use ctk::a11y::{labeled_button, labeled_node};
@@ -56,7 +59,7 @@ impl BubbleVisualState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum BubblePart {
     Face { id: u32 },
     HistoryHalf { id: u32, index: usize },
@@ -84,17 +87,7 @@ impl BubblePart {
             Self::Choose { index, .. } => BubbleHit::Item(index),
         }
     }
-    pub fn part_key(&self) -> u64 {
-        match self {
-            Self::Face { id, .. } => hash_key((1u8, *id)),
-            Self::HistoryHalf { id, index } => hash_key((2u8, *id, *index)),
-            Self::Ring { id, ring_index } => hash_key((3u8, *id, *ring_index)),
-            Self::Bead { id, bead_index } => hash_key((4u8, *id, *bead_index)),
-            Self::Wheel { id } => hash_key((5u8, *id)),
-            Self::Intensity { id } => hash_key((6u8, *id)),
-            Self::Choose { id, index } => hash_key((7u8, *id, *index)),
-        }
-    }
+    pub fn part_key(&self) -> u64 { hash_key(self) }
 }
 
 #[derive(Clone, Copy)]
@@ -107,7 +100,7 @@ impl BubbleA11y {
     pub fn new(parent: NodeId, id: u32, base: u64) -> Self {
         Self { parent, root: NodeId(base + u64::from(id) * 4), card: NodeId(hash_key(("bubble-card", id))) }
     }
-    pub fn tap(self, bubble: &BubblePresentation, req: &accesskit::ActionRequest) -> Option<Update<(u32, [f32; 2])>> {
+    pub fn tap<I: BubbleBinding>(self, bubble: &BubblePresentation, req: &accesskit::ActionRequest) -> Option<Update<I>> {
         if req.action != accesskit::Action::Click { return None; }
         let sub = req.target_node.0.checked_sub(self.root.0)?;
         let (hit, position) = match sub {
@@ -118,12 +111,12 @@ impl BubbleA11y {
             }
             _ => return None,
         };
-        Some(if bubble.view.face_enabled(hit) { Update::intent((bubble.view.id, position)) } else { Update::consumed() })
+        Some(if bubble.view.face_enabled(hit) { Update::intent(I::tap(bubble.view.id, position)) } else { Update::consumed() })
     }
     pub fn half(self, index: usize) -> NodeId { NodeId(self.root.0 + 1 + index as u64) }
 }
 
-pub fn bubble_pose(face: Rect, bubble: &BubblePresentation) -> ([f32; 2], f32) {
+fn bubble_pose(face: Rect, bubble: &BubblePresentation) -> ([f32; 2], f32) {
     let scale = if bubble.view.card.is_none() { face.width / bubble.view.face[0].max(1.0) } else { 1.0 };
     ([face.x + face.width * 0.5, face.y + face.height * 0.5], if scale.is_finite() && scale > 0.0 { scale } else { 1.0 })
 }

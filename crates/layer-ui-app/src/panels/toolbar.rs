@@ -5,7 +5,7 @@ use ctk::{
 };
 use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
-    Axis, ColorSlot, ContactPhase, Localizer, MessageId, Panel, PhoneAction,
+    Axis, ContactPhase, Localizer, MessageId, Panel, PhoneAction,
     ToolOptionsStyle, ToolbarContext, ToolbarControl, ToolbarNumericBinding, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::brush_slider::{
@@ -14,9 +14,7 @@ use layer_ui_kit::components::brush_slider::{
     toolbar_binding_value,
 };
 use layer_ui_kit::components::controls::{
-    ToolbarColorPairSpec, ToolbarTileStyledSpec, is_toolbar_tile_drawer_open,
-    paint_toolbar_color_pair, paint_toolbar_divider,
-    paint_toolbar_tile_styled, place_tool_options,
+    ToolbarButton, is_toolbar_tile_drawer_open, paint_toolbar_divider, place_tool_options,
     toolbar_control_label, toolbar_control_tooltip, toolbar_open_drawer_edge,
 };
 use layer_ui_kit::components::surface::grip_dots;
@@ -28,7 +26,6 @@ use crate::panel_ctx::{PanelContentContext, resolve_slider_fill_and_text};
 use crate::panels::{
     AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelEventCtx, PanelModule, PanelPart, PanelPartKey,
     bind_panel_button, PanelButtonOptions,
-    srgb_from_rgb_color,
 };
 use crate::targets::A11yBinding;
 
@@ -53,7 +50,7 @@ struct ToolbarInteraction {
 }
 
 impl ToolbarPanel {
-    pub fn new(panel: Panel) -> Self {
+    pub fn new(panel: Panel, secondary: Option<ctk::MountId>) -> Self {
         let sliders = SliderGroup::with_filter(|id| {
             matches!(
                 id,
@@ -63,7 +60,7 @@ impl ToolbarPanel {
         Self {
             panel,
             sliders,
-            controls: NumericPanelControls::new(panel),
+            controls: NumericPanelControls::new(panel, secondary),
             tiles: ToolbarInteraction { brush_slider: BrushSliderState::new(), preview_serial: 0, extra_rev: 0 },
         }
     }
@@ -103,12 +100,11 @@ impl PanelModule for ToolbarPanel {
 
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        self.controls.scope(ctx);
         let Some((layout, group)) = ctx.group else { return };
         let Some(tile_layout) = &group.tiles else { return };
         let Ok(config) = layout.panel(group.active) else { return };
         let pres = tile_layout.presentation;
-        let (radius, icon_sz, has_grip) = (pres.tile_corner_radius, pres.tile_icon_size as f32, tile_layout.grip.is_some());
+        let has_grip = tile_layout.grip.is_some();
         let cust = &ctx.snapshot.customization;
         let drawer_edge = toolbar_open_drawer_edge(
             cust.drawer.as_ref(), &cust.column_drawers, group.active, group.axis, group.bounds, body,
@@ -154,35 +150,11 @@ impl PanelModule for ToolbarPanel {
             let state = ctx.interaction_for(&part, Some(tile_node))
                 .with(Interaction::SELECTED, selected)
                 .with(Interaction::DISABLED, disabled);
-            if tile.control == ToolbarControl::Color {
-                let colors = &ctx.snapshot.brush.colors;
-                let sw_r = paint_toolbar_color_pair(&mut ctx.paint, ctx.theme, ToolbarColorPairSpec {
-                    rect: r, radius, icon_size: icon_sz, state, drawer_edge: tile_drawer_edge,
-                    foreground: srgb_from_rgb_color(colors.foreground),
-                    background: srgb_from_rgb_color(colors.background),
-                    background_active: colors.slot == ColorSlot::Background,
-                });
-                ctx.record(ElementKind::Button, r, Some("color"));
-                ctx.record(ElementKind::CustomDrawing, sw_r, None);
-            } else {
-                let icon = tile.control.icon();
-                let label_text = (pres.tile_label_lines > 0).then(|| {
-                    toolbar_tile_label(tile.control, ctx.snapshot, &ctx.snapshot.settings.localization)
-                });
-                let (icon_r, badge_r, label_r) = paint_toolbar_tile_styled(&mut ctx.paint, ctx.theme, ToolbarTileStyledSpec {
-                    rect: r, radius, icon, icon_size: icon_sz, state,
-                    has_variants: tile.control.has_variants(), drawer_edge: tile_drawer_edge,
-                    label: label_text.as_deref(), label_lines: pres.tile_label_lines, label_bold: pres.tile_label_bold,
-                });
-                ctx.record(ElementKind::Button, r, Some(icon));
-                ctx.record(ElementKind::Icon, icon_r, Some(icon));
-                if let Some(lr) = label_r {
-                    ctx.record(ElementKind::TextRun, lr, label_text.as_deref());
-                }
-                if let Some(tri_r) = badge_r {
-                    ctx.record(ElementKind::Icon, tri_r, Some("layer-tool-group-symbolic"));
-                }
-            }
+            let label = (pres.tile_label_lines > 0 && tile.control != ToolbarControl::Color)
+                .then(|| toolbar_tile_label(tile.control, ctx.snapshot, &ctx.snapshot.settings.localization));
+            let colors = &ctx.snapshot.brush.colors;
+            let button = ToolbarButton { rect: r, style: pres, state, drawer_edge: tile_drawer_edge };
+            ctx.with_inventory(|paint, theme, record| button.paint(paint, theme, tile.control, colors, label.as_deref(), record));
             if !disabled || tile.control.has_variants() { bind_toolbar_tile(ctx, group.active, r, tile.id, tile.control); }
         }
 
@@ -240,7 +212,7 @@ impl ToolbarPanel {
         let part = PanelPart::ToolbarTile { tile_id, control: ToolbarControl::ToolOptions { style } };
         let more_node = ctx.scoped_node(toolbar_tile_node_id(panel, tile_id));
         let more_state = ctx.interaction_for(&part, Some(more_node));
-        ctx.icon_button(ElementKind::Button, more_r, m.radius.control, "layer-more-symbolic", m.icon.md, more_state, false);
+        ctx.with_inventory(|paint, theme, record| super::PanelIcon::Standard("layer-more-symbolic").paint(paint, theme, more_r, more_state, record));
         Some(more_r)
     }
 }

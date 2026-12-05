@@ -115,7 +115,7 @@ pub(crate) fn action_panel(
                     let layout = ctx.layout();
                     let index = layout.snapshot.as_ref()?.document.layers.iter().position(|row| row.id == id)?;
                     let key = ctx.state().panels.scroll_key_for(mount)?;
-                    let binding = layout.property_nodes.scroll(key)?;
+                    let binding = *layout.scroll_bindings.get(&key)?;
                     let metrics = &layer_ui_kit::CAPY_METRICS;
                     Some(ctx.state_mut().panels.layers_mut(mount)?.scroll.reveal(
                         index as f32 * metrics.layer_row_stride(), metrics.layer_row_height, binding,

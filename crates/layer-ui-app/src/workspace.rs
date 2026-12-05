@@ -913,7 +913,7 @@ mod tests {
             let idle = host.build_scene(vp, 1.0, Some(dark), 0);
             let multi = host.resolved_layout().unwrap().groups.iter()
                 .find(|g| g.tabs_visible && g.panels.len() > 1).unwrap();
-            let tx = host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Group(multi.id)).unwrap();
+            let tx = host.latest_layout().group_grip_transform(multi.id).unwrap();
             let r = host.target_rect(TargetQuery::Tab(multi.active)).unwrap();
             let inactive = multi.panels.iter().copied().find(|&p| p != multi.active).unwrap();
             let ir = host.target_rect(TargetQuery::Tab(inactive)).unwrap();
@@ -989,7 +989,7 @@ mod tests {
         host.update_snapshot(dragging.clone(), 11_000_000);
         let b0 = host.build_scene(vp, 1.0, Some(true), 11_000_000);
         assert!(b0.animating && host.has_active_transitions());
-        let tx = host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Group(multi.id)).unwrap();
+        let tx = host.latest_layout().group_grip_transform(multi.id).unwrap();
         let config = dragging.layout.workspace.layout.panel(p1).unwrap();
         let label = config.title_localized(&dragging.settings.localization);
         let symbol = config.icon();
@@ -1321,7 +1321,7 @@ mod tests {
             .cloned()
             .expect("multi-tab group");
         let group_tx = host
-            .latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Group(multi.id))
+            .latest_layout().group_grip_transform(multi.id)
             .expect("group transform");
         let tab_rect = host
             .latest_layout().hits

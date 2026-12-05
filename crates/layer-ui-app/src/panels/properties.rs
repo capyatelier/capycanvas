@@ -11,7 +11,7 @@ use layer_ui::{
     MessageId, Panel, PropertyHeaderPart, PropertyKind, PropertyColorTarget, UiAction,
 };
 use layer_ui_kit::components::charts::{
-    CurvePlotSpec, HdrSwatchTileSpec, hdr_headroom, paint_curve_plot, paint_hdr_swatch_tile,
+    CurvePlotSpec, paint_curve_plot,
     visit_property_controls, PropertyPanelLayout, PropertyControlRects, paint_property_toggle,
 };
 use layer_ui_kit::components::controls::TextRole;
@@ -21,14 +21,9 @@ use crate::a11y::CURVE_PLOT_BASE;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelMeasureContext, PanelModule, PanelPart,
-    linear_srgb_from_rgb_color, menu_choice, paint_context_menu_button, bind_panel_button, PanelButtonOptions, PanelIcon, paint_panel_icon_button,
+    AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelModule, PanelPart,
+    menu_choice, paint_context_menu_button, bind_panel_button, PanelButtonOptions, PanelIcon, paint_panel_icon_button,
 };
-
-pub(crate) fn measure_properties(ctx: &PanelMeasureContext<'_>) -> f32 {
-    let props = &ctx.snapshot.document.layer_properties;
-    PropertyPanelLayout::measured_height(props, ctx.inner_width, ctx.metrics)
-}
 
 struct CurveDrag { layer_id: u64, key: String, epoch: u64, rect: Rect }
 
@@ -51,9 +46,9 @@ pub struct PropertiesPanel {
 }
 
 impl PropertiesPanel {
-    pub fn new(scroll_key: ScrollAreaKey) -> Self {
+    pub fn new(scroll_key: ScrollAreaKey, secondary: Option<ctk::MountId>) -> Self {
         let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_) | SliderId::LayerProperty { .. } | SliderId::GradientPosition { target: layer_ui::GradientDestination::Effect { .. }, .. }));
-        Self { sliders, scroll: ScrollView::new(scroll_key), curve_drag: None, gradient: Default::default(), numbers: NumericPanelControls::new(Panel::Properties) }
+        Self { sliders, scroll: ScrollView::new(scroll_key), curve_drag: None, gradient: Default::default(), numbers: NumericPanelControls::new(Panel::Properties, secondary) }
     }
 
     fn curve_pointer(curve_drag: &mut Option<CurveDrag>, event: &PointerEvent, part: Option<&PanelPart>, rect: Rect) -> Option<Update<AppIntent>> {
@@ -84,13 +79,10 @@ impl PanelModule for PropertiesPanel {
 
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        self.numbers.scope(ctx);
         let (m, snapshot) = (ctx.theme.metrics, ctx.snapshot);
         let Some(viewport) = PropertyPanelLayout::viewport(body, &m) else { return; };
         let props = &snapshot.document.layer_properties;
         let layout = PropertyPanelLayout::compute(viewport, props, &m);
-        let headroom = hdr_headroom(snapshot.is_float_document, snapshot.preview_sdr, snapshot.display_headroom);
-        let rendition = ctx.optimistic_sdr.unwrap_or(snapshot.sdr_rendition);
 
         ctx.with_scroll(layout.viewport, layout.content_height, |ctx, _| {
             let fb = snapshot.settings.localization.text(MessageId::WORKSPACE_PANEL_PROPERTIES);
@@ -161,13 +153,11 @@ impl PanelModule for PropertiesPanel {
                         paint_context_menu_button(ctx, rects.primary, None, chosen, key, model);
                     }
                     PropertyKind::Color { .. } => {
-                        let lin = match control.value { EffectValue::Color(c) => Some(linear_srgb_from_rgb_color(c)), _ => None };
+                        let color = match control.value { EffectValue::Color(c) => Some(c), _ => None };
                         let (swatch, bucket) = (rects.primary, rects.secondary);
                         let swatch_key = hash_key(("property-color-edit", layer_id, control.key.as_str()));
-                        let enabled = row_enabled && lin.is_some();
-                        let spec = HdrSwatchTileSpec::tile(swatch, lin, headroom, rendition, false, false, ctx.action_state(swatch_key, enabled));
-                        paint_hdr_swatch_tile(&mut ctx.paint, ctx.theme, &spec);
-                        ctx.record(ElementKind::Button, swatch, Some(control.label.as_str()));
+                        let enabled = row_enabled && color.is_some();
+                        ctx.color_swatch(swatch, color, swatch_key, enabled, label);
                         let target = PropertyColorTarget {
                             document_epoch: snapshot.document.document_file.epoch, property_epoch: props.epoch,
                             layer: layer_id, key: control.key.clone(),
@@ -226,7 +216,7 @@ mod tests {
 
     #[test]
     fn pointer_leave_cancels_active_curve_drag_instead_of_wedging() {
-        let mut panel = PropertiesPanel::new(ScrollAreaKey(3));
+        let mut panel = PropertiesPanel::new(ScrollAreaKey(3), None);
         let plot_r = Rect::new(10.0, 20.0, 120.0, 124.0);
         let part = PanelPart::CurvePlot { layer_id: 9, key: "rgb".into(), label: "RGB".into(), epoch: 4 };
         let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 60.0], [400.0, 400.0], 0);

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use crate::motion::DirectScrollTarget;
 use ctk_scene::{
     CursorIcon, HitMask, HitRegionBuilder, HitTestRegions, NodeId, Radii, Rect, ScrollId, ScrollOffset,
@@ -52,32 +51,45 @@ pub struct ScrollHitOffset {
     pub delta_y: f32,
 }
 
-pub fn fill_scroll_hit_offsets<'a>(
-    scrolls: impl IntoIterator<Item = (&'a ScrollAreaKey, &'a ScrollBinding)>,
-    mut built_offset: impl FnMut(ScrollAreaKey) -> f32,
-    mut current_offset: impl FnMut(ScrollAreaKey) -> f32,
-    out: &mut Vec<ScrollHitOffset>,
-) {
-    out.clear();
-    out.extend(scrolls.into_iter().map(|(&key, binding)| {
-        let built = built_offset(key);
-        let current = current_offset(key).clamp(0.0, binding.max_scroll_y);
-        ScrollHitOffset {
-            scroll_id: binding.scroll_id,
-            viewport_rect: binding.viewport_rect,
-            delta_y: built - current,
-        }
-    }));
+#[derive(Clone, Debug)]
+struct ScrollViewport<T> {
+    key: ScrollAreaKey,
+    binding: ScrollBinding,
+    target: T,
 }
 
-pub fn live_scroll_hit_offsets<'a>(
-    scrolls: impl IntoIterator<Item = (&'a ScrollAreaKey, &'a ScrollBinding)>,
-    built_offset: impl FnMut(ScrollAreaKey) -> f32,
-    current_offset: impl FnMut(ScrollAreaKey) -> f32,
-) -> Vec<ScrollHitOffset> {
-    let mut out = Vec::new();
-    fill_scroll_hit_offsets(scrolls, built_offset, current_offset, &mut out);
-    out
+#[derive(Clone, Debug)]
+pub struct ScrollBindings<T>(Vec<ScrollViewport<T>>);
+
+impl<T> Default for ScrollBindings<T> {
+    fn default() -> Self { Self(Vec::new()) }
+}
+
+impl<T> ScrollBindings<T> {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&ScrollAreaKey, &ScrollBinding)> {
+        self.0.iter().map(|v| (&v.key, &v.binding))
+    }
+    pub fn get(&self, key: &ScrollAreaKey) -> Option<&ScrollBinding> {
+        self.iter().rev().find_map(|(k, b)| (k == key).then_some(b))
+    }
+    pub fn hit_test(&self, pos: [f32; 2]) -> Option<(T, ScrollAreaKey, ScrollBinding)> where T: Clone {
+        let index = select_scrollable_index(&self.0, pos, |v| v.binding.viewport_rect, |v| v.binding.max_scroll_y)?;
+        let viewport = &self.0[index];
+        Some((viewport.target.clone(), viewport.key, viewport.binding))
+    }
+    pub fn direct_targets(&self, mut offset: impl FnMut(ScrollAreaKey) -> f32) -> Vec<DirectScrollTarget> {
+        self.iter().filter(|(_, b)| b.max_scroll_y > MIN_SCROLLABLE_EXTENT).map(|(&key, b)| DirectScrollTarget {
+            key, scroll_id: b.scroll_id, viewport_rect: b.viewport_rect, max_scroll_y: b.max_scroll_y,
+            offset_y: offset(key).clamp(0., b.max_scroll_y),
+        }).collect()
+    }
+    pub fn fill_hit_offsets(&self, mut current: impl FnMut(ScrollAreaKey) -> Option<f32>, out: &mut Vec<ScrollHitOffset>) {
+        out.clear();
+        out.extend(self.iter().map(|(&key, b)| ScrollHitOffset {
+            scroll_id: b.scroll_id, viewport_rect: b.viewport_rect,
+            delta_y: b.built_offset_y - current(key).unwrap_or(b.built_offset_y).clamp(0., b.max_scroll_y),
+        }));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -312,23 +324,10 @@ impl<T> HitRegistry<T> {
             })
     }
 
-    fn hit_test_scroll_viewport<'a, R>(
-        &'a self,
-        point: [f32; 2],
-        mut match_vp: impl FnMut(&'a T, ScrollId, Rect) -> Option<(f32, R)>,
-    ) -> Option<R> {
-        self.regions
-            .iter()
-            .zip(self.scroll_viewports.iter())
-            .zip(self.targets.iter())
-            .rev()
-            .find_map(|((r, &is_vp), t)| {
-                if !is_vp || !r.rect.contains(point) {
-                    return None;
-                }
-                let (max_scroll_y, value) = match_vp(t, r.scroll_id?, r.rect)?;
-                (max_scroll_y > MIN_SCROLLABLE_EXTENT).then_some(value)
-            })
+    fn scroll_viewports(&self) -> impl Iterator<Item = (ScrollId, Rect, &T)> {
+        self.regions.iter().zip(&self.scroll_viewports).zip(&self.targets).filter_map(|((rect, &viewport), target)| {
+            viewport.then_some((rect.scroll_id?, rect.rect, target))
+        })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Rect, &T)> {
@@ -340,12 +339,7 @@ impl<T> HitRegistry<T> {
     }
 
     fn to_hit_test_regions(&self) -> HitTestRegions {
-        let viewports: Vec<(ScrollId, Rect)> = self
-            .regions
-            .iter()
-            .zip(self.scroll_viewports.iter())
-            .filter_map(|(r, &is_vp)| is_vp.then_some(r.scroll_id).flatten().map(|s| (s, r.rect)))
-            .collect();
+        let viewports: Vec<_> = self.scroll_viewports().map(|(id, rect, _)| (id, rect)).collect();
         let clipped = self
             .regions
             .iter()
@@ -387,28 +381,16 @@ impl<T, O> Default for OwnedHits<T, O> {
 }
 
 impl<T, O> OwnedHits<T, O> {
-    pub fn direct_scroll_targets(
-        &self,
-        scrolls: &HashMap<ScrollAreaKey, ScrollBinding>,
-        mut extract: impl FnMut(&T) -> Option<(ScrollAreaKey, f32)>,
-        mut offset_of: impl FnMut(ScrollAreaKey) -> f32,
-    ) -> Vec<DirectScrollTarget> {
-        self.iter()
-            .filter_map(|(rect, target)| {
-                let (key, max_scroll_y) = extract(target)?;
-                if max_scroll_y <= MIN_SCROLLABLE_EXTENT {
-                    return None;
-                }
-                let binding = scrolls.get(&key)?;
-                Some(DirectScrollTarget {
-                    key,
-                    scroll_id: binding.scroll_id,
-                    viewport_rect: *rect,
-                    offset_y: offset_of(key).clamp(0.0, max_scroll_y),
-                    max_scroll_y,
-                })
-            })
-            .collect()
+    pub fn scroll_bindings(
+        &self, scrolls: &ctk_scene::ScrollTree, mut key: impl FnMut(&T) -> Option<ScrollAreaKey>,
+    ) -> ScrollBindings<RoutedHit<T, O>> where T: Clone, O: Clone {
+        ScrollBindings(self.inner.scroll_viewports().filter_map(|(scroll_id, viewport_rect, hit)| {
+            let key = key(&hit.target)?;
+            let node = scrolls.get(scroll_id)?;
+            let binding = ScrollBinding { scroll_id, transform_id: node.transform, viewport_rect,
+                max_scroll_y: node.max_scroll()[1], built_offset_y: node.offset.current()[1] };
+            Some(ScrollViewport { key, binding, target: hit.clone() })
+        }).collect())
     }
 
     pub fn new() -> Self {
@@ -600,15 +582,6 @@ impl<T, O> OwnedHits<T, O> {
 
     pub(crate) fn hit_and_cursor(&self, point: [f32; 2], scrolls: &[ScrollHitOffset]) -> Option<(&RoutedHit<T, O>, Rect, CursorIcon)> {
         self.inner.hit_test_scrolled_with(point, scrolls, |_, hit, rect, cursor, _| Some((hit, rect, cursor)))
-    }
-
-    pub fn hit_test_scroll_viewport<'a, R>(
-        &'a self,
-        point: [f32; 2],
-        mut match_vp: impl FnMut(&'a O, &'a T, ScrollId, Rect) -> Option<(f32, R)>,
-    ) -> Option<R> {
-        self.inner
-            .hit_test_scroll_viewport(point, |r, sid, rect| match_vp(&r.owner, &r.target, sid, rect))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Rect, &T)> {

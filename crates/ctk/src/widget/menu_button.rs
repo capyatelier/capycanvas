@@ -9,6 +9,7 @@ pub struct MenuButtonLayout {
     pub icon_rect: Option<Rect>,
     pub text_rect: Rect,
     pub chevron_rect: Rect,
+    pub chevron_icon: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,7 +44,7 @@ impl<C: Copy> MenuButton<'_, C> {
             (chevron_rect.x - text_x - style.text_gap).max(8.0),
             style.text.line_height,
         );
-        MenuButtonLayout { icon_rect, text_rect, chevron_rect }
+        MenuButtonLayout { icon_rect, text_rect, chevron_rect, chevron_icon: style.dropdown_icon }
     }
 
     pub fn paint<T, O, Th: MenuButtonCatalog<Class = C>>(

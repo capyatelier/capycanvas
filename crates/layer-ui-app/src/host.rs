@@ -14,7 +14,7 @@ use ctk::{
     TooltipCatalog, UpdateOp, WindowChromeState, WindowOutcome,
     WindowShell, dispatch_accessibility_action, dispatch_component_input,
     dispatch_leave, dispatch_pointer_event, dispatch_secondary_click, dispatch_timers,
-    fill_scroll_hit_offsets, popup_pointer_click,
+    popup_pointer_click,
 };
 use ctk::DirectScrollTarget;
 use ctk_scene::{CursorIcon, EffectId, Rect, SceneTransaction};
@@ -36,10 +36,11 @@ use crate::inventory::WorkspaceInventory;
 use crate::overlays::{close_menu_in, open_menu};
 use crate::panels::{AppIntent, SessionCommand, PanelEventCtx, PanelModule, PanelPart, PanelRegistry};
 use crate::popup::{AppPopupKey, AppPopupModel, MenuSource};
-use crate::property_nodes::{PropertyTarget, ScenePropertyNodes};
+use crate::property_nodes::PropertyTarget;
+use crate::targets::ScrollBindings;
 use crate::scene::{self, CapyComponent};
 use crate::targets::{
-    ScenePartTables, hit_probe, hit_test_scroll, target_rect, tooltip_for,
+    ScenePartTables, hit_probe, target_rect, tooltip_for,
 };
 use crate::workspace::WorkspaceController;
 
@@ -72,13 +73,12 @@ pub(crate) struct LayoutTree {
     pub(crate) resolved: Option<Arc<ResolvedLayout>>,
     pub(crate) header_geometry: Option<Arc<HeaderGeometry>>,
     pub(crate) optimistic_layout: Option<Arc<DockLayout>>,
-    pub(crate) property_nodes: Arc<ScenePropertyNodes>,
+    pub(crate) scroll_bindings: Arc<ScrollBindings>,
     pub(crate) snapshot: Option<Arc<UiSnapshot>>,
     pub(crate) maximized: bool,
     pub(crate) zen_hidden: bool,
     pub(crate) scale: f32,
     pub(crate) viewport: [f32; 2],
-    pub(crate) built_scroll_offsets: HashMap<ScrollAreaKey, f32>,
     pub(crate) sampled_scroll_offsets: Option<Arc<[(ScrollAreaKey, f32)]>>,
     pub(crate) semantics: Option<Arc<ctk::component::SemanticLayout<ComponentKey>>>,
 }
@@ -88,9 +88,11 @@ impl LayoutTree {
     }
     fn scroll_hit_offsets(&self, live: Option<&PanelRegistry>, captured: Option<&[(ScrollAreaKey, f32)]>, out: &mut Vec<ScrollHitOffset>) {
         let sampled = captured.or(self.sampled_scroll_offsets.as_deref());
-        let built = |key| self.built_scroll_offsets.get(&key).copied().unwrap_or(0.);
-        fill_scroll_hit_offsets(&self.property_nodes.scrolls, built,
-            |key| live.map_or_else(|| sampled.and_then(|values| values.iter().find(|(k, _)| *k == key)).map_or_else(|| built(key), |(_, y)| *y), |panels| panels.scroll_offset(key)), out);
+        self.scroll_bindings.fill_hit_offsets(|key| {
+            live.map(|panels| panels.scroll_offset(key)).or_else(|| {
+                sampled?.iter().find(|(k, _)| *k == key).map(|(_, y)| *y)
+            })
+        }, out);
     }
 }
 type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, CapyTheme);
@@ -181,7 +183,7 @@ impl HostState {
         pending_close_confirm(&self.snapshot.as_ref()?.host.requests)
     }
     pub(crate) fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
-        let max_y = self.layout.property_nodes.scroll(key).map(|b| b.max_scroll_y);
+        let max_y = self.layout.scroll_bindings.get(&key).map(|b| b.max_scroll_y);
         self.panels.sync_scroll_offset(key, offset_y, max_y)
     }
     pub(crate) fn with_panel<R>(
@@ -192,7 +194,7 @@ impl HostState {
         let result = {
             let mut ctx = PanelEventCtx {
                 panel_mount: mount, is_primary: self.panels.is_primary(mount), snapshot: self.snapshot.as_deref(), hits: &layout.hits,
-                parts: &layout.parts, scroll_offsets, property_nodes: &layout.property_nodes,
+                parts: &layout.parts, scroll_offsets, scroll_bindings: &layout.scroll_bindings,
                 scale: layout.scale, next_action_seq: &mut self.shell.next_action_seq,
             };
             f(self.panels.get_mut_by_mount(mount)?, &mut ctx)
@@ -362,7 +364,7 @@ impl WorkspaceHost {
     pub fn ack_presented_scrolls(&mut self, scene_seq: u64, offsets: Arc<[(ScrollAreaKey, f32)]>) -> bool {
         if self.inputs.presented_seq() != scene_seq { return false; }
         let Some(layout) = self.inputs.at_mut(scene_seq) else { return false; };
-        let sampled = (!offsets.iter().all(|(key, y)| layout.built_scroll_offsets.get(key).copied().unwrap_or(0.) == *y)).then_some(offsets);
+        let sampled = (!offsets.iter().all(|(key, y)| layout.scroll_bindings.get(key).map_or(0., |b| b.built_offset_y) == *y)).then_some(offsets);
         if layout.sampled_scroll_offsets == sampled { return false; }
         Arc::make_mut(layout).sampled_scroll_offsets = sampled;
         true
@@ -417,6 +419,7 @@ impl WorkspaceHost {
     }
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> { self.state.panels.optimistic_slider(id) }
     pub(crate) fn active_menu_popup(&self) -> Option<&AppPopupModel> { self.state.popups.top_menu() }
+    #[cfg(test)]
     pub(crate) fn active_tooltip_popup(&self) -> Option<&AppPopupModel> { self.state.popups.tooltip() }
     pub fn popup_surface(&self, slot: ctk::PopupSlot, dark: Option<bool>, scale: f32) -> Option<ctk::PopupSurfaceSpec> {
         self.state.popups.surface_spec(slot, scale, || self.state.resolved_theme(dark).colors_fingerprint())
@@ -641,15 +644,7 @@ impl WorkspaceHost {
         layout.scroll_hit_offsets((!presented).then_some(&self.state.panels), None, &mut self.scroll_offsets);
     }
     pub fn direct_scroll_targets(&self) -> Vec<DirectScrollTarget> {
-        let parts = &self.state.layout.parts;
-        self.state.layout.hits.direct_scroll_targets(
-            &self.state.layout.property_nodes.scrolls,
-            |h| parts.with_panel(*h, |_, part| match part {
-                PanelPart::ScrollArea { key, max_scroll_y, .. } => Some((*key, *max_scroll_y)),
-                _ => None,
-            }).flatten(),
-            |k| self.state.panels.scroll_offset(k),
-        )
+        self.state.layout.scroll_bindings.direct_targets(|key| self.state.panels.scroll_offset(key))
     }
 
     fn reconcile_closed_menu(&mut self, win: &mut WindowOutcome<AppIntent>) {
@@ -881,27 +876,27 @@ impl WorkspaceHost {
         Arc::make_mut(&mut self.state.layout).semantics = Some(Arc::new(semantics));
     }
     pub fn native_popup_a11y(&self) -> Option<TreeUpdate> {
-        if self.active_menu_popup().is_none() && self.active_tooltip_popup().is_none() { return None; }
-        Some(a11y::popups::native_tree(&self.state, self.components.focused_node().unwrap_or(a11y::DRAWING_CANVAS_NODE_ID)))
+        let focus = self.components.focused_node().unwrap_or(a11y::DRAWING_CANVAS_NODE_ID);
+        a11y::popups::POPUP_A11Y_IDS.tree(&self.state.popups, focus, a11y::popups::popup_item_author_id)
     }
     pub fn build_frame_a11y(&self, popup: Option<&TreeUpdate>) -> TreeUpdate {
-        if let Some(layout) = self.presented_layout() && let Some(semantics) = &layout.semantics {
+        let mut update = if let Some(layout) = self.presented_layout() && let Some(semantics) = &layout.semantics {
             let mut update = semantics.update.clone();
             if let Some(offsets) = &layout.sampled_scroll_offsets {
                 semantics.project_scroll_bounds(&mut update, |transform| {
-                    let key = layout.property_nodes.scrolls.iter().find_map(|(key, binding)| (binding.transform_id == transform).then_some(key))?;
+                    let key = layout.scroll_bindings.iter().find_map(|(key, binding)| (binding.transform_id == transform).then_some(key))?;
                     offsets.iter().find_map(|(k, y)| (k == key).then_some(*y))
                 });
             }
             if let Some(focus) = self.components.focused_node() && update.nodes.iter().any(|(id, _)| *id == focus) {
                 update.focus = focus;
             }
-            if let Some(popup) = popup { a11y::popups::append_native(&mut update, popup); }
-            return update;
-        }
-        let (tree, root) = a11y::new_tree_builder(&self.state);
-        let mut update = self.components.build_accessibility(&CapyCtx::a11y_read(&self.state), tree, root);
-        if let Some(popup) = popup { a11y::popups::append_native(&mut update, popup); }
+            update
+        } else {
+            let (tree, root) = a11y::new_tree_builder(&self.state);
+            self.components.build_accessibility(&CapyCtx::a11y_read(&self.state), tree, root)
+        };
+        if let Some(popup) = popup { a11y::popups::POPUP_A11Y_IDS.attach(&mut update, popup); }
         update
     }
     pub fn build_accessibility_tree(&self) -> TreeUpdate {
@@ -912,7 +907,7 @@ impl WorkspaceHost {
         let focused = self.components.focused_node();
         let presented = self.inputs.presented().is_some();
         let layout = self.presented_input_layout();
-        let popup_owner = a11y::popups::contains_native_node(&self.state, req.target_node).then_some(ComponentKey::Popups);
+        let popup_owner = a11y::popups::POPUP_A11Y_IDS.contains_node(&self.state.popups, req.target_node).then_some(ComponentKey::Popups);
         let ctx_layout = layout.clone();
         let win = dispatch_accessibility_action(
             &mut self.components, &mut self.state, &req, presented.then(|| layout.semantics.as_deref()).flatten(), popup_owner, &self.scroll_offsets,
@@ -963,7 +958,7 @@ impl WorkspaceHost {
             let win = dispatch(hit, rect);
             if win.consumed { return self.finish_outcome(win, now_ns); }
         }
-        let Some((hit, _, binding)) = hit_test_scroll(&layout.hits, &layout.parts, &layout.property_nodes, pos)
+        let Some((hit, _, binding)) = layout.scroll_bindings.hit_test(pos)
         else { return UiEventOutcome::default() };
         let win = dispatch(hit, binding.viewport_rect);
         self.finish_outcome(win, now_ns)

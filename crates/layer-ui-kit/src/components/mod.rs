@@ -5,6 +5,7 @@ pub mod controls;
 pub mod dock;
 pub mod header;
 pub mod layer_row;
+pub mod menu;
 pub mod number_row;
 pub mod panel_layout;
 pub mod surface;

@@ -50,7 +50,7 @@ pub use focus::{
 pub use glass::{GlassOwnership, GlassSurfaceState, StillBackdropRect, clip_concentric_backdrops};
 pub use hit::{
     HitRegistry, HitShape, MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset,
-    fill_scroll_hit_offsets, in_scroll_hit_range, live_scroll_hit_offsets, select_scrollable_index,
+    ScrollBindings, in_scroll_hit_range, select_scrollable_index,
 };
 pub use host::{
     EventOutcome, WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
@@ -85,8 +85,8 @@ pub use pointer::{
     allows_hover, allows_long_press, resolve_cursor,
 };
 pub use retained::{
-    RetainedSubtree, SceneAssembly, SliderTransformBinding, SpliceOffsets, SubtreeBuilder,
-    SubtreeSpliceTarget, SubtreeTransform, TransformRegistry, rect_bits,
+    RetainedSubtree, SceneAssembly, SpliceOffsets, SubtreeBuilder,
+    SubtreeSpliceTarget, SubtreeTransform, rect_bits,
 };
 pub use style::{
     Border, BorderTokens, BuildMeasureCtx,

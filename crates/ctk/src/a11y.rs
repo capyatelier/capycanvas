@@ -352,17 +352,19 @@ pub struct SliderA11ySpec<'a> {
     pub step: f64,
 }
 
+impl SliderA11ySpec<'_> {
+    pub fn bounds(&self) -> Rect {
+        if self.track.is_empty() { return self.hit_rect; }
+        let height = self.track.height.max(16.0);
+        Rect::new(self.track.x, self.track.y + (self.track.height - height) * 0.5, self.track.width, height)
+    }
+}
+
 pub fn slider_node(spec: &SliderA11ySpec<'_>) -> Node {
-    let track_h = spec.track.height.max(16.0);
-    let bounds = if spec.track.is_empty() {
-        spec.hit_rect
-    } else {
-        Rect::new(spec.track.x, spec.track.y + (spec.track.height - track_h) * 0.5, spec.track.width, track_h)
-    };
     let mut slider = Node::new(Role::Slider);
     slider.set_author_id(spec.author_id);
     slider.set_label(spec.label);
-    slider.set_bounds(ak_rect(bounds));
+    slider.set_bounds(ak_rect(spec.bounds()));
     slider.set_numeric_value(spec.value);
     slider.set_min_numeric_value(spec.min);
     slider.set_max_numeric_value(spec.max);

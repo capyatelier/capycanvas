@@ -1,4 +1,4 @@
-pub mod adjustments; pub mod brushes; pub mod color; pub mod filter_types; pub mod histogram;
+pub mod adjustments; pub mod color; pub mod filter_types; pub mod histogram;
 pub mod layers; pub mod navigator; pub mod palettes; pub mod proof; pub mod properties;
 pub mod sizes; pub mod stats; pub mod tool_set; pub mod tool_settings; pub mod toolbar;
 mod text_input;
@@ -19,15 +19,15 @@ use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
     CloseDecision, ColorShape, ContactPhase, EffectAction,
     LayerAction, NumericControl, NumericOperation, Panel,
-    PanelBodyMeasurement, PanelMeasurementBatch, PanelMetricContext,
+    PanelMeasurementBatch,
     PanelScrollMeasurement, ToolbarControl, UiAction, UiSnapshot, proof_panel::ProofAction,
 };
-use layer_ui_kit::{CAPY_METRICS, CapyMetrics, metric_style_tag, metrics::panel};
+use layer_ui_kit::{CAPY_METRICS, CapyMetrics, metrics::panel};
 
 use crate::{
     SliderId, header::resolve_header_geometry, hit::{ComponentKey, PanelSlot, SceneHits},
     panel_ctx::{PanelContentContext, resolve_slider_fill_and_text, scroll_keys},
-    property_nodes::ScenePropertyNodes, targets::{ScenePartTables, hit_test_scroll},
+    targets::{ScenePartTables, ScrollBindings},
 };
 use {
     adjustments::AdjustmentsPanel, color::ColorPanel,
@@ -88,7 +88,7 @@ pub(crate) enum PanelPart {
     NumericLabel { id: SliderId, numeric: NumericControl },
     NumericDial { id: SliderId, numeric: NumericControl, value: f32 },
     NumericRange { ids: [SliderId; 2], numerics: Arc<[NumericControl; 2]>, values: [f32; 2], vertical: bool },
-    ScrollArea { key: ScrollAreaKey, tx: TransformId, max_scroll_y: f32 },
+    ScrollArea { key: ScrollAreaKey, max_scroll_y: f32 },
     Scrollbar { key: ScrollAreaKey, track: Rect, content_height: f32 },
     ToolbarTile { tile_id: u32, control: ToolbarControl },
     LayerBlendButton { document_id: Option<Arc<str>>, layer_id: u64, node: NodeId },
@@ -149,56 +149,44 @@ impl PanelPart {
     }
 }
 
-pub(crate) struct PanelMeasureContext<'a> {
-    pub snapshot: &'a UiSnapshot, pub metrics: &'a CapyMetrics,
-    pub inner_width: f32, pub doc_size: [u32; 2],
+fn measure_panel(snap: &UiSnapshot, panel: Panel, width: f32, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
+    use layer_ui_kit::components::{
+        charts::{BrushSizeGrid, PalettePanelRects, ScopePanelRects, proof_measured_height, stats_content_height},
+        controls::ToolSetLayout, panel_layout::{ColorPanelStage, ListPanel},
+    };
+    let padded = |height: f32| height + 2. * m.spacing.panel_inset;
+    let natural = |height| (height, Some(PanelScrollMeasurement { fixed_height: 0., unit_height: 0. }));
+    match panel {
+        Panel::Layers => { let (height, scroll) = layers_height(snap, false, m); (height, Some(scroll)) }
+        Panel::Properties => natural(properties_height(snap, width, m)),
+        Panel::Adjustments => ListPanel::Adjustments.measure_rows(snap.document.adjustments.len(), m),
+        Panel::FilterTypes => ListPanel::FilterTypes.measure_rows(snap.document.filter_categories.len(), m),
+        Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => {
+            let view = ToolSetPanel::view(panel, snap).presentation(panel, false);
+            natural(padded(ToolSetLayout::measure_shared(&view, width, m).content_height()))
+        }
+        Panel::ToolSettings => natural(tool_settings::content_height(snap, width, m)),
+        Panel::Color => (ColorPanelStage::measure(width, snap.is_float_document, m), None),
+        Panel::Palettes => {
+            let grid = PalettePanelRects::grid(padded(width), m);
+            let (height, scroll) = PalettePanelRects::measured_height(grid, snap.brush.color_library.active_palette().swatches.len() + 1, m);
+            (height, Some(scroll))
+        }
+        Panel::Sizes => { let (slider, presets) = sizes::sizes_visibility(snap); natural(padded(BrushSizeGrid::new(width, slider, presets, m).height())) }
+        Panel::Navigator => ListPanel::navigator_height(width, panel_document_size(snap), m),
+        Panel::Stats => natural(padded(stats_content_height(snap.stats.as_ref().as_ref(), m))),
+        Panel::Proof => natural(proof_measured_height(width, snap.proof_mode, snap.proof_print.busy || snap.proof_print.error.is_some(), m)),
+        Panel::Histogram | Panel::Waveform => (ScopePanelRects::measured_height(m), None),
+        Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => (panel::DEFAULT_MEASURE_HEIGHT, None),
+    }
 }
 
-impl PanelMeasureContext<'_> {
-    fn measure(&self, panel: Panel) -> (f32, Option<PanelScrollMeasurement>) {
-        use layer_ui::NavigatorGeometry;
-        use layer_ui_kit::components::{
-            charts::{BrushSizeGrid, PalettePanelRects, ScopePanelRects, proof_measured_height, stats_content_height},
-            panel_layout::{ColorPanelStage, ListPanel},
-        };
-        let snap = self.snapshot;
-        let metrics = self.metrics;
-        let pad = metrics.spacing.panel_inset * 2.;
-        let scrolling = |(height, scroll)| (height, Some(scroll));
-        let natural = |height| (height, Some(PanelScrollMeasurement { fixed_height: 0., unit_height: 0. }));
-        match panel {
-            Panel::Layers => scrolling(layers::measure_layers(self, false)),
-            Panel::Properties => natural(properties::measure_properties(self)),
-            Panel::Adjustments | Panel::FilterTypes => {
-                let (layout, rows) = if panel == Panel::Adjustments {
-                    (ListPanel::Adjustments, snap.document.adjustments.len())
-                } else { (ListPanel::FilterTypes, snap.document.filter_categories.len()) };
-                let scroll = layout.measure(metrics);
-                (scroll.fixed_height + rows as f32 * scroll.unit_height, (panel == Panel::Adjustments).then_some(scroll))
-            }
-            Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets =>
-                brushes::measure_tool_set(self, &ToolSetPanel::view(panel, snap).presentation(panel, false)),
-            Panel::ToolSettings => natural(tool_settings::content_height(self)),
-            Panel::Color => (ColorPanelStage::measure(self.inner_width, snap.is_float_document, metrics), None),
-            Panel::Palettes => scrolling(PalettePanelRects::measured_height(
-                PalettePanelRects::grid(self.inner_width + pad, metrics),
-                snap.brush.color_library.active_palette().swatches.len() + 1, metrics,
-            )),
-            Panel::Sizes => {
-                let (slider, presets) = sizes::sizes_visibility(snap);
-                natural(pad + BrushSizeGrid::new(self.inner_width, slider, presets, metrics).height())
-            }
-            Panel::Navigator => {
-                let scroll = ListPanel::Navigator.measure(metrics);
-                scrolling((scroll.fixed_height + (self.inner_width * NavigatorGeometry::overview_aspect(self.doc_size)).round(), scroll))
-            }
-            Panel::Stats => natural(pad + stats_content_height(snap.stats.as_ref().as_ref(), metrics)),
-            Panel::Proof => natural(proof_measured_height(self.inner_width, snap.proof_mode,
-                snap.proof_print.busy || snap.proof_print.error.is_some(), metrics)),
-            Panel::Histogram | Panel::Waveform => (ScopePanelRects::measured_height(metrics), None),
-            Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => (panel::DEFAULT_MEASURE_HEIGHT, None),
-        }
-    }
+fn layers_height(snap: &UiSnapshot, compact: bool, metrics: &CapyMetrics) -> (f32, PanelScrollMeasurement) {
+    layer_ui_kit::components::panel_layout::LayerPanelLayout::measure(snap.document.layer_tools.presented_rows(&snap.document.layers), compact, metrics)
+}
+
+fn properties_height(snap: &UiSnapshot, width: f32, metrics: &CapyMetrics) -> f32 {
+    layer_ui_kit::components::charts::PropertyPanelLayout::measured_height(&snap.document.layer_properties, width, metrics)
 }
 
 fn panel_document_size(snapshot: &UiSnapshot) -> [u32; 2] {
@@ -206,20 +194,18 @@ fn panel_document_size(snapshot: &UiSnapshot) -> [u32; 2] {
 }
 
 pub(crate) fn measure_bubble_card(snapshot: &UiSnapshot, card: &layer_ui::BubbleCard, metrics: &CapyMetrics) -> (PanelScrollMeasurement, f32) {
-    let width = card.size[0];
-    let doc_size = panel_document_size(snapshot);
-    let ctx = PanelMeasureContext { snapshot, metrics, inner_width: (width - metrics.spacing.panel_inset * 2.).max(1.), doc_size };
-    (layers::measure_layers(&ctx, !card.full).1, properties::measure_properties(&ctx))
+    let width = (card.size[0] - metrics.spacing.panel_inset * 2.).max(1.);
+    (layers_height(snapshot, !card.full, metrics).1, properties_height(snapshot, width, metrics))
 }
 pub(crate) struct PanelEventCtx<'a> {
     pub panel_mount: MountId, pub is_primary: bool,
     pub snapshot: Option<&'a UiSnapshot>, pub hits: &'a SceneHits, pub parts: &'a ScenePartTables,
-    pub scroll_offsets: &'a [ScrollHitOffset], pub property_nodes: &'a ScenePropertyNodes,
+    pub scroll_offsets: &'a [ScrollHitOffset], pub scroll_bindings: &'a ScrollBindings,
     pub scale: f32, pub next_action_seq: &'a mut u64,
 }
 impl PanelEventCtx<'_> {
     pub(crate) fn scoped_node(&self, base: NodeId) -> NodeId {
-        crate::panel_ctx::scoped_panel_node(self.is_primary, self.panel_mount, base)
+        crate::panel_ctx::scoped_panel_node((!self.is_primary).then_some(self.panel_mount), base)
     }
     pub fn alloc_action_seq(&mut self) -> u64 {
         let seq = *self.next_action_seq; *self.next_action_seq += 1; seq
@@ -286,23 +272,16 @@ pub(crate) fn paint_tool_controls<'a>(
     items: impl Iterator<Item = layer_ui_kit::components::controls::ToolChoiceItem<'a>>,
     key_for: impl Fn(usize) -> u64,
 ) {
-    use crate::inventory::ElementKind;
-    use layer_ui_kit::components::controls::{ToolControlItem, ToolControlStyle};
-    let toggled = matches!(style, ToolControlStyle::Check { .. });
-    let selectable = matches!(style, ToolControlStyle::Segmented { .. } | ToolControlStyle::Grid { .. });
-    if matches!(style, ToolControlStyle::Segmented { .. }) { ctx.record(ElementKind::Segmented, rect, None); }
+    use layer_ui_kit::components::controls::{ToolControlItem, paint_tool_controls};
     let items: Vec<_> = items.enumerate().map(|(i, choice)| {
         let key = key_for(i);
         ToolControlItem { key, choice, transition_key: hash_key((ctx.panel_mount, key)), state: ctx.action_state(key, choice.enabled()) }
     }).collect();
-    for painted in layer_ui_kit::components::controls::paint_tool_controls(&mut ctx.paint, ctx.theme, rect, style, &items) {
-        let item = &items[painted.index];
+    let painted = ctx.with_inventory(|paint, theme, record| paint_tool_controls(paint, theme, rect, style, &items, record));
+    for (item, rect) in items.iter().zip(painted) {
         let choice = item.choice;
-        ctx.record(if toggled || selectable { ElementKind::Toggle } else { ElementKind::Button }, painted.rect, Some(choice.label()));
-        if let Some(ir) = painted.icon_rect { ctx.record(ElementKind::Icon, ir, choice.icon()); }
-        if let Some(tr) = painted.text_rect { ctx.record(ElementKind::TextRun, tr, Some(choice.label())); }
-        bind_panel_button(ctx, painted.rect, item.key, tool_settings::choice_action(choice), choice.label(), PanelButtonOptions {
-            enabled: choice.enabled(), selected: selectable.then_some(choice.selected()), toggled: toggled.then_some(choice.selected()), ..Default::default()
+        bind_panel_button(ctx, rect, item.key, tool_settings::choice_action(choice), choice.label(), PanelButtonOptions {
+            enabled: choice.enabled(), selected: style.selected(choice), toggled: style.toggled(choice), ..Default::default()
         });
     }
 }
@@ -331,13 +310,9 @@ pub(crate) fn paint_labeled_context_menu_button(
 ) {
     let state = ctx.interaction_for_part(&PanelPartKey::Menu(key), None)
         .with(ctk::Interaction::DISABLED, model.is_none());
-    let layout = layer_ui_kit::components::controls::paint_standard_menu_button(&mut ctx.paint, ctx.theme, rect, icon, label, state);
-    if let (Some(n), Some(ir)) = (icon, layout.icon_rect) {
-        ctx.record(crate::inventory::ElementKind::Icon, ir, Some(n));
-    }
-    ctx.record(crate::inventory::ElementKind::MenuButton, rect, Some(label));
-    ctx.record(crate::inventory::ElementKind::TextRun, layout.text_rect, Some(label));
-    ctx.record(crate::inventory::ElementKind::Icon, layout.chevron_rect, Some(ctx.theme.metrics.icons.dropdown_arrow));
+    ctx.with_inventory(|paint, theme, record| layer_ui_kit::components::controls::paint_panel_menu(
+        paint, theme, layer_ui_kit::CapyMenuButton::Standard, rect, icon, label, state, record,
+    ));
     if let Some(model) = model { bind_context_menu(ctx, rect, key, accessible_label, model); }
 }
 
@@ -372,28 +347,13 @@ pub(crate) fn bind_panel_button(
     bind_button_target(ctx, rect, part, node, label, options);
 }
 
-pub(crate) enum PanelIcon {
-    Standard(&'static str),
-    Flat { icon: &'static str, selected: bool },
-}
+pub(crate) use layer_ui_kit::components::controls::PanelIcon;
 pub(crate) fn paint_panel_icon_button(
     ctx: &mut PanelContentContext<'_>, rect: Rect, key: u64, action: UiAction,
     label: &str, options: PanelButtonOptions<'_>, visual: PanelIcon,
 ) {
-    use crate::inventory::ElementKind;
     let state = ctx.action_state(key, options.enabled);
-    let metrics = &ctx.theme.metrics;
-    match visual {
-        PanelIcon::Standard(icon) =>
-            ctx.icon_button(ElementKind::Button, rect, metrics.radius.control, icon, metrics.icon.md, state, false),
-        PanelIcon::Flat { icon, selected } => {
-            layer_ui_kit::components::charts::paint_flat_icon_button(
-                &mut ctx.paint, ctx.theme, rect, icon, metrics.icon.md, state.with(ctk::Interaction::SELECTED, selected),
-            );
-            ctx.record(ElementKind::Button, rect, Some(icon));
-            ctx.record(ElementKind::Icon, rect, Some(icon));
-        }
-    }
+    ctx.with_inventory(|paint, theme, record| visual.paint(paint, theme, rect, state, record));
     bind_panel_button(ctx, rect, key, action, label, options);
 }
 
@@ -578,19 +538,19 @@ macro_rules! panel_control {
 }
 
 impl PanelBody {
-    fn new(panel: Panel, sk: ScrollAreaKey, rename_node: NodeId) -> Self {
+    fn new(panel: Panel, sk: ScrollAreaKey, secondary: Option<MountId>) -> Self {
         match panel {
-            Panel::Layers => Self::Layers(Box::new(LayersPanel::new(sk, rename_node))),
-            Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => Self::ToolSet(ToolSetPanel::new(panel, sk)),
-            Panel::ToolSettings => Self::ToolSettings(Box::new(ToolSettingsPanel::new(sk))),
+            Panel::Layers => Self::Layers(Box::new(LayersPanel::new(sk, crate::panel_ctx::scoped_panel_node(secondary, crate::a11y::LAYER_RENAME_NODE_ID)))),
+            Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => Self::ToolSet(ToolSetPanel::new(sk)),
+            Panel::ToolSettings => Self::ToolSettings(Box::new(ToolSettingsPanel::new(sk, secondary))),
             Panel::Sizes | Panel::FilterTypes | Panel::Stats | Panel::Histogram | Panel::Waveform => Self::Standard(StandardPanel::new(panel, sk)),
             Panel::Color => Self::Color(ColorPanel::new()),
             Panel::Palettes => Self::Palettes(PalettesPanel::new(sk)),
-            Panel::Properties => Self::Properties(Box::new(PropertiesPanel::new(sk))),
+            Panel::Properties => Self::Properties(Box::new(PropertiesPanel::new(sk, secondary))),
             Panel::Adjustments => Self::Adjustments(AdjustmentsPanel::new(sk)),
             Panel::Navigator => Self::Navigator(NavigatorPanel::new()),
             Panel::Proof => Self::Proof(ProofPanel::new(sk)),
-            Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => Self::Toolbar(Box::new(ToolbarPanel::new(panel))),
+            Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => Self::Toolbar(Box::new(ToolbarPanel::new(panel, secondary))),
         }
     }
     fn as_module(&self) -> &dyn PanelModule { panel_module!(self, as_ref) }
@@ -726,8 +686,7 @@ impl PanelRegistry {
             let is_primary = !matches!(slot, PanelSlot::Bubble(_)) && !self.instances.values().any(|i| i.panel == panel && i.is_primary);
             let scroll_key = if is_primary { scroll_keys::for_panel(panel) }
                 else { ScrollAreaKey(hash_key((mount, panel))) };
-            let rename_node = crate::panel_ctx::scoped_panel_node(is_primary, mount, crate::a11y::LAYER_RENAME_NODE_ID);
-            let mut body = PanelBody::new(panel, scroll_key, rename_node);
+            let mut body = PanelBody::new(panel, scroll_key, (!is_primary).then_some(mount));
             if let PanelSlot::Bubble(id) = slot && panel == Panel::Layers
                 && let Some(anchor) = self.bubble_scroll_anchor.take().filter(|a| a.target.0 == id)
                 && let Some(snap) = snapshot
@@ -795,14 +754,14 @@ impl PanelRegistry {
         self.instances.values_mut().filter_map(|i| i.body.scroll_mut()).find(|sv| sv.key() == key)
             .is_some_and(|sv| sv.sync_offset(offset_y, max_y))
     }
-    pub fn on_scroll_built(&mut self, key: ScrollAreaKey, binding: ScrollBinding, built_offset_y: f32) -> f32 {
+    pub fn on_scroll_built(&mut self, key: ScrollAreaKey, binding: ScrollBinding) -> f32 {
         for inst in self.instances.values_mut() {
             if let PanelBody::Layers(l) = &mut inst.body && l.scroll.key() == key {
-                l.on_scroll_built(binding, built_offset_y);
+                l.on_scroll_built(binding);
                 return l.scroll.offset_y();
             }
             if let Some(sv) = inst.body.scroll_mut() && sv.key() == key {
-                sv.on_binding(binding, built_offset_y);
+                sv.on_binding(binding);
                 return sv.offset_y();
             }
         }
@@ -972,34 +931,30 @@ pub(crate) fn handle_slider_wheel(
 }
 pub(crate) struct NumericPanelControls {
     panel: Panel,
-    secondary: std::cell::Cell<Option<MountId>>,
+    secondary: Option<MountId>,
     pub state: ctk::NumericControlsState<SliderId, layer_ui_kit::components::number_row::NumericControlPolicy>,
     pub revision: u64,
 }
 impl NumericPanelControls {
-    pub fn new(panel: Panel) -> Self {
-        Self { panel, secondary: std::cell::Cell::new(None), state: ctk::NumericControlsState::new(), revision: 0 }
-    }
-
-    pub fn scope(&self, ctx: &PanelContentContext<'_>) {
-        self.secondary.set((!ctx.is_primary).then_some(ctx.panel_mount));
+    pub fn new(panel: Panel, secondary: Option<MountId>) -> Self {
+        Self { panel, secondary, state: ctk::NumericControlsState::new(), revision: 0 }
     }
 
     fn scoped(panel: Panel, secondary: Option<MountId>, id: &SliderId, input: bool) -> NodeId {
         let node = if input { crate::a11y::slider_input_node_id(panel, id) } else { crate::a11y::slider_node_id(panel, id) };
-        secondary.map_or(node, |m| ctk::a11y::keyed_node(node.0, m))
+        crate::panel_ctx::scoped_panel_node(secondary, node)
     }
 
     pub fn active_editor(&self, node: NodeId) -> Option<&InlineTextEditor> {
         let id = self.state.editing_id()?;
-        if Self::scoped(self.panel, self.secondary.get(), id, true) != node { return None; }
+        if Self::scoped(self.panel, self.secondary, id, true) != node { return None; }
         self.state.editor()
     }
 
-    pub fn slider_node(&self, id: &SliderId) -> NodeId { Self::scoped(self.panel, self.secondary.get(), id, false) }
+    pub fn slider_node(&self, id: &SliderId) -> NodeId { Self::scoped(self.panel, self.secondary, id, false) }
 
     fn apply(&mut self, sliders: &mut AppSliderGroup, upd: NumericControlsUpdate<SliderId>, mut alloc_seq: impl FnMut() -> u64) -> Update<AppIntent> {
-        let (panel, secondary) = (self.panel, self.secondary.get());
+        let (panel, secondary) = (self.panel, self.secondary);
         self.revision = self.revision.wrapping_add(u64::from(upd.rebuild) + u64::from(upd.ime_changed));
         upd.flat_map(|action| match action {
             NumericControlAction::FocusEdit(id) => Update::ignored().with_focus(Self::scoped(panel, secondary, &id, true)),
@@ -1020,7 +975,6 @@ impl NumericPanelControls {
 
     pub fn paint_range(&self, ctx: &mut PanelContentContext<'_>, label: &str, bounds: [&layer_ui::ToolSetting; 2], rect: Rect, vertical: bool) {
         use layer_ui_kit::components::number_row::RangeSliderRow;
-        use crate::inventory::ElementKind;
         let ids = bounds.map(|field| SliderId::ToolSetting(field.id));
         let values = [ctx.slider_value(&ids[0], bounds[0].value), ctx.slider_value(&ids[1], bounds[1].value)];
         let numerics = bounds.map(|field| field.numeric.clone());
@@ -1032,15 +986,12 @@ impl NumericPanelControls {
         let focused = focused_handle.map(|i| ctx.scoped_node(crate::a11y::slider_input_node_id(ctx.panel, &ids[i as usize])));
         let state = ctx.interaction_for(&part, focused);
         let row = RangeSliderRow { rect, label, readout: &readout, low: lo, high: hi, active_handle, focused_handle, state };
-        let layout = if vertical { row.paint_vertical(&mut ctx.paint, ctx.theme) } else { row.paint(&mut ctx.paint, ctx.theme) };
-        ctx.record(ElementKind::Slider, layout.slider_rect, Some(label));
-        if !layout.label_rect.is_empty() { ctx.record(ElementKind::TextRun, layout.label_rect, Some(label)); }
-        ctx.record(ElementKind::TextRun, layout.readout_rect, Some(&readout));
+        let layout = ctx.with_inventory(|paint, theme, record| row.paint_oriented(paint, theme, vertical, record));
         ctx.bind_range_handles(part, layout);
     }
 
     fn input(&mut self, sliders: &mut AppSliderGroup, event: &mut PanelEvent<'_, '_>) -> Option<Update<AppIntent>> {
-        let (panel, secondary) = (self.panel, self.secondary.get());
+        let (panel, secondary) = (self.panel, self.secondary);
         let update = match event {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => self.state.pointer(event, ctx.scale,
                 || (*part)?.numeric_target(sliders, *hit_rect, ctx.scale)),
@@ -1149,9 +1100,9 @@ pub fn handle_scroll_view_pointer(
 ) -> Update<AppIntent> {
     let area = if event.phase == PointerPhase::Down && ctk::allows_drag_scroll(event.source) {
         match part {
-            Some(PanelPart::ScrollArea { key, .. }) => ctx.property_nodes.scroll(*key),
+            Some(PanelPart::ScrollArea { key, .. }) => ctx.scroll_bindings.get(key).copied(),
             Some(part) if part.button_action().is_some() =>
-                hit_test_scroll(ctx.hits, ctx.parts, ctx.property_nodes, event.pos)
+                ctx.scroll_bindings.hit_test(event.pos)
                     .filter(|(_, key, _)| *key == scroll.key()).map(|(_, _, binding)| binding),
             _ => None,
         }
@@ -1167,29 +1118,12 @@ pub fn measure_header_action(snapshot: &UiSnapshot, viewport_width: f32) -> UiAc
     UiAction::MeasureHeader { height: g.size.height(), items }
 }
 
-const POLICY_MAX_METRIC_SCALE: f32 = 8.0;
 pub fn measure_panel_batch(
     snapshot: &UiSnapshot, viewport: [f32; 2], scale: f32, dark: bool, generation: u64,
 ) -> PanelMeasurementBatch {
-    let metrics = &CAPY_METRICS;
-    let context = PanelMetricContext {
-        generation: generation.max(1), scale: scale.clamp(0.5, POLICY_MAX_METRIC_SCALE),
-        layout_grid: 1.0, text_scale: 1.0,
-        style: metric_style_tag(snapshot.settings.platform, scale, dark),
-    };
-    let requests = snapshot.layout_input.panel_measurement_requests(viewport, &context).unwrap_or_default();
-    let doc_size = panel_document_size(snapshot);
-    let theme = if dark { layer_ui_kit::CapyTheme::dark_default() } else { layer_ui_kit::CapyTheme::light_default() };
-    PanelMeasurementBatch::measure(context, requests, |panel, width| {
-        let width = width.max(panel::DEFAULT_MEASURE_WIDTH);
-        let inner_width = (width - metrics.spacing.panel_inset * 2.0).max(panel::DEFAULT_MEASURE_INNER_MIN);
-        let mctx = PanelMeasureContext { snapshot, metrics, inner_width, doc_size };
-        let (content_height, scroll) = mctx.measure(panel);
-        Some(PanelBodyMeasurement { actual_width: width, content_height, scroll })
-    }, |panel| {
-        let (label, _) = snapshot.layout.workspace.layout.panel_label_icon(panel, &snapshot.settings.localization);
-        Some(layer_ui_kit::components::surface::dock_tab_widths(&theme, &label))
-    })
+    use layer_ui_kit::components::panel_layout::PanelMeasurementStyle;
+    PanelMeasurementStyle::new(snapshot.settings.platform, scale, dark, generation).measure(&snapshot.layout_input, viewport,
+        |panel, width, metrics| measure_panel(snapshot, panel, width, metrics),
+        |panel| snapshot.layout.workspace.layout.panel_label_icon(panel, &snapshot.settings.localization).0,
+    )
 }
-
-pub(crate) use layer_ui_kit::theme::{srgb_from_rgb_color, linear_srgb_from_rgb_color};

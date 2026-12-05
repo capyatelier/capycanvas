@@ -1793,17 +1793,13 @@ pub struct ProofDialSpec {
     pub reset_state: Interaction,
 }
 
-pub struct ProofDialPaintOut {
-    pub reset_rect: Rect,
-    pub readouts: [(Rect, Rect, String); 4],
-}
-
 pub fn paint_proof_dial<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     geom: &ParameterDialGeometry,
     spec: &ProofDialSpec,
-) -> ProofDialPaintOut {
+    mut record: impl FnMut(ElementKind, Rect, Option<&str>),
+) {
     let c = &theme.palette;
     let size = spec.dial_rect.width;
     let ox = spec.dial_rect.x;
@@ -1853,11 +1849,14 @@ pub fn paint_proof_dial<T, O>(
     let font = ParameterDialGeometry::text_size(size);
     let ts = theme.body_type(font, font * 1.25);
     let ink = c.text.with_alpha(0.62);
-    let readouts = std::array::from_fn(|i| {
-        let ro = &geom_readouts[i];
+    let reset_rect = Rect::new(ox + geom.reset[0], oy + geom.reset[1], geom.reset[2], geom.reset[3]);
+    record(ElementKind::CustomDrawing, spec.dial_rect, Some("proof-dial"));
+    record(ElementKind::Button, reset_rect, Some("reset"));
+    record(ElementKind::Icon, reset_rect, Some("view-refresh-symbolic"));
+    for ((ro, icon), label) in geom_readouts.iter().zip(SDR_READOUT_ICONS).zip(labels) {
         let icon_r = Rect::new(ox + ro.icon[0], oy + ro.icon[1], ro.icon[2], ro.icon[3]);
         ctx.declare(icon_r)
-            .icon_id(IconId::intern(SDR_READOUT_ICONS[i]), ink, Some(ro.icon[2].min(ro.icon[3])))
+            .icon_id(IconId::intern(icon), ink, Some(ro.icon[2].min(ro.icon[3])))
             .finish();
         let tw = 44.0;
         let text_r = Rect::new(
@@ -1867,14 +1866,13 @@ pub fn paint_proof_dial<T, O>(
             ts.line_height,
         );
         ctx.declare(text_r)
-            .text(labels[i].as_str(), ts, ink, TextAlign::Center)
+            .text(label.as_str(), ts, ink, TextAlign::Center)
             .text_tabular_nums(true)
             .finish();
-        (icon_r, text_r, labels[i].clone())
-    });
-    let reset_rect = Rect::new(ox + geom.reset[0], oy + geom.reset[1], geom.reset[2], geom.reset[3]);
+        record(ElementKind::Icon, icon_r, Some(icon));
+        record(ElementKind::TextRun, text_r, Some(&label));
+    }
     paint_flat_icon_button(ctx, theme, reset_rect, "view-refresh-symbolic", theme.metrics.icon.sm, spec.reset_state);
-    ProofDialPaintOut { reset_rect, readouts }
 }
 
 pub fn paint_size_preset_tile_flat<T, O>(
@@ -2191,13 +2189,13 @@ mod tests {
     fn proof_dial_uses_two_ring_arcs_and_view_refresh_reset_icon() {
         let geom = ParameterDialGeometry::new(200.0).unwrap();
         let cmds = paint_with(|ctx, t| {
-            let _ = paint_proof_dial(ctx, t, &geom, &ProofDialSpec {
+            paint_proof_dial(ctx, t, &geom, &ProofDialSpec {
                 dial_rect: Rect::new(0.0, 0.0, 200.0, 200.0),
                 texture_id: 20_000,
                 texture_ready: true,
                 sdr: SdrRendition::default(),
                 reset_state: Interaction::default(),
-            });
+            }, |_, _, _| {});
         });
         let arc_count = cmds.iter().filter(|c| matches!(c, DrawCmd::RingArc { .. })).count();
         assert_eq!(arc_count, 2);
@@ -2388,7 +2386,7 @@ mod tests {
             let widths = PalettePanelRects::footer_widths(ctx, t, body, "Ocean Study", "Charcoal", "#2E2E2E", state);
             let rects = PalettePanelRects::compute(body, 1, grid, widths, m);
             assert!(rects.sel_r.width >= widths[0] && rects.info.name.width >= widths[1]);
-            let layout = super::super::controls::paint_palette_selector_button(ctx, t, rects.sel_r, "Ocean Study", state);
+            let layout = super::super::controls::paint_panel_menu(ctx, t, CapyMenuButton::PaletteSelector, rects.sel_r, None, "Ocean Study", state, |_, _, _| {});
             let text_width = ctx.measure_text("Ocean Study", m.typography.caption, None).width;
             assert!(layout.text_rect.width >= text_width, "mounted menu label must fit: {:?} vs {text_width}", layout.text_rect);
         });

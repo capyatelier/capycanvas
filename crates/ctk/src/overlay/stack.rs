@@ -1192,14 +1192,14 @@ impl PopupA11yIds {
         Some(Update::consumed())
     }
 
-    fn emit_menu_items<A, K: Copy + Eq + Hash>(
+    fn emit_menu_items<A>(
         items: &[PopupItemLayout<A>],
         ids: Self,
         popup_id: u64,
         origin: [f32; 2],
         open_row: Option<usize>,
         item_author_id: &impl Fn(&PopupItemLayout<A>) -> String,
-        tree: &mut TreeBuilder<K>,
+        tree: &mut TreeBuilder<()>,
     ) -> Vec<NodeId> {
         let mut item_ids = Vec::with_capacity(items.len());
         for item in items {
@@ -1233,20 +1233,19 @@ impl PopupA11yIds {
         item_ids
     }
 
-    pub fn emit<M, A, K: Copy + Eq + Hash>(
-        self,
-        stack: &PopupStack<M, A>,
-        viewport: [f32; 2],
+    pub fn tree<M, A>(
+        self, stack: &PopupStack<M, A>, focus: NodeId,
         item_author_id: impl Fn(&PopupItemLayout<A>) -> String,
-        tree: &mut TreeBuilder<K>,
-    ) {
-        let vp_rect = Rect::new(0.0, 0.0, viewport[0], viewport[1]);
+    ) -> Option<accesskit::TreeUpdate> {
+        if stack.top_menu().is_none() && stack.tooltip().is_none() { return None; }
+        let mut tree = TreeBuilder::<()>::new(self.root, focus);
+        let vp_rect = stack.viewport();
         let mut parent_node = self.root;
         for (level, popup) in stack.visible_menus() {
             let placed = popup.placed_rect(vp_rect);
             let is_top = level + 1 == stack.depth();
             let open_row = if is_top { None } else { popup.highlighted };
-            let item_ids = Self::emit_menu_items(&popup.items, self, popup.rows_id, [placed.x, placed.y - popup.scroll_y], open_row, &item_author_id, tree);
+            let item_ids = Self::emit_menu_items(&popup.items, self, popup.rows_id, [placed.x, placed.y - popup.scroll_y], open_row, &item_author_id, &mut tree);
             let PopupKind::Menu { title, .. } = &popup.kind else { continue };
             let mut menu = Node::new(Role::Menu);
             menu.set_label(title.as_str());
@@ -1277,6 +1276,27 @@ impl PopupA11yIds {
             tooltip.set_bounds(ak_rect(tip.placed_rect(vp_rect)));
             tree.push_child(self.root, self.tooltip, tooltip);
         }
+        Some(tree.finish_update(Node::new(Role::Window)))
+    }
+
+    pub fn attach(self, frame: &mut accesskit::TreeUpdate, popup: &accesskit::TreeUpdate) {
+        let root_index = frame.nodes.iter().position(|(id, _)| *id == self.root);
+        let popup_root = popup.nodes.iter().find(|(id, _)| *id == self.root);
+        if let (Some(index), Some((_, new_root))) = (root_index, popup_root) {
+            let mut children = frame.nodes[index].1.children().to_vec();
+            let before_dialog = frame.nodes.iter()
+                .filter(|(_, node)| matches!(node.role(), Role::Dialog | Role::AlertDialog))
+                .filter_map(|(id, _)| children.iter().position(|child| child == id))
+                .min().unwrap_or(children.len());
+            children.splice(before_dialog..before_dialog, new_root.children().iter().copied());
+            frame.nodes[index].1.set_children(children);
+        }
+        for (id, node) in &popup.nodes {
+            if *id != self.root {
+                frame.nodes.push((*id, node.clone()));
+                if *id == popup.focus { frame.focus = *id; }
+            }
+        }
     }
 }
 
@@ -1287,6 +1307,29 @@ mod tests {
     use crate::style::{DefaultClass, DefaultTheme, SurfaceTone, TextMeasureCache, TooltipCatalog};
     use crate::text_edit::KeyModifiers;
     use ctk_scene::TextMeasurer;
+
+    #[test]
+    fn native_popup_precedes_modal_children_and_focus_follows_its_highlighted_row() {
+        let ids = PopupA11yIds { root: NodeId(1), menu: NodeId(2), item_base: 300, tooltip: NodeId(4) };
+        let canvas = NodeId(5);
+        let dialog = NodeId(6);
+        let mut frame = TreeBuilder::<()>::new(ids.root, canvas);
+        frame.push_child(ids.root, canvas, Node::new(Role::Pane));
+        frame.push_child(ids.root, dialog, Node::new(Role::Dialog));
+        let mut frame = frame.finish_update(Node::new(Role::Window));
+        let mut menus = PopupStack::new();
+        let popup_tree = |menus: &PopupStack<(), ()>| ids.tree(menus, canvas, |item| item.label.clone());
+        assert!(popup_tree(&menus).is_none());
+        let style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let mut choice = PopupItemSpec::command("Choice", Some(()));
+        choice.selected = Some(true);
+        menus.open_menu((), "Menu".into(), vec![vec![choice]], Rect::ZERO, &style, 0);
+        let menu = menus.top_menu().unwrap();
+        ids.attach(&mut frame, &popup_tree(&menus).unwrap());
+        let root = &frame.nodes.iter().find(|(id, _)| *id == ids.root).unwrap().1;
+        assert_eq!(root.children(), &[canvas, ids.pane_node(menu.id), dialog]);
+        assert_eq!(frame.focus, ids.item_node(menu.rows_id, 0));
+    }
 
     #[test]
     fn tooltip_anchor_motion_does_not_restart_the_same_tip() {

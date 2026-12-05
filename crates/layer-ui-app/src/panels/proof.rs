@@ -3,7 +3,7 @@ use ctk_scene::{CursorIcon, Rect, TextAlign};
 use layer_core::color::hdr::SdrRendition;
 use layer_ui::parameter_pad::ParameterDialGeometry;
 use layer_ui::proof_panel::{
-    PrintProofControl, PrintProofEdit, ProofAction, SDR_READOUT_ICONS, SdrControlEdit, sdr_control, sdr_dial_hit, sdr_dial_recipe,
+    PrintProofControl, PrintProofEdit, ProofAction, SdrControlEdit, sdr_control, sdr_dial_hit, sdr_dial_recipe,
     localized_number_controls, proof_intents, proof_simulations,
 };
 use layer_ui::{CommandId, ContactPhase, ContextMenu, ProofMode, UiAction};
@@ -117,14 +117,7 @@ impl PanelModule for ProofPanel {
                     dial_rect, texture_id: PROOF_DIAL_TEXTURE_ID, texture_ready: ctx.shared.proof_texture_ready,
                     sdr: recipe, reset_state: ctx.interaction_for(&PanelPart::ProofDial { size: dial_size }, None),
                 };
-                ctx.record(ElementKind::CustomDrawing, dial_rect, Some("proof-dial"));
-                let dial = paint_proof_dial(&mut ctx.paint, ctx.theme, &geom, &spec);
-                ctx.record(ElementKind::Button, dial.reset_rect, Some("reset"));
-                ctx.record(ElementKind::Icon, dial.reset_rect, Some("view-refresh-symbolic"));
-                for (idx, (ir, tr, txt)) in dial.readouts.iter().enumerate() {
-                    ctx.record(ElementKind::Icon, *ir, Some(SDR_READOUT_ICONS[idx]));
-                    ctx.record(ElementKind::TextRun, *tr, Some(txt.as_str()));
-                }
+                ctx.with_inventory(|paint, theme, record| paint_proof_dial(paint, theme, &geom, &spec, record));
                 ctx.push_part_cursor(dial_rect, CursorIcon::Crosshair, PanelPart::ProofDial { size: dial_size });
                 let values = [recipe.exposure, recipe.highlight_color];
                 for (((control, label), rect), value) in localized_number_controls(loc).into_iter().zip(sliders).zip(values) {
@@ -241,13 +234,7 @@ fn paint_print_controls(ctx: &mut PanelContentContext<'_>, content: Rect) {
             let status = print.error.as_deref().unwrap_or(&preparing);
             paint_proof_status(&mut ctx.paint, ctx.theme, rect, status);
             ctx.record(ElementKind::TextRun, rect, Some(status));
-            if ctx.declares_a11y() && let Some((world, _)) = ctx.paint.resolve_hit_rect(rect) {
-                let world = world.intersect(ctx.visible_clip());
-                if !world.is_empty() {
-                    let node = ctx.scoped_node(accesskit::NodeId(hash_key("proof-print-status")));
-                    ctx.declare(None, node, || ctk::a11y::labeled_node(accesskit::Role::Label, "proof-setup-status", status, Some(world)));
-                }
-            }
+            ctx.status_label(rect, hash_key("proof-print-status"), || "proof-setup-status".into(), status);
         }
     });
 }
@@ -271,10 +258,10 @@ mod tests {
     #[test]
     fn double_click_arc_resets_the_proof_control() {
         let mut panel = ProofPanel::default();
-        let (mut seq, parts, hits, nodes) = (1u64, crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::property_nodes::ScenePropertyNodes::default());
+        let (mut seq, parts, hits, nodes) = (1u64, crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::targets::ScrollBindings::default());
         let mut pctx = crate::panels::PanelEventCtx {
             panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, snapshot: None,
-            hits: &hits, parts: &parts, scroll_offsets: &[], property_nodes: &nodes, scale: 1.0, next_action_seq: &mut seq,
+            hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, scale: 1.0, next_action_seq: &mut seq,
         };
         let geom = ParameterDialGeometry::new(200.0).unwrap();
         let (arc_pt, dial_r, part) = (geom.arcs[0].point(0.5), Rect::new(0.0, 0.0, 200.0, 200.0), PanelPart::ProofDial { size: 200.0 });

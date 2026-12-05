@@ -38,6 +38,29 @@ impl OutcomeActions for crate::UiEventOutcome {
     }
 }
 
+impl crate::host::LayoutTree {
+    pub(super) fn group_grip_transform(&self, group: u32) -> Option<TransformId> {
+        self.hits.iter().find_map(|(_, hit)| match self.parts.workspace(*hit)? {
+            crate::workspace::WorkspacePart::GroupGrip { group: id, transform_id, .. } if id == group => Some(transform_id),
+            _ => None,
+        })
+    }
+    fn slider_transform(&self, panel: Panel, slider: &crate::SliderId) -> Option<TransformId> {
+        self.hits.iter().find_map(|(_, hit)| match self.parts.panel(*hit)? {
+            (owner, PanelPart::Slider { id, tx, .. }) if owner == panel && id == *slider => Some(tx),
+            _ => None,
+        })
+    }
+}
+
+fn glass_transform_at(scene: &ctk_scene::SceneTransaction, bounds: ctk_scene::Rect) -> Option<TransformId> {
+    scene.display_list.commands.iter().find_map(|cmd| {
+        let DrawCmd::GlassPanel { rect, transform, .. } = cmd else { return None; };
+        world_rect_of_cmd(scene, *rect, *transform).to_array().into_iter().zip(bounds.to_array())
+            .all(|(a, b)| (a - b).abs() < 0.001).then_some(*transform)
+    })
+}
+
 impl WorkspaceHost {
     pub(super) fn pointer_event(&mut self, phase: ContactPhase, button: PointerButton, pos: [f32; 2], vp: [f32; 2], now: u64) -> crate::UiEventOutcome {
         let button = match button { PointerButton::Primary => ctk::MouseButton::Primary, PointerButton::Pan => ctk::MouseButton::Middle, PointerButton::Other => ctk::MouseButton::Other };
@@ -270,7 +293,7 @@ fn panel_drag_publishes_mounted_transform_and_drop_hint() {
         9_000_000,
     );
     let group = session.state().workspace.layout.panel_group(Panel::Layers).unwrap();
-    let tx_id = host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Group(group)).unwrap();
+    let tx_id = host.latest_layout().group_grip_transform(group).unwrap();
     let moving = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 9_000_001);
     let offset = moving.scene.transforms.get(tx_id).unwrap().translation;
     assert_ne!(tx_id, TransformId::ROOT);
@@ -443,9 +466,7 @@ fn bubble_homing_samples_paint_hit_and_accessibility_in_one_app_frame() {
         let expected = ctk::a11y::ak_rect(rect);
         assert!([actual.x0, actual.y0, actual.x1, actual.y1].into_iter().zip([expected.x0, expected.y0, expected.x1, expected.y1])
             .all(|(a, b)| (a - b).abs() < 0.001));
-        let tx = host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Bubble(bubble_id)).unwrap();
-        assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
-            DrawCmd::GlassPanel { rect: local, transform, .. } if *transform == tx && world_rect_of_cmd(&built.scene, *local, *transform).to_array().into_iter().zip(rect.to_array()).all(|(a,b)| (a-b).abs() < 0.001))));
+        assert!(glass_transform_at(&built.scene, rect).is_some());
         assert!(!built.motion.is_active());
         host.build_scene(viewport, 1., Some(true), now + 1_000_000);
         assert_eq!(host.target_rect(TargetQuery::Bubble(bubble_id)), Some(rect));
@@ -2674,8 +2695,8 @@ fn single_slider_scrub_rebuilds_only_owning_panel_with_live_value() {
     if let Some(layer_id) = snap0.document.layer_properties.layer {
         let sid = crate::SliderId::LayerOpacity(layer_id);
         if let (Some(layers_tx), Some(props_tx)) = (
-            host.latest_layout().property_nodes.slider_transform(&(Panel::Layers, sid.clone())),
-            host.latest_layout().property_nodes.slider_transform(&(Panel::Properties, sid)),
+            host.latest_layout().slider_transform(Panel::Layers, &sid),
+            host.latest_layout().slider_transform(Panel::Properties, &sid),
         ) {
             assert_ne!(layers_tx, props_tx);
         }
@@ -2779,7 +2800,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
         .panel_group(Panel::Layers)
         .expect("layers group");
     let layers_tx = host
-        .latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Group(layers_group))
+        .latest_layout().group_grip_transform(layers_group)
         .expect("stable group transform");
     assert_ne!(layers_tx, TransformId::ROOT);
 
@@ -2807,7 +2828,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
             (step + 2) as u64 * 8_000_000,
         );
         let built = host.build_scene(viewport, 1.0, Some(true), (step + 2) as u64 * 8_000_000);
-        assert_eq!(host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Group(layers_group)), Some(layers_tx));
+        assert_eq!(host.latest_layout().group_grip_transform(layers_group), Some(layers_tx));
         assert_eq!(
             host.group_revision(layers_group),
             Some(rev_after_down),
@@ -2862,8 +2883,8 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
     let b_snap = snap_from(&mut session, None, 20);
     let bubble_id = b_snap.bubbles[0].view.id;
     host.update_snapshot(b_snap, 110_000_000);
-    let _ = host.build_scene(viewport, 1.0, Some(true), 110_000_000);
-    let b_tx = host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Bubble(bubble_id)).expect("bubble transform");
+    let initial = host.build_scene(viewport, 1.0, Some(true), 110_000_000);
+    let b_tx = glass_transform_at(&initial.scene, host.target_rect(TargetQuery::Bubble(bubble_id)).unwrap()).expect("bubble glass transform");
     let b_rect = host.target_arr(TargetQuery::Bubble(bubble_id)).unwrap();
     let bc = [b_rect[0] + b_rect[2] * 0.5, b_rect[1] + b_rect[3] * 0.5];
     let _ = host.pointer_event(
@@ -2882,7 +2903,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
         128_000_000,
     );
     let b_built = host.build_scene(viewport, 1.0, Some(true), 128_000_000);
-    assert_eq!(host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Bubble(bubble_id)), Some(b_tx));
+    assert_eq!(glass_transform_at(&b_built.scene, host.target_rect(TargetQuery::Bubble(bubble_id)).unwrap()), Some(b_tx));
     let moved = host.target_arr(TargetQuery::Bubble(bubble_id)).unwrap();
     assert!((moved[0] + moved[2] * 0.5 - bc[0] - 60.0).abs() < 0.1);
     assert!((moved[1] + moved[3] * 0.5 - bc[1] - 40.0).abs() < 0.1);
@@ -2918,16 +2939,10 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_follow_live_s
         .layout
         .panel_group(Panel::Layers)
         .expect("layers group");
-    let group_tx = first.property_nodes
-        .transform(&crate::property_nodes::PropertyTarget::Group(layers_group))
-        .expect("group property node");
-    assert_eq!(host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Group(layers_group)), Some(group_tx));
+    let group_tx = first.group_grip_transform(layers_group).expect("mounted group grip");
     assert_ne!(group_tx, TransformId::ROOT);
-
-    let scroll_tx = first.property_nodes
-        .scroll_transform(crate::panel_ctx::scroll_keys::LAYERS)
-        .expect("layers scroll property node");
-    assert_eq!(host.latest_layout().property_nodes.scroll_transform(crate::panel_ctx::scroll_keys::LAYERS), Some(scroll_tx));
+    let scroll_key = crate::panel_ctx::scroll_keys::LAYERS;
+    let scroll_tx = first.scroll_bindings.get(&scroll_key).unwrap().transform_id;
     assert_ne!(scroll_tx, TransformId::ROOT);
 
     let layer_id = session.state().layers[0].id;
@@ -2949,14 +2964,8 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_follow_live_s
     let crate::hit::ComponentKey::Panel(_, slider_panel) = slider_owner else {
         panic!("expected panel owner for slider, got {slider_owner:?}");
     };
-    let slider_key = (slider_panel, slider_id.clone());
-    let slider_binding = first.property_nodes
-        .slider(&slider_key)
-        .expect("panel slider binding");
-    assert_eq!(host.latest_layout().property_nodes.slider(&slider_key), Some(slider_binding));
-    assert_eq!(host.latest_layout().property_nodes.slider_transform(&slider_key), Some(slider_binding.transform_id));
-    assert_ne!(slider_binding.transform_id, TransformId::ROOT);
-    assert_eq!(slider_tx, slider_binding.transform_id);
+    assert_eq!(first.slider_transform(slider_panel, &slider_id), Some(slider_tx));
+    assert_ne!(slider_tx, TransformId::ROOT);
 
     let grip = host.target_arr(TargetQuery::GroupGrip(Panel::Layers)).unwrap();
     let (_, grip_hit, _) = host
@@ -2981,27 +2990,20 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_follow_live_s
     let snap1 = Arc::new(snap0.publish_session(&mut session, c1, 1));
     host.update_snapshot(snap1, 10_000_000);
     let built1 = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
-    let second = &host.latest_layout().property_nodes;
-    assert!(!Arc::ptr_eq(&first.property_nodes, second));
-    assert_eq!(first.property_nodes.scroll_transform(crate::panel_ctx::scroll_keys::LAYERS), Some(scroll_tx));
+    let second = host.latest_layout();
+    assert!(!Arc::ptr_eq(&first.scroll_bindings, &second.scroll_bindings));
+    assert_eq!(first.scroll_bindings.get(&scroll_key).unwrap().transform_id, scroll_tx);
+    assert_eq!(second.scroll_bindings.get(&scroll_key).unwrap().transform_id, scroll_tx);
+    assert_eq!(second.group_grip_transform(layers_group), Some(group_tx));
+    assert_eq!(second.slider_transform(slider_panel, &slider_id), Some(slider_tx));
 
-    assert_eq!(second.transform(&crate::property_nodes::PropertyTarget::Group(layers_group)), Some(group_tx));
-    assert_eq!(
-        second.scroll_transform(crate::panel_ctx::scroll_keys::LAYERS),
-        Some(scroll_tx)
-    );
-    assert_eq!(
-        second.slider_transform(&slider_key),
-        Some(slider_binding.transform_id)
-    );
-
-    let old_offset = built1.scene.transforms.world_offset(slider_binding.transform_id);
+    let old_offset = built1.scene.transforms.world_offset(slider_tx);
     let pt = [slider_rect[0] + slider_rect[2] * 0.8, slider_rect[1] + slider_rect[3] * 0.5];
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 16_000_000);
     assert!(down.consumed && down.needs_rebuild);
     let moved = host.build_scene(viewport, 1.0, Some(true), 16_000_000);
-    assert_eq!(host.latest_layout().property_nodes.slider_transform(&slider_key), Some(slider_binding.transform_id));
-    assert_ne!(moved.scene.transforms.world_offset(slider_binding.transform_id), old_offset);
+    assert_eq!(host.latest_layout().slider_transform(slider_panel, &slider_id), Some(slider_tx));
+    assert_ne!(moved.scene.transforms.world_offset(slider_tx), old_offset);
     assert!(host.optimistic_slider(&slider_id).unwrap() > 0.4);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 24_000_000);
 
@@ -3312,17 +3314,17 @@ fn scroll_container_selection_matches_paint_order_and_skips_non_scrollable_overl
     let tx2 = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
     let tx3 = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
     let mut scrolls = ScrollTree::new();
-    let mut push_scroll = |transform| {
+    let mut push_scroll = |transform, max_scroll_y: f32| {
         scrolls.push(ScrollNode {
             offset: SyncedScrollOffset::default(),
-            content_size: Size::new(200.0, 500.0),
+            content_size: Size::new(200.0, 300.0 + max_scroll_y),
             viewport_size: Size::new(200.0, 300.0),
             transform,
         })
     };
-    let s1 = push_scroll(tx1);
-    let s2 = push_scroll(tx2);
-    let s3 = push_scroll(tx3);
+    let s1 = push_scroll(tx1, 120.0);
+    let s2 = push_scroll(tx2, 80.0);
+    let s3 = push_scroll(tx3, 0.0);
 
     let keys = [
         crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::Group(1), Panel::Brushes),
@@ -3333,17 +3335,17 @@ fn scroll_container_selection_matches_paint_order_and_skips_non_scrollable_overl
     reg.sync_keys(&keys);
     let parts = crate::targets::ScenePartBuilder::default();
 
-    let reg_scroll = |comp: crate::hit::ComponentKey, panel: Panel, key: ScrollAreaKey, tx: TransformId, max_scroll_y: f32| {
+    let reg_scroll = |comp: crate::hit::ComponentKey, panel: Panel, key: ScrollAreaKey, max_scroll_y: f32| {
         let mount = reg.get(&comp).expect("mounted");
-        let part = PanelPart::ScrollArea { key, tx, max_scroll_y };
+        let part = PanelPart::ScrollArea { key, max_scroll_y };
         let mut table = crate::targets::MountedParts::take_panel(&parts, mount);
         let hit = table.hits.register_keyed(mount, part.key(), part);
         parts.publish(mount, crate::targets::MountedParts::Panel(panel, table));
         hit
     };
-    let h1 = reg_scroll(keys[0], Panel::Brushes, crate::panel_ctx::scroll_keys::BRUSHES, tx1, 120.0);
-    let h2 = reg_scroll(keys[1], Panel::Layers, crate::panel_ctx::scroll_keys::LAYERS, tx2, 80.0);
-    let h3 = reg_scroll(keys[2], Panel::ToolSettings, crate::panel_ctx::scroll_keys::TOOL_SETTINGS, tx3, 0.0);
+    let h1 = reg_scroll(keys[0], Panel::Brushes, crate::panel_ctx::scroll_keys::BRUSHES, 120.0);
+    let h2 = reg_scroll(keys[1], Panel::Layers, crate::panel_ctx::scroll_keys::LAYERS, 80.0);
+    let h3 = reg_scroll(keys[2], Panel::ToolSettings, crate::panel_ctx::scroll_keys::TOOL_SETTINGS, 0.0);
     let parts = crate::targets::ScenePartTables(parts.snapshot());
 
     let mut hits = crate::hit::SceneHits::new();
@@ -3352,9 +3354,8 @@ fn scroll_container_selection_matches_paint_order_and_skips_non_scrollable_overl
     hits.push_scroll_viewport(shared_rect, s2, keys[1], h2);
     hits.push_scroll_viewport(shared_rect, s3, keys[2], h3);
     let point = [150.0, 200.0];
-    let mut nodes = crate::property_nodes::ScenePropertyNodes::default();
-    crate::targets::extract_scene_bindings(&hits, &parts, &mut nodes);
-    let (_, key, binding) = crate::targets::hit_test_scroll(&hits, &parts, &nodes, point).expect("topmost scrollable");
+    let nodes = hits.scroll_bindings(&scrolls, |hit| parts.scroll_key(*hit));
+    let (_, key, binding) = nodes.hit_test(point).expect("topmost scrollable");
     assert_eq!(key, crate::panel_ctx::scroll_keys::LAYERS);
     assert_eq!(binding.viewport_rect, shared_rect);
 

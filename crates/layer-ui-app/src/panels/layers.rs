@@ -13,9 +13,9 @@ use ctk_scene::{CursorIcon, Rect, ScrollId, TransformId};
 use layer_ui::{
     CommandId, ContextMenu, LayerAction, LayerDropBand, LayerDropHint, LayerDropProbe, LayerDropSurface,
     LayerFooterButton, LayerState, LayerSwipePolicy, MessageId, NumericControl,
-    PanelScrollMeasurement, PointerKind, SelectionAction, SelectionMode, UiAction, UiSnapshot,
+    PointerKind, SelectionAction, SelectionMode, UiAction, UiSnapshot,
 };
-use layer_ui_kit::components::{charts::paint_flat_icon_button, controls::paint_blend_menu_button};
+use layer_ui_kit::components::{charts::paint_flat_icon_button, controls::paint_panel_menu};
 use layer_ui_kit::components::layer_row::{
     LayerFooterSlots, LayerHeaderSlots, LayerRowA11yIds, LayerRowMountedBounds, LayerRowControl, LayerRowInteraction, LayerRowView,
     layer_footer_button_icon, layer_swipe_action_rect, layer_swipe_tray_rect, layer_swipe_visual,
@@ -31,7 +31,7 @@ use crate::a11y::{
     layer_visibility_node_id,
 };
 use crate::panels::{
-    AppIntent, AppSliderGroup, PanelEvent, PanelEventCtx, PanelMeasureContext,
+    AppIntent, AppSliderGroup, PanelEvent, PanelEventCtx,
     PanelModule, PanelPart, cancel_slider_group, handle_scroll_view_pointer,
     handle_scrollbar_pointer, handle_slider_group_pointer, bind_context_menu, handle_menu_pointer, PanelButtonOptions,
 };
@@ -39,7 +39,7 @@ use crate::popup::active_document_id_str;
 use crate::{
     SliderId, inventory::ElementKind,
     panel_ctx::PanelContentContext,
-    targets::{A11yBinding, hit_test_layer_row_scrolled, hit_test_scroll},
+    targets::{A11yBinding, hit_test_layer_row_scrolled},
 };
 
 pub const LAYER_THUMB_TEXTURE_BASE: u64 = 30_000;
@@ -195,8 +195,8 @@ impl LayersPanel {
     pub(crate) fn sync_rename_box(&mut self) {
         self.rename_editor.sync();
     }
-    pub(crate) fn on_scroll_built(&mut self, binding: ScrollBinding, built_offset_y: f32) {
-        self.scroll.on_binding(binding, built_offset_y);
+    pub(crate) fn on_scroll_built(&mut self, binding: ScrollBinding) {
+        self.scroll.on_binding(binding);
         if let Some(d) = self.row_drag.as_mut() && let Some(b) = d.scroll_binding.as_mut() {
             (b.0, b.1, b.2) = (binding.scroll_id, Some(binding.transform_id), binding.max_scroll_y);
         }
@@ -288,7 +288,7 @@ impl LayersPanel {
                     if cleared { self.swipe = None; self.bump(); }
                     let swipe_origin = swipe.offset(0., -row_swipe_offset(self.swipe, document, id)).max(0.);
                     let skey = self.scroll.key();
-                    let scroll_binding = hit_test_scroll(ctx.hits, ctx.parts, ctx.property_nodes, event.pos)
+                    let scroll_binding = ctx.scroll_bindings.hit_test(event.pos)
                         .filter(|(_, key, _)| *key == skey)
                         .map(|(_, _, b)| (b.scroll_id, Some(b.transform_id), b.max_scroll_y, self.scroll.offset_y()));
                     let source = match event.source {
@@ -541,11 +541,6 @@ impl PanelModule for LayersPanel {
     }
 }
 
-pub(crate) fn measure_layers(ctx: &PanelMeasureContext<'_>, compact: bool) -> (f32, PanelScrollMeasurement) {
-    let rows = ctx.snapshot.document.layer_tools.presented_rows(&ctx.snapshot.document.layers);
-    LayerPanelLayout::measure(rows, compact, ctx.metrics)
-}
-
 struct LayersPaintState<'a> {
     thumbnails: &'a HashMap<(u64, bool), (u64, u64)>,
     swipe: Option<(u64, u64, f32)>,
@@ -642,10 +637,7 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect, doc_id: Op
     };
     let blend_enabled = controls.blend && ed.is_some() && tools.blend_menu.is_some();
     let blend_state = ctx.interaction_for(&blend_part, Some(blend_node)).with(Interaction::DISABLED, !blend_enabled);
-    let bl = paint_blend_menu_button(&mut ctx.paint, ctx.theme, hs.blend, blend_label, blend_state);
-    ctx.record(ElementKind::MenuButton, hs.blend, Some(blend_label));
-    ctx.record(ElementKind::TextRun, bl.text_rect, Some(blend_label));
-    ctx.record(ElementKind::Icon, bl.chevron_rect, Some("layer-chevron-down-symbolic"));
+    ctx.with_inventory(|paint, theme, record| paint_panel_menu(paint, theme, layer_ui_kit::CapyMenuButton::LayerBlend, hs.blend, None, blend_label, blend_state, record));
     super::bind_button_target(ctx, hs.blend, blend_part, blend_node, blend_label, PanelButtonOptions {
         enabled: blend_enabled, has_popup: true, author_id: Some("layer-blend"), cursor: CursorIcon::Default, ..Default::default()
     });
@@ -738,10 +730,8 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
     });
     let thumb_tex = view.wants_thumbnail().then(|| resolve_thumbnail(ctx, state.thumbnails, layer.id, layer.paint_revision, false)).flatten();
     let mask_tex = view.slots.mask.and_then(|_| layer.mask_id.and_then(|id| resolve_thumbnail(ctx, state.thumbnails, id, layer.mask_revision, true)));
-    let sy = ctx.paint.scroll_y();
-    let clip = ctx.visible_clip();
-    let record = crate::inventory::PanelInventory::recorder(ctx.output.inventory.as_mut(), sy, clip);
-    view.paint(&mut ctx.paint, ctx.theme, &interaction, thumb_tex, mask_tex, state.dragging_id == Some(layer.id), record);
+    ctx.with_inventory(|paint, theme, record|
+        view.paint(paint, theme, &interaction, thumb_tex, mask_tex, state.dragging_id == Some(layer.id), record));
 
     if idx < 512 && ctx.declares_a11y() && let Some(body) = body_hit {
         let ids = LayerRowA11yIds {
@@ -752,13 +742,13 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
             rename: rn, rename_run: ctx.scoped_node(LAYER_RENAME_RUN_NODE_ID),
         };
         let owner = ctx.component_key();
-        let bounds = LayerRowMountedBounds { body, visibility: vis_hit, selection: sel_hit, rename: rename_hit, clip };
+        let bounds = LayerRowMountedBounds { body, visibility: vis_hit, selection: sel_hit, rename: rename_hit, clip: ctx.visible_clip() };
         let bindings = &mut *ctx.a11y_bindings;
         view.declare_accessibility(&mut ctx.paint, &ctx.snapshot.settings.localization, ids, bounds, owner, |node, kind| {
             bindings.insert(node, A11yBinding::Layer { kind, document_id: doc_id.cloned(), layer_id: layer.id });
         });
     }
-    (view.rename_box.map(|r| r.translate(0.0, -sy)), view.slots.thumb)
+    (view.rename_box.map(|r| r.translate(0.0, -ctx.paint.scroll_y())), view.slots.thumb)
 }
 
 fn paint_layers_footer(ctx: &mut PanelContentContext<'_>, rect: Rect) {
@@ -830,10 +820,10 @@ mod tests {
     #[test]
     fn footer_more_mask_ctrl_click_and_sel_shift_click_wire_actions() {
         let mut panel = LayersPanel::new(ScrollAreaKey(1), LAYER_RENAME_NODE_ID);
-        let (mut seq, parts, hits, nodes) = (1u64, crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::property_nodes::ScenePropertyNodes::default());
+        let (mut seq, parts, hits, nodes) = (1u64, crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::targets::ScrollBindings::default());
         let mut pctx = PanelEventCtx {
             panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, snapshot: None,
-            hits: &hits, parts: &parts, scroll_offsets: &[], property_nodes: &nodes, scale: 1.0, next_action_seq: &mut seq,
+            hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, scale: 1.0, next_action_seq: &mut seq,
         };
         let mut ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 10.0], [400.0, 400.0], 0);
         ev.modifiers = KeyModifiers { ctrl: true, shift: true, ..KeyModifiers::default() };

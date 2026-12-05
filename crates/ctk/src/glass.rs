@@ -117,6 +117,16 @@ impl<K: Copy + Eq + Hash> GlassOwnership<K> {
         self.changed(true)
     }
 
+    pub fn settle_finished_motion(&mut self, mut previous: Vec<K>, current: impl Iterator<Item=K>) -> bool {
+        for id in current {
+            self.mark_moving(id);
+            previous.retain(|old| *old != id);
+        }
+        let finished = !previous.is_empty();
+        for id in previous { self.mark_settled(id); }
+        finished
+    }
+
     pub fn mark_all_moving_settled(&mut self) -> bool {
         let mut changed = false;
         for state in self.states.values_mut() {

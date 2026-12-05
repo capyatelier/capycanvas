@@ -15,8 +15,7 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
     let content_h = stats_content_height(stats_opt, &m).max(viewport.height);
 
     ctx.with_scroll(viewport, content_h, |ctx, _| {
-        let (scroll, clip) = (ctx.paint.scroll_y(), ctx.visible_clip());
-        let record = crate::inventory::PanelInventory::recorder(ctx.output.inventory.as_mut(), scroll, clip);
-        paint_stats_panel(&mut ctx.paint, ctx.theme, viewport, stats_opt, loc, ctx.a11y_parent, record);
+        let parent = ctx.a11y_parent;
+        ctx.with_inventory(|paint, theme, record| paint_stats_panel(paint, theme, viewport, stats_opt, loc, parent, record));
     });
 }

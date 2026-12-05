@@ -1,20 +1,20 @@
 use std::collections::HashMap;
 
 use accesskit::{Node, NodeId};
-use ctk::a11y::{SliderA11ySpec, keyed_node, value_input_node, slider_node};
+use ctk::a11y::keyed_node;
 use ctk::{
     Interaction, LocalHit, MountId, PaintCtx,
     PartTable, ScrollScope, ScrollSpec, ScrollView,
-    Span, StableTransformPool, place,
+    StableTransformPool,
 };
 use ctk_scene::{CursorIcon, Radii, Rect, ScrollId, TextAlign, TransformId};
 use layer_core::{GradientDefinition, color::hdr::SdrRendition};
 use layer_ui::{
     DockLayout, GroupPlacement, MessageId, NumericControl,
-    NumericOperation, Panel, UiAction, UiSnapshot,
+    Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::controls::{
-    ControlIconButton, PanelSliderDraw, TextRole, paint_control_button, paint_control_icon_button,
+    PanelSliderDraw, TextRole, paint_control_button,
     paint_gradient_bar, paint_separator, paint_text,
 };
 use layer_ui_kit::{CapyClass, CapySeparator, CapyTheme, components::layer_row::BubbleCardLayout, metrics::slider};
@@ -28,7 +28,8 @@ use crate::retained::CapyPaintCtx;
 use crate::targets::A11yBinding;
 use crate::{SliderId, property_nodes::PropertyTarget};
 
-const POLICY_SLIDER_SPAN_EPSILON: f64 = 1e-6;
+pub use layer_ui_kit::components::number_row::resolve_slider_fill_and_text;
+use layer_ui_kit::components::number_row::NumericNode;
 
 pub mod scroll_keys {
     use {ctk::ScrollAreaKey, layer_ui::Panel};
@@ -107,11 +108,7 @@ pub(crate) fn paint_mounted_panel<'a>(
             slider_overrides: None, allocator: &s.allocator, a11y_parent,
             output, panel_clip: body, viewport: f.viewport, show_scrollbars: f.show_scrollbars,
         };
-        let card = match slot {
-            PanelSlot::Bubble(id) => snapshot.bubbles.iter().find(|b| b.view.id == id).and_then(|b| b.view.card.as_ref()).map(|card| (id, card)),
-            _ => None,
-        };
-        let card = card.map(|(id, card)| (id, card, BubbleCardLayout::compute(body, card.full, card.properties,
+        let card = pctx.bubble_card().map(|(id, card)| (id, card, BubbleCardLayout::compute(body, card.full, card.properties,
             card.full && !card.properties && !snapshot.document.layer_properties.disclosure.summary.is_empty(), &f.theme.metrics)));
         let content = card.as_ref().map_or(body, |(_, _, layout)| layout.content);
         if group.is_none() || (content.width >= layer_ui_kit::metrics::panel::MIN_BODY_EXTENT
@@ -192,22 +189,20 @@ pub(crate) fn panel_button_base_node(panel: Panel, key: &PanelPartKey) -> Option
     Some(NodeId(ctk::hash_key((kind, panel, key))))
 }
 
-pub(crate) fn scoped_panel_node(primary: bool, mount: MountId, base: NodeId) -> NodeId {
-    if primary { base } else { keyed_node(base.0, mount) }
+pub(crate) fn scoped_panel_node(secondary: Option<MountId>, base: NodeId) -> NodeId {
+    secondary.map_or(base, |mount| keyed_node(base.0, mount))
 }
 
-enum NumericNode { Slider { track: Rect, target: (LocalHit, u8) }, Readout(LocalHit), Standalone(Option<LocalHit>) }
-
-impl PanelContentContext<'_> {
+impl<'a> PanelContentContext<'a> {
     pub fn component_key(&self) -> ComponentKey { ComponentKey::Panel(self.slot, self.panel) }
-    pub(crate) fn bubble_card(&self) -> Option<(u32, &layer_ui::BubbleCard)> {
+    pub(crate) fn bubble_card(&self) -> Option<(u32, &'a layer_ui::BubbleCard)> {
         let PanelSlot::Bubble(id) = self.slot else { return None; };
         self.snapshot.bubbles.iter().find(|bubble| bubble.view.id == id).and_then(|bubble| bubble.view.card.as_ref()).map(|card| (id, card))
     }
     pub fn interactive(&self) -> bool { self.paint.interactive }
     pub fn declares_a11y(&self) -> bool { self.paint.declares_a11y() }
     pub fn scoped_node(&self, base: NodeId) -> NodeId {
-        scoped_panel_node(self.is_primary, self.panel_mount, base)
+        scoped_panel_node((!self.is_primary).then_some(self.panel_mount), base)
     }
     pub(crate) fn bind_a11y(&mut self, node: NodeId, binding: A11yBinding) {
         if self.declares_a11y() {
@@ -314,7 +309,7 @@ impl PanelContentContext<'_> {
             let input = self.scoped_node(slider_input_node_id(self.panel, &id));
             self.declare_numeric(input, &id, numeric, value, bounds, NumericNode::Readout(hit));
         }
-        self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Slider { track: a11y_track, target: (hit, 0) });
+        self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Slider { track: a11y_track, hit, index: 0 });
         if matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_)) {
             self.register_focus(node, hit, MountedFocus::Numeric);
         }
@@ -340,7 +335,7 @@ impl PanelContentContext<'_> {
             let id = &ids[i];
             let node = self.scoped_node(slider_input_node_id(self.panel, id));
             self.register_focus(node, hit, MountedFocus::Numeric);
-            self.declare_numeric(node, id, &numerics[i], values[i], handle, NumericNode::Slider { track: Rect::ZERO, target: (hit, i as u8) });
+            self.declare_numeric(node, id, &numerics[i], values[i], handle, NumericNode::Slider { track: Rect::ZERO, hit, index: i as u8 });
         }
         let cursor = if *vertical { CursorIcon::NsResize } else { CursorIcon::EwResize };
         self.paint.hit_cursor(layout.slider_rect, cursor, hit);
@@ -365,30 +360,14 @@ impl PanelContentContext<'_> {
         let (owner, clip) = (self.component_key(), self.visible_clip());
         self.paint.a11y_owned_scrolled(Some(parent.unwrap_or(self.a11y_parent)), id, owner, rect, clip, node);
     }
-    fn declare_numeric(&mut self, node: NodeId, id: &SliderId, numeric: &NumericControl, value: f32, bounds: Rect, kind: NumericNode) {
+    fn declare_numeric(&mut self, node: NodeId, id: &SliderId, numeric: &NumericControl, value: f32, bounds: Rect,
+        kind: NumericNode,
+    ) {
         if !self.declares_a11y() { return; }
-        let (author, label, editable) = slider_presentation(id, self.snapshot);
-        let target = match kind {
-            NumericNode::Slider { target, .. } => Some(target),
-            NumericNode::Readout(hit) => Some((hit, 0)),
-            NumericNode::Standalone(hit) => hit.map(|hit| (hit, 0)),
-        };
-        let input = !matches!(kind, NumericNode::Slider { .. });
-        let declaration = match kind {
-            NumericNode::Slider { track, .. } => slider_node(&SliderA11ySpec { author_id: &format!("{author}-slider"), label: &label, hit_rect: bounds, track,
-                value: f64::from(value), min: numeric.min, max: numeric.max, step: numeric.step }),
-            NumericNode::Readout(_) | NumericNode::Standalone(_) => {
-                if matches!(kind, NumericNode::Readout(_)) && !editable { return; }
-                let label = if matches!(kind, NumericNode::Readout(_)) {
-                    layer_ui::NumericLabels::new(&label, &self.snapshot.settings.localization).edit
-                } else { label };
-                value_input_node(if editable { author } else { String::new() }, label, resolve_slider_fill_and_text(numeric, value).1, bounds, target.is_some())
-            }
-        };
-        if let Some((hit, index)) = target { self.bind_a11y(node, A11yBinding::Numeric { hit, index, input }); }
-        let bounds = declaration.bounds().map(|b| Rect::new(b.x0 as f32, b.y0 as f32, b.width() as f32, b.height() as f32));
-        if let Some(bounds) = bounds { self.declare_scrolled(None, node, bounds, || declaration); }
-        else { self.declare(None, node, || declaration); }
+        let presentation = slider_presentation(id, self.snapshot);
+        let Some((bounds, declaration)) = kind.build(presentation, numeric, value, bounds, &self.snapshot.settings.localization) else { return; };
+        if let Some((hit, index, input)) = kind.binding() { self.bind_a11y(node, A11yBinding::Numeric { hit, index, input }); }
+        self.declare_scrolled(None, node, bounds, || declaration);
     }
     pub fn visible_clip(&self) -> Rect {
         self.paint.active_scroll().map_or(self.panel_clip, |scroll| scroll.viewport)
@@ -399,8 +378,8 @@ impl PanelContentContext<'_> {
         let scroll = self.scroll_state.expect("scrolling panels own a ScrollView");
         let (key, offset_y, mount, parts) = (scroll.key(), scroll.offset_y(), self.panel_mount, &mut *self.parts);
         let spec = ScrollSpec { key: PropertyTarget::Scroll(key), viewport, content_height, offset_y };
-        let guard = self.paint.begin_scroll(self.allocator, spec, |tx, max_scroll_y| {
-            let part = PanelPart::ScrollArea { key, tx, max_scroll_y };
+        let guard = self.paint.begin_scroll(self.allocator, spec, |_, max_scroll_y| {
+            let part = PanelPart::ScrollArea { key, max_scroll_y };
             parts.register_keyed(mount, part.key(), part)
         });
         let scope = guard.scope;
@@ -431,18 +410,6 @@ impl PanelContentContext<'_> {
         self.record(ElementKind::Button, rect, None);
         self.record(ElementKind::TextRun, text_rect, Some(label));
     }
-    #[allow(clippy::too_many_arguments)]
-    pub fn icon_button(
-        &mut self, kind: ElementKind, rect: Rect, radius: f32, icon: &'static str,
-        icon_size: f32, state: Interaction, secondary_icon: bool,
-    ) {
-        let icon_rect = place(rect, Span::Center { size: icon_size }, Span::Center { size: icon_size });
-        paint_control_icon_button(&mut self.paint, self.theme, ControlIconButton {
-            rect, radius, icon, icon_rect, state, secondary_icon,
-        });
-        self.record(kind, rect, None);
-        self.record(ElementKind::Icon, icon_rect, Some(icon));
-    }
     pub fn gradient_bar(
         &mut self, rect: Rect, radii: Radii, gradient: &GradientDefinition, selected_stop: Option<usize>, interaction: Interaction,
     ) {
@@ -454,23 +421,10 @@ impl PanelContentContext<'_> {
         if rect.width < min_w || rect.height < min_h { return; }
         let (value, fill, mut readout, state) = self.slider_eval(&id, numeric, base_value);
         if label.is_none() { readout.push('%'); }
-        let (sy, clip) = (self.paint.scroll_y(), self.visible_clip());
-        let record = PanelInventory::recorder(self.output.inventory.as_mut(), sy, clip);
-        let layout = PanelSliderDraw { label, readout: &readout, fill, rect, state: state.with(Interaction::DISABLED, !enabled) }
-            .paint(&mut self.paint, self.theme, self.allocator, PropertyTarget::SliderThumb(self.panel_mount, id.clone()), record);
+        let (pool, key) = (self.allocator, PropertyTarget::SliderThumb(self.panel_mount, id.clone()));
+        let slider = PanelSliderDraw { label, readout: &readout, fill, rect, state: state.with(Interaction::DISABLED, !enabled) };
+        let layout = self.with_inventory(|paint, theme, record| slider.paint(paint, theme, pool, key, record));
         self.bind_slider(id, layout.thumb, layout.track, false, enabled.then_some(rect), Some(layout.readout), numeric, value);
-    }
-}
-
-pub fn resolve_slider_fill_and_text(numeric: &NumericControl, value: f32) -> (f32, String) {
-    match numeric.resolve(f64::from(value), NumericOperation::Format) {
-        Ok(resolved) => (resolved.fill as f32, resolved.text),
-        Err(_) => {
-            let span = (numeric.soft_max - numeric.soft_min).max(POLICY_SLIDER_SPAN_EPSILON);
-            let fill = ((f64::from(value) - numeric.soft_min) / span).clamp(0.0, 1.0) as f32;
-            let text = format!("{:.*}", numeric.digits as usize, f64::from(value) * numeric.scale);
-            (fill, text)
-        }
     }
 }
 

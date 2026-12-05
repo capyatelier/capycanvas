@@ -1,7 +1,6 @@
 use std::{borrow::Cow, sync::Arc};
 use ctk::{MountId, PopupItemLayout, PopupItemSpec, PopupModel};
-use ctk_scene::IconId;
-use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, Localizer, Platform, UiAction, UiSnapshot};
+use layer_ui::{ApplicationMenu, ContextMenu, Localizer, Platform, UiAction, UiSnapshot};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppPopupKey {
@@ -60,36 +59,7 @@ pub fn active_document_id_str(snap: &UiSnapshot) -> Option<&str> {
 }
 
 pub fn menu_sections(model: &ContextMenu, platform: Platform, localization: &Localizer) -> Vec<Vec<PopupItemSpec<UiAction>>> {
-    convert_sections(&model.sections, platform, localization)
-}
-
-fn convert_sections(sections: &[Vec<ContextMenuItem>], platform: Platform, localization: &Localizer) -> Vec<Vec<PopupItemSpec<UiAction>>> {
-    sections
-        .iter()
-        .map(|sec| {
-            sec.iter()
-                .map(|item| {
-                    if item.is_heading() {
-                        return PopupItemSpec::heading(item.label.clone());
-                    }
-                    let submenu = convert_sections(&item.sections, platform, localization);
-                    PopupItemSpec {
-                        label: item.label.clone(),
-                        icon: item.icon.as_deref().filter(|n| !n.is_empty()).map(IconId::intern),
-                        shortcut: item.bindings.first().map(|binding| binding.localized_label(platform, localization))
-                            .or_else(|| (!item.hint.is_empty()).then(|| item.hint.clone())),
-                        enabled: item.enabled,
-                        selected: item.selected,
-                        heading: false,
-                        keep_open: item.keep_open(),
-                        has_submenu: !submenu.is_empty(),
-                        submenu,
-                        action: item.action.clone(),
-                    }
-                })
-                .collect()
-        })
-        .collect()
+    layer_ui_kit::components::menu::menu_sections(&model.sections, platform, localization, |item| item.action.clone())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,7 +107,7 @@ fn panel_context_stamp(snap: &UiSnapshot, panel: layer_ui::Panel) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layer_ui::{CommandId, WorkspaceCommand};
+    use layer_ui::{CommandId, ContextMenuItem, WorkspaceCommand};
 
     #[test]
     fn menu_sections_preserves_headings_icons_keep_open_checks_and_recursive_submenus() {
@@ -203,6 +173,7 @@ mod tests {
         assert_eq!(child.label, "Gaussian Blur");
         assert_eq!(child.shortcut.as_deref(), Some("Ctrl+B"));
         assert_eq!(child.selected, Some(true));
+        assert_eq!(child.action, Some(UiAction::Invoke { command: CommandId::Settings }));
         assert!(child.icon.is_some());
     }
 }

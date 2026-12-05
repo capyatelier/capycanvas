@@ -14,6 +14,7 @@ pub struct ScrollAreaKey(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollBinding {
+    pub built_offset_y: f32,
     pub scroll_id: ScrollId,
     pub transform_id: TransformId,
     pub viewport_rect: Rect,

@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 use accesskit::NodeId;
-use ctk::{LocalHit, MountId, MountedPartBuilder, PartTable, ScrollAreaKey, ScrollBinding, ScrollHitOffset};
+use ctk::{LocalHit, MountId, MountedPartBuilder, PartTable, ScrollAreaKey, ScrollHitOffset};
 use ctk_scene::Rect;
 use layer_ui_kit::components::header::window_control_labels;
 use layer_ui::{
@@ -12,7 +12,6 @@ use crate::{
     SliderId, bubbles::BubblePart, header::HeaderPart,
     hit::{ComponentKey, SceneHits, TargetQuery}, host::{HostState, LayoutTree}, overlays::OverlayPart,
     panel_ctx::scroll_keys, panels::{PanelPart, PanelPartKey, toolbar::toolbar_tile_tooltip},
-    property_nodes::{ScenePropertyNodes, SliderTransformBinding},
     workspace::WorkspacePart,
 };
 
@@ -85,6 +84,9 @@ impl ScenePartTables {
             _ => None,
         }
     }
+    pub(crate) fn scroll_key(&self, hit: LocalHit) -> Option<ScrollAreaKey> {
+        match self.resolve(hit)? { Part::Panel(_, PanelPart::ScrollArea { key, .. }) => Some(*key), _ => None }
+    }
     pub(crate) fn with_header<R>(&self, hit: LocalHit, f: impl FnOnce(&HeaderPart) -> R) -> Option<R> {
         if let Part::Header(part) = self.resolve(hit)? { Some(f(part)) } else { None }
     }
@@ -143,20 +145,7 @@ pub(crate) enum A11yBinding {
     Numeric { hit: LocalHit, index: u8, input: bool },
 }
 
-pub(crate) fn hit_test_scroll(
-    hits: &SceneHits, parts: &ScenePartTables, nodes: &ScenePropertyNodes, pos: [f32; 2],
-) -> Option<(ctk::RoutedHit<LocalHit, ComponentKey>, ScrollAreaKey, ScrollBinding)> {
-    hits.iter_entries().filter_map(|(&rect, scroll_id, &owner, &target)| {
-        let sid = rect.contains(pos).then_some(scroll_id).flatten()?;
-        let key = parts.with_panel(target, |_, part| match part {
-            PanelPart::ScrollArea { key, .. } => Some(*key),
-            _ => None,
-        })??;
-        let binding = nodes.scroll(key)?;
-        (binding.scroll_id == sid && binding.max_scroll_y > ctk::MIN_SCROLLABLE_EXTENT)
-            .then_some((ctk::RoutedHit { owner, target }, key, binding))
-    }).last()
-}
+pub(crate) type ScrollBindings = ctk::ScrollBindings<ctk::RoutedHit<LocalHit, ComponentKey>>;
 
 pub fn hit_test_layer_row_scrolled(
     hits: &SceneHits, parts: &ScenePartTables, mount: MountId, pos: [f32; 2],
@@ -170,26 +159,6 @@ pub fn hit_test_layer_row_scrolled(
             }).flatten()
         }).flatten()
     })
-}
-
-pub(crate) fn extract_scene_bindings(
-    hits: &SceneHits, parts: &ScenePartTables, nodes: &mut ScenePropertyNodes,
-) {
-    for (&rect, scroll_id, _, &hit) in hits.iter_entries() {
-        let _ = parts.with_panel(hit, |panel, part| match part {
-            PanelPart::ScrollArea { key, tx, max_scroll_y } => if let Some(scroll_id) = scroll_id {
-                nodes.insert_scroll(*key, ScrollBinding {
-                    scroll_id, transform_id: *tx, viewport_rect: rect, max_scroll_y: *max_scroll_y,
-                });
-            },
-            PanelPart::Slider { id, tx, track_offset, vertical, .. } => {
-                nodes.insert_slider((panel, id.clone()), SliderTransformBinding {
-                    transform_id: *tx, track: track_offset.translate(rect.x, rect.y), vertical: *vertical,
-                });
-            }
-            _ => {}
-        });
-    }
 }
 
 pub(crate) fn tooltip_for(
