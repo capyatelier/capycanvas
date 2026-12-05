@@ -13,7 +13,10 @@ class WindowSizes(unittest.TestCase):
     def test_live_crosses_breakpoint_both_ways_and_owner_size_is_logical(self):
         for scale, peak in [(1, [2560, 1440]), (2, [1920, 1080])]:
             (live,) = resize.plans(scale, "live")
-            self.assertEqual(live["initial"], peak)
+            self.assertNotIn(live["initial"], [step["size"] for step in live["steps"]])
+            for initial, maximum, monitor in zip(live["initial"], peak, live["monitor"]):
+                self.assertLess(maximum, initial)
+                self.assertLess(initial, monitor)
             steps = [(s["name"].split("-")[0], s["size"]) for s in live["steps"]]
             self.assertIn(("up", peak), steps)
             for width in (1599, 1600):

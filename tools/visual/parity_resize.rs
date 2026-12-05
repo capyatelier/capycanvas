@@ -4,6 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const QUIET_LAYOUT: Duration = Duration::from_millis(200);
+
 struct Step {
     name: String,
     size: [u32; 2],
@@ -79,12 +81,17 @@ impl Plan {
                 perform(json!([{"point": southeast(step.size)}]));
             }
             let deadline = Instant::now() + Duration::from_secs(6);
+            let mut stable = None;
             let sample = loop {
                 let sample = geometry(observe());
-                if sample["viewport"] == json!(step.size)
+                let at_requested_size = sample["viewport"] == json!(step.size)
                     && sample["workspace_id"] == workspace_id
-                    && sample["panels"].as_object().is_some_and(|p| !p.is_empty())
-                {
+                    && sample["panels"].as_object().is_some_and(|p| !p.is_empty());
+                if settled_geometry(
+                    &mut stable,
+                    at_requested_size.then_some(&sample),
+                    Instant::now(),
+                ) {
                     break sample;
                 }
                 assert!(
@@ -127,4 +134,51 @@ fn geometry(mut view: Value) -> Value {
         .collect();
     json!({"viewport":view["viewport"],"scale":view["scale"],"workspace_id":view["workspace_id"],
            "work_area":view["work_area"],"panels":panels,"tabs":view["tabs"],"rails":view["rails"]})
+}
+
+fn settled_geometry(
+    stable: &mut Option<(Value, Instant)>,
+    observed: Option<&Value>,
+    now: Instant,
+) -> bool {
+    let Some(observed) = observed else {
+        *stable = None;
+        return false;
+    };
+    if let Some((previous, since)) = stable.as_ref()
+        && previous == observed
+    {
+        return now.duration_since(*since) >= QUIET_LAYOUT;
+    }
+    *stable = Some((observed.clone(), now));
+    false
+}
+
+#[test]
+fn resize_waits_for_the_mounted_geometry_after_the_size_ack() {
+    let start = Instant::now();
+    let first = json!({"viewport":[1024,700],"panels":{"Brushes":[86,48,242,159]}});
+    let measured = json!({"viewport":[1024,700],"panels":{"Brushes":[86,48,242,178]}});
+    let mut stable = None;
+    assert!(!settled_geometry(&mut stable, Some(&first), start));
+    assert!(!settled_geometry(
+        &mut stable,
+        Some(&measured),
+        start + QUIET_LAYOUT
+    ));
+    assert!(!settled_geometry(
+        &mut stable,
+        None,
+        start + 2 * QUIET_LAYOUT
+    ));
+    assert!(!settled_geometry(
+        &mut stable,
+        Some(&measured),
+        start + 2 * QUIET_LAYOUT
+    ));
+    assert!(settled_geometry(
+        &mut stable,
+        Some(&measured),
+        start + 3 * QUIET_LAYOUT
+    ));
 }

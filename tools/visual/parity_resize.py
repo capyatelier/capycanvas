@@ -35,7 +35,7 @@ def plans(scale, mode, cold_size=None):
         peak = ordered[-1]
         yield {
             "name": "live",
-            "initial": list(peak),
+            "initial": [peak[0] + 64, peak[1] + 48],
             "monitor": [peak[0] + 128, peak[1] + 96],
             "steps": [
                 step("start", sizes[0]),
