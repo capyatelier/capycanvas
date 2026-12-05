@@ -24,7 +24,7 @@ use crate::color_shaders::{
 use crate::components::number_row::{NUMBER_ROW_HEIGHT, RANGE_ROW_HEIGHT};
 use crate::metrics::{brushes as bm, tool_settings as tsm, toolbar as tbm};
 use crate::theme::{
-    CapyButton, CapyCheckbox, CapyClass, CapyMenuButton, CapyMetrics, CapySeparator, CapySlider,
+    CapyButton, CapyCheckbox, CapyMenuButton, CapyMetrics, CapySeparator, CapySlider,
     CapyTheme, bounds_to_rect,
 };
 
@@ -1553,7 +1553,7 @@ pub fn paint_tool_controls<T, O>(
             selected: i.choice.selected(), state: i.state,
         }).collect();
         let mut painted = Vec::with_capacity(items.len());
-        SegmentedControl { class: CapyClass, rect, items: &segments }.paint_linked(ctx, theme, vertical, |index, rect, _| {
+        SegmentedControl { class: crate::CapySegmented::Linked, rect, items: &segments }.paint_linked(ctx, theme, vertical, |index, rect, _| {
             let has_icon = items[index].choice.icon().is_some();
             record_choice(items[index].choice, rect, has_icon.then_some(rect), (!has_icon).then_some(rect));
             painted.push(rect);

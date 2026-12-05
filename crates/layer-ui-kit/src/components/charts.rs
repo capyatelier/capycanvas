@@ -792,7 +792,7 @@ pub fn paint_proof_mode_segmented<T, O>(
         label: Some(label), icon: None, selected: *mode == selected, state: *state,
     }).collect();
     let mut rects = vec![Rect::ZERO; items.len()];
-    SegmentedControl { class: CapyClass, rect, items: &items }.paint_linked(ctx, theme, false, |i, r, _| {
+    SegmentedControl { class: crate::CapySegmented::Flat, rect, items: &items }.paint(ctx, theme, |i, r, _| {
         if let Some(slot) = rects.get_mut(i) { *slot = r; }
     });
     rects
@@ -2279,6 +2279,28 @@ mod tests {
         let mut splice = asm.splice_target();
         comps.build_scene(&theme, [400.0, 400.0], 1.0, &mut splice);
         asm.list.commands
+    }
+
+    #[test]
+    fn proof_modes_use_separate_neutral_toggles_with_equal_label_weight() {
+        use layer_ui::ProofMode::{Off, Print};
+        let choices = [(Off, "Off".into(), Interaction::default()), (Print, "Print".into(), Interaction::default())];
+        for selected in [Off, Print] {
+            let theme = CapyTheme::dark_default();
+            let cmds = paint_with(|ctx, t| {
+                let rects = paint_proof_mode_segmented(ctx, t, Rect::new(8., 8., 226., 26.), &choices, selected);
+                assert!((rects[1].x - rects[0].max_x() - 3.).abs() < 0.01);
+                assert_eq!(rects[0].x, 8.);
+                assert_eq!(rects[1].max_x(), 234.);
+            });
+            let active = cmds.iter().find_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, fill, radii, .. } if *fill == theme.palette.native_control_fill.0 => Some((*rect, *radii)),
+                _ => None,
+            }).expect("selected proof toggle has the neutral control fill");
+            assert_eq!(active.1, Radii::uniform(theme.metrics.radius.control));
+            assert_eq!(active.0.x < 100., selected == Off);
+            assert_eq!(cmds.iter().filter(|cmd| matches!(cmd, DrawCmd::TextRun(run) if run.font_weight == 700.0)).count(), 2);
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub use color_shaders::{
 pub use icons::capy_icons;
 pub use theme::{
     CAPY_ICONS, CAPY_METRICS, CapyButton, CapyCheckbox, CapyClass,
-    CapyDialog, CapyMenuButton, CapyMetrics, CapyPalette, CapySeparator, CapySlider, CapySurface,
+    CapyDialog, CapyMenuButton, CapyMetrics, CapyPalette, CapySegmented, CapySeparator, CapySlider, CapySurface,
     CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, DRAWER_ANIM_DURATION_NS, UI_FONT_PX,
     bounds_to_rect, color_from_glass, color_from_hex, default_platform, metric_style_tag,
     platform_tag, rect_to_bounds, selected_if,
@@ -217,7 +217,7 @@ mod tests {
         assert_ne!(swapped.slider_style(CapySlider::Labeled, SurfaceTone::Opaque, Interaction::NONE).track_filled, dark.palette.accent);
         assert_ne!(swapped.toggle_style(CapyClass, SurfaceTone::Opaque, Interaction::SELECTED).track_fill, dark.palette.accent);
         assert_ne!(swapped.checkbox_style(CapyCheckbox::Standard, SurfaceTone::Opaque, Interaction::SELECTED).box_fill, dark.palette.accent);
-        assert_ne!(swapped.segmented_style(CapyClass, SurfaceTone::Opaque, Interaction::SELECTED).item_fill, dark.palette.accent);
+        assert_ne!(swapped.segmented_style(CapySegmented::Linked, SurfaceTone::Opaque, Interaction::SELECTED).item_fill, dark.palette.accent);
         assert_ne!(swapped.menu_button_style(CapyMenuButton::Standard, SurfaceTone::Opaque, Interaction::NONE).text_color, dark.palette.text);
         assert_ne!(swapped.text_input_style(CapyClass, SurfaceTone::Opaque, Interaction::FOCUSED).fill, dark.palette.text_input_fill);
         assert_ne!(swapped.tab_bar_style(CapyTabBar::Dock, SurfaceTone::Opaque, Interaction::SELECTED).tab_fill, dark.palette.surface);

@@ -87,29 +87,12 @@ impl<C: Copy> SegmentedControl<'_, C> {
         let gap = if options.linked { 0.0 } else { container.gap };
         let inner_w = (self.rect.width - container.pad * 2.0).max(0.0);
         let inner_h = (self.rect.height - container.pad * 2.0).max(0.0);
-        let (item_w, item_h) = if options.vertical {
-            let h = (inner_h - gap * count.saturating_sub(1) as f32).max(0.0) / count as f32;
-            (inner_w, h)
-        } else {
-            let w = (inner_w - gap * count.saturating_sub(1) as f32).max(0.0) / count as f32;
-            (w, inner_h)
-        };
+        let (extent, cross) = if options.vertical { (inner_h, inner_w) } else { (inner_w, inner_h) };
+        let grid = crate::Grid::new(count, cross).gap(gap, 0.);
         for (idx, item) in self.items.iter().enumerate() {
-            let r = if options.vertical {
-                Rect::new(
-                    self.rect.x + container.pad,
-                    self.rect.y + container.pad + idx as f32 * (item_h + gap),
-                    item_w,
-                    item_h,
-                )
-            } else {
-                Rect::new(
-                    self.rect.x + container.pad + idx as f32 * (item_w + gap),
-                    self.rect.y + container.pad,
-                    item_w,
-                    item_h,
-                )
-            };
+            let cell = grid.homogeneous_cell(extent, idx);
+            let local = if options.vertical { Rect::new(0., cell.x, cross, cell.width) } else { cell };
+            let r = local.translate(self.rect.x + container.pad, self.rect.y + container.pad);
             let state = item.state.with(Interaction::SELECTED, item.selected);
             let style = theme.segmented_style(self.class, ctx.tone, state);
             let radii = segment_radii(idx, count, style.item_radius, options);

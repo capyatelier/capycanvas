@@ -539,6 +539,9 @@ pub enum CapySlider {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CapySegmented { #[default] Linked, Flat }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CapyCheckbox {
     #[default]
     Standard,
@@ -987,27 +990,28 @@ impl CheckboxCatalog for CapyTheme {
 }
 
 impl SegmentedCatalog for CapyTheme {
-    type Class = CapyClass;
+    type Class = CapySegmented;
 
-    fn segmented_style(&self, _: Self::Class, tone: SurfaceTone, state: Interaction) -> SegmentedStyle {
+    fn segmented_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> SegmentedStyle {
         let (m, c) = (&self.metrics, &self.palette);
         let mut s = self.ctk_base().segmented_style(DefaultClass, tone, state);
         s.container_fill = Color::TRANSPARENT;
         s.container_border = Border::NONE;
         s.pad = 0.0;
-        s.gap = m.spacing.xs;
+        s.gap = if class == CapySegmented::Flat { m.spacing.separator + 2.0 } else { m.spacing.xs };
         s.item_radius = m.radius.control;
         s.focus_ring = self.focus_ring(state);
         if state.contains(Interaction::DISABLED) {
             s.item_fill = c.control_fill.with_alpha(0.25);
         } else if state.contains(Interaction::SELECTED) {
-            s.item_fill = self.state_tint(c.selection, state, 0.08, 0.16);
+            let selected = if class == CapySegmented::Flat { c.native_control_fill } else { c.selection };
+            s.item_fill = self.state_tint(selected, state, 0.08, 0.16);
             s.text_color = c.text;
         } else {
             s.item_fill = self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
             s.text_color = c.text;
         }
-        s.text = m.typography.body;
+        s.text = if class == CapySegmented::Flat { m.typography.header } else { m.typography.body };
         s
     }
 }
