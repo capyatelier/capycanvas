@@ -35,6 +35,7 @@ from parity_a11y import (
 ROOT = Path(__file__).resolve().parents[2]
 A11Y_HELPER = Path(__file__).with_name("parity_a11y.py")
 DEFAULT_FIXTURE = Path("/home/babymastodon/capy-bench/photos/capy-tier-12mp.jpg")
+CAPTURE_TMP_FALLBACK = Path("/mnt/localssd")
 DEFAULT_GPU_LOCK = Path("/mnt/localssd/capycanvas7-gpu-validation.lock")
 DEFAULT_SIZE = "1440x900"
 DEFAULT_SCALE = 1
@@ -720,15 +721,30 @@ def capture_font_reference(host, theme, width, height, scale, out_dir, executabl
                  native_test="native_parity_font_reference")
 
 
+def _short_capture_tmp(session_tmp, prefix):
+    max_bytes = 44
+    if len(os.fsencode(session_tmp.resolve())) <= max_bytes:
+        return None
+    requested = os.environ.get("TMPDIR")
+    if requested:
+        try:
+            base = Path(requested).resolve()
+            if not base.is_relative_to("/tmp") and len(os.fsencode(base / prefix)) < max_bytes:
+                candidate = Path(tempfile.mkdtemp(prefix=prefix, dir=base))
+                if len(os.fsencode(candidate)) <= max_bytes:
+                    return candidate
+                candidate.rmdir()
+        except (OSError, RuntimeError):
+            pass
+    if CAPTURE_TMP_FALLBACK.is_dir():
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=CAPTURE_TMP_FALLBACK))
+    return None
+
+
 def _capture_arm(host, theme, width, height, scale, states, fixture, capture_dir, session_dir,
                  executable, root, gpu_lock, use_lock, timeout_ms, run_id, reduced_motion,
                  native_test="native_parity_capture"):
     prepare_session_files(session_dir, theme, reduced_motion=reduced_motion)
-    runtime_tmp = session_dir / "tmp"
-    ephemeral_tmp = None
-    if len(str(runtime_tmp)) > 44 and Path("/mnt/localssd").is_dir():
-        ephemeral_tmp = Path(tempfile.mkdtemp(prefix=f"p-{host[0]}{theme[0]}-", dir="/mnt/localssd"))
-        runtime_tmp = ephemeral_tmp
     env = build_isolated_env(
         host=host,
         theme=theme,
@@ -744,6 +760,9 @@ def _capture_arm(host, theme, width, height, scale, states, fixture, capture_dir
         run_id=run_id,
         reduced_motion=reduced_motion,
     )
+    session_tmp = session_dir / "tmp"
+    ephemeral_tmp = _short_capture_tmp(session_tmp, f"p-{host[0]}{theme[0]}-")
+    runtime_tmp = ephemeral_tmp or session_tmp
     env["TMPDIR"] = str(runtime_tmp)
     platform_arg = "gtk" if host == "gtk" else "gpu-wayland"
     cmd = [

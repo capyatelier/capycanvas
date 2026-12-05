@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -33,6 +34,40 @@ class WorkspaceCaptures(unittest.TestCase):
 
     def inspect(self, name, host="gpu"):
         return parity.inspect_expected_cell(self.base, host, "light", name, expected_run_id="current")
+
+    def test_long_output_runs_and_cleans_up_in_explicit_short_tmpdir(self):
+        session = self.base / ("long-home-output-" * 3) / "session" / "gtk-light"
+        with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="px") as short_tmp:
+            def capture(cmd, *, env, **kwargs):
+                runtime = Path(env["TMPDIR"])
+                self.assertEqual(runtime.parent, Path(short_tmp))
+                self.assertLessEqual(len(os.fsencode(runtime)), 44)
+                self.assertEqual(runtime.stat().st_mode & 0o777, 0o700)
+                (runtime / "private-file").touch()
+                return parity.subprocess.CompletedProcess(cmd, 0)
+
+            with patch.dict(os.environ, TMPDIR=short_tmp), patch.object(parity, "build_isolated_env", return_value={}), \
+                    patch.object(parity.subprocess, "run", side_effect=capture), patch.object(parity, "cleanup_private_brokers") as clean:
+                parity._capture_arm("gtk", "light", 320, 200, 1, [parity.state_spec("paint-default")], None,
+                                    session.parent, session, self.base, self.base, None, False, 1000, "run-test", True)
+            clean.assert_called_once()
+            self.assertEqual(list(Path(short_tmp).iterdir()), [])
+
+    def test_short_socket_scratch_falls_back_for_unusable_long_and_system_tmp(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="px") as scratch:
+            base = Path(scratch)
+            unusable = base / "file"
+            unusable.touch()
+            long = base / ("é" * 17)
+            long.mkdir()
+            with patch.object(parity, "CAPTURE_TMP_FALLBACK", base):
+                for requested in (str(unusable), str(long), "/tmp", ""):
+                    with self.subTest(requested=requested), patch.dict(os.environ, TMPDIR=requested):
+                        tmp = parity._short_capture_tmp(base / ("long" * 12), "p-gl-")
+                        self.assertEqual(tmp.parent, base)
+                        self.assertLessEqual(len(os.fsencode(tmp)), 44)
+                        tmp.rmdir()
+                        self.assertIsNone(parity._short_capture_tmp(base / "tmp", "p-gl-"))
 
     def test_full_acquisition_uses_fresh_workspaces_and_keeps_the_in_scope_journeys(self):
         states = parity.resolve_states(parity.FULL_STATES)
