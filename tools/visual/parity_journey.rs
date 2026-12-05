@@ -107,7 +107,7 @@ impl Journey {
     }
 }
 
-fn center(r: Rect) -> [f64; 2] { [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5] }
+pub(crate) fn center(r: Rect) -> [f64; 2] { [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5] }
 
 #[allow(dead_code)]
 pub fn empty_rail_below_icons(rail_icon: Rect, panes: &[Rect], icons: &[Rect]) -> Option<Rect> {
@@ -137,7 +137,7 @@ pub fn value(helper: &Path, bus: &str, pid: u32) -> Option<f64> {
     query(helper, bus, pid, "brush-size-value", "value")?.first().copied()
 }
 
-fn click(perform: &mut impl FnMut(&[Event]), point: [f64; 2]) {
+pub(crate) fn click(perform: &mut impl FnMut(&[Event]), point: [f64; 2]) {
     perform(&[Event::Point(point), Event::Wait(100), Event::Button(true), Event::Wait(50), Event::Button(false), Event::Wait(300)]);
 }
 

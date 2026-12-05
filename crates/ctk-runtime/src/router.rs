@@ -413,11 +413,12 @@ impl InputRouter {
             PopupSlot::Menu => self.menu_generation = generation,
             PopupSlot::Tooltip => self.tooltip_generation = generation,
         }
-        if let Some(ps) = self.pointer_surface
-            && ps.slot == slot
-            && Some(ps.generation) != generation
-        {
+        let retired = |surface: PopupSurface| surface.slot == slot && Some(surface.generation) != generation;
+        if self.pointer_surface.is_some_and(retired) {
             self.pointer_surface = None;
+        }
+        if let Some((CaptureTarget::Popup(surface), _)) = self.pointer_capture && retired(surface) {
+            self.pointer_capture = None;
         }
     }
 
@@ -1823,6 +1824,43 @@ mod tests {
         };
         assert_eq!(seq2, ui_seq2);
         assert!(f.comp_rx.try_recv().is_err() && f.ui_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn retiring_a_popup_during_button_down_preserves_the_next_click() {
+        for (next, late_up) in [(None, false), (None, true), (Some(22), false)] {
+            let mut f = RouterFixture::new();
+            let menu = |generation| PopupSurface { slot: PopupSlot::Menu, generation };
+            let enter = |surface| RouterInput::PointerEnter { surface, position_logical: [250.0, 80.0] };
+            let button = |pressed, ns| RouterInput::PointerButton {
+                button: MouseButton::Primary, pressed, scale: 1.0, modifiers: KeyModifiers::default(),
+                press_grant: None, time: InputTimestamp::same(ns),
+            };
+            f.router.set_popup_generation(PopupSlot::Menu, Some(21));
+            f.send(enter(Some(menu(21))));
+            f.send(button(true, 1));
+            assert!(f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::PopupPointerClick { generation: 21, .. })));
+            f.router.set_popup_generation(PopupSlot::Tooltip, None);
+            f.router.set_popup_generation(PopupSlot::Menu, Some(21));
+            assert!(f.router.has_pointer_capture());
+
+            f.router.set_popup_generation(PopupSlot::Menu, next);
+            f.send(enter(next.map(menu)));
+            if late_up {
+                f.send(button(false, 2));
+                assert!(!f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Up, .. })));
+            }
+            f.send(button(true, 3));
+            if let Some(generation) = next {
+                assert!(f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::PopupPointerClick { generation: g, .. } if g == generation)));
+            } else {
+                assert!(f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })));
+                f.router.set_popup_generation(PopupSlot::Menu, None);
+                assert!(f.router.pointer_captured_by_ui());
+            }
+            f.send(button(false, 4));
+            assert!(!f.router.has_pointer_capture());
+        }
     }
 
     #[test]

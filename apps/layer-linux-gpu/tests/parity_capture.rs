@@ -311,35 +311,25 @@ fn inventory_report_preserves_measured_bounds_and_element_labels() {
     }));
 }
 
-#[test]
-#[ignore = "private Wayland display parity capture; invoke via tools/visual/parity.py"]
-fn native_parity_capture() {
+fn with_native_workspace(run: impl FnOnce(&CaptureContext<'_>, &mut RemoteInput, [u32; 2])) {
     let wayland = std::env::var("WAYLAND_DISPLAY").expect("WAYLAND_DISPLAY");
     assert!(wayland.starts_with("layer-bench-"), "expected isolated layer-bench-* display");
     let out_dir = PathBuf::from(
-        std::env::var_os("LAYER_NATIVE_CAPTURE_DIR").expect("LAYER_NATIVE_CAPTURE_DIR"),
+        std::env::var_os("LAYER_NATIVE_CAPTURE_DIR").or_else(|| std::env::var_os("LAYER_NATIVE_INPUT_DIR")).expect("private native fixture directory"),
     );
     std::fs::create_dir_all(&out_dir).expect("create capture dir");
 
     let run_id = std::env::var("CAPY_PARITY_RUN_ID").unwrap_or_default();
-    let theme_str = std::env::var("CAPY_PARITY_THEME").unwrap_or_else(|_| "light".into());
+    let theme_str = std::env::var("CAPY_PARITY_THEME").or_else(|_| std::env::var("CAPY_NATIVE_TEST_THEME")).unwrap_or_else(|_| "light".into());
     let theme = if theme_str == "dark" { Theme::Dark } else { Theme::Light };
     let reduced_motion = parse_env_bool("CAPY_PARITY_REDUCED_MOTION", true);
     let size = parse_size(
         &std::env::var("CAPY_PARITY_SIZE").unwrap_or_else(|_| "1280x800".into()),
     );
-    let states_raw = std::env::var("CAPY_PARITY_STATES")
-        .unwrap_or_else(|_| "default,hovered,pressed,blend-menu-open,rename-editor".into());
-    let states: Vec<String> = states_raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
     let fixture = std::env::var("CAPY_PARITY_FIXTURE").unwrap_or_else(|_| "none".into());
-    let a11y_helper = PathBuf::from(
-        std::env::var_os("CAPY_PARITY_A11Y_HELPER").expect("CAPY_PARITY_A11Y_HELPER"),
-    );
+    let a11y_helper = std::env::var_os("CAPY_PARITY_A11Y_HELPER").map(PathBuf::from).unwrap_or_else(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/visual/parity_a11y.py")
+    });
 
     let mut guards = parity_journey::ChildGuard::default();
     let bus_addr = parity_journey::enable_atspi(&mut guards, &a11y_helper);
@@ -401,16 +391,58 @@ fn native_parity_capture() {
         brush_preset: &brush_preset,
     };
 
+    run(&ctx, &mut input, size);
+
+    app.close();
+    InputDriver::finish(&input);
+}
+
+impl CaptureContext<'_> {
+    fn a11y_rect(&self, kind: &str) -> Option<[f64; 4]> {
+        parity_journey::rect(self.helper, self.bus_addr, std::process::id(), kind)
+    }
+}
+
+fn empty_layers_rail(ctx: &CaptureContext<'_>) -> Option<[f64; 4]> {
+    let rail = ctx.a11y_rect("rail:Layers")?;
+    let viewport = ctx.app.shared.ui.presented_hits().viewport?;
+    let cx = (rail[0] + rail[2] * 0.5) as f32;
+    let start = (rail[1] + rail[3]) as u32 + 4;
+    let points: Vec<_> = (start..viewport.height as u32).step_by(24)
+        .map(|y| [cx, y as f32]).collect();
+    let hits = ctx.app.query_hits(points.clone());
+    points.into_iter().zip(hits).find_map(|(point, hit)| {
+        hit.is_some_and(|h| h.contains("CollapsedColumnBody"))
+            .then_some([f64::from(point[0]) - 0.5, f64::from(point[1]) - 0.5, 1.0, 1.0])
+    })
+}
+
+#[test]
+#[ignore = "private Wayland display parity capture; invoke via tools/visual/parity.py"]
+fn native_parity_capture() {
+    with_native_workspace(capture_states);
+}
+
+fn capture_states(ctx: &CaptureContext<'_>, input: &mut RemoteInput, size: [u32; 2]) {
+    let app = ctx.app;
+    let states_raw = std::env::var("CAPY_PARITY_STATES")
+        .unwrap_or_else(|_| "default,hovered,pressed,blend-menu-open,rename-editor".into());
+    let states: Vec<String> = states_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
     for state in &states {
         match state.as_str() {
             "default" => {
-                move_neutral(&app, &mut input);
+                move_neutral(app, input);
                 let layers_rect = app
                     .query_inventory()
                     .and_then(|i| i.panels.get("Layers").map(|p| p.rect));
                 capture_and_record(
-                    &ctx,
-                    &mut input,
+                    ctx,
+                    input,
                     &StateCapture {
                         state,
                         opener_rect: None,
@@ -428,14 +460,14 @@ fn native_parity_capture() {
             }
             "hovered" | "hovered-layer-row" => {
                 let target = if state == "hovered" {
-                    find_layers_blend_rect(&app).map(|r| (r, "Layer blend mode"))
+                    find_layers_blend_rect(app).map(|r| (r, "Layer blend mode"))
                 } else {
-                    active_layer_rect(&app, &a11y_helper, &bus_addr, "row").map(|r| (r, "Active layer row"))
+                    active_layer_rect(app, ctx.helper, ctx.bus_addr, "row").map(|r| (r, "Active layer row"))
                 };
                 if let Some((rect, name)) = target {
                     let pt = center(rect);
                     InputDriver::perform(
-                        &mut input,
+                        input,
                         &[
                             DriverInput::PointerMove { point: pt },
                             DriverInput::WaitMs { ms: 180 },
@@ -443,8 +475,8 @@ fn native_parity_capture() {
                     );
                     app.sync_ui();
                     capture_and_record(
-                        &ctx,
-                        &mut input,
+                        ctx,
+                        input,
                         &StateCapture {
                             state,
                             opener_rect: None,
@@ -459,11 +491,11 @@ fn native_parity_capture() {
                             status: "captured",
                         },
                     );
-                    move_neutral(&app, &mut input);
+                    move_neutral(app, input);
                 } else {
                     capture_and_record(
-                        &ctx,
-                        &mut input,
+                        ctx,
+                        input,
                         &StateCapture {
                             state,
                             opener_rect: None,
@@ -482,14 +514,14 @@ fn native_parity_capture() {
             }
             "pressed" | "pressed-layer-row" => {
                 let target = if state == "pressed" {
-                    find_layers_blend_rect(&app).map(|r| (r, "Layer blend mode"))
+                    find_layers_blend_rect(app).map(|r| (r, "Layer blend mode"))
                 } else {
-                    active_layer_rect(&app, &a11y_helper, &bus_addr, "row").map(|r| (r, "Active layer row"))
+                    active_layer_rect(app, ctx.helper, ctx.bus_addr, "row").map(|r| (r, "Active layer row"))
                 };
                 if let Some((rect, name)) = target {
                     let pt = center(rect);
                     InputDriver::perform(
-                        &mut input,
+                        input,
                         &[
                             DriverInput::PointerMove { point: pt },
                             DriverInput::WaitMs { ms: 140 },
@@ -505,8 +537,8 @@ fn native_parity_capture() {
                         ("skipped", "popup mapped during held press; expected held button")
                     };
                     capture_and_record(
-                        &ctx,
-                        &mut input,
+                        ctx,
+                        input,
                         &StateCapture {
                             state,
                             opener_rect: None,
@@ -522,7 +554,7 @@ fn native_parity_capture() {
                         },
                     );
                     InputDriver::perform(
-                        &mut input,
+                        input,
                         &[
                             DriverInput::PointerButton { down: false },
                             DriverInput::WaitMs { ms: 100 },
@@ -530,14 +562,14 @@ fn native_parity_capture() {
                     );
                     app.sync_ui();
                     if app.menu_popup_mapped() {
-                        tap_escape(&mut input);
+                        tap_escape(input);
                     }
-                    quiet(&app);
-                    move_neutral(&app, &mut input);
+                    quiet(app);
+                    move_neutral(app, input);
                 } else {
                     capture_and_record(
-                        &ctx,
-                        &mut input,
+                        ctx,
+                        input,
                         &StateCapture {
                             state,
                             opener_rect: None,
@@ -555,10 +587,10 @@ fn native_parity_capture() {
                 }
             }
             "blend-menu-open" => {
-                if let Some(opener_rect) = find_layers_blend_rect(&app) {
+                if let Some(opener_rect) = find_layers_blend_rect(app) {
                     let pt = center(opener_rect);
                     InputDriver::perform(
-                        &mut input,
+                        input,
                         &[
                             DriverInput::PointerMove { point: pt },
                             DriverInput::PointerButton { down: true },
@@ -567,15 +599,15 @@ fn native_parity_capture() {
                             DriverInput::WaitMs { ms: 260 },
                         ],
                     );
-                    let popup_rect = wait_for_mapped_popup(&app);
+                    let popup_rect = wait_for_mapped_popup(app);
                     let (status, step) = if popup_rect.is_some() {
                         ("captured", "verified mapped blend popup menu after clicking opener")
                     } else {
                         ("skipped", "Layers blend selector did not map popup menu")
                     };
                     capture_and_record(
-                        &ctx,
-                        &mut input,
+                        ctx,
+                        input,
                         &StateCapture {
                             state,
                             opener_rect: Some(opener_rect),
@@ -590,13 +622,13 @@ fn native_parity_capture() {
                             status,
                         },
                     );
-                    tap_escape(&mut input);
-                    quiet(&app);
-                    move_neutral(&app, &mut input);
+                    tap_escape(input);
+                    quiet(app);
+                    move_neutral(app, input);
                 } else {
                     capture_and_record(
-                        &ctx,
-                        &mut input,
+                        ctx,
+                        input,
                         &StateCapture {
                             state,
                             opener_rect: None,
@@ -614,13 +646,13 @@ fn native_parity_capture() {
                 }
             }
             "rename-editor" => {
-                let label_rect = active_layer_rect(&app, &a11y_helper, &bus_addr, "name");
+                let label_rect = active_layer_rect(app, ctx.helper, ctx.bus_addr, "name");
                 let mut pt = None;
                 if let Some(rect) = label_rect {
                     let p = center(rect);
                     pt = Some(p);
                     InputDriver::perform(
-                        &mut input,
+                        input,
                         &[
                             DriverInput::PointerMove { point: p },
                             DriverInput::PointerButton { down: true },
@@ -635,7 +667,7 @@ fn native_parity_capture() {
                     );
                 }
                 let (rename_rect, focused, editable) =
-                    wait_for_rename_editor(&app, &a11y_helper, &bus_addr);
+                    wait_for_rename_editor(app, ctx.helper, ctx.bus_addr);
                 let active = rename_rect.is_some() && focused && editable;
                 let (status, step) = if active {
                     ("captured", "verified focused editable inline rename entry")
@@ -643,8 +675,8 @@ fn native_parity_capture() {
                     ("skipped", "focused editable inline rename entry did not open")
                 };
                 capture_and_record(
-                    &ctx,
-                    &mut input,
+                    ctx,
+                    input,
                     &StateCapture {
                         state,
                         opener_rect: label_rect,
@@ -659,12 +691,12 @@ fn native_parity_capture() {
                         status,
                     },
                 );
-                tap_escape(&mut input);
-                quiet(&app);
-                move_neutral(&app, &mut input);
+                tap_escape(input);
+                quiet(app);
+                move_neutral(app, input);
             }
             other => {
-                let query = |kind: &str| parity_journey::rect(&a11y_helper, &bus_addr, std::process::id(), kind);
+                let query = |kind: &str| ctx.a11y_rect(kind);
                 let native = |target| app.target_rect(target).map(|r| r.map(f64::from));
                 let locate = |kind: &str| match kind {
                     "dock-right-edge" => native(TargetQuery::RightColumnEdge),
@@ -683,19 +715,7 @@ fn native_parity_capture() {
                         let bubble = snapshot.bubbles.iter().find(|b| b.view.preview == Some(DefaultBrushPreset::GPen as u32))?;
                         query(&format!("author-id:bubble-{}", bubble.view.id)).and_then(|_| native(TargetQuery::Bubble(bubble.view.id)))
                     },
-                    "rail-empty:Layers" => {
-                        let rail = query("rail:Layers")?;
-                        let viewport = app.shared.ui.presented_hits().viewport?;
-                        let cx = (rail[0] + rail[2] * 0.5) as f32;
-                        let start = (rail[1] + rail[3]) as u32 + 4;
-                        let points: Vec<_> = (start..viewport.height as u32).step_by(24)
-                            .map(|y| [cx, y as f32]).collect();
-                        let hits = app.query_hits(points.clone());
-                        points.into_iter().zip(hits).find_map(|(point, hit)| {
-                            hit.is_some_and(|h| h.contains("CollapsedColumnBody"))
-                                .then_some([f64::from(point[0]) - 0.5, f64::from(point[1]) - 0.5, 1.0, 1.0])
-                        })
-                    },
+                    "rail-empty:Layers" => empty_layers_rail(ctx),
                     "native-drawer" => {
                         let snapshot = app.shared.model.snapshot.load_full();
                         let snapshot = snapshot.as_ref().as_ref()?;
@@ -725,23 +745,61 @@ fn native_parity_capture() {
                 let private_input = input.dir.clone();
                 let journey = parity_journey::run(other, neutral, locate,
                     || app.query_owner().ok().map(|q| f64::from(q.active_brush_diameter)),
-                    |kind| kind == "open-second" && parity_journey::second_fixture(&fixture, &private_input).is_some_and(|path| app.open_photo(path).is_ok()),
-                    |events| perform_journey(&mut input, events))
+                    |kind| kind == "open-second" && parity_journey::second_fixture(ctx.fixture, &private_input).is_some_and(|path| app.open_photo(path).is_ok()),
+                    |events| perform_journey(input, events))
                     .unwrap_or_else(|| panic!("Unsupported parity capture state for GPU driver: {other}"));
                 let motion_observed = app.shared.model.snapshot.load_full().as_ref().as_ref().map(|snapshot| snapshot.settings.reduced_motion);
-                capture_and_record(&ctx, &mut input, &StateCapture {
+                capture_and_record(ctx, input, &StateCapture {
                     state, opener_rect: journey.opener.map(|r| r.map(|v| v as f32)), popup_rect: journey.popup.map(|r| r.map(|v| v as f32)),
                     rename_rect: None, target_rect: journey.target.map(|r| r.map(|v| v as f32)), target_name: Some(state), point: journey.point,
                     rename_focused: None, rename_editable: None,
                     step: if journey.observed { "native journey observed" } else { "required native observation unavailable" }, status: "captured",
                 });
-                journey.finish(|events| perform_journey(&mut input, events));
+                journey.finish(|events| perform_journey(input, events));
                 let restored = journey.before_value.and_then(|_| app.query_owner().ok().map(|q| f64::from(q.active_brush_diameter)));
-                journey.write_observation(&out_dir, state, motion_observed, restored);
+                journey.write_observation(ctx.out_dir, state, motion_observed, restored);
             }
         }
     }
+}
 
-    app.close();
-    InputDriver::finish(&input);
+#[test]
+#[ignore = "private Wayland display and AT-SPI; workspace-motion.sh gpu-wayland --native-test=native_collapsed_rail_drawer"]
+fn native_collapsed_rail_drawer() {
+    with_native_workspace(|ctx, input, _| {
+        use parity_journey::{center, Event::{Point, Secondary, Wait}};
+        let app = ctx.app;
+        let layers_rail = ctx.a11y_rect("rail:Layers").expect("Layers rail");
+        let rail_center = center(layers_rail);
+        let click = |input: &mut RemoteInput, point| parity_journey::click(&mut |events| perform_journey(input, events), point);
+        let snap = || app.shared.model.snapshot.load_full().as_ref().clone().expect("workspace snapshot");
+        let initial = snap();
+        let layout = &initial.layout.workspace.layout;
+        let group = layout.panel_group(Panel::Layers).expect("Layers group");
+        let column = layout.collapsed_column_for_group(group).expect("collapsed Layers column");
+        assert!(!layout.column_stack(column).drawers);
+        assert!(app.target_rect(TargetQuery::LayersList).is_some(), "expected projected Layers panel");
+        click(input, rail_center);
+        assert!(app.target_rect(TargetQuery::LayersList).is_none(), "Layers rail did not close the projected panel");
+
+        let empty = empty_layers_rail(ctx).expect("empty collapsed rail");
+        perform_journey(input, &[Point(center(empty)), Secondary(true), Wait(50), Secondary(false), Wait(300)]);
+        let option = ctx.a11y_rect("drawer-setting-off").expect("unchecked Open individual panels menu item");
+        assert!(app.menu_popup_mapped(), "column context popup did not map");
+        click(input, center(option));
+        assert!(snap().layout.workspace.layout.column_stack(column).drawers, "native option click did not enable individual panels");
+        assert!(!app.menu_popup_mapped(), "column context popup remained mapped");
+        click(input, rail_center);
+        assert!(snap().customization.column_drawers.iter().any(|d| matches!(d.anchor,
+            layer_ui::DrawerAnchor::Column { group: g, origin: Panel::Layers, .. } if g == group)),
+            "first rail click after the native popup did not open the Layers drawer");
+        let drawer_node = format!("author-id:column-drawer-{group}");
+        assert!(ctx.a11y_rect(&drawer_node).is_some(), "open Layers drawer has no accessible bounds");
+        assert!(app.target_rect(TargetQuery::DrawerGrip(Panel::Layers)).is_some(), "opened drawer has no grip");
+        tap_escape(input);
+        assert!(app.target_rect(TargetQuery::Drawer).is_none() && app.target_rect(TargetQuery::DrawerGrip(Panel::Layers)).is_none(),
+            "Escape left the drawer visible");
+        assert!(snap().customization.column_drawers.is_empty(), "Escape left the drawer open");
+        assert!(ctx.a11y_rect(&drawer_node).is_none(), "Escape left the drawer accessible");
+    });
 }
