@@ -20,7 +20,7 @@ The renderer implements these bounded kinds of state:
 | --- | --- | --- | --- |
 | Stroke coverage | two sparse R32Float 256×256 pages per touched color page | keyed to layer + stroke ID | uniform accumulation |
 | Starting paint | one immutable sparse RGBA page per touched color page | keyed to layer + stroke ID | partial-opacity pointwise paint, erase and retouch |
-| Watercolor wash | per-layer atlas of 64×64-cell slots: f32 water, pigment, flow, deposit, dry-tooth coverage and hold, extent words, links, paper, coarse momentum grid and per-stroke GPU brush records | from its first dab until the capture that ends it is backed | simulated flow, written into the layer's pages |
+| Watercolor wash | per-layer atlas of 64×64-cell slots: f32 water, pigment, flow, deposit, dry-tooth coverage and hold, packed contact coverage for the sixteen pixels in a cell, extent words, links, paper, coarse momentum grid and per-stroke GPU brush records | from its first dab until the capture that ends it is backed | simulated flow, written into the layer's pages |
 | Watercolor wetness | one sparse R32Float surface per saved page; saved as U8/U16 tiles | persistent until merge | material identity and live edges of saved watercolor layers |
 | Wet brush reservoir | two 64×64 RGBA32Float textures | active wet stroke; reused | spatial carried RGB + paint amount for oils/gouache |
 
@@ -116,17 +116,26 @@ starting wetness sample. Each accepted contact advances bent teardrop/shaped-tip
 kinematics (Pointed round, Flat, Mop, Rigger or Filbert) from position, pressure,
 sample interval and tilt, exchanges water and pigment against the frame-opening
 reservoir with bristle character, dry-paper tooth, free-film/halo lift and tip
-exchange, accumulates Q48.16 deltas that settle into the brush record once per
-frame, applies rework ridge flux and six-track hair shear, and feeds coarse
-momentum forcing. On pen-up (open-to-closed transition), a dwell-gated lift bead
+exchange, applies rework ridge flux and six-track hair shear, and feeds coarse
+momentum forcing. Each inject accounts for clean paint and picked-up pigment
+separately in each colour channel. After a moving tip lays extra film, the next
+input frame reads the remaining brush load even if the paper clock skips a
+tick. An advancing wash or a lift can exchange pigment between the belly and tip, up to their
+equilibrium concentrations. On pen-up, a dwell-gated lift bead
 transfers capped excess water and pigment from the remaining belly load. The
 wash keeps flowing, spreading and drying after pen-up. It keeps each 256×256
 tile it reaches as a slot of 64×64 cells, 4×4 pixels each, in the layer's atlas:
 water moves by a coarse momentum advector plus a five-direction two-rate lattice
 Boltzmann flow whose links the layer's Paper blocks, an extent mask grows into
 wet cells 15 times a second of paper time, and wet/dry coverage with dry-brush
-tooth shapes the baked edge. The selection closes the links of the cells it
-excludes. The wash steps on a fixed 60 Hz clock of paper time (at most two steps
+tooth shapes the baked edge. Positive film transfer depends on both contact
+time and distance travelled across the brush footprint. For fine marks, the
+bake distributes pigment over the individual document pixels the tip touched.
+The paper edge takes over when the brush spans the spread filter and the
+contact is at least two paper cells across. A change to a partially covered
+cell can show up to sixteen
+times as strongly in one of those pixels. The refresh threshold accounts for
+that. The selection closes the links of the cells it excludes. The wash steps on a fixed 60 Hz clock of paper time (at most two steps
 a frame) paced by measured GPU tile cost; coarse momentum demotes cleanly to
 lattice-only between strokes when full steps exceed frame budget. It freezes
 once its wettest cell has stayed settled for half a second of paper time, or

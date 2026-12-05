@@ -1134,8 +1134,8 @@ fn watercolor_presets_settle_into_the_paint_a_fresh_renderer_shows_through_undo_
         let pigmented=layer_core::default_brush(preset).wet_mix.dilution<1.;
         assert_eq!(max_error(&display_pixels(engine.backend()),&before)>0.,pigmented,"{preset:?} paints a mark only with pigment");
         let deadline=std::time::Instant::now()+crate::READBACK_TIMEOUT;
-        while engine.is_wet() {
-            assert!(std::time::Instant::now()<deadline,"{preset:?} settles into stored paint");
+        while engine.is_wet() || engine.wet_refresh_pending() {
+            assert!(std::time::Instant::now()<deadline,"{preset:?} captures its settled paint before history navigation");
             std::thread::sleep(std::time::Duration::from_millis(5));
             settle_engine(&mut engine,&mut clock);
         }

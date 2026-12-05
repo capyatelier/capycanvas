@@ -21,6 +21,7 @@ const RATE_FRAMES: u32 = 8;
 const TIMED_FRAMES: usize = 8;
 const STEP_SAMPLE_INTERVAL: u64 = 8;
 const EMA_ALPHA: f64 = 0.25;
+const DWELL_RADIUS_CELLS: f32 = 1.;
 const DWELL_FULL_SECONDS: f32 = 0.05;
 const DEFAULT_SAMPLE_DT: f32 = 1.0 / 240.0;
 pub(crate) const PAGE_BYTES: u64 = (TILE_PIXELS * TILE_PIXELS * 16) as u64;
@@ -81,7 +82,9 @@ pub(crate) struct StrokeRecord {
     pub ridge_k: f32,
     pub shear_k: f32,
     last_tip: Option<[f32; 2]>,
+    film_frame: Option<u64>,
     velocity: [f32; 2],
+    untimed_motion: [f32; 2],
     last_drag: Option<CoarseForce>,
     bend: [f32; 2],
     axis: [f32; 2],
@@ -104,7 +107,9 @@ impl StrokeRecord {
         let cap_factor = style.transport.as_ref().map_or(1.0, |t| t.capacity).max(0.01);
         let pull_scale = style.transport.as_ref().map_or(1.0, |t| t.pull_scale);
         let pull = ((0.6 + 1.8 * style.wet_mix.pull) * pull_scale).max(0.0);
-        let capacity = 90.0 * r_cells * r_cells * cap_factor;
+        const ROUND_WASH_RADIUS: f32 = 8.0;
+        let capillary_length = ROUND_WASH_RADIUS * (1.0 - r_cells / ROUND_WASH_RADIUS).max(0.0).powi(2);
+        let capacity = 90.0 * r_cells * (r_cells + capillary_length) * cap_factor;
         let wb = water_load.min(1.05) * capacity;
         let vt = 3.0 * r_cells * r_cells;
         let sharpness = 1.5 + 2.5 * first_dab.hardness.clamp(0.0, 1.0);
@@ -151,7 +156,9 @@ impl StrokeRecord {
             ridge_k,
             shear_k,
             last_tip: None,
+            film_frame: None,
             velocity: [0.0; 2],
+            untimed_motion: [0.0; 2],
             last_drag: None,
             bend: [0.0; 2],
             axis: [1.0, 0.0],
@@ -180,10 +187,12 @@ impl StrokeRecord {
             Some(last) => [tip[0] - last[0], tip[1] - last[1]],
             None => [dab.motion[0] / CELL_PIXELS as f32, dab.motion[1] / CELL_PIXELS as f32],
         };
+        self.last_tip = Some(tip);
+        let sweep = if first_pose { [0.; 2] } else { dab.motion.map(|v| v / CELL_PIXELS as f32) };
+        for (pending, distance) in self.untimed_motion.iter_mut().zip(disp) { *pending += distance; }
         if dt_samples > 0.0 {
-            self.last_tip = Some(tip);
             let v_alpha = 1.0 - 0.6_f32.powf(dt_samples);
-            for (velocity, distance) in self.velocity.iter_mut().zip(disp) {
+            for (velocity, distance) in self.velocity.iter_mut().zip(std::mem::take(&mut self.untimed_motion)) {
                 *velocity += v_alpha * (distance / dt_samples - *velocity);
             }
         }
@@ -231,13 +240,12 @@ impl StrokeRecord {
 
         let reset_anchor = match self.anchor {
             None => true,
-            Some(anchor) => (tip[0] - anchor[0]).hypot(tip[1] - anchor[1]) > 0.5 * self.r_cells,
+            Some(anchor) => (tip[0] - anchor[0]).hypot(tip[1] - anchor[1]) > DWELL_RADIUS_CELLS,
         };
         if reset_anchor {
             self.anchor = Some(tip);
             self.dwell_s = 0.0;
-        }
-        if p >= self.p_prev {
+        } else if p >= self.p_prev {
             self.dwell_s += p * dt_s;
         }
         self.p_prev = p;
@@ -266,11 +274,27 @@ impl StrokeRecord {
             3 => shift + (0.8 + 1.2 * bump_scale) * self.r_cells + 1.0,
             _ => shift + 1.1 * self.r_cells * bump_scale + 1.0,
         };
+        let distance = sweep[0].hypot(sweep[1]);
         let contact_reach_cells = tip_r.max(ridge_r);
         let reach_cells = contact_reach_cells.max(suction_r);
         let rlen = dab.rotation[0].hypot(dab.rotation[1]);
         let chisel = if rlen > 1e-6 { [dab.rotation[0] / rlen, dab.rotation[1] / rlen] } else { [1.0, 0.0] };
-        let flat_angle = chisel[1].atan2(chisel[0]);
+        let r = self.r_cells;
+        let (axis, front, half_width, power) = match self.tip_shape {
+            1 => (chisel, 1.3 * r * (0.6 + 0.4 * p), 0.28 * r * (0.6 + 0.6 * p), 4.0),
+            2 => (self.axis, 1.35 * r * (0.7 + 0.3 * p), 1.35 * r * (0.7 + 0.3 * p), 2.0),
+            3 => (self.axis, (1.2 * r).max(0.5), 0.35 * r * (0.5 + 0.5 * p), 2.0),
+            4 => (chisel, 1.1 * r * (0.6 + 0.4 * p), 0.45 * r * (0.6 + 0.6 * p), 2.5),
+            _ => (self.axis, 0.85 * rb, rb, 2.0),
+        };
+        let mut release_exposure = dt_samples;
+        if distance > 0.0 {
+            let back = if self.tip_shape == 0 { lp } else { front };
+            let longitudinal = (sweep[0] * axis[0] + sweep[1] * axis[1]).abs() / distance;
+            let lateral = ((sweep[1] * axis[0] - sweep[0] * axis[1]).abs() / (distance * half_width.max(0.25))).powf(power);
+            let radius = |length: f32| ((longitudinal / length.max(0.25)).powf(power) + lateral).powf(-1.0 / power);
+            release_exposure = release_exposure.max(8.0 * distance / (radius(front) + radius(back)));
+        }
         let exchange_rate = 0.12 * dab.flow / 0.54;
         let gpu_dab = Dab {
             centre,
@@ -284,14 +308,15 @@ impl StrokeRecord {
             speed,
             travel: self.travel,
             turn_bias: self.turn_bias,
-            flat_angle,
-            dp,
+            sweep,
+            release_exposure: if dp < 0.0 { -release_exposure } else { release_exposure },
             p_prev: self.peak,
             exchange_rate,
             exposure: dt_samples,
             chisel,
             reach_cells,
             contact_reach_cells,
+            native_contact: half_width < 1.0 || (self.r_cells < 4.0 && half_width < 3.0),
             absorbance,
         };
         Some((gpu_dab, force))
@@ -361,16 +386,25 @@ pub(crate) fn dab_support_tiles(
         let t_margin = if dab.speed > 1e-3 { transport_cells } else { 0.0 };
         let radius = (base_r + t_margin) * CELL_PIXELS as f32;
         let reach = radius + expand_px;
-        let span = |c: f32, n: u32| {
-            let [first, last] = [c - reach, c + reach].map(|v| (v / side).floor());
-            first.max(0.) as u32..(last + 1.).clamp(0., n as f32) as u32
+        let sweep = dab.sweep.map(|v| v * CELL_PIXELS as f32);
+        let span = |a: f32, b: f32, n: u32| {
+            let first = ((a.min(b) - reach) / side).floor().max(0.) as u32;
+            let end = (((a.max(b) + reach) / side).floor() + 1.).clamp(0., n as f32) as u32;
+            first..end
         };
-        let [columns, rows] = [span(center[0], tiles[0]), span(center[1], tiles[1])];
-        for y in rows {
-            for x in columns.clone() {
-                if tile_hits_circle([x, y], center, radius, expand_px) {
-                    out.insert([x, y]);
-                }
+        for y in span(center[1], center[1] - sweep[1], tiles[1]) {
+            let (mut t0, mut t1) = (0., 1.);
+            if sweep[1] != 0. {
+                let a = (center[1] - (y as f32 * side - reach)) / sweep[1];
+                let b = (center[1] - ((y + 1) as f32 * side + reach)) / sweep[1];
+                t0 = a.min(b).clamp(0., 1.);
+                t1 = a.max(b).clamp(0., 1.);
+            }
+            let midpoint = 0.5 * (t0 + t1);
+            let mid = [center[0] - midpoint * sweep[0], center[1] - midpoint * sweep[1]];
+            let cover_radius = radius + 0.5 * (t1 - t0) * sweep[0].hypot(sweep[1]);
+            for x in span(center[0] - t0 * sweep[0], center[0] - t1 * sweep[0], tiles[0]) {
+                if tile_hits_circle([x, y], mid, cover_radius, expand_px) { out.insert([x, y]); }
             }
         }
     }
@@ -436,7 +470,7 @@ pub(crate) struct Plan {
 struct Sample { ticket: u64, paper: u64, epoch: u64, steps: u64, taken: u64, slots: Arc<[(u32, [u32; 2], u32)]>, words: Option<Option<(Arc<[u32]>, bool)>> }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub(crate) struct Written { pub projection: u64, since: u64, drift: f32, peak: Option<f32>, frame: u64, due: Option<u64> }
+pub(crate) struct Written { pub projection: u64, since: u64, drift: f32, peak: Option<f32>, frame: u64, due: Option<u64>, native_contact: bool }
 
 #[derive(Clone)]
 pub(crate) struct WetTarget {
@@ -520,6 +554,7 @@ impl WetTarget {
         if steps <= written.since { return None; }
         let Some(peak) = written.peak else { return Some(f32::INFINITY) };
         let lag = written.drift + steps.saturating_sub(written.since.max(self.observed)) as f32 * peak;
+        let lag = if written.native_contact { lag * (CELL_PIXELS * CELL_PIXELS) as f32 } else { lag };
         (lag >= EPSILON || written.due.is_some() || written.drift > 0. && frame.saturating_sub(written.frame) >= STALEST).then_some(lag)
     }
     pub(crate) fn overdue(&self, tile: [u32; 2], frame: u64) -> Option<u64> {
@@ -1289,8 +1324,8 @@ impl Wet {
         self.writes += 1;
         let frame = self.frames;
         let Some(wet) = self.stepping_mut(target) else { return };
-        let peak = wet.written.get(&tile).and_then(|written| written.peak);
-        wet.written.insert(tile, Written { projection: wet.projection, since: wet.stepped, drift: 0., peak, frame, due: None });
+        let written = wet.written.entry(tile).or_default();
+        *written = Written { projection: wet.projection, since: wet.stepped, drift: 0., frame, due: None, ..*written };
         wet.fresh.remove(&tile);
     }
     pub(crate) fn note_due(&mut self, target: SourceTarget) {
@@ -1556,6 +1591,7 @@ impl Wet {
             if timed { self.end_early_coarse(encoder); }
         }
         let mut any_mutated = false;
+        let frame = self.frames;
         {
             let wet = self.state.targets.get_mut(&target).unwrap();
             let grid = wet.tiles();
@@ -1571,9 +1607,19 @@ impl Wet {
                 if let Some((stroke_id, gpu_dabs)) = pending.take()
                     && !gpu_dabs.is_empty()
                 {
-                    let stroke = &wet.strokes[&stroke_id];
+                    let stroke = wet.strokes.get_mut(&stroke_id).unwrap();
+                    if stroke.film_frame.is_some_and(|last| last != frame) {
+                        wet.layer.refresh_brush_opening(encoder, 1u8 << stroke.slot)?;
+                        stroke.film_frame = None;
+                    }
+                    if gpu_dabs.iter().any(|dab| dab.release_exposure.abs() > dab.exposure) {
+                        stroke.film_frame = Some(frame);
+                    }
                     wet.layer.inject_stroke(encoder, uploads, stroke.slot, &gpu_dabs, stroke.ridge_k > 0.0, stroke.shear_k > 0.0)?;
                     let fresh: Vec<_> = dab_support_tiles(&gpu_dabs, stroke.transport_margin_cells(), BAKE_MARGIN, true, grid).into_iter().filter(|tile| wet.layer.slot(*tile).is_some()).collect();
+                    if gpu_dabs.iter().any(|dab| dab.native_contact) {
+                        for tile in &fresh { wet.written.entry(*tile).or_default().native_contact = true; }
+                    }
                     wet.fresh.extend(fresh);
                     wet.stroke = wet.stroke.max(stroke_id);
                     *any_mutated = true;

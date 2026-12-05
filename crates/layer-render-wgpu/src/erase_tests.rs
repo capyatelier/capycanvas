@@ -347,6 +347,8 @@ fn a_settled_watercolor_layer_takes_a_new_stroke_and_saves() {
     run(&mut r, &mut layer, erase_operation(rectangle([224., 100., 304., 180.]), false), Rect::from_extent(EXTENT), &[]);
     let (settled, before) = (authored(&layer), image(&mut r));
     let mut ink = dab([0.2, 0.3, 0.8, 0.8]);
+    ink.contact[0] = 1.;
+    ink.previous_contact[0] = 1. / 240.;
     ink.center = Point { x: 200., y: 150. };
     ink.radii = [60.; 2];
     let mut stroke = batch(target(&layer));
