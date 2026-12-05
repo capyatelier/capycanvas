@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -164,8 +165,187 @@ def _is_ancestor_path(parent_path, child_path):
     return len(child_path) > len(parent_path) and child_path[:len(parent_path)] == parent_path
 
 
+def _named(node, name):
+    return any(value == name.casefold() or value.startswith(name.casefold() + " (") for key in ("name", "text", "description") if (value := (node.get(key) or "").strip().casefold()))
+
+
+def _ancestors(node, visible):
+    path = node.get("path") or []
+    return sorted((n for n in visible if _is_ancestor_path(n.get("path") or [], path)), key=lambda n: -len(n.get("path") or []))
+
+
+def _named_button(visible, name, tab=False):
+    for node in visible:
+        role = normalize_role(node.get("role"))
+        if tab and role == "tab" and _named(node, name):
+            return node
+        if not tab and role == "button" and _named(node, name):
+            return node
+    for node in visible:
+        if normalize_role(node.get("role")) != "label" or not _named(node, name):
+            continue
+        for parent in _ancestors(node, visible):
+            if normalize_role(parent.get("role")) == "button" and (not tab or 26 <= parent["window_bounds"][3] <= 42):
+                return parent
+    return None
+
+
+def _size_nodes(visible):
+    for slider in visible:
+        if normalize_role(slider.get("role")) != "slider":
+            continue
+        x, y, w, h = slider["window_bounds"]
+        if w <= h:
+            continue
+        if (slider.get("id") or "") == "tool-setting-size-slider" or _named(slider, "Brush size"):
+            return slider, next((n for n in visible if (n.get("id") or "") == "tool-setting-size"), None), slider.get("value")
+        for parent in _ancestors(slider, visible):
+            bounds = parent["window_bounds"]
+            if bounds[3] > 60:
+                break
+            children = [n for n in visible if _is_ancestor_path(parent["path"], n.get("path") or [])]
+            if not any(_named(n, "Brush size") for n in children):
+                continue
+            for n in children:
+                name = n.get("name") or ""
+                if normalize_role(n.get("role")) == "button" and name.endswith(" px"):
+                    try:
+                        return slider, n, float(name[:-3])
+                    except ValueError:
+                        pass
+    return None, None, None
+
+
 def select_node(nodes, query_kind):
     visible = [n for n in nodes if valid_bounds(n.get("window_bounds")) and _is_showing(n)]
+    if query_kind in ("drawer-setting-on", "drawer-setting-off"):
+        checked = query_kind.endswith("-on")
+        nodes = [n for n in visible if normalize_role(n.get("role")) == "menuitem"
+                 and _named(n, "Open individual panels") and ("checked" in (n.get("states") or [])) == checked]
+        return _node_result(nodes[0]) if len(nodes) == 1 else {"found": False}
+    if query_kind.startswith("author-id:"):
+        author_id = query_kind.split(":", 1)[1]
+        matches = [node for node in visible if node.get("id") == author_id]
+        return _node_result(matches[0]) if len(matches) == 1 else {"found": False}
+    if query_kind in ("system-clock", "system-battery"):
+        def status_node(node):
+            if (node.get("id") or "") == query_kind:
+                return True
+            if normalize_role(node.get("role")) != "label" or node["window_bounds"][1] > 60:
+                return False
+            name = node.get("name") or node.get("text") or ""
+            pattern = r"\d{1,2}:\d{2}(?: [AP]M)?" if query_kind == "system-clock" else r"\d{1,3}%?"
+            return re.fullmatch(pattern, name, re.IGNORECASE) is not None
+        node = next((n for n in visible if status_node(n)), None)
+        return _node_result(node) if node else {"found": False}
+    if query_kind == "command-search":
+        node = next((n for n in visible if normalize_role(n.get("role")) == "text" and "focused" in (n.get("states") or []) and ((n.get("id") or "") == "command-search" or _named(n, "Search commands"))), None)
+        return _node_result(node) if node else {"found": False}
+    if query_kind.startswith("search-result:"):
+        name = query_kind.split(":", 1)[1]
+        if not select_node(visible, "command-search").get("found"):
+            return {"found": False}
+        for node in visible:
+            if not _named(node, name):
+                continue
+            role = normalize_role(node.get("role"))
+            if (node.get("id") or "").startswith("command-result-") or role == "row":
+                return _node_result(node)
+            if role == "label":
+                parent = next((p for p in _ancestors(node, visible) if normalize_role(p.get("role")) == "row"), None)
+                if parent:
+                    return _node_result(parent)
+        return {"found": False}
+    if query_kind in ("document-tabs", "previous-document-tab"):
+        tabs = sorted((n for n in visible if (n.get("id") or "").startswith("drawing-tab-") and normalize_role(n.get("role")) == "tab"), key=lambda n: n["window_bounds"][0])
+        if len(tabs) < 2:
+            return {"found": False}
+        if query_kind == "previous-document-tab":
+            return _node_result(tabs[0])
+        strip = next((n for n in visible if (n.get("id") or "") == "drawing-tabs"), None)
+        return _node_result(strip) if strip else {"found": False}
+    if query_kind == "tool-lasso":
+        node = next((n for n in visible if normalize_role(n.get("role")) == "button" and (n.get("name") or "").casefold().startswith("lasso")), None)
+        return _node_result(node) if node else {"found": False}
+    if query_kind == "canvas-action-bar":
+        node = next((n for n in visible if (n.get("id") or "") == "canvas-action-bar"), None)
+        if node is not None:
+            return _node_result(node)
+        deselect = _named_button(visible, "Deselect pixels")
+        if deselect:
+            for parent in _ancestors(deselect, visible):
+                if normalize_role(parent.get("role")) == "panel" and parent["window_bounds"][3] <= 80 and any(_named(n, "Transform") and _is_ancestor_path(parent["path"], n.get("path") or []) for n in visible):
+                    return _node_result(parent)
+        return {"found": False}
+    if query_kind == "close-confirm-dialog":
+        alert = next((n for n in visible if normalize_role(n.get("role")) in ("alert", "dialog") and (n.get("name") or "").startswith("Save changes to")), None)
+        if alert:
+            items = [n for n in visible if _is_ancestor_path(alert["path"], n.get("path") or []) and normalize_role(n.get("role")) == "button"]
+            if all(any(_named(n, label) for n in items) for label in ("Save", "Discard Changes", "Cancel")):
+                xs = [n["window_bounds"][0] for n in items]
+                ys = [n["window_bounds"][1] for n in items]
+                x2 = max(n["window_bounds"][0] + n["window_bounds"][2] for n in items)
+                y2 = max(n["window_bounds"][1] + n["window_bounds"][3] for n in items)
+                return _node_result(dict(alert, window_bounds=[min(xs), min(ys), x2 - min(xs), y2 - min(ys)]))
+        return {"found": False}
+    if query_kind == "header-zen":
+        node = next((n for n in visible if normalize_role(n.get("role")) == "button" and (n.get("name") or "").startswith("Zen mode")), None)
+        return _node_result(node) if node else {"found": False}
+    if query_kind in ("native-bubble", "native-drawer", "dock-right-edge", "layers-grip", "brushes-list"):
+        prefixes = {"native-bubble": "bubble-", "native-drawer": "column-drawer-"}
+        if query_kind in prefixes:
+            node = next((n for n in visible if (n.get("id") or "").startswith(prefixes[query_kind]) and (query_kind != "native-drawer" or normalize_role(n.get("role")) == "panel")), None)
+        elif query_kind == "brushes-list":
+            panel = select_node(visible, "panel:Tool Set/G-Pen")
+            node = next((n for n in visible if normalize_role(n.get("role")) in ("scroll pane", "list") and panel.get("found") and rect_contains_point(panel["bounds"], center_of(n["window_bounds"])) and n["window_bounds"][3] > 100), None)
+        else:
+            node = None
+        return _node_result(node) if node else {"found": False}
+    if query_kind.startswith(("button:", "tab:", "rail:")):
+        kind, name = query_kind.split(":", 1)
+        if kind == "rail":
+            node = next((n for n in visible if normalize_role(n.get("role")) == "button" and _named(n, name) and ((n.get("id") or "").startswith("column-icon-") or (not n.get("name") and n.get("description") and 25 <= n["window_bounds"][2] <= 42 and 25 <= n["window_bounds"][3] <= 42))), None)
+        else:
+            node = _named_button(visible, name, tab=kind == "tab")
+        return _node_result(node) if node else {"found": False}
+    if query_kind.startswith("popup:"):
+        name = query_kind.split(":", 1)[1]
+        opener = _named_button(visible, name)
+        for menu in visible:
+            if normalize_role(menu.get("role")) == "menu" and (_named(menu, name) or (opener and _is_ancestor_path(opener["path"], menu.get("path") or []))):
+                return _node_result(menu)
+        return {"found": False}
+    if query_kind.startswith("tooltip:"):
+        name = query_kind.split(":", 1)[1]
+        for node in visible:
+            if normalize_role(node.get("role")) in ("tool tip", "tooltip") and _named(node, name):
+                return _node_result(node)
+            if normalize_role(node.get("role")) == "label" and _named(node, name) and len(node.get("path") or []) <= 4:
+                return _node_result(node)
+        return {"found": False}
+    if query_kind.startswith("panel:"):
+        name, _, marker = query_kind.split(":", 1)[1].partition("/")
+        tab = _named_button(visible, name, tab=True)
+        candidates = [n for n in visible if normalize_role(n.get("role")) == "panel" and _named(n, name)]
+        if tab:
+            candidates.extend(n for n in _ancestors(tab, visible) if normalize_role(n.get("role")) == "panel" and 100 <= n["window_bounds"][3] and n["window_bounds"][2] <= 650)
+        for node in candidates:
+            if not marker or any(
+                _named(child, marker)
+                and _is_ancestor_path(node["path"], child.get("path") or [])
+                and child["window_bounds"][1] >= node["window_bounds"][1] + 30
+                and rect_contains_point(node["window_bounds"], center_of(child["window_bounds"]))
+                for child in visible
+            ):
+                return _node_result(node)
+        return {"found": False}
+    if query_kind in ("horizontal-size", "size-readout", "brush-size-value"):
+        slider, readout, value = _size_nodes(visible)
+        node = readout if query_kind == "size-readout" else slider
+        return _node_result(node, {"value": value}) if node else {"found": False}
+    if query_kind == "vertical-size":
+        node = next((n for n in visible if normalize_role(n.get("role")) == "slider" and n["window_bounds"][3] > n["window_bounds"][2] and (_named(n, "Brush size") or _named(n, "Brush size slider"))), None)
+        return _node_result(node) if node else {"found": False}
 
     if query_kind == "frame":
         frames = [n for n in visible if normalize_role(n.get("role")) in ("frame", "window")]
@@ -565,6 +745,7 @@ def main(argv=None):
     p_query.add_argument("pid", type=int)
     p_query.add_argument("kind")
     p_query.add_argument("--wait", type=float, default=3.0)
+    p_query.add_argument("--format", choices=("json", "rect", "value"), default="json")
 
     args = parser.parse_args(argv)
     if args.command == "enable":
@@ -582,7 +763,16 @@ def main(argv=None):
         tree = collect_atspi_tree(args.pid, wait_secs=args.wait, include_text_bounds=False)
         result = select_node(tree["nodes"], args.kind) if tree["found"] else {"found": False}
         result["truncated"] = bool(tree["truncated"])
-        print(json.dumps(result))
+        if args.format == "rect":
+            if not result.get("found") or result["truncated"]:
+                return 1
+            print(*result["bounds"])
+        elif args.format == "value":
+            if not result.get("found") or result["truncated"] or not isinstance(result.get("value"), (int, float)):
+                return 1
+            print(result["value"])
+        else:
+            print(json.dumps(result))
         return 0 if result.get("found") else 1
 
     return 2

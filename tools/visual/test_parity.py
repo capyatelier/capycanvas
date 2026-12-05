@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -15,7 +16,7 @@ import parity_a11y
 
 
 def _scratch_dir():
-    base = Path("/mnt/localssd")
+    base = Path(os.environ.get("TMPDIR", "/mnt/localssd"))
     return tempfile.TemporaryDirectory(dir=str(base) if base.is_dir() else None, prefix="parity-test-")
 
 
@@ -57,7 +58,7 @@ def write_synthetic_capture_cell(
     if a11y_doc is not None:
         a11y_path.write_text(json.dumps(a11y_doc))
     if cursor is None:
-        cursor = "text" if (host == "gtk" and state == "rename-editor") else ("default" if host == "gtk" else "unavailable")
+        cursor = parity.STATE_SPECS[state].expected_cursor or "default"
     if menu_popup_mapped is None:
         menu_popup_mapped = state == "blend-menu-open"
     if rename_focused is None and state == "rename-editor":
@@ -76,18 +77,22 @@ def write_synthetic_capture_cell(
         "logical_size": [w, h],
         "fixture": fixture,
         "brush_preset": brush_preset,
+        "reduced_motion": True,
         "png": str(png_path),
         "a11y": str(a11y_path),
         "a11y_ok": a11y_ok,
         "panels": {"Layers": [1030, 420, 242, 365]},
         "menu_popup_mapped": menu_popup_mapped,
         "cursor": cursor,
+        "cursor_source": "gtk_device_surface" if host == "gtk" else "gpu_runtime_applied",
         "status": status,
         "exists": png_path.is_file(),
     }
     if state == "blend-menu-open":
         meta["opener_rect"] = [blend_x, blend_y, blend_w, 26]
         meta["popup_rect"] = [blend_x, blend_y + 28, 180, 120]
+        if host == "gtk":
+            meta["popup_rect_source"] = "gtk_gdk_popup_content"
         meta["target_rect"] = meta["popup_rect"]
     elif state == "rename-editor":
         meta["opener_rect"] = [1124, 532, 110, 18]
@@ -471,6 +476,29 @@ class A11yAndMetricTests(unittest.TestCase):
         self.assertEqual(parity_a11y.select_node(gtk_toolbar, "brush-gpen")["id"], "brush-1")
         self.assertEqual(parity_a11y.select_node(gtk_toolbar, "active-brush")["name"], "G-Pen")
 
+    def test_extended_selectors_distinguish_native_tabs_rails_and_edited_menu(self):
+        def node(role, name, path, bounds, **extra):
+            return {"role": role, "name": name, "path": path, "window_bounds": bounds, "states": ["visible", "showing"], **extra}
+        nodes = [
+            node("button", "File", [0, 0], [48, 6, 41, 26]),
+            node("button", "Edit", [0, 1], [91, 6, 43, 26]),
+            node("menu", "", [0, 1, 0], [0, 32, 280, 600]),
+            node("panel", "", [1], [1150, 529, 242, 365]),
+            node("button", "", [1, 0], [1150, 529, 85, 36], description="Layers"),
+            node("label", "Layers", [1, 0, 0], [1170, 534, 49, 18]),
+            node("button", "", [2], [1398, 182, 36, 36], description="Layers"),
+            node("panel", "", [3], [94, 376, 226, 36]),
+            node("label", "Brush size", [3, 0], [94, 380, 73, 18]),
+            node("slider", "", [3, 1], [130, 396, 114, 16], value=0.5),
+            node("button", "32 px", [3, 2], [268, 386, 52, 26]),
+        ]
+        self.assertFalse(parity_a11y.select_node(nodes, "popup:File")["found"])
+        self.assertTrue(parity_a11y.select_node(nodes, "popup:Edit")["found"])
+        self.assertEqual(parity_a11y.select_node(nodes, "tab:Layers")["bounds"], [1150, 529, 85, 36])
+        self.assertEqual(parity_a11y.select_node(nodes, "rail:Layers")["bounds"], [1398, 182, 36, 36])
+        self.assertEqual(parity_a11y.select_node(nodes, "horizontal-size")["value"], 32.0)
+        self.assertEqual(parity_a11y.select_node(nodes, "size-readout")["bounds"], [268, 386, 52, 26])
+
     def test_a11y_matching_deltas_missing_and_extra_nodes(self):
         gtk_a11y = make_synthetic_a11y("gtk", "default")
         gpu_a11y = make_synthetic_a11y("gpu", "default")
@@ -498,6 +526,8 @@ class A11yAndMetricTests(unittest.TestCase):
         gpu_default = make_synthetic_frame(1280, 800, "light", "default", "gpu")
         gtk_pressed = make_synthetic_frame(1280, 800, "light", "pressed", "gtk")
         gpu_pressed = make_synthetic_frame(1280, 800, "light", "pressed", "gpu")
+        for frame in (gtk_default, gtk_pressed):
+            ImageDraw.Draw(frame).rectangle([1036, 462, 1042, 487], fill=(237, 237, 237))
         gtk_a11y = make_synthetic_a11y("gtk", "pressed")
         gpu_a11y = make_synthetic_a11y("gpu", "pressed")
 
@@ -871,6 +901,47 @@ class A11yAndMetricTests(unittest.TestCase):
         self.assertEqual(edge_diff["edge_tolerated_diff_pixels"], 0)
         self.assertEqual(edge_diff["effective_diff_pixels"], 0)
 
+    def test_reference_flat_fill_does_not_become_a_tolerated_edge(self):
+        gtk = Image.new("RGB", (10, 10), (100, 100, 100))
+        gpu = gtk.copy()
+        for y in range(0, 10, 2):
+            ImageDraw.Draw(gpu).line((0, y, 9, y), fill=(101, 100, 100))
+        diff = parity.compute_image_diff(gtk, gpu)
+        self.assertEqual(diff["edge_pixels"], 0)
+        self.assertEqual(diff["effective_diff_pixels"], 50)
+        self.assertFalse(diff["flat_exact_match"])
+
+    def test_border_is_not_a_text_baseline(self):
+        for dy in (0, 4):
+            img = Image.new("RGB", (40, 30), "white")
+            draw = ImageDraw.Draw(img)
+            draw.rectangle((0, 0, 39, 29), outline="black")
+            draw.rectangle((10, 10 + dy, 25, 12 + dy), fill="black")
+            self.assertIsNone(parity.measure_raster_text_ink(img, [0, 0, 40, 30]))
+            result = parity.measure_raster_text_ink(img, [2, 2, 36, 26])
+            self.assertEqual(result["ink_bounds"], [10.0, 10.0 + dy, 16.0, 3.0])
+            self.assertEqual(result["baseline_y"], 13.0 + dy)
+            self.assertEqual(result["baseline_kind"], "raster_ink_bottom_proxy")
+
+    def test_gtk_popup_requires_native_geometry_not_accessibility_local_rect(self):
+        for state, local, surface, content in (
+            ("blend-menu-open", [1109, -25, 194, 615], [1090, 70, 236, 657], [1112, 96, 194, 615]),
+            ("tooltip-pen", [0, 0, 73, 32], [-17, 66, 115, 74], [6, 88, 73, 32]),
+        ):
+            spec = parity.STATE_SPECS[state]
+            a11y = make_synthetic_a11y("gtk", state)
+            meta = {"host": "gtk", "popup_rect": local, "target_rect": local}
+            self.assertIsNone(parity.find_popup_bounds(spec, a11y, meta))
+            self.assertIsNone(parity.find_target_bounds(spec, a11y, meta))
+            meta["popup_rect_source"] = "gtk_gdk_popup_surface"
+            meta["popup_rect"] = surface
+            self.assertIsNone(parity.find_popup_bounds(spec, a11y, meta))
+            self.assertIsNone(parity.find_target_bounds(spec, a11y, meta))
+            meta["popup_rect_source"] = "gtk_gdk_popup_content"
+            meta["popup_rect"] = content
+            self.assertEqual(parity.find_popup_bounds(spec, a11y, meta), content)
+            self.assertEqual(parity.find_target_bounds(spec, a11y, meta), content)
+
     def test_popup_interior_probe_skips_gtk_shadow_margin(self):
         gtk_img = Image.new("RGB", (1440, 900), (183, 183, 183))
         gpu_img = Image.new("RGB", (1440, 900), (183, 183, 183))
@@ -955,9 +1026,9 @@ class EndToEndOfflineCliTests(unittest.TestCase):
             rename_light = by_key[("light", "rename-editor")]
             self.assertEqual(rename_light["cursor"]["expected"], "text")
             self.assertEqual(rename_light["cursor"]["gtk"], "text")
-            self.assertEqual(rename_light["cursor"]["gpu"], "unavailable")
-            self.assertEqual(rename_light["cursor"]["status"], "unavailable")
-            self.assertIsNone(rename_light["cursor"]["matched"])
+            self.assertEqual(rename_light["cursor"]["gpu"], "text")
+            self.assertEqual(rename_light["cursor"]["status"], "matched")
+            self.assertTrue(rename_light["cursor"]["matched"])
             self.assertIsNotNone(rename_light["role_colors"]["rename_input_fill"]["gtk"])
 
     def test_compare_only_absent_capture_dir_exits_nonzero_and_reports_unavailable_bounds(self):
@@ -1120,6 +1191,132 @@ class EndToEndOfflineCliTests(unittest.TestCase):
             self.assertNotEqual(proc_p.returncode, 0)
             summary_p = json.loads(proc_p.stdout)
             self.assertTrue(any("unexpected_popup_mapped" in issue for issue in summary_p["acquisition_issues"]))
+
+    def test_capture_identity_is_not_inferred_from_directory(self):
+        with _scratch_dir() as tmp:
+            root = Path(tmp)
+            row = write_synthetic_capture_cell(root, "gtk", "light", "default", append_manifest=False)
+            row.update(host="gpu", theme="dark")
+            (root / "gtk/light/manifest.jsonl").write_text(json.dumps(row) + "\n")
+            check = parity.inspect_expected_cell(root, "gtk", "light", "default")
+            self.assertFalse(check["valid"])
+            self.assertIn("host_identity_mismatch", check["reasons"])
+            self.assertIn("theme_identity_mismatch", check["reasons"])
+
+    def test_manifest_does_not_reuse_external_old_artifacts(self):
+        with _scratch_dir() as tmp:
+            root = Path(tmp)
+            row = write_synthetic_capture_cell(root / "old", "gtk", "light", "default")
+            new_theme = root / "new/gtk/light"
+            new_theme.mkdir(parents=True)
+            (new_theme / "manifest.jsonl").write_text(json.dumps(row) + "\n")
+            check = parity.inspect_expected_cell(root / "new", "gtk", "light", "default")
+            self.assertFalse(check["valid"])
+            self.assertIn("missing_png", check["reasons"])
+
+    def test_shift_rejects_incompatible_baseline(self):
+        with _scratch_dir() as tmp:
+            root = Path(tmp)
+            for host in parity.DEFAULT_HOSTS:
+                write_synthetic_capture_cell(root, host, "light", "default", scale=2)
+                write_synthetic_capture_cell(root, host, "light", "hovered", scale=1)
+            report = parity.compare_directory(root, themes=["light"], states=["hovered"])
+            self.assertFalse(report["acquisition"]["complete"])
+            self.assertIn("baseline_configuration_mismatch", report["pairs"][1]["acquisition_reasons"])
+            self.assertIn("state_overlay_shift_unavailable", report["pairs"][1]["acquisition_reasons"])
+
+    def test_required_observations_cannot_report_complete(self):
+        with _scratch_dir() as tmp:
+            root = Path(tmp)
+            for host in parity.DEFAULT_HOSTS:
+                row = write_synthetic_capture_cell(root, host, "light", "hovered", brush_preset="unknown", cursor="unavailable", append_manifest=False)
+                row["target_rect"] = [9000, 9000, 10, 10]
+                (root / host / "light/manifest.jsonl").write_text(json.dumps(row) + "\n")
+            report = parity.compare_directory(root, themes=["light"], states=["hovered"])
+            self.assertFalse(report["acquisition"]["complete"])
+            self.assertIn(["light", "default"], report["acquisition"]["missing_both"])
+            pair = report["pairs"][0]
+            self.assertFalse(pair["acquisition_valid"])
+            self.assertEqual(set(pair["acquisition_reasons"]), {"brush_unavailable", "active_crop_unavailable", "cursor_unavailable", "state_overlay_shift_unavailable"})
+
+    def test_extended_group_reports_actual_drag_value_and_retains_unobserved_capture(self):
+        with _scratch_dir() as tmp:
+            root = Path(tmp)
+            state = "slider-mid-drag"
+            for host, after in (("gtk", 48.0), ("gpu", 169.0)):
+                row = write_synthetic_capture_cell(root, host, "light", state, scale=2, append_manifest=False)
+                row["target_rect"] = [100.0, 100.0, 114.0, 16.0]
+                directory = root / host / "light"
+                (directory / "manifest.jsonl").write_text(json.dumps(row) + "\n")
+                (directory / f"{state}.journey.json").write_text(json.dumps({"run_id": row["run_id"], "state": state, "observed": True, "before_value": 18, "after_value": after, "restored_value": 18, "reduced_motion": True}))
+            report = parity.compare_directory(root, themes=["light"], states=[state], expected_scale=2)
+            self.assertTrue(report["acquisition"]["complete"], report["acquisition"]["issues"])
+            pair = report["pairs"][0]
+            self.assertEqual(pair["journey"]["value_delta"], 121.0)
+            self.assertEqual(pair["journey"]["change_delta"], 121.0)
+            self.assertIsNone(pair["layers_crop"])
+            self.assertIsNotNone(pair["active_crop"])
+            (root / "gpu" / "light" / f"{state}.journey.json").unlink()
+            report = parity.compare_directory(root, themes=["light"], states=[state])
+            self.assertFalse(report["acquisition"]["complete"])
+            self.assertEqual(len(report["pairs"]), 1)
+            self.assertIn("gpu_native_observation_unavailable", report["pairs"][0]["acquisition_reasons"])
+            self.assertTrue(Path(report["pairs"][0]["pair_png"]).is_file())
+
+    def test_clock_receipt_checks_current_time_not_pixel_equality_across_runs(self):
+        self.assertTrue(parity.clock_current("00:00", 86400000, 0))
+        self.assertTrue(parity.clock_current("11:59 PM", 86400000, 0))
+        self.assertFalse(parity.clock_current("12:30", 86400000, 0))
+        self.assertIsNone(parity.clock_current(None, 86400000, 0))
+
+    def test_offscreen_filter_button_does_not_match_visible_toolbar_button(self):
+        def pencil(bounds):
+            return {"role": "button", "name": "Pencil", "window_bounds": bounds, "states": ["visible", "showing"]}
+        gtk = {"found": True, "nodes": [pencil([1158, 3557, 226, 64])], "truncated": False}
+        gpu = {"found": True, "nodes": [pencil([44, 48, 36, 36])], "truncated": False}
+        viewport = [0, 0, 1440, 900]
+        result = parity.match_a11y_nodes(gtk, gpu, gtk_viewport=viewport, gpu_viewport=viewport)
+        self.assertEqual(result["matched_count"], 0)
+        self.assertEqual(result["gtk_offscreen_actionable_count"], 1)
+        self.assertEqual(result["gpu_offscreen_actionable_count"], 0)
+        self.assertEqual(result["extra_on_gpu_count"], 1)
+
+    def test_drawer_setup_requires_actual_named_toggle_menu_item(self):
+        option = {"name": "Open individual panels", "role": "check menu item", "window_bounds": [50, 100, 180, 30], "states": ["visible", "showing"]}
+        self.assertTrue(parity_a11y.select_node([option], "drawer-setting-off")["found"])
+        self.assertFalse(parity_a11y.select_node([option], "drawer-setting-on")["found"])
+        checked = dict(option, states=["visible", "showing", "checked"])
+        self.assertTrue(parity_a11y.select_node([checked], "drawer-setting-on")["found"])
+        self.assertFalse(parity_a11y.select_node([checked], "drawer-setting-off")["found"])
+        self.assertFalse(parity_a11y.select_node([dict(option, role="button")], "drawer-setting-off")["found"])
+        self.assertFalse(parity_a11y.select_node([option, dict(option)], "drawer-setting-off")["found"])
+
+    def test_authored_id_requires_unique_visible_native_control(self):
+        row = {"id": "layer-row-3", "name": "Layer 3 layer row", "role": "list item", "window_bounds": [1150, 630, 242, 36], "states": ["visible", "showing"]}
+        name = {"id": "layer-3-name", "name": "Layer 3", "role": "button", "window_bounds": [1213, 630, 179, 36], "states": ["visible", "showing"]}
+        query = "author-id:layer-row-3"
+        self.assertEqual(parity_a11y.select_node([row, name], query)["bounds"], [1150, 630, 242, 36])
+        self.assertFalse(parity_a11y.select_node([name], query)["found"])
+        self.assertFalse(parity_a11y.select_node([row, dict(row)], query)["found"])
+        self.assertFalse(parity_a11y.select_node([dict(row, states=["visible"])], query)["found"])
+
+    def test_panel_requires_visible_contained_semantic_content(self):
+        panel = {"path": [0, 0], "role": "panel", "name": "Color", "window_bounds": [86, 616, 242, 278], "states": ["visible", "showing"]}
+        marker = {"path": [0, 0, 1], "role": "button", "name": "Foreground color", "window_bounds": [94, 840, 38, 38], "states": ["visible", "showing"]}
+        query = "panel:Color/Foreground color"
+        self.assertFalse(parity_a11y.select_node([panel], query)["found"])
+        self.assertFalse(parity_a11y.select_node([panel, dict(marker, path=[0, 1])], query)["found"])
+        self.assertFalse(parity_a11y.select_node([panel, dict(marker, window_bounds=[1300, 840, 38, 38])], query)["found"])
+        self.assertTrue(parity_a11y.select_node([panel, marker], query)["found"])
+
+    def test_element_groups_leave_default_slice_and_emit_shared_recipe(self):
+        self.assertEqual(tuple(parity.DEFAULT_STATES), ("default", "hovered", "pressed", "blend-menu-open", "rename-editor"))
+        self.assertIn("header-menu-switch-edit", parity.STATE_GROUPS["p3"])
+        self.assertIn("drawer", parity.STATE_GROUPS["p4"])
+        self.assertIn("slider-mid-drag", parity.STATE_GROUPS["p5"])
+        self.assertIn("panel-waveform", parity.STATE_GROUPS["p6"])
+        recipe = parity.journey_environment(["header-menu-switch-edit"]).split("\t")
+        self.assertEqual(recipe, ["header-menu-switch-edit", "click:button:File", "button:Edit", "switch-menu", "popup:Edit", "escape", "0"])
 
     def test_list_states_cli_outputs_valid_json(self):
         proc = subprocess.run(

@@ -1,9 +1,14 @@
 use gtk::prelude::*;
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+#[path = "../../../tools/visual/parity_journey.rs"]
+mod parity_journey;
 
 struct ChildGuard(Vec<Child>);
 
@@ -69,6 +74,16 @@ impl RemoteInput {
     }
 }
 
+fn perform_journey(input: &mut RemoteInput, events: &[parity_journey::Event]) {
+    use parity_journey::Event::*;
+    let events: Vec<Value> = events.iter().map(|event| match *event {
+        Point(point) => json!({"point": point}), Button(down) => json!({"down": down}),
+        Secondary(down) => json!({"button": 273, "down": down}),
+        Key(key, down) => json!({"key": key, "down": down}), Wheel(delta) => json!({"wheel": [0, delta]}), Wait(wait_ms) => json!({"wait_ms": wait_ms}),
+    }).collect();
+    input.perform(json!(events));
+}
+
 struct ReceiptConfig<'a> {
     out_dir: &'a Path,
     run_id: &'a str,
@@ -112,6 +127,20 @@ fn parse_env_bool(key: &str, default: bool) -> bool {
     }
 }
 
+fn private_capture_input() -> PathBuf {
+    assert!(std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| v.starts_with("layer-bench-")));
+    let directory = |key: &str| PathBuf::from(std::env::var_os(key).expect(key)).canonicalize().expect(key);
+    let runtime = directory("XDG_RUNTIME_DIR");
+    let input = directory("LAYER_NATIVE_INPUT_DIR");
+    let storage = directory("CAPY_STORAGE_DIR");
+    let root = runtime.parent().expect("private display root");
+    assert_eq!(runtime, root.join("runtime"));
+    assert_eq!(input, root.join("input"));
+    assert_eq!(storage, root.join("storage"));
+    assert_eq!(root.metadata().expect("private root").permissions().mode() & 0o077, 0);
+    input
+}
+
 fn canonical_cursor_name(raw: Option<&str>) -> Option<&'static str> {
     let cleaned = raw?.trim().to_ascii_lowercase();
     match cleaned.as_str() {
@@ -153,17 +182,18 @@ fn canonical_cursor_name(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn probe_widget_ancestry_cursor(widget: &gtk::Widget) -> &'static str {
-    let mut current = Some(widget.clone());
-    while let Some(node) = current {
-        if let Some(cursor) = node.cursor()
-            && let Some(token) = canonical_cursor_name(cursor.name().as_deref())
-        {
-            return token;
+fn observed_cursor() -> Option<&'static str> {
+    if !gtk::is_initialized() { return None; }
+    let pointer = gtk::gdk::Display::default()?.default_seat()?.pointer()?;
+    let (mut surface, _, _) = pointer.surface_at_position();
+    if !surface.as_ref().is_some_and(|surface| surface.is_mapped()) { return None; }
+    while let Some(current) = surface {
+        if let Some(cursor) = current.device_cursor(&pointer).or_else(|| current.cursor()) {
+            return canonical_cursor_name(cursor.name().as_deref());
         }
-        current = node.parent();
+        surface = current.dynamic_cast::<gtk::gdk::Popup>().ok().and_then(|popup| popup.parent());
     }
-    "default"
+    Some("default")
 }
 
 fn active_in_process_window() -> Option<gtk::Window> {
@@ -171,90 +201,157 @@ fn active_in_process_window() -> Option<gtk::Window> {
         return None;
     }
     let toplevels = gtk::Window::toplevels();
-    for idx in 0..toplevels.n_items() {
-        if let Some(obj) = toplevels.item(idx)
-            && let Ok(window) = obj.downcast::<gtk::Window>()
-            && window.is_mapped()
+    let mapped: Vec<_> = (0..toplevels.n_items()).filter_map(|i| toplevels.item(i)?.downcast::<gtk::Window>().ok())
+        .filter(|window| window.is_mapped()).collect();
+    mapped.iter().find(|window| window.is_active()).cloned()
+        .or_else(|| (mapped.len() == 1).then(|| mapped[0].clone()))
+}
+
+fn widget_bounds(selector: &str) -> Vec<[f64; 4]> {
+    fn find(widget: &gtk::Widget, selector: &str, found: &mut Vec<gtk::Widget>) {
+        if !widget.is_mapped() { return; }
+        let matches = |name: &str| selector.strip_suffix('*').map_or(name == selector, |prefix| name.starts_with(prefix));
+        if (matches(&widget.widget_name()) || matches(widget.type_().name())
+            || widget.css_classes().iter().any(|class| matches(class))
+            || selector.strip_prefix("label:").is_some_and(|text| widget.downcast_ref::<gtk::Label>().is_some_and(|label| label.text() == text))
+            || selector == "column-drawer-root" && widget.widget_name().strip_prefix("column-drawer-").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())))
+            && widget.width() > 0 && widget.height() > 0
+            && !found.contains(widget)
         {
-            return Some(window);
+            found.push(widget.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(node) = child {
+            find(&node, selector, found);
+            child = node.next_sibling();
         }
     }
-    None
-}
-
-fn probe_in_process_gtk_cursor(point: Option<[f64; 2]>) -> (&'static str, &'static str) {
-    let Some(window) = active_in_process_window() else {
-        return ("unavailable", "unavailable");
-    };
-    let target = match point {
-        Some([x, y]) => window
-            .pick(x, y, gtk::PickFlags::DEFAULT)
-            .or_else(|| gtk::prelude::RootExt::focus(&window)),
-        None => gtk::prelude::RootExt::focus(&window),
-    };
-    match target {
-        Some(widget) => (probe_widget_ancestry_cursor(&widget), "gtk_widget_ancestry"),
-        None => ("unavailable", "unavailable"),
-    }
-}
-
-fn find_mapped_popover_in(widget: &gtk::Widget, root: &gtk::Widget) -> Option<[f64; 4]> {
-    if widget.is_mapped()
-        && widget.is_visible()
-        && (widget.is::<gtk::PopoverMenu>() || widget.is::<gtk::Popover>())
-        && let Some(bounds) = widget.compute_bounds(root)
-        && bounds.width() > 0.0
-        && bounds.height() > 0.0
-    {
-        return Some([
-            f64::from(bounds.x()),
-            f64::from(bounds.y()),
-            f64::from(bounds.width()),
-            f64::from(bounds.height()),
-        ]);
-    }
-    let mut child = widget.first_child();
-    while let Some(node) = child {
-        if let Some(found) = find_mapped_popover_in(&node, root) {
-            return Some(found);
+    fn bounds(widget: gtk::Widget, window: &gtk::Window, popup_label: bool) -> Option<[f64; 4]> {
+        let popup = widget.is::<gtk::Popover>() || widget.type_().name() == "GtkTooltipWindow";
+        let widget = if popup {
+            widget.first_child().filter(|child| child.is_mapped())?
+        } else { widget };
+        let native = widget.native()?;
+        let root_surface = window.surface()?;
+        let mut surface = native.surface()?;
+        if surface == root_surface {
+            if popup || popup_label { return None; }
+            let r = widget.compute_bounds(window)?;
+            return Some([r.x().into(), r.y().into(), r.width().into(), r.height().into()]);
         }
-        child = node.next_sibling();
+        let native_widget = native.clone().dynamic_cast::<gtk::Widget>().ok()?;
+        let rect = widget.compute_bounds(&native_widget)?;
+        let (tx, ty) = native.surface_transform();
+        let mut x = f64::from(rect.x()) - tx;
+        let mut y = f64::from(rect.y()) - ty;
+        let w = f64::from(rect.width());
+        let h = f64::from(rect.height());
+        if x < 0.0 || y < 0.0 || w <= 0.0 || h <= 0.0
+            || x + w > f64::from(surface.width()) || y + h > f64::from(surface.height())
+        { return None; }
+        while surface != root_surface {
+            let popup = surface.dynamic_cast::<gtk::gdk::Popup>().ok()?;
+            x += f64::from(popup.position_x());
+            y += f64::from(popup.position_y());
+            surface = popup.parent()?;
+        }
+        if x < 0.0 || y < 0.0 || x + w > f64::from(root_surface.width())
+            || y + h > f64::from(root_surface.height())
+        { return None; }
+        Some([x, y, w, h])
     }
-    None
+
+    let Some(window) = active_in_process_window() else { return Vec::new(); };
+    let (name, descendant) = selector.split_once('>').map_or((selector, None), |(a, b)| (a, Some(b)));
+    let mut widgets = Vec::new();
+    find(window.upcast_ref(), name, &mut widgets);
+    if name == "GtkTooltipWindow" {
+        let toplevels = gtk::Window::toplevels();
+        for i in 0..toplevels.n_items() {
+            if let Some(root) = toplevels.item(i).and_then(|item| item.downcast::<gtk::Widget>().ok()) {
+                find(&root, name, &mut widgets);
+            }
+        }
+    }
+    if let Some(descendant) = descendant {
+        let ancestors = std::mem::take(&mut widgets);
+        for ancestor in ancestors { find(&ancestor, descendant, &mut widgets); }
+    }
+    widgets.into_iter().filter_map(|widget| bounds(widget, &window, name.starts_with("label:"))).collect()
 }
 
-fn probe_in_process_mapped_popover() -> Option<[f64; 4]> {
-    let window = active_in_process_window()?;
-    let root: gtk::Widget = window.upcast();
-    find_mapped_popover_in(&root, &root)
-}
+struct CursorProbe(PathBuf);
 
-fn probe_in_process_focused_entry() -> Option<[f64; 4]> {
-    let window = active_in_process_window()?;
-    let focus = gtk::prelude::RootExt::focus(&window)?;
-    if !focus.is_mapped() || !focus.is_visible() {
-        return None;
+impl CursorProbe {
+    fn new(input_dir: &Path) -> Self { Self(input_dir.join("gtk-probe.sock")) }
+
+    fn request(&self, query: &Value) -> Option<Value> {
+        let mut stream = UnixStream::connect(&self.0).ok()?;
+        let timeout = Some(Duration::from_secs(2));
+        stream.set_read_timeout(timeout).ok()?;
+        stream.set_write_timeout(timeout).ok()?;
+        writeln!(stream, "{query}").ok()?;
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).ok()?;
+        serde_json::from_str(&reply).ok()
     }
-    let editable = focus.clone().downcast::<gtk::Editable>().ok().or_else(|| {
-        focus
-            .parent()
-            .and_then(|parent| parent.downcast::<gtk::Editable>().ok())
-    })?;
-    if !editable.is_editable() {
-        return None;
+
+    fn read(&self) -> (&'static str, &'static str) {
+        let cursor = self.request(&json!({"type": "cursor"}))
+            .and_then(|reply| canonical_cursor_name(reply.as_str()));
+        cursor.map_or(("unavailable", "unavailable"), |cursor| (cursor, "gtk_device_surface"))
     }
-    let widget: gtk::Widget = editable.upcast();
-    let root: gtk::Widget = window.upcast();
-    let bounds = widget.compute_bounds(&root)?;
-    if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
-        return None;
+
+    fn widget(&self, name: &str) -> Option<[f64; 4]> {
+        self.widgets(name).into_iter().next()
     }
-    Some([
-        f64::from(bounds.x()),
-        f64::from(bounds.y()),
-        f64::from(bounds.width()),
-        f64::from(bounds.height()),
-    ])
+
+    fn widgets(&self, name: &str) -> Vec<[f64; 4]> {
+        self.request(&json!({"type": "widget", "name": name}))
+            .and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default()
+    }
+
+    fn reduced_motion(&self) -> Option<bool> {
+        self.request(&json!({"type": "reduced_motion"}))?.as_bool()
+    }
+
+    fn open_fixture(&self, path: &Path) -> bool {
+        path.to_str().and_then(|path| self.request(&json!({"type": "open_fixture", "path": path})))
+            .and_then(|reply| reply.as_bool()).unwrap_or(false)
+    }
+
+    fn listen(&self) {
+        let listener = UnixListener::bind(&self.0).expect("bind private GTK parity probe");
+        let private_dir = self.0.parent().expect("private input dir").to_owned();
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                let Ok(mut stream) = connection else { break };
+                let timeout = Some(Duration::from_secs(2));
+                if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() { continue; }
+                let mut line = String::new();
+                if BufReader::new(&stream).read_line(&mut line).is_err() { continue; }
+                let Ok(query) = serde_json::from_str::<Value>(&line) else { continue; };
+                let fixture = query.get("path").and_then(Value::as_str)
+                    .and_then(|path| Path::new(path).canonicalize().ok())
+                    .filter(|path| path.starts_with(&private_dir) && path.is_file());
+                let (send, receive) = std::sync::mpsc::channel();
+                gtk::glib::idle_add_once(move || {
+                    let reply = match query.get("type").and_then(Value::as_str) {
+                        Some("cursor") => json!(observed_cursor()),
+                        Some("widget") => json!(query.get("name").and_then(Value::as_str).map(widget_bounds)),
+                        Some("reduced_motion") => json!(gtk::Settings::default().map(|s| !s.is_gtk_enable_animations())),
+                        Some("open_fixture") => json!(fixture.zip(gtk::gio::Application::default()).is_some_and(|(path, app)| {
+                            app.open(&[gtk::gio::File::for_path(path)], "");
+                            true
+                        })),
+                        _ => Value::Null,
+                    };
+                    let _ = send.send(reply);
+                });
+                if let Ok(reply) = receive.recv_timeout(Duration::from_secs(2)) { let _ = writeln!(stream, "{reply}"); }
+            }
+        });
+    }
 }
 
 fn enable_atspi(guards: &mut ChildGuard, helper: &Path) -> String {
@@ -346,15 +443,22 @@ fn has_state(node: &Value, expected: &str) -> bool {
         .is_some_and(|states| states.iter().any(|s| s.as_str() == Some(expected)))
 }
 
-fn node_is_mapped_menu(node: &Value) -> Option<[f64; 4]> {
-    let rect = rect_array(node)?;
+fn node_is_mapped_menu(node: &Value) -> bool {
     let visible = has_state(node, "visible") && has_state(node, "showing");
-    let items = node
-        .get("menu_item_count")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let is_menu = node.get("role").and_then(Value::as_str) == Some("menu") || items > 0;
-    (visible && is_menu).then_some(rect)
+    let items = node.get("menu_item_count").and_then(Value::as_u64).unwrap_or(0);
+    visible && (node.get("role").and_then(Value::as_str) == Some("menu") || items > 0)
+}
+
+fn captured_menu_mapped(document: &Value) -> Option<bool> {
+    let nodes = document.get("nodes")?.as_array()?;
+    Some(nodes.iter().any(|node| {
+        has_state(node, "visible") && has_state(node, "showing")
+            && matches!(node.get("role").and_then(Value::as_str), Some("menu" | "popup menu" | "menu item" | "check menu item" | "radio menu item"))
+    }))
+}
+
+fn observed_menu_rect(node: &Value, native_rect: Option<[f64; 4]>) -> Option<[f64; 4]> {
+    node_is_mapped_menu(node).then_some(native_rect).flatten()
 }
 
 fn node_is_focused_editable(node: &Value) -> Option<[f64; 4]> {
@@ -371,26 +475,20 @@ fn node_is_focused_editable(node: &Value) -> Option<[f64; 4]> {
     (visible && focused && editable).then_some(rect)
 }
 
-fn verify_mapped_popup(helper: &Path, bus_addr: &str, pid: u32) -> Option<[f64; 4]> {
-    if let Some(rect) = probe_in_process_mapped_popover() {
-        return Some(rect);
-    }
+fn verify_mapped_popup(probe: &CursorProbe, helper: &Path, bus_addr: &str, pid: u32) -> (bool, Option<[f64; 4]>) {
     let deadline = Instant::now() + Duration::from_millis(1200);
     while Instant::now() < deadline {
         if let Some(menu) = query_a11y(helper, bus_addr, pid, "blend-menu", "0.4")
-            && let Some(rect) = node_is_mapped_menu(&menu)
+            && node_is_mapped_menu(&menu)
         {
-            return Some(rect);
+            return (true, observed_menu_rect(&menu, probe.widget("GtkPopoverMenu").or_else(|| probe.widget("GtkPopover"))));
         }
         std::thread::sleep(Duration::from_millis(40));
     }
-    None
+    (false, None)
 }
 
 fn verify_focused_rename_entry(helper: &Path, bus_addr: &str, pid: u32) -> Option<[f64; 4]> {
-    if let Some(rect) = probe_in_process_focused_entry() {
-        return Some(rect);
-    }
     let deadline = Instant::now() + Duration::from_millis(1200);
     while Instant::now() < deadline {
         if let Some(entry) = query_a11y(helper, bus_addr, pid, "rename-entry", "0.4")
@@ -477,6 +575,7 @@ fn write_state_receipt(cfg: &ReceiptConfig<'_>, rec: &StateReceipt<'_>) {
         "panels": panels,
         "opener_rect": rec.opener_rect,
         "popup_rect": rec.popup_rect,
+        "popup_rect_source": rec.popup_rect.map(|_| "gtk_gdk_popup_content"),
         "rename_rect": rec.rename_rect,
         "target_rect": rec.target_rect,
         "target_name": rec.target_name,
@@ -509,7 +608,10 @@ fn canonical_cursor_and_state_validators_cover_expected_contracts() {
     assert_eq!(canonical_cursor_name(Some("xterm")), Some("text"));
     assert_eq!(canonical_cursor_name(Some("none")), Some("none"));
     assert_eq!(canonical_cursor_name(Some("unknown")), None);
-    assert_eq!(probe_in_process_gtk_cursor(None), ("unavailable", "unavailable"));
+    assert_eq!(observed_cursor(), None);
+    let absent = CursorProbe::new(Path::new("/dev/null"));
+    assert_eq!(absent.read(), ("unavailable", "unavailable"));
+    assert!(absent.widgets("GtkScale").is_empty());
 
     let menu = json!({
         "role": "menu",
@@ -517,7 +619,13 @@ fn canonical_cursor_and_state_validators_cover_expected_contracts() {
         "states": ["visible", "showing"],
         "menu_item_count": 24,
     });
-    assert_eq!(node_is_mapped_menu(&menu), Some([1109.0, -25.0, 194.0, 615.0]));
+    assert_eq!(captured_menu_mapped(&json!({"nodes": [{"role": "button", "name": "G-Pen", "states": ["visible", "showing"]}]})), Some(false));
+    assert_eq!(captured_menu_mapped(&json!({"nodes": [{"role": "menu", "states": ["visible", "showing"]}]})), Some(true));
+    assert_eq!(captured_menu_mapped(&json!({"nodes": [{"role": "menu item", "states": ["visible"]}]})), Some(false));
+    assert_eq!(captured_menu_mapped(&json!({})), None);
+    assert!(node_is_mapped_menu(&menu));
+    assert_eq!(observed_menu_rect(&menu, Some([1112.0, 96.0, 194.0, 615.0])), Some([1112.0, 96.0, 194.0, 615.0]));
+    assert_eq!(observed_menu_rect(&menu, None), None);
 
     let hidden_menu = json!({
         "role": "menu",
@@ -525,7 +633,8 @@ fn canonical_cursor_and_state_validators_cover_expected_contracts() {
         "states": ["visible"],
         "menu_item_count": 0,
     });
-    assert_eq!(node_is_mapped_menu(&hidden_menu), None);
+    assert!(!node_is_mapped_menu(&hidden_menu));
+    assert_eq!(observed_menu_rect(&hidden_menu, Some([1112.0, 96.0, 194.0, 615.0])), None);
 
     let entry = json!({
         "role": "text",
@@ -550,10 +659,21 @@ fn canonical_cursor_and_state_validators_cover_expected_contracts() {
 }
 
 #[test]
+#[ignore = "child application for native_parity_capture in its private display"]
+fn parity_application() {
+    let dir = private_capture_input();
+    CursorProbe::new(&dir).listen();
+    let mut args = vec!["layer-linux".into(), format!("--window-size={}", std::env::var("CAPY_PARITY_SIZE").unwrap_or_else(|_| "1280x800".into())).into()];
+    if let Some(fixture) = std::env::var_os("CAPY_PARITY_FIXTURE").filter(|v| !v.is_empty() && v != "none") {
+        args.push(fixture);
+    }
+    assert_eq!(layer_linux::run_with_args(&args), gtk::glib::ExitCode::SUCCESS);
+}
+
+#[test]
 #[ignore = "private Wayland display parity capture; invoke via tools/visual/parity.py"]
 fn native_parity_capture() {
-    let wayland = std::env::var("WAYLAND_DISPLAY").expect("WAYLAND_DISPLAY");
-    assert!(wayland.starts_with("layer-bench-"), "expected isolated layer-bench-* display");
+    let private_input = private_capture_input();
     let storage = PathBuf::from(std::env::var_os("CAPY_STORAGE_DIR").expect("CAPY_STORAGE_DIR"));
     assert_ne!(storage, PathBuf::from("/tmp"));
     let out_dir = PathBuf::from(
@@ -583,9 +703,7 @@ fn native_parity_capture() {
     let a11y_helper = PathBuf::from(
         std::env::var_os("CAPY_PARITY_A11Y_HELPER").expect("CAPY_PARITY_A11Y_HELPER"),
     );
-    let gtk_bin = std::env::var_os("CAPY_PARITY_GTK_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_layer-linux")));
+    assert!(std::env::var_os("CAPY_PARITY_GTK_BIN").is_none(), "GTK parity capture requires the instrumented test child");
 
     let config_dir = storage.join("config");
     std::fs::create_dir_all(&config_dir).expect("create storage config dir");
@@ -599,17 +717,15 @@ fn native_parity_capture() {
     let bus_addr = enable_atspi(&mut guards, &a11y_helper);
 
     let mut input = RemoteInput::new();
+    let cursor_probe = CursorProbe::new(&private_input);
     input.ready();
 
-    let mut cmd = Command::new(&gtk_bin);
-    cmd.arg(format!("--window-size={width}x{height}"))
+    let mut cmd = Command::new(std::env::current_exe().expect("GTK parity test binary"));
+    cmd.args(["--ignored", "--exact", "parity_application", "--test-threads=1", "--nocapture"])
         .env("GTK_A11Y", "atspi")
         .env("AT_SPI_BUS_ADDRESS", &bus_addr)
         .env("CAPY_NATIVE_TEST_THEME", &theme)
         .env_remove("G_DEBUG");
-    if fixture != "none" && !fixture.is_empty() {
-        cmd.arg(&fixture);
-    }
     let child = cmd.spawn().expect("spawn layer-linux");
     let pid = child.id();
     guards.push(child);
@@ -685,7 +801,7 @@ fn native_parity_capture() {
                     pid,
                     &out_dir.join(format!("{state}.a11y.json")),
                 );
-                let (cursor, cursor_source) = probe_in_process_gtk_cursor(None);
+                let (cursor, cursor_source) = cursor_probe.read();
                 write_state_receipt(
                     &cfg,
                     &StateReceipt {
@@ -722,7 +838,7 @@ fn native_parity_capture() {
                         pid,
                         &out_dir.join(format!("{state}.a11y.json")),
                     );
-                    let (cursor, cursor_source) = probe_in_process_gtk_cursor(Some(pt));
+                    let (cursor, cursor_source) = cursor_probe.read();
                     write_state_receipt(
                         &cfg,
                         &StateReceipt {
@@ -782,10 +898,8 @@ fn native_parity_capture() {
                         {"down": true},
                         {"wait_ms": 100}
                     ]));
-                    let popup_mapped = probe_in_process_mapped_popover().is_some()
-                        || query_a11y(&a11y_helper, &bus_addr, pid, "blend-menu", "0.3")
-                            .and_then(|menu| node_is_mapped_menu(&menu))
-                            .is_some();
+                    let popup_mapped = query_a11y(&a11y_helper, &bus_addr, pid, "blend-menu", "0.3")
+                            .is_some_and(|menu| node_is_mapped_menu(&menu));
                     let (status, step, ok) = if !popup_mapped {
                         input.perform(json!([{"capture": state}]));
                         let dumped = dump_a11y(
@@ -798,7 +912,7 @@ fn native_parity_capture() {
                     } else {
                         ("skipped", "popup mapped during held press; expected held button", false)
                     };
-                    let (cursor, cursor_source) = probe_in_process_gtk_cursor(Some(pt));
+                    let (cursor, cursor_source) = cursor_probe.read();
                     input.perform(json!([{"down": false}, {"wait_ms": 120}]));
                     key_tap(&mut input, 0xff1b, 180);
                     move_neutral(&mut input, width, height);
@@ -858,21 +972,14 @@ fn native_parity_capture() {
                         {"down": false},
                         {"wait_ms": 280}
                     ]));
-                    let popup_rect = verify_mapped_popup(&a11y_helper, &bus_addr, pid);
-                    let mapped = popup_rect.is_some();
-                    let (status, step, ok) = if mapped {
-                        input.perform(json!([{"capture": state}]));
-                        let dumped = dump_a11y(
-                            &a11y_helper,
-                            &bus_addr,
-                            pid,
-                            &out_dir.join(format!("{state}.a11y.json")),
-                        );
-                        ("captured", "verified mapped blend popup menu after clicking opener", dumped)
-                    } else {
-                        ("skipped", "blend popup menu did not map after clicking opener", false)
-                    };
-                    let (cursor, cursor_source) = probe_in_process_gtk_cursor(Some(pt));
+                    let (mapped, popup_rect) = verify_mapped_popup(&cursor_probe, &a11y_helper, &bus_addr, pid);
+                    input.perform(json!([{"capture": state}]));
+                    let ok = dump_a11y(&a11y_helper, &bus_addr, pid, &out_dir.join(format!("{state}.a11y.json")));
+                    let step = if !mapped { "blend popup menu did not map after clicking opener" }
+                        else if popup_rect.is_none() { "mapped blend popup semantic content bounds unavailable" }
+                        else { "verified mapped blend popup menu after clicking opener" };
+                    let status = "captured";
+                    let (cursor, cursor_source) = cursor_probe.read();
                     key_tap(&mut input, 0xff1b, 220);
                     move_neutral(&mut input, width, height);
                     write_state_receipt(
@@ -950,7 +1057,7 @@ fn native_parity_capture() {
                     } else {
                         ("skipped", "focused editable rename entry did not open", false)
                     };
-                    let (cursor, cursor_source) = probe_in_process_gtk_cursor(Some(pt));
+                    let (cursor, cursor_source) = cursor_probe.read();
                     key_tap(&mut input, 0xff1b, 220);
                     move_neutral(&mut input, width, height);
                     write_state_receipt(
@@ -998,7 +1105,56 @@ fn native_parity_capture() {
                     );
                 }
             }
-            other => panic!("Unsupported parity capture state for GTK driver: {other}"),
+            other => {
+                let query = |kind: &str| parity_journey::rect(&a11y_helper, &bus_addr, pid, kind);
+                let locate = |kind: &str| match kind {
+                    "horizontal-size" => cursor_probe.widget("tool-setting-size>GtkScale").filter(|_| query(kind).is_some()),
+                    "native-bubble" => cursor_probe.widget("tool-bubble"),
+                    "system-clock" => cursor_probe.widget("system-clock").filter(|_| query(kind).is_some()),
+                    "document-tabs" => (cursor_probe.widgets("document-tab").len() >= 2).then(|| cursor_probe.widget("document-tabs")).flatten(),
+                    "previous-document-tab" => {
+                        let mut tabs = cursor_probe.widgets("document-tab");
+                        tabs.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                        (tabs.len() >= 2).then(|| tabs[0])
+                    },
+                    "native-drawer" => {
+                        let roots = cursor_probe.widgets("column-drawer-root");
+                        (roots.len() == 1).then(|| roots[0])
+                    },
+                    "drawer-setting-off" | "drawer-setting-on" => query(kind).and_then(|_| {
+                        let labels = cursor_probe.widgets("label:Open individual panels");
+                        (labels.len() == 1).then(|| labels[0])
+                    }),
+                    "dock-right-edge" => cursor_probe.widgets("drag-immediate").into_iter().filter(|r| r[0] > f64::from(width) * 0.5 && r[2] <= 10.0 && r[3] > 100.0).min_by(|a, b| a[0].total_cmp(&b[0])),
+                    "layers-grip" => query("tab:Layers").and_then(|tab| cursor_probe.widgets("panel-tab-bar>layer-grip-symbolic").into_iter().find(|r| (r[1] - tab[1]).abs() < 24.0 && r[0] > tab[0])),
+                    kind if kind.starts_with("popup:") => query(kind).and_then(|_| cursor_probe.widget("GtkPopoverMenu").or_else(|| cursor_probe.widget("GtkPopover"))),
+                    kind if kind.starts_with("tooltip:") => query(kind).and_then(|_| cursor_probe.widget("GtkTooltipWindow")),
+                    _ => query(kind),
+                };
+                let journey = parity_journey::run(other, [f64::from(width) * 0.5, f64::from(height) * 0.5], locate,
+                    || parity_journey::value(&a11y_helper, &bus_addr, pid),
+                    |kind| kind == "open-second" && parity_journey::second_fixture(&fixture, &private_input).is_some_and(|path| cursor_probe.open_fixture(&path)),
+                    |events| perform_journey(&mut input, events))
+                    .unwrap_or_else(|| panic!("Unsupported parity capture state for GTK driver: {other}"));
+                input.perform(json!([{"capture": state}]));
+                let (cursor, cursor_source) = cursor_probe.read();
+                let motion_observed = cursor_probe.reduced_motion();
+                let a11y_path = out_dir.join(format!("{state}.a11y.json"));
+                let a11y_ok = dump_a11y(&a11y_helper, &bus_addr, pid, &a11y_path);
+                let menu_mapped = std::fs::read(&a11y_path).ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .and_then(|doc| captured_menu_mapped(&doc));
+                write_state_receipt(&cfg, &StateReceipt {
+                    state, layers_rect, opener_rect: journey.opener, popup_rect: journey.popup,
+                    rename_rect: None, target_rect: journey.target, target_name: Some(state), point: journey.point,
+                    menu_popup_mapped: menu_mapped.unwrap_or(false), rename_focused: None, rename_editable: None,
+                    cursor, cursor_source, a11y_ok: a11y_ok && menu_mapped.is_some(), status: "captured",
+                    step: if journey.observed { "native journey observed" } else { "required native observation unavailable" },
+                });
+                journey.finish(|events| perform_journey(&mut input, events));
+                let restored = journey.before_value.and_then(|_| parity_journey::value(&a11y_helper, &bus_addr, pid));
+                journey.write_observation(&out_dir, state, motion_observed, restored);
+            }
         }
     }
 

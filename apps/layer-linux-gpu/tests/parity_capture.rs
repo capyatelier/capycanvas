@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "../../../tools/visual/parity_journey.rs"]
+mod parity_journey;
+
 struct ChildGuard(Vec<Child>);
 
 impl ChildGuard {
@@ -30,6 +33,19 @@ impl Drop for ChildGuard {
             let _ = child.wait();
         }
     }
+}
+
+fn perform_journey(input: &mut RemoteInput, events: &[parity_journey::Event]) {
+    use parity_journey::Event::*;
+    let events: Vec<_> = events.iter().map(|event| {
+        let mut payload = match *event {
+            Point(point) => DriverInput::PointerMove { point }, Button(down) | Secondary(down) => DriverInput::PointerButton { down },
+            Key(keysym, down) => DriverInput::Key { keysym, down }, Wheel(delta) => DriverInput::Wheel { delta: [0, delta] }, Wait(ms) => DriverInput::WaitMs { ms },
+        }.to_remote_json();
+        if matches!(event, Secondary(_)) { payload["button"] = 273.into(); }
+        payload
+    }).collect();
+    input.perform(events.into());
 }
 
 struct CaptureContext<'a> {
@@ -306,10 +322,10 @@ fn dump_a11y(helper: &Path, bus_addr: &str, out_path: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn query_a11y_focused_editable(helper: &Path, bus_addr: &str) -> (bool, bool) {
+fn query_a11y_focused_editable(helper: &Path, bus_addr: &str, target: &str) -> (bool, bool) {
     let Ok(output) = Command::new("/usr/bin/python3")
         .arg(helper)
-        .args(["query", &std::process::id().to_string(), "rename-entry", "--wait", "1.0"])
+        .args(["query", &std::process::id().to_string(), target, "--wait", "1.0"])
         .env("AT_SPI_BUS_ADDRESS", bus_addr)
         .output()
     else {
@@ -377,35 +393,14 @@ fn find_layers_blend_rect(app: &GpuApp) -> Option<[f32; 4]> {
         .map(|e| e.rect)
 }
 
-fn find_active_layer_row_rect(app: &GpuApp) -> Option<[f32; 4]> {
-    let layer_id = app.query_owner().ok()?.editing_layer?;
-    app.target_rect(TargetQuery::LayerRow(layer_id))
-        .filter(|r| valid_rect_f32(*r))
-}
-
-fn find_active_layer_name_rect(app: &GpuApp) -> Option<[f32; 4]> {
-    let query = app.query_owner().ok()?;
-    let editing_id = query.editing_layer?;
-    let label = query
-        .layer_labels
-        .iter()
-        .find(|(id, _)| *id == editing_id)
-        .map(|(_, name)| name.as_str())?;
-    let inv = app.query_inventory()?;
-    let layers = inv.panels.get("Layers")?;
-    layers
-        .elements
-        .iter()
-        .find(|e| {
-            e.kind == ElementKind::TextRun
-                && e.text.as_deref() == Some(label)
-                && valid_rect_f32(e.rect)
-        })
-        .map(|e| e.rect)
-        .or_else(|| {
-            app.target_rect(TargetQuery::LayerRow(editing_id))
-                .filter(|r| valid_rect_f32(*r))
-        })
+fn active_layer_rect(app: &GpuApp, helper: &Path, bus_addr: &str, control: &str) -> Option<[f32; 4]> {
+    let layer = app.query_owner().ok()?.editing_layer?;
+    let id = match control {
+        "row" => format!("author-id:layer-row-{layer}"),
+        "name" | "rename" => format!("author-id:layer-{layer}-{control}"),
+        _ => return None,
+    };
+    parity_journey::rect(helper, bus_addr, std::process::id(), &id).map(|r| r.map(|v| v as f32))
 }
 
 fn wait_for_mapped_popup(app: &GpuApp) -> Option<[f32; 4]> {
@@ -428,25 +423,22 @@ fn wait_for_rename_editor(
     helper: &Path,
     bus_addr: &str,
 ) -> (Option<[f32; 4]>, bool, bool) {
+    let Ok(owner) = app.query_owner() else { return (None, false, false); };
+    let Some(id) = owner.editing_layer else { return (None, false, false); };
+    let target = format!("author-id:layer-{id}-rename");
     let deadline = Instant::now() + Duration::from_millis(800);
     while Instant::now() < deadline {
         app.sync_ui();
-        if let Some(rect) = app
-            .target_rect(TargetQuery::LayerRenameInput)
-            .filter(|r| valid_rect_f32(*r))
-            && app.query_rename_text().is_some()
+        if app.query_rename_text().is_some()
+            && let Some(rect) = active_layer_rect(app, helper, bus_addr, "rename")
         {
-            let (focused, editable) = query_a11y_focused_editable(helper, bus_addr);
-            if focused && editable {
-                return (Some(rect), true, true);
-            }
+            let (focused, editable) = query_a11y_focused_editable(helper, bus_addr, &target);
+            if focused && editable { return (Some(rect), true, true); }
         }
         std::thread::sleep(Duration::from_millis(30));
     }
-    let rect = app
-        .target_rect(TargetQuery::LayerRenameInput)
-        .filter(|r| valid_rect_f32(*r));
-    let (focused, editable) = query_a11y_focused_editable(helper, bus_addr);
+    let rect = active_layer_rect(app, helper, bus_addr, "rename");
+    let (focused, editable) = query_a11y_focused_editable(helper, bus_addr, &target);
     (rect, focused, editable)
 }
 
@@ -477,26 +469,23 @@ fn tap_escape(input: &mut RemoteInput) {
 }
 
 fn capture_and_record(ctx: &CaptureContext<'_>, input: &mut RemoteInput, rec: &StateCapture<'_>) {
-    if rec.status == "captured" {
-        InputDriver::perform(
-            input,
-            &[
-                DriverInput::WaitMs { ms: 100 },
-                DriverInput::Capture { name: rec.state.to_string() },
-            ],
-        );
-    }
+    InputDriver::perform(
+        input,
+        &[
+            DriverInput::WaitMs { ms: 100 },
+            DriverInput::Capture { name: rec.state.to_string() },
+        ],
+    );
+    let (cursor, cursor_source) = canonical_cursor_name(ctx.app.applied_cursor().css_name());
+    let menu_mapped = ctx.app.menu_popup_mapped();
+    let tooltip_mapped = ctx.app.tooltip_popup_mapped();
     let inv = ctx.app.query_inventory();
     let inv_path = ctx.out_dir.join(format!("{}.inventory.json", rec.state));
     if let Some(ref inventory) = inv {
         let _ = std::fs::write(&inv_path, serialize_inventory(inventory));
     }
     let a11y_path = ctx.out_dir.join(format!("{}.a11y.json", rec.state));
-    let a11y_ok = if rec.status == "captured" {
-        dump_a11y(ctx.helper, ctx.bus_addr, &a11y_path)
-    } else {
-        false
-    };
+    let a11y_ok = dump_a11y(ctx.helper, ctx.bus_addr, &a11y_path);
     let layout = ctx.app.layout();
     let owner_q = ctx.app.query_owner().ok();
     let work_area = owner_q
@@ -518,7 +507,6 @@ fn capture_and_record(ctx: &CaptureContext<'_>, input: &mut RemoteInput, rec: &S
         None => "{}".to_string(),
     };
     let editing_json = editing_layer.map_or_else(|| "null".to_string(), |id| id.to_string());
-    let (cursor, cursor_source) = canonical_cursor_name(ctx.app.applied_cursor().css_name());
     let meta = format!(
         "{{\"run_id\":{},\"state\":{},\"host\":\"gpu\",\"theme\":{},\"scale\":{:.2},\
          \"logical_size\":[{},{}],\"fixture\":{},\"reduced_motion\":{},\
@@ -560,8 +548,8 @@ fn capture_and_record(ctx: &CaptureContext<'_>, input: &mut RemoteInput, rec: &S
         json_opt_rect_f32(rec.target_rect),
         json_opt_str(rec.target_name),
         json_opt_point(rec.point),
-        ctx.app.menu_popup_mapped(),
-        ctx.app.tooltip_popup_mapped(),
+        menu_mapped,
+        tooltip_mapped,
         json_opt_bool(rec.rename_focused),
         json_opt_bool(rec.rename_editable),
         json_escape(cursor),
@@ -719,7 +707,7 @@ fn native_parity_capture() {
                 let target = if state == "hovered" {
                     find_layers_blend_rect(&app).map(|r| (r, "Layer blend mode"))
                 } else {
-                    find_active_layer_row_rect(&app).map(|r| (r, "Active layer row"))
+                    active_layer_rect(&app, &a11y_helper, &bus_addr, "row").map(|r| (r, "Active layer row"))
                 };
                 if let Some((rect, name)) = target {
                     let pt = center(rect);
@@ -773,7 +761,7 @@ fn native_parity_capture() {
                 let target = if state == "pressed" {
                     find_layers_blend_rect(&app).map(|r| (r, "Layer blend mode"))
                 } else {
-                    find_active_layer_row_rect(&app).map(|r| (r, "Active layer row"))
+                    active_layer_rect(&app, &a11y_helper, &bus_addr, "row").map(|r| (r, "Active layer row"))
                 };
                 if let Some((rect, name)) = target {
                     let pt = center(rect);
@@ -903,7 +891,7 @@ fn native_parity_capture() {
                 }
             }
             "rename-editor" => {
-                let label_rect = find_active_layer_name_rect(&app);
+                let label_rect = active_layer_rect(&app, &a11y_helper, &bus_addr, "name");
                 let mut pt = None;
                 if let Some(rect) = label_rect {
                     let p = center(rect);
@@ -952,7 +940,69 @@ fn native_parity_capture() {
                 quiet(&app);
                 move_neutral(&app, &mut input);
             }
-            other => panic!("Unsupported parity capture state for GPU driver: {other}"),
+            other => {
+                let query = |kind: &str| parity_journey::rect(&a11y_helper, &bus_addr, std::process::id(), kind);
+                let native = |target| app.target_rect(target).map(|r| r.map(f64::from));
+                let locate = |kind: &str| match kind {
+                    "dock-right-edge" => native(TargetQuery::RightColumnEdge),
+                    "layers-grip" => native(TargetQuery::GroupGrip(Panel::Layers)),
+                    "brushes-list" => native(TargetQuery::BrushesList),
+                    "button:G-Pen" => query(kind).filter(|r| {
+                        let p = [(r[0] + r[2] * 0.5) as f32, (r[1] + r[3] * 0.5) as f32];
+                        let preset = format!("BrushPreset {{ id: {} }}", DefaultBrushPreset::GPen as u32);
+                        app.query_hits(vec![p]).into_iter().next().flatten().is_some_and(|hit| {
+                            hit.contains("ToolChoice") && hit.contains(&preset)
+                        })
+                    }),
+                    "native-bubble" => {
+                        let snapshot = app.shared.model.snapshot.load_full();
+                        let snapshot = snapshot.as_ref().as_ref()?;
+                        let bubble = snapshot.bubbles.iter().find(|b| b.view.preview == Some(DefaultBrushPreset::GPen as u32))?;
+                        query(&format!("author-id:bubble-{}", bubble.view.id)).and_then(|_| native(TargetQuery::Bubble(bubble.view.id)))
+                    },
+                    "native-drawer" => {
+                        let snapshot = app.shared.model.snapshot.load_full();
+                        let snapshot = snapshot.as_ref().as_ref()?;
+                        let group = snapshot.customization.column_drawers.iter().find_map(|drawer| match drawer.anchor {
+                            layer_ui::DrawerAnchor::Column { group, origin: Panel::Layers, .. } => Some(group),
+                            _ => None,
+                        })?;
+                        query(&format!("author-id:column-drawer-{group}"))
+                    },
+                    "button:Foreground color" => native(TargetQuery::ColorSlot(layer_ui::ColorSlot::Foreground)),
+                    "horizontal-size" | "vertical-size" | "size-readout" => query(kind).filter(|r| {
+                        let p = [(r[0] + r[2] * 0.5) as f32, (r[1] + r[3] * 0.5) as f32];
+                        app.query_hits(vec![p]).into_iter().next().flatten().is_some_and(|hit| {
+                            let h = hit.to_lowercase();
+                            match kind {
+                                "horizontal-size" => h.contains("toolsettings") && h.contains("size") && h.contains("slider"),
+                                "vertical-size" => h.contains("toolbar") && h.contains("size") && h.contains("slider"),
+                                _ => h.contains("toolsettings") && h.contains("size") && !h.contains("slider"),
+                            }
+                        })
+                    }),
+                    kind if kind.starts_with("popup:") => query(kind).and_then(|_| app.menu_popup_mapped().then(|| native(TargetQuery::PopupMenu)).flatten()),
+                    kind if kind.starts_with("tooltip:") => query(kind).and_then(|_| app.tooltip_popup_mapped().then(|| native(TargetQuery::PopupTooltip)).flatten()),
+                    _ => query(kind),
+                };
+                let neutral = [f64::from(size[0]) * 0.5, f64::from(size[1]) * 0.5];
+                let private_input = input.dir.clone();
+                let journey = parity_journey::run(other, neutral, locate,
+                    || app.query_owner().ok().map(|q| f64::from(q.active_brush_diameter)),
+                    |kind| kind == "open-second" && parity_journey::second_fixture(&fixture, &private_input).is_some_and(|path| app.open_photo(path).is_ok()),
+                    |events| perform_journey(&mut input, events))
+                    .unwrap_or_else(|| panic!("Unsupported parity capture state for GPU driver: {other}"));
+                let motion_observed = app.shared.model.snapshot.load_full().as_ref().as_ref().map(|snapshot| snapshot.settings.reduced_motion);
+                capture_and_record(&ctx, &mut input, &StateCapture {
+                    state, opener_rect: journey.opener.map(|r| r.map(|v| v as f32)), popup_rect: journey.popup.map(|r| r.map(|v| v as f32)),
+                    rename_rect: None, target_rect: journey.target.map(|r| r.map(|v| v as f32)), target_name: Some(state), point: journey.point,
+                    rename_focused: None, rename_editable: None,
+                    step: if journey.observed { "native journey observed" } else { "required native observation unavailable" }, status: "captured",
+                });
+                journey.finish(|events| perform_journey(&mut input, events));
+                let restored = journey.before_value.and_then(|_| app.query_owner().ok().map(|q| f64::from(q.active_brush_diameter)));
+                journey.write_observation(&out_dir, state, motion_observed, restored);
+            }
         }
     }
 

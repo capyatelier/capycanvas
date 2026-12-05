@@ -137,6 +137,10 @@ fn start_process() {
 }
 
 pub fn run() -> gtk::glib::ExitCode {
+    run_with_args(&std::env::args_os().collect::<Vec<_>>())
+}
+
+pub fn run_with_args(args: &[std::ffi::OsString]) -> gtk::glib::ExitCode {
     start_process();
     let (app, active) = application(storage::APP_ID);
     let unsupported = Rc::new(std::cell::Cell::new(false));
@@ -151,7 +155,7 @@ pub fn run() -> gtk::glib::ExitCode {
         }
         std::ops::ControlFlow::Continue(())
     }));
-    let result = app.run();
+    let result = app.run_with_args_os(args);
     let windows = std::mem::take(&mut *active.borrow_mut());
     drop(windows);
     if unsupported.get() {
