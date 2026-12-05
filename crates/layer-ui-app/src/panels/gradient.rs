@@ -126,7 +126,7 @@ impl GradientEditor {
         ctx.text(layout.label, &control.label, TextRole::CaptionSecondary, TextAlign::Start);
         let (selected, menu) = selected_choice_menu(&model.interpolation_label, gradient.interpolation, enabled,
             model.interpolations.iter().map(|(value, label)| (*value, label)), |value| target.edit_action(GradientEdit::Interpolation { value }, None));
-        paint_context_menu_button(ctx, layout.interpolation, None, &selected, key("interpolation"), menu);
+        paint_context_menu_button(ctx, layout.interpolation, layer_ui_kit::CapyMenuButton::ChoiceField, None, &selected, key("interpolation"), menu);
         let button = |ctx: &mut PanelContentContext<'_>, rect, label: &str, icon: &'static str, name: &str, edit, enabled| {
             let action_key = key(name);
             let author_id = ctx.declares_a11y().then(|| author(name));

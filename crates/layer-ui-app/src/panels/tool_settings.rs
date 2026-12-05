@@ -120,7 +120,7 @@ impl PanelModule for ToolSettingsPanel {
                 ctx.text(caption, label, TextRole::Body, TextAlign::Start);
                 let Some(selected) = items.iter().find(|item| item.selected).or_else(|| items.first()) else { continue };
                 let menu = tool_choice_menu(label, ToolChoices::Items(items).iter());
-                paint_labeled_context_menu_button(ctx, button, None, &selected.label, hash_key(("color-picker", id)), menu, label);
+                paint_labeled_context_menu_button(ctx, button, layer_ui_kit::CapyMenuButton::ChoiceField, None, [&selected.label, label], hash_key(("color-picker", id)), menu);
             }
             return;
         }
@@ -263,7 +263,7 @@ impl NumericPanelControls {
             }
             ToolField::Buttons(items, style, kind) => paint_tool_controls(ctx, rect, style, items.iter(),
                 |i| key(kind, (!matches!(items, ToolChoices::One(_))).then_some(i))),
-            ToolField::Menu(label, items, kind) => paint_tool_choice_menu(ctx, rect, label, key(kind, None), items.iter()),
+            ToolField::Menu(label, items, kind, class) => paint_tool_choice_menu(ctx, rect, class, label, key(kind, None), items.iter()),
         }
         None
     }

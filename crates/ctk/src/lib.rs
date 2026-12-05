@@ -94,7 +94,7 @@ pub use style::{
     ControlTransitions, DefaultButtonClass, DefaultClass, DefaultDialogClass,
     DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,
     DefaultWindowControlClass, DialogCatalog, DialogStyle, ElevationTokens, FocusRing,
-    GlassSurfaceStyle, IconNames, IconRole, IconTokens, Lerp, MenuButtonCatalog, MenuButtonStyle,
+    GlassSurfaceStyle, IconNames, IconRole, IconTokens, Lerp, MenuButtonCatalog, MenuButtonMetrics, MenuButtonStyle,
     MenuCatalog, MenuStyle, MotionTokens, ParleyTextMeasurer, RadiusTokens, ScrollbarCatalog,
     ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow,
     SliderCatalog, SliderStyle, SpacingTokens, StyleTweens, SurfaceCatalog, SurfaceTone,

@@ -74,7 +74,7 @@ impl PanelModule for AdjustmentsPanel {
                     ctx.record(ElementKind::Icon, icon, Some(category.icon));
                     field
                 } else { dd_r };
-                paint_context_menu_button(ctx, dropdown, None, active_cat, category_menu_key(), (!categories.is_empty()).then_some(model));
+                paint_context_menu_button(ctx, dropdown, layer_ui_kit::CapyMenuButton::ChoiceField, None, active_cat, category_menu_key(), (!categories.is_empty()).then_some(model));
             }
             let search_k = search_toggle_key();
             let search_st = ctx.interaction_for_part(&PanelPartKey::Local(search_k), None).with(Interaction::SELECTED, self.search.opened());

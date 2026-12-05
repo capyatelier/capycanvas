@@ -1,4 +1,4 @@
-use ctk::{Border, Checkbox, Grid, Interaction, MenuButton, PaintCtx, Span, place, RingArcSpec, SegmentedControl, SegmentedItem, Separator, ToggleSwitch, visible_rows};
+use ctk::{Border, Checkbox, Grid, Interaction, PaintCtx, Span, place, RingArcSpec, SegmentedControl, SegmentedItem, Separator, ToggleSwitch, visible_rows};
 use ctk_scene::{
     Color, Edges, FillStyle, GradientStop, GradientStops, IconId, PolylineVertex, Radii, Rect,
     ShapeKind, StrokeAlign, TextAlign, TextTruncate,
@@ -388,18 +388,15 @@ impl PalettePanelRects {
         (fixed + grid.preferred_viewport_height(count) as f32, layer_ui::PanelScrollMeasurement { fixed_height: fixed, unit_height: pitch })
     }
     pub fn footer_widths<T, O>(
-        ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, body: Rect,
+        ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme,
         palette: &str, name: &str, detail: &str, state: Interaction,
     ) -> [f32; 2] {
         use ctk::style::MenuButtonCatalog;
         const SELECTOR_MAX_CHARS: usize = 14;
         let m = &theme.metrics;
         let style = theme.menu_button_style(CapyMenuButton::PaletteSelector, ctx.tone, state);
-        let sample = Rect::new(0., 0., body.width, m.control_height);
-        let layout = MenuButton::<CapyMenuButton>::layout(sample, false, &style);
         let prefix = palette.char_indices().nth(SELECTOR_MAX_CHARS).map_or(palette, |(end, _)| &palette[..end]);
-        let overhead = layout.text_rect.x + (sample.max_x() - layout.chevron_rect.x) + style.text_gap;
-        let selector = (ctx.measure_text(prefix, style.text, None).width + overhead).ceil();
+        let selector = style.metrics.natural_width(false, ctx.measure_text(prefix, style.text, None).width).ceil();
         let info = (ctx.measure_text(name, m.typography.body, None).width + 2. * m.spacing.md)
             .max(ctx.measure_text(detail, m.typography.caption, None).width + m.spacing.md).ceil();
         [selector, info]
@@ -491,7 +488,7 @@ impl<'a> PalettePanelPaint<'a> {
         let (selected, name) = spec.library.selected_color_info(spec.colors.definition(), spec.localizer);
         let detail = layer_ui::ColorLibrary::color_detail(spec.colors);
         let grid = PalettePanelRects::grid(body.width, m);
-        let widths = PalettePanelRects::footer_widths(ctx, theme, body, &palette.name, &name, &detail, spec.selector_state);
+        let widths = PalettePanelRects::footer_widths(ctx, theme, &palette.name, &name, &detail, spec.selector_state);
         let rects = PalettePanelRects::compute(body, Self::history_rows(spec.expanded), grid, palette.swatches.len() + 1, widths, m);
         Some(Self { rects, palette, name, detail, grid, history: &spec.library.history, expanded: spec.expanded, selected })
     }
@@ -2523,7 +2520,7 @@ mod tests {
                 let state = Interaction::default();
                 let style = theme.menu_button_style(CapyMenuButton::PaletteSelector, SurfaceTone::Opaque, state);
                 assert_eq!(style.text, m.typography.body);
-                let widths = PalettePanelRects::footer_widths(ctx, &theme, body, "Ocean Study", "Charcoal", "#2E2E2E", state);
+                let widths = PalettePanelRects::footer_widths(ctx, &theme, "Ocean Study", "Charcoal", "#2E2E2E", state);
                 let rects = PalettePanelRects::compute(body, 1, grid, 18, widths, m);
                 assert_eq!(rects.scroll_vp, Rect::new(94., 707., 226., 110.));
                 assert_eq!(rects.history_divider, Rect::new(94., 700., 226., 1.));
@@ -2538,7 +2535,7 @@ mod tests {
                 assert_eq!(menu.chevron_rect.width, 14.);
                 let advance = ctx.measure_text("Ocean Study", style.text, None).width.ceil();
                 assert_eq!(menu.chevron_rect.x, 100. + advance + 4.);
-                let native = MenuButton::<CapyMenuButton>::layout(Rect::new(94., 850., 120., 26.), false, &style);
+                let native = ctk::MenuButton::<CapyMenuButton>::layout(Rect::new(94., 850., 120., 26.), false, &style);
                 assert_eq!(native.chevron_rect, Rect::new(194., 856., 14., 14.));
                 assert_eq!(menu.chevron_rect.x - menu.text_rect.max_x(), 4.);
                 let icons = crate::capy_icons();

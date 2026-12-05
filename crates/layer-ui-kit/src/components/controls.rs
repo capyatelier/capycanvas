@@ -42,7 +42,7 @@ pub fn paint_panel_menu<T, O>(
     if let (Some(icon), Some(bounds)) = (icon, layout.icon_rect) { record(ElementKind::Icon, bounds, Some(icon)); }
     record(ElementKind::MenuButton, rect, Some(label));
     record(ElementKind::TextRun, layout.text_rect, Some(label));
-    record(ElementKind::Icon, layout.chevron_rect, Some(layout.chevron_icon));
+    if !layout.chevron_rect.is_empty() { record(ElementKind::Icon, layout.chevron_rect, Some(layout.chevron_icon)); }
     layout
 }
 
@@ -268,8 +268,12 @@ impl ToolbarButton {
     ) {
         use super::ElementKind;
         let (m, c) = (&theme.metrics, &theme.palette);
-        let disabled = self.state.contains(Interaction::DISABLED);
-        let tint = if disabled { c.text.with_alpha(0.45) } else { c.text };
+        let content_opacity = match (self.state.is_disabled(), has_variants) {
+            (false, _) => 1.,
+            (true, true) => 0.45,
+            (true, false) => 0.45 * 0.30,
+        };
+        let tint = c.text.with_alpha(c.text.0[3] * content_opacity);
         let isz = (self.style.tile_icon_size as f32)
             .min(self.rect.width - m.spacing.lg)
             .min(self.rect.height - m.spacing.lg)
@@ -666,17 +670,7 @@ pub fn paint_tool_action_button<T, O>(
 ) -> Rect {
     let (m, c) = (&theme.metrics, &theme.palette);
     let disabled = state.contains(Interaction::DISABLED);
-    let base = if state.contains(Interaction::SELECTED) { c.selection } else { c.text_input_fill };
-    let fill = if disabled {
-        base.with_alpha(0.45)
-    } else {
-        theme.state_tint(base, state, 0.08, 0.16)
-    };
-    ctx.declare(rect)
-        .radius(m.radius.control)
-        .fill(fill)
-        .border(theme.high_contrast_border())
-        .finish();
+    Button::new(CapyButton::PanelAction, rect).state(state).paint(ctx, theme);
     let fg = if disabled { c.text.with_alpha(0.45) } else { c.text };
     let style = if bold { m.typography.header } else { m.typography.body };
     let text_w = ctx.measure_text(label, style, None).width;
@@ -1193,7 +1187,7 @@ pub enum ToolField<'a> {
     Range(&'a str, [&'a ToolSetting; 2], bool),
     Gradient(&'a PropertyControl),
     Buttons(ToolChoices<'a>, ToolControlStyle, u8),
-    Menu(&'a str, ToolChoices<'a>, u8),
+    Menu(&'a str, ToolChoices<'a>, u8, CapyMenuButton),
 }
 
 impl ToolSettingsRow<'_> {
@@ -1229,7 +1223,7 @@ impl ToolSettingsRow<'_> {
                     let height = (rect.height - m.typography.label.line_height).max(tsm::SEG_BTN_SIZE);
                     (titled(&mut field, label, height), F::Buttons(choices, ToolControlStyle::Grid { columns: *columns as usize }, 8))
                 } else {
-                    (titled(&mut field, label, tsm::SEG_BTN_SIZE), F::Menu(label, choices, 5))
+                    (titled(&mut field, label, tsm::SEG_BTN_SIZE), F::Menu(label, choices, 5, CapyMenuButton::ChoiceField))
                 };
                 field(r, control);
             }
@@ -1241,7 +1235,7 @@ impl ToolSettingsRow<'_> {
             Self::CommandGroup { label, segmented: bars, commands } => {
                 let r = titled(&mut field, label, tsm::SEG_BTN_SIZE);
                 let choices = ToolChoices::Commands(commands);
-                field(r, if *bars { F::Buttons(choices, segmented, 7) } else { F::Menu(label, choices, 6) });
+                field(r, if *bars { F::Buttons(choices, segmented, 7) } else { F::Menu(label, choices, 6, CapyMenuButton::ChoiceField) });
             }
             Self::ActionRow { row_kind, commands } => field(rect, F::Buttons(ToolChoices::Commands(commands),
                 ToolControlStyle::ActionRow { kind: *row_kind, brush_changed }, 9)),
@@ -1250,17 +1244,18 @@ impl ToolSettingsRow<'_> {
 }
 
 pub fn place_tool_options<'a>(
-    options: &'a [ToolOption], style: ToolOptionsStyle, axis: Axis, rect: Rect, m: &CapyMetrics,
+    options: &'a [ToolOption], style: ToolOptionsStyle, tiles: layer_ui::TileStyle, axis: Axis, rect: Rect, m: &CapyMetrics,
     mut place: impl FnMut(usize, Rect, ToolField<'a>),
 ) -> Rect {
     use ToolField as F;
     let vertical = axis == Axis::Vertical;
-    let button = if vertical { [rect.width.min(m.tile_size), m.tile_size] } else { [m.tile_size, rect.height.min(m.tile_size)] };
+    let button = tiles.size();
     let sizes = tool_options_slot_sizes(options, style, axis, rect, m);
-    let fit = layer_ui::tool_options_layout(rect.width, rect.height, axis, &sizes, button, m.spacing.sm);
+    let fit = layer_ui::tool_options_layout(rect.width, rect.height, axis, &sizes, button, tiles.gap());
     for (i, (option, slot)) in options.iter().zip(fit.fields).enumerate() {
         let Some(slot) = slot else { continue };
-        let r = bounds_to_rect(slot).translate(rect.x, rect.y);
+        let slot = bounds_to_rect(slot).translate(rect.x, rect.y);
+        let r = ctk::place(slot, Span::inset(tool_option_margin(option, axis), 0.), Span::FILL);
         let inset = |min| Rect::new(r.x, r.y + m.spacing.sm, r.width, (r.height - m.spacing.lg).max(min));
         let (r, field) = match option {
             ToolOption::Numeric(s) => (r, F::Number(s, if vertical || !style.sliders { ToolNumberStyle::Compact { vertical, icon: layer_ui::tool_setting_icon(s.id) } } else { ToolNumberStyle::Toolbar { icon: (!style.text).then(|| layer_ui::tool_setting_icon(s.id)) } })),
@@ -1269,7 +1264,9 @@ pub fn place_tool_options<'a>(
                 let seg = if vertical { r } else { inset(tbm::OPTION_SEG_MIN_SIZE) };
                 (seg, F::Buttons(ToolChoices::Items(items), ToolControlStyle::Segmented { vertical: vertical && items.len() > 1 && seg.height > seg.width }, 1))
             }
-            ToolOption::Choice { label, items, .. } => (inset(tbm::OPTION_BTN_MIN_HEIGHT), F::Menu(label, ToolChoices::Items(items), 3)),
+            ToolOption::Choice { label, items, .. } => (if vertical { inset(tbm::OPTION_BTN_MIN_HEIGHT) } else {
+                ctk::place(r, Span::FILL, Span::Center { size: m.control_height.min(r.height) })
+            }, F::Menu(label, ToolChoices::Items(items), 3, if vertical { CapyMenuButton::VerticalChoice } else { CapyMenuButton::ChoiceField })),
             ToolOption::Checklist { items, .. } => (r, F::Buttons(ToolChoices::Items(items), ToolControlStyle::Check { compact: true }, 4)),
             ToolOption::Gradient(control) => (inset(tbm::OPTION_BTN_MIN_HEIGHT), F::Gradient(control)),
             ToolOption::Action { state, checkable } => {
@@ -1625,45 +1622,64 @@ pub fn tool_options_slot_sizes(
     let row_h = rect.height.min(tile_size);
     options
         .iter()
-        .map(|opt| match opt {
-            ToolOption::Numeric(_) if vertical || !style.sliders => {
-                [rect.width.min(tile_size), tile_size]
-            }
-            ToolOption::Numeric(s) => {
-                let caption = toolbar_number_label_width(&s.label, style.text, m);
-                let style = TextStyle::new(m.typography.body.size).with_weight(m.typography.body.weight).with_tabular_nums(true);
-                let value_width = with_shared_measurer(|measure| s.numeric.width_samples(true).iter().map(|value|
-                    measure.measure(TextMeasureRequest::new(value, style)).width.ceil()).fold(0., f32::max));
-                [caption + m.spacing.sm + TOOLBAR_SLIDER_WIDTH + 2. + value_width + 8., row_h]
-            }
-            ToolOption::Range { .. } if vertical => {
-                [rect.width.min(tile_size), (tile_size * 2.5).min(rect.height).max(tile_size)]
-            }
-            ToolOption::Range { .. } => {
-                [tbm::OPTION_DROPDOWN_WIDTH + tbm::OPTION_COMPACT_WIDTH, row_h]
-            }
-            ToolOption::Choice { segmented: true, items, .. } if vertical => [
-                rect.width.min(tile_size),
-                (items.len().clamp(1, 6) as f32 * tbm::OPTION_SEG_ITEM_WIDTH).max(tile_size),
-            ],
-            ToolOption::Choice { segmented: true, items, .. } => {
-                [items.len().clamp(1, 6) as f32 * tbm::OPTION_SEG_ITEM_WIDTH + tbm::OPTION_SEG_PAD, row_h]
-            }
-            ToolOption::Choice { .. } | ToolOption::Gradient(_) if vertical => {
-                [rect.width.min(tbm::OPTION_DROPDOWN_WIDTH), tile_size]
-            }
-            ToolOption::Choice { .. } | ToolOption::Gradient(_) => [tbm::OPTION_DROPDOWN_WIDTH, row_h],
-            ToolOption::Checklist { items, .. } => {
-                [(items.len().max(1) as f32 * tbm::OPTION_DROPDOWN_WIDTH).min(rect.width), row_h]
-            }
-            ToolOption::Action { .. } if vertical => [rect.width.min(tbm::OPTION_ACTION_MAX_WIDTH), tile_size],
-            ToolOption::Action { state, .. } => [
-                (state.label.len() as f32 * tbm::OPTION_ACTION_CHAR_WIDTH + tbm::OPTION_ACTION_PAD)
-                    .clamp(tile_size, tbm::OPTION_ACTION_MAX_WIDTH),
-                row_h,
-            ],
+        .map(|opt| {
+            let [width, height] = match opt {
+                ToolOption::Numeric(_) if vertical || !style.sliders => {
+                    [rect.width.min(tile_size), tile_size]
+                }
+                ToolOption::Numeric(s) => {
+                    let caption = toolbar_number_label_width(&s.label, style.text, m);
+                    let style = TextStyle::new(m.typography.body.size).with_weight(m.typography.body.weight).with_tabular_nums(true);
+                    let value_width = with_shared_measurer(|measure| s.numeric.width_samples(true).iter().map(|value|
+                        measure.measure(TextMeasureRequest::new(value, style)).width.ceil()).fold(0., f32::max));
+                    [caption + m.spacing.sm + TOOLBAR_SLIDER_WIDTH + 2. + value_width + 2. * PANEL_CONTROL_METRICS.field_padding, row_h]
+                }
+                ToolOption::Range { .. } if vertical => {
+                    [rect.width.min(tile_size), (tile_size * 2.5).min(rect.height).max(tile_size)]
+                }
+                ToolOption::Range { .. } => {
+                    [tbm::OPTION_DROPDOWN_WIDTH + tbm::OPTION_COMPACT_WIDTH, row_h]
+                }
+                ToolOption::Choice { segmented: true, items, .. } if vertical => [
+                    rect.width.min(tile_size),
+                    (items.len().clamp(1, 6) as f32 * tbm::OPTION_SEG_ITEM_WIDTH).max(tile_size),
+                ],
+                ToolOption::Choice { segmented: true, items, .. } => {
+                    [items.len().clamp(1, 6) as f32 * tbm::OPTION_SEG_ITEM_WIDTH + tbm::OPTION_SEG_PAD, row_h]
+                }
+                ToolOption::Choice { .. } | ToolOption::Gradient(_) if vertical => {
+                    [rect.width.min(tbm::OPTION_DROPDOWN_WIDTH), tile_size]
+                }
+                ToolOption::Choice { items, .. } => {
+                    let selected = items.iter().find(|item| item.selected).or_else(|| items.first());
+                    let header = m.typography.header;
+                    let limit = measure_text_width_shared("0", header) * 16.;
+                    let label = selected.map_or(0., |item| measure_text_width_shared(&item.label, header).min(limit).ceil());
+                    let icon = selected.and_then(|item| ToolChoiceItem::Choice(item).icon());
+                    [m.choice_field_metrics().natural_width(icon.is_some(), label), row_h]
+                }
+                ToolOption::Gradient(_) => [tbm::OPTION_DROPDOWN_WIDTH, row_h],
+                ToolOption::Checklist { items, .. } => {
+                    [(items.len().max(1) as f32 * tbm::OPTION_DROPDOWN_WIDTH).min(rect.width), row_h]
+                }
+                ToolOption::Action { .. } if vertical => [rect.width.min(tbm::OPTION_ACTION_MAX_WIDTH), tile_size],
+                ToolOption::Action { state, .. } => [
+                    (state.label.len() as f32 * tbm::OPTION_ACTION_CHAR_WIDTH + tbm::OPTION_ACTION_PAD)
+                        .clamp(tile_size, tbm::OPTION_ACTION_MAX_WIDTH),
+                    row_h,
+                ],
+            };
+            [width + 2. * tool_option_margin(opt, axis), height]
         })
         .collect()
+}
+
+fn tool_option_margin(option: &ToolOption, axis: Axis) -> f32 {
+    match option {
+        _ if axis == Axis::Vertical => 0.,
+        ToolOption::Action { state, checkable } if !checkable || state.icon.is_some() => 0.,
+        _ => 5.,
+    }
 }
 
 pub(super) const TOOLBAR_SLIDER_WIDTH: f32 = 60.;
@@ -1715,6 +1731,39 @@ mod tests {
     use super::*;
     use ctk::{Component, Components, SceneAssembly};
     use ctk_scene::{DrawCmd, TransformTree};
+
+    #[test]
+    fn choice_fields_place_the_icon_caption_and_arrow_at_the_native_insets() {
+        let theme = CapyTheme::light_default();
+        for (name, x, width, icon_x, caption_x, caption_width, arrow_x) in [
+            ("Pen", 269., 84., 275., 297., 28., 331.),
+            ("G-Pen", 365., 102., 371., 393., 46., 445.),
+        ] {
+            let (field, _) = capture([1440., 900.], |ctx| paint_panel_menu(ctx, &theme, CapyMenuButton::ChoiceField,
+                Rect::new(x, 53., width, 26.), Some("pen"), name, Interaction::NONE, |_, _, _| {}));
+            assert_eq!(field.icon_rect, Some(Rect::new(icon_x, 58., 16., 16.)));
+            assert_eq!(field.text_rect, Rect::new(caption_x, 57., caption_width, 18.));
+            assert_eq!(field.chevron_rect, Rect::new(arrow_x, 58., 16., 16.));
+        }
+    }
+
+    #[test]
+    fn long_choice_names_leave_space_for_the_following_toolbar_fields() {
+        with_shared_measurer(|measure| measure.fonts().wait_until_ready());
+        let metrics = &crate::CAPY_METRICS;
+        let choice = ToolOption::Choice {
+            id: "brush", label: "Brush".into(), segmented: false, labeled: true,
+            columns: None, beside: None, before: None, heading: None,
+            items: vec![ToolSetItem {
+                enabled: true, disabled_reason: None, label: "A very long handwritten brush preset name".into(),
+                icon: "pen", action: layer_ui::UiAction::Invoke { command: layer_ui::CommandId::Pen },
+                tap_action: None, selected: true, preview: None, changed: false,
+            }],
+        };
+        let slot = tool_options_slot_sizes(&[choice], ToolOptionsStyle::default(), Axis::Horizontal,
+            Rect::new(0., 0., 1400., 36.), metrics)[0];
+        assert_eq!(slot[0], (16. * measure_text_width_shared("0", metrics.typography.header)).ceil() + 56. + 10.);
+    }
 
     struct PaintProbe<F>(Option<F>);
     impl<F: FnOnce(&mut PaintCtx<'_, (), u8>)> Component for PaintProbe<F> {
@@ -1860,6 +1909,15 @@ mod tests {
             DrawCmd::Icon { tint, .. } if (tint[3] - 0.45).abs() < 1e-3
         )));
         assert!(tile_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(_))));
+
+        let (_, redo) = capture([54., 54.], |ctx| {
+            let button = ToolbarButton { rect: Rect::new(0., 0., 54., 54.), style: layer_ui::TileStyle::Large.into(),
+                state: Interaction::DISABLED, drawer_edge: None };
+            let choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Redo });
+            button.paint(ctx, &theme, &choice, ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
+        });
+        assert!(redo.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, tint, .. }
+            if icon.as_str() == "redo" && (tint[3] - 0.45 * 0.30).abs() < 1e-5)));
 
         let (_, div_cmds) = capture([60.0, 60.0], |ctx| {
             paint_toolbar_divider(ctx, &theme, Rect::new(0.0, 0.0, 36.0, 10.0), true);

@@ -941,6 +941,30 @@ mod tests {
     }
 
     #[test]
+    fn drawing_target_and_layer_title_share_list_ink_in_both_themes() {
+        for dark in [false, true] {
+            let (host, built, inventory) = mounted_layers(WorkspacePreset::Illustrator, dark);
+            let snapshot = host.snapshot().unwrap();
+            let layer = snapshot.document.layers.iter().find(|l| l.drawing && l.selected).unwrap();
+            let palette = snapshot.settings.palette_for(if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light });
+            let ink = layer_ui_kit::theme::color_from_glass(palette.controls.foreground).0;
+            let row = inventory.panels["Layers"].elements.iter().find(|e|
+                e.kind == ElementKind::ListRow && e.text.as_deref() == Some(layer.label.as_str())).unwrap();
+            let row = Rect::from_array(row.rect);
+            let (title, _) = built.scene.text_runs_in_view().find(|(run, r)|
+                run.text.as_ref() == layer.label && row.contains(midway(*r))).unwrap();
+            assert_eq!(title.color, ink);
+            for glyph in [layer.selection_icon, "layer-eye-symbolic"] {
+                let tint = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::Icon { icon, tint, .. } if icon.as_str() == glyph && row.contains(midway(cmd.world_bounds(&built.scene.transforms))) => Some(*tint),
+                    _ => None,
+                });
+                assert_eq!(tint, Some(ink), "{glyph} in selected layer");
+            }
+        }
+    }
+
+    #[test]
     fn mounted_layer_row_routes_the_thumbnail_and_retires_its_controls_with_the_document() {
         let (mut host, _, _) = mounted_layers(WorkspacePreset::Illustrator, false);
         host.set_accessibility_active(true);

@@ -1237,9 +1237,64 @@ fn mounted_navigator_uses_the_native_command_cells_and_grip_ink() {
     }
 }
 
+#[test]
+fn mounted_menu_and_action_faces_follow_their_native_control_roles() {
+    for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        let (_, mut host, _) = drawing_panel_fixture(preset);
+        for dark in [false, true] {
+            let (built, inventory) = host.build_scene_with_inventory([1440., 900.], 1., Some(dark), 10);
+            let snapshot = host.snapshot().unwrap();
+            let palette = snapshot.settings.palette_for(if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light });
+            let color = |t| layer_ui_kit::theme::color_from_glass(t).0;
+            let input = ctk_scene::Color::from_rgb_u8(palette.input.0, 1.).0;
+            let face = |panel: &str, name: &str, kind, expected| {
+                let entry = inventory.panels[panel].elements.iter().find(|e| e.kind == kind && e.text.as_deref() == Some(name)).unwrap();
+                let bounds = ctk_scene::Rect::from_array(entry.rect);
+                assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+                    DrawCmd::QuadSdf { fill, rect, transform, .. } if *fill == expected && world_rect_of_cmd(&built.scene, *rect, *transform) == bounds)),
+                    "{panel} {name} must paint its control face at {bounds:?} ({expected:?})");
+            };
+            for (panel, name) in [("Properties", "Normal"), ("Properties", "Full color")] {
+                face(panel, name, ElementKind::MenuButton, input);
+            }
+            face("Layers", "Normal", ElementKind::MenuButton, color(palette.controls.fill));
+            face("Properties", "Add Filter", ElementKind::MenuButton, color(palette.controls.fill));
+            if preset == WorkspacePreset::Illustrator {
+                face("ToolSettings", "Edit Brush…", ElementKind::Button, color(palette.control_fill));
+            } else {
+                for (panel, name) in [("Histogram", "Visible"), ("Histogram", "RGB"), ("Commands", "Pen"), ("Commands", "G-Pen")] {
+                    face(panel, name, ElementKind::MenuButton, input);
+                }
+            }
+        }
+    }
+}
+
 fn natural_text_width(text: &str, size: f32, weight: f32, tabular: bool) -> f32 {
     let style = ctk_scene::TextStyle::new(size).with_weight(weight).with_tabular_nums(tabular);
     ctk::with_shared_measurer(|m| m.measure(ctk_scene::TextMeasureRequest::new(text, style)).width).ceil()
+}
+
+#[test]
+fn mounted_pen_dynamics_distinguish_active_inputs_from_the_add_affordance() {
+    let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Illustrator);
+    for (theme, alpha) in [(layer_ui_kit::CapyTheme::light_default(), 0.55),
+        (layer_ui_kit::CapyTheme::dark_default(), 0.55),
+        (layer_ui_kit::CapyTheme::dark_default().with_high_contrast(true), 0.90)] {
+        let frame = host.build_scene_with_theme([1440., 900.], 1., theme, 1);
+        let tree = host.build_accessibility_tree();
+        for (id, icon, opacity) in [("size", "layer-pen-pressure-symbolic", alpha),
+            ("flow", "layer-pen-symbolic", alpha * 0.45), ("hardness", "layer-pen-symbolic", alpha * 0.45)] {
+            let author = format!("tool-setting-inputs-{id}");
+            let button = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(&author)).unwrap().1.bounds().unwrap();
+            assert_eq!(button.width(), 20.);
+            let glyph = ctk_scene::Rect::new(button.x0 as f32 + 2., button.y0 as f32, 14., 14.);
+            let ink = theme.palette.text.with_alpha(opacity).0;
+            assert!(frame.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+                DrawCmd::Icon { rect, icon: name, tint, transform, .. } if name.as_str() == icon && *tint == ink
+                    && world_rect_of_cmd(&frame.scene, *rect, *transform) == glyph)), "{author} needs {icon} at {glyph:?} with {ink:?}");
+        }
+    }
 }
 
 #[test]
@@ -1326,9 +1381,40 @@ fn tool_panel_places_edit_brush_at_its_natural_width_and_forwards_activation() {
 
 #[test]
 fn photo_inline_number_rows_reserve_natural_captions_full_units_and_sixty_pixel_sliders() {
-    let (_, mut host, inv) = drawing_panel_fixture(WorkspacePreset::Photographer);
+    let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Photographer);
+    let (built, inv) = host.build_scene_with_inventory([1440., 900.], 1., Some(true), 0);
     let tree = host.build_accessibility_tree();
     let panel = &inv.panels["Commands"];
+    let mut next_x = 269.;
+    for (index, label) in ["Pen", "G-Pen"].into_iter().enumerate() {
+        let menu = panel.elements.iter().filter(|e| e.kind == ElementKind::MenuButton).nth(index).unwrap();
+        let title = inv.text_runs.iter().find(|run| run.text == label && run.rect[1] == 57.).unwrap();
+        let label_width = natural_text_width(label, title.font_size, title.font_weight, false);
+        let width = label_width + 56.;
+        assert_eq!(menu.rect, [next_x, 53., width, 26.], "{label}");
+        assert_eq!(title.rect, [next_x + 28., 57., label_width, 18.], "{label} caption");
+        for (x, name) in [(next_x + 6., "pen"), (next_x + width - 22., "layer-chevron-down-symbolic")] {
+            let bounds = ctk_scene::Rect::new(x, 58., 16., 16.);
+            assert!(built.scene.display_list.commands.iter().any(|command| matches!(command,
+                DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == name
+                    && world_rect_of_cmd(&built.scene, *rect, *transform) == bounds)), "{label} {name} at {bounds:?}");
+        }
+        next_x += width + 12.;
+    }
+    for (label, value) in [("Brush size", "18 px"), ("Strength", "100 %"), ("Hardness", "96 %"), ("Smoothing", "10")] {
+        let caption = inv.text_runs.iter().find(|r| r.text == label && r.rect[1] < 84.).unwrap();
+        let readout = inv.text_runs.iter().find(|r| r.text == value && r.rect[1] < 84.).unwrap();
+        assert_eq!(caption.rect[0], next_x, "{label}");
+        for run in [caption, readout] {
+            assert_eq!((run.rect[1], run.rect[3]), (57., 18.), "{}", run.text);
+        }
+        let entry = tree.nodes.iter().find_map(|(_, node)| node.bounds().filter(|bounds|
+            node.role() == accesskit::Role::TextInput && (bounds.y0 - 53.).abs() <= 1.
+            && f64::from(readout.rect[0]) >= bounds.x0 && f64::from(readout.rect[0]) < bounds.x1)).unwrap();
+        assert_eq!(readout.rect[0] - entry.x0 as f32, 6.);
+        assert_eq!(entry.x1 as f32 - readout.rect[0] - readout.rect[2], 6.);
+        next_x = entry.x1 as f32 + 12.;
+    }
     for (id, label, unit) in [("flow", "Strength", " %"), ("hardness", "Hardness", " %"), ("smoothing_strength", "Smoothing", "")] {
         let find = |suffix: &str| {
             let author = format!("tool-setting-{id}{suffix}");

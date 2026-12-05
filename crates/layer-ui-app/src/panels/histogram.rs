@@ -36,7 +36,7 @@ fn paint_scope(ctx: &mut PanelContentContext<'_>, rects: ScopePanelRects, wavefo
     let hist = |action| UiAction::Histogram { action };
 
     for menu in rects.menu_items(view, loc) {
-        paint_context_menu_button(ctx, menu.rect, None, &menu.label, menu.key(waveform),
+        paint_context_menu_button(ctx, menu.rect, layer_ui_kit::CapyMenuButton::ChoiceField, None, &menu.label, menu.key(waveform),
             menu.kind.menu(waveform, &menu.title, menu.choices, menu.selected));
     }
     let chart_r = rects.chart;

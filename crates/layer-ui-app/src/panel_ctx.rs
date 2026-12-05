@@ -159,7 +159,7 @@ fn paint_bubble_card_footer(ctx: &mut PanelContentContext<'_>, id: u32, card: &l
     let state = ctx.action_state(key, enabled);
     paint_layer_footer_button(&mut ctx.paint, ctx.theme, layout.disclosure, layout.chevron, "layer-chevron-down-symbolic", state);
     if let Some(icon) = layout.icon {
-        paint_layer_icon(&mut ctx.paint, ctx.theme, icon, "layer-properties-symbolic", m.icon.md, LayerIconTone::Active, Interaction::default());
+        paint_layer_icon(&mut ctx.paint, ctx.theme, icon, "layer-properties-symbolic", m.icon.md, LayerIconTone::Panel, Interaction::default());
     }
     ctx.text(layout.label, label, TextRole::Body, layout.align);
     if let Some(summary) = layout.summary { ctx.text(summary, &props.disclosure.summary, TextRole::CaptionSecondary, layout.align); }

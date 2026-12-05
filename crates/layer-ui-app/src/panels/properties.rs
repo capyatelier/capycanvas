@@ -94,7 +94,7 @@ impl PanelModule for PropertiesPanel {
                 ctx.text(rect, &props.layer_type, TextRole::CaptionSecondary, TextAlign::Start);
             }
             if let (Some(rect), Some(menu)) = (layout.add_filter, &props.add_filter) {
-                paint_context_menu_button(ctx, rect, Some("layer-add-filter-symbolic"), menu.title.as_str(), hash_key(("add-filter", layer_id)), props.enabled.then(|| menu.clone()));
+                paint_context_menu_button(ctx, rect, layer_ui_kit::CapyMenuButton::Standard, Some("layer-add-filter-symbolic"), menu.title.as_str(), hash_key(("add-filter", layer_id)), props.enabled.then(|| menu.clone()));
             }
 
             for (action, rect) in layout.actions {
@@ -105,7 +105,8 @@ impl PanelModule for PropertiesPanel {
                         PropertyHeaderPart::Group { id, .. } => hash_key(("property-group", layer_id, id)),
                         PropertyHeaderPart::Command { .. } => unreachable!(),
                     };
-                    paint_context_menu_button(ctx, rect, None, label, key, model);
+                    let class = if matches!(action, PropertyHeaderPart::Group { .. }) { layer_ui_kit::CapyMenuButton::Standard } else { layer_ui_kit::CapyMenuButton::ChoiceField };
+                    paint_context_menu_button(ctx, rect, class, None, label, key, model);
                 } else if let PropertyHeaderPart::Command { index: idx, .. } = action {
                     let a = &props.actions[idx];
                     let key = hash_key(("property-action", layer_id, idx));
@@ -151,7 +152,7 @@ impl PanelModule for PropertiesPanel {
                             title: control.label.to_string(),
                             sections: vec![options.iter().enumerate().map(|(i, label)| menu_choice(label.to_string(), set_effect(EffectValue::Choice(i as u32)), i == idx)).collect()],
                         });
-                        paint_context_menu_button(ctx, rects.primary, None, chosen, key, model);
+                        paint_context_menu_button(ctx, rects.primary, layer_ui_kit::CapyMenuButton::ChoiceField, None, chosen, key, model);
                     }
                     PropertyKind::Color { .. } => {
                         let color = match control.value { EffectValue::Color(c) => Some(c), _ => None };

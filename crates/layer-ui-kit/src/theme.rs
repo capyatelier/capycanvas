@@ -141,6 +141,7 @@ pub struct CapyPalette {
     pub header_selection_hover: Color,
     pub histogram_colors: [Color; 4],
     pub text: Color,
+    pub view_foreground: Color,
     pub secondary_text: Color,
     pub accent: Color,
     pub accent_fg: Color,
@@ -213,6 +214,7 @@ impl CapyPalette {
             header_selection_hover: color_from_hex(palette.header_selection_hover, 1.0),
             histogram_colors: palette.histogram_colors().map(|h| color_from_hex(h, 1.0)),
             text: color_from_hex(palette.text, 1.0),
+            view_foreground: color_from_glass(palette.controls.foreground),
             secondary_text,
             accent,
             accent_fg: color_from_hex(palette.accent_foreground, 1.0),
@@ -273,6 +275,7 @@ impl CapyPalette {
             header_selection_hover: c.selection,
             histogram_colors: [c.destructive, c.accent, c.selection, c.text],
             text: c.text,
+            view_foreground: c.text,
             secondary_text: c.secondary_text,
             accent: c.accent,
             accent_fg: c.accent_fg,
@@ -340,7 +343,7 @@ impl CapyPalette {
             self.thumb, self.surface, self.surface_strip, self.source_glass, self.open_tile_glass,
             self.surface_subtle, self.switcher_glass, self.switcher_selection_glass,
             self.selection, self.header_selection, self.header_selection_hover,
-            self.document_tab_glass, self.text, self.secondary_text, self.accent, self.accent_fg,
+            self.document_tab_glass, self.text, self.view_foreground, self.secondary_text, self.accent, self.accent_fg,
             self.relationship, self.scrim, self.destructive, self.destructive_fill, self.error,
             self.control_fill, self.native_control_fill, self.control_hover, self.control_active, self.switch_track,
             self.border, self.divider, self.popover_border, self.shadow, self.expanded_shadow,
@@ -410,6 +413,12 @@ pub struct CapyMetrics {
 }
 
 impl CapyMetrics {
+    pub(crate) fn choice_field_metrics(&self) -> ctk::style::MenuButtonMetrics {
+        let pad = PANEL_CONTROL_METRICS.field_padding;
+        ctk::style::MenuButtonMetrics { pad_x: pad, icon_pad_x: pad, icon_size: self.icon.md,
+            icon_gap: self.spacing.md, chevron_size: self.icon.md, text_gap: self.spacing.md }
+    }
+
     pub const DEFAULT: Self = {
         let base = Tokens::dark();
         let m = PANEL_CONTROL_METRICS;
@@ -524,6 +533,7 @@ pub enum CapyButton {
     SwipeAction,
     SwipeDestructive,
     CompactAction,
+    PanelAction,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -551,6 +561,8 @@ pub enum CapyMenuButton {
     #[default]
     Standard,
     PaletteSelector,
+    ChoiceField,
+    VerticalChoice,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -862,6 +874,9 @@ impl ButtonCatalog for CapyTheme {
                 s.icon_size = m.icon.sm;
                 s.pad_x = m.spacing.xs;
             }
+            CapyButton::PanelAction => {
+                s.fill = if sel { c.selection } else { c.control_fill };
+            }
             CapyButton::CompactAction => {
                 s.pad_x = m.spacing.sm;
             }
@@ -1042,28 +1057,33 @@ impl MenuButtonCatalog for CapyTheme {
         s.border = self.high_contrast_border();
         s.focus_ring = self.focus_ring(state);
         s.radius = m.radius.control;
-        s.pad_x = m.spacing.md;
-        s.icon_pad_x = m.spacing.md;
+        s.metrics.pad_x = m.spacing.md;
+        s.metrics.icon_pad_x = m.spacing.md;
         if dis {
             s.text_color = c.secondary_text.with_alpha(0.4);
             s.chevron_color = c.secondary_text.with_alpha(0.4);
         }
         match class {
-            CapyMenuButton::Standard => {
+            CapyMenuButton::Standard | CapyMenuButton::ChoiceField | CapyMenuButton::VerticalChoice => {
+                if class != CapyMenuButton::Standard {
+                    let base = if class == CapyMenuButton::VerticalChoice { Color::TRANSPARENT } else { c.text_input_fill };
+                    s.fill = if dis { base.with_alpha(base.0[3] * 0.5) } else { self.state_tint(base, state, 0.08, 0.16) };
+                }
                 s.text = m.typography.header;
                 s.dropdown_icon = "layer-chevron-down-symbolic";
                 s.chevron_color = s.text_color;
-                s.chevron_size = m.icon.md;
-                s.text_gap = m.spacing.sm;
+                s.metrics.chevron_size = if class == CapyMenuButton::VerticalChoice { 0. } else { m.icon.md };
+                s.metrics.text_gap = m.spacing.sm;
+                if class == CapyMenuButton::ChoiceField { s.metrics = m.choice_field_metrics(); }
             }
             CapyMenuButton::PaletteSelector => {
                 s.fill = self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
                 s.border = Border::NONE;
                 s.text = m.typography.body;
-                s.chevron_size = m.icon.sm;
+                s.metrics.chevron_size = m.icon.sm;
                 s.chevron_color = s.text_color;
                 s.dropdown_icon = "pan-up-symbolic";
-                s.text_gap = m.spacing.sm;
+                s.metrics.text_gap = m.spacing.sm;
             }
         }
         s

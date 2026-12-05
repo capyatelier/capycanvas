@@ -23,25 +23,25 @@ pub struct MenuButton<'a, C> {
 
 impl<C: Copy> MenuButton<'_, C> {
     pub fn layout(rect: Rect, has_icon: bool, style: &MenuButtonStyle) -> MenuButtonLayout {
+        let m = style.metrics;
         let icon_rect = has_icon.then(|| {
             Rect::new(
-                rect.x + style.icon_pad_x,
-                rect.y + (rect.height - style.icon_size) * 0.5,
-                style.icon_size,
-                style.icon_size,
+                rect.x + m.icon_pad_x,
+                rect.y + (rect.height - m.icon_size) * 0.5,
+                m.icon_size,
+                m.icon_size,
             )
         });
-        let text_x = icon_rect.map_or(rect.x + style.pad_x, |ir| ir.max_x() + 5.0);
         let chevron_rect = Rect::new(
-            rect.max_x() - style.pad_x - style.chevron_size,
-            rect.y + (rect.height - style.chevron_size) * 0.5,
-            style.chevron_size,
-            style.chevron_size,
+            rect.max_x() - m.pad_x - m.chevron_size,
+            rect.y + (rect.height - m.chevron_size) * 0.5,
+            m.chevron_size,
+            m.chevron_size,
         );
         let text_rect = Rect::new(
-            text_x,
+            rect.x + m.label_start(has_icon),
             rect.y + (rect.height - style.text.line_height) * 0.5,
-            (chevron_rect.x - text_x - style.text_gap).max(8.0),
+            (rect.width - m.natural_width(has_icon, 0.)).max(8.0),
             style.text.line_height,
         );
         MenuButtonLayout { icon_rect, text_rect, chevron_rect, chevron_icon: style.dropdown_icon }
@@ -69,9 +69,9 @@ impl<C: Copy> MenuButton<'_, C> {
             .text_truncate(TextTruncate::Ellipsis)
             .max_lines(Some(1))
             .finish();
-        ctx.declare(layout.chevron_rect)
-            .icon(style.dropdown_icon, style.chevron_color, None)
-            .finish();
+        if !layout.chevron_rect.is_empty() {
+            ctx.declare(layout.chevron_rect).icon(style.dropdown_icon, style.chevron_color, None).finish();
+        }
         layout
     }
 }

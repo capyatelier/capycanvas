@@ -19,12 +19,7 @@ pub const LAYER_LINK_COL_WIDTH: f32 = 16.0;
 pub const LAYER_TRAIL_COL_WIDTH: f32 = 20.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayerIconTone {
-    Active,
-    Dim,
-    Accent,
-    Subtle,
-}
+pub enum LayerIconTone { Panel, Row, Blocked }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerSwipeTone {
@@ -379,10 +374,10 @@ impl<'a> LayerRowView<'a> {
         paint_layer_row_frame(ctx, theme, row, dragging, state);
         let visible = layer.visible && !layer.visibility_blocked;
         paint_layer_icon(ctx, theme, slots.eye, if visible { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" },
-            ic.md, if visible { Tone::Active } else { Tone::Dim }, interaction.get(C::Visibility));
+            ic.md, if layer.visibility_blocked { Tone::Blocked } else { Tone::Row }, interaction.get(C::Visibility));
         if !slots.sel.is_empty() {
             paint_layer_icon(ctx, theme, slots.sel, layer.selection_icon, ic.md,
-                if layer.drawing || layer.selected { Tone::Accent } else { Tone::Subtle }, interaction.get(C::Selection));
+                Tone::Row, interaction.get(C::Selection));
         }
 
         let wants_thumb = self.wants_thumbnail();
@@ -399,11 +394,11 @@ impl<'a> LayerRowView<'a> {
         });
         if let Some(r) = slots.load {
             let icon = "layer-selection-load-symbolic";
-            paint_layer_icon(ctx, theme, r, icon, ic.md, Tone::Active, interaction.get(C::Load));
+            paint_layer_icon(ctx, theme, r, icon, ic.md, Tone::Row, interaction.get(C::Load));
         }
         if let Some((link, mask)) = slots.mask {
             let icon = if layer.mask_linked { "layer-link-symbolic" } else { "layer-unlink-symbolic" };
-            paint_layer_icon(ctx, theme, link, icon, ic.xs, Tone::Subtle, interaction.get(C::Link));
+            paint_layer_icon(ctx, theme, link, icon, ic.xs, Tone::Row, interaction.get(C::Link));
             element(E::CustomDrawing, mask, None);
             paint_layer_mask_thumbnail(ctx, theme, mask, mask_thumbnail, layer.mask_selected, !layer.mask_enabled, interaction.get(C::Mask));
         }
@@ -421,7 +416,7 @@ impl<'a> LayerRowView<'a> {
             paint_layer_inline_rename(ctx, theme, r, geometry, interaction.rename);
             element(E::TextRun, r, Some(&geometry.display_text));
         } else {
-            paint_layer_title(ctx, theme, self.title, &layer.label, self.subtitle_rect, self.subtitle.as_deref(), !visible);
+            paint_layer_title(ctx, theme, self.title, &layer.label, self.subtitle_rect, self.subtitle.as_deref());
             element(E::TextRun, self.title, Some(&layer.label));
             if let Some(sub) = self.subtitle_rect { element(E::TextRun, sub, self.subtitle.as_deref()); }
         }
@@ -645,12 +640,10 @@ pub fn paint_layer_title<T, O>(
     title: &str,
     subtitle_rect: Option<Rect>,
     subtitle: Option<&str>,
-    muted: bool,
 ) {
     let c = &theme.palette;
-    let title_color = if muted { c.secondary_text } else { c.text };
     ctx.declare(title_rect)
-        .text(title, theme.metrics.typography.body, title_color, TextAlign::Start)
+        .text(title, theme.metrics.typography.body, c.view_foreground, TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis)
         .finish();
     if let (Some(sr), Some(sub)) = (subtitle_rect, subtitle) {
@@ -692,10 +685,9 @@ pub fn paint_layer_icon<T, O>(
         c.secondary_text.with_alpha(0.42)
     } else {
         match tone {
-            LayerIconTone::Active => c.text,
-            LayerIconTone::Dim => c.secondary_text.with_alpha(0.45),
-            LayerIconTone::Accent => c.accent,
-            LayerIconTone::Subtle => c.secondary_text,
+            LayerIconTone::Panel => c.text,
+            LayerIconTone::Row => c.view_foreground,
+            LayerIconTone::Blocked => c.view_foreground.with_alpha(c.view_foreground.0[3] * 0.35),
         }
     };
     ctx.declare(rect).icon_id(IconId::intern(icon), color, Some(size)).finish();

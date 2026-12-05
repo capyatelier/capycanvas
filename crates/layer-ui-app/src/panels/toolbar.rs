@@ -117,7 +117,7 @@ impl PanelModule for ToolbarPanel {
                 continue;
             }
             if let ToolbarControl::ToolOptions { style } = tile.control {
-                if let Some(m_r) = self.paint_tool_options(ctx, group.active, tile.id, style, group.axis, r)
+                if let Some(m_r) = self.paint_tool_options(ctx, tile.id, style, pres.tile_style, group.axis, r)
                     && let Some(view) = ctx.snapshot.toolbar_tile(group.active, tile.id, tile.control) {
                     bind_toolbar_tile(ctx, group.active, m_r, tile.id, view);
                 }
@@ -194,15 +194,15 @@ impl PanelModule for ToolbarPanel {
 
 impl ToolbarPanel {
     fn paint_tool_options(
-        &self, ctx: &mut PanelContentContext<'_>, panel: Panel, tile_id: u32,
-        style: ToolOptionsStyle, axis: Axis, rect: Rect,
+        &self, ctx: &mut PanelContentContext<'_>, tile_id: u32,
+        style: ToolOptionsStyle, tiles: layer_ui::TileStyle, axis: Axis, rect: Rect,
     ) -> Option<Rect> {
         let m = ctx.theme.metrics;
-        let more_r = place_tool_options(&ctx.snapshot.brush.tool_options, style, axis, rect, &m,
+        let more_r = place_tool_options(&ctx.snapshot.brush.tool_options, style, tiles, axis, rect, &m,
             |row, r, field| { self.controls.paint_field(ctx, Some(tile_id), row, r, field, None); });
         if more_r.is_empty() { return None; }
         let part = PanelPart::ToolbarTile { tile_id, control: ToolbarControl::ToolOptions { style } };
-        let more_node = ctx.scoped_node(toolbar_tile_node_id(panel, tile_id));
+        let more_node = ctx.scoped_node(toolbar_tile_node_id(ctx.panel, tile_id));
         let more_state = ctx.interaction_for(&part, Some(more_node));
         ctx.with_inventory(|paint, theme, record| super::PanelIcon::Standard("layer-more-symbolic").paint(paint, theme, more_r, more_state, record));
         Some(more_r)

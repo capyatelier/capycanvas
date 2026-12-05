@@ -204,7 +204,7 @@ fn paint_print_controls(ctx: &mut PanelContentContext<'_>, content: Rect) {
                             Some(menu_choice(profile.display_name(loc), edit(PrintProofEdit::Profile { space }), print.builtin_profile == Some(space)))
                         }).collect()],
                     });
-                    paint_context_menu_button(ctx, rect, None, &chosen, key, model);
+                    paint_context_menu_button(ctx, rect, layer_ui_kit::CapyMenuButton::ChoiceField, None, &chosen, key, model);
                 }
                 C::Simulation | C::Intent => {
                     let (selected, model) = if kind == C::Simulation {
@@ -212,7 +212,7 @@ fn paint_print_controls(ctx: &mut PanelContentContext<'_>, content: Rect) {
                     } else {
                         selected_choice_menu(&label, print.intent, enabled, proof_intents(loc).map(|c| (c.value, c.label)), |value| edit(PrintProofEdit::Intent { value }))
                     };
-                    paint_context_menu_button(ctx, rect, None, &selected, key, model);
+                    paint_context_menu_button(ctx, rect, layer_ui_kit::CapyMenuButton::ChoiceField, None, &selected, key, model);
                 }
                 C::BlackPointCompensation | C::GamutWarning => {
                     let (on, enabled, action, author_id) = if kind == C::BlackPointCompensation {

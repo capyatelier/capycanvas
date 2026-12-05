@@ -287,31 +287,31 @@ pub(crate) fn paint_tool_controls<'a>(
 }
 
 pub(crate) fn paint_tool_choice_menu<'a>(
-    ctx: &mut PanelContentContext<'_>, rect: Rect, label: &str, key: u64,
+    ctx: &mut PanelContentContext<'_>, rect: Rect, class: layer_ui_kit::CapyMenuButton, label: &str, key: u64,
     items: impl Iterator<Item = layer_ui_kit::components::controls::ToolChoiceItem<'a>> + Clone,
 ) {
     use layer_ui_kit::components::controls::ToolChoiceItem;
     use tool_settings::tool_choice_menu;
     let selected = items.clone().find(|i| i.selected()).or_else(|| items.clone().next());
-    paint_context_menu_button(ctx, rect, selected.and_then(ToolChoiceItem::icon),
+    paint_context_menu_button(ctx, rect, class, selected.and_then(ToolChoiceItem::icon),
         selected.map_or("", ToolChoiceItem::label), key, tool_choice_menu(label, items));
 }
 
 pub(crate) fn paint_context_menu_button(
-    ctx: &mut PanelContentContext<'_>, rect: Rect, icon: Option<&'static str>, label: &str,
+    ctx: &mut PanelContentContext<'_>, rect: Rect, class: layer_ui_kit::CapyMenuButton, icon: Option<&'static str>, label: &str,
     key: u64, model: Option<layer_ui::ContextMenu>,
 ) {
-    paint_labeled_context_menu_button(ctx, rect, icon, label, key, model, label);
+    paint_labeled_context_menu_button(ctx, rect, class, icon, [label, label], key, model);
 }
 
 pub(crate) fn paint_labeled_context_menu_button(
-    ctx: &mut PanelContentContext<'_>, rect: Rect, icon: Option<&'static str>, label: &str,
-    key: u64, model: Option<layer_ui::ContextMenu>, accessible_label: &str,
+    ctx: &mut PanelContentContext<'_>, rect: Rect, class: layer_ui_kit::CapyMenuButton, icon: Option<&'static str>, [label, accessible_label]: [&str; 2],
+    key: u64, model: Option<layer_ui::ContextMenu>,
 ) {
     let state = ctx.interaction_for_part(&PanelPartKey::Menu(key), None)
         .with(ctk::Interaction::DISABLED, model.is_none());
     ctx.with_inventory(|paint, theme, record| layer_ui_kit::components::controls::paint_panel_menu(
-        paint, theme, layer_ui_kit::CapyMenuButton::Standard, rect, icon, label, state, record,
+        paint, theme, class, rect, icon, label, state, record,
     ));
     if let Some(model) = model { bind_context_menu(ctx, rect, key, accessible_label, model); }
 }

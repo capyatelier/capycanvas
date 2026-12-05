@@ -203,8 +203,9 @@ impl<'a> PenDynamicsButton<'a> {
         let more = (shown < inputs.len()).then(|| format!("+{}", inputs.len() - shown));
         let icon_count = shown.max(1) as f32;
         let gap = PANEL_CONTROL_METRICS.compound_spacing;
-        let width = 6. + icon_count * 14. + (icon_count - 1.) * gap
+        let content_width = icon_count * 14. + (icon_count - 1.) * gap
             + more.as_ref().map_or(0., |n| ctx.measure_text(n, theme.metrics.typography.caption, None).width.ceil() + gap);
+        let width = 2. * gap + content_width.max(theme.metrics.icon.md);
         let natural = ctx.measure_text(label, theme.metrics.typography.body, None).width.ceil();
         if caption.width < width + gap { return None; }
         caption.width = natural.min(caption.width - width - gap);
@@ -215,22 +216,25 @@ impl<'a> PenDynamicsButton<'a> {
     pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, state: Interaction,
         mut record: impl FnMut(super::ElementKind, Rect, Option<&str>)) {
         use super::ElementKind;
-        let ink = theme.palette.secondary_text;
+        let dim = if theme.high_contrast { 0.90 } else { 0.55 };
+        let opacity = if self.inputs.is_empty() { dim * 0.45 } else { dim };
+        let ink = theme.palette.text.with_alpha(opacity);
         let fill = theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
         if state.is_hovered() || state.is_pressed() || state.is_focus_visible() {
             let ring = state.is_focus_visible().then_some(FocusRing { color: theme.palette.accent, width: theme.metrics.border.thumb, offset: 2. });
             ctx.declare(self.rect).radius(theme.metrics.radius.control).fill(fill).focus_ring(ring).finish();
         }
-        let mut x = self.rect.x + 3.;
+        let gap = PANEL_CONTROL_METRICS.compound_spacing;
+        let mut x = self.rect.x + gap;
         let icons = self.inputs.iter().map(|input| input.icon()).chain(self.inputs.is_empty().then_some("layer-pen-symbolic"));
         for icon in icons {
             let r = Rect::new(x, self.rect.y, 14., 14.);
             ctx.declare(r).icon(icon, ink, None).finish();
             record(ElementKind::Icon, r, Some(icon));
-            x = r.max_x() + PANEL_CONTROL_METRICS.compound_spacing;
+            x = r.max_x() + gap;
         }
         if let Some(more) = &self.more {
-            let r = Rect::new(x, self.rect.y, (self.rect.max_x() - x - 3.).max(0.), self.rect.height);
+            let r = Rect::new(x, self.rect.y, (self.rect.max_x() - x - gap).max(0.), self.rect.height);
             super::controls::paint_text_styled(ctx, r, more, theme.metrics.typography.caption, ink, TextAlign::Start, Some(1));
             record(ElementKind::TextRun, r, Some(more));
         }
@@ -347,7 +351,7 @@ impl NumberRowLayout {
                 let value_x = (start + TOOLBAR_SLIDER_WIDTH + 2.).min(rect.max_x());
                 let line = |x, w, h| Rect::new(x, rect.y + (rect.height - h) * 0.5, w, h);
                 let track = line(start + 2., TOOLBAR_SLIDER_WIDTH - 4., style.track_height);
-                Self { label_rect: line(rect.x, lw, if icon.is_some() { lw } else { m.control_height }),
+                Self { label_rect: line(rect.x, lw, if icon.is_some() { lw } else { style.label_text.line_height }),
                     readout_rect: line(value_x, rect.max_x() - value_x, m.control_height),
                     track_rect: Some(track), hit_rect: line(start, TOOLBAR_SLIDER_WIDTH, m.control_height), dial_rect: None }
             }
@@ -377,8 +381,9 @@ impl NumberRow<'_> {
                     ctx.declare(track.translate(-track.width, 0.0)).radii(radii).fill(style.track_filled).finish();
                 }));
                 if self.editor.is_none() {
-                    let text_rect = ctk::place(layout.readout_rect, ctk::Span::inset(4., 0.), ctk::Span::FILL);
-                    ctx.declare(text_rect).text(self.readout, style.readout_text, style.readout_color, TextAlign::End)
+                    let text_rect = ctk::place(layout.readout_rect, ctk::Span::inset(PANEL_CONTROL_METRICS.field_padding, 0.),
+                        ctk::Span::Center { size: style.readout_text.line_height });
+                    ctx.declare(text_rect).text(self.readout, style.readout_text, style.readout_color, TextAlign::Center)
                         .text_tabular_nums(true).max_lines(Some(1)).finish();
                 }
             }

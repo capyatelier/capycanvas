@@ -7,7 +7,7 @@ use crate::interaction::Interaction;
 use crate::style::{
     Border, ButtonCatalog, ButtonStyle, CheckboxCatalog,
     CheckboxStyle, ColorTokens, DialogCatalog, DialogStyle, FocusRing, GlassSurfaceStyle,
-    IconRole, MenuButtonCatalog, MenuButtonStyle, MenuCatalog, MenuStyle, ScrollbarCatalog,
+    IconRole, MenuButtonCatalog, MenuButtonMetrics, MenuButtonStyle, MenuCatalog, MenuStyle, ScrollbarCatalog,
     ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow,
     SliderCatalog, SliderStyle, SurfaceCatalog, SurfaceTone, TabBarCatalog, TabBarStyle,
     TextInputCatalog, TextInputStyle, ToastCatalog, ToastStyle, ToggleCatalog, ToggleStyle,
@@ -259,9 +259,9 @@ impl MenuButtonCatalog for DefaultTheme {
             fill, border: Border::new(border_color, t.border.thin), radius: t.radius.control,
             text_color: tc, icon_color: tc, chevron_color: c.secondary_text,
             text: Self::regular_sized(t.typography.body.size, t.typography.label.line_height),
-            icon_size: t.icon.sm, chevron_size: t.icon.chevron,
+            metrics: MenuButtonMetrics { pad_x: 8.0, icon_pad_x: 6.0, icon_size: t.icon.sm, icon_gap: 5.0,
+                chevron_size: t.icon.chevron, text_gap: 4.0 },
             dropdown_icon: t.icons.name(IconRole::DropdownArrow),
-            pad_x: 8.0, icon_pad_x: 6.0, text_gap: 4.0,
             focus_ring: self.focus_ring(state), transition: Some(HOVER_TR),
         }
     }
