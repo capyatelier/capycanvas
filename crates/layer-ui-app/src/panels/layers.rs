@@ -92,6 +92,7 @@ impl LayersPanel {
     pub(crate) fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> {
         self.inline_rename.as_ref().map(|(id, editor)| (*id, editor))
     }
+    pub(crate) fn rename_focus_node(&self) -> NodeId { self.rename_node.get() }
     pub(crate) fn set_inline_rename_text(&mut self, text: &str) {
         if let Some((_, e)) = self.inline_rename.as_mut() { e.set_text_and_select_end(text); self.bump(); }
     }

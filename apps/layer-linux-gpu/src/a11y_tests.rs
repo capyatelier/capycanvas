@@ -148,7 +148,7 @@ fn accesskit_tree_covers_l1_widgets_and_actions() {
         },
         4_000_000,
     );
-    assert!(zen_out.actions.iter().any(|a| matches!(
+    assert!(zen_out.actions().iter().any(|a| matches!(
         a,
         UiAction::Invoke {
             command: layer_ui::CommandId::ZenMode
@@ -165,7 +165,7 @@ fn accesskit_tree_covers_l1_widgets_and_actions() {
         5_000_000,
     );
     assert!(slider_out.consumed);
-    assert!(!slider_out.actions.is_empty());
+    assert!(!slider_out.actions().is_empty());
 }
 
 #[derive(Debug)]
@@ -509,7 +509,7 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
             .expect("ActionHandler received AT-SPI action");
         assert_eq!(received.target_node, ZEN_NODE_ID);
         let outcome = host.apply_accessibility_action(received, 9_000_000);
-        assert!(outcome.actions.iter().any(|a| matches!(
+        assert!(outcome.actions().iter().any(|a| matches!(
             a,
             UiAction::Invoke {
                 command: layer_ui::CommandId::ZenMode

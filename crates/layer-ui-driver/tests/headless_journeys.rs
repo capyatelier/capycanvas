@@ -1007,7 +1007,18 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         .expect("reopen close confirm");
     assert!(
         wait_until(Duration::from_secs(10), || {
-            headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel)).is_some()
+            headless
+                .app()
+                .target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel))
+                .is_some_and(|r| {
+                    headless
+                        .app()
+                        .shared
+                        .ui
+                        .presented_hits()
+                        .regions
+                        .opaque_at(rect_center(r))
+                })
         })
     );
     assert!(headless.accessibility().send_action(ActionRequest {
@@ -1083,7 +1094,18 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         .expect("open prompt before window close");
     assert!(
         wait_until(Duration::from_secs(10), || {
-            headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel)).is_some()
+            headless
+                .app()
+                .target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel))
+                .is_some_and(|r| {
+                    headless
+                        .app()
+                        .shared
+                        .ui
+                        .presented_hits()
+                        .regions
+                        .opaque_at(rect_center(r))
+                })
         })
     );
 

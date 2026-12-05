@@ -5629,3 +5629,47 @@ fn opacity_slider_drag_shares_unchanged_mount_parts_and_skips_a11y_bindings_when
     let _ = host.build_scene(viewport, 1.0, Some(true), 30_000_000);
     assert!(host.a11y_bindings_len(&layers_key) > 0);
 }
+
+#[test]
+fn snapshot_begin_rename_focuses_editor_for_ime_and_enter_commit() {
+    let viewport = [1280.0, 860.0];
+    let mut session = test_session();
+    let layers_group = session.state().workspace.layout.panel_group(Panel::Layers).expect("layers group");
+    let _ = session.dispatch(UiAction::SelectPanelTab { group: layers_group, panel: Panel::Layers });
+    let layer_id = session.state().layers[0].id;
+    let snap0 = snap_from(&mut session, None, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap0.clone(), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let _ = session.dispatch(UiAction::Layer { action: LayerAction::BeginRename { id: layer_id } });
+    let snap1 = snap_from(&mut session, Some(&snap0), 2);
+    assert!(host.update_snapshot(snap1, 10_000_000));
+    let _ = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
+    assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_RENAME_NODE_ID));
+
+    let pre = host.ime_event(
+        &ctk::ImeEvent {
+            preedit: Some("にほん".into()),
+            preedit_cursor: Some((0, "にほん".len() as i32)),
+            ..Default::default()
+        },
+        20_000_000,
+    );
+    assert!(pre.consumed);
+    assert_eq!(host.inline_rename_editor().map(|e| e.display_text()).as_deref(), Some("にほん"));
+
+    let com = host.ime_event(&ctk::ImeEvent { commit: Some("日本".into()), ..Default::default() }, 30_000_000);
+    assert!(com.consumed);
+    assert_eq!(host.inline_rename_editor().map(|e| e.display_text()).as_deref(), Some("日本"));
+
+    let enter = host.key_event(
+        &ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: ctk::KeyModifiers::default() },
+        40_000_000,
+    );
+    assert!(enter.consumed);
+    assert!(enter.actions().iter().any(|a| matches!(
+        a,
+        UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "日本"
+    )));
+}

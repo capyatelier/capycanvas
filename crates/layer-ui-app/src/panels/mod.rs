@@ -471,6 +471,12 @@ impl PanelRegistry {
             PanelBody::Layers(l) => l.inline_rename_editor(), _ => None,
         })
     }
+    pub(crate) fn inline_rename_focus_node(&self) -> Option<NodeId> {
+        self.instances.values().find_map(|i| match &i.body {
+            PanelBody::Layers(l) if l.inline_rename_editor().is_some() => Some(l.rename_focus_node()),
+            _ => None,
+        })
+    }
     pub(crate) fn inline_rename_for(&self, mount: MountId) -> Option<(u64, &InlineTextEditor)> {
         match &self.instances.get(&mount)?.body { PanelBody::Layers(l) => l.inline_rename_editor(), _ => None }
     }
