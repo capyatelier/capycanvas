@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 #[path = "../../../tools/visual/parity_journey.rs"]
 mod parity_journey;
+#[path = "parity_capture/foreground.rs"]
+mod foreground;
 use parity_journey::workspace::drawing_state;
 
 fn perform_journey(input: &mut RemoteInput, events: &[parity_journey::Event]) {
@@ -28,6 +30,8 @@ fn perform_journey(input: &mut RemoteInput, events: &[parity_journey::Event]) {
 
 struct CaptureContext<'a> {
     app: &'a GpuApp,
+    size: [u32; 2],
+    scale: f64,
     helper: &'a Path,
     bus_addr: &'a str,
     out_dir: &'a Path,
@@ -225,6 +229,7 @@ fn tap_escape(input: &mut RemoteInput) {
 }
 
 fn capture_and_record(ctx: &CaptureContext<'_>, input: &mut RemoteInput, rec: &StateCapture<'_>) {
+    assert_eq!(ctx.foreground(), foreground::State::Ready, "private window unavailable before {}", rec.state);
     InputDriver::perform(
         input,
         &[
@@ -232,6 +237,7 @@ fn capture_and_record(ctx: &CaptureContext<'_>, input: &mut RemoteInput, rec: &S
             DriverInput::Capture { name: rec.state.to_string() },
         ],
     );
+    assert_eq!(ctx.foreground(), foreground::State::Ready, "private window unavailable during {}", rec.state);
     let cursor = ctx.app.applied_cursor().css_name();
     let menu_mapped = ctx.app.menu_popup_mapped();
     let tooltip_mapped = ctx.app.tooltip_popup_mapped();
@@ -378,9 +384,10 @@ fn with_native_workspace(run: impl FnOnce(&CaptureContext<'_>, &mut RemoteInput,
 
     let matrix = std::env::var("CAPY_PARITY_STATES").is_ok_and(|raw| raw.split(',').any(drawing_state));
     if !matrix { assert!(show_panel(&app, Panel::Layers), "Layers panel not visible"); }
-    move_neutral(&app, &mut input);
-
+    let scale = std::env::var("CAPY_PARITY_SCALE").map_or(1.0, |s| s.parse().expect("expected monitor scale"));
     let ctx = CaptureContext {
+        size,
+        scale,
         app: &app,
         helper: &a11y_helper,
         bus_addr: &bus_addr,
@@ -392,6 +399,11 @@ fn with_native_workspace(run: impl FnOnce(&CaptureContext<'_>, &mut RemoteInput,
         brush_preset: &brush_preset,
     };
 
+    foreground::activate(|| ctx.foreground(), || {
+        use parity_journey::Event::Key;
+        perform_journey(&mut input, &[Key(0xffe9, true), Key(0xff1b, true), Key(0xff1b, false), Key(0xffe9, false)]);
+    }, Duration::from_secs(5)).unwrap_or_else(|state| panic!("private Mutter window unavailable: {state:?}"));
+    move_neutral(&app, &mut input);
     run(&ctx, &mut input, size);
 
     app.close();
@@ -399,6 +411,16 @@ fn with_native_workspace(run: impl FnOnce(&CaptureContext<'_>, &mut RemoteInput,
 }
 
 impl CaptureContext<'_> {
+    fn foreground(&self) -> foreground::State {
+        let layout = self.app.layout();
+        let geometry = (layout.configured && (layout.maximized || layout.fullscreen))
+            .then_some((layout.logical_size, layout.scale));
+        let presented = self.app.shared.compositor.ui_clock.refresh().and_then(|_| {
+            self.app.shared.telemetry.window_frames.lock().unwrap().last().map(|frame| frame.logical_size)
+        });
+        foreground::State::for_window(layout.activated, geometry, presented, (self.size, self.scale))
+    }
+
     fn a11y_rect(&self, kind: &str) -> Option<[f64; 4]> {
         parity_journey::rect(self.helper, self.bus_addr, std::process::id(), kind)
     }
