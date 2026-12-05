@@ -119,7 +119,7 @@ impl Backdrop {
         }
         let radius = (geometry.corner_radius.ceil() as i32).min(size[0] / 2).min(size[1] / 2);
         // The sample stays bounded even on an unusually high-scale output.
-        let scale = geometry.scale.clamp(1, 8);
+        let scale = area.scale_factor().clamp(1, 8);
         let r = radius * scale;
         let coverage_radius = geometry.corner_radius * scale as f32;
         let side = 2 * r + 1;

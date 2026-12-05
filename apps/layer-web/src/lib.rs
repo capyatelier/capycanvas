@@ -1293,7 +1293,7 @@ impl WebApp {
             return serialize(&change);
         };
         surface.presenter
-            .set_cursor(gpu.device(), &self.cursor.segments, scale);
+            .set_cursor(gpu.device(), &self.cursor.segments, layer_render_wgpu::OutputScale::new(scale));
         surface.presenter.set_color_picker(picker);
         surface.presenter.set_backdrop(
             gpu,

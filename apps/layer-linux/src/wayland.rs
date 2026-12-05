@@ -45,7 +45,7 @@ pub fn geometry_of(area: &gtk::Picture) -> Geometry {
             (bounds.x() as f64 + dx).round() as i32,
             (bounds.y() as f64 + dy).round() as i32,
         ],
-        scale: area.scale_factor(),
+        scale: OutputScale::new(area.scale_factor()),
         corner_radius,
     }
 }

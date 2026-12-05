@@ -163,7 +163,7 @@ fn idle_refinement_presents_completion_and_never_holds_new_input() {
         assert!(presenter.needs_present(&r, moved, [0.; 4]));
         presenter.set_cursor(r.device(), &[layer_render::CursorSegment {
             from: [20., 30.], to: [50., 60.], distance: 0., marker: 1., scale: 1.,
-        }], 1.);
+        }], crate::OutputScale::ONE);
         assert!(presenter.needs_present(&r, frame.view, [0.; 4]));
         presenter.present(&r, &target, frame.view, [0.; 4]).unwrap();
         let dab = crate::tests::test_dab([90., 80.], [0.9, 0.1, 0.3, 1.], 0.8);

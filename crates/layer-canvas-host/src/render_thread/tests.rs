@@ -44,6 +44,7 @@ fn retired_context_capture_resolves_failure_without_changing_sources() {
 }
 
 use super::*;
+use crate::surface::OutputScale;
 
 pub(super) struct NoopWake;
 impl WakeHost for NoopWake {
@@ -213,7 +214,7 @@ fn stop_retires_the_owner_without_waiting_for_its_worker_or_accepting_late_repli
 }
 
 fn overlay_packet(renderer: &mut RenderWorker, document: &layer_core::Document) -> Result<(), BackendError> {
-    renderer.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: 1, corner_radius: 0. });
+    renderer.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
     renderer.submit(FramePacket {
         time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
         document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
@@ -306,7 +307,7 @@ fn backpressure_preserves_pending_overlays_and_unchanged_frames_share_them() {
 #[test]
 fn pending_presentation_keeps_picker_changes_even_when_the_view_and_cursor_are_unchanged() {
     let view = ViewState { width_px: 320, height_px: 240, document_to_surface: [1., 0., 0., 1., 0., 0.] };
-    let geometry = Geometry { epoch: 0, position: [0, 0], scale: 1, corner_radius: 0. };
+    let geometry = Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. };
     let mut previous = Presentation { view, geometry, cursor: Vec::new(), picker: None };
     let mut picker = layer_render::ColorPickerOverlay { sample_color_only: false, center: [160., 120.],
         sample: [160., 180.], scale: 2., classic: false, layer: false, original: [0., 0., 0., 1.], candidate: [1.; 4] };
@@ -321,7 +322,7 @@ fn pending_presentation_keeps_picker_changes_even_when_the_view_and_cursor_are_u
     assert!(!previous.matches(view, geometry, &[], None));
     previous.picker = None;
     assert!(previous.matches(view, geometry, &[], None));
-    assert!(!previous.matches(view, Geometry { scale: 2, ..geometry }, &[], None));
+    assert!(!previous.matches(view, Geometry { scale: OutputScale::new(2.), ..geometry }, &[], None));
 }
 
 fn presenting_frame(presentation: Presentation) -> Command {
@@ -338,7 +339,7 @@ fn deferred_artwork_cannot_replay_an_older_picker_after_a_newer_presentation() {
     let view = ViewState { width_px: 320, height_px: 240, document_to_surface: [1., 0., 0., 1., 0., 0.] };
     let picker = layer_render::ColorPickerOverlay { sample_color_only: false, center: [160., 120.], sample: [160., 180.],
         scale: 2., classic: false, layer: false, original: [0., 0., 0., 1.], candidate: [1.; 4] };
-    let presentation = |shown: bool| Presentation { view, geometry: Geometry { epoch: 0, position: [0, 0], scale: 1, corner_radius: 0. },
+    let presentation = |shown: bool| Presentation { view, geometry: Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. },
         cursor: Vec::new(), picker: shown.then_some(picker) };
     for shown in [false, true] {
         let mut artwork = presenting_frame(presentation(!shown));
@@ -358,7 +359,7 @@ fn deferred_artwork_cannot_replay_an_older_picker_after_a_newer_presentation() {
 #[test]
 fn deferred_presenting_frame_after_hdr_invalidation_waits_for_a_new_view() {
     let view = ViewState { width_px: 320, height_px: 240, document_to_surface: [1., 0., 0., 1., 0., 0.] };
-    let mut artwork = presenting_frame(Presentation { view, geometry: Geometry { epoch: 0, position: [0, 0], scale: 1, corner_radius: 0. },
+    let mut artwork = presenting_frame(Presentation { view, geometry: Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. },
         cursor: Vec::new(), picker: None });
     let mut last_view = artwork.take_presentation().map(|presentation| presentation.view);
     let mut pending = VecDeque::from([artwork]);
@@ -1071,7 +1072,7 @@ fn a_frame_refused_for_memory_drops_its_contact_and_the_worker_paints_the_next()
     }
     for drew in [false, true] {
         let (mut worker, commands, _chrome, _reply) = channels(Default::default());
-        worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: 1, corner_radius: 0. });
+        worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
         let (report, in_flight) = (worker.report.clone(), worker.in_flight.clone());
         let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
         let view = ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] };
@@ -1147,7 +1148,7 @@ fn an_undrawn_stroke_refused_after_it_lifted_fails_its_root_when_the_ui_takes_th
     let style = layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), layer_core::StrokeTool::Brush);
     let end = DabBatch { preview_end: None, stroke_id: layer_core::StrokeId(7), target, kind: layer_render::DabBatchKind::Persistent,
         stroke_start: false, stroke_end: true, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage: Default::default() };
-    worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: 1, corner_radius: 0. });
+    worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
     worker.submit(FramePacket {
         time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
         document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
@@ -1182,7 +1183,7 @@ fn a_refused_stroke_fails_only_its_own_root_and_not_a_refresh_in_the_same_packet
     let style = layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), layer_core::StrokeTool::Brush);
     let end = DabBatch { preview_end: None, stroke_id: layer_core::StrokeId(7), target: stroked, kind: layer_render::DabBatchKind::Persistent,
         stroke_start: false, stroke_end: true, first_dab: 0, dab_count: 0, first_stroke_dab: 0, style, damage: Default::default() };
-    worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: 1, corner_radius: 0. });
+    worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
     worker.submit(FramePacket {
         time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
         document_extent: [32, 24], scene: document.scene(), inspect_mask: None, selection_overlays: None,
@@ -1239,7 +1240,7 @@ fn a_contact_queued_behind_a_refused_stroke_end_keeps_its_dabs_and_the_refused_s
         }
     }
     let (mut worker, commands, _chrome, _reply) = channels(Default::default());
-    worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: 1, corner_radius: 0. });
+    worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
     let (report, in_flight) = (worker.report.clone(), worker.in_flight.clone());
     let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
     let view = ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] };
@@ -1416,7 +1417,7 @@ fn gpu_worker_first_preview_stroke_pattern_fit() {first_preview_at_the_gpu_worke
 #[test]
 fn canvas_transition_coalesces_into_submitted_frame_without_extra_command() {
     let (mut worker, commands, _chrome, _reply) = channels(Default::default());
-    worker.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: 1, corner_radius: 0. });
+    worker.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
     let report = worker.report.clone();
     let in_flight = worker.in_flight.clone();
     let mut session = layer_ui::UiSession::blank_localized(
@@ -1487,7 +1488,7 @@ fn canvas_transition_coalesces_into_submitted_frame_without_extra_command() {
     );
 
     let (mut nav_worker, nav_commands, _nav_chrome, _nav_reply) = channels(Default::default());
-    nav_worker.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: 1, corner_radius: 0. });
+    nav_worker.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
     let nav_report = nav_worker.report.clone();
     let nav_in_flight = nav_worker.in_flight.clone();
     let mut nav_session = layer_ui::UiSession::blank_localized(
@@ -1568,7 +1569,7 @@ fn render_worker_forwards_stamp_publication_and_display_and_tracks_settling() {
     let target = document.working.target.unwrap();
     let unpublished = layer_core::raster::RasterRevision::pending();
     let (mut worker, commands, _chrome, _reply) = channels(document.composition().color);
-    worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: 1, corner_radius: 0. });
+    worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
     let style = layer_render::DabStyle::for_brush(
         &layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush),
         layer_core::StrokeTool::Brush,
@@ -1656,7 +1657,7 @@ fn gtk_one_page_stroke_early_undo_keeps_settled_prefix_capturable_until_worker_p
     let (mut worker, commands, _chrome, _reply) = channels(document.composition().color);
     let report = worker.report.clone();
     let in_flight = worker.in_flight.clone();
-    worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: 1, corner_radius: 0. });
+    worker.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
     let mut session = layer_ui::UiSession::new(worker, document, [256, 256], layer_ui::Platform::Gtk).unwrap();
     session
         .dispatch(layer_ui::UiAction::Preferences {
@@ -1867,7 +1868,7 @@ impl QuietWorker {
             fn initial_commit(&self) {}
             fn launch_frame(&self, _: Arc<LaunchCompletion>) {}
             fn feedback(&mut self, _: u64, _: Option<StrokeFrame>) {}
-            fn set_viewport_crop(&mut self, _: [u32; 2], _: i32) {}
+            fn set_viewport_crop(&mut self, _: [u32; 2], _: OutputScale) {}
         }
         struct QuietParent(mpsc::Sender<()>, Arc<AtomicUsize>, bool);
         impl CanvasParent for QuietParent {
@@ -1919,7 +1920,7 @@ impl QuietWorker {
             localization,
             None,
         ).unwrap();
-        worker.geometry = Some(Geometry { epoch, position: [0, 0], scale: 1, corner_radius: 0. });
+        worker.geometry = Some(Geometry { epoch, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
         let view = ViewState { width_px: viewport[0], height_px: viewport[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let setup_deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !worker.ready().unwrap() {

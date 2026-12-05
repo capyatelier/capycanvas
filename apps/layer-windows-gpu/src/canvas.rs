@@ -4,7 +4,7 @@ use layer_canvas_host::clock::FRAME_NS;
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::StrokeFrame;
-use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion};
+use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
 use layer_color::screen::{Chromaticities, CompositorDescription, ScreenColor, Transfer};
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -317,7 +317,7 @@ impl CanvasSurface for Win32CanvasSurface {
         self.pending_feedback.extend(stroke);
     }
 
-    fn set_viewport_crop(&mut self, physical: [u32; 2], _scale: i32) {
+    fn set_viewport_crop(&mut self, physical: [u32; 2], _scale: OutputScale) {
         let clip = [physical[0].max(1), physical[1].max(1)];
         if self.last_clip != Some(clip) {
             self.last_clip = Some(clip);

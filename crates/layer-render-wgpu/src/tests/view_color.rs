@@ -106,7 +106,7 @@ fn tool_cursor_bank_draws_distinct_dark_icons_with_light_surrounds_and_clears() 
         let target = crate::create_target(r.device(), [extent; 2], wgpu::TextureFormat::Rgba8UnormSrgb, "tool cursor gallery").0;
         let view = ViewState { width_px: extent, height_px: extent,
             document_to_surface: [scale, 0., 0., scale, 0., 0.] };
-        p.set_cursor(r.device(), &[], scale);
+        p.set_cursor(r.device(), &[], crate::OutputScale::new(scale));
         pollster::block_on(p.prepare(&r)).unwrap();
         p.present(&r, &target.create_view(&Default::default()), view, [0.2, 0.2, 0.2, 1.]).unwrap();
         let before = crate::layer_tests::page_bytes(&r, &target);
@@ -115,7 +115,7 @@ fn tool_cursor_bank_draws_distinct_dark_icons_with_light_surrounds_and_clears() 
             layer_render::CursorSegment { from, to: from.map(|v| v + 20.), distance: 0.,
                 marker: layer_render::tool_cursor_marker(name).unwrap(), scale: 1. }
         }).collect();
-        p.set_cursor(r.device(), &segments, scale);
+        p.set_cursor(r.device(), &segments, crate::OutputScale::new(scale));
         pollster::block_on(p.prepare(&r)).unwrap();
         p.present(&r, &target.create_view(&Default::default()), view, [0.2, 0.2, 0.2, 1.]).unwrap();
         let actual = crate::layer_tests::page_bytes(&r, &target);
@@ -137,7 +137,7 @@ fn tool_cursor_bank_draws_distinct_dark_icons_with_light_surrounds_and_clears() 
             assert!(icon.iter().filter(|&&v| v > 190).count() > 3, "{name} at {scale}: light surround");
             assert!(icons.insert(icon), "{name} at {scale}: distinct tool silhouette");
         }
-        p.set_cursor(r.device(), &[], scale);
+        p.set_cursor(r.device(), &[], crate::OutputScale::new(scale));
         pollster::block_on(p.prepare(&r)).unwrap();
         p.present(&r, &target.create_view(&Default::default()), view, [0.2, 0.2, 0.2, 1.]).unwrap();
         assert_eq!(crate::layer_tests::page_bytes(&r, &target), before);
@@ -163,16 +163,16 @@ fn presentation_wakes_for_visible_changes_and_skips_unchanged_frames() {
     let mut cursor = [layer_render::CursorSegment {
         from: [20., 30.], to: [50., 60.], distance: 0., marker: 1., scale: 1.,
     }];
-    p.set_cursor(r.device(), &cursor, 1.);
+    p.set_cursor(r.device(), &cursor, crate::OutputScale::ONE);
     draw(&mut p, &r, v);
     let before = crate::layer_tests::page_bytes(&r, target.texture());
-    p.set_cursor(r.device(), &cursor, 1.);
+    p.set_cursor(r.device(), &cursor, crate::OutputScale::ONE);
     assert!(!p.needs_present(&r, v, surround));
     cursor[0].marker = 6.;
-    p.set_cursor(r.device(), &cursor, 1.);
+    p.set_cursor(r.device(), &cursor, crate::OutputScale::ONE);
     draw(&mut p, &r, v);
     assert_ne!(before, crate::layer_tests::page_bytes(&r, target.texture()));
-    p.set_cursor(r.device(), &[], 1.);
+    p.set_cursor(r.device(), &[], crate::OutputScale::ONE);
     draw(&mut p, &r, v);
     let mut picker = layer_render::ColorPickerOverlay {
         sample_color_only: false,
@@ -422,7 +422,7 @@ fn native_surface_rotation_preserves_artwork_cursor_and_clipped_overview() {
     let mut presenter = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8UnormSrgb, SdrSurfaceColor::Srgb).unwrap();
     presenter.set_cursor(r.device(), &[layer_render::CursorSegment {
         from: [13., 21.], to: [73., 52.], distance: 0., marker: 1., scale: 1.,
-    }], 1.);
+    }], crate::OutputScale::ONE);
     presenter.set_overviews(&r, &[crate::OverviewPlacement {
         bounds: [117., 59., 57., 43.], clip: Some([127., 62., 38., 33.]),
         work_area: [[120., 64.], [163., 67.], [161., 94.], [122., 91.]],

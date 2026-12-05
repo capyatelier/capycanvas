@@ -1,5 +1,6 @@
 use std::marker::PhantomData;
 
+pub use ctk_scene::OutputScale;
 use ctk_scene::Rect;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -13,27 +14,6 @@ pub struct PopupLocal;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PhysicalPx;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OutputScale(f32);
-
-impl OutputScale {
-    pub const ONE: Self = Self(1.0);
-
-    pub fn new(factor: f32) -> Self {
-        Self(if factor.is_finite() && factor > 0.0 { factor } else { 1.0 })
-    }
-
-    pub const fn factor(self) -> f32 {
-        self.0
-    }
-}
-
-impl Default for OutputScale {
-    fn default() -> Self {
-        Self::ONE
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextScale(f32);

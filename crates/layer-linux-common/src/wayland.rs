@@ -9,7 +9,7 @@ pub use layer_canvas_host::{
         CanvasDeadlinePlan, StrokeTarget, canvas_deadline_aligned, clamp_deadline_not_before,
         plan_canvas_deadline, should_expedite_pen_down, stroke_rearm_not_before,
     },
-    surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion},
+    surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale},
 };
 use layer_canvas_host::pacing::StrokeFrame;
 use std::{
@@ -105,7 +105,7 @@ pub struct Child {
     opaque_state: Option<([i32; 2], i32)>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     viewport: Option<wp_viewport::WpViewport>,
-    viewport_crop: Option<([u32; 2], i32)>,
+    viewport_crop: Option<([u32; 2], [i32; 2])>,
     presentation: Option<wp_presentation::WpPresentation>,
     color: Option<color::ColorSurface>,
     dmabuf: Option<device::dmabuf::ZwpLinuxDmabufV1>,
@@ -223,19 +223,15 @@ impl Child {
         self.opaque_state = Some((logical, r));
     }
 
-    pub fn set_viewport_crop(&mut self, physical: [u32; 2], scale: i32) {
-        let s = scale.max(1) as f64;
-        let logical = [
-            (physical[0] as f64 / s).round().max(1.0) as i32,
-            (physical[1] as f64 / s).round().max(1.0) as i32,
-        ];
+    pub fn set_viewport_crop(&mut self, physical: [u32; 2], scale: OutputScale) {
+        let logical = scale.logical_extent(physical);
         self.logical_extent = Some(logical);
         let corner_radius = self.geometry.map_or(0.0, |g| g.corner_radius);
         self.sync_opaque_region(logical, corner_radius);
         let Some(viewport) = &self.viewport else {
             return;
         };
-        let key = (physical, scale.max(1));
+        let key = (physical, logical);
         if self.viewport_crop == Some(key) {
             return;
         }
@@ -250,7 +246,7 @@ impl Child {
             self.subsurface
                 .set_position(geometry.position[0], geometry.position[1]);
             if self.viewport.is_none() {
-                self.surface.set_buffer_scale(geometry.scale);
+                self.surface.set_buffer_scale(geometry.scale.factor().round().max(1.) as i32);
             }
             self.geometry = Some(geometry);
             if let Some(logical) = self.logical_extent {
@@ -350,7 +346,7 @@ impl CanvasSurface for Child {
     fn feedback_camera(&mut self, id: u64, stroke: Option<StrokeFrame>, matrix: [f32; 6], revision: u64, chrome_revision: u64, queued_frames_at_chrome_admission: Option<usize>) {
         Child::feedback_camera(self, id, stroke, matrix, revision, chrome_revision, queued_frames_at_chrome_admission)
     }
-    fn set_viewport_crop(&mut self, physical: [u32; 2], scale: i32) { Child::set_viewport_crop(self, physical, scale) }
+    fn set_viewport_crop(&mut self, physical: [u32; 2], scale: OutputScale) { Child::set_viewport_crop(self, physical, scale) }
 }
 
 struct Presentation {
@@ -588,7 +584,7 @@ mod launch_tests {
             viewport: None,
             viewport_crop: None,
         };
-        child.set_viewport_crop([1200, 800], 1);
+        child.set_viewport_crop([1200, 800], OutputScale::ONE);
         assert_eq!(child.opaque_state, None);
     }
 }

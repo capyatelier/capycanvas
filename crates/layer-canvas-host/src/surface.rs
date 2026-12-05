@@ -3,13 +3,15 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+pub use layer_render_wgpu::OutputScale;
+
 use crate::{display_color::ViewColor, frame_clock::FrameClock, pacing::StrokeFrame};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Geometry {
     pub epoch: u64,
     pub position: [i32; 2],
-    pub scale: i32,
+    pub scale: OutputScale,
     pub corner_radius: f32,
 }
 
@@ -92,5 +94,5 @@ pub trait CanvasSurface: Send + 'static {
         _chrome_revision: u64,
         _queued_frames_at_chrome_admission: Option<usize>,
     ) {}
-    fn set_viewport_crop(&mut self, physical: [u32; 2], scale: i32);
+    fn set_viewport_crop(&mut self, physical: [u32; 2], scale: OutputScale);
 }

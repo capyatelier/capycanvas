@@ -784,6 +784,56 @@ fn accesskit_updates_and_action_roundtrip_journey() {
 }
 
 #[test]
+fn brush_outline_centers_on_the_physical_pointer_at_fractional_and_integer_scales() {
+    let mut measurements = Vec::new();
+    for scale in [1.25, 1.5, 1.75, 2.0] {
+        let headless = HeadlessApp::launch(HeadlessAppConfig::default()
+            .with_initial_size([1100, 800]).with_scale(scale)).unwrap();
+        headless.wait_ready(Duration::from_secs(30)).unwrap();
+        let app = headless.app();
+        let settings = layer_ui::Settings {
+            cursor_shape: layer_ui::CursorShape::None,
+            brush_outline: layer_ui::BrushOutline::Always,
+            ..Default::default()
+        };
+        app.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
+        app.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
+        app.dispatch(UiAction::SetBrushSize { value: 48.0 }).unwrap();
+        let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical.map(|v| v as f32);
+        let logical = rect_center(area).map(f32::round);
+        assert!(!app.blocks_canvas(logical));
+        let scale = scale as f32;
+        let expected = logical.map(|v| v * scale);
+        let before = app.readback_canvas().unwrap();
+        assert_eq!([before.width, before.height], [(1100. * scale) as u32, (800. * scale) as u32]);
+        headless.pointer_move(logical);
+        headless.sync_shell();
+        let mut center = None;
+        wait_until(Duration::from_secs(3), || {
+            let image = app.readback_canvas().unwrap();
+            let mut bounds = [u32::MAX, u32::MAX, 0, 0];
+            for y in (area[1] * scale) as u32..((area[1] + area[3]) * scale) as u32 {
+                for x in (area[0] * scale) as u32..((area[0] + area[2]) * scale) as u32 {
+                    let i = (y * image.stride + 4 * x) as usize;
+                    if image.bytes[i..i+3].iter().zip(&before.bytes[i..i+3]).any(|(a,b)| a.abs_diff(*b) > 40) {
+                        bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
+                    }
+                }
+            }
+            if bounds[2] > bounds[0] && bounds[3] > bounds[1] {
+                center = Some([(bounds[0]+bounds[2]+1) as f32 * 0.5, (bounds[1]+bounds[3]+1) as f32 * 0.5]);
+            }
+            center.is_some()
+        });
+        measurements.push((scale, expected, center));
+        headless.close();
+    }
+    assert!(measurements.iter().all(|(_, expected, actual)| {
+        actual.is_some_and(|p| (p[0]-expected[0]).abs() <= 1. && (p[1]-expected[1]).abs() <= 1.)
+    }), "scale, expected physical pointer, painted outline center: {measurements:?}");
+}
+
+#[test]
 fn captured_mouse_and_pen_move_the_painted_cursor_before_release() {
     let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900])).unwrap();
     let app = headless.app();

@@ -9,7 +9,7 @@ use ctk_headless::{
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::StrokeFrame;
-use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion};
+use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
 use layer_color::screen::ScreenColor;
 use layer_ui::{ContactPhase, DocumentLocation, ScreenInfo};
 use layer_ui_app::TargetQuery;
@@ -300,7 +300,7 @@ impl CanvasSurface for HeadlessCanvasSurface {
         });
     }
 
-    fn set_viewport_crop(&mut self, _physical: [u32; 2], _scale: i32) {}
+    fn set_viewport_crop(&mut self, _physical: [u32; 2], _scale: OutputScale) {}
 }
 
 struct HeadlessHostServices {

@@ -374,7 +374,7 @@ impl NativeHost {
         presenter
             .set_proof(gpu, proof, state.soft_proof, state.gamut_warning)
             .map_err(error)?;
-        presenter.set_cursor(gpu.device(), &cursor.segments, display.scale);
+        presenter.set_cursor(gpu.device(), &cursor.segments, layer_render_wgpu::OutputScale::new(display.scale));
         presenter.set_color_picker(session.color_picker_overlay());
         presenter.set_overviews(gpu, &overviews);
         presenter.set_backdrop(

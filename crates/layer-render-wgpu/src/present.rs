@@ -1096,7 +1096,8 @@ impl ViewportPresenter {
         self.picker.set(overlay);
     }
 
-    pub fn set_cursor(&mut self, device: &wgpu::Device, segments: &[CursorSegment], scale: f32) {
+    pub fn set_cursor(&mut self, device: &wgpu::Device, segments: &[CursorSegment], output_scale: crate::OutputScale) {
+        let scale = output_scale.factor();
         let vertices = segments.iter().map(|s| CursorSegment {
                 from: s.from.map(|v| v * scale),
                 to: s.to.map(|v| v * scale),
@@ -2130,7 +2131,7 @@ mod tests {
         let moved=ViewState {document_to_surface:[1.,0.,0.,1.,8.,0.],..view};
         let cursor=|x:f32| [CursorSegment {from:[x,16.],to:[x,48.],distance:0.,marker:2.,scale:1.}];
         let present=|presenter:&mut ViewportPresenter,view:ViewState,cursor:&[CursorSegment]| {
-            presenter.set_cursor(renderer.device(),cursor,1.);
+            presenter.set_cursor(renderer.device(),cursor,crate::OutputScale::ONE);
             pollster::block_on(presenter.prepare(&renderer)).unwrap();
             let (texture,target)=crate::create_target(renderer.device(),extent,format,"copied swapchain image");
             presenter.present(&renderer,&target,view,surround).unwrap();
@@ -2207,11 +2208,11 @@ mod tests {
         pollster::block_on(presenter.prepare(&renderer)).unwrap();
         presenter.present(&renderer,&target,view,[0.,1.,0.,1.]).unwrap();
         assert_eq!(crate::layer_tests::page_bytes(&renderer,&texture),red);
-        presenter.set_cursor(renderer.device(),&[CursorSegment {from:[16.,16.],to:[48.,48.],distance:0.,marker:2.,scale:1.}],1.);
+        presenter.set_cursor(renderer.device(),&[CursorSegment {from:[16.,16.],to:[48.,48.],distance:0.,marker:2.,scale:1.}],crate::OutputScale::ONE);
         pollster::block_on(presenter.prepare(&renderer)).unwrap();
         presenter.present(&renderer,&target,view,[0.,1.,0.,1.]).unwrap();
         assert!(crate::layer_tests::page_bytes(&renderer,&texture)!=red,"The live cursor is drawn above the held artwork");
-        presenter.set_cursor(renderer.device(),&[],1.);
+        presenter.set_cursor(renderer.device(),&[],crate::OutputScale::ONE);
         let c=layer_core::Document::from_artwork(b.artwork.clone()).unwrap();
         renderer.prepare_startup(&c,&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen),false).unwrap();
         pollster::block_on(presenter.prepare(&renderer)).unwrap();

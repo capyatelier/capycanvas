@@ -703,9 +703,9 @@ mod tests {
         assert!(!r.test.discard_frame,"the edit frame's encoder is dropped");
         assert_eq!((r.composite_revision,r.composite_damage_since(revision)),(revision,Some(crate::pixel_rect::PixelRect::EMPTY)),
             "a frame that was never submitted published composite damage");
-        retained.set_cursor(r.device(),&[layer_render::CursorSegment {from:[4.,4.],to:[12.,12.],distance:0.,marker:2.,scale:1.}],1.);
+        retained.set_cursor(r.device(),&[layer_render::CursorSegment {from:[4.,4.],to:[12.,12.],distance:0.,marker:2.,scale:1.}],crate::OutputScale::ONE);
         retained.present(&r,&surface,view,[0.;4]).unwrap();
-        retained.set_cursor(r.device(),&[],1.);
+        retained.set_cursor(r.device(),&[],crate::OutputScale::ONE);
         crate::test_support::submit_settled(&mut r,FramePacket {time_seconds:0.02,..edit});
         retained.present(&r,&surface,view,[0.;4]).unwrap();
         let (fresh,fresh_surface)=crate::create_target(r.device(),extent,format,"fresh publication");

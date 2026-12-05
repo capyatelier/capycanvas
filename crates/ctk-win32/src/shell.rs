@@ -1006,7 +1006,7 @@ impl ShellState {
     }
 
     fn client_point_logical(&self, x_phys: i32, y_phys: i32) -> [f32; 2] {
-        let scale = OutputScale::new(self.scale.max(0.5) as f32);
+        let scale = OutputScale::new(self.scale.max(0.5));
         Point::<PhysicalPx>::new(x_phys as f32, y_phys as f32)
             .to_logical(scale)
             .to_array()

@@ -24,7 +24,7 @@ use layer_canvas_host::pacing::{
     stroke_rearm_not_before,
 };
 use layer_canvas_host::render_thread::{CanvasTransition, RenderWorker, WakeHost};
-use layer_canvas_host::surface::{CanvasParent, Geometry};
+use layer_canvas_host::surface::{CanvasParent, Geometry, OutputScale};
 use layer_core::Point;
 use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
 use layer_render::CanvasRenderer;
@@ -526,7 +526,7 @@ struct OwnerRuntime {
     configured_geometry: bool,
     geometry_epoch: u64,
     logical_size: [u32; 2],
-    scale: f64,
+    scale: OutputScale,
     corner_radius: f32,
     needs_present: bool,
     pending_regions: u32,
@@ -556,7 +556,7 @@ struct OwnerRuntime {
     waveform: crate::waveform::WaveformUpload,
     recording: crate::stroke_recording::RecordingWork,
     measurement_generation: u64,
-    last_measure_style: Option<(i32, bool)>,
+    last_measure_style: Option<(OutputScale, bool)>,
     last_panel_batch: Option<layer_ui::PanelMeasurementBatch>,
     last_window_title: String,
     launch_probe_emitted: bool,
@@ -1100,16 +1100,15 @@ impl OwnerRuntime {
     }
 
     fn physical_extent(&self) -> [u32; 2] {
-        ctk_runtime::state::physical_extent(self.logical_size, self.scale)
+        self.scale.physical_extent(self.logical_size)
     }
 
     fn geometry(&self) -> Geometry {
-        let scale_i = self.scale.round().max(1.0) as i32;
         Geometry {
             epoch: self.geometry_epoch,
             position: [0, 0],
-            scale: scale_i,
-            corner_radius: self.corner_radius * (self.scale as f32 / scale_i as f32),
+            scale: self.scale,
+            corner_radius: self.corner_radius,
         }
     }
 
@@ -1281,7 +1280,7 @@ impl OwnerRuntime {
                 self.logical_size[0].max(1) as f32,
                 self.logical_size[1].max(1) as f32,
             ],
-            density: self.scale.max(0.5) as f32,
+            density: self.scale.factor().max(0.5),
             backend: surface.backend,
             adapter: surface.adapter,
             format: surface.format,
@@ -1657,11 +1656,10 @@ impl OwnerRuntime {
             self.logical_size[0].max(1) as f32,
             self.logical_size[1].max(1) as f32,
         ];
-        let scale_f = self.scale.clamp(0.5, 8.0) as f32;
-        let scale_i = self.scale.round().max(1.0) as i32;
+        let scale_f = self.scale.factor().clamp(0.5, 8.0);
         let dark = self.resolved_dark();
-        if self.last_measure_style != Some((scale_i, dark)) {
-            self.last_measure_style = Some((scale_i, dark));
+        if self.last_measure_style != Some((self.scale, dark)) {
+            self.last_measure_style = Some((self.scale, dark));
             self.measurement_generation = self.measurement_generation.saturating_add(1).max(1);
         }
         let mut regions = 0u32;
@@ -2143,7 +2141,7 @@ impl OwnerRuntime {
                 .find(|t| t.active)
                 .or_else(|| state.tabs.first())
                 .map(|t| [t.width, t.height]);
-            let sc = self.scale.max(0.5) as f32;
+            let sc = self.scale.factor().max(0.5);
             doc_size.map_or_else(Vec::new, |extent| {
                 overviews_spec
                     .iter()
@@ -2535,7 +2533,7 @@ impl OwnerRuntime {
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default();
-        let work_area_logical = logical_work_area(state.camera.work_area, self.scale);
+        let work_area_logical = logical_work_area(state.camera.work_area, f64::from(self.scale.factor()));
         let layout = &state.workspace.layout;
         let placement_json = serde_json::json!([
             &layout.bands,
@@ -2686,11 +2684,11 @@ impl OwnerRuntime {
         if phase == ContactPhase::Down && !matches!(contact.route, ctk_runtime::router::ContentTouchRoute::ClaimedGesture(_)) {
             let _ = self.session.set_touch_policy(TouchPolicy {
                 tap_ms: 500,
-                slop: 8.0 * self.scale as f32,
+                slop: 8.0 * self.scale.factor(),
             });
         }
         let viewport = self.logical_size.map(|size| size.max(1) as f32);
-        let Ok(reply) = contact.apply(&mut self.session, viewport, self.scale as f32) else { return };
+        let Ok(reply) = contact.apply(&mut self.session, viewport, self.scale.factor()) else { return };
         self.pending_regions |= reply.change.regions;
         self.needs_present |= reply.change.needs_present();
         if (reply.change.regions & layer_ui::regions::CAMERA) != 0 {
@@ -2751,10 +2749,8 @@ impl OwnerRuntime {
         #[cfg(any(test, feature = "test-support"))]
         let all_stats = Arc::new(std::sync::Mutex::new(vec![renderer.stats.clone()]));
 
-        let physical = [
-            ((init.initial_logical[0] as f64) * init.initial_scale).round().max(1.0) as u32,
-            ((init.initial_logical[1] as f64) * init.initial_scale).round().max(1.0) as u32,
-        ];
+        let scale = OutputScale::new(init.initial_scale);
+        let physical = scale.physical_extent(init.initial_logical);
         let mut session = UiSession::from_project_localized(
             renderer, startup_doc, None, physical, platform, localization.clone(),
         )?;
@@ -2788,13 +2784,12 @@ impl OwnerRuntime {
             finish_startup_without_workspaces(&mut session, platform)?;
         }
         let initial_corner_radius = shared.shell.layout.load().outer_corner_radius();
-        let initial_scale_i = init.initial_scale.round().max(1.0) as i32;
         shared.canvas_geometry.register_owner(session.renderer_mut().chrome_status().owner());
         session.renderer_mut().geometry = Some(Geometry {
             epoch: 0,
             position: [0, 0],
-            scale: initial_scale_i,
-            corner_radius: initial_corner_radius * (init.initial_scale as f32 / initial_scale_i as f32),
+            scale,
+            corner_radius: initial_corner_radius,
         });
         session.renderer_mut().present_frames = true;
 
@@ -2829,7 +2824,7 @@ impl OwnerRuntime {
             configured_geometry: false,
             geometry_epoch: 0,
             logical_size: init.initial_logical,
-            scale: init.initial_scale,
+            scale,
             corner_radius: initial_corner_radius,
             needs_present: true,
             pending_regions: 0,
@@ -3030,7 +3025,7 @@ impl OwnerLoopState {
             },
             OwnerMsg::CanvasGeometry { layout } => {
                 if !layout.configured || self.rt.configured_geometry && layout.geometry_epoch <= self.rt.geometry_epoch { return; }
-                let (logical_size, scale) = (layout.logical_size, layout.scale);
+                let (logical_size, scale) = (layout.logical_size, OutputScale::new(layout.scale));
                 let epoch_changed = self.rt.geometry_epoch != layout.geometry_epoch;
                 self.rt.geometry_epoch = layout.geometry_epoch;
                 let corner_radius = layout.outer_corner_radius();
@@ -3039,7 +3034,7 @@ impl OwnerLoopState {
                 self.rt.pending_regions |= regions;
                 let size_or_scale_changed = !self.rt.configured_geometry
                     || self.rt.logical_size != logical_size
-                    || (self.rt.scale - scale).abs() > 1e-4;
+                    || self.rt.scale != scale;
                 let radius_changed = (self.rt.corner_radius - corner_radius).abs() > 1e-3;
                 if size_or_scale_changed || radius_changed || epoch_changed {
                     let first_configure = !self.rt.configured_geometry;

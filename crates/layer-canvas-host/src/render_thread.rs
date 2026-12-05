@@ -2070,7 +2070,6 @@ struct Worker {
     backdrop_revision: u64,
     picker: Option<layer_render::ColorPickerOverlay>,
     cursor: Vec<CursorSegment>,
-    cursor_scale: f32,
     overviews: Vec<layer_render_wgpu::OverviewPlacement>,
     pending_present: bool,
     hdr_encoding: Option<layer_render_wgpu::SdrSurfaceColor>,
@@ -2932,7 +2931,6 @@ impl Worker {
             backdrop_revision: 0,
             picker: None,
             cursor: Vec::new(),
-            cursor_scale: 1.0,
             overviews: Vec::new(),
             pending_present: false,
             hdr_encoding,
@@ -3170,7 +3168,7 @@ impl Worker {
     }
     fn set_view(&mut self, view: ViewState, geometry: Geometry) -> Result<(), String> {
         if self.chrome.release_unheld() && self.geometry_hold.is_none() { self.child.synchronize(false)?; }
-        self.presenter.set_corner_radius(geometry.corner_radius * geometry.scale as f32);
+        self.presenter.set_corner_radius(geometry.corner_radius * geometry.scale.factor());
         self.last_view = Some(view);
         self.geometry_changed |= self.geometry != Some(geometry);
         self.geometry = Some(geometry);
@@ -3182,9 +3180,8 @@ impl Worker {
         self.set_view(view, geometry)?;
         self.cursor = cursor;
         self.picker = picker;
-        self.cursor_scale = geometry.scale as f32;
         self.presenter.set_color_picker(self.picker);
-        self.presenter.set_cursor(self.renderer.device(), &self.cursor, self.cursor_scale);
+        self.presenter.set_cursor(self.renderer.device(), &self.cursor, geometry.scale);
         Ok(())
     }
     fn apply_overlays(&mut self, state: &Arc<Overlays>, #[cfg(any(test, feature = "test-support"))] timing: &mut crate::timing::Timing) -> Result<(), String> {
@@ -3550,14 +3547,14 @@ impl Worker {
         Ok(())
     }
     fn capture(&mut self, color: crate::display_color::ViewColor) -> Result<ReadbackImage, String> {
-        let view = self.last_view.ok_or("Canvas has not rendered")?;
+        let (view, geometry) = self.last_view.zip(self.geometry).ok_or("Canvas has not rendered")?;
         let mut presenter = ViewportPresenter::for_surface(&self.renderer, wgpu::TextureFormat::Rgba8UnormSrgb, color.surface()).map_err(error)?;
         presenter.inherit_proof(&self.renderer, &self.presenter);
         presenter.inherit_backdrop(&self.renderer, &self.presenter);
         presenter.set_screen_check(&self.renderer, self.screen_check);
         presenter.set_hdr_view(&self.renderer, self.hdr_rendition, 1.).map_err(error)?;
         presenter.set_color_picker(self.picker);
-        presenter.set_cursor(self.renderer.device(), &self.cursor, self.cursor_scale);
+        presenter.set_cursor(self.renderer.device(), &self.cursor, geometry.scale);
         presenter.set_overviews(&self.renderer, &self.overviews);
         presenter.readback_rgba8(&self.renderer, view, self.surround).map_err(error)
     }

@@ -7,6 +7,8 @@
 //! fast path without changing the engine packet or duplicating pixel semantics.
 #![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 
+pub use ctk_scene::OutputScale;
+
 pub mod native_tiles;
 pub mod snapshot;
 pub mod local_tone;

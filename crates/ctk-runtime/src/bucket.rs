@@ -10,15 +10,7 @@ pub(crate) struct BucketedExtent {
 impl BucketedExtent {
     pub(crate) fn from_logical(logical: [u32; 2], scale: f64) -> Self {
         let clamped_logical = [logical[0].max(1), logical[1].max(1)];
-        let safe_scale = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
-        let physical = [
-            ((clamped_logical[0] as f64) * safe_scale).round().max(1.0) as u32,
-            ((clamped_logical[1] as f64) * safe_scale).round().max(1.0) as u32,
-        ];
+        let physical = ctk_scene::OutputScale::new(scale).physical_extent(clamped_logical);
         let swapchain = [bucket_dim(physical[0]), bucket_dim(physical[1])];
         Self {
             logical: clamped_logical,
@@ -86,6 +78,16 @@ fn bucket_dim(px: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_configure_rounds_the_surface_extent_only() {
+        for (factor, physical) in [(1.25, [125, 625]), (1.5, [150, 750]), (1.75, [175, 875])] {
+            let extent = BucketedExtent::from_logical([100, 500], factor);
+            assert_eq!(extent.physical, physical);
+            assert_eq!(ctk_scene::OutputScale::new(factor).logical_extent(physical), [100, 500]);
+        }
+        assert_eq!(BucketedExtent::from_logical([5, 5], 1.3).physical, [7, 7]);
+    }
 
     #[test]
     fn bucket_dim_rounds_up_to_128_px_multiples() {

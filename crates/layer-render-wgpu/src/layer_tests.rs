@@ -125,11 +125,11 @@ fn retained_scene_viewport_preserves_pixels_outside_local_paint_and_preview_dama
         if i > 0 { assert!(r.composite_damage_since(revision).unwrap().area() < 1024 * 1024); }
         let cursor = [layer_render::CursorSegment { from: [x + 24., y - 24.],
             to: [x + 140., y + 24.], distance: 0., marker: 2., scale: 1. }];
-        retained.set_cursor(r.device(), &cursor, 1.);
+        retained.set_cursor(r.device(), &cursor, crate::OutputScale::ONE);
         retained.present(&r, &target.create_view(&Default::default()), camera, [0.2; 4]).unwrap();
         let mut full = crate::ViewportPresenter::for_surface(&r, format, crate::SdrSurfaceColor::Srgb).unwrap();
         pollster::block_on(full.prepare(&r)).unwrap();
-        full.set_cursor(r.device(), &cursor, 1.);
+        full.set_cursor(r.device(), &cursor, crate::OutputScale::ONE);
         full.present(&r, &reference.create_view(&Default::default()), camera, [0.2; 4]).unwrap();
         assert_eq!(page_bytes(&r, &target), page_bytes(&r, &reference), "frame {i}");
     }
@@ -220,7 +220,7 @@ fn oversized_surface_preserves_viewport_pixels_and_overlays_at_every_rotation() 
                 to_crop: crop.inverse().unwrap(), dim: 0.5,
             }));
             for (presenter, target) in presenters.iter_mut().zip([&exact, &oversized]) {
-                presenter.set_cursor(r.device(), if overlays == 2 { &cursor } else { &[] }, 1.);
+                presenter.set_cursor(r.device(), if overlays == 2 { &cursor } else { &[] }, crate::OutputScale::ONE);
                 presenter.present(&r, &target.create_view(&Default::default()), camera, [0.2, 0.3, 0.4, 1.]).unwrap();
             }
             let expected = page_bytes(&r, &exact);
