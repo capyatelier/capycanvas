@@ -2474,20 +2474,8 @@ impl UiRenderer {
                     for sg in glyphs {
                         let abs_x = origin_px[0] + sg.x_px;
                         let abs_y = origin_px[1] + sg.y_px;
-                        let Some(cached) = self.glyph_atlas.rasterize_glyph(
-                            queue,
-                            sg.font_id,
-                            sg.glyph_id,
-                            sg.size_px,
-                            abs_x.fract(),
-                        ) else {
-                            continue;
-                        };
-                        if cached.empty || cached.width == 0 || cached.height == 0 {
-                            continue;
-                        }
-                        let glyph = Rect::new(abs_x.floor() + cached.bearing_x, abs_y.round() + cached.bearing_y,
-                            cached.width as f32, cached.height as f32);
+                        let Some((glyph, cached)) = self.glyph_atlas.placed_glyph(queue, sg.font_id, sg.glyph_id,
+                            sg.size_px, [abs_x, abs_y]) else { continue };
                         let mut rect = run.rotation.move_center(glyph, pivot);
                         let mut uv = cached.uv;
                         let ink = run.rotation.bounds(rect);
@@ -2543,24 +2531,10 @@ impl UiRenderer {
                     for g in glyphs {
                         let abs_x = (g.x * wscale[0] + offset[0]) * scale;
                         let abs_y = (g.y * wscale[1] + offset[1]) * scale;
-                        let Some(cached) = self.glyph_atlas.rasterize_glyph(
-                            queue,
-                            g.font_index,
-                            g.glyph_id,
-                            g.size_px * scale,
-                            abs_x.fract(),
-                        ) else {
-                            continue;
-                        };
-                        if cached.empty || cached.width == 0 || cached.height == 0 {
-                            continue;
-                        }
-                        let gx = abs_x.floor() + cached.bearing_x;
-                        let gy = abs_y.round() + cached.bearing_y;
-                        let gw = cached.width as f32;
-                        let gh = cached.height as f32;
+                        let Some((glyph, cached)) = self.glyph_atlas.placed_glyph(queue, g.font_index, g.glyph_id,
+                            g.size_px * scale, [abs_x, abs_y]) else { continue };
                         self.glyphs.push(GlyphInstance {
-                            bounds: [gx, gy, gw, gh],
+                            bounds: glyph.to_array(),
                             uv: cached.uv,
                             color: [color[0], color[1], color[2], color[3] * opacity],
                             clip_rect,
@@ -2576,7 +2550,7 @@ impl UiRenderer {
                                 0.0,
                             ],
                         });
-                        group_bounds = group_bounds.union(Rect::new(gx, gy, gw, gh));
+                        group_bounds = group_bounds.union(glyph);
                     }
                     let count = self.glyphs.len() as u32 - start;
                     if count > 0 {

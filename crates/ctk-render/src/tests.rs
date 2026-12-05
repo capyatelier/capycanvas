@@ -547,6 +547,70 @@ fn text_shaper_measures_lines_and_wraps_with_the_render_shaping() {
 }
 
 #[test]
+fn shaped_and_positioned_glyphs_share_four_nearest_pixel_phases_at_both_scales() {
+    let (device, queue) = headless_device();
+    let origins = [-0.13, -0.12, 0., 0.25, 0.5, 0.75, 0.87, 0.88, 1.];
+    let row = 40;
+    let extent = [40, row * 2 * origins.len() as u32];
+    let (texture, view) = create_target(&device, extent);
+    for scale in [1., 2.] {
+        let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let viewport = Size::new(extent[0] as f32 / scale, extent[1] as f32 / scale);
+        let mut list = DisplayList::new(viewport, scale);
+        for (i, x) in origins.iter().enumerate() {
+            let y = (2 * i as u32 * row) as f32;
+            let run = TextRun::new("O", Rect::new(x / scale, y / scale, viewport.width, row as f32 / scale),
+                11. * 96. / 72., [1.; 4], TransformId::ROOT, None, EffectId::ROOT);
+            let glyph = driver.renderer.glyph_atlas.shape_text_run(&run, scale).glyphs[0];
+            list.push(DrawCmd::TextRun(run));
+            list.push(DrawCmd::GlyphRun {
+                glyphs: vec![ctk_scene::display::PositionedGlyph {
+                    font_index: glyph.font_id, glyph_id: glyph.glyph_id, size_px: glyph.size_px / scale,
+                    x: (x + glyph.x_px) / scale, y: (y + row as f32 + glyph.y_px) / scale, is_color: false,
+                }],
+                color: [1.; 4], transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        let scene = SceneTransaction {
+            display_list: Arc::new(list), transforms: TransformTree::new(), clips: Default::default(),
+            effects: EffectTree::new(), scrolls: ScrollTree::new(), hit_regions: HitTestRegions::default(),
+            dirty_rects: Vec::new(), full_redraw: true,
+        };
+        driver.render(&device, &queue, &view, extent, 0, None, Some(&scene));
+        let pixels = readback_rgba8(&device, &queue, &texture, extent);
+        let row_bytes = (extent[0] * row * 4) as usize;
+        let mut masks = Vec::new();
+        for pair in pixels.chunks(row_bytes * 2) {
+            let (text_run, glyph_run) = pair.split_at(row_bytes);
+            assert!(text_run == glyph_run, "text and positioned glyphs must sample the same mask");
+            masks.push(text_run);
+        }
+        assert!(masks[2].iter().any(|&v| v != 0));
+        assert!(masks[0] != masks[1], "−0.13 and −0.12 cross a phase boundary at {scale}×");
+        assert!(masks[1] == masks[2], "−0.12 must carry to zero at {scale}×");
+        assert!(masks[5] == masks[6], "0.87 rounds to 0.75 at {scale}×");
+        assert!(masks[7] == masks[8], "0.88 must carry to one at {scale}×");
+        let ink_center = |mask: &[u8]| {
+            let (mass, moment) = mask.as_chunks::<4>().0.iter().enumerate().fold((0., 0.), |(mass, moment), (i, pixel)| {
+                let ink = f64::from(pixel[0]);
+                (mass + ink, moment + ink * (i % extent[0] as usize) as f64)
+            });
+            moment / mass
+        };
+        for (quarter, mask) in masks[2..6].iter().enumerate() {
+            let shift = ink_center(mask) - ink_center(masks[2]);
+            assert!((shift - quarter as f64 * 0.25).abs() < 0.1, "quarter {quarter} moves the ink {shift}px at {scale}×");
+        }
+        assert_eq!(driver.renderer.glyph_atlas.raster_count(), 4);
+        assert_eq!(driver.renderer.glyph_atlas.shape_count(), 1);
+        driver.render(&device, &queue, &view, extent, 0, None, Some(&scene));
+        assert_eq!(driver.renderer.glyph_atlas.raster_count(), 4);
+        assert_eq!(driver.renderer.glyph_atlas.shape_count(), 1);
+    }
+}
+
+#[test]
 fn text_shapes_and_rasterizes_15_languages_and_emoji() {
     let (device, queue) = headless_device();
     let extent = [640, 760];
@@ -600,16 +664,9 @@ fn text_shapes_and_rasterizes_15_languages_and_emoji() {
         let glyphs_copy = shaped.glyphs.clone();
         let mut rasterized_any = false;
         for g in glyphs_copy {
-            if let Some(cached) = driver.renderer.glyph_atlas.rasterize_glyph(
-                &queue,
-                g.font_id,
-                g.glyph_id,
-                g.size_px,
-                0.0,
-            ) && !cached.empty
-                && cached.width > 0
-                && cached.height > 0
-            {
+            if let Some((_, cached)) = driver.renderer.glyph_atlas.placed_glyph(
+                &queue, g.font_id, g.glyph_id, g.size_px, [g.x_px, g.y_px],
+            ) {
                 rasterized_any = true;
                 if cached.is_color {
                     color_glyphs_seen += 1;
@@ -1940,7 +1997,7 @@ fn glyph_hinting_cache_rasterizes_popup_runs_cleanly() {
                 let shaped = atlas.shape_text_run(run, scale).glyphs.clone();
                 assert!(!shaped.is_empty());
                 for sg in shaped {
-                    let _ = atlas.rasterize_glyph(&queue, sg.font_id, sg.glyph_id, sg.size_px, sg.x_px.fract());
+                    let _ = atlas.placed_glyph(&queue, sg.font_id, sg.glyph_id, sg.size_px, [sg.x_px, sg.y_px]);
                 }
             }
         }
@@ -1959,7 +2016,7 @@ fn glyph_hinting_cache_rasterizes_popup_runs_cleanly() {
     );
     let shaped = atlas.shape_text_run(&repeat, 1.0).glyphs.clone();
     for sg in shaped {
-        let _ = atlas.rasterize_glyph(&queue, sg.font_id, sg.glyph_id, sg.size_px, sg.x_px.fract());
+        let _ = atlas.placed_glyph(&queue, sg.font_id, sg.glyph_id, sg.size_px, [sg.x_px, sg.y_px]);
     }
     assert_eq!(atlas.shape_count(), shapes_after);
     assert_eq!(atlas.raster_count(), rasters_after);

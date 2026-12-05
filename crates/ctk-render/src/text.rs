@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ctk_scene::{
-    FontFamilyKind, Size, TextAlign, TextMeasureRequest, TextMeasurer, TextRun, TextStyle,
+    FontFamilyKind, Rect, Size, TextAlign, TextMeasureRequest, TextMeasurer, TextRun, TextStyle,
     TextTruncate, f32_key,
 };
 use etagere::{AtlasAllocator, size2};
@@ -33,7 +33,6 @@ pub(crate) struct CachedGlyph {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) is_color: bool,
-    pub(crate) empty: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -158,9 +157,10 @@ fn rasterize_outline_mask(
     };
     *commands = pen.commands;
     if drawn.is_err() || commands.is_empty() { return None; }
+    let phase = Vector::new(subpixel_offset, 0.);
     let (mask, placement) = Mask::with_scratch(commands.as_slice(), scratch)
         .format(Format::Alpha).origin(Origin::TopLeft)
-        .offset(Vector::new(subpixel_offset, 0.0)).render();
+        .offset(phase).render_offset(phase).render();
     (placement.width > 0 && placement.height > 0).then_some((mask, placement))
 }
 
@@ -257,7 +257,7 @@ pub struct GlyphAtlas {
     pen_commands: Vec<Command>,
     fonts: FontInstances,
     hinting_instances: HashMap<(u32, u32), Option<HintingInstance>>,
-    glyphs: HashMap<GlyphCacheKey, CachedGlyph>,
+    glyphs: HashMap<GlyphCacheKey, Option<CachedGlyph>>,
     layouts: HashMap<TextCacheKey, ShapedText>,
     shape_count: u64,
     raster_count: u64,
@@ -385,29 +385,31 @@ impl GlyphAtlas {
         ShapedText { glyphs, baseline_px: layout.lines().next().map_or(0., |line| line.metrics().baseline) }
     }
 
-    pub(crate) fn rasterize_glyph(
-        &mut self,
-        queue: &wgpu::Queue,
-        font_id: u32,
-        glyph_id: u16,
-        size_px: f32,
-        subpixel_x: f32,
+    pub(crate) fn placed_glyph(
+        &mut self, queue: &wgpu::Queue, font_id: u32, glyph_id: u16, size_px: f32, origin: [f32; 2],
+    ) -> Option<(Rect, CachedGlyph)> {
+        let quarter_x = (origin[0] * 4. + 0.5).floor() * 0.25;
+        let x = quarter_x.floor();
+        let phase = ((quarter_x - x) * 4.) as u8;
+        let image = self.rasterize_glyph(queue, font_id, glyph_id, size_px, phase)?;
+        let rect = Rect::new(x + image.bearing_x, (origin[1] + 0.5).floor() + image.bearing_y,
+            image.width as f32, image.height as f32);
+        Some((rect, image))
+    }
+
+    fn rasterize_glyph(
+        &mut self, queue: &wgpu::Queue, font_id: u32, glyph_id: u16, size_px: f32, subpixel_x: u8,
     ) -> Option<CachedGlyph> {
         let size_px = size_px.clamp(1.0, 256.0);
         let size_q = (size_px * 4.0).round() as u32;
-        let sub_q = if size_px >= 20.0 {
-            0
-        } else {
-            ((subpixel_x.rem_euclid(1.0)) * 4.0).floor().min(3.0) as u8
-        };
         let key = GlyphCacheKey {
             font_id,
             glyph_id,
             size_q,
-            subpixel_x: sub_q,
+            subpixel_x,
         };
         if let Some(&cached) = self.glyphs.get(&key) {
-            return Some(cached);
+            return cached;
         }
 
         let interned = self.fonts.fonts.get(font_id as usize)?;
@@ -431,6 +433,10 @@ impl GlyphAtlas {
                 None
             }
         })
+        .map(|mut image| {
+            image.bearing_x += f32::from(subpixel_x) * 0.25;
+            image
+        })
         .or_else(|| {
             self.try_rasterize_outline(
                 queue,
@@ -439,24 +445,15 @@ impl GlyphAtlas {
                 &font_ref,
                 gid,
                 size_px,
-                sub_q as f32 * 0.25, location,
+                f32::from(subpixel_x) * 0.25, location,
             )
-        })
-        .unwrap_or(CachedGlyph {
-            uv: [0.0; 4],
-            bearing_x: 0.0,
-            bearing_y: 0.0,
-            width: 0,
-            height: 0,
-            is_color: false,
-            empty: true,
         });
 
         self.glyphs.insert(key, entry);
-        if !entry.empty {
+        if entry.is_some() {
             self.raster_count = self.raster_count.saturating_add(1);
         }
-        Some(entry)
+        entry
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -501,7 +498,6 @@ impl GlyphAtlas {
             width: placement.width,
             height: placement.height,
             is_color: false,
-            empty: false,
         })
     }
 
@@ -568,7 +564,7 @@ impl GlyphAtlas {
             let scaled = if dst_w == src_w && dst_h == src_h { raw_rgba } else { resize_bilinear::<4>(&raw_rgba, src_w, src_h, dst_w, dst_h) };
             (self.upload_color(queue, dst_w, dst_h, &scaled)?, true)
         };
-        Some(CachedGlyph { uv, bearing_x, bearing_y, width: dst_w, height: dst_h, is_color, empty: false })
+        Some(CachedGlyph { uv, bearing_x, bearing_y, width: dst_w, height: dst_h, is_color })
     }
 
     fn try_rasterize_colr(
@@ -638,7 +634,6 @@ impl GlyphAtlas {
             width,
             height,
             is_color: true,
-            empty: false,
         })
     }
 
