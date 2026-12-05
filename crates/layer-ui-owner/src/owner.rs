@@ -380,6 +380,7 @@ pub fn spawn_owner_thread(
 }
 
 struct ThumbnailUploadQueue {
+    owner: OwnerSender,
     next_req: u64,
     pending: HashMap<u64, (u64, bool, u64)>,
     deferred: BTreeMap<(u64, bool), u64>,
@@ -389,8 +390,9 @@ struct ThumbnailUploadQueue {
 }
 
 impl ThumbnailUploadQueue {
-    fn new() -> Self {
+    fn new(owner: OwnerSender) -> Self {
         Self {
+            owner,
             next_req: 1,
             pending: HashMap::new(),
             deferred: BTreeMap::new(),
@@ -457,6 +459,25 @@ impl ThumbnailUploadQueue {
         let entry = self.pending.remove(&req_id)?;
         self.uploaded.insert((entry.0, entry.1), entry.2);
         Some(entry)
+    }
+
+    fn prepare(&self, worker: &PixelWorker, image: layer_render::ReadbackImage, space: layer_core::color::RgbSpace) {
+        let request = image.request_id;
+        if self.pending.contains_key(&request) {
+            let owner = self.owner.clone();
+            worker.submit(move || owner.send(OwnerMsg::LayerThumbnailReady {
+                request, pixels: crate::pixel_work::thumbnail_pixels(image, space),
+            }));
+        }
+    }
+
+    fn finish(&mut self, comp_tx: &CompSender, request: u64, pixels: Option<([u32; 2], Vec<u8>)>, stroke: bool) {
+        let Some(([width, height], rgba)) = pixels else { self.cancel_pending(request); return; };
+        if let Some((layer, mask, revision)) = self.complete_pending(request) {
+            self.send_or_defer_upload(comp_tx, CompMsg::UploadTexture {
+                key: layer_thumb_key(layer, mask, revision), pool: layer_thumb_pool(), width, height, rgba,
+            }, stroke);
+        }
     }
 
     fn send_or_defer_upload(&mut self, comp_tx: &CompSender, msg: CompMsg, active_stroke: bool) {
@@ -1607,35 +1628,9 @@ impl OwnerRuntime {
         while let Some(cancelled) = self.session.renderer_mut().take_cancelled_thumbnail() {
             self.thumbnails.cancel_pending(cancelled);
         }
+        let space = self.session.engine().backend().view_color.space();
         while let Some(result) = self.session.renderer_mut().take_thumbnail() {
-            if let Ok(img) = result {
-                if let Some((layer_id, mask, revision)) =
-                    self.thumbnails.complete_pending(img.request_id)
-                {
-                    let row_bytes = (img.width as usize) * 4;
-                    let mut rgba = Vec::with_capacity(row_bytes * img.height as usize);
-                    for y in 0..img.height as usize {
-                        let start = y * img.stride as usize;
-                        let end = start + row_bytes;
-                        if end <= img.bytes.len() {
-                            rgba.extend_from_slice(&img.bytes[start..end]);
-                        }
-                    }
-                    if rgba.len() == row_bytes * img.height as usize {
-                        self.thumbnails.send_or_defer_upload(
-                            &self.comp_tx,
-                            CompMsg::UploadTexture {
-                                key: layer_thumb_key(layer_id, mask, revision),
-                                pool: layer_thumb_pool(),
-                                width: img.width,
-                                height: img.height,
-                                rgba,
-                            },
-                            active_stroke,
-                        );
-                    }
-                }
-            }
+            if let Ok(image) = result { self.thumbnails.prepare(&self.pixel_work, image, space); }
         }
     }
 
@@ -2846,7 +2841,7 @@ impl OwnerRuntime {
             batch_regions: 0,
             batch_force_notify: false,
             batch_accepted_ns: 0,
-            thumbnails: ThumbnailUploadQueue::new(),
+            thumbnails: ThumbnailUploadQueue::new(owner_tx.clone()),
             pending_brush_swatches: Vec::new(),
             brush_preview: BrushPreviewUpload::default(),
             brush_textures: BrushTextureUploads::new(pixel_work.clone(), owner_tx.clone()),
@@ -3141,6 +3136,9 @@ impl OwnerLoopState {
             OwnerMsg::SystemStatus(status) => self.rt.pending_system_status = Some(status),
             OwnerMsg::WindowControlOrder(order) => self.rt.pending_window_control_order = Some(order),
             OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),
+            OwnerMsg::LayerThumbnailReady { request, pixels } => self.rt.thumbnails.finish(
+                &self.rt.comp_tx, request, pixels, self.rt.session.engine().has_active_stroke(),
+            ),
             OwnerMsg::RequestBrushSwatches(ids) => self.rt.request_brush_swatches(ids),
             OwnerMsg::SetFilterPreviewDemand(demand) => {
                 let now = self.rt.now_ns();
@@ -5440,7 +5438,8 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let comp_tx = ChannelSender::new(tx, Arc::new(NoopWaker));
-        let mut queue = ThumbnailUploadQueue::new();
+        let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
+        let mut queue = ThumbnailUploadQueue::new(owner);
 
         queue.enqueue(vec![(1, 500, false)]);
         let (id, mask, rev) = queue.pop_next_deferred().expect("initial thumbnail");
@@ -5451,18 +5450,17 @@ mod tests {
         queue.enqueue(vec![(1, 500, false)]);
         assert!(queue.deferred.is_empty());
 
-        assert_eq!(queue.complete_pending(req1), Some((1, false, 500)));
-        queue.send_or_defer_upload(
-            &comp_tx,
-            CompMsg::UploadTexture {
-                key: layer_thumb_key(1, false, 500),
-                pool: layer_thumb_pool(),
-                width: 2,
-                height: 2,
-                rgba: vec![0; 16],
-            },
-            true,
-        );
+        let space = layer_core::color::RgbSpace::DisplayP3;
+        let worker = PixelWorker::new().unwrap();
+        queue.prepare(&worker, layer_render::ReadbackImage {
+            request_id: req1, width: 1, height: 2, stride: 8,
+            bytes: vec![200, 150, 50, 87, 255, 0, 255, 255, 123, 66, 40, 0],
+        }, space);
+        let OwnerMsg::LayerThumbnailReady { request, pixels } = inbox.recv_timeout(Duration::from_secs(1)).unwrap() else { panic!("expected thumbnail"); };
+        let expected = space.convert(layer_core::color::RgbSpace::Srgb, [200., 150., 50.].map(|v| v / 255.))
+            .map(|v| ((v.clamp(0., 1.) * 255.).round() * 87. / 255.).round() as u8);
+        assert_eq!(pixels.as_ref().unwrap(), &([1, 2], vec![expected[0], expected[1], expected[2], 87, 0, 0, 0, 0]));
+        queue.finish(&comp_tx, request, pixels, true);
         assert!(rx.try_recv().is_err());
 
         queue.enqueue(vec![(1, 500, false)]);

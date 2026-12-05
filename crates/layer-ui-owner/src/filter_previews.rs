@@ -27,19 +27,10 @@ fn split_atlas(atlas: FilterPreviewImage, space: RgbSpace) -> Vec<DecodedFilterP
     let height = atlas.image.height / atlas.filters.len().max(1) as u32;
     let row_bytes = atlas.image.stride as usize * height as usize;
     if row_bytes == 0 { return Vec::new(); }
-    let transform = (space != RgbSpace::Srgb).then(|| space.linear_transform(RgbSpace::Srgb));
     atlas.filters.into_iter().zip(atlas.image.bytes.chunks_exact(row_bytes))
         .map(|(id, rgba)| {
             let mut rgba = rgba.to_vec();
-            if let Some(matrix) = transform {
-                for pixel in rgba.as_chunks_mut::<4>().0 {
-                    let linear = [pixel[0], pixel[1], pixel[2]].map(|v| space.decode(f64::from(v) / 255.));
-                    let encoded = layer_core::color::rgb::apply(matrix, linear)
-                        .map(|v| (RgbSpace::Srgb.encode(v).clamp(0., 1.) * 255.).round() as u8);
-                    pixel[..3].copy_from_slice(&encoded);
-                }
-            }
-            premultiply_rgba8(&mut rgba);
+            crate::pixel_work::premultiply_in_srgb(&mut rgba, space);
             DecodedFilterPreview { id, extent: [atlas.image.width, height], rgba }
         }).collect()
 }
