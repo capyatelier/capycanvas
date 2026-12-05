@@ -17,7 +17,7 @@ use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, Header
 
 use crate::components::surface::GlassState;
 use crate::metrics::header::WORKSPACE_ITEM_MAX_WIDTH;
-use super::controls::ColorPair;
+use super::controls::{ColorPair, paint_tool_group_marker};
 #[cfg(test)]
 use crate::CAPY_METRICS;
 use crate::theme::{CapyButton, CapyMetrics, CapySurface, CapyTabBar, CapyTheme, rect_to_bounds};
@@ -701,7 +701,7 @@ pub struct HeaderToolTileSpec<'a> {
     pub icon_size: f32,
     pub state: Interaction,
     pub drawer_open: bool,
-    pub has_variants: bool,
+    pub group_marker_content: Option<Rect>,
 }
 
 pub fn paint_header_tool_tile<T, O>(
@@ -741,12 +741,8 @@ pub fn paint_header_tool_tile<T, O>(
         HeaderGlyph::Symbol(icon) => { ctx.declare(spec.rect).icon_id(ctk_scene::IconId::intern(icon), tint, Some(icon_sz)).finish(); }
         HeaderGlyph::Colors(pair) => { pair.paint(ctx, theme, spec.rect, icon_sz, spec.state); }
     }
-    if spec.has_variants {
-        let b = m.icon_variant_badge;
-        let badge = Rect::new(spec.rect.max_x() - b - 4.0, spec.rect.max_y() - b - 4.0, b, b);
-        ctx.declare(badge)
-            .icon("layer-tool-group-symbolic", tint.with_alpha(tint.0[3] * 0.7), Some(b))
-            .finish();
+    if let Some(content) = spec.group_marker_content {
+        paint_tool_group_marker(ctx, theme, content, c.text);
     }
 }
 
@@ -824,11 +820,9 @@ impl BatteryGlyph {
             ];
             let verts: Vec<PolylineVertex> = pts
                 .iter()
-                .map(|&[px, py]| PolylineVertex {
-                    pos: [ox + px * scale, oy + py * scale],
-                    color: bolt_color.0,
-                    width: 1.4 * scale,
-                })
+                .map(|&[px, py]| PolylineVertex::new(
+                    [ox + px * scale, oy + py * scale], 1.4 * scale, bolt_color.0,
+                ))
                 .collect();
             ctx.polyline(verts, true);
         } else {
@@ -1072,11 +1066,7 @@ pub fn paint_canvas_action_bar<T, O>(
                 ctx.declare(item_rect).icon(icon, fg, Some(m.icon.md)).finish();
             }
             if has_menu && !matches!(item.target, CanvasBarTarget::Menu(CanvasBarMenuId::More)) {
-                let b = m.icon_variant_badge;
-                let badge = Rect::new(item_rect.max_x() - b - 4.0, item_rect.max_y() - b - 4.0, b, b);
-                ctx.declare(badge)
-                    .icon("layer-tool-group-symbolic", fg.with_alpha(fg.0[3] * 0.7), Some(b))
-                    .finish();
+                paint_tool_group_marker(ctx, theme, item_rect, fg);
             }
         } else {
             let mut cx = item_rect.x + item.text_padding();
@@ -1402,6 +1392,60 @@ mod tests {
             }).expect("painted workspace options icon");
             assert_eq!(tint, theme.palette.text.with_alpha(0.7).0);
             assert_eq!(rect, Rect::new(well.max_x() - 23., 24., 16., 16.));
+        }
+    }
+
+    #[test]
+    fn tool_group_marker_matches_native_content_bounds_and_foreground() {
+        use crate::components::controls::ToolbarButton;
+        let header = layer_ui::HeaderLayout::painter_for_platform(layer_ui::Platform::Gtk);
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let model = || HeaderModel { header: &header, loc: &loc, tabs: &[], workspaces: &[],
+            platform: layer_ui::Platform::Gtk, insets: [0.; 3], fullscreen: false, editing: false, has_options: true };
+        let choice = layer_ui::canonical_tool_choice(layer_ui::ToolbarControl::Command { command: CommandId::Select });
+        let items = [CanvasBarControlSpec {
+            target: CanvasBarTarget::Menu(CanvasBarMenuId::Named(layer_ui::CanvasBarMenu::Copy)),
+            icon: Some("copy"), icon_only: true, label: "Copy", name: "Copy", disabled_reason: None,
+            separated: false, accent: false, checked: None, enabled: true,
+        }, CanvasBarControlSpec::more("More")];
+        let markers = |cmds: &[DrawCmd]| cmds.iter().filter_map(|cmd| match cmd {
+            DrawCmd::Icon { rect, icon, tint, .. } if icon.as_str() == "layer-tool-group-symbolic" => Some((*rect, *tint)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let ink = theme.palette.text.0;
+            let frame = mounted::HeaderPaintFrame { viewport: [1440., 900.], theme, chrome: Default::default(),
+                zen_effect: ctk_scene::EffectId::ROOT, want_inventory: false, system_status: Default::default(),
+                window_control_order: WindowControlOrder::from_decoration_layout(":close").unwrap() };
+            let mut geometry = model().resolve(frame.viewport[0], frame.chrome, &theme.metrics, None, frame.window_control_order);
+            let select = header.entries().find(|e| e.item == HeaderItem::Tool { control: choice.control }).unwrap();
+            let cell = crate::bounds_to_rect(geometry.items.iter().find(|p| p.id == select.id).unwrap().bounds);
+            assert!(geometry.bars.iter().any(|bar| bar.items.contains(&select.id)));
+            for padding in [0., 4.] {
+                let cmds = mounted_workspace_header(&frame, model(), &geometry, None).0;
+                let marker = Rect::new(cell.max_x() - 16. - padding, cell.max_y() - 16. - padding, 16., 16.);
+                assert!(markers(&cmds).contains(&(marker, ink)), "Sketch header {marker:?}");
+                geometry.bars.retain(|bar| !bar.items.contains(&select.id));
+            }
+
+            let mut inventory = Vec::new();
+            let cmds = capture_cmds(frame.viewport, |ctx| {
+                let colors = ColorPair::new(&Default::default(), 1., Default::default());
+                for (y, state) in [(48., Interaction::SELECTED), (90., Interaction::DISABLED)] {
+                    let rect = Rect::new(6., y, 36., 36.);
+                    let tile = ToolbarButton { rect, style: layer_ui::TileStyle::Small.into(), state, drawer_edge: None };
+                    tile.paint(ctx, &theme, &choice, colors, |_, r, name| {
+                        if name == Some("layer-tool-group-symbolic") { inventory.push(r); }
+                    });
+                }
+                let size = measure_canvas_action_bar(&theme, None, &items);
+                let bar = Rect::new(578., 818., size[0], size[1]);
+                paint_canvas_action_bar(ctx, &theme, bar, None, &items, glass(),
+                    |_, index, _| (Interaction::NONE, index as u64));
+            });
+            let tiles = [Rect::new(26., 68., 16., 16.), Rect::new(26., 110., 16., 16.)];
+            assert_eq!(inventory, tiles);
+            assert_eq!(markers(&cmds), [(tiles[0], ink), (tiles[1], ink), (Rect::new(598., 838., 16., 16.), ink)]);
         }
     }
 

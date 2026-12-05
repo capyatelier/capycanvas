@@ -227,6 +227,17 @@ fn paint_tile_surface<T, O>(
     paint_tile_bg(ctx, theme, rect, radius, state);
 }
 
+const TOOL_GROUP_MARKER: &str = "layer-tool-group-symbolic";
+
+pub(super) fn paint_tool_group_marker<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, content: Rect, foreground: Color,
+) -> Rect {
+    let size = theme.metrics.icon.md;
+    let rect = Rect::new(content.max_x() - size, content.max_y() - size, size, size);
+    ctx.declare(rect).icon(TOOL_GROUP_MARKER, foreground, None).finish();
+    rect
+}
+
 pub struct ToolbarButton {
     pub rect: Rect,
     pub style: layer_ui::TilePresentation,
@@ -298,20 +309,8 @@ impl ToolbarButton {
             record(ElementKind::Icon, icon_r, Some(icon));
         }
         if has_variants {
-            let tri = m.icon_variant_badge.min(self.rect.width * 0.35).min(self.rect.height * 0.35);
-            let tri_r = Rect::new(
-                self.rect.max_x() - tri - m.spacing.xs,
-                self.rect.max_y() - tri - m.spacing.xs,
-                tri,
-                tri,
-            );
-            let badge_tint = if disabled {
-                c.secondary_text.with_alpha(0.35)
-            } else {
-                c.secondary_text.with_alpha(0.75)
-            };
-            ctx.declare(tri_r).icon("layer-tool-group-symbolic", badge_tint, None).finish();
-            record(ElementKind::Icon, tri_r, Some("layer-tool-group-symbolic"));
+            let marker = paint_tool_group_marker(ctx, theme, self.rect, c.text);
+            record(ElementKind::Icon, marker, Some(TOOL_GROUP_MARKER));
         }
     }
 }

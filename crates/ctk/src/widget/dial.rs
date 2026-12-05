@@ -231,8 +231,8 @@ impl Dial {
         let col = self.style.indicator_color.0;
         ctx.polyline(
             [
-                PolylineVertex { pos: p0, width, color: col },
-                PolylineVertex { pos: p1, width, color: col },
+                PolylineVertex::new(p0, width, col),
+                PolylineVertex::new(p1, width, col),
             ],
             false,
         );

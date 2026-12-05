@@ -270,59 +270,25 @@ impl BrushWedgeSlider<'_> {
             self.paint_cap(ctx, theme, geom.cap_rect, disabled);
         }
 
-        match self.binding {
-            ToolbarNumericBinding::BrushSize => {
-                let narrow_w = paint.narrow * 2.0 * scale;
-                let wide_w = paint.wide * 2.0 * scale;
-                let col = c.text.with_alpha(WEDGE_ALPHA * alpha_mul).0;
-                let (p0, p1) = if geom.vertical {
-                    let cx = tr.x + tr.width * 0.5;
-                    ([cx, tr.max_y()], [cx, tr.y])
-                } else {
-                    let cy = tr.y + tr.height * 0.5;
-                    ([tr.x, cy], [tr.max_x(), cy])
-                };
-                ctx.polyline(
-                    [
-                        PolylineVertex { pos: p0, width: narrow_w, color: col },
-                        PolylineVertex { pos: p1, width: wide_w, color: col },
-                    ],
-                    false,
-                );
-            }
-            ToolbarNumericBinding::BrushStrength => {
-                let cap_r = paint.wide * scale;
-                let thickness = cap_r * 2.0;
-                let (capsule, start, end) = if geom.vertical {
-                    (
-                        Rect::new(
-                            tr.x + (tr.width - thickness) * 0.5,
-                            tr.y - cap_r,
-                            thickness,
-                            tr.height + thickness,
-                        ),
-                        [0.0, 1.0],
-                        [0.0, 0.0],
-                    )
-                } else {
-                    (
-                        Rect::new(
-                            tr.x - cap_r,
-                            tr.y + (tr.height - thickness) * 0.5,
-                            tr.width + thickness,
-                            thickness,
-                        ),
-                        [0.0, 0.0],
-                        [1.0, 0.0],
-                    )
-                };
-                let lo = c.text.with_alpha(OPACITY_LOW_ALPHA * alpha_mul);
-                let hi = c.text.with_alpha(OPACITY_HIGH_ALPHA * alpha_mul);
-                ctx.declare(capsule)
-                    .radii(Radii::uniform(cap_r))
-                    .fill_style(FillStyle::linear(start, end, GradientStops::two(lo.0, hi.0)))
-                    .finish();
-            }
+        let (narrow, low, high) = match self.binding {
+            ToolbarNumericBinding::BrushSize => (paint.narrow, WEDGE_ALPHA, WEDGE_ALPHA),
+            ToolbarNumericBinding::BrushStrength => (paint.wide, OPACITY_LOW_ALPHA, OPACITY_HIGH_ALPHA),
+        };
+        let [tip, bend] = paint.tip.map(|v| v * scale);
+        let travel = geom.travel_length();
+        let track_length = if geom.vertical { geom.track_rect.height } else { geom.track_rect.width };
+        if track_length >= 16.0 * scale && travel > tip {
+            let (start, shoulder) = if geom.vertical {
+                let cx = tr.x + tr.width * 0.5;
+                ([cx, tr.max_y()], [cx, tr.y + tip])
+            } else {
+                let cy = tr.y + tr.height * 0.5;
+                ([tr.x, cy], [tr.max_x() - tip, cy])
+            };
+            ctx.polyline([
+                PolylineVertex::new(start, 2.0 * narrow * scale, c.text.with_alpha(low * alpha_mul).0).with_cubic_cap(tip),
+                PolylineVertex::new(shoulder, 2.0 * paint.wide * scale, c.text.with_alpha(high * alpha_mul).0).with_cubic_cap(tip + bend),
+            ], false);
         }
 
         let [mark_across, mark_along] = paint.mark.map(|v| v * scale);
@@ -741,6 +707,31 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sketch_brush_tracks_paint_only_between_the_native_cubic_tips() {
+        let extent = [80, 660];
+        let theme = CapyTheme::dark_default();
+        let (_, mut commands) = capture(extent.map(|v| v as f32), |ctx| {
+            for (binding, y) in [(ToolbarNumericBinding::BrushSize, 161.), (ToolbarNumericBinding::BrushStrength, 441.)] {
+                let geom = BrushSliderGeometry::compute(Rect::new(6., y, 54., 222.), Axis::Vertical,
+                    TileStyle::Small, ToolbarSliderStyle { show_value: false, expand: false }, BrushSliderMount::Tile);
+                BrushWedgeSlider { binding, geom, tile_style: TileStyle::Small, value_text: "", unit: "", title: "",
+                    bookmarks: &[], thumb_transform: TransformId::ROOT, state: Interaction::NONE, cap_state: Interaction::NONE,
+                }.paint(ctx, &theme);
+            }
+        });
+        commands.retain(|cmd| matches!(cmd, DrawCmd::Polyline { .. } | DrawCmd::FillQuad(_)));
+        let rgba = crate::color_shaders::gpu_tests::render_draw_commands(extent, commands);
+        let alpha = |x: usize, y: usize| rgba[(y * extent[0] as usize + x) * 4 + 3];
+        for (y, end) in [(177, 369), (457, 649)] {
+            assert_eq!(alpha(33, y - 1), 0, "paint above the wide tip at {y}");
+            assert!(alpha(33, y) > 0 && alpha(25, y) == 0, "wide tip contour at {y}");
+            assert!(alpha(25, y + 4) > 0, "wide shoulder at {y}");
+            assert!(alpha(33, end - 1) > 0 && alpha(33, end + 1) == 0, "narrow tip at {end}");
+        }
+    }
+
+    #[test]
     fn brush_wedge_and_opacity_gradient_paint_from_shared_constants() {
         let theme = CapyTheme::dark_default();
         let rect = Rect::new(0.0, 0.0, 36.0, 220.0);
@@ -780,7 +771,8 @@ mod tests {
             }
             .paint(ctx, &theme)
         });
-        assert!(op_cmds.iter().any(|c| matches!(c, DrawCmd::FillQuad(_))));
+        assert!(op_cmds.iter().any(|c| matches!(c, DrawCmd::Polyline { vertices, .. }
+            if vertices[0].color[3] == OPACITY_LOW_ALPHA && vertices[1].color[3] == OPACITY_HIGH_ALPHA)));
 
         let loc = Localizer::shared(UiLanguage::English);
         let (preview_layout, preview_cmds) = capture([1200.0, 800.0], |ctx| {

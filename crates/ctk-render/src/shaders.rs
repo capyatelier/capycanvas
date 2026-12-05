@@ -1348,7 +1348,7 @@ struct VertexOut {
     @location(0) pixel: vec2<f32>,
     @location(1) clip_p: vec2<f32>,
     @location(2) @interpolate(flat) endpoints: vec4<f32>,
-    @location(3) @interpolate(flat) radii: vec2<f32>,
+    @location(3) @interpolate(flat) radii: vec4<f32>,
     @location(4) @interpolate(flat) color_a_out: vec4<f32>,
     @location(5) @interpolate(flat) color_b_out: vec4<f32>,
     @location(6) @interpolate(flat) clip_packed: vec4<u32>,
@@ -1364,12 +1364,23 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let h = length(ba);
     let dir = select(vec2<f32>(1.0, 0.0), ba / max(h, 1e-4), h > 1e-4);
     let pad = max(ra, rb) + 1.5;
-    let pixel = inst.endpoints.xy + dir * mix(-ra - 1.5, h + rb + 1.5, c.x) + vec2<f32>(-dir.y, dir.x) * mix(-pad, pad, c.y);
+    let extent = max(inst.radii.xy, inst.radii.zw);
+    let pixel = inst.endpoints.xy + dir * mix(-extent.x - 1.5, h + extent.y + 1.5, c.x) + vec2<f32>(-dir.y, dir.x) * mix(-pad, pad, c.y);
     return VertexOut(
         pixel_to_ndc(pixel), pixel, shape_local(pixel, inst.clip_rect),
-        inst.endpoints, vec2<f32>(ra, rb), ui_to_output(inst.color_a), ui_to_output(inst.color_b),
+        inst.endpoints, inst.radii, ui_to_output(inst.color_a), ui_to_output(inst.color_b),
         vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), select(0u, 1u, inst.clip_rect.z >= 0.0)),
     );
+}
+
+fn cubic_cap_distance(across: f32, along: f32, radius: f32, depth: f32) -> f32 {
+    if depth <= 0.0 || radius <= 0.0 { return max(across - radius, along); }
+    let z = along / depth;
+    let u = across / radius;
+    let k = 1.0 + 0.5 * z;
+    let implicit = u*u - (1.0 - z)*k*k;
+    let gradient = vec2<f32>(2.0 * u / radius, 1.5 * z * k / depth);
+    return max(along - depth, implicit / max(length(gradient), 0.00001));
 }
 
 @fragment
@@ -1384,6 +1395,18 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var t = 0.0;
     if h <= 1e-4 {
         d = length(in.pixel - pa) - max(ra, rb);
+    } else if any(in.radii.zw >= vec2<f32>(0.0)) {
+        let dir = ba / h;
+        let rel = in.pixel - pa;
+        let along = dot(rel, dir);
+        let across = abs(dot(rel, vec2<f32>(-dir.y, dir.x)));
+        t = clamp(along / h, 0.0, 1.0);
+        d = (across - mix(ra, rb, t)) * h / length(vec2<f32>(h, rb - ra));
+        if along < 0.0 {
+            d = select(length(rel) - ra, cubic_cap_distance(across, -along, ra, in.radii.z), in.radii.z >= 0.0);
+        } else if along > h {
+            d = select(length(in.pixel - pb) - rb, cubic_cap_distance(across, along - h, rb, in.radii.w), in.radii.w >= 0.0);
+        }
     } else if ra - rb >= h {
         d = length(in.pixel - pa) - ra;
     } else if rb - ra >= h {

@@ -1160,7 +1160,7 @@ impl CustomRenderNode for GradientBarNode {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod gpu_tests {
+pub(crate) mod gpu_tests {
     use super::*;
     use ctk_render::{CompositorDriver, SurfaceColorSpace, UiRenderer};
     use ctk_scene::{
@@ -1313,6 +1313,18 @@ mod gpu_tests {
                 ]
             })
             .collect()
+    }
+
+    pub(crate) fn render_draw_commands(extent: [u32; 2], commands: Vec<DrawCmd>) -> Vec<u8> {
+        let (device, queue) = headless_device();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let (tex, view) = create_target_with_format(&device, extent, format);
+        let renderer = UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None);
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let mut tx = SceneTransaction::empty(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        Arc::make_mut(&mut tx.display_list).commands = commands;
+        driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+        readback_bytes(&device, &queue, &tex, extent, 4)
     }
 
     #[test]

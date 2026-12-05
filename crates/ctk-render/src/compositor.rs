@@ -2351,11 +2351,12 @@ impl UiRenderer {
                     let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
                     let map_v = |v: ctk_scene::PolylineVertex| {
                         let p = [(v.pos[0] * wscale[0] + off[0]) * scale, (v.pos[1] * wscale[1] + off[1]) * scale];
-                        (p, v.width.max(0.0) * 0.5 * r_scale, scale_alpha(v.color, opacity))
+                        (p, v.width.max(0.0) * 0.5 * r_scale, scale_alpha(v.color, opacity),
+                            v.cubic_cap_depth.map_or(-1.0, |depth| depth * r_scale))
                     };
                     let group_bounds = vertices.iter().fold(Rect::ZERO, |b, &v| {
-                        let (p, r, _) = map_v(v);
-                        let pad = r + 1.5;
+                        let (p, _, _, _) = map_v(v);
+                        let pad = v.bounds_radius() * r_scale + 1.5;
                         b.union(Rect::new(p[0] - pad, p[1] - pad, pad * 2.0, pad * 2.0))
                     });
                     let Some((clip_rect, clip_radii, px_rect)) =
@@ -2364,11 +2365,11 @@ impl UiRenderer {
                     let _ = self.pipelines.ensure_lazy(device, LazyKind::Polyline);
                     let start = self.capsules.len() as u32;
                     let mut push_seg = |i0: usize, i1: usize| {
-                        let ((pa, ra, ca), (pb, rb, cb)) = (map_v(vertices[i0]), map_v(vertices[i1]));
+                        let ((pa, ra, ca, da), (pb, rb, cb, db)) = (map_v(vertices[i0]), map_v(vertices[i1]));
                         if (ra <= 0.0 && rb <= 0.0) || (ca[3] <= 0.0 && cb[3] <= 0.0) { return; }
                         self.capsules.push(CapsuleInstance {
                             endpoints: [pa[0], pa[1], pb[0], pb[1]],
-                            radii: [ra, rb, 0.0, 0.0],
+                            radii: [ra, rb, da, db],
                             color_a: ca,
                             color_b: cb,
                             clip_rect,

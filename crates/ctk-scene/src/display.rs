@@ -302,10 +302,23 @@ pub struct PolylineVertex {
     pub pos: [f32; 2],
     pub width: f32,
     pub color: [f32; 4],
+    pub cubic_cap_depth: Option<f32>,
 }
 
 impl PolylineVertex {
-    pub const fn new(pos: [f32; 2], width: f32, color: [f32; 4]) -> Self { Self { pos, width, color } }
+    pub const fn new(pos: [f32; 2], width: f32, color: [f32; 4]) -> Self {
+        Self { pos, width, color, cubic_cap_depth: None }
+    }
+
+    pub fn bounds_radius(&self) -> f32 {
+        let radius = self.width.max(0.0) * 0.5;
+        self.cubic_cap_depth.map_or(radius, |depth| radius.hypot(depth))
+    }
+
+    pub fn with_cubic_cap(mut self, handle_length: f32) -> Self {
+        self.cubic_cap_depth = Some(0.75 * handle_length.max(0.0));
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -603,7 +616,7 @@ impl DrawCmd {
                 Rect::new(center[0] - outer, center[1] - outer, outer * 2.0, outer * 2.0)
             }
             Self::Polyline { vertices, .. } => vertices.iter().fold(Rect::ZERO, |b, v| {
-                let r = v.width.max(0.0) * 0.5;
+                let r = v.bounds_radius();
                 b.union(Rect::new(v.pos[0] - r, v.pos[1] - r, r * 2.0, r * 2.0))
             }),
             Self::ShadowSdf { rect, offset, blur_radius, spread, .. } => {

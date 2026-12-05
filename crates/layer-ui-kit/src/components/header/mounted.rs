@@ -246,12 +246,13 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         if matches!(item, I::Clock | I::Battery) && !fullscreen && !editing { continue; }
         if (item == I::Clock && !editing && f.system_status.clock_text.is_none())
             || (item == I::Battery && !editing && f.system_status.battery.is_none()) { continue; }
+        let grouped = geom.bars.iter().any(|bar| bar.items.contains(&id));
         if item == I::Workspaces && !geom.compact.contains(&id) {
             let height = (m.control_height + 2. * m.spacing.pad_compact).min(rect.height);
             let well = Rect::new(rect.x, rect.y + (rect.height - height) * 0.5, rect.width, height);
             let surface = paint_pill(out, &mut union_bounds, CapySurface::HeaderWorkspaces, well, glass);
             if f.want_inventory && !zen { painted.workspace_switcher = surface; }
-        } else if item != I::Space && !geom.bars.iter().any(|b| b.items.contains(&id)) {
+        } else if item != I::Space && !grouped {
             paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect, glass);
         }
         out.with_effect(f.zen_effect, |out| match item {
@@ -350,7 +351,8 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                     content.color_pair.map_or(HeaderGlyph::Symbol(icon), HeaderGlyph::Colors)
                 } else { HeaderGlyph::Symbol(icon) };
                 paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                    rect, glyph, icon_size: size.icon() as f32, state: st, drawer_open, has_variants,
+                    rect, glyph, icon_size: size.icon() as f32, state: st, drawer_open,
+                    group_marker_content: has_variants.then(|| if grouped { rect } else { rect.inset(ctk_scene::Edges::all(m.spacing.sm)) }),
                 });
             }
             I::Space | I::Capy => {}
@@ -366,7 +368,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let st = controls.bind_header(out, P::Overflow { zone }, rect, (!zen).then_some(true), ch, || popup_button(
             format!("header-overflow-{zone}"), layer_ui::HeaderZone::ALL[zone].overflow_label(loc).as_ref(), rect));
         out.with_effect(f.zen_effect, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-            rect, glyph: HeaderGlyph::Symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_open: false, has_variants: false,
+            rect, glyph: HeaderGlyph::Symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_open: false, group_marker_content: None,
         }));
     }
     if geom.capy_item.is_none() {
