@@ -24,7 +24,7 @@ use crate::{
     panel_ctx::{PanelA11y, PanelRenderOutput, paint_mounted_panel},
     panels::AppIntent, property_nodes::{PropertyTarget, ScenePropertyNodes},
     retained::{
-        CHROME_DEP_CUSTOMIZATION, CHROME_DEP_GLASS, CHROME_DEP_LAYOUT, CHROME_DEP_LOCALIZATION,
+        CHROME_DEP_GLASS, CHROME_DEP_LAYOUT, CHROME_DEP_LOCALIZATION,
         CHROME_DEP_WORKSPACE_UPDATE, CapyPaintCtx, panel_deps_mask, rect_bits,
     },
     targets::{A11yBinding, ScenePartTables},
@@ -425,10 +425,18 @@ pub(crate) fn collapsed_column_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
 pub(crate) fn collapsed_column_fingerprint(id: u32, ctx: &CapyCtx<'_>) -> u64 {
     let Some(cf) = resolve_collapsed_frame(ctx, id) else { return 0 };
     let (f, s) = (ctx.frame(), ctx.state());
-    s.generations.stamp_with(CHROME_DEP_LAYOUT | CHROME_DEP_CUSTOMIZATION | CHROME_DEP_LOCALIZATION, (
+    let mut open_hash = 0xcbf2_9ce4_8422_2325u64;
+    for d in &cf.snapshot.customization.column_drawers {
+        if let layer_ui::DrawerAnchor::Column { column, group, origin } = d.anchor
+            && column == id
+        {
+            open_hash = hash_key((open_hash, group, origin));
+        }
+    }
+    s.generations.stamp_with(CHROME_DEP_LAYOUT | CHROME_DEP_LOCALIZATION, (
         id, s.workspace.optimistic_layout_key(), rect_bits(cf.rect), cf.radii.0.map(f32::to_bits),
         std::mem::discriminant(&cf.glass.mode), cf.glass.include_in_backdrops, cf.zen_mode,
-        f.zen_effect, f.scale.to_bits(), f.colors_fp,
+        f.zen_effect, f.scale.to_bits(), f.colors_fp, open_hash,
     ))
 }
 
@@ -740,9 +748,11 @@ fn paint_group_tabs(
 pub(crate) fn workspace_visible(ctx: &CapyCtx<'_>) -> bool { ctx.frame().resolved.is_some() }
 pub(crate) fn workspace_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
     let (f, s) = (ctx.frame(), ctx.state());
-    if f.snapshot.is_none() || f.resolved.is_none() { return 0; }
-    s.generations.stamp_with(CHROME_DEP_LAYOUT | CHROME_DEP_CUSTOMIZATION, (
+    let (Some(snapshot), Some(_)) = (f.snapshot, f.resolved) else { return 0 };
+    let outside_drawer = all_drawers(snapshot).any(|d| d.dismissal == DrawerDismissal::OutsideContact);
+    s.generations.stamp_with(CHROME_DEP_LAYOUT, (
         s.workspace.optimistic_layout_key(), f.viewport.map(f32::to_bits), f.scale.to_bits(),
+        outside_drawer,
     ))
 }
 pub(crate) fn build_workspace(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {

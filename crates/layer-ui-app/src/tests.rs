@@ -5690,3 +5690,51 @@ fn programmatic_brush_selection_snaps_without_animating_ui_frames() {
     let built1 = host.build_scene(viewport, 1.0, Some(false), 10_000_000);
     assert!(!built1.animating);
 }
+
+#[test]
+fn pen_admission_customization_snapshot_produces_zero_collapsed_column_damage() {
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    let snap0 = snap_from(&mut session, None, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap0.clone(), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(false), 0);
+    let (group_id, panel) = host
+        .resolved_layout()
+        .expect("resolved layout")
+        .collapsed
+        .iter()
+        .find_map(|c| {
+            c.groups
+                .iter()
+                .find_map(|g| g.icons.first().map(|i| (g.group, i.panel)))
+        })
+        .expect("default Paint preset must have a collapsed column icon");
+
+    let pen_change = UiChange {
+        revision: session.state().revision,
+        regions: regions::SETTINGS | regions::HOST | regions::CUSTOMIZATION,
+        ..Default::default()
+    };
+    let snap1 = Arc::new(snap0.publish_session(&mut session, pen_change, 1));
+    host.update_snapshot(snap1.clone(), 10_000_000);
+    let built1 = host.build_scene(viewport, 1.0, Some(false), 10_000_000);
+    assert!(
+        !built1.scene.full_redraw && built1.scene.dirty_rects.is_empty(),
+        "unrelated customization snapshot dirtied {:?}",
+        built1.scene.dirty_rects
+    );
+
+    let toggle = session
+        .dispatch(UiAction::Customize {
+            action: CustomizationAction::ToggleColumnDrawer { group: group_id, panel },
+        })
+        .expect("toggle column drawer");
+    let snap2 = Arc::new(snap1.publish_session(&mut session, toggle, 2));
+    host.update_snapshot(snap2, 20_000_000);
+    let built2 = host.build_scene(viewport, 1.0, Some(false), 20_000_000);
+    assert!(
+        !built2.scene.dirty_rects.is_empty(),
+        "opening a column drawer must still dirty its collapsed column"
+    );
+}
