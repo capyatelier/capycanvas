@@ -300,6 +300,16 @@ pub(crate) fn is_blend_opener_valid(
         )))
 }
 
+pub(crate) fn is_layer_row_opener_valid(
+    mounts: &ctk::MountRegistry<ComponentKey>, snap: &layer_ui::UiSnapshot,
+    layer_id: u64, mask: bool, opener_mount: MountId, document_id: Option<&str>,
+) -> bool {
+    mounts.is_live(opener_mount)
+        && active_document_id(snap).as_deref() == document_id
+        && snap.document.layers.iter().any(|l| l.id == layer_id && (!mask || l.has_mask))
+        && snap.layer_menu(layer_id, mask).is_some()
+}
+
 pub(crate) fn is_active_menu_valid(
     state: &HostState, mounts: &ctk::MountRegistry<ComponentKey>, snap: &layer_ui::UiSnapshot,
     check_hits: bool,
@@ -309,6 +319,9 @@ pub(crate) fn is_active_menu_valid(
         Some(AppPopupKey::LayerBlend { document_id, layer_id, opener_mount }) => is_blend_opener_valid(
             state, mounts, snap, *layer_id, *opener_mount, document_id.as_deref(), check_hits,
         ),
+        Some(AppPopupKey::LayerRow { document_id, layer_id, mask, opener_mount }) => {
+            is_layer_row_opener_valid(mounts, snap, *layer_id, *mask, *opener_mount, document_id.as_deref())
+        }
         Some(_) => !state.popups.is_opener_stale(mounts),
     }
 }
@@ -356,6 +369,28 @@ pub(crate) fn open_blend_menu_in(
     let key = AppPopupKey::LayerBlend {
         document_id: document_id.map(|d| d.to_string()),
         layer_id,
+        opener_mount,
+    };
+    open_context_menu(components, state, key, model, anchor, input_ns, opener, out)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_layer_row_menu_in(
+    components: &mut Components<CapyComponent>, state: &mut HostState,
+    document_id: Option<Arc<str>>, layer_id: u64, mask: bool,
+    anchor: Rect, input_ns: u64, opener: Option<(MountId, Option<NodeId>)>,
+    out: &mut ctk::WindowOutcome<AppIntent>,
+) -> bool {
+    let (Some(snap), Some((opener_mount, _))) = (state.snapshot.clone(), opener) else { return false };
+    if !is_layer_row_opener_valid(
+        components.mounts(), &snap, layer_id, mask, opener_mount, document_id.as_deref(),
+    ) {
+        return false;
+    }
+    let Some(model) = snap.layer_menu(layer_id, mask) else { return false };
+    let key = AppPopupKey::LayerRow {
+        document_id: document_id.map(|d| d.to_string()),
+        layer_id,
+        mask,
         opener_mount,
     };
     open_context_menu(components, state, key, model, anchor, input_ns, opener, out)

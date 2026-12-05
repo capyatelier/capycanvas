@@ -1497,7 +1497,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let controls = LayerControls::for_layer(doc, handle, l);
         let accepts_mask = !layer_core::paper::is_paper_layer(doc.scene(), handle);
         let roots = doc.layer_roots(self.selected_layers());
-        let multiple = roots.len() > 1;
+        let multiple = roots.len() > 1 && self.selected_layers().contains(&handle);
         let item = |label: &str, action: A| {
             let enabled = match &action {
                 A::RepairSourceProfile { .. } | A::RasterizeSource { .. } => self.can_edit_original(handle) && !self.state.document_file.busy,

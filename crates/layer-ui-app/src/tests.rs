@@ -5936,3 +5936,99 @@ fn retired_scene_seq_does_not_fall_through_to_latest_part_table() {
     );
     assert!(!stale_down.consumed && stale_down.actions().is_empty() && !host.has_pointer_capture());
 }
+
+#[test]
+fn layer_row_context_menu_targets_invoked_unselected_row_via_secondary_click_and_long_press() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let initial_count = snap.document.layers.len();
+    assert!(initial_count >= 3);
+    let layer_3 = snap.document.layer_tools.editing_layer.as_ref().unwrap().id;
+    let layer_1 = snap
+        .document
+        .layers
+        .iter()
+        .rev()
+        .find(|l| l.id != layer_3 && !l.selected && l.paper.is_none())
+        .expect("unselected paint layer")
+        .id;
+    assert_ne!(layer_1, layer_3);
+    assert!(!snap.document.layers.iter().find(|l| l.id == layer_1).unwrap().selected);
+
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(Arc::clone(&snap), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let row_1 = host.target_rect(TargetQuery::LayerRow(layer_1)).expect("row 1");
+    let pt1 = [row_1.x + row_1.width * 0.5, row_1.y + row_1.height * 0.5];
+
+    let assert_row1_destructive_actions = |host: &WorkspaceHost| -> ctk_scene::Rect {
+        let popup = host.active_menu_popup().expect("row context menu open");
+        let clear_targets: Vec<u64> = popup
+            .items
+            .iter()
+            .filter_map(|i| match &i.action {
+                Some(UiAction::Layer { action: LayerAction::Clear { id } }) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let delete_items: Vec<(u64, ctk_scene::Rect)> = popup
+            .items
+            .iter()
+            .filter_map(|i| match &i.action {
+                Some(UiAction::Layer { action: LayerAction::Delete { id } }) => Some((*id, i.rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clear_targets, vec![layer_1], "Clear must target row 1 ({layer_1}), not selected row 3 ({layer_3})");
+        assert_eq!(
+            delete_items.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![layer_1],
+            "Delete must target row 1 ({layer_1}), not selected row 3 ({layer_3})"
+        );
+        assert!(
+            !popup.items.iter().any(|i| matches!(
+                &i.action,
+                Some(UiAction::Layer { action: LayerAction::DeleteSelected })
+            )),
+            "unselected row menu must not offer DeleteSelected"
+        );
+        delete_items[0].1
+    };
+
+    let sec = host.secondary_click(pt1, 1_000_000);
+    assert!(sec.popup_changed);
+    let _ = assert_row1_destructive_actions(&host);
+    assert!(host.close_menu_popup());
+
+    let _ = host.pen_event_with_tool(7, ContactPhase::Down, pt1, viewport, 10_000_000);
+    let due = host.next_timer_ns().expect("long-press timer armed");
+    let lp = host.tick_timers(due);
+    assert!(lp.popup_changed);
+    let delete_rect = assert_row1_destructive_actions(&host);
+    let _ = host.pen_event_with_tool(7, ContactPhase::Up, pt1, viewport, due + 1_000_000);
+
+    let click_delete = host.popup_pointer_click([
+        delete_rect.x + delete_rect.width * 0.5,
+        delete_rect.y + delete_rect.height * 0.5,
+    ]);
+    let actions = click_delete.actions();
+    assert_eq!(
+        actions,
+        vec![UiAction::Layer { action: LayerAction::Delete { id: layer_1 } }]
+    );
+    for action in actions {
+        let _ = session.dispatch(action).unwrap();
+    }
+    assert_eq!(session.state().layers.len(), initial_count - 1);
+    assert!(
+        !session.state().layers.iter().any(|l| l.id == layer_1),
+        "invoked layer 1 must be deleted"
+    );
+    assert!(
+        session.state().layers.iter().any(|l| l.id == layer_3),
+        "selected layer 3 must remain intact"
+    );
+}

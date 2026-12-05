@@ -6,7 +6,7 @@ use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, UiAction, UiSnapsh
 pub enum AppPopupKey {
     Application(ApplicationMenu),
     LayerBlend { document_id: Option<String>, layer_id: u64, opener_mount: MountId },
-    ContextMenu(u64),
+    LayerRow { document_id: Option<String>, layer_id: u64, mask: bool, opener_mount: MountId },
 }
 
 pub type AppPopupKind = PopupKind<AppPopupKey>;

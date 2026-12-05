@@ -120,6 +120,7 @@ pub struct UiSnapshot {
     pub layout_input: Arc<crate::LayoutResolveInput<'static>>,
     pub stats: Arc<Option<crate::StatsView>>,
     pub application_menus: Arc<[(crate::ApplicationMenu, crate::ContextMenu)]>,
+    pub layer_menus: Arc<[(u64, bool, crate::ContextMenu)]>,
 }
 
 impl UiSnapshot {
@@ -127,6 +128,14 @@ impl UiSnapshot {
         self.application_menus
             .iter()
             .find_map(|(id, model)| (*id == menu).then_some(model))
+    }
+
+    pub fn layer_menu(&self, id: u64, mask: bool) -> Option<&crate::ContextMenu> {
+        self.layer_menus
+            .iter()
+            .find_map(|(layer_id, is_mask, model)| {
+                (*layer_id == id && *is_mask == mask).then_some(model)
+            })
     }
 
     pub fn from_state(state: &UiState, change: UiChange, acked_action_seq: u64) -> Self {
@@ -224,6 +233,7 @@ impl UiSnapshot {
             ),
             stats: Arc::new(None),
             application_menus: Arc::from([]),
+            layer_menus: Arc::from([]),
         }
     }
 
@@ -402,6 +412,7 @@ impl UiSnapshot {
             },
             stats: Arc::clone(&self.stats),
             application_menus: Arc::clone(&self.application_menus),
+            layer_menus: Arc::clone(&self.layer_menus),
         }
     }
 
@@ -469,6 +480,23 @@ impl UiSnapshot {
                 session.application_menu(crate::ApplicationMenu::Primary),
             ));
             next.application_menus = Arc::from(menus);
+        }
+        if self.layer_menus.is_empty()
+            || (mask & (regions::DOCUMENT | regions::COMMANDS | regions::SETTINGS)) != 0
+        {
+            let layers = &session.state().layers;
+            let mut menus = Vec::with_capacity(layers.len());
+            for layer in layers {
+                if let Ok(menu) = session.layer_menu(layer.id, false) {
+                    menus.push((layer.id, false, menu));
+                }
+                if layer.has_mask
+                    && let Ok(menu) = session.layer_menu(layer.id, true)
+                {
+                    menus.push((layer.id, true, menu));
+                }
+            }
+            next.layer_menus = Arc::from(menus);
         }
         next
     }

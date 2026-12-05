@@ -443,13 +443,27 @@ impl PanelModule for LayersPanel {
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         match event {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => self.handle_pointer(event, part, hit_rect, ctx),
-            PanelEvent::SecondaryClick { event: ctk::SecondaryClickEvent { pos, .. }, part, .. }
-            | PanelEvent::LongPress { event: ctk::LongPressEvent { pos, .. }, part, .. }
-                if matches!(part, Some(PanelPart::LayerRow { .. })) && self.inline_rename.is_none() =>
+            PanelEvent::SecondaryClick { event: ctk::SecondaryClickEvent { pos, .. }, part, ctx, .. }
+            | PanelEvent::LongPress { event: ctk::LongPressEvent { pos, .. }, part, ctx, .. }
+                if self.inline_rename.is_none() =>
             {
-                Update::intent(AppIntent::OpenAppMenu {
-                    menu: layer_ui::ApplicationMenu::Layer, anchor: Rect::new(pos[0], pos[1], 1.0, 1.0),
-                    opener: None,
+                let target = match part {
+                    Some(PanelPart::LayerRow { id, .. }) => Some((*id, false)),
+                    Some(PanelPart::Action {
+                        action: UiAction::Layer { action: LayerAction::Select { id, mask: true } },
+                        ..
+                    }) => Some((*id, true)),
+                    _ => None,
+                };
+                let Some((layer_id, mask)) = target else { return Update::ignored() };
+                let doc_id = ctx.snapshot.and_then(active_document_id_str);
+                let row_node = layer_row_node_id(ctx.panel_mount, doc_id, layer_id);
+                Update::intent(AppIntent::OpenLayerRowMenu {
+                    document_id: doc_id.map(Arc::<str>::from),
+                    layer_id,
+                    mask,
+                    anchor: Rect::new(pos[0], pos[1], 1.0, 1.0),
+                    opener: Some((ctx.panel_mount, Some(row_node))),
                 })
             }
             PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { tx, max_scroll_y, .. } } => {

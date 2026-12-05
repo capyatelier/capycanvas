@@ -56,6 +56,13 @@ pub enum AppIntent {
         anchor: Rect,
         opener: Option<(MountId, Option<NodeId>)>,
     },
+    OpenLayerRowMenu {
+        document_id: Option<Arc<str>>,
+        layer_id: u64,
+        mask: bool,
+        anchor: Rect,
+        opener: Option<(MountId, Option<NodeId>)>,
+    },
     CloseActivePopup,
 }
 

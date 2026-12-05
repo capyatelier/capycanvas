@@ -34,7 +34,9 @@ use crate::glass::{GlassOwnership, GlassSurfaceId};
 use crate::header::{HeaderPart, menu_node_id, window_control_labels, window_control_probes};
 use crate::hit::{ComponentKey, DrawerId, SceneHits, TargetQuery};
 use crate::inventory::WorkspaceInventory;
-use crate::overlays::{OverlayPart, close_menu_in, open_app_menu_in, open_blend_menu_in};
+use crate::overlays::{
+    OverlayPart, close_menu_in, open_app_menu_in, open_blend_menu_in, open_layer_row_menu_in,
+};
 use crate::panel_ctx::{PanelRenderInput, scroll_keys};
 use crate::panels::navigator::NavigatorOverviewSpec;
 use crate::panels::{AppIntent, PanelEventCtx, PanelModule, PanelPart, PanelRegistry};
@@ -838,6 +840,12 @@ impl WorkspaceHost {
                         let mut nested = WindowOutcome::default();
                         if open_blend_menu_in(
                             &mut self.components, &mut self.state, document_id, layer_id, anchor, now_ns, opener, &mut nested,
+                        ) { self.merge_outcome(nested, now_ns, out); }
+                    }
+                    AppIntent::OpenLayerRowMenu { document_id, layer_id, mask, anchor, opener } => {
+                        let mut nested = WindowOutcome::default();
+                        if open_layer_row_menu_in(
+                            &mut self.components, &mut self.state, document_id, layer_id, mask, anchor, now_ns, opener, &mut nested,
                         ) { self.merge_outcome(nested, now_ns, out); }
                     }
                     AppIntent::CloseActivePopup => {
