@@ -283,18 +283,17 @@ impl ToolbarButton {
             let slot = Rect::new(self.rect.x, self.rect.y, layer_ui::TILE_SIZE.min(self.rect.width), self.rect.height);
             let icon_r = centered_square(slot, isz);
             let style = if self.style.tile_label_bold { m.typography.header } else { m.typography.body };
-            let text_h = (style.line_height * self.style.tile_label_lines as f32).min(self.rect.height - m.spacing.sm);
             let tx = slot.max_x();
-            let text_r = Rect::new(
-                tx,
-                self.rect.y + (self.rect.height - text_h) * 0.5,
-                (self.rect.max_x() - tx - m.spacing.sm).max(0.0),
-                text_h,
-            );
+            let width = (self.rect.max_x() - tx - m.spacing.sm).max(0.);
+            let wrap = ctk_scene::TextWrap::WordChar;
+            let lines = Some(self.style.tile_label_lines);
+            let height = ctx.measure_styled_text(ctk_scene::TextMeasureRequest::new(
+                label, ctk_scene::TextStyle::from(style).with_wrap(wrap),
+            ).with_max_width(Some(width)).with_max_lines(lines)).height.min((self.rect.height - m.spacing.sm).max(0.));
+            let text_r = Rect::new(tx, self.rect.y + (self.rect.height - height) * 0.5, width, height);
             ctx.declare(icon_r).icon(icon, tint, None).finish();
             ctx.declare(text_r).text(label, style, tint, TextAlign::Start)
-                .text_wrap(ctk_scene::TextWrap::WordChar)
-                .max_lines(Some(self.style.tile_label_lines)).text_truncate(TextTruncate::Ellipsis).finish();
+                .text_wrap(wrap).max_lines(lines).text_truncate(TextTruncate::Ellipsis).finish();
             record(ElementKind::Icon, icon_r, Some(icon));
             record(ElementKind::TextRun, text_r, Some(label));
         } else {
@@ -1903,6 +1902,39 @@ mod tests {
                 };
                 assert!(uv.iter().zip(expected_uv).all(|(a, b)| (a - b).abs() < 1e-6));
                 assert_eq!(tint, ink.with_alpha(0.45).0);
+            }
+        }
+    }
+
+    #[test]
+    fn labeled_toolbar_centers_the_lines_that_fit_the_label_column() {
+        let theme = CapyTheme::light_default();
+        let mut choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Brush });
+        let colors = ColorPair::new(&Default::default(), 0., Default::default());
+        for style in [layer_ui::TileStyle::MediumLabeled, layer_ui::TileStyle::Labeled] {
+            let [width, height] = style.size();
+            let line_height = if style == layer_ui::TileStyle::Labeled {
+                theme.metrics.typography.header.line_height
+            } else {
+                theme.metrics.typography.body.line_height
+            };
+            for scale in [1., 2.] {
+                for (label, lines) in [("Open…", 1), ("Open Open", 2), ("Select a new region of the drawing", style.label_lines())] {
+                    choice.label = label.into();
+                    let (_, commands) = capture_at_scale([width, height], scale, |ctx| {
+                        ToolbarButton {
+                            rect: Rect::new(0., 0., width, height), style: style.into(),
+                            state: Interaction::NONE, drawer_edge: None,
+                        }.paint(ctx, &theme, &choice, colors, |_, _, _| {});
+                    });
+                    let rect = commands.iter().find_map(|cmd| match cmd {
+                        DrawCmd::TextRun(run) if run.text.as_ref() == label => Some(run.rect),
+                        _ => None,
+                    }).unwrap();
+                    let expected_height = line_height * lines as f32;
+                    assert!((rect.height - expected_height).abs() < 0.5, "{label} in {style:?} at {scale}×: {rect:?}");
+                    assert!((rect.y - (height - expected_height) / 2.).abs() < 0.5);
+                }
             }
         }
     }
