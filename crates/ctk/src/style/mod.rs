@@ -321,11 +321,17 @@ pub trait TabBarCatalog {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScrollbarStyle { pub track_fill: Color, pub thumb_fill: Color, pub thickness: f32, pub transition: Option<Transition> }
+pub struct ScrollbarStyle {
+    pub track_fill: Color, pub thumb_fill: Color, pub thickness: f32,
+    pub end_inset: f32, pub edge_inset: f32, pub min_length: f32, pub transition: Option<Transition>,
+}
 
 pub trait ScrollbarCatalog {
     type Class: Copy + Default;
     fn scrollbar_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ScrollbarStyle;
+    fn panel_scrollbar_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ScrollbarStyle {
+        self.scrollbar_style(class, tone, state)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

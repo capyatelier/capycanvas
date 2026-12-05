@@ -1597,7 +1597,7 @@ fn photo_properties_shows_the_color_mode_selector_before_scrolling() {
         assert_eq!(clip.max_y(), bottom, "choice {rect:?} clipped at {clip:?}, panel bottom {bottom}");
         assert!(rect.intersect(clip).height >= rect.height - 1., "visible choice label {rect:?}, clip {clip:?}");
         let (band, track, content_height) = host.latest_layout().hits.iter().find_map(|(band, hit)| match host.latest_layout().parts.panel(*hit) {
-            Some((_, PanelPart::Scrollbar { key, track, content_height })) if key == crate::panel_ctx::scroll_keys::PROPERTIES => Some((*band, track, content_height)),
+            Some((_, PanelPart::Scrollbar { key, track })) if key == crate::panel_ctx::scroll_keys::PROPERTIES => Some((*band, track.viewport, track.viewport.height + track.max_offset)),
             _ => None,
         }).expect("overflow mounts the Properties scrollbar");
         assert_eq!((band.max_x(), track.max_y()), (x + width, bottom));
@@ -1605,7 +1605,7 @@ fn photo_properties_shows_the_color_mode_selector_before_scrolling() {
         let thumb_visible = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().any(|cmd| {
             let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return false };
             let r = world_rect_of_cmd(&built.scene, *rect, *transform);
-            r.max_x() == band.max_x() - 2. && r.y >= track.y && r.max_y() <= bottom &&
+            r.max_x() == band.max_x() - 4. && r.y >= track.y && r.max_y() <= bottom &&
                 r.width <= 6. && r.height > track.height * 0.75 && r.height < track.height
         });
         assert_eq!(thumb_visible(&built), mouse_at_mount);
@@ -5850,7 +5850,9 @@ fn mouse_drag_does_not_drag_scroll_layers_while_pen_and_scrollbar_do() {
     let thumb_visible = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().any(|cmd| {
         let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return false };
         let r = world_rect_of_cmd(&built.scene, *rect, *transform);
-        (r.max_x() - (band.max_x() - 2.0)).abs() < 0.01 && r.y >= band.y && r.width <= band.width && r.height > r.width * 2.0 && r.height < band.height
+        let edge = band.max_x() - r.max_x();
+        ((r.width, edge) == (3., 4.) || (r.width, edge) == (8., 8.))
+            && r.y >= band.y && r.height > r.width * 2. && r.height < band.height
     });
     assert!(!thumb_visible(&idle));
 
@@ -8663,6 +8665,43 @@ fn photo_filters_scene(filtered: bool) -> (crate::BuiltScene, crate::WorkspaceIn
     host.update_snapshot(snap, 0);
     let (scene, inventory) = host.build_scene_with_inventory(viewport, 1., Some(true), 0);
     (scene, inventory, choice)
+}
+
+#[test]
+fn photo_scroll_thumb_uses_the_native_trough_and_minimum_at_both_extents() {
+    let vp = [1440., 900.];
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Photographer);
+    p6_show_panel(&mut session, Panel::Adjustments);
+    let snap = apply_host_measurements(&mut session, vp, 1., 1);
+    let mut host = WorkspaceHost::new();
+    host.pointer_hover(Some([720., 450.]), 0);
+    host.update_snapshot(snap, 1);
+    let built = host.build_scene(vp, 1., Some(false), 2);
+    for (key, native_height) in [
+        (crate::panel_ctx::scroll_keys::ADJUSTMENTS, 40.),
+        (crate::panel_ctx::scroll_keys::PROPERTIES, 122.),
+    ] {
+        let scroll = *host.latest_layout().scroll_bindings.get(&key).expect("mounted panel scroller");
+        let viewport = scroll.viewport_rect;
+        let bar = built.scene.display_list.commands.iter().find_map(|cmd| {
+            let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return None; };
+            let r = world_rect_of_cmd(&built.scene, *rect, *transform);
+            (r.x > viewport.max_x() - 12. && r.max_x() < viewport.max_x() && r.y >= viewport.y && r.y < viewport.y + 12.
+                && r.width <= 8. && r.height > 15.).then_some(r)
+        }).expect("painted narrow overlay indicator");
+        assert_eq!([viewport.max_x() - bar.max_x(), bar.width, bar.y - viewport.y, bar.height], [4., 3., 9., native_height],
+            "scroll {key:?}, viewport {viewport:?}, content height {}", viewport.height + scroll.max_scroll_y);
+        if key == crate::panel_ctx::scroll_keys::ADJUSTMENTS {
+            let pickup = [bar.x + bar.width * 0.5, bar.max_y() - 2.];
+            let end = [pickup[0], pickup[1] + viewport.height - 18. - bar.height];
+            host.pointer_event(ContactPhase::Down, PointerButton::Primary, pickup, vp, 10);
+            assert!(host.has_pointer_capture());
+            assert_eq!(host.scroll_offset(key), 0., "the painted thumb tail must grab without paging");
+            host.pointer_event(ContactPhase::Move, PointerButton::Primary, end, vp, 20);
+            assert!((host.scroll_offset(key) - scroll.max_scroll_y).abs() < 0.01);
+            host.pointer_event(ContactPhase::Up, PointerButton::Primary, end, vp, 30);
+        }
+    }
 }
 
 #[test]

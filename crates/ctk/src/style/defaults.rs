@@ -339,6 +339,7 @@ impl ScrollbarCatalog for DefaultTheme {
         ScrollbarStyle {
             track_fill: Color::TRANSPARENT,
             thumb_fill: self.tokens.color.secondary_text.with_alpha(alpha),
+            end_inset: 2., edge_inset: 2., min_length: 20.,
             thickness: if state.is_hovered() || state.is_pressed() { 6.0 } else { 4.0 },
             transition: Some(HOVER_TR),
         }

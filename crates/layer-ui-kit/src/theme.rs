@@ -1189,6 +1189,12 @@ impl ScrollbarCatalog for CapyTheme {
     fn scrollbar_style(&self, _: Self::Class, tone: SurfaceTone, state: Interaction) -> ScrollbarStyle {
         self.ctk_base().scrollbar_style(DefaultClass, tone, state)
     }
+    fn panel_scrollbar_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ScrollbarStyle {
+        let expanded = state.is_hovered() || state.is_pressed();
+        ScrollbarStyle { end_inset: 9., edge_inset: if expanded { 8. } else { 4. }, min_length: 40.,
+            thickness: if expanded { 8. } else { 3. }, ..self.scrollbar_style(class, tone, state) }
+    }
+
 }
 
 impl SeparatorCatalog for CapyTheme {

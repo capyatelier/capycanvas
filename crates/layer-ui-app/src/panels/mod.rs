@@ -89,7 +89,7 @@ pub(crate) enum PanelPart {
     NumericDial { id: SliderId, numeric: NumericControl, value: f32 },
     NumericRange { ids: [SliderId; 2], numerics: Arc<[NumericControl; 2]>, values: [f32; 2], vertical: bool },
     ScrollArea { key: ScrollAreaKey, max_scroll_y: f32 },
-    Scrollbar { key: ScrollAreaKey, track: Rect, content_height: f32 },
+    Scrollbar { key: ScrollAreaKey, track: ctk::widget::ScrollbarTrack },
     ToolbarTile { tile_id: u32, control: ToolbarControl },
     LayerBlendButton { document_id: Option<Arc<str>>, layer_id: u64, node: NodeId },
     LayerFooterMore { document: u64, width: f32, target: Option<layer_ui::LayerContextTarget> },
@@ -442,11 +442,8 @@ pub fn dispatch_standard_panel_event(
 pub fn handle_scrollbar_pointer(
     scroll: &mut ScrollView, event: &PointerEvent, part: Option<&PanelPart>,
 ) -> Option<Update<AppIntent>> {
-    let (track, ch) = match part {
-        Some(PanelPart::Scrollbar { track, content_height: ch, .. }) => (*track, *ch),
-        _ => (Rect::ZERO, 0.0),
-    };
-    scroll.handle_scrollbar_pointer(event, track, ch)
+    let track = match part { Some(PanelPart::Scrollbar { track, .. }) => Some(*track), _ => None };
+    scroll.handle_scrollbar_pointer(event, track)
 }
 
 pub const BRUSH_SWATCH_TEXTURE_BASE: u64 = 0x5100_0000;

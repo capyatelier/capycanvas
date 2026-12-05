@@ -441,15 +441,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         state: Interaction,
         presentation: crate::widget::ScrollbarPresentation,
         theme: &Th,
-    ) -> Option<Rect> {
+    ) -> Option<crate::widget::ScrollbarTrack> {
         let offset_y = guard.scope.offset_y;
         let content_height = viewport.height + guard.scope.max_scroll_y;
         self.end_scroll(guard);
-        if content_height <= viewport.height + 1.0 {
-            return None;
-        }
-        Scrollbar { class, viewport, content_height, offset_y, state }.paint(self, theme, presentation)
-            .map(|thumb| Rect::new(thumb.x, viewport.y, (viewport.max_x() - thumb.x).max(thumb.width), viewport.height))
+        let style = theme.panel_scrollbar_style(class, self.tone, state);
+        Scrollbar { class, viewport, content_height, offset_y, state }.paint_styled(self, style, presentation)
     }
 
     pub fn with_scroll<R, K: Eq + Hash>(

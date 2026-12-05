@@ -22,7 +22,7 @@ use crate::retained::{RetainedSubtree, SubtreeBuilder, SubtreeCache, SubtreeSpli
 use crate::style::ControlTransitions;
 use crate::text_edit::{ImeEvent, KeyPress};
 use crate::update::Update;
-use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding, Scrollbar};
+use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding, ScrollbarTrack};
 
 #[derive(Clone, Copy, Debug)]
 pub enum ComponentInput<'a> {
@@ -1467,9 +1467,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
 
 #[derive(Clone, Copy, Debug)]
 struct ThumbDragState {
-    viewport: Rect,
-    content_height: f32,
-    max_scroll_y: f32,
+    track: ScrollbarTrack,
     origin_y: f32,
     start_offset_y: f32,
 }
@@ -1525,64 +1523,30 @@ impl ScrollView {
     pub fn handle_scrollbar_pointer<Msg>(
         &mut self,
         event: &PointerEvent,
-        viewport: Rect,
-        content_height: f32,
+        track: Option<ScrollbarTrack>,
     ) -> Option<Update<Msg>> {
-        let max_scroll_y = (content_height - viewport.height).max(0.0);
-        if max_scroll_y <= 0.5 && self.thumb_drag.is_none() {
-            return None;
-        }
-        let bar = Scrollbar {
-            class: (),
-            viewport,
-            content_height,
-            offset_y: self.offset_y,
-            state: Interaction::HOVER,
-        };
         match event.phase {
             PointerPhase::Down => {
-                let thumb = bar.thumb_rect(6.0, 2.0, 20.0)?;
-                let track_band = Rect::new(
-                    viewport.max_x() - 12.0,
-                    viewport.y,
-                    12.0,
-                    viewport.height,
-                );
-                if !track_band.contains(event.pos) {
-                    return None;
+                let track = track?;
+                if !track.band().contains(event.pos) { return None; }
+                let thumb = track.thumb(self.offset_y);
+                if thumb.expand(4.).contains(event.pos) {
+                    self.thumb_drag = Some(ThumbDragState { track, origin_y: event.pos[1], start_offset_y: self.offset_y });
+                    return Some(Update::consumed().with_capture().with_effect(Effect::CancelFling(self.key)));
                 }
-                if thumb.expand(4.0).contains(event.pos) {
-                    self.thumb_drag = Some(ThumbDragState {
-                        viewport,
-                        content_height,
-                        max_scroll_y,
-                        origin_y: event.pos[1],
-                        start_offset_y: self.offset_y,
-                    });
-                    return Some(
-                        Update::consumed()
-                            .with_capture()
-                            .with_effect(Effect::CancelFling(self.key)),
-                    );
-                }
-                let next = bar.track_click_offset(event.pos[1], 2.0, 20.0)?;
+                let page = (track.viewport.height * 0.85).max(16.);
+                let next = if event.pos[1] < thumb.y { self.offset_y - page }
+                    else if event.pos[1] > thumb.max_y() { self.offset_y + page } else { return None; };
                 let mut u = Update::consumed().with_effect(Effect::CancelFling(self.key)).with_rebuild();
-                self.apply_offset(next, max_scroll_y, &mut u);
+                self.apply_offset(next, track.max_offset, &mut u);
                 self.revision = self.revision.wrapping_add(1);
                 Some(u)
             }
             PointerPhase::Move => {
                 let td = self.thumb_drag?;
-                let drag_bar = Scrollbar {
-                    class: (),
-                    viewport: td.viewport,
-                    content_height: td.content_height,
-                    offset_y: self.offset_y,
-                    state: Interaction::PRESSED,
-                };
-                let next = drag_bar.drag_offset(td.start_offset_y, event.pos[1] - td.origin_y, 2.0, 20.0);
+                let next = td.track.drag_offset(td.start_offset_y, event.pos[1] - td.origin_y);
                 let mut u = Update::consumed().with_rebuild();
-                self.apply_offset(next, td.max_scroll_y, &mut u);
+                self.apply_offset(next, td.track.max_offset, &mut u);
                 Some(u)
             }
             PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => {

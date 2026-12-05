@@ -2,7 +2,7 @@ use ctk_scene::{Radii, Rect, ScrollId, TransformId};
 
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
-use crate::style::ScrollbarCatalog;
+use crate::style::{ScrollbarCatalog, ScrollbarStyle};
 
 pub(crate) fn reveal_delta(start: f32, size: f32, viewport_start: f32, viewport_size: f32) -> f32 {
     if start < viewport_start || size > viewport_size { start - viewport_start }
@@ -33,69 +33,59 @@ pub struct Scrollbar<C> {
     pub state: Interaction,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarTrack {
+    pub viewport: Rect,
+    pub trough: Rect,
+    pub thumb_height: f32,
+    pub max_offset: f32,
+}
+
+impl ScrollbarTrack {
+    pub fn thumb(&self, offset: f32) -> Rect {
+        let travel = self.trough.height - self.thumb_height;
+        let y = self.trough.y + (travel * (offset / self.max_offset).clamp(0., 1.)).round();
+        Rect::new(self.trough.x, y, self.trough.width, self.thumb_height)
+    }
+
+    pub fn band(&self) -> Rect {
+        let inset = self.viewport.max_x() - self.trough.max_x();
+        let x = (self.trough.x - inset).max(self.viewport.x);
+        Rect::new(x, self.viewport.y, self.viewport.max_x() - x, self.viewport.height)
+    }
+
+    pub fn drag_offset(&self, start: f32, delta: f32) -> f32 {
+        let travel = self.trough.height - self.thumb_height;
+        if travel <= 0. { return start; }
+        (start + delta * self.max_offset / travel).clamp(0., self.max_offset)
+    }
+}
+
 impl<C: Copy> Scrollbar<C> {
-    pub fn thumb_rect(&self, thickness: f32, inset: f32, min_len: f32) -> Option<Rect> {
-        if self.content_height <= self.viewport.height + 1.0 || self.viewport.height <= inset * 2.0 {
-            return None;
-        }
-        let track_h = (self.viewport.height - inset * 2.0).max(1.0);
-        let ratio = (self.viewport.height / self.content_height).clamp(0.0, 1.0);
-        let thumb_h = (track_h * ratio).clamp(min_len.min(track_h), track_h);
-        let max_scroll = (self.content_height - self.viewport.height).max(1.0);
-        let frac = (self.offset_y / max_scroll).clamp(0.0, 1.0);
-        let thumb_y = self.viewport.y + inset + (track_h - thumb_h) * frac;
-        Some(Rect::new(self.viewport.max_x() - thickness - inset, thumb_y, thickness, thumb_h))
-    }
-
-    pub fn track_click_offset(&self, click_y: f32, inset: f32, min_len: f32) -> Option<f32> {
-        let thumb = self.thumb_rect(6.0, inset, min_len)?;
-        let max_scroll = (self.content_height - self.viewport.height).max(0.0);
-        let page = (self.viewport.height * 0.85).max(16.0);
-        let next = if click_y < thumb.y {
-            self.offset_y - page
-        } else if click_y > thumb.max_y() {
-            self.offset_y + page
-        } else {
-            return None;
-        };
-        Some(next.clamp(0.0, max_scroll))
-    }
-
-    pub fn drag_offset(&self, start_offset: f32, delta_y: f32, inset: f32, min_len: f32) -> f32 {
-        let max_scroll = (self.content_height - self.viewport.height).max(0.0);
-        if max_scroll <= 0.0 {
-            return 0.0;
-        }
-        let track_h = (self.viewport.height - inset * 2.0).max(1.0);
-        let ratio = (self.viewport.height / self.content_height).clamp(0.0, 1.0);
-        let thumb_h = (track_h * ratio).clamp(min_len.min(track_h), track_h);
-        let travel = (track_h - thumb_h).max(1.0);
-        (start_offset + delta_y * (max_scroll / travel)).clamp(0.0, max_scroll)
-    }
-
     pub fn paint<T, O, Th: ScrollbarCatalog<Class = C>>(
-        &self,
-        ctx: &mut PaintCtx<'_, T, O>,
-        theme: &Th,
-        presentation: ScrollbarPresentation,
-    ) -> Option<Rect> {
-        let style = theme.scrollbar_style(self.class, ctx.tone, self.state);
-        let thumb = self.thumb_rect(style.thickness, 2.0, 20.0)?;
-        if presentation == ScrollbarPresentation::Overlay && !self.state.intersects(Interaction::HOVER | Interaction::PRESSED | Interaction::FOCUS_VISIBLE) {
-            return Some(thumb);
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, presentation: ScrollbarPresentation,
+    ) -> Option<ScrollbarTrack> {
+        self.paint_styled(ctx, theme.scrollbar_style(self.class, ctx.tone, self.state), presentation)
+    }
+
+    pub(crate) fn paint_styled<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, style: ScrollbarStyle,
+        presentation: ScrollbarPresentation) -> Option<ScrollbarTrack> {
+        let max_offset = self.content_height - self.viewport.height;
+        if max_offset <= 1. || self.viewport.height <= 0. { return None; }
+        let inset = style.end_inset.min((self.viewport.height - 1.).max(0.) * 0.5);
+        let trough = Rect::new(self.viewport.max_x() - style.edge_inset - style.thickness, self.viewport.y + inset,
+            style.thickness, self.viewport.height - 2. * inset);
+        let thumb_height = (trough.height * self.viewport.height / self.content_height).round()
+            .clamp(style.min_length.min(trough.height), trough.height);
+        let track = ScrollbarTrack { viewport: self.viewport, trough, thumb_height, max_offset };
+        if presentation == ScrollbarPresentation::Always || self.state.intersects(Interaction::HOVER | Interaction::PRESSED | Interaction::FOCUS_VISIBLE) {
+            let radius = Radii::uniform(style.thickness * 0.5);
+            if style.track_fill.0[3] > 0. {
+                ctx.declare(trough).radii(radius).fill(style.track_fill).finish();
+            }
+            ctx.declare(track.thumb(self.offset_y)).radii(radius).fill(style.thumb_fill).finish();
         }
-        let r = Radii::uniform(style.thickness * 0.5);
-        if style.track_fill.0[3] > 0.0 {
-            let track = Rect::new(
-                thumb.x,
-                self.viewport.y + 2.0,
-                style.thickness,
-                (self.viewport.height - 4.0).max(0.0),
-            );
-            ctx.declare(track).radii(r).fill(style.track_fill).finish();
-        }
-        ctx.declare(thumb).radii(r).fill(style.thumb_fill).finish();
-        Some(thumb)
+        Some(track)
     }
 }
 
