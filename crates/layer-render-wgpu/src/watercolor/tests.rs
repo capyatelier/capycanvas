@@ -259,6 +259,28 @@ fn stroke(from: [f32; 2], to: [f32; 2], radius: f32) -> Vec<SimpleDab> {
 }
 
 #[test]
+fn first_contact_takes_the_pen_lean_and_keeps_its_heading_at_rest() {
+    let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
+    let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+    let mut dab = crate::tests::test_dab([128.; 2], [0.5; 4], brush.flow);
+    let azimuth = 30f32.to_radians();
+    let lean = 25f32.to_radians().cos();
+    dab.contact[0] = 1.0;
+    dab.motion = [0.; 2];
+    dab.previous_contact = [1. / 240., 1., azimuth, lean];
+    let (mut record, _, _) = wet::StrokeRecord::open(0, &dab, &style);
+    let first = record.advance(&dab, &style).unwrap().0;
+    assert!((first.elong_s - lean).abs() < 1e-5);
+    assert!((first.axis[1].atan2(first.axis[0]) - azimuth).abs() < 1e-5);
+    assert_eq!(first.turn_bias, 0.0);
+    dab.previous_contact[3] = 0.;
+    for _ in 0..600 {
+        let at_rest = record.advance(&dab, &style).unwrap().0;
+        assert!((at_rest.axis[1].atan2(at_rest.axis[0]) - azimuth).abs() < 1e-5);
+    }
+}
+
+#[test]
 fn all_twelve_watercolor_presets_resolve_to_a14_gpu_brush_records() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     let expected: [(DefaultBrushPreset, u32, f32, f32, f32, f32, f32, f32, f32, f32, f32); 12] = [
@@ -2430,7 +2452,11 @@ fn cpu_unsliced_coarse_step(
             for cx in 0..wc as i32 {
                 let idx = cy as usize * wc + cx as usize;
                 let nb = (q[cidx(cx + 1, cy)] + q[cidx(cx - 1, cy)]) + (q[cidx(cx, cy + 1)] + q[cidx(cx, cy - 1)]);
-                next[idx] = (nb - div[idx]) * 0.25 * live[idx];
+                let tau = (1.5 * film_c[idx].powi(2)).min(1.0);
+                if tau > 0.0 {
+                    let length_sq = 9810.0 * (2.1 * film_c[idx]) / (3600.0 * (1.0 + 1.0 / (60.0 * tau)));
+                    next[idx] = (nb - div[idx]) * live[idx] / (4.0 + 1.69f32.powi(2) / length_sq);
+                }
             }
         }
         q = next;
@@ -2605,10 +2631,10 @@ fn coarse_fields_and_carry_match_unsliced_f5_reference_across_tile_corner() {
         }
     }
     let forces = [
-        CoarseForce::from_velocity([58.0, 62.0], 11.0, [2.0, 0.2], Some([2.0, 0.0]), Some(MAX_DV_PER_SAMPLE)),
-        CoarseForce::from_velocity([64.0, 64.0], 11.0, [1.7, 0.8], Some([2.0, 0.2]), Some(MAX_DV_PER_SAMPLE)),
-        CoarseForce::from_velocity([70.0, 70.0], 11.0, [1.2, 1.4], Some([1.7, 0.8]), Some(MAX_DV_PER_SAMPLE)),
-        CoarseForce::from_velocity([76.0, 78.0], 11.0, [0.8, 1.9], Some([1.2, 1.4]), Some(MAX_DV_PER_SAMPLE)),
+        CoarseForce::from_velocity([58.0, 62.0], 11.0, [2.0, 0.2], 1.0),
+        CoarseForce::from_velocity([64.0, 64.0], 11.0, [1.7, 0.8], 1.0),
+        CoarseForce::from_velocity([70.0, 70.0], 11.0, [1.2, 1.4], 1.0),
+        CoarseForce::from_velocity([76.0, 78.0], 11.0, [0.8, 1.9], 1.0),
     ];
     let wc = 128 / 5;
     let hc = 128 / 5;
@@ -2751,10 +2777,10 @@ fn coarse_turn_across_tile_corner_is_slot_permutation_invariant_and_swirls() {
         }
     };
     let turn_forces = [
-        vec![CoarseForce::from_velocity([50.0, 56.0], 10.0, [2.2, 0.0], None, Some(MAX_DV_PER_SAMPLE))],
-        vec![CoarseForce::from_velocity([60.0, 58.0], 10.0, [1.8, 1.0], Some([2.2, 0.0]), Some(MAX_DV_PER_SAMPLE))],
-        vec![CoarseForce::from_velocity([68.0, 66.0], 10.0, [0.8, 2.0], Some([1.8, 1.0]), Some(MAX_DV_PER_SAMPLE))],
-        vec![CoarseForce::from_velocity([66.0, 76.0], 10.0, [-0.4, 2.1], Some([0.8, 2.0]), Some(MAX_DV_PER_SAMPLE))],
+        vec![CoarseForce::from_velocity([50.0, 56.0], 10.0, [2.2, 0.0], 1.0)],
+        vec![CoarseForce::from_velocity([60.0, 58.0], 10.0, [1.8, 1.0], 1.0)],
+        vec![CoarseForce::from_velocity([68.0, 66.0], 10.0, [0.8, 2.0], 1.0)],
+        vec![CoarseForce::from_velocity([66.0, 76.0], 10.0, [-0.4, 2.1], 1.0)],
     ];
     let run_order = |order: &[[u32; 2]], decoy: bool| {
         let mut layer = h.layer_in(&[], extent);
@@ -2827,7 +2853,7 @@ fn coarse_coast_decays_monotonically_and_stops_cleanly() {
             Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
         }
     });
-    deep.push_coarse_forces(&[CoarseForce::from_velocity([32.0, 32.0], 10.0, [2.0, 0.0], None, Some(MAX_DV_PER_SAMPLE))]);
+    deep.push_coarse_forces(&[CoarseForce::from_velocity([32.0, 32.0], 10.0, [2.0, 0.0], 1.0)]);
     h.steps(&mut deep, 1..2, TRANSPORT);
     let e1 = energy(&deep);
     for s in 2..12 { h.steps(&mut deep, s..(s + 1), TRANSPORT); }
@@ -2848,7 +2874,7 @@ fn coarse_coast_decays_monotonically_and_stops_cleanly() {
             Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
         }
     });
-    shallow.push_coarse_forces(&[CoarseForce::from_velocity([32.0, 32.0], 10.0, [2.0, 0.0], None, Some(MAX_DV_PER_SAMPLE))]);
+    shallow.push_coarse_forces(&[CoarseForce::from_velocity([32.0, 32.0], 10.0, [2.0, 0.0], 1.0)]);
     for s in 1..20 { h.steps(&mut shallow, s..(s + 1), TRANSPORT); }
     let e_shallow = energy(&shallow);
     assert!(e_shallow < 1e-6, "thin film stops rapidly under depth-squared friction: {e_shallow}");
@@ -2898,7 +2924,7 @@ fn split_selection_blocks_coarse_and_carry_transfer_across_closed_boundary() {
     let right_before = h.totals(&layer, &[[1, 0]]);
     for s in 1..7u64 {
         layer.push_coarse_forces(&[
-            CoarseForce::from_velocity([52.0, 32.0], 14.0, [2.6, 0.0], Some([2.6, 0.0]), Some(MAX_DV_PER_SAMPLE)),
+            CoarseForce::from_velocity([52.0, 32.0], 14.0, [2.6, 0.0], 1.0),
         ]);
         h.steps(&mut layer, s..(s + 1), TRANSPORT);
     }
@@ -2920,80 +2946,70 @@ fn split_selection_blocks_coarse_and_carry_transfer_across_closed_boundary() {
 }
 
 #[test]
-fn a15_abrupt_stop_punches_hole_unclamped_and_clamp_plus_natural_decel_prevent_it() {
+fn a_held_contact_brakes_a_current_between_input_packets() {
+    let h = Harness::new(false);
+    let velocity = |held| {
+        let mut layer = h.layer_in(&[[0, 0]], [256; 2]);
+        h.set_tile(&layer, [0, 0], |_| prewet(2., 0.));
+        let at = [32., 32.];
+        let moving = CoarseForce::from_velocity(at, 15., [1., 0.], 4.);
+        let still = CoarseForce::from_velocity(at, 15., [0.; 2], 4.);
+        layer.push_coarse_forces(&[moving]);
+        if held { layer.coarse.hold_contacts([still].into_iter()); }
+        run_coarse_only(&h, &mut layer);
+        if held { layer.coarse.hold_contacts([still].into_iter()); }
+        run_coarse_only(&h, &mut layer);
+        read_coarse_rgba(&h, layer.coarse.u_texture(), &layer, [0, 0])[6 * 16 + 6][0]
+    };
+    let coasting = velocity(false);
+    assert!(coasting > 0.05 && velocity(true) < 0.9 * coasting);
+}
+
+#[test]
+fn an_abrupt_stop_keeps_water_and_pigment_in_the_wash() {
     let h = Harness::new(true);
     let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
     let extent = [512, 512];
-    let run_stop = |stop_ticks: &[Vec<CoarseForce>]| -> (f32, f32) {
-        let mut layer = h.layer_in(&tiles, extent);
-        for &tile in &tiles {
-            h.set_tile(&layer, tile, |[x, y]| {
-                let cx = (x as f32).clamp(26.0, 68.0);
-                let r = (x as f32 - cx).hypot(y as f32 - 64.0);
-                if r <= 16.0 {
-                    let t = 1.0 - (r / 16.0).powi(2);
-                    let w = 1.15 + 0.65 * t;
-                    let sr = 0.85 * t.powf(0.4);
-                    Cell { state: [w, sr, 0.15 * sr, 0.05 * sr], pops: [w / 6.0; 4], deposit: [0., 0., 0., w], word: u32::MAX }
-                } else {
-                    Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
-                }
-            });
-        }
-        let steady = [1.4, 0.0];
-        for tick_i in 0..3u64 {
-            let cx = 48.0 + tick_i as f32 * 6.0;
-            layer.push_coarse_forces(&[CoarseForce::from_velocity([cx, 64.0], 11.0, steady, Some(steady), Some(MAX_DV_PER_SAMPLE))]);
-            h.steps(&mut layer, (tick_i + 1)..(tick_i + 2), TRANSPORT);
-        }
-        for (k, tick_forces) in stop_ticks.iter().enumerate() {
-            layer.push_coarse_forces(tick_forces);
-            let s = 4 + k as u64;
-            h.steps(&mut layer, s..(s + 1), TRANSPORT);
-        }
-        let (mut min_w, mut min_sr) = (f32::INFINITY, f32::INFINITY);
-        for &tile in &tiles {
-            let cells = h.tile_rgba(&layer, 0, tile);
-            for ly in 0..64 {
-                for lx in 0..64 {
-                    let gx = tile[0] * 64 + lx;
-                    let gy = tile[1] * 64 + ly;
-                    if (52..69).contains(&gx) && (58..70).contains(&gy) {
-                        let c = cells[(ly * 64 + lx) as usize];
-                        min_w = min_w.min(c[0]);
-                        min_sr = min_sr.min(c[1]);
-                    }
+    let mut layer = h.layer_in(&tiles, extent);
+    for &tile in &tiles {
+        h.set_tile(&layer, tile, |[x, y]| {
+            let cx = (x as f32).clamp(26.0, 68.0);
+            let r = (x as f32 - cx).hypot(y as f32 - 64.0);
+            if r <= 16.0 {
+                let t = 1.0 - (r / 16.0).powi(2);
+                let w = 1.15 + 0.65 * t;
+                let sr = 0.85 * t.powf(0.4);
+                Cell { state: [w, sr, 0.15 * sr, 0.05 * sr], pops: [w / 6.0; 4], deposit: [0., 0., 0., w], word: u32::MAX }
+            } else {
+                Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+            }
+        });
+    }
+    let steady = [1.4, 0.0];
+    for tick_i in 0..3u64 {
+        let cx = 48.0 + tick_i as f32 * 6.0;
+        layer.push_coarse_forces(&[CoarseForce::from_velocity([cx, 64.0], 11.0, steady, 1.0)]);
+        h.steps(&mut layer, (tick_i + 1)..(tick_i + 2), TRANSPORT);
+    }
+    let stop = [0.84, 0.50, 0.30, 0.18].map(|speed| CoarseForce::from_velocity([66., 64.], 11., [speed, 0.], 1.0));
+    layer.push_coarse_forces(&stop);
+    h.steps(&mut layer, 4..5, TRANSPORT);
+    let (mut min_w, mut min_sr) = (f32::INFINITY, f32::INFINITY);
+    for &tile in &tiles {
+        let cells = h.tile_rgba(&layer, 0, tile);
+        for ly in 0..64 {
+            for lx in 0..64 {
+                let gx = tile[0] * 64 + lx;
+                let gy = tile[1] * 64 + ly;
+                if (52..69).contains(&gx) && (58..70).contains(&gy) {
+                    let c = cells[(ly * 64 + lx) as usize];
+                    min_w = min_w.min(c[0]);
+                    min_sr = min_sr.min(c[1]);
                 }
             }
         }
-        (min_w, min_sr)
-    };
-    let unclamped_stop = vec![vec![
-        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.84, 0.0], Some([1.4, 0.0]), None),
-        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.50, 0.0], Some([0.84, 0.0]), None),
-        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.30, 0.0], Some([0.50, 0.0]), None),
-        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.18, 0.0], Some([0.30, 0.0]), None),
-    ]];
-    let clamped_stop = vec![vec![
-        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.84, 0.0], Some([1.4, 0.0]), Some(MAX_DV_PER_SAMPLE)),
-        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.50, 0.0], Some([0.84, 0.0]), Some(MAX_DV_PER_SAMPLE)),
-        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.30, 0.0], Some([0.50, 0.0]), Some(MAX_DV_PER_SAMPLE)),
-        CoarseForce::from_velocity([66.0, 64.0], 11.0, [0.18, 0.0], Some([0.30, 0.0]), Some(MAX_DV_PER_SAMPLE)),
-    ]];
-    let natural_decel = vec![
-        vec![
-            CoarseForce::from_velocity([64.5, 64.0], 11.0, [1.30, 0.0], Some([1.40, 0.0]), Some(MAX_DV_PER_SAMPLE)),
-            CoarseForce::from_velocity([65.5, 64.0], 11.0, [1.20, 0.0], Some([1.30, 0.0]), Some(MAX_DV_PER_SAMPLE)),
-            CoarseForce::from_velocity([66.3, 64.0], 11.0, [1.10, 0.0], Some([1.20, 0.0]), Some(MAX_DV_PER_SAMPLE)),
-            CoarseForce::from_velocity([67.0, 64.0], 11.0, [1.00, 0.0], Some([1.10, 0.0]), Some(MAX_DV_PER_SAMPLE)),
-        ],
-    ];
-    let (w_unclamped, sr_unclamped) = run_stop(&unclamped_stop);
-    let (w_clamped, sr_clamped) = run_stop(&clamped_stop);
-    let (w_natural, sr_natural) = run_stop(&natural_decel);
-    assert!(sr_unclamped < 0.25, "unclamped abrupt stop must leave a visible A15 white-speck pigment hole: w={w_unclamped} sr={sr_unclamped}");
-    assert!(sr_clamped > sr_unclamped + 0.35, "A15 |dV| clamp suppresses abrupt-stop hole: clamped=({w_clamped},{sr_clamped}) vs unclamped=({w_unclamped},{sr_unclamped})");
-    assert!(w_natural > 1.45 && sr_natural > 0.70, "natural deceleration keeps uniform shiny wash: w={w_natural} sr={sr_natural}");
+    }
+    assert!(min_w > 1.45 && min_sr > 0.70, "abrupt stop punctured the wash: water={min_w}, red={min_sr}");
 }
 
 #[test]
@@ -3004,7 +3020,7 @@ fn coarse_carry_inject_step_and_bake_share_one_compute_pass() {
     h.run_with_uploads(|encoder, uploads| layer.prepare(encoder, uploads).unwrap());
     let pages: Vec<_> = (0..4).map(|_| page_texture(&h.r, wgpu::TextureFormat::Rgba32Float).create_view(&Default::default())).collect();
     let dabs = stroke([180., 180.], [320., 320.], 48.);
-    layer.push_coarse_forces(&[CoarseForce::from_velocity([64.0, 64.0], 11.0, [1.8, 1.2], Some([1.6, 1.0]), Some(MAX_DV_PER_SAMPLE))]);
+    layer.push_coarse_forces(&[CoarseForce::from_velocity([64.0, 64.0], 11.0, [1.8, 1.2], 1.0)]);
     let passes = h.run_with_uploads(|encoder, uploads| {
         inject_simple(&mut layer, encoder, uploads, &dabs).unwrap();
         layer.step(encoder, uploads, tick(0)).unwrap();
@@ -3458,8 +3474,8 @@ fn two_due_ticks_in_one_submission_match_two_separate_submissions() {
             Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
         }
     };
-    let f1 = [CoarseForce::from_velocity([28.0, 32.0], 10.0, [1.5, 0.0], None, Some(MAX_DV_PER_SAMPLE))];
-    let f2 = [CoarseForce::from_velocity([34.0, 32.0], 10.0, [2.2, 0.6], Some([1.5, 0.0]), Some(MAX_DV_PER_SAMPLE))];
+    let f1 = [CoarseForce::from_velocity([28.0, 32.0], 10.0, [1.5, 0.0], 1.0)];
+    let f2 = [CoarseForce::from_velocity([34.0, 32.0], 10.0, [2.2, 0.6], 1.0)];
 
     let mut batched = h.layer_in(&[[0, 0]], extent);
     let mut split = h.layer_in(&[[0, 0]], extent);
@@ -3517,9 +3533,9 @@ fn coarse_force_queue_preserves_prefix_past_256_forces_in_order() {
         }
     });
     let mut forces = Vec::with_capacity(257);
-    forces.push(CoarseForce::from_velocity([16.0, 32.0], 6.0, [2.0, 0.0], None, Some(MAX_DV_PER_SAMPLE)));
+    forces.push(CoarseForce::from_velocity([16.0, 32.0], 6.0, [2.0, 0.0], 1.0));
     for _ in 0..256 {
-        forces.push(CoarseForce::from_velocity([48.0, 32.0], 6.0, [0.0, 1.5], Some([0.0, 1.5]), Some(MAX_DV_PER_SAMPLE)));
+        forces.push(CoarseForce::from_velocity([48.0, 32.0], 6.0, [0.0, 1.5], 1.0));
     }
     layer.push_coarse_forces(&forces);
     h.steps(&mut layer, 1..2, TRANSPORT);
@@ -3528,6 +3544,25 @@ fn coarse_force_queue_preserves_prefix_past_256_forces_in_order() {
     let right_u = u[6 * 16 + 9];
     assert!(left_u[0] > 0.3, "force 0 on left patch must survive past 256 subsequent forces: {left_u:?}");
     assert!(right_u[1] > 0.3, "subsequent chunk forces on right patch must apply: {right_u:?}");
+}
+
+#[test]
+fn carry_preserves_sub_half_precision_film_and_uses_resident_donor_bounds() {
+    let h = Harness::new(false);
+    let tiles: Vec<_> = (0..3).flat_map(|y| (0..3).map(move |x| [x,y])).collect();
+    let mut layer = h.layer_in(&tiles, [768; 2]);
+    for tile in tiles {
+        h.set_tile(&layer, tile, |[x, _]| prewet(if x % 64 == 24 { 1.5003 } else { 1.5001 }, 0.25001));
+    }
+    write_prepared_disp(&h, &layer, |_| [1.5, 0., 0., 0.]);
+    run_prepared_carry(&h, &mut layer, true, true);
+    for tile in [[0, 1], [1, 1]] {
+        let state = h.tile_rgba(&layer, 0, tile);
+        for x in [12, 24] {
+            assert_eq!(state[24 * 64 + x][0], 1.5001, "{tile:?} x={x}");
+            assert!((state[24 * 64 + x][1] - 0.25001).abs() < 2e-6);
+        }
+    }
 }
 
 #[test]
@@ -4195,56 +4230,7 @@ fn cp5_five_tip_shapes_dry_brush_tooth_and_lifting_water_tools_behave_distinctly
 }
 
 #[test]
-fn steer30_a8_inward_kick_caps_at_r18_preserving_default_presets_and_keeping_512px_ring_dry() {
-    use layer_core::{DefaultBrushPreset, StrokeTool};
-    use layer_render::DabStyle;
-
-    let v = [1.5f32, -0.6];
-    let prev = [1.4f32, -0.5];
-    for r in [4.0f32, 8.0, 10.0, 12.0, 18.0, 25.4, coarse::MAX_KICK_RADIUS] {
-        let f = CoarseForce::from_velocity_step([64.0, 64.0], r, v, Some(prev), 1.0, Some(MAX_DV_PER_SAMPLE));
-        let expected_goal = [
-            0.7 * 4.0 * v[0] + 3.0 * r * 4.0 * (v[0] - prev[0]),
-            0.7 * 4.0 * v[1] + 3.0 * r * 4.0 * (v[1] - prev[1]),
-        ];
-        assert_eq!(f.radius.to_bits(), r.to_bits());
-        assert_eq!(f.goal[0].to_bits(), expected_goal[0].to_bits(), "R={r} <= cap must match uncapped goal.x byte-for-byte");
-        assert_eq!(f.goal[1].to_bits(), expected_goal[1].to_bits(), "R={r} <= cap must match uncapped goal.y byte-for-byte");
-    }
-    let big = CoarseForce::from_velocity_step([64.0, 64.0], 64.0, v, Some(prev), 1.0, Some(MAX_DV_PER_SAMPLE));
-    let at_cap = CoarseForce::from_velocity_step([64.0, 64.0], coarse::MAX_KICK_RADIUS, v, Some(prev), 1.0, Some(MAX_DV_PER_SAMPLE));
-    assert_eq!(big.radius, 64.0, "large brush keeps full forcing radius Rf");
-    assert_eq!(big.goal, at_cap.goal, "large brush caps inward kick at MAX_KICK_RADIUS");
-
-    for tilt_mag in [0.0f32, 1.0] {
-        let mop = layer_core::default_brush(DefaultBrushPreset::Mop);
-        let style = DabStyle::for_brush(&mop, StrokeTool::Brush);
-        let mut first = crate::tests::test_dab([400.0, 400.0], [0.1, 0.2, 0.8, 1.0], 0.54);
-        first.radii = [mop.diameter * 0.5; 2];
-        first.contact = [1.0, 0.0, 0.0, 0.0];
-        first.previous_contact = [1.0 / 240.0, 1.0, 0.0, tilt_mag];
-        let (mut rec, _, _) = super::wet::StrokeRecord::open(0, &first, &style);
-        let mut max_rf = 0.0f32;
-        for step in 0..80 {
-            let theta = step as f32 * 0.08;
-            let pos = [400.0 + 180.0 * theta.cos(), 400.0 + 180.0 * theta.sin()];
-            let mut d = crate::tests::test_dab(pos, [0.1, 0.2, 0.8, 1.0], 0.54);
-            d.radii = [mop.diameter * 0.5; 2];
-            d.contact = [1.0, 0.0, 0.0, 0.0];
-            d.previous_contact = [1.0 / 240.0, 1.0, theta, tilt_mag];
-            if let Some((_, Some(force))) = rec.advance(&d, &style) {
-                max_rf = max_rf.max(force.radius);
-                assert!(
-                    force.radius <= coarse::MAX_KICK_RADIUS,
-                    "default 144 px Mop flick/stir (tilt={tilt_mag}) rf={} must stay <= MAX_KICK_RADIUS={}",
-                    force.radius,
-                    coarse::MAX_KICK_RADIUS,
-                );
-            }
-        }
-        assert!(max_rf > 24.0, "default 144 px Mop pose path must reach effective radius > 24: got {max_rf}");
-    }
-
+fn stirring_a_512px_wet_ring_keeps_the_interior_dry() {
     let h = Harness::new(true);
     let extent = [1536, 1536];
     let tiles: Vec<[u32; 2]> = (0..6).flat_map(|y| (0..6).map(move |x| [x, y])).collect();
@@ -4267,7 +4253,6 @@ fn steer30_a8_inward_kick_caps_at_r18_preserving_default_presets_and_keeping_512
         });
     }
     let samples = 128usize;
-    let mut prev_v: Option<[f32; 2]> = None;
     for step_i in 0..16u64 {
         let mut tick_forces = Vec::new();
         for sub in 0..4usize {
@@ -4276,8 +4261,7 @@ fn steer30_a8_inward_kick_caps_at_r18_preserving_default_presets_and_keeping_512
             let pos = [cx + ring_r * theta.cos(), cy + ring_r * theta.sin()];
             let speed = 2.2f32;
             let vel = [-speed * theta.sin(), speed * theta.cos()];
-            tick_forces.push(CoarseForce::from_velocity_step(pos, 64.0, vel, prev_v, 1.0, Some(MAX_DV_PER_SAMPLE)));
-            prev_v = Some(vel);
+            tick_forces.push(CoarseForce::from_velocity(pos, 64.0, vel, 1.0));
         }
         layer.push_coarse_forces(&tick_forces);
         h.steps(&mut layer, (step_i + 1)..(step_i + 2), Look::default());
@@ -4510,6 +4494,87 @@ fn steer31_build1_water_and_pigment_ledger_conserves_brush_plus_paper_and_caps_p
 }
 
 #[test]
+fn settling_a_nearly_empty_brush_stops_at_equal_concentrations() {
+    let h = Harness::new(false);
+    let mut layer = h.layer(&[[0, 0]]);
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
+    brush.transport.as_mut().unwrap().water_load = 2.;
+    let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+    let contact = crate::tests::test_dab([128.; 2], [0.25; 4], 0.54);
+    let (_, mut init, tip) = wet::StrokeRecord::open(0, &contact, &style);
+    assert_eq!(init.wp[0], 1.05 * init.tip_cap[3]);
+    let tip_water = 3. * init.phys[0].powi(2);
+    init.wp = [tip_water / 10., 10., 0., 0.];
+    init.tip_cap[1] = 5.;
+    h.run_with_uploads(|enc, uploads| {
+        layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+        layer.dispatch(enc, Entry::SettleBrush, &[layer.brush_record.as_entire_binding(),
+            layer.dab_meta([1, 0, 0, 0]).as_entire_binding()], [1; 3]);
+    });
+    let after = read_brush_record(&h, &layer, 0);
+    for (c, total) in [10., 5., 0.].into_iter().enumerate() {
+        assert!((after[1+c] + after[4+c] - total).abs() < 1e-5);
+        assert!((after[1+c] / init.wp[0] - after[4+c] / tip_water).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn a_spent_belly_source_leaves_other_colours_available_before_settlement() {
+    let h = Harness::new(false);
+    let tiles = [[0, 0]];
+    let mut layer = h.layer_in(&tiles, [256; 2]);
+    let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
+    let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+    let mut contact = crate::tests::test_dab([128.; 2], [0.25; 4], 0.54);
+    contact.radii = [32.; 2];
+    contact.contact[0] = 1.;
+    let (mut record, mut init, tip) = wet::StrokeRecord::open(0, &contact, &style);
+    let d = record.advance(&contact, &style).unwrap().0;
+    init.wp[1] = 1e-6;
+    init.tip_stock = [0.; 4];
+    h.run_with_uploads(|enc, uploads| {
+        layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+        uploads.write_at(&mut **enc, &layer.brush_record, 4, &0f32.to_le_bytes()).unwrap();
+        uploads.write_at(&mut **enc, &layer.brush_record, 45 * 4, &0f32.to_le_bytes()).unwrap();
+        layer.inject_stroke(enc, uploads, 0, &[d], false, false).unwrap();
+        layer.inject_stroke(enc, uploads, 0, &[d], false, false).unwrap();
+    });
+    let (_, rgb) = sum_paper_water_and_pigment(&h, &layer, &tiles);
+    assert!(rgb[0] > 0.1 && rgb[1] == 0. && (rgb[0] - rgb[2]).abs() < 1e-6, "{rgb:?}");
+}
+
+#[test]
+fn trace_pickup_preserves_each_clean_colour_across_injects_before_a_tick() {
+    let h = Harness::new(false);
+    let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
+    let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+    let mut contact = crate::tests::test_dab([128.; 2], [0.25; 4], 0.54);
+    contact.radii = [32.; 2];
+    contact.contact[0] = 1.;
+    contact.previous_contact[0] = 1. / 240.;
+    let (mut record, mut init, tip) = wet::StrokeRecord::open(0, &contact, &style);
+    let dab = record.advance(&contact, &style).unwrap().0;
+    init.stock = [0.; 4];
+    init.tip_stock = [1., 1., 1., 0.];
+    init.tip_cap[1] = 1e-6;
+    let tiles = [[0, 0]];
+    let mut layer = h.layer_in(&tiles, [256; 2]);
+    h.set_tile(&layer, [0, 0], |_| prewet(2., 0.));
+    h.run_with_uploads(|enc, uploads| layer.open_brush(enc, uploads, 0, &init, tip).unwrap());
+    for _ in 0..2 {
+        h.run_with_uploads(|enc, uploads| layer.inject_stroke(enc, uploads, 0, &[dab], false, false).unwrap());
+        let (_, paper) = sum_paper_water_and_pigment(&h, &layer, &tiles);
+        let stock = read_brush_record(&h, &layer, 0);
+        assert!(paper[0] > 1e-4 && (paper[1] - paper[0]).abs() < 2e-6, "{paper:?}");
+        for c in 0..3 {
+            let total = paper[c] + f64::from(stock[1+c] + stock[4+c])
+                + f64::from((stock[44+c] + stock[48+c]) * dab.absorbance[c]);
+            assert!((total - f64::from(dab.absorbance[c] + init.tip_cap[c])).abs() < 2e-6, "{c}: {total}");
+        }
+    }
+}
+
+#[test]
 fn steer31_build2_per_dab_colour_and_opacity_mappings_with_separate_paper_pickup() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     use layer_render::DabStyle;
@@ -4650,6 +4715,25 @@ fn steer31_build4_hair_shear_follows_open_faces_across_closed_selection() {
     }
     assert_eq!(max_left_r, 0.0, "hair shear must not pull red across closed selection column 33: max_left_r={max_left_r}");
     assert!((right_sum_r + brush_r - (30.0 * 64.0)).abs() < 0.2, "right island + brush red pigment must remain conserved: paper={right_sum_r}, brush={brush_r}");
+}
+
+#[test]
+fn shear_bounds_each_colour_correction_and_restores_a_vanished_channel() {
+    let h = Harness::new(false);
+    let layer = h.layer(&[[0, 0]]);
+    let sums = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None, contents: &[2f32, 1., 1., 0., 1., 2., 0., 0.].map(f32::to_le_bytes).concat(),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    });
+    let result = h.r.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: 16, mapped_at_creation: false,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+    });
+    h.run(|encoder| {
+        layer.dispatch(encoder, Entry::ShearScales, &[layer.dab_meta([0, 1, 0, 0]).as_entire_binding(), sums.as_entire_binding()], [1; 3]);
+        encoder.copy_buffer_to_buffer(&sums, 0, &result, 0, 16);
+    });
+    assert_eq!(h.mapped(&result), [1f32, 1.1, 0.9, -1.].map(f32::to_le_bytes).concat());
 }
 
 #[test]
@@ -4797,7 +4881,7 @@ fn steer33_seam_translation_invariance() {
             for (fi, chunk) in gpu.chunks(4).enumerate() {
                 if do_step && fi > 0 {
                     let fc: Vec<_> = chunk.iter().filter(|d| d.speed > 1e-4).map(|d| {
-                        CoarseForce::from_velocity_step(d.centre, (d.rb * d.lp).sqrt().max(1.0), [d.move_dir[0] * d.speed, d.move_dir[1] * d.speed], None, d.exposure, Some(MAX_DV_PER_SAMPLE))
+                        CoarseForce::from_velocity(d.centre, (d.rb * d.lp).sqrt(), [d.move_dir[0] * d.speed, d.move_dir[1] * d.speed], d.exposure)
                     }).collect();
                     layer.push_coarse_forces(&fc);
                     layer.step(encoder, uploads, Tick { grow: true }).unwrap();
@@ -5118,4 +5202,132 @@ fn clear_water_zero_stir_does_not_vacuum_belly_pigment() {
     let br = read_brush_record(&h, &layer, 0);
     assert!(br[2] < 1e-4, "ClearWater with q_in == 0 must not vacuum pigment into belly via legacy stir: pb_g={}", br[2]);
     assert!(br[5] > 1.0, "tip_mix must still absorb pigment into tip reservoir: pt_g={}", br[5]);
+}
+
+#[test]
+fn deep_wash_speed_contours_one_second_after_a_64_or_256_px_pull() {
+    let h = Harness::new(true);
+    let tiles: Vec<_> = (0..4).flat_map(|y| (0..4).map(move |x| [x, y])).collect();
+    let extent = [1024; 2];
+    let cell_px = CELL_PIXELS as f32;
+    let start = [102.0f32, 127.0f32];
+    let speed = 300.0 / cell_px / 240.0;
+    let last_x = (start[0] + 120.0 * speed) * cell_px;
+    let first_x = start[0] * cell_px;
+    let centre_y = start[1] * cell_px;
+    let threshold = 0.05 * 300.0 / cell_px / 60.0;
+    let measure = |diameter: f32| {
+        let mut layer = h.layer_in(&tiles, extent);
+        for &tile in &tiles {
+            h.set_tile(&layer, tile, |_| Cell {
+                state: [2.0, 0.3, 0.1, 0.0], pops: [2.0 / 6.0; 4],
+                deposit: [0., 0., 0., 2.0], word: u32::MAX,
+            });
+        }
+        let radius = diameter / (2 * CELL_PIXELS) as f32;
+        for tick in 0..90 {
+            if tick < 30 {
+                for sub in 1..=4 {
+                    let x = start[0] + (4 * tick + sub) as f32 * speed;
+                    let force = CoarseForce::from_velocity([x, start[1]], radius, [speed, 0.0], 1.0);
+                    layer.push_coarse_forces(&[force]);
+                }
+            }
+            run_coarse_only(&h, &mut layer);
+        }
+        let side = coarse::doc_coarse(extent)[0] as usize;
+        let tile_side = coarse::COARSE_TILE as usize;
+        let mut field = vec![[0.0; 2]; side * side];
+        for ty in 0..side.div_ceil(tile_side) {
+            for tx in 0..side.div_ceil(tile_side) {
+                let tile = read_coarse_rgba(&h, layer.coarse.u_texture(), &layer, [tx as u32, ty as u32]);
+                for (i, u) in tile.iter().enumerate() {
+                    let (x, y) = (tile_side * tx + i % tile_side, tile_side * ty + i / tile_side);
+                    if x < side && y < side { field[y * side + x] = [u[0], u[1]]; }
+                }
+            }
+        }
+        let mut reach = 0.0f32;
+        let mut transverse_reach = 0.0f32;
+        let pitch = (CELL_PIXELS * coarse::COARSE_F) as usize;
+        let first = (CELL_PIXELS * (coarse::COARSE_F / 2)) as usize;
+        let pixels = first..first + (side - 1) * pitch;
+        for py in pixels.clone() {
+            for px in pixels.clone() {
+                let (x, y) = ((px - first) / pitch, (py - first) / pitch);
+                let fx = ((px - first) % pitch) as f32 / pitch as f32;
+                let fy = ((py - first) % pitch) as f32 / pitch as f32;
+                let u = [0, 1].map(|k| {
+                    let row = |y: usize| field[y * side + x][k] * (1.0 - fx) + field[y * side + x + 1][k] * fx;
+                    row(y) * (1.0 - fy) + row(y + 1) * fy
+                });
+                let mag = u[0].hypot(u[1]);
+                if mag >= threshold {
+                    let cx = (px as f32).clamp(first_x, last_x);
+                    transverse_reach = transverse_reach.max((py as f32 - centre_y).abs() - diameter * 0.5);
+                    reach = reach.max((px as f32 - cx).hypot(py as f32 - centre_y) - diameter * 0.5);
+                }
+            }
+        }
+        (reach, transverse_reach)
+    };
+    for (diameter, expected, expected_transverse) in [(64.0, 94.0, 94.0), (256.0, 183.0, 131.0)] {
+        let (reach, transverse) = measure(diameter);
+        assert!((reach - expected).abs() <= 5.0 && (transverse - expected_transverse).abs() <= 5.0,
+            "{diameter} px brush, 5% speed contour after 1 s: {reach} px maximum, {transverse} px transverse");
+    }
+}
+
+#[test]
+fn sliding_drag_targets_only_the_filtered_tip_speed_at_every_radius() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    let brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    for diameter in [64.0, 256.0] {
+        let mut style = layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush);
+        style.diameter = diameter;
+        let mut dab = crate::tests::test_dab([400.0, 400.0], [0.1, 0.2, 0.8, 1.0], 0.54);
+        dab.motion = [0.0; 2];
+        dab.radii = [diameter * 0.5; 2];
+        dab.contact[0] = 1.0;
+        dab.previous_contact[0] = 1.0 / 240.0;
+        let (mut stroke, _, _) = wet::StrokeRecord::open(0, &dab, &style);
+        for _ in 0..8 {
+            assert_eq!(stroke.advance(&dab, &style).unwrap().1.unwrap().goal, [0.; 2]);
+        }
+        let mut velocity = 0.0f32;
+        for dx in [4.0, 8.0, -12.0, 0.0] {
+            dab.center.x += dx;
+            velocity += 0.4 * (dx / CELL_PIXELS as f32 - velocity);
+            let (_, Some(force)) = stroke.advance(&dab, &style).unwrap() else { panic!("moving tip lost its force") };
+            assert!((force.goal[0] - 0.7 * 4.0 * velocity).abs() < 1e-5);
+            assert_eq!(force.goal[1], 0.0);
+            assert!((0.0..=1.0).contains(&force.drag));
+        }
+        dab.previous_contact[0] = 0.5;
+        dab.center.x -= 48.;
+        let (_, Some(reversed)) = stroke.advance(&dab, &style).unwrap() else { panic!() };
+        assert!((reversed.goal[0] + 0.28).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn moving_one_puddle_leaves_water_across_dry_paper_at_rest() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0]];
+    let mut layer = h.layer_in(&tiles, [512, 256]);
+    for &tile in &tiles {
+        h.set_tile(&layer, tile, |[x, _]| prewet(if x < 45 || x >= 75 { 2.0 } else { 0.0 }, 0.0));
+    }
+    layer.push_coarse_forces(&[CoarseForce::from_velocity([37., 32.], 8., [1., 0.], 1.0)]);
+    for _ in 0..8 { run_coarse_only(&h, &mut layer); }
+    let mut left_peak = 0.0f32;
+    for tx in 0..2 {
+        let u = read_coarse_rgba(&h, layer.coarse.u_texture(), &layer, [tx, 0]);
+        for (i, v) in u.iter().enumerate() {
+            let x = (tx as usize * 16 + i % 16) * 5 + 2;
+            if x < 45 { left_peak = left_peak.max(v[0].hypot(v[1])); }
+            if (75..128).contains(&x) { assert_eq!([v[0], v[1]], [0.0; 2]); }
+        }
+    }
+    assert!(left_peak > 0.05);
 }

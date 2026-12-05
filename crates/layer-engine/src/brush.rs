@@ -1371,12 +1371,7 @@ impl DabGenerator {
                     [layer_core::liquify::substeps(brush.deform.mode, radii, hardness, deformation, motion) as f32,
                         (dab_index & 0xffffff) as f32, evaluation.edge_normal[0], evaluation.edge_normal[1]]
                 } else if brush.execution == layer_core::BrushExecution::Watercolor {
-                    let tx = point.point.tilt[0].clamp(-1.55, 1.55).tan();
-                    let ty = point.point.tilt[1].clamp(-1.55, 1.55).tan();
-                    let tan_mag = tx.hypot(ty);
-                    let wc_tilt_dir = if tan_mag > 1e-6 { ty.atan2(tx) } else { 0.0 };
-                    let wc_tilt_sin = tan_mag / (1.0 + tan_mag * tan_mag).sqrt();
-                    [elapsed_dt, prev_pressure, wc_tilt_dir, wc_tilt_sin]
+                    [elapsed_dt, prev_pressure, tilt_direction, point.point.tilt[0].hypot(point.point.tilt[1]).sin()]
                 } else { [0.; 4] },
             },
             spacing: if is_swept_contact(brush) {
@@ -3603,12 +3598,14 @@ mod tests {
         brush.mappings = Arc::from([]);
         let mut generator = DabGenerator::new(RgbSpace::Srgb);
         generator.reset_for_stroke(StrokeId(77), &brush);
-        let alt = 70.0f32.to_radians();
-        let az = 45.0f32.to_radians();
-        let tilt = [
+        let alt = 25.0f32.to_radians();
+        let az = 30.0f32.to_radians();
+        let mut event = crate::test_support::event(1, crate::PenPhase::Down, 200.);
+        event.tilt_radians = [
             (alt.cos() * az.cos()).atan2(alt.sin()),
             (alt.cos() * az.sin()).atan2(alt.sin()),
         ];
+        let tilt = crate::input::to_stroke_point(event, crate::input::ViewTransform::IDENTITY, Default::default(), 0).tilt;
         let mut dabs = Vec::new();
         for (i, p) in [0.7f32, 0.7, 0.48, 0.25, 0.03, 0.0].into_iter().enumerate() {
             let mut pt = crate::test_support::point(200.0, 200.0, p, i as u32 * 4_166);

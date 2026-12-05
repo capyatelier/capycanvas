@@ -80,6 +80,8 @@ struct BrushRecord {
     open_stock: vec4<f32>,
     open_pt: vec4<f32>,
     open_tip_stock: vec4<f32>,
+    stock_budget: vec4<f32>,
+    pickup_budget: vec4<f32>,
 }
 
 struct BeadParams {
@@ -98,7 +100,8 @@ struct BakeBatch {
 
 const DISPATCH_VECS: u32 = 1024u;
 const BRUSH_SLOTS: u32 = 8u;
-const BRUSH_DELTA_WORDS: u32 = 32u;
+const BRUSH_SUMS: u32 = 13u;
+const SUM_LIMBS: u32 = 10u;
 
 @group(0) @binding(0) var<storage, read> slots: array<Slot>;
 @group(0) @binding(1) var<uniform> dispatch: array<vec4<u32>, DISPATCH_VECS>;
@@ -1021,69 +1024,48 @@ fn vnoise(x: f32, y: f32, seed: f32) -> f32 {
     return mix(mix(a, b, ux), mix(c, d, ux), uy);
 }
 
-fn atomic_add_q48_16(base: u32, val: f32) {
-    let scaled = val * 65536.0;
-    if !(scaled >= -1e15 && scaled <= 1e15) { return; }
-    let neg = scaled < 0.0;
-    let mag = abs(scaled);
-    var hi_u = u32(floor(mag * (1.0 / 4294967296.0)));
-    let lo_f = round(mag - f32(hi_u) * 4294967296.0);
-    var lo_u: u32;
-    if lo_f >= 4294967296.0 {
-        hi_u += 1u;
-        lo_u = 0u;
-    } else {
-        lo_u = u32(max(lo_f, 0.0));
+fn add_brush_sum(entry: u32, value: f32) {
+    let bits = bitcast<u32>(value);
+    let exponent = (bits >> 23u) & 255u;
+    let mantissa = (bits & 0x7fffffu) | select(0u, 0x800000u, exponent != 0u);
+    if mantissa == 0u || exponent == 255u { return; }
+    let shift = max(exponent, 1u) - 1u;
+    let offset = shift & 31u;
+    let negative = (bits >> 31u) != 0u;
+    var limb = shift >> 5u;
+    var part = mantissa << offset;
+    var rest = select(0u, mantissa >> ((32u - offset) & 31u), offset != 0u);
+    loop {
+        var carry = 0u;
+        let at = entry * SUM_LIMBS + limb;
+        if part != 0u {
+            if negative {
+                carry = u32(atomicSub(&brush_delta[at], part) < part);
+            } else {
+                carry = u32(atomicAdd(&brush_delta[at], part) > 0xffffffffu - part);
+            }
+        }
+        part = rest + carry;
+        rest = 0u;
+        limb += 1u;
+        if part == 0u || limb == SUM_LIMBS { break; }
     }
-    if hi_u == 0u && lo_u == 0u { return; }
-    var lo_add: u32;
-    var hi_add: u32;
-    if neg {
-        lo_add = (~lo_u) + 1u;
-        hi_add = (~hi_u) + select(0u, 1u, lo_add == 0u);
-    } else {
-        lo_add = lo_u;
-        hi_add = hi_u;
-    }
-    let old_lo = atomicAdd(&brush_delta[base], lo_add);
-    let carry = select(0u, 1u, old_lo + lo_add < old_lo);
-    atomicAdd(&brush_delta[base + 1u], hi_add + carry);
 }
 
-fn atomic_add_q48_16_ceil(base: u32, val: f32) {
-    if !(val > 0.0 && val <= 1e10) { return; }
-    let mag = ceil(val * 65536.0);
-    var hi_u = u32(floor(mag * (1.0 / 4294967296.0)));
-    let lo_f = mag - f32(hi_u) * 4294967296.0;
-    var lo_u: u32;
-    if lo_f >= 4294967296.0 {
-        hi_u += 1u;
-        lo_u = 0u;
-    } else {
-        lo_u = u32(max(lo_f, 0.0));
+fn take_brush_sum(entry: u32) -> f32 {
+    let base = entry * SUM_LIMBS;
+    let negative = (atomicLoad(&brush_delta[base + SUM_LIMBS - 1u]) >> 31u) != 0u;
+    var carry = u32(negative);
+    var result = 0.0;
+    for (var i = 0u; i < SUM_LIMBS; i += 1u) {
+        var word = atomicExchange(&brush_delta[base + i], 0u);
+        if negative {
+            word = ~word + carry;
+            carry = u32(word == 0u && carry != 0u);
+        }
+        if word != 0u { result += ldexp(f32(word), i32(i * 32u) - 149); }
     }
-    if hi_u == 0u && lo_u == 0u { return; }
-    let old_lo = atomicAdd(&brush_delta[base], lo_u);
-    let carry = select(0u, 1u, old_lo + lo_u < old_lo);
-    atomicAdd(&brush_delta[base + 1u], hi_u + carry);
-}
-
-fn decode_q48_16(lo: u32, hi_u: u32) -> f32 {
-    let neg = (hi_u & 0x80000000u) != 0u;
-    var mag_lo = lo;
-    var mag_hi = hi_u;
-    if neg {
-        mag_lo = (~lo) + 1u;
-        mag_hi = (~hi_u) + select(0u, 1u, mag_lo == 0u);
-    }
-    let mag = (f32(mag_hi) * 4294967296.0 + f32(mag_lo)) * (1.0 / 65536.0);
-    return select(mag, -mag, neg);
-}
-
-fn load_and_zero_q48_16(base: u32) -> f32 {
-    let lo = atomicExchange(&brush_delta[base], 0u);
-    let hi_u = atomicExchange(&brush_delta[base + 1u], 0u);
-    return decode_q48_16(lo, hi_u);
+    return select(result, -result, negative);
 }
 
 fn round_teardrop_dist(rxy: vec2<f32>, axis: vec2<f32>, rb: f32, lp: f32, elong_s: f32) -> f32 {
@@ -1507,20 +1489,25 @@ fn dab_belly_demand(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workg
         workgroupBarrier();
     }
     if lane == 0u && hit {
-        let base = bslot * BRUSH_DELTA_WORDS;
-        atomic_add_q48_16_ceil(base + 0u, wg_dp[0].x);
-        atomic_add_q48_16_ceil(base + 2u, wg_dp[0].y);
-        atomic_add_q48_16_ceil(base + 4u, wg_dp[0].z);
+        let base = bslot * BRUSH_SUMS;
+        add_brush_sum(base + 0u, wg_dp[0].x);
+        add_brush_sum(base + 1u, wg_dp[0].y);
+        add_brush_sum(base + 2u, wg_dp[0].z);
     }
+}
+
+fn source_allowance(available: vec3<f32>, demand: vec3<f32>) -> vec3<f32> {
+    let divisor = select(vec3<f32>(1.0), demand, demand > vec3<f32>(0.0));
+    return select(vec3<f32>(1.0), min(available, demand) / divisor, demand > available);
 }
 
 @compute @workgroup_size(1)
 fn dab_belly_budget() {
     let bslot = dab_meta.x;
-    let base = bslot * BRUSH_DELTA_WORDS;
-    let tot_w_out = load_and_zero_q48_16(base + 0u);
-    let tot_w_in = load_and_zero_q48_16(base + 2u);
-    let tot_alpha_q = load_and_zero_q48_16(base + 4u);
+    let base = bslot * BRUSH_SUMS;
+    let tot_w_out = take_brush_sum(base + 0u);
+    let tot_w_in = take_brush_sum(base + 1u);
+    let tot_alpha_q = take_brush_sum(base + 2u);
     let wp = brush_records_rw[bslot].wp;
     let cap = max(brush_records_rw[bslot].tip_cap.w, 1e-6);
     let sb = max(brush_records_rw[bslot].stock.xyz, vec3<f32>(0.0));
@@ -1529,15 +1516,14 @@ fn dab_belly_budget() {
     let wb = max(wp.x, 0.0);
     let s_w_out = select(1.0, min(1.0, wb / max(tot_w_out, 1e-30)), tot_w_out > wb);
     let admitted_out = tot_w_out * s_w_out;
-    let room = max(1.05 * cap - wb + max(admitted_out - 0.002, 0.0), 0.0);
+    let room = max(1.05 * cap - wb + admitted_out, 0.0);
     let s_w_in = select(1.0, min(1.0, room / max(tot_w_in, 1e-30)), tot_w_in > room);
     let tot_alpha = tot_alpha_q * s_w_out;
-    let r_sb = select(vec3<f32>(1.0), sb / max(osb, vec3<f32>(1e-9)), osb > vec3<f32>(1e-9));
-    let r_pb = select(vec3<f32>(1.0), max(wp.yzw, vec3<f32>(0.0)) / max(owp.yzw, vec3<f32>(1e-9)), owp.yzw > vec3<f32>(1e-9));
-    let av = min(r_sb, r_pb);
-    let avail = min(1.0, min(av.x, min(av.y, av.z)));
-    let s_p_out = select(1.0, min(1.0, avail / max(tot_alpha, 1e-30)), tot_alpha > avail);
-    brush_records_rw[bslot].budget = vec4<f32>(s_w_out, s_w_in, s_p_out, 0.0);
+    let stock = osb * source_allowance(sb, tot_alpha * osb);
+    let pickup = owp.yzw * source_allowance(max(wp.yzw, vec3<f32>(0.0)), tot_alpha * owp.yzw);
+    brush_records_rw[bslot].stock_budget = vec4<f32>(stock, 0.0);
+    brush_records_rw[bslot].pickup_budget = vec4<f32>(pickup, 0.0);
+    brush_records_rw[bslot].budget = vec4<f32>(s_w_out, s_w_in, 0.0, 0.0);
 }
 
 @compute @workgroup_size(8, 8)
@@ -1604,8 +1590,8 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
                     wg_dpt[lane].z = max(wg_dpt[lane].z, w1);
 
                     let from_s = st_cur.yzw * min(frac_app * streak_f, 0.95);
-                    let alpha_app = select(0.0, bgt.z * (bgt.x * q_rich * streak_f) / max(wb, 1e-9), wb > 1e-9);
-                    let pb_eff = brush_records[bslot].open_stock.xyz * dabs[i].abs_col.xyz + brush_records[bslot].open_wp.yzw;
+                    let alpha_app = select(0.0, (bgt.x * q_rich * streak_f) / max(wb, 1e-9), wb > 1e-9);
+                    let pb_eff = brush_records[bslot].stock_budget.xyz * dabs[i].abs_col.xyz + brush_records[bslot].pickup_budget.xyz;
                     wg_b0[lane] = vec4<f32>(w1, max(st_cur.yzw - from_s + alpha_app * pb_eff, vec3<f32>(0.0)));
                     wg_dp[lane] += from_s;
                     wg_dpt[lane].x += alpha_app;
@@ -1624,7 +1610,7 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
         let p_c = height_of(textureLoad(link, at, 0).x);
         let ext_w = max(dp0.w, min(wg_dpt[lane].z / capacity(p_c), 2.0));
         let dep_out_xyz = dp0.xyz * wg_dpt[lane].y;
-        wg_dp[lane] = (wg_dp[lane] + (dp0.xyz - dep_out_xyz)) - wg_dpt[lane].x * brush_records[bslot].open_wp.yzw;
+        wg_dp[lane] = (wg_dp[lane] + (dp0.xyz - dep_out_xyz)) - wg_dpt[lane].x * brush_records[bslot].pickup_budget.xyz;
         let dep_out_v = vec4<f32>(dep_out_xyz, ext_w);
         let old_hold = textureLoad(hold_in, at, 0).x;
         let old_dry = textureLoad(dry_cov_in, at, 0).x;
@@ -1654,15 +1640,15 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
         workgroupBarrier();
     }
     if lane == 0u && hit {
-        let base = bslot * BRUSH_DELTA_WORDS;
-        atomic_add_q48_16(base + 0u, wg_dw[0]);
-        atomic_add_q48_16(base + 2u, wg_dp[0].x);
-        atomic_add_q48_16(base + 4u, wg_dp[0].y);
-        atomic_add_q48_16(base + 6u, wg_dp[0].z);
-        let ds = -wg_dpt[0].x * brush_records[bslot].open_stock.xyz;
-        atomic_add_q48_16(base + 8u, ds.x);
-        atomic_add_q48_16(base + 10u, ds.y);
-        atomic_add_q48_16(base + 12u, ds.z);
+        let base = bslot * BRUSH_SUMS;
+        add_brush_sum(base + 0u, wg_dw[0]);
+        add_brush_sum(base + 1u, wg_dp[0].x);
+        add_brush_sum(base + 2u, wg_dp[0].y);
+        add_brush_sum(base + 3u, wg_dp[0].z);
+        let ds = -wg_dpt[0].x * brush_records[bslot].stock_budget.xyz;
+        add_brush_sum(base + 4u, ds.x);
+        add_brush_sum(base + 5u, ds.y);
+        add_brush_sum(base + 6u, ds.z);
     }
 }
 
@@ -1709,9 +1695,9 @@ fn dab_tip_demand(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
                     let flux_raw = (0.3 * dabs[i].rate.w * a_tip * min(depth, 0.6) * wet_gate) * (ct - s_sim / st0.x);
                     let flux = max(flux_raw, -0.5 * s_sim);
                     let pos_f = max(flux, vec3<f32>(0.0));
-                    let inv_eff = vec3<f32>(1.0) / max(pt_eff, vec3<f32>(1e-30));
-                    req_ts += select(vec3<f32>(0.0), pos_f * tip_stock * inv_eff, abs_i > vec3<f32>(0.0));
-                    req_ptp += pos_f * pt_pick * inv_eff;
+                    let fraction = pos_f / select(vec3<f32>(1.0), pt_eff, pt_eff > vec3<f32>(0.0));
+                    req_ts += select(vec3<f32>(0.0), fraction * tip_stock, abs_i > vec3<f32>(0.0));
+                    req_ptp += fraction * pt_pick;
                     s_sim = max(s_sim + flux, vec3<f32>(0.0));
                 }
             }
@@ -1728,35 +1714,34 @@ fn dab_tip_demand(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
         workgroupBarrier();
     }
     if lane == 0u && hit {
-        let base = bslot * BRUSH_DELTA_WORDS;
-        atomic_add_q48_16_ceil(base + 14u, wg_dp[0].x);
-        atomic_add_q48_16_ceil(base + 16u, wg_dp[0].y);
-        atomic_add_q48_16_ceil(base + 18u, wg_dp[0].z);
-        atomic_add_q48_16_ceil(base + 20u, wg_dpt[0].x);
-        atomic_add_q48_16_ceil(base + 22u, wg_dpt[0].y);
-        atomic_add_q48_16_ceil(base + 24u, wg_dpt[0].z);
+        let base = bslot * BRUSH_SUMS;
+        add_brush_sum(base + 7u, wg_dp[0].x);
+        add_brush_sum(base + 8u, wg_dp[0].y);
+        add_brush_sum(base + 9u, wg_dp[0].z);
+        add_brush_sum(base + 10u, wg_dpt[0].x);
+        add_brush_sum(base + 11u, wg_dpt[0].y);
+        add_brush_sum(base + 12u, wg_dpt[0].z);
     }
 }
 
 @compute @workgroup_size(1)
 fn dab_tip_budget() {
     let bslot = dab_meta.x;
-    let base = bslot * BRUSH_DELTA_WORDS;
+    let base = bslot * BRUSH_SUMS;
     let tot_ts = vec3<f32>(
-        load_and_zero_q48_16(base + 14u),
-        load_and_zero_q48_16(base + 16u),
-        load_and_zero_q48_16(base + 18u),
+        take_brush_sum(base + 7u),
+        take_brush_sum(base + 8u),
+        take_brush_sum(base + 9u),
     );
     let tot_ptp = vec3<f32>(
-        load_and_zero_q48_16(base + 20u),
-        load_and_zero_q48_16(base + 22u),
-        load_and_zero_q48_16(base + 24u),
+        take_brush_sum(base + 10u),
+        take_brush_sum(base + 11u),
+        take_brush_sum(base + 12u),
     );
     let ts = max(brush_records_rw[bslot].tip_stock.xyz, vec3<f32>(0.0));
     let ptp = max(brush_records_rw[bslot].tip_cap.xyz, vec3<f32>(0.0));
-    let s_ts = select(vec3<f32>(1.0), min(vec3<f32>(1.0), ts / max(tot_ts, vec3<f32>(1e-30))), tot_ts > ts);
-    let s_ptp = select(vec3<f32>(1.0), min(vec3<f32>(1.0), ptp / max(tot_ptp, vec3<f32>(1e-30))), tot_ptp > ptp);
-    brush_records_rw[bslot].budget = vec4<f32>(min(s_ts, s_ptp), 0.0);
+    brush_records_rw[bslot].stock_budget = vec4<f32>(source_allowance(ts, tot_ts), 0.0);
+    brush_records_rw[bslot].pickup_budget = vec4<f32>(source_allowance(ptp, tot_ptp), 0.0);
 }
 
 @compute @workgroup_size(8, 8)
@@ -1785,7 +1770,6 @@ fn dab_tip(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
                 let vt = max(3.0 * r_b * r_b, 1e-6);
                 let tip_stock = brush_records[bslot].open_tip_stock.xyz;
                 let pt_pick = brush_records[bslot].open_pt.xyz;
-                let s_tip = brush_records[bslot].budget.xyz;
                 let depth = film1 + 0.12 * min((wb / cap_b) / 0.7, 1.0) * min(st0.x, c_h);
                 let wet_gate = 0.25 + 0.75 * clamp(film1 / 0.3, 0.0, 1.0);
                 let bump_paper = 0.15 * (p_cell - 0.5);
@@ -1805,16 +1789,13 @@ fn dab_tip(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
                     let flux_raw = (0.3 * dabs[i].rate.w * a_tip * min(depth, 0.6) * wet_gate) * (ct - s_sim / st0.x);
                     let flux = max(flux_raw, -0.5 * s_sim);
                     s_sim = max(s_sim + flux, vec3<f32>(0.0));
-                    let flux_scaled = select(flux, flux * s_tip, flux > vec3<f32>(0.0));
-                    let flux_app = max(flux_scaled, -0.5 * s);
-                    let s_next = max(s + flux_app, vec3<f32>(0.0));
-                    let applied = s_next - s;
-                    let pos_a = max(applied, vec3<f32>(0.0));
-                    let neg_a = max(-applied, vec3<f32>(0.0));
-                    let inv_eff = vec3<f32>(1.0) / max(pt_eff, vec3<f32>(1e-30));
-                    d_ts_acc -= select(vec3<f32>(0.0), pos_a * tip_stock * inv_eff, abs_i > vec3<f32>(0.0));
-                    d_ptp_acc += neg_a - pos_a * pt_pick * inv_eff;
-                    s = s_next;
+                    let fraction = max(flux, vec3<f32>(0.0)) / select(vec3<f32>(1.0), pt_eff, pt_eff > vec3<f32>(0.0));
+                    let stock_out = select(vec3<f32>(0.0), fraction * tip_stock * brush_records[bslot].stock_budget.xyz, abs_i > vec3<f32>(0.0));
+                    let pickup_out = fraction * pt_pick * brush_records[bslot].pickup_budget.xyz;
+                    let pickup_in = min(max(-flux, vec3<f32>(0.0)), 0.5 * s);
+                    s = (s - pickup_in) + stock_out * abs_i + pickup_out;
+                    d_ts_acc -= stock_out;
+                    d_ptp_acc += pickup_in - pickup_out;
                     changed = true;
                 }
                 if changed {
@@ -1838,13 +1819,13 @@ fn dab_tip(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
         workgroupBarrier();
     }
     if lane == 0u && hit {
-        let base = bslot * BRUSH_DELTA_WORDS;
-        atomic_add_q48_16(base + 14u, wg_dp[0].x);
-        atomic_add_q48_16(base + 16u, wg_dp[0].y);
-        atomic_add_q48_16(base + 18u, wg_dp[0].z);
-        atomic_add_q48_16(base + 20u, wg_dpt[0].x);
-        atomic_add_q48_16(base + 22u, wg_dpt[0].y);
-        atomic_add_q48_16(base + 24u, wg_dpt[0].z);
+        let base = bslot * BRUSH_SUMS;
+        add_brush_sum(base + 7u, wg_dp[0].x);
+        add_brush_sum(base + 8u, wg_dp[0].y);
+        add_brush_sum(base + 9u, wg_dp[0].z);
+        add_brush_sum(base + 10u, wg_dpt[0].x);
+        add_brush_sum(base + 11u, wg_dpt[0].y);
+        add_brush_sum(base + 12u, wg_dpt[0].z);
     }
 }
 
@@ -1913,34 +1894,36 @@ fn dab_sync(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id)
 @compute @workgroup_size(1)
 fn dab_commit_brush() {
     let s = dab_meta.x;
-    let base = s * BRUSH_DELTA_WORDS;
-    let dw = load_and_zero_q48_16(base + 0u);
+    let base = s * BRUSH_SUMS;
+    let dw = take_brush_sum(base + 0u);
     let d_pb_pick = vec3<f32>(
-        load_and_zero_q48_16(base + 2u),
-        load_and_zero_q48_16(base + 4u),
-        load_and_zero_q48_16(base + 6u),
+        take_brush_sum(base + 1u),
+        take_brush_sum(base + 2u),
+        take_brush_sum(base + 3u),
     );
     let d_stock = vec3<f32>(
-        load_and_zero_q48_16(base + 8u),
-        load_and_zero_q48_16(base + 10u),
-        load_and_zero_q48_16(base + 12u),
+        take_brush_sum(base + 4u),
+        take_brush_sum(base + 5u),
+        take_brush_sum(base + 6u),
     );
     let d_tip_stock = vec3<f32>(
-        load_and_zero_q48_16(base + 14u),
-        load_and_zero_q48_16(base + 16u),
-        load_and_zero_q48_16(base + 18u),
+        take_brush_sum(base + 7u),
+        take_brush_sum(base + 8u),
+        take_brush_sum(base + 9u),
     );
     let d_pt_pick = vec3<f32>(
-        load_and_zero_q48_16(base + 20u),
-        load_and_zero_q48_16(base + 22u),
-        load_and_zero_q48_16(base + 24u),
+        take_brush_sum(base + 10u),
+        take_brush_sum(base + 11u),
+        take_brush_sum(base + 12u),
     );
     let wp0 = brush_records_rw[s].wp;
     let tc0 = brush_records_rw[s].tip_cap;
     let cap = max(tc0.w, 1e-6);
-    let wb_next = clamp(wp0.x + dw, 0.0, 1.05 * cap);
-    let pb_next = max(wp0.yzw + d_pb_pick, vec3<f32>(0.0));
-    let stock_next = max(brush_records_rw[s].stock.xyz + d_stock, vec3<f32>(0.0));
+    let water = wp0.x + dw;
+    let wb_next = clamp(water, 0.0, 1.05 * cap);
+    let kept = select(1.0, wb_next / max(water, 1e-30), water > wb_next);
+    let pb_next = kept * max(wp0.yzw + d_pb_pick, vec3<f32>(0.0));
+    let stock_next = kept * max(brush_records_rw[s].stock.xyz + d_stock, vec3<f32>(0.0));
     let ts_next = max(brush_records_rw[s].tip_stock.xyz + d_tip_stock, vec3<f32>(0.0));
     let pt_next = max(tc0.xyz + d_pt_pick, vec3<f32>(0.0));
     brush_records_rw[s].wp = vec4<f32>(wb_next, pb_next);
@@ -1959,17 +1942,19 @@ fn settle_brush() {
         let tc0 = brush_records_rw[s].tip_cap;
         let cap = max(tc0.w, 1e-6);
         let r_b = brush_records_rw[s].phys.x;
-        let wb_next = clamp(wp0.x, 0.0, 1.05 * cap);
-        let pb_mid = max(wp0.yzw, vec3<f32>(0.0));
-        let stock_mid = max(brush_records_rw[s].stock.xyz, vec3<f32>(0.0));
-        let ts_mid = max(brush_records_rw[s].tip_stock.xyz, vec3<f32>(0.0));
-        let pt_mid = max(tc0.xyz, vec3<f32>(0.0));
+        let wb_next = wp0.x;
+        let pb_mid = wp0.yzw;
+        let stock_mid = brush_records_rw[s].stock.xyz;
+        let ts_mid = brush_records_rw[s].tip_stock.xyz;
+        let pt_mid = tc0.xyz;
         let vt = 3.0 * r_b * r_b;
         let thirst = clamp((1.05 - wb_next / cap) / 0.5, 0.2, 2.0);
-        let sc = select(vec3<f32>(0.0), stock_mid / max(wb_next, 1e-9), wb_next > 1e-9);
-        let feed_s = clamp(0.1 * thirst * (vt * sc - ts_mid), -ts_mid, stock_mid);
-        let pc = select(vec3<f32>(0.0), pb_mid / max(wb_next, 1e-9), wb_next > 1e-9);
-        let feed_p = clamp(0.1 * thirst * (vt * pc - pt_mid), -pt_mid, pb_mid);
+        let total_water = wb_next + vt;
+        let tip_share = vt / total_water;
+        let belly_share = wb_next / total_water;
+        let rate = min(1.0, 0.1 * thirst / max(belly_share, 1e-30));
+        let feed_s = rate * (tip_share * stock_mid - belly_share * ts_mid);
+        let feed_p = rate * (tip_share * pb_mid - belly_share * pt_mid);
         let wp_fin = vec4<f32>(wb_next, max(pb_mid - feed_p, vec3<f32>(0.0)));
         let pt_fin = max(pt_mid + feed_p, vec3<f32>(0.0));
         let sb_fin = vec4<f32>(max(stock_mid - feed_s, vec3<f32>(0.0)), 0.0);
@@ -2353,10 +2338,12 @@ fn shear_scales(@builtin(local_invocation_index) lane: u32) {
     if lane == 0u {
         let b = wg_dp[0];
         let a = wg_dpt[0];
-        let sr = select(0.0, select(-1.0, b.x / max(a.x, 1e-30), a.x > 1e-12), b.x > 0.0);
-        let sg = select(0.0, select(-1.0, b.y / max(a.y, 1e-30), a.y > 1e-12), b.y > 0.0);
-        let sb_c = select(0.0, select(-1.0, b.z / max(a.z, 1e-30), a.z > 1e-12), b.z > 0.0);
-        shear_sums_rw[0] = vec4<f32>(1.0, sr, sg, sb_c);
+        let scale = clamp(b / max(a, vec3<f32>(1e-30)), vec3<f32>(0.9), vec3<f32>(1.1));
+        let surviving = select(vec3<f32>(-1.0), scale, a > vec3<f32>(1e-12));
+        let limited = (b < 0.9 * a) | (b > 1.1 * a);
+        let weight = abs(b / scale - b) / max(abs(a - b), vec3<f32>(1e-30));
+        shear_sums_rw[1] = vec4<f32>(0.0, select(vec3<f32>(1.0), clamp(weight, vec3<f32>(0.0), vec3<f32>(1.0)), limited));
+        shear_sums_rw[0] = vec4<f32>(1.0, select(vec3<f32>(0.0), surviving, b > vec3<f32>(0.0)));
     }
 }
 
@@ -2368,11 +2355,8 @@ fn shear_apply(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_
     let orig = textureLoad(state_in, at, 0);
     let mc = bitcast<vec4<f32>>(textureLoad(flux_b_in, at, 0));
     let sc = shear_sums_ro[0].yzw;
-    let s_scaled = vec3<f32>(
-        select(max(mc.y * sc.x, 0.0), orig.y, sc.x < 0.0),
-        select(max(mc.z * sc.y, 0.0), orig.z, sc.y < 0.0),
-        select(max(mc.w * sc.z, 0.0), orig.w, sc.z < 0.0),
-    );
+    let moved = mix(orig.yzw, mc.yzw, shear_sums_ro[1].yzw);
+    let s_scaled = select(max(moved * sc, vec3<f32>(0.0)), orig.yzw, sc < vec3<f32>(0.0));
     let s_out = select(orig.yzw, s_scaled, mc.x >= 0.0);
     let out_v = vec4<f32>(orig.x, s_out);
     let edges = rim(local);
@@ -2614,8 +2598,8 @@ fn bead_apply(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
         workgroupBarrier();
     }
     if lane == 0u && has_bead {
-        let base = bslot * BRUSH_DELTA_WORDS;
-        atomic_add_q48_16(base + 0u, wg_dw[0]);
+        let base = bslot * BRUSH_SUMS;
+        add_brush_sum(base + 0u, wg_dw[0]);
         let stride = flag_stride_rw();
         let st_f = atomicLoad(&wg_state);
         if (st_f & 1u) != 0u { mark_flag_plane(0u, index, (st_f >> 8u) & 255u); }
@@ -2630,8 +2614,8 @@ fn bead_apply(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
 @compute @workgroup_size(1)
 fn bead_debit() {
     let bslot = dab_meta.x;
-    let base = bslot * BRUSH_DELTA_WORDS;
-    let dw = load_and_zero_q48_16(base + 0u);
+    let base = bslot * BRUSH_SUMS;
+    let dw = take_brush_sum(base + 0u);
     let wp0 = brush_records_rw[bslot].wp;
     let wb0 = wp0.x;
     let cap = max(brush_records_rw[bslot].tip_cap.w, 1e-6);

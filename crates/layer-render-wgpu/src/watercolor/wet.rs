@@ -1,4 +1,4 @@
-use super::{BeadDispatch, BrushRecordInit, CoarseForce, Dab, Phase, Timeline, WetLayer, BRUSH_SLOTS, CELL_PIXELS, MAX_DV_PER_SAMPLE, SAMPLES, TILE_PIXELS};
+use super::{BeadDispatch, BrushRecordInit, CoarseForce, Dab, Phase, Timeline, WetLayer, BRUSH_SLOTS, CELL_PIXELS, SAMPLES, TILE_PIXELS};
 use crate::{frame_demand::{Input, Outstanding}, submission::CommandEncoder, GpuRasterError, PipelineDevice};
 use layer_core::{paper::PaperBinding, raster::{RasterIdentity, RasterRevision}, BrushExecution, Selection, SourceTarget, StrokeId, WatercolorTip};
 use layer_render::{DabBatch, DabBatchKind, DabMode, DabStyle, FramePacket, WetStatus};
@@ -82,6 +82,7 @@ pub(crate) struct StrokeRecord {
     pub shear_k: f32,
     last_tip: Option<[f32; 2]>,
     velocity: [f32; 2],
+    last_drag: Option<CoarseForce>,
     bend: [f32; 2],
     axis: [f32; 2],
     reach: f32,
@@ -89,7 +90,6 @@ pub(crate) struct StrokeRecord {
     turn_bias: f32,
     peak: f32,
     last_pressure: f32,
-    pub prev_v: Option<[f32; 2]>,
     anchor: Option<[f32; 2]>,
     pub dwell_s: f32,
     p_prev: f32,
@@ -105,7 +105,7 @@ impl StrokeRecord {
         let pull_scale = style.transport.as_ref().map_or(1.0, |t| t.pull_scale);
         let pull = ((0.6 + 1.8 * style.wet_mix.pull) * pull_scale).max(0.0);
         let capacity = 90.0 * r_cells * r_cells * cap_factor;
-        let wb = water_load * capacity;
+        let wb = water_load.min(1.05) * capacity;
         let vt = 3.0 * r_cells * r_cells;
         let sharpness = 1.5 + 2.5 * first_dab.hardness.clamp(0.0, 1.0);
         let char_k = style.contact.map_or(1.0, |c| c.fiber_strength / 0.25);
@@ -152,6 +152,7 @@ impl StrokeRecord {
             shear_k,
             last_tip: None,
             velocity: [0.0; 2],
+            last_drag: None,
             bend: [0.0; 2],
             axis: [1.0, 0.0],
             reach: 0.0,
@@ -159,7 +160,6 @@ impl StrokeRecord {
             turn_bias: 0.0,
             peak: 0.0,
             last_pressure: 0.0,
-            prev_v: None,
             anchor: None,
             dwell_s: 0.0,
             p_prev: 0.0,
@@ -172,24 +172,20 @@ impl StrokeRecord {
         let p = dab.contact[0].clamp(0.0, 1.0);
         if p <= 0.0 || dab.flow <= 0.0 { return None; }
         let tip = [dab.center.x / CELL_PIXELS as f32 - 0.5, dab.center.y / CELL_PIXELS as f32 - 0.5];
-        let dt_s = if dab.previous_contact[0] > 0.0 {
-            dab.previous_contact[0].clamp(1e-5, 0.25)
-        } else {
-            DEFAULT_SAMPLE_DT
-        };
-        let dt_samples = (dt_s * 240.0).clamp(0.01, 4.0);
+        let first_pose = self.last_tip.is_none();
+        let elapsed = dab.previous_contact[0];
+        let dt_s = if elapsed.is_finite() && elapsed > 0.0 { elapsed } else if first_pose { DEFAULT_SAMPLE_DT } else { 0.0 };
+        let dt_samples = dt_s * 240.0;
         let disp = match self.last_tip {
             Some(last) => [tip[0] - last[0], tip[1] - last[1]],
             None => [dab.motion[0] / CELL_PIXELS as f32, dab.motion[1] / CELL_PIXELS as f32],
         };
-        self.last_tip = Some(tip);
-        let v_inst = [disp[0] / dt_samples, disp[1] / dt_samples];
-        if v_inst[0].is_finite() && v_inst[1].is_finite() {
+        if dt_samples > 0.0 {
+            self.last_tip = Some(tip);
             let v_alpha = 1.0 - 0.6_f32.powf(dt_samples);
-            self.velocity = [
-                self.velocity[0] + v_alpha * (v_inst[0] - self.velocity[0]),
-                self.velocity[1] + v_alpha * (v_inst[1] - self.velocity[1]),
-            ];
+            for (velocity, distance) in self.velocity.iter_mut().zip(disp) {
+                *velocity += v_alpha * (distance / dt_samples - *velocity);
+            }
         }
         let speed = self.velocity[0].hypot(self.velocity[1]);
         let move_dir = if speed > 1e-6 { [self.velocity[0] / speed, self.velocity[1] / speed] } else { self.axis };
@@ -203,7 +199,7 @@ impl StrokeRecord {
         let target_len = target[0].hypot(target[1]);
         let bend_len_old = self.bend[0].hypot(self.bend[1]);
         let k_base = if target_len < bend_len_old { 0.12 * (1.0 - 0.8 * p) } else { 0.12 };
-        let k_bend = 1.0 - (1.0 - k_base).powf(dt_samples);
+        let k_bend = if first_pose { 1.0 } else { 1.0 - (1.0 - k_base).powf(dt_samples) };
         self.bend = [
             self.bend[0] + k_bend * (target[0] - self.bend[0]),
             self.bend[1] + k_bend * (target[1] - self.bend[1]),
@@ -217,8 +213,8 @@ impl StrokeRecord {
         }
         let elong = bend_len.min(1.2);
         let elong_s = elong.min(1.0);
-        let cross = prev_axis[0] * self.axis[1] - prev_axis[1] * self.axis[0];
-        self.turn_bias = (20.0 * cross / dt_samples).clamp(-1.0, 1.0);
+        let cross = if first_pose { 0.0 } else { prev_axis[0] * self.axis[1] - prev_axis[1] * self.axis[0] };
+        self.turn_bias = if dt_samples > 0.0 { (20.0 * cross / dt_samples).clamp(-1.0, 1.0) } else { 0.0 };
 
         let dab_r = (dab.radii[0] * dab.radii[1]).sqrt() / CELL_PIXELS as f32;
         let r_base = if dab_r > 0.0 { dab_r } else { self.r_cells }.max(0.25);
@@ -253,15 +249,11 @@ impl StrokeRecord {
         let bead_reach = rb.max(0.6 * self.r_cells);
         self.last_patch = Some(LastPatch { tip, reach: bead_reach, bend: self.bend, speed, pressure: p, absorbance });
 
-        let force = if speed > 1e-4 {
-            let rf = (rb * lp).sqrt().max(1.0);
-            let f = CoarseForce::from_velocity_step(centre, rf, self.velocity, self.prev_v, dt_samples, Some(MAX_DV_PER_SAMPLE));
-            self.prev_v = Some(self.velocity);
-            Some(f)
-        } else {
-            self.prev_v = None;
-            None
-        };
+        let force = (dt_samples > 0.0).then(|| {
+            CoarseForce::from_velocity(centre, (rb * lp).sqrt(), self.velocity, dt_samples)
+        });
+
+        if let Some(force) = force { self.last_drag = Some(force); }
 
         let shift = (centre[0] - tip[0]).hypot(centre[1] - tip[1]);
         let bump_scale = 1.0 + 0.075 + 0.75 * style.contact.map_or(0.2, |c| c.edge_roughness).max(0.0);
@@ -303,6 +295,10 @@ impl StrokeRecord {
             absorbance,
         };
         Some((gpu_dab, force))
+    }
+
+    fn held_drag(&self) -> Option<CoarseForce> {
+        self.last_drag.map(|pose| CoarseForce::from_velocity(pose.center, pose.radius, [0.; 2], 4.))
     }
 
     pub(crate) fn transport_margin_cells(&self) -> f32 {
@@ -477,10 +473,6 @@ pub(crate) struct WetTarget {
 
 impl WetTarget {
     pub(crate) fn tiles(&self) -> [u32; 2] { tile_grid(self.layer.extent()) }
-    #[cfg(test)]
-    pub(crate) fn has_stroke_velocity(&self, stroke: StrokeId) -> bool {
-        self.strokes.get(&stroke).is_some_and(|s| s.prev_v.is_some())
-    }
     pub(crate) fn open_bead_tiles(&self, stroke: StrokeId, expand_px: f32) -> Vec<[u32; 2]> {
         let Some(rec) = self.strokes.get(&stroke) else { return Vec::new() };
         if rec.dwell_factor() <= 0.0 { return Vec::new(); }
@@ -1004,7 +996,6 @@ impl Wet {
                 wet.momentum = false;
                 wet.clear_coarse_on_resume = false;
                 wet.layer.clear_pending_coarse();
-                for stroke in wet.strokes.values_mut() { stroke.prev_v = None; }
             }
         } else if (est_full == 0 || est_full.saturating_mul(5) <= raw_budget.saturating_mul(4))
             && let Some(wet) = self.target_mut(target)
@@ -1012,7 +1003,6 @@ impl Wet {
             wet.momentum = true;
             wet.clear_coarse_on_resume = true;
             wet.layer.clear_pending_coarse();
-            for stroke in wet.strokes.values_mut() { stroke.prev_v = None; }
         }
     }
     fn decide_due(&mut self, now: web_time::Instant) -> u64 {
@@ -1509,7 +1499,6 @@ impl Wet {
             if has_dabs && momentum && wet.clear_coarse_on_resume {
                 wet.clear_coarse_on_resume = false;
                 wet.layer.clear_coarse_velocity(encoder);
-                for stroke in wet.strokes.values_mut() { stroke.prev_v = None; }
             }
             let grid = wet.tiles();
             let mut allocated = BTreeSet::new();
@@ -1759,6 +1748,7 @@ impl Wet {
                 if !wet.momentum || (step_i == 0 && std::mem::take(&mut wet.coarse_done_this_frame)) {
                     wet.layer.step_lattice(encoder, uploads, tick)?;
                 } else {
+                    wet.layer.coarse.hold_contacts(wet.strokes.values().filter_map(StrokeRecord::held_drag));
                     wet.layer.step(encoder, uploads, tick)?;
                 }
                 wet.stepped += 1;

@@ -1900,9 +1900,9 @@ fn due_contact_tick_runs_coarse_before_inject_while_zero_tick_keeps_same_frame_c
 }
 
 #[test]
-fn a15_forces_are_invariant_to_packet_partitioning_and_coalesced_up_clears_velocity() {
+fn sliding_forces_are_invariant_to_packet_partitioning_and_coalesced_up_closes_the_stroke() {
     let extent = [512, 512];
-    let layer = paint_document(extent, "a15 partitioning");
+    let layer = paint_document(extent, "sliding drag");
     let target = target(&layer);
     let style = wash();
 
@@ -1972,7 +1972,7 @@ fn a15_forces_are_invariant_to_packet_partitioning_and_coalesced_up_clears_veloc
     let max_diff = whole.iter().zip(&split)
         .flat_map(|(a, b)| (0..2).map(move |k| (a[k] - b[k]).abs()))
         .fold(0f32, f32::max);
-    assert!(peak_u > 0.2, "A15 moving dabs must drive coarse velocity: peak={peak_u}");
+    assert!(peak_u > 0.2, "Moving dabs must drive coarse velocity: peak={peak_u}");
     assert!(max_diff < 1e-6, "1x4 and 4x1 packet partitions must produce equal coarse velocity: max_diff={max_diff}");
 
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
@@ -1997,7 +1997,7 @@ fn a15_forces_are_invariant_to_packet_partitioning_and_coalesced_up_clears_veloc
         ..batch(target)
     };
     submit_ready(&mut r, FramePacket { dabs: &dabs[..2], dab_batches: &[append, empty_up], ..packet(layer.scene(), extent) }).unwrap();
-    assert!(!r.wet.target(target).unwrap().has_stroke_velocity(StrokeId(7)), "coalesced empty Up must clear stroke_velocity entry");
+    assert!(!r.wet.target(target).unwrap().strokes.contains_key(&StrokeId(7)), "coalesced empty Up must close the stroke");
 }
 
 #[test]
@@ -2910,7 +2910,9 @@ fn interleaved_aba_down_demotion_preserves_layer_a_forces_level_and_pixels() {
         submit_ready(&mut r, FramePacket { dabs: &[a1], dab_batches: &[ba1], ..packet(doc.scene(), extent) }).unwrap();
         drain_gpu(&mut r, doc.scene(), extent);
         assert!(r.wet.target(ta).unwrap().momentum);
-        assert!(r.wet.target(ta).unwrap().has_stroke_velocity(StrokeId(1)));
+        let stroke_speed = |r: &WgpuRasterizer| r.wet.target(ta).unwrap().strokes[&StrokeId(1)].last_patch.unwrap().speed;
+        let first_speed = stroke_speed(&r);
+        assert!(first_speed > 0.0);
 
         for _ in 0..16 {
             r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
@@ -2926,7 +2928,7 @@ fn interleaved_aba_down_demotion_preserves_layer_a_forces_level_and_pixels() {
             drain_gpu(&mut r, doc.scene(), extent);
             assert!(!r.wet.target(tb).unwrap().momentum, "Down on layer B demotes layer B");
             assert!(r.wet.target(ta).unwrap().momentum, "Down on layer B must keep layer A in full mode");
-            assert!(r.wet.target(ta).unwrap().has_stroke_velocity(StrokeId(1)), "Down on layer B must preserve layer A stroke velocity");
+            assert_eq!(stroke_speed(&r), first_speed, "Down on layer B must preserve layer A stroke speed");
             assert!(r.wet.target(ta).unwrap().layer.coarse_is_moving(), "Down on layer B must preserve layer A queued forces");
         }
 
@@ -3191,16 +3193,12 @@ fn spacing_invariant_a8_force_and_stationary_stop_deceleration() {
 
     let run_flick = |substeps: usize, include_stop: bool| {
         let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        let mut seed = Vec::new();
-        for sy in [192., 256., 320.] {
-            for sx in [128., 224., 320., 400.] {
-                let mut d = blue([sx, sy], 140.);
-                d.flow = 1.0;
-                seed.push(d);
-            }
-        }
+        let mut puddle = blue([256., 256.], 220.);
+        puddle.flow = 1.0;
+        puddle.previous_contact[0] = 1. / 240.;
+        let seed = [puddle; 32];
         let mut seed_style = style.clone();
-        seed_style.diameter = 280.;
+        seed_style.diameter = 440.;
         let seed_batch = DabBatch {
             stroke_id: StrokeId(1),
             first_dab: 0,
@@ -3232,6 +3230,14 @@ fn spacing_invariant_a8_force_and_stationary_stop_deceleration() {
             }
         }
 
+        let mut down = blue([pts[0].0, pts[0].1], 80.);
+        down.flow = 1.;
+        down.contact[0] = 0.7;
+        let mut flick_style = style.clone();
+        flick_style.diameter = 160.;
+        let first = DabBatch { stroke_id: StrokeId(2), stroke_start: true, stroke_end: false,
+            style: flick_style, damage: down.bounds(), ..batch(target) };
+        submit_ready(&mut r, FramePacket { dabs: &[down], dab_batches: &[first], commit_rasters: false, ..packet(layer.scene(), extent) }).unwrap();
         let mut dabs = Vec::new();
         for w in pts.windows(2) {
             let (x0, y0, p0) = w[0];
@@ -3251,10 +3257,10 @@ fn spacing_invariant_a8_force_and_stationary_stop_deceleration() {
                 dabs.push(d);
             }
         }
-        let mut sent = 0u64;
+        let mut sent = 1u64;
         let step_chunk = (4 * substeps).max(4);
         for (idx, chunk) in dabs.chunks(step_chunk).enumerate() {
-            let is_end = sent as usize + chunk.len() == dabs.len();
+            let is_end = sent as usize + chunk.len() == dabs.len() + 1;
             let mut flick_style = style.clone();
             flick_style.diameter = 160.;
             let b = DabBatch {
@@ -3262,6 +3268,7 @@ fn spacing_invariant_a8_force_and_stationary_stop_deceleration() {
                 first_dab: 0,
                 dab_count: chunk.len() as u32,
                 first_stroke_dab: sent,
+                stroke_start: false,
                 stroke_end: is_end,
                 style: flick_style,
                 damage: layer_core::Rect { min: layer_core::Point { x: 0.0, y: 0.0 }, max: layer_core::Point { x: 512.0, y: 512.0 } },
@@ -3302,15 +3309,21 @@ fn spacing_invariant_a8_force_and_stationary_stop_deceleration() {
 
     let (ux_1, uy_1, max_1) = run_flick(1, true);
     let (ux_7, uy_7, max_7) = run_flick(7, true);
-    let (ux_nostop, _, max_nostop) = run_flick(7, false);
-
+    let (moving_x1, moving_y1, _) = run_flick(1, false);
+    let (moving_x7, moving_y7, _) = run_flick(7, false);
     assert!(max_1 > 0.5, "1x flick must drive live coarse flow: max_1={max_1}");
-    let rel_max = (max_7 - max_1).abs() / max_1.max(1e-4);
+    let rel_max = (max_7 - max_1).abs() / max_1;
     assert!(rel_max < 0.25, "7x dense spacing must not overshoot 1x coarse velocity: max_7={max_7} vs max_1={max_1}");
-    assert!(
-        (uy_7 - uy_1).abs() < 0.35 * uy_1.abs().max(1.0) && ux_7 < ux_nostop * 0.85,
-        "stationary stop dabs must brake forward momentum and preserve downward bend: (ux_1={ux_1}, uy_1={uy_1}) (ux_7={ux_7}, uy_7={uy_7}) nostop=({ux_nostop}, {max_nostop})"
-    );
+
+    let cross = ux_1 * uy_7 - uy_1 * ux_7;
+    let dot = ux_1 * ux_7 + uy_1 * uy_7;
+    let angle = cross.atan2(dot).to_degrees().abs();
+    assert!(ux_1 > 0.0 && ux_7 > 0.0 && uy_1 < 0.0 && uy_7 < 0.0 && angle < 1.0,
+        "flick headings differ by {angle} degrees: ({ux_1}, {uy_1}) vs ({ux_7}, {uy_7})");
+    for (stopped, moving) in [(ux_1.hypot(uy_1), moving_x1.hypot(moving_y1)),
+                              (ux_7.hypot(uy_7), moving_x7.hypot(moving_y7))] {
+        assert!(stopped < 0.85 * moving, "stationary tip must brake the wash: {moving} -> {stopped}");
+    }
 }
 
 #[test]

@@ -19,11 +19,8 @@ const FORCE_STRIDE: u64 = 32;
 const FORCES_BYTES: u64 = MAX_FORCES as u64 * FORCE_STRIDE;
 const COARSE_SLOT_BYTES: u64 = 16;
 pub(crate) const TILE_SUMS_ROW_BYTES: u64 = (super::ATLAS_SLOTS * 32) as u64;
-pub(crate) const MAX_DV_PER_SAMPLE: f32 = 0.18;
-pub(crate) const MAX_KICK_RADIUS: f32 = 31.0;
 const SAMPLES_PER_TICK: f32 = 4.0;
 const FORCE_BETA: f32 = 0.7;
-const FORCE_INWARD: f32 = 3.0;
 const FORCE_DRAG: f32 = 0.5;
 const JACOBI_ITERS: usize = 12;
 
@@ -41,44 +38,10 @@ pub(crate) struct CoarseForce {
 }
 
 impl CoarseForce {
-    #[cfg(test)]
-    pub(crate) fn from_velocity(
-        center: [f32; 2],
-        radius: f32,
-        v: [f32; 2],
-        prev_v: Option<[f32; 2]>,
-        dv_cap: Option<f32>,
-    ) -> Self {
-        Self::from_velocity_step(center, radius, v, prev_v, 1.0, dv_cap)
-    }
-
-    pub(crate) fn from_velocity_step(
-        center: [f32; 2],
-        radius: f32,
-        v: [f32; 2],
-        prev_v: Option<[f32; 2]>,
-        dt_samples: f32,
-        dv_cap: Option<f32>,
-    ) -> Self {
-        let rf = radius.max(1.0);
-        let dt = dt_samples.clamp(0.01, 4.0);
-        let prev = prev_v.unwrap_or(v);
-        let mut dv = [(v[0] - prev[0]) / dt, (v[1] - prev[1]) / dt];
-        if let Some(cap) = dv_cap {
-            let mag = (dv[0] * dv[0] + dv[1] * dv[1]).sqrt();
-            if mag > cap && mag > 1e-9 {
-                let s = cap / mag;
-                dv[0] *= s;
-                dv[1] *= s;
-            }
-        }
-        let r_kick = rf.min(MAX_KICK_RADIUS);
-        let goal = [
-            FORCE_BETA * SAMPLES_PER_TICK * v[0] + FORCE_INWARD * r_kick * SAMPLES_PER_TICK * dv[0],
-            FORCE_BETA * SAMPLES_PER_TICK * v[1] + FORCE_INWARD * r_kick * SAMPLES_PER_TICK * dv[1],
-        ];
-        let drag = 1.0 - (1.0 - FORCE_DRAG).powf(dt);
-        Self { center, radius: rf, drag, goal }
+    pub(crate) fn from_velocity(center: [f32; 2], radius: f32, velocity: [f32; 2], dt_samples: f32) -> Self {
+        let goal = velocity.map(|v| FORCE_BETA * SAMPLES_PER_TICK * v);
+        let drag = 1.0 - (1.0 - FORCE_DRAG).powf(dt_samples.clamp(0.01, 4.0));
+        Self { center, radius: radius.max(1.0), drag, goal }
     }
 
     fn words(&self) -> [u32; 8] {
@@ -372,6 +335,7 @@ const COARSE_ENTRIES: [(&str, &[CBinding]); 23] = [
             CBinding::FineSlots,
             CBinding::Dispatch,
             CBinding::StatsRo,
+            CBinding::StateIn,
             CBinding::FluxBIn,
             CBinding::FluxAOut,
             CBinding::F16StateIn,
@@ -388,6 +352,7 @@ const COARSE_ENTRIES: [(&str, &[CBinding]); 23] = [
             CBinding::Dispatch,
             CBinding::StatsRo,
             CBinding::LinkIn,
+            CBinding::StateIn,
             CBinding::FluxBIn,
             CBinding::FluxAOut,
             CBinding::F16StateIn,
@@ -746,11 +711,17 @@ impl CoarseState {
     }
 
     pub(crate) fn push_forces(&mut self, forces: &[CoarseForce]) {
-        if forces.is_empty() {
+        if forces.is_empty() || (!self.moving && forces.iter().all(|force| force.goal == [0.; 2])) {
             return;
         }
         self.pending_forces.extend_from_slice(forces);
         self.moving = true;
+    }
+
+    pub(crate) fn hold_contacts(&mut self, contacts: impl Iterator<Item = CoarseForce>) {
+        if self.moving && self.pending_forces.is_empty() {
+            self.pending_forces.extend(contacts);
+        }
     }
 
     pub(crate) fn has_work(&self) -> bool {
@@ -911,7 +882,7 @@ impl CoarseState {
             let count = resident.counts[chunk];
             let g = bind(device, pipelines, CoarseEntry::CarryMcFast, &[
                 self.cparams.as_entire_binding(), fine_slots.as_entire_binding(), resident.buffers[chunk].as_entire_binding(),
-                self.carry_stats.as_entire_binding(), flux_b.resource(), flux_a.resource(),
+                self.carry_stats.as_entire_binding(), cur.state.resource(), flux_b.resource(), flux_a.resource(),
                 carry_f16[0].resource(), carry_f16[2].resource(), samp.clone(),
             ]);
             run(encoder, CoarseEntry::CarryMcFast, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
@@ -921,7 +892,7 @@ impl CoarseState {
             let g = bind(device, pipelines, CoarseEntry::CarryMcHw, &[
                 self.cparams.as_entire_binding(), self.fine_grid.as_entire_binding(), fine_slots.as_entire_binding(),
                 resident.buffers[chunk].as_entire_binding(), self.carry_stats.as_entire_binding(), link.resource(),
-                flux_b.resource(), flux_a.resource(), carry_f16[0].resource(), carry_f16[2].resource(), samp.clone(),
+                cur.state.resource(), flux_b.resource(), flux_a.resource(), carry_f16[0].resource(), carry_f16[2].resource(), samp.clone(),
             ]);
             run(encoder, CoarseEntry::CarryMcHw, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
         }
@@ -1072,14 +1043,14 @@ impl CoarseState {
             let count = resident.counts[chunk];
             let g = bind(device, pipelines, CoarseEntry::CarryMcFast, &[
                 self.cparams.as_entire_binding(), fine_slots.as_entire_binding(), resident.buffers[chunk].as_entire_binding(),
-                self.carry_stats.as_entire_binding(), flux_b.resource(), flux_a.resource(),
+                self.carry_stats.as_entire_binding(), cur.state.resource(), flux_b.resource(), flux_a.resource(),
                 carry_f16[0].resource(), carry_f16[2].resource(), samp.clone(),
             ]);
             run(encoder, CoarseEntry::CarryMcFast, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
             let g = bind(device, pipelines, CoarseEntry::CarryMcHw, &[
                 self.cparams.as_entire_binding(), self.fine_grid.as_entire_binding(), fine_slots.as_entire_binding(),
                 resident.buffers[chunk].as_entire_binding(), self.carry_stats.as_entire_binding(), link.resource(),
-                flux_b.resource(), flux_a.resource(), carry_f16[0].resource(), carry_f16[2].resource(), samp.clone(),
+                cur.state.resource(), flux_b.resource(), flux_a.resource(), carry_f16[0].resource(), carry_f16[2].resource(), samp.clone(),
             ]);
             run(encoder, CoarseEntry::CarryMcHw, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
         }
@@ -1728,7 +1699,7 @@ impl CoarseState {
 
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
-            let g = self.cached(CoarseEntry::CarryMcFast, 0, 0, chunk, |s| {
+            let g = self.cached(CoarseEntry::CarryMcFast, fine_parity, 0, chunk, |s| {
                 bind(
                     device,
                     pipelines,
@@ -1738,6 +1709,7 @@ impl CoarseState {
                         fine_slots.as_entire_binding(),
                         resident.buffers[chunk].as_entire_binding(),
                         s.carry_stats.as_entire_binding(),
+                        cur.state.resource(),
                         flux_b.resource(),
                         flux_a.resource(),
                         carry_f16[0].resource(),
@@ -1751,7 +1723,7 @@ impl CoarseState {
 
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
-            let g = self.cached(CoarseEntry::CarryMcHw, 0, 0, chunk, |s| {
+            let g = self.cached(CoarseEntry::CarryMcHw, fine_parity, 0, chunk, |s| {
                 bind(
                     device,
                     pipelines,
@@ -1763,6 +1735,7 @@ impl CoarseState {
                         resident.buffers[chunk].as_entire_binding(),
                         s.carry_stats.as_entire_binding(),
                         link.resource(),
+                        cur.state.resource(),
                         flux_b.resource(),
                         flux_a.resource(),
                         carry_f16[0].resource(),

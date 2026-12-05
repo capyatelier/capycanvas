@@ -12,7 +12,7 @@ mod frame_tests;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use coarse::{CoarseForce, MAX_DV_PER_SAMPLE};
+pub(crate) use coarse::CoarseForce;
 pub(crate) use frame::Legacy;
 pub(crate) use timeline::{Tick, Timeline};
 pub(crate) use wet::{simulated, simulates, Lease, Op, Plan, Timing, Wet};
@@ -25,8 +25,8 @@ const PITCH: u32 = SLOT_CELLS + 2;
 const DISPATCH_SLOTS: usize = 4096;
 const DISPATCH_BYTES: usize = DISPATCH_SLOTS * 4;
 const BRUSH_SLOTS: u32 = 8;
-pub(crate) const BRUSH_RECORD_STRIDE: u64 = 288;
-const BRUSH_DELTA_STRIDE: u64 = 128;
+pub(crate) const BRUSH_RECORD_STRIDE: u64 = 320;
+const BRUSH_DELTA_STRIDE: u64 = 13 * 10 * 4;
 const BRUSH_RECORD_BYTES: u64 = BRUSH_SLOTS as u64 * BRUSH_RECORD_STRIDE;
 const BRUSH_DELTA_BYTES: u64 = BRUSH_SLOTS as u64 * BRUSH_DELTA_STRIDE;
 const BEAD_RESULT_BYTES: u64 = 32;

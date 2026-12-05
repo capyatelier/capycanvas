@@ -24,6 +24,10 @@ const CONFINE_CAP: f32 = 0.6;
 const COARSE_NU: f32 = 0.05;
 const TAU_REF: f32 = 1.5;
 const TAU_MAX: f32 = 1.0;
+const TICK_SECONDS: f32 = 1.0 / 60.0;
+const COARSE_CELL_MM: f32 = 1.69;
+const FILM_DEPTH_MM: f32 = 2.1;
+const GRAVITY_MM_S2: f32 = 9810.0;
 const MOM_FILM: f32 = 0.3;
 const TEA_K: f32 = 1.0;
 const MAX_COARSE_U: f32 = 64.0;
@@ -518,7 +522,7 @@ fn fast_uv(index: u32, p_local: vec2<f32>, inv_dim: vec2<f32>) -> vec2<f32> {
     return (vec2<f32>(carry_padded(s)) + loc + vec2<f32>(0.5)) * inv_dim;
 }
 
-fn fast_gather_uv(index: u32, p_local: vec2<f32>, inv_dim: vec2<f32>) -> vec2<f32> {
+fn fast_donor_origin(index: u32, p_local: vec2<f32>) -> vec2<i32> {
     let i0 = vec2<i32>(floor(p_local));
     let td = vec2<i32>(
         select(0, select(1, -1, i0.x < 0), i0.x < 0 || i0.x >= SLOT),
@@ -526,7 +530,7 @@ fn fast_gather_uv(index: u32, p_local: vec2<f32>, inv_dim: vec2<f32>) -> vec2<f3
     );
     let s = select(fine_neighbour(index, td), index, td.x == 0 && td.y == 0);
     let loc = i0 - td * SLOT;
-    return (vec2<f32>(carry_padded(s) + loc) + vec2<f32>(1.0)) * inv_dim;
+    return fine_padded(s) + loc;
 }
 
 fn bilerp_f16_a_open(pos: vec2<f32>, anchor: vec2<i32>, inv_dim: vec2<f32>) -> vec4<f32> {
@@ -621,65 +625,41 @@ fn bilerp_f16_b_open(pos: vec2<f32>, anchor: vec2<i32>, inv_dim: vec2<f32>) -> v
 
 struct Extrema { lo: vec4<f32>, hi: vec4<f32> }
 
-fn gather_extrema_w_open(pos: vec2<f32>, anchor: vec2<i32>, inv_dim: vec2<f32>) -> vec2<f32> {
-    let hi_c = vec2<f32>(max(cparams.doc_cells - vec2<i32>(1), vec2<i32>(0)));
-    let sp = clamp(pos, vec2<f32>(0.0), hi_c);
-    let i0 = vec2<i32>(floor(sp));
-    let b = box_is_open(i0);
-    if b.x != 0u {
-        let loc = i0 - (i0 / SLOT) * SLOT;
-        let uv = (vec2<f32>(carry_padded(b.y) + loc) + vec2<f32>(1.0)) * inv_dim;
-        let g = textureGather(0, f16_state_in, linear_sampler, uv);
-        return vec2<f32>(min(min(g.x, g.y), min(g.z, g.w)), max(max(g.x, g.y), max(g.z, g.w)));
-    }
-    let c0 = min(i0, max(cparams.doc_cells - vec2<i32>(2), vec2<i32>(0)));
-    let c1 = min(c0 + vec2<i32>(1), max(cparams.doc_cells - vec2<i32>(1), vec2<i32>(0)));
-    let mask = quad_mask(c0, c1, anchor);
-    var lo = 1e30;
-    var hi = -1e30;
-    if (mask & 1u) != 0u { let l = lookup_carry(c0); if l.inside { let v = textureLoad(f16_state_in, l.at, 0).x; lo = min(lo, v); hi = max(hi, v); } }
-    if (mask & 2u) != 0u { let l = lookup_carry(vec2<i32>(c1.x, c0.y)); if l.inside { let v = textureLoad(f16_state_in, l.at, 0).x; lo = min(lo, v); hi = max(hi, v); } }
-    if (mask & 4u) != 0u { let l = lookup_carry(vec2<i32>(c0.x, c1.y)); if l.inside { let v = textureLoad(f16_state_in, l.at, 0).x; lo = min(lo, v); hi = max(hi, v); } }
-    if (mask & 8u) != 0u { let l = lookup_carry(c1); if l.inside { let v = textureLoad(f16_state_in, l.at, 0).x; lo = min(lo, v); hi = max(hi, v); } }
-    if lo > hi {
-        let la = lookup_carry(anchor);
-        let v = select(0.0, textureLoad(f16_state_in, la.at, 0).x, la.inside);
-        return vec2<f32>(v, v);
-    }
-    return vec2<f32>(lo, hi);
+fn donor_extrema(at: vec2<i32>) -> Extrema {
+    let a = textureLoad(state_in, at, 0);
+    let b = textureLoad(state_in, at + vec2<i32>(1, 0), 0);
+    let c = textureLoad(state_in, at + vec2<i32>(0, 1), 0);
+    let d = textureLoad(state_in, at + vec2<i32>(1), 0);
+    return Extrema(min(min(a, b), min(c, d)), max(max(a, b), max(c, d)));
 }
 
-fn gather_extrema_rgb_open(pos: vec2<f32>, anchor: vec2<i32>, inv_dim: vec2<f32>) -> Extrema {
-    let hi_c = vec2<f32>(max(cparams.doc_cells - vec2<i32>(1), vec2<i32>(0)));
-    let sp = clamp(pos, vec2<f32>(0.0), hi_c);
-    let i0 = vec2<i32>(floor(sp));
-    let b = box_is_open(i0);
-    if b.x != 0u {
-        let loc = i0 - (i0 / SLOT) * SLOT;
-        let uv = (vec2<f32>(carry_padded(b.y) + loc) + vec2<f32>(1.0)) * inv_dim;
-        let g1 = textureGather(1, f16_state_in, linear_sampler, uv);
-        let g2 = textureGather(2, f16_state_in, linear_sampler, uv);
-        let g3 = textureGather(3, f16_state_in, linear_sampler, uv);
-        return Extrema(
-            vec4<f32>(0.0, min(min(g1.x, g1.y), min(g1.z, g1.w)), min(min(g2.x, g2.y), min(g2.z, g2.w)), min(min(g3.x, g3.y), min(g3.z, g3.w))),
-            vec4<f32>(0.0, max(max(g1.x, g1.y), max(g1.z, g1.w)), max(max(g2.x, g2.y), max(g2.z, g2.w)), max(max(g3.x, g3.y), max(g3.z, g3.w))),
-        );
+fn open_donor_extrema(pos: vec2<f32>, anchor: vec2<i32>) -> Extrema {
+    let last = max(cparams.doc_cells - vec2<i32>(1), vec2<i32>(0));
+    let i0 = vec2<i32>(floor(clamp(pos, vec2<f32>(0.0), vec2<f32>(last))));
+    let open_box = box_is_open(i0);
+    if open_box.x != 0u { return donor_extrema(fine_padded(open_box.y) + i0 % SLOT); }
+    let lo = min(i0, max(last - vec2<i32>(1), vec2<i32>(0)));
+    let hi = min(lo + vec2<i32>(1), last);
+    let mask = quad_mask(lo, hi, anchor);
+    let anchor_at = lookup_fine(anchor);
+    let v = textureLoad(state_in, anchor_at.at, 0);
+    var bounds = Extrema(v, v);
+    for (var i = 0u; i < 4u; i += 1u) {
+        if (mask & (1u << i)) != 0u {
+            let loc = lookup_fine(select(lo, hi, vec2<bool>((i & 1u) != 0u, (i & 2u) != 0u)));
+            if loc.inside {
+                let value = textureLoad(state_in, loc.at, 0);
+                bounds.lo = min(bounds.lo, value);
+                bounds.hi = max(bounds.hi, value);
+            }
+        }
     }
-    let c0 = min(i0, max(cparams.doc_cells - vec2<i32>(2), vec2<i32>(0)));
-    let c1 = min(c0 + vec2<i32>(1), max(cparams.doc_cells - vec2<i32>(1), vec2<i32>(0)));
-    let mask = quad_mask(c0, c1, anchor);
-    var lo = vec3<f32>(1e30);
-    var hi = vec3<f32>(-1e30);
-    if (mask & 1u) != 0u { let l = lookup_carry(c0); if l.inside { let v = textureLoad(f16_state_in, l.at, 0).yzw; lo = min(lo, v); hi = max(hi, v); } }
-    if (mask & 2u) != 0u { let l = lookup_carry(vec2<i32>(c1.x, c0.y)); if l.inside { let v = textureLoad(f16_state_in, l.at, 0).yzw; lo = min(lo, v); hi = max(hi, v); } }
-    if (mask & 4u) != 0u { let l = lookup_carry(vec2<i32>(c0.x, c1.y)); if l.inside { let v = textureLoad(f16_state_in, l.at, 0).yzw; lo = min(lo, v); hi = max(hi, v); } }
-    if (mask & 8u) != 0u { let l = lookup_carry(c1); if l.inside { let v = textureLoad(f16_state_in, l.at, 0).yzw; lo = min(lo, v); hi = max(hi, v); } }
-    if lo.x > hi.x {
-        let la = lookup_carry(anchor);
-        let v = select(vec3<f32>(0.0), textureLoad(f16_state_in, la.at, 0).yzw, la.inside);
-        return Extrema(vec4<f32>(0.0, v), vec4<f32>(0.0, v));
-    }
-    return Extrema(vec4<f32>(0.0, lo), vec4<f32>(0.0, hi));
+    return bounds;
+}
+
+fn limited_transport(current: vec4<f32>, original: vec4<f32>, forward: vec4<f32>, reverse: vec4<f32>, water: Extrema, pigment: Extrema) -> vec4<f32> {
+    let delta = (forward - original) + 0.5 * (original - reverse);
+    return clamp(current + delta, vec4<f32>(water.lo.x, pigment.lo.yzw), vec4<f32>(water.hi.x, pigment.hi.yzw));
 }
 
 @compute @workgroup_size(64, 1)
@@ -798,6 +778,10 @@ fn coarse_apply_forces(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(u_out, out_at, vec4<f32>(u, 0.0, 0.0));
 }
 
+fn friction_time(film: f32) -> f32 {
+    return min(TAU_REF * film * film, TAU_MAX);
+}
+
 @compute @workgroup_size(8, 8)
 fn coarse_advect_friction(@builtin(global_invocation_id) id: vec3<u32>) {
     let cs = coarse_slots[id.z];
@@ -815,7 +799,7 @@ fn coarse_advect_friction(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     var u = bilerp_u(vec2<f32>(c) - u0 / f32(COARSE_F));
-    let tau = min(TAU_REF * m.z * m.z, TAU_MAX);
+    let tau = friction_time(m.z);
     u *= exp(-1.0 / max(60.0 * tau, 1e-3));
     textureStore(u_out, out_at, vec4<f32>(u, 0.0, 0.0));
 }
@@ -899,13 +883,17 @@ fn coarse_div(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(u_out, out_at, vec4<f32>(0.0));
         return;
     }
-    let live = textureLoad(meta_in, out_at, 0).y;
+    let film_mask = textureLoad(meta_in, out_at, 0);
+    let tau = friction_time(film_mask.z);
+    let depth_mm = FILM_DEPTH_MM * film_mask.z;
+    let length_sq = GRAVITY_MM_S2 * depth_mm * TICK_SECONDS * TICK_SECONDS * (tau / (tau + TICK_SECONDS));
+    let weight = film_mask.y * length_sq / (4.0 * length_sq + COARSE_CELL_MM * COARSE_CELL_MM);
     let ue = load_u_zero(c + vec2<i32>(1, 0)).x;
     let uw = load_u_zero(c + vec2<i32>(-1, 0)).x;
     let vs = load_u_zero(c + vec2<i32>(0, 1)).y;
     let vn = load_u_zero(c + vec2<i32>(0, -1)).y;
     let div = 0.5 * ((ue - uw) + (vs - vn));
-    textureStore(u_out, out_at, vec4<f32>(div, live, 0.0, 0.0));
+    textureStore(u_out, out_at, vec4<f32>(div, weight, 0.0, 0.0));
 }
 
 @compute @workgroup_size(8, 8)
@@ -922,7 +910,7 @@ fn coarse_jacobi(@builtin(global_invocation_id) id: vec3<u32>) {
     let dl = textureLoad(u_aux_in, out_at, 0).xy;
     let nb = (load_q(c + vec2<i32>(1, 0)) + load_q(c + vec2<i32>(-1, 0)))
         + (load_q(c + vec2<i32>(0, 1)) + load_q(c + vec2<i32>(0, -1)));
-    let q = (nb - dl.x) * 0.25 * dl.y;
+    let q = (nb - dl.x) * dl.y;
     textureStore(q_out, out_at, vec4<f32>(q, 0.0, 0.0, 0.0));
 }
 
@@ -1201,18 +1189,9 @@ fn carry_mc_fast(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgrou
     let orig = textureLoad(f16_state_in, cat, 0);
     let w_rev = textureSampleLevel(f16_b_in, linear_sampler, fast_uv(index, rev_w, inv_dim), 0.0).x;
     let s_rev = textureSampleLevel(f16_b_in, linear_sampler, fast_uv(index, rev_s, inv_dim), 0.0).yzw;
-    let gw = textureGather(0, f16_state_in, linear_sampler, fast_gather_uv(index, src, inv_dim));
-    let w_lo = min(min(gw.x, gw.y), min(gw.z, gw.w));
-    let w_hi = max(max(gw.x, gw.y), max(gw.z, gw.w));
-    let t_uv = fast_gather_uv(index, tsrc, inv_dim);
-    let g1 = textureGather(1, f16_state_in, linear_sampler, t_uv);
-    let g2 = textureGather(2, f16_state_in, linear_sampler, t_uv);
-    let g3 = textureGather(3, f16_state_in, linear_sampler, t_uv);
-    let s_lo = vec3<f32>(min(min(g1.x, g1.y), min(g1.z, g1.w)), min(min(g2.x, g2.y), min(g2.z, g2.w)), min(min(g3.x, g3.y), min(g3.z, g3.w)));
-    let s_hi = vec3<f32>(max(max(g1.x, g1.y), max(g1.z, g1.w)), max(max(g2.x, g2.y), max(g2.z, g2.w)), max(max(g3.x, g3.y), max(g3.z, g3.w)));
-    let w_mc = max(clamp(f1.x + 0.5 * (orig.x - w_rev), w_lo, w_hi), 0.0);
-    let s_mc = max(clamp(f1.yzw + 0.5 * (orig.yzw - s_rev), s_lo, s_hi), vec3<f32>(0.0));
-    textureStore(flux_a_out, at, bitcast<vec4<u32>>(vec4<f32>(w_mc, s_mc)));
+    let transported = limited_transport(textureLoad(state_in, at, 0), orig, f1, vec4<f32>(w_rev, s_rev),
+        donor_extrema(fast_donor_origin(index, src)), donor_extrema(fast_donor_origin(index, tsrc)));
+    textureStore(flux_a_out, at, bitcast<vec4<u32>>(transported));
 }
 
 @compute @workgroup_size(8, 8)
@@ -1239,11 +1218,9 @@ fn carry_mc_hw(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_
     let orig = textureLoad(f16_state_in, cat, 0);
     let w_rev = bilerp_f16_b_open(rev_w.pos, rev_w.anchor, inv_dim).x;
     let s_rev = bilerp_f16_b_open(rev_s.pos, rev_s.anchor, inv_dim).yzw;
-    let bw = gather_extrema_w_open(src.pos, src.anchor, inv_dim);
-    let bs = gather_extrema_rgb_open(tsrc.pos, tsrc.anchor, inv_dim);
-    let w_mc = max(clamp(f1.x + 0.5 * (orig.x - w_rev), bw.x, bw.y), 0.0);
-    let s_mc = max(clamp(f1.yzw + 0.5 * (orig.yzw - s_rev), bs.lo.yzw, bs.hi.yzw), vec3<f32>(0.0));
-    textureStore(flux_a_out, at, bitcast<vec4<u32>>(vec4<f32>(w_mc, s_mc)));
+    let transported = limited_transport(textureLoad(state_in, at, 0), orig, f1, vec4<f32>(w_rev, s_rev),
+        open_donor_extrema(src.pos, src.anchor), open_donor_extrema(tsrc.pos, tsrc.anchor));
+    textureStore(flux_a_out, at, bitcast<vec4<u32>>(transported));
 }
 
 var<workgroup> wg_sum_b: array<vec3<f32>, 64>;
