@@ -69,7 +69,7 @@ impl BrushSettingsSection {
     fn of_setting(id: &str, group_id: &str) -> Self {
         match id {
             "size" | "hardness" | "roundness" | "squash_direction" | "angle" | "angle_follow"
-            | "size_jitter" | "rotation_jitter" | "flip_x" | "flip_y" | "initial_direction" | "tilt_gradation" => return Self::Tip,
+            | "watercolor_tip" | "size_jitter" | "rotation_jitter" | "flip_x" | "flip_y" | "initial_direction" | "tilt_gradation" => return Self::Tip,
             "flow" | "strength" | "spacing" | "spacing_jitter" | "count" | "count_jitter"
             | "scatter_along" | "scatter_across" | "scatter_radial" | "scatter_bias" | "timed_emission" => return Self::Stroke,
             "secondary_color" | "stamp_hue_jitter" | "stamp_saturation_jitter" | "stamp_lightness_jitter"
@@ -431,6 +431,7 @@ pub(crate) fn rebase_brush_for_type(source: &BrushSnapshot, target: BrushType) -
     }
     if target == BrushType::Stamp {
         out.shape = source.shape;
+        out.shape.watercolor_tip = layer_core::WatercolorTip::Round;
         out.path = source.path;
         if source.is_stamp() {
             out.tip = source.tip.clone();
@@ -1884,6 +1885,8 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "roundness" => &["aspect", "thickness", "ratio", "flatness", "ellipse"],
         "squash_direction" => &["aspect", "vertical", "horizontal", "thickness"],
         "angle_follow" => &["rotation", "direction", "azimuth", "tilt", "twist", "barrel"],
+        "watercolor_tip" => &["shape", "tip", "round", "flat", "mop", "rigger", "filbert", "watercolor"],
+        "watercolor_character" => &["character", "bristle", "blot", "texture", "watercolor"],
         "size_jitter" => &["jitter", "random size"],
         "rotation_jitter" => &["jitter", "random angle", "angle jitter"],
         "flip_x" => &["mirror", "horizontal", "random flip"],

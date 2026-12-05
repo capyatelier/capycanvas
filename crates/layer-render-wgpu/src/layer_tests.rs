@@ -306,6 +306,7 @@ pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
         alpha_locked: false,
         selection: None,
         tip: brush.tip,
+        watercolor_tip: brush.shape.watercolor_tip,
         mode: if preset == layer_core::DefaultBrushPreset::Eraser {
             DabMode::Erase
         } else {

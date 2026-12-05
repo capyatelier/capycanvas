@@ -498,7 +498,7 @@ fn a_direct_prediction_beside_saved_pigment_shows_the_pigment_and_edge_the_commi
     ink.center = Point { x: 40., y: 128. };
     ink.radii = [12.; 2];
     let mut stroke = batch(target(&layer));
-    stroke.style = DabStyle { execution: layer_core::BrushExecution::Dry, ..DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush) };
+    stroke.style = DabStyle { execution: layer_core::BrushExecution::Dry, contact: None, ..DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush) };
     stroke.damage = ink.bounds();
     assert!(stroke.style.is_stamp(), "the prediction paints only its contribution");
     let mut preview = stroke.clone();

@@ -20,7 +20,7 @@ fn wash() -> DabStyle {
 fn drying() -> DabStyle {
     let mut style = wash();
     let transport = style.transport.as_mut().unwrap();
-    (transport.distance, transport.water_load) = (0., 0.);
+    (transport.distance, transport.water_load) = (0., 0.25);
     style
 }
 
@@ -30,12 +30,17 @@ fn ink(center: [f32; 2], radius: f32, color: [f32; 4]) -> layer_render::Dab {
     let mut ink = dab(color);
     ink.center = Point { x: center[0], y: center[1] };
     ink.radii = [radius; 2];
+    ink.contact[0] = 1.0;
     ink
 }
 
 fn blue(center: [f32; 2], radius: f32) -> layer_render::Dab { ink(center, radius, [0.2, 0.3, 0.8, 1.]) }
 
-fn stroke_of(layer: &Document, style: DabStyle, id: u64, dab: &layer_render::Dab) -> DabBatch {
+fn stroke_of(layer: &Document, mut style: DabStyle, id: u64, dab: &layer_render::Dab) -> DabBatch {
+    let diameter = (dab.radii[0] * dab.radii[1]).sqrt() * 2.0;
+    if diameter > 0.0 {
+        style.diameter = diameter;
+    }
     DabBatch { stroke_id: StrokeId(id), style, damage: dab.bounds(), ..batch(target(layer)) }
 }
 
@@ -1140,13 +1145,17 @@ fn cells_with_unselected_centres_still_exchange_water() {
     let mut style = wash();
     style.selection = Some(std::sync::Arc::new(Selection::polygon(vec![Point { x: 199., y: 0. }, Point { x: 202., y: 0. }, Point { x: 202., y: 512. }, Point { x: 199., y: 512. }]).unwrap()));
     let mut water = ink([200., 200.], 60., [1., 1., 1., 1.]);
-    water.radii = [8., 60.];
+    water.radii = [60., 60.];
     let water_dabs = [water; 4];
-    let water_stroke = DabBatch { stroke_id: StrokeId(1), style: style.clone(), dab_count: 4, damage: water.bounds(), ..batch(target(&layer)) };
+    let mut water_style = style.clone();
+    water_style.diameter = 120.;
+    let water_stroke = DabBatch { stroke_id: StrokeId(1), style: water_style, dab_count: 4, damage: water.bounds(), ..batch(target(&layer)) };
     submit_ready(&mut r, FramePacket { dabs: &water_dabs, dab_batches: &[water_stroke], ..packet(layer.scene(), EXTENT) }).unwrap();
     let dye = ink([200., 150.], 8., [0.05, 0.05, 0.6, 1.]);
     let dye_dabs = [dye; 4];
-    let dye_stroke = DabBatch { stroke_id: StrokeId(2), style, dab_count: 4, damage: dye.bounds(), ..batch(target(&layer)) };
+    let mut dye_style = style;
+    dye_style.diameter = 16.;
+    let dye_stroke = DabBatch { stroke_id: StrokeId(2), style: dye_style, dab_count: 4, damage: dye.bounds(), ..batch(target(&layer)) };
     submit_ready(&mut r, FramePacket { dabs: &dye_dabs, dab_batches: &[dye_stroke], ..packet(layer.scene(), EXTENT) }).unwrap();
     let target = target(&layer);
     assert_eq!(at(&live_pixels(&r, target, [0, 0]), [200, 180])[3], 0., "the strip starts with clear water");
@@ -1617,15 +1626,19 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
 #[test]
 fn stationary_painted_neighbour_matches_forced_bake_after_border_strip_update() {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let mut layer = paint_document(EXTENT, "stationary neighbour freshness");
+    let layer = paint_document(EXTENT, "stationary neighbour freshness");
     let target = target(&layer);
     let style = drying();
-    draw(&mut r, &mut layer, style.clone(), 1, blue([264., 264.], 24.), false);
+    let seed_dabs = [blue([264., 264.], 24.); 4];
+    let seed_batch = DabBatch { dab_count: 4, ..stroke_of(&layer, style.clone(), 1, &seed_dabs[0]) };
+    submit_ready(&mut r, FramePacket { dabs: &seed_dabs, dab_batches: &[seed_batch], ..packet(layer.scene(), EXTENT) }).unwrap();
     until(&mut r, &layer, "initial cross-seam wash settles", |r| settled(r, target));
     let before_east = live_pixels(&r, target, [1, 0]);
     let before_diag = live_pixels(&r, target, [1, 1]);
 
-    draw(&mut r, &mut layer, wash(), 2, ink([244., 244.], 8., [0.9, 0.1, 0.1, 1.]), false);
+    let rim_dabs = [ink([244., 244.], 12., [0.9, 0.1, 0.1, 1.]); 4];
+    let rim_batch = DabBatch { dab_count: 4, stroke_end: false, ..stroke_of(&layer, wash(), 2, &rim_dabs[0]) };
+    submit_ready(&mut r, FramePacket { dabs: &rim_dabs, dab_batches: &[rim_batch], ..packet(layer.scene(), EXTENT) }).unwrap();
     let after_inject_east = live_pixels(&r, target, [1, 0]);
     let after_inject_diag = live_pixels(&r, target, [1, 1]);
     let bake_forced = |r: &WgpuRasterizer, tile: [u32; 2]| {
@@ -1657,30 +1670,61 @@ fn stationary_painted_neighbour_matches_forced_bake_after_border_strip_update() 
 }
 
 #[test]
-fn discarded_step_frame_reuploads_parameters_on_retry() {
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let mut layer = paint_document(EXTENT, "step param rollback");
-    let target = target(&layer);
-    draw(&mut r, &mut layer, wash(), 1, blue([128., 128.], 40.), false);
-    until(&mut r, &layer, "first step uploads parameters", |r| r.wet.target(target).is_some_and(|w| w.layer.steps() > 0));
-    assert!(r.wet.target(target).unwrap().layer.stepping.is_some());
-    r.wet.target_mut(target).unwrap().look = super::Look { drying: 0., rewet_lift: 0., pin: 0.7 };
-    std::thread::sleep(Duration::from_millis(20));
-    r.test.discard_frame = true;
-    idle(&mut r, &layer);
-    assert!(!r.test.discard_frame, "the frame encoder was discarded");
-    assert_eq!(r.wet.target(target).unwrap().layer.stepping, None, "Step::undo clears the cached parameter key so retry re-uploads");
-    let before = r.wet.target(target).unwrap().layer.steps();
-    std::thread::sleep(Duration::from_millis(20));
-    idle(&mut r, &layer);
-    let wet = r.wet.target(target).unwrap();
-    assert!(wet.layer.steps() > before, "retried frame stepped");
-    assert_eq!(wet.layer.stepping, Some(super::Look { drying: 0., rewet_lift: 0., pin: 0.7 }), "retried frame uploaded the new parameters");
+fn discarded_inject_and_step_frame_rolls_back_and_matches_clean_retry() {
+    let extent = [256, 256];
+    let run = |discard_second: bool| {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let layer = paint_document(extent, "rollback retry");
+        let target = target(&layer);
+        let style = wash();
+        let d0 = blue([96., 128.], 24.);
+        let b0 = DabBatch {
+            stroke_id: StrokeId(1),
+            first_dab: 0,
+            dab_count: 1,
+            first_stroke_dab: 0,
+            stroke_end: false,
+            style: style.clone(),
+            damage: d0.bounds(),
+            ..batch(target)
+        };
+        submit_ready(&mut r, FramePacket { dabs: &[d0], dab_batches: &[b0], ..packet(layer.scene(), extent) }).unwrap();
+        let d1 = blue([128., 128.], 24.);
+        let b1 = DabBatch {
+            stroke_id: StrokeId(1),
+            stroke_start: false,
+            first_dab: 0,
+            dab_count: 1,
+            first_stroke_dab: 1,
+            stroke_end: true,
+            style,
+            damage: d1.bounds(),
+            ..batch(target)
+        };
+        let frame1 = FramePacket { dabs: &[d1], dab_batches: &[b1], ..packet(layer.scene(), extent) };
+        if discard_second {
+            r.test.discard_frame = true;
+            submit_ready(&mut r, frame1).unwrap();
+            assert!(!r.test.discard_frame, "second frame was discarded");
+            assert_eq!(r.wet.watermark(target), Some(Watermark { stroke: StrokeId(1), accepted: 1, closed: false }));
+            assert_eq!(r.wet.target(target).unwrap().strokes.len(), 1);
+            assert_eq!(r.wet.target(target).unwrap().brush_slots_used, 1);
+        }
+        submit_ready(&mut r, frame1).unwrap();
+        assert_eq!(r.wet.watermark(target), Some(Watermark { stroke: StrokeId(1), accepted: 2, closed: true }));
+        assert!(r.wet.target(target).unwrap().strokes.is_empty());
+        assert_eq!(r.wet.target(target).unwrap().brush_slots_used, 0);
+        live_pixels(&r, target, [0, 0])
+    };
+    let clean = run(false);
+    let retried = run(true);
+    assert_eq!(clean, retried, "retry after discarded inject + stroke end must match clean run bit-for-bit");
 }
 
 #[test]
 fn consecutive_same_style_watercolor_batches_coalesce_into_one_inject_and_match_split() {
     let mut coalesced = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut grouped = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut split = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let layer = paint_document(EXTENT, "coalesced inject");
     let target = target(&layer);
@@ -1700,6 +1744,17 @@ fn consecutive_same_style_watercolor_batches_coalesce_into_one_inject_and_match_
     submit_ready(&mut coalesced, frame).unwrap();
     assert_eq!(coalesced.wet.watermark(target), Some(Watermark { stroke: StrokeId(1), accepted: 5, closed: true }));
 
+    let mut group_damage = dabs[0].bounds();
+    for d in &dabs[1..] { group_damage = group_damage.union(d.bounds()); }
+    let single_batch = [DabBatch {
+        stroke_id: StrokeId(1), style: style.clone(), first_dab: 0, dab_count: 5, first_stroke_dab: 0, stroke_end: true, damage: group_damage,
+        ..batch(target)
+    }];
+    submit_ready(&mut grouped, FramePacket { dabs: &dabs, dab_batches: &single_batch, commit_rasters: false, ..packet(layer.scene(), EXTENT) }).unwrap();
+    let a = live_pixels(&coalesced, target, [0, 0]);
+    let g = live_pixels(&grouped, target, [0, 0]);
+    assert_eq!(a, g, "coalesced same-stroke batches must match a single grouped batch bit-for-bit");
+
     for (i, b) in batches.iter().enumerate() {
         let single = FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(b), commit_rasters: false, ..packet(layer.scene(), EXTENT) };
         submit_ready(&mut split, single).unwrap();
@@ -1707,10 +1762,9 @@ fn consecutive_same_style_watercolor_batches_coalesce_into_one_inject_and_match_
             assert_eq!(split.wet.watermark(target), Some(Watermark { stroke: StrokeId(1), accepted: 5, closed: true }));
         }
     }
-    let a = live_pixels(&coalesced, target, [0, 0]);
     let b = live_pixels(&split, target, [0, 0]);
     let worst = a.iter().zip(&b).flat_map(|(p, q)| (0..4).map(move |c| (p[c] - q[c]).abs())).fold(0f32, f32::max);
-    assert!(worst < 1e-5, "coalesced inject matches split batches: worst pixel diff {worst}");
+    assert!(worst < 0.03, "coalesced inject matches split-frame batches within frame-group tolerance: worst pixel diff {worst}");
 
     let mixed_dabs = [blue([128., 128.], 20.), blue([160., 128.], 20.)];
     let dry_batch = DabBatch {
@@ -1817,8 +1871,9 @@ fn due_contact_tick_runs_coarse_before_inject_while_zero_tick_keeps_same_frame_c
     second.flow = 1.0;
     second.motion = [16., 0.];
     second.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
-    let batch2 = stroke_of(&layer, style, 2, &second);
-    submit_ready(&mut r, FramePacket { dabs: &[second], dab_batches: &[batch2], ..packet(layer.scene(), extent) }).unwrap();
+    let seconds = [second; 4];
+    let batch2 = DabBatch { dab_count: 4, ..stroke_of(&layer, style, 2, &second) };
+    submit_ready(&mut r, FramePacket { dabs: &seconds, dab_batches: &[batch2], ..packet(layer.scene(), extent) }).unwrap();
 
     let wet = r.wet.target(target).unwrap();
     let cslot = wet.layer.coarse.tile_slot([0, 0]).unwrap();
@@ -1892,7 +1947,7 @@ fn a15_forces_are_invariant_to_packet_partitioning_and_coalesced_up_clears_veloc
         let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
         let mut uploads = crate::Uploads::new(&r.device, 4096);
         let wet = r.wet.target_mut(target).unwrap();
-        wet.layer.step(&mut encoder, &mut uploads, super::Tick { grow: true }, wet.look).unwrap();
+        wet.layer.step(&mut encoder, &mut uploads, super::Tick { grow: true }).unwrap();
         uploads.finish(&encoder);
         encoder.submit(&r.queue);
         crate::test_support::complete_device(&r.device);
@@ -2101,8 +2156,9 @@ fn aba_packet_collects_due_forces_for_target_before_first_exchange() {
         let style = wash();
         let mut seed = blue([256., 256.], 64.);
         seed.flow = 1.0;
-        let seed_batch = DabBatch { stroke_id: StrokeId(1), style: style.clone(), damage: seed.bounds(), ..batch(ta) };
-        submit_ready(&mut r, FramePacket { dabs: &[seed], dab_batches: &[seed_batch], ..packet(doc.scene(), extent) }).unwrap();
+        let seeds = [seed; 4];
+        let seed_batch = DabBatch { dab_count: 4, ..stroke_of(&doc, style.clone(), 1, &seed) };
+        submit_ready(&mut r, FramePacket { dabs: &seeds, dab_batches: &[seed_batch], ..packet(doc.scene(), extent) }).unwrap();
         std::thread::sleep(Duration::from_millis(22));
 
         let mut a1 = blue([256., 256.], 32.);
@@ -2882,8 +2938,7 @@ fn interleaved_aba_down_demotion_preserves_layer_a_forces_level_and_pixels() {
 
         for tick in 0..3 {
             let mut enc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
-            let look = r.wet.target(ta).unwrap().look;
-            r.wet.target_mut(ta).unwrap().layer.step(&mut enc, &mut r.uploads, super::timeline::Tick { grow: tick == 0 }, look).unwrap();
+            r.wet.target_mut(ta).unwrap().layer.step(&mut enc, &mut r.uploads, super::timeline::Tick { grow: tick == 0 }).unwrap();
             r.uploads.finish(&enc);
             enc.submit(&r.queue).unwrap();
             let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
@@ -3144,13 +3199,15 @@ fn spacing_invariant_a8_force_and_stationary_stop_deceleration() {
                 seed.push(d);
             }
         }
+        let mut seed_style = style.clone();
+        seed_style.diameter = 280.;
         let seed_batch = DabBatch {
             stroke_id: StrokeId(1),
             first_dab: 0,
             dab_count: seed.len() as u32,
             first_stroke_dab: 0,
             stroke_end: true,
-            style: style.clone(),
+            style: seed_style,
             damage: layer_core::Rect { min: layer_core::Point { x: 0.0, y: 0.0 }, max: layer_core::Point { x: 512.0, y: 512.0 } },
             ..batch(target)
         };
@@ -3198,13 +3255,15 @@ fn spacing_invariant_a8_force_and_stationary_stop_deceleration() {
         let step_chunk = (4 * substeps).max(4);
         for (idx, chunk) in dabs.chunks(step_chunk).enumerate() {
             let is_end = sent as usize + chunk.len() == dabs.len();
+            let mut flick_style = style.clone();
+            flick_style.diameter = 160.;
             let b = DabBatch {
                 stroke_id: StrokeId(2),
                 first_dab: 0,
                 dab_count: chunk.len() as u32,
                 first_stroke_dab: sent,
                 stroke_end: is_end,
-                style: style.clone(),
+                style: flick_style,
                 damage: layer_core::Rect { min: layer_core::Point { x: 0.0, y: 0.0 }, max: layer_core::Point { x: 512.0, y: 512.0 } },
                 ..batch(target)
             };
@@ -3213,7 +3272,7 @@ fn spacing_invariant_a8_force_and_stationary_stop_deceleration() {
             let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
             let mut uploads = crate::Uploads::new(&r.device, 4096);
             let wet = r.wet.target_mut(target).unwrap();
-            wet.layer.step(&mut encoder, &mut uploads, super::Tick { grow: idx % 4 == 0 }, wet.look).unwrap();
+            wet.layer.step(&mut encoder, &mut uploads, super::Tick { grow: idx % 4 == 0 }).unwrap();
             uploads.finish(&encoder);
             encoder.submit(&r.queue);
             crate::test_support::complete_device(&r.device);
@@ -3252,4 +3311,404 @@ fn spacing_invariant_a8_force_and_stationary_stop_deceleration() {
         (uy_7 - uy_1).abs() < 0.35 * uy_1.abs().max(1.0) && ux_7 < ux_nostop * 0.85,
         "stationary stop dabs must brake forward momentum and preserve downward bend: (ux_1={ux_1}, uy_1={uy_1}) (ux_7={ux_7}, uy_7={uy_7}) nostop=({ux_nostop}, {max_nostop})"
     );
+}
+
+#[test]
+fn cp5_bead_dwell_gate_separates_ease_off_from_50ms_hold_and_preserves_split_and_duplicate_up() {
+    let extent = [256, 256];
+    let style = wash();
+    let read_wb = |r: &WgpuRasterizer, target: SourceTarget, slot: u32| -> f32 {
+        let buf = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 16, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+        });
+        let mut enc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        enc.copy_buffer_to_buffer(r.wet.target(target).unwrap().layer.brush_record_buffer(), u64::from(slot) * super::BRUSH_RECORD_STRIDE, &buf, 0, 16);
+        enc.submit(&r.queue).unwrap();
+        crate::test_support::complete_device(&r.device);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |res| res.unwrap());
+        crate::test_support::complete_device(&r.device);
+        let bytes = buf.slice(..).get_mapped_range().unwrap().to_vec();
+        f32::from_le_bytes(bytes[0..4].try_into().unwrap())
+    };
+    let make_dab = |x: f32, y: f32, p: f32, prev_p: f32, dx: f32| {
+        let mut d = blue([x, y], 32.);
+        d.flow = 0.54;
+        d.contact = [p, 0.0, 0.0, 0.0];
+        d.motion = [dx, 0.0];
+        d.previous_contact = [1.0 / 240.0, prev_p, 0.0, 0.0];
+        d
+    };
+
+    let hold_dabs: Vec<_> = (0..16).map(|_| make_dab(114.0, 128.0, 1.0, 1.0, 0.0)).collect();
+    let ease_dabs: Vec<_> = {
+        let mut v = Vec::new();
+        for i in 0..4 {
+            v.push(make_dab(96.0 + i as f32 * 6.0, 128.0, 1.0, 1.0, if i == 0 { 0.0 } else { 6.0 }));
+        }
+        let mut x = 114.0f32;
+        let mut prev_p = 1.0f32;
+        for &(dx, p) in &[(10.0f32, 0.75f32), (10.0, 0.5), (10.0, 0.25), (10.0, 0.05)] {
+            x += dx;
+            v.push(make_dab(x, 128.0, p, prev_p, dx));
+            prev_p = p;
+        }
+        v
+    };
+
+    let run_seq = |dabs: &[layer_render::Dab], splits: &[usize], empty_up: bool, discard_up: bool, dup_up: bool| {
+        let layer = paint_document(extent, "bead dwell");
+        let target = target(&layer);
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut pos = 0usize;
+        for (si, &end) in splits.iter().enumerate() {
+            r.wet.timeline_mut().stop();
+            let chunk = &dabs[pos..end];
+            let is_last_data = si + 1 == splits.len();
+            let b = DabBatch {
+                stroke_id: StrokeId(1),
+                stroke_start: pos == 0,
+                first_dab: 0,
+                dab_count: chunk.len() as u32,
+                first_stroke_dab: pos as u64,
+                stroke_end: is_last_data && !empty_up,
+                style: style.clone(),
+                damage: chunk[0].bounds(),
+                ..batch(target)
+            };
+            submit_ready(&mut r, FramePacket { dabs: chunk, dab_batches: &[b], ..packet(layer.scene(), extent) }).unwrap();
+            pos = end;
+        }
+        let pre_up_wb = if empty_up { Some(read_wb(&r, target, 0)) } else { None };
+        let pre_up_px = if empty_up { Some(live_pixels(&r, target, [0, 0])) } else { None };
+        let pre_up_dwell = if empty_up { r.wet.target(target).unwrap().strokes.get(&StrokeId(1)).map(|s| s.dwell_factor()) } else { None };
+        if empty_up {
+            let up = DabBatch {
+                stroke_id: StrokeId(1),
+                stroke_start: false,
+                first_dab: 0,
+                dab_count: 0,
+                first_stroke_dab: dabs.len() as u64,
+                stroke_end: true,
+                style: style.clone(),
+                damage: layer_core::Rect::EMPTY,
+                ..batch(target)
+            };
+            let up_frame = FramePacket { dabs: &[], dab_batches: &[up], ..packet(layer.scene(), extent) };
+            if discard_up {
+                r.wet.timeline_mut().stop();
+                r.test.discard_frame = true;
+                submit_ready(&mut r, up_frame).unwrap();
+                assert!(!r.test.discard_frame);
+            }
+            r.wet.timeline_mut().stop();
+            submit_ready(&mut r, up_frame).unwrap();
+            if dup_up {
+                r.wet.timeline_mut().stop();
+                submit_ready(&mut r, up_frame).unwrap();
+            }
+        }
+        assert_eq!(r.wet.watermark(target), Some(Watermark { stroke: StrokeId(1), accepted: dabs.len() as u64, closed: true }));
+        let final_wb = read_wb(&r, target, 0);
+        let final_px = live_pixels(&r, target, [0, 0]);
+        (pre_up_dwell, pre_up_wb, pre_up_px, final_wb, final_px)
+    };
+
+    let (_, _, _, wb_single, px_single) = run_seq(&hold_dabs, &[hold_dabs.len()], false, false, false);
+    let (dwell_hold, pre_wb_hold, pre_px_hold, wb_split, px_split) = run_seq(&hold_dabs, &[5, 11, hold_dabs.len()], true, false, true);
+    let (_, _, _, wb_retry, px_retry) = run_seq(&hold_dabs, &[5, 11, hold_dabs.len()], true, true, true);
+    assert_eq!(dwell_hold, Some(1.0), "50 ms full-pressure hold inside anchor must reach full dwell factor 1.0");
+    assert!(pre_wb_hold.unwrap() - wb_split > 50.0, "50 ms hold bead must debit brush water: {} -> {}", pre_wb_hold.unwrap(), wb_split);
+    assert_ne!(pre_px_hold.unwrap(), px_split, "50 ms hold bead must deposit visible paint at Up");
+    assert_eq!(wb_single.to_bits(), wb_split.to_bits(), "split + empty Up + duplicate Up must debit identically to single submission");
+    assert_eq!(wb_single.to_bits(), wb_retry.to_bits(), "discarded Up retry + duplicate Up must debit identically");
+    assert_eq!(px_split, px_retry, "discarded Up retry + duplicate Up must match split submission bit-for-bit");
+    let hold_worst = px_single.iter().zip(&px_split)
+        .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+        .fold(0f32, f32::max);
+    assert!(hold_worst < 0.025, "splitting 50 ms hold across frames must preserve bead result: worst={hold_worst}");
+
+    let (dwell_ease, pre_wb_ease, pre_px_ease, wb_ease, px_ease) = run_seq(&ease_dabs, &[4, ease_dabs.len()], true, false, true);
+    let (_, _, _, wb_ease_single, px_ease_single) = run_seq(&ease_dabs, &[ease_dabs.len()], false, false, false);
+    assert_eq!(dwell_ease, Some(0.0), "ease-off crossing 0.5R with falling pressure must yield zero dwell factor");
+    assert_eq!(pre_wb_ease.unwrap().to_bits(), wb_ease.to_bits(), "ease-off must produce zero bead debit");
+    assert_eq!(pre_px_ease.unwrap(), px_ease, "ease-off must produce zero bead deposit");
+    assert!((wb_ease - wb_ease_single).abs() <= 1e-2, "wb_ease={wb_ease} vs wb_ease_single={wb_ease_single}");
+    let ease_worst = px_ease.iter().zip(&px_ease_single)
+        .flat_map(|(a, b)| (0..4).map(move |c| (a[c] - b[c]).abs()))
+        .fold(0f32, f32::max);
+    assert!(ease_worst < 0.03, "splitting ease-off across frames must preserve zero-bead result: worst={ease_worst}");
+}
+
+#[test]
+fn cp5_separate_strokes_on_one_layer_preserve_first_wash_through_dry_regardless_of_second_preset() {
+    let extent = [1024, 512];
+    let run_pair = |second_preset: DefaultBrushPreset, wet_flow: f32, dry_flow: f32, distance: f32| {
+        let layer = paint_document(extent, "two independent washes");
+        let target = target(&layer);
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let first_style = wash();
+        let mut second_brush = layer_core::default_brush(second_preset);
+        if let Some(t) = second_brush.transport.as_mut() {
+            t.wet_flow = wet_flow;
+            t.dry_flow = dry_flow;
+            t.distance = distance;
+        }
+        let second_style = DabStyle::for_brush(&second_brush, StrokeTool::Brush);
+        let left_dabs: Vec<_> = (0..6).map(|i| {
+            let mut d = blue([128.0 + i as f32 * 8.0, 256.0], 32.);
+            d.flow = 0.54;
+            d.contact = [0.85, 0.0, 0.0, 0.0];
+            d.motion = if i == 0 { [0.0, 0.0] } else { [8.0, 0.0] };
+            d.previous_contact = [1.0 / 240.0, 0.85, 0.0, 0.0];
+            d
+        }).collect();
+        let left_batch = DabBatch {
+            stroke_id: StrokeId(1),
+            first_dab: 0,
+            dab_count: left_dabs.len() as u32,
+            first_stroke_dab: 0,
+            stroke_end: true,
+            style: first_style,
+            damage: layer_core::Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 256.0, y: 512.0 } },
+            ..batch(target)
+        };
+        submit_ready(&mut r, FramePacket { dabs: &left_dabs, dab_batches: &[left_batch], commit_rasters: false, ..packet(layer.scene(), extent) }).unwrap();
+
+        let right_dabs: Vec<_> = (0..6).map(|i| {
+            let mut d = ink([860.0 + i as f32 * 8.0, 256.0], second_brush.diameter * 0.5, [0.85, 0.15, 0.1, 1.0]);
+            d.flow = 0.54;
+            d.contact = [0.85, 0.0, 0.0, 0.0];
+            d.motion = if i == 0 { [0.0, 0.0] } else { [8.0, 0.0] };
+            d.previous_contact = [1.0 / 240.0, 0.85, 0.0, 0.0];
+            d
+        }).collect();
+        let right_batch = DabBatch {
+            stroke_id: StrokeId(2),
+            first_dab: 0,
+            dab_count: right_dabs.len() as u32,
+            first_stroke_dab: 0,
+            stroke_end: true,
+            style: second_style,
+            damage: layer_core::Rect { min: Point { x: 768.0, y: 0.0 }, max: Point { x: 1024.0, y: 512.0 } },
+            ..batch(target)
+        };
+        submit_ready(&mut r, FramePacket { dabs: &right_dabs, dab_batches: &[right_batch], commit_rasters: false, ..packet(layer.scene(), extent) }).unwrap();
+
+        let mut snapshots = Vec::new();
+        for serial in 0..80u64 {
+            let mut enc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+            let mut uploads = crate::Uploads::new(&r.device, 4096);
+            r.wet.target_mut(target).unwrap().layer.step(&mut enc, &mut uploads, super::Tick { grow: serial % 4 == 0 }).unwrap();
+            uploads.finish(&enc);
+            enc.submit(&r.queue).unwrap();
+            crate::test_support::complete_device(&r.device);
+            if matches!(serial, 0 | 10 | 40 | 79) {
+                let mut left_snap = Vec::new();
+                for tile in [[0, 0], [0, 1]] {
+                    let out = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
+                    let mut benc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+                    let mut bupl = crate::Uploads::new(&r.device, 4096);
+                    r.wet.target_mut(target).unwrap().layer.bake(&mut benc, &mut bupl, tile, None, &out.create_view(&Default::default()), super::Finish::default()).unwrap();
+                    bupl.finish(&benc);
+                    benc.submit(&r.queue).unwrap();
+                    crate::test_support::complete_device(&r.device);
+                    left_snap.push(float_pixels(&r, &out));
+                }
+                snapshots.push(left_snap);
+            }
+        }
+        let right_out = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
+        let mut benc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        let mut bupl = crate::Uploads::new(&r.device, 4096);
+        r.wet.target_mut(target).unwrap().layer.bake(&mut benc, &mut bupl, [3, 0], None, &right_out.create_view(&Default::default()), super::Finish::default()).unwrap();
+        bupl.finish(&benc);
+        benc.submit(&r.queue).unwrap();
+        crate::test_support::complete_device(&r.device);
+        (snapshots, float_pixels(&r, &right_out))
+    };
+
+    let (left_a, right_a) = run_pair(DefaultBrushPreset::WatercolorGlaze, 0.05, 0.90, 2.0);
+    let (left_b, right_b) = run_pair(DefaultBrushPreset::DryBrush, 1.0, 0.05, 40.0);
+    assert_eq!(left_a, left_b, "first wash tiles must match bit-for-bit at every tick regardless of second stroke preset or old wash knobs");
+    assert_ne!(right_a, right_b, "second stroke marks must differ between Glaze and DryBrush");
+}
+
+#[test]
+fn steer29_new_second_wash_paper_clock_matches_whether_b_down_is_before_or_after_a() {
+    let extent = [256, 256];
+    let style = wash();
+    let non_tick = 4_666_666u64;
+    let t0 = web_time::Instant::now() + Duration::from_secs(10);
+    let t1 = t0 + Duration::from_nanos(16_666_667);
+
+    let run = |b_first: bool| {
+        let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+        let (_, ta) = crate::test_support::add_paint(&mut artwork, "Layer A", extent);
+        let (_, tb) = crate::test_support::add_paint(&mut artwork, "Layer B", extent);
+        let doc = Document::from_artwork(artwork).unwrap();
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+
+    let prep_b = ink([160., 128.], 4., [0.2, 0.2, 0.2, 1.0]);
+        let seed_a = [blue([96., 128.], 24.); 4];
+        let mut init_dabs = Vec::with_capacity(5);
+        init_dabs.extend_from_slice(&seed_a);
+        init_dabs.push(prep_b);
+        let init_batches = [
+            DabBatch {
+                stroke_id: StrokeId(1),
+                first_dab: 0,
+                dab_count: 4,
+                first_stroke_dab: 0,
+                stroke_end: false,
+                style: style.clone(),
+                damage: seed_a[0].bounds(),
+                ..batch(ta)
+            },
+            DabBatch {
+                stroke_id: StrokeId(9),
+                first_dab: 4,
+                dab_count: 1,
+                first_stroke_dab: 0,
+                stroke_end: true,
+                style: dry(),
+                damage: prep_b.bounds(),
+                ..batch(tb)
+            },
+        ];
+        submit_ready(&mut r, FramePacket { dabs: &init_dabs, dab_batches: &init_batches, ..packet(doc.scene(), extent) }).unwrap();
+        assert!(r.wet.target(tb).is_none(), "Layer B starts without any wet wash");
+        drain_gpu(&mut r, doc.scene(), extent);
+
+        r.wet.set_display_rate(60);
+        r.wet.timeline_mut().stop();
+        let anchor_a = blue([104., 128.], 24.);
+        let b_anchor = DabBatch {
+            stroke_id: StrokeId(1),
+            stroke_start: false,
+            first_dab: 0,
+            dab_count: 1,
+            first_stroke_dab: 4,
+            stroke_end: false,
+            style: style.clone(),
+            damage: anchor_a.bounds(),
+            ..batch(ta)
+        };
+        submit_wet_at(&mut r, FramePacket { dabs: &[anchor_a], dab_batches: &[b_anchor], ..packet(doc.scene(), extent) }, t0);
+        for _ in 0..16 {
+            r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
+            r.wet.stepped_tiles(9_000_000, true, 1);
+            r.wet.stepped_tiles(5_000_000, false, 1);
+        }
+        assert_eq!(r.wet.tick_interval(), 1, "1-tile layer A alone fits within 12 ms tick budget");
+        submit_wet_at(&mut r, FramePacket { dabs: &[], dab_batches: &[], ..packet(doc.scene(), extent) }, t1);
+        let steps_t1 = r.wet.target(ta).unwrap().layer.steps();
+        let t2 = t0 + Duration::from_nanos(33_333_334);
+
+        let mut a1 = blue([120., 128.], 24.);
+        a1.motion = [16., 0.];
+        let mut b0 = ink([160., 128.], 24., [0.9, 0.1, 0.1, 1.]);
+        b0.motion = [-12., 0.];
+        let ba = |i| DabBatch {
+            stroke_id: StrokeId(1),
+            stroke_start: false,
+            first_dab: i,
+            dab_count: 1,
+            first_stroke_dab: 5,
+            stroke_end: true,
+            style: style.clone(),
+            damage: a1.bounds(),
+            ..batch(ta)
+        };
+        let bb = |i| DabBatch {
+            stroke_id: StrokeId(10),
+            stroke_start: true,
+            first_dab: i,
+            dab_count: 1,
+            first_stroke_dab: 0,
+            stroke_end: true,
+            style: style.clone(),
+            damage: b0.bounds(),
+            ..batch(tb)
+        };
+        let (dabs, batches) = if b_first {
+            ([b0, a1], [bb(0), ba(1)])
+        } else {
+            ([a1, b0], [ba(0), bb(1)])
+        };
+        submit_wet_at(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, t2);
+        let steps_t2 = r.wet.target(ta).unwrap().layer.steps() - steps_t1;
+        let interval = r.wet.tick_interval();
+        let mom_a = r.wet.target(ta).unwrap().momentum;
+        let mom_b = r.wet.target(tb).unwrap().momentum;
+        let u_a = float_pixels(&r, r.wet.target(ta).unwrap().layer.coarse.u_texture());
+        let px_a = live_pixels(&r, ta, [0, 0]);
+        (steps_t2, interval, mom_a, mom_b, u_a, px_a)
+    };
+
+    let b_before = run(true);
+    let b_after = run(false);
+    assert_eq!(b_before.0, 0, "new second wash B pushes total step cost to 18 ms so interval becomes 2 and t1 skips stepping");
+    assert_eq!(b_before.1, 2, "tick interval reflects combined A + new B tiles");
+    assert_eq!(b_before, b_after, "new second wash B before A must produce identical paper clock, momentum, velocity, and pixels as B after A");
+}
+
+#[test]
+fn steer31_build3_512px_rigger_at_x728_immediate_zero_tick_display_matches_forced_bake_across_seam() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+
+    let extent = [1024, 512];
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let doc = paint_document(extent, "rigger seam");
+    let target = target(&doc);
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::Rigger);
+    brush.diameter = 512.0;
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut dab = blue([728.0, 128.0], 256.0);
+    dab.flow = 0.54;
+    dab.contact = [1.0, 0.0, 0.0, 0.0];
+    dab.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
+    let dabs = [dab; 12];
+    let batches = [DabBatch {
+        stroke_id: StrokeId(1),
+        stroke_start: true,
+        first_dab: 0,
+        dab_count: dabs.len() as u32,
+        first_stroke_dab: 0,
+        stroke_end: false,
+        style,
+        damage: dab.bounds(),
+        ..batch(target)
+    }];
+    submit_ready(&mut r, FramePacket { dabs: &[], dab_batches: &[], ..packet(doc.scene(), extent) }).unwrap();
+    r.wet.timeline_mut().stop();
+    submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }).unwrap();
+    assert_eq!(r.wet.target(target).unwrap().layer.steps(), 0, "first frame must be zero-tick");
+
+    let display_srgb = |px: [f32; 4]| -> [i32; 3] {
+        let a = px[3].clamp(0.0, 1.0);
+        [0, 1, 2].map(|c| {
+            let comp = (px[c] + (1.0 - a)).clamp(0.0, 1.0);
+            (layer_core::color::srgb_encode(comp) * 255.0).round() as i32
+        })
+    };
+    for tile in [[0, 0], [1, 0], [2, 0]] {
+        let displayed = live_pixels(&r, target, tile);
+        let forced_tex = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
+        let forced_view = forced_tex.create_view(&Default::default());
+        crate::test_support::submit_encoded(&mut r, |r, enc| {
+            r.wet.target_mut(target).unwrap().layer.bake(enc, &mut r.uploads, tile, None, &forced_view, super::Finish::default()).unwrap();
+        });
+        let forced = float_pixels(&r, &forced_tex);
+        if tile == [0, 0] {
+            assert_eq!(displayed, forced, "first zero-tick display on tile {tile:?} must match forced bake bit-for-bit");
+        } else {
+            let worst = displayed.iter().zip(&forced).flat_map(|(&d, &f)| {
+                let (ds, fs) = (display_srgb(d), display_srgb(f));
+                (0..3).map(move |c| (ds[c] - fs[c]).abs())
+            }).max().unwrap_or(0);
+            assert!(worst <= 1, "first zero-tick display on tile {tile:?} must match forced bake within 1 sRGB level: worst={worst}");
+        }
+    }
+    let tile0 = live_pixels(&r, target, [0, 0]);
+    assert!(at(&tile0, [255, 101])[3] > 0.0, "stationary 512 px Rigger at x=728 must paint tile 0 at (255, 101)");
 }

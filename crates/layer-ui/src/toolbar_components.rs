@@ -313,6 +313,11 @@ impl UiState {
         }
     }
     pub(crate) fn toolbar_edit_allowed(&self, action: &UiAction) -> bool {
+        let offered_choice = || {
+            self.tool_options().iter().chain(&self.tool_extra).any(|option| {
+                matches!(option, ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } if items.iter().any(|i| i.enabled && i.action == *action))
+            })
+        };
         match action {
             UiAction::Effect {action} => {
                 let action=if let crate::EffectAction::Gesture {action,..}=action {action.as_ref()} else {action};
@@ -333,6 +338,7 @@ impl UiState {
             UiAction::SetToolSetting { id, .. } | UiAction::ResetToolSetting { id } | UiAction::ToolSettingContact { id, .. } => {
                 crate::tool_settings::shown(&self.tool_settings, id).is_some()
                     || self.brush_settings.as_ref().is_some_and(|view| view.shows(id))
+                    || offered_choice()
             }
             UiAction::Invoke { command }
                 if self.tool_actions.iter().any(|a| a.command == *command) =>
@@ -345,9 +351,7 @@ impl UiState {
                     .iter()
                     .chain(&self.tool_set.subtools)
                     .any(|i| i.action == *action)
-                    || self.tool_options().iter().chain(&self.tool_extra).any(|option| {
-                        matches!(option, ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } if items.iter().any(|i| i.enabled && i.action == *action))
-                    })
+                    || offered_choice()
             }
         }
     }
@@ -757,7 +761,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "momentum" => "motion-blur",
         "tolerance" => "color-select",
         "spread" => "spread",
-        "streaks" => "streaks",
+        "streaks" | "watercolor_character" => "streaks",
         "sharpness" => "sharpen",
         "texture_kept" => "frequency-separation",
         "blend_lightness" => "blend-lightness",

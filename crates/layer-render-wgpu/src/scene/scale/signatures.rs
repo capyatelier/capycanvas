@@ -720,14 +720,15 @@ impl Recipe {
     fn color(&mut self,color:layer_core::color::RgbColor) {self.add(&(color.space,color.rgba.map(f32::to_bits),color.linear_rgb.map(|rgb|rgb.map(f32::to_bits))));}
     fn watercolor(&mut self,style:Option<WatercolorLayerStyle>) {self.add(&style.is_some());if let Some(style)=style {self.floats([style.wet_edge,style.burnt_edge,style.edge_width]);}}
     fn style(&mut self,style:&layer_render::DabStyle) {
-        self.floats([style.diameter,style.opacity]);self.add(&style.alpha_locked);self.tag(&style.tip);for mask in style.tip.assets() {self.add(mask);}self.add(&style.tip.order());
+        self.floats([style.diameter,style.opacity]);self.add(&style.alpha_locked);self.tag(&style.tip);for mask in style.tip.assets() {self.add(mask);}self.add(&style.tip.order());self.add(&style.watercolor_tip);
         self.tag(&style.mode);self.tag(&style.execution);self.tag(&style.blend_space);self.add(&style.grain.as_ref().map(|grain|grain.depth.to_bits()));
         let r=style.rendering;self.tag(&r.blend_mode);self.tag(&r.accumulation);self.floats([r.alpha_threshold,r.wet_edge,r.burnt_edge,r.edge_width]);self.add(&r.edge_after_stroke);self.add(&r.anti_aliasing);
         let w=style.wet_mix;self.tag(&w.mix_space);self.floats([w.amount_of_paint,w.density,w.charge,w.charge_depletion,w.dilution,w.attack,w.pull,w.blur,w.wetness_jitter,w.wetness,w.average,w.refill,w.stretch]);
+        self.add(&style.transport.is_some());if let Some(t)=&style.transport {self.add(&t.conductance);self.floats([t.scale,t.rotation_radians,t.contrast,t.wet_flow,t.dry_flow,t.distance,t.water_load,t.capacity,t.pull_scale]);}
         let d=style.deform;self.tag(&d.mode);self.floats([d.strength,d.pressure,d.momentum,d.distortion]);
         let b=style.blender;self.tag(&b.kind);self.floats([b.reach,b.rate,b.character,b.scale,b.cell_size,b.pressure_gain,b.engagement,b.recess,b.lift]);
         self.add(&style.contact.is_some());if let Some(c)=style.contact {
-            self.floats([c.paper,c.pressure_gain,c.edge_roughness,c.edge_scale,c.fibers,c.fiber_strength,c.pooling,c.depletion]);self.add(&c.linear_edge);
+            self.floats([c.paper,c.pressure_gain,c.edge_roughness,c.edge_scale,c.fibers,c.fiber_strength,c.pooling,c.depletion,c.ridge,c.hair_drag]);self.add(&c.linear_edge);
             self.add(&c.bristles.is_some());if let Some(b)=c.bristles {self.floats([b.texture_scale,b.splay,b.load]);self.floats(b.streak_rgba_linear);}
             self.add(&c.dry.is_some());if let Some(d)=c.dry {for pose in d.poses {self.floats(pose.radii);self.floats(pose.relief);}self.floats([d.softness,d.loading,d.corner,d.relief_offset]);}
         }

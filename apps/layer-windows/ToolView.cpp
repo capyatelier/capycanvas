@@ -205,7 +205,7 @@ struct SettingsView : std::enable_shared_from_this<SettingsView> {
     double actionLabelWidth()const{
         std::vector<hstring> titles;for(auto value:array(data->state,L"tool_actions")){auto item=value.GetObject();if(auto group=str(item,L"group");!group.empty()&&!flag(item,L"segmented"))titles.push_back(actionGroupLabel(group));}return captionWidth(titles);
     }
-    void choiceRow(std::function<J()> const& read,hstring const& id,std::shared_ptr<hstring> const& context,std::function<double()> const& labelWidth){
+    void choiceRow(StackPanel const& parent,std::function<J()> const& read,hstring const& id,std::shared_ptr<hstring> const& context,std::function<double()> const& labelWidth){
         Grid row;row.ColumnSpacing(data->panelMetric(L"control_spacing"));
         ColumnDefinition caption;caption.Width({labelWidth(),GridUnitType::Pixel});row.ColumnDefinitions().Append(caption);
         ColumnDefinition field;field.Width({1,GridUnitType::Star});row.ColumnDefinitions().Append(field);
@@ -220,11 +220,11 @@ struct SettingsView : std::enable_shared_from_this<SettingsView> {
             auto spec=read();auto name=str(spec,L"label");title.Text(name);AutomationProperties::SetName(choices,name);caption.Width({labelWidth(),GridUnitType::Pixel});
             bool enabled=false;*syncing=true;auto items=array(spec,L"items");for(uint32_t i=0;i<std::min<uint32_t>(items.Size(),choices.Items().Size());++i){auto item=items.GetObjectAt(i);comboOptionText(choices,i,str(item,L"label"));choices.Items().GetAt(i).as<ComboBoxItem>().IsEnabled(flag(item,L"enabled",true));enabled=enabled||flag(item,L"enabled",true);if(flag(item,L"selected"))selectIndex(choices,int(i));}*syncing=false;choices.IsEnabled(enabled);
         });
-        Grid::SetColumn(choices,1);row.Children().Append(choices);body.Children().Append(row);
+        Grid::SetColumn(choices,1);row.Children().Append(choices);parent.Children().Append(row);
     }
     void actionChoice(hstring const& group,std::shared_ptr<hstring> const& context){
         auto weak=weak_from_this();
-        choiceRow([weak,group]{if(auto self=weak.lock()){
+        choiceRow(body,[weak,group]{if(auto self=weak.lock()){
             A items;for(auto value:array(self->data->state,L"tool_actions"))if(auto item=value.GetObject();str(item,L"group")==group){auto id=str(item,L"command");auto command=find(self->data->state,L"commands",L"id",id);items.Append(O({{L"label",S(str(command,L"label"))},{L"enabled",B(flag(command,L"enabled"))},{L"selected",B(flag(command,L"selected"))},{L"action",O({{L"type",S(L"invoke")},{L"command",S(id)}})}}));}
             return O({{L"label",S(self->actionGroupLabel(group))},{L"items",items}});
             }return J{};},L"tool-action-group-"+group,context,[weak]{if(auto self=weak.lock())return self->actionLabelWidth();return 0.;});
@@ -326,7 +326,7 @@ struct SettingsView : std::enable_shared_from_this<SettingsView> {
                 if(auto anchor=str(spec,L"before");!anchor.empty()){StackPanel holder;opening.emplace(anchor.c_str(),std::make_pair(spec,holder));target=holder;}
                 if(!flag(spec,L"segmented")&&num(spec,L"columns")==0){
                     auto read=[weak,specId]{if(auto self=weak.lock())for(auto option:array(self->data->state,L"tool_extra"))if(auto current=object(option.GetObject(),L"Choice");str(current,L"id")==specId)return current;return J{};};
-                    choiceRow(read,L"tool-choice-"+specId,context,[weak,read]{if(auto self=weak.lock())return self->captionWidth({str(read(),L"label")});return 0.;});continue;
+                    choiceRow(target,read,L"tool-choice-"+specId,context,[weak,read]{if(auto self=weak.lock())return self->captionWidth({str(read(),L"label")});return 0.;});continue;
                 }
                 auto bar=segmented(items.Size());AutomationProperties::SetName(bar,str(spec,L"label"));
                 bool labeled=flag(spec,L"labeled");
@@ -381,7 +381,7 @@ struct SettingsView : std::enable_shared_from_this<SettingsView> {
                     }});
                     continue;
                 }
-                if(group!=str(item,L"group_id")){
+                if(group.empty()||group!=str(item,L"group_id")){
                     group=str(item,L"group_id");numbers=nullptr;numbersInline=false;auto anchor=beside.find(id.c_str());
                     auto open=opening.find(id.c_str());bool own=open!=opening.end()&&!str(open->second.first,L"heading").empty();
                     if(own){

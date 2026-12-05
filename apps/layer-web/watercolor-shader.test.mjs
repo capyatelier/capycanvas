@@ -55,6 +55,8 @@ test('composed watercolor sim.wgsl and coarse.wgsl compile cleanly in Chrome Web
       const pipelines = [];
       if (errors.length === 0) {
         const specs = [
+          ['fill_paper', {}],
+          ['links', {}],
           ['topo_update', {}],
           ['clear_topo_dirty', {}],
           ['flux_lbm', {STEP_X: 8, STEP_Y: 8}],
@@ -63,13 +65,45 @@ test('composed watercolor sim.wgsl and coarse.wgsl compile cleanly in Chrome Web
           ['settle', {STEP_X: 16, STEP_Y: 16}],
           ['reduce_activity', {}],
           ['grow', {}],
+          ['spare', {}],
+          ['bead_spare', {}],
+          ['sample_start_wet', {}],
+          ['dab_fields', {}],
+          ['dab_rel_max', {}],
+          ['dab_patch_rel_max', {}],
+          ['dab_belly_demand', {}],
+          ['dab_belly_budget', {}],
+          ['inject', {}],
+          ['dab_tip_demand', {}],
+          ['dab_tip_budget', {}],
+          ['dab_tip', {}],
+          ['dab_sync', {}],
+          ['dab_commit_brush', {}],
+          ['settle_brush', {}],
+          ['dab_ridge', {}],
+          ['dab_copy_state', {}],
+          ['shear_fwd', {}],
+          ['shear_mc', {}],
+          ['shear_sum_tiles', {}],
+          ['shear_scales', {}],
+          ['shear_apply', {}],
+          ['bead_solve', {}],
+          ['bead_apply', {}],
+          ['bead_debit', {}],
           ['reach_h', {}],
           ['reach_v', {}],
           ['clear_reach_dirty', {}],
           ['bake_prep', {}],
           ['bake_sample', {}],
-          ['inject', {}],
-          ['spare', {}],
+          ['border_values', {}],
+          ['halo_values', {}],
+          ['border_words', {}],
+          ['halo_words', {}],
+          ['border_links', {}],
+          ['halo_links', {}],
+          ['border_scalar', {}],
+          ['halo_scalar', {}],
+          ['clear_hold', {}],
         ];
         for (const [entryPoint, constants] of specs) {
           await device.createComputePipelineAsync({layout: 'auto', compute: {module, entryPoint, constants}});
@@ -98,7 +132,7 @@ test('composed watercolor sim.wgsl and coarse.wgsl compile cleanly in Chrome Web
       return {messages, errors, pipelines, coarseErrors, coarsePipelines};
     })()`);
     assert.deepEqual(result.errors, [], JSON.stringify(result.errors, null, 2));
-    assert.equal(result.pipelines.length, 15);
+    assert.equal(result.pipelines.length, 49);
     assert.deepEqual(result.coarseErrors, [], JSON.stringify(result.coarseErrors, null, 2));
     assert.equal(result.coarsePipelines.length, 23);
   } finally {

@@ -425,6 +425,69 @@ fn brushes_curve_beside_their_medium_and_stay_on_screen() {
 }
 
 #[test]
+fn chooser_fits_both_axes_in_portrait_and_stays_clear_of_ring_in_tight_work_areas() {
+    let overlap = |a: [f32; 2], sa: [f32; 2], b: [f32; 2], sb: [f32; 2]| {
+        (a[0] - b[0]).abs() < (sa[0] + sb[0]) * 0.5 - 0.5 && (a[1] - b[1]).abs() < (sa[1] + sb[1]) * 0.5 - 0.5
+    };
+    let portrait = Bounds { x: 0., y: 0., width: 480., height: 800. };
+    let center = [240., 400.];
+    let column = chooser_column(12, center, None, portrait);
+    assert_eq!(column.len(), 12);
+    for (i, &p) in column.iter().enumerate() {
+        assert!(pill_fits(portrait, center, p), "portrait pill {i} at {p:?} clips {portrait:?}");
+        let gap = [(p[0].abs() - BRUSH_PILL[0] * 0.5).max(0.), (p[1].abs() - BRUSH_PILL[1] * 0.5).max(0.)];
+        assert!(gap[0].hypot(gap[1]) >= TOOL_BUBBLE * 0.5, "portrait pill {i} at {p:?} overlaps bubble");
+        for &q in &column[i + 1..] {
+            assert!(!overlap(p, BRUSH_PILL, q, BRUSH_PILL), "portrait pills overlap: {p:?} / {q:?}");
+        }
+    }
+
+    let tight = Bounds { x: 0., y: 0., width: 480., height: 400. };
+    let anchor = [155., 228.];
+    let ring = chooser_ring(6, anchor, tight);
+    let reach = ring.iter().map(|p| p[0].hypot(p[1])).fold(0., f32::max);
+    let wc = ring[2];
+    let wc_tag_w = tag_width("Watercolor");
+    let wc_tag = tag_bounds(wc, wc_tag_w);
+    let tag_center = [wc_tag.x + wc_tag.width * 0.5, wc_tag.y + wc_tag.height * 0.5];
+    let brushes = chooser_column_around(12, anchor, Some((wc, reach, wc_tag_w)), &ring, tight);
+    assert_eq!(brushes.len(), 12);
+    for (i, &p) in brushes.iter().enumerate() {
+        assert!(pill_fits(tight, anchor, p), "tight pill {i} at {p:?} clips {tight:?}");
+        assert!(!overlap(p, BRUSH_PILL, tag_center, [wc_tag.width, wc_tag.height]), "tight pill {i} at {p:?} overlaps tag");
+        for &obs in &ring {
+            assert!(!overlap(p, BRUSH_PILL, obs, [CHOOSER_ITEM; 2]), "tight pill {i} at {p:?} overlaps ring {obs:?}");
+        }
+        for &q in &brushes[i + 1..] {
+            assert!(!overlap(p, BRUSH_PILL, q, BRUSH_PILL), "tight pills overlap: {p:?} / {q:?}");
+        }
+    }
+
+    for (name, area, at, ring_count) in [
+        ("portrait_480x800", portrait, [240., 400.], 3usize),
+        ("narrow_400x480", Bounds { x: 0., y: 0., width: 400., height: 480. }, [228., 240.], 3usize),
+    ] {
+        let r = chooser_ring(ring_count, at, area);
+        let reach = r.iter().map(|p| p[0].hypot(p[1])).fold(0., f32::max);
+        let med = r[1];
+        let tag = tag_bounds(med, wc_tag_w);
+        let tc = [tag.x + tag.width * 0.5, tag.y + tag.height * 0.5];
+        let placed = chooser_column_around(12, at, Some((med, reach, wc_tag_w)), &r, area);
+        assert_eq!(placed.len(), 12, "{name}: all 12 pills must fit");
+        for (i, &p) in placed.iter().enumerate() {
+            assert!(pill_fits(area, at, p), "{name}: pill {i} at {p:?} clips {area:?}");
+            assert!(!overlap(p, BRUSH_PILL, tc, [tag.width, tag.height]), "{name}: pill {i} at {p:?} overlaps tag {tag:?}");
+            for &obs in &r {
+                assert!(!overlap(p, BRUSH_PILL, obs, [CHOOSER_ITEM; 2]), "{name}: pill {i} at {p:?} overlaps ring {obs:?}");
+            }
+            for &q in &placed[i + 1..] {
+                assert!(!overlap(p, BRUSH_PILL, q, BRUSH_PILL), "{name}: pills overlap: {p:?} / {q:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn watercolor_and_short_medium_fans_keep_pills_clear_of_the_material_button() {
     let watercolor = tools::group_presets(ToolGroup::Watercolor).count();
     assert!(watercolor > 0);

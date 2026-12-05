@@ -464,7 +464,7 @@ fn paint_blend_variations(d: &mut Driver, theme: Theme) {
 fn paint_direct_presets(d: &mut Driver, theme: Theme) {
     use layer_core::DefaultBrushPreset as P;
     restore(d, WorkspacePreset::Illustrator);
-    assert_eq!(layer_ui::brush_catalog().count(), 68);
+    assert_eq!(layer_ui::brush_catalog().count(), 75);
     assert_eq!(layer_ui::brush_categories().count(), 13);
     for (command, preset, count) in [(CommandId::Pen, P::Marker, 10),
         (CommandId::Airbrush, P::Spray, 2), (CommandId::Brush, P::DualTexture, 8)] {

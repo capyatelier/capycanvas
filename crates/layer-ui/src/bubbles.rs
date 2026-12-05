@@ -42,6 +42,7 @@ pub fn bubble_shadow(lifted: bool) -> [f32; 3] {
 pub const SECOND_FINGER_REACH: f32 = 90.;
 const BRUSH_COLUMN: f32 = 170.;
 const PILL_PITCH: f32 = BRUSH_PILL[1] + 4.;
+const COLUMN_PITCH: f32 = BRUSH_PILL[0] + 6.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -813,49 +814,319 @@ pub fn chooser_ring(count: usize, center: [f32; 2], bounds: Bounds) -> Vec<[f32;
 }
 
 pub fn chooser_column(count: usize, center: [f32; 2], medium: Option<([f32; 2], f32, f32)>, bounds: Bounds) -> Vec<[f32; 2]> {
-    let n = count as f32;
-    let (radius, side, middle) = match medium {
-        Some((item, reach, tag)) => {
-            let tag = tag_bounds(item, tag);
-            let label = (tag.x.abs().max((tag.x + tag.width).abs()) - item[0].abs()).max(CHOOSER_ITEM * 0.5);
-            let radius = |beside: f32| (n * PILL_PITCH * 0.5 + 20.).max(BRUSH_COLUMN).max(reach + beside + BRUSH_PILL[0] * 0.5 + 8.);
-            let room = |side: f32, radius: f32| {
-                if side > 0. { bounds.x + bounds.width - (center[0] + radius + BRUSH_PILL[0] * 0.5) } else { center[0] - radius - BRUSH_PILL[0] * 0.5 - bounds.x }
-            };
-            let side = if item[0] > -1. { 1. } else { -1. };
-            let (near, far) = (radius(label), radius(CHOOSER_ITEM * 0.5));
-            if room(side, near) < 0. && room(-side, far) > room(side, near) { (far, -side, item[1]) } else { (near, side, item[1]) }
+    chooser_column_around(count, center, medium, &[], bounds)
+}
+
+fn pill_fits(bounds: Bounds, center: [f32; 2], point: [f32; 2]) -> bool {
+    let x = center[0] + point[0];
+    let y = center[1] + point[1];
+    x - BRUSH_PILL[0] * 0.5 >= bounds.x - 1e-3
+        && x + BRUSH_PILL[0] * 0.5 <= bounds.x + bounds.width + 1e-3
+        && y - BRUSH_PILL[1] * 0.5 >= bounds.y - 1e-3
+        && y + BRUSH_PILL[1] * 0.5 <= bounds.y + bounds.height + 1e-3
+}
+
+fn pill_clears(point: [f32; 2], medium: Option<([f32; 2], f32, f32)>, obstacles: &[[f32; 2]]) -> bool {
+    let disc_gap = |at: [f32; 2], radius: f32| {
+        let dx = ((at[0] - point[0]).abs() - BRUSH_PILL[0] * 0.5).max(0.);
+        let dy = ((at[1] - point[1]).abs() - BRUSH_PILL[1] * 0.5).max(0.);
+        dx.hypot(dy) >= radius
+    };
+    if !disc_gap([0., 0.], TOOL_BUBBLE * 0.5 + 2.) {
+        return false;
+    }
+    if let Some((item, reach, tag_w)) = medium {
+        let tag = tag_bounds(item, tag_w);
+        let tcx = tag.x + tag.width * 0.5;
+        let tcy = tag.y + tag.height * 0.5;
+        if (point[0] - tcx).abs() < (BRUSH_PILL[0] + tag.width) * 0.5 + 1.
+            && (point[1] - tcy).abs() < (BRUSH_PILL[1] + tag.height) * 0.5 + 1.
+        {
+            return false;
         }
-        None => {
-            let radius = (n * PILL_PITCH * 0.5 + 18.).max(TOOL_BUBBLE * 0.5 + BRUSH_PILL[0].hypot(BRUSH_PILL[1]) * 0.5 + WORKSPACE_SPACING);
-            let room = |right: bool| {
-                if right { bounds.x + bounds.width - (center[0] + radius + BRUSH_PILL[0] * 0.5) } else { center[0] - radius - BRUSH_PILL[0] * 0.5 - bounds.x }
-            };
-            let right = if room(true) >= 0. && (center[0] <= bounds.x + bounds.width * 0.5 || room(false) < 0.) {
-                true
-            } else if room(false) >= 0. {
-                false
-            } else {
-                room(true) > room(false)
-            };
-            (radius, if right { 1. } else { -1. }, 0.)
+        if obstacles.is_empty() && !disc_gap([0., 0.], reach + CHOOSER_ITEM * 0.5 + 1.) {
+            return false;
+        }
+    }
+    if !obstacles.is_empty() {
+        let half_x = (BRUSH_PILL[0] + CHOOSER_ITEM) * 0.5 + 1.;
+        let half_y = (BRUSH_PILL[1] + CHOOSER_ITEM) * 0.5 + 1.;
+        return obstacles.iter().all(|obs| (point[0] - obs[0]).abs() >= half_x || (point[1] - obs[1]).abs() >= half_y);
+    }
+    true
+}
+
+fn subtract_interval(intervals: &mut Vec<(f32, f32)>, lo: f32, hi: f32) {
+    let (lo, hi) = (lo - 0.01, hi + 0.01);
+    let mut next = Vec::with_capacity(intervals.len() + 1);
+    for &(a, b) in intervals.iter() {
+        if hi <= a || lo >= b {
+            next.push((a, b));
+        } else {
+            if a < lo {
+                next.push((a, lo));
+            }
+            if hi < b {
+                next.push((hi, b));
+            }
+        }
+    }
+    *intervals = next;
+}
+
+fn column_free_intervals(
+    x: f32,
+    top: f32,
+    bottom: f32,
+    medium: Option<([f32; 2], f32, f32)>,
+    obstacles: &[[f32; 2]],
+) -> Vec<(f32, f32)> {
+    let mut intervals = vec![(top, bottom)];
+    let subtract_disc = |intervals: &mut Vec<(f32, f32)>, at: [f32; 2], radius: f32| {
+        let dx = ((x - at[0]).abs() - BRUSH_PILL[0] * 0.5).max(0.);
+        if dx < radius {
+            let dy = (radius * radius - dx * dx).sqrt() + BRUSH_PILL[1] * 0.5 + 0.5;
+            subtract_interval(intervals, at[1] - dy, at[1] + dy);
         }
     };
-    let half = n.max(1.) * PILL_PITCH * 0.5 - PILL_PITCH * 0.5;
+    subtract_disc(&mut intervals, [0., 0.], TOOL_BUBBLE * 0.5 + 2.);
+    if let Some((item, reach, tag_w)) = medium {
+        let tag = tag_bounds(item, tag_w);
+        let tcx = tag.x + tag.width * 0.5;
+        let tcy = tag.y + tag.height * 0.5;
+        let hx = (BRUSH_PILL[0] + tag.width) * 0.5 + 1.;
+        let hy = (BRUSH_PILL[1] + tag.height) * 0.5 + 1.;
+        if (x - tcx).abs() < hx {
+            subtract_interval(&mut intervals, tcy - hy, tcy + hy);
+        }
+        if obstacles.is_empty() {
+            subtract_disc(&mut intervals, [0., 0.], reach + CHOOSER_ITEM * 0.5 + 1.);
+        }
+    }
+    if !obstacles.is_empty() {
+        let half_x = (BRUSH_PILL[0] + CHOOSER_ITEM) * 0.5 + 1.;
+        let half_y = (BRUSH_PILL[1] + CHOOSER_ITEM) * 0.5 + 1.;
+        for &obs in obstacles {
+            if (x - obs[0]).abs() < half_x {
+                subtract_interval(&mut intervals, obs[1] - half_y, obs[1] + half_y);
+            }
+        }
+    }
+    intervals
+}
+
+fn fill_column_intervals(intervals: &[(f32, f32)], pitch: f32, middle: f32) -> Vec<f32> {
+    let mut ys = Vec::new();
+    for &(a, b) in intervals {
+        if b < a - 1e-3 {
+            continue;
+        }
+        let n = (((b - a).max(0.) / pitch).floor() as usize) + 1;
+        let span = (n.saturating_sub(1)) as f32 * pitch;
+        let start = (middle - span * 0.5).clamp(a, (b - span).max(a));
+        for i in 0..n {
+            ys.push((start + i as f32 * pitch).clamp(a, b));
+        }
+    }
+    ys
+}
+
+fn grid_fallback(
+    count: usize,
+    center: [f32; 2],
+    preferred: f32,
+    middle: f32,
+    medium: Option<([f32; 2], f32, f32)>,
+    obstacles: &[[f32; 2]],
+    bounds: Bounds,
+) -> Vec<[f32; 2]> {
+    let left_edge = bounds.x + BRUSH_PILL[0] * 0.5 - center[0];
+    let right_edge = bounds.x + bounds.width - BRUSH_PILL[0] * 0.5 - center[0];
+    let top = bounds.y + BRUSH_PILL[1] * 0.5 - center[1];
+    let bottom = bounds.y + bounds.height - BRUSH_PILL[1] * 0.5 - center[1];
+    if top > bottom + 1e-3 || left_edge > right_edge + 1e-3 {
+        return Vec::new();
+    }
+    let max_cols = (((right_edge - left_edge).max(0.) / BRUSH_PILL[0]).floor() as usize + 1).max(1);
+    let mut best: Vec<[f32; 2]> = Vec::new();
+    let order = |mut xs: Vec<f32>| {
+        if preferred > 0. {
+            xs.reverse();
+        }
+        xs
+    };
+    let mut candidates: Vec<Vec<f32>> = Vec::new();
+    if max_cols == 1 {
+        candidates.push(vec![(left_edge + right_edge) * 0.5]);
+        candidates.push(vec![left_edge]);
+        candidates.push(vec![right_edge]);
+    } else {
+        let spread = (right_edge - left_edge) / (max_cols - 1) as f32;
+        candidates.push(order((0..max_cols).map(|c| left_edge + c as f32 * spread).collect()));
+        for col_step in [COLUMN_PITCH, BRUSH_PILL[0] + 2., BRUSH_PILL[0]] {
+            if col_step * (max_cols - 1) as f32 <= right_edge - left_edge + 1e-3 {
+                let span = col_step * (max_cols - 1) as f32;
+                let right_packed: Vec<f32> = (0..max_cols).map(|c| (right_edge - span + c as f32 * col_step).clamp(left_edge, right_edge)).collect();
+                let left_packed: Vec<f32> = (0..max_cols).map(|c| (left_edge + c as f32 * col_step).clamp(left_edge, right_edge)).collect();
+                if preferred > 0. {
+                    candidates.push(order(right_packed));
+                    candidates.push(order(left_packed));
+                } else {
+                    candidates.push(order(left_packed));
+                    candidates.push(order(right_packed));
+                }
+            }
+        }
+    }
+    for pitch in [PILL_PITCH, BRUSH_PILL[1] + 2., BRUSH_PILL[1]] {
+        for xs in &candidates {
+            let mut slots = Vec::new();
+            for &x in xs {
+                let intervals = column_free_intervals(x, top, bottom, medium, obstacles);
+                for y in fill_column_intervals(&intervals, pitch, middle) {
+                    if pill_fits(bounds, center, [x, y]) && pill_clears([x, y], medium, obstacles) {
+                        slots.push([x, y]);
+                    }
+                }
+            }
+            if slots.len() >= count {
+                slots.truncate(count);
+                return slots;
+            }
+            if slots.len() > best.len() {
+                best = slots;
+            }
+        }
+    }
+    best
+}
+
+pub(crate) fn chooser_column_around(
+    count: usize,
+    center: [f32; 2],
+    medium: Option<([f32; 2], f32, f32)>,
+    obstacles: &[[f32; 2]],
+    bounds: Bounds,
+) -> Vec<[f32; 2]> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let max_rows = (((bounds.height - BRUSH_PILL[1]).max(0.) / PILL_PITCH).floor() as usize + 1).max(1);
+    if count <= max_rows {
+        let n = count as f32;
+        let (radius, side, middle) = match medium {
+            Some((item, reach, tag)) => {
+                let tag = tag_bounds(item, tag);
+                let label = (tag.x.abs().max((tag.x + tag.width).abs()) - item[0].abs()).max(CHOOSER_ITEM * 0.5);
+                let radius = |beside: f32| (n * PILL_PITCH * 0.5 + 20.).max(BRUSH_COLUMN).max(reach + beside + BRUSH_PILL[0] * 0.5 + 8.);
+                let room = |side: f32, radius: f32| {
+                    if side > 0. { bounds.x + bounds.width - (center[0] + radius + BRUSH_PILL[0] * 0.5) } else { center[0] - radius - BRUSH_PILL[0] * 0.5 - bounds.x }
+                };
+                let side = if item[0] > -1. { 1. } else { -1. };
+                let (near, far) = (radius(label), radius(CHOOSER_ITEM * 0.5));
+                if room(side, near) < 0. && room(-side, far) > room(side, near) { (far, -side, item[1]) } else { (near, side, item[1]) }
+            }
+            None => {
+                let radius = (n * PILL_PITCH * 0.5 + 18.).max(TOOL_BUBBLE * 0.5 + BRUSH_PILL[0].hypot(BRUSH_PILL[1]) * 0.5 + WORKSPACE_SPACING);
+                let room = |right: bool| {
+                    if right { bounds.x + bounds.width - (center[0] + radius + BRUSH_PILL[0] * 0.5) } else { center[0] - radius - BRUSH_PILL[0] * 0.5 - bounds.x }
+                };
+                let right = if room(true) >= 0. && (center[0] <= bounds.x + bounds.width * 0.5 || room(false) < 0.) {
+                    true
+                } else if room(false) >= 0. {
+                    false
+                } else {
+                    room(true) > room(false)
+                };
+                (radius, if right { 1. } else { -1. }, 0.)
+            }
+        };
+        let half = n.max(1.) * PILL_PITCH * 0.5 - PILL_PITCH * 0.5;
+        let top = bounds.y + BRUSH_PILL[1] * 0.5 - center[1];
+        let bottom = bounds.y + bounds.height - BRUSH_PILL[1] * 0.5 - center[1];
+        let mut first = (middle - half).max(top);
+        if first + 2. * half > bottom {
+            first = (bottom - 2. * half).max(top);
+        }
+        let arc: Vec<[f32; 2]> = (0..count)
+            .map(|i| {
+                let y = first + i as f32 * PILL_PITCH;
+                let dy = y - middle;
+                let x = (radius * radius - dy * dy).max(0.).sqrt().max(BRUSH_PILL[0] * 0.5 + 16.);
+                [side * x, y]
+            })
+            .collect();
+        if arc.iter().all(|&p| pill_fits(bounds, center, p) && pill_clears(p, medium, obstacles)) {
+            return arc;
+        }
+    }
+    let cols = count.div_ceil(max_rows);
+    let rows = count.div_ceil(cols);
+    let left_edge = bounds.x + BRUSH_PILL[0] * 0.5 - center[0];
+    let right_edge = bounds.x + bounds.width - BRUSH_PILL[0] * 0.5 - center[0];
+    let (preferred, middle, inner_pref, inner_opp, ring_only) = match medium {
+        Some((item, reach, tag)) => {
+            let tag_rect = tag_bounds(item, tag);
+            let ring_clear = reach + CHOOSER_ITEM * 0.5;
+            let tag_reach = |side: f32| if side > 0. { (tag_rect.x + tag_rect.width).max(0.) } else { (-tag_rect.x).max(0.) };
+            let preferred = if item[0] > -1. { 1. } else { -1. };
+            let clear = |side: f32| ring_clear.max(tag_reach(side)) + BRUSH_PILL[0] * 0.5 + 8.;
+            let relaxed = ring_clear + BRUSH_PILL[0] * 0.5 + 4.;
+            (preferred, item[1], clear(preferred), clear(-preferred), relaxed)
+        }
+        None => {
+            let preferred = if center[0] <= bounds.x + bounds.width * 0.5 { 1. } else { -1. };
+            let clear = TOOL_BUBBLE * 0.5 + WORKSPACE_SPACING + BRUSH_PILL[0] * 0.5;
+            let relaxed = TOOL_BUBBLE * 0.5 + BRUSH_PILL[0] * 0.5 + 4.;
+            (preferred, 0., clear, clear, relaxed)
+        }
+    };
+    let cap_on = |side: f32, inner: f32| -> usize {
+        let edge = if side > 0. { right_edge } else { -left_edge };
+        if edge + 1e-3 < inner { 0 } else { (((edge - inner).max(0.)) / COLUMN_PITCH).floor() as usize + 1 }
+    };
+    let plan = |p_inner: f32, o_inner: f32| -> Option<Vec<f32>> {
+        let p_cap = cap_on(preferred, p_inner);
+        let o_cap = cap_on(-preferred, o_inner);
+        if p_cap >= cols {
+            Some((0..cols).map(|c| preferred * (p_inner + c as f32 * COLUMN_PITCH)).collect())
+        } else if o_cap >= cols {
+            Some((0..cols).map(|c| -preferred * (o_inner + c as f32 * COLUMN_PITCH)).collect())
+        } else if p_cap + o_cap >= cols {
+            let first_side = p_cap.min(cols);
+            Some(
+                (0..first_side)
+                    .map(|c| preferred * (p_inner + c as f32 * COLUMN_PITCH))
+                    .chain((0..(cols - first_side)).map(|c| -preferred * (o_inner + c as f32 * COLUMN_PITCH)))
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    };
+    let half = (rows.saturating_sub(1)) as f32 * PILL_PITCH * 0.5;
     let top = bounds.y + BRUSH_PILL[1] * 0.5 - center[1];
     let bottom = bounds.y + bounds.height - BRUSH_PILL[1] * 0.5 - center[1];
     let mut first = (middle - half).max(top);
     if first + 2. * half > bottom {
         first = (bottom - 2. * half).max(top);
     }
-    (0..count)
-        .map(|i| {
-            let y = first + i as f32 * PILL_PITCH;
-            let dy = y - middle;
-            let x = (radius * radius - dy * dy).max(0.).sqrt().max(BRUSH_PILL[0] * 0.5 + 16.);
-            [side * x, y]
-        })
-        .collect()
+    let build = |xs: &[f32]| -> Vec<[f32; 2]> {
+        (0..count)
+            .map(|i| {
+                let col = i / rows;
+                let row = i % rows;
+                [xs[col], first + row as f32 * PILL_PITCH]
+            })
+            .collect()
+    };
+    if let Some(xs) = plan(inner_pref, inner_opp).or_else(|| plan(ring_only, ring_only)) {
+        let planned = build(&xs);
+        if planned.iter().all(|&p| pill_fits(bounds, center, p) && pill_clears(p, medium, obstacles)) {
+            return planned;
+        }
+    }
+    grid_fallback(count, center, preferred, middle, medium, obstacles, bounds)
 }
 
 pub fn tag_width(label: &str) -> f32 {

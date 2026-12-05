@@ -128,6 +128,10 @@ pub struct BrushContact {
     /// stamp's does, instead of along a smooth curve.
     #[serde(default)]
     pub linear_edge: bool,
+    #[serde(default = "crate::default_one", deserialize_with = "crate::deserialize_or_one")]
+    pub ridge: f32,
+    #[serde(default = "crate::default_one", deserialize_with = "crate::deserialize_or_one")]
+    pub hair_drag: f32,
 }
 
 impl Default for BrushContact {
@@ -144,6 +148,8 @@ impl Default for BrushContact {
             pooling: 0.0,
             depletion: 0.0,
             linear_edge: false,
+            ridge: 1.0,
+            hair_drag: 1.0,
         }
     }
 }
@@ -176,6 +182,10 @@ impl BrushContact {
             || !(0.25..=256.0).contains(&self.edge_scale)
             || !self.fibers.is_finite()
             || !(1.0..=128.0).contains(&self.fibers)
+            || !self.ridge.is_finite()
+            || !(0.0..=4.0).contains(&self.ridge)
+            || !self.hair_drag.is_finite()
+            || !(0.0..=4.0).contains(&self.hair_drag)
         {
             return Err(BrushError::InvalidAdvanced);
         }

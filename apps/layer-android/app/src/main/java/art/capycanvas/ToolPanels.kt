@@ -310,7 +310,7 @@ private const val OwnBrushFirst = 1 shl 24
         val beside = choices.filter { it.has("beside") }.associateBy { it.getString("beside") }
         val before = choices.filter { it.has("before") }.associateBy { it.getString("before") }
         val choiceLabelWidth = panelLabelWidth(choices.filter { !it.getBoolean("segmented") }.map { it.getString("label") })
-        choices.filterNot { it.has("beside") || it.has("before") }.forEach { choice ->
+        val choiceRow: @Composable (JSONObject) -> Unit = { choice ->
             if (choice.getBoolean("segmented") || choice.optBoolean("labeled")) {
                 ToolbarChoice(choice, false, false, false, 20, host::dispatch, prefix = "tool", height = metrics.height.value)
             } else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(metrics.spacing)) {
@@ -318,6 +318,7 @@ private const val OwnBrushFirst = 1 shl 24
                 Box(Modifier.weight(1f)) { ToolbarChoice(choice, false, false, false, 20, host::dispatch, prefix = "tool", height = metrics.height.value) }
             }
         }
+        choices.filterNot { it.has("beside") || it.has("before") }.forEach { choiceRow(it) }
         state.array("tool_extra").objects().mapNotNull {it.optJSONObject("Gradient")}.forEach {GradientControl(host,it)}
         state.array("tool_extra").objects().mapNotNull {it.optJSONObject("Checklist")}.forEach {ToolChecklist(it, host::dispatch, "tool")}
         val generation = state.optLong("toolbar_context_generation")
@@ -352,7 +353,7 @@ private const val OwnBrushFirst = 1 shl 24
             if (keySettings != null) all.filter { it.getString("id") in keySettings } else all
         }
         shownSettings.fold(mutableListOf<MutableList<JSONObject>>()) { groups, field ->
-            if (groups.lastOrNull()?.last()?.getString("group_id") == field.getString("group_id")) groups.last().add(field)
+            if (field.getString("group_id").isNotEmpty() && groups.lastOrNull()?.last()?.getString("group_id") == field.getString("group_id")) groups.last().add(field)
             else groups.add(mutableListOf(field))
             groups
         }.forEachIndexed { index, fields ->
@@ -360,9 +361,9 @@ private const val OwnBrushFirst = 1 shl 24
             val opening = before[fields.first().getString("id")]
             val title = choice?.getString("label") ?: fields.first().getString("group")
             val heading: @Composable (String) -> Unit = { Text(it, Modifier.padding(top=if(index>0)2.dp else 0.dp), fontWeight = FontWeight.Bold, color = LocalPalette.current.secondary) }
-            opening?.optString("heading")?.takeIf { it.isNotEmpty() }?.let { heading(it); ToolbarChoice(opening, false, false, false, 20, host::dispatch, prefix = "tool", height = metrics.height.value) }
+            opening?.optString("heading")?.takeIf { it.isNotEmpty() }?.let { heading(it); choiceRow(opening) }
             if (title.isNotEmpty()) heading(title)
-            if (opening != null && !opening.has("heading")) ToolbarChoice(opening, false, false, false, 20, host::dispatch, prefix = "tool", height = metrics.height.value)
+            if (opening != null && !opening.has("heading")) choiceRow(opening)
             if (choice == null) fields.forEach { fieldControl(it, false) }
             else {
                 val grid = choice.optInt("columns") > 0

@@ -3938,6 +3938,15 @@ fn native_tool_and_color_panels() {
     for choice in layer_ui::brush_catalog() {
         w.dispatch(UiAction::SelectBrush { id: choice.id });
         pump(10);
+        use layer_core::DefaultBrushPreset::{Filbert, FlatWash, WatercolorWash};
+        if let Some((_, tip)) = [(WatercolorWash, 0), (FlatWash, 1), (Filbert, 4)]
+            .into_iter().find(|(preset, _)| *preset as u32 == choice.id)
+        {
+            let panel = w.panel_widget(Panel::ToolSettings);
+            let shape = named::<gtk::DropDown>(&panel, "tool-choice-watercolor_tip");
+            assert!(shape.is_mapped());
+            assert_eq!(shape.selected(), tip);
+        }
         assert!(
             w.panel_widget(Panel::ToolSettings)
                 .measure(gtk::Orientation::Horizontal, -1)

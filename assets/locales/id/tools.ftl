@@ -76,16 +76,23 @@ brush-preset-textured-flat = Kuas Pipih Bertekstur
 
 brush-preset-transparent-glaze = Sapuan Tipis Transparan
 
-brush-preset-watercolor-wash = Sapuan Cat Air
+brush-preset-watercolor-wash = Kuas Bulat Sapuan
 
 brush-preset-wet-ink = Tinta Basah
 
 brush-preset-wet-round = Kuas Bulat Basah
 
-brush-preset-wet-watercolor = Cat Air Basah
-brush-preset-watercolor-detail = Detail Cat Air
-brush-preset-watercolor-glaze = Sapuan Tipis Cat Air
+brush-preset-wet-watercolor = Kuas Bulat Basah di Atas Basah
+brush-preset-watercolor-detail = Kuas Bulat Detail
+brush-preset-watercolor-glaze = Sapuan Tipis
 brush-preset-clear-water = Air Jernih
+brush-preset-flat-wash = Kuas Pipih Sapuan
+brush-preset-mop = Kuas Mop
+brush-preset-filbert = Kuas Filbert
+brush-preset-rigger = Kuas Rigger
+brush-preset-charger = Kuas Muat Warna
+brush-preset-lifting-brush = Kuas Angkat Warna
+brush-preset-dry-brush = Kuas Kering
 
 tool-action-group-color-mixing = Pencampuran warna
 
@@ -307,6 +314,7 @@ tool-setting-tonal-lower-tooltip = Dari — batas bawah dalam stop relatif terha
 tool-setting-tonal-upper-tooltip = Hingga — batas atas dalam stop relatif terhadap putih acuan (0)
 
 tool-setting-water-load = Muatan air
+tool-setting-watercolor-character = Karakter kuas
 
 tool-setting-wet-edge = Kekuatan tepi
 
@@ -495,6 +503,12 @@ brush-settings-tip-shape = Bentuk
 brush-settings-tip-shape-round = Bulat
 brush-settings-tip-shape-image = Gambar
 brush-settings-tip-shape-images = Beberapa gambar
+brush-settings-watercolor-tip = Bentuk kuas
+brush-settings-watercolor-tip-pointed-round = Bulat meruncing
+brush-settings-watercolor-tip-flat = Pipih
+brush-settings-watercolor-tip-mop = Mop
+brush-settings-watercolor-tip-rigger = Rigger
+brush-settings-watercolor-tip-filbert = Filbert
 brush-settings-tip-images = Gambar
 brush-settings-tip-import = Impor gambar ujung
 brush-settings-tip-order = Urutan
@@ -591,6 +605,8 @@ tool-setting-about-wet-flow = Seberapa bebas warna mengalir ke cat basah.
 tool-setting-about-dry-flow = Seberapa mudah warna merambat ke kertas kering.
 tool-setting-about-distance = Seberapa jauh warna bisa merembes dalam satu langkah.
 tool-setting-about-water-load = Seberapa banyak air yang ditinggalkan setiap goresan di kertas.
+tool-setting-about-watercolor-tip = Bentuk bulu kuas saat menyentuh kertas.
+tool-setting-about-watercolor-character = Seberapa jelas bekas bulu kuas pada sapuan.
 tool-setting-about-distortion = Memecah lengkungan menjadi kepingan kasar yang tersebar.
 tool-setting-about-momentum = Menjaga lengkungan tetap bergerak sebentar setelah pena diangkat.
 tool-setting-about-smoothing-strength = Menstabilkan garis yang goyah; nilai tinggi tertinggal lebih jauh di belakang pena.

@@ -179,6 +179,10 @@ fn can_paint(brush: &BrushSnapshot) -> bool {
     if brush.execution == layer_core::BrushExecution::Liquify { brush.deform.strength > 0. } else { brush.flow > 0. && brush.opacity > 0. }
 }
 
+fn is_swept_contact(brush: &BrushSnapshot) -> bool {
+    brush.contact.is_some() && brush.execution != layer_core::BrushExecution::Watercolor
+}
+
 pub fn supports_timed_emission(brush: &BrushSnapshot) -> bool {
     brush.is_stamp()
         || (brush.execution == layer_core::BrushExecution::Liquify
@@ -820,7 +824,7 @@ impl DabGenerator {
             let evaluated = self.evaluate(current, brush);
             self.emit_contacts(evaluated, brush, output, &mut damage);
             self.last = Some(current);
-            if brush.contact.is_none() {
+            if !is_swept_contact(brush) {
                 self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing);
             }
             return damage;
@@ -857,7 +861,7 @@ impl DabGenerator {
             return damage;
         }
 
-        if brush.contact.is_some() {
+        if is_swept_contact(brush) {
             self.append_swept(last, current, brush, output, &mut damage);
             self.last = Some(current);
             return damage;
@@ -1041,7 +1045,7 @@ impl DabGenerator {
     }
 
     pub(crate) fn flush_contact(&mut self, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
-        let Some(contact) = brush.contact else {
+        let Some(contact) = brush.contact.filter(|_| is_swept_contact(brush)) else {
             return Rect::EMPTY;
         };
         let (Some(last), Some(dab)) = (self.last, self.last_contact) else {
@@ -1084,7 +1088,7 @@ impl DabGenerator {
         }
         dab.center = endpoint;
         dab.motion = [endpoint.x - modeled.x, endpoint.y - modeled.y];
-        if dab.motion == [0.; 2] && brush.contact.is_some() { return; }
+        if dab.motion == [0.; 2] && is_swept_contact(brush) { return; }
         output.push(dab);
     }
 
@@ -1375,7 +1379,7 @@ impl DabGenerator {
                     [elapsed_dt, prev_pressure, wc_tilt_dir, wc_tilt_sin]
                 } else { [0.; 4] },
             },
-            spacing: if brush.contact.is_some() {
+            spacing: if is_swept_contact(brush) {
                 0.
             } else if brush.is_stamp() {
                 (finite_or(values.spacing, brush.spacing)
@@ -1487,7 +1491,7 @@ impl DabGenerator {
                     brush.diameter,
                 );
                 dab.previous[3] = stamp_tip_index(&brush.tip, evaluated.index, u32::from(particle), variant) as f32;
-            } else if brush.contact.is_some() {
+            } else if is_swept_contact(brush) {
                 connect_contact(connect.then_some(self.last_contact).flatten(), &mut dab);
             }
             include_dab(damage, dab);

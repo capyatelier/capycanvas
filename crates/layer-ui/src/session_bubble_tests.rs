@@ -2413,9 +2413,10 @@ fn rings_saved_with_a_taper_type_setting_id_show_the_taper_row() {
 }
 
 #[test]
-fn a_restored_watercolor_ring_keeps_editing_the_settings_its_panel_hides() {
+fn a_restored_watercolor_ring_drops_dead_wash_controls_and_keeps_live_ones() {
     let wash = DefaultBrushPreset::WatercolorWash as u32;
     let saved = ["water_load", "edge_width", "dry_flow", "paint", "pull", "dilution"];
+    let live = ["water_load", "paint", "pull", "dilution"];
     let mut s = desk();
     let id = take(&mut s, brush(DefaultBrushPreset::WatercolorWash), FAR);
     tap(&mut s, id);
@@ -2433,27 +2434,28 @@ fn a_restored_watercolor_ring_keeps_editing_the_settings_its_panel_hides() {
             Some(UiAction::Bubble { action: BubbleAction::ToggleRingSetting { setting, .. } }) => Some((setting, item.selected == Some(true))),
             _ => None,
         }).collect::<Vec<_>>();
-    assert_eq!(ring(&restored), saved, "every saved setting the brush applies has an arc");
+    assert_eq!(ring(&restored), live);
+    for dead in ["wet_edge", "edge_width", "wet_flow", "dry_flow", "distance"] {
+        assert!(!rows(&restored).iter().any(|(setting, _)| setting == dead));
+    }
     let mut checked: Vec<_> = rows(&restored).into_iter().filter_map(|(setting, on)| on.then_some(setting)).collect();
     checked.sort_unstable();
-    let mut expected = saved.map(String::from);
+    let mut expected = live.map(String::from);
     expected.sort_unstable();
-    assert_eq!(checked, expected, "the hold menu checks every arc");
-    let width = |s: &UiSession<Recorder>| s.engine.configured_brush().rendering.edge_width;
-    let default = width(&restored);
-    let arc = view(&restored, id).rings.into_iter().find(|r| r.setting == "edge_width").unwrap().arc;
+    assert_eq!(checked, expected);
+    let dilution = |s: &UiSession<Recorder>| s.engine.configured_brush().wet_mix.dilution;
+    let default = dilution(&restored);
+    let arc = view(&restored, id).rings.into_iter().find(|r| r.setting == "dilution").unwrap().arc;
     for phase in [ContactPhase::Down, ContactPhase::Up] {
         act(&mut restored, BubbleAction::Ring { id, phase, position: arc.point(0.9) }).unwrap();
     }
-    assert_ne!(width(&restored), default, "the Edge width arc edits the brush");
+    assert_ne!(dilution(&restored), default);
     act(&mut restored, BubbleAction::ResetRing { id, position: arc.point(0.5) }).unwrap();
-    assert_eq!(width(&restored), default, "a double tap resets it");
+    assert_eq!(dilution(&restored), default);
     let toggle = |s: &mut UiSession<Recorder>, setting: &str| act(s, BubbleAction::ToggleRingSetting { brush: wash, setting: setting.into() });
-    assert!(toggle(&mut restored, "wet_edge").is_err(), "six arcs fill the ring");
-    toggle(&mut restored, "edge_width").unwrap();
-    toggle(&mut restored, "wet_edge").unwrap();
-    assert_eq!(ring(&restored), ["water_load", "dry_flow", "paint", "pull", "dilution", "wet_edge"]);
-    assert!(!rows(&restored).iter().any(|(setting, _)| setting == "edge_width"), "a removed hidden setting leaves the menu");
+    assert!(toggle(&mut restored, "wet_edge").is_err());
+    toggle(&mut restored, "hardness").unwrap();
+    assert_eq!(ring(&restored), ["water_load", "paint", "pull", "dilution", "hardness"]);
 }
 
 #[test]
@@ -3040,4 +3042,225 @@ fn scoped_panel_replacement_retires_old_bubble_color_continuations() {
     assert_eq!(s.state.colors, before);
     wheel_contact(&mut s, id, ContactPhase::Down, ColorWheelPart::Field, [20., -10.]).unwrap();
     wheel_contact(&mut s, id, ContactPhase::Cancel, ColorWheelPart::Field, [20., -10.]).unwrap();
+}
+
+#[test]
+fn short_work_area_wraps_all_twelve_watercolor_presets_inside_bounds_and_hits_each_in_order() {
+    let expected = [20u32, 21, 67, 70, 71, 72, 73, 68, 74, 69, 75, 76];
+    let overlap = |a: [f32; 2], sa: [f32; 2], b: [f32; 2], sb: [f32; 2]| {
+        (a[0] - b[0]).abs() < (sa[0] + sb[0]) * 0.5 - 0.5 && (a[1] - b[1]).abs() < (sa[1] + sb[1]) * 0.5 - 0.5
+    };
+    let cases = [
+        ("landscape_standalone", [800., 480.], [400., 240.], false),
+        ("landscape_anchored", [800., 480.], [400., 240.], true),
+        ("portrait_standalone", [480., 800.], [240., 400.], false),
+        ("portrait_anchored", [480., 800.], [240., 400.], true),
+        ("narrow_anchored", [400., 480.], [228., 240.], true),
+        ("tight_anchored", [480., 400.], [155., 228.], true),
+    ];
+
+    for (name, work_area, offset, anchored) in cases {
+        let mut s = desk();
+        invoke(&mut s, CommandId::Brush);
+        s.dispatch(UiAction::SelectToolGroup { group: ToolGroup::Watercolor }).unwrap();
+        let id = if anchored {
+            take_control(&mut s, ToolbarControl::Command { command: CommandId::Brush }, FAR)
+        } else {
+            take(&mut s, BubbleGrab::Variant { variant: ToolVariant::BrushGroup { group: ToolGroup::Watercolor } }, FAR)
+        };
+        invoke(&mut s, CommandId::ZenMode);
+        let probe = s.state.workspace.layout.free_area([1000., 1000.]);
+        let viewport = [work_area[0] + (1000. - probe.width), work_area[1] + (1000. - probe.height)];
+        s.set_viewport(viewport, [viewport[0] as u32, viewport[1] as u32]).unwrap();
+        let bounds = s.state.workspace.layout.free_area(viewport);
+        assert!((bounds.width - work_area[0]).abs() < 1e-3 && (bounds.height - work_area[1]).abs() < 1e-3, "{name}: work area {bounds:?}");
+        let center = [bounds.x + offset[0], bounds.y + offset[1]];
+        s.state.workspace.layout.bubbles.get_mut(id).unwrap().place(center, viewport);
+
+        let open_chooser = |s: &mut UiSession<Recorder>| {
+            if anchored {
+                open_ring(s, id);
+                let wc_label = ToolGroup::Watercolor.localized_label(s.localization());
+                let wc_medium = items(&view(s, id), ChooserKind::Medium)
+                    .into_iter()
+                    .find(|item| item.label == wc_label.as_ref())
+                    .unwrap();
+                if !wc_medium.shown {
+                    choose(s, id, ContactPhase::Down, wc_medium.center);
+                    choose(s, id, ContactPhase::Up, wc_medium.center);
+                }
+            } else {
+                tap(s, id);
+                if view(s, id).chooser.is_empty() {
+                    tap(s, id);
+                }
+            }
+            view(s, id)
+        };
+
+        let open = open_chooser(&mut s);
+        let brushes = items(&open, ChooserKind::Brush);
+        assert_eq!(brushes.iter().filter_map(|i| i.preview).collect::<Vec<_>>(), expected, "{name}");
+
+        let bubble_center = s.state.workspace.layout.bubbles.get(id).unwrap().center(viewport);
+        for (i, item) in brushes.iter().enumerate() {
+            let [w, h] = item.size();
+            let world = [bubble_center[0] + item.center[0], bubble_center[1] + item.center[1]];
+            assert!(
+                world[0] - w * 0.5 >= bounds.x - 0.5
+                    && world[0] + w * 0.5 <= bounds.x + bounds.width + 0.5
+                    && world[1] - h * 0.5 >= bounds.y - 0.5
+                    && world[1] + h * 0.5 <= bounds.y + bounds.height + 0.5,
+                "{name}: preset {} at {world:?} clips {bounds:?}",
+                expected[i]
+            );
+            let gap = [(item.center[0].abs() - w * 0.5).max(0.), (item.center[1].abs() - h * 0.5).max(0.)];
+            assert!(
+                gap[0].hypot(gap[1]) >= TOOL_BUBBLE * 0.5,
+                "{name}: preset {} at {:?} overlaps center bubble",
+                expected[i],
+                item.center
+            );
+            for (j, other) in brushes.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !overlap(item.center, item.size(), other.center, other.size()),
+                    "{name}: presets {} and {} overlap at {:?} / {:?}",
+                    expected[i],
+                    expected[j],
+                    item.center,
+                    other.center
+                );
+            }
+            for ring_item in open.chooser.iter().filter(|entry| entry.kind != ChooserKind::Brush) {
+                assert!(
+                    !overlap(item.center, item.size(), ring_item.center, ring_item.size()),
+                    "{name}: preset {} at {:?} overlaps ring item {} at {:?}",
+                    expected[i],
+                    item.center,
+                    ring_item.label,
+                    ring_item.center
+                );
+                if ring_item.shown {
+                    let tc = [ring_item.tag.x + ring_item.tag.width * 0.5, ring_item.tag.y + ring_item.tag.height * 0.5];
+                    assert!(
+                        !overlap(item.center, item.size(), tc, [ring_item.tag.width, ring_item.tag.height]),
+                        "{name}: preset {} at {:?} overlaps shown medium tag {} ({:?})",
+                        expected[i],
+                        item.center,
+                        ring_item.label,
+                        ring_item.tag
+                    );
+                }
+            }
+            assert!(matches!(open.hit(item.center), Some(BubbleHit::Item(_))), "{name}: preset {} is hittable", expected[i]);
+        }
+
+        for (index, &preset_id) in expected.iter().enumerate() {
+            let open = if view(&s, id).chooser.is_empty() { open_chooser(&mut s) } else { view(&s, id) };
+            let target = items(&open, ChooserKind::Brush)[index].clone();
+            choose(&mut s, id, ContactPhase::Down, target.center);
+            choose(&mut s, id, ContactPhase::Up, target.center);
+            assert_eq!(s.state.brush.preset, preset_id, "{name}: hitting index {index} selects {preset_id}");
+            assert!(view(&s, id).chooser.is_empty(), "{name}: selecting {preset_id} closes chooser");
+        }
+    }
+}
+
+#[test]
+fn phone_anchored_chooser_paginates_all_watercolor_presets_and_selects_dry_brush() {
+    let expected: Vec<u32> = [
+        DefaultBrushPreset::WatercolorWash,
+        DefaultBrushPreset::WetWatercolor,
+        DefaultBrushPreset::WatercolorDetail,
+        DefaultBrushPreset::FlatWash,
+        DefaultBrushPreset::Mop,
+        DefaultBrushPreset::Filbert,
+        DefaultBrushPreset::Rigger,
+        DefaultBrushPreset::WatercolorGlaze,
+        DefaultBrushPreset::Charger,
+        DefaultBrushPreset::ClearWater,
+        DefaultBrushPreset::LiftingBrush,
+        DefaultBrushPreset::DryBrush,
+    ]
+    .into_iter()
+    .map(|p| p as u32)
+    .collect();
+    let dry_brush = DefaultBrushPreset::DryBrush as u32;
+    let overlap = |a: [f32; 2], sa: [f32; 2], b: [f32; 2], sb: [f32; 2]| {
+        (a[0] - b[0]).abs() < (sa[0] + sb[0]) * 0.5 - 0.5 && (a[1] - b[1]).abs() < (sa[1] + sb[1]) * 0.5 - 0.5
+    };
+
+    let mut s = desk();
+    invoke(&mut s, CommandId::Brush);
+    s.dispatch(UiAction::SelectToolGroup { group: ToolGroup::Watercolor }).unwrap();
+    let id = take_control(&mut s, ToolbarControl::Command { command: CommandId::Brush }, FAR);
+    invoke(&mut s, CommandId::ZenMode);
+    let viewport = [320., 568.];
+    s.set_viewport(viewport, [320, 568]).unwrap();
+    let bounds = s.state.workspace.layout.free_area(viewport);
+    assert!((bounds.width - 308.).abs() < 1e-3 && (bounds.height - 514.).abs() < 1e-3, "work area {bounds:?}");
+    let center = [bounds.x + bounds.width * 0.5, bounds.y + bounds.height * 0.5];
+    s.state.workspace.layout.bubbles.get_mut(id).unwrap().place(center, viewport);
+
+    open_ring(&mut s, id);
+    let wc_label = ToolGroup::Watercolor.localized_label(s.localization());
+    let wc_medium = items(&view(&s, id), ChooserKind::Medium)
+        .into_iter()
+        .find(|item| item.label == wc_label.as_ref())
+        .unwrap();
+    if !wc_medium.shown {
+        choose(&mut s, id, ContactPhase::Down, wc_medium.center);
+        choose(&mut s, id, ContactPhase::Up, wc_medium.center);
+    }
+
+    let bubble_center = s.state.workspace.layout.bubbles.get(id).unwrap().center(viewport);
+    let mut seen = Vec::new();
+    for step in 0..8 {
+        let open = view(&s, id);
+        let brushes = items(&open, ChooserKind::Brush);
+        assert!(!brushes.is_empty(), "page {step} must show presets");
+        for (i, item) in brushes.iter().enumerate() {
+            let [w, h] = item.size();
+            let world = [bubble_center[0] + item.center[0], bubble_center[1] + item.center[1]];
+            assert!(
+                world[0] - w * 0.5 >= bounds.x - 0.5
+                    && world[0] + w * 0.5 <= bounds.x + bounds.width + 0.5
+                    && world[1] - h * 0.5 >= bounds.y - 0.5
+                    && world[1] + h * 0.5 <= bounds.y + bounds.height + 0.5,
+                "page {step} item {} at {world:?} clips {bounds:?}",
+                item.label
+            );
+            let gap = [(item.center[0].abs() - w * 0.5).max(0.), (item.center[1].abs() - h * 0.5).max(0.)];
+            assert!(gap[0].hypot(gap[1]) >= TOOL_BUBBLE * 0.5);
+            for other in brushes.iter().skip(i + 1) {
+                assert!(!overlap(item.center, item.size(), other.center, other.size()));
+            }
+            for ring_item in open.chooser.iter().filter(|entry| entry.kind != ChooserKind::Brush) {
+                assert!(!overlap(item.center, item.size(), ring_item.center, ring_item.size()));
+                if ring_item.shown {
+                    let tc = [ring_item.tag.x + ring_item.tag.width * 0.5, ring_item.tag.y + ring_item.tag.height * 0.5];
+                    assert!(!overlap(item.center, item.size(), tc, [ring_item.tag.width, ring_item.tag.height]));
+                }
+            }
+            assert!(matches!(open.hit(item.center), Some(BubbleHit::Item(_))));
+        }
+        for preset in brushes.iter().filter_map(|item| item.preview) {
+            if !seen.contains(&preset) {
+                seen.push(preset);
+            }
+        }
+        if let Some(dry) = brushes.iter().find(|item| item.preview == Some(dry_brush)).cloned() {
+            assert_eq!(seen, expected, "all 12 watercolor presets are reachable in table order");
+            choose(&mut s, id, ContactPhase::Down, dry.center);
+            choose(&mut s, id, ContactPhase::Up, dry.center);
+            assert_eq!(s.state.brush.preset, dry_brush, "Dry Brush is selectable on a 320x568 viewport");
+            assert!(view(&s, id).chooser.is_empty());
+            return;
+        }
+        let pager = brushes.iter().find(|item| item.preview.is_none()).cloned().expect("truncated chooser must expose a page control");
+        choose(&mut s, id, ContactPhase::Down, pager.center);
+        choose(&mut s, id, ContactPhase::Up, pager.center);
+        assert!(!view(&s, id).chooser.is_empty(), "turning a page keeps the chooser open");
+    }
+    panic!("Dry Brush was not reached across chooser pages; saw {seen:?}");
 }

@@ -6843,7 +6843,34 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.brush_editable() && layer_engine::can_taper(self.engine.configured_brush()) {
             let items = tool_settings::TAPER_COMMANDS.into_iter().map(|command| { let state = self.command(command); state.choice_item(state.label.clone()) }).collect();
             self.state.tool_extra.extend(tool_settings::section_choice(tool_settings::TAPER, MessageId::TOOL_SETTING_TAPER_TYPE, MessageId::TOOL_SETTING_GROUP_TAPER,
-                &self.state.tool_settings, items, &self.state.localization));
+                true, &self.state.tool_settings, items, &self.state.localization));
+        }
+        if self.brush_editable()
+            && let Some(choice) = tool_settings::choice("watercolor_tip")
+            && choice.applies(self.engine.configured_brush())
+        {
+            let current = choice.value(self.engine.configured_brush());
+            let items = (choice.options)()
+                .into_iter()
+                .map(|(value, label)| ToolSetItem {
+                    enabled: true,
+                    disabled_reason: None,
+                    label: self.state.localization.text(label),
+                    icon: ToolGroup::Watercolor.icon(),
+                    action: UiAction::SetToolSetting { id: choice.id.into(), value: f32::from(value) },
+                    tap_action: None,
+                    selected: value == current,
+                    preview: None,
+                    changed: false,
+                })
+                .collect();
+            let before = self.state.tool_panel_settings()
+                .find(|setting| setting.group_id.is_empty() && matches!(setting.id, "angle" | "smoothing_strength"))
+                .map(|setting| setting.id);
+            self.state.tool_extra.push(crate::ToolOption::Choice {
+                id: choice.id, label: self.state.localization.text(choice.label), segmented: false,
+                labeled: false, columns: None, beside: None, before, heading: None, items,
+            });
         }
         self.refresh_brush_settings();
     }

@@ -264,7 +264,8 @@ export function createEditorPanels({ selectionUi, app, wasmModule, state, elemen
           if(!spec.segmented){
             const field=choiceRow(spec.id,value=>dispatch(state().tool_extra.find(o=>o.Choice?.id===spec.id).Choice.items[Number(value)].action));
             field.input.dataset.toolExtraChoice=spec.id;
-            choices.push([spec.id,{update(option){const spec=option.Choice;field.update(spec.label,spec.items.map((item,index)=>({value:String(index),label:item.label,enabled:item.enabled})),String(spec.items.findIndex(i=>i.selected)));}}]);body.append(field.row);continue;
+            choices.push([spec.id,{update(option){const spec=option.Choice;field.update(spec.label,spec.items.map((item,index)=>({value:String(index),label:item.label,enabled:item.enabled})),String(spec.items.findIndex(i=>i.selected)));}}]);
+            if(spec.before)before.set(spec.before,{spec,bar:field.row});else body.append(field.row);continue;
           }
           const field=choiceField({app,element,button,icon},spec,dispatch),bar=field.row;
           bar.dataset.toolChoiceBar=spec.id;
@@ -280,7 +281,7 @@ export function createEditorPanels({ selectionUi, app, wasmModule, state, elemen
               onChange:(index,value)=>dispatch({type:'set_tool_setting',id:bounds[index].id,value})});
             body.append(range);continue;
           }
-          if(field.group_id!==group){
+          if(!group||field.group_id!==group){
             group=field.group_id;grouped=null;gridGroup=false;const extra=beside.get(field.id),opening=before.get(field.id);
             if(opening?.spec.heading)body.append(element('h3','',()=>state().tool_extra.find(o=>o.Choice?.id===opening.spec.id)?.Choice.heading??''),opening.bar);
             if(group)body.append(element('h3','',()=>state().tool_extra.find(o=>o.Choice?.beside===field.id)?.Choice.label??state().tool_settings.find(f=>f.id===field.id)?.group??''));

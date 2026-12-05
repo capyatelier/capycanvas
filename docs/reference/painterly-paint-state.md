@@ -20,12 +20,13 @@ The renderer implements these bounded kinds of state:
 | --- | --- | --- | --- |
 | Stroke coverage | two sparse R32Float 256×256 pages per touched color page | keyed to layer + stroke ID | uniform accumulation |
 | Starting paint | one immutable sparse RGBA page per touched color page | keyed to layer + stroke ID | partial-opacity pointwise paint, erase and retouch |
-| Watercolor wash | per-layer atlas of 64×64-cell slots: f32 water, pigment, flow and deposit, extent words, links and paper | from its first dab until the capture that ends it is backed | simulated flow, written into the layer's pages |
+| Watercolor wash | per-layer atlas of 64×64-cell slots: f32 water, pigment, flow, deposit, dry-tooth coverage and hold, extent words, links, paper, coarse momentum grid and per-stroke GPU brush records | from its first dab until the capture that ends it is backed | simulated flow, written into the layer's pages |
 | Watercolor wetness | one sparse R32Float surface per saved page; saved as U8/U16 tiles | persistent until merge | material identity and live edges of saved watercolor layers |
 | Wet brush reservoir | two 64×64 RGBA32Float textures | active wet stroke; reused | spatial carried RGB + paint amount for oils/gouache |
 
-Other wet brushes keep their state in the reservoir; only saved watercolor
-layers keep wetness on the canvas. Watercolor does not use the reservoir. A wetness value at
+Other wet brushes keep their state in the spatial wet reservoir; only saved watercolor
+layers keep wetness on the canvas, while active watercolor strokes use their own
+per-stroke scalar water/pigment belly and tip compartment records. A wetness value at
 or above the 2/255 floor marks watercolor paint and the amount above it is
 localized water, independent of pigment alpha. Every positive region remains wet until the user merges the
 result and continues on a new layer. Untouched dry media on the same raster
@@ -107,25 +108,32 @@ immediate one-contact destination ordering.
 A Watercolor stroke paints a wash that the renderer simulates on its layer. Only
 accepted dabs paint: each persistent dab injects water and pigment in the frame
 that carries it, a replayed batch skips the dabs its stroke has already
-injected, and predicted dabs neither inject nor draw. A dab is an ellipse shaped
-by its hardness, its water and the paper height; it does not read the brush tip.
-The wash keeps flowing, spreading and drying after pen-up. It keeps each 256×256
+injected, and predicted dabs neither inject nor draw. At stroke start the
+renderer snapshots a GPU brush record from the brush's diameter, water load,
+capacity, paint absorbance, pull, sharpness, bristle/blot character, ridge, hair
+drag, tip shape and seeded hair tracks, plus a tip pigment compartment and
+starting wetness sample. Each accepted contact advances bent teardrop/shaped-tip
+kinematics (Pointed round, Flat, Mop, Rigger or Filbert) from position, pressure,
+sample interval and tilt, exchanges water and pigment against the frame-opening
+reservoir with bristle character, dry-paper tooth, free-film/halo lift and tip
+exchange, accumulates Q48.16 deltas that settle into the brush record once per
+frame, applies rework ridge flux and six-track hair shear, and feeds coarse
+momentum forcing. On pen-up (open-to-closed transition), a dwell-gated lift bead
+transfers capped excess water and pigment from the remaining belly load. The
+wash keeps flowing, spreading and drying after pen-up. It keeps each 256×256
 tile it reaches as a slot of 64×64 cells, 4×4 pixels each, in the layer's atlas:
-water moves by a five-direction lattice Boltzmann flow whose links the layer's
-Paper blocks, an extent mask grows into wet cells 15 times a second of paper
-time, and a rim darkens the wash's edge. The selection closes the links of the
-cells it excludes. The wash steps on its own clock of paper time, at most two
-steps a frame, with blocking calibrated per step rate so fronts move alike. It
-starts at the display's rate of 30, 45, 60, 90 or 120 Hz, drops one rate after
-every eight consecutive frames that run late, down to 30 Hz, and climbs one rate
-after eight frames with room, up to the display's rate. It freezes once its
-wettest cell has stayed settled for half a second of paper time, or once 20
-seconds of paper time have passed since its last ink. A frozen wash stops
-stepping and growing but keeps its atlas: the engine then ends it with a
+water moves by a coarse momentum advector plus a five-direction two-rate lattice
+Boltzmann flow whose links the layer's Paper blocks, an extent mask grows into
+wet cells 15 times a second of paper time, and wet/dry coverage with dry-brush
+tooth shapes the baked edge. The selection closes the links of the cells it
+excludes. The wash steps on a fixed 60 Hz clock of paper time (at most two steps
+a frame) paced by measured GPU tile cost; coarse momentum demotes cleanly to
+lattice-only between strokes when full steps exceed frame budget. It freezes
+once its wettest cell has stayed settled for half a second of paper time, or
+once 20 seconds of paper time have passed since its last ink. A frozen wash
+stops stepping and growing but keeps its atlas: the engine then ends it with a
 capture, whose frame writes every tile that trails the wash, and the renderer
-releases the atlas once that capture is backed. Its step runs in 8×8 workgroups
-on adapters that allow at most 512 invocations per workgroup, and in 16×16
-workgroups otherwise.
+releases the atlas once that capture is backed.
 
 The wash writes into its layer's own live pages. A write bakes the layer's
 pixels from before the wash under the wash's paint, as an ordinary raster write
@@ -144,14 +152,17 @@ with `refresh_raster`, once the input queued before the request has been drawn.
 An action that writes a wet layer first hands it over with an ending capture,
 and the wash ends at that root.
 
-Tool Settings shows four Watercolor controls: Water load sets each dab's water,
-Wet bleed how far water spreads, Bleed distance how slowly the wash dries, and
-Edge strength how dark its rim becomes. Edge width, Dry bleed, Paint, Pull and
-Dilution are left out of the panel but still apply: Edge width sets how long
-arriving water keeps darkening the rim, Dry bleed how a front pins and wicks at
-dry paper, Paint and Dilution the pigment a dab carries, and Pull the suspended
-pigment it lifts. Saved bubble rings and toolbar bindings keep editing them.
-Watercolor has no brush reservoir, and Tool Settings hides its Color mixing
+Tool Options and Brush Settings expose Brush shape under Tip (Pointed round,
+Flat, Mop, Rigger and Filbert), promote Water load and Paint as Watercolor's
+primary controls after Size and Strength, and expose Pull and Dilution under
+Mixing and Character under Watercolor. Water load and capacity set the brush
+reservoir's opening water volume, Paint and Dilution set its opening pigment
+absorbance, Pull scales wet pickup, Character scales bristle and blot texture,
+and Brush shape selects the contact tip geometry. The retired wash keys
+(`wet_edge`, `edge_width`, `wet_flow`, `dry_flow` and `distance`) are hidden
+from Tool Settings, Tool Options, Brush Settings and bubble rings, while
+remaining readable for saved-data compatibility. Watercolor does not use the
+spatial oil/gouache brush reservoir, and Tool Settings hides its Color mixing
 choice, which the wash does not read.
 
 Deterministic random rotation and small symmetric size jitter remain contact
@@ -163,11 +174,12 @@ tilt, or twist without changing the raster interface.
 ### Saved transport settings
 
 `BrushTransport` saves a brush-owned, document-anchored conductance texture plus
-scale, contrast, maximum distance, water load, wet-to-wet flow, and wet-to-dry
-flow. Four built-in seamless fields cover long/short and broad/narrow fibers.
-The wash reads water load, wet-to-wet flow (Wet bleed), wet-to-dry flow (Dry
-bleed) and maximum distance (Bleed distance). The layer's Paper shapes the flow,
-so the conductance texture, scale and contrast are kept but not read.
+scale, contrast, maximum distance, water load, wet-to-wet flow, wet-to-dry
+flow, `capacity` and `pull_scale` (both defaulting to `1`). Four built-in
+seamless fields cover long/short and broad/narrow fibers. The wash reads water
+load, `capacity` and `pull_scale`; the layer's Paper shapes the flow, so the
+conductance texture, scale, contrast, wet-to-wet flow, wet-to-dry flow and
+maximum distance remain saved for compatibility.
 
 ### Saved wetness
 

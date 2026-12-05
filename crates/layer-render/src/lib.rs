@@ -283,6 +283,7 @@ pub struct DabStyle {
     pub alpha_locked: bool,
     pub selection: Option<std::sync::Arc<layer_core::Selection>>,
     pub tip: BrushTip,
+    pub watercolor_tip: layer_core::WatercolorTip,
     pub mode: DabMode,
     pub execution: BrushExecution,
     pub grain: Option<BrushGrain>,
@@ -307,6 +308,23 @@ impl DabStyle {
     }
 
     pub fn for_brush(brush: &layer_core::BrushSnapshot, tool: layer_core::StrokeTool) -> Self {
+        let watercolor_erase = brush.execution_class() == BrushExecution::Watercolor
+            && tool == layer_core::StrokeTool::Eraser;
+        let execution = if watercolor_erase {
+            BrushExecution::Dry
+        } else {
+            brush.execution_class()
+        };
+        let contact = if watercolor_erase {
+            None
+        } else {
+            brush.contact.map(|mut material| {
+                if execution != BrushExecution::Watercolor {
+                    material.fibers *= (brush.diameter / 128.).max(1.);
+                }
+                material
+            })
+        };
         Self {
             diameter: brush.diameter,
             spacing: brush.spacing,
@@ -314,14 +332,12 @@ impl DabStyle {
             alpha_locked: false,
             selection: None,
             tip: brush.tip.clone(),
+            watercolor_tip: brush.shape.watercolor_tip,
             mode: match tool {
                 layer_core::StrokeTool::Brush => DabMode::Paint,
                 layer_core::StrokeTool::Eraser => DabMode::Erase,
             },
-            execution: match (brush.execution_class(), tool) {
-                (BrushExecution::Watercolor, layer_core::StrokeTool::Eraser) => BrushExecution::Dry,
-                (execution, _) => execution,
-            },
+            execution,
             grain: brush.grain.clone(),
             paper: None,
             rendering: brush.rendering,
@@ -330,10 +346,7 @@ impl DabStyle {
             deform: brush.deform,
             blender: brush.blender,
             liquify: None,
-            contact: brush.contact.map(|mut material| {
-                material.fibers *= (brush.diameter / 128.).max(1.);
-                material
-            }),
+            contact,
             retouch: None,
             blend_space: layer_core::BlendSpace::Linear,
         }
@@ -396,7 +409,8 @@ pub const WATERCOLOR_TRANSPORT_MARGIN: f32 = 32.;
 pub fn watercolor_footprint(dabs: &[Dab], margin: bool, tiles: [u32; 2]) -> impl Iterator<Item = [u32; 2]> + '_ {
     let side = layer_core::raster::TILE_SIZE as f32;
     dabs.iter().filter(|dab| dab.flow > 0.).flat_map(move |dab| {
-        let reach = dab.radii[0].max(dab.radii[1]) * 1.07 + 4. + if margin { WATERCOLOR_TRANSPORT_MARGIN } else { 0. };
+        let r = dab.radii[0].max(dab.radii[1]);
+        let reach = if margin { r * 2.5 + 12. + WATERCOLOR_TRANSPORT_MARGIN } else { r * 1.45 + 12. };
         let span = |center: f32, tiles: u32| {
             let [first, last] = [center - reach, center + reach].map(|v| (v / side).floor());
             first.max(0.) as u32..(last + 1.).clamp(0., tiles as f32) as u32

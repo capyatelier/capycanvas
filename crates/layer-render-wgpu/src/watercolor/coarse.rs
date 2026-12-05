@@ -20,6 +20,7 @@ const FORCES_BYTES: u64 = MAX_FORCES as u64 * FORCE_STRIDE;
 const COARSE_SLOT_BYTES: u64 = 16;
 pub(crate) const TILE_SUMS_ROW_BYTES: u64 = (super::ATLAS_SLOTS * 32) as u64;
 pub(crate) const MAX_DV_PER_SAMPLE: f32 = 0.18;
+pub(crate) const MAX_KICK_RADIUS: f32 = 31.0;
 const SAMPLES_PER_TICK: f32 = 4.0;
 const FORCE_BETA: f32 = 0.7;
 const FORCE_INWARD: f32 = 3.0;
@@ -71,9 +72,10 @@ impl CoarseForce {
                 dv[1] *= s;
             }
         }
+        let r_kick = rf.min(MAX_KICK_RADIUS);
         let goal = [
-            FORCE_BETA * SAMPLES_PER_TICK * v[0] + FORCE_INWARD * rf * SAMPLES_PER_TICK * dv[0],
-            FORCE_BETA * SAMPLES_PER_TICK * v[1] + FORCE_INWARD * rf * SAMPLES_PER_TICK * dv[1],
+            FORCE_BETA * SAMPLES_PER_TICK * v[0] + FORCE_INWARD * r_kick * SAMPLES_PER_TICK * dv[0],
+            FORCE_BETA * SAMPLES_PER_TICK * v[1] + FORCE_INWARD * r_kick * SAMPLES_PER_TICK * dv[1],
         ];
         let drag = 1.0 - (1.0 - FORCE_DRAG).powf(dt);
         Self { center, radius: rf, drag, goal }
@@ -778,6 +780,10 @@ impl CoarseState {
 
     pub(crate) fn stats_buffer(&self) -> &wgpu::Buffer {
         &self.carry_stats
+    }
+
+    pub(crate) fn tile_sums(&self) -> &wgpu::Buffer {
+        &self.tile_sums
     }
 
     pub(crate) fn mark_dirty(&mut self) {

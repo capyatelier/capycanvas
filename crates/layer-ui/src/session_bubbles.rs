@@ -28,6 +28,13 @@ struct BeadContact {
 struct Chooser {
     id: u32,
     medium: Option<ToolGroup>,
+    page: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ChooserAction {
+    Variant(ToolVariant),
+    Page(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -490,7 +497,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn saved_ring(&self, brush: u32) -> Option<Vec<String>> {
         self.state.workspace.layout.bubbles.ring(self.tools.base_id(brush)).map(|saved| {
-            saved.iter().map(|id| tool_settings::row(id)).fold(Vec::new(), |mut ring, id| {
+            saved.iter().map(|id| tool_settings::row(id)).filter(|id| !tool_settings::retired(id)).fold(Vec::new(), |mut ring, id| {
                 if !ring.iter().any(|kept: &String| kept == id) {
                     ring.push(id.to_owned());
                 }
@@ -577,7 +584,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .collect()
     }
 
-    fn chooser_items(&self, bubble: &ToolBubble, chooser: Chooser) -> (Vec<ChooserItem>, Vec<Option<ToolVariant>>) {
+    fn chooser_items(&self, bubble: &ToolBubble, chooser: Chooser) -> (Vec<ChooserItem>, Vec<ChooserAction>) {
         let state = &self.state;
         let center = bubble.center(self.bubble_viewport());
         let bounds = self.bubble_state.bounds.map_or_else(|| self.state.workspace.layout.free_area(self.bubble_viewport()), |(_, b)| b);
@@ -592,16 +599,55 @@ impl<R: CanvasRenderer> UiSession<R> {
             enabled: true,
             tag: tag_bounds(at, 0.),
         };
-        let column = |group: ToolGroup, medium: Option<([f32; 2], f32, f32)>| {
+        let column = |group: ToolGroup, medium: Option<([f32; 2], f32, f32)>, obstacles: &[[f32; 2]]| {
             let ids: Vec<_> = tools::group_presets(group).collect();
-            chooser_column(ids.len(), center, medium, bounds)
-                .into_iter()
-                .zip(ids)
-                .map(|(at, id)| (brush_item(id, at), Some(ToolVariant::BrushPreset { id })))
-                .collect::<Vec<_>>()
+            let slots = crate::bubbles::chooser_column_around(ids.len(), center, medium, obstacles, bounds);
+            if slots.len() >= ids.len() {
+                return slots
+                    .into_iter()
+                    .zip(ids)
+                    .map(|(at, id)| (brush_item(id, at), ChooserAction::Variant(ToolVariant::BrushPreset { id })))
+                    .collect::<Vec<_>>();
+            }
+            if slots.len() < 2 {
+                let skip = chooser.page % ids.len().max(1);
+                return slots
+                    .into_iter()
+                    .zip(ids.into_iter().skip(skip))
+                    .map(|(at, id)| (brush_item(id, at), ChooserAction::Variant(ToolVariant::BrushPreset { id })))
+                    .collect::<Vec<_>>();
+            }
+            let per_page = slots.len() - 1;
+            let pages = ids.len().div_ceil(per_page);
+            let page = chooser.page % pages;
+            let start = page * per_page;
+            let end = (start + per_page).min(ids.len());
+            let next_page = (page + 1) % pages;
+            let mut out: Vec<_> = slots[..end - start]
+                .iter()
+                .copied()
+                .zip(ids[start..end].iter().copied())
+                .map(|(at, id)| (brush_item(id, at), ChooserAction::Variant(ToolVariant::BrushPreset { id })))
+                .collect();
+            let at = slots[slots.len() - 1];
+            out.push((
+                ChooserItem {
+                    kind: ChooserKind::Brush,
+                    center: at,
+                    label: format!("{} / {}", page + 1, pages),
+                    icon: "go-next",
+                    preview: None,
+                    selected: false,
+                    shown: false,
+                    enabled: true,
+                    tag: tag_bounds(at, 0.),
+                },
+                ChooserAction::Page(next_page),
+            ));
+            out
         };
-        let pairs: Vec<(ChooserItem, Option<ToolVariant>)> = match bubble.source {
-            BubbleSource::Medium { group } => column(group, None),
+        let pairs: Vec<(ChooserItem, ChooserAction)> = match bubble.source {
+            BubbleSource::Medium { group } => column(group, None, &[]),
             BubbleSource::Control { control } => {
                 let Some(group) = control.tool_group() else { return Default::default() };
                 let choices = self.group_choices(group, None);
@@ -632,15 +678,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 enabled: item.enabled,
                                 tag: tag_bounds(at, tag_width(&item.label)),
                             },
-                            Some(variant),
+                            ChooserAction::Variant(variant),
                         )
                     })
                     .collect();
-                let anchor = pairs.iter().find(|(_, variant)| shown.is_some_and(|group| *variant == Some(ToolVariant::BrushGroup { group })));
+                let anchor = pairs.iter().find(|(_, action)| {
+                    shown.is_some_and(|group| *action == ChooserAction::Variant(ToolVariant::BrushGroup { group }))
+                });
                 if let (Some(group), Some((item, _))) = (shown, anchor) {
                     let reach = pairs.iter().map(|(item, _)| item.center[0].hypot(item.center[1])).fold(0., f32::max);
                     let at = item.center;
-                    pairs.extend(column(group, Some((at, reach, item.tag.width))));
+                    let obstacles: Vec<[f32; 2]> = pairs.iter().map(|(item, _)| item.center).collect();
+                    pairs.extend(column(group, Some((at, reach, item.tag.width)), &obstacles));
                 }
                 pairs
             }
@@ -963,12 +1012,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if halo {
             self.set_halo(None);
             if view.kind != BubbleKind::Brush {
-                self.bubble_state.chooser = Some(Chooser { id, medium: None });
+                self.bubble_state.chooser = Some(Chooser { id, medium: None, page: 0 });
             }
         } else if self.bubble_has_sliders() {
             self.set_halo(Some(id));
         } else if view.kind != BubbleKind::Brush {
-            self.bubble_state.chooser = Some(Chooser { id, medium: None });
+            self.bubble_state.chooser = Some(Chooser { id, medium: None, page: 0 });
         }
         opened(self)
     }
@@ -976,10 +1025,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn choose(&mut self, id: u32, phase: ContactPhase, position: [f32; 2]) -> Result<UiChange, String> {
         let Some(chooser) = self.bubble_state.chooser.filter(|c| c.id == id) else { return Ok(UiChange::default()) };
         let bubble = self.bubble(id)?.clone();
-        let (items, variants) = self.chooser_items(&bubble, chooser);
+        let (items, actions) = self.chooser_items(&bubble, chooser);
         let hit = items.iter().position(|item| item.contains(position) && item.enabled);
-        let medium = hit.and_then(|i| match variants[i] {
-            Some(ToolVariant::BrushGroup { group }) => Some(group),
+        let medium = hit.and_then(|i| match actions[i] {
+            ChooserAction::Variant(ToolVariant::BrushGroup { group }) => Some(group),
             _ => None,
         });
         match phase {
@@ -987,17 +1036,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Some(group) = medium
                     && chooser.medium != Some(group)
                 {
-                    self.bubble_state.chooser = Some(Chooser { id, medium: Some(group) });
+                    self.bubble_state.chooser = Some(Chooser { id, medium: Some(group), page: 0 });
                     return Ok(self.changed(regions::BUBBLES, false));
                 }
                 Ok(UiChange::default())
             }
-            ContactPhase::Up => match hit.and_then(|i| variants[i]) {
-                Some(ToolVariant::BrushGroup { group }) => {
-                    self.bubble_state.chooser = Some(Chooser { id, medium: Some(group) });
+            ContactPhase::Up => match hit.map(|i| actions[i]) {
+                Some(ChooserAction::Page(page)) => {
+                    self.bubble_state.chooser = Some(Chooser { id, medium: chooser.medium, page });
                     Ok(self.changed(regions::BUBBLES, false))
                 }
-                Some(variant) => {
+                Some(ChooserAction::Variant(ToolVariant::BrushGroup { group })) => {
+                    self.bubble_state.chooser = Some(Chooser { id, medium: Some(group), page: 0 });
+                    Ok(self.changed(regions::BUBBLES, false))
+                }
+                Some(ChooserAction::Variant(variant)) => {
                     self.bubble_state.chooser = None;
                     let mut change = self.dispatch(self.variant_action(variant))?;
                     self.remember_tool_slots();

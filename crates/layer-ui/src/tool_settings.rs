@@ -3,7 +3,7 @@
 use crate::NumericControl;
 use crate::localization::{Localizer, MessageId, UiLanguage};
 use std::sync::Arc;
-use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, TaperMode};
+use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, TaperMode, WatercolorTip};
 use layer_engine::{can_taper, supports_timed_emission, supports_tip_variation};
 use serde::Serialize;
 
@@ -287,7 +287,7 @@ impl Definition {
             "taper_start_share" | "taper_end_share" => taper(|mode| mode == TaperMode::Proportional),
             "taper_pointiness" => taper(|mode| matches!(mode, TaperMode::Fixed | TaperMode::Proportional)),
             "hardness" => !brush.contact.is_some_and(|c| c.bristles.is_some()),
-            "spacing" => brush.contact.is_none(),
+            "spacing" => brush.contact.is_none() || brush.execution_class() == BrushExecution::Watercolor,
             "spacing_jitter" | "count" | "count_jitter" | "scatter_along" | "scatter_across"
             | "scatter_bias" | "flip_x" | "flip_y" => brush.is_stamp(),
             "timed_emission" => supports_timed_emission(brush),
@@ -297,12 +297,13 @@ impl Definition {
             "pull" => brush.execution_class() != BrushExecution::Smudge || !matches!(brush.blender.kind,
                 BlenderKind::Blur | BlenderKind::Sharpen | BlenderKind::Crystal | BlenderKind::Comb | BlenderKind::Dither),
             "persistence" => brush.wet_mix.average > 0.,
+            id if retired(id) => false,
             _ => true,
         }
     }
 
-    fn panel_hidden(&self, brush: &BrushSnapshot) -> bool {
-        brush.execution_class() == BrushExecution::Watercolor && matches!(self.id, "edge_width" | "dry_flow" | "paint" | "pull" | "dilution")
+    fn panel_hidden(&self, _brush: &BrushSnapshot) -> bool {
+        false
     }
 
     fn numeric(&self, brush: &BrushSnapshot) -> NumericControl {
@@ -330,7 +331,7 @@ fn default_primary(brush: &BrushSnapshot) -> &'static [&'static str] {
     } else {
         match brush.execution {
             BrushExecution::Wet => &["paint", "pull"],
-            BrushExecution::Watercolor => &["water_load", "wet_edge"],
+            BrushExecution::Watercolor => &["water_load", "paint"],
             BrushExecution::Smudge => &["pull", "spread"],
             BrushExecution::Liquify => &[],
             _ => &["hardness"],
@@ -523,15 +524,19 @@ fn has_aspect(brush: &BrushSnapshot) -> bool {
     !brush.contact.is_some_and(|c| c.bristles.is_some())
 }
 
-fn can_paint_color(brush: &BrushSnapshot) -> bool {
-    !matches!(brush.execution_class(), BrushExecution::Smudge | BrushExecution::Liquify)
-        && !brush.execution.retouches()
-        && !(brush.execution_class() == BrushExecution::Watercolor
+fn lays_no_pigment(brush: &BrushSnapshot) -> bool {
+    brush.moves_paint_only()
+        || (brush.execution_class() == BrushExecution::Watercolor
             && (brush.wet_mix.amount_of_paint <= 0.0 || brush.wet_mix.dilution >= 1.0))
 }
 
+fn can_paint_color(brush: &BrushSnapshot) -> bool {
+    !matches!(brush.execution_class(), BrushExecution::Smudge | BrushExecution::Liquify)
+        && !brush.execution.retouches()
+}
+
 pub(crate) fn paints_color(brush: &BrushSnapshot) -> bool {
-    can_paint_color(brush) && !brush.moves_paint_only()
+    can_paint_color(brush) && !lays_no_pigment(brush)
 }
 
 pub(crate) fn paints_color_for(base_preset: u32, brush: &BrushSnapshot) -> bool {
@@ -542,12 +547,12 @@ pub(crate) fn paints_color_for(base_preset: u32, brush: &BrushSnapshot) -> bool 
     if !can_paint_color(brush) {
         return false;
     }
-    if brush.execution_class() == BrushExecution::Wet
-        && preset.is_some_and(|p| !layer_core::default_brush(p).moves_paint_only())
+    if matches!(brush.execution_class(), BrushExecution::Wet | BrushExecution::Watercolor)
+        && preset.is_some_and(|p| !lays_no_pigment(&layer_core::default_brush(p)))
     {
         return true;
     }
-    !brush.moves_paint_only()
+    !lays_no_pigment(brush)
 }
 
 pub(crate) fn is_color_setting(id: &str) -> bool {
@@ -647,6 +652,14 @@ const ANGLE_FOLLOWS: [(u8, MessageId); 4] = [
     (3, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_TWIST),
 ];
 
+const WATERCOLOR_TIPS: [(WatercolorTip, MessageId); 5] = [
+    (WatercolorTip::Round, MessageId::BRUSH_SETTINGS_WATERCOLOR_TIP_POINTED_ROUND),
+    (WatercolorTip::Flat, MessageId::BRUSH_SETTINGS_WATERCOLOR_TIP_FLAT),
+    (WatercolorTip::Mop, MessageId::BRUSH_SETTINGS_WATERCOLOR_TIP_MOP),
+    (WatercolorTip::Rigger, MessageId::BRUSH_SETTINGS_WATERCOLOR_TIP_RIGGER),
+    (WatercolorTip::Filbert, MessageId::BRUSH_SETTINGS_WATERCOLOR_TIP_FILBERT),
+];
+
 pub(crate) const CHOICES: &[ChoiceSetting] = &[
     ChoiceSetting {
         id: "blend_mode",
@@ -677,6 +690,16 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         options: Vec::new,
         get: |b| u8::from(b.rendering.anti_aliasing),
         set: |b, v| { b.rendering.anti_aliasing = v == 1; true },
+    },
+    ChoiceSetting {
+        id: "watercolor_tip",
+        label: MessageId::BRUSH_SETTINGS_WATERCOLOR_TIP,
+        group: MessageId::TOOL_SETTING_GROUP_TIP,
+        toggle: false,
+        applicable: |b| b.execution_class() == BrushExecution::Watercolor,
+        options: || WATERCOLOR_TIPS.iter().map(|(tip, label)| (*tip as u8, *label)).collect(),
+        get: |b| b.shape.watercolor_tip as u8,
+        set: |b, v| WATERCOLOR_TIPS.iter().find(|(tip, _)| *tip as u8 == v).map(|(tip, _)| b.shape.watercolor_tip = *tip).is_some(),
     },
     ChoiceSetting {
         id: "squash_direction",
@@ -785,7 +808,7 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
 ];
 
 pub(crate) fn choice_basic(id: &str) -> bool {
-    matches!(id, "blend_mode" | "overlap" | "angle_follow" | "grain_placement" | "grain_mode" | TAPER | COLOR_MIXING)
+    matches!(id, "blend_mode" | "overlap" | "watercolor_tip" | "angle_follow" | "grain_placement" | "grain_mode" | TAPER | COLOR_MIXING)
 }
 
 pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
@@ -796,6 +819,10 @@ pub(crate) fn choice_in_use(id: &str, brush: &BrushSnapshot) -> bool {
         "squash_direction" => (brush.aspect - 1.0).abs() > 1e-4,
         _ => choice(id).is_some_and(|c| c.value(brush) != 0),
     }
+}
+
+pub(crate) fn retired(id: &str) -> bool {
+    matches!(id, "wet_edge" | "edge_width" | "wet_flow" | "dry_flow" | "distance")
 }
 
 pub(crate) fn editor_only(id: &str) -> bool {
@@ -832,9 +859,7 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
             | "pull"
             | "dilution"
             | "water_load"
-            | "wet_edge"
-            | "wet_flow"
-            | "distance"
+            | "watercolor_character"
             | "distortion"
             | "momentum"
     ) {
@@ -930,6 +955,8 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "dry_flow" => MessageId::TOOL_SETTING_ABOUT_DRY_FLOW,
         "distance" => MessageId::TOOL_SETTING_ABOUT_DISTANCE,
         "water_load" => MessageId::TOOL_SETTING_ABOUT_WATER_LOAD,
+        "watercolor_tip" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_TIP,
+        "watercolor_character" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_CHARACTER,
         "distortion" => MessageId::TOOL_SETTING_ABOUT_DISTORTION,
         "momentum" => MessageId::TOOL_SETTING_ABOUT_MOMENTUM,
         "smoothing_strength" => MessageId::TOOL_SETTING_ABOUT_SMOOTHING_STRENGTH,
@@ -1124,12 +1151,12 @@ pub(crate) fn taper(command: crate::CommandId) -> Option<TaperMode> {
     TAPER_COMMANDS.iter().position(|&taper| taper == command).map(|index| TAPER_MODES[index])
 }
 
-pub(crate) fn section_choice(id: &'static str, label: MessageId, section: MessageId, settings: &[ToolSetting], items: Vec<crate::ToolSetItem>,
+pub(crate) fn section_choice(id: &'static str, label: MessageId, section: MessageId, segmented: bool, settings: &[ToolSetting], items: Vec<crate::ToolSetItem>,
     localizer: &Localizer) -> Option<crate::ToolOption> {
     let order = group_order(section.key());
     let first = settings.iter().find(|setting| group_order(setting.group_id) >= order)?;
     Some(crate::ToolOption::Choice {
-        id, label: localizer.text(label), segmented: true, labeled: true, columns: None, beside: None, before: Some(first.id),
+        id, label: localizer.text(label), segmented, labeled: segmented, columns: None, beside: None, before: Some(first.id),
         heading: (first.group_id != section.key()).then(|| localizer.text(section)), items,
     })
 }
@@ -1320,6 +1347,7 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("dry_flow", MessageId::TOOL_SETTING_DRY_FLOW, Some(MessageId::TOOL_SETTING_GROUP_BLEED), NumericControl::percent, |b| b.transport.as_mut().map(|t| &mut t.dry_flow)).neutral(0.0),
     Definition::field("distance", MessageId::TOOL_SETTING_DISTANCE, Some(MessageId::TOOL_SETTING_GROUP_BLEED), || NumericControl { soft_max: 40., ..NumericControl::number(0.0, 96.0, 1.0, 1) }.unit("px"), |b| b.transport.as_mut().map(|t| &mut t.distance)),
     Definition::field("water_load", MessageId::TOOL_SETTING_WATER_LOAD, Some(MessageId::TOOL_SETTING_GROUP_BLEED), NumericControl::percent, |b| b.transport.as_mut().map(|t| &mut t.water_load)),
+    Definition::field("watercolor_character", MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER, Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR), NumericControl::percent, |b| b.contact.as_mut().filter(|_| b.execution == BrushExecution::Watercolor).map(|c| &mut c.fiber_strength)),
     Definition::field("distortion", MessageId::TOOL_SETTING_DISTORTION, Some(MessageId::TOOL_SETTING_GROUP_LIQUIFY), NumericControl::percent, |b| (b.execution == BrushExecution::Liquify && b.deform.mode != LiquifyMode::Reconstruct).then_some(&mut b.deform.distortion)),
     Definition::field("momentum", MessageId::TOOL_SETTING_MOMENTUM, Some(MessageId::TOOL_SETTING_GROUP_LIQUIFY), NumericControl::percent, |b| (b.execution == BrushExecution::Liquify && b.deform.mode != LiquifyMode::Reconstruct).then_some(&mut b.deform.momentum)),
     Definition::field(
@@ -1666,7 +1694,7 @@ mod tests {
     }
 
     #[test]
-    fn watercolor_lists_exactly_its_four_wash_controls() {
+    fn watercolor_exposes_effective_wash_controls_and_drops_dead_ones() {
         let english = Localizer::shared(UiLanguage::English);
         let wash_groups = [MessageId::TOOL_SETTING_GROUP_WATERCOLOR, MessageId::TOOL_SETTING_GROUP_BLEED, MessageId::TOOL_SETTING_GROUP_MIXING];
         let wash = |preset: DefaultBrushPreset| {
@@ -1676,17 +1704,44 @@ mod tests {
             shown.sort_unstable();
             shown
         };
-        for preset in [DefaultBrushPreset::WatercolorWash, DefaultBrushPreset::WetWatercolor] {
+        let dead = ["wet_edge", "edge_width", "wet_flow", "dry_flow", "distance"];
+        for preset in [
+            DefaultBrushPreset::WatercolorWash,
+            DefaultBrushPreset::WetWatercolor,
+            DefaultBrushPreset::WatercolorDetail,
+            DefaultBrushPreset::FlatWash,
+            DefaultBrushPreset::Mop,
+            DefaultBrushPreset::Filbert,
+            DefaultBrushPreset::Rigger,
+            DefaultBrushPreset::WatercolorGlaze,
+            DefaultBrushPreset::Charger,
+            DefaultBrushPreset::ClearWater,
+            DefaultBrushPreset::LiftingBrush,
+            DefaultBrushPreset::DryBrush,
+        ] {
             let brush = default_brush(preset);
-            assert_eq!(wash(preset), ["distance", "water_load", "wet_edge", "wet_flow"], "{preset:?}");
+            assert_eq!(wash(preset), ["dilution", "paint", "pull", "water_load", "watercolor_character"], "{preset:?}");
             assert!(!color_mixing_visible(&brush), "{preset:?} hides Color mixing");
-            assert_eq!(ring_defaults(preset as u32, &brush, &controls(preset as u32, &brush, &english)), ["water_load", "wet_edge"]);
-            for (id, value) in [("edge_width", 3.), ("dry_flow", 0.4), ("paint", 0.6), ("pull", 0.6), ("dilution", 0.6)] {
+            assert_eq!(ring_defaults(preset as u32, &brush, &controls(preset as u32, &brush, &english)), ["water_load", "paint"]);
+            let all_applicable: Vec<_> = applicable(preset as u32, &brush, &english).into_iter().map(|c| c.id).collect();
+            for id in dead {
+                assert!(!all_applicable.contains(&id), "{preset:?} hides dead {id} from rings");
+                assert!(defined(id) && readable(id), "saved compatibility keeps {id} readable");
+            }
+            for (id, value) in [("wet_edge", 0.4), ("edge_width", 3.), ("wet_flow", 0.5), ("dry_flow", 0.4), ("distance", 10.)] {
                 assert!(edit(&brush, id, value, &english).is_ok(), "{preset:?} keeps saved {id}");
+            }
+            let tip_choice = choice("watercolor_tip").unwrap();
+            assert!(tip_choice.applies(&brush));
+            assert_eq!((tip_choice.options)().len(), 5);
+            for tip in WatercolorTip::ALL {
+                let updated = edit(&brush, "watercolor_tip", f32::from(tip as u8), &english).unwrap();
+                assert_eq!(updated.shape.watercolor_tip, tip);
             }
         }
         for preset in [DefaultBrushPreset::WetRound, DefaultBrushPreset::Smudge] {
             assert!(color_mixing_visible(&default_brush(preset)), "{preset:?} keeps Color mixing");
+            assert!(!choice("watercolor_tip").unwrap().applies(&default_brush(preset)));
         }
         assert!(wash(DefaultBrushPreset::WetRound).contains(&"paint") && wash(DefaultBrushPreset::WetRound).contains(&"dilution"));
     }

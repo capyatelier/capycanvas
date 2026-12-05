@@ -329,36 +329,41 @@ fn fixed_taper_sliders_follow_the_shared_log_curve_to_fifty_widths() {
 }
 
 #[test]
-fn watercolor_toolbar_bindings_still_edit_its_hidden_settings() {
+fn watercolor_toolbar_bindings_edit_live_settings_and_preserve_saved_legacy_overrides() {
     use layer_core::ColorMixSpace;
     let mut s = session(Platform::Gtk);
     s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
     let bound = |s: &mut UiSession<Recorder>, action: UiAction| s.dispatch(UiAction::ToolbarEdit { context: s.state.toolbar_context(), action: Box::new(action) });
-    assert!(!s.state.tool_settings.iter().any(|setting| matches!(setting.id, "edge_width" | "dilution")), "the panel hides them");
-    let width = s.engine.configured_brush().rendering.edge_width;
-    bound(&mut s, UiAction::StepToolSetting { id: "edge_width".into(), steps: 1. }).unwrap();
-    assert!(s.engine.configured_brush().rendering.edge_width > width);
+    for dead in ["wet_edge", "edge_width", "wet_flow", "dry_flow", "distance"] {
+        assert!(!s.state.tool_settings.iter().any(|setting| setting.id == dead));
+    }
+    for live in ["water_load", "paint", "pull", "dilution"] {
+        assert!(s.state.tool_settings.iter().any(|setting| setting.id == live));
+    }
     bound(&mut s, UiAction::SetToolSetting { id: "dilution".into(), value: 0.3 }).unwrap();
     assert_eq!(s.engine.configured_brush().wet_mix.dilution, 0.3);
     bound(&mut s, UiAction::Invoke { command: CommandId::ColorMixClassic }).unwrap();
     assert_eq!(s.engine.configured_brush().wet_mix.mix_space, ColorMixSpace::Classic);
     assert!(!s.state.tool_actions.iter().any(|action| action.group() == Some(ToolActionGroup::ColorMixing)));
 
-    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let mut saved_value = serde_json::to_value(s.editing_state()).unwrap();
+    saved_value["tools"]["overrides"][(DefaultBrushPreset::WatercolorWash as u32).to_string()]["edge_width"] = serde_json::json!(6.0);
+    saved_value["tools"]["overrides"][(DefaultBrushPreset::WatercolorWash as u32).to_string()]["wet_edge"] = serde_json::json!(0.5);
     let mut reopened = session(Platform::Gtk);
-    reopened.restore_editing(serde_json::from_str(&saved).unwrap()).unwrap();
+    reopened.restore_editing(EditingState::restore(&saved_value.to_string(), &Localizer::shared(UiLanguage::English))).unwrap();
     reopened.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
     let brush = reopened.engine.configured_brush();
-    assert_eq!((brush.wet_mix.dilution, brush.wet_mix.mix_space), (0.3, ColorMixSpace::Classic), "saved values survive reopening");
+    assert_eq!((brush.wet_mix.dilution, brush.wet_mix.mix_space, brush.rendering.edge_width, brush.rendering.wet_edge), (0.3, ColorMixSpace::Classic, 6.0, 0.5));
     bound(&mut reopened, UiAction::StepToolSetting { id: "dilution".into(), steps: 1. }).unwrap();
-    assert!(reopened.engine.configured_brush().wet_mix.dilution > 0.3, "a restored binding edits through normal dispatch");
+    assert!(reopened.engine.configured_brush().wet_mix.dilution > 0.3);
     let value = crate::tool_settings::value;
     let defaults = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
-    for id in ["edge_width", "dry_flow", "paint", "pull", "dilution"] {
-        bound(&mut reopened, UiAction::StepToolSetting { id: id.into(), steps: 1. }).unwrap();
-        assert_ne!(value(reopened.engine.configured_brush(), id), value(&defaults, id), "a bound Step edits {id}");
+    for id in ["water_load", "paint", "pull", "dilution"] {
+        let step = if id == "water_load" { -1. } else { 1. };
+        bound(&mut reopened, UiAction::StepToolSetting { id: id.into(), steps: step }).unwrap();
+        assert_ne!(value(reopened.engine.configured_brush(), id), value(&defaults, id));
         bound(&mut reopened, UiAction::ResetToolSetting { id: id.into() }).unwrap();
-        assert_eq!(value(reopened.engine.configured_brush(), id), value(&defaults, id), "a bound Reset restores {id}");
+        assert_eq!(value(reopened.engine.configured_brush(), id), value(&defaults, id));
     }
 }
 

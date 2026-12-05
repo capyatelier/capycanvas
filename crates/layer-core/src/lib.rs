@@ -587,8 +587,38 @@ pub enum GrainBlendMode {
     Compare = 10,
 }
 
-fn default_one() -> f32 {
+pub(crate) fn default_one() -> f32 {
     1.0
+}
+
+pub(crate) fn deserialize_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    Ok(serde_json::from_value(<serde_json::Value as serde::Deserialize>::deserialize(deserializer)?).unwrap_or_default())
+}
+
+pub(crate) fn deserialize_or_one<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(serde_json::from_value(<serde_json::Value as serde::Deserialize>::deserialize(deserializer)?).unwrap_or(1.0))
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum WatercolorTip {
+    #[default]
+    Round = 0,
+    Flat = 1,
+    Mop = 2,
+    Rigger = 3,
+    Filbert = 4,
+}
+
+impl WatercolorTip {
+    pub const ALL: [Self; 5] = [Self::Round, Self::Flat, Self::Mop, Self::Rigger, Self::Filbert];
 }
 
 fn default_true() -> bool {
@@ -757,6 +787,8 @@ pub struct BrushShape {
     pub initial_direction: bool,
     #[serde(default)]
     pub tilt_gradation: f32,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub watercolor_tip: WatercolorTip,
 }
 
 impl Default for BrushShape {
@@ -773,6 +805,7 @@ impl Default for BrushShape {
             flip_y_probability: 0.0,
             initial_direction: false,
             tilt_gradation: 0.0,
+            watercolor_tip: WatercolorTip::Round,
         }
     }
 }
@@ -1087,6 +1120,10 @@ pub struct BrushTransport {
     pub distance: f32,
     /// Water deposited into the persistent R8 wetness field.
     pub water_load: f32,
+    #[serde(default = "default_one", deserialize_with = "deserialize_or_one")]
+    pub capacity: f32,
+    #[serde(default = "default_one", deserialize_with = "deserialize_or_one")]
+    pub pull_scale: f32,
 }
 
 impl Default for BrushBounds {
@@ -1266,6 +1303,9 @@ impl BrushSnapshot {
 
     pub fn normalized_for_mask(&self) -> Self {
         let mut brush = self.clone();
+        if brush.execution == BrushExecution::Watercolor {
+            brush.contact = None;
+        }
         brush.execution = BrushExecution::Dry;
         if !brush.contact.is_some_and(|c| c.dry.is_some()) {
             brush.grain = None;
@@ -1371,6 +1411,10 @@ impl BrushSnapshot {
                 || !transport.rotation_radians.is_finite()
                 || !transport.distance.is_finite()
                 || !(0.0..=96.0).contains(&transport.distance)
+                || !transport.capacity.is_finite()
+                || !(0.01..=16.0).contains(&transport.capacity)
+                || !transport.pull_scale.is_finite()
+                || !(0.0..=4.0).contains(&transport.pull_scale)
         });
         if unit
             .iter()

@@ -1,6 +1,6 @@
-use super::{CoarseForce, Dab, Look, Phase, Timeline, WetLayer, MAX_DV_PER_SAMPLE, SAMPLES, TILE_PIXELS};
+use super::{BeadDispatch, BrushRecordInit, CoarseForce, Dab, Phase, Timeline, WetLayer, BRUSH_SLOTS, CELL_PIXELS, MAX_DV_PER_SAMPLE, SAMPLES, TILE_PIXELS};
 use crate::{frame_demand::{Input, Outstanding}, submission::CommandEncoder, GpuRasterError, PipelineDevice};
-use layer_core::{paper::PaperBinding, raster::{RasterIdentity, RasterRevision}, BrushExecution, Selection, SourceTarget, StrokeId};
+use layer_core::{paper::PaperBinding, raster::{RasterIdentity, RasterRevision}, BrushExecution, Selection, SourceTarget, StrokeId, WatercolorTip};
 use layer_render::{DabBatch, DabBatchKind, DabMode, DabStyle, FramePacket, WetStatus};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, OnceLock, Weak};
@@ -21,6 +21,8 @@ const RATE_FRAMES: u32 = 8;
 const TIMED_FRAMES: usize = 8;
 const STEP_SAMPLE_INTERVAL: u64 = 8;
 const EMA_ALPHA: f64 = 0.25;
+const DWELL_FULL_SECONDS: f32 = 0.05;
+const DEFAULT_SAMPLE_DT: f32 = 1.0 / 240.0;
 pub(crate) const PAGE_BYTES: u64 = (TILE_PIXELS * TILE_PIXELS * 16) as u64;
 
 pub(crate) fn simulates(style: &DabStyle) -> bool { style.execution == BrushExecution::Watercolor && style.mode == DabMode::Paint }
@@ -33,25 +35,296 @@ pub(crate) fn painting<'a>(packet: FramePacket<'a>) -> impl Iterator<Item = &'a 
     packet.dab_batches.iter().filter(|batch| batch.kind == DabBatchKind::Persistent && simulated(batch))
 }
 
-fn transport(style: &DabStyle) -> [f32; 4] {
-    style.transport.as_ref().map_or([0.52, 0.16, 13., 0.86], |t| [t.wet_flow, t.dry_flow, t.distance, t.water_load])
+struct SplitMix64(u64);
+impl SplitMix64 {
+    fn new(seed: u64) -> Self { Self(seed) }
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) * (1.0 / 16_777_216.0)
+    }
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f32()
+    }
 }
 
-impl Dab {
-    pub(crate) fn of(dab: &layer_render::Dab, style: &DabStyle) -> Self {
-        let [r, g, b, alpha] = dab.color_rgba_linear;
-        let load = alpha * style.opacity * style.wet_mix.amount_of_paint * (1. - style.wet_mix.dilution);
-        Self {
-            center: [dab.center.x, dab.center.y],
-            radii: dab.radii,
-            rotation: dab.rotation,
-            hardness: dab.hardness,
-            water: 0.55 + 1.15 * transport(style)[3],
-            absorbance: [r, g, b].map(|c| -c.clamp((-5f32).exp(), 1.).ln() * load),
-            pickup: 1. - (1. - style.wet_mix.pull).powf(style.spacing.min(1.)),
-            flow: dab.flow,
-        }
+fn tip_shape_code(tip: WatercolorTip) -> u32 {
+    match tip {
+        WatercolorTip::Round => 0,
+        WatercolorTip::Flat => 1,
+        WatercolorTip::Mop => 2,
+        WatercolorTip::Rigger => 3,
+        WatercolorTip::Filbert => 4,
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LastPatch {
+    pub tip: [f32; 2],
+    pub reach: f32,
+    pub bend: [f32; 2],
+    pub speed: f32,
+    pub pressure: f32,
+    pub absorbance: [f32; 3],
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StrokeRecord {
+    pub slot: u32,
+    pub r_cells: f32,
+    pub tip_shape: u32,
+    pub ridge_k: f32,
+    pub shear_k: f32,
+    last_tip: Option<[f32; 2]>,
+    velocity: [f32; 2],
+    bend: [f32; 2],
+    axis: [f32; 2],
+    reach: f32,
+    travel: f32,
+    turn_bias: f32,
+    peak: f32,
+    last_pressure: f32,
+    pub prev_v: Option<[f32; 2]>,
+    anchor: Option<[f32; 2]>,
+    pub dwell_s: f32,
+    p_prev: f32,
+    pub last_patch: Option<LastPatch>,
+}
+
+impl StrokeRecord {
+    pub(crate) fn open(slot: u32, first_dab: &layer_render::Dab, style: &DabStyle) -> (Self, BrushRecordInit, [f32; 2]) {
+        let tip = [first_dab.center.x / CELL_PIXELS as f32 - 0.5, first_dab.center.y / CELL_PIXELS as f32 - 0.5];
+        let r_cells = (style.diameter / 8.0).max(0.25);
+        let water_load = style.transport.as_ref().map_or(0.86, |t| t.water_load).clamp(0.0, 2.0);
+        let cap_factor = style.transport.as_ref().map_or(1.0, |t| t.capacity).max(0.01);
+        let pull_scale = style.transport.as_ref().map_or(1.0, |t| t.pull_scale);
+        let pull = ((0.6 + 1.8 * style.wet_mix.pull) * pull_scale).max(0.0);
+        let capacity = 90.0 * r_cells * r_cells * cap_factor;
+        let wb = water_load * capacity;
+        let vt = 3.0 * r_cells * r_cells;
+        let sharpness = 1.5 + 2.5 * first_dab.hardness.clamp(0.0, 1.0);
+        let char_k = style.contact.map_or(1.0, |c| c.fiber_strength / 0.25);
+        let fibers = style.contact.map_or(14.0, |c| c.fibers);
+        let edge_rough = style.contact.map_or(0.2, |c| c.edge_roughness);
+        let edge_scale = style.contact.map_or(6.0, |c| (c.edge_scale / CELL_PIXELS as f32).max(0.5));
+        let ridge_k = style.contact.map_or(1.0, |c| c.ridge);
+        let shear_k = style.contact.map_or(1.0, |c| c.hair_drag);
+        let tip_shape = tip_shape_code(style.watercolor_tip);
+        let seed_val = (tip[0].abs() * 131.0 + tip[1].abs() * 17.0 + r_cells * 7.0).floor().max(0.0) as u64;
+        let mut rng = SplitMix64::new(seed_val);
+        let char_seed = rng.range(0.0, 100.0);
+        let plough_seed = rng.range(0.0, 100.0);
+        let dry_seed = rng.range(0.0, 100.0);
+        let mut tr_c = [0.0f32; 6];
+        let mut tr_g = [0.0f32; 6];
+        let mut tr_p = [0.0f32; 6];
+        for k in 0..6 {
+            tr_c[k] = rng.range(-0.9, 0.9);
+            tr_g[k] = rng.range(0.5, 1.0);
+            tr_p[k] = rng.range(0.0, std::f32::consts::TAU);
+        }
+        let tip_stock = if wb > 1e-9 { [vt, vt, vt, 0.0] } else { [0.0; 4] };
+        let init = BrushRecordInit {
+            wp: [wb, 0.0, 0.0, 0.0],
+            tip_cap: [0.0, 0.0, 0.0, capacity],
+            phys: [r_cells, pull, 0.0, sharpness],
+            char_p: [char_k, fibers, edge_rough, edge_scale],
+            dyn_p: [ridge_k, shear_k, char_seed, plough_seed],
+            aux_p: [dry_seed, 0.0, tip_shape as f32, 0.0],
+            tr_c03: [tr_c[0], tr_c[1], tr_c[2], tr_c[3]],
+            tr_g03: [tr_g[0], tr_g[1], tr_g[2], tr_g[3]],
+            tr_p03: [tr_p[0], tr_p[1], tr_p[2], tr_p[3]],
+            tr_45_a: [tr_c[4], tr_c[5], tr_g[4], tr_g[5]],
+            tr_45_b: [tr_p[4], tr_p[5], 0.0, 0.0],
+            stock: [wb, wb, wb, 0.0],
+            tip_stock,
+        };
+        let record = Self {
+            slot,
+            r_cells,
+            tip_shape,
+            ridge_k,
+            shear_k,
+            last_tip: None,
+            velocity: [0.0; 2],
+            bend: [0.0; 2],
+            axis: [1.0, 0.0],
+            reach: 0.0,
+            travel: 0.0,
+            turn_bias: 0.0,
+            peak: 0.0,
+            last_pressure: 0.0,
+            prev_v: None,
+            anchor: None,
+            dwell_s: 0.0,
+            p_prev: 0.0,
+            last_patch: None,
+        };
+        (record, init, tip)
+    }
+
+    pub(crate) fn advance(&mut self, dab: &layer_render::Dab, style: &DabStyle) -> Option<(Dab, Option<CoarseForce>)> {
+        let p = dab.contact[0].clamp(0.0, 1.0);
+        if p <= 0.0 || dab.flow <= 0.0 { return None; }
+        let tip = [dab.center.x / CELL_PIXELS as f32 - 0.5, dab.center.y / CELL_PIXELS as f32 - 0.5];
+        let dt_s = if dab.previous_contact[0] > 0.0 {
+            dab.previous_contact[0].clamp(1e-5, 0.25)
+        } else {
+            DEFAULT_SAMPLE_DT
+        };
+        let dt_samples = (dt_s * 240.0).clamp(0.01, 4.0);
+        let disp = match self.last_tip {
+            Some(last) => [tip[0] - last[0], tip[1] - last[1]],
+            None => [dab.motion[0] / CELL_PIXELS as f32, dab.motion[1] / CELL_PIXELS as f32],
+        };
+        self.last_tip = Some(tip);
+        let v_inst = [disp[0] / dt_samples, disp[1] / dt_samples];
+        if v_inst[0].is_finite() && v_inst[1].is_finite() {
+            let v_alpha = 1.0 - 0.6_f32.powf(dt_samples);
+            self.velocity = [
+                self.velocity[0] + v_alpha * (v_inst[0] - self.velocity[0]),
+                self.velocity[1] + v_alpha * (v_inst[1] - self.velocity[1]),
+            ];
+        }
+        let speed = self.velocity[0].hypot(self.velocity[1]);
+        let move_dir = if speed > 1e-6 { [self.velocity[0] / speed, self.velocity[1] / speed] } else { self.axis };
+        let tilt_az = dab.previous_contact[2];
+        let tilt_mag = dab.previous_contact[3].clamp(0.0, 1.0);
+        let (tz_s, tz_c) = tilt_az.sin_cos();
+        let target = [
+            tilt_mag * tz_c + 0.6 * (speed / 0.5).min(1.0) * move_dir[0],
+            tilt_mag * tz_s + 0.6 * (speed / 0.5).min(1.0) * move_dir[1],
+        ];
+        let target_len = target[0].hypot(target[1]);
+        let bend_len_old = self.bend[0].hypot(self.bend[1]);
+        let k_base = if target_len < bend_len_old { 0.12 * (1.0 - 0.8 * p) } else { 0.12 };
+        let k_bend = 1.0 - (1.0 - k_base).powf(dt_samples);
+        self.bend = [
+            self.bend[0] + k_bend * (target[0] - self.bend[0]),
+            self.bend[1] + k_bend * (target[1] - self.bend[1]),
+        ];
+        let bend_len = self.bend[0].hypot(self.bend[1]);
+        let prev_axis = self.axis;
+        if bend_len > 1e-4 {
+            self.axis = [self.bend[0] / bend_len, self.bend[1] / bend_len];
+        } else if speed > 1e-4 {
+            self.axis = move_dir;
+        }
+        let elong = bend_len.min(1.2);
+        let elong_s = elong.min(1.0);
+        let cross = prev_axis[0] * self.axis[1] - prev_axis[1] * self.axis[0];
+        self.turn_bias = (20.0 * cross / dt_samples).clamp(-1.0, 1.0);
+
+        let dab_r = (dab.radii[0] * dab.radii[1]).sqrt() / CELL_PIXELS as f32;
+        let r_base = if dab_r > 0.0 { dab_r } else { self.r_cells }.max(0.25);
+        let r = r_base * (0.25 + 0.75 * p);
+        let rb = r * (0.85 + 0.25 * p);
+        let lp = rb * (0.85 + 1.1 * elong * (0.6 + 0.6 * p));
+        let centre = [tip[0] + self.axis[0] * r * 0.35 * p * elong, tip[1] + self.axis[1] * r * 0.35 * p * elong];
+        self.reach = (self.reach * 0.96_f32.powf(dt_samples)).max(rb).max(0.5 * (rb + lp));
+        self.travel += speed * dt_samples;
+
+        let dp = p - self.last_pressure;
+        self.peak = (self.peak * 0.9_f32.powf(dt_samples)).max(p);
+        self.last_pressure = p;
+
+        let reset_anchor = match self.anchor {
+            None => true,
+            Some(anchor) => (tip[0] - anchor[0]).hypot(tip[1] - anchor[1]) > 0.5 * self.r_cells,
+        };
+        if reset_anchor {
+            self.anchor = Some(tip);
+            self.dwell_s = 0.0;
+        }
+        if p >= self.p_prev {
+            self.dwell_s += p * dt_s;
+        }
+        self.p_prev = p;
+
+        let [cr, cg, cb, alpha] = dab.color_rgba_linear;
+        let load = (alpha * style.opacity * style.wet_mix.amount_of_paint * style.wet_mix.density * (1.0 - style.wet_mix.dilution)).max(0.0);
+        let absorbance = [cr, cg, cb].map(|c| -c.clamp((-5f32).exp(), 1.0).ln() * load);
+
+        let bead_reach = rb.max(0.6 * self.r_cells);
+        self.last_patch = Some(LastPatch { tip, reach: bead_reach, bend: self.bend, speed, pressure: p, absorbance });
+
+        let force = if speed > 1e-4 {
+            let rf = (rb * lp).sqrt().max(1.0);
+            let f = CoarseForce::from_velocity_step(centre, rf, self.velocity, self.prev_v, dt_samples, Some(MAX_DV_PER_SAMPLE));
+            self.prev_v = Some(self.velocity);
+            Some(f)
+        } else {
+            self.prev_v = None;
+            None
+        };
+
+        let shift = (centre[0] - tip[0]).hypot(centre[1] - tip[1]);
+        let bump_scale = 1.0 + 0.075 + 0.75 * style.contact.map_or(0.2, |c| c.edge_roughness).max(0.0);
+        let suction_r = (rb * 2.1 + 0.3).max(lp * 2.1) * bump_scale + 1.0;
+        let ridge_r = if self.ridge_k > 0.0 { (0.85 * rb).max(lp).hypot(1.15 * rb) + 1.0 } else { 0.0 };
+        let tip_r = match self.tip_shape {
+            0 => (rb + 0.3).max(lp) * bump_scale + 1.0,
+            1 => shift + 1.3 * self.r_cells * bump_scale + 1.0,
+            2 => shift + 1.35 * self.r_cells * bump_scale + 1.0,
+            3 => shift + (0.8 + 1.2 * bump_scale) * self.r_cells + 1.0,
+            _ => shift + 1.1 * self.r_cells * bump_scale + 1.0,
+        };
+        let contact_reach_cells = tip_r.max(ridge_r);
+        let reach_cells = contact_reach_cells.max(suction_r);
+        let rlen = dab.rotation[0].hypot(dab.rotation[1]);
+        let chisel = if rlen > 1e-6 { [dab.rotation[0] / rlen, dab.rotation[1] / rlen] } else { [1.0, 0.0] };
+        let flat_angle = chisel[1].atan2(chisel[0]);
+        let exchange_rate = 0.12 * dab.flow / 0.54;
+        let gpu_dab = Dab {
+            centre,
+            tip,
+            axis: self.axis,
+            move_dir,
+            rb,
+            lp,
+            elong_s,
+            pressure: p,
+            speed,
+            travel: self.travel,
+            turn_bias: self.turn_bias,
+            flat_angle,
+            dp,
+            p_prev: self.peak,
+            exchange_rate,
+            exposure: dt_samples,
+            chisel,
+            reach_cells,
+            contact_reach_cells,
+            absorbance,
+        };
+        Some((gpu_dab, force))
+    }
+
+    pub(crate) fn transport_margin_cells(&self) -> f32 {
+        if self.shear_k > 0.0 { 18.0 } else if self.ridge_k > 0.0 { 2.0 } else { 0.0 }
+    }
+
+    pub(crate) fn dwell_factor(&self) -> f32 {
+        (self.dwell_s / DWELL_FULL_SECONDS).clamp(0.0, 1.0)
+    }
+}
+
+pub(crate) fn bead_tiles(patch: LastPatch, expand_px: f32, tiles: [u32; 2]) -> Vec<[u32; 2]> {
+    let side = TILE_PIXELS as f32;
+    let center = [(patch.tip[0] + 0.5) * CELL_PIXELS as f32, (patch.tip[1] + 0.5) * CELL_PIXELS as f32];
+    let radius = (patch.reach + 2.0) * CELL_PIXELS as f32;
+    let reach = radius + expand_px;
+    let span = |c: f32, n: u32| {
+        let [first, last] = [c - reach, c + reach].map(|v| (v / side).floor());
+        first.max(0.) as u32..(last + 1.).clamp(0., n as f32) as u32
+    };
+    let [cols, rows] = [span(center[0], tiles[0]), span(center[1], tiles[1])];
+    rows.flat_map(move |y| cols.clone().filter(move |&x| tile_hits_circle([x, y], center, radius, expand_px)).map(move |x| [x, y])).collect()
 }
 
 #[derive(Clone, PartialEq)]
@@ -66,7 +339,7 @@ pub(crate) fn tile_grid(extent: [u32; 2]) -> [u32; 2] { extent.map(|n| n.div_cei
 
 pub(crate) use layer_render::watercolor_footprint as footprint;
 
-const BAKE_MARGIN: f32 = 20.;
+pub(crate) const BAKE_MARGIN: f32 = 20.;
 
 pub(crate) fn tile_hits_circle(tile: [u32; 2], center: [f32; 2], radius: f32, expand: f32) -> bool {
     let side = TILE_PIXELS as f32;
@@ -77,19 +350,71 @@ pub(crate) fn tile_hits_circle(tile: [u32; 2], center: [f32; 2], radius: f32, ex
     dx * dx + dy * dy <= radius * radius
 }
 
-pub(crate) fn bake_footprint(dabs: &[layer_render::Dab], tiles: [u32; 2]) -> impl Iterator<Item = [u32; 2]> + '_ {
+pub(crate) fn dab_support_tiles(
+    dabs: &[Dab],
+    transport_cells: f32,
+    expand_px: f32,
+    include_suction: bool,
+    tiles: [u32; 2],
+) -> BTreeSet<[u32; 2]> {
     let side = TILE_PIXELS as f32;
-    dabs.iter().filter(|dab| dab.flow > 0.).flat_map(move |dab| {
-        let radius = dab.radii[0].max(dab.radii[1]) * 1.07 + 4.;
-        let reach = radius + BAKE_MARGIN;
-        let span = |center: f32, tiles: u32| {
-            let [first, last] = [center - reach, center + reach].map(|v| (v / side).floor());
-            first.max(0.) as u32..(last + 1.).clamp(0., tiles as f32) as u32
+    let mut out = BTreeSet::new();
+    for dab in dabs.iter().filter(|dab| dab.exchange_rate > 0.0) {
+        let center = dab.centre_px();
+        let base_r = if include_suction { dab.reach_cells } else { dab.contact_reach_cells };
+        let t_margin = if dab.speed > 1e-3 { transport_cells } else { 0.0 };
+        let radius = (base_r + t_margin) * CELL_PIXELS as f32;
+        let reach = radius + expand_px;
+        let span = |c: f32, n: u32| {
+            let [first, last] = [c - reach, c + reach].map(|v| (v / side).floor());
+            first.max(0.) as u32..(last + 1.).clamp(0., n as f32) as u32
         };
-        let [columns, rows] = [span(dab.center.x, tiles[0]), span(dab.center.y, tiles[1])];
-        let center = [dab.center.x, dab.center.y];
-        rows.flat_map(move |y| columns.clone().filter(move |&x| tile_hits_circle([x, y], center, radius, BAKE_MARGIN)).map(move |x| [x, y]))
-    })
+        let [columns, rows] = [span(center[0], tiles[0]), span(center[1], tiles[1])];
+        for y in rows {
+            for x in columns.clone() {
+                if tile_hits_circle([x, y], center, radius, expand_px) {
+                    out.insert([x, y]);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn preview_batch_support(
+    strokes: &mut BTreeMap<StrokeId, StrokeRecord>,
+    batch: &DabBatch,
+    slice: &[layer_render::Dab],
+    tiles: [u32; 2],
+) -> (BTreeSet<[u32; 2]>, BTreeSet<[u32; 2]>) {
+    let mut alloc = BTreeSet::new();
+    let mut bake = BTreeSet::new();
+    if !slice.is_empty() {
+        if !strokes.contains_key(&batch.stroke_id)
+            && let Some(first) = slice.iter().find(|d| d.contact[0] > 0.0 && d.flow > 0.0)
+        {
+            let (rec, _, _) = StrokeRecord::open(0, first, &batch.style);
+            strokes.insert(batch.stroke_id, rec);
+        }
+        if let Some(rec) = strokes.get_mut(&batch.stroke_id) {
+            let gpu_dabs: Vec<Dab> = slice.iter().filter_map(|d| rec.advance(d, &batch.style).map(|(g, _)| g)).collect();
+            let transport = rec.transport_margin_cells();
+            alloc.extend(dab_support_tiles(&gpu_dabs, 0.0, layer_render::WATERCOLOR_TRANSPORT_MARGIN, false, tiles));
+            alloc.extend(footprint(slice, true, tiles));
+            bake.extend(dab_support_tiles(&gpu_dabs, transport, BAKE_MARGIN, true, tiles));
+        } else {
+            alloc.extend(footprint(slice, true, tiles));
+        }
+    }
+    if batch.stroke_end
+        && let Some(rec) = strokes.remove(&batch.stroke_id)
+        && rec.dwell_factor() > 0.0
+        && let Some(patch) = rec.last_patch
+    {
+        alloc.extend(bead_tiles(patch, 0.0, tiles));
+        bake.extend(bead_tiles(patch, BAKE_MARGIN, tiles));
+    }
+    (alloc, bake)
 }
 
 pub(crate) enum Op { Drop(SourceTarget), Disown(SourceTarget), Close(SourceTarget), Backstop(SourceTarget), Settle(Box<crate::scene::Settlement>), Inject(Vec<(usize, usize)>) }
@@ -120,7 +445,6 @@ pub(crate) struct Written { pub projection: u64, since: u64, drift: f32, peak: O
 #[derive(Clone)]
 pub(crate) struct WetTarget {
     pub layer: WetLayer,
-    pub look: Look,
     pub context: Context,
     pub bases: BTreeMap<[u32; 2], Option<wgpu::TextureView>>,
     pub frozen: bool,
@@ -145,7 +469,8 @@ pub(crate) struct WetTarget {
     samples: VecDeque<Sample>,
     stepped: u64,
     observed: u64,
-    stroke_velocity: BTreeMap<StrokeId, [f32; 2]>,
+    pub(crate) strokes: BTreeMap<StrokeId, StrokeRecord>,
+    pub(crate) brush_slots_used: u8,
     pub(crate) coarse_done_this_frame: bool,
     forces_collected_this_frame: bool,
 }
@@ -153,7 +478,33 @@ pub(crate) struct WetTarget {
 impl WetTarget {
     pub(crate) fn tiles(&self) -> [u32; 2] { tile_grid(self.layer.extent()) }
     #[cfg(test)]
-    pub(crate) fn has_stroke_velocity(&self, stroke: StrokeId) -> bool { self.stroke_velocity.contains_key(&stroke) }
+    pub(crate) fn has_stroke_velocity(&self, stroke: StrokeId) -> bool {
+        self.strokes.get(&stroke).is_some_and(|s| s.prev_v.is_some())
+    }
+    pub(crate) fn open_bead_tiles(&self, stroke: StrokeId, expand_px: f32) -> Vec<[u32; 2]> {
+        let Some(rec) = self.strokes.get(&stroke) else { return Vec::new() };
+        if rec.dwell_factor() <= 0.0 { return Vec::new(); }
+        let Some(patch) = rec.last_patch else { return Vec::new() };
+        bead_tiles(patch, expand_px, self.tiles())
+    }
+    fn alloc_brush_slot(&mut self) -> u32 {
+        let free = (!self.brush_slots_used).trailing_zeros();
+        if free < BRUSH_SLOTS {
+            self.brush_slots_used |= 1u8 << free;
+            return free;
+        }
+        if let Some((&oldest, _)) = self.strokes.first_key_value() {
+            let recycled = self.strokes.remove(&oldest).unwrap().slot;
+            return recycled;
+        }
+        self.brush_slots_used |= 1;
+        0
+    }
+    fn free_brush_slot(&mut self, slot: u32) {
+        if slot < BRUSH_SLOTS {
+            self.brush_slots_used &= !(1u8 << slot);
+        }
+    }
     fn neighbour(&self, tile: [u32; 2], [dx, dy]: [i64; 2]) -> Option<[u32; 2]> {
         let at = [i64::from(tile[0]) + dx, i64::from(tile[1]) + dy];
         let inside = |v: i64, n: u32| u32::try_from(v).ok().filter(|v| *v < n);
@@ -199,18 +550,22 @@ struct Step {
     stepped: u64,
     momentum: bool,
     clear_coarse_on_resume: bool,
+    pub(crate) strokes: BTreeMap<StrokeId, StrokeRecord>,
+    pub(crate) brush_slots_used: u8,
 }
 impl Step {
     fn of(wet: &WetTarget) -> Self {
         Self { phase: wet.layer.phase(), projection: wet.projection, written: wet.written.clone(), fresh: wet.fresh.clone(), captured: wet.captured,
             ended: wet.ended, frozen: (wet.frozen, wet.freeze), samples: wet.samples.len(), stepped: wet.stepped,
-            momentum: wet.momentum, clear_coarse_on_resume: wet.clear_coarse_on_resume }
+            momentum: wet.momentum, clear_coarse_on_resume: wet.clear_coarse_on_resume,
+            strokes: wet.strokes.clone(), brush_slots_used: wet.brush_slots_used }
     }
     fn undo(self, wet: &mut WetTarget) {
         wet.layer.set_phase(self.phase);
         (wet.projection, wet.written, wet.fresh, wet.captured, wet.ended, wet.stepped) = (self.projection, self.written, self.fresh, self.captured, self.ended, self.stepped);
         (wet.frozen, wet.freeze) = self.frozen;
         (wet.momentum, wet.clear_coarse_on_resume) = (self.momentum, self.clear_coarse_on_resume);
+        (wet.strokes, wet.brush_slots_used) = (self.strokes, self.brush_slots_used);
         wet.samples.truncate(self.samples);
     }
 }
@@ -295,7 +650,9 @@ pub(crate) struct WashDecision {
 struct FrameDecision {
     stroke_started: bool,
     survives: bool,
+    will_step: bool,
     tiles: u32,
+    momentum: bool,
     applied: bool,
 }
 
@@ -581,6 +938,21 @@ impl Wet {
     fn active_step_ns(&self) -> u64 {
         let mut any_active = false;
         let mut total = 0u64;
+        if self.frame_prepared {
+            for decision in self.frame_decisions.values() {
+                if decision.will_step {
+                    any_active = true;
+                    let tiles = decision.tiles.max(1);
+                    let est = if decision.momentum {
+                        self.ladder.predicted_full_ns(tiles)
+                    } else {
+                        self.ladder.predicted_lattice_ns(tiles)
+                    };
+                    total = total.saturating_add(est);
+                }
+            }
+            return if any_active { total } else { self.ladder.predicted_full_ns(1) };
+        }
         for wet in self.state.targets.values() {
             if !wet.frozen && !wet.ended {
                 any_active = true;
@@ -632,7 +1004,7 @@ impl Wet {
                 wet.momentum = false;
                 wet.clear_coarse_on_resume = false;
                 wet.layer.clear_pending_coarse();
-                wet.stroke_velocity.clear();
+                for stroke in wet.strokes.values_mut() { stroke.prev_v = None; }
             }
         } else if (est_full == 0 || est_full.saturating_mul(5) <= raw_budget.saturating_mul(4))
             && let Some(wet) = self.target_mut(target)
@@ -640,7 +1012,7 @@ impl Wet {
             wet.momentum = true;
             wet.clear_coarse_on_resume = true;
             wet.layer.clear_pending_coarse();
-            wet.stroke_velocity.clear();
+            for stroke in wet.strokes.values_mut() { stroke.prev_v = None; }
         }
     }
     fn decide_due(&mut self, now: web_time::Instant) -> u64 {
@@ -670,13 +1042,20 @@ impl Wet {
     pub(crate) fn frame_survives(&self, target: SourceTarget) -> bool {
         self.frame_decisions.get(&target).is_some_and(|d| d.survives)
     }
-    pub(crate) fn decide_frame_target(&mut self, target: SourceTarget, stroke_started: bool, survives: bool, tiles: u32) {
-        let mut applied = false;
-        if stroke_started && self.state.targets.contains_key(&target) {
-            self.decide_down(target, tiles);
-            applied = true;
-        }
-        self.frame_decisions.insert(target, FrameDecision { stroke_started, survives, tiles, applied });
+    pub(crate) fn decide_frame_target(&mut self, target: SourceTarget, stroke_started: bool, survives: bool, will_step: bool, tiles: u32) {
+        let tiles = tiles.max(1);
+        let (momentum, applied) = if self.state.targets.contains_key(&target) {
+            if stroke_started {
+                self.decide_down(target, tiles);
+            }
+            (self.state.targets[&target].momentum, stroke_started)
+        } else {
+            let raw_budget = self.raw_tick_budget_ns();
+            let est_full = self.ladder.predicted_full_ns(tiles);
+            let planned = !(stroke_started && est_full > 0 && est_full > raw_budget);
+            (planned, false)
+        };
+        self.frame_decisions.insert(target, FrameDecision { stroke_started, survives, will_step, tiles, momentum, applied });
     }
     pub(crate) fn wash_decision(&mut self, target: SourceTarget, now: web_time::Instant) -> WashDecision {
         if let Some(decision) = self.frame_decisions.get_mut(&target)
@@ -687,6 +1066,11 @@ impl Wet {
             let tiles = decision.tiles;
             decision.applied = true;
             self.decide_down(target, tiles);
+            if let Some(wet) = self.state.targets.get(&target)
+                && let Some(dec) = self.frame_decisions.get_mut(&target)
+            {
+                dec.momentum = wet.momentum;
+            }
         }
         let survives = self.frame_decisions.get(&target).is_some_and(|d| d.survives);
         let Some(wet) = self.state.targets.get(&target) else {
@@ -990,11 +1374,11 @@ impl Wet {
         self.state.sessions += 1;
         let session = self.state.sessions;
         self.state.targets.entry(target).or_insert(WetTarget {
-            layer, look: Look::default(), context, bases: BTreeMap::new(), frozen: false, ending: None, ended: false,
+            layer, context, bases: BTreeMap::new(), frozen: false, ending: None, ended: false,
             stroke: StrokeId(0), projection: 0, written: BTreeMap::new(), fresh: BTreeSet::new(), captured: None, freeze: 0, inked: 0, selection: None,
             charge: Arc::new(charge), session, binary, momentum: true, clear_coarse_on_resume: false,
             requests: BTreeSet::new(), epoch: 0, dry_since: None, samples: VecDeque::new(), stepped: 0, observed: 0,
-            stroke_velocity: BTreeMap::new(), coarse_done_this_frame: false, forces_collected_this_frame: false,
+            strokes: BTreeMap::new(), brush_slots_used: 0, coarse_done_this_frame: false, forces_collected_this_frame: false,
         })
     }
 
@@ -1071,11 +1455,11 @@ impl Wet {
         let Some(wet) = self.target_mut(target) else { return Ok(()) };
         let grid = wet.tiles();
         let mut tiles = BTreeSet::new();
-        for &(_, skip, source) in batches.iter().chain(later_batches.iter()) {
+        let mut preview = wet.strokes.clone();
+        for &(batch, skip, source) in batches.iter().chain(later_batches.iter()) {
             let slice = source.get(skip..).unwrap_or_default();
-            if !slice.is_empty() {
-                tiles.extend(footprint(slice, true, grid));
-            }
+            let (alloc, _) = preview_batch_support(&mut preview, batch, slice, grid);
+            tiles.extend(alloc);
         }
         tiles.extend(planned_growth.iter().copied());
         if !tiles.is_empty() {
@@ -1097,130 +1481,183 @@ impl Wet {
         now: web_time::Instant,
         decision: WashDecision,
     ) -> Result<(), GpuRasterError> {
-        let mut active = Vec::new();
-        let mut ended = Vec::new();
+        let mut events: Vec<(&DabBatch, &[layer_render::Dab], bool)> = Vec::new();
         for &(batch, skip, source) in batches {
             let prev = self.watermark(batch.target);
             let (_, mark) = Watermark::admit(prev, batch)?;
             self.mark(batch.target, Some(mark));
             let slice = source.get(skip..).unwrap_or_default();
-            if !slice.is_empty() {
-                active.push((batch, slice));
+            let closed_edge = batch.stroke_end
+                && (prev.is_some_and(|m| m.stroke == batch.stroke_id && !m.closed) || !slice.is_empty());
+            if !slice.is_empty() || closed_edge {
+                events.push((batch, slice, closed_edge));
             }
-            if batch.stroke_end { ended.push((batch.target, batch.stroke_id)); }
         }
-        if !active.is_empty() {
-            let target = active[0].0.target;
-            let paper = self.state.timeline.paper();
-            let momentum = decision.momentum;
-            let do_early = decision.do_early && self.state.targets.get(&target).is_some_and(|wet| !wet.coarse_done_this_frame);
-            {
-                let wet = self.target_mut(target).ok_or(GpuRasterError::Invariant("a watercolor target has no wet layer"))?;
-                if momentum && wet.clear_coarse_on_resume {
-                    wet.clear_coarse_on_resume = false;
-                    wet.layer.clear_coarse_velocity(encoder);
-                    wet.stroke_velocity.clear();
-                }
-                let grid = wet.tiles();
-                let mut allocated = BTreeSet::new();
-                for &(_, slice) in &active {
-                    allocated.extend(footprint(slice, true, grid));
-                }
-                if do_early {
-                    for &(_, skip, source) in extra_batches {
-                        let slice = source.get(skip..).unwrap_or_default();
-                        if !slice.is_empty() { allocated.extend(footprint(slice, true, grid)); }
-                    }
-                }
-                if momentum && !wet.forces_collected_this_frame {
-                    let mut forces = Vec::new();
-                    let extra_slice = if do_early { extra_batches } else { &[] };
-                    for &(batch, skip, source) in batches.iter().chain(extra_slice.iter()) {
-                        let slice = source.get(skip..).unwrap_or_default();
-                        if !slice.is_empty() {
-                            let mut prev_v = wet.stroke_velocity.get(&batch.stroke_id).copied();
-                            for dab in slice.iter().filter(|dab| dab.flow > 0.) {
-                                let dt_samples = if dab.previous_contact[0] > 0.0 {
-                                    (dab.previous_contact[0] * 240.0).clamp(0.01, 4.0)
-                                } else {
-                                    1.0
-                                };
-                                let v_inst = [dab.motion[0] * 0.25 / dt_samples, dab.motion[1] * 0.25 / dt_samples];
-                                if !v_inst[0].is_finite() || !v_inst[1].is_finite() { continue; }
-                                let old_v = prev_v.unwrap_or([0.0, 0.0]);
-                                let alpha = 1.0 - 0.6_f32.powf(dt_samples);
-                                let v = [
-                                    old_v[0] + alpha * (v_inst[0] - old_v[0]),
-                                    old_v[1] + alpha * (v_inst[1] - old_v[1]),
-                                ];
-                                if v[0].hypot(v[1]) > 1e-4 {
-                                    let center = [dab.center.x * 0.25, dab.center.y * 0.25];
-                                    let p = dab.contact[0].clamp(0.0, 1.0);
-                                    let r_base = (dab.radii[0] * dab.radii[1]).sqrt() * 0.25;
-                                    let r = r_base * (0.25 + 0.75 * p);
-                                    let rb = r * (0.85 + 0.25 * p);
-                                    let speed_elong = (0.6 * (v[0].hypot(v[1]) / 0.5).min(1.0)).min(1.2);
-                                    let lp = rb * (0.85 + 1.1 * speed_elong * (0.6 + 0.6 * p));
-                                    let radius = (rb * lp).sqrt();
-                                    forces.push(CoarseForce::from_velocity_step(center, radius, v, prev_v, dt_samples, Some(MAX_DV_PER_SAMPLE)));
-                                    prev_v = Some(v);
-                                } else {
-                                    prev_v = None;
-                                }
-                            }
-                            if let Some(v) = prev_v {
-                                wet.stroke_velocity.insert(batch.stroke_id, v);
-                            }
-                        }
-                        if batch.stroke_end {
-                            wet.stroke_velocity.remove(&batch.stroke_id);
-                        }
-                    }
-                    wet.layer.push_coarse_forces(&forces);
-                    if do_early { wet.forces_collected_this_frame = true; }
-                } else if !momentum {
-                    for &(batch, _, _) in batches {
-                        if batch.stroke_end {
-                            wet.stroke_velocity.remove(&batch.stroke_id);
-                        }
-                    }
-                }
-                wet.allocate(encoder, allocated)?;
-                for &(_, slice) in &active {
-                    let fresh: Vec<_> = bake_footprint(slice, grid).filter(|tile| wet.layer.slot(*tile).is_some()).collect();
-                    wet.fresh.extend(fresh);
+        if events.is_empty() {
+            return Ok(());
+        }
+        let target = events[0].0.target;
+        let has_dabs = events.iter().any(|(_, s, _)| !s.is_empty());
+        if !self.state.targets.contains_key(&target) {
+            return Ok(());
+        }
+        let paper = self.state.timeline.paper();
+        let momentum = decision.momentum;
+        let do_early = has_dabs && decision.do_early && self.state.targets.get(&target).is_some_and(|wet| !wet.coarse_done_this_frame);
+        {
+            let wet = self.target_mut(target).ok_or(GpuRasterError::Invariant("a watercolor target has no wet layer"))?;
+            if has_dabs && momentum && wet.clear_coarse_on_resume {
+                wet.clear_coarse_on_resume = false;
+                wet.layer.clear_coarse_velocity(encoder);
+                for stroke in wet.strokes.values_mut() { stroke.prev_v = None; }
+            }
+            let grid = wet.tiles();
+            let mut allocated = BTreeSet::new();
+            let mut alloc_preview = wet.strokes.clone();
+            for &(batch, slice, closed_edge) in &events {
+                let (alloc, _) = preview_batch_support(&mut alloc_preview, batch, slice, grid);
+                allocated.extend(alloc);
+                if closed_edge {
+                    allocated.extend(wet.open_bead_tiles(batch.stroke_id, 0.0));
                 }
             }
             if do_early {
-                let timed = self.begin_early_coarse(device, queue, encoder);
-                let wet = self.state.targets.get_mut(&target).unwrap();
-                wet.layer.step_coarse(encoder, uploads)?;
-                wet.coarse_done_this_frame = true;
-                if timed { self.end_early_coarse(encoder); }
-            }
-            {
-                let wet = self.state.targets.get_mut(&target).unwrap();
-                let mut dabs = Vec::new();
-                for &(batch, slice) in &active {
-                    dabs.extend(slice.iter().map(|dab| Dab::of(dab, &batch.style)));
+                for &(batch, skip, source) in extra_batches {
+                    let slice = source.get(skip..).unwrap_or_default();
+                    let (alloc, _) = preview_batch_support(&mut alloc_preview, batch, slice, grid);
+                    allocated.extend(alloc);
                 }
-                wet.layer.inject(encoder, uploads, &dabs)?;
-                for &(batch, _) in &active { wet.stroke = wet.stroke.max(batch.stroke_id); }
+            }
+            if !allocated.is_empty() {
+                wet.allocate(encoder, allocated)?;
+            }
+            if do_early && momentum && !wet.forces_collected_this_frame {
+                let mut preview = wet.strokes.clone();
+                let mut forces = Vec::new();
+                for &(batch, skip, source) in batches.iter().chain(extra_batches.iter()) {
+                    let slice = source.get(skip..).unwrap_or_default();
+                    if !slice.is_empty() {
+                        if !preview.contains_key(&batch.stroke_id)
+                            && let Some(first) = slice.iter().find(|d| d.contact[0] > 0.0 && d.flow > 0.0)
+                        {
+                            let (rec, _, _) = StrokeRecord::open(0, first, &batch.style);
+                            preview.insert(batch.stroke_id, rec);
+                        }
+                        if let Some(rec) = preview.get_mut(&batch.stroke_id) {
+                            for dab in slice {
+                                if let Some((_, Some(force))) = rec.advance(dab, &batch.style) {
+                                    forces.push(force);
+                                }
+                            }
+                        }
+                    }
+                    if batch.stroke_end {
+                        preview.remove(&batch.stroke_id);
+                    }
+                }
+                wet.layer.push_coarse_forces(&forces);
+                wet.forces_collected_this_frame = true;
+            }
+        }
+        if do_early {
+            let timed = self.begin_early_coarse(device, queue, encoder);
+            let wet = self.state.targets.get_mut(&target).unwrap();
+            wet.layer.step_coarse(encoder, uploads)?;
+            wet.coarse_done_this_frame = true;
+            if timed { self.end_early_coarse(encoder); }
+        }
+        let mut any_mutated = false;
+        {
+            let wet = self.state.targets.get_mut(&target).unwrap();
+            let grid = wet.tiles();
+            let collect_forces = momentum && !wet.forces_collected_this_frame;
+            let mut forces = Vec::new();
+            let mut pending: Option<(StrokeId, Vec<Dab>)> = None;
+            let flush = |wet: &mut WetTarget,
+                         encoder: &mut CommandEncoder,
+                         uploads: &mut crate::Uploads,
+                         pending: &mut Option<(StrokeId, Vec<Dab>)>,
+                         any_mutated: &mut bool|
+             -> Result<(), GpuRasterError> {
+                if let Some((stroke_id, gpu_dabs)) = pending.take()
+                    && !gpu_dabs.is_empty()
+                {
+                    let stroke = &wet.strokes[&stroke_id];
+                    wet.layer.inject_stroke(encoder, uploads, stroke.slot, &gpu_dabs, stroke.ridge_k > 0.0, stroke.shear_k > 0.0)?;
+                    let fresh: Vec<_> = dab_support_tiles(&gpu_dabs, stroke.transport_margin_cells(), BAKE_MARGIN, true, grid).into_iter().filter(|tile| wet.layer.slot(*tile).is_some()).collect();
+                    wet.fresh.extend(fresh);
+                    wet.stroke = wet.stroke.max(stroke_id);
+                    *any_mutated = true;
+                }
+                Ok(())
+            };
+            for &(batch, slice, closed_edge) in &events {
+                if pending.as_ref().is_some_and(|p| p.0 != batch.stroke_id) {
+                    flush(wet, encoder, uploads, &mut pending, &mut any_mutated)?;
+                }
+                if !slice.is_empty() {
+                    if !wet.strokes.contains_key(&batch.stroke_id)
+                        && let Some(first) = slice.iter().find(|d| d.contact[0] > 0.0 && d.flow > 0.0)
+                    {
+                        let slot = wet.alloc_brush_slot();
+                        let (rec, init, tip_cell) = StrokeRecord::open(slot, first, &batch.style);
+                        wet.layer.open_brush(encoder, uploads, slot, &init, tip_cell)?;
+                        wet.strokes.insert(batch.stroke_id, rec);
+                    }
+                    if let Some(rec) = wet.strokes.get_mut(&batch.stroke_id) {
+                        let (_, dabs) = pending.get_or_insert_with(|| (batch.stroke_id, Vec::with_capacity(slice.len())));
+                        for dab in slice {
+                            if let Some((gpu_dab, force)) = rec.advance(dab, &batch.style) {
+                                dabs.push(gpu_dab);
+                                if collect_forces && let Some(force) = force {
+                                    forces.push(force);
+                                }
+                            }
+                        }
+                    }
+                }
+                if closed_edge {
+                    flush(wet, encoder, uploads, &mut pending, &mut any_mutated)?;
+                    if let Some(rec) = wet.strokes.remove(&batch.stroke_id) {
+                        wet.free_brush_slot(rec.slot);
+                        let dwell_factor = rec.dwell_factor();
+                        if dwell_factor > 0.0 && let Some(patch) = rec.last_patch {
+                            let alloc = bead_tiles(patch, 0.0, grid);
+                            if !alloc.is_empty() {
+                                wet.allocate(encoder, alloc)?;
+                            }
+                            wet.layer.apply_bead(encoder, uploads, &BeadDispatch {
+                                tip: patch.tip,
+                                reach: patch.reach,
+                                bend: patch.bend,
+                                speed: patch.speed,
+                                pressure: patch.pressure,
+                                dwell_factor,
+                                absorbance: patch.absorbance,
+                                brush_slot: rec.slot,
+                            })?;
+                            let fresh: Vec<_> = bead_tiles(patch, BAKE_MARGIN, grid).into_iter().filter(|tile| wet.layer.slot(*tile).is_some()).collect();
+                            wet.fresh.extend(fresh);
+                            wet.stroke = wet.stroke.max(batch.stroke_id);
+                            any_mutated = true;
+                        }
+                    }
+                }
+            }
+            flush(wet, encoder, uploads, &mut pending, &mut any_mutated)?;
+            if collect_forces && !forces.is_empty() {
+                wet.layer.push_coarse_forces(&forces);
+            }
+            if any_mutated {
                 wet.frozen = false;
                 wet.dry_since = None;
                 wet.epoch += 1;
                 wet.inked = paper;
             }
+        }
+        if any_mutated {
             self.changed(target);
             self.state.timeline.start(now.saturating_duration_since(self.origin).as_nanos() as u64);
-        } else {
-            for (target, stroke_id) in ended {
-                if let Some(wet) = self.target_mut(target)
-                    && !wet.forces_collected_this_frame
-                {
-                    wet.stroke_velocity.remove(&stroke_id);
-                }
-            }
         }
         Ok(())
     }
@@ -1320,9 +1757,9 @@ impl Wet {
             for &target in &stepping {
                 let wet = self.state.targets.get_mut(&target).unwrap();
                 if !wet.momentum || (step_i == 0 && std::mem::take(&mut wet.coarse_done_this_frame)) {
-                    wet.layer.step_lattice(encoder, uploads, tick, wet.look)?;
+                    wet.layer.step_lattice(encoder, uploads, tick)?;
                 } else {
-                    wet.layer.step(encoder, uploads, tick, wet.look)?;
+                    wet.layer.step(encoder, uploads, tick)?;
                 }
                 wet.stepped += 1;
                 self.changed(target);

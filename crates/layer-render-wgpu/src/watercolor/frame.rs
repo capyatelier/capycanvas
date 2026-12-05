@@ -1,4 +1,4 @@
-use super::wet::{bake_footprint, footprint, painting, simulated, tile_grid, Context, Op, Plan, Watermark, Writes, PAGE_BYTES};
+use super::wet::{painting, preview_batch_support, simulated, tile_grid, Context, Op, Plan, StrokeRecord, Watermark, Writes, BAKE_MARGIN, PAGE_BYTES};
 use super::timeline::MAX_STEPS_PER_FRAME;
 use super::{Finish, WetLayer};
 use crate::{frame_demand, paper, prepared_raster_output, source_access, submission::CommandEncoder, GpuRasterError, PixelRect, RasterOutput, WgpuRasterizer, PAGE_SIZE};
@@ -112,11 +112,13 @@ impl WgpuRasterizer {
         for target in moved.collect::<Vec<_>>() { backstop(&mut plan, &mut outputs, &mut marks, &mut washes, 0, target); }
         let mut legacy = BTreeSet::new();
         let mut coalescing: Option<(SourceTarget, Context)> = None;
+        let mut preview_strokes: BTreeMap<SourceTarget, BTreeMap<StrokeId, StrokeRecord>> = BTreeMap::new();
         for (index, batch) in packet.dab_batches.iter().enumerate() {
             let target = batch.target;
             if !simulated(batch) {
                 if batch.kind != DabBatchKind::Preview {
                     coalescing = None;
+                    preview_strokes.remove(&target);
                     backstop(&mut plan, &mut outputs, &mut marks, &mut washes, index, target);
                 }
                 continue;
@@ -127,10 +129,12 @@ impl WgpuRasterizer {
             let writes = Watermark::admit(prior, batch).is_ok_and(|(skip, _)| contacts(packet, batch).len() > skip);
             if writes && washes.get(&target).is_some_and(|wash: &Wash| wash.context.as_ref() != Some(&context)) {
                 coalescing = None;
+                preview_strokes.remove(&target);
                 backstop(&mut plan, &mut outputs, &mut marks, &mut washes, index, target);
             }
             if writes && ended.remove(&target) {
                 coalescing = None;
+                preview_strokes.remove(&target);
                 plan.ops.push_back((index, Op::Close(target)));
             }
             if legacy.insert(target) && let Some(settlement) = self.legacy_at(packet, target) {
@@ -140,17 +144,39 @@ impl WgpuRasterizer {
                 plan.ops.push_back((index, Op::Settle(Box::new(settlement))));
             }
             let mark = marks.entry(target).or_insert_with(|| self.wet.watermark(target));
-            let skip = match Watermark::admit(*mark, batch) {
+            let prev_mark = *mark;
+            let skip = match Watermark::admit(prev_mark, batch) {
                 Ok((skip, next)) => { *mark = Some(next); skip }
                 Err(error) => { plan.failure.get_or_insert(error); continue; }
             };
             let dabs = contacts(packet, batch).get(skip..).unwrap_or_default();
+            let closed_edge = batch.stroke_end
+                && (prev_mark.is_some_and(|m| m.stroke == batch.stroke_id && !m.closed) || !dabs.is_empty());
             let wash = washes.entry(target).or_insert_with(|| Wash { context: Some(context.clone()), ..Default::default() });
             wash.injected |= !dabs.is_empty();
             let grid = tile_grid(packet.scene.target_extent(target));
-            let fresh: Vec<_> = footprint(dabs, true, grid).filter(|tile| !self.holds(target, wash, *tile)).collect();
+            let strokes = preview_strokes.entry(target).or_insert_with(|| {
+                self.wet.target(target).filter(|_| wash.existing).map_or_else(BTreeMap::new, |wet| wet.strokes.clone())
+            });
+            let (alloc, bake) = preview_batch_support(strokes, batch, dabs, grid);
+            if !alloc.is_empty() && closed_edge { wash.injected = true; }
+            let fresh: Vec<_> = alloc.into_iter().filter(|tile| !self.holds(target, wash, *tile)).collect();
             wash.added.extend(fresh);
-            wash.fresh.extend(bake_footprint(dabs, grid));
+            wash.fresh.extend(bake);
+            if closed_edge
+                && let Some(wet) = self.wet.target(target).filter(|_| wash.existing)
+            {
+                let bead_alloc = wet.open_bead_tiles(batch.stroke_id, 0.0);
+                if !bead_alloc.is_empty() {
+                    wash.injected = true;
+                    for tile in bead_alloc {
+                        if !self.holds(target, wash, tile) {
+                            wash.added.insert(tile);
+                        }
+                    }
+                    wash.fresh.extend(wet.open_bead_tiles(batch.stroke_id, BAKE_MARGIN));
+                }
+            }
             if coalescing.as_ref().is_some_and(|(last_target, last_context)| *last_target == target && *last_context == context)
                 && let Some((pos, Op::Inject(items))) = plan.ops.back_mut()
             {
@@ -355,6 +381,7 @@ impl WgpuRasterizer {
             stroke_started: bool,
             has_active: bool,
             tiles: BTreeSet<[u32; 2]>,
+            strokes: BTreeMap<StrokeId, StrokeRecord>,
         }
         let mut per_target = BTreeMap::<SourceTarget, FrameTarget>::new();
         let mut stopped = BTreeSet::new();
@@ -367,19 +394,36 @@ impl WgpuRasterizer {
                 }
                 let entry = per_target.entry(target).or_insert_with(|| {
                     let tiles = self.wet.target(target).map_or_else(BTreeSet::new, |wet| wet.layer.tiles().collect());
-                    FrameTarget { mark: self.wet.watermark(target), tiles, ..Default::default() }
+                    let strokes = self.wet.target(target).map_or_else(BTreeMap::new, |wet| wet.strokes.clone());
+                    FrameTarget { mark: self.wet.watermark(target), tiles, strokes, ..Default::default() }
                 });
-                let Ok((_, next)) = Watermark::admit(entry.mark, batch) else { continue };
+                let prev_mark = entry.mark;
+                let Ok((_, next)) = Watermark::admit(prev_mark, batch) else { continue };
                 let slice = contacts(packet, batch).get(skip..).unwrap_or_default();
+                let closed_edge = batch.stroke_end
+                    && (prev_mark.is_some_and(|m| m.stroke == batch.stroke_id && !m.closed) || !slice.is_empty());
+                let grid = tile_grid(packet.scene.target_extent(target));
+                let (alloc, _) = preview_batch_support(&mut entry.strokes, batch, slice, grid);
                 if !slice.is_empty() {
                     entry.has_active = true;
                     if batch.first_stroke_dab == 0 && skip == 0
-                        && entry.mark.is_none_or(|m| m.stroke < batch.stroke_id || (m.stroke == batch.stroke_id && m.accepted == 0))
+                        && prev_mark.is_none_or(|m| m.stroke < batch.stroke_id || (m.stroke == batch.stroke_id && m.accepted == 0))
                     {
                         entry.stroke_started = true;
                     }
-                    let grid = tile_grid(packet.scene.target_extent(target));
-                    entry.tiles.extend(footprint(slice, true, grid));
+                    entry.tiles.extend(alloc);
+                } else if closed_edge && !alloc.is_empty() {
+                    entry.has_active = true;
+                    entry.tiles.extend(alloc);
+                }
+                if closed_edge
+                    && let Some(wet) = self.wet.target(target)
+                {
+                    let bead = wet.open_bead_tiles(batch.stroke_id, 0.0);
+                    if !bead.is_empty() {
+                        entry.has_active = true;
+                        entry.tiles.extend(bead);
+                    }
                 }
                 entry.mark = Some(next);
             }
@@ -392,12 +436,27 @@ impl WgpuRasterizer {
                 Op::Settle(_) => {}
             }
         }
-        for (target, FrameTarget { stroke_started, has_active, tiles, .. }) in per_target {
-            let survives = packet.commit_rasters
-                && has_active
-                && self.wet_plan.writes.contains_key(&target)
-                && !stopped.contains(&target);
-            self.wet.decide_frame_target(target, stroke_started, survives, tiles.len() as u32);
+        let all_targets: BTreeSet<SourceTarget> = per_target.keys().copied()
+            .chain(self.wet_plan.writes.keys().copied())
+            .collect();
+        for target in all_targets {
+            if self.wet.has_frame_decision(target) || !self.paint_layers.iter().any(|layer| layer.id == target) {
+                continue;
+            }
+            let FrameTarget { stroke_started, has_active, mut tiles, .. } = per_target.remove(&target).unwrap_or_else(|| {
+                let tiles = self.wet.target(target).map_or_else(BTreeSet::new, |wet| wet.layer.tiles().collect());
+                FrameTarget { mark: self.wet.watermark(target), tiles, ..Default::default() }
+            });
+            if packet.commit_rasters
+                && let Some(writes) = self.wet_plan.writes.get(&target)
+            {
+                tiles.extend(writes.growth.iter().copied());
+            }
+            let in_writes = self.wet_plan.writes.contains_key(&target) && !stopped.contains(&target);
+            let existing_active = self.wet.target(target).is_some_and(|wet| !wet.frozen && !wet.ended);
+            let survives = packet.commit_rasters && has_active && in_writes;
+            let will_step = packet.commit_rasters && in_writes && (has_active || existing_active);
+            self.wet.decide_frame_target(target, stroke_started, survives, will_step, tiles.len() as u32);
         }
         self.wet.mark_frame_prepared();
     }

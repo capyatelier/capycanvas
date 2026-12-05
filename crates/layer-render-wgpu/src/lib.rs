@@ -6800,6 +6800,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
             alpha_locked: false,
             selection: None,
             tip: BrushTip::AnalyticEllipse,
+            watercolor_tip: layer_core::WatercolorTip::Round,
             mode: DabMode::Paint,
             execution,
             grain: None,

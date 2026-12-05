@@ -1062,9 +1062,8 @@ fn style_only_setting(id: &str) -> bool {
             | "dither_cell_size"
             | "scatter_cell_size"
             | "swirl_size"
-            | "wet_edge"
-            | "wet_flow"
-            | "distance"
+            | "watercolor_tip"
+            | "watercolor_character"
             | "water_load"
     )
 }
@@ -2279,4 +2278,225 @@ fn floating_brush_settings_drag_avoids_caption_buttons_via_shared_frame() {
     let placed = s.state.brush_settings.as_ref().unwrap().bounds;
     let caption = Bounds { x: 1440. - 120., y: 0., width: 120., height: 48. };
     assert!(placed.intersection(caption).is_none(), "shared FloatingFrame keeps panel clear of caption buttons: {placed:?}");
+}
+
+#[test]
+fn watercolor_selection_memory_brush_shape_choice_copy_reset_and_persist() {
+    use crate::{BrushSettingsAction, BrushSettingsSection, ToolGroup};
+    use layer_core::WatercolorTip;
+
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::Invoke { command: CommandId::Brush }).unwrap();
+    s.dispatch(UiAction::SelectToolGroup { group: ToolGroup::Watercolor }).unwrap();
+    assert_eq!(s.state.brush.preset, DefaultBrushPreset::WatercolorWash as u32);
+    assert_eq!(s.state.brush.diameter, 64.0);
+    assert_eq!(s.engine.configured_brush().diameter, 64.0);
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Filbert as u32 }).unwrap();
+    assert_eq!(s.state.brush.preset, DefaultBrushPreset::Filbert as u32);
+    s.dispatch(UiAction::SelectToolGroup { group: ToolGroup::Paint }).unwrap();
+    assert_ne!(s.state.brush.preset, DefaultBrushPreset::Filbert as u32);
+    s.dispatch(UiAction::SelectToolGroup { group: ToolGroup::Watercolor }).unwrap();
+    assert_eq!(s.state.brush.preset, DefaultBrushPreset::Filbert as u32);
+    s.dispatch(UiAction::Invoke { command: CommandId::Pencil }).unwrap();
+    assert_ne!(s.state.brush.preset, DefaultBrushPreset::Filbert as u32);
+    s.dispatch(UiAction::Invoke { command: CommandId::Brush }).unwrap();
+    assert_eq!(s.state.brush.preset, DefaultBrushPreset::Filbert as u32);
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.tip_well.is_none());
+    let tip_group = view.group(BrushSettingsSection::Tip).unwrap();
+    let tip_choice = tip_group
+        .choices
+        .iter()
+        .find(|c| c.id() == Some("watercolor_tip"))
+        .unwrap();
+    let ToolOption::Choice { label, items, .. } = &tip_choice.option else { unreachable!() };
+    assert_eq!(label.as_ref(), "Brush shape");
+    assert_eq!(
+        items.iter().map(|i| (i.label.as_ref(), i.selected)).collect::<Vec<_>>(),
+        [
+            ("Pointed round", false),
+            ("Flat", false),
+            ("Mop", false),
+            ("Rigger", false),
+            ("Filbert", true),
+        ]
+    );
+
+    s.dispatch(UiAction::SetToolSetting { id: "watercolor_tip".into(), value: f32::from(WatercolorTip::Rigger as u8) }).unwrap();
+    assert_eq!(s.engine.configured_brush().shape.watercolor_tip, WatercolorTip::Rigger);
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+    let copy_id = s.state.brush.preset;
+    assert_eq!(s.engine.configured_brush().shape.watercolor_tip, WatercolorTip::Rigger);
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let mut restored = session(Platform::Gtk);
+    restored.restore_editing(EditingState::restore(&saved, &Localizer::shared(UiLanguage::English))).unwrap();
+    restored.dispatch(UiAction::SelectBrush { id: copy_id }).unwrap();
+    assert_eq!(restored.engine.configured_brush().shape.watercolor_tip, WatercolorTip::Rigger);
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Filbert as u32 }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "watercolor_tip".into() } }).unwrap();
+    assert_eq!(s.engine.configured_brush().shape.watercolor_tip, WatercolorTip::Filbert);
+
+    for (preset, expected_pull_scale) in [
+        (DefaultBrushPreset::WatercolorGlaze, 0.5),
+        (DefaultBrushPreset::Charger, 5.0 / 6.0),
+    ] {
+        s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+        let duplicated_id = s.state.brush.preset;
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Rename { id: duplicated_id, name: format!("Custom {preset:?}") } }).unwrap();
+        assert_eq!(s.engine.configured_brush().transport.as_ref().unwrap().pull_scale, expected_pull_scale);
+        let persisted = serde_json::to_string(&s.editing_state()).unwrap();
+        let mut reopened = session(Platform::Gtk);
+        reopened.restore_editing(EditingState::restore(&persisted, &Localizer::shared(UiLanguage::English))).unwrap();
+        reopened.dispatch(UiAction::SelectBrush { id: duplicated_id }).unwrap();
+        assert_eq!(reopened.engine.configured_brush().transport.as_ref().unwrap().pull_scale, expected_pull_scale);
+    }
+}
+
+#[test]
+fn unreadable_watercolor_shape_recovers_per_setting_on_copy_and_builtin() {
+    use crate::BrushSettingsAction;
+    use layer_core::WatercolorTip;
+    use serde_json::json;
+
+    let english = Localizer::shared(UiLanguage::English);
+    let filbert = DefaultBrushPreset::Filbert as u32;
+
+    for bad_tip in [json!(9), json!("future")] {
+        let mut s = open_brush_settings(DefaultBrushPreset::Filbert);
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+        let copy_id = s.state.brush.preset;
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Rename { id: copy_id, name: "Studio Filbert".into() } }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 91.0 }).unwrap();
+        s.dispatch(UiAction::SetToolSetting { id: "watercolor_tip".into(), value: f32::from(WatercolorTip::Flat as u8) }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::UpdateDefault }).unwrap();
+        assert_eq!(s.engine.configured_brush().shape.watercolor_tip, WatercolorTip::Flat);
+
+        let mut saved = serde_json::to_value(s.editing_state()).unwrap();
+        saved["tools"]["brushes"][copy_id.to_string()]["settings"]["watercolor_tip"] = bad_tip.clone();
+        let restored_state = EditingState::restore(&saved.to_string(), &english);
+        let mut reopened = session(Platform::Gtk);
+        reopened.restore_editing(restored_state).unwrap();
+        reopened.dispatch(UiAction::SelectBrush { id: copy_id }).unwrap();
+        assert_eq!(reopened.state.brush.preset, copy_id);
+        assert_eq!(reopened.tools.label(copy_id, &english).as_deref(), Some("Studio Filbert"));
+        assert_eq!(reopened.engine.configured_brush().diameter, 91.0);
+        assert_eq!(reopened.engine.configured_brush().shape.watercolor_tip, WatercolorTip::Filbert);
+
+        let mut built_in = session(Platform::Gtk);
+        built_in.dispatch(UiAction::SelectBrush { id: filbert }).unwrap();
+        for (id, value) in [("size", 91.0), ("water_load", 0.5), ("paint", 0.6), ("pull", 0.4)] {
+            built_in.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
+        }
+        let mut saved = serde_json::to_value(built_in.editing_state()).unwrap();
+        saved["tools"]["overrides"][filbert.to_string()]["watercolor_tip"] = bad_tip;
+        let restored_state = EditingState::restore(&saved.to_string(), &english);
+        let mut reopened = session(Platform::Gtk);
+        reopened.restore_editing(restored_state).unwrap();
+        reopened.dispatch(UiAction::SelectBrush { id: filbert }).unwrap();
+        let brush = reopened.engine.configured_brush();
+        assert_eq!(brush.diameter, 91.0);
+        assert_eq!(brush.transport.as_ref().unwrap().water_load, 0.5);
+        assert_eq!(brush.wet_mix.amount_of_paint, 0.6);
+        assert_eq!(brush.wet_mix.pull, 0.4);
+        assert_eq!(brush.shape.watercolor_tip, WatercolorTip::Filbert);
+    }
+}
+
+#[test]
+fn watercolor_brush_shape_is_reachable_through_toolbar_options_on_every_platform() {
+    use crate::ToolGroup;
+    use layer_core::WatercolorTip;
+
+    let english = Localizer::shared(UiLanguage::English);
+    let filbert = DefaultBrushPreset::Filbert as u32;
+    for platform in Platform::ALL {
+        let mut s = session(platform);
+        s.dispatch(UiAction::Invoke { command: CommandId::Brush }).unwrap();
+        s.dispatch(UiAction::SelectToolGroup { group: ToolGroup::Watercolor }).unwrap();
+        s.dispatch(UiAction::SelectBrush { id: filbert }).unwrap();
+
+        let options = s.state.tool_options();
+        let find_shape = |list: &[ToolOption]| {
+            list.iter().find_map(|option| match option {
+                ToolOption::Choice { id: "watercolor_tip", label, segmented, items, .. } => {
+                    Some((label.clone(), *segmented, items.clone()))
+                }
+                _ => None,
+            })
+        };
+        let (extra_label, extra_segmented, extra_items) = find_shape(&s.state.tool_extra)
+            .unwrap_or_else(|| panic!("{platform:?}: watercolor_tip missing from tool_extra"));
+        let (opt_label, opt_segmented, opt_items) = find_shape(&options)
+            .unwrap_or_else(|| panic!("{platform:?}: watercolor_tip missing from tool_options"));
+        assert_eq!(extra_label.as_ref(), "Brush shape", "{platform:?}");
+        assert_eq!(opt_label.as_ref(), "Brush shape", "{platform:?}");
+        assert!(!extra_segmented && !opt_segmented, "{platform:?}");
+        let expected = [
+            ("Pointed round", false),
+            ("Flat", false),
+            ("Mop", false),
+            ("Rigger", false),
+            ("Filbert", true),
+        ];
+        assert_eq!(extra_items.iter().map(|i| (i.label.as_ref(), i.selected)).collect::<Vec<_>>(), expected, "{platform:?}");
+        assert_eq!(opt_items.iter().map(|i| (i.label.as_ref(), i.selected)).collect::<Vec<_>>(), expected, "{platform:?}");
+
+        let rigger_action = opt_items.iter().find(|i| i.label.as_ref() == "Rigger").unwrap().action.clone();
+        s.dispatch(UiAction::ToolbarEdit {
+            context: s.state.toolbar_context(),
+            action: Box::new(rigger_action),
+        })
+        .unwrap_or_else(|err| panic!("{platform:?}: ToolbarEdit rejected watercolor_tip: {err}"));
+        assert_eq!(s.engine.configured_brush().shape.watercolor_tip, WatercolorTip::Rigger, "{platform:?}");
+        let (_, _, updated_items) = find_shape(&s.state.tool_options()).unwrap();
+        assert!(updated_items.iter().any(|i| i.label.as_ref() == "Rigger" && i.selected), "{platform:?}");
+
+        let saved = serde_json::to_string(&s.editing_state()).unwrap();
+        let mut reopened = session(platform);
+        reopened.restore_editing(EditingState::restore(&saved, &english)).unwrap();
+        reopened.dispatch(UiAction::SelectToolGroup { group: ToolGroup::Paint }).unwrap();
+        reopened.dispatch(UiAction::SelectBrush { id: filbert }).unwrap();
+        assert_eq!(reopened.engine.configured_brush().shape.watercolor_tip, WatercolorTip::Rigger, "{platform:?}");
+    }
+}
+
+#[test]
+fn watercolor_character_edits_fiber_strength_and_survives_duplication_and_reopen() {
+    use crate::{BrushSettingsAction, BrushSettingsSection};
+
+    let english = Localizer::shared(UiLanguage::English);
+    let russian = Localizer::shared(UiLanguage::Russian);
+    assert_eq!(
+        crate::tools::brush_label_localized(DefaultBrushPreset::Mop as u32, &russian).as_deref(),
+        Some("Мягкая круглая кисть для заливки")
+    );
+
+    let mut s = open_brush_settings(DefaultBrushPreset::WatercolorWash);
+    let setting = s.state.tool_settings.iter().find(|f| f.id == "watercolor_character").unwrap();
+    assert_eq!(setting.label.as_ref(), "Character");
+    assert_eq!(setting.group_id, "tool-setting-group-watercolor");
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.group(BrushSettingsSection::Watercolor).unwrap().rows.iter().any(|r| r.setting.id == "watercolor_character"));
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "character".into() } }).unwrap();
+    assert!(s.state.brush_settings.as_ref().unwrap().shown.iter().flat_map(|g| &g.rows).any(|r| r.setting.id == "watercolor_character"));
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: String::new() } }).unwrap();
+
+    s.dispatch(UiAction::SetToolSetting { id: "watercolor_character".into(), value: 0.62 }).unwrap();
+    assert!((s.engine.configured_brush().contact.unwrap().fiber_strength - 0.62).abs() < 1e-6);
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+    let copy_id = s.state.brush.preset;
+    assert!((s.engine.configured_brush().contact.unwrap().fiber_strength - 0.62).abs() < 1e-6);
+
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let mut reopened = session(Platform::Gtk);
+    reopened.restore_editing(EditingState::restore(&saved, &english)).unwrap();
+    reopened.dispatch(UiAction::SelectBrush { id: copy_id }).unwrap();
+    assert!((reopened.engine.configured_brush().contact.unwrap().fiber_strength - 0.62).abs() < 1e-6);
 }

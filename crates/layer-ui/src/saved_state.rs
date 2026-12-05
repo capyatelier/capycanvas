@@ -47,6 +47,24 @@ pub mod lenient {
             _ => BTreeMap::new(),
         })
     }
+    pub fn nested_map<'de, D: Deserializer<'de>, K1: DeserializeOwned + Ord, K2: DeserializeOwned + Ord, V: DeserializeOwned>(
+        deserializer: D,
+    ) -> Result<BTreeMap<K1, BTreeMap<K2, V>>, D::Error> {
+        Ok(match Value::deserialize(deserializer)? {
+            Value::Object(entries) => entries.into_iter()
+                .filter_map(|(k, v)| {
+                    let key = serde_json::from_value::<BTreeMap<K1, ()>>(Value::Object([(k, Value::Null)].into_iter().collect())).ok()?.into_keys().next()?;
+                    let Value::Object(inner) = v else { return None };
+                    let inner: BTreeMap<K2, V> = inner.into_iter()
+                        .filter_map(|entry| serde_json::from_value::<BTreeMap<K2, V>>(Value::Object([entry].into_iter().collect())).ok())
+                        .flatten()
+                        .collect();
+                    (!inner.is_empty()).then_some((key, inner))
+                })
+                .collect(),
+            _ => BTreeMap::new(),
+        })
+    }
     pub fn or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(deserializer: D) -> Result<T, D::Error> {
         Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
     }

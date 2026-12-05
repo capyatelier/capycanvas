@@ -110,7 +110,7 @@ extension EditorLaunchTests {
             XCTAssertFalse(app.staticTexts["Canvas error"].exists)
         }
         for (tool, group, preset) in [("Pen", "Pen", "G-Pen"), ("Paint Brush", "Paint", "Dry Scumble"),
-            ("Paint Brush", "Watercolor", "Watercolor Wash"), ("Blend", "Paint mixing", "Natural Blender"),
+            ("Paint Brush", "Watercolor", "Round Wash"), ("Blend", "Paint mixing", "Natural Blender"),
             ("Liquify", "Liquify", "Liquify Push")] {
             select(tool, group, preset); rendered(preset)
         }

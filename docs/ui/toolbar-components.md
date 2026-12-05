@@ -120,7 +120,7 @@ Brush forms share Size and Strength as their first numeric controls. Immutable
 brush capabilities and execution family choose the remaining primary controls;
 changing a value to zero does not change that layout. Dry media place Texture
 strength before Material hardness. Bristles promote Load and Scale, wet paint
-promotes Paint and Pull, watercolor promotes Water load and Wet edge, and smudge
+promotes Paint and Pull, watercolor promotes Water load and Paint, and smudge
 promotes Pull. Ordinary brushes promote Hardness when applicable. A promoted
 field appears once, without a category heading.
 

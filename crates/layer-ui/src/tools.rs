@@ -232,8 +232,15 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
         ToolGroup::Watercolor,
     ),
     (DefaultBrushPreset::WatercolorDetail, MessageId::BRUSH_PRESET_WATERCOLOR_DETAIL, ToolGroup::Watercolor),
+    (DefaultBrushPreset::FlatWash, MessageId::BRUSH_PRESET_FLAT_WASH, ToolGroup::Watercolor),
+    (DefaultBrushPreset::Mop, MessageId::BRUSH_PRESET_MOP, ToolGroup::Watercolor),
+    (DefaultBrushPreset::Filbert, MessageId::BRUSH_PRESET_FILBERT, ToolGroup::Watercolor),
+    (DefaultBrushPreset::Rigger, MessageId::BRUSH_PRESET_RIGGER, ToolGroup::Watercolor),
     (DefaultBrushPreset::WatercolorGlaze, MessageId::BRUSH_PRESET_WATERCOLOR_GLAZE, ToolGroup::Watercolor),
+    (DefaultBrushPreset::Charger, MessageId::BRUSH_PRESET_CHARGER, ToolGroup::Watercolor),
     (DefaultBrushPreset::ClearWater, MessageId::BRUSH_PRESET_CLEAR_WATER, ToolGroup::Watercolor),
+    (DefaultBrushPreset::LiftingBrush, MessageId::BRUSH_PRESET_LIFTING_BRUSH, ToolGroup::Watercolor),
+    (DefaultBrushPreset::DryBrush, MessageId::BRUSH_PRESET_DRY_BRUSH, ToolGroup::Watercolor),
     (DefaultBrushPreset::LoadedOil, MessageId::BRUSH_PRESET_LOADED_OIL, ToolGroup::Oil),
     (
         DefaultBrushPreset::PaletteKnife,
@@ -675,6 +682,7 @@ pub(crate) fn view(brush: &BrushState, canvas_tool: LayerCanvasTool, memory: &To
 pub(crate) struct OwnBrush {
     pub base: u32,
     pub name: String,
+    #[serde(default, deserialize_with = "crate::lenient::map")]
     pub settings: BTreeMap<String, f32>,
     #[serde(default, deserialize_with = "crate::lenient::map", skip_serializing_if = "BTreeMap::is_empty")]
     pub colors: BTreeMap<String, layer_core::color::RgbColor>,
@@ -700,11 +708,11 @@ pub struct ToolMemory {
     drawing: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sculpt: Option<u32>,
-    #[serde(deserialize_with = "crate::lenient::map")]
+    #[serde(default, deserialize_with = "crate::lenient::nested_map")]
     pub overrides: BTreeMap<u32, BTreeMap<String, f32>>,
-    #[serde(default, deserialize_with = "crate::lenient::map", skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, deserialize_with = "crate::lenient::nested_map", skip_serializing_if = "BTreeMap::is_empty")]
     pub colors: BTreeMap<u32, BTreeMap<String, layer_core::color::RgbColor>>,
-    #[serde(default, deserialize_with = "crate::lenient::map", skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, deserialize_with = "crate::lenient::nested_map", skip_serializing_if = "BTreeMap::is_empty")]
     pub curves: BTreeMap<u32, BTreeMap<crate::PenInput, Vec<[f32; 2]>>>,
     #[serde(default, deserialize_with = "crate::lenient::map", skip_serializing_if = "BTreeMap::is_empty")]
     pub tips: BTreeMap<u32, crate::SavedBrushTip>,
@@ -1032,6 +1040,30 @@ impl ToolMemory {
         }
         Ok(())
     }
+    fn retain_settings(brush: BrushSnapshot, brush_type: Option<crate::BrushType>, values: &mut BTreeMap<String, f32>) {
+        let rebased = brush_type.is_some();
+        let mut current = match brush_type {
+            Some(target) => crate::brush_settings::rebase_brush_for_type(&brush, target),
+            None => brush,
+        };
+        values.retain(|setting, &mut value| {
+            let apply = if rebased {
+                crate::tool_settings::supports(&current, setting)
+            } else {
+                crate::tool_settings::reads(&current, setting)
+            };
+            if !apply {
+                return true;
+            }
+            match crate::tool_settings::edit_value(&current, setting, value) {
+                Ok(next) => {
+                    current = next;
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+    }
     pub(crate) fn drop_unreadable(&mut self) {
         for own in self.brushes.values_mut() {
             own.colors.retain(|key, color| key == "secondary_color" && color.validate_working_spaces().is_ok());
@@ -1042,14 +1074,26 @@ impl ToolMemory {
             if own.texture.as_ref().is_some_and(|texture| !texture.is_valid()) {
                 own.texture = None;
             }
-            if preset(own.base).ok().is_some_and(|base| crate::BrushType::of(&defaults(base)).is_none()) {
-                own.brush_type = None;
+            if let Ok(base) = preset(own.base) {
+                let base_defaults = defaults(base);
+                if crate::BrushType::of(&base_defaults).is_none() {
+                    own.brush_type = None;
+                }
+                Self::retain_settings(base_defaults, own.brush_type, &mut own.settings);
             }
         }
         self.brushes.retain(|&id, own| id >= OWN_BRUSH_FIRST && preset(own.base).is_ok_and(|base| Self::configured(own.base, defaults(base), &own.settings, &own.colors, &own.curves, own.tip.as_ref(), own.texture.as_ref(), own.brush_type, layer_core::color::RgbSpace::Srgb).is_ok()));
+        let known_in = |id: &u32, brushes: &BTreeMap<u32, OwnBrush>| preset(*id).is_ok() || brushes.contains_key(id);
+        self.brush_types.retain(|id, _| known_in(id, &self.brushes) && preset(self.brushes.get(id).map_or(*id, |own| own.base)).ok().is_some_and(|base| crate::BrushType::of(&defaults(base)).is_some()));
+        let mut overrides = std::mem::take(&mut self.overrides);
+        overrides.retain(|&id, values| {
+            let Ok(base) = self.defaults(id) else { return false };
+            Self::retain_settings(base, self.brush_types.get(&id).copied(), values);
+            !values.is_empty()
+        });
+        self.overrides = overrides;
         let brushes = &self.brushes;
-        let known = |id: &u32| *id < OWN_BRUSH_FIRST || brushes.contains_key(id);
-        self.overrides.retain(|id, _| known(id));
+        let known = |id: &u32| preset(*id).is_ok() || brushes.contains_key(id);
         for colors in self.colors.values_mut() {
             colors.retain(|key, color| key == "secondary_color" && color.validate_working_spaces().is_ok());
         }
@@ -1060,7 +1104,6 @@ impl ToolMemory {
         self.curves.retain(|id, curves| known(id) && !curves.is_empty());
         self.tips.retain(|id, tip| known(id) && tip.is_valid());
         self.textures.retain(|id, texture| known(id) && texture.is_valid());
-        self.brush_types.retain(|id, _| known(id) && preset(brushes.get(id).map_or(*id, |own| own.base)).ok().is_some_and(|base| crate::BrushType::of(&defaults(base)).is_some()));
         self.panel.retain(|id, _| known(id));
         self.tools.retain(|_, id| known(id));
         self.groups.retain(|_, id| known(id));
@@ -1477,7 +1520,7 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 68);
+        assert_eq!(PRESETS.len(), 75);
         assert_eq!(ToolGroup::ALL.len(), 13);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {
@@ -1490,5 +1533,28 @@ mod tests {
         for tool in Tool::ALL {
             assert_eq!(self::tool(tool.default_preset()), tool);
         }
+        let expected_ids = [20, 21, 67, 70, 71, 72, 73, 68, 74, 69, 75, 76];
+        let actual_ids: Vec<u32> = group_presets(ToolGroup::Watercolor).collect();
+        assert_eq!(actual_ids, expected_ids);
+        let english = Localizer::shared(UiLanguage::English);
+        let actual_labels: Vec<String> = actual_ids.iter().map(|&id| brush_label_localized(id, &english).unwrap().to_string()).collect();
+        assert_eq!(
+            actual_labels,
+            [
+                "Round Wash",
+                "Wet-in-Wet Round",
+                "Detail Round",
+                "Flat Wash",
+                "Mop",
+                "Filbert",
+                "Rigger",
+                "Glaze",
+                "Charger",
+                "Clear Water",
+                "Lifting Brush",
+                "Dry Brush",
+            ]
+        );
+        assert_eq!(ToolGroup::Watercolor.default_preset(), DefaultBrushPreset::WatercolorWash as u32);
     }
 }

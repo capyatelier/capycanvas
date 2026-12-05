@@ -257,7 +257,7 @@ fn toolbar_options_follow_tools_and_preserve_completion_actions() {
         (P::GPen, vec!["size", "flow", "hardness"]),
         (P::BristlePaintbrush, vec!["size", "flow", "bristle_load", "bristle_scale"]),
         (P::WetRound, vec!["size", "flow", "paint", "pull"]),
-        (P::WatercolorWash, vec!["size", "flow", "water_load", "wet_edge"]),
+        (P::WatercolorWash, vec!["size", "flow", "water_load", "paint"]),
         (P::Smudge, vec!["size", "flow", "pull"]),
         (P::LiquifyPush, vec!["size", "strength"]),
     ] {

@@ -504,7 +504,7 @@ extension XCTestCase {
         }
         let baseline = pixels()
         for (tool, group, preset) in [("Pen", "Pen", "G-Pen"), ("Paint Brush", "Paint", "Dry Scumble"),
-            ("Paint Brush", "Watercolor", "Watercolor Wash"), ("Blend", "Paint mixing", "Natural Blender"),
+            ("Paint Brush", "Watercolor", "Round Wash"), ("Blend", "Paint mixing", "Natural Blender"),
             ("Liquify", "Liquify", "Liquify Push")] {
             selectPaintPreset(tool, group: group, preset: preset, in: app)
             for replay in 0...1 {
@@ -534,7 +534,7 @@ extension XCTestCase {
             ("Pencil", "Pencil", ["Pencil", "Pointy Pencil", "Shading Pencil"]),
             ("Pencil", "Pastel", ["Chalk", "Pastel Block", "Charcoal", "Crayon"]),
             ("Paint Brush", "Paint", ["Paintbrush", "Bristle Paintbrush", "Textured Flat", "Dry Scumble", "Transparent Glaze", "Opaque Gouache", "Multiply Glaze", "Dual Texture"]),
-            ("Paint Brush", "Watercolor", ["Watercolor Wash", "Wet Watercolor", "Watercolor Detail", "Watercolor Glaze", "Clear Water"]),
+            ("Paint Brush", "Watercolor", ["Round Wash", "Wet-in-Wet Round", "Detail Round", "Flat Wash", "Mop", "Filbert", "Rigger", "Glaze", "Charger", "Clear Water", "Lifting Brush", "Dry Brush"]),
             ("Paint Brush", "Oil paint", ["Loaded Oil", "Palette Knife", "Wet Round", "Mixing Brush"]),
             ("Airbrush", "Airbrush", ["Airbrush", "Spray"]), ("Eraser", "Eraser", ["Eraser"]),
         ]
@@ -600,7 +600,7 @@ extension XCTestCase {
                     }, evaluatedWith: app)
                     waitForExpectations(timeout: 10)
                 } else { expectPixels(paper, "\(preset) starts on blank paper") }
-                if preset == "Clear Water" { continue }
+                if preset == "Clear Water" || preset == "Lifting Brush" { continue }
                 let before = settledEditorPixels(in: app, at: CGPoint(x: 0.5, y: 0.52), size: 96)
                 viewport.coordinate(withNormalizedOffset: CGVector(dx: 0.44, dy: 0.55)).click(forDuration: 0.05,
                     thenDragTo: viewport.coordinate(withNormalizedOffset: CGVector(dx: 0.62, dy: 0.55)))

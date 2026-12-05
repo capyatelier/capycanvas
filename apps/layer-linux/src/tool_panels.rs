@@ -589,7 +589,7 @@ impl ToolSettings {
                     self.range.replace(Some(range));
                     continue;
                 }
-                if group != control.group_id {
+                if group.is_empty() || group != control.group_id {
                     group = control.group_id;
                     grouped = None;
                     grid_group = false;
