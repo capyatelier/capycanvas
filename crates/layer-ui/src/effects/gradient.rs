@@ -17,6 +17,71 @@ pub enum GradientEdit {
     UseCurrentColor {index:usize},
     Reset,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradientTrack {
+    span: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradientStopContact {
+    pub index: usize,
+    existing: Option<usize>,
+    position: f32,
+    track: GradientTrack,
+}
+
+impl GradientTrack {
+    pub const INSET: f32 = 6.;
+    pub const HIT_RADIUS: f32 = 8.;
+
+    pub fn new(width: f32) -> Self { Self { span: (width - 2. * Self::INSET).max(1.) } }
+    pub fn x(self, position: f32) -> f32 { Self::INSET + position.clamp(0., 1.) * self.span }
+    pub fn begin(self, positions: impl IntoIterator<Item = f32>, x: f32, can_add: bool) -> Option<GradientStopContact> {
+        let position = ((x - Self::INSET) / self.span).clamp(0., 1.);
+        let mut index = 0;
+        for (i, stop) in positions.into_iter().enumerate() {
+            if (stop - position).abs() * self.span < Self::HIT_RADIUS {
+                return Some(GradientStopContact { index: i, existing: Some(i), position: stop, track: self });
+            }
+            if stop < position { index = i + 1; }
+        }
+        can_add.then_some(GradientStopContact { index, existing: None, position, track: self })
+    }
+}
+
+impl GradientStopContact {
+    pub fn initial_edit(self) -> GradientEdit {
+        GradientEdit::Stop { index: self.existing, position: self.position, color: None, remove: false }
+    }
+    pub fn moved_edit(self, delta_x: f32) -> GradientEdit {
+        GradientEdit::Stop { index: Some(self.index), position: (self.position + delta_x / self.track.span).clamp(0., 1.), color: None, remove: false }
+    }
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::*;
+
+    #[test]
+    fn gradient_contact_preserves_native_overlap_and_endpoint_rules() {
+        let track = GradientTrack::new(112.);
+        let stops = [0., 0.49, 0.51, 1.];
+        let overlap = track.begin(stops, track.x(0.51), true).unwrap();
+        assert_eq!(overlap.index, 1, "first native stop in overlapping hit radius");
+        assert_eq!(overlap.initial_edit(), GradientEdit::Stop { index: Some(1), position: 0.49, color: None, remove: false });
+        let insert = track.begin(stops, track.x(0.25), true).unwrap();
+        assert_eq!(insert.index, 1);
+        assert_eq!(insert.initial_edit(), GradientEdit::Stop { index: None, position: 0.25, color: None, remove: false });
+        assert_eq!(insert.moved_edit(25.), GradientEdit::Stop { index: Some(1), position: 0.5, color: None, remove: false });
+        assert!(track.begin(stops, track.x(0.25), false).is_none());
+        for (index, position, delta) in [(0, 0., -100.), (3, 1., 100.)] {
+            let endpoint = track.begin(stops, track.x(position), false).unwrap();
+            assert_eq!(endpoint.index, index);
+            assert_eq!(endpoint.moved_edit(delta), GradientEdit::Stop { index: Some(index), position, color: None, remove: false });
+        }
+    }
+}
+
 #[derive(Clone,Debug,PartialEq,Serialize)]
 pub struct GradientControls {
     pub destination:GradientDestination,

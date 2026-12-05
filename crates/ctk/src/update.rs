@@ -36,6 +36,23 @@ impl PressGrant {
     }
 }
 
+#[derive(Debug)]
+pub enum OutcomeOp<A> {
+    Action(A),
+    Effect(Effect),
+    WindowCommand(WindowCommand),
+}
+
+impl<A> OutcomeOp<A> {
+    pub fn map_action<B>(self, map: impl FnOnce(A) -> B) -> OutcomeOp<B> {
+        match self {
+            Self::Action(action) => OutcomeOp::Action(map(action)),
+            Self::Effect(effect) => OutcomeOp::Effect(effect),
+            Self::WindowCommand(command) => OutcomeOp::WindowCommand(command),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum UpdateOp<I> {
     Intent(I),
@@ -144,6 +161,11 @@ impl<I> Update<I> {
         self
     }
 
+    pub fn with_pointer_cursor_capture(mut self) -> Self {
+        self.capture = CaptureAction::FollowPointerCursor;
+        self
+    }
+
     pub fn with_capture(mut self) -> Self {
         self.capture = CaptureAction::Request;
         self.consumed = true;
@@ -182,7 +204,7 @@ impl<I> Update<I> {
     }
 
     pub fn requests_capture(&self) -> bool {
-        matches!(self.capture, CaptureAction::Request | CaptureAction::Scroll)
+        matches!(self.capture, CaptureAction::Request | CaptureAction::FollowPointerCursor | CaptureAction::Scroll)
     }
 
     pub fn releases_capture(&self) -> bool {

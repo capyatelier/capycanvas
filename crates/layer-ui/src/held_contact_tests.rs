@@ -975,3 +975,30 @@ fn async_stamp_publication_between_frames_refreshes_document_and_advances_state_
     let paint_rev_after = s.state.layers.iter().find(|l| l.id == active_id).unwrap().paint_revision;
     assert_ne!(paint_rev_after, paint_rev_before);
 }
+
+#[test]
+fn queued_scoped_color_contact_preserves_owner_identity_through_deferred_ink() {
+    use layer_core::color::SampleDepth;
+    let mut document = Document::new(layer_core::PortableId::random(), 1000, 1000, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+    document.artwork.compositions.get_mut(document.artwork.root).unwrap().color.depth = SampleDepth::F32;
+    let mut s = UiSession::new(Recorder { color: document.composition().color, ..Default::default() }, document, [1000, 1000], Platform::Gtk).unwrap();
+    let old = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Intensity);
+    let expected = s.state.colors.clone();
+    s.frame(1, 1).unwrap();
+    s.renderer_mut().painting_unready = true;
+    for (sequence, phase) in [(1, PenPhase::Down), (2, PenPhase::Move), (3, PenPhase::Up)] {
+        s.pen(event(&s, sequence, phase, 0.5));
+    }
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    for (phase, action) in [(ContactPhase::Down, Some(ColorAction::HdrIntensity { stops: 2. })),
+        (ContactPhase::Move, Some(ColorAction::HdrIntensity { stops: 4. })), (ContactPhase::Cancel, None)] {
+        s.dispatch(UiAction::ScopedColorContact { scope: old, phase, action }).unwrap();
+    }
+    assert!(s.holding_input());
+    s.renderer_mut().painting_unready = false;
+    settle(&mut s);
+    assert!(!s.holding_input() && s.deferred_edits.is_empty());
+    let mut selected = expected;
+    selected.apply(ColorAction::Select { slot: ColorSlot::Background }).unwrap();
+    assert_eq!(s.state.colors, selected);
+}

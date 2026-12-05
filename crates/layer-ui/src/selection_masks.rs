@@ -517,6 +517,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let keep_draft = tonal && target == SelectionTarget::Current
             && self.tonal_tools.draft.as_ref().is_some_and(|d| d.target == target);
         if !keep_draft { self.cancel_layer_gesture()?; }
+        if self.selection_masks.target() != Some(target) { self.end_scoped_color_contact(); }
         if self.selection_masks.target().is_none() {
             self.selection_masks.colors = self.state.colors.clone();
             self.selection_masks
@@ -556,6 +557,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     pub(super) fn return_to_artwork(&mut self) -> Result<(), String> {
+        if self.selection_masks.target().is_some() { self.end_scoped_color_contact(); }
         let Some(editing)=self.selection_masks.editing.take() else {return Ok(());};
         let tonal=self.tonal_active();if tonal && editing.target!=SelectionTarget::Current {self.cancel_tonal();}
         self.cancel_selection_contact();

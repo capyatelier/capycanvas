@@ -345,7 +345,7 @@ pub struct SamplerCopy {
     pub sizes: [(u32, Arc<str>); 5],
 }
 impl SamplerCopy {
-    fn new(l: &Localizer) -> Self {
+    pub(crate) fn new(l: &Localizer) -> Self {
         let labels = [MessageId::TOOLBAR_SINGLE_PIXEL, MessageId::TOOLBAR_5_PX_CIRCLE, MessageId::TOOLBAR_15_PX_CIRCLE, MessageId::TOOLBAR_51_PX_CIRCLE, MessageId::TOOLBAR_101_PX_CIRCLE];
         Self {
             source: l.text(MessageId::TOOLBAR_SOURCE),

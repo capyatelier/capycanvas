@@ -110,7 +110,7 @@ pub struct LayersPanel {
     revision: u64,
 }
 
-fn layer_msg(action: LayerAction) -> AppIntent { AppIntent::Ui(UiAction::Layer { action }) }
+fn layer_msg(action: LayerAction) -> AppIntent { AppIntent::from(UiAction::Layer { action }) }
 
 impl LayersPanel {
     pub fn new(scroll_key: ScrollAreaKey, rename_node: NodeId) -> Self {
@@ -236,7 +236,7 @@ impl LayersPanel {
                 Some(PanelPart::Action { action, .. }) => {
                     if let UiAction::Layer { action: LayerAction::Select { id, mask: true } } = action {
                         if event.modifiers.ctrl || event.modifiers.logo {
-                            return Update::intent(AppIntent::Ui(UiAction::Selection {
+                            return Update::intent(AppIntent::from(UiAction::Selection {
                                 action: SelectionAction::LoadThumbnail { id: *id, mask: true, shift: event.modifiers.shift, alt: event.modifiers.alt },
                             }));
                         }
@@ -336,7 +336,7 @@ impl LayersPanel {
                         let on_thumb = drag.thumbnail_rect.contains(event.pos);
                         let ctrl_meta = event.modifiers.ctrl || event.modifiers.logo;
                         if on_thumb && ctrl_meta && layer.is_some_and(|l| !l.group) {
-                            resp.push_intent(AppIntent::Ui(UiAction::Selection { action: SelectionAction::LoadThumbnail { id: drag.id, mask: false, shift: event.modifiers.shift, alt: event.modifiers.alt } }));
+                            resp.push_intent(AppIntent::from(UiAction::Selection { action: SelectionAction::LoadThumbnail { id: drag.id, mask: false, shift: event.modifiers.shift, alt: event.modifiers.alt } }));
                         } else if on_thumb && layer.is_some_and(|l| l.group) {
                             resp.push_intent(layer_msg(LayerAction::Collapse { id: drag.id }));
                         } else if event.modifiers.shift || ctrl_meta {
@@ -806,12 +806,12 @@ mod tests {
         ev.modifiers = KeyModifiers { ctrl: true, shift: true, ..KeyModifiers::default() };
         let mask_p = PanelPart::Action { key: mask_action_key(0, 42), action: UiAction::Layer { action: LayerAction::Select { id: 42, mask: true } } };
         let u1 = panel.handle_pointer(&ev, Some(&mask_p), Rect::new(0.0, 0.0, 28.0, 28.0), &mut pctx);
-        assert!(u1.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Ui(UiAction::Selection { action: SelectionAction::LoadThumbnail { id: 42, mask: true, shift: true, .. } })))));
+        assert!(u1.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::Selection { action: SelectionAction::LoadThumbnail { id: 42, mask: true, shift: true, .. } }))))));
 
         ev.modifiers = KeyModifiers { shift: true, ..KeyModifiers::default() };
         let sel_p = PanelPart::Action { key: sel_action_key(0, 42), action: UiAction::Layer { action: LayerAction::ToggleSelection { id: 42 } } };
         let u2 = panel.handle_pointer(&ev, Some(&sel_p), Rect::new(0.0, 0.0, 26.0, 26.0), &mut pctx);
-        assert!(u2.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Ui(UiAction::Layer { action: LayerAction::SelectRow { id: 42, extend: true, toggle: true } })))));
+        assert!(u2.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::Layer { action: LayerAction::SelectRow { id: 42, extend: true, toggle: true } }))))));
 
         let stale_mask = PanelPart::Action { key: mask_action_key(1, 42), action: UiAction::Layer { action: LayerAction::Select { id: 42, mask: true } } };
         let stale = panel.handle_pointer(&ev, Some(&stale_mask), Rect::new(0., 0., 28., 28.), &mut pctx);

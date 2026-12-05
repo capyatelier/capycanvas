@@ -147,190 +147,105 @@ impl BrushSliderGeometry {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BrushSliderContact {
-    pub control: ToolbarControl,
-    pub origin_pos: [f32; 2],
-    pub origin_value: f32,
-    pub value: f32,
-    pub fill: f32,
-    pub moved: bool,
-    pub strip_rect: Rect,
-    pub slider_rect: Rect,
-    pub travel_rect: Rect,
-    pub axis: Axis,
-    pub stretch_distance: f32,
-    pub scale: f32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrushSliderTile {
+    pub id: u32,
+    pub binding: ToolbarNumericBinding,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct BrushSliderState {
-    contact: Option<BrushSliderContact>,
+impl BrushSliderTile {
+    pub fn control(self) -> ToolbarControl {
+        match self.binding {
+            ToolbarNumericBinding::BrushSize => ToolbarControl::BrushSizeSlider,
+            ToolbarNumericBinding::BrushStrength => ToolbarControl::BrushStrengthSlider,
+        }
+    }
+}
+
+struct BrushSliderContact<K> {
+    tile: BrushSliderTile,
+    target: K,
+    origin: [f32; 2],
+    origin_value: f32,
+    value: f32,
+    fill: f32,
+    moved: bool,
+    strip: Rect,
+    geometry: BrushSliderGeometry,
+}
+
+#[derive(Default)]
+pub struct BrushSliderState<K> {
+    contact: Option<BrushSliderContact<K>>,
     preview_tile: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BrushSliderEvent {
     None,
-    Started,
     Updated { value: f32, fill: f32, commit: bool },
     Cancelled { origin_value: f32 },
 }
 
-impl BrushSliderState {
+impl<K: Copy> BrushSliderState<K> {
     pub const fn new() -> Self { Self { contact: None, preview_tile: None } }
-
+    pub fn target(&self) -> Option<(BrushSliderTile, K)> { self.contact.as_ref().map(|c| (c.tile, c.target)) }
     pub fn preview_tile(&self) -> Option<u32> { self.preview_tile }
     pub fn is_dragging(&self) -> bool { self.contact.is_some() }
     pub fn shows_preview(&self) -> bool { self.preview_tile.is_some() }
     pub fn open_preview(&mut self, tile_id: u32) { self.preview_tile = Some(tile_id); }
     pub fn dismiss_preview(&mut self) -> bool {
-        self.contact.is_none() && self.preview_tile.take().is_some()
+        self.contact.is_none() && self.hide_preview()
     }
+
+    pub fn hide_preview(&mut self) -> bool { self.preview_tile.take().is_some() }
 
     #[allow(clippy::too_many_arguments)]
     pub fn begin(
-        &mut self,
-        tile_id: u32,
-        control: ToolbarControl,
-        pos: [f32; 2],
-        viewport: [f32; 2],
-        value: f32,
-        fill: f32,
-        strip_rect: Rect,
-        slider_rect: Rect,
-        geom: BrushSliderGeometry,
-        bookmark_values: &[f32],
-        localizer: &Localizer,
+        &mut self, tile: BrushSliderTile, target: K, pos: [f32; 2], viewport: [f32; 2],
+        value: f32, fill: f32, strip: Rect, geometry: BrushSliderGeometry,
+        bookmarks: &[f32], loc: &Localizer,
     ) -> BrushSliderEvent {
-        let axis = if geom.vertical { Axis::Vertical } else { Axis::Horizontal };
-        let (next_val, next_fill, updated) = if let Some(binding) = control.slider() {
-            let pos_norm = geom.position_for_point(strip_rect, viewport, pos);
-            let travel = geom.travel_length().max(1.0);
-            let numeric = binding.numeric();
-            let snapped = slider_bookmark_value(
-                control,
-                bookmark_values,
-                f64::from(pos_norm),
-                f64::from(travel),
-                localizer,
-            )
-            .unwrap_or_else(|_| f64::from(value));
-            if let Ok(res) = numeric.resolve(snapped, NumericOperation::Format) {
-                (res.value as f32, res.fill as f32, true)
-            } else {
-                (snapped as f32, fill, true)
-            }
-        } else {
-            (value, fill, false)
-        };
-        self.open_preview(tile_id);
-        self.contact = Some(BrushSliderContact {
-            control,
-            origin_pos: pos,
-            origin_value: value,
-            value: next_val,
-            fill: next_fill,
-            moved: false,
-            strip_rect,
-            slider_rect,
-            travel_rect: geom.travel_rect,
-            axis,
-            stretch_distance: geom.stretch_distance,
-            scale: geom.scale,
-        });
-        if updated {
-            BrushSliderEvent::Updated { value: next_val, fill: next_fill, commit: false }
-        } else {
-            BrushSliderEvent::Started
-        }
+        let position = geometry.position_for_point(strip, viewport, pos);
+        let snapped = slider_bookmark_value(tile.control(), bookmarks, f64::from(position),
+            f64::from(geometry.travel_length().max(1.0)), loc).unwrap_or(f64::from(value));
+        let (next, fill) = tile.binding.numeric().resolve(snapped, NumericOperation::Format)
+            .map_or((snapped as f32, fill), |r| (r.value as f32, r.fill as f32));
+        self.open_preview(tile.id);
+        self.contact = Some(BrushSliderContact { tile, target, origin: pos, origin_value: value,
+            value: next, fill, moved: false, strip, geometry });
+        BrushSliderEvent::Updated { value: next, fill, commit: false }
     }
 
     pub fn move_pointer(&mut self, pos: [f32; 2], viewport: [f32; 2]) -> BrushSliderEvent {
-        let Some(c) = self.contact.as_mut() else {
-            return BrushSliderEvent::None;
-        };
-        let delta = [pos[0] - c.origin_pos[0], pos[1] - c.origin_pos[1]];
-        if !toolbar_slider_dragging(c.moved, delta) {
-            return BrushSliderEvent::None;
-        }
-        c.moved = true;
-        let Some(binding) = c.control.slider() else {
-            return BrushSliderEvent::None;
-        };
-        let geom = BrushSliderGeometry {
-            cap_rect: Rect::ZERO,
-            track_rect: c.slider_rect,
-            travel_rect: c.travel_rect,
-            show_value: false,
-            stretch_distance: c.stretch_distance,
-            vertical: c.axis == Axis::Vertical,
-            scale: c.scale,
-        };
-        let pos_norm = geom.position_for_point(c.strip_rect, viewport, pos);
-        let numeric = binding.numeric();
-        let resolved = numeric
-            .resolve(f64::from(c.value), NumericOperation::Position { position: f64::from(pos_norm) })
-            .ok();
-        if let Some(res) = resolved {
-            c.value = res.value as f32;
-            c.fill = res.fill as f32;
-            BrushSliderEvent::Updated { value: c.value, fill: c.fill, commit: false }
-        } else {
-            BrushSliderEvent::None
-        }
+        let Some(c) = self.contact.as_mut() else { return BrushSliderEvent::None };
+        c.moved = toolbar_slider_dragging(c.moved, [pos[0] - c.origin[0], pos[1] - c.origin[1]]);
+        if !c.moved { return BrushSliderEvent::None; }
+        let position = c.geometry.position_for_point(c.strip, viewport, pos);
+        let Ok(r) = c.tile.binding.numeric().resolve(f64::from(c.value), NumericOperation::Position { position: f64::from(position) })
+            else { return BrushSliderEvent::None };
+        c.value = r.value as f32;
+        c.fill = r.fill as f32;
+        BrushSliderEvent::Updated { value: c.value, fill: c.fill, commit: false }
     }
 
     pub fn release(&mut self, pos: [f32; 2], viewport: [f32; 2]) -> BrushSliderEvent {
-        let Some(mut c) = self.contact.take() else {
-            return BrushSliderEvent::None;
-        };
-        c.moved = toolbar_slider_dragging(c.moved, [pos[0] - c.origin_pos[0], pos[1] - c.origin_pos[1]]);
-        let Some(binding) = c.control.slider() else {
-            self.preview_tile = None;
-            return BrushSliderEvent::None;
-        };
-        if c.moved {
-            let geom = BrushSliderGeometry {
-                cap_rect: Rect::ZERO,
-                track_rect: c.slider_rect,
-                travel_rect: c.travel_rect,
-                show_value: false,
-                stretch_distance: c.stretch_distance,
-                vertical: c.axis == Axis::Vertical,
-                scale: c.scale,
-            };
-            let pos_norm = geom.position_for_point(c.strip_rect, viewport, pos);
-            if let Ok(res) = binding.numeric().resolve(
-                f64::from(c.value),
-                NumericOperation::Position { position: f64::from(pos_norm) },
-            ) {
-                c.value = res.value as f32;
-                c.fill = res.fill as f32;
-            }
-            let out = BrushSliderEvent::Updated { value: c.value, fill: c.fill, commit: true };
-            self.preview_tile = None;
-            out
-        } else {
-            BrushSliderEvent::Updated { value: c.value, fill: c.fill, commit: true }
-        }
+        self.move_pointer(pos, viewport);
+        let Some(c) = self.contact.take() else { return BrushSliderEvent::None };
+        if c.moved { self.preview_tile = None; }
+        BrushSliderEvent::Updated { value: c.value, fill: c.fill, commit: true }
     }
 
     pub fn cancel(&mut self) -> BrushSliderEvent {
         self.preview_tile = None;
-        self.contact.take().map_or(BrushSliderEvent::None, |c|
-            BrushSliderEvent::Cancelled { origin_value: c.origin_value })
+        self.contact.take().map_or(BrushSliderEvent::None, |c| BrushSliderEvent::Cancelled { origin_value: c.origin_value })
     }
 }
 
 pub struct BrushWedgeSlider<'a> {
     pub binding: ToolbarNumericBinding,
-    pub rect: Rect,
-    pub axis: Axis,
+    pub geom: BrushSliderGeometry,
     pub tile_style: TileStyle,
-    pub slider_style: ToolbarSliderStyle,
-    pub grip: bool,
-    pub fill: f32,
     pub value_text: &'a str,
     pub unit: &'a str,
     pub title: &'a str,
@@ -341,16 +256,12 @@ pub struct BrushWedgeSlider<'a> {
 }
 
 impl BrushWedgeSlider<'_> {
-    pub fn geometry(&self) -> BrushSliderGeometry {
-        BrushSliderGeometry::compute(self.rect, self.axis, self.tile_style, self.slider_style, self.grip)
-    }
-
     pub fn paint<T, O>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &CapyTheme,
     ) -> BrushSliderGeometry {
-        let geom = self.geometry();
+        let geom = self.geom;
         let (m, c) = (&theme.metrics, &theme.palette);
         let disabled = self.state.contains(Interaction::DISABLED);
         let alpha_mul = if disabled { DISABLED_ALPHA } else { 1.0 };
@@ -471,7 +382,7 @@ impl BrushWedgeSlider<'_> {
         disabled: bool,
     ) {
         let (m, c) = (&theme.metrics, &theme.palette);
-        let readout_metrics = toolbar_slider_readout_metrics(self.tile_style, self.axis, self.value_text);
+        let readout_metrics = toolbar_slider_readout_metrics(self.tile_style, if self.geom.vertical { Axis::Vertical } else { Axis::Horizontal }, self.value_text);
         let cap_fill = if disabled {
             Color::TRANSPARENT
         } else {
@@ -780,7 +691,7 @@ mod tests {
         let mut state = BrushSliderState::new();
         let center = [26.0, geom.travel_rect.y + geom.travel_rect.height * 0.5];
         let down = state.begin(
-            1, ToolbarControl::BrushSizeSlider, center, [1200.0, 800.0], 18.0, 0.35, strip, rect, geom, &[], &loc,
+            BrushSliderTile { id: 1, binding: ToolbarNumericBinding::BrushSize }, (), center, [1200.0, 800.0], 18.0, 0.35, strip, geom, &[], &loc,
         );
         assert!(matches!(down, BrushSliderEvent::Updated { value, commit: false, .. } if (value - 32.0).abs() < 1e-2));
         assert_eq!(state.move_pointer([26.0, center[1] - 2.0], [1200.0, 800.0]), BrushSliderEvent::None);
@@ -794,8 +705,8 @@ mod tests {
         assert_eq!(near, 1.0);
         assert!((far - (800.0 - top) / 800.0).abs() < 1e-3);
         assert_eq!(state.cancel(), BrushSliderEvent::Cancelled { origin_value: 18.0 });
-        state.begin(1, ToolbarControl::BrushSizeSlider, center, [1200.0, 800.0], 18.0, 0.35,
-            strip, rect, geom, &[], &loc);
+        state.begin(BrushSliderTile { id: 1, binding: ToolbarNumericBinding::BrushSize }, (), center, [1200.0, 800.0], 18.0, 0.35,
+            strip, geom, &[], &loc);
         assert!(matches!(state.release([26.0, center[1] - 30.0], [1200.0, 800.0]),
             BrushSliderEvent::Updated { value, commit: true, .. } if value > 32.0));
         assert!(!state.shows_preview(), "a final release past slop is a drag even if motion was coalesced");
@@ -809,8 +720,8 @@ mod tests {
             .fill as f32;
         let mark_y = geom.travel_rect.max_y() - geom.travel_rect.height * mark_fill;
         let down_snap = tap_state.begin(
-            2, ToolbarControl::BrushSizeSlider, [26.0, mark_y + 4.0], [1200.0, 800.0],
-            10.0, 0.1, strip, rect, geom, &[mark_val], &loc,
+            BrushSliderTile { id: 2, binding: ToolbarNumericBinding::BrushSize }, (), [26.0, mark_y + 4.0], [1200.0, 800.0],
+            10.0, 0.1, strip, geom, &[mark_val], &loc,
         );
         assert!(matches!(down_snap, BrushSliderEvent::Updated { value, commit: false, .. } if (value - mark_val).abs() < 1e-3));
         let snapped = tap_state.release([26.0, mark_y + 4.0], [1200.0, 800.0]);
@@ -827,12 +738,8 @@ mod tests {
         let (geom, size_cmds) = capture([400.0, 400.0], |ctx| {
             BrushWedgeSlider {
                 binding: ToolbarNumericBinding::BrushSize,
-                rect,
-                axis: Axis::Vertical,
+                geom: BrushSliderGeometry::compute(rect, Axis::Vertical, TileStyle::Small, ToolbarSliderStyle { show_value: true, expand: false }, true),
                 tile_style: TileStyle::Small,
-                slider_style: ToolbarSliderStyle { show_value: true, expand: false },
-                grip: true,
-                fill: 0.5,
                 value_text: "24",
                 unit: "px",
                 title: "Size",
@@ -850,12 +757,8 @@ mod tests {
         let (_, op_cmds) = capture([400.0, 400.0], |ctx| {
             BrushWedgeSlider {
                 binding: ToolbarNumericBinding::BrushStrength,
-                rect: Rect::new(0.0, 0.0, 220.0, 36.0),
-                axis: Axis::Horizontal,
+                geom: BrushSliderGeometry::compute(Rect::new(0.0, 0.0, 220.0, 36.0), Axis::Horizontal, TileStyle::Small, ToolbarSliderStyle { show_value: true, expand: false }, true),
                 tile_style: TileStyle::Small,
-                slider_style: ToolbarSliderStyle { show_value: true, expand: false },
-                grip: true,
-                fill: 0.8,
                 value_text: "80",
                 unit: "%",
                 title: "Opacity",

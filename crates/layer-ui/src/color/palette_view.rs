@@ -1,6 +1,6 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaletteGridLayout {
     pub columns: i32,
     pub pitch: i32,
@@ -24,6 +24,15 @@ impl PaletteGridLayout {
     }
     pub fn preferred_viewport_height(self, cells: usize) -> i32 {
         self.height_for_rows(self.rows_for_cells(cells).clamp(Self::VIEWPORT_MIN_ROWS, Self::VIEWPORT_MAX_ROWS))
+    }
+    pub fn slot_at(self, point: [f32; 2], cells: usize) -> Option<usize> {
+        if point[0] < 0. || point[0] >= self.width as f32 || point[1] < 0. || !point.into_iter().all(f32::is_finite) {
+            return None;
+        }
+        let column = (point[0] * self.columns as f32 / (self.width + Self::GAP) as f32) as usize;
+        let row = (point[1] / self.pitch as f32) as usize;
+        let index = row.checked_mul(self.columns as usize)?.checked_add(column)?;
+        (index < cells).then_some(index)
     }
     pub fn cell(self, index: usize) -> crate::Bounds {
         let cell = (self.width + Self::GAP) as f32 / self.columns as f32;
@@ -258,6 +267,25 @@ impl ColorLibrary {
         Ok(crate::ContextMenu { title, sections })
     }
 
+    pub fn selector_menu(&self, localizer: &crate::Localizer) -> crate::ContextMenu {
+        use crate::{ContextMenu, ContextMenuItem, MessageId, UiAction};
+        let choices = self.palettes.iter().map(|palette| {
+            let mut item = ContextMenuItem::command(&palette.name, UiAction::Color {
+                action: ColorAction::Library { action: ColorLibraryAction::SelectPalette { id: palette.id } },
+            });
+            item.selected = Some(palette.id == self.active);
+            item
+        }).collect();
+        let mut model = ContextMenu { title: localizer.text(MessageId::COMMANDS_PALETTE).to_string(), sections: vec![choices] };
+        if let Ok(commands) = self.context_menu(PaletteMenuTarget::Library, 0, localizer) { model.sections.extend(commands.sections); }
+        if let Some(palette) = self.palettes.iter().find(|p| p.id == self.active).or_else(|| self.palettes.first())
+            && let Ok(commands) = self.context_menu(PaletteMenuTarget::Palette { id: palette.id }, 0, localizer)
+        {
+            model.sections.push(vec![ContextMenuItem::submenu(&localizer.text(MessageId::NATIVE_PALETTES_OPTIONS), commands.sections)]);
+        }
+        model
+    }
+
     pub(crate) fn command_enabled(&self, command: &PaletteCommand, localizer: &crate::Localizer) -> bool {
         let target = match command {
             PaletteCommand::NewPalette | PaletteCommand::ImportPalette => PaletteMenuTarget::Library,
@@ -403,6 +431,22 @@ impl PalettePanelView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uneven_width_palette_slot_matches_each_cell_center_and_rejects_outside() {
+        for width in [95, 186, 226, 253, 400] {
+            let grid = PaletteGridLayout::new(width);
+            let cells = grid.columns as usize * 3 - 2;
+            for index in 0..cells {
+                let cell = grid.cell(index);
+                assert_eq!(grid.slot_at([cell.x + cell.width / 2., cell.y + cell.height / 2.], cells), Some(index));
+            }
+            assert_eq!(grid.slot_at([-1., 0.], cells), None);
+            assert_eq!(grid.slot_at([width as f32, 0.], cells), None);
+            assert_eq!(grid.slot_at([0., 9999.], cells), None);
+            assert_eq!(grid.slot_at([f32::NAN, 0.], cells), None);
+        }
+    }
 
     #[test]
     fn palette_viewport_uses_actual_cells_with_two_to_four_rows() {

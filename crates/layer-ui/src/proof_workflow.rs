@@ -242,9 +242,13 @@ impl ProofView {
         &mut self,
         s: &UiSession<R>,
     ) -> Option<Arc<layer_color::ProofLut>> {
-        self.observe(s);
-        self.cache.as_ref().map(|c| c.2.clone())
+        self.observe_with_lut(s).1
     }
+
+    pub fn observe_with_lut<R: CanvasRenderer>(&mut self, s: &UiSession<R>) -> (ProofStatus, Option<Arc<layer_color::ProofLut>>) {
+        (self.observe(s), self.cache.as_ref().map(|c| c.2.clone()))
+    }
+
     pub fn retain(
         &mut self,
         job: &ProofPreparation,

@@ -17,18 +17,28 @@ pub enum AppPopupKey {
     LayerContext { request: u64, target: layer_ui::LayerContextTarget },
 }
 
+impl AppPopupKey {
+    pub(crate) fn published_model<'a>(&self, snap: &'a UiSnapshot) -> Option<&'a ContextMenu> {
+        match self {
+            Self::Application(menu) => snap.application_menu(*menu)
+                .or_else(|| snap.application_menu(ApplicationMenu::File)).or_else(|| snap.application_menu(ApplicationMenu::Primary)),
+            Self::WorkspaceSwitcher => snap.workspace_switcher_menu.as_deref(),
+            Self::WorkspaceOptions => snap.workspace_switcher_options.as_deref(),
+            Self::DrawingSelector => snap.drawing_selector_menu.as_deref(),
+            Self::CanvasBarMenu { context, id } => snap.canvas_bar_menu(*context, *id),
+            Self::LayerBlend { .. } => snap.document.layer_tools.blend_menu.as_ref(),
+            _ => None,
+        }
+    }
+}
+
 pub type AppPopupKind = PopupKind<AppPopupKey>;
 pub type AppPopupItemLayout = PopupItemLayout<UiAction>;
 pub type AppPopupModel = PopupModel<AppPopupKey, UiAction>;
 pub type AppPopupStack = PopupStack<AppPopupKey, UiAction>;
 
 pub fn active_document_id_str(snap: &UiSnapshot) -> Option<&str> {
-    snap.document
-        .tabs
-        .iter()
-        .find(|t| t.active)
-        .or_else(|| snap.document.tabs.first())
-        .map(|t| t.id.as_str())
+    layer_ui::DocumentTab::active_or_first(&snap.document.tabs).map(|tab| tab.id.as_str())
 }
 
 pub fn menu_sections(model: &ContextMenu, platform: Platform, localization: &Localizer) -> Vec<Vec<PopupItemSpec<UiAction>>> {
@@ -62,6 +72,19 @@ fn convert_sections(sections: &[Vec<ContextMenuItem>], platform: Platform, local
                 .collect()
         })
         .collect()
+}
+
+pub(crate) fn panel_context_stamp(snap: &UiSnapshot, panel: layer_ui::Panel) -> u64 {
+    use layer_ui::Panel;
+    let layer = snap.document.layer_tools.editing_layer.as_ref().map(|l| (l.id, l.mask_selected));
+    let target = match panel {
+        Panel::Layers => ctk::hash_key(layer),
+        Panel::Properties => ctk::hash_key((snap.document.layer_properties.layer, snap.document.layer_properties.epoch)),
+        Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => snap.toolbar_context_generation,
+        Panel::Adjustments | Panel::FilterTypes => snap.filter_catalog_revision,
+        _ => 0,
+    };
+    ctk::hash_key((snap.document.document_file.epoch, snap.layout.workspace_id.as_deref(), target))
 }
 
 #[cfg(test)]
@@ -135,17 +158,4 @@ mod tests {
         assert_eq!(child.selected, Some(true));
         assert!(child.icon.is_some());
     }
-}
-
-pub(crate) fn panel_context_stamp(snap: &UiSnapshot, panel: layer_ui::Panel) -> u64 {
-    use layer_ui::Panel;
-    let layer = snap.document.layer_tools.editing_layer.as_ref().map(|l| (l.id, l.mask_selected));
-    let target = match panel {
-        Panel::Layers => ctk::hash_key(layer),
-        Panel::Properties => ctk::hash_key((snap.document.layer_properties.layer, snap.document.layer_properties.epoch)),
-        Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => snap.toolbar_context_generation,
-        Panel::Adjustments | Panel::FilterTypes => snap.filter_catalog_revision,
-        _ => 0,
-    };
-    ctk::hash_key((snap.document.document_file.epoch, snap.layout.workspace_id.as_deref(), target))
 }

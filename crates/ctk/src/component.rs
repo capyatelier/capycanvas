@@ -432,6 +432,10 @@ impl<C: Component> Components<C> {
     pub fn revision(&self, key: &C::Key) -> Option<u64> {
         self.caches.get(key).map(|cache| cache.subtree.revision)
     }
+    pub(crate) fn release_capture(&mut self) -> CaptureTransition {
+        self.interaction.take_pressed();
+        self.dispatcher.take_capture_source().map_or(CaptureTransition::Unchanged, CaptureTransition::Released)
+    }
     pub fn has_capture(&self) -> bool { self.dispatcher.has_capture() }
     pub fn captured_owner(&self) -> Option<C::Key> { self.dispatcher.captured_owner() }
     pub fn a11y_owner_of(&self, node: NodeId) -> Option<C::Key> {
@@ -950,7 +954,7 @@ impl<C: Component> Components<C> {
             self.interaction.take_pressed();
             let transition = self
                 .dispatcher
-                .discard_stale_capture()
+                .take_capture_source()
                 .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled);
             return (Update::ignored(), transition);
         }
@@ -958,7 +962,7 @@ impl<C: Component> Components<C> {
             self.interaction.take_pressed();
             let transition = self
                 .dispatcher
-                .discard_stale_capture()
+                .take_capture_source()
                 .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled);
             return (Update::ignored(), transition);
         };

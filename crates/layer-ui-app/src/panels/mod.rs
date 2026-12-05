@@ -12,7 +12,7 @@ use ctk::{
     ImeCursorState, ImeEvent, InlineTextEditor, KeyModifiers, KeyPress, LongPressEvent, MountId,
     MountRegistry, NumberFieldState, NumericControlAction, NumericControlsUpdate, PointerEvent,
     PointerPhase, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollView, SecondaryClickEvent,
-    SliderGroup, SliderHit, Update, WindowCommand, controls_revision, hash_key,
+    SliderGroup, SliderHit, Update, controls_revision, hash_key,
     with_shared_measurer,
 };
 use ctk_scene::{Rect, TextMeasureRequest, TextStyle, TransformId};
@@ -48,12 +48,17 @@ pub(crate) const BUILTIN_PANELS: [Panel; 19] = [
 ];
 
 #[derive(Debug)]
-pub enum AppIntent {
-    Ui(UiAction), Proof(ProofAction), Window(WindowCommand),
+pub enum SessionCommand {
+    Ui(UiAction), Proof(ProofAction),
     SelectDrawingTab(String), CloseDrawingTab(String),
     ReorderDrawingTab { id: String, before_id: Option<String> },
     RestartCanvas,
     CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool),
+}
+
+#[derive(Debug)]
+pub enum AppIntent {
+    Session(SessionCommand),
     OpenAppMenu { menu: ApplicationMenu, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
     OpenLayerBlendMenu {
         document_id: Option<Arc<str>>,
@@ -64,6 +69,13 @@ pub enum AppIntent {
     OpenContextMenu { key: crate::AppPopupKey, model: layer_ui::ContextMenu, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
     RequestLayerContextMenu { request: u64, target: layer_ui::LayerContextTarget, anchor: Rect, mount: MountId, opener: Option<NodeId>, overflow: Vec<layer_ui::ContextMenuItem> },
     CloseActivePopup,
+}
+
+impl From<UiAction> for AppIntent {
+    fn from(action: UiAction) -> Self { Self::Session(SessionCommand::Ui(action)) }
+}
+impl From<ProofAction> for AppIntent {
+    fn from(action: ProofAction) -> Self { Self::Session(SessionCommand::Proof(action)) }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -104,6 +116,7 @@ pub enum PanelPart {
     ColorWheelStage {
         stage_size: f32, wheel_offset: [f32; 2], wheel_size: f32,
         shape: ColorShape, hdr_range: Option<[f32; 2]>, hdr_sensitive: bool,
+        context: Option<layer_ui::ColorEditContext>,
     },
     TileGrip { group: u32, panel: Panel, tx: TransformId },
 }
@@ -234,7 +247,7 @@ pub(crate) fn paint_tool_controls<'a>(
         ctx.record(if toggled || selectable { ElementKind::Toggle } else { ElementKind::Button }, painted.rect, Some(choice.label()));
         if let Some(ir) = painted.icon_rect { ctx.record(ElementKind::Icon, ir, choice.icon()); }
         if let Some(tr) = painted.text_rect { ctx.record(ElementKind::TextRun, tr, Some(choice.label())); }
-        bind_panel_button(ctx, painted.rect, item.key, choice.action(), choice.label(), PanelButtonOptions {
+        bind_panel_button(ctx, painted.rect, item.key, tool_settings::choice_action(choice), choice.label(), PanelButtonOptions {
             enabled: choice.enabled(), selected: selectable.then_some(choice.selected()), toggled: toggled.then_some(choice.selected()), ..Default::default()
         });
     }
@@ -244,7 +257,8 @@ pub(crate) fn paint_tool_choice_menu<'a>(
     ctx: &mut PanelContentContext<'_>, rect: Rect, label: &str, key: u64,
     items: impl Iterator<Item = layer_ui_kit::components::controls::ToolChoiceItem<'a>> + Clone,
 ) {
-    use layer_ui_kit::components::controls::{ToolChoiceItem, tool_choice_menu};
+    use layer_ui_kit::components::controls::ToolChoiceItem;
+    use tool_settings::tool_choice_menu;
     let selected = items.clone().find(|i| i.selected()).or_else(|| items.clone().next());
     paint_context_menu_button(ctx, rect, selected.and_then(ToolChoiceItem::icon),
         selected.map_or("", ToolChoiceItem::label), key, tool_choice_menu(label, items));
@@ -253,6 +267,13 @@ pub(crate) fn paint_tool_choice_menu<'a>(
 pub(crate) fn paint_context_menu_button(
     ctx: &mut PanelContentContext<'_>, rect: Rect, icon: Option<&'static str>, label: &str,
     key: u64, model: Option<layer_ui::ContextMenu>,
+) {
+    paint_labeled_context_menu_button(ctx, rect, icon, label, key, model, label);
+}
+
+pub(crate) fn paint_labeled_context_menu_button(
+    ctx: &mut PanelContentContext<'_>, rect: Rect, icon: Option<&'static str>, label: &str,
+    key: u64, model: Option<layer_ui::ContextMenu>, accessible_label: &str,
 ) {
     let state = ctx.interaction_for_part(&PanelPartKey::Menu(key), None)
         .with(ctk::Interaction::DISABLED, model.is_none());
@@ -264,7 +285,7 @@ pub(crate) fn paint_context_menu_button(
     ctx.record(crate::inventory::ElementKind::MenuButton, rect, Some(label));
     ctx.record(crate::inventory::ElementKind::TextRun, layout.text_rect, Some(label));
     ctx.record(crate::inventory::ElementKind::Icon, layout.chevron_rect, Some(ctx.theme.metrics.icons.dropdown_arrow));
-    if let Some(model) = model { bind_context_menu(ctx, rect, key, label, model); }
+    if let Some(model) = model { bind_context_menu(ctx, rect, key, accessible_label, model); }
 }
 
 pub(crate) struct PanelButtonOptions<'a> {
@@ -996,7 +1017,7 @@ impl NumericPanelControls {
             }
             NumericControlAction::DirectValue { id, value } => {
                 let msg = match &id {
-                    SliderId::ToolSetting(name) => AppIntent::Ui(UiAction::SetToolSetting { id: (*name).into(), value }),
+                    SliderId::ToolSetting(name) => AppIntent::from(UiAction::SetToolSetting { id: (*name).into(), value }),
                     SliderId::GradientPosition { target, index } => gradient::position_action(target, *index, NumericOperation::Value { value: f64::from(value) }, None),
                     _ => slider_msg(&id, ContactPhase::Up, value),
                 };
@@ -1004,7 +1025,7 @@ impl NumericPanelControls {
                 sliders.set_value(id, value, Some(alloc_seq()), msg)
             }
             NumericControlAction::Reset(SliderId::ToolSetting(id)) =>
-                Update::intent(AppIntent::Ui(UiAction::ResetToolSetting { id: id.into() })),
+                Update::intent(AppIntent::from(UiAction::ResetToolSetting { id: id.into() })),
             NumericControlAction::Reset(_) => Update::ignored(),
         })
     }
@@ -1168,13 +1189,13 @@ fn pointer_to_contact(phase: PointerPhase) -> ContactPhase {
     }
 }
 pub fn slider_msg(id: &SliderId, phase: ContactPhase, value: f32) -> AppIntent {
-    let gesture = |a| AppIntent::Ui(UiAction::Effect {
+    let gesture = |a| AppIntent::from(UiAction::Effect {
         action: EffectAction::Gesture { phase, action: Box::new(a) },
     });
     match id {
-        SliderId::ToolbarSize(_) => AppIntent::Ui(UiAction::SetToolSetting { id: "size".into(), value }),
-        SliderId::ToolbarStrength(_) => AppIntent::Ui(UiAction::SetBrushStrength { value }),
-        SliderId::ToolSetting(id) => AppIntent::Ui(UiAction::ToolSettingContact {
+        SliderId::ToolbarSize(_) => AppIntent::from(UiAction::SetToolSetting { id: "size".into(), value }),
+        SliderId::ToolbarStrength(_) => AppIntent::from(UiAction::SetBrushStrength { value }),
+        SliderId::ToolSetting(id) => AppIntent::from(UiAction::ToolSettingContact {
             id: (*id).into(), phase, value: Some(value),
         }),
         SliderId::LayerOpacity(l) => gesture(EffectAction::LayerOpacity { layer: *l, opacity: value }),
@@ -1182,7 +1203,7 @@ pub fn slider_msg(id: &SliderId, phase: ContactPhase, value: f32) -> AppIntent {
             layer: *layer, key: key.clone(), operation: NumericOperation::Value { value: f64::from(value) },
         }),
         SliderId::GradientPosition { target, index } => gradient::position_action(target, *index, NumericOperation::Value { value: f64::from(value) }, Some(phase)),
-        SliderId::ProofNumber(key) => AppIntent::Proof(ProofAction::Number {
+        SliderId::ProofNumber(key) => AppIntent::from(ProofAction::Number {
             key: (*key).into(), value: f64::from(value), phase: Some(phase),
         }),
     }
@@ -1201,7 +1222,7 @@ pub fn handle_scroll_view_pointer(
         }
     } else { None };
     let released = (event.phase == PointerPhase::Up && scroll.has_active_drag())
-        .then(|| part?.button_action().cloned().map(AppIntent::Ui)).flatten();
+        .then(|| part?.button_action().cloned().map(AppIntent::from)).flatten();
     scroll.handle_pointer(event, area, released)
 }
 

@@ -164,19 +164,19 @@ fn apply_slider_a11y_value(s: &mut HostState, slider_id: &SliderId, value: f32) 
     match slider_id {
         SliderId::LayerOpacity(id) => {
             upd.retain_intents(|m| !matches!(
-                m, AppIntent::Ui(UiAction::Effect { action: layer_ui::EffectAction::Gesture { .. } })
+                m, AppIntent::Session(crate::SessionCommand::Ui(UiAction::Effect { action: layer_ui::EffectAction::Gesture { .. } }))
             ));
-            upd.push_intent(AppIntent::Ui(UiAction::SetLayerOpacity { id: Some(*id), opacity: value }));
+            upd.push_intent(AppIntent::from(UiAction::SetLayerOpacity { id: Some(*id), opacity: value }));
         }
         SliderId::GradientPosition { target, index } => {
-            upd.retain_intents(|m| !matches!(m, AppIntent::Ui(UiAction::Effect { action: layer_ui::EffectAction::Gesture { .. } })));
-            upd.push_intent(AppIntent::Ui(UiAction::Effect { action: layer_ui::EffectAction::Gradient {
+            upd.retain_intents(|m| !matches!(m, AppIntent::Session(crate::SessionCommand::Ui(UiAction::Effect { action: layer_ui::EffectAction::Gesture { .. } }))));
+            upd.push_intent(AppIntent::from(UiAction::Effect { action: layer_ui::EffectAction::Gradient {
                 target: target.clone(), edit: layer_ui::GradientEdit::Position { index: *index, operation: NumericOperation::Value { value: f64::from(value) } },
             } }));
         }
         SliderId::ToolSetting(name) => {
-            upd.retain_intents(|m| !matches!(m, AppIntent::Ui(UiAction::ToolSettingContact { .. })));
-            upd.push_intent(AppIntent::Ui(UiAction::SetToolSetting { id: (*name).into(), value }));
+            upd.retain_intents(|m| !matches!(m, AppIntent::Session(crate::SessionCommand::Ui(UiAction::ToolSettingContact { .. }))));
+            upd.push_intent(AppIntent::from(UiAction::SetToolSetting { id: (*name).into(), value }));
         }
         _ => {}
     }

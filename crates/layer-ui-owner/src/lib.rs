@@ -5,6 +5,7 @@ pub mod owner_state;
 mod filter_previews;
 mod waveform;
 mod pixel_work;
+mod proof_work;
 mod brush_textures;
 
 pub use app::{CanvasHostInit, GpuApp};

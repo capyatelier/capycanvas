@@ -392,14 +392,13 @@ impl WindowChromeInteraction {
         control: Option<WindowControlButton>,
         event: &PointerEvent,
         interaction: Interaction,
-        make_msg: impl FnOnce(WindowCommand) -> Msg,
     ) -> Option<Update<Msg>> {
         match event.phase {
             PointerPhase::Down if is_drag_region => {
                 let grant = event.take_press_grant();
                 let has_grant = grant.is_some();
                 Some(match self.drag_region_down(event.pos, event.now_ns, grant) {
-                    Some(cmd) => Update::intent(make_msg(cmd)),
+                    Some(cmd) => Update::consumed().with_window_command(cmd).with_rebuild(),
                     None if has_grant => Update::consumed().with_capture(),
                     None => Update::consumed(),
                 })
@@ -410,14 +409,15 @@ impl WindowChromeInteraction {
             }
             PointerPhase::Move if control.is_some() => Some(Update::consumed()),
             PointerPhase::Move => self.drag_region_move(event.pos).map(|cmd| match cmd {
-                Some(cmd) => Update::intent(make_msg(cmd)).with_release(),
+                Some(cmd) => Update::consumed().with_window_command(cmd).with_rebuild().with_release(),
                 None => Update::consumed(),
             }),
             PointerPhase::Up => {
                 if let Some(button) = control {
                     let mut u = Update::consumed().with_release();
                     if interaction.is_hovered() {
-                        u.push_intent(make_msg(button.command()));
+                        u.push_window_command(button.command());
+                        u.rebuild = true;
                     }
                     Some(u)
                 } else {
@@ -743,11 +743,11 @@ mod tests {
 
         let mut chrome = WindowChromeInteraction::new();
         let ev = |phase, pos| PointerEvent::mouse(MouseButton::Primary, phase, pos, [1200.0, 800.0], 1_000);
-        let down = chrome.handle_pointer(false, Some(WindowControlButton::Close), &ev(PointerPhase::Down, [1180.0, 20.0]), Interaction::HOVER, |c| c).unwrap();
+        let down = chrome.handle_pointer::<()>(false, Some(WindowControlButton::Close), &ev(PointerPhase::Down, [1180.0, 20.0]), Interaction::HOVER).unwrap();
         assert_eq!(down.capture, CaptureAction::Request);
-        let up = chrome.handle_pointer(false, Some(WindowControlButton::Close), &ev(PointerPhase::Up, [1180.0, 20.0]), Interaction::HOVER, |c| c).unwrap();
+        let up = chrome.handle_pointer::<()>(false, Some(WindowControlButton::Close), &ev(PointerPhase::Up, [1180.0, 20.0]), Interaction::HOVER).unwrap();
         assert_eq!(up.capture, CaptureAction::Release);
-        assert_eq!(up.intents_iter().collect::<Vec<_>>(), vec![&WindowCommand::Close]);
+        assert_eq!(up.first_window_command(), Some(&WindowCommand::Close));
     }
 
     #[test]

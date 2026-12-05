@@ -1761,11 +1761,9 @@ impl Document {
             .get(self.artwork.root)
             .expect("published composition")
     }
-    pub fn output(&self) -> &Output {
-        self.artwork
-            .outputs
-            .get(self.artwork.default_output)
-            .expect("published output")
+    pub fn output(&self) -> &Output { self.shared_output() }
+    pub fn shared_output(&self) -> &Arc<Output> {
+        self.artwork.outputs.shared(self.artwork.default_output).expect("published output")
     }
     pub fn scene(&self) -> SceneView<'_> {
         SceneView::new(&self.artwork, &self.scene_index).with_memory(Some(&self.memory)).with_owner(self.owner, self.revision)

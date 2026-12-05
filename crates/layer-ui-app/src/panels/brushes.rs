@@ -69,7 +69,7 @@ struct ChoicePress {
 
 impl ChoicePress {
     fn drag(&self, phase: ContactPhase) -> AppIntent {
-        AppIntent::Ui(UiAction::Bubble { action: BubbleAction::Drag { grab: self.grab, phase, position: self.last, viewport: self.viewport } })
+        AppIntent::from(UiAction::Bubble { action: BubbleAction::Drag { grab: self.grab, phase, position: self.last, viewport: self.viewport } })
     }
     fn same_choice(&self, part: &PanelPart) -> bool {
         matches!(part, PanelPart::ToolChoice { grab, source, .. } if *grab == self.grab && *source == self.source && part.part_key() == self.part_key)
@@ -138,7 +138,7 @@ impl ChoiceTear {
                         let release = (!press.moved).then(|| part.filter(|part| press.same_choice(part))).flatten();
                         if scroll.has_active_drag() { return handle_scroll_view_pointer(scroll, event, release, ctx); }
                         let mut update = Update::consumed().with_release();
-                        if let Some(action) = release.and_then(PanelPart::button_action) { update.push_intent(AppIntent::Ui(action.clone())); }
+                        if let Some(action) = release.and_then(PanelPart::button_action) { update.push_intent(AppIntent::from(action.clone())); }
                         update
                     }
                     PointerPhase::Cancel | PointerPhase::Leave => scroll.cancel_drag().with_release(),

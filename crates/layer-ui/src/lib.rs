@@ -122,7 +122,7 @@ pub use color::{
     ColorLibrary, ColorLibraryAction, ColorPalette, ColorReorderPreview, SavedColor,
     PaletteChoiceView, PaletteCommand, PaletteExport, PaletteFileRequest, PaletteFormat, PaletteGridLayout, palette_file, PaletteMenuItem, PaletteMenuTarget, PalettePanelView,
     PaletteTileView, SwatchSectionView, SwatchSheetView, selected_swatch,
-    HdrIntensityArc, ColorBubbleArc, ColorBubbleLayout, ColorAction, ColorEditContext, ColorMenuContext, ColorComponentView, ColorHueStop, ColorArcCaption, BareColorWheel, ColorPanelFit, ColorPanelLayout, ColorPanelView, ColorReadout, ColorShape, ColorSlot, ColorSpace, ColorState,
+    HdrIntensityArc, ColorBubbleArc, ColorBubbleLayout, ColorAction, ColorContactKind, ColorContactScope, ColorEditContext, ColorMenuContext, ColorComponentView, ColorHueStop, ColorArcCaption, BareColorWheel, ColorPanelFit, ColorPanelLayout, ColorPanelView, ColorReadout, ColorShape, ColorSlot, ColorSpace, ColorState,
     ColorSwatchView, PaintPairView, PaintSwatchView, ColorWheelGeometry, ColorWheelPart, okhsv_hue_parameters, render_color_field, render_hue_guide_in, render_hue_ring_f16_in,
 };
 pub use tool_settings::{
@@ -162,7 +162,7 @@ mod numeric;
 mod session;
 mod layer_relationships;
 pub use layer_relationships::{LayerAttachmentControl, LayerConnection, LayerRelation, LayerRelationKind};
-pub use session::{ToolSlotId, ToolVariant, ToolSlotMemory, GradientToolSettings, GradientDestination, GradientEdit, GradientControls};
+pub use session::{ToolSlotId, ToolVariant, ToolSlotMemory, GradientToolSettings, GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact};
 pub use session::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarLayout, CanvasBarPresentation, CanvasBarMenu, CanvasBarMeasure, CanvasBarPlacement, CanvasBarSide, CanvasBarView, place_canvas_bar, COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
 pub mod keymaps;
 mod settings;
@@ -1569,6 +1569,12 @@ pub struct DocumentTab {
     pub height: u32,
 }
 
+impl DocumentTab {
+    pub fn active_or_first(tabs: &[Self]) -> Option<&Self> {
+        tabs.iter().find(|tab| tab.active).or_else(|| tabs.first())
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct UiState {
     pub fill_gesture:Option<FillGestureView>,
@@ -1663,6 +1669,7 @@ pub enum UiAction {
     PenInput { device: PenDeviceInfo, sample: Option<[f64;9]> },
     ChooseToolVariant { anchor: DrawerAnchor, variant: ToolVariant },
     Histogram { action: HistogramAction },
+    PrintProof { document_epoch: u64, drawing: Option<String>, edit: proof_panel::PrintProofEdit },
     CommandSearch { action: CommandSearchAction },
     Selection { action: SelectionAction },
     CanvasSize { action: CanvasSizeAction },
@@ -1828,6 +1835,11 @@ pub enum UiAction {
     },
     ColorContact {
         phase: ContactPhase,
+    },
+    ScopedColorContact {
+        scope: ColorContactScope,
+        phase: ContactPhase,
+        action: Option<ColorAction>,
     },
     SetToolSetting {
         id: String,

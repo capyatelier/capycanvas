@@ -473,7 +473,7 @@ impl EffectPanels {
                 });
                 button.add_css_class("flat");
                 button.add_css_class("tool-group");
-                button.set_widget_name(&format!("filter-type-{}", choice.id.as_deref().unwrap_or("all")));
+                button.set_widget_name(&choice.widget_id());
                 button.set_height_request(44);
                 button.set_child(Some(&crate::tool_panels::aligned_icon_label(&choice.label, choice.icon, 0.)));
                 self.type_list.append(&button);

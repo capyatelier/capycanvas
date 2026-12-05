@@ -36,7 +36,7 @@ pub use coords::{
     ControlLocal, OutputScale, PhysicalPx, Point, PopupLocal, TextScale, WindowLogical,
 };
 pub use dispatch::{
-    CaptureTransition, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DEFAULT_DRAG_SLOP,
+    CaptureCursorPolicy, CaptureTransition, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DEFAULT_DRAG_SLOP,
     DoubleClickTracker, Effect, GestureArbiter, GestureDecision, MouseButton, OptimisticDrag,
     PointerEvent, PointerPhase, PointerSource, ScrollInput, button_pointer_update, click_button_pointer,
 };
@@ -53,7 +53,7 @@ pub use hit::{
     fill_scroll_hit_offsets, in_scroll_hit_range, live_scroll_hit_offsets, select_scrollable_index,
 };
 pub use host::{
-    WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
+    EventOutcome, WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
     dispatch_accessibility_action, dispatch_component_input, dispatch_leave,
     dispatch_pointer_event, dispatch_secondary_click, dispatch_timers, open_menu_popup,
     popup_pointer_click,
@@ -111,7 +111,7 @@ pub use tree::{
     PodDamageTracker, StableTransformPool, WidgetId,
     hash_key,
 };
-pub use update::{PressAuthority, PressGrant, Update, UpdateOp};
+pub use update::{OutcomeOp, PressAuthority, PressGrant, Update, UpdateOp};
 pub use widget::number_field::{
     NumberFieldPolicy, NumericControlAction, NumericControlsState, NumericControlsUpdate,
     NumericDialBegin, NumericFieldBegin, NumericRangeBegin,

@@ -29,7 +29,7 @@ impl WorkspaceHost {
 }
 
 #[derive(Default)]
-struct DummyRenderer { color: layer_core::color::DocumentColor }
+pub(super) struct DummyRenderer { color: layer_core::color::DocumentColor }
 
 impl layer_render::CanvasRenderer for DummyRenderer {
     type Error = std::io::Error;
@@ -63,9 +63,13 @@ impl layer_render::CanvasRenderer for DummyRenderer {
 }
 
 fn test_session_for(platform: Platform) -> UiSession<DummyRenderer> {
+    test_session_for_viewport(platform, [1600, 1000])
+}
+
+pub(super) fn test_session_for_viewport(platform: Platform, viewport: [u32; 2]) -> UiSession<DummyRenderer> {
     let mut session = UiSession::blank_localized(
         DummyRenderer::default(),
-        [1600, 1000],
+        viewport,
         platform,
         Localizer::shared(UiLanguage::English),
     )
@@ -83,19 +87,26 @@ fn test_session() -> UiSession<DummyRenderer> {
 }
 
 fn snap_from(session: &mut UiSession<DummyRenderer>, prev: Option<&UiSnapshot>, seq: u64) -> Arc<UiSnapshot> {
+    Arc::new(published_snapshot(session, prev, seq))
+}
+
+pub(super) fn snapshot_of(session: &mut UiSession<DummyRenderer>) -> UiSnapshot {
+    published_snapshot(session, None, 0)
+}
+
+fn published_snapshot(session: &mut UiSession<DummyRenderer>, prev: Option<&UiSnapshot>, seq: u64) -> UiSnapshot {
     let change = UiChange {
         revision: session.state().revision,
         regions: regions::ALL,
         ..Default::default()
     };
-    let snap = match prev {
+    match prev {
         Some(p) => p.publish_session(session, change, seq),
         None => {
             let base = UiSnapshot::from_state(session.state(), change, 0);
             base.publish_session(session, change, seq)
         }
-    };
-    Arc::new(snap)
+    }
 }
 
 #[test]
@@ -1296,11 +1307,13 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
     assert!(down.consumed);
     assert!(down.actions().iter().any(|a| matches!(
         a,
-        UiAction::Color {
-            action: layer_ui::ColorAction::PickWheel {
+        UiAction::ScopedColorContact {
+            phase: ContactPhase::Down,
+            action: Some(layer_ui::ColorAction::PickWheel {
                 part: layer_ui::ColorWheelPart::Hue,
                 ..
-            }
+            }),
+            ..
         }
     )));
     let up = host.pointer_event(
@@ -1312,8 +1325,8 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
     );
     assert!(up.actions().iter().any(|a| matches!(
         a,
-        UiAction::ColorContact {
-            phase: ContactPhase::Up
+        UiAction::ScopedColorContact {
+            phase: ContactPhase::Up, action: None, ..
         }
     )));
 
@@ -1330,8 +1343,8 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
     );
     assert!(arc_down.actions().iter().any(|a| matches!(
         a,
-        UiAction::Color {
-            action: layer_ui::ColorAction::HdrIntensity { stops }
+        UiAction::ScopedColorContact {
+            phase: ContactPhase::Down, action: Some(layer_ui::ColorAction::HdrIntensity { stops }), ..
         } if *stops > 2.0
     )));
     let _ = host.pointer_event(
@@ -1350,8 +1363,8 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
     );
     assert!(arc_dbl.actions().iter().any(|a| matches!(
         a,
-        UiAction::Color {
-            action: layer_ui::ColorAction::HdrIntensity { stops }
+        UiAction::ScopedColorContact {
+            phase: ContactPhase::Down, action: Some(layer_ui::ColorAction::HdrIntensity { stops }), ..
         } if (*stops - 0.0).abs() < 1e-4
     )));
 
@@ -2126,9 +2139,8 @@ fn cancel_mid_drag_on_one_panel_allows_touch_on_another_panel() {
     assert!(!host.has_active_drag());
     assert!(leave.actions().iter().any(|a| matches!(
         a,
-        UiAction::ColorContact {
-            phase: ContactPhase::Cancel,
-            ..
+        UiAction::ScopedColorContact {
+            phase: ContactPhase::Cancel, action: None, ..
         }
     )));
 
@@ -4083,6 +4095,39 @@ fn windows_uia_focus_sliders_and_invoke_roundtrips() {
 
     let tab_out = h.click(tree_blend.req("panel-tab-sizes").0);
     assert!(tab_out.actions().iter().any(|a| matches!(a, UiAction::SelectPanelTab { panel: Panel::Sizes, .. })));
+}
+
+#[test]
+fn modal_escape_preserves_capture_until_the_next_escape() {
+    let mut h = A11yHarness::windows();
+    let r = h.host.target_rect(TargetQuery::WindowControl(ctk::WindowControlButton::Close)).unwrap();
+    let pos = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    assert!(h.pointer(ContactPhase::Down, pos).consumed && h.host.has_pointer_capture());
+    h.host.set_workspace_close_recovery(true);
+    let modal = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
+    assert_eq!(modal.workspace_close_recovery(), Some(false));
+    assert!(h.host.has_pointer_capture());
+    h.host.set_workspace_close_recovery(false);
+    assert!(h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default()).consumed && !h.host.has_pointer_capture());
+    assert!(h.pointer(ContactPhase::Up, pos).window_command().is_none());
+    let next = h.key(u32::from('k'), "", KeyModifiers { ctrl: true, ..Default::default() });
+    assert!(matches!(next.actions().as_slice(), [UiAction::Invoke { command: CommandId::SearchCommands }]));
+}
+
+#[test]
+fn command_search_composition_precedes_a_native_menu_on_escape() {
+    let mut h = A11yHarness::windows();
+    h.sync(vec![UiAction::Invoke { command: CommandId::SearchCommands }]);
+    let now = h.tick();
+    assert!(h.host.ime_event(&ctk::ImeEvent { preedit: Some("青".into()), ..Default::default() }, now).ime_changed);
+    let anchor = h.host.ime_state().cursor_rect;
+    assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::File, anchor, now + 1));
+    let preedit = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
+    assert!(preedit.consumed && preedit.ime_changed && preedit.actions().is_empty());
+    assert!(!h.host.ime_state().composing && h.host.active_menu_popup().is_some());
+    let menu = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
+    assert!(menu.consumed && menu.popup_changed && menu.actions().is_empty());
+    assert!(h.host.active_menu_popup().is_none() && h.snap.command_search.is_some());
 }
 
 #[test]
@@ -8132,4 +8177,88 @@ fn mounted_color_slots_and_wheel_use_the_owner_context_and_restore_focus() {
     host.build_scene(viewport, 1.0, Some(true), t + 67_000_000);
     assert!(host.tick_timers(due + 1).actions().is_empty() && host.active_menu_popup().is_none());
     assert!(host.pen_event(ContactPhase::Up, point, viewport, due + 2).actions().is_empty());
+}
+
+
+#[test]
+fn mounted_color_drag_cannot_retarget_or_cancel_a_replacement_contact() {
+    use layer_ui::{ColorAction, ColorShape, ColorSlot, ColorWheelGeometry};
+    let viewport = [1600., 1000.];
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Color);
+    session.dispatch(UiAction::Color { action: ColorAction::Shape { shape: ColorShape::Circle } }).unwrap();
+    let initial = apply_host_measurements(&mut session, viewport, 1., 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(initial.clone(), 0);
+    host.build_scene(viewport, 1., Some(true), 1);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let rect = host.target_rect(TargetQuery::ColorWheel).unwrap();
+    let geom = ColorWheelGeometry::new(rect.width).unwrap();
+    let world = |sv| {
+        let [x, y] = geom.disc_marker(sv);
+        [rect.x + x, rect.y + y]
+    };
+    let dispatch = |s: &mut UiSession<DummyRenderer>, actions: Vec<UiAction>| {
+        for action in actions { s.dispatch(action).unwrap(); }
+    };
+    let initial_color = session.state().display_colors().clone();
+    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, world([0.7, 0.6]), viewport, 2);
+    assert!(down.consumed && host.has_pointer_capture());
+    dispatch(&mut session, down.actions());
+    assert_ne!(session.state().display_colors(), &initial_color);
+    session.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    let selected = session.state().display_colors().clone();
+    let stale = host.pointer_event(ContactPhase::Move, PointerButton::Primary, world([0.3, 0.2]), viewport, 3);
+    dispatch(&mut session, stale.actions());
+    assert_eq!(session.state().display_colors(), &selected, "held wheel cannot retarget to another slot");
+    let delayed = host.pointer_leave(viewport, 4).actions();
+    assert!(!delayed.is_empty());
+    let newer = snap_from(&mut session, Some(&initial), 10);
+    host.update_snapshot(newer, 5);
+    host.build_scene(viewport, 1., Some(true), 6);
+    host.record_submitted_scene(2);
+    assert!(host.hit_probe(&[world([0.4, 0.5])])[0].as_ref().is_some_and(|hit| hit.contains("ColorWheelStage")),
+        "prior presented wheel remains physically hittable");
+    let old_down = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, world([0.4, 0.5]), viewport, 7), 1);
+    assert!(old_down.actions().is_empty() && !host.has_pointer_capture(), "presented old slot cannot be rebound to a new model");
+    host.ack_scene_presented(2);
+    let before_replacement = session.state().display_colors().clone();
+    let new_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, world([0.9, 0.7]), viewport, 8);
+    assert!(new_down.consumed && host.has_pointer_capture());
+    dispatch(&mut session, new_down.actions());
+    let picked = session.state().display_colors().clone();
+    assert_ne!(&picked, &before_replacement);
+    dispatch(&mut session, delayed);
+    assert_eq!(session.state().display_colors(), &picked, "late cancel must not restore successor");
+    let new_cancel = host.pointer_leave(viewport, 9);
+    dispatch(&mut session, new_cancel.actions());
+    assert_eq!(session.state().display_colors(), &before_replacement);
+}
+
+#[test]
+fn mounted_color_swatches_keep_native_default_cursor() {
+    use ctk_scene::CursorIcon;
+    use layer_ui::{ColorSlot, Theme};
+    let viewport = [1600., 1000.];
+    for theme in [Theme::Light, Theme::Dark] {
+        let mut session = test_session();
+        session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        p6_show_panel(&mut session, Panel::Color);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+        host.build_scene(viewport, 1., Some(true), 1);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+        for (index, slot) in [ColorSlot::Foreground, ColorSlot::Background, ColorSlot::Transparent].into_iter().enumerate() {
+            let rect = host.target_rect(TargetQuery::ColorSlot(slot)).unwrap();
+            let point = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            let t = 2_000_000 + index as u64 * 4_000_000;
+            host.pointer_hover(Some(point), t);
+            assert_eq!(host.desired_cursor(), CursorIcon::Default, "{theme:?} {slot:?}");
+            assert!(host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, t + 1).consumed);
+            assert_eq!(host.desired_cursor(), CursorIcon::Default);
+            host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 2);
+        }
+    }
 }

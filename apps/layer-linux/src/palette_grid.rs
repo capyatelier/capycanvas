@@ -180,15 +180,9 @@ impl PaletteGrid {
 
     /// Hit fixed cells, including their gutters, never the moving presentation.
     pub fn slot_at(&self, point: gtk::graphene::Point) -> Option<usize> {
-        if point.x() < 0. || point.x() >= self.width() as f32 || point.y() < 0. {
-            return None;
-        }
-        let (columns, pitch) = cells(self.width());
-        let columns = columns as usize;
-        let column = (point.x() * columns as f32 / (self.width() + GAP) as f32) as usize;
-        let row = (point.y() / pitch as f32) as usize;
-        let index = row * columns + column;
-        (index < self.imp().children.borrow().len()).then_some(index)
+        let width = self.width();
+        if width <= 0 { return None; }
+        layer_ui::PaletteGridLayout::new(width).slot_at([point.x(), point.y()], self.imp().children.borrow().len())
     }
 
     pub fn preview_reorder(&self, source: &gtk::Widget, order: &[gtk::Widget]) {

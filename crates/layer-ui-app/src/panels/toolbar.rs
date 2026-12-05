@@ -1,59 +1,55 @@
 use ctk::a11y::labeled_button;
 use ctk::{
     ImeCursorState, Interaction, PointerEvent,
-    PointerPhase, SliderCatalog, SliderGroup, Update, hash_key,
+    PointerPhase, SliderGroup, Update, hash_key,
 };
-use ctk_scene::{CursorIcon, Radii, Rect};
-use layer_core::{EffectValue, GradientDefinition};
+use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
-    Axis, ColorSlot, ContactPhase, Localizer, MessageId, Panel, PanelScrollMeasurement, PhoneAction, ToolOption,
+    Axis, ColorSlot, ContactPhase, Localizer, MessageId, Panel, PanelScrollMeasurement, PhoneAction,
     ToolOptionsStyle, ToolbarContext, ToolbarControl, ToolbarNumericBinding, UiAction, UiSnapshot,
-    tool_options_layout, tool_setting_icon,
 };
 use layer_ui_kit::components::brush_slider::{
-    BrushSliderEvent, BrushSliderGeometry, BrushSliderPreviewSpec, BrushSliderState,
+    BrushSliderEvent, BrushSliderGeometry, BrushSliderTile, BrushSliderPreviewSpec, BrushSliderState,
     BrushWedgeSlider, bookmark_values_for, paint_brush_slider_preview, slider_bookmarks_for,
     toolbar_binding_value,
 };
 use layer_ui_kit::components::controls::{
-    ToolChoiceItem, ToolControlStyle, ToolbarColorPairSpec, ToolbarTileStyledSpec, is_toolbar_tile_drawer_open,
-    paint_toolbar_color_pair, paint_toolbar_divider, paint_toolbar_option_compact_number,
-    paint_toolbar_option_slider, paint_toolbar_tile_styled, tool_options_slot_sizes,
+    ToolbarColorPairSpec, ToolbarTileStyledSpec, is_toolbar_tile_drawer_open,
+    paint_toolbar_color_pair, paint_toolbar_divider,
+    paint_toolbar_tile_styled, place_tool_options,
     toolbar_control_label, toolbar_control_tooltip, toolbar_open_drawer_edge,
-    toolbar_option_numeric_layout,
 };
-use layer_ui_kit::components::number_row::paint_numeric_readout;
 use layer_ui_kit::components::surface::grip_dots;
 use layer_ui_kit::metrics::panel::DEFAULT_MEASURE_HEIGHT;
-use layer_ui_kit::metrics::toolbar::*;
-use layer_ui_kit::{CapySlider, bounds_to_rect};
 
 use crate::SliderId;
-use crate::a11y::{panel_slug, slider_input_node_id, slider_node_id, toolbar_tile_node_id};
+use crate::a11y::{panel_slug, slider_node_id, toolbar_tile_node_id};
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, resolve_slider_fill_and_text};
 use crate::panels::{
     AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelEventCtx, PanelMeasureContext,
     PanelModule, PanelPart, PanelPartKey,
-    dispatch_standard_panel_event, handle_slider_group_pointer,
-    handle_menu_pointer, paint_tool_choice_menu, paint_tool_controls, bind_panel_button, PanelButtonOptions,
+    bind_panel_button, PanelButtonOptions,
     srgb_from_rgb_color,
 };
 use crate::targets::A11yBinding;
 
-#[derive(Clone, Debug)]
-struct ActiveBrushTile {
-    slider_id: SliderId,
-    control: ToolbarControl,
-    context: ToolbarContext,
+fn brush_slider_id(tile: BrushSliderTile) -> SliderId {
+    match tile.binding {
+        ToolbarNumericBinding::BrushSize => SliderId::ToolbarSize(tile.id),
+        ToolbarNumericBinding::BrushStrength => SliderId::ToolbarStrength(tile.id),
+    }
 }
 
 pub struct ToolbarPanel {
     panel: Panel,
     pub(crate) sliders: AppSliderGroup,
     controls: NumericPanelControls,
-    brush_slider: BrushSliderState,
-    active_brush_tile: Option<ActiveBrushTile>,
+    tiles: ToolbarInteraction,
+}
+
+struct ToolbarInteraction {
+    brush_slider: BrushSliderState<ToolbarContext>,
     preview_serial: u64,
     pressed_tile: Option<(u32, Rect)>,
     extra_rev: u64,
@@ -71,58 +67,42 @@ impl ToolbarPanel {
             panel,
             sliders,
             controls: NumericPanelControls::new(panel),
-            brush_slider: BrushSliderState::new(),
-            active_brush_tile: None,
-            preview_serial: 0,
-            pressed_tile: None,
-            extra_rev: 0,
+            tiles: ToolbarInteraction { brush_slider: BrushSliderState::new(), pressed_tile: None, preview_serial: 0, extra_rev: 0 },
         }
     }
 
-    pub(crate) fn extra_revision(&self) -> u64 { self.extra_rev.wrapping_add(self.controls.revision) }
+    pub(crate) fn extra_revision(&self) -> u64 { self.tiles.extra_rev.wrapping_add(self.controls.revision) }
 
     pub(crate) fn preview_generation(&self, mount: ctk::MountId) -> u64 {
-        hash_key((mount, self.preview_serial))
+        hash_key((mount, self.tiles.preview_serial))
     }
 
-    pub(crate) fn has_brush_contact(&self) -> bool { self.active_brush_tile.is_some() }
+    pub(crate) fn has_brush_contact(&self) -> bool { self.tiles.brush_slider.is_dragging() }
 
     pub(crate) fn invalidate_brush_context(&mut self) -> bool {
-        let had_drag = self.active_brush_tile.take().is_some();
-        let had_preview = self.brush_slider.shows_preview();
-        self.brush_slider.cancel();
+        let had_drag = self.tiles.brush_slider.is_dragging();
+        let had_preview = self.tiles.brush_slider.shows_preview();
+        self.tiles.brush_slider.cancel();
         let changed = self.sliders.discard_optimistic_where(|id| matches!(id, SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_)));
         let changed = changed || had_preview || had_drag;
-        if changed { self.bump_rev(); }
+        if changed { self.tiles.bump_rev(); }
         changed
     }
 
     pub(crate) fn dismiss_preview(&mut self) -> bool {
-        let changed = self.brush_slider.dismiss_preview();
-        if changed { self.bump_rev(); }
+        let changed = self.tiles.brush_slider.dismiss_preview();
+        if changed { self.tiles.bump_rev(); }
         changed
     }
 
     pub(crate) fn has_extra_interaction(&self) -> bool {
-        self.brush_slider.is_dragging() || self.pressed_tile.is_some() || self.controls.state.has_active_drag()
+        self.tiles.brush_slider.is_dragging() || self.tiles.pressed_tile.is_some() || self.controls.state.has_active_drag()
     }
-
-    fn bump_rev(&mut self) { self.extra_rev = self.extra_rev.wrapping_add(1); }
-
-    fn brush_action(control: ToolbarControl, context: ToolbarContext, value: f32) -> UiAction {
-        UiAction::ToolbarEdit { context, action: Box::new(control.slider().expect("mounted slider").action(value)) }
-    }
-    fn brush_contact(control: ToolbarControl, phase: ContactPhase) -> AppIntent {
-        AppIntent::Ui(UiAction::Phone { action: PhoneAction::Slider { control, phase } })
-    }
-
-
 }
 
 impl PanelModule for ToolbarPanel {
     fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::InlineTextEditor> { self.controls.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
-
 
     fn measure(&self, _ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         (DEFAULT_MEASURE_HEIGHT, None)
@@ -142,7 +122,7 @@ impl PanelModule for ToolbarPanel {
         let mut preview_target = None;
 
         for (tile, tb) in config.tiles().iter().zip(tile_layout.tiles.iter()) {
-            let r = Rect::new(body.x + tb.x, body.y + tb.y, tb.width, tb.height);
+            let r = layer_ui_kit::bounds_to_rect(*tb).translate(body.x, body.y);
             if r.is_empty() { continue; }
             if tile.control == ToolbarControl::Divider {
                 paint_toolbar_divider(&mut ctx.paint, ctx.theme, r, group.axis == Axis::Vertical);
@@ -155,11 +135,11 @@ impl PanelModule for ToolbarPanel {
                 continue;
             }
             if let Some(binding) = tile.control.slider() {
-                let (value, fill, geom) = paint_brush_wedge_tile(
+                let (value, handle_rect, bookmarked) = paint_brush_wedge_tile(
                     ctx, tile.id, binding, group.axis, pres.tile_style, tile.slider_style, has_grip, r,
                 );
-                if self.brush_slider.preview_tile() == Some(tile.id) {
-                    preview_target = Some((tile.id, tile.control, binding, value, geom.thumb_rect_at(fill), body, r));
+                if self.tiles.brush_slider.preview_tile() == Some(tile.id) {
+                    preview_target = Some((tile.id, tile.control, value, handle_rect, r, bookmarked));
                 }
                 continue;
             }
@@ -213,164 +193,65 @@ impl PanelModule for ToolbarPanel {
         }
 
         if let Some(grip) = tile_layout.grip {
-            let gr = Rect::new(body.x + grip.x, body.y + grip.y, grip.width, grip.height);
+            let gr = layer_ui_kit::bounds_to_rect(grip).translate(body.x, body.y);
             if !gr.is_empty() {
                 grip_dots(&mut ctx.paint, ctx.theme, gr, group.axis == Axis::Vertical);
                 let part = PanelPart::TileGrip { group: group.id, panel: group.active, tx: ctx.paint.transform };
                 ctx.push_part_cursor(gr, CursorIcon::Grab, part);
             }
         }
-        if let Some((tile_id, control, binding, value, handle_rect, strip_rect, opener)) = preview_target {
+        if let Some((tile_id, control, value, handle_rect, opener, bookmarked)) = preview_target {
             let generation = self.preview_generation(ctx.panel_mount);
-            paint_preview_overlay(ctx, tile_id, control, binding, pres.tile_style, group.axis, value, handle_rect, strip_rect, opener, generation);
+            paint_preview_overlay(ctx, tile_id, control, bookmarked, pres.tile_style, group.axis, value, handle_rect, body, opener, generation);
         }
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
-        match event {
-            PanelEvent::Pointer { event, part, hit_rect, ctx } => {
-                if let Some(upd) = self.controls.pointer(&mut self.sliders, event, part, hit_rect, ctx) { return upd; }
-                let mut combined = if event.phase == PointerPhase::Down {
-                    self.controls.blur(&mut self.sliders, || ctx.alloc_action_seq())
-                } else { Update::ignored() };
-                let slider_update = self.handle_brush_slider_pointer(event, part, hit_rect, ctx)
-                    .or_else(|| handle_slider_group_pointer(&mut self.sliders, event, part, hit_rect, ctx));
-                if let Some(mut u) = slider_update {
-                    if event.phase == PointerPhase::Down && let Some(PanelPart::Slider { id, .. }) = part {
-                        u.push_focus(self.controls.slider_node(id));
-                    }
-                    combined.merge(u);
-                } else if let Some(u) = self.handle_tile_pointer(event, part, hit_rect) {
-                    combined.merge(u);
-                } else if matches!(part, Some(PanelPart::Local { key: BRUSH_PREVIEW_KEY })) {
-                    combined.merge(Update::consumed());
-                } else {
-                    combined.merge(handle_menu_pointer(event, part, hit_rect, ctx).unwrap_or_else(Update::ignored));
-                }
-                combined
+        let (panel, tiles) = (self.panel, &mut self.tiles);
+        self.controls.dispatch(&mut self.sliders, None, event, |sliders, event| match event {
+            PanelEvent::Pointer { event, part, hit_rect, ctx } => tiles.handle_brush_slider_pointer(sliders, event, *part, *hit_rect, ctx)
+                .or_else(|| tiles.handle_tile_pointer(panel, event, *part, *hit_rect))
+                .or_else(|| matches!(part, Some(PanelPart::Local { key: BRUSH_PREVIEW_KEY })).then(Update::consumed)),
+            PanelEvent::Key { key, .. } if key.keysym == ctk::text_edit::KEYSYM_ESCAPE && tiles.brush_slider.is_dragging() => {
+                let mut update = Update::consumed();
+                if tiles.brush_slider.hide_preview() { tiles.bump_rev(); update = update.with_rebuild(); }
+                Some(update)
             }
             PanelEvent::Activate { key, ctx, .. } => {
-                let Some(tile) = ctx.snapshot.and_then(|snap| snap.layout.workspace.layout.panel(self.panel).ok())
-                    .and_then(|panel| panel.tiles().iter().find(|tile| tile.control.slider().is_some() && brush_cap_key(tile.id) == key))
-                else { return Update::ignored() };
-                self.brush_slider.open_preview(tile.id);
-                self.preview_serial = self.preview_serial.wrapping_add(1);
-                self.bump_rev();
-                Update::consumed().with_rebuild()
+                let tile = ctx.snapshot?.layout.workspace.layout.panel(panel).ok()?.tiles().iter()
+                    .find(|tile| tile.control.slider().is_some() && brush_cap_key(tile.id) == *key)?;
+                tiles.brush_slider.open_preview(tile.id);
+                tiles.preview_serial = tiles.preview_serial.wrapping_add(1);
+                tiles.bump_rev();
+                Some(Update::consumed().with_rebuild())
             }
-            PanelEvent::Key { key, focused, ctx } => self.controls.key(&mut self.sliders, key, focused, ctx),
-            PanelEvent::Ime(ime) => self.controls.ime(&mut self.sliders, ime),
-            PanelEvent::FocusLost(node) => self.controls.focus_lost(&mut self.sliders, node),
-            PanelEvent::Scroll { delta, modifiers, part } => self.controls.wheel(&mut self.sliders, delta, modifiers, part).unwrap_or_else(Update::ignored),
             PanelEvent::Cancel => {
-                self.pressed_tile = None;
-                let active = self.active_brush_tile.take();
-                let had_preview = self.brush_slider.shows_preview();
-                let mut u = self.controls.cancel(&mut self.sliders);
-                u.merge(dispatch_standard_panel_event(None, Some(&mut self.sliders), PanelEvent::Cancel));
-                if let BrushSliderEvent::Cancelled { origin_value } = self.brush_slider.cancel() {
-                    if let Some(active) = active {
-                        u.merge(self.sliders.set_value(active.slider_id, origin_value, Some(0), Self::brush_contact(active.control, ContactPhase::Cancel)));
-                    }
-                    u = u.with_release().with_rebuild();
+                tiles.pressed_tile = None;
+                let target = tiles.brush_slider.target();
+                let had_preview = tiles.brush_slider.shows_preview();
+                let mut out = Update::ignored();
+                if let BrushSliderEvent::Cancelled { origin_value } = tiles.brush_slider.cancel()
+                    && let Some((tile, _)) = target
+                {
+                    out = sliders.set_value(brush_slider_id(tile), origin_value, Some(0), ToolbarInteraction::brush_contact(tile.control(), ContactPhase::Cancel))
+                        .with_release().with_rebuild();
                 }
-                if had_preview {
-                    self.bump_rev();
-                    u = u.with_rebuild();
-                }
-                u
+                if had_preview { tiles.bump_rev(); out = out.with_rebuild(); }
+                Some(out)
             }
-            other => dispatch_standard_panel_event(None, Some(&mut self.sliders), other),
-        }
+            _ => None,
+        })
     }
 }
 
 impl ToolbarPanel {
-    fn paint_option_readout(
-        &self, ctx: &mut PanelContentContext<'_>, id: &SliderId, numeric: &layer_ui::NumericControl,
-        value: f32, rect: Rect, text: &str,
-    ) {
-        let node = ctx.scoped_node(slider_input_node_id(ctx.panel, id));
-        let part = PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value };
-        let state = ctx.interaction_for(&part, Some(node));
-        let geometry = self.controls.state.editing_geometry(id);
-        if geometry.is_some() || state.is_focus_visible() {
-            paint_numeric_readout(&mut ctx.paint, ctx.theme, rect, if geometry.is_some() { text } else { "" }, state,
-                geometry.as_ref().map(|(g, _)| g), geometry.as_ref().is_some_and(|(_, inv)| *inv));
-        }
-        ctx.bind_numeric_readout(node, part, rect, geometry.is_some());
-    }
-
     fn paint_tool_options(
         &self, ctx: &mut PanelContentContext<'_>, panel: Panel, tile_id: u32,
         style: ToolOptionsStyle, axis: Axis, rect: Rect,
     ) -> Option<Rect> {
-        let (options, m) = (&ctx.snapshot.brush.tool_options, ctx.theme.metrics);
-        let (tile_size, vertical) = (m.tile_size, axis == Axis::Vertical);
-        let btn_sz = if vertical { [rect.width.min(tile_size), tile_size] } else { [tile_size, rect.height.min(tile_size)] };
-        let sizes = tool_options_slot_sizes(options, style, axis, rect, tile_size);
-        let fitted = tool_options_layout(rect.width, rect.height, axis, &sizes, btn_sz, m.spacing.sm);
-        let slot_r = |r: Rect, min_h: f32| Rect::new(r.x, r.y + m.spacing.sm, r.width, (r.height - m.spacing.lg).max(min_h));
-
-        for (opt_idx, (opt, slot)) in options.iter().zip(fitted.fields.iter()).enumerate() {
-            let Some(bounds) = slot else { continue };
-            let r = bounds_to_rect(*bounds).translate(rect.x, rect.y);
-            match opt {
-                ToolOption::Numeric(setting) => {
-                    let slider_id = SliderId::ToolSetting(setting.id);
-                    let (value, fill, text, state) = ctx.slider_eval(&slider_id, &setting.numeric, setting.value);
-                    if vertical || !style.sliders {
-                        let compact = setting.numeric.compact_text(f64::from(value));
-                        let thumb_tx = ctx.slider_thumb(&slider_id, r, vertical, fill);
-                        paint_toolbar_option_compact_number(
-                            &mut ctx.paint, ctx.theme, r, tool_setting_icon(setting.id), compact.as_str(), state,
-                        );
-                        ctx.record(ElementKind::Slider, r, Some(compact.as_str()));
-                        ctx.bind_slider(slider_id.clone(), thumb_tx, r, vertical, Some(r), Some(r), &setting.numeric, value);
-                        self.paint_option_readout(ctx, &slider_id, &setting.numeric, value, r, compact.as_str());
-                    } else {
-                        let track_h = ctx.theme.slider_style(CapySlider::ToolbarOption, ctx.paint.tone, state).track_height;
-                        let (lw, track_r) = toolbar_option_numeric_layout(r, setting.label.as_ref(), style.text, track_h, m.spacing.sm);
-                        let thumb_tx = ctx.slider_thumb(&slider_id, track_r, false, fill);
-                        let label_opt = style.text.then_some(setting.label.as_ref());
-                        let layout = paint_toolbar_option_slider(
-                            &mut ctx.paint, ctx.theme, r, label_opt, lw, text.as_str(), thumb_tx, state,
-                        );
-                        if let Some(lr) = layout.label_rect { ctx.record(ElementKind::TextRun, lr, label_opt); }
-                        ctx.record(ElementKind::Slider, layout.track_rect, None);
-                        ctx.record(ElementKind::TextRun, layout.value_rect, Some(text.as_str()));
-                        let hit = Rect::new(layout.track_rect.x, r.y, layout.track_rect.width, r.height);
-                        ctx.bind_slider(slider_id.clone(), thumb_tx, layout.track_rect, false, Some(hit), Some(layout.value_rect), &setting.numeric, value);
-                        self.paint_option_readout(ctx, &slider_id, &setting.numeric, value, layout.value_rect, text.as_str());
-                    }
-                }
-                ToolOption::Range { label, bounds: [lo, hi], .. } =>
-                    self.controls.paint_range(ctx, label, [lo, hi], r, vertical),
-                ToolOption::Choice { segmented: true, items, .. } => {
-                    let seg_r = if vertical { r } else { slot_r(r, OPTION_SEG_MIN_SIZE) };
-                    let stack_vertical = vertical && items.len() > 1 && seg_r.height > seg_r.width;
-                    paint_tool_controls(ctx, seg_r, ToolControlStyle::Segmented { vertical: stack_vertical },
-                        items.iter().map(ToolChoiceItem::Choice), |i| hash_key((1u8, tile_id, opt_idx, i)));
-                }
-                ToolOption::Choice { label, items, .. } => paint_tool_choice_menu(ctx, slot_r(r, OPTION_BTN_MIN_HEIGHT), label,
-                    hash_key((3u8, tile_id, opt_idx)), items.iter().map(ToolChoiceItem::Choice)),
-                ToolOption::Checklist { items, .. } => paint_tool_controls(ctx, r, ToolControlStyle::Check { compact: true },
-                    items.iter().map(ToolChoiceItem::Choice), |i| hash_key((4u8, tile_id, opt_idx, i))),
-                ToolOption::Gradient(control) => {
-                    let (bar_r, def_grad) = (slot_r(r, OPTION_BTN_MIN_HEIGHT), GradientDefinition::default());
-                    let grad = match &control.value { EffectValue::Gradient(g) => g, _ => &def_grad };
-                    ctx.gradient_bar(bar_r, Radii::uniform(m.radius.control), grad, None, Interaction::NONE);
-                    ctx.record(ElementKind::CustomDrawing, bar_r, None);
-                }
-                ToolOption::Action { state, checkable } => {
-                    let (br, key) = (slot_r(r, OPTION_BTN_MIN_HEIGHT), hash_key((2u8, tile_id, opt_idx)));
-                    let style = if *checkable && state.icon.is_none() { ToolControlStyle::Check { compact: true } } else { ToolControlStyle::Button };
-                    paint_tool_controls(ctx, br, style, std::iter::once(ToolChoiceItem::Command(state)), |_| key);
-                }
-            }
-        }
-
-        let more_r = bounds_to_rect(fitted.more).translate(rect.x, rect.y);
+        let m = ctx.theme.metrics;
+        let more_r = place_tool_options(&ctx.snapshot.brush.tool_options, style, axis, rect, &m,
+            |row, r, field| self.controls.paint_field(ctx, Some(tile_id), row, r, field, None));
         if more_r.is_empty() { return None; }
         let part = PanelPart::ToolbarTile { tile_id, control: ToolbarControl::ToolOptions { style } };
         let more_node = ctx.scoped_node(toolbar_tile_node_id(panel, tile_id));
@@ -378,101 +259,71 @@ impl ToolbarPanel {
         ctx.icon_button(ElementKind::Button, more_r, m.radius.control, "layer-more-symbolic", m.icon.md, more_state, false);
         Some(more_r)
     }
+}
 
-    fn handle_tile_pointer(&mut self, event: &PointerEvent, part: Option<&PanelPart>, hit_rect: Rect) -> Option<Update<AppIntent>> {
-        match event.phase {
-            PointerPhase::Down => {
-                let Some(PanelPart::ToolbarTile { tile_id, .. }) = part else { return None };
-                if self.brush_slider.dismiss_preview() {
-                    self.bump_rev();
-                }
-                self.pressed_tile = Some((*tile_id, hit_rect));
-                Some(Update::consumed().with_capture())
-            }
-            PointerPhase::Move => self.pressed_tile.map(|_| Update::consumed()),
-            PointerPhase::Up => {
-                let (tile_id, rect) = self.pressed_tile.take()?;
-                let mut upd = Update::consumed().with_release();
-                if rect.contains(event.pos) {
-                    upd.push_intent(AppIntent::Ui(UiAction::ActivateTile { panel: self.panel, tile: tile_id }));
-                }
-                Some(upd)
-            }
-            PointerPhase::Cancel | PointerPhase::Leave => {
-                self.pressed_tile.take()?;
-                Some(Update::consumed().with_release())
-            }
+impl ToolbarInteraction {
+    fn bump_rev(&mut self) { self.extra_rev = self.extra_rev.wrapping_add(1); }
+
+    fn brush_contact(control: ToolbarControl, phase: ContactPhase) -> AppIntent {
+        AppIntent::from(UiAction::Phone { action: PhoneAction::Slider { control, phase } })
+    }
+
+    fn handle_tile_pointer(&mut self, panel: Panel, event: &PointerEvent, part: Option<&PanelPart>, hit_rect: Rect) -> Option<Update<AppIntent>> {
+        if event.phase == PointerPhase::Down {
+            let PanelPart::ToolbarTile { tile_id, .. } = part? else { return None };
+            if self.brush_slider.dismiss_preview() { self.bump_rev(); }
+            self.pressed_tile = Some((*tile_id, hit_rect));
         }
+        let (tile, rect) = self.pressed_tile?;
+        if matches!(event.phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave) { self.pressed_tile = None; }
+        Some(ctk::click_button_pointer(event.phase, rect.contains(event.pos), || AppIntent::from(UiAction::ActivateTile { panel, tile })))
     }
 
     fn handle_brush_slider_pointer(
-        &mut self, event: &PointerEvent, part: Option<&PanelPart>, hit_rect: Rect, ctx: &mut PanelEventCtx<'_>,
+        &mut self, sliders: &mut AppSliderGroup, event: &PointerEvent, part: Option<&PanelPart>, hit_rect: Rect, ctx: &mut PanelEventCtx<'_>,
     ) -> Option<Update<AppIntent>> {
-        match event.phase {
-            PointerPhase::Down => {
-                let Some(PanelPart::Slider { id, track_offset, vertical, numeric, value, .. }) = part else { return None };
-                let (tile_id, control) = match id {
-                    SliderId::ToolbarSize(t) => (*t, ToolbarControl::BrushSizeSlider),
-                    SliderId::ToolbarStrength(t) => (*t, ToolbarControl::BrushStrengthSlider),
-                    _ => return None,
-                };
-                let track = track_offset.translate(hit_rect.x, hit_rect.y);
-                let value = self.sliders.optimistic_value(id).unwrap_or(*value);
-                let fill = resolve_slider_fill_and_text(numeric, value).0;
-                let geom = BrushSliderGeometry::for_hit(hit_rect, track, *vertical);
-                let binding = control.slider()?;
-                let snap = ctx.snapshot?;
-                let context = snap.brush.toolbar_context;
-                let bookmarks = bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, binding);
-                let loc = &snap.settings.localization;
-                let change = self.brush_slider.begin(
-                    tile_id, control, event.pos, event.viewport, value, fill, hit_rect, hit_rect, geom,
-                    &bookmarks, loc,
-                );
-                self.preview_serial = self.preview_serial.wrapping_add(1);
-                self.active_brush_tile = Some(ActiveBrushTile { slider_id: id.clone(), control, context });
+        let (tile, context, change, mut out) = if event.phase == PointerPhase::Down {
+            let PanelPart::Slider { id, track_offset, vertical, numeric, value, .. } = part? else { return None };
+            let tile = match id {
+                SliderId::ToolbarSize(id) => BrushSliderTile { id: *id, binding: ToolbarNumericBinding::BrushSize },
+                SliderId::ToolbarStrength(id) => BrushSliderTile { id: *id, binding: ToolbarNumericBinding::BrushStrength },
+                _ => return None,
+            };
+            let snap = ctx.snapshot?;
+            let context = snap.brush.toolbar_context;
+            let value = sliders.optimistic_value(id).unwrap_or(*value);
+            let fill = resolve_slider_fill_and_text(numeric, value).0;
+            let geom = BrushSliderGeometry::for_hit(hit_rect, track_offset.translate(hit_rect.x, hit_rect.y), *vertical);
+            let bookmarks = bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, tile.binding);
+            let change = self.brush_slider.begin(tile, context, event.pos, event.viewport, value, fill, hit_rect, geom, &bookmarks, &snap.settings.localization);
+            self.preview_serial = self.preview_serial.wrapping_add(1);
+            (tile, context, change, Update::intent(Self::brush_contact(tile.control(), ContactPhase::Down)).with_capture().with_rebuild())
+        } else {
+            let (tile, context) = self.brush_slider.target()?;
+            let mut out = Update::consumed();
+            let change = match event.phase {
+                PointerPhase::Move => self.brush_slider.move_pointer(event.pos, event.viewport),
+                PointerPhase::Up => self.brush_slider.release(event.pos, event.viewport),
+                _ => self.brush_slider.cancel(),
+            };
+            if event.phase != PointerPhase::Move { out = out.with_release().with_rebuild(); }
+            (tile, context, change, out)
+        };
+        let id = brush_slider_id(tile);
+        match change {
+            BrushSliderEvent::Updated { value, commit, .. } => {
+                let msg = AppIntent::from(UiAction::ToolbarEdit { context, action: Box::new(tile.binding.action(value)) });
+                out.merge(sliders.set_value(id, value, commit.then(|| ctx.alloc_action_seq()), msg));
+                if commit { out.push_intent(Self::brush_contact(tile.control(), ContactPhase::Up)); }
                 self.bump_rev();
-                let mut out = Update::intent(Self::brush_contact(control, ContactPhase::Down)).with_capture().with_rebuild();
-                if let BrushSliderEvent::Updated { value, .. } = change {
-                    let msg = AppIntent::Ui(Self::brush_action(control, context, value));
-                    out.merge(self.sliders.set_value(id.clone(), value, None, msg));
-                }
-                Some(out)
             }
-            PointerPhase::Move => {
-                let active = self.active_brush_tile.clone()?;
-                let mut upd = Update::consumed();
-                if let BrushSliderEvent::Updated { value, .. } = self.brush_slider.move_pointer(event.pos, event.viewport) {
-                    let msg = AppIntent::Ui(Self::brush_action(active.control, active.context, value));
-                    upd.merge(self.sliders.set_value(active.slider_id, value, None, msg));
-                    self.bump_rev();
-                }
-                Some(upd)
-            }
-            PointerPhase::Up => {
-                let active = self.active_brush_tile.take()?;
-                let ev = self.brush_slider.release(event.pos, event.viewport);
-                let mut upd = Update::consumed().with_release().with_rebuild();
-                if let BrushSliderEvent::Updated { value, .. } = ev {
-                    let msg = AppIntent::Ui(Self::brush_action(active.control, active.context, value));
-                    upd.merge(self.sliders.set_value(active.slider_id, value, Some(ctx.alloc_action_seq()), msg));
-                }
-                upd.push_intent(Self::brush_contact(active.control, ContactPhase::Up));
+            BrushSliderEvent::Cancelled { origin_value } => {
+                out.merge(sliders.set_value(id, origin_value, Some(ctx.alloc_action_seq()), Self::brush_contact(tile.control(), ContactPhase::Cancel)));
                 self.bump_rev();
-                Some(upd)
             }
-            PointerPhase::Cancel | PointerPhase::Leave => {
-                let active = self.active_brush_tile.take()?;
-                let ev = self.brush_slider.cancel();
-                let mut upd = Update::consumed().with_release().with_rebuild();
-                if let BrushSliderEvent::Cancelled { origin_value } = ev {
-                    let msg = Self::brush_contact(active.control, ContactPhase::Cancel);
-                    upd.merge(self.sliders.set_value(active.slider_id, origin_value, Some(ctx.alloc_action_seq()), msg));
-                }
-                self.bump_rev();
-                Some(upd)
-            }
+            BrushSliderEvent::None => {}
         }
+        Some(out)
     }
 }
 
@@ -491,12 +342,9 @@ fn paint_brush_wedge_tile(
     ctx: &mut PanelContentContext<'_>, tile_id: u32, binding: ToolbarNumericBinding,
     axis: Axis, tile_style: layer_ui::TileStyle, slider_style: layer_ui::ToolbarSliderStyle,
     has_grip: bool, rect: Rect,
-) -> (f32, f32, BrushSliderGeometry) {
+) -> (f32, Rect, bool) {
     let (numeric, brush) = (binding.numeric(), &ctx.snapshot.brush);
-    let slider_id = match binding {
-        ToolbarNumericBinding::BrushSize => SliderId::ToolbarSize(tile_id),
-        ToolbarNumericBinding::BrushStrength => SliderId::ToolbarStrength(tile_id),
-    };
+    let slider_id = brush_slider_id(BrushSliderTile { id: tile_id, binding });
     let base = toolbar_binding_value(binding, &brush.tool_settings, brush.brush.diameter, brush.brush.opacity);
     let value = ctx.slider_value(&slider_id, base);
     let fill = resolve_slider_fill_and_text(&numeric, value).0;
@@ -514,8 +362,8 @@ fn paint_brush_wedge_tile(
     let geom = BrushSliderGeometry::compute(rect, axis, tile_style, slider_style, has_grip);
     let thumb_tx = ctx.slider_thumb(&slider_id, geom.travel_rect, geom.vertical, fill);
     let bookmarks = slider_bookmarks_for(&ctx.snapshot.settings.settings, brush.brush.preset, binding, value);
-    let geom = BrushWedgeSlider {
-        binding, rect, axis, tile_style, slider_style, grip: has_grip, fill,
+    BrushWedgeSlider {
+        binding, geom, tile_style,
         value_text: value_only.as_str(), unit: numeric.unit.as_str(), title: title.as_ref(),
         bookmarks: &bookmarks, thumb_transform: thumb_tx, state, cap_state,
     }
@@ -526,7 +374,7 @@ fn paint_brush_wedge_tile(
         bind_panel_button(ctx, geom.cap_rect, cap_key, None, title.as_ref(),
             PanelButtonOptions { author_id: Some("toolbar-slider-readout"), ..Default::default() });
     }
-    (value, fill, geom)
+    (value, geom.thumb_rect_at(fill), bookmarks.iter().any(|b| b.selected))
 }
 
 fn brush_cap_key(tile_id: u32) -> u64 { hash_key((7u8, tile_id)) }
@@ -536,21 +384,18 @@ pub(crate) const BRUSH_PREVIEW_KEY: u64 = 0xa97b_4b21;
 #[allow(clippy::too_many_arguments)]
 fn paint_preview_overlay(
     ctx: &mut PanelContentContext<'_>, tile_id: u32, control: ToolbarControl,
-    binding: ToolbarNumericBinding, tile_style: layer_ui::TileStyle, axis: Axis,
+    bookmarked: bool, tile_style: layer_ui::TileStyle, axis: Axis,
     value: f32, handle_rect: Rect, strip_rect: Rect, opener: Rect, generation: u64,
 ) {
-    let preset = ctx.snapshot.brush.brush.preset;
     let stamp = ctx.shared.toolbar_stamp.map(|(id, w, h, extent, _)| {
         let camera = &ctx.snapshot.camera;
         let scale = (camera.viewport[0] as f32 / ctx.viewport[0]).max(f32::EPSILON);
         (id, w, h, extent, camera.zoom / scale)
     });
     ctx.output.requested_toolbar_stamp = true;
-    let bookmarks = slider_bookmarks_for(&ctx.snapshot.settings.settings, preset, binding, value);
-    let bookmarked = bookmarks.iter().any(|b| b.selected);
     let bm_key = hash_key((9u8, tile_id));
     let bm_state = ctx.interaction_for_action(bm_key, None);
-    let vp = Rect::new(0.0, 0.0, ctx.viewport[0], ctx.viewport[1]);
+    let vp = Rect::from_size(ctx.viewport);
     let old_clip = ctx.paint.clip.take();
     if let Some(pl) = paint_brush_slider_preview(&mut ctx.paint, ctx.theme, &BrushSliderPreviewSpec {
         control, tile_style, axis, value, handle_rect, strip_rect, viewport: vp,
@@ -589,6 +434,8 @@ mod tests {
     use layer_ui::{CommandId, Platform, UiChange, UiLanguage, UiSession, regions};
 
     use super::*;
+    use layer_ui_kit::components::controls::ToolChoiceItem;
+    use layer_ui::ToolOption;
     use crate::host::WorkspaceHost;
 
     #[test]
@@ -598,22 +445,22 @@ mod tests {
         let rect = Rect::new(10.0, 10.0, 36.0, 36.0);
 
         let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], [800.0, 600.0], 1);
-        let u_down = panel.handle_tile_pointer(&down, Some(&tile), rect).unwrap();
+        let u_down = panel.tiles.handle_tile_pointer(panel.panel, &down, Some(&tile), rect).unwrap();
         assert!(u_down.consumed && !u_down.has_intents());
 
         let up_outside = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [200.0, 200.0], [800.0, 600.0], 2);
-        let u_out = panel.handle_tile_pointer(&up_outside, Some(&tile), rect).unwrap();
+        let u_out = panel.tiles.handle_tile_pointer(panel.panel, &up_outside, Some(&tile), rect).unwrap();
         assert!(!u_out.has_intents());
 
-        let _ = panel.handle_tile_pointer(&down, Some(&tile), rect);
+        let _ = panel.tiles.handle_tile_pointer(panel.panel, &down, Some(&tile), rect);
         let up_inside = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [24.0, 24.0], [800.0, 600.0], 3);
-        let u_in = panel.handle_tile_pointer(&up_inside, Some(&tile), rect).unwrap();
+        let u_in = panel.tiles.handle_tile_pointer(panel.panel, &up_inside, Some(&tile), rect).unwrap();
         assert!(u_in.has_intents());
     }
 
     #[test]
     fn choice_menu_retains_selected_and_disabled_entries() {
-        let items = vec![
+        let items = [
             layer_ui::ToolSetItem {
                 enabled: true, disabled_reason: None, label: "A".into(), icon: "",
                 action: UiAction::Invoke { command: CommandId::SelectionNew },
@@ -630,7 +477,7 @@ mod tests {
                 tap_action: None, selected: false, preview: None, changed: false,
             },
         ];
-        let menu = layer_ui_kit::components::controls::tool_choice_menu("Selection", items.iter().map(ToolChoiceItem::Choice)).unwrap();
+        let menu = super::super::tool_settings::tool_choice_menu("Selection", items.iter().map(ToolChoiceItem::Choice)).unwrap();
         assert_eq!(menu.sections[0].len(), 3);
         assert_eq!(menu.sections[0][0].selected, Some(true));
         assert!(!menu.sections[0][1].enabled);
@@ -662,17 +509,23 @@ mod tests {
         session.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 18.0 }).unwrap();
         let snap = UiSnapshot::from_state(session.state(), UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() }, 0);
         let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
         host.update_snapshot(Arc::new(snap), 1);
         host.build_scene([1440.0, 900.0], 1.0, Some(true), 1);
-        let (slider_id, thumb, track, vertical, numeric) = host.hits().iter().find_map(|(r, h)| host.parts().with_panel(*h, |_, part| {
+        let (slider_id, thumb, track, vertical, numeric, hit, panel) = host.hits().iter().find_map(|(r, h)| host.parts().with_panel(*h, |panel, part| {
             match part {
                 PanelPart::Slider { id: id @ SliderId::ToolbarSize(_), tx, track_offset, vertical, numeric, .. } =>
-                    Some((id.clone(), *tx, track_offset.translate(r.x, r.y), *vertical, numeric.clone())),
+                    Some((id.clone(), *tx, track_offset.translate(r.x, r.y), *vertical, numeric.clone(), *r, panel)),
                 _ => None,
             }
         }).flatten()).expect("toolbar wedge");
         let pos = [track.x + track.width * 0.5, track.y + track.height * 0.5];
+        let node = slider_node_id(panel, &slider_id);
+        assert_eq!(host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == node).unwrap().1.bounds(), Some(ctk::a11y::ak_rect(hit)));
+        host.pointer_hover(Some(pos), 99);
+        assert_eq!(host.desired_cursor(), CursorIcon::Default);
         let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pos, [1440.0, 900.0], 100));
+        assert_eq!(host.desired_cursor(), CursorIcon::Default);
         for action in down.actions() { session.dispatch(action).unwrap(); }
         assert_eq!(session.state().brush.diameter, 32.0);
         let painted = host.build_scene([1440.0, 900.0], 1.0, Some(true), 101);
@@ -696,11 +549,16 @@ mod tests {
         assert!(painted.scene.display_list.commands.iter().any(|cmd| matches!(
             cmd, ctk_scene::DrawCmd::Image { texture_id: 77_777, .. }
         )));
-        let cancel = host.key_event(&ctk::KeyPress {
+        let escape = host.key_event(&ctk::KeyPress {
             keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default(),
         }, 103);
-        for action in cancel.actions() { session.dispatch(action).unwrap(); }
-        assert_eq!(session.state().brush.diameter, 18.0);
+        assert!(escape.consumed && escape.actions().is_empty() && host.has_pointer_capture());
+        assert_eq!(session.state().brush.diameter, value);
+        assert!(host.build_scene([1440.0, 900.0], 1.0, Some(true), 104).scene.hit_regions.1.is_none());
+        let release = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, move_pos, [1440.0, 900.0], 105));
+        for action in release.actions() { session.dispatch(action).unwrap(); }
+        assert_eq!(session.state().brush.diameter, value);
+        assert!(!host.has_pointer_capture());
 
         let pen = host.pen_event_with_tool(8, ContactPhase::Down, pos, [1440.0, 900.0], 1_000_000);
         for action in pen.actions() { session.dispatch(action).unwrap(); }
@@ -802,8 +660,12 @@ mod tests {
         let escape = host.key_event(&ctk::KeyPress {
             keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default(),
         }, 202);
-        for action in escape.actions() { session.dispatch(action).unwrap(); }
+        assert!(escape.consumed && escape.actions().is_empty() && host.has_pointer_capture());
+        assert_eq!(session.state().brush.diameter, size);
+        let cancel = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Cancel, pos, vp, 203));
+        for action in cancel.actions() { session.dispatch(action).unwrap(); }
         assert_eq!(session.state().brush.diameter, 18.0);
+        assert!(!host.has_pointer_capture());
 
         host.update_snapshot(snapshot(&session), 203);
         host.build_scene(vp, 1.0, Some(false), 203);

@@ -100,7 +100,7 @@ impl WorkspaceDragKind {
     fn action(&self, phase: ContactPhase, ev: &PointerEvent, tabs: &WorkspaceTabs) -> AppIntent {
         use UiAction as U;
         let (position, viewport) = (ev.pos, ev.viewport);
-        AppIntent::Ui(match *self {
+        AppIntent::from(match *self {
             Self::Divider { id, .. } => U::DragDivider { id, phase, position, viewport },
             Self::WorkspaceItem { item, .. } => U::DragWorkspace { item, phase, position, viewport, tabs: tabs.hits() },
             Self::FloatingResize { group, edge, .. } => U::ResizeFloating { group, edge, phase, position, viewport },
@@ -383,7 +383,7 @@ impl WorkspaceController {
         if layout.snapshot.as_ref().map(|s| &s.layout.workspace_id) != state.snapshot.as_ref().map(|s| &s.layout.workspace_id) {
             return Update::ignored();
         }
-        let (vp, ui) = (ev.viewport, |a| Update::intent(AppIntent::Ui(a)));
+        let (vp, ui) = (ev.viewport, |a| Update::intent(AppIntent::from(a)));
         let cust = |action| ui(UiAction::Customize { action });
         let presented_resolver = || {
             let snapshot = layout.snapshot.as_ref()?;
@@ -569,7 +569,7 @@ impl WorkspaceController {
                     {
                         let mut upd = Update::consumed();
                         if dist >= POLICY_TAB_DRAG_THRESHOLD && let Some((tabs, clip)) = pending_tab.take() {
-                            upd.push_intent(AppIntent::Ui(UiAction::BeginTabDrag { tabs, clip }));
+                            upd.push_intent(AppIntent::from(UiAction::BeginTabDrag { tabs, clip }));
                         }
                         upd.push_intent(drag.kind.action(C::Move, ev, &layout.tabs));
                         if dist >= POLICY_TAB_DRAG_THRESHOLD {

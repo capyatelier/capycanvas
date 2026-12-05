@@ -1,6 +1,6 @@
 use super::*;
 use layer_core::GradientDefinition;
-use layer_ui::{GradientControls,GradientEdit};
+use layer_ui::{GradientControls,GradientEdit,GradientStopContact,GradientTrack};
 
 pub(crate) struct GradientEditor {
     pub root:gtk::Box,
@@ -62,24 +62,22 @@ impl GradientEditor {
             selected.set(value.borrow().stops.len()-1-selected.get());dispatch(GradientEdit::Reverse,None);
         }));
         bucket.connect_clicked(glib::clone!(#[strong] selected,#[strong] dispatch,move |_|dispatch(GradientEdit::UseCurrentColor {index:selected.get()},None)));
-        let capture=Rc::new(Cell::new(None::<(f32,f64,f32)>));
+        let capture=Rc::new(Cell::new(None::<(GradientStopContact,f64)>));
         let held=Rc::new(Cell::new(None::<gtk::gdk::Key>));
         let drag=gtk::GestureDrag::new();drag.set_button(1);
         drag.connect_drag_begin(glib::clone!(#[weak] bar,#[strong] value,#[strong] controls,#[strong] selected,#[strong] capture,#[strong] dispatch,#[strong] sync,move |gesture,x,_| {
             let Some((screen_x,_))=gesture.current_event().and_then(|event|event.position()) else {return;};
-            let width=(bar.width() as f32-12.).max(1.);let position=((x as f32-6.)/width).clamp(0.,1.);
-            let gradient=value.borrow();let existing=gradient.stops.iter().position(|stop|(stop.position-position).abs()*width<8.);
-            if existing.is_none() && !controls.borrow().can_add {return;}
-            let index=existing.unwrap_or_else(||gradient.stops.partition_point(|stop|stop.position<position));
-            let position=existing.map_or(position,|i|gradient.stops[i].position);drop(gradient);
-            selected.set(index);bar.grab_focus();capture.set(Some((position,screen_x,width)));gesture.set_state(gtk::EventSequenceState::Claimed);
-            dispatch(GradientEdit::Stop {index:existing,position,color:None,remove:false},Some(ContactPhase::Down));sync();
+            let gradient=value.borrow();
+            let Some(contact)=GradientTrack::new(bar.width() as f32).begin(gradient.stops.iter().map(|stop|stop.position),x as f32,controls.borrow().can_add) else {return;};
+            drop(gradient);
+            selected.set(contact.index);bar.grab_focus();capture.set(Some((contact,screen_x)));gesture.set_state(gtk::EventSequenceState::Claimed);
+            dispatch(contact.initial_edit(),Some(ContactPhase::Down));sync();
         }));
         for (phase,ending) in [(ContactPhase::Move,false),(ContactPhase::Up,true)] {
-            let callback=glib::clone!(#[strong] capture,#[strong] selected,#[strong] dispatch,move |gesture:&gtk::GestureDrag,_,_| {
-                let Some((position,sx,width))=(if ending {capture.take()} else {capture.get()}) else {return;};
+            let callback=glib::clone!(#[strong] capture,#[strong] dispatch,move |gesture:&gtk::GestureDrag,_,_| {
+                let Some((contact,sx))=(if ending {capture.take()} else {capture.get()}) else {return;};
                 let Some((px,_))=gesture.current_event().and_then(|event|event.position()) else {if ending {dispatch(GradientEdit::Reset,Some(ContactPhase::Cancel));}return;};
-                dispatch(GradientEdit::Stop {index:Some(selected.get()),position:(position+(px-sx) as f32/width).clamp(0.,1.),color:None,remove:false},Some(phase));
+                dispatch(contact.moved_edit((px-sx) as f32),Some(phase));
             });
             if ending {drag.connect_drag_end(callback);} else {drag.connect_drag_update(callback);}
         }

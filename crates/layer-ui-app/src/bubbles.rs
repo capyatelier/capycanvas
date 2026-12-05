@@ -60,7 +60,7 @@ enum BubbleContact {
 fn shift(c: [f32; 2], d: [f32; 2]) -> [f32; 2] { [c[0] + d[0], c[1] + d[1]] }
 fn local_of(pos: [f32; 2], center: [f32; 2], scale: f32) -> [f32; 2] { [(pos[0] - center[0]) / scale, (pos[1] - center[1]) / scale] }
 fn drag_intent(id: u32, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2]) -> AppIntent {
-    AppIntent::Ui(UiAction::Bubble {
+    AppIntent::from(UiAction::Bubble {
         action: BubbleAction::Drag { grab: BubbleGrab::Bubble { id }, phase, position, viewport },
     })
 }
@@ -191,7 +191,7 @@ impl BubblesController {
         state: &mut HostState, layout: &crate::host::LayoutTree, event: &PointerEvent, hit: Option<LocalHit>,
     ) -> Update<AppIntent> {
         use {BubbleAction as A, BubblePart as P, ContactPhase as C};
-        let (pos, act) = (event.pos, |action| Update::intent(AppIntent::Ui(UiAction::Bubble { action })));
+        let (pos, act) = (event.pos, |action| Update::intent(AppIntent::from(UiAction::Bubble { action })));
         match event.phase {
             PointerPhase::Down => match hit.and_then(|h| layout.parts.bubble(h)) {
                 Some(part @ (P::Face { id, .. } | P::HistoryHalf { id, .. })) => {
@@ -328,7 +328,7 @@ impl BubblesController {
                 d.kind.id, ContactPhase::Cancel, event.pos, event.viewport,
             ))
             .with_release(),
-            BubbleContact::Adjust { id, center, scale, part } => Update::intent(AppIntent::Ui(UiAction::Bubble {
+            BubbleContact::Adjust { id, center, scale, part } => Update::intent(AppIntent::from(UiAction::Bubble {
                 action: part.action(id, ContactPhase::Cancel, local_of(event.pos, center, scale)),
             }))
             .with_release(),
@@ -461,7 +461,7 @@ pub(crate) fn accessibility_action(
     };
     let mut upd = Update::consumed();
     if enabled {
-        upd.push_intent(AppIntent::Ui(UiAction::Bubble {
+        upd.push_intent(AppIntent::from(UiAction::Bubble {
             action: BubbleAction::Tap { id, position },
         }));
     }

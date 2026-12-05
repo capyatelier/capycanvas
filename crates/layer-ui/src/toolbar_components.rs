@@ -245,9 +245,36 @@ impl CommandState {
     }
 }
 
+impl ColorPickerState {
+    pub fn panel_choices(&self, l: &Localizer) -> impl Iterator<Item = (&'static str, std::sync::Arc<str>, Vec<ToolSetItem>)> {
+        let copy = crate::native_copy::SamplerCopy::new(l);
+        let item = |label, icon, action, selected| ToolSetItem {
+            label, icon, action, selected, enabled: true, disabled_reason: None,
+            tap_action: None, preview: None, changed: false,
+        };
+        let sources = (!self.calibrating).then(|| {
+            let items = [(false, copy.visible_color), (true, copy.selected_layer)].into_iter()
+                .filter(|(layer, _)| !layer || self.can_sample_layer)
+                .map(|(layer, label)| item(label, if layer { "layers" } else { "eye" },
+                    UiAction::ColorPicker { action: ColorPickerAction::Source { layer } }, self.layer == layer)).collect();
+            ("variant", copy.source, items)
+        });
+        let sizes = self.sample_sizes.iter().filter_map(|width| copy.sizes.iter().find(|(w, _)| w == width))
+            .map(|(width, label)| item(label.clone(), "eyedropper",
+                UiAction::SetColorSampleSize { width: *width }, self.sample_width == *width)).collect();
+        sources.into_iter().chain(std::iter::once(("sample-size", copy.sample_size, sizes)))
+    }
+}
+
+pub(crate) fn tool_panel_settings<'a>(
+    settings: &'a [ToolSetting], keys: Option<&'a [&'static str]>,
+) -> impl Iterator<Item = &'a ToolSetting> {
+    settings.iter().filter(move |s| keys.is_none_or(|ids| ids.contains(&s.id)))
+}
+
 impl UiState {
     pub fn tool_panel_settings(&self) -> impl Iterator<Item = &ToolSetting> {
-        self.tool_settings.iter().filter(|setting| self.key_settings.as_ref().is_none_or(|ids| ids.contains(&setting.id)))
+        tool_panel_settings(&self.tool_settings, self.key_settings.as_deref())
     }
     pub fn toolbar_component(&self, control: ToolbarControl) -> Option<ToolbarComponentView> {
         control.is_component().then(|| ToolbarComponentView {
@@ -383,18 +410,8 @@ impl UiState {
             };
             if self.layer_tools.tool.picks_color() {
                 if !self.color_picker.calibrating { options.extend(choice("picker-style", self.localization.text(MessageId::TOOLBAR_STYLE), false, variants)); }
-                let sources = [(MessageId::TOOLBAR_VISIBLE_COLOR, false), (MessageId::TOOLBAR_SELECTED_LAYER, true)].into_iter()
-                    .filter(|(_, layer)| !layer || self.color_picker.can_sample_layer)
-                    .map(|(label, layer)| ToolSetItem { enabled: true, disabled_reason: None, label: self.localization.text(label), icon: if layer { "layers" } else { "eye" },
-                        action: UiAction::ColorPicker { action: crate::ColorPickerAction::Source { layer } },
-                        tap_action: None,
-                        selected: self.color_picker.layer == layer, preview: None, changed: false }).collect();
-                if !self.color_picker.calibrating { options.extend(choice("variant", self.localization.text(MessageId::TOOLBAR_SOURCE), false, sources)); }
-                let sizes = [(MessageId::TOOLBAR_SINGLE_PIXEL,1),(MessageId::TOOLBAR_5_PX_CIRCLE,5),(MessageId::TOOLBAR_15_PX_CIRCLE,15),(MessageId::TOOLBAR_51_PX_CIRCLE,51),(MessageId::TOOLBAR_101_PX_CIRCLE,101)].into_iter()
-                    .filter(|(_,width)|self.color_picker.sample_sizes.contains(width))
-                    .map(|(label,width)| ToolSetItem { enabled: true, disabled_reason: None, label: self.localization.text(label), icon: "eyedropper", action: UiAction::SetColorSampleSize { width },
-                        tap_action: None, selected: self.color_picker.sample_width == width, preview: None, changed: false }).collect();
-                options.extend(choice("sample-size", self.localization.text(MessageId::TOOLBAR_SAMPLE_SIZE), false, sizes));
+                options.extend(self.color_picker.panel_choices(&self.localization)
+                    .filter_map(|(id, label, items)| choice(id, label, false, items)));
             } else {
                 options.extend(choice("variant", label, false, variants));
                 options.extend(choice("sample-size", self.localization.text(MessageId::TOOLBAR_SAMPLE_SIZE), false, samples));

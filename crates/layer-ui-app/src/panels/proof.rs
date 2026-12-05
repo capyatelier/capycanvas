@@ -36,7 +36,7 @@ struct ProofDialDrag { rect: Rect, size: f32, part: u8, origin: [f32; 2], optimi
 impl ProofDialDrag {
     fn local(&self, pos: [f32; 2]) -> [f32; 2] { [pos[0] - self.rect.x, pos[1] - self.rect.y] }
     fn dial_msg(&self, phase: ContactPhase, point: [f32; 2]) -> AppIntent {
-        AppIntent::Proof(ProofAction::Dial { phase, size: self.size, origin: self.local(self.origin), point })
+        AppIntent::from(ProofAction::Dial { phase, size: self.size, origin: self.local(self.origin), point })
     }
     fn advance(&mut self, pos: [f32; 2], phase: ContactPhase) -> (SdrRendition, AppIntent) {
         let pt = self.local(pos);
@@ -168,7 +168,7 @@ impl PanelModule for ProofPanel {
                 let profile_enabled = snapshot.commands.iter().any(|c| c.id == setup && c.enabled);
                 let profile_key = hash_key((31u8, 1u64));
                 let profile_state = ctx.action_state(profile_key, profile_enabled);
-                let (prof_r, sw_r) = paint_proof_print_body(&mut ctx.paint, ctx.theme, body.x + PAD, content_y, avail_w, copy.profile.as_ref(), snapshot.proof_profile_name.as_deref().unwrap_or(copy.profile_choice.as_ref()), profile_state, copy.gamut_warning.as_ref(), snapshot.gamut_warning, gamut_st);
+                let (prof_r, sw_r) = paint_proof_print_body(&mut ctx.paint, ctx.theme, body.x + PAD, content_y, avail_w, copy.profile.as_ref(), snapshot.proof_print.profile_name.as_deref().unwrap_or(copy.profile_choice.as_ref()), profile_state, copy.gamut_warning.as_ref(), snapshot.gamut_warning, gamut_st);
                 ctx.record(ElementKind::Button, prof_r, Some(copy.profile.as_ref()));
                 bind_panel_button(ctx, prof_r, profile_key, UiAction::Invoke { command: setup }, &copy.profile, PanelButtonOptions { enabled: profile_enabled, ..Default::default() });
                 ctx.record(ElementKind::Toggle, sw_r, Some(copy.gamut_warning.as_ref()));
@@ -189,7 +189,7 @@ impl PanelModule for ProofPanel {
                         let initial = ctx.snapshot.map_or_else(SdrRendition::default, |s| s.sdr_rendition);
                         if dp == 3 || self.last_part_click.record(dp, event.pos, event.now_ns) {
                             let next = sdr_control(initial, dp, SdrControlEdit::Reset).unwrap_or(initial);
-                            let msg = AppIntent::Proof(ProofAction::Control { part: dp, edit: SdrControlEdit::Reset, phase: None });
+                            let msg = AppIntent::from(ProofAction::Control { part: dp, edit: SdrControlEdit::Reset, phase: None });
                             return self.commit_dial(next, Some(ctx.alloc_action_seq()), msg);
                         }
                         let next = apply_proof_dial_point(initial, *size, dp, local);
@@ -269,6 +269,6 @@ mod tests {
         }
         let down2 = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, arc_pt, [400.0, 400.0], 50_000_000);
         let upd = panel.event(PanelEvent::Pointer { event: &down2, part: Some(&part), hit_rect: dial_r, ctx: &mut pctx });
-        assert!(upd.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Proof(ProofAction::Control { part: 1, edit: SdrControlEdit::Reset, phase: None })))));
+        assert!(upd.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Proof(ProofAction::Control { part: 1, edit: SdrControlEdit::Reset, phase: None }))))));
     }
 }

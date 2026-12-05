@@ -76,7 +76,7 @@ struct CurveDrag { layer_id: u64, key: String, epoch: u64, rect: Rect }
 
 impl CurveDrag {
     fn contact_msg(&self, phase: ContactPhase, point: [f32; 2]) -> AppIntent {
-        AppIntent::Ui(UiAction::CurveEditor {
+        AppIntent::from(UiAction::CurveEditor {
             target: CurveEditorTarget::Effect { layer: self.layer_id, key: self.key.clone() },
             action: CurveEditorAction::Contact { epoch: self.epoch, phase, point, extent: [self.rect.width.max(1.0), self.rect.height.max(1.0)] },
         })
@@ -353,6 +353,6 @@ mod tests {
         let leave = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Leave, [40.0, 60.0], [400.0, 400.0], 10);
         let u2 = panel.curve_pointer(&leave, None, plot_r).expect("leave cancels drag");
         assert!(!panel.has_extra_interaction());
-        assert!(u2.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Ui(UiAction::CurveEditor { action: CurveEditorAction::Contact { phase: ContactPhase::Cancel, .. }, .. })))));
+        assert!(u2.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::CurveEditor { action: CurveEditorAction::Contact { phase: ContactPhase::Cancel, .. }, .. }))))));
     }
 }

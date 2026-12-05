@@ -65,7 +65,7 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
     if req.action != Action::Click { return None; }
     if req.target_node == CANVAS_VIEW_INFO_NODE_ID {
         return crate::targets::target_rect(ctx.state(), crate::TargetQuery::CanvasViewInfo)
-            .map(|_| Update::intent(AppIntent::Ui(UiAction::Invoke { command: CommandId::FitCanvas })));
+            .map(|_| Update::intent(AppIntent::from(UiAction::Invoke { command: CommandId::FitCanvas })));
     }
     crate::overlays::overlay_click(ctx, req.target_node)
 }

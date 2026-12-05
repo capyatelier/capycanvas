@@ -6,8 +6,9 @@ use ctk::widget::range_slider::{
     RANGE_SLIDER_INSET, RangeSlider, RangeSliderLayout, RangeSliderStyle,
 };
 use ctk::{Border, FocusRing, InlineEditorGeometry, Interaction, PaintCtx, SliderCatalog};
-use ctk_scene::{Color, Radii, Rect, TextAlign, TextTruncate, TransformId};
-use layer_ui::{NumericControl, NumericOperation, PANEL_CONTROL_METRICS};
+use ctk_scene::{Color, Radii, Rect, TextAlign, TextMeasureRequest, TextStyle, TextTruncate, TransformId};
+use layer_ui::{NumericControl, NumericKind, NumericOperation, PANEL_CONTROL_METRICS, ToolSetting, tool_setting_icon};
+use super::controls::{ToolNumberStyle, paint_toolbar_option_compact_number, paint_toolbar_option_slider, toolbar_option_numeric_layout};
 
 use crate::theme::{CapyClass, CapySlider, CapyTheme};
 
@@ -79,19 +80,36 @@ pub enum NumberRowMode {
     Slider { fill: f32, thumb_transform: TransformId },
     Dial { degrees: f64 },
     Number,
+    Compact { icon: &'static str },
+    Toolbar { thumb: TransformId },
+}
+
+impl NumberRowMode {
+    pub fn for_setting(style: ToolNumberStyle, setting: &ToolSetting, fill: f32, value: f32, thumb: TransformId) -> Self {
+        match style {
+            ToolNumberStyle::Compact { .. } => Self::Compact { icon: tool_setting_icon(setting.id) },
+            ToolNumberStyle::Toolbar { .. } => Self::Toolbar { thumb },
+            ToolNumberStyle::Panel => match setting.numeric.kind {
+                NumericKind::Slider => Self::Slider { fill, thumb_transform: thumb },
+                NumericKind::Dial => Self::Dial { degrees: f64::from(value) * setting.numeric.scale },
+                NumericKind::Number => Self::Number,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NumberRowLayout {
     pub label_rect: Rect,
     pub readout_rect: Rect,
+    pub hit_rect: Rect,
     pub track_rect: Option<Rect>,
     pub dial_rect: Option<Rect>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct NumberRow<'a> {
-    pub rect: Rect,
+    pub layout: NumberRowLayout,
     pub label: &'a str,
     pub readout: &'a str,
     pub mode: NumberRowMode,
@@ -127,8 +145,9 @@ pub fn paint_numeric_readout<T, O>(
     }.paint(ctx, theme);
 }
 
-impl NumberRow<'_> {
-    pub fn layout(rect: Rect, theme: &CapyTheme, is_slider: bool, is_dial: bool) -> NumberRowLayout {
+impl NumberRowLayout {
+    fn panel(rect: Rect, theme: &CapyTheme, kind: NumericKind, natural: f32) -> NumberRowLayout {
+        let (is_slider, is_dial) = (kind == NumericKind::Slider, kind == NumericKind::Dial);
         let m = &theme.metrics;
         let header_h = NUMBER_HEADER_HEIGHT.min(rect.height);
         let wide = rect.width >= WIDE_ROW_MIN_WIDTH;
@@ -137,7 +156,7 @@ impl NumberRow<'_> {
         } else {
             (rect.width * 0.42).clamp(READOUT_MIN_WIDTH.min(rect.width * 0.5), NUMBER_TRACK_RIGHT_INSET)
         };
-        let readout_w = (readout_col - READOUT_GAP).max(READOUT_MIN_WIDTH.min(readout_col));
+        let readout_w = natural.ceil().min((rect.width - READOUT_GAP).max(0.0));
         let dial_reserve = if is_dial { NUMBER_DIAL_SIZE + m.spacing.sm } else { 0.0 };
         let label_h = m.typography.body.line_height.min(header_h);
         let label_y = if is_slider {
@@ -175,22 +194,60 @@ impl NumberRow<'_> {
         });
         NumberRowLayout {
             label_rect: Rect::new(rect.x, label_y, label_w, label_h),
-            readout_rect,
-            track_rect,
-            dial_rect,
+            readout_rect, track_rect, dial_rect,
+            hit_rect: track_rect.map_or(rect, |tr| {
+                let top = tr.y - m.spacing.md;
+                Rect::new(rect.x, top, (readout_rect.x - rect.x).max(tr.width), rect.max_y() - top)
+            }),
         }
     }
 
+    pub fn for_setting<T, O>(
+        ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, style: ToolNumberStyle, rect: Rect,
+        setting: &ToolSetting, readout: Option<&str>, state: Interaction,
+    ) -> Self {
+        match style {
+            ToolNumberStyle::Panel => {
+                let width = readout.map_or(68.0, |text| {
+                    let font = theme.metrics.typography.body;
+                    let style = TextStyle::new(font.size).with_weight(font.weight).with_tabular_nums(true);
+                    ctx.measure_styled_text(TextMeasureRequest::new(text, style)).width + 2.0 * READOUT_PAD_X
+                });
+                Self::panel(rect, theme, setting.numeric.kind, width)
+            }
+            ToolNumberStyle::Compact { .. } => Self { label_rect: Rect::ZERO, readout_rect: rect, track_rect: Some(rect), hit_rect: rect, dial_rect: None },
+            ToolNumberStyle::Toolbar { text } => {
+                let m = &theme.metrics;
+                let style = theme.slider_style(CapySlider::ToolbarOption, ctx.tone, state);
+                let (lw, track) = toolbar_option_numeric_layout(rect, &setting.label, text, style.track_height, m.spacing.sm);
+                let line = |x, w, h| Rect::new(x, rect.y + (rect.height - h) * 0.5, w, h);
+                Self { label_rect: line(rect.x + m.spacing.xs, lw, style.label_text.line_height),
+                    readout_rect: line(track.max_x() + m.spacing.sm, 36.0, style.readout_text.line_height),
+                    track_rect: Some(track), hit_rect: Rect::new(track.x, rect.y, track.width, rect.height), dial_rect: None }
+            }
+        }
+    }
+}
+
+impl NumberRow<'_> {
     pub fn paint<T, O>(
-        &self,
-        ctx: &mut PaintCtx<'_, T, O>,
-        theme: &CapyTheme,
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
     ) -> NumberRowLayout {
-        let (is_slider, is_dial) = (
-            matches!(self.mode, NumberRowMode::Slider { .. }),
-            matches!(self.mode, NumberRowMode::Dial { .. }),
-        );
-        let layout = Self::layout(self.rect, theme, is_slider, is_dial);
+        let layout = self.layout;
+        match self.mode {
+            NumberRowMode::Compact { icon } => paint_toolbar_option_compact_number(ctx, theme, layout.hit_rect, icon, self.readout, self.row_state),
+            NumberRowMode::Toolbar { thumb } => paint_toolbar_option_slider(ctx, theme, &layout, self.label, self.readout, thumb, self.row_state),
+            _ => return self.paint_panel(ctx, theme),
+        }
+        if self.editor.is_some() || self.readout_state.is_focus_visible() {
+            let text = if self.editor.is_some() { self.readout } else { "" };
+            paint_numeric_readout(ctx, theme, layout.readout_rect, text, self.readout_state, self.editor, self.invalid);
+        }
+        layout
+    }
+
+    fn paint_panel<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme) -> NumberRowLayout {
+        let layout = self.layout;
         let (m, c) = (&theme.metrics, &theme.palette);
         let disabled = self.row_state.contains(Interaction::DISABLED);
         let text_color = if disabled { c.secondary_text.with_alpha(0.45) } else { c.text };
@@ -206,7 +263,7 @@ impl NumberRow<'_> {
         match self.mode {
             NumberRowMode::Slider { fill, thumb_transform } => {
                 if let Some(track) = layout.track_rect {
-                    let style = theme.slider_style(CapySlider::Labeled, ctx.tone, self.row_state);
+                    let style = theme.slider_style(CapySlider::Labeled, ctx.tone, self.row_state.with(Interaction::HOVER | Interaction::PRESSED, false));
                     let radii = Radii::uniform(track.height * 0.5);
                     ctx.declare(track)
                         .radii(radii)
@@ -266,6 +323,7 @@ impl NumberRow<'_> {
                 }
             }
             NumberRowMode::Number => {}
+            NumberRowMode::Compact { .. } | NumberRowMode::Toolbar { .. } => unreachable!(),
         }
 
         layout
@@ -444,7 +502,7 @@ mod tests {
         let rect = Rect::new(94.0, 376.0, 226.0, NUMBER_ROW_HEIGHT);
         let (layout, cmds) = capture([400.0, 500.0], |ctx| {
             NumberRow {
-                rect,
+                layout: NumberRowLayout::panel(rect, &theme, NumericKind::Slider, 52.0),
                 label: "Size",
                 readout: "24 px",
                 mode: NumberRowMode::Slider { fill: 0.5, thumb_transform: TransformId::ROOT },
@@ -480,7 +538,7 @@ mod tests {
         let theme = CapyTheme::dark_default();
         let ((dial_layout, range, vrange), _) = capture([300.0, 200.0], |ctx| {
             let dial_layout = NumberRow {
-                rect: Rect::new(8.0, 8.0, 226.0, NUMBER_ROW_HEIGHT),
+                layout: NumberRowLayout::panel(Rect::new(8.0, 8.0, 226.0, NUMBER_ROW_HEIGHT), &theme, NumericKind::Dial, 52.0),
                 label: "Angle",
                 readout: "90°",
                 mode: NumberRowMode::Dial { degrees: 90.0 },

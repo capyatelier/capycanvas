@@ -82,6 +82,16 @@ pub struct PaintCtx<'a, T = (), O = ()> {
     last_control_key: Option<(u64, u8)>,
 }
 
+#[derive(Clone, Copy)]
+pub enum MountedFocus { Button, Numeric, NumericText, Text }
+
+impl MountedFocus {
+    pub fn register<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, hit: crate::LocalHit, node: NodeId) {
+        ctx.register_focus_owned(FocusEntry { node, mount: hit.mount, part_key: hit.part_key, scope: crate::FocusScopeId::ROOT,
+            takes_text: matches!(self, Self::Text | Self::NumericText), takes_space: matches!(self, Self::Text | Self::Button) }, owner);
+    }
+}
+
 pub struct MountedButton {
     pub hit: crate::LocalHit,
     pub node: NodeId,
@@ -100,8 +110,7 @@ impl MountedButton {
     {
         ctx.hit_unconditional_cursor(rect, self.cursor, self.hit);
         if self.enabled {
-            ctx.register_focus_owned(FocusEntry { node: self.node, mount: self.hit.mount, part_key: self.hit.part_key,
-                scope: crate::FocusScopeId::ROOT, takes_text: false, takes_space: true }, owner);
+            MountedFocus::Button.register(ctx, owner, self.hit, self.node);
         }
         let state = ctx.interaction_for_owned(&owner, &self.hit, Some(self.node));
         if !ctx.declares_a11y() { return state; }
@@ -174,6 +183,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
                 .with_line_height(Some(style.line_height / style.size.max(1.0))),
         )
         .with_max_width(max_width);
+        self.measure_styled_text(req)
+    }
+
+    pub fn measure_styled_text(&self, req: TextMeasureRequest<'_>) -> Size {
         match self.measurer {
             Some(cell) => cell.borrow_mut().measure(req),
             None => with_shared_measurer(|m| m.measure(req)),

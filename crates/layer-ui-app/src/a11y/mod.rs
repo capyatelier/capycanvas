@@ -1,32 +1,23 @@
 pub(crate) mod canvas; pub(crate) mod panels; pub(crate) mod popups;
 
 use accesskit::{ActionRequest, Node, NodeId, Role, TreeUpdate};
-use ctk::a11y::{TreeBuilder, keyed_node, slugify_camel, viewport_ak_rect};
-pub(crate) use ctk::a11y::{label_node, labeled_tab, union_non_empty};
+use ctk::a11y::{TreeBuilder, keyed_node, viewport_ak_rect};
+pub(crate) use ctk::a11y::{label_node, labeled_tab};
 use ctk::{MountId, Update};
-use layer_ui::{CommandId, Panel, UiAction};
+use layer_ui::{Panel, UiAction};
 use crate::{hit::ComponentKey, host::{HostState, UiEventOutcome, WorkspaceHost}, panels::AppIntent};
 
-pub const ROOT_NODE_ID: NodeId = NodeId(1); pub const HEADER_NODE_ID: NodeId = NodeId(2);
-pub const ZEN_NODE_ID: NodeId = NodeId(3); pub const WINDOW_MINIMIZE_NODE_ID: NodeId = NodeId(4);
-pub const WINDOW_MAXIMIZE_NODE_ID: NodeId = NodeId(5); pub const WINDOW_CLOSE_NODE_ID: NodeId = NodeId(6);
-pub const DRAWING_WORKSPACE_ROOT_NODE_ID: NodeId = NodeId(7);
+pub use layer_ui_kit::components::header::ids::*;
 pub const DRAWING_CANVAS_NODE_ID: NodeId = NodeId(8);
-pub const WORKSPACE_CONTAINER_NODE_ID: NodeId = NodeId(9);
+
 pub const CANVAS_VIEW_INFO_NODE_ID: NodeId = NodeId(10); pub const CANVAS_CAMERA_NODE_ID: NodeId = NodeId(11);
-pub const DRAWING_TABS_NODE_ID: NodeId = NodeId(12); pub const CANVAS_ACTION_BAR_NODE_ID: NodeId = NodeId(13);
-pub const CANVAS_NOTICE_NODE_ID: NodeId = NodeId(14); pub const CANVAS_NOTICE_TEXT_NODE_ID: NodeId = NodeId(15);
-pub const CANVAS_STATUS_NODE_ID: NodeId = NodeId(16); pub const COMMAND_BAR_NODE_ID: NodeId = NodeId(17);
-pub const COMMAND_SEARCH_NODE_ID: NodeId = NodeId(18); pub const COMMAND_SEARCH_RUN_NODE_ID: NodeId = NodeId(19);
-pub const COMMAND_SEARCH_CLOSE_NODE_ID: NodeId = NodeId(20);
-pub const COMMAND_RESULTS_NODE_ID: NodeId = NodeId(21);
+
 pub const NAVIGATOR_OVERVIEW_NODE_ID: NodeId = NodeId(22); pub const LAYER_NEW_NODE_ID: NodeId = NodeId(23);
 pub const LAYER_DELETE_NODE_ID: NodeId = NodeId(24); pub const TOOL_DRAWER_NODE_ID: NodeId = NodeId(25);
 pub const LAYER_BLEND_NODE_ID: NodeId = NodeId(26);
 
-pub const HEADER_MENU_BASE: u64 = 100; pub const DRAWING_TAB_BASE: u64 = 200;
-pub const WORKSPACE_SWITCH_BASE: u64 = 300; pub const COMMAND_RESULT_BASE: u64 = 400;
-pub const CANVAS_BAR_ITEM_BASE: u64 = 600; pub const PANEL_GROUP_BASE: u64 = 1_000;
+pub const WORKSPACE_SWITCH_BASE: u64 = 300;
+pub const PANEL_GROUP_BASE: u64 = 1_000;
 pub const GROUP_GRIP_BASE: u64 = 5_000; pub const PANEL_TABLIST_OFFSET: u64 = 10_000;
 pub const DIVIDER_BASE: u64 = 15_000; pub const COLUMN_DRAWER_BASE: u64 = 18_000;
 pub const COLUMN_ICON_BASE: u64 = 19_000; pub const PANEL_TAB_BASE: u64 = 20_000;
@@ -41,16 +32,9 @@ pub const CURVE_PLOT_BASE: u64 = 52_000; pub const TOOL_GROUP_BASE: u64 = 55_000
 pub const BRUSHES_LIST_NODE_ID: NodeId = NodeId(60_000); pub const BRUSH_ROW_BASE: u64 = 60_100;
 pub const TOOLBAR_TILE_BASE: u64 = 65_000; pub const POPUP_MENU_NODE_ID: NodeId = NodeId(70_000);
 pub const POPUP_ITEM_BASE: u64 = 70_100; pub const TOOLTIP_NODE_ID: NodeId = NodeId(79_000);
-pub const CLOSE_CONFIRM_DIALOG_NODE_ID: NodeId = NodeId(80_000);
-pub const CLOSE_CONFIRM_CANCEL_NODE_ID: NodeId = NodeId(80_001);
-pub const CLOSE_CONFIRM_DISCARD_NODE_ID: NodeId = NodeId(80_002);
-pub const CLOSE_CONFIRM_SAVE_NODE_ID: NodeId = NodeId(80_003);
-pub const WORKSPACE_CLOSE_DIALOG_NODE_ID: NodeId = NodeId(80_100);
-pub const WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID: NodeId = NodeId(80_101);
-pub const WORKSPACE_CLOSE_DISCARD_NODE_ID: NodeId = NodeId(80_102);
+
 pub const HOST_ALERT_NODE_ID: NodeId = NodeId(80_200);
 
-pub fn drawing_tab_node_id(id: &str) -> NodeId { keyed_node(DRAWING_TAB_BASE, id) }
 pub fn slider_node_id(panel: Panel, id: &crate::SliderId) -> NodeId { keyed_node(SLIDER_BASE, (panel, id)) }
 pub fn slider_input_node_id(panel: Panel, id: &crate::SliderId) -> NodeId { keyed_node(SLIDER_INPUT_BASE, (panel, id)) }
 pub fn toolbar_tile_node_id(panel: Panel, tile_id: u32) -> NodeId { keyed_node(TOOLBAR_TILE_BASE, (panel, tile_id)) }
@@ -61,9 +45,8 @@ pub fn layer_name_node_id(mount: MountId, doc: Option<&str>, id: u64) -> NodeId 
 pub fn layer_selection_node_id(mount: MountId, doc: Option<&str>, id: u64) -> NodeId { keyed_node(LAYER_SELECTION_BASE, (mount, doc, id)) }
 pub fn layer_visibility_node_id(mount: MountId, doc: Option<&str>, id: u64) -> NodeId { keyed_node(LAYER_VISIBILITY_BASE, (mount, doc, id)) }
 
-pub(crate) fn command_id_slug(command: CommandId) -> String { slugify_camel(&format!("{command:?}")) }
 pub(crate) fn panel_slug(panel: Panel) -> String { String::from(panel) }
-pub(crate) fn action_update(action: UiAction) -> Update<AppIntent> { Update::intent(AppIntent::Ui(action)) }
+pub(crate) fn action_update(action: UiAction) -> Update<AppIntent> { Update::intent(AppIntent::from(action)) }
 
 pub(crate) fn new_tree_builder(state: &HostState) -> (TreeBuilder<ComponentKey>, Node) {
     let (loc, vp_rect) = (state.localizer(), viewport_ak_rect(state.last_viewport));

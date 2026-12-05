@@ -6,10 +6,16 @@ use crate::interaction::{TouchGesture, TouchGestures};
 pub(crate) struct ColorHistories {
     artwork: ColorHistory,
     mask: ColorHistory,
-    contact: Option<(bool, ColorState)>,
+    contact: Option<ColorHistoryContact>,
     touches: TouchGestures,
     surface: u64,
     claimed: bool,
+}
+
+struct ColorHistoryContact {
+    mask: bool,
+    start: ColorState,
+    scope: Option<ColorContactScope>,
 }
 
 pub(super) fn paint_edit(action: &UiAction) -> Option<bool> {
@@ -43,7 +49,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let ColorHistories { artwork, mask: masks, contact, .. } = &mut self.color_history;
         let history = if mask { masks } else { artwork };
-        let mut start = contact.as_mut().filter(|(started, _)| *started == mask).map(|(_, start)| start);
+        let mut start = contact.as_mut().filter(|contact| contact.mask == mask).map(|contact| &mut contact.start);
         if swapped {
             before.swap(0, 1);
             history.swap();
@@ -56,6 +62,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     pub(super) fn forget_mask_paint_history(&mut self) {
+        if self.color_history.contact.as_ref().is_some_and(|contact| contact.mask) { self.color_history.contact = None; }
         self.color_history.mask = ColorHistory::default();
     }
     pub(super) fn forget_paint_history(&mut self) {
@@ -78,19 +85,31 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.apply_brush()?;
         Ok((regions::BRUSH, false))
     }
+    pub(super) fn end_scoped_color_contact(&mut self) {
+        if self.color_history.contact.as_ref().is_some_and(|contact| contact.scope.is_some()) { self.end_color_contact(); }
+    }
+    pub(super) fn retire_stale_scoped_color_contact(&mut self) -> u32 {
+        let scope = self.color_history.contact.as_ref().and_then(|contact| contact.scope);
+        if let Some(scope) = scope.filter(|scope| !scope.matches(self.color_edit_context())) {
+            self.commit_color_contact(Some(scope))
+        } else { 0 }
+    }
     pub(super) fn end_color_contact(&mut self) -> bool {
         let mask = self.paint_mask();
-        if let Some((started, start)) = self.color_history.contact.take()
-            && started == mask
+        let context = self.color_edit_context();
+        if let Some(contact) = self.color_history.contact.take()
+            && contact.mask == mask
+            && contact.scope.is_none_or(|scope| scope.same_paint_target(context))
         {
             let (history, colors) = self.paints(mask);
-            history.record(start.remembered_paints(), colors);
+            history.record(contact.start.remembered_paints(), colors);
             true
         } else {
             false
         }
     }
-    pub(super) fn commit_color_contact(&mut self) -> u32 {
+    pub(super) fn commit_color_contact(&mut self, scope: Option<ColorContactScope>) -> u32 {
+        if !self.color_history.contact.as_ref().is_some_and(|contact| contact.scope == scope) { return 0; }
         let before = self.paint_history_capabilities();
         if self.end_color_contact() && self.paint_history_capabilities() != before { regions::BRUSH } else { 0 }
     }
@@ -104,16 +123,25 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.paint_restored(mask)
     }
     pub(super) fn color_contact(&mut self, phase: ContactPhase) -> Result<(u32, bool), String> {
+        self.color_contact_owned(phase, None)
+    }
+    fn color_contact_owned(&mut self, phase: ContactPhase, scope: Option<ColorContactScope>) -> Result<(u32, bool), String> {
+        if phase != ContactPhase::Down && !self.color_history.contact.as_ref().is_some_and(|c| c.scope == scope) {
+            return Ok((0, false));
+        }
         let mask = self.paint_mask();
         match phase {
             ContactPhase::Down => {
-                self.color_history.contact = Some((mask, self.paints(mask).1.clone()));
+                if scope.is_some() || self.color_history.contact.as_ref().is_some_and(|c| c.scope.is_some()) {
+                    self.end_color_contact();
+                }
+                self.color_history.contact = Some(ColorHistoryContact { mask, start: self.paints(mask).1.clone(), scope });
                 Ok((0, false))
             }
             ContactPhase::Move => Ok((0, false)),
-            ContactPhase::Up => Ok((self.commit_color_contact(), false)),
+            ContactPhase::Up => Ok((self.commit_color_contact(scope), false)),
             ContactPhase::Cancel => {
-                let Some((started, start)) = self.color_history.contact.take() else { return Ok((0, false)) };
+                let Some(ColorHistoryContact { mask: started, start, .. }) = self.color_history.contact.take() else { return Ok((0, false)) };
                 let colors = self.paints(mask).1;
                 if started != mask || *colors == start || start.rgb_space() != colors.rgb_space() || start.hdr_depth() != colors.hdr_depth() {
                     return Ok((0, false));
@@ -121,6 +149,37 @@ impl<R: CanvasRenderer> UiSession<R> {
                 *colors = start;
                 self.paint_restored(mask)
             }
+        }
+    }
+
+    pub(super) fn scoped_color_contact(
+        &mut self, scope: ColorContactScope, phase: ContactPhase, action: Option<ColorAction>,
+        apply: impl FnOnce(&mut Self, ColorAction) -> Result<UiChange, String>,
+    ) -> Result<UiChange, String> {
+        let active = self.color_history.contact.as_ref().is_some_and(|contact| contact.scope == Some(scope));
+        if !scope.matches(self.color_edit_context()) {
+            let regions = if active { self.commit_color_contact(Some(scope)) } else { 0 };
+            return Ok(if regions == 0 { UiChange::default() } else { self.changed(regions, false) });
+        }
+        match (phase, action) {
+            (phase @ (ContactPhase::Down | ContactPhase::Move), Some(action))
+                if scope.accepts(&action) && active == (phase == ContactPhase::Move) =>
+            {
+                let retired_bubble = if phase == ContactPhase::Down {
+                    self.color_contact_owned(phase, Some(scope))?;
+                    self.retire_bubble_color_contact()
+                } else { false };
+                let mut result = apply(self, action);
+                if let Ok(change) = &mut result {
+                    if retired_bubble { change.regions |= regions::BUBBLES; }
+                } else if phase == ContactPhase::Down { self.color_history.contact.take(); }
+                result
+            }
+            (phase @ (ContactPhase::Up | ContactPhase::Cancel), None) if active => {
+                let (regions, wake) = self.color_contact_owned(phase, Some(scope))?;
+                Ok(self.changed(regions, wake))
+            }
+            _ => Ok(UiChange::default()),
         }
     }
 

@@ -557,7 +557,7 @@ pub(crate) fn build_scene_inner(
     }
     for op in unmount_out.ops {
         match op {
-            ctk::UpdateOp::Intent(AppIntent::Ui(a)) => actions.push(a),
+            ctk::UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(a))) => actions.push(a),
             ctk::UpdateOp::Effect(e) => effects.push(e),
             _ => {}
         }

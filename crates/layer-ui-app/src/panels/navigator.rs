@@ -33,7 +33,7 @@ pub struct NavigatorPanel {
 }
 
 fn nav_msg(phase: ContactPhase, rect: Rect, pos: [f32; 2]) -> AppIntent {
-    AppIntent::Ui(UiAction::Navigator { phase, position: [pos[0] - rect.x, pos[1] - rect.y], viewport: [rect.width, rect.height] })
+    AppIntent::from(UiAction::Navigator { phase, position: [pos[0] - rect.x, pos[1] - rect.y], viewport: [rect.width, rect.height] })
 }
 
 impl Default for NavigatorPanel { fn default() -> Self { Self::new() } }

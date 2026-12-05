@@ -39,7 +39,7 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
         },
     );
     assert!(r1.consumed);
-    assert_eq!(tr1, crate::CaptureTransition::Started(PointerSource::Touch { id: 1 }));
+    assert_eq!(tr1, crate::CaptureTransition::Started(PointerSource::Touch { id: 1 }, crate::CaptureCursorPolicy::PressedTarget));
     assert!(disp.has_capture());
     assert_eq!(disp.captured_owner(), Some(Owner::PanelA));
 

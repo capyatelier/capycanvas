@@ -6,7 +6,7 @@ use accesskit::{ActionRequest, NodeId};
 use ctk_scene::{CursorIcon, Rect};
 
 use crate::component::{Component, ComponentInput, Components};
-use crate::dispatch::{CaptureTransition, Effect, PointerEvent, PointerPhase, PointerSource};
+use crate::dispatch::{CaptureCursorPolicy, CaptureTransition, Effect, PointerEvent, PointerPhase, PointerSource};
 use crate::epoch::ShellEpochs;
 use crate::focus::FocusScopeKind;
 use crate::glass::GlassOwnership;
@@ -25,8 +25,8 @@ use crate::window_chrome::{
 };
 
 #[derive(Debug)]
-pub struct WindowOutcome<Msg> {
-    pub ops: Vec<UpdateOp<Msg>>,
+pub struct EventOutcome<Op> {
+    pub ops: Vec<Op>,
     pub needs_rebuild: bool,
     pub glass_changed: bool,
     pub popup_changed: bool,
@@ -36,7 +36,9 @@ pub struct WindowOutcome<Msg> {
     pub consumed: bool,
 }
 
-impl<Msg> Default for WindowOutcome<Msg> {
+pub type WindowOutcome<Msg> = EventOutcome<UpdateOp<Msg>>;
+
+impl<Op> Default for EventOutcome<Op> {
     fn default() -> Self {
         Self {
             ops: Vec::new(),
@@ -48,6 +50,18 @@ impl<Msg> Default for WindowOutcome<Msg> {
             cursor_changed: false,
             consumed: false,
         }
+    }
+}
+
+impl<Op> EventOutcome<Op> {
+    pub fn merge_changes<Other>(&mut self, other: &EventOutcome<Other>) {
+        self.needs_rebuild |= other.needs_rebuild;
+        self.glass_changed |= other.glass_changed;
+        self.popup_changed |= other.popup_changed;
+        self.ime_changed |= other.ime_changed;
+        self.a11y_changed |= other.a11y_changed;
+        self.cursor_changed |= other.cursor_changed;
+        self.consumed |= other.consumed;
     }
 }
 
@@ -112,6 +126,9 @@ struct HoverSample {
     modifiers: KeyModifiers,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureCursor { Fixed(CursorIcon), UnderPointer(PointerSource) }
+
 pub struct WindowShell<PK, PM, G, T, O> {
     pub hits: std::sync::Arc<OwnedHits<T, O>>,
     pub glass: GlassOwnership<G>,
@@ -125,7 +142,7 @@ pub struct WindowShell<PK, PM, G, T, O> {
     pub pending_full_redraw: bool,
     canvas_cursor_hint: CursorIcon,
     hovered_cursor: Option<CursorIcon>,
-    capture_cursor: Option<CursorIcon>,
+    capture_cursor: Option<CaptureCursor>,
     hover_sample: Option<HoverSample>,
     last_tooltip_key: Option<(T, u64)>,
     header_key: O,
@@ -217,7 +234,8 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         if self.popups.top_menu().is_some() {
             return self.hovered_cursor.unwrap_or(CursorIcon::Default);
         }
-        resolve_cursor(None, self.capture_cursor, self.hovered_cursor, self.canvas_cursor_hint)
+        let captured = if let Some(CaptureCursor::Fixed(cursor)) = self.capture_cursor { Some(cursor) } else { None };
+        resolve_cursor(None, captured, self.hovered_cursor, self.canvas_cursor_hint)
     }
 
     pub fn set_canvas_cursor_hint(&mut self, cursor: CursorIcon) -> bool {
@@ -230,6 +248,10 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     }
 
     pub fn set_capture_cursor(&mut self, cursor: Option<CursorIcon>) -> bool {
+        self.set_capture_cursor_mode(cursor.map(CaptureCursor::Fixed))
+    }
+
+    fn set_capture_cursor_mode(&mut self, cursor: Option<CaptureCursor>) -> bool {
         if self.capture_cursor == cursor {
             return false;
         }
@@ -264,8 +286,12 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         G: Copy + Eq + Hash,
     {
         match transition {
-            CaptureTransition::Started(_) => {
-                if self.set_capture_cursor(down_cursor.or(self.hovered_cursor)) {
+            CaptureTransition::Started(source, policy) => {
+                let cursor = match policy {
+                    CaptureCursorPolicy::UnderPointer if allows_hover(source) => Some(CaptureCursor::UnderPointer(source)),
+                    _ => down_cursor.or(self.hovered_cursor).map(CaptureCursor::Fixed),
+                };
+                if self.set_capture_cursor_mode(cursor) {
                     out.cursor_changed = true;
                 }
             }
@@ -510,8 +536,12 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         let pt = effective_pos.filter(|_| !menu_open && !has_active_drag && self.capture_cursor.is_none());
         let next = pt.and_then(|p| hits.hit_test_owned_scrolled(p, scrolls));
         if !menu_open {
-            let cursor = pt.and_then(|p| hits.cursor_at(p, scrolls));
-            self.set_hovered_cursor(cursor);
+            match self.capture_cursor {
+                Some(CaptureCursor::UnderPointer(owner)) if source.is_none_or(|s| owner.matches_continuation(s)) =>
+                    { self.set_hovered_cursor(effective_pos.and_then(|p| hits.cursor_at(p, scrolls))); }
+                Some(CaptureCursor::UnderPointer(_)) => {}
+                _ => { self.set_hovered_cursor(pt.and_then(|p| hits.cursor_at(p, scrolls))); }
+            }
             components.route_hover(next.as_ref().map(|(_, owner, target, _)| (owner.clone(), (**target).clone())));
         } else {
             components.clear_hover_if(|k, _| k != &self.popup_key);
@@ -889,12 +919,19 @@ where
             ),
         )
     };
+    let (source, phase, pos) = (event.source, event.phase, event.pos);
     let (upd, transition) = {
         let mut ctx = make_ctx(state, scrolls);
         components.route_pointer_with_hit_tracked(&mut ctx, event, hit_for_event)
     };
     let shell = state.as_mut();
+    let follow = matches!(shell.capture_cursor, Some(CaptureCursor::UnderPointer(owner)) if owner.matches_continuation(source));
     shell.apply_capture_transition(transition, down_cursor, &mut out);
+    if matches!(transition, CaptureTransition::Started(_, CaptureCursorPolicy::UnderPointer)) {
+        shell.set_hovered_cursor(down_cursor);
+    } else if follow && matches!(phase, PointerPhase::Move | PointerPhase::Up) {
+        shell.set_hovered_cursor(hits.cursor_at(pos, scrolls));
+    }
     if cancelled_hover {
         shell.set_hovered_cursor(None);
         components.route_hover(None);
@@ -955,6 +992,8 @@ pub fn dispatch_component_input<C, S, PK, PM, G>(
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
+    C::Target: Clone + PartialEq + Hash,
+    G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
     let before = state.as_mut().epochs;
@@ -963,6 +1002,12 @@ where
         let mut ctx = make_ctx(state, scrolls);
         components.route_input(target_key, &mut ctx, hit, rect, input)
     };
+    if upd.capture == crate::dispatch::CaptureAction::Release && components.captured_owner().as_ref() == Some(target_key) {
+        let previous = components.interaction_snapshot();
+        let transition = components.release_capture();
+        state.as_mut().apply_capture_transition(transition, None, &mut out);
+        state.as_mut().invalidate_pointer_paint(components, &previous, &mut out);
+    }
     state.as_mut().apply_update(components, upd, &mut out);
     out.observe_input_epochs(before, state.as_mut().epochs);
     out
@@ -997,8 +1042,9 @@ where
         state.as_mut().apply_update(components, upd, &mut out);
     }
     out.observe_input_epochs(before, state.as_mut().epochs);
-    out.a11y_changed |= out.has_intents();
-    out.needs_rebuild |= out.has_intents() || out.last_focus().is_some_and(|node| {
+    let invokes = out.ops.iter().any(|op| matches!(op, UpdateOp::Intent(_) | UpdateOp::WindowCommand(_)));
+    out.a11y_changed |= invokes;
+    out.needs_rebuild |= invokes || out.last_focus().is_some_and(|node| {
         components.render_owner_of(node).is_some_and(|owner| components.owner_uses_interaction(&owner))
     });
     out

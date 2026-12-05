@@ -1,18 +1,23 @@
+pub mod ids;
+pub mod mounted;
+pub mod overlays;
+
 use std::sync::Arc;
 use ctk::{
     Border, ButtonCatalog, FocusRing, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog,
     TypeStyle, fit_strip, hash_key, with_shared_measurer, strip_natural_width,
-    WindowChromeState, WindowCapabilities, TiledEdges, WindowControlLabels, WindowControlMetrics,
+    WindowChromeState, WindowControlLabels, WindowControlMetrics,
     WindowControlButton, WindowControlOrder, WINDOW_CONTROL_SPACING,
 };
 use ctk_scene::{
     Color, CursorIcon, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest,
     TextStyle, TextTruncate,
 };
-use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, UiSnapshot, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, UiAction, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement, tab_drag_moves_window};
+use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement, tab_drag_moves_window};
 
 use crate::components::surface::GlassState;
 use crate::metrics::header::{WORKSPACE_ITEM_MAX_WIDTH, WINDOW_CONTROL_ICON_SMALL, WINDOW_CONTROL_ICON_MEDIUM, WINDOW_CONTROL_ICON_LARGE};
+#[cfg(test)]
 use crate::CAPY_METRICS;
 use crate::theme::{CapyButton, CapyMetrics, CapySurface, CapyTabBar, CapyTheme, rect_to_bounds};
 
@@ -43,69 +48,51 @@ pub fn window_control_buttons(
     size: HeaderSize, viewport_width: f32, chrome: WindowChromeState,
 ) -> Vec<(WindowControlButton, Rect)> { window_control_metrics(size).buttons(viewport_width, chrome) }
 
-fn single_document_title(snap: &UiSnapshot) -> String {
-    let fallback = snap.settings.localization.text(MessageId::DOCUMENTS_UNTITLED);
-    let entry = snap.document.tabs.iter().find(|t| t.active).or_else(|| snap.document.tabs.first());
-    format_single_document_title(entry, fallback.as_ref())
+pub struct HeaderModel<'a> {
+    pub header: &'a layer_ui::HeaderLayout,
+    pub loc: &'a Arc<Localizer>,
+    pub tabs: &'a [layer_ui::DocumentTab],
+    pub workspaces: &'a [layer_ui::WorkspaceChoice],
+    pub platform: layer_ui::Platform,
+    pub insets: [f32; 3],
+    pub fullscreen: bool,
+    pub editing: bool,
+    pub has_options: bool,
 }
 
-pub fn resolve_header_geometry(snapshot: &UiSnapshot, viewport_width: f32) -> HeaderGeometry {
-    resolve_header_geometry_with_metrics(snapshot, viewport_width, &CAPY_METRICS)
-}
-pub fn resolve_header_geometry_with_metrics(
-    snapshot: &UiSnapshot, viewport_width: f32, metrics: &CapyMetrics,
-) -> HeaderGeometry {
-    let chrome = WindowChromeState::from_flags(
-        false, snapshot.layout.fullscreen, TiledEdges::default(), WindowCapabilities::default(),
-    );
-    resolve_header_geometry_with_chrome(snapshot, viewport_width, chrome, metrics)
-}
-pub fn resolve_header_geometry_with_chrome(
-    snapshot: &UiSnapshot, viewport_width: f32, chrome: WindowChromeState, m: &CapyMetrics,
-) -> HeaderGeometry {
-    resolve_header_geometry_with_status(snapshot, viewport_width, chrome, m, None)
-}
-pub fn resolve_header_geometry_with_status(
-    snapshot: &UiSnapshot, viewport_width: f32, chrome: WindowChromeState, m: &CapyMetrics,
-    status: Option<&SystemStatus>,
-) -> HeaderGeometry {
-    resolve_header_geometry_with_order(snapshot, viewport_width, chrome, m, status, WindowControlOrder::default())
-}
-
-pub fn resolve_header_geometry_with_order(
-    snapshot: &UiSnapshot, viewport_width: f32, chrome: WindowChromeState, m: &CapyMetrics,
-    status: Option<&SystemStatus>, order: WindowControlOrder,
-) -> HeaderGeometry {
-    use HeaderItem as I;
-    let layout = &snapshot.layout.workspace.layout;
-    let projected = layout.header.projected_for(snapshot.settings.platform);
-    let (size, loc) = (projected.size, &snapshot.settings.localization);
-    let (fullscreen, editing, docs) = (chrome.fullscreen || snapshot.layout.fullscreen, snapshot.customization.header_editing, snapshot.document.tabs.len().max(1));
-    let title = single_document_title(snapshot);
-    let menus_w = strip_natural_width(
-        m.header_menu_bar_pad, m.header_menu_bar_gap, size.tile(),
-        ApplicationMenu::ALL.iter().map(|am| header_menu_item_width(am.localized_label(loc).as_ref(), m)),
-    );
-    let sw = &snapshot.layout.workspace_switcher;
-    let ws_w = header_workspace_switcher_width(sw.iter().map(|c| header_workspace_item_width(&c.name, m)), snapshot.workspace_switcher_options.is_some(), m);
-    let clock_w = if !fullscreen && !editing { 0.0 }
-        else if let Some(t) = status.and_then(|st| st.clock_text.as_deref()) { header_clock_measured_width(t, m) }
-        else if status.is_some() && !editing { 0.0 }
-        else { m.header_clock_width };
-    let battery_w = if (!fullscreen && !editing) || (status.is_some_and(|st| st.battery.is_none()) && !editing) { 0.0 }
-        else { size.tile() };
-    let item_metrics: Vec<HeaderMetric> = projected.entries().map(|entry| HeaderMetric {
-        id: entry.id,
-        width: match entry.item {
-            I::MenuLabels => menus_w, I::Workspaces => ws_w,
-            I::DocumentTitle if docs > 1 => HEADER_MULTI_TAB_BASE_WIDTH,
-            I::DocumentTitle => header_single_title_width(&title, m),
-            I::Clock => clock_w, I::Battery => battery_w, _ => size.tile(),
-        },
-    }).collect();
-    let native = window_control_metrics(size).insets_for(chrome, order);
-    let insets = std::array::from_fn(|i| layout.titlebar_insets[i].max(native[i]));
-    projected.resolve_documents(viewport_width, insets, &item_metrics, editing, docs)
+impl HeaderModel<'_> {
+    pub fn resolve(&self, viewport_width: f32, chrome: WindowChromeState, m: &CapyMetrics,
+        status: Option<&SystemStatus>, order: WindowControlOrder,
+    ) -> HeaderGeometry {
+        use HeaderItem as I;
+        let projected = self.header.projected_for(self.platform);
+        let (size, loc) = (projected.size, self.loc);
+        let (fullscreen, editing, docs) = (chrome.fullscreen || self.fullscreen, self.editing, self.tabs.len().max(1));
+        let active_tab = layer_ui::DocumentTab::active_or_first(self.tabs);
+        let menus_w = strip_natural_width(
+            m.header_menu_bar_pad, m.header_menu_bar_gap, size.tile(),
+            ApplicationMenu::ALL.iter().map(|am| header_menu_item_width(am.localized_label(loc).as_ref(), m)),
+        );
+        let ws_w = header_workspace_switcher_width(self.workspaces.iter().map(|c| header_workspace_item_width(&c.name, m)), self.has_options, m);
+        let clock_w = if !fullscreen && !editing { 0.0 }
+            else if let Some(t) = status.and_then(|st| st.clock_text.as_deref()) { header_clock_measured_width(t, m) }
+            else if status.is_some() && !editing { 0.0 }
+            else { m.header_clock_width };
+        let battery_w = if (!fullscreen && !editing) || (status.is_some_and(|st| st.battery.is_none()) && !editing) { 0.0 }
+            else { size.tile() };
+        let item_metrics: Vec<HeaderMetric> = projected.entries().map(|entry| HeaderMetric {
+            id: entry.id,
+            width: match entry.item {
+                I::MenuLabels => menus_w, I::Workspaces => ws_w,
+                I::DocumentTitle if docs > 1 => HEADER_MULTI_TAB_BASE_WIDTH,
+                I::DocumentTitle => header_single_title_width(&format_single_document_title(active_tab, &loc.text(MessageId::DOCUMENTS_UNTITLED)), m),
+                I::Clock => clock_w, I::Battery => battery_w, _ => size.tile(),
+            },
+        }).collect();
+        let native = window_control_metrics(size).insets_for(chrome, order);
+        let insets = std::array::from_fn(|i| self.insets[i].max(native[i]));
+        projected.resolve_documents(viewport_width, insets, &item_metrics, editing, docs)
+    }
 }
 
 pub const HEADER_MULTI_TAB_BASE_WIDTH: f32 = 180.0;
@@ -227,13 +214,7 @@ pub fn paint_zen_button<T, O>(
     let btn_style = theme.button_style(CapyButton::Header, ctx.tone, state);
     let overlay_target = theme.state_tint(Color::TRANSPARENT, state, 0.10, 0.16);
     let overlay = ctx.transition_fill(overlay_target, btn_style.transition);
-    if overlay.0[3] > 0.0 || btn_style.focus_ring.is_some() {
-        let mut el = ctx.declare(rect).shape(ShapeKind::Circle).radius(radius);
-        if overlay.0[3] > 0.0 {
-            el = el.fill(overlay);
-        }
-        el.focus_ring(btn_style.focus_ring).finish();
-    }
+    ctx.declare(rect).shape(ShapeKind::Circle).radius(radius).fill(overlay).focus_ring(btn_style.focus_ring).finish();
     let icon_size = preferred_icon_size
         .min((rect.width - 2.0).max(theme.metrics.icon.sm))
         .max(theme.metrics.icon.sm);
@@ -245,101 +226,48 @@ pub fn paint_zen_button<T, O>(
     ctx.declare(rect).icon(icon, tint, Some(icon_size)).finish();
 }
 
-pub struct HeaderMenuBarSpec<'a> {
-    pub rect: Rect,
-    pub compact: bool,
-    pub compact_icon: &'static str,
-    pub compact_icon_size: f32,
-    pub labels: &'a [&'a str],
-    pub raw_widths: &'a [f32],
-    pub open_index: Option<usize>,
-    pub compact_open: bool,
+fn header_menu_fill(text: Color, state: Interaction) -> Color {
+    if state.is_disabled() { Color::TRANSPARENT }
+    else if state.is_pressed() || state.is_selected() { text.with_alpha(0.16) }
+    else if state.is_hovered() { text.with_alpha(0.10) }
+    else { Color::TRANSPARENT }
 }
 
-pub fn paint_header_menu_bar<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    spec: &HeaderMenuBarSpec<'_>,
-    mut on_item: impl FnMut(&mut PaintCtx<'_, T, O>, Option<usize>, Rect) -> Interaction,
+fn paint_header_menu_bar<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, compact_icon_size: Option<f32>,
+    loc: &Localizer, open: Option<ApplicationMenu>,
+    mut on_item: impl FnMut(&mut PaintCtx<'_, T, O>, ApplicationMenu, &str, Rect) -> Interaction,
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
-    if spec.compact {
-        let state = on_item(ctx, None, spec.rect).with(Interaction::SELECTED, spec.compact_open);
-        let fill_target = if state.is_disabled() {
-            Color::TRANSPARENT
-        } else if state.is_pressed() || state.is_selected() {
-            c.text.with_alpha(0.16)
-        } else if state.is_hovered() {
-            c.text.with_alpha(0.10)
-        } else {
-            Color::TRANSPARENT
-        };
+    let mut item = |menu, label: &str, r: Rect| {
+        let state = on_item(ctx, menu, label, r).with(Interaction::SELECTED, open == Some(menu));
         let style = theme.button_style(CapyButton::Header, ctx.tone, state);
-        let fill = ctx.transition_fill(fill_target, style.transition);
-        let radius = spec.rect.height * 0.5;
-        if fill.0[3] > 0.0 || style.focus_ring.is_some() {
-            let mut el = ctx.declare(spec.rect).radius(radius);
-            if fill.0[3] > 0.0 {
-                el = el.fill(fill);
-            }
-            el.focus_ring(style.focus_ring).finish();
+        let fill = ctx.transition_fill(header_menu_fill(c.text, state), style.transition);
+        let radius = if compact_icon_size.is_some() { r.height * 0.5 } else { (r.height * 0.5).min(m.radius.control) };
+        ctx.declare(r).radius(radius).fill(fill).focus_ring(style.focus_ring).finish();
+        let fg = if state.is_disabled() { c.text.with_alpha(DISABLED_TOOL_ALPHA) } else { c.text };
+        if let Some(size) = compact_icon_size {
+            let size = size.min(r.height - m.spacing.lg).max(m.icon.sm);
+            ctx.declare(r).icon(m.icons.menu, fg, Some(size)).finish();
+        } else {
+            let width = (r.width - m.spacing.lg * 2.0).max(8.0);
+            let height = m.typography.label.line_height;
+            let text_rect = Rect::new(r.x + (r.width - width) * 0.5, r.y + (r.height - height) * 0.5, width, height);
+            ctx.declare(text_rect).text(label, m.typography.label, fg, TextAlign::Center)
+                .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
         }
-        let icon_sz = spec.compact_icon_size.min(spec.rect.height - m.spacing.lg).max(m.icon.sm);
-        let tint = if state.is_disabled() { c.text.with_alpha(DISABLED_TOOL_ALPHA) } else { c.text };
-        ctx.declare(spec.rect).icon(spec.compact_icon, tint, Some(icon_sz)).finish();
-        return;
+    };
+    if compact_icon_size.is_some() {
+        item(ApplicationMenu::Primary, ApplicationMenu::Primary.localized_label(loc).as_ref(), rect);
+    } else {
+        let height = m.control_height.min(rect.height);
+        let strip = Rect::new(rect.x, rect.y + (rect.height - height) * 0.5, rect.width, height);
+        let labels = ApplicationMenu::ALL.map(|menu| menu.localized_label(loc));
+        let widths = labels.each_ref().map(|label| header_menu_item_width(label, m));
+        fit_strip(strip, m.header_menu_bar_pad, m.header_menu_bar_gap, 24.0, widths, |idx, r| {
+            item(ApplicationMenu::ALL[idx], labels[idx].as_ref(), r);
+        });
     }
-    let item_h = m.control_height.min(spec.rect.height);
-    let strip = Rect::new(
-        spec.rect.x,
-        spec.rect.y + (spec.rect.height - item_h) * 0.5,
-        spec.rect.width,
-        item_h,
-    );
-    let radius = (item_h * 0.5).min(m.radius.control);
-    fit_strip(
-        strip,
-        m.header_menu_bar_pad,
-        m.header_menu_bar_gap,
-        24.0,
-        spec.raw_widths.iter().copied(),
-        |idx, item_rect| {
-            let open = spec.open_index == Some(idx);
-            let state = on_item(ctx, Some(idx), item_rect).with(Interaction::SELECTED, open);
-            let style = theme.button_style(CapyButton::Header, ctx.tone, state);
-            let fill_target = if state.is_disabled() {
-                Color::TRANSPARENT
-            } else if state.is_pressed() || state.is_selected() {
-                c.text.with_alpha(0.16)
-            } else if state.is_hovered() {
-                c.text.with_alpha(0.10)
-            } else {
-                Color::TRANSPARENT
-            };
-            let fill = ctx.transition_fill(fill_target, style.transition);
-            if fill.0[3] > 0.0 || style.focus_ring.is_some() {
-                let mut el = ctx.declare(item_rect).radius(radius);
-                if fill.0[3] > 0.0 {
-                    el = el.fill(fill);
-                }
-                el.focus_ring(style.focus_ring).finish();
-            }
-            let text_w = (item_rect.width - m.spacing.lg * 2.0).max(8.0);
-            let text_h = m.typography.label.line_height;
-            let text_rect = Rect::new(
-                item_rect.x + (item_rect.width - text_w) * 0.5,
-                item_rect.y + (item_rect.height - text_h) * 0.5,
-                text_w,
-                text_h,
-            );
-            let fg = if state.is_disabled() { c.text.with_alpha(DISABLED_TOOL_ALPHA) } else { c.text };
-            ctx.declare(text_rect)
-                .text(spec.labels[idx], m.typography.label, fg, TextAlign::Center)
-                .text_truncate(TextTruncate::Ellipsis)
-                .max_lines(Some(1))
-                .finish();
-        },
-    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,8 +276,7 @@ pub enum WorkspaceSwitcherTarget { Choice(usize), Compact, Options }
 pub struct WorkspaceSwitcherSpec<'a> {
     pub rect: Rect,
     pub compact: bool,
-    pub names: &'a [&'a str],
-    pub widths: &'a [f32],
+    pub choices: &'a [layer_ui::WorkspaceChoice],
     pub active_idx: Option<usize>,
     pub ready: bool,
     pub fallback_title: &'a str,
@@ -363,7 +290,7 @@ pub fn paint_workspace_switcher<T, O>(
     mut on_item: impl FnMut(&mut PaintCtx<'_, T, O>, WorkspaceSwitcherTarget, Rect) -> Interaction,
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
-    if spec.names.is_empty() {
+    if spec.choices.is_empty() {
         let pad = m.spacing.xl;
         let th = m.typography.label.line_height;
         let tr = Rect::new(
@@ -386,7 +313,7 @@ pub fn paint_workspace_switcher<T, O>(
     if spec.compact {
         let active_name = spec
             .active_idx
-            .and_then(|i| spec.names.get(i).copied())
+            .and_then(|i| spec.choices.get(i).map(|choice| choice.name.as_str()))
             .unwrap_or(spec.fallback_title);
         let pill = Rect::new(
             spec.rect.x + pad,
@@ -397,13 +324,7 @@ pub fn paint_workspace_switcher<T, O>(
         let state = on_item(ctx, WorkspaceSwitcherTarget::Compact, pill).with(Interaction::DISABLED, !spec.ready);
         let style = theme.button_style(CapyButton::Pill, ctx.tone, state);
         let fill = ctx.transition_fill(style.fill, style.transition);
-        if fill.0[3] > 0.0 || style.focus_ring.is_some() {
-            let mut el = ctx.declare(pill).radius(radius);
-            if fill.0[3] > 0.0 {
-                el = el.fill(fill);
-            }
-            el.focus_ring(style.focus_ring).finish();
-        }
+        ctx.declare(pill).radius(radius).fill(fill).focus_ring(style.focus_ring).finish();
         let chev = m.icon.chevron;
         let chev_r = Rect::new(
             pill.max_x() - m.spacing.lg - chev,
@@ -432,20 +353,15 @@ pub fn paint_workspace_switcher<T, O>(
         spec.rect.width - if spec.has_options { HEADER_WORKSPACE_OPTIONS_WIDTH + gap } else { 0. },
         pill_h,
     );
-    fit_strip(strip, pad, gap, 24.0, spec.widths.iter().copied(), |idx, pill_rect| {
+    let widths: Vec<_> = spec.choices.iter().map(|choice| header_workspace_item_width(&choice.name, m)).collect();
+    fit_strip(strip, pad, gap, 24.0, widths.iter().copied(), |idx, pill_rect| {
         let selected = spec.active_idx == Some(idx);
         let state = on_item(ctx, WorkspaceSwitcherTarget::Choice(idx), pill_rect)
             .with(Interaction::SELECTED, selected)
             .with(Interaction::DISABLED, !spec.ready);
         let style = theme.button_style(CapyButton::Pill, ctx.tone, state);
         let fill = ctx.transition_fill(style.fill, style.transition);
-        if fill.0[3] > 0.0 || style.border.width > 0.0 || style.focus_ring.is_some() {
-            let mut el = ctx.declare(pill_rect).radius(radius).border(style.border);
-            if fill.0[3] > 0.0 {
-                el = el.fill(fill);
-            }
-            el.focus_ring(style.focus_ring).finish();
-        }
+        ctx.declare(pill_rect).radius(radius).border(style.border).fill(fill).focus_ring(style.focus_ring).finish();
         let text_w = (pill_rect.width - m.spacing.lg * 2.0).max(12.0);
         let th = m.typography.label.line_height;
         ctx.declare(Rect::new(
@@ -454,7 +370,7 @@ pub fn paint_workspace_switcher<T, O>(
             text_w,
             th,
         ))
-        .text(spec.names[idx], m.typography.label, style.text_color, TextAlign::Center)
+        .text(spec.choices[idx].name.as_str(), m.typography.label, style.text_color, TextAlign::Center)
         .text_truncate(TextTruncate::Ellipsis)
         .max_lines(Some(1))
         .finish();
@@ -691,13 +607,7 @@ pub fn paint_document_tabs<T, O>(
         let (st, _) = tab_state(ctx, active_idx, rect, None);
         let style = theme.tab_bar_style(CapyTabBar::Document, ctx.tone, st.with(Interaction::SELECTED, false));
         let fill = ctx.transition_fill(style.tab_fill, style.transition);
-        if fill.0[3] > 0.0 || style.focus_ring.is_some() {
-            let mut el = ctx.declare(rect).radius(pill_r);
-            if fill.0[3] > 0.0 {
-                el = el.fill(fill);
-            }
-            el.focus_ring(style.focus_ring).finish();
-        }
+        ctx.declare(rect).radius(pill_r).fill(fill).focus_ring(style.focus_ring).finish();
         let label = if active.modified { format!("• {}", active.title) } else { active.title.to_owned() };
         let chev = m.icon.chevron;
         let chev_r = Rect::new(rect.max_x() - m.spacing.xl - chev, rect.y + (rect.height - chev) * 0.5, chev, chev);
@@ -750,13 +660,7 @@ pub fn paint_document_tabs<T, O>(
         let (_, state, close_state) = resolved[idx];
         let tab_style = theme.tab_bar_style(CapyTabBar::Document, ctx.tone, state);
         let fill = tab_style.tab_fill;
-        if fill.0[3] > 0.0 || tab_style.focus_ring.is_some() {
-            let mut el = ctx.declare(draw_rect).radius(pill_r);
-            if fill.0[3] > 0.0 {
-                el = el.fill(fill);
-            }
-            el.focus_ring(tab_style.focus_ring).finish();
-        }
+        ctx.declare(draw_rect).radius(pill_r).fill(fill).focus_ring(tab_style.focus_ring).finish();
         let close_r = document_tab_close_rect(draw_rect);
         let spacer = close_r.map_or(m.spacing.xl, |cr| draw_rect.max_x() - cr.x + m.spacing.xs);
         let text_w = (draw_rect.width - spacer * 2.0).max(16.0);
@@ -776,13 +680,7 @@ pub fn paint_document_tabs<T, O>(
         if let Some(cr) = close_r {
             let close_fill_target = theme.state_tint(Color::TRANSPARENT, close_state, 0.10, 0.16);
             let close_ring = header_focus_ring(theme, close_state);
-            if close_fill_target.0[3] > 0.0 || close_ring.is_some() {
-                let mut el = ctx.declare(cr).shape(ShapeKind::Circle).radius(cr.width * 0.5);
-                if close_fill_target.0[3] > 0.0 {
-                    el = el.fill(close_fill_target);
-                }
-                el.focus_ring(close_ring).finish();
-            }
+            ctx.declare(cr).shape(ShapeKind::Circle).radius(cr.width * 0.5).fill(close_fill_target).focus_ring(close_ring).finish();
             ctx.declare(cr)
                 .icon(m.icons.window_close, c.text, Some(TAB_CLOSE_ICON_SIZE))
                 .finish();
@@ -834,13 +732,7 @@ pub fn paint_header_tool_tile<T, O>(
         theme.state_tint(base_fill, spec.state, 0.10, 0.16)
     };
     let fill = ctx.transition_fill(target_fill, style.transition);
-    if fill.0[3] > 0.0 || style.focus_ring.is_some() {
-        let mut el = ctx.declare(spec.rect).radii(radii);
-        if fill.0[3] > 0.0 {
-            el = el.fill(fill);
-        }
-        el.focus_ring(style.focus_ring).finish();
-    }
+    ctx.declare(spec.rect).radii(radii).fill(fill).focus_ring(style.focus_ring).finish();
     let tint = if spec.state.is_disabled() {
         c.text.with_alpha(DISABLED_TOOL_ALPHA)
     } else {
@@ -977,20 +869,8 @@ pub fn paint_battery_glyph<T, O>(
 #[derive(Clone, Copy, Debug)]
 pub enum CanvasBarTarget<'a> {
     Command(CommandId),
-    Segment { group: &'static str, index: usize, last: bool, action: &'a UiAction },
+    Segment { group: &'static str, index: usize, last: bool, choice: &'a layer_ui::ToolSetItem },
     Menu(CanvasBarMenuId),
-}
-
-impl CanvasBarTarget<'_> {
-    pub fn key(self) -> u64 {
-        match self {
-            Self::Command(id) => hash_key((0u8, std::mem::discriminant(&id))),
-            Self::Segment { group, action: UiAction::Invoke { command }, .. } =>
-                hash_key((1u8, group, std::mem::discriminant(command))),
-            Self::Segment { group, index, .. } => hash_key((2u8, group, index)),
-            Self::Menu(id) => hash_key((3u8, id)),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1039,7 +919,7 @@ impl<'a> CanvasBarControlSpec<'a> {
             ToolOption::Choice { id, items, segmented: true, .. } => {
                 for (index, choice) in items.iter().enumerate() {
                     push(Self {
-                        target: CanvasBarTarget::Segment { group: id, index, last: index + 1 == items.len(), action: &choice.action },
+                        target: CanvasBarTarget::Segment { group: id, index, last: index + 1 == items.len(), choice },
                         disabled_reason: choice.disabled_reason.as_deref(), name: &choice.label, label: &choice.label, checked: Some(choice.selected),
                         icon: (!choice.icon.is_empty()).then_some(choice.icon), icon_only: false,
                         enabled: choice.enabled, separated: index == 0 && item.separated, accent: false,
@@ -1122,7 +1002,7 @@ pub fn paint_canvas_action_bar<T, O>(
     caption: Option<&str>,
     items: &[CanvasBarControlSpec<'_>],
     glass: GlassState,
-    mut on_item: impl FnMut(&mut PaintCtx<'_, T, O>, usize, Rect) -> Interaction,
+    mut on_item: impl FnMut(&mut PaintCtx<'_, T, O>, usize, Rect) -> (Interaction, u64),
 ) {
     if items.is_empty() || bar_rect.is_empty() {
         return;
@@ -1177,21 +1057,15 @@ pub fn paint_canvas_action_bar<T, O>(
             _ => Radii::uniform(radius),
         };
         let has_menu = matches!(item.target, CanvasBarTarget::Menu(_));
-        let interaction = on_item(ctx, idx, item_rect);
+        let (interaction, key) = on_item(ctx, idx, item_rect);
         let selected = item.checked.unwrap_or(interaction.is_selected());
         let state = interaction.with(Interaction::SELECTED, selected)
             .with(Interaction::DISABLED, !item.enabled);
         let fill_target = bar_button_fill(theme, item.accent, selected, state);
         let style = theme.button_style(CapyButton::Header, ctx.tone, state);
-        ctx.set_transition_key(hash_key((0x4342_u32, item.target.key())), state);
+        ctx.set_transition_key(hash_key((0x4342_u32, key)), state);
         let fill = ctx.transition_fill(fill_target, style.transition);
-        if fill.0[3] > 0.0 || style.focus_ring.is_some() {
-            let mut el = ctx.declare(item_rect).radii(radii);
-            if fill.0[3] > 0.0 {
-                el = el.fill(fill);
-            }
-            el.focus_ring(style.focus_ring).finish();
-        }
+        ctx.declare(item_rect).radii(radii).fill(fill).focus_ring(style.focus_ring).finish();
         let fg_base = if item.accent { c.accent_fg } else { c.text };
         let fg = if item.enabled { fg_base } else { fg_base.with_alpha(DISABLED_BAR_ALPHA) };
         if is_icon_tile {
@@ -1254,16 +1128,29 @@ pub struct NoticeLayout {
     pub max_lines: u32,
 }
 
-pub fn layout_canvas_notice(
+impl NoticeLayout {
+    fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, glass: GlassState, message: &str, error: bool) {
+        let (m, c) = (&theme.metrics, &theme.palette);
+        let mut surface = theme.surface_style(CapySurface::Panel, ctx.tone);
+        if error { surface.border = Border::new(c.error.with_alpha(0.45), m.border.standard); }
+        ctx.glass_surface(self.rect, Radii::uniform(m.radius.surface), ShapeKind::Squircle, surface, glass.mode, glass.include_in_backdrops);
+        if error { ctx.declare(self.rect).radius(m.radius.surface).fill(c.destructive_fill).finish(); }
+        ctx.record_damage(self.rect);
+        ctx.declare(self.text_rect).text(message, m.typography.body, c.text, TextAlign::Start)
+            .max_lines(Some(self.max_lines)).finish();
+    }
+}
+
+fn layout_canvas_notice<'a>(
     theme: &CapyTheme,
     text: &str,
-    actions: &[NoticeActionSpec<'_>],
+    labels: impl Iterator<Item = &'a str>,
     placement: NoticePlacement,
 ) -> NoticeLayout {
     let m = &theme.metrics;
     let max_w = placement.max_width.max(120.0);
     let content_max_w = (max_w - NOTICE_PAD_X * 2.0).max(48.0);
-    let action_widths: Vec<f32> = actions.iter().map(|a| measure_notice_action_width(theme, a.label)).collect();
+    let action_widths: Vec<f32> = labels.map(|label| measure_notice_action_width(theme, label)).collect();
     let actions_w = if action_widths.is_empty() {
         0.0
     } else {
@@ -1331,13 +1218,7 @@ fn paint_notice_action_button<T, O>(
     let fill_target = bar_button_fill(theme, action.accent, false, effective);
     let style = theme.button_style(CapyButton::Header, ctx.tone, effective);
     let radius = m.radius.control.min(rect.height * 0.5);
-    if fill_target.0[3] > 0.0 || style.focus_ring.is_some() {
-        let mut el = ctx.declare(rect).radius(radius);
-        if fill_target.0[3] > 0.0 {
-            el = el.fill(fill_target);
-        }
-        el.focus_ring(style.focus_ring).finish();
-    }
+    ctx.declare(rect).radius(radius).fill(fill_target).focus_ring(style.focus_ring).finish();
     let fg_base = if action.accent { c.accent_fg } else { c.text };
     let fg = if action.enabled { fg_base } else { fg_base.with_alpha(DISABLED_BAR_ALPHA) };
     let th = m.typography.label.line_height;
@@ -1357,30 +1238,16 @@ pub fn paint_canvas_notice<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     text: &str,
-    actions: &[NoticeActionSpec<'_>],
+    actions: &[layer_ui::NoticeAction],
     placement: NoticePlacement,
     glass: GlassState,
     mut on_action: impl FnMut(&mut PaintCtx<'_, T, O>, usize, Rect) -> Interaction,
 ) -> Rect {
-    let layout = layout_canvas_notice(theme, text, actions, placement);
-    let (m, c) = (&theme.metrics, &theme.palette);
-    let panel_style = theme.surface_style(CapySurface::Panel, ctx.tone);
-    ctx.glass_surface(
-        layout.rect,
-        Radii::uniform(m.radius.surface),
-        ShapeKind::Squircle,
-        panel_style,
-        glass.mode,
-        glass.include_in_backdrops,
-    );
-    ctx.record_damage(layout.rect);
-    ctx.declare(layout.text_rect)
-        .text(text, m.typography.body, c.text, TextAlign::Start)
-        .max_lines(Some(layout.max_lines))
-        .finish();
+    let layout = layout_canvas_notice(theme, text, actions.iter().map(|a| a.label.as_str()), placement);
+    layout.paint(ctx, theme, glass, text, false);
     for (idx, (action, &btn_rect)) in actions.iter().zip(&layout.action_rects).enumerate() {
         let state = on_action(ctx, idx, btn_rect);
-        paint_notice_action_button(ctx, theme, btn_rect, action, state);
+        paint_notice_action_button(ctx, theme, btn_rect, &NoticeActionSpec { label: &action.label, accent: action.accent, enabled: action.enabled }, state);
     }
     layout.rect
 }
@@ -1395,27 +1262,8 @@ pub fn paint_host_error_banner<T, O>(
     mut on_restart: impl FnMut(&mut PaintCtx<'_, T, O>, Rect) -> Interaction,
 ) -> (Rect, Rect) {
     let action = NoticeActionSpec { label: restart_label, accent: true, enabled: true };
-    let layout = layout_canvas_notice(theme, message, &[action], placement);
-    let (m, c) = (&theme.metrics, &theme.palette);
-    let mut panel_style = theme.surface_style(CapySurface::Panel, ctx.tone);
-    panel_style.border = Border::new(c.error.with_alpha(0.45), m.border.standard);
-    ctx.glass_surface(
-        layout.rect,
-        Radii::uniform(m.radius.surface),
-        ShapeKind::Squircle,
-        panel_style,
-        glass.mode,
-        glass.include_in_backdrops,
-    );
-    ctx.declare(layout.rect)
-        .radius(m.radius.surface)
-        .fill(c.destructive_fill)
-        .finish();
-    ctx.record_damage(layout.rect);
-    ctx.declare(layout.text_rect)
-        .text(message, m.typography.body, c.text, TextAlign::Start)
-        .max_lines(Some(layout.max_lines))
-        .finish();
+    let layout = layout_canvas_notice(theme, message, std::iter::once(restart_label), placement);
+    layout.paint(ctx, theme, glass, message, true);
     let restart_rect = layout.action_rects[0];
     let state = on_restart(ctx, restart_rect);
     paint_notice_action_button(ctx, theme, restart_rect, &action, state);
@@ -1660,7 +1508,7 @@ mod tests {
                 Some("Transform"),
                 &items,
                 glass(),
-                |_, _, _| Interaction::default(),
+                |_, index, _| (Interaction::default(), index as u64),
             );
             let base_p = NoticePlacement::resolve(
                 [1000.0, 600.0],
@@ -1668,7 +1516,7 @@ mod tests {
                 layer_ui::Bounds::default(),
             )
             .above(Some(layer_ui::Bounds { x: bar_rect.x, y: bar_rect.y, width: bar_rect.width, height: bar_rect.height }));
-            let actions = [NoticeActionSpec { label: "New Paint Layer", accent: true, enabled: true }];
+            let actions = [layer_ui::NoticeAction { id: layer_ui::NoticeActionId::NewPaintLayer, label: "New Paint Layer".into(), accent: true, enabled: true, reason: None }];
             notice_r = paint_canvas_notice(
                 ctx,
                 &theme,

@@ -1383,3 +1383,89 @@ fn palette_context_rename_selects_the_exact_active_swatch_and_external_commands_
     assert_eq!(s.state.color_library.palettes.len(), count);
     assert!(s.state.requests.iter().any(|r| matches!(r.kind, HostRequestKind::PaletteCommand { command: PaletteCommand::NewPalette })));
 }
+
+#[test]
+fn scoped_color_contact_replacement_cannot_be_cancelled_by_an_old_terminal() {
+    for platform in Platform::ALL {
+        let mut s = session(platform);
+        s.dispatch(UiAction::Color { action: ColorAction::Shape { shape: ColorShape::Circle } }).unwrap();
+        let original = s.state.display_colors().clone();
+        let action = |point| Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point, size: 160. });
+        let first = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel);
+        let second = ColorContactScope::new(2, s.color_edit_context(), ColorContactKind::Wheel);
+        s.dispatch(UiAction::ScopedColorContact { scope: first, phase: ContactPhase::Down, action: action([92., 62.]) }).unwrap();
+        let first_pick = s.state.display_colors().clone();
+        assert_ne!(first_pick, original);
+        s.dispatch(UiAction::ScopedColorContact { scope: second, phase: ContactPhase::Down, action: action([58., 88.]) }).unwrap();
+        let second_pick = s.state.display_colors().clone();
+        assert_ne!(second_pick, first_pick);
+        for (phase, action) in [(ContactPhase::Move, action([140., 70.])), (ContactPhase::Cancel, None), (ContactPhase::Up, None)] {
+            let change = s.dispatch(UiAction::ScopedColorContact { scope: first, phase, action }).unwrap();
+            assert_eq!(change.regions, 0);
+            assert_eq!(s.state.display_colors(), &second_pick, "{platform:?}");
+        }
+        s.dispatch(UiAction::ColorContact { phase: ContactPhase::Cancel }).unwrap();
+        assert_eq!(s.state.display_colors(), &second_pick);
+        s.dispatch(UiAction::ScopedColorContact { scope: second, phase: ContactPhase::Cancel, action: None }).unwrap();
+        assert_eq!(s.state.display_colors(), &first_pick);
+        s.dispatch(UiAction::Color { action: ColorAction::Undo }).unwrap();
+        assert_eq!(s.state.display_colors().foreground, original.foreground);
+    }
+}
+
+#[test]
+fn scoped_color_contact_retires_when_mask_document_or_slot_changes_even_if_context_returns() {
+    let pick = |point| Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point, size: 160. });
+    for target in ["slot", "shape", "document", "activation", "quick_mask", "saved_mask", "mask_roundtrip"] {
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::Color { action: ColorAction::Shape { shape: ColorShape::Circle } }).unwrap();
+        if target == "saved_mask" { invoke(&mut s, CommandId::QuickMask); }
+        let original = s.state.display_colors().clone();
+        let stale = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel);
+        s.dispatch(UiAction::ScopedColorContact { scope: stale, phase: ContactPhase::Down, action: pick([92., 62.]) }).unwrap();
+        match target {
+            "slot" => { s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap(); }
+            "shape" => { s.dispatch(UiAction::Color { action: ColorAction::Shape { shape: ColorShape::Square } }).unwrap(); }
+            "document" => { s = session(Platform::Gtk); }
+            "activation" => { let mut next = session(Platform::Gtk); next.inherit_window_state(&s).unwrap(); s = next; }
+            "quick_mask" => { invoke(&mut s, CommandId::QuickMask); }
+            "saved_mask" => { invoke(&mut s, CommandId::SaveSelectionLayer); }
+            "mask_roundtrip" => { invoke(&mut s, CommandId::QuickMask); invoke(&mut s, CommandId::QuickMask); }
+            _ => unreachable!(),
+        }
+        let current = s.state.display_colors().clone();
+        let change = s.dispatch(UiAction::ScopedColorContact { scope: stale, phase: ContactPhase::Move, action: pick([58., 88.]) }).unwrap();
+        assert_eq!(change.regions, 0, "{target}");
+        assert_eq!(s.state.display_colors(), &current, "{target}");
+        let replacement = ColorContactScope::new(2, s.color_edit_context(), ColorContactKind::Wheel);
+        s.dispatch(UiAction::ScopedColorContact { scope: replacement, phase: ContactPhase::Down, action: pick([58., 88.]) }).unwrap();
+        let edited = s.state.display_colors().clone();
+        assert_ne!(edited, current, "{target} must edit live color");
+        s.dispatch(UiAction::ScopedColorContact { scope: stale, phase: ContactPhase::Cancel, action: None }).unwrap();
+        assert_eq!(s.state.display_colors(), &edited, "{target}");
+        s.dispatch(UiAction::ScopedColorContact { scope: replacement, phase: ContactPhase::Cancel, action: None }).unwrap();
+        assert_eq!(s.state.display_colors(), &current, "{target}");
+        if target == "mask_roundtrip" {
+            s.dispatch(UiAction::Color { action: ColorAction::Undo }).unwrap();
+            assert_eq!(s.state.display_colors().foreground, original.foreground, "interrupted artwork contact retains its history");
+        }
+    }
+}
+
+#[test]
+fn scoped_transparent_wheel_keeps_remembered_paint_and_rolls_back_its_own_contact() {
+    for slot in [ColorSlot::Foreground, ColorSlot::Background] {
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot } }).unwrap();
+        s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Transparent } }).unwrap();
+        let original = s.state.display_colors().clone();
+        let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel);
+        for (phase, point) in [(ContactPhase::Down, [92., 62.]), (ContactPhase::Move, [58., 88.])] {
+            s.dispatch(UiAction::ScopedColorContact { scope, phase,
+                action: Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point, size: 160. }) }).unwrap();
+            assert_eq!(s.state.display_colors().slot, slot);
+        }
+        s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Cancel, action: None }).unwrap();
+        assert_eq!(s.state.display_colors(), &original);
+    }
+}

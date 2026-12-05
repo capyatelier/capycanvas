@@ -23,9 +23,8 @@ use layer_canvas_host::render_thread::PublishedBackdrop;
 use layer_core::{Point, TiltAxes};
 use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
 use layer_render_wgpu::BackdropRegion;
-use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
-    CloseDecision, CommandId, ContactPhase, DocumentLocation, KeyChord, Localizer, PenDeviceInfo,
+    CommandId, ContactPhase, DocumentLocation, KeyChord, Localizer, PenDeviceInfo,
     Platform, PointerButton, Settings, UiAction, UiLanguage, UiSnapshot, shortcut_key,
 };
 use layer_ui_app::a11y::{
@@ -126,39 +125,7 @@ pub fn layer_thumb_pool() -> TexturePoolSpec {
     }
 }
 
-pub enum CapyAction {
-    Ui {
-        action: UiAction,
-        seq: u64,
-        accepted_ns: u64,
-    },
-    Proof {
-        action: ProofAction,
-        seq: u64,
-        accepted_ns: u64,
-    },
-    RespondDocumentClose {
-        id: u32,
-        decision: CloseDecision,
-    },
-    RespondWorkspaceCloseRecovery {
-        discard: bool,
-    },
-    Key {
-        key: KeyPress,
-        input_ns: u64,
-    },
-    SelectDrawingTab(String),
-    CloseDrawingTab(String),
-    ReorderDrawingTab { id: String, before_id: Option<String> },
-    DrawingTabOrderHistory { redo: bool },
-    RestartCanvas,
-    RequestThumbnails(Vec<(u64, u64, bool)>),
-    RequestBrushSwatches(Vec<(u32, Option<u64>)>),
-    SetBrushPreview(Option<u64>),
-    SetFilterPreviewDemand(FilterPreviewDemand),
-    SetWaveform(Option<layer_ui::snapshot::WaveformRequest>),
-}
+pub struct CapyAction(OwnerMsg);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LaunchProbeInfo {
@@ -376,70 +343,7 @@ impl CapyActionSink {
 
 impl ActionSink<CapyAction> for CapyActionSink {
     fn send_action(&self, action: CapyAction) {
-        match action {
-            CapyAction::Ui {
-                action,
-                seq,
-                accepted_ns,
-            } => {
-                self.owner.send(OwnerMsg::DispatchAsync {
-                    action,
-                    seq,
-                    accepted_ns,
-                });
-            }
-            CapyAction::Proof {
-                action,
-                seq,
-                accepted_ns,
-            } => {
-                self.owner.send(OwnerMsg::DispatchProofAsync {
-                    action,
-                    seq,
-                    accepted_ns,
-                });
-            }
-            CapyAction::RespondDocumentClose { id, decision } => {
-                self.owner.send(OwnerMsg::RespondDocumentClose {
-                    id,
-                    decision,
-                    reply: None,
-                });
-            }
-            CapyAction::RespondWorkspaceCloseRecovery { discard } => {
-                self.owner
-                    .send(OwnerMsg::RespondWorkspaceCloseRecovery { discard });
-            }
-            CapyAction::Key { key, input_ns } => {
-                self.owner.send(OwnerMsg::Key { key, input_ns });
-            }
-            CapyAction::SelectDrawingTab(id) => {
-                self.owner.send(OwnerMsg::SelectDrawingTab(id));
-            }
-            CapyAction::CloseDrawingTab(id) => {
-                self.owner.send(OwnerMsg::CloseDrawingTab(id));
-            }
-            CapyAction::ReorderDrawingTab { id, before_id } => {
-                self.owner.send(OwnerMsg::ReorderDrawingTab { id, before_id });
-            }
-            CapyAction::DrawingTabOrderHistory { redo } => {
-                self.owner.send(OwnerMsg::DrawingTabOrderHistory { redo });
-            }
-            CapyAction::RestartCanvas => {
-                self.owner.send(OwnerMsg::RestartCanvas);
-            }
-            CapyAction::RequestThumbnails(batch) => {
-                self.owner.send(OwnerMsg::RequestThumbnails(batch));
-            }
-            CapyAction::SetBrushPreview(token) => self.owner.send(OwnerMsg::SetBrushPreview(token)),
-            CapyAction::SetFilterPreviewDemand(demand) => self.owner.send(OwnerMsg::SetFilterPreviewDemand(demand)),
-            CapyAction::RequestBrushSwatches(ids) => {
-                self.owner.send(OwnerMsg::RequestBrushSwatches(ids));
-            }
-            CapyAction::SetWaveform(request) => {
-                self.owner.send(OwnerMsg::SetWaveform(request));
-            }
-        }
+        self.owner.send(action.0);
     }
 
     fn on_request_close(&self) {
@@ -869,49 +773,21 @@ impl CapyCtkApp {
         out: UiEventOutcome,
         accepted_ns: u64,
     ) -> InputOutcome<CapyAction> {
-        let mut ops = Vec::new();
-        for op in out.ops {
-            let mapped = match op {
-                layer_ui_app::AppOutputOp::Ui(action) => {
-                    let seq = self.host.next_action_seq();
-                    OutcomeOp::Action(CapyAction::Ui { action, seq, accepted_ns })
-                }
-                layer_ui_app::AppOutputOp::Proof(action) => {
-                    let seq = self.host.next_action_seq();
-                    OutcomeOp::Action(CapyAction::Proof { action, seq, accepted_ns })
-                }
-                layer_ui_app::AppOutputOp::Effect(effect) => OutcomeOp::Effect(effect),
-                layer_ui_app::AppOutputOp::Window(cmd) => OutcomeOp::WindowCommand(cmd),
-                layer_ui_app::AppOutputOp::SelectDrawingTab(id) => {
-                    OutcomeOp::Action(CapyAction::SelectDrawingTab(id))
-                }
-                layer_ui_app::AppOutputOp::CloseDrawingTab(id) => {
-                    OutcomeOp::Action(CapyAction::CloseDrawingTab(id))
-                }
-                layer_ui_app::AppOutputOp::ReorderDrawingTab { id, before_id } => {
-                    OutcomeOp::Action(CapyAction::ReorderDrawingTab { id, before_id })
-                }
-                layer_ui_app::AppOutputOp::RestartCanvas => {
-                    OutcomeOp::Action(CapyAction::RestartCanvas)
-                }
-                layer_ui_app::AppOutputOp::CloseConfirm(id, decision) => {
-                    OutcomeOp::Action(CapyAction::RespondDocumentClose { id, decision })
-                }
-                layer_ui_app::AppOutputOp::WorkspaceCloseRecovery(discard) => {
-                    OutcomeOp::Action(CapyAction::RespondWorkspaceCloseRecovery { discard })
-                }
-            };
-            ops.push(mapped);
-        }
+        use layer_ui_app::SessionCommand;
+        let dirty = AppDirty { rebuild: out.needs_rebuild || out.glass_changed, a11y: out.a11y_changed };
+        let consumed = out.consumed;
+        let ops = out.into_ops().into_iter().map(|op| op.map_action(|command| CapyAction(match command {
+            SessionCommand::Ui(action) => OwnerMsg::DispatchAsync { action, seq: self.host.next_action_seq(), accepted_ns },
+            SessionCommand::Proof(action) => OwnerMsg::DispatchProofAsync { action, seq: self.host.next_action_seq(), accepted_ns },
+            SessionCommand::SelectDrawingTab(id) => OwnerMsg::SelectDrawingTab(id),
+            SessionCommand::CloseDrawingTab(id) => OwnerMsg::CloseDrawingTab(id),
+            SessionCommand::ReorderDrawingTab { id, before_id } => OwnerMsg::ReorderDrawingTab { id, before_id },
+            SessionCommand::RestartCanvas => OwnerMsg::RestartCanvas,
+            SessionCommand::CloseConfirm(id, decision) => OwnerMsg::RespondDocumentClose { id, decision, reply: None },
+            SessionCommand::WorkspaceCloseRecovery(discard) => OwnerMsg::RespondWorkspaceCloseRecovery { discard },
+        }))).collect();
         self.sync_content_focus();
-        InputOutcome {
-            ops,
-            dirty: AppDirty {
-                rebuild: out.needs_rebuild || out.glass_changed,
-                a11y: out.a11y_changed,
-            },
-            consumed: out.consumed,
-        }
+        InputOutcome { ops, dirty, consumed }
     }
 }
 
@@ -1043,10 +919,10 @@ impl CtkApp for CapyCtkApp {
                         }
                     }).flatten();
                     if let Some(redo) = tab_history {
-                        outcome.push_action(CapyAction::DrawingTabOrderHistory { redo });
+                        outcome.push_action(CapyAction(OwnerMsg::DrawingTabOrderHistory { redo }));
                         outcome.consumed = true;
                     } else {
-                        outcome.push_action(CapyAction::Key { key, input_ns });
+                        outcome.push_action(CapyAction(OwnerMsg::Key { key, input_ns }));
                     }
                 }
                 outcome
@@ -1297,11 +1173,11 @@ impl CtkApp for CapyCtkApp {
             .into_iter()
             .map(|action| {
                 let seq = self.host.next_action_seq();
-                CapyAction::Ui { action, seq, accepted_ns: now_ns }
+                CapyAction(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns })
             })
             .collect();
         if !built.requested_thumbnails.is_empty() {
-            actions.push(CapyAction::RequestThumbnails(built.requested_thumbnails));
+            actions.push(CapyAction(OwnerMsg::RequestThumbnails(built.requested_thumbnails)));
         }
         if !built.requested_brush_swatches.is_empty() {
             let requests = built
@@ -1309,7 +1185,7 @@ impl CtkApp for CapyCtkApp {
                 .into_iter()
                 .map(|id| (id, self.host.resident_brush_swatch_rev(id)))
                 .collect();
-            actions.push(CapyAction::RequestBrushSwatches(requests));
+            actions.push(CapyAction(OwnerMsg::RequestBrushSwatches(requests)));
         }
         let preview_targets = self.host.snapshot().map_or((false, None, 0), |s| (
             built.requested_toolbar_stamp,
@@ -1321,7 +1197,7 @@ impl CtkApp for CapyCtkApp {
             let visible = preview_targets.0 || preview_targets.1.is_some();
             if visible || was_visible {
                 self.preview_token = self.preview_token.wrapping_add(1).max(1);
-                actions.push(CapyAction::SetBrushPreview(visible.then_some(self.preview_token)));
+                actions.push(CapyAction(OwnerMsg::SetBrushPreview(visible.then_some(self.preview_token))));
                 if !preview_targets.0 { self.host.set_toolbar_stamp(None); }
                 if let Some(id) = self.preview_targets.1
                     && preview_targets.1 != Some(id)
@@ -1344,13 +1220,13 @@ impl CtkApp for CapyCtkApp {
             };
             if demand != self.filter_preview_demand {
                 self.filter_preview_demand = demand.clone();
-                actions.push(CapyAction::SetFilterPreviewDemand(demand));
+                actions.push(CapyAction(OwnerMsg::SetFilterPreviewDemand(demand)));
             }
         }
         let waveform_revision = built.waveform_request.as_ref().map(|source| source.revision);
         if self.waveform_revision != waveform_revision {
             self.waveform_revision = waveform_revision;
-            actions.push(CapyAction::SetWaveform(built.waveform_request));
+            actions.push(CapyAction(OwnerMsg::SetWaveform(built.waveform_request)));
         }
         let canvas_chrome_revision = self.host.snapshot().map_or(0, |snap| {
             let dark = self.env_dark_override.unwrap_or(snap.settings.theme == layer_ui::Theme::Dark);
@@ -1424,6 +1300,7 @@ impl CtkApp for CapyCtkApp {
 
 #[cfg(test)]
 mod tests {
+    use layer_ui::CloseDecision;
     use super::*;
 
     #[test]
@@ -1742,7 +1619,7 @@ mod tests {
          -> Vec<UiAction> {
             let mut ui_actions = Vec::new();
             for act in action_rx.try_iter() {
-                if let CapyAction::Ui { action, .. } = act {
+                if let CapyAction(OwnerMsg::DispatchAsync { action, .. }) = act {
                     if let Ok(change) = session.dispatch(action.clone()) {
                         *seq += 1;
                         *snap = snap.publish_session(session, change, *seq);
@@ -1930,7 +1807,7 @@ mod tests {
         sync_ui(&ui_tx);
         assert!(shell.closed.lock().unwrap().contains(&(PopupSlot::Menu, spec_a.generation)));
         assert!(
-            !action_rx.try_iter().any(|a| matches!(a, CapyAction::Ui { .. } | CapyAction::Proof { .. })),
+            !action_rx.try_iter().any(|a| matches!(a, CapyAction(OwnerMsg::DispatchAsync { .. }) | CapyAction(OwnerMsg::DispatchProofAsync { .. }))),
             "outside press must emit zero UI or paint actions"
         );
 
@@ -1977,11 +1854,11 @@ mod tests {
         router.handle(touch(ctk::PointerPhase::Move, outside, 350), |_| {});
         router.handle(touch(ctk::PointerPhase::Up, outside, 360), |_| {});
         sync_ui(&ui_tx);
-        assert!(!action_rx.try_iter().any(|a| matches!(a, CapyAction::Ui { .. })));
+        assert!(!action_rx.try_iter().any(|a| matches!(a, CapyAction(OwnerMsg::DispatchAsync { .. }))));
         let bottom = row_point(short.generation, &last_label).expect("drag reveals the last enabled menu row");
         router.handle(touch(ctk::PointerPhase::Down, bottom, 370), |_| {});
         sync_ui(&ui_tx);
-        assert!(!action_rx.try_iter().any(|a| matches!(a, CapyAction::Ui { .. })));
+        assert!(!action_rx.try_iter().any(|a| matches!(a, CapyAction(OwnerMsg::DispatchAsync { .. }))));
         router.handle(touch(ctk::PointerPhase::Up, bottom, 380), |_| {});
         sync_ui(&ui_tx);
         let actions = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
@@ -2084,6 +1961,41 @@ mod tests {
             snap = snap.publish_session(&mut session, c, seq);
         }
         (session, snap, seq)
+    }
+
+    #[test]
+    fn runtime_preserves_interleaved_window_effect_and_owner_commands() {
+        use layer_ui::proof_panel::ProofAction;
+        use layer_ui_app::SessionCommand;
+        let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let sink = CapyActionSink::new(owner.clone());
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let mut input = UiEventOutcome::default();
+        input.consumed = true;
+        input.glass_changed = true;
+        input.a11y_changed = true;
+        input.ops = vec![
+            OutcomeOp::Action(SessionCommand::Ui(UiAction::Invoke { command: CommandId::Undo })),
+            OutcomeOp::Effect(ctk::Effect::CancelFling(ctk::ScrollAreaKey(42))),
+            OutcomeOp::Action(SessionCommand::SelectDrawingTab("7".into())),
+            OutcomeOp::WindowCommand(ctk::WindowCommand::Close),
+            OutcomeOp::Action(SessionCommand::Proof(ProofAction::Reveal)),
+        ];
+        let output = app.convert_outcome(input, 77);
+        assert!(output.consumed && output.dirty.rebuild && output.dirty.a11y);
+        assert!(matches!(output.ops.as_slice(), [
+            OutcomeOp::Action(_), OutcomeOp::Effect(ctk::Effect::CancelFling(ctk::ScrollAreaKey(42))),
+            OutcomeOp::Action(_), OutcomeOp::WindowCommand(ctk::WindowCommand::Close), OutcomeOp::Action(_),
+        ]));
+        for op in output.ops {
+            if let OutcomeOp::Action(action) = op { sink.send_action(action); }
+        }
+        let OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::Undo }, seq, accepted_ns: 77 } = inbox.try_recv().unwrap() else {
+            panic!("expected asynchronous Undo");
+        };
+        assert!(matches!(inbox.try_recv(), Ok(OwnerMsg::SelectDrawingTab(id)) if id == "7"));
+        assert!(matches!(inbox.try_recv(), Ok(OwnerMsg::DispatchProofAsync { action: ProofAction::Reveal, seq: next, accepted_ns: 77 }) if next == seq + 1));
+        assert!(inbox.try_recv().is_err());
     }
 
     #[test]
@@ -2233,7 +2145,7 @@ mod tests {
         sync_only();
         let before_ack: Vec<UiAction> = action_rx
             .try_iter()
-            .filter_map(|a| match a { CapyAction::Ui { action, .. } => Some(action), _ => None })
+            .filter_map(|a| match a { CapyAction(OwnerMsg::DispatchAsync { action, .. }) => Some(action), _ => None })
             .collect();
         assert!(
             before_ack.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Select { id, .. } } if *id == layer_a)),
@@ -2247,7 +2159,7 @@ mod tests {
         sync_only();
         let after_ack: Vec<UiAction> = action_rx
             .try_iter()
-            .filter_map(|a| match a { CapyAction::Ui { action, .. } => Some(action), _ => None })
+            .filter_map(|a| match a { CapyAction(OwnerMsg::DispatchAsync { action, .. }) => Some(action), _ => None })
             .collect();
         assert!(
             after_ack.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Select { id, .. } } if *id == layer_b)),
@@ -2478,7 +2390,7 @@ mod tests {
 
         let delivered: Vec<UiAction> = action_rx
             .try_iter()
-            .filter_map(|a| match a { CapyAction::Ui { action, .. } => Some(action), _ => None })
+            .filter_map(|a| match a { CapyAction(OwnerMsg::DispatchAsync { action, .. }) => Some(action), _ => None })
             .collect();
         assert!(
             delivered.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Select { id, .. } } if *id == layer_a)),
@@ -2704,9 +2616,9 @@ mod tests {
         });
         assert!(text.consumed);
         let blur = app.handle_input(AppInput::ContentFocus { now_ns: 5 });
-        assert!(blur.ops.iter().any(|op| matches!(op, OutcomeOp::Action(CapyAction::Ui {
+        assert!(blur.ops.iter().any(|op| matches!(op, OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync {
             action: UiAction::SetToolSetting { id, value }, ..
-        }) if id == "size" && *value == 38.0)));
+        })) if id == "size" && *value == 38.0)));
         assert!(!app.ime_state().enabled && !focus.load(Ordering::Acquire));
         assert!(app.handle_input(AppInput::ContentFocus { now_ns: 6 }).ops.is_empty());
     }
@@ -2824,7 +2736,7 @@ mod tests {
         let mut show = |snapshot: &UiSnapshot| {
             let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snapshot.clone()), now_ns: 0 });
             for action in app.build_scene([1400., 900.], 1., 0).actions {
-                if matches!(action, CapyAction::SetWaveform(_)) { sink.send_action(action); }
+                if matches!(action, CapyAction(OwnerMsg::SetWaveform(_))) { sink.send_action(action); }
             }
             inbox.try_iter().filter_map(|message| match message {
                 OwnerMsg::SetWaveform(source) => source,

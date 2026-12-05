@@ -16,7 +16,7 @@ fn edit_action(target: &GradientDestination, edit: GradientEdit) -> UiAction {
 
 fn edit_intent(target: &GradientDestination, edit: GradientEdit, phase: Option<ContactPhase>) -> AppIntent {
     let action = EffectAction::Gradient { target: target.clone(), edit };
-    AppIntent::Ui(UiAction::Effect { action: if let Some(phase) = phase { EffectAction::Gesture { phase, action: Box::new(action) } } else { action } })
+    AppIntent::from(UiAction::Effect { action: if let Some(phase) = phase { EffectAction::Gesture { phase, action: Box::new(action) } } else { action } })
 }
 
 pub(crate) fn position_action(target: &GradientDestination, index: usize, operation: NumericOperation, phase: Option<ContactPhase>) -> AppIntent {

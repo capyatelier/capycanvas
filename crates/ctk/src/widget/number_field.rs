@@ -696,9 +696,8 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
             scrub_started: false,
         });
         out.consumed = true;
-        out.capture = CaptureAction::Request;
         out.rebuild = true;
-        out
+        out.with_pointer_cursor_capture()
     }
 
     pub fn begin_keyboard_field(&mut self, spec: NumericFieldBegin<K, P>) -> NumericControlsUpdate<K> {

@@ -3014,3 +3014,24 @@ fn put_back_all_follows_bubbles_torn_from_the_selected_tool() {
     act(&mut s, BubbleAction::PutBack { id }).unwrap();
     assert!(!put_back(&s));
 }
+
+#[test]
+fn scoped_panel_replacement_retires_old_bubble_color_continuations() {
+    let mut s = desk();
+    let id = take_ring(&mut s, FAR);
+    wheel_contact(&mut s, id, ContactPhase::Down, ColorWheelPart::Field, [20., -10.]).unwrap();
+    let before = s.state.colors.clone();
+    let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel);
+    s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Down,
+        action: Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [58., 88.], size: 160. }) }).unwrap();
+    let picked = s.state.colors.clone();
+    assert_ne!(picked, before);
+    for phase in [ContactPhase::Move, ContactPhase::Cancel, ContactPhase::Up] {
+        wheel_contact(&mut s, id, phase, ColorWheelPart::Field, [-10., 20.]).unwrap();
+        assert_eq!(s.state.colors, picked);
+    }
+    s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Cancel, action: None }).unwrap();
+    assert_eq!(s.state.colors, before);
+    wheel_contact(&mut s, id, ContactPhase::Down, ColorWheelPart::Field, [20., -10.]).unwrap();
+    wheel_contact(&mut s, id, ContactPhase::Cancel, ColorWheelPart::Field, [20., -10.]).unwrap();
+}

@@ -35,6 +35,14 @@ pub struct BrushPixelsReady {
     pub rgba: Vec<u8>,
 }
 
+pub struct PreparedProof {
+    pub ticket: u64,
+    pub owner: u64,
+    pub edit: bool,
+    pub preparation: layer_ui::proof_workflow::ProofPreparation,
+    pub result: Result<Arc<layer_color::ProofLut>, layer_ui::ColorFeatureError>,
+}
+
 pub enum OwnerMsg {
     SystemStatus(layer_ui_app::SystemStatus),
     WindowControlOrder(ctk::WindowControlOrder),
@@ -79,6 +87,8 @@ pub enum OwnerMsg {
         seq: u64,
         accepted_ns: u64,
     },
+    ProofPrepared(Box<PreparedProof>),
+    ProofUploaded { owner: u64, serial: u64, result: Result<(), String> },
     RequestThumbnails(Vec<(u64, u64, bool)>),
     RequestBrushSwatches(Vec<(u32, Option<u64>)>),
     SetBrushPreview(Option<u64>),

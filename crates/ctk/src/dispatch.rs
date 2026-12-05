@@ -245,6 +245,7 @@ pub(crate) enum CaptureAction {
     #[default]
     None,
     Request,
+    FollowPointerCursor,
     Scroll,
     Release,
 }
@@ -396,11 +397,14 @@ impl GestureArbiter {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureCursorPolicy { PressedTarget, UnderPointer }
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureTransition {
     #[default]
     Unchanged,
-    Started(PointerSource),
+    Started(PointerSource, CaptureCursorPolicy),
     Released(PointerSource),
     Cancelled(PointerSource),
 }
@@ -525,7 +529,7 @@ impl<K> InputDispatcher<K> {
         Some(cap)
     }
 
-    pub(crate) fn discard_stale_capture(&mut self) -> Option<PointerSource> {
+    pub(crate) fn take_capture_source(&mut self) -> Option<PointerSource> {
         self.active_capture.take().map(|cap| cap.source)
     }
 
@@ -639,7 +643,9 @@ impl<K> InputDispatcher<K> {
                         deferred_touch_press: event.source.is_touch() && resp.capture == CaptureAction::Scroll,
                         long_press_due_ns,
                     });
-                    CaptureTransition::Started(event.source)
+                    CaptureTransition::Started(event.source, if resp.capture == CaptureAction::FollowPointerCursor {
+                        CaptureCursorPolicy::UnderPointer
+                    } else { CaptureCursorPolicy::PressedTarget })
                 } else {
                     cancelled_stale
                         .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled)

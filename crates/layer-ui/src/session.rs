@@ -185,7 +185,7 @@ mod renderer_lifecycle;
 pub use renderer_lifecycle::ThumbnailRequests;
 pub use document_files::*;
 pub use effects::{
-    GradientDestination, GradientEdit, GradientControls, AdjustmentChoice, EffectAction, FilterCategoryChoice, FilterPickerAction, FilterPickerState,
+    GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact, AdjustmentChoice, EffectAction, FilterCategoryChoice, FilterPickerAction, FilterPickerState,
     LayerPropertiesView, LayerPaper, PaperPickerView, PaperTileView, PropertyDisclosure, LayerDrawerSizing, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain,
 };
 pub use filter_loading::FilterLoadState;
@@ -792,9 +792,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     pub fn color_wheel_context(&self) -> ColorEditContext {
-        let mut context = self.color_edit_context();
-        context.slot = context.paint_slot;
-        context
+        self.color_edit_context().for_wheel()
     }
     /// Only committed workspace topology is durable. A process interruption
     /// during a drag must restore its starting layout, not an intermediate tear-off.
@@ -3159,8 +3157,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn dispatch(&mut self, action: UiAction) -> Result<UiChange, String> {
         if !action.is_host_report() {self.storage_activity.touch();}
         self.sync_workspace_view();
-        let result=self.dispatch_inner(action);
+        let mut result=self.dispatch_inner(action);
         self.sync_workspace_view();
+        let retired = self.retire_stale_scoped_color_contact();
+        if let Ok(change) = &mut result { change.regions |= retired; }
         result
     }
 
@@ -3212,6 +3212,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(swap) = color_history_session::paint_edit(&action).filter(|_| !self.defers(&action)) else {
             return self.dispatch_action(action);
         };
+        self.end_scoped_color_contact();
         let context = self.color_edit_context();
         let wheel_motion = matches!(&action, UiAction::Color { action: ColorAction::PickWheel { .. } });
         let before = self.paint_before();
@@ -3247,6 +3248,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let revision = self.engine.document().revision;
         if !self.rendering_suspended && !self.workspace_read_only && !self.workspace_transition && self.applies_open_mode(&action) { self.prepare_document_action()?; }
         if self.defer_document_action(&action) { return Ok(self.changed(regions::BRUSH | regions::COMMANDS, true)); }
+        self.dispatch_admitted_action(action, transforming, cropping, revision)
+    }
+    fn dispatch_admitted_action(&mut self, action: UiAction, transforming: bool, cropping: bool, revision: u64) -> Result<UiChange, String> {
+        if let UiAction::ScopedColorContact { scope, phase, action } = action {
+            return self.scoped_color_contact(scope, phase, action, |session, action| {
+                session.dispatch_admitted_action(UiAction::Color { action }, transforming, cropping, revision)
+            });
+        }
         self.end_holds_for_tool_choice(&action);
         if let UiAction::CommandSearch { action } = action {
             return self.command_search_action(action);
@@ -3619,7 +3628,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::Histogram { action } => { self.histogram_action(action)?; (HISTOGRAM, true) }
             UiAction::CommandSearch { .. } | UiAction::PenInput{..} => unreachable!("handled above"),
-            UiAction::MeasureCanvasBar { .. } | UiAction::RevealCanvasBar { .. } | UiAction::ToolbarEdit { .. } | UiAction::CanvasBarEdit { .. } | UiAction::ColorEdit { .. } | UiAction::Notice { .. } => {
+            UiAction::MeasureCanvasBar { .. } | UiAction::RevealCanvasBar { .. } | UiAction::ToolbarEdit { .. } | UiAction::CanvasBarEdit { .. } | UiAction::ColorEdit { .. } | UiAction::ScopedColorContact { .. } | UiAction::Notice { .. } => {
                 unreachable!("validated before dispatch")
             }
             UiAction::ToggleSliderBookmark { control } => {
@@ -4261,6 +4270,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::Color { action: ColorAction::Undo } => self.step_paint(false)?,
             UiAction::Color { action: ColorAction::Redo } => self.step_paint(true)?,
             UiAction::ColorContact { phase } => self.color_contact(phase)?,
+            UiAction::PrintProof { .. } => return Err(crate::ColorFeatureError::ProofInactive.proof_message(self.localization())),
             UiAction::Color { action: ColorAction::EditorMemory { memory } } => {
                 self.state.colors.apply(ColorAction::EditorMemory { memory: memory.clone() })
                     .and_then(|()| self.selection_masks.colors.apply(ColorAction::EditorMemory { memory }))

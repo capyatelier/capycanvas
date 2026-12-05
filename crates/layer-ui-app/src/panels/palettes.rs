@@ -75,7 +75,7 @@ impl PalettesPanel {
             let action = name.swatch.map_or_else(
                 || ColorLibraryAction::NameCurrent { color: name.color, name: text.clone() },
                 |id| ColorLibraryAction::Rename { id, name: text.clone() });
-            Update::intent(AppIntent::Ui(UiAction::Color { action: ColorAction::Library { action } })).with_rebuild().with_ime_changed()
+            Update::intent(AppIntent::from(UiAction::Color { action: ColorAction::Library { action } })).with_rebuild().with_ime_changed()
         } else { Update::consumed().with_rebuild().with_ime_changed() };
         if restore_focus { update.with_focus(name.return_focus) } else { update }
     }
@@ -175,13 +175,13 @@ impl PalettesPanel {
                             .and_then(|s| s.brush.color_library.preview_reorder(drag.palette_id, drag.swatch_id, slot))
                             .and_then(|p| p.action)
                         {
-                            return Some(Update::intent(AppIntent::Ui(UiAction::Color { action: ColorAction::Library { action } })).with_release().with_rebuild());
+                            return Some(Update::intent(AppIntent::from(UiAction::Color { action: ColorAction::Library { action } })).with_release().with_rebuild());
                         }
                     }
                     return Some(Update::consumed().with_release().with_rebuild());
                 }
                 if drag.geom.viewport.contains(event.pos) && ctx.snapshot.is_some_and(|s| s.brush.color_library.active == drag.palette_id) {
-                    Some(Update::intent(AppIntent::Ui(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Use { id: drag.swatch_id } } })).with_release())
+                    Some(Update::intent(AppIntent::from(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Use { id: drag.swatch_id } } })).with_release())
                 } else { Some(Update::consumed().with_release()) }
             }
             PointerPhase::Cancel | PointerPhase::Leave => self.drag.take().map(|_| { self.bump(); Update::consumed().with_release().with_rebuild() }),

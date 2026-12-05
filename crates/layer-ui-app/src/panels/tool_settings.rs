@@ -3,28 +3,47 @@ use ctk::{
     PointerPhase, ScrollAreaKey, ScrollView, SliderGroup, Span,
     Update, hash_key, place,
 };
-use ctk_scene::{CursorIcon, Rect, Size, TextAlign};
+use ctk_scene::{CursorIcon, Radii, Rect, Size, TextAlign};
+use layer_core::{EffectValue, GradientDefinition};
 use layer_ui::{
-    NumericKind, Panel, PanelScrollMeasurement, ToolSetting,
+    NumericKind, Panel, PanelScrollMeasurement, ToolSetting, UiAction,
 };
 use layer_ui_kit::components::controls::{
-    TextRole, ToolChoiceItem, ToolControlStyle, ToolSettingsRow, beside_row_rects, build_tool_settings_rows, labeled_segmented_rects,
-    paint_color_picker_sections,
+    TextRole, ToolChoiceItem, ToolChoices, ToolField, ToolNumberStyle, build_tool_settings_rows,
+    labeled_control_rows,
 };
 use layer_ui_kit::components::number_row::{
-    NumberRow, NumberRowMode,
+    NumberRow, NumberRowLayout, NumberRowMode,
 };
 use layer_ui_kit::metrics::tool_settings::*;
 
 use crate::SliderId;
-use crate::a11y::{slider_input_node_id, slider_node_id};
+use crate::a11y::slider_input_node_id;
 use crate::inventory::ElementKind;
-use crate::panel_ctx::{PanelContentContext, resolve_slider_fill_and_text};
+use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
     AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelMeasureContext,
     PanelModule, PanelPart, PanelPartKey,
-    dispatch_standard_panel_event, paint_tool_choice_menu, paint_tool_controls,
+    dispatch_standard_panel_event, paint_labeled_context_menu_button, paint_tool_choice_menu, paint_tool_controls,
 };
+
+pub(crate) fn choice_action(choice: ToolChoiceItem<'_>) -> UiAction {
+    match choice {
+        ToolChoiceItem::Choice(i) => i.action.clone(),
+        ToolChoiceItem::Command(i) => UiAction::Invoke { command: i.id },
+    }
+}
+
+pub(crate) fn tool_choice_menu<'a>(label: &str, items: impl Iterator<Item = ToolChoiceItem<'a>> + Clone) -> Option<layer_ui::ContextMenu> {
+    if !items.clone().any(ToolChoiceItem::enabled) { return None; }
+    Some(layer_ui::ContextMenu { title: label.to_owned(), sections: vec![items.map(|item| {
+        let mut choice = layer_ui::ContextMenuItem::command(item.label(), choice_action(item));
+        choice.selected = Some(item.selected());
+        choice.enabled = item.enabled();
+        choice.icon = item.icon().map(Into::into);
+        choice
+    }).collect()] })
+}
 
 const POLICY_SCROLL_OVERSCAN: f32 = 80.0;
 
@@ -53,14 +72,13 @@ impl PanelModule for ToolSettingsPanel {
     fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::InlineTextEditor> { self.controls.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
 
-
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         if ctx.snapshot.document.layer_tools.tool.picks_color() {
             let rows = if ctx.snapshot.brush.color_picker.calibrating { 1.0 } else { 2.0 };
             let h = ctx.metrics.spacing.panel_inset * 2.0 + rows * MEASURE_ROW_HEIGHT;
             return (h, Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }));
         }
-        let rows = build_tool_settings_rows(&ctx.snapshot.brush.tool_settings, &ctx.snapshot.brush.tool_extra,
+        let rows = build_tool_settings_rows(ctx.snapshot.brush.tool_panel_settings(), &ctx.snapshot.brush.tool_extra,
             &ctx.snapshot.brush.tool_actions, &ctx.snapshot.commands, &ctx.snapshot.settings.localization);
         let gap = ctx.metrics.spacing.sm;
         let h = ctx.metrics.spacing.panel_inset * 2.0 + rows.iter().map(|row| row.height(ctx.inner_width, gap) + gap).sum::<f32>();
@@ -75,27 +93,18 @@ impl PanelModule for ToolSettingsPanel {
             body, Span::inset(PAD, MIN_VIEWPORT_WIDTH), Span::inset(PAD, MIN_VIEWPORT_HEIGHT),
         );
         if ctx.snapshot.document.layer_tools.tool.picks_color() {
-            let picker = &ctx.snapshot.brush.color_picker;
-            let source_states = [
-                ctx.action_state(hash_key((80u8, 0u8)), true),
-                ctx.action_state(hash_key((80u8, 1u8)), picker.can_sample_layer),
-            ];
-            let size_states: Vec<_> = picker.sample_sizes.iter().enumerate()
-                .map(|(i, _)| ctx.action_state(hash_key((81u8, i)), true)).collect();
-            let (texts, hits) = paint_color_picker_sections(
-                &mut ctx.paint,
-                ctx.theme,
-                viewport,
-                &ctx.snapshot.brush.color_picker,
-                &ctx.snapshot.settings.localization,
-                source_states, &size_states,
-            );
-            for (r, t) in texts { ctx.record(ElementKind::TextRun, r, Some(t.as_str())); }
-            for hit in hits { ctx.push_action_hit(hit.rect, hit.key, hit.action); }
+            let menus: Vec<_> = ctx.snapshot.brush.color_picker.panel_choices(&ctx.snapshot.settings.localization).collect();
+            let rows = labeled_control_rows(&ctx.paint, ctx.theme, viewport, menus.iter().map(|(_, label, _)| label.as_ref()));
+            for ((id, label, items), (caption, button)) in menus.iter().zip(rows) {
+                ctx.text(caption, label, TextRole::Body, TextAlign::Start);
+                let Some(selected) = items.iter().find(|item| item.selected).or_else(|| items.first()) else { continue };
+                let menu = tool_choice_menu(label, ToolChoices::Items(items).iter());
+                paint_labeled_context_menu_button(ctx, button, None, &selected.label, hash_key(("color-picker", id)), menu, label);
+            }
             return;
         }
         let rows = build_tool_settings_rows(
-            &ctx.snapshot.brush.tool_settings,
+            ctx.snapshot.brush.tool_panel_settings(),
             &ctx.snapshot.brush.tool_extra,
             &ctx.snapshot.brush.tool_actions,
             &ctx.snapshot.commands,
@@ -114,183 +123,125 @@ impl PanelModule for ToolSettingsPanel {
             let y0 = scope.offset_y - POLICY_SCROLL_OVERSCAN;
             let column = column.window(y0, scope.offset_y + viewport.height + POLICY_SCROLL_OVERSCAN);
             for (idx, r) in column.place(viewport) {
-                self.paint_row(ctx, idx, &rows[idx], r, row_gap, brush_changed);
+                rows[idx].place(r, &m, brush_changed, |r, field| self.controls.paint_field(ctx, None, idx, r, field, Some(&self.gradient)));
             }
         });
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
-        match event {
-            PanelEvent::Pointer { event, part, hit_rect, ctx } => {
-                if let Some(upd) = self.controls.pointer(&mut self.sliders, event, part, hit_rect, ctx) { return upd; }
-                let mut combined = if event.phase == PointerPhase::Down {
-                    self.controls.blur(&mut self.sliders, || ctx.alloc_action_seq())
-                } else { Update::ignored() };
-                combined.merge(self.gradient.pointer(event, part, hit_rect).unwrap_or_else(|| dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders),
-                    PanelEvent::Pointer { event, part, hit_rect, ctx })));
-                if event.phase == PointerPhase::Down && combined.consumed
-                    && let Some(PanelPart::Slider { id, .. }) = part
-                { combined.push_focus(self.controls.slider_node(id)); }
-                combined
-            }
-            PanelEvent::Scroll { delta, modifiers, part } => self.controls.wheel(&mut self.sliders, delta, modifiers, part)
-                .unwrap_or_else(|| dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders), PanelEvent::Scroll { delta, modifiers, part })),
+        let gradient = &mut self.gradient;
+        self.controls.dispatch(&mut self.sliders, Some(&mut self.scroll), event, |_, event| match event {
+            PanelEvent::Pointer { event, part, hit_rect, .. } => gradient.pointer(event, *part, *hit_rect),
             PanelEvent::Key { key, focused, ctx } => {
-                let upd = self.gradient.key(key, focused, ctx);
-                if upd.consumed { upd } else { self.controls.key(&mut self.sliders, key, focused, ctx) }
+                let update = gradient.key(key, *focused, ctx);
+                update.consumed.then_some(update)
             }
-            PanelEvent::Ime(ime) => self.controls.ime(&mut self.sliders, ime),
-            PanelEvent::FocusLost(node) => self.controls.focus_lost(&mut self.sliders, node),
-            PanelEvent::Cancel => {
-                let mut out = self.controls.cancel(&mut self.sliders);
-                out.merge(self.gradient.cancel());
-                out.merge(dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders), PanelEvent::Cancel));
-                out
-            }
-            other => dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders), other),
-        }
+            PanelEvent::Cancel => Some(gradient.cancel()),
+            _ => None,
+        })
     }
 
 }
 
-impl ToolSettingsPanel {
-    fn paint_row(
-        &self,
-        ctx: &mut PanelContentContext<'_>,
-        idx: usize,
-        row: &ToolSettingsRow<'_>,
-        r: Rect,
-        row_gap: f32,
-        brush_changed: bool,
-    ) {
-        let m = ctx.theme.metrics;
-        match row {
-            ToolSettingsRow::Heading(title) => {
-                let tr = place(r, Span::FILL, Span::start(HEADING_TOP_OFFSET, m.typography.sm.line_height));
-                ctx.text(tr, title, TextRole::SectionHeading, TextAlign::Start);
+impl NumericPanelControls {
+    pub(crate) fn dispatch(
+        &mut self, sliders: &mut AppSliderGroup, scroll: Option<&mut ScrollView>, mut event: PanelEvent<'_, '_>,
+        specific: impl FnOnce(&mut AppSliderGroup, &mut PanelEvent<'_, '_>) -> Option<Update<AppIntent>>,
+    ) -> Update<AppIntent> {
+        let mut update = Update::ignored();
+        let mut focus = None;
+        if let PanelEvent::Pointer { event, part, hit_rect, ctx } = &mut event {
+            if let Some(result) = self.pointer(sliders, event, *part, *hit_rect, ctx) { return result; }
+            if event.phase == PointerPhase::Down {
+                update = self.blur(sliders, || ctx.alloc_action_seq());
+                if let Some(PanelPart::Slider { id, .. }) = part { focus = Some(self.slider_node(id)); }
             }
-            ToolSettingsRow::Setting(s) => self.paint_setting_row(ctx, s, r),
-            ToolSettingsRow::Range { label, bounds } => self.controls.paint_range(ctx, label, *bounds, r, false),
-            ToolSettingsRow::Beside { choice_items, columns, settings } => {
-                let (grid_r, setting_rects) = beside_row_rects(
-                    r, (*columns).max(1) as usize, choice_items.len(), settings.len(), row_gap, m.spacing.lg,
-                );
-                paint_tool_controls(ctx, grid_r, ToolControlStyle::Grid { columns: *columns as usize },
-                    choice_items.iter().map(ToolChoiceItem::Choice), |i| hash_key((8u8, idx, i)));
-                for (s, sr) in settings.iter().zip(setting_rects) {
-                    self.paint_setting_row(ctx, s, sr);
-                }
-            }
-            ToolSettingsRow::Choice { label, labeled: true, segmented: true, items, .. } => {
-                let (lr, seg_r) = labeled_segmented_rects(r, items.len(), &m);
-                ctx.text(lr, label, TextRole::Body, TextAlign::Start);
-                paint_tool_controls(ctx, seg_r, ToolControlStyle::Segmented { vertical: false },
-                    items.iter().map(ToolChoiceItem::Choice), |i| hash_key((4u8, idx, i)));
-            }
-            ToolSettingsRow::Choice { label, segmented: true, items, .. } => {
-                let seg_r = paint_titled_slot(ctx, r, label, CHOICE_SEG_HEIGHT);
-                paint_tool_controls(ctx, seg_r, ToolControlStyle::Segmented { vertical: false },
-                    items.iter().map(ToolChoiceItem::Choice), |i| hash_key((4u8, idx, i)));
-            }
-            ToolSettingsRow::Choice { label, columns: Some(cols), items, .. } => {
-                let grid_r = paint_titled_slot(ctx, r, label, (r.height - m.typography.label.line_height).max(SEG_BTN_SIZE));
-                paint_tool_controls(ctx, grid_r, ToolControlStyle::Grid { columns: *cols as usize },
-                    items.iter().map(ToolChoiceItem::Choice), |i| hash_key((8u8, idx, i)));
-            }
-            ToolSettingsRow::Choice { label, items, .. } => {
-                let btn_r = paint_titled_slot(ctx, r, label, SEG_BTN_SIZE);
-                paint_tool_choice_menu(ctx, btn_r, label, hash_key((5u8, idx)), items.iter().map(ToolChoiceItem::Choice));
-            }
-            ToolSettingsRow::CheckItem(item) => paint_tool_controls(ctx, r, ToolControlStyle::Check { compact: false },
-                std::iter::once(ToolChoiceItem::Choice(item)), |_| hash_key((1u8, idx))),
-            ToolSettingsRow::Gradient(control) => self.gradient.paint(ctx, r, control, &self.controls, !control.disabled),
-            ToolSettingsRow::Action { state, checkable } => {
-                let (style, code) = if *checkable { (ToolControlStyle::Check { compact: false }, 2u8) } else { (ToolControlStyle::Button, 3u8) };
-                paint_tool_controls(ctx, r, style, std::iter::once(ToolChoiceItem::Command(state)), |_| hash_key((code, idx)));
-            }
-            ToolSettingsRow::CommandGroup { label, segmented, commands } => {
-                let btn_r = paint_titled_slot(ctx, r, label, SEG_BTN_SIZE);
-                let items = commands.iter().copied().map(ToolChoiceItem::Command);
-                if *segmented {
-                    paint_tool_controls(ctx, btn_r, ToolControlStyle::Segmented { vertical: false }, items, |i| hash_key((7u8, idx, i)));
-                } else {
-                    paint_tool_choice_menu(ctx, btn_r, label, hash_key((6u8, idx)), items);
-                }
-            }
-            ToolSettingsRow::ActionRow { row_kind, commands } => paint_tool_controls(ctx, r,
-                ToolControlStyle::ActionRow { kind: *row_kind, brush_changed },
-                commands.iter().copied().map(ToolChoiceItem::Command), |i| hash_key((9u8, idx, i))),
         }
-    }
-
-    fn paint_setting_row(&self, ctx: &mut PanelContentContext<'_>, s: &ToolSetting, rect: Rect) {
-        let id = SliderId::ToolSetting(s.id);
-        let value = ctx.slider_value(&id, s.value);
-        let (fill, readout) = resolve_slider_fill_and_text(&s.numeric, value);
-        let node = ctx.scoped_node(slider_node_id(ctx.panel, &id));
-        let readout_node = ctx.scoped_node(slider_input_node_id(ctx.panel, &id));
-        let readout_part = PanelPart::NumericReadout { id: id.clone(), numeric: s.numeric.clone(), value };
-        let editing_geom = self.controls.state.editing_geometry(&id);
-        let editing = editing_geom.is_some();
-        let focus_dial = !editing && s.numeric.kind == NumericKind::Dial
-            && self.controls.state.focused_control() == Some(&id);
-        let row_state = if s.numeric.kind == NumericKind::Dial {
-            ctx.interaction_for_part(&PanelPartKey::NumericDial(id.clone()), Some(readout_node))
-        } else {
-            ctx.interaction_for_part(&PanelPartKey::Slider(id.clone()), Some(node))
-        };
-        let readout_state = ctx.interaction_for(&readout_part, Some(readout_node));
-        let readout_state = readout_state.with(Interaction::FOCUS_VISIBLE, !focus_dial && readout_state.is_focus_visible());
-        let pre = NumberRow::layout(
-            rect, ctx.theme, s.numeric.kind == NumericKind::Slider, s.numeric.kind == NumericKind::Dial,
-        );
-        let thumb_track = pre.track_rect.unwrap_or(rect);
-        let thumb_tx = ctx.slider_thumb(&id, thumb_track, false, fill);
-        let mode = match s.numeric.kind {
-            NumericKind::Slider => NumberRowMode::Slider { fill, thumb_transform: thumb_tx },
-            NumericKind::Dial => NumberRowMode::Dial { degrees: f64::from(value) * s.numeric.scale },
-            NumericKind::Number => NumberRowMode::Number,
-        };
-        let layout = NumberRow {
-            rect, label: s.label.as_ref(), readout: readout.as_str(), mode, row_state, readout_state,
-            editor: editing_geom.as_ref().map(|(g, _)| g),
-            invalid: editing_geom.as_ref().is_some_and(|(_, inv)| *inv),
+        let handled = specific(sliders, &mut event);
+        if matches!(event, PanelEvent::Cancel) {
+            update.merge(self.cancel(sliders));
+            if let Some(result) = handled { update.merge(result); }
+            update.merge(dispatch_standard_panel_event(scroll, Some(sliders), event));
+            return update;
         }
-        .paint(&mut ctx.paint, ctx.theme);
-
-        ctx.record(ElementKind::Slider, rect, Some(s.label.as_ref()));
-        ctx.record(ElementKind::TextRun, layout.label_rect, Some(s.label.as_ref()));
-        ctx.record(ElementKind::TextRun, layout.readout_rect, Some(readout.as_str()));
-
-        let track_hit = layout.track_rect.map_or(rect, |tr| {
-            let top = tr.y - ctx.theme.metrics.spacing.md;
-            Rect::new(rect.x, top, (layout.readout_rect.x - rect.x).max(tr.width), rect.max_y() - top)
+        let handled = handled.unwrap_or_else(|| match event {
+            PanelEvent::Key { key, focused, ctx } => self.key(sliders, key, focused, ctx),
+            PanelEvent::Ime(ime) => self.ime(sliders, ime),
+            PanelEvent::FocusLost(node) => self.focus_lost(sliders, node),
+            PanelEvent::Scroll { delta, modifiers, part } => self.wheel(sliders, delta, modifiers, part)
+                .unwrap_or_else(|| dispatch_standard_panel_event(scroll, Some(sliders), event)),
+            _ => dispatch_standard_panel_event(scroll, Some(sliders), event),
         });
-        ctx.bind_slider(
-            id.clone(), thumb_tx, thumb_track, false, Some(track_hit), Some(layout.readout_rect), &s.numeric, value,
-        );
-        ctx.push_part_cursor(
-            layout.label_rect, CursorIcon::Default,
-            PanelPart::NumericLabel { id: id.clone(), numeric: s.numeric.clone() },
-        );
-        ctx.bind_numeric_readout(readout_node, readout_part, layout.readout_rect, editing);
-        if let Some(dial_r) = layout.dial_rect {
-            ctx.push_part_cursor(
-                dial_r, CursorIcon::Pointer,
-                PanelPart::NumericDial { id, numeric: s.numeric.clone(), value },
-            );
+        update.merge(handled);
+        if update.consumed && let Some(node) = focus { update.push_focus(node); }
+        update
+    }
+}
+
+impl NumericPanelControls {
+    pub(super) fn paint_field(&self, ctx: &mut PanelContentContext<'_>, tile: Option<u32>, row: usize, rect: Rect,
+        field: ToolField<'_>, gradient: Option<&super::gradient::GradientEditor>) {
+        let key = |kind, item| match (tile, item) {
+            (Some(tile), Some(i)) => hash_key((kind, tile, row, i)),
+            (Some(tile), None) => hash_key((kind, tile, row)),
+            (None, Some(i)) => hash_key((kind, row, i)),
+            (None, None) => hash_key((kind, row)),
+        };
+        match field {
+            ToolField::Text(label, role) => ctx.text(rect, label, role, TextAlign::Start),
+            ToolField::Number(setting, style) => self.paint_number(ctx, setting, rect, style),
+            ToolField::Range(label, bounds, vertical) => self.paint_range(ctx, label, bounds, rect, vertical),
+            ToolField::Gradient(control) => {
+                if let Some(editor) = gradient { editor.paint(ctx, rect, control, self, !control.disabled); }
+                else {
+                    let default = GradientDefinition::default();
+                    let value = match &control.value { EffectValue::Gradient(g) => g, _ => &default };
+                    ctx.gradient_bar(rect, Radii::uniform(ctx.theme.metrics.radius.control), value, None, Interaction::NONE);
+                    ctx.record(ElementKind::CustomDrawing, rect, None);
+                }
+            }
+            ToolField::Buttons(items, style, kind) => paint_tool_controls(ctx, rect, style, items.iter(),
+                |i| key(kind, (!matches!(items, ToolChoices::One(_))).then_some(i))),
+            ToolField::Menu(label, items, kind) => paint_tool_choice_menu(ctx, rect, label, key(kind, None), items.iter()),
         }
     }
 
-
-}
-
-fn paint_titled_slot(ctx: &mut PanelContentContext<'_>, r: Rect, label: &str, h: f32) -> Rect {
-    if label.is_empty() { return r; }
-    let m = ctx.theme.metrics;
-    let lr = place(r, Span::FILL, Span::start(0.0, m.typography.sm.line_height));
-    ctx.text(lr, label, TextRole::CaptionSecondary, TextAlign::Start);
-    Rect::new(r.x, r.y + m.typography.label.line_height, r.width, h)
+    fn paint_number(&self, ctx: &mut PanelContentContext<'_>, s: &ToolSetting, rect: Rect, style: ToolNumberStyle) {
+        let id = SliderId::ToolSetting(s.id);
+        let (value, fill, mut text, mut state) = ctx.slider_eval(&id, &s.numeric, s.value);
+        let compact = matches!(style, ToolNumberStyle::Compact { .. });
+        if compact { text = s.numeric.compact_text(f64::from(value)); }
+        let readout = ctx.scoped_node(slider_input_node_id(ctx.panel, &id));
+        let part = PanelPart::NumericReadout { id: id.clone(), numeric: s.numeric.clone(), value };
+        let editor = self.state.editing_geometry(&id);
+        let mut field_state = ctx.interaction_for(&part, Some(readout));
+        if matches!(style, ToolNumberStyle::Panel) && s.numeric.kind == NumericKind::Dial {
+            state = ctx.interaction_for_part(&PanelPartKey::NumericDial(id.clone()), Some(readout));
+            if editor.is_none() && self.state.focused_control() == Some(&id) { field_state = field_state.with(Interaction::FOCUS_VISIBLE, false); }
+        }
+        let layout = NumberRowLayout::for_setting(&ctx.paint, ctx.theme, style, rect, s, editor.is_none().then_some(text.as_str()), state);
+        let track = layout.track_rect.unwrap_or(rect);
+        let vertical = matches!(style, ToolNumberStyle::Compact { vertical: true });
+        let thumb = ctx.slider_thumb(&id, track, vertical, fill);
+        NumberRow { layout, label: &s.label, readout: &text, mode: NumberRowMode::for_setting(style, s, fill, value, thumb),
+            row_state: state, readout_state: field_state, editor: editor.as_ref().map(|(g, _)| g), invalid: editor.as_ref().is_some_and(|(_, bad)| *bad) }
+            .paint(&mut ctx.paint, ctx.theme);
+        match style {
+            ToolNumberStyle::Panel => ctx.record(ElementKind::Slider, rect, Some(&s.label)),
+            ToolNumberStyle::Compact { .. } => ctx.record(ElementKind::Slider, rect, Some(&text)),
+            ToolNumberStyle::Toolbar { .. } => ctx.record(ElementKind::Slider, track, None),
+        }
+        if !layout.label_rect.is_empty() { ctx.record(ElementKind::TextRun, layout.label_rect, Some(&s.label)); }
+        if !compact { ctx.record(ElementKind::TextRun, layout.readout_rect, Some(&text)); }
+        ctx.bind_slider(id.clone(), thumb, track, vertical, Some(layout.hit_rect), Some(layout.readout_rect), &s.numeric, value);
+        if matches!(style, ToolNumberStyle::Panel) {
+            ctx.push_part_cursor(layout.label_rect, CursorIcon::Default, PanelPart::NumericLabel { id: id.clone(), numeric: s.numeric.clone() });
+        }
+        ctx.bind_numeric_readout(readout, part, layout.readout_rect, editor.is_some());
+        if let Some(dial) = layout.dial_rect {
+            ctx.push_part_cursor(dial, CursorIcon::Pointer, PanelPart::NumericDial { id, numeric: s.numeric.clone(), value });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -306,6 +257,7 @@ mod tests {
     use layer_ui_kit::components::controls::push_tool_option_rows;
 
     use super::*;
+    use layer_ui_kit::components::controls::ToolSettingsRow;
     use crate::a11y::DRAWING_CANVAS_NODE_ID;
     use crate::host::WorkspaceHost;
 
@@ -432,6 +384,77 @@ mod tests {
     }
 
     #[test]
+    fn default_brush_panel_shows_its_key_settings_and_opens_the_brush_editor() {
+        let (mut session, mut host) = build_host();
+        let original = snapshot_of(&session);
+        let change = session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
+        let next = original.publish_session(&mut session, change, 2);
+        assert_eq!(next.brush.tool_panel_settings().map(|s| s.id).collect::<Vec<_>>(),
+            session.state().tool_panel_settings().map(|s| s.id).collect::<Vec<_>>());
+        assert!(next.brush.tool_panel_settings().count() < next.brush.tool_settings.len());
+        host.update_snapshot(Arc::new(next), 2);
+        host.build_scene([1440.0, 900.0], 1.0, Some(true), 2);
+        let rect = host.hits().iter().find_map(|(r, hit)| {
+            host.parts().with_panel(*hit, |p, part| (p == Panel::ToolSettings
+                && matches!(part.button_action(), Some(UiAction::Invoke { command: CommandId::EditBrush }))).then_some(*r)).flatten()
+        }).expect("Edit Brush must be reachable without scrolling past advanced settings");
+        assert!(session.state().brush_settings.is_none());
+        let opened = click_center(&mut host, rect, 3);
+        assert_eq!(opened.actions(), vec![UiAction::Invoke { command: CommandId::EditBrush }]);
+        for action in opened.actions() { session.dispatch(action).unwrap(); }
+        assert!(session.state().brush_settings.is_some());
+    }
+
+    #[test]
+    fn mounted_picker_dropdown_activates_real_sample_size_and_calibration_omits_source() {
+        let (mut session, mut host) = build_host();
+        session.dispatch(UiAction::ColorPicker { action: ColorPickerAction::Toggle }).unwrap();
+        host.update_snapshot(Arc::new(snapshot_of(&session)), 2);
+        host.build_scene([1440.0, 900.0], 1.0, Some(true), 2);
+        let menus = |host: &WorkspaceHost| host.hits().iter().filter_map(|(_, hit)| {
+            host.parts().with_panel(*hit, |p, part| {
+                if p == Panel::ToolSettings && let PanelPart::Menu { model, node, .. } = part {
+                    Some((*node, model.clone()))
+                } else { None }
+            }).flatten()
+        }).collect::<Vec<_>>();
+        let picker = menus(&host);
+        assert_eq!(picker.len(), 2);
+        let (node, size) = picker.iter().find(|(_, m)| matches!(m.sections[0][0].action,
+            Some(UiAction::SetColorSampleSize { .. }))).unwrap();
+        assert_eq!(size.sections[0].len(), session.state().color_picker.sample_sizes.len());
+        let tree = host.build_accessibility_tree();
+        for (id, model) in &picker {
+            let button = &tree.nodes.iter().find(|(n, _)| n == id).unwrap().1;
+            assert_eq!(button.label(), Some(model.title.as_str()));
+            assert_eq!(button.has_popup(), Some(accesskit::HasPopup::Menu));
+        }
+        let click = |node| accesskit::ActionRequest { action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT, target_node: node, data: None };
+        assert!(host.apply_accessibility_action(click(*node), 3).consumed);
+        host.build_scene([1440.0, 900.0], 1.0, Some(true), 4);
+        let other = size.sections[0].iter().find(|i| i.selected == Some(false)).unwrap();
+        let item = host.build_accessibility_tree().nodes.into_iter()
+            .find(|(_, n)| n.label() == Some(other.label.as_str()) && n.supports_action(accesskit::Action::Click)).unwrap().0;
+        let selected = host.apply_accessibility_action(click(item), 5);
+        assert_eq!(selected.actions().as_slice(), std::slice::from_ref(other.action.as_ref().unwrap()));
+        for a in selected.actions() { session.dispatch(a).unwrap(); }
+        assert_eq!(other.action, Some(UiAction::SetColorSampleSize { width: session.state().color_picker.sample_width }));
+
+        session.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "white_balance".into() } }).unwrap();
+        session.frame(1, 1).unwrap();
+        let calibrate = session.state().layer_properties.actions.iter().find(|a| matches!(
+            a.action, layer_ui::EffectAction::Calibrate { .. })).unwrap().action.clone();
+        session.dispatch(UiAction::Effect { action: calibrate }).unwrap();
+        assert!(session.state().color_picker.calibrating);
+        host.update_snapshot(Arc::new(snapshot_of(&session)), 6);
+        host.build_scene([1440.0, 900.0], 1.0, Some(true), 6);
+        let calibration = menus(&host);
+        assert_eq!(calibration.len(), 1);
+        assert!(matches!(calibration[0].1.sections[0][0].action, Some(UiAction::SetColorSampleSize { .. })));
+    }
+
+    #[test]
     fn mounted_tool_choice_pointer_and_accessibility_use_the_same_live_action() {
         let (mut s, mut host) = build_host();
         s.dispatch(UiAction::Invoke { command: CommandId::TonalSelect }).unwrap();
@@ -476,6 +499,7 @@ mod tests {
         assert!(host.control_takes_key(&key_press(0x0032, "2")));
 
         host.build_scene([1440.0, 900.0], 1.0, Some(true), 200);
+        assert_eq!(find_readout_rect(&host, "size").width, 68.0);
         let hover = host.pointer_hover(Some([readout_r.x + 10.0, readout_r.y + 10.0]), 250);
         let _ = hover;
         assert_eq!(host.desired_cursor(), CursorIcon::Text);
@@ -530,11 +554,44 @@ mod tests {
     }
 
     #[test]
+    fn numeric_scrub_keeps_contact_and_resolves_cursor_at_the_pointer_on_the_presented_frame() {
+        let (mut session, mut host) = build_host();
+        let viewport = [1440.0, 900.0];
+        let readout = find_readout_rect(&host, "size");
+        let inside = [readout.x + readout.width / 2.0, readout.y + readout.height / 2.0];
+        let outside = [inside[0], readout.y - 3.0];
+        host.record_submitted_scene(7);
+        host.ack_scene_presented(7);
+        let mouse = |phase, pos, t| PointerEvent::mouse(MouseButton::Primary, phase, pos, viewport, t);
+        let origin = session.state().brush.diameter;
+        host.dispatch_pointer_for_scene(mouse(PointerPhase::Down, inside, 10), 7);
+        assert!(host.has_pointer_capture());
+        assert_eq!(host.desired_cursor(), CursorIcon::NsResize);
+        let moved = host.dispatch_pointer_for_scene(mouse(PointerPhase::Move, outside, 11), 7);
+        for a in moved.actions() { session.dispatch(a).unwrap(); }
+        assert!(session.state().brush.diameter > origin);
+        assert!(host.has_pointer_capture() && moved.cursor_changed);
+        assert_eq!(host.desired_cursor(), CursorIcon::Default);
+        let src = ctk::PointerSource::Mouse { button: MouseButton::Primary };
+        host.presented_hover(Some((inside, src, Default::default())), 12);
+        assert_eq!(host.desired_cursor(), CursorIcon::NsResize);
+        host.presented_hover(Some((outside, src, Default::default())), 13);
+        assert_eq!(host.desired_cursor(), CursorIcon::Default);
+        let up = host.dispatch_pointer_for_scene(mouse(PointerPhase::Up, outside, 14), 7);
+        assert!(up.consumed && !host.has_pointer_capture());
+    }
+
+    #[test]
     fn held_size_slider_matches_native_precision_without_changing_immediate_drag() {
         let (mut s, mut host) = build_host();
         s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 18.0 }).unwrap();
         host.update_snapshot(Arc::new(snapshot_of(&s)), 2);
         host.build_scene([1440.0, 900.0], 1.0, Some(true), 2);
+        let readout = find_readout_rect(&host, "size");
+        let font = layer_ui_kit::CapyTheme::dark_default().metrics.typography.body;
+        let style = ctk_scene::TextStyle::new(font.size).with_weight(font.weight).with_tabular_nums(true);
+        let text_width = ctk::with_shared_measurer(|m| m.measure(ctk_scene::TextMeasureRequest::new("18 px", style)).width);
+        assert_eq!(readout.width, (text_width + 2.0 * ctk::widget::number_field::READOUT_PAD_X).ceil());
         let track = host.hits().iter().find_map(|(rect, hit)| {
             host.parts().with_panel(*hit, |p, part| match part {
                 PanelPart::Slider { id: SliderId::ToolSetting("size"), track_offset, .. }
@@ -547,6 +604,8 @@ mod tests {
         let numeric = s.state().tool_settings.iter().find(|ts| ts.id == "size").unwrap().numeric.clone();
         let direct_fill = 0.5 + ((next[0] - track.x).floor() - (pos[0] - track.x).floor()) / track.width;
         let direct_value = crate::panel_ctx::resolve_slider_position(&numeric, 32.0, direct_fill);
+        host.pointer_hover(Some(pos), 3);
+        assert_eq!(host.desired_cursor(), CursorIcon::Default);
         let mut send = |phase, point, now| {
             let out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, phase, point, [1440.0, 900.0], now));
             for action in out.actions() { s.dispatch(action).unwrap(); }

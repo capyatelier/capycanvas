@@ -631,6 +631,16 @@ impl Default for CapyTheme {
 }
 
 impl CapyTheme {
+    pub fn popup_menu_style(&self, attached: bool) -> MenuStyle {
+        let mut style = self.menu_style(CapyClass, SurfaceTone::Opaque, Interaction::default());
+        if !attached {
+            style.anchor_align = ctk::PlacementAlign::Start;
+            style.anchor_gap = 0.0;
+        }
+        style
+    }
+
+
     const fn build_tokens(palette: CapyPalette, m: CapyMetrics) -> Tokens {
         Tokens {
             color: palette.to_color_tokens(),

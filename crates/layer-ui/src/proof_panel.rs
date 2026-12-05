@@ -75,10 +75,9 @@ pub fn apply<R: layer_render::CanvasRenderer>(session: &mut crate::UiSession<R>,
                 return Err("Invalid Proof contact".into());
             }
             let recipe = session.effective_sdr_rendition();
-            let hit = sdr_dial(size, recipe, Some(origin), None)?["hit"].as_u64();
-            let Some(part) = hit else { return session.edit_sdr_rendition(crate::ContactPhase::Cancel, recipe); };
-            let value = sdr_dial(size, recipe, Some(point), Some(part as u8))?;
-            let recipe = serde_json::from_value(value["recipe"].clone()).map_err(|e| e.to_string())?;
+            let geom = crate::parameter_pad::ParameterDialGeometry::new(size).ok_or("Invalid Proof dial size")?;
+            let Some(part) = sdr_dial_part(&geom, origin) else { return session.edit_sdr_rendition(crate::ContactPhase::Cancel, recipe); };
+            let recipe = sdr_dial_recipe(&geom, recipe, part, point)?;
             session.edit_sdr_rendition(phase, recipe)
         }
         ProofAction::Mode { mode } => session.select_proof_mode(mode),
@@ -206,6 +205,51 @@ impl ProofSimulation {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PrintProofEdit {
+    Profile { space: layer_core::color::RgbSpace },
+    Intent { value: RenderingIntent },
+    Simulation { value: ProofSimulation },
+    BlackPointCompensation { enabled: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrintProofRevision {
+    pub renderer: u64,
+    pub edits: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrintProofView {
+    pub profile_name: Option<String>,
+    pub builtin_profile: Option<layer_core::color::RgbSpace>,
+    pub intent: RenderingIntent,
+    pub bpc: bool,
+    pub simulation: ProofSimulation,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl Default for PrintProofView {
+    fn default() -> Self { PrintProofSettings::default().view() }
+}
+
+fn proof_bpc_available(intent: RenderingIntent) -> bool { intent != RenderingIntent::AbsoluteColorimetric }
+
+impl PrintProofView {
+    pub fn from_recipe(recipe: Option<&ProofRecipe>) -> Self {
+        let Some(recipe) = recipe else { return Self::default(); };
+        Self {
+            profile_name: Some(recipe.name.clone()),
+            builtin_profile: match recipe.profile { layer_core::color::ColorProfile::Builtin(space) => Some(space), _ => None },
+            intent: recipe.conversion.intent, bpc: recipe.conversion.black_point_compensation && proof_bpc_available(recipe.conversion.intent),
+            simulation: ProofSimulation::from_recipe(recipe), busy: false, error: None,
+        }
+    }
+    pub fn bpc_available(&self) -> bool { proof_bpc_available(self.intent) }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrintProofSettings {
     pub profile: Option<ExportProfile>,
@@ -224,6 +268,23 @@ impl Default for PrintProofSettings {
     }
 }
 impl PrintProofSettings {
+    pub fn edit(&mut self, edit: PrintProofEdit) {
+        match edit {
+            PrintProofEdit::Profile { space } => self.profile = Some(ExportProfile::builtin(space)),
+            PrintProofEdit::Intent { value } => self.intent = value,
+            PrintProofEdit::Simulation { value } => self.simulation = value,
+            PrintProofEdit::BlackPointCompensation { enabled } if self.bpc_available() => self.bpc = enabled,
+            PrintProofEdit::BlackPointCompensation { .. } => {}
+        }
+    }
+    pub fn view(&self) -> PrintProofView {
+        PrintProofView {
+            profile_name: self.profile.as_ref().map(|p| p.name.clone()),
+            builtin_profile: self.profile.as_ref().and_then(|p| match p.profile { layer_core::color::ColorProfile::Builtin(space) => Some(space), _ => None }),
+            intent: self.intent, bpc: self.bpc && self.bpc_available(), simulation: self.simulation,
+            busy: false, error: None,
+        }
+    }
     pub fn from_recipe(recipe: &ProofRecipe) -> Result<Self, String> {
         Ok(Self {
             profile: Some(ExportProfile {
@@ -237,7 +298,7 @@ impl PrintProofSettings {
         })
     }
     pub fn bpc_available(&self) -> bool {
-        self.intent != RenderingIntent::AbsoluteColorimetric
+        proof_bpc_available(self.intent)
     }
     pub fn recipe(&self) -> Result<ProofRecipe, crate::ColorFeatureError> {
         let p = self.profile.as_ref().ok_or(crate::ColorFeatureError::ProofChoosePrintProfile)?;
@@ -267,11 +328,32 @@ pub const SDR_READOUT_ICONS: [&str; 4] = [
 
 /// Part 0 is the field, 1/2 the arcs and 3 reset.
 pub fn sdr_dial_hit(size: f32, p: [f32; 2]) -> Option<u8> {
-    let g=crate::parameter_pad::ParameterDialGeometry::new(size)?;
+    sdr_dial_part(&crate::parameter_pad::ParameterDialGeometry::new(size)?, p)
+}
+
+fn sdr_dial_part(g: &crate::parameter_pad::ParameterDialGeometry, p: [f32; 2]) -> Option<u8> {
     let [x,y,w,h]=g.reset;
     if p[0]>=x&&p[0]<=x+w&&p[1]>=y&&p[1]<=y+h {Some(3)}
     else if let Some(i)=g.arcs.iter().position(|a|a.contains(p)){Some(i as u8+1)}
     else if (p[0]-g.field.center[0]).hypot(p[1]-g.field.center[1])<=g.field.disc_radius(){Some(0)}else{None}
+}
+
+pub fn sdr_dial_recipe(
+    g: &crate::parameter_pad::ParameterDialGeometry, mut recipe: layer_core::color::hdr::SdrRendition,
+    part: u8, p: [f32; 2],
+) -> Result<layer_core::color::hdr::SdrRendition, String> {
+    match part {
+        0 => recipe = sdr_from_pad(recipe, sdr_tone_pad().values(g.field.disc_components(p).map(f64::from))),
+        1 | 2 => {
+            let control = &sdr_number_controls()[part as usize - 1].numeric;
+            let value = control.min + (control.max - control.min) * f64::from(g.arcs[part as usize - 1].fraction(p));
+            let value = ((value / control.step).round() * control.step).clamp(control.min, control.max) as f32;
+            if part == 1 { recipe.exposure = value; } else { recipe.highlight_color = value; }
+        }
+        3 => recipe = layer_core::color::hdr::SdrRendition { headroom: recipe.headroom, ..Default::default() },
+        _ => return Err("Invalid Proof dial control".into()),
+    }
+    Ok(recipe)
 }
 
 /// GTK's dial geometry and square/disc mapping, shared by every host. A
@@ -281,19 +363,9 @@ pub fn sdr_dial(size: f32, mut recipe: layer_core::color::hdr::SdrRendition,
     use crate::parameter_pad::ParameterDialGeometry;
     let g=ParameterDialGeometry::new(size).ok_or("Invalid Proof dial size")?;
     let pad=sdr_tone_pad();
-    let hit=point.and_then(|p| sdr_dial_hit(size, p));
+    let hit=point.and_then(|p| sdr_dial_part(&g, p));
     if let (Some(p),Some(part))=(point,part.or(hit)) {
-        match part {
-            0=>recipe=sdr_from_pad(recipe,pad.values(g.field.disc_components(p).map(f64::from))),
-            1|2=>{
-                let control=&sdr_number_controls()[part as usize-1].numeric;
-                let value=control.min+(control.max-control.min)*f64::from(g.arcs[part as usize-1].fraction(p));
-                let value=((value/control.step).round()*control.step).clamp(control.min,control.max) as f32;
-                if part==1 {recipe.exposure=value}else{recipe.highlight_color=value}
-            },
-            3=>recipe=layer_core::color::hdr::SdrRendition{headroom:recipe.headroom,..Default::default()},
-            _=>return Err("Invalid Proof dial control".into()),
-        }
+        recipe = sdr_dial_recipe(&g, recipe, part, p)?;
     }
     let values=sdr_pad_values(recipe);
     let fractions=[(recipe.exposure+2.)/4.,recipe.highlight_color];
@@ -598,6 +670,7 @@ mod tests {
                 assert_eq!(v["hit"],part+1);
                 let r:layer_core::color::hdr::SdrRendition=serde_json::from_value(v["recipe"].clone()).unwrap();
                 assert_eq!(r.headroom,12.);
+                assert_eq!(r, sdr_dial_recipe(&g, recipe, part as u8 + 1, p).unwrap());
                 assert!((if part==0 {r.exposure-1.}else{r.highlight_color-0.75}).abs()<1e-5);
             }
             let p=g.field.disc_marker([1.,1.]);

@@ -113,6 +113,7 @@ pub enum ContinuousKey {
     Rotation,
     ColorWheel(std::mem::Discriminant<ColorWheelPart>),
     HdrIntensity,
+    ScopedColorMotion(layer_ui::ColorContactScope),
     DragDivider(u32),
     DragWorkspace,
     ResizeFloating(u32, std::mem::Discriminant<ResizeEdge>),
@@ -174,6 +175,9 @@ fn continuous_action_key(action: &UiAction) -> Option<ContinuousKey> {
         UiAction::Color {
             action: ColorAction::HdrIntensity { .. },
         } => Some(ContinuousKey::HdrIntensity),
+        UiAction::ScopedColorContact { scope, phase: ContactPhase::Move,
+            action: Some(ColorAction::PickWheel { .. } | ColorAction::HdrIntensity { .. }) } =>
+            Some(ContinuousKey::ScopedColorMotion(*scope)),
         UiAction::DragDivider {
             id,
             phase: ContactPhase::Move,
@@ -545,6 +549,7 @@ struct OwnerRuntime {
     brush_textures: BrushTextureUploads,
     filter_previews: FilterPreviewUpload,
     pixel_work: PixelWorker,
+    proof: crate::proof_work::ProofWork,
     waveform: crate::waveform::WaveformUpload,
     measurement_generation: u64,
     last_measure_style: Option<(i32, bool)>,
@@ -1325,9 +1330,9 @@ impl OwnerRuntime {
         if change.regions & (layer_ui::regions::BRUSH | layer_ui::regions::DOCUMENT | layer_ui::regions::CAMERA | layer_ui::regions::SETTINGS) != 0 {
             self.brush_preview.pending = self.brush_preview.enabled();
         }
-        let mut next = self
-            .snapshot
-            .publish_session(&mut self.session, change, self.action_seq);
+        let proof = self.proof.revision(self.session.engine().backend().proof_owner);
+        let mut next = self.snapshot.publish_session_with_proof(&mut self.session, change, self.action_seq,
+            Some(proof), |session| self.proof.sync(session));
         next.display_headroom = headroom;
         self.sync_tabs_snapshot(&mut next);
         let arc = Arc::new(next.clone());
@@ -1686,6 +1691,17 @@ impl OwnerRuntime {
         inbox: &mut Inbox<OwnerMsg>,
     ) {
         self.action_seq = self.action_seq.max(seq);
+        if let UiAction::PrintProof { document_epoch, drawing, edit } = action {
+            let owner = self.session.engine().backend().proof_owner;
+            let active = self.drawing_tabs.selected().to_string();
+            if document_epoch == self.session.state().document_file.epoch && drawing.as_deref() == Some(active.as_str()) {
+                self.proof.edit(&self.session, owner, edit);
+            }
+            self.batch_regions |= layer_ui::regions::DOCUMENT | layer_ui::regions::COMMANDS;
+            self.batch_force_notify = true;
+            self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
+            return;
+        }
         let now_ns = self.now_ns();
         self.note_action_continuity(&action, now_ns);
         let moving = matches!(
@@ -2811,6 +2827,7 @@ impl OwnerRuntime {
             brush_preview: BrushPreviewUpload::default(),
             brush_textures: BrushTextureUploads::new(pixel_work.clone(), owner_tx.clone()),
             filter_previews: FilterPreviewUpload::new(owner_tx.clone(), pixel_work.clone()),
+            proof: crate::proof_work::ProofWork::new(pixel_work.clone(), owner_tx.clone()),
             pixel_work,
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
             measurement_generation: 0,
@@ -3111,11 +3128,11 @@ impl OwnerLoopState {
             }
             OwnerMsg::BrushPixelsReady(ready) => {
                 if let Some(msg) = self.rt.brush_textures.accept(ready) {
-                    if let CompMsg::UploadTexture { key, .. } = &msg {
-                        if key.namespace == crate::capy_app::BRUSH_SWATCH_NAMESPACE {
-                            for (id, known) in &mut self.rt.pending_brush_swatches {
-                                if u64::from(*id) == key.id { *known = Some(key.revision); }
-                            }
+                    if let CompMsg::UploadTexture { key, .. } = &msg
+                        && key.namespace == crate::capy_app::BRUSH_SWATCH_NAMESPACE
+                    {
+                        for (id, known) in &mut self.rt.pending_brush_swatches {
+                            if u64::from(*id) == key.id { *known = Some(key.revision); }
                         }
                     }
                     let active = self.rt.session.engine().has_active_stroke();
@@ -3124,6 +3141,26 @@ impl OwnerLoopState {
             }
             OwnerMsg::SetWaveform(request) => self.rt.waveform.set(request),
             OwnerMsg::WaveformPrepared { revision, pixels } => self.rt.waveform.prepared(revision, pixels),
+            OwnerMsg::ProofPrepared(receipt) => {
+                let owner = self.rt.session.engine().backend().proof_owner;
+                match self.rt.proof.complete(&mut self.rt.session, owner, *receipt) {
+                    Ok(change) => {
+                        self.rt.pending_regions |= change.regions;
+                        self.rt.batch_regions |= change.regions | layer_ui::regions::DOCUMENT | layer_ui::regions::COMMANDS;
+                        self.rt.needs_present |= change.needs_present();
+                        self.rt.observe_workspace_regions(change.regions);
+                    }
+                    Err(error) => self.rt.surface_host_error(error.proof_message(self.rt.session.localization())),
+                }
+                self.rt.batch_force_notify = true;
+            }
+            OwnerMsg::ProofUploaded { owner, serial, result } => {
+                if self.rt.proof.uploaded(owner, serial, result) {
+                    self.rt.batch_regions |= layer_ui::regions::DOCUMENT | layer_ui::regions::COMMANDS;
+                    self.rt.batch_force_notify = true;
+                    self.rt.needs_present = true;
+                }
+            }
             OwnerMsg::WorkspaceTick => {
                 if self.rt.tick_workspaces() {
                     *immediate_expedite = true;
@@ -4021,6 +4058,75 @@ mod tests {
     }
 
     #[test]
+    fn print_proof_worker_validates_installs_and_supersedes_typed_panel_choices() {
+        use layer_core::color::{RgbSpace, RenderingIntent};
+        use layer_ui::proof_panel::{PrintProofEdit as E, ProofSimulation};
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        let (sender, rx) = owner_channel(Arc::new(NoopWaker));
+        let mut work = crate::proof_work::ProofWork::new(PixelWorker::new().unwrap(), sender);
+        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk,
+            Localizer::shared(UiLanguage::English)).unwrap();
+        session.select_proof_mode(layer_ui::ProofMode::Print).unwrap();
+        work.edit(&session, 10, E::Simulation { value: ProofSimulation::PaperAndInk });
+        work.edit(&session, 10, E::Intent { value: RenderingIntent::Perceptual });
+        work.edit(&session, 10, E::BlackPointCompensation { enabled: false });
+        assert!(session.engine().document().output().proof.is_none());
+        work.edit(&session, 10, E::Profile { space: RgbSpace::Srgb });
+        let receive = || match rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap() {
+            OwnerMsg::ProofPrepared(receipt) => *receipt,
+            _ => panic!("expected CPU proof preparation receipt"),
+        };
+        assert!(work.complete(&mut session, 10, receive()).unwrap().needs_present());
+        let initial = session.engine().document().output().proof.clone().unwrap();
+        assert_eq!(initial.conversion.intent, RenderingIntent::Perceptual);
+        assert!(!initial.conversion.black_point_compensation);
+        assert!(initial.simulate_paper && initial.simulate_black_ink);
+        work.edit(&session, 10, E::Intent { value: RenderingIntent::AbsoluteColorimetric });
+        work.edit(&session, 10, E::Simulation { value: ProofSimulation::Colors });
+        work.complete(&mut session, 10, receive()).unwrap();
+        assert_eq!(session.engine().document().output().proof.as_ref(), Some(&initial));
+        work.complete(&mut session, 10, receive()).unwrap();
+        let current = session.engine().document().output().proof.clone().unwrap();
+        assert_eq!(current.conversion.intent, RenderingIntent::AbsoluteColorimetric);
+        assert!(!current.conversion.black_point_compensation && !current.simulate_paper && !current.simulate_black_ink);
+        work.edit(&session, 10, E::Intent { value: RenderingIntent::RelativeColorimetric });
+        work.complete(&mut session, 11, receive()).unwrap();
+        assert_eq!(session.engine().document().output().proof.as_ref(), Some(&current), "retired renderer cannot publish prepared recipe");
+        work.edit(&session, 11, E::Intent { value: RenderingIntent::RelativeColorimetric });
+        let mut replacement = current.clone();
+        replacement.name = "Externally replaced".into();
+        session.set_proof_recipe(Some(replacement.clone())).unwrap();
+        work.complete(&mut session, 11, receive()).unwrap();
+        assert_eq!(session.engine().document().output().proof.as_ref(), Some(&replacement), "stale preparation cannot replace a newer saved recipe");
+    }
+
+    #[test]
+    fn scoped_color_motion_coalesces_only_with_the_same_contact_and_keeps_terminals() {
+        use layer_ui::{ColorContactKind, ColorContactScope};
+        let session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk,
+            Localizer::shared(UiLanguage::English)).unwrap();
+        let first = ColorContactScope::new(1, session.color_edit_context(), ColorContactKind::Wheel);
+        let second = ColorContactScope::new(2, session.color_edit_context(), ColorContactKind::Wheel);
+        let sample = |seq, scope, phase| OwnerMsg::DispatchAsync {
+            action: UiAction::ScopedColorContact { scope, phase, action: matches!(phase, ContactPhase::Down | ContactPhase::Move)
+                .then_some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [seq as f32, 42.], size: 160. }) },
+            seq, accepted_ns: seq,
+        };
+        let out = coalesce(vec![
+            sample(1, first, ContactPhase::Down), sample(2, first, ContactPhase::Move),
+            sample(3, first, ContactPhase::Move), sample(4, second, ContactPhase::Move),
+            sample(5, second, ContactPhase::Down), sample(6, second, ContactPhase::Move),
+            sample(7, first, ContactPhase::Cancel), sample(8, second, ContactPhase::Move),
+            sample(9, second, ContactPhase::Up),
+        ]);
+        let seqs: Vec<_> = out.iter().map(|msg| match msg {
+            OwnerMsg::DispatchAsync { seq, .. } => *seq, _ => panic!("unexpected owner message"),
+        }).collect();
+        assert_eq!(seqs, [1, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
     fn wait_demand_clears_stale_frame_pace_so_worker_wake_repaces_to_clock() {
         let mut deadline = 1_000_000_000;
         let mut lead = Some(5_000_000);
@@ -4774,10 +4880,16 @@ mod tests {
             Localizer::shared(UiLanguage::English)).unwrap();
         session.set_viewport([1200., 800.], [1200, 800]).unwrap();
         session.frame(0, 0).unwrap();
+        let profile = layer_core::color::ColorProfile::Builtin(layer_core::color::RgbSpace::Srgb);
+        let proof = layer_core::color::ProofRecipe::new("Print target ".repeat(64), profile);
+        let change = session.set_proof_recipe(Some(proof)).unwrap();
+        let revision = layer_ui::proof_panel::PrintProofRevision { renderer: 1, edits: 0 };
+        let before = UiSnapshot::from_state(session.state(), change, 0).publish_session_with_proof(&mut session, change, 0, Some(revision),
+            |session| layer_ui::proof_panel::PrintProofView::from_recipe(session.engine().document().output().proof.as_ref()));
         let [x, y, w, h] = session.state().camera.work_area;
         let pen = |phase, time_ns| PenEvent {
             device_id: 1, sequence: time_ns, timestamp_ns: time_ns, view_revision: 0,
-            surface_position: Point { x: (x + w * 0.5) as f32, y: (y + h * 0.5) as f32 },
+            surface_position: Point { x: x + w * 0.5, y: y + h * 0.5 },
             pressure: if phase == PenPhase::Down { 1. } else { 0. }, tilt_radians: [0.; 2],
             twist_radians: 0., distance: 0., phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
         };
@@ -4786,6 +4898,10 @@ mod tests {
         let down = session.frame(10_000_000, 18_000_000).unwrap();
         assert!(session.engine().has_active_stroke() && session.state().settings.pen_seen);
         assert_ne!(down.regions & layer_ui::regions::SETTINGS, 0);
+        let active = before.publish_session_with_proof(&mut session, down, 0, Some(revision),
+            |_| panic!("pen frame entered the unchanged print-proof worker"));
+        assert!(std::ptr::eq(before.proof_print.profile_name.as_deref().unwrap(), active.proof_print.profile_name.as_deref().unwrap()),
+            "pen frame copied the unchanged print profile name");
         assert_eq!(classify_snapshot_delivery(down.regions, source, false, true, false), SnapshotDelivery::Defer);
         let configure = SnapshotSource::CanvasFrame { external_regions: layer_ui::regions::LAYOUT };
         assert_eq!(classify_snapshot_delivery(down.regions | layer_ui::regions::LAYOUT, configure, false, true, false), SnapshotDelivery::SendNow);
@@ -5632,20 +5748,12 @@ mod tests {
             now_ns: 1,
         });
         assert!(undo_out.consumed);
-        assert!(undo_out.ops.iter().any(|op| matches!(
-            op,
-            OutcomeOp::Action(crate::capy_app::CapyAction::DrawingTabOrderHistory { redo: false })
-        )));
         let redo_out = app.handle_input(AppInput::Key {
             key: KeyPress { keysym: b'z' as u32, utf8: String::new(), modifiers: ctrl_shift },
             input_ns: 2,
             now_ns: 2,
         });
         assert!(redo_out.consumed);
-        assert!(redo_out.ops.iter().any(|op| matches!(
-            op,
-            OutcomeOp::Action(crate::capy_app::CapyAction::DrawingTabOrderHistory { redo: true })
-        )));
         while owner_rx.try_recv().is_ok() {}
         let sink = crate::capy_app::CapyActionSink::new(owner);
         for out in [undo_out, redo_out] {

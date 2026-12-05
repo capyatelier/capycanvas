@@ -204,6 +204,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
 
+    pub(super) fn retire_bubble_color_contact(&mut self) -> bool {
+        self.bubble_state.wheel.take().is_some()
+    }
+
     pub(super) fn cancel_bubble_wheel(&mut self) -> Result<Option<UiChange>, String> {
         self.bubble_state.wheel.map(|wheel| self.bubble_color(wheel.id, ContactPhase::Cancel, wheel.part, [0.; 2])).transpose()
     }
@@ -317,7 +321,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn commit_removed_color_bubble(&mut self) -> u32 {
         if self.bubble_state.wheel.is_some_and(|wheel| self.state.workspace.layout.bubbles.get(wheel.id).is_none()) {
             self.bubble_state.wheel = None;
-            self.commit_color_contact()
+            self.commit_color_contact(None)
         } else { 0 }
     }
 

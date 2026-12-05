@@ -109,6 +109,35 @@ pub struct ColorMenuContext {
 
 impl ColorEditContext {
     pub fn for_slot(self, slot: ColorSlot) -> Self { Self { slot, paint_slot: slot, ..self } }
+    pub fn for_wheel(self) -> Self { Self { slot: self.paint_slot, ..self } }
+    pub(crate) fn same_paint_target(self, other: Self) -> bool {
+        (self.document, self.epoch, self.color, self.mask) == (other.document, other.epoch, other.color, other.mask)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorContactKind { Wheel, Intensity }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ColorContactScope {
+    id: u64,
+    context: ColorEditContext,
+    kind: ColorContactKind,
+}
+impl ColorContactScope {
+    pub fn new(id: u64, context: ColorEditContext, kind: ColorContactKind) -> Self {
+        Self { id, context: if kind == ColorContactKind::Wheel { context.for_wheel() } else { context }, kind }
+    }
+    pub fn matches(self, context: ColorEditContext) -> bool {
+        self == Self::new(self.id, context, self.kind)
+    }
+    pub(crate) fn same_paint_target(self, context: ColorEditContext) -> bool { self.context.same_paint_target(context) }
+    pub(crate) fn accepts(self, action: &ColorAction) -> bool {
+        self.context.slot != ColorSlot::Transparent && matches!((self.kind, action),
+            (ColorContactKind::Wheel, ColorAction::PickWheel { .. }) |
+            (ColorContactKind::Intensity, ColorAction::HdrIntensity { .. }))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

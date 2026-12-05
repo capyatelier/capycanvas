@@ -6,7 +6,7 @@ pub(crate) mod curves;
 mod gradient;
 #[path = "effects/paper.rs"]
 mod paper;
-pub use gradient::{GradientDestination,GradientEdit,GradientControls};
+pub use gradient::{GradientDestination,GradientEdit,GradientControls,GradientTrack,GradientStopContact};
 pub use paper::{LayerPaper,PaperPickerView,PaperTileView};
 pub(crate) use paper::layer_paper;
 pub use curves::{CurveAxis,CurveAxisView,CurveControls,CurveCoordinateControl,CurveDomain};
@@ -200,6 +200,9 @@ pub struct FilterCategoryChoice {
     pub id: Option<Arc<str>>,
     pub label: Arc<str>,
     pub icon: &'static str,
+}
+impl FilterCategoryChoice {
+    pub fn widget_id(&self) -> String { format!("filter-type-{}", self.id.as_deref().unwrap_or("all")) }
 }
 pub(super) fn category_icon(id: &str) -> &'static str {
     match id {

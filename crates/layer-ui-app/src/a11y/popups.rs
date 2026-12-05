@@ -67,7 +67,7 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
     }
     let state = ctx.state_mut();
     let before = state.popups.content_rev();
-    if let Some(update) = POPUP_A11Y_IDS.handle_action(&mut state.popups, req.target_node, req.action, AppIntent::Ui) {
+    if let Some(update) = POPUP_A11Y_IDS.handle_action(&mut state.popups, req.target_node, req.action, AppIntent::from) {
         if state.popups.content_rev() != before { state.epochs.bump_popup(); }
         return Some(update);
     }

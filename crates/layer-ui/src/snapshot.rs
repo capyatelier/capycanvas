@@ -27,6 +27,7 @@ pub struct BrushSnapshot {
     pub color_library: ColorLibrary,
     pub color_picker: ColorPickerState,
     pub tool_settings: Vec<ToolSetting>,
+    key_settings: Option<Vec<&'static str>>,
     pub tool_extra: Vec<ToolOption>,
     pub toolbar_context_generation: u64,
     pub toolbar_context: crate::ToolbarContext,
@@ -34,6 +35,12 @@ pub struct BrushSnapshot {
     pub tool_set: ToolSetView,
     pub tool_panels: ToolPanels,
     pub tool_options: Vec<ToolOption>,
+}
+
+impl BrushSnapshot {
+    pub fn tool_panel_settings(&self) -> impl Iterator<Item = &ToolSetting> {
+        crate::toolbar_components::tool_panel_settings(&self.tool_settings, self.key_settings.as_deref())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +111,18 @@ impl WaveformRequest {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrintProofInputs {
+    projection: Option<crate::proof_panel::PrintProofRevision>,
+    epoch: u64,
+    space: layer_core::color::RgbSpace,
+    mode: crate::ProofMode,
+    enabled: bool,
+    gamut: bool,
+    suspended: bool,
+    language: crate::UiLanguage,
+}
+
 #[derive(Clone, Debug)]
 pub struct UiSnapshot {
     pub revision: u64,
@@ -138,7 +157,8 @@ pub struct UiSnapshot {
     pub is_float_document: bool,
     pub display_headroom: f32,
     pub proof_mode: crate::ProofMode,
-    pub proof_profile_name: Option<String>,
+    pub proof_print: Arc<crate::proof_panel::PrintProofView>,
+    proof_source: Option<(Arc<layer_core::Output>, PrintProofInputs)>,
     pub layer_context_receipt: Option<Arc<crate::LayerContextReceipt>>,
     pub layout_input: Arc<crate::LayoutResolveInput<'static>>,
     pub stats: Arc<Option<crate::StatsView>>,
@@ -158,7 +178,7 @@ impl UiSnapshot {
         let view = &self.histograms.waveform;
         let data = view.data.as_ref()?;
         let waveform = data.waveform.as_ref()?;
-        let document = self.document.tabs.iter().find(|t| t.active).or_else(|| self.document.tabs.first());
+        let document = crate::DocumentTab::active_or_first(&self.document.tabs);
         let theme = if dark { Theme::Dark } else { Theme::Light };
         let colors = self.settings.palette_for(theme).histogram_colors().map(|c| c.0);
         let mut hash = DefaultHasher::new();
@@ -232,6 +252,7 @@ impl UiSnapshot {
                 color_library: state.color_library.clone(),
                 color_picker: state.color_picker.clone(),
                 tool_settings: state.tool_settings.clone(),
+                key_settings: state.key_settings.clone(),
                 tool_extra: state.tool_extra.clone(),
                 toolbar_context_generation: state.toolbar_context_generation,
                 toolbar_context: state.toolbar_context(),
@@ -301,7 +322,8 @@ impl UiSnapshot {
             } else {
                 crate::ProofMode::Off
             },
-            proof_profile_name: None,
+            proof_print: Default::default(),
+            proof_source: None,
             layer_context_receipt: None,
             layout_input: Arc::new(
                 crate::LayoutResolveInput::from(state.workspace.layout.clone())
@@ -376,6 +398,7 @@ impl UiSnapshot {
                     color_library: state.color_library.clone(),
                     color_picker: state.color_picker.clone(),
                     tool_settings: state.tool_settings.clone(),
+                    key_settings: state.key_settings.clone(),
                     tool_extra: state.tool_extra.clone(),
                     toolbar_context_generation: state.toolbar_context_generation,
                     toolbar_context: state.toolbar_context(),
@@ -492,7 +515,8 @@ impl UiSnapshot {
             } else {
                 crate::ProofMode::Off
             },
-            proof_profile_name: self.proof_profile_name.clone(),
+            proof_print: self.proof_print.clone(),
+            proof_source: self.proof_source.clone(),
             layer_context_receipt: self.layer_context_receipt.clone(),
             layout_input: if layout_dirty {
                 Arc::new(
@@ -519,6 +543,19 @@ impl UiSnapshot {
         session: &mut UiSession<R>,
         change: UiChange,
         acked_action_seq: u64,
+    ) -> Self {
+        self.publish_session_with_proof(session, change, acked_action_seq, None, |session| {
+            crate::proof_panel::PrintProofView::from_recipe(session.engine().document().output().proof.as_ref())
+        })
+    }
+
+    pub fn publish_session_with_proof<R: layer_render::CanvasRenderer>(
+        &self,
+        session: &mut UiSession<R>,
+        change: UiChange,
+        acked_action_seq: u64,
+        projection: Option<crate::proof_panel::PrintProofRevision>,
+        project: impl FnOnce(&UiSession<R>) -> crate::proof_panel::PrintProofView,
     ) -> Self {
         let mut next = self.publish_delta(session.state(), change, acked_action_seq);
         let mask = change.regions;
@@ -553,6 +590,20 @@ impl UiSnapshot {
             next.bubble_placements = Arc::from(session.bubble_placements());
         }
         next.proof_mode = session.proof_panel_mode();
+        let document = session.engine().document();
+        let output = document.shared_output();
+        let inputs = PrintProofInputs {
+            projection,
+            epoch: session.state().document_file.epoch, space: document.composition().color.space,
+            mode: next.proof_mode, enabled: next.soft_proof, gamut: next.gamut_warning,
+            suspended: session.rendering_suspended(), language: session.localization().language(),
+        };
+        if self.proof_source.as_ref().is_none_or(|(previous, prior)| {
+            *prior != inputs || (!Arc::ptr_eq(previous, output) && previous.proof != output.proof)
+        }) {
+            next.proof_print = Arc::new(project(session));
+        }
+        next.proof_source = Some((output.clone(), inputs));
         if next.color_menu_context.is_none() || mask & (regions::BRUSH | regions::DOCUMENT) != 0 {
             next.color_menu_context = Some(session.color_menu_context());
         }
@@ -560,7 +611,6 @@ impl UiSnapshot {
         if (mask & (regions::DOCUMENT | regions::SETTINGS | regions::COMMANDS)) != 0 || self.revision == 0 {
             next.sdr_rendition = session.effective_sdr_rendition();
             next.is_float_document = session.engine().document().composition().color.depth.is_float();
-            next.proof_profile_name = session.engine().document().output().proof.as_ref().map(|p| p.name.clone());
         }
         let stats_active = session
             .state()
@@ -1082,7 +1132,7 @@ mod tests {
         let ch0 = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
         let snap0 = UiSnapshot::from_state(session.state(), ch0, 0).publish_session(&mut session, ch0, 0);
         assert_eq!(snap0.proof_mode, crate::ProofMode::Off);
-        assert_eq!(snap0.proof_profile_name, None);
+        assert_eq!(snap0.proof_print.profile_name, None);
 
         let ch1 = session.select_proof_mode(crate::ProofMode::Print).unwrap();
         let snap1 = snap0.publish_session(&mut session, ch1, 1);
@@ -1092,5 +1142,20 @@ mod tests {
         let ch2 = session.select_proof_mode(crate::ProofMode::Off).unwrap();
         let snap2 = snap1.publish_session(&mut session, ch2, 2);
         assert_eq!(snap2.proof_mode, crate::ProofMode::Off);
+
+        use crate::proof_panel::{PrintProofRevision, PrintProofView};
+        let profile = layer_core::color::ColorProfile::Builtin(layer_core::color::RgbSpace::Srgb);
+        let ch3 = session.set_proof_recipe(Some(layer_core::color::ProofRecipe::new("First print".into(), profile.clone()))).unwrap();
+        let snap3 = snap2.publish_session(&mut session, ch3, 3);
+        assert_eq!(snap3.proof_print.profile_name.as_deref(), Some("First print"));
+        let revision = PrintProofRevision { renderer: 10, edits: 1 };
+        let draft = snap3.publish_session_with_proof(&mut session, UiChange::default(), 3, Some(revision),
+            |_| PrintProofView { busy: true, ..(*snap3.proof_print).clone() });
+        let settled = draft.publish_session_with_proof(&mut session, UiChange::default(), 3,
+            Some(PrintProofRevision { edits: 2, ..revision }), |_| (*snap3.proof_print).clone());
+        assert!(draft.proof_print.busy && !settled.proof_print.busy);
+        let ch4 = session.set_proof_recipe(Some(layer_core::color::ProofRecipe::new("Replacement".into(), profile))).unwrap();
+        let snap4 = settled.publish_session(&mut session, ch4, 4);
+        assert_eq!(snap4.proof_print.profile_name.as_deref(), Some("Replacement"));
     }
 }

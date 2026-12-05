@@ -157,12 +157,7 @@ pub enum AppInput {
     },
 }
 
-#[derive(Debug)]
-pub enum OutcomeOp<A> {
-    Action(A),
-    Effect(Effect),
-    WindowCommand(WindowCommand),
-}
+pub use ctk::OutcomeOp;
 
 pub struct InputOutcome<A = ()> {
     pub ops: Vec<OutcomeOp<A>>,

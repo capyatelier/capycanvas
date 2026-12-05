@@ -294,15 +294,23 @@ impl PanelContentContext<'_> {
         let (sy, scroll_id) = (self.paint.scroll_y(), self.paint.active_scroll().map(|s| s.scroll_id));
         let (sr, st) = (rect.translate(0.0, -sy), track.translate(0.0, -sy));
         let s_readout = readout_rect.map(|r| r.translate(0.0, -sy));
-        self.declare_slider(&id, sr, st, s_readout, numeric, value);
+        let a11y_track = match id {
+            SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_) => sr,
+            _ => st,
+        };
+        self.declare_slider(&id, sr, a11y_track, s_readout, numeric, value);
         let node = self.scoped_node(slider_node_id(self.panel, &id));
+        let cursor = match id {
+            SliderId::ToolSetting(_) | SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_) => CursorIcon::Default,
+            _ if vertical => CursorIcon::NsResize,
+            _ => CursorIcon::EwResize,
+        };
         let part = PanelPart::Slider {
             id, tx, track_offset: st.translate(-sr.x, -sr.y), vertical, numeric: numeric.clone(), value,
         };
         if matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_)) {
             self.register_focus(node, part.part_key(), MountedFocus::Numeric);
         }
-        let cursor = if vertical { CursorIcon::NsResize } else { CursorIcon::EwResize };
         self.push_part_raw_cursor(sr, cursor, scroll_id, part);
     }
     pub fn bind_numeric_readout(&mut self, node: NodeId, part: PanelPart, rect: Rect, editing: bool) {

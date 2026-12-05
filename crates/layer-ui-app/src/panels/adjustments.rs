@@ -39,11 +39,11 @@ impl AdjustmentsPanel {
         self.bump();
         let query = self.search.as_ref().map(|s| s.editor.committed_text()).unwrap_or_default();
         let mut update = Update::consumed().with_rebuild().with_ime_changed();
-        if query != before { update.push_intent(AppIntent::Ui(UiAction::FilterPicker { action: FilterPickerAction::Search { query } })); }
+        if query != before { update.push_intent(AppIntent::from(UiAction::FilterPicker { action: FilterPickerAction::Search { query } })); }
         update
     }
     fn toggle_search(&mut self, scale: f32) -> Update<AppIntent> {
-        let action = AppIntent::Ui(UiAction::FilterPicker { action: FilterPickerAction::ToggleSearch });
+        let action = AppIntent::from(UiAction::FilterPicker { action: FilterPickerAction::ToggleSearch });
         let mut update = Update::intent(action).with_rebuild().with_ime_changed();
         if self.search.take().is_none() && let Some((node, rect)) = self.field.get() {
             self.search = Some(PanelTextInput::new("", search_field_key(), node, rect, scale));

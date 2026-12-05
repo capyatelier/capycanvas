@@ -1,88 +1,25 @@
-use ctk::paint::{ButtonParent, MountedButton};
 use std::sync::Arc;
-
-use accesskit::{NodeId, Role};
-use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
+use accesskit::NodeId;
 use ctk::{
-    Components, Interaction, KeyPress, LocalHit, MenuCatalog, MenuKeyOutcome, ModalDialog,
-    ModalDialogButton, ModalKeyAction, MountId, PointerEvent, PointerPhase, SearchDialog,
-    SearchDialogIds, SearchKeyAction, SurfaceTone, Update, classify_modal_key,
+    Components, Interaction, KeyPress, LocalHit, MenuKeyOutcome, ModalKeyAction, MountId,
+    PointerEvent, PointerPhase, SearchKeyAction, Update, classify_modal_key,
     button_pointer_update, close_menu_popup, hash_key, open_menu_popup,
 };
-use ctk_scene::{CursorIcon, Rect};
-use layer_ui::{
-    ApplicationMenu, Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarMenuId, CanvasBarView, CloseDecision,
-    CommandSearchAction, CommandSearchView, ContextMenu, Localizer, MessageId, NoticeActionId,
-    NoticePlacement, UiAction, pending_close_confirm,
-};
-use layer_ui_kit::components::header::{
-    CanvasBarTarget, NoticeActionSpec, canvas_bar_controls, paint_canvas_action_bar,
-    paint_canvas_notice, paint_host_error_banner, pointer_cursor,
-};
+use ctk_scene::Rect;
+use layer_ui::{ApplicationMenu, Bounds, CanvasBarContext, CanvasBarMenuId, CloseDecision, CommandSearchAction, ContextMenu,
+    NoticePlacement, UiAction, pending_close_confirm};
+use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{CanvasOverlayView, DialogView, mount_canvas_overlay, mount_dialogs}};
 use layer_ui_kit::components::surface::GlassState;
-use layer_ui_kit::{
-    CapyClass, CapyDialog, CapyTheme, bounds_to_rect, metrics::dialog as dm, rect_to_bounds,
-};
-
 use crate::{
     a11y, glass::GlassSurfaceId, hit::ComponentKey,
     host::{CapyCtx, CapyEventCtx, HostState, empty_event_ctx},
-    panels::{AppIntent, PanelPart}, popup::{AppPopupKey, active_document_id_str, menu_sections},
+    panels::{AppIntent, PanelPart, SessionCommand}, popup::{AppPopupKey, active_document_id_str, menu_sections},
     retained::CapyPaintCtx,
     scene::CapyComponent,
 };
 
 pub(crate) const NOTICE_TIMEOUT_NS: u64 = 4_000_000_000;
-const NOTICE_ACTION_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 200;
-const RESTART_CANVAS_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 300);
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum OverlayPart {
-    CanvasBarAction { key: u64, context: CanvasBarContext, action: UiAction, enabled: bool },
-    CanvasBarMenu { key: u64, context: CanvasBarContext, id: CanvasBarMenuId, enabled: bool },
-    NoticeAction { notice_id: u64, action_id: NoticeActionId, enabled: bool },
-    RestartCanvas,
-    CloseConfirmBackdrop, CloseConfirmAction { id: u32, decision: CloseDecision },
-    WorkspaceCloseRecoveryBackdrop, WorkspaceCloseRecoveryAction { discard: bool },
-    CommandSearchBackdrop, CommandSearchInput, CommandSearchClose,
-    CommandSearchResult(String),
-}
-impl OverlayPart {
-    pub(crate) fn node(&self) -> Option<NodeId> {
-        match self {
-            Self::CanvasBarAction { .. } | Self::CanvasBarMenu { .. } => Some(ctk::a11y::keyed_node(a11y::CANVAS_BAR_ITEM_BASE, self.part_key())),
-            Self::NoticeAction { .. } => Some(ctk::a11y::keyed_node(NOTICE_ACTION_NODE_BASE, self.part_key())),
-            Self::RestartCanvas => Some(RESTART_CANVAS_NODE_ID),
-            Self::CloseConfirmAction { decision, .. } => Some(match decision {
-                CloseDecision::Cancel => a11y::CLOSE_CONFIRM_CANCEL_NODE_ID,
-                CloseDecision::Discard => a11y::CLOSE_CONFIRM_DISCARD_NODE_ID,
-                CloseDecision::Save => a11y::CLOSE_CONFIRM_SAVE_NODE_ID,
-            }),
-            Self::WorkspaceCloseRecoveryAction { discard } => Some(if *discard { a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID } else { a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID }),
-            Self::CommandSearchResult(_) => Some(ctk::a11y::keyed_node(a11y::COMMAND_RESULT_BASE, self.part_key())),
-            Self::CommandSearchClose => Some(a11y::COMMAND_SEARCH_CLOSE_NODE_ID),
-            Self::CommandSearchInput => Some(a11y::COMMAND_SEARCH_NODE_ID),
-            _ => None,
-        }
-    }
-    pub fn part_key(&self) -> u64 {
-        match self {
-            Self::CanvasBarAction { key, .. } | Self::CanvasBarMenu { key, .. } => hash_key((1u8, *key)),
-            Self::CloseConfirmBackdrop => hash_key(2u8),
-            Self::CloseConfirmAction { id, decision } => hash_key((3u8, *id, std::mem::discriminant(decision))),
-            Self::WorkspaceCloseRecoveryBackdrop => hash_key(4u8),
-            Self::WorkspaceCloseRecoveryAction { discard } => hash_key((5u8, *discard)),
-            Self::CommandSearchBackdrop => hash_key(6u8),
-            Self::CommandSearchInput => hash_key(7u8),
-            Self::CommandSearchClose => hash_key(8u8),
-            Self::CommandSearchResult(id) => hash_key((9u8, id.as_str())),
-            Self::NoticeAction { notice_id, action_id, .. } => {
-                hash_key((11u8, *notice_id, std::mem::discriminant(action_id)))
-            }
-            Self::RestartCanvas => hash_key(12u8),
-        }
-    }
-}
+pub type OverlayPart = layer_ui_kit::components::header::overlays::OverlayPart<UiAction>;
 
 pub(crate) fn canvas_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.frame().snapshot.is_some_and(|s| {
@@ -101,94 +38,42 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let loc = loc.as_ref();
     let theme = &inputs.read(|ctx| ctx.frame().theme);
     let Some(mount) = out.mount_id(&ComponentKey::Canvas) else { return };
-    let mut parts = ctk::PartTable::new();
-    let mut bounds = Rect::ZERO;
     let (mode, bd) = inputs.read(|ctx| ctx.state().glass.surface_state(GlassSurfaceId::HeaderBar(u32::MAX - 1), false));
     let glass = GlassState::new(mode, bd);
 
-    let bar = inputs.read_ref(|ctx| ctx.frame().snapshot?.canvas_bar.as_ref().as_ref());
-    let bar_rect = bar.as_ref().and_then(|bar| {
-        let context = bar.context;
-        paint_canvas_bar(
-            bar,
-            inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.workspace_update.canvas_bar)),
-            inputs.read(move |ctx| ctx.frame().snapshot.is_some_and(|s| s.canvas_bar_menu(context, CanvasBarMenuId::More).is_some())),
-            inputs.read(|ctx| open_canvas_menu(ctx.state())),
-            loc,
-            theme,
-            glass,
-            &mut parts,
-            mount,
-            out,
-        )
-    });
-    if let Some(r) = bar_rect {
-        bounds = bounds.union(r);
-        out.record_damage(r);
-    }
-
+    let published = inputs.read(|ctx| ctx.frame().snapshot.map(|s| s.canvas_bar.clone()));
+    let bar = published.as_deref().and_then(Option::as_ref);
+    let presentation = inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.workspace_update.canvas_bar));
+    let context = bar.map(|b| b.context);
+    let has_more = inputs.read(move |ctx| context.is_some_and(|context| ctx.frame().snapshot.is_some_and(|s| s.canvas_bar_menu(context, CanvasBarMenuId::More).is_some())));
+    let open_menu = inputs.read(|ctx| open_canvas_menu(ctx.state()));
     let base_notice = inputs.read(|ctx| {
         let f = ctx.frame();
         f.resolved.map(|r| r.notice).unwrap_or_else(|| NoticePlacement::resolve(f.viewport,
             Bounds { x: 0., y: 0., width: f.viewport[0], height: f.viewport[1] }, Bounds::default()))
-    })
-        .above(bar_rect.map(rect_to_bounds));
-
-    let owner = ComponentKey::Canvas;
-    let notice = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.notice.as_ref());
-    let notice_rect = notice.as_ref().map(|notice| {
-        let specs: Vec<NoticeActionSpec<'_>> = notice
-            .actions
-            .iter()
-            .map(|a| NoticeActionSpec { label: a.label.as_str(), accent: a.accent, enabled: a.enabled })
-            .collect();
-        let mut children = Vec::new();
-        if out.declares_a11y() { children.push(a11y::CANVAS_NOTICE_TEXT_NODE_ID); }
-        let nr = paint_canvas_notice(out, theme, notice.text.as_str(), &specs, base_notice, glass, |out, idx, btn_rect| {
-            let act = &notice.actions[idx];
-            let part = OverlayPart::NoticeAction { notice_id: notice.id, action_id: act.id, enabled: act.enabled };
-            let nid = part.node().unwrap();
-            let hit = parts.register_hit(mount, part.part_key(), part);
-            MountedButton { hit, node: nid, cursor: pointer_cursor(act.enabled), enabled: act.enabled }
-                .bind(out, owner, btn_rect, ButtonParent::Children(&mut children), || {
-                    let mut node = labeled_node(Role::Button, format!("canvas-notice-action-{idx}"), act.label.as_str(), Some(btn_rect));
-                    if let Some(reason) = &act.reason { node.set_description(reason.as_str()); }
-                    node
-                })
-        });
-        bounds = bounds.union(nr);
-        out.a11y_owned(None, a11y::CANVAS_NOTICE_TEXT_NODE_ID, owner, || {
-            a11y::label_node("canvas-notice-text", notice.text.as_str(), nr)
-        });
-        out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::CANVAS_NOTICE_NODE_ID, owner, || {
-            let mut node = container_node(Role::Status, "canvas-notice", notice.name.as_str(), ak_rect(nr), children);
-            node.set_description(notice.text.as_str());
-            node
-        });
-        nr
     });
-
-    if let Some(err) = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.host_error.as_ref()).as_deref() {
-        let err_placement = base_notice.above_notice(notice_rect.map(rect_to_bounds));
-        let restart_label = layer_ui::bootstrap_view(loc).restart_canvas;
-        let (err_rect, _) = paint_host_error_banner(out, theme, err, restart_label.as_ref(), err_placement, glass, |out, rect| {
-            let part = OverlayPart::RestartCanvas;
-            let hit = parts.register_hit(mount, part.part_key(), part);
-            MountedButton { hit, node: RESTART_CANVAS_NODE_ID, cursor: CursorIcon::Pointer, enabled: true }
-                .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
-                    || labeled_button("restart-canvas", restart_label.as_ref(), rect))
-        });
-        bounds = bounds.union(err_rect);
-        out.a11y_owned(
-            Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
-            a11y::CANVAS_STATUS_NODE_ID,
-            owner,
-            || a11y::label_node("canvas-status", err, err_rect),
-        );
-    }
-
+    let notice = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.notice.as_ref());
+    let error = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.host_error.as_ref());
+    let view = CanvasOverlayView { theme, loc, glass, notice: notice.as_ref(), error: error.as_deref(), placement: base_notice,
+        bar, presentation, has_more, open_menu };
+    let parts = mount_canvas_overlay(out, ComponentKey::Canvas, mount, view, canvas_bar_part);
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.put_canvas(mount, parts));
-    out.set_base_rect(bounds, false);
+}
+
+fn canvas_bar_part(context: CanvasBarContext, target: CanvasBarTarget<'_>, enabled: bool) -> OverlayPart {
+    use std::mem::discriminant;
+    let key = match target {
+        CanvasBarTarget::Command(id) => hash_key((0u8, discriminant(&id))),
+        CanvasBarTarget::Segment { group, choice: layer_ui::ToolSetItem { action: UiAction::Invoke { command }, .. }, .. } => hash_key((1u8, group, discriminant(command))),
+        CanvasBarTarget::Segment { group, index, .. } => hash_key((2u8, group, index)),
+        CanvasBarTarget::Menu(id) => hash_key((3u8, id)),
+    };
+    let key = hash_key((context.generation, key));
+    match target {
+        CanvasBarTarget::Menu(id) => OverlayPart::CanvasBarMenu { key, context, id, enabled },
+        CanvasBarTarget::Command(command) => OverlayPart::CanvasBarAction { key, context, action: UiAction::Invoke { command }, enabled },
+        CanvasBarTarget::Segment { choice, .. } => OverlayPart::CanvasBarAction { key, context, action: choice.action.clone(), enabled },
+    }
 }
 
 pub(crate) fn handle_canvas_pointer(
@@ -212,7 +97,7 @@ pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits
     match part {
         OverlayPart::CanvasBarAction { context, action, enabled: true, .. }
             if snap.canvas_bar_action(*context, action).is_some_and(|state| state.enabled) => {
-            Some(AppIntent::Ui(UiAction::CanvasBarEdit { context: *context, action: Box::new(action.clone()) }))
+            Some(AppIntent::from(UiAction::CanvasBarEdit { context: *context, action: Box::new(action.clone()) }))
         }
         OverlayPart::CanvasBarMenu { context, id, enabled: true, .. } => {
             let model = snap.canvas_bar_menu(*context, *id)?;
@@ -224,8 +109,8 @@ pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits
         }
         OverlayPart::NoticeAction { notice_id, action_id, enabled: true } if snap.host.notice.as_ref()
             .is_some_and(|n| n.id == *notice_id && n.actions.iter().any(|a| a.id == *action_id && a.enabled)) =>
-            Some(AppIntent::Ui(UiAction::Notice { id: *notice_id, accept: true, action: Some(*action_id) })),
-        OverlayPart::RestartCanvas if snap.host.host_error.is_some() => Some(AppIntent::RestartCanvas),
+            Some(AppIntent::from(UiAction::Notice { id: *notice_id, accept: true, action: Some(*action_id) })),
+        OverlayPart::RestartCanvas if snap.host.host_error.is_some() => Some(AppIntent::Session(SessionCommand::RestartCanvas)),
         _ => None,
     }
 }
@@ -239,70 +124,20 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let Some(loc) = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.settings.localization.clone())) else { return };
     let loc = loc.as_ref();
     let theme = &inputs.read(|ctx| ctx.frame().theme);
-    let c = &theme.palette;
     let viewport = inputs.read(|ctx| ctx.frame().viewport);
     let wa = inputs.read(|ctx| {
         let f = ctx.frame();
         f.resolved.map_or(Bounds { x: 0., y: 0., width: f.viewport[0], height: f.viewport[1] }, |r| r.work_area)
     });
     let Some(mount) = out.mount_id(&ComponentKey::Popups) else { return };
-    let mut parts = ctk::PartTable::new();
-    let mut reg = |part: OverlayPart| parts.register_hit(mount, part.part_key(), part);
-    let mut painted = false;
     let search = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.command_search.clone()));
-    if let Some(search) = search.as_deref().and_then(Option::as_ref)
-        && let Some(editor) = inputs.current_frame().state().command_search.editor()
-    {
-        paint_command_search(search, editor, loc, wa, viewport, theme, &mut reg, out);
-        painted = true;
-    }
-    if let Some((id, heading)) = inputs.read(|ctx| pending_close_confirm(&ctx.frame().snapshot?.host.requests)
-        .map(|(id, heading)| (id, heading.to_owned()))) {
-        let (spec, save) = (layer_ui::new_document_spec(loc), loc.text(MessageId::COMMON_SAVE));
-        let buttons = [
-            ModalDialogButton::new(spec.cancel.as_ref(), c.control_fill, c.text,
-                reg(OverlayPart::CloseConfirmAction { id, decision: CloseDecision::Cancel }),
-                a11y::CLOSE_CONFIRM_CANCEL_NODE_ID),
-            ModalDialogButton::new(spec.discard.as_ref(), c.destructive_fill, c.destructive,
-                reg(OverlayPart::CloseConfirmAction { id, decision: CloseDecision::Discard }),
-                a11y::CLOSE_CONFIRM_DISCARD_NODE_ID),
-            ModalDialogButton::new(save.as_ref(), c.accent, c.accent_fg,
-                reg(OverlayPart::CloseConfirmAction { id, decision: CloseDecision::Save }),
-                a11y::CLOSE_CONFIRM_SAVE_NODE_ID),
-        ];
-        ModalDialog {
-            class: CapyDialog::Modal, viewport, card_w: dm::CLOSE_CONFIRM_CARD_WIDTH,
-            heading: &heading, description: spec.unsaved_description.as_ref(),
-            backdrop: reg(OverlayPart::CloseConfirmBackdrop), buttons: &buttons,
-            btn_gap: dm::CLOSE_CONFIRM_BTN_GAP, root_id: a11y::ROOT_NODE_ID,
-            dialog_id: a11y::CLOSE_CONFIRM_DIALOG_NODE_ID, focus_id: a11y::CLOSE_CONFIRM_SAVE_NODE_ID,
-            owner: ComponentKey::Popups,
-        }.paint(out, theme);
-        painted = true;
-    }
-    if inputs.read(|ctx| ctx.state().workspace_close_recovery_open) {
-        let copy = layer_ui::bootstrap_view(loc);
-        let buttons = [
-            ModalDialogButton::new(copy.common.keep_open.as_ref(), c.control_fill, c.text,
-                reg(OverlayPart::WorkspaceCloseRecoveryAction { discard: false }),
-                a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID),
-            ModalDialogButton::new(copy.recovery.close_without_saving.as_ref(), c.destructive_fill,
-                c.destructive, reg(OverlayPart::WorkspaceCloseRecoveryAction { discard: true }),
-                a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID),
-        ];
-        ModalDialog {
-            class: CapyDialog::Modal, viewport, card_w: dm::RECOVERY_CARD_WIDTH,
-            heading: copy.recovery.workspace_not_saved.as_ref(),
-            description: copy.recovery.close_save_failed.as_ref(),
-            backdrop: reg(OverlayPart::WorkspaceCloseRecoveryBackdrop), buttons: &buttons,
-            btn_gap: dm::RECOVERY_BTN_GAP, root_id: a11y::ROOT_NODE_ID,
-            dialog_id: a11y::WORKSPACE_CLOSE_DIALOG_NODE_ID,
-            focus_id: a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID, owner: ComponentKey::Popups,
-        }.paint(out, theme);
-        painted = true;
-    }
+    let pending = inputs.read(|ctx| pending_close_confirm(&ctx.frame().snapshot?.host.requests).map(|(id, heading)| (id, heading.to_owned())));
+    let recovery = inputs.read(|ctx| ctx.state().workspace_close_recovery_open);
+    let active_editor = search.as_deref().and_then(Option::as_ref)
+        .and_then(|search| inputs.current_frame().state().command_search.editor().map(|editor| (search, editor)));
+    let view = DialogView { area: wa, viewport, search: active_editor, pending, recovery };
+    let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view);
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.put_popups(mount, parts));
-    if painted { out.set_base_rect(Rect::new(0.0, 0.0, viewport[0], viewport[1]), false); }
 }
 
 pub(crate) fn handle_popups_pointer(
@@ -324,29 +159,40 @@ pub(crate) fn handle_popups_pointer(
     update
 }
 
+enum ModalActivation<'a> { Part(&'a OverlayPart), Key(Option<ModalKeyAction>) }
+
+fn close_prompt_update(state: &HostState, input: ModalActivation<'_>) -> Option<Update<AppIntent>> {
+    use ModalActivation::{Key, Part};
+    use OverlayPart as P;
+    let command = if state.workspace_close_recovery_open {
+        match input {
+            Part(P::WorkspaceCloseRecoveryBackdrop) | Key(Some(_)) => Some(SessionCommand::WorkspaceCloseRecovery(false)),
+            Part(P::WorkspaceCloseRecoveryAction { discard }) => Some(SessionCommand::WorkspaceCloseRecovery(*discard)),
+            _ => None,
+        }
+    } else {
+        let (id, _) = state.pending_close_confirm()?;
+        let decision = match input {
+            Part(P::CloseConfirmBackdrop) | Key(Some(ModalKeyAction::Cancel)) => Some(CloseDecision::Cancel),
+            Part(P::CloseConfirmAction { id: painted, decision }) if *painted == id => Some(*decision),
+            Key(Some(ModalKeyAction::Confirm)) => Some(CloseDecision::Save),
+            _ => None,
+        };
+        decision.map(|decision| SessionCommand::CloseConfirm(id, decision))
+    };
+    Some(command.map_or_else(Update::consumed, |command| Update::intent(AppIntent::Session(command))))
+}
+
 fn popup_part_update(state: &HostState, part: &OverlayPart) -> Update<AppIntent> {
     use OverlayPart as P;
-    if state.workspace_close_recovery_open {
-        return match part {
-            P::WorkspaceCloseRecoveryBackdrop => Update::intent(AppIntent::WorkspaceCloseRecovery(false)),
-            P::WorkspaceCloseRecoveryAction { discard } => Update::intent(AppIntent::WorkspaceCloseRecovery(*discard)),
-            _ => Update::consumed(),
-        };
-    }
-    if let Some((id, _)) = state.pending_close_confirm() {
-        return match part {
-            P::CloseConfirmBackdrop => Update::intent(AppIntent::CloseConfirm(id, CloseDecision::Cancel)),
-            P::CloseConfirmAction { id: painted, decision } if id == *painted => Update::intent(AppIntent::CloseConfirm(id, *decision)),
-            _ => Update::consumed(),
-        };
-    }
+    if let Some(update) = close_prompt_update(state, ModalActivation::Part(part)) { return update; }
     let Some(search) = state.snapshot.as_deref().and_then(|s| s.command_search.as_ref().as_ref()) else { return Update::ignored() };
     match part {
-        P::CommandSearchBackdrop | P::CommandSearchClose => Update::intent(AppIntent::Ui(UiAction::CommandSearch { action: CommandSearchAction::Close })),
+        P::CommandSearchBackdrop | P::CommandSearchClose => Update::intent(AppIntent::from(UiAction::CommandSearch { action: CommandSearchAction::Close })),
         P::CommandSearchInput => Update::consumed().with_focus(a11y::COMMAND_SEARCH_NODE_ID),
         P::CommandSearchResult(id) if search.results.iter().any(|r| &r.id == id && r.enabled) => {
             let value = search.parameter.as_ref().map(|_| state.command_search.committed_text());
-            Update::intent(AppIntent::Ui(UiAction::CommandSearch { action: CommandSearchAction::Execute { id: id.clone(), value } }))
+            Update::intent(AppIntent::from(UiAction::CommandSearch { action: CommandSearchAction::Execute { id: id.clone(), value } }))
         }
         _ => Update::consumed(),
     }
@@ -364,29 +210,19 @@ pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Upda
 }
 
 fn menu_style_for_state(state: &HostState, key: Option<&AppPopupKey>) -> ctk::MenuStyle {
-    let mut style = state.resolved_theme(None).menu_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE);
-    if !matches!(key, Some(AppPopupKey::Application(_) | AppPopupKey::LayerBlend { .. }
+    let attached = matches!(key, Some(AppPopupKey::Application(_) | AppPopupKey::LayerBlend { .. }
         | AppPopupKey::WorkspaceSwitcher | AppPopupKey::DrawingSelector
-        | AppPopupKey::HeaderOverflow { .. } | AppPopupKey::CanvasBarMenu { .. })) {
-        style.anchor_align = ctk::PlacementAlign::Start;
-        style.anchor_gap = 0.0;
-    }
-    style
+        | AppPopupKey::HeaderOverflow { .. } | AppPopupKey::CanvasBarMenu { .. }));
+    state.resolved_theme(None).popup_menu_style(attached)
 }
 
 pub(crate) fn handle_popups_key(
     ctx: &mut CapyEventCtx<'_>, key: &KeyPress, now_ns: u64,
 ) -> Update<AppIntent> {
+    let search_focused = ctx.focused() == Some(a11y::COMMAND_SEARCH_NODE_ID);
     let s = ctx.state_mut();
-    if s.workspace_close_recovery_open {
-        return classify_modal_key(key).map_or_else(Update::consumed, |_| Update::intent(AppIntent::WorkspaceCloseRecovery(false)));
-    }
-    if let Some((id, _)) = s.pending_close_confirm() {
-        return classify_modal_key(key).map_or_else(Update::consumed, |action| Update::intent(AppIntent::CloseConfirm(id, match action {
-            ModalKeyAction::Cancel => CloseDecision::Cancel, ModalKeyAction::Confirm => CloseDecision::Save,
-        })));
-    }
-    if s.popups.top_menu().is_some() {
+    if let Some(update) = close_prompt_update(s, ModalActivation::Key(classify_modal_key(key))) { return update; }
+    if s.popups.top_menu().is_some() && !(search_focused && s.command_search.is_composing()) {
         let style = menu_style_for_state(s, s.popups.open_menu_key());
         let vp = s.popups.viewport();
         return match s.popups.handle_menu_key(key, &style, vp, now_ns) {
@@ -415,7 +251,7 @@ pub(crate) fn handle_popups_key(
             MenuKeyOutcome::Activated { action, .. } => {
                 s.epochs.bump_popup();
                 let mut upd = Update::consumed();
-                if let Some(a) = action { upd.push_intent(AppIntent::Ui(a)); }
+                if let Some(a) = action { upd.push_intent(AppIntent::from(a)); }
                 upd
             }
             MenuKeyOutcome::Ignored => Update::consumed(),
@@ -437,7 +273,7 @@ pub(crate) fn search_update(state: &HostState, action: Option<SearchKeyAction>) 
             CommandSearchAction::Query { text: query() },
         SearchKeyAction::QueryEdited | SearchKeyAction::Editing => return Update::consumed().with_ime_changed(),
     };
-    Update::intent(AppIntent::Ui(UiAction::CommandSearch { action })).with_ime_changed()
+    Update::intent(AppIntent::from(UiAction::CommandSearch { action })).with_ime_changed()
 }
 
 pub(crate) fn is_blend_opener_valid(
@@ -496,18 +332,6 @@ pub(crate) fn is_active_menu_valid(
     }
 }
 
-fn live_menu_model<'a>(snap: &'a layer_ui::UiSnapshot, key: &AppPopupKey) -> Option<&'a ContextMenu> {
-    match key {
-        AppPopupKey::Application(menu) => snap.application_menu(*menu),
-        AppPopupKey::WorkspaceSwitcher => snap.workspace_switcher_menu.as_deref(),
-        AppPopupKey::WorkspaceOptions => snap.workspace_switcher_options.as_deref(),
-        AppPopupKey::DrawingSelector => snap.drawing_selector_menu.as_deref(),
-        AppPopupKey::CanvasBarMenu { context, id } => snap.canvas_bar_menu(*context, *id),
-        AppPopupKey::LayerBlend { .. } => snap.document.layer_tools.blend_menu.as_ref(),
-        _ => None,
-    }
-}
-
 pub(crate) fn refresh_active_menu(state: &mut HostState, previous: Option<&layer_ui::UiSnapshot>) -> bool {
     let (Some(snap), Some(key)) = (state.snapshot.as_deref(), state.popups.open_menu_key()) else { return false };
     let color;
@@ -516,8 +340,8 @@ pub(crate) fn refresh_active_menu(state: &mut HostState, previous: Option<&layer
         color = snap.color_panel_menu(*target);
         color.as_ref()
     } else {
-        let current = live_menu_model(snap, key);
-        if current == previous.and_then(|old| live_menu_model(old, key)) { return false; }
+        let current = key.published_model(snap);
+        if current == previous.and_then(|old| key.published_model(old)) { return false; }
         current
     };
     let Some(model) = model else { return false };
@@ -558,11 +382,9 @@ pub(crate) fn open_app_menu_in(
     out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
     let Some(snap) = state.snapshot.clone() else { return false };
-    let Some(model) = snap.application_menu(menu)
-        .or_else(|| snap.application_menu(ApplicationMenu::File))
-        .or_else(|| snap.application_menu(ApplicationMenu::Primary))
-    else { return false };
-    open_context_menu(components, state, AppPopupKey::Application(menu), model, anchor, input_ns, opener, out)
+    let key = AppPopupKey::Application(menu);
+    let Some(model) = key.published_model(&snap) else { return false };
+    open_context_menu(components, state, key, model, anchor, input_ns, opener, out)
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_blend_menu_in(
@@ -577,12 +399,12 @@ pub(crate) fn open_blend_menu_in(
     ) {
         return false;
     }
-    let Some(model) = snap.document.layer_tools.blend_menu.as_ref() else { return false };
     let key = AppPopupKey::LayerBlend {
         document_id: document_id.map(|d| d.to_string()),
         layer_id,
         opener_mount,
     };
+    let Some(model) = key.published_model(&snap) else { return false };
     open_context_menu(components, state, key, model, anchor, input_ns, opener, out)
 }
 pub(crate) fn close_menu_in(
@@ -594,159 +416,21 @@ pub(crate) fn close_menu_in(
     closed
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_canvas_bar(
-    bar: &CanvasBarView,
-    presentation: Option<layer_ui::CanvasBarPresentation>,
-    has_more: bool,
-    open_menu: Option<CanvasBarMenuId>,
-    loc: &Localizer,
-    theme: &CapyTheme,
-    glass: GlassState,
-    parts: &mut ctk::PartTable<OverlayPart>,
-    mount: MountId,
-    out: &mut CapyPaintCtx<'_>,
-) -> Option<Rect> {
-    let layout = presentation.filter(|p| p.context == bar.context)?.layout?;
-    let bar_rect = bounds_to_rect(layout.bounds);
-    if bar_rect.is_empty() { return None; }
-    let more = has_more.then(|| loc.text(MessageId::COMMON_MORE));
-    let specs = canvas_bar_controls(bar, layout.items, more.as_deref());
-    if specs.is_empty() { return None; }
-
-    let owner = ComponentKey::Canvas;
-    let declare = out.declares_a11y();
-    let mut bar_children = if declare { Vec::with_capacity(specs.len()) } else { Vec::new() };
-    let mut bar_a11y_bounds = Rect::ZERO;
-    paint_canvas_action_bar(out, theme, bar_rect, bar.label.as_deref(), &specs, glass, |out, idx, r| {
-        let entry = &specs[idx];
-        let expanded = match entry.target { CanvasBarTarget::Menu(id) => Some(open_menu == Some(id)), _ => None };
-        let key = hash_key((bar.context.generation, entry.target.key()));
-        let action_part = |action| OverlayPart::CanvasBarAction { key, context: bar.context, action, enabled: entry.enabled };
-        let part = match entry.target {
-            CanvasBarTarget::Menu(id) => OverlayPart::CanvasBarMenu { key, context: bar.context, id, enabled: entry.enabled },
-            CanvasBarTarget::Command(command) => action_part(UiAction::Invoke { command }),
-            CanvasBarTarget::Segment { action, .. } => action_part(action.clone()),
-        };
-        let bid = part.node().unwrap();
-        let hit = parts.register_hit(mount, part.part_key(), part);
-        let st = MountedButton { hit, node: bid, cursor: pointer_cursor(entry.enabled), enabled: entry.enabled }
-            .bind(out, owner, r, ButtonParent::Children(&mut bar_children), || {
-                let author = match entry.target {
-                    CanvasBarTarget::Command(command) => format!("canvas-bar-{}", a11y::command_id_slug(command)),
-                    CanvasBarTarget::Segment { group, index, .. } => format!("canvas-bar-choice-{group}-{index}"),
-                    CanvasBarTarget::Menu(CanvasBarMenuId::Named(menu)) => format!("canvas-bar-menu-{}", menu.id()),
-                    CanvasBarTarget::Menu(CanvasBarMenuId::Choice(id)) => format!("canvas-bar-choice-{id}"),
-                    CanvasBarTarget::Menu(CanvasBarMenuId::More) => "canvas-bar-more".into(),
-                };
-                let mut node = labeled_node(Role::Button, author, entry.name, Some(r));
-                if let Some(reason) = entry.disabled_reason { node.set_description(reason); }
-                if let Some(checked) = entry.checked { node.set_toggled(toggled(checked)); }
-                if let Some(expanded) = expanded {
-                    node.set_has_popup(accesskit::HasPopup::Menu);
-                    node.set_expanded(expanded);
-                }
-                bar_a11y_bounds = a11y::union_non_empty(bar_a11y_bounds, r);
-                node
-            });
-        st.with(Interaction::SELECTED, expanded == Some(true))
-    });
-    if !bar_children.is_empty() {
-        let bar_label = loc.text(MessageId::NATIVE_COLOR_CANVAS_ACTIONS);
-        out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::CANVAS_ACTION_BAR_NODE_ID, owner, || {
-            container_node(Role::Toolbar, "canvas-action-bar", bar_label.as_ref(), ak_rect(bar_a11y_bounds), bar_children)
-        });
-    }
-    Some(bar_rect)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_command_search(
-    search: &CommandSearchView, editor: &ctk::InlineTextEditor, loc: &Localizer, wa: Bounds, viewport: [f32; 2],
-    theme: &CapyTheme, reg: &mut impl FnMut(OverlayPart) -> LocalHit, out: &mut CapyPaintCtx<'_>,
-) {
-    let placed = COMMAND_SEARCH_STYLE.placement(viewport, wa, false);
-    let default_in = loc.text(MessageId::NATIVE_SEARCH_SEARCH_COMMANDS);
-    let input_label = search.parameter.as_ref().map_or(default_in.as_ref(), |p| p.label.as_str());
-    let (title, close, results) = (
-        loc.text(MessageId::NATIVE_SEARCH_TITLE), loc.text(MessageId::NATIVE_SEARCH_CLOSE_SEARCH),
-        loc.text(MessageId::COMMANDS_COMMANDS),
-    );
-    let input = reg(OverlayPart::CommandSearchInput);
-    out.register_focus(ctk::FocusEntry { node: a11y::COMMAND_SEARCH_NODE_ID, mount: input.mount, part_key: input.part_key,
-        scope: ctk::FocusScopeId::ROOT, takes_text: true, takes_space: true });
-    SearchDialog {
-        class: CapyDialog::Search, viewport, card_w: placed.width, card_y: placed.y,
-        radius: COMMAND_SEARCH_STYLE.radius as f32, inset: COMMAND_SEARCH_STYLE.inset as f32,
-        gap: COMMAND_SEARCH_STYLE.gap as f32, row_h: COMMAND_SEARCH_STYLE.row_height as f32,
-        editor, dialog_title: title.as_ref(), input_label, close_label: close.as_ref(),
-        results_label: results.as_ref(), selected: search.selected,
-        show_results: search.parameter.is_none(), result_count: search.results.len(),
-        backdrop: reg(OverlayPart::CommandSearchBackdrop), input_hit: input,
-        close_hit: reg(OverlayPart::CommandSearchClose),
-        ids: SearchDialogIds {
-            parent: a11y::DRAWING_WORKSPACE_ROOT_NODE_ID, dialog: a11y::COMMAND_BAR_NODE_ID,
-            input: a11y::COMMAND_SEARCH_NODE_ID, run: a11y::COMMAND_SEARCH_RUN_NODE_ID,
-            close: a11y::COMMAND_SEARCH_CLOSE_NODE_ID, results: a11y::COMMAND_RESULTS_NODE_ID,
-            dialog_author: "command-bar",
-            input_author: "command-search", close_author: "command-search-close",
-            results_author: "command-results", result_prefix: "command-result-",
-        },
-    }.paint(out, theme, |index| {
-        let cmd = &search.results[index];
-        let part = OverlayPart::CommandSearchResult(cmd.id.clone());
-        let node = part.node().unwrap();
-        (cmd.label.as_str(), cmd.enabled, reg(part), node)
-    });
-}
-
 #[cfg(test)]
 mod tests {
+    use layer_ui::NoticeActionId;
     use super::*;
     use std::sync::Arc;
     use crate::host::{AppOutputOp, WorkspaceHost};
     use ctk::MouseButton;
     use ctk_scene::DrawCmd;
     use layer_ui::{
-        CommandId, Notice, NoticeAction, Platform, Theme, PreparedWorkspace, UiChange, UiLanguage,
-        UiSession, UiSnapshot, WorkspaceCapture, WorkspacePreset, regions,
+        CommandId, Notice, NoticeAction, Platform, Theme, UiSession,
     };
 
-    #[derive(Default)]
-    struct TestRenderer;
+    use crate::tests::{DummyRenderer, snapshot_of, test_session_for_viewport};
 
-    impl layer_render::CanvasRenderer for TestRenderer {
-        type Error = std::io::Error;
-        fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
-        fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
-        fn set_display_rate(&mut self, _: u32) {}
-        fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
-        fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
-        fn release_asset(&mut self, _: &layer_core::AssetId) {}
-        fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
-    }
-
-    fn make_session() -> UiSession<TestRenderer> {
-        let mut session = UiSession::blank_localized(
-            TestRenderer,
-            [1400, 900],
-            Platform::Gtk,
-            Localizer::shared(UiLanguage::English),
-        )
-        .unwrap();
-        let layout = WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
-        let capture = WorkspaceCapture::from_template(&layout).unwrap();
-        let prepared = PreparedWorkspace::new(capture).unwrap();
-        let _ = session.adopt_workspace(prepared).unwrap();
-        let _ = session.finish_workspace_startup();
-        session
-    }
-
-    fn snapshot_of(session: &mut UiSession<TestRenderer>) -> UiSnapshot {
-        let change = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
-        let base = UiSnapshot::from_state(session.state(), change, 0);
-        base.publish_session(session, change, 0)
-    }
+    fn make_session() -> UiSession<DummyRenderer> { test_session_for_viewport(Platform::Gtk, [1400, 900]) }
 
     #[test]
     fn canvas_notice_actions_and_host_error_stack_independently_and_activate_on_release() {
@@ -805,7 +489,7 @@ mod tests {
         let up_inside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], 5_000));
         assert!(up_inside.ops.iter().any(|op| matches!(
             op,
-            AppOutputOp::Ui(UiAction::Notice { id: 42, accept: true, action: Some(NoticeActionId::NewPaintLayer) })
+            AppOutputOp::Action(SessionCommand::Ui(UiAction::Notice { id: 42, accept: true, action: Some(NoticeActionId::NewPaintLayer) }))
         )));
     }
 
@@ -884,7 +568,7 @@ mod tests {
 
     const BAR_READY_NS: u64 = layer_ui::CANVAS_BAR_REAPPEAR_MS as u64 * 1_000_000 + 2;
 
-    fn mount_canvas_bar(session: &mut UiSession<TestRenderer>, dark: bool) -> (WorkspaceHost, crate::BuiltScene) {
+    fn mount_canvas_bar(session: &mut UiSession<DummyRenderer>, dark: bool) -> (WorkspaceHost, crate::BuiltScene) {
         let viewport = [1400.0, 900.0];
         session.set_viewport(viewport, [1400, 900]).unwrap();
         let mut host = WorkspaceHost::new();
@@ -1024,6 +708,6 @@ mod tests {
         assert!(up_outside.ops.is_empty());
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], BAR_READY_NS + 4_000));
         let up_inside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], BAR_READY_NS + 5_000));
-        assert!(up_inside.ops.iter().any(|op| matches!(op, AppOutputOp::Ui(UiAction::CanvasBarEdit { .. }))));
+        assert!(up_inside.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(UiAction::CanvasBarEdit { .. })))));
     }
 }
