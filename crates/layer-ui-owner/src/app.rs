@@ -81,6 +81,8 @@ impl GpuApp {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
             services.init_process();
+            let font_services = services.clone();
+            ctk::style::text_measure::preload_resident_fonts_with_preferred_sans(move || font_services.preferred_ui_font());
         });
         let owner_waker = platform.create_loop_waker()?;
         let canvas_platform = services.canvas_platform();
@@ -134,6 +136,9 @@ impl GpuApp {
         host.bind_content_sink(Arc::new(CapyContentSink::new(owner.clone(), canvas_init.pen_info_fn)));
 
         let status_thread = std::thread::Builder::new().name("capy-status".into()).spawn(move || {
+            if let Some(order) = status_services.window_control_order() {
+                status_owner.send(OwnerMsg::WindowControlOrder(order));
+            }
             run_system_status(status_rx, || status_services.system_status(), |status| {
                 status_owner.send(OwnerMsg::SystemStatus(status));
                 true

@@ -121,6 +121,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let map = |color| colors.mapped_swatch(color, self.effective_sdr_rendition());
         self.bubbles().into_iter().map(|view| BubblePresentation {
             color: view.color.and_then(|layout| self.bubble_color_presentation(view.id, layout, colors)),
+            wheel: view.color.map(|_| colors.clone()),
             reach: view.reach(),
             readout: view.readout_center(),
             pill: view.palette_bounds(),

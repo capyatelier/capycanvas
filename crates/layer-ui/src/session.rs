@@ -373,7 +373,7 @@ pub struct UiSession<R: CanvasRenderer> {
     color_history: color_history_session::ColorHistories,
     zen_peek: zen_peek::ZenPeek,
     workspace_tab_drag: Option<crate::tab_drag::TabDrag>,
-    workspace_drag_tabs: Vec<TabHit>,
+    workspace_drag_tabs: std::sync::Arc<[TabHit]>,
     workspace_model_revision: u64,
     workspace_content_revision: u64,
     workspace_history: workspace::WorkspaceHistory,
@@ -668,7 +668,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             color_history: Default::default(),
             zen_peek: Default::default(),
             workspace_tab_drag: None,
-            workspace_drag_tabs: Vec::new(),
+            workspace_drag_tabs: Default::default(),
             workspace_model_revision: 0,
             workspace_content_revision: 0,
             workspace_history: workspace::WorkspaceHistory::default(),
@@ -2111,7 +2111,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         phase: ContactPhase,
         position: [f32; 2],
         viewport: [f32; 2],
-        tabs: &[TabHit],
+        tabs: std::sync::Arc<[TabHit]>,
     ) -> Result<(), String> {
         valid_viewport(viewport)?;
         if !position.into_iter().all(f32::is_finite) {
@@ -2144,8 +2144,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             return Ok(());
         }
-        self.workspace_drag_tabs.clear();
-        self.workspace_drag_tabs.extend_from_slice(tabs);
+        self.workspace_drag_tabs = tabs;
         self.interaction.viewport = Some(viewport);
         if phase == ContactPhase::Down {
             self.workspace_tab_drag = None;
@@ -2387,7 +2386,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.workspace_drag = Some(drag);
         if phase == ContactPhase::Up {
             if drag.moved
-                && let Some(hint) = self.drop_hint(viewport, position, tabs, item, None)
+                && let Some(hint) = self.drop_hint(viewport, position, &self.workspace_drag_tabs, item, None)
             {
                 self.state
                     .workspace
@@ -3929,7 +3928,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 viewport,
                 tabs,
             } => {
-                self.drag_workspace(item, phase, position, viewport, &tabs)?;
+                self.drag_workspace(item, phase, position, viewport, tabs)?;
                 (LAYOUT | CUSTOMIZATION, false)
             }
             UiAction::ResizeFloating {
@@ -7660,6 +7659,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             id: doc.artwork.id.to_string(),
             title: self.state.document_file.title().into(),
             active: true,
+            modified: self.state.document_file.modified,
             width: doc.composition().size[0],
             height: doc.composition().size[1],
         }];
@@ -7772,13 +7772,13 @@ mod tests {
                     .map(|(index, _)| TabHit { group: source, index,
                         bounds: Bounds { x: bounds.x + index as f32 * 60., width: 60., height: TAB_BAR_HEIGHT, ..bounds } }).collect();
                 let position = [bounds.x + 20., bounds.y + 12.];
-                s.drag_workspace(item, ContactPhase::Down, position, viewport, &tabs).unwrap();
+                s.drag_workspace(item, ContactPhase::Down, position, viewport, tabs.as_slice().into()).unwrap();
                 if matches!(item, DockItem::Panel { .. }) {
                     s.begin_tab_drag(&tabs, bounds);
                     assert!(s.workspace_tab_drag.is_some());
                 }
                 assert!(s.chrome_in_motion(false));
-                s.drag_workspace(item, ending, position, viewport, &tabs).unwrap();
+                s.drag_workspace(item, ending, position, viewport, tabs.as_slice().into()).unwrap();
                 assert!(!s.chrome_in_motion(false));
             }
             s.dispatch(UiAction::MoveGroup { group, target: DockTarget::Float { position: [400., 200.] }, viewport }).unwrap();
@@ -13997,9 +13997,9 @@ mod tests {
         ]) }).unwrap();
         let source = app.layout(viewport).groups.into_iter().find(|placed| placed.id == group).unwrap().bounds;
         let item = DockItem::Group { group };
-        app.drag_workspace(item, ContactPhase::Down, [source.x + 40., source.y + 12.], viewport, &[]).unwrap();
-        app.drag_workspace(item, ContactPhase::Move, [600., 400.], viewport, &[]).unwrap();
-        app.drag_workspace(item, ContactPhase::Up, [600., 400.], viewport, &[]).unwrap();
+        app.drag_workspace(item, ContactPhase::Down, [source.x + 40., source.y + 12.], viewport, Default::default()).unwrap();
+        app.drag_workspace(item, ContactPhase::Move, [600., 400.], viewport, Default::default()).unwrap();
+        app.drag_workspace(item, ContactPhase::Up, [600., 400.], viewport, Default::default()).unwrap();
         let placed = |app: &UiSession<_>| app.layout(viewport).groups.into_iter().find(|placed| placed.id == group).unwrap().bounds;
         let before = placed(&app);
         app.dispatch(UiAction::MeasurePanels { measurements: measured_batch(&app,viewport,vec![
@@ -14145,7 +14145,7 @@ mod tests {
                         phase,
                         position,
                         viewport,
-                        tabs: vec![],
+                        tabs: Default::default(),
                     }
                 })
                 .unwrap();
@@ -16179,21 +16179,21 @@ mod tests {
                     let item = if whole { DockItem::Group { group } }
                         else { DockItem::Panel { panel: Panel::Layers } };
                     let before = s.state.workspace.clone();
-                    s.drag_workspace(item, ContactPhase::Down, press, viewport, &[]).unwrap();
+                    s.drag_workspace(item, ContactPhase::Down, press, viewport, Default::default()).unwrap();
                     let near = point(crate::layout::WORKSPACE_PROXIMITY);
-                    s.drag_workspace(item, ContactPhase::Move, near, viewport, &[]).unwrap();
+                    s.drag_workspace(item, ContactPhase::Move, near, viewport, Default::default()).unwrap();
                     assert_eq!(s.state.workspace, before, "{platform:?}/{whole}/{direction}: threshold stays attached");
                     let away = point(crate::layout::WORKSPACE_PROXIMITY + 1.);
-                    s.drag_workspace(item, ContactPhase::Move, away, viewport, &[]).unwrap();
+                    s.drag_workspace(item, ContactPhase::Move, away, viewport, Default::default()).unwrap();
                     let drag = s.workspace_drag.unwrap();
                     assert!(drag.torn_off, "{platform:?}/{whole}/{direction}: beyond the strip threshold detaches");
                     let preview = drag.preview.unwrap();
                     assert_eq!([preview.width, preview.height], [bounds.width, bounds.height]);
                     assert_eq!([preview.x, preview.y], [away[0] - drag.offset[0], away[1] - drag.offset[1]]);
-                    s.drag_workspace(item, ContactPhase::Cancel, away, viewport, &[]).unwrap();
+                    s.drag_workspace(item, ContactPhase::Cancel, away, viewport, Default::default()).unwrap();
                     assert_eq!(s.state.workspace, before);
-                    s.drag_workspace(item, ContactPhase::Down, press, viewport, &[]).unwrap();
-                    s.drag_workspace(item, ContactPhase::Up, [600., 450.], viewport, &[]).unwrap();
+                    s.drag_workspace(item, ContactPhase::Down, press, viewport, Default::default()).unwrap();
+                    s.drag_workspace(item, ContactPhase::Up, [600., 450.], viewport, Default::default()).unwrap();
                     assert_eq!(s.state.workspace.layout.floating.len(), 1);
                     let after = s.state.workspace.clone();
                     invoke(&mut s, CommandId::UndoWorkspace);
@@ -16225,18 +16225,18 @@ mod tests {
                 }).collect();
                 let press = [bounds.x + 90., bounds.y + 18.];
                 let item = DockItem::Panel { panel: Panel::Adjustments };
-                s.drag_workspace(item, ContactPhase::Down, press, viewport, &tabs).unwrap();
+                s.drag_workspace(item, ContactPhase::Down, press, viewport, tabs.as_slice().into()).unwrap();
                 let point = [press[0] + direction * 70., press[1]];
-                s.drag_workspace(item, ContactPhase::Move, point, viewport, &tabs).unwrap();
+                s.drag_workspace(item, ContactPhase::Move, point, viewport, tabs.as_slice().into()).unwrap();
                 assert!(s.drop_hint(viewport, point, &tabs, item, None).is_some(), "{platform:?} {direction}");
                 assert!(s.workspace_update().drag.unwrap().drop_hint.is_some(), "{platform:?} {direction}");
                 s.begin_tab_drag(&tabs, bounds);
                 let presentation = s.workspace_update().drag.unwrap();
                 assert!(presentation.tab.is_some());
                 assert!(presentation.drop_hint.is_none(), "{platform:?} {direction}");
-                s.drag_workspace(item, ContactPhase::Move, [600., 450.], viewport, &tabs).unwrap();
+                s.drag_workspace(item, ContactPhase::Move, [600., 450.], viewport, tabs.as_slice().into()).unwrap();
                 assert!(!s.dragging_attached_tab());
-                s.drag_workspace(item, ContactPhase::Move, point, viewport, &tabs).unwrap();
+                s.drag_workspace(item, ContactPhase::Move, point, viewport, tabs.as_slice().into()).unwrap();
                 let presentation = s.workspace_update().drag.unwrap();
                 assert!(presentation.tab.is_none());
                 assert!(matches!(presentation.drop_hint.unwrap().target, DockTarget::Tab { group: target, .. } if target == group));
@@ -16291,7 +16291,7 @@ mod tests {
                     panel: Panel::Adjustments,
                 };
                 let before = s.state.workspace.clone();
-                s.drag_workspace(item, ContactPhase::Down, press, viewport, &tabs)
+                s.drag_workspace(item, ContactPhase::Down, press, viewport, tabs.as_slice().into())
                     .unwrap();
                 s.begin_tab_drag(&tabs, bounds);
                 s.drag_workspace(
@@ -16299,7 +16299,7 @@ mod tests {
                     ContactPhase::Move,
                     [press[0] + 9., press[1]],
                     viewport,
-                    &tabs,
+                    tabs.as_slice().into(),
                 )
                 .unwrap();
                 assert_eq!(s.state.workspace, before);
@@ -16319,7 +16319,7 @@ mod tests {
                     "{platform:?}, delta {delta}"
                 );
                 // Release can cross a switch without an intervening move event.
-                s.drag_workspace(item, ContactPhase::Up, release, viewport, &tabs)
+                s.drag_workspace(item, ContactPhase::Up, release, viewport, tabs.as_slice().into())
                     .unwrap();
                 assert_eq!(
                     s.state.workspace.layout.group_panels(group).unwrap(),
@@ -16381,7 +16381,7 @@ mod tests {
                     phase,
                     position,
                     viewport,
-                    tabs: tabs.clone(),
+                    tabs: tabs.as_slice().into(),
                 })
                 .unwrap();
             }
@@ -16401,7 +16401,7 @@ mod tests {
                     phase: ContactPhase::Down,
                     position: [bounds.x + 10., bounds.y + 18.],
                     viewport,
-                    tabs,
+                    tabs: tabs.into(),
                 })
                 .is_err()
             );

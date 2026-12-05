@@ -675,8 +675,29 @@ pub fn rect_contains_shape(rect: Rect, shape: ShapeKind, radii: Radii, point: [f
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HitArc {
+    pub radius: f32,
+    pub start: f32,
+    pub sweep: f32,
+    pub thickness: f32,
+}
+
+impl HitArc {
+    fn contains(self, rect: Rect, point: [f32; 2]) -> bool {
+        let p = [point[0] - rect.x - rect.width * 0.5, point[1] - rect.y - rect.height * 0.5];
+        let direction = self.sweep.signum();
+        let span = self.sweep.abs();
+        let offset = (direction * (p[1].atan2(p[0]) - self.start)).rem_euclid(std::f32::consts::TAU);
+        let along = if offset <= span { offset } else if offset - span < std::f32::consts::TAU - offset { span } else { 0.0 };
+        let (sin, cos) = (self.start + direction * along).sin_cos();
+        (p[0] - self.radius * cos).hypot(p[1] - self.radius * sin) <= self.thickness * 0.5
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitRegion {
     pub id: NodeId,
+    pub arc: Option<HitArc>,
     pub rect: Rect,
     pub shape: ShapeKind,
     pub radii: Radii,
@@ -686,7 +707,11 @@ pub struct HitRegion {
 
 impl HitRegion {
     pub fn contains(&self, point: [f32; 2]) -> bool {
-        rect_contains_shape(self.rect, self.shape, self.radii, point)
+        self.contains_at(self.rect, point)
+    }
+
+    pub fn contains_at(&self, rect: Rect, point: [f32; 2]) -> bool {
+        self.arc.map_or_else(|| rect_contains_shape(rect, self.shape, self.radii, point), |arc| rect.contains(point) && arc.contains(rect, point))
     }
 }
 
@@ -710,9 +735,15 @@ impl HitRegionBuilder {
         scroll_id: Option<ScrollId>,
     ) -> NodeId {
         let id = NodeId::from_raw((self.regions.len() + 1) as u32);
-        self.regions.push(HitRegion { id, rect, shape, radii, opaque, scroll_id });
+        self.regions.push(HitRegion { id, rect, shape, radii, opaque, scroll_id, arc: None });
         id
     }
+    pub fn set_arc(&mut self, id: NodeId, arc: HitArc) {
+        if let Some(index) = self.index_of(id) {
+            self.regions[index].arc = Some(arc);
+        }
+    }
+
     pub fn index_of(&self, id: NodeId) -> Option<usize> {
         let idx = id.raw().checked_sub(1)? as usize;
         (idx < self.regions.len()).then_some(idx)

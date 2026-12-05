@@ -154,6 +154,9 @@ impl<T, O> SubtreeBuilder<T, O> {
     }
 
     pub fn declares_a11y(&self) -> bool { self.declares_a11y }
+    pub(crate) fn set_declares_a11y(&mut self, enabled: bool) -> bool {
+        std::mem::replace(&mut self.declares_a11y, enabled)
+    }
 
     pub fn interaction_for(
         &mut self, target: &T, node: Option<accesskit::NodeId>,

@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, mpsc};
 
 pub use ctk_scene::TextMeasureCache;
 use ctk_scene::{FontFamilyKind, Size, TextMeasureRequest, TextMeasurer, TextStyle};
@@ -19,8 +19,7 @@ static TABULAR_NUMS_FEATURE: LazyLock<[FontFeature; 1]> = LazyLock::new(|| {
     [FontFeature::parse_css_list("'tnum' 1").next().unwrap().unwrap()]
 });
 
-static SHARED_RESIDENT_FONTS: LazyLock<Arc<ResidentFontStore>> =
-    LazyLock::new(ResidentFontStore::new_system);
+static SHARED_RESIDENT_FONTS: OnceLock<Arc<ResidentFontStore>> = OnceLock::new();
 
 const MAX_FACES_PER_FAMILY: usize = 24;
 const MAX_MISSING_PER_MEASURE: usize = 8;
@@ -76,6 +75,7 @@ enum WorkerMsg {
 
 struct SystemFontSource {
     font_cx: Option<FontContext>,
+    preferred_sans: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
     layout_cx: LayoutContext<()>,
     loaded_sources: HashMap<SourceId, Blob<u8>>,
     loaded_blob_ids: HashMap<u64, Blob<u8>>,
@@ -85,6 +85,7 @@ impl SystemFontSource {
     fn new() -> Self {
         Self {
             font_cx: None,
+            preferred_sans: None,
             layout_cx: LayoutContext::new(),
             loaded_sources: HashMap::new(),
             loaded_blob_ids: HashMap::new(),
@@ -129,8 +130,17 @@ impl SystemFontSource {
     }
 }
 
+fn preferred_family(collection: &mut Collection, description: &str) -> Option<FamilyId> {
+    let mut name = description.trim();
+    loop {
+        if let Some(id) = collection.family_id(name) { return Some(id); }
+        name = name.rsplit_once(char::is_whitespace)?.0.trim_end();
+    }
+}
+
 impl FontSource for SystemFontSource {
     fn load_initial(&mut self) -> Vec<FontPackage> {
+        let preferred = self.preferred_sans.take().and_then(|resolve| resolve());
         let generics = [
             GenericFamily::SansSerif,
             GenericFamily::Monospace,
@@ -139,11 +149,23 @@ impl FontSource for SystemFontSource {
         ];
         let family_ids: Vec<(GenericFamily, Vec<FamilyId>)> = {
             let font_cx = self.font_cx.get_or_insert_with(FontContext::new);
-            generics
-                .into_iter()
-                .map(|g| (g, font_cx.collection.generic_families(g).take(4).collect()))
-                .collect()
+            generics.into_iter().map(|g| {
+                let mut ids = Vec::new();
+                if g == GenericFamily::SansSerif {
+                    if let Some(id) = preferred.as_deref().and_then(|name| preferred_family(&mut font_cx.collection, name)) {
+                        ids.push(id);
+                    }
+                    ids.extend(font_cx.collection.generic_families(GenericFamily::SystemUi).take(4));
+                }
+                ids.extend(font_cx.collection.generic_families(g).take(4));
+                (g, ids)
+            }).collect()
         };
+        if let Some((_, ids)) = family_ids.iter().find(|(g, _)| *g == GenericFamily::SansSerif) {
+            if let Some(font_cx) = self.font_cx.as_mut() {
+                font_cx.collection.set_generic_families(GenericFamily::SansSerif, ids.iter().copied());
+            }
+        }
         let mut packages = Vec::new();
         for (generic, ids) in family_ids {
             for id in ids {
@@ -637,7 +659,15 @@ impl ResidentFontStore {
 }
 
 pub fn shared_resident_fonts() -> &'static Arc<ResidentFontStore> {
-    &SHARED_RESIDENT_FONTS
+    SHARED_RESIDENT_FONTS.get_or_init(ResidentFontStore::new_system)
+}
+
+pub fn preload_resident_fonts_with_preferred_sans(resolve: impl FnOnce() -> Option<String> + Send + 'static) {
+    SHARED_RESIDENT_FONTS.get_or_init(|| {
+        let mut source = SystemFontSource::new();
+        source.preferred_sans = Some(Box::new(resolve));
+        ResidentFontStore::with_source(source)
+    });
 }
 
 pub fn preload_resident_fonts() {
@@ -1419,6 +1449,51 @@ mod tests {
         assert_eq!(s3, Size::new(30.0, 15.0));
         assert_eq!(measurer.calls, 2);
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn preferred_ui_font_description_resolves_installed_family_without_style_or_size() {
+        let (regular, bold) = latin_test_fonts();
+        let mut collection = empty_resident_collection();
+        let registered = collection.register_fonts(regular, None);
+        collection.register_fonts(bold, None);
+        let id = registered[0].0;
+        assert_eq!(preferred_family(&mut collection, "TestSans Bold 11"), Some(id));
+        assert_eq!(preferred_family(&mut collection, "TestSans 13.5"), Some(id));
+        assert_eq!(preferred_family(&mut collection, "Unavailable Font 11"), None);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn preferred_system_ui_font_loads_on_worker_and_preserves_shaped_weights() {
+        let mut system = FontContext::new();
+        if system.collection.family_id("Adwaita Sans").is_none() { return; }
+        let caller = std::thread::current().id();
+        let mut source = SystemFontSource::new();
+        source.preferred_sans = Some(Box::new(move || {
+            assert_ne!(caller, std::thread::current().id());
+            Some("Adwaita Sans 11".to_owned())
+        }));
+        let store = ResidentFontStore::with_source(source);
+        store.wait_until_ready();
+        let (mut fonts, _, _) = store.snapshot_font_context();
+        let mut cx = LayoutContext::<()>::new();
+        let mut coords = Vec::new();
+        for weight in [400.0, 700.0] {
+            let text = "Layers Diagnostics Tool Set";
+            let mut builder = cx.ranged_builder(&mut fonts, text, 1.0, true);
+            builder.push_default(StyleProperty::FontSize(11.0 * 96.0 / 72.0));
+            builder.push_default(StyleProperty::FontWeight(FontWeight::new(weight)));
+            builder.push_default(StyleProperty::FontFamily(FontFamily::List([FontFamilyName::Generic(GenericFamily::SansSerif)][..].into())));
+            let mut layout = builder.build(text);
+            layout.break_all_lines(None);
+            let run = layout.lines().next().unwrap().runs().next().unwrap();
+            let mut selected = empty_resident_collection();
+            let registered = selected.register_fonts(run.font().data.clone(), None);
+            assert_eq!(selected.family_name(registered[0].0), Some("Adwaita Sans"));
+            coords.push(run.normalized_coords().to_vec());
+        }
+        assert_ne!(coords[0], coords[1]);
     }
 
     #[test]

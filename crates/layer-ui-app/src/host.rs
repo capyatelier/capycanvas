@@ -1,12 +1,12 @@
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use accesskit::{ActionRequest, NodeId, TreeUpdate};
 use ctk::text_edit::{KEYSYM_ESCAPE, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB};
 use ctk::{
-    AnimTarget, ComponentInput, Components, CompositorMotionState, Effect, FocusScopeKind,
+    ComponentInput, Components, CompositorMotionState, Effect, FocusScopeKind,
     ImeCursorState, ImeEvent, InlineTextEditor, Interaction, KeyModifiers, KeyPress,
     KeyedGenerations, LocalHit, MountId, MouseButton, PodDamageTracker, PointerEvent, PointerPhase,
     PointerSource, RoutedHit, ScrollAreaKey, ScrollHitOffset, ScrollInput, SearchDialogState,
@@ -24,7 +24,6 @@ use layer_ui::{
     HeaderGeometry, LayerAction, Localizer, Panel, PanelVectorCache, Platform, PointerButton,
     ResolvedLayout, Theme, UiAction, UiLanguage, UiSnapshot, pending_close_confirm,
 };
-use layer_ui_kit::metrics::overlay as om;
 use layer_ui_kit::{CAPY_METRICS, CapyClass, CapyTheme, CapyToast, default_platform};
 
 use crate::SliderId;
@@ -52,32 +51,6 @@ type CapyShell = WindowShell<AppPopupKey, UiAction, GlassSurfaceId, LocalHit, Co
 pub(crate) const ZEN_FADE_DURATION_NS: u64 = 180_000_000;
 
 pub use layer_ui_kit::components::header::SystemStatus;
-
-pub fn waveform_cache_key(snapshot: &UiSnapshot, dark: bool) -> Option<u64> {
-    let view = &snapshot.histograms.waveform;
-    let data = view.data.as_ref()?;
-    let wf = data.waveform.as_ref()?;
-    let doc_id = snapshot.document.tabs.iter().find(|t| t.active)
-        .or_else(|| snapshot.document.tabs.first())
-        .map_or("", |t| t.id.as_str());
-    let theme = if dark { Theme::Dark } else { Theme::Light };
-    let colors = snapshot.settings.settings
-        .palette(theme, snapshot.settings.platform, None)
-        .histogram_colors()
-        .map(|c| c.0);
-    Some(ctk::hash_key((
-        doc_id,
-        Arc::as_ptr(data) as usize,
-        data.pixels,
-        data.transparent,
-        wf.counts.len(),
-        view.captured_time.map(f32::to_bits),
-        view.channel,
-        view.logarithmic,
-        dark,
-        colors,
-    )) | 1)
-}
 
 #[derive(Debug)]
 pub enum AppOutputOp {
@@ -131,7 +104,9 @@ pub struct BuiltScene {
     pub motion: CompositorMotionState, pub zen_effect: EffectId,
     pub requested_thumbnails: Vec<(u64, u64, bool)>,
     pub requested_brush_swatches: Vec<u32>,
-    pub requested_waveform: Option<u64>,
+    pub waveform_request: Option<layer_ui::snapshot::WaveformRequest>,
+    pub requested_toolbar_stamp: bool,
+    pub requested_filter_previews: Vec<std::sync::Arc<str>>,
     pub navigator_overviews: Vec<NavigatorOverviewSpec>,
     pub property_nodes: ScenePropertyNodes, pub a11y_changed: bool,
     pub animating: bool,
@@ -146,6 +121,7 @@ pub(crate) struct HostState {
     pub(crate) platform: Platform, pub(crate) resolved: Option<ResolvedLayout>,
     pub(crate) header_geometry: Option<HeaderGeometry>, pub(crate) panels: PanelRegistry,
     pub(crate) workspace: WorkspaceController, pub(crate) open_drawers: Vec<DrawerId>,
+    pub(crate) drawer_transitions: HashMap<DrawerId, crate::drawers::DrawerTransition>,
     pub(crate) bubbles: BubblesController, pub(crate) panel_vectors: PanelVectorCache,
     pub(crate) allocator: StableTransformPool<PropertyTarget>,
     pub(crate) property_nodes: ScenePropertyNodes, pub(crate) generations: StateGenerations,
@@ -155,6 +131,7 @@ pub(crate) struct HostState {
     pub(crate) command_search: SearchDialogState, pub(crate) high_contrast_override: Option<bool>,
     pub(crate) reduced_motion_override: Option<bool>,
     pub(crate) system_status: SystemStatus,
+    pub(crate) window_control_order: ctk::WindowControlOrder,
     pub(crate) last_canvas_bar_measure: Option<layer_ui::CanvasBarMeasure>,
     pub(crate) canvas_bar_measure_key: u64,
     canvas_bar_reveal: Option<(layer_ui::CanvasBarContext, u32, u64)>,
@@ -173,7 +150,7 @@ impl HostState {
             shell: WindowShell::new(ComponentKey::Header, ComponentKey::Popups, probes),
             parts: ScenePartTables::new(), a11y_bindings: SceneA11yBindings::default(),
             snapshot: None, platform, resolved: None, header_geometry: None,
-            panels: PanelRegistry::new(), workspace: WorkspaceController::new(), open_drawers: Vec::new(),
+            panels: PanelRegistry::new(), workspace: WorkspaceController::new(), open_drawers: Vec::new(), drawer_transitions: HashMap::new(),
             bubbles: BubblesController::new(), panel_vectors: PanelVectorCache::default(),
             allocator: StableTransformPool::new(), property_nodes: ScenePropertyNodes::default(),
             generations: StateGenerations::new(), group_gens: KeyedGenerations::new(),
@@ -182,6 +159,7 @@ impl HostState {
             command_search: SearchDialogState::default(), high_contrast_override: None,
             reduced_motion_override: None,
             system_status: SystemStatus::default(),
+            window_control_order: ctk::WindowControlOrder::default(),
             last_canvas_bar_measure: None, canvas_bar_measure_key: 0, canvas_bar_reveal: None, notice_deadline: None,
             cached_theme: RefCell::new(None),
         }
@@ -196,21 +174,6 @@ impl HostState {
     }
     pub(crate) fn find_header_rect(&self, pred: impl Fn(&HeaderPart) -> bool) -> Option<Rect> {
         self.hits.iter().find_map(|(r, h)| self.parts.with_header(*h, &pred).filter(|&ok| ok).map(|_| *r))
-    }
-    pub(crate) fn canvas_view_info_rect(&self) -> Rect {
-        let (vp, w, h) = (self.last_viewport, om::CAMERA_BADGE_WIDTH, om::CAMERA_BADGE_HEIGHT);
-        if let Some(s) = self.resolved.as_ref().map(|r| r.status)
-            && s.width >= om::CAMERA_BADGE_STATUS_MIN_WIDTH
-            && s.height >= om::CAMERA_BADGE_STATUS_MIN_HEIGHT
-        {
-            let (bw, bh) = (w.min(s.width), h.min(s.height));
-            return Rect::new(
-                (s.x + s.width - bw - om::CAMERA_BADGE_STATUS_INSET_X).max(s.x),
-                (s.y + s.height - bh - om::CAMERA_BADGE_STATUS_INSET_Y).max(s.y), bw, bh,
-            );
-        }
-        let i = om::CAMERA_BADGE_VIEWPORT_INSET;
-        Rect::new((vp[0] - w - i).max(0.0), (vp[1] - h - i).max(0.0), w.min(vp[0]), h.min(vp[1]))
     }
     pub(crate) fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
         let max_y = self.property_nodes.scroll(key).map(|b| b.max_scroll_y);
@@ -262,6 +225,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) viewport: [f32; 2], pub(crate) scale: f32,
     pub(crate) want_inventory: bool, pub(crate) show_scrollbars: bool,
     pub(crate) system_status: &'a SystemStatus, pub(crate) now_ns: u64,
+    pub(crate) window_control_order: ctk::WindowControlOrder,
 }
 
 pub(crate) struct CapyCtx<'a> {
@@ -301,7 +265,7 @@ pub(crate) fn empty_event_ctx(state: &mut HostState) -> CapyEventCtx<'_> {
     CapyEventCtx::new(state, &[], None, 0)
 }
 
-struct SubmittedInputSnapshot { scene_seq: u64, hits: SceneHits, parts: ScenePartTables }
+struct SubmittedInputSnapshot { scene_seq: u64, hits: SceneHits, parts: ScenePartTables, tabs: Arc<crate::workspace::WorkspaceTabs> }
 
 pub struct WorkspaceHost {
     state: HostState, components: Components<CapyComponent>, damage: PodDamageTracker,
@@ -329,7 +293,7 @@ impl WorkspaceHost {
     pub fn record_submitted_scene(&mut self, scene_seq: u64) {
         self.latest_submitted_seq = scene_seq;
         self.submitted_inputs.push_back(SubmittedInputSnapshot {
-            scene_seq, hits: self.state.hits.clone(), parts: self.state.parts.clone(),
+            scene_seq, hits: self.state.hits.clone(), parts: self.state.parts.clone(), tabs: self.state.workspace.measured_tabs(),
         });
         self.prune_submitted_inputs();
     }
@@ -396,7 +360,6 @@ impl WorkspaceHost {
     pub fn command_search_query(&self) -> &str { &self.state.command_search.query }
     pub fn set_command_search_query(&mut self, query: String) { self.state.command_search.query = query; }
     pub fn scroll_layer_into_view(&mut self, id: u64) -> bool { self.state.scroll_layer_into_view(id) }
-    pub fn canvas_view_info_rect(&self) -> Rect { self.state.canvas_view_info_rect() }
     pub fn host_banner_rect(&self) -> Rect {
         let style = self.resolved_theme(None).toast_style(CapyToast::Info, SurfaceTone::Opaque);
         toast_banner_rect(self.state.last_viewport, &style)
@@ -441,7 +404,10 @@ impl WorkspaceHost {
     pub fn has_pointer_capture(&self) -> bool { self.components.has_capture() }
     pub fn next_action_seq(&mut self) -> u64 { self.state.next_action_seq() }
     pub fn set_stamp_texture(&mut self, id: u32, tex: Option<u64>) -> bool {
-        self.state.bubbles.set_stamp_texture(id, tex)
+        self.set_stamp_preview(id, tex.map(|texture| (texture, 1.0)))
+    }
+    pub fn set_stamp_preview(&mut self, id: u32, tex: Option<(u64, f32)>) -> bool {
+        self.state.bubbles.set_stamp_preview(id, tex)
     }
     pub fn scroll_offset(&self, key: ScrollAreaKey) -> f32 { self.state.panels.scroll_offset(key) }
     pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
@@ -460,9 +426,22 @@ impl WorkspaceHost {
         if changed { self.state.generations.bump_theme_and_header(); }
         changed
     }
-    pub fn has_active_transitions(&self) -> bool { self.components.has_active_transitions() || self.components.iter().any(|c| c.has_active_slide()) }
+    pub fn has_active_transitions(&self) -> bool {
+        self.components.has_active_transitions() || self.state.workspace.has_size_transition() || !self.state.drawer_transitions.is_empty() || self.components.iter().any(|c| c.has_active_slide())
+    }
     pub fn close_tooltip_popup(&mut self) -> bool { self.state.popups.close_tooltip() }
     pub fn focus_canvas(&mut self) -> bool { self.components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID)) }
+    pub fn set_window_control_order(&mut self, order: ctk::WindowControlOrder) -> bool {
+        if self.state.window_control_order == order { return false; }
+        self.state.window_control_order = order;
+        if self.state.popups.opener().is_some_and(|(mount, _)|
+            self.components.mounts().key_of(mount) == Some(&ComponentKey::Header))
+        {
+            self.close_menu_popup();
+        }
+        self.state.generations.bump_header();
+        true
+    }
     pub fn set_window_chrome(&mut self, chrome: WindowChromeState) -> bool {
         self.state.set_window_chrome(&mut self.components, chrome)
     }
@@ -489,8 +468,49 @@ impl WorkspaceHost {
     pub fn set_layer_thumbnail(&mut self, id: u64, mask: bool, rev: u64, tex: u64) -> bool {
         self.state.panels.set_layer_thumbnail(id, mask, rev, tex)
     }
+    pub fn filter_preview_texture(&self, id: &str, bundled: bool) -> Option<u64> {
+        self.state.panels.shared.filter_preview_texture(id, bundled)
+    }
+    pub fn discard_filter_preview_slot(&mut self, tex: u64) -> bool {
+        let shared = &mut self.state.panels.shared;
+        let before = shared.filter_preview_textures.len();
+        shared.filter_preview_textures.retain(|_, (_, existing)| *existing != tex);
+        let changed = shared.filter_preview_textures.len() != before;
+        if changed { shared.filter_preview_rev = shared.filter_preview_rev.wrapping_add(1); }
+        changed
+    }
+    pub fn set_filter_preview_texture(&mut self, id: u64, bundled: bool, generation: u64, tex: u64) -> bool {
+        let shared = &mut self.state.panels.shared;
+        shared.filter_preview_textures.retain(|key, (_, existing)| *key == (id, bundled) || *existing != tex);
+        let changed = shared.filter_preview_textures.insert((id, bundled), (generation, tex)) != Some((generation, tex));
+        if changed { shared.filter_preview_rev = shared.filter_preview_rev.wrapping_add(1); }
+        changed
+    }
+    pub fn retain_filter_previews(&mut self, generation: u64, rows: &[std::sync::Arc<str>]) -> bool {
+        let shared = &mut self.state.panels.shared;
+        let before = shared.filter_preview_textures.len();
+        shared.filter_preview_textures.retain(|(id, bundled), (rev, _)| *bundled || (*rev == generation && rows.iter().any(|r| ctk::hash_key(r.as_ref()) == *id)));
+        let changed = shared.filter_preview_textures.len() != before;
+        if changed { shared.filter_preview_rev = shared.filter_preview_rev.wrapping_add(1); }
+        changed
+    }
+    pub fn set_toolbar_stamp(&mut self, stamp: Option<(u64, u32, u32, f32, f32)>) -> bool {
+        self.state.panels.set_toolbar_stamp(stamp)
+    }
+    pub fn resident_brush_swatch_rev(&self, id: u32) -> Option<u64> {
+        self.state.panels.shared.brush_swatch_revs.get(&id).copied()
+    }
     pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32) -> bool {
-        self.state.panels.set_brush_swatch(id, rev, tex, width, height)
+        let shared = &self.state.panels.shared;
+        let bubble_changed = self.state.snapshot.as_ref().is_some_and(|snap| snap.bubbles.iter().flat_map(|b| b.view.brush_previews()).any(|brush| {
+            if brush == id {
+                shared.brush_swatch_revs.get(&brush).copied() != Some(rev)
+                    || shared.brush_swatches.get(&brush).copied() != Some((tex, width, height))
+            } else {
+                shared.brush_swatches.get(&brush).is_some_and(|&(old_tex, _, _)| old_tex == tex)
+            }
+        }));
+        self.state.panels.set_brush_swatch(id, rev, tex, width, height) || bubble_changed
     }
     pub fn set_waveform_texture(&mut self, rev: u64, tex: u64, width: u32, height: u32) -> bool {
         self.state.panels.set_waveform_texture(rev, tex, width, height)
@@ -537,12 +557,7 @@ impl WorkspaceHost {
             self.state.generations.bump_theme_and_header();
         }
     }
-    pub fn has_animating_drawers(&self) -> bool {
-        self.state.open_drawers.iter().any(|&id| {
-            self.state.allocator.lookup(&PropertyTarget::Drawer(id))
-                .is_some_and(|tx| self.state.motion.has_active_target(AnimTarget::Transform(tx)))
-        })
-    }
+    pub fn has_animating_drawers(&self) -> bool { !self.state.drawer_transitions.is_empty() }
     pub fn tick_timers(&mut self, now_ns: u64) -> UiEventOutcome {
         let style = self.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
         let focused = self.components.focused_node();
@@ -853,6 +868,29 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
     pub fn scroll_event(&mut self, pos: [f32; 2], delta: [f32; 2], now_ns: u64) -> UiEventOutcome {
+        self.fill_live_scroll_hit_offsets();
+        if let Some((_, _, hit, _)) = self.state.hits.hit_test_owned_scrolled(pos, &self.scroll_offsets) {
+            let part = self.state.parts.workspace(*hit);
+            let group = match part {
+                Some(crate::workspace::WorkspacePart::PanelTab { group, .. } | crate::workspace::WorkspacePart::GroupBody { group, .. }) => Some(group),
+                _ => None,
+            };
+            if let Some(group) = group && let Some(changed) = self.state.workspace.scroll_tabs(group, pos, delta) {
+                return UiEventOutcome { consumed: true, needs_rebuild: changed, ..Default::default() };
+            }
+            let column = match part {
+                Some(crate::workspace::WorkspacePart::CollapsedColumnIcon { column, .. }
+                    | crate::workspace::WorkspacePart::CollapsedColumnBody { column, .. }) => Some(column),
+                _ => None,
+            };
+            if let Some(c) = self.state.resolved.as_ref().and_then(|r| r.collapsed.iter().find(|c| Some(c.id) == column))
+                && c.scroll_max > 0.0
+            {
+                let offset = (c.scroll_offset + delta[1]).clamp(0.0, c.scroll_max);
+                return UiEventOutcome { consumed: true, needs_rebuild: true,
+                    ops: vec![AppOutputOp::Ui(UiAction::MeasureColumnScroll { column: c.id, offset })], ..Default::default() };
+            }
+        }
         let Some((owner @ ComponentKey::Panel(_, _), hit, _, _, _, _, rect)) =
             hit_test_scroll(&self.state.hits, &self.state.parts, pos)
         else { return UiEventOutcome::default() };
@@ -905,9 +943,15 @@ impl WorkspaceHost {
         let is_down = event.phase == PointerPhase::Down;
         let had_capture = self.components.has_capture();
         let target_seq = if is_down { (scene_seq != 0).then_some(scene_seq) } else { self.captured_input_seq };
+        let geometry_seq = if is_down { scene_seq } else { self.presented_scene_seq };
+        let tabs = (geometry_seq != 0 && (is_down || self.state.workspace.has_active_interaction()))
+            .then(|| self.submitted_inputs.iter().find(|entry| entry.scene_seq == geometry_seq)).flatten()
+            .map(|entry| entry.tabs.clone());
+        let previous_tabs = tabs.map(|tabs| self.state.workspace.replace_input_tabs(tabs));
         let out = self.with_input_snapshot(target_seq, UiEventOutcome::default(), |host| {
             host.dispatch_pointer(event)
         });
+        if let Some(previous) = previous_tabs { self.state.workspace.replace_input_tabs(previous); }
         if is_down && self.components.has_capture() && !had_capture {
             self.captured_input_seq = target_seq;
         } else if !self.components.has_capture() {
@@ -1046,8 +1090,7 @@ impl WorkspaceHost {
         { return *theme; }
         let theme_enum = if dark { Theme::Dark } else { Theme::Light };
         let computed = match settings_arc {
-            Some(s) if dark == (s.theme == Theme::Dark) => CapyTheme::from_palette(&s.palette, dark),
-            Some(s) => CapyTheme::for_theme(&s.settings, theme_enum, platform),
+            Some(s) => CapyTheme::from_palette(&s.palette_for(theme_enum), dark),
             None => CapyTheme::for_theme(&layer_ui::Settings::default(), theme_enum, platform),
         }
         .with_high_contrast(high_contrast);

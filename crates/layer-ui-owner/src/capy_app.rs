@@ -1,5 +1,5 @@
 use crate::owner::OwnerSender;
-use crate::owner_state::{OwnerMsg, StatusInterest, dark_theme_override_from_env};
+use crate::owner_state::{FilterPreviewDemand, OwnerMsg, StatusInterest, dark_theme_override_from_env};
 use arc_swap::ArcSwap;
 use ctk::{ImeCursorState, KeyPress, MouseButton, PointerEvent, PointerPhase, StillBackdropRect};
 use ctk_render::UiRenderer;
@@ -46,6 +46,15 @@ pub const LAYER_THUMB_NAMESPACE: u32 = 2;
 pub const PROOF_DIAL_NAMESPACE: u32 = 3;
 pub const BRUSH_SWATCH_NAMESPACE: u32 = 4;
 pub const WAVEFORM_NAMESPACE: u32 = 5;
+pub const FILTER_PREVIEW_NAMESPACE: u32 = 6;
+
+pub fn filter_preview_key(id: &str, revision: Option<u64>) -> TextureKey {
+    TextureKey { namespace: FILTER_PREVIEW_NAMESPACE, id: ctk::hash_key(id), sub_id: u64::from(revision.is_none()), revision: revision.unwrap_or_default() }
+}
+
+pub fn filter_preview_pool() -> TexturePoolSpec {
+    TexturePoolSpec::LruPool { pool_id: FILTER_PREVIEW_NAMESPACE, base_texture_id: 0x5200_0000, capacity: 64 }
+}
 
 pub fn brush_swatch_key(brush_id: u32, width: u32, height: u32, rev: u64) -> TextureKey {
     TextureKey {
@@ -88,19 +97,16 @@ pub const PROOF_TEXTURE_KEY: TextureKey = TextureKey {
     revision: 0,
 };
 
-pub fn brush_stamp_key(bubble_id: u32) -> TextureKey {
+pub fn brush_stamp_key(token: u64, stamp: &layer_ui::BrushStamp) -> TextureKey {
     TextureKey {
-        namespace: BRUSH_STAMP_NAMESPACE,
-        id: u64::from(bubble_id),
-        sub_id: 0,
-        revision: 0,
+        namespace: BRUSH_STAMP_NAMESPACE, id: token,
+        sub_id: (u64::from(stamp.extent.to_bits()) << 32) | u64::from(stamp.view_scale.to_bits()),
+        revision: (u64::from(stamp.width) << 32) | u64::from(stamp.height),
     }
 }
 
-pub fn brush_stamp_pool(bubble_id: u32) -> TexturePoolSpec {
-    TexturePoolSpec::Direct {
-        texture_id: BRUSH_STAMP_TEXTURE_BASE + u64::from(bubble_id),
-    }
+pub fn brush_stamp_pool() -> TexturePoolSpec {
+    TexturePoolSpec::Direct { texture_id: BRUSH_STAMP_TEXTURE_BASE }
 }
 
 pub fn layer_thumb_key(layer_id: u64, mask: bool, revision: u64) -> TextureKey {
@@ -149,8 +155,10 @@ pub enum CapyAction {
     RestartCanvas,
     NavigatorOverviews(Vec<NavigatorOverviewSpec>),
     RequestThumbnails(Vec<(u64, u64, bool)>),
-    RequestBrushSwatches(Vec<u32>),
-    RequestWaveform(u64),
+    RequestBrushSwatches(Vec<(u32, Option<u64>)>),
+    SetBrushPreview(Option<u64>),
+    SetFilterPreviewDemand(FilterPreviewDemand),
+    SetWaveform(Option<layer_ui::snapshot::WaveformRequest>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,6 +181,8 @@ pub enum CapyUiEvent {
     ContentMoving(bool),
     CanvasCursorHint(CursorIcon),
     SystemStatus(SystemStatus),
+    WindowControlOrder(ctk::WindowControlOrder),
+    FilterPreviewStatus { key: String, revision: u64, retained: Vec<Arc<str>> },
     WorkspaceCloseRecovery(bool),
     FocusCanvas,
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
@@ -234,12 +244,14 @@ pub type CapyUiMsg = UiMsg<UiSnapshot, CapyUiEvent>;
 
 pub trait HostServices: Send + Sync + 'static {
     fn init_process(&self) {}
+    fn preferred_ui_font(&self) -> Option<String> { None }
     fn platform(&self) -> layer_ui::Platform {
         layer_ui::Platform::Gtk
     }
     fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform;
     fn workspaces_dir(&self) -> Option<PathBuf>;
     fn system_status(&self) -> Option<(SystemStatus, std::time::Duration)> { None }
+    fn window_control_order(&self) -> Option<ctk::WindowControlOrder> { None }
     fn load_saved_settings(&self) -> Option<String> {
         None
     }
@@ -415,11 +427,13 @@ impl ActionSink<CapyAction> for CapyActionSink {
             CapyAction::RequestThumbnails(batch) => {
                 self.owner.send(OwnerMsg::RequestThumbnails(batch));
             }
+            CapyAction::SetBrushPreview(token) => self.owner.send(OwnerMsg::SetBrushPreview(token)),
+            CapyAction::SetFilterPreviewDemand(demand) => self.owner.send(OwnerMsg::SetFilterPreviewDemand(demand)),
             CapyAction::RequestBrushSwatches(ids) => {
                 self.owner.send(OwnerMsg::RequestBrushSwatches(ids));
             }
-            CapyAction::RequestWaveform(rev) => {
-                self.owner.send(OwnerMsg::RequestWaveform(rev));
+            CapyAction::SetWaveform(request) => {
+                self.owner.send(OwnerMsg::SetWaveform(request));
             }
         }
     }
@@ -786,6 +800,14 @@ pub struct CapyCtkApp {
     navigator_overviews: Vec<NavigatorOverviewSpec>,
     status_subscription: Option<mpsc::Sender<StatusInterest>>,
     status_visible: bool,
+    preview_token: u64,
+    preview_targets: (bool, Option<u32>, u64),
+    waveform_revision: Option<u64>,
+    filter_preview_demand: FilterPreviewDemand,
+    filter_preview_key: Option<String>,
+    filter_preview_revision: u64,
+    filter_preview_retained: Vec<Arc<str>>,
+    filter_preview_dirty: bool,
     chrome: ChromePublisher,
     env_dark_override: Option<bool>,
 }
@@ -800,6 +822,14 @@ impl CapyCtkApp {
             navigator_overviews: Vec::new(),
             status_subscription: None,
             status_visible: false,
+            preview_token: 0,
+            preview_targets: (false, None, 0),
+            waveform_revision: None,
+            filter_preview_demand: FilterPreviewDemand::default(),
+            filter_preview_key: None,
+            filter_preview_revision: 0,
+            filter_preview_retained: Vec::new(),
+            filter_preview_dirty: false,
             chrome: ChromePublisher {
                 chrome,
                 owner,
@@ -830,6 +860,11 @@ impl CapyCtkApp {
                 || self.host.snapshot().is_some_and(|s| s.document.tabs.iter()
                     .any(|tab| drawing_tab_node_id(&tab.id) == node))
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resident_brush_swatch_rev(&self, id: u32) -> Option<u64> {
+        self.host.resident_brush_swatch_rev(id)
     }
 
     fn convert_outcome(
@@ -1112,8 +1147,30 @@ impl CtkApp for CapyCtkApp {
             }
             AppEvent::TextureReady { key, texture_id } => {
                 let changed = match key.namespace {
-                    BRUSH_STAMP_NAMESPACE => {
-                        self.host.set_stamp_texture(key.id as u32, Some(texture_id))
+                    BRUSH_STAMP_NAMESPACE if key.id == self.preview_token => {
+                        let extent = f32::from_bits((key.sub_id >> 32) as u32);
+                        let view_scale = f32::from_bits(key.sub_id as u32);
+                        let mut changed = false;
+                        if self.preview_targets.0 {
+                            changed |= self.host.set_toolbar_stamp(Some((texture_id, (key.revision >> 32) as u32, key.revision as u32, extent, view_scale)));
+                        }
+                        if let Some(id) = self.preview_targets.1 {
+                            changed |= self.host.set_stamp_preview(id, Some((texture_id, extent)));
+                        }
+                        changed
+                    }
+                    BRUSH_STAMP_NAMESPACE => false,
+                    FILTER_PREVIEW_NAMESPACE
+                        if key.sub_id == 1 || (key.revision == self.filter_preview_revision
+                            && self.filter_preview_retained.iter().any(|id| ctk::hash_key(id.as_ref()) == key.id)) => {
+                        let changed = self.host.set_filter_preview_texture(key.id, key.sub_id == 1, key.revision, texture_id);
+                        self.filter_preview_dirty |= changed;
+                        changed
+                    }
+                    FILTER_PREVIEW_NAMESPACE => {
+                        let changed = self.host.discard_filter_preview_slot(texture_id);
+                        self.filter_preview_dirty |= changed;
+                        changed
                     }
                     LAYER_THUMB_NAMESPACE => self.host.set_layer_thumbnail(
                         key.id,
@@ -1123,11 +1180,7 @@ impl CtkApp for CapyCtkApp {
                     ),
                     PROOF_DIAL_NAMESPACE => self.host.set_proof_texture_ready(true),
                     BRUSH_SWATCH_NAMESPACE => self.host.set_brush_swatch(
-                        key.id as u32,
-                        key.revision,
-                        texture_id,
-                        (key.sub_id >> 32) as u32,
-                        key.sub_id as u32,
+                        key.id as u32, key.revision, texture_id, (key.sub_id >> 32) as u32, key.sub_id as u32,
                     ),
                     WAVEFORM_NAMESPACE => self.host.set_waveform_texture(
                         key.revision,
@@ -1173,8 +1226,22 @@ impl CtkApp for CapyCtkApp {
                         self.host.set_canvas_cursor_hint(cursor);
                         AppDirty::default()
                     }
+                    CapyUiEvent::FilterPreviewStatus { key, revision, retained } => {
+                        let changed = self.filter_preview_key.as_ref() != Some(&key)
+                            || self.filter_preview_revision != revision || self.filter_preview_retained != retained;
+                        self.filter_preview_key = Some(key);
+                        self.filter_preview_revision = revision;
+                        self.filter_preview_retained = retained;
+                        let removed = self.host.retain_filter_previews(revision, &self.filter_preview_retained);
+                        self.filter_preview_dirty |= changed || removed;
+                        AppDirty { rebuild: changed || removed, ..Default::default() }
+                    }
                     CapyUiEvent::SystemStatus(status) => {
                         let changed = self.host.set_system_status(status);
+                        AppDirty { rebuild: changed, a11y: changed }
+                    }
+                    CapyUiEvent::WindowControlOrder(order) => {
+                        let changed = self.host.set_window_control_order(order);
                         AppDirty { rebuild: changed, a11y: changed }
                     }
                     CapyUiEvent::WorkspaceCloseRecovery(open) => {
@@ -1232,6 +1299,14 @@ impl CtkApp for CapyCtkApp {
     }
 
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<CapyAction> {
+        let preview_context = self.host.snapshot().map_or(0, |snap| {
+            let active = snap.document.tabs.iter().find(|tab| tab.active).map_or("", |tab| tab.id.as_str());
+            ctk::hash_key((active, snap.document.document_file.epoch, snap.toolbar_context_generation))
+        });
+        if preview_context != self.preview_targets.2 {
+            self.host.set_toolbar_stamp(None);
+            if let Some(id) = self.preview_targets.1 { self.host.set_stamp_preview(id, None); }
+        }
         let built = self
             .host
             .build_scene(vp, scale, self.env_dark_override, now_ns);
@@ -1251,10 +1326,53 @@ impl CtkApp for CapyCtkApp {
             actions.push(CapyAction::RequestThumbnails(built.requested_thumbnails));
         }
         if !built.requested_brush_swatches.is_empty() {
-            actions.push(CapyAction::RequestBrushSwatches(built.requested_brush_swatches));
+            let requests = built
+                .requested_brush_swatches
+                .into_iter()
+                .map(|id| (id, self.host.resident_brush_swatch_rev(id)))
+                .collect();
+            actions.push(CapyAction::RequestBrushSwatches(requests));
         }
-        if let Some(rev) = built.requested_waveform {
-            actions.push(CapyAction::RequestWaveform(rev));
+        let preview_targets = self.host.snapshot().map_or((false, None, 0), |s| (
+            built.requested_toolbar_stamp,
+            s.bubbles.iter().find(|b| b.view.stamp.is_some()).map(|b| b.view.id),
+            preview_context,
+        ));
+        if preview_targets != self.preview_targets {
+            let was_visible = self.preview_targets.0 || self.preview_targets.1.is_some();
+            let visible = preview_targets.0 || preview_targets.1.is_some();
+            if visible || was_visible {
+                self.preview_token = self.preview_token.wrapping_add(1).max(1);
+                actions.push(CapyAction::SetBrushPreview(visible.then_some(self.preview_token)));
+                if !preview_targets.0 { self.host.set_toolbar_stamp(None); }
+                if let Some(id) = self.preview_targets.1
+                    && preview_targets.1 != Some(id)
+                { self.host.set_stamp_preview(id, None); }
+            }
+            self.preview_targets = preview_targets;
+        }
+        let catalog_rev = self.host.snapshot().map_or(0, |snap| snap.filter_catalog_revision);
+        let mut visible = built.requested_filter_previews;
+        visible.truncate(64);
+        if self.filter_preview_dirty || self.filter_preview_demand.visible != visible
+            || (!visible.is_empty() && self.filter_preview_demand.catalog_rev != catalog_rev)
+        {
+            self.filter_preview_dirty = false;
+            let demand = FilterPreviewDemand {
+                cached_custom: self.filter_preview_retained.iter().filter(|id| self.host.filter_preview_texture(id, false).is_some()).cloned().collect(),
+                cached_bundled: visible.iter().filter(|id| self.host.filter_preview_texture(id, true).is_some()).cloned().collect(),
+                visible, catalog_rev,
+                cache_key: self.filter_preview_key.clone(),
+            };
+            if demand != self.filter_preview_demand {
+                self.filter_preview_demand = demand.clone();
+                actions.push(CapyAction::SetFilterPreviewDemand(demand));
+            }
+        }
+        let waveform_revision = built.waveform_request.as_ref().map(|source| source.revision);
+        if self.waveform_revision != waveform_revision {
+            self.waveform_revision = waveform_revision;
+            actions.push(CapyAction::SetWaveform(built.waveform_request));
         }
         self.chrome.publish(
             ScaledStillBackdrops { scale, rects: built.still_backdrops },
@@ -2427,6 +2545,25 @@ mod tests {
     }
 
     #[test]
+    fn native_control_order_event_applies_real_header_hits_and_is_idempotent() {
+        let (_session, snap) = make_test_session_and_snap();
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
+        let order = ctk::WindowControlOrder::from_decoration_layout("close:").unwrap();
+        let event = || AppEvent::Custom {
+            query: CapyUiEvent::WindowControlOrder(order), viewport: [1400.0, 900.0], scale: 1.0, now_ns: 1_000,
+        };
+        let changed = app.notify(event());
+        assert!(changed.dirty.rebuild && changed.dirty.a11y);
+        let _ = app.build_scene([1400.0, 900.0], 1.0, 2_000);
+        assert!(app.host.target_rect(TargetQuery::WindowControl(ctk::WindowControlButton::Close)).unwrap().x < 100.0);
+        assert!(app.host.target_rect(TargetQuery::WindowControl(ctk::WindowControlButton::Minimize)).is_none());
+        let unchanged = app.notify(event());
+        assert!(!unchanged.dirty.rebuild && !unchanged.dirty.a11y);
+    }
+
+    #[test]
     fn system_status_minute_tick_rebuilds_only_when_header_status_is_visible() {
         let (_session, mut snap) = make_test_session_and_snap();
         let _ = Arc::make_mut(&mut snap.layout).workspace.layout.header.add(
@@ -2483,10 +2620,8 @@ mod tests {
         assert!(matches!(status_rx.try_recv(), Ok(StatusInterest::Visible(false))));
     }
 
-    #[test]
-    fn waveform_key_and_brush_swatch_revisions_scope_invalidation_and_lru_eviction() {
-        let (_session, mut snap) = make_test_session_and_snap();
-        let mut hist = layer_core::color::histogram::Histogram {
+    fn sample_waveform() -> layer_core::color::histogram::Histogram {
+        layer_core::color::histogram::Histogram {
             waveform: Some(layer_core::color::histogram::Waveform {
                 counts: vec![1; layer_core::color::histogram::Waveform::WORDS],
             }),
@@ -2501,20 +2636,82 @@ mod tests {
             }),
             pixels: 100,
             transparent: 0,
+        }
+    }
+
+    #[test]
+    fn mounted_waveform_defers_upload_during_ink_and_discards_a_superseded_render() {
+        use layer_ui::{CustomizationAction, Panel};
+        let (mut session, snapshot) = make_test_session_and_snap();
+        session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Waveform, visible: true } }).unwrap();
+        let group = session.state().workspace.layout.panel_group(Panel::Waveform).unwrap();
+        session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Waveform }).unwrap();
+        let change = layer_ui::UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        let mut snapshot = snapshot.publish_session(&mut session, change, 1);
+        Arc::make_mut(&mut snapshot.histograms).waveform.data = Some(Arc::new(sample_waveform()));
+        let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let sink = CapyActionSink::new(owner.clone());
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner.clone(), Arc::new(CapyChrome::default()));
+        let mut upload = crate::waveform::WaveformUpload::new(owner);
+        let worker = crate::pixel_work::PixelWorker::new().unwrap();
+        let mut show = |snapshot: &UiSnapshot| {
+            let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snapshot.clone()), now_ns: 0 });
+            for action in app.build_scene([1400., 900.], 1., 0).actions {
+                if matches!(action, CapyAction::SetWaveform(_)) { sink.send_action(action); }
+            }
+            inbox.try_iter().filter_map(|message| match message {
+                OwnerMsg::SetWaveform(source) => source,
+                _ => None,
+            }).last().expect("visible waveform should publish its source")
         };
+        let first = show(&snapshot);
+        let previous = first.revision;
+        upload.set(Some(first));
+        assert!(upload.poll(false, &worker).is_none());
+        assert!(inbox.try_recv().is_err());
+        assert!(upload.poll(true, &worker).is_none());
+        let OwnerMsg::WaveformPrepared { revision, pixels } = inbox.recv_timeout(std::time::Duration::from_secs(3)).unwrap() else { panic!("waveform result") };
+        assert_eq!(revision, previous);
+        Arc::make_mut(&mut snapshot.histograms).waveform.channel = 1;
+        snapshot.revision += 1;
+        let second = show(&snapshot);
+        let current = second.revision;
+        let expected = second.pixels().unwrap();
+        assert_ne!(current, previous);
+        upload.set(Some(second));
+        upload.prepared(previous, pixels);
+        assert!(upload.poll(true, &worker).is_none());
+        let OwnerMsg::WaveformPrepared { revision, pixels } = inbox.recv_timeout(std::time::Duration::from_secs(3)).unwrap() else { panic!("updated waveform result") };
+        assert_eq!(revision, current);
+        upload.prepared(current, pixels);
+        assert!(upload.poll(false, &worker).is_none());
+        match upload.poll(true, &worker).unwrap() {
+            ctk_runtime::state::CompMsg::UploadTexture { key, rgba, width, height, .. } => {
+                assert_eq!(key, waveform_key(width, height, current));
+                assert_eq!(([width, height], rgba), expected);
+            }
+            _ => panic!("waveform texture upload"),
+        }
+        assert!(upload.poll(true, &worker).is_none());
+    }
+
+    #[test]
+    fn waveform_key_and_brush_swatch_revisions_scope_invalidation_and_lru_eviction() {
+        let (_session, mut snap) = make_test_session_and_snap();
+        let mut hist = sample_waveform();
         Arc::make_mut(&mut snap.histograms).waveform.data = Some(Arc::new(hist.clone()));
 
-        let k_dark = layer_ui_app::waveform_cache_key(&snap, true).unwrap();
-        let k_light = layer_ui_app::waveform_cache_key(&snap, false).unwrap();
+        let k_dark = snap.waveform_request(true).unwrap().revision;
+        let k_light = snap.waveform_request(false).unwrap().revision;
         assert_ne!(k_dark, k_light);
 
         Arc::make_mut(&mut snap.histograms).waveform.channel = 1;
-        let k_chan = layer_ui_app::waveform_cache_key(&snap, true).unwrap();
+        let k_chan = snap.waveform_request(true).unwrap().revision;
         assert_ne!(k_dark, k_chan);
 
         let prev_log = snap.histograms.waveform.logarithmic;
         Arc::make_mut(&mut snap.histograms).waveform.logarithmic = !prev_log;
-        let k_log = layer_ui_app::waveform_cache_key(&snap, true).unwrap();
+        let k_log = snap.waveform_request(true).unwrap().revision;
         assert_ne!(k_chan, k_log);
 
         Arc::make_mut(&mut snap.document).tabs = vec![layer_ui::DocumentTab {
@@ -2522,14 +2719,14 @@ mod tests {
             title: "Other".into(),
             width: 100,
             height: 100,
-            active: true,
+            active: true, modified: false,
         }];
-        let k_doc = layer_ui_app::waveform_cache_key(&snap, true).unwrap();
+        let k_doc = snap.waveform_request(true).unwrap().revision;
         assert_ne!(k_log, k_doc);
 
         hist.pixels = 200;
         Arc::make_mut(&mut snap.histograms).waveform.data = Some(Arc::new(hist));
-        let k_data = layer_ui_app::waveform_cache_key(&snap, true).unwrap();
+        let k_data = snap.waveform_request(true).unwrap().revision;
         assert_ne!(k_doc, k_data);
 
         assert!(matches!(

@@ -1,8 +1,10 @@
 use ctk::{Border, GlassArcSpec, Interaction, PaintCtx, RingArcSpec, Shadow, SurfaceCatalog};
 use ctk_scene::{
-    Color, CursorIcon, GlassMode, Radii, Rect, ShadowCutout, ShapeKind, StrokeAlign, TextAlign,
+    Color, CursorIcon, GlassMode, HitArc, Radii, Rect, ShadowCutout, ShapeKind, StrokeAlign, TextAlign,
 };
-use layer_ui::{Bead, BubbleKind, BubblePresentation, RING_TRACK};
+use layer_ui::{Bead, BubbleKind, BubblePresentation, ChooserKind, RING_TRACK};
+use layer_core::color::hdr::SdrRendition;
+use super::charts::{paint_color_wheel, paint_color_marker, paint_hdr_arc_cmd, paint_hdr_zero_tick_segment};
 
 use crate::theme::{CapySurface, CapyTheme};
 
@@ -10,6 +12,7 @@ pub const BUBBLE_HOMING_ALPHA: f32 = 0.55;
 pub const BUBBLE_HOMING_SCALE: f32 = 0.82;
 pub const BUBBLE_LIFTED_SCALE: f32 = 1.04;
 pub const BUBBLE_DISABLED_ALPHA: f32 = 0.45;
+const RING_DISABLED_ALPHA: f32 = 0.4;
 const BUBBLE_SHADOW_SPREAD: f32 = 8.0;
 const BUBBLE_SHADOW_DROP: f32 = 2.0;
 const BUBBLE_SHADOW_ALPHA: f32 = 0.08;
@@ -27,7 +30,6 @@ const RING_FILL_EPSILON: f32 = 0.004;
 const RING_THUMB_RADIUS: f32 = 7.0;
 const RING_THUMB_ACTIVE_RADIUS: f32 = 7.5;
 const RING_THUMB_BORDER_ALPHA: f32 = 0.60;
-const RING_HIT_SAMPLES: usize = 8;
 const VARIANT_DOT_RADIUS: f32 = 1.75;
 const VARIANT_DOT_ACTIVE_ALPHA: f32 = 0.90;
 const VARIANT_DOT_IDLE_ALPHA: f32 = 0.30;
@@ -60,11 +62,15 @@ impl BubbleVisualState {
     }
 }
 
-pub struct BubbleHitOut<T> {
-    pub face: T,
-    pub history_half: Box<dyn FnMut(usize) -> T>,
-    pub ring: Box<dyn FnMut(usize) -> T>,
-    pub bead: Box<dyn FnMut(usize) -> T>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BubbleHitPart {
+    Face,
+    HistoryHalf(usize),
+    Ring(usize),
+    Bead(usize),
+    Wheel,
+    Intensity,
+    Choose(usize),
 }
 
 pub struct BubblePaintResult {
@@ -96,17 +102,19 @@ pub fn paint_bubble<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     bubble: &BubblePresentation,
-    stamp_texture: Option<u64>,
+    stamp_texture: Option<(u64, f32)>,
+    brush_swatch: impl Fn(u32) -> Option<u64>,
+    wheel_display: (f32, SdrRendition),
     state: BubbleVisualState,
     mode: GlassMode,
-    mut hits: BubbleHitOut<T>,
+    mut hit: impl FnMut(BubbleHitPart) -> T,
 ) -> BubblePaintResult {
     let m = &theme.metrics;
     let c = &theme.palette;
     let scale = state.scale();
     let alpha = state.alpha(bubble.view.enabled);
     let sp = |pt: [f32; 2]| [pt[0] * scale, pt[1] * scale];
-    let [fw, fh] = [bubble.view.face[0] * scale, bubble.view.face[1] * scale];
+    let fw = bubble.view.face[0] * scale;
     let (base_face_rect, base_radii) = bubble_face(bubble, theme);
     let face_rect = base_face_rect.scale(scale);
     let radii = base_radii.scale(scale);
@@ -114,6 +122,7 @@ pub fn paint_bubble<T, O>(
     let halo_style = theme.surface_style(CapySurface::BubbleHalo, ctx.tone);
 
     for (ring_idx, (ring, geom)) in bubble.view.rings.iter().zip(bubble.rings.iter()).enumerate() {
+        let ring_alpha = alpha * if ring.enabled { 1.0 } else { RING_DISABLED_ALPHA };
         let arc = ring.arc;
         let [ix, iy] = arc.icon_point();
         let band_start_deg = iy.atan2(ix).to_degrees();
@@ -130,7 +139,7 @@ pub fn paint_bubble<T, O>(
             start_angle: band_start_deg.to_radians(),
             sweep_angle: band_sweep_deg.to_radians(),
             thickness: band_scaled,
-            tint: mul_alpha(halo_style.tint, alpha),
+            tint: mul_alpha(halo_style.tint, ring_alpha),
             mode: GlassMode::MovingOwnsBlur,
             round_caps: true,
             align: StrokeAlign::Center,
@@ -143,7 +152,7 @@ pub fn paint_bubble<T, O>(
             start_angle: start_rad,
             sweep_angle: sweep_rad,
             thickness: RING_TRACK * scale,
-            color: c.text.with_alpha(RING_TRACK_ALPHA * alpha),
+            color: c.text.with_alpha(RING_TRACK_ALPHA * ring_alpha),
             round_caps: true,
             align: StrokeAlign::Center,
         });
@@ -155,43 +164,32 @@ pub fn paint_bubble<T, O>(
                 start_angle: start_rad,
                 sweep_angle: active_sweep,
                 thickness: RING_TRACK * scale,
-                color: c.text.with_alpha(RING_FILL_ALPHA * alpha),
+                color: c.text.with_alpha(RING_FILL_ALPHA * ring_alpha),
                 round_caps: true,
                 align: StrokeAlign::Center,
             });
         }
         let icon_rect = square_at(sp(geom.icon), m.icon.md * scale);
         ctx.declare(icon_rect)
-            .icon(ring.icon, c.text.with_alpha(alpha), Some(m.icon.md * scale))
+            .icon(ring.icon, c.text.with_alpha(ring_alpha), Some(m.icon.md * scale))
             .finish();
         let thumb_r = (if ring.active { RING_THUMB_ACTIVE_RADIUS } else { RING_THUMB_RADIUS }) * scale;
         let thumb_rect = square_at(sp(geom.thumb), thumb_r * 2.0);
         ctx.declare(thumb_rect)
             .shape(ShapeKind::Circle)
             .radii(Radii::uniform(thumb_r))
-            .fill(c.thumb.with_alpha(alpha))
-            .border(Border::new(c.text.with_alpha(RING_THUMB_BORDER_ALPHA * alpha), 1.0))
+            .fill(c.thumb.with_alpha(ring_alpha))
+            .border(Border::new(c.text.with_alpha(RING_THUMB_BORDER_ALPHA * ring_alpha), 1.0))
             .finish();
         bounds = bounds.union(icon_rect).union(thumb_rect);
-        for step in 0..=RING_HIT_SAMPLES {
-            let t = step as f32 / RING_HIT_SAMPLES as f32;
-            let sample_r = square_at(sp(arc.point(t)), band_scaled);
-            ctx.shaped_hit(
-                sample_r,
-                ShapeKind::Circle,
-                Radii::uniform(sample_r.width * 0.5),
+        if ring.enabled {
+            ctx.arc_hit(
+                Rect::new(-outer, -outer, outer * 2.0, outer * 2.0),
+                HitArc { radius: r_scaled, start: band_start_deg.to_radians(), sweep: band_sweep_deg.to_radians(), thickness: band_scaled },
                 CursorIcon::Grab,
-                (hits.ring)(ring_idx),
+                hit(BubbleHitPart::Ring(ring_idx)),
             );
         }
-        let hit_r = thumb_rect.expand(m.bubble_ring_hit_expand * scale);
-        ctx.shaped_hit(
-            hit_r,
-            ShapeKind::Circle,
-            Radii::uniform(hit_r.width * 0.5),
-            CursorIcon::Grab,
-            (hits.ring)(ring_idx),
-        );
     }
 
     let shape = if matches!(bubble.view.kind, BubbleKind::Layers | BubbleKind::History) {
@@ -206,6 +204,15 @@ pub fn paint_bubble<T, O>(
     };
     let face_style = theme.surface_style(face_class, ctx.tone);
     let face_tint = mul_alpha(theme.state_tint(face_style.tint, state.face, 0.07, 0.14), alpha);
+    if let (Some(layout), Some(color)) = (bubble.view.color, &bubble.color) {
+        let arc = color.intensity.geometry;
+        let angle = arc.end_angle();
+        ctx.glass_arc(GlassArcSpec {
+            center: [0.; 2], radius: arc.radius * scale, start_angle: angle,
+            sweep_angle: std::f32::consts::PI - angle * 2., thickness: (arc.width + layout.margin() * 2.) * scale,
+            tint: face_tint, mode: GlassMode::MovingOwnsBlur, round_caps: true, align: StrokeAlign::Center,
+        });
+    }
     let (spread, drop_y, shadow_alpha) = if state.lifted {
         (BUBBLE_LIFTED_SPREAD * scale, BUBBLE_LIFTED_DROP * scale, BUBBLE_LIFTED_ALPHA * alpha)
     } else {
@@ -225,23 +232,9 @@ pub fn paint_bubble<T, O>(
         .border(face_style.border)
         .finish();
     let face_cursor = if state.lifted { CursorIcon::Grabbing } else { CursorIcon::Grab };
-    ctx.shaped_hit(face_rect, shape, radii, face_cursor, hits.face);
+    ctx.shaped_hit(face_rect, shape, radii, face_cursor, hit(BubbleHitPart::Face));
 
-    if let Some(stamp) = bubble.view.stamp {
-        let sw = (stamp.size[0] * scale).min(fw - 12.0 * scale).max(8.0);
-        let sh = (stamp.size[1] * scale).min(fh - 12.0 * scale).max(8.0);
-        let [scx, scy] = sp(stamp.center);
-        let stamp_rect = Rect::new(scx - sw * 0.5, scy - sh * 0.5, sw, sh);
-        let tint = bubble.stamp_color.map_or(c.text.with_alpha(alpha), |v| {
-            Color::rgba(v[0], v[1], v[2], v[3] * alpha)
-        });
-        let el = ctx.declare(stamp_rect).radii(Radii::uniform(sw.min(sh) * 0.5));
-        match stamp_texture {
-            Some(texture_id) => el.image(texture_id, [0.0, 0.0, 1.0, 1.0], tint),
-            None => el.shape(ShapeKind::Circle).fill(tint),
-        }
-        .finish();
-    } else if bubble.view.kind == BubbleKind::History && bubble.view.buttons.len() >= 2 {
+    if bubble.view.kind == BubbleKind::History && bubble.view.buttons.len() >= 2 {
         let btn_sz = m.bubble_history_btn_size * scale;
         let icon_sz = m.icon.xl * scale;
         for (idx, btn) in bubble.view.buttons.iter().take(2).enumerate() {
@@ -270,14 +263,47 @@ pub fn paint_bubble<T, O>(
                 ShapeKind::Circle,
                 hr_radii,
                 if state.lifted { CursorIcon::Grabbing } else { CursorIcon::Pointer },
-                (hits.history_half)(idx),
+                hit(BubbleHitPart::HistoryHalf(idx)),
             );
+        }
+    } else if let (Some(layout), Some(colors)) = (bubble.view.color, &bubble.wheel) {
+        let (headroom, rendition) = wheel_display;
+        let wheel_size = layout.wheel_size() * scale;
+        let wheel = square_at([0.; 2], wheel_size);
+        paint_color_wheel(ctx, theme, wheel, colors, headroom, rendition);
+        ctx.shaped_hit(wheel, ShapeKind::Circle, Radii::uniform(wheel_size * 0.5), CursorIcon::Crosshair, hit(BubbleHitPart::Wheel));
+        if let Some(color) = &bubble.color {
+            let intensity = &color.intensity;
+            let arc = intensity.geometry;
+            let extent = (arc.radius + arc.width * 0.5 + 3.) * scale;
+            let rect = square_at([0.; 2], extent * 2.);
+            let angle = arc.end_angle();
+            let base = colors.picker_base();
+            let base = base.linear_in(layer_core::color::RgbSpace::Srgb).unwrap_or(base.rgba);
+            let shift = if headroom > 0. && headroom <= 1. { rendition.exposure } else { 0. };
+            paint_hdr_arc_cmd(ctx, rect, [base[0], base[1], base[2], intensity.range[0] + shift, intensity.range[1] + shift,
+                arc.radius * scale, arc.width * scale, angle, extent, extent, headroom, rendition.headroom]);
+            paint_hdr_zero_tick_segment(ctx, theme, sp(intensity.zero[0]), sp(intensity.zero[1]));
+            let gain = intensity.stops.exp2();
+            paint_color_marker(ctx, theme, sp(intensity.point), arc.marker_radius * scale,
+                [base[0] * gain, base[1] * gain, base[2] * gain, 1.], headroom, rendition);
+            let b = layout.bounds();
+            bounds = bounds.union(Rect::new(b.x, b.y, b.width, b.height).scale(scale));
+            if intensity.enabled {
+                ctx.arc_hit(rect, HitArc { radius: arc.radius * scale, start: angle,
+                    sweep: std::f32::consts::PI - angle * 2., thickness: (arc.width + 6.) * scale }, CursorIcon::Crosshair, hit(BubbleHitPart::Intensity));
+            }
         }
     } else if !bubble.view.icon.is_empty() {
         let icon_sz = (m.icon.xl * scale).min(fw - 10.0 * scale).max(m.icon.chevron);
-        ctx.declare(square_at([0.0, 0.0], icon_sz))
+        let icon_center = if bubble.view.preview.is_some() { [0.0, -6.0 * scale] } else { [0.0, 0.0] };
+        ctx.declare(square_at(icon_center, icon_sz))
             .icon(bubble.view.icon, c.text.with_alpha(alpha), Some(icon_sz))
             .finish();
+        if let Some(tex) = bubble.view.preview.and_then(&brush_swatch) {
+            let preview = Rect::new(-16.0 * scale, 7.0 * scale, 32.0 * scale, 8.0 * scale);
+            ctx.declare(preview).image(tex, [0.0, 0.0, 1.0, 1.0], c.text.with_alpha(0.78 * alpha)).finish();
+        }
     }
 
     for (&current, &dot_c) in bubble.view.dots.iter().zip(bubble.dots.iter()) {
@@ -337,8 +363,39 @@ pub fn paint_bubble<T, O>(
             ShapeKind::Circle,
             bead_radii,
             CursorIcon::Pointer,
-            (hits.bead)(bead_idx),
+            hit(BubbleHitPart::Bead(bead_idx)),
         );
+    }
+
+    for (index, item) in bubble.view.chooser.iter().enumerate() {
+        let [w, h] = item.size().map(|v| v * scale);
+        let [x, y] = sp(item.center);
+        let r = Rect::new(x - w * 0.5, y - h * 0.5, w, h);
+        let radii = Radii::uniform(h * 0.5);
+        let style = theme.surface_style(if item.selected { CapySurface::BubbleFaceSelected } else { CapySurface::BubbleFace }, ctx.tone);
+        let item_alpha = alpha * if item.enabled { 1. } else { BUBBLE_DISABLED_ALPHA };
+        ctx.declare(r).radii(radii).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur).border(style.border).finish();
+        if item.kind == ChooserKind::Brush {
+            if let Some(tex) = item.preview.and_then(&brush_swatch) {
+                ctx.declare(Rect::new(x - w * 0.34, r.y + 6. * scale, w * 0.68, 14. * scale))
+                    .image(tex, [0., 0., 1., 1.], c.text.with_alpha(item_alpha)).finish();
+            } else if item.preview.is_none() {
+                ctx.declare(square_at([x, r.y + 13. * scale], 18. * scale)).icon(item.icon, c.text.with_alpha(item_alpha), Some(18. * scale)).finish();
+            }
+            ctx.declare(Rect::new(r.x + 8. * scale, r.max_y() - 20. * scale, r.width - 16. * scale, 15. * scale))
+                .text(item.label.as_str(), m.typography.caption, c.text.with_alpha(item_alpha), TextAlign::Center).max_lines(Some(1)).finish();
+        } else {
+            ctx.declare(square_at([x, y], 18. * scale)).icon(item.icon, c.text.with_alpha(item_alpha), Some(18. * scale)).finish();
+            if item.shown {
+                let tag = item.tag;
+                let tag = Rect::new(tag.x, tag.y, tag.width, tag.height).scale(scale);
+                ctx.declare(tag).radii(Radii::uniform(tag.height * 0.5)).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur)
+                    .text(item.label.as_str(), m.typography.caption, c.text.with_alpha(item_alpha), TextAlign::Center).max_lines(Some(1)).finish();
+                bounds = bounds.union(tag);
+            }
+        }
+        if item.enabled { ctx.shaped_hit(r, ShapeKind::Squircle, radii, CursorIcon::Pointer, hit(BubbleHitPart::Choose(index))); }
+        bounds = bounds.union(r);
     }
 
     if let Some(readout) = &bubble.view.readout {
@@ -369,6 +426,18 @@ pub fn paint_bubble<T, O>(
         bounds = bounds.union(pill);
     }
 
+    if let Some(stamp) = bubble.view.stamp {
+        if let Some((texture_id, extent)) = stamp_texture {
+            let [sw, sh] = stamp.size.map(|side| side * extent * scale);
+            let [scx, scy] = sp(stamp.center);
+            let stamp_rect = Rect::new(scx - sw * 0.5, scy - sh * 0.5, sw, sh);
+            let tint = bubble.stamp_color.map_or(c.text.with_alpha(alpha), |v| {
+                Color::rgba(v[0], v[1], v[2], v[3] * alpha)
+            });
+            ctx.declare(stamp_rect).image(texture_id, [0.0, 0.0, 1.0, 1.0], tint).finish();
+            bounds = bounds.union(stamp_rect);
+        }
+    }
     BubblePaintResult { bounds, face_rect, face_radii: radii }
 }
 
@@ -441,6 +510,7 @@ mod tests {
         };
         BubblePresentation {
             color: None,
+            wheel: None,
             view: BubbleView {
                 id: 1,
                 source: BubbleSource::Control { control: layer_ui::ToolbarControl::ColorPicker },
@@ -482,6 +552,18 @@ mod tests {
         }
     }
 
+    fn test_hit(part: BubbleHitPart) -> u32 {
+        match part {
+            BubbleHitPart::Face => 1,
+            BubbleHitPart::HistoryHalf(i) => 10 + i as u32,
+            BubbleHitPart::Ring(i) => 20 + i as u32,
+            BubbleHitPart::Bead(i) => 30 + i as u32,
+            BubbleHitPart::Wheel => 40,
+            BubbleHitPart::Intensity => 41,
+            BubbleHitPart::Choose(i) => 50 + i as u32,
+        }
+    }
+
     #[test]
     fn bubble_paints_curved_ring_arc_halo_cutout_shadow_beads_and_tnum_readout() {
         let theme = CapyTheme::dark_default();
@@ -499,14 +581,11 @@ mod tests {
                 &theme,
                 &bubble,
                 None,
+                |_| None,
+                (0., SdrRendition::default()),
                 state,
                 GlassMode::StillContentBlur,
-                BubbleHitOut {
-                    face: 1,
-                    history_half: Box::new(|i| 10 + i as u32),
-                    ring: Box::new(|i| 20 + i as u32),
-                    bead: Box::new(|i| 30 + i as u32),
-                },
+                test_hit,
             )
         });
         assert_eq!(res.face_rect, Rect::new(-28.0, -28.0, 56.0, 56.0));
@@ -556,14 +635,11 @@ mod tests {
                 &theme,
                 &bubble,
                 None,
+                |_| None,
+                (0., SdrRendition::default()),
                 homing_state,
                 GlassMode::MovingOwnsBlur,
-                BubbleHitOut {
-                    face: 1,
-                    history_half: Box::new(|i| 10 + i as u32),
-                    ring: Box::new(|i| 20 + i as u32),
-                    bead: Box::new(|i| 30 + i as u32),
-                },
+                test_hit,
             )
         });
         assert!((homing_res.face_rect.width - 56.0 * BUBBLE_HOMING_SCALE).abs() < 0.05);
@@ -585,14 +661,11 @@ mod tests {
                 &theme,
                 &bubble,
                 None,
+                |_| None,
+                (0., SdrRendition::default()),
                 lifted_state,
                 GlassMode::MovingOwnsBlur,
-                BubbleHitOut {
-                    face: 1,
-                    history_half: Box::new(|i| 10 + i as u32),
-                    ring: Box::new(|i| 20 + i as u32),
-                    bead: Box::new(|i| 30 + i as u32),
-                },
+                test_hit,
             )
         });
         assert!((lifted_res.face_rect.width - 56.0 * BUBBLE_LIFTED_SCALE).abs() < 0.05);

@@ -48,6 +48,7 @@ impl StateGenerations {
             _ => None,
         };
         if (!Arc::ptr_eq(&prev.header_items, &next.header_items) && prev.header_items != next.header_items)
+            || prev.workspace_switcher_options.is_some() != next.workspace_switcher_options.is_some()
             || prev.settings.settings.zen_icon != next.settings.settings.zen_icon
             || prev.settings.settings_open != next.settings.settings_open
             || prev.document.document_file.modified != next.document.document_file.modified

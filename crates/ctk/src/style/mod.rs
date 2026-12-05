@@ -293,6 +293,9 @@ pub struct TabBarStyle {
 pub trait TabBarCatalog {
     type Class: Copy + Default;
     fn tab_bar_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> TabBarStyle;
+    fn tab_bar_measure_style(&self, class: Self::Class, tone: SurfaceTone) -> TabBarStyle {
+        self.tab_bar_style(class, tone, Interaction::NONE)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -892,7 +892,7 @@ mod tests {
             let bounds=host.session.layout(host.logical).groups.into_iter().find(|g|g.id==41).unwrap().bounds;
             let start=[bounds.x+10.,bounds.y+10.];
             drag(&mut host,layer_ui::ContactPhase::Down,start);update(&mut host);
-            host.dispatch(UiAction::BeginTabDrag {tabs:vec![layer_ui::TabHit {group:41,index:0,bounds:layer_ui::Bounds {width:36.,height:36.,..bounds}}],
+            host.dispatch(UiAction::BeginTabDrag {tabs:vec![layer_ui::TabHit {group:41,index:0,bounds:layer_ui::Bounds {width:36.,height:36.,..bounds}}].into(),
                 clip:layer_ui::Bounds {width:bounds.width-20.,height:36.,..bounds}}).unwrap();
             drag(&mut host,layer_ui::ContactPhase::Move,[start[0]+3.,start[1]]);
             let motion=update(&mut host);
@@ -993,7 +993,7 @@ mod tests {
             phase,
             position,
             viewport: host.logical,
-            tabs: vec![],
+            tabs: Default::default(),
         })
         .unwrap();
     }

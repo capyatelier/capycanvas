@@ -1581,7 +1581,7 @@ fn phone_presentation_rejects_column_drawer_tear_off() {
             phase,
             position,
             viewport,
-            tabs: Vec::new(),
+            tabs: Default::default(),
         })
     };
     let desktop = [1200., 900.];

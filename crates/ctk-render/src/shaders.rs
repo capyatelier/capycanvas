@@ -694,7 +694,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     }
     let pixel = mix(rect.xy, rect.zw, c);
     let local_p = shape_local(pixel, inst.bounds);
-    let inv_denom = select(1.0 / max(0.5 * blur * blur, 0.0001), -1.0, blur <= 0.001);
+    let inv_scale = select(1.41421356 / max(blur, 0.0001), -1.0, blur <= 0.001);
     let flags = select(0u, 1u, inst.params.w > 0.5)
         | select(0u, 2u, inst.clip_rect.z >= 0.0)
         | select(0u, 4u, inst.cutout_rect.z >= 0.0)
@@ -704,7 +704,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     return VertexOut(
         pixel_to_ndc(pixel),
         vec4<f32>(local_p, local_p - inst.params.xy),
-        vec4<u32>(shape_p, bitcast<u32>(inv_denom)),
+        vec4<u32>(shape_p, bitcast<u32>(inv_scale)),
         vec4<u32>(pack2x16float(col.rg), pack2x16float(col.ba), flags, bitcast<u32>(inst.extra.x)),
         vec4<f32>(shape_local(pixel, inst.clip_rect), shape_local(pixel, inst.cutout_rect)),
         pack_shape(inst.clip_rect, inst.clip_radii),
@@ -721,9 +721,13 @@ fn shadow_panel_mask(in: VertexOut, half: vec2<f32>, radii: vec4<f32>, is_circle
 }
 
 fn shadow_falloff(in: VertexOut, half: vec2<f32>, radii: vec4<f32>, is_circle: bool) -> f32 {
-    let d = max(local_shape_sdf(in.local_and_shadow_p.zw, half, radii, is_circle) - bitcast<f32>(in.color_and_flags.w), 0.0);
-    let inv_denom = bitcast<f32>(in.shape_packed.w);
-    return select(select(exp(-(d * d) * inv_denom), 1.0, d <= 0.0), select(0.0, 1.0, d <= 0.5), inv_denom < 0.0);
+    let d = local_shape_sdf(in.local_and_shadow_p.zw, half, radii, is_circle) - bitcast<f32>(in.color_and_flags.w);
+    let inv_scale = bitcast<f32>(in.shape_packed.w);
+    if inv_scale < 0.0 { return select(0.0, 1.0, d <= 0.5); }
+    let x = abs(d) * inv_scale;
+    let t = 1.0 / (1.0 + 0.47047 * x);
+    let tail = 0.5 * ((0.7478556 * t - 0.0958798) * t + 0.3480242) * t * exp(-x * x);
+    return select(tail, 1.0 - tail, d < 0.0);
 }
 
 @fragment

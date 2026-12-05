@@ -20,7 +20,7 @@ use layer_ui::{
     PanelBodyMeasurement, PanelMeasurementBatch, PanelMeasurementReport, PanelMetricContext,
     PanelScrollMeasurement, ToolbarControl, UiAction, UiSnapshot, proof_panel::ProofAction,
 };
-use layer_ui_kit::{CAPY_METRICS, CapyMetrics, metric_style_tag, metrics::{panel, tabs}};
+use layer_ui_kit::{CAPY_METRICS, CapyMetrics, metric_style_tag, metrics::panel};
 
 use crate::{
     SliderId, header::resolve_header_geometry, hit::{ComponentKey, PanelSlot, SceneHits},
@@ -252,12 +252,21 @@ pub const WAVEFORM_TEXTURE_ID: u64 = 20_001;
 pub struct PanelSharedData {
     pub layer_thumbnails: HashMap<(u64, bool), (u64, u64)>,
     pub brush_swatches: HashMap<u32, (u64, u32, u32)>,
+    pub toolbar_stamp: Option<(u64, u32, u32, f32, f32)>,
+    pub filter_preview_textures: HashMap<(u64, bool), (u64, u64)>,
+    pub filter_preview_rev: u64,
     pub brush_swatch_revs: HashMap<u32, u64>,
     pub brush_swatch_gen: HashMap<u32, u64>,
     pub waveform_texture: Option<(u64, u64, u32, u32)>,
     pub desired_waveform_key: Option<u64>,
     pub proof_texture_ready: bool,
     pub layers_rev: u64, pub proof_rev: u64, pub brush_swatch_rev: u64, pub waveform_rev: u64,
+}
+
+impl PanelSharedData {
+    pub fn filter_preview_texture(&self, id: &str, bundled: bool) -> Option<u64> {
+        self.filter_preview_textures.get(&(ctk::hash_key(id), bundled)).map(|(_, texture)| *texture)
+    }
 }
 
 enum PanelBody {
@@ -529,6 +538,7 @@ impl PanelRegistry {
                 self.shared.brush_swatch_rev
             }
             Panel::Waveform => self.shared.waveform_rev,
+            Panel::Adjustments => self.shared.filter_preview_rev,
             _ => 0,
         };
         inst.body.revision(shared)
@@ -678,6 +688,12 @@ impl PanelRegistry {
         if changed { self.shared.proof_rev = self.shared.proof_rev.wrapping_add(1); }
         changed
     }
+    pub fn set_toolbar_stamp(&mut self, stamp: Option<(u64, u32, u32, f32, f32)>) -> bool {
+        if self.shared.toolbar_stamp == stamp { return false; }
+        self.shared.toolbar_stamp = stamp;
+        self.shared.brush_swatch_rev = self.shared.brush_swatch_rev.wrapping_add(1);
+        true
+    }
     pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32) -> bool {
         self.shared.brush_swatches.retain(|&other, &mut (other_tex, _, _)| other == id || other_tex != tex);
         self.shared.brush_swatch_revs.retain(|other, _| *other == id || self.shared.brush_swatches.contains_key(other));
@@ -698,13 +714,8 @@ impl PanelRegistry {
             self.shared.brush_swatch_gen.insert(id, generation);
         }
     }
-    pub fn set_desired_waveform_key(&mut self, key: Option<u64>) {
-        if key.is_some() {
-            self.shared.desired_waveform_key = key;
-        }
-    }
     pub fn set_waveform_texture(&mut self, rev: u64, tex: u64, width: u32, height: u32) -> bool {
-        if self.shared.desired_waveform_key.is_some_and(|want| want != rev) {
+        if self.shared.desired_waveform_key != Some(rev) {
             return false;
         }
         let next = Some((rev, tex, width, height));
@@ -812,8 +823,10 @@ pub fn measure_panel_batch(
         .map(|i| i.resolve(viewport).measurement_requests).unwrap_or_default();
     let doc_size = snapshot.document.tabs.iter().find(|t| t.active)
         .or_else(|| snapshot.document.tabs.first()).map_or([2048, 1536], |t| [t.width, t.height]);
+    let theme = if dark { layer_ui_kit::CapyTheme::dark_default() } else { layer_ui_kit::CapyTheme::light_default() };
     let h = metrics.typography.header;
-    let tab_ts = TextStyle::new(h.size).with_weight(h.weight);
+    let tab_ts = TextStyle::new(h.size).with_weight(h.weight)
+        .with_line_height(Some(h.line_height / h.size.max(1.0)));
     let reports = requests.into_iter().map(|request| {
         let width = request.width.max(panel::DEFAULT_MEASURE_WIDTH);
         let inner_width = (width - metrics.spacing.panel_inset * 2.0).max(panel::DEFAULT_MEASURE_INNER_MIN);
@@ -822,9 +835,11 @@ pub fn measure_panel_batch(
         let (content_height, scroll) = PanelBody::new(
             p, scroll_keys::for_panel(p), crate::a11y::LAYER_RENAME_NODE_ID,
         ).as_module().measure(&mctx);
-        let title = p.localized_label(&snapshot.settings.localization);
+        let title = snapshot.layout.workspace.layout.panel(p)
+            .map_or_else(|_| p.localized_label(&snapshot.settings.localization).to_string(),
+                |c| c.title_localized(&snapshot.settings.localization));
         let mw = with_shared_measurer(|c| c.measure(TextMeasureRequest::new(&title, tab_ts)).width);
-        let tab_w = (mw + tabs::MEASURE_PAD_WIDTH).max(tabs::MEASURE_MIN_WIDTH);
+        let tab_w = layer_ui_kit::components::surface::dock_tab_width(&theme, ctk::SurfaceTone::Opaque, mw, true, true);
         PanelMeasurementReport {
             request, context: context.clone(), tab_widths: Some([tab_w, metrics.tab_icon_only_width]),
             body: Some(PanelBodyMeasurement { actual_width: width, content_height, scroll }),
@@ -834,6 +849,7 @@ pub fn measure_panel_batch(
 }
 
 pub(crate) fn rgb_hex(c: RgbColor) -> String { ctk_scene::Color(srgb_from_rgb_color(c)).to_hex_rgb() }
+
 pub(crate) fn srgb_from_rgb_color(c: RgbColor) -> [f32; 4] {
     let enc = c.encoded_in(RgbSpace::Srgb).unwrap_or(c.rgba);
     [enc[0].clamp(0.0, 1.0), enc[1].clamp(0.0, 1.0), enc[2].clamp(0.0, 1.0), 1.0]

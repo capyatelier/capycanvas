@@ -33,7 +33,7 @@ pub use hit::{
 };
 pub use host::{
     AppOutputOp, BuiltScene, DirectGestureBinding, DirectScrollTarget, SystemStatus, UiEventOutcome,
-    WorkspaceHost, waveform_cache_key,
+    WorkspaceHost,
 };
 pub use inventory::{ElementKind, InventoryElement, PanelInventory, WorkspaceInventory};
 pub use layer_ui_kit::color_shaders::{

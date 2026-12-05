@@ -123,37 +123,42 @@ impl WindowChromeState {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum WindowControlSide {
-    Left,
-    #[default]
-    Right,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WindowControlOrder {
-    pub side: WindowControlSide,
-    pub buttons: [WindowControlButton; 3],
+    groups: [[Option<WindowControlButton>; 3]; 2],
 }
 
 impl WindowControlOrder {
-    pub const RIGHT: Self = Self {
-        side: WindowControlSide::Right,
-        buttons: [
-            WindowControlButton::Minimize,
-            WindowControlButton::Maximize,
-            WindowControlButton::Close,
-        ],
-    };
+    pub const RIGHT: Self = Self { groups: [
+        [None; 3],
+        [Some(WindowControlButton::Minimize), Some(WindowControlButton::Maximize), Some(WindowControlButton::Close)],
+    ] };
+    pub const LEFT: Self = Self { groups: [
+        [Some(WindowControlButton::Close), Some(WindowControlButton::Minimize), Some(WindowControlButton::Maximize)],
+        [None; 3],
+    ] };
 
-    pub const LEFT: Self = Self {
-        side: WindowControlSide::Left,
-        buttons: [
-            WindowControlButton::Close,
-            WindowControlButton::Minimize,
-            WindowControlButton::Maximize,
-        ],
-    };
+    pub fn from_decoration_layout(layout: &str) -> Option<Self> {
+        let (left, right) = if layout.trim().is_empty() { ("", "") } else { layout.split_once(':')? };
+        if right.contains(':') { return None; }
+        let mut groups = [[None; 3]; 2];
+        let mut seen = [false; 3];
+        for (group, text) in groups.iter_mut().zip([left, right]) {
+            let mut index = 0;
+            for token in text.split(',').map(str::trim) {
+                let button = match token {
+                    "minimize" => WindowControlButton::Minimize,
+                    "maximize" => WindowControlButton::Maximize,
+                    "close" => WindowControlButton::Close,
+                    _ => continue,
+                };
+                if std::mem::replace(&mut seen[button.index()], true) { continue; }
+                group[index] = Some(button);
+                index += 1;
+            }
+        }
+        Some(Self { groups })
+    }
 }
 
 impl Default for WindowControlOrder {
@@ -173,22 +178,6 @@ impl WindowControlLayout {
 }
 
 impl WindowControlMetrics {
-    fn visible_buttons_ordered(
-        chrome: WindowChromeState,
-        order: WindowControlOrder,
-    ) -> ([WindowControlButton; 3], usize) {
-        let mut items = [WindowControlButton::Close; 3];
-        if chrome.fullscreen { return (items, 0); }
-        let mut len = 0;
-        for button in order.buttons {
-            if chrome.has_button(button) {
-                items[len] = button;
-                len += 1;
-            }
-        }
-        (items, len)
-    }
-
     fn total_width_for(self, count: usize) -> f32 {
         if count == 0 { 0.0 } else { count as f32 * self.tile + (count - 1) as f32 * self.spacing }
     }
@@ -198,15 +187,10 @@ impl WindowControlMetrics {
     }
 
     pub fn insets_for(self, chrome: WindowChromeState, order: WindowControlOrder) -> [f32; 2] {
-        let (_, count) = Self::visible_buttons_ordered(chrome, order);
-        if count == 0 {
-            return [0.0, 0.0];
-        }
-        let span = self.total_width_for(count) + self.margin;
-        match order.side {
-            WindowControlSide::Left => [span, 0.0],
-            WindowControlSide::Right => [0.0, span],
-        }
+        order.groups.map(|buttons| {
+            let count = buttons.into_iter().flatten().filter(|button| chrome.has_button(*button)).count();
+            if count == 0 { 0.0 } else { self.total_width_for(count) + self.margin }
+        })
     }
 
     pub fn layout(self, viewport_width: f32, chrome: WindowChromeState) -> WindowControlLayout {
@@ -219,17 +203,17 @@ impl WindowControlMetrics {
         chrome: WindowChromeState,
         order: WindowControlOrder,
     ) -> WindowControlLayout {
-        let (visible, len) = Self::visible_buttons_ordered(chrome, order);
         let mut items = [(WindowControlButton::Close, Rect::ZERO); 3];
-        if len == 0 { return WindowControlLayout { items, len: 0 }; }
-        let group_x = match order.side {
-            WindowControlSide::Left => self.margin,
-            WindowControlSide::Right => viewport_width - self.total_width_for(len) - self.margin,
-        };
-        let step = self.tile + self.spacing;
-        for (idx, button) in visible.into_iter().take(len).enumerate() {
-            let rect = Rect::new(group_x + step * idx as f32, self.margin, self.tile, self.tile);
-            items[idx] = (button, rect);
+        let mut len = 0;
+        for (side, group) in order.groups.into_iter().enumerate() {
+            let buttons = group.into_iter().flatten().filter(|button| chrome.has_button(*button));
+            let count = buttons.clone().count();
+            let x = if side == 0 { self.margin } else { viewport_width - self.total_width_for(count) - self.margin };
+            for (index, button) in buttons.enumerate() {
+                let rect = Rect::new(x + (self.tile + self.spacing) * index as f32, self.margin, self.tile, self.tile);
+                items[len] = (button, rect);
+                len += 1;
+            }
         }
         WindowControlLayout { items, len }
     }
@@ -823,6 +807,26 @@ mod tests {
         let up = chrome.handle_pointer(false, Some(WindowControlButton::Close), &ev(PointerPhase::Up, [1180.0, 20.0]), Interaction::HOVER, |c| c).unwrap();
         assert_eq!(up.capture, CaptureAction::Release);
         assert_eq!(up.intents_iter().collect::<Vec<_>>(), vec![&WindowCommand::Close]);
+    }
+
+    #[test]
+    fn desktop_decoration_order_supports_split_subsets_empty_and_capabilities() {
+        use WindowControlButton as B;
+        let chrome = WindowChromeState::default();
+        let order = |s| WindowControlOrder::from_decoration_layout(s).unwrap();
+        let buttons = |s| SMALL_METRICS.layout_ordered(1200.0, chrome, order(s)).as_slice()
+            .iter().map(|(button, rect)| (*button, rect.x)).collect::<Vec<_>>();
+        assert_eq!(buttons("close:"), vec![(B::Close, SMALL_METRICS.margin)]);
+        assert_eq!(buttons("appmenu:close"), vec![(B::Close, 1200.0 - SMALL_METRICS.margin - SMALL_METRICS.tile)]);
+        let split = buttons("close:minimize,maximize,close");
+        assert_eq!(split.iter().map(|(b, _)| *b).collect::<Vec<_>>(), [B::Close, B::Minimize, B::Maximize]);
+        assert!(split[1].1 > 1000.0);
+        assert_eq!(SMALL_METRICS.insets_for(chrome, order(":")), [0.0, 0.0]);
+        assert!(buttons("").is_empty());
+        let restricted = WindowChromeState::from_flags(false, false, TiledEdges::default(),
+            WindowCapabilities { window_menu: true, maximize: false, minimize: false });
+        assert_eq!(SMALL_METRICS.layout_ordered(1200.0, restricted, order("close:minimize,maximize")).as_slice().len(), 1);
+        assert!(WindowControlOrder::from_decoration_layout("bad:split:layout").is_none());
     }
 
     #[test]

@@ -91,7 +91,11 @@ impl PanelModule for AdjustmentsPanel {
                     let key = hash_key((1u8, idx));
                     let selected = picker.selected.as_deref() == Some(item.id.as_ref());
                     let state = ctx.interaction_for_action(key, None).with(Interaction::SELECTED, selected);
-                    let (prev_r, ir, tr) = paint_adjustment_item_row(&mut ctx.paint, ctx.theme, r, item.icon.as_ref(), item.label.as_ref(), state);
+                    if iy + ROW_HEIGHT > scope.offset_y && iy < scope.offset_y + list_vp.height {
+                        ctx.requested_filter_previews.push(item.id.clone());
+                    }
+                    let texture = ctx.shared.filter_preview_texture(&item.id, item.bundled_preview);
+                    let (prev_r, ir, tr) = paint_adjustment_item_row(&mut ctx.paint, ctx.theme, r, item.icon.as_ref(), item.label.as_ref(), state, texture, item.animated);
                     ctx.record(ElementKind::ListRow, r, None);
                     ctx.record(ElementKind::CustomDrawing, prev_r, None);
                     ctx.record(ElementKind::Icon, ir, Some(item.icon.as_ref()));

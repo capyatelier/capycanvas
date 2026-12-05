@@ -2,6 +2,8 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 
+pub const WORKSPACE_SWITCHER_MAX_CONTENT_WIDTH: u32 = 420;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HeaderSize {

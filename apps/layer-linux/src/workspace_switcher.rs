@@ -81,7 +81,7 @@ pub(super) fn build() -> (gtk::Box, gtk::Box, gtk::MenuButton) {
             .hscrollbar_policy(gtk::PolicyType::External)
             .vscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_width(true)
-            .max_content_width(420)
+            .max_content_width(layer_ui::WORKSPACE_SWITCHER_MAX_CONTENT_WIDTH as i32)
             .child(&buttons)
             .build(),
     );

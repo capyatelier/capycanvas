@@ -125,7 +125,7 @@ pub use widget::{
 pub use window_chrome::{
     FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,
     WindowChromeInteraction, WindowChromeState, WindowCommand, WindowControlA11yIds,
-    WindowControlButton, WindowControlLabels, WindowControlLayout, WindowControlMetrics,
+    WindowControlButton, WindowControlLabels, WindowControlLayout, WindowControlMetrics, WindowControlOrder,
     WindowControls, concentric_window_radii, resolve_window_control_states,
 };
 

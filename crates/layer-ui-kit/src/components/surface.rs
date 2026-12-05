@@ -1,19 +1,65 @@
 use ctk::glass::{ConcaveFillet, SignedGlass, backdrop_radii};
-use ctk::widget::tab_bar::TAB_GRIP_ICON_SIZE;
-use ctk::{Border, ButtonCatalog, GripDots, IconButton, Interaction, PaintCtx, SurfaceCatalog};
+use ctk::widget::tab_bar::{TAB_FOOT_RADIUS, TAB_GRIP_ICON_SIZE};
+use ctk::{Border, ButtonCatalog, DockTabBar, DockTabItem, GripDots, IconButton, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
 use ctk_scene::{
     ClipId, Color, GlassMode, Radii, Rect, ShadowCutout, ShapeKind, TextAlign, TransformId,
 };
-use layer_ui::{DIVIDER_LENGTH, DrawerConnection, Edge, PanelBridge};
+use layer_ui::{DIVIDER_LENGTH, DockLayout, DrawerConnection, Edge, Localizer, Panel, PanelBridge, TabPresentation};
 
 use crate::components::controls::paint_text_styled;
-use crate::theme::{CapyButton, CapySurface, CapyTheme, bounds_to_rect};
+use crate::theme::{CapyButton, CapySurface, CapyTabBar, CapyTheme, bounds_to_rect};
 
 pub const TAB_GRIP_ICON: &str = "layer-grip-symbolic";
 pub const TAB_GRIP_ALPHA: f32 = 0.65;
 
 pub fn tab_grip_color(theme: &CapyTheme) -> Color {
     theme.palette.text.with_alpha(TAB_GRIP_ALPHA)
+}
+
+pub fn dock_tab_width(theme: &CapyTheme, tone: SurfaceTone, text_width: f32, show_icon: bool, show_name: bool) -> f32 {
+    let m = &theme.metrics;
+    if show_name {
+        let style = theme.tab_bar_measure_style(CapyTabBar::Dock, tone);
+        DockTabBar::natural_item_width(text_width, show_icon, m.icon.sm, &style)
+            .max(m.tab_natural_min_width)
+    } else {
+        m.tab_icon_only_width
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dock_tab_item<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, layout: &DockLayout, loc: &Localizer,
+    panel: Panel, active: bool, presentation: Option<&TabPresentation>,
+) -> DockTabItem<String> {
+    let (label, icon) = layout.panel(panel).map_or_else(
+        |_| (panel.localized_label(loc).to_string(), panel.icon()),
+        |config| (config.title_localized(loc), config.icon()),
+    );
+    let show_icon = presentation.is_none_or(|p| p.show_icon);
+    let show_name = presentation.is_none_or(|p| p.show_name);
+    let style = theme.tab_bar_measure_style(CapyTabBar::Dock, ctx.tone);
+    let width = if show_name { ctx.measure_text(&label, style.text, None).width } else { 0.0 };
+    DockTabItem {
+        natural_w: dock_tab_width(theme, ctx.tone, width, show_icon, show_name),
+        label, icon, active, show_icon, show_name,
+        hover_bottom: presentation.map_or([0, 0], |p| p.hover_bottom),
+        preview_dx: 0.0, dragged_x_w: None,
+    }
+}
+
+pub fn dock_tab_bar<'a, S>(
+    theme: &CapyTheme, rect: Rect, radii: Radii, glass_mode: GlassMode,
+    items: &'a [DockTabItem<S>], scroll_offset: f32, dragging: bool,
+) -> DockTabBar<'a, CapyTabBar, S> {
+    let m = &theme.metrics;
+    DockTabBar {
+        class: CapyTabBar::Dock,
+        rect, radii, top_radius: m.radius.surface, foot_radius: TAB_FOOT_RADIUS,
+        icon_size: m.icon.sm, grip_size: [m.tab_grip_width, layer_ui::PANEL_CONTROL_METRICS.tab_grip_height], grip_icon: TAB_GRIP_ICON,
+        grip_color: Some(tab_grip_color(theme)), glass_mode: Some(glass_mode),
+        dragging, scroll_offset, items,
+    }
 }
 
 const STATUS_PILL_CORNER_RADIUS: f32 = 12.0 * 0.54;

@@ -432,17 +432,37 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
     }
     let snap1 = snap_from(&mut session, Some(&snap0), 2);
     assert!(!snap1.customization.column_drawers.is_empty());
-    host.update_snapshot(snap1, 10_000_000);
+    host.update_snapshot(snap1.clone(), 10_000_000);
     let mid = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 110_000_000);
-    assert!(host.has_animating_drawers());
+    assert!(host.has_animating_drawers() && mid.animating);
     assert!(mid.need_full_cache);
+    let partial = host.target_rect(TargetQuery::Drawer).expect("revealed drawer");
 
     let done = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 400_000_000);
+    let opened = host.target_rect(TargetQuery::Drawer).expect("open drawer");
+    assert!(partial.width > 0.0 && partial.width < opened.width);
+    assert!(!host.has_active_transitions());
     assert!(!host.has_animating_drawers());
     assert!(done.need_subsurface_sync);
     assert!(host.ack_chrome_presented(100));
     let settled = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 410_000_000);
     assert!(!settled.need_subsurface_sync);
+
+    let closed = host.pointer_event(ContactPhase::Down, PointerButton::Primary,
+        [icon_rect[0] + icon_rect[2] * 0.5, icon_rect[1] + icon_rect[3] * 0.5],
+        [1600.0, 1000.0], 420_000_000);
+    for a in closed.actions() { session.dispatch(a).unwrap(); }
+    let snap2 = snap_from(&mut session, Some(&snap1), 3);
+    assert!(snap2.customization.column_drawers.is_empty());
+    host.update_snapshot(snap2, 430_000_000);
+    let closing = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 530_000_000);
+    assert!(closing.animating);
+    let closing_rect = host.target_rect(TargetQuery::Drawer).expect("retiring drawer");
+    assert!(closing_rect.width > 0.0 && closing_rect.width < opened.width);
+    assert!(host.target_rect(TargetQuery::DrawerGrip(Panel::Layers)).is_none());
+    let finished = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 650_000_000);
+    assert!(!finished.animating);
+    assert!(host.target_rect(TargetQuery::Drawer).is_none());
 }
 
 #[test]
@@ -569,24 +589,17 @@ fn column_drawer_grip_target_never_falls_back_to_collapsed_icon() {
     host.update_snapshot(snap1, 10_000_000);
 
     let mid0 = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000);
-    assert!(host.has_animating_drawers());
-    let rev0 = host.drawer_revision(drawer_k).expect("drawer built once");
-    assert!(mid0.motion.is_active());
-    let grip0 = host
-        .target_arr(TargetQuery::DrawerGrip(Panel::Layers))
-        .expect("drawer grip at start");
-    assert_ne!(grip0, collapsed);
+    assert!(host.has_animating_drawers() && mid0.animating);
+    assert!(host.target_rect(TargetQuery::DrawerGrip(Panel::Layers)).is_none());
 
     let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 110_000_000);
     assert!(host.has_animating_drawers());
-    assert_eq!(host.drawer_revision(drawer_k), Some(rev0));
-    let animating_grip = host
-        .target_arr(TargetQuery::DrawerGrip(Panel::Layers))
-        .expect("mid-animation drawer grip");
-    assert_ne!(animating_grip, collapsed);
+    let rev0 = host.drawer_revision(drawer_k).expect("revealed drawer built");
+    assert!(host.target_rect(TargetQuery::DrawerGrip(Panel::Layers)).is_none());
 
     let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 400_000_000);
     assert!(!host.has_animating_drawers());
+    assert_ne!(host.drawer_revision(drawer_k), Some(rev0));
     let grip = host
         .target_arr(TargetQuery::DrawerGrip(Panel::Layers))
         .expect("settled drawer grip");
@@ -3656,8 +3669,8 @@ fn multi_tab_header_click_selects_inactive_drawing_tab() {
     let mut h = A11yHarness::windows();
     let mut snap = (*h.snap).clone();
     Arc::make_mut(&mut snap.document).tabs = vec![
-        layer_ui::DocumentTab { id: "tab-1".into(), title: "Photo".into(), active: true, width: 1000, height: 1000 },
-        layer_ui::DocumentTab { id: "tab-2".into(), title: "Vector".into(), active: false, width: 1000, height: 1000 },
+        layer_ui::DocumentTab { id: "tab-1".into(), title: "Photo".into(), active: true, modified: false, width: 1000, height: 1000 },
+        layer_ui::DocumentTab { id: "tab-2".into(), title: "Vector".into(), active: false, modified: false, width: 1000, height: 1000 },
     ];
     h.with_snapshot(Arc::new(snap));
 
@@ -4285,6 +4298,9 @@ fn drawer_early_close_clears_moving_glass_full_cache() {
     let mut h = A11yHarness::windows();
     let _ = collapse_layers_column_with_drawers(&mut h.session);
     h.sync(Vec::new());
+    h.time_ns += 210_000_000;
+    h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
+    h.host.ack_chrome_presented(10);
 
     let col_icon_id = h.tree().invocable("column-icon-layers").0;
     h.click_sync(col_icon_id);
@@ -4294,8 +4310,11 @@ fn drawer_early_close_clears_moving_glass_full_cache() {
 
     h.click_sync(col_icon_id);
     h.time_ns += 40_000_000;
+    let closing = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
+    assert!(closing.need_full_cache && closing.animating);
+    h.time_ns += 210_000_000;
     let closed = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
-    assert!(!closed.need_full_cache);
+    assert!(!closed.need_full_cache && !closed.animating);
 }
 
 #[test]
@@ -4625,6 +4644,7 @@ fn cursor_resolution_tracks_buttons_sliders_dividers_grips_and_hidden_canvas() {
     assert_eq!(host.desired_cursor(), CursorIcon::ColResize);
 
     let grip = host.target_rect(TargetQuery::GroupGrip(Panel::Layers)).expect("layers grip");
+    assert_eq!([grip.width, grip.height], [layer_ui::PANEL_CONTROL_METRICS.tab_grip_width, layer_ui::PANEL_CONTROL_METRICS.tab_grip_height]);
     let _ = host.pointer_hover(Some([grip.x + grip.width * 0.5, grip.y + grip.height * 0.5]), 5_000_000);
     assert_eq!(host.desired_cursor(), CursorIcon::Grab);
 }
@@ -5979,7 +5999,7 @@ fn held_blend_button_across_document_switch_sharing_layer_id_emits_zero_menu_ope
             doc.tabs.push(layer_ui::DocumentTab {
                 id: doc_id.to_owned(),
                 title: doc_id.to_owned(),
-                active: true,
+                active: true, modified: false,
                 width: 1600,
                 height: 1000,
             });

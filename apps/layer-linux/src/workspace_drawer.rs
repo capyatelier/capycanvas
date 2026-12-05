@@ -550,8 +550,6 @@ impl View {
                 tab_strip = Some(labels);
                 let grip = tiles::grip(&w.localization().text(layer_ui::MessageId::DOCUMENTS_DELIVERY_DRAG_PANEL));
                 grip.set_widget_name("column-drawer-grip");
-                grip.set_size_request(20, 24);
-                grip.set_valign(gtk::Align::Center);
                 header.append(&crate::panel_tabs::strip_end(&grip));
                 container.append(&crate::panel_tabs::bar(&header));
                 scroller.add_css_class("panel-body");

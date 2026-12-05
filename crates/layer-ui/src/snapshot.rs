@@ -69,6 +69,12 @@ pub struct SettingsSnapshot {
     pub localization: Arc<Localizer>,
 }
 
+impl SettingsSnapshot {
+    pub fn palette_for(&self, theme: Theme) -> ThemePalette {
+        if theme == self.theme { self.palette } else { self.settings.palette(theme, self.platform, None) }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HostSnapshot {
     pub requests: Vec<HostRequest>,
@@ -82,6 +88,19 @@ pub struct HistogramSnapshot {
     pub histogram: HistogramView,
     pub waveform: HistogramView,
     pub tonal_histogram: HistogramView,
+}
+
+#[derive(Clone, Debug)]
+pub struct WaveformRequest {
+    pub revision: u64,
+    samples: Arc<HistogramSnapshot>,
+    colors: [[u8; 3]; 4],
+}
+
+impl WaveformRequest {
+    pub fn pixels(&self) -> Option<([u32; 2], Vec<u8>)> {
+        self.samples.waveform.waveform_premultiplied_rgba(self.colors)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -124,12 +143,28 @@ pub struct UiSnapshot {
     pub layer_menus: Arc<[(u64, bool, crate::ContextMenu)]>,
     pub header_items: Arc<[crate::HeaderItemView]>,
     pub workspace_switcher_menu: Option<Arc<crate::ContextMenu>>,
+    pub workspace_switcher_options: Option<Arc<crate::ContextMenu>>,
     pub drawing_selector_menu: Option<Arc<crate::ContextMenu>>,
     pub header_menus: Arc<[(u32, crate::ContextMenu)]>,
     canvas_bar_menus: Arc<[(crate::CanvasBarMenuId, crate::ContextMenu)]>,
 }
 
 impl UiSnapshot {
+    pub fn waveform_request(&self, dark: bool) -> Option<WaveformRequest> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let view = &self.histograms.waveform;
+        let data = view.data.as_ref()?;
+        let waveform = data.waveform.as_ref()?;
+        let document = self.document.tabs.iter().find(|t| t.active).or_else(|| self.document.tabs.first());
+        let theme = if dark { Theme::Dark } else { Theme::Light };
+        let colors = self.settings.palette_for(theme).histogram_colors().map(|c| c.0);
+        let mut hash = DefaultHasher::new();
+        (document.map(|tab| tab.id.as_str()), self.document.document_file.epoch, Arc::as_ptr(data),
+            data.pixels, data.transparent, waveform.counts.len(), view.captured_time.map(f32::to_bits),
+            view.channel, view.logarithmic, dark, colors).hash(&mut hash);
+        Some(WaveformRequest { revision: hash.finish(), samples: self.histograms.clone(), colors })
+    }
+
     fn presented_canvas_bar(&self) -> Option<(&crate::CanvasBarView, crate::CanvasBarLayout)> {
         let bar = self.canvas_bar.as_ref().as_ref()?;
         let presentation = self.workspace_update.canvas_bar.filter(|p| p.context == bar.context)?;
@@ -259,6 +294,7 @@ impl UiSnapshot {
             layer_menus: Arc::from([]),
             header_items: Arc::from([]),
             workspace_switcher_menu: None,
+            workspace_switcher_options: None,
             drawing_selector_menu: None,
             header_menus: Arc::from([]),
             canvas_bar_menus: Arc::from([]),
@@ -444,6 +480,7 @@ impl UiSnapshot {
             layer_menus: Arc::clone(&self.layer_menus),
             header_items: self.header_items.clone(),
             workspace_switcher_menu: self.workspace_switcher_menu.clone(),
+            workspace_switcher_options: self.workspace_switcher_options.clone(),
             drawing_selector_menu: self.drawing_selector_menu.clone(),
             header_menus: self.header_menus.clone(),
             canvas_bar_menus: self.canvas_bar_menus.clone(),

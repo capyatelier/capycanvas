@@ -17,15 +17,15 @@ use layer_ui::{
 };
 use layer_ui_kit::components::header::{
     DocumentTabDragState, DocumentTabDragStep, DocumentTabDragVisual, DocumentTabDropOutcome,
-    DocumentTabEntry, DocumentTabsSpec, HEADER_OVERFLOW_ICON,
-    HeaderMenuBarSpec, HeaderToolTileSpec, WorkspaceSwitcherSpec, header_menu_item_width,
+    DocumentTabsSpec, HEADER_OVERFLOW_ICON,
+    HeaderMenuBarSpec, HeaderToolTileSpec, WorkspaceSwitcherSpec, WorkspaceSwitcherTarget, header_menu_item_width,
     header_workspace_item_width, paint_battery_glyph, paint_document_tabs, paint_header_clock,
     paint_header_menu_bar, paint_header_tool_tile, paint_workspace_switcher, paint_zen_button,
     pointer_cursor,
 };
 pub use layer_ui_kit::components::header::{
     window_control_labels, window_control_metrics, window_control_buttons, resolve_header_geometry,
-    resolve_header_geometry_with_status, resolve_header_geometry_with_chrome, resolve_header_geometry_with_metrics,
+    resolve_header_geometry_with_status, resolve_header_geometry_with_chrome, resolve_header_geometry_with_metrics, resolve_header_geometry_with_order,
 };
 use layer_ui_kit::components::surface::{GlassState, header_fallback_surface, header_pill};
 use layer_ui_kit::{
@@ -60,7 +60,7 @@ const MENU_IDS: [&str; 9] = [
 pub enum HeaderPart {
     DragRegion, WindowControl(WindowControlButton), ZenButton, MenuButton(ApplicationMenu),
     Item { id: u32, item: HeaderItem }, DrawingTab { id: String }, DrawingTabClose { id: String },
-    WorkspaceSwitch { id: String }, WorkspaceCompact, DrawingTabCompact { id: u32 },
+    WorkspaceSwitch { id: String }, WorkspaceCompact, WorkspaceOptions, DrawingTabCompact { id: u32 },
     Overflow { zone: usize },
 }
 impl HeaderPart {
@@ -74,6 +74,7 @@ impl HeaderPart {
             Self::WorkspaceSwitch { id } => hash_key((7u8, id.as_str())),
             Self::DrawingTabClose { id } => hash_key((8u8, id.as_str())),
             Self::WorkspaceCompact => hash_key(9u8),
+            Self::WorkspaceOptions => hash_key(12u8),
             Self::DrawingTabCompact { id } => hash_key((10u8, *id)),
             Self::Overflow { zone } => hash_key((11u8, *zone)),
         }
@@ -101,6 +102,7 @@ pub(crate) fn header_popup(snap: &UiSnapshot, geom: Option<&HeaderGeometry>, par
             Some((AppPopupKey::ContextMenu(hash_key(("header", *id))), model))
         }
         P::WorkspaceCompact => Some((AppPopupKey::WorkspaceSwitcher, snap.workspace_switcher_menu.as_deref()?.clone())),
+        P::WorkspaceOptions => Some((AppPopupKey::WorkspaceOptions, snap.workspace_switcher_options.as_deref()?.clone())),
         P::DrawingTabCompact { .. } => Some((AppPopupKey::DrawingSelector, snap.drawing_selector_menu.as_deref()?.clone())),
         P::Overflow { zone } => Some((AppPopupKey::HeaderOverflow { zone: *zone }, snap.header_overflow_menu(geom?, *zone)?)),
         _ => None,
@@ -110,7 +112,7 @@ pub(crate) fn header_popup(snap: &UiSnapshot, geom: Option<&HeaderGeometry>, par
 fn control_enabled(s: &HostState, p: &HeaderPart) -> bool {
     let Some(snap) = s.snapshot.as_deref() else { return false; };
     match p {
-        HeaderPart::WorkspaceSwitch { .. } | HeaderPart::WorkspaceCompact => snap.layout.workspace_ready,
+        HeaderPart::WorkspaceSwitch { .. } | HeaderPart::WorkspaceCompact | HeaderPart::WorkspaceOptions => snap.layout.workspace_ready,
         HeaderPart::Item { id, item } => {
             let (_, enabled, _, _, variants) = header_tool_state(snap, *id, *item, s.window_chrome.chrome(), None);
             enabled || variants
@@ -157,7 +159,8 @@ fn bind_button(
 ) -> Interaction {
     let hit = reg(parts, mount, part.clone());
     if visible {
-        out.hit_unconditional_cursor(rect, pointer_cursor(enabled), hit);
+        let cursor = if matches!(part, HeaderPart::DrawingTab { .. }) { CursorIcon::Default } else { pointer_cursor(enabled) };
+        out.hit_unconditional_cursor(rect, cursor, hit);
         focus_part(out, mount, part, enabled);
     }
     out.interaction_for_owned(&ComponentKey::Header, &hit, Some(part_node(part)))
@@ -199,9 +202,9 @@ fn paint_window_controls(
     let bounds = WindowControls {
         class_standard: CapyWindowControl::Standard, class_close: CapyWindowControl::Close, metrics,
         viewport_width: f.viewport[0], chrome: f.chrome, states: f.window_control_states, emit_hits,
-    }.paint(out, &f.theme, |b| reg(parts, mount, HeaderPart::WindowControl(b)));
+    }.paint_ordered(out, &f.theme, f.window_control_order, |b| reg(parts, mount, HeaderPart::WindowControl(b)));
     if emit_hits {
-        let layout = metrics.layout(f.viewport[0], f.chrome);
+        let layout = metrics.layout_ordered(f.viewport[0], f.chrome, f.window_control_order);
         for (button, _) in layout.as_slice() {
             focus_part(out, mount, &HeaderPart::WindowControl(*button), true);
         }
@@ -313,7 +316,7 @@ impl HeaderComponent {
             let intent = || control_intent(ctx.state(), p, hit, if hit_rect.is_empty() {
                 ctx.state().find_header_rect(|part| part == p).unwrap_or(hit_rect)
             } else { hit_rect });
-            if matches!(p, P::MenuButton(_) | P::Overflow { .. } | P::WorkspaceCompact) {
+            if matches!(p, P::MenuButton(_) | P::Overflow { .. } | P::WorkspaceCompact | P::WorkspaceOptions) {
                 return if down { intent().map_or_else(Update::consumed, Update::intent) } else { Update::consumed() };
             }
             return button_pointer_update(event.phase, hovered, || intent().map_or_else(Update::consumed, Update::intent));
@@ -443,15 +446,11 @@ fn paint_header_into(
             I::DocumentTitle => {
                 let tabs = &snap.document.tabs;
                 *tab_strip_rect = rect;
-                let entries: Vec<_> = tabs.iter().map(|t| DocumentTabEntry {
-                    title: t.title.as_str(), active: t.active,
-                    modified: t.active && snap.document.document_file.modified, width: t.width, height: t.height,
-                }).collect();
                 let compact = tabs.len() > 1 && DocumentTabs::compact(rect.width, tabs.len());
                 let fallback = loc.text(MessageId::DOCUMENTS_UNTITLED);
                 let drag = drag_snap.as_ref().map(|(src, dx, offsets)| DocumentTabDragVisual { source_index: *src, dragged_x: *dx, offsets });
                 let mut tab_nodes = Vec::new();
-                paint_document_tabs(out, theme, &DocumentTabsSpec { rect, tabs: &entries, compact, fallback_title: fallback.as_ref(), drag },
+                paint_document_tabs(out, theme, &DocumentTabsSpec { rect, tabs, compact, fallback_title: fallback.as_ref(), drag },
                     |out, idx, tab_r, close_r| {
                         if compact {
                             let p = P::DrawingTabCompact { id };
@@ -462,7 +461,7 @@ fn paint_header_into(
                         }
                         let tab = &tabs[idx];
                         let tab_st = bind_button(out, parts, mount, &P::DrawingTab { id: tab.id.clone() }, tab_r, !zen, true);
-                        if !zen { bind_drawing_tab_node(out, &mut tab_nodes, tab, entries[idx].modified, tab_r); }
+                        if !zen { bind_drawing_tab_node(out, &mut tab_nodes, tab, tab_r); }
                         let close_st = close_r.map_or(Interaction::NONE, |cr| {
                             let part = P::DrawingTabClose { id: tab.id.clone() };
                             if !zen { push_a11y(out, &mut tab_nodes, part_node(&part), || labeled_button(
@@ -473,7 +472,7 @@ fn paint_header_into(
                     },
                 );
                 if !zen && let [tab] = tabs.as_slice() {
-                    bind_drawing_tab_node(out, &mut tab_nodes, tab, entries[0].modified, rect);
+                    bind_drawing_tab_node(out, &mut tab_nodes, tab, rect);
                 }
                 if !tab_nodes.is_empty() {
                     push_a11y(out, ch, DRAWING_TABS_NODE_ID, || container_node(
@@ -509,14 +508,19 @@ fn paint_header_into(
                 let ready = snap.layout.workspace_ready;
                 paint_workspace_switcher(out, theme, &WorkspaceSwitcherSpec {
                     rect, compact: geom.compact.contains(&id), names: &names, widths: &widths,
-                    active_idx, ready, fallback_title: fallback.as_ref(),
-                }, |out, idx_opt, pr| {
-                    let Some(idx) = idx_opt else {
-                        let p = P::WorkspaceCompact;
-                        let st = bind_button(out, parts, mount, &p, pr, !zen, ready);
-                        if !zen { push_a11y(out, ch, part_node(&p), || popup_button(
-                            "workspace-switcher-compact", loc.text(MessageId::WORKSPACE_WORKSPACES).as_ref(), pr)); }
-                        return st;
+                    active_idx, ready, fallback_title: fallback.as_ref(), has_options: snap.workspace_switcher_options.is_some(),
+                }, |out, target, pr| {
+                    let idx = match target {
+                        WorkspaceSwitcherTarget::Choice(idx) => idx,
+                        target => {
+                            let (part, name, label) = match target {
+                                WorkspaceSwitcherTarget::Options => (P::WorkspaceOptions, "workspace-switcher-options", MessageId::WORKSPACE_SWITCHER_OPTIONS),
+                                _ => (P::WorkspaceCompact, "workspace-switcher-compact", MessageId::WORKSPACE_WORKSPACES),
+                            };
+                            let st = bind_button(out, parts, mount, &part, pr, !zen, ready);
+                            if !zen { push_a11y(out, ch, part_node(&part), || popup_button(name, loc.text(label).as_ref(), pr)); }
+                            return st;
+                        }
                     };
                     let c = &sw[idx];
                     let p = P::WorkspaceSwitch { id: c.id.clone() };
@@ -586,10 +590,10 @@ fn paint_header_into(
 }
 
 fn bind_drawing_tab_node(
-    out: &mut CapyPaintCtx<'_>, nodes: &mut Vec<NodeId>, tab: &layer_ui::DocumentTab, modified: bool, rect: Rect,
+    out: &mut CapyPaintCtx<'_>, nodes: &mut Vec<NodeId>, tab: &layer_ui::DocumentTab, rect: Rect,
 ) {
     push_a11y(out, nodes, crate::a11y::drawing_tab_node_id(&tab.id), || {
-        let name = if modified { format!("• {}", tab.title) } else { tab.title.clone() };
+        let name = if tab.modified { format!("• {}", tab.title) } else { tab.title.clone() };
         labeled_tab(format!("drawing-tab-{}", tab.id), name, ak_rect(rect))
     });
 }
@@ -663,7 +667,7 @@ mod tests {
         if tab_count > 1 {
             let doc = Arc::make_mut(&mut snap.document);
             doc.tabs = (1..=tab_count).map(|i| DocumentTab {
-                id: format!("tab-{i}"), title: format!("Drawing {i}"), active: i == 1, width: 1024, height: 768,
+                id: format!("tab-{i}"), title: format!("Drawing {i}"), active: i == 1, modified: i == 1, width: 1024, height: 768,
             }).collect();
             doc.document_file.modified = true;
         }
@@ -675,6 +679,40 @@ mod tests {
     }
     fn grant(serial: u32) -> PressGrant {
         PressGrant::from_native_boundary(PressAuthority::Headless { contact_id: 1, press_gen: u64::from(serial), serial })
+    }
+
+    #[test]
+    fn native_decoration_order_moves_the_real_controls_and_retires_hidden_at_nodes() {
+        let (mut host, _) = make_host_with_tabs(1);
+        let set_order = |host: &mut WorkspaceHost, layout: &str, now| {
+            let order = ctk::WindowControlOrder::from_decoration_layout(layout).unwrap();
+            assert!(host.set_window_control_order(order));
+            host.build_scene([1400.0, 800.0], 1.0, Some(true), now)
+        };
+        for (now, layout, left) in [(2_000, "close:", true), (3_000, ":close", false)] {
+            let built = set_order(&mut host, layout, now);
+            let close = host.target_rect(TargetQuery::WindowControl(WindowControlButton::Close)).unwrap();
+            assert!((close.x < 100.0) == left);
+            assert!(host.target_rect(TargetQuery::WindowControl(WindowControlButton::Minimize)).is_none());
+            assert!(host.target_rect(TargetQuery::WindowControl(WindowControlButton::Maximize)).is_none());
+            assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, rect, .. }
+                if icon.as_str() == "window-close" && close.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]))));
+            let tree = host.build_accessibility_tree();
+            let close_node = tree.nodes.iter().find(|(id, _)| *id == WINDOW_CLOSE_NODE_ID).unwrap();
+            assert_eq!(close_node.1.bounds(), Some(ak_rect(close)));
+            assert!(!tree.nodes.iter().any(|(id, _)| *id == WINDOW_MINIMIZE_NODE_ID || *id == WINDOW_MAXIMIZE_NODE_ID));
+            let zen = host.target_rect(TargetQuery::Zen).unwrap();
+            if left { assert!(zen.x >= close.max_x()); }
+        }
+        let built = set_order(&mut host, ":", 4_000);
+        assert!(WindowControlButton::ALL.iter().all(|button| host.target_rect(TargetQuery::WindowControl(*button)).is_none()));
+        assert!(!built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, .. } if icon.as_str().starts_with("window-"))));
+        let tree = host.build_accessibility_tree();
+        assert!(!tree.nodes.iter().any(|(id, _)| WINDOW_CONTROL_A11Y.button_for(*id).is_some()));
+        let stale = host.apply_accessibility_action(ActionRequest {
+            action: Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: WINDOW_CLOSE_NODE_ID, data: None,
+        }, 5_000);
+        assert!(!stale.ops.iter().any(|op| matches!(op, AppOutputOp::Window(WindowCommand::Close))));
     }
 
     #[test]
@@ -731,6 +769,14 @@ mod tests {
         };
         let tab1 = tab_rect("drawing-tab-tab-1");
         let tab2 = tab_rect("drawing-tab-tab-2");
+        let inactive_pt = [tab2.x + tab2.width * 0.5, tab2.y + tab2.height * 0.5];
+        host.set_canvas_cursor_hint(CursorIcon::Hidden);
+        let _ = host.pointer_hover(Some(inactive_pt), 100);
+        assert_eq!(host.desired_cursor(), CursorIcon::Default);
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, inactive_pt, [1400.0, 800.0], 200));
+        assert_eq!(host.desired_cursor(), CursorIcon::Default);
+        let select = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, inactive_pt, [1400.0, 800.0], 300));
+        assert!(select.ops.iter().any(|op| matches!(op, AppOutputOp::SelectDrawingTab(id) if id == "tab-2")));
         let close2 = document_tab_close_rect(tab2).unwrap();
         let c_pt = [close2.x + close2.width * 0.5, close2.y + close2.height * 0.5];
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, c_pt, [1400.0, 800.0], 1_000));
@@ -912,6 +958,36 @@ mod tests {
     }
 
     #[test]
+    fn wide_workspace_options_uses_distinct_shared_menu_and_restores_its_focus() {
+        let mut session = make_session();
+        let mut snap = snapshot_of(&mut session);
+        let layout = Arc::make_mut(&mut snap.layout);
+        layout.workspace_ready = true;
+        layout.workspace_id = Some("first".into());
+        layout.workspace_switcher = vec![layer_ui::WorkspaceChoice { id: "first".into(), name: "First".into() }];
+        let action = UiAction::WorkspaceManager { command: WorkspaceCommand::ShowInSwitcher { id: "second".into(), visible: true } };
+        snap.workspace_switcher_options = Some(Arc::new(layer_ui::ContextMenu {
+            title: "Workspace options".into(),
+            sections: vec![vec![layer_ui::ContextMenuItem::command("Other workspace", action.clone())]],
+        }));
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(Arc::new(snap), 0);
+        let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), 1_000);
+        let options = host.build_accessibility_tree().nodes.into_iter().find(|(_, n)|
+            n.author_id() == Some("workspace-switcher-options")).expect("wide options button");
+        assert_eq!(options.1.bounds().unwrap().width(), 20.0);
+        let node = options.0;
+        host.set_focused_a11y_node_keyboard(Some(node));
+        let key = |keysym| ctk::KeyPress { keysym, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
+        assert!(host.key_event(&key(ctk::text_edit::KEYSYM_RETURN), 2_000).popup_changed);
+        let popup = host.active_menu_popup().unwrap();
+        assert!(matches!(&popup.kind, ctk::PopupKind::Menu { menu: AppPopupKey::WorkspaceOptions, .. }));
+        assert_eq!(popup.items[0].action.as_ref(), Some(&action));
+        assert!(host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE), 3_000).popup_changed);
+        assert_eq!(host.focused_a11y_node(), Some(node));
+    }
+
+    #[test]
     fn compact_document_selector_selects_and_closes_the_stable_drawing_id() {
         let mut session = make_session();
         let mut snap = snapshot_of(&mut session);
@@ -919,7 +995,7 @@ mod tests {
             id, title: format!("Drawing {id}"), location: String::new(), uri: None, export_uri: None, modified: id == 1,
         }).collect();
         Arc::make_mut(&mut snap.document).tabs = labels.iter().map(|label| DocumentTab {
-            id: label.id.to_string(), title: label.title.clone(), active: label.id == 1, width: 1024, height: 768,
+            id: label.id.to_string(), title: label.title.clone(), active: label.id == 1, modified: label.modified, width: 1024, height: 768,
         }).collect();
         snap.drawing_selector_menu = Some(Arc::new(layer_ui::DrawingSelector::new(
             &labels, 1, &session.command(CommandId::NewDocument), session.localization(),

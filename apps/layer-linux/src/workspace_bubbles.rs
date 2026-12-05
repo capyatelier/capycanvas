@@ -24,11 +24,7 @@ const FACE_IN_US: i64 = 180_000;
 enum Contact {
     Pending([f32; 2]),
     Moving,
-    Ring,
-    Wheel(ColorWheelPart),
-    Intensity,
-    Beads(bool),
-    Choose,
+    Adjust { part: BubbleAdjustment, claimed: bool },
     Pair,
 }
 
@@ -955,7 +951,7 @@ impl Bubble {
         if view.kind != BubbleKind::Color {
             return;
         }
-        let turning = imp.contact.get() == Some(Contact::Beads(true));
+        let turning = imp.contact.get() == Some(Contact::Adjust { part: BubbleAdjustment::Beads, claimed: true });
         let changed = imp.view.borrow().as_ref().is_some_and(|old| old.diameter == view.diameter
             && !old.beads.iter().map(|b| b.placement).eq(view.beads.iter().map(|b| b.placement)));
         let tween = (changed && !turning && motion()).then(|| Tween { from: self.shown_beads(), to: view.beads.clone(), start: self.now() });
@@ -1391,7 +1387,7 @@ impl Bubble {
             }
             let state = match bubble.begin_contact(&w, id, hit, position, at) {
                 None => gtk::EventSequenceState::Denied,
-                Some(Contact::Ring | Contact::Choose | Contact::Wheel(_) | Contact::Intensity) => gtk::EventSequenceState::Claimed,
+                Some(Contact::Adjust { claimed: true, .. }) => gtk::EventSequenceState::Claimed,
                 Some(_) => return,
             };
             gesture.set_state(state);
@@ -1402,23 +1398,20 @@ impl Bubble {
             let (x, y) = (x0 + dx, y0 + dy);
             let position = local(&bubble, x, y);
             match bubble.imp().contact.get() {
-                Some(Contact::Wheel(part)) => {
-                    if let Some(position) = bubble.wheel_position(position) {
-                        send(&w, BubbleAction::Wheel { id, phase: ContactPhase::Move, part, position });
-                    }
-                }
-                Some(Contact::Intensity) => send(&w, BubbleAction::Intensity { id, phase: ContactPhase::Move, position }),
-                Some(Contact::Ring) => send(&w, BubbleAction::Ring { id, phase: ContactPhase::Move, position }),
-                Some(Contact::Choose) => {
-                    bubble.hot_item(position);
-                    send(&w, BubbleAction::Choose { id, phase: ContactPhase::Move, position });
-                }
-                Some(Contact::Beads(claimed)) => {
+                Some(Contact::Adjust { part, claimed }) => {
+                    let position = match part {
+                        BubbleAdjustment::Wheel(_) => {
+                            let Some(p) = bubble.wheel_position(position) else { return };
+                            p
+                        }
+                        BubbleAdjustment::Choose => { bubble.hot_item(position); position }
+                        _ => position,
+                    };
                     if !claimed && w.surface.drag_check_threshold(0, 0, dx as i32, dy as i32) {
                         gesture.set_state(gtk::EventSequenceState::Claimed);
-                        bubble.imp().contact.set(Some(Contact::Beads(true)));
+                        bubble.imp().contact.set(Some(Contact::Adjust { part, claimed: true }));
                     }
-                    send(&w, BubbleAction::Beads { id, phase: ContactPhase::Move, position });
+                    send(&w, part.action(id, ContactPhase::Move, position));
                 }
                 Some(Contact::Pending(origin)) => {
                     if !w.surface.drag_check_threshold(0, 0, dx as i32, dy as i32) {
@@ -1451,14 +1444,11 @@ impl Bubble {
             let (x, y) = (x0 + dx, y0 + dy);
             let position = local(&bubble, x, y);
             match bubble.imp().contact.take() {
-                Some(Contact::Wheel(part)) => send(&w, BubbleAction::Wheel { id, phase: ContactPhase::Up, part, position: [0.; 2] }),
-                Some(Contact::Intensity) => send(&w, BubbleAction::Intensity { id, phase: ContactPhase::Up, position }),
-                Some(Contact::Ring) => send(&w, BubbleAction::Ring { id, phase: ContactPhase::Up, position }),
-                Some(Contact::Choose) => {
-                    bubble.imp().hot.set(None);
-                    send(&w, BubbleAction::Choose { id, phase: ContactPhase::Up, position });
+                Some(Contact::Adjust { part, .. }) => {
+                    if part == BubbleAdjustment::Choose { bubble.imp().hot.set(None); }
+                    let position = if matches!(part, BubbleAdjustment::Wheel(_)) { [0.; 2] } else { position };
+                    send(&w, part.action(id, ContactPhase::Up, position));
                 }
-                Some(Contact::Beads(_)) => send(&w, BubbleAction::Beads { id, phase: ContactPhase::Up, position }),
                 Some(Contact::Moving) => {
                     if let Some(at) = surface_point(&w, &bubble, x, y) {
                         w.bubbles.drag(&w, BubbleGrab::Bubble { id }, ContactPhase::Up, at);
@@ -1628,33 +1618,21 @@ impl Bubble {
     }
 
     fn begin_contact(&self, w: &Rc<Workspace>, id: u32, hit: Option<BubbleHit>, position: [f32; 2], at: [f32; 2]) -> Option<Contact> {
-        let send = |action: BubbleAction| w.dispatch(UiAction::Bubble { action });
-        let phase = ContactPhase::Down;
-        let contact = match hit? {
-            BubbleHit::Pill => return None,
-            BubbleHit::Wheel => {
-                let (part, position) = self.wheel_contact(w, position)?;
-                send(BubbleAction::Wheel { id, phase, part, position });
-                Contact::Wheel(part)
-            }
-            BubbleHit::Intensity => {
-                send(BubbleAction::Intensity { id, phase, position });
-                if let Some(scale) = self.imp().wheel.borrow().as_ref().and_then(|wheel| wheel.intensity()) { scale.grab_focus(); }
-                Contact::Intensity
-            }
+        let hit = hit?;
+        let contact = match hit {
             BubbleHit::Card | BubbleHit::Face | BubbleHit::Half(_) => Contact::Pending(at),
-            BubbleHit::Ring => {
-                send(BubbleAction::Ring { id, phase, position });
-                Contact::Ring
-            }
-            BubbleHit::Item(_) => {
-                self.hot_item(position);
-                send(BubbleAction::Choose { id, phase, position });
-                Contact::Choose
-            }
-            BubbleHit::Bead => {
-                send(BubbleAction::Beads { id, phase, position });
-                Contact::Beads(false)
+            _ => {
+                let (wheel, position) = if hit == BubbleHit::Wheel {
+                    let (part, position) = self.wheel_contact(w, position)?;
+                    (Some(part), position)
+                } else { (None, position) };
+                let part = BubbleAdjustment::for_hit(hit, wheel)?;
+                if part == BubbleAdjustment::Choose { self.hot_item(position); }
+                w.dispatch(UiAction::Bubble { action: part.action(id, ContactPhase::Down, position) });
+                if part == BubbleAdjustment::Intensity {
+                    if let Some(scale) = self.imp().wheel.borrow().as_ref().and_then(|wheel| wheel.intensity()) { scale.grab_focus(); }
+                }
+                Contact::Adjust { part, claimed: part != BubbleAdjustment::Beads }
             }
         };
         self.imp().contact.set(Some(contact));
@@ -1665,14 +1643,10 @@ impl Bubble {
         let send = |action: BubbleAction| w.dispatch(UiAction::Bubble { action });
         let (phase, position) = (ContactPhase::Cancel, [0.; 2]);
         match self.imp().contact.take() {
-            Some(Contact::Wheel(part)) => send(BubbleAction::Wheel { id, phase, part, position }),
-            Some(Contact::Intensity) => send(BubbleAction::Intensity { id, phase, position }),
-            Some(Contact::Ring) => send(BubbleAction::Ring { id, phase, position }),
-            Some(Contact::Choose) => {
-                self.imp().hot.set(None);
-                send(BubbleAction::Choose { id, phase, position });
+            Some(Contact::Adjust { part, .. }) => {
+                if part == BubbleAdjustment::Choose { self.imp().hot.set(None); }
+                send(part.action(id, phase, position));
             }
-            Some(Contact::Beads(_)) => send(BubbleAction::Beads { id, phase, position }),
             Some(Contact::Moving) => {
                 w.bubbles.drag(w, BubbleGrab::Bubble { id }, phase, at);
             }

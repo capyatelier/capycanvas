@@ -2,9 +2,14 @@ pub mod app;
 pub mod capy_app;
 pub mod owner;
 pub mod owner_state;
+mod filter_previews;
+mod waveform;
+mod pixel_work;
+mod brush_textures;
 
 pub use app::{CanvasHostInit, GpuApp};
 pub use layer_ui_app::SystemStatus;
+pub use ctk::WindowControlOrder;
 pub use capy_app::{
     CapyAction, CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState,
     CapyUiEvent, CapyUiMsg, FrameClockAdapter, HostServices, LaunchProbeInfo,

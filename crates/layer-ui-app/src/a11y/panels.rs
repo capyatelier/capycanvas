@@ -9,12 +9,12 @@ use layer_ui_kit::CAPY_METRICS;
 
 use crate::{
     SliderId, drawers::resolve_drawer_placement, hit::{ComponentKey, DrawerId, PanelSlot},
-    host::{CapyCtx, CapyEventCtx, HostState}, panel_ctx::resolve_slider_position,
+    host::{CapyCtx, CapyEventCtx, HostState}, panel_ctx::resolve_slider_position, workspace::WorkspacePart,
     panels::AppIntent, popup::active_document_id_str, targets::{A11yBinding, LayerA11yKind},
 };
 use super::{
     COLUMN_DRAWER_BASE, LAYER_RENAME_NODE_ID, LAYER_RENAME_RUN_NODE_ID, PANEL_GROUP_BASE,
-    TOOL_DRAWER_NODE_ID, action_update, layer_row_node_id, panel_tab_node_id,
+    TOOL_DRAWER_NODE_ID, action_update, column_icon_node_id, layer_row_node_id, panel_tab_node_id,
 };
 
 pub(crate) fn emit_group(id: u32, ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
@@ -32,10 +32,15 @@ pub(crate) fn action_group(id: u32, ctx: &mut CapyEventCtx<'_>, req: &ActionRequ
     Some(action_update(UiAction::SelectPanelTab { group: g.id, panel }))
 }
 pub(crate) fn action_collapsed_column(
-    _col_id: u32, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest,
+    col_id: u32, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest,
 ) -> Option<Update<AppIntent>> {
     if req.action != Action::Click { return None; }
-    let (group, panel) = ctx.state().a11y_bindings.find_collapsed_icon(req.target_node)?;
+    let state = ctx.state();
+    let (group, panel) = state.hits.iter().find_map(|(_, hit)| match state.parts.workspace(*hit) {
+        Some(WorkspacePart::CollapsedColumnIcon { column, group, panel })
+            if column == col_id && column_icon_node_id(column, group, panel) == req.target_node => Some((group, panel)),
+        _ => None,
+    })?;
     Some(action_update(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group, panel } }))
 }
 

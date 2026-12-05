@@ -491,6 +491,8 @@ pub(crate) fn is_active_menu_valid(
             opener_live(&|p: &H| matches!(p, H::MenuButton(m) if m == menu)),
         Some(AppPopupKey::WorkspaceSwitcher) => snap.workspace_switcher_menu.is_some() &&
             opener_live(&|p: &H| matches!(p, H::WorkspaceCompact)),
+        Some(AppPopupKey::WorkspaceOptions) => snap.workspace_switcher_options.is_some() &&
+            opener_live(&|p: &H| matches!(p, H::WorkspaceOptions)),
         Some(AppPopupKey::DrawingSelector) => snap.drawing_selector_menu.is_some() &&
             opener_live(&|p: &H| matches!(p, H::DrawingTabCompact { .. })),
         Some(AppPopupKey::HeaderOverflow { zone }) => opener_live(&|p: &H| matches!(p, H::Overflow { zone: z } if z == zone)),
@@ -514,6 +516,7 @@ fn live_menu_model<'a>(snap: &'a layer_ui::UiSnapshot, key: &AppPopupKey) -> Opt
     match key {
         AppPopupKey::Application(menu) => snap.application_menu(*menu),
         AppPopupKey::WorkspaceSwitcher => snap.workspace_switcher_menu.as_deref(),
+        AppPopupKey::WorkspaceOptions => snap.workspace_switcher_options.as_deref(),
         AppPopupKey::DrawingSelector => snap.drawing_selector_menu.as_deref(),
         AppPopupKey::CanvasBarMenu { context, id } => snap.canvas_bar_menu(*context, *id),
         AppPopupKey::LayerBlend { .. } => snap.document.layer_tools.blend_menu.as_ref(),
@@ -543,7 +546,7 @@ pub(crate) fn open_context_menu(
     out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
     let style = menu_style_for_state(state);
-    let pages = key == AppPopupKey::WorkspaceSwitcher;
+    let pages = matches!(key, AppPopupKey::WorkspaceSwitcher | AppPopupKey::WorkspaceOptions);
     let opened = open_menu_popup(
         components, state, key, model.title.clone(), menu_sections(model),
         anchor, &style, input_ns, opener, out, empty_event_ctx,

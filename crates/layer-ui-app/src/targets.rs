@@ -3,10 +3,9 @@ use accesskit::NodeId;
 use ctk::{LocalHit, MountId, MountRegistry, PartTable, ScrollAreaKey, ScrollBinding, ScrollHitOffset};
 use ctk_scene::{Rect, ScrollId, TransformId};
 use layer_ui::{
-    ApplicationMenu, ColorAction, DrawerAnchor, HeaderItem, Localizer, MessageId, NumericControl,
+    ApplicationMenu, Axis, ColorAction, DrawerAnchor, HeaderItem, Localizer, MessageId, NumericControl,
     Panel, UiAction,
 };
-use layer_ui_kit::metrics::overlay as overlay_metrics;
 
 use crate::{
     SliderId, bubbles::BubblePart, drawers::DrawerPart, header::{HeaderPart, window_control_labels},
@@ -92,6 +91,8 @@ impl ScenePartTables {
                 DrawerPart::ColumnGrip { group, panel, transform_id } => {
                     Some(WorkspacePart::GroupGrip { group: *group, panel: *panel, transform_id: *transform_id })
                 }
+                DrawerPart::Body { tab: Some((group, panel, index)), transform_id, .. } =>
+                    Some(WorkspacePart::PanelTab { group: *group, panel: *panel, index: *index, transform_id: *transform_id }),
                 DrawerPart::Body { .. } => None,
             },
             MountedParts::Panel(_, t) => match t.resolve_hit(hit)? {
@@ -162,7 +163,6 @@ pub(crate) enum A11yBinding {
     Slider { id: SliderId, numeric: NumericControl, value: f32 },
     SliderInput { id: SliderId, numeric: NumericControl, value: f32 },
     ToolbarTile { panel: Panel, tile_id: u32 },
-    CollapsedColumnIcon { group: u32, panel: Panel },
 }
 
 #[derive(Clone, Default)]
@@ -187,12 +187,6 @@ impl SceneA11yBindings {
     }
     pub(crate) fn get(&self, m: MountId, node: NodeId) -> Option<A11yBinding> {
         self.by_mount.borrow().get(&m)?.get(&node).cloned()
-    }
-    pub(crate) fn find_collapsed_icon(&self, node: NodeId) -> Option<(u32, Panel)> {
-        self.by_mount.borrow().values().find_map(|m| match m.get(&node) {
-            Some(A11yBinding::CollapsedColumnIcon { group, panel }) => Some((*group, *panel)),
-            _ => None,
-        })
     }
 }
 
@@ -253,6 +247,7 @@ pub(crate) fn tooltip_for(
 ) -> Option<String> {
     if let Some(tip) = parts.with_header(hit, |hp| match hp {
         HeaderPart::WindowControl(b) => Some(window_control_labels(loc).label_for(*b, max).to_owned()),
+        HeaderPart::WorkspaceOptions => Some(loc.text(MessageId::WORKSPACE_SWITCHER_OPTIONS).to_string()),
         HeaderPart::ZenButton => snap.and_then(|s| s.commands.iter().find(|c| c.id == layer_ui::CommandId::ZenMode)).map(|c| c.tooltip.clone()).or_else(|| Some(loc.text(MessageId::COMMAND_ZEN_MODE).to_string())),
         HeaderPart::Item { item: HeaderItem::Settings, .. } => Some(loc.text(MessageId::WORKSPACE_HEADER_SETTINGS).to_string()),
         HeaderPart::Item { item: HeaderItem::Fullscreen, .. } => Some(loc.text(MessageId::WORKSPACE_HEADER_FULLSCREEN).to_string()),
@@ -304,7 +299,7 @@ pub(crate) fn target_rect(state: &HostState, target: TargetQuery) -> Option<Rect
     let fo = |f: &dyn Fn(&OP) -> bool| h.iter().find_map(|(r, x)| p.with_popups(*x, f).filter(|&ok| ok).map(|_| *r));
     let grip = |pan: Panel| {
         let gid = state.resolved.as_ref()?.groups.iter().find(|g| g.panels.contains(&pan))?.id;
-        fw(&|w| matches!(w, WP::GroupGrip { group, .. } if *group == gid))
+        state.workspace.tab_grip(gid).or_else(|| fw(&|w| matches!(w, WP::GroupGrip { group, .. } if *group == gid)))
     };
     let menu = |m| fh(&|hp| matches!(hp, HP::MenuButton(x) if *x == m));
     match target {
@@ -315,7 +310,7 @@ pub(crate) fn target_rect(state: &HostState, target: TargetQuery) -> Option<Rect
             fo(&|op| matches!(op, OP::WorkspaceCloseRecoveryAction { discard } if *discard == d))
         }
         Q::CommandSearch => fo(&|op| matches!(op, OP::CommandSearchInput)),
-        Q::CanvasViewInfo => Some(state.canvas_view_info_rect()),
+        Q::CanvasViewInfo => fw(&|w| matches!(w, WP::CanvasViewInfo)),
         Q::Zen => fh(&|hp| matches!(hp, HP::ZenButton)),
         Q::MainMenu => menu(ApplicationMenu::Primary).or_else(|| menu(ApplicationMenu::File)),
         Q::Menu(m) => menu(m),
@@ -350,13 +345,11 @@ pub(crate) fn target_rect(state: &HostState, target: TargetQuery) -> Option<Rect
         Q::NavigatorOverview => fp(&|pt| matches!(pt, PP::NavigatorOverview)),
         Q::LayerRow(id) => fp(&|pt| matches!(pt, PP::LayerRow { id: r, .. } if *r == id)),
         Q::RightColumnEdge => {
-            let res = state.resolved.as_ref()?;
-            let mid = res.work_area.x + res.work_area.width * 0.5;
-            let d = res.dividers.iter()
-                .filter(|d| d.band && !d.fixed && d.bounds.height > d.bounds.width && d.bounds.x > mid)
-                .min_by(|a, b| a.bounds.x.total_cmp(&b.bounds.x))?;
-            let min_w = overlay_metrics::DIVIDER_TARGET_MIN_WIDTH;
-            Some(Rect::new(d.bounds.x, d.bounds.y, d.bounds.width.max(min_w), d.bounds.height))
+            let work = state.resolved.as_ref()?.work_area;
+            let mid = work.x + work.width * 0.5;
+            h.iter().filter_map(|(r, hit)| (r.x > mid && matches!(p.workspace(*hit),
+                Some(WP::Divider { band: true, axis: Axis::Horizontal, .. }))).then_some(*r))
+                .min_by(|a, b| a.x.total_cmp(&b.x))
         }
         Q::Drawer => h.iter().find_map(|(r, x)| matches!(p.drawer(*x), Some(DrawerPart::Body { .. })).then_some(*r)),
         Q::DrawerGrip(pan) => {

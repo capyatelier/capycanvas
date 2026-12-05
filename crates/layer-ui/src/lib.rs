@@ -157,7 +157,7 @@ mod tab_measurement_tests;
 mod measurement_shape;
 pub use panel_measurements::{PanelMeasurementIdentity,PanelMeasurementRequest,PanelMetricContext,PanelBodyMeasurement,PanelMeasurementReport,PanelMeasurementBatch};
 mod tab_drag;
-pub use tab_drag::{TabDragOffset, TabDragPreview};
+pub use tab_drag::{TabDragOffset, TabDragOffsets, TabDragPreview};
 mod numeric;
 mod session;
 mod layer_relationships;
@@ -1555,6 +1555,7 @@ pub struct DocumentTab {
     pub id: String,
     pub title: String,
     pub active: bool,
+    pub modified: bool,
     pub width: u32,
     pub height: u32,
 }
@@ -1715,11 +1716,11 @@ pub enum UiAction {
         position: [f32; 2],
         viewport: [f32; 2],
         #[serde(default)]
-        tabs: Vec<TabHit>,
+        tabs: std::sync::Arc<[TabHit]>,
     },
     /// Freeze the displayed tab slots and clip after recognizing a panel drag.
     BeginTabDrag {
-        tabs: Vec<TabHit>,
+        tabs: std::sync::Arc<[TabHit]>,
         clip: Bounds,
     },
     ResizeFloating {

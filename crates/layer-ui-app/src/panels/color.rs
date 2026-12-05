@@ -4,14 +4,14 @@ use ctk::{DoubleClickTracker, Interaction, PointerPhase, Update, hash_key};
 use ctk_scene::{CursorIcon, Rect};
 use layer_core::color::RgbSpace;
 use layer_ui::{
-    ColorAction, ColorLibrary, ColorPanelLayout, ColorReadout, ColorShape, ColorSlot,
+    ColorAction, ColorLibrary, ColorPanelLayout, ColorReadout, ColorSlot,
     ColorWheelGeometry, ColorWheelPart, ContactPhase, HdrIntensityArc, MessageId, Panel,
-    PanelScrollMeasurement, UiAction, okhsv_hue_parameters,
+    PanelScrollMeasurement, UiAction,
 };
 use layer_ui_kit::components::charts::{
     HdrSwatchTileSpec, SWATCH_BG_HALO, SWATCH_FG_HALO, hdr_headroom, paint_color_edit_strip,
     paint_color_hdr_arc_overlay, paint_color_readout, paint_color_shape_button,
-    paint_color_utility_button, paint_color_wheel_cmd, paint_color_wheel_markers,
+    paint_color_utility_button, paint_color_wheel,
     paint_hdr_swatch_tile, readout_concave_contains,
 };
 use layer_ui_kit::metrics::color::*;
@@ -104,10 +104,7 @@ impl PanelModule for ColorPanel {
         let lin = linear_srgb_from_rgb_color;
 
         let wheel_r = at(layout.wheel);
-        let hue = colors.wheel_components()[0];
-        let shape_id = match colors.shape { ColorShape::Circle => 0.0, ColorShape::Square => 1.0, ColorShape::Triangle => 2.0 };
-        let ok = okhsv_hue_parameters(colors.rgb_space(), hue);
-        let (ev, gain) = if hdr { let e = colors.hdr_intensity(); (e, e.exp2()) } else { (0.0, 1.0) };
+        let ev = if hdr { colors.hdr_intensity() } else { 0.0 };
         let headroom = hdr_headroom(hdr, snapshot.preview_sdr, snapshot.display_headroom);
         let rendition = ctx.optimistic_sdr.unwrap_or(snapshot.sdr_rendition);
         let hdr_range = hdr.then(|| HdrIntensityArc::range(ev, colors.hdr_depth()));
@@ -142,11 +139,8 @@ impl PanelModule for ColorPanel {
             }
         }
 
-        paint_color_wheel_cmd(&mut ctx.paint, wheel_r, [
-            hue, shape_id, gain, headroom, ok[0], ok[1], ok[2], ok[3], rendition.exposure, rendition.headroom, 1.0, 0.0,
-        ]);
+        paint_color_wheel(&mut ctx.paint, ctx.theme, wheel_r, colors, headroom, rendition);
         ctx.record(ElementKind::CustomDrawing, wheel_r, None);
-        paint_color_wheel_markers(&mut ctx.paint, ctx.theme, wheel_r, colors, hue, lin(colors.definition()), headroom, rendition);
 
         if let Some(range) = hdr_range
             && let Some((ev_r, ev_text)) = paint_color_hdr_arc_overlay(&mut ctx.paint, ctx.theme, stage_r, body, edit_reserve, range, ev, lin(colors.picker_base()), headroom, rendition)

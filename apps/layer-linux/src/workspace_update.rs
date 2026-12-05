@@ -13,7 +13,7 @@ pub(super) struct Publication {
     current: RefCell<Option<WorkspaceUpdate>>,
     tick: RefCell<Option<gtk::TickCallbackId>>,
     placement: RefCell<Option<Placement>>,
-    pub hits: RefCell<Option<Vec<TabHit>>>,
+    pub hits: RefCell<Option<std::sync::Arc<[TabHit]>>>,
     #[cfg(test)]
     pub refreshes: Cell<usize>,
     #[cfg(test)]

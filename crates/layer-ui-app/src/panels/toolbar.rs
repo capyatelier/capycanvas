@@ -236,11 +236,7 @@ impl PanelModule for ToolbarPanel {
             }
         }
         if let Some((tile_id, control, binding, value, handle_rect, strip_rect)) = preview_target {
-            let preset = ctx.snapshot.brush.brush.preset;
-            let swatch = ctx.shared.brush_swatches.get(&preset).copied();
-            if swatch.is_none() && !ctx.requested_brush_swatches.contains(&preset) {
-                ctx.requested_brush_swatches.push(preset);
-            }
+            let swatch = ctx.shared.toolbar_stamp.map(|(id, width, height, _, _)| (id, width, height));
             let bookmarks = slider_bookmarks_for(ctx.snapshot, binding, value);
             let bookmarked = bookmarks.iter().any(|b| b.selected);
             let bm_key = hash_key((9u8, tile_id));
@@ -267,6 +263,7 @@ impl PanelModule for ToolbarPanel {
                     localizer: &ctx.snapshot.settings.localization,
                 },
             ) {
+                *ctx.requested_toolbar_stamp = true;
                 ctx.push_action_hit(pl.bookmark_rect, bm_key, UiAction::ToggleSliderBookmark { control });
             }
         }

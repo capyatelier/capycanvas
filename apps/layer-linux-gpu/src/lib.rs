@@ -10,17 +10,64 @@ pub use layer_ui_owner::app;
 
 struct LinuxHostServices;
 
-fn portal_clock_preference() -> Option<String> {
+fn portal_setting_string(namespace: &str, key: &str, timeout: std::time::Duration) -> Option<String> {
     let connection = zbus::blocking::connection::Builder::session().ok()?
-        .method_timeout(std::time::Duration::from_secs(3)).build().ok()?;
+        .method_timeout(timeout).build().ok()?;
     let settings = zbus::blocking::Proxy::new(
         &connection, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
         "org.freedesktop.portal.Settings",
     ).ok()?;
     let value: zbus::zvariant::OwnedValue =
-        settings.call("ReadOne", &("org.gnome.desktop.interface", "clock-format")).ok()?;
-    let preference: &str = (&value).try_into().ok()?;
-    matches!(preference, "12h" | "24h").then(|| preference.to_owned())
+        settings.call("ReadOne", &(namespace, key)).ok()?;
+    let text: &str = (&value).try_into().ok()?;
+    Some(text.to_owned())
+}
+
+fn portal_interface_string(key: &str, timeout: std::time::Duration) -> Option<String> {
+    portal_setting_string("org.gnome.desktop.interface", key, timeout).filter(|text| !text.trim().is_empty())
+}
+
+fn portal_clock_preference() -> Option<String> {
+    portal_interface_string("clock-format", std::time::Duration::from_secs(3)).filter(|preference| matches!(preference.as_str(), "12h" | "24h"))
+}
+
+fn gtk_setting_from_contents(contents: &str, setting: &str) -> Option<String> {
+    contents.lines().filter_map(|line| line.split_once('=')).find_map(|(key, value)|
+        (key.trim() == setting).then(|| value.trim().to_owned()))
+}
+
+fn gtk_settings_string(setting: &str) -> Option<String> {
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+    config.and_then(|c| std::fs::read_to_string(c.join("gtk-4.0/settings.ini")).ok())
+        .and_then(|s| gtk_setting_from_contents(&s, setting))
+        .or_else(|| std::fs::read_to_string("/etc/gtk-4.0/settings.ini").ok()
+            .and_then(|s| gtk_setting_from_contents(&s, setting)))
+}
+
+fn gsettings_string(namespace: &str, key: &str) -> Option<String> {
+    let output = std::process::Command::new("gsettings").args(["get", namespace, key]).output().ok()?;
+    if !output.status.success() { return None; }
+    let value = std::str::from_utf8(&output.stdout).ok()?.trim();
+    Some(value.strip_prefix("'")?.strip_suffix("'")?.to_owned())
+}
+
+fn preferred_window_control_order() -> Option<layer_ui_owner::WindowControlOrder> {
+    use layer_ui_owner::WindowControlOrder;
+    let parse = |value: String| WindowControlOrder::from_decoration_layout(&value);
+    gtk_settings_string("gtk-decoration-layout").and_then(parse)
+        .or_else(|| portal_setting_string("org.gnome.desktop.wm.preferences", "button-layout", std::time::Duration::from_secs(3)).and_then(parse))
+        .or_else(|| {
+            std::env::var("XDG_CURRENT_DESKTOP").ok()?.split(':')
+                .any(|name| name.eq_ignore_ascii_case("GNOME")).then_some(())?;
+            gsettings_string("org.gnome.desktop.wm.preferences", "button-layout").and_then(parse)
+        })
+}
+
+fn preferred_gtk_ui_font() -> Option<String> {
+    portal_interface_string("font-name", std::time::Duration::from_millis(250))
+        .or_else(|| gtk_settings_string("gtk-font-name").filter(|value| !value.is_empty()))
+        .or_else(|| gsettings_string("org.gnome.desktop.interface", "font-name").filter(|value| !value.is_empty()))
 }
 
 impl HostServices for LinuxHostServices {
@@ -28,6 +75,12 @@ impl HostServices for LinuxHostServices {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         layer_linux_common::heap::cap_arenas();
         layer_linux_common::storage::clear_temporary_files();
+    }
+
+    fn preferred_ui_font(&self) -> Option<String> { preferred_gtk_ui_font() }
+
+    fn window_control_order(&self) -> Option<layer_ui_owner::WindowControlOrder> {
+        preferred_window_control_order()
     }
 
     fn system_status(&self) -> Option<(layer_ui_owner::SystemStatus, std::time::Duration)> {
@@ -105,6 +158,20 @@ pub fn launch_app(app_id: &str, initial_size: [u32; 2]) -> Result<GpuApp, String
             })
         },
     )
+}
+
+#[cfg(test)]
+mod native_font_tests {
+    #[test]
+    fn gtk_font_setting_keeps_the_full_native_description() {
+        assert_eq!(super::gtk_setting_from_contents("[Settings]\ngtk-font-name = Noto Sans Display Semi-Bold 12\n", "gtk-font-name"), Some("Noto Sans Display Semi-Bold 12".to_owned()));
+        assert_eq!(super::gtk_setting_from_contents("[Settings]\ngtk-font-name=\n", "gtk-font-name"), Some(String::new()));
+        assert_eq!(super::gtk_setting_from_contents("#gtk-font-name=Ignored 11\n", "gtk-font-name"), None);
+        for layout in ["close:", ":close", ":", ""] {
+            let contents = format!("[Settings]\ngtk-decoration-layout={layout}\n");
+            assert_eq!(super::gtk_setting_from_contents(&contents, "gtk-decoration-layout"), Some(layout.to_owned()));
+        }
+    }
 }
 
 #[cfg(test)]

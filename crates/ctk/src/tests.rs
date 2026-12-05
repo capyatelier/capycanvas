@@ -441,6 +441,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
         HitEntry {
             rect: Rect::new(0.0, 0.0, 100.0, 80.0),
             radii: Radii::ZERO,
+            arc: None,
             shape: ShapeKind::Squircle,
             cursor: CursorIcon::Default,
             opaque: true,
@@ -451,6 +452,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
         HitEntry {
             rect: Rect::new(5.0, 50.0, 90.0, 20.0),
             radii: Radii::ZERO,
+            arc: None,
             shape: ShapeKind::Squircle,
             cursor: CursorIcon::Default,
             opaque: true,

@@ -6,14 +6,39 @@ use layer_ui_app::panels::navigator::NavigatorOverviewSpec;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct FilterPreviewDemand {
+    pub visible: Vec<Arc<str>>,
+    pub catalog_rev: u64,
+    pub cache_key: Option<String>,
+    pub cached_custom: Vec<Arc<str>>,
+    pub cached_bundled: Vec<Arc<str>>,
+}
+
+pub struct DecodedFilterPreview {
+    pub id: Arc<str>,
+    pub extent: [u32; 2],
+    pub rgba: Vec<u8>,
+}
+
 #[derive(Clone, Copy)]
 pub enum StatusInterest {
     Visible(bool),
     LiveInk(bool),
 }
 
+pub struct BrushPixelsReady {
+    pub ticket: u64,
+    pub key: ctk_runtime::state::TextureKey,
+    pub pool: ctk_runtime::state::TexturePoolSpec,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 pub enum OwnerMsg {
     SystemStatus(layer_ui_app::SystemStatus),
+    WindowControlOrder(ctk::WindowControlOrder),
     Pen {
         event: PenEvent,
         info: Arc<PenDeviceInfo>,
@@ -58,8 +83,13 @@ pub enum OwnerMsg {
         accepted_ns: u64,
     },
     RequestThumbnails(Vec<(u64, u64, bool)>),
-    RequestBrushSwatches(Vec<u32>),
-    RequestWaveform(u64),
+    RequestBrushSwatches(Vec<(u32, Option<u64>)>),
+    SetBrushPreview(Option<u64>),
+    BrushPixelsReady(BrushPixelsReady),
+    SetFilterPreviewDemand(FilterPreviewDemand),
+    DecodedFilterPreviews { revision: Option<u64>, rows: Vec<DecodedFilterPreview> },
+    SetWaveform(Option<layer_ui::snapshot::WaveformRequest>),
+    WaveformPrepared { revision: u64, pixels: Option<([u32; 2], Vec<u8>)> },
     WorkspaceTick,
     SwitchWorkspace(String, mpsc::Sender<Result<(), String>>),
     OpenPath(PathBuf, mpsc::Sender<Result<[u32; 2], String>>),

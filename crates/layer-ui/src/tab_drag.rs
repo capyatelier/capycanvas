@@ -7,13 +7,39 @@ use serde::Serialize;
 pub struct TabDragPreview {
     pub bounds: Bounds,
     pub insertion: usize,
-    pub offsets: Vec<TabDragOffset>,
+    pub offsets: TabDragOffsets,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct TabDragOffset {
     pub index: usize,
     pub x: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TabDragOffsets {
+    count: usize,
+    source: usize,
+    slot: usize,
+    shift: f32,
+}
+
+impl TabDragOffsets {
+    pub fn x(&self, index: usize) -> f32 {
+        if (self.slot..self.source).contains(&index) { self.shift }
+        else if index > self.source && index <= self.slot { -self.shift }
+        else { 0.0 }
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = TabDragOffset> + '_ {
+        (0..self.count).map(|index| TabDragOffset { index, x: self.x(index) })
+    }
+}
+
+impl Serialize for TabDragOffsets {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
 }
 
 /// Geometry captured at grab time. Switch points are distances from the press,
@@ -104,20 +130,6 @@ impl TabDrag {
         // Animated rectangles and earlier pointer events never affect the slot.
         let slot = self.switches.partition_point(|point| *point <= delta);
         let bounds = self.tabs[self.source].bounds;
-        let offsets = self
-            .tabs
-            .iter()
-            .map(|tab| TabDragOffset {
-                index: tab.index,
-                x: if tab.index < self.source && tab.index >= slot {
-                    self.shift
-                } else if tab.index > self.source && tab.index <= slot {
-                    -self.shift
-                } else {
-                    0.
-                },
-            })
-            .collect();
         Some(TabDragPreview {
             bounds: Bounds {
                 x: (bounds.x + delta).clamp(
@@ -128,7 +140,7 @@ impl TabDrag {
             },
             // DockTarget uses an insertion index before removing the source.
             insertion: if slot > self.source { slot + 1 } else { slot },
-            offsets,
+            offsets: TabDragOffsets { count: self.tabs.len(), source: self.source, slot, shift: self.shift },
         })
     }
 }
@@ -184,6 +196,9 @@ mod tests {
                 let p = drag.preview([press + delta, 99.]).unwrap();
                 assert_eq!(p.insertion, insertion);
                 assert_eq!(p.offsets.iter().map(|o| o.x).collect::<Vec<_>>(), offsets);
+                assert_eq!(serde_json::to_value(p.offsets).unwrap(), serde_json::to_value(
+                    offsets.into_iter().enumerate().map(|(index, x)| TabDragOffset { index, x }).collect::<Vec<_>>()
+                ).unwrap());
                 assert_eq!(p.bounds.y, 20.);
             }
         }
@@ -201,7 +216,7 @@ mod tests {
         assert_eq!(p.insertion, 3);
         assert_eq!(p.bounds.x, 80.);
         assert_eq!(p.bounds.width, 100.);
-        assert_eq!(p.offsets[2].x, -100.);
+        assert_eq!(p.offsets.x(2), -100.);
         assert!(drag.preview([f32::NAN, 38.]).is_none());
     }
 

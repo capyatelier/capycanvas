@@ -10,12 +10,12 @@ use ctk::{
 };
 use ctk_scene::{GlassMode, Rect, TransformId};
 use layer_ui::{
-    BubbleAction, BubbleGrab, BubbleKind, BubblePlacement, ContactPhase, UiAction, UiSnapshot,
+    BubbleAction, BubbleAdjustment, BubbleGrab, BubbleHit, BubbleKind, BubblePlacement, ColorWheelGeometry, ContactPhase, UiAction, UiSnapshot,
 };
 use layer_ui_kit::{
     CAPY_METRICS,
     components::bubble::{
-        BUBBLE_LIFTED_SCALE, BubbleHitOut, BubbleVisualState, paint_bubble,
+        BUBBLE_LIFTED_SCALE, BubbleHitPart, BubbleVisualState, paint_bubble,
     },
     metrics::bubble,
 };
@@ -39,6 +39,9 @@ pub enum BubblePart {
     HistoryHalf { id: u32, index: usize },
     Ring { id: u32, ring_index: usize },
     Bead { id: u32, bead_index: usize },
+    Wheel { id: u32 },
+    Intensity { id: u32 },
+    Choose { id: u32, index: usize },
 }
 impl BubblePart {
     pub fn part_key(&self) -> u64 {
@@ -47,6 +50,9 @@ impl BubblePart {
             Self::HistoryHalf { id, index } => hash_key((2u8, *id, *index)),
             Self::Ring { id, ring_index } => hash_key((3u8, *id, *ring_index)),
             Self::Bead { id, bead_index } => hash_key((4u8, *id, *bead_index)),
+            Self::Wheel { id } => hash_key((5u8, *id)),
+            Self::Intensity { id } => hash_key((6u8, *id)),
+            Self::Choose { id, index } => hash_key((7u8, *id, *index)),
         }
     }
 }
@@ -64,13 +70,10 @@ enum BubbleContact {
         pressed_half: Option<usize>,
     },
     Moving(OptimisticDrag<BubbleDragKind>),
-    Ring {
+    Adjust {
         id: u32,
         center: [f32; 2],
-    },
-    Bead {
-        id: u32,
-        center: [f32; 2],
+        part: BubbleAdjustment,
     },
 }
 
@@ -100,10 +103,11 @@ fn lift_scale_tween(tx: TransformId, from: f32, to: f32, now_ns: u64) -> Animati
 
 #[derive(Clone, Debug, Default)]
 pub struct BubblesController {
-    stamp_textures: HashMap<u32, u64>,
+    stamp_textures: HashMap<u32, (u64, f32)>,
     stamp_gens: HashMap<u32, u64>,
     contact: Option<BubbleContact>,
     last_ring_click: DoubleClickTracker<(u32, usize)>,
+    last_intensity_click: DoubleClickTracker<u32>,
 }
 impl BubblesController {
     pub fn new() -> Self { Self::default() }
@@ -158,13 +162,17 @@ impl BubblesController {
             _ => {}
         }
     }
-    pub fn set_stamp_texture(&mut self, bubble_id: u32, texture_id: Option<u64>) -> bool {
-        let changed = match texture_id {
-            Some(tid) => self.stamp_textures.insert(bubble_id, tid) != Some(tid),
+    pub fn set_stamp_preview(&mut self, bubble_id: u32, preview: Option<(u64, f32)>) -> bool {
+        let changed = match preview {
+            Some(value) => self.stamp_textures.insert(bubble_id, value) != Some(value),
             None => self.stamp_textures.remove(&bubble_id).is_some(),
         };
         if changed { let e = self.stamp_gens.entry(bubble_id).or_insert(0); *e = e.wrapping_add(1); }
         changed
+    }
+    pub(crate) fn retain_stamp_previews(&mut self, snapshot: &UiSnapshot) {
+        self.stamp_textures.retain(|id, _| snapshot.bubbles.iter().any(|b| b.view.id == *id && b.view.stamp.is_some()));
+        self.stamp_gens.retain(|id, _| snapshot.bubbles.iter().any(|b| b.view.id == *id));
     }
     pub(crate) fn center_for(
         &self, id: u32, snap: &UiSnapshot, motion: &CompositorMotionState, tx: Option<TransformId>,
@@ -191,41 +199,60 @@ impl BubblesController {
         let (pos, act) = (event.pos, |action| Update::intent(AppIntent::Ui(UiAction::Bubble { action })));
         match event.phase {
             PointerPhase::Down => match hit.and_then(|h| state.parts.bubble(h)) {
-                Some(P::Face { id, transform_id }) => {
+                Some(part @ (P::Face { id, .. } | P::HistoryHalf { id, .. })) => {
                     let start_center = Self::current_center(state, id, pos);
-                    let tx = state.property_nodes
-                        .transform(&PropertyTarget::Bubble(id)).or(Some(transform_id));
+                    let (fallback, pressed_half) = match part {
+                        P::Face { transform_id, .. } => (Some(transform_id), None),
+                        P::HistoryHalf { index, .. } => (None, Some(index)),
+                        _ => unreachable!(),
+                    };
+                    let tx = state.property_nodes.transform(&PropertyTarget::Bubble(id)).or(fallback);
                     state.glass.mark_moving(GlassSurfaceId::Bubble(id));
                     state.generations.bump_glass();
                     state.bubbles.contact = Some(BubbleContact::Pending {
-                        id, start_center, start_pos: pos, tx, pressed_half: None,
+                        id, start_center, start_pos: pos, tx, pressed_half,
                     });
                     Update::consumed().with_capture()
                 }
-                Some(P::HistoryHalf { id, index }) => {
-                    let start_center = Self::current_center(state, id, pos);
-                    let tx = state.property_nodes.transform(&PropertyTarget::Bubble(id));
-                    state.glass.mark_moving(GlassSurfaceId::Bubble(id));
-                    state.generations.bump_glass();
-                    state.bubbles.contact = Some(BubbleContact::Pending {
-                        id, start_center, start_pos: pos, tx, pressed_half: Some(index),
-                    });
-                    Update::consumed().with_capture()
-                }
-                Some(P::Ring { id, ring_index }) => {
+                Some(part @ (P::Ring { id, .. } | P::Bead { id, .. })) => {
                     let center = Self::current_center(state, id, pos);
                     let local = local_of(pos, center);
-                    if state.bubbles.last_ring_click.record((id, ring_index), pos, event.now_ns) {
-                        return act(A::ResetRing { id, position: local });
-                    }
-                    state.bubbles.contact = Some(BubbleContact::Ring { id, center });
-                    act(A::Ring { id, phase: C::Down, position: local }).with_capture()
+                    let part = match part {
+                        P::Ring { ring_index, .. } => {
+                            if state.bubbles.last_ring_click.record((id, ring_index), pos, event.now_ns) {
+                                return act(A::ResetRing { id, position: local });
+                            }
+                            BubbleAdjustment::Ring
+                        }
+                        P::Bead { .. } => BubbleAdjustment::Beads,
+                        _ => unreachable!(),
+                    };
+                    state.bubbles.contact = Some(BubbleContact::Adjust { id, center, part });
+                    act(part.action(id, C::Down, local)).with_capture()
                 }
-                Some(P::Bead { id, .. }) => {
+                Some(p @ (P::Wheel { id } | P::Intensity { id } | P::Choose { id, .. })) => {
                     let center = Self::current_center(state, id, pos);
                     let local = local_of(pos, center);
-                    state.bubbles.contact = Some(BubbleContact::Bead { id, center });
-                    act(A::Beads { id, phase: C::Down, position: local }).with_capture()
+                    let part = match p {
+                        P::Wheel { .. } => {
+                            let Some(snap) = state.snapshot.as_deref() else { return Update::ignored(); };
+                            let Some((layout, colors)) = snap.bubbles.iter().find(|b| b.view.id == id).and_then(|b| b.view.color.zip(b.wheel.as_ref())) else { return Update::ignored(); };
+                            let size = layout.wheel_size();
+                            let wheel = ColorWheelGeometry::new(size).and_then(|g| g.hit_shape(local.map(|v| v + size * 0.5), colors.shape));
+                            let Some(part) = BubbleAdjustment::for_hit(BubbleHit::Wheel, wheel) else { return Update::consumed(); };
+                            part
+                        }
+                        P::Intensity { .. } => {
+                            if state.bubbles.last_intensity_click.record(id, pos, event.now_ns) {
+                                return act(A::SetIntensity { id, stops: 0. });
+                            }
+                            BubbleAdjustment::Intensity
+                        }
+                        P::Choose { .. } => BubbleAdjustment::Choose,
+                        _ => unreachable!(),
+                    };
+                    state.bubbles.contact = Some(BubbleContact::Adjust { id, center, part });
+                    act(part.action(id, C::Down, local)).with_capture()
                 }
                 None => Update::ignored(),
             },
@@ -238,6 +265,7 @@ impl BubblesController {
                         );
                         let next = shift(start_center, drag.move_to(pos));
                         state.bubbles.contact = Some(BubbleContact::Moving(drag));
+                        state.shell.set_capture_cursor(Some(ctk_scene::CursorIcon::Grabbing));
                         let mut upd = Update::intent(drag_intent(id, C::Down, start_pos, event.viewport))
                             .with_intent(drag_intent(id, C::Move, pos, event.viewport));
                         if let Some(t) = tx {
@@ -269,23 +297,32 @@ impl BubblesController {
                     }
                     upd
                 }
-                Some(BubbleContact::Ring { id, center }) => {
-                    state.bubbles.last_ring_click = DoubleClickTracker::default();
-                    state.bubbles.contact = Some(BubbleContact::Ring { id, center });
-                    act(A::Ring { id, phase: C::Move, position: local_of(pos, center) })
-                }
-                Some(BubbleContact::Bead { id, center }) => {
-                    state.bubbles.contact = Some(BubbleContact::Bead { id, center });
-                    act(A::Beads { id, phase: C::Move, position: local_of(pos, center) })
+                Some(BubbleContact::Adjust { id, center, part }) => {
+                    if part == BubbleAdjustment::Ring { state.bubbles.last_ring_click = DoubleClickTracker::default(); }
+                    if part == BubbleAdjustment::Intensity { state.bubbles.last_intensity_click = DoubleClickTracker::default(); }
+                    state.bubbles.contact = Some(BubbleContact::Adjust { id, center, part });
+                    act(part.action(id, C::Move, local_of(pos, center)))
                 }
                 None => Update::ignored(),
             },
             PointerPhase::Up => match state.bubbles.contact.take() {
-                Some(BubbleContact::Pending { id, start_center, .. }) => {
+                Some(BubbleContact::Pending { id, start_center, start_pos, pressed_half, .. }) => {
                     if state.glass.remove(GlassSurfaceId::Bubble(id)) {
                         state.generations.bump_glass();
                     }
-                    act(A::Tap { id, position: local_of(pos, start_center) }).with_release()
+                    let local = local_of(pos, start_center);
+                    let within_slop = (pos[0] - start_pos[0]).hypot(pos[1] - start_pos[1]) < DEFAULT_DRAG_SLOP;
+                    let eligible = state.snapshot.as_deref()
+                        .and_then(|s| s.bubbles.iter().find(|b| b.view.id == id))
+                        .and_then(|b| b.view.hit(local))
+                        .is_some_and(|hit| match (pressed_half, hit) {
+                            (Some(i), layer_ui::BubbleHit::Half(j)) => i == j,
+                            (None, layer_ui::BubbleHit::Face) => true,
+                            _ => false,
+                        });
+                    if within_slop && eligible {
+                        act(A::Tap { id, position: local }).with_release()
+                    } else { Update::consumed().with_release() }
                 }
                 Some(BubbleContact::Moving(mut d)) => {
                     if d.is_released() {
@@ -304,15 +341,15 @@ impl BubblesController {
                     Update::intent(drag_intent(id, C::Up, pos, event.viewport))
                         .with_release().with_clear_override_opt(tx)
                 }
-                Some(BubbleContact::Ring { id, center }) => {
-                    act(A::Ring { id, phase: C::Up, position: local_of(pos, center) }).with_release()
-                }
-                Some(BubbleContact::Bead { id, center }) => {
-                    act(A::Beads { id, phase: C::Up, position: local_of(pos, center) }).with_release()
+                Some(BubbleContact::Adjust { id, center, part }) => {
+                    act(part.action(id, C::Up, local_of(pos, center))).with_release()
                 }
                 None => Update::ignored(),
             },
             PointerPhase::Cancel | PointerPhase::Leave => {
+                if let Some(BubbleContact::Moving(d)) = state.bubbles.contact.as_ref()
+                    && let Some(tx) = d.transform_id
+                { state.shell.motion.cancel_target(AnimTarget::Transform(tx)); }
                 state.generations.bump_glass();
                 state.bubbles.cancel_interaction(event)
             }
@@ -327,16 +364,8 @@ impl BubblesController {
             ))
             .with_release()
             .with_clear_override_opt(d.transform_id),
-            BubbleContact::Ring { id, center } => Update::intent(AppIntent::Ui(UiAction::Bubble {
-                action: BubbleAction::Ring {
-                    id, phase: ContactPhase::Cancel, position: local_of(event.pos, center),
-                },
-            }))
-            .with_release(),
-            BubbleContact::Bead { id, center } => Update::intent(AppIntent::Ui(UiAction::Bubble {
-                action: BubbleAction::Beads {
-                    id, phase: ContactPhase::Cancel, position: local_of(event.pos, center),
-                },
+            BubbleContact::Adjust { id, center, part } => Update::intent(AppIntent::Ui(UiAction::Bubble {
+                action: part.action(id, ContactPhase::Cancel, local_of(event.pos, center)),
             }))
             .with_release(),
         }
@@ -362,8 +391,11 @@ pub(crate) fn bubble_fingerprint(id: u32, ctx: &CapyCtx<'_>) -> u64 {
     let (f, s) = (ctx.frame(), ctx.state());
     let Some(snap) = f.snapshot else { return 0 };
     let (lifted, homing, mode, include) = bubble_glass_state(id, snap, s);
+    let swatches = snap.bubbles.iter().find(|b| b.view.id == id).into_iter().flat_map(|b| b.view.brush_previews()).fold(0, |fp, p| hash_key((
+        fp, p, s.panels.shared.brush_swatches.get(&p).copied(), s.panels.shared.brush_swatch_revs.get(&p).copied(),
+    )));
     s.generations.stamp_with(CHROME_DEP_BUBBLES, (
-        s.bubbles.stamp_gens.get(&id).copied().unwrap_or(0), lifted, homing,
+        swatches, s.bubbles.stamp_gens.get(&id).copied().unwrap_or(0), lifted, homing,
         std::mem::discriminant(&mode), include, f.scale.to_bits(), f.colors_fp,
     ))
 }
@@ -397,18 +429,11 @@ pub(crate) fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_
             out.interaction_for_owned(&owner, &probe, Some(NodeId(bubble_nid.0 + 1 + index as u64)))
         })
     };
-    let (face_hit, hist, rings, beads) = {
-        let (mut t, v) = (s.parts.take_bubble(mount), &bubble.view);
-        let mut reg = |p: BubblePart| t.register_hit(mount, p.part_key(), p);
-        let h = [0, 1].map(|index| reg(BubblePart::HistoryHalf { id, index }));
-        let r: Vec<_> = (0..v.rings.len()).map(|i| reg(BubblePart::Ring { id, ring_index: i })).collect();
-        let b: Vec<_> = (0..v.beads.len()).map(|i| reg(BubblePart::Bead { id, bead_index: i })).collect();
-        let f_hit = reg(face_part);
-        s.parts.put_bubble(mount, t);
-        (f_hit, h, r, b)
-    };
+    let mut parts = s.parts.take_bubble(mount);
     out.set_root_transform(tx);
     let stamp = s.bubbles.stamp_textures.get(&id).copied();
+    let swatch = |p| s.panels.shared.brush_swatches.get(&p).map(|s| s.0);
+    let wheel_display = (layer_ui_kit::components::charts::hdr_headroom(bubble.color.is_some(), snap.preview_sdr, snap.display_headroom), snap.sdr_rendition);
     let visual = BubbleVisualState {
         face: face_state,
         history_halves: half_states,
@@ -422,13 +447,21 @@ pub(crate) fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_
             &f.theme,
             bubble,
             stamp,
+            swatch,
+            wheel_display,
             visual,
             mode,
-            BubbleHitOut {
-                face: face_hit,
-                history_half: Box::new(move |i| hist[i]),
-                ring: Box::new(move |i| rings[i]),
-                bead: Box::new(move |i| beads[i]),
+            |part| {
+                let part = match part {
+                    BubbleHitPart::Face => face_part,
+                    BubbleHitPart::HistoryHalf(index) => BubblePart::HistoryHalf { id, index },
+                    BubbleHitPart::Ring(ring_index) => BubblePart::Ring { id, ring_index },
+                    BubbleHitPart::Bead(bead_index) => BubblePart::Bead { id, bead_index },
+                    BubbleHitPart::Wheel => BubblePart::Wheel { id },
+                    BubbleHitPart::Intensity => BubblePart::Intensity { id },
+                    BubbleHitPart::Choose(index) => BubblePart::Choose { id, index },
+                };
+                parts.register_hit(mount, part.part_key(), part)
             },
         );
         if bubble.view.kind == BubbleKind::History && bubble.view.buttons.len() >= 2 {
@@ -460,6 +493,7 @@ pub(crate) fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_
         }
         painted
     });
+    s.parts.put_bubble(mount, parts);
     if include { out.push_still_backdrop(res.face_rect, res.face_radii); }
     out.set_base_rect(res.bounds, lifted);
 }
@@ -512,13 +546,14 @@ mod tests {
     use crate::{TargetQuery, WorkspaceHost};
 
     #[derive(Default)]
-    struct StubRenderer;
+    struct StubRenderer { color: layer_core::color::DocumentColor }
 
     impl layer_render::CanvasRenderer for StubRenderer {
         type Error = std::io::Error;
         fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
         fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
         fn set_display_rate(&mut self, _: u32) {}
+        fn document_color(&self) -> layer_core::color::DocumentColor { self.color }
         fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
         fn prepare_asset(
             &mut self,
@@ -533,7 +568,7 @@ mod tests {
 
     fn make_session() -> UiSession<StubRenderer> {
         let mut session = UiSession::blank_localized(
-            StubRenderer,
+            StubRenderer::default(),
             [1600, 1000],
             Platform::Gtk,
             Localizer::shared(UiLanguage::English),
@@ -568,6 +603,100 @@ mod tests {
             });
         }
         session.state().workspace.layout.bubbles.bubbles.last().expect("spawned bubble").id
+    }
+
+    fn color_tile(session: &mut UiSession<StubRenderer>) -> BubbleGrab {
+        let layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let prepared = PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap();
+        session.adopt_workspace(prepared).unwrap();
+        let _ = session.finish_workspace_startup();
+        session.state().workspace.layout.panels.iter().find_map(|cfg| {
+            let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+            let tile = tiles.iter().find(|t| t.control == ToolbarControl::Color)?;
+            Some(BubbleGrab::Tile { panel: cfg.id, tile: tile.id })
+        }).expect("color tile")
+    }
+
+    #[test]
+    fn color_bubble_draws_the_shared_wheel_and_keeps_the_native_part_during_drag() {
+        let vp = [1600., 1000.];
+        let mut session = make_session();
+        let grab = color_tile(&mut session);
+        let id = spawn_bubble(&mut session, grab, [720., 450.]);
+        let snap0 = snap(&mut session, None, 1);
+        let view = &snap0.bubbles.iter().find(|b| b.view.id == id).unwrap().view;
+        let size = view.color.unwrap().wheel_size();
+        let center = snap0.bubble_placements.iter().find(|b| b.id == id).unwrap().center;
+        let local = [size * 0.44, 0.];
+        let hue = [center[0] + local[0], center[1]];
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap0, 0);
+        let built = host.build_scene(vp, 1., Some(true), 0);
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Custom(draw)
+            if draw.rect.to_array() == [-size * 0.5, -size * 0.5, size, size]) && crate::is_color_control_cmd(c, crate::ColorControlKind::Wheel)));
+        for (phase, point) in [(ContactPhase::Down, hue), (ContactPhase::Move, center), (ContactPhase::Up, center)] {
+            let update = host.pointer_event(phase, PointerButton::Primary, point, vp, 1_000_000);
+            assert!(update.actions().iter().any(|action| matches!(action,
+                UiAction::Bubble { action: BubbleAction::Wheel { id: bid, phase: emitted, part: layer_ui::ColorWheelPart::Hue, .. } }
+                if *bid == id && *emitted == phase)));
+            for action in update.actions() { session.dispatch(action.clone()).unwrap(); }
+        }
+    }
+
+    #[test]
+    fn hdr_bubble_draws_and_captures_the_actual_intensity_arc() {
+        let vp = [1600., 1000.];
+        let mut doc = layer_core::Document::new(layer_core::PortableId::random(), 32, 32,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color.depth = layer_core::color::SampleDepth::F16;
+        let mut session = UiSession::new(StubRenderer { color: doc.composition().color }, doc, [1600, 1000], Platform::Gtk).unwrap();
+        let grab = color_tile(&mut session);
+        let id = spawn_bubble(&mut session, grab, [720., 450.]);
+        let snap0 = snap(&mut session, None, 1);
+        let color = snap0.bubbles.iter().find(|b| b.view.id == id).unwrap().color.as_ref().unwrap();
+        let local = color.intensity.geometry.point(0.55);
+        let center = snap0.bubble_placements.iter().find(|b| b.id == id).unwrap().center;
+        let point = [center[0] + local[0], center[1] + local[1]];
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap0, 0);
+        let built = host.build_scene(vp, 1., Some(true), 0);
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Custom(draw) if draw.rect.x < 0. && draw.rect.y < 0.)
+            && crate::is_color_control_cmd(c, crate::ColorControlKind::HdrArc)));
+        for phase in [ContactPhase::Down, ContactPhase::Up] {
+            let update = host.pointer_event(phase, PointerButton::Primary, point, vp, 2_000_000);
+            assert!(update.actions().iter().any(|action| matches!(action,
+                UiAction::Bubble { action: BubbleAction::Intensity { id: bid, phase: emitted, .. } } if *bid == id && *emitted == phase)));
+            for action in update.actions() { session.dispatch(action.clone()).unwrap(); }
+        }
+    }
+
+    #[test]
+    fn medium_bubble_chooser_requests_real_previews_and_routes_the_selected_brush() {
+        let vp = [1600., 1000.];
+        let mut session = make_session();
+        let id = spawn_bubble(&mut session, BubbleGrab::Variant { variant: ToolVariant::BrushGroup { group: layer_ui::ToolGroup::Pastel } }, [720., 450.]);
+        session.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id, position: [0.; 2] } }).unwrap();
+        let snap0 = snap(&mut session, None, 1);
+        let view = &snap0.bubbles.iter().find(|b| b.view.id == id).unwrap().view;
+        let item = view.chooser.iter().find(|item| !item.selected && item.enabled).expect("alternate brush");
+        let brush = item.preview.unwrap();
+        let center = snap0.bubble_placements.iter().find(|b| b.id == id).unwrap().center;
+        let point = [center[0] + item.center[0], center[1] + item.center[1]];
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap0, 0);
+        let built = host.build_scene(vp, 1., Some(true), 0);
+        assert!(built.requested_brush_swatches.contains(&brush));
+        assert!(host.set_brush_swatch(brush, 1, 0x1234, 64, 16));
+        let built = host.build_scene(vp, 1., Some(true), 1);
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(*c, DrawCmd::Image { texture_id: 0x1234, rect, .. }
+            if (rect.width - layer_ui::BRUSH_PILL[0] * 0.68).abs() < 0.01 && rect.height == 14.)));
+        for phase in [ContactPhase::Down, ContactPhase::Up] {
+            let update = host.pointer_event(phase, PointerButton::Primary, point, vp, 2_000_000);
+            assert!(update.actions().iter().any(|action| matches!(action,
+                UiAction::Bubble { action: BubbleAction::Choose { id: bid, phase: emitted, .. } } if *bid == id && *emitted == phase)));
+            for action in update.actions() { session.dispatch(action.clone()).unwrap(); }
+        }
+        assert_eq!(session.state().brush.preset, brush);
     }
 
     #[test]
@@ -655,6 +784,36 @@ mod tests {
     }
 
     #[test]
+    fn disabled_controls_ring_at_visible_icon_does_not_cover_canvas() {
+        let vp = [1600.0, 1000.0];
+        let mut session = make_session();
+        let layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let prepared = PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap();
+        session.adopt_workspace(prepared).unwrap();
+        let _ = session.finish_workspace_startup();
+        let grab = session.state().workspace.layout.panels.iter().find_map(|cfg| {
+            let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+            let tile = tiles.iter().find(|t| t.control == ToolbarControl::ColorPicker)?;
+            Some(BubbleGrab::Tile { panel: cfg.id, tile: tile.id })
+        }).expect("color picker tile");
+        let id = spawn_bubble(&mut session, grab, [700.0, 450.0]);
+        session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Eyedropper }).unwrap();
+        let s0 = snap(&mut session, None, 1);
+        let view = &s0.bubbles.iter().find(|b| b.view.id == id).unwrap().view;
+        let ring = view.rings.iter().find(|r| !r.enabled).expect("picker disables a control ring");
+        let point = ring.arc.icon_point();
+        assert!(ring.arc.covers(point));
+        let center = s0.bubble_placements.iter().find(|b| b.id == id).unwrap().center;
+        let pos = [center[0] + point[0], center[1] + point[1]];
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(s0, 0);
+        host.build_scene(vp, 1.0, Some(true), 0);
+        assert!(host.hits().hit_test(pos).is_none_or(|(_, hit, _)| host.parts().bubble(*hit).is_none()));
+        host.pointer_hover(Some(pos), 1_000_000);
+        assert_ne!(host.desired_cursor(), ctk_scene::CursorIcon::Grab);
+    }
+
+    #[test]
     fn bubble_ring_captures_move_up_with_local_coords_double_clicks_reset_and_draws_ring_arc() {
         let vp = [1600.0, 1000.0];
         let mut session = make_session();
@@ -685,6 +844,33 @@ mod tests {
         let built = host.build_scene(vp, 1.0, Some(true), 0);
         assert!(built.scene.display_list.commands.iter().any(|c| matches!(*c, DrawCmd::GlassArc { .. })));
         assert!(built.scene.display_list.commands.iter().any(|c| matches!(*c, DrawCmd::RingArc { .. })));
+
+        let local_icon = arc.icon_point();
+        assert!(arc.covers(local_icon));
+        let icon_pos = [center[0] + local_icon[0], center[1] + local_icon[1]];
+        let (_, icon_hit, _) = host.hits().hit_test(icon_pos).expect("visible lead icon is a hit");
+        assert!(matches!(host.parts().bubble(*icon_hit), Some(super::BubblePart::Ring { id, ring_index: 0 }) if id == brush_id));
+        let tex = 0x1234_u64;
+        assert!(built.requested_brush_swatches.contains(&1));
+        assert!(host.set_brush_swatch(1, 1, tex, 32, 8));
+        let preview = host.build_scene(vp, 1.0, Some(true), 100);
+        assert!(preview.scene.display_list.commands.iter().any(|c| matches!(*c,
+            DrawCmd::Image { texture_id, rect, .. }
+            if texture_id == tex && rect.to_array() == [-16., 7., 32., 8.]
+        )), "idle brush bubble must use a real swatch texture receipt");
+        assert!(host.set_brush_swatch(2, 2, tex, 32, 8));
+        let evicted = host.build_scene(vp, 1.0, Some(true), 200);
+        assert!(evicted.requested_brush_swatches.contains(&1));
+        assert!(!evicted.scene.display_list.commands.iter().any(|c| matches!(*c,
+            DrawCmd::Image { texture_id, rect, .. }
+            if texture_id == tex && rect.to_array() == [-16., 7., 32., 8.]
+        )));
+        assert!(host.set_brush_swatch(1, 3, tex, 32, 8));
+        let restored = host.build_scene(vp, 1.0, Some(true), 300);
+        assert!(restored.scene.display_list.commands.iter().any(|c| matches!(*c,
+            DrawCmd::Image { texture_id, rect, .. }
+            if texture_id == tex && rect.to_array() == [-16., 7., 32., 8.]
+        )));
 
         let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, p_start, vp, 1_000_000);
         assert!(host.has_pointer_capture());

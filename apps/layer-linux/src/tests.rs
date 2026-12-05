@@ -8089,7 +8089,7 @@ fn native_hidden_tabs() {
                 phase,
                 position,
                 viewport,
-                tabs: vec![],
+                tabs: Default::default(),
             });
         }
         pump(150);

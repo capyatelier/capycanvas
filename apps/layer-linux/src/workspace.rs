@@ -817,7 +817,7 @@ impl DragTarget {
         phase: ContactPhase,
         position: [f32; 2],
         viewport: [f32; 2],
-        tabs: Vec<TabHit>,
+        tabs: std::sync::Arc<[TabHit]>,
     ) -> Option<UiAction> {
         Some(match self {
             Self::Header(_) | Self::Tear(_) | Self::Edge(..) | Self::DocumentTab(_) | Self::Window => return None,
@@ -3678,8 +3678,6 @@ impl Workspace {
                         .build());
                     header.append(&scroll);
                     let grip = tiles::grip(&self.localization().text(layer_ui::MessageId::DOCUMENTS_DELIVERY_DRAG_PANEL));
-                    grip.set_size_request(20, 24);
-                    grip.set_valign(gtk::Align::Center);
                     self.install_panel_drag(&header, DockItem::Group { group: group.id });
                     header.append(&crate::panel_tabs::strip_end(&grip));
                     self.install_context(&header, ContextTarget::Group { group: group.id });
@@ -4214,11 +4212,11 @@ impl Workspace {
         }
         let tabs = if matches!(target, DragTarget::Dock(_)) {
             if phase != ContactPhase::Move || self.publication.hits.borrow().is_none() {
-                *self.publication.hits.borrow_mut() = Some(self.tab_hits());
+                *self.publication.hits.borrow_mut() = Some(self.tab_hits().into());
             }
             self.publication.hits.borrow().clone().unwrap_or_default()
         } else {
-            Vec::new()
+            Default::default()
         };
         if phase == ContactPhase::Up && matches!(target, DragTarget::Dock(_)) {
             self.measure_panels();

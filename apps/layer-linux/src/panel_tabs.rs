@@ -447,6 +447,9 @@ pub(crate) fn hover(cr: &gtk::cairo::Context, tab: &gtk::graphene::Rect, corners
 }
 
 pub(crate) fn strip_end(child: &impl IsA<gtk::Widget>) -> gtk::Box {
+    let metrics = layer_ui::PANEL_CONTROL_METRICS;
+    child.set_size_request(metrics.tab_grip_width as i32, metrics.tab_grip_height as i32);
+    child.set_valign(gtk::Align::Center);
     let end = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     end.add_css_class("tab-strip-end");
     end.set_halign(gtk::Align::End);

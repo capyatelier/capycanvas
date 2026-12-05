@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ctk_scene::{
     FontFamilyKind, Size, TextAlign, TextMeasureRequest, TextMeasurer, TextRun, TextStyle,
@@ -15,11 +16,11 @@ use skrifa::color::{
     Brush, ColorGlyphCollection, ColorPainter, ColorPalettes, ColorStop, CompositeMode, Extend,
     Transform as ColrTransform,
 };
-use skrifa::instance::{LocationRef, Size as FontSize};
-use skrifa::outline::{DrawSettings, HintingInstance, HintingOptions, OutlinePen};
+use skrifa::instance::{LocationRef, NormalizedCoord, Size as FontSize};
+use skrifa::outline::{DrawSettings, HintingInstance, HintingOptions, OutlineGlyph, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider, OutlineGlyphCollection};
-use zeno::{Command, Format, Mask, Origin, Point as ZenoPoint, Scratch, Vector};
+use zeno::{Command, Format, Mask, Origin, Placement, Point as ZenoPoint, Scratch, Vector};
 
 const GLYPH_ATLAS_SIZE: u32 = 1024;
 const GLYPH_PADDING: u32 = 1;
@@ -114,8 +115,51 @@ impl OutlinePen for ZenoPen {
 
 struct InternedFont {
     data: FontData,
+    coords: Arc<[NormalizedCoord]>,
     has_colr: bool,
     has_bitmap: bool,
+}
+
+#[derive(Default)]
+struct FontInstances {
+    fonts: Vec<InternedFont>,
+    lookup: HashMap<FontKey, Vec<u32>>,
+}
+
+impl FontInstances {
+    fn intern(&mut self, font: &FontData, coords: impl Iterator<Item = NormalizedCoord> + Clone) -> u32 {
+        let key = FontKey { blob_id: font.data.id(), index: font.index };
+        if let Some(id) = self.lookup.get(&key).and_then(|ids| {
+            ids.iter().copied().find(|&id| self.fonts[id as usize].coords.iter().copied().eq(coords.clone()))
+        }) {
+            return id;
+        }
+        let (has_colr, has_bitmap) = FontRef::from_index(font.data.as_ref(), font.index)
+            .map(|fr| (fr.colr().is_ok(), !BitmapStrikes::new(&fr).is_empty()))
+            .unwrap_or((false, false));
+        let id = self.fonts.len() as u32;
+        self.fonts.push(InternedFont { data: font.clone(), coords: coords.collect::<Vec<_>>().into(), has_colr, has_bitmap });
+        self.lookup.entry(key).or_default().push(id);
+        id
+    }
+}
+
+fn rasterize_outline_mask(
+    outline: &OutlineGlyph<'_>, size: FontSize, location: LocationRef<'_>, hint: Option<&HintingInstance>,
+    subpixel_offset: f32, commands: &mut Vec<Command>, scratch: &mut Scratch,
+) -> Option<(Vec<u8>, Placement)> {
+    let mut pen = ZenoPen { commands: std::mem::take(commands) };
+    pen.commands.clear();
+    let drawn = match hint {
+        Some(instance) => outline.draw(DrawSettings::hinted(instance, false), &mut pen),
+        None => outline.draw(DrawSettings::unhinted(size, location), &mut pen),
+    };
+    *commands = pen.commands;
+    if drawn.is_err() || commands.is_empty() { return None; }
+    let (mask, placement) = Mask::with_scratch(commands.as_slice(), scratch)
+        .format(Format::Alpha).origin(Origin::TopLeft)
+        .offset(Vector::new(subpixel_offset, 0.0)).render();
+    (placement.width > 0 && placement.height > 0).then_some((mask, placement))
 }
 
 static TABULAR_NUMS_FEATURE: std::sync::LazyLock<[FontFeature; 1]> = std::sync::LazyLock::new(|| {
@@ -204,8 +248,7 @@ pub struct GlyphAtlas {
     shaper: TextShaper,
     zeno_scratch: Scratch,
     pen_commands: Vec<Command>,
-    fonts: Vec<InternedFont>,
-    font_lookup: HashMap<FontKey, u32>,
+    fonts: FontInstances,
     hinting_instances: HashMap<(u32, u32), Option<HintingInstance>>,
     glyphs: HashMap<GlyphCacheKey, CachedGlyph>,
     layouts: HashMap<TextCacheKey, ShapedText>,
@@ -242,8 +285,7 @@ impl GlyphAtlas {
             shaper: TextShaper::default(),
             zeno_scratch: Scratch::new(),
             pen_commands: Vec::with_capacity(64),
-            fonts: Vec::new(),
-            font_lookup: HashMap::new(),
+            fonts: FontInstances::default(),
             hinting_instances: HashMap::new(),
             glyphs: HashMap::new(),
             layouts: HashMap::new(),
@@ -318,7 +360,8 @@ impl GlyphAtlas {
         for line in layout.lines().take(max_lines) {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
-                let font_id = self.intern_font(glyph_run.run().font());
+                let run = glyph_run.run();
+                let font_id = self.fonts.intern(run.font(), run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(c.to_bits())));
                 let size_px = glyph_run.run().font_size();
                 for glyph in glyph_run.positioned_glyphs() {
                     if glyph.id > u16::MAX as u32
@@ -332,31 +375,6 @@ impl GlyphAtlas {
             }
         }
         ShapedText { glyphs }
-    }
-
-    fn intern_font(&mut self, font: &FontData) -> u32 {
-        let key = FontKey {
-            blob_id: font.data.id(),
-            index: font.index,
-        };
-        if let Some(&id) = self.font_lookup.get(&key) {
-            return id;
-        }
-        let (has_colr, has_bitmap) = FontRef::from_index(font.data.as_ref(), font.index)
-            .map(|fr| {
-                let colr = fr.colr().is_ok();
-                let bmp = !BitmapStrikes::new(&fr).is_empty();
-                (colr, bmp)
-            })
-            .unwrap_or((false, false));
-        let id = self.fonts.len() as u32;
-        self.fonts.push(InternedFont {
-            data: font.clone(),
-            has_colr,
-            has_bitmap,
-        });
-        self.font_lookup.insert(key, id);
-        id
     }
 
     pub(crate) fn rasterize_glyph(
@@ -384,15 +402,17 @@ impl GlyphAtlas {
             return Some(cached);
         }
 
-        let interned = self.fonts.get(font_id as usize)?;
+        let interned = self.fonts.fonts.get(font_id as usize)?;
         let font_data = interned.data.clone();
+        let coords = interned.coords.clone();
+        let location = LocationRef::new(&coords);
         let has_colr = interned.has_colr;
         let has_bitmap = interned.has_bitmap;
         let font_ref = FontRef::from_index(font_data.data.as_ref(), font_data.index).ok()?;
         let gid = GlyphId::from(glyph_id);
 
         let entry = (if has_colr {
-            self.try_rasterize_colr(queue, &font_ref, gid, size_px)
+            self.try_rasterize_colr(queue, &font_ref, gid, size_px, location)
         } else {
             None
         })
@@ -411,7 +431,7 @@ impl GlyphAtlas {
                 &font_ref,
                 gid,
                 size_px,
-                sub_q as f32 * 0.25,
+                sub_q as f32 * 0.25, location,
             )
         })
         .unwrap_or(CachedGlyph {
@@ -441,6 +461,7 @@ impl GlyphAtlas {
         gid: GlyphId,
         size_px: f32,
         subpixel_offset: f32,
+        location: LocationRef<'_>,
     ) -> Option<CachedGlyph> {
         let outlines = font_ref.outline_glyphs();
         let outline = outlines.get(gid)?;
@@ -456,37 +477,14 @@ impl GlyphAtlas {
                 HintingInstance::new(
                     &outlines,
                     FontSize::new(size_q as f32 * 0.25),
-                    LocationRef::default(),
+                    location,
                     HintingOptions::default(),
                 )
                 .ok()
             });
 
-        let mut pen = ZenoPen {
-            commands: std::mem::take(&mut self.pen_commands),
-        };
-        pen.commands.clear();
-        let drawn = match hinted.as_ref() {
-            Some(instance) => outline.draw(DrawSettings::hinted(instance, false), &mut pen),
-            None => outline.draw(DrawSettings::unhinted(size, LocationRef::default()), &mut pen),
-        };
-        let commands = pen.commands;
-        if drawn.is_err() || commands.is_empty() {
-            self.pen_commands = commands;
-            return None;
-        }
-
-        let (mask, placement) = Mask::with_scratch(&commands, &mut self.zeno_scratch)
-            .format(Format::Alpha)
-            .origin(Origin::TopLeft)
-            .offset(Vector::new(subpixel_offset, 0.0))
-            .render();
-        self.pen_commands = commands;
-
-        if placement.width == 0 || placement.height == 0 {
-            return None;
-        }
-
+        let (mask, placement) = rasterize_outline_mask(&outline, size, location, hinted.as_ref(),
+            subpixel_offset, &mut self.pen_commands, &mut self.zeno_scratch)?;
         let uv = self.upload_alpha(queue, placement.width, placement.height, &mask)?;
         Some(CachedGlyph {
             uv,
@@ -571,6 +569,7 @@ impl GlyphAtlas {
         font_ref: &FontRef<'_>,
         gid: GlyphId,
         size_px: f32,
+        location: LocationRef<'_>,
     ) -> Option<CachedGlyph> {
         let color_glyphs = ColorGlyphCollection::new(font_ref);
         let color_glyph = color_glyphs.get(gid)?;
@@ -589,7 +588,7 @@ impl GlyphAtlas {
             .unwrap_or_default();
 
         let (min_x, min_y, width, height) = if let Some(bb) =
-            color_glyph.bounding_box(LocationRef::default(), FontSize::new(size_px))
+            color_glyph.bounding_box(location, FontSize::new(size_px))
         {
             let x0 = bb.x_min.floor() as i32;
             let y0 = (-bb.y_max).floor() as i32;
@@ -607,6 +606,7 @@ impl GlyphAtlas {
         let mut painter = ColrCanvas::new(
             &outlines,
             &palette,
+            location,
             scale,
             min_x,
             min_y,
@@ -614,7 +614,7 @@ impl GlyphAtlas {
             height,
             &mut self.zeno_scratch,
         );
-        if color_glyph.paint(LocationRef::default(), &mut painter).is_err() {
+        if color_glyph.paint(location, &mut painter).is_err() {
             return None;
         }
         let rgba = painter.finish();
@@ -840,6 +840,7 @@ fn resize_bilinear<const CH: usize>(src: &[u8], src_w: u32, src_h: u32, dst_w: u
 struct ColrCanvas<'a> {
     outlines: &'a OutlineGlyphCollection<'a>,
     palette: &'a [[u8; 4]],
+    location: LocationRef<'a>,
     width: u32,
     height: u32,
     scratch: &'a mut Scratch,
@@ -854,6 +855,7 @@ impl<'a> ColrCanvas<'a> {
     fn new(
         outlines: &'a OutlineGlyphCollection<'a>,
         palette: &'a [[u8; 4]],
+        location: LocationRef<'a>,
         scale: f32,
         min_x: f32,
         min_y: f32,
@@ -866,6 +868,7 @@ impl<'a> ColrCanvas<'a> {
         Self {
             outlines,
             palette,
+            location,
             width,
             height,
             scratch,
@@ -975,7 +978,7 @@ impl<'a> ColrCanvas<'a> {
         };
         if outline
             .draw(
-                DrawSettings::unhinted(FontSize::unscaled(), LocationRef::default()),
+                DrawSettings::unhinted(FontSize::unscaled(), self.location),
                 &mut pen,
             )
             .is_err()
@@ -1214,5 +1217,64 @@ impl ColorPainter for ColrCanvas<'_> {
             dst[i + 3] = ((sa + da * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
         }
         self.current = dst;
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    fn shaped_face(shaper: &mut TextShaper, weight: f32) -> Option<(FontData, Vec<NormalizedCoord>, GlyphId)> {
+        let layout = shaper.layout("M", TextStyle::new(11.0 * 96.0 / 72.0).with_weight(weight), 1.0, TextAlign::Start, None);
+        let run = layout.lines().next()?.runs().next()?;
+        let glyph = run.clusters().flat_map(|c| c.glyphs()).find(|g| g.id != 0)?;
+        let coords = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(c.to_bits())).collect();
+        Some((run.font().clone(), coords, GlyphId::from(glyph.id)))
+    }
+
+    #[test]
+    fn variable_font_instances_keep_shaped_weights_in_hinted_and_unhinted_masks() {
+        let mut shaper = TextShaper::default();
+        let (font, _, _) = shaped_face(&mut shaper, 400.0).expect("system font for instance cache");
+        let mut instances = FontInstances::default();
+        let default = instances.intern(&font, std::iter::once(NormalizedCoord::ZERO));
+        let heavy = instances.intern(&font, std::iter::once(NormalizedCoord::from_f32(0.5)));
+        assert_ne!(heavy, default);
+        assert_eq!(heavy, instances.intern(&font, std::iter::once(NormalizedCoord::from_f32(0.5))));
+        let adwaita_installed = shaper.font_cx.collection.family_id("Adwaita Sans").is_some();
+        let pair = ["Adwaita Sans", "Segoe UI Variable", "Roboto Flex", "Noto Sans", "Inter"].into_iter().find_map(|family| {
+            let id = shaper.font_cx.collection.family_id(family)?;
+            shaper.font_cx.collection.set_generic_families(GenericFamily::SansSerif, std::iter::once(id));
+            let (regular, rc, rg) = shaped_face(&mut shaper, 400.0)?;
+            let (bold, bc, bg) = shaped_face(&mut shaper, 700.0)?;
+            (regular.data.id() == bold.data.id() && regular.index == bold.index && rg == bg && rc != bc)
+                .then_some((regular, rc, bc, rg))
+        });
+        assert!(pair.is_some() || !adwaita_installed, "installed GTK UI font must exercise variable masks");
+        let Some((font, rc, bc, glyph)) = pair else { return };
+        let regular_id = instances.intern(&font, rc.iter().copied());
+        let bold_id = instances.intern(&font, bc.iter().copied());
+        assert_ne!(regular_id, bold_id);
+        assert_eq!(regular_id, instances.intern(&font, rc.iter().copied()));
+        assert_eq!(bold_id, instances.intern(&font, bc.iter().copied()));
+
+        let font = FontRef::from_index(font.data.as_ref(), font.index).unwrap();
+        let outlines = font.outline_glyphs();
+        let outline = outlines.get(glyph).unwrap();
+        let size = FontSize::new(11.0 * 96.0 / 72.0);
+        let mut commands = Vec::new();
+        let mut scratch = Scratch::new();
+        for hinted in [false, true] {
+            let mut draw = |coords: &[NormalizedCoord]| {
+                let location = LocationRef::new(coords);
+                let hints = hinted.then(|| HintingInstance::new(&outlines, size, location, HintingOptions::default()).unwrap());
+                rasterize_outline_mask(&outline, size, location, hints.as_ref(), 0.0, &mut commands, &mut scratch).unwrap().0
+            };
+            let regular = draw(&rc);
+            let bold = draw(&bc);
+            assert_ne!(regular, bold);
+            let coverage = |mask: &[u8]| mask.iter().map(|v| u64::from(*v)).sum::<u64>();
+            assert!(coverage(&bold) > coverage(&regular));
+        }
     }
 }

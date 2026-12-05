@@ -373,8 +373,6 @@ pub struct CapyMetrics {
     pub grip_dot_radius: f32,
     pub grip_dot_spacing: f32,
     pub grip_dot_alpha: f32,
-    pub divider_hit_thickness: f32,
-    pub divider_hit_min_length: f32,
     pub dirty_expand_pad: f32,
     pub pad_drawer: f32,
     pub icon_bubble: f32,
@@ -476,8 +474,6 @@ impl CapyMetrics {
             grip_dot_radius: 1.5,
             grip_dot_spacing: 5.0,
             grip_dot_alpha: 0.45,
-            divider_hit_thickness: 10.0,
-            divider_hit_min_length: 12.0,
             dirty_expand_pad: 4.0,
             pad_drawer: m.inset,
             icon_bubble: 22.0,
@@ -1130,8 +1126,10 @@ impl TabBarCatalog for CapyTheme {
             CapyTabBar::Dock => {
                 s.tab_fill = if sel {
                     c.surface
+                } else if state.contains(Interaction::HOVER) && !state.contains(Interaction::DISABLED) {
+                    c.text.with_alpha(0.08)
                 } else {
-                    self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)
+                    Color::TRANSPARENT
                 };
                 s.text_color = c.text;
                 s.icon_color = c.text;
@@ -1337,7 +1335,7 @@ impl SurfaceCatalog for CapyTheme {
                 s.radius = 0.0;
             }
             CapySurface::BubbleFaceSelected => {
-                s.tint = c.selection;
+                s.tint = alpha_over(c.surface, c.selection, c.selection.0[3]);
                 s.border = if self.high_contrast {
                     Border::new(c.accent, m.border.thumb)
                 } else {
@@ -1345,7 +1343,6 @@ impl SurfaceCatalog for CapyTheme {
                 };
             }
             CapySurface::BubbleHalo => {
-                s.tint = c.surface_strip;
                 s.shadow = NO_SHADOW;
             }
             CapySurface::BubbleReadout => {

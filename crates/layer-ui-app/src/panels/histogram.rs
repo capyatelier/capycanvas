@@ -62,9 +62,9 @@ impl PanelModule for HistogramPanel {
         let footer_need = m.spacing.sm * 2.0 + FOOTER_LOG_RESERVE + m.control_height + pad;
         let chart_r = Rect::new(content.x, y, inner_w, (body.max_y() - y - footer_need).clamp(CHART_MIN_HEIGHT, CHART_MAX_HEIGHT));
         if waveform {
-            let tex = crate::host::waveform_cache_key(ctx.snapshot, ctx.theme.palette.dark).and_then(|rev| {
-                if ctx.shared.waveform_texture.is_none_or(|(r, ..)| r != rev) { *ctx.requested_waveform = Some(rev); }
-                ctx.shared.waveform_texture.filter(|(r, ..)| *r == rev).map(|(_, tex_id, ..)| tex_id)
+            *ctx.waveform_request = ctx.snapshot.waveform_request(ctx.theme.palette.dark);
+            let tex = ctx.waveform_request.as_ref().and_then(|source| {
+                ctx.shared.waveform_texture.filter(|(rev, ..)| *rev == source.revision).map(|(_, tex, ..)| tex)
             });
             paint_waveform_chart(&mut ctx.paint, ctx.theme, chart_r, tex, &view.axis);
         } else {

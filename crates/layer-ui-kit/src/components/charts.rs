@@ -317,6 +317,20 @@ pub fn paint_color_wheel_markers<T, O>(
     paint_color_marker(ctx, theme, [wheel_r.x + fp[0], wheel_r.y + fp[1]], mr, [def_lin[0], def_lin[1], def_lin[2], 1.0], headroom, rendition);
 }
 
+pub fn paint_color_wheel<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
+    colors: &layer_ui::ColorState, headroom: f32, rendition: SdrRendition,
+) {
+    let hue = colors.wheel_components()[0];
+    let shape = match colors.shape { ColorShape::Circle => 0., ColorShape::Square => 1., ColorShape::Triangle => 2. };
+    let ok = layer_ui::okhsv_hue_parameters(colors.rgb_space(), hue);
+    let gain = if headroom > 0. { colors.hdr_intensity().exp2() } else { 1. };
+    paint_color_wheel_cmd(ctx, rect, [hue, shape, gain, headroom, ok[0], ok[1], ok[2], ok[3], rendition.exposure, rendition.headroom, 1., 0.]);
+    let def = colors.definition();
+    let linear = def.linear_in(layer_core::color::RgbSpace::Srgb).unwrap_or(def.rgba);
+    paint_color_wheel_markers(ctx, theme, rect, colors, hue, linear, headroom, rendition);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_color_hdr_arc_overlay<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
@@ -1336,6 +1350,8 @@ pub fn paint_adjustment_item_row<T, O>(
     icon: &str,
     label: &str,
     state: Interaction,
+    texture: Option<u64>,
+    animated: bool,
 ) -> (Rect, Rect, Rect) {
     let c = &theme.palette;
     let m = &theme.metrics;
@@ -1362,6 +1378,12 @@ pub fn paint_adjustment_item_row<T, O>(
         .fill(c.surface_subtle)
         .border(Border::new(c.border, m.border.thin))
         .finish();
+    if let Some(texture) = texture {
+        ctx.declare(prev_r)
+            .radius(m.radius.input)
+            .image(texture, [0.0, 0.0, 1.0, 1.0], Color::WHITE)
+            .finish();
+    }
     let row_y = prev_r.max_y() + m.spacing.xs;
     let row_h = (rect.max_y() - row_y - m.spacing.xs).max(12.0);
     let icon_sz = m.icon.sm;
@@ -1371,7 +1393,12 @@ pub fn paint_adjustment_item_row<T, O>(
         .icon_id(IconId::intern(icon), ink, Some(icon_sz))
         .finish();
     let tx = icon_r.max_x() + m.spacing.sm;
-    let text_r = Rect::new(tx, row_y, (rect.max_x() - tx - m.spacing.sm).max(0.0), row_h);
+    let trailing = if animated { icon_sz + m.spacing.sm } else { 0.0 };
+    if animated {
+        let mark = Rect::new(rect.max_x() - m.spacing.sm - icon_sz, icon_r.y, icon_sz, icon_sz);
+        ctx.declare(mark).icon("layer-animation-symbolic", ink, Some(icon_sz)).finish();
+    }
+    let text_r = Rect::new(tx, row_y, (rect.max_x() - tx - m.spacing.sm - trailing).max(0.0), row_h);
     ctx.declare(text_r)
         .text(label, m.typography.label, ink, TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis)

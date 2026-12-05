@@ -559,6 +559,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn refresh_file_state(&mut self) {
         self.state.document_file.revision = self.engine.document().revision;
         self.state.document_file.modified = self.files_modified();
+        if let Some(tab) = self.state.tabs.iter_mut().find(|tab| tab.active) {
+            tab.modified = self.state.document_file.modified;
+        }
         self.state.document_file.busy = self.files.pending.is_some();
     }
     fn files_modified(&mut self) -> bool {

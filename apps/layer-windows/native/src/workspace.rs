@@ -633,7 +633,7 @@ mod tests {
             phase,
             position,
             viewport: [986., 658.],
-            tabs: tabs.clone(),
+            tabs: tabs.as_slice().into(),
         };
         let down: crate::actions::Action = serde_json::from_value(json!({
             "windows_tab_drag":{"tabs":tabs,"clip":clip},

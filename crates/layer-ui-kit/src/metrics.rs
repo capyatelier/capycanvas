@@ -66,7 +66,6 @@ pub mod header {
     pub const WINDOW_CONTROL_ICON_LARGE: f32 = 24.0;
     pub const FALLBACK_MIN_WIDTH: f32 = 64.0;
     pub const WORKSPACE_ITEM_PAD: f32 = 18.0;
-    pub const WORKSPACE_ITEM_MIN_WIDTH: f32 = 48.0;
     pub const WORKSPACE_ITEM_MAX_WIDTH: f32 = 130.0;
     pub const MENU_BAR_MIN_ITEM_WIDTH: f32 = 24.0;
     pub const WORKSPACE_TITLE_INSET: f32 = 12.0;

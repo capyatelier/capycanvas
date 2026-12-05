@@ -1185,17 +1185,18 @@ fn cached_shadow_matches_analytical_across_panels_pills_and_rails() {
         radii: [f32; 4],
         blur: f32,
         offset: [f32; 2],
+        scale: f32,
     }
     let cases = [
-        ShadowCase { extent: [320, 320], rect: Rect::new(40.0, 40.0, 180.0, 180.0), radii: [18.0; 4], blur: 8.0, offset: [0.0, 2.0] },
-        ShadowCase { extent: [320, 128], rect: Rect::new(32.0, 32.0, 200.0, 36.0), radii: [18.0; 4], blur: 8.0, offset: [0.0, 2.0] },
-        ShadowCase { extent: [128, 320], rect: Rect::new(32.0, 32.0, 36.0, 200.0), radii: [18.0; 4], blur: 8.0, offset: [0.0, 2.0] },
-        ShadowCase { extent: [128, 128], rect: Rect::new(40.0, 40.0, 36.0, 36.0), radii: [18.0; 4], blur: 8.0, offset: [0.0, 2.0] },
+        ShadowCase { scale: 1.0, extent: [320, 320], rect: Rect::new(40.0, 40.0, 180.0, 180.0), radii: [18.0; 4], blur: 8.0, offset: [0.0; 2] },
+        ShadowCase { scale: 2.0, extent: [320, 320], rect: Rect::new(40.0, 40.0, 180.0, 180.0), radii: [18.0; 4], blur: 8.0, offset: [0.0, 2.0] },
+        ShadowCase { scale: 2.0, extent: [320, 128], rect: Rect::new(32.0, 32.0, 200.0, 36.0), radii: [18.0; 4], blur: 8.0, offset: [0.0, 2.0] },
+        ShadowCase { scale: 2.0, extent: [128, 320], rect: Rect::new(32.0, 32.0, 36.0, 200.0), radii: [18.0; 4], blur: 8.0, offset: [0.0, 2.0] },
+        ShadowCase { scale: 2.0, extent: [128, 128], rect: Rect::new(40.0, 40.0, 36.0, 36.0), radii: [18.0; 4], blur: 8.0, offset: [0.0, 2.0] },
     ];
 
-    for ShadowCase { extent, rect, radii, blur, offset } in cases {
-        let scale = 2.0_f32;
-        let phys_extent = [extent[0] * 2, extent[1] * 2];
+    for ShadowCase { extent, rect, radii, blur, offset, scale } in cases {
+        let phys_extent = extent.map(|n| (n as f32 * scale) as u32);
         let (tex, view) = create_target(&device, phys_extent);
         let renderer = UiRenderer::new(
             &device,
@@ -1249,7 +1250,6 @@ fn cached_shadow_matches_analytical_across_panels_pills_and_rails() {
         ];
         let r_px = radii.map(|v| v * scale);
         let blur_px = blur * scale;
-        let inv_denom = 1.0 / (0.5 * blur_px * blur_px);
 
         let mut max_err = 0i32;
         let mut lit = 0usize;
@@ -1258,14 +1258,32 @@ fn cached_shadow_matches_analytical_across_panels_pills_and_rails() {
                 let pt = [x as f32 + 0.5, y as f32 + 0.5];
                 let panel_d = squircle_sdf_cpu(pt, b, r_px);
                 let mask = 1.0 - (0.5 - panel_d).clamp(0.0, 1.0);
-                let shadow_d = squircle_sdf_cpu(pt, sb, r_px).max(0.0);
-                let falloff = (-(shadow_d * shadow_d) * inv_denom).exp();
+                let z = 2.0 * squircle_sdf_cpu(pt, sb, r_px) / blur_px;
+                let t = 1.0 / (1.0 + 0.2316419 * z.abs());
+                let tail = 0.39894228 * (-0.5 * z * z).exp() * t
+                    * (0.31938153 + t * (-0.35656378 + t * (1.7814779 + t * (-1.821256 + 1.3302744 * t))));
+                let falloff = if z < 0.0 { 1.0 - tail } else { tail };
                 let expected = (alpha * falloff * mask * 255.0).round() as i32;
                 let actual = i32::from(px[((y * phys_extent[0] + x) * 4 + 3) as usize]);
                 if actual > 0 {
                     lit += 1;
                 }
                 max_err = max_err.max((actual - expected).abs());
+            }
+        }
+        if scale == 1.0 {
+            let alpha_at = |x, y| px_at(&px, phys_extent[0], x, y)[3];
+            for (i, expected) in [18_u8, 14, 11, 8, 5, 3].into_iter().enumerate() {
+                let i = i as u32;
+                for actual in [alpha_at(39 - i, 130), alpha_at(220 + i, 130),
+                               alpha_at(130, 39 - i), alpha_at(130, 220 + i)] {
+                    assert!(actual.abs_diff(expected) <= 1, "blur profile at {i}: {actual} != {expected}");
+                }
+            }
+            let corner = alpha_at(39, 39);
+            assert!(corner > 0 && corner < alpha_at(39, 130));
+            for actual in [alpha_at(220, 39), alpha_at(39, 220), alpha_at(220, 220)] {
+                assert!(actual.abs_diff(corner) <= 1, "asymmetric corner: {actual} != {corner}");
             }
         }
         assert!(lit > 500, "cached shadow produced too few lit pixels for {rect:?}");
@@ -2440,7 +2458,7 @@ fn shadow_spread_expands_and_cutout_masks_joined_surface() {
 
     let right_spread = px_at(&spread_px, extent[0], 116, 80)[3];
     let right_cutout = px_at(&cutout_px, extent[0], 116, 80)[3];
-    assert!(right_spread > 180, "expected spread shadow on right edge: {right_spread}");
+    assert!((177..=181).contains(&right_spread), "expected spread shadow on right edge: {right_spread}");
     assert_eq!(right_cutout, 0, "cutout failed to mask joined surface: {right_cutout}");
 }
 

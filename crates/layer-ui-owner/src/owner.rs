@@ -1,9 +1,13 @@
 use crate::capy_app::{
     CapyChrome, CapySharedState as SharedState, CapyUiEvent, CapyUiMsg as UiMsg, HostServices,
-    LaunchProbeInfo, PublishedBackdropSource, brush_swatch_key,
-    brush_swatch_pool, key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key,
-    layer_thumb_pool, to_backdrop_regions, undo_redo_shortcut, waveform_key, waveform_pool,
+    LaunchProbeInfo, PublishedBackdropSource, key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key,
+    layer_thumb_pool, to_backdrop_regions, undo_redo_shortcut,
 };
+#[cfg(test)]
+use crate::capy_app::{brush_stamp_pool, brush_swatch_key};
+use crate::brush_textures::{BrushPreviewUpload, BrushTextureUploads};
+use crate::filter_previews::FilterPreviewUpload;
+use crate::pixel_work::PixelWorker;
 use crate::owner_state::{
     GesturePhase, OwnerMsg, OwnerQuery, StatusInterest, dark_theme_override_from_env,
 };
@@ -426,6 +430,7 @@ impl ThumbnailUploadQueue {
 
     fn send_or_defer_upload(&mut self, comp_tx: &CompSender, msg: CompMsg, active_stroke: bool) {
         if !active_stroke {
+            self.flush_deferred_uploads(comp_tx, false);
             let _ = comp_tx.send(msg);
             return;
         }
@@ -476,6 +481,7 @@ struct OwnerRuntime {
     status_activity: mpsc::Sender<StatusInterest>,
     status_live_ink: bool,
     pending_system_status: Option<layer_ui_app::SystemStatus>,
+    pending_window_control_order: Option<ctk::WindowControlOrder>,
     session: UiSession<RenderWorker>,
     workspaces: Option<WorkspaceController<StoreWorker>>,
     workspace_wake_pending: Arc<AtomicBool>,
@@ -508,10 +514,12 @@ struct OwnerRuntime {
     batch_force_notify: bool,
     batch_accepted_ns: u64,
     thumbnails: ThumbnailUploadQueue,
-    brush_swatch_known: HashMap<u32, u64>,
-    pending_brush_swatches: Vec<u32>,
-    pending_waveform: bool,
-    last_waveform_key: Option<u64>,
+    pending_brush_swatches: Vec<(u32, Option<u64>)>,
+    brush_preview: BrushPreviewUpload,
+    brush_textures: BrushTextureUploads,
+    filter_previews: FilterPreviewUpload,
+    pixel_work: PixelWorker,
+    waveform: crate::waveform::WaveformUpload,
     measurement_generation: u64,
     last_measure_style: Option<(i32, bool)>,
     last_panel_batch: Option<layer_ui::PanelMeasurementBatch>,
@@ -528,9 +536,6 @@ struct OwnerRuntime {
 }
 
 struct OwnerTab<R: CanvasRenderer> {
-    title: String,
-    width: u32,
-    height: u32,
     parked: Option<Box<UiSession<R>>>,
 }
 
@@ -544,16 +549,8 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
     fn new(session: &UiSession<R>) -> Self {
         let tabs = layer_ui::DocumentTabs::default();
         let mut entries = HashMap::new();
-        if let Some(tab) = session.state().tabs.first().cloned() {
-            entries.insert(
-                tabs.selected(),
-                OwnerTab {
-                    title: tab.title,
-                    width: tab.width,
-                    height: tab.height,
-                    parked: None,
-                },
-            );
+        if !session.state().tabs.is_empty() {
+            entries.insert(tabs.selected(), OwnerTab { parked: None });
         }
         Self {
             tabs,
@@ -570,48 +567,61 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
         self.tabs.selected()
     }
 
-    fn selector_menu(&self, active: &UiSession<R>) -> layer_ui::ContextMenu {
-        let labels: Vec<_> = self.order().iter().filter_map(|&id| {
-            let session = if id == self.selected() { active } else { self.entries.get(&id)?.parked.as_deref()? };
-            Some(layer_ui::DocumentTabLabel::new(id, &session.state().document_file, active.localization()))
-        }).collect();
-        layer_ui::DrawingSelector::new(
-            &labels, self.selected(), &active.command(layer_ui::CommandId::NewDocument), active.localization(),
-        ).context_menu()
+    fn session_for<'a>(&'a self, active: &'a UiSession<R>, id: u64) -> Option<&'a UiSession<R>> {
+        if id == self.selected() { Some(active) } else { self.entries.get(&id)?.parked.as_deref() }
     }
 
-    fn sync_snapshot(&mut self, session: &UiSession<R>, snap: &mut UiSnapshot) {
-        let selected = self.tabs.selected();
-        if let Some(active) = self.entries.get_mut(&selected) {
-            if let Some(current) = session.state().tabs.first() {
-                if active.title != current.title { active.title.clone_from(&current.title); }
-                active.width = current.width;
-                active.height = current.height;
-            }
-        }
-        let same_tabs = self.tabs.order().len() == snap.document.tabs.len()
-            && self.tabs.order().iter().zip(&snap.document.tabs).all(|(&id, prior)| {
-                self.entries.get(&id).is_some_and(|tab| prior.id.parse::<u64>().ok() == Some(id)
-                    && prior.title == tab.title && prior.width == tab.width && prior.height == tab.height
-                    && prior.active == (id == selected))
-            });
-        if !same_tabs && !self.tabs.order().is_empty() {
-            let tabs = self
-                .tabs
-                .order()
-                .iter()
-                .filter_map(|&id| {
-                    let tab = self.entries.get(&id)?;
-                    Some(layer_ui::DocumentTab {
-                        id: id.to_string(),
-                        title: tab.title.clone(),
-                        width: tab.width,
-                        height: tab.height,
-                        active: id == selected,
-                    })
+    fn sync_snapshot(&self, session: &UiSession<R>, snap: &mut UiSnapshot, previous: Option<&UiSnapshot>) {
+        let selected = self.selected();
+        let state = session.state();
+        let same_tabs = previous.is_some_and(|previous| {
+            self.order().len() == previous.document.tabs.len()
+                && self.order().iter().zip(&previous.document.tabs).all(|(&id, prior)| {
+                    self.session_for(session, id).is_some_and(|drawing| drawing.state().tabs.first().is_some_and(|tab| {
+                        prior.id.parse::<u64>().ok() == Some(id) && prior.width == tab.width && prior.height == tab.height
+                            && prior.active == (id == selected) && prior.modified == drawing.state().document_file.modified
+                    }))
                 })
-                .collect();
+        });
+        let same_labels = previous.is_some_and(|previous| {
+            let old = &previous.document.document_file;
+            let file = &state.document_file;
+            old.title() == file.title() && old.recovered == file.recovered
+                && old.location.is_none() == file.location.is_none() && old.unsaved_name.is_none() == file.unsaved_name.is_none()
+                && Arc::ptr_eq(&previous.settings.localization, &snap.settings.localization)
+        });
+        let same_new_command = previous.is_some_and(|previous| {
+            let command = |snapshot: &UiSnapshot| snapshot.commands.iter().position(|c| c.id == layer_ui::CommandId::NewDocument);
+            command(previous).and_then(|index| previous.commands.get(index))
+                == command(snap).and_then(|index| snap.commands.get(index))
+        });
+        if same_tabs && same_labels && same_new_command && snap.drawing_selector_menu.is_some() {
+            let previous = previous.unwrap();
+            if snap.document.tabs != previous.document.tabs {
+                Arc::make_mut(&mut snap.document).tabs.clone_from(&previous.document.tabs);
+            }
+            return;
+        }
+        let mut tabs = Vec::with_capacity(self.order().len());
+        let labels: Vec<_> = self.order().iter().filter_map(|&id| {
+            let drawing = self.session_for(session, id)?.state();
+            let tab = drawing.tabs.first()?;
+            let label = layer_ui::DocumentTabLabel::new(id, &drawing.document_file, session.localization());
+            tabs.push(layer_ui::DocumentTab {
+                id: id.to_string(), active: id == selected,
+                title: if self.order().len() == 1 { tab.title.clone() } else { label.title.clone() },
+                modified: label.modified, width: tab.width, height: tab.height,
+            });
+            Some(label)
+        }).collect();
+        if snap.document.tabs != tabs {
             Arc::make_mut(&mut snap.document).tabs = tabs;
+        }
+        let menu = layer_ui::DrawingSelector::new(
+            &labels, selected, &session.command(layer_ui::CommandId::NewDocument), session.localization(),
+        ).context_menu();
+        if snap.drawing_selector_menu.as_deref() != Some(&menu) {
+            snap.drawing_selector_menu = Some(Arc::new(menu));
         }
     }
 
@@ -619,15 +629,8 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
         &mut self,
         active: &mut UiSession<R>,
         incoming: UiSession<R>,
-        canvas_size: [u32; 2],
         startup_drawing: bool,
     ) {
-        let title = incoming
-            .state()
-            .tabs
-            .first()
-            .map(|t| t.title.clone())
-            .unwrap_or_default();
         let replace_current = startup_drawing
             || (self.startup_replaceable
                 && self.tabs.order().len() == 1
@@ -636,9 +639,6 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
             *active = incoming;
             let selected = self.tabs.selected();
             if let Some(tab) = self.entries.get_mut(&selected) {
-                tab.title = title;
-                tab.width = canvas_size[0];
-                tab.height = canvas_size[1];
                 tab.parked = None;
             }
             self.startup_replaceable = startup_drawing;
@@ -647,22 +647,12 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
             let _ = outgoing.park_document();
             let old_selected = self.tabs.selected();
             if let Some(tab) = self.entries.get_mut(&old_selected) {
-                if let Some(current) = outgoing.state().tabs.first() {
-                    tab.title = current.title.clone();
-                    tab.width = current.width;
-                    tab.height = current.height;
-                }
                 tab.parked = Some(Box::new(outgoing));
             }
             let new_id = self.tabs.add();
             self.entries.insert(
                 new_id,
-                OwnerTab {
-                    title,
-                    width: canvas_size[0],
-                    height: canvas_size[1],
-                    parked: None,
-                },
+                OwnerTab { parked: None },
             );
             self.startup_replaceable = false;
         }
@@ -713,11 +703,6 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
         let _ = outgoing.park_document();
         let old_selected = self.tabs.selected();
         if let Some(tab) = self.entries.get_mut(&old_selected) {
-            if let Some(current) = outgoing.state().tabs.first() {
-                tab.title = current.title.clone();
-                tab.width = current.width;
-                tab.height = current.height;
-            }
             tab.parked = Some(Box::new(outgoing));
         }
         let _ = self.tabs.select(target);
@@ -778,6 +763,52 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
         }
         true
     }
+}
+
+fn enqueue_brush_swatches(
+    pending: &mut Vec<(u32, Option<u64>)>,
+    requests: Vec<(u32, Option<u64>)>,
+) {
+    for (id, known) in requests {
+        if let Some(slot) = pending.iter_mut().find(|(existing, _)| *existing == id) {
+            slot.1 = known;
+        } else {
+            pending.push((id, known));
+        }
+    }
+}
+
+fn poll_brush_swatches_for<R: CanvasRenderer>(
+    session: &mut UiSession<R>,
+    pending: &mut Vec<(u32, Option<u64>)>,
+    uploads: &mut BrushTextureUploads,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let active_stroke = session.engine().has_active_stroke();
+    if active_stroke {
+        return;
+    }
+    let requests = std::mem::take(pending);
+    let mut still_pending = Vec::new();
+    for (id, known) in requests {
+        if uploads.swatch_pending(id) {
+            still_pending.push((id, known));
+            continue;
+        }
+        match session.brush_swatch(id, known) {
+            Ok(Some(stamp)) if stamp.pending => {
+                still_pending.push((id, known));
+            }
+            Ok(Some(stamp)) if !stamp.alpha.is_empty() && stamp.width > 0 && stamp.height > 0 => {
+                uploads.queue_swatch(id, stamp);
+            }
+            Ok(None) => still_pending.push((id, known)),
+            _ => {}
+        }
+    }
+    *pending = still_pending;
 }
 
 fn service_fullscreen_requests<R: CanvasRenderer>(session: &mut UiSession<R>, shell: &dyn ShellHandle) -> Result<u32, String> {
@@ -1144,27 +1175,14 @@ impl OwnerRuntime {
     }
 
     fn sync_tabs_snapshot(&mut self, snap: &mut UiSnapshot) {
-        self.drawing_tabs.sync_snapshot(&self.session, snap);
-        let prev_file = &self.snapshot.document.document_file;
-        let file = &snap.document.document_file;
-        fn new_command(snapshot: &UiSnapshot) -> Option<&layer_ui::CommandState> {
-            snapshot.commands.iter().find(|c| c.id == layer_ui::CommandId::NewDocument)
-        }
-        if snap.drawing_selector_menu.is_none()
-            || self.snapshot.document.tabs != snap.document.tabs
-            || prev_file.title() != file.title() || prev_file.modified != file.modified || prev_file.recovered != file.recovered
-            || prev_file.location.is_none() != file.location.is_none() || prev_file.unsaved_name.is_none() != file.unsaved_name.is_none()
-            || new_command(&self.snapshot) != new_command(snap)
-            || !Arc::ptr_eq(&self.snapshot.settings.localization, &snap.settings.localization)
-        {
-            let drawings = self.drawing_tabs.selector_menu(&self.session);
-            if snap.drawing_selector_menu.as_deref() != Some(&drawings) {
-                snap.drawing_selector_menu = Some(Arc::new(drawings));
-            }
-        }
+        self.drawing_tabs.sync_snapshot(&self.session, snap, Some(&self.snapshot));
         let menu = self.workspaces.as_ref().map(|workspace| &workspace.view.switcher_menu);
         if snap.workspace_switcher_menu.as_deref() != menu {
             snap.workspace_switcher_menu = menu.cloned().map(Arc::new);
+        }
+        let options = self.workspaces.as_ref().map(|workspace| &workspace.view.switcher_options);
+        if snap.workspace_switcher_options.as_deref() != options {
+            snap.workspace_switcher_options = options.cloned().map(Arc::new);
         }
     }
 
@@ -1275,6 +1293,9 @@ impl OwnerRuntime {
             return;
         }
         self.pending_regions &= !change.regions;
+        if change.regions & (layer_ui::regions::BRUSH | layer_ui::regions::DOCUMENT | layer_ui::regions::CAMERA | layer_ui::regions::SETTINGS) != 0 {
+            self.brush_preview.pending = self.brush_preview.enabled();
+        }
         let mut next = self
             .snapshot
             .publish_session(&mut self.session, change, self.action_seq);
@@ -1361,6 +1382,9 @@ impl OwnerRuntime {
         if !live && let Some(status) = self.pending_system_status.take() {
             let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::SystemStatus(status), Delivery::BeforeRender));
         }
+        if !live && let Some(order) = self.pending_window_control_order.take() {
+            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::WindowControlOrder(order), Delivery::BeforeRender));
+        }
     }
 
     fn sync_chrome_status(&mut self) {
@@ -1418,100 +1442,17 @@ impl OwnerRuntime {
         }
     }
 
-    fn request_brush_swatches(&mut self, ids: Vec<u32>) {
-        for id in ids {
-            if !self.pending_brush_swatches.contains(&id) {
-                self.pending_brush_swatches.push(id);
-            }
-        }
+    fn request_brush_swatches(&mut self, requests: Vec<(u32, Option<u64>)>) {
+        enqueue_brush_swatches(&mut self.pending_brush_swatches, requests);
         self.poll_brush_swatches();
     }
 
     fn poll_brush_swatches(&mut self) {
-        if self.pending_brush_swatches.is_empty() {
-            return;
-        }
-        let active_stroke = self.session.engine().has_active_stroke();
-        if active_stroke {
-            return;
-        }
-        let ids = std::mem::take(&mut self.pending_brush_swatches);
-        let mut still_pending = Vec::new();
-        for id in ids {
-            let known = self.brush_swatch_known.get(&id).copied();
-            match self.session.brush_swatch(id, known) {
-                Ok(Some(stamp)) if stamp.pending => {
-                    still_pending.push(id);
-                }
-                Ok(Some(stamp)) if !stamp.alpha.is_empty() && stamp.width > 0 && stamp.height > 0 => {
-                    self.brush_swatch_known.insert(id, stamp.request_id);
-                    let mut rgba = Vec::with_capacity(stamp.alpha.len() * 4);
-                    for a in stamp.alpha {
-                        rgba.extend_from_slice(&[a, a, a, a]);
-                    }
-                    self.thumbnails.send_or_defer_upload(
-                        &self.comp_tx,
-                        CompMsg::UploadTexture {
-                            key: brush_swatch_key(id, stamp.width, stamp.height, stamp.request_id),
-                            pool: brush_swatch_pool(),
-                            width: stamp.width,
-                            height: stamp.height,
-                            rgba,
-                        },
-                        active_stroke,
-                    );
-                }
-                Ok(None) => still_pending.push(id),
-                _ => {}
-            }
-        }
-        self.pending_brush_swatches = still_pending;
-    }
-
-    fn request_waveform(&mut self, _expected_key: u64) {
-        self.pending_waveform = true;
-        self.poll_waveform();
-    }
-
-    fn poll_waveform(&mut self) {
-        if !self.pending_waveform || self.session.engine().has_active_stroke() {
-            return;
-        }
-        let dark = self.resolved_dark();
-        let Some(key) = layer_ui_app::waveform_cache_key(&self.snapshot, dark) else {
-            self.pending_waveform = false;
-            return;
-        };
-        if self.last_waveform_key == Some(key) {
-            self.pending_waveform = false;
-            return;
-        }
-        let theme = if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light };
-        let colors = self
-            .snapshot
-            .settings
-            .settings
-            .palette(theme, self.snapshot.settings.platform, None)
-            .histogram_colors()
-            .map(|h| h.0);
-        if let Some(([w, h], rgba)) = self.snapshot.histograms.waveform.waveform_premultiplied_rgba(colors)
-            && w > 0
-            && h > 0
-        {
-            self.last_waveform_key = Some(key);
-            self.pending_waveform = false;
-            self.thumbnails.send_or_defer_upload(
-                &self.comp_tx,
-                CompMsg::UploadTexture {
-                    key: waveform_key(w, h, key),
-                    pool: waveform_pool(),
-                    width: w,
-                    height: h,
-                    rgba,
-                },
-                false,
-            );
-        }
+        poll_brush_swatches_for(
+            &mut self.session,
+            &mut self.pending_brush_swatches,
+            &mut self.brush_textures,
+        );
     }
 
     fn close_drawing_tab(
@@ -1661,16 +1602,8 @@ impl OwnerRuntime {
         {
             return surround;
         }
-        let surround = if dark == (self.snapshot.settings.theme == layer_ui::Theme::Dark) {
-            self.snapshot.settings.palette.surround_linear
-        } else {
-            let theme = if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light };
-            self.snapshot
-                .settings
-                .settings
-                .palette(theme, self.snapshot.settings.platform, None)
-                .surround_linear
-        };
+        let theme = if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light };
+        let surround = self.snapshot.settings.palette_for(theme).surround_linear;
         self.cached_surround = Some((Arc::clone(&self.snapshot.settings), dark, surround));
         surround
     }
@@ -2384,6 +2317,10 @@ impl OwnerRuntime {
 
     fn finish_active_session_swap(&mut self) -> Result<(), String> {
         self.last_chrome_presented = 0;
+        let now = self.now_ns();
+        self.filter_previews.reset(now);
+        self.brush_preview.invalidate();
+        self.brush_textures.reset_renderer();
         let _ = self.session.set_viewport(
             [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32],
             self.physical_extent(),
@@ -2456,7 +2393,7 @@ impl OwnerRuntime {
         session.renderer_mut().present_frames = true;
 
         self.drawing_tabs
-            .adopt_session(&mut self.session, session, canvas_size, startup_drawing);
+            .adopt_session(&mut self.session, session, startup_drawing);
         self.finish_active_session_swap()?;
         Ok(canvas_size)
     }
@@ -2827,6 +2764,7 @@ impl OwnerRuntime {
         let initial_snapshot = UiSnapshot::from_state(session.state(), initial_change, 0)
             .publish_session(&mut session, initial_change, 0);
         let drawing_tabs = DrawingTabStore::new(&session);
+        let pixel_work = PixelWorker::new()?;
         let mut rt = Self {
             parent: init.parent,
             surface_lease: init.surface_lease,
@@ -2870,10 +2808,12 @@ impl OwnerRuntime {
             batch_force_notify: false,
             batch_accepted_ns: 0,
             thumbnails: ThumbnailUploadQueue::new(),
-            brush_swatch_known: HashMap::new(),
             pending_brush_swatches: Vec::new(),
-            pending_waveform: false,
-            last_waveform_key: None,
+            brush_preview: BrushPreviewUpload::default(),
+            brush_textures: BrushTextureUploads::new(pixel_work.clone(), owner_tx.clone()),
+            filter_previews: FilterPreviewUpload::new(owner_tx.clone(), pixel_work.clone()),
+            pixel_work,
+            waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
             measurement_generation: 0,
             last_measure_style: None,
             last_panel_batch: None,
@@ -2885,6 +2825,7 @@ impl OwnerRuntime {
             status_activity: init.status_activity,
             status_live_ink: false,
             pending_system_status: None,
+            pending_window_control_order: None,
             navigator_overviews: Vec::new(),
             drawing_tabs,
             latency_trace,
@@ -3139,9 +3080,39 @@ impl OwnerLoopState {
                 self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
             }
             OwnerMsg::SystemStatus(status) => self.rt.pending_system_status = Some(status),
+            OwnerMsg::WindowControlOrder(order) => self.rt.pending_window_control_order = Some(order),
             OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),
             OwnerMsg::RequestBrushSwatches(ids) => self.rt.request_brush_swatches(ids),
-            OwnerMsg::RequestWaveform(rev) => self.rt.request_waveform(rev),
+            OwnerMsg::SetFilterPreviewDemand(demand) => {
+                let now = self.rt.now_ns();
+                self.rt.filter_previews.set_demand(demand, now);
+            }
+            OwnerMsg::DecodedFilterPreviews { revision, rows } => {
+                let now = self.rt.now_ns();
+                let active = self.rt.session.engine().has_active_stroke();
+                for msg in self.rt.filter_previews.decoded(revision, rows, now) {
+                    self.rt.thumbnails.send_or_defer_upload(&self.rt.comp_tx, msg, active);
+                }
+            }
+            OwnerMsg::SetBrushPreview(token) => {
+                self.rt.brush_preview.set_token(token);
+                self.rt.brush_textures.set_preview_token(token);
+            }
+            OwnerMsg::BrushPixelsReady(ready) => {
+                if let Some(msg) = self.rt.brush_textures.accept(ready) {
+                    if let CompMsg::UploadTexture { key, .. } = &msg {
+                        if key.namespace == crate::capy_app::BRUSH_SWATCH_NAMESPACE {
+                            for (id, known) in &mut self.rt.pending_brush_swatches {
+                                if u64::from(*id) == key.id { *known = Some(key.revision); }
+                            }
+                        }
+                    }
+                    let active = self.rt.session.engine().has_active_stroke();
+                    self.rt.thumbnails.send_or_defer_upload(&self.rt.comp_tx, msg, active);
+                }
+            }
+            OwnerMsg::SetWaveform(request) => self.rt.waveform.set(request),
+            OwnerMsg::WaveformPrepared { revision, pixels } => self.rt.waveform.prepared(revision, pixels),
             OwnerMsg::WorkspaceTick => {
                 if self.rt.tick_workspaces() {
                     *immediate_expedite = true;
@@ -3302,7 +3273,9 @@ impl ModelApp for OwnerLoopState {
         self.rt.sync_chrome_status();
         self.rt.sync_status_activity();
         self.rt.poll_brush_swatches();
-        self.rt.poll_waveform();
+        if let Some(upload) = self.rt.waveform.poll(!self.rt.session.engine().has_active_stroke(), &self.rt.pixel_work) {
+            let _ = self.rt.comp_tx.send(upload);
+        }
         self.rt.poll_layer_thumbnails();
         let pump_now = self.rt.now_ns();
         self.rt.pump_deferred_thumbnails(pump_now);
@@ -3416,13 +3389,17 @@ impl ModelApp for OwnerLoopState {
         if self.rt.close_state == WindowCloseState::AwaitingSessionCapture {
             self.rt.advance_window_close();
         }
+        self.rt.brush_preview.poll(&mut self.rt.session, &mut self.rt.brush_textures);
         self.rt.poll_brush_swatches();
         self.rt.poll_layer_thumbnails();
         let now_wait = self.rt.now_ns();
         self.rt.pump_deferred_thumbnails(now_wait);
         self.rt.flush_deferred_ui_snapshot();
         self.rt.sync_status_activity();
-        compute_owner_wait_deadline(&OwnerWaitInput {
+        let view_color = self.rt.session.engine().backend().view_color;
+        self.rt.filter_previews.observe_view_color(&mut self.rt.session, view_color, now_wait);
+        self.rt.filter_previews.poll(&mut self.rt.session, &self.rt.ui_tx, now_wait, period_ns);
+        let mut next = compute_owner_wait_deadline(&OwnerWaitInput {
             now_ns: now_wait,
             period_ns,
             timer_armed: self.pace.timer_armed,
@@ -3441,7 +3418,9 @@ impl ModelApp for OwnerLoopState {
             awaiting_launch_probe: self.rt.configured_geometry
                 && !self.rt.launch_probe_emitted
                 && self.rt.services.wants_launch_probe(),
-        })
+        });
+        if let Some(deadline) = self.rt.filter_previews.deadline() { next.at(deadline); }
+        next
     }
 
     fn shutdown(&mut self, inbox: &mut Inbox<OwnerMsg>) {
@@ -4418,7 +4397,7 @@ mod tests {
             title: "heavy-4k".into(),
             width: 3840,
             height: 2160,
-            active: true,
+            active: true, modified: false,
         };
         assert_eq!(
             format_window_title(std::slice::from_ref(&tab), false, "Capy Canvas"),
@@ -5253,6 +5232,247 @@ mod tests {
     }
 
     #[test]
+    fn brush_swatch_async_completion_and_lru_eviction_revisit_deliver_fresh_alpha() {
+        use ctk_runtime::ui::{AppEvent, CtkApp};
+        use layer_render::{BrushStampRequest, ReadbackImage};
+        use layer_ui::Platform;
+        use std::collections::VecDeque;
+
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+
+        #[derive(Default)]
+        struct RecordingStampRenderer {
+            in_flight: VecDeque<(u64, [u32; 2])>,
+            ready: VecDeque<ReadbackImage>,
+            request_count: usize,
+        }
+
+        impl RecordingStampRenderer {
+            fn complete_next(&mut self, alpha_value: u8) -> u64 {
+                let (id, [w, h]) = self.in_flight.pop_front().expect("in-flight brush stamp");
+                self.ready.push_back(ReadbackImage {
+                    request_id: id,
+                    width: w,
+                    height: h,
+                    stride: w,
+                    bytes: vec![alpha_value; (w * h) as usize],
+                });
+                id
+            }
+        }
+
+        impl CanvasRenderer for RecordingStampRenderer {
+            type Error = std::io::Error;
+            fn wet_status(&mut self) -> layer_render::WetStatus {
+                Default::default()
+            }
+            fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+            fn set_display_rate(&mut self, _: u32) {}
+            fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn prepare_asset(
+                &mut self,
+                _: &layer_core::AssetId,
+                _: layer_render::HostImage<'_>,
+            ) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn release_asset(&mut self, _: &layer_core::AssetId) {}
+            fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn request_brush_stamp(
+                &mut self,
+                id: u64,
+                request: &BrushStampRequest,
+            ) -> Result<bool, Self::Error> {
+                self.request_count += 1;
+                self.in_flight.push_back((id, request.size));
+                Ok(true)
+            }
+            fn take_brush_stamp(&mut self) -> Option<Result<ReadbackImage, Self::Error>> {
+                self.ready.pop_front().map(Ok)
+            }
+        }
+
+        let localization = Localizer::shared(UiLanguage::English);
+        let mut session = UiSession::blank_localized(
+            RecordingStampRenderer::default(),
+            [1200, 800],
+            Platform::Gtk,
+            localization,
+        )
+        .unwrap();
+        let brush_ids: Vec<u32> = session
+            .state()
+            .tool_set
+            .subtools
+            .iter()
+            .filter_map(|item| item.preview)
+            .take(2)
+            .collect();
+        assert_eq!(brush_ids.len(), 2);
+        let (b1, b2) = (brush_ids[0], brush_ids[1]);
+
+        let worker = PixelWorker::new().unwrap();
+        let (pixel_owner, rx) = owner_channel(Arc::new(NoopWaker));
+        let mut uploads = BrushTextureUploads::new(worker.clone(), pixel_owner);
+        let next_upload = |uploads: &mut BrushTextureUploads| {
+            let OwnerMsg::BrushPixelsReady(ready) = rx.recv_timeout(Duration::from_secs(1)).unwrap()
+                else { panic!("pixel receipt") };
+            uploads.accept(ready).expect("accepted upload")
+        };
+        let mut pending = Vec::new();
+
+        enqueue_brush_swatches(&mut pending, vec![(b1, None), (b2, None)]);
+        poll_brush_swatches_for(&mut session, &mut pending, &mut uploads);
+        assert_eq!(session.renderer_mut().request_count, 1);
+        assert_eq!(pending.len(), 2);
+        assert!(rx.try_recv().is_err());
+
+        let req1 = session.renderer_mut().complete_next(0x90);
+        poll_brush_swatches_for(&mut session, &mut pending, &mut uploads);
+        let upload1 = next_upload(&mut uploads);
+        let (w1, h1, rev1) = match upload1 {
+            CompMsg::UploadTexture { key, width, height, rgba, .. } => {
+                assert_eq!(key.id, u64::from(b1));
+                assert_eq!(key.revision, req1);
+                assert!(!rgba.is_empty());
+                assert!(rgba.iter().all(|&b| b == 0x90));
+                (width, height, key.revision)
+            }
+            _ => panic!("unexpected compositor msg"),
+        };
+        assert_eq!(session.renderer_mut().request_count, 2);
+        assert_eq!(pending, vec![(b2, None)]);
+
+        let req2 = session.renderer_mut().complete_next(0xC0);
+        poll_brush_swatches_for(&mut session, &mut pending, &mut uploads);
+        let upload2 = next_upload(&mut uploads);
+        let (w2, h2, rev2) = match upload2 {
+            CompMsg::UploadTexture { key, width, height, rgba, .. } => {
+                assert_eq!(key.id, u64::from(b2));
+                assert_eq!(key.revision, req2);
+                assert!(!rgba.is_empty());
+                assert!(rgba.iter().all(|&b| b == 0xC0));
+                (width, height, key.revision)
+            }
+            _ => panic!("unexpected compositor msg"),
+        };
+        assert!(pending.is_empty());
+
+        let (owner, _owner_rx) = owner_channel(Arc::new(NoopWaker));
+        let mut app = crate::capy_app::CapyCtkApp::new(
+            Arc::new(AtomicBool::new(false)),
+            owner,
+            Arc::new(CapyChrome::default()),
+        );
+        let base_tex = layer_ui_app::BRUSH_SWATCH_TEXTURE_BASE;
+        let _ = app.notify(AppEvent::TextureReady {
+            key: brush_swatch_key(b1, w1, h1, rev1),
+            texture_id: base_tex,
+        });
+        let _ = app.notify(AppEvent::TextureReady {
+            key: brush_swatch_key(b2, w2, h2, rev2),
+            texture_id: base_tex + 1,
+        });
+        assert_eq!(app.resident_brush_swatch_rev(b1), Some(rev1));
+        assert_eq!(app.resident_brush_swatch_rev(b2), Some(rev2));
+
+        enqueue_brush_swatches(&mut pending, vec![(b1, app.resident_brush_swatch_rev(b1))]);
+        poll_brush_swatches_for(&mut session, &mut pending, &mut uploads);
+        assert_eq!(session.renderer_mut().request_count, 2);
+        assert!(pending.is_empty());
+
+        let cap = crate::capy_app::BRUSH_SWATCH_POOL_CAPACITY as u64;
+        for slot in 2..=cap {
+            let synthetic_id = 10_000 + slot as u32;
+            let tex_id = base_tex + (slot % cap);
+            let _ = app.notify(AppEvent::TextureReady {
+                key: brush_swatch_key(synthetic_id, w1, h1, 100 + slot),
+                texture_id: tex_id,
+            });
+        }
+        assert_eq!(app.resident_brush_swatch_rev(b1), None);
+
+        enqueue_brush_swatches(&mut pending, vec![(b1, app.resident_brush_swatch_rev(b1))]);
+        poll_brush_swatches_for(&mut session, &mut pending, &mut uploads);
+        assert_eq!(session.renderer_mut().request_count, 3);
+        assert_eq!(pending, vec![(b1, None)]);
+
+        let req3 = session.renderer_mut().complete_next(0xE0);
+        assert_ne!(req3, req1);
+        poll_brush_swatches_for(&mut session, &mut pending, &mut uploads);
+        let upload3 = next_upload(&mut uploads);
+        match upload3 {
+            CompMsg::UploadTexture { key, rgba, .. } => {
+                assert_eq!(key.id, u64::from(b1));
+                assert_eq!(key.revision, req3);
+                assert!(!rgba.is_empty());
+                assert!(rgba.iter().all(|&b| b == 0xE0));
+            }
+            _ => panic!("unexpected compositor msg"),
+        }
+        assert!(pending.is_empty());
+
+        let mut preview = BrushPreviewUpload::default();
+        preview.poll(&mut session, &mut uploads);
+        assert_eq!(session.renderer_mut().request_count, 3);
+        preview.set_token(Some(17));
+        uploads.set_preview_token(Some(17));
+        preview.poll(&mut session, &mut uploads);
+        assert_eq!(session.renderer_mut().request_count, 4);
+        let req = session.renderer_mut().complete_next(0x60);
+        preview.poll(&mut session, &mut uploads);
+        match next_upload(&mut uploads) {
+            CompMsg::UploadTexture { key, pool, width, height, rgba } => {
+                assert_eq!(key.id, 17);
+                assert_eq!(key.namespace, crate::capy_app::BRUSH_STAMP_NAMESPACE);
+                assert_eq!(pool, brush_stamp_pool());
+                assert_eq!(key.revision, (u64::from(width) << 32) | u64::from(height));
+                assert_eq!(rgba.len(), (width * height * 4) as usize);
+                assert!(rgba.iter().all(|&b| b == 0x60));
+            }
+            _ => panic!("unexpected compositor msg"),
+        }
+        assert_eq!(preview.known, Some(req));
+        assert!(!preview.pending);
+        preview.poll(&mut session, &mut uploads);
+        assert_eq!(session.renderer_mut().request_count, 4);
+        preview.set_token(None);
+        uploads.set_preview_token(None);
+        preview.poll(&mut session, &mut uploads);
+        assert!(rx.try_recv().is_err());
+
+        session.frame(1_000_000, 1_000_000).unwrap();
+        assert!(session.filter_previews_idle());
+        let (decode_owner, decoded_rx) = owner_channel(Arc::new(NoopWaker));
+        let mut filters = FilterPreviewUpload::new(decode_owner, PixelWorker::new().unwrap());
+        let id = session.state().adjustments.iter().find(|choice| choice.bundled_preview)
+            .expect("default catalog includes a bundled preview").id.clone();
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let demand = crate::owner_state::FilterPreviewDemand { visible: vec![id.clone()], ..Default::default() };
+        filters.set_demand(demand.clone(), 100);
+        filters.poll(&mut session, &ui_tx, 100, FRAME_NS);
+        let OwnerMsg::DecodedFilterPreviews { revision, rows } = decoded_rx.recv_timeout(Duration::from_secs(1)).unwrap() else { panic!("expected real bundled preview"); };
+        assert_eq!(revision, None);
+        let uploaded = filters.decoded(revision, rows, 200);
+        assert_eq!(uploaded.len(), 1);
+        assert!(matches!(&uploaded[0], CompMsg::UploadTexture { key, width: 480, height: 80, rgba, .. }
+            if *key == crate::capy_app::filter_preview_key(&id, None) && rgba.len() == 480*80*4));
+        filters.set_demand(crate::owner_state::FilterPreviewDemand {
+            cached_bundled: vec![id], ..demand
+        }, 300);
+        filters.poll(&mut session, &ui_tx, 300, FRAME_NS);
+        assert!(filters.deadline().is_none());
+    }
+
+    #[test]
     fn background_dirty_tab_close_decisions_last_tab_and_tab_order_history() {
         use ctk::{KeyModifiers, KeyPress};
         use ctk_runtime::ui::{AppEvent, AppInput, CtkApp, OutcomeOp};
@@ -5303,7 +5523,7 @@ mod tests {
         assert!(active.state().document_file.modified);
 
         let tab2_session = make_session(None, "tab2.capy");
-        store.adopt_session(&mut active, tab2_session, [200, 160], false);
+        store.adopt_session(&mut active, tab2_session, false);
         assert_eq!(store.order(), &[1, 2]);
         assert_eq!(store.selected(), 2);
         let tab2_checkpoint = active.engine().checkpoint();
@@ -5345,10 +5565,26 @@ mod tests {
         };
         let mut snap = UiSnapshot::from_state(active.state(), init_change, 0)
             .publish_session(&mut active, init_change, 0);
-        store.sync_snapshot(&active, &mut snap);
+        store.sync_snapshot(&active, &mut snap, None);
+        let dirty = snap.document.tabs.iter().find(|tab| tab.id == "1").unwrap();
+        assert!(!dirty.active && dirty.modified);
+        let dirty_caption = format!("• {}", dirty.title);
+        let selector = snap.drawing_selector_menu.as_ref().unwrap();
+        assert!(selector.sections.iter().flatten().any(|row| row.label == dirty_caption
+            && matches!(&row.action, Some(UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id: 1, close: false } }))));
+        let mut unchanged = snap.publish_session(&mut active, init_change, 1);
+        store.sync_snapshot(&active, &mut unchanged, Some(&snap));
+        assert_eq!(unchanged.document.tabs, snap.document.tabs);
+        assert!(Arc::ptr_eq(unchanged.drawing_selector_menu.as_ref().unwrap(), selector));
+        let mut previous_tabs = snap.clone();
         let tab_node = layer_ui_app::a11y::drawing_tab_node_id(&snap.document.tabs[0].id);
         let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
-        let _ = app.build_scene([1200.0, 800.0], 1.0, 0);
+        let visible = app.build_scene([1600.0, 800.0], 1.0, 0);
+        let paints_caption = |built: &ctk_runtime::ui::BuiltAppScene<crate::capy_app::CapyAction>, caption: &str| {
+            built.scene.display_list.commands.iter().any(|command| matches!(command,
+                ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == caption))
+        };
+        assert!(paints_caption(&visible, &dirty_caption), "parked dirty tab paints its real marker");
         let _ = app.handle_input(AppInput::AccessibilityAction {
             request: accesskit::ActionRequest {
                 action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT,
@@ -5396,7 +5632,9 @@ mod tests {
             assert!(store.order_history(redo));
             assert_eq!(store.order(), &expected_order);
         }
-        let menu = store.selector_menu(&active);
+        let mut snap = UiSnapshot::from_state(active.state(), init_change, 0).publish_session(&mut active, init_change, 0);
+        store.sync_snapshot(&active, &mut snap, None);
+        let menu = snap.drawing_selector_menu.unwrap();
         for close in [false, true] {
             assert!(menu.sections.iter().flatten().any(|item| matches!(
                 &item.action, Some(UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id: 1, close: c } }) if *c == close
@@ -5471,6 +5709,19 @@ mod tests {
         let _ = service_pending_closing_save_for(&mut active, &localization, |_, _, _| Ok(None));
         assert!(active.state().document_file.close_ready);
         assert!(valid_path.is_file());
+        let saved_change = UiChange { revision: active.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        let mut saved = previous_tabs.publish_session(&mut active, saved_change, 2);
+        store.sync_snapshot(&active, &mut saved, Some(&previous_tabs));
+        let saved_tab = saved.document.tabs.iter().find(|tab| tab.id == "1").unwrap();
+        assert!(!saved_tab.modified);
+        let saved_caption = saved_tab.title.clone();
+        assert!(saved.drawing_selector_menu.as_ref().unwrap().sections.iter().flatten().any(|row|
+            row.label == saved_caption && matches!(&row.action, Some(UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id: 1, close: false } }))));
+        previous_tabs = saved.clone();
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(saved), now_ns: 2_000 });
+        let visible = app.build_scene([1600.0, 800.0], 1.0, 2_000);
+        assert!(paints_caption(&visible, &saved_caption));
+        assert!(!paints_caption(&visible, &dirty_caption));
         assert!(store
             .close_active_tab(
                 &mut active,
@@ -5482,6 +5733,14 @@ mod tests {
             )
             .unwrap());
         assert_eq!(store.order(), &[2]);
+        let closed_change = UiChange { revision: active.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        let mut closed = previous_tabs.publish_session(&mut active, closed_change, 3);
+        store.sync_snapshot(&active, &mut closed, Some(&previous_tabs));
+        assert!(closed.document.tabs.iter().all(|tab| tab.id != "1"));
+        assert!(!closed.drawing_selector_menu.as_ref().unwrap().sections.iter().flatten().any(|row| matches!(&row.action,
+            Some(UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id: 1, .. } }))));
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(closed), now_ns: 3_000 });
+        assert!(!paints_caption(&app.build_scene([1600.0, 800.0], 1.0, 3_000), &saved_caption));
         assert_eq!(store.selected(), 2);
         assert_eq!(active.engine().checkpoint(), tab2_checkpoint);
         assert!(!store.order_history(false));
@@ -5490,7 +5749,7 @@ mod tests {
             .dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer })
             .unwrap();
         let tab3 = make_session(None, "tab3.capy");
-        store.adopt_session(&mut active, tab3, [200, 160], false);
+        store.adopt_session(&mut active, tab3, false);
         assert_eq!(store.order(), &[2, 3]);
         assert_eq!(store.selected(), 3);
 
@@ -5537,7 +5796,7 @@ mod tests {
         )
         .unwrap();
         fresh_session.mark_startup_drawing();
-        store.adopt_session(&mut active, fresh_session, [1920, 1080], true);
+        store.adopt_session(&mut active, fresh_session, true);
         assert_eq!(store.order(), &[3]);
         assert!(!active.state().document_file.modified);
 

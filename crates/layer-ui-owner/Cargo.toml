@@ -10,6 +10,7 @@ test-support = ["layer-canvas-host/test-support"]
 
 [dependencies]
 layer-core = { path = "../layer-core" }
+layer-color = { path = "../layer-color" }
 layer-render = { path = "../layer-render" }
 layer-engine = { path = "../layer-engine" }
 layer-host = { path = "../layer-host" }

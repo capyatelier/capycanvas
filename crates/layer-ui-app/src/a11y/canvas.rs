@@ -1,8 +1,8 @@
 use accesskit::{Action, ActionRequest, Role};
 use ctk::Update;
-use ctk::a11y::{TreeBuilder, labeled_button, labeled_node, viewport_ak_rect};
+use ctk::a11y::{TreeBuilder, labeled_node, viewport_ak_rect};
 use ctk_scene::Rect;
-use layer_ui::{CommandId, MessageId, ResolvedLayout, UiAction, UiSnapshot};
+use layer_ui::{CommandId, ResolvedLayout, UiAction, UiSnapshot};
 use layer_ui_kit::metrics::overlay as om;
 
 use crate::hit::ComponentKey;
@@ -10,8 +10,7 @@ use crate::host::{CapyCtx, CapyEventCtx};
 use crate::panels::AppIntent;
 
 use super::{
-    CANVAS_CAMERA_NODE_ID, CANVAS_VIEW_INFO_NODE_ID, DRAWING_CANVAS_NODE_ID,
-    DRAWING_WORKSPACE_ROOT_NODE_ID, WORKSPACE_CONTAINER_NODE_ID, label_node,
+    CANVAS_VIEW_INFO_NODE_ID, DRAWING_CANVAS_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID,
 };
 
 const POLICY_PERCENT_SCALE: f32 = 100.0;
@@ -48,13 +47,6 @@ pub(crate) fn emit(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
     if modal_open { canvas.set_disabled(); } else { canvas.add_action(Action::Focus); }
     tree.push_child(DRAWING_WORKSPACE_ROOT_NODE_ID, DRAWING_CANVAS_NODE_ID, canvas);
 
-    let r = state.canvas_view_info_rect();
-    let zoom_lbl = ctx.loc().text(MessageId::COMMAND_ZOOM);
-    let btn = labeled_button("canvas-view-info", zoom_lbl.as_ref(), r);
-    tree.push_child(WORKSPACE_CONTAINER_NODE_ID, CANVAS_VIEW_INFO_NODE_ID, btn);
-    let readout = camera_readout(state.snapshot.as_deref());
-    let cam = label_node("canvas-camera", &readout, r);
-    tree.push_child(CANVAS_VIEW_INFO_NODE_ID, CANVAS_CAMERA_NODE_ID, cam);
 }
 
 pub(crate) fn camera_readout_key(snap: Option<&UiSnapshot>) -> (i32, i32) {
@@ -73,7 +65,8 @@ pub(crate) fn camera_readout(snap: Option<&UiSnapshot>) -> String {
 pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
     if req.action != Action::Click { return None; }
     if req.target_node == CANVAS_VIEW_INFO_NODE_ID {
-        return Some(Update::intent(AppIntent::Ui(UiAction::Invoke { command: CommandId::FitCanvas })));
+        return crate::targets::target_rect(ctx.state(), crate::TargetQuery::CanvasViewInfo)
+            .map(|_| Update::intent(AppIntent::Ui(UiAction::Invoke { command: CommandId::FitCanvas })));
     }
     let state = ctx.state();
     state.hits.iter().find_map(|(_, hit)| state.parts.with_canvas(*hit, |part| {

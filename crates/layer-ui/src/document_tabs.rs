@@ -282,10 +282,7 @@ impl DocumentTabDrag {
         }
         let source = self.order.iter().position(|v| *v == self.id)?;
         let slot = preview.insertion - usize::from(preview.insertion > source);
-        let mut offsets = vec![0.; self.order.len()];
-        for offset in &preview.offsets {
-            offsets[offset.index] = offset.x;
-        }
+        let offsets = preview.offsets.iter().map(|offset| offset.x).collect();
         Some(DocumentTabSlide {
             bounds: preview.bounds,
             offsets,

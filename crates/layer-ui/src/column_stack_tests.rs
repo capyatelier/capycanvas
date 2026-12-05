@@ -2046,7 +2046,7 @@ fn same_order_drop_from_member_into_previous_column_is_not_cancelled() {
         (ContactPhase::Move, target),
         (ContactPhase::Up, target),
     ] {
-        s.dispatch(UiAction::DragWorkspace { item, phase, position, viewport: STACK_VIEW, tabs: Vec::new() }).unwrap();
+        s.dispatch(UiAction::DragWorkspace { item, phase, position, viewport: STACK_VIEW, tabs: Default::default() }).unwrap();
     }
     let after = crate::durable_layout(&s.state.workspace.layout);
     assert_eq!(s.layout(STACK_VIEW).collapsed.len(), 2);

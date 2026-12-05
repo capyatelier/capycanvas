@@ -1,6 +1,6 @@
 use ctk_scene::{
-    CursorIcon, HitRegionBuilder, HitTestRegions, NodeId, Radii, Rect, ScrollId, ScrollOffset,
-    ShapeKind, rect_contains_shape,
+    CursorIcon, HitArc, HitRegionBuilder, HitTestRegions, NodeId, Radii, Rect, ScrollId, ScrollOffset,
+    ShapeKind,
 };
 
 use crate::dispatch::PointerPhase;
@@ -84,6 +84,7 @@ pub(crate) struct HitEntry<T> {
     pub(crate) rect: Rect,
     pub(crate) shape: ShapeKind,
     pub(crate) radii: Radii,
+    pub(crate) arc: Option<HitArc>,
     pub(crate) cursor: CursorIcon,
     pub(crate) opaque: bool,
     pub(crate) scroll_id: Option<ScrollId>,
@@ -202,6 +203,12 @@ impl<T> HitRegistry<T> {
         self.push_entry(rect, shape, radii, cursor, opaque, scroll_id, false, target)
     }
 
+    pub fn push_arc(&mut self, rect: Rect, arc: HitArc, cursor: CursorIcon, scroll_id: Option<ScrollId>, target: T) -> NodeId {
+        let id = self.push_shaped(rect, ShapeKind::Circle, Radii::ZERO, cursor, true, scroll_id, target);
+        self.regions.set_arc(id, arc);
+        id
+    }
+
     pub fn push_scroll_viewport(&mut self, rect: Rect, scroll_id: ScrollId, target: T) -> NodeId {
         self.push_entry(
             rect,
@@ -248,6 +255,7 @@ impl<T> HitRegistry<T> {
                 rect: r.rect,
                 shape: r.shape,
                 radii: r.radii,
+                arc: r.arc,
                 cursor,
                 opaque: r.opaque,
                 scroll_id: r.scroll_id,
@@ -298,7 +306,7 @@ impl<T> HitRegistry<T> {
                 } else {
                     (r.rect, 0.0)
                 };
-                rect_contains_shape(rect, r.shape, r.radii, point)
+                r.contains_at(rect, point)
                     .then(|| map(r.id, t, rect, cursor, delta_y))?
             })
     }
@@ -478,7 +486,7 @@ impl<T, O> OwnedHits<T, O> {
             let target = entry.target.clone();
             let owner = owners.get(idx).cloned().unwrap_or_else(|| fallback_owner(&target));
             let routed = RoutedHit { owner, target };
-            self.inner.push_entry(
+            let id = self.inner.push_entry(
                 rect,
                 entry.shape,
                 entry.radii,
@@ -488,6 +496,7 @@ impl<T, O> OwnedHits<T, O> {
                 entry.scroll_viewport,
                 routed,
             );
+            if let Some(arc) = entry.arc { self.inner.regions.set_arc(id, arc); }
         }
     }
 

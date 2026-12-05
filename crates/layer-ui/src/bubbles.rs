@@ -1059,11 +1059,47 @@ pub enum BubbleHit {
     Half(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BubbleAdjustment {
+    Ring,
+    Wheel(ColorWheelPart),
+    Intensity,
+    Choose,
+    Beads,
+}
+
+impl BubbleAdjustment {
+    pub fn for_hit(hit: BubbleHit, wheel: Option<ColorWheelPart>) -> Option<Self> {
+        Some(match hit {
+            BubbleHit::Ring => Self::Ring,
+            BubbleHit::Wheel => Self::Wheel(wheel?),
+            BubbleHit::Intensity => Self::Intensity,
+            BubbleHit::Item(_) => Self::Choose,
+            BubbleHit::Bead => Self::Beads,
+            _ => return None,
+        })
+    }
+
+    pub fn action(self, id: u32, phase: ContactPhase, position: [f32; 2]) -> BubbleAction {
+        match self {
+            Self::Ring => BubbleAction::Ring { id, phase, position },
+            Self::Wheel(part) => BubbleAction::Wheel { id, phase, part, position },
+            Self::Intensity => BubbleAction::Intensity { id, phase, position },
+            Self::Choose => BubbleAction::Choose { id, phase, position },
+            Self::Beads => BubbleAction::Beads { id, phase, position },
+        }
+    }
+}
+
 pub fn count_badge(text: [f32; 2]) -> ([f32; 2], [f32; 2]) {
     ([TOOL_BUBBLE * 0.5 - 4., -TOOL_BUBBLE * 0.5 + 4.], [(text[0] + 10.).max(text[1]), text[1]])
 }
 
 impl BubbleView {
+    pub fn brush_previews(&self) -> impl Iterator<Item = u32> + '_ {
+        self.preview.into_iter().chain(self.chooser.iter().filter(|item| item.kind == ChooserKind::Brush).filter_map(|item| item.preview))
+    }
+
     pub fn dot_centers(&self) -> Vec<[f32; 2]> {
         let count = self.dots.len().min(9);
         if count < 2 { return Vec::new(); }
@@ -1195,6 +1231,7 @@ pub struct BubbleIntensityPresentation {
 #[derive(Clone, Debug, Serialize)]
 pub struct BubblePresentation {
     pub color: Option<BubbleColorPresentation>,
+    pub wheel: Option<ColorState>,
     pub view: BubbleView,
     pub reach: f32,
     pub readout: [f32; 2],

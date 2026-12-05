@@ -282,6 +282,13 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         res
     }
 
+    pub fn with_accessibility<R>(&mut self, enabled: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.out.set_declares_a11y(enabled && self.out.declares_a11y());
+        let res = f(self);
+        self.out.set_declares_a11y(prev);
+        res
+    }
+
     pub fn with_interactive<R>(&mut self, interactive: bool, f: impl FnOnce(&mut Self) -> R) -> R {
         let prev = std::mem::replace(&mut self.interactive, interactive);
         let res = f(self);
@@ -399,6 +406,13 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.last_control_key = None;
         let (world, sid) = self.resolve_hit_rect(rect)?;
         self.out.hits.push_shaped(world, shape, radii, cursor, true, sid, target);
+        Some(world)
+    }
+
+    pub fn arc_hit(&mut self, rect: Rect, arc: ctk_scene::HitArc, cursor: CursorIcon, target: T) -> Option<Rect> {
+        self.last_control_key = None;
+        let (world, sid) = self.resolve_hit_rect(rect)?;
+        self.out.hits.push_arc(world, arc, cursor, sid, target);
         Some(world)
     }
 

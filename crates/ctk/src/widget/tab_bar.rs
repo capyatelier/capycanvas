@@ -12,7 +12,6 @@ use crate::style::{BuildMeasureCtx, TabBarCatalog, TypeStyle};
 pub const TAB_FOOT_RADIUS: f32 = 6.0;
 pub const TAB_SLIDE_DURATION_NS: u64 = 120_000_000;
 pub const TAB_GRIP_ICON_SIZE: f32 = 16.0;
-pub const TAB_GRIP_SLOT_WIDTH: f32 = 20.0;
 
 #[derive(Clone, Copy, Debug)]
 struct TabSlideEntry {
@@ -150,7 +149,7 @@ impl<C: Copy> EqualTabStrip<C> {
         theme: &Th,
         mut label: impl FnMut(usize) -> S,
     ) {
-        let base = theme.tab_bar_style(self.class, ctx.tone, Interaction::NONE);
+        let base = theme.tab_bar_measure_style(self.class, ctx.tone);
         ctx.declare(self.rect).radii(self.top_radii).fill(base.strip_fill).finish();
         let min_tab_w = self.min_tab_w.unwrap_or(base.min_tab_width);
         let pad_x = self.pad_x.unwrap_or(base.pad_x);
@@ -244,12 +243,28 @@ pub struct DockTabBar<'a, C, S> {
     pub top_radius: f32,
     pub foot_radius: f32,
     pub icon_size: f32,
-    pub grip_slot_width: f32,
+    pub grip_size: [f32; 2],
     pub grip_icon: &'static str,
     pub grip_color: Option<Color>,
     pub glass_mode: Option<GlassMode>,
     pub dragging: bool,
+    pub scroll_offset: f32,
     pub items: &'a [DockTabItem<S>],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DockTabAllocation {
+    pub clip: Rect,
+    pub tabs: Vec<Rect>,
+    pub grip: Rect,
+    pub scroll_max: f32,
+    pub scroll_offset: f32,
+}
+
+impl DockTabAllocation {
+    pub fn visible_tab(&self, index: usize) -> Option<Rect> {
+        self.tabs.get(index).map(|r| r.intersect(self.clip))
+    }
 }
 
 fn paint_tab_surface<T, O>(
@@ -292,9 +307,12 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
         theme: &Th,
         mut make_tab_hit: impl FnMut(usize) -> T,
         mut make_grip_hit: impl FnMut() -> T,
-    ) -> (Rect, Vec<Rect>) {
-        let base = theme.tab_bar_style(self.class, ctx.tone, Interaction::NONE);
-        let grip_slot_w = self.grip_slot_width.max(TAB_GRIP_SLOT_WIDTH).min(self.rect.width);
+    ) -> DockTabAllocation {
+        let base = theme.tab_bar_measure_style(self.class, ctx.tone);
+        let grip_slot_w = self.grip_size[0].clamp(0.0, self.rect.width.max(0.0));
+        let grip_height = self.grip_size[1].clamp(0.0, self.rect.height.max(0.0));
+        let grip = Rect::new(self.rect.max_x() - grip_slot_w,
+            self.rect.y + (self.rect.height - grip_height) * 0.5, grip_slot_w, grip_height);
         let tabs_clip_r = Rect::new(
             self.rect.x,
             self.rect.y,
@@ -311,29 +329,28 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
             draw_r: Rect,
             hit_r: Rect,
             hit: T,
-            state: Interaction,
             dragged: bool,
         }
 
         let mut prepared = Vec::with_capacity(self.items.len());
         let mut tab_rects = Vec::with_capacity(self.items.len());
-        let mut x = self.rect.x;
+        let total: f32 = self.items.iter().map(|item| item.natural_w.max(base.min_tab_width)).sum();
+        let scroll_max = (total - tabs_clip_r.width).max(0.0);
+        let scroll_offset = self.scroll_offset.clamp(0.0, scroll_max);
+        let mut x = self.rect.x - scroll_offset;
         let mut active_paint_r: Option<Rect> = None;
 
         for (idx, item) in self.items.iter().enumerate() {
             let w = item.natural_w.max(base.min_tab_width);
             let base_r = Rect::new(x, self.rect.y, w, self.rect.height);
             let hit_r = base_r.intersect(tabs_clip_r);
-            tab_rects.push(if hit_r.is_empty() { base_r } else { hit_r });
+            tab_rects.push(base_r);
             let dragged = item.dragged_x_w.is_some();
             let draw_r = item.dragged_x_w.map_or_else(
                 || base_r.translate(item.preview_dx, 0.0),
                 |(dx, dw)| Rect::new(dx, self.rect.y, dw, self.rect.height),
             );
             let hit = make_tab_hit(idx);
-            let state = ctx
-                .interaction_for(&hit, None)
-                .with(Interaction::SELECTED, item.active);
             if item.active {
                 let clamped = if dragged {
                     draw_r.intersect(self.rect)
@@ -344,7 +361,7 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
                     active_paint_r = Some(clamped);
                 }
             }
-            prepared.push(PreparedTab { idx, base_r, draw_r, hit_r, hit, state, dragged });
+            prepared.push(PreparedTab { idx, base_r, draw_r, hit_r, hit, dragged });
             x += w;
         }
 
@@ -354,8 +371,10 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
 
         ctx.with_clip(self.rect, strip_radii, |ctx| {
             if let Some(ar) = active_paint_r {
-                let active_style = theme.tab_bar_style(self.class, ctx.tone, Interaction::SELECTED);
-                let active_fill = active_style.tab_fill;
+                let active = prepared.iter().find(|entry| self.items[entry.idx].active).unwrap();
+                let state = ctx.interaction_for(&active.hit, None).with(Interaction::SELECTED, true);
+                let active_style = theme.tab_bar_style(self.class, ctx.tone, state);
+                let active_fill = ctx.transition_fill(active_style.tab_fill, active_style.transition);
                 let strip_fill = base.strip_fill;
                 let r_top = top_radius.min(ar.width * 0.5).min(self.rect.height).max(0.0);
                 let flush_left = ar.x <= self.rect.x + 0.5;
@@ -473,7 +492,9 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
                         active_entry = Some(entry);
                         continue;
                     }
-                    let style = theme.tab_bar_style(self.class, ctx.tone, entry.state);
+                    let state = ctx.interaction_for(&entry.hit, None)
+                        .with(Interaction::SELECTED, item.active);
+                    let style = theme.tab_bar_style(self.class, ctx.tone, state);
                     let tab_fill = ctx.transition_fill(style.tab_fill, style.transition);
                     if tab_fill.0[3] > 0.0 || style.focus_ring.is_some() {
                         let r_top = top_radius.min(entry.draw_r.width * 0.5).min(self.rect.height);
@@ -516,7 +537,9 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
 
                 if let Some(entry) = active_entry.as_ref().filter(|e| !e.dragged) {
                     let item = &self.items[entry.idx];
-                    let style = theme.tab_bar_style(self.class, ctx.tone, entry.state);
+                    let state = ctx.interaction_for(&entry.hit, None)
+                        .with(Interaction::SELECTED, item.active);
+                    let style = theme.tab_bar_style(self.class, ctx.tone, state);
                     if let Some(ring) = style.focus_ring {
                         let r_top = top_radius.min(entry.draw_r.width * 0.5).min(self.rect.height);
                         ctx.declare(entry.draw_r)
@@ -532,7 +555,9 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
             if let Some(entry) = active_entry {
                 let item = &self.items[entry.idx];
                 if entry.dragged {
-                    let style = theme.tab_bar_style(self.class, ctx.tone, entry.state);
+                    let state = ctx.interaction_for(&entry.hit, None)
+                        .with(Interaction::SELECTED, item.active);
+                    let style = theme.tab_bar_style(self.class, ctx.tone, state);
                     paint_content(ctx, item, entry.draw_r, &style);
                 }
                 let hit_r = if entry.dragged { entry.base_r.intersect(self.rect) } else { entry.hit_r };
@@ -541,16 +566,10 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
                 }
             }
 
-            let grip_slot_r = Rect::new(
-                self.rect.max_x() - grip_slot_w,
-                self.rect.y,
-                grip_slot_w,
-                self.rect.height,
-            );
-            let grip_icon_sz = TAB_GRIP_ICON_SIZE.min(grip_slot_r.width).min(grip_slot_r.height);
+            let grip_icon_sz = TAB_GRIP_ICON_SIZE.min(grip.width).min(grip.height);
             let icon_r = Rect::new(
-                grip_slot_r.x + (grip_slot_r.width - grip_icon_sz) * 0.5,
-                grip_slot_r.y + (grip_slot_r.height - grip_icon_sz) * 0.5,
+                grip.x + (grip.width - grip_icon_sz) * 0.5,
+                grip.y + (grip.height - grip_icon_sz) * 0.5,
                 grip_icon_sz,
                 grip_icon_sz,
             );
@@ -563,14 +582,14 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
         });
 
         let grip_x = x.min(self.rect.max_x() - grip_slot_w);
-        let grip_r = Rect::new(
+        let drag_region = Rect::new(
             grip_x,
             self.rect.y,
             (self.rect.max_x() - grip_x).max(grip_slot_w),
             self.rect.height,
         );
-        ctx.hit_cursor(grip_r, grip_cursor, make_grip_hit());
-        (grip_r, tab_rects)
+        ctx.hit_cursor(drag_region, grip_cursor, make_grip_hit());
+        DockTabAllocation { clip: tabs_clip_r, tabs: tab_rects, grip, scroll_max, scroll_offset }
     }
 }
 
@@ -717,28 +736,29 @@ mod tests {
             ..crate::InteractionSnapshot::empty()
         };
         let mut builder: SubtreeBuilder<u32, u32> = SubtreeBuilder::new([320.0, 36.0], 1.0, false, snap);
-        let (grip_r, tab_rects) = DockTabBar {
+        let allocation = DockTabBar {
             class: DefaultTabBarClass::Dock,
             rect: Rect::new(0.0, 0.0, 320.0, 36.0),
             radii: Radii::uniform(18.0),
             top_radius: 18.0,
             foot_radius: TAB_FOOT_RADIUS,
             icon_size: 16.0,
-            grip_slot_width: TAB_GRIP_SLOT_WIDTH,
+            grip_size: [20.0, 24.0],
             grip_icon: "layer-grip-symbolic",
             grip_color: Some(Color::rgba(1.0, 1.0, 1.0, 0.65)),
             glass_mode: Some(GlassMode::StillContentBlur),
             dragging: false,
+            scroll_offset: 0.0,
             items: &items,
         }
         .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, || 99u32);
+        let grip_r = allocation.grip;
 
-        assert_eq!(tab_rects.len(), 3);
-        assert_eq!(tab_rects[0].width, 84.0);
-        assert_eq!(tab_rects[1].width, 92.0);
-        assert_eq!(tab_rects[2].width, 88.0);
-        assert_eq!(grip_r.max_x(), 320.0);
-        assert!(grip_r.width >= TAB_GRIP_SLOT_WIDTH);
+        assert_eq!(allocation.tabs.len(), 3);
+        assert_eq!(allocation.visible_tab(0).unwrap().width, 84.0);
+        assert_eq!(allocation.visible_tab(1).unwrap().width, 92.0);
+        assert_eq!(allocation.visible_tab(2).unwrap().width, 88.0);
+        assert_eq!(grip_r, Rect::new(300.0, 6.0, 20.0, 24.0));
 
         let active_glass = builder.list.commands.iter().find_map(|c| match *c {
             DrawCmd::GlassPanel { rect, radii, border_width, .. }
@@ -829,25 +849,27 @@ mod tests {
         ];
         let mut builder: SubtreeBuilder<u32, u32> =
             SubtreeBuilder::new([160.0, 36.0], 1.0, false, crate::InteractionSnapshot::empty());
-        let (grip_r, tab_rects) = DockTabBar {
+        let allocation = DockTabBar {
             class: DefaultTabBarClass::Dock,
             rect: Rect::new(0.0, 0.0, 160.0, 36.0),
             radii: Radii::uniform(18.0),
             top_radius: 18.0,
             foot_radius: TAB_FOOT_RADIUS,
             icon_size: 16.0,
-            grip_slot_width: TAB_GRIP_SLOT_WIDTH,
+            grip_size: [20.0, 24.0],
             grip_icon: "layer-grip-symbolic",
             grip_color: None,
             glass_mode: None,
             dragging: true,
+            scroll_offset: 0.0,
             items: &items,
         }
         .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, || 99u32);
+        let grip_r = allocation.grip;
 
-        assert_eq!(tab_rects[0].width, 110.0);
-        assert_eq!(tab_rects[1].max_x(), 140.0);
-        assert_eq!(grip_r, Rect::new(140.0, 0.0, 20.0, 36.0));
+        assert_eq!(allocation.visible_tab(0).unwrap().width, 110.0);
+        assert_eq!(allocation.visible_tab(1).unwrap().max_x(), 140.0);
+        assert_eq!(grip_r, Rect::new(140.0, 6.0, 20.0, 24.0));
         let subtree = builder.finish_owned(1, 0u32);
         let mut assembly = crate::SceneAssembly::new(ctk_scene::TransformTree::new(), [160.0, 36.0], 1.0, 0.0);
         subtree.splice_into([0.0, 0.0], &mut assembly.splice_target(), |_| 0u32);

@@ -3,7 +3,7 @@ use ctk::{
     Border, ButtonCatalog, FocusRing, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog,
     TypeStyle, fit_strip, hash_key, with_shared_measurer, strip_natural_width,
     WindowChromeState, WindowCapabilities, TiledEdges, WindowControlLabels, WindowControlMetrics,
-    WindowControlButton, WINDOW_CONTROL_SPACING,
+    WindowControlButton, WindowControlOrder, WINDOW_CONTROL_SPACING,
 };
 use ctk_scene::{
     Color, CursorIcon, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest,
@@ -12,7 +12,7 @@ use ctk_scene::{
 use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, UiSnapshot, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, UiAction, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement, tab_drag_moves_window};
 
 use crate::components::surface::GlassState;
-use crate::metrics::header::{WORKSPACE_ITEM_MAX_WIDTH, WORKSPACE_ITEM_MIN_WIDTH, WINDOW_CONTROL_ICON_SMALL, WINDOW_CONTROL_ICON_MEDIUM, WINDOW_CONTROL_ICON_LARGE};
+use crate::metrics::header::{WORKSPACE_ITEM_MAX_WIDTH, WINDOW_CONTROL_ICON_SMALL, WINDOW_CONTROL_ICON_MEDIUM, WINDOW_CONTROL_ICON_LARGE};
 use crate::CAPY_METRICS;
 use crate::theme::{CapyButton, CapyMetrics, CapySurface, CapyTabBar, CapyTheme, rect_to_bounds};
 
@@ -45,13 +45,8 @@ pub fn window_control_buttons(
 
 fn single_document_title(snap: &UiSnapshot) -> String {
     let fallback = snap.settings.localization.text(MessageId::DOCUMENTS_UNTITLED);
-    let entry = snap.document.tabs.iter().find(|t| t.active).or_else(|| snap.document.tabs.first()).map(|t| {
-        DocumentTabEntry {
-            title: t.title.as_str(), active: t.active, modified: snap.document.document_file.modified,
-            width: t.width, height: t.height,
-        }
-    });
-    format_single_document_title(entry.as_ref(), fallback.as_ref())
+    let entry = snap.document.tabs.iter().find(|t| t.active).or_else(|| snap.document.tabs.first());
+    format_single_document_title(entry, fallback.as_ref())
 }
 
 pub fn resolve_header_geometry(snapshot: &UiSnapshot, viewport_width: f32) -> HeaderGeometry {
@@ -74,6 +69,13 @@ pub fn resolve_header_geometry_with_status(
     snapshot: &UiSnapshot, viewport_width: f32, chrome: WindowChromeState, m: &CapyMetrics,
     status: Option<&SystemStatus>,
 ) -> HeaderGeometry {
+    resolve_header_geometry_with_order(snapshot, viewport_width, chrome, m, status, WindowControlOrder::default())
+}
+
+pub fn resolve_header_geometry_with_order(
+    snapshot: &UiSnapshot, viewport_width: f32, chrome: WindowChromeState, m: &CapyMetrics,
+    status: Option<&SystemStatus>, order: WindowControlOrder,
+) -> HeaderGeometry {
     use HeaderItem as I;
     let layout = &snapshot.layout.workspace.layout;
     let projected = layout.header.projected_for(snapshot.settings.platform);
@@ -85,12 +87,7 @@ pub fn resolve_header_geometry_with_status(
         ApplicationMenu::ALL.iter().map(|am| header_menu_item_width(am.localized_label(loc).as_ref(), m)),
     );
     let sw = &snapshot.layout.workspace_switcher;
-    let ws_w = if sw.is_empty() { m.header_workspaces_width } else {
-        strip_natural_width(
-            m.spacing.pad_compact, m.header_menu_bar_gap, m.header_workspaces_width,
-            sw.iter().map(|c| header_workspace_item_width(&c.name, m)),
-        )
-    };
+    let ws_w = header_workspace_switcher_width(sw.iter().map(|c| header_workspace_item_width(&c.name, m)), snapshot.workspace_switcher_options.is_some(), m);
     let clock_w = if !fullscreen && !editing { 0.0 }
         else if let Some(t) = status.and_then(|st| st.clock_text.as_deref()) { header_clock_measured_width(t, m) }
         else if status.is_some() && !editing { 0.0 }
@@ -106,13 +103,15 @@ pub fn resolve_header_geometry_with_status(
             I::Clock => clock_w, I::Battery => battery_w, _ => size.tile(),
         },
     }).collect();
-    let right_inset = layout.titlebar_insets[1].max(window_control_metrics(size).right_inset(chrome));
-    projected.resolve_documents(viewport_width, [layout.titlebar_insets[0], right_inset], &item_metrics, editing, docs)
+    let native = window_control_metrics(size).insets_for(chrome, order);
+    let insets = std::array::from_fn(|i| layout.titlebar_insets[i].max(native[i]));
+    projected.resolve_documents(viewport_width, insets, &item_metrics, editing, docs)
 }
 
 pub const HEADER_MULTI_TAB_BASE_WIDTH: f32 = 180.0;
 pub const TAB_SLIDE_DURATION_NS: u64 = 120_000_000;
 pub const HEADER_OVERFLOW_ICON: &str = "view-more-symbolic";
+const HEADER_WORKSPACE_OPTIONS_WIDTH: f32 = 20.0;
 
 pub fn ease_out_cubic(t: f32) -> f32 {
     let clamped = t.clamp(0.0, 1.0);
@@ -126,7 +125,14 @@ pub fn header_menu_item_width(label: &str, m: &CapyMetrics) -> f32 {
 
 pub fn header_workspace_item_width(name: &str, m: &CapyMetrics) -> f32 {
     let w = measure_text_style(name, m.typography.label, None, Some(1))[0];
-    (w + m.header_menu_item_pad).clamp(WORKSPACE_ITEM_MIN_WIDTH, WORKSPACE_ITEM_MAX_WIDTH)
+    (w + m.header_menu_item_pad).min(WORKSPACE_ITEM_MAX_WIDTH)
+}
+
+pub fn header_workspace_switcher_width(widths: impl IntoIterator<Item = f32>, has_options: bool, m: &CapyMetrics) -> f32 {
+    let body = strip_natural_width(0.0, m.header_menu_bar_gap, 0.0, widths)
+        .min(layer_ui::WORKSPACE_SWITCHER_MAX_CONTENT_WIDTH as f32);
+    let options = if has_options { HEADER_WORKSPACE_OPTIONS_WIDTH + m.header_menu_bar_gap } else { 0.0 };
+    (m.spacing.pad_compact * 2.0 + body + options).max(m.header_workspaces_width)
 }
 
 pub fn header_single_title_width(title: &str, m: &CapyMetrics) -> f32 {
@@ -336,6 +342,9 @@ pub fn paint_header_menu_bar<T, O>(
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceSwitcherTarget { Choice(usize), Compact, Options }
+
 pub struct WorkspaceSwitcherSpec<'a> {
     pub rect: Rect,
     pub compact: bool,
@@ -344,13 +353,14 @@ pub struct WorkspaceSwitcherSpec<'a> {
     pub active_idx: Option<usize>,
     pub ready: bool,
     pub fallback_title: &'a str,
+    pub has_options: bool,
 }
 
 pub fn paint_workspace_switcher<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     spec: &WorkspaceSwitcherSpec<'_>,
-    mut on_item: impl FnMut(&mut PaintCtx<'_, T, O>, Option<usize>, Rect) -> Interaction,
+    mut on_item: impl FnMut(&mut PaintCtx<'_, T, O>, WorkspaceSwitcherTarget, Rect) -> Interaction,
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
     if spec.names.is_empty() {
@@ -384,7 +394,7 @@ pub fn paint_workspace_switcher<T, O>(
             (spec.rect.width - pad * 2.0).max(24.0),
             pill_h,
         );
-        let state = on_item(ctx, None, pill).with(Interaction::DISABLED, !spec.ready);
+        let state = on_item(ctx, WorkspaceSwitcherTarget::Compact, pill).with(Interaction::DISABLED, !spec.ready);
         let style = theme.button_style(CapyButton::Pill, ctx.tone, state);
         let fill = ctx.transition_fill(style.fill, style.transition);
         if fill.0[3] > 0.0 || style.focus_ring.is_some() {
@@ -419,12 +429,12 @@ pub fn paint_workspace_switcher<T, O>(
     let strip = Rect::new(
         spec.rect.x,
         spec.rect.y + (spec.rect.height - pill_h) * 0.5,
-        spec.rect.width,
+        spec.rect.width - if spec.has_options { HEADER_WORKSPACE_OPTIONS_WIDTH + gap } else { 0. },
         pill_h,
     );
     fit_strip(strip, pad, gap, 24.0, spec.widths.iter().copied(), |idx, pill_rect| {
         let selected = spec.active_idx == Some(idx);
-        let state = on_item(ctx, Some(idx), pill_rect)
+        let state = on_item(ctx, WorkspaceSwitcherTarget::Choice(idx), pill_rect)
             .with(Interaction::SELECTED, selected)
             .with(Interaction::DISABLED, !spec.ready);
         let style = theme.button_style(CapyButton::Pill, ctx.tone, state);
@@ -449,15 +459,16 @@ pub fn paint_workspace_switcher<T, O>(
         .max_lines(Some(1))
         .finish();
     });
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct DocumentTabEntry<'a> {
-    pub title: &'a str,
-    pub active: bool,
-    pub modified: bool,
-    pub width: u32,
-    pub height: u32,
+    if spec.has_options {
+        let rect = Rect::new(spec.rect.max_x() - pad - HEADER_WORKSPACE_OPTIONS_WIDTH, strip.y, HEADER_WORKSPACE_OPTIONS_WIDTH, pill_h);
+        let state = on_item(ctx, WorkspaceSwitcherTarget::Options, rect).with(Interaction::DISABLED, !spec.ready);
+        let style = theme.button_style(CapyButton::Pill, ctx.tone, state);
+        let fill = ctx.transition_fill(style.fill, style.transition);
+        if fill.0[3] > 0.0 || style.focus_ring.is_some() {
+            ctx.declare(rect).radius(radius).fill(fill).focus_ring(style.focus_ring).finish();
+        }
+        ctx.declare(rect).icon("layer-more-small-symbolic", style.icon_color.with_alpha(style.icon_color.0[3] * 0.7), Some(m.icon.sm)).finish();
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -630,13 +641,13 @@ impl DocumentTabDragState {
 
 pub struct DocumentTabsSpec<'a> {
     pub rect: Rect,
-    pub tabs: &'a [DocumentTabEntry<'a>],
+    pub tabs: &'a [layer_ui::DocumentTab],
     pub compact: bool,
     pub fallback_title: &'a str,
     pub drag: Option<DocumentTabDragVisual<'a>>,
 }
 
-pub fn format_single_document_title(entry: Option<&DocumentTabEntry<'_>>, fallback: &str) -> String {
+pub fn format_single_document_title(entry: Option<&layer_ui::DocumentTab>, fallback: &str) -> String {
     let Some(t) = entry else { return fallback.to_owned(); };
     let dot = if t.modified { "• " } else { "" };
     if t.width > 0 && t.height > 0 {
@@ -1491,10 +1502,22 @@ mod tests {
     }
 
     #[test]
+    fn workspace_switcher_nat_width_includes_options_and_scroller_cap_once() {
+        let m = &CAPY_METRICS;
+        let pad = m.spacing.pad_compact * 2.0;
+        let gap = m.header_menu_bar_gap;
+        assert_eq!(header_workspace_switcher_width([32.0, 34.0], true, m), m.header_workspaces_width);
+        assert_eq!(header_workspace_switcher_width([60.0, 70.0, 80.0], true, m),
+            pad + 60.0 + 70.0 + 80.0 + gap * 3.0 + HEADER_WORKSPACE_OPTIONS_WIDTH);
+        assert_eq!(header_workspace_switcher_width([120.0; 5], true, m),
+            pad + layer_ui::WORKSPACE_SWITCHER_MAX_CONTENT_WIDTH as f32 + gap + HEADER_WORKSPACE_OPTIONS_WIDTH);
+    }
+
+    #[test]
     fn document_tabs_paint_single_weight600_and_multi_with_idle_dividers_close_and_drag_offset() {
         let theme = CapyTheme::dark_default();
         let rect = Rect::new(100.0, 6.0, 600.0, 36.0);
-        let single_tab = [DocumentTabEntry { title: "Sketch", active: true, modified: true, width: 1920, height: 1080 }];
+        let single_tab = [layer_ui::DocumentTab { id: "1".into(), title: "Sketch".into(), active: true, modified: true, width: 1920, height: 1080 }];
         let single_cmds = capture_cmds([1000.0, 600.0], |ctx| {
             paint_document_tabs(
                 ctx,
@@ -1509,9 +1532,9 @@ mod tests {
         )));
 
         let multi = [
-            DocumentTabEntry { title: "One", active: true, modified: false, width: 800, height: 600 },
-            DocumentTabEntry { title: "Two", active: false, modified: false, width: 800, height: 600 },
-            DocumentTabEntry { title: "Three", active: false, modified: true, width: 800, height: 600 },
+            layer_ui::DocumentTab { id: "1".into(), title: "One".into(), active: true, modified: false, width: 800, height: 600 },
+            layer_ui::DocumentTab { id: "2".into(), title: "Two".into(), active: false, modified: false, width: 800, height: 600 },
+            layer_ui::DocumentTab { id: "3".into(), title: "Three".into(), active: false, modified: true, width: 800, height: 600 },
         ];
         let mut close_count = 0usize;
         let multi_cmds = capture_cmds([1000.0, 600.0], |ctx| {

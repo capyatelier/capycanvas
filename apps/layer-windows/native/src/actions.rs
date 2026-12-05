@@ -131,7 +131,7 @@ impl Action {
                 // The optional query queue must never start a delayed gesture.
                 host.dispatch(action)?;
                 host.dispatch(UiAction::BeginTabDrag {
-                    tabs: windows_tab_drag.tabs,
+                    tabs: windows_tab_drag.tabs.into(),
                     clip: windows_tab_drag.clip,
                 })?;
                 return Ok(());

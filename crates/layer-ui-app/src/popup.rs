@@ -8,6 +8,7 @@ pub enum AppPopupKey {
     LayerBlend { document_id: Option<String>, layer_id: u64, opener_mount: MountId },
     LayerRow { document_id: Option<String>, layer_id: u64, mask: bool, opener_mount: MountId },
     WorkspaceSwitcher,
+    WorkspaceOptions,
     DrawingSelector,
     HeaderOverflow { zone: usize },
     CanvasBarMenu { context: layer_ui::CanvasBarContext, id: layer_ui::CanvasBarMenuId },

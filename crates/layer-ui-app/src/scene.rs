@@ -9,15 +9,15 @@ use ctk::{
 };
 use ctk_scene::{EffectId, Rect};
 use layer_ui::{LayoutResolveInput, Panel, ResolvedLayout, UiSnapshot};
-use layer_ui_kit::{BUBBLE_SPRING, CAPY_METRICS, CapyTheme, DRAWER_ANIM_DURATION_NS};
+use layer_ui_kit::{BUBBLE_SPRING, CAPY_METRICS, CapyTheme};
 
 use crate::a11y;
 use crate::bubbles::{self, BubblesController};
 use crate::drawers::{
-    DrawerComponent, all_drawers, drawer_column_group, drawer_slide_offset, resolve_drawer_placement,
+    DrawerComponent, all_drawers, drawer_column_group, settle_drawer_transitions, sync_drawer_transitions,
 };
 use crate::glass::GlassSurfaceId;
-use crate::header::{self, HeaderComponent, resolve_header_geometry_with_status};
+use crate::header::{self, HeaderComponent, resolve_header_geometry_with_order};
 use crate::hit::{ComponentKey, DrawerId, PanelSlot};
 use crate::host::{BuildFrameCtx, BuiltScene, CapyCtx, CapyEventCtx, HostState, ZEN_FADE_DURATION_NS};
 use crate::inventory::WorkspaceInventory;
@@ -42,7 +42,9 @@ pub(crate) enum CapyComponent {
 impl CapyComponent {
     pub(crate) fn has_active_slide(&self) -> bool {
         match self {
+            Self::Group(g) => g.has_active_slide(),
             Self::Header(h) => h.has_active_slide(),
+            Self::Drawer(d) => d.has_active_slide(),
             _ => false,
         }
     }
@@ -247,6 +249,7 @@ pub(crate) fn update_snapshot(
 
     let (ws_rec, ws_tx) = state.workspace.reconcile(next.acked_action_seq);
     let bubble_tx = state.bubbles.reconcile(next.acked_action_seq);
+    state.bubbles.retain_stamp_previews(&next);
     let prev_rename = state.panels.inline_rename_focus_node();
     let preferred_rename_mount = components.focused_owner()
         .and_then(|key| components.mounts().get(&key));
@@ -279,35 +282,7 @@ pub(crate) fn update_snapshot(
     }
     state.last_zen_mode = zen_now;
 
-    let next_drawers: Vec<DrawerId> = all_drawers(&next).map(|d| DrawerId::from_anchor(d.anchor)).collect();
-    for &old in &state.open_drawers {
-        if !next_drawers.contains(&old) {
-            if let Some(tx) = state.allocator.lookup(&PropertyTarget::Drawer(old)) {
-                state.shell.motion.cancel_target(AnimTarget::Transform(tx));
-            }
-            if state.shell.glass.remove(GlassSurfaceId::Drawer(old)) { state.generations.bump_glass(); }
-        }
-    }
-    let slide = Transition::new(
-        AnimProp::Translation, CAPY_METRICS.motion.ease_out, Duration::from_nanos(DRAWER_ANIM_DURATION_NS),
-    );
-    for drawer in all_drawers(&next) {
-        let id = DrawerId::from_anchor(drawer.anchor);
-        if !state.open_drawers.contains(&id) {
-            let tx = state.allocator.id_for(PropertyTarget::Drawer(id));
-            let placed = resolve_drawer_placement(
-                drawer, &next.layout.workspace.layout, state.last_viewport, &CAPY_METRICS,
-            );
-            let from = placed.map_or([0.0, 0.0], |p| drawer_slide_offset(&p));
-            state.shell.motion.start(Animation::tween(
-                AnimTarget::Transform(tx), slide, from, [0.0, 0.0], now_ns,
-            ));
-            state.shell.glass.mark_moving(GlassSurfaceId::Drawer(id));
-            state.generations.bump_glass();
-        }
-        components.ensure(&ComponentKey::Drawer(id), CapyComponent::from_key);
-    }
-    state.open_drawers = next_drawers;
+    sync_drawer_transitions(state, &next, now_ns);
 
     for p in next.bubble_placements.iter() {
         if let Some(tx) = state.property_nodes.transform(&PropertyTarget::Bubble(p.id)) && p.homing {
@@ -360,9 +335,11 @@ pub(crate) fn build_scene_inner(
     let window_control_states = state.window_control_states(components);
     let mut assembly =
         SceneAssembly::new(state.allocator.build_tree(), viewport, scale, chrome.outer_corner_radius);
-    let (mut requested_thumbnails, mut requested_brush_swatches, mut requested_waveform, mut navigator_overviews) =
+    let (mut requested_thumbnails, mut requested_brush_swatches, mut waveform_request, mut navigator_overviews) =
         (Vec::new(), Vec::new(), None, Vec::new());
     let mut property_nodes = ScenePropertyNodes::default();
+    let mut requested_toolbar_stamp = false;
+    let mut requested_filter_previews = Vec::new();
 
     let snapshot = state.snapshot.clone();
     let (mut motion_settled, snapshot_missing) = (false, snapshot.is_none());
@@ -378,8 +355,8 @@ pub(crate) fn build_scene_inner(
     let (mut header_geom, mut resolved_owned, mut panel_input) = (None, None, PanelRenderInput::default());
 
     let scene_keys = if let Some(snap) = snapshot.as_ref() {
-        header_geom = Some(resolve_header_geometry_with_status(
-            snap, viewport[0], chrome, &theme.metrics, Some(&state.system_status),
+        header_geom = Some(resolve_header_geometry_with_order(
+            snap, viewport[0], chrome, &theme.metrics, Some(&state.system_status), state.window_control_order,
         ));
         let mut resolved = opt_layout.as_ref().map_or_else(
             || snap.layout_input.resolve(viewport).with_panel_bridges(),
@@ -390,25 +367,29 @@ pub(crate) fn build_scene_inner(
                     .with_panel_bridges()
             },
         );
+        let previous_motion: Vec<_> = state.workspace.animating_surfaces().collect();
+        state.workspace.interpolate_layout(state.resolved.as_ref(), &mut resolved, now_ns, state.motion.reduced_motion(), snap.acked_action_seq);
+        let current_motion: Vec<_> = state.workspace.animating_surfaces().collect();
+        for id in current_motion {
+            if state.shell.glass.mark_moving(id) { state.generations.bump_glass(); }
+        }
+        for id in previous_motion.into_iter().filter(|id| !state.workspace.surface_animating(*id)) {
+            let rev = state.shell.next_chrome_rev();
+            if state.shell.glass.mark_settled(id, rev) { state.generations.bump_glass(); }
+        }
         state.panel_vectors.resolve(&mut resolved, scale);
         if let Some(inv) = inventory.as_deref_mut() {
             let w = resolved.work_area;
             (inv.viewport, inv.scale, inv.work_area) = (viewport, scale, [w.x, w.y, w.width, w.height]);
         }
-        let (open_drawers, allocator) = (&state.open_drawers, &state.allocator);
-        if state.shell.settle_elapsed_motion(now_ns, |t| match t {
-            AnimTarget::Transform(tx) => open_drawers.iter().copied()
-                .find(|&id| allocator.lookup(&PropertyTarget::Drawer(id)) == Some(tx))
-                .map(GlassSurfaceId::Drawer),
-            _ => None,
-        }) {
-            state.generations.bump_glass();
-            motion_settled = true;
-        }
+        motion_settled |= settle_drawer_transitions(state, now_ns);
+        state.shell.settle_elapsed_motion(now_ns, |_| None);
         for group in &resolved.groups {
             let prev = state.resolved.as_ref().and_then(|r| r.groups.iter().find(|g| g.id == group.id));
             state.group_gens.advance_if(group.id, prev != Some(group));
         }
+        state.workspace.retain_tabs(|id| resolved.groups.iter().any(|g| g.id == id && g.tabs_visible)
+            || all_drawers(snap).any(|d| d.tabs.as_ref().is_some_and(|t| t.group == id)));
         let keys = scene_component_keys(state, snap, &resolved);
         panel_input = PanelRenderInput { optimistic_sdr: state.panels.optimistic_sdr() };
         resolved_owned = Some(resolved);
@@ -452,7 +433,7 @@ pub(crate) fn build_scene_inner(
         snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_ref(),
         header_geometry: header_geom.as_ref(), theme, colors_fp, dark, chrome, window_control_states,
         zen_effect, panel_input, viewport, scale, want_inventory: inventory.is_some(),
-        show_scrollbars: state.show_scrollbars(), system_status: &state.system_status, now_ns,
+        show_scrollbars: state.show_scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
     };
     components.build_scene_with_time(
         &CapyCtx::build(state, frame), viewport, scale, now_ns, &mut splice,
@@ -485,7 +466,11 @@ pub(crate) fn build_scene_inner(
         if let Some(out) = panel_out {
             requested_thumbnails.extend_from_slice(&out.requested_thumbnails);
             requested_brush_swatches.extend_from_slice(&out.requested_brush_swatches);
-            if let Some(rev) = out.requested_waveform { requested_waveform = Some(rev); }
+            if let Some(request) = &out.waveform_request { waveform_request = Some(request.clone()); }
+            requested_toolbar_stamp |= out.requested_toolbar_stamp;
+            for id in &out.requested_filter_previews {
+                if !requested_filter_previews.contains(id) { requested_filter_previews.push(id.clone()); }
+            }
             navigator_overviews.extend(out.navigator_overviews.iter().map(|ov| NavigatorOverviewSpec {
                 overview_rect: ov.overview_rect.translate(tr[0], tr[1]),
                 clip_rect: ov.clip_rect.translate(tr[0], tr[1]), ..*ov
@@ -497,13 +482,21 @@ pub(crate) fn build_scene_inner(
     extract_scene_bindings(&assembly.hits, &state.parts, &mut property_nodes);
     state.panels.sync_rename_box();
     if let Some(snap) = snapshot.as_deref() {
+        for id in snap.bubbles.iter().flat_map(|b| b.view.brush_previews()) {
+            if (!state.panels.shared.brush_swatches.contains_key(&id)
+                || state.panels.shared.brush_swatch_gen.get(&id).copied() != Some(snap.brush.toolbar_context_generation))
+                && !requested_brush_swatches.contains(&id)
+            {
+                requested_brush_swatches.push(id);
+            }
+        }
         if !requested_brush_swatches.is_empty() {
             state.panels.mark_brush_swatches_requested(
                 &requested_brush_swatches,
                 snap.brush.toolbar_context_generation,
             );
         }
-        state.panels.set_desired_waveform_key(requested_waveform);
+        state.panels.shared.desired_waveform_key = waveform_request.as_ref().map(|source| source.revision);
         state.workspace.sync_drag_transform(&property_nodes);
         for (target, &tx) in &property_nodes.transforms {
             if let PropertyTarget::Bubble(id) = *target { state.bubbles.sync_drag_transform(id, tx); }
@@ -555,12 +548,12 @@ pub(crate) fn build_scene_inner(
     }
     BuiltScene {
         scene, still_backdrops,
-        need_full_cache: state.glass.need_full_cache() || state.motion.is_active(),
+        need_full_cache: state.glass.need_full_cache() || state.motion.is_active() || state.workspace.has_size_transition() || !state.drawer_transitions.is_empty(),
         need_subsurface_sync: state.glass.need_embedded_sync(state.canvas_camera_moving),
         motion: state.motion.clone(), zen_effect, requested_thumbnails, requested_brush_swatches,
-        requested_waveform, navigator_overviews,
+        waveform_request, requested_toolbar_stamp, requested_filter_previews, navigator_overviews,
         property_nodes, a11y_changed: motion_settled || unmount_out.a11y_changed,
-        animating: components.has_active_transitions() || components.iter().any(CapyComponent::has_active_slide), actions, effects,
+        animating: components.has_active_transitions() || state.workspace.has_size_transition() || !state.drawer_transitions.is_empty() || components.iter().any(CapyComponent::has_active_slide), actions, effects,
     }
 }
 
@@ -572,19 +565,22 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     let mut keys = vec![ComponentKey::Header, ComponentKey::Bridges];
     keys.extend(res.collapsed.iter().map(|c| ComponentKey::CollapsedColumn(c.id)));
     let ordered = state.workspace.ordered_group_ids(res, snap.workspace_update.drag.as_ref());
-    keys.extend(ordered.into_iter().map(ComponentKey::Group));
+    keys.extend(ordered.map(ComponentKey::Group));
     keys.extend([ComponentKey::Workspace, ComponentKey::DropHint]);
     let drawers = all_drawers(snap);
     keys.extend(drawers.clone().map(|d| ComponentKey::Drawer(DrawerId::from_anchor(d.anchor))));
+    for (&id, transition) in &state.drawer_transitions {
+        if transition.retiring.is_some() { keys.push(ComponentKey::Drawer(id)); }
+    }
     keys.extend(snap.bubbles.iter().map(|b| ComponentKey::Bubble(b.view.id)));
     keys.extend([ComponentKey::Canvas, ComponentKey::Popups]);
     keys.extend(res.groups.iter().map(|g| ComponentKey::Panel(PanelSlot::Group(g.id), g.active)));
-    for drawer in drawers {
+    let retiring = state.drawer_transitions.iter().filter_map(|(&id, t)| {
+        crate::drawers::find_drawer(t.retiring.as_deref()?, id)
+    });
+    for drawer in drawers.chain(retiring) {
         let did = DrawerId::from_anchor(drawer.anchor);
-        keys.extend(
-            drawer.columns.iter().flatten().copied()
-                .map(move |p| ComponentKey::Panel(PanelSlot::Drawer(did), p)),
-        );
+        keys.extend(drawer.columns.iter().flatten().copied().map(move |p| ComponentKey::Panel(PanelSlot::Drawer(did), p)));
     }
     keys
 }
