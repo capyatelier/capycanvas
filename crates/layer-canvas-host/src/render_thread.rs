@@ -2200,11 +2200,8 @@ impl Worker {
             if let Some(frame) = self.launch_frame.take_presented() {
                 reply.send(Reply::LaunchPresented(frame)).map_err(error)?;
             }
-            if self.child.take_initial_commit() && self.chrome.initial_applied() {
-                if self.geometry_hold.is_none() { self.child.synchronize(false)?; }
-                self.initial_completion = None;
-                self.presented_chrome.publish(self.chrome.published);
-                notify_chrome_ready(&self.wake, &self.presented_chrome);
+            if self.child.take_initial_commit() && self.geometry_hold.is_none() {
+                self.complete_initial_chrome()?;
             }
             self.prepare_initial_chrome();
             let (revision, screen) = self.child.screen_color();
@@ -2730,8 +2727,10 @@ impl Worker {
                     if self.geometry_hold == Some([geometry, chrome]) {
                         self.geometry_hold = None;
                         self.pending_present |= self.geometry.is_some_and(|g| [g.epoch, self.chrome.requested] != [geometry, chrome]);
-                        self.chrome.release(chrome);
-                        if self.chrome.synchronized.is_none() && self.chrome.first == FirstChrome::Visible { self.child.synchronize(false)?; }
+                        if !self.complete_initial_chrome()? {
+                            self.chrome.release(chrome);
+                            if self.chrome.synchronized.is_none() && self.chrome.first == FirstChrome::Visible { self.child.synchronize(false)?; }
+                        }
                     }
                 }
                 Command::Present(_) => {
@@ -3139,6 +3138,14 @@ impl Worker {
         self.overviews.clone_from(&chrome.overviews);
         self.presenter.set_overviews(&self.renderer, &self.overviews);
     }
+    fn complete_initial_chrome(&mut self) -> Result<bool, String> {
+        if !self.chrome.initial_applied() { return Ok(false); }
+        self.child.synchronize(false)?;
+        self.initial_completion = None;
+        self.presented_chrome.publish(self.chrome.published);
+        notify_chrome_ready(&self.wake, &self.presented_chrome);
+        Ok(true)
+    }
     fn prepare_initial_chrome(&mut self) {
         if self.chrome.first != FirstChrome::Preparing { return; }
         if let Some(done) = &self.initial_completion {
@@ -3461,7 +3468,7 @@ impl Worker {
         }
         let commands = encoder.finish();
         if self.chrome.should_hold() { self.child.synchronize(true)?; }
-        if self.chrome.first == FirstChrome::Granted { self.child.initial_commit(); }
+        if self.chrome.first == FirstChrome::Granted && self.geometry_hold.is_none() { self.child.initial_commit(); }
         let moved = self.child.geometry(self.geometry.expect("rendered geometry"));
         #[cfg(any(test, feature = "test-support"))]
         if let Some(timing) = &timing {

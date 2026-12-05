@@ -587,14 +587,17 @@ fn chrome_initial_revision_zero_still_requires_a_synchronized_first_commit() {
     let mut chrome = ChromeHandoff::default();
     chrome.request(0, false);
     assert!(!chrome.can_present());
+    assert!(!chrome.initial_applied());
     chrome.ready();
     assert!(!chrome.can_present());
     assert!(chrome.grant(0));
+    assert!(!chrome.initial_applied());
     assert!(chrome.should_hold());
     assert_eq!(chrome.publish(), Some(0));
     assert!(!chrome.can_present());
     assert!(!chrome.release(0));
     assert!(chrome.initial_applied());
+    assert!(!chrome.initial_applied());
 }
 
 #[test]
@@ -1807,19 +1810,23 @@ impl QuietWorker {
     }
 
     fn start_with_viewport(extent: [u32; 2], viewport: [u32; 2], prepare_regions: bool, platform: CanvasPlatform) -> Self {
+        Self::start_with_first_present(extent, viewport, prepare_regions, platform, 0, |_| {})
+    }
+
+    fn start_with_first_present(extent: [u32; 2], viewport: [u32; 2], prepare_regions: bool, platform: CanvasPlatform,
+        epoch: u64, on_first_present: impl FnOnce(&mut Self)) -> Self {
         struct QuietSurface {
             presented: mpsc::Sender<()>,
             pause_before_sleep: Arc<AtomicUsize>,
             initial_applied: bool,
-            committed_initial: bool,
+            native_initial_callback: bool,
         }
         impl CanvasSurface for QuietSurface {
             fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
                 Some(wgpu::TextureFormat::Rgba8UnormSrgb)
             }
             fn on_offscreen_present(&mut self, _: [u32; 2]) {
-                if !self.committed_initial {
-                    self.committed_initial = true;
+                if std::mem::take(&mut self.native_initial_callback) {
                     self.initial_applied = true;
                 }
                 let _ = self.presented.send(());
@@ -1850,14 +1857,14 @@ impl QuietWorker {
             fn feedback(&mut self, _: u64, _: Option<StrokeFrame>) {}
             fn set_viewport_crop(&mut self, _: [u32; 2], _: i32) {}
         }
-        struct QuietParent(mpsc::Sender<()>, Arc<AtomicUsize>);
+        struct QuietParent(mpsc::Sender<()>, Arc<AtomicUsize>, bool);
         impl CanvasParent for QuietParent {
             fn create_surface(&self, _: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
                 Ok(Box::new(QuietSurface {
                     presented: self.0.clone(),
                     pause_before_sleep: self.1.clone(),
                     initial_applied: false,
-                    committed_initial: false,
+                    native_initial_callback: self.2,
                 }))
             }
         }
@@ -1893,14 +1900,14 @@ impl QuietWorker {
         let pause_before_sleep = Arc::new(AtomicUsize::new(0));
         let mut worker = RenderWorker::new_with_host(
             platform,
-            QuietParent(presented_tx, pause_before_sleep.clone()),
+            QuietParent(presented_tx, pause_before_sleep.clone(), epoch == 0),
             None,
             Arc::new(SignalWake(woke_tx)),
             color,
             localization,
             None,
         ).unwrap();
-        worker.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: 1, corner_radius: 0. });
+        worker.geometry = Some(Geometry { epoch, position: [0, 0], scale: 1, corner_radius: 0. });
         let view = ViewState { width_px: viewport[0], height_px: viewport[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let setup_deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !worker.ready().unwrap() {
@@ -1965,6 +1972,7 @@ impl QuietWorker {
         }
         harness.worker.start_chrome(0).unwrap();
         assert!(harness.presented_rx.recv_timeout(setup_deadline.saturating_duration_since(std::time::Instant::now())).is_ok(), "initial chrome did not present");
+        on_first_present(&mut harness);
         harness.worker.send(Command::Wake).unwrap();
         loop {
             let _ = harness.worker.ready().unwrap();
@@ -2017,6 +2025,34 @@ impl QuietWorker {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+}
+
+#[test]
+fn first_photo_releases_queued_work_on_its_parent_epoch_without_a_frame_callback() {
+    use crate::glass::ChromeState;
+    let harness = QuietWorker::start_with_first_present([256, 256], [256, 256], false, CanvasPlatform::test(), 3, |harness| {
+        harness.submit_doc(&[], true);
+        let worker = &harness.worker;
+        let status = worker.chrome_status().clone();
+        let owner = status.owner();
+        worker.release_chrome(0)();
+        worker.release_canvas_epoch(2, 0);
+        worker.release_canvas_epoch(3, 1);
+        worker.pending_dependency().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!worker.frames_drawn());
+        assert_eq!(status.state(), ChromeState::Ready(owner));
+        worker.release_canvas_epoch(3, 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while status.state() != ChromeState::Visible(owner, 0) {
+            if harness.woke_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_err() {
+                harness.worker.stop();
+                panic!("matching first parent commit must release queued work");
+            }
+        }
+        harness.worker.release_canvas_epoch(3, 0);
+    });
+    assert!(harness.worker.frames_idle());
+    harness.stop();
 }
 
 #[test]
