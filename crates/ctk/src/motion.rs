@@ -229,18 +229,15 @@ impl CompositorMotionState {
         self.animations.len() != before
     }
 
-    pub fn settle_elapsed_tweens(&mut self, now_ns: u64) -> Vec<AnimTarget> {
-        let mut finished = Vec::new();
+    pub fn settle_elapsed_tweens(&mut self, now_ns: u64) {
         self.animations.retain(|anim| {
             if anim.is_elapsed_tween(now_ns) {
                 self.settled_animations.insert((anim.target, anim.prop), anim.settled_key());
-                finished.push(anim.target);
                 false
             } else {
                 true
             }
         });
-        finished
     }
 
     pub fn clear_active(&mut self) -> bool {

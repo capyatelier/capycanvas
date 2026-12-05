@@ -104,6 +104,7 @@ fn classify_snapshot_delivery(
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ContinuousKey {
     LayerOpacity(Option<u64>),
+    LayerDropPreview(u64, u64, u64),
     BrushSize,
     BrushOpacity,
     BrushStrength,
@@ -155,6 +156,7 @@ fn effect_action_continuous_key(action: &EffectAction) -> Option<ContinuousKey> 
 
 fn continuous_action_key(action: &UiAction) -> Option<ContinuousKey> {
     match action {
+        UiAction::LayerDropPreview { probe } => Some(ContinuousKey::LayerDropPreview(probe.document_epoch, probe.source, probe.contact)),
         UiAction::SetLayerOpacity { id, .. } => Some(ContinuousKey::LayerOpacity(*id)),
         UiAction::SetBrushSize { .. } => Some(ContinuousKey::BrushSize),
         UiAction::SetBrushOpacity { .. } => Some(ContinuousKey::BrushOpacity),
@@ -4128,6 +4130,25 @@ mod tests {
     }
 
     #[test]
+    fn layer_drop_preview_coalesces_only_the_same_document_source_and_contact() {
+        let sample = |seq, document_epoch, source, contact| OwnerMsg::DispatchAsync {
+            action: UiAction::LayerDropPreview { probe: layer_ui::LayerDropProbe {
+                request: seq, contact, document_epoch, document_revision: 3, workspace: None,
+                source, target: seq, band: layer_ui::LayerDropBand::Top, surface: layer_ui::LayerDropSurface::Row,
+            }},
+            seq, accepted_ns: seq,
+        };
+        let messages = coalesce(vec![
+            sample(1, 1, 2, 3), sample(2, 1, 2, 3), sample(3, 2, 2, 3),
+            sample(4, 2, 7, 3), sample(5, 2, 7, 4), sample(6, 2, 7, 4),
+        ]);
+        let seqs: Vec<_> = messages.iter().map(|msg| match msg {
+            OwnerMsg::DispatchAsync { seq, .. } => *seq, _ => panic!("unexpected owner message"),
+        }).collect();
+        assert_eq!(seqs, [2, 3, 4, 6]);
+    }
+
+    #[test]
     fn wait_demand_clears_stale_frame_pace_so_worker_wake_repaces_to_clock() {
         let mut deadline = 1_000_000_000;
         let mut lead = Some(5_000_000);
@@ -4579,7 +4600,7 @@ mod tests {
             let _ = app.build_scene([1200., 800.], 1., 0);
             while inbox.try_recv().is_ok() {}
             let mut press = |session: &mut UiSession<DummyRenderer>| {
-                let outcome = app.handle_input(AppInput::Key { key: key.clone(), input_ns: 1, now_ns: 1 });
+                let outcome = app.handle_input(AppInput::Key { key: key.clone().into(), input_ns: 1, now_ns: 1 });
                 for op in outcome.ops {
                     if let OutcomeOp::Action(action) = op {
                         ctk_runtime::state::ActionSink::send_action(&sink, action);
@@ -5178,17 +5199,17 @@ mod tests {
         let wa = session.layout(viewport).work_area;
         let float = [wa.x + wa.width * 0.5, wa.y + wa.height * 0.5];
         for (idx, (phase, pos)) in [
-            (ContactPhase::Down, start),
-            (ContactPhase::Move, [start[0] - 20.0, start[1]]),
-            (ContactPhase::Move, float),
-            (ContactPhase::Move, start),
-            (ContactPhase::Up, start),
+            (ctk::PointerPhase::Down, start),
+            (ctk::PointerPhase::Move, [start[0] - 20.0, start[1]]),
+            (ctk::PointerPhase::Move, float),
+            (ctk::PointerPhase::Move, start),
+            (ctk::PointerPhase::Up, start),
         ]
         .into_iter()
         .enumerate()
         {
             let t = (idx as u64 + 1) * 16_000_000;
-            let out = host.touch_event(1, phase, pos, viewport, t);
+            let out = host.dispatch_pointer(ctk::PointerEvent::touch(1, phase, pos, viewport, t));
             for op in out.ops {
                 if let layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui(action)) = op
                     && let Ok(change) = session.dispatch(action)
@@ -5746,13 +5767,13 @@ mod tests {
         let ctrl = KeyModifiers { ctrl: true, ..Default::default() };
         let ctrl_shift = KeyModifiers { ctrl: true, shift: true, ..Default::default() };
         let undo_out = app.handle_input(AppInput::Key {
-            key: KeyPress { keysym: b'z' as u32, utf8: String::new(), modifiers: ctrl },
+            key: KeyPress { keysym: b'z' as u32, utf8: String::new(), modifiers: ctrl }.into(),
             input_ns: 1,
             now_ns: 1,
         });
         assert!(undo_out.consumed);
         let redo_out = app.handle_input(AppInput::Key {
-            key: KeyPress { keysym: b'z' as u32, utf8: String::new(), modifiers: ctrl_shift },
+            key: KeyPress { keysym: b'z' as u32, utf8: String::new(), modifiers: ctrl_shift }.into(),
             input_ns: 2,
             now_ns: 2,
         });

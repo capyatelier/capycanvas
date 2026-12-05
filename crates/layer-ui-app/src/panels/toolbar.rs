@@ -68,7 +68,6 @@ impl ToolbarPanel {
         }
     }
 
-    pub(crate) fn extra_revision(&self) -> u64 { self.tiles.extra_rev.wrapping_add(self.controls.revision) }
 
     pub(crate) fn preview_generation(&self, mount: ctk::MountId) -> u64 {
         hash_key((mount, self.tiles.preview_serial))
@@ -92,12 +91,13 @@ impl ToolbarPanel {
         changed
     }
 
-    pub(crate) fn has_extra_interaction(&self) -> bool {
-        self.tiles.brush_slider.is_dragging() || self.controls.state.has_active_drag()
-    }
 }
 
 impl PanelModule for ToolbarPanel {
+    fn extra_revision(&self) -> u64 { self.tiles.extra_rev.wrapping_add(self.controls.revision) }
+    fn has_extra_interaction(&self) -> bool {
+        self.tiles.brush_slider.is_dragging() || self.controls.state.has_active_drag()
+    }
     fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::InlineTextEditor> { self.controls.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
 

@@ -4,7 +4,7 @@ use crate::state::{
     ShellUiMsg, ShellUiSender,
 };
 use ctk::{
-    ImeEvent, KeyModifiers, KeyPress, MouseButton, OutputScale, Point, PointerPhase,
+    ImeEvent, KeyModifiers, MouseButton, OutputScale, Point, PointerPhase,
     PointerSource, PressGrant, WindowLogical,
 };
 use std::collections::HashMap;
@@ -177,7 +177,7 @@ pub enum RouterInput {
         rotation_radians: f32,
     },
     Key {
-        key: KeyPress,
+        key: ctk::KeyEvent,
         time_ns: u64,
     },
     Ime {
@@ -278,7 +278,7 @@ impl InputRouter {
         self.shared.ui.presented_hits.load().regions.opaque_at(pos)
     }
 
-    fn hit_ui_scene(&self, pos: [f32; 2]) -> Option<u64> {
+    fn hit_ui_scene(&self, pos: [f32; 2]) -> Option<Arc<crate::state::PresentedHitSnapshot>> {
         self.shared.ui.pin_presented_scene_at(pos)
     }
 
@@ -335,7 +335,7 @@ impl InputRouter {
         }
         let pos = position_logical.unwrap_or(self.pointer_logical);
         self.dismiss_nonmodal_outside(pos, input_ns);
-        let Some(scene_seq) = self.hit_ui_scene(pos) else {
+        let Some(presentation) = self.hit_ui_scene(pos) else {
             return false;
         };
         if self.menu_generation.is_some() {
@@ -346,7 +346,7 @@ impl InputRouter {
             source,
             position_logical: pos,
             modifiers,
-            scene_seq,
+            presentation: Some(presentation),
             input_ns,
         });
         true
@@ -361,7 +361,7 @@ impl InputRouter {
                 self.pointer_logical,
                 KeyModifiers::default(),
                 None,
-                0,
+                None,
                 input_ns,
             );
         }
@@ -378,7 +378,7 @@ impl InputRouter {
                     phase: PointerPhase::Cancel,
                     position_logical: pos,
                     press_grant: None,
-                    scene_seq: 0,
+                    presentation: None,
                     input_ns,
                     input_seq,
                 });
@@ -401,7 +401,7 @@ impl InputRouter {
                 pos,
                 KeyModifiers::default(),
                 None,
-                0,
+                None,
                 input_ns,
             );
         }
@@ -445,7 +445,7 @@ impl InputRouter {
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
         press_grant: Option<PressGrant>,
-        scene_seq: u64,
+        presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         input_ns: u64,
     ) {
         self.note_ui_input(input_ns);
@@ -456,7 +456,7 @@ impl InputRouter {
             position_logical,
             modifiers,
             press_grant,
-            scene_seq,
+            presentation,
             input_ns,
             input_seq,
         });
@@ -471,7 +471,7 @@ impl InputRouter {
         position_logical: [f32; 2],
         scale: f32,
         press_grant: Option<PressGrant>,
-        scene_seq: u64,
+        presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         time: InputTimestamp,
         emit: &mut impl FnMut(RouterAction),
     ) {
@@ -484,7 +484,7 @@ impl InputRouter {
                     phase,
                     position_logical,
                     press_grant,
-                    scene_seq,
+                    presentation,
                     input_ns: time.ui_ns,
                     input_seq,
                 });
@@ -572,7 +572,7 @@ impl InputRouter {
                             position_logical,
                             modifiers,
                             None,
-                            0,
+                            None,
                             time.ui_ns,
                         );
                     }
@@ -654,7 +654,7 @@ impl InputRouter {
                             pos,
                             modifiers,
                             None,
-                            0,
+                            None,
                             time.ui_ns,
                         ),
                         CaptureTarget::Content => emit(RouterAction::ContentPointer {
@@ -697,9 +697,9 @@ impl InputRouter {
                     return;
                 }
                 let pos = self.pointer_logical;
-                let (target, scene_seq) = match self.hit_ui_scene(pos) {
-                    Some(seq) => (CaptureTarget::Ui, seq),
-                    None => (CaptureTarget::Content, 0),
+                let (target, presentation) = match self.hit_ui_scene(pos) {
+                    Some(receipt) => (CaptureTarget::Ui, Some(receipt)),
+                    None => (CaptureTarget::Content, None),
                 };
                 self.pointer_capture = Some((target, button));
                 match target {
@@ -708,7 +708,7 @@ impl InputRouter {
                         self.remember_hover(pos, PointerSource::Mouse { button }, modifiers);
                         self.deliver_ui_pointer(
                             PointerPhase::Down, PointerSource::Mouse { button }, pos,
-                            modifiers, press_grant, scene_seq, time.ui_ns,
+                            modifiers, press_grant, presentation, time.ui_ns,
                         );
                     }
                     CaptureTarget::Content => {
@@ -782,7 +782,8 @@ impl InputRouter {
                 {
                     return;
                 }
-                let Some(scene_seq) = self.shared.ui.pin_presented_scene_at(pos) else { return };
+                let Some(presentation) = self.shared.ui.pin_presented_scene_at(pos) else { return };
+                let scene_seq = presentation.scene_seq;
                 self.note_ui_input(time_ns);
                 let input_seq = self.shared.shell.alloc_input_seq();
                 if delta_logical[1].abs() > 1e-4 {
@@ -805,7 +806,7 @@ impl InputRouter {
                     }
                 }
                 self.ui_tx.send(ShellUiMsg::Scroll {
-                    scene_seq,
+                    presentation: Some(presentation),
                     position_logical: pos,
                     delta_logical,
                     modifiers,
@@ -831,9 +832,9 @@ impl InputRouter {
                         let target = if ps.slot == PopupSlot::Menu && self.matches_popup(ps) { CaptureTarget::Popup(ps) }
                             else { CaptureTarget::PopupDismissal };
                         if let Some((old_id, old_pos, old_target)) = self.touch_contacts.insert(slot, (contact_id, pos, target)) {
-                            self.deliver_touch(old_target, old_id, PointerPhase::Cancel, old_pos, scale, None, 0, time, &mut emit);
+                            self.deliver_touch(old_target, old_id, PointerPhase::Cancel, old_pos, scale, None, None, time, &mut emit);
                         }
-                        self.deliver_touch(target, contact_id, phase, pos, scale, None, 0, time, &mut emit);
+                        self.deliver_touch(target, contact_id, phase, pos, scale, None, None, time, &mut emit);
                         return;
                     }
                     self.dismiss_nonmodal_outside(pos, time.ui_ns);
@@ -843,9 +844,9 @@ impl InputRouter {
                             .insert(slot, (contact_id, pos, CaptureTarget::PopupDismissal));
                         return;
                     }
-                    let (target, scene_seq) = match self.hit_ui_scene(pos) {
-                        Some(seq) => (CaptureTarget::Ui, seq),
-                        None => (CaptureTarget::Content, 0),
+                    let (target, presentation) = match self.hit_ui_scene(pos) {
+                        Some(receipt) => (CaptureTarget::Ui, Some(receipt)),
+                        None => (CaptureTarget::Content, None),
                     };
                     if let Some((stale_id, stale_pos, stale_target)) =
                         self.touch_contacts.insert(slot, (contact_id, pos, target))
@@ -857,7 +858,7 @@ impl InputRouter {
                             stale_pos,
                             scale,
                             None,
-                            0,
+                            None,
                             time,
                             &mut emit,
                         );
@@ -869,7 +870,7 @@ impl InputRouter {
                         pos,
                         scale,
                         press_grant,
-                        scene_seq,
+                        presentation,
                         time,
                         &mut emit,
                     );
@@ -889,7 +890,7 @@ impl InputRouter {
                         pos,
                         scale,
                         None,
-                        0,
+                        None,
                         time,
                         &mut emit,
                     );
@@ -904,7 +905,7 @@ impl InputRouter {
                         _ => last_pos,
                     };
                     self.deliver_touch(
-                        target, contact_id, phase, pos, scale, None, 0, time, &mut emit,
+                        target, contact_id, phase, pos, scale, None, None, time, &mut emit,
                     );
                 }
             },
@@ -918,7 +919,7 @@ impl InputRouter {
                         pos,
                         scale,
                         None,
-                        0,
+                        None,
                         time,
                         &mut emit,
                     );
@@ -1006,7 +1007,7 @@ impl InputRouter {
                             position_logical,
                             modifiers,
                             None,
-                            0,
+                            None,
                             input_ns,
                         );
                     }
@@ -1045,7 +1046,7 @@ impl InputRouter {
                         position_logical,
                         modifiers,
                         None,
-                        0,
+                        None,
                         input_ns,
                     );
                 }
@@ -1078,7 +1079,7 @@ impl InputRouter {
                         .insert(tool_id, (position_logical, CaptureTarget::PopupDismissal));
                     return false;
                 }
-                if let Some(scene_seq) = self.hit_ui_scene(position_logical) {
+                if let Some(presentation) = self.hit_ui_scene(position_logical) {
                     self.pen_over_chrome = true;
                     self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
                     self.pen_captures
@@ -1089,7 +1090,7 @@ impl InputRouter {
                         position_logical,
                         modifiers,
                         press_grant,
-                        scene_seq,
+                        Some(presentation),
                         input_ns,
                     );
                     return false;
@@ -1159,7 +1160,7 @@ impl InputRouter {
                 last_pos,
                 KeyModifiers::default(),
                 None,
-                0,
+                None,
                 input_ns,
             );
         } else if was_over_chrome {
@@ -1337,8 +1338,8 @@ mod tests {
         assert!(matches!(f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::TransientDismissed { generation: 10, input_ns: 20 }));
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::Pointer {
-            phase: PointerPhase::Down, scene_seq: 10, press_grant: Some(ref grant), ..
-        } if grant.serial() == Some(42)));
+            phase: PointerPhase::Down, presentation: Some(ref receipt), press_grant: Some(ref grant), ..
+        } if receipt.scene_seq == 10 && grant.serial() == Some(42)));
         assert!(f.ui_rx.try_recv().is_err());
         f.send(RouterInput::PointerButton {
             button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods,
@@ -1850,13 +1851,13 @@ mod tests {
             }
         ));
 
-        let esc = KeyPress {
+        let esc = ctk::KeyPress {
             keysym: ctk::text_edit::KEYSYM_ESCAPE,
             utf8: String::new(),
             modifiers: KeyModifiers::default(),
         };
         let actions = f.send(RouterInput::Key {
-            key: esc.clone(),
+            key: esc.clone().into(),
             time_ns: 20,
         });
         assert!(actions.is_empty());
@@ -1865,8 +1866,11 @@ mod tests {
             ShellUiMsg::Key {
                 key,
                 input_ns: 20,
-            } if key.keysym == ctk::text_edit::KEYSYM_ESCAPE
+            } if key == esc.clone().into()
         ));
+        let release = ctk::KeyEvent::End(ctk::KeyEnd::Released(esc.keysym));
+        assert!(f.send(RouterInput::Key { key: release.clone(), time_ns: 21 }).is_empty());
+        assert!(matches!(crate::state::UiMsg::<(), ()>::from(f.ui_rx.try_recv().unwrap()), crate::state::UiMsg::Key { key, input_ns: 21 } if key == release));
         assert!(f.ui_rx.try_recv().is_err());
 
         let menu_surf = PopupSurface {

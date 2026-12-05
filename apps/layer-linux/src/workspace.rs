@@ -3467,15 +3467,8 @@ impl Workspace {
     // Also run synchronously at release: an idle measurement from before a
     // tear-off may describe a different width or an older layer count.
     fn measure_panels(self: &Rc<Self>) {
-        let Some(layout) = self
-            .gpu
-            .borrow()
-            .as_ref()
-            .map(|g| g.session.state().workspace.layout.clone())
-        else {
-            return;
-        };
-        let measurements=self.panel_measurements(&layout,[self.surface.width().max(1) as f32,self.surface.height().max(1) as f32]);
+        let viewport = [self.surface.width().max(1) as f32, self.surface.height().max(1) as f32];
+        let Some(measurements) = self.panel_measurements(viewport) else { return };
         if self.panel_measurement_report.borrow().as_ref()==Some(&measurements){return;}
         *self.panel_measurement_report.borrow_mut()=Some(measurements.clone());
         self.dispatch(UiAction::MeasurePanels { measurements });
@@ -3500,61 +3493,33 @@ impl Workspace {
         }
         current.as_ref().unwrap().clone()
     }
-    fn panel_measurements(&self,layout:&DockLayout,viewport:[f32;2])->layer_ui::PanelMeasurementBatch {
-        let context=self.panel_metrics();
-        let requests=self.gpu.borrow().as_ref().map(|gpu|gpu.session.layout_resolve_input()
-            .with_panel_measurements(layer_ui::PanelMeasurementBatch {context:context.clone(),reports:Vec::new()})
-            .expect("Current GTK panel metrics").resolve(viewport).measurement_requests).unwrap_or_default();
+    fn panel_measurements(&self, viewport: [f32; 2]) -> Option<layer_ui::PanelMeasurementBatch> {
+        let (context, requests) = {
+            let gpu = self.gpu.borrow();
+            let input = gpu.as_ref()?.session.layout_resolve_input();
+            let context = self.panel_metrics();
+            let requests = input.panel_measurement_requests(viewport, &context).expect("Current GTK panel metrics");
+            (context, requests)
+        };
         let groups = self.groups.borrow();
-        let reports=layout
-            .panels
-            .iter()
-            .filter_map(|config| {
-                let request=requests.iter().find(|request|request.identity.panel==config.id)?.clone();
-                let widget=self.panel_view(config.id)?;
-                let tab_widths=groups.iter().flat_map(|group|&group.tabs).find(|(id,_)|*id==config.id)
-                    .map(|(_,tab)|crate::panel_tabs::tab_widths(tab))
-                    .or_else(||self.drawers().iter().find_map(|drawer|drawer.tab_widths(config.id)));
-                let width=request.width;
-                let content = widget
-                    .downcast_ref::<gtk::ScrolledWindow>()
-                    .and_then(|s| s.child())
-                    .unwrap_or(widget);
-                // Manual shrink can clip a panel below its natural
-                // minimum. GTK still requires a valid measure request.
-                let width = (width.round() as i32).max(content.measure(gtk::Orientation::Horizontal, -1).0);
-                let (content_height, scroll) = match config.id {
-                    Panel::Navigator => {
-                        let (height, scroll) = self.navigator.content_measurement(width);
-                        (height, Some(scroll))
-                    }
-                    Panel::Palettes => {
-                        let (height, scroll) = self.palette_panel.content_measurement(width);
-                        (height, Some(scroll))
-                    }
-                    Panel::Layers => {
-                        let (height, scroll) = self.layer_panel.content_measurement(width);
-                        (height, Some(scroll))
-                    }
-                    Panel::Adjustments => {
-                        let (height, scroll) = self.effects.picker_content_measurement(width);
-                        (height, Some(scroll))
-                    }
-                    _ => (
-                        content.measure(gtk::Orientation::Vertical, width).1 as f32,
-                        (!matches!(config.id, Panel::Color | Panel::Histogram | Panel::Waveform)
-                            && self.panel_widget(config.id).is::<gtk::ScrolledWindow>())
-                        .then_some(layer_ui::PanelScrollMeasurement {
-                            fixed_height: 0.0,
-                            unit_height: 0.0,
-                        }),
-                    ),
-                };
-                Some(layer_ui::PanelMeasurementReport {request,context:context.clone(),tab_widths,
-                    body:Some(layer_ui::PanelBodyMeasurement {actual_width:width as f32,content_height,scroll})})
-            })
-            .collect();
-        layer_ui::PanelMeasurementBatch {context,reports}
+        Some(layer_ui::PanelMeasurementBatch::measure(context, requests, |panel, width| {
+            let widget = self.panel_view(panel)?;
+            let content = widget.downcast_ref::<gtk::ScrolledWindow>().and_then(|s| s.child()).unwrap_or(widget);
+            let width = (width.round() as i32).max(content.measure(gtk::Orientation::Horizontal, -1).0);
+            let scrolling = |(height, scroll)| (height, Some(scroll));
+            let (content_height, scroll) = match panel {
+                Panel::Navigator => scrolling(self.navigator.content_measurement(width)),
+                Panel::Palettes => scrolling(self.palette_panel.content_measurement(width)),
+                Panel::Layers => scrolling(self.layer_panel.content_measurement(width)),
+                Panel::Adjustments => scrolling(self.effects.picker_content_measurement(width)),
+                _ => (content.measure(gtk::Orientation::Vertical, width).1 as f32,
+                    (!matches!(panel, Panel::Color | Panel::Histogram | Panel::Waveform)
+                        && self.panel_widget(panel).is::<gtk::ScrolledWindow>())
+                    .then_some(layer_ui::PanelScrollMeasurement { fixed_height: 0., unit_height: 0. })),
+            };
+            Some(layer_ui::PanelBodyMeasurement { actual_width: width as f32, content_height, scroll })
+        }, |panel| groups.iter().flat_map(|group| &group.tabs).find(|(id, _)| *id == panel)
+            .map(|(_, tab)| crate::panel_tabs::tab_widths(tab)).or_else(|| self.drawers().iter().find_map(|d| d.tab_widths(panel)))))
     }
     fn present_toolbars(self: &Rc<Self>) {
         let resolved = self.resolved();

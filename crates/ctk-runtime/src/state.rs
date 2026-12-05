@@ -4,7 +4,7 @@ use crate::platform::{BackdropSource, LoopWaker, PopupAck, RuntimeClock, StdMono
 use arc_swap::ArcSwap;
 use ctk::{
     CompositorMotionState, DirectScrollTarget, ImeCursorState, ImeEvent,
-    KeyModifiers, KeyPress, PointerPhase, PointerSource, PressGrant, ScrollAreaKey,
+    KeyModifiers, PointerPhase, PointerSource, PressGrant, ScrollAreaKey,
     ScrollFlingAnim, TiledEdges, WindowCapabilities, WindowChromeState, select_scrollable_index,
 };
 use ctk_scene::{CursorIcon, HitTestRegions, Rect, SceneTransaction, ScrollId};
@@ -19,11 +19,7 @@ pub enum GesturePhase {
     End,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PopupSlot {
-    Menu,
-    Tooltip,
-}
+pub use ctk::PopupSlot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PopupSurface {
@@ -608,7 +604,7 @@ impl UiOwned {
         true
     }
 
-    pub fn pin_presented_scene_at(&self, pos: [f32; 2]) -> Option<u64> {
+    pub fn pin_presented_scene_at(&self, pos: [f32; 2]) -> Option<Arc<PresentedHitSnapshot>> {
         let mut pins = self.input_pins.lock().unwrap();
         let snap = self.presented_hits.load();
         if !snap.regions.opaque_at(pos) {
@@ -622,7 +618,7 @@ impl UiOwned {
                 pins.push((seq, 1));
             }
         }
-        Some(seq)
+        Some(Arc::clone(&snap))
     }
 
     pub(crate) fn unpin_scene(&self, scene_seq: u64, count: u32) {
@@ -915,7 +911,7 @@ pub enum ShellUiMsg {
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
         press_grant: Option<PressGrant>,
-        scene_seq: u64,
+        presentation: Option<Arc<PresentedHitSnapshot>>,
         input_ns: u64,
         input_seq: u64,
     },
@@ -923,7 +919,7 @@ pub enum ShellUiMsg {
         source: PointerSource,
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
-        scene_seq: u64,
+        presentation: Option<Arc<PresentedHitSnapshot>>,
         input_ns: u64,
     },
     PointerHover {
@@ -951,7 +947,7 @@ pub enum ShellUiMsg {
     },
     TransientDismissed { generation: u64, input_ns: u64 },
     Key {
-        key: KeyPress,
+        key: ctk::KeyEvent,
         input_ns: u64,
     },
     Ime {
@@ -964,12 +960,12 @@ pub enum ShellUiMsg {
         phase: PointerPhase,
         position_logical: [f32; 2],
         press_grant: Option<PressGrant>,
-        scene_seq: u64,
+        presentation: Option<Arc<PresentedHitSnapshot>>,
         input_ns: u64,
         input_seq: u64,
     },
     Scroll {
-        scene_seq: u64,
+        presentation: Option<Arc<PresentedHitSnapshot>>,
         position_logical: [f32; 2],
         delta_logical: [f32; 2],
         modifiers: KeyModifiers,
@@ -1019,7 +1015,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 position_logical,
                 modifiers,
                 press_grant,
-                scene_seq,
+                presentation,
                 input_ns,
                 input_seq,
             } => UiMsg::Pointer {
@@ -1028,7 +1024,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 position_logical,
                 modifiers,
                 press_grant,
-                scene_seq,
+                presentation,
                 input_ns,
                 input_seq,
             },
@@ -1036,13 +1032,13 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 source,
                 position_logical,
                 modifiers,
-                scene_seq,
+                presentation,
                 input_ns,
             } => UiMsg::PointerSecondary {
                 source,
                 position_logical,
                 modifiers,
-                scene_seq,
+                presentation,
                 input_ns,
             },
             ShellUiMsg::PointerHover {
@@ -1092,7 +1088,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 phase,
                 position_logical,
                 press_grant,
-                scene_seq,
+                presentation,
                 input_ns,
                 input_seq,
             } => UiMsg::Touch {
@@ -1100,20 +1096,20 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 phase,
                 position_logical,
                 press_grant,
-                scene_seq,
+                presentation,
                 input_ns,
                 input_seq,
             },
             ShellUiMsg::Scroll {
-                scene_seq,
+                presentation,
                 position_logical,
                 delta_logical,
                 modifiers,
                 input_ns,
                 input_seq,
             } => UiMsg::Scroll {
-                scene_seq,
-                pins: u32::from(scene_seq != 0),
+                pins: u32::from(presentation.as_ref().is_some_and(|p| p.scene_seq != 0)),
+                presentation,
                 position_logical,
                 delta_logical,
                 modifiers,
@@ -1134,7 +1130,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
         press_grant: Option<PressGrant>,
-        scene_seq: u64,
+        presentation: Option<Arc<PresentedHitSnapshot>>,
         input_ns: u64,
         input_seq: u64,
     },
@@ -1142,7 +1138,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         source: PointerSource,
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
-        scene_seq: u64,
+        presentation: Option<Arc<PresentedHitSnapshot>>,
         input_ns: u64,
     },
     PointerHover {
@@ -1170,7 +1166,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
     },
     TransientDismissed { generation: u64, input_ns: u64 },
     Key {
-        key: KeyPress,
+        key: ctk::KeyEvent,
         input_ns: u64,
     },
     Ime {
@@ -1186,12 +1182,12 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         phase: PointerPhase,
         position_logical: [f32; 2],
         press_grant: Option<PressGrant>,
-        scene_seq: u64,
+        presentation: Option<Arc<PresentedHitSnapshot>>,
         input_ns: u64,
         input_seq: u64,
     },
     Scroll {
-        scene_seq: u64,
+        presentation: Option<Arc<PresentedHitSnapshot>>,
         pins: u32,
         position_logical: [f32; 2],
         delta_logical: [f32; 2],

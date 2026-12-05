@@ -44,6 +44,37 @@ pub struct KeyPress {
     pub modifiers: KeyModifiers,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyRepeat { delay_ns: u64, interval_ns: u64 }
+impl KeyRepeat {
+    pub fn from_rate(rate_hz: i32, delay_ms: i32) -> Option<Self> {
+        (rate_hz > 0 && delay_ms >= 0).then(|| Self { delay_ns: delay_ms as u64 * 1_000_000,
+            interval_ns: (1_000_000_000 / rate_hz as u64).max(1) })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyPhase { Down(Option<KeyRepeat>), Repeat }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyEvent { Press { key: KeyPress, phase: KeyPhase }, End(KeyEnd), Modifiers(KeyModifiers) }
+impl From<KeyPress> for KeyEvent {
+    fn from(key: KeyPress) -> Self { Self::Press { key, phase: KeyPhase::Down(None) } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyEnd { Released(u32), Cancel }
+
+pub struct HeldKey { pub press: KeyPress, repeat: Option<(u64, u64)> }
+impl HeldKey {
+    pub fn new(key: &KeyPress, repeat: Option<KeyRepeat>, now_ns: u64) -> Self {
+        Self { press: key.clone(), repeat: repeat.map(|p| (now_ns.saturating_add(p.delay_ns), p.interval_ns)) }
+    }
+    pub fn deadline(&self) -> Option<u64> { self.repeat.map(|(due, _)| due) }
+    pub fn advance(&mut self, now_ns: u64) {
+        if let Some((due, interval)) = &mut self.repeat { *due = now_ns.saturating_add(*interval); }
+    }
+}
+
 pub fn activation_key(key: &KeyPress) -> bool {
     !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
         && matches!(key.keysym, KEYSYM_RETURN | KEYSYM_KP_ENTER | KEYSYM_SPACE)

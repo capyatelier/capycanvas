@@ -3,7 +3,7 @@ use crate::{
     HeadlessWindowConfig, HeadlessWindowState, ImeEvent as HeadlessImeEvent,
     ImeState as HeadlessImeState, InputPhase, KeyEvent, KeyModifiers as HeadlessKeyModifiers,
     MouseButton as HeadlessMouseButton, OffscreenFrameSnapshot, PenPhase as HeadlessPenPhase,
-    PenTool, PinchPhase, PopupSlot as HeadlessPopupSlot, PresentationCompletion, PresentationMode,
+    PenTool, PinchPhase, PresentationCompletion, PresentationMode,
     SyntheticClock,
 };
 use accesskit::{ActionRequest, TreeUpdate};
@@ -22,7 +22,7 @@ use ctk_runtime::router::{
     PenSample, PenToolKind, RoutedContentEvent, RouterInput, dispatch_content_action,
 };
 use ctk_runtime::state::{
-    CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupSlot as RuntimePopupSlot,
+    CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupSlot,
     PopupSurface, RuntimeCore, SharedTelemetry, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
 };
 use std::collections::HashMap;
@@ -117,20 +117,6 @@ impl AccessibilityPlatform for AccessibilityAdapter {
 
     fn set_focused(&mut self, focused: bool) {
         self.0.set_focused(focused);
-    }
-}
-
-fn to_headless_slot(slot: RuntimePopupSlot) -> HeadlessPopupSlot {
-    match slot {
-        RuntimePopupSlot::Menu => HeadlessPopupSlot::Menu,
-        RuntimePopupSlot::Tooltip => HeadlessPopupSlot::Tooltip,
-    }
-}
-
-fn to_runtime_slot(slot: HeadlessPopupSlot) -> RuntimePopupSlot {
-    match slot {
-        HeadlessPopupSlot::Menu => RuntimePopupSlot::Menu,
-        HeadlessPopupSlot::Tooltip => RuntimePopupSlot::Tooltip,
     }
 }
 
@@ -247,7 +233,7 @@ fn apply_completion(
                 .lock()
                 .unwrap()
                 .push(PopupFrameSample {
-                    is_menu: meta.slot == RuntimePopupSlot::Menu,
+                    is_menu: meta.slot == PopupSlot::Menu,
                     generation: meta.generation,
                     opened_input_ns: meta.opened_input_ns,
                     presented_ns: stamp,
@@ -260,7 +246,7 @@ fn apply_completion(
 }
 
 struct HeadlessPopupAckAdapter {
-    slot: HeadlessPopupSlot,
+    slot: PopupSlot,
     driver: HeadlessPresentationDriver,
 }
 
@@ -285,7 +271,7 @@ impl CompositorPlatform for HeadlessCompositorAdapter {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        slot: Option<RuntimePopupSlot>,
+        slot: Option<PopupSlot>,
         texture: &wgpu::Texture,
         extent: [u32; 2],
         damage: &[wgpu::SurfaceDamageRect],
@@ -299,7 +285,7 @@ impl CompositorPlatform for HeadlessCompositorAdapter {
         );
         if let Some(completion) = self
             .driver
-            .record_present(slot.map(to_headless_slot), snapshot)
+            .record_present(slot, snapshot)
         {
             apply_completion(&self.telemetry, &self.comp_tx, completion);
         }
@@ -315,7 +301,7 @@ impl CompositorPlatform for HeadlessCompositorAdapter {
     fn create_popup_surface(
         &self,
         _instance: &wgpu::Instance,
-        _slot: RuntimePopupSlot,
+        _slot: PopupSlot,
     ) -> Result<wgpu::Surface<'static>, String> {
         Err("headless compositor renders offscreen".into())
     }
@@ -339,17 +325,17 @@ impl CompositorPlatform for HeadlessCompositorAdapter {
 
     fn set_popup_viewport(
         &self,
-        slot: RuntimePopupSlot,
+        slot: PopupSlot,
         source: (f64, f64, f64, f64),
         dest: (i32, i32),
     ) {
         self.driver
-            .set_popup_viewport(to_headless_slot(slot), source, dest);
+            .set_popup_viewport(slot, source, dest);
     }
 
-    fn request_popup_presentation_feedback(&self, slot: RuntimePopupSlot, seq: u64) -> bool {
+    fn request_popup_presentation_feedback(&self, slot: PopupSlot, seq: u64) -> bool {
         self.driver
-            .request_popup_feedback(to_headless_slot(slot), seq);
+            .request_popup_feedback(slot, seq);
         true
     }
 
@@ -658,8 +644,8 @@ impl ShellBridge {
     }
 
     fn menu_position(&self, pos: [f32; 2], captured: Option<PopupSurface>) -> Option<(PopupSurface, [f32; 2])> {
-        let menu = self.window.popup(HeadlessPopupSlot::Menu)?;
-        let surface = PopupSurface { slot: RuntimePopupSlot::Menu, generation: menu.generation };
+        let menu = self.window.popup(PopupSlot::Menu)?;
+        let surface = PopupSurface { slot: PopupSlot::Menu, generation: menu.generation };
         let rect = ctk_scene::Rect::new(menu.origin[0], menu.origin[1], menu.logical_size[0] as f32, menu.logical_size[1] as f32);
         if captured.map_or_else(|| rect.contains(pos), |owner| owner == surface) {
             Some((surface, [pos[0] - rect.x, pos[1] - rect.y]))
@@ -676,7 +662,7 @@ impl ShellBridge {
         });
         if let Some(surface) = dismiss {
             self.close_popup_if_generation(
-                to_headless_slot(surface.slot),
+                surface.slot,
                 Some(surface.generation),
                 false,
             );
@@ -733,14 +719,14 @@ impl ShellBridge {
         self.shared.telemetry.closed.store(true, Ordering::Release);
     }
 
-    fn set_popup_mapped_flag(&self, slot: HeadlessPopupSlot, mapped: bool) {
+    fn set_popup_mapped_flag(&self, slot: PopupSlot, mapped: bool) {
         match slot {
-            HeadlessPopupSlot::Menu => self
+            PopupSlot::Menu => self
                 .shared
                 .telemetry
                 .menu_popup_mapped
                 .store(mapped, Ordering::Release),
-            HeadlessPopupSlot::Tooltip => self
+            PopupSlot::Tooltip => self
                 .shared
                 .telemetry
                 .tooltip_popup_mapped
@@ -748,13 +734,13 @@ impl ShellBridge {
         }
     }
 
-    fn close_popup(&mut self, slot: HeadlessPopupSlot, notify_ui: bool) {
+    fn close_popup(&mut self, slot: PopupSlot, notify_ui: bool) {
         self.close_popup_if_generation(slot, None, notify_ui);
     }
 
     fn close_popup_if_generation(
         &mut self,
-        slot: HeadlessPopupSlot,
+        slot: PopupSlot,
         expected_generation: Option<u64>,
         notify_ui: bool,
     ) {
@@ -764,17 +750,16 @@ impl ShellBridge {
             return;
         }
         let removed = self.window.close_popup(slot);
-        let rt_slot = to_runtime_slot(slot);
         self.set_popup_mapped_flag(slot, false);
-        self.router.set_popup_generation(rt_slot, None);
+        self.router.set_popup_generation(slot, None);
         if let Some(active) = removed {
             let _ = self.comp_tx.send(CompMsg::PopupClose {
-                slot: rt_slot,
+                slot,
                 generation: active.generation,
             });
             if notify_ui {
                 self.ui_tx.send(ShellUiMsg::PopupDismissed {
-                    slot: rt_slot,
+                    slot,
                     generation: active.generation,
                 });
             }
@@ -783,16 +768,15 @@ impl ShellBridge {
 
     fn close_all_popups(&mut self, notify_ui: bool) {
         for (slot, active) in self.window.close_all_popups() {
-            let rt_slot = to_runtime_slot(slot);
             self.set_popup_mapped_flag(slot, false);
-            self.router.set_popup_generation(rt_slot, None);
+            self.router.set_popup_generation(slot, None);
             let _ = self.comp_tx.send(CompMsg::PopupClose {
-                slot: rt_slot,
+                slot,
                 generation: active.generation,
             });
             if notify_ui {
                 self.ui_tx.send(ShellUiMsg::PopupDismissed {
-                    slot: rt_slot,
+                    slot,
                     generation: active.generation,
                 });
             }
@@ -844,7 +828,7 @@ impl ShellBridge {
                 self.send_configure(0, false, focus_changed, now);
             }
             ShellCmd::OpenPopup(spec) => {
-                let slot = to_headless_slot(spec.slot);
+                let slot = spec.slot;
                 let (closed, serial, size) = self.window.open_popup(
                     slot,
                     spec.generation,
@@ -853,11 +837,10 @@ impl ShellBridge {
                     spec.opened_input_ns,
                 );
                 for (closed_slot, generation) in closed {
-                    let rt_slot = to_runtime_slot(closed_slot);
                     self.set_popup_mapped_flag(closed_slot, false);
-                    self.router.set_popup_generation(rt_slot, None);
+                    self.router.set_popup_generation(closed_slot, None);
                     let _ = self.comp_tx.send(CompMsg::PopupClose {
-                        slot: rt_slot,
+                        slot: closed_slot,
                         generation,
                     });
                 }
@@ -877,7 +860,7 @@ impl ShellBridge {
                 });
             }
             ShellCmd::ClosePopup { slot, generation } => {
-                self.close_popup_if_generation(to_headless_slot(slot), Some(generation), false);
+                self.close_popup_if_generation(slot, Some(generation), false);
             }
             ShellCmd::SetImeState(ime) => {
                 let state = to_headless_ime_state(&ime);
@@ -925,7 +908,7 @@ impl ShellBridge {
                     ) {
                         if let Some(surface) = dismiss {
                             self.close_popup_if_generation(
-                                to_headless_slot(surface.slot),
+                                surface.slot,
                                 Some(surface.generation),
                                 false,
                             );
@@ -959,7 +942,7 @@ impl ShellBridge {
             } => {
                 if let Some(active) = self.window.popup(slot) {
                     self.route_input(RouterInput::PopupPointerMotion {
-                        slot: to_runtime_slot(slot),
+                        slot,
                         generation: active.generation,
                         position_logical,
                     });
@@ -971,7 +954,7 @@ impl ShellBridge {
             } => {
                 if let Some(active) = self.window.popup(slot) {
                     self.route_input(RouterInput::PopupPointerClick {
-                        slot: to_runtime_slot(slot),
+                        slot,
                         generation: active.generation,
                         source: PointerSource::Mouse {
                             button: CtkMouseButton::Primary,
@@ -988,7 +971,7 @@ impl ShellBridge {
             } => {
                 let pen_phase = to_pen_contact_phase(phase);
                 let popup_surface = self.window.popup(slot).map(|active| PopupSurface {
-                    slot: to_runtime_slot(slot),
+                    slot,
                     generation: active.generation,
                 });
                 let mut dismiss = None;
@@ -1009,7 +992,7 @@ impl ShellBridge {
                 );
                 if let Some(surface) = dismiss {
                     self.close_popup_if_generation(
-                        to_headless_slot(surface.slot),
+                        surface.slot,
                         Some(surface.generation),
                         false,
                     );
@@ -1023,7 +1006,7 @@ impl ShellBridge {
                 });
                 if let Some((generation, sz, opened_input_ns)) = info {
                     let _ = self.comp_tx.send(CompMsg::PopupConfigure {
-                        slot: to_runtime_slot(slot),
+                        slot,
                         generation,
                         serial,
                         ack: Box::new(HeadlessPopupAckAdapter {
@@ -1104,7 +1087,7 @@ impl ShellBridge {
                 );
                 if let Some(surface) = dismiss {
                     self.close_popup_if_generation(
-                        to_headless_slot(surface.slot),
+                        surface.slot,
                         Some(surface.generation),
                         false,
                     );
@@ -1168,10 +1151,9 @@ impl ShellBridge {
                 });
             }
             HeadlessEvent::Key { key } => {
-                self.route_input(RouterInput::Key {
-                    key: to_widget_key(key),
-                    time_ns: now,
-                });
+                let key = to_widget_key(key);
+                let end = ctk::KeyEvent::End(ctk::KeyEnd::Released(key.keysym));
+                for key in [key.into(), end] { self.route_input(RouterInput::Key { key, time_ns: now }); }
             }
             HeadlessEvent::Modifiers(modifiers) => {
                 self.modifiers = to_widget_modifiers(modifiers);

@@ -32,6 +32,39 @@ pub struct LabeledSliderLayout {
     pub track_rect: Rect,
 }
 
+impl LabeledSliderLayout {
+    pub fn row(rect: Rect, label_line_height: f32, track_h: f32, readout_width: Option<f32>) -> Self {
+        let header_h = GTK_HEADER_H.min(rect.height);
+        let wide = rect.width >= GTK_ROW_MIN_W;
+        let readout_col = if wide {
+            GTK_TRACK_RIGHT_INSET
+        } else {
+            (rect.width * 0.42).clamp(READOUT_MIN_W.min(rect.width * 0.5), GTK_TRACK_RIGHT_INSET)
+        };
+        let track_left = if wide { GTK_TRACK_LEFT_INSET } else { 0.0 };
+        let readout_w = readout_width.unwrap_or_else(|| (readout_col - GTK_READOUT_GAP).max(READOUT_MIN_W.min(readout_col)));
+        let label_h = label_line_height.min(header_h);
+        let label_w = (rect.width - readout_col - LABEL_GAP).max(12.0);
+        let band_h = GTK_TRACK_BAND_H.min(rect.height);
+        let track_y = rect.max_y() - band_h + (band_h - track_h) * 0.5;
+        Self {
+            label_rect: Rect::new(rect.x, rect.y + (header_h - label_h) * 0.5, label_w, label_h),
+            readout_rect: Rect::new(
+                rect.max_x() - readout_w,
+                rect.max_y() - header_h,
+                readout_w,
+                header_h,
+            ),
+            track_rect: Rect::new(
+                rect.x + track_left,
+                track_y,
+                (rect.width - track_left - readout_col).max(12.0),
+                track_h,
+            ),
+        }
+    }
+}
+
 pub fn slider_thumb_offset(track: Rect, vertical: bool, fill: f32) -> [f32; 2] {
     let clamped = fill.clamp(0.0, 1.0);
     if vertical { [0.0, -track.height * clamped] } else { [track.width * clamped, 0.0] }
@@ -68,34 +101,7 @@ impl<C: Copy> LabeledSlider<'_, C> {
     pub fn layout(rect: Rect, style: &SliderStyle) -> LabeledSliderLayout {
         let (track_h, thumb_d) = (style.track_height, style.thumb_diameter);
         if thumb_d == 0.0 {
-            let header_h = GTK_HEADER_H.min(rect.height);
-            let wide = rect.width >= GTK_ROW_MIN_W;
-            let readout_col = if wide {
-                GTK_TRACK_RIGHT_INSET
-            } else {
-                (rect.width * 0.42).clamp(READOUT_MIN_W.min(rect.width * 0.5), GTK_TRACK_RIGHT_INSET)
-            };
-            let track_left = if wide { GTK_TRACK_LEFT_INSET } else { 0.0 };
-            let readout_w = (readout_col - GTK_READOUT_GAP).max(READOUT_MIN_W.min(readout_col));
-            let label_h = style.label_text.line_height.min(header_h);
-            let label_w = (rect.width - readout_col - LABEL_GAP).max(12.0);
-            let band_h = GTK_TRACK_BAND_H.min(rect.height);
-            let track_y = rect.max_y() - band_h + (band_h - track_h) * 0.5;
-            return LabeledSliderLayout {
-                label_rect: Rect::new(rect.x, rect.y + (header_h - label_h) * 0.5, label_w, label_h),
-                readout_rect: Rect::new(
-                    rect.max_x() - readout_w,
-                    rect.max_y() - header_h,
-                    readout_w,
-                    header_h,
-                ),
-                track_rect: Rect::new(
-                    rect.x + track_left,
-                    track_y,
-                    (rect.width - track_left - readout_col).max(12.0),
-                    track_h,
-                ),
-            };
+            return LabeledSliderLayout::row(rect, style.label_text.line_height, track_h, None);
         }
         let label_h = style.label_text.line_height.min(rect.height * 0.48);
         let readout_w = (rect.width * 0.42).clamp(READOUT_MIN_W, READOUT_MAX_W);
@@ -120,6 +126,11 @@ impl<C: Copy> LabeledSlider<'_, C> {
     ) -> LabeledSliderLayout {
         let style = theme.slider_style(self.class, ctx.tone, self.state);
         let layout = Self::layout(self.rect, &style);
+        self.paint_layout(ctx, layout, &style);
+        layout
+    }
+
+    pub fn paint_layout<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, layout: LabeledSliderLayout, style: &SliderStyle) {
         ctx.declare(layout.label_rect)
             .text(self.label, style.label_text, style.label_color, TextAlign::Start)
             .text_truncate(TextTruncate::Ellipsis)
@@ -174,9 +185,8 @@ impl<C: Copy> LabeledSlider<'_, C> {
         let d = style.thumb_diameter;
         if d > 0.0 {
             let thumb = Rect::new(track.x - d * 0.5, track.y + track.height * 0.5 - d * 0.5, d, d);
-            paint_thumb(ctx, self.thumb_transform, thumb, &style);
+            paint_thumb(ctx, self.thumb_transform, thumb, style);
         }
-        layout
     }
 }
 

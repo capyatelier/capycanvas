@@ -159,6 +159,7 @@ pub struct UiSnapshot {
     pub proof_mode: crate::ProofMode,
     pub proof_print: Arc<crate::proof_panel::PrintProofView>,
     proof_source: Option<(Arc<layer_core::Output>, PrintProofInputs)>,
+    pub layer_drop_receipt: Option<Arc<crate::LayerDropReceipt>>,
     pub layer_context_receipt: Option<Arc<crate::LayerContextReceipt>>,
     pub layout_input: Arc<crate::LayoutResolveInput<'static>>,
     pub stats: Arc<Option<crate::StatsView>>,
@@ -202,6 +203,14 @@ impl UiSnapshot {
     pub fn canvas_bar_menu(&self, context: crate::CanvasBarContext, id: crate::CanvasBarMenuId) -> Option<&crate::ContextMenu> {
         self.presented_canvas_bar().filter(|(bar, _)| bar.context == context)?;
         self.canvas_bar_menus.iter().find_map(|(key, menu)| (*key == id).then_some(menu))
+    }
+
+    pub fn collapsed_rail_menu(&self, column: u32, panel: Option<crate::Panel>) -> Option<crate::ContextMenu> {
+        let (layout, settings) = (&self.layout.workspace.layout, &self.settings);
+        let target = panel.map_or(crate::ContextTarget::Column { column }, |panel| crate::ContextTarget::Panel { panel });
+        let mut menu = layout.context_menu_localized_on(target, settings.platform, &settings.localization).ok()?;
+        if self.layout.workspace_id.is_some() { menu.bind_managed_workspace(target, layout, &settings.localization); }
+        Some(menu.with_shortcuts_localized(&settings.settings, settings.platform, &settings.localization))
     }
 
     pub fn color_panel_menu(&self, target: crate::ContextTarget) -> Option<crate::ContextMenu> {
@@ -324,6 +333,7 @@ impl UiSnapshot {
             },
             proof_print: Default::default(),
             proof_source: None,
+            layer_drop_receipt: None,
             layer_context_receipt: None,
             layout_input: Arc::new(
                 crate::LayoutResolveInput::from(state.workspace.layout.clone())
@@ -517,6 +527,7 @@ impl UiSnapshot {
             },
             proof_print: self.proof_print.clone(),
             proof_source: self.proof_source.clone(),
+            layer_drop_receipt: self.layer_drop_receipt.clone(),
             layer_context_receipt: self.layer_context_receipt.clone(),
             layout_input: if layout_dirty {
                 Arc::new(
@@ -607,6 +618,7 @@ impl UiSnapshot {
         if next.color_menu_context.is_none() || mask & (regions::BRUSH | regions::DOCUMENT) != 0 {
             next.color_menu_context = Some(session.color_menu_context());
         }
+        next.layer_drop_receipt = session.layer_drop_receipt.clone();
         next.layer_context_receipt = session.layer_context_receipt.clone();
         if (mask & (regions::DOCUMENT | regions::SETTINGS | regions::COMMANDS)) != 0 || self.revision == 0 {
             next.sdr_rendition = session.effective_sdr_rendition();

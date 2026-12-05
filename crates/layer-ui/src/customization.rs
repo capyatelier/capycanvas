@@ -754,6 +754,45 @@ pub struct ContextMenu {
     pub sections: Vec<Vec<ContextMenuItem>>,
 }
 impl ContextMenu {
+    pub(crate) fn bind_managed_workspace(&mut self, target: ContextTarget, layout: &DockLayout, localization: &Localizer) {
+        fn route(items: &mut [Vec<ContextMenuItem>]) {
+            for item in items.iter_mut().flatten() {
+                let command = match &item.action {
+                    Some(UiAction::Customize {
+                        action: CustomizationAction::NewToolbar { group },
+                    }) => Some(WorkspaceCommand::NewToolbar { group: *group }),
+                    Some(UiAction::Customize {
+                        action: CustomizationAction::ManageToolbars,
+                    }) => Some(WorkspaceCommand::ManageToolbars),
+                    _ => None,
+                };
+                if let Some(command) = command {
+                    item.action = Some(UiAction::WorkspaceManager { command });
+                }
+                route(&mut item.sections);
+            }
+        }
+        route(&mut self.sections);
+        let panel = match target {
+            ContextTarget::Panel { panel }
+            | ContextTarget::Ribbon { panel }
+            | ContextTarget::Tile { panel, .. } => Some(panel),
+            ContextTarget::Group { group } => layout.group_panels(group)
+                .ok()
+                .filter(|p| p.len() == 1)
+                .map(|p| p[0]),
+            _ => None,
+        };
+        if let Some(panel) = panel.filter(|p| p.kind() == PanelKind::Tiles) {
+            self.sections.push(vec![ContextMenuItem::command(
+                localization.text(MessageId::WORKSPACE_ACTION_SAVE_TO_TOOLBAR_LIBRARY).to_string(),
+                UiAction::WorkspaceManager {
+                    command: WorkspaceCommand::SaveToolbar { panel },
+                },
+            )]);
+        }
+    }
+
     pub(crate) fn with_shortcuts(self, settings: &Settings, platform: Platform) -> Self {
         self.with_shortcuts_localized(settings, platform, &Localizer::shared(UiLanguage::English))
     }

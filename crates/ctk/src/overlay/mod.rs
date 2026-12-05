@@ -9,7 +9,6 @@ use ctk_scene::{EffectTree, HitRegionBuilder, Rect, SceneTransaction, ScrollTree
 use crate::interaction::InteractionSnapshot;
 use crate::paint::PaintCtx;
 use crate::retained::SubtreeBuilder;
-use crate::style::{MenuCatalog, TooltipCatalog};
 
 pub use dialog::{
     ModalDialog, ModalDialogButton, ModalKeyAction, SearchDialog,
@@ -24,23 +23,6 @@ pub use toast::{ToastBanner, toast_banner_rect};
 pub use tooltip::TooltipPopup;
 
 pub fn pointer_anchor([x, y]: [f32; 2]) -> Rect { Rect::new(x, y, 1.0, 1.0) }
-
-pub fn build_popup_scene<K, A, MC, TC, Th>(
-    popup: &PopupModel<K, A>, menu_class: MC, tooltip_class: TC,
-    hovered_item: Option<usize>, scale: f32, theme: &Th,
-) -> SceneTransaction
-where
-    MC: Copy,
-    TC: Copy,
-    Th: MenuCatalog<Class = MC> + TooltipCatalog<Class = TC>,
-{
-    match popup.kind {
-        PopupKind::Menu { .. } => {
-            MenuPopup { class: menu_class, popup, hovered_item, scale }.scene(theme)
-        }
-        PopupKind::Tooltip { .. } => TooltipPopup { class: tooltip_class, popup, scale }.scene(theme),
-    }
-}
 
 pub(crate) fn popup_scene(logical_size: [u32; 2], scale: f32, paint: impl FnOnce(&mut PaintCtx<'_, (), ()>)) -> SceneTransaction {
     let (w, h) = (logical_size[0].max(1) as f32, logical_size[1].max(1) as f32);

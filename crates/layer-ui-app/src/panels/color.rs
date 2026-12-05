@@ -36,7 +36,6 @@ impl ColorPanel {
     pub fn new() -> Self {
         Self { drag: None, last_click: DoubleClickTracker::new(), pressed_slot: None, pending_release_seq: None }
     }
-    pub(crate) fn has_extra_interaction(&self) -> bool { self.drag.is_some() || self.pending_release_seq.is_some() }
 
     fn editable_slot(part: &PanelPart) -> Option<ColorSlot> {
         match part.button_action()? {
@@ -59,12 +58,12 @@ impl ColorPanel {
                 (ContextTarget::ColorSlot { slot }, node, anchor)
             }
         };
-        let (Some(context), Some(model)) = (snap.color_menu_context, snap.color_panel_menu(target)) else { return Update::ignored(); };
+        let Some(context) = snap.color_menu_context else { return Update::ignored(); };
         self.last_click.clear();
         let node = ctx.scoped_node(base_node);
         let anchor = point.map_or(anchor, ctk::overlay::pointer_anchor);
-        Update::intent(AppIntent::OpenContextMenu { key: crate::popup::AppPopupKey::ColorContext { target, context: context.edit },
-            model, anchor, opener: Some((ctx.panel_mount, Some(node))) }).with_focus(node)
+        let menu = crate::popup::MenuSource::Published(crate::popup::AppPopupKey::ColorContext { target, context: context.edit });
+        Update::intent(menu.open(anchor, Some((ctx.panel_mount, Some(node))))).with_focus(node)
     }
 
     fn start_drag(&mut self, scope: ColorContactScope, drag: ColorStageContact, action: ColorAction) -> Update<AppIntent> {
@@ -81,6 +80,7 @@ impl ColorPanel {
 }
 
 impl PanelModule for ColorPanel {
+    fn has_extra_interaction(&self) -> bool { self.drag.is_some() || self.pending_release_seq.is_some() }
 
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {

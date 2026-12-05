@@ -422,6 +422,38 @@ pub use layer_core::OccurrenceDropPosition as LayerDropPosition;
 pub enum LayerDropSurface { #[default] Row, Thumbnail }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerDropHint { pub target: u64, pub position: LayerDropPosition, pub effect_owner: Option<u64> }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayerDropBand { Top, UpperMiddle, LowerMiddle, Bottom }
+impl LayerDropBand {
+    pub fn at(fraction: f32) -> Self {
+        if fraction < 0.25 { Self::Top }
+        else if fraction < 0.5 { Self::UpperMiddle }
+        else if fraction < 0.75 { Self::LowerMiddle }
+        else { Self::Bottom }
+    }
+    pub(crate) fn fraction(self) -> f32 {
+        match self { Self::Top => 0., Self::UpperMiddle => 0.25, Self::LowerMiddle => 0.5, Self::Bottom => 0.75 }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerDropProbe {
+    pub request: u64,
+    pub contact: u64,
+    pub document_epoch: u64,
+    pub document_revision: u64,
+    pub workspace: Option<String>,
+    pub source: u64,
+    pub target: u64,
+    pub band: LayerDropBand,
+    pub surface: LayerDropSurface,
+}
+impl LayerDropProbe {
+    pub fn matches_context(&self, epoch: u64, revision: u64, workspace: Option<&str>) -> bool {
+        self.document_epoch == epoch && self.document_revision == revision && self.workspace.as_deref() == workspace
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerDropReceipt { pub probe: LayerDropProbe, pub hint: Option<LayerDropHint> }
 /// Captured destination for an external image insertion. Resolve and validate
 /// again against the same document revision when prepared sources arrive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -623,6 +655,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn layer_drop_edit(&self,id:u64,target:u64,fraction:f32,surface:LayerDropSurface)->Result<Option<(Edit,LayerDropHint)>,String> {
         if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction){return Err("Invalid layer drop position".into());}
+        let fraction = LayerDropBand::at(fraction).fraction();
         let doc=self.engine.document();let scene=doc.scene();let handle=occurrence_handle(id)?;let target=occurrence_handle(target)?;
         let row=scene.occurrence(target).ok_or("Unknown destination")?;
         let attach=surface==LayerDropSurface::Thumbnail&&scene.effect(handle).is_some_and(|e|e.program.kind==layer_core::EffectKind::Adjustment);

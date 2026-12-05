@@ -33,7 +33,6 @@ fn nav_msg(phase: ContactPhase, rect: Rect, pos: [f32; 2]) -> AppIntent {
 impl Default for NavigatorPanel { fn default() -> Self { Self::new() } }
 impl NavigatorPanel {
     pub fn new() -> Self { Self { overview_drag: None, pending_release_seq: None, last_scale: 1.0 } }
-    pub(crate) fn has_extra_interaction(&self) -> bool { self.overview_drag.is_some() || self.pending_release_seq.is_some() }
 
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
         self.pending_release_seq = None;
@@ -43,6 +42,7 @@ impl NavigatorPanel {
 }
 
 impl PanelModule for NavigatorPanel {
+    fn has_extra_interaction(&self) -> bool { self.overview_drag.is_some() || self.pending_release_seq.is_some() }
 
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {

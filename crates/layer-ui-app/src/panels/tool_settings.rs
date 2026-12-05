@@ -9,7 +9,7 @@ use layer_ui::{
     NumericKind, Panel, ToolSetting, UiAction,
 };
 use layer_ui_kit::components::controls::{
-    TextRole, ToolChoiceItem, ToolChoices, ToolField, ToolNumberStyle, build_tool_settings_rows,
+    TextRole, ToolChoiceItem, ToolChoices, ToolField, ToolNumberStyle, ToolSettingsRow, build_tool_settings_rows,
     labeled_control_rows,
 };
 use layer_ui_kit::components::number_row::{
@@ -26,6 +26,11 @@ use crate::panels::{
     PanelModule, PanelPart, PanelPartKey,
     dispatch_standard_panel_event, paint_labeled_context_menu_button, paint_tool_choice_menu, paint_tool_controls,
 };
+
+fn snapshot_tool_settings_rows(snap: &layer_ui::UiSnapshot) -> Vec<ToolSettingsRow<'_>> {
+    build_tool_settings_rows(snap.brush.tool_panel_settings(), &snap.brush.tool_extra,
+        &snap.brush.tool_actions, &snap.commands, &snap.settings.localization)
+}
 
 pub(crate) fn choice_action(choice: ToolChoiceItem<'_>) -> UiAction {
     match choice {
@@ -63,8 +68,6 @@ impl ToolSettingsPanel {
         }
     }
 
-    pub(crate) fn extra_revision(&self) -> u64 { self.controls.revision }
-    pub(crate) fn has_extra_interaction(&self) -> bool { self.controls.state.has_active_drag() || self.gradient.dragging() }
 
 }
 
@@ -74,14 +77,16 @@ pub(super) fn content_height(ctx: &PanelMeasureContext<'_>) -> f32 {
         let rows = if ctx.snapshot.brush.color_picker.calibrating { 1. } else { 2. };
         rows * MEASURE_ROW_HEIGHT
     } else {
-        build_tool_settings_rows(ctx.snapshot.brush.tool_panel_settings(), &ctx.snapshot.brush.tool_extra,
-            &ctx.snapshot.brush.tool_actions, &ctx.snapshot.commands, &ctx.snapshot.settings.localization)
+        snapshot_tool_settings_rows(ctx.snapshot)
             .iter().map(|row| row.height(ctx.inner_width, gap) + gap).sum()
     };
     ctx.metrics.spacing.panel_inset * 2. + content
 }
 
 impl PanelModule for ToolSettingsPanel {
+    fn extra_revision(&self) -> u64 { self.controls.revision }
+    fn has_extra_interaction(&self) -> bool { self.controls.state.has_active_drag() || self.gradient.dragging() }
+    fn held_key(&self, node: accesskit::NodeId) -> Option<&ctk::HeldKey> { self.gradient.held_key(node) }
     fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::InlineTextEditor> { self.controls.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
 
@@ -104,13 +109,7 @@ impl PanelModule for ToolSettingsPanel {
             }
             return;
         }
-        let rows = build_tool_settings_rows(
-            ctx.snapshot.brush.tool_panel_settings(),
-            &ctx.snapshot.brush.tool_extra,
-            &ctx.snapshot.brush.tool_actions,
-            &ctx.snapshot.commands,
-            &ctx.snapshot.settings.localization,
-        );
+        let rows = snapshot_tool_settings_rows(ctx.snapshot);
         let row_gap = m.spacing.sm;
         let column = rows.iter().fold(Flex::column().gap(row_gap), |f, row| {
             f.slot(Main::Fixed(row.height(viewport.width, row_gap)), Span::FILL)
@@ -329,7 +328,7 @@ mod tests {
 
         let mut s = session();
         let brush_snap = snapshot_of(&s);
-        let brush_rows = build_tool_settings_rows(
+        let brush_rows = layer_ui_kit::components::controls::build_tool_settings_rows(
             &brush_snap.brush.tool_settings, &brush_snap.brush.tool_extra,
             &brush_snap.brush.tool_actions, &brush_snap.commands, &brush_snap.settings.localization,
         );
@@ -348,7 +347,7 @@ mod tests {
             let _ = s.dispatch(act);
         }
         let tonal_snap = snapshot_of(&s);
-        let tonal_rows = build_tool_settings_rows(
+        let tonal_rows = layer_ui_kit::components::controls::build_tool_settings_rows(
             &tonal_snap.brush.tool_settings, &tonal_snap.brush.tool_extra,
             &tonal_snap.brush.tool_actions, &tonal_snap.commands, &tonal_snap.settings.localization,
         );
@@ -429,6 +428,19 @@ mod tests {
         let calibration = menus(&host);
         assert_eq!(calibration.len(), 1);
         assert!(matches!(calibration[0].1.sections[0][0].action, Some(UiAction::SetColorSampleSize { .. })));
+
+        let node = calibration[0].0;
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+        let capture = layer_ui::WorkspaceCapture::from_template(&session.state().workspace.layout).unwrap();
+        let previous = session.state().toolbar_context_generation;
+        session.adopt_workspace(layer_ui::PreparedWorkspace::new(capture).unwrap()).unwrap();
+        assert_ne!(previous, session.state().toolbar_context_generation);
+        host.update_snapshot(Arc::new(snapshot_of(&session)), 7);
+        let focus = host.focused_a11y_node();
+        let stale = host.apply_accessibility_action(click(node), 8);
+        assert_eq!(host.focused_a11y_node(), focus);
+        assert!(!stale.consumed && !stale.popup_changed && host.active_menu_popup().is_none(), "presented menu cannot reopen in the replacement workspace");
     }
 
     #[test]
@@ -577,10 +589,10 @@ mod tests {
         host.ack_scene_presented(7);
         let mouse = |phase, pos, t| PointerEvent::mouse(MouseButton::Primary, phase, pos, viewport, t);
         let origin = session.state().brush.diameter;
-        host.dispatch_pointer_for_scene(mouse(PointerPhase::Down, inside, 10), 7);
+        host.dispatch_pointer_for_scene(mouse(PointerPhase::Down, inside, 10), 7, None);
         assert!(host.has_pointer_capture());
         assert_eq!(host.desired_cursor(), CursorIcon::NsResize);
-        let moved = host.dispatch_pointer_for_scene(mouse(PointerPhase::Move, outside, 11), 7);
+        let moved = host.dispatch_pointer_for_scene(mouse(PointerPhase::Move, outside, 11), 7, None);
         assert!(host.has_pointer_capture() && moved.cursor_changed);
         for a in moved.into_ui_actions() { session.dispatch(a).unwrap(); }
         assert!(session.state().brush.diameter > origin);
@@ -590,7 +602,7 @@ mod tests {
         assert_eq!(host.desired_cursor(), CursorIcon::NsResize);
         host.presented_hover(Some((outside, src, Default::default())), 13);
         assert_eq!(host.desired_cursor(), CursorIcon::Default);
-        let up = host.dispatch_pointer_for_scene(mouse(PointerPhase::Up, outside, 14), 7);
+        let up = host.dispatch_pointer_for_scene(mouse(PointerPhase::Up, outside, 14), 7, None);
         assert!(up.consumed && !host.has_pointer_capture());
     }
 

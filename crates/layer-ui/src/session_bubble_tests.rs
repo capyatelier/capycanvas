@@ -1530,11 +1530,17 @@ fn undo_and_redo_share_one_bubble() {
     let bubble = view(&s, id);
     assert_eq!((bubble.kind, bubble.face), (BubbleKind::History, HISTORY_BUBBLE));
     assert_eq!(bubble.buttons.iter().map(|b| b.enabled).collect::<Vec<_>>(), [false, false]);
+    assert!(!bubble.accepts_face_tap(BubbleHit::Half(0), history_center(0)));
+    assert!(BubbleHit::Half(0).face_contact());
     let again = take_control(&mut s, ToolbarControl::Command { command: CommandId::Undo }, [300., 300.]);
     assert_eq!((again, s.bubbles().len()), (id, 1), "taking undo moves the same bubble");
     let layers = s.state.layers.len();
     s.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
     assert_eq!(view(&s, id).buttons.iter().map(|b| b.enabled).collect::<Vec<_>>(), [true, false]);
+    let active = view(&s, id);
+    assert!(active.accepts_face_tap(BubbleHit::Half(0), history_center(0)));
+    assert!(!active.accepts_face_tap(BubbleHit::Half(0), history_center(1)));
+    assert!(!active.accepts_face_tap(BubbleHit::Half(1), history_center(1)));
     act(&mut s, BubbleAction::Tap { id, position: [12., 0.] }).unwrap();
     assert_eq!(s.state.layers.len(), layers + 1, "a disabled redo does nothing");
     act(&mut s, BubbleAction::Tap { id, position: [-12., 0.] }).unwrap();

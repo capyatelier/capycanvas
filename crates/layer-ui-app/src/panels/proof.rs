@@ -58,8 +58,6 @@ impl ProofPanel {
         let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::ProofNumber(_)));
         Self { sliders, scroll: ScrollView::new(scroll_key), dial_drag: None, optimistic_sdr: None, last_part_click: DoubleClickTracker::new(), revision: 0 }
     }
-    pub(crate) fn extra_revision(&self) -> u64 { self.revision }
-    pub(crate) fn has_extra_interaction(&self) -> bool { self.dial_drag.is_some() || self.optimistic_sdr.is_some_and(|(_, s)| s.is_some()) }
     pub(crate) fn optimistic_sdr(&self) -> Option<SdrRendition> { self.optimistic_sdr.map(|(r, _)| r) }
     fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
 
@@ -82,6 +80,8 @@ impl ProofPanel {
 }
 
 impl PanelModule for ProofPanel {
+    fn extra_revision(&self) -> u64 { self.revision }
+    fn has_extra_interaction(&self) -> bool { self.dial_drag.is_some() || self.optimistic_sdr.is_some_and(|(_, s)| s.is_some()) }
 
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
@@ -128,7 +128,7 @@ impl PanelModule for ProofPanel {
                 ctx.push_part_cursor(dial_rect, CursorIcon::Crosshair, PanelPart::ProofDial { size: dial_size });
                 let values = [recipe.exposure, recipe.highlight_color];
                 for (((control, label), rect), value) in localized_number_controls(loc).into_iter().zip(sliders).zip(values) {
-                    ctx.numeric_slider(SliderId::ProofNumber(control.key), &label, &control.numeric, value, rect);
+                    ctx.numeric_slider(SliderId::ProofNumber(control.key), Some(&label), &control.numeric, value, rect, true);
                 }
             }
             ProofMode::Print => paint_print_controls(ctx, layout.content),

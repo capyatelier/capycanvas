@@ -41,7 +41,7 @@ pub use dispatch::{
     PointerEvent, PointerPhase, PointerSource, ScrollInput, button_pointer_update, click_button_pointer,
 };
 pub use epoch::{
-    DesiredPlatformState, Epoch, PlatformDiff, PlatformReconciler, PopupSurfaceSpec, ShellEpochs,
+    DesiredPlatformState, Epoch, PlatformDiff, PlatformReconciler, PopupSlot, PopupSurfaceSpec, ShellEpochs,
     Tracked,
 };
 pub use focus::{
@@ -73,7 +73,7 @@ pub use overlay::{
     ModalKeyAction, PopupA11yIds, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel,
     PopupStack, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction,
     TOOLTIP_DELAY_NS, ToastBanner, TooltipPhase, TooltipPopup,
-    build_popup_scene, classify_modal_key, toast_banner_rect,
+    classify_modal_key, toast_banner_rect,
 };
 pub use paint::{
     ActiveScroll, Element, GlassArcSpec, PaintCtx, RingArcSpec, ScrollGuard, ScrollScope,
@@ -105,7 +105,7 @@ pub use style::{
 };
 pub use text_edit::{
     EditEnd, ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor, MountedTextEditor, TextEditEvent, TextEditResult,
-    KeyModifiers, KeyPress,
+    HeldKey, KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress, KeyRepeat,
 };
 pub use tree::{
     PodDamageTracker, StableTransformPool, WidgetId,

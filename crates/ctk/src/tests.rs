@@ -2606,6 +2606,9 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     assert_eq!(shell.desired_cursor(), CursorIcon::Grab);
     assert_eq!(shell.next_timer_ns(&comps), Some(100 + LONG_PRESS_NS));
 
+    assert!(shell.glass.mark_moving(1));
+    let moving = shell.glass.revision().raw();
+    assert!(!shell.glass.mark_moving(1));
     let second_finger_up = crate::dispatch_pointer_event(
         &mut comps,
         &hits, &mut shell,
@@ -2614,11 +2617,15 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         |_, _, _, _, _| false,
         |_, _| (),
     );
+    assert!(!second_finger_up.glass_changed);
+    assert_eq!(shell.glass.revision().raw(), moving);
     assert!(!second_finger_up.consumed);
     assert_eq!(shell.desired_cursor(), CursorIcon::Grab);
     assert!(comps.has_capture());
 
     let lp_out = crate::dispatch_timers(&mut comps, &mut shell, 100 + LONG_PRESS_NS, &tip_style, |_| ());
+    assert!(lp_out.glass_changed);
+    assert_eq!(shell.glass.revision().raw(), moving + 1);
     assert_eq!(lp_out.intents_vec(), vec![Msg::Cancelled(pen), Msg::LongPressed(pen, 1)]);
     assert_eq!(lp_out.effects_vec(), vec![Effect::CancelFling(area_a)]);
     assert!(!comps.has_capture());
@@ -2632,6 +2639,8 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         |_, _, _, _, _| false,
         |_, _| (),
     );
+    assert!(!trailing_up.glass_changed);
+    assert_eq!(shell.glass.revision().raw(), moving + 1);
     assert!(trailing_up.consumed);
     assert!(trailing_up.intents_vec().is_empty());
 

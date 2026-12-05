@@ -156,7 +156,7 @@ pub use clipboard::{clipboard_document, clipboard_color_changes, ClipboardCaptur
 pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
 pub use canvas_bar::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarSide, CanvasBarView, place_canvas_bar};
 pub use art_layers::{
-    GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropHint, LayerDropPosition, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, layer_footer_overflow,
+    GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, layer_footer_overflow,
 };
 #[path = "application_menu.rs"]
 mod application_menu;
@@ -321,6 +321,7 @@ pub struct UiSession<R: CanvasRenderer> {
     papers: crate::paper_library::PaperLibrary,
     object_motion: Option<object_motion::ObjectMotion>,
     property_editor:effects::PropertyEditorState,
+    pub(crate) layer_drop_receipt: Option<std::sync::Arc<crate::LayerDropReceipt>>,
     pub(crate) layer_context_receipt: Option<std::sync::Arc<crate::LayerContextReceipt>>,
     sdr_gesture: Option<layer_core::color::hdr::SdrRendition>,
     last_proof_mode: Option<ProofMode>,
@@ -616,6 +617,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             papers: Default::default(),
             object_motion: None,
             property_editor:Default::default(),
+            layer_drop_receipt: None,
             layer_context_receipt: None,
             sdr_gesture: None,
             last_proof_mode: None,
@@ -883,46 +885,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         if self.managed_workspace.is_some() {
-            fn route(items: &mut [Vec<ContextMenuItem>]) {
-                for item in items.iter_mut().flatten() {
-                    let command = match &item.action {
-                        Some(UiAction::Customize {
-                            action: CustomizationAction::NewToolbar { group },
-                        }) => Some(WorkspaceCommand::NewToolbar { group: *group }),
-                        Some(UiAction::Customize {
-                            action: CustomizationAction::ManageToolbars,
-                        }) => Some(WorkspaceCommand::ManageToolbars),
-                        _ => None,
-                    };
-                    if let Some(command) = command {
-                        item.action = Some(UiAction::WorkspaceManager { command });
-                    }
-                    route(&mut item.sections);
-                }
-            }
-            route(&mut menu.sections);
-            let panel = match target {
-                ContextTarget::Panel { panel }
-                | ContextTarget::Ribbon { panel }
-                | ContextTarget::Tile { panel, .. } => Some(panel),
-                ContextTarget::Group { group } => self
-                    .state
-                    .workspace
-                    .layout
-                    .group_panels(group)
-                    .ok()
-                    .filter(|p| p.len() == 1)
-                    .map(|p| p[0]),
-                _ => None,
-            };
-            if let Some(panel) = panel.filter(|p| p.kind() == PanelKind::Tiles) {
-                menu.sections.push(vec![ContextMenuItem::command(
-                    self.localization().text(MessageId::WORKSPACE_ACTION_SAVE_TO_TOOLBAR_LIBRARY).to_string(),
-                    UiAction::WorkspaceManager {
-                        command: WorkspaceCommand::SaveToolbar { panel },
-                    },
-                )]);
-            }
+            menu.bind_managed_workspace(target, &self.state.workspace.layout, self.localization());
         }
         Ok(menu.with_shortcuts_localized(&self.state.settings, self.state.platform, self.localization()))
     }
@@ -3175,6 +3138,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn dispatch_inner(&mut self, action: UiAction) -> Result<UiChange, String> {
+        if let UiAction::LayerDropPreview { probe } = action {
+            let hint = probe.matches_context(self.state.document_file.epoch, self.engine.document().revision,
+                self.managed_workspace.as_ref().map(|w| w.id.as_str()))
+                .then(|| self.layer_drop_preview(probe.source, probe.target, probe.band.fraction(), probe.surface)).flatten();
+            self.layer_drop_receipt = Some(std::sync::Arc::new(crate::LayerDropReceipt { probe, hint }));
+            return Ok(UiChange { revision: self.state.revision, ..Default::default() });
+        }
         if let UiAction::Phone { action: PhoneAction::MenuActivate { route, action } } = action {
             if !self.state.phone.menu || self.state.phone.menu_navigation.current() != route { return Ok(UiChange::default()); }
             if route.page == Some(MenuPageId::OneFingerDrag)
@@ -3868,6 +3838,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.frequency_separation_action(action)?;
                 (if radius { 0 } else { DOCUMENT | BRUSH | COMMANDS }, true)
             }
+            UiAction::LayerDropPreview { .. } => unreachable!(),
             UiAction::LayerContextMenu { request, target } => {
                 self.layer_context_receipt = None;
                 if self.state.document_file.epoch != target.document_epoch { (0, false) }

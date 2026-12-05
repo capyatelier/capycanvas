@@ -78,8 +78,6 @@ impl PalettesPanel {
     pub fn new(scroll_key: ScrollAreaKey) -> Self {
         Self { scroll: ScrollView::new(scroll_key), history_expanded: false, drag: None, name: None, editor: PanelTextInput::new(info_row_key(), false), pending_name: None, revision: 0 }
     }
-    pub(crate) fn extra_revision(&self) -> u64 { self.revision.wrapping_add(self.editor.revision()) }
-    pub(crate) fn has_extra_interaction(&self) -> bool { self.drag.is_some() }
     pub(crate) fn rename_focus_node(&self) -> Option<NodeId> { self.editor.opened().then(|| self.editor.node()).flatten() }
     pub(crate) fn arm_context_name(&mut self, request: u64, id: u64, ack_floor: u64) -> bool {
         let Some(pending) = self.pending_name.as_mut().filter(|p| p.request == request && p.target.swatch == Some(id)) else { return false; };
@@ -133,8 +131,9 @@ impl PalettesPanel {
         let request = ctx.alloc_action_seq();
         let Ok(model) = library.context_menu(PaletteMenuTarget::Color { id }, request, &snapshot.settings.localization) else { return Update::ignored(); };
         self.pending_name = Some(PendingName { request, target: NameTarget::new(snapshot, color, Some(id), opener), ack_floor: None });
-        let mut update = Update::intent(AppIntent::OpenContextMenu { key: crate::popup::AppPopupKey::ContextMenu(hash_key(("palette-swatch-menu", id))), model,
-            anchor: ctk::overlay::pointer_anchor(pos), opener: Some((mount, Some(opener))) }).with_focus(opener);
+        let key = crate::popup::PanelMenuKey::new(hash_key(("palette-swatch-menu", id)), Panel::Palettes, snapshot);
+        let menu = crate::popup::MenuSource::Frozen(crate::popup::AppPopupKey::PanelContext(key), model.into());
+        let mut update = Update::intent(menu.open(ctk::overlay::pointer_anchor(pos), Some((mount, Some(opener))))).with_focus(opener);
         if self.drag.take().is_some() { self.bump(); update = update.with_release().with_rebuild(); }
         update
     }
@@ -189,6 +188,8 @@ impl PalettesPanel {
 }
 
 impl PanelModule for PalettesPanel {
+    fn extra_revision(&self) -> u64 { self.revision.wrapping_add(self.editor.revision()) }
+    fn has_extra_interaction(&self) -> bool { self.drag.is_some() }
     fn active_editor(&self, node: NodeId) -> Option<&ctk::InlineTextEditor> { self.editor.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.editor.ime_state() }
 

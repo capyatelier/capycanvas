@@ -33,7 +33,6 @@ impl AdjustmentsPanel {
     pub fn new(scroll_key: ScrollAreaKey) -> Self {
         Self { scroll: ScrollView::new(scroll_key), search: PanelTextInput::new(search_field_key(), true), toggle_node: Cell::new(None), document_epoch: None }
     }
-    pub(crate) fn extra_revision(&self) -> u64 { self.search.revision() }
     fn toggle_search(&mut self, scale: f32) -> Update<AppIntent> {
         let action = AppIntent::from(UiAction::FilterPicker { action: FilterPickerAction::ToggleSearch });
         let mut update = Update::intent(action).with_rebuild().with_ime_changed();
@@ -45,6 +44,7 @@ impl AdjustmentsPanel {
 }
 
 impl PanelModule for AdjustmentsPanel {
+    fn extra_revision(&self) -> u64 { self.search.revision() }
     fn active_editor(&self, node: NodeId) -> Option<&ctk::InlineTextEditor> { self.search.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.search.ime_state() }
 

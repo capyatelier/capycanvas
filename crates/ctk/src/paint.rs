@@ -7,7 +7,7 @@ use ctk_scene::{
     ClipId, ClipNode, Color, CursorIcon, CustomDraw, DrawCmd, EffectId, FillQuad, FillStyle,
     FontFamilyKind, GlassMode, IconId, PolylineVertex, Radii, Rect, ScrollId, ScrollNode,
     ShadowCutout, ShapeKind, Size, StrokeAlign, SyncedScrollOffset, TextAlign, TextMeasureRequest,
-    TextRun, TextStyle, TextTruncate, TransformId,
+    TextRun, TextTruncate, TransformId,
 };
 
 use crate::a11y::FocusPriority;
@@ -201,13 +201,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn measure_text(&self, text: &str, style: TypeStyle, max_width: Option<f32>) -> Size {
-        let req = TextMeasureRequest::new(
-            text,
-            TextStyle::new(style.size)
-                .with_weight(style.weight)
-                .with_line_height(Some(style.line_height / style.size.max(1.0))),
-        )
-        .with_max_width(max_width);
+        let req = TextMeasureRequest::new(text, style.into()).with_max_width(max_width);
         self.measure_styled_text(req)
     }
 

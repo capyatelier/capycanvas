@@ -14,7 +14,7 @@ use ctk_runtime::state::{
     ActionSink, PopupSlot, SharedState, TextureKey, TexturePoolSpec, UiMsg,
 };
 use ctk_runtime::ui::{
-    AppDirty, AppEvent, AppInput, AppPopupDescriptor, BuiltAppScene, CtkApp,
+    AppDirty, AppEvent, AppInput, BuiltAppScene, CtkApp,
     InputOutcome, NotifyOutcome,
 };
 use ctk_scene::{CursorIcon, Rect, SceneTransaction};
@@ -516,6 +516,10 @@ pub(crate) fn key_press_to_ui_input(
     })
 }
 
+fn input_geometry(presentation: Option<&ctk_runtime::state::PresentedHitSnapshot>) -> (u64, Option<&[(ctk::ScrollAreaKey, f32)]>) {
+    presentation.map_or((0, None), |receipt| (receipt.scene_seq, Some(receipt.scroll_offsets.as_ref())))
+}
+
 pub(crate) fn undo_redo_shortcut(
     key: &KeyPress,
     settings: &Settings,
@@ -838,7 +842,7 @@ impl CtkApp for CapyCtkApp {
                 viewport,
                 modifiers,
                 press_grant,
-                scene_seq,
+                presentation,
                 input_ns: _,
                 now_ns,
             } => {
@@ -855,17 +859,19 @@ impl CtkApp for CapyCtkApp {
                 }
                 .with_modifiers(modifiers)
                 .with_press_grant(press_grant);
-                let out = self.host.dispatch_pointer_for_scene(ev, scene_seq);
+                let (scene_seq, captured) = input_geometry(presentation.as_deref());
+                let out = self.host.dispatch_pointer_for_scene(ev, scene_seq, captured);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::PointerSecondary {
                 source,
                 pos,
                 modifiers,
-                scene_seq,
+                presentation,
                 input_ns: _,
                 now_ns,
             } => {
+                let (scene_seq, captured) = input_geometry(presentation.as_deref());
                 let out = self.host.secondary_click_for_scene(
                     ctk::SecondaryClickEvent {
                         source,
@@ -874,6 +880,7 @@ impl CtkApp for CapyCtkApp {
                         now_ns,
                     },
                     scene_seq,
+                    captured,
                 );
                 self.convert_outcome(out, now_ns)
             }
@@ -887,22 +894,32 @@ impl CtkApp for CapyCtkApp {
                 pos,
                 viewport,
                 press_grant,
-                scene_seq,
+                presentation,
                 input_ns: _,
                 now_ns,
             } => {
                 let ev = PointerEvent::touch(id, phase, pos, viewport, now_ns)
                     .with_press_grant(press_grant);
-                let out = self.host.dispatch_pointer_for_scene(ev, scene_seq);
+                let (scene_seq, captured) = input_geometry(presentation.as_deref());
+                let out = self.host.dispatch_pointer_for_scene(ev, scene_seq, captured);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::Scroll { pos, delta, modifiers, scene_seq, input_ns: _, now_ns } => {
-                let out = self.host.scroll_event_for_scene(pos, delta, modifiers, now_ns, scene_seq);
+            AppInput::Scroll { pos, delta, modifiers, presentation, input_ns: _, now_ns } => {
+                let (scene_seq, captured) = input_geometry(presentation.as_deref());
+                let out = self.host.scroll_event_for_scene(pos, delta, modifiers, now_ns, scene_seq, captured);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::Key { key, input_ns, now_ns } => {
+            AppInput::Key { key: ctk::KeyEvent::Modifiers(modifiers), .. } => {
+                self.host.update_key_modifiers(modifiers);
+                InputOutcome::default()
+            }
+            AppInput::Key { key: ctk::KeyEvent::End(end), now_ns, .. } => {
+                let out = self.host.end_key(end, now_ns);
+                self.convert_outcome(out, now_ns)
+            }
+            AppInput::Key { key: ctk::KeyEvent::Press { key, phase }, input_ns, now_ns } => {
                 let taken = self.host.control_takes_key(&key);
-                let out = self.host.key_event(&key, now_ns);
+                let out = self.host.key_press(&key, phase, now_ns);
                 let consumed = out.consumed;
                 let mut outcome = self.convert_outcome(out, now_ns);
                 if !consumed && !taken {
@@ -966,10 +983,12 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.focus_canvas(now_ns);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::WindowFocus(focused) => {
-                let changed = !focused && self.host.dismiss_all_popups();
-                AppDirty { rebuild: changed, a11y: changed }.into()
+            AppInput::WindowFocus { focused: false, now_ns } => {
+                let mut out = self.host.end_key(ctk::KeyEnd::Cancel, now_ns);
+                if self.host.dismiss_all_popups() { out.needs_rebuild = true; out.a11y_changed = true; }
+                self.convert_outcome(out, now_ns)
             }
+            AppInput::WindowFocus { focused: true, .. } => InputOutcome::default(),
             AppInput::AccessibilityAction { request, now_ns } => {
                 let out = self.host.apply_accessibility_action(request, now_ns);
                 self.convert_outcome(out, now_ns)
@@ -1255,31 +1274,12 @@ impl CtkApp for CapyCtkApp {
         self.host.record_submitted_scene(scene_seq);
     }
 
-    fn active_popup(&self, slot: PopupSlot) -> Option<AppPopupDescriptor> {
-        let (popup, bounds) = match slot {
-            PopupSlot::Menu => { let (root, bounds) = self.host.menu_surface()?; (root, Some(bounds)) }
-            PopupSlot::Tooltip => (self.host.active_tooltip_popup()?, None),
-        };
-        Some(AppPopupDescriptor {
-            id: popup.id,
-            anchor_rect: popup.anchor_rect,
-            placed_origin: bounds.map(|r| [r.x, r.y]),
-            logical_size: bounds.map_or(popup.logical_size, |r| [r.width.ceil() as u32, r.height.ceil() as u32]),
-            grab: popup.grab,
-            opened_input_ns: popup.opened_input_ns,
-            content_rev: self.host.popup_content_rev(self.env_dark_override),
-        })
+    fn active_popup(&self, slot: PopupSlot, scale: f32) -> Option<ctk::PopupSurfaceSpec> {
+        self.host.popup_surface(slot, self.env_dark_override, scale)
     }
 
     fn build_popup_scene(&mut self, slot: PopupSlot, scale: f32) -> Option<SceneTransaction> {
-        let popup = match slot {
-            PopupSlot::Menu => self.host.active_menu_popup()?,
-            PopupSlot::Tooltip => self.host.active_tooltip_popup()?,
-        };
-        Some(
-            self.host
-                .build_popup_scene(popup, self.env_dark_override, scale),
-        )
+        self.host.popup_scene(slot, self.env_dark_override, scale)
     }
 
     fn ime_state(&mut self) -> ImeCursorState {
@@ -1727,7 +1727,7 @@ mod tests {
         sync_ui(&ui_tx);
         router.handle(
             RouterInput::Key {
-                key: KeyPress { keysym: ctk::text_edit::KEYSYM_SPACE, utf8: " ".into(), modifiers: mods },
+                key: KeyPress { keysym: ctk::text_edit::KEYSYM_SPACE, utf8: " ".into(), modifiers: mods }.into(),
                 time_ns: 200,
             },
             |_| {},
@@ -1738,7 +1738,7 @@ mod tests {
         for step in 0..2 {
             router.handle(
                 RouterInput::Key {
-                    key: KeyPress { keysym: ctk::text_edit::KEYSYM_DOWN, utf8: String::new(), modifiers: mods },
+                    key: KeyPress { keysym: ctk::text_edit::KEYSYM_DOWN, utf8: String::new(), modifiers: mods }.into(),
                     time_ns: 210 + step * 5,
                 },
                 |_| {},
@@ -1746,7 +1746,7 @@ mod tests {
         }
         router.handle(
             RouterInput::Key {
-                key: KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: mods },
+                key: KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: mods }.into(),
                 time_ns: 230,
             },
             |_| {},
@@ -2067,7 +2067,9 @@ mod tests {
         let before = row(&mut app);
         let point = [((before.x0 + before.x1) * 0.5) as f32, ((before.y0 + before.y1) * 0.5) as f32];
         let target = frame.direct_scroll_targets.iter().find(|target| target.viewport_rect.contains(point) && target.max_scroll_y >= 40.).expect("mounted tool scroll");
-        let out = app.handle_input(AppInput::Scroll { scene_seq: 1, pos: point, delta: [0., 40.], modifiers: Default::default(), input_ns: 2, now_ns: 2 });
+        let mut receipt = ctk_runtime::state::PresentedHitSnapshot::default();
+        receipt.scene_seq = 1;
+        let out = app.handle_input(AppInput::Scroll { presentation: Some(Arc::new(receipt)), pos: point, delta: [0., 40.], modifiers: Default::default(), input_ns: 2, now_ns: 2 });
         assert!(out.consumed && !out.dirty.rebuild);
         app.notify(AppEvent::ScrollOffsetSync { key: target.key, offset_y: 40. });
         let future = app.build_scene(viewport, 1., 3);
@@ -2304,6 +2306,112 @@ mod tests {
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
         ui_handle.join().unwrap();
+    }
+
+    #[test]
+    fn queued_down_keeps_its_presented_scroll_sample_within_same_scene() {
+        use ctk::{KeyModifiers, MouseButton};
+        use ctk_runtime::router::{InputRouter, InputTimestamp, RouterAction, RouterInput};
+        use ctk_runtime::state::{CompMsg, CompSender, Delivery, SharedState, ShellUiSender, UiMsg};
+        use ctk_runtime::ui::spawn_ui_thread;
+        use layer_ui::{CommandId, LayerAction, UiAction, UiSnapshot};
+        use layer_ui_app::TargetQuery;
+        use std::time::Duration;
+
+        let viewport = [1600., 1000.];
+        let (mut session, mut snap, mut seq) = measured_presentation_session(viewport);
+        for _ in 0..24 {
+            let change = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+            seq += 1;
+            snap = snap.publish_session(&mut session, change, seq);
+        }
+        let change = session.dispatch(UiAction::MeasurePanels { measurements: layer_ui_app::measure_panel_batch(&snap, viewport, 1., true, seq) }).unwrap();
+        snap = snap.publish_session(&mut session, change, seq + 1);
+        let ids = [snap.document.layers[0].id, snap.document.layers[1].id];
+
+        let shared = Arc::new(SharedState::<UiSnapshot>::default());
+        shared.shell.layout.store(Arc::new(ctk_runtime::state::ShellLayout {
+            logical_size: [viewport[0] as u32, viewport[1] as u32], configured: true,
+            ..Default::default()
+        }));
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (staged_tx, staged_rx) = mpsc::channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let (router_comp_tx, router_comp_rx) = mpsc::channel();
+        let (action_tx, action_rx) = mpsc::channel();
+        let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let handle = spawn_ui_thread(
+            CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default())),
+            shared.clone(), ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(TestNoopWaker)),
+            Box::new(|_, _, _| Box::new(TestNoopA11y)), Arc::new(TestActionSink(action_tx)), Arc::new(TestNoopShell),
+        );
+        let mut router = InputRouter::new(shared.runtime_core(), CompSender::new(router_comp_tx, Arc::new(TestNoopWaker)), ShellUiSender::from_channel(staged_tx));
+        let sync = || {
+            let (tx, rx) = mpsc::channel();
+            ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        };
+        let target = |id| {
+            let (tx, rx) = mpsc::channel();
+            ui_tx.send(UiMsg::App(CapyUiEvent::QueryTarget(TargetQuery::LayerRow(id), tx), Delivery::Inline)).unwrap();
+            rx.recv_timeout(Duration::from_secs(3)).unwrap().unwrap()
+        };
+
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap))).unwrap();
+        sync();
+        let mut frame = comp_rx.try_iter().filter_map(|msg| match msg { CompMsg::Scene { frame, .. } => Some(frame), _ => None }).last().expect("actual submitted scene");
+        let seq_a = frame.scene_seq;
+        shared.ui.present_frame(&frame);
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: seq_a }).unwrap();
+        sync();
+        let [a,b] = ids.map(target);
+        let delta = 30.;
+        let lo = a.y.max(b.y - delta);
+        let hi = a.max_y().min(b.max_y() - delta);
+        assert!(hi > lo, "old row A and new row B overlap at scroll sample: {a:?} {b:?}");
+        let pos = [a.x + a.width * 0.5, (hi + lo) * 0.5];
+        let mods = KeyModifiers::default();
+        router.handle(RouterInput::PointerMove { position_logical: pos, scale: 1., modifiers: mods, time: InputTimestamp::same(10) }, |_| {});
+        for msg in staged_rx.try_iter() { ui_tx.send(UiMsg::from(msg)).unwrap(); }
+        sync();
+        let _ = action_rx.try_iter().count();
+
+        router.handle(RouterInput::Scroll { surface: None, position_logical: Some(pos), delta_logical: [0., delta], modifiers: mods, time_ns: 20 }, |_| {});
+        for msg in staged_rx.try_iter() { ui_tx.send(UiMsg::from(msg)).unwrap(); }
+        sync();
+        let (scroll_id, offset) = router_comp_rx.try_iter().find_map(|msg| match msg {
+            CompMsg::ScrollTo { scene_seq, id, offset_y, .. } if scene_seq == seq_a => Some((id, offset_y)),
+            _ => None,
+        }).expect("actual input router direct-scroll request");
+        assert_eq!(offset, delta);
+        assert_eq!(shared.ui.presented_hits().scroll_offsets.iter().find_map(|(key, offset)| frame.direct_scroll_targets.iter().any(|target| target.scroll_id == scroll_id && target.key == *key).then_some(*offset)), Some(0.));
+
+        let mut routed = Vec::new();
+        for pressed in [true, false] {
+            router.handle(RouterInput::PointerButton { button: MouseButton::Primary, pressed, scale: 1., modifiers: mods, press_grant: None, time: InputTimestamp::same(if pressed { 30 } else { 31 }) }, |a| routed.push(a));
+        }
+        assert!(!routed.iter().any(|a| matches!(a, RouterAction::ContentPointer { .. })));
+        let staged: Vec<_> = staged_rx.try_iter().collect();
+        assert!(staged.iter().any(|msg| matches!(msg, ctk_runtime::state::ShellUiMsg::Pointer { phase: ctk::PointerPhase::Down, presentation: Some(receipt), .. } if receipt.scene_seq == seq_a)));
+
+        let mut motion = ctk::CompositorMotionState::new();
+        motion.set_scroll_offset(scroll_id, offset);
+        let unique = Arc::get_mut(&mut frame).expect("test compositor is sole frame owner");
+        motion.apply_and_step(40, &mut unique.scene);
+        shared.ui.present_frame(&frame);
+        assert_eq!(shared.ui.presented_scene_seq(), seq_a);
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: seq_a }).unwrap();
+        sync();
+
+        let _ = action_rx.try_iter().count();
+        for msg in staged { ui_tx.send(UiMsg::from(msg)).unwrap(); }
+        sync();
+        let selected: Vec<_> = action_rx.try_iter().filter_map(|a| match a {
+            CapyAction(OwnerMsg::DispatchAsync { action: UiAction::Layer { action: LayerAction::Select { id, .. } }, .. }) => Some(id),
+            _ => None,
+        }).collect();
+        ui_tx.send(UiMsg::Shutdown).unwrap(); handle.join().unwrap();
+        assert!(selected.contains(&ids[0]), "pinned old visible row {} retargeted after same-scene scroll to {:?}; row B={}", ids[0], selected, ids[1]);
     }
 
     #[test]
@@ -2666,7 +2774,7 @@ mod tests {
             app.handle_input(AppInput::Pointer {
                 phase, source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
                 pos, viewport, modifiers: ctk::KeyModifiers::default(), press_grant: None,
-                scene_seq: 0, input_ns: now_ns, now_ns,
+                presentation: None, input_ns: now_ns, now_ns,
             });
         }
         assert!(app.ime_state().enabled);

@@ -175,7 +175,7 @@ mod glass;
 pub use glass::{BlurStyle, GlassColor, GlassPalette, Transparency};
 mod workspace;
 mod workspace_manager_ui;
-pub use session::{FillScope, FillGestureView, FillPillView, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerDropHint, LayerDropPosition, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, layer_footer_overflow};
+pub use session::{FillScope, FillGestureView, FillPillView, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, layer_footer_overflow};
 pub use workspace_manager_ui::{ManagedWorkspace, WorkspaceChoice, WorkspaceCommand};
 mod stats;
 mod readout;
@@ -1520,6 +1520,57 @@ impl LayerState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LayerSwipePolicy {
+    reveal_width: f32,
+    can_reveal: bool,
+    can_toggle: bool,
+}
+impl LayerSwipePolicy {
+    pub fn new(action_count: usize, can_reveal: bool, can_toggle: bool, row_width: f32) -> Self {
+        Self { reveal_width: (PANEL_CONTROL_METRICS.layer_swipe_action_width * action_count as f32).min(row_width.max(0.)),
+            can_reveal: can_reveal && action_count != 0, can_toggle }
+    }
+    pub fn for_layer(layer: &LayerState, row_width: f32) -> Self {
+        Self::new(layer.swipe_actions.len(), layer.swipe_actions.iter().any(|a| a.enabled), layer.right_swipe.is_some(), row_width)
+    }
+    pub fn reveal_width(self) -> f32 { self.reveal_width }
+    pub fn can_reveal(self) -> bool { self.can_reveal }
+    pub fn can_swipe_right(self, origin: f32) -> bool { origin > 0. || self.can_toggle }
+    pub fn offset(self, origin: f32, dx: f32) -> f32 {
+        let min = if origin <= 0. && self.can_toggle { -PANEL_CONTROL_METRICS.layer_swipe_action_width } else { 0. };
+        (origin.max(0.) - dx).clamp(min, self.reveal_width)
+    }
+    pub fn release(self, origin: f32, offset: f32, released: bool) -> (f32, bool) {
+        let threshold = PANEL_CONTROL_METRICS.layer_swipe_action_width * PANEL_CONTROL_METRICS.layer_swipe_threshold;
+        let toggle = released && self.can_toggle && offset <= -threshold;
+        let open = released && offset >= if origin > 0. { origin - threshold } else { threshold };
+        (if open { self.reveal_width } else { 0. }, toggle)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn layer_swipe_policy_uses_native_button_count_and_open_origin() {
+    let policy = LayerSwipePolicy::new(3, true, true, 300.);
+    let button = PANEL_CONTROL_METRICS.layer_swipe_action_width;
+    let threshold = button * PANEL_CONTROL_METRICS.layer_swipe_threshold;
+    assert_eq!(policy.reveal_width(), 3. * button);
+    assert_eq!(LayerSwipePolicy::new(1, true, false, 300.).reveal_width(), button);
+    assert_eq!(LayerSwipePolicy::new(3, true, false, 130.).reveal_width(), 130.);
+    assert!(!LayerSwipePolicy::new(3, false, false, 300.).can_reveal());
+    assert_eq!(policy.offset(0., -500.), 3. * button);
+    assert_eq!(policy.release(0., threshold - 1., true), (0., false));
+    assert_eq!(policy.release(0., threshold, true), (3. * button, false));
+    let open = policy.reveal_width();
+    assert_eq!(policy.release(open, policy.offset(open, threshold - 1.), true), (open, false));
+    assert_eq!(policy.release(open, policy.offset(open, threshold + 1.), true), (0., false));
+    assert_eq!(policy.offset(open, 500.), 0.);
+    assert_eq!(policy.offset(0., 500.), -button);
+    assert_eq!(policy.release(0., -threshold, true), (0., true));
+    assert_eq!(policy.release(0., -threshold, false), (0., false));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerContextTarget {
     pub document_epoch: u64,
@@ -1658,6 +1709,7 @@ pub enum UiAction {
     FileDrop { id: u32, intent: ImportIntent },
     ColorSlotMenu { slot: ColorSlot, library: bool },
     LayerContextMenu { request: u64, target: LayerContextTarget },
+    LayerDropPreview { probe: LayerDropProbe },
     PropertyColorMenu { target: PropertyColorTarget },
     PropertyColorValue { target: PropertyColorTarget, color: layer_core::color::RgbColor },
     GradientColorMenu { target: GradientColorTarget },
@@ -2000,6 +2052,7 @@ impl UiAction {
             Self::PrepareExport { .. }
                 | Self::Phone { action: PhoneAction::Metrics { .. } }
                 | Self::PenInput { .. }
+                | Self::LayerDropPreview { .. }
                 | Self::CompleteRequest { .. }
                 | Self::CompleteRequestFailure { .. }
                 | Self::CloseSettings

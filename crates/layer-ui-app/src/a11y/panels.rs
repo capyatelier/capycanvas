@@ -6,43 +6,39 @@ use layer_ui::{
 };
 
 use crate::{
-    hit::PanelSlot, workspace::WorkspacePart,
+    hit::{ComponentKey, PanelSlot}, workspace::WorkspacePart,
     host::{CapyEventCtx, HostState},
     panels::AppIntent, popup::active_document_id_str, targets::{A11yBinding, LayerA11yKind},
 };
 use super::{action_update, column_icon_node_id, panel_tab_node_id};
 
-pub(crate) fn action_group(id: u32, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
-    let (idx, panel) = {
-        let s = ctx.state();
-        let g = ctx.layout().resolved.as_ref()?.groups.iter().find(|g| g.id == id && g.tabs_visible)?;
-        let snap = s.snapshot.as_ref()?;
-        let layout = &snap.layout.workspace.layout;
-        if ctx.layout().zen_hidden && !layout.shows_in_zen(id) { return None; }
-        let (idx, panel) = find_tab(id, &g.panels, req)?;
-        if layout.panel_group(panel) != Some(id) || layout.group_panels(id).ok()? != g.panels.as_slice() { return None; }
-        (idx, panel)
-    };
-    action_dock_tab(id, idx, panel, ctx, req)
-}
-
-pub(crate) fn action_drawer(id: crate::hit::DrawerId, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
+pub(crate) fn action_dock_surface(owner: ComponentKey, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
     let (group, idx, panel) = {
         let s = ctx.state();
-        let snap = s.snapshot.as_ref()?;
-        if ctx.layout().zen_hidden || s.drawer_transitions.contains_key(&id) { return None; }
-        let tabs = crate::drawers::find_drawer(snap, id)?.tabs.as_ref()?;
-        let (idx, panel) = find_tab(tabs.group, &tabs.panels, req)?;
-        (tabs.group, idx, panel)
+        let presented = ctx.layout().snapshot.as_ref()?;
+        let live = s.snapshot.as_ref()?;
+        if presented.layout.workspace_id != live.layout.workspace_id { return None; }
+        let (group, panels) = match owner {
+            ComponentKey::Group(id) => {
+                let g = ctx.layout().resolved.as_ref()?.groups.iter().find(|g| g.id == id && g.tabs_visible)?;
+                let layout = &live.layout.workspace.layout;
+                if ctx.layout().zen_hidden && !layout.shows_in_zen(id) { return None; }
+                if layout.group_panels(id).ok()? != g.panels.as_slice() { return None; }
+                (id, g.panels.as_slice())
+            }
+            ComponentKey::Drawer(id) => {
+                if ctx.layout().zen_hidden || s.drawer_transitions.contains_key(&id) { return None; }
+                let old = crate::drawers::find_drawer(presented, id)?.tabs.as_ref()?;
+                let new = crate::drawers::find_drawer(live, id)?.tabs.as_ref()?;
+                if old.group != new.group || old.panels != new.panels { return None; }
+                (old.group, old.panels.as_slice())
+            }
+            _ => return None,
+        };
+        let (idx, panel) = panels.iter().copied().enumerate().find(|(_, panel)| panel_tab_node_id(group, *panel) == req.target_node)?;
+        if live.layout.workspace.layout.panel_group(panel) != Some(group) { return None; }
+        (group, idx, panel)
     };
-    action_dock_tab(group, idx, panel, ctx, req)
-}
-
-fn find_tab(group: u32, panels: &[Panel], req: &ActionRequest) -> Option<(usize, Panel)> {
-    panels.iter().copied().enumerate().find(|(_, panel)| panel_tab_node_id(group, *panel) == req.target_node)
-}
-
-fn action_dock_tab(group: u32, idx: usize, panel: Panel, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
     let mut update = match req.action {
         Action::Click => action_update(UiAction::SelectPanelTab { group, panel }),
         Action::ScrollIntoView => Update::consumed(),

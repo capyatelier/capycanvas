@@ -1722,6 +1722,7 @@ struct ShellState {
     tablet: TabletRegistry,
     xkb_context: xkb::Context,
     xkb_state: Option<xkb::State>,
+    key_repeat: Option<ctk::KeyRepeat>,
     cached_modifiers: KeyModifiers,
     ime_entered: bool,
     ime_enabled_sent: bool,
@@ -2370,6 +2371,7 @@ fn run_shell(
         tablet: TabletRegistry::default(),
         xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
         xkb_state: None,
+        key_repeat: None,
         cached_modifiers: KeyModifiers::default(),
         ime_entered: false,
         ime_enabled_sent: false,
@@ -3258,43 +3260,37 @@ impl Dispatch<WlKeyboard, ()> for ShellState {
             } => {
                 if let Some(kb) = state.xkb_state.as_mut() {
                     kb.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                    let previous = state.cached_modifiers;
                     state.refresh_modifiers();
+                    if previous != state.cached_modifiers {
+                        state.route_input(RouterInput::Key { key: ctk::KeyEvent::Modifiers(state.cached_modifiers), time_ns: monotonic_ns() }, conn);
+                    }
                 }
             }
-            wl_keyboard::Event::Key {
-                serial,
-                time,
-                key,
-                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
-            } => {
-                let now = monotonic_ns();
-                let event_ns = wayland_event_bucket_ns(now, time);
-                state.serials.record_keyboard(serial);
-                let (keysym, utf8, modifiers) = if let Some(kb) = state.xkb_state.as_ref() {
-                    let kc = xkb::Keycode::new(key + 8);
-                    let sym: u32 = kb.key_get_one_sym(kc).into();
-                    let text = kb.key_get_utf8(kc);
-                    (sym, text, state.current_modifiers())
-                } else {
-                    let sym = match key {
-                        1 => ctk::text_edit::KEYSYM_ESCAPE,
-                        14 => ctk::text_edit::KEYSYM_BACKSPACE,
-                        28 => ctk::text_edit::KEYSYM_RETURN,
-                        _ => 0,
-                    };
-                    (sym, String::new(), KeyModifiers::default())
+            wl_keyboard::Event::Leave { .. } => {
+                state.route_input(RouterInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Cancel), time_ns: monotonic_ns() }, conn);
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state.key_repeat = ctk::KeyRepeat::from_rate(rate, delay);
+            }
+            wl_keyboard::Event::Key { serial, time, key, state: WEnum::Value(phase) } => {
+                let kc = xkb::Keycode::new(key + 8);
+                let kb = state.xkb_state.as_ref();
+                let keysym = kb.map_or_else(|| match key {
+                    1 => ctk::text_edit::KEYSYM_ESCAPE, 14 => ctk::text_edit::KEYSYM_BACKSPACE,
+                    28 => ctk::text_edit::KEYSYM_RETURN, _ => 0,
+                }, |kb| kb.key_get_one_sym(kc).into());
+                let key = match phase {
+                    wl_keyboard::KeyState::Pressed => {
+                        state.serials.record_keyboard(serial);
+                        let repeat = state.key_repeat.filter(|_| kb.is_some_and(|kb| kb.get_keymap().key_repeats(kc)));
+                        ctk::KeyEvent::Press { key: KeyPress { keysym, utf8: kb.map_or_else(String::new, |kb| kb.key_get_utf8(kc)),
+                            modifiers: state.current_modifiers() }, phase: ctk::KeyPhase::Down(repeat) }
+                    }
+                    wl_keyboard::KeyState::Released => ctk::KeyEvent::End(ctk::KeyEnd::Released(keysym)),
+                    _ => return,
                 };
-                state.route_input(
-                    RouterInput::Key {
-                        key: KeyPress {
-                            keysym,
-                            utf8,
-                            modifiers,
-                        },
-                        time_ns: event_ns,
-                    },
-                    conn,
-                );
+                state.route_input(RouterInput::Key { key, time_ns: wayland_event_bucket_ns(monotonic_ns(), time) }, conn);
             }
             _ => {}
         }

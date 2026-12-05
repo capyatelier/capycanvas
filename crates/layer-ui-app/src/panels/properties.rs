@@ -55,8 +55,6 @@ impl PropertiesPanel {
         let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_) | SliderId::LayerProperty { .. } | SliderId::GradientPosition { target: layer_ui::GradientDestination::Effect { .. }, .. }));
         Self { sliders, scroll: ScrollView::new(scroll_key), curve_drag: None, gradient: Default::default(), numbers: NumericPanelControls::new(Panel::Properties) }
     }
-    pub(crate) fn has_extra_interaction(&self) -> bool { self.curve_drag.is_some() || self.gradient.dragging() || self.numbers.state.has_active_drag() }
-    pub(crate) fn extra_revision(&self) -> u64 { self.numbers.revision }
 
     fn curve_pointer(curve_drag: &mut Option<CurveDrag>, event: &PointerEvent, part: Option<&PanelPart>, rect: Rect) -> Option<Update<AppIntent>> {
         match event.phase {
@@ -77,6 +75,9 @@ impl PropertiesPanel {
 }
 
 impl PanelModule for PropertiesPanel {
+    fn extra_revision(&self) -> u64 { self.numbers.revision }
+    fn has_extra_interaction(&self) -> bool { self.curve_drag.is_some() || self.gradient.dragging() || self.numbers.state.has_active_drag() }
+    fn held_key(&self, node: accesskit::NodeId) -> Option<&ctk::HeldKey> { self.gradient.held_key(node) }
     fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::InlineTextEditor> { self.numbers.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.numbers.state.ime_state() }
 
@@ -136,7 +137,7 @@ impl PanelModule for PropertiesPanel {
                     PropertyKind::Number { numeric } => {
                         let value = match control.value { EffectValue::Number(v) => v, _ => 0.0 };
                         let id = if control.key == "opacity" { SliderId::LayerOpacity(layer_id) } else { SliderId::LayerProperty { layer: layer_id, key: control.key.clone() } };
-                        ctx.numeric_slider_enabled(id, label, numeric, value, rects.primary, row_enabled);
+                        ctx.numeric_slider(id, Some(label), numeric, value, rects.primary, row_enabled);
                     }
                     PropertyKind::Toggle => {
                         let on = matches!(control.value, EffectValue::Toggle(true));

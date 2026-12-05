@@ -2,7 +2,7 @@ use crate::hit::DrawerId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum GlassSurfaceId {
-    HeaderBar(u32),
+    Header,
     Group(u32),
     CollapsedColumn(u32),
     Drawer(DrawerId),

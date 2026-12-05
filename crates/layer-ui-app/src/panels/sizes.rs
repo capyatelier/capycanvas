@@ -31,7 +31,7 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
     let size_label = ctx.snapshot.settings.localization.text(MessageId::WORKSPACE_CONTROL_BRUSH_SIZE);
     ctx.with_scroll(viewport, grid.height().max(viewport.height), |ctx, scope| {
         if let Some(r) = grid.slider_rect(viewport) {
-            ctx.numeric_slider(SliderId::ToolSetting("size"), size_label.as_ref(), &NumericControl::brush_size(), current, r);
+            ctx.numeric_slider(SliderId::ToolSetting("size"), Some(size_label.as_ref()), &NumericControl::brush_size(), current, r, true);
         }
         for (idx, preset, r) in grid.visible(viewport, scope.offset_y) {
             let selected = (current - preset.value).abs() < POLICY_PRESET_MATCH_EPSILON;

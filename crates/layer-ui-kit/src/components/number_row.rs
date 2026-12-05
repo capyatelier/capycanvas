@@ -16,9 +16,7 @@ pub const NUMBER_ROW_HEIGHT: f32 = PANEL_CONTROL_METRICS.slider_height;
 pub const NUMBER_HEADER_HEIGHT: f32 = PANEL_CONTROL_METRICS.control_height;
 pub const NUMBER_DIAL_SIZE: f32 =
     PANEL_CONTROL_METRICS.slider_height - PANEL_CONTROL_METRICS.control_spacing * 2.0;
-pub const NUMBER_TRACK_LEFT_INSET: f32 = 36.0;
 pub const NUMBER_TRACK_RIGHT_INSET: f32 = 76.0;
-pub const NUMBER_TRACK_BAND_HEIGHT: f32 = 16.0;
 pub const RANGE_ROW_HEIGHT: f32 = 44.0;
 
 const WIDE_ROW_MIN_WIDTH: f32 = 156.0;
@@ -144,42 +142,25 @@ pub fn paint_numeric_readout<T, O>(
 
 impl NumberRowLayout {
     fn panel(rect: Rect, theme: &CapyTheme, kind: NumericKind, natural: f32) -> NumberRowLayout {
-        let (is_slider, is_dial) = (kind == NumericKind::Slider, kind == NumericKind::Dial);
         let m = &theme.metrics;
-        let header_h = NUMBER_HEADER_HEIGHT.min(rect.height);
-        let wide = rect.width >= WIDE_ROW_MIN_WIDTH;
-        let readout_col = if wide {
-            NUMBER_TRACK_RIGHT_INSET
-        } else {
-            (rect.width * 0.42).clamp(READOUT_MIN_WIDTH.min(rect.width * 0.5), NUMBER_TRACK_RIGHT_INSET)
-        };
         let readout_w = natural.ceil().min((rect.width - READOUT_GAP).max(0.0));
+        if kind == NumericKind::Slider {
+            let layout = ctk::LabeledSliderLayout::row(rect, m.typography.body.line_height, 4.0, Some(readout_w));
+            let tr = layout.track_rect;
+            let top = tr.y - m.spacing.md;
+            return Self { label_rect: layout.label_rect, readout_rect: layout.readout_rect, track_rect: Some(tr), dial_rect: None,
+                hit_rect: Rect::new(rect.x, top, (layout.readout_rect.x - rect.x).max(tr.width), rect.max_y() - top) };
+        }
+        let is_dial = kind == NumericKind::Dial;
+        let header_h = NUMBER_HEADER_HEIGHT.min(rect.height);
+        let readout_col = if rect.width >= WIDE_ROW_MIN_WIDTH { NUMBER_TRACK_RIGHT_INSET }
+            else { (rect.width * 0.42).clamp(READOUT_MIN_WIDTH.min(rect.width * 0.5), NUMBER_TRACK_RIGHT_INSET) };
         let dial_reserve = if is_dial { NUMBER_DIAL_SIZE + m.spacing.sm } else { 0.0 };
         let label_h = m.typography.body.line_height.min(header_h);
-        let label_y = if is_slider {
-            rect.y + (header_h - label_h) * 0.5
-        } else {
-            rect.y + (rect.height - label_h) * 0.5
-        };
+        let label_y = rect.y + (rect.height - label_h) * 0.5;
         let label_w = (rect.width - readout_col - dial_reserve - LABEL_GAP).max(12.0);
-        let readout_y = if is_slider {
-            rect.max_y() - header_h
-        } else {
-            rect.y + (rect.height - header_h) * 0.5
-        };
+        let readout_y = rect.y + (rect.height - header_h) * 0.5;
         let readout_rect = Rect::new(rect.max_x() - readout_w, readout_y, readout_w, header_h);
-        let track_rect = is_slider.then(|| {
-            let track_h = 4.0;
-            let track_left = if wide { NUMBER_TRACK_LEFT_INSET } else { 0.0 };
-            let band_h = NUMBER_TRACK_BAND_HEIGHT.min(rect.height);
-            let track_y = rect.max_y() - band_h + (band_h - track_h) * 0.5;
-            Rect::new(
-                rect.x + track_left,
-                track_y,
-                (rect.width - track_left - readout_col).max(12.0),
-                track_h,
-            )
-        });
         let dial_rect = is_dial.then(|| {
             let side = NUMBER_DIAL_SIZE.min(rect.height);
             Rect::new(
@@ -191,11 +172,7 @@ impl NumberRowLayout {
         });
         NumberRowLayout {
             label_rect: Rect::new(rect.x, label_y, label_w, label_h),
-            readout_rect, track_rect, dial_rect,
-            hit_rect: track_rect.map_or(rect, |tr| {
-                let top = tr.y - m.spacing.md;
-                Rect::new(rect.x, top, (readout_rect.x - rect.x).max(tr.width), rect.max_y() - top)
-            }),
+            readout_rect, track_rect: None, dial_rect, hit_rect: rect,
         }
     }
 
@@ -528,6 +505,11 @@ mod tests {
         assert_eq!(track.x, 130.0);
         assert_eq!(track.width, 114.0);
         assert_eq!(track.height, 4.0);
+        let fixed = ctk::LabeledSliderLayout::row(rect, theme.metrics.typography.body.line_height, 4.0, None);
+        assert_eq!(fixed.track_rect, track);
+        assert_eq!(fixed.label_rect, layout.label_rect);
+        assert_eq!(layout.readout_rect.width, 52.0);
+        assert_ne!(fixed.readout_rect.width, layout.readout_rect.width);
         assert_eq!(cmds.len(), 4);
         assert!(matches!(cmds[0], DrawCmd::TextRun(_)));
         assert!(matches!(cmds[1], DrawCmd::TextRun(_)));

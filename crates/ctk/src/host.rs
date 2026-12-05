@@ -180,14 +180,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         }
     }
 
-    pub fn last_hover_source(&self) -> Option<PointerSource> {
-        self.hover_sample.and_then(|sample| sample.source)
-    }
-
-    pub fn last_hover_modifiers(&self) -> KeyModifiers {
-        self.hover_sample.map_or_else(KeyModifiers::default, |sample| sample.modifiers)
-    }
-
     pub fn remember_hover(
         &mut self, pos: Option<[f32; 2]>, source: Option<PointerSource>, modifiers: KeyModifiers,
     ) -> Option<[f32; 2]> {
@@ -482,15 +474,15 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         let before = components.interaction_snapshot();
         let menu_open = self.popups.top_menu().is_some();
         let pt = effective_pos.filter(|_| !menu_open && !has_active_drag && self.capture_cursor.is_none());
-        let next = pt.and_then(|p| hits.hit_test_owned_scrolled(p, scrolls));
+        let next = pt.and_then(|p| hits.hit_and_cursor(p, scrolls));
         if !menu_open {
             match self.capture_cursor {
                 Some(CaptureCursor::UnderPointer(owner)) if source.is_none_or(|s| owner.matches_continuation(s)) =>
                     { self.set_hovered_cursor(effective_pos.and_then(|p| hits.cursor_at(p, scrolls))); }
                 Some(CaptureCursor::UnderPointer(_)) => {}
-                _ => { self.set_hovered_cursor(pt.and_then(|p| hits.cursor_at(p, scrolls))); }
+                _ => { self.set_hovered_cursor(next.map(|(_, _, cursor)| cursor)); }
             }
-            components.route_hover(next.as_ref().map(|(_, owner, target, _)| (owner.clone(), (**target).clone())));
+            components.route_hover(next.map(|(hit, _, _)| (hit.owner.clone(), hit.target.clone())));
         } else {
             components.clear_hover_if(|k, _| k != &self.popup_key);
         }
@@ -498,7 +490,8 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         out.cursor_changed = self.desired_cursor() != prev_cursor;
         let changed = if pt.is_none() {
             self.close_tooltip()
-        } else if let Some((_, _, target, rect)) = next {
+        } else if let Some((hit, rect, _)) = next {
+            let target = &hit.target;
             let same_target = self.last_tooltip_key.as_ref().is_some_and(|(prev, _)| prev == target);
             if same_target && self.last_tooltip_key.as_ref().is_some_and(|(_, ep)| *ep == tooltip_epoch) {
                 self.popups.reanchor_tooltip(rect)
@@ -732,19 +725,18 @@ where
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
-    let hit = {
-        let shell = state.as_mut();
-        if shell.dismiss_all_popups(components) {
-            out.popup_changed = true;
-            out.a11y_changed = true;
-            out.cursor_changed = true;
-        }
-        shell.window_chrome.clear_pending_move();
-        if allows_hover(event.source) {
-            let _ = shell.remember_hover(Some(event.pos), Some(event.source), event.modifiers);
-        }
-        hits.routed_hit_scrolled(event.pos, scrolls)
-    };
+    let hit = hits.routed_hit_scrolled(event.pos, scrolls);
+    if hit.as_ref().is_some_and(|(h, _)| !components.target_is_live(&h.target)) { return out; }
+    let shell = state.as_mut();
+    if shell.dismiss_all_popups(components) {
+        out.popup_changed = true;
+        out.a11y_changed = true;
+        out.cursor_changed = true;
+    }
+    shell.window_chrome.clear_pending_move();
+    if allows_hover(event.source) {
+        shell.remember_hover(Some(event.pos), Some(event.source), event.modifiers);
+    }
     let Some((routed, rect)) = hit else {
         return out;
     };
@@ -791,52 +783,39 @@ where
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
-    let before_glass = state.as_mut().glass.revision();
-    let cancelled_hover = state.as_mut().remember_pointer_position(&event);
-    let mut hit_for_down = None;
-    let mut down_cursor = None;
-    if event.phase == PointerPhase::Down {
-        let hit = {
-            let shell = state.as_mut();
-            if shell.close_tooltip() {
-                out.popup_changed = true;
-                out.a11y_changed = true;
-            }
-            down_cursor = hits.cursor_at(event.pos, scrolls);
-            hits.routed_hit_scrolled(event.pos, scrolls)
-        };
+    let down = event.phase == PointerPhase::Down;
+    let needs_hit = down || (components.has_capture() && matches!(event.phase, PointerPhase::Move | PointerPhase::Up));
+    let current = needs_hit.then(|| hits.hit_and_cursor(event.pos, scrolls)).flatten();
+    if down && current.is_some_and(|(h, _, _)| !components.target_is_live(&h.target)) { return out; }
+    let hit = current.map(|(routed, rect, _)| (routed.clone(), rect));
+    let cursor = current.map(|(_, _, cursor)| cursor);
+    let shell = state.as_mut();
+    let before_glass = shell.glass.revision();
+    let cancelled_hover = shell.remember_pointer_position(&event);
+    if down {
+        if shell.close_tooltip() {
+            out.popup_changed = true;
+            out.a11y_changed = true;
+        }
         if on_down(components, state, &event, &hit, &mut out) {
             out.glass_changed |= state.as_mut().glass.revision() != before_glass;
             return out;
         }
-        hit_for_down = hit;
     }
     let before = components.interaction_snapshot();
-    let (prev_cursor, hit_for_event) = {
-        let shell = state.as_mut();
-        (
-            shell.desired_cursor(),
-            hits.pointer_hit_scrolled(
-                event.phase,
-                event.pos,
-                components.has_capture(),
-                scrolls,
-                hit_for_down,
-            ),
-        )
-    };
-    let (source, phase, pos) = (event.source, event.phase, event.pos);
+    let prev_cursor = state.as_mut().desired_cursor();
+    let (source, phase) = (event.source, event.phase);
     let (upd, transition) = {
         let mut ctx = make_ctx(state, scrolls);
-        components.route_pointer_with_hit_tracked(&mut ctx, event, hit_for_event)
+        components.route_pointer_with_hit_tracked(&mut ctx, event, hit)
     };
     let shell = state.as_mut();
     let follow = matches!(shell.capture_cursor, Some(CaptureCursor::UnderPointer(owner)) if owner.matches_continuation(source));
-    shell.apply_capture_transition(transition, down_cursor, &mut out);
-    if matches!(transition, CaptureTransition::Started(_, CaptureCursorPolicy::UnderPointer)) {
-        shell.set_hovered_cursor(down_cursor);
-    } else if follow && matches!(phase, PointerPhase::Move | PointerPhase::Up) {
-        shell.set_hovered_cursor(hits.cursor_at(pos, scrolls));
+    shell.apply_capture_transition(transition, cursor, &mut out);
+    if matches!(transition, CaptureTransition::Started(_, CaptureCursorPolicy::UnderPointer))
+        || (follow && matches!(phase, PointerPhase::Move | PointerPhase::Up))
+    {
+        shell.set_hovered_cursor(cursor);
     }
     if cancelled_hover {
         shell.set_hovered_cursor(None);

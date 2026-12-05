@@ -82,6 +82,13 @@ impl ColorTokens {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TypeStyle { pub size: f32, pub line_height: f32, pub weight: f32 }
 
+impl From<TypeStyle> for ctk_scene::TextStyle {
+    fn from(style: TypeStyle) -> Self {
+        Self::new(style.size).with_weight(style.weight)
+            .with_line_height(Some(style.line_height / style.size.max(1.0)))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TypographyTokens {
     pub xs: TypeStyle, pub sm: TypeStyle, pub caption: TypeStyle,

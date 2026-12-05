@@ -104,7 +104,6 @@ pub mod layers {
     pub const DEPTH_STEP: f32 = 8.0;
     pub const DEPTH_MAX: f32 = 24.0;
     pub const SWIPE_ACTION_WIDTH: f32 = PANEL_CONTROL_METRICS.layer_swipe_action_width;
-    pub const SWIPE_REVEAL_WIDTH: f32 = PANEL_CONTROL_METRICS.layer_swipe_action_width * 2.0;
     pub const RENAME_BOX_HEIGHT: f32 = PANEL_CONTROL_METRICS.control_height;
     pub const RENAME_BOX_MIN_HEIGHT: f32 = 18.0;
     pub const RENAME_FONT_SIZE: f32 = crate::theme::UI_FONT_PX;

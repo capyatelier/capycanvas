@@ -2,7 +2,7 @@ use accesskit::{Action, NodeId, Role};
 use ctk::a11y::{FocusPriority, labeled_button, labeled_node};
 use ctk::{Border, Flex, InlineEditorGeometry, Interaction, Main, PaintCtx, Span, TextInputView, place};
 use ctk_scene::{Color, Edges, FillStyle, IconId, Radii, Rect, ShapeKind, StrokeAlign, TextAlign, TextTruncate};
-use layer_ui::{LayerConnection, LayerFooterButton, LayerRelationKind, LayerState, Localizer, MessageId, NativeCaption};
+use layer_ui::{LayerConnection, LayerDropPosition, LayerFooterButton, LayerRelationKind, LayerState, Localizer, MessageId, NativeCaption};
 
 use crate::CapyMetrics;
 use crate::metrics::layers as lm;
@@ -12,12 +12,6 @@ pub const LAYER_THUMB_SIZE: f32 = 28.0;
 pub const LAYER_THUMB_RADIUS: f32 = 15.0 * 0.54;
 pub const LAYER_TYPE_BADGE_SIZE: f32 = 14.0;
 pub const LAYER_TYPE_BADGE_ICON: f32 = 12.0;
-pub const LAYER_SWIPE_RETURN_NS: u64 = 150_000_000;
-pub const LAYER_SWIPE_SNAP_FRACTION: f32 = 0.4;
-pub const LAYER_SWIPE_RIGHT_THRESHOLD: f32 = 56.0;
-pub const LAYER_SWIPE_RIGHT_OVERSCROLL: f32 = 24.0;
-pub const LAYER_DROP_INTO_LO: f32 = 0.25;
-pub const LAYER_DROP_INTO_HI: f32 = 0.75;
 pub const LAYER_ROW_PAD_X: f32 = 6.0;
 pub const LAYER_ROW_COL_GAP: f32 = 4.0;
 pub const LAYER_VIS_COL_WIDTH: f32 = 22.0;
@@ -41,14 +35,6 @@ pub enum LayerSwipeTone {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayerDropKind {
-    Above,
-    Below,
-    Into,
-    Attach,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerConnectionKind {
     Clip,
     Effect,
@@ -65,40 +51,8 @@ pub struct LayerThumbSpec<'a> {
     pub state: Interaction,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct SwipeReturn {
-    pub from: f32,
-    pub to: f32,
-    pub start_ns: u64,
-}
-
-impl SwipeReturn {
-    pub fn eval(self, now_ns: u64) -> (f32, bool) {
-        let elapsed = now_ns.saturating_sub(self.start_ns);
-        if elapsed >= LAYER_SWIPE_RETURN_NS {
-            return (self.to, true);
-        }
-        let t = elapsed as f32 / LAYER_SWIPE_RETURN_NS as f32;
-        let inv = 1.0 - t;
-        let eased = 1.0 - inv * inv * inv;
-        (self.from + (self.to - self.from) * eased, false)
-    }
-}
-
 pub fn layer_depth_indent(depth: u32) -> f32 {
     (depth as f32 * lm::DEPTH_STEP).min(lm::DEPTH_MAX)
-}
-
-pub fn resolve_layer_drop_kind(is_group: bool, has_paper: bool, fraction: f32, on_thumb: bool) -> LayerDropKind {
-    if on_thumb && !has_paper {
-        LayerDropKind::Attach
-    } else if is_group && (LAYER_DROP_INTO_LO..=LAYER_DROP_INTO_HI).contains(&fraction) {
-        LayerDropKind::Into
-    } else if fraction < 0.5 {
-        LayerDropKind::Above
-    } else {
-        LayerDropKind::Below
-    }
 }
 
 pub fn layer_footer_button_icon(button: LayerFooterButton) -> &'static str {
@@ -123,9 +77,15 @@ pub fn layer_swipe_visual(id: &str) -> (LayerSwipeTone, &'static str) {
     }
 }
 
+pub fn layer_swipe_tray_rect(row: Rect, offset: f32) -> Rect {
+    let width = offset.clamp(0., row.width.max(0.));
+    Rect::new(row.max_x() - width, row.y, width, row.height)
+}
+
 pub fn layer_swipe_action_rect(row_r: Rect, count: usize, idx: usize) -> Rect {
-    let tray_x = row_r.max_x() - count as f32 * lm::SWIPE_ACTION_WIDTH;
-    Rect::new(tray_x + idx as f32 * lm::SWIPE_ACTION_WIDTH, row_r.y, lm::SWIPE_ACTION_WIDTH, row_r.height)
+    let reveal = layer_ui::LayerSwipePolicy::new(count, true, false, row_r.width).reveal_width();
+    let width = reveal / count.max(1) as f32;
+    Rect::new(row_r.max_x() - reveal + idx as f32 * width, row_r.y, width, row_r.height)
 }
 
 pub fn layer_rename_box_rect(row_r: Rect, label_r: Rect, m: &CapyMetrics) -> Rect {
@@ -871,23 +831,23 @@ pub fn paint_layer_drop_hint<T, O>(
     theme: &CapyTheme,
     row_rect: Rect,
     thumb_rect: Rect,
-    kind: LayerDropKind,
+    kind: LayerDropPosition,
 ) {
     let accent = theme.palette.accent;
     match kind {
-        LayerDropKind::Above => {
+        LayerDropPosition::Above => {
             ctx.declare(Rect::new(row_rect.x, row_rect.y, row_rect.width, 2.0))
                 .fill(accent)
                 .radii(Radii::uniform(1.0))
                 .finish();
         }
-        LayerDropKind::Below => {
+        LayerDropPosition::Below => {
             ctx.declare(Rect::new(row_rect.x, row_rect.max_y() - 2.0, row_rect.width, 2.0))
                 .fill(accent)
                 .radii(Radii::uniform(1.0))
                 .finish();
         }
-        LayerDropKind::Into => {
+        LayerDropPosition::Into => {
             ctx.declare(row_rect)
                 .fill(accent.with_alpha(0.08))
                 .radii(Radii::ZERO)
@@ -897,7 +857,7 @@ pub fn paint_layer_drop_hint<T, O>(
                 .stroke(accent, 2.0, 0.0, StrokeAlign::Inside)
                 .finish();
         }
-        LayerDropKind::Attach => {
+        LayerDropPosition::Attach => {
             let radii = Radii::uniform(LAYER_THUMB_RADIUS);
             ctx.declare(thumb_rect)
                 .fill(accent.with_alpha(0.12))
@@ -1144,7 +1104,7 @@ mod tests {
 
         let row = Rect::new(0.0, 0.0, 220.0, 36.0);
         let thumb = Rect::new(40.0, 4.0, 28.0, 28.0);
-        for kind in [LayerDropKind::Above, LayerDropKind::Below, LayerDropKind::Into, LayerDropKind::Attach] {
+        for kind in [LayerDropPosition::Above, LayerDropPosition::Below, LayerDropPosition::Into, LayerDropPosition::Attach] {
             let cmds = paint_with(|ctx, t| paint_layer_drop_hint(ctx, t, row, thumb, kind));
             assert!(!cmds.is_empty());
         }
@@ -1164,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn depth_indent_single_indent_slots_swipe_return_and_footer_icons() {
+    fn depth_indent_single_indent_slots_and_footer_icons() {
         assert_eq!(layer_depth_indent(0), 0.0);
         assert_eq!(layer_depth_indent(1), 8.0);
         assert_eq!(layer_depth_indent(3), 24.0);
@@ -1177,18 +1137,10 @@ mod tests {
         let s1 = LayerRowSlots::for_layer(row, &layer, m);
         assert!((s1.thumb.x - s0.thumb.x - 8.0).abs() < 0.01);
 
-        let ret = SwipeReturn { from: -144.0, to: 0.0, start_ns: 1_000_000 };
-        assert!((ret.eval(1_000_000).0 + 144.0).abs() < 0.01);
-        let mid = ret.eval(1_000_000 + LAYER_SWIPE_RETURN_NS / 2).0;
-        assert!(mid > -144.0 && mid < 0.0);
-        assert_eq!(ret.eval(1_000_000 + LAYER_SWIPE_RETURN_NS), (0.0, true));
-
         assert_eq!(layer_footer_button_icon(LayerFooterButton::NewLayer), "layer-add-layer-symbolic");
         assert_eq!(layer_footer_button_icon(LayerFooterButton::NewGroup), "layer-folder-symbolic");
         assert_eq!(layer_footer_button_icon(LayerFooterButton::ImportImage), "layer-image-symbolic");
         assert_eq!(layer_footer_button_icon(LayerFooterButton::Delete), "layer-delete-symbolic");
         assert_eq!(layer_footer_button_icon(LayerFooterButton::AddFilter), "layer-add-filter-symbolic");
-        assert_eq!(resolve_layer_drop_kind(true, false, 0.5, false), LayerDropKind::Into);
-        assert_eq!(resolve_layer_drop_kind(false, false, 0.5, true), LayerDropKind::Attach);
     }
 }

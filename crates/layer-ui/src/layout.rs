@@ -1235,6 +1235,14 @@ impl<'a> LayoutResolveInput<'a> {
         for group in &mut result.groups {group.zen_kept=self.keeps(group.id);}
         result
     }
+    pub fn panel_measurement_requests(
+        &self, viewport: [f32; 2], context: &crate::PanelMetricContext,
+    ) -> Result<Vec<crate::PanelMeasurementRequest>, String> {
+        let cache = self.cache.as_ref().unwrap_or(&Default::default()).with_context(context.clone())?;
+        Ok(LayoutResolveInput::new(&self.layout, self.zen_peek_edge).with_phone(self.phone_state.clone())
+            .with_cache(cache).resolve(viewport).measurement_requests)
+    }
+
     pub fn with_panel_measurements(&self,batch:crate::PanelMeasurementBatch)->Result<Self,String> {
         let mut input=self.clone();
         input.cache=Some(input.cache.unwrap_or_default().accept(batch)?);
@@ -2220,6 +2228,13 @@ impl DockLayout {
             return Err("Invalid workspace ID allocator".into());
         }
         Ok(())
+    }
+
+    pub fn panel_label_icon(&self, panel: Panel, loc: &crate::Localizer) -> (String, &'static str) {
+        self.panel(panel).map_or_else(
+            |_| (panel.localized_label(loc).to_string(), panel.icon()),
+            |config| (config.title_localized(loc), config.icon()),
+        )
     }
 
     pub fn panel(&self, id: Panel) -> Result<&PanelConfig, String> {

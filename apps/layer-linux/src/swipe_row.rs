@@ -4,7 +4,6 @@ use gtk::{glib, subclass::prelude::*};
 use std::cell::{Cell, OnceCell, RefCell};
 
 const REVEAL: f64 = layer_ui::PANEL_CONTROL_METRICS.layer_swipe_action_width as f64;
-const THRESHOLD: f64 = layer_ui::PANEL_CONTROL_METRICS.layer_swipe_threshold as f64;
 type Changed = Box<dyn Fn(&SwipeRow)>;
 mod imp {
     use super::*;
@@ -109,8 +108,8 @@ impl SwipeRow {
         drag.connect_drag_update(glib::clone!(#[weak] row, move |g, dx, dy| {
             if !row.imp().admitted.get() {
                 if !row.drag_check_threshold(0, 0, dx as i32, dy as i32) { return; }
-                let allowed = if dx < 0. { [row.lock_button(), row.duplicate_button(), row.delete_button()].iter().any(|button| button.is_visible() && button.is_sensitive()) }
-                    else { row.imp().origin.get() > 0. || row.imp().can_swipe_right.get() };
+                let policy = row.policy();
+                let allowed = if dx < 0. { policy.can_reveal() } else { policy.can_swipe_right(row.imp().origin.get() as f32) };
                 if dy.abs() >= dx.abs() || !allowed {
                     g.set_state(gtk::EventSequenceState::Denied); return;
                 }
@@ -118,15 +117,13 @@ impl SwipeRow {
                 g.set_state(gtk::EventSequenceState::Claimed);
                 opening(&row);
             }
-            let minimum = if row.imp().origin.get() == 0. && row.imp().can_swipe_right.get() { -REVEAL } else { 0. };
-            row.position((row.imp().origin.get() - dx).clamp(minimum, row.reveal_width()));
+            row.position(f64::from(row.policy().offset(row.imp().origin.get() as f32, dx as f32)));
         }));
         drag.connect_drag_end(glib::clone!(#[weak] row, move |g, _, _| {
             if row.imp().admitted.replace(false) {
                 let released = g.current_event().is_some_and(|e| matches!(e.event_type(), gtk::gdk::EventType::ButtonRelease | gtk::gdk::EventType::TouchEnd));
-                let toggle = released && row.imp().offset.get() <= -REVEAL * THRESHOLD;
-                let threshold = if row.imp().origin.get() > 0. { row.imp().origin.get() - REVEAL * THRESHOLD } else { REVEAL * THRESHOLD };
-                row.reveal(released && row.imp().offset.get() >= threshold);
+                let (target, toggle) = row.policy().release(row.imp().origin.get() as f32, row.imp().offset.get() as f32, released);
+                row.reveal(target > 0.);
                 if toggle { swipe_right(); }
             }
         }));
@@ -191,7 +188,10 @@ impl SwipeRow {
         let actions = self.imp().actions.get().unwrap();
         widget == actions.upcast_ref::<gtk::Widget>() || widget.is_ancestor(actions)
     }
-    fn reveal_width(&self) -> f64 {
-        (REVEAL * [self.lock_button(), self.duplicate_button(), self.delete_button()].iter().filter(|button| button.is_visible()).count() as f64).min(self.width().max(1) as f64)
+    fn policy(&self) -> layer_ui::LayerSwipePolicy {
+        let buttons = [self.lock_button(), self.duplicate_button(), self.delete_button()];
+        layer_ui::LayerSwipePolicy::new(buttons.iter().filter(|b| b.is_visible()).count(),
+            buttons.iter().any(|b| b.is_visible() && b.is_sensitive()), self.imp().can_swipe_right.get(), self.width().max(1) as f32)
     }
+    fn reveal_width(&self) -> f64 { f64::from(self.policy().reveal_width()) }
 }

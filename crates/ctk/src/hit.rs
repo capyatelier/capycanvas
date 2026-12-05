@@ -5,7 +5,6 @@ use ctk_scene::{
     ShapeKind,
 };
 
-use crate::dispatch::PointerPhase;
 use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -599,25 +598,8 @@ impl<T, O> OwnedHits<T, O> {
             .map(|(_, owner, target, rect)| (RoutedHit { owner, target: target.clone() }, rect))
     }
 
-    pub fn pointer_hit_scrolled(
-        &self,
-        phase: PointerPhase,
-        point: [f32; 2],
-        has_capture: bool,
-        scrolls: &[ScrollHitOffset],
-        hit_for_down: Option<(RoutedHit<T, O>, Rect)>,
-    ) -> Option<(RoutedHit<T, O>, Rect)>
-    where
-        T: Clone,
-        O: Clone,
-    {
-        match phase {
-            PointerPhase::Down => hit_for_down,
-            PointerPhase::Move | PointerPhase::Up if has_capture => {
-                self.routed_hit_scrolled(point, scrolls)
-            }
-            _ => None,
-        }
+    pub(crate) fn hit_and_cursor(&self, point: [f32; 2], scrolls: &[ScrollHitOffset]) -> Option<(&RoutedHit<T, O>, Rect, CursorIcon)> {
+        self.inner.hit_test_scrolled_with(point, scrolls, |_, hit, rect, cursor, _| Some((hit, rect, cursor)))
     }
 
     pub fn hit_test_scroll_viewport<'a, R>(

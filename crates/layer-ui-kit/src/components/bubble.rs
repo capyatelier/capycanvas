@@ -4,28 +4,19 @@ use ctk::a11y::{labeled_button, labeled_node};
 use ctk_scene::{
     Color, CursorIcon, GlassMode, HitArc, Radii, Rect, ShadowCutout, ShapeKind, StrokeAlign, TextAlign,
 };
-use layer_ui::{Bead, BubbleHit, BubbleKind, BubblePresentation, ChooserKind, RING_TRACK};
+use layer_ui::{Bead, BubbleHit, BubbleKind, BubblePresentation, ChooserKind, RING_TRACK, bubble_shadow};
 use layer_core::color::hdr::SdrRendition;
 use super::charts::{paint_color_wheel, paint_color_marker, paint_hdr_arc_cmd, paint_hdr_zero_tick_segment};
 use super::surface::{GlassState, dock_panel_shell};
 
 use crate::theme::{CapySurface, CapyTheme};
 
-pub const BUBBLE_HOMING_ALPHA: f32 = 0.55;
-pub const BUBBLE_HOMING_SCALE: f32 = 0.82;
-pub const BUBBLE_LIFTED_SCALE: f32 = 1.04;
+pub use layer_ui::{BUBBLE_DISABLED_ALPHA, BUBBLE_HOMING_ALPHA, BUBBLE_HOMING_SCALE, BUBBLE_LIFTED_SCALE};
+use layer_ui::BUBBLE_RING_DISABLED_ALPHA;
 pub fn bubble_lift_transition() -> ctk::Transition {
     ctk::Transition::new(ctk::AnimProp::Scale, crate::CAPY_METRICS.motion.ease_out, std::time::Duration::from_millis(120))
 }
 
-pub const BUBBLE_DISABLED_ALPHA: f32 = 0.45;
-const RING_DISABLED_ALPHA: f32 = 0.4;
-const BUBBLE_SHADOW_SPREAD: f32 = 8.0;
-const BUBBLE_SHADOW_DROP: f32 = 2.0;
-const BUBBLE_SHADOW_ALPHA: f32 = 0.08;
-const BUBBLE_LIFTED_SPREAD: f32 = 12.0;
-const BUBBLE_LIFTED_DROP: f32 = 4.5;
-const BUBBLE_LIFTED_ALPHA: f32 = 0.16;
 const BEAD_SHADOW_SPREAD: f32 = 3.0;
 const BEAD_SHADOW_DROP: f32 = 1.0;
 const BEAD_SHADOW_ALPHA: f32 = 0.13;
@@ -119,21 +110,21 @@ impl BubbleA11y {
     pub fn tap(self, bubble: &BubblePresentation, req: &accesskit::ActionRequest) -> Option<Update<(u32, [f32; 2])>> {
         if req.action != accesskit::Action::Click { return None; }
         let sub = req.target_node.0.checked_sub(self.root.0)?;
-        let (enabled, position) = match sub {
-            0 => (bubble.view.enabled, [0., 0.]),
+        let (hit, position) = match sub {
+            0 => (BubbleHit::Face, [0., 0.]),
             1 | 2 => {
                 let idx = (sub - 1) as usize;
-                (bubble.view.buttons.get(idx)?.enabled, bubble.history[idx])
+                (BubbleHit::Half(idx), *bubble.history.get(idx)?)
             }
             _ => return None,
         };
-        Some(if enabled { Update::intent((bubble.view.id, position)) } else { Update::consumed() })
+        Some(if bubble.view.face_enabled(hit) { Update::intent((bubble.view.id, position)) } else { Update::consumed() })
     }
     pub fn half(self, index: usize) -> NodeId { NodeId(self.root.0 + 1 + index as u64) }
 }
 
-pub fn bubble_pose(face: Rect, bubble: Option<&BubblePresentation>) -> ([f32; 2], f32) {
-    let scale = bubble.filter(|b| b.view.card.is_none()).map_or(1.0, |b| face.width / b.view.face[0].max(1.0));
+pub fn bubble_pose(face: Rect, bubble: &BubblePresentation) -> ([f32; 2], f32) {
+    let scale = if bubble.view.card.is_none() { face.width / bubble.view.face[0].max(1.0) } else { 1.0 };
     ([face.x + face.width * 0.5, face.y + face.height * 0.5], if scale.is_finite() && scale > 0.0 { scale } else { 1.0 })
 }
 
@@ -204,7 +195,7 @@ pub fn paint_bubble<T, O>(
     let halo_style = theme.surface_style(CapySurface::BubbleHalo, ctx.tone);
 
     for (ring_idx, (ring, geom)) in bubble.view.rings.iter().zip(bubble.rings.iter()).enumerate() {
-        let ring_alpha = alpha * if ring.enabled { 1.0 } else { RING_DISABLED_ALPHA };
+        let ring_alpha = alpha * if ring.enabled { 1.0 } else { BUBBLE_RING_DISABLED_ALPHA };
         let arc = ring.arc;
         let [ix, iy] = arc.icon_point();
         let band_start_deg = iy.atan2(ix).to_degrees();
@@ -279,13 +270,13 @@ pub fn paint_bubble<T, O>(
     } else {
         ShapeKind::Circle
     };
-    let face_class = if bubble.view.selected && matches!(bubble.view.kind, BubbleKind::Dial | BubbleKind::Brush | BubbleKind::Medium | BubbleKind::Controls) {
+    let face_class = if bubble.view.selected_face() {
         CapySurface::BubbleFaceSelected
     } else {
         CapySurface::BubbleFace
     };
     let face_style = theme.surface_style(face_class, ctx.tone);
-    let face_state = if matches!(bubble.view.kind, BubbleKind::Color | BubbleKind::History) { state.face.with(Interaction::HOVER, false).with(Interaction::PRESSED, false) } else { state.face };
+    let face_state = if bubble.view.highlights(BubbleHit::Face) { state.face } else { state.face.with(Interaction::HOVER, false).with(Interaction::PRESSED, false) };
     let face_tint = mul_alpha(theme.state_tint(face_style.tint, face_state, 0.07, 0.14), alpha);
     if let (Some(layout), Some(color)) = (bubble.view.color, &bubble.color) {
         let arc = color.intensity.geometry;
@@ -296,15 +287,11 @@ pub fn paint_bubble<T, O>(
             tint: face_tint, mode: GlassMode::MovingOwnsBlur, round_caps: true, align: StrokeAlign::Center,
         });
     }
-    let (spread, drop_y, shadow_alpha) = if state.lifted {
-        (BUBBLE_LIFTED_SPREAD * scale, BUBBLE_LIFTED_DROP * scale, BUBBLE_LIFTED_ALPHA * alpha)
-    } else {
-        (BUBBLE_SHADOW_SPREAD * scale, BUBBLE_SHADOW_DROP * scale, BUBBLE_SHADOW_ALPHA * alpha)
-    };
+    let [spread, drop_y, shadow_alpha] = bubble_shadow(state.lifted);
     let face_shadow = Shadow {
-        color: c.shadow.with_alpha(shadow_alpha),
-        offset: [0.0, drop_y],
-        blur_radius: spread,
+        color: c.shadow.with_alpha(shadow_alpha * alpha),
+        offset: [0.0, drop_y * scale],
+        blur_radius: spread * scale,
     };
     ctx.declare(face_rect)
         .shape(shape)
@@ -775,8 +762,8 @@ mod tests {
         assert!(lifted_cmds.iter().any(|c| matches!(
             *c,
             DrawCmd::ShadowSdf { blur_radius, color, .. }
-                if (blur_radius - BUBBLE_LIFTED_SPREAD * BUBBLE_LIFTED_SCALE).abs() < 0.05
-                    && (color[3] - BUBBLE_LIFTED_ALPHA).abs() < 0.01
+                if (blur_radius - bubble_shadow(true)[0] * BUBBLE_LIFTED_SCALE).abs() < 0.05
+                    && (color[3] - bubble_shadow(true)[2]).abs() < 0.01
         )));
     }
 }

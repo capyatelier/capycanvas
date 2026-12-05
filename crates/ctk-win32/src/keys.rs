@@ -40,7 +40,7 @@ const VK_OEM_5: u16 = 0xDC;
 const VK_OEM_6: u16 = 0xDD;
 const VK_OEM_7: u16 = 0xDE;
 
-fn vk_to_keysym(vk: u16, extended: bool, modifiers: KeyModifiers, utf8: &str) -> u32 {
+pub(crate) fn vk_to_keysym(vk: u16, extended: bool, modifiers: KeyModifiers, utf8: &str) -> u32 {
     match vk {
         VK_BACK => KEYSYM_BACKSPACE,
         VK_TAB => KEYSYM_TAB,

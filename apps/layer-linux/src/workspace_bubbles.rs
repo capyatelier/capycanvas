@@ -22,7 +22,7 @@ const FACE_IN_US: i64 = 180_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Contact {
-    Pending([f32; 2]),
+    Pending { origin: [f32; 2], hit: BubbleHit },
     Moving,
     Adjust { part: BubbleAdjustment, claimed: bool },
     Pair,
@@ -52,19 +52,19 @@ struct ColorPlate {
 impl ColorPlate {
     fn new(layout: ColorBubbleLayout) -> Self {
         let outline = color_outline(layout, 0.);
-        let shadows = [0., 1.].map(|lift| {
+        let shadows = [false, true].map(|lifted| {
             let snapshot = gtk::Snapshot::new();
             if layout.intensity.is_none() {
                 let radius = layout.diameter * 0.5;
-                soft_shadow(&snapshot, &graphene::Rect::new(-radius, -radius, layout.diameter, layout.diameter), radius, lift);
+                soft_shadow(&snapshot, &graphene::Rect::new(-radius, -radius, layout.diameter, layout.diameter), radius, lifted);
                 return snapshot.to_node().unwrap();
             }
             let clip = gsk::PathBuilder::new();
             clip.add_rect(&graphene::Rect::new(-layout.diameter, -layout.diameter, layout.diameter * 2., layout.diameter * 2.));
             clip.add_path(&outline);
             snapshot.push_fill(&clip.to_path(), gsk::FillRule::EvenOdd);
-            snapshot.push_shadow(&[gsk::Shadow::new(gdk::RGBA::new(0., 0., 0., 0.08 * (1. + lift)),
-                0., 2. + lift * 2.5, 8. * (1. + lift * 0.5))]);
+            let [spread, drop_y, alpha] = bubble_shadow(lifted);
+            snapshot.push_shadow(&[gsk::Shadow::new(gdk::RGBA::new(0., 0., 0., alpha), 0., drop_y, spread)]);
             snapshot.append_fill(&outline, gsk::FillRule::Winding, &gdk::RGBA::BLACK);
             snapshot.pop();
             snapshot.pop();
@@ -315,18 +315,18 @@ mod imp {
             let c = [obj.width() as f32 * 0.5, obj.height() as f32 * 0.5];
             let placement = self.placement.get();
             let homing = placement.is_some_and(|p| p.homing);
-            let scale = self.pinch.get().unwrap_or(1.) * if homing { 0.82 } else if placement.is_some_and(|p| p.lifted) { 1.04 } else { 1. };
+            let lifted = placement.is_some_and(|p| p.lifted);
+            let scale = self.pinch.get().unwrap_or(1.) * if homing { BUBBLE_HOMING_SCALE } else { placement.map_or(1., BubblePlacement::lift_scale) };
             snapshot.save();
             snapshot.translate(&graphene::Point::new(c[0], c[1]));
             snapshot.scale(scale, scale);
             snapshot.translate(&graphene::Point::new(-c[0], -c[1]));
             if homing {
-                snapshot.push_opacity(0.55);
+                snapshot.push_opacity(f64::from(BUBBLE_HOMING_ALPHA));
             }
-            let lift = if placement.is_some_and(|p| p.lifted) { 1. } else { 0. };
             let round = |widget: &gtk::Widget| {
                 if let Some(bounds) = widget.compute_bounds(&*obj) {
-                    super::soft_shadow(snapshot, &bounds, f32::MAX, lift);
+                    super::soft_shadow(snapshot, &bounds, f32::MAX, lifted);
                 }
                 let part = gtk::Snapshot::new();
                 obj.snapshot_child(widget, &part);
@@ -348,7 +348,7 @@ mod imp {
             if let (Some(card), Some(progress)) = (self.card.borrow().as_ref().filter(|c| c.root.is_child_visible()), card_shown) {
                 grow(c, 0.6 + 0.4 * progress, progress);
                 if let Some(bounds) = card.root.compute_bounds(&*obj) {
-                    super::soft_shadow(snapshot, &bounds, layer_ui::SURFACE_RADIUS, lift);
+                    super::soft_shadow(snapshot, &bounds, layer_ui::SURFACE_RADIUS, lifted);
                 }
                 obj.snapshot_child(&card.root, snapshot);
                 done();
@@ -358,7 +358,7 @@ mod imp {
                 if let Some(face) = self.face.borrow().as_ref() {
                     if view.color.is_some() {
                         if let (Some(plate), Some([chip, _, _])) = (self.plate.borrow().as_ref(), colors) {
-                            super::color_plate(snapshot, c, plate, chip, lift);
+                            super::color_plate(snapshot, c, plate, chip, lifted);
                         }
                         if let Some(wheel) = self.wheel.borrow().as_ref() { obj.snapshot_child(wheel, snapshot); }
                     } else if view.kind == BubbleKind::Layers {
@@ -389,7 +389,7 @@ mod imp {
                 if alpha > 0. && !rings.is_empty() {
                     grow(c, 0.85 + 0.15 * alpha, alpha);
                     for ring in rings.iter() {
-                        snapshot.push_opacity(if ring.enabled { 1. } else { 0.4 });
+                        snapshot.push_opacity(if ring.enabled { 1. } else { f64::from(BUBBLE_RING_DISABLED_ALPHA) });
                         super::ring(snapshot, c, ring, colors);
                         snapshot.pop();
                     }
@@ -529,10 +529,10 @@ fn color_outline(layout: ColorBubbleLayout, outset: f32) -> gsk::Path {
     builder.to_path()
 }
 
-fn color_plate(snapshot: &gtk::Snapshot, center: [f32; 2], plate: &ColorPlate, color: gdk::RGBA, lift: f32) {
+fn color_plate(snapshot: &gtk::Snapshot, center: [f32; 2], plate: &ColorPlate, color: gdk::RGBA, lifted: bool) {
     snapshot.save();
     snapshot.translate(&graphene::Point::new(center[0], center[1]));
-    snapshot.append_node(&plate.shadows[usize::from(lift > 0.)]);
+    snapshot.append_node(&plate.shadows[usize::from(lifted)]);
     if plate.layout.intensity.is_some() {
         let fill = gtk::Snapshot::new();
         fill.append_fill(&plate.outline, gsk::FillRule::Winding, &color);
@@ -592,8 +592,9 @@ fn ring(snapshot: &gtk::Snapshot, c: [f32; 2], ring: &BubbleRing, [chip, ink, th
     snapshot.append_stroke(&thumb, &gsk::Stroke::new(1.), &rgba(ink, 0.6));
 }
 
-fn soft_shadow(snapshot: &gtk::Snapshot, bounds: &graphene::Rect, radius: f32, lift: f32) {
-    shadow(snapshot, bounds, radius, 8. * (1. + lift * 0.5), 2. + lift * 2.5, 0.08 * (1. + lift));
+fn soft_shadow(snapshot: &gtk::Snapshot, bounds: &graphene::Rect, radius: f32, lifted: bool) {
+    let [spread, drop_y, alpha] = bubble_shadow(lifted);
+    shadow(snapshot, bounds, radius, spread, drop_y, alpha);
 }
 
 fn bead_shadow(snapshot: &gtk::Snapshot, c: [f32; 2], bead: &BubbleBead) {
@@ -705,7 +706,7 @@ impl Item {
         self.tag.set_visible(!brush && (item.shown || hot));
         set_class(&self.root, "selected-tool", item.selected);
         set_class(&self.root, "bubble-brush", brush);
-        self.root.set_opacity(if item.enabled { 1. } else { 0.45 });
+        self.root.set_opacity(if item.enabled { 1. } else { f64::from(BUBBLE_DISABLED_ALPHA) });
         self.root.update_property(&[gtk::accessible::Property::Label(&item.label)]);
     }
     fn remove(self) {
@@ -1138,7 +1139,7 @@ impl Bubble {
             if let Some(ring) = rings.get(i) {
                 crate::icons::set(icon, Some(&format!("layer-{}-symbolic", ring.icon)));
                 icon.set_tooltip_text(Some(&ring.label));
-                icon.set_opacity(if ring.enabled { 1. } else { 0.4 });
+                icon.set_opacity(if ring.enabled { 1. } else { f64::from(BUBBLE_RING_DISABLED_ALPHA) });
             }
         }
     }
@@ -1237,8 +1238,8 @@ impl Bubble {
             crate::icons::set(icon, Some(&format!("layer-{}-symbolic", view.icon)));
         }
         if let Some(face) = imp.face.borrow().as_ref() {
-            set_class(face, "selected-tool", view.selected && matches!(view.kind, BubbleKind::Dial | BubbleKind::Brush | BubbleKind::Medium | BubbleKind::Controls));
-            face.set_opacity(if view.enabled { 1. } else { 0.45 });
+            set_class(face, "selected-tool", view.selected_face());
+            face.set_opacity(if view.enabled { 1. } else { f64::from(BUBBLE_DISABLED_ALPHA) });
             face.set_child_visible(view.card.is_none());
         }
         if let Some(count) = imp.count.borrow().as_ref() {
@@ -1380,8 +1381,8 @@ impl Bubble {
             let picked = bubble.pick(x, y, gtk::PickFlags::DEFAULT);
             let Some(at) = surface_point(&w, &bubble, x, y) else { return };
             let hit = bubble.hit(&view, position, picked.as_ref());
-            if matches!(hit, Some(BubbleHit::Ring | BubbleHit::Intensity)) && bubble.repeated(gesture.current_event_time(), position) {
-                send(&w, if hit == Some(BubbleHit::Intensity) { BubbleAction::SetIntensity { id, stops: 0. } } else { BubbleAction::ResetRing { id, position } });
+            if let Some(action) = hit.and_then(|hit| hit.reset_action(id, position)).filter(|_| bubble.repeated(gesture.current_event_time(), position)) {
+                send(&w, action);
                 gesture.set_state(gtk::EventSequenceState::Claimed);
                 return;
             }
@@ -1413,7 +1414,7 @@ impl Bubble {
                     }
                     send(&w, part.action(id, ContactPhase::Move, position));
                 }
-                Some(Contact::Pending(origin)) => {
+                Some(Contact::Pending { origin, .. }) => {
                     if !w.surface.drag_check_threshold(0, 0, dx as i32, dy as i32) {
                         return;
                     }
@@ -1454,7 +1455,11 @@ impl Bubble {
                         w.bubbles.drag(&w, BubbleGrab::Bubble { id }, ContactPhase::Up, at);
                     }
                 }
-                Some(Contact::Pending(_)) => send(&w, BubbleAction::Tap { id, position }),
+                Some(Contact::Pending { hit, .. }) => {
+                    if bubble.imp().view.borrow().as_ref().is_some_and(|view| view.accepts_face_tap(hit, position)) {
+                        send(&w, BubbleAction::Tap { id, position });
+                    }
+                }
                 Some(Contact::Pair) | None => {}
             }
         }));
@@ -1535,11 +1540,7 @@ impl Bubble {
     fn part_at(&self, p: [f32; 2]) -> Option<BubbleHit> {
         let view = self.imp().view.borrow();
         let view = view.as_ref()?;
-        view.hit(p).filter(|hit| match hit {
-            BubbleHit::Item(_) | BubbleHit::Half(_) => true,
-            BubbleHit::Face => !matches!(view.kind, BubbleKind::Color | BubbleKind::History),
-            _ => false,
-        })
+        view.hit(p).filter(|hit| view.highlights(*hit))
     }
 
     fn part_widget(&self, part: BubbleHit) -> Option<gtk::Widget> {
@@ -1619,23 +1620,20 @@ impl Bubble {
 
     fn begin_contact(&self, w: &Rc<Workspace>, id: u32, hit: Option<BubbleHit>, position: [f32; 2], at: [f32; 2]) -> Option<Contact> {
         let hit = hit?;
-        let contact = match hit {
-            BubbleHit::Card | BubbleHit::Face | BubbleHit::Half(_) => Contact::Pending(at),
-            _ => {
-                let (wheel, position) = if hit == BubbleHit::Wheel {
-                    let (part, position) = self.wheel_contact(w, position)?;
-                    (Some(part), position)
-                } else { (None, position) };
-                let part = BubbleAdjustment::for_hit(hit, wheel)?;
-                if part == BubbleAdjustment::Choose { self.hot_item(position); }
-                w.dispatch(UiAction::Bubble { action: part.action(id, ContactPhase::Down, position) });
-                if part == BubbleAdjustment::Intensity
-                    && let Some(scale) = self.imp().wheel.borrow().as_ref().and_then(|wheel| wheel.intensity())
-                {
-                    scale.grab_focus();
-                }
-                Contact::Adjust { part, claimed: part != BubbleAdjustment::Beads }
+        let contact = if hit.face_contact() { Contact::Pending { origin: at, hit } } else {
+            let (wheel, position) = if hit == BubbleHit::Wheel {
+                let (part, position) = self.wheel_contact(w, position)?;
+                (Some(part), position)
+            } else { (None, position) };
+            let part = BubbleAdjustment::for_hit(hit, wheel)?;
+            if part == BubbleAdjustment::Choose { self.hot_item(position); }
+            w.dispatch(UiAction::Bubble { action: part.action(id, ContactPhase::Down, position) });
+            if part == BubbleAdjustment::Intensity
+                && let Some(scale) = self.imp().wheel.borrow().as_ref().and_then(|wheel| wheel.intensity())
+            {
+                scale.grab_focus();
             }
+            Contact::Adjust { part, claimed: part != BubbleAdjustment::Beads }
         };
         self.imp().contact.set(Some(contact));
         Some(contact)

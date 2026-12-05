@@ -196,7 +196,7 @@ pub(crate) fn scoped_panel_node(primary: bool, mount: MountId, base: NodeId) -> 
     if primary { base } else { keyed_node(base.0, mount) }
 }
 
-enum NumericNode { Slider { track: Rect }, Readout, Standalone { enabled: bool } }
+enum NumericNode { Slider { track: Rect, target: (LocalHit, u8) }, Readout(LocalHit), Standalone(Option<LocalHit>) }
 
 impl PanelContentContext<'_> {
     pub fn component_key(&self) -> ComponentKey { ComponentKey::Panel(self.slot, self.panel) }
@@ -312,9 +312,9 @@ impl PanelContentContext<'_> {
         let hit = self.register_part(part);
         if let Some(bounds) = readout_rect && self.declares_a11y() {
             let input = self.scoped_node(slider_input_node_id(self.panel, &id));
-            self.declare_numeric(input, &id, numeric, value, bounds, NumericNode::Readout, Some((hit, 0)));
+            self.declare_numeric(input, &id, numeric, value, bounds, NumericNode::Readout(hit));
         }
-        self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Slider { track: a11y_track }, Some((hit, 0)));
+        self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Slider { track: a11y_track, target: (hit, 0) });
         if matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_)) {
             self.register_focus(node, hit, MountedFocus::Numeric);
         }
@@ -330,8 +330,8 @@ impl PanelContentContext<'_> {
         let node = self.scoped_node(slider_input_node_id(self.panel, &id));
         let Some((world, _)) = self.paint.resolve_hit_rect(rect) else { return };
         if world.intersect(self.visible_clip()).is_empty() { return; }
-        let binding = enabled.then(|| (self.bind_numeric_readout(node, PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value }, rect, editing), 0));
-        self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Standalone { enabled }, binding);
+        let binding = enabled.then(|| self.bind_numeric_readout(node, PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value }, rect, editing));
+        self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Standalone(binding));
     }
     pub fn bind_range_handles(&mut self, part: PanelPart, layout: layer_ui_kit::components::number_row::RangeSliderRowLayout) {
         let PanelPart::NumericRange { ids, numerics, values, vertical } = &part else { return };
@@ -340,7 +340,7 @@ impl PanelContentContext<'_> {
             let id = &ids[i];
             let node = self.scoped_node(slider_input_node_id(self.panel, id));
             self.register_focus(node, hit, MountedFocus::Numeric);
-            self.declare_numeric(node, id, &numerics[i], values[i], handle, NumericNode::Slider { track: Rect::ZERO }, Some((hit, i as u8)));
+            self.declare_numeric(node, id, &numerics[i], values[i], handle, NumericNode::Slider { track: Rect::ZERO, target: (hit, i as u8) });
         }
         let cursor = if *vertical { CursorIcon::NsResize } else { CursorIcon::EwResize };
         self.paint.hit_cursor(layout.slider_rect, cursor, hit);
@@ -365,20 +365,24 @@ impl PanelContentContext<'_> {
         let (owner, clip) = (self.component_key(), self.visible_clip());
         self.paint.a11y_owned_scrolled(Some(parent.unwrap_or(self.a11y_parent)), id, owner, rect, clip, node);
     }
-    fn declare_numeric(&mut self, node: NodeId, id: &SliderId, numeric: &NumericControl, value: f32, bounds: Rect, kind: NumericNode, target: Option<(LocalHit, u8)>) {
+    fn declare_numeric(&mut self, node: NodeId, id: &SliderId, numeric: &NumericControl, value: f32, bounds: Rect, kind: NumericNode) {
         if !self.declares_a11y() { return; }
         let (author, label, editable) = slider_presentation(id, self.snapshot);
-        let enabled = !matches!(kind, NumericNode::Standalone { enabled: false });
+        let target = match kind {
+            NumericNode::Slider { target, .. } => Some(target),
+            NumericNode::Readout(hit) => Some((hit, 0)),
+            NumericNode::Standalone(hit) => hit.map(|hit| (hit, 0)),
+        };
         let input = !matches!(kind, NumericNode::Slider { .. });
         let declaration = match kind {
-            NumericNode::Slider { track } => slider_node(&SliderA11ySpec { author_id: &format!("{author}-slider"), label: &label, hit_rect: bounds, track,
+            NumericNode::Slider { track, .. } => slider_node(&SliderA11ySpec { author_id: &format!("{author}-slider"), label: &label, hit_rect: bounds, track,
                 value: f64::from(value), min: numeric.min, max: numeric.max, step: numeric.step }),
-            NumericNode::Readout | NumericNode::Standalone { .. } => {
-                if matches!(kind, NumericNode::Readout) && !editable { return; }
-                let label = if matches!(kind, NumericNode::Readout) {
+            NumericNode::Readout(_) | NumericNode::Standalone(_) => {
+                if matches!(kind, NumericNode::Readout(_)) && !editable { return; }
+                let label = if matches!(kind, NumericNode::Readout(_)) {
                     layer_ui::NumericLabels::new(&label, &self.snapshot.settings.localization).edit
                 } else { label };
-                value_input_node(if editable { author } else { String::new() }, label, resolve_slider_fill_and_text(numeric, value).1, bounds, enabled)
+                value_input_node(if editable { author } else { String::new() }, label, resolve_slider_fill_and_text(numeric, value).1, bounds, target.is_some())
             }
         };
         if let Some((hit, index)) = target { self.bind_a11y(node, A11yBinding::Numeric { hit, index, input }); }
@@ -444,24 +448,10 @@ impl PanelContentContext<'_> {
     ) {
         paint_gradient_bar(&mut self.paint, self.theme, rect, radii, gradient, selected_stop, interaction);
     }
-    pub fn numeric_slider(
-        &mut self, id: SliderId, label: &str, numeric: &NumericControl, base_value: f32, rect: Rect,
-    ) {
-        self.numeric_slider_enabled(id, label, numeric, base_value, rect, true);
-    }
-    pub fn numeric_slider_enabled(
-        &mut self, id: SliderId, label: &str, numeric: &NumericControl, base_value: f32, rect: Rect, enabled: bool,
-    ) {
-        if rect.width < slider::LABELED_MIN_WIDTH || rect.height < slider::LABELED_MIN_HEIGHT { return; }
-        self.paint_numeric_slider(id, Some(label), numeric, base_value, rect, enabled);
-    }
-    pub fn compact_opacity_slider(
-        &mut self, id: SliderId, numeric: &NumericControl, base_value: f32, rect: Rect, enabled: bool,
-    ) {
-        if rect.width < slider::COMPACT_MIN_WIDTH || rect.height < slider::COMPACT_MIN_HEIGHT { return; }
-        self.paint_numeric_slider(id, None, numeric, base_value, rect, enabled);
-    }
-    fn paint_numeric_slider(&mut self, id: SliderId, label: Option<&str>, numeric: &NumericControl, base_value: f32, rect: Rect, enabled: bool) {
+    pub fn numeric_slider(&mut self, id: SliderId, label: Option<&str>, numeric: &NumericControl, base_value: f32, rect: Rect, enabled: bool) {
+        let (min_w, min_h) = if label.is_some() { (slider::LABELED_MIN_WIDTH, slider::LABELED_MIN_HEIGHT) }
+            else { (slider::COMPACT_MIN_WIDTH, slider::COMPACT_MIN_HEIGHT) };
+        if rect.width < min_w || rect.height < min_h { return; }
         let (value, fill, mut readout, state) = self.slider_eval(&id, numeric, base_value);
         if label.is_none() { readout.push('%'); }
         let (sy, clip) = (self.paint.scroll_y(), self.visible_clip());

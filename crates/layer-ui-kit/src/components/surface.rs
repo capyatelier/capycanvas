@@ -30,6 +30,12 @@ pub fn dock_tab_width(theme: &CapyTheme, tone: SurfaceTone, text_width: f32, sho
     }
 }
 
+pub fn dock_tab_widths(theme: &CapyTheme, label: &str) -> [f32; 2] {
+    let style = theme.tab_bar_measure_style(CapyTabBar::Dock, SurfaceTone::Opaque);
+    let width = ctk::with_shared_measurer(|m| m.measure(ctk_scene::TextMeasureRequest::new(label, style.text.into())).width);
+    [dock_tab_width(theme, SurfaceTone::Opaque, width, true, true), theme.metrics.tab_icon_only_width]
+}
+
 fn dock_tab_items<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, frame: &DockTabFrame<'_>, slides: &mut TabSlideTracker<Panel>,
 ) -> Vec<DockTabItem<String>> {
@@ -38,10 +44,7 @@ fn dock_tab_items<T, O>(
     else { slides.retain(|p| panels.contains(p)); }
     let style = theme.tab_bar_measure_style(CapyTabBar::Dock, ctx.tone);
     panels.iter().enumerate().map(|(idx, &panel)| {
-        let (label, icon) = layout.panel(panel).map_or_else(
-            |_| (panel.localized_label(loc).to_string(), panel.icon()),
-            |config| (config.title_localized(loc), config.icon()),
-        );
+        let (label, icon) = layout.panel_label_icon(panel, loc);
         let presentation = presentations.get(idx);
         let show_icon = presentation.is_none_or(|p| p.show_icon);
         let show_name = presentation.is_none_or(|p| p.show_name);
@@ -198,6 +201,7 @@ pub struct GlassState {
 }
 
 impl GlassState {
+    pub const STILL: Self = Self::new(GlassMode::StillContentBlur, true);
     pub const fn new(mode: GlassMode, include_in_backdrops: bool) -> Self {
         Self { mode, include_in_backdrops }
     }
@@ -468,7 +472,7 @@ pub fn sheet_surface_clipped<T, O>(
 
 pub fn drawer_slide_progress(elapsed_ns: u64, reduced_motion: bool) -> f32 {
     if reduced_motion || elapsed_ns >= crate::DRAWER_ANIM_DURATION_NS { return 1.0; }
-    ctk::Curve::EASE_OUT_CUBIC.sample(elapsed_ns as f32 / crate::DRAWER_ANIM_DURATION_NS as f32)
+    super::dock::DOCK_TRANSITION.curve.sample(elapsed_ns as f32 / crate::DRAWER_ANIM_DURATION_NS as f32)
 }
 
 pub struct DrawerSurfaceGeometry {

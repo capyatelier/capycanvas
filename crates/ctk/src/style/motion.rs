@@ -74,6 +74,8 @@ impl<K: Eq + Hash, V: Lerp + PartialEq> StyleTweens<K, V> {
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
     pub fn len(&self) -> usize { self.entries.len() }
     pub fn contains_key(&self, key: &K) -> bool { self.entries.contains_key(key) }
+    pub fn target(&self, key: &K) -> Option<V> { self.entries.get(key).map(|entry| entry.to) }
+    pub fn keys(&self) -> impl Iterator<Item = &K> { self.entries.keys() }
     pub fn remove(&mut self, key: &K) -> bool { self.entries.remove(key).is_some() }
     pub fn clear(&mut self) { self.entries.clear(); }
 
@@ -97,8 +99,9 @@ impl<K: Eq + Hash, V: Lerp + PartialEq> StyleTweens<K, V> {
         self.entries.get(key).map_or(fallback, |e| e.sample(now_ns).0)
     }
 
-    pub fn step(&mut self, now_ns: u64) -> bool {
-        self.entries.retain(|_, entry| !entry.sample(now_ns).1);
+    pub fn step(&mut self, now_ns: u64) -> bool { self.step_retaining(now_ns, |_| true) }
+    pub fn step_retaining(&mut self, now_ns: u64, keep: impl Fn(&K) -> bool) -> bool {
+        self.entries.retain(|key, entry| !entry.done(now_ns) && keep(key));
         !self.entries.is_empty()
     }
 }
@@ -303,8 +306,12 @@ mod tests {
         let mut tweens = StyleTweens::new();
         let tr = Transition::new(AnimProp::Opacity, Curve::Smoothstep, Duration::from_millis(100));
         tweens.start(1u32, a, b, tr, 0, false);
+        tweens.start(2, b, a, tr, 0, false);
+        assert_eq!(tweens.target(&1), Some(b));
         assert_eq!(tweens.sample(&1, b, 50_000_000), Color::rgba(0.5, 0.5, 0.5, 0.5));
-        assert!(tweens.step(50_000_000));
+        assert!(tweens.step_retaining(50_000_000, |&id| id == 1));
+        assert_eq!(tweens.keys().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(tweens.target(&2), None);
         assert!(!tweens.step(100_000_000));
         assert!(tweens.is_empty());
     }

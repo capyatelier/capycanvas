@@ -30,6 +30,15 @@ const TAG_GAP: f32 = 4.;
 pub const PALETTE_PILL: [f32; 2] = [184., 30.];
 pub const STROKE_FADE: f32 = 48.;
 pub const FADED_BUBBLE: f32 = 0.2;
+pub const BUBBLE_HOMING_ALPHA: f32 = 0.55;
+pub const BUBBLE_HOMING_SCALE: f32 = 0.82;
+pub const BUBBLE_LIFTED_SCALE: f32 = 1.04;
+pub const BUBBLE_DISABLED_ALPHA: f32 = 0.45;
+pub const BUBBLE_RING_DISABLED_ALPHA: f32 = 0.4;
+
+pub fn bubble_shadow(lifted: bool) -> [f32; 3] {
+    if lifted { [12., 4.5, 0.16] } else { [8., 2., 0.08] }
+}
 pub const SECOND_FINGER_REACH: f32 = 90.;
 const BRUSH_COLUMN: f32 = 170.;
 const PILL_PITCH: f32 = BRUSH_PILL[1] + 4.;
@@ -1059,6 +1068,18 @@ pub enum BubbleHit {
     Half(usize),
 }
 
+impl BubbleHit {
+    pub fn face_contact(self) -> bool { matches!(self, Self::Card | Self::Face | Self::Half(_)) }
+
+    pub fn reset_action(self, id: u32, position: [f32; 2]) -> Option<BubbleAction> {
+        match self {
+            Self::Ring => Some(BubbleAction::ResetRing { id, position }),
+            Self::Intensity => Some(BubbleAction::SetIntensity { id, stops: 0. }),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BubbleAdjustment {
     Ring,
@@ -1096,6 +1117,27 @@ pub fn count_badge(text: [f32; 2]) -> ([f32; 2], [f32; 2]) {
 }
 
 impl BubbleView {
+    pub fn selected_face(&self) -> bool {
+        self.selected && matches!(self.kind, BubbleKind::Dial | BubbleKind::Brush | BubbleKind::Medium | BubbleKind::Controls)
+    }
+
+    pub fn highlights(&self, hit: BubbleHit) -> bool {
+        matches!(hit, BubbleHit::Item(_) | BubbleHit::Half(_))
+            || hit == BubbleHit::Face && !matches!(self.kind, BubbleKind::Color | BubbleKind::History)
+    }
+
+    pub fn face_enabled(&self, hit: BubbleHit) -> bool {
+        match hit {
+            BubbleHit::Face => self.enabled,
+            BubbleHit::Half(index) => self.buttons.get(index).is_some_and(|button| button.enabled),
+            _ => false,
+        }
+    }
+
+    pub fn accepts_face_tap(&self, pressed: BubbleHit, position: [f32; 2]) -> bool {
+        self.face_enabled(pressed) && self.hit(position) == Some(pressed)
+    }
+
     pub fn brush_previews(&self) -> impl Iterator<Item = u32> + '_ {
         self.preview.into_iter().chain(self.chooser.iter().filter(|item| item.kind == ChooserKind::Brush).filter_map(|item| item.preview))
     }
@@ -1195,6 +1237,9 @@ pub struct BubblePlacement {
     pub center: [f32; 2],
     pub lifted: bool,
     pub homing: bool,
+}
+impl BubblePlacement {
+    pub fn lift_scale(self) -> f32 { if self.lifted { BUBBLE_LIFTED_SCALE } else { 1.0 } }
 }
 
 #[derive(Clone, Debug, Serialize)]

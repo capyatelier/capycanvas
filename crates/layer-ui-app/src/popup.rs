@@ -1,3 +1,4 @@
+use std::{borrow::Cow, sync::Arc};
 use ctk::{MountId, PopupItemLayout, PopupItemSpec, PopupModel};
 use ctk_scene::IconId;
 use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, Localizer, Platform, UiAction, UiSnapshot};
@@ -5,15 +6,16 @@ use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, Localizer, Platfor
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppPopupKey {
     Application(ApplicationMenu),
-    LayerBlend { document_id: Option<String>, layer_id: u64, opener_mount: MountId },
+    LayerBlend { document_id: Option<Arc<str>>, layer_id: u64, opener_mount: MountId },
+    CollapsedColumn { workspace: Option<String>, column: u32, panel: Option<layer_ui::Panel> },
     WorkspaceSwitcher,
     WorkspaceOptions,
     DrawingSelector,
     HeaderOverflow { zone: usize },
     CanvasBarMenu { context: layer_ui::CanvasBarContext, id: layer_ui::CanvasBarMenuId },
     ColorContext { target: layer_ui::ContextTarget, context: layer_ui::ColorEditContext },
-    ContextMenu(u64),
-    PanelContext { key: u64, panel: layer_ui::Panel, stamp: u64 },
+    HeaderTool(u32),
+    PanelContext(PanelMenuKey),
     LayerContext { request: u64, target: layer_ui::LayerContextTarget },
 }
 
@@ -22,14 +24,32 @@ impl AppPopupKey {
         match self {
             Self::Application(menu) => snap.application_menu(*menu)
                 .or_else(|| snap.application_menu(ApplicationMenu::File)).or_else(|| snap.application_menu(ApplicationMenu::Primary)),
+            Self::HeaderTool(id) => snap.header_menus.iter().find(|(key, _)| key == id).map(|(_, menu)| menu),
             Self::WorkspaceSwitcher => snap.workspace_switcher_menu.as_deref(),
             Self::WorkspaceOptions => snap.workspace_switcher_options.as_deref(),
             Self::DrawingSelector => snap.drawing_selector_menu.as_deref(),
             Self::CanvasBarMenu { context, id } => snap.canvas_bar_menu(*context, *id),
-            Self::LayerBlend { .. } => snap.document.layer_tools.blend_menu.as_ref(),
+            Self::LayerBlend { document_id, layer_id, .. } => {
+                let tools = &snap.document.layer_tools;
+                (active_document_id_str(snap) == document_id.as_deref() && tools.controls.blend
+                    && tools.editing_layer.as_ref().is_some_and(|layer| layer.id == *layer_id)).then_some(tools.blend_menu.as_ref()).flatten()
+            }
             _ => None,
         }
     }
+    pub(crate) fn model<'a>(&self, snap: &'a UiSnapshot, previous: Option<&UiSnapshot>) -> Option<Cow<'a, ContextMenu>> {
+        if let Self::CollapsedColumn { column, panel, .. } = self {
+            if previous.is_some_and(|old| Arc::ptr_eq(&old.layout, &snap.layout) && Arc::ptr_eq(&old.settings, &snap.settings)) { return None; }
+            return snap.collapsed_rail_menu(*column, *panel).map(Cow::Owned);
+        }
+        if let Self::ColorContext { target, .. } = self {
+            if previous.is_some_and(|old| !snap.color_menu_changed(old)) { return None; }
+            return snap.color_panel_menu(*target).map(Cow::Owned);
+        }
+        let model = self.published_model(snap)?;
+        (previous.and_then(|old| self.published_model(old)) != Some(model)).then_some(Cow::Borrowed(model))
+    }
+
 }
 
 pub type AppPopupItemLayout = PopupItemLayout<UiAction>;
@@ -72,7 +92,36 @@ fn convert_sections(sections: &[Vec<ContextMenuItem>], platform: Platform, local
         .collect()
 }
 
-pub(crate) fn panel_context_stamp(snap: &UiSnapshot, panel: layer_ui::Panel) -> u64 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelMenuKey { pub(crate) id: u64, panel: layer_ui::Panel, stamp: u64 }
+
+impl PanelMenuKey {
+    pub(crate) fn new(id: u64, panel: layer_ui::Panel, snap: &UiSnapshot) -> Self {
+        Self { id, panel, stamp: panel_context_stamp(snap, panel) }
+    }
+
+    pub(crate) fn is_live(self, snap: &UiSnapshot) -> bool { self.stamp == panel_context_stamp(snap, self.panel) }
+}
+
+#[derive(Debug)]
+pub(crate) enum MenuSource {
+    Published(AppPopupKey),
+    Frozen(AppPopupKey, Arc<ContextMenu>),
+}
+
+pub(crate) fn layer_context_menu(snap: &UiSnapshot, request: u64, target: layer_ui::LayerContextTarget) -> Option<&ContextMenu> {
+    let receipt = snap.layer_context_receipt.as_ref()?;
+    (receipt.request == request && receipt.target == target && receipt.document_revision == snap.document.document_file.revision)
+        .then_some(&receipt.menu)
+}
+
+impl MenuSource {
+    pub(crate) fn open(self, anchor: ctk_scene::Rect, opener: Option<(MountId, Option<accesskit::NodeId>)>) -> crate::panels::AppIntent {
+        crate::panels::AppIntent::OpenMenu { source: self, anchor, opener }
+    }
+}
+
+fn panel_context_stamp(snap: &UiSnapshot, panel: layer_ui::Panel) -> u64 {
     use layer_ui::Panel;
     let layer = snap.document.layer_tools.editing_layer.as_ref().map(|l| (l.id, l.mask_selected));
     let target = match panel {

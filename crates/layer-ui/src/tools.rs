@@ -582,14 +582,19 @@ pub struct ToolPanels {
     pub sculpt_sets: ToolSetView,
     pub tools: ToolSetView,
 }
+impl ToolPanels {
+    pub fn view<'a>(&'a self, panel: crate::Panel, active: &'a ToolSetView) -> &'a ToolSetView {
+        match panel {
+            crate::Panel::BrushSets => &self.brush_sets,
+            crate::Panel::SculptSets => &self.sculpt_sets,
+            crate::Panel::Tools => &self.tools,
+            _ => active,
+        }
+    }
+}
 impl crate::UiState {
     pub fn tool_panel(&self, panel: crate::Panel) -> &ToolSetView {
-        match panel {
-            crate::Panel::BrushSets => &self.tool_panels.brush_sets,
-            crate::Panel::SculptSets => &self.tool_panels.sculpt_sets,
-            crate::Panel::Tools => &self.tool_panels.tools,
-            _ => &self.tool_set,
-        }
+        self.tool_panels.view(panel, &self.tool_set)
     }
 }
 pub(crate) fn is_drawing(tool: Tool) -> bool {

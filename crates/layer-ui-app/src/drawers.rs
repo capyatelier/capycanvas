@@ -6,7 +6,7 @@ use layer_ui::{
     DrawerPlacement, Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::surface::{
-    GlassState, DockTabFrame, DrawerSurfaceGeometry, PanelShellNode, bind_panel_shell, dock_tab_strip_rect, drawer_surface_clipped, paint_drawer_columns, panel_grip,
+    GlassState, DockTabFrame, DrawerSurfaceGeometry, PanelShellNode, dock_tab_strip_rect, drawer_surface_clipped, paint_drawer_columns, panel_grip,
 };
 use layer_ui_kit::{
     CAPY_METRICS, DRAWER_ANIM_DURATION_NS,
@@ -16,10 +16,10 @@ use crate::{
     glass::GlassSurfaceId,
     hit::{ComponentKey, DrawerId, PanelSlot},
     host::{CapyCtx, HostState},
-    panel_ctx::{PanelRenderOutput, paint_mounted_panel},
+    panel_ctx::paint_mounted_panel,
     property_nodes::PropertyTarget,
     retained::CapyPaintCtx,
-    workspace::{DockTabMount, MountedTabStrip, WorkspacePart, reg},
+    workspace::{DockTabMount, MountedDockSurface, WorkspacePart, compose_surface, paint_mounted_tabs},
 };
 
 pub(crate) fn all_drawers(snap: &UiSnapshot) -> impl Iterator<Item = &ContentDrawer> + Clone {
@@ -106,27 +106,16 @@ pub(crate) fn settle_drawer_transitions(state: &mut HostState, now_ns: u64) -> b
     !done.is_empty()
 }
 
-pub(crate) struct DrawerComponent {
-    pub(crate) id: DrawerId,
-    pub(crate) panel_output: PanelRenderOutput,
-    tab_strip: MountedTabStrip,
-}
-impl DrawerComponent {
-    pub(crate) fn new(id: DrawerId) -> Self {
-        Self { id, panel_output: PanelRenderOutput::default(), tab_strip: MountedTabStrip::default() }
-    }
-    pub(crate) fn has_active_slide(&self) -> bool { self.tab_strip.active }
-    pub(crate) fn tab_allocation(&self) -> Option<(u32, &Arc<ctk::widget::tab_bar::DockTabAllocation>)> { self.tab_strip.allocation() }
-    pub(crate) fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
-        self.panel_output = PanelRenderOutput::default();
-        self.tab_strip.begin_build();
+impl MountedDockSurface {
+    pub(crate) fn build_drawer(&mut self, id: DrawerId, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
+        self.begin_build();
         let (f, s) = (ctx.frame(), ctx.state());
-        let transition = s.drawer_transitions.get(&self.id);
+        let transition = s.drawer_transitions.get(&id);
         let retiring = transition.and_then(|t| t.retiring.as_deref());
         let Some(snapshot) = retiring.or(f.snapshot) else { return };
         let Some(layout) = retiring.map(|s| &s.layout.workspace.layout).or(f.effective_layout) else { return };
-        let Some(drawer) = find_drawer(snapshot, self.id) else { return };
-        if drawer.tabs.is_none() { self.tab_strip.clear(); }
+        let Some(drawer) = find_drawer(snapshot, id) else { return };
+        if drawer.tabs.is_none() { self.tabs.clear(); }
         let (theme, m, loc) = (&f.theme, &f.theme.metrics, &snapshot.settings.localization);
         let Some(mut placement) = resolve_drawer_placement(drawer, layout, f.viewport, m) else { return };
         let full = placement.bounds;
@@ -134,44 +123,36 @@ impl DrawerComponent {
         let placement = placement.snapped(f.scale);
         let Some(geometry) = DrawerSurfaceGeometry::resolve(&placement, full, m) else { return };
         let (rect, content, radii) = (geometry.rect, geometry.content, geometry.radii);
-        let tx = s.allocator.id_for(PropertyTarget::Drawer(self.id));
         let animating = transition.is_some();
-        let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Drawer(self.id), animating);
+        let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Drawer(id), animating);
         let glass = GlassState::new(mode, bd);
-        let Some(drawer_mount) = out.mount_id(&ComponentKey::Drawer(self.id)) else { return };
         let column_group = match drawer.anchor {
             DrawerAnchor::Column { group, .. } => Some(group),
             _ => None,
         };
-        let mut table = crate::targets::MountedParts::take_workspace(&s.parts_builder, drawer_mount);
-        let body_hit = reg(&mut table, drawer_mount, WorkspacePart::DrawerBody { id: self.id, transform_id: tx });
         let active_panel = drawer.tabs.as_ref().map(|t| t.active)
             .or_else(|| drawer.columns.first().and_then(|c| c.first()).copied())
             .unwrap_or(Panel::Layers);
-        let grip_hit = column_group.map(|group| {
-            reg(&mut table, drawer_mount, WorkspacePart::GroupGrip { group, panel: active_panel, transform_id: tx })
-        });
         let has_tab_bar = drawer.tabs.is_some();
-        out.set_root_transform(tx);
-        out.with_transform(tx, |out| out.with_effect(f.zen_effect, |out| out.with_accessibility(!animating, |out| {
+        compose_surface(out, s, ComponentKey::Drawer(id), PropertyTarget::Drawer(id), f.zen_effect, |out, surface| out.with_accessibility(!animating, |out| {
             let clip = drawer_surface_clipped(
-                out, theme, &geometry, glass, animating, has_tab_bar, tx,
+                out, theme, &geometry, glass, animating, has_tab_bar, surface.tx,
             );
             let tool = snapshot.customization.drawer.as_ref().is_some_and(|d| std::ptr::eq(d, drawer));
             let column = column_group.filter(|_| !tool);
             let drawer_parent = column.map_or(TOOL_DRAWER_NODE_ID, |group| NodeId(COLUMN_DRAWER_BASE + u64::from(group)));
-            bind_panel_shell(out, rect, radii, Some(body_hit), ComponentKey::Drawer(self.id), Some(PanelShellNode {
+            let body_hit = surface.bind_body(out, rect, radii, Some(WorkspacePart::DrawerBody { id, transform_id: surface.tx }), PanelShellNode {
                 parent: WORKSPACE_CONTAINER_NODE_ID, node: drawer_parent,
                 author: column.map_or_else(|| "tool-drawer".into(), |group| format!("column-drawer-{group}")), label: "",
-            }));
-            out.with_clip_id(Some(clip), |out| {
+            }).expect("drawer body is registered");
+            let grip_hit = column_group.map(|group| surface.grip(group, active_panel));
+            out.with_clip_id(Some(clip), |out| out.with_interactive(!animating, |out| {
                 if let Some(tabs) = &drawer.tabs {
                     let tab_group = tabs.group;
                     let tab_drag = snapshot.workspace_update.drag.as_ref().and_then(|d| d.tab.as_ref()).filter(|t| t.group == tab_group);
                     let fallback_grip = grip_hit.unwrap_or(body_hit);
-                    self.tab_strip.paint(s, out, theme, &mut table, DockTabMount {
-                        group: tab_group, mount: drawer_mount, transform: tx, parent: drawer_parent, grip: fallback_grip, grip_node: false,
-                        interactive: !animating, accessible: !animating && !f.zen_hidden,
+                    paint_mounted_tabs(&mut self.tabs, s, out, theme, surface, DockTabMount {
+                        group: tab_group, parent: drawer_parent, grip: fallback_grip, grip_node: false, accessible: !f.zen_hidden,
                     }, DockTabFrame {
                         rect: content, radii, glass: glass.mode, layout: &snapshot.layout.workspace.layout, localizer: loc,
                         panels: &tabs.panels, active: tabs.active, presentations: &placement.tab_presentations,
@@ -190,14 +171,11 @@ impl DrawerComponent {
 
                 paint_drawer_columns(out, theme, drawer, &snapshot.layout.workspace.layout,
                     &placement, &geometry, |out, panel, body| {
-                        out.with_interactive(!animating, |out| {
-                            paint_mounted_panel(s, f, out, PanelSlot::Drawer(self.id), panel, body,
-                                drawer_parent, snapshot, None, &mut self.panel_output);
-                        });
+                        paint_mounted_panel(s, f, out, PanelSlot::Drawer(id), panel, body,
+                            drawer_parent, snapshot, None, &mut self.panel_output);
                     });
-            });
-        })));
-        s.parts_builder.publish(drawer_mount, crate::targets::MountedParts::Workspace(table));
+            }));
+        }));
     }
 }
 

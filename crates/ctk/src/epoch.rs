@@ -96,6 +96,12 @@ impl ShellEpochs {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PopupSlot {
+    Menu,
+    Tooltip,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PopupSurfaceSpec {
     pub id: u64,

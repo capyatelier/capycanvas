@@ -1733,13 +1733,18 @@ impl ShellState {
         });
     }
 
-    fn handle_key_down(&mut self, wparam: WPARAM, lparam: LPARAM) {
+    fn handle_key(&mut self, wparam: WPARAM, lparam: LPARAM, pressed: bool) {
         let vk = (wparam.0 & 0xFFFF) as u16;
         let scan_code = ((lparam.0 >> 16) & 0xFF) as u32;
         let extended = ((lparam.0 >> 24) & 1) != 0;
         let modifiers = self.refresh_modifiers();
-        let utf8 = translate_vk_utf8(u32::from(vk), scan_code);
-        let key = make_key_press(vk, extended, modifiers, utf8);
+        let key = if pressed {
+            let key = make_key_press(vk, extended, modifiers, translate_vk_utf8(u32::from(vk), scan_code));
+            let phase = if lparam.0 & (1 << 30) != 0 { ctk::KeyPhase::Repeat } else { ctk::KeyPhase::Down(None) };
+            ctk::KeyEvent::Press { key, phase }
+        } else {
+            ctk::KeyEvent::End(ctk::KeyEnd::Released(crate::keys::vk_to_keysym(vk, extended, modifiers, "")))
+        };
         self.route_input(RouterInput::Key {
             key,
             time_ns: qpc_now_ns(),
@@ -2087,13 +2092,13 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             if let Ok(mut state) = cell.try_borrow_mut() {
-                state.handle_key_down(wparam, lparam);
+                state.handle_key(wparam, lparam, true);
             }
             return LRESULT(0);
         }
         WM_KEYUP | WM_SYSKEYUP => {
             if let Ok(mut state) = cell.try_borrow_mut() {
-                state.refresh_modifiers();
+                state.handle_key(wparam, lparam, false);
             }
         }
         WM_CLOSE => {

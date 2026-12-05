@@ -1,6 +1,6 @@
 use accesskit::{Action, ActionRequest};
 use ctk::{Components, Interaction, LocalHit, MouseButton, PointerEvent, PointerPhase, PointerSource,
-    PressGrant, Update, WindowCommand, WindowOutcome, button_pointer_update, hash_key};
+    PressGrant, Update, WindowCommand, WindowOutcome, button_pointer_update};
 use ctk::{TiledEdges, WindowCapabilities, WindowChromeState};
 use ctk_scene::Rect;
 use layer_ui::{ApplicationMenu, CommandId, DrawerAnchor, HeaderGeometry, HeaderItem, Localizer, UiAction, UiSnapshot, WorkspaceCommand};
@@ -11,7 +11,7 @@ use layer_ui_kit::components::surface::GlassState;
 use crate::{
     glass::GlassSurfaceId, hit::ComponentKey,
     host::{CapyEventCtx, HostState},
-    overlays::open_app_menu_in, panels::{AppIntent, SessionCommand}, popup::AppPopupKey,
+    overlays::open_menu, panels::{AppIntent, SessionCommand}, popup::{AppPopupKey, MenuSource},
     retained::CapyPaintCtx,
     scene::{BuildInputs, CapyComponent},
 };
@@ -41,21 +41,18 @@ pub(crate) fn resolve_header_geometry(snap: &UiSnapshot, width: f32) -> HeaderGe
 }
 
 const POLICY_DRAG_SLOP: f32 = 4.0;
-pub(crate) fn header_popup(snap: &UiSnapshot, geom: Option<&HeaderGeometry>, part: &HeaderPart) -> Option<(AppPopupKey, layer_ui::ContextMenu)> {
-    use {HeaderItem as I, HeaderPart as P};
+fn header_popup(snap: &UiSnapshot, geom: Option<&HeaderGeometry>, part: &HeaderPart) -> Option<MenuSource> {
+    use HeaderPart as P;
     let key = match part {
-        P::Item { id, item: I::Tool { .. } } => {
-            let model = snap.header_menus.iter().find(|(key, _)| key == id)?.1.clone();
-            return Some((AppPopupKey::ContextMenu(hash_key(("header", *id))), model));
-        }
+        P::MenuButton(menu) => AppPopupKey::Application(*menu),
+        P::Item { id, item: HeaderItem::Tool { .. } } if snap.header_menus.iter().any(|(key, _)| key == id) => AppPopupKey::HeaderTool(*id),
         P::WorkspaceCompact => AppPopupKey::WorkspaceSwitcher,
         P::WorkspaceOptions => AppPopupKey::WorkspaceOptions,
         P::DrawingTabCompact { .. } => AppPopupKey::DrawingSelector,
-        P::Overflow { zone } => return Some((AppPopupKey::HeaderOverflow { zone: *zone }, snap.header_overflow_menu(geom?, *zone)?)),
+        P::Overflow { zone } => return Some(MenuSource::Frozen(AppPopupKey::HeaderOverflow { zone: *zone }, snap.header_overflow_menu(geom?, *zone)?.into())),
         _ => return None,
     };
-    let model = key.published_model(snap)?.clone();
-    Some((key, model))
+    Some(MenuSource::Published(key))
 }
 
 fn control_enabled(s: &HostState, p: &HeaderPart) -> bool {
@@ -75,11 +72,10 @@ fn control_intent(ctx: &CapyEventCtx<'_>, p: &HeaderPart, hit: LocalHit, anchor:
     let snap = s.snapshot.as_deref()?;
     if !control_enabled(s, p) { return None; }
     let opener = Some((hit.mount, Some(part_node(p))));
-    if let Some((key, model)) = header_popup(snap, ctx.layout().header_geometry.as_deref(), p) {
-        return Some(AppIntent::OpenContextMenu { key, model, anchor, opener });
+    if let Some(menu) = header_popup(snap, ctx.layout().header_geometry.as_deref(), p) {
+        return Some(menu.open(anchor, opener));
     }
     Some(match p {
-        P::MenuButton(menu) => AppIntent::OpenAppMenu { menu: *menu, anchor, opener },
         P::DrawingTab { id } => AppIntent::Session(SessionCommand::SelectDrawingTab(id.clone())),
         P::DrawingTabClose { id } => AppIntent::Session(SessionCommand::CloseDrawingTab(id.clone())),
         P::WorkspaceSwitch { id } => AppIntent::from(UiAction::WorkspaceManager {
@@ -95,15 +91,14 @@ pub(crate) fn hover_switch_app_menu(
     components: &mut Components<CapyComponent>, state: &mut HostState, layout: &crate::host::LayoutTree, pos: [f32; 2],
     now_ns: u64, out: &mut WindowOutcome<AppIntent>,
 ) -> bool {
-    let Some(AppPopupKey::Application(open_menu)) = state.popups.open_menu_key() else { return false };
-    let open_menu = *open_menu;
+    let Some(AppPopupKey::Application(current)) = state.popups.open_menu_key() else { return false };
     let Some((_, hit, hit_rect)) = layout.hits.hit_test(pos) else { return false };
     if !components.mounts().is_live(hit.mount) { return false; }
     let Some(HeaderPart::MenuButton(hovered)) = layout.parts.header(*hit) else { return false };
-    if !ApplicationMenu::switches_on_hover(Some(open_menu), hovered) { return false; }
+    if !ApplicationMenu::switches_on_hover(Some(*current), hovered) { return false; }
     let opener = Some((hit.mount, Some(menu_node_id(hovered))));
     components.clear_hover_for(&ComponentKey::Header);
-    open_app_menu_in(components, state, hovered, hit_rect, now_ns, opener, out)
+    open_menu(components, state, MenuSource::Published(AppPopupKey::Application(hovered)), hit_rect, now_ns, opener, out)
 }
 
 fn header_tool_state(
@@ -170,11 +165,9 @@ impl HeaderComponent {
             drawer: inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.customization.drawer.as_ref().map(|d| d.anchor))),
             open_menu: inputs.read(|ctx| match ctx.state().popups.open_menu_key() { Some(AppPopupKey::Application(menu)) => Some(*menu), _ => None }),
         });
-        let (parts, tab_strip_rect) = mounted::mount_header(out, ComponentKey::Header, mount, &f, content, |sid, movable| {
-            let (mode, backdrop) = inputs.read(move |ctx| ctx.state().glass.surface_state(GlassSurfaceId::HeaderBar(sid),
-                movable && (ctx.frame().zen_hidden || ctx.frame().zen_fading)));
-            GlassState::new(mode, backdrop)
-        });
+        let (mode, backdrop) = inputs.read(|ctx| ctx.state().glass.surface_state(GlassSurfaceId::Header,
+            ctx.frame().zen_hidden || ctx.frame().zen_fading));
+        let (parts, tab_strip_rect) = mounted::mount_header(out, ComponentKey::Header, mount, &f, content, GlassState::new(mode, backdrop));
         inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Header(parts)));
         (tab_strip_rect, drag.is_some_and(|d| d.slide_active_at(now_ns)))
     }
@@ -645,7 +638,8 @@ mod tests {
         let action = selected.into_ui_actions().next().expect("hidden header activation");
         session.dispatch(action).unwrap();
         assert!(host.active_menu_popup().is_none());
-        let (key, menu) = header_popup(&snap, Some(&geom), &HeaderPart::WorkspaceCompact).unwrap();
+        let Some(MenuSource::Published(key)) = header_popup(&snap, Some(&geom), &HeaderPart::WorkspaceCompact) else { panic!("published workspace menu") };
+        let menu = key.published_model(&snap).unwrap();
         assert_eq!(key, AppPopupKey::WorkspaceSwitcher);
         assert!(menu.sections.iter().flatten().any(|item| matches!(&item.action,
             Some(UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id } }) if id == "second")));

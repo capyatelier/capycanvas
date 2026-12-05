@@ -62,6 +62,21 @@ pub struct PanelMeasurementBatch {
     pub reports:Vec<PanelMeasurementReport>,
 }
 
+impl PanelMeasurementBatch {
+    pub fn measure(
+        context: PanelMetricContext, requests: Vec<PanelMeasurementRequest>,
+        mut body: impl FnMut(Panel, f32) -> Option<PanelBodyMeasurement>,
+        mut tabs: impl FnMut(Panel) -> Option<[f32; 2]>,
+    ) -> Self {
+        let reports = requests.into_iter().filter_map(|request| {
+            let panel = request.identity.panel;
+            let body = body(panel, request.width)?;
+            Some(PanelMeasurementReport { request, context: context.clone(), tab_widths: tabs(panel), body: Some(body) })
+        }).collect();
+        Self { context, reports }
+    }
+}
+
 #[derive(Clone,Debug,Default,PartialEq,Serialize,Deserialize)]
 pub(crate) struct PanelMeasurementCache {
     pub identities:Vec<PanelMeasurementIdentity>,
@@ -214,11 +229,12 @@ mod tests {
             let expected=(x+width).round()-x.round();
             assert_eq!(group.bounds.x,x.round());
             assert_eq!(group.bounds.width,expected);
-            let request=resolved.measurement_requests.into_iter().find(|request|request.identity.panel==Panel::Histogram).unwrap();
-            assert_eq!(request.width,expected);
-            let report=PanelMeasurementReport {request,context:context.clone(),tab_widths:Some([110.,36.]),
-                body:Some(PanelBodyMeasurement {actual_width:expected,content_height:300.,scroll:None})};
-            let resolved=input.with_panel_measurements(PanelMeasurementBatch {context,reports:vec![report]}).unwrap().resolve(viewport);
+            let requests = input.panel_measurement_requests(viewport, &context).unwrap();
+            let batch = PanelMeasurementBatch::measure(context, requests, |panel, width| {
+                assert_eq!((panel, width), (Panel::Histogram, expected));
+                Some(PanelBodyMeasurement { actual_width: width, content_height: 300., scroll: None })
+            }, |_| Some([110., 36.]));
+            let resolved=input.with_panel_measurements(batch).unwrap().resolve(viewport);
             assert!(resolved.measurement_requests.iter().find(|request|request.identity.panel==Panel::Histogram).unwrap().body_measured);
             let roundtrip:crate::LayoutResolveInput=serde_json::from_value(serde_json::to_value(&input).unwrap()).unwrap();
             assert_eq!(serde_json::to_value(roundtrip.resolve(viewport)).unwrap(),serde_json::to_value(input.resolve(viewport)).unwrap());

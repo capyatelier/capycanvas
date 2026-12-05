@@ -13,7 +13,7 @@ pub use color_shaders::{
 };
 pub use icons::capy_icons;
 pub use theme::{
-    BUBBLE_SPRING, CAPY_ICONS, CAPY_METRICS, CapyButton, CapyCheckbox, CapyClass,
+    CAPY_ICONS, CAPY_METRICS, CapyButton, CapyCheckbox, CapyClass,
     CapyDialog, CapyMenuButton, CapyMetrics, CapyPalette, CapySeparator, CapySlider, CapySurface,
     CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, DRAWER_ANIM_DURATION_NS, UI_FONT_PX,
     bounds_to_rect, color_from_glass, color_from_hex, default_platform, metric_style_tag,

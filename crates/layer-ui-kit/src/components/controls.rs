@@ -56,9 +56,10 @@ impl PanelSliderDraw<'_> {
         let Self { label, readout, fill, rect, state } = self;
         let layout = if let Some(label) = label {
             let class = CapySlider::Labeled;
-            let layout = LabeledSlider::<CapySlider>::layout(rect, &theme.slider_style(class, ctx.tone, state));
+            let style = theme.slider_style(class, ctx.tone, state);
+            let layout = LabeledSlider::<CapySlider>::layout(rect, &style);
             let thumb = ctx.slider_thumb(pool, key, layout.track_rect, false, fill);
-            LabeledSlider { class, label, readout, fill, rect, thumb_transform: thumb, state }.paint(ctx, theme);
+            LabeledSlider { class, label, readout, fill, rect, thumb_transform: thumb, state }.paint_layout(ctx, layout, &style);
             PanelSliderLayout { label: Some(layout.label_rect), readout: layout.readout_rect, track: layout.track_rect, thumb }
         } else {
             let thumb = ctx.slider_thumb(pool, key, rect, false, fill);

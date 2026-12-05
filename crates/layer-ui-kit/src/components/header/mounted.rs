@@ -157,7 +157,7 @@ pub struct HeaderContent<'a> {
 pub fn mount_header<O: Copy + Eq + std::hash::Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, f: &HeaderPaintFrame,
     content: Option<HeaderContent<'_>>,
-    mut surface: impl FnMut(u32, bool) -> GlassState,
+    glass: GlassState,
 ) -> (PartTable<HeaderPart>, Rect) {
     let loc = content.as_ref().map(|c| Arc::clone(c.model.loc))
         .unwrap_or_else(|| Localizer::shared(layer_ui::UiLanguage::English));
@@ -165,7 +165,7 @@ pub fn mount_header<O: Copy + Eq + std::hash::Hash>(
     let mut ch = Vec::new();
     let mut tab_strip_rect = Rect::ZERO;
     let bounds = if let Some(content) = content.as_ref() {
-        paint_header_into(&mut surface, &mut controls, f, content, out, &mut ch, &mut tab_strip_rect)
+        paint_header_into(glass, &mut controls, f, content, out, &mut ch, &mut tab_strip_rect)
     } else {
         let (m, sz) = (&f.theme.metrics, HeaderSize::Small);
         let strip = Rect::new(0.0, 0.0, f.viewport[0], sz.height());
@@ -189,7 +189,7 @@ pub fn mount_header<O: Copy + Eq + std::hash::Hash>(
 }
 
 fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
-    surface: &mut impl FnMut(u32, bool) -> GlassState, controls: &mut ChromeMount<O, HeaderPart>, f: &HeaderPaintFrame, content: &HeaderContent<'_>,
+    glass: GlassState, controls: &mut ChromeMount<O, HeaderPart>, f: &HeaderPaintFrame, content: &HeaderContent<'_>,
     out: &mut PaintCtx<'_, LocalHit, O>, ch: &mut Vec<NodeId>,
     tab_strip_rect: &mut Rect,
 ) -> Rect {
@@ -221,22 +221,22 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             if !r.is_empty() { out.hit_unconditional(r, controls.hit(P::DragRegion)); }
         }
     }
-    for (i, bar) in geom.bars.iter().enumerate() {
+    for bar in &geom.bars {
         let r = bounds_to_rect(bar.bounds);
-        if !r.is_empty() { paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, r, surface(i as u32, true)); }
+        if !r.is_empty() { paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, r, glass); }
     }
 
     for placed in &geom.items {
         let Ok(entry) = model.header.entry(placed.id) else { continue };
         let (id, item, rect) = (entry.id, entry.item, bounds_to_rect(placed.bounds));
         if rect.is_empty() { continue; }
-        if item == I::Capy { paint_zen(out, controls, &mut union_bounds, ch, rect, surface(u32::MAX, false)); continue; }
+        if item == I::Capy { paint_zen(out, controls, &mut union_bounds, ch, rect, GlassState::STILL); continue; }
         if matches!(item, I::Clock | I::Battery) && !fullscreen && !editing { continue; }
         if (item == I::Clock && !editing && f.system_status.clock_text.is_none())
             || (item == I::Battery && !editing && f.system_status.battery.is_none()) { continue; }
         if !matches!(item, I::Space) && !geom.bars.iter().any(|b| b.items.contains(&id)) {
             let cls = if item == I::Workspaces { CapySurface::HeaderWorkspaces } else { CapySurface::HeaderBar };
-            paint_pill(out, &mut union_bounds, cls, rect, surface(100 + id, true));
+            paint_pill(out, &mut union_bounds, cls, rect, glass);
         }
         out.with_effect(f.zen_effect, |out| match item {
             I::DocumentTitle => {
@@ -342,7 +342,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let rect = bounds_to_rect(*ob);
         if rect.is_empty() { continue; }
         if !geom.bars.iter().any(|b| b.overflow == Some(zone)) {
-            paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect, surface(200 + zone as u32, true));
+            paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect, glass);
         }
         let st = controls.bind_header(out, P::Overflow { zone }, rect, (!zen).then_some(true), ch, || popup_button(
             format!("header-overflow-{zone}"), layer_ui::HeaderZone::ALL[zone].overflow_label(loc).as_ref(), rect));
@@ -352,7 +352,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
     }
     if geom.capy_item.is_none() {
         let zr = bounds_to_rect(geom.zen_button);
-        if !zr.is_empty() { paint_zen(out, controls, &mut union_bounds, ch, zr, surface(u32::MAX, false)); }
+        if !zr.is_empty() { paint_zen(out, controls, &mut union_bounds, ch, zr, GlassState::STILL); }
     }
     let wc = out.with_effect(f.zen_effect, |o| paint_window_controls(controls, o, f, size, !zen, loc, ch));
     union_non_empty(union_bounds, wc)

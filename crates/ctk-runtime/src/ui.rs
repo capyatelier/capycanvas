@@ -7,11 +7,11 @@ use crate::state::{
 };
 use ctk::{
     CompositorMotionState, DesiredPlatformState, DirectScrollTarget, Effect,
-    ImeCursorState, ImeEvent, KeyModifiers, KeyPress, PlatformReconciler, PointerPhase,
+    ImeCursorState, ImeEvent, KeyModifiers, PlatformReconciler, PointerPhase,
     PointerSource, PopupSurfaceSpec, PressGrant, ScrollAreaKey, WindowChromeState, WindowCommand,
 };
 use ctk_render::UiRenderer;
-use ctk_scene::{CursorIcon, Rect, SceneTransaction};
+use ctk_scene::{CursorIcon, SceneTransaction};
 #[cfg(test)] use ctk_scene::Size;
 #[cfg(test)] use crate::state::SurfaceConfigure;
 use std::collections::HashMap;
@@ -30,32 +30,6 @@ impl AppDirty {
     fn merge(&mut self, other: Self) {
         self.rebuild |= other.rebuild;
         self.a11y |= other.a11y;
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AppPopupDescriptor {
-    pub id: u64,
-    pub anchor_rect: Rect,
-    pub placed_origin: Option<[f32; 2]>,
-    pub logical_size: [u32; 2],
-    pub grab: bool,
-    pub opened_input_ns: u64,
-    pub content_rev: u64,
-}
-
-impl AppPopupDescriptor {
-    fn to_surface_spec(self, scale: f32) -> PopupSurfaceSpec {
-        PopupSurfaceSpec {
-            id: self.id,
-            anchor_rect: self.anchor_rect,
-            placed_origin: self.placed_origin,
-            logical_size: self.logical_size,
-            grab: self.grab,
-            opened_input_ns: self.opened_input_ns,
-            content_rev: self.content_rev,
-            scale_bits: scale.to_bits(),
-        }
     }
 }
 
@@ -81,7 +55,7 @@ pub enum AppInput {
         viewport: [f32; 2],
         modifiers: KeyModifiers,
         press_grant: Option<PressGrant>,
-        scene_seq: u64,
+        presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         input_ns: u64,
         now_ns: u64,
     },
@@ -89,7 +63,7 @@ pub enum AppInput {
         source: PointerSource,
         pos: [f32; 2],
         modifiers: KeyModifiers,
-        scene_seq: u64,
+        presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         input_ns: u64,
         now_ns: u64,
     },
@@ -106,12 +80,12 @@ pub enum AppInput {
         pos: [f32; 2],
         viewport: [f32; 2],
         press_grant: Option<PressGrant>,
-        scene_seq: u64,
+        presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         input_ns: u64,
         now_ns: u64,
     },
     Scroll {
-        scene_seq: u64,
+        presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         pos: [f32; 2],
         delta: [f32; 2],
         modifiers: KeyModifiers,
@@ -119,7 +93,7 @@ pub enum AppInput {
         now_ns: u64,
     },
     Key {
-        key: KeyPress,
+        key: ctk::KeyEvent,
         input_ns: u64,
         now_ns: u64,
     },
@@ -146,7 +120,7 @@ pub enum AppInput {
         generation: u64,
     },
     TransientDismissed { generation: u64, now_ns: u64 },
-    WindowFocus(bool),
+    WindowFocus { focused: bool, now_ns: u64 },
     ContentFocus { now_ns: u64 },
     AccessibilityAction {
         request: accesskit::ActionRequest,
@@ -286,7 +260,7 @@ pub trait CtkApp: Send + 'static {
         false
     }
 
-    fn active_popup(&self, _slot: PopupSlot) -> Option<AppPopupDescriptor> {
+    fn active_popup(&self, _slot: PopupSlot, _scale: f32) -> Option<PopupSurfaceSpec> {
         None
     }
 
@@ -394,7 +368,7 @@ pub enum UiCoalesceKey {
     PointerHover,
     PopupMotion(PopupSlot, u64),
     TouchMove(u64),
-    Scroll(u64, [u32; 2], u8),
+    Scroll(usize, [u32; 2], u8),
     ScrollSync(ScrollAreaKey),
 }
 
@@ -417,8 +391,9 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> ModelMsg for UiMsg<S, Q> {
                 UiCoalesceKey::PopupMotion(*slot, *generation)
             }
             UiMsg::Touch { id, phase: PointerPhase::Move, .. } => UiCoalesceKey::TouchMove(*id),
-            UiMsg::Scroll { scene_seq, position_logical, modifiers, .. } => {
-                UiCoalesceKey::Scroll(*scene_seq, position_logical.map(f32::to_bits), modifier_bits(*modifiers))
+            UiMsg::Scroll { presentation, position_logical, modifiers, .. } => {
+                let identity = presentation.as_ref().map_or(0, |receipt| Arc::as_ptr(receipt) as usize);
+                UiCoalesceKey::Scroll(identity, position_logical.map(f32::to_bits), modifier_bits(*modifiers))
             }
             UiMsg::ScrollSync { key, .. } => UiCoalesceKey::ScrollSync(*key),
             _ => return Coalesce::Barrier,
@@ -636,11 +611,10 @@ impl<App: CtkApp> UiLoop<App> {
         let desired = DesiredPlatformState {
             cursor: self.app.desired_cursor(),
             ime: next_ime.enabled.then_some(next_ime),
-            menu_popup: self.app.active_popup(PopupSlot::Menu).map(|p| p.to_surface_spec(sc)),
+            menu_popup: self.app.active_popup(PopupSlot::Menu, sc),
             tooltip_popup: self
                 .app
-                .active_popup(PopupSlot::Tooltip)
-                .map(|p| p.to_surface_spec(sc)),
+                .active_popup(PopupSlot::Tooltip, sc),
             a11y_epoch: ctk::Epoch::ZERO,
         };
         let accessible = self.a11y.is_active();
@@ -666,7 +640,7 @@ impl<App: CtkApp> UiLoop<App> {
     fn capture_presented_pointer(&mut self, presented: Arc<FramePlatform>, sc: f32) -> Arc<FramePlatform> {
         let desired = DesiredPlatformState {
             cursor: self.app.desired_cursor(),
-            tooltip_popup: self.app.active_popup(PopupSlot::Tooltip).map(|p| p.to_surface_spec(sc)),
+            tooltip_popup: self.app.active_popup(PopupSlot::Tooltip, sc),
             ..presented.desired.clone()
         };
         if desired == presented.desired { return presented; }
@@ -697,7 +671,7 @@ impl<App: CtkApp> UiLoop<App> {
         });
         let popup_a11y = if desired.menu_popup.is_some() {
             presented.popup_a11y.clone()
-        } else if presented.accessible && desired.tooltip_popup.is_some() && self.app.active_popup(PopupSlot::Menu).is_none() {
+        } else if presented.accessible && desired.tooltip_popup.is_some() && self.app.active_popup(PopupSlot::Menu, sc).is_none() {
             self.app.native_popup_a11y().map(Arc::new)
         } else { None };
         let frame = Arc::new(FramePlatform {
@@ -712,7 +686,7 @@ impl<App: CtkApp> UiLoop<App> {
             PopupSlot::Menu => s.menu_popup.map(|p| p.id),
             PopupSlot::Tooltip => s.tooltip_popup.map(|p| p.id),
         });
-        let desired = self.app.active_popup(slot).map(|p| p.id);
+        let desired = self.app.active_popup(slot, self.scale.max(0.5) as f32).map(|p| p.id);
         applied == Some(generation) && desired == Some(generation)
     }
 
@@ -811,10 +785,11 @@ impl<App: CtkApp> UiLoop<App> {
                 position_logical: pos,
                 modifiers,
                 press_grant,
-                scene_seq,
+                presentation,
                 input_ns,
                 input_seq,
             } => {
+                let scene_seq = presentation.as_ref().map_or(0, |receipt| receipt.scene_seq);
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::Input {
                     input: AppInput::Pointer {
@@ -824,7 +799,7 @@ impl<App: CtkApp> UiLoop<App> {
                         viewport: vp,
                         modifiers,
                         press_grant,
-                        scene_seq,
+                        presentation,
                         input_ns,
                         now_ns: now,
                     },
@@ -838,16 +813,17 @@ impl<App: CtkApp> UiLoop<App> {
                 source,
                 position_logical: pos,
                 modifiers,
-                scene_seq,
+                presentation,
                 input_ns,
             } => {
+                let scene_seq = presentation.as_ref().map_or(0, |receipt| receipt.scene_seq);
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::pinned_input(
                     AppInput::PointerSecondary {
                         source,
                         pos,
                         modifiers,
-                        scene_seq,
+                        presentation,
                         input_ns,
                         now_ns: now,
                     },
@@ -908,7 +884,7 @@ impl<App: CtkApp> UiLoop<App> {
             }
             UiMsg::WindowFocus(focused) => {
                 self.a11y.set_focused(focused);
-                DispatchedMsg::input(AppInput::WindowFocus(focused), 0)
+                DispatchedMsg::input(AppInput::WindowFocus { focused, now_ns: now }, 0)
             }
             UiMsg::ContentFocus => DispatchedMsg::input(AppInput::ContentFocus { now_ns: now }, 0),
             UiMsg::AccessibilityAction(request) => {
@@ -919,10 +895,11 @@ impl<App: CtkApp> UiLoop<App> {
                 phase,
                 position_logical: pos,
                 press_grant,
-                scene_seq,
+                presentation,
                 input_ns,
                 input_seq,
             } => {
+                let scene_seq = presentation.as_ref().map_or(0, |receipt| receipt.scene_seq);
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::Input {
                     input: AppInput::Touch {
@@ -931,7 +908,7 @@ impl<App: CtkApp> UiLoop<App> {
                         pos,
                         viewport: vp,
                         press_grant,
-                        scene_seq,
+                        presentation,
                         input_ns,
                         now_ns: now,
                     },
@@ -942,7 +919,7 @@ impl<App: CtkApp> UiLoop<App> {
                 }
             }
             UiMsg::Scroll {
-                scene_seq,
+                presentation,
                 pins,
                 position_logical: pos,
                 delta_logical: delta,
@@ -950,9 +927,10 @@ impl<App: CtkApp> UiLoop<App> {
                 input_ns,
                 input_seq,
             } => {
+                let scene_seq = presentation.as_ref().map_or(0, |receipt| receipt.scene_seq);
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::Input {
-                    input: AppInput::Scroll { scene_seq, pos, delta, modifiers, input_ns, now_ns: now },
+                    input: AppInput::Scroll { presentation, pos, delta, modifiers, input_ns, now_ns: now },
                     input_ns,
                     input_seq,
                     pinned_scene_seq: (scene_seq != 0).then_some((scene_seq, pins)),
@@ -1259,7 +1237,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
 mod tests {
     use super::*;
     use ctk::MouseButton;
-    use ctk_scene::TransformId;
+    use ctk_scene::{Rect, TransformId};
 
     const TEST_ROOT_NODE_ID: accesskit::NodeId = accesskit::NodeId(1);
 
@@ -1295,21 +1273,21 @@ mod tests {
         regions.push(Rect::new(0.0, 0.0, 20.0, 20.0), true, None);
         let regions = regions.build();
         let mut messages = Vec::new();
-        for (seq, x) in [(1, 2.0), (1, 2.0), (1, 12.0), (2, 12.0)] {
-            shared.ui.publish_presented_hits(seq, regions.clone());
+        for (seq, x, publish) in [(1, 2.0, true), (1, 2.0, false), (1, 2.0, true), (1, 12.0, false), (2, 12.0, true)] {
+            if publish { shared.ui.publish_presented_hits(seq, regions.clone()); }
             let pos = [x, 3.0];
-            let scene_seq = shared.ui.pin_presented_scene_at(pos).unwrap();
+            let presentation = shared.ui.pin_presented_scene_at(pos).unwrap();
             messages.push(UiMsg::<u32, ()>::from(crate::state::ShellUiMsg::Scroll {
-                scene_seq, position_logical: pos, delta_logical: [0., 1.],
+                presentation: Some(presentation), position_logical: pos, delta_logical: [0., 1.],
                 modifiers: KeyModifiers::default(), input_seq: 1, input_ns: 1,
             }));
         }
         let merged = model::coalesce(messages);
-        assert_eq!(merged.len(), 3);
-        for (message, expected) in merged.into_iter().zip([2, 1, 1]) {
-            let UiMsg::Scroll { pins, scene_seq, .. } = message else { unreachable!() };
+        assert_eq!(merged.len(), 4);
+        for (message, expected) in merged.into_iter().zip([2, 1, 1, 1]) {
+            let UiMsg::Scroll { pins, presentation: Some(receipt), .. } = message else { unreachable!() };
             assert_eq!(pins, expected);
-            shared.ui.unpin_scene(scene_seq, pins);
+            shared.ui.unpin_scene(receipt.scene_seq, pins);
         }
         assert!(shared.ui.input_pins.lock().unwrap().is_empty());
     }
@@ -1322,7 +1300,7 @@ mod tests {
             position_logical: [x, 0.0],
             modifiers: KeyModifiers::default(),
             press_grant: None,
-            scene_seq: 0,
+            presentation: None,
             input_ns: ns,
             input_seq: ns,
         };
@@ -1331,12 +1309,12 @@ mod tests {
             phase: PointerPhase::Move,
             position_logical: [x, 0.0],
             press_grant: None,
-            scene_seq: 0,
+            presentation: None,
             input_ns: ns,
             input_seq: ns,
         };
         let scroll = |dy, ns| UiMsg::Scroll {
-            scene_seq: 0,
+            presentation: None,
             pins: 0,
             position_logical: [5.0, 6.0],
             delta_logical: [0.0, dy],
@@ -1668,6 +1646,7 @@ mod tests {
                         },
                     )
                 }
+                AppInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(0x61)), .. } => ("key_release", InputOutcome::default()),
                 AppInput::Key { .. } => (
                     "key",
                     InputOutcome { ops: vec![OutcomeOp::Action("key")], ..Default::default() },
@@ -1693,7 +1672,7 @@ mod tests {
                     ("popup_dismissed", AppDirty { a11y: true, ..Default::default() }.into())
                 }
                 AppInput::TransientDismissed { .. } => ("transient_dismissed", InputOutcome::default()),
-                AppInput::WindowFocus(_) => ("window_focus", InputOutcome::default()),
+                AppInput::WindowFocus { .. } => ("window_focus", InputOutcome::default()),
                 AppInput::ContentFocus { .. } => ("content_focus", InputOutcome::default()),
                 AppInput::AccessibilityAction { .. } => (
                     "a11y_action",
@@ -1807,29 +1786,29 @@ mod tests {
             make_tree(1.0)
         }
 
-        fn active_popup(&self, slot: PopupSlot) -> Option<AppPopupDescriptor> {
+        fn active_popup(&self, slot: PopupSlot, scale: f32) -> Option<PopupSurfaceSpec> {
             if slot == PopupSlot::Tooltip {
-                return self.tooltip_anchor.map(|anchor_rect| AppPopupDescriptor {
+                return self.tooltip_anchor.map(|anchor_rect| PopupSurfaceSpec {
                     id: 90, anchor_rect, placed_origin: None, logical_size: [40, 20],
-                    grab: false, opened_input_ns: 10, content_rev: 1,
+                    grab: false, opened_input_ns: 10, content_rev: 1, scale_bits: scale.to_bits(),
                 });
             }
             (slot == PopupSlot::Menu)
                 .then_some(self.popup_id)
                 .flatten()
-                .map(|id| AppPopupDescriptor {
+                .map(|id| PopupSurfaceSpec {
                     id,
                     anchor_rect: self.popup_anchor,
                     placed_origin: None,
                     logical_size: [100, 80],
                     grab: true,
                     opened_input_ns: 10,
-                    content_rev: self.popup_content_rev,
+                    content_rev: self.popup_content_rev, scale_bits: scale.to_bits(),
                 })
         }
 
         fn build_popup_scene(&mut self, slot: PopupSlot, scale: f32) -> Option<SceneTransaction> {
-            self.active_popup(slot).map(|p| SceneTransaction::empty(Size::new(p.logical_size[0] as f32, p.logical_size[1] as f32), scale))
+            self.active_popup(slot, scale).map(|p| SceneTransaction::empty(Size::new(p.logical_size[0] as f32, p.logical_size[1] as f32), scale))
         }
 
         fn ime_state(&mut self) -> ImeCursorState {
@@ -1927,7 +1906,7 @@ mod tests {
             position_logical: [10.0, 20.0],
             modifiers: KeyModifiers::default(),
             press_grant: None,
-            scene_seq: 0,
+            presentation: None,
             input_ns: 100,
             input_seq: 1,
         }).unwrap();
@@ -1938,7 +1917,7 @@ mod tests {
             position_logical: [10.0, 20.0],
             modifiers: KeyModifiers::default(),
             press_grant: None,
-            scene_seq: 0,
+            presentation: None,
             input_ns: 110,
             input_seq: 2,
         }).unwrap();
@@ -1948,7 +1927,7 @@ mod tests {
                 source: PointerSource::Mouse { button: MouseButton::Secondary },
                 position_logical: [12.0, 14.0],
                 modifiers: KeyModifiers::default(),
-                scene_seq: 0,
+                presentation: None,
                 input_ns: 120,
             },
             UiMsg::PopupPointerMotion {
@@ -1980,12 +1959,12 @@ mod tests {
                 phase: PointerPhase::Down,
                 position_logical: [15.0, 25.0],
                 press_grant: None,
-                scene_seq: 0,
+                presentation: None,
                 input_ns: 150,
                 input_seq: 3,
             },
             UiMsg::Scroll {
-                scene_seq: 0,
+                presentation: None,
                 pins: 0,
                 position_logical: [15.0, 25.0],
                 delta_logical: [0.0, 24.0],
@@ -1993,7 +1972,8 @@ mod tests {
                 input_ns: 160,
                 input_seq: 4,
             },
-            UiMsg::Key { key: KeyPress { keysym: b'a' as u32, utf8: "a".into(), modifiers: ctk::KeyModifiers::default() }, input_ns: 170 },
+            UiMsg::Key { key: ctk::KeyPress { keysym: b'a' as u32, utf8: "a".into(), modifiers: ctk::KeyModifiers::default() }.into(), input_ns: 170 },
+            UiMsg::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(b'a' as u32)), input_ns: 171 },
             UiMsg::Ime { ime: ImeEvent { commit: Some("x".into()), ..Default::default() }, input_ns: 180 },
             UiMsg::WindowFocus(false),
             UiMsg::ContentFocus,
@@ -2035,7 +2015,7 @@ mod tests {
         let recorded_inputs = inputs.lock().unwrap().clone();
         for tag in [
             "pointer", "secondary", "popup_motion", "popup_click", "popup_dismissed", "hover",
-            "touch", "scroll", "key", "ime", "window_focus", "content_focus", "a11y_action",
+            "touch", "scroll", "key", "key_release", "ime", "window_focus", "content_focus", "a11y_action",
         ] {
             assert!(recorded_inputs.contains(&tag), "missing {tag} in {recorded_inputs:?}");
         }
@@ -2068,11 +2048,11 @@ mod tests {
         let app = ToyApp::new();
         let events = Arc::clone(&app.events);
         let key = |utf8: &str| UiMsg::Key {
-            key: KeyPress {
+            key: ctk::KeyPress {
                 keysym: 0,
                 utf8: utf8.into(),
                 modifiers: ctk::KeyModifiers::default(),
-            },
+            }.into(),
             input_ns: 10,
         };
         for msg in [
@@ -2497,7 +2477,7 @@ mod tests {
                 position_logical: [10.0, 10.0],
                 modifiers: KeyModifiers::default(),
                 press_grant: None,
-                scene_seq: 0,
+                presentation: None,
                 input_ns: 100,
                 input_seq: 1,
             })

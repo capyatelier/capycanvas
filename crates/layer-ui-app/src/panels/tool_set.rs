@@ -18,20 +18,15 @@ impl ToolSetPanel {
     pub fn new(panel: Panel, scroll_key: ScrollAreaKey) -> Self {
         Self { panel, scroll: ScrollView::new(scroll_key), tear: ChoiceTear::default() }
     }
-    pub(crate) fn has_extra_interaction(&self) -> bool { self.tear.is_active() }
     pub(crate) fn is_tearing(&self) -> bool { self.tear.is_tearing() }
 
     pub(super) fn view(panel: Panel, snap: &UiSnapshot) -> &ToolSetView {
-        match panel {
-            Panel::BrushSets => &snap.brush.tool_panels.brush_sets,
-            Panel::SculptSets => &snap.brush.tool_panels.sculpt_sets,
-            Panel::Tools => &snap.brush.tool_panels.tools,
-            _ => &snap.brush.tool_set,
-        }
+        snap.brush.tool_panels.view(panel, &snap.brush.tool_set)
     }
 }
 
 impl PanelModule for ToolSetPanel {
+    fn has_extra_interaction(&self) -> bool { self.tear.is_active() }
 
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {

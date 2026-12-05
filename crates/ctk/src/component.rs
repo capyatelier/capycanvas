@@ -30,7 +30,8 @@ pub enum ComponentInput<'a> {
     SecondaryClick(SecondaryClickEvent),
     LongPress(LongPressEvent),
     Scroll(&'a ScrollInput),
-    Key(&'a KeyPress),
+    Key(&'a KeyPress, crate::KeyPhase),
+    KeyEnd(crate::KeyEnd),
     Ime(&'a ImeEvent),
     FocusLost(NodeId),
 }
@@ -109,6 +110,7 @@ pub trait Component: Sized {
     type Msg;
 
     fn key(&self) -> Self::Key;
+    fn target_mount(_target: &Self::Target) -> Option<MountId> { None }
     fn can_reuse(&self) -> bool { true }
     fn visible(&self, _ctx: &Self::BuildCtx<'_>) -> bool { true }
     fn translation(&self, _ctx: &Self::BuildCtx<'_>) -> [f32; 2] { [0.0, 0.0] }
@@ -317,6 +319,7 @@ impl<C: Component> Components<C> {
     }
 
     pub fn mounts(&self) -> &MountRegistry<C::Key> { &self.mounts }
+    pub fn target_is_live(&self, target: &C::Target) -> bool { C::target_mount(target).is_none_or(|mount| self.mounts.is_live(mount)) }
     pub fn mount_id(&self, key: &C::Key) -> Option<MountId> { self.mounts.get(key) }
     pub fn focus(&self) -> &FocusManager { &self.focus }
     pub fn focus_mut(&mut self) -> &mut FocusManager { &mut self.focus }
@@ -368,8 +371,8 @@ impl<C: Component> Components<C> {
             (Update::ignored(), CaptureTransition::Unchanged)
         };
         if let Some(focused) = self.focus.focused()
-            && let Some(render_owner) = self.render_owner_of(focused)
-            && !keys.iter().any(|k| k == &render_owner)
+            && [self.render_owner_of(focused), self.event_owner_of(focused)].into_iter()
+                .flatten().any(|owner| !keys.contains(&owner))
         {
             let (_, lost) = self.transition_focus(ctx, self.fallback_focus, FocusModality::Programmatic);
             cancel_upd.merge(lost);
@@ -1019,7 +1022,7 @@ impl<C: Component> Components<C> {
         hit: Option<&RoutedHit<C::Target, C::Key>>, hit_rect: Rect, input: ComponentInput<'_>,
     ) -> Update<C::Msg> {
         let Some(&idx) = self.index.get(key) else { return Update::ignored() };
-        let modality = if matches!(input, ComponentInput::Key(_)) {
+        let modality = if matches!(input, ComponentInput::Key(..)) {
             FocusModality::Keyboard
         } else {
             FocusModality::Pointer

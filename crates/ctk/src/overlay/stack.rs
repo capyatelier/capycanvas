@@ -1066,7 +1066,28 @@ impl<M, A> PopupStack<M, A> {
         out
     }
 
-    pub fn menu_scene<C: Copy, Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog<Class = C>>(&self, class: C, scale: f32, theme: &Th) -> Option<SceneTransaction> {
+    pub fn surface_spec(&self, slot: crate::PopupSlot, scale: f32, theme_revision: impl FnOnce() -> u64) -> Option<crate::PopupSurfaceSpec> {
+        let (model, bounds) = match slot {
+            crate::PopupSlot::Menu => (self.root_menu()?, Some(self.menu_bounds()?)),
+            crate::PopupSlot::Tooltip => (self.tooltip()?, None),
+        };
+        Some(crate::PopupSurfaceSpec {
+            id: model.id, anchor_rect: model.anchor_rect, opened_input_ns: model.opened_input_ns,
+            placed_origin: bounds.map(|r| [r.x, r.y]),
+            logical_size: bounds.map_or(model.logical_size, |r| [r.width.ceil() as u32, r.height.ceil() as u32]),
+            grab: model.grab, content_rev: crate::hash_key((self.content_rev(), theme_revision())), scale_bits: scale.to_bits(),
+        })
+    }
+
+    pub fn surface_scene<C: Copy, Th>(&self, slot: crate::PopupSlot, class: C, scale: f32, theme: &Th) -> Option<SceneTransaction>
+    where Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog<Class = C> + crate::style::TooltipCatalog<Class = C> {
+        match slot {
+            crate::PopupSlot::Menu => self.menu_scene(class, scale, theme),
+            crate::PopupSlot::Tooltip => Some(super::TooltipPopup { class, popup: self.tooltip()?, scale }.scene(theme)),
+        }
+    }
+
+    fn menu_scene<C: Copy, Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog<Class = C>>(&self, class: C, scale: f32, theme: &Th) -> Option<SceneTransaction> {
         let bounds = self.menu_bounds()?;
         let viewport = self.viewport();
         let size = [bounds.width.ceil() as u32, bounds.height.ceil() as u32];
@@ -1416,6 +1437,13 @@ mod tests {
             &menu_style,
             100,
         );
+        let menu = stack.surface_spec(crate::PopupSlot::Menu, 2., || 9).unwrap();
+        assert_eq!((menu.id, menu.anchor_rect, menu.logical_size, menu.scale_bits), (stack.root_menu().unwrap().id, anchor, stack.root_menu().unwrap().logical_size, 2_f32.to_bits()));
+        assert_eq!(menu.placed_origin, stack.menu_bounds().map(|r| [r.x, r.y]));
+        assert!(stack.surface_spec(crate::PopupSlot::Tooltip, 2., || panic!("empty slot read theme")).is_none());
+        let themed = stack.surface_spec(crate::PopupSlot::Menu, 2., || 10).unwrap();
+        assert!(themed.content_changed(&menu));
+        assert!(!themed.surface_changed(&menu));
         let sub_row = {
             let root = stack.top_menu().unwrap();
             assert!(!root.items[0].section_has_gutter);

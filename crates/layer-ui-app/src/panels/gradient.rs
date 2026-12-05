@@ -22,11 +22,28 @@ impl StopDrag {
     }
 }
 
+struct HeldStop { target: GradientDestination, index: usize, node: NodeId, key: ctk::HeldKey }
+impl HeldStop {
+    fn edit(&self, steps: f64, phase: ContactPhase) -> Update<AppIntent> {
+        Update::intent(self.target.edit_action(GradientEdit::step_stop(self.index, steps), Some(phase)).into())
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct GradientEditor { drag: Option<StopDrag> }
+pub(crate) struct GradientEditor { drag: Option<StopDrag>, held: Option<HeldStop> }
 
 impl GradientEditor {
     pub fn dragging(&self) -> bool { self.drag.is_some() }
+    pub fn held_key(&self, node: NodeId) -> Option<&ctk::HeldKey> { self.held.as_ref().filter(|h| h.node == node).map(|h| &h.key) }
+    fn end_key(&mut self, end: ctk::KeyEnd) -> Option<Update<AppIntent>> {
+        let held = self.held.as_ref()?;
+        let phase = match end {
+            ctk::KeyEnd::Released(sym) if sym == held.key.press.keysym => ContactPhase::Up,
+            ctk::KeyEnd::Released(_) => return None,
+            ctk::KeyEnd::Cancel => ContactPhase::Cancel,
+        };
+        self.held.take().map(|held| held.edit(0., phase))
+    }
 
     pub fn cancel(&mut self) -> Update<AppIntent> {
         self.drag.take().map_or_else(Update::ignored, |d| Update::intent(d.contact(ContactPhase::Cancel, d.origin_x)).with_release())
@@ -39,7 +56,9 @@ impl GradientEditor {
                 let Some(contact) = GradientTrack::new(rect.width).begin(positions.iter().copied(), event.pos[0] - rect.x, *can_add) else { return Some(Update::consumed()); };
                 let intent = target.edit_action(contact.initial_edit(), Some(ContactPhase::Down)).into();
                 self.drag = Some(StopDrag { target: target.clone(), contact, origin_x: event.pos[0] });
-                Some(Update::intent(intent).with_capture().with_focus(*node))
+                let mut update = self.end_key(ctk::KeyEnd::Cancel).unwrap_or_default();
+                update.merge(Update::intent(intent).with_capture().with_focus(*node));
+                Some(update)
             }
             PointerPhase::Move => self.drag.as_ref().map(|d| Update::intent(d.contact(ContactPhase::Move, event.pos[0]))),
             PointerPhase::Up => self.drag.take().map(|d| Update::intent(d.contact(ContactPhase::Up, event.pos[0])).with_release()),
@@ -50,21 +69,47 @@ impl GradientEditor {
     pub fn event(&mut self, event: &PanelEvent<'_, '_>) -> Option<Update<AppIntent>> {
         use ctk::text_edit::{KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_ESCAPE, KEYSYM_LEFT, KEYSYM_RIGHT};
         match event {
+            PanelEvent::KeyEnd(end) => self.end_key(*end),
+            PanelEvent::FocusLost(node) if self.held_key(*node).is_some() => self.end_key(ctk::KeyEnd::Cancel),
             PanelEvent::Pointer { event, part, hit_rect, .. } => self.pointer(event, *part, *hit_rect),
-
-            PanelEvent::Key { key, .. } if key.keysym == KEYSYM_ESCAPE && self.dragging() => Some(self.cancel()),
-            PanelEvent::Key { key, hit: Some(hit), ctx, .. } if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo =>
-                ctx.parts.with_panel(*hit, |_, part| {
-                    let PanelPart::GradientBar { target, selected, positions, .. } = part else { return None; };
-                    if !GradientTrack::movable_stop(*selected, positions.len()) { return None; }
-                    let edit = match key.keysym {
-                        KEYSYM_BACKSPACE | KEYSYM_DELETE => GradientEdit::remove_stop(*selected),
-                        KEYSYM_LEFT | KEYSYM_RIGHT => GradientEdit::step_stop(*selected, if key.keysym == KEYSYM_LEFT { -1. } else { 1. } *
-                            if key.modifiers.shift { POLICY_GRADIENT_FAST_STEPS } else { 1. }),
-                        _ => return None,
-                    };
-                    Some(Update::intent(target.edit_action(edit, None).into()))
-                }).flatten(),
+            PanelEvent::Key { key, .. } if key.keysym == KEYSYM_ESCAPE =>
+                self.end_key(ctk::KeyEnd::Cancel).or_else(|| self.dragging().then(|| self.cancel())),
+            PanelEvent::Key { key, phase, now_ns, hit, ctx, .. } => {
+                let repeats_held = *phase == ctk::KeyPhase::Repeat && self.held.as_ref().is_some_and(|h| h.key.press.keysym == key.keysym);
+                if !repeats_held && (key.modifiers.ctrl || key.modifiers.alt || key.modifiers.logo) { return None; }
+                hit.and_then(|hit| ctx.parts.with_panel(hit, |_, part| {
+                    let PanelPart::GradientBar { target, selected, positions, node, .. } = part else { return None; };
+                    if !GradientTrack::movable_stop(*selected, positions.len()) { return self.end_key(ctk::KeyEnd::Cancel); }
+                    match key.keysym {
+                        KEYSYM_BACKSPACE | KEYSYM_DELETE => {
+                            let mut update = self.end_key(ctk::KeyEnd::Cancel).unwrap_or_default();
+                            update.merge(Update::intent(target.edit_action(GradientEdit::remove_stop(*selected), None).into()));
+                            Some(update)
+                        }
+                        KEYSYM_LEFT | KEYSYM_RIGHT if !self.dragging() => {
+                            let steps = if key.keysym == KEYSYM_LEFT { -1. } else { 1. } * if key.modifiers.shift { POLICY_GRADIENT_FAST_STEPS } else { 1. };
+                            let live = self.held.as_ref().is_some_and(|h| h.node == *node && h.target == *target && h.index == *selected);
+                            match phase {
+                                ctk::KeyPhase::Down(repeat) => {
+                                    let mut update = if live { Update::ignored() } else { self.end_key(ctk::KeyEnd::Cancel).unwrap_or_default() };
+                                    let held = HeldStop { target: target.clone(), index: *selected, node: *node, key: ctk::HeldKey::new(key, *repeat, *now_ns) };
+                                    update.merge(held.edit(steps, if live { ContactPhase::Move } else { ContactPhase::Down }));
+                                    self.held = Some(held);
+                                    Some(update)
+                                }
+                                ctk::KeyPhase::Repeat if live => {
+                                    let held = self.held.as_mut()?;
+                                    if held.key.press.keysym != key.keysym { return Some(Update::consumed()); }
+                                    held.key.advance(*now_ns);
+                                    Some(held.edit(steps, ContactPhase::Move))
+                                }
+                                ctk::KeyPhase::Repeat => Some(self.end_key(ctk::KeyEnd::Cancel).unwrap_or_else(Update::consumed)),
+                            }
+                        }
+                        _ => None,
+                    }
+                })).flatten().or_else(|| if repeats_held { self.end_key(ctk::KeyEnd::Cancel) } else { None })
+            }
             _ => None,
         }
     }

@@ -39,6 +39,41 @@ impl OutcomeActions for crate::UiEventOutcome {
 }
 
 impl WorkspaceHost {
+    pub(super) fn pointer_event(&mut self, phase: ContactPhase, button: PointerButton, pos: [f32; 2], vp: [f32; 2], now: u64) -> crate::UiEventOutcome {
+        let button = match button { PointerButton::Primary => ctk::MouseButton::Primary, PointerButton::Pan => ctk::MouseButton::Middle, PointerButton::Other => ctk::MouseButton::Other };
+        self.contact(ctk::PointerSource::Mouse { button }, phase, pos, vp, now)
+    }
+    pub(super) fn touch_event(&mut self, id: u64, phase: ContactPhase, pos: [f32; 2], vp: [f32; 2], now: u64) -> crate::UiEventOutcome {
+        self.contact(ctk::PointerSource::Touch { id }, phase, pos, vp, now)
+    }
+    fn pen_event(&mut self, phase: ContactPhase, pos: [f32; 2], vp: [f32; 2], now: u64) -> crate::UiEventOutcome {
+        self.pen_event_with_tool(0, phase, pos, vp, now)
+    }
+    pub(super) fn pen_event_with_tool(&mut self, tool_id: u64, phase: ContactPhase, pos: [f32; 2], vp: [f32; 2], now: u64) -> crate::UiEventOutcome {
+        self.contact(ctk::PointerSource::Pen { tool_id }, phase, pos, vp, now)
+    }
+    fn contact(&mut self, source: ctk::PointerSource, phase: ContactPhase, pos: [f32; 2], vp: [f32; 2], now: u64) -> crate::UiEventOutcome {
+        let phase = match phase {
+            ContactPhase::Down => ctk::PointerPhase::Down, ContactPhase::Move => ctk::PointerPhase::Move,
+            ContactPhase::Up => ctk::PointerPhase::Up, ContactPhase::Cancel => ctk::PointerPhase::Cancel,
+        };
+        self.dispatch_pointer(ctk::PointerEvent::from_source(source, phase, pos, vp, now))
+    }
+    fn secondary_click(&mut self, pos: [f32; 2], now_ns: u64) -> crate::UiEventOutcome {
+        self.secondary_click_for_scene(ctk::SecondaryClickEvent { source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary }, pos, modifiers: KeyModifiers::default(), now_ns }, 0, None)
+    }
+    pub(super) fn pointer_hover(&mut self, pos: Option<[f32; 2]>, now: u64) -> crate::UiEventOutcome {
+        self.pointer_hover_with(pos, pos.map(|_| ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }), KeyModifiers::default(), now)
+    }
+    pub(super) fn scroll_event(&mut self, pos: [f32; 2], delta: [f32; 2], now: u64) -> crate::UiEventOutcome {
+        self.scroll_event_for_scene(pos, delta, KeyModifiers::default(), now, 0, None)
+    }
+    fn menu_placement(&self) -> Option<(u64, ctk_scene::Rect)> {
+        let surface = self.popup_surface(ctk::PopupSlot::Menu, None, 1.)?;
+        let [x, y] = surface.placed_origin?;
+        let [w, h] = surface.logical_size;
+        Some((surface.id, ctk_scene::Rect::new(x, y, w as f32, h as f32)))
+    }
     fn target_arr(&self, target: TargetQuery) -> Option<[f32; 4]> {
         self.target_rect(target).map(|r| r.to_array())
     }
@@ -298,7 +333,7 @@ fn zen_toggle_samples_opacity_and_hit_visibility_on_each_app_frame() {
     }
     let snap1 = snap_from(&mut session, Some(&snap0), 1);
     assert!(snap1.layout.workspace.zen_mode);
-    host.update_snapshot(snap1, 10_000_000);
+    host.update_snapshot(snap1.clone(), 10_000_000);
     let built = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000);
     assert!(built.animating);
     assert!(!built.motion.is_active());
@@ -316,63 +351,91 @@ fn zen_toggle_samples_opacity_and_hit_visibility_on_each_app_frame() {
     assert!(host.ack_chrome_presented(10));
     let settled = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000 + ZEN_FADE_DURATION_NS + 3_000_000);
     assert!(!settled.need_full_cache);
+
+    let start = 10_000_000 + ZEN_FADE_DURATION_NS + 10_000_000;
+    let zen = host.target_rect(TargetQuery::Zen).unwrap();
+    let point = [zen.x + zen.width * 0.5, zen.y + zen.height * 0.5];
+    host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, [1600., 1000.], start);
+    let restored = host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, [1600., 1000.], start + 1_000_000);
+    assert!(restored.ui_actions().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
+    for action in restored.into_ui_actions() { session.dispatch(action).unwrap(); }
+    let snap2 = snap_from(&mut session, Some(&snap1), 2);
+    assert!(!snap2.layout.workspace.zen_mode);
+    host.update_snapshot(snap2.clone(), start + 2_000_000);
+    let midpoint = host.build_scene([1600., 1000.], 1., Some(true), start + 2_000_000 + ZEN_FADE_DURATION_NS / 2);
+    let done_time = start + 3_000_000 + ZEN_FADE_DURATION_NS;
+    let done = host.build_scene([1600., 1000.], 1., Some(true), done_time);
+    assert_eq!(done.scene.effects.effective_opacity(done.zen_effect), 1.);
+    let layout = host.latest_layout();
+    let geometry = layout.header_geometry.as_ref().unwrap();
+    let header = &snap2.layout.workspace.layout.header;
+    let item = geometry.items.iter().find(|item| {
+        header.entry(item.id).is_ok_and(|entry| matches!(entry.item, layer_ui::HeaderItem::MenuLabels | layer_ui::HeaderItem::Workspaces | layer_ui::HeaderItem::DocumentTitle))
+            && !geometry.bars.iter().any(|bar| bar.items.contains(&item.id))
+    }).expect("a real configured standalone pill outside the indexed bars");
+    let pill = layer_ui_kit::bounds_to_rect(item.bounds);
+    let mode = |frame: &crate::BuiltScene, rect| frame.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::GlassPanel { rect: local, transform, mode, .. } if world_rect_of_cmd(&frame.scene, *local, *transform) == rect => Some(*mode),
+        _ => None,
+    });
+    let embedded = |frame: &crate::BuiltScene, rect| frame.still_backdrops.iter().any(|backdrop| backdrop.rect == rect);
+    assert_eq!(mode(&midpoint, pill), Some(GlassMode::MovingOwnsBlur));
+    assert!(!embedded(&midpoint, pill));
+    assert_eq!(mode(&midpoint, zen), Some(GlassMode::StillContentBlur));
+    assert!(embedded(&midpoint, zen));
+    assert_eq!(mode(&done, pill), Some(GlassMode::MovingOwnsBlur), "standalone configured pill must await the same handoff as header bars");
+    assert!(embedded(&done, pill) && done.need_subsurface_sync);
+    host.bind_glass_receipt(20);
+    host.ack_chrome_presented(19);
+    let awaiting = host.build_scene([1600., 1000.], 1., Some(true), done_time + 1_000_000);
+    assert_eq!(mode(&awaiting, pill), Some(GlassMode::MovingOwnsBlur));
+    assert!(host.ack_chrome_presented(20));
+    let final_frame = host.build_scene([1600., 1000.], 1., Some(true), done_time + 2_000_000);
+    assert_eq!(mode(&final_frame, pill), Some(GlassMode::StillContentBlur));
+    assert!(embedded(&final_frame, pill));
+    assert_eq!(mode(&final_frame, zen), Some(GlassMode::StillContentBlur));
+    assert!(!final_frame.need_full_cache);
 }
 
 #[test]
 fn bubble_homing_samples_paint_hit_and_accessibility_in_one_app_frame() {
     let mut session = test_session();
     let mut host = WorkspaceHost::new();
-
-    let grab = BubbleGrab::Variant {
-        variant: ToolVariant::BrushPreset { id: 1 },
+    let viewport = [1600., 1000.];
+    let send = |session: &mut UiSession<DummyRenderer>, grab, phase, position| {
+        session.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position, viewport } }).unwrap();
     };
-    let _ = session.dispatch(UiAction::Bubble {
-        action: BubbleAction::Drag {
-            grab,
-            phase: ContactPhase::Down,
-            position: [120.0, 200.0],
-            viewport: [1600.0, 1000.0],
-        },
-    });
-    let _ = session.dispatch(UiAction::Bubble {
-        action: BubbleAction::Drag {
-            grab,
-            phase: ContactPhase::Move,
-            position: [400.0, 300.0],
-            viewport: [1600.0, 1000.0],
-        },
-    });
-    let _ = session.dispatch(UiAction::Bubble {
-        action: BubbleAction::Drag {
-            grab,
-            phase: ContactPhase::Up,
-            position: [400.0, 300.0],
-            viewport: [1600.0, 1000.0],
-        },
-    });
-
-    let snap = snap_from(&mut session, None, 1);
-    assert!(!snap.bubbles.is_empty());
+    let source = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } };
+    for (phase, pos) in [(ContactPhase::Down, [120., 200.]), (ContactPhase::Move, [400., 300.]), (ContactPhase::Up, [400., 300.])] {
+        send(&mut session, source, phase, pos);
+    }
+    let mut snap = snap_from(&mut session, None, 1);
     let bubble_id = snap.bubbles[0].view.id;
+    let radius = snap.bubbles[0].view.face[0] * 0.5;
+    let start = snap.bubble_placements.iter().find(|p| p.id == bubble_id).unwrap().center;
     host.set_accessibility_active(true);
-    host.update_snapshot(Arc::clone(&snap), 0);
-    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
-    let first_rect = host.target_rect(TargetQuery::Bubble(bubble_id)).unwrap();
-    let start = [first_rect.x + first_rect.width * 0.5, first_rect.y + first_rect.height * 0.5];
-    let target = [start[0] + 120.0, start[1] + 60.0];
-    let mut next = (*snap).clone();
-    let placement = Arc::make_mut(&mut next.bubble_placements).iter_mut().find(|p| p.id == bubble_id).unwrap();
-    placement.center = target;
-    placement.homing = true;
-    host.update_snapshot(Arc::new(next), 1_000_000);
-    let mut last_x = start[0];
-    let mut saw_intermediate = false;
-    for step in 0..120 {
-        let built = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 1_000_000 + step * 8_333_333);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene(viewport, 1., Some(true), 0);
+    let grab = BubbleGrab::Rim { id: bubble_id };
+    send(&mut session, grab, ContactPhase::Down, [start[0] + radius, start[1]]);
+    let target = [start[0] + 100., layer_ui::HEADER_HEIGHT * 0.5];
+    send(&mut session, grab, ContactPhase::Move, target);
+    let mut last = start;
+    let mut samples = 0;
+    for step in 1..=16 {
+        let now = step * 8_333_333;
+        session.step_bubbles(now);
+        snap = snap_from(&mut session, Some(&snap), step + 1);
+        let placement = *snap.bubble_placements.iter().find(|p| p.id == bubble_id).unwrap();
+        assert!(placement.lifted && placement.homing);
+        if placement.center != last { samples += 1; }
+        last = placement.center;
+        host.update_snapshot(snap.clone(), now);
+        let built = host.build_scene(viewport, 1., Some(true), now);
         let rect = host.target_rect(TargetQuery::Bubble(bubble_id)).unwrap();
-        let x = rect.x + rect.width * 0.5;
-        assert!(x >= last_x - 0.05 && x <= target[0] + 0.05, "nonmonotone homing sample {x}, {last_x}");
-        saw_intermediate |= x > start[0] + 1.0 && x < target[0] - 1.0;
+        let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        assert!(center.into_iter().zip(placement.center).all(|(a, b)| (a - b).abs() < 0.01),
+            "painted center {center:?} must be the shared Desk's sample {:?}, without another spring", placement.center);
         let id = format!("bubble-{bubble_id}");
         let tree = host.build_accessibility_tree();
         let node = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(id.as_str())).unwrap();
@@ -384,13 +447,17 @@ fn bubble_homing_samples_paint_hit_and_accessibility_in_one_app_frame() {
         assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
             DrawCmd::GlassPanel { rect: local, transform, .. } if *transform == tx && world_rect_of_cmd(&built.scene, *local, *transform).to_array().into_iter().zip(rect.to_array()).all(|(a,b)| (a-b).abs() < 0.001))));
         assert!(!built.motion.is_active());
-        last_x = x;
-        if !built.animating { break; }
+        host.build_scene(viewport, 1., Some(true), now + 1_000_000);
+        assert_eq!(host.target_rect(TargetQuery::Bubble(bubble_id)), Some(rect));
     }
-    assert!(saw_intermediate && (last_x - target[0]).abs() < 0.5);
+    assert!(samples > 1, "the owner supplies intermediate homing samples");
+    send(&mut session, grab, ContactPhase::Up, target);
+    host.update_snapshot(snap_from(&mut session, Some(&snap), 18), 150_000_000);
+    host.build_scene(viewport, 1., Some(true), 150_000_000);
+    assert!(host.target_rect(TargetQuery::Bubble(bubble_id)).is_none());
 }
 
-fn collapse_layers_column_with_drawers(session: &mut UiSession<DummyRenderer>) -> u32 {
+fn collapse_layers_column(session: &mut UiSession<DummyRenderer>) -> u32 {
     let layers_group = session
         .state()
         .workspace
@@ -405,7 +472,12 @@ fn collapse_layers_column_with_drawers(session: &mut UiSession<DummyRenderer>) -
             },
         })
         .unwrap();
-    let col_id = session.state().workspace.layout.collapsed[0].root;
+    layers_group
+}
+
+fn collapse_layers_column_with_drawers(session: &mut UiSession<DummyRenderer>) -> u32 {
+    let layers_group = collapse_layers_column(session);
+    let col_id = session.state().workspace.layout.collapsed_column_for_group(layers_group).unwrap();
     session
         .dispatch(UiAction::Customize {
             action: CustomizationAction::SetColumnDrawers {
@@ -418,13 +490,119 @@ fn collapse_layers_column_with_drawers(session: &mut UiSession<DummyRenderer>) -
 }
 
 #[test]
+fn collapsed_icon_and_grip_keep_the_held_contact_for_drag() {
+    use ctk::{MouseButton, PointerSource, LONG_PRESS_NS};
+
+    let mut session = test_session();
+    let group = collapse_layers_column(&mut session);
+    let column = session.state().workspace.layout.collapsed_column_for_group(group).unwrap();
+    let snapshot = snap_from(&mut session, None, 1);
+    let vp = [1600., 1000.];
+    let mut missing = Vec::new();
+    for source in [PointerSource::Touch { id: 7 }, PointerSource::Pen { tool_id: 3 }, PointerSource::Mouse { button: MouseButton::Primary }] {
+        for item in [DockItem::Panel { panel: Panel::Layers }, DockItem::Column { column }] {
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(snapshot.clone(), 0);
+            host.build_scene(vp, 1., Some(true), 0);
+            let rect = match item {
+                DockItem::Panel { panel } => host.target_rect(TargetQuery::Collapsed(panel)).unwrap(),
+                _ => layer_ui_kit::bounds_to_rect(host.resolved_layout().unwrap().collapsed.iter().find(|c| c.id == column).unwrap().grip),
+            };
+            let origin = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            let point = [origin[0] - 48.0, origin[1] - 12.0];
+            let down = host.contact(source, ContactPhase::Down, origin, vp, 1);
+            assert!(down.consumed && host.has_pointer_capture(), "{source:?} {item:?}");
+            let held = host.tick_timers(1 + LONG_PRESS_NS);
+            let moved = host.contact(source, ContactPhase::Move, point, vp, 2 + LONG_PRESS_NS);
+            let released = host.contact(source, ContactPhase::Up, point, vp, 3 + LONG_PRESS_NS);
+            let phases: Vec<_> = [down, held, moved, released].into_iter().flat_map(|out| out.into_ui_actions()).filter_map(|action| {
+                if let UiAction::DragWorkspace { item: dragged, phase, .. } = action {
+                    assert_eq!(dragged, item);
+                    Some(phase)
+                } else { None }
+            }).collect();
+            if phases != [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] || host.active_menu_popup().is_some() || host.has_pointer_capture() {
+                missing.push((source, item, phases));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "lost held drags: {missing:?}");
+}
+
+#[test]
+fn collapsed_rail_context_follows_the_column_panel_and_workspace() {
+    use layer_ui::ContextTarget;
+
+    let mut session = test_session();
+    let group = collapse_layers_column(&mut session);
+    let column = session.state().workspace.layout.collapsed_column_for_group(group).unwrap();
+    let viewport = [1600.0, 1000.0];
+    let mut host = WorkspaceHost::new();
+    let first = snap_from(&mut session, None, 1);
+    host.update_snapshot(first.clone(), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let matches_menu = |host: &WorkspaceHost, model: layer_ui::ContextMenu| {
+        let popup = host.active_menu_popup().expect("rail menu");
+        assert!(matches!(&popup.kind, ctk::PopupKind::Menu { title, .. } if title == &model.title));
+        assert!(popup.items.iter().map(|i| (&i.label, i.selected, &i.action)).eq(
+            model.sections.iter().flatten().map(|i| (&i.label, i.selected, &i.action))));
+    };
+    let icon = host.target_rect(TargetQuery::Collapsed(Panel::Layers)).unwrap();
+    let point = [icon.x + icon.width * 0.5, icon.y + icon.height * 0.5];
+    assert!(host.secondary_click(point, 1).popup_changed);
+    matches_menu(&host, session.context_menu(ContextTarget::Panel { panel: Panel::Layers }).unwrap());
+
+    session.configure_workspace_manager(layer_ui::ManagedWorkspace {
+        id: "other".into(), name: "Other".into(), baseline: session.state().workspace.layout.clone(),
+        choices: vec![], switcher: vec![],
+    }).unwrap();
+    let other = snap_from(&mut session, Some(&first), 2);
+    assert_ne!(other.layout.workspace_id, first.layout.workspace_id);
+    host.update_snapshot(other.clone(), 2);
+    assert!(host.active_menu_popup().is_none());
+    host.build_scene(viewport, 1.0, Some(true), 2);
+
+    let empty = host.resolved_layout().unwrap().collapsed.iter().find(|c| c.id == column).unwrap().empty;
+    let point = [empty.x + empty.width * 0.5, empty.y + empty.height * 0.5];
+    assert!(host.touch_event(10, ContactPhase::Down, point, viewport, 3).consumed);
+    let due = host.next_timer_ns().expect("touch hold on rail");
+    assert!(host.tick_timers(due).popup_changed);
+    matches_menu(&host, session.context_menu(ContextTarget::Column { column }).unwrap());
+    assert!(host.touch_event(10, ContactPhase::Up, point, viewport, due + 1).ui_actions().next().is_none());
+    session.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group, collapsed: false } }).unwrap();
+    host.update_snapshot(snap_from(&mut session, Some(&other), 3), due + 2);
+    assert!(host.active_menu_popup().is_none());
+}
+
+#[test]
 fn collapsed_column_drawer_opens_with_animation_and_settles() {
     let mut session = test_session();
-    let _ = collapse_layers_column_with_drawers(&mut session);
+    let layers_group = collapse_layers_column(&mut session);
+    let column = session.state().workspace.layout.collapsed_column_for_group(layers_group).unwrap();
     let mut host = WorkspaceHost::new();
-    let snap0 = snap_from(&mut session, None, 1);
-    host.update_snapshot(snap0.clone(), 0);
-    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+    host.set_accessibility_active(true);
+    let collapsed = snap_from(&mut session, None, 0);
+    host.update_snapshot(collapsed.clone(), 0);
+    host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+
+    let empty = host.resolved_layout().unwrap().collapsed.iter().find(|c| c.id == column).unwrap().empty;
+    let point = [empty.x + empty.width * 0.5, empty.y + empty.height * 0.5];
+    assert!(host.hit_probe(&[point])[0].as_deref().unwrap().contains("CollapsedColumnBody"));
+    assert!(host.secondary_click(point, 1).popup_changed);
+    let tree = host.build_accessibility_tree();
+    let (_, option) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Open individual panels")).unwrap();
+    assert_eq!(option.toggled(), Some(accesskit::Toggled::False));
+    let bounds = option.bounds().unwrap();
+    let (_, menu) = host.menu_placement().unwrap();
+    let pick = host.popup_pointer_click([(0.5 * (bounds.x0 + bounds.x1)) as f32 - menu.x,
+                                       (0.5 * (bounds.y0 + bounds.y1)) as f32 - menu.y]);
+    assert!(pick.consumed);
+    for action in pick.into_ui_actions() { session.dispatch(action).unwrap(); }
+    assert!(session.state().workspace.layout.column_stack(column).drawers);
+    let snap0 = snap_from(&mut session, Some(&collapsed), 1);
+    host.update_snapshot(snap0.clone(), 2);
+    host.build_scene([1600.0, 1000.0], 1.0, Some(true), 2);
 
     let icon_rect = host
         .target_arr(TargetQuery::Collapsed(Panel::Layers))
@@ -1494,7 +1672,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
     assert!(open.popup_changed);
     let popup = host.active_menu_popup().expect("active menu popup").clone();
     assert!(popup.grab && !popup.items.is_empty());
-    let popup_scene = host.build_popup_scene(&popup, Some(true), 1.0);
+    let popup_scene = host.popup_scene(ctk::PopupSlot::Menu, Some(true), 1.0).unwrap();
     assert!(!popup_scene.display_list.commands.is_empty());
     let enabled_item = popup.items.iter().find(|i| i.enabled).expect("enabled menu item");
     let item_center = [
@@ -1502,8 +1680,10 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
         enabled_item.rect.y + enabled_item.rect.height * 0.5,
     ];
     assert!(host.popup_pointer_motion(item_center));
-    assert_eq!(host.hovered_popup_item(), Some(enabled_item.index));
-    let hovered_popup_scene = host.build_popup_scene(&popup, Some(true), 1.0);
+    let hovered_tree = host.native_popup_a11y().expect("native menu");
+    let hovered = hovered_tree.nodes.iter().find(|(id, _)| *id == hovered_tree.focus).unwrap();
+    assert_eq!((hovered.1.role(), hovered.1.label()), (accesskit::Role::MenuItem, Some(enabled_item.label.as_str())));
+    let hovered_popup_scene = host.popup_scene(ctk::PopupSlot::Menu, Some(true), 1.0).unwrap();
     assert!(hovered_popup_scene.display_list.commands.len() > popup_scene.display_list.commands.len());
     assert!(!host.popup_pointer_motion(item_center));
 
@@ -1517,7 +1697,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
     );
     assert!(esc.popup_changed);
     assert!(host.active_menu_popup().is_none());
-    assert_eq!(host.hovered_popup_item(), None);
+    assert!(host.native_popup_a11y().is_none());
 
     let zen = host.target_arr(TargetQuery::Zen).expect("zen");
     let zc = [zen[0] + zen[2] * 0.5, zen[1] + zen[3] * 0.5];
@@ -1564,7 +1744,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
             action: layer_ui::LayerAction::BeginRename { id }
         } if *id == first_id
     )));
-    assert!(host.is_renaming_layer());
+    assert!(host.layer_rename_text().is_some());
     let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 110_000_000);
     assert!(host.target_arr(TargetQuery::LayerRenameInput).is_some());
 
@@ -1622,7 +1802,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
             action: layer_ui::LayerAction::Rename { id, name }
         } if *id == first_id && name == "日本"
     )));
-    assert!(!host.is_renaming_layer());
+    assert!(host.layer_rename_text().is_none());
     let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 141_000_000);
     assert!(host.target_rect(TargetQuery::LayerRenameInput).is_none());
     let retired = host.build_accessibility_tree();
@@ -1634,7 +1814,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
         data: Some(accesskit::ActionData::Value("stale".into())),
     }, 142_000_000);
     assert!(!stale.consumed && stale.ui_actions().next().is_none());
-    assert!(!host.is_renaming_layer());
+    assert!(host.layer_rename_text().is_none());
     let _ = session.dispatch(enter.into_ui_actions().next().unwrap());
 }
 
@@ -1651,7 +1831,7 @@ fn mounted_toolbar_tile_activates_only_inside_and_rejects_a_retired_presented_ti
     h.host.ack_scene_presented(1);
     let viewport = h.viewport;
     let pointer = |host: &mut WorkspaceHost, phase, pos, t| host.dispatch_pointer_for_scene(
-        ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, viewport, t), 1);
+        ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, viewport, t), 1, None);
     assert!(pointer(&mut h.host, ctk::PointerPhase::Down, inside, 1).ui_actions().next().is_none());
     assert!(h.host.has_pointer_capture());
     assert!(pointer(&mut h.host, ctk::PointerPhase::Up, [0., 0.], 2).ui_actions().next().is_none());
@@ -1811,7 +1991,7 @@ fn palette_press_uses_presented_grid_and_rejects_replaced_palette() {
     host.record_submitted_scene(2);
     assert_ne!(inv_a.panels["Palettes"].rect, inv_b.panels["Palettes"].rect);
     let click = |host: &mut WorkspaceHost, phase, point, scene_seq, time| {
-        host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, point, vp, time), scene_seq)
+        host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, point, vp, time), scene_seq, None)
     };
     let _ = click(&mut host, ctk::PointerPhase::Down, point_a, 1, 3);
     assert!(host.has_pointer_capture(), "Down on visible A must not use built B grid");
@@ -1871,7 +2051,7 @@ fn palette_name_button_rejects_an_unpresented_duplicate_color_selection() {
     let (_, next_inventory) = host.build_scene_with_inventory(vp, 1., Some(true), 3);
     host.record_submitted_scene(2);
     for phase in [ctk::PointerPhase::Down, ctk::PointerPhase::Up] {
-        let update = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, point, vp, 4), 1);
+        let update = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, point, vp, 4), 1, None);
         assert!(update.ui_actions().next().is_none());
     }
     a11y_click(&mut host, old_node, 5);
@@ -2959,7 +3139,7 @@ fn layer_row_mounted_swipe_keeps_painted_geometry_and_accessibility_on_the_same_
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
     let (id, hit, mounted) = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
         match host.latest_layout().parts.panel(*hit) {
-            Some((_, PanelPart::LayerRow { id, geometry, can_swipe_left: true, .. })) =>
+            Some((_, PanelPart::LayerRow { id, geometry, swipe, .. })) if swipe.can_reveal() =>
                 Some((id, *rect, geometry.at_body(*rect))),
             _ => None,
         }
@@ -3059,7 +3239,7 @@ fn layer_row_undecided_drag_updates_scroll_and_swipe_geometry() {
         .latest_layout().hits
         .iter()
         .find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
-            Some((_, PanelPart::LayerRow { can_swipe_left: true, .. })) => Some(*rect),
+            Some((_, PanelPart::LayerRow { swipe, .. })) if swipe.can_reveal() => Some(*rect),
             _ => None,
         })
         .expect("swipeable layer row");
@@ -3090,8 +3270,8 @@ fn layer_row_undecided_drag_updates_scroll_and_swipe_geometry() {
         .latest_layout().hits
         .iter()
         .find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
-            Some((_, PanelPart::LayerRow { can_swipe_left: true, .. }))
-                if layers_vp.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]) =>
+            Some((_, PanelPart::LayerRow { swipe, .. }))
+                if swipe.can_reveal() && layers_vp.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]) =>
             {
                 Some(*rect)
             }
@@ -4884,8 +5064,7 @@ fn sentinel_theme_swap_leaks_zero_layer_ui_palette_colors() {
         viewport,
         10_000_000,
     );
-    if let Some(popup) = host.active_menu_popup().cloned() {
-        let popup_tx = host.build_popup_scene_with_theme(&popup, &sentinel, 1.0);
+    if let Some(popup_tx) = host.popup_scene_with_theme(ctk::PopupSlot::Menu, &sentinel, 1.0) {
         check_list("menu-popup", &popup_tx.display_list);
     }
 
@@ -4955,6 +5134,8 @@ fn drawer_early_close_clears_moving_glass_full_cache() {
     h.time_ns += 210_000_000;
     let closed = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
     assert!(!closed.need_full_cache && !closed.animating);
+    assert!(!h.host.on_compositor_settled(h.time_ns));
+    assert!(!h.host.ack_chrome_presented(11));
 }
 
 #[test]
@@ -5309,7 +5490,7 @@ fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_foc
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 1_000_000);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 2_000_000);
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 10_000_000);
-    assert!(host.is_renaming_layer());
+    assert!(host.layer_rename_text().is_some());
 
     let _ = host.ime_event(
         &ImeEvent {
@@ -5328,17 +5509,17 @@ fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_foc
     };
     let esc1 = host.key_event(&esc, 12_000_000);
     assert!(esc1.consumed);
-    assert!(host.is_renaming_layer(), "first Escape must clear IME preedit without closing rename");
+    assert!(host.layer_rename_text().is_some(), "first Escape must clear IME preedit without closing rename");
 
     let esc2 = host.key_event(&esc, 13_000_000);
     assert!(esc2.consumed);
-    assert!(!host.is_renaming_layer(), "second Escape must cancel inline rename");
+    assert!(host.layer_rename_text().is_none(), "second Escape must cancel inline rename");
 
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 500_000_000);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 501_000_000);
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 510_000_000);
-    assert!(host.is_renaming_layer());
-    host.set_inline_rename_text("Sketch");
+    assert!(host.layer_rename_text().is_some());
+    assert!(host.ime_event(&ImeEvent { commit: Some("Sketch".into()), ..Default::default() }, 510_000_001).consumed);
 
     let outside = host.pointer_event(
         ContactPhase::Down,
@@ -5347,7 +5528,7 @@ fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_foc
         viewport,
         520_000_000,
     );
-    assert!(!host.is_renaming_layer());
+    assert!(host.layer_rename_text().is_none());
     assert!(outside.ui_actions().any(|a| matches!(
         a,
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "Sketch"
@@ -5487,8 +5668,7 @@ fn layer_row_long_press_secondary_click_and_hover_propagate_modality() {
         pen_mods,
         1_000_000,
     );
-    assert_eq!(host.last_hover_source(), Some(PointerSource::Pen { tool_id: 42 }));
-    assert_eq!(host.last_hover_modifiers(), pen_mods);
+    assert_eq!(host.retained_hover(), Some((pt, Some(PointerSource::Pen { tool_id: 42 }), pen_mods)));
 
     let _ = host.pen_event_with_tool(42, ContactPhase::Down, pt, viewport, 10_000_000);
     assert!(host.has_pointer_capture());
@@ -5510,12 +5690,12 @@ fn layer_row_long_press_secondary_click_and_hover_propagate_modality() {
     let _ = host.pen_event_with_tool(42, ContactPhase::Up, pt, viewport, due + 5_000_000);
     assert!(host.close_menu_popup());
 
-    let sec = host.secondary_click_with(SecondaryClickEvent {
+    let sec = host.secondary_click_for_scene(SecondaryClickEvent {
         source: PointerSource::Mouse { button: ctk::MouseButton::Secondary },
         pos: pt,
         modifiers: KeyModifiers { shift: true, ..KeyModifiers::default() },
         now_ns: due + 20_000_000,
-    });
+    }, 0, None);
     assert!(host.active_menu_popup().is_none());
     let request = sec.into_ui_actions().find(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == layer_id)).expect("secondary-click row request");
     let seq = host.next_action_seq();
@@ -5726,8 +5906,8 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 50_000_000);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, row_pt, viewport, 55_000_000);
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 60_000_000);
-    assert!(host.is_renaming_layer());
-    host.set_inline_rename_text("Ink");
+    assert!(host.layer_rename_text().is_some());
+    assert!(host.ime_event(&ImeEvent { commit: Some("Ink".into()), ..Default::default() }, 60_000_001).consumed);
     let _ = host.build_scene(viewport, 1.0, Some(true), 61_000_000);
 
     let at_focus = host.apply_accessibility_action(
@@ -5740,7 +5920,7 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
         62_000_000,
     );
     assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
-    assert!(!host.is_renaming_layer(), "AT Focus away must commit and end inline rename");
+    assert!(host.layer_rename_text().is_none(), "AT Focus away must commit and end inline rename");
     assert!(at_focus.ui_actions().any(|a| matches!(
         a,
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "Ink"
@@ -5765,7 +5945,7 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 500_000_000);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, row_pt, viewport, 505_000_000);
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 510_000_000);
-    assert!(host.is_renaming_layer());
+    assert!(host.layer_rename_text().is_some());
     let _ = host.ime_event(
         &ctk::ImeEvent {
             preedit: Some("ka".into()),
@@ -5932,8 +6112,7 @@ fn short_menu_reveals_keyboard_and_accessibility_rows_without_changing_the_surfa
     h.viewport = [800.0, 260.0];
     let _ = h.host.build_scene(h.viewport, 1.0, Some(false), 1);
     assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::Edit, ctk_scene::Rect::new(80.0, 10.0, 45.0, 22.0), 2));
-    let (pane, bounds) = h.host.menu_surface().unwrap();
-    let generation = pane.id;
+    let (generation, bounds) = h.host.menu_placement().unwrap();
     assert!(bounds.y >= 32.0 && bounds.max_y() <= h.viewport[1]);
     let tree = h.tree();
     let (menu_node, menu) = tree.0.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Menu).unwrap();
@@ -5950,8 +6129,8 @@ fn short_menu_reveals_keyboard_and_accessibility_rows_without_changing_the_surfa
     assert!(h.a11y(accesskit::Action::ScrollIntoView, first, None).consumed);
     let tree = h.tree();
     assert!(tree.0.nodes.iter().find(|(id,_)| *id==first).unwrap().1.bounds().unwrap().y0 >= bounds.y as f64);
-    assert_eq!(h.host.menu_surface().unwrap().0.id, generation);
-    assert_eq!(h.host.menu_surface().unwrap().1, bounds);
+    assert_eq!(h.host.menu_placement().unwrap().0, generation);
+    assert_eq!(h.host.menu_placement().unwrap().1, bounds);
 }
 
 #[test]
@@ -5960,22 +6139,22 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     let mut h = A11yHarness::windows();
     let anchor = Rect::new(1510.0, 32.0, 42.0, 24.0);
     assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::Image, anchor, 1));
-    let (root, root_bounds) = h.host.menu_surface().unwrap();
-    let generation = root.id;
+    let (generation, root_bounds) = h.host.menu_placement().unwrap();
+    let root = h.host.active_menu_popup().unwrap();
     let opener = root.items.iter().find(|i| i.has_submenu && i.enabled).unwrap();
     let index = opener.index;
     let label = opener.label.clone();
     let opener_rect = opener.rect.translate(root_bounds.x, root_bounds.y);
     let center = |r: Rect| [r.x + r.width / 2.0, r.y + r.height / 2.0];
     assert!(h.host.popup_pointer_motion(center(opener.rect)));
-    let (_, wide) = h.host.menu_surface().unwrap();
+    let (_, wide) = h.host.menu_placement().unwrap();
     assert!(wide.x < root_bounds.x && wide.max_x() == root_bounds.max_x());
     let child = h.host.active_menu_popup().unwrap();
     let first = child.items[0].label.clone();
     let child_id = child.id;
     let child_bounds = child.placed_rect(Rect::new(0.0, 0.0, h.viewport[0], h.viewport[1]));
     assert_eq!(child_bounds.max_x(), root_bounds.x);
-    let scene = h.host.build_popup_scene(child, Some(false), 1.0);
+    let scene = h.host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.0).unwrap();
     let labels: Vec<_> = scene.display_list.commands.iter().filter_map(|c| match c {
         ctk_scene::DrawCmd::TextRun(run) => Some(run.text.as_ref()),
         _ => None,
@@ -5996,7 +6175,7 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     assert!(!h.host.popup_pointer_motion(at));
     assert_eq!(h.host.active_menu_popup().unwrap().id, child_id);
     assert!(h.a11y(accesskit::Action::Collapse, opener_id, None).popup_changed);
-    assert_eq!(h.host.menu_surface().unwrap().0.id, generation);
+    assert_eq!(h.host.menu_placement().unwrap().0, generation);
     assert_eq!(h.host.active_menu_popup().unwrap().id, generation);
     assert!(h.a11y(accesskit::Action::Expand, opener_id, None).popup_changed);
     assert!(h.click(old_leaf).ops.is_empty());
@@ -6011,7 +6190,7 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     let tree = h.host.build_accessibility_tree();
     assert!(row(&tree, &label).is_none() && row(&tree, &first).is_some());
     let child = h.host.active_menu_popup().unwrap();
-    assert!(h.host.menu_surface().unwrap().1.width <= h.viewport[0]);
+    assert!(h.host.menu_placement().unwrap().1.width <= h.viewport[0]);
     let back = child.items.last().unwrap();
     assert_eq!(back.icon.as_ref().map(|i| i.as_str()), Some("go-previous-symbolic"));
     let pt = center(back.rect);
@@ -6026,7 +6205,7 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     assert!(h.host.key_event(&escape, 11).popup_changed);
     assert_eq!(h.host.active_menu_popup().unwrap().id, generation);
     assert!(h.host.key_event(&escape, 12).popup_changed);
-    assert!(h.host.menu_surface().is_none());
+    assert!(h.host.menu_placement().is_none());
 }
 
 #[test]
@@ -6210,6 +6389,8 @@ fn tab_switch_within_group_unmounts_hidden_panel_and_retires_focus_popup_and_a11
     host.set_accessibility_active(true);
     host.update_snapshot(Arc::clone(&snap0), 0);
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
     let tree0 = host.build_accessibility_tree();
     let vis_node = tree0
         .nodes
@@ -6238,6 +6419,17 @@ fn tab_switch_within_group_unmounts_hidden_panel_and_retires_focus_popup_and_a11
         }),
         "hidden Layers tab must be unmounted from scene hits"
     );
+    host.record_submitted_scene(2);
+    host.ack_scene_presented_retaining(2, 1);
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, blend, 21_000_000));
+    let menu = host.active_menu_popup().unwrap().id;
+    let stale = host.secondary_click_for_scene(ctk::SecondaryClickEvent {
+        source: ctk::PointerSource::Pen { tool_id: 4 }, pos: bc,
+        modifiers: KeyModifiers::default(), now_ns: 22_000_000,
+    }, 1, None);
+    assert!(!stale.consumed && !stale.popup_changed && stale.ops.is_empty());
+    assert_eq!(host.active_menu_popup().unwrap().id, menu);
+    assert!(host.close_menu_popup());
     let stale_click = host.apply_accessibility_action(
         accesskit::ActionRequest {
             action: accesskit::Action::Click,
@@ -6592,9 +6784,9 @@ fn opacity_slider_drag_shares_unchanged_mount_parts_and_skips_a11y_bindings_when
     let (_, owner, _, _) = host.latest_layout().hits.hit_test_owned(p0).expect("actual Layers opacity hit");
     assert_eq!(owner, layers_key);
     let pointer = |phase, pos, now_ns| ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, viewport, now_ns);
-    let down = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Down, p0, 10_000_000), 1);
+    let down = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Down, p0, 10_000_000), 1, None);
     assert!(down.needs_rebuild && host.has_pointer_capture(), "real opacity slider contact");
-    let movement = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Move, p1, 20_000_000), 1);
+    let movement = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Move, p1, 20_000_000), 1, None);
     assert!(movement.needs_rebuild && movement.ui_actions().next().is_some(), "slider motion must change its value");
     let _ = host.build_scene(viewport, 1.0, Some(true), 20_000_000);
     host.record_submitted_scene(2);
@@ -6620,7 +6812,7 @@ fn opacity_slider_drag_shares_unchanged_mount_parts_and_skips_a11y_bindings_when
     assert!(with_at.a11y_len(receipt.mount) > 0);
     assert!(!host.set_accessibility_active(false), "AT deactivation alone does not force a repaint");
     let revision = host.group_revision(layers_group).unwrap();
-    let motion = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Move, p0, 31_000_000), 2);
+    let motion = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Move, p0, 31_000_000), 2, None);
     assert!(motion.consumed && motion.needs_rebuild && motion.ui_actions().next().is_some(), "previously presented contact still drives the live slider: {:?}", motion.ops);
     let _ = host.build_scene(viewport, 1.0, Some(true), 31_000_000);
     assert!(host.group_revision(layers_group).unwrap() > revision, "motion rebuilds owning Layers group");
@@ -6936,13 +7128,13 @@ fn presented_layout_keeps_semantics_and_popup_anchor_on_the_prior_frame() {
     assert_eq!(host.active_menu_popup().unwrap().anchor_rect, blend);
     let a_bounds = ctk_scene::Rect::new(0., 0., a_view[0], a_view[1]);
     let b_bounds = ctk_scene::Rect::new(0., 0., b_view[0], b_view[1]);
-    let placed_a = host.menu_surface().unwrap().1;
+    let placed_a = host.menu_placement().unwrap().1;
     assert_eq!(placed_a, host.active_menu_popup().unwrap().placed_rect(a_bounds));
     assert_eq!(placed_a.intersect(a_bounds), placed_a);
     assert!(host.ack_scene_presented_retaining(2, 2), "presented resize must reflow open popup");
     let next = host.target_rect(TargetQuery::LayerBlend).expect("frame B blend");
     assert_ne!(next, blend, "both geometry reads must follow the presentation");
-    assert_eq!(host.menu_surface().unwrap().1, host.active_menu_popup().unwrap().placed_rect(b_bounds));
+    assert_eq!(host.menu_placement().unwrap().1, host.active_menu_popup().unwrap().placed_rect(b_bounds));
     let popup = host.native_popup_a11y().expect("applied popup receipt");
     let leaf = popup.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::MenuItem).unwrap().0;
     host.close_menu_popup();
@@ -6951,7 +7143,7 @@ fn presented_layout_keeps_semantics_and_popup_anchor_on_the_prior_frame() {
     let (_, shown) = read(&host);
     assert_ne!(shown.bounds(), old.bounds());
     let pos = [blend.x + blend.width * 0.5, blend.y + blend.height * 0.5];
-    let stale = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pos, a_view, 3_000_000), 1);
+    let stale = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pos, a_view, 3_000_000), 1, None);
     assert!(!stale.consumed && stale.ui_actions().next().is_none() && !host.has_pointer_capture());
 }
 
@@ -6980,7 +7172,7 @@ fn retired_scene_seq_does_not_fall_through_to_latest_part_table() {
 
     let stale_down = host.dispatch_pointer_for_scene(
         ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pt, viewport, 2_000_000),
-        1,
+        1, None,
     );
     assert!(!stale_down.consumed && stale_down.ui_actions().next().is_none() && !host.has_pointer_capture());
 }
@@ -7392,7 +7584,7 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
         },
         630_000_000,
     );
-    assert!(enter.consumed && !host.is_renaming_layer() && !host.ime_state().enabled);
+    assert!(enter.consumed && host.layer_rename_text().is_none() && !host.ime_state().enabled);
     assert!(enter.ui_actions().any(|a| matches!(
         a,
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "背景"
@@ -7464,7 +7656,7 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
         },
         790_000_000,
     );
-    assert!(esc.consumed && !host.is_renaming_layer() && !host.ime_state().enabled);
+    assert!(esc.consumed && host.layer_rename_text().is_none() && !host.ime_state().enabled);
     assert!(esc.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::CancelRename })));
     for act in esc.into_ui_actions() {
         let _ = session.dispatch(act).unwrap();
@@ -7936,9 +8128,9 @@ fn p6_layers_more_opens_the_selected_mask_context_not_application_menu() {
     host.build_scene([1220., 800.], 1.0, Some(true), 500_000);
     host.record_submitted_scene(2);
     let point = [x + w * 0.5, y + h * 0.5];
-    let down = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, point, viewport, 1_000_000), 1);
+    let down = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, point, viewport, 1_000_000), 1, None);
     assert!(down.ui_actions().next().is_none());
-    let up = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, point, viewport, 2_000_000), 1);
+    let up = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, point, viewport, 2_000_000), 1, None);
     let request = up.into_ui_actions().find(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == id && target.mask)).expect("mask context request");
     let change = session.dispatch(request).unwrap();
     let snap = Arc::new(initial.publish_session(&mut session, change, host.next_action_seq()));
@@ -8034,10 +8226,52 @@ fn p6_gradient_journey(panel: Panel) {
     a11y_action(&mut host, accesskit::Action::Focus, *bar, None, now);
     let arrow = KeyPress { keysym: ctk::text_edit::KEYSYM_RIGHT, utf8: String::new(), modifiers: Default::default() };
     now += 1_000_000;
-    let out = host.key_event(&arrow, now);
-    assert!(out.ui_actions().eq([&target.edit_action(GradientEdit::step_stop(1, 1.), None)]));
+    let repeat = ctk::KeyRepeat::from_rate(20, 250).unwrap();
+    let out = host.key_press(&arrow, ctk::KeyPhase::Down(Some(repeat)), now);
+    assert!(out.ui_actions().eq([&target.edit_action(GradientEdit::step_stop(1, 1.), Some(ContactPhase::Down))]));
     apply(&mut host, &mut session, &mut snapshot, out, now);
-    assert!(p6_gradient_value(&session, panel).stops[1].position > after.stops[1].position);
+    assert!(host.tick_timers(now + 249_000_000).ui_actions().next().is_none());
+    for (shift, interval, steps) in [(false, 250_000_000, 1.), (true, 50_000_000, 10.)] {
+        now += interval;
+        host.update_key_modifiers(KeyModifiers { shift, ..Default::default() });
+        let out = host.tick_timers(now);
+        assert!(out.ui_actions().eq([&target.edit_action(GradientEdit::step_stop(1, steps), Some(ContactPhase::Move))]));
+        apply(&mut host, &mut session, &mut snapshot, out, now);
+    }
+    assert!(host.end_key(ctk::KeyEnd::Released(ctk::text_edit::KEYSYM_LEFT), now).ui_actions().next().is_none());
+    let out = host.end_key(ctk::KeyEnd::Released(arrow.keysym), now);
+    assert!(out.ui_actions().eq([&target.edit_action(GradientEdit::step_stop(1, 0.), Some(ContactPhase::Up))]));
+    apply(&mut host, &mut session, &mut snapshot, out, now);
+    let committed = p6_gradient_value(&session, panel);
+    assert!((committed.stops[1].position - after.stops[1].position - 0.12).abs() < 0.001);
+    assert!(host.tick_timers(now + 50_000_000).ui_actions().next().is_none());
+    for cancel_key in [ctk::text_edit::KEYSYM_ESCAPE, ctk::text_edit::KEYSYM_TAB] {
+        now += 100_000_000;
+        let out = host.key_event(&arrow, now);
+        apply(&mut host, &mut session, &mut snapshot, out, now);
+        let out = host.key_press(&arrow, ctk::KeyPhase::Repeat, now + 1);
+        assert!(out.ui_actions().eq([&target.edit_action(GradientEdit::step_stop(1, 1.), Some(ContactPhase::Move))]));
+        apply(&mut host, &mut session, &mut snapshot, out, now + 1);
+        let out = host.key_event(&KeyPress { keysym: cancel_key, ..arrow.clone() }, now + 1);
+        assert!(out.ui_actions().eq([&target.edit_action(GradientEdit::step_stop(1, 0.), Some(ContactPhase::Cancel))]));
+        apply(&mut host, &mut session, &mut snapshot, out, now + 1);
+        assert_eq!(p6_gradient_value(&session, panel), committed);
+        assert!(host.end_key(ctk::KeyEnd::Released(arrow.keysym), now + 2).ui_actions().next().is_none());
+        a11y_action(&mut host, accesskit::Action::Focus, *bar, None, now + 3);
+    }
+    if panel == Panel::Properties {
+        session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        assert_eq!(p6_gradient_value(&session, panel), after);
+        session.dispatch(UiAction::Invoke { command: CommandId::Redo }).unwrap();
+        assert_eq!(p6_gradient_value(&session, panel), committed);
+        snapshot = snap_from(&mut session, Some(&snapshot), host.next_action_seq());
+        host.update_snapshot(snapshot.clone(), now + 4);
+        host.build_scene(viewport, 1., Some(true), now + 4);
+        let tree = host.build_accessibility_tree();
+        let (stop, _) = tree.nodes.iter().find(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("gradient-stop-") && id.ends_with("-1"))).unwrap();
+        let out = a11y_click(&mut host, *stop, now + 5);
+        apply(&mut host, &mut session, &mut snapshot, out, now + 5);
+    }
     let tree = host.build_accessibility_tree();
     let (position, input) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::TextInput && n.author_id().is_some_and(|id| id.starts_with("gradient") && id.ends_with("-position"))).expect("shared gradient position input");
     assert!(input.supports_action(accesskit::Action::SetValue));
@@ -8108,6 +8342,35 @@ fn p6_gradient_journey(panel: Panel) {
     assert!(out.ui_actions().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Reset, .. } })));
     apply(&mut host, &mut session, &mut snapshot, out, now);
     assert_eq!(p6_gradient_value(&session, panel), original);
+    for end in [Some(ctk::text_edit::KEYSYM_DELETE), Some(ctk::text_edit::KEYSYM_BACKSPACE), None] {
+        for phase in [ContactPhase::Down, ContactPhase::Up] {
+            now += 1_000_000;
+            let out = host.pointer_event(phase, PointerButton::Primary, point(0.5), viewport, now);
+            apply(&mut host, &mut session, &mut snapshot, out, now);
+        }
+        let before_key = p6_gradient_value(&session, panel);
+        assert_eq!(before_key.stops.len(), 3);
+        let current = p6_gradient_control(&session, panel).gradient.unwrap().destination;
+        let out = host.key_press(&arrow, ctk::KeyPhase::Down(Some(repeat)), now + 1);
+        apply(&mut host, &mut session, &mut snapshot, out, now + 1);
+        let cancel = current.edit_action(GradientEdit::step_stop(1, 0.), Some(ContactPhase::Cancel));
+        if let Some(keysym) = end {
+            let out = host.key_event(&KeyPress { keysym, ..arrow.clone() }, now + 2);
+            assert!(out.ui_actions().eq([&cancel, &current.edit_action(GradientEdit::remove_stop(1), None)]));
+            apply(&mut host, &mut session, &mut snapshot, out, now + 2);
+            assert_eq!(p6_gradient_value(&session, panel).stops.len(), 2);
+        } else {
+            session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel, visible: false } }).unwrap();
+            snapshot = snap_from(&mut session, Some(&snapshot), host.next_action_seq());
+            host.update_snapshot(snapshot.clone(), now + 2);
+            let scene = host.build_scene(viewport, 1., Some(true), now + 2);
+            assert!(get_bar(&host).is_none(), "hidden panel must retire its gradient bar");
+            assert!(scene.actions.contains(&cancel), "retiring the focused gradient must cancel its edit");
+            for action in scene.actions { session.dispatch(action).unwrap(); }
+            assert_eq!(p6_gradient_value(&session, panel), before_key);
+        }
+        assert!(host.end_key(ctk::KeyEnd::Released(arrow.keysym), now + 3).ui_actions().next().is_none());
+    }
 }
 
 #[test]
@@ -8346,7 +8609,7 @@ fn mounted_color_drag_cannot_retarget_or_cancel_a_replacement_contact() {
     host.record_submitted_scene(2);
     assert!(host.hit_probe(&[world([0.4, 0.5])])[0].as_ref().is_some_and(|hit| hit.contains("ColorWheelStage")),
         "prior presented wheel remains physically hittable");
-    let old_down = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, world([0.4, 0.5]), viewport, 7), 1);
+    let old_down = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, world([0.4, 0.5]), viewport, 7), 1, None);
     assert!(old_down.ui_actions().next().is_none() && !host.has_pointer_capture(), "presented old slot cannot be rebound to a new model");
     host.ack_scene_presented(2);
     let before_replacement = session.state().display_colors().clone();
@@ -8387,4 +8650,152 @@ fn mounted_color_swatches_keep_native_default_cursor() {
             host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 2);
         }
     }
+}
+
+
+#[test]
+fn mounted_layer_swipe_reveals_every_action_and_closes_from_the_actual_tray() {
+    let viewport = [1600., 1000.];
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let snapshot = apply_host_measurements(&mut session, viewport, 1., 1);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(snapshot.clone(), 0);
+    let mut seq = 0;
+    let mut present = |host: &mut WorkspaceHost, t| {
+        host.build_scene(viewport, 1., Some(true), t);
+        seq += 1;
+        host.record_submitted_scene(seq);
+        host.ack_scene_presented(seq);
+    };
+    present(&mut host, 0);
+    let row = |host: &WorkspaceHost, id| host.latest_layout().hits.iter().find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+        Some((_, PanelPart::LayerRow { id: current, geometry, swipe, .. })) if current == id =>
+            Some((*rect, geometry.at_body(*rect).row, swipe)),
+        _ => None
+    });
+    let (id, (body, original, policy)) = snapshot.document.layers.iter().filter(|l| l.swipe_actions.len() == 3 && l.swipe_actions.iter().all(|a| a.enabled))
+        .find_map(|l| row(&host, l.id).map(|r| (l.id, r))).expect("mounted row with three enabled actions");
+    let start = [body.x + body.width * 0.5, body.y + body.height * 0.5];
+    let tray = |host: &WorkspaceHost| {
+        let mut result: Vec<_> = host.latest_layout().hits.iter().filter_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::LayerSwipeAction { id: current, action, .. })) if current == id => Some((*rect, action)),
+            _ => None,
+        }).collect();
+        result.sort_by(|(a, _), (b, _)| a.x.total_cmp(&b.x));
+        result
+    };
+    let open = |host: &mut WorkspaceHost, contact, t| {
+        assert!(host.touch_event(contact, ContactPhase::Down, start, viewport, t).consumed);
+        let end = [start[0] - 500., start[1]];
+        assert!(host.touch_event(contact, ContactPhase::Move, end, viewport, t + 1).needs_rebuild);
+        host.touch_event(contact, ContactPhase::Up, end, viewport, t + 2);
+    };
+    open(&mut host, 1, 1_000_000);
+    present(&mut host, 2_000_000);
+    let actions = tray(&host);
+    assert_eq!(actions.len(), 3, "all three real enabled actions must own mounted hits");
+    let width: f32 = actions.iter().map(|(r, _)| r.width).sum();
+    assert!((width - policy.reveal_width()).abs() < 0.01);
+    assert!((actions[0].0.x - (original.max_x() - width)).abs() < 0.01);
+    assert!((actions[2].0.max_x() - original.max_x()).abs() < 0.01);
+    let a = actions[0].0;
+    let point = [a.x + a.width * 0.5, a.y + a.height * 0.5];
+    host.touch_event(2, ContactPhase::Down, point, viewport, 3_000_000);
+    let close = [point[0] + 48., point[1]];
+    assert!(host.touch_event(2, ContactPhase::Move, close, viewport, 3_000_001).needs_rebuild);
+    let up = host.touch_event(2, ContactPhase::Up, close, viewport, 3_000_002);
+    assert!(up.ui_actions().next().is_none(), "closing the tray does not invoke its pressed action");
+    present(&mut host, 4_000_000);
+    assert!(tray(&host).is_empty());
+    assert_eq!(row(&host, id).unwrap().1, original);
+
+    open(&mut host, 3, 10_000_000);
+    present(&mut host, 11_000_000);
+    let (action_rect, action) = tray(&host).into_iter().find(|(_, a)| matches!(a,
+        UiAction::Layer { action: LayerAction::Duplicate { .. } })).unwrap();
+    let p = [action_rect.x + action_rect.width * 0.5, action_rect.y + action_rect.height * 0.5];
+    host.touch_event(4, ContactPhase::Down, p, viewport, 12_000_000);
+    let up = host.touch_event(4, ContactPhase::Up, p, viewport, 12_000_001);
+    assert!(up.ui_actions().any(|a| a == &action));
+    present(&mut host, 13_000_000);
+    assert!(tray(&host).is_empty(), "invoking an actual tray action closes its reveal");
+}
+
+#[test]
+fn mounted_layer_drop_preview_only_paints_the_current_owner_receipt() {
+    let viewport = [1600., 1000.];
+    let mut session = test_session();
+    for _ in 0..3 { session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap(); }
+    let snapshot = apply_host_measurements(&mut session, viewport, 1., 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snapshot.clone(), 0);
+    host.build_scene(viewport, 1., Some(true), 0);
+    let rows: Vec<_> = host.latest_layout().hits.iter().filter_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+        Some((_, PanelPart::LayerRow { id, geometry, .. })) => Some((id, geometry.at_body(*rect))),
+        _ => None,
+    }).collect();
+    let (source, geometry, target, other, destination, expected) = rows.iter().find_map(|(source, geometry)| {
+        if geometry.grip.is_none() || !snapshot.document.layers.iter().any(|l| l.id == *source && l.drag_from_handle) { return None; }
+        rows.iter().find_map(|(target, other)| {
+            if source == target || snapshot.document.layers.iter().any(|l| l.id == *target && l.paper.is_some()) { return None; }
+            let point = [other.thumb.x + other.thumb.width * 0.5, other.thumb.y + other.thumb.height * 0.5];
+            let fraction = (point[1] - other.row.y) / other.row.height;
+            let hint = session.layer_drop_preview(*source, *target, fraction, layer_ui::LayerDropSurface::Thumbnail)?;
+            matches!(hint.position, layer_ui::LayerDropPosition::Above | layer_ui::LayerDropPosition::Below)
+                .then_some((*source, *geometry, *target, *other, point, hint))
+        })
+    }).expect("mounted nonadjustment source with an authoritative valid thumbnail reorder");
+    let grip = geometry.grip.unwrap();
+    let start = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
+    let has_attach = |built: &crate::host::BuiltScene| built.scene.display_list.commands.iter().any(|cmd| match cmd {
+        DrawCmd::QuadSdf { rect, transform, fill, .. } =>
+            (fill[3] - 0.12).abs() < 0.001 && world_rect_of_cmd(&built.scene, *rect, *transform) == other.thumb,
+        _ => false,
+    });
+    assert!(host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, viewport, 1).consumed);
+    let out = host.pointer_event(ContactPhase::Move, PointerButton::Primary, destination, viewport, 2);
+    let Some(UiAction::LayerDropPreview { probe }) = out.into_ui_actions().find(|a| matches!(a, UiAction::LayerDropPreview { .. })) else { panic!("actual mounted owner preview request") };
+    assert_eq!((probe.source, probe.target, probe.surface), (source, target, layer_ui::LayerDropSurface::Thumbnail));
+    assert!(!has_attach(&host.build_scene(viewport, 1., Some(true), 2)), "no speculative Attach before owner receipt");
+    let nearby = [destination[0] + 1., destination[1]];
+    let stationary_band = host.pointer_event(ContactPhase::Move, PointerButton::Primary, nearby, viewport, 3);
+    assert!(!stationary_band.needs_rebuild && stationary_band.ui_actions().next().is_none());
+    let change = session.dispatch(UiAction::LayerDropPreview { probe: probe.clone() }).unwrap();
+    assert!(!change.needs_present());
+    let receipt = std::sync::Arc::new(snapshot.publish_session(&mut session, change, 1));
+    assert_eq!(receipt.layer_drop_receipt.as_ref().unwrap().hint, Some(expected));
+    host.update_snapshot(receipt.clone(), 4);
+    let painted = host.build_scene(viewport, 1., Some(true), 4);
+    assert!(!has_attach(&painted), "a nonadjustment thumbnail must never show Attach");
+    let hint_geometry = rows.iter().find(|(id, _)| *id == expected.target).unwrap().1.row;
+    let hint_y = if expected.position == layer_ui::LayerDropPosition::Above { hint_geometry.y } else { hint_geometry.max_y() - 2. };
+    let line = ctk_scene::Rect::new(hint_geometry.x, hint_y, hint_geometry.width, 2.);
+    let has_line = |built: &crate::host::BuiltScene| built.scene.display_list.commands.iter().any(|cmd| match cmd {
+        DrawCmd::QuadSdf { rect, transform, .. } => world_rect_of_cmd(&built.scene, *rect, *transform) == line,
+        _ => false,
+    });
+    assert!(has_line(&painted), "the real accepted owner line is painted");
+
+    host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, destination, viewport, 5);
+    host.build_scene(viewport, 1., Some(true), 5);
+    host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, viewport, 6);
+    let next = host.pointer_event(ContactPhase::Move, PointerButton::Primary, destination, viewport, 7);
+    let Some(UiAction::LayerDropPreview { probe: next }) = next.into_ui_actions().find(|a| matches!(a, UiAction::LayerDropPreview { .. })) else { panic!("replacement contact request") };
+    assert_ne!(probe.contact, next.contact);
+    host.update_snapshot(receipt, 8);
+    let stale = host.build_scene(viewport, 1., Some(true), 8);
+    assert!(!has_line(&stale) && !has_attach(&stale), "previous contact's receipt cannot paint the replacement drag");
+    let mut invalid = next.clone();
+    invalid.request += 1;
+    invalid.document_revision += 1;
+    let invalid_change = session.dispatch(UiAction::LayerDropPreview { probe: invalid.clone() }).unwrap();
+    let invalid_receipt = snapshot.publish_session(&mut session, invalid_change, 2);
+    assert_eq!(invalid_receipt.layer_drop_receipt.as_ref().unwrap().hint, None);
+    invalid.document_revision = next.document_revision;
+    invalid.workspace = Some("missing-workspace".into());
+    let invalid_change = session.dispatch(UiAction::LayerDropPreview { probe: invalid }).unwrap();
+    assert_eq!(snapshot.publish_session(&mut session, invalid_change, 3).layer_drop_receipt.as_ref().unwrap().hint, None);
+    host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, destination, viewport, 9);
 }
