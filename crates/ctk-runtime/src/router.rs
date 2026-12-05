@@ -278,8 +278,7 @@ impl InputRouter {
     }
 
     fn hit_ui_scene(&self, pos: [f32; 2]) -> Option<u64> {
-        let snap = self.shared.ui.presented_hits.load();
-        snap.regions.opaque_at(pos).then_some(snap.scene_seq)
+        self.shared.ui.pin_presented_scene_at(pos)
     }
 
     pub fn capture_pen_for_ui(&mut self, tool_id: u64) {

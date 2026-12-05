@@ -3,6 +3,7 @@ pub mod layers; pub mod navigator; pub mod palettes; pub mod proof; pub mod prop
 pub mod sizes; pub mod stats; pub mod tool_set; pub mod tool_settings; pub mod toolbar;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use accesskit::NodeId;
 use ctk::{
@@ -49,7 +50,12 @@ pub enum AppIntent {
     Ui(UiAction), Proof(ProofAction), Window(WindowCommand),
     SelectDrawingTab(String), CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool),
     OpenAppMenu { menu: ApplicationMenu, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
-    OpenLayerBlendMenu { layer_id: u64, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
+    OpenLayerBlendMenu {
+        document_id: Option<Arc<str>>,
+        layer_id: u64,
+        anchor: Rect,
+        opener: Option<(MountId, Option<NodeId>)>,
+    },
     CloseActivePopup,
 }
 
@@ -71,7 +77,8 @@ pub enum PanelPart {
     },
     ScrollArea { key: ScrollAreaKey, tx: TransformId, max_scroll_y: f32 },
     Scrollbar { key: ScrollAreaKey, track: Rect, content_height: f32, max_scroll_y: f32, tx: TransformId },
-    ToolbarTile { tile_id: u32, control: ToolbarControl }, LayerBlendButton { layer_id: u64 },
+    ToolbarTile { tile_id: u32, control: ToolbarControl },
+    LayerBlendButton { document_id: Option<Arc<str>>, layer_id: u64, node: NodeId },
     LayerRow {
         id: u64, tx: TransformId, row_offset_x: f32, row_width: f32,
         can_swipe_left: bool, right_swipe: Option<LayerAction>,

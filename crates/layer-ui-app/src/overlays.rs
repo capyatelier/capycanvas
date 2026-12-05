@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use accesskit::NodeId;
 use ctk::a11y::labeled_node;
 use ctk::{
@@ -233,7 +235,7 @@ fn default_menu_style() -> ctk::MenuStyle {
     });
     *STYLE
 }
-fn sync_popup_item_parts(state: &HostState, mount: Option<MountId>) {
+pub(crate) fn sync_popup_item_parts(state: &HostState, mount: Option<MountId>) {
     if let Some(mount) = mount.or_else(|| state.parts.popups_mount()) {
         state.parts.sync_popup_items(mount, state.popups.top_menu().map_or(0, |m| m.items.len()));
     }
@@ -293,7 +295,8 @@ pub(crate) fn is_blend_opener_valid(
         && tools.editing_layer.as_ref().is_some_and(|l| l.id == layer_id)
         && (!check_hits || state.hits.iter().any(|(_, h)| matches!(
             state.parts.panel_for_mount(opener_mount, *h),
-            Some(PanelPart::LayerBlendButton { layer_id: lid }) if lid == layer_id
+            Some(PanelPart::LayerBlendButton { document_id: part_doc, layer_id: lid, .. })
+                if lid == layer_id && part_doc.as_deref() == document_id
         )))
 }
 
@@ -336,18 +339,25 @@ pub(crate) fn open_app_menu_in(
     else { return false };
     open_context_menu(components, state, AppPopupKey::Application(menu), model, anchor, input_ns, opener, out)
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_blend_menu_in(
-    components: &mut Components<CapyComponent>, state: &mut HostState, layer_id: u64,
+    components: &mut Components<CapyComponent>, state: &mut HostState,
+    document_id: Option<Arc<str>>, layer_id: u64,
     anchor: Rect, input_ns: u64, opener: Option<(MountId, Option<NodeId>)>,
     out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
     let (Some(snap), Some((opener_mount, _))) = (state.snapshot.clone(), opener) else { return false };
-    let doc_id = active_document_id(&snap);
-    if !is_blend_opener_valid(state, components.mounts(), &snap, layer_id, opener_mount, doc_id.as_deref(), true) {
+    if !is_blend_opener_valid(
+        state, components.mounts(), &snap, layer_id, opener_mount, document_id.as_deref(), true,
+    ) {
         return false;
     }
     let Some(model) = snap.document.layer_tools.blend_menu.as_ref() else { return false };
-    let key = AppPopupKey::LayerBlend { document_id: doc_id, layer_id, opener_mount };
+    let key = AppPopupKey::LayerBlend {
+        document_id: document_id.map(|d| d.to_string()),
+        layer_id,
+        opener_mount,
+    };
     open_context_menu(components, state, key, model, anchor, input_ns, opener, out)
 }
 pub(crate) fn close_menu_in(

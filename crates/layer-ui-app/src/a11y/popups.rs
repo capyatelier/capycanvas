@@ -94,7 +94,7 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
         };
         if let Some(d) = disc { return Some(Update::intent(AppIntent::WorkspaceCloseRecovery(d))); }
     }
-    POPUP_A11Y_IDS.item_index(req.target_node).map(|idx| {
+    POPUP_A11Y_IDS.resolve_item(&ctx.state().popups, req.target_node, popup_item_author_id).map(|idx| {
         let opener = ctx.state().popups.opener();
         let mut upd = ctx.state_mut().popups.activate_menu_item(idx, AppIntent::Ui);
         if ctx.state().popups.top_menu().is_none() {

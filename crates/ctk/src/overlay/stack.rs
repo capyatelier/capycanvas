@@ -3,7 +3,7 @@ use std::hash::Hash;
 use accesskit::{Node, NodeId, Role};
 use ctk_scene::{IconId, Rect, SceneTransaction, Size, TextMeasureRequest, TextStyle};
 
-use crate::a11y::{FocusPriority, TreeBuilder, ak_rect, index_in_range, set_click_enabled, toggled};
+use crate::a11y::{FocusPriority, TreeBuilder, ak_rect, keyed_node, set_click_enabled, toggled};
 use crate::mount::{MountId, MountRegistry};
 use crate::overlay::menu::MenuPopup;
 use crate::overlay::tooltip::TooltipPopup;
@@ -740,8 +740,26 @@ pub struct PopupA11yIds {
 }
 
 impl PopupA11yIds {
-    pub fn item_index(self, node: NodeId) -> Option<usize> {
-        index_in_range(node, self.item_base, 512)
+    pub fn item_node_id<A>(
+        self,
+        generation: u64,
+        item: &PopupItemLayout<A>,
+        author_id: &str,
+    ) -> NodeId {
+        keyed_node(self.item_base, (generation, item.index, author_id))
+    }
+
+    pub fn resolve_item<M, A>(
+        self,
+        stack: &PopupStack<M, A>,
+        node: NodeId,
+        item_author_id: impl Fn(&PopupItemLayout<A>) -> String,
+    ) -> Option<usize> {
+        let popup = stack.top_menu()?;
+        popup.items.iter().find_map(|item| {
+            let author_id = item_author_id(item);
+            (self.item_node_id(popup.id, item, &author_id) == node).then_some(item.index)
+        })
     }
 
     pub fn emit<M, A, K: Copy + Eq + Hash>(
@@ -754,11 +772,14 @@ impl PopupA11yIds {
         let vp_rect = Rect::new(0.0, 0.0, viewport[0], viewport[1]);
         if let Some(popup) = stack.top_menu() {
             let mut item_ids = Vec::with_capacity(popup.items.len());
+            let mut focused_item_id = None;
+            let highlighted = stack.highlighted_item();
             for item in &popup.items {
-                let iid = NodeId(self.item_base + item.index as u64);
+                let author_id = item_author_id(item);
+                let iid = self.item_node_id(popup.id, item, &author_id);
                 let role = if item.heading { Role::Heading } else { Role::MenuItem };
                 let mut node = Node::new(role);
-                node.set_author_id(item_author_id(item));
+                node.set_author_id(author_id);
                 node.set_label(item.label.as_str());
                 node.set_bounds(ak_rect(item.rect));
                 if !item.heading {
@@ -769,6 +790,9 @@ impl PopupA11yIds {
                 }
                 if tree.push_node(iid, node) {
                     item_ids.push(iid);
+                    if highlighted == Some(item.index) {
+                        focused_item_id = Some(iid);
+                    }
                 }
             }
             let title = match &popup.kind {
@@ -781,9 +805,7 @@ impl PopupA11yIds {
             menu.set_expanded(true);
             menu.set_children(item_ids);
             tree.push_child(self.root, self.menu, menu);
-            let focus_node = stack
-                .highlighted_item()
-                .map_or(self.menu, |idx| NodeId(self.item_base + idx as u64));
+            let focus_node = focused_item_id.unwrap_or(self.menu);
             tree.request_focus(FocusPriority::POPUP, focus_node);
         }
         if let Some(tip) = stack.tooltip()

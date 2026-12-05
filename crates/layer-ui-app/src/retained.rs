@@ -76,7 +76,9 @@ impl StateGenerations {
         if !Arc::ptr_eq(&prev.document, &next.document) {
             any = true;
             add(!Arc::ptr_eq(&prev.document.layers, &next.document.layers)
-                || prev.document.layer_tools != next.document.layer_tools, PanelDeps::DOCUMENT_LAYERS);
+                || prev.document.layer_tools != next.document.layer_tools
+                || crate::popup::active_document_id_str(prev) != crate::popup::active_document_id_str(next),
+                PanelDeps::DOCUMENT_LAYERS);
             add(prev.document.layer_properties != next.document.layer_properties, PanelDeps::DOCUMENT_PROPERTIES);
             if prev.document.tabs != next.document.tabs {
                 add(true, PanelDeps::DOCUMENT_TABS);

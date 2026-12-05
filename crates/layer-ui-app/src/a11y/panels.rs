@@ -94,11 +94,26 @@ pub(crate) fn action_panel(
             Some(action_update(UiAction::ActivateTile { panel, tile: tile_id }))
         }
         B::LayerBlend { layer_id, anchor, document_id } if req.action == Action::Click => {
-            if active_document_id_str(ctx.state().snapshot.as_deref()?) != document_id.as_deref() {
+            let Some(snap) = ctx.state().snapshot.as_deref() else { return Some(Update::ignored()) };
+            let tools = &snap.document.layer_tools;
+            let live = active_document_id_str(snap) == document_id.as_deref()
+                && tools.controls.blend
+                && tools.blend_menu.is_some()
+                && tools.editing_layer.as_ref().is_some_and(|l| l.id == layer_id)
+                && ctx.state().hits.iter().any(|(_, h)| matches!(
+                    ctx.state().parts.panel_for_mount(mount, *h),
+                    Some(crate::panels::PanelPart::LayerBlendButton {
+                        document_id: part_doc, layer_id: lid, ..
+                    }) if lid == layer_id && part_doc.as_deref() == document_id.as_deref()
+                ));
+            if !live {
                 return Some(Update::ignored());
             }
             Some(Update::intent(AppIntent::OpenLayerBlendMenu {
-                layer_id, anchor, opener: Some((mount, Some(req.target_node))),
+                document_id,
+                layer_id,
+                anchor,
+                opener: Some((mount, Some(req.target_node))),
             }).with_focus(req.target_node))
         }
         B::Layer { kind, document_id, layer_id } => {

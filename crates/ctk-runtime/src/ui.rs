@@ -499,6 +499,7 @@ enum DispatchedMsg<S, Q> {
         input_ns: u64,
         input_seq: u64,
         contact: Option<(DirectContact, PointerPhase)>,
+        pinned_scene_seq: Option<u64>,
     },
     Event {
         event: AppEvent<S, Q>,
@@ -513,6 +514,17 @@ impl<S, Q> DispatchedMsg<S, Q> {
             input_ns,
             input_seq: 0,
             contact: None,
+            pinned_scene_seq: None,
+        }
+    }
+
+    fn pinned_input(input: AppInput, input_ns: u64, scene_seq: u64) -> Self {
+        Self::Input {
+            input,
+            input_ns,
+            input_seq: 0,
+            contact: None,
+            pinned_scene_seq: (scene_seq != 0).then_some(scene_seq),
         }
     }
 
@@ -567,6 +579,7 @@ pub fn spawn_ui_thread<App: CtkApp>(
                 initialized: false,
                 scene_seq: 0,
                 last_presented_scene_seq: 0,
+                pending_presented_scene_seq: 0,
                 last_font_epoch: ctk::style::text_measure::font_epoch(),
                 active_direct_contact: None,
                 last_direct_gesture: None,
@@ -596,6 +609,7 @@ struct UiLoop<App: CtkApp> {
     initialized: bool,
     scene_seq: u64,
     last_presented_scene_seq: u64,
+    pending_presented_scene_seq: u64,
     last_font_epoch: u64,
     active_direct_contact: Option<DirectContact>,
     last_direct_gesture: Option<DirectGestureState>,
@@ -619,7 +633,7 @@ impl<App: CtkApp> UiLoop<App> {
     }
 
     fn sync_presented_scene(&mut self) {
-        let seq = self.shared.ui.presented_scene_seq();
+        let seq = self.shared.ui.safe_presented_seq(self.pending_presented_scene_seq);
         if seq != 0 && seq != self.last_presented_scene_seq {
             self.last_presented_scene_seq = seq;
             let _ = self.app.notify(AppEvent::ScenePresented { scene_seq: seq });
@@ -627,7 +641,6 @@ impl<App: CtkApp> UiLoop<App> {
     }
 
     fn process(&mut self, m: UiMsg<App::Snapshot, App::Query>) {
-        self.sync_presented_scene();
         let now = self.shared.now_ns();
         let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
         let dispatched = match m {
@@ -683,8 +696,8 @@ impl<App: CtkApp> UiLoop<App> {
                 DispatchedMsg::event(AppEvent::ScrollOffsetSync { key, offset_y })
             }
             UiMsg::ScenePresented { scene_seq } => {
-                self.last_presented_scene_seq = self.last_presented_scene_seq.max(scene_seq);
-                DispatchedMsg::event(AppEvent::ScenePresented { scene_seq })
+                self.pending_presented_scene_seq = self.pending_presented_scene_seq.max(scene_seq);
+                return;
             }
             UiMsg::CompositorSettled { scene_seq } => {
                 if scene_seq != 0 && (scene_seq != self.scene_seq || self.dirty.rebuild) {
@@ -727,6 +740,8 @@ impl<App: CtkApp> UiLoop<App> {
                     input_ns,
                     input_seq,
                     contact: Some((contact, phase)),
+                    pinned_scene_seq: (phase == PointerPhase::Down && scene_seq != 0)
+                        .then_some(scene_seq),
                 }
             }
             UiMsg::PointerSecondary {
@@ -737,7 +752,7 @@ impl<App: CtkApp> UiLoop<App> {
                 input_ns,
             } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
-                DispatchedMsg::input(
+                DispatchedMsg::pinned_input(
                     AppInput::PointerSecondary {
                         source,
                         pos,
@@ -747,6 +762,7 @@ impl<App: CtkApp> UiLoop<App> {
                         now_ns: now,
                     },
                     input_ns,
+                    scene_seq,
                 )
             }
             UiMsg::PointerHover { position_logical: pos, source, modifiers, input_ns } => {
@@ -822,6 +838,8 @@ impl<App: CtkApp> UiLoop<App> {
                     input_ns,
                     input_seq,
                     contact: Some((DirectContact::Touch(id), phase)),
+                    pinned_scene_seq: (phase == PointerPhase::Down && scene_seq != 0)
+                        .then_some(scene_seq),
                 }
             }
             UiMsg::Scroll {
@@ -837,12 +855,16 @@ impl<App: CtkApp> UiLoop<App> {
                     input_ns,
                     input_seq,
                     contact: None,
+                    pinned_scene_seq: None,
                 }
             }
         };
         match dispatched {
-            DispatchedMsg::Input { input, input_ns, input_seq, contact } => {
+            DispatchedMsg::Input { input, input_ns, input_seq, contact, pinned_scene_seq } => {
                 let out = self.app.handle_input(input);
+                if let Some(seq) = pinned_scene_seq {
+                    self.shared.ui.unpin_scene(seq);
+                }
                 if let Some((contact_id, phase)) = contact {
                     if phase == PointerPhase::Down
                         && out.consumed
@@ -948,6 +970,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
     }
 
     fn after_messages(&mut self) {
+        self.sync_presented_scene();
         for query in std::mem::take(&mut self.pending_custom) {
             let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
             let sc = self.scale.max(0.5) as f32;

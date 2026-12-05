@@ -278,17 +278,7 @@ impl WorkspaceHost {
         self.submitted_inputs.push_back(SubmittedInputSnapshot {
             scene_seq, hits: self.state.hits.clone(), parts: self.state.parts.clone(),
         });
-        while self.submitted_inputs.len() > 8 {
-            if let Some(pos) = self.submitted_inputs.iter().position(|s| {
-                s.scene_seq != self.presented_scene_seq
-                    && Some(s.scene_seq) != self.captured_input_seq
-                    && s.scene_seq != self.latest_submitted_seq
-            }) {
-                self.submitted_inputs.remove(pos);
-            } else {
-                break;
-            }
-        }
+        self.prune_submitted_inputs();
     }
 
     pub fn ack_scene_presented(&mut self, scene_seq: u64) {
@@ -301,14 +291,26 @@ impl WorkspaceHost {
     fn prune_submitted_inputs(&mut self) {
         let presented = self.presented_scene_seq;
         let captured = self.captured_input_seq;
-        self.submitted_inputs.retain(|s| s.scene_seq >= presented || Some(s.scene_seq) == captured);
+        self.submitted_inputs.retain(|s| {
+            s.scene_seq >= presented
+                || Some(s.scene_seq) == captured
+                || s.scene_seq == self.latest_submitted_seq
+        });
     }
 
-    fn with_input_snapshot<R>(&mut self, seq: Option<u64>, f: impl FnOnce(&mut Self) -> R) -> R {
-        let idx = seq
-            .filter(|&s| s != 0 && s != self.latest_submitted_seq)
-            .and_then(|s| self.submitted_inputs.iter().position(|entry| entry.scene_seq == s));
-        let Some(pos) = idx else { return f(self) };
+    fn with_input_snapshot<R>(
+        &mut self,
+        seq: Option<u64>,
+        fallback: R,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(target) = seq.filter(|&s| s != 0) else {
+            return f(self);
+        };
+        let Some(pos) = self.submitted_inputs.iter().position(|entry| entry.scene_seq == target)
+        else {
+            return fallback;
+        };
         let mut snap = self.submitted_inputs.remove(pos).expect("snapshot index");
         std::mem::swap(&mut self.state.shell.hits, &mut snap.hits);
         std::mem::swap(&mut self.state.parts, &mut snap.parts);
@@ -316,6 +318,12 @@ impl WorkspaceHost {
         std::mem::swap(&mut self.state.shell.hits, &mut snap.hits);
         std::mem::swap(&mut self.state.parts, &mut snap.parts);
         self.submitted_inputs.insert(pos, snap);
+        if self.state.popups.top_menu().is_some() {
+            crate::overlays::sync_popup_item_parts(
+                &self.state,
+                self.components.mounts().get(&ComponentKey::Popups),
+            );
+        }
         result
     }
 
@@ -731,13 +739,20 @@ impl WorkspaceHost {
         self.dispatch_pointer(PointerEvent::pen(tool_id, map_phase(phase), pos, vp, now_ns))
     }
     pub fn secondary_click_for_scene(&mut self, event: SecondaryClickEvent, scene_seq: u64) -> UiEventOutcome {
-        self.with_input_snapshot((scene_seq != 0).then_some(scene_seq), |h| h.secondary_click_with(event))
+        self.with_input_snapshot(
+            (scene_seq != 0).then_some(scene_seq),
+            UiEventOutcome::default(),
+            |h| h.secondary_click_with(event),
+        )
     }
     pub fn dispatch_pointer_for_scene(&mut self, event: PointerEvent, scene_seq: u64) -> UiEventOutcome {
         let is_down = event.phase == PointerPhase::Down;
+        let had_capture = self.components.has_capture();
         let target_seq = if is_down { (scene_seq != 0).then_some(scene_seq) } else { self.captured_input_seq };
-        let out = self.with_input_snapshot(target_seq, |host| host.dispatch_pointer(event));
-        if is_down && self.components.has_capture() {
+        let out = self.with_input_snapshot(target_seq, UiEventOutcome::default(), |host| {
+            host.dispatch_pointer(event)
+        });
+        if is_down && self.components.has_capture() && !had_capture {
             self.captured_input_seq = target_seq;
         } else if !self.components.has_capture() {
             self.captured_input_seq = None;
@@ -763,12 +778,18 @@ impl WorkspaceHost {
                         {
                             let op = Some((routed.target.mount, Some(menu_node_id(menu))));
                             open_app_menu_in(components, state, menu, *r, ev.now_ns, op, out);
-                        } else if let Some((_, PanelPart::LayerBlendButton { layer_id })) =
+                        } else if let Some((_, PanelPart::LayerBlendButton { document_id, layer_id, node })) =
                             state.parts.panel(routed.target)
-                            && !matches!(prev, AppPopupKey::LayerBlend { layer_id: p, .. } if p == layer_id)
+                            && !matches!(
+                                &prev,
+                                AppPopupKey::LayerBlend { document_id: prev_doc, layer_id: p, opener_mount }
+                                    if *p == layer_id
+                                        && *opener_mount == routed.target.mount
+                                        && prev_doc.as_deref() == document_id.as_deref()
+                            )
                         {
-                            let op = Some((routed.target.mount, Some(a11y::LAYER_BLEND_NODE_ID)));
-                            open_blend_menu_in(components, state, layer_id, *r, ev.now_ns, op, out);
+                            let op = Some((routed.target.mount, Some(node)));
+                            open_blend_menu_in(components, state, document_id, layer_id, *r, ev.now_ns, op, out);
                         }
                     }
                     return true;
@@ -813,10 +834,10 @@ impl WorkspaceHost {
                             &mut self.components, &mut self.state, menu, anchor, now_ns, opener, &mut nested,
                         ) { self.merge_outcome(nested, now_ns, out); }
                     }
-                    AppIntent::OpenLayerBlendMenu { layer_id, anchor, opener } => {
+                    AppIntent::OpenLayerBlendMenu { document_id, layer_id, anchor, opener } => {
                         let mut nested = WindowOutcome::default();
                         if open_blend_menu_in(
-                            &mut self.components, &mut self.state, layer_id, anchor, now_ns, opener, &mut nested,
+                            &mut self.components, &mut self.state, document_id, layer_id, anchor, now_ns, opener, &mut nested,
                         ) { self.merge_outcome(nested, now_ns, out); }
                     }
                     AppIntent::CloseActivePopup => {

@@ -5738,3 +5738,201 @@ fn pen_admission_customization_snapshot_produces_zero_collapsed_column_damage() 
         "opening a column drawer must still dirty its collapsed column"
     );
 }
+
+#[test]
+fn stale_published_popup_a11y_node_after_layer_switch_and_reopen_emits_zero_action() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let snap_l3 = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let layer_3 = snap_l3.document.layer_tools.editing_layer.as_ref().unwrap().id;
+    let layer_1 = snap_l3.document.layers.iter().find(|l| l.id != layer_3).unwrap().id;
+
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(Arc::clone(&snap_l3), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let blend_rect = host.target_rect(TargetQuery::LayerBlend).expect("layer blend");
+    let bc = [blend_rect.x + blend_rect.width * 0.5, blend_rect.y + blend_rect.height * 0.5];
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, viewport, 1_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, bc, viewport, 1_500_000);
+    assert!(host.active_menu_popup().is_some());
+
+    let tree_l3 = host.build_accessibility_tree();
+    let old_multiply = tree_l3
+        .nodes
+        .iter()
+        .find_map(|(id, node)| {
+            (node.role() == accesskit::Role::MenuItem && node.author_id() == Some("menu-multiply"))
+                .then_some(*id)
+        })
+        .expect("published Multiply menu item on layer 3");
+
+    let _ = session
+        .dispatch(UiAction::Layer { action: LayerAction::Select { id: layer_1, mask: false } })
+        .unwrap();
+    let snap_l1 = snap_from(&mut session, Some(&snap_l3), 2);
+    assert_eq!(snap_l1.document.layer_tools.editing_layer.as_ref().unwrap().id, layer_1);
+    host.update_snapshot(Arc::clone(&snap_l1), 2_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    assert!(host.active_menu_popup().is_none());
+
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, viewport, 3_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, bc, viewport, 3_500_000);
+    assert!(host.active_menu_popup().is_some());
+
+    let tree_l1 = host.build_accessibility_tree();
+    let new_multiply = tree_l1
+        .nodes
+        .iter()
+        .find_map(|(id, node)| {
+            (node.role() == accesskit::Role::MenuItem && node.author_id() == Some("menu-multiply"))
+                .then_some(*id)
+        })
+        .expect("published Multiply menu item on layer 1");
+    assert_ne!(old_multiply, new_multiply, "reopened popup must allocate distinct generation-scoped item node IDs");
+
+    let stale_out = host.apply_accessibility_action(
+        accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: old_multiply,
+            data: None,
+        },
+        4_000_000,
+    );
+    assert!(stale_out.actions().is_empty(), "retired popup AT node must emit zero actions, got {:?}", stale_out.actions());
+    assert!(!stale_out.consumed);
+    assert!(host.active_menu_popup().is_some(), "retired popup AT click must leave live menu intact");
+
+    let live_out = host.apply_accessibility_action(
+        accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: new_multiply,
+            data: None,
+        },
+        5_000_000,
+    );
+    assert!(
+        live_out.actions().iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Blend { id, .. } } if *id == layer_1)),
+        "live popup AT node must emit blend action for layer 1, got {:?}",
+        live_out.actions()
+    );
+}
+
+#[test]
+fn held_blend_button_across_document_switch_sharing_layer_id_emits_zero_menu_open() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let base_snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let shared_layer_id = base_snap.document.layer_tools.editing_layer.as_ref().unwrap().id;
+
+    let with_doc_id = |src: &UiSnapshot, doc_id: &str| {
+        let mut s = src.clone();
+        let mut doc = (*s.document).clone();
+        if let Some(tab) = doc.tabs.first_mut() {
+            tab.id = doc_id.to_owned();
+            tab.active = true;
+        } else {
+            doc.tabs.push(layer_ui::DocumentTab {
+                id: doc_id.to_owned(),
+                title: doc_id.to_owned(),
+                active: true,
+                width: 1600,
+                height: 1000,
+            });
+        }
+        s.document = Arc::new(doc);
+        Arc::new(s)
+    };
+    let snap_a = with_doc_id(&base_snap, "doc-a");
+    let snap_b = with_doc_id(&base_snap, "doc-b");
+    assert_eq!(snap_b.document.layer_tools.editing_layer.as_ref().unwrap().id, shared_layer_id);
+
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(Arc::clone(&snap_a), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let blend_rect = host.target_rect(TargetQuery::LayerBlend).expect("layer blend");
+    let bc = [blend_rect.x + blend_rect.width * 0.5, blend_rect.y + blend_rect.height * 0.5];
+
+    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, viewport, 1_000_000);
+    assert!(down.consumed && host.has_pointer_capture());
+    assert!(host.active_menu_popup().is_none());
+
+    host.update_snapshot(Arc::clone(&snap_b), 2_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, bc, viewport, 3_000_000);
+    assert!(!up.popup_changed && host.active_menu_popup().is_none(), "Up after Doc A -> Doc B switch must not open Doc B's blend menu");
+    assert!(!host.has_pointer_capture());
+
+    host.update_snapshot(Arc::clone(&snap_a), 4_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 4_000_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, viewport, 5_000_000);
+    host.update_snapshot(Arc::clone(&snap_b), 6_000_000);
+    let up_no_rebuild = host.pointer_event(ContactPhase::Up, PointerButton::Primary, bc, viewport, 7_000_000);
+    assert!(!up_no_rebuild.popup_changed && host.active_menu_popup().is_none(), "Up before rebuild after Doc A -> Doc B switch must not open menu");
+
+    host.update_snapshot(Arc::clone(&snap_a), 8_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 8_000_000);
+    let tree_a = host.build_accessibility_tree();
+    let blend_a11y = tree_a
+        .nodes
+        .iter()
+        .find_map(|(id, n)| (n.author_id() == Some("layer-blend")).then_some(*id))
+        .expect("published blend button node");
+    host.set_focused_a11y_node_keyboard(Some(blend_a11y));
+    host.update_snapshot(Arc::clone(&snap_b), 9_000_000);
+    let kb_stale = host.key_event(
+        &KeyPress {
+            keysym: ctk::text_edit::KEYSYM_RETURN,
+            utf8: String::new(),
+            modifiers: KeyModifiers::default(),
+        },
+        10_000_000,
+    );
+    assert!(!kb_stale.popup_changed && host.active_menu_popup().is_none());
+    let at_stale = host.apply_accessibility_action(
+        accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: blend_a11y,
+            data: None,
+        },
+        11_000_000,
+    );
+    assert!(!at_stale.popup_changed && host.active_menu_popup().is_none());
+}
+
+#[test]
+fn retired_scene_seq_does_not_fall_through_to_latest_part_table() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let snap1 = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let layer_1 = snap1.document.layers[0].id;
+
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(Arc::clone(&snap1), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let row_rect = host.target_rect(TargetQuery::LayerRow(layer_1)).expect("layer row");
+    let pt = [row_rect.x + row_rect.width * 0.5, row_rect.y + row_rect.height * 0.5];
+
+    let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let snap2 = snap_from(&mut session, Some(&snap1), 2);
+    host.update_snapshot(Arc::clone(&snap2), 1_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
+    host.record_submitted_scene(2);
+    host.ack_scene_presented(2);
+
+    let stale_down = host.dispatch_pointer_for_scene(
+        ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pt, viewport, 2_000_000),
+        1,
+    );
+    assert!(!stale_down.consumed && stale_down.actions().is_empty() && !host.has_pointer_capture());
+}

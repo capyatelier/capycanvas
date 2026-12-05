@@ -309,6 +309,7 @@ pub struct PresentedHitSnapshot {
 
 pub struct UiOwned {
     pub(crate) presented_hits: ArcSwap<PresentedHitSnapshot>,
+    pub(crate) input_pins: Mutex<Vec<(u64, u32)>>,
     pub(crate) direct_gesture: ArcSwap<Option<DirectGestureState>>,
     pub(crate) direct_scrolls: Mutex<DirectScrollState>,
 }
@@ -323,8 +324,49 @@ impl UiOwned {
     }
 
     pub fn publish_presented_hits_arc(&self, scene_seq: u64, regions: Arc<HitTestRegions>) {
+        let _guard = self.input_pins.lock().unwrap();
         self.presented_hits
             .store(Arc::new(PresentedHitSnapshot { scene_seq, regions }));
+    }
+
+    pub fn pin_presented_scene_at(&self, pos: [f32; 2]) -> Option<u64> {
+        let mut pins = self.input_pins.lock().unwrap();
+        let snap = self.presented_hits.load();
+        if !snap.regions.opaque_at(pos) {
+            return None;
+        }
+        let seq = snap.scene_seq;
+        if seq != 0 {
+            if let Some((_, count)) = pins.iter_mut().find(|(s, _)| *s == seq) {
+                *count = count.saturating_add(1);
+            } else {
+                pins.push((seq, 1));
+            }
+        }
+        Some(seq)
+    }
+
+    pub fn unpin_scene(&self, scene_seq: u64) {
+        if scene_seq == 0 {
+            return;
+        }
+        let mut pins = self.input_pins.lock().unwrap();
+        if let Some(pos) = pins.iter().position(|(s, _)| *s == scene_seq) {
+            if pins[pos].1 <= 1 {
+                pins.swap_remove(pos);
+            } else {
+                pins[pos].1 -= 1;
+            }
+        }
+    }
+
+    pub fn safe_presented_seq(&self, candidate_seq: u64) -> u64 {
+        let pins = self.input_pins.lock().unwrap();
+        let presented = candidate_seq.max(self.presented_hits.load().scene_seq);
+        match pins.iter().map(|(s, _)| *s).min() {
+            Some(min_pin) => presented.min(min_pin),
+            None => presented,
+        }
     }
 
     pub fn presented_hits(&self) -> arc_swap::Guard<Arc<PresentedHitSnapshot>> {
@@ -384,6 +426,7 @@ impl RuntimeCore {
             },
             ui: UiOwned {
                 presented_hits: ArcSwap::from_pointee(PresentedHitSnapshot::default()),
+                input_pins: Mutex::new(Vec::new()),
                 direct_gesture: ArcSwap::from_pointee(None),
                 direct_scrolls: Mutex::new(DirectScrollState::default()),
             },

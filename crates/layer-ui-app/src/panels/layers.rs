@@ -1,4 +1,4 @@
-use std::{cell::Cell, collections::HashMap, sync::Arc};
+use std::{cell::{Cell, RefCell}, collections::HashMap, sync::Arc};
 
 use accesskit::{Action, HasPopup, NodeId, Role};
 use ctk::a11y::{labeled_button, labeled_node};
@@ -57,11 +57,27 @@ struct LayerRowDrag {
     arbiter: GestureArbiter, drop_target: Option<(u64, f32)>,
 }
 
+#[derive(Clone, Debug)]
+struct BlendAnchor {
+    document_id: Option<Arc<str>>,
+    layer_id: u64,
+    node: NodeId,
+    rect: Rect,
+}
+
+struct PendingBlendPress {
+    document_id: Option<Arc<str>>,
+    layer_id: u64,
+    mount: MountId,
+    node: NodeId,
+    rect: Rect,
+}
+
 pub struct LayersPanel {
     pub(crate) sliders: AppSliderGroup, pub(crate) scroll: ScrollView<AppIntent>,
     row_drag: Option<LayerRowDrag>, swipe_offsets: HashMap<u64, f32>,
-    pending_blend_press: Option<(u64, MountId, NodeId, Rect)>,
-    blend_anchor: Cell<Option<(u64, NodeId, Rect)>>,
+    pending_blend_press: Option<PendingBlendPress>,
+    blend_anchor: RefCell<Option<BlendAnchor>>,
     rename_node: Cell<NodeId>,
     inline_rename: Option<(u64, InlineTextEditor)>,
     optimistic_rename_layer: Option<u64>, last_layer_click: DoubleClickTracker<u64>,
@@ -76,7 +92,7 @@ impl LayersPanel {
             sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_))),
             scroll: ScrollView::new(scroll_key),
             row_drag: None, swipe_offsets: HashMap::new(), pending_blend_press: None,
-            blend_anchor: Cell::new(None), rename_node: Cell::new(LAYER_RENAME_NODE_ID),
+            blend_anchor: RefCell::new(None), rename_node: Cell::new(LAYER_RENAME_NODE_ID),
             inline_rename: None, optimistic_rename_layer: None,
             last_layer_click: DoubleClickTracker::new(),
             rename_box: Cell::new(None), last_scale: 1.0, revision: 0,
@@ -175,15 +191,23 @@ impl LayersPanel {
         if let Some(u) = handle_scrollbar_pointer(&mut self.scroll, event, part) { return u; }
         match event.phase {
             PointerPhase::Down => match part {
-                Some(PanelPart::LayerBlendButton { layer_id }) => {
+                Some(PanelPart::LayerBlendButton { document_id, layer_id, node }) => {
                     let enabled = ctx.snapshot.is_some_and(|s| {
                         let t = &s.document.layer_tools;
-                        t.controls.blend && t.editing_layer.is_some() && t.blend_menu.is_some()
+                        active_document_id_str(s) == document_id.as_deref()
+                            && t.controls.blend
+                            && t.editing_layer.as_ref().is_some_and(|l| l.id == *layer_id)
+                            && t.blend_menu.is_some()
                     });
                     if !enabled { return Update::consumed(); }
-                    let blend_node = self.blend_anchor.get().map_or(LAYER_BLEND_NODE_ID, |(_, n, _)| n);
-                    self.pending_blend_press = Some((*layer_id, ctx.panel_mount, blend_node, hit_r));
-                    Update::consumed().with_capture().with_focus(blend_node)
+                    self.pending_blend_press = Some(PendingBlendPress {
+                        document_id: document_id.clone(),
+                        layer_id: *layer_id,
+                        mount: ctx.panel_mount,
+                        node: *node,
+                        rect: hit_r,
+                    });
+                    Update::consumed().with_capture().with_focus(*node)
                 }
                 Some(PanelPart::LayerRenameInput { .. }) => Update::consumed().with_focus(self.rename_node.get()),
                 Some(PanelPart::LayerRow {
@@ -261,11 +285,17 @@ impl LayersPanel {
                 resp
             }
             PointerPhase::Up => {
-                if let Some((layer_id, mount, blend_node, anchor)) = self.pending_blend_press.take() {
-                    return if anchor.contains(event.pos) {
+                if let Some(press) = self.pending_blend_press.take() {
+                    let same_doc = ctx.snapshot.is_some_and(|s| {
+                        active_document_id_str(s) == press.document_id.as_deref()
+                    });
+                    return if same_doc && press.rect.contains(event.pos) {
                         Update::intent(AppIntent::OpenLayerBlendMenu {
-                            layer_id, anchor, opener: Some((mount, Some(blend_node))),
-                        }).with_release().with_focus(blend_node)
+                            document_id: press.document_id,
+                            layer_id: press.layer_id,
+                            anchor: press.rect,
+                            opener: Some((press.mount, Some(press.node))),
+                        }).with_release().with_focus(press.node)
                     } else { Update::consumed().with_release() };
                 }
                 let Some(drag) = self.row_drag.take() else {
@@ -326,10 +356,21 @@ impl LayersPanel {
         if plain && matches!(
             key.keysym,
             ctk::text_edit::KEYSYM_RETURN | ctk::text_edit::KEYSYM_KP_ENTER | ctk::text_edit::KEYSYM_SPACE
-        ) && let Some((layer_id, blend_node, anchor)) = self.blend_anchor.get() && focused == Some(blend_node)
+        ) && let Some(anchor) = self.blend_anchor.borrow().clone() && focused == Some(anchor.node)
         {
+            let live = ctx.snapshot.is_some_and(|s| {
+                let t = &s.document.layer_tools;
+                active_document_id_str(s) == anchor.document_id.as_deref()
+                    && t.controls.blend
+                    && t.blend_menu.is_some()
+                    && t.editing_layer.as_ref().is_some_and(|l| l.id == anchor.layer_id)
+            });
+            if !live { return Update::ignored(); }
             return Update::intent(AppIntent::OpenLayerBlendMenu {
-                layer_id, anchor, opener: Some((ctx.panel_mount, Some(blend_node))),
+                document_id: anchor.document_id,
+                layer_id: anchor.layer_id,
+                anchor: anchor.rect,
+                opener: Some((ctx.panel_mount, Some(anchor.node))),
             });
         }
         Update::ignored()
@@ -387,7 +428,7 @@ impl PanelModule for LayersPanel {
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         self.rename_node.set(ctx.scoped_node(LAYER_RENAME_NODE_ID));
-        self.blend_anchor.set(None);
+        *self.blend_anchor.borrow_mut() = None;
         let rename_geom = self.inline_rename.as_ref().map(|(id, e)| (*id, e.paint_geometry()));
         let state = LayersPaintState {
             thumbnails: &ctx.shared.layer_thumbnails, swipe_offsets: &self.swipe_offsets,
@@ -427,7 +468,7 @@ impl PanelModule for LayersPanel {
 struct LayersPaintState<'a> {
     thumbnails: &'a HashMap<(u64, bool), (u64, u64)>, swipe_offsets: &'a HashMap<u64, f32>,
     drop_hint: Option<(u64, f32)>, inline_rename: Option<(u64, &'a InlineEditorGeometry)>,
-    blend_anchor: &'a Cell<Option<(u64, NodeId, Rect)>>,
+    blend_anchor: &'a RefCell<Option<BlendAnchor>>,
 }
 
 fn layer_icon(ctx: &mut PanelContentContext<'_>, rect: Rect, icon: &'static str, tone: LayerIconTone) {
@@ -455,7 +496,7 @@ fn paint_layers_content(
 ) -> Option<Rect> {
     let (snapshot, m) = (ctx.snapshot, ctx.theme.metrics);
     let doc_id_str = active_document_id_str(snapshot);
-    let doc_id_arc: Option<Arc<str>> = ctx.declares_a11y().then(|| doc_id_str.map(Arc::<str>::from)).flatten();
+    let doc_id_arc: Option<Arc<str>> = doc_id_str.map(Arc::<str>::from);
     let (sp, pad) = (m.spacing, m.spacing.pad_compact);
     let header_r = place(body, Span::inset(pad, HEADER_MIN_WIDTH), Span::start(pad, HEADER_HEIGHT));
     paint_layers_header(ctx, header_r, state.blend_anchor, doc_id_arc.as_ref());
@@ -527,7 +568,7 @@ fn paint_layers_content(
 }
 
 fn paint_layers_header(
-    ctx: &mut PanelContentContext<'_>, rect: Rect, blend_anchor: &Cell<Option<(u64, NodeId, Rect)>>,
+    ctx: &mut PanelContentContext<'_>, rect: Rect, blend_anchor: &RefCell<Option<BlendAnchor>>,
     doc_id: Option<&Arc<str>>,
 ) {
     let (snapshot, m) = (ctx.snapshot, ctx.theme.metrics);
@@ -543,7 +584,11 @@ fn paint_layers_header(
     let blend_label = ed.map_or_else(|| fb.as_deref().unwrap_or_default(), |l| l.blend_label.as_str());
     let (layer_id, opacity) = ed.map_or((0, 1.0), |l| (l.id, l.opacity));
     let blend_node = ctx.scoped_node(LAYER_BLEND_NODE_ID);
-    let blend_part = PanelPart::LayerBlendButton { layer_id };
+    let blend_part = PanelPart::LayerBlendButton {
+        document_id: doc_id.cloned(),
+        layer_id,
+        node: blend_node,
+    };
     let blend_enabled = controls.blend && ed.is_some() && tools.blend_menu.is_some();
     let blend_state = ctx.interaction_for(&blend_part, Some(blend_node))
         .with(Interaction::DISABLED, !blend_enabled);
@@ -564,7 +609,12 @@ fn paint_layers_header(
     let blend_cursor = if blend_enabled { CursorIcon::Pointer } else { CursorIcon::Default };
     if let Some(world_r) = ctx.push_part_cursor(blend_r, blend_cursor, blend_part) {
         if blend_enabled {
-            blend_anchor.set(Some((layer_id, blend_node, world_r)));
+            *blend_anchor.borrow_mut() = Some(BlendAnchor {
+                document_id: doc_id.cloned(),
+                layer_id,
+                node: blend_node,
+                rect: world_r,
+            });
             ctx.bind_a11y(blend_node, A11yBinding::LayerBlend {
                 layer_id, anchor: world_r, document_id: doc_id.cloned(),
             });
