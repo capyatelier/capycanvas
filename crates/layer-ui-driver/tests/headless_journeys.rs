@@ -32,6 +32,78 @@ fn rect_center(rect: [f32; 4]) -> [f32; 2] {
 }
 
 #[test]
+fn canvas_hover_outline_yields_to_chrome_and_touch_then_returns() {
+    use ctk_headless::{InputPhase, PenPhase, PenTool};
+
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900])).unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let settings = layer_ui::Settings {
+        finger_drawing: layer_ui::FingerDrawing::Off,
+        brush_outline: layer_ui::BrushOutline::Always,
+        ..Default::default()
+    };
+    app.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
+    app.dispatch(UiAction::SetBrushSize { value: 48. }).unwrap();
+    let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
+    let a = [(area[0] + area[2] * 0.45).round() as f32, (area[1] + area[3] * 0.5).round() as f32];
+    let b = [a[0]+80., a[1]];
+    let chrome = rect_center(app.target_rect(TargetQuery::Zen).unwrap());
+    assert!(app.blocks_canvas(chrome) && !app.blocks_canvas(a) && !app.blocks_canvas(b));
+    let before = app.readback_canvas().unwrap();
+    let shows = |point: [f32; 2], visible: bool| {
+        let (x, y) = (point[0] as u32, point[1] as u32);
+        headless.sync_shell();
+        wait_until(Duration::from_secs(2), || {
+            headless.advance_ms(16);
+            let image = app.readback_canvas().unwrap();
+            let changed = (y-32..=y+32).flat_map(|py| (x-32..=x+32).map(move |px| (px,py)))
+                .filter(|&(px,py)| {
+                    let i = (py * image.stride + px * 4) as usize;
+                    image.bytes[i..i+3].iter().zip(&before.bytes[i..i+3]).any(|(a,b)| a.abs_diff(*b)>40)
+                }).count();
+            if visible { changed >= 14 } else { changed == 0 }
+        })
+    };
+    let mut failures = Vec::new();
+    for pen in [false,true] {
+        let hover = |point| if pen {
+            headless.inject(HeadlessEvent::Pen { phase: PenPhase::Hover, position_logical: point,
+                pressure: 0., tilt_radians: [0.;2], twist_radians: 0., distance: 0., tool: PenTool::Pen });
+        } else { headless.pointer_move(point); };
+        hover(a);
+        assert!(shows(a,true), "initial canvas hover, pen={pen}");
+        hover(chrome);
+        if !shows(a,false) { failures.push((pen,"chrome")); }
+        hover(b);
+        assert!(shows(b,true) && shows(a,false), "canvas reentry, pen={pen}");
+        headless.inject(HeadlessEvent::Touch { slot: 2, phase: InputPhase::Down, position_logical: a });
+        if !shows(b,false) { failures.push((pen,"touch")); }
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        app.owner.send(layer_ui_owner::OwnerMsg::LocalWork(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        })));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        headless.inject(HeadlessEvent::Touch { slot: 2, phase: InputPhase::Up, position_logical: a });
+        hover(a);
+        headless.sync_shell();
+        resume_tx.send(()).unwrap();
+        assert!(shows(a,true), "missing reentered outline after touch, pen={pen}");
+        assert!(shows(b,false), "prior outline survives reentry after touch, pen={pen}");
+    }
+    headless.pointer_move(b);
+    assert!(shows(b, true));
+    headless.inject(HeadlessEvent::PenLeave);
+    assert!(shows(b, true), "late pen proximity loss erased the mouse outline");
+    headless.inject(HeadlessEvent::PointerLeave);
+    assert!(shows(b, false), "mouse departure retained its outline");
+    assert!(failures.is_empty(), "stale composed brush outline after {failures:?} (pen, destination)");
+    headless.close();
+}
+
+#[test]
 fn launch_initial_scene_and_offscreen_pixel_readback() {
     let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900]))
         .expect("launch headless app");

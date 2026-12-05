@@ -1110,7 +1110,7 @@ impl ShellBridge {
                         buttons: Vec::new(),
                     };
                     if let Some(sink) = &self.content_sink {
-                        sink.on_content_event(RoutedContentEvent::Pen(sample));
+                        self.router.deliver_content_pen(sample, sink.as_ref());
                     }
                 }
             }

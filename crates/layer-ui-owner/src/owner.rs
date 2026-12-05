@@ -129,7 +129,6 @@ pub enum ContinuousKey {
 #[derive(PartialEq, Eq, Hash)]
 pub enum CoalesceKey {
     Continuous(ContinuousKey),
-    PointerHover,
     Thumbnails,
 }
 
@@ -237,7 +236,7 @@ impl ModelMsg for OwnerMsg {
 
     fn route(&self) -> Route {
         match self {
-            OwnerMsg::Pen { .. } | OwnerMsg::Touch(_) => Route::Input,
+            OwnerMsg::Pen { .. } | OwnerMsg::Touch(_) | OwnerMsg::Pointer { .. } | OwnerMsg::PointerHover(_) => Route::Input,
             OwnerMsg::Shutdown => Route::Shutdown,
             _ => Route::Queued,
         }
@@ -254,7 +253,6 @@ impl ModelMsg for OwnerMsg {
                 ..
             } => Coalesce::MergeUntilOrdered(CoalesceKey::Continuous(ContinuousKey::ProofDial)),
             OwnerMsg::DispatchProofAsync { .. } => Coalesce::Ordered,
-            OwnerMsg::PointerHover(_) => Coalesce::MergeUntilBarrier(CoalesceKey::PointerHover),
             OwnerMsg::RequestThumbnails(_) => Coalesce::MergeUntilBarrier(CoalesceKey::Thumbnails),
             _ => Coalesce::Barrier,
         }
@@ -3329,17 +3327,18 @@ impl ModelApp for OwnerLoopState {
         let mut immediate_expedite = false;
         let was_active_stroke = self.rt.session.engine().has_active_stroke();
         let mut pen_down_arrived = false;
-        let (pen, touch): (Vec<_>, Vec<_>) =
-            batch.input.into_iter().partition(|msg| matches!(msg, OwnerMsg::Pen { .. }));
-        for msg in pen {
-            self.handle_pen_msg(msg, &mut pen_down_arrived, &mut immediate_expedite);
-        }
-        for msg in touch {
-            if let OwnerMsg::Touch(contact) = msg {
-                if contact.phase == ContactPhase::Down && !matches!(contact.route, ctk_runtime::router::ContentTouchRoute::ClaimedGesture(_)) {
-                    self.rt.focus_canvas_if_needed();
+        let mut input = batch.input.into_iter().peekable();
+        while let Some(msg) = input.next() {
+            match msg {
+                OwnerMsg::Pen { .. } => self.handle_pen_msg(msg, &mut pen_down_arrived, &mut immediate_expedite),
+                OwnerMsg::Touch(contact) => {
+                    if contact.phase == ContactPhase::Down && !matches!(contact.route, ctk_runtime::router::ContentTouchRoute::ClaimedGesture(_)) {
+                        self.rt.focus_canvas_if_needed();
+                    }
+                    self.rt.handle_touch(contact);
                 }
-                self.rt.handle_touch(contact);
+                OwnerMsg::PointerHover(_) if matches!(input.peek(), Some(OwnerMsg::PointerHover(_))) => {}
+                msg => self.handle_other_msg(msg, inbox, &mut immediate_expedite),
             }
         }
         for msg in batch.queued {

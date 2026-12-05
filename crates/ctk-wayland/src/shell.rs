@@ -3799,7 +3799,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                         }
                         if deliver_to_content {
                             if let Some(sink) = &state.content_sink {
-                                sink.on_content_event(RoutedContentEvent::Pen(sample));
+                                state.router.deliver_content_pen(sample, sink.as_ref());
                             }
                         } else {
                             if let Some(serial) = pen_secondary_serial
@@ -3849,7 +3849,10 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 }
                 if let Some(removed) = state.tablet.tools.remove(&tid) {
                     state.serials.clear_pen_down(removed.device_id);
-                    state.router.pen_removed(removed.device_id, monotonic_ns());
+                    let sink = state.content_sink.as_ref();
+                    state.router.pen_leave(removed.device_id, monotonic_ns(), |action| {
+                        let _ = dispatch_content_action(sink, action);
+                    });
                 }
                 tool.destroy();
             }

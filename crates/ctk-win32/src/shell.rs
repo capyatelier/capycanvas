@@ -1378,12 +1378,16 @@ impl ShellState {
                 self.pen_down_ids.remove(&pointer_id);
                 PenContactPhase::Cancel
             } else if is_last && msg == WM_POINTERLEAVE {
-                if was_down {
-                    self.pen_down_ids.remove(&pointer_id);
-                    PenContactPhase::Cancel
-                } else {
-                    PenContactPhase::Hover
+                if !was_down {
+                    self.pen_barrel_ids.remove(&pointer_id);
+                    self.router.pen_leave(device_id, ts, |action| actions.push(action));
+                    for action in actions.drain(..) {
+                        self.dispatch_router_action(action);
+                    }
+                    continue;
                 }
+                self.pen_down_ids.remove(&pointer_id);
+                PenContactPhase::Cancel
             } else if is_last && msg == WM_POINTERUP {
                 self.pen_down_ids.remove(&pointer_id);
                 PenContactPhase::Up
@@ -1482,7 +1486,7 @@ impl ShellState {
                     buttons,
                 };
                 if let Some(sink) = &self.content_sink {
-                    sink.on_content_event(RoutedContentEvent::Pen(sample));
+                    self.router.deliver_content_pen(sample, sink.as_ref());
                 }
             }
             if (is_last && matches!(msg, WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED)) || canceled {
@@ -1548,6 +1552,15 @@ impl ShellState {
         });
     }
 
+    fn route_popup_hover(&mut self, pos: [f32; 2]) -> bool {
+        if self.router.has_pointer_capture() { return false; }
+        let Some((popup, local)) = self.popup_hit(pos) else { return false };
+        self.route_input(RouterInput::PopupPointerMotion {
+            slot: popup.slot, generation: popup.generation, position_logical: local,
+        });
+        true
+    }
+
     fn handle_mouse_move(&mut self, lparam: LPARAM) {
         if !self.tracking_mouse_leave {
             let mut tme = TRACKMOUSEEVENT {
@@ -1565,14 +1578,7 @@ impl ShellState {
         let scale = self.scale.max(0.5) as f32;
         let modifiers = self.cached_modifiers;
         self.pointer_in_client = true;
-        if let Some((ps, local)) = self.popup_hit(pos_logical) {
-            self.route_input(RouterInput::PopupPointerMotion {
-                slot: ps.slot,
-                generation: ps.generation,
-                position_logical: local,
-            });
-            return;
-        }
+        if self.route_popup_hover(pos_logical) { return; }
         self.route_input(RouterInput::PointerMove {
             position_logical: pos_logical,
             scale,
@@ -1592,7 +1598,7 @@ impl ShellState {
                 unsafe { SetCapture(self.hwnd) };
             }
             self.mouse_buttons_down = self.mouse_buttons_down.saturating_add(1);
-            if let Some((ps, local)) = self.popup_hit(pos_logical) {
+            if !self.router.has_pointer_capture() && let Some((ps, local)) = self.popup_hit(pos_logical) {
                 self.route_input(RouterInput::PopupPointerClick {
                     slot: ps.slot,
                     generation: ps.generation,
@@ -1646,6 +1652,7 @@ impl ShellState {
                 return;
             }
         }
+        let released_capture = !pressed && self.router.has_pointer_capture();
         self.route_input(RouterInput::PointerButton {
             button,
             pressed,
@@ -1654,6 +1661,7 @@ impl ShellState {
             press_grant,
             time: InputTimestamp::same(now),
         });
+        if released_capture { self.route_popup_hover(pos_logical); }
     }
 
     fn handle_mouse_wheel(&mut self, horizontal: bool, wparam: WPARAM, lparam: LPARAM) {
