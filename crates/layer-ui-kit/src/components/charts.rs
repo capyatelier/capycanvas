@@ -449,7 +449,10 @@ impl PaletteCell<'_> {
         display: (f32, SdrRendition), state: Interaction,
     ) {
         let (color, selected) = match self {
-            Self::Expand { expanded } => return paint_flat_icon_button(ctx, theme, rect, self.icon().unwrap(), theme.metrics.icon.sm, state.with(Interaction::SELECTED, expanded)),
+            Self::Expand { expanded } => {
+                paint_flat_icon_button(ctx, theme, rect, self.icon().unwrap(), theme.metrics.icon.sm, state.with(Interaction::SELECTED, expanded));
+                return;
+            }
             Self::Add { .. } => return paint_palette_add_tile(ctx, theme, rect, state),
             Self::History { color, .. } => (Some(color), false),
             Self::Saved { value, selected, .. } => (Some(value.color), selected),
@@ -1561,11 +1564,12 @@ pub fn paint_flat_icon_button<T, O>(
     icon: &str,
     icon_size: f32,
     state: Interaction,
-) {
+) -> Rect {
     let ink = paint_flat_button_background(ctx, theme, rect, state);
-    ctx.declare(rect)
-        .icon_id(IconId::intern(icon), ink, Some(icon_size))
-        .finish();
+    let glyph = Rect::new(rect.x + ((rect.width - icon_size) * 0.5).floor(),
+        rect.y + ((rect.height - icon_size) * 0.5).floor(), icon_size, icon_size);
+    ctx.declare(glyph).icon_id(IconId::intern(icon), ink, None).finish();
+    glyph
 }
 
 pub fn paint_stats_plot_card<T, O>(

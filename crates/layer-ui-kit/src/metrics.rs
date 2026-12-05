@@ -56,9 +56,6 @@ pub mod filter_types {
 }
 
 pub mod header {
-    pub const WINDOW_CONTROL_ICON_SMALL: f32 = 16.0;
-    pub const WINDOW_CONTROL_ICON_MEDIUM: f32 = 20.0;
-    pub const WINDOW_CONTROL_ICON_LARGE: f32 = 24.0;
     pub const FALLBACK_MIN_WIDTH: f32 = 64.0;
     pub const WORKSPACE_ITEM_PAD: f32 = 18.0;
     pub const WORKSPACE_ITEM_MAX_WIDTH: f32 = 130.0;

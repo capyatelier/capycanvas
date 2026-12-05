@@ -1,8 +1,8 @@
 use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, focusable_node, labeled_tab, labeled_button, labeled_node};
 use ctk::glass::{ConcaveFillet, SignedGlass, backdrop_radii};
-use ctk::widget::tab_bar::{DockTabAllocation, TAB_FOOT_RADIUS, TAB_GRIP_ICON_SIZE, TabSlideTracker};
-use ctk::{Border, ButtonCatalog, DockTabBar, DockTabItem, GripDots, IconButton, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
+use ctk::widget::tab_bar::{DockGripIcon, DockTabAllocation, TAB_FOOT_RADIUS, TabSlideTracker};
+use ctk::{Border, ButtonCatalog, DockTabBar, DockTabItem, IconButton, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
 use ctk_scene::{
     ClipId, Color, CursorIcon, GlassMode, Radii, Rect, ShadowCutout, ShapeKind, TextAlign, TransformId,
 };
@@ -12,7 +12,7 @@ use crate::{CapyMetrics, metrics::drawer};
 use crate::components::controls::paint_text_styled;
 use crate::theme::{CapyButton, CapySurface, CapyTabBar, CapyTheme, bounds_to_rect};
 
-pub const TAB_GRIP_ICON: &str = "layer-grip-symbolic";
+const TAB_GRIP_ICON: DockGripIcon = DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: -2. };
 pub const TAB_GRIP_ALPHA: f32 = 0.65;
 
 pub fn tab_grip_color(theme: &CapyTheme) -> Color {
@@ -174,9 +174,6 @@ const STATUS_PILL_CORNER_RADIUS: f32 = 12.0 * 0.54;
 const STATUS_PILL_PAD_X: f32 = 10.0;
 const STATUS_PILL_PAD_Y: f32 = 3.0;
 const DROP_HINT_LINE_MAX_THICKNESS: f32 = 4.0;
-const ROTATED_GRIP_DOT_RADIUS: f32 = 1.0;
-const ROTATED_GRIP_OFFSETS_X: [f32; 3] = [-5.0, 0.0, 5.0];
-const ROTATED_GRIP_OFFSETS_Y: [f32; 2] = [-3.0, 3.0];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlassState {
@@ -766,31 +763,7 @@ pub fn collapsed_column_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &Capy
 }
 
 pub fn panel_grip<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, rotated: bool) {
-    if rect.is_empty() {
-        return;
-    }
-    let tint = theme.palette.text.with_alpha(TAB_GRIP_ALPHA);
-    if !rotated {
-        let sz = TAB_GRIP_ICON_SIZE.min(rect.width).min(rect.height);
-        let ir = Rect::new(rect.x + (rect.width - sz) * 0.5, rect.y + (rect.height - sz) * 0.5, sz, sz);
-        ctx.declare(ir).icon(TAB_GRIP_ICON, tint, Some(sz)).finish();
-        return;
-    }
-    let cx = rect.x + rect.width * 0.5;
-    let cy = rect.y + rect.height * 0.5;
-    let d = ROTATED_GRIP_DOT_RADIUS * 2.0;
-    for dx in ROTATED_GRIP_OFFSETS_X {
-        for dy in ROTATED_GRIP_OFFSETS_Y {
-            let dot = Rect::new(cx + dx - ROTATED_GRIP_DOT_RADIUS, cy + dy - ROTATED_GRIP_DOT_RADIUS, d, d);
-            ctx.declare(dot).shape(ShapeKind::Circle).radius(ROTATED_GRIP_DOT_RADIUS).fill(tint).finish();
-        }
-    }
-}
-
-pub fn grip_dots<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, horizontal: bool) {
-    let m = &theme.metrics;
-    let color = theme.palette.secondary_text.with_alpha(m.grip_dot_alpha);
-    GripDots::new(rect, horizontal, color, m.grip_dot_radius, m.grip_dot_spacing).paint(ctx);
+    TAB_GRIP_ICON.paint(ctx, rect, tab_grip_color(theme), rotated);
 }
 
 pub fn drop_hint_overlay<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
@@ -987,11 +960,9 @@ mod tests {
             DrawCmd::QuadSdf { rect, .. }
                 if (rect.width - 18.0).abs() < 0.01 && (rect.height - 1.0).abs() < 0.01
         )));
-        let dot_count = tile_cmds
-            .iter()
-            .filter(|c| matches!(**c, DrawCmd::QuadSdf { shape: ShapeKind::Circle, rect, .. } if (rect.width - 2.0).abs() < 0.01))
-            .count();
-        assert_eq!(dot_count, 6);
+        assert!(tile_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, rect, rotation, .. }
+            if icon.as_str() == TAB_GRIP_ICON.name && *rect == Rect::new(10., 50., 16., 16.)
+                && *rotation == ctk_scene::Rotation::degrees(90.))));
 
         let (_, hint_cmds) = capture([200.0, 200.0], |ctx| {
             drop_hint_overlay(ctx, &theme, Rect::new(10.0, 10.0, 120.0, 80.0));

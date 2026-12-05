@@ -210,6 +210,17 @@ impl Grid {
         )
     }
 
+    pub fn homogeneous_cell(&self, width: f32, index: usize) -> Rect {
+        let columns = self.cols as f32;
+        let column = (index % self.cols) as f32;
+        let available = width - self.gap[0] * (columns - 1.);
+        let minimum = (available / columns).floor().max(self.min_cell);
+        let remainder = (available - minimum * columns).max(0.);
+        Rect::new(column * (minimum + self.gap[0]) + remainder.min(column),
+            (index / self.cols) as f32 * (self.row_height + self.gap[1]),
+            minimum + (remainder - column).clamp(0., 1.), self.row_height)
+    }
+
     pub fn height(&self, count: usize) -> f32 {
         let rows = count.div_ceil(self.cols);
         rows as f32 * self.row_height + rows.saturating_sub(1) as f32 * self.gap[1]

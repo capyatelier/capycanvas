@@ -1208,6 +1208,34 @@ fn drawing_panel_fixture(preset: WorkspacePreset) -> (UiSession<DummyRenderer>, 
     (session, host, inventory)
 }
 
+#[test]
+fn mounted_navigator_uses_the_native_command_cells_and_grip_ink() {
+    use ctk_scene::Rect;
+    let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Illustrator);
+    for dark in [false, true] {
+        let (built, inventory) = host.build_scene_with_inventory([1440., 900.], 1., Some(dark), 0);
+        let panel = &inventory.panels["Navigator"];
+        let bounds = Rect::from_array(panel.rect);
+        assert_eq!(bounds.width, 242.);
+        let buttons: Vec<_> = panel.elements.iter().filter(|e| e.kind == ElementKind::Button).collect();
+        assert_eq!(buttons.len(), 6);
+        for ((element, command), (x, w)) in buttons.into_iter().zip(layer_ui::NAVIGATOR_COMMANDS).zip([
+            (8., 35.), (47., 35.), (86., 34.), (124., 34.), (162., 34.), (200., 34.)
+        ]) {
+            let button = Rect::new(bounds.x + x, bounds.max_y() - 34., w, 26.);
+            let icon = command.icon().unwrap();
+            assert_eq!(element.rect, button.to_array(), "{icon} button");
+            let glyph = Rect::new(button.x + ((w - 16.) * 0.5).floor(), button.y + 5., 16., 16.);
+            assert!(panel.elements.iter().any(|e| e.kind == ElementKind::Icon && e.text.as_deref() == Some(icon) && e.rect == glyph.to_array()), "{icon} inventory");
+            assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+                DrawCmd::Icon { icon: name, rect, transform, .. } if name.as_str() == icon && world_rect_of_cmd(&built.scene, *rect, *transform) == glyph)), "{icon} ink");
+        }
+        let grip = Rect::new(bounds.max_x() - 20., bounds.y + 10., 16., 16.);
+        assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+            DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == "layer-grip-symbolic" && world_rect_of_cmd(&built.scene, *rect, *transform) == grip)), "painted dock grip");
+    }
+}
+
 fn natural_text_width(text: &str, size: f32, weight: f32, tabular: bool) -> f32 {
     let style = ctk_scene::TextStyle::new(size).with_weight(weight).with_tabular_nums(tabular);
     ctk::with_shared_measurer(|m| m.measure(ctk_scene::TextMeasureRequest::new(text, style)).width).ceil()

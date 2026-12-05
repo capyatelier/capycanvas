@@ -16,7 +16,8 @@ use ctk_scene::{
 use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement, tab_drag_moves_window};
 
 use crate::components::surface::GlassState;
-use crate::metrics::header::{WORKSPACE_ITEM_MAX_WIDTH, WINDOW_CONTROL_ICON_SMALL, WINDOW_CONTROL_ICON_MEDIUM, WINDOW_CONTROL_ICON_LARGE};
+use crate::metrics::header::WORKSPACE_ITEM_MAX_WIDTH;
+use super::controls::ColorPair;
 #[cfg(test)]
 use crate::CAPY_METRICS;
 use crate::theme::{CapyButton, CapyMetrics, CapySurface, CapyTabBar, CapyTheme, rect_to_bounds};
@@ -37,12 +38,7 @@ pub fn window_control_labels(loc: &Localizer) -> WindowControlLabels<Arc<str>> {
     }
 }
 pub fn window_control_metrics(size: HeaderSize) -> WindowControlMetrics {
-    let icon_size = match size {
-        HeaderSize::Small => WINDOW_CONTROL_ICON_SMALL,
-        HeaderSize::Medium => WINDOW_CONTROL_ICON_MEDIUM,
-        HeaderSize::Large => WINDOW_CONTROL_ICON_LARGE,
-    };
-    WindowControlMetrics { tile: size.tile(), margin: size.item_gap(), icon_size, spacing: WINDOW_CONTROL_SPACING }
+    WindowControlMetrics { tile: size.tile(), margin: size.item_gap(), spacing: WINDOW_CONTROL_SPACING }
 }
 pub fn window_control_buttons(
     size: HeaderSize, viewport_width: f32, chrome: WindowChromeState,
@@ -383,7 +379,7 @@ pub fn paint_workspace_switcher<T, O>(
         if fill.0[3] > 0.0 || style.focus_ring.is_some() {
             ctx.declare(rect).radius(radius).fill(fill).focus_ring(style.focus_ring).finish();
         }
-        ctx.declare(rect).icon("layer-more-small-symbolic", style.icon_color.with_alpha(style.icon_color.0[3] * 0.7), Some(m.icon.sm)).finish();
+        ctx.declare(rect).icon("layer-more-small-symbolic", style.icon_color.with_alpha(style.icon_color.0[3] * 0.7), Some(m.icon.md)).finish();
     }
 }
 
@@ -697,9 +693,11 @@ pub fn paint_document_tabs<T, O>(
     else { paint_order(ctx); }
 }
 
+pub enum HeaderGlyph<'a> { Symbol(&'a str), Colors(ColorPair) }
+
 pub struct HeaderToolTileSpec<'a> {
     pub rect: Rect,
-    pub icon: &'a str,
+    pub glyph: HeaderGlyph<'a>,
     pub icon_size: f32,
     pub state: Interaction,
     pub drawer_open: bool,
@@ -739,9 +737,10 @@ pub fn paint_header_tool_tile<T, O>(
         c.text
     };
     let icon_sz = spec.icon_size.min(spec.rect.height - m.spacing.md).max(m.icon.sm);
-    ctx.declare(spec.rect)
-        .icon_id(ctk_scene::IconId::intern(spec.icon), tint, Some(icon_sz))
-        .finish();
+    match spec.glyph {
+        HeaderGlyph::Symbol(icon) => { ctx.declare(spec.rect).icon_id(ctk_scene::IconId::intern(icon), tint, Some(icon_sz)).finish(); }
+        HeaderGlyph::Colors(pair) => { pair.paint(ctx, theme, spec.rect, icon_sz, spec.state); }
+    }
     if spec.has_variants {
         let b = m.icon_variant_badge;
         let badge = Rect::new(spec.rect.max_x() - b - 4.0, spec.rect.max_y() - b - 4.0, b, b);
@@ -1369,11 +1368,49 @@ mod tests {
         }
     }
 
+    fn mounted_workspace_header(frame: &mounted::HeaderPaintFrame, model: HeaderModel<'_>, geometry: &HeaderGeometry,
+        active_workspace: Option<&str>) -> (Vec<DrawCmd>, Option<Rect>) {
+        let mut receipt = None;
+        let cmds = capture_cmds(frame.viewport, |out| {
+            let mount = out.mount_id(&1).unwrap();
+            let content = mounted::HeaderContent { geometry, model, drag: None, tools: &[], color_pair: None, active_workspace,
+                workspace_fallback: MessageId::WORKSPACE_WORKSPACES, workspace_ready: true, settings_open: false,
+                zen_mode: false, zen_icon: "capy-looking-up", drawer: None, zen_hidden: false, open_menu: None };
+            receipt = mounted::mount_header(out, 1, mount, frame, Some(content), glass()).1.workspace_switcher;
+        });
+        (cmds, receipt)
+    }
+
     #[test]
-    fn grouped_workspace_inventory_uses_the_painted_bar() {
-        let header = layer_ui::HeaderLayout::default();
+    fn sketch_header_paints_a_native_sized_options_glyph_in_the_workspace_ink() {
+        let header = layer_ui::HeaderLayout::painter_for_platform(layer_ui::Platform::Gtk);
         let loc = Localizer::shared(layer_ui::UiLanguage::English);
-        let model = HeaderModel { header: &header, loc: &loc, tabs: &[], workspaces: &[],
+        let workspaces = layer_ui::WorkspacePreset::ALL.map(|p| layer_ui::WorkspaceChoice { id: p.name().into(), name: p.name().into() });
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let model = HeaderModel { header: &header, loc: &loc, tabs: &[], workspaces: &workspaces,
+                platform: layer_ui::Platform::Gtk, insets: [0.; 3], fullscreen: false, editing: false, has_options: true };
+            let frame = mounted::HeaderPaintFrame { viewport: [1440., 900.], theme, chrome: Default::default(),
+                zen_effect: ctk_scene::EffectId::ROOT, want_inventory: true, system_status: Default::default(),
+                window_control_order: WindowControlOrder::from_decoration_layout(":close").unwrap() };
+            let geometry = model.resolve(frame.viewport[0], frame.chrome, &theme.metrics, None, frame.window_control_order);
+            let (cmds, well) = mounted_workspace_header(&frame, model, &geometry, Some("Sketch"));
+            let well = well.unwrap();
+            let (rect, tint) = cmds.iter().find_map(|cmd| match cmd {
+                DrawCmd::Icon { rect, icon, tint, .. } if icon.as_str() == "layer-more-small-symbolic"
+                    && well.contains([rect.x, rect.y]) => Some((*rect, *tint)),
+                _ => None,
+            }).expect("painted workspace options icon");
+            assert_eq!(tint, theme.palette.text.with_alpha(0.7).0);
+            assert_eq!(rect, Rect::new(well.max_x() - 23., 24., 16., 16.));
+        }
+    }
+
+    #[test]
+    fn grouped_workspace_inventory_reports_the_choice_well_inside_the_bar() {
+        let header = layer_ui::HeaderLayout::painter_for_platform(layer_ui::Platform::Gtk);
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let workspaces = [layer_ui::WorkspaceChoice { id: "Sketch".into(), name: "Sketch".into() }];
+        let model = HeaderModel { header: &header, loc: &loc, tabs: &[], workspaces: &workspaces,
             platform: layer_ui::Platform::Gtk, insets: [0.; 3], fullscreen: false, editing: false, has_options: false };
         let frame = mounted::HeaderPaintFrame {
             viewport: [1400., 800.], theme: CapyTheme::light_default(), chrome: Default::default(),
@@ -1385,17 +1422,12 @@ mod tests {
         let cell = crate::bounds_to_rect(geometry.items.iter().find(|i| i.id == item.id).unwrap().bounds);
         let bar = Rect::new(cell.x - 20., cell.y, cell.width + 20., cell.height);
         geometry.bars.push(layer_ui::HeaderBar { bounds: rect_to_bounds(bar), items: vec![item.id], overflow: None });
-        let mut receipt = None;
-        let cmds = capture_cmds(frame.viewport, |out| {
-            let mount = out.mount_id(&1).unwrap();
-            let content = mounted::HeaderContent { geometry: &geometry, model, drag: None, tools: &[], active_workspace: None,
-                workspace_fallback: MessageId::WORKSPACE_WORKSPACES, workspace_ready: true, settings_open: false,
-                zen_mode: false, zen_icon: "capy-looking-up", drawer: None, zen_hidden: false, open_menu: None };
-            receipt = mounted::mount_header(out, 1, mount, &frame, Some(content), glass()).1.workspace_switcher;
-        });
+        let (cmds, receipt) = mounted_workspace_header(&frame, model, &geometry, None);
         assert!(cmds.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { rect, .. } if *rect == bar)));
-        assert!(!cmds.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { rect, .. } if *rect == cell)));
-        assert_eq!(receipt, Some(bar));
+        let well = Rect::new(cell.x, 14., cell.width, 36.);
+        assert!(cmds.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { rect, radii, .. }
+            if *rect == well && *radii == Radii::uniform(18.))));
+        assert_eq!(receipt, Some(well));
     }
 
     #[test]

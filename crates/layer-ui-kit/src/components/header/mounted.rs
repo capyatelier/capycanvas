@@ -157,6 +157,7 @@ pub struct HeaderContent<'a> {
     pub zen_icon: &'static str,
     pub geometry: &'a HeaderGeometry,
     pub tools: &'a [layer_ui::HeaderItemView],
+    pub color_pair: Option<ColorPair>,
     pub drawer: Option<DrawerAnchor>,
     pub zen_hidden: bool,
     pub open_menu: Option<ApplicationMenu>,
@@ -213,7 +214,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
     let open_menu = content.open_menu;
     let paint_pill = |out: &mut PaintCtx<'_, LocalHit, O>, b: &mut Rect, cls: CapySurface, r: Rect, glass: GlassState| {
         *b = b.union(r); out.record_damage(r);
-        out.with_effect(f.zen_effect, |o| header_pill(o, theme, cls, r, pill_r, glass))
+        out.with_effect(f.zen_effect, |o| header_pill(o, theme, cls, r, pill_r.min(r.height * 0.5), glass))
     };
     let paint_zen = |out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, HeaderPart>, b: &mut Rect, ch: &mut Vec<NodeId>, r: Rect, glass: GlassState| {
         *b = b.union(r); out.record_damage(r);
@@ -231,14 +232,10 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             if !r.is_empty() { out.hit_unconditional(r, controls.hit(P::DragRegion)); }
         }
     }
-    let workspace = if f.want_inventory && !zen {
-        model.header.entries().find(|e| e.item == I::Workspaces).map(|entry| entry.id)
-    } else { None };
     for bar in &geom.bars {
         let r = bounds_to_rect(bar.bounds);
         if r.is_empty() { continue; }
-        let surface = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, r, glass);
-        if workspace.is_some_and(|id| bar.items.contains(&id)) { painted.workspace_switcher = surface; }
+        paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, r, glass);
     }
 
     for placed in &geom.items {
@@ -249,10 +246,13 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         if matches!(item, I::Clock | I::Battery) && !fullscreen && !editing { continue; }
         if (item == I::Clock && !editing && f.system_status.clock_text.is_none())
             || (item == I::Battery && !editing && f.system_status.battery.is_none()) { continue; }
-        if !matches!(item, I::Space) && !geom.bars.iter().any(|b| b.items.contains(&id)) {
-            let cls = if item == I::Workspaces { CapySurface::HeaderWorkspaces } else { CapySurface::HeaderBar };
-            let surface = paint_pill(out, &mut union_bounds, cls, rect, glass);
-            if workspace == Some(id) { painted.workspace_switcher = surface; }
+        if item == I::Workspaces && !geom.compact.contains(&id) {
+            let height = (m.control_height + 2. * m.spacing.pad_compact).min(rect.height);
+            let well = Rect::new(rect.x, rect.y + (rect.height - height) * 0.5, rect.width, height);
+            let surface = paint_pill(out, &mut union_bounds, CapySurface::HeaderWorkspaces, well, glass);
+            if f.want_inventory && !zen { painted.workspace_switcher = surface; }
+        } else if item != I::Space && !geom.bars.iter().any(|b| b.items.contains(&id)) {
+            paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect, glass);
         }
         out.with_effect(f.zen_effect, |out| match item {
             I::DocumentTitle => {
@@ -346,8 +346,11 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                     if view.is_some_and(|v| v.menu) { node.set_has_popup(HasPopup::Menu); }
                     node
                 }).with(Interaction::SELECTED, selected).with(Interaction::DISABLED, !enabled);
+                let glyph = if view.and_then(|v| v.resolved_control) == Some(layer_ui::ToolbarControl::Color) {
+                    content.color_pair.map_or(HeaderGlyph::Symbol(icon), HeaderGlyph::Colors)
+                } else { HeaderGlyph::Symbol(icon) };
                 paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                    rect, icon, icon_size: size.icon() as f32, state: st, drawer_open, has_variants,
+                    rect, glyph, icon_size: size.icon() as f32, state: st, drawer_open, has_variants,
                 });
             }
             I::Space | I::Capy => {}
@@ -363,7 +366,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let st = controls.bind_header(out, P::Overflow { zone }, rect, (!zen).then_some(true), ch, || popup_button(
             format!("header-overflow-{zone}"), layer_ui::HeaderZone::ALL[zone].overflow_label(loc).as_ref(), rect));
         out.with_effect(f.zen_effect, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-            rect, icon: HEADER_OVERFLOW_ICON, icon_size: size.icon() as f32, state: st, drawer_open: false, has_variants: false,
+            rect, glyph: HeaderGlyph::Symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_open: false, has_variants: false,
         }));
     }
     if geom.capy_item.is_none() {

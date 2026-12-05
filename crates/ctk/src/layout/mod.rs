@@ -81,6 +81,18 @@ mod tests {
     }
 
     #[test]
+    fn homogeneous_grid_gives_spare_pixels_to_the_first_columns() {
+        let grid = Grid::new(6, 26.).gap(4., 2.);
+        let cells = (0..6).map(|i| grid.homogeneous_cell(226., i));
+        assert_eq!(arrays(cells), [[0., 0., 35., 26.], [39., 0., 35., 26.], [78., 0., 34., 26.],
+            [116., 0., 34., 26.], [154., 0., 34., 26.], [192., 0., 34., 26.]]);
+        assert_eq!(grid.homogeneous_cell(226., 6), Rect::new(0., 28., 35., 26.));
+        assert_eq!(Grid::new(2, 26.).gap(3., 0.).homogeneous_cell(226., 1), Rect::new(115., 0., 111., 26.));
+        assert_eq!(Grid::new(2, 26.).homogeneous_cell(51.5, 1), Rect::new(26., 0., 25.5, 26.));
+        assert_eq!(grid.min_cell(16.).homogeneous_cell(10., 1), Rect::new(20., 0., 16., 26.));
+    }
+
+    #[test]
     fn grid_splits_two_columns_and_clamps_visible_rows() {
         let grid = Grid::new(2, 16.0);
         let cells = (0..2).map(|i| grid.cell(225.6, i).translate(94.4, 92.0));

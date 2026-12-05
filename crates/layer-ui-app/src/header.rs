@@ -152,12 +152,18 @@ impl HeaderComponent {
         let now_ns = drag.map_or(0, |_| inputs.read(|ctx| ctx.frame().now_ns));
         let tabs = inputs.read_ref(|ctx| ctx.frame().snapshot.map(|s| &s.document.tabs)).unwrap_or_default();
         let tools = inputs.read(|ctx| ctx.frame().snapshot.map(|s| s.header_items.clone()).unwrap_or_default());
+        let color_pair = if tools.iter().any(|v| v.resolved_control == Some(layer_ui::ToolbarControl::Color)) {
+            inputs.read(|ctx| {
+                let frame = ctx.frame();
+                frame.snapshot.map(|s| crate::panels::color::color_pair(s, frame.optimistic_sdr))
+            })
+        } else { None };
         let content = layout.as_deref().zip(settings.as_deref()).zip(geometry.as_ref()).map(|((layout, settings), geometry)| HeaderContent {
             drag: drag.map(|d| (d, now_ns)),
             model: header_model(layout, settings, &tabs,
                 inputs.read(|ctx| ctx.frame().snapshot.is_some_and(|s| s.customization.header_editing)),
                 inputs.read(|ctx| ctx.frame().snapshot.is_some_and(|s| s.workspace_switcher_options.is_some()))),
-            geometry, tools: &tools, active_workspace: layout.workspace_id.as_deref(), workspace_ready: layout.workspace_ready,
+            geometry, tools: &tools, color_pair, active_workspace: layout.workspace_id.as_deref(), workspace_ready: layout.workspace_ready,
             workspace_fallback: if layout.workspace.layout.panel_group(layer_ui::Panel::Histogram).is_some() { layer_ui::MessageId::WORKSPACE_BUILTIN_PHOTOGRAPHER }
                 else if layout.workspace.layout.panel_group(layer_ui::Panel::Navigator).is_some() { layer_ui::MessageId::WORKSPACE_BUILTIN_ILLUSTRATOR }
                 else { layer_ui::MessageId::WORKSPACE_BUILTIN_PAINTER },
@@ -413,6 +419,113 @@ mod tests {
         let _ = host.dispatch_pointer(down);
         let out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [start[0] + 12.0, start[1]], [1400.0, 800.0], 20_000));
         assert!(out.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(WindowCommand::StartMove(_)))));
+    }
+
+    const SKETCH_VIEWPORT: [f32; 2] = [1440., 900.];
+
+    fn sketch_header() -> (WorkspaceHost, UiSession<DummyRenderer>, UiSnapshot) {
+        use layer_ui::{ManagedWorkspace, WorkspaceChoice, WorkspacePreset};
+        let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Painter);
+        let layout = session.state().workspace.layout.clone();
+        let choices = WorkspacePreset::ALL.map(|p| WorkspaceChoice { id: p.name().into(), name: p.name().into() }).to_vec();
+        session.configure_workspace_manager(ManagedWorkspace {
+            id: "Sketch".into(), name: "Sketch".into(), baseline: layout, choices: choices.clone(), switcher: choices,
+        }).unwrap();
+        let snapshot = snapshot_of(&mut session);
+        let mut host = WorkspaceHost::new();
+        host.set_window_control_order(ctk::WindowControlOrder::from_decoration_layout(":close").unwrap());
+        host.update_snapshot(Arc::new(snapshot.clone()), 0);
+        (host, session, snapshot)
+    }
+
+    fn sketch_theme(snapshot: &UiSnapshot, dark: bool) -> layer_ui_kit::CapyTheme {
+        let theme = if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light };
+        layer_ui_kit::CapyTheme::from_palette(&snapshot.settings.palette_for(theme), dark)
+    }
+
+    #[test]
+    fn sketch_header_centres_the_outer_well_around_the_selected_workspace() {
+        let (mut host, _, snapshot) = sketch_header();
+        for dark in [false, true] {
+            let (frame, inventory) = host.build_scene_with_inventory(SKETCH_VIEWPORT, 1., Some(dark), 1);
+            let commands = &frame.scene.display_list.commands;
+            let well = Rect::from_array(inventory.header.workspace_switcher.unwrap());
+            assert!(commands.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { rect, .. } if *rect == well)));
+            let active = sketch_theme(&snapshot, dark).palette.switcher_selection_glass.0;
+            let pill = commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, fill, .. } if *fill == active && well.contains([rect.x + 1., rect.y + 1.]) => Some(*rect),
+                _ => None,
+            }).expect("painted active workspace");
+            assert_eq!((pill.y, pill.height), (19., 26.));
+            assert_eq!((well.y, well.height), (14., 36.));
+        }
+    }
+
+    #[test]
+    fn sketch_header_paints_the_close_glyph_inside_its_full_size_button() {
+        let (mut host, _, snapshot) = sketch_header();
+        for dark in [false, true] {
+            let frame = host.build_scene(SKETCH_VIEWPORT, 1., Some(dark), 1);
+            let tree = host.build_accessibility_tree();
+            let button = tree.nodes.iter().find(|(id, _)| *id == WINDOW_CLOSE_NODE_ID).unwrap().1.bounds();
+            assert_eq!(button, Some(ak_rect(Rect::new(1384., 8., 48., 48.))));
+            let (rect, tint) = frame.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                DrawCmd::Icon { rect, icon, tint, .. } if icon.as_str() == "window-close" => Some((*rect, *tint)),
+                _ => None,
+            }).expect("painted close glyph");
+            assert_eq!(tint, sketch_theme(&snapshot, dark).palette.text.0);
+            assert_eq!(rect, Rect::new(1400., 24., 16., 16.));
+        }
+    }
+
+    #[test]
+    fn sketch_header_repaints_foreground_and_background_in_front_slot_order() {
+        use layer_core::color::{RgbColor, RgbSpace};
+        use layer_ui::{ColorAction, ColorSlot};
+        let (mut host, mut session, mut snapshot) = sketch_header();
+        let item = snapshot.layout.workspace.layout.header.entries()
+            .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Color }).unwrap().id;
+        let geometry = resolve_header_geometry_with_order(&snapshot, SKETCH_VIEWPORT[0], WindowChromeState::default(),
+            &CAPY_METRICS, None, ctk::WindowControlOrder::from_decoration_layout(":close").unwrap());
+        let tile = bounds_to_rect(geometry.items.iter().find(|i| i.id == item).unwrap().bounds);
+        let colour = |rgba| RgbColor::new(RgbSpace::Srgb, rgba).unwrap();
+        let red = [1., 0., 0., 1.];
+        let blue = [0., 0., 1., 1.];
+        let green = [0., 1., 0., 1.];
+        let size = HeaderSize::Medium.icon() as f32;
+        let disk = |centre: f32, radius: f32| {
+            let offset = (tile.width - size) / 2. + (centre - radius) * size / 16.;
+            let diameter = radius * 2. * size / 16.;
+            Rect::new(tile.x + offset, tile.y + offset, diameter, diameter)
+        };
+        let (fg_rect, bg_rect) = (disk(6.75, 6.), disk(11., 4.25));
+        for dark in [false, true] {
+            let mut actions = |updates: &[ColorAction]| {
+                for action in updates {
+                    let change = session.dispatch(UiAction::Color { action: action.clone() }).unwrap();
+                    snapshot = snapshot.publish_session(&mut session, change, 0);
+                }
+                host.update_snapshot(Arc::new(snapshot.clone()), 10);
+                host.build_scene(SKETCH_VIEWPORT, 1., Some(dark), 10)
+            };
+            let set = |slot, rgb| ColorAction::SetSlot { slot, color: colour(rgb) };
+            let select = |slot| ColorAction::Select { slot };
+            let (front, back) = (ColorSlot::Foreground, ColorSlot::Background);
+            for (updates, expected) in [
+                (vec![set(front, red), set(back, blue), select(front)], [(bg_rect, blue), (fg_rect, red)]),
+                (vec![set(back, green), select(front)], [(bg_rect, green), (fg_rect, red)]),
+                (vec![select(back)], [(fg_rect, red), (bg_rect, green)]),
+                (vec![select(ColorSlot::Transparent)], [(fg_rect, red), (bg_rect, green)]),
+            ] {
+                let frame = actions(&updates);
+                let discs: Vec<_> = frame.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                    DrawCmd::QuadSdf { rect, fill, shape: ctk_scene::ShapeKind::Circle, .. }
+                        if tile.contains([rect.x, rect.y]) && (*fill == expected[0].1 || *fill == expected[1].1) => Some((*rect, *fill)),
+                    _ => None,
+                }).collect();
+                assert_eq!(discs, expected, "the projected colours must reach both painted overlapping disks");
+            }
+        }
     }
 
     #[test]

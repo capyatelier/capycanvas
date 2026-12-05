@@ -121,7 +121,7 @@ impl ListPanelLayout {
     }
     pub fn navigator_buttons(&self, m: &CapyMetrics) -> impl Iterator<Item = Rect> {
         let grid = Grid::new(NAVIGATOR_COMMANDS.len(), self.controls.height).gap(m.spacing.sm, 0.0).min_cell(navigator::MIN_BUTTON_WIDTH);
-        (0..NAVIGATOR_COMMANDS.len()).map(move |index| grid.cell(self.controls.width, index).translate(self.controls.x, self.controls.y))
+        (0..NAVIGATOR_COMMANDS.len()).map(move |index| grid.homogeneous_cell(self.controls.width, index).translate(self.controls.x, self.controls.y))
     }
 }
 

@@ -164,7 +164,7 @@ impl Default for WindowControlOrder {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowControlMetrics {
-    pub tile: f32, pub margin: f32, pub icon_size: f32, pub spacing: f32,
+    pub tile: f32, pub margin: f32, pub spacing: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -310,7 +310,7 @@ impl<C: Copy> WindowControls<C> {
                 .fill(disc_fill)
                 .border(style.disc_border)
                 .focus_ring(style.focus_ring)
-                .icon(icon_name, style.icon_color, Some(self.metrics.icon_size))
+                .icon(icon_name, style.icon_color, Some(style.icon_size))
                 .finish();
             bounds = if bounds.is_empty() { rect } else { bounds.union(rect) };
             ctx.record_damage(rect);
@@ -434,7 +434,6 @@ mod tests {
     const SMALL_METRICS: WindowControlMetrics = WindowControlMetrics {
         tile: 36.0,
         margin: 6.0,
-        icon_size: 16.0,
         spacing: WINDOW_CONTROL_SPACING,
     };
 

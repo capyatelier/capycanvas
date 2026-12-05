@@ -17,7 +17,7 @@ use layer_ui_kit::components::controls::{
     ToolbarButton, is_toolbar_tile_drawer_open, paint_toolbar_divider, place_tool_options,
     toolbar_control_label, toolbar_control_tooltip, toolbar_open_drawer_edge,
 };
-use layer_ui_kit::components::surface::grip_dots;
+use layer_ui_kit::components::surface::panel_grip;
 
 use crate::SliderId;
 use crate::a11y::{panel_slug, slider_node_id, toolbar_tile_node_id};
@@ -110,6 +110,7 @@ impl PanelModule for ToolbarPanel {
             cust.drawer.as_ref(), &cust.column_drawers, group.active, group.axis, group.bounds, body,
         );
         let mut preview_target = None;
+        let colors = super::color::color_pair(ctx.snapshot, ctx.optimistic_sdr);
 
         for (tile, tb) in config.tiles().iter().zip(tile_layout.tiles.iter()) {
             let r = layer_ui_kit::bounds_to_rect(*tb).translate(body.x, body.y);
@@ -152,7 +153,6 @@ impl PanelModule for ToolbarPanel {
                 .with(Interaction::DISABLED, disabled);
             let label = (pres.tile_label_lines > 0 && tile.control != ToolbarControl::Color)
                 .then(|| toolbar_tile_label(tile.control, ctx.snapshot, &ctx.snapshot.settings.localization));
-            let colors = &ctx.snapshot.brush.colors;
             let button = ToolbarButton { rect: r, style: pres, state, drawer_edge: tile_drawer_edge };
             ctx.with_inventory(|paint, theme, record| button.paint(paint, theme, tile.control, colors, label.as_deref(), record));
             if !disabled || tile.control.has_variants() { bind_toolbar_tile(ctx, group.active, r, tile.id, tile.control); }
@@ -161,7 +161,7 @@ impl PanelModule for ToolbarPanel {
         if let Some(grip) = tile_layout.grip {
             let gr = layer_ui_kit::bounds_to_rect(grip).translate(body.x, body.y);
             if !gr.is_empty() {
-                grip_dots(&mut ctx.paint, ctx.theme, gr, group.axis == Axis::Vertical);
+                panel_grip(&mut ctx.paint, ctx.theme, gr, group.axis == Axis::Vertical);
                 let part = PanelPart::TileGrip { group: group.id, panel: group.active, tx: ctx.paint.transform };
                 ctx.push_part_cursor(gr, CursorIcon::Grab, part);
             }
@@ -380,6 +380,25 @@ mod tests {
     use layer_ui_kit::components::controls::ToolChoiceItem;
     use layer_ui::ToolOption;
     use crate::host::WorkspaceHost;
+
+    #[test]
+    fn mounted_parity_sketch_brush_rail_ends_with_two_rows_of_grip_dots() {
+        use ctk_scene::DrawCmd;
+        let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], layer_ui::WorkspacePreset::Painter);
+        let rail = session.state().workspace.layout.panels.iter().find(|panel| panel.tiles().iter()
+            .any(|tile| tile.control == ToolbarControl::BrushSizeSlider)).unwrap().id;
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(Arc::new(crate::tests::snapshot_of(&mut session)), 1);
+        let scene = host.build_scene([1440., 900.], 1., Some(false), 1).scene;
+        let grip = host.latest_layout().hits.iter().find_map(|(r, h)| matches!(
+            host.latest_layout().parts.panel(*h), Some((panel, PanelPart::TileGrip { .. })) if panel == rail
+        ).then_some(*r)).expect("brush rail grip");
+        let glyph = Rect::new(grip.x + (grip.width - 16.) * 0.5,
+            grip.y + (grip.height - 16.) * 0.5 - 2., 16., 16.);
+        assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+            DrawCmd::Icon { icon, rotation, .. } if icon.as_str() == "layer-grip-symbolic"
+                && *rotation == ctk_scene::Rotation::degrees(90.) && cmd.world_bounds(&scene.transforms) == glyph)));
+    }
 
     #[test]
     fn choice_menu_retains_selected_and_disabled_entries() {

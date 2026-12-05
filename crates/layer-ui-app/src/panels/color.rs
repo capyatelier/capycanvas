@@ -2,12 +2,14 @@ use accesskit::{Action, Node, Role};
 use ctk::a11y::{SliderA11ySpec, ak_rect, keyed_node, slider_node};
 use ctk::{DoubleClickTracker, Interaction, PointerPhase, Update};
 use ctk_scene::{CursorIcon, Rect};
+use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
     ColorAction, ColorContactKind, ColorContactScope, ColorStageContact, ColorPanelLayout, ColorSlot, ContextTarget,
     ContactPhase, HdrIntensityArc, MessageId,
-    UiAction,
+    UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::charts::{ColorPanelButton, HdrSwatchTileSpec, hdr_headroom, paint_hdr_swatch_tile};
+use layer_ui_kit::components::controls::ColorPair;
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
 
 use crate::a11y::{COLOR_WHEEL_NODE_ID, HDR_ARC_NODE_ID};
@@ -18,11 +20,18 @@ use crate::panels::{
     bind_panel_button, PanelButtonOptions,
 };
 
+fn snapshot_color_display(snapshot: &UiSnapshot, optimistic: Option<SdrRendition>) -> (f32, SdrRendition) {
+    (hdr_headroom(snapshot.is_float_document, snapshot.preview_sdr, snapshot.display_headroom), optimistic.unwrap_or(snapshot.sdr_rendition))
+}
+
+pub(crate) fn color_pair(snapshot: &UiSnapshot, optimistic: Option<SdrRendition>) -> ColorPair {
+    let (headroom, rendition) = snapshot_color_display(snapshot, optimistic);
+    ColorPair::new(&snapshot.brush.colors, headroom, rendition)
+}
+
 impl PanelContentContext<'_> {
-    pub(super) fn color_display(&self) -> (f32, layer_core::color::hdr::SdrRendition) {
-        let snapshot = self.snapshot;
-        (hdr_headroom(snapshot.is_float_document, snapshot.preview_sdr, snapshot.display_headroom),
-            self.optimistic_sdr.unwrap_or(snapshot.sdr_rendition))
+    pub(super) fn color_display(&self) -> (f32, SdrRendition) {
+        snapshot_color_display(self.snapshot, self.optimistic_sdr)
     }
 
     pub(super) fn color_swatch(&mut self, rect: Rect, color: Option<layer_core::color::RgbColor>, key: u64, enabled: bool, label: &str) {

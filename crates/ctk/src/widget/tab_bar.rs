@@ -11,7 +11,6 @@ use crate::style::{BuildMeasureCtx, RetainedTweens, TabBarCatalog, TypeStyle};
 
 pub const TAB_FOOT_RADIUS: f32 = 6.0;
 pub const TAB_SLIDE_DURATION_NS: u64 = 120_000_000;
-pub const TAB_GRIP_ICON_SIZE: f32 = 16.0;
 
 const TAB_SLIDE_EPSILON: f32 = 0.05;
 
@@ -184,6 +183,24 @@ pub struct DockTabItem<S> {
     pub dragged_x_w: Option<(f32, f32)>,
 }
 
+#[derive(Clone, Copy)]
+pub struct DockGripIcon {
+    pub name: &'static str,
+    pub size: f32,
+    pub offset: f32,
+}
+
+impl DockGripIcon {
+    pub fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, slot: Rect, color: Color, rotated: bool) {
+        if slot.is_empty() || self.name.is_empty() { return; }
+        let size = self.size.min(slot.width).min(slot.height);
+        let (x, y, angle) = if rotated { (0., self.offset, 90.) } else { (self.offset, 0., 0.) };
+        let glyph = Rect::new(slot.x + (slot.width - size) * 0.5 + x,
+            slot.y + (slot.height - size) * 0.5 + y, size, size);
+        ctx.declare(glyph).icon(self.name, color, None).atlas_rotation(angle).finish();
+    }
+}
+
 pub struct DockTabBar<'a, C, S> {
     pub class: C,
     pub rect: Rect,
@@ -192,7 +209,7 @@ pub struct DockTabBar<'a, C, S> {
     pub foot_radius: f32,
     pub icon_size: f32,
     pub grip_size: [f32; 2],
-    pub grip_icon: &'static str,
+    pub grip_icon: DockGripIcon,
     pub grip_color: Option<Color>,
     pub glass_mode: Option<GlassMode>,
     pub dragging: bool,
@@ -544,19 +561,7 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
                 }
             }
 
-            let grip_icon_sz = TAB_GRIP_ICON_SIZE.min(grip.width).min(grip.height);
-            let icon_r = Rect::new(
-                grip.x + (grip.width - grip_icon_sz) * 0.5,
-                grip.y + (grip.height - grip_icon_sz) * 0.5,
-                grip_icon_sz,
-                grip_icon_sz,
-            );
-            let grip_tint = self.grip_color.unwrap_or(base.grip_dot_color);
-            if !self.grip_icon.is_empty() {
-                ctx.declare(icon_r)
-                    .icon(self.grip_icon, grip_tint, Some(grip_icon_sz))
-                    .finish();
-            }
+            self.grip_icon.paint(ctx, grip, self.grip_color.unwrap_or(base.grip_dot_color), false);
         });
 
         let grip_x = x.min(self.rect.max_x() - grip_slot_w);
@@ -743,7 +748,7 @@ mod tests {
             foot_radius: TAB_FOOT_RADIUS,
             icon_size: 16.0,
             grip_size: [20.0, 24.0],
-            grip_icon: "layer-grip-symbolic",
+            grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
             grip_color: Some(Color::rgba(1.0, 1.0, 1.0, 0.65)),
             glass_mode: Some(GlassMode::StillContentBlur),
             dragging: false,
@@ -856,7 +861,7 @@ mod tests {
             foot_radius: TAB_FOOT_RADIUS,
             icon_size: 16.0,
             grip_size: [20.0, 24.0],
-            grip_icon: "layer-grip-symbolic",
+            grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
             grip_color: None,
             glass_mode: None,
             dragging: true,

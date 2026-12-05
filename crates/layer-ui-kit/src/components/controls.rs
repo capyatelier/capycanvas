@@ -1,10 +1,10 @@
 use ctk::{
-    Border, Button, Checkbox, Grid, Interaction, MenuButton, MenuButtonLayout,
+    Button, Checkbox, Grid, Interaction, MenuButton, MenuButtonLayout,
     PaintCtx, SegmentedControl, SegmentedItem, Separator, SliderCatalog, Span, TypeStyle,
     place, with_shared_measurer,
 };
 use ctk_scene::{
-    Color, FillStyle, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest, TextStyle,
+    Color, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest, TextStyle,
     TextTruncate, TransformId,
 };
 use layer_core::color::RgbSpace;
@@ -202,8 +202,8 @@ impl PanelIcon {
         let (icon, icon_rect, label) = match *self {
             Self::Standard(icon) => (icon, paint_control_icon_button(ctx, theme, rect, icon, state), None),
             Self::Flat { icon, selected } => {
-                super::charts::paint_flat_icon_button(ctx, theme, rect, icon, theme.metrics.icon.md, state.with(Interaction::SELECTED, selected));
-                (icon, rect, Some(icon))
+                let glyph = super::charts::paint_flat_icon_button(ctx, theme, rect, icon, theme.metrics.icon.md, state.with(Interaction::SELECTED, selected));
+                (icon, glyph, Some(icon))
             }
         };
         record(super::ElementKind::Button, rect, label);
@@ -251,14 +251,12 @@ pub struct ToolbarButton {
 impl ToolbarButton {
     pub fn paint<T, O>(
         &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, control: ToolbarControl,
-        colors: &layer_ui::ColorState, label: Option<&str>, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
+        colors: ColorPair, label: Option<&str>, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
     ) {
         use super::ElementKind;
         paint_tile_surface(ctx, theme, self.rect, self.style.tile_corner_radius, self.state, self.drawer_edge);
         if control == ToolbarControl::Color {
-            let foreground = crate::theme::srgb_from_rgb_color(colors.foreground);
-            let background = crate::theme::srgb_from_rgb_color(colors.background);
-            let pair = self.paint_color_pair(ctx, theme, foreground, background, colors.slot == layer_ui::ColorSlot::Background);
+            let pair = colors.paint(ctx, theme, self.rect, self.style.tile_icon_size as f32, self.state);
             record(ElementKind::Button, self.rect, Some("color"));
             record(ElementKind::CustomDrawing, pair, None);
             return;
@@ -332,41 +330,39 @@ impl ToolbarButton {
         }
     }
 
-    fn paint_color_pair<T, O>(
-        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
-        foreground: [f32; 4], background: [f32; 4], background_active: bool,
-    ) -> Rect {
-        let (m, c) = (&theme.metrics, &theme.palette);
-        let max_span = (self.rect.width.min(self.rect.height) - m.spacing.sm).max(12.0);
-        let side = (self.style.tile_icon_size as f32).min(max_span).max(12.0);
-        let scale = side / 16.0;
-        let ox = self.rect.x + (self.rect.width - side) * 0.5;
-        let oy = self.rect.y + (self.rect.height - side) * 0.5;
-        let circles = [
-            ([6.75, 6.75], 6.0_f32, foreground),
-            ([11.0, 11.0], 4.25_f32, background),
-        ];
-        let order = if background_active { [0usize, 1] } else { [1, 0] };
-        let border = Border::new(c.text.with_alpha(0.6), m.border.standard);
-        let checker =
-            FillStyle::checker(TRANSPARENCY_CHECKER_CELL * 0.5, c.checker_light.0, c.checker_dark.0);
-        for idx in order {
-            let ([cx, cy], r_base, rgba) = circles[idx];
-            let r = r_base * scale;
-            let cr = Rect::new(ox + cx * scale - r, oy + cy * scale - r, r * 2.0, r * 2.0);
-            ctx.declare(cr)
-                .shape(ShapeKind::Circle)
-                .radius(r)
-                .fill_style(checker)
-                .finish();
-            ctx.declare(cr)
-                .shape(ShapeKind::Circle)
-                .radius(r)
-                .fill(Color(rgba))
-                .border(border)
-                .finish();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorPair {
+    colors: [layer_core::color::RgbColor; 2],
+    background_on_top: bool,
+    headroom: f32,
+    rendition: layer_core::color::hdr::SdrRendition,
+}
+
+impl ColorPair {
+    pub fn new(colors: &layer_ui::ColorState, headroom: f32, rendition: layer_core::color::hdr::SdrRendition) -> Self {
+        Self { colors: [colors.foreground, colors.background], background_on_top: colors.front_swatch() == layer_ui::ColorSlot::Background,
+            headroom, rendition }
+    }
+
+    pub(super) fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, icon_size: f32, state: Interaction) -> Rect {
+        use super::charts::{HdrSwatchTileSpec, paint_swatch_fill};
+        let side = icon_size.min(rect.width.min(rect.height) - theme.metrics.spacing.sm).max(12.);
+        let bounds = centered_square(rect, side);
+        let scale = side / 16.;
+        for i in if self.background_on_top { [0, 1] } else { [1, 0] } {
+            let (centre, radius) = [(6.75, 6.), (11., 4.25)][i];
+            let offset = (centre - radius) * scale;
+            let r = radius * scale;
+            let disc = Rect::new(bounds.x + offset, bounds.y + offset, 2. * r, 2. * r);
+            let rgba = crate::theme::linear_srgb_from_rgb_color(self.colors[i]);
+            let spec = HdrSwatchTileSpec::circle(disc, Some(rgba), false, self.headroom, self.rendition, 0., false, state);
+            paint_swatch_fill(ctx, theme, &spec);
+            ctx.declare(disc).shape(ShapeKind::Circle).radius(r)
+                .stroke(theme.palette.text, scale, 0., ctk_scene::StrokeAlign::Center).finish();
         }
-        Rect::new(ox, oy, side, side)
+        bounds
     }
 }
 
@@ -1841,21 +1837,23 @@ mod tests {
         let fg = [1.0, 0.0, 0.0, 1.0];
         let bg = [0.0, 0.0, 1.0, 1.0];
 
-        let paint_pair = |background_active: bool| {
+        let paint_pair = |background_active: bool, foreground: [f32; 4], headroom: f32| {
             capture([100.0, 100.0], |ctx| {
                 let pair = ToolbarButton { rect: Rect::new(4.0, 4.0, 36.0, 36.0),
                     style: layer_ui::TileStyle::Small.into(), state: Interaction::NONE, drawer_edge: None };
                 let mut colors = layer_ui::ColorState::default();
-                colors.foreground = layer_core::color::RgbColor::new(RgbSpace::Srgb, fg).unwrap();
+                colors.foreground = layer_core::color::RgbColor::new(RgbSpace::Srgb, foreground).unwrap();
                 colors.background = layer_core::color::RgbColor::new(RgbSpace::Srgb, bg).unwrap();
-                colors.slot = if background_active { layer_ui::ColorSlot::Background } else { layer_ui::ColorSlot::Foreground };
-                pair.paint(ctx, &theme, ToolbarControl::Color, &colors, None, |_, _, _| {});
+                let slot = if background_active { layer_ui::ColorSlot::Background } else { layer_ui::ColorSlot::Foreground };
+                colors.apply(layer_ui::ColorAction::Select { slot }).unwrap();
+                let colors = ColorPair::new(&colors, headroom, Default::default());
+                pair.paint(ctx, &theme, ToolbarControl::Color, colors, None, |_, _, _| {});
             })
             .1
         };
 
-        let fg_front = paint_pair(false);
-        let bg_front = paint_pair(true);
+        let fg_front = paint_pair(false, fg, 0.);
+        let bg_front = paint_pair(true, fg, 0.);
         let fills_of = |cmds: &[DrawCmd]| -> Vec<[f32; 4]> {
             cmds.iter()
                 .filter_map(|c| match c {
@@ -1866,10 +1864,13 @@ mod tests {
         };
         assert_eq!(fills_of(&fg_front), vec![bg, fg]);
         assert_eq!(fills_of(&bg_front), vec![fg, bg]);
-        assert_eq!(
-            fg_front.iter().filter(|c| matches!(c, DrawCmd::FillQuad(_))).count(),
-            2,
-        );
+        assert_eq!(fg_front.iter().filter(|c| matches!(c, DrawCmd::StrokeQuad { color, .. }
+            if *color == theme.palette.text.0)).count(), 2);
+        for (alpha, headroom, managed) in [(0.5, 0., 1), (1., 2., 2)] {
+            let draws = paint_pair(false, [1., 0., 0., alpha], headroom);
+            assert_eq!(draws.iter().filter(|cmd| matches!(cmd, DrawCmd::Custom(c)
+                if c.node == crate::color_shaders::color_control_node_id())).count(), managed);
+        }
     }
 
     #[test]
@@ -1935,7 +1936,7 @@ mod tests {
                 style: layer_ui::TilePresentation { tile_corner_radius: 27.0, tile_icon_size: 20,
                     tile_label_bold: true, tile_label_lines: 1, ..layer_ui::TileStyle::Labeled.into() },
                 state: Interaction::DISABLED, drawer_edge: Some(Edge::Right) };
-            button.paint(ctx, &theme, ToolbarControl::Command { command: CommandId::Brush }, &Default::default(), Some("Brush"), |_, _, _| {});
+            button.paint(ctx, &theme, ToolbarControl::Command { command: CommandId::Brush }, ColorPair::new(&Default::default(), 0., Default::default()), Some("Brush"), |_, _, _| {});
         });
         assert!(tile_cmds.iter().any(|c| matches!(
             c,

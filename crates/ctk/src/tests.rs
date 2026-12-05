@@ -1395,7 +1395,6 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
     let metrics = crate::WindowControlMetrics {
         tile: 36.0,
         margin: 6.0,
-        icon_size: 16.0,
         spacing: crate::WINDOW_CONTROL_SPACING,
     };
 
