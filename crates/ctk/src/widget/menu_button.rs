@@ -33,7 +33,7 @@ impl<C: Copy> MenuButton<'_, C> {
         });
         let text_x = icon_rect.map_or(rect.x + style.pad_x, |ir| ir.max_x() + 5.0);
         let chevron_rect = Rect::new(
-            rect.max_x() - 18.0,
+            rect.max_x() - style.pad_x - style.chevron_size,
             rect.y + (rect.height - style.chevron_size) * 0.5,
             style.chevron_size,
             style.chevron_size,

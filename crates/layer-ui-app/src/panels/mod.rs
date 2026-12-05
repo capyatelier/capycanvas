@@ -546,7 +546,7 @@ macro_rules! panel_control {
 impl PanelBody {
     fn new(panel: Panel, sk: ScrollAreaKey, secondary: Option<MountId>) -> Self {
         match panel {
-            Panel::Layers => Self::Layers(Box::new(LayersPanel::new(sk, crate::panel_ctx::scoped_panel_node(secondary, crate::a11y::LAYER_RENAME_NODE_ID)))),
+            Panel::Layers => Self::Layers(Box::new(LayersPanel::new(sk, secondary))),
             Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => Self::ToolSet(ToolSetPanel::new(sk)),
             Panel::ToolSettings => Self::ToolSettings(Box::new(ToolSettingsPanel::new(sk, secondary))),
             Panel::Sizes | Panel::FilterTypes | Panel::Stats | Panel::Histogram | Panel::Waveform => Self::Standard(StandardPanel::new(panel, sk)),
@@ -678,7 +678,7 @@ impl PanelRegistry {
             && let Some(instance) = self.instances.values().find(|i| i.slot == PanelSlot::Bubble(target.0) && i.panel == Panel::Layers)
             && let Some(scroll) = instance.body.scroll()
         {
-            let stride = CAPY_METRICS.layer_row_stride();
+            let stride = CAPY_METRICS.layer_row_height;
             let offset = scroll.offset_y();
             let index = (offset / stride).floor() as usize;
             self.bubble_scroll_anchor = snap.document.layers.get(index).map(|layer| BubbleScrollAnchor {
@@ -705,7 +705,7 @@ impl PanelRegistry {
                 && let Some(index) = snap.document.layers.iter().position(|layer| layer.id == anchor.row)
                 && let Some(scroll) = body.scroll_mut()
             {
-                scroll.sync_offset(index as f32 * CAPY_METRICS.layer_row_stride() + anchor.within, None);
+                scroll.sync_offset(index as f32 * CAPY_METRICS.layer_row_height + anchor.within, None);
             }
             new_mounts.push(mount);
             self.instances.insert(mount, PanelInstance { slot, panel, is_primary, body });
@@ -798,17 +798,35 @@ impl PanelRegistry {
         update
     }
     pub fn reconcile_all(
-        &mut self, snapshot: &UiSnapshot, scale: f32, preferred_rename_mount: Option<MountId>,
+        &mut self, snapshot: &UiSnapshot, previous: Option<&UiSnapshot>, scale: f32, preferred_rename_mount: Option<MountId>,
     ) -> bool {
         if snapshot.document.layer_tools.rename_layer.is_some() {
             self.rename_owner = self.select_rename_owner(preferred_rename_mount);
         } else {
             self.pending_rename_mount = None;
         }
+        let opacity_target = |snap: &UiSnapshot| {
+            let tools = &snap.document.layer_tools;
+            tools.editing_layer.as_ref().filter(|_| tools.controls.opacity)
+                .map(|layer| (snap.document.document_file.epoch, layer.id))
+        };
+        let opacity_target_changed = previous.and_then(opacity_target) != opacity_target(snapshot);
         let owner = self.rename_owner;
         let mut changed = false;
         for (&mount, inst) in &mut self.instances {
             let before = inst.body.revision();
+            if opacity_target_changed {
+                let controls = match &mut inst.body {
+                    PanelBody::Layers(panel) => Some(&mut panel.numbers),
+                    PanelBody::Properties(panel) => Some(&mut panel.numbers),
+                    _ => None,
+                };
+                if let Some(controls) = controls
+                    && matches!(controls.state.focused_control(), Some(SliderId::LayerOpacity(_))) {
+                    controls.state = ctk::NumericControlsState::new();
+                    controls.revision = controls.revision.wrapping_add(1);
+                }
+            }
             inst.body.reconcile(snapshot, scale, Some(mount) == owner);
             changed |= inst.body.revision() != before;
         }
@@ -837,7 +855,7 @@ impl PanelRegistry {
     }
     pub fn active_editor(&self, mount: MountId, node: NodeId) -> Option<&InlineTextEditor> {
         let body = &self.instances.get(&mount)?.body;
-        if matches!(body, PanelBody::Layers(_)) && self.rename_owner != Some(mount) { return None; }
+        if let PanelBody::Layers(layers) = body && node == layers.rename_focus_node() && self.rename_owner != Some(mount) { return None; }
         body.as_module().active_editor(node)
     }
     pub fn ime_state(&mut self, mount: MountId, node: NodeId) -> ImeCursorState {

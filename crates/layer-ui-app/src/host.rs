@@ -303,7 +303,14 @@ impl<'a> CapyEventCtx<'a> {
                 crate::panels::PanelEvent::Activate { part, hit_rect: rect, ctx }
             ))),
             PanelPart::ProofMode { mode } => Some(ctk::Update::intent(AppIntent::from(ProofAction::Mode { mode: *mode }))),
-            PanelPart::LayerRow { id, .. } => Some(ctk::Update::intent(AppIntent::from(UiAction::Layer { action: LayerAction::Select { id: *id, mask: false } }))),
+            PanelPart::LayerRow { document, id, .. } => {
+                let row = crate::a11y::layer_row_node_id(mount, *document, *id);
+                let content = layer_ui::LayerRowControl::Content;
+                let action = if self.focused == Some(layer_ui_kit::components::layer_row::LayerRowSemantics::control(row, content)) {
+                    content.action(self.state.snapshot.as_ref()?.document.layers.iter().find(|l| l.id == *id)?)?
+                } else { UiAction::Layer { action: LayerAction::SelectRow { id: *id, extend: false, toggle: false } } };
+                Some(ctk::Update::intent(AppIntent::from(action)))
+            }
             PanelPart::Menu { .. } => crate::panels::menu_part_update(part, rect, mount, self.state.snapshot.as_deref()?),
             other => other.button_action().cloned().map(|action| ctk::Update::intent(AppIntent::from(action))),
         }

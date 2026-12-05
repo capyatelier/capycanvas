@@ -931,7 +931,7 @@ fn accessible_layer_reveal_scrolls_the_mounted_list_and_keeps_visible_rows_still
     host.set_accessibility_active(true);
     host.update_snapshot(snapshot, 0);
     host.build_scene([1440., 904.], 1., Some(false), 1);
-    let stride = layer_ui_kit::CAPY_METRICS.layer_row_stride();
+    let stride = layer_ui_kit::CAPY_METRICS.layer_row_height;
     let key = crate::panel_ctx::scroll_keys::LAYERS;
     let partial = stride * 2. + layer_ui_kit::CAPY_METRICS.layer_row_height / 2.;
     assert!(host.sync_scroll_offset(key, partial));
@@ -1171,7 +1171,7 @@ fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
     assert!(up.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Proof(_)))));
 }
 
-fn apply_host_measurements(
+pub(super) fn apply_host_measurements(
     session: &mut UiSession<DummyRenderer>,
     viewport: [f32; 2],
     scale: f32,
@@ -3379,7 +3379,7 @@ fn wheel_scroll_under_44_px_updates_hit_testing_without_rebuild() {
         up.ui_actions().any(|a| matches!(
             a,
             UiAction::Layer {
-                action: LayerAction::Select { id, mask: false }
+                action: LayerAction::SelectRow { id, extend: false, toggle: false }
             } if *id == id1
         )),
         "expected click after 30px wheel scroll to select row {id1}, got {:?}",
@@ -3414,17 +3414,16 @@ fn layer_row_mounted_swipe_keeps_painted_geometry_and_accessibility_on_the_same_
     }).expect("same mounted row after swipe");
     assert_eq!(moved.thumb, mounted.thumb.translate(-60.0, 0.0));
     assert_eq!(moved.row, mounted.row.translate(-60.0, 0.0));
-    let (scroll_id, viewport_rect) = host.latest_layout().hits.iter_entries().find_map(|(r, scroll_id, _, hit)| {
+    let viewport_rect = host.latest_layout().hits.iter_entries().find_map(|(r, _, _, hit)| {
         (hit.mount == row_receipt.mount && matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::ScrollArea { .. }))))
-            .then(|| (scroll_id.unwrap(), *r))
+            .then_some(*r)
     }).expect("actual mounted list clip");
     let visible_row = moved.row.intersect(viewport_rect);
     assert!(!visible_row.is_empty() && visible_row.width < moved.row.width, "swipe must partially clip the moved row");
-    let visible_body = host.latest_layout().hits.visible_rect(&[ctk::ScrollHitOffset { scroll_id, viewport_rect, delta_y: 0.0 }], |hit| *hit == row_receipt).expect("visible mounted body hit");
     let tree = host.build_accessibility_tree();
     let by_name = |name: String| tree.nodes.iter().find(|(_, node)| node.author_id() == Some(name.as_str())).unwrap().1.bounds();
     assert_eq!(by_name(format!("layer-row-{id}")), Some(ctk::a11y::ak_rect(visible_row)));
-    assert_eq!(by_name(format!("layer-{id}-name")), Some(ctk::a11y::ak_rect(visible_body)));
+    assert_eq!(by_name(format!("layer-{id}-name")), Some(ctk::a11y::ak_rect(moved.title.intersect(viewport_rect))));
     let near_origin = [start[0] - 0.05, start[1]];
     let _ = host.touch_event(1, ContactPhase::Move, near_origin, viewport, 4_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 5_000_000);
@@ -4518,7 +4517,11 @@ fn windows_uia_tree_hierarchy_canvas_camera_and_automation_ids() {
     assert_eq!(row.label(), Some(format!("{} layer row", first_layer.label).as_str()));
     assert!(row.supports_action(accesskit::Action::ScrollIntoView));
     non_empty_bounds(row);
-    let (name_id, _) = tree.invocable(&format!("layer-{}-name", first_layer.id));
+    let (name_id, name) = tree.invocable(&format!("layer-{}-name", first_layer.id));
+    assert_eq!(name.label(), Some(first_layer.label.as_str()));
+    let (content, thumb) = tree.invocable(&format!("layer-{}-content", first_layer.id));
+    assert_eq!(tree.parent_of(content), Some(row_id));
+    assert_eq!(thumb.label(), Some("Edit layer content"));
     assert_eq!(tree.parent_of(name_id), Some(row_id));
     let (sel_id, sel_btn) = tree.invocable(&format!("layer-{}-selection", first_layer.id));
     assert_eq!(tree.parent_of(sel_id), Some(row_id));
@@ -4529,18 +4532,15 @@ fn windows_uia_tree_hierarchy_canvas_camera_and_automation_ids() {
     assert_eq!(op_slider.min_numeric_value(), Some(0.0));
     assert_eq!(op_slider.max_numeric_value(), Some(1.0));
     non_empty_bounds(op_slider);
-    let (control, id) = h.host.latest_layout().hits.iter().find_map(|(rect, hit)| h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
-        PanelPart::Slider { id: id @ crate::SliderId::LayerOpacity(_), .. } if panel == Panel::Layers => Some((*rect, id.clone())),
+    let (field, id) = h.host.latest_layout().hits.iter().find_map(|(rect, hit)| h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
+        PanelPart::NumericReadout { id: id @ crate::SliderId::LayerOpacity(_), .. } if panel == Panel::Layers => Some((*rect, id.clone())),
         _ => None,
-    }).flatten()).unwrap();
+    }).flatten()).expect("mounted layer value input");
     let input = tree.node(crate::a11y::slider_input_node_id(Panel::Layers, &id));
     assert_eq!(input.author_id(), Some("layer-opacity"));
-    let painted_readout = inventory.panels["Layers"].elements.iter().find(|el| {
-        el.kind == ElementKind::TextRun && el.text.as_deref().is_some_and(|text| text.ends_with('%'))
-            && control.contains(rect_center(ctk::a11y::ak_rect(ctk_scene::Rect::from_array(el.rect))))
-    }).unwrap();
-    assert_eq!(input.bounds(), Some(ctk::a11y::ak_rect(ctk_scene::Rect::from_array(painted_readout.rect))));
-
+    assert_eq!(input.bounds(), Some(ctk::a11y::ak_rect(field)));
+    assert!(inventory.panels["Layers"].elements.iter().any(|el| el.kind == ElementKind::TextRun
+        && el.text.as_deref() == input.value() && el.rect == field.to_array()));
 
     let (_, size_input) = tree.req("tool-setting-size");
     assert_eq!(size_input.role(), accesskit::Role::TextInput);
@@ -8453,7 +8453,8 @@ fn p6_layers_more_opens_the_selected_mask_context_not_application_menu() {
     let initial = apply_host_measurements(&mut session, viewport, 1.0, 1);
     host.update_snapshot(initial.clone(), 0);
     let (_, inv) = host.build_scene_with_inventory(viewport, 1.0, Some(true), 0);
-    let button = inv.panels["Layers"].elements.iter().find(|e| e.kind == ElementKind::MenuButton && e.text.as_deref() == Some("layer-more-small-symbolic")).unwrap();
+    let label = initial.settings.localization.text(layer_ui::MessageId::WORKSPACE_CONTROL_LAYER_ACTIONS);
+    let button = inv.panels["Layers"].elements.iter().find(|e| e.kind == ElementKind::MenuButton && e.text.as_deref() == Some(label.as_ref())).unwrap();
     let [x, y, w, h] = button.rect;
     let anchor = ctk_scene::Rect::new(x, y, w, h);
     host.record_submitted_scene(1);

@@ -121,7 +121,7 @@ impl PanelModule for ProofPanel {
                 ctx.push_part_cursor(dial_rect, CursorIcon::Crosshair, PanelPart::ProofDial { size: dial_size });
                 let values = [recipe.exposure, recipe.highlight_color];
                 for (((control, label), rect), value) in localized_number_controls(loc).into_iter().zip(sliders).zip(values) {
-                    ctx.numeric_slider(SliderId::ProofNumber(control.key), Some(&label), &control.numeric, value, rect, true);
+                    ctx.numeric_slider(SliderId::ProofNumber(control.key), &label, &control.numeric, value, rect, true);
                 }
             }
             ProofMode::Print => paint_print_controls(ctx, layout.content),

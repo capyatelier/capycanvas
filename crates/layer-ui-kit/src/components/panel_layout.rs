@@ -138,15 +138,15 @@ pub struct LayerPanelLayout {
 impl LayerPanelLayout {
     pub fn measure(count: usize, compact: bool, m: &CapyMetrics) -> (f32, PanelScrollMeasurement) {
         let fixed_height = if compact { layer_ui::PANEL_CONTENT_INSET * 2.0 } else { layers::HEADER_HEIGHT + layers::FOOTER_HEIGHT + layers::MEASURE_EXTRA_HEIGHT };
-        let unit_height = m.layer_row_stride();
+        let unit_height = m.layer_row_height;
         (fixed_height + count as f32 * unit_height, PanelScrollMeasurement { fixed_height, unit_height })
     }
     pub fn new(body: Rect, compact: bool, m: &CapyMetrics) -> Self {
-        let pad = m.spacing.pad_compact;
-        let across = Span::inset(pad, layers::HEADER_MIN_WIDTH);
+        let pad = m.spacing.sm;
+        let across = Span::inset(layer_ui::LAYER_EDGE_INSET, 0.);
         let header = (!compact).then(|| place(body, across, Span::start(pad, layers::HEADER_HEIGHT)));
         let footer = (!compact && body.height >= layers::HEADER_HEIGHT + layers::FOOTER_HEIGHT + layers::FOOTER_SHOW_MIN_LIST_HEIGHT)
-            .then(|| place(body, across, Span::End { inset: pad, size: layers::FOOTER_HEIGHT }));
+            .then(|| place(body, Span::FILL, Span::End { inset: pad, size: layers::FOOTER_HEIGHT }));
         let before = header.map_or(layer_ui::PANEL_CONTENT_INSET, |r| r.max_y() - body.y + m.spacing.sm);
         let bottom_pad = if compact { layer_ui::PANEL_CONTENT_INSET } else { pad };
         let after = bottom_pad + footer.map_or(0.0, |r| r.height + pad);

@@ -2,7 +2,7 @@
 use crate::{display_color::ViewColorExt, number_control::NumberControl, workspace::Workspace};
 use gtk::{gdk, gio, glib, prelude::*};
 use layer_render::CanvasRenderer;
-use layer_ui::{LayerAction as A, LayerState, NumericControl, UiAction, UiState};
+use layer_ui::{LayerAction as A, LayerRowControl, LayerState, NumericControl, UiAction, UiState};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -49,16 +49,16 @@ struct LayerCopy {
     layer: layer_ui::native_copy::LayerCopy,
     choose_texture: std::sync::Arc<str>,
     reference: std::sync::Arc<str>,
-    load_selection: std::sync::Arc<str>,
+    localization: std::sync::Arc<layer_ui::Localizer>,
 }
 impl LayerCopy {
-    fn new(localization: &layer_ui::Localizer) -> Self {
+    fn new(localization: &std::sync::Arc<layer_ui::Localizer>) -> Self {
         let copy = layer_ui::NativeCopy::new(localization);
         Self {
             layer: copy.layers,
             choose_texture: copy.paper.choose,
             reference: localization.text(layer_ui::MessageId::COMMAND_SELECTION_REFERENCE),
-            load_selection: localization.text(layer_ui::MessageId::RESOURCES_SELECTION_MENU_LOAD_SELECTION),
+            localization: localization.clone(),
         }
     }
 }
@@ -393,35 +393,6 @@ fn show_drop_hint(rows: &RefCell<HashMap<usize, Row>>, hint: Option<layer_ui::La
         }
     }
 }
-fn row_button_action(row: &LayerState, kind: u8) -> UiAction {
-    if kind == 5 {
-        return UiAction::Selection { action: layer_ui::SelectionAction::LoadLayer { id: row.id, mode: layer_ui::SelectionMode::New, inverted: false } };
-    }
-    if kind == 0 {
-        return UiAction::SetLayerVisibility {
-            id: row.id,
-            visible: !row.visible,
-        };
-    }
-    UiAction::Layer {
-        action: match kind {
-            1 => A::SelectRow { id: row.id, extend: false, toggle: true },
-            2 if row.group => A::Collapse { id: row.id },
-            2 => A::Select {
-                id: row.id,
-                mask: false,
-            },
-            3 => A::LinkMask {
-                id: row.id,
-                value: !row.mask_linked,
-            },
-            _ => A::Select {
-                id: row.id,
-                mask: true,
-            },
-        },
-    }
-}
 impl LayerPanel {
     pub fn document_changed(&self) {
         self.previews.borrow_mut().clear();
@@ -615,7 +586,7 @@ impl LayerPanel {
                 texture.connect_clicked(glib::clone!(#[weak] item, #[strong] owner, move |_| {
                     let Some(row) = row_state(&item) else { return };
                     let Some(w) = owner.borrow().upgrade() else { return };
-                    w.dispatch(row_button_action(&row, 2));
+                    if let Some(action) = LayerRowControl::Content.action(&row) { w.dispatch(action); }
                     if row.paper.is_some_and(|paper| paper.editable) { crate::paper_picker::open(&w, row.id); }
                 }));
                 thumbnails.append(&texture);
@@ -647,7 +618,7 @@ impl LayerPanel {
                 meta.set_width_chars(1);
                 text.append(&meta);
                 root.append(&text);
-                let load_selection = button("layer-selection-load-symbolic", copy.borrow().load_selection.as_ref());
+                let load_selection = button("layer-selection-load-symbolic", copy.borrow().localization.text(layer_ui::MessageId::RESOURCES_SELECTION_MENU_LOAD_SELECTION).as_ref());
                 load_selection.set_size_request(30, 30);
                 load_selection.set_valign(gtk::Align::Center);
                 thumbnails.insert_child_after(&load_selection, Some(&content));
@@ -660,12 +631,12 @@ impl LayerPanel {
                 grip.add_css_class("drag-immediate");
                 root.append(&grip);
                 for (b, kind) in [
-                    (&eye, 0),
-                    (&selection, 1),
-                    (&content, 2),
-                    (&link, 3),
-                    (&mask, 4),
-                    (&load_selection, 5),
+                    (&eye, LayerRowControl::Visibility),
+                    (&selection, LayerRowControl::Selection),
+                    (&content, LayerRowControl::Content),
+                    (&link, LayerRowControl::Link),
+                    (&mask, LayerRowControl::Mask),
+                    (&load_selection, LayerRowControl::Load),
                 ] {
                     if let Some(w) = owner.borrow().upgrade() {
                         w.tooltips.bind(b, glib::clone!(
@@ -682,7 +653,7 @@ impl LayerPanel {
                                 let state = gpu.as_ref()?.session.state();
                                 Some(state.settings.action_tooltip_localized(
                                     &button.tooltip_text().unwrap_or_default(),
-                                    &row_button_action(&row, kind),
+                                    &kind.action(&row)?,
                                     state.platform,
                                     &w.localization(),
                                 ))
@@ -699,8 +670,9 @@ impl LayerPanel {
                             let Some(w) = owner.borrow().upgrade() else {
                                 return;
                             };
-                            w.dispatch(row_button_action(&row, kind));
-                            if let Some(fill) = row.fill_color.filter(|_| kind == 2) { crate::color_editor::edit_fill(&w, row.id, fill); }
+                            let Some(action) = kind.action(&row) else { return };
+                            w.dispatch(action);
+                            if let Some(fill) = row.fill_color.filter(|_| kind == LayerRowControl::Content) { crate::color_editor::edit_fill(&w, row.id, fill); }
                         }
                     ));
                 }
@@ -1730,7 +1702,8 @@ impl Row {
         self.pass_through.set_visible(s.pass_through);
         self.selection.set_visible(!simple);
         self.load_selection.set_visible(s.selection_layer && !simple);
-        caption(&self.load_selection, copy.load_selection.as_ref());
+        let label = |part: LayerRowControl| copy.localization.text(part.label(s));
+        caption(&self.load_selection, &label(LayerRowControl::Load));
         self.load_selection.set_widget_name(&format!("selection-load-{}", s.id));
         self.name.set_text(&s.label);
         self.name.set_tooltip_text(Some(&s.label));
@@ -1747,7 +1720,7 @@ impl Row {
         }
         let drawing_target = s.drawing;
         crate::icons::set_button(&self.selection, s.selection_icon);
-        caption(&self.selection, copy.layer.select_row_help.as_ref());
+        caption(&self.selection, &label(LayerRowControl::Selection));
         self.selection.update_property(&[gtk::accessible::Property::Description(if s.reference { copy.reference.as_ref() } else { "" })]);
         self.selection.update_state(&[gtk::accessible::State::Selected(Some(s.selected))]);
         if let Some(icon) = self.selection.child() {
@@ -1762,10 +1735,7 @@ impl Row {
             },
         );
         self.eye.set_opacity(if s.visibility_blocked { 0.35 } else { 1. });
-        caption(&self.eye, match (s.selection_layer,s.visible) {
-            (true,true) => copy.layer.hide_selection.as_ref(), (true,false) => copy.layer.show_selection.as_ref(),
-            (false,true) => copy.layer.hide.as_ref(), (false,false) => copy.layer.show.as_ref(),
-        });
+        caption(&self.eye, &label(LayerRowControl::Visibility));
         self.link.set_visible(s.has_mask && !simple);
         self.mask.set_visible(s.has_mask && !simple);
         self.texture.set_visible(s.paper.is_some() && !simple);
@@ -1777,18 +1747,18 @@ impl Row {
         }
         crate::icons::set_button(&self.link, if s.mask_linked { "layer-link-symbolic" } else { "layer-unlink-symbolic" });
         self.link.set_sensitive(!s.locked);
-        caption(&self.link, if s.mask_linked { copy.layer.unlink_mask.as_ref() } else { copy.layer.link_mask_to_layer.as_ref() });
+        caption(&self.link, &label(LayerRowControl::Link));
         self.mask_image
             .set_opacity(if s.mask_enabled { 1. } else { 0.4 });
         self.grip.set_visible(s.can_drop_below && !simple);
         for pickup in &self.pickups { pickup.retire_if_ineligible(s); }
         if s.group {
             self.content.add_css_class("layer-folder");
-            caption(&self.content, if s.collapsed { copy.layer.expand.as_ref() } else { copy.layer.collapse.as_ref() });
         } else {
             self.content.remove_css_class("layer-folder");
-            caption(&self.content, copy.layer.edit_content.as_ref());
         }
+        caption(&self.content, &label(LayerRowControl::Content));
+        caption(&self.mask, &label(LayerRowControl::Mask));
         crate::icons::set(
             &self.lock,
             Some(if s.locked {

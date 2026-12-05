@@ -398,7 +398,6 @@ pub struct CapyMetrics {
     pub drawer_title_gap: f32,
     pub drawer_min_body_height: f32,
     pub layer_row_height: f32,
-    pub layer_row_gap: f32,
     pub prop_toggle_width: f32,
     pub prop_toggle_height: f32,
     pub prop_toggle_knob_diameter: f32,
@@ -489,8 +488,7 @@ impl CapyMetrics {
             header_fallback_height: TILE_SIZE,
             drawer_title_gap: 22.0,
             drawer_min_body_height: 260.0,
-            layer_row_height: m.layer_unit_height,
-            layer_row_gap: m.control_spacing,
+            layer_row_height: m.layer_unit_height + 2. * m.compound_spacing,
             prop_toggle_width: 40.0,
             prop_toggle_height: 20.0,
             prop_toggle_knob_diameter: 16.0,
@@ -504,9 +502,6 @@ impl CapyMetrics {
         }
     };
 
-    pub const fn layer_row_stride(&self) -> f32 {
-        self.layer_row_height + self.layer_row_gap
-    }
 }
 
 pub const CAPY_METRICS: CapyMetrics = CapyMetrics::DEFAULT;
@@ -554,7 +549,6 @@ pub enum CapyCheckbox {
 pub enum CapyMenuButton {
     #[default]
     Standard,
-    LayerBlend,
     PaletteSelector,
 }
 
@@ -1055,11 +1049,10 @@ impl MenuButtonCatalog for CapyTheme {
         match class {
             CapyMenuButton::Standard => {
                 s.text = m.typography.header;
-            }
-            CapyMenuButton::LayerBlend => {
-                s.text = m.typography.header;
                 s.dropdown_icon = "layer-chevron-down-symbolic";
-                s.text_gap = m.spacing.md;
+                s.chevron_color = s.text_color;
+                s.chevron_size = m.icon.md;
+                s.text_gap = m.spacing.sm;
             }
             CapyMenuButton::PaletteSelector => {
                 s.fill = self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);

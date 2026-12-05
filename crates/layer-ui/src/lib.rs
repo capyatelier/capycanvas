@@ -1516,6 +1516,48 @@ pub struct LayerState {
     pub paper: Option<LayerPaper>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum LayerRowControl { Visibility, Selection, Content, Load, Link, Mask, Paper }
+
+impl LayerRowControl {
+    pub fn label(self, row: &LayerState) -> MessageId {
+        use MessageId as M;
+        match self {
+            Self::Visibility => match (row.selection_layer, row.visible) {
+                (true, true) => M::NATIVE_LAYERS_HIDE_SELECTION, (true, false) => M::NATIVE_LAYERS_SHOW_SELECTION,
+                (false, true) => M::NATIVE_LAYERS_HIDE, (false, false) => M::NATIVE_LAYERS_SHOW,
+            },
+            Self::Selection => M::NATIVE_LAYERS_SELECT_ROW_HELP,
+            Self::Content if row.group && row.collapsed => M::NATIVE_LAYERS_EXPAND,
+            Self::Content if row.group => M::NATIVE_LAYERS_COLLAPSE,
+            Self::Content => M::NATIVE_LAYERS_EDIT_CONTENT,
+            Self::Load => M::RESOURCES_SELECTION_MENU_LOAD_SELECTION,
+            Self::Link if row.mask_linked => M::NATIVE_LAYERS_UNLINK_MASK,
+            Self::Link => M::NATIVE_LAYERS_LINK_MASK_TO_LAYER,
+            Self::Mask => M::NATIVE_LAYERS_EDIT_MASK,
+            Self::Paper => M::RESOURCES_PAPER_CHOOSE,
+        }
+    }
+
+    pub fn action(self, row: &LayerState) -> Option<UiAction> {
+        let id = row.id;
+        let action = match self {
+            Self::Visibility => LayerAction::Visibility { id, value: !row.visible },
+            Self::Selection => LayerAction::ToggleSelection { id },
+            Self::Content if row.group => LayerAction::Collapse { id },
+            Self::Content => LayerAction::Select { id, mask: false },
+            Self::Paper if row.paper.is_some() => LayerAction::Select { id, mask: false },
+            Self::Link if row.has_mask && !row.locked => LayerAction::LinkMask { id, value: !row.mask_linked },
+            Self::Mask if row.has_mask => LayerAction::Select { id, mask: true },
+            Self::Load if row.selection_layer => return Some(UiAction::Selection { action: SelectionAction::LoadLayer {
+                id, mode: SelectionMode::New, inverted: false,
+            }}),
+            _ => return None,
+        };
+        Some(UiAction::Layer { action })
+    }
+}
+
 impl LayerState {
     pub fn can_drag(&self, kind: PointerKind, handle: bool, at_rest: bool) -> bool {
         at_rest && if handle { self.drag_from_handle } else { self.drag_from_body.contains(&kind) }

@@ -1,18 +1,17 @@
 use accesskit::{Action, NodeId, Role};
-use ctk::a11y::{FocusPriority, labeled_button, labeled_node};
+use ctk::a11y::{FocusPriority, labeled_node};
 use ctk::{Border, Flex, InlineEditorGeometry, Interaction, Main, PaintCtx, Span, TextInputView, place};
 use ctk_scene::{Color, Edges, FillStyle, IconId, Radii, Rect, ShapeKind, StrokeAlign, TextAlign, TextTruncate};
-use layer_ui::{LayerConnection, LayerDropPosition, LayerFooterButton, LayerRelationKind, LayerState, Localizer, MessageId, NativeCaption};
+pub use layer_ui::LayerRowControl;
+use layer_ui::{LayerConnection, LayerDropPosition, LayerRelationKind, LayerState, Localizer, MessageId, NativeCaption};
 
 use crate::CapyMetrics;
 use crate::metrics::layers as lm;
 use crate::theme::{CapyClass, CapyTheme};
 
-pub const LAYER_THUMB_SIZE: f32 = 28.0;
 pub const LAYER_THUMB_RADIUS: f32 = 15.0 * 0.54;
 pub const LAYER_TYPE_BADGE_SIZE: f32 = 14.0;
 pub const LAYER_TYPE_BADGE_ICON: f32 = 12.0;
-pub const LAYER_ROW_PAD_X: f32 = 6.0;
 pub const LAYER_ROW_COL_GAP: f32 = 4.0;
 pub const LAYER_VIS_COL_WIDTH: f32 = 22.0;
 pub const LAYER_SEL_COL_WIDTH: f32 = 20.0;
@@ -53,20 +52,6 @@ pub struct LayerThumbSpec<'a> {
 
 pub fn layer_depth_indent(depth: u32) -> f32 {
     (depth as f32 * lm::DEPTH_STEP).min(lm::DEPTH_MAX)
-}
-
-pub fn layer_footer_button_icon(button: LayerFooterButton) -> &'static str {
-    use LayerFooterButton as B;
-    match button {
-        B::NewLayer => "layer-add-layer-symbolic",
-        B::NewVectorLayer => "layer-add-vector-layer-symbolic",
-        B::NewGroup => "layer-folder-symbolic",
-        B::NewSelectionLayer => "layer-selection-brush-symbolic",
-        B::AddMask => "layer-mask-symbolic",
-        B::AddFilter => "layer-add-filter-symbolic",
-        B::ImportImage => "layer-image-symbolic",
-        B::Delete => "layer-delete-symbolic",
-    }
 }
 
 pub fn layer_swipe_visual(id: &str) -> (LayerSwipeTone, &'static str) {
@@ -113,12 +98,12 @@ pub struct LayerHeaderSlots {
 
 impl LayerHeaderSlots {
     pub fn compute(rect: Rect, m: &CapyMetrics) -> Self {
-        let blend_w = ((rect.width - m.spacing.md) * 0.5).clamp(lm::BLEND_MIN_WIDTH, lm::BLEND_MAX_WIDTH);
-        let blend = place(rect, Span::start(0.0, blend_w), Span::start(1.0, lm::HEADER_ROW1_HEIGHT - 2.0));
-        let sx = blend.max_x() + m.spacing.md;
-        let slider = Rect::new(sx, blend.y, (rect.max_x() - sx).max(lm::OPACITY_SLIDER_MIN_WIDTH), blend.height);
-        let row2_y = rect.y + lm::HEADER_ROW1_HEIGHT + lm::HEADER_ROW2_GAP;
-        let btn_sz = (rect.max_y() - row2_y).clamp(lm::TOGGLE_MIN_SIZE, lm::TOGGLE_MAX_SIZE);
+        let gap = m.spacing.md.min(rect.width);
+        let width = (rect.width - gap) * 0.5;
+        let blend = Rect::new(rect.x, rect.y, width, lm::ACTION_BTN_SIZE);
+        let slider = blend.translate(width + gap, 0.);
+        let row2_y = blend.max_y() + m.spacing.xs;
+        let btn_sz = lm::ACTION_BTN_SIZE;
         let row2 = (0..4).fold(Flex::row().gap(m.spacing.xs).overflow(0.5), |f, _| f.slot(Main::Fixed(btn_sz), Span::FILL));
         let mut toggles = [Rect::ZERO; 4];
         for (i, r) in row2.place(Rect::new(rect.x, row2_y, rect.width, btn_sz)) { toggles[i] = r; }
@@ -134,6 +119,7 @@ pub struct LayerFooterSlots {
 
 impl LayerFooterSlots {
     pub fn compute(rect: Rect, count: usize, m: &CapyMetrics) -> Self {
+        let rect = place(rect, Span::inset(layer_ui::LAYER_EDGE_INSET, 0.), Span::FILL);
         let gap = m.spacing.xs;
         let btn_sz = lm::ACTION_BTN_SIZE.min(rect.height).max(lm::FOOTER_BTN_MIN_SIZE);
         let icon_span = Span::Center { size: m.icon.md };
@@ -148,20 +134,19 @@ impl LayerFooterSlots {
 pub fn layer_connection_span(
     kind: LayerConnectionKind,
     list_y: f32,
-    stride: f32,
     row_h: f32,
     a: usize,
     b: usize,
 ) -> (f32, f32) {
-    let inset = (row_h - LAYER_THUMB_SIZE) * 0.5;
+    let inset = (row_h - lm::THUMB_SIZE) * 0.5;
     match kind {
         LayerConnectionKind::Clip => (
-            list_y + a as f32 * stride + inset,
-            list_y + b as f32 * stride + inset + LAYER_THUMB_SIZE,
+            list_y + a as f32 * row_h + inset,
+            list_y + b as f32 * row_h + inset + lm::THUMB_SIZE,
         ),
         LayerConnectionKind::Effect => (
-            list_y + a as f32 * stride + inset + LAYER_THUMB_SIZE,
-            list_y + b as f32 * stride + inset,
+            list_y + a as f32 * row_h + inset + lm::THUMB_SIZE,
+            list_y + b as f32 * row_h + inset,
         ),
     }
 }
@@ -185,46 +170,32 @@ impl LayerRowSlots {
     }
     fn for_mode(row: Rect, layer: &LayerState, m: &CapyMetrics, compact: bool) -> Self {
         let (sp, ic) = (m.spacing, m.icon);
-        let sq = |size| Span::Center { size };
-        let btn = (Main::Fixed(lm::ACTION_BTN_SIZE), sq(lm::ACTION_BTN_SIZE));
-        let mut slots = Flex::row().slot_after(sp.xs, btn.0, btn.1);
-        if !compact { slots = slots.slot_after(sp.xs, btn.0, btn.1); }
-        slots = slots.slot_after(sp.xs + layer_depth_indent(layer.depth), Main::Fixed(LAYER_THUMB_SIZE), sq(LAYER_THUMB_SIZE));
-        let selection_layer = layer.selection_layer && !compact;
-        let mut trail = sp.sm;
-        if selection_layer {
-            slots = slots.slot_after(trail, btn.0, btn.1);
-            trail = sp.xs;
-        }
-        if layer.has_mask {
-            slots = slots
-                .slot_after(trail, Main::Fixed(ic.sm), sq(ic.xl))
-                .slot_after(sp.xs, Main::Fixed(LAYER_THUMB_SIZE), sq(LAYER_THUMB_SIZE));
-            trail = sp.sm;
-        }
-        if layer.paper.is_some() {
-            slots = slots.slot_after(trail, Main::Fixed(LAYER_THUMB_SIZE), sq(LAYER_THUMB_SIZE));
-            trail = sp.sm;
-        }
-        slots = slots
-            .slot_after(trail + sp.xs, Main::Fill { min: lm::LABEL_MIN_WIDTH }, Span::FILL)
-            .slot_after(sp.sm, Main::Fixed(ic.chevron), sq(ic.chevron));
-        if layer.can_drop_below {
-            slots = slots.slot_after(sp.sm, Main::Fixed(ic.md), sq(ic.md));
-        }
-        let inner = place(row, Span::inset(sp.pad_compact, 0.0), Span::FILL);
+        let thumb = (Main::Fixed(lm::THUMB_SIZE), Span::Center { size: lm::THUMB_SIZE });
+        let mut slots = Flex::row().gap(sp.xs).slot(Main::Fixed(lm::ACTION_BTN_SIZE), Span::FILL);
+        if !compact { slots = slots.slot(Main::Fixed(lm::ACTION_BTN_SIZE), Span::FILL); }
+        let gutter = 3. + sp.xs;
+        slots = slots.slot_after(sp.xs + layer_depth_indent(layer.depth) + gutter, thumb.0, thumb.1);
+        let (load, mask, paper, grip) = (!compact && layer.selection_layer, !compact && layer.has_mask,
+            !compact && layer.paper.is_some(), !compact && layer.can_drop_below);
+        if load { slots = slots.slot(thumb.0, thumb.1); }
+        if mask { slots = slots.slot(Main::Fixed(10.), Span::FILL).slot(thumb.0, thumb.1); }
+        if paper { slots = slots.slot(thumb.0, thumb.1); }
+        slots = slots.slot_after(sp.xs + sp.md, Main::Fill { min: lm::LABEL_MIN_WIDTH }, Span::FILL)
+            .slot(Main::Fixed(ic.chevron), Span::FILL);
+        if grip { slots = slots.slot(Main::Fixed(ic.md), Span::FILL); }
+        let inner = place(row, Span::inset(layer_ui::LAYER_EDGE_INSET, 0.), Span::inset(sp.xs, 0.));
         let mut rects = slots.place(inner).map(|(_, r)| r);
         let mut next = || rects.next().unwrap_or(Rect::ZERO);
         Self {
             eye: next(),
             sel: if compact { Rect::ZERO } else { next() },
             thumb: next(),
-            load: selection_layer.then(&mut next),
-            mask: layer.has_mask.then(|| (next(), next())),
-            paper: layer.paper.is_some().then(&mut next),
+            load: load.then(&mut next),
+            mask: mask.then(|| (next(), next())),
+            paper: paper.then(&mut next),
             label: next(),
             lock: next(),
-            grip: layer.can_drop_below.then(&mut next),
+            grip: grip.then(&mut next),
         }
     }
 }
@@ -233,17 +204,18 @@ impl LayerRowSlots {
 pub struct LayerRowHitGeometry {
     pub row: Rect,
     pub thumb: Rect,
+    pub title: Rect,
     pub grip: Option<Rect>,
 }
 
 impl LayerRowHitGeometry {
-    pub fn relative_to_body(row: Rect, slots: LayerRowSlots, body: Rect) -> Self {
-        Self { row, thumb: slots.thumb, grip: slots.grip }.translated(-body.x, -body.y)
+    fn relative_to_body(row: Rect, slots: LayerRowSlots, title: Rect, body: Rect) -> Self {
+        Self { row, title, thumb: slots.thumb, grip: slots.grip }.translated(-body.x, -body.y)
     }
 
     pub fn translated(self, dx: f32, dy: f32) -> Self {
         Self {
-            row: self.row.translate(dx, dy), thumb: self.thumb.translate(dx, dy),
+            row: self.row.translate(dx, dy), title: self.title.translate(dx, dy), thumb: self.thumb.translate(dx, dy),
             grip: self.grip.map(|r| r.translate(dx, dy)),
         }
     }
@@ -251,14 +223,11 @@ impl LayerRowHitGeometry {
     pub fn at_body(self, body: Rect) -> Self { self.translated(body.x, body.y) }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayerRowControl { Visibility, Selection, Load, Link, Mask, Paper }
-
 #[derive(Default)]
 pub struct LayerRowInteraction {
     pub row: Interaction,
     pub rename: Interaction,
-    controls: [Interaction; 6],
+    controls: [Interaction; 7],
 }
 
 impl LayerRowInteraction {
@@ -267,25 +236,24 @@ impl LayerRowInteraction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum LayerA11yKind { Row, Visibility, Selection, Name, RenameInput }
+pub enum LayerA11yKind { Row, Control(LayerRowControl), RenameInput }
 
-pub struct LayerRowA11yIds {
-    pub list: NodeId, pub row: NodeId, pub visibility: NodeId, pub selection: NodeId,
-    pub name: NodeId, pub rename: NodeId, pub rename_run: NodeId,
+#[derive(Clone, Copy)]
+pub struct LayerRowSemantics {
+    pub list: NodeId, pub row: NodeId, pub rename: NodeId, pub rename_run: NodeId, pub platform: layer_ui::Platform,
 }
 
-pub struct LayerRowMountedBounds {
-    pub body: Rect,
-    pub visibility: Option<Rect>,
-    pub selection: Option<Rect>,
-    pub rename: Option<Rect>,
-    pub clip: Rect,
+impl LayerRowSemantics {
+    pub fn name(row: NodeId) -> NodeId { ctk::a11y::keyed_node(row.0, "name") }
+    pub fn control(row: NodeId, control: LayerRowControl) -> NodeId { ctk::a11y::keyed_node(row.0, ("control", control)) }
 }
 
 pub struct LayerRowView<'a> {
     pub row: Rect,
     pub slots: LayerRowSlots,
     pub body: Rect,
+    pub title: Rect,
+    subtitle_rect: Option<Rect>,
     pub rename_box: Option<Rect>,
     pub layer: &'a LayerState,
     rename: Option<&'a InlineEditorGeometry>,
@@ -300,72 +268,102 @@ impl<'a> LayerRowView<'a> {
         let slots = LayerRowSlots::for_mode(row, layer, m, compact);
         let body = Rect::new(slots.thumb.x, row.y, (row.max_x() - slots.thumb.x).max(lm::BODY_HIT_MIN_WIDTH), row.height);
         let rename_box = rename.map(|_| layer_rename_box_rect(row, slots.label, m));
-        Self { row, slots, body, layer, rename, rename_box,
-            subtitle: (!compact).then(|| layer_row_subtitle(rename.is_some(), opacity_override, &layer.description)).flatten() }
+        let subtitle = (!compact).then(|| layer_row_subtitle(rename.is_some(), opacity_override, &layer.description)).flatten();
+        let lh = m.typography.body.line_height;
+        let title = Rect::new(slots.label.x, if subtitle.is_some() { row.y + m.spacing.xs } else { row.y + (row.height - lh) * 0.5 }, slots.label.width, lh);
+        let subtitle_rect = subtitle.as_ref().map(|_| Rect::new(title.x, row.y + lm::SUBTITLE_TOP_OFFSET, title.width, m.typography.sm.line_height));
+        Self { row, slots, body, layer, rename, rename_box, title, subtitle, subtitle_rect }
     }
 
     pub fn wants_thumbnail(&self) -> bool { self.layer.has_thumbnail && !self.layer.adjustment_effect }
-    pub fn hit_geometry(&self) -> LayerRowHitGeometry { LayerRowHitGeometry::relative_to_body(self.row, self.slots, self.body) }
+    pub fn hit_geometry(&self) -> LayerRowHitGeometry { LayerRowHitGeometry::relative_to_body(self.row, self.slots, self.title, self.body) }
     pub fn controls(&self) -> impl Iterator<Item = (LayerRowControl, Rect)> {
         use LayerRowControl as C;
         let s = self.slots;
-        [Some((C::Visibility, s.eye)), Some((C::Selection, s.sel)), s.load.map(|r| (C::Load, r)),
+        [Some((C::Visibility, s.eye)), Some((C::Selection, s.sel)), Some((C::Content, s.thumb)), s.load.map(|r| (C::Load, r)),
          s.mask.map(|(r, _)| (C::Link, r)), s.mask.map(|(_, r)| (C::Mask, r)), s.paper.map(|r| (C::Paper, r))]
             .into_iter().flatten().filter(|(_, rect)| !rect.is_empty())
     }
 
     pub fn declare_accessibility<T, O: Clone>(
-        &self, ctx: &mut PaintCtx<'_, T, O>, loc: &Localizer, ids: LayerRowA11yIds,
-        bounds: LayerRowMountedBounds, owner: O, mut bind: impl FnMut(NodeId, LayerA11yKind),
+        &self, ctx: &mut PaintCtx<'_, T, O>, loc: &Localizer, ids: LayerRowSemantics,
+        clip: Rect, owner: O, mut bind: impl FnMut(NodeId, LayerA11yKind),
     ) {
         if !ctx.declares_a11y() { return; }
+        let windows = ids.platform == layer_ui::Platform::Windows;
         let layer = self.layer;
-        let visible = |r: Rect| r.intersect(bounds.clip);
-        let raw_row = self.hit_geometry().at_body(bounds.body).row;
-        let row = visible(raw_row);
         let sy = ctx.scroll_y();
-        let raw = |r: Rect| r.translate(0., sy);
-        if row.is_empty() { return; }
+        let visible = |r: Rect| r.translate(0., -sy).intersect(clip);
+        let child = |tag| ctk::a11y::keyed_node(ids.row.0, tag);
+        let author = |tag| format!("layer-{}-{tag}", layer.id);
+        if visible(self.row).is_empty() { return; }
         bind(ids.row, LayerA11yKind::Row);
-        ctx.a11y_owned_scrolled(Some(ids.list), ids.row, owner.clone(), raw(raw_row), bounds.clip, || {
-            let mut n = labeled_node(Role::ListItem, format!("layer-row-{}", layer.id), NativeCaption::LayerRow { title: layer.label.clone() }.message(loc), Some(row));
+        ctx.a11y_owned_scrolled(Some(ids.list), ids.row, owner.clone(), self.row, clip, || {
+            let mut n = labeled_node(Role::ListItem, format!("layer-row-{}", layer.id), NativeCaption::LayerRow { title: layer.label.clone() }.message(loc), Some(visible(self.row)));
+            n.set_selected(layer.selected);
             for action in [Action::Click, Action::ScrollIntoView, Action::Focus, Action::ShowContextMenu] { n.add_action(action); }
             n
         });
-        for (kind, node, rect, tag, message) in [
-            (LayerA11yKind::Visibility, ids.visibility, bounds.visibility, "visibility", MessageId::RESOURCES_LAYER_MENU_VISIBILITY),
-            (LayerA11yKind::Selection, ids.selection, bounds.selection, "selection", MessageId::NATIVE_SEARCH_SELECTED),
-        ] {
-            if let Some(rect) = rect {
-                let r = visible(rect);
-                if r.is_empty() { continue; }
-                bind(node, kind);
-                ctx.a11y_owned_scrolled(Some(ids.row), node, owner.clone(), raw(rect), bounds.clip, || {
-                    let label = loc.text(message);
-                    let mut n = labeled_button(format!("layer-{}-{tag}", layer.id), label.as_ref(), r);
-                    if kind == LayerA11yKind::Selection && layer.selected { n.set_state_description(label.as_ref()); }
-                    n
-                });
+        for (control, rect) in self.controls() {
+            use LayerRowControl as C;
+            let bounds = visible(rect);
+            if bounds.is_empty() { continue; }
+            let tag = match control { C::Visibility => "visibility", C::Selection => "selection", C::Content => "content",
+                C::Load => "load", C::Link => "link", C::Mask => "mask", C::Paper => "paper" };
+            let id = LayerRowSemantics::control(ids.row, control);
+            bind(id, LayerA11yKind::Control(control));
+            ctx.a11y_owned_scrolled(Some(ids.row), id, owner.clone(), rect, clip, || {
+                let mut n = labeled_node(Role::Button, author(tag), loc.text(control.label(layer)).as_ref(), Some(bounds));
+                if control == C::Link && layer.locked { n.set_disabled(); }
+                else { n.add_action(Action::Click); n.add_action(Action::Focus); }
+                match control {
+                    C::Selection => {
+                        if !windows { n.set_selected(layer.selected); }
+                        if windows && layer.selected { n.set_state_description(loc.text(MessageId::NATIVE_SEARCH_SELECTED).as_ref()); }
+                        if layer.reference { n.set_description(loc.text(MessageId::COMMAND_SELECTION_REFERENCE).as_ref()); }
+                    }
+                    C::Content | C::Mask => { n.add_action(Action::ShowContextMenu); }
+                    C::Paper => if let Some(paper) = &layer.paper { n.set_description(paper.label.as_ref()); },
+                    _ => {}
+                }
+                n
+            });
+            if control == C::Selection && layer.drawing {
+                ctx.a11y_owned_scrolled(Some(id), child("drawing"), owner.clone(), rect, clip, || labeled_node(
+                    Role::Image, author("drawing"), loc.text(MessageId::NATIVE_LAYERS_DRAWING_TARGET).as_ref(), Some(bounds)));
             }
         }
-        if let (Some(geometry), Some(rect)) = (self.rename, bounds.rename.filter(|r| !visible(*r).is_empty())) {
-            let r = visible(rect);
+        if let (Some(geometry), Some(rect)) = (self.rename, self.rename_box.filter(|r| !visible(*r).is_empty())) {
             bind(ids.rename, LayerA11yKind::RenameInput);
-            let (input, text) = geometry.accessibility(format!("layer-{}-rename", layer.id), "Rename layer", r, ids.rename_run);
-            ctx.a11y_owned_scrolled(None, ids.rename_run, owner.clone(), raw(rect), bounds.clip, || text);
-            ctx.a11y_owned_scrolled(Some(ids.row), ids.rename, owner.clone(), raw(rect), bounds.clip, || input);
+            let label = loc.text(if layer.group { MessageId::RESOURCES_LAYER_MENU_RENAME_GROUP } else { MessageId::RESOURCES_LAYER_MENU_RENAME_LAYER });
+            let (input, text) = geometry.accessibility(author("rename"), &label, visible(rect), ids.rename_run);
+            ctx.a11y_owned_scrolled(None, ids.rename_run, owner.clone(), rect, clip, || text);
+            ctx.a11y_owned_scrolled(Some(ids.row), ids.rename, owner.clone(), rect, clip, || input);
             ctx.request_focus(FocusPriority::INLINE_EDIT, ids.rename);
+        } else {
+            for (tag, rect, label) in [("name", Some(self.title), layer.label.as_str()),
+                ("description", self.subtitle_rect, self.subtitle.as_deref().unwrap_or_default())] {
+                if let Some(rect) = rect.filter(|r| !visible(*r).is_empty()) {
+                    let name_button = windows && tag == "name";
+                    if name_button { bind(child(tag), LayerA11yKind::Row); }
+                    ctx.a11y_owned_scrolled(Some(ids.row), child(tag), owner.clone(), rect, clip, || {
+                        let mut node = labeled_node(if name_button { Role::Button } else { Role::Label }, author(tag), label, Some(visible(rect)));
+                        if name_button { node.add_action(Action::Click); node.add_action(Action::Focus); }
+                        node
+                    });
+                }
+            }
         }
-        let name = visible(bounds.body);
-        if !name.is_empty() {
-            bind(ids.name, LayerA11yKind::Name);
-            ctx.a11y_owned_scrolled(Some(ids.row), ids.name, owner, raw(bounds.body), bounds.clip, || labeled_button(format!("layer-{}-name", layer.id), layer.label.as_str(), name));
+        let lock = self.slots.lock;
+        if (layer.locked || layer.alpha_locked) && !visible(lock).is_empty() {
+            ctx.a11y_owned_scrolled(Some(ids.row), child("lock"), owner, lock, clip, || labeled_node(
+                Role::Image, author("lock"), loc.text(if layer.locked { MessageId::NATIVE_LAYERS_LOCKED } else { MessageId::NATIVE_LAYERS_ALPHA_LOCKED }).as_ref(), Some(visible(lock))));
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn paint<T, O>(
-        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, interaction: &LayerRowInteraction,
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, loc: Option<&Localizer>, interaction: &LayerRowInteraction,
         thumbnail: Option<u64>, mask_thumbnail: Option<u64>, dragging: bool,
         mut element: impl FnMut(super::ElementKind, Rect, Option<&str>),
     ) {
@@ -373,19 +371,21 @@ impl<'a> LayerRowView<'a> {
         let (layer, row, slots, ic) = (self.layer, self.row, self.slots, theme.metrics.icon);
         let state = interaction.row.with(Interaction::SELECTED, layer.selected);
         element(E::ListRow, row, Some(&layer.label));
+        if let Some(loc) = loc {
+            for (control, rect) in self.controls() {
+                element(E::Button, rect, Some(&loc.text(control.label(layer))));
+            }
+        }
         paint_layer_row_frame(ctx, theme, row, dragging, state);
         let visible = layer.visible && !layer.visibility_blocked;
         paint_layer_icon(ctx, theme, slots.eye, if visible { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" },
             ic.md, if visible { Tone::Active } else { Tone::Dim }, interaction.get(C::Visibility));
-        element(E::Button, slots.eye, Some("visibility"));
         if !slots.sel.is_empty() {
             paint_layer_icon(ctx, theme, slots.sel, layer.selection_icon, ic.md,
                 if layer.drawing || layer.selected { Tone::Accent } else { Tone::Subtle }, interaction.get(C::Selection));
-            element(E::Button, slots.sel, Some(layer.selection_icon));
         }
 
         let wants_thumb = self.wants_thumbnail();
-        element(E::Button, slots.thumb, None);
         if wants_thumb { element(E::CustomDrawing, slots.thumb, None); }
         let folder_icon = layer.group.then_some(if layer.collapsed { "layer-folder-symbolic" } else { "layer-folder-open-symbolic" });
         paint_layer_thumbnail(ctx, theme, &LayerThumbSpec {
@@ -395,22 +395,19 @@ impl<'a> LayerRowView<'a> {
             editing: layer.content_selected,
             type_badge_icon: wants_thumb.then(|| folder_icon.or_else(|| (!layer.selection_layer).then_some(layer.content_icon.as_deref()).flatten())).flatten(),
             pass_through_icon: layer.pass_through.then_some("layer-group-pass-through-symbolic"),
-            state,
+            state: interaction.get(C::Content),
         });
         if let Some(r) = slots.load {
             let icon = "layer-selection-load-symbolic";
             paint_layer_icon(ctx, theme, r, icon, ic.md, Tone::Active, interaction.get(C::Load));
-            element(E::Button, r, Some(icon));
         }
         if let Some((link, mask)) = slots.mask {
             let icon = if layer.mask_linked { "layer-link-symbolic" } else { "layer-unlink-symbolic" };
             paint_layer_icon(ctx, theme, link, icon, ic.xs, Tone::Subtle, interaction.get(C::Link));
-            element(E::Button, link, Some(icon));
-            element(E::Button, mask, None); element(E::CustomDrawing, mask, None);
+            element(E::CustomDrawing, mask, None);
             paint_layer_mask_thumbnail(ctx, theme, mask, mask_thumbnail, layer.mask_selected, !layer.mask_enabled, interaction.get(C::Mask));
         }
         if let Some(r) = slots.paper {
-            element(E::Button, r, Some("paper-texture"));
             paint_paper_tile(ctx, theme, r, None, layer.content_selected && !wants_thumb, interaction.get(C::Paper));
         }
         if let Some(r) = slots.grip {
@@ -424,8 +421,9 @@ impl<'a> LayerRowView<'a> {
             paint_layer_inline_rename(ctx, theme, r, geometry, interaction.rename);
             element(E::TextRun, r, Some(&geometry.display_text));
         } else {
-            let title = paint_layer_row_labels(ctx, theme, row, slots.label, &layer.label, self.subtitle.as_deref(), !visible);
-            element(E::TextRun, title, Some(&layer.label));
+            paint_layer_title(ctx, theme, self.title, &layer.label, self.subtitle_rect, self.subtitle.as_deref(), !visible);
+            element(E::TextRun, self.title, Some(&layer.label));
+            if let Some(sub) = self.subtitle_rect { element(E::TextRun, sub, self.subtitle.as_deref()); }
         }
     }
 }
@@ -445,7 +443,7 @@ pub fn paint_layer_connections_mode<T, O>(
     let m = &theme.metrics;
     let order: std::collections::HashMap<_, _> = layers.iter().enumerate().map(|(i, l)| (l.id, i)).collect();
     let anchor = &layers[visible.start];
-    let row = Rect::new(list.x, list.y + visible.start as f32 * m.layer_row_stride(), list.width, m.layer_row_height);
+    let row = Rect::new(list.x, list.y + visible.start as f32 * m.layer_row_height, list.width, m.layer_row_height);
     let column = LayerRowSlots::for_mode(row, anchor, m, compact).thumb.x - layer_depth_indent(anchor.depth);
     for conn in connections {
         let (Some(&a), Some(&b)) = (order.get(&conn.from), order.get(&conn.to)) else { continue; };
@@ -455,7 +453,7 @@ pub fn paint_layer_connections_mode<T, O>(
             LayerRelationKind::Effect if b == a + 1 => LayerConnectionKind::Effect,
             LayerRelationKind::Effect => continue,
         };
-        let (top, bottom) = layer_connection_span(kind, list.y, m.layer_row_stride(), m.layer_row_height, a, b);
+        let (top, bottom) = layer_connection_span(kind, list.y, m.layer_row_height, a, b);
         paint_layer_connection(ctx, theme, kind, column + layer_depth_indent(conn.depth), top, bottom);
     }
 }
@@ -532,7 +530,7 @@ fn tile_content<T, O>(ctx: &mut PaintCtx<'_, T, O>, rect: Rect, texture_id: Opti
 
 fn tile_outline<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, editing: bool, state: Interaction, content: bool) {
     let c = &theme.palette;
-    let (ink, width, offset, align) = if editing { (c.accent, 3.0, -2.0, StrokeAlign::Outside) }
+    let (ink, width, offset, align) = if editing || state.is_focus_visible() { (c.accent, 3.0, -2.0, StrokeAlign::Outside) }
         else if state.is_pressed() { (c.text.with_alpha(if content { 0.35 } else { 0.28 }), 1.5, 0.0, StrokeAlign::Inside) }
         else if state.is_hovered() { (c.text.with_alpha(if content { 0.22 } else { 0.28 }), 1.5, 0.0, StrokeAlign::Inside) }
         else { return; };
@@ -618,11 +616,11 @@ pub fn paint_add_paper_row<T, O>(
     } else {
         c.secondary_text
     };
-    let ts = m.typography.label;
+    let ts = m.typography.body;
     let tw = ctx.measure_text(label, ts, Some((rect.width - m.icon.md - 18.0).max(12.0))).width;
     let gap = 6.0;
     let total = m.icon.md + gap + tw;
-    let start_x = (rect.x + (rect.width - total) * 0.5).max(rect.x + LAYER_ROW_PAD_X);
+    let start_x = (rect.x + (rect.width - total) * 0.5).max(rect.x + layer_ui::LAYER_EDGE_INSET);
     let ir = Rect::new(start_x, rect.y + (rect.height - m.icon.md) * 0.5, m.icon.md, m.icon.md);
     ctx.declare(ir).icon_id(IconId::intern(icon), ink, Some(m.icon.md)).finish();
     let tr = Rect::new(
@@ -640,24 +638,6 @@ pub fn paint_add_paper_row<T, O>(
     }
 }
 
-pub fn paint_layer_row_labels<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    row_r: Rect,
-    label_r: Rect,
-    title: &str,
-    subtitle: Option<&str>,
-    muted: bool,
-) -> Rect {
-    let m = &theme.metrics;
-    let lh = m.typography.label.line_height;
-    let ly = if subtitle.is_some() { row_r.y + m.spacing.xs } else { row_r.y + (row_r.height - lh) * 0.5 };
-    let title_r = Rect::new(label_r.x, ly, label_r.width, lh);
-    let sub_r = subtitle.map(|_| Rect::new(label_r.x, row_r.y + lm::SUBTITLE_TOP_OFFSET, label_r.width, m.typography.sm.line_height));
-    paint_layer_title(ctx, theme, title_r, title, sub_r, subtitle, muted);
-    title_r
-}
-
 pub fn paint_layer_title<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -670,7 +650,7 @@ pub fn paint_layer_title<T, O>(
     let c = &theme.palette;
     let title_color = if muted { c.secondary_text } else { c.text };
     ctx.declare(title_rect)
-        .text(title, theme.metrics.typography.label, title_color, TextAlign::Start)
+        .text(title, theme.metrics.typography.body, title_color, TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis)
         .finish();
     if let (Some(sr), Some(sub)) = (subtitle_rect, subtitle) {
@@ -1019,7 +999,7 @@ mod tests {
             assert_eq!(geometry.row, row.translate(-52.0, -4.0));
             assert_eq!(geometry.thumb, view.slots.thumb.translate(-52.0, -4.0));
             assert_eq!(geometry.grip, view.slots.grip.map(|r| r.translate(-52.0, -4.0)));
-            view.paint(ctx, theme, &LayerRowInteraction::default(), None, None, false,
+            view.paint(ctx, theme, Some(&Localizer::shared(layer_ui::UiLanguage::English)), &LayerRowInteraction::default(), None, None, false,
                 |kind, rect, _| reported.push((kind, rect)));
         });
         assert!(!commands.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { .. })));
@@ -1065,7 +1045,7 @@ mod tests {
     fn thumbnail_editing_outline_is_3px_accent_inset_neg2_and_independent_of_row_selection() {
         let cmds = paint_with(|ctx, t| {
             paint_layer_thumbnail(ctx, t, &LayerThumbSpec {
-                rect: Rect::new(10.0, 4.0, LAYER_THUMB_SIZE, LAYER_THUMB_SIZE),
+                rect: Rect::new(10.0, 4.0, lm::THUMB_SIZE, lm::THUMB_SIZE),
                 texture_id: None,
                 fill_color: None,
                 fallback_icon: None,
@@ -1124,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn depth_indent_single_indent_slots_and_footer_icons() {
+    fn depth_indent_single_indent_slots() {
         assert_eq!(layer_depth_indent(0), 0.0);
         assert_eq!(layer_depth_indent(1), 8.0);
         assert_eq!(layer_depth_indent(3), 24.0);
@@ -1137,10 +1117,5 @@ mod tests {
         let s1 = LayerRowSlots::for_layer(row, &layer, m);
         assert!((s1.thumb.x - s0.thumb.x - 8.0).abs() < 0.01);
 
-        assert_eq!(layer_footer_button_icon(LayerFooterButton::NewLayer), "layer-add-layer-symbolic");
-        assert_eq!(layer_footer_button_icon(LayerFooterButton::NewGroup), "layer-folder-symbolic");
-        assert_eq!(layer_footer_button_icon(LayerFooterButton::ImportImage), "layer-image-symbolic");
-        assert_eq!(layer_footer_button_icon(LayerFooterButton::Delete), "layer-delete-symbolic");
-        assert_eq!(layer_footer_button_icon(LayerFooterButton::AddFilter), "layer-add-filter-symbolic");
     }
 }

@@ -8,7 +8,7 @@ use layer_ui::{
 use crate::{
     hit::{ComponentKey, PanelSlot}, workspace::WorkspacePart,
     host::{CapyEventCtx, HostState},
-    panels::AppIntent, popup::active_document_id_str, targets::{A11yBinding, LayerA11yKind},
+    panels::AppIntent, targets::{A11yBinding, LayerA11yKind},
 };
 use super::{action_update, column_icon_node_id, panel_tab_node_id};
 
@@ -97,17 +97,19 @@ pub(crate) fn action_panel(
                 _ => None,
             }
         },
-        B::Layer { kind, document_id, layer_id } => {
-            let Some(layer) = live_layer(ctx.state(), document_id.as_deref(), layer_id) else {
+        B::Layer { kind, document, layer_id } => {
+            let Some(layer) = live_layer(ctx.state(), document, layer_id) else {
                 return Some(Update::ignored());
             };
-            let (id, visible) = (layer.id, layer.visible);
+            let id = layer.id;
             let layer_act = |action| Some(action_update(UiAction::Layer { action }));
             match (kind, req.action) {
-                (K::Row | K::Name, Action::Click) => layer_act(LayerAction::Select { id, mask: false }),
-                (K::Row, Action::ShowContextMenu) => {
-                    let document = ctx.state().snapshot.as_ref()?.document.document_file.epoch;
-                    let key = crate::panels::PanelPartKey::LayerRow { document, layer: id };
+                (K::Row, Action::Click) => layer_act(LayerAction::SelectRow { id, extend: false, toggle: false }),
+                (K::Control(control), Action::Click) => control.action(layer).map(action_update),
+                (K::Row | K::Control(layer_ui::LayerRowControl::Content | layer_ui::LayerRowControl::Mask), Action::ShowContextMenu) => {
+                    let key = if kind == K::Control(layer_ui::LayerRowControl::Mask) {
+                        crate::panels::PanelPartKey::Action(crate::panels::layers::mask_action_key(document, id))
+                    } else { crate::panels::PanelPartKey::LayerRow { document, layer: id } };
                     let hit = ctx.parts().panel_hit(mount, &key)?;
                     ctx.show_panel_context_hit(hit, req.target_node)
                 }
@@ -118,11 +120,9 @@ pub(crate) fn action_panel(
                     let binding = *layout.scroll_bindings.get(&key)?;
                     let metrics = &layer_ui_kit::CAPY_METRICS;
                     Some(ctx.state_mut().panels.layers_mut(mount)?.scroll.reveal(
-                        index as f32 * metrics.layer_row_stride(), metrics.layer_row_height, binding,
+                        index as f32 * metrics.layer_row_height, metrics.layer_row_height, binding,
                     ))
                 }
-                (K::Selection, Action::Click) => layer_act(LayerAction::ToggleSelection { id }),
-                (K::Visibility, Action::Click) => layer_act(LayerAction::Visibility { id, value: !visible }),
                 (K::RenameInput, Action::SetValue) => {
                     if let Some(ActionData::Value(v)) = req.data.as_ref() {
                         ctx.state_mut().panels.set_inline_rename_text_for(mount, v);
@@ -158,10 +158,10 @@ pub(crate) fn action_panel(
     }
 }
 
-fn live_layer<'a>(
-    s: &'a HostState, document_id: Option<&str>, layer_id: u64,
-) -> Option<&'a layer_ui::LayerState> {
+fn live_layer(
+    s: &HostState, document: u64, layer_id: u64,
+) -> Option<&layer_ui::LayerState> {
     let snap = s.snapshot.as_deref()?;
-    (active_document_id_str(snap) == document_id)
+    (snap.document.document_file.epoch == document)
         .then(|| snap.document.layers.iter().find(|l| l.id == layer_id)).flatten()
 }

@@ -72,9 +72,8 @@ pub mod histogram {
 pub mod layers {
     use layer_ui::PANEL_CONTROL_METRICS;
 
-    pub const HEADER_HEIGHT: f32 = 56.0;
-    pub const FOOTER_HEIGHT: f32 = 28.0;
-    pub const HEADER_ROW1_HEIGHT: f32 = 28.0;
+    pub const HEADER_HEIGHT: f32 = 2. * PANEL_CONTROL_METRICS.control_height + PANEL_CONTROL_METRICS.compound_spacing;
+    pub const FOOTER_HEIGHT: f32 = PANEL_CONTROL_METRICS.control_height;
     pub const THUMB_SIZE: f32 = 30.0;
     pub const MASK_WIDTH: f32 = 26.0;
     pub const PAPER_SIZE: f32 = 28.0;
@@ -87,21 +86,14 @@ pub mod layers {
     pub const RENAME_BOX_HEIGHT: f32 = PANEL_CONTROL_METRICS.control_height;
     pub const RENAME_BOX_MIN_HEIGHT: f32 = 18.0;
     pub const RENAME_FONT_SIZE: f32 = crate::theme::UI_FONT_PX;
-    pub const BLEND_MIN_WIDTH: f32 = 52.0;
-    pub const BLEND_MAX_WIDTH: f32 = 140.0;
-    pub const TOGGLE_MIN_SIZE: f32 = 20.0;
-    pub const TOGGLE_MAX_SIZE: f32 = PANEL_CONTROL_METRICS.control_height;
     pub const THUMB_TAP_ZONE_WIDTH: f32 = 44.0;
     pub const MEASURE_EXTRA_HEIGHT: f32 = 16.0;
     pub const MIN_BODY_WIDTH: f32 = 32.0;
     pub const MIN_BODY_HEIGHT: f32 = 48.0;
-    pub const HEADER_MIN_WIDTH: f32 = 20.0;
     pub const FOOTER_SHOW_MIN_LIST_HEIGHT: f32 = 52.0;
     pub const LIST_MIN_HEIGHT: f32 = 24.0;
     pub const ROW_MIN_WIDTH: f32 = 32.0;
     pub const DROP_INDICATOR_HEIGHT: f32 = 3.0;
-    pub const OPACITY_SLIDER_MIN_WIDTH: f32 = 36.0;
-    pub const HEADER_ROW2_GAP: f32 = 3.0;
     pub const LABEL_MIN_WIDTH: f32 = 16.0;
     pub const PASS_THROUGH_BADGE_END: f32 = 13.0;
     pub const SUBTITLE_TOP_OFFSET: f32 = 21.0;
@@ -179,8 +171,6 @@ pub mod sizes {
 pub mod slider {
     pub const LABELED_MIN_WIDTH: f32 = 24.0;
     pub const LABELED_MIN_HEIGHT: f32 = 18.0;
-    pub const COMPACT_MIN_WIDTH: f32 = 24.0;
-    pub const COMPACT_MIN_HEIGHT: f32 = 14.0;
 }
 
 pub mod stats {

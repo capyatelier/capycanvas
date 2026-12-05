@@ -1,4 +1,6 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::Arc;
 use accesskit::NodeId;
 use ctk::{LocalHit, MountId, MountedPartBuilder, PartTable, ScrollAreaKey, ScrollHitOffset};
 use ctk_scene::Rect;
@@ -141,7 +143,7 @@ pub(crate) enum A11yBinding {
     PanelButton(LocalHit),
     PanelTextInput(u64),
     HdrIntensity(layer_ui::ColorEditContext),
-    Layer { kind: LayerA11yKind, document_id: Option<Arc<str>>, layer_id: u64 },
+    Layer { kind: LayerA11yKind, document: u64, layer_id: u64 },
     Numeric { hit: LocalHit, index: u8, input: bool },
 }
 

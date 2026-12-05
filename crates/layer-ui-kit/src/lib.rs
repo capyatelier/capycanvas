@@ -81,8 +81,7 @@ mod tests {
             (m.prop_toggle_height, 20.0),
             (m.prop_toggle_knob_diameter, 16.0),
             (m.dirty_expand_pad, 4.0),
-            (m.layer_row_height, 36.0),
-            (m.layer_row_stride(), 40.0),
+            (m.layer_row_height, 40.0),
             (metrics::layers::SWIPE_ACTION_WIDTH, 72.0),
         ];
         for (i, &(actual, want)) in expected.iter().enumerate() {

@@ -299,7 +299,7 @@ pub(crate) fn update_snapshot(
     let prev_rename = state.panels.inline_rename_focus_node();
     let preferred_rename_mount = components.focused_owner()
         .and_then(|key| components.mounts().get(&key));
-    let panels_rec = state.panels.reconcile_all(&next, state.last_scale, preferred_rename_mount);
+    let panels_rec = state.panels.reconcile_all(&next, state.snapshot.as_deref(), state.last_scale, preferred_rename_mount);
     reconcile_rename_focus(components, prev_rename, state.panels.inline_rename_focus_node());
     let reconciled = ws_rec || bubble_reconciled;
     if reconciled { state.glass.mark_all_moving_settled(); }

@@ -22,8 +22,6 @@ pub const DIVIDER_BASE: u64 = 15_000; pub const COLUMN_DRAWER_BASE: u64 = 18_000
 pub const COLUMN_ICON_BASE: u64 = 19_000; pub const PANEL_TAB_BASE: u64 = 20_000;
 pub const SLIDER_BASE: u64 = 30_000; pub const SLIDER_INPUT_BASE: u64 = 35_000;
 pub const LAYERS_LIST_NODE_ID: NodeId = NodeId(40_000); pub const LAYER_ROW_BASE: u64 = 40_100;
-pub const LAYER_NAME_BASE: u64 = 42_000; pub const LAYER_SELECTION_BASE: u64 = 44_000;
-pub const LAYER_VISIBILITY_BASE: u64 = 46_000;
 pub const LAYER_RENAME_RUN_NODE_ID: NodeId = NodeId(49_998);
 pub const LAYER_RENAME_NODE_ID: NodeId = NodeId(49_999);
 pub const COLOR_WHEEL_NODE_ID: NodeId = NodeId(50_000); pub const HDR_ARC_NODE_ID: NodeId = NodeId(50_001);
@@ -37,10 +35,7 @@ pub fn slider_input_node_id(panel: Panel, id: &crate::SliderId) -> NodeId { keye
 pub fn toolbar_tile_node_id(panel: Panel, tile_id: u32) -> NodeId { keyed_node(TOOLBAR_TILE_BASE, (panel, tile_id)) }
 pub fn panel_tab_node_id(group: u32, panel: Panel) -> NodeId { keyed_node(PANEL_TAB_BASE, (group, panel)) }
 pub fn column_icon_node_id(col: u32, group: u32, panel: Panel) -> NodeId { keyed_node(COLUMN_ICON_BASE, (col, group, panel)) }
-pub fn layer_row_node_id(mount: MountId, doc: Option<&str>, id: u64) -> NodeId { keyed_node(LAYER_ROW_BASE, (mount, doc, id)) }
-pub fn layer_name_node_id(mount: MountId, doc: Option<&str>, id: u64) -> NodeId { keyed_node(LAYER_NAME_BASE, (mount, doc, id)) }
-pub fn layer_selection_node_id(mount: MountId, doc: Option<&str>, id: u64) -> NodeId { keyed_node(LAYER_SELECTION_BASE, (mount, doc, id)) }
-pub fn layer_visibility_node_id(mount: MountId, doc: Option<&str>, id: u64) -> NodeId { keyed_node(LAYER_VISIBILITY_BASE, (mount, doc, id)) }
+pub fn layer_row_node_id(mount: MountId, epoch: u64, id: u64) -> NodeId { keyed_node(LAYER_ROW_BASE, (mount, epoch, id)) }
 
 pub(crate) fn panel_slug(panel: Panel) -> String { String::from(panel) }
 pub(crate) fn action_update(action: UiAction) -> Update<AppIntent> { Update::intent(AppIntent::from(action)) }

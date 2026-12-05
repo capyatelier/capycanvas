@@ -425,18 +425,15 @@ impl<'a> PanelContentContext<'a> {
     ) {
         paint_gradient_bar(&mut self.paint, self.theme, rect, radii, gradient, selected_stop, interaction);
     }
-    pub fn numeric_slider(&mut self, id: SliderId, label: Option<&str>, numeric: &NumericControl, base_value: f32, rect: Rect, enabled: bool) {
-        let (min_w, min_h) = if label.is_some() { (slider::LABELED_MIN_WIDTH, slider::LABELED_MIN_HEIGHT) }
-            else { (slider::COMPACT_MIN_WIDTH, slider::COMPACT_MIN_HEIGHT) };
-        if rect.width < min_w || rect.height < min_h { return; }
-        let (value, fill, mut readout, state) = self.slider_eval(&id, numeric, base_value);
-        if label.is_none() { readout.push('%'); }
+    pub fn numeric_slider(&mut self, id: SliderId, label: &str, numeric: &NumericControl, base_value: f32, rect: Rect, enabled: bool) {
+        if rect.width < slider::LABELED_MIN_WIDTH || rect.height < slider::LABELED_MIN_HEIGHT { return; }
+        let (value, fill, readout, state) = self.slider_eval(&id, numeric, base_value);
         let (pool, key) = (self.allocator, PropertyTarget::SliderThumb(self.panel_mount, id.clone()));
         let slider = PanelSliderDraw { label, readout: &readout, fill, rect, state: state.with(Interaction::DISABLED, !enabled) };
-        let layout = self.with_inventory(|paint, theme, record| slider.paint(paint, theme, pool, key, record));
-        if let Some(hit) = self.bind_slider(id.clone(), layout.thumb, layout.track, false, enabled.then_some(rect), layout.track, numeric, value) {
+        let (layout, thumb) = self.with_inventory(|paint, theme, record| slider.paint(paint, theme, pool, key, record));
+        if let Some(hit) = self.bind_slider(id.clone(), thumb, layout.track_rect, false, enabled.then_some(rect), layout.track_rect, numeric, value) {
             let input = self.scoped_node(slider_input_node_id(self.panel, &id));
-            self.declare_numeric(input, &id, numeric, value, layout.readout, NumericNode::Readout(hit));
+            self.declare_numeric(input, &id, numeric, value, layout.readout_rect, NumericNode::Readout(hit));
         }
     }
 }

@@ -47,40 +47,26 @@ pub fn paint_panel_menu<T, O>(
 }
 
 pub struct PanelSliderDraw<'a> {
-    pub label: Option<&'a str>,
+    pub label: &'a str,
     pub readout: &'a str,
     pub fill: f32,
     pub rect: Rect,
     pub state: Interaction,
 }
-pub struct PanelSliderLayout {
-    pub label: Option<Rect>,
-    pub readout: Rect,
-    pub track: Rect,
-    pub thumb: TransformId,
-}
 impl PanelSliderDraw<'_> {
     pub fn paint<T, O, K: Eq + std::hash::Hash>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, pool: &ctk::StableTransformPool<K>, key: K,
-        mut record: impl FnMut(super::ElementKind, Rect, Option<&str>)) -> PanelSliderLayout {
-        use ctk::{CompactSlider, LabeledSlider};
-        let Self { label, readout, fill, rect, state } = self;
-        let layout = if let Some(label) = label {
-            let class = CapySlider::Labeled;
-            let style = theme.slider_style(class, ctx.tone, state);
-            let layout = LabeledSlider::<CapySlider>::layout(rect, &style);
-            let thumb = ctx.slider_thumb(pool, key, layout.track_rect, false, fill);
-            LabeledSlider { class, label, readout, fill, rect, thumb_transform: thumb, state }.paint_layout(ctx, layout, &style);
-            PanelSliderLayout { label: Some(layout.label_rect), readout: layout.readout_rect, track: layout.track_rect, thumb }
-        } else {
-            let thumb = ctx.slider_thumb(pool, key, rect, false, fill);
-            let readout = CompactSlider { class: CapySlider::Compact, readout, fill, rect, thumb_transform: thumb, state }.paint(ctx, theme);
-            PanelSliderLayout { label: None, readout, track: rect, thumb }
-        };
+        mut record: impl FnMut(super::ElementKind, Rect, Option<&str>)) -> (ctk::LabeledSliderLayout, TransformId) {
         use super::ElementKind as E;
-        record(E::Slider, rect, Some(label.unwrap_or(readout)));
-        if let (Some(label), Some(bounds)) = (label, layout.label) { record(E::TextRun, bounds, Some(label)); }
-        record(E::TextRun, layout.readout, Some(readout));
-        layout
+        let Self { label, readout, fill, rect, state } = self;
+        let class = CapySlider::Labeled;
+        let style = theme.slider_style(class, ctx.tone, state);
+        let layout = ctk::LabeledSlider::<CapySlider>::layout(rect, &style);
+        let thumb = ctx.slider_thumb(pool, key, layout.track_rect, false, fill);
+        ctk::LabeledSlider { class, label, readout, fill, rect, thumb_transform: thumb, state }.paint_layout(ctx, layout, &style);
+        record(E::Slider, rect, Some(label));
+        record(E::TextRun, layout.label_rect, Some(label));
+        record(E::TextRun, layout.readout_rect, Some(readout));
+        (layout, thumb)
     }
 }
 
