@@ -1479,8 +1479,18 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
     let menu_scene = MenuPopup { class: DefaultClass, popup: &menu, hovered_item: Some(0), scale: 2.0 }.scene(&dark);
     assert!(menu_scene.full_redraw);
     assert_eq!(menu_scene.display_list.scale, 2.0);
-    assert_eq!(menu_scene.hit_regions.0.len(), 1);
-    assert!(menu_scene.hit_regions.0[0].opaque);
+    let hits = &menu_scene.hit_regions;
+    let [width, height] = menu.logical_size.map(|n| n as f32);
+    for item in &menu.items {
+        let r = item.rect;
+        assert!(hits.opaque_at([r.x + r.width / 2., r.y + r.height / 2.]));
+    }
+    for point in [[0.5, height / 2.], [width - 0.5, height / 2.], [width / 2., 0.5], [width / 2., height - 0.5]] {
+        assert!(hits.opaque_at(point), "straight menu edge {point:?}");
+    }
+    for point in [[0.5, 0.5], [width - 0.5, height - 0.5], [-0.5, height / 2.], [width, height / 2.]] {
+        assert!(!hits.opaque_at(point), "outside the rounded menu {point:?}");
+    }
     let icons: Vec<&str> = menu_scene
         .display_list
         .commands

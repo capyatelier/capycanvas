@@ -434,6 +434,8 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
         bridge.set_focused(true);
         bridge.update_tree(host.build_accessibility_tree());
 
+        let rename_label = Localizer::shared(UiLanguage::English)
+            .text(layer_ui::MessageId::RESOURCES_LAYER_MENU_RENAME_LAYER);
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut nodes = Vec::new();
         while Instant::now() < deadline {
@@ -448,7 +450,7 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
             .await;
             if nodes.iter().any(|n| n.name == "Untitled · Capy Canvas")
                 && nodes.iter().any(|n| n.name == "Zen mode")
-                && nodes.iter().any(|n| n.name == "Rename layer")
+                && nodes.iter().any(|n| n.name == rename_label.as_ref())
                 && nodes.iter().any(|n| n.role == atspi::Role::Menu)
             {
                 break;
@@ -475,7 +477,7 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
 
         let rename = nodes
             .iter()
-            .find(|n| n.name == "Rename layer")
+            .find(|n| n.name == rename_label.as_ref())
             .unwrap_or_else(|| panic!("missing Rename layer node in AT-SPI tree: {nodes:#?}"));
         assert_eq!(rename.role, atspi::Role::Entry);
         assert_eq!(rename.text.as_deref(), Some("日本語レイヤー"));
