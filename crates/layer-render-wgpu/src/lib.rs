@@ -6801,6 +6801,7 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
             selection: None,
             tip: BrushTip::AnalyticEllipse,
             watercolor_tip: layer_core::WatercolorTip::Round,
+            follow_direction: 0.,
             mode: DabMode::Paint,
             execution,
             grain: None,

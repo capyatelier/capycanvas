@@ -3590,6 +3590,24 @@ mod tests {
     }
 
     #[test]
+    fn a_watercolor_chisel_with_mouse_input_keeps_its_authored_angle() {
+        for preset in [layer_core::DefaultBrushPreset::FlatWash, layer_core::DefaultBrushPreset::Filbert] {
+            let mut brush = layer_core::default_brush(preset);
+            brush.angle_radians = 0.73;
+            let mut event = crate::test_support::event(1, crate::PenPhase::Down, 20.);
+            event.tool = crate::ToolKind::Mouse;
+            event.tilt_radians = [0.; 2];
+            let point = crate::input::to_stroke_point(event, crate::ViewTransform::IDENTITY, Default::default(), 0);
+            let mut generator = DabGenerator::new(RgbSpace::Srgb);
+            generator.reset_for_stroke(StrokeId(1), &brush);
+            let mut dabs = Vec::new();
+            generator.append(point, &brush, &mut dabs);
+            assert_eq!(dabs[0].previous_contact[3], 0.);
+            assert!((dabs[0].rotation[1].atan2(dabs[0].rotation[0]) - brush.angle_radians).abs() < 1e-5);
+        }
+    }
+
+    #[test]
     fn watercolor_stationary_and_slow_contacts_emit_at_sample_interval_with_tilt() {
         let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::ClearWater);
         brush.diameter = 80.0;

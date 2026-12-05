@@ -3762,7 +3762,7 @@ fn steer31_build3_512px_rigger_at_x728_immediate_zero_tick_display_matches_force
     let mut dab = blue([728.0, 128.0], 256.0);
     dab.flow = 0.54;
     dab.contact = [1.0, 0.0, 0.0, 0.0];
-    dab.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
+    dab.previous_contact = [1.0 / 240.0, 1.0, std::f32::consts::PI, 1.0];
     let dabs = [dab; 12];
     let batches = [DabBatch {
         stroke_id: StrokeId(1),
@@ -3806,7 +3806,7 @@ fn steer31_build3_512px_rigger_at_x728_immediate_zero_tick_display_matches_force
         }
     }
     let tile0 = live_pixels(&r, target, [0, 0]);
-    assert!(at(&tile0, [255, 101])[3] > 0.0, "stationary 512 px Rigger at x=728 must paint tile 0 at (255, 101)");
+    assert!(at(&tile0, [255, 101])[3] > 0.0, "left-leaning 512 px Rigger at x=728 must paint tile 0 at (255, 101)");
 }
 
 #[test]
@@ -3875,5 +3875,51 @@ fn small_rounds_keep_a_loaded_mark_over_a_long_stroke() {
         let covered = (1400..1600).filter(|&x| density(x).1).count();
         assert!(start >= 2. && end >= 0.6 * start && covered >= 190,
             "{preset:?} {diameter}px: start OD={start}, end OD={end}, covered end columns={covered}/200");
+    }
+}
+
+#[test]
+fn leaned_chisels_keep_authored_twist_and_turn_continuously() {
+    use layer_core::{DefaultBrushPreset as P, StrokeTool};
+    let angular_distance = |a: [f32; 2], b: [f32; 2]| {
+        (a[0] * b[1] - a[1] * b[0]).abs().atan2((a[0] * b[0] + a[1] * b[1]).abs())
+    };
+    for preset in [P::FlatWash, P::Filbert] {
+        let brush = layer_core::default_brush(preset);
+        let style = layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let pose = |angle: f32, azimuth: f32, lean: f32| {
+            let mut pen = crate::tests::test_dab([128.; 2], [0.2, 0.2, 0.2, 1.], brush.flow);
+            pen.rotation = [angle.cos(), angle.sin()];
+            pen.contact[0] = 1.;
+            pen.previous_contact = [1. / 240., 1., azimuth, lean / 1.2];
+            let (mut stroke, _, _) = super::wet::StrokeRecord::open(0, &pen, &style);
+            stroke.advance(&pen, &style).unwrap().0.chisel
+        };
+        let default_angle = brush.angle_radians;
+        let azimuth = 0.6;
+        let across = azimuth + std::f32::consts::FRAC_PI_2;
+        let twist = 30f32.to_radians();
+        let default = pose(default_angle, azimuth, 30f32.to_radians());
+        assert!(angular_distance(default, [across.cos(), across.sin()]) < 0.01);
+        let edited = pose(default_angle + twist, azimuth, 30f32.to_radians());
+        assert!(angular_distance(edited, [(across + twist).cos(), (across + twist).sin()]) < 0.01,
+            "{preset:?}: authored 30-degree twist was discarded: {edited:?}");
+        let mut follow = style.clone();
+        follow.follow_direction = 1.;
+        let mut dab = crate::tests::test_dab([128.; 2], [0., 0., 0., 1.], brush.flow);
+        dab.rotation = [twist.cos(), twist.sin()];
+        dab.contact[0] = 1.;
+        dab.previous_contact = [1. / 240., 1., azimuth, 0.6];
+        let (mut record, _, _) = super::wet::StrokeRecord::open(0, &dab, &follow);
+        assert!(angular_distance(record.advance(&dab, &follow).unwrap().0.chisel, dab.rotation) < 0.001);
+        for azimuth in [-0.0001f32, 0.0001] {
+            let mut previous = pose(default_angle + twist, azimuth, 0.);
+            for inclination in 1..=30 {
+                let next = pose(default_angle + twist, azimuth, (inclination as f32).to_radians());
+                assert!(angular_distance(previous, next) < 8f32.to_radians(),
+                    "{preset:?} azimuth {azimuth} inclination {inclination}: {previous:?} -> {next:?}");
+                previous = next;
+            }
+        }
     }
 }

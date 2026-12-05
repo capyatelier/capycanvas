@@ -33,6 +33,7 @@ const COARSE_FIXED_BASE_BYTES: u64 = CARRY_STATS_BYTES + CARRY_SCALES_BYTES + CP
 pub(crate) struct CoarseForce {
     pub center: [f32; 2],
     pub radius: f32,
+    pub segment: [f32; 2],
     pub drag: f32,
     pub goal: [f32; 2],
 }
@@ -41,11 +42,11 @@ impl CoarseForce {
     pub(crate) fn from_velocity(center: [f32; 2], radius: f32, velocity: [f32; 2], dt_samples: f32) -> Self {
         let goal = velocity.map(|v| FORCE_BETA * SAMPLES_PER_TICK * v);
         let drag = 1.0 - (1.0 - FORCE_DRAG).powf(dt_samples.clamp(0.01, 4.0));
-        Self { center, radius: radius.max(1.0), drag, goal }
+        Self { center, radius: radius.max(0.25), segment: [0.; 2], drag, goal }
     }
 
     fn words(&self) -> [u32; 8] {
-        [self.center[0], self.center[1], self.radius, self.drag, self.goal[0], self.goal[1], 0., 0.].map(f32::to_bits)
+        [self.center[0], self.center[1], self.radius, self.drag, self.goal[0], self.goal[1], self.segment[0], self.segment[1]].map(f32::to_bits)
     }
 }
 

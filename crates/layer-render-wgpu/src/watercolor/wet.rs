@@ -1,4 +1,4 @@
-use super::{BeadDispatch, BrushRecordInit, CoarseForce, Dab, Phase, Timeline, WetLayer, BRUSH_SLOTS, CELL_PIXELS, SAMPLES, TILE_PIXELS};
+use super::{BrushRecordInit, CoarseForce, Dab, Phase, Timeline, WetLayer, BRUSH_SLOTS, CELL_PIXELS, SAMPLES, TILE_PIXELS};
 use crate::{frame_demand::{Input, Outstanding}, submission::CommandEncoder, GpuRasterError, PipelineDevice};
 use layer_core::{paper::PaperBinding, raster::{RasterIdentity, RasterRevision}, BrushExecution, Selection, SourceTarget, StrokeId, WatercolorTip};
 use layer_render::{DabBatch, DabBatchKind, DabMode, DabStyle, FramePacket, WetStatus};
@@ -66,7 +66,11 @@ fn tip_shape_code(tip: WatercolorTip) -> u32 {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LastPatch {
-    pub tip: [f32; 2],
+    pub centre: [f32; 2],
+    pub axis: [f32; 2],
+    pub width: f32,
+    pub length: f32,
+    pub elong: f32,
     pub reach: f32,
     pub bend: [f32; 2],
     pub speed: f32,
@@ -88,6 +92,8 @@ pub(crate) struct StrokeRecord {
     last_drag: Option<CoarseForce>,
     bend: [f32; 2],
     axis: [f32; 2],
+    motion_axis: [f32; 2],
+    lean_turn: f32,
     reach: f32,
     travel: f32,
     turn_bias: f32,
@@ -162,6 +168,8 @@ impl StrokeRecord {
             last_drag: None,
             bend: [0.0; 2],
             axis: [1.0, 0.0],
+            motion_axis: first_dab.rotation,
+            lean_turn: 0.,
             reach: 0.0,
             travel: 0.0,
             turn_bias: 0.0,
@@ -197,13 +205,18 @@ impl StrokeRecord {
             }
         }
         let speed = self.velocity[0].hypot(self.velocity[1]);
-        let move_dir = if speed > 1e-6 { [self.velocity[0] / speed, self.velocity[1] / speed] } else { self.axis };
+        let moving = speed > 1e-4;
+        let move_dir = if moving { [self.velocity[0] / speed, self.velocity[1] / speed] } else { self.motion_axis };
         let tilt_az = dab.previous_contact[2];
         let tilt_mag = dab.previous_contact[3].clamp(0.0, 1.0);
         let (tz_s, tz_c) = tilt_az.sin_cos();
+        let fade = ((tilt_mag - 0.08) / 0.32).clamp(0., 1.);
+        let fade = fade * fade * (3. - 2. * fade);
+        let lay = tilt_mag * fade;
+        let drag_bend = 0.6 * (speed / 0.5).min(1.0);
         let target = [
-            tilt_mag * tz_c + 0.6 * (speed / 0.5).min(1.0) * move_dir[0],
-            tilt_mag * tz_s + 0.6 * (speed / 0.5).min(1.0) * move_dir[1],
+            -lay * tz_c + drag_bend * move_dir[0],
+            -lay * tz_s + drag_bend * move_dir[1],
         ];
         let target_len = target[0].hypot(target[1]);
         let bend_len_old = self.bend[0].hypot(self.bend[1]);
@@ -214,7 +227,6 @@ impl StrokeRecord {
             self.bend[1] + k_bend * (target[1] - self.bend[1]),
         ];
         let bend_len = self.bend[0].hypot(self.bend[1]);
-        let prev_axis = self.axis;
         if bend_len > 1e-4 {
             self.axis = [self.bend[0] / bend_len, self.bend[1] / bend_len];
         } else if speed > 1e-4 {
@@ -222,15 +234,54 @@ impl StrokeRecord {
         }
         let elong = bend_len.min(1.2);
         let elong_s = elong.min(1.0);
-        let cross = if first_pose { 0.0 } else { prev_axis[0] * self.axis[1] - prev_axis[1] * self.axis[0] };
+        let cross = if first_pose || !moving { 0. } else { self.motion_axis[0] * move_dir[1] - self.motion_axis[1] * move_dir[0] };
+        if moving { self.motion_axis = move_dir; }
         self.turn_bias = if dt_samples > 0.0 { (20.0 * cross / dt_samples).clamp(-1.0, 1.0) } else { 0.0 };
 
         let dab_r = (dab.radii[0] * dab.radii[1]).sqrt() / CELL_PIXELS as f32;
         let r_base = if dab_r > 0.0 { dab_r } else { self.r_cells }.max(0.25);
-        let r = r_base * (0.25 + 0.75 * p);
-        let rb = r * (0.85 + 0.25 * p);
+        let round_radius = r_base * (0.25 + 0.75 * p);
+        let rb = round_radius * (0.85 + 0.25 * p);
         let lp = rb * (0.85 + 1.1 * elong * (0.6 + 0.6 * p));
-        let centre = [tip[0] + self.axis[0] * r * 0.35 * p * elong, tip[1] + self.axis[1] * r * 0.35 * p * elong];
+        let authored = dab.rotation[1].atan2(dab.rotation[0]);
+        let angle = if !matches!(self.tip_shape, 1 | 4) || fade == 0. || style.follow_direction >= 1. {
+            self.lean_turn = 0.;
+            authored
+        } else {
+            let across = 2. * (tilt_az + std::f32::consts::FRAC_PI_2);
+            let previous = if fade == 1. { 0. } else { self.lean_turn };
+            let delta = across - previous;
+            self.lean_turn = previous + delta.sin().atan2(delta.cos());
+            authored + 0.5 * self.lean_turn * fade * (1. - style.follow_direction)
+        };
+        let (sy, cx) = angle.sin_cos();
+        let chisel = [cx, sy];
+        let normal = [-sy, cx];
+        let r = self.r_cells;
+        let width = match self.tip_shape {
+            1 => 0.28 * r * (0.6 + 0.6 * p),
+            2 => 1.35 * r * (0.7 + 0.3 * p),
+            3 => 0.35 * r * (0.5 + 0.5 * p),
+            4 => 0.45 * r * (0.6 + 0.6 * p),
+            _ => rb,
+        };
+        let lean = [tz_c, tz_s];
+        let along_normal = lay * (lean[0] * normal[0] + lean[1] * normal[1]);
+        let (axis, front, half_width, offset, power) = match self.tip_shape {
+            1 | 4 => {
+                let flat = self.tip_shape == 1;
+                let length = (if flat { 1.3 } else { 1.1 }) * r * (0.6 + 0.4 * p);
+                let spread = 0.35 * r * p * along_normal.clamp(-1., 1.);
+                (chisel, length, width + spread.abs(), normal.map(|v| v * spread), if flat { 4. } else { 2.5 })
+            }
+            2 => {
+                let spread = 0.35 * r * p * lay;
+                (lean, width + spread, width, lean.map(|v| v * spread), 2.)
+            }
+            3 => (lean, width + (1.2 * r - width) * lay, width, lean.map(|v| v * 0.8 * r * lay), 2.),
+            _ => (self.axis, 0.85 * rb, rb, move_dir.map(|v| v * round_radius * 0.35 * p * drag_bend.min(elong)), 2.),
+        };
+        let centre = [tip[0] + offset[0], tip[1] + offset[1]];
         self.reach = (self.reach * 0.96_f32.powf(dt_samples)).max(rb).max(0.5 * (rb + lp));
         self.travel += speed * dt_samples;
 
@@ -254,42 +305,31 @@ impl StrokeRecord {
         let load = (alpha * style.opacity * style.wet_mix.amount_of_paint * style.wet_mix.density * (1.0 - style.wet_mix.dilution)).max(0.0);
         let absorbance = [cr, cg, cb].map(|c| -c.clamp((-5f32).exp(), 1.0).ln() * load);
 
-        let bead_reach = rb.max(0.6 * self.r_cells);
-        self.last_patch = Some(LastPatch { tip, reach: bead_reach, bend: self.bend, speed, pressure: p, absorbance });
-
-        let force = (dt_samples > 0.0).then(|| {
-            CoarseForce::from_velocity(centre, (rb * lp).sqrt(), self.velocity, dt_samples)
+        let round = self.tip_shape == 0;
+        let back = if round { lp } else { front };
+        let tip_bound = if round { (rb + 0.3).max(lp) } else if power == 2. { front.max(half_width) } else { front.hypot(half_width) };
+        self.last_patch = Some(LastPatch { centre, axis, width: half_width, length: back, elong: elong_s, reach: tip_bound,
+            bend: self.bend.map(|v| -v), speed, pressure: p, absorbance });
+        let force_length = 0.5 * (front + back);
+        let force_centre = std::array::from_fn(|i| centre[i] + 0.5 * (front - back) * axis[i]);
+        let (long_axis, long, short) = if force_length >= half_width { (axis, force_length, half_width) }
+            else { ([-axis[1], axis[0]], half_width, force_length) };
+        let force = (dt_samples > 0.).then(|| {
+            let mut f = CoarseForce::from_velocity(force_centre, short, self.velocity, dt_samples);
+            f.segment = long_axis.map(|v| v * (long - short));
+            f
         });
-
         if let Some(force) = force { self.last_drag = Some(force); }
 
-        let shift = (centre[0] - tip[0]).hypot(centre[1] - tip[1]);
         let bump_scale = 1.0 + 0.075 + 0.75 * style.contact.map_or(0.2, |c| c.edge_roughness).max(0.0);
-        let suction_r = (rb * 2.1 + 0.3).max(lp * 2.1) * bump_scale + 1.0;
-        let ridge_r = if self.ridge_k > 0.0 { (0.85 * rb).max(lp).hypot(1.15 * rb) + 1.0 } else { 0.0 };
-        let tip_r = match self.tip_shape {
-            0 => (rb + 0.3).max(lp) * bump_scale + 1.0,
-            1 => shift + 1.3 * self.r_cells * bump_scale + 1.0,
-            2 => shift + 1.35 * self.r_cells * bump_scale + 1.0,
-            3 => shift + (0.8 + 1.2 * bump_scale) * self.r_cells + 1.0,
-            _ => shift + 1.1 * self.r_cells * bump_scale + 1.0,
-        };
+        let suction_r = (2.1 * tip_bound + 0.3) * bump_scale + 1.;
+        let ridge_r = if self.ridge_k > 0.0 { front.max(back).hypot(1.15 * half_width) + 1.0 } else { 0.0 };
+        let tip_r = tip_bound * bump_scale + 1.;
         let distance = sweep[0].hypot(sweep[1]);
         let contact_reach_cells = tip_r.max(ridge_r);
         let reach_cells = contact_reach_cells.max(suction_r);
-        let rlen = dab.rotation[0].hypot(dab.rotation[1]);
-        let chisel = if rlen > 1e-6 { [dab.rotation[0] / rlen, dab.rotation[1] / rlen] } else { [1.0, 0.0] };
-        let r = self.r_cells;
-        let (axis, front, half_width, power) = match self.tip_shape {
-            1 => (chisel, 1.3 * r * (0.6 + 0.4 * p), 0.28 * r * (0.6 + 0.6 * p), 4.0),
-            2 => (self.axis, 1.35 * r * (0.7 + 0.3 * p), 1.35 * r * (0.7 + 0.3 * p), 2.0),
-            3 => (self.axis, (1.2 * r).max(0.5), 0.35 * r * (0.5 + 0.5 * p), 2.0),
-            4 => (chisel, 1.1 * r * (0.6 + 0.4 * p), 0.45 * r * (0.6 + 0.6 * p), 2.5),
-            _ => (self.axis, 0.85 * rb, rb, 2.0),
-        };
         let mut release_exposure = dt_samples;
         if distance > 0.0 {
-            let back = if self.tip_shape == 0 { lp } else { front };
             let longitudinal = (sweep[0] * axis[0] + sweep[1] * axis[1]).abs() / distance;
             let lateral = ((sweep[1] * axis[0] - sweep[0] * axis[1]).abs() / (distance * half_width.max(0.25))).powf(power);
             let radius = |length: f32| ((longitudinal / length.max(0.25)).powf(power) + lateral).powf(-1.0 / power);
@@ -301,8 +341,8 @@ impl StrokeRecord {
             tip,
             axis: self.axis,
             move_dir,
-            rb,
-            lp,
+            rb: half_width,
+            lp: back,
             elong_s,
             pressure: p,
             speed,
@@ -313,7 +353,7 @@ impl StrokeRecord {
             p_prev: self.peak,
             exchange_rate,
             exposure: dt_samples,
-            chisel,
+            chisel: axis,
             reach_cells,
             contact_reach_cells,
             native_contact: half_width < 1.0 || (self.r_cells < 4.0 && half_width < 3.0),
@@ -323,7 +363,7 @@ impl StrokeRecord {
     }
 
     fn held_drag(&self) -> Option<CoarseForce> {
-        self.last_drag.map(|pose| CoarseForce::from_velocity(pose.center, pose.radius, [0.; 2], 4.))
+        self.last_drag.map(|pose| CoarseForce { segment: pose.segment, ..CoarseForce::from_velocity(pose.center, pose.radius, [0.; 2], 4.) })
     }
 
     pub(crate) fn transport_margin_cells(&self) -> f32 {
@@ -337,7 +377,7 @@ impl StrokeRecord {
 
 pub(crate) fn bead_tiles(patch: LastPatch, expand_px: f32, tiles: [u32; 2]) -> Vec<[u32; 2]> {
     let side = TILE_PIXELS as f32;
-    let center = [(patch.tip[0] + 0.5) * CELL_PIXELS as f32, (patch.tip[1] + 0.5) * CELL_PIXELS as f32];
+    let center = [(patch.centre[0] + 0.5) * CELL_PIXELS as f32, (patch.centre[1] + 0.5) * CELL_PIXELS as f32];
     let radius = (patch.reach + 2.0) * CELL_PIXELS as f32;
     let reach = radius + expand_px;
     let span = |c: f32, n: u32| {
@@ -1661,16 +1701,7 @@ impl Wet {
                             if !alloc.is_empty() {
                                 wet.allocate(encoder, alloc)?;
                             }
-                            wet.layer.apply_bead(encoder, uploads, &BeadDispatch {
-                                tip: patch.tip,
-                                reach: patch.reach,
-                                bend: patch.bend,
-                                speed: patch.speed,
-                                pressure: patch.pressure,
-                                dwell_factor,
-                                absorbance: patch.absorbance,
-                                brush_slot: rec.slot,
-                            })?;
+                            wet.layer.apply_bead(encoder, uploads, &patch, dwell_factor, rec.slot)?;
                             let fresh: Vec<_> = bead_tiles(patch, BAKE_MARGIN, grid).into_iter().filter(|tile| wet.layer.slot(*tile).is_some()).collect();
                             wet.fresh.extend(fresh);
                             wet.stroke = wet.stroke.max(batch.stroke_id);

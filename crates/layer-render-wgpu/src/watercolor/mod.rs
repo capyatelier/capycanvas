@@ -139,18 +139,6 @@ impl BrushRecordInit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct BeadDispatch {
-    pub tip: [f32; 2],
-    pub reach: f32,
-    pub bend: [f32; 2],
-    pub speed: f32,
-    pub pressure: f32,
-    pub dwell_factor: f32,
-    pub absorbance: [f32; 3],
-    pub brush_slot: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Finish {
     pub mode: f32,
     pub threshold: f32,
@@ -1442,16 +1430,16 @@ impl WetLayer {
         Ok(())
     }
 
-    pub(crate) fn apply_bead(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, bead: &BeadDispatch) -> Result<(), GpuRasterError> {
+    pub(crate) fn apply_bead(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, bead: &wet::LastPatch, dwell_factor: f32, brush_slot: u32) -> Result<(), GpuRasterError> {
         self.prepare(encoder, uploads)?;
-        self.settle_brushes(encoder, 1u8 << bead.brush_slot)?;
-        if bead.dwell_factor <= 0.0 || bead.reach <= 0.0 { return Ok(()); }
+        self.settle_brushes(encoder, 1u8 << brush_slot)?;
+        if dwell_factor <= 0.0 || bead.reach <= 0.0 { return Ok(()); }
         let doc_w = self.extent[0].div_ceil(CELL_PIXELS).max(1) as i32;
         let doc_h = self.extent[1].div_ceil(CELL_PIXELS).max(1) as i32;
-        let mut x0 = (bead.tip[0] - bead.reach).floor().max(0.0) as i32;
-        let mut y0 = (bead.tip[1] - bead.reach).floor().max(0.0) as i32;
-        let mut x1 = (bead.tip[0] + bead.reach).ceil().min((doc_w - 1) as f32) as i32;
-        let mut y1 = (bead.tip[1] + bead.reach).ceil().min((doc_h - 1) as f32) as i32;
+        let mut x0 = (bead.centre[0] - bead.reach).floor().max(0.0) as i32;
+        let mut y0 = (bead.centre[1] - bead.reach).floor().max(0.0) as i32;
+        let mut x1 = (bead.centre[0] + bead.reach).ceil().min((doc_w - 1) as f32) as i32;
+        let mut y1 = (bead.centre[1] + bead.reach).ceil().min((doc_h - 1) as f32) as i32;
         if x1 < x0 || y1 < y0 { return Ok(()); }
         let tx0 = (x0 / SLOT_CELLS as i32).max(0) as u32;
         let ty0 = (y0 / SLOT_CELLS as i32).max(0) as u32;
@@ -1468,8 +1456,8 @@ impl WetLayer {
         if entries.is_empty() { return Ok(()); }
         if entries.len() > 16 {
             entries.sort_by(|a, b| {
-                let da = ((a.0[0] as f32 + 0.5) * SLOT_CELLS as f32 - bead.tip[0]).hypot((a.0[1] as f32 + 0.5) * SLOT_CELLS as f32 - bead.tip[1]);
-                let db = ((b.0[0] as f32 + 0.5) * SLOT_CELLS as f32 - bead.tip[0]).hypot((b.0[1] as f32 + 0.5) * SLOT_CELLS as f32 - bead.tip[1]);
+                let da = ((a.0[0] as f32 + 0.5) * SLOT_CELLS as f32 - bead.centre[0]).hypot((a.0[1] as f32 + 0.5) * SLOT_CELLS as f32 - bead.centre[1]);
+                let db = ((b.0[0] as f32 + 0.5) * SLOT_CELLS as f32 - bead.centre[0]).hypot((b.0[1] as f32 + 0.5) * SLOT_CELLS as f32 - bead.centre[1]);
                 da.total_cmp(&db)
             });
             entries.truncate(16);
@@ -1488,11 +1476,13 @@ impl WetLayer {
             self.dryness.still[slot as usize] = false;
             self.dryness.mirrored[slot as usize] = false;
         }
-        let mut bead_bytes = Vec::with_capacity(336);
+        let mut bead_bytes = Vec::with_capacity(368);
         for v in [
-            bead.tip[0], bead.tip[1], bead.reach, bead.brush_slot as f32,
+            bead.centre[0], bead.centre[1], bead.reach, brush_slot as f32,
             bead.bend[0], bead.bend[1], bead.speed, bead.pressure,
-            bead.dwell_factor, bead.absorbance[0], bead.absorbance[1], bead.absorbance[2],
+            dwell_factor, bead.absorbance[0], bead.absorbance[1], bead.absorbance[2],
+            bead.axis[0], bead.axis[1], bead.width, bead.length,
+            bead.elong, 0., 0., 0.,
         ] {
             bead_bytes.extend_from_slice(&v.to_le_bytes());
         }
@@ -1507,7 +1497,7 @@ impl WetLayer {
         let bead_buf = crate::initialized_buffer(&self.device, &wgpu::util::BufferInitDescriptor {
             label: Some("Watercolor bead params"), contents: &bead_bytes, usage: wgpu::BufferUsages::UNIFORM,
         })?;
-        let meta = self.dab_meta([bead.brush_slot, 0, 0, 0])?;
+        let meta = self.dab_meta([brush_slot, 0, 0, 0])?;
         self.write_inject_list(encoder, uploads, &tile_slots)?;
         let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
         let list = &self.inject_list.buffers[0];

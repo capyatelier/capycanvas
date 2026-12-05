@@ -63,8 +63,7 @@ struct CoarseForce {
     radius: f32,
     drag: f32,
     goal: vec2<f32>,
-    pad0: f32,
-    pad1: f32,
+    segment: vec2<f32>,
 }
 
 struct FineSlot {
@@ -711,6 +710,12 @@ fn clamp_u(u: vec2<f32>) -> vec2<f32> {
     return select(u, u * (MAX_COARSE_U / m), m > MAX_COARSE_U);
 }
 
+fn contact_drag(f: CoarseForce, at: vec2<f32>) -> f32 {
+    let relative = at - f.center;
+    let t = clamp(dot(relative, f.segment) / max(dot(f.segment, f.segment), 1e-9), -1.0, 1.0);
+    return f.drag * clamp((1.0 - length(relative - t * f.segment) / (f.radius + 2.5)) * 2.0, 0.0, 1.0);
+}
+
 @compute @workgroup_size(8, 8)
 fn coarse_blur_force(@builtin(global_invocation_id) id: vec3<u32>) {
     let cs = coarse_slots[id.z];
@@ -739,10 +744,7 @@ fn coarse_blur_force(@builtin(global_invocation_id) id: vec3<u32>) {
     let xf = vec2<f32>(c * COARSE_F) + 2.0;
     for (var i = 0u; i < cparams.force_count; i += 1u) {
         let f = forces[i];
-        let a = clamp((1.0 - length(xf - f.center) / (f.radius + 2.5)) * 2.0, 0.0, 1.0);
-        if a > 0.0 {
-            u += (f.drag * a) * (f.goal - u);
-        }
+        u += contact_drag(f, xf) * (f.goal - u);
     }
     u = clamp_u(u);
     if max(abs(u.x), abs(u.y)) > 1e-4 {
@@ -766,10 +768,7 @@ fn coarse_apply_forces(@builtin(global_invocation_id) id: vec3<u32>) {
     let xf = vec2<f32>(c * COARSE_F) + 2.0;
     for (var i = 0u; i < cparams.force_count; i += 1u) {
         let f = forces[i];
-        let a = clamp((1.0 - length(xf - f.center) / (f.radius + 2.5)) * 2.0, 0.0, 1.0);
-        if a > 0.0 {
-            u += (f.drag * a) * (f.goal - u);
-        }
+        u += contact_drag(f, xf) * (f.goal - u);
     }
     u = clamp_u(u);
     if max(abs(u.x), abs(u.y)) > 1e-4 {

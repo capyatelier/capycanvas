@@ -302,12 +302,12 @@ fn first_contact_takes_the_pen_lean_and_keeps_its_heading_at_rest() {
     let (mut record, _, _) = wet::StrokeRecord::open(0, &dab, &style);
     let first = record.advance(&dab, &style).unwrap().0;
     assert!((first.elong_s - lean).abs() < 1e-5);
-    assert!((first.axis[1].atan2(first.axis[0]) - azimuth).abs() < 1e-5);
+    assert!(first.axis[0] * azimuth.cos() + first.axis[1] * azimuth.sin() < -0.99999);
     assert_eq!(first.turn_bias, 0.0);
     dab.previous_contact[3] = 0.;
     for _ in 0..600 {
         let at_rest = record.advance(&dab, &style).unwrap().0;
-        assert!((at_rest.axis[1].atan2(at_rest.axis[0]) - azimuth).abs() < 1e-5);
+        assert!(at_rest.axis[0] * azimuth.cos() + at_rest.axis[1] * azimuth.sin() < -0.99999);
     }
 }
 
@@ -3462,7 +3462,7 @@ fn coarse_velocity_clamps_to_one_tile_and_diagonal_ray_samples_intended_donor() 
         });
     }
     forced.push_coarse_forces(&[
-        CoarseForce { center: [96.0, 96.0], radius: 32.0, drag: 1.0, goal: [240.0, -80.0] },
+        CoarseForce { center: [96.0, 96.0], radius: 32.0, segment: [0.; 2], drag: 1.0, goal: [240.0, -80.0] },
     ]);
     h.run_with_uploads(|encoder, uploads| forced.step_coarse(encoder, uploads).unwrap());
     let u_px = float_pixels(&h.r, forced.coarse.u_texture());
@@ -4226,6 +4226,60 @@ fn activity_bound_covers_baked_pixel_change_on_alternating_east_population_fixtu
             worst.0, worst.1, worst.2, worst.3, worst.4,
         );
     }
+}
+
+#[test]
+fn tilted_taps_lay_the_heel_toward_the_handle_and_the_chisel_across_it() {
+    use layer_core::{DefaultBrushPreset as P, StrokeTool};
+    let h = Harness::new(true);
+    let tap = |preset, azimuth: f32, inclination: f32, rotation| {
+        let mut brush = layer_core::default_brush(preset);
+        brush.diameter = 96.;
+        if let Some(contact) = &mut brush.contact { contact.edge_roughness = 0.; }
+        let style = layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let mut pen = crate::tests::test_dab([130.; 2], [0., 0., 0., 1.], brush.flow);
+        pen.radii = [48.; 2];
+        pen.rotation = rotation;
+        pen.contact[0] = 0.8;
+        pen.previous_contact = [1. / 240., 0.8, azimuth, inclination];
+        let (mut stroke, init, tip) = wet::StrokeRecord::open(0, &pen, &style);
+        let (dab, force) = stroke.advance(&pen, &style).unwrap();
+        let mut layer = h.layer_in(&[[0, 0]], [256; 2]);
+        h.run_with_uploads(|enc, uploads| {
+            layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+            layer.inject_stroke(enc, uploads, 0, &[dab], false, false).unwrap();
+        });
+        let (sin, cos) = azimuth.sin_cos();
+        let mut moments = [0.; 4];
+        for (i, cell) in h.tile_rgba(&layer, 0, [0, 0]).iter().enumerate() {
+            let (x, y) = ((i % 64) as f32 - tip[0], (i / 64) as f32 - tip[1]);
+            let along = cos * x + sin * y;
+            let across = cos * y - sin * x;
+            for (sum, moment) in moments.iter_mut().zip([1., along, along * along, across * across]) {
+                *sum += cell[0] * moment;
+            }
+        }
+        assert!(moments[0] > 0.);
+        (moments.map(|v| v / moments[0]), force.unwrap(), dab)
+    };
+    for preset in [P::WatercolorWash, P::FlatWash, P::Filbert, P::Mop, P::Rigger] {
+        for azimuth in [std::f32::consts::FRAC_PI_4, 3. * std::f32::consts::FRAC_PI_4] {
+            let (moments, force, _) = tap(preset, azimuth, 0.866, [1., 0.]);
+            assert!(moments[1] > 0.2, "{preset:?} heel offset along lean: {moments:?}");
+            if matches!(preset, P::FlatWash | P::Filbert) {
+                let (sin, cos) = azimuth.sin_cos();
+                assert!(moments[3] > moments[2], "{preset:?} cutting edge: {moments:?}");
+                assert!((cos * force.segment[0] + sin * force.segment[1]).abs() < 1e-4);
+                assert!(force.segment[0].hypot(force.segment[1]) > 1.);
+            }
+        }
+    }
+    let (upright, _, _) = tap(P::Rigger, 0., 0., [1., 0.]);
+    let (noisy, _, _) = tap(P::Rigger, 2., 0.035, [1., 0.]);
+    assert!(upright[1].abs() < 0.1 && (upright[2] - upright[3]).abs() < 0.1 && upright[2] < 5., "upright Rigger moments: {upright:?}");
+    assert!((noisy[2] + noisy[3] - upright[2] - upright[3]).abs() < 1e-4);
+    let (_, _, flat) = tap(P::FlatWash, 0., 0., [0., 1.]);
+    assert!(flat.chisel[1].abs() > 0.999);
 }
 
 #[test]
@@ -5080,11 +5134,8 @@ fn steer33_seam_translation_invariance() {
                 layer.inject_stroke(encoder, uploads, 0, chunk, ridge, shear).unwrap();
             }
             if do_bead {
-                let lp = rec.last_patch.unwrap();
-                layer.apply_bead(encoder, uploads, &BeadDispatch {
-                    tip: lp.tip, reach: lp.reach, bend: lp.bend, speed: 0.0, pressure: 1.0,
-                    dwell_factor: 1.0, absorbance: lp.absorbance, brush_slot: 0,
-                }).unwrap();
+                let patch = wet::LastPatch { speed: 0., pressure: 1., ..rec.last_patch.unwrap() };
+                layer.apply_bead(encoder, uploads, &patch, 1., 0).unwrap();
             }
         });
         let read_tile = |layer: &WetLayer, tile: [u32; 2]| -> Vec<[f32; 4]> {

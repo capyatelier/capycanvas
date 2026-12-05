@@ -284,6 +284,7 @@ pub struct DabStyle {
     pub selection: Option<std::sync::Arc<layer_core::Selection>>,
     pub tip: BrushTip,
     pub watercolor_tip: layer_core::WatercolorTip,
+    pub follow_direction: f32,
     pub mode: DabMode,
     pub execution: BrushExecution,
     pub grain: Option<BrushGrain>,
@@ -333,6 +334,7 @@ impl DabStyle {
             selection: None,
             tip: brush.tip.clone(),
             watercolor_tip: brush.shape.watercolor_tip,
+            follow_direction: brush.shape.follow_direction,
             mode: match tool {
                 layer_core::StrokeTool::Brush => DabMode::Paint,
                 layer_core::StrokeTool::Eraser => DabMode::Erase,

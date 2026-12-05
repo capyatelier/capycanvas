@@ -90,6 +90,8 @@ struct BeadParams {
     tip_reach: vec4<f32>,
     bend_spd_p: vec4<f32>,
     dwell_info: vec4<f32>,
+    contact: vec4<f32>,
+    elong: vec4<f32>,
     box_min_max: vec4<i32>,
     doc_sel_cnt: vec4<u32>,
     tiles: array<vec4<u32>, 16>,
@@ -1122,48 +1124,34 @@ fn round_teardrop(rxy: vec2<f32>, axis: vec2<f32>, rb: f32, lp: f32, elong_s: f3
     return vec2<f32>(a, a * along_rel * edge_rel);
 }
 
-fn eval_dab_shape(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, bump: f32) -> vec2<f32> {
-    let tip_shape = u32(round(brush_records[bslot].aux_p.z));
-    let press = dabs[dab_idx].geom.w;
+fn tip_distance(kind: u32, pos: vec2<f32>, axis: vec2<f32>, width: f32, length: f32, elong: f32) -> f32 {
+    if kind == 0u { return round_teardrop_dist(pos, axis, width, length, elong); }
+    let uv = abs(vec2<f32>(dot(pos, axis), dot(pos, vec2<f32>(-axis.y, axis.x)))) / max(vec2<f32>(length, width), vec2<f32>(0.25));
+    if kind == 1u {
+        let sq = uv * uv;
+        return sqrt(sqrt(dot(sq, sq)));
+    }
+    if kind == 4u {
+        let sum = dot(uv * uv, sqrt(uv));
+        return select(0.0, pow(sum, 0.4), sum > 0.0);
+    }
+    return sqrt(dot(uv, uv));
+}
+
+fn dab_distance(bslot: u32, i: u32, pos: vec2<f32>, scale: f32) -> f32 {
+    let d = dabs[i];
+    let kind = u32(round(brush_records[bslot].aux_p.z));
+    return tip_distance(kind, pos - d.pos.xy, d.chisel.xy, d.geom.x * scale, d.geom.y * scale, d.geom.z);
+}
+
+fn eval_dab_shape(bslot: u32, i: u32, pos: vec2<f32>, bump: f32) -> vec2<f32> {
+    let d = dabs[i];
     let sharp = brush_records[bslot].phys.w;
-    if tip_shape == 0u {
-        return round_teardrop(
-            cell_pos - dabs[dab_idx].pos.xy, dabs[dab_idx].dir.xy,
-            dabs[dab_idx].geom.x, dabs[dab_idx].geom.y, dabs[dab_idx].geom.z,
-            press, bump, sharp,
-        );
+    if brush_records[bslot].aux_p.z == 0.0 {
+        return round_teardrop(pos - d.pos.xy, d.dir.xy, d.geom.x, d.geom.y, d.geom.z, d.geom.w, bump, sharp);
     }
-    let rxy = cell_pos - dabs[dab_idx].pos.zw;
-    let r_brush = brush_records[bslot].phys.x;
-    let press_gate = min(press * 4.0, 1.0);
-    var dist = 2.0;
-    if tip_shape == 1u {
-        let chisel = dabs[dab_idx].chisel.xy;
-        let across = dot(rxy, chisel) / max(1.3 * r_brush * (0.6 + 0.4 * press), 0.25);
-        let thick = (-rxy.x * chisel.y + rxy.y * chisel.x) / max(0.28 * r_brush * (0.6 + 0.6 * press), 0.25);
-        let a2 = across * across;
-        let t2 = thick * thick;
-        dist = sqrt(sqrt(a2 * a2 + t2 * t2));
-    } else if tip_shape == 2u {
-        dist = length(rxy) / max(1.35 * r_brush * (0.7 + 0.3 * press), 0.25);
-    } else if tip_shape == 3u {
-        let axis = dabs[dab_idx].dir.xy;
-        let u = dot(rxy, axis);
-        let t = -rxy.x * axis.y + rxy.y * axis.x;
-        let half_l = max(1.2 * r_brush, 0.5);
-        let hw = max(0.35 * r_brush * (0.5 + 0.5 * press), 0.25);
-        dist = length(vec2<f32>((u + 0.8 * r_brush) / half_l, t / hw));
-    } else {
-        let chisel = dabs[dab_idx].chisel.xy;
-        let across = dot(rxy, chisel) / max(1.1 * r_brush * (0.6 + 0.4 * press), 0.25);
-        let thick = (-rxy.x * chisel.y + rxy.y * chisel.x) / max(0.45 * r_brush * (0.6 + 0.6 * press), 0.25);
-        let aa = abs(across);
-        let tt = abs(thick);
-        let s25 = aa * aa * sqrt(aa) + tt * tt * sqrt(tt);
-        dist = select(0.0, pow(s25, 0.4), s25 > 0.0);
-    }
-    let a = clamp((1.0 - dist + bump) * sharp, 0.0, 1.0) * press_gate;
-    return vec2<f32>(a, a);
+    let a = clamp((1.0 - dab_distance(bslot, i, pos, 1.0) + bump) * sharp, 0.0, 1.0) * min(4.0 * d.geom.w, 1.0);
+    return vec2<f32>(a);
 }
 
 fn raise_word(word: u32, mask: u32) -> u32 {
@@ -1236,7 +1224,7 @@ fn eval_dab_ridge_shear(
     let speed = dabs[dab_idx].motion.x;
     if speed <= 1e-3 { return vec4<f32>(0.0); }
     let rxc = cell_pos - dabs[dab_idx].pos.xy;
-    let axis = dabs[dab_idx].dir.xy;
+    let axis = dabs[dab_idx].dir.zw;
     let rb_s = max(dabs[dab_idx].geom.x, 1.0);
     let lp = dabs[dab_idx].geom.y;
     let lat = (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
@@ -1341,7 +1329,7 @@ fn dab_fields(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
 
 fn eval_streak_f(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, w_h: f32, c_h: f32, blot: f32) -> f32 {
     let rxc = cell_pos - dabs[dab_idx].pos.xy;
-    let axis = dabs[dab_idx].dir.xy;
+    let axis = dabs[dab_idx].dir.zw;
     let rb_s = max(dabs[dab_idx].geom.x, 1.0);
     let lat = (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
     let u_loc = dot(rxc, axis);
@@ -1360,7 +1348,7 @@ struct DryTooth { transfer: f32, coverage: f32 }
 
 fn eval_dry_tooth(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, link_word: u32, db: f32) -> DryTooth {
     let rxc = cell_pos - dabs[dab_idx].pos.xy;
-    let axis = dabs[dab_idx].dir.xy;
+    let axis = dabs[dab_idx].dir.zw;
     let rb_s = max(dabs[dab_idx].geom.x, 1.0);
     let lat = (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
     let strands = brush_records[bslot].char_p.y * 2.0 * rb_s * (4.0 / 128.0);
@@ -1379,29 +1367,14 @@ struct Contact {
     pixels: u32,
 }
 
-fn contact_width(bslot: u32, i: u32) -> f32 {
-    let r = brush_records[bslot].phys.x;
-    let p = dabs[i].geom.w;
-    switch u32(round(brush_records[bslot].aux_p.z)) {
-        case 1u: { return 0.28 * r * (0.6 + 0.6 * p); }
-        case 2u: { return 1.35 * r * (0.7 + 0.3 * p); }
-        case 3u: { return 0.35 * r * (0.5 + 0.5 * p); }
-        case 4u: { return 0.45 * r * (0.6 + 0.6 * p); }
-        default: { return dabs[i].geom.x; }
-    }
-}
-
 fn swept_shape(bslot: u32, i: u32, pixel: vec2<f32>, bump: f32, sweep: vec2<f32>, half_width: f32) -> vec3<f32> {
     let distance = length(sweep);
     if distance <= 0.5 * max(half_width, 0.25) {
         let mid = eval_dab_shape(bslot, i, pixel + 0.5 * sweep, bump);
         return vec3<f32>(mid, mid.x);
     }
-    let kind = u32(round(brush_records[bslot].aux_p.z));
-    var centre = select(dabs[i].pos.zw, dabs[i].pos.xy, kind == 0u);
-    let r = brush_records[bslot].phys.x;
-    if kind == 3u { centre -= 0.8 * r * dabs[i].dir.xy; }
-    let bound = select(1.4 * r, length(vec2<f32>(dabs[i].geom.x + 0.3, dabs[i].geom.y)), kind == 0u);
+    let centre = dabs[i].pos.xy;
+    let bound = length(vec2<f32>(dabs[i].geom.x + 0.3, dabs[i].geom.y));
     let radius = max(0.5, bound) * (1.1 + abs(bump)) + 0.5;
     let direction = sweep / distance;
     let relative = centre - pixel;
@@ -1429,7 +1402,7 @@ fn dab_contact(bslot: u32, i: u32, cell_pos: vec2<f32>, lword: u32, blot: f32, w
     let press = dabs[i].geom.w;
     let bump = 0.15 * (height_of(lword) - 0.5) + brush_records[bslot].char_p.z * (1.5 - 0.5 * press) * (blot - 0.5);
     let sweep = vec2<f32>(dabs[i].motion.w, dabs[i].abs_col.w);
-    let half_width = contact_width(bslot, i);
+    let half_width = dabs[i].geom.x;
     let sample_weight = 1.0 - smoothstep(1.5, 3.0, half_width);
     let compact_tip = 1.0 - smoothstep(3.0, 4.0, brush_records[bslot].phys.x);
     let thin_contact = 1.0 - smoothstep(1.5, 2.0, 2.0 * half_width);
@@ -1494,7 +1467,7 @@ fn dab_water_exchange(bslot: u32, i: u32, cell_pos: vec2<f32>, p_cell: f32, blot
         q -= 0.5 * exposure * a_sel * film_h * sub_t;
         if load * 2.0 < 1.0 && film_h > 0.0 {
             let bump = 0.15 * (p_cell - 0.5) + brush_records[bslot].char_p.z * (1.5 - 0.5 * press) * (blot - 0.5);
-            let lin = clamp(1.0 - round_teardrop_dist(cell_pos - dabs[i].pos.xy, dabs[i].dir.xy, dabs[i].geom.x * 2.1, dabs[i].geom.y * 2.1, dabs[i].geom.z) + bump, 0.0, 1.0);
+            let lin = clamp(1.0 - dab_distance(bslot, i, cell_pos, 2.1) + bump, 0.0, 1.0);
             let st = smoothstep(0.0, 1.0, lin);
             q -= exposure * clamp(st * sqrt(st) - shape.x, 0.0, 1.0) * sel_frac * film_h * sub_t;
         }
@@ -1809,10 +1782,7 @@ fn dab_tip_demand(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
                 var s_sim = st0.yzw;
                 for (var i = 0u; i < arrayLength(&dabs); i += 1u) {
                     if dabs[i].rate.z <= 0.0 || length(cell_pos - dabs[i].pos.xy) > dabs[i].chisel.z { continue; }
-                    let a_tip = round_teardrop(
-                        cell_pos - dabs[i].pos.xy, dabs[i].dir.xy, dabs[i].geom.x, dabs[i].geom.y,
-                        dabs[i].geom.z, dabs[i].geom.w, bump_paper, 4.0,
-                    ).x * sel_frac;
+                    let a_tip = clamp((1.0 - dab_distance(bslot, i, cell_pos, 1.0) + bump_paper) * 4.0, 0.0, 1.0) * min(4.0 * dabs[i].geom.w, 1.0) * sel_frac;
                     if a_tip <= 0.0 { continue; }
                     let abs_i = dabs[i].abs_col.xyz;
                     let pt_eff = tip_stock * abs_i + pt_pick;
@@ -1903,10 +1873,7 @@ fn dab_tip(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
                 var changed = false;
                 for (var i = 0u; i < arrayLength(&dabs); i += 1u) {
                     if dabs[i].rate.z <= 0.0 || length(cell_pos - dabs[i].pos.xy) > dabs[i].chisel.z { continue; }
-                    let a_tip = round_teardrop(
-                        cell_pos - dabs[i].pos.xy, dabs[i].dir.xy, dabs[i].geom.x, dabs[i].geom.y,
-                        dabs[i].geom.z, dabs[i].geom.w, bump_paper, 4.0,
-                    ).x * sel_frac;
+                    let a_tip = clamp((1.0 - dab_distance(bslot, i, cell_pos, 1.0) + bump_paper) * 4.0, 0.0, 1.0) * min(4.0 * dabs[i].geom.w, 1.0) * sel_frac;
                     if a_tip <= 0.0 { continue; }
                     let abs_i = dabs[i].abs_col.xyz;
                     let pt_eff = tip_stock * abs_i + pt_pick;
@@ -2531,7 +2498,7 @@ fn bead_solve(@builtin(local_invocation_index) lane: u32) {
         if (textureLoad(link, at, 0).x & LINK_ADMITTED) == 0u { continue; }
         if textureLoad(state_in, at, 0).x <= WET { continue; }
         let r = vec2<f32>(f32(gx), f32(gy)) - tip;
-        let t = clamp(1.0 - length(r) / reach, 0.0, 1.0);
+        let t = clamp(1.0 - tip_distance(u32(round(brush_records[bslot].aux_p.z)), r, bead_params.contact.xy, bead_params.contact.z, bead_params.contact.w, bead_params.elong.x), 0.0, 1.0);
         if t <= 0.0 { continue; }
         let foot = pow(t, 0.4);
         let along = dot(r, bn);
@@ -2587,7 +2554,7 @@ fn bead_solve(@builtin(local_invocation_index) lane: u32) {
                     if (textureLoad(link, at, 0).x & LINK_ADMITTED) == 0u { continue; }
                     if textureLoad(state_in, at, 0).x <= WET { continue; }
                     let r = vec2<f32>(f32(gx), f32(gy)) - tip;
-                    let t = clamp(1.0 - length(r) / reach, 0.0, 1.0);
+                    let t = clamp(1.0 - tip_distance(u32(round(brush_records[bslot].aux_p.z)), r, bead_params.contact.xy, bead_params.contact.z, bead_params.contact.w, bead_params.elong.x), 0.0, 1.0);
                     if t <= 0.0 { continue; }
                     let along = dot(r, bn);
                     let kw = pow(t, 0.4) * exp(mid * (along - far));
@@ -2618,7 +2585,7 @@ fn bead_solve(@builtin(local_invocation_index) lane: u32) {
                 if (textureLoad(link, at, 0).x & LINK_ADMITTED) == 0u { continue; }
                 if textureLoad(state_in, at, 0).x <= WET { continue; }
                 let r = vec2<f32>(f32(gx), f32(gy)) - tip;
-                let t = clamp(1.0 - length(r) / reach, 0.0, 1.0);
+                let t = clamp(1.0 - tip_distance(u32(round(brush_records[bslot].aux_p.z)), r, bead_params.contact.xy, bead_params.contact.z, bead_params.contact.w, bead_params.elong.x), 0.0, 1.0);
                 if t <= 0.0 { continue; }
                 let along = dot(r, bn);
                 n_sum += pow(t, 0.4) * exp(lam_final * (along - far));
@@ -2669,7 +2636,7 @@ fn bead_apply(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
     var dw_acc = 0.0;
     if has_bead && (lword & LINK_ADMITTED) != 0u && st0.x > WET {
         let r = vec2<f32>(g) - tip;
-        let t = clamp(1.0 - length(r) / reach, 0.0, 1.0);
+        let t = clamp(1.0 - tip_distance(u32(round(brush_records[bslot].aux_p.z)), r, bead_params.contact.xy, bead_params.contact.z, bead_params.contact.w, bead_params.elong.x), 0.0, 1.0);
         if t > 0.0 {
             let along = dot(r, bn);
             let wt = select(pow(t, 0.4), pow(t, 0.4) * exp(res.y * (along - res.z)), bend_len > 1e-3);

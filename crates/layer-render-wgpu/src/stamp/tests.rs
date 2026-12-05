@@ -118,6 +118,7 @@ fn stamp_style(
         blend_space,
         tip: BrushTip::AnalyticEllipse,
         watercolor_tip: layer_core::WatercolorTip::Round,
+        follow_direction: 0.,
         diameter: 48.0,
         spacing: 0.25,
         opacity,
