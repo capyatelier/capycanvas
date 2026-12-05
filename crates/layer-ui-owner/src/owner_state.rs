@@ -123,6 +123,8 @@ pub enum OwnerMsg {
     #[cfg(any(test, feature = "test-support"))]
     InjectStallMs(u64),
     #[cfg(any(test, feature = "test-support"))]
+    CaptureCanvas(mpsc::Sender<Result<layer_canvas_host::render_thread::Readback, String>>),
+    #[cfg(any(test, feature = "test-support"))]
     OpenProject(Box<layer_core::Document>, mpsc::Sender<Result<[u32; 2], String>>),
     Shutdown,
 }

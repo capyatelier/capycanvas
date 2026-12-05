@@ -278,6 +278,13 @@ impl GpuApp {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn readback_canvas(&self) -> Result<layer_render::ReadbackImage, String> {
+        let (tx, rx) = mpsc::channel();
+        self.owner.send(OwnerMsg::CaptureCanvas(tx));
+        rx.recv_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())??.wait()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn inject_owner_stall_ms(&self, ms: u64) {
         self.owner.send(OwnerMsg::InjectStallMs(ms));
     }

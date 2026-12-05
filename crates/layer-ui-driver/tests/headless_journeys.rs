@@ -745,6 +745,63 @@ fn accesskit_updates_and_action_roundtrip_journey() {
 }
 
 #[test]
+fn captured_mouse_and_pen_move_the_painted_cursor_before_release() {
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900])).unwrap();
+    let app = headless.app();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let settings = layer_ui::Settings {
+        cursor_shape: layer_ui::CursorShape::Triangle,
+        brush_outline: layer_ui::BrushOutline::Always,
+        ..Default::default()
+    };
+    app.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
+    app.dispatch(UiAction::SetBrushSize { value: 1.0 }).unwrap();
+    let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
+    let x = (area[0] + area[2] * 0.4).round() as u32;
+    let y = (area[1] + area[3] * 0.5).round() as u32;
+    let before = app.readback_canvas().unwrap();
+    for pen in [true, false] {
+        let y = if pen { y } else { y + 40 };
+        for (index, x) in [x, x + 54, x + 108].into_iter().enumerate() {
+            let point = [x as f32, y as f32];
+            assert!(!app.blocks_canvas(point));
+            if pen {
+                headless.inject(HeadlessEvent::Pen {
+                    phase: if index == 0 { ctk_headless::PenPhase::Down } else { ctk_headless::PenPhase::Move },
+                    position_logical: point, pressure: 0.8, tilt_radians: [0.; 2], twist_radians: 0., distance: 0.,
+                    tool: ctk_headless::PenTool::Pen,
+                });
+            } else if index == 0 {
+                headless.pointer_press(ctk_headless::MouseButton::Primary, point);
+            } else {
+                headless.pointer_move(point);
+            }
+            headless.sync_shell();
+            assert!(wait_until(Duration::from_secs(3), || {
+                headless.advance_ms(16);
+                let image = app.readback_canvas().unwrap();
+                (y + 4..y + 13).flat_map(|py| (x..x + 10).map(move |px| (px, py)))
+                    .filter(|&(px, py)| {
+                        let i = (py * image.stride + px * 4) as usize;
+                        image.bytes[i..i+3].iter().zip(&before.bytes[i..i+3]).any(|(a, b)| a.abs_diff(*b) > 40)
+                    }).count() >= 14
+            }), "missing painted cursor at {point:?} during {} contact", if pen { "pen" } else { "mouse" });
+        }
+        let point = [(x + 108) as f32, y as f32];
+        if pen {
+            headless.inject(HeadlessEvent::Pen { phase: ctk_headless::PenPhase::Up, position_logical: point,
+                pressure: 0., tilt_radians: [0.;2], twist_radians: 0., distance: 0., tool: ctk_headless::PenTool::Pen });
+            headless.inject(HeadlessEvent::PenLeave);
+        } else {
+            headless.pointer_release(ctk_headless::MouseButton::Primary, point);
+        }
+        headless.sync_shell();
+        headless.wait_idle(Duration::from_secs(10)).unwrap();
+    }
+    headless.close();
+}
+
+#[test]
 fn scripted_pen_stroke_commits_on_canvas_across_panel_without_ui_presents() {
     let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1600, 1000]))
         .expect("launch headless app");

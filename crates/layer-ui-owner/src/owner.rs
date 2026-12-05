@@ -522,6 +522,7 @@ struct OwnerRuntime {
     window_close_queued: bool,
     snapshot: UiSnapshot,
     cursor: CanvasCursor,
+    cursor_dirty: bool,
     configured_geometry: bool,
     geometry_epoch: u64,
     logical_size: [u32; 2],
@@ -2091,7 +2092,14 @@ impl OwnerRuntime {
         Ok(self.apply_workspace_change(change))
     }
 
+    fn paint_contact(&mut self, event: PenEvent) {
+        self.session.pen(event);
+        self.cursor_dirty = true;
+        self.needs_present = true;
+    }
+
     fn update_cursor(&mut self) {
+        self.cursor_dirty = false;
         self.session.update_canvas_cursor(&mut self.cursor);
         self.session.append_layer_overlay(&mut self.cursor.segments);
         let picker = self.session.color_picker_overlay();
@@ -2200,6 +2208,9 @@ impl OwnerRuntime {
         {
             trace.record_consumed(&self.pending_pen_sequences);
             self.pending_pen_sequences.clear();
+        }
+        if self.cursor_dirty {
+            self.update_cursor();
         }
         let refresh = self.session.engine().backend().clock.refresh();
         self.session.set_display_period(refresh);
@@ -2624,7 +2635,7 @@ impl OwnerRuntime {
             ContactPhase::Cancel => PenPhase::Cancel,
         };
         self.touch_seq += 1;
-        self.session.pen(PenEvent {
+        let event = PenEvent {
             device_id: 1,
             sequence: self.touch_seq,
             timestamp_ns: time_ns,
@@ -2644,8 +2655,11 @@ impl OwnerRuntime {
             phase: pen_phase,
             tool,
             flags: SampleFlags::PRIMARY,
-        });
-        self.needs_present = true;
+        };
+        if tool == ToolKind::Mouse {
+            self.session.cursor_input(Some(event));
+        }
+        self.paint_contact(event);
     }
 
     fn reply_query(&mut self, reply: mpsc::Sender<OwnerQuery>) {
@@ -2811,6 +2825,7 @@ impl OwnerRuntime {
             window_close_queued: false,
             snapshot: initial_snapshot,
             cursor: CanvasCursor::default(),
+            cursor_dirty: false,
             configured_geometry: false,
             geometry_epoch: 0,
             logical_size: init.initial_logical,
@@ -2951,8 +2966,8 @@ impl OwnerLoopState {
                         self.rt.pending_pen_sequences.push(event.sequence);
                     }
                 }
-                self.rt.session.pen(event);
-                self.rt.needs_present = true;
+                self.rt.paint_contact(event);
+                return;
             }
         }
         self.rt.update_cursor();
@@ -2965,6 +2980,10 @@ impl OwnerLoopState {
         immediate_expedite: &mut bool,
     ) {
         match msg {
+            #[cfg(any(test, feature = "test-support"))]
+            OwnerMsg::CaptureCanvas(reply) => {
+                let _ = reply.send(self.rt.session.engine().backend().request_capture(layer_canvas_host::display_color::ViewColor::Srgb));
+            }
             OwnerMsg::PointerHover(event) => {
                 self.rt.session.cursor_input(event);
                 self.rt.update_cursor();
