@@ -44,6 +44,7 @@ enum FontRole {
     Script(Script),
     Fallback,
     Named,
+    BundledSans(&'static str),
 }
 
 impl FontPackage {
@@ -86,8 +87,6 @@ enum WorkerMsg {
 
 struct SystemFontSource {
     font_cx: Option<FontContext>,
-    preferred_sans: Option<Box<dyn FnOnce() -> Option<String> + Send>>,
-    named_families: &'static [&'static str],
     layout_cx: LayoutContext<()>,
     loaded_sources: HashMap<SourceId, Blob<u8>>,
     loaded_blob_ids: HashMap<u64, Blob<u8>>,
@@ -97,8 +96,6 @@ impl SystemFontSource {
     fn new() -> Self {
         Self {
             font_cx: None,
-            preferred_sans: None,
-            named_families: &[],
             layout_cx: LayoutContext::new(),
             loaded_sources: HashMap::new(),
             loaded_blob_ids: HashMap::new(),
@@ -143,17 +140,8 @@ impl SystemFontSource {
     }
 }
 
-fn preferred_family(collection: &mut Collection, description: &str) -> Option<FamilyId> {
-    let mut name = description.trim();
-    loop {
-        if let Some(id) = collection.family_id(name) { return Some(id); }
-        name = name.rsplit_once(char::is_whitespace)?.0.trim_end();
-    }
-}
-
 impl FontSource for SystemFontSource {
     fn load_initial(&mut self) -> Vec<FontPackage> {
-        let preferred = self.preferred_sans.take().and_then(|resolve| resolve());
         let generics = [
             GenericFamily::SansSerif,
             GenericFamily::Monospace,
@@ -165,9 +153,6 @@ impl FontSource for SystemFontSource {
             generics.into_iter().map(|g| {
                 let mut ids = Vec::new();
                 if g == GenericFamily::SansSerif {
-                    if let Some(id) = preferred.as_deref().and_then(|name| preferred_family(&mut font_cx.collection, name)) {
-                        ids.push(id);
-                    }
                     ids.extend(font_cx.collection.generic_families(GenericFamily::SystemUi).take(4));
                 }
                 ids.extend(font_cx.collection.generic_families(g).take(4));
@@ -190,13 +175,6 @@ impl FontSource for SystemFontSource {
                     packages.push(FontPackage::generic(generic, blobs));
                     break;
                 }
-            }
-        }
-        for &name in self.named_families {
-            let Some(family) = self.font_cx.as_mut().and_then(|cx| cx.collection.family_by_name(name)) else { continue };
-            let blobs = self.load_family_blobs(&family);
-            if !blobs.is_empty() {
-                packages.push(FontPackage::named(blobs));
             }
         }
         packages
@@ -353,9 +331,23 @@ impl StoreState {
     }
 
     fn apply_package(&mut self, package: FontPackage, is_primary: bool) -> (bool, bool) {
+        if let FontRole::BundledSans(name) = package.role
+            && let Some(family) = self.collection.family_by_name(name)
+        {
+            for face in family.fonts() {
+                self.collection.unregister_font(family.id(), face.width(), face.style(), face.weight());
+            }
+        }
         let (family_ids, registered_new) = self.register_blobs(package.blobs);
         if family_ids.is_empty() {
             return (false, false);
+        }
+        if matches!(package.role, FontRole::BundledSans(_)) {
+            let sans = &mut self.primary_families[0];
+            sans.retain(|family| !family_ids.contains(family));
+            sans.splice(..0, family_ids);
+            self.rebuild_family_maps();
+            return (true, true);
         }
         if matches!(package.role, FontRole::Named) {
             return (registered_new, registered_new);
@@ -672,13 +664,16 @@ pub fn shared_resident_fonts() -> &'static Arc<ResidentFontStore> {
     SHARED_RESIDENT_FONTS.get_or_init(ResidentFontStore::new_system)
 }
 
-pub fn preload_resident_font_families(named: &'static [&'static str], resolve: impl FnOnce() -> Option<String> + Send + 'static) {
-    SHARED_RESIDENT_FONTS.get_or_init(|| {
-        let mut source = SystemFontSource::new();
-        source.preferred_sans = Some(Box::new(resolve));
-        source.named_families = named;
-        ResidentFontStore::with_source(source)
-    });
+pub struct BundledFontFamily {
+    pub name: &'static str,
+    pub faces: &'static [&'static [u8]],
+}
+
+impl BundledFontFamily {
+    pub fn install_as_sans(&self, store: &ResidentFontStore) {
+        let blobs = self.faces.iter().map(|&bytes| Blob::new(Arc::new(bytes))).collect();
+        store.register_resident_fonts(vec![FontPackage { blobs, role: FontRole::BundledSans(self.name) }]);
+    }
 }
 
 pub fn preload_resident_fonts() {
@@ -814,42 +809,43 @@ impl ParleyTextMeasurer {
         self.saw_unresolved = false;
     }
 
-    fn request_missing_fallbacks(&mut self, layout: &Layout<()>, text: &str, family: GenericFamily) {
-        let mut requested = 0usize;
-        for line in layout.lines() {
-            for run in line.runs() {
-                for cluster in run.clusters() {
-                    if cluster.is_space_or_nbsp() || cluster.is_hard_line_break() {
+}
+
+pub(crate) fn missing_glyphs(
+    layout: &Layout<()>, text: &str, family: GenericFamily, mut request: impl FnMut(FallbackQuery) -> bool,
+) -> bool {
+    let mut unresolved = false;
+    let mut requested = 0usize;
+    for line in layout.lines() {
+        for run in line.runs() {
+            for cluster in run.clusters() {
+                if cluster.is_space_or_nbsp() || cluster.is_hard_line_break() {
+                    continue;
+                }
+                if !cluster.glyphs().any(|g| g.id == 0) {
+                    continue;
+                }
+                unresolved = true;
+                let is_emoji = cluster.is_emoji();
+                let Some(slice) = text.get(cluster.text_range()) else {
+                    continue;
+                };
+                for ch in slice.chars() {
+                    if !needs_glyph_fallback(ch) {
                         continue;
                     }
-                    if !cluster.glyphs().any(|g| g.id == 0) {
-                        continue;
-                    }
-                    self.saw_unresolved = true;
-                    let is_emoji = cluster.is_emoji();
-                    let Some(slice) = text.get(cluster.text_range()) else {
-                        continue;
-                    };
-                    for ch in slice.chars() {
-                        if !needs_glyph_fallback(ch) {
-                            continue;
-                        }
-                        let query = FallbackQuery { ch, family, is_emoji };
-                        if self.local_requested.len() >= MAX_LOCAL_REQUESTED_CAP {
-                            self.local_requested.clear();
-                        }
-                        if self.local_requested.insert(query) {
-                            self.fonts.request_fallback(query);
-                            requested += 1;
-                            if requested >= MAX_MISSING_PER_MEASURE {
-                                return;
-                            }
+                    let query = FallbackQuery { ch, family, is_emoji };
+                    if request(query) {
+                        requested += 1;
+                        if requested >= MAX_MISSING_PER_MEASURE {
+                            return true;
                         }
                     }
                 }
             }
         }
     }
+    unresolved
 }
 
 impl TextMeasurer for ParleyTextMeasurer {
@@ -900,7 +896,10 @@ impl TextMeasurer for ParleyTextMeasurer {
         let mut layout: Layout<()> = builder.build(req.text);
         layout.set_alignment(Alignment::Start, AlignmentOptions::default());
         layout.break_all_lines(req.max_width);
-        self.request_missing_fallbacks(&layout, req.text, generic);
+        self.saw_unresolved |= missing_glyphs(&layout, req.text, generic, |query| {
+            if self.local_requested.len() >= MAX_LOCAL_REQUESTED_CAP { self.local_requested.clear(); }
+            self.local_requested.insert(query) && self.fonts.request_fallback(query)
+        });
         layout_size(&layout, fallback_h, req.max_lines)
     }
 }
@@ -1465,69 +1464,29 @@ mod tests {
     }
 
     #[test]
-    fn preferred_ui_font_description_resolves_installed_family_without_style_or_size() {
-        let (regular, bold) = latin_test_fonts();
-        let mut collection = empty_resident_collection();
-        let registered = collection.register_fonts(regular, None);
-        collection.register_fonts(bold, None);
-        let id = registered[0].0;
-        assert_eq!(preferred_family(&mut collection, "TestSans Bold 11"), Some(id));
-        assert_eq!(preferred_family(&mut collection, "TestSans 13.5"), Some(id));
-        assert_eq!(preferred_family(&mut collection, "Unavailable Font 11"), None);
-    }
-
-    #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn preferred_system_ui_font_loads_on_worker_and_preserves_shaped_weights() {
-        let mut system = FontContext::new();
-        if system.collection.family_id("Adwaita Sans").is_none() { return; }
-        let caller = std::thread::current().id();
-        let mut source = SystemFontSource::new();
-        source.preferred_sans = Some(Box::new(move || {
-            assert_ne!(caller, std::thread::current().id());
-            Some("Adwaita Sans 11".to_owned())
-        }));
-        let store = ResidentFontStore::with_source(source);
+    fn bundled_sans_wins_installed_names_and_editing_requests_the_system_script_fallback() {
+        let installed = build_synthetic_ttf("TestSans", "Regular", 400, 500, &[('A', 400)], &[]);
+        let bundled = build_synthetic_ttf("TestSans", "Regular", 400, 500, &[('A', 800)], &[]);
+        let han = build_synthetic_ttf("Han fallback", "Regular", 400, 500, &[('中', 1000)], &[]);
+        let opens = Arc::new(AtomicUsize::new(0));
+        let store = ResidentFontStore::with_source(GuardedFontSource {
+            ui_thread: std::thread::current().id(), ui_opens: Arc::default(), bg_initial_opens: Arc::default(),
+            bg_fallback_opens: opens.clone(), fallback_gate: None,
+            initial: vec![FontPackage::generic(GenericFamily::SansSerif, vec![installed])],
+            fallback_glyphs: HashMap::from([('中', FontPackage::fallback(vec![han]))]),
+        });
         store.wait_until_ready();
-        let (mut fonts, _, _) = store.snapshot_font_context();
-        let mut cx = LayoutContext::<()>::new();
-        let mut coords = Vec::new();
-        for weight in [400.0, 700.0] {
-            let text = "Layers Diagnostics Tool Set";
-            let mut builder = cx.ranged_builder(&mut fonts, text, 1.0, true);
-            builder.push_default(StyleProperty::FontSize(11.0 * 96.0 / 72.0));
-            builder.push_default(StyleProperty::FontWeight(FontWeight::new(weight)));
-            builder.push_default(StyleProperty::FontFamily(FontFamily::List([FontFamilyName::Generic(GenericFamily::SansSerif)][..].into())));
-            let mut layout = builder.build(text);
-            layout.break_all_lines(None);
-            let run = layout.lines().next().unwrap().runs().next().unwrap();
-            let mut selected = empty_resident_collection();
-            let registered = selected.register_fonts(run.font().data.clone(), None);
-            assert_eq!(selected.family_name(registered[0].0), Some("Adwaita Sans"));
-            coords.push(run.normalized_coords().to_vec());
-        }
-        assert_ne!(coords[0], coords[1]);
-    }
-
-    #[test]
-    #[cfg(not(target_arch = "wasm32"))]
-    fn named_system_font_is_resident_even_when_the_desktop_uses_another_family() {
-        let mut system = FontContext::new();
-        let collection = &mut system.collection;
-        if collection.family_id("Adwaita Sans").is_none() { return; }
-        let mono = collection.generic_families(GenericFamily::Monospace).next().unwrap();
-        let preferred = collection.family_name(mono).unwrap().to_owned();
-        let description = preferred.clone();
-        let mut source = SystemFontSource::new();
-        source.preferred_sans = Some(Box::new(move || Some(description)));
-        source.named_families = &["Adwaita Sans"];
-        let store = ResidentFontStore::with_source(source);
-        store.wait_until_ready();
-        let (mut resident, _, _) = store.snapshot_font_context();
-        let generic = resident.collection.generic_families(GenericFamily::SansSerif).next().unwrap();
-        assert_eq!(resident.collection.family_name(generic), Some(preferred.as_str()));
-        let named = resident.collection.family_id("Adwaita Sans").unwrap();
-        assert_ne!(named, generic);
+        store.register_resident_fonts(vec![FontPackage { blobs: vec![bundled.clone()], role: FontRole::BundledSans("TestSans") }]);
+        let mut measurer = ParleyTextMeasurer::with_fonts(store.clone());
+        assert_eq!(measurer.measure("AAAA", 20.0, 400.0, None).width, 64.);
+        let mut editor = crate::text_edit::InlineTextEditor::with_fonts("AAAA", 20., 1., store.clone());
+        assert_eq!(editor.paint_geometry().selection_rects[0].width, 64.);
+        editor.set_text_and_select_end("A中");
+        store.wait_idle();
+        assert_eq!(opens.load(Ordering::Acquire), 1);
+        editor.ime_state();
+        assert_eq!(editor.paint_geometry().caret_rect.unwrap().x, 36.);
     }
 
     #[test]

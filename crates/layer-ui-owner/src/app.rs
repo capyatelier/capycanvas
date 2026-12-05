@@ -81,10 +81,7 @@ impl GpuApp {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
             services.init_process();
-            let font_services = services.clone();
-            ctk::style::text_measure::preload_resident_font_families(
-                layer_ui_kit::CapyTheme::FONT_FAMILIES, move || font_services.preferred_ui_font(),
-            );
+            layer_ui_kit::CapyTheme::UI_FONT.install_as_sans(ctk::style::text_measure::shared_resident_fonts());
         });
         let owner_waker = platform.create_loop_waker()?;
         let canvas_platform = services.canvas_platform();

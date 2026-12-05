@@ -278,7 +278,6 @@ pub type CapyUiMsg = UiMsg<UiSnapshot, CapyUiEvent>;
 pub trait HostServices: Send + Sync + 'static {
     fn choose_save_file(&self, title: &str, suggested_name: &str) -> Result<Option<PathBuf>, String>;
     fn init_process(&self) {}
-    fn preferred_ui_font(&self) -> Option<String> { None }
     fn platform(&self) -> layer_ui::Platform {
         layer_ui::Platform::Gtk
     }

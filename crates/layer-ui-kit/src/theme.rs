@@ -636,7 +636,13 @@ impl Default for CapyTheme {
 }
 
 impl CapyTheme {
-    pub const FONT_FAMILIES: &'static [&'static str] = &[layer_ui::ColorArcCaption::FONT_FAMILY];
+    pub const UI_FONT: ctk::style::text_measure::BundledFontFamily = ctk::style::text_measure::BundledFontFamily {
+        name: layer_ui::ColorArcCaption::FONT_FAMILY,
+        faces: &[
+            include_bytes!("../fonts/adwaita-sans/AdwaitaSans-Regular.ttf"),
+            include_bytes!("../fonts/adwaita-sans/AdwaitaSans-Italic.ttf"),
+        ],
+    };
 
     pub fn popup_menu_style(&self, class: CapyMenu, presentation: Option<layer_ui::MenuPresentation>) -> MenuStyle {
         let mut style = self.menu_style(class, SurfaceTone::Opaque, Interaction::default());

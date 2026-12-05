@@ -1,6 +1,7 @@
 use std::num::NonZeroUsize;
 
 use ctk_scene::Rect;
+use crate::style::text_measure::{ResidentFontStore, missing_glyphs, shared_resident_fonts};
 use parley::{
     Alignment, FontContext, FontFamily, FontFamilyName, GenericFamily, LayoutContext, PlainEditor,
     StyleProperty,
@@ -193,6 +194,7 @@ impl MountedTextEditor {
     }
     fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
     pub fn sync(&mut self) {
+        if self.editor.as_mut().is_some_and(|editor| editor.sync_fonts()) { self.bump(); }
         if let (Some(editor), Some(rect)) = (&mut self.editor, self.rect.get())
             && (editor.box_rect != rect || (editor.scale - self.scale.max(0.5)).abs() > 1e-3)
         { editor.set_box_rect(rect, self.scale); }
@@ -252,13 +254,19 @@ impl MountedTextEditor {
 pub struct InlineTextEditor {
     pub box_rect: Rect,
     scale: f32,
-    editor: PlainEditor<[f32; 4]>,
+    editor: PlainEditor<()>,
+    fonts: std::sync::Arc<ResidentFontStore>,
+    font_epoch: u64,
     font_cx: FontContext,
-    layout_cx: LayoutContext<[f32; 4]>,
+    layout_cx: LayoutContext<()>,
 }
 
 impl InlineTextEditor {
     pub fn new(initial_text: &str, font_size: f32, scale: f32) -> Self {
+        Self::with_fonts(initial_text, font_size, scale, shared_resident_fonts().clone())
+    }
+
+    pub fn with_fonts(initial_text: &str, font_size: f32, scale: f32, fonts: std::sync::Arc<ResidentFontStore>) -> Self {
         let scale = scale.max(0.5);
         let mut editor = PlainEditor::new(font_size);
         editor.set_scale(scale);
@@ -270,19 +278,30 @@ impl InlineTextEditor {
             ])),
         ));
         editor.set_text(initial_text);
-        let mut font_cx = FontContext::new();
-        let mut layout_cx = LayoutContext::new();
-        {
-            let mut drv = editor.driver(&mut font_cx, &mut layout_cx);
-            drv.refresh_layout();
-            drv.select_all();
-        }
-        Self {
+        let (resident, font_epoch, _) = fonts.snapshot_font_context();
+        let font_cx = if font_epoch == 0 { FontContext::new() } else { resident };
+        let mut this = Self {
             box_rect: Rect::new(0.0, 0.0, 120.0, 22.0),
-            scale,
-            editor,
-            font_cx,
-            layout_cx,
+            scale, editor, fonts, font_epoch, font_cx, layout_cx: LayoutContext::new(),
+        };
+        this.refresh_fonts_for_text();
+        this.editor.driver(&mut this.font_cx, &mut this.layout_cx).select_all();
+        this
+    }
+
+    fn sync_fonts(&mut self) -> bool {
+        if self.fonts.epoch() == self.font_epoch { return false; }
+        (self.font_cx, self.font_epoch, _) = self.fonts.snapshot_font_context();
+        self.editor.set_width(None);
+        self.refresh_fonts_for_text();
+        true
+    }
+
+    fn refresh_fonts_for_text(&mut self) {
+        self.editor.driver(&mut self.font_cx, &mut self.layout_cx).refresh_layout();
+        if let Some(layout) = self.editor.try_layout() {
+            missing_glyphs(layout, self.editor.raw_text(), GenericFamily::SansSerif,
+                |query| self.fonts.request_fallback(query));
         }
     }
 
@@ -404,9 +423,7 @@ impl InlineTextEditor {
                 }
             }
         }
-        self.editor
-            .driver(&mut self.font_cx, &mut self.layout_cx)
-            .refresh_layout();
+        self.refresh_fonts_for_text();
         InlineEditResult::Continue
     }
 
@@ -434,7 +451,7 @@ impl InlineTextEditor {
             });
             drv.set_compose(preedit, cursor);
         }
-        drv.refresh_layout();
+        self.refresh_fonts_for_text();
     }
 
     pub fn move_to_point(&mut self, point: [f32; 2], pad_x: f32) {
@@ -446,11 +463,12 @@ impl InlineTextEditor {
     pub fn set_text_and_select_end(&mut self, text: &str) {
         self.editor.set_text(text);
         let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
-        drv.refresh_layout();
         drv.move_to_text_end();
+        self.refresh_fonts_for_text();
     }
 
     pub fn ime_state(&mut self) -> ImeCursorState {
+        self.sync_fonts();
         self.editor
             .driver(&mut self.font_cx, &mut self.layout_cx)
             .refresh_layout();

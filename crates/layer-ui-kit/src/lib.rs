@@ -55,6 +55,23 @@ mod tests {
     }
 
     #[test]
+    fn bundled_ui_family_contains_the_upstream_upright_and_italic_variable_faces() {
+        let store = ctk::style::text_measure::ResidentFontStore::from_packages(vec![]);
+        CapyTheme::UI_FONT.install_as_sans(&store);
+        let (mut context, _, _) = store.snapshot_font_context();
+        let family = context.collection.family_by_name(CapyTheme::UI_FONT.name).unwrap();
+        let faces: Vec<_> = family.fonts().iter().map(|face| {
+            assert!(face.axes().iter().any(|axis| axis.tag.to_be_bytes() == *b"wght"));
+            context.source_cache.get(face.source()).unwrap()
+        }).collect();
+        assert_eq!(faces.len(), 2);
+        assert_ne!(family.fonts()[0].style(), family.fonts()[1].style());
+        for expected in CapyTheme::UI_FONT.faces {
+            assert!(faces.iter().any(|blob| blob.as_ref() == *expected));
+        }
+    }
+
+    #[test]
     fn popup_menu_uses_native_rows_foreground_and_registered_pointer_in_both_themes() {
         let icons = crate::icons::capy_icons();
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {

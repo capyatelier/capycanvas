@@ -67,12 +67,6 @@ fn preferred_window_control_order() -> Option<layer_ui_owner::WindowControlOrder
         })
 }
 
-fn preferred_gtk_ui_font() -> Option<String> {
-    portal_interface_string("font-name", std::time::Duration::from_millis(250))
-        .or_else(|| gtk_settings_string("gtk-font-name").filter(|value| !value.is_empty()))
-        .or_else(|| gsettings_string("org.gnome.desktop.interface", "font-name").filter(|value| !value.is_empty()))
-}
-
 impl HostServices for LinuxHostServices {
     fn choose_save_file(&self, title: &str, suggested_name: &str) -> Result<Option<PathBuf>, String> {
         save_file::choose(self.portal_parent.get().map(String::as_str).unwrap_or(""), title, suggested_name)
@@ -82,8 +76,6 @@ impl HostServices for LinuxHostServices {
         layer_linux_common::heap::cap_arenas();
         layer_linux_common::storage::clear_temporary_files();
     }
-
-    fn preferred_ui_font(&self) -> Option<String> { preferred_gtk_ui_font() }
 
     fn window_control_order(&self) -> Option<layer_ui_owner::WindowControlOrder> {
         preferred_window_control_order()
@@ -171,12 +163,9 @@ pub fn launch_app(app_id: &str, initial_size: [u32; 2]) -> Result<GpuApp, String
 }
 
 #[cfg(test)]
-mod native_font_tests {
+mod native_settings_tests {
     #[test]
-    fn gtk_font_setting_keeps_the_full_native_description() {
-        assert_eq!(super::gtk_setting_from_contents("[Settings]\ngtk-font-name = Noto Sans Display Semi-Bold 12\n", "gtk-font-name"), Some("Noto Sans Display Semi-Bold 12".to_owned()));
-        assert_eq!(super::gtk_setting_from_contents("[Settings]\ngtk-font-name=\n", "gtk-font-name"), Some(String::new()));
-        assert_eq!(super::gtk_setting_from_contents("#gtk-font-name=Ignored 11\n", "gtk-font-name"), None);
+    fn gtk_settings_preserve_empty_and_one_sided_decoration_layouts() {
         for layout in ["close:", ":close", ":", ""] {
             let contents = format!("[Settings]\ngtk-decoration-layout={layout}\n");
             assert_eq!(super::gtk_setting_from_contents(&contents, "gtk-decoration-layout"), Some(layout.to_owned()));

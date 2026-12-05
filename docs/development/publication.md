@@ -27,10 +27,12 @@ consumers must assess their actual dependency graph. See
 | `apps/layer-apple/iOS/AppIcon*.png` | The iPad Home Screen icons: `AppIcon.png` is the App Store icon with the default mark, and `AppIcon-<icon>.png` holds each other Zen pose. Each is the mark in `#f6f5f4` at 880/1024 on `#767676`, the web icon's proportions, rendered with `resvg` and saved as RGB because the App Store rejects icons with an alpha channel. Covered by the Capy Canvas Branding License. |
 | `apps/layer-web/brush-previews/*.webp` | Runtime assets rendered from project presets by `crates/layer-bench/src/previews.rs`. Regenerate with `cargo run --release -p layer-bench -- --brush-previews`. No external reference images or fonts are used by that generator. |
 | `assets/filters/filter_preview_tiles.rgba` and `apps/layer-web/filter-previews/*.webp` | Runtime assets: procedural tiles from `crates/layer-render-wgpu/src/filter_preview_tiles_tests.rs` and each built-in filter rendered over them. Regenerate with the ignored `write_filter_preview_tiles` and `write_bundled_filter_previews` tests. No external reference images are used. |
+| `crates/layer-ui-kit/fonts/adwaita-sans/` | GNOME Adwaita Sans 50.0 upright and italic variable fonts, unmodified, SIL OFL 1.1. The upstream license is beside the faces. Release provenance, hashes and the complete notice are in `THIRD_PARTY_NOTICES.md`. |
 | Oklab conversion functions | Adaptation of Björn Ottosson's MIT reference; exact notice and local modifications are recorded in `THIRD_PARTY_NOTICES.md`. |
 
-Runtime controls may use system fonts and system-provided GTK resources; those
-resources are not copied into this source checkout. Research documents link to
+The native GPU UI embeds Adwaita Sans and uses system fonts for additional
+scripts. Ship the complete Adwaita Sans notice with every GPU executable,
+including standalone builds. GTK uses the platform’s fonts and GTK resources. Research documents link to
 upstream documentation, papers and implementations. A reference is not a license
 to copy its code, figures, screenshots, textures or other artwork.
 
