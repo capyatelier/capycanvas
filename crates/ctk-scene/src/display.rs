@@ -357,6 +357,7 @@ pub fn f32_key(v: f32) -> u32 { if v == 0.0 { 0 } else { v.to_bits() } }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
+    pub glyph_fragment: bool,
     pub rotation: crate::Rotation,
     pub baseline_from_top: Option<f32>,
     pub text_key: u64,
@@ -389,6 +390,7 @@ impl TextRun {
         let text: Arc<str> = text.into();
         let text_key = fnv1a_bytes(text.as_bytes());
         Self {
+            glyph_fragment: false,
             rotation: crate::Rotation::IDENTITY,
             baseline_from_top: None,
             text_key,

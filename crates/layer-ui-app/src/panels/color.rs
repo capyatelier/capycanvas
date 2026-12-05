@@ -8,7 +8,7 @@ use layer_ui::{
     ContactPhase, HdrIntensityArc, MessageId,
     UiAction, UiSnapshot,
 };
-use layer_ui_kit::components::charts::{ColorPanelButton, HdrSwatchTileSpec, hdr_headroom, paint_hdr_swatch_tile};
+use layer_ui_kit::components::charts::{ColorPanelButton, ColorPanelPaint, HdrSwatchTileSpec, hdr_headroom, paint_hdr_swatch_tile};
 use layer_ui_kit::components::controls::ColorPair;
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
 
@@ -158,6 +158,7 @@ impl PanelModule for ColorPanel {
         if let Some((rect, text)) = caption {
             ctx.record(ElementKind::Slider, stage_r, None);
             ctx.record(ElementKind::TextRun, rect, Some(&text));
+            ctx.status_label(rect, ctk::hash_key("color-hdr-caption"), || "color-hdr-caption".into(), &text);
         }
 
         for item in stage.buttons(colors) {
@@ -166,10 +167,18 @@ impl PanelModule for ColorPanel {
             let state = if !enabled { Interaction::DISABLED } else if item.circle() {
                 ctx.interaction_for_circle_action(key, None)
             } else { ctx.interaction_for_action(key, None) };
-            let text = item.paint(&mut ctx.paint, ctx.theme, colors, headroom, rendition, snapshot.preview_sdr, state);
             let rect = item.rect;
-            let readout = item.kind == ColorPanelButton::Readout;
-            ctx.record(if readout { ElementKind::TextRun } else { ElementKind::Button }, rect, text.as_deref());
+            match item.paint(&mut ctx.paint, ctx.theme, colors, headroom, rendition, snapshot.preview_sdr, state) {
+                ColorPanelPaint::Button(text) => ctx.record(ElementKind::Button, rect, text),
+                ColorPanelPaint::Readout(Some((caption, readings))) if ctx.declares_a11y() || !ctx.output.inventory.is_empty() => {
+                    ctx.status_label(caption, ctk::hash_key("color-readout-caption"), || "color-readout-caption".into(), colors.readout_label());
+                    for (index, (bounds, text)) in readings.into_iter().zip(colors.readout_text()).enumerate() {
+                        ctx.record(ElementKind::TextRun, bounds, Some(&text));
+                        ctx.status_label(bounds, ctk::hash_key(("color-readout", index)), || format!("color-readout-{index}"), &text);
+                    }
+                }
+                ColorPanelPaint::Readout(_) => {}
+            }
             let mut options = PanelButtonOptions { circle: item.circle(), enabled, ..Default::default() };
             let action = match item.kind {
                 ColorPanelButton::Swatch(slot) => {

@@ -662,6 +662,11 @@ pub struct ColorPanelItem {
     pub rect: Rect,
     pub kind: ColorPanelButton,
 }
+pub enum ColorPanelPaint {
+    Button(Option<&'static str>),
+    Readout(Option<(Rect, [Rect; 3])>),
+}
+
 impl ColorPanelItem {
     pub fn key(self) -> u64 {
         match self.kind {
@@ -689,7 +694,7 @@ impl ColorPanelItem {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, colors: &layer_ui::ColorState,
-        headroom: f32, rendition: SdrRendition, preview_sdr: bool, state: Interaction) -> Option<String> {
+        headroom: f32, rendition: SdrRendition, preview_sdr: bool, state: Interaction) -> ColorPanelPaint {
         use layer_ui::ColorSlot::*;
         match self.kind {
             ColorPanelButton::Swatch(slot) => {
@@ -706,14 +711,13 @@ impl ColorPanelItem {
             ColorPanelButton::Swap => paint_color_utility_button(ctx, theme, self.rect, "layer-color-swap-symbolic", state),
             ColorPanelButton::Edit => {
                 paint_color_utility_button(ctx, theme, self.rect, "document-edit-symbolic", state);
-                return Some("document-edit-symbolic".into());
+                return ColorPanelPaint::Button(Some("document-edit-symbolic"));
             }
             ColorPanelButton::Readout => {
-                paint_color_readout(ctx, theme, self.rect, colors, preview_sdr, state);
-                return Some(colors.readout_label().to_owned());
+                return ColorPanelPaint::Readout(paint_color_readout(ctx, theme, self.rect, colors, preview_sdr, state));
             }
         }
-        None
+        ColorPanelPaint::Button(None)
     }
 }
 
@@ -1169,16 +1173,16 @@ fn wheel_text_style(size: f32, weight: f32) -> ctk::TypeStyle {
 fn paint_arc_glyph<T, O>(ctx: &mut PaintCtx<'_, T, O>, baseline: [f32; 2], angle: f32, size: f32, c: char, ink: Color) -> Rect {
     let rect = circle_rect(baseline[0], baseline[1], size);
     ctx.declare(rect).text(c.to_string(), wheel_text_style(size, 400.), ink, TextAlign::Center)
-        .text_baseline(size).atlas_rotation(angle).finish();
+        .text_baseline(size).atlas_rotation(angle).glyph_fragment().finish();
     ctk_scene::Rotation::degrees(angle).bounds(rect)
 }
 
 fn paint_color_readout<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
-    colors: &layer_ui::ColorState, preview_sdr: bool, state: Interaction) {
+    colors: &layer_ui::ColorState, preview_sdr: bool, state: Interaction) -> Option<(Rect, [Rect; 3])> {
     let size = rect.width * 2.;
-    let Some(arc) = colors.readout_arc(rect.width, |c, size| {
+    let arc = colors.readout_arc(rect.width, |c, size| {
         ctx.measure_text(c.encode_utf8(&mut [0; 4]), wheel_text_style(size, 400.), None).width
-    }) else { return };
+    })?;
     let font = layer_ui::ColorArcCaption::font_size(size);
     let style = wheel_text_style(font, 700.);
     let ink = if state.contains(Interaction::FOCUSED) { theme.palette.accent } else { theme.palette.text };
@@ -1195,18 +1199,24 @@ fn paint_color_readout<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, re
         ctx.declare(caption.translate(label_width + 4., 0.)).text("!", style, ink.with_alpha(0.9), TextAlign::Start)
             .text_baseline(font).finish();
     }
-    for (mark, [x, y, angle]) in arc.marks {
-        let [x, y] = [rect.x + x, rect.y + y];
-        match mark {
-            layer_ui::ColorReadoutMark::Glyph(c) => { paint_arc_glyph(ctx, [x, y], angle, arc.font_size, c, ink.with_alpha(0.8)); }
-            layer_ui::ColorReadoutMark::Channel([r, g, b]) => {
-                let chip = arc.font_size * 0.8;
-                let shift = ctk_scene::Rotation::degrees(angle).vector([0., -arc.font_size * 0.76 + chip * 0.5]);
-                let bounds = circle_rect(x + shift[0], y + shift[1], chip * 0.5);
-                ctx.declare(bounds).icon("layer-color-channel-symbolic", Color::rgba(r, g, b, 1.), None).atlas_rotation(angle).finish();
-            }
+    let mut readings = [Rect::ZERO; 3];
+    for (bounds, marks) in readings.iter_mut().zip(arc.readings()) {
+        for &(mark, [x, y, angle]) in marks {
+            let [x, y] = [rect.x + x, rect.y + y];
+            let part = match mark {
+                layer_ui::ColorReadoutMark::Glyph(c) => paint_arc_glyph(ctx, [x, y], angle, arc.font_size, c, ink.with_alpha(0.8)),
+                layer_ui::ColorReadoutMark::Channel([r, g, b]) => {
+                    let chip = arc.font_size * 0.8;
+                    let shift = ctk_scene::Rotation::degrees(angle).vector([0., -arc.font_size * 0.76 + chip * 0.5]);
+                    let swatch = circle_rect(x + shift[0], y + shift[1], chip * 0.5);
+                    ctx.declare(swatch).icon("layer-color-channel-symbolic", Color::rgba(r, g, b, 1.), None).atlas_rotation(angle).finish();
+                    swatch
+                }
+            };
+            *bounds = bounds.union(part);
         }
     }
+    Some((caption, readings))
 }
 
 pub use layer_ui::{HistogramMenuKind as ScopeMenuKind, HistogramToggleKind as ScopeToggleKind};

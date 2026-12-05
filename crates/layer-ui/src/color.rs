@@ -1282,6 +1282,13 @@ pub enum ColorReadoutMark {
 pub struct ColorReadoutArc {
     pub font_size: f32,
     pub marks: Vec<(ColorReadoutMark, [f32; 3])>,
+    reading_offsets: [usize; 4],
+}
+
+impl ColorReadoutArc {
+    pub fn readings(&self) -> impl Iterator<Item = &[(ColorReadoutMark, [f32; 3])]> {
+        self.reading_offsets.windows(2).map(|r| &self.marks[r[0]..r[1]])
+    }
 }
 
 fn arc_baseline(center: [f32; 2], radius: f32, angle: f32, tangent: f32) -> [f32; 3] {
@@ -1309,6 +1316,7 @@ impl ColorState {
         let gap = ((available - total) * 0.5).clamp(3., radius * 0.24);
         let mut cursor = -(total + gap * 2.) * 0.5;
         let mut marks = Vec::with_capacity(texts.iter().map(String::len).sum::<usize>() + 3);
+        let mut reading_offsets = [0; 4];
         let anchor = |offset: f32| arc_baseline([half; 2], radius, -135f32.to_radians() + offset / radius, 90.);
         for (index, text) in texts.iter().enumerate() {
             let mut along = cursor;
@@ -1323,9 +1331,10 @@ impl ColorState {
                 if c != ' ' { marks.push((ColorReadoutMark::Glyph(c), anchor(along + advance * 0.5))); }
                 along += advance;
             }
+            reading_offsets[index + 1] = marks.len();
             cursor += widths[index] + gap;
         }
-        Some(ColorReadoutArc { font_size: font, marks })
+        Some(ColorReadoutArc { font_size: font, marks, reading_offsets })
     }
 }
 

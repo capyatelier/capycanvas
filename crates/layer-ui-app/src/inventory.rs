@@ -96,7 +96,7 @@ impl WorkspaceInventory {
     }
     pub(crate) fn record_text_runs(&mut self, scene: &ctk_scene::SceneTransaction) {
         use ctk_scene::FontFamilyKind;
-        for (run, rect) in scene.text_runs_in_view() {
+        for (run, rect) in scene.text_runs_in_view().filter(|(run, _)| !run.glyph_fragment) {
             let family = match run.family {
                 FontFamilyKind::SansSerif => "sans-serif",
                 FontFamilyKind::Serif => "serif",

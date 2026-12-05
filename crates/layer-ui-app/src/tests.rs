@@ -8298,6 +8298,48 @@ fn p6_show_panel(session: &mut UiSession<DummyRenderer>, panel: Panel) {
 }
 
 #[test]
+fn mounted_color_readout_exposes_each_complete_reading_once() {
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Color);
+    let viewport = [1600., 1000.];
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    for time in [0, 1] {
+        if time == 1 {
+            session.dispatch(UiAction::Color { action: layer_ui::ColorAction::ToggleReadout }).unwrap();
+        }
+        let snap = apply_host_measurements(&mut session, viewport, 1., time + 1);
+        let colors = &snap.brush.colors;
+        let values = colors.readout_text();
+        let expected = [colors.readout_label(), &values[0], &values[1], &values[2]];
+        host.update_snapshot(snap.clone(), time);
+        let (frame, inventory) = host.build_scene_with_inventory(viewport, 1., Some(true), time);
+        let tree = host.build_accessibility_tree();
+        let button = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("color-readout")).unwrap();
+        let bounds = non_empty_bounds(&button.1);
+        let in_readout = |r: accesskit::Rect| bounds.contains(accesskit::Point::new((r.x0 + r.x1) / 2., (r.y0 + r.y1) / 2.));
+        let labels: Vec<_> = tree.nodes.iter().filter(|(_, n)| n.role() == accesskit::Role::Label
+            && n.bounds().is_some_and(in_readout)).collect();
+        assert_eq!(labels.len(), 4, "complete accessible labels for {expected:?}");
+        for (id, text) in ["color-readout-caption", "color-readout-0", "color-readout-1", "color-readout-2"].into_iter().zip(expected) {
+            let (_, node) = labels.iter().copied().find(|(_, n)| n.author_id() == Some(id)).unwrap();
+            assert_eq!(node.label(), Some(text));
+        }
+        let color = &inventory.panels["Color"];
+        let mut observed: Vec<_> = color.elements.iter().filter(|el| el.kind == crate::inventory::ElementKind::TextRun
+            && in_readout(ctk::a11y::ak_rect(ctk_scene::Rect::from_array(el.rect)))).filter_map(|el| el.text.as_deref()).collect();
+        observed.extend(inventory.text_runs.iter().filter(|run| in_readout(ctk::a11y::ak_rect(ctk_scene::Rect::from_array(run.rect)))).map(|run| run.text.as_str()));
+        observed.sort_unstable();
+        let mut wanted = expected;
+        wanted.sort_unstable();
+        assert_eq!(observed, wanted);
+        let painted: String = frame.scene.text_runs_in_view().filter(|(run, rect)| in_readout(ctk::a11y::ak_rect(*rect))
+            && run.rotation != ctk_scene::Rotation::IDENTITY).map(|(run, _)| run.text.as_ref()).collect();
+        assert_eq!(painted, values.concat());
+    }
+}
+
+#[test]
 fn color_readout_concave_press_release_cancel_and_accessibility_share_button() {
     use layer_ui::{ColorAction, ColorPanelLayout};
     let mut session = test_session();

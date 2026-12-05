@@ -679,7 +679,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             border: None, stroke: None, focus_ring: None,
             shadow: None, shadow_spread: 0.0, shadow_cutout: None,
             glass: None, image: None, icon: None, hit: None, cursor: CursorIcon::Default,
-            atlas_rotation: ctk_scene::Rotation::IDENTITY, text_baseline: None,
+            atlas_rotation: ctk_scene::Rotation::IDENTITY, text_baseline: None, glyph_fragment: false,
             text: None, text_family: FontFamilyKind::SansSerif,
             text_tabular_nums: false, text_truncate: TextTruncate::None, max_lines: None,
         }
@@ -707,6 +707,7 @@ pub struct Element<'p, 'a, T = (), O = ()> {
     text: Option<(Arc<str>, TypeStyle, Color, TextAlign)>,
     atlas_rotation: ctk_scene::Rotation,
     text_baseline: Option<f32>,
+    glyph_fragment: bool,
     text_family: FontFamilyKind,
     text_tabular_nums: bool,
     text_truncate: TextTruncate,
@@ -767,6 +768,7 @@ impl<T, O> Element<'_, '_, T, O> {
         self.atlas_rotation = ctk_scene::Rotation::degrees(degrees);
         self
     }
+    pub fn glyph_fragment(mut self) -> Self { self.glyph_fragment = true; self }
     pub fn text_baseline(mut self, from_top: f32) -> Self {
         self.text_baseline = Some(from_top);
         self
@@ -885,6 +887,7 @@ impl<T, O> Element<'_, '_, T, O> {
                 .with_family(self.text_family)
                 .with_tabular_nums(self.text_tabular_nums)
                 .with_truncate(self.text_truncate);
+            run.glyph_fragment = self.glyph_fragment;
             run.rotation = self.atlas_rotation;
             run.baseline_from_top = self.text_baseline;
             list.push(DrawCmd::TextRun(run));
