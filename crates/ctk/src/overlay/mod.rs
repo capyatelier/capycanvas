@@ -13,7 +13,7 @@ use crate::style::{MenuCatalog, TooltipCatalog};
 
 pub use dialog::{
     ActionBar, ActionBarItem, ModalDialog, ModalDialogButton, ModalKeyAction, SearchDialog,
-    SearchDialogIds, SearchDialogState, SearchKeyAction, apply_search_key, classify_modal_key,
+    SearchDialogIds, SearchDialogState, SearchKeyAction, classify_modal_key,
 };
 pub use menu::MenuPopup;
 pub use stack::{

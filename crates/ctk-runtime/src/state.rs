@@ -214,19 +214,16 @@ pub(crate) struct DirectGestureState {
     pub(crate) binding: DirectGestureBinding,
 }
 
-pub(crate) type DirectTransformUpdates = Vec<(TransformId, [f32; 2])>;
-
 impl DirectGestureState {
     pub(crate) fn evaluate(
         &self,
         contact: DirectContact,
         pos: [f32; 2],
-    ) -> Option<(u64, DirectTransformUpdates)> {
+    ) -> Option<(&[TransformId], [f32; 2])> {
         if self.contact != contact {
             return None;
         }
-        let updates = self.binding.evaluate(pos)?;
-        Some((self.scene_seq, updates))
+        self.binding.evaluate(pos)
     }
 }
 
@@ -664,6 +661,7 @@ pub enum ShellUiMsg {
         slot: PopupSlot,
         generation: u64,
     },
+    TransientDismissed { generation: u64, input_ns: u64 },
     Key {
         key: KeyPress,
         input_ns: u64,
@@ -797,6 +795,8 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
             ShellUiMsg::PopupDismissed { slot, generation } => {
                 UiMsg::PopupDismissed { slot, generation }
             }
+            ShellUiMsg::TransientDismissed { generation, input_ns } =>
+                UiMsg::TransientDismissed { generation, input_ns },
             ShellUiMsg::Key { key, input_ns } => UiMsg::Key { key, input_ns },
             ShellUiMsg::Ime { ime, input_ns } => UiMsg::Ime { ime, input_ns },
             ShellUiMsg::WindowFocus(focused) => UiMsg::WindowFocus(focused),
@@ -881,6 +881,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         slot: PopupSlot,
         generation: u64,
     },
+    TransientDismissed { generation: u64, input_ns: u64 },
     Key {
         key: KeyPress,
         input_ns: u64,
@@ -970,7 +971,7 @@ mod tests {
             scene_seq: 4,
             contact: DirectContact::Pointer,
             binding: DirectGestureBinding::Translate {
-                transforms: vec![tx2, tx3],
+                transforms: ctk::DirectTransforms::Many([tx2, tx3].into()),
                 origin: [100.0, 200.0],
                 base_offset: [0.0, 0.0],
                 axis_mask: [1.0, 0.0],
@@ -979,9 +980,12 @@ mod tests {
             },
         };
         assert!(drag.evaluate(DirectContact::Touch(1), [130.0, 240.0]).is_none());
-        let (seq, updates) = drag.evaluate(DirectContact::Pointer, [130.0, 240.0]).unwrap();
-        assert_eq!(seq, 4);
-        assert_eq!(updates, vec![(tx2, [30.0, 0.0]), (tx3, [30.0, 0.0])]);
+        let (ids, offset) = drag.evaluate(DirectContact::Pointer, [130.0, 240.0]).unwrap();
+        assert_eq!(ids, [tx2, tx3]);
+        assert_eq!(offset, [30.0, 0.0]);
+        let (next_ids, next_offset) = drag.evaluate(DirectContact::Pointer, [230.0, 240.0]).unwrap();
+        assert!(std::ptr::eq(ids, next_ids));
+        assert_eq!(next_offset, [80.0, 0.0]);
 
         let scroll = DirectGestureState {
             scene_seq: 5,
@@ -996,9 +1000,8 @@ mod tests {
             },
         };
         assert!(scroll.evaluate(DirectContact::Touch(7), [50.0, 297.0]).is_none());
-        let (seq, updates) = scroll.evaluate(DirectContact::Touch(7), [50.0, 260.0]).unwrap();
-        assert_eq!(seq, 5);
-        assert_eq!(updates, vec![(tx9, [0.0, -60.0])]);
+        let (ids, offset) = scroll.evaluate(DirectContact::Touch(7), [50.0, 260.0]).unwrap();
+        assert_eq!((ids, offset), ([tx9].as_slice(), [0.0, -60.0]));
 
         let h_slider = DirectGestureState {
             scene_seq: 6,
@@ -1009,8 +1012,8 @@ mod tests {
                 vertical: false,
             },
         };
-        let (_, updates) = h_slider.evaluate(DirectContact::Touch(8), [250.0, 43.0]).unwrap();
-        assert_eq!(updates, vec![(tx11, [150.0, 0.0])]);
+        let (ids, offset) = h_slider.evaluate(DirectContact::Touch(8), [250.0, 43.0]).unwrap();
+        assert_eq!((ids, offset), ([tx11].as_slice(), [150.0, 0.0]));
 
         let v_slider = DirectGestureState {
             scene_seq: 7,
@@ -1021,8 +1024,8 @@ mod tests {
                 vertical: true,
             },
         };
-        let (_, updates) = v_slider.evaluate(DirectContact::Touch(9), [23.0, 125.0]).unwrap();
-        assert_eq!(updates, vec![(tx12, [0.0, -75.0])]);
+        let (ids, offset) = v_slider.evaluate(DirectContact::Touch(9), [23.0, 125.0]).unwrap();
+        assert_eq!((ids, offset), ([tx12].as_slice(), [0.0, -75.0]));
     }
 
     #[test]

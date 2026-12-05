@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use accesskit::NodeId;
 use ctk::{
-    ImeCursorState, ImeEvent, InlineTextEditor, KeyPress, LongPressEvent, MountId, MountRegistry,
+    ImeCursorState, ImeEvent, InlineTextEditor, KeyModifiers, KeyPress, NumberFieldState, NumericControlAction, NumericControlsUpdate, LongPressEvent, MountId, MountRegistry,
     PointerEvent, PointerPhase, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollView,
     SecondaryClickEvent, SliderGroup, SliderHit, Update, WindowCommand, controls_revision,
     hash_key, with_shared_measurer,
@@ -72,7 +72,7 @@ pub enum AppIntent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PanelPartKey {
-    Action(u64), CircleAction(u64), Slider(SliderId), ScrollArea(ScrollAreaKey),
+    Action(u64), CircleAction(u64), Menu(u64), Local(u64), Slider(SliderId), NumericReadout(SliderId), NumericLabel(SliderId), NumericDial(SliderId), NumericRange(SliderId, SliderId), ScrollArea(ScrollAreaKey),
     Scrollbar(ScrollAreaKey), ToolbarTile(u32), LayerBlendButton, LayerRow(u64),
     LayerRenameInput(u64), ProofDial, CurvePlot(u64, String), ColorWheelStage,
     NavigatorOverview, TileGrip(u32, Panel),
@@ -82,10 +82,15 @@ impl PanelPartKey { pub fn token(&self) -> u64 { hash_key(self) } }
 #[derive(Clone, Debug, PartialEq)]
 pub enum PanelPart {
     Action { key: u64, action: UiAction }, CircleAction { key: u64, action: UiAction },
+    Menu { key: u64, model: layer_ui::ContextMenu, node: NodeId }, Local { key: u64 }, LocalButton { key: u64 },
     Slider {
         id: SliderId, tx: TransformId, track_offset: Rect,
         vertical: bool, numeric: NumericControl, value: f32,
     },
+    NumericReadout { id: SliderId, numeric: NumericControl, value: f32 },
+    NumericLabel { id: SliderId, numeric: NumericControl },
+    NumericDial { id: SliderId, numeric: NumericControl, value: f32 },
+    NumericRange { ids: [SliderId; 2], numerics: [NumericControl; 2], values: [f32; 2], vertical: bool },
     ScrollArea { key: ScrollAreaKey, tx: TransformId, max_scroll_y: f32 },
     Scrollbar { key: ScrollAreaKey, track: Rect, content_height: f32, max_scroll_y: f32, tx: TransformId },
     ToolbarTile { tile_id: u32, control: ToolbarControl },
@@ -103,12 +108,26 @@ pub enum PanelPart {
     TileGrip { group: u32, panel: Panel, tx: TransformId },
 }
 impl PanelPart {
+    pub(crate) fn is_button(&self) -> bool { self.button_action().is_some() || matches!(self, Self::LocalButton { .. }) }
+    pub(crate) fn button_action(&self) -> Option<&UiAction> {
+        match self {
+            Self::Action { action, .. } | Self::CircleAction { action, .. } => Some(action),
+            _ => None,
+        }
+    }
+
     pub fn key(&self) -> PanelPartKey {
         use PanelPartKey as K;
         match self {
             Self::Action { key, .. } => K::Action(*key),
             Self::CircleAction { key, .. } => K::CircleAction(*key),
+            Self::Menu { key, .. } => K::Menu(*key),
+            Self::Local { key } | Self::LocalButton { key } => K::Local(*key),
             Self::Slider { id, .. } => K::Slider(id.clone()),
+            Self::NumericReadout { id, .. } => K::NumericReadout(id.clone()),
+            Self::NumericLabel { id, .. } => K::NumericLabel(id.clone()),
+            Self::NumericDial { id, .. } => K::NumericDial(id.clone()),
+            Self::NumericRange { ids, .. } => K::NumericRange(ids[0].clone(), ids[1].clone()),
             Self::ScrollArea { key, .. } => K::ScrollArea(*key),
             Self::Scrollbar { key, .. } => K::Scrollbar(*key),
             Self::ToolbarTile { tile_id, .. } => K::ToolbarTile(*tile_id),
@@ -147,7 +166,7 @@ pub fn panel_deps(panel: Panel) -> PanelDeps {
     match panel {
         Panel::Layers => PanelDeps::DOCUMENT_LAYERS,
         Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => PanelDeps::BRUSH_TOOL_SET,
-        Panel::ToolSettings => PanelDeps::BRUSH_TOOL_SETTINGS,
+        Panel::ToolSettings => PanelDeps::BRUSH_TOOL_SETTINGS.union(PanelDeps::COMMANDS).union(PanelDeps::BRUSH_TOOL_SET).union(PanelDeps::BRUSH_COLORS),
         Panel::Sizes => PanelDeps::BRUSH_STATE,
         Panel::Color => PanelDeps::BRUSH_COLORS.union(PanelDeps::HDR),
         Panel::Palettes => PanelDeps::BRUSH_LIBRARY.union(PanelDeps::BRUSH_COLORS),
@@ -191,7 +210,8 @@ pub enum PanelEvent<'a, 'b> {
         event: LongPressEvent, part: Option<&'a PanelPart>,
         hit_rect: Rect, ctx: &'a mut PanelEventCtx<'b>,
     },
-    Scroll { delta: [f32; 2], part: &'a PanelPart },
+    Scroll { delta: [f32; 2], modifiers: KeyModifiers, part: &'a PanelPart },
+    Activate { key: u64, hit_rect: Rect, ctx: &'a mut PanelEventCtx<'b> },
     Key { key: &'a KeyPress, focused: Option<NodeId>, ctx: &'a mut PanelEventCtx<'b> },
     Ime(&'a ImeEvent), FocusLost(NodeId), Cancel,
     Reconcile { snapshot: &'a UiSnapshot, scale: f32 },
@@ -205,12 +225,145 @@ pub trait PanelModule: Send {
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent>;
 }
 
+pub(crate) fn activation_key(key: &KeyPress) -> bool {
+    !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
+        && matches!(key.keysym, ctk::text_edit::KEYSYM_RETURN | ctk::text_edit::KEYSYM_KP_ENTER | ctk::text_edit::KEYSYM_SPACE)
+}
+
+pub(crate) fn menu_choice(label: impl Into<String>, action: UiAction, selected: bool) -> layer_ui::ContextMenuItem {
+    let mut item = layer_ui::ContextMenuItem::command(label, action);
+    item.selected = Some(selected);
+    item
+}
+
+pub(crate) fn tool_choice_menu(label: &str, items: &[layer_ui::ToolSetItem]) -> Option<layer_ui::ContextMenu> {
+    if !items.iter().any(|i| i.enabled) { return None; }
+    Some(layer_ui::ContextMenu {
+        title: label.to_owned(),
+        sections: vec![items.iter().map(|item| {
+            let mut choice = menu_choice(item.label.as_ref(), item.action.clone(), item.selected);
+            choice.enabled = item.enabled;
+            choice.icon = (!item.icon.is_empty()).then(|| item.icon.into());
+            choice
+        }).collect()],
+    })
+}
+
+pub(crate) fn paint_context_menu_button(
+    ctx: &mut PanelContentContext<'_>, rect: Rect, icon: Option<&'static str>, label: &str,
+    key: u64, model: Option<layer_ui::ContextMenu>,
+) {
+    let state = ctx.interaction_for_part(&PanelPartKey::Menu(key), None)
+        .with(ctk::Interaction::DISABLED, model.is_none());
+    let layout = ctk::MenuButton { class: layer_ui_kit::CapyMenuButton::Standard, rect, icon, label, state }
+        .paint(&mut ctx.paint, ctx.theme);
+    if let (Some(n), Some(ir)) = (icon, layout.icon_rect) {
+        ctx.record(crate::inventory::ElementKind::Icon, ir, Some(n));
+    }
+    ctx.record(crate::inventory::ElementKind::MenuButton, rect, Some(label));
+    ctx.record(crate::inventory::ElementKind::TextRun, layout.text_rect, Some(label));
+    ctx.record(crate::inventory::ElementKind::Icon, layout.chevron_rect, Some(ctx.theme.metrics.icons.dropdown_arrow));
+    if let Some(model) = model { bind_context_menu(ctx, rect, key, label, model); }
+}
+
+pub(crate) struct PanelButtonOptions<'a> {
+    pub author_id: Option<&'a str>,
+    pub enabled: bool,
+    pub circle: bool,
+    pub cursor: ctk_scene::CursorIcon,
+    pub selected: Option<bool>,
+    pub toggled: Option<bool>,
+    pub has_popup: bool,
+}
+impl Default for PanelButtonOptions<'_> {
+    fn default() -> Self {
+        Self { author_id: None, enabled: true, circle: false, cursor: ctk_scene::CursorIcon::Pointer, selected: None, toggled: None, has_popup: false }
+    }
+}
+
+pub(crate) fn bind_panel_button(
+    ctx: &mut PanelContentContext<'_>, rect: Rect, key: u64, action: impl Into<Option<UiAction>>, label: &str,
+    options: PanelButtonOptions<'_>,
+) {
+    let Some((world, _)) = ctx.paint.resolve_hit_rect(rect) else { return };
+    let part = match action.into() {
+        Some(action) if options.circle => PanelPart::CircleAction { key, action },
+        Some(action) => PanelPart::Action { key, action },
+        None => PanelPart::LocalButton { key },
+    };
+    let node = ctx.button_node(&part.key()).unwrap();
+    let world = world.intersect(ctx.visible_clip);
+    if options.enabled {
+        let hit = ctx.register_part(part);
+        if ctx.declares_a11y() && !world.is_empty() { ctx.bind_a11y(node, crate::targets::A11yBinding::PanelButton(hit)); }
+        if options.circle { ctx.paint.circle_hit_cursor(rect, options.cursor, hit); }
+        else { ctx.paint.hit_cursor(rect, options.cursor, hit); }
+        if !world.is_empty() {
+            ctx.paint.register_focus_owned(ctk::FocusEntry {
+                node, mount: ctx.panel_mount, part_key: hit.part_key, scope: ctk::FocusScopeId::ROOT,
+                takes_space: true, takes_text: false,
+            }, ctx.component_key());
+        }
+    }
+    if !world.is_empty() {
+        ctx.declare(None, node, || {
+            let author = options.author_id.map(str::to_owned).unwrap_or_else(|| format!("panel-action-{key}"));
+            let mut node = ctk::a11y::labeled_node(accesskit::Role::Button, author, label, Some(world));
+            ctk::a11y::set_click_enabled(&mut node, options.enabled);
+            if let Some(selected) = options.selected { node.set_selected(selected); }
+            if let Some(toggled) = options.toggled { node.set_toggled(ctk::a11y::toggled(toggled)); }
+            if options.has_popup { node.set_has_popup(accesskit::HasPopup::Menu); }
+            node
+        });
+    }
+}
+
+pub(crate) fn bind_context_menu(
+    ctx: &mut PanelContentContext<'_>, rect: Rect, key: u64, label: &str, model: layer_ui::ContextMenu,
+) {
+    let node = ctx.button_node(&PanelPartKey::Menu(key)).unwrap();
+    let part = PanelPart::Menu { key, model, node };
+    let part_key = part.part_key();
+    if let Some(anchor) = ctx.push_part_cursor(rect, ctk_scene::CursorIcon::Pointer, part) {
+        ctx.paint.register_focus_owned(ctk::FocusEntry {
+            node, mount: ctx.panel_mount, part_key, scope: ctk::FocusScopeId::ROOT,
+            takes_space: true, takes_text: false,
+        }, ctx.component_key());
+        if ctx.declares_a11y() && let Some(hit) = ctx.parts.lookup_keyed(ctx.panel_mount, &PanelPartKey::Menu(key)) {
+            ctx.bind_a11y(node, crate::targets::A11yBinding::ContextMenu(hit));
+        }
+        ctx.declare(None, node, || {
+            let mut button = ctk::a11y::labeled_node(accesskit::Role::Button, format!("panel-menu-{key}"), label, Some(anchor));
+            button.set_has_popup(accesskit::HasPopup::Menu);
+            button.add_action(accesskit::Action::Click);
+            button.add_action(accesskit::Action::Focus);
+            button
+        });
+    }
+}
+
+pub(crate) fn handle_menu_pointer(
+    event: &PointerEvent, part: Option<&PanelPart>, anchor: Rect, ctx: &PanelEventCtx<'_>,
+) -> Option<Update<AppIntent>> {
+    if event.phase != PointerPhase::Down { return None; }
+    menu_part_update(part?, anchor, ctx.panel_mount)
+}
+
+pub(crate) fn menu_part_update(part: &PanelPart, anchor: Rect, mount: MountId) -> Option<Update<AppIntent>> {
+    let PanelPart::Menu { key, model, node } = part else { return None };
+    Some(Update::intent(AppIntent::OpenContextMenu {
+        key: crate::AppPopupKey::ContextMenu(*key), model: model.clone(), anchor,
+        opener: Some((mount, Some(*node))),
+    }).with_focus(*node))
+}
+
 pub fn dispatch_standard_panel_event(
     scroll: Option<&mut ScrollView<AppIntent>>, sliders: Option<&mut AppSliderGroup>,
     event: PanelEvent<'_, '_>,
 ) -> Update<AppIntent> {
     match event {
         PanelEvent::Pointer { event, part, hit_rect, ctx } => {
+            if let Some(upd) = handle_menu_pointer(event, part, hit_rect, ctx) { return upd; }
             if let Some(sg) = sliders
                 && let Some(u) = handle_slider_group_pointer(sg, event, part, hit_rect, ctx)
             { return u; }
@@ -220,8 +373,10 @@ pub fn dispatch_standard_panel_event(
                 None => handle_action_button_pointer(event, part),
             }
         }
-        PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { tx, max_scroll_y, .. } } =>
+        PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { tx, max_scroll_y, .. }, .. } =>
             scroll.map_or_else(Update::ignored, |sv| sv.handle_wheel(delta[1], *max_scroll_y, Some(*tx))),
+        PanelEvent::Scroll { delta, modifiers, part: PanelPart::Slider { id, numeric, value, .. } } =>
+            sliders.map_or_else(Update::ignored, |sg| handle_slider_wheel(sg, id, numeric, *value, delta[1], modifiers)),
         PanelEvent::Cancel => {
             let mut upd = sliders.map_or_else(Update::ignored, cancel_slider_group);
             if let Some(sv) = scroll { upd.merge(sv.cancel_drag()); }
@@ -386,6 +541,38 @@ pub struct PanelRegistry {
 impl PanelRegistry {
     pub fn new() -> Self { Self::default() }
     pub fn deps(&self, p: Panel) -> PanelDeps { panel_deps(p) }
+    pub(crate) fn has_toolbar_brush_contact(&self) -> bool {
+        self.instances.values().any(|instance| matches!(&instance.body, PanelBody::Toolbar(toolbar) if toolbar.has_brush_contact()))
+    }
+
+    pub(crate) fn invalidate_toolbar_brush_context(&mut self) -> (bool, Vec<TransformId>) {
+        let (mut changed, mut transforms) = (false, Vec::new());
+        for instance in self.instances.values_mut() {
+            if let PanelBody::Toolbar(toolbar) = &mut instance.body {
+                let (local, tx) = toolbar.invalidate_brush_context();
+                changed |= local;
+                transforms.extend(tx);
+            }
+        }
+        (changed, transforms)
+    }
+    pub(crate) fn dismiss_toolbar_preview(&mut self, generation: u64) -> bool {
+        self.instances.iter_mut().any(|(&mount, instance)| match &mut instance.body {
+            PanelBody::Toolbar(toolbar) if toolbar.preview_generation(mount) == generation => toolbar.dismiss_preview(),
+            _ => false,
+        })
+    }
+    pub(crate) fn dismiss_toolbar_previews(&mut self) -> bool {
+        let mut changed = false;
+        for instance in self.instances.values_mut() {
+            if let PanelBody::Toolbar(toolbar) = &mut instance.body {
+                changed |= toolbar.dismiss_preview();
+            }
+        }
+        changed
+    }
+
+
 
     fn is_live_layers_mount(&self, mount: MountId) -> bool {
         self.instances.get(&mount).is_some_and(|i| i.panel == Panel::Layers)
@@ -653,6 +840,7 @@ impl PanelRegistry {
         }
         self.instances.values_mut().find_map(|i| match &mut i.body {
             PanelBody::ToolSettings(ts) => ts.ime_state().filter(|st| st.enabled),
+            PanelBody::Toolbar(ts) => ts.ime_state().filter(|st| st.enabled),
             _ => None,
         }).unwrap_or_default()
     }
@@ -675,8 +863,21 @@ impl PanelRegistry {
             l.set_inline_rename_text(text);
         }
     }
+    pub fn has_text_editor(&self) -> bool {
+        self.instances.values().any(|i| match &i.body {
+            PanelBody::Layers(l) => l.inline_rename_editor().is_some(),
+            PanelBody::ToolSettings(p) => p.is_editing(),
+            PanelBody::Toolbar(p) => p.is_editing(),
+            _ => false,
+        })
+    }
     pub fn has_ime_preedit(&self) -> bool {
-        self.rename_owner_layers().is_some_and(LayersPanel::has_ime_preedit)
+        self.rename_owner_layers().is_some_and(LayersPanel::has_ime_preedit) ||
+            self.instances.values().any(|i| match &i.body {
+                PanelBody::ToolSettings(p) => p.has_ime_preedit(),
+                PanelBody::Toolbar(p) => p.has_ime_preedit(),
+                _ => false,
+            })
     }
     pub fn set_layer_thumbnail(&mut self, id: u64, mask: bool, rev: u64, tex: u64) -> bool {
         let changed = self.shared.layer_thumbnails.insert((id, mask), (rev, tex)) != Some((rev, tex));
@@ -733,7 +934,10 @@ pub fn handle_slider_group_pointer(
     let slider_hit = match part {
         Some(PanelPart::Slider { id, tx, track_offset, vertical, numeric, value }) => Some(SliderHit {
             id, transform_id: *tx, track: track_offset.translate(hit_rect.x, hit_rect.y),
-            vertical: *vertical, value: *value, meta: numeric,
+            vertical: *vertical, value: match id {
+                SliderId::ToolSetting(name) => ctx.snapshot.and_then(|s| s.brush.tool_settings.iter().find(|field| field.id == *name)).map_or(*value, |field| field.value),
+                _ => *value,
+            }, meta: numeric,
         }),
         _ => None,
     };
@@ -743,6 +947,246 @@ pub fn handle_slider_group_pointer(
 }
 pub fn cancel_slider_group(sliders: &mut AppSliderGroup) -> Update<AppIntent> {
     sliders.cancel(|id, val| slider_msg(id, ContactPhase::Cancel, val))
+}
+pub(crate) fn handle_slider_wheel(
+    sliders: &mut AppSliderGroup, id: &SliderId, numeric: &NumericControl, value: f32, delta_y: f32, modifiers: KeyModifiers,
+) -> Update<AppIntent> {
+    let cur = sliders.optimistic_value(id).unwrap_or(value);
+    let policy = layer_ui_kit::components::number_row::NumericControlPolicy(numeric.clone());
+    let Some(next) = NumberFieldState::handle_wheel(delta_y, modifiers, f64::from(cur), &policy) else {
+        return Update::ignored();
+    };
+    let next = next as f32;
+    sliders.set_value(id.clone(), next, Some(0), slider_msg(id, ContactPhase::Up, next))
+}
+pub(crate) struct NumericPanelControls {
+    panel: Panel,
+    secondary: std::cell::Cell<Option<MountId>>,
+    pub state: ctk::NumericControlsState<SliderId, layer_ui_kit::components::number_row::NumericControlPolicy>,
+    pub revision: u64,
+}
+impl NumericPanelControls {
+    pub fn new(panel: Panel) -> Self {
+        Self { panel, secondary: std::cell::Cell::new(None), state: ctk::NumericControlsState::new(), revision: 0 }
+    }
+
+    pub fn scope(&self, ctx: &PanelContentContext<'_>) {
+        self.secondary.set((!ctx.is_primary).then_some(ctx.panel_mount));
+    }
+
+    fn scoped(panel: Panel, secondary: Option<MountId>, id: &SliderId, input: bool) -> NodeId {
+        let node = if input { crate::a11y::slider_input_node_id(panel, id) } else { crate::a11y::slider_node_id(panel, id) };
+        secondary.map_or(node, |m| ctk::a11y::keyed_node(node.0, m))
+    }
+
+    pub fn slider_node(&self, id: &SliderId) -> NodeId { Self::scoped(self.panel, self.secondary.get(), id, false) }
+
+    fn apply(&mut self, sliders: &mut AppSliderGroup, upd: NumericControlsUpdate<SliderId>, alloc: impl FnMut() -> u64) -> Update<AppIntent> {
+        let (panel, secondary) = (self.panel, self.secondary.get());
+        apply_numeric_controls_update(sliders, &mut self.revision, upd, alloc, |id| Self::scoped(panel, secondary, id, true))
+    }
+
+    pub fn paint_range(&self, ctx: &mut PanelContentContext<'_>, label: &str, bounds: [&layer_ui::ToolSetting; 2], rect: Rect, vertical: bool) {
+        use layer_ui_kit::components::number_row::RangeSliderRow;
+        use crate::inventory::ElementKind;
+        let ids = bounds.map(|field| SliderId::ToolSetting(field.id));
+        let values = [ctx.slider_value(&ids[0], bounds[0].value), ctx.slider_value(&ids[1], bounds[1].value)];
+        let numerics = bounds.map(|field| field.numeric.clone());
+        let (lo, lo_text) = resolve_slider_fill_and_text(&numerics[0], values[0]);
+        let (hi, hi_text) = resolve_slider_fill_and_text(&numerics[1], values[1]);
+        let readout = format!("{lo_text} – {hi_text}");
+        let part = PanelPart::NumericRange { ids: ids.clone(), numerics: numerics.clone(), values, vertical };
+        let (active_handle, focused_handle) = self.state.active_range_handles(&ids);
+        let focused = focused_handle.map(|i| ctx.scoped_node(crate::a11y::slider_input_node_id(ctx.panel, &ids[i as usize])));
+        let state = ctx.interaction_for(&part, focused);
+        let row = RangeSliderRow { rect, label, readout: &readout, low: lo, high: hi, active_handle, focused_handle, state };
+        let layout = if vertical { row.paint_vertical(&mut ctx.paint, ctx.theme) } else { row.paint(&mut ctx.paint, ctx.theme) };
+        ctx.record(ElementKind::Slider, layout.slider_rect, Some(label));
+        if !layout.label_rect.is_empty() { ctx.record(ElementKind::TextRun, layout.label_rect, Some(label)); }
+        ctx.record(ElementKind::TextRun, layout.readout_rect, Some(&readout));
+        ctx.bind_range_handles(&part, &ids, &numerics, values, layout.slider);
+        let cursor = if vertical { ctk_scene::CursorIcon::NsResize } else { ctk_scene::CursorIcon::EwResize };
+        ctx.push_part_cursor(layout.slider_rect, cursor, part);
+    }
+
+    pub fn pointer(&mut self, sliders: &mut AppSliderGroup, event: &PointerEvent, part: Option<&PanelPart>,
+        rect: Rect, ctx: &mut PanelEventCtx<'_>) -> Option<Update<AppIntent>>
+    {
+        use ctk::{NumericFieldBegin, NumericDialBegin, NumericRangeBegin};
+        use layer_ui_kit::{components::number_row::NumericControlPolicy, UI_FONT_PX};
+        let upd = if let Some(upd) = self.state.continue_pointer(event, ctx.scale) { upd }
+        else if event.phase == PointerPhase::Down {
+            let cur = |id, value| sliders.optimistic_value(id).unwrap_or(value);
+            match part? {
+                PanelPart::NumericRange { ids, numerics, values, vertical } => self.state.begin_range(NumericRangeBegin {
+                    ids: ids.clone(), rect, values: [cur(&ids[0], values[0]), cur(&ids[1], values[1])],
+                    policies: numerics.each_ref().map(|n| NumericControlPolicy(n.clone())), vertical: *vertical,
+                }, event),
+                PanelPart::NumericLabel { id, numeric } => self.state.label_click(id.clone(), event.pos, event.now_ns, &NumericControlPolicy(numeric.clone())),
+                PanelPart::NumericReadout { id, numeric, value } => self.state.begin_field(NumericFieldBegin {
+                    id: id.clone(), rect, value: cur(id, *value), font_size: UI_FONT_PX, scale: ctx.scale, policy: NumericControlPolicy(numeric.clone()),
+                }, event),
+                PanelPart::NumericDial { id, numeric, value } => self.state.begin_dial(NumericDialBegin {
+                    id: id.clone(), rect, value: cur(id, *value), policy: NumericControlPolicy(numeric.clone()),
+                }, event),
+                _ => return None,
+            }
+        } else { return None; };
+        Some(self.apply(sliders, upd, || ctx.alloc_action_seq()))
+    }
+
+    pub fn blur(&mut self, sliders: &mut AppSliderGroup, alloc: impl FnMut() -> u64) -> Update<AppIntent> {
+        self.state.handle_focus_lost().map_or_else(Update::ignored, |u| self.apply(sliders, u, alloc))
+    }
+
+    pub fn key(&mut self, sliders: &mut AppSliderGroup, key: &KeyPress, focused: Option<NodeId>, ctx: &mut PanelEventCtx<'_>) -> Update<AppIntent> {
+        let (panel, secondary) = (self.panel, self.secondary.get());
+        handle_mounted_numeric_key(&mut self.state, sliders, key, focused, ctx,
+            |id| Self::scoped(panel, secondary, id, true), |id| Self::scoped(panel, secondary, id, false))
+            .map_or_else(Update::ignored, |u| self.apply(sliders, u, || ctx.alloc_action_seq()))
+    }
+
+    pub fn ime(&mut self, sliders: &mut AppSliderGroup, ime: &ImeEvent) -> Update<AppIntent> {
+        self.state.handle_ime(ime).map_or_else(Update::ignored, |u| self.apply(sliders, u, || 0))
+    }
+
+    pub fn focus_lost(&mut self, sliders: &mut AppSliderGroup, node: NodeId) -> Update<AppIntent> {
+        let (panel, secondary) = (self.panel, self.secondary.get());
+        let matches = |id| Self::scoped(panel, secondary, id, true) == node;
+        if self.state.editing_id().is_some_and(matches) { return self.blur(sliders, || 0); }
+        if self.state.focused_control().is_some_and(matches) { self.state.clear_inactive_focus(); }
+        Update::ignored()
+    }
+
+    pub fn wheel(&mut self, sliders: &mut AppSliderGroup, delta: [f32; 2], modifiers: KeyModifiers, part: &PanelPart) -> Option<Update<AppIntent>> {
+        use layer_ui_kit::components::number_row::NumericControlPolicy;
+        let (id, numeric, value) = match part {
+            PanelPart::NumericReadout { id, numeric, value } | PanelPart::NumericDial { id, numeric, value }
+                | PanelPart::Slider { id, numeric, value, .. } => (id, numeric, value),
+            _ => return None,
+        };
+        let cur = sliders.optimistic_value(id).unwrap_or(*value);
+        self.state.handle_wheel(id.clone(), delta[1], modifiers, cur, &NumericControlPolicy(numeric.clone()))
+            .map(|u| self.apply(sliders, u, || 0))
+    }
+
+    pub fn cancel(&mut self, sliders: &mut AppSliderGroup) -> Update<AppIntent> {
+        let upd = self.state.cancel();
+        self.apply(sliders, upd, || 0)
+    }
+}
+
+pub(crate) fn handle_mounted_numeric_key(
+    controls: &mut ctk::NumericControlsState<SliderId, layer_ui_kit::components::number_row::NumericControlPolicy>,
+    sliders: &AppSliderGroup, key: &KeyPress, focused: Option<NodeId>, ctx: &PanelEventCtx<'_>,
+    readout_node: impl Fn(&SliderId) -> NodeId,
+    slider_node: impl Fn(&SliderId) -> NodeId,
+) -> Option<NumericControlsUpdate<SliderId>> {
+    use ctk::{NumericDialBegin, NumericFieldBegin, NumericRangeBegin};
+    use ctk::text_edit::{KEYSYM_RETURN, KEYSYM_KP_ENTER, KEYSYM_SPACE, KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_UP, KEYSYM_DOWN, KEYSYM_HOME, KEYSYM_END};
+    use layer_ui_kit::components::number_row::NumericControlPolicy;
+    if controls.has_active_drag() || controls.is_editing() {
+        return controls.handle_key(key);
+    }
+    if key.modifiers.ctrl || key.modifiers.alt || key.modifiers.logo { return None; }
+    let node = focused?;
+    let enter = matches!(key.keysym, KEYSYM_RETURN | KEYSYM_KP_ENTER | KEYSYM_SPACE);
+    let arrows = matches!(key.keysym, KEYSYM_LEFT | KEYSYM_RIGHT | KEYSYM_UP | KEYSYM_DOWN | KEYSYM_HOME | KEYSYM_END);
+    if !enter && !arrows { return None; }
+    let cur = |id: &SliderId, base: f32| sliders.optimistic_value(id).unwrap_or(base);
+    for (&rect, scroll, _, &hit) in ctx.hits.iter_entries() {
+        if hit.mount != ctx.panel_mount { continue; }
+        let dy = scroll.and_then(|sid| ctx.scroll_offsets.iter().find(|s| s.scroll_id == sid)).map_or(0.0, |s| -s.delta_y);
+        let rect = rect.translate(0.0, dy);
+        let upd = ctx.parts.with_panel(hit, |_, part| match part {
+            PanelPart::NumericReadout { id, numeric, value } if enter && readout_node(id) == node => {
+                Some(controls.begin_keyboard_field(NumericFieldBegin {
+                    id: id.clone(), rect, value: cur(id, *value), font_size: layer_ui_kit::UI_FONT_PX,
+                    scale: ctx.scale, policy: NumericControlPolicy(numeric.clone()),
+                }))
+            }
+            PanelPart::NumericDial { id, numeric, value } if arrows && readout_node(id) == node => {
+                controls.focus_dial(NumericDialBegin {
+                    id: id.clone(), rect, value: cur(id, *value), policy: NumericControlPolicy(numeric.clone()),
+                });
+                controls.handle_key(key)
+            }
+            PanelPart::Slider { id, numeric, value, .. } if arrows && slider_node(id) == node => {
+                let value = cur(id, *value);
+                let next = match key.keysym {
+                    KEYSYM_HOME => resolve_slider_position(numeric, value, 0.0),
+                    KEYSYM_END => resolve_slider_position(numeric, value, 1.0),
+                    _ => numeric.resolve(f64::from(value), NumericOperation::Step {
+                        steps: if matches!(key.keysym, KEYSYM_LEFT | KEYSYM_DOWN) { -1.0 } else { 1.0 },
+                    }).map_or(value, |r| r.value as f32),
+                };
+                Some(NumericControlsUpdate { consumed: true, rebuild: true,
+                    actions: vec![NumericControlAction::DirectValue { id: id.clone(), value: next }],
+                    ..Default::default()
+                })
+            }
+            PanelPart::NumericRange { ids, numerics, values, vertical } if arrows => {
+                let i = ids.iter().position(|id| readout_node(id) == node)?;
+                controls.focus_range(NumericRangeBegin {
+                    ids: ids.clone(), rect, values: [cur(&ids[0], values[0]), cur(&ids[1], values[1])],
+                    policies: [NumericControlPolicy(numerics[0].clone()), NumericControlPolicy(numerics[1].clone())],
+                    vertical: *vertical,
+                }, i as u8);
+                controls.handle_key(key)
+            }
+            _ => None,
+        }).flatten();
+        if upd.is_some() { return upd; }
+    }
+    None
+}
+
+pub(crate) fn apply_numeric_controls_update(
+    sliders: &mut AppSliderGroup,
+    extra_rev: &mut u64,
+    upd: NumericControlsUpdate<SliderId>,
+    mut alloc_seq: impl FnMut() -> u64,
+    readout_node: impl Fn(&SliderId) -> NodeId,
+) -> Update<AppIntent> {
+    let mut out = if upd.consumed { Update::consumed() } else { Update::ignored() };
+    if upd.capture { out = out.with_capture(); }
+    if upd.release { out = out.with_release(); }
+    if upd.rebuild {
+        *extra_rev = extra_rev.wrapping_add(1);
+        out.rebuild = true;
+    }
+    if let Some(id) = upd.focus_edit {
+        out.push_focus(readout_node(&id));
+    } else if upd.focus_clear {
+        out.push_focus(crate::a11y::DRAWING_CANVAS_NODE_ID);
+    }
+    if upd.ime_changed {
+        *extra_rev = extra_rev.wrapping_add(1);
+        out = out.with_ime_changed();
+    }
+    for action in upd.actions {
+        match action {
+            NumericControlAction::SetValue { id, value, phase, commit } => {
+                let seq = commit.then(&mut alloc_seq);
+                let msg = slider_msg(&id, pointer_to_contact(phase), value);
+                *extra_rev = extra_rev.wrapping_add(1);
+                out.merge(sliders.set_value(id, value, seq, msg));
+            }
+            NumericControlAction::DirectValue { id, value } => {
+                let msg = match &id {
+                    SliderId::ToolSetting(name) => AppIntent::Ui(UiAction::SetToolSetting { id: (*name).into(), value }),
+                    _ => slider_msg(&id, ContactPhase::Up, value),
+                };
+                *extra_rev = extra_rev.wrapping_add(1);
+                out.merge(sliders.set_value(id, value, Some(alloc_seq()), msg));
+            }
+            NumericControlAction::Reset(SliderId::ToolSetting(id)) => {
+                out.push_intent(AppIntent::Ui(UiAction::ResetToolSetting { id: id.into() }));
+            }
+            NumericControlAction::Reset(_) => {}
+        }
+    }
+    out
 }
 fn pointer_to_contact(phase: PointerPhase) -> ContactPhase {
     match phase {

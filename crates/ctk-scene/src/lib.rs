@@ -10,7 +10,7 @@ pub use cursor::CursorIcon;
 pub use damage::DamageTracker;
 pub use display::{
     Color, CustomDraw, CustomNodeId, CustomParamData, CustomParams, DisplayList, DrawCmd, FillQuad,
-    FillStyle, GlassMode, GradientStop, GradientStops, HitArc, HitRegion, HitRegionBuilder, HitTestRegions,
+    FillStyle, GlassMode, GradientStop, GradientStops, HitArc, HitRegion, HitRegionBuilder, HitTestRegions, NonmodalTransient,
     IconId, MAX_CUSTOM_PARAM_BYTES, MAX_GRADIENT_STOPS, ParamReader, ParamWriter, PolylineVertex,
     SceneTransaction, ShadowCutout, ShapeKind, StrokeAlign, TextAlign, TextRun, TextTruncate,
     f32_key, rect_contains_shape,

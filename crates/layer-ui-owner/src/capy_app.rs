@@ -1049,8 +1049,8 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.dispatch_pointer_for_scene(ev, scene_seq);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::Scroll { pos, delta, modifiers: _, input_ns: _, now_ns } => {
-                let out = self.host.scroll_event(pos, delta, now_ns);
+            AppInput::Scroll { pos, delta, modifiers, input_ns: _, now_ns } => {
+                let out = self.host.scroll_event_with_modifiers(pos, delta, modifiers, now_ns);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::Key { key, input_ns, now_ns } => {
@@ -1111,9 +1111,13 @@ impl CtkApp for CapyCtkApp {
                 };
                 AppDirty { a11y: changed, ..Default::default() }.into()
             }
+            AppInput::TransientDismissed { generation, .. } => {
+                let changed = self.host.dismiss_toolbar_preview(generation);
+                AppDirty { rebuild: changed, a11y: changed, ..Default::default() }.into()
+            }
             AppInput::WindowFocus(focused) => {
                 let changed = !focused && self.host.dismiss_all_popups();
-                AppDirty { a11y: changed, ..Default::default() }.into()
+                AppDirty { rebuild: changed, a11y: changed, ..Default::default() }.into()
             }
             AppInput::AccessibilityAction { request, now_ns } => {
                 let out = self.host.apply_accessibility_action(request, now_ns);
@@ -1134,9 +1138,9 @@ impl CtkApp for CapyCtkApp {
                         || prev.customization.header_editing != snapshot.customization.header_editing
                         || prev.settings.platform != snapshot.settings.platform
                 });
-                let was_renaming = self.host.is_renaming_layer();
+                let was_editing = self.host.text_input_active();
                 let rebuild = self.host.update_snapshot(snapshot, now_ns);
-                let ime = self.host.is_renaming_layer() != was_renaming;
+                let ime = self.host.text_input_active() != was_editing;
                 if status_changed { self.sync_status_subscription(); }
                 AppDirty { rebuild, a11y: rebuild || ime }.into()
             }
@@ -1386,7 +1390,7 @@ impl CtkApp for CapyCtkApp {
             effects: built.effects,
             direct_scroll_targets: self.host.direct_scroll_targets(),
             animating: built.animating,
-            ime_active: self.host.is_renaming_layer(),
+            ime_active: self.host.text_input_active(),
             a11y_changed: built.a11y_changed,
         }
     }
@@ -2260,6 +2264,63 @@ mod tests {
             post_zen.iter().any(|a| matches!(a, RouterAction::ContentPointer { phase: PointerPhase::Down, .. })),
             "after Zen scene C is presented, blend pixel must route to canvas content"
         );
+
+        let c_unzen = session.dispatch(UiAction::Invoke { command: CommandId::ZenMode }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c_unzen, seq);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        sync_only();
+        let (seq_d, hits_d) = take_latest_scene();
+        let candidates: Vec<_> = hits_d.0.iter().map(|hit| [
+            hit.rect.x + hit.rect.width * 0.5, hit.rect.y + hit.rect.height * 0.5,
+        ]).collect();
+        let (probe_tx, probe_rx) = mpsc::channel();
+        ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(candidates.clone(), probe_tx), Delivery::Inline)).unwrap();
+        let hits = probe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let wedge = candidates.into_iter().zip(hits).find_map(|(pos, hit)|
+            hit.is_some_and(|h| h.contains("ToolbarSize(")).then_some(pos)
+        ).expect("real mounted brush wedge hit");
+        shared.ui.publish_presented_hits_arc(seq_d, hits_d);
+        sync_only();
+        let mut content = Vec::new();
+        router.handle(RouterInput::PointerMove { position_logical: wedge, scale: 1.0, modifiers: mods, time: InputTimestamp::same(500) },
+            |a| content.push(a));
+        router.handle(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0,
+            modifiers: mods, press_grant: None, time: InputTimestamp::same(505) }, |a| content.push(a));
+        router.handle(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0,
+            modifiers: mods, press_grant: None, time: InputTimestamp::same(510) }, |a| content.push(a));
+        sync_only();
+        let (seq_preview, hits_preview) = take_latest_scene();
+        let transient = hits_preview.1.expect("actual stationary wedge opens the nonmodal preview");
+        let canvas = [viewport[0] * 0.5, viewport[1] * 0.5];
+        assert!(!transient.contains(canvas) && !hits_preview.opaque_at(canvas));
+        shared.ui.publish_presented_hits_arc(seq_preview, hits_preview);
+        sync_only();
+
+        content.clear();
+        router.handle(RouterInput::PointerMove { position_logical: canvas, scale: 1.0, modifiers: mods, time: InputTimestamp::same(515) },
+            |a| content.push(a));
+        router.handle(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0,
+            modifiers: mods, press_grant: None, time: InputTimestamp::same(520) }, |a| content.push(a));
+        assert!(matches!(content.last(), Some(RouterAction::ContentPointer { phase: PointerPhase::Down, .. })));
+        assert!(!router.pointer_captured_by_ui(), "the same outside press begins the canvas contact");
+        sync_only();
+        let (seq_dismissed, hits_dismissed) = take_latest_scene();
+        assert!(hits_dismissed.1.is_none(), "the actual app closed the preview on the outside Down");
+        shared.ui.publish_presented_hits_arc(seq_dismissed, hits_dismissed);
+        let ui_receipt = shared.telemetry.newest_ui_input_ns.load(Ordering::Acquire);
+        assert_eq!(ui_receipt, 520, "only the outside Down delivers a transient dismissal");
+        let before = content.len();
+        for i in 0..8 {
+            router.handle(RouterInput::PointerMove { position_logical: [wedge[0], wedge[1] + i as f32],
+                scale: 1.0, modifiers: mods, time: InputTimestamp::same(530 + i) }, |a| content.push(a));
+        }
+        router.handle(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0,
+            modifiers: mods, press_grant: None, time: InputTimestamp::same(540) }, |a| content.push(a));
+        sync_only();
+        assert_eq!(content[before..].iter().filter(|a| matches!(a, RouterAction::ContentPointer { .. })).count(), 9);
+        assert_eq!(shared.telemetry.newest_ui_input_ns.load(Ordering::Acquire), ui_receipt,
+            "crossing the toolbar during canvas capture must do zero per-sample UI work");
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
         ui_handle.join().unwrap();

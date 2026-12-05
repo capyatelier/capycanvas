@@ -81,21 +81,39 @@ impl RangeSliderState {
         values: [f32; 2],
         min_sep: f32,
     ) -> RangeSliderOutcome {
-        let x0 = rect.x + inset;
-        let span = (rect.width - inset * 2.0).max(1.0);
+        self.handle_pointer_axis(event, rect, inset, values, min_sep, false)
+    }
+
+    pub fn handle_pointer_axis(
+        &mut self,
+        event: &PointerEvent,
+        rect: Rect,
+        inset: f32,
+        values: [f32; 2],
+        min_sep: f32,
+        vertical: bool,
+    ) -> RangeSliderOutcome {
+        let axis_pos = if vertical { event.pos[1] } else { event.pos[0] };
+        let extent = if vertical { rect.height } else { rect.width };
+        let eff_inset = inset.min((extent - 4.0).max(0.0) * 0.25);
+        let span = (extent - eff_inset * 2.0).max(1.0);
+        let origin_coord = if vertical { rect.max_y() - eff_inset } else { rect.x + eff_inset };
+        let sign = if vertical { -1.0_f32 } else { 1.0_f32 };
+        let coord_of = |v: f32| origin_coord + sign * v.clamp(0.0, 1.0) * span;
+        let norm_of = |c: f32| (sign * (c - origin_coord) / span).clamp(0.0, 1.0);
         match event.phase {
             PointerPhase::Down => {
-                let low_x = x0 + values[0].clamp(0.0, 1.0) * span;
-                let high_x = x0 + values[1].clamp(0.0, 1.0) * span;
-                let d_low = (event.pos[0] - low_x).abs();
-                let d_high = (event.pos[0] - high_x).abs();
+                let low_c = coord_of(values[0]);
+                let high_c = coord_of(values[1]);
+                let d_low = (axis_pos - low_c).abs();
+                let d_high = (axis_pos - high_c).abs();
                 let handle = if (d_low - d_high).abs() < 1e-3 {
-                    u8::from(event.pos[0] >= low_x)
+                    u8::from(if vertical { axis_pos <= low_c } else { axis_pos >= low_c })
                 } else {
                     u8::from(d_high < d_low)
                 };
-                let target_x = if handle == 0 { low_x } else { high_x };
-                let dist = event.pos[0] - target_x;
+                let target_c = if handle == 0 { low_c } else { high_c };
+                let dist = axis_pos - target_c;
                 self.active_handle = Some(handle);
                 self.focused_handle = handle;
                 self.origin = values;
@@ -109,7 +127,7 @@ impl RangeSliderState {
                 } else {
                     self.grab_offset = 0.0;
                     let mut next = values;
-                    next[usize::from(handle)] = ((event.pos[0] - x0) / span).clamp(0.0, 1.0);
+                    next[usize::from(handle)] = norm_of(axis_pos);
                     RangeSliderOutcome::Changed {
                         values: Self::clamp_pair(next, handle, min_sep),
                         handle,
@@ -122,8 +140,7 @@ impl RangeSliderState {
                     return RangeSliderOutcome::Ignored;
                 };
                 let mut next = values;
-                next[usize::from(handle)] =
-                    ((event.pos[0] - self.grab_offset - x0) / span).clamp(0.0, 1.0);
+                next[usize::from(handle)] = norm_of(axis_pos - self.grab_offset);
                 RangeSliderOutcome::Changed {
                     values: Self::clamp_pair(next, handle, min_sep),
                     handle,
@@ -135,8 +152,7 @@ impl RangeSliderState {
                     return RangeSliderOutcome::Ignored;
                 };
                 let mut next = values;
-                next[usize::from(handle)] =
-                    ((event.pos[0] - self.grab_offset - x0) / span).clamp(0.0, 1.0);
+                next[usize::from(handle)] = norm_of(axis_pos - self.grab_offset);
                 RangeSliderOutcome::Changed {
                     values: Self::clamp_pair(next, handle, min_sep),
                     handle,
@@ -194,9 +210,27 @@ pub struct RangeSlider {
 
 impl RangeSlider {
     pub fn layout(&self) -> RangeSliderLayout {
+        self.layout_axis(false)
+    }
+
+    pub fn layout_axis(&self, vertical: bool) -> RangeSliderLayout {
         let s = &self.style;
-        let x0 = self.rect.x + s.inset;
-        let span = (self.rect.width - s.inset * 2.0).max(1.0);
+        if vertical {
+            let eff_inset = s.inset.min((self.rect.height - 4.0).max(0.0) * 0.25);
+            let y0 = self.rect.y + eff_inset;
+            let span = (self.rect.height - eff_inset * 2.0).max(1.0);
+            let cx = self.rect.x + self.rect.width * 0.5;
+            let track_rect = Rect::new(cx - s.track_height * 0.5, y0, s.track_height, span);
+            let low_y = y0 + span - self.low.clamp(0.0, 1.0) * span;
+            let high_y = y0 + span - self.high.clamp(0.0, 1.0) * span;
+            let hx = cx - s.handle_height * 0.5;
+            let low_handle = Rect::new(hx, low_y + 1.0, s.handle_height, s.handle_width);
+            let high_handle = Rect::new(hx, high_y - s.handle_width - 1.0, s.handle_height, s.handle_width);
+            return RangeSliderLayout { track_rect, low_handle, high_handle };
+        }
+        let eff_inset = s.inset.min((self.rect.width - 4.0).max(0.0) * 0.25);
+        let x0 = self.rect.x + eff_inset;
+        let span = (self.rect.width - eff_inset * 2.0).max(1.0);
         let cy = self.rect.y + self.rect.height * 0.5;
         let track_rect = Rect::new(x0, cy - s.track_height * 0.5, span, s.track_height);
         let low_x = x0 + self.low.clamp(0.0, 1.0) * span;
@@ -208,17 +242,31 @@ impl RangeSlider {
     }
 
     pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>) -> RangeSliderLayout {
-        let layout = self.layout();
+        self.paint_axis(ctx, false)
+    }
+
+    pub fn paint_axis<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, vertical: bool) -> RangeSliderLayout {
+        let layout = self.layout_axis(vertical);
         let s = &self.style;
         let tr = layout.track_rect;
-        let track_radii = Radii::uniform(tr.height * 0.5);
+        let track_radii = Radii::uniform(tr.width.min(tr.height) * 0.5);
         ctx.declare(tr).radii(track_radii).fill(s.track_fill).finish();
-        let low_x = tr.x + self.low.clamp(0.0, 1.0) * tr.width;
-        let high_x = tr.x + self.high.clamp(0.0, 1.0) * tr.width;
-        let seg_w = (high_x - low_x).max(0.0);
-        if seg_w > 0.5 {
-            let seg = Rect::new(low_x, tr.y, seg_w, tr.height);
-            ctx.declare(seg).radii(track_radii).fill(s.range_fill).finish();
+        if vertical {
+            let low_y = tr.max_y() - self.low.clamp(0.0, 1.0) * tr.height;
+            let high_y = tr.max_y() - self.high.clamp(0.0, 1.0) * tr.height;
+            let seg_h = (low_y - high_y).max(0.0);
+            if seg_h > 0.5 {
+                let seg = Rect::new(tr.x, high_y, tr.width, seg_h);
+                ctx.declare(seg).radii(track_radii).fill(s.range_fill).finish();
+            }
+        } else {
+            let low_x = tr.x + self.low.clamp(0.0, 1.0) * tr.width;
+            let high_x = tr.x + self.high.clamp(0.0, 1.0) * tr.width;
+            let seg_w = (high_x - low_x).max(0.0);
+            if seg_w > 0.5 {
+                let seg = Rect::new(low_x, tr.y, seg_w, tr.height);
+                ctx.declare(seg).radii(track_radii).fill(s.range_fill).finish();
+            }
         }
         let handle_radii = Radii::uniform(s.handle_radius);
         for (idx, hrect) in [layout.low_handle, layout.high_handle].into_iter().enumerate() {
@@ -314,5 +362,54 @@ mod tests {
         let layout = widget.paint(&mut ctx);
         assert!(layout.low_handle.max_x() < layout.high_handle.x);
         assert_eq!(builder.list.commands.len(), 3);
+    }
+
+    #[test]
+    fn range_slider_vertical_drags_both_low_and_high_handles() {
+        let rect = Rect::new(0.0, 0.0, 28.0, 116.0);
+        let mut state = RangeSliderState::new();
+        let down_lo = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [14.0, 88.0], [300.0, 300.0], 1);
+        let out_lo = state.handle_pointer_axis(&down_lo, rect, 8.0, [0.2, 0.8], 0.05, true);
+        assert!(matches!(out_lo, RangeSliderOutcome::Changed { handle: 0, commit: false, .. }));
+        let move_lo = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [14.0, 68.0], [300.0, 300.0], 2);
+        let moved_lo = state.handle_pointer_axis(&move_lo, rect, 8.0, [0.2, 0.8], 0.05, true);
+        assert_eq!(moved_lo, RangeSliderOutcome::Changed { values: [0.4, 0.8], handle: 0, commit: false });
+        let up_lo = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [14.0, 68.0], [300.0, 300.0], 3);
+        let committed_lo = state.handle_pointer_axis(&up_lo, rect, 8.0, [0.4, 0.8], 0.05, true);
+        assert_eq!(committed_lo, RangeSliderOutcome::Changed { values: [0.4, 0.8], handle: 0, commit: true });
+
+        let down_hi = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [14.0, 28.0], [300.0, 300.0], 4);
+        let out_hi = state.handle_pointer_axis(&down_hi, rect, 8.0, [0.4, 0.8], 0.05, true);
+        assert!(matches!(out_hi, RangeSliderOutcome::Changed { handle: 1, commit: false, .. }));
+        let up_hi = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [14.0, 48.0], [300.0, 300.0], 5);
+        let committed_hi = state.handle_pointer_axis(&up_hi, rect, 8.0, [0.4, 0.8], 0.05, true);
+        assert_eq!(committed_hi, RangeSliderOutcome::Changed { values: [0.4, 0.6], handle: 1, commit: true });
+
+        let style = RangeSliderStyle {
+            track_fill: Color::WHITE,
+            range_fill: Color::WHITE,
+            handle_fill: Color::WHITE,
+            handle_active_fill: Color::WHITE,
+            handle_border: Border::NONE,
+            focus_ring: None,
+            track_height: 4.0,
+            handle_width: 6.0,
+            handle_height: 14.0,
+            handle_radius: 2.0,
+            inset: RANGE_SLIDER_INSET,
+        };
+        let widget = RangeSlider {
+            rect,
+            low: 0.4,
+            high: 0.6,
+            active_handle: None,
+            focused_handle: None,
+            style,
+        };
+        let mut builder: SubtreeBuilder<(), ()> =
+            SubtreeBuilder::new([100.0, 140.0], 1.0, false, crate::InteractionSnapshot::empty());
+        let mut ctx = PaintCtx::from_builder(&mut builder);
+        let layout = widget.paint_axis(&mut ctx, true);
+        assert!(layout.high_handle.max_y() < layout.low_handle.y);
     }
 }

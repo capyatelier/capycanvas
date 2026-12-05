@@ -94,6 +94,8 @@ pub(crate) fn action_panel(
     let mount = ctx.state().panels.mount_for(slot, panel)?;
     let binding = ctx.state().a11y_bindings.get(mount, req.target_node)?;
     match binding {
+        B::PanelButton(hit) if req.action == Action::Click => ctx.activate_panel_hit(hit),
+        B::ContextMenu(hit) if matches!(req.action, Action::Click | Action::Expand) => ctx.activate_panel_hit(hit),
         B::Action(act) if req.action == Action::Click => Some(action_update(act)),
         B::ToolbarTile { panel, tile_id } if req.action == Action::Click => {
             Some(action_update(UiAction::ActivateTile { panel, tile: tile_id }))

@@ -126,9 +126,10 @@ impl InlineTextEditor {
             .refresh_layout();
     }
 
-    pub fn display_text(&self) -> String {
-        self.editor.raw_text().to_owned()
-    }
+    pub fn raw_text(&self) -> &str { self.editor.raw_text() }
+    pub fn is_composing(&self) -> bool { self.editor.is_composing() }
+
+    pub fn display_text(&self) -> String { self.raw_text().to_owned() }
 
     pub fn committed_text(&self) -> String {
         self.editor.text().to_string()
@@ -256,6 +257,12 @@ impl InlineTextEditor {
             drv.set_compose(preedit, cursor);
         }
         drv.refresh_layout();
+    }
+
+    pub fn move_to_point(&mut self, point: [f32; 2], pad_x: f32) {
+        let x = (point[0] - self.box_rect.x - pad_x) * self.scale;
+        let y = (point[1] - self.box_rect.y - (self.box_rect.height - 15.0) * 0.5) * self.scale;
+        self.editor.driver(&mut self.font_cx, &mut self.layout_cx).move_to_point(x, y);
     }
 
     pub fn set_text_and_select_end(&mut self, text: &str) {

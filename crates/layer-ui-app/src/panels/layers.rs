@@ -170,7 +170,7 @@ impl LayersPanel {
                 let min_x = if drag.can_swipe_left { -SWIPE_REVEAL_WIDTH } else { 0.0 };
                 let max_x = drag.right_swipe.as_ref().map_or(0.0, |_| LAYER_SWIPE_RIGHT_THRESHOLD + LAYER_SWIPE_RIGHT_OVERSCROLL);
                 Some(DirectGestureBinding::Translate {
-                    transforms: vec![drag.transform_id?], origin: drag.arbiter.origin, base_offset: [0.0, 0.0],
+                    transforms: ctk::DirectTransforms::One(drag.transform_id?), origin: drag.arbiter.origin, base_offset: [0.0, 0.0],
                     axis_mask: [1.0, 0.0], clamp_min: [min_x, 0.0], clamp_max: [max_x, 0.0],
                 })
             }
@@ -512,7 +512,7 @@ impl PanelModule for LayersPanel {
                     opener: Some((ctx.panel_mount, Some(row_node))),
                 })
             }
-            PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { tx, max_scroll_y, .. } } => self.scroll.handle_wheel(delta[1], *max_scroll_y, Some(*tx)),
+            PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { tx, max_scroll_y, .. }, .. } => self.scroll.handle_wheel(delta[1], *max_scroll_y, Some(*tx)),
             PanelEvent::Key { key, focused, ctx } => self.handle_key(key, focused, ctx),
             PanelEvent::Ime(i) => self.handle_ime(i),
             PanelEvent::FocusLost(node) if node == self.rename_node => self.commit_rename_on_focus_lost(),

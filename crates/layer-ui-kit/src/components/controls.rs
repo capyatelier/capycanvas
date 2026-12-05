@@ -1,19 +1,32 @@
 use ctk::{
-    Border, Button, IconButton, Interaction, MenuButton, MenuButtonLayout, PaintCtx, Separator,
-    SliderCatalog, Span, TypeStyle, place,
+    Border, Button, Checkbox, Grid, IconButton, Interaction, MenuButton, MenuButtonLayout,
+    PaintCtx, SegmentedControl, SegmentedItem, Separator, SliderCatalog, Span, TypeStyle,
+    hash_key, place, with_shared_measurer,
 };
-use ctk_scene::{Color, FillStyle, Radii, Rect, ShapeKind, TextAlign, TextTruncate, TransformId};
+use ctk_scene::{
+    Color, FillStyle, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest, TextStyle,
+    TextTruncate, TransformId,
+};
 use layer_core::color::RgbSpace;
 use layer_core::{ColorMixSpace, GradientDefinition};
 use layer_ui::{
-    Edge, PANEL_CONTROL_METRICS, TOOL_PREVIEW_METRICS, TOOLBAR_DIVIDER_INSET,
-    TRANSPARENCY_CHECKER_CELL,
+    Axis, Bounds, ColorPickerAction, ColorPickerState, CommandId, CommandState, ContentDrawer,
+    DrawerAnchor, Edge, Localizer, NativeCopy, PANEL_CONTROL_METRICS, Panel, PropertyControl,
+    TOOL_PREVIEW_METRICS, TOOLBAR_DIVIDER_INSET, TRANSPARENCY_CHECKER_CELL, ToolActionGroup,
+    ToolActionRow, ToolOption, ToolOptionsStyle, ToolSetItem, ToolSetPresentation, ToolSetting,
+    ToolSettingAction, ToolSlotId, ToolVariant, ToolbarControl, UiAction, tool_choice_localized,
+    tool_set_columns,
 };
 
 use crate::color_shaders::{
     GradientBarDraw, GradientBarStop, GradientInterpolation, gradient_bar_cmd,
 };
-use crate::theme::{CapyButton, CapyMenuButton, CapySeparator, CapySlider, CapyTheme, bounds_to_rect};
+use crate::components::number_row::{NUMBER_ROW_HEIGHT, RANGE_ROW_HEIGHT};
+use crate::metrics::{brushes as bm, tool_settings as tsm, toolbar as tbm};
+use crate::theme::{
+    CapyButton, CapyCheckbox, CapyClass, CapyMenuButton, CapyMetrics, CapySeparator, CapySlider,
+    CapyTheme, bounds_to_rect,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextRole {
@@ -1037,6 +1050,801 @@ pub fn paint_gradient_bar<T, O>(
             let r = Rect::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0);
             ctx.declare(r).shape(ShapeKind::Circle).radius(rad).fill(fill).finish();
         }
+    }
+}
+
+const MIN_BESIDE_WIDTH: f32 = 160.0;
+
+
+pub(crate) fn measure_text_width_shared(text: &str, style: TypeStyle) -> f32 {
+    let req = TextMeasureRequest::new(
+        text,
+        TextStyle::new(style.size)
+            .with_weight(style.weight)
+            .with_line_height(Some(style.line_height / style.size.max(1.0))),
+    );
+    with_shared_measurer(|m| m.measure(req).width)
+}
+
+pub struct ToolSetLayout {
+    pub col_widths: Vec<f32>,
+    pub group_row_h: f32,
+    pub group_gap: f32,
+    pub groups_block_h: f32,
+    pub has_divider: bool,
+    pub divider_gap: f32,
+    pub groups_h: f32,
+    pub sub_row_h: f32,
+    pub sub_stride: f32,
+    pub sub_count: usize,
+}
+
+impl ToolSetLayout {
+    pub fn compute(
+        pres: &ToolSetPresentation<'_>,
+        width: f32,
+        m: &CapyMetrics,
+        mut measure: impl FnMut(&str, TypeStyle) -> f32,
+    ) -> Self {
+        let extra = m.icon.md + m.spacing.md * 2.0 + m.spacing.sm * 2.0;
+        let natural: Vec<f32> = pres
+            .groups
+            .iter()
+            .map(|g| (measure(g.label.as_ref(), m.typography.body) + extra).max(m.control_height))
+            .collect();
+        let col_widths = tool_set_columns(width, &natural, pres.groups_are_rows);
+        let col_count = col_widths.len().max(1);
+        let group_rows = pres.groups.len().div_ceil(col_count);
+        let groups_block_h = if pres.groups.is_empty() {
+            0.0
+        } else {
+            group_rows as f32 * pres.group_height
+                + group_rows.saturating_sub(1) as f32 * pres.spacing
+        };
+        let has_divider = !pres.groups.is_empty() && !pres.subtools.is_empty();
+        let groups_h = if has_divider {
+            groups_block_h + pres.gap * 2.0 + m.spacing.separator
+        } else {
+            groups_block_h
+        };
+        let has_previews = pres.subtools.iter().any(|i| i.preview.is_some());
+        let sub_row_h = if has_previews { m.brush_row_height } else { pres.plain_height };
+        Self {
+            col_widths,
+            group_row_h: pres.group_height,
+            group_gap: pres.spacing,
+            groups_block_h,
+            has_divider,
+            divider_gap: pres.gap,
+            groups_h,
+            sub_row_h,
+            sub_stride: sub_row_h + bm::ROW_GAP,
+            sub_count: pres.subtools.len(),
+        }
+    }
+
+    pub fn measure_shared(pres: &ToolSetPresentation<'_>, width: f32, m: &CapyMetrics) -> Self {
+        Self::compute(pres, width, m, measure_text_width_shared)
+    }
+
+    pub fn group_cell_rect(&self, origin: Rect, idx: usize) -> Rect {
+        let cols = self.col_widths.len().max(1);
+        let col = idx % cols;
+        let row = idx / cols;
+        let x = origin.x
+            + self.col_widths[..col].iter().sum::<f32>()
+            + col as f32 * self.group_gap;
+        let y = origin.y + row as f32 * (self.group_row_h + self.group_gap);
+        Rect::new(x, y, self.col_widths[col], self.group_row_h)
+    }
+
+    pub fn divider_rect(&self, origin: Rect, m: &CapyMetrics) -> Rect {
+        place(
+            origin,
+            Span::Fill {
+                before: m.spacing.sm,
+                after: m.spacing.lg - m.spacing.sm,
+                min: bm::SEPARATOR_MIN_WIDTH,
+            },
+            Span::start(self.groups_block_h + self.divider_gap, m.spacing.separator),
+        )
+    }
+
+    pub fn content_height(&self) -> f32 {
+        self.groups_h + self.sub_count as f32 * self.sub_stride
+    }
+}
+
+pub enum ToolSettingsRow<'a> {
+    Heading(&'a str),
+    Setting(&'a ToolSetting),
+    Range { label: &'a str, bounds: [&'a ToolSetting; 2] },
+    Beside { choice_items: &'a [ToolSetItem], columns: u8, settings: Vec<&'a ToolSetting> },
+    Choice {
+        label: &'a str,
+        labeled: bool,
+        segmented: bool,
+        columns: Option<u8>,
+        items: &'a [ToolSetItem],
+    },
+    CheckItem(&'a ToolSetItem),
+    Gradient(&'a PropertyControl),
+    Action { state: &'a CommandState, checkable: bool },
+    CommandGroup { label: String, segmented: bool, commands: Vec<&'a CommandState> },
+    ActionRow { row_kind: ToolActionRow, commands: Vec<&'a CommandState> },
+}
+
+impl ToolSettingsRow<'_> {
+    pub fn height(&self, width: f32, gap: f32) -> f32 {
+        match self {
+            Self::Heading(_) => tsm::HEADING_HEIGHT,
+            Self::Setting(_) => NUMBER_ROW_HEIGHT,
+            Self::Range { .. } => RANGE_ROW_HEIGHT,
+            Self::Beside { choice_items, columns, settings } => {
+                let grid_rows = choice_items.len().div_ceil((*columns).max(1) as usize).max(1);
+                let grid_h = grid_rows as f32 * tsm::SEG_BTN_SIZE
+                    + grid_rows.saturating_sub(1) as f32 * gap;
+                let set_h = settings.len() as f32 * NUMBER_ROW_HEIGHT
+                    + settings.len().saturating_sub(1) as f32 * gap;
+                if width < MIN_BESIDE_WIDTH {
+                    grid_h + gap + set_h
+                } else {
+                    grid_h.max(set_h)
+                }
+            }
+            Self::Choice { labeled: true, segmented: true, .. }
+            | Self::Choice { label: "", segmented: true, .. } => tsm::SEGMENTED_HEIGHT,
+            Self::Choice { columns: Some(cols), items, .. } => {
+                let rows = items.len().div_ceil((*cols).max(1) as usize).max(1);
+                tsm::HEADING_HEIGHT
+                    + rows as f32 * tsm::SEG_BTN_SIZE
+                    + rows.saturating_sub(1) as f32 * gap
+            }
+            Self::Choice { .. } => tsm::CHOICE_HEIGHT,
+            Self::CheckItem(_) | Self::Action { .. } => tsm::CHECK_HEIGHT,
+            Self::Gradient(_) => tsm::GRADIENT_HEIGHT,
+            Self::CommandGroup { label, segmented: true, .. } if label.is_empty() => {
+                tsm::SEGMENTED_HEIGHT
+            }
+            Self::CommandGroup { .. } => tsm::CHOICE_HEIGHT,
+            Self::ActionRow { .. } => tsm::SEGMENTED_HEIGHT,
+        }
+    }
+}
+
+pub fn build_tool_settings_rows<'a>(
+    settings: &'a [ToolSetting],
+    extra: &'a [ToolOption],
+    actions: &'a [ToolSettingAction],
+    commands: &'a [CommandState],
+    loc: &Localizer,
+) -> Vec<ToolSettingsRow<'a>> {
+    let find_cmd = |id: CommandId| commands.iter().find(|c| c.id == id);
+    let mut rows = Vec::with_capacity(settings.len() + extra.len() + actions.len() + 8);
+
+    for &group in ToolActionGroup::ALL {
+        let cmds: Vec<&CommandState> = group
+            .commands()
+            .iter()
+            .filter(|&&c| actions.iter().any(|a| a.command == c))
+            .filter_map(|&c| find_cmd(c))
+            .collect();
+        if cmds.is_empty() {
+            continue;
+        }
+        let label = if group.segmented() {
+            String::new()
+        } else {
+            group.localized_label(loc).to_string()
+        };
+        rows.push(ToolSettingsRow::CommandGroup { label, segmented: group.segmented(), commands: cmds });
+    }
+    for opt in extra.iter().filter(|o| o.anchor().is_none()) {
+        push_tool_option_rows(&mut rows, opt);
+    }
+
+    let (mut current_group, mut i) = ("", 0);
+    while i < settings.len() {
+        let setting = &settings[i];
+        if current_group != setting.group_id {
+            current_group = setting.group_id;
+            push_before_rows(&mut rows, extra, setting.id, true);
+            let beside = extra.iter().find(|o| {
+                matches!(o, ToolOption::Choice { beside: Some(id), .. } if *id == setting.id)
+            });
+            if !current_group.is_empty() {
+                let title = beside.map_or(setting.group.as_ref(), |opt| match opt {
+                    ToolOption::Choice { label, .. } => label.as_ref(),
+                    _ => setting.group.as_ref(),
+                });
+                rows.push(ToolSettingsRow::Heading(title));
+            }
+            push_before_rows(&mut rows, extra, setting.id, false);
+            if let Some(ToolOption::Choice { columns: Some(cols), items, .. }) = beside {
+                let mut grouped = Vec::new();
+                while i < settings.len() && settings[i].group_id == current_group {
+                    grouped.push(&settings[i]);
+                    i += 1;
+                }
+                rows.push(ToolSettingsRow::Beside {
+                    choice_items: items.as_slice(),
+                    columns: *cols,
+                    settings: grouped,
+                });
+                continue;
+            } else if let Some(opt) = beside {
+                push_tool_option_rows(&mut rows, opt);
+            }
+        }
+        if setting.id == "tonal_lower"
+            && i + 1 < settings.len()
+            && settings[i + 1].id == "tonal_upper"
+        {
+            rows.push(ToolSettingsRow::Range {
+                label: setting.group.as_ref(),
+                bounds: [setting, &settings[i + 1]],
+            });
+            i += 2;
+            continue;
+        }
+        rows.push(ToolSettingsRow::Setting(setting));
+        i += 1;
+    }
+
+    for a in actions.iter().filter(|a| a.group().is_none() && a.row().is_none()) {
+        if let Some(cmd) = find_cmd(a.command) {
+            rows.push(ToolSettingsRow::Action { state: cmd, checkable: a.checkable });
+        }
+    }
+    for &row_kind in ToolActionRow::ALL {
+        let cmds: Vec<&CommandState> = row_kind
+            .commands()
+            .iter()
+            .filter(|&&c| actions.iter().any(|a| a.command == c))
+            .filter_map(|&c| find_cmd(c))
+            .filter(|cmd| !row_kind.hides_disabled() || cmd.enabled)
+            .collect();
+        if !cmds.is_empty() {
+            rows.push(ToolSettingsRow::ActionRow { row_kind, commands: cmds });
+        }
+    }
+    rows
+}
+
+fn push_before_rows<'a>(
+    rows: &mut Vec<ToolSettingsRow<'a>>,
+    extra: &'a [ToolOption],
+    setting_id: &str,
+    want_heading: bool,
+) {
+    for opt in extra {
+        if let ToolOption::Choice { before: Some(id), heading, .. } = opt
+            && *id == setting_id
+            && heading.is_some() == want_heading
+        {
+            if let Some(t) = heading {
+                rows.push(ToolSettingsRow::Heading(t.as_ref()));
+            }
+            push_tool_option_rows(rows, opt);
+        }
+    }
+}
+
+pub fn push_tool_option_rows<'a>(rows: &mut Vec<ToolSettingsRow<'a>>, opt: &'a ToolOption) {
+    match opt {
+        ToolOption::Numeric(s) => rows.push(ToolSettingsRow::Setting(s)),
+        ToolOption::Range { label, bounds: [lo, hi], .. } => {
+            rows.push(ToolSettingsRow::Range { label: label.as_ref(), bounds: [lo, hi] });
+        }
+        ToolOption::Choice { label, segmented, labeled, columns, items, .. } => {
+            rows.push(ToolSettingsRow::Choice {
+                label: label.as_ref(),
+                labeled: *labeled,
+                segmented: *segmented,
+                columns: *columns,
+                items: items.as_slice(),
+            });
+        }
+        ToolOption::Checklist { items, .. } => {
+            rows.extend(items.iter().map(ToolSettingsRow::CheckItem));
+        }
+        ToolOption::Gradient(c) => rows.push(ToolSettingsRow::Gradient(c)),
+        ToolOption::Action { state, checkable } => {
+            rows.push(ToolSettingsRow::Action { state, checkable: *checkable });
+        }
+    }
+}
+
+pub fn labeled_segmented_rects(
+    rect: Rect,
+    count: usize,
+    m: &CapyMetrics,
+) -> (Rect, Rect) {
+    let seg_w = (count.max(1) as f32 * tsm::SEG_BTN_SIZE)
+        .min(rect.width * tsm::LABELED_SEG_MAX_RATIO);
+    let lh = m.typography.body.line_height;
+    let label_r = Rect::new(
+        rect.x,
+        rect.y + (rect.height - lh) * 0.5,
+        (rect.width - seg_w - m.spacing.md).max(tsm::LABELED_SEG_LABEL_MIN_WIDTH),
+        lh,
+    );
+    let seg_r = Rect::new(
+        rect.max_x() - seg_w,
+        rect.y + (rect.height - tsm::SEG_BTN_SIZE) * 0.5,
+        seg_w,
+        tsm::SEG_BTN_SIZE,
+    );
+    (label_r, seg_r)
+}
+
+pub fn beside_row_rects(
+    rect: Rect,
+    cols: usize,
+    item_count: usize,
+    setting_count: usize,
+    gap: f32,
+    spacing_lg: f32,
+) -> (Rect, Vec<Rect>) {
+    let cols = cols.max(1);
+    let grid_rows = item_count.div_ceil(cols).max(1);
+    let grid_h = grid_rows as f32 * tsm::SEG_BTN_SIZE
+        + grid_rows.saturating_sub(1) as f32 * gap;
+    if rect.width < MIN_BESIDE_WIDTH {
+        let grid_r = Rect::new(rect.x, rect.y, rect.width, grid_h);
+        let mut y = rect.y + grid_h + gap;
+        let rows = (0..setting_count)
+            .map(|_| {
+                let r = Rect::new(rect.x, y, rect.width, NUMBER_ROW_HEIGHT);
+                y += NUMBER_ROW_HEIGHT + gap;
+                r
+            })
+            .collect();
+        return (grid_r, rows);
+    }
+    let grid_w = (cols as f32 * tsm::SEG_BTN_SIZE + cols.saturating_sub(1) as f32 * gap)
+        .min(rect.width * 0.5);
+    let grid_r = Rect::new(rect.x, rect.y + (rect.height - grid_h).max(0.0) * 0.5, grid_w, grid_h);
+    let sx = grid_r.max_x() + spacing_lg;
+    let sw = (rect.max_x() - sx).max(tsm::LABELED_SEG_LABEL_MIN_WIDTH);
+    let mut y = rect.y;
+    let rows = (0..setting_count)
+        .map(|_| {
+            let r = Rect::new(sx, y, sw, NUMBER_ROW_HEIGHT);
+            y += NUMBER_ROW_HEIGHT + gap;
+            r
+        })
+        .collect();
+    (grid_r, rows)
+}
+
+pub struct SegmentedPainted {
+    pub index: usize,
+    pub rect: Rect,
+}
+
+pub fn paint_segmented_entries<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    vertical: bool,
+    items: &[SegmentedItem<'_>],
+) -> Vec<SegmentedPainted> {
+    let mut out = Vec::with_capacity(items.len());
+    SegmentedControl { class: CapyClass, rect, items }
+        .paint_linked(ctx, theme, vertical, |index, rect, _| out.push(SegmentedPainted { index, rect }));
+    out
+}
+
+pub struct ColorPickerHit {
+    pub rect: Rect,
+    pub key: u64,
+    pub action: UiAction,
+}
+
+pub fn paint_color_picker_sections<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    viewport: Rect,
+    picker: &ColorPickerState,
+    loc: &Localizer,
+    source_states: [Interaction; 2],
+    size_states: &[Interaction],
+) -> (Vec<(Rect, String)>, Vec<ColorPickerHit>) {
+    let m = &theme.metrics;
+    let copy = NativeCopy::new(loc).sampler;
+    let mut y = viewport.y;
+    let mut texts = Vec::new();
+    let mut hits = Vec::new();
+    if !picker.calibrating {
+        let lr = Rect::new(viewport.x, y, viewport.width, m.typography.sm.line_height);
+        paint_text(ctx, theme, lr, copy.source.as_ref(), TextRole::SectionHeading, TextAlign::Start);
+        texts.push((lr, copy.source.to_string()));
+        y += lr.height + m.spacing.sm;
+        let seg_r = Rect::new(viewport.x, y, viewport.width, tsm::SEG_BTN_SIZE);
+        let items = [
+            SegmentedItem {
+                label: Some(copy.visible_color.as_ref()),
+                icon: None,
+                selected: !picker.layer,
+                state: source_states[0],
+            },
+            SegmentedItem {
+                label: Some(copy.selected_layer.as_ref()),
+                icon: None,
+                selected: picker.layer,
+                state: source_states[1],
+            },
+        ];
+        for seg in paint_segmented_entries(ctx, theme, seg_r, false, &items) {
+            if seg.index == 0 || picker.can_sample_layer {
+                hits.push(ColorPickerHit {
+                    rect: seg.rect,
+                    key: hash_key((80u8, seg.index as u8)),
+                    action: UiAction::ColorPicker {
+                        action: ColorPickerAction::Source { layer: seg.index == 1 },
+                    },
+                });
+            }
+        }
+        y += seg_r.height + m.spacing.md;
+    }
+    let lr = Rect::new(viewport.x, y, viewport.width, m.typography.sm.line_height);
+    paint_text(ctx, theme, lr, copy.sample_size.as_ref(), TextRole::SectionHeading, TextAlign::Start);
+    texts.push((lr, copy.sample_size.to_string()));
+    y += lr.height + m.spacing.sm;
+    let seg_r = Rect::new(viewport.x, y, viewport.width, tsm::SEG_BTN_SIZE);
+    let labels: Vec<(u32, String)> = picker
+        .sample_sizes
+        .iter()
+        .map(|&w| {
+            let lbl = copy
+                .sizes
+                .iter()
+                .find(|(val, _)| *val == w)
+                .map(|(_, s)| s.to_string())
+                .unwrap_or_else(|| format!("{w}×{w}"));
+            (w, lbl)
+        })
+        .collect();
+    let seg_items: Vec<SegmentedItem<'_>> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, (w, lbl))| SegmentedItem {
+            label: Some(lbl.as_str()),
+            icon: None,
+            selected: picker.sample_width == *w,
+            state: size_states.get(i).copied().unwrap_or_default(),
+        })
+        .collect();
+    for seg in paint_segmented_entries(ctx, theme, seg_r, false, &seg_items) {
+        hits.push(ColorPickerHit {
+            rect: seg.rect,
+            key: hash_key((81u8, seg.index)),
+            action: UiAction::SetColorSampleSize { width: labels[seg.index].0 },
+        });
+    }
+    (texts, hits)
+}
+
+pub struct ChoiceGridPainted {
+    pub index: usize,
+    pub rect: Rect,
+    pub key: u64,
+    pub icon_rect: Option<Rect>,
+    pub text_rect: Option<Rect>,
+}
+
+pub fn paint_choice_grid<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    row_idx: usize,
+    cols: usize,
+    items: &[ToolSetItem],
+    states: &[Interaction],
+) -> Vec<ChoiceGridPainted> {
+    let gap = theme.metrics.spacing.sm;
+    let grid = Grid::new(cols.max(1), tsm::SEG_BTN_SIZE).gap(gap, gap);
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let r = grid.cell(rect.width, index).translate(rect.x, rect.y);
+            let key = hash_key((8u8, row_idx, index));
+            let state = states.get(index).copied().unwrap_or_default().with(Interaction::SELECTED, item.selected);
+            let (icon_rect, text_rect) =
+                paint_choice_grid_cell(ctx, theme, r, item.icon, item.label.as_ref(), state);
+            ChoiceGridPainted { index, rect: r, key, icon_rect, text_rect }
+        })
+        .collect()
+}
+
+pub struct ToolActionPainted {
+    pub index: usize,
+    pub rect: Rect,
+    pub key: u64,
+    pub icon_rect: Option<Rect>,
+    pub text_rect: Option<Rect>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_tool_action_row<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    row_idx: usize,
+    row_kind: ToolActionRow,
+    commands: &[&CommandState],
+    brush_changed: bool,
+    states: &[Interaction],
+) -> Vec<ToolActionPainted> {
+    if commands.is_empty() {
+        return Vec::new();
+    }
+    let (m, gap, count) = (&theme.metrics, theme.metrics.spacing.sm, commands.len());
+    let item_w = ((rect.width - gap * count.saturating_sub(1) as f32) / count as f32)
+        .max(tsm::SEG_BTN_SIZE);
+    commands
+        .iter()
+        .enumerate()
+        .map(|(index, cmd)| {
+            let br = Rect::new(rect.x + index as f32 * (item_w + gap), rect.y, item_w, rect.height);
+            let key = hash_key((9u8, row_idx, index));
+            let state = states.get(index).copied().unwrap_or_default().with(Interaction::SELECTED, cmd.selected);
+            let (icon_rect, text_rect) = if row_kind.icon_only() && let Some(icon) = cmd.icon {
+                let ir = place(br, Span::Center { size: m.icon.md }, Span::Center { size: m.icon.md });
+                paint_control_icon_button(
+                    ctx,
+                    theme,
+                    ControlIconButton {
+                        rect: br,
+                        radius: m.radius.control,
+                        icon,
+                        icon_rect: ir,
+                        state,
+                        secondary_icon: false,
+                    },
+                );
+                (Some(ir), None)
+            } else {
+                let is_edit = cmd.id == CommandId::EditBrush;
+                let tr = paint_tool_action_button(
+                    ctx,
+                    theme,
+                    br,
+                    cmd.icon,
+                    cmd.label.as_ref(),
+                    is_edit,
+                    is_edit && brush_changed,
+                    state,
+                );
+                (None, Some(tr))
+            };
+            ToolActionPainted { index, rect: br, key, icon_rect, text_rect }
+        })
+        .collect()
+}
+
+pub fn tool_options_slot_sizes(
+    options: &[ToolOption],
+    style: ToolOptionsStyle,
+    axis: Axis,
+    rect: Rect,
+    tile_size: f32,
+) -> Vec<[f32; 2]> {
+    let vertical = axis == Axis::Vertical;
+    let row_h = rect.height.min(tile_size);
+    options
+        .iter()
+        .map(|opt| match opt {
+            ToolOption::Numeric(_) if vertical || !style.sliders => {
+                [rect.width.min(tile_size), tile_size]
+            }
+            ToolOption::Numeric(s) => {
+                let lw = if style.text {
+                    (s.label.len() as f32 * tbm::OPTION_LABEL_CHAR_WIDTH
+                        + tbm::OPTION_LABEL_PAD_MEASURE)
+                        .clamp(tbm::OPTION_LABEL_MIN_MEASURE, tbm::OPTION_LABEL_MAX_MEASURE)
+                } else {
+                    tbm::OPTION_ICON_ONLY_LABEL_WIDTH
+                };
+                [lw + tbm::OPTION_SLIDER_WIDTH + tbm::OPTION_VALUE_RESERVE, row_h]
+            }
+            ToolOption::Range { .. } if vertical => {
+                [rect.width.min(tile_size), (tile_size * 2.5).min(rect.height).max(tile_size)]
+            }
+            ToolOption::Range { .. } => {
+                [tbm::OPTION_DROPDOWN_WIDTH + tbm::OPTION_COMPACT_WIDTH, row_h]
+            }
+            ToolOption::Choice { segmented: true, items, .. } if vertical => [
+                rect.width.min(tile_size),
+                (items.len().clamp(1, 6) as f32 * tbm::OPTION_SEG_ITEM_WIDTH).max(tile_size),
+            ],
+            ToolOption::Choice { segmented: true, items, .. } => {
+                [items.len().clamp(1, 6) as f32 * tbm::OPTION_SEG_ITEM_WIDTH + tbm::OPTION_SEG_PAD, row_h]
+            }
+            ToolOption::Choice { .. } | ToolOption::Gradient(_) if vertical => {
+                [rect.width.min(tbm::OPTION_DROPDOWN_WIDTH), tile_size]
+            }
+            ToolOption::Choice { .. } | ToolOption::Gradient(_) => [tbm::OPTION_DROPDOWN_WIDTH, row_h],
+            ToolOption::Checklist { items, .. } => {
+                [(items.len().max(1) as f32 * tbm::OPTION_DROPDOWN_WIDTH).min(rect.width), row_h]
+            }
+            ToolOption::Action { .. } if vertical => [rect.width.min(tbm::OPTION_ACTION_MAX_WIDTH), tile_size],
+            ToolOption::Action { state, .. } => [
+                (state.label.len() as f32 * tbm::OPTION_ACTION_CHAR_WIDTH + tbm::OPTION_ACTION_PAD)
+                    .clamp(tile_size, tbm::OPTION_ACTION_MAX_WIDTH),
+                row_h,
+            ],
+        })
+        .collect()
+}
+
+pub fn toolbar_option_numeric_layout(
+    r: Rect,
+    label: &str,
+    show_text: bool,
+    track_h: f32,
+    spacing_sm: f32,
+) -> (f32, Rect) {
+    let lw = if show_text {
+        let max_lw = (r.width * tbm::OPTION_LABEL_MAX_RATIO).max(tbm::OPTION_LABEL_MIN_PAINT);
+        (label.len() as f32 * tbm::OPTION_LABEL_CHAR_WIDTH + tbm::OPTION_LABEL_PAD_PAINT)
+            .clamp(tbm::OPTION_LABEL_MIN_PAINT, max_lw)
+    } else {
+        0.0
+    };
+    let track_r = Rect::new(
+        r.x + lw + spacing_sm,
+        r.y + (r.height - track_h) * 0.5,
+        (r.width - lw - tbm::OPTION_VALUE_RESERVE).max(tbm::OPTION_TRACK_MIN_WIDTH),
+        track_h,
+    );
+    (lw, track_r)
+}
+
+pub fn paint_toolbar_option_checklist<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    tile_id: u32,
+    opt_idx: usize,
+    items: &[ToolSetItem],
+    states: &[Interaction],
+) -> Vec<(usize, Rect, u64)> {
+    let count = items.len().max(1);
+    let cell_w = (rect.width / count as f32).max(tbm::OPTION_SEG_MIN_SIZE);
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let cr = Rect::new(rect.x + i as f32 * cell_w, rect.y, cell_w, rect.height);
+            let key = hash_key((4u8, tile_id, opt_idx, i));
+            Checkbox {
+                class: CapyCheckbox::Compact,
+                rect: cr,
+                checked: item.selected,
+                label: Some(item.label.as_ref()),
+                state: states.get(i).copied().unwrap_or_default(),
+            }
+            .paint(ctx, theme);
+            (i, cr, key)
+        })
+        .collect()
+}
+
+pub fn is_toolbar_tile_drawer_open(
+    drawer: Option<&ContentDrawer>,
+    column_drawers: &[ContentDrawer],
+    panel: Panel,
+    tile_id: u32,
+) -> bool {
+    let matches_anchor = |a: &DrawerAnchor| {
+        matches!(a, DrawerAnchor::Tile { panel: p, tile: t } if *p == panel && *t == tile_id)
+    };
+    drawer.is_some_and(|d| matches_anchor(&d.anchor))
+        || column_drawers.iter().any(|d| matches_anchor(&d.anchor))
+}
+
+pub fn toolbar_open_drawer_edge(
+    drawer: Option<&ContentDrawer>,
+    column_drawers: &[ContentDrawer],
+    panel: Panel,
+    axis: Axis,
+    group_bounds: Bounds,
+    body: Rect,
+) -> Option<Edge> {
+    let has_any = drawer
+        .is_some_and(|d| matches!(d.anchor, DrawerAnchor::Tile { panel: p, .. } if p == panel))
+        || column_drawers
+            .iter()
+            .any(|d| matches!(d.anchor, DrawerAnchor::Tile { panel: p, .. } if p == panel));
+    if !has_any {
+        return None;
+    }
+    Some(if axis == Axis::Vertical {
+        if group_bounds.x < body.width * 2.0 { Edge::Right } else { Edge::Left }
+    } else if group_bounds.y < body.height * 2.0 {
+        Edge::Bottom
+    } else {
+        Edge::Top
+    })
+}
+
+fn command_label_from(cmd: CommandId, commands: &[CommandState], loc: &Localizer) -> String {
+    commands
+        .iter()
+        .find(|c| c.id == cmd)
+        .map(|c| c.label.to_string())
+        .unwrap_or_else(|| cmd.localized_label(loc).to_string())
+}
+
+fn command_tooltip_from(cmd: CommandId, commands: &[CommandState], loc: &Localizer) -> String {
+    if let Some(c) = commands.iter().find(|c| c.id == cmd) {
+        if !c.tooltip.is_empty() {
+            return c.tooltip.clone();
+        }
+        if !c.shortcut.is_empty() {
+            return format!("{} ({})", c.label, c.shortcut);
+        }
+        return c.label.to_string();
+    }
+    cmd.localized_label(loc).to_string()
+}
+
+fn active_slot_variant_from(
+    slot: ToolSlotId,
+    preset: u32,
+    commands: &[CommandState],
+) -> ToolVariant {
+    let variants = slot.variants();
+    variants
+        .iter()
+        .copied()
+        .find(|&v| match v {
+            ToolVariant::BrushPreset { id } => preset == id,
+            ToolVariant::Command { command } => {
+                commands.iter().any(|c| c.id == command && c.selected)
+            }
+            _ => false,
+        })
+        .unwrap_or(variants[0])
+}
+
+pub fn toolbar_control_label(
+    ctrl: ToolbarControl,
+    preset: u32,
+    commands: &[CommandState],
+    loc: &Localizer,
+) -> String {
+    match ctrl {
+        ToolbarControl::Command { command } => command_label_from(command, commands, loc),
+        ToolbarControl::ToolSlot { slot } => match active_slot_variant_from(slot, preset, commands) {
+            ToolVariant::Command { command } => command_label_from(command, commands, loc),
+            ToolVariant::BrushGroup { group } => group.localized_label(loc).to_string(),
+            ToolVariant::BrushPreset { id } => {
+                tool_choice_localized(ToolbarControl::Brush { id }, loc).label
+            }
+            v => v.command().localized_label(loc).to_string(),
+        },
+        other => tool_choice_localized(other, loc).label,
+    }
+}
+
+pub fn toolbar_control_tooltip(
+    ctrl: ToolbarControl,
+    preset: u32,
+    commands: &[CommandState],
+    loc: &Localizer,
+) -> String {
+    match ctrl {
+        ToolbarControl::Command { command } => command_tooltip_from(command, commands, loc),
+        ToolbarControl::ToolSlot { slot } => match active_slot_variant_from(slot, preset, commands) {
+            ToolVariant::Command { command } => command_tooltip_from(command, commands, loc),
+            _ => toolbar_control_label(ctrl, preset, commands, loc),
+        },
+        other => toolbar_control_label(other, preset, commands, loc),
     }
 }
 

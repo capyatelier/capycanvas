@@ -753,15 +753,30 @@ impl HitRegionBuilder {
     pub fn build(self) -> HitTestRegions { HitTestRegions::from_vec(self.regions) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NonmodalTransient {
+    pub generation: u64,
+    pub opener: Rect,
+    pub bounds: Rect,
+}
+impl NonmodalTransient {
+    pub fn contains(&self, point: [f32; 2]) -> bool {
+        self.opener.contains(point) || self.bounds.contains(point)
+    }
+    pub fn translated(self, x: f32, y: f32) -> Self {
+        Self { opener: self.opener.translate(x, y), bounds: self.bounds.translate(x, y), ..self }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub struct HitTestRegions(pub Arc<[HitRegion]>);
+pub struct HitTestRegions(pub Arc<[HitRegion]>, pub Option<NonmodalTransient>);
 
 impl Default for HitTestRegions {
-    fn default() -> Self { Self(Arc::from([])) }
+    fn default() -> Self { Self(Arc::from([]), None) }
 }
 
 impl HitTestRegions {
-    pub fn from_vec(regions: Vec<HitRegion>) -> Self { Self(Arc::from(regions)) }
+    pub fn from_vec(regions: Vec<HitRegion>) -> Self { Self(Arc::from(regions), None) }
     pub fn hit_test(&self, point: [f32; 2]) -> Option<&HitRegion> {
         self.0.iter().rev().find(|r| r.contains(point))
     }

@@ -3,6 +3,12 @@ use gtk::{glib, prelude::*, subclass::prelude::*};
 use layer_ui::{NumericControl, NumericKind, NumericOperation};
 use std::cell::{Cell, OnceCell, RefCell};
 
+struct SliderContact {
+    device: Option<gtk::gdk::Device>,
+    sequence: Option<gtk::gdk::EventSequence>,
+    origin: f64,
+}
+
 const DIAL_SIZE: i32 = (layer_ui::PANEL_CONTROL_METRICS.slider_height - 2. * layer_ui::PANEL_CONTROL_METRICS.control_spacing) as i32;
 
 mod imp {
@@ -16,6 +22,7 @@ mod imp {
         pub updating: Cell<bool>,
         pub slider_input: Cell<bool>,
         pub slider_keyboard: Cell<bool>,
+        pub(super) slider_contact: RefCell<Option<SliderContact>>,
         pub composing: Cell<bool>,
         pub(super) composition_keys: crate::input::CompositionKeys,
         pub error: RefCell<Option<layer_ui::NumericError>>,
@@ -866,11 +873,20 @@ impl NumberControl {
             slider.set_hexpand(true);
             let source = gtk::EventControllerLegacy::new();
             source.set_propagation_phase(gtk::PropagationPhase::Capture);
-            source.connect_event(glib::clone!(#[weak] control, #[upgrade_or] glib::Propagation::Proceed, move |_, event| {
-                control.imp().slider_keyboard.set(event.event_type() == gtk::gdk::EventType::KeyPress);
-                glib::Propagation::Proceed
+            source.connect_event(glib::clone!(#[weak] control, #[weak] slider, #[upgrade_or] glib::Propagation::Proceed, move |_, event| {
+                control.slider_contact_event(&slider, event)
             }));
             slider.add_controller(source);
+            for drag in slider.observe_controllers().iter::<glib::Object>().filter_map(Result::ok)
+                .filter_map(|object| object.downcast::<gtk::GestureDrag>().ok()) {
+                drag.connect_cancel(glib::clone!(#[weak] control, move |_, sequence| {
+                    let owns = control.imp().slider_contact.borrow().as_ref().is_some_and(|contact| contact.sequence.as_ref() == sequence);
+                    if owns { control.cancel_slider_contact(false); }
+                }));
+            }
+            let focus = gtk::EventControllerFocus::new();
+            focus.connect_leave(glib::clone!(#[weak] control, move |_| { control.cancel_slider_contact(true); }));
+            slider.add_controller(focus);
             slider.connect_value_changed(glib::clone!(
                 #[weak]
                 control,
@@ -1154,6 +1170,43 @@ impl NumberControl {
         ));
         display.add_controller(scroll);
     }
+    fn slider_contact_event(&self, slider: &gtk::Scale, event: &gtk::gdk::Event) -> glib::Propagation {
+        use gtk::gdk::EventType as E;
+        let kind = event.event_type();
+        self.imp().slider_keyboard.set(kind == E::KeyPress);
+        if kind == E::KeyPress && event.downcast_ref::<gtk::gdk::KeyEvent>().is_some_and(|e| e.keyval() == gtk::gdk::Key::Escape) {
+            if self.cancel_slider_contact(true) { return glib::Propagation::Stop; }
+        }
+        let primary = event.downcast_ref::<gtk::gdk::ButtonEvent>().is_some_and(|e| e.button() == 1);
+        let touch = matches!(kind, E::TouchBegin | E::TouchEnd | E::TouchCancel);
+        let sequence = touch.then(|| event.event_sequence());
+        let device = event.device();
+        let owns = self.imp().slider_contact.borrow().as_ref().is_some_and(|contact| contact.device == device && contact.sequence == sequence);
+        match kind {
+            E::ButtonPress if primary => self.begin_slider_contact(slider, device, sequence),
+            E::TouchBegin => self.begin_slider_contact(slider, device, sequence),
+            E::ButtonRelease if primary && owns => { self.imp().slider_contact.borrow_mut().take(); glib::Propagation::Proceed }
+            E::TouchEnd if owns => { self.imp().slider_contact.borrow_mut().take(); glib::Propagation::Proceed }
+            E::TouchCancel if owns => { self.cancel_slider_contact(true); glib::Propagation::Proceed }
+            E::GrabBroken => { self.cancel_slider_contact(true); glib::Propagation::Proceed }
+            _ => glib::Propagation::Proceed,
+        }
+    }
+    fn begin_slider_contact(&self, slider: &gtk::Scale, device: Option<gtk::gdk::Device>, sequence: Option<gtk::gdk::EventSequence>) -> glib::Propagation {
+        if self.imp().slider_contact.borrow().is_some() { return glib::Propagation::Proceed; }
+        if !self.commit_text() { return glib::Propagation::Stop; }
+        self.imp().slider_contact.replace(Some(SliderContact { device, sequence, origin: self.value() }));
+        slider.grab_focus();
+        glib::Propagation::Proceed
+    }
+    fn cancel_slider_contact(&self, reset_native: bool) -> bool {
+        let Some(contact) = self.imp().slider_contact.borrow_mut().take() else { return false };
+        if reset_native && let Some(slider) = self.imp().slider.get() {
+            crate::input::reset_controllers(slider.upcast_ref());
+        }
+        self.cancel_value_drag(contact.origin);
+        true
+    }
     fn cancel_value_drag(&self, value: f64) {
         self.set_scrubbing(false);
         self.emit_by_name::<()>("edit-cancelled", &[]);
@@ -1166,7 +1219,7 @@ impl NumberControl {
     }
     pub(crate) fn owns_native_key(focus: &gtk::Widget, key: gtk::gdk::Key) -> bool {
         key == gtk::gdk::Key::Escape && focus.ancestor(Self::static_type()).and_downcast::<Self>()
-            .is_some_and(|control| control.imp().scrubbing.get())
+            .is_some_and(|control| control.imp().scrubbing.get() || control.imp().slider_contact.borrow().is_some())
     }
     fn spec(&self) -> std::cell::Ref<'_, NumericControl> {
         std::cell::Ref::map(self.imp().spec.borrow(), |spec| spec.as_ref().unwrap())

@@ -65,14 +65,14 @@ pub use layout::{
 };
 pub use motion::{
     AnimTarget, Animation, AnimationStepOutcome, CompositorMotionState, DirectGestureBinding,
-    DirectScrollTarget, ScrollFlingAnim,
+    DirectScrollTarget, DirectTransforms, ScrollFlingAnim,
 };
 pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountRegistry, PartTable, Target};
 pub use overlay::{
     ActionBar, ActionBarItem, MenuKeyOutcome, MenuPopup, ModalDialog, ModalDialogButton,
     ModalKeyAction, PopupA11yIds, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel,
     PopupStack, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction,
-    TOOLTIP_DELAY_NS, ToastBanner, TooltipPhase, TooltipPopup, apply_search_key,
+    TOOLTIP_DELAY_NS, ToastBanner, TooltipPhase, TooltipPopup,
     build_popup_scene, classify_modal_key, toast_banner_rect,
 };
 pub use paint::{
@@ -112,6 +112,10 @@ pub use tree::{
     hash_key,
 };
 pub use update::{PressAuthority, PressGrant, Update, UpdateOp};
+pub use widget::number_field::{
+    NumberFieldPolicy, NumericControlAction, NumericControlsState, NumericControlsUpdate,
+    NumericDialBegin, NumericFieldBegin, NumericRangeBegin,
+};
 pub use widget::{
     AxisSlider, Button, Checkbox, CompactSlider, Dial, DialOutcome, DialState, DialStyle,
     DockTabBar, DockTabItem, DocumentTabBar, EqualTabStrip, GripDots, IconButton, LabeledSlider,

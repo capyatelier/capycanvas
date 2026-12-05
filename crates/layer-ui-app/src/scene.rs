@@ -142,17 +142,9 @@ impl Component for CapyComponent {
             (Self::Header(h), I::Pointer(ev, inter)) => {
                 h.handle_pointer(ctx, hit_target, hit_rect, ev, inter)
             }
-            (Self::Header(_), I::Key(key)) if key.modifiers == ctk::KeyModifiers::default()
-                && matches!(key.keysym, ctk::text_edit::KEYSYM_SPACE | ctk::text_edit::KEYSYM_RETURN | ctk::text_edit::KEYSYM_KP_ENTER) => {
+            (component @ (Self::Header(_) | Self::Canvas), I::Key(key)) if crate::panels::activation_key(key) => {
                 let Some(node) = ctx.focused() else { return Update::ignored() };
-                header::accessibility_action(ctx, &ActionRequest {
-                    action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,
-                }).unwrap_or_else(Update::ignored)
-            }
-            (Self::Canvas, I::Key(key)) if key.modifiers == ctk::KeyModifiers::default()
-                && matches!(key.keysym, ctk::text_edit::KEYSYM_SPACE | ctk::text_edit::KEYSYM_RETURN | ctk::text_edit::KEYSYM_KP_ENTER) => {
-                let Some(node) = ctx.focused() else { return Update::ignored() };
-                a11y::canvas::action(ctx, &ActionRequest {
+                component.accessibility_action(ctx, &ActionRequest {
                     action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,
                 }).unwrap_or_else(Update::ignored)
             }
@@ -170,17 +162,31 @@ impl Component for CapyComponent {
             (Self::Canvas, I::Pointer(ev, inter)) => handle_canvas_pointer(ctx, hit_target, ev, inter),
             (Self::Popups, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, ev),
             (Self::Popups, I::Key(key)) => handle_popups_key(ctx, key, ctx.now_ns()),
+            (Self::Popups, I::Ime(ime)) => {
+                let s = ctx.state_mut();
+                let action = s.command_search.handle_ime(ime);
+                crate::overlays::search_update(s, action)
+            }
             (Self::Panel(slot, panel), input) => {
                 let Some(mount) = hit_target.map(|h| h.mount)
                     .or_else(|| ctx.state().panels.mount_for(*slot, *panel))
                 else { return Update::ignored() };
                 let part = |h: Option<LocalHit>| h.and_then(|x| ctx.state().parts.panel_for_mount(mount, x));
                 match input {
-                    I::Pointer(ev, _) => {
-                        let p = part(down_hit);
-                        ctx.with_panel(mount, |v, pc| {
+                    I::Pointer(ev, interaction) => {
+                        let over = interaction.is_hovered();
+                        let p = if ev.phase == PointerPhase::Up && over {
+                            part(hit_target).filter(|part| part.is_button())
+                        } else { part(down_hit) };
+                        let mut update = ctx.with_panel(mount, |v, pc| {
                             v.event(PanelEvent::Pointer { event: ev, part: p.as_ref(), hit_rect, ctx: pc })
-                        })
+                        });
+                        if !update.consumed && let Some(button) = p.as_ref().filter(|part| part.is_button()) {
+                            update.merge(ctk::button_pointer_update(ev.phase, over, || {
+                                ctx.activate_panel_part(mount, button, hit_rect).unwrap_or_else(Update::ignored)
+                            }));
+                        }
+                        update
                     }
                     I::SecondaryClick(ev) => {
                         let p = part(hit_target);
@@ -196,7 +202,7 @@ impl Component for CapyComponent {
                     }
                     I::Scroll(s) => part(hit_target).and_then(|p| {
                         ctx.state_mut().panels.get_mut_by_mount(mount)
-                            .map(|v| v.event(PanelEvent::Scroll { delta: s.delta, part: &p }))
+                            .map(|v| v.event(PanelEvent::Scroll { delta: s.delta, modifiers: s.modifiers, part: &p }))
                     }).unwrap_or_else(Update::ignored),
                     I::Key(key) => {
                         let focused = ctx.focused();
@@ -303,7 +309,7 @@ pub(crate) fn update_snapshot(
     let param_key = search.and_then(|s| s.parameter.as_ref()).map(|p| p.id.as_str());
     let init_q = search.and_then(|s| s.parameter.as_ref()).and_then(|p| p.parameter.as_ref())
         .map(|pm| pm.text.as_str()).or_else(|| search.map(|s| s.query.as_str())).unwrap_or("");
-    match state.command_search.sync(search.is_some(), param_key, init_q) {
+    match state.command_search.sync(search.is_some(), param_key, init_q, CAPY_METRICS.typography.body.size) {
         Some(true) => { components.set_focus(Some(a11y::COMMAND_SEARCH_NODE_ID)); }
         Some(false) if components.focused_node() == Some(a11y::COMMAND_SEARCH_NODE_ID) => {
             components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID));
@@ -339,6 +345,7 @@ pub(crate) fn build_scene_inner(
         (Vec::new(), Vec::new(), None, Vec::new());
     let mut property_nodes = ScenePropertyNodes::default();
     let mut requested_toolbar_stamp = false;
+    let mut toolbar_transient = None;
     let mut requested_filter_previews = Vec::new();
 
     let snapshot = state.snapshot.clone();
@@ -468,6 +475,7 @@ pub(crate) fn build_scene_inner(
             requested_brush_swatches.extend_from_slice(&out.requested_brush_swatches);
             if let Some(request) = &out.waveform_request { waveform_request = Some(request.clone()); }
             requested_toolbar_stamp |= out.requested_toolbar_stamp;
+            if let Some(receipt) = out.toolbar_transient { toolbar_transient = Some(receipt.translated(tr[0], tr[1])); }
             for id in &out.requested_filter_previews {
                 if !requested_filter_previews.contains(id) { requested_filter_previews.push(id.clone()); }
             }
@@ -497,7 +505,7 @@ pub(crate) fn build_scene_inner(
             );
         }
         state.panels.shared.desired_waveform_key = waveform_request.as_ref().map(|source| source.revision);
-        state.workspace.sync_drag_transform(&property_nodes);
+        state.workspace.sync_drag_transform(resolved_owned.as_ref(), &property_nodes);
         for (target, &tx) in &property_nodes.transforms {
             if let PropertyTarget::Bubble(id) = *target { state.bubbles.sync_drag_transform(id, tx); }
         }
@@ -513,9 +521,10 @@ pub(crate) fn build_scene_inner(
     let surface_hash = hash_key((
         viewport.map(f32::to_bits), scale.to_bits(), dark, colors_fp, chrome, zen_opacity.to_bits(),
     ));
-    let (scene, hits, still_backdrops) = assembly.finalize(
+    let (mut scene, hits, still_backdrops) = assembly.finalize(
         viewport, chrome.outer_corner_radius, surface_hash, force_full, now_ns, damage, &state.motion,
     );
+    scene.hit_regions.1 = toolbar_transient;
     state.hits = hits;
     components.reconcile_long_press_target(&state.hits);
     let pruned_upd = components.drain_pruned_focus(&mut CapyEventCtx::new(

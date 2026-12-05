@@ -3569,11 +3569,15 @@ fn windows_uia_command_search_and_canvas_bar_end_to_end() {
     assert!(search_node.supports_action(accesskit::Action::SetValue));
     non_empty_bounds(search_node);
 
+    h.set_val_sync(search_id, accesskit::ActionData::Value("Zoom out".into()));
+    let retired = h.tree().invocable("command-result-0").0;
     let zoom_before = h.snap.camera.zoom;
     h.set_val_sync(search_id, accesskit::ActionData::Value("Zoom in".into()));
     let filtered_tree = h.tree();
     let (res0_id, res0) = filtered_tree.invocable("command-result-0");
     assert_eq!(res0.label(), Some("Zoom in"));
+    assert_ne!(res0_id, retired);
+    assert!(h.click(retired).actions().is_empty());
     assert!(!res0.is_disabled());
 
     h.click_sync(res0_id);
@@ -3609,6 +3613,29 @@ fn windows_uia_command_search_and_canvas_bar_end_to_end() {
 
     h.click_sync(apply_id);
     assert!(h.tree().by_id("canvas-bar-apply_transform").is_none());
+}
+
+#[test]
+fn command_search_ime_owns_composition_and_first_escape_with_accessibility_inactive() {
+    let mut h = A11yHarness::windows();
+    h.host.set_accessibility_active(false);
+    h.sync(vec![UiAction::Invoke { command: CommandId::SearchCommands }]);
+    let state = h.host.ime_state();
+    assert!(state.enabled && !state.cursor_rect.is_empty());
+    let t = h.tick();
+    let preedit = h.host.ime_event(&ctk::ImeEvent { preedit: Some("変換".into()), ..Default::default() }, t);
+    assert!(preedit.consumed && preedit.actions().is_empty());
+    assert!(h.host.ime_state().composing);
+    let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
+    assert!(escape.consumed && escape.actions().is_empty());
+    assert!(!h.host.ime_state().composing);
+    let t = h.tick();
+    let commit = h.host.ime_event(&ctk::ImeEvent { commit: Some("Zoom".into()), ..Default::default() }, t);
+    h.sync(commit.actions());
+    assert_eq!(h.snap.command_search.as_ref().as_ref().unwrap().query, "Zoom");
+    let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
+    h.sync(escape.actions());
+    assert!(h.snap.command_search.is_none() && !h.host.ime_state().enabled);
 }
 
 #[test]
@@ -4618,6 +4645,56 @@ fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_foc
 }
 
 #[test]
+fn stationary_layer_name_double_click_rehits_rename_cursor_and_escape_restores_row_cursor() {
+    use ctk_scene::CursorIcon;
+    let viewport = [1600.0, 1000.0];
+    for initially_selected in [true, false] {
+        let mut session = test_session();
+        session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let id = snap.document.layers.iter().find(|layer| layer.can_rename && layer.selected == initially_selected)
+            .expect("renameable selected and unselected rows").id;
+        let mut host = WorkspaceHost::new();
+        host.set_canvas_cursor_hint(CursorIcon::Hidden);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let row = host.target_rect(TargetQuery::LayerRow(id)).unwrap();
+        let pt = [row.x + row.width * 0.6, row.y + row.height * 0.5];
+        let _ = host.pointer_hover(Some(pt), 1_000_000);
+        assert_eq!(host.desired_cursor(), CursorIcon::Default);
+        let mut seq = 2;
+        for (phase, time) in [(ContactPhase::Down, 10_000_000), (ContactPhase::Up, 20_000_000)] {
+            let out = host.pointer_event(phase, PointerButton::Primary, pt, viewport, time);
+            for action in out.actions() { session.dispatch(action).unwrap(); seq += 1; }
+            snap = snap_from(&mut session, Some(&snap), seq);
+            host.update_snapshot(snap.clone(), time);
+            let _ = host.build_scene(viewport, 1.0, Some(true), time);
+        }
+        assert!(snap.document.layers.iter().any(|layer| layer.id == id && layer.selected));
+        let second = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 80_000_000);
+        assert!(second.actions().iter().any(|action| matches!(action,
+            UiAction::Layer { action: LayerAction::BeginRename { id: target } } if *target == id)));
+        for action in second.actions() { session.dispatch(action).unwrap(); seq += 1; }
+        snap = snap_from(&mut session, Some(&snap), seq);
+        host.update_snapshot(snap.clone(), 81_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 81_000_000);
+        assert!(host.target_rect(TargetQuery::LayerRenameInput).unwrap().contains(pt));
+        assert_eq!(host.desired_cursor(), CursorIcon::Text, "no pointer motion after the editor replaces the row");
+        let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 82_000_000);
+
+        let cancelled = host.key_event(&KeyPress {
+            keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default(),
+        }, 90_000_000);
+        for action in cancelled.actions() { session.dispatch(action).unwrap(); seq += 1; }
+        snap = snap_from(&mut session, Some(&snap), seq);
+        host.update_snapshot(snap, 91_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 91_000_000);
+        assert!(host.target_rect(TargetQuery::LayerRenameInput).is_none());
+        assert_eq!(host.desired_cursor(), CursorIcon::Default);
+    }
+}
+
+#[test]
 fn cursor_resolution_tracks_buttons_sliders_dividers_grips_and_hidden_canvas() {
     use ctk_scene::CursorIcon;
     let viewport = [1600.0_f32, 1000.0_f32];
@@ -4923,29 +5000,27 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
     };
     let _ = host.key_event(&tab_key, 2_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
-    let mut saw_layers_tab = false;
-    let mut prev_header_rev = host.header_revision();
-    let mut prev_group_rev = host.group_revision(layers_group).unwrap();
-    for step in 0..20 {
-        let out = host.key_event(&tab_key, 3_000_000 + step * 1_000_000);
+    let mut previous_header_revision = host.header_revision();
+    let mut previous_group_revision = host.group_revision(layers_group).unwrap();
+    let mut header_invalidated = false;
+    let mut visited = std::collections::HashSet::new();
+    for step in 0_u64.. {
+        let now = 3_000_000 + step * 1_000;
+        let out = host.key_event(&tab_key, now);
         assert!(out.consumed && out.needs_rebuild);
-        let _ = host.build_scene(viewport, 1.0, Some(true), 3_000_000 + step * 1_000_000);
-        if host.focused_a11y_node() == Some(crate::a11y::LAYER_BLEND_NODE_ID) {
-            saw_layers_tab = true;
-            assert!(
-                host.header_revision() > prev_header_rev,
-                "previous painted owner must invalidate on Tab with AT off"
-            );
-            assert!(
-                host.group_revision(layers_group).unwrap() > prev_group_rev,
-                "new painted owner must invalidate on Tab with AT off"
-            );
+        let _ = host.build_scene(viewport, 1.0, Some(true), now);
+        let focused = host.focused_a11y_node().expect("mounted focus entry");
+        assert!(visited.insert(focused), "focus traversal wrapped before reaching Layers blend");
+        header_invalidated |= host.header_revision() > previous_header_revision;
+        let group_revision = host.group_revision(layers_group).unwrap();
+        if focused == crate::a11y::LAYER_BLEND_NODE_ID {
+            assert!(header_invalidated, "header focus invalidates during keyboard traversal with AT off");
+            assert!(group_revision > previous_group_revision, "new painted Layers owner invalidates on focus entry");
             break;
         }
-        prev_header_rev = host.header_revision();
-        prev_group_rev = host.group_revision(layers_group).unwrap();
+        previous_header_revision = host.header_revision();
+        previous_group_revision = group_revision;
     }
-    assert!(saw_layers_tab, "Tab must reach LAYER_BLEND_NODE_ID with AT off");
 
     let row_r = host.target_rect(TargetQuery::LayerRow(layer_id)).expect("layer row");
     let row_pt = [row_r.x + row_r.width * 0.5, row_r.y + row_r.height * 0.5];

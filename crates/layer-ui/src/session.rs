@@ -7165,6 +7165,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.last_toolbar_context != Some(target) {
             self.last_toolbar_context = Some(target);
             self.state.toolbar_context_generation += 1;
+            self.state.phone.slider = None;
         }
     }
     fn refresh_commands(&mut self) -> bool {

@@ -8981,6 +8981,37 @@ fn native_panel_slider_input() {
             input.perform(serde_json::Value::Array(release));
             assert_eq!(size.value(), pressed, "{device} release preserves the pressed slider value");
         }
+        let readout = find_css(size.upcast_ref(), "number-readout").unwrap().downcast::<gtk::Label>().unwrap();
+        let from = screen_point(scale.upcast_ref(), &w.window, [0.25, 0.5]);
+        let to = screen_point(scale.upcast_ref(), &w.window, [0.8, 0.5]);
+        for device in ["mouse", "touch", "pen"] {
+            w.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 18.5 });
+            input.perform(serde_json::json!([contact(device, "move", from), contact(device, "down", from), contact(device, "move", to)]));
+            assert!(size.value() > 100. && state(&w).brush.diameter > 100., "{device} moves the mounted slider before cancellation");
+            input.key(0xff1b);
+            assert_eq!(size.value(), 18.5, "{device} Escape restores the exact starting value");
+            assert_eq!(state(&w).brush.diameter, 18.5);
+            assert_eq!(readout.text(), "18.5 px");
+            let mut late = vec![contact(device, "move", from), contact(device, "up", from)];
+            if device == "pen" { late.push(serde_json::json!({"pen": "leave"})); }
+            input.perform(serde_json::Value::Array(late));
+            assert_eq!(size.value(), 18.5, "{device} late movement and release cannot recommit a cancelled contact");
+            let mut next = vec![contact(device, "move", to), contact(device, "down", to), contact(device, "up", to)];
+            if device == "pen" { next.push(serde_json::json!({"pen": "leave"})); }
+            input.perform(serde_json::Value::Array(next));
+            assert!(size.value() > 100., "{device} a new contact works after Escape");
+        }
+        w.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 18.5 });
+        input.perform(serde_json::json!([contact("touch", "down", from), contact("touch", "move", to)]));
+        assert!(size.value() > 100.);
+        let drag = scale.observe_controllers().iter::<glib::Object>().filter_map(Result::ok)
+            .filter_map(|object| object.downcast::<gtk::GestureDrag>().ok()).find(|gesture| gesture.is_active()).unwrap();
+        drag.reset();
+        pump(50);
+        assert_eq!(size.value(), 18.5, "native gesture cancellation restores exact slider value");
+        assert_eq!(readout.text(), "18.5 px");
+        input.perform(serde_json::json!([contact("touch", "up", to)]));
+        assert_eq!(state(&w).brush.diameter, 18.5, "late touch end preserves cancellation");
         for value in [999., 1000.] {
             w.dispatch(UiAction::SetToolSetting { id: "size".into(), value });
             pump(30);

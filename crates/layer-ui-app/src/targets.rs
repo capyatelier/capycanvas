@@ -73,7 +73,7 @@ impl ScenePartTables {
     part_slot!(take_drawer, put_drawer, drawer, Drawer, DrawerPart, copied);
     part_slot!(take_bubble, put_bubble, bubble, Bubble, BubblePart, copied);
     part_slot!(take_canvas, put_canvas, Canvas, OverlayPart);
-    part_slot!(take_popups, put_popups, popups, Popups, OverlayPart, cloned);
+    part_slot!(take_popups, put_popups, Popups, OverlayPart);
 
     pub(crate) fn take_panel(&self, m: MountId) -> PartTable<PanelPart, PanelPartKey> {
         match self.by_mount.borrow_mut().remove(&m).and_then(|arc| Arc::try_unwrap(arc).ok()) {
@@ -111,16 +111,9 @@ impl ScenePartTables {
             _ => None,
         }
     }
-    pub(crate) fn with_canvas<R>(&self, hit: LocalHit, f: impl FnOnce(&OverlayPart) -> R) -> Option<R> {
+    pub(crate) fn with_overlay<R>(&self, hit: LocalHit, f: impl FnOnce(&OverlayPart) -> R) -> Option<R> {
         match self.by_mount.borrow().get(&hit.mount)?.as_ref() {
-            MountedParts::Canvas(t) => Some(f(t.resolve_hit(hit)?)),
-            _ => None,
-        }
-    }
-    pub(crate) fn with_popups<R>(&self, hit: LocalHit, f: impl FnOnce(&OverlayPart) -> R) -> Option<R> {
-        let map = self.by_mount.borrow();
-        match map.get(&hit.mount)?.as_ref() {
-            MountedParts::Popups(t) => Some(f(t.resolve_hit(hit)?)),
+            MountedParts::Canvas(t) | MountedParts::Popups(t) => Some(f(t.resolve_hit(hit)?)),
             _ => None,
         }
     }
@@ -157,6 +150,8 @@ pub(crate) enum LayerA11yKind { Row, Visibility, Selection, Name, RenameInput }
 
 #[derive(Clone, Debug)]
 pub(crate) enum A11yBinding {
+    PanelButton(LocalHit),
+    ContextMenu(LocalHit),
     Action(UiAction),
     LayerBlend { layer_id: u64, anchor: Rect, document_id: Option<Arc<str>> },
     Layer { kind: LayerA11yKind, document_id: Option<Arc<str>>, layer_id: u64 },
@@ -270,7 +265,7 @@ pub(crate) fn tooltip_for(
         return Some(loc.text(MessageId::DOCUMENTS_DELIVERY_RESIZE_DOCK).to_string());
     }
     let s = snap?;
-    if let Some(tip) = parts.with_canvas(hit, |part| match part {
+    if let Some(tip) = parts.with_overlay(hit, |part| match part {
         OverlayPart::CanvasBarAction { action, context, .. } =>
             s.canvas_bar_action(*context, action).map(|state| state.tooltip.to_owned()),
         OverlayPart::CanvasBarMenu { id: layer_ui::CanvasBarMenuId::More, .. } => Some(loc.text(MessageId::COMMON_MORE).to_string()),
@@ -296,7 +291,7 @@ pub(crate) fn target_rect(state: &HostState, target: TargetQuery) -> Option<Rect
     let fh = |f: &dyn Fn(&HP) -> bool| h.iter().find_map(|(r, x)| p.with_header(*x, f).filter(|&ok| ok).map(|_| *r));
     let fw = |f: &dyn Fn(&WP) -> bool| h.iter().find_map(|(r, x)| p.workspace(*x).filter(f).map(|_| *r));
     let fp = |f: &dyn Fn(&PP) -> bool| h.iter().find_map(|(r, x)| p.with_panel(*x, |_, b| f(b)).filter(|&ok| ok).map(|_| *r));
-    let fo = |f: &dyn Fn(&OP) -> bool| h.iter().find_map(|(r, x)| p.with_popups(*x, f).filter(|&ok| ok).map(|_| *r));
+    let fo = |f: &dyn Fn(&OP) -> bool| h.iter().find_map(|(r, x)| p.with_overlay(*x, f).filter(|&ok| ok).map(|_| *r));
     let grip = |pan: Panel| {
         let gid = state.resolved.as_ref()?.groups.iter().find(|g| g.panels.contains(&pan))?.id;
         state.workspace.tab_grip(gid).or_else(|| fw(&|w| matches!(w, WP::GroupGrip { group, .. } if *group == gid)))

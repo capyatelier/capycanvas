@@ -312,7 +312,7 @@ impl<K> OptimisticDrag<K> {
             return None;
         }
         Some(crate::motion::DirectGestureBinding::translate(
-            vec![self.transform_id?],
+            crate::DirectTransforms::One(self.transform_id?),
             self.origin,
             base_offset,
             [1.0, 1.0],

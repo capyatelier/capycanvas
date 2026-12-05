@@ -52,6 +52,12 @@ impl<Msg> Default for WindowOutcome<Msg> {
 }
 
 impl<Msg> WindowOutcome<Msg> {
+    fn observe_input_epochs(&mut self, before: ShellEpochs, after: ShellEpochs) {
+        self.popup_changed |= after.popup != before.popup;
+        self.cursor_changed |= self.popup_changed;
+        self.a11y_changed |= self.popup_changed || before.a11y != after.a11y;
+    }
+
     pub fn has_ops(&self) -> bool {
         !self.ops.is_empty()
     }
@@ -99,6 +105,13 @@ impl<Msg> WindowOutcome<Msg> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct HoverSample {
+    pos: [f32; 2],
+    source: Option<PointerSource>,
+    modifiers: KeyModifiers,
+}
+
 pub struct WindowShell<PK, PM, G, T, O> {
     pub hits: OwnedHits<T, O>,
     pub glass: GlassOwnership<G>,
@@ -114,8 +127,7 @@ pub struct WindowShell<PK, PM, G, T, O> {
     canvas_cursor_hint: CursorIcon,
     hovered_cursor: Option<CursorIcon>,
     capture_cursor: Option<CursorIcon>,
-    last_hover_source: Option<PointerSource>,
-    last_hover_modifiers: KeyModifiers,
+    hover_sample: Option<HoverSample>,
     last_tooltip_key: Option<(T, u64)>,
     header_key: O,
     popup_key: O,
@@ -150,8 +162,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             canvas_cursor_hint: CursorIcon::Default,
             hovered_cursor: None,
             capture_cursor: None,
-            last_hover_source: None,
-            last_hover_modifiers: KeyModifiers::default(),
+            hover_sample: None,
             last_tooltip_key: None,
             header_key,
             popup_key,
@@ -160,11 +171,49 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     }
 
     pub fn last_hover_source(&self) -> Option<PointerSource> {
-        self.last_hover_source
+        self.hover_sample.and_then(|sample| sample.source)
     }
 
     pub fn last_hover_modifiers(&self) -> KeyModifiers {
-        self.last_hover_modifiers
+        self.hover_sample.map_or_else(KeyModifiers::default, |sample| sample.modifiers)
+    }
+
+    pub fn remember_hover(
+        &mut self, pos: Option<[f32; 2]>, source: Option<PointerSource>, modifiers: KeyModifiers,
+    ) -> Option<[f32; 2]> {
+        let pos = pos.filter(|p| p.iter().all(|v| v.is_finite()) && source.is_none_or(allows_hover));
+        self.hover_sample = pos.map(|pos| HoverSample { pos, source, modifiers });
+        pos
+    }
+
+    fn remember_pointer_position(&mut self, event: &PointerEvent) -> bool {
+        if !allows_hover(event.source) { return false; }
+        match event.phase {
+            PointerPhase::Down | PointerPhase::Move | PointerPhase::Up => {
+                let _ = self.remember_hover(Some(event.pos), Some(event.source), event.modifiers);
+                false
+            }
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                if self.hover_sample.is_some_and(|sample| sample.source.is_none_or(|source| {
+                    matches!((source, event.source), (PointerSource::Mouse { .. }, PointerSource::Mouse { .. }))
+                        || source == event.source
+                })) {
+                    self.hover_sample = None;
+                    true
+                } else { false }
+            }
+        }
+    }
+
+    pub fn can_rehit_hover_cursor(&self) -> bool {
+        self.hover_sample.is_some() && self.capture_cursor.is_none() && self.popups.top_menu().is_none()
+    }
+
+    pub fn rehit_hover_cursor(&mut self, scrolls: &[ScrollHitOffset]) -> bool {
+        if !self.can_rehit_hover_cursor() { return false; }
+        let Some(sample) = self.hover_sample else { return false; };
+        let next = self.hits.cursor_at(sample.pos, scrolls);
+        self.set_hovered_cursor(next)
     }
 
     pub fn next_action_seq(&mut self) -> u64 {
@@ -376,6 +425,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     where PK: Clone, PM: Clone,
     {
         if self.popups.top_menu().is_none() { return false; }
+        self.hover_sample = None;
         let hit = self.popups.hit_pane(pos);
         let interactive = hit.is_some_and(|(_, row)| row.is_some());
         let changed = self.popups.hover_menu_item(hit);
@@ -468,9 +518,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         T: Clone + PartialEq + Hash,
     {
         let mut out = WindowOutcome::default();
-        let effective_pos = pos.filter(|_| source.is_none_or(allows_hover));
-        self.last_hover_source = effective_pos.and(source);
-        self.last_hover_modifiers = modifiers;
+        let effective_pos = self.remember_hover(pos, source, modifiers);
         let prev_cursor = self.desired_cursor();
         let before = components.interaction_snapshot();
         if self.popups.top_menu().is_none() {
@@ -646,6 +694,20 @@ where
     true
 }
 
+pub fn reconcile_closed_menu<C, S, PK, PM, G>(
+    components: &mut Components<C>, state: &mut S, out: &mut WindowOutcome<C::Msg>,
+    make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+) where C: Component, S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>> {
+    let shell = state.as_mut();
+    if shell.popups.top_menu().is_some() || components.focus().active_scope_kind() != FocusScopeKind::MenuCascade { return; }
+    components.clear_hover_for(&shell.popup_key);
+    out.cursor_changed |= shell.set_hovered_cursor(None);
+    let (_, lost) = components.pop_focus_scope(&mut make_ctx(state), FocusScopeKind::MenuCascade);
+    out.a11y_changed = true;
+    out.needs_rebuild = true;
+    state.as_mut().apply_update(components, lost, out);
+}
+
 pub fn close_menu_popup<C, S, PK, PM, G>(
     components: &mut Components<C>,
     state: &mut S,
@@ -675,17 +737,7 @@ where
         }
         closed
     };
-    if closed {
-        let (popped, focus_upd) = {
-            let mut ctx = make_ctx(state);
-            components.pop_focus_scope(&mut ctx, FocusScopeKind::MenuCascade)
-        };
-        if popped {
-            out.a11y_changed = true;
-            out.needs_rebuild = true;
-        }
-        state.as_mut().apply_update(components, focus_upd, out);
-    }
+    if closed { reconcile_closed_menu(components, state, out, make_ctx); }
     closed
 }
 
@@ -695,7 +747,7 @@ pub fn popup_pointer_click<C, S, PK, PM, G>(
     pos: [f32; 2],
     now_ns: u64,
     map_action: impl FnOnce(PM) -> C::Msg,
-    mut make_ctx: impl FnMut(&mut S) -> C::EventCtx<'_>,
+    make_ctx: impl FnMut(&mut S) -> C::EventCtx<'_>,
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
@@ -704,6 +756,7 @@ where
     PK: Clone, PM: Clone,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
+    if state.as_mut().popups.top_menu().is_some() { state.as_mut().hover_sample = None; }
     if let Some((level, hit)) = state.as_mut().popups.hit_pane(pos) {
         let mut consumed = WindowOutcome { consumed: true, ..Default::default() };
         let Some(idx) = hit else { return consumed };
@@ -721,17 +774,7 @@ where
         out.popup_changed |= consumed.popup_changed;
         out.a11y_changed |= consumed.a11y_changed;
         out.needs_rebuild |= consumed.needs_rebuild;
-        if out.popup_changed && state.as_mut().popups.top_menu().is_none() {
-            let (popped, focus_upd) = {
-                let mut ctx = make_ctx(state);
-                components.pop_focus_scope(&mut ctx, FocusScopeKind::MenuCascade)
-            };
-            if popped {
-                out.needs_rebuild = true;
-                out.a11y_changed = true;
-            }
-            state.as_mut().apply_update(components, focus_upd, &mut out);
-        }
+        reconcile_closed_menu(components, state, &mut out, make_ctx);
         return out;
     }
     let mut out = WindowOutcome::default();
@@ -802,6 +845,9 @@ where
             out.cursor_changed = true;
         }
         shell.window_chrome.clear_pending_move();
+        if allows_hover(event.source) {
+            let _ = shell.remember_hover(Some(event.pos), Some(event.source), event.modifiers);
+        }
         shell.hits.routed_hit_scrolled(event.pos, scrolls)
     };
     let Some((routed, rect)) = hit else {
@@ -849,6 +895,7 @@ where
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
+    let cancelled_hover = state.as_mut().remember_pointer_position(&event);
     let mut hit_for_down = None;
     let mut down_cursor = None;
     if event.phase == PointerPhase::Down {
@@ -887,6 +934,10 @@ where
     };
     let shell = state.as_mut();
     shell.apply_capture_transition(transition, down_cursor, &mut out);
+    if cancelled_hover {
+        shell.set_hovered_cursor(None);
+        components.route_hover(None);
+    }
     shell.invalidate_pointer_paint(components, &before, &mut out);
     if shell.desired_cursor() != prev_cursor {
         out.cursor_changed = true;
@@ -922,6 +973,7 @@ where
     let before = components.interaction_snapshot();
     components.route_hover(None);
     let shell = state.as_mut();
+    shell.hover_sample = None;
     shell.set_hovered_cursor(None);
     if shell.desired_cursor() != prev_cursor {
         out.cursor_changed = true;
@@ -937,18 +989,21 @@ pub fn dispatch_component_input<C, S, PK, PM, G>(
     hit: Option<&RoutedHit<C::Target, C::Key>>,
     rect: Rect,
     input: ComponentInput<'_>,
-    make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+    scrolls: &[ScrollHitOffset],
+    make_ctx: impl for<'a> FnOnce(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
+    let before = state.as_mut().epochs;
     let mut out = WindowOutcome::default();
     let upd = {
-        let mut ctx = make_ctx(state);
+        let mut ctx = make_ctx(state, scrolls);
         components.route_input(target_key, &mut ctx, hit, rect, input)
     };
     state.as_mut().apply_update(components, upd, &mut out);
+    out.observe_input_epochs(before, state.as_mut().epochs);
     out
 }
 
@@ -956,19 +1011,26 @@ pub fn dispatch_accessibility_action<C, S, PK, PM, G>(
     components: &mut Components<C>,
     state: &mut S,
     req: &ActionRequest,
-    make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+    scrolls: &[ScrollHitOffset],
+    make_ctx: impl for<'a> FnOnce(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
+    let before = state.as_mut().epochs;
     let upd = {
-        let mut ctx = make_ctx(state);
+        let mut ctx = make_ctx(state, scrolls);
         components.route_accessibility_action(&mut ctx, req)
     };
     let mut out = WindowOutcome::default();
     if let Some(upd) = upd {
         state.as_mut().apply_update(components, upd, &mut out);
     }
+    out.observe_input_epochs(before, state.as_mut().epochs);
+    out.a11y_changed |= out.has_intents();
+    out.needs_rebuild |= out.has_intents() || out.last_focus().is_some_and(|node| {
+        components.render_owner_of(node).is_some_and(|owner| components.owner_uses_interaction(&owner))
+    });
     out
 }

@@ -2474,8 +2474,55 @@ fn accessibility_focus_rebuilds_only_when_interactive_owner_changes() {
     let r5 = comps.route_accessibility_action(&mut (), &focus(NodeId(20))).unwrap();
     assert!(r5.consumed && r5.last_focus() == Some(NodeId(20)));
 
-    let r6 = comps.route_accessibility_action(&mut (), &focus(NodeId(99))).unwrap();
-    assert!(r6.consumed && r6.last_focus() == Some(NodeId(99)));
+    let r6 = comps.route_accessibility_action(&mut (), &focus(NodeId(99)));
+    assert!(r6.is_none(), "unknown accessibility nodes must not take live focus");
+    assert_eq!(comps.focused_node(), Some(NodeId(20)));
+}
+
+#[test]
+fn rebuilt_hover_cursor_uses_new_mounted_hits_without_routing_hover_or_starting_work() {
+    use crate::{DefaultClass, DefaultTheme, Interaction, MenuCatalog, SurfaceTone};
+    let mut shell: crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey> = crate::WindowShell::new(
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
+    );
+    let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
+    let mut comps = crate::Components::<ToyComponent>::new();
+    comps.push(ToyComponent::Button(ToyButton {
+        tx: TransformId::ROOT, rect, node_id: accesskit::NodeId(2), builds: 0, a11y_calls: 0, pointer_calls: 0,
+    }));
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    shell.hits.push_shaped_cursor(rect, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Default, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
+    shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, false, Some([20.0, 20.0]), Some(mouse),
+        crate::KeyModifiers::default(), &[], 1, 10, |_| None);
+    let before = shell.epochs;
+    let hovered = comps.hovered().cloned();
+    shell.hits = crate::OwnedHits::new();
+    shell.hits.push_shaped_cursor(rect, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Text, true, None, ToyKey::Button, ToyTarget::ButtonHit(8));
+    assert!(shell.rehit_hover_cursor(&[]));
+    assert_eq!(shell.desired_cursor(), CursorIcon::Text);
+    assert_eq!(shell.epochs.scene, before.scene);
+    assert_eq!(shell.epochs.interaction, before.interaction);
+    assert_eq!(comps.hovered().cloned(), hovered);
+    assert_ne!(shell.epochs.cursor, before.cursor);
+    let cursor_epoch = shell.epochs.cursor;
+    assert!(!shell.rehit_hover_cursor(&[]));
+    assert_eq!(shell.epochs.cursor, cursor_epoch);
+    shell.set_capture_cursor(Some(CursorIcon::Grabbing));
+    assert!(!shell.rehit_hover_cursor(&[]));
+    assert_eq!(shell.desired_cursor(), CursorIcon::Grabbing);
+    shell.set_capture_cursor(None);
+
+    let style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::default());
+    shell.popups.open_menu("Menu", "Menu".into(), vec![], rect, &style, 20);
+    shell.set_hovered_cursor(Some(CursorIcon::Pointer));
+    assert!(!shell.rehit_hover_cursor(&[]));
+    assert_eq!(shell.desired_cursor(), CursorIcon::Pointer);
+    shell.popup_pointer_motion([5.0, 5.0]);
+    shell.popups.close_menu();
+    assert!(!shell.can_rehit_hover_cursor(), "popup-local motion never becomes main-window hover");
+    shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, false, Some([20.0, 20.0]),
+        Some(PointerSource::Touch { id: 1 }), crate::KeyModifiers::default(), &[], 1, 30, |_| None);
+    assert!(!shell.can_rehit_hover_cursor(), "touch does not produce a hover cursor");
 }
 
 #[test]
@@ -2725,6 +2772,24 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         sec_out.intents_vec(),
         vec![Msg::Secondary(PointerSource::Pen { tool_id: 9 }, 1, true)]
     );
+    shell.dispatch_hover::<CaptureComp, Msg>(&mut comps, false, Some([20.0, 20.0]),
+        Some(pen), KeyModifiers::default(), &[], 1, 4_100, |_| None);
+    assert_eq!(shell.desired_cursor(), CursorIcon::Grab);
+    let _ = crate::dispatch_pointer_event(
+        &mut comps, &mut shell, &[],
+        PointerEvent::pen(7, PointerPhase::Down, [20.0, 20.0], vp, 4_200),
+        |_, _, _, _, _| false, |_, _| (),
+    );
+    let cancel = crate::dispatch_pointer_event(
+        &mut comps, &mut shell, &[],
+        PointerEvent::pen(7, PointerPhase::Cancel, [20.0, 20.0], vp, 4_300),
+        |_, _, _, _, _| false, |_, _| (),
+    );
+    assert!(cancel.cursor_changed);
+    assert_eq!(shell.desired_cursor(), CursorIcon::Default);
+    assert!(!shell.can_rehit_hover_cursor());
+    assert!(!comps.has_capture() && comps.hovered().is_none());
+
 }
 
 #[test]

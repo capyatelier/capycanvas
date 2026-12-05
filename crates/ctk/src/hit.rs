@@ -623,6 +623,17 @@ impl<T, O> OwnedHits<T, O> {
         self.inner.iter_entries().map(|(r, sid, h)| (r, sid, &h.owner, &h.target))
     }
 
+    pub fn visible_rect(&self, scrolls: &[ScrollHitOffset], pred: impl Fn(&T) -> bool) -> Option<Rect> {
+        self.iter_entries().find_map(|(rect, scroll, _, target)| {
+            if !pred(target) { return None; }
+            let rect = match scroll.and_then(|id| scrolls.iter().find(|s| s.scroll_id == id)) {
+                Some(offset) => rect.translate(0.0, offset.delta_y).intersect(offset.viewport_rect),
+                None => *rect,
+            };
+            (!rect.is_empty()).then_some(rect)
+        })
+    }
+
     pub fn find_rect(&self, pred: impl Fn(&T) -> bool) -> Option<Rect> {
         self.inner.iter().find_map(|(r, h)| pred(&h.target).then_some(*r))
     }

@@ -9,8 +9,8 @@ use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::{ActionBarCatalog, DialogCatalog, TypeStyle};
 use crate::text_edit::{
-    KEYSYM_BACKSPACE, KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_RETURN, KEYSYM_UP,
-    KeyPress,
+    KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_RETURN, KEYSYM_UP,
+    ImeEvent, InlineEditResult, InlineTextEditor, KeyPress,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,67 +33,53 @@ pub enum SearchKeyAction {
     Commit,
     Move(i32),
     QueryEdited,
+    Editing,
 }
 
-pub fn apply_search_key(
-    key: &KeyPress, query: &mut String, allow_move: bool,
-) -> Option<SearchKeyAction> {
-    if key.keysym == KEYSYM_ESCAPE {
-        return Some(SearchKeyAction::Back);
-    }
-    if key.keysym == KEYSYM_RETURN || key.keysym == KEYSYM_KP_ENTER {
-        return Some(SearchKeyAction::Commit);
-    }
-    if allow_move && (key.keysym == KEYSYM_UP || key.keysym == KEYSYM_DOWN) {
-        return Some(SearchKeyAction::Move(if key.keysym == KEYSYM_UP { -1 } else { 1 }));
-    }
-    if key.keysym == KEYSYM_BACKSPACE {
-        query.pop();
-        return Some(SearchKeyAction::QueryEdited);
-    }
-    if !key.modifiers.ctrl
-        && !key.modifiers.alt
-        && !key.modifiers.logo
-        && !key.utf8.is_empty()
-        && key.utf8.chars().all(|c| !c.is_control())
-    {
-        query.push_str(&key.utf8);
-        return Some(SearchKeyAction::QueryEdited);
-    }
-    None
-}
-
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct SearchDialogState {
-    pub query: String,
+    editor: Option<InlineTextEditor>,
     param_key: Option<String>,
-    was_open: bool,
 }
 
 impl SearchDialogState {
-    pub fn sync(&mut self, open: bool, param_key: Option<&str>, initial_query: &str) -> Option<bool> {
-        if open {
-            let changed = !self.was_open || self.param_key.as_deref() != param_key;
-            if changed {
-                self.query.clear();
-                self.query.push_str(initial_query);
-                self.param_key = param_key.map(str::to_owned);
-            }
-            self.was_open = true;
-            changed.then_some(true)
-        } else if self.was_open {
-            self.was_open = false;
-            self.query.clear();
-            self.param_key = None;
-            Some(false)
-        } else {
-            None
-        }
+    pub fn sync(&mut self, open: bool, param: Option<&str>, initial: &str, font_size: f32) -> Option<bool> {
+        if self.editor.is_some() == open && (!open || self.param_key.as_deref() == param) { return None; }
+        self.param_key = param.map(str::to_owned);
+        self.editor = open.then(|| {
+            let mut editor = InlineTextEditor::new(initial, font_size, 1.0);
+            editor.set_text_and_select_end(initial);
+            editor
+        });
+        Some(open)
     }
 
+    pub fn query(&self) -> &str { self.editor.as_ref().map_or("", InlineTextEditor::raw_text) }
+    pub fn editor_mut(&mut self) -> Option<&mut InlineTextEditor> { self.editor.as_mut() }
+    pub fn is_composing(&self) -> bool { self.editor.as_ref().is_some_and(InlineTextEditor::is_composing) }
+
     pub fn handle_key(&mut self, key: &KeyPress, allow_move: bool) -> Option<SearchKeyAction> {
-        apply_search_key(key, &mut self.query, allow_move)
+        let editor = self.editor.as_mut()?;
+        if !editor.is_composing() && matches!(key.keysym, KEYSYM_UP | KEYSYM_DOWN) {
+            return allow_move.then_some(SearchKeyAction::Move(if key.keysym == KEYSYM_UP { -1 } else { 1 }));
+        }
+        let before = editor.committed_text();
+        Some(match editor.handle_key(key) {
+            InlineEditResult::Cancel => SearchKeyAction::Back,
+            InlineEditResult::Commit(_) => SearchKeyAction::Commit,
+            InlineEditResult::Continue if editor.committed_text() != before => SearchKeyAction::QueryEdited,
+            InlineEditResult::Continue => SearchKeyAction::Editing,
+        })
     }
+
+    pub fn handle_ime(&mut self, ime: &ImeEvent) -> Option<SearchKeyAction> {
+        let editor = self.editor.as_mut()?;
+        let before = editor.committed_text();
+        editor.apply_ime(ime);
+        Some(if editor.committed_text() != before { SearchKeyAction::QueryEdited } else { SearchKeyAction::Editing })
+    }
+
+    pub fn committed_text(&self) -> String { self.editor.as_ref().map_or_else(String::new, InlineTextEditor::committed_text) }
 }
 
 fn centered_line_rect(rect: Rect, pad_x: f32, min_w: Option<f32>, line_h: f32) -> Rect {
@@ -211,7 +197,6 @@ pub struct SearchDialogIds<'a> {
     pub run: NodeId,
     pub close: NodeId,
     pub results: NodeId,
-    pub result_base: u64,
     pub dialog_author: &'a str,
     pub input_author: &'a str,
     pub close_author: &'a str,
@@ -247,7 +232,7 @@ impl<C: Copy, T> SearchDialog<'_, C, T> {
         self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
-        mut result_item: impl FnMut(usize) -> (S, bool, T),
+        mut result_item: impl FnMut(usize) -> (S, bool, T, NodeId),
     ) {
         let style = theme.dialog_style(self.class, ctx.tone, Interaction::NONE);
         ctx.hit_unconditional(
@@ -319,7 +304,7 @@ impl<C: Copy, T> SearchDialog<'_, C, T> {
                 if declare { Vec::with_capacity(visible_rows) } else { Vec::new() };
             let mut results_bounds = Rect::ZERO;
             for idx in 0..visible_rows {
-                let (label, enabled, target) = result_item(idx);
+                let (label, enabled, target, rid) = result_item(idx);
                 let row_rect =
                     Rect::new(card.x + self.inset, ry, card.width - self.inset * 2.0, self.row_h);
                 if idx == self.selected {
@@ -335,7 +320,6 @@ impl<C: Copy, T> SearchDialog<'_, C, T> {
                 paint_line(ctx, row_tr, label.as_ref(), style.row_text, fg, TextAlign::Start);
                 ctx.hit_unconditional(row_rect, target);
                 if declare {
-                    let rid = NodeId(ids.result_base + idx as u64);
                     ctx.a11y(None, rid, || {
                         let author = format!("{}{idx}", ids.result_prefix);
                         let mut row =
@@ -517,12 +501,12 @@ mod tests {
             backdrop: 0, input_hit: 1, close_hit: 2,
             ids: SearchDialogIds {
                 parent: NodeId(1), dialog: NodeId(30), input: NodeId(31), run: NodeId(32),
-                close: NodeId(33), results: NodeId(34), result_base: 300,
+                close: NodeId(33), results: NodeId(34),
                 dialog_author: "dlg", input_author: "inp", close_author: "cls",
                 results_author: "res", result_prefix: "row-",
             },
         }
-        .paint(&mut PaintCtx::from_builder(&mut search_out), &theme, |_| ("Zoom In", true, 3));
+        .paint(&mut PaintCtx::from_builder(&mut search_out), &theme, |_| ("Zoom In", true, 3, NodeId(300)));
         assert_eq!(search_out.hits.iter().count(), 4);
         assert!(search_out.finish_owned(1, 7).has_declared_a11y());
     }
@@ -538,21 +522,21 @@ mod tests {
         assert_eq!(classify_modal_key(&press(0x61, "a")), None);
 
         let mut search = SearchDialogState::default();
-        assert_eq!(search.sync(true, None, "zoom"), Some(true));
-        assert_eq!(search.query, "zoom");
-        assert_eq!(search.sync(true, None, "ignored"), None);
+        assert_eq!(search.sync(true, None, "zoom", 13.0), Some(true));
+        assert_eq!(search.query(), "zoom");
+        assert_eq!(search.sync(true, None, "ignored", 13.0), None);
         assert_eq!(search.handle_key(&press(KEYSYM_DOWN, ""), true), Some(SearchKeyAction::Move(1)));
         assert_eq!(search.handle_key(&press(KEYSYM_UP, ""), false), None);
         assert_eq!(search.handle_key(&press(0x20, " "), true), Some(SearchKeyAction::QueryEdited));
-        assert_eq!(search.query, "zoom ");
+        assert_eq!(search.query(), "zoom ");
         assert_eq!(
-            search.handle_key(&press(KEYSYM_BACKSPACE, ""), true),
+            search.handle_key(&press(crate::text_edit::KEYSYM_BACKSPACE, ""), true),
             Some(SearchKeyAction::QueryEdited),
         );
-        assert_eq!(search.query, "zoom");
-        assert_eq!(search.sync(false, None, ""), Some(false));
-        assert!(search.query.is_empty());
-        assert_eq!(search.sync(false, None, ""), None);
+        assert_eq!(search.query(), "zoom");
+        assert_eq!(search.sync(false, None, "", 13.0), Some(false));
+        assert!(search.query().is_empty());
+        assert_eq!(search.sync(false, None, "", 13.0), None);
     }
 
     #[test]

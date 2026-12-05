@@ -7,7 +7,7 @@ use ctk_scene::{Rect, ScrollId, TransformId};
 
 use crate::a11y::{NodeOwners, TreeBuilder};
 use crate::dispatch::{
-    CaptureTransition, DEFAULT_DRAG_SLOP, Effect, InputDispatcher, PointerEvent, PointerPhase,
+    CaptureTransition, DEFAULT_DRAG_SLOP, Effect, InputDispatcher, PointerEvent, PointerPhase, PointerSource,
     ScrollInput,
 };
 use crate::focus::{FocusManager, FocusModality, FocusScopeKind};
@@ -1132,6 +1132,71 @@ pub struct SliderHit<'a, Id, Meta> {
     pub meta: &'a Meta,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SliderPrecision {
+    start_ns: u64,
+    base_pos: [f32; 2],
+    base_fill: f32,
+    last_pos: [f32; 2],
+    last_fill: f32,
+    held: bool,
+    pending: bool,
+    gain: f32,
+}
+
+impl SliderPrecision {
+    fn new(event: &PointerEvent, fill: f32) -> Self {
+        Self {
+            start_ns: event.now_ns, base_pos: event.pos, base_fill: fill,
+            last_pos: event.pos, last_fill: fill, held: false,
+            pending: true, gain: if event.modifiers.shift { 0.25 } else { 1.0 },
+        }
+    }
+
+    fn mapped_pos(&mut self, event: &PointerEvent, track: Rect, vertical: bool) -> [f32; 2] {
+        if self.pending {
+            let delta = [event.pos[0] - self.base_pos[0], event.pos[1] - self.base_pos[1]];
+            if event.now_ns.saturating_sub(self.start_ns) >= crate::pointer::LONG_PRESS_NS {
+                self.held = true;
+                self.pending = false;
+            } else if delta[0].hypot(delta[1]) >= crate::DEFAULT_DRAG_SLOP {
+                self.pending = false;
+            }
+        }
+        let gain = if self.held || event.modifiers.shift { 0.25 } else { 1.0 };
+        if gain != self.gain {
+            self.base_pos = self.last_pos;
+            self.base_fill = self.last_fill;
+            self.gain = gain;
+        }
+        let mut pos = event.pos;
+        let pixel_delta = |axis: usize, origin: f32| {
+            (event.pos[axis] - origin).floor() - (self.base_pos[axis] - origin).floor()
+        };
+        if vertical {
+            pos[1] = track.max_y() - track.height * self.base_fill + pixel_delta(1, track.y) * gain;
+        } else {
+            pos[0] = track.x + track.width * self.base_fill + pixel_delta(0, track.x) * gain;
+        }
+        self.last_pos = event.pos;
+        self.last_fill = slider_fraction(track, vertical, pos);
+        pos
+    }
+
+    fn direct_gesture(&self, tx: TransformId, track: Rect, vertical: bool) -> Option<DirectGestureBinding> {
+        if self.pending { return None; }
+        let base_offset = slider_thumb_offset(track, vertical, self.base_fill);
+        let (axis_mask, clamp_min, clamp_max) = if vertical {
+            ([0.0, self.gain], [0.0, -track.height - base_offset[1]], [0.0, -base_offset[1]])
+        } else {
+            ([self.gain, 0.0], [-base_offset[0], 0.0], [track.width - base_offset[0], 0.0])
+        };
+        Some(DirectGestureBinding::Translate {
+            transforms: crate::DirectTransforms::One(tx), origin: self.base_pos, base_offset, axis_mask, clamp_min, clamp_max,
+        })
+    }
+}
+
 fn accept_all_sliders<Id>(_: &Id) -> bool { true }
 
 #[derive(Clone, Debug)]
@@ -1139,6 +1204,8 @@ pub struct SliderGroup<Id: Eq + Hash, Meta> {
     controller: SliderController<Id>,
     metas: HashMap<Id, Meta>,
     accepts: fn(&Id) -> bool,
+    precise_hold: bool,
+    precision: Option<SliderPrecision>,
 }
 
 impl<Id: Eq + Hash, Meta> Default for SliderGroup<Id, Meta> {
@@ -1149,7 +1216,12 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
     fn new() -> Self { Self::with_filter(accept_all_sliders::<Id>) }
 
     pub fn with_filter(accepts: fn(&Id) -> bool) -> Self {
-        Self { controller: SliderController::new(), metas: HashMap::new(), accepts }
+        Self { controller: SliderController::new(), metas: HashMap::new(), accepts, precise_hold: false, precision: None }
+    }
+
+    pub fn with_hold_precision(mut self) -> Self {
+        self.precise_hold = true;
+        self
     }
 
     pub fn accepts(&self, id: &Id) -> bool { (self.accepts)(id) }
@@ -1158,7 +1230,12 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
     pub fn has_active(&self) -> bool { self.controller.has_active() }
     pub fn is_dragging(&self) -> bool { self.controller.is_dragging() }
     pub fn direct_gesture(&self) -> Option<DirectGestureBinding> {
-        self.controller.direct_gesture()
+        if let Some(precision) = self.precision {
+            let active = self.controller.active.as_ref()?;
+            precision.direct_gesture(active.transform_id, active.track, active.vertical)
+        } else {
+            self.controller.direct_gesture()
+        }
     }
     pub fn optimistic_value(&self, id: &Id) -> Option<f32> { self.controller.optimistic_value(id) }
 
@@ -1172,8 +1249,16 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
     pub fn reconcile(&mut self, acked_action_seq: u64) -> bool {
         self.controller.reconcile(acked_action_seq)
     }
+    pub fn discard_optimistic_where(&mut self, discard: impl Fn(&Id) -> bool) -> bool {
+        let before = self.controller.optimistic.len();
+        self.controller.optimistic.retain(|id, _| !discard(id));
+        let changed = self.controller.optimistic.len() != before;
+        if changed { self.controller.revision = self.controller.revision.wrapping_add(1); }
+        changed
+    }
 
     pub fn cancel<Msg>(&mut self, make_msg: impl FnOnce(&Id, f32) -> Msg) -> Update<Msg> {
+        self.precision = None;
         let Some((id, initial_value, tx)) = self.controller.cancel_drag() else {
             return Update::ignored();
         };
@@ -1199,10 +1284,15 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
             PointerPhase::Down => {
                 let hit = hit?;
                 self.metas.insert(hit.id.clone(), hit.meta.clone());
+                let initial = self.controller.optimistic_value(hit.id).unwrap_or(hit.value);
                 let (next, thumb_offset) = self.controller.begin_drag(
-                    hit.id.clone(), hit.transform_id, hit.track, hit.vertical, hit.value,
-                    event.pos, |frac| resolve(hit.meta, hit.value, frac),
+                    hit.id.clone(), hit.transform_id, hit.track, hit.vertical, initial,
+                    event.pos, |frac| resolve(hit.meta, initial, frac),
                 );
+                if self.precise_hold && matches!(event.source, PointerSource::Mouse { .. }) {
+                    let fill = slider_fraction(hit.track, hit.vertical, event.pos);
+                    self.precision = Some(SliderPrecision::new(event, fill));
+                }
                 Some(
                     Update::intent(make_msg(hit.id, PointerPhase::Down, next))
                         .with_capture()
@@ -1212,10 +1302,13 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
             }
             PointerPhase::Move => {
                 if !self.controller.is_dragging() { return None; }
+                let pos = if let (Some(p), Some(active)) = (&mut self.precision, &self.controller.active) {
+                    p.mapped_pos(event, active.track, active.vertical)
+                } else { event.pos };
                 let metas = &self.metas;
                 let mut resp = Update::consumed();
                 if let Some((id, next, tx, offset)) =
-                    self.controller.move_drag(event.pos, |id, cur, frac| {
+                    self.controller.move_drag(pos, |id, cur, frac| {
                         metas.get(id).map_or((cur, frac), |meta| resolve(meta, cur, frac))
                     })
                 {
@@ -1227,9 +1320,12 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
             }
             PointerPhase::Up => {
                 if !self.controller.is_dragging() { return None; }
+                let pos = if let (Some(mut p), Some(active)) = (self.precision.take(), &self.controller.active) {
+                    p.mapped_pos(event, active.track, active.vertical)
+                } else { event.pos };
                 let metas = &self.metas;
                 let (id, next, tx) =
-                    self.controller.end_drag(event.pos, alloc_seq(), |id, cur, frac| {
+                    self.controller.end_drag(pos, alloc_seq(), |id, cur, frac| {
                         metas.get(id).map_or((cur, frac), |meta| resolve(meta, cur, frac))
                     })?;
                 Some(

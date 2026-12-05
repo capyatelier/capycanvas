@@ -152,6 +152,7 @@ pub enum AppInput {
         slot: PopupSlot,
         generation: u64,
     },
+    TransientDismissed { generation: u64, now_ns: u64 },
     WindowFocus(bool),
     AccessibilityAction {
         request: accesskit::ActionRequest,
@@ -807,6 +808,10 @@ impl<App: CtkApp> UiLoop<App> {
                     return;
                 }
                 DispatchedMsg::input(AppInput::PopupDismissed { slot, generation }, 0)
+            }
+            UiMsg::TransientDismissed { generation, input_ns } => {
+                self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                DispatchedMsg::input(AppInput::TransientDismissed { generation, now_ns: now }, input_ns)
             }
             UiMsg::Key { key, input_ns } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
@@ -1661,6 +1666,7 @@ mod tests {
                     self.popup_id = None;
                     ("popup_dismissed", AppDirty { a11y: true, ..Default::default() }.into())
                 }
+                AppInput::TransientDismissed { .. } => ("transient_dismissed", InputOutcome::default()),
                 AppInput::WindowFocus(_) => ("window_focus", InputOutcome::default()),
                 AppInput::AccessibilityAction { .. } => (
                     "a11y_action",

@@ -1,19 +1,14 @@
 use accesskit::{Action, ActionData, ActionRequest};
-use ctk::a11y::{TreeBuilder, index_in_range, slugify_kebab};
+use ctk::a11y::{TreeBuilder, slugify_kebab};
 use ctk::{PopupA11yIds, Update};
-use layer_ui::{CloseDecision, CommandSearchAction, UiAction};
+use layer_ui::UiAction;
 
 use crate::hit::ComponentKey;
 use crate::host::{CapyCtx, CapyEventCtx};
 use crate::panels::AppIntent;
 use crate::popup::AppPopupItemLayout;
 
-use super::{
-    CLOSE_CONFIRM_CANCEL_NODE_ID, CLOSE_CONFIRM_DISCARD_NODE_ID, CLOSE_CONFIRM_SAVE_NODE_ID,
-    COMMAND_RESULT_BASE, COMMAND_SEARCH_CLOSE_NODE_ID, COMMAND_SEARCH_NODE_ID, POPUP_ITEM_BASE,
-    POPUP_MENU_NODE_ID, ROOT_NODE_ID, TOOLTIP_NODE_ID, WORKSPACE_CLOSE_DISCARD_NODE_ID,
-    WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID, action_update, command_id_slug,
-};
+use super::{COMMAND_SEARCH_NODE_ID, POPUP_ITEM_BASE, POPUP_MENU_NODE_ID, ROOT_NODE_ID, TOOLTIP_NODE_ID, command_id_slug};
 
 const POPUP_A11Y_IDS: PopupA11yIds = PopupA11yIds {
     root: ROOT_NODE_ID, menu: POPUP_MENU_NODE_ID, item_base: POPUP_ITEM_BASE, tooltip: TOOLTIP_NODE_ID,
@@ -38,21 +33,10 @@ fn popup_item_author_id(item: &AppPopupItemLayout) -> String {
 
 pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
     if req.target_node == COMMAND_SEARCH_NODE_ID && req.action == Action::SetValue {
-        let mut upd = Update::ignored();
-        if let Some(ActionData::Value(val)) = req.data.as_ref() {
-            let text = val.to_string();
-            let s = ctx.state_mut();
-            s.command_search.query = text.clone();
-            let param = s.snapshot.as_deref().and_then(|sn| sn.command_search.as_ref().as_ref())
-                .is_some_and(|cs| cs.parameter.is_some());
-            if !param {
-                upd.push_intent(AppIntent::Ui(UiAction::CommandSearch {
-                    action: CommandSearchAction::Query { text },
-                }));
-            }
-            upd.consumed = true;
-        }
-        return Some(upd);
+        let Some(ActionData::Value(value)) = req.data.as_ref() else { return None };
+        let state = ctx.state_mut();
+        state.command_search.editor_mut()?.set_text_and_select_end(value);
+        return Some(crate::overlays::search_update(state, Some(ctk::SearchKeyAction::QueryEdited)));
     }
     let state = ctx.state_mut();
     let before = state.popups.content_rev();
@@ -60,45 +44,5 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
         if state.popups.content_rev() != before { state.epochs.bump_popup(); }
         return Some(update);
     }
-    if req.action != Action::Click { return None; }
-    if req.target_node == COMMAND_SEARCH_CLOSE_NODE_ID {
-        return Some(action_update(UiAction::CommandSearch { action: CommandSearchAction::Close }));
-    }
-    if let Some(idx) = index_in_range(req.target_node, COMMAND_RESULT_BASE, 100) {
-        let s = ctx.state();
-        let target = s.snapshot.as_deref().and_then(|sn| sn.command_search.as_ref().as_ref())
-            .and_then(|cs| {
-                let cmd = cs.results.get(idx)?;
-                let q = cs.parameter.as_ref().map(|_| s.command_search.query.clone());
-                Some((cmd.id.clone(), cmd.enabled, q))
-            });
-        let mut upd = Update::ignored();
-        if let Some((id, enabled, value)) = target {
-            if enabled {
-                upd.push_intent(AppIntent::Ui(UiAction::CommandSearch {
-                    action: CommandSearchAction::Execute { id, value },
-                }));
-            }
-            upd.consumed = true;
-        }
-        return Some(upd);
-    }
-    if let Some((req_id, _)) = ctx.state().pending_close_confirm() {
-        let dec = match req.target_node {
-            CLOSE_CONFIRM_CANCEL_NODE_ID => Some(CloseDecision::Cancel),
-            CLOSE_CONFIRM_DISCARD_NODE_ID => Some(CloseDecision::Discard),
-            CLOSE_CONFIRM_SAVE_NODE_ID => Some(CloseDecision::Save),
-            _ => None,
-        };
-        if let Some(d) = dec { return Some(Update::intent(AppIntent::CloseConfirm(req_id, d))); }
-    }
-    if ctx.state().workspace_close_recovery_open {
-        let disc = match req.target_node {
-            WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID => Some(false),
-            WORKSPACE_CLOSE_DISCARD_NODE_ID => Some(true),
-            _ => None,
-        };
-        if let Some(d) = disc { return Some(Update::intent(AppIntent::WorkspaceCloseRecovery(d))); }
-    }
-    None
+    (req.action == Action::Click).then(|| crate::overlays::overlay_click(state, req.target_node)).flatten()
 }

@@ -649,6 +649,24 @@ fn retained_presentation_borrows_published_measurements_without_requesting_them_
 }
 
 #[test]
+fn toolbar_context_change_retires_old_slider_contact_without_mutating_new_brush() {
+    let mut s = phone_session([412, 891]);
+    let control = ToolbarControl::BrushSizeSlider;
+    let context = s.state.toolbar_context();
+    let size = s.state.brush.diameter;
+    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control, phase: ContactPhase::Down } }).unwrap();
+    s.dispatch(UiAction::ToolbarEdit { context, action: Box::new(control.slider().unwrap().action(size + 10.0)) }).unwrap();
+    assert!(s.state.phone.slider.is_some());
+    s.dispatch(UiAction::Invoke { command: CommandId::Eraser }).unwrap();
+    assert_ne!(s.state.toolbar_context(), context);
+    assert!(s.state.phone.slider.is_none());
+    let current = s.state.brush.diameter;
+    assert!(s.dispatch(UiAction::ToolbarEdit { context, action: Box::new(control.slider().unwrap().action(size + 20.0)) }).is_err());
+    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control, phase: ContactPhase::Cancel } }).unwrap();
+    assert_eq!(s.state.brush.diameter, current);
+}
+
+#[test]
 fn phone_transitions_cancel_chrome_without_recording_layout_or_zen() {
     let mut s = phone_session([480, 891]);
     s.state.workspace.zen_mode = true;

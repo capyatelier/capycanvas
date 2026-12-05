@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use accesskit::{Node, NodeId};
-use ctk::a11y::{SliderA11ySpec, keyed_node, slider_input_node, slider_node};
+use ctk::a11y::{SliderA11ySpec, ak_rect, keyed_node, slider_input_node, slider_node};
 use ctk::{
     AxisSlider, CompactSlider, Grid, Interaction, LabeledSlider, LocalHit, MenuButton, MountId,
     PaintCtx, PartTable, ScrollAreaKey, ScrollScope, ScrollSpec, Separator, SliderCatalog,
@@ -66,6 +66,7 @@ pub struct PanelRenderOutput {
     pub requested_brush_swatches: Vec<u32>,
     pub waveform_request: Option<layer_ui::snapshot::WaveformRequest>,
     pub requested_toolbar_stamp: bool,
+    pub toolbar_transient: Option<ctk_scene::NonmodalTransient>,
     pub requested_filter_previews: Vec<std::sync::Arc<str>>,
     pub navigator_overviews: Vec<NavigatorOverviewSpec>,
 }
@@ -111,9 +112,9 @@ pub(crate) fn paint_mounted_panel<'a>(
             requested_thumbnails: &mut output.requested_thumbnails,
             requested_brush_swatches: &mut output.requested_brush_swatches,
             waveform_request: &mut output.waveform_request,
-            requested_toolbar_stamp: &mut output.requested_toolbar_stamp, requested_filter_previews: &mut output.requested_filter_previews,
+            requested_toolbar_stamp: &mut output.requested_toolbar_stamp, toolbar_transient: &mut output.toolbar_transient, requested_filter_previews: &mut output.requested_filter_previews,
             navigator_overviews: &mut output.navigator_overviews,
-            inventory, visible_clip: body, show_scrollbars: f.show_scrollbars,
+            inventory, visible_clip: body, viewport: f.viewport, show_scrollbars: f.show_scrollbars,
         };
         match group {
             Some((layout, g)) => {
@@ -150,9 +151,10 @@ pub struct PanelContentContext<'a> {
     pub requested_brush_swatches: &'a mut Vec<u32>,
     pub waveform_request: &'a mut Option<layer_ui::snapshot::WaveformRequest>,
     pub requested_toolbar_stamp: &'a mut bool,
+    pub toolbar_transient: &'a mut Option<ctk_scene::NonmodalTransient>,
     pub requested_filter_previews: &'a mut Vec<std::sync::Arc<str>>,
     pub navigator_overviews: &'a mut Vec<NavigatorOverviewSpec>,
-    pub inventory: Option<&'a mut PanelInventory>, pub visible_clip: Rect, pub show_scrollbars: bool,
+    pub inventory: Option<&'a mut PanelInventory>, pub visible_clip: Rect, pub viewport: [f32; 2], pub show_scrollbars: bool,
 }
 
 impl PanelContentContext<'_> {
@@ -162,6 +164,16 @@ impl PanelContentContext<'_> {
     pub fn declares_a11y(&self) -> bool { self.paint.declares_a11y() }
     pub fn scoped_node(&self, base: NodeId) -> NodeId {
         if self.is_primary { base } else { keyed_node(base.0, self.panel_mount) }
+    }
+    pub(crate) fn button_node(&self, key: &PanelPartKey) -> Option<NodeId> {
+        let (kind, key) = match *key {
+            PanelPartKey::Action(key) => ("panel-action", key),
+            PanelPartKey::CircleAction(key) => ("panel-circle-action", key),
+            PanelPartKey::Menu(key) => ("panel-menu", key),
+            PanelPartKey::Local(key) => ("panel-local", key),
+            _ => return None,
+        };
+        Some(self.scoped_node(keyed_node(crate::a11y::PANEL_GROUP_BASE, (self.panel, kind, key))))
     }
     pub(crate) fn bind_a11y(&mut self, node: NodeId, binding: A11yBinding) {
         if self.declares_a11y() {
@@ -222,17 +234,49 @@ impl PanelContentContext<'_> {
     #[allow(clippy::too_many_arguments)]
     pub fn bind_slider(
         &mut self, id: SliderId, tx: TransformId, track: Rect, vertical: bool,
-        hit_rect: Option<Rect>, numeric: &NumericControl, value: f32,
+        hit_rect: Option<Rect>, readout_rect: Option<Rect>, numeric: &NumericControl, value: f32,
     ) {
         let Some(rect) = hit_rect.filter(|_| self.paint.interactive) else { return };
         let (sy, scroll_id) = (self.paint.scroll_y(), self.paint.active_scroll().map(|s| s.scroll_id));
         let (sr, st) = (rect.translate(0.0, -sy), track.translate(0.0, -sy));
-        self.declare_slider(&id, sr, st, numeric, value);
+        let s_readout = readout_rect.map(|r| r.translate(0.0, -sy));
+        self.declare_slider(&id, sr, st, s_readout, numeric, value);
+        let node = self.scoped_node(slider_node_id(self.panel, &id));
         let part = PanelPart::Slider {
             id, tx, track_offset: st.translate(-sr.x, -sr.y), vertical, numeric: numeric.clone(), value,
         };
+        if matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_)) {
+            self.paint.register_focus_owned(ctk::FocusEntry { node, mount: self.panel_mount, part_key: part.part_key(), scope: ctk::FocusScopeId::ROOT, takes_text: false, takes_space: false }, self.component_key());
+        }
         let cursor = if vertical { CursorIcon::NsResize } else { CursorIcon::EwResize };
         self.push_part_raw_cursor(sr, cursor, scroll_id, part);
+    }
+    pub fn bind_numeric_readout(&mut self, node: NodeId, part: PanelPart, rect: Rect, editing: bool) {
+        self.paint.register_focus_owned(ctk::FocusEntry { node, mount: self.panel_mount, part_key: part.part_key(), scope: ctk::FocusScopeId::ROOT, takes_text: editing, takes_space: false }, self.component_key());
+        self.push_part_cursor(rect, if editing { CursorIcon::Text } else { CursorIcon::NsResize }, part);
+    }
+    pub fn bind_range_handles(
+        &mut self, part: &PanelPart, ids: &[SliderId; 2], numerics: &[NumericControl; 2],
+        values: [f32; 2], layout: ctk::RangeSliderLayout,
+    ) {
+        for (i, handle) in [layout.low_handle, layout.high_handle].into_iter().enumerate() {
+            let id = &ids[i];
+            let node = self.scoped_node(slider_input_node_id(self.panel, id));
+            self.paint.register_focus_owned(ctk::FocusEntry { node, mount: self.panel_mount, part_key: part.part_key(), scope: ctk::FocusScopeId::ROOT, takes_text: false, takes_space: false }, self.component_key());
+            if self.declares_a11y() {
+                let numeric = &numerics[i];
+                let value = values[i];
+                let label = slider_label(id, self.snapshot);
+                let aid = slider_author_ids(id).0;
+                let dy = -self.paint.scroll_y();
+                self.bind_a11y(node, A11yBinding::Slider { id: id.clone(), numeric: numeric.clone(), value });
+                self.declare(None, node, || slider_node(&SliderA11ySpec {
+                    author_id: &aid, label: &label, hit_rect: handle.translate(0.0, dy),
+                    track: Rect::ZERO,
+                    value: f64::from(value), min: numeric.min, max: numeric.max, step: numeric.step,
+                }));
+            }
+        }
     }
     pub fn push_action_hit(&mut self, rect: Rect, key: u64, action: UiAction) -> Option<Rect> {
         self.push_part_cursor(rect, CursorIcon::Pointer, PanelPart::Action { key, action })
@@ -255,7 +299,8 @@ impl PanelContentContext<'_> {
         self.paint.a11y_owned(Some(parent.unwrap_or(self.a11y.parent)), id, self.component_key(), node);
     }
     fn declare_slider(
-        &mut self, id: &SliderId, hit_rect: Rect, track: Rect, numeric: &NumericControl, value: f32,
+        &mut self, id: &SliderId, hit_rect: Rect, track: Rect, readout_rect: Option<Rect>,
+        numeric: &NumericControl, value: f32,
     ) {
         if !self.declares_a11y() { return; }
         let (slider_aid, input_aid) = slider_author_ids(id);
@@ -269,7 +314,13 @@ impl PanelContentContext<'_> {
         if let Some(aid) = input_aid {
             let formatted = resolve_slider_fill_and_text(numeric, value).1;
             let input_id = self.scoped_node(slider_input_node_id(self.panel, id));
-            self.declare(None, input_id, || slider_input_node(aid, &label, formatted, hit_rect));
+            self.declare(None, input_id, || {
+                let mut node = slider_input_node(aid, &label, formatted, readout_rect.unwrap_or(hit_rect));
+                if let Some(r) = readout_rect {
+                    node.set_bounds(ak_rect(r));
+                }
+                node
+            });
         }
         self.declare(None, slider_id, || slider_node(&SliderA11ySpec {
             author_id: &slider_aid, label: &label, hit_rect, track,
@@ -372,7 +423,7 @@ impl PanelContentContext<'_> {
         self.record(ElementKind::Slider, rect, Some(label));
         self.record(ElementKind::TextRun, layout.label_rect, Some(label));
         self.record(ElementKind::TextRun, layout.readout_rect, Some(readout.as_str()));
-        self.bind_slider(id, thumb_tx, layout.track_rect, false, Some(rect), numeric, value);
+        self.bind_slider(id, thumb_tx, layout.track_rect, false, Some(rect), Some(layout.readout_rect), numeric, value);
     }
     pub fn compact_opacity_slider(
         &mut self, id: SliderId, numeric: &NumericControl, base_value: f32, rect: Rect, enabled: bool,
@@ -387,7 +438,7 @@ impl PanelContentContext<'_> {
         }.paint(&mut self.paint, self.theme);
         self.record(ElementKind::Slider, rect, Some(readout_text.as_str()));
         self.record(ElementKind::TextRun, text_r, Some(readout_text.as_str()));
-        self.bind_slider(id, thumb_tx, rect, false, enabled.then_some(rect), numeric, value);
+        self.bind_slider(id, thumb_tx, rect, false, enabled.then_some(rect), None, numeric, value);
     }
     pub fn toolbar_slider(
         &mut self, tile_id: u32, control: ToolbarControl, axis: Axis, rect: Rect, radius: f32,
@@ -415,7 +466,7 @@ impl PanelContentContext<'_> {
         AxisSlider {
             class, readout: compact.as_str(), fill, vertical, rect, radius, thumb_transform: thumb_tx, state,
         }.paint(&mut self.paint, self.theme);
-        self.bind_slider(slider_id, thumb_tx, track_rect, vertical, Some(rect), &numeric, value);
+        self.bind_slider(slider_id, thumb_tx, track_rect, vertical, Some(rect), None, &numeric, value);
         true
     }
 }

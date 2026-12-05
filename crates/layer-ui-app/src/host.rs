@@ -6,7 +6,7 @@ use std::sync::Arc;
 use accesskit::{ActionRequest, NodeId, TreeUpdate};
 use ctk::text_edit::{KEYSYM_ESCAPE, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB};
 use ctk::{
-    ComponentInput, Components, CompositorMotionState, Effect, FocusScopeKind,
+    ComponentInput, Components, CompositorMotionState, Effect,
     ImeCursorState, ImeEvent, InlineTextEditor, Interaction, KeyModifiers, KeyPress,
     KeyedGenerations, LocalHit, MountId, MouseButton, PodDamageTracker, PointerEvent, PointerPhase,
     PointerSource, RoutedHit, ScrollAreaKey, ScrollHitOffset, ScrollInput, SearchDialogState,
@@ -165,6 +165,28 @@ impl HostState {
         }
     }
     pub(crate) fn show_scrollbars(&self) -> bool { !matches!(self.platform, Platform::Ios | Platform::Android) }
+    pub(crate) fn resolved_theme(&self, dark_override: Option<bool>) -> CapyTheme {
+        let (settings_arc, platform, dark) = match &self.snapshot {
+            Some(snap) => (Some(&snap.settings), snap.settings.platform, dark_override.unwrap_or(snap.settings.theme == Theme::Dark)),
+            None => (None, self.platform, dark_override.unwrap_or(true)),
+        };
+        let high_contrast = self.high_contrast_override
+            .unwrap_or_else(|| settings_arc.is_some_and(|s| s.high_contrast));
+        if let Some((cs, cp, cd, chc, theme)) = self.cached_theme.borrow().as_ref()
+            && *cp == platform && *cd == dark && *chc == high_contrast
+            && match (cs, settings_arc) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false }
+        { return *theme; }
+        let theme_enum = if dark { Theme::Dark } else { Theme::Light };
+        let computed = match settings_arc {
+            Some(s) => CapyTheme::from_palette(&s.palette_for(theme_enum), dark),
+            None => CapyTheme::for_theme(&layer_ui::Settings::default(), theme_enum, platform),
+        }
+        .with_high_contrast(high_contrast);
+        *self.cached_theme.borrow_mut() = Some((settings_arc.cloned(), platform, dark, high_contrast, computed));
+        computed
+    }
+
+    fn has_ime_preedit(&self) -> bool { self.command_search.is_composing() || self.panels.has_ime_preedit() }
     pub(crate) fn localizer(&self) -> Arc<Localizer> {
         self.snapshot.as_deref().map(|s| s.settings.localization.clone())
             .unwrap_or_else(|| Localizer::shared(UiLanguage::English))
@@ -253,6 +275,21 @@ impl<'a> CapyEventCtx<'a> {
     pub(crate) fn state(&self) -> &HostState { self.state }
     pub(crate) fn state_mut(&mut self) -> &mut HostState { self.state }
     pub(crate) fn focused(&self) -> Option<NodeId> { self.focused }
+    pub(crate) fn activate_panel_hit(&mut self, hit: LocalHit) -> Option<ctk::Update<AppIntent>> {
+        let rect = self.state.hits.visible_rect(self.scroll_offsets, |h| *h == hit)?;
+        let (_, part) = self.state.parts.panel(hit)?;
+        self.activate_panel_part(hit.mount, &part, rect)
+    }
+    pub(crate) fn activate_panel_part(&mut self, mount: MountId, part: &PanelPart, rect: Rect) -> Option<ctk::Update<AppIntent>> {
+        match part {
+            PanelPart::LocalButton { key } => Some(self.with_panel(mount, |v, ctx| v.event(
+                crate::panels::PanelEvent::Activate { key: *key, hit_rect: rect, ctx }
+            ))),
+            PanelPart::Menu { .. } => crate::panels::menu_part_update(part, rect, mount),
+            other => other.button_action().cloned().map(|action| ctk::Update::intent(AppIntent::Ui(action))),
+        }
+    }
+
     pub(crate) fn now_ns(&self) -> u64 { self.now_ns }
     pub(crate) fn with_panel(
         &mut self, mount: MountId,
@@ -357,11 +394,9 @@ impl WorkspaceHost {
     }
     pub fn last_hover_source(&self) -> Option<PointerSource> { self.state.last_hover_source() }
     pub fn last_hover_modifiers(&self) -> KeyModifiers { self.state.last_hover_modifiers() }
-    pub fn command_search_query(&self) -> &str { &self.state.command_search.query }
-    pub fn set_command_search_query(&mut self, query: String) { self.state.command_search.query = query; }
     pub fn scroll_layer_into_view(&mut self, id: u64) -> bool { self.state.scroll_layer_into_view(id) }
     pub fn host_banner_rect(&self) -> Rect {
-        let style = self.resolved_theme(None).toast_style(CapyToast::Info, SurfaceTone::Opaque);
+        let style = self.state.resolved_theme(None).toast_style(CapyToast::Info, SurfaceTone::Opaque);
         toast_banner_rect(self.state.last_viewport, &style)
     }
     pub fn workspace_close_recovery_open(&self) -> bool { self.state.workspace_close_recovery_open }
@@ -389,10 +424,15 @@ impl WorkspaceHost {
     }
     pub fn active_tooltip_popup(&self) -> Option<&AppPopupModel> { self.state.popups.tooltip() }
     pub fn popup_content_rev(&self, dark: Option<bool>) -> u64 {
-        ctk::hash_key((self.state.popups.content_rev(), self.resolved_theme(dark).colors_fingerprint()))
+        ctk::hash_key((self.state.popups.content_rev(), self.state.resolved_theme(dark).colors_fingerprint()))
     }
     pub fn inline_rename_editor(&self) -> Option<&InlineTextEditor> {
         self.state.panels.inline_rename_editor().map(|(_, e)| e)
+    }
+    pub fn text_input_active(&self) -> bool {
+        self.state.panels.has_text_editor()
+            || (self.components.focused_node() == Some(a11y::COMMAND_SEARCH_NODE_ID)
+                && self.state.snapshot.as_ref().is_some_and(|s| s.command_search.is_some()))
     }
     pub fn is_renaming_layer(&self) -> bool { self.state.panels.inline_rename_editor().is_some() }
     pub fn set_inline_rename_text(&mut self, text: &str) { self.state.panels.set_inline_rename_text(text); }
@@ -413,7 +453,17 @@ impl WorkspaceHost {
     pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
         self.state.sync_scroll_offset(key, offset_y)
     }
-    pub fn ime_state(&mut self) -> ImeCursorState { self.state.panels.ime_state() }
+    pub fn ime_state(&mut self) -> ImeCursorState {
+        let scale = self.state.last_scale;
+        if self.components.focused_node() == Some(a11y::COMMAND_SEARCH_NODE_ID)
+            && let Some(rect) = target_rect(&self.state, TargetQuery::CommandSearch)
+            && let Some(editor) = self.state.command_search.editor_mut()
+        {
+            editor.set_box_rect(rect, scale);
+            return editor.ime_state();
+        }
+        self.state.panels.ime_state()
+    }
     pub fn target_rect(&self, target: TargetQuery) -> Option<Rect> { target_rect(&self.state, target) }
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.state.reduced_motion_override = Some(reduced);
@@ -447,16 +497,13 @@ impl WorkspaceHost {
     }
     pub fn dismiss_top_popup(&mut self) -> bool {
         let changed = self.state.dismiss_top_popup(&mut self.components);
-        if changed && self.state.popups.top_menu().is_none() && self.components.focus().active_scope_kind() == FocusScopeKind::MenuCascade {
-            self.pop_menu_focus_scope(&mut WindowOutcome::default());
-        }
+        if changed { self.reconcile_closed_menu(&mut WindowOutcome::default()); }
         changed
     }
+    pub fn dismiss_toolbar_preview(&mut self, generation: u64) -> bool { self.state.panels.dismiss_toolbar_preview(generation) }
     pub fn dismiss_all_popups(&mut self) -> bool {
-        let changed = self.state.dismiss_all_popups(&mut self.components);
-        if changed && self.components.focus().active_scope_kind() == FocusScopeKind::MenuCascade {
-            self.pop_menu_focus_scope(&mut WindowOutcome::default());
-        }
+        let changed = self.state.dismiss_all_popups(&mut self.components) | self.state.panels.dismiss_toolbar_previews();
+        if changed { self.reconcile_closed_menu(&mut WindowOutcome::default()); }
         changed
     }
     pub fn close_menu_popup(&mut self) -> bool {
@@ -559,7 +606,7 @@ impl WorkspaceHost {
     }
     pub fn has_animating_drawers(&self) -> bool { !self.state.drawer_transitions.is_empty() }
     pub fn tick_timers(&mut self, now_ns: u64) -> UiEventOutcome {
-        let style = self.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
+        let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
         let focused = self.components.focused_node();
         let mut win = dispatch_timers(&mut self.components, &mut self.state, now_ns, &style, |s| {
             CapyEventCtx::new(s, &[], focused, now_ns)
@@ -579,8 +626,8 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
     pub fn control_takes_key(&self, key: &KeyPress) -> bool {
-        self.components.focus().control_takes_key(key) || self.state.panels.has_ime_preedit()
-            || self.state.popups.top_menu().is_some() || self.is_renaming_layer()
+        self.components.focus().control_takes_key(key) || self.state.has_ime_preedit()
+            || self.state.popups.top_menu().is_some() || self.state.panels.has_text_editor()
             || self.state.pending_close_confirm().is_some() || self.state.workspace_close_recovery_open
             || self.state.snapshot.as_ref().is_some_and(|s| s.command_search.is_some())
     }
@@ -592,7 +639,7 @@ impl WorkspaceHost {
             || self.state.bubbles.has_active_interaction() || self.state.panels.has_any_active_interaction()
     }
     pub fn active_direct_gesture(&self) -> Option<DirectGestureBinding> {
-        self.state.workspace.active_direct_gesture(self.state.resolved.as_ref(), &self.state.property_nodes)
+        self.state.workspace.active_direct_gesture(&self.state.property_nodes)
             .or_else(|| self.state.bubbles.active_direct_gesture())
             .or_else(|| self.state.panels.active_direct_gesture())
     }
@@ -615,13 +662,8 @@ impl WorkspaceHost {
         )
     }
 
-    fn pop_menu_focus_scope(&mut self, win: &mut WindowOutcome<AppIntent>) {
-        let (popped, upd) = {
-            let mut ctx = empty_event_ctx(&mut self.state);
-            self.components.pop_focus_scope(&mut ctx, FocusScopeKind::MenuCascade)
-        };
-        if popped { (win.needs_rebuild, win.a11y_changed) = (true, true); }
-        self.state.apply_update(&mut self.components, upd, win);
+    fn reconcile_closed_menu(&mut self, win: &mut WindowOutcome<AppIntent>) {
+        ctk::host::reconcile_closed_menu(&mut self.components, &mut self.state, win, empty_event_ctx);
     }
     pub fn set_slider_value(
         &mut self, id: &SliderId, value: f32, phase: ContactPhase, out: &mut UiEventOutcome,
@@ -637,11 +679,11 @@ impl WorkspaceHost {
         open_app_menu_in(&mut self.components, &mut self.state, menu, anchor, input_ns, None, &mut out)
     }
     pub fn open_tooltip_popup(&mut self, text: String, anchor: Rect, input_ns: u64) -> bool {
-        let style = self.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
+        let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
         !self.has_active_drag() && self.state.popups.open_tooltip(text, anchor, &style, input_ns)
     }
     pub fn build_popup_scene(&self, popup: &AppPopupModel, dark: Option<bool>, s: f32) -> SceneTransaction {
-        self.build_popup_scene_with_theme(popup, &self.resolved_theme(dark), s)
+        self.build_popup_scene_with_theme(popup, &self.state.resolved_theme(dark), s)
     }
     pub fn build_popup_scene_with_theme(
         &self, popup: &AppPopupModel, theme: &CapyTheme, scale: f32,
@@ -664,11 +706,8 @@ impl WorkspaceHost {
     }
     fn activate_popup_item_outcome(&mut self, index: usize) -> WindowOutcome<AppIntent> {
         let opener_mount = self.state.popups.opener().map(|(m, _)| m);
-        let mut win = self.state.activate_popup_item(&mut self.components, index, AppIntent::Ui);
+        let win = self.state.activate_popup_item(&mut self.components, index, AppIntent::Ui);
         self.record_popup_rename_invoker(opener_mount, &win);
-        if win.popup_changed && self.state.popups.top_menu().is_none() {
-            self.pop_menu_focus_scope(&mut win);
-        }
         win
     }
     pub fn popup_scroll(&mut self, pos: [f32; 2], delta_y: f32) -> bool {
@@ -723,9 +762,10 @@ impl WorkspaceHost {
     ) -> UiEventOutcome {
         self.fill_live_scroll_hit_offsets();
         let (max, drag) = (self.state.window_chrome.chrome().maximized, self.has_active_drag());
-        if let Some(pt) = pos && !drag {
+        if let Some(pt) = pos.filter(|_| source.is_none_or(ctk::allows_hover)) && !drag {
             let mut hover_menu_out = WindowOutcome::default();
             if crate::header::hover_switch_app_menu(&mut self.components, &mut self.state, pt, now_ns, &mut hover_menu_out) {
+                let _ = self.state.shell.remember_hover(pos, source, modifiers);
                 return self.finish_outcome(hover_menu_out, now_ns);
             }
         }
@@ -750,44 +790,47 @@ impl WorkspaceHost {
         &mut self, key: &ComponentKey, hit: Option<&RoutedHit<LocalHit, ComponentKey>>,
         rect: Rect, input: ComponentInput<'_>, now_ns: u64,
     ) -> WindowOutcome<AppIntent> {
-        let (before, focused) = (self.state.epochs, self.components.focused_node());
-        let mut win = dispatch_component_input(
-            &mut self.components, &mut self.state, key, hit, rect, input,
-            |s| CapyEventCtx::new(s, &[], focused, now_ns),
-        );
-        if self.state.epochs.popup != before.popup {
-            (win.popup_changed, win.a11y_changed, win.cursor_changed) = (true, true, true);
-        }
-        if self.state.epochs.a11y != before.a11y { win.a11y_changed = true; }
-        win
+        let focused = self.components.focused_node();
+        dispatch_component_input(&mut self.components, &mut self.state, key, hit, rect, input, &self.scroll_offsets,
+            |s, sc| CapyEventCtx::new(s, sc, focused, now_ns))
     }
 
     pub fn key_event(&mut self, key: &KeyPress, now_ns: u64) -> UiEventOutcome {
-        let has_preedit = self.state.panels.has_ime_preedit();
+        let has_preedit = self.state.has_ime_preedit();
         self.components.focus_mut().set_ime_composing(has_preedit);
         if has_preedit && let Some(owner) = self.components.focused_owner() {
             let win = self.dispatch_input(&owner, None, Rect::ZERO, ComponentInput::Key(key), now_ns);
-            self.components.focus_mut().set_ime_composing(self.state.panels.has_ime_preedit());
+            self.components.focus_mut().set_ime_composing(self.state.has_ime_preedit());
             if win.consumed { return self.finish_outcome(win, now_ns); }
         }
         let opener_mount = self.state.popups.opener().map(|(m, _)| m);
-        let had_menu = self.state.popups.top_menu().is_some();
-        let mut popups =
-            self.dispatch_input(&ComponentKey::Popups, None, Rect::ZERO, ComponentInput::Key(key), now_ns);
+        let popups = self.dispatch_input(&ComponentKey::Popups, None, Rect::ZERO, ComponentInput::Key(key), now_ns);
         if popups.consumed {
             self.record_popup_rename_invoker(opener_mount, &popups);
-            if had_menu && self.state.popups.top_menu().is_none() {
-                self.components.clear_hover_for(&ComponentKey::Popups);
-                self.state.set_hovered_cursor(None);
-                self.pop_menu_focus_scope(&mut popups);
-            }
             let mut out = self.finish_outcome(popups, now_ns);
             if !out.ops.is_empty() { (out.needs_rebuild, out.a11y_changed) = (true, true); }
             return out;
         }
-        if let Some(owner) = self.components.focused_owner() {
+        if key.keysym == KEYSYM_ESCAPE && self.components.has_capture() {
+            let mut win = WindowOutcome { consumed: true, ..Default::default() };
+            let focused = self.components.focused_node();
+            ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut win, |s| {
+                CapyEventCtx::new(s, &[], focused, now_ns)
+            });
+            return self.finish_outcome(win, now_ns);
+        }
+        if key.keysym == KEYSYM_ESCAPE && self.state.panels.dismiss_toolbar_previews() {
+            return UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() };
+        }
+        if let Some(cap_owner) = self.components.captured_owner()
+            && Some(cap_owner) != self.components.focused_owner()
+        {
+            let win = self.dispatch_input(&cap_owner, None, Rect::ZERO, ComponentInput::Key(key), now_ns);
+            if win.consumed { return self.finish_outcome(win, now_ns); }
+        }
+        if let Some(owner) = self.components.focused_owner().filter(|o| !has_preedit && *o != ComponentKey::Popups) {
             let win = self.dispatch_input(&owner, None, Rect::ZERO, ComponentInput::Key(key), now_ns);
-            self.components.focus_mut().set_ime_composing(self.state.panels.has_ime_preedit());
+            self.components.focus_mut().set_ime_composing(self.state.has_ime_preedit());
             if win.consumed { return self.finish_outcome(win, now_ns); }
         }
         if key.keysym == KEYSYM_ESCAPE
@@ -799,6 +842,17 @@ impl WorkspaceHost {
             };
         }
         let plain = !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo;
+        if crate::panels::activation_key(key)
+            && let Some(entry) = self.components.focus().focused_entry().copied().filter(|e| !e.takes_text)
+        {
+            self.fill_live_scroll_hit_offsets();
+            let mut ctx = CapyEventCtx::new(&mut self.state, &self.scroll_offsets, Some(entry.node), now_ns);
+            if let Some(update) = ctx.activate_panel_hit(LocalHit::probe(entry.mount, entry.part_key)) {
+                let mut win = WindowOutcome::default();
+                self.state.apply_update(&mut self.components, update, &mut win);
+                return self.finish_outcome(win, now_ns);
+            }
+        }
         if plain && matches!(key.keysym, KEYSYM_TAB | KEYSYM_ISO_LEFT_TAB) {
             let back = key.modifiers.shift || key.keysym == KEYSYM_ISO_LEFT_TAB;
             let (next, upd) = {
@@ -837,7 +891,7 @@ impl WorkspaceHost {
     pub fn ime_event(&mut self, ime: &ImeEvent, now_ns: u64) -> UiEventOutcome {
         let Some(owner) = self.components.focused_owner() else { return UiEventOutcome::default() };
         let win = self.dispatch_input(&owner, None, Rect::ZERO, ComponentInput::Ime(ime), now_ns);
-        self.components.focus_mut().set_ime_composing(self.state.panels.has_ime_preedit());
+        self.components.focus_mut().set_ime_composing(self.state.has_ime_preedit());
         self.finish_outcome(win, now_ns)
     }
     pub fn build_accessibility_tree(&self) -> TreeUpdate {
@@ -845,29 +899,20 @@ impl WorkspaceHost {
         self.components.build_accessibility(&CapyCtx::a11y_read(&self.state), tree, root)
     }
     pub fn apply_accessibility_action(&mut self, req: ActionRequest, now_ns: u64) -> UiEventOutcome {
-        let (before_ep, focused) = (self.state.epochs, self.components.focused_node());
         let opener_mount = self.state.popups.opener().map(|(m, _)| m);
-        let had_menu = self.state.popups.top_menu().is_some();
-        let mut win = dispatch_accessibility_action(
-            &mut self.components, &mut self.state, &req, |s| CapyEventCtx::new(s, &[], focused, now_ns),
+        let focused = self.components.focused_node();
+        self.fill_live_scroll_hit_offsets();
+        let win = dispatch_accessibility_action(
+            &mut self.components, &mut self.state, &req, &self.scroll_offsets,
+            |s, offsets| CapyEventCtx::new(s, offsets, focused, now_ns),
         );
         self.record_popup_rename_invoker(opener_mount, &win);
-        if had_menu && self.state.popups.top_menu().is_none() {
-            self.components.clear_hover_for(&ComponentKey::Popups);
-            self.state.set_hovered_cursor(None);
-            self.pop_menu_focus_scope(&mut win);
-        }
-        if self.state.epochs.popup != before_ep.popup { (win.popup_changed, win.cursor_changed) = (true, true); }
-        if self.state.epochs.a11y != before_ep.a11y || win.popup_changed || win.has_intents() {
-            win.a11y_changed = true;
-        }
-        let focus_rebuilds = win.last_focus().is_some_and(|n| {
-            self.components.render_owner_of(n).is_some_and(|o| self.components.owner_uses_interaction(&o))
-        });
-        if win.has_intents() || focus_rebuilds { win.needs_rebuild = true; }
         self.finish_outcome(win, now_ns)
     }
     pub fn scroll_event(&mut self, pos: [f32; 2], delta: [f32; 2], now_ns: u64) -> UiEventOutcome {
+        self.scroll_event_with_modifiers(pos, delta, KeyModifiers::default(), now_ns)
+    }
+    pub fn scroll_event_with_modifiers(&mut self, pos: [f32; 2], delta: [f32; 2], modifiers: KeyModifiers, now_ns: u64) -> UiEventOutcome {
         self.fill_live_scroll_hit_offsets();
         if let Some((_, _, hit, _)) = self.state.hits.hit_test_owned_scrolled(pos, &self.scroll_offsets) {
             let part = self.state.parts.workspace(*hit);
@@ -891,10 +936,32 @@ impl WorkspaceHost {
                     ops: vec![AppOutputOp::Ui(UiAction::MeasureColumnScroll { column: c.id, offset })], ..Default::default() };
             }
         }
+        if let Some((_, owner @ ComponentKey::Panel(_, _), hit, rect)) =
+            self.state.hits.hit_test_owned_scrolled(pos, &self.scroll_offsets)
+        {
+            let hit = *hit;
+            let numeric = self.state.parts.with_panel(hit, |_, part| {
+                matches!(
+                    part,
+                    PanelPart::NumericReadout { .. }
+                        | PanelPart::NumericDial { .. }
+                        | PanelPart::Slider { .. }
+                )
+            }).unwrap_or(false);
+            if numeric {
+                let (routed, scroll) = (RoutedHit { owner, target: hit }, ScrollInput::new(pos, delta, now_ns).with_modifiers(modifiers));
+                let before = self.state.panels.state_revision(hit.mount);
+                let mut win = self.dispatch_input(&owner, Some(&routed), rect, ComponentInput::Scroll(&scroll), now_ns);
+                if win.consumed {
+                    if self.state.panels.state_revision(hit.mount) != before { win.needs_rebuild = true; }
+                    return self.finish_outcome(win, now_ns);
+                }
+            }
+        }
         let Some((owner @ ComponentKey::Panel(_, _), hit, _, _, _, _, rect)) =
             hit_test_scroll(&self.state.hits, &self.state.parts, pos)
         else { return UiEventOutcome::default() };
-        let (routed, scroll) = (RoutedHit { owner, target: hit }, ScrollInput::new(pos, delta, now_ns));
+        let (routed, scroll) = (RoutedHit { owner, target: hit }, ScrollInput::new(pos, delta, now_ns).with_modifiers(modifiers));
         let before = self.state.panels.state_revision(hit.mount);
         let mut win = self.dispatch_input(&owner, Some(&routed), rect, ComponentInput::Scroll(&scroll), now_ns);
         if self.state.panels.state_revision(hit.mount) != before { win.needs_rebuild = true; }
@@ -912,7 +979,25 @@ impl WorkspaceHost {
             self.state.canvas_bar_reveal = current.filter(|p| p.layout.is_none() && p.hold.is_multiple_of(2))
                 .map(|p| (p.context, p.hold, now_ns.saturating_add(u64::from(layer_ui::CANVAS_BAR_REAPPEAR_MS) * 1_000_000)));
         }
-        scene::update_snapshot(&mut self.state, &mut self.components, next, now_ns)
+        let mut toolbar_changed = false;
+        if self.state.snapshot.as_ref().is_some_and(|prev| prev.brush.toolbar_context != next.brush.toolbar_context) {
+            if matches!(self.components.captured_owner(), Some(ComponentKey::Panel(_, Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_))))
+                && self.state.panels.has_toolbar_brush_contact()
+            {
+                let mut canceled = WindowOutcome::default();
+                let focused = self.components.focused_node();
+                ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut canceled,
+                    |state| CapyEventCtx::new(state, &[], focused, now_ns));
+                if canceled.glass_changed { self.state.generations.bump_glass(); }
+                toolbar_changed |= canceled.needs_rebuild;
+                self.captured_input_seq = None;
+                self.prune_submitted_inputs();
+            }
+            let (changed, transforms) = self.state.panels.invalidate_toolbar_brush_context();
+            for tx in transforms { self.state.motion.clear_local_offset(tx); }
+            toolbar_changed |= changed;
+        }
+        scene::update_snapshot(&mut self.state, &mut self.components, next, now_ns) | toolbar_changed
     }
     pub fn pointer_event(
         &mut self, phase: ContactPhase, btn: PointerButton, pos: [f32; 2], vp: [f32; 2], now_ns: u64,
@@ -1007,11 +1092,16 @@ impl WorkspaceHost {
     }
 
     fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
-        if self.state.popups.top_menu().is_none() && self.components.focus().active_scope_kind() == FocusScopeKind::MenuCascade {
-            self.pop_menu_focus_scope(&mut win);
-        }
+        self.reconcile_closed_menu(&mut win);
         let mut out = UiEventOutcome::default();
         self.merge_outcome(win, now_ns, &mut out);
+        if out.ime_changed {
+            let text_active = self.state.panels.has_text_editor();
+            if !text_active && self.components.focused_node() == Some(a11y::DRAWING_CANVAS_NODE_ID) {
+                self.components.focus_mut().set_focused_takes_text(false);
+            }
+            self.components.focus_mut().set_ime_composing(self.state.has_ime_preedit());
+        }
         out
     }
     fn merge_outcome(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64, out: &mut UiEventOutcome) {
@@ -1077,42 +1167,30 @@ impl WorkspaceHost {
         }
     }
 
-    fn resolved_theme(&self, dark_override: Option<bool>) -> CapyTheme {
-        let (settings_arc, platform, dark) = match &self.state.snapshot {
-            Some(snap) => (Some(&snap.settings), snap.settings.platform, dark_override.unwrap_or(snap.settings.theme == Theme::Dark)),
-            None => (None, self.state.platform, dark_override.unwrap_or(true)),
-        };
-        let high_contrast = self.state.high_contrast_override
-            .unwrap_or_else(|| settings_arc.is_some_and(|s| s.high_contrast));
-        if let Some((cs, cp, cd, chc, theme)) = self.state.cached_theme.borrow().as_ref()
-            && *cp == platform && *cd == dark && *chc == high_contrast
-            && match (cs, settings_arc) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false }
-        { return *theme; }
-        let theme_enum = if dark { Theme::Dark } else { Theme::Light };
-        let computed = match settings_arc {
-            Some(s) => CapyTheme::from_palette(&s.palette_for(theme_enum), dark),
-            None => CapyTheme::for_theme(&layer_ui::Settings::default(), theme_enum, platform),
-        }
-        .with_high_contrast(high_contrast);
-        *self.state.cached_theme.borrow_mut() = Some((settings_arc.cloned(), platform, dark, high_contrast, computed));
-        computed
-    }
-
     pub fn build_scene(&mut self, vp: [f32; 2], sc: f32, dark: Option<bool>, now_ns: u64) -> BuiltScene {
-        self.build_scene_with_theme(vp, sc, self.resolved_theme(dark), now_ns)
+        self.build_scene_with_theme(vp, sc, self.state.resolved_theme(dark), now_ns)
+    }
+    fn rehit_hover_cursor_after_scene(&mut self) {
+        if self.state.shell.can_rehit_hover_cursor() && !self.has_active_drag() {
+            self.fill_live_scroll_hit_offsets();
+            self.state.shell.rehit_hover_cursor(&self.scroll_offsets);
+        }
     }
     pub fn build_scene_with_theme(&mut self, vp: [f32; 2], sc: f32, theme: CapyTheme, now_ns: u64) -> BuiltScene {
-        scene::build_scene_inner(
+        let built = scene::build_scene_inner(
             &mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, None,
-        )
+        );
+        self.rehit_hover_cursor_after_scene();
+        built
     }
     pub fn build_scene_with_inventory(
         &mut self, vp: [f32; 2], sc: f32, dark: Option<bool>, now_ns: u64,
     ) -> (BuiltScene, WorkspaceInventory) {
-        let (theme, mut inv) = (self.resolved_theme(dark), WorkspaceInventory::new(vp, sc, [0.0; 4]));
+        let (theme, mut inv) = (self.state.resolved_theme(dark), WorkspaceInventory::new(vp, sc, [0.0; 4]));
         let built = scene::build_scene_inner(
             &mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, Some(&mut inv),
         );
+        self.rehit_hover_cursor_after_scene();
         (built, inv)
     }
 

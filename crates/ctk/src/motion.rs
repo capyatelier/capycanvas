@@ -9,9 +9,34 @@ use crate::widget::scrollbar::ScrollAreaKey;
 use crate::widget::slider::slider_thumb_offset;
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum DirectTransforms {
+    One(TransformId),
+    Many(std::sync::Arc<[TransformId]>),
+}
+
+impl DirectTransforms {
+    pub fn from_ids(mut ids: impl Iterator<Item = TransformId>) -> Option<Self> {
+        let first = ids.next()?;
+        Some(match ids.next() {
+            None => Self::One(first),
+            Some(second) => Self::Many([first, second].into_iter().chain(ids).collect()),
+        })
+    }
+}
+
+impl AsRef<[TransformId]> for DirectTransforms {
+    fn as_ref(&self) -> &[TransformId] {
+        match self {
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum DirectGestureBinding {
     Translate {
-        transforms: Vec<TransformId>,
+        transforms: DirectTransforms,
         origin: [f32; 2],
         base_offset: [f32; 2],
         axis_mask: [f32; 2],
@@ -34,11 +59,11 @@ pub enum DirectGestureBinding {
 }
 
 impl DirectGestureBinding {
-    pub fn translate(transforms: Vec<TransformId>, origin: [f32; 2], base_offset: [f32; 2], axis_mask: [f32; 2], clamp: f32) -> Self {
+    pub fn translate(transforms: DirectTransforms, origin: [f32; 2], base_offset: [f32; 2], axis_mask: [f32; 2], clamp: f32) -> Self {
         Self::Translate { transforms, origin, base_offset, axis_mask, clamp_min: [-clamp, -clamp], clamp_max: [clamp, clamp] }
     }
 
-    pub fn evaluate(&self, pos: [f32; 2]) -> Option<Vec<(TransformId, [f32; 2])>> {
+    pub fn evaluate(&self, pos: [f32; 2]) -> Option<(&[TransformId], [f32; 2])> {
         match self {
             Self::Translate {
                 transforms,
@@ -48,13 +73,11 @@ impl DirectGestureBinding {
                 clamp_min,
                 clamp_max,
             } => {
-                if transforms.is_empty() {
-                    return None;
-                }
+                if transforms.as_ref().is_empty() { return None; }
                 let dx = ((pos[0] - origin[0]) * axis_mask[0]).clamp(clamp_min[0], clamp_max[0]);
                 let dy = ((pos[1] - origin[1]) * axis_mask[1]).clamp(clamp_min[1], clamp_max[1]);
                 let offset = [base_offset[0] + dx, base_offset[1] + dy];
-                Some(transforms.iter().map(|&id| (id, offset)).collect())
+                Some((transforms.as_ref(), offset))
             }
             Self::Scroll {
                 transform_id,
@@ -69,7 +92,7 @@ impl DirectGestureBinding {
                     return None;
                 }
                 let next_y = (*start_offset_y + dy).clamp(0.0, (*max_scroll_y).max(0.0));
-                Some(vec![(*transform_id, [0.0, -next_y])])
+                Some((std::slice::from_ref(transform_id), [0.0, -next_y]))
             }
             Self::SliderThumb {
                 transform_id,
@@ -78,7 +101,7 @@ impl DirectGestureBinding {
             } => {
                 let frac = slider_fraction(*track, *vertical, pos);
                 let offset = slider_thumb_offset(*track, *vertical, frac);
-                Some(vec![(*transform_id, offset)])
+                Some((std::slice::from_ref(transform_id), offset))
             }
         }
     }

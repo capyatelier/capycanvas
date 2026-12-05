@@ -91,7 +91,7 @@ fn resize_edge_cursor(edge: ResizeEdge) -> CursorIcon {
 
 #[derive(Clone, Debug)]
 enum WorkspaceDragKind {
-    Divider { id: u32, optimistic_layout: Box<DockLayout> },
+    Divider { id: u32, optimistic_layout: Box<DockLayout>, direct: Option<(ctk::DirectTransforms, [f32; 2])> },
     WorkspaceItem {
         item: DockItem, group_id: Option<u32>, move_group: bool,
         pending_tab: Option<(Arc<[TabHit]>, Bounds)>,
@@ -110,7 +110,7 @@ impl WorkspaceDragKind {
     }
     fn update_layout(&mut self, pos: [f32; 2], delta: [f32; 2], viewport: [f32; 2]) {
         match self {
-            Self::Divider { id, optimistic_layout } => { let _ = optimistic_layout.resize_workspace(*id, pos, viewport); }
+            Self::Divider { id, optimistic_layout, .. } => { let _ = optimistic_layout.resize_workspace(*id, pos, viewport); }
             Self::FloatingResize { group, edge, start_bounds, optimistic_layout } => {
                 let _ = optimistic_layout.resize_floating(*group, *edge, *start_bounds, delta, viewport);
             }
@@ -288,7 +288,10 @@ impl WorkspaceController {
                 )
         })
     }
-    pub(crate) fn sync_drag_transform(&mut self, property_nodes: &ScenePropertyNodes) {
+    pub(crate) fn sync_drag_transform(&mut self, resolved: Option<&ResolvedLayout>, property_nodes: &ScenePropertyNodes) {
+        if let Some(d) = self.drag.as_mut() && let WorkspaceDragKind::Divider { id, direct, .. } = &mut d.kind {
+            sync_divider_transforms(*id, resolved, property_nodes, direct);
+        }
         if let Some(d) = self.drag.as_mut()
             && let WorkspaceDragKind::WorkspaceItem { group_id: Some(gid), move_group: true, .. } = d.kind
         {
@@ -307,7 +310,7 @@ impl WorkspaceController {
     }
 
     pub fn active_direct_gesture(
-        &self, resolved: Option<&ResolvedLayout>, property_nodes: &ScenePropertyNodes,
+        &self, property_nodes: &ScenePropertyNodes,
     ) -> Option<DirectGestureBinding> {
         use ResizeEdge as E;
         let drag = self.drag.as_ref().filter(|d| !d.is_released())?;
@@ -316,28 +319,9 @@ impl WorkspaceController {
         );
         match &drag.kind {
             WorkspaceDragKind::WorkspaceItem { .. } => drag.direct_gesture([0.0, 0.0]),
-            WorkspaceDragKind::Divider { id, .. } => {
-                let resolved = resolved?;
-                let div = resolved.dividers.iter().find(|d| d.id == *id)?;
-                let (mut txs, db, tol) = (Vec::new(), div.bounds, POLICY_DIVIDER_OVERLAP_TOLERANCE);
-                let collect = |out: &mut Vec<TransformId>, edge: f32,
-                               g_edge: fn(&Bounds) -> f32, horiz: bool| {
-                    for g in &resolved.groups {
-                        let (a0, al, b0, bl) = if horiz {
-                            (g.bounds.y, g.bounds.height, db.y, db.height)
-                        } else { (g.bounds.x, g.bounds.width, db.x, db.width) };
-                        if a0 < b0 + bl + tol && a0 + al > b0 - tol
-                            && (g_edge(&g.bounds) - edge).abs() <= POLICY_DIVIDER_EDGE_TOLERANCE
-                            && let Some(tx) = property_nodes.transform(&PropertyTarget::Group(g.id))
-                        { out.push(tx); }
-                    }
-                };
-                let mask = if div.axis == Axis::Horizontal {
-                    collect(&mut txs, db.x + db.width, |g| g.x, true);
-                    if txs.is_empty() { collect(&mut txs, db.x, |g| g.x + g.width, true); }
-                    [1.0, 0.0]
-                } else { collect(&mut txs, db.y + db.height, |g| g.y, false); [0.0, 1.0] };
-                (!txs.is_empty()).then(|| bind(txs, mask))
+            WorkspaceDragKind::Divider { direct, .. } => {
+                let (targets, mask) = direct.as_ref()?;
+                Some(bind(targets.clone(), *mask))
             }
             WorkspaceDragKind::FloatingResize { group, edge, .. } => {
                 let tx = property_nodes.transform(&PropertyTarget::Group(*group))?;
@@ -345,7 +329,7 @@ impl WorkspaceController {
                     E::Left | E::BottomLeft => [1.0, 0.0], E::Top | E::TopRight => [0.0, 1.0],
                     E::TopLeft => [1.0, 1.0], _ => return None,
                 };
-                Some(bind(vec![tx], mask))
+                Some(bind(ctk::DirectTransforms::One(tx), mask))
             }
         }
     }
@@ -394,7 +378,9 @@ impl WorkspaceController {
                     if let Some(res) = state.resolved.as_ref() {
                         for g in &res.groups { state.shell.glass.mark_moving(GlassSurfaceId::Group(g.id)); }
                     }
-                    let kind = D::Divider { id, optimistic_layout: Box::new(opt) };
+                    let mut direct = None;
+                    sync_divider_transforms(id, state.resolved.as_ref(), &state.property_nodes, &mut direct);
+                    let kind = D::Divider { id, optimistic_layout: Box::new(opt), direct };
                     Update::intent(start_drag(state, kind, None)).with_capture()
                 }
                 Some(P::GroupGrip { group, transform_id, .. }) => {
@@ -521,6 +507,34 @@ impl WorkspaceController {
         Update::intent(drag.kind.action(ContactPhase::Cancel, event, &self.tab_strips))
             .with_release().with_clear_override_opt(drag.transform_id)
     }
+}
+
+fn sync_divider_transforms(
+    id: u32, resolved: Option<&ResolvedLayout>, properties: &ScenePropertyNodes,
+    direct: &mut Option<(ctk::DirectTransforms, [f32; 2])>,
+) {
+    let Some((layout, divider)) = resolved.and_then(|r| Some((r, r.dividers.iter().find(|d| d.id == id)?))) else {
+        *direct = None;
+        return;
+    };
+    let db = divider.bounds;
+    let horizontal = divider.axis == Axis::Horizontal;
+    let neighbors = |far_edge: bool| layout.groups.iter().filter_map(move |group| {
+        let b = group.bounds;
+        let (start, end, from, to, edge, divider_edge) = if horizontal {
+            (b.y, b.y + b.height, db.y, db.y + db.height,
+                if far_edge { b.x } else { b.x + b.width }, if far_edge { db.x + db.width } else { db.x })
+        } else {
+            (b.x, b.x + b.width, db.x, db.x + db.width, b.y, db.y + db.height)
+        };
+        (start < to + POLICY_DIVIDER_OVERLAP_TOLERANCE && from < end + POLICY_DIVIDER_OVERLAP_TOLERANCE
+            && (edge - divider_edge).abs() <= POLICY_DIVIDER_EDGE_TOLERANCE)
+            .then(|| properties.transform(&PropertyTarget::Group(group.id))).flatten()
+    });
+    let ids = neighbors(!horizontal || neighbors(true).next().is_some());
+    let mask = if horizontal { [1.0, 0.0] } else { [0.0, 1.0] };
+    if direct.as_ref().is_some_and(|(old, axes)| *axes == mask && ids.clone().eq(old.as_ref().iter().copied())) { return; }
+    *direct = ctk::DirectTransforms::from_ids(ids).map(|targets| (targets, mask));
 }
 
 fn is_optimistic_group_drag(drag: &OptimisticDrag<WorkspaceDragKind>, group_id: u32) -> bool {
@@ -1297,6 +1311,33 @@ mod tests {
         assert_eq!(host.target_rect(TargetQuery::Tab(p1)), Some(r1), "reorder decisions keep frozen native slots");
         let cancel = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, end, vp, 310_000_000);
         for a in cancel.actions() { session.dispatch(a).unwrap(); }
+    }
+
+    #[test]
+    fn mounted_divider_reuses_compositor_targets_across_motion_and_layout() {
+        let viewport = [1600.0, 1000.0];
+        let mut session = make_session();
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap(&mut session, None, 1), 0);
+        host.build_scene(viewport, 1.0, Some(true), 0);
+        let edge = host.target_rect(TargetQuery::RightColumnEdge).unwrap();
+        let start = [edge.x + edge.width * 0.5, edge.y + edge.height * 0.5];
+        let targets = |host: &WorkspaceHost| match host.active_direct_gesture() {
+            Some(ctk::DirectGestureBinding::Translate { transforms: ctk::DirectTransforms::Many(ids), .. }) => ids,
+            other => panic!("expected the shared divider targets, got {other:?}"),
+        };
+        assert!(host.touch_event(9, ContactPhase::Down, start, viewport, 1).consumed);
+        let initial = targets(&host);
+        assert!(initial.len() >= 2);
+        for step in 1..4 {
+            let position = [start[0] - 10.0 * step as f32, start[1]];
+            assert!(host.touch_event(9, ContactPhase::Move, position, viewport, step * 2).needs_rebuild);
+            assert!(Arc::ptr_eq(&initial, &targets(&host)));
+            host.build_scene(viewport, 1.0, Some(true), step * 2 + 1);
+            assert!(Arc::ptr_eq(&initial, &targets(&host)));
+        }
+        host.touch_event(9, ContactPhase::Up, [start[0] - 30.0, start[1]], viewport, 10);
+        assert!(host.active_direct_gesture().is_none());
     }
 
     #[test]
