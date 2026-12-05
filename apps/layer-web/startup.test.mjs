@@ -187,7 +187,7 @@ async function checkWorkspaceStartupFailure({call,evaluate,wait,settle},baseUrl)
       });
       for(const name of ['compile','compileStreaming']){const compile=WebAssembly[name];WebAssembly[name]=async function(...args){const module=await compile.apply(this,args);await installed;return module;};}
       const create=GPUDevice.prototype.createComputePipelineAsync;
-      GPUDevice.prototype.createComputePipelineAsync=function(descriptor){const pipeline=create.call(this,descriptor);if(failure.held||!/^dry material compute_(?:coverage|color) operation=[0-9]+ contact=0x[0-9a-f]+ blend=[0-9]+$/.test(descriptor.label))return pipeline;failure.held=true;return pipeline.then(value=>new Promise(resolve=>{failure.release=()=>resolve(value);}));};
+      GPUDevice.prototype.createComputePipelineAsync=function(descriptor){const pipeline=create.call(this,descriptor);if(failure.held||!/^dry material compute_(?:coverage|color) operation=[0-9]+ contact=0x[0-9a-f]+ blended=(?:true|false)$/.test(descriptor.label))return pipeline;failure.held=true;return pipeline.then(value=>new Promise(resolve=>{failure.release=()=>resolve(value);}));};
     `});
     try {
       await activateForReload(call);
@@ -261,7 +261,7 @@ export async function checkStagedStartup({ call, evaluate, settle, canvasPixels 
         p.pipelines.push({method:name,label:descriptor.label,time:performance.now(),canvas:times?.canvas,brush:times?.brush});
         let hold;
         const stage=descriptor.compute;
-        if(['compute_coverage','compute_color'].includes(stage?.entryPoint)&&/^dry material compute_(?:coverage|color) operation=[0-9]+ contact=0x[0-9a-f]+ blend=[0-9]+$/.test(descriptor.label)&&(p.contactGate||times?.brush==null)&&!p.requiredReleased){p.required=true;hold='required'}
+        if(['compute_coverage','compute_color'].includes(stage?.entryPoint)&&/^dry material compute_(?:coverage|color) operation=[0-9]+ contact=0x[0-9a-f]+ blended=(?:true|false)$/.test(descriptor.label)&&(p.contactGate||times?.brush==null)&&!p.requiredReleased){p.required=true;hold='required'}
         if(hold&&name.endsWith('Async')) return original.call(this,descriptor).then(pipeline=>{
           if(hold==='required'&&p.requiredReleased)return pipeline;
           return new Promise(resolve=>{
