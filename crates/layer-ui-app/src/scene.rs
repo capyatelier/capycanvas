@@ -378,7 +378,7 @@ pub(crate) fn update_snapshot(
     }
 
     let previous = state.snapshot.replace(next);
-    let refreshed = !stale && crate::overlays::refresh_active_menu(state, previous.as_deref());
+    let refreshed = !stale && crate::overlays::refresh_active_menu(state, previous.as_deref(), None);
     snap_changed || reconciled || panels_rec || stale || refreshed
 }
 
@@ -416,6 +416,9 @@ pub(crate) fn build_scene_inner(
     let zen_effect = assembly.effects.push(Some(EffectId::ROOT), zen_opacity);
     damage.begin_frame();
 
+    if state.popups.open_menu_key().is_some() && state.layout.theme.as_ref() != Some(&theme) {
+        crate::overlays::refresh_active_menu(state, None, Some(&theme));
+    }
     let (dark, colors_fp) = (theme.palette.dark, theme.colors_fingerprint());
     components.sync_transition_theme(colors_fp);
     let edge_move = snapshot.as_deref().and_then(|s| state.workspace.advance_edge(now_ns, viewport, &s.layout_input, &state.layout.tabs));
@@ -580,6 +583,7 @@ pub(crate) fn build_scene_inner(
         }
     }
     state.layout = Arc::new(crate::host::LayoutTree {
+        theme: Some(theme),
         hits: Arc::new(hits), parts, tabs, bridges, drawers, resolved: resolved_owned,
         header_geometry: header_geom, optimistic_layout: opt_layout.map(Arc::new), snapshot: state.snapshot.clone(),
         maximized: chrome.maximized, zen_hidden, scale, viewport,

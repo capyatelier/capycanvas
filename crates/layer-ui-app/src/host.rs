@@ -67,6 +67,7 @@ pub struct BuiltScene {
 
 #[derive(Clone, Default)]
 pub(crate) struct LayoutTree {
+    pub(crate) theme: Option<CapyTheme>,
     pub(crate) hits: Arc<SceneHits>,
     pub(crate) parts: ScenePartTables,
     pub(crate) tabs: Arc<layer_ui_kit::components::dock::DockTabSnapshot>,
@@ -161,6 +162,9 @@ impl HostState {
         }
     }
     pub(crate) fn show_scrollbars(&self) -> bool { !matches!(self.platform, Platform::Ios | Platform::Android) }
+    pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {
+        self.layout.theme.unwrap_or_else(|| self.resolved_theme(dark))
+    }
     pub(crate) fn resolved_theme(&self, dark_override: Option<bool>) -> CapyTheme {
         let (settings_arc, platform, dark) = match &self.snapshot {
             Some(snap) => (Some(&snap.settings), snap.settings.platform, dark_override.unwrap_or(snap.settings.theme == Theme::Dark)),
@@ -442,7 +446,7 @@ impl WorkspaceHost {
     #[cfg(test)]
     pub(crate) fn active_tooltip_popup(&self) -> Option<&AppPopupModel> { self.state.popups.tooltip() }
     pub fn popup_surface(&self, slot: ctk::PopupSlot, dark: Option<bool>, scale: f32) -> Option<ctk::PopupSurfaceSpec> {
-        self.state.popups.surface_spec(slot, scale, || self.state.resolved_theme(dark).colors_fingerprint())
+        self.state.popups.surface_spec(slot, scale, || self.state.frame_theme(dark).colors_fingerprint())
     }
     pub fn layer_rename_text(&self) -> Option<String> { self.state.panels.inline_rename_editor().map(|(_, editor)| editor.display_text()) }
     fn search_input_focused(&self) -> bool {
@@ -714,10 +718,8 @@ impl WorkspaceHost {
         open_menu(&mut self.components, &mut self.state, MenuSource::Published(AppPopupKey::Application(menu)), anchor, input_ns, None, &mut out)
     }
     pub fn popup_scene(&self, slot: ctk::PopupSlot, dark: Option<bool>, scale: f32) -> Option<SceneTransaction> {
-        self.popup_scene_with_theme(slot, &self.state.resolved_theme(dark), scale)
-    }
-    pub(crate) fn popup_scene_with_theme(&self, slot: ctk::PopupSlot, theme: &CapyTheme, scale: f32) -> Option<SceneTransaction> {
-        self.state.popups.surface_scene(slot, self.state.popups.open_menu_key().map(AppPopupKey::menu_class).unwrap_or_default(), scale, theme)
+        let theme = self.state.frame_theme(dark);
+        self.state.popups.surface_scene(slot, self.state.popups.open_menu_key().map(AppPopupKey::menu_class).unwrap_or_default(), scale, &theme)
     }
     pub fn popup_pointer_motion(&mut self, pos: [f32; 2]) -> bool {
         self.state.shell.popup_pointer_motion(pos)

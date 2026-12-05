@@ -1922,6 +1922,34 @@ impl UiRenderer {
                     );
                 }
 
+                DrawCmd::Popover { outline, background_clip, fill, border_color, border_width, transform, clip, effect } => {
+                    let opacity = tx.effects.effective_opacity(*effect);
+                    if opacity <= 0. { continue; }
+                    let pixels = |rect| tx.transforms.transform_rect(*transform, rect).scale(scale);
+                    let body = pixels(outline.rect);
+                    let bounds = pixels(outline.bounds());
+                    let Some((clip_rect, clip_radii, px)) = self.prepare_item_clip(cmd_idx, *clip, bounds, bounds.expand(1.), target_extent, damage_cull) else { continue; };
+                    let shape_tail = outline.pointer.map_or([0.; 4], |pointer| {
+                        let tail = pixels(pointer.bounds());
+                        let cx = tail.x + tail.width/2. - body.x - body.width/2.;
+                        let cy = tail.y + tail.height/2. - body.y - body.height/2.;
+                        if pointer.tip[1] < pointer.base[1] { [cx, tail.width/2., tail.height, 1.] }
+                        else if pointer.tip[0] > pointer.base[0] { [cy, tail.height/2., tail.width, 2.] }
+                        else if pointer.tip[1] > pointer.base[1] { [cx, tail.width/2., tail.height, 3.] }
+                        else { [cy, tail.height/2., tail.width, 4.] }
+                    });
+                    let padding_box = *background_clip == ctk_scene::BackgroundClip::PaddingBox;
+                    let [sx, sy] = tx.transforms.world_scale(*transform);
+                    let metric = (sx+sy)*0.5*scale;
+                    let start = self.quads.len() as u32;
+                    self.quads.push(QuadInstance {
+                        bounds: body.to_array(), radii: [outline.radius * metric; 4], fill: [fill[0], fill[1], fill[2], fill[3]*opacity],
+                        border_color: [border_color[0], border_color[1], border_color[2], border_color[3]*opacity],
+                        clip_rect, clip_radii, params: [border_width * metric, f32::from(outline.shape == ShapeKind::Circle), 0., 1.+f32::from(padding_box)],
+                        draw_rect: shape_tail, ..Default::default()
+                    });
+                    self.push_batch(PipelineKind::QuadSdf, 0, start, 1, px);
+                }
                 DrawCmd::StepArea { rect, heights, color, transform, clip, effect } => {
                     let bounds = tx.transforms.transform_rect(*transform, *rect).scale(scale);
                     let clip = resolve_cached_clip(&self.resolved_clips, *clip, bounds);

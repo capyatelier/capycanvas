@@ -2,10 +2,9 @@ use ctk_scene::{Radii, Rect, SceneTransaction, TextAlign, TextTruncate};
 
 use crate::interaction::Interaction;
 use crate::overlay::popup_scene;
-use ctk_scene::PopupPointer;
 use crate::overlay::stack::{PopoverSurface, PopupItemLayout, PopupModel};
 use crate::paint::PaintCtx;
-use crate::style::{FocusRing, MenuCatalog, TypeStyle};
+use crate::style::{FocusRing, MenuCatalog, MenuStyle, TypeStyle};
 
 pub struct MenuPopup<'a, C, M, A> {
     pub class: C,
@@ -27,22 +26,23 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
         focus_visible: bool,
     ) {
         let [w, h] = self.popup.logical_size.map(|v| v.max(1) as f32);
-        self.paint_pane(ctx, theme, Rect::new(origin[0], origin[1], w, h), None, focus_visible);
+        let base = theme.menu_style(self.class, ctx.tone, Interaction::NONE);
+        let surface = PopoverSurface::new(Rect::new(origin[0], origin[1], w, h), None, &base);
+        self.paint_pane(ctx, theme, &surface, &base, focus_visible);
     }
 
     pub(super) fn paint_pane<T, O, Th: MenuCatalog<Class = C>>(
-        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, pane: Rect, pointer: Option<PopupPointer>, focus_visible: bool,
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, surface: &PopoverSurface, base: &MenuStyle, focus_visible: bool,
     ) {
-        let base = theme.menu_style(self.class, ctx.tone, Interaction::NONE);
-        PopoverSurface::new(pane, pointer, &base).paint(ctx, &base);
+        surface.paint(ctx, base);
+        let pane = surface.outline.rect;
         let rows = self.popup.row_viewport().translate(pane.x, pane.y);
-        ctx.with_clip(rows, Radii::uniform((base.surface_radius - (rows.y-pane.y)).max(0.)), |ctx| self.paint_rows(ctx, theme, pane, focus_visible));
+        ctx.with_clip(rows, Radii::uniform((base.surface_radius - (rows.y-pane.y)).max(0.)), |ctx| self.paint_rows(ctx, theme, base, pane, focus_visible));
     }
 
     fn paint_rows<T, O, Th: MenuCatalog<Class = C>>(
-        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, pane: Rect, focus_visible: bool,
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, base: &MenuStyle, pane: Rect, focus_visible: bool,
     ) {
-        let base = theme.menu_style(self.class, ctx.tone, Interaction::NONE);
         let (ox, oy, w, h) = (pane.x, pane.y - self.popup.scroll_y, pane.width, pane.height);
         for &sep_y in &self.popup.separator_ys {
             let sep = Rect::new(
@@ -261,11 +261,11 @@ mod tests {
         }
         .scene(&light);
 
-        let surface_quad = scene.display_list.commands.iter().find_map(|c| match c {
-            DrawCmd::QuadSdf { fill, .. } => Some(*fill),
+        let surface_fill = scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::Popover { fill, .. } => Some(*fill),
             _ => None,
         });
-        assert_eq!(surface_quad, Some(light_style.surface_fill.0));
+        assert_eq!(surface_fill, Some(light_style.surface_fill.0));
         assert!(scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));
         assert!(scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::StrokeQuad { .. })));
 

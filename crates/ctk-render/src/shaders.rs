@@ -648,6 +648,7 @@ struct VertexOut {
     @location(2) @interpolate(flat) colors_packed: vec4<u32>,
     @location(3) clip_p: vec2<f32>,
     @location(4) @interpolate(flat) clip_packed: vec3<u32>,
+    @location(5) @interpolate(flat) tail: vec4<f32>,
 };
 
 @vertex
@@ -658,6 +659,15 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let hollow = inst.params.z > 0.5;
     var s_min = inst.bounds.xy - vec2<f32>(1.0);
     var s_max = inst.bounds.xy + inst.bounds.zw + vec2<f32>(1.0);
+    let tail = select(vec4<f32>(0.0), inst.draw_rect, inst.params.w > 0.5);
+    if tail.z > 0.0 {
+        switch u32(tail.w) {
+            case 1u: { s_min.y -= tail.z; }
+            case 2u: { s_max.x += tail.z; }
+            case 3u: { s_max.y += tail.z; }
+            default: { s_min.x -= tail.z; }
+        }
+    }
     if hollow {
         let ex_min = floor(s_min);
         let ex_max = ceil(s_max);
@@ -688,14 +698,23 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let half = inst.bounds.zw * 0.5;
     let local_p = pixel - (inst.bounds.xy + half);
     let radii = pnl_radii(inst.bounds, inst.radii);
-    let fill_out = ui_to_output(inst.fill);
-    let border_out = ui_to_output(inst.border_color);
     let has_clip = inst.clip_rect.z >= 0.0;
-    let has_border = inst.params.x > 0.0 && border_out.a > 0.0;
+    let padding_box = inst.params.w > 1.5;
+    let has_border = inst.params.x > 0.0 && (padding_box || inst.border_color.a > 0.0);
+    var fill = inst.fill;
+    var border = inst.border_color;
+    if padding_box && has_border && tail.z > 0.0 {
+        fill = vec4<f32>(fill.rgb * fill.a, fill.a);
+        border = vec4<f32>(border.rgb * border.a, border.a);
+    } else {
+        fill = ui_to_output(fill);
+        border = ui_to_output(border);
+    }
     let is_circle = inst.params.y > 0.5;
     let flags = (select(0u, 1u, is_circle))
         | (select(0u, 2u, has_clip))
         | (select(0u, 4u, has_border))
+        | (select(0u, 8u, padding_box))
         | ((u32(round(clamp(inst.params.x, 0.0, 255.0) * 16.0)) & 0xfffu) << 16u);
     let clip_half_xy = max(inst.clip_rect.zw, vec2<f32>(0.0)) * 0.5;
     let clip_p = pixel - (inst.clip_rect.xy + clip_half_xy);
@@ -710,10 +729,10 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
             flags,
         ),
         vec4<u32>(
-            pack2x16float(fill_out.rg),
-            pack2x16float(fill_out.ba),
-            pack2x16float(border_out.rg),
-            pack2x16float(border_out.ba),
+            pack2x16float(fill.rg),
+            pack2x16float(fill.ba),
+            pack2x16float(border.rg),
+            pack2x16float(border.ba),
         ),
         clip_p,
         vec3<u32>(
@@ -721,6 +740,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
             pack2x16float(clip_r.xy),
             pack2x16float(clip_r.zw),
         ),
+        tail,
     );
 }
 
@@ -729,22 +749,48 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let flags = in.shape_packed.w;
     let half = unpack_half_u16(in.shape_packed.x);
     let radii = unpack_vec4_f16(in.shape_packed.yz);
-    let d = local_shape_sdf(in.local_p, half, radii, (flags & 1u) != 0u);
-    var outer = clamp(0.5 - d, 0.0, 1.0);
+    var d = local_shape_sdf(in.local_p, half, radii, (flags & 1u) != 0u);
+    var pointer_coverage = 0.0;
+    if in.tail.z > 0.0 {
+        let vertical = in.tail.w == 1.0 || in.tail.w == 3.0;
+        let across = abs(select(in.local_p.y, in.local_p.x, vertical) - in.tail.x);
+        let toward = select(in.local_p.x, in.local_p.y, vertical)
+            * select(1.0, -1.0, in.tail.w == 1.0 || in.tail.w == 4.0);
+        let outward = toward - select(half.x, half.y, vertical);
+        if toward >= 0.0 && across <= in.tail.y {
+            let slope = dot(vec2<f32>(across - in.tail.y, outward), normalize(in.tail.zy));
+            pointer_coverage = clamp(0.5 - slope, 0.0, 1.0);
+            d = min(d, slope);
+        }
+    }
+    let outer = clamp(0.5 - d, 0.0, 1.0);
+    var clip_alpha = 1.0;
     if (flags & 2u) != 0u {
         let clip_half = unpack_half_u16(in.clip_packed.x);
         let clip_radii = unpack_vec4_f16(in.clip_packed.yz);
-        outer *= clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, false), 0.0, 1.0);
+        clip_alpha = clamp(0.5 - local_shape_sdf(in.clip_p, clip_half, clip_radii, false), 0.0, 1.0);
     }
-    let fill_out = unpack_vec4_f16(in.colors_packed.xy);
-    var out_color = fill_out;
+    let fill = unpack_vec4_f16(in.colors_packed.xy);
+    var out_color = fill;
     if (flags & 4u) != 0u {
         let border_w = f32((flags >> 16u) & 0xfffu) * 0.0625;
         let inner = clamp(0.5 - (d + border_w), 0.0, 1.0);
-        let border_c = unpack_vec4_f16(in.colors_packed.zw) * (1.0 - inner);
-        out_color = border_c + fill_out * (1.0 - border_c.a);
+        let border = unpack_vec4_f16(in.colors_packed.zw);
+        if (flags & 8u) != 0u {
+            let rim = outer - inner;
+            if in.tail.z > 0.0 {
+                let backed = max(pointer_coverage - inner, 0.0);
+                let material = fill * (inner + backed * (1.0 - border.a)) + border * backed;
+                var color = ui_premul_to_output(material);
+                if rim > backed { color += ui_premul_to_output(border) * (rim - backed); }
+                return color * clip_alpha;
+            }
+            return (fill * inner + border * rim) * clip_alpha;
+        }
+        let border_c = border * (1.0 - inner);
+        out_color = border_c + fill * (1.0 - border_c.a);
     }
-    return out_color * outer;
+    return out_color * (outer * clip_alpha);
 }
 "#;
 

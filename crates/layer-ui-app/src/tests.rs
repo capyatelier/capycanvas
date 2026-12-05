@@ -1474,8 +1474,8 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     let view = host.build_scene(viewport, 1., Some(true), 3);
     let first = view.scene.hit_regions.1.expect("presented pen dynamics popover");
     let pointer = view.scene.display_list.commands.iter().find_map(|cmd| match cmd {
-        DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == "layer-menu-pointer-symbolic" =>
-            Some(world_rect_of_cmd(&view.scene, *rect, *transform)), _ => None,
+        DrawCmd::Popover { outline, transform, .. } =>
+            outline.pointer.map(|pointer| world_rect_of_cmd(&view.scene, pointer.bounds(), *transform)), _ => None,
     }).expect("Pen dynamics uses the anchored popup pointer");
     let body = first.bounds.rect;
     assert_eq!(body.width, 322., "280px native content plus the widget margins, padding and border");
@@ -5916,7 +5916,7 @@ fn sentinel_theme_swap_leaks_zero_layer_ui_palette_colors() {
         let mut sentinel_hits = 0usize;
         for cmd in &list.commands {
             let colors: Vec<[f32; 4]> = match cmd {
-                DrawCmd::QuadSdf { fill, border_color, .. } => vec![*fill, *border_color],
+                DrawCmd::QuadSdf { fill, border_color, .. } | DrawCmd::Popover { fill, border_color, .. } => vec![*fill, *border_color],
                 DrawCmd::FillQuad(fq) => {
                     let mut v = vec![fq.border_color];
                     match fq.fill {
@@ -5981,7 +5981,7 @@ fn sentinel_theme_swap_leaks_zero_layer_ui_palette_colors() {
         viewport,
         10_000_000,
     );
-    if let Some(popup_tx) = host.popup_scene_with_theme(ctk::PopupSlot::Menu, &sentinel, 1.0) {
+    if let Some(popup_tx) = host.popup_scene(ctk::PopupSlot::Menu, None, 1.0) {
         check_list("menu-popup", &popup_tx.display_list);
     }
 
@@ -7085,7 +7085,7 @@ fn menu_bar_pointer_follows_each_opener_without_shifting_menu_rows() {
         let point = [anchor.x + anchor.width * 0.5 - sx, body.y - sy - 5.];
         let scene = h.host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.).unwrap();
         assert!(scene.display_list.commands.iter().any(|c| matches!(c,
-            ctk_scene::DrawCmd::Icon { icon, rect, .. } if icon.as_str() == "layer-menu-pointer-symbolic" && rect.contains(point)
+            ctk_scene::DrawCmd::Popover { outline, .. } if outline.pointer.is_some_and(|p| p.bounds().contains(point))
         )), "the actual popup scene must point to {opener}");
         assert!(scene.hit_regions.opaque_at(point));
         let neighboring_opener = [point[0] + 35., point[1]];
@@ -8810,6 +8810,15 @@ fn p6_properties_filter_button_opens_shared_menu_not_workspace_edit() {
     assert!(event.ui_actions().next().is_none(), "opening Add Filter must not modify the workspace");
     let popup = host.active_menu_popup().expect("shared add-filter menu");
     assert!(popup.items.iter().any(|i| menu.sections.iter().flatten().any(|s| i.label == s.label)));
+    let (id, labels) = (popup.id, popup.items.iter().map(|row| row.label.clone()).collect::<Vec<_>>());
+    assert!(matches!(&popup.kind, ctk::PopupKind::Menu { menu: crate::popup::AppPopupKey::PanelContext(_), .. }));
+    let light = layer_ui_kit::CapyTheme::light_default();
+    host.build_scene_with_theme([1600., 1000.], 1., light, 1_500_000);
+    let scene = host.popup_scene(ctk::PopupSlot::Menu, None, 1.).unwrap();
+    assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Popover { fill, .. } if fill == &light.palette.popup_surface.0)));
+    let popup = host.active_menu_popup().unwrap();
+    assert_eq!(popup.id, id);
+    assert!(popup.items.iter().map(|row| &row.label).eq(&labels));
     host.close_menu_popup();
     host.build_scene([1600.0, 1000.0], 1.0, Some(true), 2_000_000);
     let tree = host.build_accessibility_tree();

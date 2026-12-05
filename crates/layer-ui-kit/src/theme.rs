@@ -650,7 +650,7 @@ impl CapyTheme {
             style.anchor_align = ctk::PlacementAlign::Start;
             style.anchor_gap = 6.;
         } else if class == CapyMenu::Button || presentation.is_some_and(|p| p.has_arrow) {
-            style.pointer_icon = Some("layer-menu-pointer-symbolic");
+            style.has_pointer = true;
         } else {
             style.anchor_gap = 0.;
             if !presentation.is_some_and(|p| p.anchor == layer_ui::MenuAnchor::Widget) {
@@ -1245,9 +1245,10 @@ impl MenuCatalog for CapyTheme {
         let (m, c) = (&self.metrics, &self.palette);
         let mut s = self.ctk_base().menu_style(DefaultClass, tone, state);
         s.surface_fill = c.popup_surface;
+        s.background_clip = ctk_scene::BackgroundClip::PaddingBox;
         s.surface_border = self.std_border(c.popover_border);
         s.surface_shadows = [(2., 14., 3., 0.05), (1., 5., 1., 0.09)].map(|(dy, blur_radius, spread, alpha)|
-            Some((Shadow { color: Color([0., 0., 0., alpha]), offset: [0., dy], blur_radius }, spread)));
+            Some((Shadow { color: c.shadow.with_alpha(alpha), offset: [0., dy], blur_radius }, spread)));
         s.anchor_align = ctk::PlacementAlign::Center;
         s.anchor_gap = 12.0;
         s.min_width = 122.0;

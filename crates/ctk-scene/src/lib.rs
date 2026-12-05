@@ -9,7 +9,7 @@ pub mod property;
 pub use cursor::CursorIcon;
 pub use damage::DamageTracker;
 pub use display::{
-    Color, CustomDraw, CustomNodeId, CustomParamData, CustomParams, DisplayList, DrawCmd, FillQuad,
+    BackgroundClip, Color, CustomDraw, CustomNodeId, CustomParamData, CustomParams, DisplayList, DrawCmd, FillQuad,
     FillStyle, GlassMode, GradientStop, GradientStops, HitArc, HitMask, HitRegion, HitRegionBuilder, HitTestRegions, NonmodalTransient, PopupOutline, PopupPointer,
     IconId, MAX_CUSTOM_PARAM_BYTES, MAX_GRADIENT_STOPS, ParamReader, ParamWriter, PolylineVertex,
     SceneTransaction, ShadowCutout, ShapeKind, StrokeAlign, TextAlign, TextBaseline, TextRun, TextTruncate,

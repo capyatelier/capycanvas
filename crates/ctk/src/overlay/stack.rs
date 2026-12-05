@@ -86,26 +86,14 @@ impl<A> PopupItemSpec<A> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PopupItemLayout<A> {
-    pub index: usize,
-    pub rect: Rect,
-    pub label: String,
-    pub icon: Option<IconId>,
-    pub shortcut: Option<String>,
-    pub enabled: bool,
-    pub selected: Option<ChoiceIndicator>,
-    pub heading: bool,
-    pub keep_open: bool,
-    pub has_submenu: bool,
-    pub section_has_gutter: bool,
-    pub section_has_dual_gutter: bool,
-    pub submenu: Vec<Vec<PopupItemSpec<A>>>,
-    pub action: Option<A>,
+    pub index: usize, pub rect: Rect, pub icon: Option<IconId>,
+    pub section_has_gutter: bool, pub section_has_dual_gutter: bool,
+    section: usize, spec: PopupItemSpec<A>,
 }
 
-impl<A> PopupItemLayout<A> {
-    pub fn is_interactive(&self) -> bool {
-        self.enabled && !self.heading
-    }
+impl<A> std::ops::Deref for PopupItemLayout<A> {
+    type Target = PopupItemSpec<A>;
+    fn deref(&self) -> &Self::Target { &self.spec }
 }
 
 pub struct PopoverSurface { pub outline: PopupOutline }
@@ -130,7 +118,7 @@ impl PopoverSurface {
         for (shadow, spread) in style.surface_shadows.into_iter().flatten() {
             if shadow.color.0[3] > 0. { rect = rect.union(self.outline.rect.shadow_bounds(shadow.offset, shadow.blur_radius, spread)); }
         }
-        self.outline.pointer.map_or(rect, |p| rect.union(p.clip))
+        self.outline.pointer.map_or(rect, |p| rect.union(p.bounds()))
     }
 
     pub fn paint<T, O>(&self, ctx: &mut crate::PaintCtx<'_, T, O>, base: &MenuStyle) {
@@ -139,22 +127,16 @@ impl PopoverSurface {
             if shadow.color.0[3] > 0. { ctx.declare(self.outline.rect).shape(base.surface_shape)
                 .radii(radii).shadow(shadow).shadow_spread(spread).finish(); }
         }
-        ctx.declare(self.outline.rect).shape(base.surface_shape).radii(radii)
-            .fill(base.surface_fill).border(base.surface_border).finish();
-        if let Some(pointer) = self.outline.pointer {
-            ctx.with_clip(pointer.clip, Radii::ZERO, |ctx| {
-                let border = base.surface_border;
-                let outline = base.surface_fill.alpha_over(border.color, border.color.0[3]);
-                ctx.declare(pointer.diamond).icon(pointer.icon, outline, None).finish();
-                let inner = pointer.diamond.expand(-border.width * std::f32::consts::SQRT_2);
-                ctx.declare(inner).icon(pointer.icon, base.surface_fill, None).finish();
-            });
-        }
+        ctx.push_cmd(ctk_scene::DrawCmd::Popover {
+            outline: self.outline, background_clip: base.background_clip, fill: base.surface_fill.0,
+            border_color: base.surface_border.color.0, border_width: base.surface_border.width,
+            transform: ctx.transform, clip: ctx.clip, effect: ctx.effect,
+        });
     }
 }
 
 fn menu_pointer(placement: Placement, anchor: Rect, style: &MenuStyle) -> Option<PopupPointer> {
-    let icon = style.pointer_icon?;
+    if !style.has_pointer { return None; }
     let body = placement.rect;
     let vertical = matches!(placement.side, PlacementSide::Top | PlacementSide::Bottom);
     let (start, span, center) = if vertical {
@@ -171,15 +153,15 @@ fn menu_pointer(placement: Placement, anchor: Rect, style: &MenuStyle) -> Option
     let r = style.anchor_gap.min(space).min(span * 0.5);
     if r <= 0. { return None; }
     let inset = (style.surface_radius + r).min(span * 0.5);
-    let across = center.clamp(start + inset, start + span - inset);
-    let seam = style.surface_border.width;
-    let (cx, cy, clip) = match placement.side {
-        PlacementSide::Bottom => (across, body.y, Rect::new(across-r, body.y-r, r*2., r+seam)),
-        PlacementSide::Top => (across, body.max_y(), Rect::new(across-r, body.max_y()-seam, r*2., r+seam)),
-        PlacementSide::Right => (body.x, across, Rect::new(body.x-r, across-r, r+seam, r*2.)),
-        PlacementSide::Left => (body.max_x(), across, Rect::new(body.max_x()-seam, across-r, r+seam, r*2.)),
+    let across = center.floor().clamp(start + inset, start + span - inset);
+    let (base, tip) = match placement.side {
+        PlacementSide::Bottom => ([across, body.y], [across, body.y-r]),
+        PlacementSide::Top => ([across, body.max_y()], [across, body.max_y()+r]),
+        PlacementSide::Right => ([body.x, across], [body.x-r, across]),
+        PlacementSide::Left => ([body.max_x(), across], [body.max_x()+r, across]),
     };
-    Some(PopupPointer { diamond: Rect::new(cx-r, cy-r, r*2., r*2.), clip, icon })
+    let half_width = r * r / (r + style.surface_border.width.max(0.));
+    Some(PopupPointer { base, tip, half_width })
 }
 
 
@@ -315,18 +297,10 @@ impl<M, A> PopupModel<M, A> {
                 items.push(PopupItemLayout {
                     index: items.len(),
                     rect: Rect::new(style.pad_x, y, row_w, row_h),
-                    label: item.label,
-                    icon: item.icon.filter(|_| !style.label_list),
-                    shortcut: item.shortcut,
-                    enabled: item.enabled && !item.heading,
-                    selected: item.selected,
-                    heading: item.heading,
-                    keep_open: item.keep_open,
-                    has_submenu,
+                    section: s_idx, icon: item.icon.filter(|_| !style.label_list),
                     section_has_gutter: sec_gutter && !item.heading,
                     section_has_dual_gutter: sec_dual && !item.heading,
-                    submenu: item.submenu,
-                    action: item.action,
+                    spec: PopupItemSpec { enabled: item.enabled && !item.heading, has_submenu, ..item },
                 });
                 y += row_h;
             }
@@ -705,11 +679,17 @@ impl<M, A> PopupStack<M, A> {
         self.menus.last().unwrap()
     }
 
-    pub fn refresh_menu(&mut self, sections: Vec<Vec<PopupItemSpec<A>>>, style: &MenuStyle) -> bool
+    pub fn refresh_menu(&mut self, sections: Option<Vec<Vec<PopupItemSpec<A>>>>, style: &MenuStyle) -> bool
     where M: Clone, A: Clone + PartialEq,
     {
         let Some(root) = self.root_menu() else { return false };
         let PopupKind::Menu { menu, title } = &root.kind else { return false };
+        let sections = match sections {
+            Some(sections) => sections,
+            None if self.last_style.as_ref() == Some(style) => return false,
+            None => root.items.chunk_by(|a, b| a.section == b.section)
+                .map(|section| section.iter().map(|item| item.spec.clone()).collect()).collect(),
+        };
         let mut fresh = PopupModel::from_sections(self.next_id, menu.clone(), title.clone(), sections,
             root.anchor_rect, style, root.opened_input_ns);
         fresh.fit_viewport(self.viewport());
@@ -1204,11 +1184,11 @@ impl<M, A> PopupStack<M, A> {
         Some(super::popup_scene(size, scale, |ctx, input| {
             for (level, popup) in self.visible_menus() {
                 let at = popup.placement(viewport);
-                let pane = at.rect.translate(-bounds.x, -bounds.y);
                 let outline = PopoverSurface::new(at.rect, self.pane_pointer(level, popup, at), style).outline.translated(-bounds.x, -bounds.y);
+                let pane = outline.rect;
                 outline.input_rects(|rect| { input.push(rect, true, None); });
                 MenuPopup { class, popup, hovered_item: popup.highlighted, scale }.paint_pane(
-                    ctx, theme, pane, outline.pointer, level + 1 == self.depth() && popup.keyboard_focus,
+                    ctx, theme, &PopoverSurface { outline }, style, level + 1 == self.depth() && popup.keyboard_focus,
                 );
                 if popup.natural_size[1] > popup.logical_size[1] {
                     crate::Scrollbar { class: Default::default(), viewport: pane, content_height: popup.natural_size[1] as f32,
@@ -1426,7 +1406,7 @@ mod tests {
         let mut style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
         style.anchor_align = PlacementAlign::Center;
         style.anchor_gap = 12.;
-        style.pointer_icon = Some("pointer");
+        style.has_pointer = true;
         let vp = Rect::new(11., 17., 260., 180.);
         for (x, y) in [(vp.x, vp.y), (vp.max_x() - 30., vp.max_y() - 20.)] {
             let anchor = Rect::new(x, y, 30., 20.);
@@ -1435,7 +1415,7 @@ mod tests {
             assert!(body.x >= vp.x + 8. && body.max_x() <= vp.max_x() - 8.);
             assert!(body.y >= vp.y + 8. && body.max_y() <= vp.max_y() - 8.);
             let p = surface.outline.pointer.unwrap();
-            let point = [p.diamond.x + p.diamond.width * 0.5, if y == vp.y { body.y - 2. } else { body.max_y() + 2. }];
+            let point = [p.base[0], if y == vp.y { body.y - 2. } else { body.max_y() + 2. }];
             assert!(surface.outline.contains(point) && surface.ink_bounds(&style).contains(point));
             assert!(!surface.outline.contains([body.x + 0.5, body.y + 0.5]));
             let spans = |pt| { let mut covered = false; surface.outline.input_rects(|r| covered |= r.contains(pt)); covered };
@@ -1474,13 +1454,84 @@ mod tests {
     }
 
     #[test]
+    fn edge_popup_paints_the_same_shadow_union_as_its_native_surface_and_hits() {
+        use ctk_scene::DrawCmd;
+        let theme = DefaultTheme::dark();
+        let mut style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        style.has_pointer = true;
+        style.anchor_gap = 12.;
+        style.anchor_align = PlacementAlign::Center;
+        style.surface_shadows = [([-13., -6.], 2.), ([9., -3.], 1.)].map(|(offset, spread)|
+            Some((crate::Shadow { color: style.surface_fill, offset, blur_radius: 1. }, spread)));
+        let viewport = Rect::new(0., 0., 320., 180.);
+        let anchor = Rect::new(2., 151., 26., 16.);
+        let mut menus = PopupStack::new();
+        menus.set_viewport(viewport);
+        menus.open_menu((), "Menu".into(), vec![vec![PopupItemSpec::command("Open", Some(()))]], anchor, &style, 1);
+        let pane = menus.root_menu().unwrap();
+        let at = pane.placement(viewport);
+        assert_eq!(at.side, PlacementSide::Top);
+        let pointer = menus.pane_pointer(0, pane, at).unwrap();
+        let expected = style.surface_shadows.into_iter().flatten().fold(at.rect.union(pointer.bounds()), |bounds, (s, spread)|
+            bounds.union(at.rect.shadow_bounds(s.offset, s.blur_radius, spread)));
+        assert!(expected.x < viewport.x && pointer.bounds().max_y() > at.rect.max_y() + 5.);
+        let visible = expected.intersect(viewport);
+        let bounds = menus.menu_bounds().unwrap();
+        assert_eq!(bounds, visible);
+        let spec = menus.surface_spec(crate::PopupSlot::Menu, 1.5, || 0).unwrap();
+        assert_eq!(spec.placed_origin, Some([bounds.x, bounds.y]));
+        assert_eq!(spec.logical_size, [bounds.width as u32, bounds.height as u32]);
+        let scene = menus.menu_scene(DefaultClass, 1.5, &theme).unwrap();
+        let actual: Vec<_> = scene.display_list.commands.iter().filter_map(|cmd| {
+            let DrawCmd::ShadowSdf { offset, .. } = cmd else { return None; };
+            Some((*offset, cmd.world_bounds(&scene.transforms).translate(bounds.x, bounds.y)))
+        }).collect();
+        let expected: Vec<_> = style.surface_shadows.into_iter().flatten().map(|(s, spread)|
+            (s.offset, at.rect.shadow_bounds(s.offset, s.blur_radius, spread))).collect();
+        assert_eq!(actual, expected);
+        let local = |x, y| [x - bounds.x, y - bounds.y];
+        for (point, inside) in [
+            (local(pointer.base[0], pointer.bounds().max_y()-2.), true),
+            (local(at.rect.max_x()+3., at.rect.y+15.), false),
+        ] {
+            assert_eq!(scene.hit_regions.opaque_at(point), inside);
+            assert_eq!(menus.hit_pane(point).is_some(), inside);
+        }
+    }
+
+    #[test]
+    fn unchanged_menu_model_reflows_its_original_sections_and_restores_suppressed_icons() {
+        let mut style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        style.label_list = true;
+        let mut first = PopupItemSpec::command("First", Some(1));
+        first.icon = Some(IconId::from_static("first"));
+        let sections = vec![vec![first], vec![PopupItemSpec::command("Second", Some(2))]];
+        let mut stack = PopupStack::new();
+        stack.set_viewport(Rect::new(0., 0., 600., 400.));
+        stack.open_menu((), "Menu".into(), sections, Rect::new(40., 40., 30., 20.), &style, 1);
+        let menu = stack.root_menu().unwrap();
+        let (id, rows_id, sep) = (menu.id, menu.rows_id, menu.separator_ys[0]);
+        assert!(menu.items[0].icon.is_none());
+        style.label_list = false;
+        style.row_height += 11.;
+        assert!(stack.refresh_menu(None, &style));
+        let menu = stack.root_menu().unwrap();
+        assert_eq!((menu.id, menu.rows_id), (id, rows_id));
+        assert_eq!(menu.separator_ys, [sep+11.]);
+        assert_eq!(menu.items[0].rect.height, style.row_height);
+        assert_eq!(menu.items[0].icon, Some(IconId::from_static("first")));
+        assert_eq!(menu.items[1].action, Some(2));
+        assert!(!stack.refresh_menu(None, &style));
+    }
+
+    #[test]
     fn menu_pointer_flips_at_the_viewport_edge_and_keeps_shadow_out_of_row_hits() {
         let viewport = Rect::new(0., 0., 300., 150.);
         let anchor = Rect::new(1., 122., 30., 20.);
         let mut style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
         style.anchor_align = PlacementAlign::Center;
         style.anchor_gap = 12.;
-        style.pointer_icon = Some("pointer");
+        style.has_pointer = true;
         let mut stack = PopupStack::new();
         stack.set_viewport(viewport);
         stack.open_menu((), "Menu".into(), vec![vec![PopupItemSpec::command("First", Some(()))]], anchor, &style, 1);
@@ -1488,18 +1539,18 @@ mod tests {
         let at = pane.placement(viewport);
         assert_eq!(at.side, PlacementSide::Top);
         let pointer = stack.pane_pointer(0, pane, at).unwrap();
-        assert_eq!(pointer.clip.max_y(), anchor.y);
-        assert!(pointer.diamond.x >= at.rect.x + style.surface_radius);
+        assert_eq!(pointer.bounds().max_y(), anchor.y);
+        assert!(pointer.bounds().x >= at.rect.x + style.surface_radius);
         let surface = stack.menu_bounds().unwrap();
         let local = |x, y| [x - surface.x, y - surface.y];
-        assert_eq!(stack.hit_pane(local(pointer.diamond.x + pointer.diamond.width / 2., anchor.y - 2.)), Some((0, None)));
+        assert_eq!(stack.hit_pane(local(pointer.bounds().x + pointer.bounds().width / 2., anchor.y - 2.)), Some((0, None)));
         assert_eq!(stack.hit_pane(local(at.rect.max_x() + 1., at.rect.y + 20.)), None);
         assert!(surface.max_x() > at.rect.max_x());
         let native = stack.menu_scene(DefaultClass, 1., &DefaultTheme::dark()).unwrap().hit_regions;
         for (world, expected) in [
             ([at.rect.x+0.5, at.rect.y+0.5], false),
             ([at.rect.max_x()+0.5, at.rect.y+20.5], false),
-            ([pointer.diamond.x+pointer.diamond.width/2., anchor.y-2.], true),
+            ([pointer.bounds().x+pointer.bounds().width/2., anchor.y-2.], true),
             ([at.rect.x+at.rect.width/2., at.rect.y+15.], true),
         ] {
             let point = local(world[0],world[1]);
@@ -1507,7 +1558,7 @@ mod tests {
             assert_eq!(stack.hit_pane(point).is_some(), expected, "routed input at {world:?}");
         }
         assert!(stack.pane_pointer(1, pane, at).is_none());
-        style.pointer_icon = None;
+        style.has_pointer = false;
         assert!(menu_pointer(at, anchor, &style).is_none());
     }
 

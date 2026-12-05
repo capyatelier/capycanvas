@@ -477,6 +477,11 @@ pub enum DrawCmd {
         clip: Option<ClipId>,
         effect: EffectId,
     },
+    Popover {
+        outline: PopupOutline, background_clip: BackgroundClip,
+        fill: [f32; 4], border_color: [f32; 4], border_width: f32,
+        transform: TransformId, clip: Option<ClipId>, effect: EffectId,
+    },
     ShadowSdf {
         rect: Rect,
         radii: Radii,
@@ -608,6 +613,7 @@ impl DrawCmd {
     fn meta(&self) -> (TransformId, Option<ClipId>, EffectId) {
         match self {
             Self::QuadSdf { transform, clip, effect, .. }
+            | Self::Popover { transform, clip, effect, .. }
             | Self::ShadowSdf { transform, clip, effect, .. }
             | Self::GlassPanel { transform, clip, effect, .. }
             | Self::GlassPath { transform, clip, effect, .. }
@@ -640,6 +646,7 @@ impl DrawCmd {
             | Self::ConcaveFillet { rect, .. }
             | Self::Image { rect, .. }
             | Self::PunchHole { rect, .. } => *rect,
+            Self::Popover { outline, .. } => outline.bounds(),
             Self::Icon { rect, .. } => *rect,
             Self::FillQuad(fill) => fill.rect,
             Self::Custom(draw) => draw.rect,
@@ -841,27 +848,43 @@ impl HitRegionBuilder {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PopupPointer { pub diamond: Rect, pub clip: Rect, pub icon: &'static str }
+pub struct PopupPointer { pub base: [f32; 2], pub tip: [f32; 2], pub half_width: f32 }
 
 impl PopupPointer {
+    pub fn bounds(self) -> Rect {
+        let [x, y] = self.base;
+        let [tx, ty] = self.tip;
+        let w = self.half_width;
+        if x == tx { Rect::new(x-w, y.min(ty), 2.*w, (y-ty).abs()) }
+        else { Rect::new(x.min(tx), y-w, (x-tx).abs(), 2.*w) }
+    }
+
+    fn reach_at(self, y: f32) -> f32 {
+        let bounds = self.bounds();
+        let [rx, ry] = if self.base[0] == self.tip[0] { [self.half_width, bounds.height] }
+            else { [bounds.width, self.half_width] };
+        rx * (1. - (y-self.base[1]).abs()/ry)
+    }
+
     fn input_rects(self, mut add: impl FnMut(Rect)) {
-        let r = self.diamond.width * 0.5;
-        let [cx, cy] = [self.diamond.x + r, self.diamond.y + r];
-        for y in self.clip.y.floor() as i32..self.clip.max_y().ceil() as i32 {
+        let clip = self.bounds();
+        for y in clip.y.floor() as i32..clip.max_y().ceil() as i32 {
             let center = y as f32 + 0.5;
-            if center < self.clip.y || center >= self.clip.max_y() { continue; }
-            let reach = r - (center - cy).abs();
-            let left = ((cx - reach).max(self.clip.x) - 0.5).ceil();
-            let right = ((cx + reach).min(self.clip.max_x()) - 0.5).ceil();
+            if center < clip.y || center >= clip.max_y() { continue; }
+            let reach = self.reach_at(center);
+            let left = ((self.base[0] - reach).max(clip.x) - 0.5).ceil();
+            let right = ((self.base[0] + reach).min(clip.max_x()) - 0.5).ceil();
             if right > left { add(Rect::new(left, y as f32, right - left, 1.)); }
         }
     }
 
     fn contains(self, [x, y]: [f32; 2]) -> bool {
-        let r = self.diamond.width * 0.5;
-        self.clip.contains([x, y]) && (x - self.diamond.x - r).abs() + (y - self.diamond.y - r).abs() <= r
+        self.bounds().contains([x, y]) && (x-self.base[0]).abs() <= self.reach_at(y)
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackgroundClip { #[default] BorderBox, PaddingBox }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PopupOutline {
@@ -869,13 +892,15 @@ pub struct PopupOutline {
 }
 
 impl PopupOutline {
+    pub fn bounds(self) -> Rect { self.pointer.map_or(self.rect, |p| self.rect.union(p.bounds())) }
+
     pub const fn rectangular(rect: Rect) -> Self {
         Self { rect, radius: 0., shape: ShapeKind::Squircle, pointer: None }
     }
 
     pub fn translated(self, x: f32, y: f32) -> Self {
         Self { rect: self.rect.translate(x, y), pointer: self.pointer.map(|p| PopupPointer {
-            diamond: p.diamond.translate(x, y), clip: p.clip.translate(x, y), ..p
+            base: [p.base[0]+x, p.base[1]+y], tip: [p.tip[0]+x, p.tip[1]+y], ..p
         }), ..self }
     }
 

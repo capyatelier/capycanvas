@@ -1316,14 +1316,23 @@ pub(crate) mod gpu_tests {
     }
 
     pub(crate) fn render_draw_commands(extent: [u32; 2], commands: Vec<DrawCmd>) -> Vec<u8> {
+        let mut tx = SceneTransaction::empty(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        Arc::make_mut(&mut tx.display_list).commands = commands;
+        render_scene(extent, &tx, None)
+    }
+
+    pub(crate) fn render_scene(extent: [u32; 2], tx: &SceneTransaction, output: Option<ctk_render::ChromeOutput>) -> Vec<u8> {
         let (device, queue) = headless_device();
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let (tex, view) = create_target_with_format(&device, extent, format);
-        let renderer = UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None);
+        let mut renderer = UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None);
+        renderer.register_icons(crate::icons::capy_icons());
         let mut driver = CompositorDriver::new(&device, &queue, renderer);
-        let mut tx = SceneTransaction::empty(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
-        Arc::make_mut(&mut tx.display_list).commands = commands;
-        driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+        if let Some(output) = output {
+            driver.composition.set_working_space(ctk_render::ChromeWorkingSpace::Rec2100Pq);
+            driver.composition.set_output(output);
+        }
+        driver.render(&device, &queue, &view, extent, 0, None, Some(tx));
         readback_bytes(&device, &queue, &tex, extent, 4)
     }
 

@@ -72,8 +72,7 @@ mod tests {
     }
 
     #[test]
-    fn popup_menu_uses_native_rows_foreground_and_registered_pointer_in_both_themes() {
-        let icons = crate::icons::capy_icons();
+    fn popup_menu_uses_native_rows_foreground_and_anchored_outline_in_both_themes() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let style = theme.popup_menu_style(CapyMenu::Context, Some(layer_ui::MenuTarget::Button.presentation()));
             assert_eq!((style.row_height, style.pad_x, style.item_pad_x, style.shortcut_gap), (32., 7., 12., 12.));
@@ -86,14 +85,79 @@ mod tests {
             let disabled = theme.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::DISABLED);
             assert_eq!(disabled.text_color.0[3], style.text_color.0[3] * 0.5);
             assert_eq!(disabled.shortcut_color.0[3], disabled.text_color.0[3] * 0.55);
-            assert!(theme.popup_menu_style(CapyMenu::Context, Some(layer_ui::MenuTarget::LayerRow.presentation())).pointer_icon.is_none());
-            let svg = icons.svg(style.pointer_icon.unwrap()).unwrap().replace("currentColor", "#ffffff");
-            let tree = resvg::usvg::Tree::from_str(&svg, &Default::default()).unwrap();
-            let mut pixels = resvg::tiny_skia::Pixmap::new(24, 24).unwrap();
-            resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
-            let row_ink = |y| (0..24).filter(|x| pixels.pixel(*x, y).unwrap().alpha() >= 128).count();
-            assert!(row_ink(1) < row_ink(6) && row_ink(6) < row_ink(11));
-            assert_eq!(row_ink(1), row_ink(22));
+            assert!(!theme.popup_menu_style(CapyMenu::Context, Some(layer_ui::MenuTarget::LayerRow.presentation())).has_pointer);
+            assert!(style.has_pointer);
+            assert_eq!(style.surface_border.width, 1.);
+            assert_eq!(style.surface_border.color, theme.palette.popover_border);
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn popup_body_and_both_pointer_slopes_share_one_stroked_outline() {
+        use ctk::{PopupItemSpec, PopupSlot, PopupStack};
+        use ctk_scene::{DrawCmd, Rect};
+        for (theme, class) in [CapyTheme::light_default(), CapyTheme::dark_default()].into_iter()
+            .flat_map(|theme| [CapyMenu::Button, CapyMenu::ChoiceList].map(|class| (theme, class))) {
+            let style = theme.popup_menu_style(class, None);
+            let anchor = Rect::new(53., 11., 41., 26.);
+            let mut menus = PopupStack::new();
+            menus.set_viewport(Rect::new(0., 0., 300., 200.));
+            menus.open_menu((), String::new(), vec![vec![PopupItemSpec::command("Open", Some(()))]], anchor, &style, 1);
+            let bounds = menus.menu_bounds().unwrap();
+            let cx = (anchor.x + anchor.width/2.).floor() - bounds.x;
+            let base = anchor.max_y() + style.anchor_gap - bounds.y;
+            let monitor = ctk_render::ChromeOutput { primaries: ctk_render::OutputPrimaries::Srgb, transfer: ctk_render::OutputTransfer::Gamma22 };
+            for (scale, output) in [(1., Some(monitor)), (1., None), (1.25, None), (2., None)] {
+                let tx = menus.surface_scene(PopupSlot::Menu, class, scale, &theme).unwrap();
+                let extent = [bounds.width, bounds.height].map(|v| (v*scale).ceil() as u32);
+                let pixels = crate::color_shaders::gpu_tests::render_scene(extent, &tx, output);
+                let at = |x: f32, y: f32| {
+                    let i = (((y*scale) as usize)*extent[0] as usize+(x*scale) as usize)*4;
+                    std::array::from_fn::<_, 4, _>(|k| f32::from(pixels[i+k]))
+                };
+                let fill = at(cx, base+3.);
+                let over_fill = |p: [f32; 4]| std::array::from_fn::<_, 3, _>(|k| p[k]+fill[k]*(1.-p[3]/255.));
+                let raw = at(cx+28., base);
+                assert!(raw[3] > 0. && raw[3] < 225., "transparent border over its exterior at {scale}×: {raw:?}");
+                let border = over_fill(raw);
+                let contrast = |p: [f32; 3]| (0..3).map(|k| (p[k]-fill[k])*(border[k]-fill[k])).sum::<f32>();
+                assert!(contrast(border) > 30., "body stroke {border:?}, fill {fill:?}");
+                if !style.has_pointer {
+                    assert_eq!(at(cx, base), raw, "the plain popup uses the same translucent border");
+                    continue;
+                }
+                assert_eq!(at(cx, base), fill, "a stroke crossed the pointer base at {scale}×");
+                if scale == 1. {
+                    let (backdrop, native) = if fill[0] > 128. {
+                        (182., [179., 193., 220., 236.])
+                    } else {
+                        (54., [53., 60., 64., 67.])
+                    };
+                    let on_backdrop = |x, y| { let p = at(x, y); p[0] + backdrop * (1. - p[3]/255.) };
+                    for side in [-1., 1.] {
+                        let actual = [6.5, 5.5, 4.5, 3.5].map(|dx| on_backdrop(cx + side * dx, base - 5.5));
+                        assert!(actual.iter().zip(native).all(|(a, b)| (a-b).abs() <= 4.), "tip slope {side} on {output:?}: {actual:?}, expected {native:?}");
+                    }
+                    let apex = [cx-0.5, cx+0.5].map(|x| on_backdrop(x, base-style.anchor_gap+0.5));
+                    let tip = if fill[0] > 128. {190.} else {58.};
+                    assert!(apex.iter().all(|v| (v-tip).abs() <= 4.), "tip apex {apex:?}, expected {tip}");
+                }
+                for sign in [-1., 1.] {
+                    for rise in [4., 7., 9.] {
+                        let edge = cx+sign*(style.anchor_gap-rise);
+                        let strongest = [-1., 0., 1., 2.].map(|i| at(edge-sign*i/scale, base-rise))
+                            .into_iter().map(over_fill).map(contrast).fold(0., f32::max);
+                        assert!(strongest >= 0.4*contrast(border), "missing slope at {edge}, {} on {scale}×", base-rise);
+                    }
+                }
+                let face_count = tx.display_list.commands.iter().filter(|cmd| {
+                    let box_ = cmd.world_bounds(&tx.transforms);
+                    !matches!(cmd, DrawCmd::ShadowSdf { .. }) && box_.contains([cx, base-style.anchor_gap+1.])
+                        && box_.contains([cx, base+style.anchor_gap+1.])
+                }).count();
+                assert_eq!(face_count, 1, "one closed contour must cross the join");
+            }
         }
     }
 

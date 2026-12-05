@@ -551,6 +551,7 @@ fn rebase_draw_cmd_clip(cmd: &DrawCmd, clip_offset: ClipOffset) -> DrawCmd {
     let mut copy = cmd.clone();
     match &mut copy {
         DrawCmd::QuadSdf { clip, .. }
+        | DrawCmd::Popover { clip, .. }
         | DrawCmd::ShadowSdf { clip, .. }
         | DrawCmd::GlassPanel { clip, .. }
         | DrawCmd::GlassPath { clip, .. }

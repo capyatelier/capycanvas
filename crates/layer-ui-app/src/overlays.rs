@@ -206,6 +206,10 @@ pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Upda
 }
 
 fn menu_style_for_state(state: &HostState, key: Option<&AppPopupKey>) -> ctk::MenuStyle {
+    menu_style(&state.frame_theme(None), key)
+}
+
+fn menu_style(theme: &layer_ui_kit::CapyTheme, key: Option<&AppPopupKey>) -> ctk::MenuStyle {
     use layer_ui::MenuTarget;
     let presentation = match key {
         Some(AppPopupKey::Application(_) | AppPopupKey::LayerBlend { .. } | AppPopupKey::WorkspaceSwitcher
@@ -214,7 +218,7 @@ fn menu_style_for_state(state: &HostState, key: Option<&AppPopupKey>) -> ctk::Me
         Some(AppPopupKey::ColorContext { target, .. }) => Some(target.presentation()),
         _ => None,
     };
-    state.resolved_theme(None).popup_menu_style(key.map(AppPopupKey::menu_class).unwrap_or_default(), presentation)
+    theme.popup_menu_style(key.map(AppPopupKey::menu_class).unwrap_or_default(), presentation)
 }
 
 pub(crate) fn handle_popups_key(
@@ -331,11 +335,11 @@ fn menu_is_live(
     }
 }
 
-pub(crate) fn refresh_active_menu(state: &mut HostState, previous: Option<&layer_ui::UiSnapshot>) -> bool {
+pub(crate) fn refresh_active_menu(state: &mut HostState, previous: Option<&layer_ui::UiSnapshot>, theme: Option<&layer_ui_kit::CapyTheme>) -> bool {
     let (Some(snap), Some(key)) = (state.snapshot.as_deref(), state.popups.open_menu_key()) else { return false };
-    let Some(model) = key.model(snap, previous) else { return false };
-    let sections = menu_sections(&model, snap.settings.platform, &snap.settings.localization);
-    let style = menu_style_for_state(state, Some(key));
+    let style = theme.map_or_else(|| menu_style_for_state(state, Some(key)), |t| menu_style(t, Some(key)));
+    let sections = key.model(snap, previous)
+        .map(|model| menu_sections(&model, snap.settings.platform, &snap.settings.localization));
     state.popups.refresh_menu(sections, &style)
 }
 
@@ -508,11 +512,12 @@ mod tests {
 
         let surface_fill = |scene: &ctk_scene::SceneTransaction| {
             scene.display_list.commands.iter().find_map(|c| match c {
-                DrawCmd::QuadSdf { fill, .. } => Some(*fill),
+                DrawCmd::Popover { fill, .. } => Some(*fill),
                 _ => None,
             })
         };
-        assert_ne!(surface_fill(&dark_scene), surface_fill(&light_scene));
+        assert_eq!(surface_fill(&dark_scene), Some(layer_ui_kit::CapyTheme::dark_default().palette.popup_surface.0));
+        assert_eq!(surface_fill(&light_scene), Some(layer_ui_kit::CapyTheme::light_default().palette.popup_surface.0));
         assert!(light_scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));
     }
 
