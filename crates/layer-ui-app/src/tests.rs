@@ -5590,3 +5590,42 @@ fn increased_contrast_changes_live_control_borders_and_focus_ring_in_rendered_sc
     assert_eq!(off_border_w, 0.0);
     assert_eq!(off_ring_w, normal_ring_w);
 }
+
+#[test]
+fn opacity_slider_drag_shares_unchanged_mount_parts_and_skips_a11y_bindings_when_inactive() {
+    let viewport = [1280.0, 860.0];
+    let mut session = test_session();
+    let layers_group = session.state().workspace.layout.panel_group(Panel::Layers).expect("layers group");
+    let _ = session.dispatch(UiAction::SelectPanelTab { group: layers_group, panel: Panel::Layers });
+    let snap = snap_from(&mut session, None, 1);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(false);
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+
+    let header_ptr0 = host.mount_parts_ptr(&crate::ComponentKey::Header).expect("header parts");
+    let ws_ptr0 = host.mount_parts_ptr(&crate::ComponentKey::Workspace).expect("workspace parts");
+    let layers_key = crate::ComponentKey::Panel(crate::hit::PanelSlot::Group(layers_group), Panel::Layers);
+    assert_eq!(host.a11y_bindings_len(&layers_key), 0);
+
+    let slider = host.target_rect(TargetQuery::LayerOpacitySlider).expect("opacity slider");
+    let p0 = [slider.x + slider.width * 0.85, slider.y + slider.height * 0.5];
+    let p1 = [slider.x + slider.width * 0.35, slider.y + slider.height * 0.5];
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, p0, viewport, 10_000_000);
+    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, p1, viewport, 20_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 20_000_000);
+    host.record_submitted_scene(2);
+
+    assert_eq!(host.mount_parts_ptr(&crate::ComponentKey::Header), Some(header_ptr0));
+    assert_eq!(host.mount_parts_ptr(&crate::ComponentKey::Workspace), Some(ws_ptr0));
+    assert_eq!(host.a11y_bindings_len(&layers_key), 0);
+
+    host.ack_scene_presented(2);
+    assert!(host.submitted_inputs_len() <= 2);
+
+    assert!(host.set_accessibility_active(true));
+    let _ = host.build_scene(viewport, 1.0, Some(true), 30_000_000);
+    assert!(host.a11y_bindings_len(&layers_key) > 0);
+}

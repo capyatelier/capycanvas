@@ -153,7 +153,9 @@ impl PanelContentContext<'_> {
         if self.is_primary { base } else { keyed_node(base.0, self.panel_mount) }
     }
     pub(crate) fn bind_a11y(&mut self, node: NodeId, binding: A11yBinding) {
-        self.a11y_bindings.insert(node, binding);
+        if self.declares_a11y() {
+            self.a11y_bindings.insert(node, binding);
+        }
     }
     pub fn interaction_for_part(&mut self, key: &PanelPartKey, a11y_node: Option<NodeId>) -> Interaction {
         let probe = self.parts.lookup_keyed(self.panel_mount, key)
@@ -244,6 +246,7 @@ impl PanelContentContext<'_> {
     fn declare_slider(
         &mut self, id: &SliderId, hit_rect: Rect, track: Rect, numeric: &NumericControl, value: f32,
     ) {
+        if !self.declares_a11y() { return; }
         let (slider_aid, input_aid) = slider_author_ids(id);
         let slider_id = self.scoped_node(slider_node_id(self.panel, id));
         self.bind_a11y(slider_id, A11yBinding::Slider { id: id.clone(), numeric: numeric.clone(), value });
@@ -251,7 +254,6 @@ impl PanelContentContext<'_> {
             let input_id = self.scoped_node(slider_input_node_id(self.panel, id));
             self.bind_a11y(input_id, A11yBinding::SliderInput { id: id.clone(), numeric: numeric.clone(), value });
         }
-        if !self.declares_a11y() { return; }
         let label = slider_label(id, self.snapshot);
         if let Some(aid) = input_aid {
             let formatted = resolve_slider_fill_and_text(numeric, value).1;

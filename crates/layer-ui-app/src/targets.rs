@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 use accesskit::NodeId;
 use ctk::{LocalHit, MountId, MountRegistry, PartTable, ScrollAreaKey, ScrollBinding, ScrollHitOffset};
 use ctk_scene::{Rect, ScrollId, TransformId};
@@ -27,19 +27,19 @@ enum MountedParts {
 macro_rules! part_slot {
     ($take:ident, $put:ident, $var:ident, $ty:ty) => {
         pub(crate) fn $take(&self, m: MountId) -> PartTable<$ty> {
-            match self.by_mount.borrow_mut().remove(&m) {
+            match self.by_mount.borrow_mut().remove(&m).and_then(|arc| Arc::try_unwrap(arc).ok()) {
                 Some(MountedParts::$var(mut t)) => { t.clear(); t }
                 _ => PartTable::new(),
             }
         }
         pub(crate) fn $put(&self, m: MountId, t: PartTable<$ty>) {
-            self.by_mount.borrow_mut().insert(m, MountedParts::$var(t));
+            self.by_mount.borrow_mut().insert(m, Arc::new(MountedParts::$var(t)));
         }
     };
     ($take:ident, $put:ident, $get:ident, $var:ident, $ty:ty, $op:ident) => {
         part_slot!($take, $put, $var, $ty);
         pub(crate) fn $get(&self, hit: LocalHit) -> Option<$ty> {
-            match self.by_mount.borrow().get(&hit.mount)? {
+            match self.by_mount.borrow().get(&hit.mount)?.as_ref() {
                 MountedParts::$var(t) => t.resolve_hit(hit).$op(),
                 _ => None,
             }
@@ -49,7 +49,7 @@ macro_rules! part_slot {
 
 #[derive(Clone, Default)]
 pub struct ScenePartTables {
-    by_mount: RefCell<HashMap<MountId, MountedParts>>,
+    by_mount: RefCell<HashMap<MountId, Arc<MountedParts>>>,
 }
 
 impl ScenePartTables {
@@ -58,15 +58,19 @@ impl ScenePartTables {
         self.by_mount.borrow_mut().retain(|&m, _| mounts.is_live(m));
     }
     pub(crate) fn has_mount(&self, m: MountId) -> bool { self.by_mount.borrow().contains_key(&m) }
+    #[cfg(test)]
+    pub(crate) fn mount_parts_ptr(&self, m: MountId) -> Option<usize> {
+        self.by_mount.borrow().get(&m).map(|arc| Arc::as_ptr(arc) as usize)
+    }
     pub(crate) fn header_mount(&self) -> Option<MountId> {
-        self.by_mount.borrow().iter().find_map(|(&m, p)| matches!(p, MountedParts::Header(_)).then_some(m))
+        self.by_mount.borrow().iter().find_map(|(&m, p)| matches!(p.as_ref(), MountedParts::Header(_)).then_some(m))
     }
     pub(crate) fn popups_mount(&self) -> Option<MountId> {
-        self.by_mount.borrow().iter().find_map(|(&m, p)| matches!(p, MountedParts::Popups(_)).then_some(m))
+        self.by_mount.borrow().iter().find_map(|(&m, p)| matches!(p.as_ref(), MountedParts::Popups(_)).then_some(m))
     }
     #[cfg(test)]
     pub(crate) fn popups_len(&self) -> usize {
-        self.by_mount.borrow().values().find_map(|p| match p {
+        self.by_mount.borrow().values().find_map(|p| match p.as_ref() {
             MountedParts::Popups(t) => Some(t.len()),
             _ => None,
         }).unwrap_or(0)
@@ -80,13 +84,13 @@ impl ScenePartTables {
     part_slot!(take_popups, put_popups, popups, Popups, OverlayPart, cloned);
 
     pub(crate) fn take_panel(&self, m: MountId) -> PartTable<PanelPart, PanelPartKey> {
-        match self.by_mount.borrow_mut().remove(&m) {
+        match self.by_mount.borrow_mut().remove(&m).and_then(|arc| Arc::try_unwrap(arc).ok()) {
             Some(MountedParts::Panel(_, mut t)) => { t.clear(); t }
             _ => PartTable::new(),
         }
     }
     pub(crate) fn put_panel(&self, m: MountId, p: Panel, t: PartTable<PanelPart, PanelPartKey>) {
-        self.by_mount.borrow_mut().insert(m, MountedParts::Panel(p, t));
+        self.by_mount.borrow_mut().insert(m, Arc::new(MountedParts::Panel(p, t)));
     }
     pub(crate) fn sync_popup_items(&self, mount: MountId, count: usize) {
         let mut t = self.take_popups(mount);
@@ -98,13 +102,13 @@ impl ScenePartTables {
     }
     pub(crate) fn popup_item_hit(&self, mount: MountId, index: usize) -> LocalHit {
         let key = OverlayPart::PopupItem { index }.part_key();
-        match self.by_mount.borrow().get(&mount) {
+        match self.by_mount.borrow().get(&mount).map(Arc::as_ref) {
             Some(MountedParts::Popups(t)) => t.lookup_hit(mount, key),
             _ => None,
         }.unwrap_or_else(|| LocalHit::probe(mount, key))
     }
     pub(crate) fn workspace(&self, hit: LocalHit) -> Option<WorkspacePart> {
-        match self.by_mount.borrow().get(&hit.mount)? {
+        match self.by_mount.borrow().get(&hit.mount)?.as_ref() {
             MountedParts::Workspace(t) => t.resolve_hit(hit).copied(),
             MountedParts::Drawer(t) => match t.resolve_hit(hit)? {
                 DrawerPart::ColumnGrip { group, panel, transform_id } => {
@@ -121,18 +125,36 @@ impl ScenePartTables {
             _ => None,
         }
     }
-    pub(crate) fn panel(&self, hit: LocalHit) -> Option<(Panel, PanelPart)> {
-        match self.by_mount.borrow().get(&hit.mount)? {
-            MountedParts::Panel(p, t) => Some((*p, t.resolve_hit(hit)?.clone())),
+    pub(crate) fn with_header<R>(&self, hit: LocalHit, f: impl FnOnce(&HeaderPart) -> R) -> Option<R> {
+        let map = self.by_mount.borrow();
+        match map.get(&hit.mount)?.as_ref() {
+            MountedParts::Header(t) => Some(f(t.resolve_hit(hit)?)),
             _ => None,
         }
+    }
+    pub(crate) fn with_popups<R>(&self, hit: LocalHit, f: impl FnOnce(&OverlayPart) -> R) -> Option<R> {
+        let map = self.by_mount.borrow();
+        match map.get(&hit.mount)?.as_ref() {
+            MountedParts::Popups(t) => Some(f(t.resolve_hit(hit)?)),
+            _ => None,
+        }
+    }
+    pub(crate) fn with_panel<R>(&self, hit: LocalHit, f: impl FnOnce(Panel, &PanelPart) -> R) -> Option<R> {
+        let map = self.by_mount.borrow();
+        match map.get(&hit.mount)?.as_ref() {
+            MountedParts::Panel(p, t) => Some(f(*p, t.resolve_hit(hit)?)),
+            _ => None,
+        }
+    }
+    pub(crate) fn panel(&self, hit: LocalHit) -> Option<(Panel, PanelPart)> {
+        self.with_panel(hit, |p, part| (p, part.clone()))
     }
     pub(crate) fn panel_for_mount(&self, mount: MountId, hit: LocalHit) -> Option<PanelPart> {
         (hit.mount == mount).then(|| self.panel(hit).map(|(_, p)| p)).flatten()
     }
     pub(crate) fn describe_hit(&self, hit: LocalHit) -> String {
         let map = self.by_mount.borrow();
-        let desc = match map.get(&hit.mount) {
+        let desc = match map.get(&hit.mount).map(Arc::as_ref) {
             Some(MountedParts::Header(t)) => t.resolve_hit(hit).map(|p| format!("{p:?}")),
             Some(MountedParts::Workspace(t)) => t.resolve_hit(hit).map(|p| format!("{p:?}")),
             Some(MountedParts::Drawer(t)) => t.resolve_hit(hit).map(|p| format!("{p:?}")),
@@ -151,8 +173,8 @@ pub(crate) enum LayerA11yKind { Row, Visibility, Selection, Name, RenameInput }
 #[derive(Clone, Debug)]
 pub(crate) enum A11yBinding {
     Action(UiAction),
-    LayerBlend { layer_id: u64, anchor: Rect, document_id: Option<String> },
-    Layer { kind: LayerA11yKind, document_id: Option<String>, layer_id: u64 },
+    LayerBlend { layer_id: u64, anchor: Rect, document_id: Option<Arc<str>> },
+    Layer { kind: LayerA11yKind, document_id: Option<Arc<str>>, layer_id: u64 },
     Slider { id: SliderId, numeric: NumericControl, value: f32 },
     SliderInput { id: SliderId, numeric: NumericControl, value: f32 },
     ToolbarTile { panel: Panel, tile_id: u32 },
@@ -167,6 +189,10 @@ pub(crate) struct SceneA11yBindings {
 impl SceneA11yBindings {
     pub(crate) fn retain_live(&self, mounts: &MountRegistry<ComponentKey>) {
         self.by_mount.borrow_mut().retain(|&m, _| mounts.is_live(m));
+    }
+    #[cfg(test)]
+    pub(crate) fn mount_len(&self, m: MountId) -> usize {
+        self.by_mount.borrow().get(&m).map_or(0, HashMap::len)
     }
     pub(crate) fn take(&self, m: MountId) -> HashMap<NodeId, A11yBinding> {
         let mut map = self.by_mount.borrow_mut().remove(&m).unwrap_or_default();
@@ -191,8 +217,12 @@ pub fn hit_test_scroll(
 ) -> Option<(ComponentKey, LocalHit, ScrollAreaKey, ScrollId, TransformId, f32, Rect)> {
     hits.iter_entries().filter_map(|(&rect, scroll_id, &owner, &hit)| {
         let sid = rect.contains(pos).then_some(scroll_id).flatten()?;
-        let (_, PanelPart::ScrollArea { key, tx, max_scroll_y }) = parts.panel(hit)? else { return None };
-        (max_scroll_y > ctk::MIN_SCROLLABLE_EXTENT).then_some((owner, hit, key, sid, tx, max_scroll_y, rect))
+        parts.with_panel(hit, |_, part| match part {
+            PanelPart::ScrollArea { key, tx, max_scroll_y } if *max_scroll_y > ctk::MIN_SCROLLABLE_EXTENT => {
+                Some((owner, hit, *key, sid, *tx, *max_scroll_y, rect))
+            }
+            _ => None,
+        }).flatten()
     }).last()
 }
 
@@ -200,9 +230,13 @@ pub fn hit_test_layer_row_scrolled(
     hits: &SceneHits, parts: &ScenePartTables, mount: MountId, pos: [f32; 2],
     scroll_offsets: &[ScrollHitOffset],
 ) -> Option<(u64, Rect)> {
-    hits.hit_test_scrolled_with(pos, scroll_offsets, |_, _, hit, rect, _| match parts.panel_for_mount(mount, *hit) {
-        Some(PanelPart::LayerRow { id, .. }) => Some((id, rect)),
-        _ => None,
+    hits.hit_test_scrolled_with(pos, scroll_offsets, |_, _, hit, rect, _| {
+        (hit.mount == mount).then(|| {
+            parts.with_panel(*hit, |_, part| match part {
+                PanelPart::LayerRow { id, .. } => Some((*id, rect)),
+                _ => None,
+            }).flatten()
+        }).flatten()
     })
 }
 
@@ -210,23 +244,22 @@ pub(crate) fn extract_scene_bindings(
     hits: &SceneHits, parts: &ScenePartTables, nodes: &mut ScenePropertyNodes,
 ) {
     for (&rect, scroll_id, _, &hit) in hits.iter_entries() {
-        let Some((panel, part)) = parts.panel(hit) else { continue };
-        match part {
+        let _ = parts.with_panel(hit, |panel, part| match part {
             PanelPart::ScrollArea { key, tx, max_scroll_y } => if let Some(scroll_id) = scroll_id {
-                nodes.insert_scroll(key, ScrollBinding {
-                    scroll_id, transform_id: tx, viewport_rect: rect, max_scroll_y,
+                nodes.insert_scroll(*key, ScrollBinding {
+                    scroll_id, transform_id: *tx, viewport_rect: rect, max_scroll_y: *max_scroll_y,
                 });
             },
             PanelPart::Slider { id, tx, track_offset, vertical, .. } => {
-                nodes.insert_slider((panel, id), SliderTransformBinding {
-                    transform_id: tx, track: track_offset.translate(rect.x, rect.y), vertical,
+                nodes.insert_slider((panel, id.clone()), SliderTransformBinding {
+                    transform_id: *tx, track: track_offset.translate(rect.x, rect.y), vertical: *vertical,
                 });
             }
             PanelPart::LayerRow { id, tx, .. } => {
-                nodes.insert_transform(PropertyTarget::LayerRow(hit.mount, id), tx);
+                nodes.insert_transform(PropertyTarget::LayerRow(hit.mount, *id), *tx);
             }
             _ => {}
-        }
+        });
     }
 }
 
@@ -234,33 +267,31 @@ pub(crate) fn tooltip_for(
     parts: &ScenePartTables, snap: Option<&layer_ui::UiSnapshot>, hit: LocalHit,
     loc: &Localizer, max: bool,
 ) -> Option<String> {
-    if let Some(hp) = parts.header(hit) {
-        let msg = match hp {
-            HeaderPart::WindowControl(b) => return Some(window_control_labels(loc).label_for(b, max).to_owned()),
-            HeaderPart::ZenButton => MessageId::COMMAND_ZEN_MODE,
-            HeaderPart::Item { item: HeaderItem::Settings, .. } => MessageId::WORKSPACE_HEADER_SETTINGS,
-            HeaderPart::Item { item: HeaderItem::Fullscreen, .. } => MessageId::WORKSPACE_HEADER_FULLSCREEN,
-            HeaderPart::Item { item: HeaderItem::Workspaces, .. } => MessageId::WORKSPACE_WORKSPACES,
-            _ => return None,
-        };
-        return Some(loc.text(msg).to_string());
-    }
-    match (parts.panel(hit), snap) {
-        (Some((_, PanelPart::ToolbarTile { control, .. })), Some(s)) => {
-            Some(toolbar_tile_tooltip(control, s, loc))
-        }
+    if let Some(tip) = parts.with_header(hit, |hp| match hp {
+        HeaderPart::WindowControl(b) => Some(window_control_labels(loc).label_for(*b, max).to_owned()),
+        HeaderPart::ZenButton => Some(loc.text(MessageId::COMMAND_ZEN_MODE).to_string()),
+        HeaderPart::Item { item: HeaderItem::Settings, .. } => Some(loc.text(MessageId::WORKSPACE_HEADER_SETTINGS).to_string()),
+        HeaderPart::Item { item: HeaderItem::Fullscreen, .. } => Some(loc.text(MessageId::WORKSPACE_HEADER_FULLSCREEN).to_string()),
+        HeaderPart::Item { item: HeaderItem::Workspaces, .. } => Some(loc.text(MessageId::WORKSPACE_WORKSPACES).to_string()),
         _ => None,
+    }).flatten() {
+        return Some(tip);
     }
+    let s = snap?;
+    parts.with_panel(hit, |_, part| match part {
+        PanelPart::ToolbarTile { control, .. } => Some(toolbar_tile_tooltip(*control, s, loc)),
+        _ => None,
+    }).flatten()
 }
 
 pub(crate) fn target_rect(state: &HostState, target: TargetQuery) -> Option<Rect> {
     use {HeaderPart as HP, OverlayPart as OP, PanelPart as PP, TargetQuery as Q, WorkspacePart as WP};
     let (h, p) = (&state.hits, &state.parts);
     let vp = Rect::new(0.0, 0.0, state.last_viewport[0], state.last_viewport[1]);
-    let fh = |f: &dyn Fn(&HP) -> bool| h.iter().find_map(|(r, x)| p.header(*x).filter(f).map(|_| *r));
+    let fh = |f: &dyn Fn(&HP) -> bool| h.iter().find_map(|(r, x)| p.with_header(*x, f).filter(|&ok| ok).map(|_| *r));
     let fw = |f: &dyn Fn(&WP) -> bool| h.iter().find_map(|(r, x)| p.workspace(*x).filter(f).map(|_| *r));
-    let fp = |f: &dyn Fn(&PP) -> bool| h.iter().find_map(|(r, x)| p.panel(*x).filter(|(_, b)| f(b)).map(|_| *r));
-    let fo = |f: &dyn Fn(&OP) -> bool| h.iter().find_map(|(r, x)| p.popups(*x).filter(f).map(|_| *r));
+    let fp = |f: &dyn Fn(&PP) -> bool| h.iter().find_map(|(r, x)| p.with_panel(*x, |_, b| f(b)).filter(|&ok| ok).map(|_| *r));
+    let fo = |f: &dyn Fn(&OP) -> bool| h.iter().find_map(|(r, x)| p.with_popups(*x, f).filter(|&ok| ok).map(|_| *r));
     let grip = |pan: Panel| {
         let gid = state.resolved.as_ref()?.groups.iter().find(|g| g.panels.contains(&pan))?.id;
         fw(&|w| matches!(w, WP::GroupGrip { group, .. } if *group == gid))

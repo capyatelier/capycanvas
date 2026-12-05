@@ -1365,13 +1365,18 @@ impl ShellState {
                 Some((ps, local)) => (Some(ps), local),
                 None => (None, pos_logical),
             };
-            let press_grant = if phase == PenContactPhase::Down && popup_surface.is_none() {
+            let press_grant = if phase == PenContactPhase::Down
+                && popup_surface.is_none()
+                && self.router.hits_ui(routed_pos)
+            {
                 self.clear_pointer_grant(pointer_id);
                 let (press_gen, grant) = self.issue_win32_grant(u64::from(pointer_id));
                 self.pointer_grant_gens.insert(pointer_id, press_gen);
                 Some(grant)
             } else {
-                if matches!(phase, PenContactPhase::Up | PenContactPhase::Cancel) {
+                if matches!(phase, PenContactPhase::Up | PenContactPhase::Cancel)
+                    && !self.pointer_grant_gens.is_empty()
+                {
                     self.clear_pointer_grant(pointer_id);
                 }
                 None

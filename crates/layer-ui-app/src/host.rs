@@ -153,7 +153,7 @@ impl HostState {
         pending_close_confirm(&self.snapshot.as_ref()?.host.requests)
     }
     pub(crate) fn find_header_rect(&self, pred: impl Fn(&HeaderPart) -> bool) -> Option<Rect> {
-        self.hits.iter().find_map(|(r, h)| self.parts.header(*h).filter(|p| pred(p)).map(|_| *r))
+        self.hits.iter().find_map(|(r, h)| self.parts.with_header(*h, &pred).filter(|&ok| ok).map(|_| *r))
     }
     pub(crate) fn canvas_view_info_rect(&self) -> Rect {
         let (vp, w, h) = (self.last_viewport, om::CAMERA_BADGE_WIDTH, om::CAMERA_BADGE_HEIGHT);
@@ -486,10 +486,10 @@ impl WorkspaceHost {
         let parts = &self.state.parts;
         self.state.shell.direct_scroll_targets(
             &self.state.property_nodes.scrolls,
-            |h| match parts.panel(*h) {
-                Some((_, PanelPart::ScrollArea { key, max_scroll_y, .. })) => Some((key, max_scroll_y)),
+            |h| parts.with_panel(*h, |_, part| match part {
+                PanelPart::ScrollArea { key, max_scroll_y, .. } => Some((*key, *max_scroll_y)),
                 _ => None,
-            },
+            }).flatten(),
             |k| self.state.panels.scroll_offset(k),
         )
     }
@@ -875,6 +875,13 @@ impl WorkspaceHost {
         self.finish_outcome(w, t)
     }
     #[cfg(test)] pub(crate) fn parts(&self) -> &ScenePartTables { &self.state.parts }
+    #[cfg(test)] pub(crate) fn mount_parts_ptr(&self, key: &ComponentKey) -> Option<usize> {
+        self.components.mounts().get(key).and_then(|m| self.state.parts.mount_parts_ptr(m))
+    }
+    #[cfg(test)] pub(crate) fn a11y_bindings_len(&self, key: &ComponentKey) -> usize {
+        self.components.mounts().get(key).map_or(0, |m| self.state.a11y_bindings.mount_len(m))
+    }
+    #[cfg(test)] pub(crate) fn submitted_inputs_len(&self) -> usize { self.submitted_inputs.len() }
     #[cfg(test)] pub(crate) fn header_revision(&self) -> u64 { self.components.revision(&ComponentKey::Header).unwrap_or(0) }
     #[cfg(test)] pub(crate) fn group_revision(&self, id: u32) -> Option<u64> { self.components.revision(&ComponentKey::Group(id)) }
     #[cfg(test)] pub(crate) fn drawer_revision(&self, id: DrawerId) -> Option<u64> { self.components.revision(&ComponentKey::Drawer(id)) }

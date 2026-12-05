@@ -697,6 +697,7 @@ pub struct CapyCtkApp {
     non_canvas_focus: Arc<AtomicBool>,
     navigator_overviews: Vec<NavigatorOverviewSpec>,
     chrome: ChromePublisher,
+    env_dark_override: Option<bool>,
 }
 
 impl CapyCtkApp {
@@ -714,6 +715,7 @@ impl CapyCtkApp {
                 last_full_cache: false,
                 last_hold: false,
             },
+            env_dark_override: dark_theme_override_from_env(),
         }
     }
 
@@ -801,6 +803,7 @@ impl CtkApp for CapyCtkApp {
 
     fn resize_fallback(&self) -> ResizeFallback<UiSnapshot> {
         let chrome = Arc::clone(&self.chrome.chrome);
+        let env_dark = self.env_dark_override;
         Box::new(move |logical_size, scale, window_chrome, snapshot, now_ns| {
             let mut host = WorkspaceHost::new();
             host.set_accessibility_active(false);
@@ -811,7 +814,7 @@ impl CtkApp for CapyCtkApp {
             let built = host.build_scene(
                 [logical_size[0].max(1) as f32, logical_size[1].max(1) as f32],
                 scale.max(0.5) as f32,
-                dark_theme_override_from_env(),
+                env_dark,
                 now_ns,
             );
             chrome.still_backdrops.store(Arc::new(ScaledStillBackdrops {
@@ -1025,7 +1028,7 @@ impl CtkApp for CapyCtkApp {
                         let (_built, inv) = self.host.build_scene_with_inventory(
                             viewport,
                             scale,
-                            dark_theme_override_from_env(),
+                            self.env_dark_override,
                             now_ns,
                         );
                         let _ = reply.send(inv);
@@ -1062,7 +1065,7 @@ impl CtkApp for CapyCtkApp {
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<CapyAction> {
         let built = self
             .host
-            .build_scene(vp, scale, dark_theme_override_from_env(), now_ns);
+            .build_scene(vp, scale, self.env_dark_override, now_ns);
         let mut actions: Vec<CapyAction> = built
             .actions
             .into_iter()
@@ -1110,7 +1113,7 @@ impl CtkApp for CapyCtkApp {
             logical_size: popup.logical_size,
             grab: popup.grab,
             opened_input_ns: popup.opened_input_ns,
-            content_rev: self.host.popup_content_rev(dark_theme_override_from_env()),
+            content_rev: self.host.popup_content_rev(self.env_dark_override),
         })
     }
 
@@ -1121,7 +1124,7 @@ impl CtkApp for CapyCtkApp {
         };
         Some(
             self.host
-                .build_popup_scene(&popup, dark_theme_override_from_env(), scale),
+                .build_popup_scene(&popup, self.env_dark_override, scale),
         )
     }
 
@@ -1424,9 +1427,8 @@ mod tests {
             tx.send(UiMsg::App(CapyUiEvent::Sync(reply_tx), Delivery::AfterRender)).unwrap();
             reply_rx.recv_timeout(Duration::from_secs(2)).expect("ui sync");
             for msg in comp_rx.try_iter() {
-                if let ctk_runtime::state::CompMsg::Scene { scene_seq, scene, .. } = msg {
-                    shared.ui.publish_presented_hits(scene_seq, scene.hit_regions.clone());
-                    let _ = tx.send(UiMsg::ScenePresented { scene_seq });
+                if let ctk_runtime::state::CompMsg::Scene { scene_seq, hit_regions, .. } = msg {
+                    shared.ui.publish_presented_hits_arc(scene_seq, hit_regions);
                 }
             }
             let (r2_tx, r2_rx) = mpsc::channel();
@@ -1802,8 +1804,8 @@ mod tests {
         let take_latest_scene = || {
             let mut latest = None;
             for msg in comp_rx.try_iter() {
-                if let CompMsg::Scene { scene_seq, scene, .. } = msg {
-                    latest = Some((scene_seq, scene));
+                if let CompMsg::Scene { scene_seq, hit_regions, .. } = msg {
+                    latest = Some((scene_seq, hit_regions));
                 }
             }
             latest.expect("submitted scene")
@@ -1812,9 +1814,8 @@ mod tests {
         ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
         sync_only();
         assert_eq!(shared.ui.presented_scene_seq(), 0, "unpresented scene must not publish hits");
-        let (seq_a, scene_a) = take_latest_scene();
-        shared.ui.publish_presented_hits(seq_a, scene_a.hit_regions.clone());
-        ui_tx.send(UiMsg::ScenePresented { scene_seq: seq_a }).unwrap();
+        let (seq_a, hits_a) = take_latest_scene();
+        shared.ui.publish_presented_hits_arc(seq_a, hits_a);
         sync_only();
         let row_a_rect = query_target(TargetQuery::LayerRow(layer_a));
         let row_pixel = [row_a_rect.x + row_a_rect.width * 0.5, row_a_rect.y + row_a_rect.height * 0.5];
@@ -1828,7 +1829,7 @@ mod tests {
         assert_ne!(layer_a, layer_b);
         ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
         sync_only();
-        let (seq_b, scene_b) = take_latest_scene();
+        let (seq_b, hits_b) = take_latest_scene();
         assert!(seq_b > seq_a);
         assert_eq!(shared.ui.presented_scene_seq(), seq_a, "delayed B must keep A presented");
 
@@ -1868,8 +1869,7 @@ mod tests {
             "click before B presentation must select visible layer A ({layer_a}), got {before_ack:?}"
         );
 
-        shared.ui.publish_presented_hits(seq_b, scene_b.hit_regions.clone());
-        ui_tx.send(UiMsg::ScenePresented { scene_seq: seq_b }).unwrap();
+        shared.ui.publish_presented_hits_arc(seq_b, hits_b);
         sync_only();
         let _ = action_rx.try_iter().count();
         let _ = click(row_pixel, 200);
@@ -1890,7 +1890,7 @@ mod tests {
         snap = snap.publish_session(&mut session, c_zen, seq);
         ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
         sync_only();
-        let (seq_c, scene_c) = take_latest_scene();
+        let (seq_c, hits_c) = take_latest_scene();
         assert!(seq_c > seq_b);
 
         let pre_zen = click(blend_pixel, 300);
@@ -1898,8 +1898,7 @@ mod tests {
             !pre_zen.iter().any(|a| matches!(a, RouterAction::ContentPointer { .. })),
             "before Zen scene C is presented, blend pixel must still hit UI chrome"
         );
-        shared.ui.publish_presented_hits(seq_c, scene_c.hit_regions.clone());
-        ui_tx.send(UiMsg::ScenePresented { scene_seq: seq_c }).unwrap();
+        shared.ui.publish_presented_hits_arc(seq_c, hits_c);
         sync_only();
         let post_zen = click(blend_pixel, 400);
         assert!(

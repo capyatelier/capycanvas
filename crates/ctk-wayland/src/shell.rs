@@ -3473,12 +3473,12 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                             state.router.capture_pen_for_ui(tool_id);
                             return;
                         }
-                        let seat_id = state.seat_id();
                         let press_grant = if phase == PenContactPhase::Down
                             && popup_surface.is_none()
                             && state.active_menu.is_none()
                             && state.router.hits_ui(committed.logical_position)
                         {
+                            let seat_id = state.seat_id();
                             committed
                                 .down_serial
                                 .map(|s| state.serials.record_pen_down(seat_id, tool_id, s))

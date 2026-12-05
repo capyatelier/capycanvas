@@ -2371,4 +2371,18 @@ mod tests {
         ));
         assert!(f.ui_rx.try_recv().is_err());
     }
+
+    #[test]
+    fn canvas_latched_pen_crossing_ui_panel_sends_zero_ui_messages() {
+        let mut f = RouterFixture::new();
+        assert_eq!(f.pen(5, PenContactPhase::Down, [450.0, 200.0], 10), (true, vec![]));
+        assert!(f.ui_rx.try_recv().is_err());
+        for i in 0..20 {
+            let pt = [40.0 + i as f32 * 2.0, 40.0 + i as f32];
+            assert_eq!(f.pen(5, PenContactPhase::Move, pt, 20 + i as u64), (true, vec![]));
+            assert!(f.ui_rx.try_recv().is_err());
+        }
+        assert_eq!(f.pen(5, PenContactPhase::Up, [80.0, 60.0], 100), (true, vec![]));
+        assert!(f.ui_rx.try_recv().is_err());
+    }
 }

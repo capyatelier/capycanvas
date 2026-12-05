@@ -709,6 +709,7 @@ fn run_compositor<App: CtkApp>(
 
     let mut current_extent: Option<BucketedExtent> = None;
     let mut latest_scene: Option<Arc<SceneTransaction>> = None;
+    let mut latest_hit_regions: Option<Arc<ctk_scene::HitTestRegions>> = None;
     let mut frame_scene: Option<SceneTransaction> = None;
     let mut current_scene_seq = 0u64;
     let mut last_presented_scene_seq = 0u64;
@@ -750,6 +751,7 @@ fn run_compositor<App: CtkApp>(
             CompMsg::Scene {
                 scene_seq,
                 scene,
+                hit_regions,
                 motion: next_motion,
                 animating: next_animating,
                 input_ns,
@@ -761,6 +763,7 @@ fn run_compositor<App: CtkApp>(
                     pending_damage.merge_scene(prev);
                 }
                 latest_scene = Some(scene);
+                latest_hit_regions = Some(hit_regions);
                 latest_scene_presented = false;
                 current_scene_seq = scene_seq;
                 fallback_scene_active = false;
@@ -1059,7 +1062,9 @@ fn run_compositor<App: CtkApp>(
             );
             scene.full_redraw = true;
             pending_damage.mark_full();
+            let fb_hits = Arc::new(std::mem::take(&mut scene.hit_regions));
             latest_scene = Some(Arc::new(scene));
+            latest_hit_regions = Some(fb_hits);
             latest_scene_presented = false;
             fallback_scene_active = true;
             motion.clear_all_local_offsets();
@@ -1134,14 +1139,13 @@ fn run_compositor<App: CtkApp>(
             scene_replaced = false;
             latest_scene_presented = true;
             let presented_seq = if fallback_scene_active { 0 } else { current_scene_seq };
-            if fallback_scene_active || presented_seq != last_presented_scene_seq {
+            if (fallback_scene_active || presented_seq != last_presented_scene_seq)
+                && let Some(regions) = latest_hit_regions.as_ref()
+            {
                 shared
                     .ui
-                    .publish_presented_hits(presented_seq, active_scene.hit_regions.clone());
+                    .publish_presented_hits_arc(presented_seq, Arc::clone(regions));
                 last_presented_scene_seq = presented_seq;
-                if presented_seq != 0 {
-                    let _ = ui_tx.send(UiMsg::ScenePresented { scene_seq: presented_seq });
-                }
             }
             pending_damage.clear();
             dirty_input_ns = 0;
@@ -1281,14 +1285,13 @@ fn run_compositor<App: CtkApp>(
         scene_replaced = false;
         latest_scene_presented = true;
         let presented_seq = if fallback_scene_active { 0 } else { current_scene_seq };
-        if fallback_scene_active || presented_seq != last_presented_scene_seq {
+        if (fallback_scene_active || presented_seq != last_presented_scene_seq)
+            && let Some(regions) = latest_hit_regions.as_ref()
+        {
             shared
                 .ui
-                .publish_presented_hits(presented_seq, active_scene.hit_regions.clone());
+                .publish_presented_hits_arc(presented_seq, Arc::clone(regions));
             last_presented_scene_seq = presented_seq;
-            if presented_seq != 0 {
-                let _ = ui_tx.send(UiMsg::ScenePresented { scene_seq: presented_seq });
-            }
         }
         pending_damage.clear();
         dirty_input_ns = 0;

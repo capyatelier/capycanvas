@@ -566,6 +566,7 @@ pub fn spawn_ui_thread<App: CtkApp>(
                 scale: 1.0,
                 initialized: false,
                 scene_seq: 0,
+                last_presented_scene_seq: 0,
                 last_font_epoch: ctk::style::text_measure::font_epoch(),
                 active_direct_contact: None,
                 last_direct_gesture: None,
@@ -594,6 +595,7 @@ struct UiLoop<App: CtkApp> {
     scale: f64,
     initialized: bool,
     scene_seq: u64,
+    last_presented_scene_seq: u64,
     last_font_epoch: u64,
     active_direct_contact: Option<DirectContact>,
     last_direct_gesture: Option<DirectGestureState>,
@@ -616,7 +618,16 @@ impl<App: CtkApp> UiLoop<App> {
         applied == Some(generation) && desired == Some(generation)
     }
 
+    fn sync_presented_scene(&mut self) {
+        let seq = self.shared.ui.presented_scene_seq();
+        if seq != 0 && seq != self.last_presented_scene_seq {
+            self.last_presented_scene_seq = seq;
+            let _ = self.app.notify(AppEvent::ScenePresented { scene_seq: seq });
+        }
+    }
+
     fn process(&mut self, m: UiMsg<App::Snapshot, App::Query>) {
+        self.sync_presented_scene();
         let now = self.shared.now_ns();
         let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
         let dispatched = match m {
@@ -672,6 +683,7 @@ impl<App: CtkApp> UiLoop<App> {
                 DispatchedMsg::event(AppEvent::ScrollOffsetSync { key, offset_y })
             }
             UiMsg::ScenePresented { scene_seq } => {
+                self.last_presented_scene_seq = self.last_presented_scene_seq.max(scene_seq);
                 DispatchedMsg::event(AppEvent::ScenePresented { scene_seq })
             }
             UiMsg::CompositorSettled { scene_seq } => {
@@ -985,10 +997,11 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             dirty.a11y = true;
         }
         if dirty.rebuild {
+            self.sync_presented_scene();
             let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
             let sc = self.scale.max(0.5) as f32;
             let build_start = std::time::Instant::now();
-            let built = self.app.build_scene(vp, sc, now_ns);
+            let mut built = self.app.build_scene(vp, sc, now_ns);
             let ui_build_ns = build_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             for action in built.actions {
                 self.action_sink.send_action(action);
@@ -996,10 +1009,12 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             self.send_effects(built.effects, latest_input_ns, 0);
             self.scene_seq = self.scene_seq.wrapping_add(1).max(1);
             self.app.on_scene_submitted(self.scene_seq);
+            let hit_regions = Arc::new(std::mem::take(&mut built.scene.hit_regions));
             let _ = self.comp_tx.send(CompMsg::Scene {
                 scene_seq: self.scene_seq,
                 scene: Arc::new(built.scene),
-                motion: built.motion,
+                hit_regions,
+                motion: Box::new(built.motion),
                 animating: built.animating,
                 input_ns: latest_input_ns,
                 ui_build_ns,

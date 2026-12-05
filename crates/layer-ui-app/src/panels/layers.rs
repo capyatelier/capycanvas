@@ -1,4 +1,4 @@
-use std::{cell::Cell, collections::HashMap};
+use std::{cell::Cell, collections::HashMap, sync::Arc};
 
 use accesskit::{Action, HasPopup, NodeId, Role};
 use ctk::a11y::{labeled_button, labeled_node};
@@ -33,7 +33,7 @@ use crate::panels::{
     PanelModule, PanelPart, cancel_slider_group, handle_scroll_view_pointer,
     handle_scrollbar_pointer, handle_slider_group_pointer,
 };
-use crate::popup::active_document_id;
+use crate::popup::active_document_id_str;
 use crate::{
     SliderId, host::DirectGestureBinding, inventory::ElementKind,
     panel_ctx::PanelContentContext, property_nodes::PropertyTarget,
@@ -453,9 +453,11 @@ fn paint_layers_content(
     ctx: &mut PanelContentContext<'_>, body: Rect, state: &LayersPaintState<'_>,
 ) -> Option<Rect> {
     let (snapshot, m) = (ctx.snapshot, ctx.theme.metrics);
+    let doc_id_str = active_document_id_str(snapshot);
+    let doc_id_arc: Option<Arc<str>> = ctx.declares_a11y().then(|| doc_id_str.map(Arc::<str>::from)).flatten();
     let (sp, pad) = (m.spacing, m.spacing.pad_compact);
     let header_r = place(body, Span::inset(pad, HEADER_MIN_WIDTH), Span::start(pad, HEADER_HEIGHT));
-    paint_layers_header(ctx, header_r, state.blend_anchor);
+    paint_layers_header(ctx, header_r, state.blend_anchor, doc_id_arc.as_ref());
 
     let show_footer = body.height >= HEADER_HEIGHT + FOOTER_HEIGHT + FOOTER_SHOW_MIN_LIST_HEIGHT;
     let footer_h = if show_footer { FOOTER_HEIGHT + pad } else { 0.0 };
@@ -506,7 +508,9 @@ fn paint_layers_content(
                 idx, row_r, list_vp, row_tx, scroll_id: scope.scroll_id, scroll_y: scope.offset_y,
                 swipe_dx, list_node,
             };
-            if let Some(b) = paint_layer_row(ctx, state, layer, layout) { rename_box = Some(b); }
+            if let Some(b) = paint_layer_row(ctx, state, layer, layout, doc_id_str, doc_id_arc.as_ref()) {
+                rename_box = Some(b);
+            }
             if let Some((target, frac)) = state.drop_hint && target == layer.id {
                 let y = if frac < 0.5 { row_r.y - sp.xs } else { row_r.max_y() + 1.0 };
                 let ind = Rect::new(row_r.x, y, row_r.width, DROP_INDICATOR_HEIGHT);
@@ -523,6 +527,7 @@ fn paint_layers_content(
 
 fn paint_layers_header(
     ctx: &mut PanelContentContext<'_>, rect: Rect, blend_anchor: &Cell<Option<(u64, NodeId, Rect)>>,
+    doc_id: Option<&Arc<str>>,
 ) {
     let (snapshot, m) = (ctx.snapshot, ctx.theme.metrics);
     let (tools, loc) = (&snapshot.document.layer_tools, &snapshot.settings.localization);
@@ -560,7 +565,7 @@ fn paint_layers_header(
         if blend_enabled {
             blend_anchor.set(Some((layer_id, blend_node, world_r)));
             ctx.bind_a11y(blend_node, A11yBinding::LayerBlend {
-                layer_id, anchor: world_r, document_id: active_document_id(snapshot),
+                layer_id, anchor: world_r, document_id: doc_id.cloned(),
             });
         }
         ctx.declare(None, blend_node, || {
@@ -638,7 +643,7 @@ struct LayerRowLayout {
 
 fn paint_layer_row(
     ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'_>,
-    layer: &LayerState, layout: LayerRowLayout,
+    layer: &LayerState, layout: LayerRowLayout, doc_id_str: Option<&str>, doc_id: Option<&Arc<str>>,
 ) -> Option<Rect> {
     use LayerIconTone as Tone;
     let LayerRowLayout { idx, row_r, list_vp, row_tx, scroll_id, scroll_y, swipe_dx, list_node } = layout;
@@ -685,8 +690,7 @@ fn paint_layer_row(
         id: layer.id, tx: row_tx, row_offset_x: row_r.x - body_hit.x, row_width: row_r.width,
         can_swipe_left: !layer.swipe_actions.is_empty(), right_swipe: layer.right_swipe.clone(),
     };
-    let doc_id = active_document_id(ctx.snapshot);
-    let row_node = layer_row_node_id(ctx.panel_mount, doc_id.as_deref(), layer.id);
+    let row_node = layer_row_node_id(ctx.panel_mount, doc_id_str, layer.id);
     let row_state = ctx.interaction_for(&row_part, (idx < 512).then_some(row_node))
         .with(Interaction::SELECTED, layer.selected);
 
@@ -773,7 +777,7 @@ fn paint_layer_row(
             scope: FocusScopeId::ROOT, takes_text: true, takes_space: true,
         }, ctx.component_key());
         ctx.bind_a11y(rename_node, A11yBinding::Layer {
-            kind: LayerA11yKind::RenameInput, document_id: doc_id.clone(), layer_id: layer.id,
+            kind: LayerA11yKind::RenameInput, document_id: doc_id.cloned(), layer_id: layer.id,
         });
         rename_box = Some(box_r.translate(swipe_dx, -ctx.paint.scroll_y()));
         rename_hit = Some((box_r, rename_part));
@@ -804,10 +808,10 @@ fn paint_layer_row(
     let sel = UiAction::Layer { action: LayerAction::ToggleSelection { id: layer.id } };
     let vis_hit = ctx.push_action_hit(eye_r.translate(swipe_dx, 0.0), hash_key((4u8, layer.id)), vis);
     let sel_hit = ctx.push_action_hit(sel_r.translate(swipe_dx, 0.0), hash_key((5u8, layer.id)), sel);
-    if idx < 512 {
+    if idx < 512 && ctx.declares_a11y() {
         let loc = &*ctx.snapshot.settings.localization;
         let bind = |ctx: &mut PanelContentContext<'_>, node, kind| {
-            ctx.bind_a11y(node, A11yBinding::Layer { kind, document_id: doc_id.clone(), layer_id: layer.id });
+            ctx.bind_a11y(node, A11yBinding::Layer { kind, document_id: doc_id.cloned(), layer_id: layer.id });
         };
         bind(ctx, row_node, LayerA11yKind::Row);
         ctx.declare(Some(list_node), row_node, || {
@@ -817,7 +821,7 @@ fn paint_layer_row(
             row
         });
         if let Some(r) = vis_hit {
-            let n = layer_visibility_node_id(ctx.panel_mount, doc_id.as_deref(), layer.id);
+            let n = layer_visibility_node_id(ctx.panel_mount, doc_id_str, layer.id);
             bind(ctx, n, LayerA11yKind::Visibility);
             ctx.declare(Some(row_node), n, || {
                 let lbl = loc.text(MessageId::RESOURCES_LAYER_MENU_VISIBILITY);
@@ -825,7 +829,7 @@ fn paint_layer_row(
             });
         }
         if let Some(r) = sel_hit {
-            let n = layer_selection_node_id(ctx.panel_mount, doc_id.as_deref(), layer.id);
+            let n = layer_selection_node_id(ctx.panel_mount, doc_id_str, layer.id);
             bind(ctx, n, LayerA11yKind::Selection);
             ctx.declare(Some(row_node), n, || {
                 let selected = loc.text(MessageId::NATIVE_SEARCH_SELECTED);
@@ -834,7 +838,7 @@ fn paint_layer_row(
                 sel
             });
         }
-        let name_node = layer_name_node_id(ctx.panel_mount, doc_id.as_deref(), layer.id);
+        let name_node = layer_name_node_id(ctx.panel_mount, doc_id_str, layer.id);
         bind(ctx, name_node, LayerA11yKind::Name);
         ctx.declare(Some(row_node), name_node, || {
             labeled_button(format!("layer-{}-name", layer.id), layer.label.as_str(), body_hit)

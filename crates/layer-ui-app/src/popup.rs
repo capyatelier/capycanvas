@@ -14,13 +14,17 @@ pub type AppPopupItemLayout = PopupItemLayout<UiAction>;
 pub type AppPopupModel = PopupModel<AppPopupKey, UiAction>;
 pub type AppPopupStack = PopupStack<AppPopupKey, UiAction>;
 
-pub fn active_document_id(snap: &UiSnapshot) -> Option<String> {
+pub fn active_document_id_str(snap: &UiSnapshot) -> Option<&str> {
     snap.document
         .tabs
         .iter()
         .find(|t| t.active)
         .or_else(|| snap.document.tabs.first())
-        .map(|t| t.id.clone())
+        .map(|t| t.id.as_str())
+}
+
+pub fn active_document_id(snap: &UiSnapshot) -> Option<String> {
+    active_document_id_str(snap).map(str::to_owned)
 }
 
 pub fn menu_sections(model: &ContextMenu) -> Vec<Vec<PopupItemSpec<UiAction>>> {

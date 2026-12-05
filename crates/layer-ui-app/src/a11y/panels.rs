@@ -10,7 +10,7 @@ use layer_ui_kit::CAPY_METRICS;
 use crate::{
     SliderId, drawers::resolve_drawer_placement, hit::{ComponentKey, DrawerId, PanelSlot},
     host::{CapyCtx, CapyEventCtx, HostState}, panel_ctx::resolve_slider_position,
-    panels::AppIntent, popup::active_document_id, targets::{A11yBinding, LayerA11yKind},
+    panels::AppIntent, popup::active_document_id_str, targets::{A11yBinding, LayerA11yKind},
 };
 use super::{
     COLUMN_DRAWER_BASE, LAYER_RENAME_NODE_ID, LAYER_RENAME_RUN_NODE_ID, PANEL_GROUP_BASE,
@@ -71,8 +71,8 @@ fn emit_panel_content(
         && let Some((lid, editor)) = s.panels.inline_rename_for(mount)
         && snap.document.layers.iter().any(|l| l.id == lid)
     {
-        let doc = active_document_id(snap);
-        let row_node = layer_row_node_id(mount, doc.as_deref(), lid);
+        let doc = active_document_id_str(snap);
+        let row_node = layer_row_node_id(mount, doc, lid);
         let scope = |base: NodeId| if s.panels.is_primary(mount) { base } else { keyed_node(base.0, mount) };
         let (rename_node, run_node) = (scope(LAYER_RENAME_NODE_ID), scope(LAYER_RENAME_RUN_NODE_ID));
         let (input, run) = editor.accessibility(format!("layer-{lid}-rename"), "Rename layer", run_node);
@@ -94,7 +94,7 @@ pub(crate) fn action_panel(
             Some(action_update(UiAction::ActivateTile { panel, tile: tile_id }))
         }
         B::LayerBlend { layer_id, anchor, document_id } if req.action == Action::Click => {
-            if active_document_id(ctx.state().snapshot.as_deref()?) != document_id {
+            if active_document_id_str(ctx.state().snapshot.as_deref()?) != document_id.as_deref() {
                 return Some(Update::ignored());
             }
             Some(Update::intent(AppIntent::OpenLayerBlendMenu {
@@ -154,7 +154,7 @@ fn live_layer<'a>(
     s: &'a HostState, document_id: Option<&str>, layer_id: u64,
 ) -> Option<&'a layer_ui::LayerState> {
     let snap = s.snapshot.as_deref()?;
-    (active_document_id(snap).as_deref() == document_id)
+    (active_document_id_str(snap) == document_id)
         .then(|| snap.document.layers.iter().find(|l| l.id == layer_id)).flatten()
 }
 

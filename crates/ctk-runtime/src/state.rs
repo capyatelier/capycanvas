@@ -304,7 +304,7 @@ impl ShellOwned {
 #[derive(Clone, Debug, Default)]
 pub struct PresentedHitSnapshot {
     pub scene_seq: u64,
-    pub regions: HitTestRegions,
+    pub regions: Arc<HitTestRegions>,
 }
 
 pub struct UiOwned {
@@ -319,6 +319,10 @@ impl UiOwned {
     }
 
     pub fn publish_presented_hits(&self, scene_seq: u64, regions: HitTestRegions) {
+        self.publish_presented_hits_arc(scene_seq, Arc::new(regions));
+    }
+
+    pub fn publish_presented_hits_arc(&self, scene_seq: u64, regions: Arc<HitTestRegions>) {
         self.presented_hits
             .store(Arc::new(PresentedHitSnapshot { scene_seq, regions }));
     }
@@ -508,7 +512,8 @@ pub enum CompMsg {
     Scene {
         scene_seq: u64,
         scene: Arc<SceneTransaction>,
-        motion: CompositorMotionState,
+        hit_regions: Arc<HitTestRegions>,
+        motion: Box<CompositorMotionState>,
         animating: bool,
         input_ns: u64,
         ui_build_ns: u64,

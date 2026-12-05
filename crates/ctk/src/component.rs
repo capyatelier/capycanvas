@@ -285,9 +285,9 @@ impl<C: Component> Components<C> {
 
     fn sync_order_inner(&mut self, keys: &[C::Key], mut create: impl FnMut(&C::Key) -> C) {
         if self.entries.len() == keys.len()
+            && self.mounts.len() == keys.len()
             && self.entries.iter().zip(keys.iter()).all(|(e, k)| e.key() == *k)
         {
-            self.mounts.sync_keys(keys);
             return;
         }
         let mut existing: HashMap<C::Key, C> =
