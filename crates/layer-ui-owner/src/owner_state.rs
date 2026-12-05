@@ -51,6 +51,8 @@ pub enum OwnerMsg {
         accepted_ns: u64,
     },
     RequestThumbnails(Vec<(u64, u64, bool)>),
+    RequestBrushSwatches(Vec<u32>),
+    RequestWaveform(u64),
     WorkspaceTick,
     SwitchWorkspace(String, mpsc::Sender<Result<(), String>>),
     OpenPath(PathBuf, mpsc::Sender<Result<[u32; 2], String>>),
@@ -70,6 +72,10 @@ pub enum OwnerMsg {
         input_ns: u64,
     },
     SelectDrawingTab(String),
+    CloseDrawingTab(String),
+    ReorderDrawingTab { id: String, before_id: Option<String> },
+    DrawingTabOrderHistory { redo: bool },
+    RestartCanvas,
     #[cfg(any(test, feature = "test-support"))]
     InjectStallMs(u64),
     #[cfg(any(test, feature = "test-support"))]

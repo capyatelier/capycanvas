@@ -869,7 +869,7 @@ enum ToyKey {
     Slider,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ToyTarget {
     ButtonHit(u32),
     SliderHit,
@@ -2293,6 +2293,85 @@ fn hover_rebuilds_only_component_that_reads_interaction_and_ignores_empty_space(
 }
 
 #[test]
+fn pointer_press_rebuilds_only_interactive_component() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum PressKey { Interactive, Static, Header, Popups }
+    struct PressComp { key: PressKey, rect: Rect, reads: bool }
+    impl crate::Component for PressComp {
+        type Key = PressKey;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> PressKey { self.key }
+        fn fingerprint(&self, _: &()) -> u64 { 1 }
+        fn build(&mut self, _: &(), out: &mut crate::PaintCtx<'_, u8, PressKey>) {
+            let color = if self.reads {
+                let st = out.interaction_for(&1, None);
+                if st.contains(crate::Interaction::PRESSED) {
+                    ctk_scene::Color::WHITE
+                } else {
+                    ctk_scene::Color([0.3; 4])
+                }
+            } else {
+                ctk_scene::Color([0.2; 4])
+            };
+            out.declare(self.rect).fill(color).finish();
+            out.hit(self.rect, 1);
+        }
+        fn handle(
+            &mut self, _: &mut (), _: Option<&crate::RoutedHit<u8, PressKey>>, _: Rect,
+            input: crate::ComponentInput<'_>,
+        ) -> crate::Update<()> {
+            match input {
+                crate::ComponentInput::Pointer(event, _) => match event.phase {
+                    PointerPhase::Down => crate::Update::consumed().with_capture(),
+                    PointerPhase::Up | PointerPhase::Cancel => crate::Update::consumed().with_release(),
+                    _ => crate::Update::consumed(),
+                },
+                _ => crate::Update::ignored(),
+            }
+        }
+    }
+
+    let mut comps = crate::Components::new();
+    comps.push(PressComp { key: PressKey::Interactive, rect: Rect::new(0.0, 0.0, 50.0, 50.0), reads: true });
+    comps.push(PressComp { key: PressKey::Static, rect: Rect::new(60.0, 0.0, 50.0, 50.0), reads: false });
+    let mut shell: crate::WindowShell<u8, u8, u8, u8, PressKey> =
+        crate::WindowShell::new(PressKey::Header, PressKey::Popups, [0, 0, 0]);
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+    let mut splice = assembly.splice_target();
+    comps.build_scene(&(), [200.0, 100.0], 1.0, &mut splice);
+    shell.hits = assembly.hits;
+
+    let down_static = crate::dispatch_pointer_event(
+        &mut comps, &mut shell, &[],
+        PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [80.0, 20.0], [200.0, 100.0], 1),
+        |_, _, _, _, _| false, |_, _| (),
+    );
+    assert!(!down_static.needs_rebuild);
+    let up_static = crate::dispatch_pointer_event(
+        &mut comps, &mut shell, &[],
+        PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Up, [80.0, 20.0], [200.0, 100.0], 2),
+        |_, _, _, _, _| false, |_, _| (),
+    );
+    assert!(!up_static.needs_rebuild);
+
+    let down_interactive = crate::dispatch_pointer_event(
+        &mut comps, &mut shell, &[],
+        PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], [200.0, 100.0], 3),
+        |_, _, _, _, _| false, |_, _| (),
+    );
+    assert!(down_interactive.needs_rebuild);
+    let up_interactive = crate::dispatch_pointer_event(
+        &mut comps, &mut shell, &[],
+        PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Up, [20.0, 20.0], [200.0, 100.0], 4),
+        |_, _, _, _, _| false, |_, _| (),
+    );
+    assert!(up_interactive.needs_rebuild);
+}
+
+#[test]
 fn accessibility_focus_rebuilds_only_when_interactive_owner_changes() {
     use accesskit::{Action, ActionRequest, Node, NodeId, Role};
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2387,7 +2466,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         Header,
         Popups,
     }
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     struct Part(u8);
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Msg {
@@ -2679,7 +2758,7 @@ fn ignored_long_press_preserves_original_capture_through_physical_up() {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     enum Key { Control, Header, Popups }
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     struct Part(u8);
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Msg { Released, Cancelled }

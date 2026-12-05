@@ -123,11 +123,14 @@ pub struct CapyPalette {
     pub surface_strip: Color,
     pub surface_subtle: Color,
     pub source_glass: Color,
+    pub open_tile_glass: Color,
     pub switcher_glass: Color,
+    pub switcher_selection_glass: Color,
     pub document_tab_glass: Color,
     pub selection: Color,
     pub header_selection: Color,
     pub header_selection_hover: Color,
+    pub histogram_colors: [Color; 4],
     pub text: Color,
     pub secondary_text: Color,
     pub accent: Color,
@@ -138,6 +141,7 @@ pub struct CapyPalette {
     pub destructive_fill: Color,
     pub error: Color,
     pub control_fill: Color,
+    pub native_control_fill: Color,
     pub control_hover: Color,
     pub control_active: Color,
     pub switch_track: Color,
@@ -149,6 +153,8 @@ pub struct CapyPalette {
     pub drop_hint_body: Color,
     pub drop_hint_border: Color,
     pub popup_surface: Color,
+    pub tooltip_bg: Color,
+    pub tooltip_fg: Color,
     pub text_input_fill: Color,
     pub checker_light: Color,
     pub checker_dark: Color,
@@ -189,11 +195,14 @@ impl CapyPalette {
             surface_strip: color_from_glass(palette.glass.strip),
             surface_subtle: color_from_glass(palette.glass.chip),
             source_glass: color_from_glass(palette.glass.source),
+            open_tile_glass: color_from_glass(palette.glass.open_tile),
             switcher_glass: color_from_glass(palette.glass.switcher),
+            switcher_selection_glass: color_from_glass(palette.glass.switcher_selection),
             document_tab_glass: color_from_glass(palette.glass.document_tab),
             selection: color_from_glass(palette.glass.selection),
             header_selection: color_from_glass(palette.glass.header_selection),
             header_selection_hover: color_from_hex(palette.header_selection_hover, 1.0),
+            histogram_colors: palette.histogram_colors().map(|h| color_from_hex(h, 1.0)),
             text: color_from_hex(palette.text, 1.0),
             secondary_text,
             accent,
@@ -204,6 +213,7 @@ impl CapyPalette {
             destructive_fill: destructive.with_alpha(0.15),
             error,
             control_fill: color_from_glass(palette.control_fill),
+            native_control_fill: color_from_glass(palette.controls.fill),
             control_hover: color_from_glass(palette.controls.hover),
             control_active: color_from_glass(palette.controls.active),
             switch_track: color_from_glass(palette.controls.switch_track),
@@ -215,6 +225,8 @@ impl CapyPalette {
             drop_hint_body: accent.with_alpha(m.drop_hint_body_alpha),
             drop_hint_border: accent.with_alpha(m.drop_hint_alpha),
             popup_surface: panel_opaque,
+            tooltip_bg: Color::rgba(0.0, 0.0, 6.0 / 255.0, 0.8),
+            tooltip_fg: Color::WHITE,
             text_input_fill: color_from_hex(palette.input, 1.0),
             checker_light,
             checker_dark,
@@ -243,11 +255,14 @@ impl CapyPalette {
             surface_strip: c.surface_strip,
             surface_subtle: c.surface_subtle,
             source_glass: c.surface,
+            open_tile_glass: c.surface,
             switcher_glass: c.surface_subtle,
+            switcher_selection_glass: c.selection,
             document_tab_glass: c.surface_strip,
             selection: c.selection,
             header_selection: c.selection,
             header_selection_hover: c.selection,
+            histogram_colors: [c.destructive, c.accent, c.selection, c.text],
             text: c.text,
             secondary_text: c.secondary_text,
             accent: c.accent,
@@ -258,6 +273,7 @@ impl CapyPalette {
             destructive_fill: c.destructive_fill,
             error: c.error,
             control_fill: c.control_fill,
+            native_control_fill: c.control_fill,
             control_hover: c.control_hover,
             control_active: c.control_hover,
             switch_track: c.control_fill,
@@ -269,6 +285,8 @@ impl CapyPalette {
             drop_hint_body: c.accent.with_alpha(m.drop_hint_body_alpha),
             drop_hint_border: c.accent.with_alpha(m.drop_hint_alpha),
             popup_surface: c.surface,
+            tooltip_bg: c.shadow.with_alpha(0.8),
+            tooltip_fg: Color::WHITE,
             text_input_fill: c.surface_strip,
             checker_light: c.surface_subtle,
             checker_dark: c.surface_strip,
@@ -310,13 +328,14 @@ impl CapyPalette {
     pub fn fingerprint(&self) -> u64 {
         let colors = [
             self.surround, self.panel_opaque, self.tabbar_opaque, self.view, self.card,
-            self.thumb, self.surface, self.surface_strip, self.source_glass, self.surface_subtle,
-            self.switcher_glass, self.selection, self.header_selection, self.document_tab_glass,
-            self.text, self.secondary_text, self.accent, self.accent_fg, self.relationship,
-            self.scrim, self.destructive, self.destructive_fill, self.error, self.control_fill,
-            self.control_hover, self.control_active, self.switch_track, self.border, self.divider,
-            self.popover_border, self.shadow, self.expanded_shadow, self.drop_hint_body,
-            self.drop_hint_border, self.popup_surface, self.text_input_fill,
+            self.thumb, self.surface, self.surface_strip, self.source_glass, self.open_tile_glass,
+            self.surface_subtle, self.switcher_glass, self.switcher_selection_glass,
+            self.selection, self.header_selection, self.header_selection_hover,
+            self.document_tab_glass, self.text, self.secondary_text, self.accent, self.accent_fg,
+            self.relationship, self.scrim, self.destructive, self.destructive_fill, self.error,
+            self.control_fill, self.native_control_fill, self.control_hover, self.control_active, self.switch_track,
+            self.border, self.divider, self.popover_border, self.shadow, self.expanded_shadow,
+            self.drop_hint_body, self.drop_hint_border, self.popup_surface, self.text_input_fill,
             self.checker_light, self.checker_dark, self.swipe_destructive_fill,
         ];
         hash_key((self.dark, colors.map(|c| c.0.map(f32::to_bits))))
@@ -793,9 +812,17 @@ impl ButtonCatalog for CapyTheme {
                 s.pad_x = m.spacing.lg;
             }
             CapyButton::Pill => {
-                s.fill = if sel { c.header_selection } else { Color::TRANSPARENT };
+                s.fill = if sel {
+                    if hov && !pre && !dis {
+                        c.header_selection_hover
+                    } else {
+                        c.switcher_selection_glass
+                    }
+                } else {
+                    Color::TRANSPARENT
+                };
                 s.text = t.label;
-                s.pad_x = m.spacing.md;
+                s.pad_x = m.spacing.lg;
             }
             CapyButton::Ghost => {
                 s.fill = Color::TRANSPARENT;
@@ -871,7 +898,7 @@ impl ButtonCatalog for CapyTheme {
             }
         } else if pre {
             s.fill = alpha_over(s.fill, c.text, press_a);
-        } else if hov {
+        } else if hov && !(class == CapyButton::Pill && sel) {
             s.fill = alpha_over(s.fill, c.text, hover_a);
         }
         s
@@ -1014,11 +1041,17 @@ impl MenuButtonCatalog for CapyTheme {
         let mut s = self.ctk_base().menu_button_style(DefaultClass, tone, state);
         let dis = state.contains(Interaction::DISABLED);
         let sel = state.contains(Interaction::SELECTED);
-        let base_fill = if sel { c.selection } else { c.text_input_fill };
         s.fill = if dis {
-            base_fill.with_alpha(0.45)
+            let base = if sel { c.selection } else { c.native_control_fill };
+            base.with_alpha(base.0[3] * 0.5)
+        } else if sel {
+            self.state_tint(c.selection, state, 0.08, 0.16)
+        } else if state.contains(Interaction::PRESSED) {
+            c.control_active
+        } else if state.contains(Interaction::HOVER) {
+            c.control_hover
         } else {
-            self.state_tint(base_fill, state, 0.08, 0.16)
+            c.native_control_fill
         };
         s.border = self.high_contrast_border();
         s.focus_ring = self.focus_ring(state);
@@ -1099,13 +1132,20 @@ impl TabBarCatalog for CapyTheme {
                 } else {
                     self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)
                 };
-                s.text = if sel { m.typography.header } else { m.typography.body };
+                s.text_color = c.text;
+                s.icon_color = c.text;
+                s.text = m.typography.header;
             }
             CapyTabBar::Document => {
-                let (hov_a, pre_a) = if sel { (0.07, 0.16) } else { (0.03, 0.09) };
-                let base = if sel { c.document_tab_glass } else { Color::TRANSPARENT };
+                let (hov_a, pre_a) = if sel { (0.03, 0.09) } else { (0.07, 0.16) };
+                let base = if sel {
+                    if tone == SurfaceTone::Opaque { c.panel_opaque } else { c.document_tab_glass }
+                } else {
+                    Color::TRANSPARENT
+                };
                 s.tab_fill = self.state_tint(base, state, hov_a, pre_a);
-                s.text = if sel { m.typography.header } else { m.typography.body };
+                s.text_color = c.text;
+                s.text = m.typography.body;
             }
             CapyTabBar::Equal => {
                 s.tab_fill = if sel {
@@ -1149,9 +1189,14 @@ impl MenuCatalog for CapyTheme {
         let mut s = self.ctk_base().menu_style(DefaultClass, tone, state);
         s.surface_fill = c.popup_surface;
         s.surface_border = self.std_border(c.popover_border);
+        s.surface_shadow = self.shadow(false);
+        s.max_width = 360.0;
         s.row_height = 32.0;
-        s.text = m.typography.body;
+        s.text = m.typography.label;
         s.shortcut_text = m.typography.caption;
+        if state.contains(Interaction::DISABLED) {
+            s.text_color = c.text.with_alpha(0.5);
+        }
         if state.contains(Interaction::PRESSED) {
             s.item_fill = c.text.with_alpha(0.16);
         } else if state.contains(Interaction::HOVER) {
@@ -1169,16 +1214,14 @@ impl TooltipCatalog for CapyTheme {
     fn tooltip_style(&self, _: Self::Class, tone: SurfaceTone) -> TooltipStyle {
         let (m, c) = (&self.metrics, &self.palette);
         let mut s = self.ctk_base().tooltip_style(DefaultClass, tone);
-        let pill_bg = if c.dark { c.view } else { c.text };
-        let pill_fg = if c.dark { c.text } else { c.panel_opaque };
-        s.surface_fill = pill_bg.with_alpha(0.94);
-        s.surface_border = self.high_contrast_border();
-        s.text_color = pill_fg;
-        s.text = m.typography.caption;
-        s.radius = m.radius.tab;
-        s.pad_x = 11.0;
-        s.pad_y = 7.0;
-        s.max_width = 280.0;
+        s.surface_fill = c.tooltip_bg;
+        s.surface_border = Border::new(c.tooltip_fg.with_alpha(0.10), m.border.standard);
+        s.text_color = c.tooltip_fg;
+        s.text = m.typography.body;
+        s.radius = 9.0;
+        s.pad_x = 10.0;
+        s.pad_y = 6.0;
+        s.max_width = 320.0;
         s
     }
 }
@@ -1240,17 +1283,13 @@ impl WindowControlsCatalog for CapyTheme {
     ) -> WindowControlsStyle {
         let (m, c) = (&self.metrics, &self.palette);
         let dis = state.contains(Interaction::DISABLED);
-        let alpha = if dis {
-            0.0
-        } else if state.contains(Interaction::PRESSED) {
-            0.22
-        } else if state.contains(Interaction::HOVER) {
-            0.14
+        let disc_fill = if dis {
+            Color::TRANSPARENT
         } else {
-            0.08
+            self.state_tint(c.surface_subtle, state, 0.10, 0.16)
         };
         WindowControlsStyle {
-            disc_fill: if alpha > 0.0 { c.text.with_alpha(alpha) } else { Color::TRANSPARENT },
+            disc_fill,
             disc_border: self.high_contrast_border(),
             focus_ring: self.focus_ring(state),
             icon_color: if dis { c.secondary_text.with_alpha(0.4) } else { c.text },
@@ -1277,10 +1316,11 @@ impl SurfaceCatalog for CapyTheme {
             radius: m.radius.surface,
         };
         match class {
-            CapySurface::Panel | CapySurface::BubbleFace => {}
-            CapySurface::PanelElevated | CapySurface::Sheet => s.shadow = self.shadow(true),
-            CapySurface::HeaderBar | CapySurface::ZenButton => {
-                s.tint = Color::TRANSPARENT;
+            CapySurface::Panel | CapySurface::CollapsedColumn | CapySurface::Sheet
+            | CapySurface::BubbleFace => {}
+            CapySurface::PanelElevated => s.shadow = self.shadow(true),
+            CapySurface::HeaderBar | CapySurface::ZenButton | CapySurface::ZenButtonActive => {
+                s.tint = c.surface_subtle;
                 s.shadow = NO_SHADOW;
             }
             CapySurface::HeaderDocumentTab => {
@@ -1289,11 +1329,6 @@ impl SurfaceCatalog for CapyTheme {
             }
             CapySurface::HeaderWorkspaces => {
                 s.tint = c.switcher_glass;
-                s.shadow = NO_SHADOW;
-            }
-            CapySurface::CollapsedColumn => s.tint = c.source_glass,
-            CapySurface::ZenButtonActive => {
-                s.tint = c.accent;
                 s.shadow = NO_SHADOW;
             }
             CapySurface::Bridge => {

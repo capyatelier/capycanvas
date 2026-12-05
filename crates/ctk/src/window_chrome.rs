@@ -123,6 +123,43 @@ impl WindowChromeState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WindowControlSide {
+    Left,
+    #[default]
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WindowControlOrder {
+    pub side: WindowControlSide,
+    pub buttons: [WindowControlButton; 3],
+}
+
+impl WindowControlOrder {
+    pub const RIGHT: Self = Self {
+        side: WindowControlSide::Right,
+        buttons: [
+            WindowControlButton::Minimize,
+            WindowControlButton::Maximize,
+            WindowControlButton::Close,
+        ],
+    };
+
+    pub const LEFT: Self = Self {
+        side: WindowControlSide::Left,
+        buttons: [
+            WindowControlButton::Close,
+            WindowControlButton::Minimize,
+            WindowControlButton::Maximize,
+        ],
+    };
+}
+
+impl Default for WindowControlOrder {
+    fn default() -> Self { Self::RIGHT }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowControlMetrics {
     pub tile: f32, pub margin: f32, pub icon_size: f32, pub spacing: f32,
@@ -136,14 +173,20 @@ impl WindowControlLayout {
 }
 
 impl WindowControlMetrics {
-    fn visible_buttons(chrome: WindowChromeState) -> ([WindowControlButton; 3], usize) {
+    fn visible_buttons_ordered(
+        chrome: WindowChromeState,
+        order: WindowControlOrder,
+    ) -> ([WindowControlButton; 3], usize) {
         let mut items = [WindowControlButton::Close; 3];
         if chrome.fullscreen { return (items, 0); }
         let mut len = 0;
-        if chrome.capabilities.minimize { items[len] = WindowControlButton::Minimize; len += 1; }
-        if chrome.capabilities.maximize { items[len] = WindowControlButton::Maximize; len += 1; }
-        items[len] = WindowControlButton::Close;
-        (items, len + 1)
+        for button in order.buttons {
+            if chrome.has_button(button) {
+                items[len] = button;
+                len += 1;
+            }
+        }
+        (items, len)
     }
 
     fn total_width_for(self, count: usize) -> f32 {
@@ -151,15 +194,38 @@ impl WindowControlMetrics {
     }
 
     pub fn right_inset(self, chrome: WindowChromeState) -> f32 {
-        let (_, count) = Self::visible_buttons(chrome);
-        if count == 0 { 0.0 } else { self.total_width_for(count) + self.margin }
+        self.insets_for(chrome, WindowControlOrder::RIGHT)[1]
+    }
+
+    pub fn insets_for(self, chrome: WindowChromeState, order: WindowControlOrder) -> [f32; 2] {
+        let (_, count) = Self::visible_buttons_ordered(chrome, order);
+        if count == 0 {
+            return [0.0, 0.0];
+        }
+        let span = self.total_width_for(count) + self.margin;
+        match order.side {
+            WindowControlSide::Left => [span, 0.0],
+            WindowControlSide::Right => [0.0, span],
+        }
     }
 
     pub fn layout(self, viewport_width: f32, chrome: WindowChromeState) -> WindowControlLayout {
-        let (visible, len) = Self::visible_buttons(chrome);
+        self.layout_ordered(viewport_width, chrome, WindowControlOrder::RIGHT)
+    }
+
+    pub fn layout_ordered(
+        self,
+        viewport_width: f32,
+        chrome: WindowChromeState,
+        order: WindowControlOrder,
+    ) -> WindowControlLayout {
+        let (visible, len) = Self::visible_buttons_ordered(chrome, order);
         let mut items = [(WindowControlButton::Close, Rect::ZERO); 3];
         if len == 0 { return WindowControlLayout { items, len: 0 }; }
-        let group_x = viewport_width - self.total_width_for(len) - self.margin;
+        let group_x = match order.side {
+            WindowControlSide::Left => self.margin,
+            WindowControlSide::Right => viewport_width - self.total_width_for(len) - self.margin,
+        };
         let step = self.tile + self.spacing;
         for (idx, button) in visible.into_iter().take(len).enumerate() {
             let rect = Rect::new(group_x + step * idx as f32, self.margin, self.tile, self.tile);
@@ -270,9 +336,19 @@ impl<C: Copy> WindowControls<C> {
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
+        make_hit: impl FnMut(WindowControlButton) -> T,
+    ) -> Rect {
+        self.paint_ordered(ctx, theme, WindowControlOrder::RIGHT, make_hit)
+    }
+
+    pub fn paint_ordered<T, O, Th: WindowControlsCatalog<Class = C>>(
+        &self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &Th,
+        order: WindowControlOrder,
         mut make_hit: impl FnMut(WindowControlButton) -> T,
     ) -> Rect {
-        let layout = self.metrics.layout(self.viewport_width, self.chrome);
+        let layout = self.metrics.layout_ordered(self.viewport_width, self.chrome, order);
         let disc_d = (self.metrics.tile * (2.0 / 3.0)).round();
         let mut bounds = Rect::ZERO;
         for &(button, rect) in layout.as_slice() {
@@ -747,5 +823,42 @@ mod tests {
         let up = chrome.handle_pointer(false, Some(WindowControlButton::Close), &ev(PointerPhase::Up, [1180.0, 20.0]), Interaction::HOVER, |c| c).unwrap();
         assert_eq!(up.capture, CaptureAction::Release);
         assert_eq!(up.intents_iter().collect::<Vec<_>>(), vec![&WindowCommand::Close]);
+    }
+
+    #[test]
+    fn window_controls_support_left_order_insets_disabled_and_focus_ring() {
+        use crate::retained::SubtreeBuilder;
+        use crate::style::{DefaultTheme, DefaultWindowControlClass};
+        use ctk_scene::DrawCmd;
+
+        let floating = WindowChromeState::default();
+        let left_layout = SMALL_METRICS.layout_ordered(1200.0, floating, WindowControlOrder::LEFT);
+        let left_slice = left_layout.as_slice();
+        assert_eq!(left_slice.len(), 3);
+        assert_eq!(left_slice[0].0, WindowControlButton::Close);
+        assert_eq!(left_slice[1].0, WindowControlButton::Minimize);
+        assert_eq!(left_slice[2].0, WindowControlButton::Maximize);
+        assert_eq!(left_slice[0].1.x, SMALL_METRICS.margin);
+        let left_insets = SMALL_METRICS.insets_for(floating, WindowControlOrder::LEFT);
+        let right_insets = SMALL_METRICS.insets_for(floating, WindowControlOrder::RIGHT);
+        assert_eq!(left_insets[1], 0.0);
+        assert_eq!(right_insets[0], 0.0);
+        assert_eq!(left_insets[0], right_insets[1]);
+
+        let theme = DefaultTheme::dark();
+        let mut out: SubtreeBuilder<WindowControlButton, ()> =
+            SubtreeBuilder::new([1200.0, 800.0], 1.0, false, crate::InteractionSnapshot::empty());
+        let mut ctx = PaintCtx::from_builder(&mut out);
+        WindowControls {
+            class_standard: DefaultWindowControlClass::Standard,
+            class_close: DefaultWindowControlClass::Close,
+            metrics: SMALL_METRICS,
+            viewport_width: 1200.0,
+            chrome: floating,
+            states: [Interaction::DISABLED, Interaction::FOCUS_VISIBLE, Interaction::NONE],
+            emit_hits: true,
+        }
+        .paint_ordered(&mut ctx, &theme, WindowControlOrder::LEFT, |b| b);
+        assert!(out.list.commands.iter().any(|c| matches!(c, DrawCmd::StrokeQuad { .. })));
     }
 }

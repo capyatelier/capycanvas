@@ -272,9 +272,21 @@ pub(crate) fn tooltip_for(
         HeaderPart::Item { item: HeaderItem::Settings, .. } => Some(loc.text(MessageId::WORKSPACE_HEADER_SETTINGS).to_string()),
         HeaderPart::Item { item: HeaderItem::Fullscreen, .. } => Some(loc.text(MessageId::WORKSPACE_HEADER_FULLSCREEN).to_string()),
         HeaderPart::Item { item: HeaderItem::Workspaces, .. } => Some(loc.text(MessageId::WORKSPACE_WORKSPACES).to_string()),
+        HeaderPart::Item { item: HeaderItem::Tool { control }, .. } => {
+            snap.map(|s| toolbar_tile_tooltip(*control, s, loc))
+        }
+        HeaderPart::DrawingTab { id } => snap
+            .and_then(|s| s.document.tabs.iter().find(|t| t.id == *id))
+            .map(|t| t.title.clone()),
+        HeaderPart::DrawingTabClose { id } => snap
+            .and_then(|s| s.document.tabs.iter().find(|t| t.id == *id))
+            .map(|t| format!("{} {}", loc.text(MessageId::COMMON_CLOSE), t.title)),
         _ => None,
     }).flatten() {
         return Some(tip);
+    }
+    if let Some(WorkspacePart::Divider { .. }) = parts.workspace(hit) {
+        return Some(loc.text(MessageId::DOCUMENTS_DELIVERY_RESIZE_DOCK).to_string());
     }
     let s = snap?;
     parts.with_panel(hit, |_, part| match part {

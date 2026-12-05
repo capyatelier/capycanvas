@@ -1,9 +1,59 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use ctk_scene::{GlassMode, Radii, Rect};
+use ctk_scene::{Color, GlassMode, Radii, Rect, ShapeKind};
 
+use crate::paint::PaintCtx;
 use crate::window_chrome::concentric_window_radii;
+
+pub fn backdrop_radii(radii: Radii) -> Radii {
+    Radii(radii.0.map(|r| r.max(0.0)))
+}
+
+pub struct SignedGlass {
+    pub rect: Rect,
+    pub radii: Radii,
+    pub tint: Color,
+    pub mode: GlassMode,
+    pub include_in_backdrops: bool,
+}
+
+impl SignedGlass {
+    pub fn draw<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>) {
+        if self.rect.is_empty() {
+            return;
+        }
+        ctx.record_damage(self.rect);
+        if self.include_in_backdrops {
+            ctx.push_still_backdrop(self.rect, backdrop_radii(self.radii));
+        }
+        ctx.declare(self.rect)
+            .radii(self.radii)
+            .shape(ShapeKind::Squircle)
+            .glass(self.tint, self.mode)
+            .finish();
+    }
+}
+
+pub struct ConcaveFillet {
+    pub rect: Rect,
+    pub radii: Radii,
+    pub fill: Color,
+}
+
+impl ConcaveFillet {
+    pub fn draw<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>) {
+        if self.rect.is_empty() || self.fill.0[3] <= 0.0 {
+            return;
+        }
+        ctx.declare(self.rect)
+            .radii(self.radii)
+            .shape(ShapeKind::Squircle)
+            .fill(self.fill)
+            .concave_fillet()
+            .finish();
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StillBackdropRect {
@@ -169,5 +219,41 @@ mod tests {
         assert!(!glass.remove(panel));
         assert!(!glass.need_full_cache());
         assert_eq!(glass.mode_for(panel), GlassMode::StillContentBlur);
+    }
+
+    #[test]
+    fn signed_glass_and_concave_fillet_emit_expected_commands_and_clamp_backdrops() {
+        use crate::retained::SubtreeBuilder;
+        use ctk_scene::DrawCmd;
+
+        let mut builder: SubtreeBuilder<u32, u32> =
+            SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty());
+        {
+            let mut ctx = crate::paint::PaintCtx::from_builder(&mut builder);
+            SignedGlass {
+                rect: Rect::new(10.0, 20.0, 6.0, 48.0),
+                radii: Radii::new(-6.0, 0.0, 0.0, -6.0),
+                tint: Color::rgba(0.2, 0.2, 0.2, 0.8),
+                mode: GlassMode::StillContentBlur,
+                include_in_backdrops: true,
+            }
+            .draw(&mut ctx);
+            ConcaveFillet {
+                rect: Rect::new(10.0, 14.0, 6.0, 6.0),
+                radii: Radii::new(6.0, 0.0, 0.0, 0.0),
+                fill: Color::rgba(0.2, 0.2, 0.2, 0.8),
+            }
+            .draw(&mut ctx);
+        }
+        assert_eq!(builder.still_backdrops.len(), 1);
+        assert_eq!(builder.still_backdrops[0].radii, Radii::ZERO);
+        assert!(matches!(
+            builder.list.commands[0],
+            DrawCmd::GlassPanel { radii, .. } if radii.0 == [-6.0, 0.0, 0.0, -6.0]
+        ));
+        assert!(matches!(
+            builder.list.commands[1],
+            DrawCmd::ConcaveFillet { radii, .. } if radii.0 == [6.0, 0.0, 0.0, 0.0]
+        ));
     }
 }

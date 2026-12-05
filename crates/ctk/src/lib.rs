@@ -113,11 +113,14 @@ pub use tree::{
 };
 pub use update::{PressAuthority, PressGrant, Update, UpdateOp};
 pub use widget::{
-    AxisSlider, Button, Checkbox, CompactSlider, DockTabBar, DockTabItem, DocumentTabBar,
-    EqualTabStrip, GripDots, IconButton, LabeledSlider, LabeledSliderLayout, MenuBar, MenuButton,
-    MenuButtonLayout, PillStrip, ScrollAreaKey, ScrollBinding, Scrollbar, SegmentedControl,
-    SegmentedItem, Separator, SheetColumn, TabBar, TextInput, TextInputView, ToggleSwitch,
-    connected_radii, slider_thumb_offset,
+    AxisSlider, Button, Checkbox, CompactSlider, Dial, DialOutcome, DialState, DialStyle,
+    DockTabBar, DockTabItem, DocumentTabBar, EqualTabStrip, GripDots, IconButton, LabeledSlider,
+    LabeledSliderLayout, LinearNumberPolicy, MenuBar, MenuButton, MenuButtonLayout,
+    NumberFieldOutcome, NumberFieldState, NumberReadout, NumberReadoutStyle, PillStrip,
+    RANGE_SLIDER_INSET, READOUT_PAD_X, RangeSlider, RangeSliderLayout, RangeSliderOutcome,
+    RangeSliderState, RangeSliderStyle, SCRUB_DRAG_SLOP, ScrollAreaKey, ScrollBinding, Scrollbar,
+    SegmentedControl, SegmentedItem, SegmentedOptions, Separator, SheetColumn, TabBar, TextInput,
+    TextInputView, ToggleSwitch, connected_radii, slider_thumb_offset,
 };
 pub use window_chrome::{
     FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,

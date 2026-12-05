@@ -1,6 +1,9 @@
 pub mod button;
 pub mod checkbox;
+pub mod dial;
 pub mod menu_button;
+pub mod number_field;
+pub mod range_slider;
 pub mod scrollbar;
 pub mod segmented;
 pub mod separator;
@@ -11,9 +14,18 @@ pub mod toggle;
 
 pub use button::{Button, GripDots, IconButton, MenuBar, PillStrip};
 pub use checkbox::Checkbox;
+pub use dial::{Dial, DialOutcome, DialState, DialStyle};
 pub use menu_button::{MenuButton, MenuButtonLayout};
+pub use number_field::{
+    LinearNumberPolicy, NumberFieldOutcome, NumberFieldState, NumberReadout, NumberReadoutStyle,
+    READOUT_PAD_X, SCRUB_DRAG_SLOP,
+};
+pub use range_slider::{
+    RANGE_SLIDER_INSET, RangeSlider, RangeSliderLayout, RangeSliderOutcome, RangeSliderState,
+    RangeSliderStyle,
+};
 pub use scrollbar::{ScrollAreaKey, ScrollBinding, Scrollbar};
-pub use segmented::{SegmentedControl, SegmentedItem};
+pub use segmented::{SegmentedControl, SegmentedItem, SegmentedOptions};
 pub use separator::Separator;
 pub use slider::{AxisSlider, CompactSlider, LabeledSlider, LabeledSliderLayout, slider_thumb_offset};
 pub use tab_bar::{

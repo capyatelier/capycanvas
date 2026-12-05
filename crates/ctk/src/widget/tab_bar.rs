@@ -1,11 +1,97 @@
+use std::collections::HashMap;
 use std::hash::Hash;
 
-use ctk_scene::{CursorIcon, Radii, Rect, TextAlign, TextTruncate};
+use ctk_scene::{Color, CursorIcon, GlassMode, Radii, Rect, ShapeKind, TextAlign, TextTruncate};
 
+use crate::anim::Curve;
+use crate::glass::ConcaveFillet;
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::{BuildMeasureCtx, TabBarCatalog, TypeStyle};
-use crate::widget::button::GripDots;
+
+pub const TAB_FOOT_RADIUS: f32 = 6.0;
+pub const TAB_SLIDE_DURATION_NS: u64 = 120_000_000;
+pub const TAB_GRIP_ICON_SIZE: f32 = 16.0;
+pub const TAB_GRIP_SLOT_WIDTH: f32 = 20.0;
+
+#[derive(Clone, Copy, Debug)]
+struct TabSlideEntry {
+    from: f32,
+    to: f32,
+    start_ns: u64,
+}
+
+impl TabSlideEntry {
+    fn sample(&self, now_ns: u64) -> f32 {
+        if (self.to - self.from).abs() <= 0.05
+            || now_ns >= self.start_ns.saturating_add(TAB_SLIDE_DURATION_NS)
+        {
+            return self.to;
+        }
+        let t = now_ns.saturating_sub(self.start_ns) as f32 / TAB_SLIDE_DURATION_NS as f32;
+        let eased = Curve::EASE_OUT_CUBIC.sample(t.clamp(0.0, 1.0));
+        self.from + (self.to - self.from) * eased
+    }
+
+    fn is_active(&self, now_ns: u64) -> bool {
+        (self.to - self.from).abs() > 0.05
+            && now_ns < self.start_ns.saturating_add(TAB_SLIDE_DURATION_NS)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TabSlideTracker<K> {
+    entries: HashMap<K, TabSlideEntry>,
+}
+
+impl<K> Default for TabSlideTracker<K> {
+    fn default() -> Self {
+        Self { entries: HashMap::new() }
+    }
+}
+
+impl<K: Eq + Hash> TabSlideTracker<K> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_target(&mut self, key: K, target: f32, now_ns: u64, reduced_motion: bool) {
+        if reduced_motion {
+            self.entries
+                .insert(key, TabSlideEntry { from: target, to: target, start_ns: now_ns });
+            return;
+        }
+        match self.entries.get(&key).copied() {
+            Some(entry) if (entry.to - target).abs() <= 0.05 => {}
+            Some(entry) => {
+                let current = entry.sample(now_ns);
+                self.entries
+                    .insert(key, TabSlideEntry { from: current, to: target, start_ns: now_ns });
+            }
+            None => {
+                let from = if target.abs() > 0.05 { 0.0 } else { target };
+                self.entries
+                    .insert(key, TabSlideEntry { from, to: target, start_ns: now_ns });
+            }
+        }
+    }
+
+    pub fn sample(&self, key: &K, fallback: f32, now_ns: u64) -> f32 {
+        self.entries.get(key).map_or(fallback, |e| e.sample(now_ns))
+    }
+
+    pub fn is_active(&self, now_ns: u64) -> bool {
+        self.entries.values().any(|e| e.is_active(now_ns))
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(&K) -> bool) {
+        self.entries.retain(|k, _| keep(k));
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
 
 pub fn connected_radii(radius: f32, square_corners: [bool; 4]) -> Radii {
     Radii([0, 1, 2, 3].map(|i| if square_corners[i] { 0.0 } else { radius }))
@@ -146,6 +232,7 @@ pub struct DockTabItem<S> {
     pub active: bool,
     pub show_icon: bool,
     pub show_name: bool,
+    pub hover_bottom: [i8; 2],
     pub preview_dx: f32,
     pub dragged_x_w: Option<(f32, f32)>,
 }
@@ -154,7 +241,48 @@ pub struct DockTabBar<'a, C, S> {
     pub class: C,
     pub rect: Rect,
     pub radii: Radii,
+    pub top_radius: f32,
+    pub foot_radius: f32,
+    pub icon_size: f32,
+    pub grip_slot_width: f32,
+    pub grip_icon: &'static str,
+    pub grip_color: Option<Color>,
+    pub glass_mode: Option<GlassMode>,
+    pub dragging: bool,
     pub items: &'a [DockTabItem<S>],
+}
+
+fn paint_tab_surface<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    rect: Rect,
+    radii: Radii,
+    color: Color,
+    glass_mode: Option<GlassMode>,
+) {
+    if rect.is_empty() || color.0[3] <= 0.0 {
+        return;
+    }
+    let el = ctx.declare(rect).radii(radii).shape(ShapeKind::Squircle);
+    match glass_mode {
+        Some(mode) => el.glass(color, mode).finish(),
+        None => el.fill(color).finish(),
+    };
+}
+
+const TAB_TRAILING_PAD: f32 = 6.0;
+const TAB_WIDTH_SLOP: f32 = 2.0;
+
+impl DockTabBar<'_, (), &str> {
+    pub fn natural_item_width(
+        text_width: f32,
+        show_icon: bool,
+        icon_size: f32,
+        style: &crate::style::TabBarStyle,
+    ) -> f32 {
+        let icon_sz = if icon_size > 0.0 { icon_size } else { style.icon_size };
+        let icon_span = if show_icon { icon_sz + style.icon_gap } else { 0.0 };
+        style.pad_x + icon_span + text_width.ceil() + TAB_TRAILING_PAD + TAB_WIDTH_SLOP
+    }
 }
 
 impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
@@ -166,19 +294,38 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
         mut make_grip_hit: impl FnMut() -> T,
     ) -> (Rect, Vec<Rect>) {
         let base = theme.tab_bar_style(self.class, ctx.tone, Interaction::NONE);
-        ctx.declare(self.rect)
-            .radii(Radii::new(self.radii.0[0], self.radii.0[1], 0.0, 0.0))
-            .fill(base.strip_fill)
-            .finish();
-        let avail_tabs_w = (self.rect.width - base.grip_min_width).max(32.0);
-        let total_w: f32 = self.items.iter().map(|i| i.natural_w).sum();
-        let scale_w = if total_w > avail_tabs_w && total_w > 0.0 { avail_tabs_w / total_w } else { 1.0 };
+        let grip_slot_w = self.grip_slot_width.max(TAB_GRIP_SLOT_WIDTH).min(self.rect.width);
+        let tabs_clip_r = Rect::new(
+            self.rect.x,
+            self.rect.y,
+            (self.rect.width - grip_slot_w).max(0.0),
+            self.rect.height,
+        );
+        let top_radius = if self.top_radius > 0.0 { self.top_radius } else { base.tab_radius };
+        let icon_sz = if self.icon_size > 0.0 { self.icon_size } else { base.icon_size };
+        let foot_r = self.foot_radius.min(self.rect.height).max(0.0);
+
+        struct PreparedTab<T> {
+            idx: usize,
+            base_r: Rect,
+            draw_r: Rect,
+            hit_r: Rect,
+            hit: T,
+            state: Interaction,
+            dragged: bool,
+        }
+
+        let mut prepared = Vec::with_capacity(self.items.len());
         let mut tab_rects = Vec::with_capacity(self.items.len());
         let mut x = self.rect.x;
+        let mut active_paint_r: Option<Rect> = None;
+
         for (idx, item) in self.items.iter().enumerate() {
-            let w = (item.natural_w * scale_w).max(base.min_tab_width);
+            let w = item.natural_w.max(base.min_tab_width);
             let base_r = Rect::new(x, self.rect.y, w, self.rect.height);
-            tab_rects.push(base_r);
+            let hit_r = base_r.intersect(tabs_clip_r);
+            tab_rects.push(if hit_r.is_empty() { base_r } else { hit_r });
+            let dragged = item.dragged_x_w.is_some();
             let draw_r = item.dragged_x_w.map_or_else(
                 || base_r.translate(item.preview_dx, 0.0),
                 |(dx, dw)| Rect::new(dx, self.rect.y, dw, self.rect.height),
@@ -187,54 +334,242 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
             let state = ctx
                 .interaction_for(&hit, None)
                 .with(Interaction::SELECTED, item.active);
-            let style = theme.tab_bar_style(self.class, ctx.tone, state);
-            let tab_fill = ctx.transition_fill(style.tab_fill, style.transition);
-            let show_name = item.show_name && draw_r.width >= style.min_text_width;
-            if tab_fill.0[3] > 0.0 || style.tab_border.width > 0.0 || style.focus_ring.is_some() {
-                let tl = if idx == 0 { self.radii.0[0] } else { style.tab_radius };
-                ctx.declare(draw_r)
-                    .radii(Radii::new(tl, style.tab_radius, 0.0, 0.0))
-                    .fill(tab_fill)
-                    .border(style.tab_border)
-                    .focus_ring(style.focus_ring)
-                    .finish();
+            if item.active {
+                let clamped = if dragged {
+                    draw_r.intersect(self.rect)
+                } else {
+                    draw_r.intersect(tabs_clip_r)
+                };
+                if !clamped.is_empty() {
+                    active_paint_r = Some(clamped);
+                }
             }
-            let mut cx = draw_r.x + style.pad_x;
-            if item.show_icon {
-                let sz = style.icon_size;
-                let ix = if show_name { cx } else { draw_r.x + (draw_r.width - sz) * 0.5 };
-                let ir = Rect::new(ix, draw_r.y + (draw_r.height - sz) * 0.5, sz, sz);
-                ctx.declare(ir).icon(item.icon, style.icon_color, None).finish();
-                cx += sz + style.icon_gap;
-            }
-            if show_name {
-                let lh = style.text.line_height;
-                let tr = Rect::new(
-                    cx,
-                    draw_r.y + (draw_r.height - lh) * 0.5,
-                    (draw_r.max_x() - cx - 6.0).max(8.0),
-                    lh,
-                );
-                ctx.declare(tr)
-                    .text(item.label.as_ref(), style.text, style.text_color, TextAlign::Start)
-                    .text_truncate(TextTruncate::Ellipsis)
-                    .max_lines(Some(1))
-                    .finish();
-            }
-            ctx.hit_cursor(base_r, CursorIcon::Pointer, hit);
+            prepared.push(PreparedTab { idx, base_r, draw_r, hit_r, hit, state, dragged });
             x += w;
         }
-        let grip_x = x.min(self.rect.max_x() - base.grip_min_width);
+
+        let strip_radii = Radii::new(self.radii.0[0], self.radii.0[1], 0.0, 0.0);
+        let tab_cursor = if self.dragging { CursorIcon::Grabbing } else { CursorIcon::Default };
+        let grip_cursor = if self.dragging { CursorIcon::Grabbing } else { CursorIcon::Grab };
+
+        ctx.with_clip(self.rect, strip_radii, |ctx| {
+            if let Some(ar) = active_paint_r {
+                let active_style = theme.tab_bar_style(self.class, ctx.tone, Interaction::SELECTED);
+                let active_fill = active_style.tab_fill;
+                let strip_fill = base.strip_fill;
+                let r_top = top_radius.min(ar.width * 0.5).min(self.rect.height).max(0.0);
+                let flush_left = ar.x <= self.rect.x + 0.5;
+                let flush_right = ar.max_x() >= self.rect.max_x() - 0.5;
+                let r_tl = if flush_left { self.radii.0[0].min(ar.width * 0.5) } else { r_top };
+                let r_tr = if flush_right { self.radii.0[1].min(ar.width * 0.5) } else { r_top };
+
+                if ar.x > self.rect.x {
+                    let left_r = Rect::new(
+                        self.rect.x - foot_r,
+                        self.rect.y,
+                        (ar.x - self.rect.x) + foot_r,
+                        self.rect.height,
+                    );
+                    paint_tab_surface(
+                        ctx,
+                        left_r,
+                        Radii::new(0.0, 0.0, foot_r, 0.0),
+                        strip_fill,
+                        self.glass_mode,
+                    );
+                }
+                if ar.max_x() < self.rect.max_x() {
+                    let right_r = Rect::new(
+                        ar.max_x(),
+                        self.rect.y,
+                        (self.rect.max_x() - ar.max_x()) + foot_r,
+                        self.rect.height,
+                    );
+                    paint_tab_surface(
+                        ctx,
+                        right_r,
+                        Radii::new(0.0, 0.0, 0.0, foot_r),
+                        strip_fill,
+                        self.glass_mode,
+                    );
+                }
+                if r_tl > 0.0 && !flush_left {
+                    ConcaveFillet {
+                        rect: Rect::new(ar.x, self.rect.y, r_tl, r_tl),
+                        radii: Radii::new(0.0, 0.0, r_tl, 0.0),
+                        fill: strip_fill,
+                    }
+                    .draw(ctx);
+                }
+                if r_tr > 0.0 && !flush_right {
+                    ConcaveFillet {
+                        rect: Rect::new(ar.max_x() - r_tr, self.rect.y, r_tr, r_tr),
+                        radii: Radii::new(0.0, 0.0, 0.0, r_tr),
+                        fill: strip_fill,
+                    }
+                    .draw(ctx);
+                }
+                paint_tab_surface(
+                    ctx,
+                    ar,
+                    Radii::new(r_tl, r_tr, 0.0, 0.0),
+                    active_fill,
+                    self.glass_mode,
+                );
+                if foot_r > 0.0 && ar.x > self.rect.x {
+                    ConcaveFillet {
+                        rect: Rect::new(ar.x - foot_r, self.rect.max_y() - foot_r, foot_r, foot_r),
+                        radii: Radii::new(foot_r, 0.0, 0.0, 0.0),
+                        fill: active_fill,
+                    }
+                    .draw(ctx);
+                }
+                if foot_r > 0.0 && ar.max_x() < self.rect.max_x() {
+                    ConcaveFillet {
+                        rect: Rect::new(ar.max_x(), self.rect.max_y() - foot_r, foot_r, foot_r),
+                        radii: Radii::new(0.0, foot_r, 0.0, 0.0),
+                        fill: active_fill,
+                    }
+                    .draw(ctx);
+                }
+            } else {
+                paint_tab_surface(ctx, self.rect, strip_radii, base.strip_fill, self.glass_mode);
+            }
+
+            let paint_content = |ctx: &mut PaintCtx<'_, T, O>,
+                                 item: &DockTabItem<S>,
+                                 draw_r: Rect,
+                                 style: &crate::style::TabBarStyle| {
+                let show_name = item.show_name && draw_r.width >= style.min_text_width;
+                let mut cx = draw_r.x + style.pad_x;
+                if item.show_icon {
+                    let sz = icon_sz.min(draw_r.height).min(draw_r.width);
+                    let ix = if show_name { cx } else { draw_r.x + (draw_r.width - sz) * 0.5 };
+                    let ir = Rect::new(ix, draw_r.y + (draw_r.height - sz) * 0.5, sz, sz);
+                    ctx.declare(ir).icon(item.icon, style.icon_color, Some(sz)).finish();
+                    cx += sz + style.icon_gap;
+                }
+                if show_name {
+                    let lh = style.text.line_height;
+                    let tr = Rect::new(
+                        cx,
+                        draw_r.y + (draw_r.height - lh) * 0.5,
+                        (draw_r.max_x() - cx - TAB_TRAILING_PAD).max(8.0),
+                        lh,
+                    );
+                    ctx.declare(tr)
+                        .text(item.label.as_ref(), style.text, style.text_color, TextAlign::Start)
+                        .text_truncate(TextTruncate::Ellipsis)
+                        .max_lines(Some(1))
+                        .finish();
+                }
+            };
+
+            let mut active_entry: Option<PreparedTab<T>> = None;
+            ctx.with_clip(tabs_clip_r, Radii::ZERO, |ctx| {
+                for entry in prepared {
+                    let item = &self.items[entry.idx];
+                    if item.active {
+                        active_entry = Some(entry);
+                        continue;
+                    }
+                    let style = theme.tab_bar_style(self.class, ctx.tone, entry.state);
+                    let tab_fill = ctx.transition_fill(style.tab_fill, style.transition);
+                    if tab_fill.0[3] > 0.0 || style.focus_ring.is_some() {
+                        let r_top = top_radius.min(entry.draw_r.width * 0.5).min(self.rect.height);
+                        let flush_left = entry.idx == 0 && entry.draw_r.x <= self.rect.x + 0.5;
+                        let r_tl = if flush_left { self.radii.0[0].min(entry.draw_r.width * 0.5) } else { r_top };
+                        let bl = f32::from(item.hover_bottom[0]).max(0.0);
+                        let br = f32::from(item.hover_bottom[1]).max(0.0);
+                        ctx.declare(entry.draw_r)
+                            .radii(Radii::new(r_tl, r_top, br, bl))
+                            .shape(ShapeKind::Squircle)
+                            .fill(tab_fill)
+                            .focus_ring(style.focus_ring)
+                            .finish();
+                        if tab_fill.0[3] > 0.0 {
+                            if item.hover_bottom[0] < 0 {
+                                let r = f32::from(-item.hover_bottom[0]);
+                                ConcaveFillet {
+                                    rect: Rect::new(entry.draw_r.x - r, entry.draw_r.max_y() - r, r, r),
+                                    radii: Radii::new(r, 0.0, 0.0, 0.0),
+                                    fill: tab_fill,
+                                }
+                                .draw(ctx);
+                            }
+                            if item.hover_bottom[1] < 0 {
+                                let r = f32::from(-item.hover_bottom[1]);
+                                ConcaveFillet {
+                                    rect: Rect::new(entry.draw_r.max_x(), entry.draw_r.max_y() - r, r, r),
+                                    radii: Radii::new(0.0, r, 0.0, 0.0),
+                                    fill: tab_fill,
+                                }
+                                .draw(ctx);
+                            }
+                        }
+                    }
+                    paint_content(ctx, item, entry.draw_r, &style);
+                    if !entry.hit_r.is_empty() {
+                        ctx.hit_cursor(entry.hit_r, tab_cursor, entry.hit);
+                    }
+                }
+
+                if let Some(entry) = active_entry.as_ref().filter(|e| !e.dragged) {
+                    let item = &self.items[entry.idx];
+                    let style = theme.tab_bar_style(self.class, ctx.tone, entry.state);
+                    if let Some(ring) = style.focus_ring {
+                        let r_top = top_radius.min(entry.draw_r.width * 0.5).min(self.rect.height);
+                        ctx.declare(entry.draw_r)
+                            .radii(Radii::new(r_top, r_top, 0.0, 0.0))
+                            .shape(ShapeKind::Squircle)
+                            .focus_ring(Some(ring))
+                            .finish();
+                    }
+                    paint_content(ctx, item, entry.draw_r, &style);
+                }
+            });
+
+            if let Some(entry) = active_entry {
+                let item = &self.items[entry.idx];
+                if entry.dragged {
+                    let style = theme.tab_bar_style(self.class, ctx.tone, entry.state);
+                    paint_content(ctx, item, entry.draw_r, &style);
+                }
+                let hit_r = if entry.dragged { entry.base_r.intersect(self.rect) } else { entry.hit_r };
+                if !hit_r.is_empty() {
+                    ctx.hit_cursor(hit_r, tab_cursor, entry.hit);
+                }
+            }
+
+            let grip_slot_r = Rect::new(
+                self.rect.max_x() - grip_slot_w,
+                self.rect.y,
+                grip_slot_w,
+                self.rect.height,
+            );
+            let grip_icon_sz = TAB_GRIP_ICON_SIZE.min(grip_slot_r.width).min(grip_slot_r.height);
+            let icon_r = Rect::new(
+                grip_slot_r.x + (grip_slot_r.width - grip_icon_sz) * 0.5,
+                grip_slot_r.y + (grip_slot_r.height - grip_icon_sz) * 0.5,
+                grip_icon_sz,
+                grip_icon_sz,
+            );
+            let grip_tint = self.grip_color.unwrap_or(base.grip_dot_color);
+            if !self.grip_icon.is_empty() {
+                ctx.declare(icon_r)
+                    .icon(self.grip_icon, grip_tint, Some(grip_icon_sz))
+                    .finish();
+            }
+        });
+
+        let grip_x = x.min(self.rect.max_x() - grip_slot_w);
         let grip_r = Rect::new(
             grip_x,
             self.rect.y,
-            (self.rect.max_x() - grip_x).max(base.grip_min_width),
+            (self.rect.max_x() - grip_x).max(grip_slot_w),
             self.rect.height,
         );
-        let dots_r = Rect::new(grip_r.max_x() - 22.0, grip_r.y, 18.0, grip_r.height);
-        GripDots::new(dots_r, false, base.grip_dot_color, base.grip_dot_radius, base.grip_dot_spacing)
-            .paint(ctx);
-        ctx.hit_cursor(grip_r, CursorIcon::Grab, make_grip_hit());
+        ctx.hit_cursor(grip_r, grip_cursor, make_grip_hit());
         (grip_r, tab_rects)
     }
 }
@@ -335,5 +670,202 @@ mod tests {
         }
         .paint(&mut PaintCtx::from_builder(&mut builder), &theme);
         assert!(!builder.list.commands.is_empty());
+    }
+
+    #[test]
+    fn dock_tab_bar_emits_18px_top_corners_6px_concave_feet_grip_icon_and_no_border() {
+        use ctk_scene::DrawCmd;
+
+        let theme = DefaultTheme::dark();
+        let items = [
+            DockTabItem {
+                natural_w: 84.0,
+                label: "Color",
+                icon: "color-symbolic",
+                active: false,
+                show_icon: true,
+                show_name: true,
+                hover_bottom: [0, 6],
+                preview_dx: 0.0,
+                dragged_x_w: None,
+            },
+            DockTabItem {
+                natural_w: 92.0,
+                label: "Layers",
+                icon: "layers-symbolic",
+                active: true,
+                show_icon: true,
+                show_name: true,
+                hover_bottom: [0, 0],
+                preview_dx: 0.0,
+                dragged_x_w: None,
+            },
+            DockTabItem {
+                natural_w: 88.0,
+                label: "Brushes",
+                icon: "brushes-symbolic",
+                active: false,
+                show_icon: true,
+                show_name: true,
+                hover_bottom: [6, 0],
+                preview_dx: 0.0,
+                dragged_x_w: None,
+            },
+        ];
+        let snap = crate::InteractionSnapshot {
+            hovered: Some((0u32, 0u32)),
+            ..crate::InteractionSnapshot::empty()
+        };
+        let mut builder: SubtreeBuilder<u32, u32> = SubtreeBuilder::new([320.0, 36.0], 1.0, false, snap);
+        let (grip_r, tab_rects) = DockTabBar {
+            class: DefaultTabBarClass::Dock,
+            rect: Rect::new(0.0, 0.0, 320.0, 36.0),
+            radii: Radii::uniform(18.0),
+            top_radius: 18.0,
+            foot_radius: TAB_FOOT_RADIUS,
+            icon_size: 16.0,
+            grip_slot_width: TAB_GRIP_SLOT_WIDTH,
+            grip_icon: "layer-grip-symbolic",
+            grip_color: Some(Color::rgba(1.0, 1.0, 1.0, 0.65)),
+            glass_mode: Some(GlassMode::StillContentBlur),
+            dragging: false,
+            items: &items,
+        }
+        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, || 99u32);
+
+        assert_eq!(tab_rects.len(), 3);
+        assert_eq!(tab_rects[0].width, 84.0);
+        assert_eq!(tab_rects[1].width, 92.0);
+        assert_eq!(tab_rects[2].width, 88.0);
+        assert_eq!(grip_r.max_x(), 320.0);
+        assert!(grip_r.width >= TAB_GRIP_SLOT_WIDTH);
+
+        let active_glass = builder.list.commands.iter().find_map(|c| match *c {
+            DrawCmd::GlassPanel { rect, radii, border_width, .. }
+                if (rect.x - 84.0).abs() < 0.5 && (rect.width - 92.0).abs() < 0.5 =>
+            {
+                Some((radii, border_width))
+            }
+            _ => None,
+        });
+        let (active_radii, active_bw) = active_glass.expect("active tab glass panel");
+        assert_eq!(active_radii.0, [18.0, 18.0, 0.0, 0.0]);
+        assert_eq!(active_bw, 0.0);
+
+        let left_foot = builder.list.commands.iter().any(|c| matches!(
+            *c,
+            DrawCmd::ConcaveFillet { rect, radii, border_width, .. }
+                if (rect.x - 78.0).abs() < 0.5
+                    && (rect.y - 30.0).abs() < 0.5
+                    && (rect.width - 6.0).abs() < 0.5
+                    && (rect.height - 6.0).abs() < 0.5
+                    && radii.0 == [6.0, 0.0, 0.0, 0.0]
+                    && border_width == 0.0
+        ));
+        let right_foot = builder.list.commands.iter().any(|c| matches!(
+            *c,
+            DrawCmd::ConcaveFillet { rect, radii, border_width, .. }
+                if (rect.x - 176.0).abs() < 0.5
+                    && (rect.y - 30.0).abs() < 0.5
+                    && (rect.width - 6.0).abs() < 0.5
+                    && (rect.height - 6.0).abs() < 0.5
+                    && radii.0 == [0.0, 6.0, 0.0, 0.0]
+                    && border_width == 0.0
+        ));
+        assert!(left_foot, "expected 6x6 left concave glass foot");
+        assert!(right_foot, "expected 6x6 right concave glass foot");
+
+        let hovered_inactive = builder.list.commands.iter().any(|c| matches!(
+            *c,
+            DrawCmd::QuadSdf { rect, radii, fill, .. }
+                if (rect.x - 0.0).abs() < 0.5 && (rect.width - 84.0).abs() < 0.5 && fill[3] > 0.0 && radii.0[2] == 6.0
+        ));
+        assert!(hovered_inactive, "hovered inactive tab must paint hover fill with hover_bottom radius");
+
+        let grip_icon = builder.list.commands.iter().find_map(|c| match *c {
+            DrawCmd::Icon { rect, icon, tint, .. } if icon.as_str() == "layer-grip-symbolic" => Some((rect, tint)),
+            _ => None,
+        });
+        let (grip_icon_r, grip_tint) = grip_icon.expect("layer-grip-symbolic icon in end slot");
+        assert_eq!(grip_icon_r.width, 16.0);
+        assert_eq!(grip_icon_r.height, 16.0);
+        assert!(grip_icon_r.x >= 300.0);
+        assert!((grip_tint[3] - 0.65).abs() < 0.01);
+
+        let subtree = builder.finish_owned(1, 0u32);
+        let mut assembly = crate::SceneAssembly::new(ctk_scene::TransformTree::new(), [320.0, 36.0], 1.0, 0.0);
+        subtree.splice_into([0.0, 0.0], &mut assembly.splice_target(), |_| 0u32);
+        let pt = [grip_r.x + grip_r.width * 0.5, grip_r.y + grip_r.height * 0.5];
+        assert_eq!(assembly.hits.hit_test(pt).map(|(_, t, _)| *t), Some(99));
+        assert_eq!(assembly.hits.cursor_at(pt, &[]), Some(CursorIcon::Grab));
+    }
+
+    #[test]
+    fn dock_tab_bar_clips_overflow_without_squishing_and_tracks_120ms_slide() {
+        let theme = DefaultTheme::dark();
+        let items = [
+            DockTabItem {
+                natural_w: 110.0,
+                label: "Layers",
+                icon: "layers-symbolic",
+                active: true,
+                show_icon: true,
+                show_name: true,
+                hover_bottom: [0, 0],
+                preview_dx: 0.0,
+                dragged_x_w: None,
+            },
+            DockTabItem {
+                natural_w: 110.0,
+                label: "Adjustments",
+                icon: "adjustments-symbolic",
+                active: false,
+                show_icon: true,
+                show_name: true,
+                hover_bottom: [0, 0],
+                preview_dx: 0.0,
+                dragged_x_w: None,
+            },
+        ];
+        let mut builder: SubtreeBuilder<u32, u32> =
+            SubtreeBuilder::new([160.0, 36.0], 1.0, false, crate::InteractionSnapshot::empty());
+        let (grip_r, tab_rects) = DockTabBar {
+            class: DefaultTabBarClass::Dock,
+            rect: Rect::new(0.0, 0.0, 160.0, 36.0),
+            radii: Radii::uniform(18.0),
+            top_radius: 18.0,
+            foot_radius: TAB_FOOT_RADIUS,
+            icon_size: 16.0,
+            grip_slot_width: TAB_GRIP_SLOT_WIDTH,
+            grip_icon: "layer-grip-symbolic",
+            grip_color: None,
+            glass_mode: None,
+            dragging: true,
+            items: &items,
+        }
+        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, || 99u32);
+
+        assert_eq!(tab_rects[0].width, 110.0);
+        assert_eq!(tab_rects[1].max_x(), 140.0);
+        assert_eq!(grip_r, Rect::new(140.0, 0.0, 20.0, 36.0));
+        let subtree = builder.finish_owned(1, 0u32);
+        let mut assembly = crate::SceneAssembly::new(ctk_scene::TransformTree::new(), [160.0, 36.0], 1.0, 0.0);
+        subtree.splice_into([0.0, 0.0], &mut assembly.splice_target(), |_| 0u32);
+        let pt = [grip_r.x + grip_r.width * 0.5, grip_r.y + grip_r.height * 0.5];
+        assert_eq!(assembly.hits.hit_test(pt).map(|(_, t, _)| *t), Some(99));
+        assert_eq!(assembly.hits.cursor_at(pt, &[]), Some(CursorIcon::Grabbing));
+
+        let mut slides = TabSlideTracker::new();
+        slides.set_target(1u32, 80.0, 1_000_000, false);
+        assert!(slides.is_active(1_000_000));
+        let mid = slides.sample(&1u32, 0.0, 1_000_000 + TAB_SLIDE_DURATION_NS / 2);
+        assert!(mid > 40.0 && mid < 80.0, "expected ease-out cubic mid value, got {mid}");
+        assert!((slides.sample(&1u32, 0.0, 1_000_000 + TAB_SLIDE_DURATION_NS) - 80.0).abs() < 0.01);
+        assert!(!slides.is_active(1_000_000 + TAB_SLIDE_DURATION_NS));
+
+        let mut reduced = TabSlideTracker::new();
+        reduced.set_target(1u32, 80.0, 1_000_000, true);
+        assert!(!reduced.is_active(1_000_000));
+        assert_eq!(reduced.sample(&1u32, 0.0, 1_000_000), 80.0);
     }
 }

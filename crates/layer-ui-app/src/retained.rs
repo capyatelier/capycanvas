@@ -34,6 +34,7 @@ impl StateGenerations {
     pub fn bump_deps(&mut self, mask: PanelDeps) { self.gens.bump(panel_deps_mask(mask)); }
     pub fn bump_all_deps(&mut self) { self.gens.bump(PANEL_DEPS_MASK); }
     pub fn bump_glass(&mut self) { self.gens.bump_bit(DEP_GLASS); }
+    pub fn bump_header(&mut self) { self.gens.bump_bit(DEP_HEADER); }
     pub fn glass(&self) -> u64 { self.gens.stamp(CHROME_DEP_GLASS) }
     pub fn bump_theme_and_header(&mut self) { self.gens.bump(CHROME_DEP_THEME | CHROME_DEP_HEADER); }
     pub fn stamp(&self, mask: DepMask) -> u64 { self.gens.stamp(mask) }

@@ -4,6 +4,12 @@ use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::SegmentedCatalog;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SegmentedOptions {
+    pub linked: bool,
+    pub vertical: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SegmentedItem<'a> {
     pub label: Option<&'a str>,
@@ -18,11 +24,52 @@ pub struct SegmentedControl<'a, C> {
     pub items: &'a [SegmentedItem<'a>],
 }
 
+fn segment_radii(idx: usize, count: usize, radius: f32, options: SegmentedOptions) -> Radii {
+    if !options.linked || count <= 1 {
+        return Radii::uniform(radius);
+    }
+    if options.vertical {
+        if idx == 0 {
+            Radii::new(radius, radius, 0.0, 0.0)
+        } else if idx + 1 == count {
+            Radii::new(0.0, 0.0, radius, radius)
+        } else {
+            Radii::ZERO
+        }
+    } else if idx == 0 {
+        Radii::new(radius, 0.0, 0.0, radius)
+    } else if idx + 1 == count {
+        Radii::new(0.0, radius, radius, 0.0)
+    } else {
+        Radii::ZERO
+    }
+}
+
 impl<C: Copy> SegmentedControl<'_, C> {
     pub fn paint<T, O, Th: SegmentedCatalog<Class = C>>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
+        on_item: impl FnMut(usize, Rect, &mut PaintCtx<'_, T, O>),
+    ) {
+        self.paint_with_options(ctx, theme, SegmentedOptions::default(), on_item);
+    }
+
+    pub fn paint_linked<T, O, Th: SegmentedCatalog<Class = C>>(
+        &self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &Th,
+        vertical: bool,
+        on_item: impl FnMut(usize, Rect, &mut PaintCtx<'_, T, O>),
+    ) {
+        self.paint_with_options(ctx, theme, SegmentedOptions { linked: true, vertical }, on_item);
+    }
+
+    pub fn paint_with_options<T, O, Th: SegmentedCatalog<Class = C>>(
+        &self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &Th,
+        options: SegmentedOptions,
         mut on_item: impl FnMut(usize, Rect, &mut PaintCtx<'_, T, O>),
     ) {
         if self.items.is_empty() {
@@ -37,37 +84,74 @@ impl<C: Copy> SegmentedControl<'_, C> {
                 .finish();
         }
         let count = self.items.len();
-        let inner_w = (self.rect.width - container.pad * 2.0 - container.gap * count.saturating_sub(1) as f32).max(0.0);
-        let item_w = inner_w / count as f32;
-        let item_h = (self.rect.height - container.pad * 2.0).max(0.0);
+        let gap = if options.linked { 0.0 } else { container.gap };
+        let inner_w = (self.rect.width - container.pad * 2.0).max(0.0);
+        let inner_h = (self.rect.height - container.pad * 2.0).max(0.0);
+        let (item_w, item_h) = if options.vertical {
+            let h = (inner_h - gap * count.saturating_sub(1) as f32).max(0.0) / count as f32;
+            (inner_w, h)
+        } else {
+            let w = (inner_w - gap * count.saturating_sub(1) as f32).max(0.0) / count as f32;
+            (w, inner_h)
+        };
         for (idx, item) in self.items.iter().enumerate() {
-            let r = Rect::new(
-                self.rect.x + container.pad + idx as f32 * (item_w + container.gap),
-                self.rect.y + container.pad,
-                item_w,
-                item_h,
-            );
+            let r = if options.vertical {
+                Rect::new(
+                    self.rect.x + container.pad,
+                    self.rect.y + container.pad + idx as f32 * (item_h + gap),
+                    item_w,
+                    item_h,
+                )
+            } else {
+                Rect::new(
+                    self.rect.x + container.pad + idx as f32 * (item_w + gap),
+                    self.rect.y + container.pad,
+                    item_w,
+                    item_h,
+                )
+            };
             let state = item.state.with(Interaction::SELECTED, item.selected);
             let style = theme.segmented_style(self.class, ctx.tone, state);
+            let radii = segment_radii(idx, count, style.item_radius, options);
             ctx.declare(r)
-                .radii(Radii::uniform(style.item_radius))
+                .radii(radii)
                 .fill(style.item_fill)
                 .border(style.item_border)
                 .focus_ring(style.focus_ring)
                 .finish();
-            if let Some(icon) = item.icon {
-                ctx.declare(r).icon(icon, style.icon_color, Some(style.icon_size)).finish();
-            } else if let Some(label) = item.label {
-                let text_r = Rect::new(
-                    r.x,
-                    r.y + (r.height - style.text.line_height) * 0.5,
-                    r.width,
-                    style.text.line_height,
-                );
-                ctx.declare(text_r)
-                    .text(label, style.text, style.text_color, TextAlign::Center)
-                    .max_lines(Some(1))
-                    .finish();
+            match (item.icon, item.label) {
+                (Some(icon), Some(label)) => {
+                    let isz = style.icon_size.min(r.height - 4.0).max(8.0);
+                    let icon_r = Rect::new(r.x + 6.0, r.y + (r.height - isz) * 0.5, isz, isz);
+                    ctx.declare(icon_r).icon(icon, style.icon_color, Some(isz)).finish();
+                    let tx = icon_r.max_x() + 4.0;
+                    let text_r = Rect::new(
+                        tx,
+                        r.y + (r.height - style.text.line_height) * 0.5,
+                        (r.max_x() - tx - 4.0).max(4.0),
+                        style.text.line_height,
+                    );
+                    ctx.declare(text_r)
+                        .text(label, style.text, style.text_color, TextAlign::Start)
+                        .max_lines(Some(1))
+                        .finish();
+                }
+                (Some(icon), None) => {
+                    ctx.declare(r).icon(icon, style.icon_color, Some(style.icon_size)).finish();
+                }
+                (None, Some(label)) => {
+                    let text_r = Rect::new(
+                        r.x,
+                        r.y + (r.height - style.text.line_height) * 0.5,
+                        r.width,
+                        style.text.line_height,
+                    );
+                    ctx.declare(text_r)
+                        .text(label, style.text, style.text_color, TextAlign::Center)
+                        .max_lines(Some(1))
+                        .finish();
+                }
+                (None, None) => {}
             }
             on_item(idx, r, ctx);
         }
@@ -107,5 +191,29 @@ mod tests {
             .paint(&mut ctx, &theme, |_, _, _| { seen += 1; });
         assert_eq!(seen, 2);
         assert_eq!(builder.list.commands.len(), 4);
+    }
+
+    #[test]
+    fn linked_segmented_zeros_shared_corners_and_supports_vertical_stack() {
+        let theme = DefaultTheme::dark();
+        let items = [
+            SegmentedItem { label: Some("A"), icon: None, selected: true, state: Interaction::NONE },
+            SegmentedItem { label: Some("B"), icon: None, selected: false, state: Interaction::NONE },
+            SegmentedItem { label: Some("C"), icon: None, selected: false, state: Interaction::NONE },
+        ];
+        let mut builder: SubtreeBuilder<(), ()> =
+            SubtreeBuilder::new([200.0, 120.0], 1.0, false, crate::InteractionSnapshot::empty());
+        let mut ctx = PaintCtx::from_builder(&mut builder);
+        let mut rects = Vec::new();
+        SegmentedControl { class: DefaultClass, rect: Rect::new(0.0, 0.0, 150.0, 26.0), items: &items }
+            .paint_linked(&mut ctx, &theme, false, |_, r, _| rects.push(r));
+        assert_eq!(rects.len(), 3);
+        assert!((rects[0].max_x() - rects[1].x).abs() < 1e-4);
+        assert!((rects[1].max_x() - rects[2].x).abs() < 1e-4);
+        assert_eq!(segment_radii(0, 3, 8.0, SegmentedOptions { linked: true, vertical: false }), Radii::new(8.0, 0.0, 0.0, 8.0));
+        assert_eq!(segment_radii(1, 3, 8.0, SegmentedOptions { linked: true, vertical: false }), Radii::ZERO);
+        assert_eq!(segment_radii(2, 3, 8.0, SegmentedOptions { linked: true, vertical: false }), Radii::new(0.0, 8.0, 8.0, 0.0));
+        assert_eq!(segment_radii(0, 3, 8.0, SegmentedOptions { linked: true, vertical: true }), Radii::new(8.0, 8.0, 0.0, 0.0));
+        assert_eq!(segment_radii(2, 3, 8.0, SegmentedOptions { linked: true, vertical: true }), Radii::new(0.0, 0.0, 8.0, 8.0));
     }
 }

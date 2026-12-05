@@ -1,9 +1,11 @@
 use ctk::{Interaction, ScrollAreaKey, ScrollView, Span, Update, place};
-use ctk_scene::{Rect, TextAlign};
+use ctk_scene::Rect;
 use layer_ui::{MessageId, Panel, PanelScrollMeasurement};
 use layer_ui_kit::CapySeparator;
-use layer_ui_kit::components::charts::{paint_stats_memory_bar, paint_stats_plot_card};
-use layer_ui_kit::components::controls::TextRole;
+use layer_ui_kit::components::charts::{
+    STATS_SECTION_HEADER_HEIGHT, paint_stats_memory_bar, paint_stats_metric_row,
+    paint_stats_metrics_and_plot, paint_stats_section_header, stats_content_height,
+};
 use layer_ui_kit::metrics::panel::SEPARATOR_STEP;
 use layer_ui_kit::metrics::stats::*;
 
@@ -14,7 +16,9 @@ use crate::panels::{
     dispatch_standard_panel_event,
 };
 
-pub struct StatsPanel { pub(crate) scroll: ScrollView<AppIntent> }
+pub struct StatsPanel {
+    pub(crate) scroll: ScrollView<AppIntent>,
+}
 
 impl StatsPanel {
     pub fn new(scroll_key: ScrollAreaKey) -> Self { Self { scroll: ScrollView::new(scroll_key) } }
@@ -25,8 +29,7 @@ impl PanelModule for StatsPanel {
     fn deps(&self) -> PanelDeps { PanelDeps::STATS }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-        let h = ctx.metrics.spacing.panel_inset * 2.0 + MEASURE_METRICS_HEIGHT + MEASURE_PLOT_HEIGHT
-            + MEASURE_MEMORY_HEIGHT + ctx.metrics.control_height + MEASURE_FOOTER_EXTRA;
+        let h = ctx.metrics.spacing.panel_inset * 2.0 + stats_content_height(ctx.snapshot.stats.as_ref().as_ref(), ctx.metrics);
         (h, Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
     }
 
@@ -35,62 +38,45 @@ impl PanelModule for StatsPanel {
         let m = ctx.theme.metrics;
         let inset = Span::inset(m.spacing.panel_inset, MIN_VIEWPORT_SIZE);
         let viewport = place(body, inset, inset);
-        let inner_w = viewport.width;
-        let loc = &ctx.snapshot.settings.localization;
+        let (inner_w, loc) = (viewport.width, &ctx.snapshot.settings.localization);
         let stats_opt = ctx.snapshot.stats.as_ref().as_ref();
+        let content_h = stats_content_height(stats_opt, &m).max(viewport.height);
 
-        ctx.with_scroll(viewport, CONTENT_HEIGHT, |ctx, _| {
-            let mut y = viewport.y;
+        ctx.with_scroll(viewport, content_h, |ctx, _| {
             let full = |y: f32, h: f32| Rect::new(viewport.x, y, inner_w, h);
-            let chart_after = stats_opt.map_or(2, |s| s.chart_after_rows);
-            let fallback_rows = [("CPU · ms", "—"), ("GPU · ms", "—"), ("FPS", "—")];
-            let row_count = stats_opt.map_or(fallback_rows.len(), |s| s.rows.len());
-            for idx in 0..row_count {
-                if idx == chart_after {
-                    let plot_r = full(y, PLOT_HEIGHT);
-                    paint_stats_plot_card(&mut ctx.paint, ctx.theme, plot_r);
-                    ctx.record(ElementKind::CustomDrawing, plot_r, None);
-                    y += PLOT_HEIGHT + m.spacing.md;
-                }
-                let (label, value) = match stats_opt.and_then(|s| s.rows.get(idx)) {
-                    Some(row) => (row.label.as_str(), row.value.as_str()),
-                    None => fallback_rows[idx.min(fallback_rows.len() - 1)],
-                };
-                let r = full(y, m.typography.label.line_height);
-                ctx.label_value_row(r, label, TextRole::CaptionSecondary, value, TextRole::Caption);
-                y += ROW_HEIGHT;
-            }
+            let (mut y, plot_r, records) = paint_stats_metrics_and_plot(&mut ctx.paint, ctx.theme, viewport.x, viewport.y, inner_w, stats_opt);
+            if let Some(pr) = plot_r { ctx.record(ElementKind::CustomDrawing, pr, None); }
+            for (r, v) in records { ctx.record(ElementKind::TextRun, r, Some(v.as_str())); }
             ctx.separator(full(y, m.spacing.separator), CapySeparator::Border);
             y += SEPARATOR_STEP;
 
             let fb_mem = loc.text(MessageId::DIAGNOSTICS_MEMORY_TITLE);
-            let mem_title = stats_opt.map(|s| s.memory.title.as_str())
-                .filter(|t| !t.is_empty())
-                .unwrap_or(fb_mem.as_ref());
-            let mtr = full(y, m.typography.label.line_height);
-            ctx.text(mtr, mem_title, TextRole::SectionHeadingBody, TextAlign::Start);
-            y += m.typography.title.line_height;
+            let mem_title = stats_opt.map(|s| s.memory.title.as_str()).filter(|t| !t.is_empty()).unwrap_or(fb_mem.as_ref());
+            let mem_chip = stats_opt.and_then(|s| s.memory.chip.as_ref()).map(|ch| (ch.label.as_ref(), ch.warning));
+            let hdr_r = full(y, STATS_SECTION_HEADER_HEIGHT);
+            paint_stats_section_header(&mut ctx.paint, ctx.theme, hdr_r, mem_title, mem_chip);
+            ctx.record(ElementKind::TextRun, hdr_r, Some(mem_title));
+            y += STATS_SECTION_HEADER_HEIGHT + m.spacing.xs;
 
             if let Some(stats) = stats_opt {
                 for row in &stats.memory.rows {
-                    let r = full(y, m.typography.sm.line_height);
-                    ctx.label_value_row(
-                        r, row.label.as_str(), TextRole::SmallSecondary,
-                        row.value.as_str(), TextRole::Small,
-                    );
+                    let r = full(y, m.typography.label.line_height);
+                    let chip = row.chip.as_ref().map(|ch| (ch.label.as_ref(), ch.warning));
+                    paint_stats_metric_row(&mut ctx.paint, ctx.theme, r, row.label.as_str(), row.value.as_str(), chip, row.warning);
+                    ctx.record(ElementKind::TextRun, r, Some(row.value.as_str()));
                     y += m.typography.label.line_height;
-                    let bar_r = full(y, MEM_BAR_HEIGHT);
-                    paint_stats_memory_bar(&mut ctx.paint, ctx.theme, bar_r);
-                    ctx.record(ElementKind::CustomDrawing, bar_r, None);
-                    y += m.typography.header.line_height;
+                    if let Some(meter) = &row.meter {
+                        let bar_r = full(y, MEM_BAR_HEIGHT);
+                        paint_stats_memory_bar(&mut ctx.paint, ctx.theme, bar_r, meter);
+                        ctx.record(ElementKind::CustomDrawing, bar_r, None);
+                    }
+                    y += MEM_BAR_HEIGHT + m.spacing.md;
                 }
             }
             ctx.separator(full(y, m.spacing.separator), CapySeparator::Border);
             y += SEPARATOR_STEP;
-
             let rec_label = loc.text(MessageId::NATIVE_COLOR_STROKE_RECORDING);
-            let rec_r = full(y, m.control_height);
-            ctx.control_button(rec_r, rec_label.as_ref(), false, Interaction::NONE);
+            ctx.control_button(full(y, m.control_height), rec_label.as_ref(), false, Interaction::DISABLED);
         });
     }
 

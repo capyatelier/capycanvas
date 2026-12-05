@@ -63,6 +63,8 @@ pub mod scroll_keys {
 #[derive(Clone, Debug, Default)]
 pub struct PanelRenderOutput {
     pub requested_thumbnails: Vec<(u64, u64, bool)>,
+    pub requested_brush_swatches: Vec<u32>,
+    pub requested_waveform: Option<u64>,
     pub navigator_overviews: Vec<NavigatorOverviewSpec>,
 }
 #[derive(Clone, Copy, Debug, Default)]
@@ -105,6 +107,8 @@ pub(crate) fn paint_mounted_panel<'a>(
             optimistic_sdr: f.panel_input.optimistic_sdr, panel_scroll_offset: 0.0,
             slider_overrides: Vec::new(), allocator: &s.allocator, a11y,
             requested_thumbnails: &mut output.requested_thumbnails,
+            requested_brush_swatches: &mut output.requested_brush_swatches,
+            requested_waveform: &mut output.requested_waveform,
             navigator_overviews: &mut output.navigator_overviews,
             inventory, visible_clip: body, show_scrollbars: f.show_scrollbars,
         };
@@ -140,6 +144,8 @@ pub struct PanelContentContext<'a> {
     pub optimistic_sdr: Option<SdrRendition>, pub panel_scroll_offset: f32,
     pub slider_overrides: Vec<(SliderId, f32)>, pub allocator: &'a StableTransformPool<PropertyTarget>,
     pub a11y: PanelA11y, pub requested_thumbnails: &'a mut Vec<(u64, u64, bool)>,
+    pub requested_brush_swatches: &'a mut Vec<u32>,
+    pub requested_waveform: &'a mut Option<u64>,
     pub navigator_overviews: &'a mut Vec<NavigatorOverviewSpec>,
     pub inventory: Option<&'a mut PanelInventory>, pub visible_clip: Rect, pub show_scrollbars: bool,
 }

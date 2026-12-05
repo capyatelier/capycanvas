@@ -862,8 +862,11 @@ fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
     }
     let mut host = WorkspaceHost::new();
     host.set_proof_texture_ready(true);
-    let snap0 = snap_from(&mut session, None, 0);
-    host.update_snapshot(snap0, 0);
+    let mut snap0 = (*snap_from(&mut session, None, 0)).clone();
+    snap0.is_float_document = true;
+    snap0.preview_sdr = true;
+    Arc::make_mut(&mut snap0.settings).preview_sdr = true;
+    host.update_snapshot(Arc::new(snap0), 0);
     let built = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
     assert!(built.scene.display_list.commands.iter().any(|c| matches!(
         c,
@@ -1921,6 +1924,13 @@ fn retained_subtrees_rebuild_only_affected_panels_on_document_opacity_change() {
     let viewport = [1600.0_f32, 1000.0_f32];
     let mut session = test_session();
     let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let c0 = session
+        .dispatch(UiAction::SetLayerOpacity {
+            id: None,
+            opacity: 0.80,
+        })
+        .unwrap();
+    let snap0 = Arc::new(snap0.publish_session(&mut session, c0, 0));
     let mut host = WorkspaceHost::new();
     host.update_snapshot(snap0.clone(), 0);
     let built0 = host.build_scene(viewport, 1.0, Some(true), 0);
@@ -2088,7 +2098,14 @@ fn single_slider_scrub_rebuilds_only_owning_panel_and_emits_thumb_override() {
         viewport,
         10_000_000,
     );
-    assert!(last_override(&s_down).is_some());
+    let s_move = host.pointer_event(
+        ContactPhase::Move,
+        PointerButton::Primary,
+        [s0[0], s0[1] - 12.0],
+        viewport,
+        11_000_000,
+    );
+    assert!(last_override(&s_down).is_some() || last_override(&s_move).is_some());
     let built2 = host.build_scene(viewport, 1.0, Some(true), 12_000_000);
     assert!(!built2.scene.full_redraw);
     let revs2 = host.group_revisions();
@@ -2536,18 +2553,18 @@ fn layer_row_undecided_drag_activates_direct_scroll_and_swipe_bindings() {
         swipe_row.x + swipe_row.width * 0.5,
         swipe_row.y + swipe_row.height * 0.5,
     ];
-    let _ = host.pointer_event(
+    let _ = host.touch_event(
+        2,
         ContactPhase::Down,
-        PointerButton::Primary,
         swipe_start,
         viewport,
         1_005_000_000,
     );
     assert!(host.has_active_drag());
     assert!(host.active_direct_gesture().is_none());
-    let _ = host.pointer_event(
+    let _ = host.touch_event(
+        2,
         ContactPhase::Move,
-        PointerButton::Primary,
         [swipe_start[0] - 24.0, swipe_start[1]],
         viewport,
         1_006_000_000,

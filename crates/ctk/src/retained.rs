@@ -57,6 +57,7 @@ pub struct RetainedSubtree<T, O> {
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
     focus_entries: Vec<(FocusEntry, Option<O>)>,
+    interactive_targets: Vec<u64>,
     declares_a11y: bool,
     used_interaction: bool,
     pub base_rect: Rect,
@@ -73,6 +74,7 @@ impl<T, O> Default for RetainedSubtree<T, O> {
             hits: Vec::new(), hit_owners: Vec::new(), distinct_hit_owners: Vec::new(),
             still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(),
+            interactive_targets: Vec::new(),
             declares_a11y: false, used_interaction: false,
             base_rect: Rect::ZERO, content_damage_base: Vec::new(), elevated: false, dirty: false,
         }
@@ -125,6 +127,7 @@ pub struct SubtreeBuilder<T, O> {
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
     focus_entries: Vec<(FocusEntry, Option<O>)>,
+    interactive_targets: Vec<u64>,
     declares_a11y: bool,
     used_interaction: bool,
     pub content_damage_base: Vec<Rect>,
@@ -144,6 +147,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             hit_owners: Vec::new(), interaction, transforms: Vec::new(),
             still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(),
+            interactive_targets: Vec::new(),
             declares_a11y, used_interaction: false, content_damage_base: Vec::new(),
             root_transform: None, base_rect: Rect::ZERO, elevated: false,
         }
@@ -155,9 +159,13 @@ impl<T, O> SubtreeBuilder<T, O> {
         &mut self, target: &T, node: Option<accesskit::NodeId>,
     ) -> crate::Interaction
     where
-        T: PartialEq,
+        T: PartialEq + std::hash::Hash,
     {
         self.used_interaction = true;
+        let tok = crate::hash_key((0u8, target));
+        if !self.interactive_targets.contains(&tok) {
+            self.interactive_targets.push(tok);
+        }
         self.interaction.for_target(target, node)
     }
 
@@ -165,10 +173,14 @@ impl<T, O> SubtreeBuilder<T, O> {
         &mut self, owner: &O, target: &T, node: Option<accesskit::NodeId>,
     ) -> crate::Interaction
     where
-        O: PartialEq,
-        T: PartialEq,
+        O: PartialEq + std::hash::Hash,
+        T: PartialEq + std::hash::Hash,
     {
         self.used_interaction = true;
+        let tok = crate::hash_key((1u8, owner, target));
+        if !self.interactive_targets.contains(&tok) {
+            self.interactive_targets.push(tok);
+        }
         self.interaction.for_owned_target(owner, target, node)
     }
 
@@ -289,6 +301,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             still_backdrops: self.still_backdrops,
             a11y_nodes: self.a11y_nodes, a11y_focus: self.a11y_focus,
             focus_entries: self.focus_entries,
+            interactive_targets: self.interactive_targets,
             declares_a11y: self.declares_a11y, used_interaction: self.used_interaction,
             base_rect, content_damage_base: self.content_damage_base, elevated, dirty: false,
         }
@@ -412,6 +425,21 @@ impl<T, O> RetainedSubtree<T, O> {
     pub(crate) fn declares_a11y(&self) -> bool { self.declares_a11y }
     pub(crate) fn distinct_hit_owners(&self) -> &[O] { &self.distinct_hit_owners }
     pub(crate) fn used_interaction(&self) -> bool { self.used_interaction }
+
+    pub(crate) fn target_uses_interaction(&self, cache_key: &O, owner: &O, target: &T) -> bool
+    where
+        O: PartialEq + std::hash::Hash,
+        T: std::hash::Hash,
+    {
+        if !self.used_interaction {
+            return false;
+        }
+        let owned_tok = crate::hash_key((1u8, owner, target));
+        if self.interactive_targets.contains(&owned_tok) {
+            return true;
+        }
+        cache_key == owner && self.interactive_targets.contains(&crate::hash_key((0u8, target)))
+    }
 
     pub fn emit_focus_entries(&self, focus: &mut FocusManager) {
         for &(entry, _) in &self.focus_entries {

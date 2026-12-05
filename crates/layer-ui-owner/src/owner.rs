@@ -1,8 +1,8 @@
 use crate::capy_app::{
     CapyChrome, CapySharedState as SharedState, CapyUiEvent, CapyUiMsg as UiMsg, HostServices,
-    LaunchProbeInfo, PublishedBackdropSource, brush_stamp_key, brush_stamp_pool,
-    key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key, layer_thumb_pool,
-    to_backdrop_regions,
+    LaunchProbeInfo, PublishedBackdropSource, brush_swatch_key,
+    brush_swatch_pool, key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key,
+    layer_thumb_pool, to_backdrop_regions, waveform_key, waveform_pool,
 };
 use crate::owner_state::{
     GesturePhase, OwnerMsg, OwnerQuery, dark_theme_override_from_env,
@@ -504,6 +504,10 @@ struct OwnerRuntime {
     batch_force_notify: bool,
     batch_accepted_ns: u64,
     thumbnails: ThumbnailUploadQueue,
+    brush_swatch_known: HashMap<u32, u64>,
+    pending_brush_swatches: Vec<u32>,
+    pending_waveform: bool,
+    last_waveform_key: Option<u64>,
     measurement_generation: u64,
     last_measure_style: Option<(i32, bool)>,
     last_panel_batch: Option<layer_ui::PanelMeasurementBatch>,
@@ -512,9 +516,8 @@ struct OwnerRuntime {
     awaiting_document_frame: Option<u64>,
     non_canvas_focus: Arc<AtomicBool>,
     navigator_overviews: Vec<NavigatorOverviewSpec>,
-    tabs: Vec<OwnerTab>,
-    active_tab: usize,
-    next_tab_id: u64,
+    document_tabs: layer_ui::DocumentTabs,
+    tab_entries: HashMap<u64, OwnerTab>,
     startup_tab_replaceable: bool,
     latency_trace: Option<Arc<LatencyTrace>>,
     pending_pen_sequences: Vec<u64>,
@@ -523,11 +526,14 @@ struct OwnerRuntime {
 }
 
 struct OwnerTab {
-    id: String,
     title: String,
     width: u32,
     height: u32,
     parked: Option<Box<UiSession<RenderWorker>>>,
+}
+
+fn parse_tab_id(id: &str) -> Option<u64> {
+    id.parse::<u64>().ok().filter(|&v| v > 0)
 }
 
 impl OwnerRuntime {
@@ -654,7 +660,8 @@ impl OwnerRuntime {
     }
 
     fn sync_tabs_snapshot(&mut self, snap: &mut UiSnapshot) {
-        if let Some(active) = self.tabs.get_mut(self.active_tab) {
+        let selected = self.document_tabs.selected();
+        if let Some(active) = self.tab_entries.get_mut(&selected) {
             let state = self.session.state();
             if let Some(current) = state.tabs.first() {
                 active.title = current.title.clone();
@@ -662,17 +669,20 @@ impl OwnerRuntime {
                 active.height = current.height;
             }
         }
-        if !self.tabs.is_empty() {
+        if !self.document_tabs.order().is_empty() {
             let tabs = self
-                .tabs
+                .document_tabs
+                .order()
                 .iter()
-                .enumerate()
-                .map(|(idx, tab)| layer_ui::DocumentTab {
-                    id: tab.id.clone(),
-                    title: tab.title.clone(),
-                    width: tab.width,
-                    height: tab.height,
-                    active: idx == self.active_tab,
+                .filter_map(|&id| {
+                    let tab = self.tab_entries.get(&id)?;
+                    Some(layer_ui::DocumentTab {
+                        id: id.to_string(),
+                        title: tab.title.clone(),
+                        width: tab.width,
+                        height: tab.height,
+                        active: id == selected,
+                    })
                 })
                 .collect();
             Arc::make_mut(&mut snap.document).tabs = tabs;
@@ -863,36 +873,6 @@ impl OwnerRuntime {
         }
     }
 
-    fn poll_brush_stamps(&mut self) {
-        let active_stroke = self.session.engine().has_active_stroke();
-        while let Some(result) = self.session.renderer_mut().take_brush_stamp() {
-            if let Ok(img) = result {
-                let mut rgba = Vec::with_capacity((img.width * img.height * 4) as usize);
-                for y in 0..img.height as usize {
-                    let row_start = y * img.stride as usize;
-                    let row_end = row_start + (img.width * 4) as usize;
-                    if row_end <= img.bytes.len() {
-                        rgba.extend_from_slice(&img.bytes[row_start..row_end]);
-                    }
-                }
-                if rgba.len() == (img.width * img.height * 4) as usize {
-                    let bubble_id = img.request_id as u32;
-                    self.thumbnails.send_or_defer_upload(
-                        &self.comp_tx,
-                        CompMsg::UploadTexture {
-                            key: brush_stamp_key(bubble_id),
-                            pool: brush_stamp_pool(bubble_id),
-                            width: img.width,
-                            height: img.height,
-                            rgba,
-                        },
-                        active_stroke,
-                    );
-                }
-            }
-        }
-    }
-
     fn request_thumbnails(&mut self, reqs: Vec<(u64, u64, bool)>) {
         self.thumbnails.enqueue(reqs);
         let now_ns = self.now_ns();
@@ -935,6 +915,170 @@ impl OwnerRuntime {
                 break;
             }
         }
+    }
+
+    fn request_brush_swatches(&mut self, ids: Vec<u32>) {
+        for id in ids {
+            if !self.pending_brush_swatches.contains(&id) {
+                self.pending_brush_swatches.push(id);
+            }
+        }
+        self.poll_brush_swatches();
+    }
+
+    fn poll_brush_swatches(&mut self) {
+        if self.pending_brush_swatches.is_empty() {
+            return;
+        }
+        let active_stroke = self.session.engine().has_active_stroke();
+        if active_stroke {
+            return;
+        }
+        let ids = std::mem::take(&mut self.pending_brush_swatches);
+        let mut still_pending = Vec::new();
+        for id in ids {
+            let known = self.brush_swatch_known.get(&id).copied();
+            match self.session.brush_swatch(id, known) {
+                Ok(Some(stamp)) if stamp.pending => {
+                    still_pending.push(id);
+                }
+                Ok(Some(stamp)) if !stamp.alpha.is_empty() && stamp.width > 0 && stamp.height > 0 => {
+                    self.brush_swatch_known.insert(id, stamp.request_id);
+                    let mut rgba = Vec::with_capacity(stamp.alpha.len() * 4);
+                    for a in stamp.alpha {
+                        rgba.extend_from_slice(&[a, a, a, a]);
+                    }
+                    self.thumbnails.send_or_defer_upload(
+                        &self.comp_tx,
+                        CompMsg::UploadTexture {
+                            key: brush_swatch_key(id, stamp.width, stamp.height, stamp.request_id),
+                            pool: brush_swatch_pool(),
+                            width: stamp.width,
+                            height: stamp.height,
+                            rgba,
+                        },
+                        active_stroke,
+                    );
+                }
+                Ok(None) => still_pending.push(id),
+                _ => {}
+            }
+        }
+        self.pending_brush_swatches = still_pending;
+    }
+
+    fn request_waveform(&mut self, _expected_key: u64) {
+        self.pending_waveform = true;
+        self.poll_waveform();
+    }
+
+    fn poll_waveform(&mut self) {
+        if !self.pending_waveform || self.session.engine().has_active_stroke() {
+            return;
+        }
+        let dark = self.resolved_dark();
+        let Some(key) = layer_ui_app::waveform_cache_key(&self.snapshot, dark) else {
+            self.pending_waveform = false;
+            return;
+        };
+        if self.last_waveform_key == Some(key) {
+            self.pending_waveform = false;
+            return;
+        }
+        let theme = if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light };
+        let colors = self
+            .snapshot
+            .settings
+            .settings
+            .palette(theme, self.snapshot.settings.platform, None)
+            .histogram_colors()
+            .map(|h| h.0);
+        if let Some(([w, h], rgba)) = self.snapshot.histograms.waveform.waveform_premultiplied_rgba(colors)
+            && w > 0
+            && h > 0
+        {
+            self.last_waveform_key = Some(key);
+            self.pending_waveform = false;
+            self.thumbnails.send_or_defer_upload(
+                &self.comp_tx,
+                CompMsg::UploadTexture {
+                    key: waveform_key(w, h, key),
+                    pool: waveform_pool(),
+                    width: w,
+                    height: h,
+                    rgba,
+                },
+                false,
+            );
+        }
+    }
+
+    fn close_drawing_tab(
+        &mut self,
+        target_id: &str,
+        inbox: &mut Inbox<OwnerMsg>,
+    ) -> Result<(), String> {
+        let Some(id) = parse_tab_id(target_id) else {
+            return Ok(());
+        };
+        if !self.document_tabs.order().contains(&id)
+            || self.has_pending_document_request()
+            || self.close_state != WindowCloseState::Open
+        {
+            return Ok(());
+        }
+        self.select_drawing_tab(target_id, inbox)?;
+        let change = self.session.request_document_close()?;
+        self.action_seq += 1;
+        self.publish_snapshot(change, true);
+        self.service_document_close(inbox);
+        Ok(())
+    }
+
+    fn reorder_drawing_tab(&mut self, target_id: &str, before_id: Option<&str>) -> bool {
+        let Some(id) = parse_tab_id(target_id) else {
+            return false;
+        };
+        let before = match before_id {
+            Some(b) => match parse_tab_id(b) {
+                Some(parsed) => Some(parsed),
+                None => return false,
+            },
+            None => None,
+        };
+        if !self.document_tabs.reorder(id, before) {
+            return false;
+        }
+        let change = UiChange {
+            revision: self.session.state().revision,
+            regions: layer_ui::regions::DOCUMENT,
+            ..Default::default()
+        };
+        self.publish_snapshot(change, true);
+        true
+    }
+
+    fn drawing_tab_order_history(&mut self, redo: bool) -> bool {
+        let can = if redo {
+            self.document_tabs.can_redo()
+        } else {
+            self.document_tabs.can_undo()
+        };
+        if !can {
+            return false;
+        }
+        if redo {
+            self.document_tabs.redo();
+        } else {
+            self.document_tabs.undo();
+        }
+        let change = UiChange {
+            revision: self.session.state().revision,
+            regions: layer_ui::regions::DOCUMENT,
+            ..Default::default()
+        };
+        self.publish_snapshot(change, true);
+        true
     }
 
     fn poll_layer_thumbnails(&mut self) {
@@ -1248,7 +1392,7 @@ impl OwnerRuntime {
         {
             return;
         }
-        if self.tabs.len() > 1 {
+        if self.document_tabs.order().len() > 1 {
             if let Err(error) = self.close_active_tab(inbox) {
                 self.session.reset_document_close();
                 self.surface_host_error(error);
@@ -1696,7 +1840,7 @@ impl OwnerRuntime {
             post_frame_needs_present(&changed, self.session.frame_demand(), launch_wake);
         self.observe_workspace_regions(changed.regions);
         self.sync_chrome_status();
-        self.poll_brush_stamps();
+        self.poll_brush_swatches();
         self.poll_layer_thumbnails();
         let now_ns = self.now_ns();
         self.pump_deferred_thumbnails(now_ns);
@@ -1919,12 +2063,13 @@ impl OwnerRuntime {
             .unwrap_or_default();
         let replace_current = startup_drawing
             || (self.startup_tab_replaceable
-                && self.tabs.len() == 1
+                && self.document_tabs.order().len() == 1
                 && !self.session.state().document_file.modified);
 
         if replace_current {
             self.session = session;
-            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let selected = self.document_tabs.selected();
+            if let Some(tab) = self.tab_entries.get_mut(&selected) {
                 tab.title = title;
                 tab.width = canvas_size[0];
                 tab.height = canvas_size[1];
@@ -1934,7 +2079,8 @@ impl OwnerRuntime {
         } else {
             let mut outgoing = std::mem::replace(&mut self.session, session);
             let _ = outgoing.park_document();
-            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let old_selected = self.document_tabs.selected();
+            if let Some(tab) = self.tab_entries.get_mut(&old_selected) {
                 if let Some(current) = outgoing.state().tabs.first() {
                     tab.title = current.title.clone();
                     tab.width = current.width;
@@ -1942,16 +2088,16 @@ impl OwnerRuntime {
                 }
                 tab.parked = Some(Box::new(outgoing));
             }
-            let id = self.next_tab_id.to_string();
-            self.next_tab_id += 1;
-            self.tabs.push(OwnerTab {
-                id,
-                title,
-                width: canvas_size[0],
-                height: canvas_size[1],
-                parked: None,
-            });
-            self.active_tab = self.tabs.len() - 1;
+            let new_id = self.document_tabs.add();
+            self.tab_entries.insert(
+                new_id,
+                OwnerTab {
+                    title,
+                    width: canvas_size[0],
+                    height: canvas_size[1],
+                    parked: None,
+                },
+            );
             self.startup_tab_replaceable = false;
         }
 
@@ -1964,13 +2110,13 @@ impl OwnerRuntime {
         target_id: &str,
         inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<(), String> {
-        let Some(target_idx) = self.tabs.iter().position(|tab| tab.id == target_id) else {
+        let Some(target) = parse_tab_id(target_id) else {
             return Ok(());
         };
-        if target_idx == self.active_tab {
+        if !self.document_tabs.order().contains(&target) || target == self.document_tabs.selected() {
             return Ok(());
         }
-        let Some(mut incoming) = self.tabs[target_idx].parked.take() else {
+        let Some(mut incoming) = self.tab_entries.get_mut(&target).and_then(|t| t.parked.take()) else {
             return Ok(());
         };
         let color = incoming.engine().document().composition().color;
@@ -1978,12 +2124,16 @@ impl OwnerRuntime {
         let renderer = match self.spawn_worker_for_color(color, transition) {
             Ok(renderer) => renderer,
             Err(err) => {
-                self.tabs[target_idx].parked = Some(incoming);
+                if let Some(entry) = self.tab_entries.get_mut(&target) {
+                    entry.parked = Some(incoming);
+                }
                 return Err(err);
             }
         };
         if let Err(err) = incoming.replace_renderer(renderer) {
-            self.tabs[target_idx].parked = Some(incoming);
+            if let Some(entry) = self.tab_entries.get_mut(&target) {
+                entry.parked = Some(incoming);
+            }
             return Err(err);
         }
         incoming.renderer_mut().finish_startup_catalog()?;
@@ -1993,7 +2143,8 @@ impl OwnerRuntime {
 
         let mut outgoing = std::mem::replace(&mut self.session, *incoming);
         let _ = outgoing.park_document();
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+        let old_selected = self.document_tabs.selected();
+        if let Some(tab) = self.tab_entries.get_mut(&old_selected) {
             if let Some(current) = outgoing.state().tabs.first() {
                 tab.title = current.title.clone();
                 tab.width = current.width;
@@ -2001,7 +2152,7 @@ impl OwnerRuntime {
             }
             tab.parked = Some(Box::new(outgoing));
         }
-        self.active_tab = target_idx;
+        let _ = self.document_tabs.select(target);
         self.startup_tab_replaceable = false;
         self.finish_active_session_swap()
     }
@@ -2010,16 +2161,14 @@ impl OwnerRuntime {
         &mut self,
         inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<(), String> {
-        if self.tabs.len() <= 1 {
+        if self.document_tabs.order().len() <= 1 {
             return Ok(());
         }
-        let old_idx = self.active_tab;
-        let next_idx = if old_idx + 1 < self.tabs.len() {
-            old_idx + 1
-        } else {
-            old_idx - 1
+        let old_id = self.document_tabs.selected();
+        let Some(next_id) = self.document_tabs.after_close() else {
+            return Ok(());
         };
-        let Some(mut incoming) = self.tabs[next_idx].parked.take() else {
+        let Some(mut incoming) = self.tab_entries.get_mut(&next_id).and_then(|t| t.parked.take()) else {
             return Err("Next drawing tab is unavailable".into());
         };
         let color = incoming.engine().document().composition().color;
@@ -2027,12 +2176,16 @@ impl OwnerRuntime {
         let renderer = match self.spawn_worker_for_color(color, transition) {
             Ok(renderer) => renderer,
             Err(err) => {
-                self.tabs[next_idx].parked = Some(incoming);
+                if let Some(entry) = self.tab_entries.get_mut(&next_id) {
+                    entry.parked = Some(incoming);
+                }
                 return Err(err);
             }
         };
         if let Err(err) = incoming.replace_renderer(renderer) {
-            self.tabs[next_idx].parked = Some(incoming);
+            if let Some(entry) = self.tab_entries.get_mut(&next_id) {
+                entry.parked = Some(incoming);
+            }
             return Err(err);
         }
         incoming.renderer_mut().finish_startup_catalog()?;
@@ -2040,13 +2193,21 @@ impl OwnerRuntime {
         incoming.renderer_mut().geometry = Some(self.geometry());
         incoming.renderer_mut().present_frames = true;
         self.session = *incoming;
-        self.tabs.remove(old_idx);
-        self.active_tab = if next_idx > old_idx {
-            next_idx - 1
-        } else {
-            next_idx
-        };
+        self.document_tabs.close(old_id);
+        self.tab_entries.remove(&old_id);
         self.startup_tab_replaceable = false;
+        self.finish_active_session_swap()
+    }
+
+    fn restart_canvas(&mut self, inbox: &mut Inbox<OwnerMsg>) -> Result<(), String> {
+        let color = self.session.engine().document().composition().color;
+        let transition = self.retire_for_switch(inbox);
+        let renderer = self.spawn_worker_for_color(color, transition)?;
+        self.session.replace_renderer(renderer)?;
+        self.session.renderer_mut().finish_startup_catalog()?;
+        self.session.renderer_mut().geometry = Some(self.geometry());
+        self.session.renderer_mut().present_frames = true;
+        self.session.set_host_error(None);
         self.finish_active_session_swap()
     }
 
@@ -2341,20 +2502,19 @@ impl OwnerRuntime {
         };
         let initial_snapshot = UiSnapshot::from_state(session.state(), initial_change, 0)
             .publish_session(&mut session, initial_change, 0);
-        let initial_tab = session
-            .state()
-            .tabs
-            .first()
-            .cloned()
-            .map(|tab| OwnerTab {
-                id: "1".to_owned(),
-                title: tab.title,
-                width: tab.width,
-                height: tab.height,
-                parked: None,
-            })
-            .into_iter()
-            .collect::<Vec<_>>();
+        let document_tabs = layer_ui::DocumentTabs::default();
+        let mut tab_entries = HashMap::new();
+        if let Some(tab) = session.state().tabs.first().cloned() {
+            tab_entries.insert(
+                document_tabs.selected(),
+                OwnerTab {
+                    title: tab.title,
+                    width: tab.width,
+                    height: tab.height,
+                    parked: None,
+                },
+            );
+        }
         let mut rt = Self {
             parent: init.parent,
             surface_lease: init.surface_lease,
@@ -2398,6 +2558,10 @@ impl OwnerRuntime {
             batch_force_notify: false,
             batch_accepted_ns: 0,
             thumbnails: ThumbnailUploadQueue::new(),
+            brush_swatch_known: HashMap::new(),
+            pending_brush_swatches: Vec::new(),
+            pending_waveform: false,
+            last_waveform_key: None,
             measurement_generation: 0,
             last_measure_style: None,
             last_panel_batch: None,
@@ -2407,9 +2571,8 @@ impl OwnerRuntime {
             non_canvas_focus: init.non_canvas_focus,
             chrome: init.chrome,
             navigator_overviews: Vec::new(),
-            tabs: initial_tab,
-            active_tab: 0,
-            next_tab_id: 2,
+            document_tabs,
+            tab_entries,
             startup_tab_replaceable: true,
             latency_trace,
             pending_pen_sequences: Vec::new(),
@@ -2661,6 +2824,8 @@ impl OwnerLoopState {
                 self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
             }
             OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),
+            OwnerMsg::RequestBrushSwatches(ids) => self.rt.request_brush_swatches(ids),
+            OwnerMsg::RequestWaveform(rev) => self.rt.request_waveform(rev),
             OwnerMsg::WorkspaceTick => {
                 if self.rt.tick_workspaces() {
                     *immediate_expedite = true;
@@ -2712,6 +2877,29 @@ impl OwnerLoopState {
                 } else {
                     *immediate_expedite = true;
                 }
+            }
+            OwnerMsg::CloseDrawingTab(tab_id) => {
+                if let Err(err) = self.rt.close_drawing_tab(&tab_id, inbox) {
+                    eprintln!("capy-owner close tab error: {err}");
+                } else {
+                    *immediate_expedite = true;
+                }
+            }
+            OwnerMsg::ReorderDrawingTab { id, before_id } => {
+                if self.rt.reorder_drawing_tab(&id, before_id.as_deref()) {
+                    *immediate_expedite = true;
+                }
+            }
+            OwnerMsg::DrawingTabOrderHistory { redo } => {
+                if self.rt.drawing_tab_order_history(redo) {
+                    *immediate_expedite = true;
+                }
+            }
+            OwnerMsg::RestartCanvas => {
+                if let Err(err) = self.rt.restart_canvas(inbox) {
+                    self.rt.surface_host_error(err);
+                }
+                *immediate_expedite = true;
             }
             #[cfg(any(test, feature = "test-support"))]
             OwnerMsg::InjectStallMs(ms) => {
@@ -2796,7 +2984,8 @@ impl ModelApp for OwnerLoopState {
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
         self.rt.sync_chrome_status();
-        self.rt.poll_brush_stamps();
+        self.rt.poll_brush_swatches();
+        self.rt.poll_waveform();
         self.rt.poll_layer_thumbnails();
         let pump_now = self.rt.now_ns();
         self.rt.pump_deferred_thumbnails(pump_now);
@@ -2910,6 +3099,7 @@ impl ModelApp for OwnerLoopState {
         if self.rt.close_state == WindowCloseState::AwaitingSessionCapture {
             self.rt.advance_window_close();
         }
+        self.rt.poll_brush_swatches();
         self.rt.poll_layer_thumbnails();
         let now_wait = self.rt.now_ns();
         self.rt.pump_deferred_thumbnails(now_wait);

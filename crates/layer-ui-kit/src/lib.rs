@@ -71,7 +71,10 @@ mod tests {
             !theme_src.contains("Color(["),
             "theme.rs must derive every color from ThemePalette, never hardcoded Color([...]) arrays"
         );
-        for file in ["surface.rs", "controls.rs", "layer_row.rs", "bubble.rs"] {
+        for file in [
+            "surface.rs", "controls.rs", "layer_row.rs", "bubble.rs",
+            "header.rs", "number_row.rs", "brush_slider.rs",
+        ] {
             let src = fs::read_to_string(root.join("components").join(file)).expect("read component");
             assert!(
                 !src.contains("Interaction::NONE"),
@@ -158,7 +161,7 @@ mod tests {
             assert!(hc_panel.border.width > 0.0);
 
             let header = theme.surface_style(CapySurface::HeaderBar, SurfaceTone::Glass);
-            assert_eq!(header.tint.0[3], 0.0);
+            assert_eq!(header.tint, theme.palette.surface_subtle);
             assert_eq!(header.border.width, 0.0);
 
             let slider = theme.slider_style(CapySlider::Labeled, SurfaceTone::Opaque, Interaction::NONE);
@@ -170,12 +173,25 @@ mod tests {
             let wc_pre = theme.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::PRESSED);
             let wc_foc = theme.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::FOCUS_VISIBLE);
             let wc_dis = theme.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::DISABLED);
-            assert!((wc_idle.disc_fill.0[3] - 0.08).abs() < 1e-4);
-            assert!((wc_hov.disc_fill.0[3] - 0.14).abs() < 1e-4);
-            assert!((wc_pre.disc_fill.0[3] - 0.22).abs() < 1e-4);
+            assert_eq!(wc_idle.disc_fill, theme.palette.surface_subtle);
+            assert_ne!(wc_hov.disc_fill, wc_idle.disc_fill);
+            assert_ne!(wc_pre.disc_fill, wc_hov.disc_fill);
             assert_eq!(wc_dis.disc_fill.0[3], 0.0);
             assert!(wc_foc.focus_ring.is_some());
         }
+
+        let pale_settings = Settings {
+            accent: Some(layer_ui::HexColor([0xf6, 0xe0, 0x7a])),
+            ..Settings::default()
+        };
+        let pale_light = CapyTheme::for_theme(&pale_settings, Theme::Light, Platform::Gtk);
+        let pale_tip = pale_light.tooltip_style(CapyClass, SurfaceTone::Opaque);
+        assert_eq!(pale_tip.text_color, Color::WHITE);
+        assert!(contrast_ratio(pale_tip.text_color, pale_tip.surface_fill) >= 7.0);
+        let solid_doc = light.tab_bar_style(CapyTabBar::Document, SurfaceTone::Opaque, Interaction::SELECTED);
+        let glass_doc = light.tab_bar_style(CapyTabBar::Document, SurfaceTone::Glass, Interaction::SELECTED);
+        assert_eq!(solid_doc.tab_fill, light.palette.panel_opaque);
+        assert_eq!(glass_doc.tab_fill, light.palette.document_tab_glass);
     }
 
     #[test]

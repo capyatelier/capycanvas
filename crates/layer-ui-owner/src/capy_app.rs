@@ -31,8 +31,9 @@ use layer_ui::{
 use layer_ui_app::a11y::{DRAWING_CANVAS_NODE_ID, ROOT_NODE_ID};
 use layer_ui_app::panels::navigator::NavigatorOverviewSpec;
 use layer_ui_app::{
-    BRUSH_STAMP_TEXTURE_BASE, LAYER_THUMB_POOL_CAPACITY, LAYER_THUMB_TEXTURE_BASE,
-    PROOF_DIAL_TEXTURE_EDGE, PROOF_DIAL_TEXTURE_ID, TargetQuery, UiEventOutcome, WorkspaceHost,
+    BRUSH_STAMP_TEXTURE_BASE, BRUSH_SWATCH_TEXTURE_BASE, LAYER_THUMB_POOL_CAPACITY,
+    LAYER_THUMB_TEXTURE_BASE, PROOF_DIAL_TEXTURE_EDGE, PROOF_DIAL_TEXTURE_ID, SystemStatus,
+    TargetQuery, UiEventOutcome, WAVEFORM_TEXTURE_ID, WorkspaceHost,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +42,42 @@ use std::sync::{Arc, Mutex, mpsc};
 pub const BRUSH_STAMP_NAMESPACE: u32 = 1;
 pub const LAYER_THUMB_NAMESPACE: u32 = 2;
 pub const PROOF_DIAL_NAMESPACE: u32 = 3;
+pub const BRUSH_SWATCH_NAMESPACE: u32 = 4;
+pub const WAVEFORM_NAMESPACE: u32 = 5;
+
+pub fn brush_swatch_key(brush_id: u32, width: u32, height: u32, rev: u64) -> TextureKey {
+    TextureKey {
+        namespace: BRUSH_SWATCH_NAMESPACE,
+        id: u64::from(brush_id),
+        sub_id: (u64::from(width) << 32) | u64::from(height),
+        revision: rev,
+    }
+}
+
+pub const BRUSH_SWATCH_POOL_CAPACITY: usize = 64;
+
+pub fn brush_swatch_pool() -> TexturePoolSpec {
+    TexturePoolSpec::LruPool {
+        pool_id: BRUSH_SWATCH_NAMESPACE,
+        base_texture_id: BRUSH_SWATCH_TEXTURE_BASE,
+        capacity: BRUSH_SWATCH_POOL_CAPACITY,
+    }
+}
+
+pub fn waveform_key(width: u32, height: u32, rev: u64) -> TextureKey {
+    TextureKey {
+        namespace: WAVEFORM_NAMESPACE,
+        id: 0,
+        sub_id: (u64::from(width) << 32) | u64::from(height),
+        revision: rev,
+    }
+}
+
+pub fn waveform_pool() -> TexturePoolSpec {
+    TexturePoolSpec::Direct {
+        texture_id: WAVEFORM_TEXTURE_ID,
+    }
+}
 
 pub const PROOF_TEXTURE_KEY: TextureKey = TextureKey {
     namespace: PROOF_DIAL_NAMESPACE,
@@ -104,8 +141,13 @@ pub enum CapyAction {
         input_ns: u64,
     },
     SelectDrawingTab(String),
+    CloseDrawingTab(String),
+    ReorderDrawingTab { id: String, before_id: Option<String> },
+    RestartCanvas,
     NavigatorOverviews(Vec<NavigatorOverviewSpec>),
     RequestThumbnails(Vec<(u64, u64, bool)>),
+    RequestBrushSwatches(Vec<u32>),
+    RequestWaveform(u64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +169,7 @@ pub enum CapyUiEvent {
     ChromePresented(u64),
     ContentMoving(bool),
     CanvasCursorHint(CursorIcon),
+    SystemStatus(SystemStatus),
     WorkspaceCloseRecovery(bool),
     FocusCanvas,
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
@@ -350,11 +393,26 @@ impl ActionSink<CapyAction> for CapyActionSink {
             CapyAction::SelectDrawingTab(id) => {
                 self.owner.send(OwnerMsg::SelectDrawingTab(id));
             }
+            CapyAction::CloseDrawingTab(id) => {
+                self.owner.send(OwnerMsg::CloseDrawingTab(id));
+            }
+            CapyAction::ReorderDrawingTab { id, before_id } => {
+                self.owner.send(OwnerMsg::ReorderDrawingTab { id, before_id });
+            }
+            CapyAction::RestartCanvas => {
+                self.owner.send(OwnerMsg::RestartCanvas);
+            }
             CapyAction::NavigatorOverviews(overviews) => {
                 self.owner.send(OwnerMsg::NavigatorOverviews(overviews));
             }
             CapyAction::RequestThumbnails(batch) => {
                 self.owner.send(OwnerMsg::RequestThumbnails(batch));
+            }
+            CapyAction::RequestBrushSwatches(ids) => {
+                self.owner.send(OwnerMsg::RequestBrushSwatches(ids));
+            }
+            CapyAction::RequestWaveform(rev) => {
+                self.owner.send(OwnerMsg::RequestWaveform(rev));
             }
         }
     }
@@ -740,6 +798,15 @@ impl CapyCtkApp {
                 layer_ui_app::AppOutputOp::SelectDrawingTab(id) => {
                     OutcomeOp::Action(CapyAction::SelectDrawingTab(id))
                 }
+                layer_ui_app::AppOutputOp::CloseDrawingTab(id) => {
+                    OutcomeOp::Action(CapyAction::CloseDrawingTab(id))
+                }
+                layer_ui_app::AppOutputOp::ReorderDrawingTab { id, before_id } => {
+                    OutcomeOp::Action(CapyAction::ReorderDrawingTab { id, before_id })
+                }
+                layer_ui_app::AppOutputOp::RestartCanvas => {
+                    OutcomeOp::Action(CapyAction::RestartCanvas)
+                }
                 layer_ui_app::AppOutputOp::CloseConfirm(id, decision) => {
                     OutcomeOp::Action(CapyAction::RespondDocumentClose { id, decision })
                 }
@@ -970,6 +1037,19 @@ impl CtkApp for CapyCtkApp {
                         texture_id,
                     ),
                     PROOF_DIAL_NAMESPACE => self.host.set_proof_texture_ready(true),
+                    BRUSH_SWATCH_NAMESPACE => self.host.set_brush_swatch(
+                        key.id as u32,
+                        key.revision,
+                        texture_id,
+                        (key.sub_id >> 32) as u32,
+                        key.sub_id as u32,
+                    ),
+                    WAVEFORM_NAMESPACE => self.host.set_waveform_texture(
+                        key.revision,
+                        texture_id,
+                        (key.sub_id >> 32) as u32,
+                        key.sub_id as u32,
+                    ),
                     _ => false,
                 };
                 NotifyOutcome::rebuild(changed)
@@ -1007,6 +1087,10 @@ impl CtkApp for CapyCtkApp {
                     CapyUiEvent::CanvasCursorHint(cursor) => {
                         self.host.set_canvas_cursor_hint(cursor);
                         AppDirty::default()
+                    }
+                    CapyUiEvent::SystemStatus(status) => {
+                        let changed = self.host.set_system_status(status);
+                        AppDirty { rebuild: changed, a11y: changed }
                     }
                     CapyUiEvent::WorkspaceCloseRecovery(open) => {
                         let changed = self.host.set_workspace_close_recovery(open);
@@ -1080,6 +1164,12 @@ impl CtkApp for CapyCtkApp {
         }
         if !built.requested_thumbnails.is_empty() {
             actions.push(CapyAction::RequestThumbnails(built.requested_thumbnails));
+        }
+        if !built.requested_brush_swatches.is_empty() {
+            actions.push(CapyAction::RequestBrushSwatches(built.requested_brush_swatches));
+        }
+        if let Some(rev) = built.requested_waveform {
+            actions.push(CapyAction::RequestWaveform(rev));
         }
         self.chrome.publish(
             ScaledStillBackdrops { scale, rects: built.still_backdrops },
@@ -2092,5 +2182,255 @@ mod tests {
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
         ui_handle.join().unwrap();
+    }
+
+    fn make_test_session_and_snap() -> (layer_ui::UiSession<TestDummyRenderer>, UiSnapshot) {
+        let mut session = layer_ui::UiSession::blank_localized(
+            TestDummyRenderer,
+            [1400, 900],
+            layer_ui::Platform::Gtk,
+            layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+        )
+        .unwrap();
+        let layout = layer_ui::WorkspacePreset::initial(layer_ui::Platform::Gtk, false)
+            .layout(layer_ui::Platform::Gtk);
+        let prepared = layer_ui::PreparedWorkspace::new(
+            layer_ui::WorkspaceCapture::from_template(&layout).unwrap(),
+        )
+        .unwrap();
+        let _ = session.adopt_workspace(prepared).unwrap();
+        let _ = session.finish_workspace_startup();
+        let change = layer_ui::UiChange {
+            revision: session.state().revision,
+            regions: layer_ui::regions::ALL,
+            ..Default::default()
+        };
+        let snap = UiSnapshot::from_state(session.state(), change, 0)
+            .publish_session(&mut session, change, 0);
+        (session, snap)
+    }
+
+    #[test]
+    fn document_close_decisions_and_stable_tab_reorder_undo_match_shared_model() {
+        let mut tabs = layer_ui::DocumentTabs::default();
+        let id_a = tabs.selected();
+        let id_b = tabs.add();
+        let id_c = tabs.add();
+        assert_eq!(tabs.order(), &[id_a, id_b, id_c]);
+
+        assert!(tabs.reorder(id_c, Some(id_a)));
+        assert_eq!(tabs.order(), &[id_c, id_a, id_b]);
+        assert!(!tabs.reorder(id_a, Some(999)));
+        assert!(tabs.can_undo());
+        tabs.undo();
+        assert_eq!(tabs.order(), &[id_a, id_b, id_c]);
+        assert_eq!(tabs.selected(), id_c);
+        tabs.redo();
+        assert_eq!(tabs.order(), &[id_c, id_a, id_b]);
+
+        let mut session = layer_ui::UiSession::blank_localized(
+            TestDummyRenderer,
+            [1024, 768],
+            layer_ui::Platform::Gtk,
+            layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+        )
+        .unwrap();
+        let _ = session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer }).unwrap();
+        assert!(session.state().document_file.modified);
+
+        let _ = session.request_document_close().unwrap();
+        assert!(!session.state().document_file.close_ready);
+        let (confirm_id, _) = layer_ui::pending_close_confirm(&session.state().requests).unwrap();
+        let _ = session.respond_document_close(confirm_id, CloseDecision::Cancel).unwrap();
+        assert!(!session.state().document_file.close_ready);
+
+        let _ = session.request_document_close().unwrap();
+        let (confirm_id, _) = layer_ui::pending_close_confirm(&session.state().requests).unwrap();
+        let _ = session.respond_document_close(confirm_id, CloseDecision::Save).unwrap();
+        let save_id = session.state().requests.iter().find_map(|r| match &r.kind {
+            layer_ui::HostRequestKind::Document { request: layer_ui::DocumentRequest::Save { .. } } => Some(r.id),
+            _ => None,
+        }).unwrap();
+        let _ = session.complete_document_request(save_id, Err("disk full".into())).unwrap();
+        assert!(!session.state().document_file.close_ready);
+
+        let _ = session.request_document_close().unwrap();
+        let (confirm_id, _) = layer_ui::pending_close_confirm(&session.state().requests).unwrap();
+        let _ = session.respond_document_close(confirm_id, CloseDecision::Save).unwrap();
+        let save_id = session.state().requests.iter().find_map(|r| match &r.kind {
+            layer_ui::HostRequestKind::Document { request: layer_ui::DocumentRequest::Save { .. } } => Some(r.id),
+            _ => None,
+        }).unwrap();
+        let _ = session
+            .capture_project_save(
+                save_id,
+                layer_ui::DocumentLocation {
+                    uri: "file:///tmp/pc2-test.capy".into(),
+                    name: "pc2-test.capy".into(),
+                },
+            )
+            .unwrap();
+        let _ = session.complete_document_request(save_id, Ok(true)).unwrap();
+        assert!(session.state().document_file.close_ready);
+        session.reset_document_close();
+
+        let _ = session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer }).unwrap();
+        let _ = session.request_document_close().unwrap();
+        let (confirm_id, _) = layer_ui::pending_close_confirm(&session.state().requests).unwrap();
+        let _ = session.respond_document_close(confirm_id, CloseDecision::Discard).unwrap();
+        assert!(session.state().document_file.close_ready);
+
+        assert!(tabs.close(id_c));
+        assert!(!tabs.can_undo());
+        assert_eq!(tabs.order(), &[id_a, id_b]);
+        assert!(tabs.close(id_a));
+        assert_eq!(tabs.order(), &[id_b]);
+    }
+
+    #[test]
+    fn system_status_minute_tick_rebuilds_only_when_header_status_is_visible() {
+        let (_session, mut snap) = make_test_session_and_snap();
+        let _ = Arc::make_mut(&mut snap.layout).workspace.layout.header.add(
+            layer_ui::HeaderZone::Right,
+            None,
+            &[layer_ui::HeaderItem::Clock, layer_ui::HeaderItem::Battery],
+        );
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(
+            Arc::new(AtomicBool::new(false)),
+            owner,
+            Arc::new(CapyChrome::default()),
+        );
+        app.set_accessibility_active(true);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
+        let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
+
+        let hidden_out = app.notify(AppEvent::Custom {
+            query: CapyUiEvent::SystemStatus(SystemStatus {
+                clock_text: Some("09:41".into()),
+                battery: None,
+            }),
+            viewport: [1400.0, 900.0],
+            scale: 1.0,
+            now_ns: 1_000,
+        });
+        assert!(!hidden_out.dirty.rebuild);
+        assert!(!hidden_out.dirty.a11y);
+
+        let fs = ctk::WindowChromeState::from_flags(
+            false,
+            true,
+            ctk::TiledEdges::default(),
+            ctk::WindowCapabilities::default(),
+        );
+        let _ = app.notify(AppEvent::WindowChrome(fs));
+        let _ = app.build_scene([1400.0, 900.0], 1.0, 2_000);
+
+        let visible_out = app.notify(AppEvent::Custom {
+            query: CapyUiEvent::SystemStatus(SystemStatus {
+                clock_text: Some("09:42".into()),
+                battery: None,
+            }),
+            viewport: [1400.0, 900.0],
+            scale: 1.0,
+            now_ns: 3_000,
+        });
+        assert!(visible_out.dirty.rebuild);
+    }
+
+    #[test]
+    fn waveform_key_and_brush_swatch_revisions_scope_invalidation_and_lru_eviction() {
+        let (_session, mut snap) = make_test_session_and_snap();
+        let mut hist = layer_core::color::histogram::Histogram {
+            waveform: Some(layer_core::color::histogram::Waveform {
+                counts: vec![1; layer_core::color::histogram::Waveform::WORDS],
+            }),
+            color: layer_core::color::DocumentColor::default(),
+            domain: layer_core::color::histogram::HistogramDomain::Encoded,
+            channels: std::array::from_fn(|_| layer_core::color::histogram::Channel {
+                bins: vec![0; 256],
+                black: 0,
+                white: 0,
+                below: 0,
+                above: 0,
+            }),
+            pixels: 100,
+            transparent: 0,
+        };
+        Arc::make_mut(&mut snap.histograms).waveform.data = Some(Arc::new(hist.clone()));
+
+        let k_dark = layer_ui_app::waveform_cache_key(&snap, true).unwrap();
+        let k_light = layer_ui_app::waveform_cache_key(&snap, false).unwrap();
+        assert_ne!(k_dark, k_light);
+
+        Arc::make_mut(&mut snap.histograms).waveform.channel = 1;
+        let k_chan = layer_ui_app::waveform_cache_key(&snap, true).unwrap();
+        assert_ne!(k_dark, k_chan);
+
+        let prev_log = snap.histograms.waveform.logarithmic;
+        Arc::make_mut(&mut snap.histograms).waveform.logarithmic = !prev_log;
+        let k_log = layer_ui_app::waveform_cache_key(&snap, true).unwrap();
+        assert_ne!(k_chan, k_log);
+
+        Arc::make_mut(&mut snap.document).tabs = vec![layer_ui::DocumentTab {
+            id: "2".into(),
+            title: "Other".into(),
+            width: 100,
+            height: 100,
+            active: true,
+        }];
+        let k_doc = layer_ui_app::waveform_cache_key(&snap, true).unwrap();
+        assert_ne!(k_log, k_doc);
+
+        hist.pixels = 200;
+        Arc::make_mut(&mut snap.histograms).waveform.data = Some(Arc::new(hist));
+        let k_data = layer_ui_app::waveform_cache_key(&snap, true).unwrap();
+        assert_ne!(k_doc, k_data);
+
+        assert!(matches!(
+            brush_swatch_pool(),
+            TexturePoolSpec::LruPool { capacity: BRUSH_SWATCH_POOL_CAPACITY, .. }
+        ));
+
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(
+            Arc::new(AtomicBool::new(false)),
+            owner,
+            Arc::new(CapyChrome::default()),
+        );
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
+        let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
+
+        let first = app.notify(AppEvent::TextureReady {
+            key: brush_swatch_key(1, 128, 32, 10),
+            texture_id: BRUSH_SWATCH_TEXTURE_BASE,
+        });
+        assert!(first.dirty.rebuild);
+        let same = app.notify(AppEvent::TextureReady {
+            key: brush_swatch_key(1, 128, 32, 10),
+            texture_id: BRUSH_SWATCH_TEXTURE_BASE,
+        });
+        assert!(!same.dirty.rebuild);
+        let edited_same_size = app.notify(AppEvent::TextureReady {
+            key: brush_swatch_key(1, 128, 32, 11),
+            texture_id: BRUSH_SWATCH_TEXTURE_BASE,
+        });
+        assert!(edited_same_size.dirty.rebuild);
+        let reused_slot = app.notify(AppEvent::TextureReady {
+            key: brush_swatch_key(2, 128, 32, 12),
+            texture_id: BRUSH_SWATCH_TEXTURE_BASE,
+        });
+        assert!(reused_slot.dirty.rebuild);
+        let reuploaded_evicted = app.notify(AppEvent::TextureReady {
+            key: brush_swatch_key(1, 128, 32, 11),
+            texture_id: BRUSH_SWATCH_TEXTURE_BASE + 1,
+        });
+        assert!(reuploaded_evicted.dirty.rebuild);
+
+        let wf_without_panel = app.notify(AppEvent::TextureReady {
+            key: waveform_key(256, 256, k_data),
+            texture_id: WAVEFORM_TEXTURE_ID,
+        });
+        assert!(!wf_without_panel.dirty.rebuild);
     }
 }

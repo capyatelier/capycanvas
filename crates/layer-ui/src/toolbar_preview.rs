@@ -17,7 +17,7 @@ pub struct SliderBookmark {
     pub selected: bool,
 }
 impl SliderBookmarks {
-    fn values(&self, binding: &ToolbarNumericBinding) -> &[f32] {
+    pub fn values(&self, binding: &ToolbarNumericBinding) -> &[f32] {
         match binding {
             ToolbarNumericBinding::BrushSize => &self.size,
             ToolbarNumericBinding::BrushStrength => &self.strength,
@@ -71,7 +71,7 @@ impl SliderBookmarks {
         }
         Ok(())
     }
-    pub(crate) fn view(
+    pub fn view(
         &self,
         binding: &ToolbarNumericBinding,
         current: Option<f32>,

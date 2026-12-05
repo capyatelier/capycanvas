@@ -48,7 +48,10 @@ pub(crate) const BUILTIN_PANELS: [Panel; 19] = [
 #[derive(Debug)]
 pub enum AppIntent {
     Ui(UiAction), Proof(ProofAction), Window(WindowCommand),
-    SelectDrawingTab(String), CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool),
+    SelectDrawingTab(String), CloseDrawingTab(String),
+    ReorderDrawingTab { id: String, before_id: Option<String> },
+    RestartCanvas,
+    CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool),
     OpenAppMenu { menu: ApplicationMenu, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
     OpenLayerBlendMenu {
         document_id: Option<Arc<str>>,
@@ -242,15 +245,24 @@ pub fn handle_scrollbar_pointer(
     scroll.handle_scrollbar_pointer(event, track, ch, tx)
 }
 
+pub const BRUSH_SWATCH_TEXTURE_BASE: u64 = 0x5100_0000;
+pub const WAVEFORM_TEXTURE_ID: u64 = 20_001;
+
 #[derive(Default)]
 pub struct PanelSharedData {
     pub layer_thumbnails: HashMap<(u64, bool), (u64, u64)>,
-    pub proof_texture_ready: bool, pub layers_rev: u64, pub proof_rev: u64,
+    pub brush_swatches: HashMap<u32, (u64, u32, u32)>,
+    pub brush_swatch_revs: HashMap<u32, u64>,
+    pub brush_swatch_gen: HashMap<u32, u64>,
+    pub waveform_texture: Option<(u64, u64, u32, u32)>,
+    pub desired_waveform_key: Option<u64>,
+    pub proof_texture_ready: bool,
+    pub layers_rev: u64, pub proof_rev: u64, pub brush_swatch_rev: u64, pub waveform_rev: u64,
 }
 
 enum PanelBody {
     Layers(Box<LayersPanel>), Brushes(BrushesPanel), ToolSet(ToolSetPanel),
-    ToolSettings(ToolSettingsPanel), Sizes(SizesPanel), Color(ColorPanel),
+    ToolSettings(Box<ToolSettingsPanel>), Sizes(SizesPanel), Color(ColorPanel),
     Palettes(PalettesPanel), Properties(PropertiesPanel), Adjustments(AdjustmentsPanel),
     FilterTypes(FilterTypesPanel), Navigator(NavigatorPanel), Histogram(HistogramPanel),
     Stats(StatsPanel), Proof(ProofPanel), Toolbar(ToolbarPanel),
@@ -259,8 +271,9 @@ macro_rules! match_body {
     ($self:expr, $p:ident => $expr:expr) => {
         match $self {
             Self::Layers($p) => { let $p = &**$p; $expr }
+            Self::ToolSettings($p) => { let $p = &**$p; $expr }
             Self::Brushes($p) => $expr, Self::ToolSet($p) => $expr,
-            Self::ToolSettings($p) => $expr, Self::Sizes($p) => $expr, Self::Color($p) => $expr,
+            Self::Sizes($p) => $expr, Self::Color($p) => $expr,
             Self::Palettes($p) => $expr, Self::Properties($p) => $expr, Self::Adjustments($p) => $expr,
             Self::FilterTypes($p) => $expr, Self::Navigator($p) => $expr, Self::Histogram($p) => $expr,
             Self::Stats($p) => $expr, Self::Proof($p) => $expr, Self::Toolbar($p) => $expr,
@@ -269,8 +282,9 @@ macro_rules! match_body {
     (mut $self:expr, $p:ident => $expr:expr) => {
         match $self {
             Self::Layers($p) => { let $p = &mut **$p; $expr }
+            Self::ToolSettings($p) => { let $p = &mut **$p; $expr }
             Self::Brushes($p) => $expr, Self::ToolSet($p) => $expr,
-            Self::ToolSettings($p) => $expr, Self::Sizes($p) => $expr, Self::Color($p) => $expr,
+            Self::Sizes($p) => $expr, Self::Color($p) => $expr,
             Self::Palettes($p) => $expr, Self::Properties($p) => $expr, Self::Adjustments($p) => $expr,
             Self::FilterTypes($p) => $expr, Self::Navigator($p) => $expr, Self::Histogram($p) => $expr,
             Self::Stats($p) => $expr, Self::Proof($p) => $expr, Self::Toolbar($p) => $expr,
@@ -302,7 +316,7 @@ impl PanelBody {
             Panel::Layers => Self::Layers(Box::new(LayersPanel::new(sk, rename_node))),
             Panel::Brushes => Self::Brushes(BrushesPanel::new(sk)),
             Panel::Tools | Panel::BrushSets | Panel::SculptSets => Self::ToolSet(ToolSetPanel::new(panel, sk)),
-            Panel::ToolSettings => Self::ToolSettings(ToolSettingsPanel::new(sk)),
+            Panel::ToolSettings => Self::ToolSettings(Box::new(ToolSettingsPanel::new(sk))),
             Panel::Sizes => Self::Sizes(SizesPanel::new(sk)),
             Panel::Color => Self::Color(ColorPanel::new()),
             Panel::Palettes => Self::Palettes(PalettesPanel::new(sk)),
@@ -324,13 +338,24 @@ impl PanelBody {
     fn sliders(&self) -> Option<&AppSliderGroup> { match_sliders!(self, p => Some(&p.sliders)) }
     fn sliders_mut(&mut self) -> Option<&mut AppSliderGroup> { match_sliders!(self, p => Some(&mut p.sliders)) }
     fn extra_revision(&self) -> u64 {
-        match self { Self::Layers(p) => p.extra_revision(), Self::Proof(p) => p.extra_revision(), _ => 0 }
+        match self {
+            Self::Layers(p) => p.extra_revision(),
+            Self::Proof(p) => p.extra_revision(),
+            Self::ToolSettings(p) => p.extra_revision(),
+            Self::Toolbar(p) => p.extra_revision(),
+            Self::Adjustments(p) => p.extra_revision(),
+            Self::Color(p) => p.extra_revision(),
+            Self::Palettes(p) => p.extra_revision(),
+            _ => 0,
+        }
     }
     fn has_extra_interaction(&self) -> bool {
         match self {
             Self::Layers(p) => p.has_extra_interaction(), Self::Color(p) => p.has_extra_interaction(),
+            Self::Palettes(p) => p.has_extra_interaction(),
             Self::Properties(p) => p.has_extra_interaction(),
             Self::Navigator(p) => p.has_extra_interaction(), Self::Proof(p) => p.has_extra_interaction(),
+            Self::ToolSettings(p) => p.has_extra_interaction(), Self::Toolbar(p) => p.has_extra_interaction(),
             _ => false,
         }
     }
@@ -498,7 +523,13 @@ impl PanelRegistry {
     pub fn state_revision(&self, mount: MountId) -> u64 {
         let Some(inst) = self.instances.get(&mount) else { return 0 };
         let shared = match inst.panel {
-            Panel::Layers => self.shared.layers_rev, Panel::Proof => self.shared.proof_rev, _ => 0,
+            Panel::Layers => self.shared.layers_rev,
+            Panel::Proof => self.shared.proof_rev,
+            Panel::Brushes | Panel::Tools | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => {
+                self.shared.brush_swatch_rev
+            }
+            Panel::Waveform => self.shared.waveform_rev,
+            _ => 0,
         };
         inst.body.revision(shared)
     }
@@ -607,7 +638,13 @@ impl PanelRegistry {
         }
     }
     pub fn ime_state(&mut self) -> ImeCursorState {
-        self.rename_owner_layers_mut().map_or_else(ImeCursorState::default, LayersPanel::ime_state)
+        if let Some(layers) = self.rename_owner_layers_mut() {
+            return layers.ime_state();
+        }
+        self.instances.values_mut().find_map(|i| match &mut i.body {
+            PanelBody::ToolSettings(ts) => ts.ime_state().filter(|st| st.enabled),
+            _ => None,
+        }).unwrap_or_default()
     }
     pub fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> {
         self.rename_owner_layers().and_then(LayersPanel::inline_rename_editor)
@@ -640,6 +677,41 @@ impl PanelRegistry {
         let changed = std::mem::replace(&mut self.shared.proof_texture_ready, ready) != ready;
         if changed { self.shared.proof_rev = self.shared.proof_rev.wrapping_add(1); }
         changed
+    }
+    pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32) -> bool {
+        self.shared.brush_swatches.retain(|&other, &mut (other_tex, _, _)| other == id || other_tex != tex);
+        self.shared.brush_swatch_revs.retain(|other, _| *other == id || self.shared.brush_swatches.contains_key(other));
+        self.shared.brush_swatch_gen.retain(|other, _| *other == id || self.shared.brush_swatches.contains_key(other));
+        let rev_changed = self.shared.brush_swatch_revs.insert(id, rev) != Some(rev);
+        let tex_changed = self.shared.brush_swatches.insert(id, (tex, width, height)) != Some((tex, width, height));
+        if rev_changed || tex_changed {
+            self.shared.brush_swatch_rev = self.shared.brush_swatch_rev.wrapping_add(1);
+        }
+        let has_consumer = self.instances.values().any(|i| matches!(
+            i.panel,
+            Panel::Brushes | Panel::Tools | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_)
+        ));
+        (rev_changed || tex_changed) && has_consumer
+    }
+    pub fn mark_brush_swatches_requested(&mut self, ids: &[u32], generation: u64) {
+        for &id in ids {
+            self.shared.brush_swatch_gen.insert(id, generation);
+        }
+    }
+    pub fn set_desired_waveform_key(&mut self, key: Option<u64>) {
+        if key.is_some() {
+            self.shared.desired_waveform_key = key;
+        }
+    }
+    pub fn set_waveform_texture(&mut self, rev: u64, tex: u64, width: u32, height: u32) -> bool {
+        if self.shared.desired_waveform_key.is_some_and(|want| want != rev) {
+            return false;
+        }
+        let next = Some((rev, tex, width, height));
+        let changed = std::mem::replace(&mut self.shared.waveform_texture, next) != next;
+        if changed { self.shared.waveform_rev = self.shared.waveform_rev.wrapping_add(1); }
+        let has_consumer = self.instances.values().any(|i| i.panel == Panel::Waveform);
+        changed && has_consumer
     }
 }
 

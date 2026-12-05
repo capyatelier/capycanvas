@@ -1,34 +1,48 @@
 use std::sync::Arc;
 
-use accesskit::NodeId;
-use ctk::a11y::labeled_node;
+use accesskit::{NodeId, Role};
+use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, set_click_enabled, toggled};
 use ctk::{
-    ActionBar, ActionBarItem, Components, Interaction, KeyPress, LocalHit, MenuCatalog, MenuKeyOutcome,
-    ModalDialog, ModalDialogButton, ModalKeyAction, MountId, PointerEvent, PointerPhase, SearchDialog,
-    SearchDialogIds, SearchKeyAction, SurfaceTone, ToastBanner, ToastCatalog, Update, classify_modal_key,
-    close_menu_popup, hash_key, open_menu_popup, toast_banner_rect,
+    Components, Interaction, KeyPress, LocalHit, MenuCatalog, MenuKeyOutcome, ModalDialog,
+    ModalDialogButton, ModalKeyAction, MountId, PointerEvent, PointerPhase, SearchDialog,
+    SearchDialogIds, SearchKeyAction, SurfaceTone, Update, classify_modal_key,
+    click_button_pointer, close_menu_popup, hash_key, open_menu_popup,
 };
-use ctk_scene::Rect;
+use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
     ApplicationMenu, Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarView, CloseDecision,
-    CommandSearchAction, CommandSearchView, ContextMenu, Localizer, MessageId, ToolOption, UiAction,
-    pending_close_confirm,
+    CommandSearchAction, CommandSearchView, ContextMenu, Localizer, MessageId, NoticeActionId,
+    NoticePlacement, Theme, ToolOption, UiAction, pending_close_confirm, place_canvas_bar,
 };
-use layer_ui_kit::{CapyActionBar, CapyClass, CapyDialog, CapyTheme, CapyToast, metrics::dialog as dm};
+use layer_ui_kit::components::header::{
+    CanvasBarControlSpec, NoticeActionSpec, measure_canvas_action_bar, paint_canvas_action_bar,
+    paint_canvas_notice, paint_host_error_banner, pointer_cursor,
+};
+use layer_ui_kit::components::surface::GlassState;
+use layer_ui_kit::{
+    CapyClass, CapyDialog, CapyTheme, bounds_to_rect, metrics::dialog as dm, rect_to_bounds,
+};
 
 use crate::{
-    a11y, hit::ComponentKey, host::{CapyCtx, CapyEventCtx, HostState, empty_event_ctx},
+    a11y, glass::GlassSurfaceId, hit::ComponentKey,
+    host::{CapyCtx, CapyEventCtx, HostState, empty_event_ctx},
     panels::{AppIntent, PanelPart}, popup::{AppPopupKey, active_document_id, menu_sections},
     retained::{
-        CHROME_DEP_CANVAS_BAR, CHROME_DEP_COMMAND_SEARCH, CHROME_DEP_HOST, CHROME_DEP_LAYOUT,
-        CHROME_DEP_LOCALIZATION, CapyPaintCtx,
+        CHROME_DEP_CANVAS_BAR, CHROME_DEP_COMMAND_SEARCH, CHROME_DEP_GLASS, CHROME_DEP_HOST,
+        CHROME_DEP_LAYOUT, CHROME_DEP_LOCALIZATION, CHROME_DEP_THEME, CHROME_DEP_WORKSPACE_UPDATE,
+        CapyPaintCtx,
     },
     scene::CapyComponent,
 };
 
+const NOTICE_ACTION_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 200;
+const RESTART_CANVAS_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 300);
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum OverlayPart {
     CanvasBarAction { index: usize, context: CanvasBarContext, action: UiAction, enabled: bool },
+    NoticeAction { notice_id: u64, action_id: NoticeActionId, enabled: bool },
+    RestartCanvas,
     CloseConfirmBackdrop, CloseConfirmAction { id: u32, decision: CloseDecision },
     WorkspaceCloseRecoveryBackdrop, WorkspaceCloseRecoveryAction { discard: bool },
     CommandSearchBackdrop, CommandSearchInput, CommandSearchClose,
@@ -48,6 +62,10 @@ impl OverlayPart {
             Self::CommandSearchClose => hash_key(8u8),
             Self::CommandSearchResult { index, id, .. } => hash_key((9u8, *index, id.as_str())),
             Self::PopupItem { index } => hash_key((10u8, *index)),
+            Self::NoticeAction { notice_id, action_id, .. } => {
+                hash_key((11u8, *notice_id, std::mem::discriminant(action_id)))
+            }
+            Self::RestartCanvas => hash_key(12u8),
         }
     }
 }
@@ -61,8 +79,14 @@ pub(crate) fn canvas_overlay_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
     let (f, s) = (ctx.frame(), ctx.state());
     if f.snapshot.is_none() { return 0; }
     s.generations.stamp_with(
-        CHROME_DEP_HOST | CHROME_DEP_CANVAS_BAR | CHROME_DEP_LOCALIZATION,
-        (f.viewport.map(f32::to_bits), f.scale.to_bits(), f.colors_fp),
+        CHROME_DEP_HOST
+            | CHROME_DEP_CANVAS_BAR
+            | CHROME_DEP_LOCALIZATION
+            | CHROME_DEP_LAYOUT
+            | CHROME_DEP_THEME
+            | CHROME_DEP_GLASS
+            | CHROME_DEP_WORKSPACE_UPDATE,
+        (f.viewport.map(f32::to_bits), f.scale.to_bits(), f.colors_fp, f.dark),
     )
 }
 pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
@@ -72,48 +96,135 @@ pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
     let Some(mount) = out.mount_id(&ComponentKey::Canvas) else { return };
     let mut parts = s.parts.take_canvas(mount);
     let mut bounds = Rect::ZERO;
-    if let Some(bar) = snap.canvas_bar.as_ref()
-        && let Some(r) = paint_canvas_bar(bar, f.viewport, loc, theme, &mut parts, mount, out)
-    {
+    let fallback_wa = Bounds { x: 0.0, y: 0.0, width: f.viewport[0], height: f.viewport[1] };
+    let wa = f.resolved.map_or(fallback_wa, |r| r.work_area);
+    let status_bounds = f.resolved.map_or(Bounds::default(), |r| r.status);
+    let (mode, bd) = s.glass.surface_state(GlassSurfaceId::HeaderBar(u32::MAX - 1), false);
+    let glass = GlassState::new(mode, bd);
+
+    let bar_rect = snap.canvas_bar.as_ref().as_ref().and_then(|bar| {
+        paint_canvas_bar(
+            bar,
+            snap.workspace_update.canvas_bar,
+            wa,
+            status_bounds,
+            loc,
+            theme,
+            glass,
+            &mut parts,
+            mount,
+            out,
+        )
+    });
+    if let Some(r) = bar_rect {
         bounds = bounds.union(r);
         out.record_damage(r);
     }
-    s.parts.put_canvas(mount, parts);
-    let class = if snap.host.host_error.is_some() { CapyToast::Error } else { CapyToast::Info };
-    let banner = toast_banner_rect(f.viewport, &theme.toast_style(class, out.tone));
-    if let Some(message) = snap.host.host_error.as_deref()
-        .or_else(|| snap.host.notice.as_ref().map(|n| n.text.as_str()))
-    {
-        bounds = bounds.union(banner);
-        ToastBanner { class, rect: banner, message }.paint(out, theme);
-    }
-    if let Some(notice) = snap.host.notice.as_ref() {
-        let owner = ComponentKey::Canvas;
+
+    let base_notice = f
+        .resolved
+        .map(|r| r.notice)
+        .unwrap_or_else(|| NoticePlacement::resolve(f.viewport, wa, status_bounds))
+        .above(bar_rect.map(rect_to_bounds));
+
+    let owner = ComponentKey::Canvas;
+    let notice_rect = snap.host.notice.as_ref().map(|notice| {
+        let specs: Vec<NoticeActionSpec<'_>> = notice
+            .actions
+            .iter()
+            .map(|a| NoticeActionSpec { label: a.label.as_str(), accent: a.accent, enabled: a.enabled })
+            .collect();
+        let mut action_a11y = Vec::new();
+        let nr = paint_canvas_notice(out, theme, notice.text.as_str(), &specs, base_notice, glass, |out, idx, btn_rect| {
+            let act = &notice.actions[idx];
+            let part = OverlayPart::NoticeAction { notice_id: notice.id, action_id: act.id, enabled: act.enabled };
+            let hit = parts.register_hit(mount, part.part_key(), part);
+            let nid = NodeId(NOTICE_ACTION_NODE_BASE + idx as u64);
+            let st = out.interaction_for_owned(&owner, &hit, Some(nid));
+            out.hit_unconditional_cursor(btn_rect, pointer_cursor(act.enabled), hit);
+            if out.declares_a11y() {
+                action_a11y.push((nid, idx, btn_rect, act.label.clone(), act.enabled));
+            }
+            st
+        });
+        bounds = bounds.union(nr);
+        let mut children = Vec::with_capacity(1 + action_a11y.len());
+        out.a11y_owned(None, a11y::CANVAS_NOTICE_TEXT_NODE_ID, owner, || {
+            a11y::label_node("canvas-notice-text", notice.text.as_str(), nr)
+        });
+        children.push(a11y::CANVAS_NOTICE_TEXT_NODE_ID);
+        for (nid, idx, r, label, enabled) in action_a11y {
+            out.a11y_owned(None, nid, owner, || {
+                let mut node = labeled_node(Role::Button, format!("canvas-notice-action-{idx}"), label, Some(r));
+                set_click_enabled(&mut node, enabled);
+                node
+            });
+            children.push(nid);
+        }
         out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::CANVAS_NOTICE_NODE_ID, owner, || {
-            labeled_node(accesskit::Role::Status, "canvas-notice", notice.text.as_str(), Some(banner))
+            let mut node = container_node(Role::Status, "canvas-notice", notice.name.as_str(), ak_rect(nr), children);
+            node.set_description(notice.text.as_str());
+            node
         });
-        out.a11y_owned(Some(a11y::CANVAS_NOTICE_NODE_ID), a11y::CANVAS_NOTICE_TEXT_NODE_ID, owner, || {
-            a11y::label_node("canvas-notice-text", notice.text.as_str(), banner)
-        });
-    }
+        nr
+    });
+
     if let Some(err) = snap.host.host_error.as_deref() {
+        let err_placement = base_notice.above_notice(notice_rect.map(rect_to_bounds));
+        let restart_label = layer_ui::bootstrap_view(loc).restart_canvas;
+        let (err_rect, restart_rect) = paint_host_error_banner(
+            out,
+            theme,
+            err,
+            restart_label.as_ref(),
+            err_placement,
+            glass,
+            |out, btn_rect| {
+                let part = OverlayPart::RestartCanvas;
+                let hit = parts.register_hit(mount, part.part_key(), part);
+                let st = out.interaction_for_owned(&owner, &hit, Some(RESTART_CANVAS_NODE_ID));
+                out.hit_unconditional_cursor(btn_rect, CursorIcon::Pointer, hit);
+                st
+            },
+        );
+        bounds = bounds.union(err_rect);
         out.a11y_owned(
-            Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), a11y::CANVAS_STATUS_NODE_ID,
-            ComponentKey::Canvas, || a11y::label_node("canvas-status", err, banner),
+            Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
+            a11y::CANVAS_STATUS_NODE_ID,
+            owner,
+            || a11y::label_node("canvas-status", err, err_rect),
+        );
+        out.a11y_owned(
+            Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
+            RESTART_CANVAS_NODE_ID,
+            owner,
+            || labeled_button("restart-canvas", restart_label.as_ref(), restart_rect),
         );
     }
+
+    s.parts.put_canvas(mount, parts);
     out.set_base_rect(bounds, false);
 }
+
 pub(crate) fn handle_canvas_pointer(
-    ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent,
+    ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent, interaction: Interaction,
 ) -> Update<AppIntent> {
-    if ev.phase != PointerPhase::Down { return Update::ignored(); }
-    match hit.and_then(|h| ctx.state().parts.canvas(h)) {
-        Some(OverlayPart::CanvasBarAction { context, action, enabled: true, .. }) => {
-            Update::intent(AppIntent::Ui(UiAction::CanvasBarEdit { context, action: Box::new(action) }))
+    let Some(part) = hit.and_then(|h| ctx.state().parts.canvas(h)) else {
+        return if ev.phase == PointerPhase::Down { Update::ignored() } else { Update::ignored().with_release() };
+    };
+    let intent = match part {
+        OverlayPart::CanvasBarAction { context, action, enabled: true, .. } => {
+            Some(AppIntent::Ui(UiAction::CanvasBarEdit { context, action: Box::new(action) }))
         }
-        Some(OverlayPart::CanvasBarAction { .. }) => Update::consumed(),
-        _ => Update::ignored(),
+        OverlayPart::NoticeAction { notice_id, action_id, enabled: true } => {
+            Some(AppIntent::Ui(UiAction::Notice { id: notice_id, accept: true, action: Some(action_id) }))
+        }
+        OverlayPart::RestartCanvas => Some(AppIntent::RestartCanvas),
+        _ => None,
+    };
+    match intent {
+        Some(intent) => click_button_pointer(ev.phase, interaction.contains(Interaction::HOVER), || intent),
+        None => if ev.phase == PointerPhase::Down { Update::consumed() } else { Update::consumed().with_release() },
     }
 }
 
@@ -125,7 +236,7 @@ pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
 pub(crate) fn popups_overlay_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
     let (f, s) = (ctx.frame(), ctx.state());
     s.generations.stamp_with(
-        CHROME_DEP_HOST | CHROME_DEP_COMMAND_SEARCH | CHROME_DEP_LAYOUT | CHROME_DEP_LOCALIZATION,
+        CHROME_DEP_HOST | CHROME_DEP_COMMAND_SEARCH | CHROME_DEP_LAYOUT | CHROME_DEP_LOCALIZATION | CHROME_DEP_THEME,
         (
             f.viewport.map(f32::to_bits), f.scale.to_bits(), f.colors_fp,
             s.workspace.optimistic_layout_key(), s.workspace_close_recovery_open,
@@ -229,12 +340,28 @@ pub(crate) fn handle_popups_pointer(
     }
 }
 
-fn default_menu_style() -> ctk::MenuStyle {
-    static STYLE: std::sync::LazyLock<ctk::MenuStyle> = std::sync::LazyLock::new(|| {
-        CapyTheme::dark_default().menu_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE)
-    });
-    *STYLE
+pub(crate) fn menu_style_for_state(state: &HostState) -> ctk::MenuStyle {
+    let settings_arc = state.snapshot.as_ref().map(|s| &s.settings);
+    let theme = state
+        .cached_theme
+        .borrow()
+        .as_ref()
+        .and_then(|(cs, _, _, _, t)| {
+            let matches = match (cs, settings_arc) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            matches.then_some(*t)
+        })
+        .unwrap_or_else(|| match state.snapshot.as_deref() {
+            Some(snap) => CapyTheme::from_palette(&snap.settings.palette, snap.settings.theme == Theme::Dark)
+                .with_high_contrast(state.high_contrast_override.unwrap_or(snap.settings.high_contrast)),
+            None => CapyTheme::dark_default().with_high_contrast(state.high_contrast_override.unwrap_or(false)),
+        });
+    theme.menu_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE)
 }
+
 pub(crate) fn sync_popup_item_parts(state: &HostState, mount: Option<MountId>) {
     if let Some(mount) = mount.or_else(|| state.parts.popups_mount()) {
         state.parts.sync_popup_items(mount, state.popups.top_menu().map_or(0, |m| m.items.len()));
@@ -253,8 +380,9 @@ pub(crate) fn handle_popups_key(
         return Update::intent(AppIntent::CloseConfirm(id, dec));
     }
     if s.popups.top_menu().is_some() {
+        let style = menu_style_for_state(s);
         let vp = Rect::new(0.0, 0.0, s.last_viewport[0], s.last_viewport[1]);
-        return match s.popups.handle_menu_key(key, &default_menu_style(), vp, now_ns) {
+        return match s.popups.handle_menu_key(key, &style, vp, now_ns) {
             MenuKeyOutcome::Moved(_) => { s.epochs.bump_popup(); Update::consumed() }
             MenuKeyOutcome::OpenedSubmenu | MenuKeyOutcome::ClosedSubmenu | MenuKeyOutcome::ClosedAll => {
                 sync_popup_item_parts(s, None); s.epochs.bump_popup(); Update::consumed()
@@ -332,9 +460,10 @@ fn open_context_menu(
     model: &ContextMenu, anchor: Rect, input_ns: u64, opener: Option<(MountId, Option<NodeId>)>,
     out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
+    let style = menu_style_for_state(state);
     let opened = open_menu_popup(
         components, state, key, model.title.clone(), menu_sections(model),
-        anchor, &default_menu_style(), input_ns, opener, out, empty_event_ctx,
+        anchor, &style, input_ns, opener, out, empty_event_ctx,
     );
     if opened { sync_popup_item_parts(state, components.mounts().get(&ComponentKey::Popups)); }
     if out.glass_changed { state.generations.bump_glass(); }
@@ -407,56 +536,201 @@ pub(crate) fn close_menu_in(
     closed
 }
 
+struct BarItemEntry {
+    author_id: String,
+    label: String,
+    display: String,
+    icon: Option<&'static str>,
+    icon_only: bool,
+    separated: bool,
+    accent: bool,
+    checkable: bool,
+    selected: bool,
+    enabled: bool,
+    has_menu: bool,
+    action: UiAction,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_canvas_bar(
-    bar: &CanvasBarView, viewport: [f32; 2], loc: &Localizer, theme: &CapyTheme,
-    parts: &mut ctk::PartTable<OverlayPart>, mount: MountId, out: &mut CapyPaintCtx<'_>,
+    bar: &CanvasBarView,
+    presentation: Option<layer_ui::CanvasBarPresentation>,
+    work_area: Bounds,
+    status: Bounds,
+    loc: &Localizer,
+    theme: &CapyTheme,
+    glass: GlassState,
+    parts: &mut ctk::PartTable<OverlayPart>,
+    mount: MountId,
+    out: &mut CapyPaintCtx<'_>,
 ) -> Option<Rect> {
-    let mut items = Vec::new();
-    let mut push = |author_id: String, label: String, display: String, action: UiAction, f: [bool; 4]| {
-        let part = OverlayPart::CanvasBarAction { index: items.len(), context: bar.context, action, enabled: f[0] };
-        let target = parts.register_hit(mount, part.part_key(), part);
-        items.push(ActionBarItem {
-            author_id, label, display, target, enabled: f[0], accent: f[1], checkable: f[2], selected: f[3],
-        });
-    };
-    for item in bar.items.iter().chain(&bar.completion) {
+    let mut entries = Vec::new();
+    let pres_layout = presentation
+        .filter(|p| p.context == bar.context)
+        .and_then(|p| p.layout);
+    let shown_count = pres_layout.map_or(bar.items.len(), |l| l.items.min(bar.items.len()));
+    for item in bar.items.iter().take(shown_count).chain(&bar.completion) {
         if let Some(menu) = item.menu {
             if let ToolOption::Action { state, .. } = &item.option {
                 let lbl = item.label.to_string();
-                push(format!("canvas-bar-menu-{}", menu.id()), lbl.clone(), lbl,
-                    UiAction::Invoke { command: state.id }, [state.enabled, item.accent, false, false]);
+                entries.push(BarItemEntry {
+                    author_id: format!("canvas-bar-menu-{}", menu.id()),
+                    label: lbl.clone(),
+                    display: lbl,
+                    icon: item.icon.or(state.icon).or(Some(menu.icon())),
+                    icon_only: item.icon_only,
+                    separated: item.separated,
+                    accent: item.accent,
+                    checkable: false,
+                    selected: state.selected,
+                    enabled: state.enabled,
+                    has_menu: true,
+                    action: UiAction::Invoke { command: state.id },
+                });
             }
             continue;
         }
         match &item.option {
             ToolOption::Action { state, checkable, .. } => {
-                let disp = if item.label.is_empty() { state.label.as_ref() } else { item.label.as_ref() };
-                push(format!("canvas-bar-{}", a11y::command_id_slug(state.id)), state.label.to_string(),
-                    disp.to_string(), UiAction::Invoke { command: state.id },
-                    [state.enabled, item.accent, *checkable, state.selected]);
+                let icon = item.icon.or(state.icon);
+                let disp = if item.icon_only && icon.is_some() {
+                    String::new()
+                } else if !item.label.is_empty() {
+                    item.label.to_string()
+                } else if icon.is_some() {
+                    String::new()
+                } else {
+                    state.label.to_string()
+                };
+                entries.push(BarItemEntry {
+                    author_id: format!("canvas-bar-{}", a11y::command_id_slug(state.id)),
+                    label: state.label.to_string(),
+                    display: disp,
+                    icon,
+                    icon_only: item.icon_only || (item.label.is_empty() && icon.is_some()),
+                    separated: item.separated,
+                    accent: item.accent,
+                    checkable: *checkable,
+                    selected: state.selected,
+                    enabled: state.enabled,
+                    has_menu: false,
+                    action: UiAction::Invoke { command: state.id },
+                });
             }
-            ToolOption::Choice { id, segmented: true, items: entries, .. } => {
-                for (i, e) in entries.iter().enumerate() {
+            ToolOption::Choice { id, segmented: true, items: choices, .. } => {
+                for (i, e) in choices.iter().enumerate() {
                     let lbl = e.label.to_string();
-                    push(format!("canvas-bar-choice-{id}-{i}"), lbl.clone(), lbl, e.action.clone(),
-                        [e.enabled, false, true, e.selected]);
+                    let icon = (!e.icon.is_empty()).then_some(e.icon);
+                    entries.push(BarItemEntry {
+                        author_id: format!("canvas-bar-choice-{id}-{i}"),
+                        label: lbl.clone(),
+                        display: lbl,
+                        icon,
+                        icon_only: icon.is_some() && e.label.is_empty(),
+                        separated: i == 0 && item.separated,
+                        accent: false,
+                        checkable: true,
+                        selected: e.selected,
+                        enabled: e.enabled,
+                        has_menu: false,
+                        action: e.action.clone(),
+                    });
                 }
             }
-            ToolOption::Choice { id, label, items: entries, .. } => {
-                if let Some(e) = entries.iter().find(|e| e.selected).or_else(|| entries.first()) {
-                    push(format!("canvas-bar-choice-{id}"), label.to_string(), e.label.to_string(),
-                        e.action.clone(), [e.enabled, false, false, false]);
+            ToolOption::Choice { id, label, items: choices, .. } => {
+                if let Some(e) = choices.iter().find(|e| e.selected).or_else(|| choices.first()) {
+                    let icon = (!e.icon.is_empty()).then_some(e.icon).or(item.icon);
+                    entries.push(BarItemEntry {
+                        author_id: format!("canvas-bar-choice-{id}"),
+                        label: label.to_string(),
+                        display: e.label.to_string(),
+                        icon,
+                        icon_only: false,
+                        separated: item.separated,
+                        accent: false,
+                        checkable: false,
+                        selected: false,
+                        enabled: e.enabled,
+                        has_menu: true,
+                        action: e.action.clone(),
+                    });
                 }
             }
             _ => {}
         }
     }
-    ActionBar {
-        class_standard: CapyActionBar::Standard, class_accent: CapyActionBar::Accent, items, viewport,
-        parent_id: a11y::WORKSPACE_CONTAINER_NODE_ID, bar_id: a11y::CANVAS_ACTION_BAR_NODE_ID,
-        item_base: a11y::CANVAS_BAR_ITEM_BASE, bar_author_id: "canvas-action-bar",
-        bar_label: loc.text(MessageId::NATIVE_COLOR_CANVAS_ACTIONS).as_ref(), owner: ComponentKey::Canvas,
-    }.paint(out, theme)
+    if entries.is_empty() {
+        return None;
+    }
+
+    let specs: Vec<CanvasBarControlSpec<'_>> = entries
+        .iter()
+        .map(|e| CanvasBarControlSpec {
+            label: e.display.as_str(),
+            icon: e.icon,
+            icon_only: e.icon_only,
+            separated: e.separated,
+            accent: e.accent,
+            selected: e.selected,
+            enabled: e.enabled,
+            has_menu: e.has_menu,
+        })
+        .collect();
+    let natural = measure_canvas_action_bar(theme, bar.label.as_deref(), &specs);
+    let bar_rect = if let Some(layout) = pres_layout
+        && layout.bounds.width > 0.0
+        && layout.bounds.height > 0.0
+    {
+        bounds_to_rect(layout.bounds)
+    } else {
+        let mut area = work_area;
+        if status.height > 0.0 && status.y < area.y + area.height {
+            area.height = (status.y - area.y).max(0.0);
+        }
+        let (placed, _) = place_canvas_bar(area, &[], None, natural, bar.placement);
+        bounds_to_rect(placed)
+    };
+    if bar_rect.is_empty() {
+        return None;
+    }
+
+    let owner = ComponentKey::Canvas;
+    let declare = out.declares_a11y();
+    let mut bar_children = if declare { Vec::with_capacity(entries.len()) } else { Vec::new() };
+    let mut bar_a11y_bounds = Rect::ZERO;
+    paint_canvas_action_bar(out, theme, bar_rect, bar.label.as_deref(), &specs, glass, |out, idx, r| {
+        let entry = &entries[idx];
+        let part = OverlayPart::CanvasBarAction {
+            index: idx,
+            context: bar.context,
+            action: entry.action.clone(),
+            enabled: entry.enabled,
+        };
+        let hit = parts.register_hit(mount, part.part_key(), part);
+        let bid = NodeId(a11y::CANVAS_BAR_ITEM_BASE + idx as u64);
+        let st = out.interaction_for_owned(&owner, &hit, Some(bid));
+        out.hit_unconditional_cursor(r, pointer_cursor(entry.enabled), hit);
+        if declare {
+            out.a11y_owned(None, bid, owner, || {
+                let mut node = labeled_node(Role::Button, entry.author_id.clone(), entry.label.clone(), Some(r));
+                if entry.checkable {
+                    node.set_toggled(toggled(entry.selected));
+                }
+                set_click_enabled(&mut node, entry.enabled);
+                node
+            });
+            bar_children.push(bid);
+            bar_a11y_bounds = a11y::union_non_empty(bar_a11y_bounds, r);
+        }
+        st
+    });
+    if !bar_children.is_empty() {
+        let bar_label = loc.text(MessageId::NATIVE_COLOR_CANVAS_ACTIONS);
+        out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::CANVAS_ACTION_BAR_NODE_ID, owner, || {
+            container_node(Role::Toolbar, "canvas-action-bar", bar_label.as_ref(), ak_rect(bar_a11y_bounds), bar_children)
+        });
+    }
+    Some(bar_rect)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -493,4 +767,179 @@ fn paint_command_search(
         let hit = reg(OverlayPart::CommandSearchResult { index, id: cmd.id.clone(), enabled: cmd.enabled });
         (cmd.label.as_str(), cmd.enabled, hit)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use crate::host::{AppOutputOp, WorkspaceHost};
+    use ctk::MouseButton;
+    use ctk_scene::DrawCmd;
+    use layer_ui::{
+        CommandId, Notice, NoticeAction, Platform, PreparedWorkspace, UiChange, UiLanguage,
+        UiSession, UiSnapshot, WorkspaceCapture, WorkspacePreset, regions,
+    };
+
+    #[derive(Default)]
+    struct TestRenderer;
+
+    impl layer_render::CanvasRenderer for TestRenderer {
+        type Error = std::io::Error;
+        fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+        fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+        fn set_display_rate(&mut self, _: u32) {}
+        fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+        fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+        fn release_asset(&mut self, _: &layer_core::AssetId) {}
+        fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
+    }
+
+    fn make_session() -> UiSession<TestRenderer> {
+        let mut session = UiSession::blank_localized(
+            TestRenderer,
+            [1400, 900],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let layout = WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
+        let capture = WorkspaceCapture::from_template(&layout).unwrap();
+        let prepared = PreparedWorkspace::new(capture).unwrap();
+        let _ = session.adopt_workspace(prepared).unwrap();
+        let _ = session.finish_workspace_startup();
+        session
+    }
+
+    fn snapshot_of(session: &mut UiSession<TestRenderer>) -> UiSnapshot {
+        let change = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+        let base = UiSnapshot::from_state(session.state(), change, 0);
+        base.publish_session(session, change, 0)
+    }
+
+    #[test]
+    fn canvas_notice_actions_and_host_error_stack_independently_and_activate_on_release() {
+        let mut session = make_session();
+        let _ = session.dispatch(UiAction::Invoke { command: CommandId::TransformSelectionOutline });
+        let mut snap = snapshot_of(&mut session);
+        {
+            let host_snap = Arc::make_mut(&mut snap.host);
+            host_snap.host_error = Some("Graphics context lost".into());
+            host_snap.notice = Some(Notice {
+                id: 42,
+                name: "Locked layer".into(),
+                text: "Cannot paint on a locked layer.".into(),
+                actions: vec![NoticeAction {
+                    id: NoticeActionId::NewPaintLayer,
+                    label: "New Paint Layer".into(),
+                    enabled: true,
+                    accent: true,
+                    reason: None,
+                }],
+            });
+        }
+        let snap = Arc::new(snap);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(Arc::clone(&snap), 0);
+        let built = host.build_scene([1400.0, 900.0], 1.0, Some(true), 1_000);
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(
+            c,
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Cannot paint on a locked layer."
+        )));
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(
+            c,
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Graphics context lost"
+        )));
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(
+            c,
+            DrawCmd::TextRun(run) if run.text.as_ref() == "New Paint Layer"
+        )));
+
+        let tree = host.build_accessibility_tree();
+        let find = |author: &str| tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author)).map(|(_, n)| n.bounds().unwrap());
+        let notice_b = find("canvas-notice").unwrap();
+        let status_b = find("canvas-status").unwrap();
+        let restart_b = find("restart-canvas").unwrap();
+        let action_b = find("canvas-notice-action-0").unwrap();
+        assert!(status_b.y1 <= notice_b.y0 + 1.0);
+        assert!(restart_b.width() > 0.0);
+
+        let pt = [(action_b.x0 + action_b.x1) as f32 * 0.5, (action_b.y0 + action_b.y1) as f32 * 0.5];
+        let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], 2_000));
+        assert!(down.ops.is_empty());
+        let up_outside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [5.0, 5.0], [1400.0, 900.0], 3_000));
+        assert!(up_outside.ops.is_empty());
+
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], 4_000));
+        let up_inside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], 5_000));
+        assert!(up_inside.ops.iter().any(|op| matches!(
+            op,
+            AppOutputOp::Ui(UiAction::Notice { id: 42, accept: true, action: Some(NoticeActionId::NewPaintLayer) })
+        )));
+    }
+
+    #[test]
+    fn menu_style_for_state_tracks_light_and_dark_theme_instead_of_dark_default() {
+        let mut session = make_session();
+        let mut dark_snap = snapshot_of(&mut session);
+        {
+            let s = Arc::make_mut(&mut dark_snap.settings);
+            s.theme = Theme::Dark;
+            s.palette = s.settings.palette(Theme::Dark, s.platform, None);
+        }
+        let mut light_snap = dark_snap.clone();
+        {
+            let s = Arc::make_mut(&mut light_snap.settings);
+            s.theme = Theme::Light;
+            s.palette = s.settings.palette(Theme::Light, s.platform, None);
+        }
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(Arc::new(dark_snap), 0);
+        let _ = host.build_scene([1200.0, 800.0], 1.0, Some(true), 1_000);
+        assert!(host.open_menu_popup(ApplicationMenu::File, Rect::new(20.0, 40.0, 50.0, 26.0), 1_000));
+        let dark_popup = host.active_menu_popup().unwrap().clone();
+        let dark_scene = host.build_popup_scene(&dark_popup, Some(true), 1.0);
+
+        host.update_snapshot(Arc::new(light_snap), 2_000);
+        let _ = host.build_scene([1200.0, 800.0], 1.0, Some(false), 2_000);
+        let light_scene = host.build_popup_scene(&dark_popup, Some(false), 1.0);
+
+        let surface_fill = |scene: &ctk_scene::SceneTransaction| {
+            scene.display_list.commands.iter().find_map(|c| match c {
+                DrawCmd::QuadSdf { fill, .. } => Some(*fill),
+                _ => None,
+            })
+        };
+        assert_ne!(surface_fill(&dark_scene), surface_fill(&light_scene));
+        assert!(light_scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));
+    }
+
+    #[test]
+    fn canvas_action_bar_renders_icon_tiles_avoids_status_and_activates_on_release_inside() {
+        let mut session = make_session();
+        let _ = session.dispatch(UiAction::Invoke { command: CommandId::SelectAll });
+        let _ = session.dispatch(UiAction::Invoke { command: CommandId::TransformSelectionOutline });
+        let snap = Arc::new(snapshot_of(&mut session));
+        assert!(snap.canvas_bar.is_some());
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.update_snapshot(Arc::clone(&snap), 0);
+        let built = host.build_scene([1400.0, 900.0], 1.0, Some(true), 1_000);
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })));
+        let tree = host.build_accessibility_tree();
+        let apply = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some("canvas-bar-apply_transform"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("canvas-bar-apply_transform bounds");
+        let pt = [(apply.x0 + apply.x1) as f32 * 0.5, (apply.y0 + apply.y1) as f32 * 0.5];
+        let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], 2_000));
+        assert!(down.ops.is_empty());
+        let up_outside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [5.0, 5.0], [1400.0, 900.0], 3_000));
+        assert!(up_outside.ops.is_empty());
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], 4_000));
+        let up_inside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], 5_000));
+        assert!(up_inside.ops.iter().any(|op| matches!(op, AppOutputOp::Ui(UiAction::CanvasBarEdit { .. }))));
+    }
 }

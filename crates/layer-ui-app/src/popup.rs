@@ -32,20 +32,102 @@ pub fn menu_sections(model: &ContextMenu) -> Vec<Vec<PopupItemSpec<UiAction>>> {
 }
 
 fn convert_sections(sections: &[Vec<ContextMenuItem>]) -> Vec<Vec<PopupItemSpec<UiAction>>> {
-    sections.iter().map(|sec| sec.iter().map(|item| {
-        let heading = item.is_heading();
-        let submenu = convert_sections(&item.sections);
-        PopupItemSpec {
-            label: item.label.clone(),
-            icon: item.icon.as_deref().filter(|n| !n.is_empty()).map(IconId::intern),
-            shortcut: (!item.hint.is_empty()).then(|| item.hint.clone()),
-            enabled: item.enabled && !heading,
-            selected: item.selected,
-            heading,
-            keep_open: item.keep_open(),
-            has_submenu: !submenu.is_empty(),
-            submenu,
-            action: item.action.clone(),
-        }
-    }).collect()).collect()
+    sections
+        .iter()
+        .map(|sec| {
+            sec.iter()
+                .map(|item| {
+                    if item.is_heading() {
+                        return PopupItemSpec::heading(item.label.clone());
+                    }
+                    let submenu = convert_sections(&item.sections);
+                    PopupItemSpec {
+                        label: item.label.clone(),
+                        icon: item.icon.as_deref().filter(|n| !n.is_empty()).map(IconId::intern),
+                        shortcut: (!item.hint.is_empty()).then(|| item.hint.clone()),
+                        enabled: item.enabled,
+                        selected: item.selected,
+                        heading: false,
+                        keep_open: item.keep_open(),
+                        has_submenu: !submenu.is_empty(),
+                        submenu,
+                        action: item.action.clone(),
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use layer_ui::{CommandId, WorkspaceCommand};
+
+    #[test]
+    fn menu_sections_preserves_headings_icons_keep_open_checks_and_recursive_submenus() {
+        let leaf = ContextMenuItem {
+            page: None,
+            label: "Gaussian Blur".into(),
+            hint: "Ctrl+B".into(),
+            icon: Some(std::sync::Arc::from("blur")),
+            enabled: true,
+            selected: Some(true),
+            action: Some(UiAction::Invoke { command: CommandId::Settings }),
+            bindings: Vec::new(),
+            sections: Vec::new(),
+        };
+        let heading = ContextMenuItem {
+            page: None,
+            label: "Filters".into(),
+            hint: String::new(),
+            icon: None,
+            enabled: true,
+            selected: None,
+            action: None,
+            bindings: Vec::new(),
+            sections: Vec::new(),
+        };
+        let keep_open_item = ContextMenuItem {
+            page: None,
+            label: "Show in Switcher".into(),
+            hint: String::new(),
+            icon: None,
+            enabled: true,
+            selected: Some(true),
+            action: Some(UiAction::WorkspaceManager {
+                command: WorkspaceCommand::ShowInSwitcher { id: "painter".into(), visible: true },
+            }),
+            bindings: Vec::new(),
+            sections: Vec::new(),
+        };
+        let parent = ContextMenuItem {
+            page: None,
+            label: "Blur".into(),
+            hint: String::new(),
+            icon: None,
+            enabled: true,
+            selected: None,
+            action: None,
+            bindings: Vec::new(),
+            sections: vec![vec![leaf]],
+        };
+        let model = ContextMenu {
+            title: "Filter".into(),
+            sections: vec![vec![heading, keep_open_item, parent]],
+        };
+        let converted = menu_sections(&model);
+        assert_eq!(converted.len(), 1);
+        assert_eq!(converted[0].len(), 3);
+        assert!(converted[0][0].heading);
+        assert!(!converted[0][0].enabled);
+        assert!(converted[0][1].keep_open);
+        assert!(converted[0][2].has_submenu);
+        assert_eq!(converted[0][2].submenu.len(), 1);
+        let child = &converted[0][2].submenu[0][0];
+        assert_eq!(child.label, "Gaussian Blur");
+        assert_eq!(child.shortcut.as_deref(), Some("Ctrl+B"));
+        assert_eq!(child.selected, Some(true));
+        assert!(child.icon.is_some());
+    }
 }

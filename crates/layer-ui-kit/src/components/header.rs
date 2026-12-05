@@ -1,0 +1,1480 @@
+use ctk::{
+    Border, ButtonCatalog, FocusRing, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog,
+    TypeStyle, fit_strip, hash_key, with_shared_measurer,
+};
+use ctk_scene::{
+    Color, CursorIcon, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest,
+    TextStyle, TextTruncate,
+};
+use layer_ui::{Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement, tab_drag_moves_window};
+
+use crate::components::surface::GlassState;
+use crate::metrics::header::{WORKSPACE_ITEM_MAX_WIDTH, WORKSPACE_ITEM_MIN_WIDTH};
+use crate::theme::{CapyButton, CapyMetrics, CapySurface, CapyTabBar, CapyTheme, rect_to_bounds};
+
+pub use ctk_scene::Rect as HeaderRect;
+
+pub const HEADER_MULTI_TAB_BASE_WIDTH: f32 = 180.0;
+pub const TAB_SLIDE_DURATION_NS: u64 = 120_000_000;
+pub const HEADER_OVERFLOW_ICON: &str = "view-more-symbolic";
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let clamped = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - clamped).powi(3)
+}
+
+pub fn header_menu_item_width(label: &str, m: &CapyMetrics) -> f32 {
+    let w = measure_text_style(label, m.typography.label, None, Some(1))[0];
+    (w + m.header_menu_item_pad).max(m.header_menu_item_min_width)
+}
+
+pub fn header_workspace_item_width(name: &str, m: &CapyMetrics) -> f32 {
+    let w = measure_text_style(name, m.typography.label, None, Some(1))[0];
+    (w + m.header_menu_item_pad).clamp(WORKSPACE_ITEM_MIN_WIDTH, WORKSPACE_ITEM_MAX_WIDTH)
+}
+
+pub fn header_single_title_width(title: &str, m: &CapyMetrics) -> f32 {
+    let style = TypeStyle { weight: 600.0, ..m.typography.body };
+    let w = measure_text_style(title, style, None, Some(1))[0];
+    (w + m.header_title_pad).clamp(m.header_title_min_width, m.header_title_max_width)
+}
+
+pub fn header_clock_measured_width(text: &str, m: &CapyMetrics) -> f32 {
+    let w = measure_text_style(text, m.typography.body, None, Some(1))[0];
+    (w + m.spacing.md * 2.0).max(m.header_clock_width)
+}
+
+const DISABLED_TOOL_ALPHA: f32 = 0.45;
+const DISABLED_BAR_ALPHA: f32 = 0.30;
+const CAPTION_ALPHA: f32 = 0.80;
+const TAB_CLOSE_SIZE: f32 = 24.0;
+const TAB_CLOSE_ICON_SIZE: f32 = 12.0;
+const TAB_DIVIDER_HEIGHT_RATIO: f32 = 0.80;
+const CANVAS_BAR_HEIGHT: f32 = 36.0;
+const CANVAS_BAR_PAD_X: f32 = 5.0;
+const CANVAS_BAR_GAP: f32 = 2.0;
+const CANVAS_BAR_TEXT_PAD_X: f32 = 10.0;
+const CANVAS_BAR_SEP_PAD: f32 = 4.0;
+const CANVAS_BAR_SEP_HEIGHT: f32 = 20.0;
+const NOTICE_PAD_X: f32 = 12.0;
+const NOTICE_PAD_Y: f32 = 8.0;
+const NOTICE_ACTION_GAP: f32 = 6.0;
+const NOTICE_ROW_GAP: f32 = 8.0;
+
+fn measure_text_style(text: &str, style: TypeStyle, max_width: Option<f32>, max_lines: Option<u32>) -> [f32; 2] {
+    with_shared_measurer(|cached| {
+        let ts = TextStyle::new(style.size)
+            .with_weight(style.weight)
+            .with_line_height(Some(style.line_height / style.size.max(1.0)));
+        let s = cached.measure(
+            TextMeasureRequest::new(text, ts)
+                .with_max_width(max_width)
+                .with_max_lines(max_lines),
+        );
+        [s.width, s.height]
+    })
+}
+
+fn header_focus_ring(theme: &CapyTheme, state: Interaction) -> Option<FocusRing> {
+    theme.button_style(CapyButton::Header, ctk::SurfaceTone::Opaque, state).focus_ring
+}
+
+fn bar_button_fill(theme: &CapyTheme, accent: bool, selected: bool, state: Interaction) -> Color {
+    let c = &theme.palette;
+    if state.is_disabled() {
+        return if accent {
+            c.accent.with_alpha(DISABLED_BAR_ALPHA)
+        } else if selected {
+            c.selection.with_alpha(DISABLED_BAR_ALPHA)
+        } else {
+            Color::TRANSPARENT
+        };
+    }
+    let base = if accent {
+        c.accent
+    } else if selected {
+        c.selection
+    } else {
+        Color::TRANSPARENT
+    };
+    theme.state_tint(base, state, 0.08, 0.16)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_zen_button<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    icon: &'static str,
+    preferred_icon_size: f32,
+    state: Interaction,
+    glass: GlassState,
+) {
+    let radius = rect.width.min(rect.height) * 0.5;
+    let surface = theme.surface_style(CapySurface::ZenButton, ctx.tone);
+    if glass.include_in_backdrops {
+        ctx.push_still_backdrop(rect, Radii::uniform(radius));
+    }
+    ctx.declare(rect)
+        .shape(ShapeKind::Circle)
+        .radius(radius)
+        .glass(surface.tint, glass.mode)
+        .border(surface.border)
+        .finish();
+    let btn_style = theme.button_style(CapyButton::Header, ctx.tone, state);
+    let overlay_target = theme.state_tint(Color::TRANSPARENT, state, 0.10, 0.16);
+    let overlay = ctx.transition_fill(overlay_target, btn_style.transition);
+    if overlay.0[3] > 0.0 || btn_style.focus_ring.is_some() {
+        let mut el = ctx.declare(rect).shape(ShapeKind::Circle).radius(radius);
+        if overlay.0[3] > 0.0 {
+            el = el.fill(overlay);
+        }
+        el.focus_ring(btn_style.focus_ring).finish();
+    }
+    let icon_size = preferred_icon_size
+        .min((rect.width - 2.0).max(theme.metrics.icon.sm))
+        .max(theme.metrics.icon.sm);
+    let tint = if state.is_disabled() {
+        theme.palette.text.with_alpha(DISABLED_TOOL_ALPHA)
+    } else {
+        theme.palette.text
+    };
+    ctx.declare(rect).icon(icon, tint, Some(icon_size)).finish();
+}
+
+pub struct HeaderMenuBarSpec<'a> {
+    pub rect: Rect,
+    pub compact: bool,
+    pub compact_icon: &'static str,
+    pub compact_icon_size: f32,
+    pub labels: &'a [&'a str],
+    pub raw_widths: &'a [f32],
+    pub open_index: Option<usize>,
+    pub compact_open: bool,
+}
+
+pub fn paint_header_menu_bar<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    spec: &HeaderMenuBarSpec<'_>,
+    mut on_item: impl FnMut(&mut PaintCtx<'_, T, O>, Option<usize>, Rect) -> Interaction,
+) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    if spec.compact {
+        let state = on_item(ctx, None, spec.rect).with(Interaction::SELECTED, spec.compact_open);
+        let fill_target = if state.is_disabled() {
+            Color::TRANSPARENT
+        } else if state.is_pressed() || state.is_selected() {
+            c.text.with_alpha(0.16)
+        } else if state.is_hovered() {
+            c.text.with_alpha(0.10)
+        } else {
+            Color::TRANSPARENT
+        };
+        let style = theme.button_style(CapyButton::Header, ctx.tone, state);
+        let fill = ctx.transition_fill(fill_target, style.transition);
+        let radius = spec.rect.height * 0.5;
+        if fill.0[3] > 0.0 || style.focus_ring.is_some() {
+            let mut el = ctx.declare(spec.rect).radius(radius);
+            if fill.0[3] > 0.0 {
+                el = el.fill(fill);
+            }
+            el.focus_ring(style.focus_ring).finish();
+        }
+        let icon_sz = spec.compact_icon_size.min(spec.rect.height - m.spacing.lg).max(m.icon.sm);
+        let tint = if state.is_disabled() { c.text.with_alpha(DISABLED_TOOL_ALPHA) } else { c.text };
+        ctx.declare(spec.rect).icon(spec.compact_icon, tint, Some(icon_sz)).finish();
+        return;
+    }
+    let item_h = m.control_height.min(spec.rect.height);
+    let strip = Rect::new(
+        spec.rect.x,
+        spec.rect.y + (spec.rect.height - item_h) * 0.5,
+        spec.rect.width,
+        item_h,
+    );
+    let radius = (item_h * 0.5).min(m.radius.control);
+    fit_strip(
+        strip,
+        m.header_menu_bar_pad,
+        m.header_menu_bar_gap,
+        24.0,
+        spec.raw_widths.iter().copied(),
+        |idx, item_rect| {
+            let open = spec.open_index == Some(idx);
+            let state = on_item(ctx, Some(idx), item_rect).with(Interaction::SELECTED, open);
+            let style = theme.button_style(CapyButton::Header, ctx.tone, state);
+            let fill_target = if state.is_disabled() {
+                Color::TRANSPARENT
+            } else if state.is_pressed() || state.is_selected() {
+                c.text.with_alpha(0.16)
+            } else if state.is_hovered() {
+                c.text.with_alpha(0.10)
+            } else {
+                Color::TRANSPARENT
+            };
+            let fill = ctx.transition_fill(fill_target, style.transition);
+            if fill.0[3] > 0.0 || style.focus_ring.is_some() {
+                let mut el = ctx.declare(item_rect).radius(radius);
+                if fill.0[3] > 0.0 {
+                    el = el.fill(fill);
+                }
+                el.focus_ring(style.focus_ring).finish();
+            }
+            let text_w = (item_rect.width - m.spacing.lg * 2.0).max(8.0);
+            let text_h = m.typography.label.line_height;
+            let text_rect = Rect::new(
+                item_rect.x + (item_rect.width - text_w) * 0.5,
+                item_rect.y + (item_rect.height - text_h) * 0.5,
+                text_w,
+                text_h,
+            );
+            let fg = if state.is_disabled() { c.text.with_alpha(DISABLED_TOOL_ALPHA) } else { c.text };
+            ctx.declare(text_rect)
+                .text(spec.labels[idx], m.typography.label, fg, TextAlign::Center)
+                .text_truncate(TextTruncate::Ellipsis)
+                .max_lines(Some(1))
+                .finish();
+        },
+    );
+}
+
+pub struct WorkspaceSwitcherSpec<'a> {
+    pub rect: Rect,
+    pub compact: bool,
+    pub names: &'a [&'a str],
+    pub widths: &'a [f32],
+    pub active_idx: Option<usize>,
+    pub ready: bool,
+    pub fallback_title: &'a str,
+}
+
+pub fn paint_workspace_switcher<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    spec: &WorkspaceSwitcherSpec<'_>,
+    mut on_item: impl FnMut(&mut PaintCtx<'_, T, O>, Option<usize>, Rect) -> Interaction,
+) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    if spec.names.is_empty() {
+        let pad = m.spacing.xl;
+        let th = m.typography.label.line_height;
+        let tr = Rect::new(
+            spec.rect.x + pad,
+            spec.rect.y + (spec.rect.height - th) * 0.5,
+            (spec.rect.width - pad * 2.0).max(16.0),
+            th,
+        );
+        ctx.declare(tr)
+            .text(spec.fallback_title, m.typography.label, c.text, TextAlign::Center)
+            .text_truncate(TextTruncate::Ellipsis)
+            .max_lines(Some(1))
+            .finish();
+        return;
+    }
+    let pill_h = m.control_height.min(spec.rect.height);
+    let pad = m.spacing.pad_compact;
+    let gap = m.header_menu_bar_gap;
+    let radius = (pill_h * 0.5).min(m.radius.control);
+    if spec.compact {
+        let active_name = spec
+            .active_idx
+            .and_then(|i| spec.names.get(i).copied())
+            .unwrap_or(spec.fallback_title);
+        let pill = Rect::new(
+            spec.rect.x + pad,
+            spec.rect.y + (spec.rect.height - pill_h) * 0.5,
+            (spec.rect.width - pad * 2.0).max(24.0),
+            pill_h,
+        );
+        let state = on_item(ctx, None, pill).with(Interaction::DISABLED, !spec.ready);
+        let style = theme.button_style(CapyButton::Pill, ctx.tone, state);
+        let fill = ctx.transition_fill(style.fill, style.transition);
+        if fill.0[3] > 0.0 || style.focus_ring.is_some() {
+            let mut el = ctx.declare(pill).radius(radius);
+            if fill.0[3] > 0.0 {
+                el = el.fill(fill);
+            }
+            el.focus_ring(style.focus_ring).finish();
+        }
+        let chev = m.icon.chevron;
+        let chev_r = Rect::new(
+            pill.max_x() - m.spacing.lg - chev,
+            pill.y + (pill.height - chev) * 0.5,
+            chev,
+            chev,
+        );
+        let text_w = (chev_r.x - pill.x - m.spacing.lg - m.spacing.sm).max(12.0);
+        let th = m.typography.label.line_height;
+        ctx.declare(Rect::new(
+            pill.x + m.spacing.lg,
+            pill.y + (pill.height - th) * 0.5,
+            text_w,
+            th,
+        ))
+        .text(active_name, m.typography.label, style.text_color, TextAlign::Start)
+        .text_truncate(TextTruncate::Ellipsis)
+        .max_lines(Some(1))
+        .finish();
+        ctx.declare(chev_r).icon(m.icons.dropdown_arrow, style.icon_color, Some(chev)).finish();
+        return;
+    }
+    let strip = Rect::new(
+        spec.rect.x,
+        spec.rect.y + (spec.rect.height - pill_h) * 0.5,
+        spec.rect.width,
+        pill_h,
+    );
+    fit_strip(strip, pad, gap, 24.0, spec.widths.iter().copied(), |idx, pill_rect| {
+        let selected = spec.active_idx == Some(idx);
+        let state = on_item(ctx, Some(idx), pill_rect)
+            .with(Interaction::SELECTED, selected)
+            .with(Interaction::DISABLED, !spec.ready);
+        let style = theme.button_style(CapyButton::Pill, ctx.tone, state);
+        let fill = ctx.transition_fill(style.fill, style.transition);
+        if fill.0[3] > 0.0 || style.border.width > 0.0 || style.focus_ring.is_some() {
+            let mut el = ctx.declare(pill_rect).radius(radius).border(style.border);
+            if fill.0[3] > 0.0 {
+                el = el.fill(fill);
+            }
+            el.focus_ring(style.focus_ring).finish();
+        }
+        let text_w = (pill_rect.width - m.spacing.lg * 2.0).max(12.0);
+        let th = m.typography.label.line_height;
+        ctx.declare(Rect::new(
+            pill_rect.x + (pill_rect.width - text_w) * 0.5,
+            pill_rect.y + (pill_rect.height - th) * 0.5,
+            text_w,
+            th,
+        ))
+        .text(spec.names[idx], m.typography.label, style.text_color, TextAlign::Center)
+        .text_truncate(TextTruncate::Ellipsis)
+        .max_lines(Some(1))
+        .finish();
+    });
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DocumentTabEntry<'a> {
+    pub title: &'a str,
+    pub active: bool,
+    pub modified: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DocumentTabDragVisual<'a> {
+    pub source_index: usize,
+    pub dragged_x: f32,
+    pub offsets: &'a [f32],
+}
+
+pub enum DocumentTabDragStep {
+    Pending,
+    MovedWindow,
+    Updated,
+}
+
+pub enum DocumentTabDropOutcome {
+    Reorder { id: String, before_id: Option<String> },
+    Select { id: String },
+    Cancel,
+}
+
+pub struct DocumentTabDragState {
+    pub id: String,
+    pub source_index: usize,
+    origin: [f32; 2],
+    strip_rect: Rect,
+    order: Vec<String>,
+    drag: Option<DocumentTabDrag>,
+    dragged_x: f32,
+    anim_from: Vec<f32>,
+    target_offsets: Vec<f32>,
+    anim_start_ns: u64,
+    last_now_ns: u64,
+    before_id: Option<String>,
+    attached: bool,
+    in_place: bool,
+    dragging: bool,
+}
+
+impl DocumentTabDragState {
+    pub fn begin(id: String, order: Vec<String>, origin: [f32; 2], strip_rect: Rect, now_ns: u64) -> Option<Self> {
+        let source_index = order.iter().position(|t| t == &id)?;
+        let len = order.len();
+        let slot_w = if len == 0 { 0.0 } else { strip_rect.width / len as f32 };
+        let initial_before = order.get(source_index + 1).cloned();
+        Some(Self {
+            id,
+            source_index,
+            origin,
+            strip_rect,
+            order,
+            drag: None,
+            dragged_x: strip_rect.x + source_index as f32 * slot_w,
+            anim_from: vec![0.0; len],
+            target_offsets: vec![0.0; len],
+            anim_start_ns: now_ns,
+            last_now_ns: now_ns,
+            before_id: initial_before,
+            attached: true,
+            in_place: true,
+            dragging: false,
+        })
+    }
+
+    pub fn is_dragging_for_order(&self, current_order: &[String]) -> bool {
+        self.dragging && self.order == current_order
+    }
+
+    pub fn interpolated_offsets(&self, now_ns: u64) -> Vec<f32> {
+        let elapsed = now_ns.saturating_sub(self.anim_start_ns);
+        let t = (elapsed as f32 / TAB_SLIDE_DURATION_NS as f32).clamp(0.0, 1.0);
+        let e = ease_out_cubic(t);
+        self.anim_from
+            .iter()
+            .zip(&self.target_offsets)
+            .map(|(&from, &to)| from + (to - from) * e)
+            .collect()
+    }
+
+    pub fn visual_snapshot(&self) -> (usize, f32, Vec<f32>) {
+        (self.source_index, self.dragged_x, self.interpolated_offsets(self.last_now_ns))
+    }
+
+    pub fn fingerprint(&self) -> u64 {
+        let offsets = self.interpolated_offsets(self.last_now_ns);
+        hash_key((
+            self.dragging,
+            self.source_index,
+            self.dragged_x.to_bits(),
+            offsets.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+        ))
+    }
+
+    pub fn pointer_move(&mut self, pos: [f32; 2], now_ns: u64, slop: f32) -> DocumentTabDragStep {
+        let delta = [pos[0] - self.origin[0], pos[1] - self.origin[1]];
+        if !self.dragging {
+            if delta[0].hypot(delta[1]) < slop {
+                return DocumentTabDragStep::Pending;
+            }
+            if tab_drag_moves_window(delta) {
+                return DocumentTabDragStep::MovedWindow;
+            }
+            let count = self.order.len();
+            if count > 1 && self.strip_rect.width > 0.0 {
+                let slot_w = self.strip_rect.width / count as f32;
+                let ids: Vec<u64> = (1..=count as u64).collect();
+                let hits: Vec<DocumentTabHit> = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &uid)| DocumentTabHit {
+                        id: uid,
+                        bounds: rect_to_bounds(Rect::new(
+                            self.strip_rect.x + i as f32 * slot_w,
+                            self.strip_rect.y,
+                            slot_w,
+                            self.strip_rect.height,
+                        )),
+                    })
+                    .collect();
+                let source_uid = (self.source_index + 1) as u64;
+                self.drag = DocumentTabDrag::new(
+                    &ids,
+                    source_uid,
+                    self.origin,
+                    &hits,
+                    rect_to_bounds(self.strip_rect),
+                );
+                self.dragging = self.drag.is_some();
+            }
+        }
+        if let Some(drag) = &self.drag && let Some(slide) = drag.preview(pos) {
+            self.dragged_x = slide.bounds.x;
+            self.attached = slide.attached;
+            self.in_place = slide.in_place;
+            self.before_id = slide
+                .before
+                .and_then(|uid| self.order.get(uid.saturating_sub(1) as usize).cloned());
+            if self.target_offsets != slide.offsets {
+                self.anim_from = self.interpolated_offsets(now_ns);
+                self.target_offsets = slide.offsets;
+                self.anim_start_ns = now_ns;
+            }
+            self.last_now_ns = now_ns;
+        }
+        DocumentTabDragStep::Updated
+    }
+
+    pub fn finish(self, hovered: bool, current_order: &[String]) -> DocumentTabDropOutcome {
+        if self.dragging {
+            if self.attached && !self.in_place && self.order == current_order {
+                DocumentTabDropOutcome::Reorder { id: self.id, before_id: self.before_id }
+            } else {
+                DocumentTabDropOutcome::Cancel
+            }
+        } else if hovered {
+            DocumentTabDropOutcome::Select { id: self.id }
+        } else {
+            DocumentTabDropOutcome::Cancel
+        }
+    }
+}
+
+pub struct DocumentTabsSpec<'a> {
+    pub rect: Rect,
+    pub tabs: &'a [DocumentTabEntry<'a>],
+    pub compact: bool,
+    pub fallback_title: &'a str,
+    pub drag: Option<DocumentTabDragVisual<'a>>,
+}
+
+pub fn format_single_document_title(entry: Option<&DocumentTabEntry<'_>>, fallback: &str) -> String {
+    let Some(t) = entry else { return fallback.to_owned(); };
+    let dot = if t.modified { "• " } else { "" };
+    if t.width > 0 && t.height > 0 {
+        format!("{dot}{} · {} × {}", t.title, t.width, t.height)
+    } else {
+        format!("{dot}{}", t.title)
+    }
+}
+
+pub fn document_tab_close_rect(tab_rect: Rect) -> Option<Rect> {
+    let close_size = TAB_CLOSE_SIZE.min((tab_rect.height - 4.0).max(16.0));
+    let inset = ((tab_rect.height - close_size) * 0.5).max(2.0);
+    if tab_rect.width < close_size + inset * 2.0 + 24.0 {
+        return None;
+    }
+    Some(Rect::new(
+        tab_rect.max_x() - inset - close_size,
+        tab_rect.y + (tab_rect.height - close_size) * 0.5,
+        close_size,
+        close_size,
+    ))
+}
+
+pub fn paint_document_tabs<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    spec: &DocumentTabsSpec<'_>,
+    mut tab_state: impl FnMut(&mut PaintCtx<'_, T, O>, usize, Rect, Option<Rect>) -> (Interaction, Interaction),
+) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let rect = spec.rect;
+    let pill_r = rect.height * 0.5;
+    if spec.tabs.len() <= 1 {
+        let single_title = format_single_document_title(spec.tabs.first(), spec.fallback_title);
+        let style = TypeStyle { weight: 600.0, ..m.typography.body };
+        let pad = m.spacing.xl;
+        let tw = (rect.width - pad * 2.0).max(16.0);
+        let th = style.line_height;
+        ctx.declare(Rect::new(rect.x + pad, rect.y + (rect.height - th) * 0.5, tw, th))
+            .text(single_title, style, c.text, TextAlign::Center)
+            .text_truncate(TextTruncate::Ellipsis)
+            .max_lines(Some(1))
+            .finish();
+        return;
+    }
+    if spec.compact {
+        let active_idx = spec.tabs.iter().position(|t| t.active).unwrap_or(0);
+        let active = &spec.tabs[active_idx];
+        let (st, _) = tab_state(ctx, active_idx, rect, None);
+        let style = theme.tab_bar_style(CapyTabBar::Document, ctx.tone, st.with(Interaction::SELECTED, false));
+        let fill = ctx.transition_fill(style.tab_fill, style.transition);
+        if fill.0[3] > 0.0 || style.focus_ring.is_some() {
+            let mut el = ctx.declare(rect).radius(pill_r);
+            if fill.0[3] > 0.0 {
+                el = el.fill(fill);
+            }
+            el.focus_ring(style.focus_ring).finish();
+        }
+        let label = if active.modified { format!("• {}", active.title) } else { active.title.to_owned() };
+        let chev = m.icon.chevron;
+        let chev_r = Rect::new(rect.max_x() - m.spacing.xl - chev, rect.y + (rect.height - chev) * 0.5, chev, chev);
+        let tw = (chev_r.x - rect.x - m.spacing.xl - m.spacing.sm).max(12.0);
+        let th = m.typography.body.line_height;
+        ctx.declare(Rect::new(rect.x + m.spacing.xl, rect.y + (rect.height - th) * 0.5, tw, th))
+            .text(label, m.typography.body, c.text, TextAlign::Center)
+            .text_truncate(TextTruncate::Ellipsis)
+            .max_lines(Some(1))
+            .finish();
+        ctx.declare(chev_r).icon(m.icons.dropdown_arrow, c.text, Some(chev)).finish();
+        return;
+    }
+
+    let count = spec.tabs.len();
+    let slot_w = rect.width / count as f32;
+    let mut resolved = Vec::with_capacity(count);
+    for (idx, tab) in spec.tabs.iter().enumerate() {
+        let base_r = Rect::new(rect.x + idx as f32 * slot_w, rect.y, slot_w, rect.height);
+        let close_r = document_tab_close_rect(base_r);
+        let (st, close_st) = tab_state(ctx, idx, base_r, close_r);
+        let effective = st.with(Interaction::SELECTED, tab.active);
+        resolved.push((base_r, close_r, effective, close_st));
+    }
+
+    let divider_h = (rect.height * TAB_DIVIDER_HEIGHT_RATIO).max(8.0);
+    let divider_y = rect.y + (rect.height - divider_h) * 0.5;
+    let drag_src = spec.drag.map(|d| d.source_index);
+    let tab_is_idle = |idx: usize| {
+        if drag_src == Some(idx) {
+            return false;
+        }
+        let st = resolved[idx].2;
+        let close_st = resolved[idx].3;
+        !st.is_selected() && !st.is_hovered() && !st.is_pressed() && !close_st.is_hovered() && !close_st.is_pressed()
+    };
+    for idx in 0..count.saturating_sub(1) {
+        if tab_is_idle(idx) && tab_is_idle(idx + 1) {
+            let offset = spec.drag.and_then(|d| d.offsets.get(idx + 1).copied()).unwrap_or(0.0);
+            let div_x = resolved[idx + 1].0.x + offset - 0.5;
+            ctx.declare(Rect::new(div_x, divider_y, 1.0, divider_h))
+                .fill(c.border)
+                .finish();
+        }
+    }
+
+    let paint_one = |ctx: &mut PaintCtx<'_, T, O>, idx: usize, draw_rect: Rect| {
+        let tab = &spec.tabs[idx];
+        let (_, _, state, close_state) = resolved[idx];
+        let tab_style = theme.tab_bar_style(CapyTabBar::Document, ctx.tone, state);
+        let fill = ctx.transition_fill(tab_style.tab_fill, tab_style.transition);
+        if fill.0[3] > 0.0 || tab_style.focus_ring.is_some() {
+            let mut el = ctx.declare(draw_rect).radius(pill_r);
+            if fill.0[3] > 0.0 {
+                el = el.fill(fill);
+            }
+            el.focus_ring(tab_style.focus_ring).finish();
+        }
+        let close_r = document_tab_close_rect(draw_rect);
+        let spacer = close_r.map_or(m.spacing.xl, |cr| draw_rect.max_x() - cr.x + m.spacing.xs);
+        let text_w = (draw_rect.width - spacer * 2.0).max(16.0);
+        let th = m.typography.body.line_height;
+        let title = if tab.modified { format!("• {}", tab.title) } else { tab.title.to_owned() };
+        ctx.declare(Rect::new(
+            draw_rect.x + (draw_rect.width - text_w) * 0.5,
+            draw_rect.y + (draw_rect.height - th) * 0.5,
+            text_w,
+            th,
+        ))
+        .text(title, m.typography.body, tab_style.text_color, TextAlign::Center)
+        .text_truncate(TextTruncate::Ellipsis)
+        .max_lines(Some(1))
+        .finish();
+
+        if let Some(cr) = close_r {
+            let close_fill_target = theme.state_tint(Color::TRANSPARENT, close_state, 0.10, 0.16);
+            let close_ring = header_focus_ring(theme, close_state);
+            if close_fill_target.0[3] > 0.0 || close_ring.is_some() {
+                let mut el = ctx.declare(cr).shape(ShapeKind::Circle).radius(cr.width * 0.5);
+                if close_fill_target.0[3] > 0.0 {
+                    el = el.fill(close_fill_target);
+                }
+                el.focus_ring(close_ring).finish();
+            }
+            let icon_tint = if close_state.is_hovered() || close_state.is_pressed() {
+                c.text
+            } else {
+                c.secondary_text
+            };
+            ctx.declare(cr)
+                .icon(m.icons.window_close, icon_tint, Some(TAB_CLOSE_ICON_SIZE))
+                .finish();
+        }
+    };
+
+    if let Some(drag) = spec.drag {
+        ctx.with_clip(rect, Radii::uniform(pill_r), |ctx| {
+            for (idx, (base_r, _, _, _)) in resolved.iter().enumerate() {
+                if idx == drag.source_index {
+                    continue;
+                }
+                let dx = drag.offsets.get(idx).copied().unwrap_or(0.0);
+                paint_one(ctx, idx, base_r.translate(dx, 0.0));
+            }
+            if drag.source_index < count {
+                let mut draw_r = resolved[drag.source_index].0;
+                draw_r.x = drag.dragged_x;
+                paint_one(ctx, drag.source_index, draw_r);
+            }
+        });
+    } else {
+        for (idx, (base_r, _, _, _)) in resolved.iter().enumerate() {
+            paint_one(ctx, idx, *base_r);
+        }
+    }
+}
+
+pub struct HeaderToolTileSpec<'a> {
+    pub rect: Rect,
+    pub icon: &'a str,
+    pub icon_size: f32,
+    pub state: Interaction,
+    pub drawer_open: bool,
+    pub has_variants: bool,
+}
+
+pub fn paint_header_tool_tile<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    spec: &HeaderToolTileSpec<'_>,
+) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let r = spec.rect.height * 0.5;
+    let radii = if spec.drawer_open {
+        Radii::new(r, r, 0.0, 0.0)
+    } else {
+        Radii::uniform(r)
+    };
+    let style = theme.button_style(CapyButton::Header, ctx.tone, spec.state);
+    let base_fill = if spec.state.is_selected() {
+        c.header_selection
+    } else if spec.drawer_open {
+        c.open_tile_glass
+    } else {
+        Color::TRANSPARENT
+    };
+    let target_fill = if spec.state.is_disabled() {
+        base_fill
+    } else {
+        theme.state_tint(base_fill, spec.state, 0.10, 0.16)
+    };
+    let fill = ctx.transition_fill(target_fill, style.transition);
+    if fill.0[3] > 0.0 || style.focus_ring.is_some() {
+        let mut el = ctx.declare(spec.rect).radii(radii);
+        if fill.0[3] > 0.0 {
+            el = el.fill(fill);
+        }
+        el.focus_ring(style.focus_ring).finish();
+    }
+    let tint = if spec.state.is_disabled() {
+        c.text.with_alpha(DISABLED_TOOL_ALPHA)
+    } else {
+        c.text
+    };
+    let icon_sz = spec.icon_size.min(spec.rect.height - m.spacing.md).max(m.icon.sm);
+    ctx.declare(spec.rect)
+        .icon_id(ctk_scene::IconId::intern(spec.icon), tint, Some(icon_sz))
+        .finish();
+    if spec.has_variants {
+        let b = m.icon_variant_badge;
+        let badge = Rect::new(spec.rect.max_x() - b - 4.0, spec.rect.max_y() - b - 4.0, b, b);
+        ctx.declare(badge)
+            .icon("layer-tool-group-symbolic", tint.with_alpha(tint.0[3] * 0.7), Some(b))
+            .finish();
+    }
+}
+
+pub fn paint_header_clock<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    text: &str,
+) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let pad = m.spacing.md;
+    let th = m.typography.body.line_height;
+    let tr = Rect::new(
+        rect.x + pad,
+        rect.y + (rect.height - th) * 0.5,
+        (rect.width - pad * 2.0).max(8.0),
+        th,
+    );
+    ctx.declare(tr)
+        .text(text, m.typography.body, c.text, TextAlign::Center)
+        .text_tabular_nums(true)
+        .text_truncate(TextTruncate::Ellipsis)
+        .max_lines(Some(1))
+        .finish();
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BatteryGlyph {
+    pub rect: Rect,
+    pub battery: Battery,
+    pub icon_size: f32,
+}
+
+impl BatteryGlyph {
+    pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme) {
+        let c = &theme.palette;
+        let percent = self.battery.percent.min(100);
+        let track = c.secondary_text.with_alpha(if c.dark { 0.72 } else { 0.65 });
+        let (fill, ink) = if self.battery.charging {
+            (c.histogram_colors[1], if c.dark { c.panel_opaque } else { c.text })
+        } else if self.battery.low {
+            (c.error, if c.dark { c.panel_opaque } else { c.accent_fg })
+        } else {
+            (c.text, if c.dark { c.panel_opaque } else { c.accent_fg })
+        };
+        let scale = (self.icon_size / 20.0)
+            .min((self.rect.height - 4.0).max(8.0) / 14.0)
+            .min((self.rect.width - 4.0).max(16.0) / 26.0)
+            .max(0.5);
+        let total_w = 26.0 * scale;
+        let total_h = 14.0 * scale;
+        let ox = self.rect.x + (self.rect.width - total_w) * 0.5;
+        let oy = self.rect.y + (self.rect.height - total_h) * 0.5;
+        let body = Rect::new(ox, oy, 22.0 * scale, total_h);
+        let body_radii = Radii::uniform(4.0 * scale);
+        ctx.declare(body).radii(body_radii).fill(track).finish();
+        let fill_w = (body.width * percent as f32 / 100.0).clamp(0.0, body.width);
+        if fill_w > 0.0 {
+            ctx.with_clip(body, body_radii, |ctx| {
+                ctx.declare(Rect::new(body.x, body.y, fill_w, body.height))
+                    .fill(fill)
+                    .finish();
+            });
+        }
+        if self.battery.charging {
+            let bolt_color = if c.dark { c.text } else { ink };
+            let pts = [
+                [23.0, 2.0],
+                [18.5, 8.0],
+                [21.2, 8.0],
+                [20.0, 12.0],
+                [25.0, 5.9],
+                [22.7, 5.9],
+                [24.1, 2.0],
+            ];
+            let verts: Vec<PolylineVertex> = pts
+                .iter()
+                .map(|&[px, py]| PolylineVertex {
+                    pos: [ox + px * scale, oy + py * scale],
+                    color: bolt_color.0,
+                    width: 1.4 * scale,
+                })
+                .collect();
+            ctx.polyline(verts, true);
+        } else {
+            let nub = Rect::new(ox + 23.0 * scale, oy + 5.0 * scale, 2.0 * scale, 4.0 * scale);
+            ctx.declare(nub).radius(scale).fill(track).finish();
+        }
+        let font_sz = (if percent >= 100 { 9.5 } else { 10.5 }) * scale;
+        let pct_style = TypeStyle {
+            size: font_sz,
+            line_height: (font_sz * 1.15).min(body.height),
+            weight: 700.0,
+        };
+        let label = format!("{percent}");
+        ctx.declare(Rect::new(
+            body.x,
+            body.y + (body.height - pct_style.line_height) * 0.5,
+            body.width,
+            pct_style.line_height,
+        ))
+        .text(label, pct_style, ink, TextAlign::Center)
+        .text_tabular_nums(true)
+        .max_lines(Some(1))
+        .finish();
+    }
+}
+
+pub fn paint_battery_glyph<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    battery: Battery,
+    icon_size: f32,
+) {
+    BatteryGlyph { rect, battery, icon_size }.paint(ctx, theme);
+}
+
+#[derive(Clone, Debug)]
+pub struct CanvasBarControlSpec<'a> {
+    pub label: &'a str,
+    pub icon: Option<&'static str>,
+    pub icon_only: bool,
+    pub separated: bool,
+    pub accent: bool,
+    pub selected: bool,
+    pub enabled: bool,
+    pub has_menu: bool,
+}
+
+impl CanvasBarControlSpec<'_> {
+    pub fn measured_width(&self, theme: &CapyTheme) -> f32 {
+        let m = &theme.metrics;
+        if self.icon_only || (self.label.is_empty() && self.icon.is_some()) {
+            return CANVAS_BAR_HEIGHT;
+        }
+        let text_w = measure_text_style(self.label, m.typography.label, None, Some(1))[0];
+        let icon_w = if self.icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
+        let menu_w = if self.has_menu { m.icon.chevron + m.spacing.sm } else { 0.0 };
+        (text_w + icon_w + menu_w + CANVAS_BAR_TEXT_PAD_X * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
+    }
+}
+
+pub fn measure_canvas_action_bar(
+    theme: &CapyTheme,
+    caption: Option<&str>,
+    items: &[CanvasBarControlSpec<'_>],
+) -> [f32; 2] {
+    let m = &theme.metrics;
+    let mut w = CANVAS_BAR_PAD_X * 2.0;
+    let mut first = true;
+    if let Some(cap) = caption.filter(|s| !s.is_empty()) {
+        let cw = measure_text_style(cap, m.typography.label, None, Some(1))[0];
+        w += cw + 20.0;
+        first = false;
+    }
+    for item in items {
+        if !first {
+            if item.separated {
+                w += CANVAS_BAR_SEP_PAD * 2.0 + 1.0;
+            } else {
+                w += CANVAS_BAR_GAP;
+            }
+        }
+        w += item.measured_width(theme);
+        first = false;
+    }
+    [w.ceil(), CANVAS_BAR_HEIGHT]
+}
+
+pub fn paint_canvas_action_bar<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    bar_rect: Rect,
+    caption: Option<&str>,
+    items: &[CanvasBarControlSpec<'_>],
+    glass: GlassState,
+    mut on_item: impl FnMut(&mut PaintCtx<'_, T, O>, usize, Rect) -> Interaction,
+) {
+    if items.is_empty() || bar_rect.is_empty() {
+        return;
+    }
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let panel_style = theme.surface_style(CapySurface::Panel, ctx.tone);
+    ctx.glass_surface(
+        bar_rect,
+        Radii::uniform(m.radius.surface),
+        ShapeKind::Squircle,
+        panel_style,
+        glass.mode,
+        glass.include_in_backdrops,
+    );
+    ctx.record_damage(bar_rect);
+
+    let natural_w = measure_canvas_action_bar(theme, caption, items)[0];
+    let scale = if natural_w > bar_rect.width && natural_w > 1.0 {
+        ((bar_rect.width - CANVAS_BAR_PAD_X * 2.0).max(32.0) / (natural_w - CANVAS_BAR_PAD_X * 2.0).max(1.0)).min(1.0)
+    } else {
+        1.0
+    };
+    let mut x = bar_rect.x + CANVAS_BAR_PAD_X;
+    let mut first = true;
+    if let Some(cap) = caption.filter(|s| !s.is_empty()) {
+        let cw = measure_text_style(cap, m.typography.label, None, Some(1))[0] * scale;
+        let th = m.typography.label.line_height;
+        ctx.declare(Rect::new(x + 7.0, bar_rect.y + (bar_rect.height - th) * 0.5, cw.max(12.0), th))
+            .text(cap, m.typography.label, c.text.with_alpha(CAPTION_ALPHA), TextAlign::Start)
+            .text_truncate(TextTruncate::Ellipsis)
+            .max_lines(Some(1))
+            .finish();
+        x += cw + 20.0 * scale;
+        first = false;
+    }
+
+    for (idx, item) in items.iter().enumerate() {
+        if !first {
+            if item.separated {
+                x += CANVAS_BAR_SEP_PAD;
+                let sep_r = Rect::new(
+                    x,
+                    bar_rect.y + (bar_rect.height - CANVAS_BAR_SEP_HEIGHT) * 0.5,
+                    1.0,
+                    CANVAS_BAR_SEP_HEIGHT,
+                );
+                ctx.declare(sep_r).fill(c.border).finish();
+                x += 1.0 + CANVAS_BAR_SEP_PAD;
+            } else {
+                x += CANVAS_BAR_GAP;
+            }
+        }
+        first = false;
+
+        let is_icon_tile = item.icon_only || (item.label.is_empty() && item.icon.is_some());
+        let w = (item.measured_width(theme) * scale).max(24.0);
+        let tile_h = if is_icon_tile { bar_rect.height } else { m.control_height.min(bar_rect.height) };
+        let item_rect = Rect::new(x, bar_rect.y + (bar_rect.height - tile_h) * 0.5, w, tile_h);
+        let radius = if is_icon_tile { tile_h * 0.5 } else { m.radius.control.min(tile_h * 0.5) };
+        let state = on_item(ctx, idx, item_rect)
+            .with(Interaction::SELECTED, item.selected)
+            .with(Interaction::DISABLED, !item.enabled);
+        let fill_target = bar_button_fill(theme, item.accent, item.selected, state);
+        let style = theme.button_style(CapyButton::Header, ctx.tone, state);
+        ctx.set_transition_key(hash_key((0x4342_u32, idx)), state);
+        let fill = ctx.transition_fill(fill_target, style.transition);
+        if fill.0[3] > 0.0 || style.focus_ring.is_some() {
+            let mut el = ctx.declare(item_rect).radius(radius);
+            if fill.0[3] > 0.0 {
+                el = el.fill(fill);
+            }
+            el.focus_ring(style.focus_ring).finish();
+        }
+        let fg_base = if item.accent { c.accent_fg } else { c.text };
+        let fg = if item.enabled { fg_base } else { fg_base.with_alpha(DISABLED_BAR_ALPHA) };
+        if is_icon_tile {
+            if let Some(icon) = item.icon {
+                ctx.declare(item_rect).icon(icon, fg, Some(m.icon.md)).finish();
+            }
+            if item.has_menu {
+                let b = m.icon_variant_badge;
+                let badge = Rect::new(item_rect.max_x() - b - 4.0, item_rect.max_y() - b - 4.0, b, b);
+                ctx.declare(badge)
+                    .icon("layer-tool-group-symbolic", fg.with_alpha(fg.0[3] * 0.7), Some(b))
+                    .finish();
+            }
+        } else {
+            let mut cx = item_rect.x + CANVAS_BAR_TEXT_PAD_X;
+            if let Some(icon) = item.icon {
+                let ir = Rect::new(cx, item_rect.y + (item_rect.height - m.icon.md) * 0.5, m.icon.md, m.icon.md);
+                ctx.declare(ir).icon(icon, fg, Some(m.icon.md)).finish();
+                cx = ir.max_x() + m.spacing.md;
+            }
+            let menu_reserve = if item.has_menu { m.icon.chevron + m.spacing.sm } else { 0.0 };
+            let text_w = (item_rect.max_x() - CANVAS_BAR_TEXT_PAD_X - menu_reserve - cx).max(8.0);
+            let th = m.typography.label.line_height;
+            let align = if item.icon.is_none() && !item.has_menu { TextAlign::Center } else { TextAlign::Start };
+            ctx.declare(Rect::new(cx, item_rect.y + (item_rect.height - th) * 0.5, text_w, th))
+                .text(item.label, m.typography.label, fg, align)
+                .text_truncate(TextTruncate::Ellipsis)
+                .max_lines(Some(1))
+                .finish();
+            if item.has_menu {
+                let cr = Rect::new(
+                    item_rect.max_x() - CANVAS_BAR_TEXT_PAD_X - m.icon.chevron,
+                    item_rect.y + (item_rect.height - m.icon.chevron) * 0.5,
+                    m.icon.chevron,
+                    m.icon.chevron,
+                );
+                ctx.declare(cr).icon(m.icons.dropdown_arrow, fg, Some(m.icon.chevron)).finish();
+            }
+        }
+        x += w;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NoticeActionSpec<'a> {
+    pub label: &'a str,
+    pub accent: bool,
+    pub enabled: bool,
+}
+
+fn measure_notice_action_width(theme: &CapyTheme, label: &str) -> f32 {
+    let w = measure_text_style(label, theme.metrics.typography.label, None, Some(1))[0];
+    (w + CANVAS_BAR_TEXT_PAD_X * 2.0).max(44.0).ceil()
+}
+
+pub struct NoticeLayout {
+    pub rect: Rect,
+    pub text_rect: Rect,
+    pub action_rects: Vec<Rect>,
+    pub max_lines: u32,
+}
+
+pub fn layout_canvas_notice(
+    theme: &CapyTheme,
+    text: &str,
+    actions: &[NoticeActionSpec<'_>],
+    placement: NoticePlacement,
+) -> NoticeLayout {
+    let m = &theme.metrics;
+    let max_w = placement.max_width.max(120.0);
+    let content_max_w = (max_w - NOTICE_PAD_X * 2.0).max(48.0);
+    let action_widths: Vec<f32> = actions.iter().map(|a| measure_notice_action_width(theme, a.label)).collect();
+    let actions_w = if action_widths.is_empty() {
+        0.0
+    } else {
+        action_widths.iter().sum::<f32>() + NOTICE_ACTION_GAP * (action_widths.len() - 1) as f32
+    };
+    let single_text = measure_text_style(text, m.typography.body, None, Some(1));
+    let beside = placement.actions_beside(single_text[0], content_max_w, actions_w, NOTICE_ROW_GAP);
+    let btn_h = m.control_height;
+
+    if beside {
+        let text_w = single_text[0].min((content_max_w - if actions_w > 0.0 { actions_w + NOTICE_ROW_GAP } else { 0.0 }).max(32.0));
+        let inner_w = text_w + if actions_w > 0.0 { NOTICE_ROW_GAP + actions_w } else { 0.0 };
+        let w = (inner_w + NOTICE_PAD_X * 2.0).min(max_w).ceil();
+        let text_h = single_text[1].max(m.typography.body.line_height);
+        let h = (text_h.max(if actions_w > 0.0 { btn_h } else { 0.0 }) + NOTICE_PAD_Y * 2.0)
+            .max(CANVAS_BAR_HEIGHT)
+            .ceil();
+        let rect = Rect::new((placement.x - w * 0.5).round(), (placement.y - h).round(), w, h);
+        let text_rect = Rect::new(rect.x + NOTICE_PAD_X, rect.y + (rect.height - text_h) * 0.5, text_w, text_h);
+        let mut ax = rect.max_x() - NOTICE_PAD_X - actions_w;
+        let ay = rect.y + (rect.height - btn_h) * 0.5;
+        let mut action_rects = Vec::with_capacity(action_widths.len());
+        for bw in action_widths {
+            action_rects.push(Rect::new(ax, ay, bw, btn_h));
+            ax += bw + NOTICE_ACTION_GAP;
+        }
+        NoticeLayout { rect, text_rect, action_rects, max_lines: 1 }
+    } else {
+        let wrapped = measure_text_style(text, m.typography.body, Some(content_max_w), Some(6));
+        let text_w = wrapped[0].min(content_max_w).max(32.0);
+        let text_h = wrapped[1].max(m.typography.body.line_height);
+        let inner_w = text_w.max(actions_w).min(content_max_w);
+        let w = (inner_w + NOTICE_PAD_X * 2.0).min(max_w).ceil();
+        let actions_row_h = if actions_w > 0.0 { NOTICE_ROW_GAP + btn_h } else { 0.0 };
+        let h = (NOTICE_PAD_Y * 2.0 + text_h + actions_row_h).max(CANVAS_BAR_HEIGHT).ceil();
+        let rect = Rect::new((placement.x - w * 0.5).round(), (placement.y - h).round(), w, h);
+        let text_rect = Rect::new(rect.x + NOTICE_PAD_X, rect.y + NOTICE_PAD_Y, (rect.width - NOTICE_PAD_X * 2.0).max(32.0), text_h);
+        let ay = text_rect.max_y() + NOTICE_ROW_GAP;
+        let scale = if actions_w > (rect.width - NOTICE_PAD_X * 2.0) && actions_w > 1.0 {
+            ((rect.width - NOTICE_PAD_X * 2.0).max(32.0) / actions_w).min(1.0)
+        } else {
+            1.0
+        };
+        let total_scaled = actions_w * scale;
+        let mut ax = rect.max_x() - NOTICE_PAD_X - total_scaled;
+        let mut action_rects = Vec::with_capacity(action_widths.len());
+        for bw in action_widths {
+            let sw = (bw * scale).max(28.0);
+            action_rects.push(Rect::new(ax, ay, sw, btn_h));
+            ax += sw + NOTICE_ACTION_GAP * scale;
+        }
+        NoticeLayout { rect, text_rect, action_rects, max_lines: 6 }
+    }
+}
+
+fn paint_notice_action_button<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    action: &NoticeActionSpec<'_>,
+    state: Interaction,
+) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let effective = state.with(Interaction::DISABLED, !action.enabled);
+    let fill_target = bar_button_fill(theme, action.accent, false, effective);
+    let style = theme.button_style(CapyButton::Header, ctx.tone, effective);
+    let radius = m.radius.control.min(rect.height * 0.5);
+    if fill_target.0[3] > 0.0 || style.focus_ring.is_some() {
+        let mut el = ctx.declare(rect).radius(radius);
+        if fill_target.0[3] > 0.0 {
+            el = el.fill(fill_target);
+        }
+        el.focus_ring(style.focus_ring).finish();
+    }
+    let fg_base = if action.accent { c.accent_fg } else { c.text };
+    let fg = if action.enabled { fg_base } else { fg_base.with_alpha(DISABLED_BAR_ALPHA) };
+    let th = m.typography.label.line_height;
+    ctx.declare(Rect::new(
+        rect.x + CANVAS_BAR_TEXT_PAD_X * 0.5,
+        rect.y + (rect.height - th) * 0.5,
+        (rect.width - CANVAS_BAR_TEXT_PAD_X).max(8.0),
+        th,
+    ))
+    .text(action.label, m.typography.label, fg, TextAlign::Center)
+    .text_truncate(TextTruncate::Ellipsis)
+    .max_lines(Some(1))
+    .finish();
+}
+
+pub fn paint_canvas_notice<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    text: &str,
+    actions: &[NoticeActionSpec<'_>],
+    placement: NoticePlacement,
+    glass: GlassState,
+    mut on_action: impl FnMut(&mut PaintCtx<'_, T, O>, usize, Rect) -> Interaction,
+) -> Rect {
+    let layout = layout_canvas_notice(theme, text, actions, placement);
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let panel_style = theme.surface_style(CapySurface::Panel, ctx.tone);
+    ctx.glass_surface(
+        layout.rect,
+        Radii::uniform(m.radius.surface),
+        ShapeKind::Squircle,
+        panel_style,
+        glass.mode,
+        glass.include_in_backdrops,
+    );
+    ctx.record_damage(layout.rect);
+    ctx.declare(layout.text_rect)
+        .text(text, m.typography.body, c.text, TextAlign::Start)
+        .max_lines(Some(layout.max_lines))
+        .finish();
+    for (idx, (action, &btn_rect)) in actions.iter().zip(&layout.action_rects).enumerate() {
+        let state = on_action(ctx, idx, btn_rect);
+        paint_notice_action_button(ctx, theme, btn_rect, action, state);
+    }
+    layout.rect
+}
+
+pub fn paint_host_error_banner<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    message: &str,
+    restart_label: &str,
+    placement: NoticePlacement,
+    glass: GlassState,
+    mut on_restart: impl FnMut(&mut PaintCtx<'_, T, O>, Rect) -> Interaction,
+) -> (Rect, Rect) {
+    let action = NoticeActionSpec { label: restart_label, accent: true, enabled: true };
+    let layout = layout_canvas_notice(theme, message, &[action], placement);
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let mut panel_style = theme.surface_style(CapySurface::Panel, ctx.tone);
+    panel_style.border = Border::new(c.error.with_alpha(0.45), m.border.standard);
+    ctx.glass_surface(
+        layout.rect,
+        Radii::uniform(m.radius.surface),
+        ShapeKind::Squircle,
+        panel_style,
+        glass.mode,
+        glass.include_in_backdrops,
+    );
+    ctx.declare(layout.rect)
+        .radius(m.radius.surface)
+        .fill(c.destructive_fill)
+        .finish();
+    ctx.record_damage(layout.rect);
+    ctx.declare(layout.text_rect)
+        .text(message, m.typography.body, c.text, TextAlign::Start)
+        .max_lines(Some(layout.max_lines))
+        .finish();
+    let restart_rect = layout.action_rects[0];
+    let state = on_restart(ctx, restart_rect);
+    paint_notice_action_button(ctx, theme, restart_rect, &action, state);
+    (layout.rect, restart_rect)
+}
+
+pub const fn pointer_cursor(enabled: bool) -> CursorIcon {
+    if enabled { CursorIcon::Pointer } else { CursorIcon::Default }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ctk::{Component, Components, SceneAssembly};
+    use ctk_scene::{DrawCmd, GlassMode, TransformTree};
+
+    fn glass() -> GlassState {
+        GlassState::new(GlassMode::StillContentBlur, false)
+    }
+
+    struct PaintHarness<F>(Option<F>);
+
+    impl<F: FnOnce(&mut PaintCtx<'_, (), u8>)> Component for PaintHarness<F> {
+        type Key = u8;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        type Target = ();
+        type Msg = ();
+
+        fn key(&self) -> u8 { 1 }
+        fn fingerprint(&self, _: &()) -> u64 { 1 }
+        fn build(&mut self, _: &(), out: &mut PaintCtx<'_, (), u8>) {
+            if let Some(f) = self.0.take() {
+                f(out);
+            }
+        }
+    }
+
+    fn capture_cmds(viewport: [f32; 2], f: impl FnOnce(&mut PaintCtx<'_, (), u8>)) -> Vec<DrawCmd> {
+        let mut comps = Components::new();
+        let mut f = Some(f);
+        comps.sync_order(&[1u8], |_| PaintHarness(f.take()));
+        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);
+        let mut target = assembly.splice_target();
+        comps.build_scene(&(), viewport, 1.0, &mut target);
+        assembly.list.commands
+    }
+
+    #[test]
+    fn zen_button_uses_neutral_chip_and_capy_icon_size_in_normal_and_zen_modes() {
+        let theme = CapyTheme::dark_default();
+        let rect = Rect::new(6.0, 6.0, 36.0, 36.0);
+        let rest = capture_cmds([800.0, 600.0], |ctx| {
+            paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, Interaction::default(), glass());
+        });
+        let zen_selected = capture_cmds([800.0, 600.0], |ctx| {
+            paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, Interaction::SELECTED, glass());
+        });
+        assert_eq!(rest.len(), 2);
+        assert_eq!(zen_selected.len(), 2);
+        let has_accent_quad = zen_selected.iter().any(|c| match c {
+            DrawCmd::QuadSdf { fill, .. } => *fill == theme.palette.accent.0,
+            _ => false,
+        });
+        assert!(!has_accent_quad);
+        let icon_w = rest.iter().find_map(|c| match c {
+            DrawCmd::Icon { rect, .. } => Some(rect.width),
+            _ => None,
+        });
+        assert_eq!(icon_w, Some(31.0));
+    }
+
+    #[test]
+    fn document_tabs_paint_single_weight600_and_multi_with_idle_dividers_close_and_drag_offset() {
+        let theme = CapyTheme::dark_default();
+        let rect = Rect::new(100.0, 6.0, 600.0, 36.0);
+        let single_tab = [DocumentTabEntry { title: "Sketch", active: true, modified: true, width: 1920, height: 1080 }];
+        let single_cmds = capture_cmds([1000.0, 600.0], |ctx| {
+            paint_document_tabs(
+                ctx,
+                &theme,
+                &DocumentTabsSpec { rect, tabs: &single_tab, compact: false, fallback_title: "Untitled", drag: None },
+                |_, _, _, _| (Interaction::default(), Interaction::default()),
+            );
+        });
+        assert!(single_cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::TextRun(run) if run.text.as_ref() == "• Sketch · 1920 × 1080" && (run.font_weight - 600.0).abs() < 1.0
+        )));
+
+        let multi = [
+            DocumentTabEntry { title: "One", active: true, modified: false, width: 800, height: 600 },
+            DocumentTabEntry { title: "Two", active: false, modified: false, width: 800, height: 600 },
+            DocumentTabEntry { title: "Three", active: false, modified: true, width: 800, height: 600 },
+        ];
+        let mut close_count = 0usize;
+        let multi_cmds = capture_cmds([1000.0, 600.0], |ctx| {
+            paint_document_tabs(
+                ctx,
+                &theme,
+                &DocumentTabsSpec { rect, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None },
+                |_, _, _, close_r| {
+                    if close_r.is_some() {
+                        close_count += 1;
+                    }
+                    (Interaction::default(), Interaction::default())
+                },
+            );
+        });
+        assert_eq!(close_count, 3);
+        let dividers = multi_cmds.iter().filter(|c| matches!(
+            c,
+            DrawCmd::QuadSdf { rect: r, .. } if (r.width - 1.0).abs() < 0.01 && (r.height - 36.0 * 0.8).abs() < 0.5
+        )).count();
+        assert_eq!(dividers, 1);
+
+        let hovered_cmds = capture_cmds([1000.0, 600.0], |ctx| {
+            paint_document_tabs(
+                ctx,
+                &theme,
+                &DocumentTabsSpec { rect, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None },
+                |_, idx, _, _| {
+                    let st = if idx == 1 { Interaction::HOVER } else { Interaction::default() };
+                    (st, Interaction::default())
+                },
+            );
+        });
+        let hovered_dividers = hovered_cmds.iter().filter(|c| matches!(
+            c,
+            DrawCmd::QuadSdf { rect: r, .. } if (r.width - 1.0).abs() < 0.01
+        )).count();
+        assert_eq!(hovered_dividers, 0);
+    }
+
+    #[test]
+    fn battery_glyph_and_clock_render_tabular_nums_and_charging_bolt() {
+        let theme = CapyTheme::dark_default();
+        let clock_cmds = capture_cmds([800.0, 600.0], |ctx| {
+            paint_header_clock(ctx, &theme, Rect::new(0.0, 0.0, 64.0, 36.0), "14:25");
+        });
+        assert!(clock_cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::TextRun(run) if run.text.as_ref() == "14:25" && run.tabular_nums
+        )));
+
+        let bat_cmds = capture_cmds([800.0, 600.0], |ctx| {
+            paint_battery_glyph(
+                ctx,
+                &theme,
+                Rect::new(0.0, 0.0, 36.0, 36.0),
+                Battery { percent: 82, charging: true, low: false },
+                20.0,
+            );
+        });
+        assert!(bat_cmds.iter().any(|c| matches!(c, DrawCmd::Polyline { closed: true, .. })));
+        assert!(bat_cmds.iter().any(|c| matches!(
+            c,
+            DrawCmd::TextRun(run) if run.text.as_ref() == "82" && run.tabular_nums
+        )));
+    }
+
+    #[test]
+    fn canvas_action_bar_and_stacked_notices_render_glass_tiles_separators_and_actions() {
+        let theme = CapyTheme::dark_default();
+        let items = [
+            CanvasBarControlSpec {
+                label: "Flip",
+                icon: Some("flip-horizontal"),
+                icon_only: true,
+                separated: false,
+                accent: false,
+                selected: true,
+                enabled: true,
+                has_menu: false,
+            },
+            CanvasBarControlSpec {
+                label: "Apply",
+                icon: None,
+                icon_only: false,
+                separated: true,
+                accent: true,
+                selected: false,
+                enabled: true,
+                has_menu: false,
+            },
+        ];
+        let size = measure_canvas_action_bar(&theme, Some("Transform"), &items);
+        assert_eq!(size[1], 36.0);
+        assert!(size[0] > 100.0);
+        let bar_rect = Rect::new(200.0, 500.0, size[0], size[1]);
+        let mut notice_r = Rect::ZERO;
+        let mut err_r = Rect::ZERO;
+        let mut restart_r = Rect::ZERO;
+        let cmds = capture_cmds([1000.0, 600.0], |ctx| {
+            paint_canvas_action_bar(
+                ctx,
+                &theme,
+                bar_rect,
+                Some("Transform"),
+                &items,
+                glass(),
+                |_, _, _| Interaction::default(),
+            );
+            let base_p = NoticePlacement::resolve(
+                [1000.0, 600.0],
+                layer_ui::Bounds { x: 0.0, y: 48.0, width: 1000.0, height: 552.0 },
+                layer_ui::Bounds::default(),
+            )
+            .above(Some(layer_ui::Bounds { x: bar_rect.x, y: bar_rect.y, width: bar_rect.width, height: bar_rect.height }));
+            let actions = [NoticeActionSpec { label: "New Paint Layer", accent: true, enabled: true }];
+            notice_r = paint_canvas_notice(
+                ctx,
+                &theme,
+                "Layer is locked",
+                &actions,
+                base_p,
+                glass(),
+                |_, _, _| Interaction::HOVER,
+            );
+            let err_p = base_p.above_notice(Some(crate::rect_to_bounds(notice_r)));
+            (err_r, restart_r) = paint_host_error_banner(
+                ctx,
+                &theme,
+                "GPU device lost",
+                "Restart Canvas",
+                err_p,
+                glass(),
+                |_, _| Interaction::default(),
+            );
+        });
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "flip-horizontal")));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect: r, .. } if (r.width - 1.0).abs() < 0.01)));
+        assert!(notice_r.max_y() <= bar_rect.y - NoticePlacement::MARGIN + 1.0);
+        assert!(err_r.max_y() <= notice_r.y - NoticePlacement::MARGIN + 1.0);
+        assert!(!restart_r.is_empty());
+    }
+}

@@ -313,7 +313,7 @@ pub trait SeparatorCatalog {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MenuStyle {
-    pub surface_fill: Color, pub surface_border: Border, pub surface_radius: f32,
+    pub surface_fill: Color, pub surface_border: Border, pub surface_shadow: Shadow, pub surface_radius: f32,
     pub pad_x: f32, pub pad_y: f32, pub row_height: f32, pub separator_height: f32, pub separator_color: Color,
     pub min_width: f32, pub max_width: f32, pub item_radius: f32, pub item_fill: Color,
     pub text_color: Color, pub shortcut_color: Color, pub icon_color: Color, pub check_color: Color,

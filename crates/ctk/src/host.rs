@@ -593,7 +593,7 @@ pub fn cancel_active_capture<C, S, PK, PM, G>(
     make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
 ) where
     C: Component,
-    C::Target: Clone + PartialEq,
+    C::Target: Clone + PartialEq + Hash,
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
@@ -622,7 +622,7 @@ pub fn open_menu_popup<C, S, PK, PM, G>(
 ) -> bool
 where
     C: Component,
-    C::Target: Clone + PartialEq,
+    C::Target: Clone + PartialEq + Hash,
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
@@ -655,7 +655,7 @@ pub fn close_menu_popup<C, S, PK, PM, G>(
 ) -> bool
 where
     C: Component,
-    C::Target: Clone + PartialEq,
+    C::Target: Clone + PartialEq + Hash,
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
@@ -699,7 +699,7 @@ pub fn popup_pointer_click<C, S, PK, PM, G>(
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
-    C::Target: Clone + PartialEq,
+    C::Target: Clone + PartialEq + Hash,
     G: Copy + Eq + Hash,
     PM: Clone,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
@@ -735,7 +735,7 @@ pub fn dispatch_timers<C, S, PK, PM, G>(
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
-    C::Target: Clone + PartialEq,
+    C::Target: Clone + PartialEq + Hash,
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
@@ -772,7 +772,7 @@ pub fn dispatch_secondary_click<C, S, PK, PM, G>(
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
-    C::Target: Clone + PartialEq,
+    C::Target: Clone + PartialEq + Hash,
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
@@ -827,7 +827,7 @@ pub fn dispatch_pointer_event<C, S, PK, PM, G>(
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
-    C::Target: Clone + PartialEq,
+    C::Target: Clone + PartialEq + Hash,
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
@@ -850,6 +850,9 @@ where
         }
         hit_for_down = hit;
     }
+    let is_touch = event.source.is_touch();
+    let prev_pressed = components.pressed().cloned();
+    let prev_hovered = components.hovered().cloned();
     let (prev_wc, prev_cursor, hit_for_event) = {
         let shell = state.as_mut();
         (
@@ -868,9 +871,20 @@ where
         let mut ctx = make_ctx(state, scrolls);
         components.route_pointer_with_hit_tracked(&mut ctx, event, hit_for_event)
     };
+    let next_pressed = components.pressed();
+    let next_hovered = components.hovered();
+    let pressed_changed = prev_pressed.as_ref() != next_pressed;
+    let hovered_changed = prev_hovered.as_ref() != next_hovered;
+    let interaction_rebuild = !is_touch
+        && ((pressed_changed
+            && (prev_pressed.as_ref().is_some_and(|(k, t)| components.target_uses_interaction(k, t))
+                || next_pressed.is_some_and(|(k, t)| components.target_uses_interaction(k, t))))
+            || (hovered_changed
+                && (prev_hovered.as_ref().is_some_and(|(k, t)| components.target_uses_interaction(k, t))
+                    || next_hovered.is_some_and(|(k, t)| components.target_uses_interaction(k, t)))));
     let shell = state.as_mut();
     shell.apply_capture_transition(transition, down_cursor, &mut out);
-    if shell.window_control_states(components) != prev_wc {
+    if shell.window_control_states(components) != prev_wc || interaction_rebuild {
         out.needs_rebuild = true;
         shell.epochs.bump_interaction();
     }
@@ -890,7 +904,7 @@ pub fn dispatch_leave<C, S, PK, PM, G>(
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
-    C::Target: Clone + PartialEq,
+    C::Target: Clone + PartialEq + Hash,
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {

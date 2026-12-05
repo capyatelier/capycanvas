@@ -402,7 +402,7 @@ impl<C: Copy, T, O: Copy> ActionBar<'_, C, T, O> {
         if self.items.is_empty() { return None; }
         let base = theme.action_bar_style(self.class_standard, ctx.tone, Interaction::NONE);
         let widths: Vec<f32> = self.items.iter()
-            .map(|b| (b.display.chars().count() as f32 * 7.2 + 20.0).clamp(36.0, 148.0))
+            .map(|b| (ctx.measure_text(b.display.as_str(), base.text, None).width + 20.0).clamp(36.0, 148.0))
             .collect();
         let raw_sum = widths.iter().sum::<f32>().max(1.0);
         let gap_sum = 6.0 * widths.len().saturating_sub(1) as f32;
@@ -553,5 +553,56 @@ mod tests {
         assert_eq!(search.sync(false, None, ""), Some(false));
         assert!(search.query.is_empty());
         assert_eq!(search.sync(false, None, ""), None);
+    }
+
+    #[test]
+    fn action_bar_measures_label_widths_instead_of_char_count() {
+        use std::cell::RefCell;
+        use crate::style::CachedTextMeasurer;
+        let theme = DefaultTheme::dark();
+        let mut cached = CachedTextMeasurer::new();
+        cached.fonts().wait_until_ready();
+        cached.sync_fonts();
+        let measurer = RefCell::new(cached);
+        let mut out: SubtreeBuilder<u32, u8> =
+            SubtreeBuilder::new([800.0, 600.0], 1.0, true, InteractionSnapshot::empty());
+        let rect = ActionBar {
+            class_standard: DefaultActionBarClass::Standard,
+            class_accent: DefaultActionBarClass::Accent,
+            items: vec![
+                ActionBarItem {
+                    author_id: "narrow".into(),
+                    label: "OK".into(),
+                    display: "OK".into(),
+                    target: 1,
+                    enabled: true,
+                    accent: false,
+                    checkable: false,
+                    selected: false,
+                },
+                ActionBarItem {
+                    author_id: "wide".into(),
+                    label: "Apply Transform".into(),
+                    display: "Apply Transform".into(),
+                    target: 2,
+                    enabled: true,
+                    accent: false,
+                    checkable: false,
+                    selected: false,
+                },
+            ],
+            viewport: [800.0, 600.0],
+            parent_id: NodeId(1),
+            bar_id: NodeId(20),
+            item_base: 200,
+            bar_author_id: "bar",
+            bar_label: "Actions",
+            owner: 7,
+        }
+        .paint(&mut PaintCtx::from_builder(&mut out).with_measurer(&measurer), &theme);
+        assert!(rect.is_some());
+        let hits: Vec<Rect> = out.hits.iter().map(|(r, _)| *r).collect();
+        assert_eq!(hits.len(), 2);
+        assert!(hits[1].width > hits[0].width);
     }
 }

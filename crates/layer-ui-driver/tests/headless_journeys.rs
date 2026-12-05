@@ -1351,25 +1351,31 @@ fn auto_select_drives_background_region_cache_frames_while_idle() {
 
 #[test]
 fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
-    let mean_luma = |extent: [u32; 2], bgra: &[u8], rect: [f32; 4]| -> f32 {
+    let luma_stats = |extent: [u32; 2], bgra: &[u8], rect: [f32; 4]| -> (f32, f32, f32) {
         let x0 = (rect[0].floor().max(0.0) as u32).min(extent[0]);
         let y0 = (rect[1].floor().max(0.0) as u32).min(extent[1]);
         let x1 = ((rect[0] + rect[2]).ceil().max(0.0) as u32).min(extent[0]);
         let y1 = ((rect[1] + rect[3]).ceil().max(0.0) as u32).min(extent[1]);
-        let (mut sum, mut count) = (0.0f64, 0u64);
+        let (mut sum, mut count, mut min_l, mut max_l) = (0.0f64, 0u64, f32::INFINITY, f32::NEG_INFINITY);
         for y in y0..y1 {
             for x in x0..x1 {
                 let idx = ((y * extent[0] + x) * 4) as usize;
                 if bgra[idx + 3] > 20 {
-                    sum += 0.114 * f64::from(bgra[idx])
+                    let l = (0.114 * f64::from(bgra[idx])
                         + 0.587 * f64::from(bgra[idx + 1])
-                        + 0.299 * f64::from(bgra[idx + 2]);
+                        + 0.299 * f64::from(bgra[idx + 2])) as f32;
+                    sum += f64::from(l);
+                    min_l = min_l.min(l);
+                    max_l = max_l.max(l);
                     count += 1;
                 }
             }
         }
         assert!(count > 0, "empty opaque region for {rect:?}");
-        (sum / count as f64) as f32
+        ((sum / count as f64) as f32, min_l, max_l)
+    };
+    let mean_luma = |extent: [u32; 2], bgra: &[u8], rect: [f32; 4]| -> f32 {
+        luma_stats(extent, bgra, rect).0
     };
 
     let headless = HeadlessApp::launch(
@@ -1405,10 +1411,10 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
     let panel_rect = headless.app().target_rect(TargetQuery::LayersList).expect("LayersList rect");
 
     let (ext, bgra_light) = headless.readback_main_bgra8().expect("light readback");
-    let light_header = mean_luma(ext, &bgra_light, header_rect);
+    let (light_header, light_header_min, _) = luma_stats(ext, &bgra_light, header_rect);
     let light_left = mean_luma(ext, &bgra_light, left_panel_rect);
     let light_panel = mean_luma(ext, &bgra_light, panel_rect);
-    assert!(light_header < 90.0, "expected dark header ink in light theme, got luma {light_header} (panel={light_panel})");
+    assert!(light_header > 105.0 && light_header_min < 85.0, "expected light header chip with dark ink in light theme, got mean={light_header} min={light_header_min} (panel={light_panel})");
     assert!(light_left > 140.0, "expected light left panel, got luma {light_left}");
     assert!(light_panel > 160.0, "expected light panel, got luma {light_panel} (header={light_header})");
 
@@ -1436,10 +1442,10 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
     present_one(&headless);
 
     let (ext, bgra_dark) = headless.readback_main_bgra8().expect("dark readback");
-    let dark_header = mean_luma(ext, &bgra_dark, header_rect);
+    let (dark_header, _, dark_header_max) = luma_stats(ext, &bgra_dark, header_rect);
     let dark_left = mean_luma(ext, &bgra_dark, left_panel_rect);
     let dark_panel = mean_luma(ext, &bgra_dark, panel_rect);
-    assert!(dark_header > 150.0, "expected light header ink in dark theme after coalesced switch, got luma {dark_header} (panel={dark_panel})");
+    assert!(dark_header < 75.0 && dark_header_max > 170.0, "expected dark header chip with light ink in dark theme after coalesced switch, got mean={dark_header} max={dark_header_max} (panel={dark_panel})");
     assert!(dark_left < 95.0, "expected dark left panel after coalesced theme switch, got luma {dark_left}");
     assert!(dark_panel < 90.0, "expected dark panel after coalesced theme switch, got luma {dark_panel} (header={dark_header})");
 
@@ -1456,10 +1462,10 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
     present_one(&headless);
 
     let (ext, bgra_back_light) = headless.readback_main_bgra8().expect("back-to-light readback");
-    let back_header = mean_luma(ext, &bgra_back_light, header_rect);
+    let (back_header, back_header_min, _) = luma_stats(ext, &bgra_back_light, header_rect);
     let back_left = mean_luma(ext, &bgra_back_light, left_panel_rect);
     let back_panel = mean_luma(ext, &bgra_back_light, panel_rect);
-    assert!(back_header < 90.0, "expected dark header ink after coalesced return to light, got luma {back_header} (panel={back_panel})");
+    assert!(back_header > 105.0 && back_header_min < 85.0, "expected light header chip with dark ink after coalesced return to light, got mean={back_header} min={back_header_min} (panel={back_panel})");
     assert!(back_left > 140.0, "expected light left panel after coalesced return to light, got luma {back_left}");
     assert!(back_panel > 160.0, "expected light panel after coalesced return to light, got luma {back_panel} (header={back_header})");
 

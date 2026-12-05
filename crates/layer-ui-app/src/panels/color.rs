@@ -1,53 +1,64 @@
 use accesskit::{Action, Node, Role};
 use ctk::a11y::ak_rect;
-use ctk::{DoubleClickTracker, PointerPhase, TypeStyle, Update};
-use ctk_scene::{Color, CursorIcon, Rect, TextAlign};
+use ctk::{DoubleClickTracker, Interaction, PointerPhase, Update, hash_key};
+use ctk_scene::{CursorIcon, Rect};
 use layer_core::color::RgbSpace;
 use layer_ui::{
-    ColorAction, ColorPanelLayout, ColorShape, ColorSlot, ColorWheelGeometry, ColorWheelPart,
-    ContactPhase, HdrIntensityArc, MessageId, Panel, PanelScrollMeasurement, UiAction,
-    okhsv_hue_parameters,
+    ColorAction, ColorLibrary, ColorPanelLayout, ColorReadout, ColorShape, ColorSlot,
+    ColorWheelGeometry, ColorWheelPart, ContactPhase, HdrIntensityArc, MessageId, Panel,
+    PanelScrollMeasurement, UiAction, okhsv_hue_parameters,
 };
 use layer_ui_kit::components::charts::{
-    paint_color_marker, paint_color_wheel_cmd, paint_hdr_arc_cmd, paint_hdr_swatch_ring,
-    paint_hdr_zero_tick,
+    HdrSwatchTileSpec, SWATCH_BG_HALO, SWATCH_FG_HALO, hdr_headroom, paint_color_edit_strip,
+    paint_color_hdr_arc_overlay, paint_color_readout, paint_color_shape_button,
+    paint_color_utility_button, paint_color_wheel_cmd, paint_color_wheel_markers,
+    paint_hdr_swatch_tile, readout_concave_contains,
 };
-use layer_ui_kit::components::controls::{TextRole, paint_circle_icon_button, paint_text_styled};
 use layer_ui_kit::metrics::color::*;
-use layer_ui_kit::metrics::panel::MIN_BODY_EXTENT;
 
 use crate::a11y::{COLOR_WHEEL_NODE_ID, HDR_ARC_NODE_ID};
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
     AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, PanelPart,
-    handle_action_button_pointer, linear_srgb_from_rgb_color,
+    handle_action_button_pointer, linear_srgb_from_rgb_color, rgb_hex,
 };
 
-const POLICY_HDR_EV_MIN: f64 = -4.0; const POLICY_HDR_EV_MAX: f64 = 4.0;
-const POLICY_HDR_EV_STEP: f64 = 0.1; const POLICY_HDR_RANGE_EPSILON: f32 = 0.0001;
+const POLICY_HDR_EV_MIN: f64 = -4.0;
+const POLICY_HDR_EV_MAX: f64 = 4.0;
+const POLICY_HDR_EV_STEP: f64 = 0.1;
+const POLICY_EDIT_STRIP_HEIGHT: f32 = 24.0;
+
+fn edit_button_key() -> u64 { hash_key((4u8, 0u64)) }
 
 enum ColorDrag {
     Wheel { wheel_rect: Rect, size: f32, part: ColorWheelPart },
     HdrArc { stage_rect: Rect, size: f32, range: [f32; 2] },
 }
+
 pub struct ColorPanel {
-    drag: Option<ColorDrag>, last_arc_click: DoubleClickTracker, pending_release_seq: Option<u64>,
+    drag: Option<ColorDrag>,
+    last_arc_click: DoubleClickTracker,
+    pending_release_seq: Option<u64>,
+    edit_open: bool,
+    revision: u64,
 }
+
 fn color_contact(phase: ContactPhase) -> AppIntent { AppIntent::Ui(UiAction::ColorContact { phase }) }
 fn color_msg(action: ColorAction) -> AppIntent { AppIntent::Ui(UiAction::Color { action }) }
 fn local_pt(r: Rect, pos: [f32; 2]) -> [f32; 2] { [pos[0] - r.x, pos[1] - r.y] }
 fn color_layout(width: f32, hdr: bool) -> Option<ColorPanelLayout> {
     if hdr { ColorPanelLayout::with_hdr(width) } else { ColorPanelLayout::new(width) }
 }
+
 impl Default for ColorPanel { fn default() -> Self { Self::new() } }
 impl ColorPanel {
     pub fn new() -> Self {
-        Self { drag: None, last_arc_click: DoubleClickTracker::new(), pending_release_seq: None }
+        Self { drag: None, last_arc_click: DoubleClickTracker::new(), pending_release_seq: None, edit_open: false, revision: 0 }
     }
-    pub(crate) fn has_extra_interaction(&self) -> bool {
-        self.drag.is_some() || self.pending_release_seq.is_some()
-    }
+    pub(crate) fn extra_revision(&self) -> u64 { self.revision }
+    pub(crate) fn has_extra_interaction(&self) -> bool { self.drag.is_some() || self.pending_release_seq.is_some() }
+
     fn start_drag(&mut self, drag: ColorDrag, action: ColorAction) -> Update<AppIntent> {
         (self.drag, self.pending_release_seq) = (Some(drag), None);
         Update::intent(color_contact(ContactPhase::Down)).with_intent(color_msg(action)).with_capture()
@@ -61,10 +72,7 @@ impl ColorPanel {
 
 impl PanelModule for ColorPanel {
     fn panel(&self) -> Panel { Panel::Color }
-
-    fn deps(&self) -> PanelDeps {
-        PanelDeps::BRUSH_COLORS.union(PanelDeps::HDR).union(PanelDeps::PROOF)
-    }
+    fn deps(&self) -> PanelDeps { PanelDeps::BRUSH_COLORS.union(PanelDeps::HDR).union(PanelDeps::PROOF) }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         let w = ctx.inner_width.max(MIN_MEASURE_WIDTH);
@@ -74,11 +82,12 @@ impl PanelModule for ColorPanel {
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         if body.width < MIN_BODY_SIZE || body.height < MIN_BODY_SIZE { return; }
-        let m = ctx.theme.metrics;
+        let (m, snapshot) = (ctx.theme.metrics, ctx.snapshot);
         let pad = m.spacing.panel_inset;
+        let colors = &snapshot.brush.colors;
+        let edit_reserve = if self.edit_open && !colors.transparent() { POLICY_EDIT_STRIP_HEIGHT + m.spacing.sm } else { 0.0 };
         let inner_w = (body.width - pad * 2.0).max(MIN_BODY_SIZE);
-        let inner_h = (body.height - pad * 2.0).max(MIN_BODY_SIZE);
-        let snapshot = ctx.snapshot;
+        let inner_h = (body.height - pad * 2.0 - edit_reserve).max(MIN_BODY_SIZE);
         let hdr = snapshot.is_float_document;
         let (size, layout) = if let Some(fit) = ColorPanelLayout::fit(inner_w, Some(inner_h), 0.0, hdr) {
             (fit.size, fit.layout)
@@ -95,195 +104,144 @@ impl PanelModule for ColorPanel {
         let lin = linear_srgb_from_rgb_color;
 
         let wheel_r = at(layout.wheel);
-        let colors = &snapshot.brush.colors;
         let hue = colors.wheel_components()[0];
-        let shape_id = match colors.shape {
-            ColorShape::Circle => 0.0, ColorShape::Square => 1.0, ColorShape::Triangle => 2.0,
-        };
+        let shape_id = match colors.shape { ColorShape::Circle => 0.0, ColorShape::Square => 1.0, ColorShape::Triangle => 2.0 };
         let ok = okhsv_hue_parameters(colors.rgb_space(), hue);
-        let ev = if hdr { colors.hdr_intensity() } else { 0.0 };
-        let gain = if hdr { ev.exp2() } else { 1.0 };
-        let headroom = if !hdr { 0.0 }
-            else if snapshot.preview_sdr { 1.0 }
-            else { snapshot.display_headroom.max(1.0) };
+        let (ev, gain) = if hdr { let e = colors.hdr_intensity(); (e, e.exp2()) } else { (0.0, 1.0) };
+        let headroom = hdr_headroom(hdr, snapshot.preview_sdr, snapshot.display_headroom);
         let rendition = ctx.optimistic_sdr.unwrap_or(snapshot.sdr_rendition);
         let hdr_range = hdr.then(|| HdrIntensityArc::range(ev, colors.hdr_depth()));
 
         let stage_part = PanelPart::ColorWheelStage {
             stage_size: size, wheel_offset: [wheel_r.x - stage_r.x, wheel_r.y - stage_r.y],
-            wheel_size: wheel_r.width, shape: colors.shape, hdr_range,
-            hdr_sensitive: colors.slot != ColorSlot::Transparent,
+            wheel_size: wheel_r.width, shape: colors.shape, hdr_range, hdr_sensitive: !colors.transparent(),
         };
+        let stage_state = ctx.interaction_for(&stage_part, None);
         ctx.push_part_cursor(stage_r, CursorIcon::Crosshair, stage_part);
         if ctx.interactive() {
             let loc = &snapshot.settings.localization;
             ctx.declare(None, COLOR_WHEEL_NODE_ID, || {
-                let mut wheel = Node::new(Role::ColorWell);
-                wheel.set_label(&*loc.text(MessageId::WORKSPACE_CONTROL_COLOR_WHEEL));
-                wheel.set_bounds(ak_rect(wheel_r));
-                wheel.add_action(Action::Focus);
-                wheel
+                let mut w = Node::new(Role::ColorWell);
+                w.set_label(&*loc.text(MessageId::WORKSPACE_CONTROL_COLOR_WHEEL));
+                w.set_bounds(ak_rect(wheel_r));
+                w.add_action(Action::Focus);
+                w
             });
             if hdr_range.is_some() {
                 ctx.declare(None, HDR_ARC_NODE_ID, || {
-                    let mut arc = Node::new(Role::Slider);
-                    arc.set_label(&*loc.text(MessageId::NATIVE_COLOR_INTENSITY_EV));
-                    arc.set_bounds(ak_rect(stage_r));
-                    arc.set_numeric_value(f64::from(ev));
-                    arc.set_min_numeric_value(POLICY_HDR_EV_MIN);
-                    arc.set_max_numeric_value(POLICY_HDR_EV_MAX);
-                    arc.set_numeric_value_step(POLICY_HDR_EV_STEP);
-                    arc.add_action(Action::SetValue);
-                    arc
+                    let mut a = Node::new(Role::Slider);
+                    a.set_label(&*loc.text(MessageId::NATIVE_COLOR_INTENSITY_EV));
+                    a.set_bounds(ak_rect(stage_r));
+                    a.set_numeric_value(f64::from(ev));
+                    a.set_min_numeric_value(POLICY_HDR_EV_MIN);
+                    a.set_max_numeric_value(POLICY_HDR_EV_MAX);
+                    a.set_numeric_value_step(POLICY_HDR_EV_STEP);
+                    a.add_action(Action::SetValue);
+                    a
                 });
             }
         }
 
         paint_color_wheel_cmd(&mut ctx.paint, wheel_r, [
-            hue, shape_id, gain, headroom, ok[0], ok[1], ok[2], ok[3],
-            rendition.exposure, rendition.headroom, 1.0, 0.0,
+            hue, shape_id, gain, headroom, ok[0], ok[1], ok[2], ok[3], rendition.exposure, rendition.headroom, 1.0, 0.0,
         ]);
         ctx.record(ElementKind::CustomDrawing, wheel_r, None);
+        paint_color_wheel_markers(&mut ctx.paint, ctx.theme, wheel_r, colors, hue, lin(colors.definition()), headroom, rendition);
 
-        if let Some(geom) = ColorWheelGeometry::new(wheel_r.width) {
-            let mr = geom.marker_radius();
-            let hp = colors.wheel_hue_marker(&geom, hue);
-            let hs = colors.wheel_hue_color_in(hue, RgbSpace::Srgb);
-            let dec = |v: f32| RgbSpace::Srgb.decode(f64::from(v)) as f32;
-            let h_lin = [dec(hs[0]), dec(hs[1]), dec(hs[2]), 1.0];
-            let h_pos = [wheel_r.x + hp[0], wheel_r.y + hp[1]];
-            paint_color_marker(&mut ctx.paint, ctx.theme, h_pos, mr, h_lin, 0.0, rendition);
-            let fp = colors.wheel_marker(&geom);
-            let mut def_lin = lin(colors.definition());
-            def_lin[3] = 1.0;
-            let f_pos = [wheel_r.x + fp[0], wheel_r.y + fp[1]];
-            paint_color_marker(&mut ctx.paint, ctx.theme, f_pos, mr, def_lin, headroom, rendition);
-        }
-
-        if let Some(range) = hdr_range && let Some(arc) = HdrIntensityArc::new(size) {
-            let base = lin(colors.picker_base());
-            let shift = if headroom > 0.0 && headroom <= 1.0 { rendition.exposure } else { 0.0 };
-            paint_hdr_arc_cmd(&mut ctx.paint, stage_r, [
-                base[0], base[1], base[2], range[0] + shift,
-                range[1] + shift, arc.radius, arc.width, arc.end_angle(),
-                arc.center[0], arc.center[1], headroom, rendition.headroom,
-            ]);
-            let tick = arc.zero_tick(range);
-            let tx = origin_x + (tick[0][0] + tick[1][0]) * 0.5;
-            let ty = origin_y + (tick[0][1] + tick[1][1]) * 0.5;
-            paint_hdr_zero_tick(&mut ctx.paint, ctx.theme, tx, ty);
-            let span = (range[1] - range[0]).max(POLICY_HDR_RANGE_EPSILON);
-            let pt = arc.point(((ev - range[0]) / span).clamp(0.0, 1.0));
-            let g = ev.exp2();
-            let ev_lin = [base[0] * g, base[1] * g, base[2] * g, 1.0];
-            paint_color_marker(
-                &mut ctx.paint, ctx.theme, [origin_x + pt[0], origin_y + pt[1]],
-                arc.marker_radius, ev_lin, headroom, rendition,
-            );
-            let ev_text = format!("{ev:+.2} EV");
-            let lh = m.typography.label.line_height;
-            let cap_y = (origin_y + arc.center[1] + arc.radius + arc.width * 0.5 + HDR_CAPTION_GAP)
-                .min(body.max_y() - lh);
-            let ev_r = Rect::new(body.x + pad, cap_y, inner_w, lh);
-            let sz = layout.intensity_caption.font_size
-                .clamp(HDR_CAPTION_MIN_FONT, m.typography.label.size);
-            let style = TypeStyle { size: sz, line_height: lh, weight: m.typography.body.weight };
-            paint_text_styled(
-                &mut ctx.paint, ev_r, ev_text.as_str(), style,
-                ctx.theme.palette.text, TextAlign::Center, Some(1),
-            );
+        if let Some(range) = hdr_range
+            && let Some((ev_r, ev_text)) = paint_color_hdr_arc_overlay(&mut ctx.paint, ctx.theme, stage_r, body, edit_reserve, range, ev, lin(colors.picker_base()), headroom, rendition)
+        {
             ctx.record(ElementKind::Slider, stage_r, None);
             ctx.record(ElementKind::TextRun, ev_r, Some(ev_text.as_str()));
         }
 
-        let fg = (ColorSlot::Foreground, at(layout.foreground), lin(colors.foreground));
-        let bg = (ColorSlot::Background, at(layout.background), lin(colors.background));
-        let tr = (ColorSlot::Transparent, at(layout.transparent), Color::TRANSPARENT.0);
-        let front_bg = colors.front_swatch() == ColorSlot::Background;
-        let order = if front_bg { [fg, bg, tr] } else { [bg, fg, tr] };
-        for (slot, rect, lin_rgba) in order {
-            let sw_h = if slot == ColorSlot::Transparent { 0.0 } else { headroom };
-            paint_hdr_swatch_ring(
-                &mut ctx.paint, ctx.theme, rect, lin_rgba, sw_h, rendition, colors.slot == slot,
-            );
+        let fg = (ColorSlot::Foreground, at(layout.foreground), Some(lin(colors.foreground)), SWATCH_FG_HALO);
+        let bg = (ColorSlot::Background, at(layout.background), Some(lin(colors.background)), SWATCH_BG_HALO);
+        let tr = (ColorSlot::Transparent, at(layout.transparent), None, SWATCH_BG_HALO);
+        let order = if colors.front_swatch() == ColorSlot::Background { [fg, bg, tr] } else { [bg, fg, tr] };
+        for (slot, rect, lin_rgba, halo) in order {
+            let key = hash_key((1u8, std::mem::discriminant(&slot)));
+            let st = ctx.interaction_for_circle_action(key, None);
+            let spec = HdrSwatchTileSpec::circle(rect, lin_rgba, slot == ColorSlot::Transparent, headroom, rendition, halo, colors.slot == slot, st);
+            paint_hdr_swatch_tile(&mut ctx.paint, ctx.theme, &spec);
             ctx.record(ElementKind::Button, rect, None);
-            let key = ctk::hash_key((1u8, std::mem::discriminant(&slot)));
             ctx.push_circle_action_hit(rect, key, UiAction::Color { action: ColorAction::Select { slot } });
         }
 
-        for (idx, (r, s)) in layout.shapes.into_iter().zip(colors.other_shapes()).enumerate() {
-            paint_color_icon_button(
-                ctx, at(r), ctk::hash_key((2u8, idx)), shape_icon(s), ColorAction::Shape { shape: s },
-            );
+        for (idx, ((r, rot), s)) in layout.shapes.into_iter().zip(layout.shape_rotations).zip(colors.other_shapes()).enumerate() {
+            let (rect, key) = (at(r), hash_key((2u8, idx)));
+            let st = ctx.interaction_for_circle_action(key, None);
+            paint_color_shape_button(&mut ctx.paint, ctx.theme, rect, s, rot, st);
+            ctx.record(ElementKind::Button, rect, None);
+            ctx.push_circle_action_hit(rect, key, UiAction::Color { action: ColorAction::Shape { shape: s } });
         }
-        paint_color_icon_button(
-            ctx, at(layout.swap), ctk::hash_key(3u8), "layer-color-swap-symbolic", ColorAction::Swap,
-        );
-        paint_color_icon_button(
-            ctx, at(layout.edit), ctk::hash_key(4u8), "document-edit-symbolic", ColorAction::ToggleReadout,
-        );
 
-        let v = colors.readout_text();
-        let readout = format!("{} {} {} {}", colors.readout.label(colors.shape), v[0], v[1], v[2]);
-        let text_r = Rect::new(
-            body.x + pad, body.y + m.spacing.sm,
-            inner_w.min(READOUT_MAX_WIDTH), m.typography.body.line_height,
-        );
-        ctx.record(ElementKind::Button, text_r, None);
-        ctx.text(text_r, readout.as_str(), TextRole::TinySecondary, TextAlign::Center);
-        ctx.push_action_hit(text_r, ctk::hash_key(5u8), UiAction::Color { action: ColorAction::ToggleReadout });
+        let (swap_r, swap_k) = (at(layout.swap), hash_key(3u8));
+        let swap_st = ctx.interaction_for_circle_action(swap_k, None);
+        paint_color_utility_button(&mut ctx.paint, ctx.theme, swap_r, "layer-color-swap-symbolic", swap_st);
+        ctx.record(ElementKind::Button, swap_r, None);
+        ctx.push_circle_action_hit(swap_r, swap_k, UiAction::Color { action: ColorAction::Swap });
+
+        let (edit_r, edit_enabled, edit_k) = (at(layout.edit), !colors.transparent(), edit_button_key());
+        let edit_st = if edit_enabled { ctx.interaction_for_action(edit_k, None).with(Interaction::SELECTED, self.edit_open) } else { Interaction::DISABLED };
+        paint_color_utility_button(&mut ctx.paint, ctx.theme, edit_r, "document-edit-symbolic", edit_st);
+        ctx.record(ElementKind::Button, edit_r, None);
+        if edit_enabled { ctx.push_action_hit(edit_r, edit_k, UiAction::Color { action: ColorAction::Swap }); }
+
+        let (readout_r, vals) = (at(layout.readout), colors.readout_text());
+        let oog = colors.readout_out_of_gamut(RgbSpace::Srgb, snapshot.preview_sdr);
+        paint_color_readout(&mut ctx.paint, ctx.theme, readout_r, &vals, colors.readout == ColorReadout::Rgb, oog, stage_state);
+        ctx.record(ElementKind::TextRun, readout_r, Some(vals[0].as_str()));
+
+        if self.edit_open && edit_enabled {
+            let strip_r = Rect::new(body.x + pad, (body.max_y() - pad - POLICY_EDIT_STRIP_HEIGHT).max(stage_r.max_y() + m.spacing.xs), inner_w, POLICY_EDIT_STRIP_HEIGHT);
+            let (hex, detail) = (rgb_hex(colors.definition()), ColorLibrary::color_detail(colors));
+            paint_color_edit_strip(&mut ctx.paint, ctx.theme, strip_r, &hex, &detail);
+            ctx.record(ElementKind::TextRun, strip_r, Some(hex.as_str()));
+        }
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         match event {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => match event.phase {
                 PointerPhase::Down => {
-                    let Some(PanelPart::ColorWheelStage {
-                        stage_size, wheel_offset, wheel_size, shape, hdr_range, hdr_sensitive,
-                    }) = part else {
+                    if let Some(PanelPart::Action { key, .. }) = part && *key == edit_button_key() {
+                        if ctx.snapshot.is_some_and(|s| s.brush.colors.transparent()) { return Update::consumed(); }
+                        self.edit_open = !self.edit_open;
+                        self.revision = self.revision.wrapping_add(1);
+                        return Update::consumed().with_rebuild();
+                    }
+                    let Some(PanelPart::ColorWheelStage { stage_size, wheel_offset, wheel_size, shape, hdr_range, hdr_sensitive }) = part else {
                         return handle_action_button_pointer(event, part);
                     };
-                    let wheel_rect = Rect::new(
-                        hit_rect.x + wheel_offset[0], hit_rect.y + wheel_offset[1],
-                        *wheel_size, *wheel_size,
-                    );
+                    let wheel_rect = Rect::new(hit_rect.x + wheel_offset[0], hit_rect.y + wheel_offset[1], *wheel_size, *wheel_size);
                     let wheel_pt = local_pt(wheel_rect, event.pos);
-                    if let Some(wp) = ColorWheelGeometry::new(*wheel_size)
-                        .and_then(|g| g.hit_shape(wheel_pt, *shape))
-                    {
-                        let drag = ColorDrag::Wheel { wheel_rect, size: *wheel_size, part: wp };
-                        let pick = ColorAction::PickWheel { part: wp, point: wheel_pt, size: *wheel_size };
-                        return self.start_drag(drag, pick);
+                    if let Some(wp) = ColorWheelGeometry::new(*wheel_size).and_then(|g| g.hit_shape(wheel_pt, *shape)) {
+                        return self.start_drag(ColorDrag::Wheel { wheel_rect, size: *wheel_size, part: wp }, ColorAction::PickWheel { part: wp, point: wheel_pt, size: *wheel_size });
                     }
-                    if let Some(range) = *hdr_range && *hdr_sensitive {
-                        let pt = local_pt(hit_rect, event.pos);
-                        let arc = HdrIntensityArc::new(*stage_size).filter(|a| a.contains(pt));
-                        if let Some(arc) = arc {
-                            if self.last_arc_click.record((), event.pos, event.now_ns) {
-                                return Update::intent(color_contact(ContactPhase::Down))
-                                    .with_intent(color_msg(ColorAction::HdrIntensity { stops: 0.0 }))
-                                    .with_intent(color_contact(ContactPhase::Up));
-                            }
-                            let drag = ColorDrag::HdrArc {
-                                stage_rect: hit_rect, size: *stage_size, range,
-                            };
-                            let action = ColorAction::HdrIntensity { stops: arc.value(pt, range) };
-                            return self.start_drag(drag, action);
+                    let stage_pt = local_pt(hit_rect, event.pos);
+                    if let Some(range) = *hdr_range && *hdr_sensitive
+                        && let Some(arc) = HdrIntensityArc::new(*stage_size).filter(|a| a.contains(stage_pt))
+                    {
+                        if self.last_arc_click.record((), event.pos, event.now_ns) {
+                            return Update::intent(color_contact(ContactPhase::Down))
+                                .with_intent(color_msg(ColorAction::HdrIntensity { stops: 0.0 }))
+                                .with_intent(color_contact(ContactPhase::Up));
                         }
+                        return self.start_drag(ColorDrag::HdrArc { stage_rect: hit_rect, size: *stage_size, range }, ColorAction::HdrIntensity { stops: arc.value(stage_pt, range) });
+                    }
+                    if let Some(layout) = color_layout(*stage_size, hdr_range.is_some())
+                        && readout_concave_contains(stage_pt, layout.readout, *wheel_size)
+                    {
+                        return Update::intent(color_msg(ColorAction::ToggleReadout));
                     }
                     Update::consumed()
                 }
                 PointerPhase::Move => match self.drag {
-                    Some(ColorDrag::Wheel { wheel_rect, size, part }) => {
-                        let point = local_pt(wheel_rect, event.pos);
-                        Update::intent(color_msg(ColorAction::PickWheel { part, point, size }))
-                    }
-                    Some(ColorDrag::HdrArc { stage_rect, size, range }) => {
-                        HdrIntensityArc::new(size).map_or_else(Update::consumed, |arc| {
-                            let stops = arc.value(local_pt(stage_rect, event.pos), range);
-                            Update::intent(color_msg(ColorAction::HdrIntensity { stops }))
-                        })
-                    }
+                    Some(ColorDrag::Wheel { wheel_rect, size, part }) => Update::intent(color_msg(ColorAction::PickWheel { part, point: local_pt(wheel_rect, event.pos), size })),
+                    Some(ColorDrag::HdrArc { stage_rect, size, range }) => HdrIntensityArc::new(size).map_or_else(Update::consumed, |arc| {
+                        Update::intent(color_msg(ColorAction::HdrIntensity { stops: arc.value(local_pt(stage_rect, event.pos), range) }))
+                    }),
                     None => Update::ignored(),
                 },
                 PointerPhase::Up => {
@@ -295,9 +253,11 @@ impl PanelModule for ColorPanel {
             },
             PanelEvent::Cancel => self.cancel_interaction(),
             PanelEvent::Reconcile { snapshot, .. } => {
-                if self.pending_release_seq.is_some_and(|seq| snapshot.acked_action_seq >= seq) {
-                    self.pending_release_seq = None;
+                if snapshot.brush.colors.transparent() && self.edit_open {
+                    self.edit_open = false;
+                    self.revision = self.revision.wrapping_add(1);
                 }
+                if self.pending_release_seq.is_some_and(|s| snapshot.acked_action_seq >= s) { self.pending_release_seq = None; }
                 Update::ignored()
             }
             _ => Update::ignored(),
@@ -305,22 +265,24 @@ impl PanelModule for ColorPanel {
     }
 }
 
-fn shape_icon(shape: ColorShape) -> &'static str {
-    match shape {
-        ColorShape::Circle => "layer-color-circle-symbolic",
-        ColorShape::Square => "layer-color-square-symbolic",
-        ColorShape::Triangle => "layer-color-triangle-symbolic",
-    }
-}
+#[cfg(test)]
+mod tests {
+    use ctk::{MountGeneration, MountId, MouseButton, PointerEvent, PointerPhase, UpdateOp, WidgetId};
+    use crate::panels::PanelEventCtx;
+    use super::*;
 
-fn paint_color_icon_button(
-    ctx: &mut PanelContentContext<'_>, r: Rect, key: u64, icon: &'static str, action: ColorAction,
-) {
-    if r.width < MIN_BODY_EXTENT || r.height < MIN_BODY_EXTENT { return; }
-    let ui_action = UiAction::Color { action };
-    let state = ctx.interaction_for_circle_action(key, None);
-    let ir = paint_circle_icon_button(&mut ctx.paint, ctx.theme, r, icon, state);
-    ctx.record(ElementKind::Button, r, None);
-    ctx.record(ElementKind::Icon, ir, Some(icon));
-    ctx.push_circle_action_hit(r, key, ui_action);
+    #[test]
+    fn edit_button_toggles_edit_strip_instead_of_toggle_readout() {
+        let mut panel = ColorPanel::new();
+        let (mut seq, parts, hits, nodes) = (1u64, crate::targets::ScenePartTables::new(), crate::hit::SceneHits::new(), crate::property_nodes::ScenePropertyNodes::default());
+        let mut pctx = PanelEventCtx {
+            panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), snapshot: None,
+            hits: &hits, parts: &parts, scroll_offsets: &[], property_nodes: &nodes, scale: 1.0, next_action_seq: &mut seq,
+        };
+        let part = PanelPart::Action { key: edit_button_key(), action: UiAction::Color { action: ColorAction::Swap } };
+        let ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 10.0], [400.0, 400.0], 0);
+        let upd = panel.event(PanelEvent::Pointer { event: &ev, part: Some(&part), hit_rect: Rect::new(0.0, 0.0, 20.0, 20.0), ctx: &mut pctx });
+        assert!(panel.edit_open);
+        assert!(!upd.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Ui(UiAction::Color { action: ColorAction::ToggleReadout })))));
+    }
 }

@@ -8,6 +8,13 @@ const READOUT_MIN_W: f32 = 36.0;
 const READOUT_MAX_W: f32 = 80.0;
 const LABEL_GAP: f32 = 6.0;
 const MIN_FILL_PX: f32 = 1.5;
+const GTK_ROW_MIN_W: f32 = 156.0;
+const GTK_HEADER_H: f32 = 26.0;
+const GTK_TRACK_LEFT_INSET: f32 = 36.0;
+const GTK_TRACK_RIGHT_INSET: f32 = 76.0;
+const GTK_READOUT_GAP: f32 = 4.0;
+const GTK_READOUT_PAD_X: f32 = 6.0;
+const GTK_TRACK_BAND_H: f32 = 16.0;
 const V_READOUT_MAX_H: f32 = 18.0;
 const V_READOUT_PAD_X: f32 = 2.0;
 const V_READOUT_PAD_Y: f32 = 3.0;
@@ -59,10 +66,40 @@ pub struct LabeledSlider<'a, C> {
 
 impl<C: Copy> LabeledSlider<'_, C> {
     pub fn layout(rect: Rect, style: &SliderStyle) -> LabeledSliderLayout {
+        let (track_h, thumb_d) = (style.track_height, style.thumb_diameter);
+        if thumb_d == 0.0 {
+            let header_h = GTK_HEADER_H.min(rect.height);
+            let wide = rect.width >= GTK_ROW_MIN_W;
+            let readout_col = if wide {
+                GTK_TRACK_RIGHT_INSET
+            } else {
+                (rect.width * 0.42).clamp(READOUT_MIN_W.min(rect.width * 0.5), GTK_TRACK_RIGHT_INSET)
+            };
+            let track_left = if wide { GTK_TRACK_LEFT_INSET } else { 0.0 };
+            let readout_w = (readout_col - GTK_READOUT_GAP).max(READOUT_MIN_W.min(readout_col));
+            let label_h = style.label_text.line_height.min(header_h);
+            let label_w = (rect.width - readout_col - LABEL_GAP).max(12.0);
+            let band_h = GTK_TRACK_BAND_H.min(rect.height);
+            let track_y = rect.max_y() - band_h + (band_h - track_h) * 0.5;
+            return LabeledSliderLayout {
+                label_rect: Rect::new(rect.x, rect.y + (header_h - label_h) * 0.5, label_w, label_h),
+                readout_rect: Rect::new(
+                    rect.max_x() - readout_w,
+                    rect.max_y() - header_h,
+                    readout_w,
+                    header_h,
+                ),
+                track_rect: Rect::new(
+                    rect.x + track_left,
+                    track_y,
+                    (rect.width - track_left - readout_col).max(12.0),
+                    track_h,
+                ),
+            };
+        }
         let label_h = style.label_text.line_height.min(rect.height * 0.48);
         let readout_w = (rect.width * 0.42).clamp(READOUT_MIN_W, READOUT_MAX_W);
         let label_w = (rect.width - readout_w - LABEL_GAP).max(12.0);
-        let (track_h, thumb_d) = (style.track_height, style.thumb_diameter);
         let track_y = rect.y + label_h + ((rect.height - label_h - track_h) * 0.5).max(3.0);
         LabeledSliderLayout {
             label_rect: Rect::new(rect.x, rect.y, label_w, label_h),
@@ -88,11 +125,33 @@ impl<C: Copy> LabeledSlider<'_, C> {
             .text_truncate(TextTruncate::Ellipsis)
             .max_lines(Some(1))
             .finish();
-        ctx.declare(layout.readout_rect)
-            .text(self.readout, style.readout_text, style.readout_color, TextAlign::End)
-            .text_tabular_nums(true)
-            .max_lines(Some(1))
-            .finish();
+        if style.thumb_diameter == 0.0 {
+            if style.bg_fill.0[3] > 0.0 || style.bg_border.width > 0.0 {
+                ctx.declare(layout.readout_rect)
+                    .radii(Radii::uniform(style.control_radius))
+                    .fill(style.bg_fill)
+                    .border(style.bg_border)
+                    .finish();
+            }
+            let rh = style.readout_text.line_height.min(layout.readout_rect.height);
+            let text_r = Rect::new(
+                layout.readout_rect.x + GTK_READOUT_PAD_X,
+                layout.readout_rect.y + (layout.readout_rect.height - rh) * 0.5,
+                (layout.readout_rect.width - GTK_READOUT_PAD_X * 2.0).max(4.0),
+                rh,
+            );
+            ctx.declare(text_r)
+                .text(self.readout, style.readout_text, style.readout_color, TextAlign::End)
+                .text_tabular_nums(true)
+                .max_lines(Some(1))
+                .finish();
+        } else {
+            ctx.declare(layout.readout_rect)
+                .text(self.readout, style.readout_text, style.readout_color, TextAlign::End)
+                .text_tabular_nums(true)
+                .max_lines(Some(1))
+                .finish();
+        }
         let track = layout.track_rect;
         let track_radii = Radii::uniform(track.height * 0.5);
         ctx.declare(track)
@@ -315,5 +374,19 @@ mod tests {
         .paint(&mut ctx, &theme);
         assert!(layout.track_rect.width > 0.0);
         assert!(!builder.list.commands.is_empty());
+    }
+
+    #[test]
+    fn thumbless_labeled_slider_matches_gtk_inset_and_readout_height() {
+        let theme = DefaultTheme::dark();
+        let mut style = theme.slider_style(DefaultSliderClass::Labeled, SurfaceTone::Opaque, Interaction::NONE);
+        style.thumb_diameter = 0.0;
+        style.track_height = 4.0;
+        let rect = Rect::new(94.0, 376.0, 226.0, 36.0);
+        let layout = LabeledSlider::<DefaultSliderClass>::layout(rect, &style);
+        assert_eq!(layout.track_rect.x, 130.0);
+        assert_eq!(layout.track_rect.width, 114.0);
+        assert_eq!(layout.track_rect.height, 4.0);
+        assert_eq!(layout.readout_rect.height, 26.0);
     }
 }

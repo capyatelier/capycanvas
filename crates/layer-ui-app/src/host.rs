@@ -54,10 +54,45 @@ type CapyShell = WindowShell<AppPopupKey, UiAction, GlassSurfaceId, LocalHit, Co
 
 pub(crate) const ZEN_FADE_DURATION_NS: u64 = 180_000_000;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemStatus {
+    pub clock_text: Option<String>,
+    pub battery: Option<layer_ui::Battery>,
+}
+
+pub fn waveform_cache_key(snapshot: &UiSnapshot, dark: bool) -> Option<u64> {
+    let view = &snapshot.histograms.waveform;
+    let data = view.data.as_ref()?;
+    let wf = data.waveform.as_ref()?;
+    let doc_id = snapshot.document.tabs.iter().find(|t| t.active)
+        .or_else(|| snapshot.document.tabs.first())
+        .map_or("", |t| t.id.as_str());
+    let theme = if dark { Theme::Dark } else { Theme::Light };
+    let colors = snapshot.settings.settings
+        .palette(theme, snapshot.settings.platform, None)
+        .histogram_colors()
+        .map(|c| c.0);
+    Some(ctk::hash_key((
+        doc_id,
+        Arc::as_ptr(data) as usize,
+        data.pixels,
+        data.transparent,
+        wf.counts.len(),
+        view.captured_time.map(f32::to_bits),
+        view.channel,
+        view.logarithmic,
+        dark,
+        colors,
+    )) | 1)
+}
+
 #[derive(Debug)]
 pub enum AppOutputOp {
     Ui(UiAction), Proof(ProofAction), Effect(Effect), Window(WindowCommand),
-    SelectDrawingTab(String), CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool),
+    SelectDrawingTab(String), CloseDrawingTab(String),
+    ReorderDrawingTab { id: String, before_id: Option<String> },
+    RestartCanvas,
+    CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool),
 }
 
 #[derive(Debug, Default)]
@@ -102,6 +137,8 @@ pub struct BuiltScene {
     pub need_full_cache: bool, pub need_subsurface_sync: bool,
     pub motion: CompositorMotionState, pub zen_effect: EffectId,
     pub requested_thumbnails: Vec<(u64, u64, bool)>,
+    pub requested_brush_swatches: Vec<u32>,
+    pub requested_waveform: Option<u64>,
     pub navigator_overviews: Vec<NavigatorOverviewSpec>,
     pub property_nodes: ScenePropertyNodes, pub a11y_changed: bool,
     pub animating: bool,
@@ -123,7 +160,9 @@ pub(crate) struct HostState {
     pub(crate) last_zen_mode: bool, pub(crate) zen_effect_id: EffectId,
     pub(crate) canvas_camera_moving: bool, pub(crate) workspace_close_recovery_open: bool,
     pub(crate) command_search: SearchDialogState, pub(crate) high_contrast_override: Option<bool>,
-    cached_theme: RefCell<Option<CachedTheme>>,
+    pub(crate) reduced_motion_override: Option<bool>,
+    pub(crate) system_status: SystemStatus,
+    pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
 }
 
 impl Deref for HostState { type Target = CapyShell; fn deref(&self) -> &CapyShell { &self.shell } }
@@ -144,6 +183,8 @@ impl HostState {
             panel_config_gens: KeyedGenerations::new(), last_zen_mode: false, zen_effect_id: EffectId::ROOT,
             canvas_camera_moving: false, workspace_close_recovery_open: false,
             command_search: SearchDialogState::default(), high_contrast_override: None,
+            reduced_motion_override: None,
+            system_status: SystemStatus::default(),
             cached_theme: RefCell::new(None),
         }
     }
@@ -222,6 +263,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) zen_effect: EffectId, pub(crate) panel_input: PanelRenderInput,
     pub(crate) viewport: [f32; 2], pub(crate) scale: f32,
     pub(crate) want_inventory: bool, pub(crate) show_scrollbars: bool,
+    pub(crate) system_status: &'a SystemStatus, pub(crate) now_ns: u64,
 }
 
 pub(crate) struct CapyCtx<'a> {
@@ -410,6 +452,7 @@ impl WorkspaceHost {
     pub fn ime_state(&mut self) -> ImeCursorState { self.state.panels.ime_state() }
     pub fn target_rect(&self, target: TargetQuery) -> Option<Rect> { target_rect(&self.state, target) }
     pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.state.reduced_motion_override = Some(reduced);
         self.state.motion.set_reduced_motion(reduced);
         self.components.set_reduced_motion(reduced);
     }
@@ -451,6 +494,35 @@ impl WorkspaceHost {
     }
     pub fn set_layer_thumbnail(&mut self, id: u64, mask: bool, rev: u64, tex: u64) -> bool {
         self.state.panels.set_layer_thumbnail(id, mask, rev, tex)
+    }
+    pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32) -> bool {
+        self.state.panels.set_brush_swatch(id, rev, tex, width, height)
+    }
+    pub fn set_waveform_texture(&mut self, rev: u64, tex: u64, width: u32, height: u32) -> bool {
+        self.state.panels.set_waveform_texture(rev, tex, width, height)
+    }
+    pub fn set_system_status(&mut self, status: SystemStatus) -> bool {
+        if self.state.system_status == status {
+            return false;
+        }
+        self.state.system_status = status;
+        let visible = self.state.snapshot.as_ref().is_some_and(|s| {
+            let shown = self.state.window_chrome.chrome().fullscreen
+                || s.layout.fullscreen
+                || s.customization.header_editing;
+            shown
+                && s.layout
+                    .workspace
+                    .layout
+                    .header
+                    .projected_for(s.settings.platform)
+                    .entries()
+                    .any(|e| matches!(e.item, layer_ui::HeaderItem::Clock | layer_ui::HeaderItem::Battery))
+        });
+        if visible {
+            self.state.generations.bump_header();
+        }
+        visible
     }
     pub fn set_canvas_camera_moving(&mut self, moving: bool) -> bool {
         std::mem::replace(&mut self.state.canvas_camera_moving, moving) != moving
@@ -567,7 +639,23 @@ impl WorkspaceHost {
     pub fn popup_pointer_motion(&mut self, pos: [f32; 2]) -> bool {
         let Some(mount) = self.components.mounts().get(&ComponentKey::Popups) else { return false };
         let parts = &self.state.parts;
-        self.state.shell.popup_pointer_motion(&mut self.components, |i| parts.popup_item_hit(mount, i), pos)
+        let hovered = self.state.shell.popup_pointer_motion(&mut self.components, |i| parts.popup_item_hit(mount, i), pos);
+        if !hovered {
+            return false;
+        }
+        let has_submenu = self.state.popups.top_menu().is_some_and(|m| {
+            self.hovered_popup_item().is_some_and(|idx| {
+                m.items.get(idx).is_some_and(|it| it.is_interactive() && !it.submenu.is_empty())
+            })
+        });
+        if has_submenu {
+            let style = crate::overlays::menu_style_for_state(&self.state);
+            let vp = Rect::new(0.0, 0.0, self.state.last_viewport[0], self.state.last_viewport[1]);
+            if self.state.popups.hover_menu_item(pos, &style, vp, 0) {
+                crate::overlays::sync_popup_item_parts(&self.state, Some(mount));
+            }
+        }
+        true
     }
     fn record_popup_rename_invoker(&mut self, opener_mount: Option<MountId>, win: &WindowOutcome<AppIntent>) {
         if let Some(mount) = opener_mount && win.ops.iter().any(|op| matches!(
@@ -630,6 +718,12 @@ impl WorkspaceHost {
     ) -> UiEventOutcome {
         self.fill_live_scroll_hit_offsets();
         let (max, drag) = (self.state.window_chrome.chrome().maximized, self.has_active_drag());
+        if let Some(pt) = pos && !drag {
+            let mut hover_menu_out = WindowOutcome::default();
+            if crate::header::hover_switch_app_menu(&mut self.components, &mut self.state, pt, now_ns, &mut hover_menu_out) {
+                return self.finish_outcome(hover_menu_out, now_ns);
+            }
+        }
         let epoch = self.state.generations.stamp_with(CHROME_DEP_LOCALIZATION, max);
         let (parts, snap) = (&self.state.parts, self.state.snapshot.as_deref());
         let win = self.state.shell.dispatch_hover(
@@ -879,6 +973,11 @@ impl WorkspaceHost {
                     AppIntent::Proof(a) => out.ops.push(AppOutputOp::Proof(a)),
                     AppIntent::Window(c) => out.ops.push(AppOutputOp::Window(c)),
                     AppIntent::SelectDrawingTab(id) => out.ops.push(AppOutputOp::SelectDrawingTab(id)),
+                    AppIntent::CloseDrawingTab(id) => out.ops.push(AppOutputOp::CloseDrawingTab(id)),
+                    AppIntent::ReorderDrawingTab { id, before_id } => {
+                        out.ops.push(AppOutputOp::ReorderDrawingTab { id, before_id });
+                    }
+                    AppIntent::RestartCanvas => out.ops.push(AppOutputOp::RestartCanvas),
                     AppIntent::CloseConfirm(id, d) => out.ops.push(AppOutputOp::CloseConfirm(id, d)),
                     AppIntent::WorkspaceCloseRecovery(d) => out.ops.push(AppOutputOp::WorkspaceCloseRecovery(d)),
                     AppIntent::OpenAppMenu { menu, anchor, opener } => {

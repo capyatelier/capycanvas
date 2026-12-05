@@ -8,7 +8,7 @@ use crate::style::{
     ActionBarCatalog, ActionBarStyle, Border, ButtonCatalog, ButtonStyle, CheckboxCatalog,
     CheckboxStyle, ColorTokens, DialogCatalog, DialogStyle, FocusRing, GlassSurfaceStyle,
     IconRole, MenuButtonCatalog, MenuButtonStyle, MenuCatalog, MenuStyle, ScrollbarCatalog,
-    ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle,
+    ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow,
     SliderCatalog, SliderStyle, SurfaceCatalog, SurfaceTone, TabBarCatalog, TabBarStyle,
     TextInputCatalog, TextInputStyle, ToastCatalog, ToastStyle, ToggleCatalog, ToggleStyle,
     Tokens, TooltipCatalog, TooltipStyle, TypeStyle, WindowControlsCatalog, WindowControlsStyle,
@@ -370,6 +370,7 @@ impl MenuCatalog for DefaultTheme {
             else { Color::TRANSPARENT };
         MenuStyle {
             surface_fill: self.popup_surface(), surface_border: self.std_border(c.border),
+            surface_shadow: Shadow { color: c.shadow, offset: [0.0, t.elevation.panel_offset], blur_radius: t.elevation.panel_blur },
             surface_radius: t.radius.control + 4.0,
             pad_x: 6.0, pad_y: 6.0, row_height: 28.0,
             separator_height: 9.0, separator_color: c.border,

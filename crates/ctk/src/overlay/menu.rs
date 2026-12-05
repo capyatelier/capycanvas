@@ -4,7 +4,7 @@ use crate::interaction::Interaction;
 use crate::overlay::popup_scene;
 use crate::overlay::stack::{PopupItemLayout, PopupModel};
 use crate::paint::PaintCtx;
-use crate::style::{MenuCatalog, TypeStyle};
+use crate::style::{FocusRing, MenuCatalog, TypeStyle};
 
 pub struct MenuPopup<'a, C, M, A> {
     pub class: C,
@@ -15,16 +15,28 @@ pub struct MenuPopup<'a, C, M, A> {
 
 impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
     pub fn paint<T, O, Th: MenuCatalog<Class = C>>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th) {
+        self.paint_with_focus(ctx, theme, self.popup.keyboard_focus);
+    }
+
+    pub fn paint_with_focus<T, O, Th: MenuCatalog<Class = C>>(
+        &self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &Th,
+        focus_visible: bool,
+    ) {
         let base = theme.menu_style(self.class, ctx.tone, Interaction::NONE);
         let (w, h) = (
             self.popup.logical_size[0].max(1) as f32,
             self.popup.logical_size[1].max(1) as f32,
         );
-        ctx.declare(Rect::new(0.0, 0.0, w, h))
+        let mut surface = ctx.declare(Rect::new(0.0, 0.0, w, h))
             .radii(Radii::uniform(base.surface_radius))
             .fill(base.surface_fill)
-            .border(base.surface_border)
-            .finish();
+            .border(base.surface_border);
+        if base.surface_shadow.color.0[3] > 0.0 || base.surface_shadow.blur_radius > 0.0 {
+            surface = surface.shadow(base.surface_shadow);
+        }
+        surface.finish();
         for &sep_y in &self.popup.separator_ys {
             let sep = Rect::new(
                 base.pad_x + 4.0,
@@ -35,18 +47,13 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
             ctx.declare(sep).radii(Radii::uniform(0.5)).fill(base.separator_color).finish();
         }
         for item in &self.popup.items {
+            let is_highlighted = self.hovered_item == Some(item.index) && !item.heading;
             let state = Interaction::NONE
-                .with(Interaction::HOVER, self.hovered_item == Some(item.index) && !item.heading)
+                .with(Interaction::HOVER, is_highlighted)
+                .with(Interaction::FOCUS_VISIBLE, is_highlighted && focus_visible && item.enabled)
                 .with(Interaction::SELECTED, item.selected == Some(true))
                 .with(Interaction::DISABLED, !item.enabled && !item.heading);
-            paint_menu_item(
-                ctx,
-                self.class,
-                item,
-                self.popup.has_leading_gutter,
-                state,
-                theme,
-            );
+            paint_menu_item(ctx, self.class, item, state, theme);
         }
     }
 
@@ -59,7 +66,6 @@ fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
     ctx: &mut PaintCtx<'_, T, O>,
     class: C,
     item: &PopupItemLayout<A>,
-    has_leading_gutter: bool,
     state: Interaction,
     theme: &Th,
 ) {
@@ -83,25 +89,42 @@ fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
             .finish();
         return;
     }
-    if style.item_fill.0[3] > 0.0 {
-        ctx.declare(item.rect)
-            .radii(Radii::uniform(style.item_radius))
-            .fill(style.item_fill)
-            .finish();
+    let focus_ring = state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing {
+        color: style.check_color,
+        width: 2.0,
+        offset: 1.0,
+    });
+    if style.item_fill.0[3] > 0.0 || focus_ring.is_some() {
+        let mut el = ctx.declare(item.rect).radii(Radii::uniform(style.item_radius));
+        if style.item_fill.0[3] > 0.0 {
+            el = el.fill(style.item_fill);
+        }
+        el.focus_ring(focus_ring).finish();
     }
-    let gutter_r = Rect::new(
-        item.rect.x + 8.0,
-        item.rect.y + (item.rect.height - style.icon_size) * 0.5,
-        style.icon_size,
-        style.icon_size,
-    );
-    if item.selected == Some(true) {
-        ctx.declare(gutter_r).icon(style.check_icon, style.check_color, None).finish();
-    } else if let Some(icon) = item.icon {
-        let tint = if item.enabled { style.icon_color } else { style.text_color };
-        ctx.declare(gutter_r).icon_id(icon, tint, None).finish();
-    }
-    let label_x = if has_leading_gutter { gutter_r.max_x() + 6.0 } else { item.rect.x + 10.0 };
+    let check_tint = if item.enabled { style.check_color } else { style.text_color };
+    let icon_tint = if item.enabled { style.icon_color } else { style.text_color };
+    let shortcut_tint = if item.enabled { style.shortcut_color } else { style.text_color };
+    let gutter_y = item.rect.y + (item.rect.height - style.icon_size) * 0.5;
+    let first_r = Rect::new(item.rect.x + 8.0, gutter_y, style.icon_size, style.icon_size);
+    let label_x = if item.section_has_dual_gutter {
+        let second_r = Rect::new(first_r.max_x() + 6.0, gutter_y, style.icon_size, style.icon_size);
+        if item.selected == Some(true) {
+            ctx.declare(first_r).icon(style.check_icon, check_tint, None).finish();
+        }
+        if let Some(icon) = item.icon {
+            ctx.declare(second_r).icon_id(icon, icon_tint, None).finish();
+        }
+        second_r.max_x() + 6.0
+    } else if item.section_has_gutter {
+        if item.selected == Some(true) {
+            ctx.declare(first_r).icon(style.check_icon, check_tint, None).finish();
+        } else if let Some(icon) = item.icon {
+            ctx.declare(first_r).icon_id(icon, icon_tint, None).finish();
+        }
+        first_r.max_x() + 6.0
+    } else {
+        item.rect.x + 10.0
+    };
     let right_reserve = if item.has_submenu {
         style.icon_size + 12.0
     } else if let Some(sc) = &item.shortcut {
@@ -123,7 +146,7 @@ fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
             style.icon_size,
             style.icon_size,
         );
-        ctx.declare(ar).icon(style.submenu_icon, style.icon_color, None).finish();
+        ctx.declare(ar).icon(style.submenu_icon, icon_tint, None).finish();
     } else if let Some(sc) = &item.shortcut {
         let (sc_w, sc_h) = ((right_reserve - 8.0).max(12.0), style.shortcut_text.line_height);
         ctx.declare(Rect::new(
@@ -132,7 +155,7 @@ fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
             sc_w,
             sc_h,
         ))
-        .text(sc.as_str(), style.shortcut_text, style.shortcut_color, TextAlign::End)
+        .text(sc.as_str(), style.shortcut_text, shortcut_tint, TextAlign::End)
         .max_lines(Some(1))
         .finish();
     }
@@ -143,6 +166,7 @@ mod tests {
     use super::*;
     use crate::overlay::stack::PopupItemSpec;
     use crate::style::{DefaultClass, DefaultTheme, SurfaceTone};
+    use ctk_scene::{DrawCmd, IconId};
 
     #[test]
     fn menu_resolves_all_five_interaction_states_and_renders_scene() {
@@ -179,6 +203,73 @@ mod tests {
             scale: 1.0,
         }
         .scene(&theme);
-        assert!(scene.display_list.commands.len() >= 4);
+        assert!(scene.display_list.commands.len() >= 5);
+        assert!(scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));
+    }
+
+    #[test]
+    fn menu_paints_per_section_gutter_icons_headings_disabled_dim_focus_ring_and_light_surface() {
+        let light = DefaultTheme::light();
+        let dark = DefaultTheme::dark();
+        let light_style = light.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let dark_style = dark.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        assert_ne!(light_style.surface_fill, dark_style.surface_fill);
+
+        let heading = PopupItemSpec::heading("View");
+        let mut checked = PopupItemSpec::command("Grid", Some(1u32));
+        checked.selected = Some(true);
+        checked.icon = Some(IconId::from_static("view-grid"));
+        let sibling = PopupItemSpec::command("Rulers", Some(2u32));
+        let mut disabled = PopupItemSpec::command("Export", Some(3u32));
+        disabled.enabled = false;
+        disabled.shortcut = Some("Ctrl+E".into());
+        disabled.icon = Some(IconId::from_static("document-export"));
+
+        let mut model = PopupModel::from_sections(
+            2,
+            "view",
+            "View".into(),
+            vec![vec![heading, checked, sibling], vec![disabled]],
+            Rect::new(10.0, 30.0, 60.0, 26.0),
+            &light_style,
+            0,
+        );
+        model.keyboard_focus = true;
+        let scene = MenuPopup {
+            class: DefaultClass,
+            popup: &model,
+            hovered_item: Some(1),
+            scale: 1.0,
+        }
+        .scene(&light);
+
+        let surface_quad = scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::QuadSdf { fill, .. } => Some(*fill),
+            _ => None,
+        });
+        assert_eq!(surface_quad, Some(light_style.surface_fill.0));
+        assert!(scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));
+        assert!(scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::StrokeQuad { .. })));
+
+        let grid_x = scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Grid" => Some(run.rect.x),
+            _ => None,
+        });
+        let rulers_x = scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Rulers" => Some(run.rect.x),
+            _ => None,
+        });
+        assert_eq!(grid_x, rulers_x);
+
+        let export_icon_alpha = scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::Icon { icon, tint, .. } if icon.as_str() == "document-export" => Some(tint[3]),
+            _ => None,
+        });
+        assert!(export_icon_alpha.is_some_and(|a| a < light_style.icon_color.0[3]));
+        let shortcut_alpha = scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Ctrl+E" => Some(run.color[3]),
+            _ => None,
+        });
+        assert!(shortcut_alpha.is_some_and(|a| a < light_style.shortcut_color.0[3]));
     }
 }

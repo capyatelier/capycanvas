@@ -529,6 +529,15 @@ impl<C: Component> Components<C> {
         })
     }
 
+    pub fn target_uses_interaction(&self, owner: &C::Key, target: &C::Target) -> bool
+    where
+        C::Target: std::hash::Hash,
+    {
+        self.caches.iter().any(|(cache_key, cache)| {
+            cache.last_visible && cache.subtree.target_uses_interaction(cache_key, owner, target)
+        })
+    }
+
     pub fn route_hover(&mut self, hit: Option<(C::Key, C::Target)>) -> bool
     where
         C::Target: PartialEq,

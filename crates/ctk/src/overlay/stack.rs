@@ -18,6 +18,7 @@ use crate::text_edit::{
 use crate::update::Update;
 
 pub const TOOLTIP_DELAY_NS: u64 = 500_000_000;
+pub const TOOLTIP_ANCHOR_GAP: f32 = 4.0;
 
 #[derive(Clone, Debug)]
 pub enum PopupKind<M> {
@@ -55,6 +56,21 @@ impl<A> PopupItemSpec<A> {
         }
     }
 
+    pub fn heading(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            icon: None,
+            shortcut: None,
+            enabled: false,
+            selected: None,
+            heading: true,
+            keep_open: false,
+            has_submenu: false,
+            submenu: Vec::new(),
+            action: None,
+        }
+    }
+
     pub fn is_interactive(&self) -> bool {
         self.enabled && !self.heading
     }
@@ -72,6 +88,8 @@ pub struct PopupItemLayout<A> {
     pub heading: bool,
     pub keep_open: bool,
     pub has_submenu: bool,
+    pub section_has_gutter: bool,
+    pub section_has_dual_gutter: bool,
     pub submenu: Vec<Vec<PopupItemSpec<A>>>,
     pub action: Option<A>,
 }
@@ -87,9 +105,12 @@ pub struct PopupModel<M, A> {
     pub id: u64,
     pub kind: PopupKind<M>,
     pub anchor_rect: Rect,
+    pub placement_side: PlacementSide,
+    pub placement_gap: f32,
     pub logical_size: [u32; 2],
     pub grab: bool,
     pub has_leading_gutter: bool,
+    pub keyboard_focus: bool,
     pub items: Vec<PopupItemLayout<A>>,
     pub separator_ys: Vec<f32>,
     pub opened_input_ns: u64,
@@ -105,16 +126,32 @@ impl<M, A> PopupModel<M, A> {
         style: &MenuStyle,
         measure: &mut BuildMeasureCtx<'_>,
     ) -> Self {
-        Self::from_sections_with(id, menu, title, sections, anchor_rect, style, |label, sc, gutter, sub| {
-            let lw = measure.measure(label, style.text.size, style.text.weight, None).width;
-            let sw = sc.map_or(0.0, |s| {
-                let st = style.shortcut_text;
-                measure.measure(s, st.size, st.weight, None).width + 16.0
-            });
-            let lead = if gutter { style.icon_size + 14.0 } else { 10.0 };
-            let trail = if sub { style.icon_size + 14.0 } else { 10.0 };
-            lw + sw + lead + trail
-        })
+        Self::from_sections_with(
+            id,
+            menu,
+            title,
+            sections,
+            anchor_rect,
+            style,
+            |label, sc, heading, gutter_slots, sub| {
+                let lw = if heading {
+                    measure.measure(label, style.shortcut_text.size, 600.0, None).width
+                } else {
+                    measure.measure(label, style.text.size, style.text.weight, None).width
+                };
+                let sw = sc.map_or(0.0, |s| {
+                    let st = style.shortcut_text;
+                    measure.measure(s, st.size, st.weight, None).width + 16.0
+                });
+                let lead = match gutter_slots {
+                    0 => 10.0,
+                    1 => style.icon_size + 14.0,
+                    _ => style.icon_size * 2.0 + 20.0,
+                };
+                let trail = if sub { style.icon_size + 14.0 } else { 10.0 };
+                lw + sw + lead + trail
+            },
+        )
     }
 
     pub fn from_sections(
@@ -141,25 +178,39 @@ impl<M, A> PopupModel<M, A> {
         sections: Vec<Vec<PopupItemSpec<A>>>,
         anchor_rect: Rect,
         style: &MenuStyle,
-        mut item_width: impl FnMut(&str, Option<&str>, bool, bool) -> f32,
+        mut item_width: impl FnMut(&str, Option<&str>, bool, u8, bool) -> f32,
     ) -> Self {
         let flat: Vec<Vec<_>> = sections
             .into_iter()
             .map(|s| s.into_iter().filter(|i| !i.label.is_empty()).collect::<Vec<_>>())
             .filter(|v| !v.is_empty())
             .collect();
-        let has_leading_gutter = flat
+        let section_gutters: Vec<(bool, bool)> = flat
             .iter()
-            .flatten()
-            .any(|item| !item.heading && (item.selected.is_some() || item.icon.is_some()));
+            .map(|sec| {
+                let has_check = sec.iter().any(|i| !i.heading && i.selected.is_some());
+                let has_icon = sec.iter().any(|i| !i.heading && i.icon.is_some());
+                let dual = sec.iter().any(|i| !i.heading && i.selected.is_some() && i.icon.is_some());
+                (has_check || has_icon, dual)
+            })
+            .collect();
+        let has_leading_gutter = section_gutters.iter().any(|(g, _)| *g);
         let mut max_text_w = style.min_width - style.pad_x * 2.0;
-        for section in &flat {
+        for (section, &(sec_gutter, sec_dual)) in flat.iter().zip(&section_gutters) {
             for item in section {
                 let sub = item.has_submenu || !item.submenu.is_empty();
+                let slots = if item.heading || !sec_gutter {
+                    0
+                } else if sec_dual {
+                    2
+                } else {
+                    1
+                };
                 max_text_w = max_text_w.max(item_width(
                     &item.label,
                     item.shortcut.as_deref(),
-                    has_leading_gutter && !item.heading,
+                    item.heading,
+                    slots,
                     sub,
                 ));
             }
@@ -167,7 +218,7 @@ impl<M, A> PopupModel<M, A> {
         let width = (max_text_w + style.pad_x * 2.0).clamp(style.min_width, style.max_width);
         let row_w = (width - style.pad_x * 2.0).max(32.0);
         let (mut y, mut items, mut separator_ys) = (style.pad_y, Vec::new(), Vec::new());
-        for (s_idx, section) in flat.into_iter().enumerate() {
+        for (s_idx, (section, (sec_gutter, sec_dual))) in flat.into_iter().zip(section_gutters).enumerate() {
             if s_idx > 0 {
                 separator_ys.push(y + style.separator_height * 0.5);
                 y += style.separator_height;
@@ -186,6 +237,8 @@ impl<M, A> PopupModel<M, A> {
                     heading: item.heading,
                     keep_open: item.keep_open,
                     has_submenu,
+                    section_has_gutter: sec_gutter && !item.heading,
+                    section_has_dual_gutter: sec_dual && !item.heading,
                     submenu: item.submenu,
                     action: item.action,
                 });
@@ -197,9 +250,12 @@ impl<M, A> PopupModel<M, A> {
             id,
             kind: PopupKind::Menu { menu, title },
             anchor_rect: normalize_anchor(anchor_rect),
+            placement_side: PlacementSide::Bottom,
+            placement_gap: 0.0,
             logical_size: [width.ceil() as u32, height.ceil() as u32],
             grab: true,
             has_leading_gutter,
+            keyboard_focus: false,
             items,
             separator_ys,
             opened_input_ns: 0,
@@ -230,9 +286,12 @@ impl<M, A> PopupModel<M, A> {
             id,
             kind: PopupKind::Tooltip { text },
             anchor_rect: normalize_anchor(anchor_rect),
+            placement_side: PlacementSide::Bottom,
+            placement_gap: TOOLTIP_ANCHOR_GAP,
             logical_size: [w.ceil() as u32, h.ceil() as u32],
             grab: false,
             has_leading_gutter: false,
+            keyboard_focus: false,
             items: Vec::new(),
             separator_ys: Vec::new(),
             opened_input_ns,
@@ -241,7 +300,11 @@ impl<M, A> PopupModel<M, A> {
 
     pub(crate) fn placement(&self, viewport: Rect) -> Placement {
         let size = Size::new(self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32);
-        place_anchored(PlacementRequest::new(self.anchor_rect, size, viewport))
+        place_anchored(
+            PlacementRequest::new(self.anchor_rect, size, viewport)
+                .with_side(self.placement_side)
+                .with_gap(self.placement_gap),
+        )
     }
 
     pub fn placed_rect(&self, viewport: Rect) -> Rect {
@@ -360,13 +423,21 @@ impl<M, A> PopupStack<M, A> {
     }
 
     pub fn set_highlighted_item(&mut self, index: Option<usize>) -> bool {
+        self.set_highlighted_with_mode(index, false)
+    }
+
+    fn set_highlighted_with_mode(&mut self, index: Option<usize>, keyboard_focus: bool) -> bool {
         let Some(slot) = self.highlighted.last_mut() else {
             return false;
         };
-        if *slot == index {
+        let prev_kb = self.menus.last().is_some_and(|m| m.keyboard_focus);
+        if *slot == index && prev_kb == keyboard_focus {
             return false;
         }
         *slot = index;
+        if let Some(top) = self.menus.last_mut() {
+            top.keyboard_focus = keyboard_focus;
+        }
         self.bump_content_rev();
         true
     }
@@ -443,6 +514,21 @@ impl<M, A> PopupStack<M, A> {
         M: Clone,
         A: Clone,
     {
+        self.open_submenu_with_mode(item_index, style, viewport, now_ns, true)
+    }
+
+    fn open_submenu_with_mode(
+        &mut self,
+        item_index: usize,
+        style: &MenuStyle,
+        viewport: Rect,
+        now_ns: u64,
+        keyboard_focus: bool,
+    ) -> bool
+    where
+        M: Clone,
+        A: Clone,
+    {
         let Some(parent) = self.menus.last() else {
             return false;
         };
@@ -453,24 +539,56 @@ impl<M, A> PopupStack<M, A> {
             return false;
         };
         let parent_placed = parent.placed_rect(viewport);
-        let anchor = item.rect.translate(parent_placed.x, parent_placed.y);
+        let anchor = Rect::new(
+            parent_placed.x,
+            parent_placed.y + item.rect.y,
+            parent_placed.width,
+            item.rect.height,
+        );
         let sub_menu = menu.clone();
         let sub_title = item.label.clone();
         let sub_sections = item.submenu.clone();
         let id = self.alloc_id();
         let mut model = PopupModel::from_sections(id, sub_menu, sub_title, sub_sections, anchor, style, now_ns);
-        let req = PlacementRequest::new(
-            anchor,
-            Size::new(model.logical_size[0].max(1) as f32, model.logical_size[1].max(1) as f32),
-            viewport,
-        )
-        .with_side(PlacementSide::Right);
-        model.anchor_rect = place_anchored(req).rect;
-        let first = model.first_interactive();
+        model.placement_side = PlacementSide::Right;
+        model.placement_gap = 0.0;
+        model.keyboard_focus = keyboard_focus;
+        let first = keyboard_focus.then(|| model.first_interactive()).flatten();
         self.menus.push(model);
         self.highlighted.push(first);
         self.bump_content_rev();
         true
+    }
+
+    pub fn hover_menu_item(
+        &mut self,
+        pos: [f32; 2],
+        style: &MenuStyle,
+        viewport: Rect,
+        now_ns: u64,
+    ) -> bool
+    where
+        M: Clone,
+        A: Clone,
+    {
+        let mut changed = false;
+        let Some(top_idx) = self.menus.len().checked_sub(1) else {
+            return false;
+        };
+        let hit_in_top = self.menus[top_idx].hit_item(pos);
+        if let Some(idx) = hit_in_top {
+            changed |= self.set_highlighted_with_mode(Some(idx), false);
+            if self.menus[top_idx]
+                .items
+                .get(idx)
+                .is_some_and(|i| i.is_interactive() && !i.submenu.is_empty())
+            {
+                changed |= self.open_submenu_with_mode(idx, style, viewport, now_ns, false);
+            }
+            return changed;
+        }
+        changed |= self.set_highlighted_with_mode(None, false);
+        changed
     }
 
     pub fn close_submenu(&mut self) -> bool {
@@ -616,22 +734,22 @@ impl<M, A> PopupStack<M, A> {
         match key.keysym {
             KEYSYM_DOWN => {
                 let next = top.step_interactive(cur, true);
-                self.set_highlighted_item(next);
+                self.set_highlighted_with_mode(next, true);
                 MenuKeyOutcome::Moved(next)
             }
             KEYSYM_UP => {
                 let next = top.step_interactive(cur, false);
-                self.set_highlighted_item(next);
+                self.set_highlighted_with_mode(next, true);
                 MenuKeyOutcome::Moved(next)
             }
             KEYSYM_HOME => {
                 let next = top.first_interactive();
-                self.set_highlighted_item(next);
+                self.set_highlighted_with_mode(next, true);
                 MenuKeyOutcome::Moved(next)
             }
             KEYSYM_END => {
                 let next = top.last_interactive();
-                self.set_highlighted_item(next);
+                self.set_highlighted_with_mode(next, true);
                 MenuKeyOutcome::Moved(next)
             }
             KEYSYM_RIGHT => {
@@ -910,5 +1028,56 @@ mod tests {
             &mut bctx,
         );
         assert!(measured.logical_size[0] as f32 >= menu_style.min_width);
+    }
+
+    #[test]
+    fn menu_handles_headings_per_section_gutter_keep_open_and_submenu_side_placement() {
+        let theme = DefaultTheme::dark();
+        let menu_style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let mut stack: PopupStack<&str, u32> = PopupStack::new();
+        let vp = Rect::new(0.0, 0.0, 1000.0, 700.0);
+
+        let heading = PopupItemSpec::heading("Guides");
+        assert!(heading.heading && !heading.is_interactive());
+
+        let mut toggle = PopupItemSpec::command("Show Grid", Some(10));
+        toggle.selected = Some(true);
+        toggle.keep_open = true;
+        let sibling = PopupItemSpec::command("Show Rulers", Some(11));
+
+        let sub_item = PopupItemSpec::command("3×3", Some(20));
+        let mut parent_sub = PopupItemSpec::command("Grid Size", None);
+        parent_sub.submenu = vec![vec![sub_item]];
+        parent_sub.has_submenu = true;
+
+        let anchor = Rect::new(40.0, 48.0, 60.0, 26.0);
+        stack.open_menu(
+            "view",
+            "View".into(),
+            vec![vec![heading, toggle, sibling], vec![parent_sub]],
+            anchor,
+            &menu_style,
+            100,
+        );
+        let (sub_row, parent_rect) = {
+            let root = stack.top_menu().unwrap();
+            assert!(!root.items[0].section_has_gutter);
+            assert!(root.items[1].section_has_gutter);
+            assert!(root.items[2].section_has_gutter);
+            assert!(!root.items[3].section_has_gutter);
+            (root.items[3].rect, root.placed_rect(vp))
+        };
+
+        let upd = stack.activate_menu_item(1, |a| a);
+        assert_eq!(upd.intents_iter().copied().collect::<Vec<_>>(), vec![10]);
+        assert!(stack.top_menu().is_some());
+
+        let hit_pt = [sub_row.x + sub_row.width * 0.5, sub_row.y + sub_row.height * 0.5];
+        assert!(stack.hover_menu_item(hit_pt, &menu_style, vp, 200));
+        assert_eq!(stack.depth(), 2);
+        let sub_rect = stack.top_menu().unwrap().placed_rect(vp);
+        assert_eq!(stack.top_menu().unwrap().placement_side, PlacementSide::Right);
+        assert!((sub_rect.x - parent_rect.max_x()).abs() <= 1.0);
+        assert!((sub_rect.y - (parent_rect.y + sub_row.y)).abs() <= 1.0);
     }
 }

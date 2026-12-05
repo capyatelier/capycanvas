@@ -311,5 +311,4 @@ pub mod workspace {
     pub const TAB_GRIP_MIN_WIDTH: f32 = 24.0;
     pub const TAB_CLIP_MIN_WIDTH: f32 = 32.0;
     pub const TAB_A11Y_BAR_HEIGHT: f32 = 28.0;
-    pub const TAB_LABEL_EXTRA_PAD: f32 = 34.0;
 }

@@ -41,3 +41,35 @@ impl<C: Copy, M, A> TooltipPopup<'_, C, M, A> {
         popup_scene(self.popup.logical_size, self.scale, |ctx| self.paint(ctx, theme))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::stack::TOOLTIP_ANCHOR_GAP;
+    use crate::style::{DefaultClass, DefaultTheme, SurfaceTone};
+    use ctk_scene::DrawCmd;
+
+    #[test]
+    fn tooltip_wraps_multiline_text_and_offsets_by_anchor_gap() {
+        let theme = DefaultTheme::dark();
+        let style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
+        let anchor = Rect::new(40.0, 50.0, 36.0, 36.0);
+        let short: PopupModel<&str, ()> = PopupModel::tooltip(1, "Brush".into(), anchor, &style, 0);
+        let long: PopupModel<&str, ()> = PopupModel::tooltip(
+            2,
+            "Selects the paint brush tool and opens tool settings when tapped again in the header bar.".into(),
+            anchor,
+            &style,
+            0,
+        );
+        assert!(long.logical_size[0] as f32 <= style.max_width + 1.0);
+        assert!(long.logical_size[1] > short.logical_size[1]);
+        let placed = short.placed_rect(Rect::new(0.0, 0.0, 800.0, 600.0));
+        assert!((placed.y - (anchor.max_y() + TOOLTIP_ANCHOR_GAP)).abs() < 0.01);
+
+        let scene = TooltipPopup { class: DefaultClass, popup: &long, scale: 1.0 }.scene(&theme);
+        assert_eq!(scene.display_list.commands.len(), 2);
+        assert!(matches!(&scene.display_list.commands[0], DrawCmd::QuadSdf { radii, .. } if radii.0[0] == style.radius));
+        assert!(matches!(&scene.display_list.commands[1], DrawCmd::TextRun(run) if run.max_lines == Some(4)));
+    }
+}

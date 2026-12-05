@@ -17,7 +17,7 @@ use crate::drawers::{
     DrawerComponent, all_drawers, drawer_column_group, drawer_slide_offset, resolve_drawer_placement,
 };
 use crate::glass::GlassSurfaceId;
-use crate::header::{self, HeaderComponent, resolve_header_geometry_with_chrome};
+use crate::header::{self, HeaderComponent, resolve_header_geometry_with_status};
 use crate::hit::{ComponentKey, DrawerId, PanelSlot};
 use crate::host::{BuildFrameCtx, BuiltScene, CapyCtx, CapyEventCtx, HostState, ZEN_FADE_DURATION_NS};
 use crate::inventory::WorkspaceInventory;
@@ -34,7 +34,7 @@ use crate::targets::extract_scene_bindings;
 use crate::workspace::{self, GroupComponent, WorkspaceController};
 
 pub(crate) enum CapyComponent {
-    Header(HeaderComponent), Bridges, CollapsedColumn(u32), Group(GroupComponent),
+    Header(Box<HeaderComponent>), Bridges, CollapsedColumn(u32), Group(GroupComponent),
     Workspace, DropHint, Drawer(DrawerComponent), Bubble(u32), Canvas, Popups,
     Panel(PanelSlot, Panel),
 }
@@ -43,7 +43,7 @@ impl CapyComponent {
     pub(crate) fn from_key(key: &ComponentKey) -> Self {
         use ComponentKey as K;
         match *key {
-            K::Header => Self::Header(HeaderComponent), K::Bridges => Self::Bridges,
+            K::Header => Self::Header(Box::default()), K::Bridges => Self::Bridges,
             K::CollapsedColumn(id) => Self::CollapsedColumn(id),
             K::Group(id) => Self::Group(GroupComponent::new(id)),
             K::Workspace => Self::Workspace, K::DropHint => Self::DropHint,
@@ -114,7 +114,7 @@ impl Component for CapyComponent {
     }
     fn accessibility(&self, ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
         match self {
-            Self::Header(_) => header::emit_drawing_tabs(ctx, tree),
+            Self::Header(h) => header::emit_drawing_tabs(ctx, h.single_tab_rect(), tree),
             Self::Group(g) => a11y::panels::emit_group(g.id, ctx, tree),
             Self::Drawer(d) => a11y::panels::emit_drawer(d.id, ctx, tree),
             Self::Canvas => a11y::canvas::emit(ctx, tree),
@@ -146,7 +146,7 @@ impl Component for CapyComponent {
             (Self::Bubble(_), I::Pointer(ev, _)) => {
                 BubblesController::handle_pointer_in(ctx.state_mut(), ev, down_hit)
             }
-            (Self::Canvas, I::Pointer(ev, _)) => handle_canvas_pointer(ctx, down_hit, ev),
+            (Self::Canvas, I::Pointer(ev, inter)) => handle_canvas_pointer(ctx, hit_target, ev, inter),
             (Self::Popups, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, ev),
             (Self::Popups, I::Key(key)) => handle_popups_key(ctx, key, ctx.now_ns()),
             (Self::Panel(slot, panel), input) => {
@@ -198,6 +198,7 @@ impl Component for CapyComponent {
             Self::Header(_) => header::accessibility_action(ctx, req),
             Self::CollapsedColumn(id) => a11y::panels::action_collapsed_column(*id, ctx, req),
             Self::Group(g) => a11y::panels::action_group(g.id, ctx, req),
+            Self::Bubble(id) => bubbles::accessibility_action(*id, ctx, req),
             Self::Canvas => a11y::canvas::action(ctx, req),
             Self::Popups => a11y::popups::action(ctx, req),
             Self::Panel(slot, panel) => a11y::panels::action_panel(*slot, *panel, ctx, req),
@@ -212,8 +213,9 @@ pub(crate) fn update_snapshot(
     let had_snapshot = state.snapshot.is_some();
     if !had_snapshot { state.pending_full_redraw = true; }
     state.platform = next.settings.platform;
-    state.motion.set_reduced_motion(next.settings.reduced_motion);
-    components.set_reduced_motion(next.settings.reduced_motion);
+    let reduced_motion = state.reduced_motion_override.unwrap_or(next.settings.reduced_motion);
+    state.motion.set_reduced_motion(reduced_motion);
+    components.set_reduced_motion(reduced_motion);
     let snap_changed = state.generations.update_from_snapshot(state.snapshot.as_deref(), &next);
     if let Some(prev) = state.snapshot.as_deref() && !Arc::ptr_eq(&prev.layout, &next.layout) {
         let (pl, nl) = (&prev.layout.workspace.layout, &next.layout.workspace.layout);
@@ -337,7 +339,8 @@ pub(crate) fn build_scene_inner(
     let window_control_states = state.window_control_states(components);
     let mut assembly =
         SceneAssembly::new(state.allocator.build_tree(), viewport, scale, chrome.outer_corner_radius);
-    let (mut requested_thumbnails, mut navigator_overviews) = (Vec::new(), Vec::new());
+    let (mut requested_thumbnails, mut requested_brush_swatches, mut requested_waveform, mut navigator_overviews) =
+        (Vec::new(), Vec::new(), None, Vec::new());
     let mut property_nodes = ScenePropertyNodes::default();
 
     let snapshot = state.snapshot.clone();
@@ -354,7 +357,9 @@ pub(crate) fn build_scene_inner(
     let (mut header_geom, mut resolved_owned, mut panel_input) = (None, None, PanelRenderInput::default());
 
     let scene_keys = if let Some(snap) = snapshot.as_ref() {
-        header_geom = Some(resolve_header_geometry_with_chrome(snap, viewport[0], chrome, &theme.metrics));
+        header_geom = Some(resolve_header_geometry_with_status(
+            snap, viewport[0], chrome, &theme.metrics, Some(&state.system_status),
+        ));
         let mut resolved = opt_layout.as_ref().map_or_else(
             || snap.layout_input.resolve(viewport).with_panel_bridges(),
             |l| {
@@ -426,7 +431,7 @@ pub(crate) fn build_scene_inner(
         snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_ref(),
         header_geometry: header_geom.as_ref(), theme, colors_fp, dark, chrome, window_control_states,
         zen_effect, panel_input, viewport, scale, want_inventory: inventory.is_some(),
-        show_scrollbars: state.show_scrollbars(),
+        show_scrollbars: state.show_scrollbars(), system_status: &state.system_status, now_ns,
     };
     components.build_scene_with_time(
         &CapyCtx::build(state, frame), viewport, scale, now_ns, &mut splice,
@@ -458,6 +463,8 @@ pub(crate) fn build_scene_inner(
         };
         if let Some(out) = panel_out {
             requested_thumbnails.extend_from_slice(&out.requested_thumbnails);
+            requested_brush_swatches.extend_from_slice(&out.requested_brush_swatches);
+            if let Some(rev) = out.requested_waveform { requested_waveform = Some(rev); }
             navigator_overviews.extend(out.navigator_overviews.iter().map(|ov| NavigatorOverviewSpec {
                 overview_rect: ov.overview_rect.translate(tr[0], tr[1]),
                 clip_rect: ov.clip_rect.translate(tr[0], tr[1]), ..*ov
@@ -468,7 +475,14 @@ pub(crate) fn build_scene_inner(
 
     extract_scene_bindings(&assembly.hits, &state.parts, &mut property_nodes);
     state.panels.sync_rename_box();
-    if snapshot.is_some() {
+    if let Some(snap) = snapshot.as_deref() {
+        if !requested_brush_swatches.is_empty() {
+            state.panels.mark_brush_swatches_requested(
+                &requested_brush_swatches,
+                snap.brush.toolbar_context_generation,
+            );
+        }
+        state.panels.set_desired_waveform_key(requested_waveform);
         state.workspace.sync_drag_transform(&property_nodes);
         for (target, &tx) in &property_nodes.transforms {
             if let PropertyTarget::Bubble(id) = *target { state.bubbles.sync_drag_transform(id, tx); }
@@ -511,7 +525,8 @@ pub(crate) fn build_scene_inner(
         scene, still_backdrops,
         need_full_cache: state.glass.need_full_cache() || state.motion.is_active(),
         need_subsurface_sync: state.glass.need_embedded_sync(state.canvas_camera_moving),
-        motion: state.motion.clone(), zen_effect, requested_thumbnails, navigator_overviews,
+        motion: state.motion.clone(), zen_effect, requested_thumbnails, requested_brush_swatches,
+        requested_waveform, navigator_overviews,
         property_nodes, a11y_changed: motion_settled || unmount_out.a11y_changed,
         animating: components.has_active_transitions(), actions, effects,
     }

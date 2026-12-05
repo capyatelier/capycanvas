@@ -607,7 +607,8 @@ impl<K> InputDispatcher<K> {
             PointerPhase::Down => {
                 if matches!(
                     event.source,
-                    PointerSource::Mouse { button } if button != MouseButton::Primary
+                    PointerSource::Mouse { button }
+                        if !matches!(button, MouseButton::Primary | MouseButton::Middle)
                 ) {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 }
