@@ -59,22 +59,21 @@ test('composed watercolor sim.wgsl and coarse.wgsl compile cleanly in Chrome Web
           ['links', {}],
           ['topo_update', {}],
           ['clear_topo_dirty', {}],
-          ['flux_lbm', {STEP_X: 8, STEP_Y: 8}],
-          ['flux_lbm', {STEP_X: 16, STEP_Y: 16}],
-          ['settle', {STEP_X: 8, STEP_Y: 8}],
-          ['settle', {STEP_X: 16, STEP_Y: 16}],
+          ['flux_lbm', {}],
+          ['settle', {}],
           ['reduce_activity', {}],
           ['grow', {}],
-          ['spare', {}],
           ['bead_spare', {}],
           ['sample_start_wet', {}],
+          ['dab_bins', {}],
           ['dab_fields', {}],
           ['dab_rel_max', {}],
           ['dab_patch_rel_max', {}],
           ['dab_belly_demand', {}],
+          ['dab_belly_demand', {CELL_MIDPOINT: 1}],
           ['dab_belly_budget', {}],
           ['inject', {}],
-          ['dab_tip_demand', {}],
+          ['inject', {CELL_MIDPOINT: 1}],
           ['dab_tip_budget', {}],
           ['dab_tip', {}],
           ['dab_sync', {}],
@@ -87,7 +86,10 @@ test('composed watercolor sim.wgsl and coarse.wgsl compile cleanly in Chrome Web
           ['shear_sum_tiles', {}],
           ['shear_scales', {}],
           ['shear_apply', {}],
+          ['bead_samples', {}],
           ['bead_solve', {}],
+          ['bead_weights', {}],
+          ['bead_bisect', {}],
           ['bead_apply', {}],
           ['bead_debit', {}],
           ['reach_h', {}],
@@ -132,7 +134,7 @@ test('composed watercolor sim.wgsl and coarse.wgsl compile cleanly in Chrome Web
       return {messages, errors, pipelines, coarseErrors, coarsePipelines};
     })()`);
     assert.deepEqual(result.errors, [], JSON.stringify(result.errors, null, 2));
-    assert.equal(result.pipelines.length, 49);
+    assert.equal(result.pipelines.length, 51);
     assert.deepEqual(result.coarseErrors, [], JSON.stringify(result.coarseErrors, null, 2));
     assert.equal(result.coarsePipelines.length, 23);
   } finally {

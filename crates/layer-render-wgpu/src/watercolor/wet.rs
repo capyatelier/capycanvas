@@ -327,7 +327,8 @@ impl StrokeRecord {
         let tip_r = tip_bound * bump_scale + 1.;
         let distance = sweep[0].hypot(sweep[1]);
         let contact_reach_cells = tip_r.max(ridge_r);
-        let reach_cells = contact_reach_cells.max(suction_r);
+        let opening_load = style.transport.as_ref().map_or(0.86, |t| t.water_load);
+        let reach_cells = if first_pose && opening_load >= 0.5 { contact_reach_cells } else { contact_reach_cells.max(suction_r) };
         let mut release_exposure = dt_samples;
         if distance > 0.0 {
             let longitudinal = (sweep[0] * axis[0] + sweep[1] * axis[1]).abs() / distance;
@@ -338,7 +339,6 @@ impl StrokeRecord {
         let exchange_rate = 0.12 * dab.flow / 0.54;
         let gpu_dab = Dab {
             centre,
-            tip,
             axis: self.axis,
             move_dir,
             rb: half_width,
@@ -416,9 +416,19 @@ pub(crate) fn dab_support_tiles(
     let mut out = BTreeSet::new();
     for dab in dabs.iter().filter(|dab| dab.exchange_rate > 0.0) {
         let center = dab.centre_px();
-        let base_r = if include_suction { dab.reach_cells } else { dab.contact_reach_cells };
+        if include_suction && dab.reach_cells > dab.contact_reach_cells {
+            let radius = dab.reach_cells * CELL_PIXELS as f32;
+            let reach = radius + expand_px;
+            let range = |c: f32, n: u32| ((c - reach) / side).floor().max(0.) as u32
+                ..(((c + reach) / side).floor() + 1.).clamp(0., n as f32) as u32;
+            for y in range(center[1], tiles[1]) {
+                for x in range(center[0], tiles[0]) {
+                    if tile_hits_circle([x, y], center, radius, expand_px) { out.insert([x, y]); }
+                }
+            }
+        }
         let t_margin = if dab.speed > 1e-3 { transport_cells } else { 0.0 };
-        let radius = (base_r + t_margin) * CELL_PIXELS as f32;
+        let radius = (dab.contact_reach_cells + t_margin) * CELL_PIXELS as f32;
         let reach = radius + expand_px;
         let sweep = dab.sweep.map(|v| v * CELL_PIXELS as f32);
         let span = |a: f32, b: f32, n: u32| {

@@ -71,7 +71,6 @@ impl Default for Look {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Dab {
     pub centre: [f32; 2],
-    pub tip: [f32; 2],
     pub axis: [f32; 2],
     pub move_dir: [f32; 2],
     pub rb: f32,
@@ -93,9 +92,13 @@ pub(crate) struct Dab {
     pub absorbance: [f32; 3],
 }
 impl Dab {
+    fn uses_cell_midpoint(&self) -> bool {
+        self.rb >= 3.0 && self.sweep.iter().all(|d| d.abs() <= 0.25 * self.rb)
+    }
+
     fn words(&self) -> [f32; 28] {
         [
-            self.centre[0], self.centre[1], self.tip[0], self.tip[1],
+            self.centre[0], self.centre[1], self.contact_reach_cells, self.reach_cells,
             self.axis[0], self.axis[1], self.move_dir[0], self.move_dir[1],
             self.rb, self.lp, self.elong_s, self.pressure,
             self.speed, self.travel, self.turn_bias, self.sweep[0],
@@ -178,14 +181,19 @@ impl Params {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Entry {
     FillPaper, Links, TopoUpdate, ClearTopoDirty, FluxLbm, Settle, ReduceActivity, Grow,
-    Spare, BeadSpare, SampleStartWet, DabFields, DabRelMax, DabPatchRelMax, DabBellyDemand, DabBellyBudget, Inject,
-    DabTipDemand, DabTipBudget, DabTip, DabSync, DabCommitBrush, SettleBrush,
+    BeadSpare, SampleStartWet, DabBins, DabFields, DabRelMax, DabPatchRelMax, DabBellyDemand, DabBellyBudget, Inject,
+    DabTipBudget, DabTip, DabSync, DabCommitBrush, SettleBrush,
     DabRidge, DabCopyState, ShearFwd, ShearMc, ShearSumTiles, ShearScales, ShearApply,
-    BeadSolve, BeadApply, BeadDebit,
+    BeadSamples, BeadSolve, BeadWeights, BeadBisect, BeadApply, BeadDebit,
     ReachH, ReachV, ClearReachDirty, BakePrep, BakeSample,
     BorderValues, HaloValues, BorderWords, HaloWords, BorderLinks, HaloLinks, BorderScalar, HaloScalar, ClearHold,
+    MidpointBellyDemand, MidpointInject,
 }
-const ENTRIES: [(&str, &[Binding], bool); 47] = [
+const BELLY_DEMAND: (&str, &[Binding], bool) = ("dab_belly_demand", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link, Binding::Dabs, Binding::BrushRecords,
+        Binding::BrushDelta, Binding::DabMeta], true);
+const INJECT: (&str, &[Binding], bool) = ("inject", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Deposit, Binding::Link, Binding::StateOut, Binding::DepositOut,
+        Binding::Dabs, Binding::FluxBOut, Binding::DryCov, Binding::Hold, Binding::BrushRecords, Binding::BrushDelta, Binding::DabMeta], true);
+const ENTRIES: [(&str, &[Binding], bool); Entry::MidpointInject as usize + 1] = [
     ("fill_paper", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::PaperOut, Binding::PaperSource, Binding::PaperSampler], false),
     ("links", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::Paper, Binding::LinkOut, Binding::PaperSource, Binding::PaperSampler], true),
     ("topo_update", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Words, Binding::Link, Binding::LinkOut, Binding::TileFlagsRo], false),
@@ -197,24 +205,20 @@ const ENTRIES: [(&str, &[Binding], bool); 47] = [
     ("reduce_activity", &[Binding::Slots, Binding::Dispatch, Binding::Activity, Binding::TileFlags, Binding::ActR32, Binding::StepParity], false),
     ("grow", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Words, Binding::Link, Binding::Paper, Binding::WordsOut,
         Binding::Activity, Binding::GatherSampler, Binding::TileFlags], true),
-    ("spare", &[Binding::Dispatch, Binding::State, Binding::Pops, Binding::Deposit, Binding::Words, Binding::StateOut, Binding::PopsOut, Binding::DepositOut,
-        Binding::WordsOut], false),
     ("bead_spare", &[Binding::Dispatch, Binding::State, Binding::Pops, Binding::Deposit, Binding::StateOut, Binding::PopsOut, Binding::DepositOut], false),
     ("sample_start_wet", &[Binding::State, Binding::Link, Binding::BrushRecordsRw, Binding::DabMeta], false),
+    ("dab_bins", &[Binding::Slots, Binding::Dispatch, Binding::DabsRw], false),
     ("dab_fields", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Deposit, Binding::Link, Binding::Dabs, Binding::FluxAOut,
         Binding::BrushRecords, Binding::DabMeta], true),
-    ("dab_rel_max", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link, Binding::StateOut, Binding::Dabs, Binding::BrushRecords,
-        Binding::BatchIndex, Binding::RelMaxRw], true),
+    ("dab_rel_max", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link, Binding::Dabs, Binding::BrushRecords,
+        Binding::DabMeta, Binding::RelMaxRw], true),
     ("dab_patch_rel_max", &[Binding::DabsRw, Binding::RelMaxRo], false),
-    ("dab_belly_demand", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link, Binding::Dabs, Binding::BrushRecords,
-        Binding::BrushDelta, Binding::DabMeta], true),
+    BELLY_DEMAND,
     ("dab_belly_budget", &[Binding::BrushRecordsRw, Binding::BrushDelta, Binding::DabMeta], false),
-    ("inject", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Deposit, Binding::Link, Binding::StateOut, Binding::DepositOut,
-        Binding::Dabs, Binding::FluxBOut, Binding::DryCov, Binding::Hold, Binding::BrushRecords, Binding::BrushDelta, Binding::DabMeta], true),
-    ("dab_tip_demand", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link, Binding::Dabs, Binding::BrushRecords,
-        Binding::BrushDelta, Binding::DabMeta], true),
+    INJECT,
     ("dab_tip_budget", &[Binding::BrushRecordsRw, Binding::BrushDelta, Binding::DabMeta], false),
-    ("dab_tip", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link, Binding::StateOut, Binding::Dabs, Binding::BrushRecords,
+    ("dab_tip", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Deposit, Binding::Words, Binding::Link,
+        Binding::StateOut, Binding::PopsOut, Binding::DepositOut, Binding::WordsOut, Binding::Dabs, Binding::FluxB, Binding::BrushRecords,
         Binding::BrushDelta, Binding::DabMeta], true),
     ("dab_sync", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Deposit, Binding::Words, Binding::Link,
         Binding::PopsOut, Binding::WordsOut, Binding::TileFlags, Binding::FluxB, Binding::StepParity, Binding::DryCovOut, Binding::HoldOut,
@@ -228,7 +232,10 @@ const ENTRIES: [(&str, &[Binding], bool); 47] = [
     ("shear_sum_tiles", &[Binding::Dispatch, Binding::State, Binding::FluxB, Binding::DabMeta, Binding::ShearSumsRw], false),
     ("shear_scales", &[Binding::DabMeta, Binding::ShearSumsRw], false),
     ("shear_apply", &[Binding::Slots, Binding::Dispatch, Binding::State, Binding::StateOut, Binding::FluxB, Binding::ShearSumsRo], false),
-    ("bead_solve", &[Binding::State, Binding::Link, Binding::BrushRecords, Binding::BeadParams, Binding::BeadResultRw], false),
+    ("bead_samples", &[Binding::State, Binding::Link, Binding::FluxAOut, Binding::FluxBOut, Binding::BrushRecords, Binding::BeadParams], false),
+    ("bead_solve", &[Binding::FluxB, Binding::BrushRecords, Binding::BeadParams, Binding::BeadResultRw], false),
+    ("bead_weights", &[Binding::FluxA, Binding::FluxBOut, Binding::BeadParams, Binding::BeadResultRo], false),
+    ("bead_bisect", &[Binding::FluxB, Binding::BeadParams, Binding::BeadResultRw], false),
     ("bead_apply", &[Binding::Slots, Binding::Dispatch, Binding::State, Binding::Pops, Binding::Deposit, Binding::Link, Binding::StateOut, Binding::PopsOut,
         Binding::DepositOut, Binding::TileFlags, Binding::StepParity, Binding::BrushRecords, Binding::BrushDelta, Binding::BeadParams,
         Binding::BeadResultRo], false),
@@ -250,6 +257,8 @@ const ENTRIES: [(&str, &[Binding], bool); 47] = [
     ("border_scalar", &[Binding::Slots, Binding::Dispatch, Binding::Hold, Binding::HoldOut], false),
     ("halo_scalar", &[Binding::Dispatch, Binding::Hold, Binding::HoldOut], false),
     ("clear_hold", &[Binding::Dispatch, Binding::HoldOut], false),
+    BELLY_DEMAND,
+    INJECT,
 ];
 const PAGE: [Binding; 3] = [Binding::Base, Binding::PaintOut, Binding::Baked];
 
@@ -314,11 +323,10 @@ pub(crate) struct Pipelines {
     unselected: wgpu::Buffer,
     parity: [wgpu::Buffer; 2],
     batch_indices: wgpu::Buffer,
-    step: [u32; 2],
 }
 impl Pipelines {
-    fn new(device: &PipelineDevice, queue: &wgpu::Queue, step: [u32; 2]) -> Self { Self::with_sim(device, queue, step, include_str!("sim.wgsl")) }
-    fn with_sim(device: &PipelineDevice, queue: &wgpu::Queue, step: [u32; 2], sim: &str) -> Self {
+    fn new(device: &PipelineDevice, queue: &wgpu::Queue) -> Self { Self::with_sim(device, queue, include_str!("sim.wgsl")) }
+    fn with_sim(device: &PipelineDevice, queue: &wgpu::Queue, sim: &str) -> Self {
         let stride = format!("const PITCH: i32 = {PITCH};");
         let source = crate::compose_wgsl(&[&stride, include_str!("../paper_sample.wgsl"), include_str!("../selection_clip.wgsl"),
             include_str!("../native_tiles/color_mode.wgsl"), sim]);
@@ -332,8 +340,8 @@ impl Pipelines {
             let groups = [Some(&layout), second];
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(name),
                 bind_group_layouts: &groups[..1 + usize::from(second.is_some())], immediate_size: 0 });
-            let constants = if matches!(index, i if i == Entry::FluxLbm as usize || i == Entry::Settle as usize) {
-                vec![("STEP_X", f64::from(step[0])), ("STEP_Y", f64::from(step[1]))]
+            let constants = if index == Entry::MidpointBellyDemand as usize || index == Entry::MidpointInject as usize {
+                vec![("CELL_MIDPOINT", 1.0)]
             } else {
                 Vec::new()
             };
@@ -373,15 +381,13 @@ impl Pipelines {
             ..Default::default()
         });
         let gather = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("Watercolor gather"), ..Default::default() });
-        Self { layouts, pipelines, coarse, all_kernels, sampler, linear_clamp, gather, selection, page, unselected, parity, batch_indices, step }
+        Self { layouts, pipelines, coarse, all_kernels, sampler, linear_clamp, gather, selection, page, unselected, parity, batch_indices }
     }
     pub(crate) fn kernels(&self) -> &[Deferred<wgpu::ComputePipeline>] { &self.all_kernels }
 }
 
-fn step_group(_invocations: u32) -> [u32; 2] { [8, 8] }
-
 pub(crate) fn pipelines(r: &crate::WgpuRasterizer) -> &Arc<Pipelines> {
-    r.device.watercolor_pipelines.get_or_init(|| Arc::new(Pipelines::new(&r.device, &r.queue, step_group(r.adapter().limits().max_compute_invocations_per_workgroup))))
+    r.device.watercolor_pipelines.get_or_init(|| Arc::new(Pipelines::new(&r.device, &r.queue)))
 }
 
 #[derive(Clone)]
@@ -1123,6 +1129,44 @@ impl WetLayer {
         })
     }
 
+    fn dab_packet(&self, dabs: &[Dab], slots: &[u32]) -> Result<wgpu::Buffer, GpuRasterError> {
+        let start = 7 * dabs.len() as u64;
+        let slot_words = slots.iter().max().map_or(0, |&slot| u64::from(slot) + 1);
+        let bounds = start + slot_words.div_ceil(4);
+        let required = 16 * (1 + bounds + 64 * slots.len() as u64);
+        let limit = self.device.limits().max_storage_buffer_binding_size;
+        if required > limit { return Err(GpuRasterError::UploadLimit { required, limit }); }
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Watercolor dabs and contact groups"), size: required, usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped = buffer.get_mapped_range_mut(..).map_err(|e| GpuRasterError::MapFailed(e.to_string()))?;
+            let mut prefix = Vec::new();
+            let size = 16 * (1 + bounds as usize);
+            prefix.try_reserve_exact(size).map_err(|_| GpuRasterError::UploadAllocationFailed)?;
+            prefix.extend([dabs.len() as u32, start as u32, bounds as u32, 0].into_iter().flat_map(u32::to_le_bytes));
+            prefix.extend(dabs.iter().flat_map(Dab::words).flat_map(f32::to_le_bytes));
+            let map = prefix.len();
+            prefix.resize(size, 0);
+            for (i, &slot) in slots.iter().enumerate() {
+                let at = map + 4 * slot as usize;
+                prefix[at..at + 4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+            }
+            mapped.slice(..size).copy_from_slice(&prefix);
+        }
+        buffer.unmap();
+        Ok(buffer)
+    }
+
+    fn bin_dabs(&self, encoder: &mut CommandEncoder, buffer: &wgpu::Buffer) {
+        for (list, count) in self.inject_list.chunks() {
+            self.dispatch(encoder, Entry::DabBins, &[
+                self.slots.as_entire_binding(), list.as_entire_binding(), buffer.as_entire_binding(),
+            ], [1, 1, count]);
+        }
+    }
+
     fn write_inject_list(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, slots: &[u32]) -> Result<(), GpuRasterError> {
         let receipt = encoder.submission();
         let first = !self.inject_receipt.as_ref().is_some_and(|held| held.same(&receipt));
@@ -1176,30 +1220,12 @@ impl WetLayer {
             self.dryness.mirrored[tile_slot as usize] = false;
         }
         self.hold_dirty = true;
-        let limits = self.device.limits();
-        let stride = limits.min_uniform_buffer_offset_alignment.max(16) as usize;
-        let size = stride.checked_mul(dabs.len()).ok_or(GpuRasterError::SizeOverflow)?;
-        let limit = limits.max_buffer_size.min(u64::from(u32::MAX));
-        if size as u64 > limit {
-            return Err(GpuRasterError::UploadLimit { required: size as u64, limit });
-        }
-        let required = (dabs.len() as u64) * std::mem::size_of_val(&dabs[0].words()) as u64;
-        let limit = limits.max_storage_buffer_binding_size;
-        if required > limit { return Err(GpuRasterError::UploadLimit { required, limit }); }
-        let mut indices = Vec::new();
-        indices.try_reserve_exact(size).map_err(|_| GpuRasterError::UploadAllocationFailed)?;
-        indices.resize(size, 0u8);
-        for (i, row) in indices.chunks_exact_mut(stride).enumerate() {
-            row[..4].copy_from_slice(&slot.to_le_bytes());
-            row[8..12].copy_from_slice(&(i as u32).to_le_bytes());
-        }
-        let peaks = crate::initialized_buffer(&self.device, &wgpu::util::BufferInitDescriptor {
-            label: Some("Watercolor dab indices"), contents: &indices, usage: wgpu::BufferUsages::UNIFORM,
-        })?;
-        let words: Vec<u8> = dabs.iter().flat_map(Dab::words).flat_map(f32::to_le_bytes).collect();
-        let buffer = crate::initialized_buffer(&self.device, &wgpu::util::BufferInitDescriptor {
-            label: Some("Watercolor dabs"), contents: &words, usage: wgpu::BufferUsages::STORAGE,
-        })?;
+        let buffer = self.dab_packet(dabs, &touched)?;
+        let (belly, inject) = if dabs.iter().all(Dab::uses_cell_midpoint) {
+            (Entry::MidpointBellyDemand, Entry::MidpointInject)
+        } else {
+            (Entry::DabBellyDemand, Entry::Inject)
+        };
         let exp_sum: f32 = dabs.iter().map(|d| d.exposure).sum();
         let ridge_cap = 0.15 * (exp_sum / 4.0).clamp(0.0, 1.0);
         let meta = self.dab_meta([slot, ridge_cap.to_bits(), 0, 0])?;
@@ -1216,6 +1242,7 @@ impl WetLayer {
                 touched.clone()
             };
             self.write_inject_list(encoder, uploads, &fields_tiles)?;
+            self.bin_dabs(encoder, &buffer);
             let current = &self.atlas.fields[self.parity];
             for chunk in 0..self.inject_list.counts.len() {
                 let list = &self.inject_list.buffers[chunk];
@@ -1224,47 +1251,32 @@ impl WetLayer {
                     self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
                     current.state.resource(), current.deposit.resource(), self.atlas.link.resource(), buffer.as_entire_binding(),
                     self.atlas.flux_a.resource(), self.brush_record.as_entire_binding(), meta.as_entire_binding(),
-                ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
             }
             if fields_tiles.len() != touched.len() {
                 self.write_inject_list(encoder, uploads, &touched)?;
             }
         } else {
             self.write_inject_list(encoder, uploads, &touched)?;
+            self.bin_dabs(encoder, &buffer);
         }
         let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
         let (words_cur, words_spare) = (&self.atlas.fields[self.word_parity].words, &self.atlas.fields[1 - self.word_parity].words);
         let rel_max_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Watercolor dab rel max"),
-            size: (dabs.len().max(1) * 4) as u64,
+            size: 8 * dabs.len() as u64,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let peak_binding = wgpu::BufferBinding { buffer: &peaks, offset: 0, size: wgpu::BufferSize::new(16) };
-        let passes: Vec<Vec<_>> = [(&current.state, &spare.state), (&spare.state, &spare.deposit), (&spare.deposit, &spare.state)]
-            .into_iter().take(dabs.len()).map(|(input, output)| {
-                self.inject_list.chunks().map(|(list, count)| {
-                    let group = self.bound(Entry::DabRelMax, &[
-                        self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
-                        input.resource(), self.atlas.link.resource(), output.resource(), buffer.as_entire_binding(),
-                        self.brush_record.as_entire_binding(), wgpu::BindingResource::Buffer(peak_binding.clone()), rel_max_buf.as_entire_binding(),
-                    ]);
-                    (group, count)
-                }).collect()
-            }).collect();
-        for i in 0..dabs.len() {
-            let pass = if i == 0 { 0 } else { 1 + (i - 1) % 2 };
-            for (group, count) in &passes[pass] {
-                self.run_offset(encoder, Entry::DabRelMax, &[group, &self.selection], &[(i * stride) as u32], [SLOT_CELLS / 8, SLOT_CELLS / 8, *count]);
+        let estimate = if dabs.len() > 1 { Some(self.dab_meta([slot, 0, 1, 0])?) } else { None };
+        for phase in estimate.iter().chain(std::iter::once(&meta)) {
+            for (list, count) in self.inject_list.chunks() {
+                self.dispatch(encoder, Entry::DabRelMax, &[
+                    self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
+                    current.state.resource(), self.atlas.link.resource(), buffer.as_entire_binding(),
+                    self.brush_record.as_entire_binding(), phase.as_entire_binding(), rel_max_buf.as_entire_binding(),
+                ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
             }
-        }
-        for chunk in 0..self.inject_list.counts.len() {
-            let list = &self.inject_list.buffers[chunk];
-            let count = self.inject_list.counts[chunk];
-            self.dispatch(encoder, Entry::Spare, &[
-                list.as_entire_binding(), current.state.resource(), current.pops.resource(), current.deposit.resource(), words_cur.resource(),
-                spare.state.resource(), spare.pops.resource(), spare.deposit.resource(), words_spare.resource(),
-            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
         }
         self.dispatch(encoder, Entry::DabPatchRelMax, &[
             buffer.as_entire_binding(), rel_max_buf.as_entire_binding(),
@@ -1272,9 +1284,9 @@ impl WetLayer {
         for chunk in 0..self.inject_list.counts.len() {
             let list = &self.inject_list.buffers[chunk];
             let count = self.inject_list.counts[chunk];
-            self.dispatch(encoder, Entry::DabBellyDemand, &[
+            self.dispatch(encoder, belly, &[
                 self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
-                spare.state.resource(), self.atlas.link.resource(), buffer.as_entire_binding(),
+                current.state.resource(), self.atlas.link.resource(), buffer.as_entire_binding(),
                 self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
             ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
         }
@@ -1284,10 +1296,10 @@ impl WetLayer {
         for chunk in 0..self.inject_list.counts.len() {
             let list = &self.inject_list.buffers[chunk];
             let count = self.inject_list.counts[chunk];
-            self.dispatch(encoder, Entry::Inject, &[
+            self.dispatch(encoder, inject, &[
                 self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
-                spare.state.resource(), spare.deposit.resource(), self.atlas.link.resource(),
-                current.state.resource(), current.deposit.resource(), buffer.as_entire_binding(),
+                current.state.resource(), current.deposit.resource(), self.atlas.link.resource(),
+                spare.state.resource(), spare.deposit.resource(), buffer.as_entire_binding(),
                 self.atlas.flux_b.resource(), self.atlas.dry_cov.resource(), self.atlas.hold.resource(),
                 self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
             ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
@@ -1297,26 +1309,10 @@ impl WetLayer {
             let count = self.inject_list.counts[chunk];
             self.dispatch(encoder, Entry::DabSync, &[
                 self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
-                current.state.resource(), spare.pops.resource(), current.deposit.resource(), words_spare.resource(),
-                self.atlas.link.resource(), current.pops.resource(), words_cur.resource(), self.tile_flags.as_entire_binding(),
+                spare.state.resource(), current.pops.resource(), spare.deposit.resource(), words_cur.resource(),
+                self.atlas.link.resource(), spare.pops.resource(), words_spare.resource(), self.tile_flags.as_entire_binding(),
                 self.atlas.flux_b.resource(), self.pipelines.parity[self.parity].as_entire_binding(),
-                self.atlas.dry_cov.resource(), self.atlas.hold.resource(), spare.deposit.resource(),
-            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
-        }
-        for chunk in 0..self.inject_list.counts.len() {
-            let list = &self.inject_list.buffers[chunk];
-            let count = self.inject_list.counts[chunk];
-            self.dispatch(encoder, Entry::DabCopyState, &[
-                self.slots.as_entire_binding(), list.as_entire_binding(), current.state.resource(), spare.state.resource(),
-            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
-        }
-        for chunk in 0..self.inject_list.counts.len() {
-            let list = &self.inject_list.buffers[chunk];
-            let count = self.inject_list.counts[chunk];
-            self.dispatch(encoder, Entry::DabTipDemand, &[
-                self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
-                spare.state.resource(), self.atlas.link.resource(), buffer.as_entire_binding(),
-                self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
+                self.atlas.dry_cov.resource(), self.atlas.hold.resource(), current.deposit.resource(),
             ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
         }
         self.dispatch(encoder, Entry::DabTipBudget, &[
@@ -1327,8 +1323,9 @@ impl WetLayer {
             let count = self.inject_list.counts[chunk];
             self.dispatch(encoder, Entry::DabTip, &[
                 self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
-                spare.state.resource(), self.atlas.link.resource(), current.state.resource(), buffer.as_entire_binding(),
-                self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
+                spare.state.resource(), spare.pops.resource(), spare.deposit.resource(), words_spare.resource(), self.atlas.link.resource(),
+                current.state.resource(), current.pops.resource(), current.deposit.resource(), words_cur.resource(),
+                buffer.as_entire_binding(), self.atlas.flux_b.resource(), self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
             ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
         }
         if run_ridge {
@@ -1340,21 +1337,15 @@ impl WetLayer {
                     self.atlas.link.resource(), spare.state.resource(), self.atlas.flux_a.resource(), meta.as_entire_binding(),
                 ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
             }
-            for chunk in 0..self.inject_list.counts.len() {
-                let list = &self.inject_list.buffers[chunk];
-                let count = self.inject_list.counts[chunk];
-                self.dispatch(encoder, Entry::DabCopyState, &[
-                    self.slots.as_entire_binding(), list.as_entire_binding(), spare.state.resource(), current.state.resource(),
-                ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
-            }
         }
         if run_shear {
+            let (source, forward) = if run_ridge { (spare, current) } else { (current, spare) };
             for chunk in 0..self.inject_list.counts.len() {
                 let list = &self.inject_list.buffers[chunk];
                 let count = self.inject_list.counts[chunk];
                 self.dispatch(encoder, Entry::ShearFwd, &[
                     self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
-                    current.state.resource(), self.atlas.link.resource(), spare.state.resource(), self.atlas.flux_a.resource(),
+                    source.state.resource(), self.atlas.link.resource(), forward.state.resource(), self.atlas.flux_a.resource(),
                 ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
             }
             for chunk in 0..self.inject_list.counts.len() {
@@ -1362,7 +1353,7 @@ impl WetLayer {
                 let count = self.inject_list.counts[chunk];
                 self.dispatch(encoder, Entry::ShearMc, &[
                     self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
-                    current.state.resource(), spare.state.resource(), self.atlas.link.resource(),
+                    source.state.resource(), forward.state.resource(), self.atlas.link.resource(),
                     self.atlas.flux_a.resource(), self.atlas.flux_b.resource(),
                 ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
             }
@@ -1373,7 +1364,7 @@ impl WetLayer {
                 let count = self.inject_list.counts[chunk];
                 let sum_meta = self.dab_meta([offset, total_touched, 0, 0])?;
                 self.dispatch(encoder, Entry::ShearSumTiles, &[
-                    list.as_entire_binding(), current.state.resource(), self.atlas.flux_b.resource(),
+                    list.as_entire_binding(), source.state.resource(), self.atlas.flux_b.resource(),
                     sum_meta.as_entire_binding(), self.coarse.tile_sums().as_entire_binding(),
                 ], [1, 1, count]);
                 offset += count;
@@ -1386,10 +1377,12 @@ impl WetLayer {
                 let list = &self.inject_list.buffers[chunk];
                 let count = self.inject_list.counts[chunk];
                 self.dispatch(encoder, Entry::ShearApply, &[
-                    self.slots.as_entire_binding(), list.as_entire_binding(), current.state.resource(),
-                    spare.state.resource(), self.atlas.flux_b.resource(), self.coarse.tile_sums().as_entire_binding(),
+                    self.slots.as_entire_binding(), list.as_entire_binding(), source.state.resource(),
+                    forward.state.resource(), self.atlas.flux_b.resource(), self.coarse.tile_sums().as_entire_binding(),
                 ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
             }
+        }
+        if run_ridge != run_shear {
             for chunk in 0..self.inject_list.counts.len() {
                 let list = &self.inject_list.buffers[chunk];
                 let count = self.inject_list.counts[chunk];
@@ -1477,13 +1470,25 @@ impl WetLayer {
             self.dryness.still[slot as usize] = false;
             self.dryness.mirrored[slot as usize] = false;
         }
+        let mut offsets = [0u32; 16];
+        let mut groups = [0u32; 2];
+        for (i, &(tile, _)) in entries.iter().enumerate() {
+            for axis in 0..2 {
+                let origin = (tile[axis] * SLOT_CELLS) as i32;
+                let lo = ([x0, y0][axis] - origin).clamp(0, SLOT_CELLS as i32);
+                let hi = ([x1, y1][axis] - origin + 1).clamp(0, SLOT_CELLS as i32);
+                groups[axis] = groups[axis].max(((hi - lo).max(0) as u32).div_ceil(8));
+                offsets[i] |= (lo as u32) << (axis * 8);
+            }
+        }
+        if groups.contains(&0) { return Ok(()); }
         let mut bead_bytes = Vec::with_capacity(368);
         for v in [
             bead.centre[0], bead.centre[1], bead.reach, brush_slot as f32,
             bead.bend[0], bead.bend[1], bead.speed, bead.pressure,
             dwell_factor, bead.absorbance[0], bead.absorbance[1], bead.absorbance[2],
             bead.axis[0], bead.axis[1], bead.width, bead.length,
-            bead.elong, 0., 0., 0.,
+            bead.elong, groups[0] as f32, groups[1] as f32, 0.,
         ] {
             bead_bytes.extend_from_slice(&v.to_le_bytes());
         }
@@ -1491,8 +1496,8 @@ impl WetLayer {
         for v in [doc_w as u32, doc_h as u32, u32::from(self.selected), entries.len() as u32] {
             bead_bytes.extend_from_slice(&v.to_le_bytes());
         }
-        for i in 0..16 {
-            let entry = entries.get(i).map_or([0, 0, MISSING, 0], |&(t, s)| [t[0], t[1], s, 0]);
+        for (i, offset) in offsets.into_iter().enumerate() {
+            let entry = entries.get(i).map_or([0, 0, MISSING, 0], |&(t, s)| [t[0], t[1], s, offset]);
             for v in entry { bead_bytes.extend_from_slice(&v.to_le_bytes()); }
         }
         let bead_buf = crate::initialized_buffer(&self.device, &wgpu::util::BufferInitDescriptor {
@@ -1507,10 +1512,26 @@ impl WetLayer {
             list.as_entire_binding(), current.state.resource(), current.pops.resource(), current.deposit.resource(),
             spare.state.resource(), spare.pops.resource(), spare.deposit.resource(),
         ], [PITCH.div_ceil(8), PITCH.div_ceil(8), count]);
+        let group_grid = [groups[0], groups[1], count];
+        self.dispatch(encoder, Entry::BeadSamples, &[
+            spare.state.resource(), self.atlas.link.resource(), self.atlas.flux_a.resource(), self.atlas.flux_b.resource(),
+            self.brush_record.as_entire_binding(), bead_buf.as_entire_binding(),
+        ], group_grid);
         self.dispatch(encoder, Entry::BeadSolve, &[
-            spare.state.resource(), self.atlas.link.resource(), self.brush_record.as_entire_binding(),
-            bead_buf.as_entire_binding(), self.bead_result.as_entire_binding(),
+            self.atlas.flux_b.resource(), self.brush_record.as_entire_binding(), bead_buf.as_entire_binding(), self.bead_result.as_entire_binding(),
         ], [1, 1, 1]);
+        if bead.bend != [0.; 2] {
+            let weights = self.bound(Entry::BeadWeights, &[
+                self.atlas.flux_a.resource(), self.atlas.flux_b.resource(), bead_buf.as_entire_binding(), self.bead_result.as_entire_binding(),
+            ]);
+            let bisect = self.bound(Entry::BeadBisect, &[
+                self.atlas.flux_b.resource(), bead_buf.as_entire_binding(), self.bead_result.as_entire_binding(),
+            ]);
+            for _ in 0..24 {
+                self.run(encoder, Entry::BeadWeights, &[&weights], group_grid);
+                self.run(encoder, Entry::BeadBisect, &[&bisect], [1, 1, 1]);
+            }
+        }
         self.dispatch(encoder, Entry::BeadApply, &[
             self.slots.as_entire_binding(), list.as_entire_binding(),
             spare.state.resource(), spare.pops.resource(), spare.deposit.resource(), self.atlas.link.resource(),
@@ -1584,7 +1605,6 @@ impl WetLayer {
                 self.run(encoder, Entry::Grow, &[&group, &self.selection], [SLOT_CELLS / 16, SLOT_CELLS / 16, count]);
             }
         }
-        let step_groups = [SLOT_CELLS / self.pipelines.step[0], SLOT_CELLS / self.pipelines.step[1]];
         for chunk in 0..self.resident.counts.len() {
             let count = self.resident.counts[chunk];
             let flux_g = self.cached(Entry::FluxLbm, chunk, |layer| {
@@ -1596,7 +1616,7 @@ impl WetLayer {
                     layer.pipelines.parity[input].as_entire_binding(), layer.atlas.hold.resource(),
                 ])
             });
-            self.run(encoder, Entry::FluxLbm, &[&flux_g], [step_groups[0], step_groups[1], count]);
+            self.run(encoder, Entry::FluxLbm, &[&flux_g], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
         }
         for chunk in 0..self.resident.counts.len() {
             let count = self.resident.counts[chunk];
@@ -1610,7 +1630,7 @@ impl WetLayer {
                     layer.pipelines.parity[input].as_entire_binding(),
                 ])
             });
-            self.run(encoder, Entry::Settle, &[&settle_g], [step_groups[0], step_groups[1], count]);
+            self.run(encoder, Entry::Settle, &[&settle_g], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
         }
         for chunk in 0..self.resident.counts.len() {
             let count = self.resident.counts[chunk];

@@ -68,7 +68,6 @@ fn simple_brush_and_dabs(dabs: &[SimpleDab]) -> Option<(BrushRecordInit, [f32; 2
         let rb = (d.radii[0].max(d.radii[1]) / CELL_PIXELS as f32).max(0.25);
         Dab {
             centre: c,
-            tip: c,
             axis: [1.0, 0.0],
             move_dir: [1.0, 0.0],
             rb,
@@ -557,6 +556,28 @@ fn injection_scales_each_population_with_the_water() {
 }
 
 #[test]
+fn only_an_underfilled_brush_touches_film_outside_its_contact() {
+    let h = Harness::new(true);
+    for (load, suction) in [(0.499, true), (0.5, false)] {
+        let mut layer = h.layer(&[[0, 0]]);
+        let (mut init, tip, mut dabs) = simple_brush_and_dabs(&[SimpleDab {
+            center: [130.; 2], radii: [32.; 2], rotation: [1., 0.], hardness: 1., water: 1.,
+            absorbance: [0.5; 3], pickup: 1., flow: 1.,
+        }]).unwrap();
+        init.wp[0] = init.tip_cap[3] * load;
+        dabs[0].reach_cells = 19.;
+        h.set_tile(&layer, [0, 0], |_| Cell { deposit: [0.; 4], ..prewet(2., 0.) });
+        h.run_with_uploads(|encoder, uploads| {
+            layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
+            layer.inject_stroke(encoder, uploads, 0, &dabs, false, false).unwrap();
+        });
+        let i = 32 * 64 + 44;
+        assert_eq!(h.tile_rgba(&layer, 0, [0, 0])[i][0] < 2., suction);
+        assert_eq!(h.tile_rgba(&layer, 2, [0, 0])[i][3] > 0., suction);
+    }
+}
+
+#[test]
 fn a_dab_without_flow_or_covered_pixels_leaves_no_water_pigment_or_extent() {
     let h = Harness::new(true);
     let mut layer = h.layer(&[[0, 0]]);
@@ -584,37 +605,6 @@ fn the_extent_grows_into_wet_cells_only_on_growth_ticks() {
     assert!(f32::from_bits(h.activity(&layer, 0)[2]) >= 1., "growth reports its tile as changed");
     let words = h.words(&layer, [0, 0]);
     assert!(words.iter().enumerate().all(|(i, &w)| if i % 64 < 32 { w == u32::MAX } else { i % 64 == 32 || w == 0 }), "{:x?}", &words[..64]);
-}
-
-#[test]
-fn adapters_step_in_8_by_8_groups() {
-    assert_eq!([384, 512, 513, 1024].map(step_group), [[8, 8]; 4]);
-}
-
-#[test]
-fn a_renderer_chooses_its_watercolor_step_group_from_its_adapter() {
-    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    assert_eq!(pipelines(&r).step, step_group(r.adapter().limits().max_compute_invocations_per_workgroup));
-}
-
-#[test]
-fn an_8_by_8_step_writes_every_field_and_activity_word_a_16_by_16_step_writes() {
-    let h = Harness::new(false);
-    let tiles = [[0, 0], [1, 0], [2, 0], [0, 1], [2, 1], [1, 2]];
-    let layers = [[8, 8], [16, 16]].map(|step| {
-        let shaped = Arc::new(Pipelines::new(&h.r.device, &h.r.queue, step));
-        pollster::block_on(h.r.device.compilation().unwrap().prepare_all(shaped.kernels())).unwrap();
-        let mut layer = h.layer_with(shaped, &tiles, [1 << 16; 2]);
-        for &tile in &tiles { h.set_tile(&layer, tile, |[x, y]| { let c = painted(x as i32, y as i32); Cell { pops: [c.state[0] / 6.; 4], ..c } }); }
-        h.steps(&mut layer, 0..6, Look::default());
-        layer
-    });
-    for &tile in &tiles {
-        for (plane, (narrow, wide)) in h.padded(&layers[0], tile).iter().zip(&h.padded(&layers[1], tile)).enumerate() {
-            assert!(narrow == wide, "tile {tile:?} plane {plane}");
-        }
-        assert_eq!(h.activity(&layers[0], layers[0].slot(tile).unwrap()), h.activity(&layers[1], layers[1].slot(tile).unwrap()), "tile {tile:?}");
-    }
 }
 
 #[test]
@@ -1409,13 +1399,22 @@ fn a_dab_between_a_sample_and_its_observation_keeps_the_tile_growing() {
     }
 }
 
+fn without_dry_tile_culling() -> String {
+    let mut source = include_str!("sim.wgsl").to_owned();
+    for name in ["tile_is_dry_culled_ro", "tile_is_dry_culled_rw"] {
+        let signature = format!("fn {name}(index: u32) -> bool {{");
+        let start = source.find(&signature).unwrap() + signature.len();
+        let end = start + source[start..].find("\n}").unwrap();
+        source.replace_range(start..end, " return false;");
+    }
+    source
+}
+
 #[test]
 fn still_dry_step_bypass_matches_full_transport_across_dry_rim_and_settling_cells() {
     let h = Harness::new(false);
     let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
-    let sim = include_str!("sim.wgsl");
-    assert_eq!(sim.matches("fn dry_cull_enabled() -> bool { return true; }").count(), 1, "sim.wgsl must contain one dry-cull switch");
-    let full_sim = sim.replacen("fn dry_cull_enabled() -> bool { return true; }", "fn dry_cull_enabled() -> bool { return false; }", 1);
+    let full_sim = without_dry_tile_culling();
     let look = Look::default();
     let receivers = [[10u32, 80], [20, 80], [30, 80], [40, 80]];
     let fixture = |[x, y]: [u32; 2]| {
@@ -1445,40 +1444,36 @@ fn still_dry_step_bypass_matches_full_transport_across_dry_rim_and_settling_cell
             _ => empty,
         }
     };
-    for shape in [[8, 8], [16, 16]] {
-        let fast_p = Arc::new(Pipelines::new(&h.r.device, &h.r.queue, shape));
-        let full_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, shape, &full_sim));
-        pollster::block_on(h.r.device.compilation().unwrap().prepare_all(fast_p.kernels())).unwrap();
-        pollster::block_on(h.r.device.compilation().unwrap().prepare_all(full_p.kernels())).unwrap();
-        let mut fast = h.layer_with(fast_p, &tiles, [1 << 16; 2]);
-        let mut full = h.layer_with(full_p, &tiles, [1 << 16; 2]);
-        for layer in [&mut fast, &mut full] {
-            for &tile in &tiles { h.set_tile(layer, tile, fixture); }
-        }
-        for range in [0..1, 1..24] {
-            for layer in [&mut fast, &mut full] { h.steps(layer, range.clone(), look); }
-            for &tile in &tiles {
-                assert!(h.padded(&fast, tile) == h.padded(&full, tile), "shape {shape:?} tile {tile:?} after {range:?}");
-                assert_eq!(h.activity(&fast, fast.slot(tile).unwrap()), h.activity(&full, full.slot(tile).unwrap()),
-                    "shape {shape:?} tile {tile:?} activity after {range:?}");
-            }
-            if range == (0..1) {
-                let tile01 = h.tile_rgba(&fast, 0, [0, 1]);
-                for [rx, ry] in receivers {
-                    let received = tile01[((ry - 64) * 64 + rx) as usize];
-                    assert!(received[0] > 0., "shape {shape:?} dry receiver ({rx},{ry}) must receive incoming axis population: {received:?}");
-                }
-            }
-        }
-        let settled_dry = h.tile_rgba(&fast, 2, [0, 0])[10 * 64 + 28];
-        assert_eq!(settled_dry, [0.4, 0.25, 0.1, 0.], "still dry settled pigment is preserved");
-        let peak_cell = h.tile_rgba(&fast, 2, [0, 0])[10 * 64 + 50];
-        assert_eq!(peak_cell[3], 0.8, "peak saturation is preserved on dry cells: {peak_cell:?}");
-        let settling_state = h.tile_rgba(&fast, 0, [1, 0])[10 * 64 + 10];
-        let settling_dep = h.tile_rgba(&fast, 2, [1, 0])[10 * 64 + 10];
-        assert_eq!(settling_state, [0.; 4], "dry settling cell clears suspended pigment");
-        assert!(settling_dep[0] > 0.4, "dry settling cell moves suspended pigment to deposit: {settling_dep:?}");
+    let full_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &full_sim));
+    pollster::block_on(h.r.device.compilation().unwrap().prepare_all(full_p.kernels())).unwrap();
+    let mut fast = h.layer_in(&tiles, [1 << 16; 2]);
+    let mut full = h.layer_with(full_p, &tiles, [1 << 16; 2]);
+    for layer in [&mut fast, &mut full] {
+        for &tile in &tiles { h.set_tile(layer, tile, fixture); }
     }
+    for range in [0..1, 1..24] {
+        for layer in [&mut fast, &mut full] { h.steps(layer, range.clone(), look); }
+        for &tile in &tiles {
+            assert!(h.padded(&fast, tile) == h.padded(&full, tile), "tile {tile:?} after {range:?}");
+            assert_eq!(h.activity(&fast, fast.slot(tile).unwrap()), h.activity(&full, full.slot(tile).unwrap()),
+                "tile {tile:?} activity after {range:?}");
+        }
+        if range == (0..1) {
+            let tile01 = h.tile_rgba(&fast, 0, [0, 1]);
+            for [rx, ry] in receivers {
+                let received = tile01[((ry - 64) * 64 + rx) as usize];
+                assert!(received[0] > 0., "dry receiver ({rx},{ry}) must receive incoming axis population: {received:?}");
+            }
+        }
+    }
+    let settled_dry = h.tile_rgba(&fast, 2, [0, 0])[10 * 64 + 28];
+    assert_eq!(settled_dry, [0.4, 0.25, 0.1, 0.], "still dry settled pigment is preserved");
+    let peak_cell = h.tile_rgba(&fast, 2, [0, 0])[10 * 64 + 50];
+    assert_eq!(peak_cell[3], 0.8, "peak saturation is preserved on dry cells: {peak_cell:?}");
+    let settling_state = h.tile_rgba(&fast, 0, [1, 0])[10 * 64 + 10];
+    let settling_dep = h.tile_rgba(&fast, 2, [1, 0])[10 * 64 + 10];
+    assert_eq!(settling_state, [0.; 4], "dry settling cell clears suspended pigment");
+    assert!(settling_dep[0] > 0.4, "dry settling cell moves suspended pigment to deposit: {settling_dep:?}");
 }
 
 #[test]
@@ -1493,9 +1488,7 @@ fn unselected_grow_shortcut_matches_masked_path_with_and_without_selection_edge(
     let needle = "if brush_selection.info.y == 0u {";
     assert_eq!(grow_src.matches(needle).count(), 1, "fn grow must contain one unselected branch");
     let masked_sim = format!("{}{}{}", &sim[..grow_at], grow_src.replacen(needle, "if false {", 1), &sim[grow_end..]);
-    let fast_p = Arc::new(Pipelines::new(&h.r.device, &h.r.queue, [8, 8]));
-    let ref_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, [8, 8], &masked_sim));
-    pollster::block_on(h.r.device.compilation().unwrap().prepare_all(fast_p.kernels())).unwrap();
+    let ref_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &masked_sim));
     pollster::block_on(h.r.device.compilation().unwrap().prepare_all(ref_p.kernels())).unwrap();
     let header = [0u32, 0, 512, 512, 0, 2, 0, 0];
     let row_words: Vec<u32> = (0..128u32).map(|w| {
@@ -1515,7 +1508,7 @@ fn unselected_grow_shortcut_matches_masked_path_with_and_without_selection_edge(
         Cell { word, ..prewet(if wet { 1.5 } else { 0. }, if wet { 0.3 } else { 0. }) }
     };
     for (selected, label) in [(None, "unselected"), (Some(&selection), "selection edge")] {
-        let mut fast = h.layer_with(fast_p.clone(), &tiles, extent);
+        let mut fast = h.layer_in(&tiles, extent);
         let mut reference = h.layer_with(ref_p.clone(), &tiles, extent);
         for layer in [&mut fast, &mut reference] {
             layer.select(selected);
@@ -1718,12 +1711,13 @@ fn dispatch_list_packs_4097_sentinels_and_last_chunk_runs_only_the_final_id() {
     let mut sentinels: Vec<u32> = (0..DISPATCH_SLOTS as u32).map(|i| 0xBEEF_0000 + i).collect();
     sentinels.push(slot_a);
     let (init, tip, gpu_dabs) = simple_brush_and_dabs(&[SimpleDab { center: [256., 128.], radii: [240.; 2], rotation: [1., 0.], hardness: 1., water: 1.5, absorbance: [0.8, 0.4, 0.2], pickup: 1., flow: 1. }]).unwrap();
-    let dab_bytes: Vec<u8> = gpu_dabs[0].words().into_iter().flat_map(f32::to_le_bytes).collect();
-    let dabs_buf = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &dab_bytes, usage: wgpu::BufferUsages::STORAGE });
+    let dabs_buf = layer.dab_packet(&gpu_dabs, &[slot_a, slot_b]).unwrap();
     let meta = layer.dab_meta([0, 0, 0, 0]).unwrap();
 
     h.run_with_uploads(|encoder, uploads| {
         layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
+        layer.write_inject_list(encoder, uploads, &[slot_a, slot_b]).unwrap();
+        layer.bin_dabs(encoder, &dabs_buf);
         uploads.write_mapped(&mut **encoder, &list.buffers[1], 0, DISPATCH_BYTES as u64,
             |mapped| crate::vector::fill_words(mapped, 0, poison.iter().copied())).unwrap();
         list.write(&mut **encoder, uploads, &sentinels).unwrap();
@@ -2218,24 +2212,17 @@ fn two_injects_in_one_encoder_reuse_inject_list_in_submission_order() {
 #[test]
 fn partial_workgroup_document_edge_treats_outside_cells_as_wet() {
     let h = Harness::new(true);
-    let run = |step: [u32; 2]| {
-        let shaped = Arc::new(Pipelines::new(&h.r.device, &h.r.queue, step));
-        pollster::block_on(h.r.device.compilation().unwrap().prepare_all(shaped.kernels())).unwrap();
-        let mut layer = h.layer_with(shaped, &[[0, 0]], [20, 32]);
-        h.set_tile(&layer, [0, 0], |[x, y]| {
-            if x < 5 && y < 8 {
-                Cell { state: [1.0, 0., 0., 0.], pops: [0.; 4], deposit: [0., 0., 0., 1.0], word: u32::MAX }
-            } else {
-                Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
-            }
-        });
-        h.steps(&mut layer, 0..1, Look { drying: 1., rewet_lift: 0., pin: 0.7 });
-        h.tile_rgba(&layer, 0, [0, 0])[3 * 64 + 4][0]
-    };
-    let w8 = run([8, 8]);
-    let w16 = run([16, 16]);
-    assert!((w8 - 0.99875).abs() < 1e-6, "partial 8x8 workgroup edge cell (4,3) must retain 0.99875 water, got {w8}");
-    assert_eq!(w8.to_bits(), w16.to_bits(), "8x8 ({w8}) and 16x16 ({w16}) must agree at partial document edge");
+    let mut layer = h.layer_in(&[[0, 0]], [20, 32]);
+    h.set_tile(&layer, [0, 0], |[x, y]| {
+        if x < 5 && y < 8 {
+            Cell { state: [1.0, 0., 0., 0.], pops: [0.; 4], deposit: [0., 0., 0., 1.0], word: u32::MAX }
+        } else {
+            Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 }
+        }
+    });
+    h.steps(&mut layer, 0..1, Look { drying: 1., rewet_lift: 0., pin: 0.7 });
+    let edge_water = h.tile_rgba(&layer, 0, [0, 0])[3 * 64 + 4][0];
+    assert!((edge_water - 0.99875).abs() < 1e-6, "edge cell retained {edge_water} water");
 }
 
 #[test]
@@ -2254,7 +2241,7 @@ fn saturated_four_face_donor_packing_conserves_and_bounds_retention() {
     let retained = after[32 * 64 + 32][1];
     let transferred = after[32 * 64 + 33][1] + after[32 * 64 + 31][1] + after[33 * 64 + 32][1] + after[31 * 64 + 32][1];
     assert!((retained + transferred - 1.0).abs() < 1e-5, "mass conserved: retained={retained} transferred={transferred}");
-    assert!(retained >= 0.1 && (retained - 0.1).abs() < 0.005, "packed donor allowance must retain within 0.005 of A9 0.1 without under-retaining, got {retained}");
+    assert!(retained >= 0.1 && (retained - 0.1).abs() < 0.005, "packed donor allowance must retain within 0.005 of the 0.1 reserve without under-retaining, got {retained}");
 }
 
 #[test]
@@ -4052,12 +4039,8 @@ fn split_dispatch_lists_deliver_flux_across_seam_before_settle() {
 #[test]
 fn exact_dry_tile_cull_matches_full_across_two_parity_flips_and_rewet_across_seam() {
     let h = Harness::new(true);
-    let no_cull_sim = include_str!("sim.wgsl").replace(
-        "fn dry_cull_enabled() -> bool { return true; }",
-        "fn dry_cull_enabled() -> bool { return false; }",
-    );
-    assert_ne!(no_cull_sim, include_str!("sim.wgsl"));
-    let full_pipes = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, step_group(512), &no_cull_sim));
+    let no_cull_sim = without_dry_tile_culling();
+    let full_pipes = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &no_cull_sim));
     pollster::block_on(h.r.device.compilation().unwrap().prepare_all(full_pipes.kernels())).unwrap();
     let tiles = [[0, 0], [1, 0], [2, 0]];
     let mut culled = h.layer_in(&tiles, [1024, 256]);
@@ -4312,7 +4295,7 @@ fn tilted_taps_lay_the_heel_toward_the_handle_and_the_chisel_across_it() {
 }
 
 #[test]
-fn cp5_five_tip_shapes_dry_brush_tooth_and_lifting_water_tools_behave_distinctly() {
+fn five_tip_shapes_dry_brush_tooth_and_lifting_water_tools_behave_distinctly() {
     use layer_core::{DefaultBrushPreset, StrokeTool, WatercolorTip};
     use layer_render::DabStyle;
 
@@ -4597,7 +4580,7 @@ fn sum_paper_water_and_pigment(h: &Harness, layer: &WetLayer, tiles: &[[u32; 2]]
 }
 
 #[test]
-fn steer31_build1_water_and_pigment_ledger_conserves_brush_plus_paper_and_caps_pickup_and_tip() {
+fn water_and_pigment_ledger_conserves_brush_plus_paper_and_caps_pickup_and_tip() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     use layer_render::DabStyle;
 
@@ -4849,7 +4832,7 @@ fn trace_pickup_preserves_each_clean_colour_across_injects_before_a_tick() {
 }
 
 #[test]
-fn steer31_build2_per_dab_colour_and_opacity_mappings_with_separate_paper_pickup() {
+fn per_dab_colour_and_opacity_mappings_with_separate_paper_pickup() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     use layer_render::DabStyle;
 
@@ -4918,7 +4901,7 @@ fn steer31_build2_per_dab_colour_and_opacity_mappings_with_separate_paper_pickup
 }
 
 #[test]
-fn steer31_build4_hair_shear_follows_open_faces_across_closed_selection() {
+fn hair_shear_follows_open_faces_across_closed_selection() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     use layer_render::DabStyle;
 
@@ -5011,7 +4994,7 @@ fn shear_bounds_each_colour_correction_and_restores_a_vanished_channel() {
 }
 
 #[test]
-fn steer31_build7_ridge_seam_conservation_and_shear_zero_after_sum() {
+fn ridge_seam_conservation_and_shear_zero_after_sum() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     use layer_render::DabStyle;
 
@@ -5107,7 +5090,50 @@ fn steer31_build7_ridge_seam_conservation_and_shear_zero_after_sum() {
 }
 
 #[test]
-fn steer33_seam_translation_invariance() {
+fn a_bent_lift_positions_its_water_on_the_wet_part_of_the_contact_across_tiles() {
+    let h = Harness::new(true);
+    let tiles = [[1, 0], [0, 0]];
+    let mut layer = h.layer_in(&tiles, [512, 256]);
+    let initial = |x: u32, y: u32| if x < 67 || y >= 32 { 0.25 } else { 0.0 };
+    for &tile in &tiles { h.set_tile(&layer, tile, |[x, y]| prewet(initial(x, y), 0.)); }
+    let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Mop);
+    let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+    let dab = crate::tests::test_dab([252., 128.], [0., 0., 1., 1.], brush.flow);
+    let (_, mut init, tip) = wet::StrokeRecord::open(0, &dab, &style);
+    init.tip_cap[3] = 100.;
+    init.wp[0] = 90.;
+    let bead = wet::LastPatch { centre: [63., 32.], axis: [1., 0.], width: 10., length: 18.,
+        elong: 0., reach: 18., bend: [0.14, 0.], speed: 0., pressure: 1., absorbance: [0.; 3] };
+    h.run_with_uploads(|e, u| {
+        layer.open_brush(e, u, 0, &init, tip).unwrap();
+        layer.apply_bead(e, u, &bead, 1., 0).unwrap();
+    });
+    let (mut foot, mut moment, mut amount, mut actual_moment) = (0., 0., 0., 0.);
+    let mut far = f64::NEG_INFINITY;
+    for tile in tiles {
+        for (i, state) in h.tile_rgba(&layer, 0, tile).iter().enumerate() {
+            let x = tile[0] * SLOT_CELLS + i as u32 % SLOT_CELLS;
+            let y = i as u32 / SLOT_CELLS;
+            let along = f64::from(x) - 63.;
+            let distance = (along / 18.).hypot((f64::from(y) - 32.) / 10.);
+            let added = f64::from(state[0] - initial(x, y));
+            if initial(x, y) == 0. || distance >= 1. { assert_eq!(added, 0.); continue; }
+            let weight = (1. - distance).powf(0.4);
+            foot += weight;
+            moment += weight * along;
+            far = far.max(along);
+            amount += added;
+            actual_moment += added * along;
+        }
+    }
+    let base = moment / foot;
+    let goal = base + 0.8 * (18.0_f64 * 0.14).min(far - base);
+    assert!((amount - 8.25).abs() < 0.001, "released {amount}");
+    assert!((actual_moment / amount - goal).abs() < 0.001, "centroid {}, expected {goal}", actual_moment / amount);
+}
+
+#[test]
+fn seam_translation_invariance() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     use layer_render::DabStyle;
 
@@ -5230,7 +5256,7 @@ fn steer33_seam_translation_invariance() {
 }
 
 #[test]
-fn steer33_dry_brush_tooth_gating_and_release_max_normalization() {
+fn dry_brush_tooth_gating_and_release_max_normalization() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     use layer_render::DabStyle;
 
@@ -5385,6 +5411,35 @@ fn a_lifting_brush_spreads_hair_drag_across_the_wet_contact() {
     assert!(center > 0.01 && shoulder > 0.5 * center, "lifting drag {center} at center and {shoulder} two cells away");
     let [center, shoulder] = drag(1.0);
     assert!(center > 0.01 && shoulder < 0.25 * center, "loaded brush lost its separate hair tracks");
+}
+
+#[test]
+fn broad_short_dabs_match_the_full_contact_path_in_water_and_on_dry_paper() {
+    let h = Harness::new(false);
+    let simple = SimpleDab { center: [128., 128.], radii: [36.; 2], rotation: [1., 0.], hardness: 0.7,
+        water: 0.55, absorbance: [1., 0.6, 0.2], pickup: 0.9, flow: 0.85 };
+    let (mut init, tip, dabs) = simple_brush_and_dabs(&[simple]).unwrap();
+    init.aux_p[2] = 0.;
+    let first = Dab { sweep: [2., -2.], elong_s: 0.65, ..dabs[0] };
+    let second = Dab { centre: [35.2, 32.1], absorbance: [0.1, 0.6, 1.], ..first };
+    let boundary = Dab { rb: 3., sweep: [0.75; 2], ..first };
+    assert!(boundary.uses_cell_midpoint());
+    assert!(!Dab { rb: 2.99, ..boundary }.uses_cell_midpoint());
+    assert!(!Dab { sweep: [0., 2.], ..boundary }.uses_cell_midpoint());
+    let run = |idle_radius| {
+        let mut layer = h.layer_in(&[[0, 0]], [256; 2]);
+        h.set_tile(&layer, [0, 0], |[x, _]| prewet(if x < 32 { 1.8 } else { 0. }, 0.07));
+        let idle = Dab { rb: idle_radius, exchange_rate: 0., sweep: [0.; 2], ..second };
+        h.run_with_uploads(|encoder, uploads| {
+            layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
+            layer.inject_stroke(encoder, uploads, 0, &[first, second, idle], false, false).unwrap();
+        });
+        (h.padded(&layer, [0, 0]), read_brush_record(&h, &layer, 0))
+    };
+    let (midpoint, record) = run(3.);
+    let (full, reference_record) = run(2.);
+    assert!(midpoint == full);
+    assert_eq!(record, reference_record);
 }
 
 #[test]
@@ -5640,4 +5695,69 @@ fn moving_one_puddle_leaves_water_across_dry_paper_at_rest() {
         }
     }
     assert!(left_peak > 0.05);
+}
+
+fn tip_exchange_gap(seconds: f32) {
+    use layer_core::{DefaultBrushPreset as P, StrokeTool};
+    let h = Harness::new(true);
+    let mut brush = layer_core::default_brush(P::WatercolorWash);
+    brush.diameter = 64.;
+    brush.transport.as_mut().unwrap().water_load = 1.;
+    let style = layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut pen = crate::tests::test_dab([128.; 2], [0.2, 0.2, 0.2, 1.], brush.flow);
+    pen.radii = [16.; 2];
+    pen.contact[0] = 1.;
+    pen.previous_contact = [1. / 240., 1., 0., 0.];
+    let (mut stroke, mut init, tip) = wet::StrokeRecord::open(0, &pen, &style);
+    init.stock = [0.; 4];
+    let (first, _) = stroke.advance(&pen, &style).unwrap();
+    let mut layer = h.layer_in(&[[0, 0]], [256; 2]);
+    h.set_tile(&layer, [0, 0], |_| prewet(2., 0.));
+    h.run_with_uploads(|enc, uploads| {
+        layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+        layer.inject_stroke(enc, uploads, 0, &[first], false, false).unwrap();
+    });
+    let before = read_brush_record(&h, &layer, 0);
+    let ct = (before[68] * first.absorbance[0] + before[64]) / (3. * init.phys[0].powi(2));
+    let peak_before = h.tile_rgba(&layer, 0, [0, 0]).iter().map(|s| s[1] / s[0]).fold(0., f32::max);
+    pen.center.x += 4.;
+    pen.motion = [4., 0.];
+    pen.previous_contact[0] = seconds;
+    let (next, _) = stroke.advance(&pen, &style).unwrap();
+    h.run_with_uploads(|enc, uploads| layer.inject_stroke(enc, uploads, 0, &[next], false, false).unwrap());
+    let peak = h.tile_rgba(&layer, 0, [0, 0]).iter().map(|s| s[1] / s[0]).fold(0., f32::max);
+    assert!(peak_before > 0.001 && peak > peak_before, "tip must deliver pigment");
+    assert!(peak <= ct.max(peak_before) * 1.00001, "gap {seconds} overshot the tip concentration: {peak} > {ct}");
+}
+
+#[test]
+fn a_sparse_100ms_gap_does_not_overshoot_tip_concentration() { tip_exchange_gap(0.1); }
+
+#[test]
+fn a_held_500ms_gap_does_not_overshoot_tip_concentration() { tip_exchange_gap(0.5); }
+
+#[test]
+fn a_ten_pixel_tip_feeds_the_middle_of_a_fast_sample_interval() {
+    let h = Harness::new(true);
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
+    brush.diameter = 10.;
+    let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+    let mut pen = crate::tests::test_dab([100., 128.], [0.2, 0.2, 0.2, 1.], brush.flow);
+    pen.radii = [5.; 2];
+    pen.contact[0] = 1.;
+    pen.previous_contact = [1. / 60., 1., 0., 0.];
+    let (mut stroke, mut init, tip) = wet::StrokeRecord::open(0, &pen, &style);
+    init.stock = [0.; 4];
+    let (first, _) = stroke.advance(&pen, &style).unwrap();
+    pen.center.x += 25.;
+    pen.motion = [25., 0.];
+    let (second, _) = stroke.advance(&pen, &style).unwrap();
+    let mut layer = h.layer_in(&[[0, 0]], [256; 2]);
+    h.set_tile(&layer, [0, 0], |_| prewet(2., 0.));
+    h.run_with_uploads(|enc, uploads| {
+        layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+        layer.inject_stroke(enc, uploads, 0, &[first, second], false, false).unwrap();
+    });
+    let state = h.tile_rgba(&layer, 0, [0, 0]);
+    assert!(state[31 * 64 + 28][1] > 0.001, "tip pigment must reach halfway between samples");
 }

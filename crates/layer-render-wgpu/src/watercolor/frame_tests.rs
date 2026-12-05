@@ -2286,7 +2286,7 @@ fn aba_packet_collects_due_forces_for_target_before_first_exchange() {
 }
 
 #[test]
-fn contact_early_a8_cost_is_included_in_catch_up_budget_decision() {
+fn early_coarse_flow_cost_is_included_in_catch_up_budget_decision() {
     let mut wet = super::wet::Wet::default();
     wet.set_display_rate(60);
     wet.timed(2_000_000, Gpu::Elapsed(4_000_000));
@@ -2298,7 +2298,7 @@ fn contact_early_a8_cost_is_included_in_catch_up_budget_decision() {
     wet_full.timed(2_000_000, Gpu::Elapsed(4_000_000));
     wet_full.timeline_mut().start(0);
     wet_full.stepped(4_000_000 + 2_000_000);
-    assert_eq!(wet_full.due_for(34_000_000), 1, "combined 4 ms early A8 + 2 ms lattice cost must cap catch-up to 1 tick");
+    assert_eq!(wet_full.due_for(34_000_000), 1, "combined 4 ms early coarse flow + 2 ms lattice cost must cap catch-up to 1 tick");
 
     let extent = [512, 512];
     let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
@@ -2333,7 +2333,7 @@ fn contact_early_a8_cost_is_included_in_catch_up_budget_decision() {
     ];
     submit_ready(&mut r, FramePacket { dabs: &two_dabs, dab_batches: &two_batches, ..packet(doc.scene(), extent) }).unwrap();
     idle_in(&mut r, &doc, extent);
-    assert_eq!(r.wet.step_costs(), 0, "unmeasured second early A8 must not leak a lattice-only sample into cost history");
+    assert_eq!(r.wet.step_costs(), 0, "unmeasured second early coarse flow must not leak a lattice-only sample into cost history");
 
     std::thread::sleep(Duration::from_millis(22));
     let mut move_a2 = blue([272., 256.], 32.);
@@ -2341,7 +2341,7 @@ fn contact_early_a8_cost_is_included_in_catch_up_budget_decision() {
     move_a2.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
     let one_batch = [DabBatch { stroke_id: StrokeId(1), first_dab: 0, dab_count: 1, first_stroke_dab: 2, stroke_end: false, style, damage: move_a2.bounds(), ..batch(ta) }];
     submit_ready(&mut r, FramePacket { dabs: &[move_a2], dab_batches: &one_batch, ..packet(doc.scene(), extent) }).unwrap();
-    until_in(&mut r, &doc, extent, "combined early A8 + lattice step cost sample resolves", |r| r.wet.step_costs() >= 1);
+    until_in(&mut r, &doc, extent, "combined early coarse flow + lattice step cost sample resolves", |r| r.wet.step_costs() >= 1);
 }
 
 #[test]
@@ -2953,9 +2953,9 @@ fn down_decides_level_and_due_count_together_before_early_coarse_and_finish() {
     let present_t3 = t0 + Duration::from_nanos(50_000_000);
     r.run_wet(0, promo_frame, present_t3, &mut enc_p).unwrap();
     assert!(r.wet.target(t).unwrap().state.momentum, "Down promoted before collecting forces and deciding due ticks");
-    assert!(r.wet.target(t).unwrap().coarse_done_this_frame, "promoted Down must run early A8 before inject on the same due decision");
+    assert!(r.wet.target(t).unwrap().coarse_done_this_frame, "promoted Down must run early coarse flow before inject on the same due decision");
     r.finish_wet(promo_frame, present_t3, &mut enc_p).unwrap();
-    assert_eq!(r.wet.target(t).unwrap().layer.steps(), steps_after_finish + 1, "finish consumes the same cached due count without re-running A8");
+    assert_eq!(r.wet.target(t).unwrap().layer.steps(), steps_after_finish + 1, "finish consumes the same cached due count without re-running coarse flow");
     r.uploads.finish(&enc_p);
     r.wet.abandon();
 }
@@ -3260,7 +3260,7 @@ fn budgeted_scheduler_skipped_tick_contact_frame_injects_and_displays_dabs() {
 }
 
 #[test]
-fn spacing_invariant_a8_force_and_stationary_stop_deceleration() {
+fn spacing_invariant_coarse_force_and_stationary_stop_deceleration() {
     let extent = [512, 512];
     let layer = paint_document(extent, "s16 flick spacing and stop");
     let target = target(&layer);
@@ -3422,7 +3422,7 @@ fn a_moving_tip_must_rest_on_the_paper_to_leave_a_lift_bead_at_any_size() {
 }
 
 #[test]
-fn cp5_bead_dwell_gate_separates_ease_off_from_50ms_hold_and_preserves_split_and_duplicate_up() {
+fn bead_dwell_gate_separates_ease_off_from_50ms_hold_and_preserves_split_and_duplicate_up() {
     let extent = [256, 256];
     let style = wash();
     let read_wb = |r: &WgpuRasterizer, target, slot| brush_record(r, target, slot)[0];
@@ -3536,7 +3536,7 @@ fn cp5_bead_dwell_gate_separates_ease_off_from_50ms_hold_and_preserves_split_and
 }
 
 #[test]
-fn cp5_separate_strokes_on_one_layer_preserve_first_wash_through_dry_regardless_of_second_preset() {
+fn separate_strokes_on_one_layer_preserve_first_wash_through_dry_regardless_of_second_preset() {
     let extent = [1024, 512];
     let run_pair = |second_preset: DefaultBrushPreset, wet_flow: f32, dry_flow: f32, distance: f32| {
         let layer = paint_document(extent, "two independent washes");
@@ -3630,7 +3630,7 @@ fn cp5_separate_strokes_on_one_layer_preserve_first_wash_through_dry_regardless_
 }
 
 #[test]
-fn steer29_new_second_wash_paper_clock_matches_whether_b_down_is_before_or_after_a() {
+fn new_second_wash_paper_clock_matches_whether_b_down_is_before_or_after_a() {
     let extent = [256, 256];
     let style = wash();
     let non_tick = 4_666_666u64;
@@ -3749,7 +3749,7 @@ fn steer29_new_second_wash_paper_clock_matches_whether_b_down_is_before_or_after
 }
 
 #[test]
-fn steer31_build3_512px_rigger_at_x728_immediate_zero_tick_display_matches_forced_bake_across_seam() {
+fn a_wide_rigger_matches_a_full_bake_across_the_seam_before_the_first_tick() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
 
     let extent = [1024, 512];
