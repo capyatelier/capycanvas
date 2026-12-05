@@ -12,7 +12,6 @@ fn resolve_icon_alias(name: &str) -> &str {
         "user-trash-symbolic" => "delete",
         "system-search-symbolic" => "search",
         "edit-undo-symbolic" => "undo",
-        "document-edit-symbolic" => "pencil",
         "pan-down-symbolic" => "chevron-down",
         "pan-end-symbolic" => "go-next",
         "view-refresh-symbolic" => "rotate-right",
@@ -53,6 +52,14 @@ pub fn capy_icons() -> Arc<dyn IconSet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_a_color_uses_the_document_edit_glyph() {
+        let icons = capy_icons();
+        let edit = icons.svg("document-edit-symbolic").unwrap();
+        assert_ne!(Some(edit), icons.svg("pencil"));
+        assert_eq!(Some(edit), icons.svg("layer-document-edit-symbolic"));
+    }
 
     #[test]
     fn capy_icons_resolve_toolkit_and_gnome_names() {

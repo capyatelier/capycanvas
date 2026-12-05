@@ -4,7 +4,7 @@ use crate::capy_app::{
 };
 use crate::owner::OwnerSender;
 use crate::owner_state::{BrushPixelsReady, OwnerMsg};
-use crate::pixel_work::PixelWorker;
+use crate::pixel_work::{PixelWorker, premultiply_rgba8};
 use ctk_runtime::state::{CompMsg, TextureKey, TexturePoolSpec};
 use layer_render::CanvasRenderer;
 use layer_ui::{BrushStamp, SWATCH_FRAME, Theme, UiSession};
@@ -21,10 +21,7 @@ fn bundled_rgba(id: u32) -> Option<Vec<u8>> {
         let bytes = layer_ui::bundled_brush_preview(id, theme)?;
         let (extent, mut rgba) = layer_color::photo::decode_rgba8_webp(bytes).ok()?;
         if extent != SWATCH_FRAME { return None; }
-        for pixel in rgba.chunks_exact_mut(4) {
-            let alpha = u16::from(pixel[3]);
-            for channel in &mut pixel[..3] { *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8; }
-        }
+        premultiply_rgba8(&mut rgba);
         if theme == Theme::Dark {
             atlas.extend_from_slice(&rgba[..stride]);
         }
@@ -221,10 +218,12 @@ mod tests {
                 assert_eq!(size, SWATCH_FRAME, "preset {id}/{name}");
                 let start = first_row as usize * stride;
                 let pixels = &rgba[start..start + expected.len()];
-                for (i, (actual, pixel)) in pixels.chunks_exact(4).zip(expected.chunks_exact(4)).enumerate() {
+                let (pixels, remainder) = pixels.as_chunks::<4>();
+                assert!(remainder.is_empty());
+                for (i, (actual, pixel)) in pixels.iter().zip(expected.as_chunks::<4>().0).enumerate() {
                     let alpha = f32::from(pixel[3]) / 255.;
                     let premul = |value| (f32::from(value) * alpha).round() as u8;
-                    assert_eq!(actual, [premul(pixel[0]), premul(pixel[1]), premul(pixel[2]), pixel[3]], "preset {id}/{name} pixel {i}");
+                    assert_eq!(*actual, [premul(pixel[0]), premul(pixel[1]), premul(pixel[2]), pixel[3]], "preset {id}/{name} pixel {i}");
                 }
             }
             let seam = height as usize / 2 * stride;

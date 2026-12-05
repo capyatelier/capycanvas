@@ -2677,7 +2677,20 @@ fn atlas_rotation_preserves_asymmetric_glyph_and_symbol_ink_and_damage() {
     let (upright, original_bounds) = render(0.);
     let (tilted, damage) = render(37.);
     let (sin, cos) = 37_f32.to_radians().sin_cos();
-    let alpha = |frame: &[u8], x: usize, y: usize| frame[4 * (y * 152 + x) + 3] >= 110;
+    let alpha = |frame: &[u8], x: i32, y: i32| -> f32 {
+        if (0..152).contains(&x) && (0..80).contains(&y) {
+            f32::from(frame[4 * (y as usize * 152 + x as usize) + 3])
+        } else {
+            0.
+        }
+    };
+    let upright_alpha = |x: f32, y: f32| {
+        let (x, y) = (x - 0.5, y - 0.5);
+        let (left, top) = (x.floor() as i32, y.floor() as i32);
+        let (u, v) = (x - left as f32, y - top as f32);
+        let sample_row = |row| alpha(&upright, left, row) * (1. - u) + alpha(&upright, left + 1, row) * u;
+        sample_row(top) * (1. - v) + sample_row(top + 1) * v
+    };
     for (i, bounds) in original_bounds.iter().enumerate() {
         let center = [bounds.x + bounds.width * 0.5, bounds.y + bounds.height * 0.5];
         let mut union = 0;
@@ -2688,10 +2701,10 @@ fn atlas_rotation_preserves_asymmetric_glyph_and_symbol_ink_and_damage() {
                 let point = [x as f32 + 0.5, y as f32 + 0.5];
                 let dx = point[0] - center[0];
                 let dy = point[1] - center[1];
-                let sx = (center[0] + cos * dx + sin * dy).floor() as i32;
-                let sy = (center[1] - sin * dx + cos * dy).floor() as i32;
-                let expected = (0..152).contains(&sx) && (0..80).contains(&sy) && alpha(&upright, sx as usize, sy as usize);
-                let actual = alpha(&tilted, x, y);
+                let sx = center[0] + cos * dx + sin * dy;
+                let sy = center[1] - sin * dx + cos * dy;
+                let expected = upright_alpha(sx, sy) >= 110.;
+                let actual = alpha(&tilted, x as i32, y as i32) >= 110.;
                 intersection += usize::from(expected && actual);
                 union += usize::from(expected || actual);
                 if actual {

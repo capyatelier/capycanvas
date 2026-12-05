@@ -1,6 +1,6 @@
 use crate::capy_app::{CapyUiEvent, CapyUiMsg, filter_preview_key, filter_preview_pool};
 use crate::owner::OwnerSender;
-use crate::pixel_work::PixelWorker;
+use crate::pixel_work::{PixelWorker, premultiply_rgba8};
 use crate::owner_state::{DecodedFilterPreview, FilterPreviewDemand, OwnerMsg};
 use ctk_runtime::state::{CompMsg, Delivery, UiMsg};
 use layer_canvas_host::display_color::ViewColor;
@@ -17,7 +17,8 @@ fn bundled_bytes(id: &str) -> Option<&'static [u8]> {
 
 fn decode_bundled(ids: Vec<Arc<str>>) -> Vec<DecodedFilterPreview> {
     ids.into_iter().filter_map(|id| {
-        let (extent, rgba) = layer_color::photo::decode_rgba8_webp(bundled_bytes(&id)?).ok()?;
+        let (extent, mut rgba) = layer_color::photo::decode_rgba8_webp(bundled_bytes(&id)?).ok()?;
+        premultiply_rgba8(&mut rgba);
         Some(DecodedFilterPreview { id, extent, rgba })
     }).collect()
 }
@@ -38,6 +39,7 @@ fn split_atlas(atlas: FilterPreviewImage, space: RgbSpace) -> Vec<DecodedFilterP
                     pixel[..3].copy_from_slice(&encoded);
                 }
             }
+            premultiply_rgba8(&mut rgba);
             DecodedFilterPreview { id, extent: [atlas.image.width, height], rgba }
         }).collect()
 }
@@ -192,24 +194,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn custom_preview_atlas_converts_wide_gamut_to_ui_srgb_without_changing_alpha() {
-        let atlas = FilterPreviewImage {
-            image: layer_render::ReadbackImage { request_id: 1, width: 1, height: 1, stride: 4, bytes: vec![200, 150, 50, 87] },
-            filters: vec![Arc::from("custom:test")],
-        };
-        let rows = split_atlas(atlas, RgbSpace::DisplayP3);
-        let expected = RgbSpace::DisplayP3.convert(RgbSpace::Srgb, [200., 150., 50.].map(|v| v / 255.))
-            .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
-        assert_eq!(&rows[0].rgba[..3], &expected);
-        assert_eq!(rows[0].rgba[3], 87);
+    fn custom_preview_atlas_converts_straight_color_before_premultiplying_for_upload() {
+        let straight = [200, 150, 50, 87];
+        for space in [RgbSpace::Srgb, RgbSpace::DisplayP3] {
+            let atlas = FilterPreviewImage {
+                image: layer_render::ReadbackImage { request_id: 1, width: 1, height: 1, stride: 4, bytes: straight.to_vec() },
+                filters: vec![Arc::from("custom:test")],
+            };
+            let rows = split_atlas(atlas, space);
+            let expected = space.convert(RgbSpace::Srgb, [200., 150., 50.].map(|v| v / 255.))
+                .map(|channel| {
+                    let encoded = (channel.clamp(0., 1.) * 255.).round();
+                    (encoded * f64::from(straight[3]) / 255.).round() as u8
+                });
+            assert_eq!(rows[0].rgba, [expected[0], expected[1], expected[2], straight[3]], "{space:?}");
+        }
     }
 
     #[test]
-    fn bundled_filter_uses_shipped_real_preview_pixels() {
-        let rows = decode_bundled(vec![Arc::from("curves")]);
+    fn bundled_filter_upload_matches_the_shipped_preview_at_every_alpha() {
+        let id = "curves";
+        let rows = decode_bundled(vec![Arc::from(id)]);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].extent, layer_render::FILTER_PREVIEW_SIZE);
-        assert_eq!(rows[0].rgba.len(), rows[0].extent.iter().product::<u32>() as usize * 4);
-        assert!(rows[0].rgba.windows(4).any(|p| p != &rows[0].rgba[..4]));
+        let (_, straight) = layer_color::photo::decode_rgba8_webp(bundled_bytes(id).unwrap()).unwrap();
+        assert_eq!(rows[0].rgba.len(), straight.len());
+        let pixels = straight.as_chunks::<4>().0;
+        assert!(pixels.iter().any(|p| (1..255).contains(&p[3])));
+        for (actual, &[r, g, b, a]) in rows[0].rgba.as_chunks::<4>().0.iter().zip(pixels) {
+            let channel = |v| (f32::from(v) * f32::from(a) / 255.).round() as u8;
+            assert_eq!(*actual, [channel(r), channel(g), channel(b), a]);
+        }
     }
 }

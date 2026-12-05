@@ -1,5 +1,14 @@
 use std::sync::mpsc;
 
+pub(crate) fn premultiply_rgba8(rgba: &mut [u8]) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel[..3] {
+            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
+}
+
 type Job = Box<dyn FnOnce() + Send>;
 
 #[derive(Clone)]

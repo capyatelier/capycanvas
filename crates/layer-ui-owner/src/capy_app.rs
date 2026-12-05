@@ -2206,7 +2206,7 @@ mod tests {
             .filter_map(|a| match a { CapyAction(OwnerMsg::DispatchAsync { action, .. }) => Some(action), _ => None })
             .collect();
         assert!(
-            before_ack.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Select { id, .. } } if *id == layer_a)),
+            before_ack.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } } if *id == layer_a)),
             "click before B presentation must select visible layer A ({layer_a}), got {before_ack:?}"
         );
 
@@ -2220,7 +2220,7 @@ mod tests {
             .filter_map(|a| match a { CapyAction(OwnerMsg::DispatchAsync { action, .. }) => Some(action), _ => None })
             .collect();
         assert!(
-            after_ack.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Select { id, .. } } if *id == layer_b)),
+            after_ack.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } } if *id == layer_b)),
             "click after B presentation must select layer B ({layer_b}), got {after_ack:?}"
         );
 
@@ -2407,7 +2407,7 @@ mod tests {
         for msg in staged { ui_tx.send(UiMsg::from(msg)).unwrap(); }
         sync();
         let selected: Vec<_> = action_rx.try_iter().filter_map(|a| match a {
-            CapyAction(OwnerMsg::DispatchAsync { action: UiAction::Layer { action: LayerAction::Select { id, .. } }, .. }) => Some(id),
+            CapyAction(OwnerMsg::DispatchAsync { action: UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } }, .. }) => Some(id),
             _ => None,
         }).collect();
         ui_tx.send(UiMsg::Shutdown).unwrap(); handle.join().unwrap();
@@ -2557,11 +2557,11 @@ mod tests {
             .filter_map(|a| match a { CapyAction(OwnerMsg::DispatchAsync { action, .. }) => Some(action), _ => None })
             .collect();
         assert!(
-            delivered.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Select { id, .. } } if *id == layer_a)),
+            delivered.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } } if *id == layer_a)),
             "queued Down(A) overtaken by ScenePresented(B) must select layer A ({layer_a}), got {delivered:?}"
         );
         assert!(
-            !delivered.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Select { id, .. } } if *id == layer_b)),
+            !delivered.iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } } if *id == layer_b)),
             "queued Down(A) must never select scene B's occupant ({layer_b}), got {delivered:?}"
         );
 
