@@ -563,6 +563,7 @@ impl ShellOwned {
 pub struct PresentedHitSnapshot {
     pub scene_seq: u64,
     pub regions: Arc<HitTestRegions>,
+    pub content_gesture: Option<Arc<dyn ctk::pointer::ContentGestureRegion>>,
     pub viewport: Option<ctk_scene::Size>,
     pub scroll_offsets: Arc<[(ScrollAreaKey, f32)]>,
     pub(crate) platform: Option<Arc<crate::ui::FramePlatform>>,
@@ -615,6 +616,7 @@ impl UiOwned {
             self.presented_hits.store(Arc::new(PresentedHitSnapshot {
                 scene_seq: frame.scene_seq,
                 regions: Arc::new(frame.scene.hit_regions.clone()),
+                content_gesture: frame.content_gesture.clone(),
                 viewport: Some(frame.scene.display_list.viewport),
                 scroll_offsets: offsets,
                 platform: Some(Arc::clone(&frame.platform)),
@@ -624,10 +626,15 @@ impl UiOwned {
     }
 
     pub fn pin_presented_scene_at(&self, pos: [f32; 2]) -> Option<Arc<PresentedHitSnapshot>> {
+        self.route_presented_scene_at(pos, |_| ()).ok()
+    }
+
+    pub(crate) fn route_presented_scene_at<T>(&self, pos: [f32; 2], content: impl FnOnce(&PresentedHitSnapshot) -> T)
+        -> Result<Arc<PresentedHitSnapshot>, T> {
         let mut pins = self.input_pins.lock().unwrap();
         let snap = self.presented_hits.load();
         if !snap.regions.opaque_at(pos) {
-            return None;
+            return Err(content(&snap));
         }
         let seq = snap.scene_seq;
         if seq != 0 {
@@ -637,7 +644,7 @@ impl UiOwned {
                 pins.push((seq, 1));
             }
         }
-        Some(Arc::clone(&snap))
+        Ok(Arc::clone(&snap))
     }
 
     pub(crate) fn unpin_scene(&self, scene_seq: u64, count: u32) {
@@ -863,6 +870,7 @@ impl SurfaceConfigure {
 }
 
 pub struct Frame {
+    pub content_gesture: Option<Arc<dyn ctk::pointer::ContentGestureRegion>>,
     pub(crate) platform: Arc<crate::ui::FramePlatform>,
     pub scene_seq: u64,
     pub configure_generation: u64,
@@ -1270,7 +1278,7 @@ pub mod test_support {
     use super::*;
 
     pub fn offer_scene(gate: &CanvasGeometryGate, cfg: SurfaceConfigure, epoch: CanvasEpoch, seq: u64, scene: SceneTransaction) -> Arc<Frame> {
-        let frame = Arc::new(Frame { scene_seq: seq, configure_generation: cfg.generation, canvas_epoch: epoch,
+        let frame = Arc::new(Frame { content_gesture: None, scene_seq: seq, configure_generation: cfg.generation, canvas_epoch: epoch,
             scene, platform: Arc::default(), direct_scroll_targets: Vec::new() });
         gate.offer_frame(CanvasPair { frame: frame.clone(), configure: cfg, input_ns: 0, ui_build_ns: 0 });
         frame

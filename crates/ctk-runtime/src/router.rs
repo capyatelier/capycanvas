@@ -84,6 +84,7 @@ pub enum RoutedContentEvent {
     },
     PointerHover(Option<([f32; 2], u64)>),
     Touch {
+        route: ContentTouchRoute,
         id: u64,
         phase: PointerPhase,
         position_physical: [f32; 2],
@@ -205,6 +206,7 @@ pub enum RouterAction {
     },
     ContentPointerHover(Option<([f32; 2], u64)>),
     ContentTouch {
+        route: ContentTouchRoute,
         id: u64,
         phase: PointerPhase,
         position_physical: [f32; 2],
@@ -219,6 +221,33 @@ pub enum RouterAction {
     },
 }
 
+enum TouchGesture {
+    None,
+    Content { id: u64, revision: u64 },
+    Competing { id: u64, origin: [f32; 2], time: InputTimestamp, claim: ctk::pointer::CompetingTouch },
+    Claimed(u64, ctk::pointer::TouchGrant),
+}
+
+impl TouchGesture {
+    fn yield_pending(&mut self) { if !matches!(self, Self::Claimed(..)) { *self = Self::None; } }
+    fn finish(&mut self, id: u64) {
+        match self {
+            Self::Content { id: active, .. } | Self::Claimed(active, _) | Self::Competing { id: active, .. } if *active == id => *self = Self::None,
+            _ => {}
+        }
+    }
+    fn route(&self, id: u64) -> ContentTouchRoute {
+        match self {
+            Self::Content { id: active, revision } if *active == id => ContentTouchRoute::SingleGesture(*revision),
+            Self::Claimed(active, grant) if *active == id => ContentTouchRoute::ClaimedGesture(grant.clone()),
+            _ => ContentTouchRoute::Direct,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContentTouchRoute { Direct, SingleGesture(u64), ClaimedGesture(ctk::pointer::TouchGrant) }
+
 pub struct InputRouter {
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
@@ -229,6 +258,7 @@ pub struct InputRouter {
     pointer_over_chrome: bool,
     touch_contacts: HashMap<i32, (u64, [f32; 2], CaptureTarget)>,
     next_touch_id: u64,
+    touch_gesture: TouchGesture,
     pen_captures: HashMap<u64, ([f32; 2], CaptureTarget)>,
     pen_over_chrome: bool,
     pinch_scale: Option<f32>,
@@ -253,6 +283,7 @@ impl InputRouter {
             pointer_over_chrome: false,
             touch_contacts: HashMap::new(),
             next_touch_id: 1,
+            touch_gesture: TouchGesture::None,
             pen_captures: HashMap::new(),
             pen_over_chrome: false,
             pinch_scale: None,
@@ -376,6 +407,7 @@ impl InputRouter {
             .collect();
         for &slot in &ui_touch_slots {
             if let Some((contact_id, pos, _)) = self.touch_contacts.remove(&slot) {
+                self.touch_gesture.finish(contact_id);
                 let input_seq = self.shared.shell.alloc_input_seq();
                 self.ui_tx.send(ShellUiMsg::Touch {
                     id: contact_id,
@@ -413,6 +445,7 @@ impl InputRouter {
     }
 
     pub fn set_popup_generation(&mut self, slot: PopupSlot, generation: Option<u64>) {
+        if slot == PopupSlot::Menu && generation.is_some() { self.touch_gesture.yield_pending(); }
         match slot {
             PopupSlot::Menu => self.menu_generation = generation,
             PopupSlot::Tooltip => self.tooltip_generation = generation,
@@ -518,6 +551,7 @@ impl InputRouter {
                 });
             }
             CaptureTarget::Content => emit(RouterAction::ContentTouch {
+                route: self.touch_gesture.route(id),
                 id,
                 phase,
                 position_physical: Point::<WindowLogical>::from_array(position_logical)
@@ -677,6 +711,7 @@ impl InputRouter {
                 press_grant,
                 time,
             } => {
+                if pressed { self.touch_gesture.yield_pending(); }
                 if let Some((active_target, active_button)) = self.pointer_capture {
                     if pressed || button != active_button {
                         return;
@@ -847,6 +882,7 @@ impl InputRouter {
                     let pos = position_logical.unwrap_or([0.0, 0.0]);
                     let contact_id = self.next_touch_id;
                     self.next_touch_id += 1;
+                    self.touch_gesture.yield_pending();
                     if let Some(ps) = surface {
                         let target = if ps.slot == PopupSlot::Menu && self.matches_popup(ps) { CaptureTarget::Popup(ps) }
                             else { CaptureTarget::PopupDismissal };
@@ -863,9 +899,19 @@ impl InputRouter {
                             .insert(slot, (contact_id, pos, CaptureTarget::PopupDismissal));
                         return;
                     }
-                    let (target, presentation) = match self.hit_ui_scene(pos) {
-                        Some(receipt) => (CaptureTarget::Ui, Some(receipt)),
-                        None => (CaptureTarget::Content, None),
+                    let single = self.touch_contacts.is_empty() && self.pointer_capture.is_none() && self.pen_captures.is_empty();
+                    let (target, presentation) = match self.shared.ui.route_presented_scene_at(pos, |scene|
+                        scene.content_gesture.as_ref().filter(|_| single).and_then(|region| region.content_revision(pos))) {
+                        Ok(receipt) => {
+                            if single && let Some(claim) = receipt.content_gesture.as_ref().and_then(|region| region.competing_gesture(pos, &receipt.scroll_offsets)) {
+                                self.touch_gesture = TouchGesture::Competing { id: contact_id, origin: pos, time, claim };
+                            }
+                            (CaptureTarget::Ui, Some(receipt))
+                        },
+                        Err(candidate) => {
+                            if let Some(revision) = candidate { self.touch_gesture = TouchGesture::Content { id: contact_id, revision }; }
+                            (CaptureTarget::Content, None)
+                        }
                     };
                     if let Some((stale_id, stale_pos, stale_target)) =
                         self.touch_contacts.insert(slot, (contact_id, pos, target))
@@ -881,6 +927,7 @@ impl InputRouter {
                             time,
                             &mut emit,
                         );
+                        self.touch_gesture.finish(stale_id);
                     }
                     self.deliver_touch(
                         target,
@@ -901,7 +948,22 @@ impl InputRouter {
                         return;
                     };
                     *stored_pos = pos;
-                    let (id, target) = (*contact_id, *target);
+                    let (id, mut target) = (*contact_id, *target);
+                    if let TouchGesture::Competing { id: pending, origin, time: down, claim } = &mut self.touch_gesture && *pending == id {
+                        use ctk::pointer::TouchClaim;
+                        match claim.track(pos, time.ui_ns.saturating_sub(down.ui_ns)) {
+                            TouchClaim::Pending => {}
+                            TouchClaim::Reject => self.touch_gesture = TouchGesture::None,
+                            TouchClaim::Accept(grant) => {
+                                let (origin, down_time) = (*origin, *down);
+                                self.deliver_touch(target, id, PointerPhase::Cancel, pos, scale, None, None, time, &mut emit);
+                                target = CaptureTarget::Content;
+                                self.touch_contacts.insert(slot, (id, pos, target));
+                                self.touch_gesture = TouchGesture::Claimed(id, grant);
+                                self.deliver_touch(target, id, PointerPhase::Down, origin, scale, None, None, down_time, &mut emit);
+                            }
+                        }
+                    }
                     self.deliver_touch(
                         target,
                         id,
@@ -926,6 +988,7 @@ impl InputRouter {
                     self.deliver_touch(
                         target, contact_id, phase, pos, scale, None, None, time, &mut emit,
                     );
+                    self.touch_gesture.finish(contact_id);
                 }
             },
             RouterInput::TouchCancelAll { scale, time } => {
@@ -943,6 +1006,7 @@ impl InputRouter {
                         &mut emit,
                     );
                 }
+                self.touch_gesture = TouchGesture::None;
             }
             RouterInput::Pinch {
                 phase,
@@ -1066,6 +1130,7 @@ impl InputRouter {
                 false
             }
             PenContactPhase::Down => {
+                self.touch_gesture.yield_pending();
                 self.shared.shell.remember_hover(None);
                 if let Some(ps) = surface {
                     if self.matches_popup(ps) {
@@ -1220,11 +1285,13 @@ pub fn dispatch_content_action(
         },
         RouterAction::ContentPointerHover(hover) => RoutedContentEvent::PointerHover(hover),
         RouterAction::ContentTouch {
+            route,
             id,
             phase,
             position_physical,
             time_ns,
         } => RoutedContentEvent::Touch {
+            route,
             id,
             phase,
             position_physical,
@@ -1441,6 +1508,41 @@ mod tests {
             assert!(matches!(moves.as_slice(), [RouterAction::ContentPointer { phase: PointerPhase::Move, .. }]));
             assert!(f.ui_rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn a_presented_content_gesture_requires_an_uncontested_touch_outside_widgets() {
+        #[derive(Debug)]
+        struct Band;
+        impl ctk::pointer::ContentGestureRegion for Band {
+            fn content_revision(&self, p: [f32; 2]) -> Option<u64> { (280.0..=336.0).contains(&p[0]).then_some(42) }
+        }
+        let mut f = RouterFixture::new();
+        let mut presented = (*f.shared.ui.presented_hits.load_full()).clone();
+        presented.content_gesture = Some(Arc::new(Band));
+        f.shared.ui.presented_hits.store(Arc::new(presented));
+        let touch = |slot, phase, x| RouterInput::Touch { slot, phase, surface: None, position_logical: Some([x, 200.]),
+            scale: 1., press_grant: None, time: InputTimestamp::same(1) };
+        use PointerPhase::{Down, Move, Up};
+        let is_candidate = |actions: Vec<RouterAction>| match actions.as_slice() {
+            [RouterAction::ContentTouch { route, .. }] => *route == ContentTouchRoute::SingleGesture(42),
+            got => panic!("expected one content contact, got {got:?}"),
+        };
+        assert!(is_candidate(f.send(touch(0, Down, 316.))));
+        assert!(f.send(touch(1, Down, 290.)).is_empty());
+        assert!(f.send(touch(1, Up, 290.)).is_empty());
+        assert!(!is_candidate(f.send(touch(0, Move, 350.))));
+        assert!(!is_candidate(f.send(touch(0, Up, 350.))));
+        assert!(!is_candidate(f.send(touch(0, Down, 500.))));
+        assert!(!is_candidate(f.send(touch(0, Move, 316.))));
+        assert!(!is_candidate(f.send(touch(0, Up, 316.))));
+        assert!(is_candidate(f.send(touch(0, Down, 316.))));
+        assert!(is_candidate(f.send(touch(0, Up, 350.))));
+        assert!(is_candidate(f.send(touch(2, Down, 320.))));
+        assert!(!f.pen(9, PenContactPhase::Down, [64., 150.], 2).0);
+        assert!(!is_candidate(f.send(touch(2, Move, 348.))));
+        assert!(!is_candidate(f.send(touch(2, Up, 348.))));
+        assert!(!f.pen(9, PenContactPhase::Up, [64., 150.], 3).0);
     }
 
     #[test]
@@ -1686,6 +1788,7 @@ mod tests {
             cancelled,
             vec![RouterAction::ContentTouch {
                 id: content_touch_id,
+                route: ContentTouchRoute::Direct,
                 phase: PointerPhase::Cancel,
                 position_physical: [750.0, 750.0],
                 time_ns: 120,

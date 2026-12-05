@@ -340,8 +340,10 @@ impl WorkspaceController {
                 }
                 Some(P::CollapsedColumnIcon { group, panel, .. }) => {
                     let Some(original) = presented_resolver() else { return Update::consumed() };
-                    let kind = if ev.source.is_touch() { PointerKind::Touch } else if ev.source.is_pen() { PointerKind::Pen } else { PointerKind::Mouse };
-                    let edge = layout.resolved.as_ref().and_then(|r| r.edge_grab_at(ev.pos, kind, EdgeContact::Free));
+                    let edge = layout.resolved.as_ref().filter(|_| !ev.source.is_touch()).and_then(|r| {
+                        let kind = if ev.source.is_pen() { PointerKind::Pen } else { PointerKind::Mouse };
+                        r.edge_grab_at(ev.pos, kind, EdgeContact::Free)
+                    });
                     state.workspace.rail_contact = Some(RailContact { group, panel, origin: ev.pos, pressed_ns: ev.now_ns, original, edge, moved: false });
                     Update::consumed().with_capture()
                 }

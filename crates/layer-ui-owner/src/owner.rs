@@ -237,7 +237,7 @@ impl ModelMsg for OwnerMsg {
 
     fn route(&self) -> Route {
         match self {
-            OwnerMsg::Pen { .. } | OwnerMsg::Touch { .. } => Route::Input,
+            OwnerMsg::Pen { .. } | OwnerMsg::Touch(_) => Route::Input,
             OwnerMsg::Shutdown => Route::Shutdown,
             _ => Route::Queued,
         }
@@ -2681,30 +2681,18 @@ impl OwnerRuntime {
         let _ = reply.send(self.query());
     }
 
-    fn handle_touch(
-        &mut self,
-        id: u64,
-        phase: ContactPhase,
-        position_physical: [f32; 2],
-        time_ns: u64,
-    ) {
-        if phase == ContactPhase::Down {
+    fn handle_touch(&mut self, contact: crate::owner_state::CanvasTouch) {
+        let crate::owner_state::CanvasTouch { id, phase, position_physical, time_ns, .. } = contact;
+        if phase == ContactPhase::Down && !matches!(contact.route, ctk_runtime::router::ContentTouchRoute::ClaimedGesture(_)) {
             let _ = self.session.set_touch_policy(TouchPolicy {
                 tap_ms: 500,
                 slop: 8.0 * self.scale as f32,
             });
         }
-        let Ok(reply) = self.session.input(UiInput::Pointer {
-            id,
-            phase,
-            kind: PointerKind::Touch,
-            button: PointerButton::Primary,
-            position: position_physical,
-            time_ns,
-        }) else {
-            return;
-        };
+        let viewport = self.logical_size.map(|size| size.max(1) as f32);
+        let Ok(reply) = contact.apply(&mut self.session, viewport, self.scale as f32) else { return };
         self.pending_regions |= reply.change.regions;
+        self.needs_present |= reply.change.needs_present();
         if (reply.change.regions & layer_ui::regions::CAMERA) != 0 {
             self.navigation_input_ns = time_ns;
             self.needs_present = true;
@@ -2721,7 +2709,7 @@ impl OwnerRuntime {
                 self.touch_points.insert(id, position_physical);
             }
             self.emit_pointer_pen(phase, position_physical, time_ns, ToolKind::Finger);
-        } else {
+        } else if !reply.edge_hold {
             self.touch_points.remove(&id);
         }
     }
@@ -3303,7 +3291,7 @@ impl OwnerLoopState {
                 let _ = reply.send(res);
                 *immediate_expedite = true;
             }
-            OwnerMsg::Pen { .. } | OwnerMsg::Touch { .. } | OwnerMsg::Shutdown => {}
+            OwnerMsg::Pen { .. } | OwnerMsg::Touch(_) | OwnerMsg::Shutdown => {}
         }
     }
 
@@ -3351,11 +3339,11 @@ impl ModelApp for OwnerLoopState {
             self.handle_pen_msg(msg, &mut pen_down_arrived, &mut immediate_expedite);
         }
         for msg in touch {
-            if let OwnerMsg::Touch { id, phase, position_physical, time_ns } = msg {
-                if phase == ContactPhase::Down {
+            if let OwnerMsg::Touch(contact) = msg {
+                if contact.phase == ContactPhase::Down && !matches!(contact.route, ctk_runtime::router::ContentTouchRoute::ClaimedGesture(_)) {
                     self.rt.focus_canvas_if_needed();
                 }
-                self.rt.handle_touch(id, phase, position_physical, time_ns);
+                self.rt.handle_touch(contact);
             }
         }
         for msg in batch.queued {

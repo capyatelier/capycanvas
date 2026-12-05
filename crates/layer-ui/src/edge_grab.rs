@@ -6,7 +6,7 @@ pub const EDGE_GRAB_CATCH_UP_MS: f32 = 150.0;
 const SCROLLING_EDGE_REACH: f32 = 24.0;
 const STRIP_EDGE_REACH: f32 = WORKSPACE_SPACING;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum EdgeTarget {
     Divider { id: u32, axis: Axis },
     Floating { group: u32, edge: ResizeEdge },
@@ -44,6 +44,25 @@ pub struct EdgeGrab {
     claimed: Option<Reach>,
     heading: [f32; 2],
     caught: [bool; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CapturedEdge {
+    pub target: EdgeTarget,
+    pub contact: EdgeContact,
+    pub revision: u64,
+    pub anchor: [f32; 2],
+    pub claim_point: [f32; 2],
+}
+
+impl CapturedEdge {
+    pub(crate) fn workspace_revision(workspace: Option<&str>, layout_generation: u64) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (workspace, layout_generation).hash(&mut hash);
+        hash.finish()
+    }
+
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +232,16 @@ impl ResolvedLayout {
 }
 
 impl EdgeGrab {
+    pub(crate) fn origin(&self) -> [f32; 2] { self.origin }
+
+    pub fn source_revision(&self, revision: u64) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut state = std::collections::hash_map::DefaultHasher::new();
+        let stamp = |r: Reach| (r.target, r.line.map(f32::to_bits), r.distance.to_bits());
+        (revision, self.edges.map(|r| r.map(stamp)), self.corner.map(stamp)).hash(&mut state);
+        state.finish()
+    }
+
     pub fn resizes(self, axis: Axis) -> bool {
         let along = usize::from(axis == Axis::Vertical);
         self.edges[along].is_some() || self.corner.is_some()

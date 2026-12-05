@@ -20,7 +20,9 @@ pub(crate) struct EdgeContacts {
 #[derive(Clone, Copy)]
 struct PendingEdge {
     id: u64,
+    revision: u64,
     kind: PointerKind,
+    contact: EdgeContact,
     grab: EdgeGrab,
 }
 
@@ -36,6 +38,55 @@ fn elapsed_ms(start_ns: Option<u64>, now_ns: u64) -> f32 {
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
+    pub fn edge_workspace_revision(&self) -> u64 {
+        CapturedEdge::workspace_revision(self.managed_workspace.as_ref().map(|w| w.id.as_str()), self.workspace_layout_generation().unwrap_or(0))
+    }
+
+    fn canvas_owns_edge(&self, layout: &ResolvedLayout, point: [f32; 2], kind: PointerKind) -> bool {
+        if kind != PointerKind::Touch || !layout.work_area.contains(point[0], point[1]) { return false; }
+        let scale = self.logical_viewport.map_or(1., |v| (self.state.camera.viewport[0] as f32 / v[0]).max(f32::EPSILON));
+        self.object_touch_hit(point.map(|n| n * scale))
+    }
+
+    pub fn admit_edge_touch(&mut self, id: u64, origin: [f32; 2], viewport: [f32; 2], grant: CapturedEdge) -> InputReply {
+        if self.workspace_read_only || self.workspace_transition || self.edge_workspace_revision() != grant.revision
+            || self.edge_contacts.active.is_some() || self.edge_contacts.pending.is_some() { return InputReply::default(); }
+        let layout = self.layout(viewport);
+        if self.canvas_owns_edge(&layout, origin, PointerKind::Touch) { return InputReply::default(); }
+        let contact = grant.contact;
+        let Some(grab) = layout.edge_grab_at(origin, PointerKind::Touch, contact) else { return InputReply::default() };
+        let mut check = grab;
+        if let EdgeGrabProgress::Claimed(target) = check.track(grant.claim_point)
+            && target == grant.target && check.anchor(grant.claim_point) == grant.anchor {
+            self.edge_contacts.pending = Some(PendingEdge { id, kind: PointerKind::Touch, contact, grab, revision: grant.revision });
+            return InputReply { edge_pending: true, ..InputReply::default() };
+        }
+        InputReply::default()
+    }
+
+    pub fn canvas_touch(&mut self, id: u64, phase: ContactPhase, position: [f32; 2],
+        viewport: [f32; 2], gesture_candidate: bool, time_ns: u64) -> Result<InputReply, String> {
+        let pointer = |phase| UiInput::Pointer { id, phase, kind: PointerKind::Touch, button: PointerButton::Primary, position, time_ns };
+        let active = self.edge_contacts.active.is_some_and(|edge| edge.id == id);
+        if !gesture_candidate && self.edge_contacts.pending.is_some_and(|edge| edge.id == id) {
+            self.edge_contacts.pending = None;
+        }
+        let pending = self.edge_contacts.pending.is_some_and(|edge| edge.id == id);
+        if active || pending || phase == ContactPhase::Down && gesture_candidate {
+            let scale = self.state.camera.viewport[0] as f32 / viewport[0].max(1.);
+            let point = position.map(|value| value / scale.max(f32::EPSILON));
+            let mut edge = self.input(UiInput::EdgeContact { id, phase, kind: PointerKind::Touch,
+                contact: EdgeContact::Free, position: point, viewport, time_ns })?;
+            if !active && edge.handled && phase == ContactPhase::Move {
+                let cancelled = self.input(pointer(ContactPhase::Cancel))?;
+                edge.change = merge_change(edge.change, cancelled.change);
+                edge.cancel_paint = true;
+            }
+            if active || edge.handled || edge.edge_hold { return Ok(edge); }
+        }
+        self.input(pointer(phase))
+    }
+
     pub(crate) fn edge_catching_up(&self) -> bool {
         self.edge_contacts.active.is_some_and(|active| !active.settled)
     }
@@ -86,11 +137,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if self.edge_contacts.active.is_none() {
                     let layout = self.layout(viewport);
-                    let scale = self.logical_viewport.map_or(1., |v| (self.state.camera.viewport[0] as f32 / v[0]).max(f32::EPSILON));
-                    let canvas_owns = kind == PointerKind::Touch
-                        && layout.work_area.contains(position[0], position[1])
-                        && self.object_touch_hit([position[0] * scale, position[1] * scale]);
-                    self.edge_contacts.pending = if canvas_owns { None } else { layout.edge_grab_at(position, kind, contact).map(|grab| PendingEdge { id, kind, grab }) };
+                    let canvas_owns = self.canvas_owns_edge(&layout, position, kind);
+                    self.edge_contacts.pending = if canvas_owns { None } else { layout.edge_grab_at(position, kind, contact).map(|grab| PendingEdge { id, kind, contact, grab, revision: self.edge_workspace_revision() }) };
                 }
                 reply.edge_pending = self.edge_contacts.pending.is_some_and(|pending| pending.id == id);
                 reply.edge_select_on_release = reply.edge_pending && self.edge_contacts.pending.is_some_and(|pending| pending.grab.resizes(Axis::Vertical));
@@ -108,6 +156,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     EdgeGrabProgress::Abandoned => {}
                     EdgeGrabProgress::Claimed(target) => {
+                        if kind == PointerKind::Touch {
+                            let live = self.layout(viewport).edge_grab_at(pending.grab.origin(), kind, pending.contact);
+                            if pending.revision != self.edge_workspace_revision() || !live.is_some_and(|mut grab|
+                                grab.track(position) == EdgeGrabProgress::Claimed(target) && grab.anchor(position) == pending.grab.anchor(position)) {
+                                return Ok(reply);
+                            }
+                        }
                         reply.change = self.dispatch(edge_action(target, ContactPhase::Down, pending.grab.anchor(position), viewport))?;
                         self.edge_contacts.active = Some(ActiveEdge {
                             id,

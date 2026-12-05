@@ -650,17 +650,19 @@ impl ContentEventSink for CapyContentSink {
                 )));
             }
             RoutedContentEvent::Touch {
+                route,
                 id,
                 phase,
                 position_physical,
                 time_ns,
             } => {
-                self.owner.send(OwnerMsg::Touch {
+                self.owner.send(OwnerMsg::Touch(crate::owner_state::CanvasTouch {
+                    route,
                     id,
                     phase: to_contact_phase(phase),
                     position_physical,
                     time_ns,
-                });
+                }));
             }
             RoutedContentEvent::Pinch {
                 phase,
@@ -1299,6 +1301,7 @@ impl CtkApp for CapyCtkApp {
         });
         self.host.bind_glass_receipt(canvas_chrome_revision);
         BuiltAppScene {
+            content_gesture: self.host.content_gesture_region(),
             canvas_chrome_revision,
             scene: built.scene,
             motion: built.motion,
@@ -2128,6 +2131,25 @@ mod tests {
         assert_eq!(row(&mut app), second, "stale prior scene receipt cannot overwrite the currently presented bounds");
     }
 
+    fn mounted_edge_gesture(router: &mut ctk_runtime::router::InputRouter, session: &mut layer_ui::UiSession<TestDummyRenderer>,
+        viewport: [f32; 2], start: [f32; 2]) -> Vec<(crate::owner_state::CanvasTouch, layer_ui::InputReply)> {
+        use ctk_runtime::router::{dispatch_content_action, ContentEventSink, InputTimestamp, RouterInput};
+        let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(owner, Arc::new(wayland_pen_device_info)));
+        let mut samples = Vec::new();
+        for (phase, dx, ms) in [(ctk::PointerPhase::Down, 0., 1), (ctk::PointerPhase::Move, 48., 20), (ctk::PointerPhase::Up, 64., 180)] {
+            router.handle(RouterInput::Touch { slot: 0, surface: None, phase, position_logical: Some([start[0] + dx, start[1]]),
+                scale: 1., press_grant: None, time: InputTimestamp::same(ms * 1_000_000) }, |a| { dispatch_content_action(Some(&sink), a); });
+            for message in inbox.try_iter() {
+                let OwnerMsg::Touch(contact) = message else { panic!("unexpected touch owner") };
+                let reply = contact.clone().apply(session, viewport, 1.).unwrap();
+                samples.push((contact, reply));
+            }
+        }
+        assert_eq!(samples.iter().map(|(c, _)| c.phase).collect::<Vec<_>>(), [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up]);
+        samples
+    }
+
     #[test]
     fn delayed_scene_presentation_routes_down_to_visible_owner_and_part() {
         use ctk::{KeyModifiers, MouseButton};
@@ -2150,6 +2172,7 @@ mod tests {
 
         let shared = Arc::new(SharedState::<UiSnapshot>::default());
         shared.shell.layout.store(Arc::new(ctk_runtime::state::ShellLayout {
+            geometry_epoch: 1,
             logical_size: [viewport[0] as u32, viewport[1] as u32],
             configured: true,
             ..ctk_runtime::state::ShellLayout::default()
@@ -2193,12 +2216,48 @@ mod tests {
             latest.expect("submitted scene")
         };
 
+        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure::from_layout(&shared.shell.layout.load(), 1, false, 0))).unwrap();
+        let all = layer_ui::UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        snap = snap.publish_session(&mut session, all, seq);
         ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
         sync_only();
         assert_eq!(shared.ui.presented_scene_seq(), 0, "unpresented scene must not publish hits");
+        let (_, hits_a) = take_latest_scene();
+        shared.ui.present_frame(&hits_a);
+        sync_only();
+        let canvas = session.layout(viewport).work_area;
+        let ink = [canvas.x + 16., canvas.y + canvas.height * 0.5];
+        let px = canvas.x - 24.;
+        let background = ((canvas.y + 40.) as i32..(canvas.y + canvas.height - 40.) as i32).find_map(|y| {
+            let p = [px, y as f32];
+            let hit = shared.ui.presented_hits();
+            if !hit.regions.opaque_at(p) { return None; }
+            let mut claim = hit.content_gesture.as_ref()?.competing_gesture(p, &hit.scroll_offsets)?;
+            matches!(claim.track([px + 48., p[1]], 20_000_000), ctk::pointer::TouchClaim::Accept(_)).then_some(p)
+        }).expect("presented panel background next to a resizable column");
+        let samples = mounted_edge_gesture(&mut router, &mut session, viewport, background);
+        assert!(samples.iter().all(|(c, r)| matches!(c.route, ctk_runtime::router::ContentTouchRoute::ClaimedGesture(_)) && !r.paint));
+        assert!(samples[0].1.edge_pending && samples[1].1.handled, "a presented panel border admits the original target");
+        assert!(session.layout(viewport).work_area.x > canvas.x + 20.);
+        session.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).unwrap();
+        for point in [background, ink] {
+            let stale = mounted_edge_gesture(&mut router, &mut session, viewport, point);
+            assert!(stale.iter().all(|(_, r)| r.edge_cursor.is_none() && !r.edge_pending), "obsolete frame must not claim a dock target");
+            assert_eq!(session.layout(viewport).work_area, canvas);
+        }
+        seq += 1;
+        let all = layer_ui::UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+        snap = snap.publish_session(&mut session, all, seq);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        sync_only();
         let (seq_a, hits_a) = take_latest_scene();
         shared.ui.present_frame(&hits_a);
         sync_only();
+        let samples = mounted_edge_gesture(&mut router, &mut session, viewport, ink);
+        assert!(samples.iter().all(|(c, _)| matches!(c.route, ctk_runtime::router::ContentTouchRoute::SingleGesture(_))));
+        assert_eq!(samples[1].1.edge_cursor, Some("col-resize"));
+        assert!(session.layout(viewport).work_area.x > canvas.x + 32.);
+        session.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).unwrap();
         let row_a_rect = query_target(TargetQuery::LayerRow(layer_a));
         let row_pixel = [row_a_rect.x + row_a_rect.width * 0.5, row_a_rect.y + row_a_rect.height * 0.5];
         let blend_rect = query_target(TargetQuery::LayerBlend);

@@ -991,64 +991,8 @@ impl ShellState {
     }
 
     fn dispatch_router_action(&mut self, action: RouterAction) {
-        match action {
-            RouterAction::ContentPointer {
-                id,
-                phase,
-                button,
-                position_physical,
-                time_ns,
-            } => {
-                if let Some(sink) = &self.content_sink {
-                    sink.on_content_event(RoutedContentEvent::Pointer {
-                        id,
-                        phase,
-                        button,
-                        position_physical,
-                        time_ns,
-                    });
-                }
-            }
-            RouterAction::ContentPointerHover(hover) => {
-                if let Some(sink) = &self.content_sink {
-                    sink.on_content_event(RoutedContentEvent::PointerHover(hover));
-                }
-            }
-            RouterAction::ContentTouch {
-                id,
-                phase,
-                position_physical,
-                time_ns,
-            } => {
-                if let Some(sink) = &self.content_sink {
-                    sink.on_content_event(RoutedContentEvent::Touch {
-                        id,
-                        phase,
-                        position_physical,
-                        time_ns,
-                    });
-                }
-            }
-            RouterAction::ContentPinch {
-                phase,
-                origin_physical,
-                delta_physical,
-                scale,
-                rotation,
-            } => {
-                if let Some(sink) = &self.content_sink {
-                    sink.on_content_event(RoutedContentEvent::Pinch {
-                        phase,
-                        origin_physical,
-                        delta_physical,
-                        scale,
-                        rotation,
-                    });
-                }
-            }
-            RouterAction::DismissPopup { slot, generation } => {
-                self.close_popup_if_generation(slot, Some(generation), false);
-            }
+        if let Some(surface) = ctk_runtime::router::dispatch_content_action(self.content_sink.as_ref(), action) {
+            self.close_popup_if_generation(surface.slot, Some(surface.generation), false);
         }
     }
 

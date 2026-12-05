@@ -82,6 +82,33 @@ pub(crate) struct LayoutTree {
     pub(crate) sampled_scroll_offsets: Option<Arc<[(ScrollAreaKey, f32)]>>,
     pub(crate) semantics: Option<Arc<ctk::component::SemanticLayout<ComponentKey>>>,
 }
+impl ctk::pointer::ContentGestureRegion for LayoutTree {
+    fn content_revision(&self, point: [f32; 2]) -> Option<u64> {
+        let revision = self.snapshot.as_ref()?.edge_workspace_revision;
+        self.resolved.as_ref()?.edge_grab_at(point, layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free)
+            .map(|grab| grab.source_revision(revision))
+    }
+    fn competing_gesture(&self, point: [f32; 2], offsets: &[(ScrollAreaKey, f32)]) -> Option<ctk::pointer::CompetingTouch> {
+        use crate::workspace::WorkspacePart as W;
+        use layer_ui::EdgeContact;
+        let mut scrolls = Vec::new();
+        self.scroll_hit_offsets(None, Some(offsets), &mut scrolls);
+        let (_, _, hit, hit_box) = self.hits.hit_test_owned_scrolled(point, &scrolls)?;
+        let (contact, yields_to_hold) = match self.parts.workspace(*hit) {
+            Some(W::GroupBody { .. } | W::CollapsedColumnBody { .. }) => (EdgeContact::Free, false),
+            Some(W::CollapsedColumnIcon { .. }) => (EdgeContact::Free, true),
+            Some(W::PanelTab { .. } | W::TabStripDrag { .. }) => (EdgeContact::Pickup, true),
+            None => self.parts.with_panel(*hit, |_, part| match part {
+                PanelPart::ScrollArea { .. } => Some((EdgeContact::Free, false)),
+                PanelPart::LayerRow { geometry, .. } if !geometry.at_body(hit_box).grip.is_some_and(|r| r.contains(point)) => Some((EdgeContact::Pickup, true)),
+                _ => None,
+            })??,
+            _ => return None,
+        };
+        layer_ui_kit::components::dock::competing_edge_touch(self.resolved.as_deref()?, point, contact,
+            self.snapshot.as_ref()?.edge_workspace_revision, yields_to_hold)
+    }
+}
 impl LayoutTree {
     pub(crate) fn find_header_rect(&self, pred: impl Fn(&HeaderPart) -> bool) -> Option<Rect> {
         self.hits.iter().find_map(|(r, h)| self.parts.with_header(*h, &pred).filter(|&ok| ok).map(|_| *r))
@@ -465,6 +492,10 @@ impl WorkspaceHost {
     }
     pub fn text_input_active(&self) -> bool { self.search_input_focused() || self.focused_panel_editor().is_some() }
     pub fn snapshot(&self) -> Option<&Arc<UiSnapshot>> { self.state.snapshot.as_ref() }
+    pub fn content_gesture_region(&self) -> Option<Arc<dyn ctk::pointer::ContentGestureRegion>> {
+        let layout = &self.state.layout;
+        (!layout.zen_hidden && layout.resolved.is_some()).then(|| layout.clone() as _)
+    }
     pub fn resolved_layout(&self) -> Option<&ResolvedLayout> { self.state.layout.resolved.as_deref() }
     pub fn has_unbound_glass(&self) -> bool { self.state.glass.has_unbound_settling() }
     pub fn bind_glass_receipt(&mut self, revision: u64) { self.state.glass.bind_settling_receipt(revision); }

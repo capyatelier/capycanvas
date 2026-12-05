@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 mod column_stacks;
 #[path = "edge_grab.rs"]
 mod edge_grab;
-pub use edge_grab::{EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeTarget, EDGE_GRAB_CATCH_UP_MS, EDGE_GRAB_DISTANCE};
+pub use edge_grab::{CapturedEdge, EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeTarget, EDGE_GRAB_CATCH_UP_MS, EDGE_GRAB_DISTANCE};
 #[path = "layout_columns.rs"]
 mod columns;
 #[path = "notice_placement.rs"]
@@ -895,7 +895,7 @@ impl Edge {
 }
 
 crate::variants! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum Axis {
         Horizontal,
@@ -1474,7 +1474,7 @@ pub struct FloatingResizeHandle {
     pub bounds: Bounds,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResizeEdge {
     Left,

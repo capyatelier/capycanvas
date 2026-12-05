@@ -46,6 +46,38 @@ pub struct PreparedProof {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecordingDelivery { Saved, Cancelled }
 
+#[derive(Clone, Debug)]
+pub struct CanvasTouch {
+    pub id: u64, pub phase: ContactPhase, pub position_physical: [f32; 2], pub time_ns: u64,
+    pub route: ctk_runtime::router::ContentTouchRoute,
+}
+
+impl CanvasTouch {
+    pub(crate) fn apply<R: layer_render::CanvasRenderer>(self, session: &mut layer_ui::UiSession<R>, viewport: [f32; 2], scale: f32)
+        -> Result<layer_ui::InputReply, String> {
+        use ctk_runtime::router::ContentTouchRoute;
+        let Self { id, phase, position_physical, time_ns, route } = self;
+        match route {
+            ContentTouchRoute::ClaimedGesture(grant) => {
+                let point = position_physical.map(|p| p / scale);
+                if phase == ContactPhase::Down {
+                    return Ok(grant.get::<layer_ui::CapturedEdge>().map_or_else(Default::default, |edge|
+                        session.admit_edge_touch(id, point, viewport, *edge)));
+                }
+                session.input(layer_ui::UiInput::EdgeContact { id, phase, kind: layer_ui::PointerKind::Touch,
+                    contact: layer_ui::EdgeContact::Free, position: point, viewport, time_ns })
+            }
+            ContentTouchRoute::SingleGesture(revision) => {
+                let admitted = phase != ContactPhase::Down || session.layout(viewport)
+                    .edge_grab_at(position_physical.map(|p| p / scale), layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free)
+                    .is_some_and(|grab| grab.source_revision(session.edge_workspace_revision()) == revision);
+                session.canvas_touch(id, phase, position_physical, viewport, admitted, time_ns)
+            }
+            ContentTouchRoute::Direct => session.canvas_touch(id, phase, position_physical, viewport, false, time_ns),
+        }
+    }
+}
+
 pub enum OwnerMsg {
     SystemStatus(layer_ui_kit::components::header::SystemStatus),
     WindowControlOrder(ctk::WindowControlOrder),
@@ -55,12 +87,7 @@ pub enum OwnerMsg {
         buttons: Vec<(u32, bool)>,
     },
     PointerHover(Option<PenEvent>),
-    Touch {
-        id: u64,
-        phase: ContactPhase,
-        position_physical: [f32; 2],
-        time_ns: u64,
-    },
+    Touch(CanvasTouch),
     Pointer {
         id: u64,
         phase: ContactPhase,

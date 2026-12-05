@@ -140,6 +140,7 @@ pub struct RecordingButton {
 #[derive(Clone, Debug)]
 pub struct UiSnapshot {
     pub revision: u64,
+    pub edge_workspace_revision: u64,
     pub change: UiChange,
     pub acked_action_seq: u64,
     pub workspace_ready: bool,
@@ -274,6 +275,7 @@ impl UiSnapshot {
     pub fn from_state(state: &UiState, change: UiChange, acked_action_seq: u64) -> Self {
         Self {
             revision: state.revision,
+            edge_workspace_revision: crate::CapturedEdge::workspace_revision(None, 0),
             change,
             acked_action_seq,
             workspace_ready: state.workspace_ready,
@@ -418,6 +420,7 @@ impl UiSnapshot {
                 && self.host.screen != state.screen);
         Self {
             revision: state.revision,
+            edge_workspace_revision: self.edge_workspace_revision,
             change,
             acked_action_seq,
             workspace_ready: state.workspace_ready,
@@ -613,6 +616,7 @@ impl UiSnapshot {
         project: impl FnOnce(&UiSession<R>) -> crate::proof_panel::PrintProofView,
     ) -> Self {
         let mut next = self.publish_delta(session.state(), change, acked_action_seq);
+        next.edge_workspace_revision = session.edge_workspace_revision();
         let mask = change.regions;
         let next_ws_id = session.managed_workspace.as_ref().map(|w| w.id.as_str());
         let next_ws_switcher = session

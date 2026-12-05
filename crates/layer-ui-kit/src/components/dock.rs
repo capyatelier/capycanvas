@@ -8,6 +8,19 @@ use super::surface::{DockTabFrame, DockTabNodes, paint_dock_tabs};
 
 pub(super) const DOCK_TRANSITION: Transition = Transition::new(AnimProp::Scale, Curve::EASE_OUT_CUBIC, Duration::from_nanos(DRAWER_ANIM_DURATION_NS));
 
+pub fn competing_edge_touch(layout: &layer_ui::ResolvedLayout, point: [f32; 2], contact: layer_ui::EdgeContact,
+    revision: u64, yields_to_hold: bool) -> Option<ctk::pointer::CompetingTouch> {
+    use ctk::pointer::{CompetingTouch, TouchClaim, TouchGrant};
+    let mut grab = layout.edge_grab_at(point, layer_ui::PointerKind::Touch, contact)?;
+    Some(CompetingTouch { yields_to_hold, update: Box::new(move |position| match grab.track(position) {
+        layer_ui::EdgeGrabProgress::Pending => TouchClaim::Pending,
+        layer_ui::EdgeGrabProgress::Abandoned => TouchClaim::Reject,
+        layer_ui::EdgeGrabProgress::Claimed(target) => TouchClaim::Accept(TouchGrant::new(layer_ui::CapturedEdge {
+            target, contact, revision, anchor: grab.anchor(position), claim_point: position,
+        })),
+    }) })
+}
+
 #[derive(Debug, Default)]
 pub struct DockTabSnapshot {
     groups: HashMap<u32, Arc<DockTabAllocation>>,

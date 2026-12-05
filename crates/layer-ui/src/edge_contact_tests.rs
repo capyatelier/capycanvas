@@ -234,5 +234,64 @@ fn a_touch_on_a_warp_node_inside_the_work_area_never_holds_for_an_edge() {
         assert!(!down.edge_pending && !down.edge_select_on_release);
         let moved = edge(&mut s, 2, ContactPhase::Move, PointerKind::Touch, [point[0], point[1] - 24.], 20);
         assert!(!moved.edge_hold && !moved.handled);
+        let physical = point.map(|v| v * scale);
+        s.canvas_touch(3, ContactPhase::Down, physical, VIEW, true, 30_000_000).unwrap();
+        let moved = s.canvas_touch(3, ContactPhase::Move, [physical[0], physical[1] - 24. * scale], VIEW, true, 40_000_000).unwrap();
+        assert!(moved.edge_cursor.is_none(), "the canvas retains its warp node during real touch routing");
+        s.canvas_touch(3, ContactPhase::Cancel, physical, VIEW, true, 50_000_000).unwrap();
     }
+}
+
+#[test]
+fn a_routed_canvas_touch_drags_the_border_only_after_single_contact_normal_motion() {
+    for scale in [1., 2.] {
+        let mut session = paint();
+        session.set_viewport(VIEW, VIEW.map(|v| (v * scale) as u32)).unwrap();
+        let divider = column_edge(&session);
+        let start = [divider.bounds.x + divider.bounds.width + 16., 500.];
+        assert!(session.layout(VIEW).work_area.contains(start[0], start[1]));
+        let sample = |s: &mut UiSession<Recorder>, phase, point: [f32; 2], solo, ms| {
+            s.canvas_touch(3, phase, point.map(|v| v * scale), VIEW, solo, ms * 1_000_000_u64).unwrap()
+        };
+        for (dx, dy, eligible, claimed) in [(2., 48., true, false), (48., 0., false, false), (48., 0., true, true)] {
+            let before = column_edge(&session).bounds.x;
+            sample(&mut session, ContactPhase::Down, start, true, 1);
+            let end = [start[0] + dx, start[1] + dy];
+            let movement = sample(&mut session, ContactPhase::Move, end, eligible, 10);
+            assert_eq!(movement.edge_cursor.is_some(), claimed, "scale={scale}, motion={dx},{dy}, solo={eligible}");
+            sample(&mut session, ContactPhase::Up, end, eligible, 200);
+            assert_eq!(column_edge(&session).bounds.x != before, claimed);
+        }
+    }
+}
+
+#[test]
+fn a_presented_edge_grant_cannot_redirect_to_another_contact_class_or_a_replaced_divider() {
+    let mut s = paint();
+    let d = column_edge(&s);
+    let origin = [d.bounds.x + d.bounds.width + 16., 500.];
+    let end = [origin[0] + 40., origin[1]];
+    let mut pressed = s.layout(VIEW).edge_grab_at(origin, PointerKind::Touch, EdgeContact::Free).unwrap();
+    let EdgeGrabProgress::Claimed(target) = pressed.track(end) else { panic!("expected divider") };
+    let grant = CapturedEdge { target, contact: EdgeContact::Free, revision: s.edge_workspace_revision(), anchor: pressed.anchor(end), claim_point: end };
+    let wrong_class = CapturedEdge { contact: EdgeContact::Pickup, ..grant };
+    let other = CapturedEdge { target: EdgeTarget::Divider { id: d.id + 1, axis: d.axis }, ..grant };
+    let shifted = CapturedEdge { anchor: [grant.anchor[0] + 2., grant.anchor[1]], ..grant };
+    for rejected in [wrong_class, other, shifted] {
+        assert!(!s.admit_edge_touch(7, origin, VIEW, rejected).edge_pending);
+        assert!(!edge(&mut s, 7, ContactPhase::Move, PointerKind::Touch, end, 20).handled);
+    }
+    assert!(s.admit_edge_touch(6, origin, VIEW, grant).edge_pending);
+    let previous = s.workspace_model_revision();
+    s.dispatch(UiAction::SetBrushSize { value: 37. }).unwrap();
+    s.dispatch(UiAction::SetColor { rgba: [0.2, 0.6, 0.1, 1.] }).unwrap();
+    assert_ne!(s.workspace_model_revision(), previous);
+    assert_eq!(s.edge_workspace_revision(), grant.revision);
+    assert_eq!(edge(&mut s, 6, ContactPhase::Move, PointerKind::Touch, end, 20).edge_cursor, Some("col-resize"));
+    edge(&mut s, 6, ContactPhase::Cancel, PointerKind::Touch, end, 21);
+    assert!(s.admit_edge_touch(7, origin, VIEW, grant).edge_pending);
+    s.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: s.state().workspace.layout.panel_group(Panel::Brushes).unwrap(), collapsed: true } }).unwrap();
+    assert_ne!(s.edge_workspace_revision(), grant.revision);
+    assert!(!edge(&mut s, 7, ContactPhase::Move, PointerKind::Touch, end, 30).handled);
+    assert!(!s.admit_edge_touch(8, origin, VIEW, grant).edge_pending);
 }
