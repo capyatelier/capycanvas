@@ -151,8 +151,9 @@ impl MountedDockSurface {
                     let tab_group = tabs.group;
                     let tab_drag = snapshot.workspace_update.drag.as_ref().and_then(|d| d.tab.as_ref()).filter(|t| t.group == tab_group);
                     let fallback_grip = grip_hit.unwrap_or(body_hit);
+                    let drag = column_group.map_or(body_hit, |group| surface.tab_strip_drag(group));
                     paint_mounted_tabs(&mut self.tabs, s, out, theme, surface, DockTabMount {
-                        group: tab_group, parent: drawer_parent, grip: fallback_grip, grip_node: false, accessible: !f.zen_hidden,
+                        group: tab_group, parent: drawer_parent, drag, grip: fallback_grip, grip_node: false, accessible: !f.zen_hidden,
                     }, DockTabFrame {
                         rect: content, radii, glass: glass.mode, layout: &snapshot.layout.workspace.layout, localizer: loc,
                         panels: &tabs.panels, active: tabs.active, presentations: &placement.tab_presentations,

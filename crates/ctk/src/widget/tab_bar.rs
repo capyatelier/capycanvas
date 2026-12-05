@@ -301,7 +301,7 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
         mut make_tab_hit: impl FnMut(usize) -> T,
-        mut make_grip_hit: impl FnMut() -> T,
+        drag_hit: T, grip_hit: T,
     ) -> DockTabAllocation {
         let base = theme.tab_bar_measure_style(self.class, ctx.tone);
         let grip_slot_w = self.grip_size[0].clamp(0.0, self.rect.width.max(0.0));
@@ -571,7 +571,8 @@ impl<C: Copy, S: AsRef<str>> DockTabBar<'_, C, S> {
             (self.rect.max_x() - grip_x).max(grip_slot_w),
             self.rect.height,
         );
-        ctx.hit_cursor(drag_region, grip_cursor, make_grip_hit());
+        ctx.hit_cursor(drag_region, grip_cursor, drag_hit);
+        ctx.hit_cursor(grip, grip_cursor, grip_hit);
         DockTabAllocation { clip: tabs_clip_r, tabs: tab_rects, grip, scroll_max, scroll_offset }
     }
 }
@@ -755,7 +756,7 @@ mod tests {
             scroll_offset: 0.0,
             items: &items,
         }
-        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, || 99u32);
+        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, 98u32, 99u32);
         let grip_r = allocation.grip;
 
         assert_eq!(allocation.tabs.len(), 3);
@@ -822,6 +823,9 @@ mod tests {
         let pt = [grip_r.x + grip_r.width * 0.5, grip_r.y + grip_r.height * 0.5];
         assert_eq!(assembly.hits.hit_test(pt).map(|(_, t, _)| *t), Some(99));
         assert_eq!(assembly.hits.cursor_at(pt, &[]), Some(CursorIcon::Grab));
+        let empty_strip = [grip_r.x - 1.0, pt[1]];
+        assert_eq!(assembly.hits.hit_test(empty_strip).map(|(_, t, _)| *t), Some(98));
+        assert_eq!(assembly.hits.cursor_at(empty_strip, &[]), Some(CursorIcon::Grab));
     }
 
     #[test]
@@ -868,7 +872,7 @@ mod tests {
             scroll_offset: 0.0,
             items: &items,
         }
-        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, || 99u32);
+        .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, 98u32, 99u32);
         let grip_r = allocation.grip;
 
         assert_eq!(allocation.visible_tab(0).unwrap().width, 110.0);

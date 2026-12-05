@@ -5760,6 +5760,38 @@ fn zen_button_activates_on_release_inside_and_cancels_outside_and_respects_circl
 }
 
 #[test]
+fn presented_panel_grip_shows_its_localized_drag_tooltip_at_the_grip() {
+    let viewport = [1440.0, 900.0];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let caption = snap.settings.localization.text(layer_ui::MessageId::DOCUMENTS_DELIVERY_DRAG_PANEL).to_string();
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(false), 0);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let grip = host.target_rect(TargetQuery::GroupGrip(Panel::Layers)).expect("mounted Layers grip");
+    let point = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
+    let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+    host.presented_hover(Some((point, mouse, ctk::KeyModifiers::default())), 1);
+    assert_eq!(host.desired_cursor(), ctk_scene::CursorIcon::Grab);
+    assert!(host.active_tooltip_popup().is_none());
+    host.tick_timers(1 + ctk::TOOLTIP_DELAY_NS);
+    let popup = host.active_tooltip_popup().expect("tooltip on the presented grip");
+    assert_eq!(popup.anchor_rect, grip);
+    assert!(matches!(&popup.kind, ctk::PopupKind::Tooltip { text } if text.as_str() == caption.as_str()));
+
+    let empty_strip = [grip.x - 1.0, point[1]];
+    let now = ctk::TOOLTIP_DELAY_NS + 2;
+    host.presented_hover(Some((empty_strip, mouse, ctk::KeyModifiers::default())), now);
+    host.tick_timers(now + ctk::TOOLTIP_DELAY_NS);
+    assert!(host.active_tooltip_popup().is_none());
+    assert_eq!(host.desired_cursor(), ctk_scene::CursorIcon::Grab);
+    host.pointer_event(ContactPhase::Down, PointerButton::Primary, empty_strip, viewport, now + ctk::TOOLTIP_DELAY_NS + 1);
+    assert!(host.has_active_drag());
+}
+
+#[test]
 fn tooltip_waits_500ms_and_toolbar_tile_shows_localized_title_not_debug_format() {
     let viewport = [1600.0_f32, 1000.0_f32];
     let mut session = test_session();

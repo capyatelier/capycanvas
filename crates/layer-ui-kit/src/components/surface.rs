@@ -108,12 +108,12 @@ pub struct DockTabNodes<F> {
 pub fn paint_dock_tabs<T: PartialEq + std::hash::Hash, O>(
     slides: &mut TabSlideTracker<Panel>, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, frame: DockTabFrame<'_>, scroll_offset: f32,
     nodes: Option<DockTabNodes<impl Fn(Panel) -> NodeId>>,
-    hits: (impl FnMut(usize) -> T, impl FnMut() -> T),
+    hits: (impl FnMut(usize) -> T, T, T),
 ) -> DockTabAllocation {
-    let (tab_hit, grip) = hits;
+    let (tab_hit, drag_hit, grip_hit) = hits;
     let items = dock_tab_items(ctx, theme, &frame, slides);
     let allocation = dock_tab_bar(theme, dock_tab_strip_rect(frame.rect, &theme.metrics), frame.radii, frame.glass, &items,
-        scroll_offset, frame.dragging).paint(ctx, theme, tab_hit, grip);
+        scroll_offset, frame.dragging).paint(ctx, theme, tab_hit, drag_hit, grip_hit);
     if let Some(nodes) = nodes && ctx.declares_a11y() && ctx.interactive {
         if let Some((grip, group)) = nodes.grip {
             declare_group_grip(ctx, nodes.parent, grip, group, allocation.grip, frame.localizer);

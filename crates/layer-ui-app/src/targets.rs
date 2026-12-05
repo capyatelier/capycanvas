@@ -185,6 +185,8 @@ pub(crate) fn tooltip_for(
                 .map(|t| format!("{} {}", loc.text(MessageId::COMMON_CLOSE), t.title)),
             _ => None,
         },
+        Part::Workspace(WorkspacePart::GroupGrip { .. } | WorkspacePart::CollapsedColumnGrip { .. })
+        | Part::Panel(_, PanelPart::TileGrip { .. }) => Some(loc.text(MessageId::DOCUMENTS_DELIVERY_DRAG_PANEL).to_string()),
         Part::Workspace(WorkspacePart::Divider { .. }) => Some(loc.text(MessageId::DOCUMENTS_DELIVERY_RESIZE_DOCK).to_string()),
         Part::Overlay(part) => match part {
             OverlayPart::CanvasBarAction { action, context, .. } =>

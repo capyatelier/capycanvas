@@ -48,6 +48,7 @@ const POLICY_MOVE_SETTLE_EPSILON: f32 = 0.1;
 pub enum WorkspacePart {
     GroupBody { group: u32, panel: Panel, transform_id: TransformId },
     GroupGrip { group: u32, panel: Panel, transform_id: TransformId },
+    TabStripDrag { group: u32 },
     PanelTab { group: u32, panel: Panel, index: usize, transform_id: TransformId },
     CollapsedColumnBody { column: u32, transform_id: TransformId },
     CollapsedColumnGrip { column: u32, transform_id: TransformId },
@@ -63,6 +64,7 @@ impl WorkspacePart {
         match self {
             Self::GroupBody { group, .. } => hash_key((1u8, *group)),
             Self::GroupGrip { group, .. } => hash_key((2u8, *group)),
+            Self::TabStripDrag { group } => hash_key((12u8, *group)),
             Self::PanelTab { group, panel, .. } => hash_key((3u8, *group, *panel)),
             Self::CollapsedColumnBody { column, .. } => hash_key((4u8, *column)),
             Self::CollapsedColumnGrip { column, .. } => hash_key((5u8, *column)),
@@ -294,7 +296,7 @@ impl WorkspaceController {
                     let kind = D::Divider { id, drag };
                     Update::intent(start_drag(state, kind, original, ev)).with_capture()
                 }
-                Some(P::GroupGrip { group, .. }) => {
+                Some(P::GroupGrip { group, .. } | P::TabStripDrag { group }) => {
                     if state.workspace.last_click.record(CT::Group(group), ev.pos, ev.now_ns) {
                         state.workspace.resize_start = layout.resolved.as_ref()
                             .and_then(|r| r.groups.iter().find(|g| g.id == group)).map(|g| (group, g.bounds,
@@ -571,6 +573,9 @@ pub(crate) struct SurfaceMount {
 }
 impl SurfaceMount {
     fn register(&mut self, part: WorkspacePart) -> LocalHit { reg(&mut self.table, self.mount, part) }
+    pub(crate) fn tab_strip_drag(&mut self, group: u32) -> LocalHit {
+        self.register(WorkspacePart::TabStripDrag { group })
+    }
     pub(crate) fn grip(&mut self, group: u32, panel: Panel) -> LocalHit {
         self.register(WorkspacePart::GroupGrip { group, panel, transform_id: self.tx })
     }
@@ -597,20 +602,20 @@ pub(crate) fn compose_surface(out: &mut CapyPaintCtx<'_>, state: &HostState,
 }
 
 pub(crate) struct DockTabMount {
-    pub group: u32, pub parent: NodeId, pub grip: LocalHit, pub grip_node: bool,
+    pub group: u32, pub parent: NodeId, pub drag: LocalHit, pub grip: LocalHit, pub grip_node: bool,
     pub accessible: bool,
 }
 
 pub(crate) fn paint_mounted_tabs(tabs: &mut MountedDockTabStrip, state: &HostState, out: &mut CapyPaintCtx<'_>, theme: &CapyTheme,
     surface: &mut SurfaceMount, binding: DockTabMount, frame: DockTabFrame<'_>,
 ) {
-    let DockTabMount { group, parent, grip, grip_node, accessible } = binding;
+    let DockTabMount { group, parent, drag, grip, grip_node, accessible } = binding;
     let nodes = accessible.then_some(DockTabNodes {
         parent, grip: grip_node.then_some((NodeId(a11y::GROUP_GRIP_BASE + u64::from(group)), group)),
         list: NodeId(a11y::PANEL_TABLIST_OFFSET + u64::from(group)), node_for: |panel| a11y::panel_tab_node_id(group, panel),
     });
     tabs.paint(out, theme, frame, DockTabInput { group, previous: previous_tabs(state).map(Arc::as_ref), scroll: &state.workspace.tabs }, nodes,
-        (|index| surface.register(WorkspacePart::PanelTab { group, panel: frame.panels[index], index, transform_id: surface.tx }), || grip));
+        (|index| surface.register(WorkspacePart::PanelTab { group, panel: frame.panels[index], index, transform_id: surface.tx }), drag, grip));
     out.stamp_owner(ComponentKey::Workspace);
 }
 
@@ -655,8 +660,9 @@ impl MountedDockSurface {
                 if g.tabs_visible {
                     let tab_drag = drag_pres.and_then(|d| d.tab.as_ref()).filter(|t| t.group == gid);
                     let grip = surface.grip(gid, active);
+                    let drag = surface.tab_strip_drag(gid);
                     paint_mounted_tabs(&mut self.tabs, s, out, theme, surface, DockTabMount {
-                        group: gid, parent: group_node_id, grip, grip_node: true, accessible: true,
+                        group: gid, parent: group_node_id, drag, grip, grip_node: true, accessible: true,
                     }, DockTabFrame {
                         rect, radii, glass: glass.mode, layout, localizer: loc,
                         panels: &g.panels, active, presentations: &g.tab_presentations,

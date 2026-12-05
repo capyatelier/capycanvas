@@ -87,7 +87,7 @@ impl MountedDockTabStrip {
     }
     pub fn paint<T: PartialEq + std::hash::Hash, O>(
         &mut self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, frame: DockTabFrame<'_>, input: DockTabInput<'_>,
-        nodes: Option<DockTabNodes<impl Fn(Panel) -> accesskit::NodeId>>, hits: (impl FnMut(usize) -> T, impl FnMut() -> T),
+        nodes: Option<DockTabNodes<impl Fn(Panel) -> accesskit::NodeId>>, hits: (impl FnMut(usize) -> T, T, T),
     ) {
         let DockTabInput { group, previous, scroll } = input;
         let strip = paint_dock_tabs(&mut self.slides, ctx, theme, frame, scroll.tab_offset(previous, group), nodes, hits);

@@ -278,7 +278,7 @@ for spec in (
     journey_state("p4", "hover-tab", "tab:Layers", "hover", cursor="default"),
     journey_state("p4", "press-tab", "tab:Layers", "press", cursor="default"),
     journey_state("p4", "cursor-panel-edge", "dock-right-edge", "hover", cursor="col-resize"),
-    journey_state("p4", "cursor-grip", "layers-grip", "hover", cursor="grab"),
+    journey_state("p4", "cursor-grip", "layers-grip", "tooltip", verify="tooltip:Drag to move panel", cursor="grab", popup=True),
     journey_state("p4", "collapsed-columns", "rail:Layers", "view", setup="collapse-open:rail:Layers", cursor="none"),
     journey_state("p4", "bubbles", "native-bubble", "view", setup="ensure-bubble:button:G-Pen", cursor="none"),
     journey_state("p4", "hover-bubble", "native-bubble", "hover", setup="ensure-bubble:button:G-Pen"),

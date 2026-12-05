@@ -1008,6 +1008,29 @@ class A11yAndMetricTests(unittest.TestCase):
         cap["a11y"]["nodes"] = []
         self.assertFalse(parity.captured_semantic(cap, spec, spec.target_query))
 
+    def test_grip_dwell_requires_the_grab_cursor_and_the_panel_drag_tooltip(self):
+        spec = parity.STATE_SPECS["cursor-grip"]
+        self.assertEqual((spec.target_query, spec.action), ("layers-grip", "tooltip"))
+        label = "Drag to move panel"
+        self.assertEqual(spec.popup_region, f"tooltip:{label}")
+        self.assertEqual(spec.verify_query, spec.popup_region)
+        self.assertTrue(parity.compare_cursors("grab", "grab", spec.expected_cursor)["matched"])
+        self.assertFalse(parity.compare_cursors("default", "default", spec.expected_cursor)["matched"])
+
+        grip, popup = [1372, 535, 20, 24], [1282, 563, 158, 32]
+        for host in ("gtk", "gpu"):
+            meta = {"host": host, "opener_rect": grip, "popup_rect": popup, "popup_rect_source": "gtk_gdk_popup_content"}
+            cap = {"meta": meta, "inventory": {}, "a11y": {"nodes": []}}
+            self.assertEqual(parity.find_opener_bounds(spec, cap["a11y"], meta), grip)
+            self.assertEqual(parity.find_target_bounds(spec, cap["a11y"], meta), popup)
+            self.assertFalse(parity.captured_semantic(cap, spec, spec.verify_query))
+            if host == "gtk":
+                cap["inventory"]["native_tooltip"] = {"text": label, "rect": popup}
+            else:
+                cap["a11y"]["nodes"] = [{"role": "tool tip", "name": label, "path": [1],
+                                         "window_bounds": popup, "states": ["visible", "showing"]}]
+            self.assertTrue(parity.captured_semantic(cap, spec, spec.verify_query))
+
     def test_gtk_tooltip_needs_matching_popup_content_at_the_captured_location(self):
         spec = parity.STATE_SPECS["tooltip-pen"]
         rect = [0, 88, 73, 32]
