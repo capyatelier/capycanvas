@@ -2129,7 +2129,7 @@ impl OwnerRuntime {
         let extent = self.physical_extent();
         self.prepare_startup()?;
         let geom = self.geometry();
-        let request = self.chrome.request.load_full();
+        let request = self.chrome.for_canvas();
         let pixels = request.pixels.as_ref();
         let surround = pixels.map_or(self.session.state().palette.surround_linear, |pixels| pixels.surround);
         let overviews_spec = pixels.map_or(&[][..], |pixels| pixels.overviews.as_slice());

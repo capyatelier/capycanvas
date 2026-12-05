@@ -181,9 +181,10 @@ impl CanvasGeometryGate {
         let mut wake_owner = 0;
         self.update(|state| {
             if state.requested == epoch && state.requested_extent == pair.configure.physical_extent()
+                && state.candidate.as_ref().is_none_or(|p| p.frame.canvas_epoch == epoch)
                 && pair.configure.generation == epoch.geometry && pair.frame.configure_generation == epoch.geometry
             {
-                if state.active && state.candidate.as_ref().is_none_or(|p| p.frame.canvas_epoch != epoch) {
+                if state.active && state.candidate.is_none() {
                     wake_owner = state.owner;
                 }
                 state.candidate = Some(Arc::new(pair));
@@ -209,10 +210,26 @@ impl CanvasGeometryGate {
         });
     }
 
-    pub fn request_chrome(&self, chrome: u64) {
+    pub fn request_chrome(&self, chrome: u64) { self.update_chrome(chrome, false); }
+
+    pub fn reposition_chrome(&self, chrome: u64) -> Option<u64> { self.update_chrome(chrome, true) }
+
+    fn update_chrome(&self, chrome: u64, preserve_offer: bool) -> Option<u64> {
+        let mut offered = None;
         self.update(|state| {
-            if chrome > state.requested.chrome { state.requested.chrome = chrome; state.candidate = None; }
+            if chrome <= state.requested.chrome { return; }
+            state.requested.chrome = chrome;
+            if preserve_offer && state.active {
+                offered = state.candidate.as_ref().map(|pair| pair.frame.canvas_epoch.chrome);
+            } else {
+                state.candidate = None;
+            }
         });
+        offered
+    }
+
+    pub fn offered_chrome(&self) -> Option<u64> {
+        self.state.load().candidate.as_ref().map(|pair| pair.frame.canvas_epoch.chrome)
     }
 
     pub fn requested(&self) -> CanvasEpoch { self.state.load().requested }
@@ -223,6 +240,7 @@ impl CanvasGeometryGate {
             if state.owner != owner {
                 state.owner = owner;
                 state.active = false;
+                state.candidate = None;
                 state.ready = None;
                 state.committed = None;
                 state.paired = None;
@@ -244,7 +262,7 @@ impl CanvasGeometryGate {
 
     fn can_publish(state: &CanvasGeometryState, owner: u64, epoch: CanvasEpoch, extent: [u32; 2]) -> bool {
         owner != 0 && state.owner == owner
-            && (!state.active || state.requested == epoch && state.ready == state.committed
+            && (!state.active || state.requested.geometry == epoch.geometry && state.ready == state.committed
                 && state.committed != Some(epoch)
                 && state.candidate.as_ref().is_some_and(|p| p.frame.canvas_epoch == epoch))
             && (state.requested.geometry != epoch.geometry || state.requested_extent == extent)
@@ -1246,15 +1264,27 @@ pub(crate) fn push_test_scroll(tree: &mut ctk_scene::ScrollTree, transform: ctk_
         content_size: ctk_scene::Size::new(200., 400.), viewport_size: ctk_scene::Size::new(200., 200.) })
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::*;
+
+    pub fn offer_scene(gate: &CanvasGeometryGate, cfg: SurfaceConfigure, epoch: CanvasEpoch, seq: u64, scene: SceneTransaction) -> Arc<Frame> {
+        let frame = Arc::new(Frame { scene_seq: seq, configure_generation: cfg.generation, canvas_epoch: epoch,
+            scene, platform: Arc::default(), direct_scroll_targets: Vec::new() });
+        gate.offer_frame(CanvasPair { frame: frame.clone(), configure: cfg, input_ns: 0, ui_build_ns: 0 });
+        frame
+    }
+
+    pub fn present_published(gate: &CanvasGeometryGate) -> Option<Arc<Frame>> {
+        let pair = gate.pending_pair()?;
+        gate.commit_frame_for_pair(pair.frame.canvas_epoch, Some(&pair), || {}).then(|| pair.frame.clone())
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn offer_test_pair(gate: &CanvasGeometryGate, epoch: CanvasEpoch, cfg: SurfaceConfigure, scene_seq: u64) -> Arc<Frame> {
-    let frame = Arc::new(Frame {
-        scene_seq, configure_generation: cfg.generation, canvas_epoch: epoch,
-        scene: SceneTransaction::empty(ctk_scene::Size::new(cfg.logical_size[0] as f32, cfg.logical_size[1] as f32), cfg.scale as f32),
-        platform: Arc::default(), direct_scroll_targets: Vec::new(),
-    });
-    gate.offer_frame(CanvasPair { frame: frame.clone(), configure: cfg, input_ns: 0, ui_build_ns: 0 });
-    frame
+    let size = ctk_scene::Size::new(cfg.logical_size[0] as f32, cfg.logical_size[1] as f32);
+    test_support::offer_scene(gate, cfg, epoch, scene_seq, SceneTransaction::empty(size, cfg.scale as f32))
 }
 
 #[cfg(test)]
@@ -1369,6 +1399,26 @@ mod tests {
         assert_eq!(images.get(), 2);
         assert!(gate.pending_pair().is_none());
         assert!(gate.can_parent_commit());
+    }
+
+    #[test]
+    fn a_new_geometry_or_appearance_cancels_an_unpublished_motion_offer() {
+        let cfg = SurfaceConfigure { generation: 1, serial: 1, logical_size: [640, 480], scale: 1.,
+            resizing: false, input_ns: 0, chrome: Default::default() };
+        let first = CanvasEpoch { geometry: 1, chrome: 1 };
+        for resize in [false, true] {
+            let gate = CanvasGeometryGate::default();
+            gate.register_owner(7);
+            gate.set_active(7, true);
+            gate.request_geometry(1, cfg.physical_extent());
+            gate.request_chrome(1);
+            offer_test_pair(&gate, first, cfg, 1);
+            assert_eq!(gate.reposition_chrome(2), Some(1));
+            if resize { gate.request_geometry(2, [800, 600]); } else { gate.request_chrome(3); }
+            assert!(gate.offered_chrome().is_none());
+            assert!(!gate.publish_canvas_epoch(7, first, cfg.physical_extent(), || panic!("obsolete child")).unwrap());
+            assert!(gate.pending_pair().is_none());
+        }
     }
 
     #[test]

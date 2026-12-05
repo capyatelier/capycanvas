@@ -450,6 +450,45 @@ fn maximize_without_input_reaches_quiet() {
 }
 
 #[test]
+fn held_navigator_presents_the_newest_position_without_another_input() {
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1400, 900])).unwrap();
+    let timeout = Duration::from_secs(15);
+    headless.wait_ready(Duration::from_secs(30)).expect("ready");
+    let app = headless.app();
+    let gate = &app.shared.canvas_geometry;
+    let grip = rect_center(app.target_rect(TargetQuery::GroupGrip(Panel::Navigator)).expect("Navigator grip"));
+    let at = |step: f32| [grip[0] + 20.0 * step, grip[1] + 6.0 * step];
+    headless.pointer_press(ctk_headless::MouseButton::Primary, grip);
+    headless.sync_shell();
+    app.sync_ui();
+    assert!(wait_until(timeout, || gate.can_parent_commit()));
+    let first = gate.requested();
+    let before = (headless.presentation().main_presents(), headless.canvas().presents());
+
+    let mut observed = None;
+    assert!(gate.commit_parent_only(|| {
+        headless.pointer_move(at(1.0));
+        assert!(wait_until(timeout, || gate.offered_chrome().is_some_and(|c| c > first.chrome)), "compositor never offered movement");
+        let offered = gate.offered_chrome();
+        for step in [2.0, 3.0] {
+            headless.pointer_move(at(step));
+            headless.sync_shell();
+            app.sync_ui();
+        }
+        observed = Some((offered, gate.offered_chrome(), gate.requested()));
+    }));
+    let (offered, retained, latest) = observed.unwrap();
+    assert!(latest.chrome > offered.unwrap(), "input did not supersede the offered movement");
+    assert_eq!(retained, offered, "offered movement was discarded");
+    assert!(wait_until(timeout, || gate.can_commit(latest) && !gate.requires_commit(latest) && gate.can_parent_commit()),
+        "coalesced movement was not presented without further input");
+    let after = (headless.presentation().main_presents(), headless.canvas().presents());
+    assert!(after.0 >= before.0 + 2 && after.1 >= before.1 + 2, "expected two parent and child frames: {before:?} -> {after:?}");
+    headless.pointer_release(ctk_headless::MouseButton::Primary, at(3.0));
+    headless.close();
+}
+
+#[test]
 fn released_column_edge_reaches_quiet() {
     use ctk_headless::InputPhase;
 

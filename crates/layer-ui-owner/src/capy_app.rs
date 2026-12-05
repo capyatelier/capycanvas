@@ -174,6 +174,18 @@ pub(crate) struct ChromePixels {
     pub overviews: Vec<NavigatorOverviewSpec>,
 }
 
+impl ChromePixels {
+    fn is_reposition(&self, next: &Self) -> bool {
+        let same_size = |a: Rect, b: Rect| a.width == b.width && a.height == b.height;
+        self.surround == next.surround && self.blur == next.blur && self.full_cache == next.full_cache
+            && self.backdrops.scale == next.backdrops.scale && self.backdrops.rects.len() == next.backdrops.rects.len()
+            && self.backdrops.rects.iter().zip(&next.backdrops.rects).all(|(a, b)| same_size(a.rect, b.rect) && a.radii == b.radii)
+            && self.overviews.len() == next.overviews.len() && self.overviews.iter().zip(&next.overviews).all(|(a, b)|
+                same_size(a.overview_rect, b.overview_rect) && same_size(a.clip_rect, b.clip_rect)
+                    && a.outline_linear == b.outline_linear && a.opacity == b.opacity)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ChromeRequest {
     pub revision: u64,
@@ -181,15 +193,31 @@ pub(crate) struct ChromeRequest {
 }
 
 #[derive(Default)]
+struct ChromeRequests {
+    latest: Arc<ChromeRequest>,
+    offered: Option<Arc<ChromeRequest>>,
+}
+
+#[derive(Default)]
 pub struct CapyChrome {
-    pub(crate) request: ArcSwap<ChromeRequest>,
+    requests: ArcSwap<ChromeRequests>,
     gate: std::sync::OnceLock<Arc<ctk_runtime::state::CanvasGeometryGate>>,
 }
 
 impl CapyChrome {
+    fn latest(&self) -> Arc<ChromeRequest> { self.requests.load().latest.clone() }
+
+    pub(crate) fn for_canvas(&self) -> Arc<ChromeRequest> {
+        let requests = self.requests.load();
+        if let Some(offered) = &requests.offered && self.gate.get().and_then(|gate| gate.offered_chrome()) == Some(offered.revision) {
+            return offered.clone();
+        }
+        requests.latest.clone()
+    }
+
     pub(crate) fn bind_gate(&self, gate: Arc<ctk_runtime::state::CanvasGeometryGate>) {
         let _ = self.gate.set(gate.clone());
-        gate.request_chrome(self.request.load().revision);
+        gate.request_chrome(self.latest().revision);
     }
 }
 
@@ -200,14 +228,25 @@ struct ChromePublisher {
 
 impl ChromePublisher {
     fn publish(&mut self, pixels: ChromePixels, force: bool) -> u64 {
-        let old = self.chrome.request.load();
-        let changed = force || old.pixels.as_ref() != Some(&pixels);
-        let revision = if changed { old.revision.wrapping_add(1).max(1) } else { old.revision };
-        if changed {
-            if let Some(gate) = self.chrome.gate.get() { gate.request_chrome(revision); }
-            self.chrome.request.store(Arc::new(ChromeRequest { revision, pixels: Some(pixels) }));
-            self.owner.send(OwnerMsg::ChromeChanged);
-        }
+        let requests = self.chrome.requests.load();
+        let latest = &requests.latest;
+        if !force && latest.pixels.as_ref() == Some(&pixels) { return latest.revision; }
+        let revision = latest.revision.wrapping_add(1).max(1);
+        let retained = self.chrome.gate.get().and_then(|gate| {
+            if !force && latest.pixels.as_ref().is_some_and(|old| old.is_reposition(&pixels)) {
+                gate.reposition_chrome(revision)
+            } else {
+                gate.request_chrome(revision);
+                None
+            }
+        });
+        let offered = retained.and_then(|id| {
+            if latest.revision == id { Some(latest.clone()) } else { requests.offered.as_ref().filter(|r| r.revision == id).cloned() }
+        });
+        self.chrome.requests.store(Arc::new(ChromeRequests {
+            latest: Arc::new(ChromeRequest { revision, pixels: Some(pixels) }), offered,
+        }));
+        if retained.is_none() { self.owner.send(OwnerMsg::ChromeChanged); }
         revision
     }
 }
@@ -2700,6 +2739,71 @@ mod tests {
     }
 
     #[test]
+    fn continuous_navigator_drag_presents_an_offered_pair_and_the_final_overview() {
+        use ctk_runtime::state::{CanvasEpoch, CanvasGeometryGate, SurfaceConfigure, test_support};
+        ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
+        let (_session, snap) = make_test_session_and_snap();
+        let (owner, rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let chrome = Arc::new(CapyChrome::default());
+        let gate = Arc::new(CanvasGeometryGate::default());
+        let cfg = SurfaceConfigure { generation: 1, serial: 1, logical_size: [1400, 900], scale: 1.,
+            resizing: false, input_ns: 0, chrome: Default::default() };
+        gate.request_geometry(cfg.generation, cfg.physical_extent());
+        gate.register_owner(9);
+        gate.set_active(9, true);
+        chrome.bind_gate(gate.clone());
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, chrome.clone());
+        let vp = cfg.logical_size.map(|v| v as f32);
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 1 });
+        let offer = |built: BuiltAppScene<CapyAction>, seq| {
+            let epoch = CanvasEpoch { geometry: cfg.generation, chrome: built.canvas_chrome_revision };
+            test_support::offer_scene(&gate, cfg, epoch, seq, built.scene)
+        };
+        let present = |seq, expected| {
+            let child = chrome.for_canvas();
+            assert_eq!(child.pixels.as_ref().unwrap().overviews[0].overview_rect, expected, "child position for scene {seq}");
+            let epoch = CanvasEpoch { geometry: cfg.generation, chrome: child.revision };
+            assert!(gate.publish_canvas_epoch(9, epoch, cfg.physical_extent(), || Ok(true)).unwrap(), "child {seq}");
+            let parent = test_support::present_published(&gate).expect("matching parent");
+            assert_eq!((parent.canvas_epoch, parent.scene_seq), (epoch, seq));
+        };
+        let latest_rect = || chrome.latest().pixels.as_ref().unwrap().overviews[0].overview_rect;
+        let init = app.build_scene(vp, 1., 1);
+        offer(init, 1);
+        let initial = latest_rect();
+        present(1, initial);
+        let grip = app.host.target_rect(TargetQuery::GroupGrip(layer_ui::Panel::Navigator)).unwrap();
+        let at = |step: u64| [grip.x + grip.width * 0.5 + 20. * step as f32, grip.y + grip.height * 0.5 + 6. * step as f32];
+        let mut drag = |phase, step| {
+            let t = (step + 1) * 8_000_000;
+            app.handle_input(AppInput::Pointer { phase, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
+                pos: at(step), viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t, now_ns: t });
+            app.build_scene(vp, 1., t)
+        };
+        drag(PointerPhase::Down, 0);
+        for first in [1, 4] {
+            let frame = drag(PointerPhase::Move, first);
+            let rect = latest_rect();
+            assert_eq!((rect.x - initial.x, rect.y - initial.y), (20. * first as f32, 6. * first as f32));
+            offer(frame, first + 1);
+            rx.try_iter().for_each(drop);
+            offer(drag(PointerPhase::Move, first + 1), first + 2);
+            let newest = drag(PointerPhase::Move, first + 2);
+            let final_rect = latest_rect();
+            assert_eq!(final_rect.x - rect.x, 40.);
+            assert!(!rx.try_iter().any(|m| matches!(m, OwnerMsg::ChromeChanged)));
+            present(first + 1, rect);
+            offer(newest, first + 3);
+            present(first + 3, final_rect);
+        }
+        let released = drag(PointerPhase::Cancel, 6);
+        assert_eq!(latest_rect(), initial);
+        offer(released, 8);
+        present(8, initial);
+        assert!(gate.can_parent_commit());
+    }
+
+    #[test]
     fn real_workspace_scene_publishes_the_exact_theme_and_scale_epoch() {
         let (_session, mut snap) = make_test_session_and_snap();
         let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
@@ -2716,7 +2820,7 @@ mod tests {
         let first = app.build_scene(viewport, 1.0, 1).canvas_chrome_revision;
         assert_ne!(first, 0);
         assert_eq!(gate.requested().chrome, first);
-        assert_eq!(chrome.request.load().pixels.as_ref().unwrap().surround, snap.settings.palette.surround_linear);
+        assert_eq!(chrome.latest().pixels.as_ref().unwrap().surround, snap.settings.palette.surround_linear);
         assert_eq!(app.build_scene(viewport, 1.0, 1).canvas_chrome_revision, first);
         let settings = Arc::make_mut(&mut snap.settings);
         settings.palette = settings.palette_for(layer_ui::Theme::Dark);
@@ -2724,10 +2828,10 @@ mod tests {
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 2 });
         let dark = app.build_scene(viewport, 1.0, 2).canvas_chrome_revision;
         assert!(dark > first);
-        assert_eq!(chrome.request.load().pixels.as_ref().unwrap().surround, snap.settings.palette.surround_linear);
+        assert_eq!(chrome.latest().pixels.as_ref().unwrap().surround, snap.settings.palette.surround_linear);
         let scaled = app.build_scene(viewport, 2.0, 3).canvas_chrome_revision;
         assert!(scaled > dark);
-        let published = chrome.request.load();
+        let published = chrome.latest();
         assert_eq!(published.revision, scaled);
         assert_eq!(published.pixels.as_ref().unwrap().backdrops.scale, 2.0);
         assert_eq!(gate.requested().chrome, scaled);

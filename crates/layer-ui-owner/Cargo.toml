@@ -32,5 +32,6 @@ accesskit = "0.25"
 arc-swap = "1.9"
 
 [dev-dependencies]
+ctk-runtime = { path = "../ctk-runtime", features = ["test-support"] }
 layer-core = { path = "../layer-core", features = ["test-support"] }
 layer-canvas-host = { path = "../layer-canvas-host", features = ["test-support"] }
