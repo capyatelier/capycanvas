@@ -21,10 +21,14 @@ use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
     AppIntent, PanelEvent, PanelEventCtx, PanelModule, PanelPart,
-    dispatch_standard_panel_event, bind_context_menu, bind_button_target, PanelButtonOptions, PanelPartKey,
+    dispatch_standard_panel_event, bind_context_menu, bind_panel_button, bind_button_target, PanelButtonOptions, PanelPartKey,
 };
 
 fn expand_history_key() -> u64 { hash_key((10u8, 0u64)) }
+fn search_key() -> u64 { hash_key("palette-search") }
+fn local_node(ctx: &PanelEventCtx<'_>, key: u64) -> NodeId {
+    ctx.scoped_node(crate::panel_ctx::panel_button_base_node(Panel::Palettes, &PanelPartKey::Local(key)).unwrap())
+}
 fn palette_selector_key() -> u64 { hash_key((11u8, 0u64)) }
 pub(crate) fn info_row_key() -> u64 { hash_key((12u8, 0u64)) }
 
@@ -69,14 +73,14 @@ pub struct PalettesPanel {
     history_expanded: bool,
     drag: Option<PaletteDrag>,
     name: Option<NameTarget>,
-    editor: PanelTextInput,
+    editor: PanelTextInput, search: PanelTextInput, last_query: String,
     pending_name: Option<PendingName>,
     revision: u64,
 }
 
 impl PalettesPanel {
     pub fn new(scroll_key: ScrollAreaKey) -> Self {
-        Self { scroll: ScrollView::new(scroll_key), history_expanded: false, drag: None, name: None, editor: PanelTextInput::new(info_row_key(), false), pending_name: None, revision: 0 }
+        Self { scroll: ScrollView::new(scroll_key), history_expanded: false, drag: None, name: None, editor: PanelTextInput::new(info_row_key(), false), search: PanelTextInput::new(search_key(), true), last_query: String::new(), pending_name: None, revision: 0 }
     }
     pub(crate) fn rename_focus_node(&self) -> Option<NodeId> { self.editor.opened().then(|| self.editor.node()).flatten() }
     pub(crate) fn arm_context_name(&mut self, request: u64, id: u64, ack_floor: u64) -> bool {
@@ -99,7 +103,34 @@ impl PalettesPanel {
     }
     fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
 
+    fn end_search(&mut self) {
+        if let Some(editor) = self.search.close() { self.last_query = editor.committed_text(); }
+    }
+
+    fn close_browser(&mut self, ctx: &PanelEventCtx<'_>) -> Update<AppIntent> {
+        self.end_search();
+        self.scroll.sync_offset(0., None);
+        Update::consumed().with_rebuild().with_ime_changed().with_focus(local_node(ctx, palette_selector_key()))
+    }
+
     fn activate_local(&mut self, part: &PanelPart, hit_rect: Rect, ctx: &PanelEventCtx<'_>) -> Update<AppIntent> {
+        if matches!(part, PanelPart::LocalButton { key } if *key == palette_selector_key()) {
+            if self.search.opened() { return self.close_browser(ctx); }
+            let update = if self.name.is_some() { self.finish_name(true, false) } else { Update::consumed() };
+            self.history_expanded = false;
+            self.scroll.sync_offset(0., None);
+            self.search.prepare_node(local_node(ctx, search_key()));
+            let node = self.search.begin(&std::mem::take(&mut self.last_query), ctx.scale, None).unwrap();
+            return update.with_rebuild().with_ime_changed().with_focus(node);
+        }
+        if let PanelPart::PaletteChoice(id) = part {
+            if !self.search.opened() || !ctx.snapshot.is_some_and(|s| s.brush.color_library.palettes.iter().any(|p| p.id == *id)) {
+                return Update::ignored();
+            }
+            let mut update = self.close_browser(ctx);
+            update.push_intent(AppIntent::from(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::SelectPalette { id: *id } } }));
+            return update;
+        }
         if matches!(part, PanelPart::LocalButton { key } if *key == expand_history_key()) {
             self.history_expanded = !self.history_expanded;
             self.bump();
@@ -113,34 +144,79 @@ impl PalettesPanel {
         let Some(snap) = ctx.snapshot.filter(|snap| target.live(snap)) else { return Update::ignored() };
         if self.name.is_some() { return Update::ignored(); }
         let initial = snap.brush.color_library.selected_color_name(target.color, &snap.settings.localization);
+        self.end_search();
         let Some(node) = self.editor.begin(&initial, ctx.scale, Some(hit_rect)) else { return Update::ignored(); };
         self.name = Some(target.clone());
         Update::consumed().with_focus(node).with_rebuild().with_ime_changed()
     }
 
-    fn open_swatch_menu(&mut self, part: Option<&PanelPart>, pos: [f32; 2], ctx: &mut PanelEventCtx<'_>) -> Update<AppIntent> {
-        let Some(part @ PanelPart::PaletteSwatch { palette, id, .. }) = part else { return Update::ignored(); };
-        let (palette, id) = (*palette, *id);
-        let Some(snapshot) = ctx.snapshot else { return Update::ignored(); };
-        let library = &snapshot.brush.color_library;
-        let Some(swatch) = library.active_swatch(palette, id) else { return Update::ignored(); };
+    fn open_item_menu(&mut self, part: Option<&PanelPart>, pos: [f32; 2], ctx: &mut PanelEventCtx<'_>) -> Update<AppIntent> {
+        let (Some(part), Some(snapshot)) = (part, ctx.snapshot) else { return Update::ignored(); };
         let mount = ctx.panel_mount;
-        let base = crate::panel_ctx::panel_button_base_node(Panel::Palettes, &part.key()).unwrap();
-        let opener = ctx.scoped_node(base);
-        let color = swatch.color;
+        let opener = ctx.scoped_node(crate::panel_ctx::panel_button_base_node(Panel::Palettes, &part.key()).unwrap());
+        let library = &snapshot.brush.color_library;
         let request = ctx.alloc_action_seq();
-        let Ok(model) = library.context_menu(PaletteMenuTarget::Color { id }, request, &snapshot.settings.localization) else { return Update::ignored(); };
-        self.pending_name = Some(PendingName { request, target: NameTarget::new(snapshot, color, Some(id), opener), ack_floor: None });
-        let key = crate::popup::PanelMenuKey::new(hash_key(("palette-swatch-menu", id)), Panel::Palettes, snapshot);
+        let target = match part {
+            PanelPart::PaletteChoice(id) if self.search.opened() => PaletteMenuTarget::Palette { id: *id },
+            PanelPart::PaletteSwatch { palette, id, .. } => {
+                let Some(swatch) = library.active_swatch(*palette, *id) else { return Update::ignored(); };
+                self.pending_name = Some(PendingName { request, target: NameTarget::new(snapshot, swatch.color, Some(*id), opener), ack_floor: None });
+                PaletteMenuTarget::Color { id: *id }
+            }
+            _ => return Update::ignored(),
+        };
+        let Ok(model) = library.context_menu(target, request, &snapshot.settings.localization) else { return Update::ignored(); };
+        let key = crate::popup::PanelMenuKey::new(part.key().token(), Panel::Palettes, snapshot);
         let menu = crate::popup::MenuSource::Frozen(crate::popup::AppPopupKey::PanelContext(key), model.into());
         let mut update = Update::intent(menu.open(ctk::overlay::pointer_anchor(pos), Some((mount, Some(opener))))).with_focus(opener);
+        if matches!(part, PanelPart::PaletteChoice(_)) { update = update.with_release(); }
         if self.drag.take().is_some() { self.bump(); update = update.with_release().with_rebuild(); }
         update
+    }
+
+    fn paint_browser(&self, ctx: &mut PanelContentContext<'_>, list: layer_ui_kit::components::panel_layout::ListPanelLayout,
+        display: (f32, SdrRendition)) {
+        use layer_ui_kit::components::charts::{paint_flat_icon_button, paint_palette_choice, palette_choice_rows};
+        let (library, loc, m) = (&ctx.snapshot.brush.color_library, &ctx.snapshot.settings.localization, ctx.theme.metrics);
+        let (search, add) = list.adjustment_fields(&m);
+        let find = loc.text(MessageId::NATIVE_PALETTES_FIND);
+        self.search.paint_with_placeholder(ctx, search, &find, Some(&find));
+        let key = hash_key("palette-library-add");
+        let state = ctx.interaction_for_part(&PanelPartKey::Menu(key), None);
+        paint_flat_icon_button(&mut ctx.paint, ctx.theme, add, "list-add-symbolic", m.icon.md, state);
+        if let Ok(menu) = library.context_menu(PaletteMenuTarget::Library, 0, loc) {
+            bind_context_menu(ctx, add, key, &loc.text(MessageId::NATIVE_PALETTES_NEW_IMPORT), layer_ui_kit::CapyMenu::Button, menu);
+        }
+        let choices: Vec<_> = library.matching_palettes(self.search.text()).collect();
+        if choices.is_empty() {
+            ctx.text(list.empty_label(&m), &loc.text(MessageId::NATIVE_PALETTES_NO_MATCHES),
+                layer_ui_kit::components::controls::TextRole::CaptionSecondary, ctk_scene::TextAlign::Center);
+        }
+        let rows = palette_choice_rows(choices.len(), &m);
+        ctx.with_scroll(list.viewport, rows.height(), |ctx, scope| {
+            for index in rows.rows(-scope.offset_y, list.viewport.height) {
+                let choice = choices[index];
+                let row = rows.row(list.content.width, index).translate(list.content.x, list.content.y);
+                let part = PanelPart::PaletteChoice(choice.id);
+                let node = ctx.button_node(&part.key()).unwrap();
+                let selected = choice.id == library.active;
+                let state = ctx.interaction_for_part(&part.key(), Some(node)).with(Interaction::SELECTED, selected);
+                paint_palette_choice(&mut ctx.paint, ctx.theme, row, choice, display, state);
+                ctx.record(ElementKind::ListRow, row, Some(&choice.name));
+                let author = ctx.declares_a11y().then(|| format!("palette-choice-{}", choice.id));
+                bind_button_target(ctx, row, part, node, &choice.name, PanelButtonOptions {
+                    author_id: author.as_deref(), selected: Some(selected), context_menu: true, ..Default::default()
+                });
+            }
+        });
     }
 
     fn handle_pointer(&mut self, event: &PointerEvent, part: Option<&PanelPart>, ctx: &PanelEventCtx<'_>) -> Option<Update<AppIntent>> {
         match event.phase {
             PointerPhase::Down => {
+                if matches!(part, Some(PanelPart::PaletteChoice(_))) {
+                    return Some(Update::consumed().with_capture().with_long_press());
+                }
                 if let Some(PanelPart::PaletteSwatch { palette: palette_id, id: swatch_id, geometry: geom }) = part {
                     let (palette_id, swatch_id, geom) = (*palette_id, *swatch_id, *geom);
                     if !ctx.snapshot.is_some_and(|s| s.brush.color_library.active_swatch(palette_id, swatch_id).is_some())
@@ -188,10 +264,10 @@ impl PalettesPanel {
 }
 
 impl PanelModule for PalettesPanel {
-    fn extra_revision(&self) -> u64 { self.revision.wrapping_add(self.editor.revision()) }
+    fn extra_revision(&self) -> u64 { self.revision.wrapping_add(self.editor.revision()).wrapping_add(self.search.revision()) }
     fn has_extra_interaction(&self) -> bool { self.drag.is_some() }
-    fn active_editor(&self, node: NodeId) -> Option<&ctk::InlineTextEditor> { self.editor.active_editor(node) }
-    fn ime_state(&mut self) -> Option<ImeCursorState> { self.editor.ime_state() }
+    fn active_editor(&self, node: NodeId) -> Option<&ctk::InlineTextEditor> { self.editor.active_editor(node).or_else(|| self.search.active_editor(node)) }
+    fn ime_state(&mut self) -> Option<ImeCursorState> { self.editor.ime_state().or_else(|| self.search.ime_state()) }
 
 
 
@@ -199,30 +275,36 @@ impl PanelModule for PalettesPanel {
         let snapshot = ctx.snapshot;
         let (loc, colors, library) = (&snapshot.settings.localization, &snapshot.brush.colors, &snapshot.brush.color_library);
         let sel_k = palette_selector_key();
-        let sel_st = ctx.interaction_for_part(&PanelPartKey::Menu(sel_k), None);
+        let sel_st = ctx.interaction_for_part(&PanelPartKey::Local(sel_k), None);
         let Some(plan) = PalettePanelPaint::compute(&ctx.paint, ctx.theme, body, PalettePanelPaintSpec {
             library, colors, localizer: loc, expanded: self.history_expanded, selector_state: sel_st,
         }) else { return; };
         let rects = &plan.rects;
         let display = ctx.color_display();
-        for (rect, cell) in plan.history_cells() {
-            paint_palette_cell(ctx, rect, cell, display, CursorIcon::Default);
-        }
-        ctx.separator(rects.history_divider, CapySeparator::Border);
-
-        let reorder = self.drag.filter(PaletteDrag::moved).and_then(|d| d.over_slot.and_then(|slot| library.preview_reorder(d.palette_id, d.swatch_id, slot))).map(|p| p.order);
-        let drag_cursor = if plan.palette.swatches.len() > 1 { ctk::CursorRole::Handle { lifted: self.drag.as_ref().is_some_and(PaletteDrag::moved) }.icon() }
-            else { CursorIcon::Default };
-        ctx.with_scroll(rects.scroll_vp, plan.scroll_height(), |ctx, scope| {
-            for (rect, cell) in plan.saved_cells(scope, reorder.as_deref()) {
-                paint_palette_cell(ctx, rect, cell, display, drag_cursor);
+        if self.search.opened() {
+            self.paint_browser(ctx, rects.browser(&ctx.theme.metrics), display);
+        } else {
+            for (rect, cell) in plan.history_cells() {
+                paint_palette_cell(ctx, rect, cell, display, CursorIcon::Default);
             }
-        });
+            ctx.separator(rects.history_divider, CapySeparator::Border);
+
+            let reorder = self.drag.filter(PaletteDrag::moved).and_then(|d| d.over_slot.and_then(|slot| library.preview_reorder(d.palette_id, d.swatch_id, slot))).map(|p| p.order);
+            let drag_cursor = if plan.palette.swatches.len() > 1 { ctk::CursorRole::Handle { lifted: self.drag.as_ref().is_some_and(PaletteDrag::moved) }.icon() }
+                else { CursorIcon::Default };
+            ctx.with_scroll(rects.scroll_vp, plan.scroll_height(), |ctx, scope| {
+                for (rect, cell) in plan.saved_cells(scope, reorder.as_deref()) {
+                    paint_palette_cell(ctx, rect, cell, display, drag_cursor);
+                }
+            });
+        }
 
         ctx.separator(rects.scroll_divider, CapySeparator::Border);
         let pal_name = &plan.palette.name;
         ctx.with_inventory(|paint, theme, record| paint_panel_menu(paint, theme, layer_ui_kit::CapyMenuButton::PaletteSelector, rects.sel_r, None, pal_name, sel_st, record));
-        bind_context_menu(ctx, rects.sel_r, sel_k, pal_name, layer_ui_kit::CapyMenu::Context, library.selector_menu(loc));
+        bind_panel_button(ctx, rects.sel_r, sel_k, None, pal_name, PanelButtonOptions {
+            author_id: Some("palette-chooser"), toggled: Some(self.search.opened()), ..Default::default()
+        });
 
         let sw_name = &plan.name;
         let detail = rects.info.paint_detail(&mut ctx.paint, ctx.theme, &plan.detail);
@@ -242,6 +324,14 @@ impl PanelModule for PalettesPanel {
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
+        if let Some(edit) = self.search.event(&event) {
+            if edit.end == EditEnd::Cancel && let PanelEvent::Key { ctx, .. } = event { return self.close_browser(ctx); }
+            if edit.committed_change.is_some() { self.scroll.sync_offset(0., None); }
+            return edit.update;
+        }
+        if let PanelEvent::Key { key, ctx, .. } = &event && self.search.opened() && key.keysym == ctk::text_edit::KEYSYM_ESCAPE {
+            return self.close_browser(ctx);
+        }
         if let Some(edit) = self.editor.event(&event) {
             return match edit.end {
                 EditEnd::Commit => self.finish_name(true, true),
@@ -255,11 +345,12 @@ impl PanelModule for PalettesPanel {
                 dispatch_standard_panel_event(Some(&mut self.scroll), None, PanelEvent::Pointer { event, part, hit_rect, ctx })
             }),
             PanelEvent::SecondaryClick { event: ctk::SecondaryClickEvent { pos, .. }, part, ctx, .. }
-            | PanelEvent::LongPress { event: ctk::LongPressEvent { pos, .. }, part, ctx, .. } => self.open_swatch_menu(part, pos, ctx),
-            PanelEvent::ContextMenu { part, anchor, ctx, .. } => self.open_swatch_menu(Some(part), [anchor.x + anchor.width * 0.5, anchor.y + anchor.height * 0.5], ctx),
+            | PanelEvent::LongPress { event: ctk::LongPressEvent { pos, .. }, part, ctx, .. } => self.open_item_menu(part, pos, ctx),
+            PanelEvent::ContextMenu { part, anchor, ctx, .. } => self.open_item_menu(Some(part), [anchor.x + anchor.width * 0.5, anchor.y + anchor.height * 0.5], ctx),
             PanelEvent::Activate { part, hit_rect, ctx } => self.activate_local(part, hit_rect, ctx),
             PanelEvent::Reconcile { snapshot, scale } => {
                 self.editor.set_scale(scale);
+                self.search.set_scale(scale);
                 if self.name.as_ref().is_some_and(|target| !target.live(snapshot)) {
                     self.name = None;
                     self.editor.close();

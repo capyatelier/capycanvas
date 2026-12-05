@@ -402,6 +402,13 @@ impl PalettePanelRects {
             .max(ctx.measure_text(detail, m.typography.caption, None).width + m.spacing.md).ceil();
         [selector, info]
     }
+    pub fn browser(&self, m: &CapyMetrics) -> super::panel_layout::ListPanelLayout {
+        let controls = place(self.history, Span::FILL, Span::start(0., m.control_height));
+        let top = controls.max_y() + m.spacing.md;
+        let list = Rect::new(controls.x, top, controls.width, (self.scroll_divider.y - m.spacing.md - top).max(0.));
+        super::panel_layout::ListPanelLayout { controls, content: list, viewport: list }
+    }
+
     pub fn compute(body: Rect, hist_rows: usize, grid: PaletteGridLayout, swatches: usize, [selector, info]: [f32; 2], m: &CapyMetrics) -> Self {
         let pad = m.spacing.panel_inset;
         let (x, inner_w) = (body.x + pad, (body.width - pad * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH));
@@ -459,6 +466,37 @@ impl PaletteCell<'_> {
         paint_palette_swatch_tile(ctx, theme, rect, color.map(crate::theme::linear_srgb_from_rgb_color), display.0, display.1,
             selected, state.with(Interaction::SELECTED, selected));
     }
+}
+
+pub fn palette_choice_rows(count: usize, m: &CapyMetrics) -> ctk::VirtualList {
+    let height = m.typography.body.line_height.max(18.) + 2. * m.spacing.sm;
+    ctk::VirtualList::new(count, height, height)
+}
+
+pub fn paint_palette_choice<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: Rect,
+    palette: &layer_ui::ColorPalette, display: (f32, SdrRendition), state: Interaction,
+) {
+    let m = &theme.metrics;
+    let ink = paint_flat_button_background(ctx, theme, row, state);
+    let content = row.expand(-m.spacing.sm);
+    let colors = layer_ui::ColorLibrary::preview_colors(palette);
+    let count = colors.len();
+    let width = (12. * count as f32).min(content.width);
+    let preview = place(content, Span::End { inset: 0., size: width }, Span::Center { size: 18. });
+    let label = place(content, Span::Fill { before: 0., after: width + m.spacing.md, min: 0. },
+        Span::Center { size: m.typography.body.line_height });
+    ctx.declare(label).text(&palette.name[..], m.typography.body, ink, TextAlign::Start)
+        .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+    ctx.with_clip(preview, Radii::uniform(3.), |ctx| {
+        for (index, color) in colors.enumerate() {
+            let dx = width / count as f32;
+            let rect = Rect::new(preview.x + index as f32 * dx, preview.y, dx, preview.height);
+            let mut spec = HdrSwatchTileSpec::tile(rect, Some(crate::theme::linear_srgb_from_rgb_color(color)),
+                display.0, display.1, false, false, Interaction::NONE);
+            spec.radii = Radii::uniform(0.);
+            paint_swatch_fill(ctx, theme, &spec);
+        }
+    });
 }
 
 pub struct PalettePanelPaint<'a> {

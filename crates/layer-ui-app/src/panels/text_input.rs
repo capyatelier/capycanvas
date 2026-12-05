@@ -21,6 +21,8 @@ pub(crate) struct PanelTextInput {
 
 impl PanelTextInput {
     pub fn new(key: u64, live: bool) -> Self { Self { editor: MountedTextEditor::default(), key, live } }
+    pub fn prepare_node(&self, node: NodeId) { self.editor.place(node, None); }
+    pub fn text(&self) -> &str { self.editor.editor().map_or("", InlineTextEditor::raw_text) }
     pub fn opened(&self) -> bool { self.editor.opened() }
     pub fn revision(&self) -> u64 { self.editor.revision() }
     pub fn node(&self) -> Option<NodeId> { self.editor.node() }
@@ -48,6 +50,10 @@ impl PanelTextInput {
     }
 
     pub fn paint(&self, ctx: &mut PanelContentContext<'_>, rect: Rect, label: &str) -> bool {
+        self.paint_with_placeholder(ctx, rect, label, None)
+    }
+
+    pub fn paint_with_placeholder(&self, ctx: &mut PanelContentContext<'_>, rect: Rect, label: &str, placeholder: Option<&str>) -> bool {
         let node = ctx.button_node(&PanelPartKey::Local(self.key)).unwrap();
         self.editor.place(node, Some(rect));
         let Some(editor) = self.editor.editor() else { return false; };
@@ -58,7 +64,7 @@ impl PanelTextInput {
             geometry.selection_rects.clear();
         }
         TextInputView { class: CapyClass, geometry: &geometry, rect, state: st }
-            .paint(&mut ctx.paint, ctx.theme);
+            .paint_with_placeholder(&mut ctx.paint, ctx.theme, placeholder);
         let part = PanelPart::Local { key: self.key };
         if let Some(world) = ctx.bind_control(rect, part, crate::panel_ctx::MountedFocus::Text.control(node, CursorIcon::Text), None, |_, world| {
             (crate::targets::A11yBinding::PanelTextInput(self.key),

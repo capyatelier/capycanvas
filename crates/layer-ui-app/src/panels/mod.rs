@@ -77,7 +77,7 @@ pub(crate) enum PanelPart {
     Action { key: u64, action: UiAction }, CircleAction { key: u64, action: UiAction },
     ToolChoice { key: u64, action: UiAction, grab: layer_ui::BubbleGrab, source: ComponentKey },
     PaletteSwatch { palette: u64, id: u64, geometry: layer_ui_kit::components::charts::PaletteSwatchGeometry },
-    PaletteName { target: palettes::NameTarget },
+    PaletteName { target: palettes::NameTarget }, PaletteChoice(u64),
     Menu { key: crate::popup::PanelMenuKey, model: Arc<layer_ui::ContextMenu>, node: NodeId }, Local { key: u64 }, LocalButton { key: u64 },
     ProofMode { mode: layer_ui::ProofMode },
     Slider {
@@ -108,7 +108,7 @@ pub(crate) enum PanelPart {
     TileGrip { group: u32, panel: Panel, tx: TransformId },
 }
 impl PanelPart {
-    pub(crate) fn is_button(&self) -> bool { self.button_action().is_some() || matches!(self, Self::ToolbarTile { .. } | Self::LocalButton { .. } | Self::PaletteSwatch { .. } | Self::PaletteName { .. } | Self::ProofMode { .. } | Self::LayerBlendButton { .. } | Self::LayerFooterMore { .. }) }
+    pub(crate) fn is_button(&self) -> bool { self.button_action().is_some() || matches!(self, Self::ToolbarTile { .. } | Self::LocalButton { .. } | Self::PaletteSwatch { .. } | Self::PaletteName { .. } | Self::PaletteChoice(_) | Self::ProofMode { .. } | Self::LayerBlendButton { .. } | Self::LayerFooterMore { .. }) }
 
     pub(crate) fn button_action(&self) -> Option<&UiAction> {
         match self {
@@ -126,6 +126,7 @@ impl PanelPart {
             Self::Menu { key, .. } => K::Menu(key.id),
             Self::Local { key } | Self::LocalButton { key } => K::Local(*key),
             Self::ProofMode { mode } => K::Local(proof::mode_button_key(*mode)),
+            Self::PaletteChoice(id) => K::Local(hash_key(("palette-choice", *id))),
             Self::PaletteName { .. } => K::Local(palettes::info_row_key()),
             Self::Slider { id, .. } => K::Slider(id.clone()),
             Self::NumericReadout { id, .. } => K::NumericReadout(id.clone()),

@@ -240,7 +240,7 @@ impl ColorLibrary {
         let query = crate::search::normalize(query.trim());
         self.palettes.iter().filter(move |palette| query.is_empty() || crate::search::normalize(&palette.name).contains(&query))
     }
-    pub fn preview_colors(palette: &ColorPalette) -> impl Iterator<Item = RgbColor> + '_ {
+    pub fn preview_colors(palette: &ColorPalette) -> impl ExactSizeIterator<Item = RgbColor> + '_ {
         let count = palette.swatches.len().min(5);
         (0..count).map(move |i| {
             let index = if count == 1 {
@@ -268,25 +268,6 @@ impl ColorLibrary {
         };
         let sections = self.menu(target, localizer)?.into_iter().map(|section| section.into_iter().map(|item| entry(item, request)).collect()).collect();
         Ok(crate::ContextMenu { title, sections })
-    }
-
-    pub fn selector_menu(&self, localizer: &crate::Localizer) -> crate::ContextMenu {
-        use crate::{ContextMenu, ContextMenuItem, MessageId, UiAction};
-        let choices = self.palettes.iter().map(|palette| {
-            let mut item = ContextMenuItem::command(&palette.name, UiAction::Color {
-                action: ColorAction::Library { action: ColorLibraryAction::SelectPalette { id: palette.id } },
-            });
-            item.selected = Some(palette.id == self.active);
-            item
-        }).collect();
-        let mut model = ContextMenu { title: localizer.text(MessageId::COMMANDS_PALETTE).to_string(), sections: vec![choices] };
-        if let Ok(commands) = self.context_menu(PaletteMenuTarget::Library, 0, localizer) { model.sections.extend(commands.sections); }
-        if let Some(palette) = self.palettes.iter().find(|p| p.id == self.active).or_else(|| self.palettes.first())
-            && let Ok(commands) = self.context_menu(PaletteMenuTarget::Palette { id: palette.id }, 0, localizer)
-        {
-            model.sections.push(vec![ContextMenuItem::submenu(&localizer.text(MessageId::NATIVE_PALETTES_OPTIONS), commands.sections)]);
-        }
-        model
     }
 
     pub(crate) fn command_enabled(&self, command: &PaletteCommand, localizer: &crate::Localizer) -> bool {

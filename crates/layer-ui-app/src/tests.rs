@@ -8580,6 +8580,73 @@ fn p6_properties_filter_button_opens_shared_menu_not_workspace_edit() {
 }
 
 #[test]
+fn palette_footer_opens_searchable_mounted_choices_and_returns_focus_after_selection() {
+    let mut h = A11yHarness::windows();
+    p6_show_panel(&mut h.session, Panel::Palettes);
+    for i in 0..32 {
+        h.session.dispatch(UiAction::Color { action: layer_ui::ColorAction::Library {
+            action: layer_ui::ColorLibraryAction::CreatePalette { name: format!("Brush study {i}") }
+        }}).unwrap();
+    }
+    h.sync(vec![]);
+    let palette = h.session.state().color_library.active_palette().name.clone();
+    let other = h.session.state().color_library.palettes.iter().find(|p| p.name != palette).unwrap().clone();
+    let opener = h.tree().0.nodes.into_iter().find(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some(&palette)).unwrap();
+    let footer = non_empty_bounds(&opener.1);
+    let at = rect_center(footer);
+    h.pointer(ContactPhase::Down, at);
+    h.pointer(ContactPhase::Up, at);
+    h.host.build_scene(h.viewport, 1., Some(true), 10_000_000);
+    assert!(h.host.active_menu_popup().is_none(), "GTK opens the palette browser over the swatches");
+    let tree = h.tree();
+    let search = tree.0.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::TextInput && n.label() == Some("Find a palette")).unwrap().0;
+    assert_eq!(search, tree.focus());
+    assert_eq!(footer, non_empty_bounds(tree.req("palette-chooser").1));
+    let choices = |h: &A11yHarness| h.tree().0.nodes.into_iter().filter(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("palette-choice-"))).count();
+    assert!(choices(&h) > 1);
+    let point = rect_center(non_empty_bounds(&tree.0.nodes.iter().find(|(id, _)| *id == search).unwrap().1));
+    let list_key = h.host.direct_scroll_targets().into_iter().find(|target| {
+        target.viewport_rect.contains([point[0], target.viewport_rect.y + 1.]) && target.viewport_rect.y < at[1] &&
+            target.viewport_rect.y > point[1] && target.max_scroll_y > 0.
+    }).expect("overflowing native palette choices share a direct scrollbar").key;
+    let add_label = h.session.localization().text(layer_ui::MessageId::NATIVE_PALETTES_NEW_IMPORT);
+    let add = tree.0.nodes.iter().find(|(_, n)| n.label() == Some(add_label.as_ref())).unwrap().0;
+    h.click(add);
+    assert!(h.host.active_menu_popup().unwrap().items.iter().any(|item| matches!(item.action,
+        Some(UiAction::PaletteCommand { command: layer_ui::PaletteCommand::ImportPalette, .. }))));
+    assert!(h.host.close_menu_popup());
+    h.host.build_scene(h.viewport, 1., Some(true), 15_000_000);
+    h.set_val(search, accesskit::ActionData::Value("no such palette here".into()));
+    let frame = h.host.build_scene(h.viewport, 1., Some(true), 20_000_000);
+    assert_eq!(choices(&h), 0);
+    assert!(h.host.direct_scroll_targets().iter().all(|target| target.key != list_key || target.max_scroll_y == 0.));
+    assert!(frame.scene.text_runs_in_view().any(|(r, _)| &*r.text == "No matching palettes"));
+    h.set_val(search, accesskit::ActionData::Value(other.name.clone().into()));
+    h.host.build_scene(h.viewport, 1., Some(true), 30_000_000);
+    assert_eq!(choices(&h), 1);
+    let row = h.tree().invocable(&format!("palette-choice-{}", other.id)).0;
+    h.a11y(accesskit::Action::ShowContextMenu, row, None);
+    assert!(h.host.active_menu_popup().unwrap().items.iter().any(|item| matches!(item.action,
+        Some(UiAction::PaletteCommand { command: layer_ui::PaletteCommand::RenamePalette { id }, .. }) if id == other.id)));
+    assert!(h.host.close_menu_popup());
+    h.host.build_scene(h.viewport, 1., Some(true), 40_000_000);
+    let center = rect_center(non_empty_bounds(h.tree().invocable(&format!("palette-choice-{}", other.id)).1));
+    h.pointer(ContactPhase::Down, center);
+    let selected = h.pointer(ContactPhase::Up, center);
+    h.sync(selected.into_ui_actions());
+    assert_eq!(h.session.state().color_library.active, other.id);
+    assert_eq!(choices(&h), 0);
+    assert_eq!(h.tree().focus(), opener.0);
+    h.click_sync(opener.0);
+    assert_eq!(h.tree().0.nodes.iter().find(|(node, _)| *node == search).unwrap().1.value(), Some(other.name.as_str()));
+    assert_eq!(choices(&h), 1);
+    assert!(h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default()).consumed);
+    h.host.build_scene(h.viewport, 1., Some(true), 60_000_000);
+    assert_eq!(h.tree().focus(), opener.0);
+    assert_eq!(choices(&h), 0);
+}
+
+#[test]
 fn p6_palette_scroll_reaches_last_swatch_and_dispatches_its_id() {
     use layer_core::color::{RgbColor, RgbSpace};
     use layer_ui::{ColorAction, ColorLibraryAction, PaletteGridLayout};

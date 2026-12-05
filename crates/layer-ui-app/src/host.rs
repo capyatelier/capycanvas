@@ -329,7 +329,7 @@ impl<'a> CapyEventCtx<'a> {
                     MenuSource::Published(key).open(rect, Some((mount, Some(*node))))
                 ).with_focus(*node))
             }
-            PanelPart::ToolbarTile { .. } | PanelPart::LocalButton { .. } | PanelPart::LayerFooterMore { .. } | PanelPart::LayerSwipeAction { .. } | PanelPart::PaletteName { .. } | PanelPart::PaletteSwatch { .. } => Some(self.with_panel(mount, |v, ctx| v.event(
+            PanelPart::ToolbarTile { .. } | PanelPart::LocalButton { .. } | PanelPart::LayerFooterMore { .. } | PanelPart::LayerSwipeAction { .. } | PanelPart::PaletteChoice(_) | PanelPart::PaletteName { .. } | PanelPart::PaletteSwatch { .. } => Some(self.with_panel(mount, |v, ctx| v.event(
                 crate::panels::PanelEvent::Activate { part, hit_rect: rect, ctx }
             ))),
             PanelPart::ProofMode { mode } => Some(ctk::Update::intent(AppIntent::from(ProofAction::Mode { mode: *mode }))),

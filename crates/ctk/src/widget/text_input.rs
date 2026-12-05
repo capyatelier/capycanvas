@@ -64,6 +64,12 @@ impl<C: Copy> TextInputView<'_, C> {
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
     ) {
+        self.paint_with_placeholder(ctx, theme, None);
+    }
+
+    pub fn paint_with_placeholder<T, O, Th: TextInputCatalog<Class = C>>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, placeholder: Option<&str>,
+    ) {
         let style = theme.text_input_style(self.class, ctx.tone, self.state);
         let (geom, r) = (self.geometry, self.rect);
         ctx.declare(r)
@@ -77,7 +83,9 @@ impl<C: Copy> TextInputView<'_, C> {
             let sel_rect = Rect::new(text_rect.x + sel.x, text_rect.y + sel.y, sel.width, sel.height.min(r.height - 4.0));
             ctx.declare(sel_rect).radii(Radii::uniform(2.0)).fill(style.selection_fill).finish();
         }
-        ctx.declare(text_rect).text(geom.display_text.as_str(), style.text, style.text_color, TextAlign::Start).max_lines(Some(1)).finish();
+        let (text, ink) = placeholder.filter(|_| geom.display_text.is_empty()).map_or(
+            (geom.display_text.as_str(), style.text_color), |hint| (hint, style.placeholder_color));
+        ctx.declare(text_rect).text(text, style.text, ink, TextAlign::Start).max_lines(Some(1)).finish();
         if let Some(ul) = geom.preedit_underline {
             ctx.declare(Rect::new(text_rect.x + ul.x, r.y + ul.y, ul.width, ul.height)).radii(Radii::uniform(0.5)).fill(style.preedit_color).finish();
         }
