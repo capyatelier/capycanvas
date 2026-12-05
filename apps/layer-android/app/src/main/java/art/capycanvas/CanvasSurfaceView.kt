@@ -20,32 +20,44 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 
+internal const val AMOTION_EVENT_TOOL_TYPE_PALM = 5
+
+private fun MotionEvent.sampleTimeNanos(history: Int = -1): Long = if (Build.VERSION.SDK_INT >= 34) {
+    if (history < 0) eventTimeNanos else getHistoricalEventTimeNanos(history)
+} else {
+    (if (history < 0) eventTime else getHistoricalEventTime(history)) * 1_000_000L
+}
+
 /** Separate compositor layer, not a texture embedded in Compose's renderer. */
 class CanvasSurfaceView(context: Context, private val host: CanvasHost,
     private val chromeHitTest: (Float, Float) -> Boolean = { _, _ -> false }) : SurfaceView(context), SurfaceHolder.Callback {
     private class Contact(val tool: Int, val button: Int, var x: Double, var y: Double)
     private val contacts = LongSparseArray<Contact>()
+    private fun cancelContact(index: Int, time: Long) {
+        val id = contacts.keyAt(index)
+        val contact = contacts.valueAt(index)
+        if (pickerContact == id) cancelPickerHold()
+        contacts.removeAt(index)
+        val samples = host.pointerBuffer(9)
+        samples.fill(0.0, 0, 9)
+        samples[0] = contact.x; samples[1] = contact.y
+        samples[7] = time.toDouble(); samples[8] = 4.0
+        host.pointer(id, contact.tool, contact.button, samples, 9)
+    }
     private fun cancelContacts(time: Long = SystemClock.uptimeMillis() * 1_000_000L) {
-        for (i in 0 until contacts.size) {
-            val contact = contacts.valueAt(i)
-            val samples = host.pointerBuffer(9)
-            samples.fill(0.0, 0, 9)
-            samples[0] = contact.x; samples[1] = contact.y
-            samples[7] = time.toDouble(); samples[8] = 4.0
-            host.pointer(contacts.keyAt(i), contact.tool, contact.button, samples, 9)
-        }
-        contacts.clear()
+        while (contacts.size > 0) cancelContact(contacts.size - 1, time)
         predictor = null; predictionDevice = null
     }
     private var pickerHold: Runnable? = null
-    private var pickerContact = -1
+    private var pickerContact = -1L
     private var pickerX=0f
     private var pickerY=0f
-    private fun cancelPickerHold() { pickerHold?.let(::removeCallbacks);pickerHold=null;pickerContact=-1 }
-    private fun pickerTouch(event: MotionEvent) {
-        if(event.actionMasked==MotionEvent.ACTION_DOWN && event.getToolType(0)==MotionEvent.TOOL_TYPE_FINGER && !event.isFromSource(InputDevice.SOURCE_MOUSE)) {
-            cancelPickerHold();pickerContact=event.getPointerId(0);pickerX=event.x;pickerY=event.y
-            val id=(event.deviceId.toLong().and(0xffffffffL) shl 16) or pickerContact.toLong()
+    private fun cancelPickerHold() { pickerHold?.let(::removeCallbacks);pickerHold=null;pickerContact=-1L }
+    private fun pickerTouch(id: Long, phase: Int, x: Float, y: Float, directFinger: Boolean) {
+        if (phase == 1) {
+            cancelPickerHold()
+            if (!directFinger || contacts.size != 1) return
+            pickerContact = id; pickerX = x; pickerY = y
             val metrics=resources.displayMetrics
             val physical = metrics.ydpi.takeIf { it.isFinite() && it > 0f }?.let {
                 JSONArray(listOf(metrics.heightPixels / metrics.density, metrics.heightPixels * 25.4f / it))
@@ -55,11 +67,10 @@ class CanvasSurfaceView(context: Context, private val host: CanvasHost,
                 pickerHold=null
                 host.input(obj("type" to "color_picker_hold","id" to id,"position" to JSONArray(listOf(pickerX,pickerY)),"offset" to offset))
             }.also { postDelayed(it,ViewConfiguration.getLongPressTimeout().toLong()) }
-        } else if(event.actionMasked==MotionEvent.ACTION_MOVE) {
-            val index=event.findPointerIndex(pickerContact)
-            val slop=ViewConfiguration.get(context).scaledTouchSlop
-            if(index<0 || kotlin.math.hypot(event.getX(index)-pickerX,event.getY(index)-pickerY)>slop)cancelPickerHold()
-        } else if(event.actionMasked in listOf(MotionEvent.ACTION_POINTER_DOWN,MotionEvent.ACTION_UP,MotionEvent.ACTION_POINTER_UP,MotionEvent.ACTION_CANCEL))cancelPickerHold()
+        } else if (pickerContact == id && (phase == 3 || phase == 4 ||
+            phase == 2 && kotlin.math.hypot(x - pickerX, y - pickerY) > ViewConfiguration.get(context).scaledTouchSlop)) {
+            cancelPickerHold()
+        }
     }
     private var attached = false
     private var predictor: MotionPredictor? = null
@@ -91,13 +102,12 @@ class CanvasSurfaceView(context: Context, private val host: CanvasHost,
         if (Build.VERSION.SDK_INT >= 30) requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_NONE)
         inputManager.unregisterInputDeviceListener(inputDevices)
         predictionProbe = null
-        cancelPickerHold()
         cancelContacts()
         super.onDetachedFromWindow()
     }
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) { cancelPickerHold(); cancelContacts() }
+        if (!hasWindowFocus) cancelContacts()
         if (!hasWindowFocus && Build.VERSION.SDK_INT >= 30) requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_NONE)
         if (hasWindowFocus) refreshPredictionAvailability()
     }
@@ -141,7 +151,6 @@ class CanvasSurfaceView(context: Context, private val host: CanvasHost,
     }
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         host.retirePhoneContacts()
-        cancelPickerHold()
         cancelContacts()
         host.hdr.unbindSurface(this)
         if (attached) { host.detach(); attached = false }
@@ -160,13 +169,11 @@ class CanvasSurfaceView(context: Context, private val host: CanvasHost,
     }
     override fun onTouchEvent(event: MotionEvent): Boolean {
         penButtons(event)
-        pickerTouch(event)
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
             // Compose can synthesize cancellation with device/id/source zero
             // and TOOL_TYPE_UNKNOWN. End the captured native contacts, never
             // reinterpret that empty record as a new pen's cancellation.
-            val time = if (Build.VERSION.SDK_INT >= 34) event.eventTimeNanos else event.eventTime * 1_000_000L
-            cancelContacts(time)
+            cancelContacts(event.sampleTimeNanos())
             return true
         }
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
@@ -243,6 +250,15 @@ class CanvasSurfaceView(context: Context, private val host: CanvasHost,
         return super.onGenericMotionEvent(event)
     }
     private fun send(event: MotionEvent, index: Int, phase: Int, history: Boolean, predicted: Boolean = false) {
+        val id = pointerContactId(event, index)
+        if (event.getToolType(index) == AMOTION_EVENT_TOOL_TYPE_PALM) {
+            if (!predicted) {
+                val captured = contacts.indexOfKey(id)
+                if (captured >= 0) cancelContact(captured, event.sampleTimeNanos())
+            }
+            return
+        }
+        if (phase in 2..4 && contacts.indexOfKey(id) < 0) return
         if (!predicted && (event.getToolType(index) == MotionEvent.TOOL_TYPE_STYLUS || event.getToolType(index) == MotionEvent.TOOL_TYPE_ERASER))
             host.registerPen(event, index, display?.rotation ?: 0)
         val indirect = event.isFromSource(InputDevice.SOURCE_MOUSE) || event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
@@ -263,7 +279,6 @@ class CanvasSurfaceView(context: Context, private val host: CanvasHost,
             if (predicted) for (h in 0..count) samples[h * 9 + 5] = lastBarrelTwist
             else lastBarrelTwist = samples[count * 9 + 5]
         }
-        val id = pointerContactId(event, index)
         if (!predicted) {
             val x = samples[count * 9]; val y = samples[count * 9 + 1]
             when (phase) {
@@ -271,6 +286,7 @@ class CanvasSurfaceView(context: Context, private val host: CanvasHost,
                 2 -> contacts[id]?.let { it.x = x; it.y = y }
                 3, 4 -> contacts.remove(id)
             }
+            pickerTouch(id, phase, x.toFloat(), y.toFloat(), tool == 3 && !indirect)
         }
         val deviceFlags = pointerDeviceFlags(event, index, twist)
         host.pointer(id, tool, button, samples, used, predicted, deviceFlags)
@@ -314,9 +330,7 @@ internal fun packPointerSamples(event: MotionEvent, index: Int, phase: Int, hist
         val orientation = axis(MotionEvent.AXIS_ORIENTATION)
         val lean = sin(tilt)
         val upright = cos(tilt).coerceAtLeast(0f)
-        val time = if (Build.VERSION.SDK_INT >= 34) {
-            if (historical) event.getHistoricalEventTimeNanos(h) else event.eventTimeNanos
-        } else if (historical) event.getHistoricalEventTime(h) * 1_000_000L else event.eventTime * 1_000_000L
+        val time = event.sampleTimeNanos(if (historical) h else -1)
         val offset = h * 9
         samples[offset] = (if (historical) event.getHistoricalX(index, h) else event.getX(index)).toDouble()
         samples[offset + 1] = (if (historical) event.getHistoricalY(index, h) else event.getY(index)).toDouble()

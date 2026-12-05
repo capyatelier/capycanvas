@@ -5679,6 +5679,51 @@ class AndroidHostTest {
         }
     }
 
+    @Test fun explicitPalmNeverPaintsOrCountsAsAFinger() {
+        val a = androidx.compose.ui.geometry.Offset(.4f, .5f)
+        val b = androidx.compose.ui.geometry.Offset(.5f, .5f)
+        val c = androidx.compose.ui.geometry.Offset(.6f, .5f)
+        val finger = MotionEvent.TOOL_TYPE_FINGER
+        val palm = 5  // AMOTION_EVENT_TOOL_TYPE_PALM in android/input.h
+        val two = listOf(a, b)
+        val three = listOf(a, b, c)
+        val tools = listOf(finger, finger, palm)
+        val down1 = MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        val up1 = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        canvasEvent(MotionEvent.ACTION_DOWN, listOf(a), pointerTools = listOf(palm))
+        canvasEvent(MotionEvent.ACTION_MOVE, listOf(c), pointerTools = listOf(palm))
+        canvasEvent(MotionEvent.ACTION_UP, listOf(c), pointerTools = listOf(palm))
+        settle()
+        assertFalse("A palm stroke leaves history empty", state().array("commands").objects().first { it.getString("id") == "undo" }.getBoolean("enabled"))
+
+        val layers = state().array("layers").length()
+        action(obj("type" to "invoke", "command" to "add_layer"))
+
+        canvasEvent(MotionEvent.ACTION_DOWN, listOf(a))
+        canvasEvent(down1, two)
+        canvasEvent(MotionEvent.ACTION_MOVE, two, pointerTools = listOf(finger, palm))
+        canvasEvent(up1, two)
+        canvasEvent(MotionEvent.ACTION_UP, listOf(a))
+        settle()
+        assertEquals("Late palm classification cancels the original chord", layers + 1, state().array("layers").length())
+
+        canvasEvent(MotionEvent.ACTION_DOWN, listOf(a))
+        canvasEvent(down1, two)
+        canvasEvent(MotionEvent.ACTION_POINTER_DOWN or (2 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), three, pointerTools = tools)
+        canvasEvent(MotionEvent.ACTION_POINTER_UP or (2 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), three, pointerTools = tools)
+        canvasEvent(up1, two)
+        canvasEvent(MotionEvent.ACTION_UP, listOf(a))
+        settle()
+        assertEquals("Two real fingers and a palm undo exactly one layer", layers, state().array("layers").length())
+
+        canvasEvent(MotionEvent.ACTION_DOWN, listOf(a), pointerTools = listOf(palm))
+        canvasEvent(down1, two, pointerTools = listOf(palm, finger))
+        waitState { it.getJSONObject("color_picker").objectOrNull("preview") != null }
+        canvasEvent(up1, two, pointerTools = listOf(palm, finger))
+        canvasEvent(MotionEvent.ACTION_UP, listOf(a), pointerTools = listOf(palm))
+        waitState { it.getJSONObject("color_picker").objectOrNull("preview") == null }
+    }
+
     @Test fun touchNavigationHistoryCancellationAndSurfaceRecovery() {
         val a = androidx.compose.ui.geometry.Offset(0.45f, 0.5f)
         val b = androidx.compose.ui.geometry.Offset(0.55f, 0.5f)

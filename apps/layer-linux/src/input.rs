@@ -331,12 +331,35 @@ pub fn observe_calibration(workspace:&Rc<Workspace>,widget:&impl IsA<gtk::Widget
     widget.add_controller(observer);
 }
 
+fn canvas_touch<K: Eq + std::hash::Hash>(active: &mut HashMap<K, (u64, [f32; 2])>, next: &Cell<u64>,
+    sequence: K, phase: PenPhase, located: Option<[f32; 2]>, chrome: bool) -> Option<(u64, [f32; 2])> {
+    match phase {
+        PenPhase::Down if !chrome => {
+            let position = located?;
+            let std::collections::hash_map::Entry::Vacant(slot) = active.entry(sequence) else { return None };
+            let id = next.get() + 1;
+            next.set(id);
+            Some(*slot.insert((id, position)))
+        }
+        PenPhase::Move => {
+            let position = located?;
+            let contact = active.get_mut(&sequence)?;
+            contact.1 = position;
+            Some(*contact)
+        }
+        PenPhase::Up | PenPhase::Cancel => {
+            let (id, last) = active.remove(&sequence)?;
+            Some((id, located.unwrap_or(last)))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub struct Input {
     sequence: Cell<u64>,
     last: Cell<Option<PenEvent>>,
-    touches: RefCell<HashMap<gdk::EventSequence, u64>>,
-    touch_points: RefCell<HashMap<u64, [f32; 2]>>,
+    touches: RefCell<HashMap<gdk::EventSequence, (u64, [f32; 2])>>,
     next_touch: Cell<u64>,
     touchpad: Cell<Option<([f32; 2], f32)>>,
     clock: Cell<Option<(u32, u64)>>,
@@ -526,57 +549,34 @@ pub fn install(workspace: &Rc<Workspace>) {
                 gdk::EventType::TouchCancel => PenPhase::Cancel,
                 _ => return glib::Propagation::Proceed,
             };
-            let sequence = event.event_sequence();
-            let known = input.touches.borrow().get(&sequence).copied();
-            let id = match (phase, known) {
-                (_, Some(id)) => id,
-                (PenPhase::Down, None) => {
-                    let id = input.next_touch.get() + 1;
-                    input.next_touch.set(id);
-                    input.touches.borrow_mut().insert(sequence.clone(), id);
-                    id
-                }
-                // A reset/cancelled sequence cannot acquire a new identity
-                // from a trailing update or release.
-                _ => return glib::Propagation::Stop,
+            let located = event.position().and_then(|(x, y)| widget_point(&workspace.area, x, y))
+                .map(|p| [p.x(), p.y()]).filter(|[x, y]| x.is_finite() && y.is_finite());
+            let chrome = phase == PenPhase::Down && located.is_some_and(|[x, y]| workspace.chrome_contact_at(x, y));
+            let Some((id, position)) = canvas_touch(&mut input.touches.borrow_mut(), &input.next_touch,
+                event.event_sequence(), phase, located, chrome) else {
+                return glib::Propagation::Stop;
             };
-            let located = event
-                .position()
-                .and_then(|(x, y)| widget_point(&workspace.area, x, y))
-                .map(|p| [p.x(), p.y()]);
-            let position =
-                located.or_else(|| matches!(phase, PenPhase::Up | PenPhase::Cancel).then_some([0.0; 2]));
-            if let Some(position) = position {
-                if phase == PenPhase::Down && workspace.chrome_contact_at(position[0], position[1]) {
-                    return glib::Propagation::Stop;
-                }
-                input.picker_hold.input(&workspace, id, contact_phase(phase), position, input.touches.borrow().len());
-                let scale = workspace.area.scale_factor() as f32;
-                if phase == PenPhase::Down {
-                    let settings = gtk::Settings::for_display(&workspace.area.display());
-                    workspace.set_touch_policy(TouchPolicy {
-                        tap_ms: settings.gtk_long_press_time().max(1),
-                        slop: settings.gtk_dnd_drag_threshold().max(1) as f32 * scale,
-                    });
-                }
-                let time_ns = input.timestamp(event.time());
-                let reply = workspace.interact(UiInput::Pointer {
-                    id,
-                    phase: contact_phase(phase),
-                    kind: PointerKind::Touch,
-                    button: PointerButton::Primary,
-                    position: position.map(|v| v * scale),
-                    time_ns,
+            input.picker_hold.input(&workspace, id, contact_phase(phase), position, input.touches.borrow().len());
+            let scale = workspace.area.scale_factor() as f32;
+            if phase == PenPhase::Down {
+                let settings = gtk::Settings::for_display(&workspace.area.display());
+                workspace.set_touch_policy(TouchPolicy {
+                    tap_ms: settings.gtk_long_press_time().max(1),
+                    slop: settings.gtk_dnd_drag_threshold().max(1) as f32 * scale,
                 });
-                input.cancel_paint(&workspace, &reply);
-                if reply.paint {
-                    input.touch_pen(&workspace, id, phase, located, time_ns);
-                } else {
-                    input.touch_points.borrow_mut().remove(&id);
-                }
             }
-            if matches!(phase, PenPhase::Up | PenPhase::Cancel) {
-                input.touches.borrow_mut().remove(&sequence);
+            let time_ns = input.timestamp(event.time());
+            let reply = workspace.interact(UiInput::Pointer {
+                id,
+                phase: contact_phase(phase),
+                kind: PointerKind::Touch,
+                button: PointerButton::Primary,
+                position: position.map(|v| v * scale),
+                time_ns,
+            });
+            input.cancel_paint(&workspace, &reply);
+            if reply.paint {
+                input.touch_pen(&workspace, id, phase, position, time_ns);
             }
             glib::Propagation::Stop
         }
@@ -1062,17 +1062,7 @@ impl Input {
         if event.is_finite() {self.send(workspace,event);}
         else if matches!(routing.phase,PenPhase::Up|PenPhase::Cancel) {self.send(workspace,routing);}
     }
-    fn touch_pen(&self, workspace: &Rc<Workspace>, id: u64, phase: PenPhase, position: Option<[f32; 2]>, timestamp_ns: u64) {
-        let mut points = self.touch_points.borrow_mut();
-        let Some(position) = position.or_else(|| points.get(&id).copied()) else {
-            return;
-        };
-        if matches!(phase, PenPhase::Up | PenPhase::Cancel) {
-            points.remove(&id);
-        } else {
-            points.insert(id, position);
-        }
-        drop(points);
+    fn touch_pen(&self, workspace: &Rc<Workspace>, id: u64, phase: PenPhase, position: [f32; 2], timestamp_ns: u64) {
         let Some(view_revision) = workspace.gpu.borrow().as_ref().map(|g| g.session.state().camera.revision) else {
             return;
         };
@@ -1176,18 +1166,17 @@ impl Input {
         ));
     }
     pub(crate) fn cancel_touch(&self, workspace: &Rc<Workspace>, sequence: &gdk::EventSequence, time: u32) {
-        let Some(id) = self.touches.borrow_mut().remove(sequence) else { return };
-        self.picker_hold.input(workspace, id, ContactPhase::Cancel, [0.; 2], self.touches.borrow().len());
+        let Some((id, position)) = self.touches.borrow_mut().remove(sequence) else { return };
+        self.picker_hold.input(workspace, id, ContactPhase::Cancel, position, self.touches.borrow().len());
         let reply = workspace.interact(UiInput::Pointer {
             id,
             phase: ContactPhase::Cancel,
             kind: PointerKind::Touch,
             button: PointerButton::Primary,
-            position: [0.; 2],
+            position: position.map(|p| p * workspace.area.scale_factor() as f32),
             time_ns: self.timestamp(time),
         });
         self.cancel_paint(workspace, &reply);
-        self.touch_points.borrow_mut().remove(&id);
     }
     fn cancel(&self, workspace: &Rc<Workspace>) {
         self.picker_hold.cancel();
@@ -1262,6 +1251,35 @@ mod tests {
         assert_eq!(latin_key(gdk::Key::Cyrillic_ya, &english_first), gdk::Key::z);
         let greek_only = [(gdk::KeymapKey::new(38, 0, 0), gdk::Key::Greek_alpha)];
         assert_eq!(latin_key(gdk::Key::Greek_alpha, &greek_only), gdk::Key::Greek_alpha);
+    }
+
+    #[test]
+    fn only_canvas_origins_reach_the_picker_and_own_terminal_events() {
+        use PenPhase::{Down, Move, Up, Cancel};
+        let mut active = HashMap::new();
+        let next = Cell::new(0);
+        let input = Input::default();
+        let down_ns = input.timestamp_at(1000, 2_000_000_000);
+        let chrome_point = [20., 10.];
+        let canvas_point = [400., 100.];
+        let mut route = |key, phase, position: Option<[f32; 2]>| {
+            let chrome = position.is_some_and(|[x, _]| x < 200.);
+            let event = canvas_touch(&mut active, &next, key, phase, position, chrome);
+            (event, active.len())
+        };
+        assert_eq!(route(1, Down, Some(canvas_point)), (Some((1, canvas_point)), 1));
+        assert_eq!(route(2, Down, Some(chrome_point)), (None, 1));
+        assert_eq!(route(2, Move, Some(canvas_point)), (None, 1));
+        assert_eq!(route(2, Up, None), (None, 1));
+        assert_eq!(route(1, Move, Some(chrome_point)), (Some((1, chrome_point)), 1));
+        assert_eq!(route(3, Down, None), (None, 1));
+        assert_eq!(route(3, Down, Some(canvas_point)), (Some((2, canvas_point)), 2));
+        assert_eq!(route(1, Move, None), (None, 2));
+        assert_eq!(route(1, Up, None), (Some((1, chrome_point)), 1));
+        let up_ns = input.timestamp_at(1090, 2_540_000_000);
+        assert_eq!(up_ns - down_ns, 90_000_000);
+        assert_eq!(route(3, Cancel, None), (Some((2, canvas_point)), 0));
+        assert_eq!(route(3, Move, Some(canvas_point)), (None, 0));
     }
 
     #[test]

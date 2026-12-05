@@ -911,11 +911,10 @@ impl InputRouter {
                 scale,
                 press_grant,
                 time,
-            } => match phase {
-                PointerPhase::Down => {
+            } => match (phase, position_logical.filter(|[x, y]| x.is_finite() && y.is_finite())) {
+                (PointerPhase::Down, Some(pos)) => {
                     self.withdraw_content_hover(&mut emit);
                     self.shared.shell.remember_hover(None);
-                    let pos = position_logical.unwrap_or([0.0, 0.0]);
                     let contact_id = self.next_touch_id;
                     self.next_touch_id += 1;
                     self.touch_gesture.yield_pending();
@@ -977,8 +976,7 @@ impl InputRouter {
                         &mut emit,
                     );
                 }
-                PointerPhase::Move => {
-                    let Some(pos) = position_logical else { return };
+                (PointerPhase::Move, Some(pos)) => {
                     let Some((contact_id, stored_pos, target)) = self.touch_contacts.get_mut(&slot)
                     else {
                         return;
@@ -1012,20 +1010,18 @@ impl InputRouter {
                         &mut emit,
                     );
                 }
-                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => {
+                (PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave, position) => {
                     let Some((contact_id, last_pos, target)) = self.touch_contacts.remove(&slot)
                     else {
                         return;
                     };
-                    let pos = match position_logical {
-                        Some(p) if p[0].is_finite() && p[1].is_finite() => p,
-                        _ => last_pos,
-                    };
+                    let pos = position.unwrap_or(last_pos);
                     self.deliver_touch(
                         target, contact_id, phase, pos, scale, None, None, time, &mut emit,
                     );
                     self.touch_gesture.finish(contact_id);
                 }
+                _ => {}
             },
             RouterInput::TouchCancelAll { scale, time } => {
                 let drained: Vec<_> = self.touch_contacts.drain().collect();
@@ -1430,6 +1426,34 @@ mod tests {
             press_gen: u64::from(serial),
             serial,
         })
+    }
+
+    #[test]
+    fn unlocated_touch_cannot_claim_or_move_and_terminals_use_the_captured_point() {
+        use PointerPhase::{Cancel, Down, Move, Up};
+        for terminal in [Up, Cancel] {
+            let mut f = RouterFixture::new();
+            let touch = |phase, position_logical| RouterInput::Touch {
+                slot: 4, phase, surface: None, position_logical, scale: 1.0,
+                press_grant: None, time: InputTimestamp::same(10),
+            };
+            for pos in [None, Some([f32::NAN, 40.])] {
+                assert!(f.send(touch(Down, pos)).is_empty());
+                assert!(f.ui_rx.try_recv().is_err());
+            }
+            let down = f.send(touch(Down, Some([400., 200.])));
+            let [RouterAction::ContentTouch { id, .. }] = down.as_slice() else { panic!("expected canvas contact") };
+            let moved = [510., 180.];
+            assert!(matches!(f.send(touch(Move, Some(moved))).as_slice(),
+                [RouterAction::ContentTouch { position_physical, .. }] if *position_physical == moved));
+            assert!(f.send(touch(Down, None)).is_empty());
+            assert!(f.send(touch(Move, Some([moved[0], f32::INFINITY]))).is_empty());
+            assert!(f.send(touch(Move, None)).is_empty());
+            assert!(matches!(f.send(touch(terminal, None)).as_slice(),
+                [RouterAction::ContentTouch { id: ended, phase, position_physical, .. }]
+                    if ended == id && *phase == terminal && *position_physical == moved));
+            assert!(f.send(touch(terminal, None)).is_empty());
+        }
     }
 
     #[test]
