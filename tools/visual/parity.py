@@ -12,6 +12,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import uuid
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw
@@ -274,12 +275,12 @@ for spec in (
     journey_state("p4", "bubbles", "native-bubble", "view", setup="ensure-bubble:button:G-Pen", cursor="none"),
     journey_state("p4", "hover-bubble", "native-bubble", "hover", setup="ensure-bubble:button:G-Pen"),
     journey_state("p4", "press-bubble", "native-bubble", "press", setup="ensure-bubble:button:G-Pen"),
-    journey_state("p4", "drawer", "rail:Layers", "click", setup="enable-drawer:rail:Layers", verify="native-drawer", cleanup="escape"),
+    journey_state("p4", "drawer", "rail:Layers", "click", setup="enable-drawer:rail-empty:Layers", verify="native-drawer", cleanup="escape"),
     journey_state("p5", "hover-slider", "horizontal-size", "hover", setup="click:tab:Tool", numeric=True),
     journey_state("p5", "press-slider", "horizontal-size", "press", setup="click:tab:Tool", numeric=True),
     journey_state("p5", "slider-mid-drag", "horizontal-size", "drag-size", setup="click:tab:Tool", numeric=True),
     journey_state("p5", "hover-number", "size-readout", "hover", setup="click:tab:Tool", cursor="ns-resize", numeric=True),
-    journey_state("p5", "press-number", "size-readout", "press", setup="click:tab:Tool", cursor="ns-resize", numeric=True),
+    journey_state("p5", "press-number", "size-readout", "press", setup="click:tab:Tool", cleanup="escape", cursor="ns-resize", numeric=True),
     journey_state("p5", "number-mid-scrub", "size-readout", "scrub-size", setup="click:tab:Tool", cursor="ns-resize", numeric=True),
     journey_state("p5", "hover-toolbar-size", "vertical-size", "hover", numeric=True),
     journey_state("p5", "press-toolbar-size", "vertical-size", "press", numeric=True),
@@ -294,7 +295,7 @@ for slug, tab, marker in (
     ("color", "Color", "Foreground color"), ("palettes", "Palettes", "Expand color history"),
     ("properties", "Properties", "Opacity"), ("navigator", "Navigator", "Zoom in"),
     ("proof", "Proof", "Off"), ("stats", "Diagnostics", "FPS"),
-    ("sizes", "Brush size", "0.7"), ("adjustments", "Filters", "All filters"),
+    ("sizes", "Brush size", "0.7 px"), ("adjustments", "Filters", "All filters"),
     ("histogram", "Histogram", "Log counts"), ("waveform", "Waveform", "Log counts"),
     ("filter-types", "Filter Type", "All filters"),
 ):
@@ -572,9 +573,11 @@ def cleanup_private_brokers(session_tmp_dir):
             if not any(x.startswith(b"XDG_RUNTIME_DIR=" + tmp_bytes + b"/capy-workspace-motion.") for x in environ):
                 continue
             exe = Path(os.fsdecode(cmdline[0])).name
-            if exe not in ("dbus-broker", "dbus-broker-launch"):
+            if exe not in ("dbus-broker", "dbus-broker-launch", "dbus-daemon"):
                 continue
-            if exe == "dbus-broker-launch" and not any(b"accessibility.conf" in arg for arg in cmdline):
+            if exe in ("dbus-broker-launch", "dbus-daemon") and not any(
+                arg == b"--config-file=/usr/share/defaults/at-spi2/accessibility.conf" for arg in cmdline
+            ):
                 continue
             pid = int(proc_dir.name)
             os.kill(pid, signal.SIGTERM)
@@ -608,9 +611,7 @@ def run_host_capture(
     runtime_tmp = session_dir / "tmp"
     ephemeral_tmp = None
     if len(str(runtime_tmp)) > 44 and Path("/mnt/localssd").is_dir():
-        slug = f"p-{os.getpid()}-{host[0]}{theme[0]}"
-        ephemeral_tmp = Path("/mnt/localssd") / slug
-        ephemeral_tmp.mkdir(parents=True, exist_ok=True)
+        ephemeral_tmp = Path(tempfile.mkdtemp(prefix=f"p-{host[0]}{theme[0]}-", dir="/mnt/localssd"))
         runtime_tmp = ephemeral_tmp
     env = build_isolated_env(
         host=host,

@@ -116,6 +116,10 @@ pub struct PartTable<P, K = u64> {
     by_token: HashMap<u64, usize>,
 }
 
+impl<P: PartialEq, K: PartialEq> PartialEq for PartTable<P, K> {
+    fn eq(&self, other: &Self) -> bool { self.parts == other.parts }
+}
+
 impl<P, K> Default for PartTable<P, K> {
     fn default() -> Self {
         Self::new()

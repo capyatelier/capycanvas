@@ -32,7 +32,7 @@ pub use hit::{
     WindowControlButton,
 };
 pub use host::{
-    AppOutputOp, BuiltScene, DirectGestureBinding, DirectScrollTarget, SystemStatus, UiEventOutcome,
+    AppOutputOp, BuiltScene, DirectScrollTarget, SystemStatus, UiEventOutcome,
     WorkspaceHost,
 };
 pub use inventory::{ElementKind, InventoryElement, PanelInventory, WorkspaceInventory};
@@ -47,7 +47,7 @@ pub use panel_ctx::scroll_keys;
 pub use panels::layers::{LAYER_THUMB_POOL_CAPACITY, LAYER_THUMB_TEXTURE_BASE};
 pub use panels::proof::{PROOF_DIAL_TEXTURE_EDGE, PROOF_DIAL_TEXTURE_ID};
 pub use panels::{
-    AppIntent, BRUSH_SWATCH_TEXTURE_BASE, PanelDeps, PanelEvent, PanelEventCtx, PanelMeasureContext,
+    AppIntent, BRUSH_SWATCH_TEXTURE_BASE, PanelEvent, PanelEventCtx, PanelMeasureContext,
     PanelModule, PanelPart, PanelRegistry, WAVEFORM_TEXTURE_ID, measure_header_action,
     measure_panel_batch, registered_content_panels,
 };

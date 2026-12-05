@@ -3,114 +3,13 @@ use std::collections::HashMap;
 use ctk_scene::{EffectId, Rect, SceneTransaction, ScrollId, TransformId, TransformTree};
 
 use crate::anim::{AnimProp, Curve, Transition};
-use crate::component::slider_fraction;
-use crate::dispatch::{DEFAULT_DRAG_SLOP, Effect};
+use crate::dispatch::Effect;
 use crate::widget::scrollbar::ScrollAreaKey;
-use crate::widget::slider::slider_thumb_offset;
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum DirectTransforms {
-    One(TransformId),
-    Many(std::sync::Arc<[TransformId]>),
-}
-
-impl DirectTransforms {
-    pub fn from_ids(mut ids: impl Iterator<Item = TransformId>) -> Option<Self> {
-        let first = ids.next()?;
-        Some(match ids.next() {
-            None => Self::One(first),
-            Some(second) => Self::Many([first, second].into_iter().chain(ids).collect()),
-        })
-    }
-}
-
-impl AsRef<[TransformId]> for DirectTransforms {
-    fn as_ref(&self) -> &[TransformId] {
-        match self {
-            Self::One(id) => std::slice::from_ref(id),
-            Self::Many(ids) => ids,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum DirectGestureBinding {
-    Translate {
-        transforms: DirectTransforms,
-        origin: [f32; 2],
-        base_offset: [f32; 2],
-        axis_mask: [f32; 2],
-        clamp_min: [f32; 2],
-        clamp_max: [f32; 2],
-    },
-    Scroll {
-        key: ScrollAreaKey,
-        transform_id: TransformId,
-        origin_y: f32,
-        start_offset_y: f32,
-        max_scroll_y: f32,
-        slop_cleared: bool,
-    },
-    SliderThumb {
-        transform_id: TransformId,
-        track: Rect,
-        vertical: bool,
-    },
-}
-
-impl DirectGestureBinding {
-    pub fn translate(transforms: DirectTransforms, origin: [f32; 2], base_offset: [f32; 2], axis_mask: [f32; 2], clamp: f32) -> Self {
-        Self::Translate { transforms, origin, base_offset, axis_mask, clamp_min: [-clamp, -clamp], clamp_max: [clamp, clamp] }
-    }
-
-    pub fn evaluate(&self, pos: [f32; 2]) -> Option<(&[TransformId], [f32; 2])> {
-        match self {
-            Self::Translate {
-                transforms,
-                origin,
-                base_offset,
-                axis_mask,
-                clamp_min,
-                clamp_max,
-            } => {
-                if transforms.as_ref().is_empty() { return None; }
-                let dx = ((pos[0] - origin[0]) * axis_mask[0]).clamp(clamp_min[0], clamp_max[0]);
-                let dy = ((pos[1] - origin[1]) * axis_mask[1]).clamp(clamp_min[1], clamp_max[1]);
-                let offset = [base_offset[0] + dx, base_offset[1] + dy];
-                Some((transforms.as_ref(), offset))
-            }
-            Self::Scroll {
-                transform_id,
-                origin_y,
-                start_offset_y,
-                max_scroll_y,
-                slop_cleared,
-                ..
-            } => {
-                let dy = *origin_y - pos[1];
-                if !*slop_cleared && dy.abs() < DEFAULT_DRAG_SLOP {
-                    return None;
-                }
-                let next_y = (*start_offset_y + dy).clamp(0.0, (*max_scroll_y).max(0.0));
-                Some((std::slice::from_ref(transform_id), [0.0, -next_y]))
-            }
-            Self::SliderThumb {
-                transform_id,
-                track,
-                vertical,
-            } => {
-                let frac = slider_fraction(*track, *vertical, pos);
-                let offset = slider_thumb_offset(*track, *vertical, frac);
-                Some((std::slice::from_ref(transform_id), offset))
-            }
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectScrollTarget {
     pub key: ScrollAreaKey,
-    pub transform_id: TransformId,
+    pub scroll_id: ScrollId,
     pub viewport_rect: Rect,
     pub offset_y: f32,
     pub max_scroll_y: f32,
@@ -292,7 +191,7 @@ pub struct CompositorMotionState {
     animations: Vec<Animation>,
     scroll_flings: Vec<ScrollFlingAnim>,
     settled_animations: HashMap<(AnimTarget, AnimProp), SettledAnimation>,
-    pub local_offsets: HashMap<TransformId, [f32; 2]>,
+    scroll_offsets: HashMap<ScrollId, f32>,
     pub last_bounds: HashMap<TransformId, Rect>,
     last_effect_bounds: HashMap<EffectId, Rect>,
     reduced_motion: bool,
@@ -380,6 +279,7 @@ impl CompositorMotionState {
     }
 
     pub fn start_scroll_fling(&mut self, fling: ScrollFlingAnim) {
+        self.scroll_offsets.remove(&fling.scroll_id);
         self.scroll_flings.retain(|f| f.key != fling.key);
         if fling.velocity_y.abs() >= FLING_STOP_VELOCITY && fling.max_scroll_y > 0.0 {
             self.scroll_flings.push(fling);
@@ -407,25 +307,15 @@ impl CompositorMotionState {
         }
     }
 
-    pub fn set_local_offset(&mut self, id: TransformId, offset: [f32; 2]) {
-        self.local_offsets.insert(id, offset);
-    }
-
-    pub fn clear_local_offset(&mut self, id: TransformId) {
-        self.local_offsets.remove(&id);
-    }
-
-    pub fn clear_all_local_offsets(&mut self) {
-        self.local_offsets.clear();
-    }
+    pub fn set_scroll_offset(&mut self, id: ScrollId, offset_y: f32) { self.scroll_offsets.insert(id, offset_y); }
+    pub fn has_scroll_offsets(&self) -> bool { !self.scroll_offsets.is_empty() }
+    pub fn clear_scroll_offsets(&mut self) { self.scroll_offsets.clear(); }
 
     pub fn apply_effects(&mut self, effects: &[Effect]) {
         for effect in effects {
             match *effect {
                 Effect::ScrollTo(..) => {}
                 Effect::CancelFling(key) => self.cancel_scroll_fling(key),
-                Effect::OverrideTransform(tx, offset) => self.set_local_offset(tx, offset),
-                Effect::ClearOverride(tx) => self.clear_local_offset(tx),
                 Effect::StartFling(fling) => self.start_scroll_fling(fling),
             }
         }
@@ -522,8 +412,11 @@ impl CompositorMotionState {
         }
         self.scroll_flings = remaining_flings;
 
-        for (&id, &offset) in &self.local_offsets {
-            if scene.transforms.get(id).is_some() {
+        for (&scroll, &offset_y) in &self.scroll_offsets {
+            if let Some(node) = scene.scrolls.get_mut(scroll) {
+                let id = node.transform;
+                let y = offset_y.clamp(0.0, node.max_scroll()[1]);
+                node.offset = ctk_scene::SyncedScrollOffset { base: [0.0, y], ..Default::default() };
                 let prev = self
                     .last_bounds
                     .get(&id)
@@ -532,7 +425,7 @@ impl CompositorMotionState {
                 if !prev.is_empty() {
                     outcome.dirty_rects.push(prev);
                 }
-                scene.transforms.set_translation(id, offset);
+                scene.transforms.set_translation(id, [0.0, -y]);
                 touched_transforms.push(id);
                 outcome.changed = true;
             }

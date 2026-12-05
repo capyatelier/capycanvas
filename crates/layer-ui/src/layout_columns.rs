@@ -9,14 +9,14 @@ pub struct CollapsedColumn {
     pub expanded_width: f32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ColumnIcon {
     pub panel: Panel,
     pub bounds: Bounds,
     pub corner_radii: [f32; 4],
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CollapsedGroup {
     pub group: u32,
     pub active: Panel,
@@ -84,6 +84,29 @@ impl OwnerResize {
 }
 
 impl CollapsedColumnPlacement {
+    pub fn interpolate_from(&mut self, from: Bounds, progress: f32, edge: Edge) {
+        let target = self.bounds;
+        self.bounds = target.interpolate_from(from, progress);
+        let x = if edge == Edge::Right { self.bounds.x + self.bounds.width - target.width } else { self.bounds.x };
+        let dx = x - target.x;
+        let dy = self.bounds.y - target.y;
+        let dh = self.bounds.height - target.height;
+        let translate = |b: &mut Bounds| { b.x += dx; b.y += dy; };
+        translate(&mut self.grip);
+        self.grip.y += dh;
+        translate(&mut self.content);
+        self.content.height = (self.content.height + dh).max(0.);
+        translate(&mut self.empty);
+        self.empty.height = (self.empty.height + dh).max(0.);
+        for group in &mut self.groups {
+            translate(&mut group.bounds);
+            translate(&mut group.divider);
+            for icon in &mut group.icons { translate(&mut icon.bounds); }
+        }
+        self.scroll_max = (self.scroll_max - dh).max(0.);
+        self.scroll(self.scroll_offset);
+    }
+
     pub(crate) fn prepend_group_drop_hint(&self, point: [f32; 2]) -> Option<DropHint> {
         let first = self.groups.first()?;
         if first.bounds.y < self.content.y || self.content.height <= 0. {

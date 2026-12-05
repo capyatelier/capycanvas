@@ -77,7 +77,7 @@ pub fn clip_concentric_backdrops(backdrops: &mut Vec<StillBackdropRect>, viewpor
 pub enum GlassSurfaceState {
     Still,
     Moving,
-    Settling { handoff_chrome_rev: u64 },
+    Settling { handoff_chrome_rev: Option<u64> },
 }
 
 #[derive(Clone, Debug)]
@@ -101,38 +101,41 @@ impl<K: Copy + Eq + Hash> GlassOwnership<K> {
         self.states.remove(&id).is_some()
     }
 
-    pub fn mark_settled(&mut self, id: K, handoff_chrome_rev: u64) -> bool {
-        let target_rev = handoff_chrome_rev.max(self.chrome_presented.saturating_add(1));
-        match self.states.get(&id).copied() {
-            Some(GlassSurfaceState::Moving) => {
-                self.states.insert(id, GlassSurfaceState::Settling { handoff_chrome_rev: target_rev });
-                true
-            }
-            Some(GlassSurfaceState::Settling { handoff_chrome_rev }) if handoff_chrome_rev < target_rev => {
-                self.states.insert(id, GlassSurfaceState::Settling { handoff_chrome_rev: target_rev });
-                true
-            }
-            _ => false,
-        }
+    pub fn mark_settled(&mut self, id: K) -> bool {
+        if self.states.get(&id) != Some(&GlassSurfaceState::Moving) { return false; }
+        self.states.insert(id, GlassSurfaceState::Settling { handoff_chrome_rev: None });
+        true
     }
 
-    pub fn mark_all_moving_settled(&mut self, handoff_chrome_rev: u64) -> bool {
-        let target_rev = handoff_chrome_rev.max(self.chrome_presented.saturating_add(1));
+    pub fn mark_all_moving_settled(&mut self) -> bool {
         let mut changed = false;
         for state in self.states.values_mut() {
             if *state == GlassSurfaceState::Moving {
-                *state = GlassSurfaceState::Settling { handoff_chrome_rev: target_rev };
+                *state = GlassSurfaceState::Settling { handoff_chrome_rev: None };
                 changed = true;
             }
         }
         changed
     }
 
+    pub fn has_unbound_settling(&self) -> bool {
+        self.states.values().any(|state| matches!(state, GlassSurfaceState::Settling { handoff_chrome_rev: None }))
+    }
+
+    pub fn bind_settling_receipt(&mut self, revision: u64) {
+        if revision == 0 { return; }
+        for state in self.states.values_mut() {
+            if matches!(state, GlassSurfaceState::Settling { handoff_chrome_rev: None }) {
+                *state = GlassSurfaceState::Settling { handoff_chrome_rev: Some(revision) };
+            }
+        }
+    }
+
     pub fn ack_chrome_presented(&mut self, rev: u64) -> bool {
         if rev > self.chrome_presented { self.chrome_presented = rev; }
         let mut transitioned = false;
         self.states.retain(|_, state| match *state {
-            GlassSurfaceState::Settling { handoff_chrome_rev } if self.chrome_presented >= handoff_chrome_rev => {
+            GlassSurfaceState::Settling { handoff_chrome_rev: Some(handoff_chrome_rev) } if self.chrome_presented >= handoff_chrome_rev => {
                 transitioned = true;
                 false
             }
@@ -194,8 +197,11 @@ mod tests {
         assert!(!glass.need_embedded_sync(false));
         assert!(glass.need_embedded_sync(true));
 
-        assert!(glass.mark_settled(panel, 5));
-        assert_eq!(glass.state(panel), GlassSurfaceState::Settling { handoff_chrome_rev: 5 });
+        assert!(glass.mark_settled(panel));
+        assert!(glass.has_unbound_settling());
+        assert!(!glass.ack_chrome_presented(3));
+        glass.bind_settling_receipt(5);
+        assert_eq!(glass.state(panel), GlassSurfaceState::Settling { handoff_chrome_rev: Some(5) });
         assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
         assert!(glass.include_in_embedded_backdrops(panel));
         assert!(glass.need_full_cache());

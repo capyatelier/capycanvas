@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use layer_ui::{
     BubbleAction, BubbleGrab, CloseDecision, CommandId, ContactPhase, CustomizationAction,
@@ -10,21 +9,16 @@ use layer_ui::{
 use ctk_scene::{DrawCmd, GlassMode, ScrollNode, ScrollTree, Size, SyncedScrollOffset, TransformId, TransformTree};
 
 use ctk::{
-    AnimProp, AnimTarget, Animation, CompositorMotionState, Curve, Effect,
-    ImeEvent, KeyModifiers, KeyPress, MAX_POOLED_VISIBLE_ROWS, ScrollAreaKey, Transition,
+    Effect,
+    ImeEvent, KeyModifiers, KeyPress, MAX_POOLED_VISIBLE_ROWS, ScrollAreaKey,
 };
 
 use crate::host::ZEN_FADE_DURATION_NS;
 
-fn last_override(out: &crate::UiEventOutcome) -> Option<(TransformId, [f32; 2])> {
-    out.effects().iter().rev().find_map(|e| match *e {
-        Effect::OverrideTransform(tx, offset) => Some((tx, offset)),
-        _ => None,
-    })
-}
+
 use crate::inventory::ElementKind;
 use crate::{
-    BRUSH_STAMP_TEXTURE_BASE, DrawerId, PROOF_DIAL_TEXTURE_ID, PanelPart, TargetQuery,
+    DrawerId, PROOF_DIAL_TEXTURE_ID, PanelPart, TargetQuery,
     WindowControlButton, WorkspaceHost, measure_header_action, measure_panel_batch,
 };
 
@@ -181,7 +175,7 @@ fn workspace_host_resolves_illustrator_targets_and_optimistic_divider_drag_recon
 }
 
 #[test]
-fn panel_drag_emits_compositor_transform_override_and_drop_hint() {
+fn panel_drag_publishes_mounted_transform_and_drop_hint() {
     let mut session = test_session();
     let mut host = WorkspaceHost::new();
     let snap0 = snap_from(&mut session, None, 0);
@@ -214,10 +208,16 @@ fn panel_drag_emits_compositor_transform_override_and_drop_hint() {
         [1600.0, 1000.0],
         9_000_000,
     );
-    let (tx_id, offset) = last_override(&mv).unwrap();
+    let group = session.state().workspace.layout.panel_group(Panel::Layers).unwrap();
+    let tx_id = host.transform(&crate::PropertyTarget::Group(group)).unwrap();
+    let moving = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 9_000_001);
+    let offset = moving.scene.transforms.get(tx_id).unwrap().translation;
     assert_ne!(tx_id, TransformId::ROOT);
     assert!((offset[0] - (target[0] - start[0])).abs() < 0.1);
     assert!((offset[1] - (target[1] - start[1])).abs() < 0.1);
+    let moved_grip = host.target_arr(TargetQuery::GroupGrip(Panel::Layers)).unwrap();
+    assert!((moved_grip[0] - grip[0] - offset[0]).abs() < 0.1);
+    assert!((moved_grip[1] - grip[1] - offset[1]).abs() < 0.1);
 
     for action in down.actions().into_iter().chain(mv.actions()) {
         let _ = session.dispatch(action);
@@ -236,7 +236,7 @@ fn panel_drag_emits_compositor_transform_override_and_drop_hint() {
 }
 
 #[test]
-fn zen_toggle_animates_on_compositor_without_owner_roundtrips() {
+fn zen_toggle_samples_opacity_and_hit_visibility_on_each_app_frame() {
     let mut session = test_session();
     let mut host = WorkspaceHost::new();
     let snap0 = snap_from(&mut session, None, 0);
@@ -274,32 +274,26 @@ fn zen_toggle_animates_on_compositor_without_owner_roundtrips() {
     assert!(snap1.layout.workspace.zen_mode);
     host.update_snapshot(snap1, 10_000_000);
     let built = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000);
-    assert!(built.motion.is_active());
-
-    let mut comp_motion = built.motion;
-    let mut scene = built.scene;
-    let mid = comp_motion.apply_and_step(10_000_000 + ZEN_FADE_DURATION_NS / 2, &mut scene);
-    assert!(mid.changed);
-    assert!(mid.any_active);
-    let op_mid = scene.effects.effective_opacity(built.zen_effect);
-    assert!(op_mid > 0.01 && op_mid < 0.99, "mid opacity={op_mid}");
-
-    let end = comp_motion.apply_and_step(10_000_000 + ZEN_FADE_DURATION_NS + 1_000_000, &mut scene);
-    assert!(end.changed);
-    assert!(!end.any_active);
-    assert_eq!(scene.effects.effective_opacity(built.zen_effect), 0.0);
-
-    assert!(host.on_compositor_settled(10_000_000 + ZEN_FADE_DURATION_NS + 1_000_000));
-    let handoff = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000 + ZEN_FADE_DURATION_NS + 2_000_000);
-    assert!(!handoff.motion.is_active());
+    assert!(built.animating);
+    assert!(!built.motion.is_active());
+    assert_eq!(built.scene.effects.effective_opacity(built.zen_effect), 1.0);
+    let mid = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000 + ZEN_FADE_DURATION_NS / 2);
+    let op_mid = mid.scene.effects.effective_opacity(mid.zen_effect);
+    assert!(mid.animating && op_mid > 0.01 && op_mid < 0.99, "mid opacity={op_mid}");
+    assert!(host.target_rect(TargetQuery::MainMenu).is_some());
+    let end = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000 + ZEN_FADE_DURATION_NS + 1_000_000);
+    assert!(!end.animating);
+    assert_eq!(end.scene.effects.effective_opacity(end.zen_effect), 0.0);
+    assert!(host.target_rect(TargetQuery::MainMenu).is_none());
+    assert!(!end.motion.is_active());
+    host.bind_glass_receipt(10);
     assert!(host.ack_chrome_presented(10));
     let settled = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000 + ZEN_FADE_DURATION_NS + 3_000_000);
-    assert!(!settled.motion.is_active());
     assert!(!settled.need_full_cache);
 }
 
 #[test]
-fn bubble_spring_steps_smoothly_at_240hz_and_renders_brush_stamp_image() {
+fn bubble_homing_samples_paint_hit_and_accessibility_in_one_app_frame() {
     let mut session = test_session();
     let mut host = WorkspaceHost::new();
 
@@ -334,46 +328,40 @@ fn bubble_spring_steps_smoothly_at_240hz_and_renders_brush_stamp_image() {
     let snap = snap_from(&mut session, None, 1);
     assert!(!snap.bubbles.is_empty());
     let bubble_id = snap.bubbles[0].view.id;
-    host.set_stamp_texture(bubble_id, Some(BRUSH_STAMP_TEXTURE_BASE + bubble_id as u64));
-    host.update_snapshot(snap, 0);
-    let built = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
-    assert!(host.target_arr(TargetQuery::Bubble(bubble_id)).is_some());
-    let bubble_tx = built
-        .property_nodes
-        .transform(&crate::PropertyTarget::Bubble(bubble_id))
-        .expect("bubble transform");
-
-    let mut spring = Animation::spring(
-        AnimTarget::Transform(bubble_tx),
-        AnimProp::Translation,
-        crate::theme::BUBBLE_SPRING,
-        [400.0, 300.0],
-        [520.0, 360.0],
-        0,
-    );
-    let mut t_ns = 0u64;
-    for _ in 0..120 {
-        t_ns += 8_333_333;
-        if !spring.step(t_ns) {
-            break;
-        }
+    host.set_accessibility_active(true);
+    host.update_snapshot(Arc::clone(&snap), 0);
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+    let first_rect = host.target_rect(TargetQuery::Bubble(bubble_id)).unwrap();
+    let start = [first_rect.x + first_rect.width * 0.5, first_rect.y + first_rect.height * 0.5];
+    let target = [start[0] + 120.0, start[1] + 60.0];
+    let mut next = (*snap).clone();
+    let placement = Arc::make_mut(&mut next.bubble_placements).iter_mut().find(|p| p.id == bubble_id).unwrap();
+    placement.center = target;
+    placement.homing = true;
+    host.update_snapshot(Arc::new(next), 1_000_000);
+    let mut last_x = start[0];
+    let mut saw_intermediate = false;
+    for step in 0..120 {
+        let built = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 1_000_000 + step * 8_333_333);
+        let rect = host.target_rect(TargetQuery::Bubble(bubble_id)).unwrap();
+        let x = rect.x + rect.width * 0.5;
+        assert!(x >= last_x - 0.05 && x <= target[0] + 0.05, "nonmonotone homing sample {x}, {last_x}");
+        saw_intermediate |= x > start[0] + 1.0 && x < target[0] - 1.0;
+        let id = format!("bubble-{bubble_id}");
+        let tree = host.build_accessibility_tree();
+        let node = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(id.as_str())).unwrap();
+        let actual = node.1.bounds().expect("bubble accessible bounds");
+        let expected = ctk::a11y::ak_rect(rect);
+        assert!([actual.x0, actual.y0, actual.x1, actual.y1].into_iter().zip([expected.x0, expected.y0, expected.x1, expected.y1])
+            .all(|(a, b)| (a - b).abs() < 0.001));
+        let tx = built.property_nodes.transform(&crate::PropertyTarget::Bubble(bubble_id)).unwrap();
+        assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+            DrawCmd::GlassPanel { rect: local, transform, .. } if *transform == tx && world_rect_of_cmd(&built.scene, *local, *transform).to_array().into_iter().zip(rect.to_array()).all(|(a,b)| (a-b).abs() < 0.001))));
+        assert!(!built.motion.is_active());
+        last_x = x;
+        if !built.animating { break; }
     }
-    assert!(spring.is_settled());
-    assert!((spring.value[0] - 520.0).abs() < 0.5);
-    assert!((spring.value[1] - 360.0).abs() < 0.5);
-
-    let mut comp = CompositorMotionState::new();
-    comp.start(Animation::tween(
-        AnimTarget::Transform(bubble_tx),
-        Transition::new(AnimProp::Translation, Curve::EASE_OUT_CUBIC, Duration::from_millis(160)),
-        [0.0, 0.0],
-        [40.0, 20.0],
-        0,
-    ));
-    let mut scene = built.scene;
-    let res = comp.apply_and_step(80_000_000, &mut scene);
-    assert!(res.changed);
-    assert!(!res.dirty_rects.is_empty());
+    assert!(saw_intermediate && (last_x - target[0]).abs() < 0.5);
 }
 
 fn collapse_layers_column_with_drawers(session: &mut UiSession<DummyRenderer>) -> u32 {
@@ -415,12 +403,18 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
     let icon_rect = host
         .target_arr(TargetQuery::Collapsed(Panel::Layers))
         .expect("collapsed:layers icon");
-    let click = host.pointer_event(
+    let down = host.pointer_event(
         ContactPhase::Down,
         PointerButton::Primary,
         [icon_rect[0] + icon_rect[2] * 0.5, icon_rect[1] + icon_rect[3] * 0.5],
         [1600.0, 1000.0],
         1_000_000,
+    );
+    assert!(down.actions().is_empty());
+    let click = host.pointer_event(
+        ContactPhase::Up, PointerButton::Primary,
+        [icon_rect[0] + icon_rect[2] * 0.5, icon_rect[1] + icon_rect[3] * 0.5],
+        [1600.0, 1000.0], 2_000_000,
     );
     assert!(click.actions().iter().any(|a| matches!(
         a,
@@ -445,13 +439,15 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
     assert!(!host.has_active_transitions());
     assert!(!host.has_animating_drawers());
     assert!(done.need_subsurface_sync);
+    host.bind_glass_receipt(100);
     assert!(host.ack_chrome_presented(100));
     let settled = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 410_000_000);
     assert!(!settled.need_subsurface_sync);
 
-    let closed = host.pointer_event(ContactPhase::Down, PointerButton::Primary,
-        [icon_rect[0] + icon_rect[2] * 0.5, icon_rect[1] + icon_rect[3] * 0.5],
-        [1600.0, 1000.0], 420_000_000);
+    let close_pos = [icon_rect[0] + icon_rect[2] * 0.5, icon_rect[1] + icon_rect[3] * 0.5];
+    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, close_pos, [1600.0, 1000.0], 420_000_000);
+    assert!(down.actions().is_empty());
+    let closed = host.pointer_event(ContactPhase::Up, PointerButton::Primary, close_pos, [1600.0, 1000.0], 421_000_000);
     for a in closed.actions() { session.dispatch(a).unwrap(); }
     let snap2 = snap_from(&mut session, Some(&snap1), 3);
     assert!(snap2.customization.column_drawers.is_empty());
@@ -1623,60 +1619,80 @@ fn retained_toolbar_reacts_to_published_command_availability_without_rebuilding_
         "a republished equal command list must not dirty its mounted toolbar");
 }
 
-#[test]
-fn retained_panel_dependencies_cover_published_control_inputs() {
-    use crate::{panels::{panel_deps, PanelDeps}, retained::{StateGenerations, panel_deps_mask}};
-    for (panel, input) in [
-        (Panel::Color, PanelDeps::PROOF),
-        (Panel::Palettes, PanelDeps::HDR),
-        (Panel::Properties, PanelDeps::HDR),
-        (Panel::Navigator, PanelDeps::NAVIGATOR_COMMANDS),
-        (Panel::Proof, PanelDeps::PROOF),
-        (Panel::ToolSettings, PanelDeps::BRUSH_TOOL_SETTINGS),
-    ] {
-        let mut generations = StateGenerations::new();
-        let mask = panel_deps_mask(panel_deps(panel));
-        let before = generations.stamp(mask);
-        generations.bump_deps(input);
-        assert_ne!(generations.stamp(mask), before, "{panel:?} must invalidate for {input:?}");
-    }
+thread_local! {
+    static MOUNTED_BUILDS: std::cell::RefCell<Option<Vec<crate::ComponentKey>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn record_mounted_build(key: crate::ComponentKey) {
+    MOUNTED_BUILDS.with_borrow_mut(|builds| { if let Some(builds) = builds { builds.push(key); } });
 }
 
 #[test]
-fn retained_palette_and_proof_dependencies_track_content_without_size_changes() {
-    use crate::{panels::PanelDeps, retained::{StateGenerations, panel_deps_mask}};
+fn brush_only_publication_skips_unchanged_mounted_chrome_builds() {
+    let vp = [1600., 1000.];
     let mut session = test_session();
-    let mut before = (*snap_from(&mut session, None, 1)).clone();
+    let first = apply_host_measurements(&mut session, vp, 1., 0);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(first.clone(), 0);
+    MOUNTED_BUILDS.set(Some(Vec::new()));
+    host.build_scene(vp, 1., Some(true), 0);
+    let initial = MOUNTED_BUILDS.replace(Some(Vec::new())).unwrap();
+    assert!(initial.contains(&crate::ComponentKey::Header) && initial.contains(&crate::ComponentKey::Workspace));
+    let mut next = (*first).clone();
+    Arc::make_mut(&mut next.brush).brush.diameter += 9.;
+    host.update_snapshot(Arc::new(next), 1);
+    host.build_scene(vp, 1., Some(true), 1);
+    let after = MOUNTED_BUILDS.take().unwrap();
+    assert!(after.iter().any(|k| matches!(k, crate::ComponentKey::Group(_))));
+    assert!(!after.iter().any(|k| matches!(k, crate::ComponentKey::Header | crate::ComponentKey::Workspace | crate::ComponentKey::Bridges)));
+    assert!(after.len() + 2 <= initial.len(), "{initial:?} then {after:?}");
+}
+
+#[test]
+fn changing_only_type_metrics_rebuilds_the_mounted_camera_readout() {
+    let mut session = test_session();
+    let viewport = [1600., 1000.];
+    let snapshot = apply_host_measurements(&mut session, viewport, 1., 0);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snapshot, 0);
+    let mut theme = layer_ui_kit::CapyTheme::default();
+    let measure = |scene: &crate::BuiltScene| scene.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        ctk_scene::DrawCmd::TextRun(run) if run.text.contains("% · ") && run.tabular_nums => Some((run.font_size, run.rect.height)),
+        _ => None,
+    }).expect("mounted camera readout");
+    let old = measure(&host.build_scene_with_theme(viewport, 1., theme, 0));
+    theme.metrics.typography.body.size += 3.;
+    theme.metrics.typography.body.line_height += 4.;
+    let new = measure(&host.build_scene_with_theme(viewport, 1., theme, 1));
+    assert_eq!(new, (old.0 + 3., old.1 + 4.));
+}
+
+#[test]
+fn mounted_palette_reorders_and_renames_equal_length_swatches() {
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Palettes);
+    let vp = [1600., 1000.];
+    let mut before = (*apply_host_measurements(&mut session, vp, 1., 0)).clone();
+    let group = before.layout.workspace.layout.panel_group(Panel::Palettes).unwrap();
     let color = before.brush.colors.definition();
-    let palette = &mut Arc::make_mut(&mut before.brush).color_library.palettes[0];
-    palette.swatches = vec![
+    let library = &mut Arc::make_mut(&mut before.brush).color_library;
+    library.active = library.palettes[0].id;
+    library.palettes[0].swatches = vec![
         layer_ui::SavedColor { id: 1001, name: "A".into(), color },
         layer_ui::SavedColor { id: 1002, name: "B".into(), color },
     ];
-    let mut after = before.clone();
-    Arc::make_mut(&mut after.brush).color_library.palettes[0].swatches.swap(0, 1);
-    let mut gens = StateGenerations::new();
-    gens.update_from_snapshot(None, &before);
-    let palette_dep = panel_deps_mask(PanelDeps::BRUSH_LIBRARY);
-    let proof_dep = panel_deps_mask(PanelDeps::PROOF);
-    let (p0, f0) = (gens.stamp(palette_dep), gens.stamp(proof_dep));
-    gens.update_from_snapshot(Some(&before), &after);
-    assert_ne!(gens.stamp(palette_dep), p0);
-    assert_eq!(gens.stamp(proof_dep), f0);
-
-    let reordered = after.clone();
-    Arc::make_mut(&mut after.brush).color_library.palettes[0].swatches[0].name = "Renamed".into();
-    let p1 = gens.stamp(palette_dep);
-    gens.update_from_snapshot(Some(&reordered), &after);
-    assert_ne!(gens.stamp(palette_dep), p1);
-
-    let renamed = after.clone();
-    after.proof_mode = layer_ui::ProofMode::Print;
-    after.proof_profile_name = Some("Proof profile".into());
-    let p2 = gens.stamp(palette_dep);
-    gens.update_from_snapshot(Some(&renamed), &after);
-    assert_eq!(gens.stamp(palette_dep), p2);
-    assert_ne!(gens.stamp(proof_dep), f0);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(Arc::new(before.clone()), 0);
+    host.build_scene(vp, 1., Some(true), 0);
+    let before_rev = host.group_revision(group);
+    let swatches = &mut Arc::make_mut(&mut before.brush).color_library.palettes[0].swatches;
+    swatches.swap(0, 1);
+    swatches[0].name = "Renamed".into();
+    host.update_snapshot(Arc::new(before), 1);
+    host.build_scene(vp, 1., Some(true), 1);
+    assert!(host.group_revision(group) > before_rev);
+    assert!(host.build_accessibility_tree().nodes.iter().any(|(_, n)| n.label().is_some_and(|label| label.contains("Renamed"))));
 }
 
 #[test]
@@ -2251,7 +2267,7 @@ fn retained_subtrees_rebuild_only_affected_panels_on_document_opacity_change() {
 }
 
 #[test]
-fn single_slider_scrub_rebuilds_only_owning_panel_and_emits_thumb_override() {
+fn single_slider_scrub_rebuilds_only_owning_panel_with_live_value() {
     let viewport = [1600.0_f32, 1000.0_f32];
     let mut session = test_session();
     let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
@@ -2297,8 +2313,7 @@ fn single_slider_scrub_rebuilds_only_owning_panel_and_emits_thumb_override() {
         viewport,
         1_000_000,
     );
-    let (thumb_tx, _) = last_override(&down).expect("slider down must emit thumb transform override");
-    assert_ne!(thumb_tx, TransformId::ROOT);
+    assert!(down.consumed && down.needs_rebuild && host.has_pointer_capture());
 
     let built1 = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
     assert!(!built1.scene.full_redraw);
@@ -2353,7 +2368,7 @@ fn single_slider_scrub_rebuilds_only_owning_panel_and_emits_thumb_override() {
         viewport,
         11_000_000,
     );
-    assert!(last_override(&s_down).is_some() || last_override(&s_move).is_some());
+    assert!(s_down.needs_rebuild || s_move.needs_rebuild);
     let built2 = host.build_scene(viewport, 1.0, Some(true), 12_000_000);
     assert!(!built2.scene.full_redraw);
     let revs2 = host.group_revisions();
@@ -2484,7 +2499,6 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
         120_000_000,
     );
     let _ = host.build_scene(viewport, 1.0, Some(true), 121_000_000);
-    let b_rev = host.bubble_revision(bubble_id).unwrap();
     let _ = host.pointer_event(
         ContactPhase::Move,
         PointerButton::Primary,
@@ -2494,12 +2508,19 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
     );
     let b_built = host.build_scene(viewport, 1.0, Some(true), 128_000_000);
     assert_eq!(host.transform(&crate::PropertyTarget::Bubble(bubble_id)), Some(b_tx));
-    assert_eq!(host.bubble_revision(bubble_id), Some(b_rev));
-    assert!(!b_built.scene.full_redraw);
+    let moved = host.target_arr(TargetQuery::Bubble(bubble_id)).unwrap();
+    assert!((moved[0] + moved[2] * 0.5 - bc[0] - 60.0).abs() < 0.1);
+    assert!((moved[1] + moved[3] * 0.5 - bc[1] - 40.0).abs() < 0.1);
+    assert!(!b_built.scene.full_redraw && b_built.animating);
+    let lifted = host.build_scene(viewport, 1.0, Some(true), 188_000_000);
+    let mid = host.target_arr(TargetQuery::Bubble(bubble_id)).unwrap();
+    assert!(mid[2] > b_rect[2] && mid[2] < b_rect[2] * layer_ui_kit::components::bubble::BUBBLE_LIFTED_SCALE);
+    assert!(lifted.animating && !lifted.motion.is_active());
+    assert!((mid[0] + mid[2] * 0.5 - moved[0] - moved[2] * 0.5).abs() < 0.1);
 }
 
 #[test]
-fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_transform_directly() {
+fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_follow_live_scene() {
     let viewport = [1600.0_f32, 1000.0_f32];
     let mut session = test_session();
     let _ = session.dispatch(UiAction::Customize {
@@ -2600,19 +2621,16 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_transform_dir
         Some(slider_binding.transform_id)
     );
 
-    let mut scene = built1.scene;
-    let mut comp = CompositorMotionState::new();
-    comp.set_local_offset(slider_binding.transform_id, [slider_binding.track.width * 0.8, 0.0]);
-    let step_slider = comp.apply_and_step(16_000_000, &mut scene);
-    assert!(step_slider.changed);
-    assert!(!step_slider.dirty_rects.is_empty());
+    let old_offset = built1.scene.transforms.world_offset(slider_binding.transform_id);
+    let pt = [slider_rect[0] + slider_rect[2] * 0.8, slider_rect[1] + slider_rect[3] * 0.5];
+    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 16_000_000);
+    assert!(down.consumed && down.needs_rebuild);
+    let moved = host.build_scene(viewport, 1.0, Some(true), 16_000_000);
+    assert_eq!(moved.property_nodes.slider_transform(&slider_key), Some(slider_binding.transform_id));
+    assert_ne!(moved.scene.transforms.world_offset(slider_binding.transform_id), old_offset);
+    assert!(host.optimistic_slider(&slider_id).unwrap() > 0.4);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 24_000_000);
 
-    let mut comp_panel = CompositorMotionState::new();
-    comp_panel.set_local_offset(group_tx, [-60.0, 30.0]);
-    let step_panel = comp_panel.apply_and_step(24_000_000, &mut scene);
-    assert!(step_panel.changed);
-    assert!(!step_panel.dirty_rects.is_empty());
-    assert_eq!(scene.transforms.world_offset(group_tx), [-60.0, 30.0]);
 }
 
 #[test]
@@ -2776,11 +2794,61 @@ fn layer_row_mounted_swipe_keeps_painted_geometry_and_accessibility_on_the_same_
     let by_name = |name: String| tree.nodes.iter().find(|(_, node)| node.author_id() == Some(name.as_str())).unwrap().1.bounds();
     assert_eq!(by_name(format!("layer-row-{id}")), Some(ctk::a11y::ak_rect(visible_row)));
     assert_eq!(by_name(format!("layer-{id}-name")), Some(ctk::a11y::ak_rect(visible_body)));
-    let _ = host.touch_event(1, ContactPhase::Cancel, end, viewport, 4_000_000);
+    let near_origin = [start[0] - 0.05, start[1]];
+    let _ = host.touch_event(1, ContactPhase::Move, near_origin, viewport, 4_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 5_000_000);
+    let resting = host.hits().iter().find_map(|(r, hit)| match host.parts().panel(*hit) {
+        Some((_, PanelPart::LayerRow { id: current, geometry, .. })) if current == id => Some(geometry.at_body(*r)),
+        _ => None,
+    }).expect("same row when the visual swipe offset is below epsilon");
+    assert_eq!(resting, mounted, "hit geometry snaps to rest with the painted row");
+    let _ = host.touch_event(1, ContactPhase::Cancel, near_origin, viewport, 6_000_000);
 }
 
 #[test]
-fn layer_row_undecided_drag_activates_direct_scroll_and_swipe_bindings() {
+fn layer_reorder_drag_paints_on_the_first_sample_even_without_a_drop_target() {
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    for _ in 0..2 {
+        session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    }
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let rows: Vec<_> = host.hits().iter().filter_map(|(rect, hit)| match host.parts().panel(*hit) {
+        Some((_, PanelPart::LayerRow { id, geometry, .. })) => Some((id, geometry.at_body(*rect))),
+        _ => None,
+    }).collect();
+    let (id, geometry) = rows.iter().copied().find(|(id, g)| g.grip.is_some()
+        && snap.document.layers.iter().any(|l| l.id == *id && l.drag_from_handle))
+        .expect("mounted reorder grip");
+    let grip = geometry.grip.unwrap();
+    let start = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
+    let outside = [viewport[0] * 0.5, viewport[1] * 0.5];
+    assert!(host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, viewport, 1).consumed);
+    let first = host.pointer_event(ContactPhase::Move, PointerButton::Primary, outside, viewport, 2);
+    assert!(first.needs_rebuild && host.has_active_drag());
+    let built = host.build_scene(viewport, 1.0, Some(true), 2);
+    assert!(built.scene.display_list.commands.iter().any(|cmd| match cmd {
+        DrawCmd::QuadSdf { rect, transform, border_width, fill, .. } =>
+            (*border_width - 1.5).abs() < 0.01 && (fill[3] - 0.7).abs() < 0.01 &&
+            world_rect_of_cmd(&built.scene, *rect, *transform) == geometry.row,
+        _ => false,
+    }), "moving off the source row immediately paints its drag ghost");
+
+    let (target, other) = rows.iter().copied().find(|(other, _)| *other != id).unwrap();
+    let end = [other.row.x + other.row.width * 0.5, other.row.y + other.row.height * 0.25];
+    let movement = host.pointer_event(ContactPhase::Move, PointerButton::Primary, end, viewport, 3);
+    assert!(movement.needs_rebuild);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 3);
+    let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, end, viewport, 4);
+    assert!(up.actions().iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Drop { id: source, target: dest, .. } } if *source == id && *dest == target)));
+    assert!(!host.has_active_drag());
+}
+
+#[test]
+fn layer_row_undecided_drag_updates_scroll_and_swipe_geometry() {
     let viewport = [1600.0_f32, 1000.0_f32];
     let mut session = test_session();
     for _ in 0..24 {
@@ -2808,14 +2876,10 @@ fn layer_row_undecided_drag_activates_direct_scroll_and_swipe_bindings() {
     let down = host.touch_event(1, ContactPhase::Down, start, viewport, 1_000_000);
     assert!(down.consumed);
     assert!(host.has_active_drag());
-    assert!(host.active_direct_gesture().is_none());
+    assert_eq!(host.scroll_offset(crate::scroll_keys::LAYERS), 0.0);
 
     let _ = host.touch_event(1, ContactPhase::Move, [start[0], start[1] - 24.0], viewport, 2_000_000);
-    assert!(matches!(
-        host.active_direct_gesture(),
-        Some(crate::DirectGestureBinding::Scroll { key, .. })
-            if key == crate::scroll_keys::LAYERS
-    ));
+    assert!(host.scroll_offset(crate::scroll_keys::LAYERS) > 0.0);
     let _ = host.touch_event(1, ContactPhase::Up, [start[0], start[1] - 24.0], viewport, 3_000_000);
     assert!(!host.has_active_drag());
 
@@ -2854,18 +2918,19 @@ fn layer_row_undecided_drag_activates_direct_scroll_and_swipe_bindings() {
         1_005_000_000,
     );
     assert!(host.has_active_drag());
-    assert!(host.active_direct_gesture().is_none());
-    let _ = host.touch_event(
+    let offset_before = host.scroll_offset(crate::scroll_keys::LAYERS);
+    let moved = host.touch_event(
         2,
         ContactPhase::Move,
         [swipe_start[0] - 24.0, swipe_start[1]],
         viewport,
         1_006_000_000,
     );
-    assert!(matches!(
-        host.active_direct_gesture(),
-        Some(crate::DirectGestureBinding::Translate { .. })
-    ));
+    assert!(moved.needs_rebuild);
+    assert_eq!(host.scroll_offset(crate::scroll_keys::LAYERS), offset_before);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1_006_000_000);
+    assert!(host.hits().iter().any(|(rect, hit)| matches!(host.parts().panel(*hit), Some((_, PanelPart::LayerRow { .. }))
+        ) && (rect.x - (swipe_row.x - 24.0)).abs() < 0.1));
 }
 
 #[test]
@@ -2894,7 +2959,7 @@ fn scroll_container_selection_matches_paint_order_and_skips_non_scrollable_overl
     ];
     let mut reg = ctk::MountRegistry::new();
     reg.sync_keys(&keys);
-    let parts = crate::targets::ScenePartTables::new();
+    let parts = crate::targets::ScenePartBuilder::new();
 
     let reg_scroll = |comp: crate::ComponentKey, panel: Panel, key: ScrollAreaKey, tx: TransformId, max_scroll_y: f32| {
         let mount = reg.get(&comp).expect("mounted");
@@ -2907,6 +2972,7 @@ fn scroll_container_selection_matches_paint_order_and_skips_non_scrollable_overl
     let h1 = reg_scroll(keys[0], Panel::Brushes, crate::scroll_keys::BRUSHES, tx1, 120.0);
     let h2 = reg_scroll(keys[1], Panel::Layers, crate::scroll_keys::LAYERS, tx2, 80.0);
     let h3 = reg_scroll(keys[2], Panel::ToolSettings, crate::scroll_keys::TOOL_SETTINGS, tx3, 0.0);
+    let parts = parts.snapshot();
 
     let mut hits = crate::SceneHits::new();
     let shared_rect = ctk_scene::Rect::new(100.0, 100.0, 200.0, 300.0);
@@ -3705,6 +3771,10 @@ fn dock_accessibility_retires_hidden_tabs_without_fabricating_single_tile_header
     assert!(hidden_strip && !zen_hidden.is_empty(), "exercise actual single-tile and Zen-hidden strips");
     assert!(zen_hidden.iter().all(|id| tree.0.nodes.iter().any(|(nid, _)| nid == id)));
     h.sync(vec![UiAction::Invoke { command: CommandId::ZenMode }]);
+    let fading = h.tree();
+    assert!(zen_hidden.iter().all(|id| fading.0.nodes.iter().any(|(nid, _)| nid == id)));
+    h.time_ns += ZEN_FADE_DURATION_NS;
+    let _ = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
     let zen = h.tree();
     assert!(zen_hidden.iter().all(|id| !zen.0.nodes.iter().any(|(nid, _)| nid == id)));
     for id in zen_hidden { assert!(h.click(id).actions().is_empty()); }
@@ -3918,7 +3988,7 @@ fn canvas_view_info_accessibility_retires_when_zen_hides_the_hit() {
         session.dispatch(UiAction::Invoke { command: CommandId::ZenMode }).unwrap();
         let after = snap_from(&mut session, Some(&before), 2);
         host.update_snapshot(after, 2_000_000);
-        let _ = host.build_scene(viewport, 1.0, Some(dark), 2_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(dark), 2_000_000 + ZEN_FADE_DURATION_NS);
         assert!(host.target_rect(TargetQuery::CanvasViewInfo).is_none());
         let retired = host.build_accessibility_tree();
         assert!(retired.nodes.iter().all(|(id, _)| *id != node && *id != crate::a11y::CANVAS_CAMERA_NODE_ID));
@@ -4820,6 +4890,7 @@ fn drawer_early_close_clears_moving_glass_full_cache() {
     h.sync(Vec::new());
     h.time_ns += 210_000_000;
     h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
+    h.host.bind_glass_receipt(10);
     h.host.ack_chrome_presented(10);
 
     let col_icon_id = h.tree().invocable("column-icon-layers").0;
@@ -4944,19 +5015,13 @@ fn mouse_drag_does_not_drag_scroll_layers_while_pen_and_scrollbar_do() {
 
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, viewport, 1_000_000);
     let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [start[0], start[1] - 30.0], viewport, 2_000_000);
-    assert!(!matches!(
-        host.active_direct_gesture(),
-        Some(crate::DirectGestureBinding::Scroll { .. })
-    ));
+    assert_eq!(host.scroll_offset(crate::scroll_keys::LAYERS), 0.0);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [start[0], start[1] - 30.0], viewport, 3_000_000);
     assert_eq!(host.scroll_offset(crate::scroll_keys::LAYERS), 0.0);
 
     let _ = host.pen_event_with_tool(42, ContactPhase::Down, start, viewport, 500_000_000);
     let _ = host.pen_event_with_tool(42, ContactPhase::Move, [start[0], start[1] - 30.0], viewport, 501_000_000);
-    assert!(matches!(
-        host.active_direct_gesture(),
-        Some(crate::DirectGestureBinding::Scroll { key, .. }) if key == crate::scroll_keys::LAYERS
-    ));
+    assert!(host.scroll_offset(crate::scroll_keys::LAYERS) > 0.0);
     let _ = host.pen_event_with_tool(42, ContactPhase::Up, [start[0], start[1] - 30.0], viewport, 502_000_000);
     assert!(host.scroll_offset(crate::scroll_keys::LAYERS) > 0.0);
 
@@ -5078,7 +5143,7 @@ fn layers_blend_selector_end_to_end_mouse_pen_keyboard_a11y_escape_and_stale_lay
 }
 
 #[test]
-fn stationary_layer_name_double_click_rehits_rename_cursor_and_escape_restores_row_cursor() {
+fn stationary_layer_name_double_click_updates_cursor_only_when_editor_is_presented() {
     use ctk_scene::CursorIcon;
     let viewport = [1600.0, 1000.0];
     for initially_selected in [true, false] {
@@ -5091,8 +5156,13 @@ fn stationary_layer_name_double_click_rehits_rename_cursor_and_escape_restores_r
         host.set_canvas_cursor_hint(CursorIcon::Hidden);
         host.update_snapshot(snap.clone(), 0);
         let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let mut frame = 1;
+        host.record_submitted_scene(frame);
+        host.ack_scene_presented(frame);
         let row = host.target_rect(TargetQuery::LayerRow(id)).unwrap();
         let pt = [row.x + row.width * 0.6, row.y + row.height * 0.5];
+        let source = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let sample = Some((pt, source, ctk::KeyModifiers::default()));
         let _ = host.pointer_hover(Some(pt), 1_000_000);
         assert_eq!(host.desired_cursor(), CursorIcon::Default);
         let mut seq = 2;
@@ -5102,6 +5172,8 @@ fn stationary_layer_name_double_click_rehits_rename_cursor_and_escape_restores_r
             snap = snap_from(&mut session, Some(&snap), seq);
             host.update_snapshot(snap.clone(), time);
             let _ = host.build_scene(viewport, 1.0, Some(true), time);
+            frame += 1; host.record_submitted_scene(frame); host.ack_scene_presented(frame);
+            host.presented_hover(sample, time);
         }
         assert!(snap.document.layers.iter().any(|layer| layer.id == id && layer.selected));
         let second = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 80_000_000);
@@ -5112,6 +5184,9 @@ fn stationary_layer_name_double_click_rehits_rename_cursor_and_escape_restores_r
         host.update_snapshot(snap.clone(), 81_000_000);
         let _ = host.build_scene(viewport, 1.0, Some(true), 81_000_000);
         assert!(host.target_rect(TargetQuery::LayerRenameInput).unwrap().contains(pt));
+        frame += 1; host.record_submitted_scene(frame);
+        assert_eq!(host.desired_cursor(), CursorIcon::Default, "unpresented editor must not change cursor");
+        host.ack_scene_presented(frame); host.presented_hover(sample, 81_000_000);
         assert_eq!(host.desired_cursor(), CursorIcon::Text, "no pointer motion after the editor replaces the row");
         let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 82_000_000);
 
@@ -5123,8 +5198,44 @@ fn stationary_layer_name_double_click_rehits_rename_cursor_and_escape_restores_r
         host.update_snapshot(snap, 91_000_000);
         let _ = host.build_scene(viewport, 1.0, Some(true), 91_000_000);
         assert!(host.target_rect(TargetQuery::LayerRenameInput).is_none());
+        frame += 1; host.record_submitted_scene(frame); host.ack_scene_presented(frame);
+        host.presented_hover(sample, 91_000_000);
         assert_eq!(host.desired_cursor(), CursorIcon::Default);
     }
+}
+
+#[test]
+fn stationary_tooltip_follows_only_presented_layout_without_rearming() {
+    let mut session = test_session();
+    let viewport = [1600., 1000.];
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+    host.build_scene(viewport, 1., Some(true), 0);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let query = TargetQuery::WindowControl(ctk::WindowControlButton::Close);
+    let rect = host.target_rect(query).unwrap();
+    let point = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+    let source = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+    let sample = Some((point, source, ctk::KeyModifiers::default()));
+    host.pointer_hover(Some(point), 1_000_000);
+    let due = host.next_timer_ns().unwrap();
+    assert!(host.tick_timers(due).popup_changed);
+    let tip = host.active_tooltip_popup().unwrap();
+    let (id, anchor) = (tip.id, tip.anchor_rect);
+    host.build_scene([1605., 1000.], 1., Some(true), due + 1);
+    host.record_submitted_scene(2);
+    let new_rect = host.target_rect(query).unwrap();
+    assert_ne!(rect, new_rect);
+    assert!(new_rect.contains(point));
+    host.presented_hover(sample, due + 2);
+    assert_eq!(host.active_tooltip_popup().map(|tip| (tip.id, tip.anchor_rect)), Some((id, anchor)));
+    host.ack_scene_presented(2);
+    let updated = host.presented_hover(sample, due + 3);
+    assert!(updated.popup_changed);
+    assert_eq!(host.active_tooltip_popup().map(|tip| (tip.id, tip.anchor_rect)), Some((id, new_rect)));
+    assert!(host.next_timer_ns().is_none());
+    assert!(!host.presented_hover(sample, due + 4).popup_changed);
 }
 
 #[test]
@@ -5226,7 +5337,7 @@ fn cursor_resolution_tracks_buttons_sliders_dividers_grips_and_hidden_canvas() {
 
 #[test]
 fn unmount_of_dragged_bubble_clears_capture_drag_cursor_and_transform() {
-    use ctk::{Effect, MouseButton, PointerEvent, PointerPhase};
+    use ctk::{MouseButton, PointerEvent, PointerPhase};
     use ctk_scene::CursorIcon;
 
     let viewport = [1600.0_f32, 1000.0_f32];
@@ -5252,9 +5363,6 @@ fn unmount_of_dragged_bubble_clears_capture_drag_cursor_and_transform() {
     host.set_canvas_cursor_hint(CursorIcon::Hidden);
     host.update_snapshot(with_bubble, 10_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
-    let b_tx = host
-        .transform(&crate::PropertyTarget::Bubble(bubble_id))
-        .expect("bubble transform");
     let b_rect = host.target_arr(TargetQuery::Bubble(bubble_id)).unwrap();
     let bc = [b_rect[0] + b_rect[2] * 0.5, b_rect[1] + b_rect[3] * 0.5];
 
@@ -5268,7 +5376,8 @@ fn unmount_of_dragged_bubble_clears_capture_drag_cursor_and_transform() {
     );
     assert!(host.has_pointer_capture());
     assert!(host.has_active_drag());
-    assert!(host.active_direct_gesture().is_some());
+    let moving = host.build_scene(viewport, 1.0, Some(true), 30_000_000);
+    assert!(moving.animating);
 
     let chord = host.dispatch_pointer(PointerEvent::mouse(
         MouseButton::Middle,
@@ -5285,9 +5394,8 @@ fn unmount_of_dragged_bubble_clears_capture_drag_cursor_and_transform() {
     let rebuilt = host.build_scene(viewport, 1.0, Some(true), 40_000_000);
     assert!(!host.has_pointer_capture());
     assert!(!host.has_active_drag());
-    assert!(host.active_direct_gesture().is_none());
     assert_eq!(host.desired_cursor(), CursorIcon::Hidden);
-    assert!(rebuilt.effects.contains(&Effect::ClearOverride(b_tx)));
+    assert!(host.target_rect(TargetQuery::Bubble(bubble_id)).is_none());
     assert!(rebuilt.actions.iter().any(|a| matches!(
         a,
         UiAction::Bubble {
@@ -5683,7 +5791,7 @@ fn touch_scroll_drag_and_fling_keep_compositor_direct_without_per_move_rebuilds(
     let down = host.touch_event(1, ContactPhase::Down, [lx, start_y], viewport, 10_000_000);
     assert!(down.consumed);
     assert!(!down.needs_rebuild, "touch down on scrollable list must not rebuild scene");
-    assert!(matches!(host.active_direct_gesture(), Some(crate::DirectGestureBinding::Scroll { .. })));
+    assert!(host.has_active_drag());
 
     let mut sub_threshold_moves = 0usize;
     let mut rebuilds_during_drag = 0usize;
@@ -5694,7 +5802,7 @@ fn touch_scroll_drag_and_fling_keep_compositor_direct_without_per_move_rebuilds(
         let t = 10_000_000 + i as u64 * 4_000_000;
         let out = host.touch_event(1, ContactPhase::Move, [lx, start_y - dy], viewport, t);
         assert!(out.consumed);
-        assert!(matches!(host.active_direct_gesture(), Some(crate::DirectGestureBinding::Scroll { .. })));
+        assert!(host.has_active_drag());
         if out.needs_rebuild {
             rebuilds_during_drag += 1;
             let _ = host.build_scene(viewport, 1.0, Some(true), t);
@@ -6437,9 +6545,9 @@ fn opacity_slider_drag_shares_unchanged_mount_parts_and_skips_a11y_bindings_when
     assert_eq!(owner, layers_key);
     let pointer = |phase, pos, now_ns| ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, viewport, now_ns);
     let down = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Down, p0, 10_000_000), 1);
-    assert!(last_override(&down).is_some() && host.has_pointer_capture(), "real opacity slider contact");
+    assert!(down.needs_rebuild && host.has_pointer_capture(), "real opacity slider contact");
     let movement = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Move, p1, 20_000_000), 1);
-    assert!(last_override(&movement).is_some(), "slider motion must change its value");
+    assert!(movement.needs_rebuild && !movement.actions().is_empty(), "slider motion must change its value");
     let _ = host.build_scene(viewport, 1.0, Some(true), 20_000_000);
     host.record_submitted_scene(2);
 
@@ -6465,7 +6573,7 @@ fn opacity_slider_drag_shares_unchanged_mount_parts_and_skips_a11y_bindings_when
     assert!(!host.set_accessibility_active(false), "AT deactivation alone does not force a repaint");
     let revision = host.group_revision(layers_group).unwrap();
     let motion = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Move, p0, 31_000_000), 2);
-    assert!(motion.consumed && motion.needs_rebuild && last_override(&motion).is_some(), "previously presented contact still drives the live slider: {:?}", motion.actions());
+    assert!(motion.consumed && motion.needs_rebuild && !motion.actions().is_empty(), "previously presented contact still drives the live slider: {:?}", motion.actions());
     let _ = host.build_scene(viewport, 1.0, Some(true), 31_000_000);
     assert!(host.group_revision(layers_group).unwrap() > revision, "motion rebuilds owning Layers group");
     assert_eq!(host.a11y_bindings_len(&layers_key), 0);
@@ -6748,6 +6856,52 @@ fn held_blend_button_across_document_switch_sharing_layer_id_emits_zero_menu_ope
         11_000_000,
     );
     assert!(!at_stale.popup_changed && host.active_menu_popup().is_none());
+}
+
+#[test]
+fn presented_layout_keeps_semantics_and_popup_anchor_on_the_prior_frame() {
+    let mut session = test_session();
+    let a_view = [1220., 800.];
+    let b_view = [1600., 1000.];
+    let snap = apply_host_measurements(&mut session, a_view, 1., 1);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(snap, 0);
+    host.build_scene(a_view, 1., Some(true), 0);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let blend = host.target_rect(TargetQuery::LayerBlend).expect("frame A blend");
+    let read = |host: &WorkspaceHost| {
+        host.build_accessibility_tree().nodes.into_iter().find(|(_, n)| n.author_id() == Some("layer-blend")).expect("mounted blend semantic")
+    };
+    let (node, old) = read(&host);
+    host.build_scene(b_view, 1., Some(true), 1_000_000);
+    host.record_submitted_scene(2);
+    let next = host.target_rect(TargetQuery::LayerBlend).expect("frame B blend");
+    assert_ne!(blend, next, "fixture must change mounted geometry");
+    let (still_node, still) = read(&host);
+    assert_eq!(still_node, node);
+    assert_eq!(still.bounds(), old.bounds(), "unpresented B cannot replace frame A semantics");
+    let clicked = a11y_click(&mut host, node, 2_000_000);
+    assert!(clicked.popup_changed);
+    assert_eq!(host.active_menu_popup().unwrap().anchor_rect, blend);
+    let a_bounds = ctk_scene::Rect::new(0., 0., a_view[0], a_view[1]);
+    let b_bounds = ctk_scene::Rect::new(0., 0., b_view[0], b_view[1]);
+    let placed_a = host.menu_surface().unwrap().1;
+    assert_eq!(placed_a, host.active_menu_popup().unwrap().placed_rect(a_bounds));
+    assert_eq!(placed_a.intersect(a_bounds), placed_a);
+    assert!(host.ack_scene_presented_retaining(2, 2), "presented resize must reflow open popup");
+    assert_eq!(host.menu_surface().unwrap().1, host.active_menu_popup().unwrap().placed_rect(b_bounds));
+    let popup = host.native_popup_a11y().expect("applied popup receipt");
+    let leaf = popup.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::MenuItem).unwrap().0;
+    host.close_menu_popup();
+    assert!(host.build_frame_a11y(Some(&popup)).nodes.iter().any(|(id, _)| *id == leaf));
+    assert!(!host.build_frame_a11y(None).nodes.iter().any(|(id, _)| *id == leaf));
+    let (_, shown) = read(&host);
+    assert_ne!(shown.bounds(), old.bounds());
+    let pos = [blend.x + blend.width * 0.5, blend.y + blend.height * 0.5];
+    let stale = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pos, a_view, 3_000_000), 1);
+    assert!(!stale.consumed && stale.actions().is_empty() && !host.has_pointer_capture());
 }
 
 #[test]

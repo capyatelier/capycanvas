@@ -682,12 +682,12 @@ pub fn tile_layout(
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ResizeDrag {
+pub struct DividerDrag {
     offset: [f32; 2],
-    pub owner: Option<OwnerResize>,
+    owner: Option<OwnerResize>,
 }
-impl ResizeDrag {
-    pub fn new(pointer: [f32; 2], divider: Bounds) -> Self {
+impl DividerDrag {
+    fn new(pointer: [f32; 2], divider: Bounds) -> Self {
         Self {
             owner: None,
             offset: [
@@ -696,9 +696,15 @@ impl ResizeDrag {
             ],
         }
     }
-    pub fn position(self, pointer: [f32; 2]) -> [f32; 2] {
+    fn position(self, pointer: [f32; 2]) -> [f32; 2] {
         [pointer[0] - self.offset[0], pointer[1] - self.offset[1]]
     }
+}
+
+fn validate_divider_input(position: [f32; 2], viewport: [f32; 2]) -> Result<(), String> {
+    if !viewport.into_iter().all(|v| v.is_finite() && v > 0.) { return Err("Invalid dock size".into()); }
+    if !position.into_iter().all(f32::is_finite) { return Err("Invalid divider position".into()); }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1167,6 +1173,18 @@ impl<'a> LayoutResolveInput<'a> {
     pub(crate) fn new(layout:&'a DockLayout,zen_peek_edge:Option<Edge>)->Self {
         Self {layout:std::borrow::Cow::Borrowed(layout),zen_peek_edge,cache:None,phone_state:Default::default()}
     }
+    pub fn with_layout<'b>(&self, layout: &'b DockLayout) -> LayoutResolveInput<'b> {
+        LayoutResolveInput { layout: std::borrow::Cow::Borrowed(layout), phone_state: self.phone_state.clone(),
+            zen_peek_edge: self.zen_peek_edge, cache: self.cache.clone() }
+    }
+    pub fn begin_divider_drag(&self, id: u32, position: [f32; 2], viewport: [f32; 2]) -> Result<DividerDrag, String> {
+        validate_divider_input(position, viewport)?;
+        let geometry = self.resolve(viewport);
+        let divider = geometry.dividers.iter().find(|d| d.id == id).ok_or("Unknown divider")?;
+        let mut drag = DividerDrag::new(position, divider.bounds);
+        drag.owner = self.layout.owner_resize(divider, &geometry, position[1]);
+        Ok(drag)
+    }
     pub fn with_phone(mut self, state: crate::PhoneState) -> Self {
         self.phone_state = state;
         self
@@ -1525,6 +1543,10 @@ impl GroupPlacement {
     /// Presentation-only interpolation; external resize targets follow the panel.
     pub fn interpolate_from(&mut self, from: Bounds, progress: f32) {
         self.bounds = self.bounds.interpolate_from(from, progress);
+        if let Some(grip) = &mut self.footer_grip {
+            *grip = Bounds { x: 0., y: (self.bounds.height - PANEL_GRIP_HEIGHT).max(0.),
+                width: self.bounds.width, height: PANEL_GRIP_HEIGHT.min(self.bounds.height) };
+        }
         if self.floating {
             self.resize_handles = ResizeEdge::handles(self.bounds);
         }
@@ -2444,7 +2466,7 @@ impl DockLayout {
         Ok(())
     }
 
-    pub(crate) fn group_edge(&self, group: u32) -> Option<Edge> {
+    pub fn group_edge(&self, group: u32) -> Option<Edge> {
         let panel = *self.group_panels(group).ok()?.first()?;
         self.bands
             .iter()
@@ -2680,6 +2702,87 @@ impl DockLayout {
         next.validate()?;
         *self = next;
         Ok(())
+    }
+
+    pub fn drag_divider(
+        &mut self, id: u32, position: [f32; 2], viewport: [f32; 2], drag: &mut DividerDrag,
+        original: &DockLayout, resolver: &LayoutResolveInput<'_>,
+    ) -> Result<(), String> {
+        validate_divider_input(position, viewport)?;
+        let resolve = |layout: &DockLayout| resolver.with_layout(layout).resolve(viewport);
+        let point = drag.position(position);
+        if resolve(self).dividers.iter().find(|d| d.id == id).is_some_and(|d| d.fixed) {
+            return Ok(());
+        }
+        let Some(mut owner) = drag.owner else { return self.resize_workspace(id, point, viewport); };
+        for _ in 0..2 {
+            if !self.owner_open(owner.owner) {
+                if owner.closes(point[0]) { break; }
+                owner = self.open_resize_owner(owner, id, viewport, &resolve)?;
+                continue;
+            }
+            if owner.closes(point[0]) {
+                owner = self.close_resize_owner(owner, viewport, original, &resolve)?;
+            } else {
+                owner.caught |= owner.catches(point[0]);
+                if owner.caught { self.resize_workspace(id, point, viewport)?; }
+            }
+            break;
+        }
+        drag.owner = Some(owner);
+        Ok(())
+    }
+
+    fn resize_owner_width(&self, owner: EdgeOwner, viewport: [f32; 2], resolve: &impl Fn(&DockLayout) -> ResolvedLayout) -> Option<f32> {
+        match owner {
+            EdgeOwner::Member(member) => resolve(self).collapsed.iter().find_map(|c| c.open.as_ref().filter(|o| o.column == member)).map(|o| o.bounds.width),
+            EdgeOwner::Column(column) | EdgeOwner::Stack(column) => self.column_width_before_resize(column, viewport),
+        }
+    }
+
+    fn open_resize_owner(&mut self, mut owner: OwnerResize, id: u32, viewport: [f32; 2], resolve: &impl Fn(&DockLayout) -> ResolvedLayout) -> Result<OwnerResize, String> {
+        match owner.owner {
+            EdgeOwner::Column(column) if owner.caught => {
+                if let Some(c) = self.collapsed.iter_mut().find(|c| c.root == column) { c.expanded_width = owner.reopen_width; }
+                self.set_column_collapsed(column, false, viewport)?;
+            }
+            EdgeOwner::Column(column) => self.expand_column_for_resize(column, viewport)?,
+            EdgeOwner::Member(member) => {
+                if owner.caught && let Some(c) = self.collapsed.iter_mut().find(|c| c.root == member) { c.expanded_width = owner.reopen_width; }
+                self.column_stack_mut(member).open_column = Some(member);
+            }
+            EdgeOwner::Stack(stack) => {
+                let reach = |c: &CollapsedColumnPlacement| c.bounds.distance_to([c.bounds.x, owner.cross]);
+                let member = resolve(self).collapsed.iter().filter(|c| c.stack == stack)
+                    .min_by(|a, b| reach(a).total_cmp(&reach(b))).map(|c| c.id).ok_or("The stack has no visible member")?;
+                self.column_stack_mut(stack).open_column = Some(member);
+            }
+        }
+        let geometry = resolve(self);
+        let divider = geometry.dividers.iter().find(|d| d.id == id).ok_or("Unknown divider")?;
+        owner = self.owner_resize(divider, &geometry, owner.cross).ok_or("The opened column has no edge")?.opened_from(owner);
+        if !owner.caught { owner.hold = self.resize_owner_width(owner.owner, viewport, resolve).ok_or("The opened column is not visible")?; }
+        Ok(owner)
+    }
+
+    fn close_resize_owner(&mut self, mut owner: OwnerResize, viewport: [f32; 2], original: &DockLayout, resolve: &impl Fn(&DockLayout) -> ResolvedLayout) -> Result<OwnerResize, String> {
+        if !owner.caught {
+            let mut restored = original.clone();
+            restored.adopt_runtime(self);
+            restored.column_scroll.clone_from(&self.column_scroll);
+            *self = restored;
+            return Ok(owner);
+        }
+        let root = owner.owner.root();
+        owner.reopen_width = self.resize_owner_width(owner.owner, viewport, resolve).unwrap_or(owner.reopen_width);
+        let original = original.collapsed.iter().find(|c| c.root == root).map(|c| c.expanded_width)
+            .or_else(|| original.column_width_before_resize(root, viewport));
+        match owner.owner {
+            EdgeOwner::Member(member) => self.column_stack_mut(member).open_column = None,
+            EdgeOwner::Column(column) | EdgeOwner::Stack(column) => self.set_column_collapsed(column, true, viewport)?,
+        }
+        if let Some(width) = original && let Some(c) = self.collapsed.iter_mut().find(|c| c.root == root) { c.expanded_width = width; }
+        Ok(owner)
     }
 
     pub fn resize_workspace(
@@ -7619,7 +7722,7 @@ mod tests {
             .find(|d| d.id == 3)
             .unwrap();
         let pointer = [d.bounds.x + 1.0, d.bounds.y + 20.0];
-        let drag = ResizeDrag::new(pointer, d.bounds);
+        let drag = DividerDrag::new(pointer, d.bounds);
         for dx in [0.0, 8.0, 16.0, 32.0, 32.0, 64.0, 64.0, 0.0] {
             layout
                 .resize_workspace(

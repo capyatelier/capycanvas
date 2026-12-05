@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
-use std::ops::BitOr;
-use std::sync::Arc;
 
 use ctk_scene::Rect;
 
@@ -11,125 +9,10 @@ use crate::style::ElevationTokens;
 
 use super::WidgetId;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct DepMask(u64);
-
-impl DepMask {
-    pub const NONE: Self = Self(0);
-
-    pub const fn bit(index: u8) -> Self {
-        Self(1u64 << (index & 63))
-    }
-
-    pub const fn from_bits(bits: u64) -> Self {
-        Self(bits)
-    }
-
-    pub const fn bits(self) -> u64 {
-        self.0
-    }
-}
-
-impl BitOr for DepMask {
-    type Output = Self;
-    fn bitor(self, rhs: Self) -> Self {
-        Self(self.0 | rhs.0)
-    }
-}
-
-/// Monotonic per-slice generation table driving automatic widget invalidation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DepGenerations {
-    slots: [u64; 64],
-}
-
-impl Default for DepGenerations {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DepGenerations {
-    pub const fn new() -> Self {
-        Self { slots: [1; 64] }
-    }
-
-    pub const fn generation(&self, bit: u8) -> u64 {
-        self.slots[(bit & 63) as usize]
-    }
-
-    pub fn bump(&mut self, mask: DepMask) {
-        let mut bits = mask.0;
-        while bits != 0 {
-            let idx = bits.trailing_zeros() as usize;
-            self.slots[idx] = self.slots[idx].wrapping_add(1);
-            bits &= bits - 1;
-        }
-    }
-
-    pub fn bump_bit(&mut self, bit: u8) {
-        let idx = (bit & 63) as usize;
-        self.slots[idx] = self.slots[idx].wrapping_add(1);
-    }
-
-    pub fn bump_all(&mut self) {
-        for slot in &mut self.slots {
-            *slot = slot.wrapping_add(1);
-        }
-    }
-
-    pub fn advance_if(&mut self, bit: u8, changed: bool) -> bool {
-        if changed {
-            self.bump_bit(bit);
-        }
-        changed
-    }
-
-    pub fn advance_arc_if<T: ?Sized>(&mut self, bit: u8, prev: &Arc<T>, next: &Arc<T>) -> bool {
-        self.advance_if(bit, !Arc::ptr_eq(prev, next))
-    }
-
-    pub fn stamp(&self, mask: DepMask) -> u64 {
-        let mut bits = mask.0;
-        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        while bits != 0 {
-            let idx = bits.trailing_zeros() as usize;
-            let slot_gen = self.slots[idx];
-            hash ^= slot_gen.wrapping_add((idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            hash = hash.wrapping_mul(0x1000_0000_01b3);
-            bits &= bits - 1;
-        }
-        hash
-    }
-
-    pub fn stamp_with<T: Hash>(&self, mask: DepMask, extra: T) -> u64 {
-        hash_key((self.stamp(mask), extra))
-    }
-}
-
 pub fn hash_key(value: impl Hash) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut h);
     h.finish()
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct KeyedGenerations<K> {
-    gens: HashMap<K, u64>,
-}
-
-impl<K: Eq + Hash> KeyedGenerations<K> {
-    pub fn new() -> Self { Self { gens: HashMap::new() } }
-    pub fn get(&self, key: &K) -> u64 { self.gens.get(key).copied().unwrap_or(1) }
-    pub fn bump(&mut self, key: K) -> u64 {
-        let entry = self.gens.entry(key).or_insert(1);
-        *entry = entry.wrapping_add(1);
-        *entry
-    }
-    pub fn advance_if(&mut self, key: K, changed: bool) -> bool {
-        if changed { self.bump(key); }
-        changed
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -290,27 +173,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dep_generations_and_pod_damage_track_selective_invalidation() {
-        let mut gens = DepGenerations::new();
-        let dep_a = DepMask::bit(0);
-        let dep_b = DepMask::bit(1);
-        let both = dep_a | dep_b;
-
-        let s_a_0 = gens.stamp(dep_a);
-        let s_b_0 = gens.stamp(dep_b);
-        let s_both_0 = gens.stamp(both);
-
-        let a = Arc::new(10u32);
-        let b = Arc::clone(&a);
-        assert!(!gens.advance_arc_if(0, &a, &b));
-        assert_eq!(gens.stamp(dep_a), s_a_0);
-
-        let c = Arc::new(20u32);
-        assert!(gens.advance_arc_if(0, &a, &c));
-        assert_ne!(gens.stamp(dep_a), s_a_0);
-        assert_eq!(gens.stamp(dep_b), s_b_0);
-        assert_ne!(gens.stamp(both), s_both_0);
-
+    fn pod_damage_tracks_selective_invalidation() {
         let id_a = WidgetId::next();
         let id_b = WidgetId::next();
         let rect_a = Rect::new(10.0, 10.0, 100.0, 40.0);

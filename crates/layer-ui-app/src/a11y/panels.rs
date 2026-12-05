@@ -15,10 +15,10 @@ use super::{action_update, column_icon_node_id, panel_tab_node_id};
 pub(crate) fn action_group(id: u32, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
     let (idx, panel) = {
         let s = ctx.state();
-        let g = s.resolved.as_ref()?.groups.iter().find(|g| g.id == id && g.tabs_visible)?;
+        let g = ctx.layout().resolved.as_ref()?.groups.iter().find(|g| g.id == id && g.tabs_visible)?;
         let snap = s.snapshot.as_ref()?;
         let layout = &snap.layout.workspace.layout;
-        if snap.layout.workspace.zen_mode && !layout.shows_in_zen(id) { return None; }
+        if ctx.layout().zen_hidden && !layout.shows_in_zen(id) { return None; }
         let (idx, panel) = find_tab(id, &g.panels, req)?;
         if layout.panel_group(panel) != Some(id) || layout.group_panels(id).ok()? != g.panels.as_slice() { return None; }
         (idx, panel)
@@ -30,7 +30,7 @@ pub(crate) fn action_drawer(id: crate::hit::DrawerId, ctx: &mut CapyEventCtx<'_>
     let (group, idx, panel) = {
         let s = ctx.state();
         let snap = s.snapshot.as_ref()?;
-        if snap.layout.workspace.zen_mode || s.drawer_transitions.contains_key(&id) { return None; }
+        if ctx.layout().zen_hidden || s.drawer_transitions.contains_key(&id) { return None; }
         let tabs = crate::drawers::find_drawer(snap, id)?.tabs.as_ref()?;
         let (idx, panel) = find_tab(tabs.group, &tabs.panels, req)?;
         (tabs.group, idx, panel)
@@ -48,15 +48,15 @@ fn action_dock_tab(group: u32, idx: usize, panel: Panel, ctx: &mut CapyEventCtx<
         Action::ScrollIntoView => Update::consumed(),
         _ => return None,
     };
-    if ctx.state_mut().workspace.reveal_tab(group, idx)? { update = update.with_rebuild(); }
+    let layout = ctx.layout_arc();
+    if ctx.state_mut().workspace.reveal_tab(&layout.tabs, group, idx)? { update = update.with_rebuild(); }
     Some(update)
 }
 pub(crate) fn action_collapsed_column(
     col_id: u32, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest,
 ) -> Option<Update<AppIntent>> {
     if req.action != Action::Click { return None; }
-    let state = ctx.state();
-    let (group, panel) = state.hits.iter().find_map(|(_, hit)| match state.parts.workspace(*hit) {
+    let (group, panel) = ctx.hits().iter().find_map(|(_, hit)| match ctx.parts().workspace(*hit) {
         Some(WorkspacePart::CollapsedColumnIcon { column, group, panel })
             if column == col_id && column_icon_node_id(column, group, panel) == req.target_node => Some((group, panel)),
         _ => None,
@@ -69,7 +69,7 @@ pub(crate) fn action_panel(
 ) -> Option<Update<AppIntent>> {
     use {A11yBinding as B, LayerA11yKind as K};
     let mount = ctx.state().panels.mount_for(slot, panel)?;
-    let binding = ctx.state().parts.a11y_binding(mount, req.target_node)?;
+    let binding = ctx.parts().a11y_binding(mount, req.target_node)?;
     match binding {
         B::Action(act) if req.action == Action::Click => Some(action_update(act)),
         B::HdrIntensity(context) => {

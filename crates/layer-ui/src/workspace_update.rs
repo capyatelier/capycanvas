@@ -73,6 +73,8 @@ pub struct WorkspaceLayoutState<'a> {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct WorkspaceDragPresentation {
+    pub item: crate::DockItem,
+    pub position: [f32; 2],
     pub group: Option<WorkspaceGroupPosition>,
     pub tab: Option<WorkspaceTabPresentation>,
     pub drop_hint: Option<DropHint>,

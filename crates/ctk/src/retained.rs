@@ -16,7 +16,7 @@ use crate::motion::CompositorMotionState;
 use crate::tree::PodDamageTracker;
 use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeclaredA11yNode<O> {
     pub parent: Option<accesskit::NodeId>,
     pub id: accesskit::NodeId,
@@ -42,7 +42,7 @@ pub struct SpliceOffsets {
     pub scroll: ScrollOffset,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RetainedSubtree<T, O> {
     pub revision: u64,
     pub root_transform: Option<TransformId>,
@@ -63,7 +63,6 @@ pub struct RetainedSubtree<T, O> {
     pub base_rect: Rect,
     pub content_damage_base: Vec<Rect>,
     pub elevated: bool,
-    dirty: bool,
 }
 
 impl<T, O> Default for RetainedSubtree<T, O> {
@@ -76,14 +75,14 @@ impl<T, O> Default for RetainedSubtree<T, O> {
             focus_entries: Vec::new(),
             interactive_targets: Vec::new(),
             declares_a11y: false, used_interaction: false,
-            base_rect: Rect::ZERO, content_damage_base: Vec::new(), elevated: false, dirty: false,
+            base_rect: Rect::ZERO, content_damage_base: Vec::new(), elevated: false,
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct SubtreeCache<K, T, O> {
-    key: Option<K>,
+    pub(crate) key: Option<K>,
     pub(crate) last_visible: bool,
     pub(crate) last_translation: [f32; 2],
     pub(crate) subtree: RetainedSubtree<T, O>,
@@ -95,23 +94,6 @@ impl<K, T, O> Default for SubtreeCache<K, T, O> {
             key: None, last_visible: false, last_translation: [0.0, 0.0],
             subtree: RetainedSubtree::default(),
         }
-    }
-}
-
-impl<K: PartialEq, T, O> SubtreeCache<K, T, O> {
-    pub(crate) fn ensure_built(
-        &mut self,
-        key: K,
-        force: bool,
-        build: impl FnOnce(u64) -> RetainedSubtree<T, O>,
-        post_key: impl FnOnce(&RetainedSubtree<T, O>) -> K,
-    ) -> &RetainedSubtree<T, O> {
-        if self.subtree.dirty || force || self.key.as_ref() != Some(&key) {
-            let next_rev = self.subtree.revision.wrapping_add(1);
-            self.subtree = build(next_rev);
-            self.key = Some(post_key(&self.subtree));
-        }
-        &self.subtree
     }
 }
 
@@ -306,7 +288,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             focus_entries: self.focus_entries,
             interactive_targets: self.interactive_targets,
             declares_a11y: self.declares_a11y, used_interaction: self.used_interaction,
-            base_rect, content_damage_base: self.content_damage_base, elevated, dirty: false,
+            base_rect, content_damage_base: self.content_damage_base, elevated,
         }
     }
 }
@@ -423,7 +405,6 @@ impl<T, O> SceneAssembly<T, O> {
 }
 
 impl<T, O> RetainedSubtree<T, O> {
-    pub fn mark_dirty(&mut self) { self.dirty = true; }
     pub fn has_declared_a11y(&self) -> bool { !self.a11y_nodes.is_empty() }
     pub(crate) fn declares_a11y(&self) -> bool { self.declares_a11y }
     pub(crate) fn distinct_hit_owners(&self) -> &[O] { &self.distinct_hit_owners }

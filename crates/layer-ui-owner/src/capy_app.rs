@@ -14,8 +14,8 @@ use ctk_runtime::state::{
     ActionSink, PopupSlot, SharedState, TextureKey, TexturePoolSpec, UiMsg,
 };
 use ctk_runtime::ui::{
-    AppDirty, AppEvent, AppInput, AppPopupDescriptor, BuiltAppScene, CtkApp, DragState,
-    InputOutcome, NotifyOutcome, OutcomeOp, ResizeFallback,
+    AppDirty, AppEvent, AppInput, AppPopupDescriptor, BuiltAppScene, CtkApp,
+    InputOutcome, NotifyOutcome, OutcomeOp,
 };
 use ctk_scene::{CursorIcon, Rect, SceneTransaction};
 use layer_canvas_host::frame_clock::FrameClock;
@@ -153,7 +153,6 @@ pub enum CapyAction {
     ReorderDrawingTab { id: String, before_id: Option<String> },
     DrawingTabOrderHistory { redo: bool },
     RestartCanvas,
-    NavigatorOverviews(Vec<NavigatorOverviewSpec>),
     RequestThumbnails(Vec<(u64, u64, bool)>),
     RequestBrushSwatches(Vec<(u32, Option<u64>)>),
     SetBrushPreview(Option<u64>),
@@ -202,41 +201,50 @@ pub struct ScaledStillBackdrops {
     pub rects: Vec<StillBackdropRect>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChromePixels {
+    pub backdrops: ScaledStillBackdrops,
+    pub full_cache: bool,
+    pub surround: [f32; 4],
+    pub blur: layer_ui::BlurStyle,
+    pub overviews: Vec<NavigatorOverviewSpec>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ChromeRequest {
+    pub revision: u64,
+    pub pixels: Option<ChromePixels>,
+}
+
 #[derive(Default)]
 pub struct CapyChrome {
-    pub still_backdrops: ArcSwap<ScaledStillBackdrops>,
-    pub backdrop_full_cache: AtomicBool,
-    pub chrome_hold: AtomicBool,
+    pub(crate) request: ArcSwap<ChromeRequest>,
+    gate: std::sync::OnceLock<Arc<ctk_runtime::state::CanvasGeometryGate>>,
+}
+
+impl CapyChrome {
+    pub(crate) fn bind_gate(&self, gate: Arc<ctk_runtime::state::CanvasGeometryGate>) {
+        let _ = self.gate.set(gate.clone());
+        gate.request_chrome(self.request.load().revision);
+    }
 }
 
 struct ChromePublisher {
     chrome: Arc<CapyChrome>,
     owner: OwnerSender,
-    last_backdrops: ScaledStillBackdrops,
-    last_full_cache: bool,
-    last_hold: bool,
 }
 
 impl ChromePublisher {
-    fn publish(&mut self, backdrops: ScaledStillBackdrops, full_cache: bool, hold: bool) {
-        if backdrops == self.last_backdrops && full_cache == self.last_full_cache && hold == self.last_hold {
-            return;
-        }
-        self.last_backdrops = backdrops.clone();
-        self.last_full_cache = full_cache;
-        self.last_hold = hold;
-        self.chrome.still_backdrops.store(Arc::new(backdrops));
-        self.chrome.backdrop_full_cache.store(full_cache, Ordering::Release);
-        self.chrome.chrome_hold.store(hold, Ordering::Release);
-        self.owner.send(OwnerMsg::ChromeChanged);
-    }
-
-    fn hold(&mut self, hold: bool) {
-        if hold != self.last_hold {
-            self.last_hold = hold;
-            self.chrome.chrome_hold.store(hold, Ordering::Release);
+    fn publish(&mut self, pixels: ChromePixels, force: bool) -> u64 {
+        let old = self.chrome.request.load();
+        let changed = force || old.pixels.as_ref() != Some(&pixels);
+        let revision = if changed { old.revision.wrapping_add(1).max(1) } else { old.revision };
+        if changed {
+            if let Some(gate) = self.chrome.gate.get() { gate.request_chrome(revision); }
+            self.chrome.request.store(Arc::new(ChromeRequest { revision, pixels: Some(pixels) }));
             self.owner.send(OwnerMsg::ChromeChanged);
         }
+        revision
     }
 }
 pub type CapyUiMsg = UiMsg<UiSnapshot, CapyUiEvent>;
@@ -419,9 +427,6 @@ impl ActionSink<CapyAction> for CapyActionSink {
             }
             CapyAction::RestartCanvas => {
                 self.owner.send(OwnerMsg::RestartCanvas);
-            }
-            CapyAction::NavigatorOverviews(overviews) => {
-                self.owner.send(OwnerMsg::NavigatorOverviews(overviews));
             }
             CapyAction::RequestThumbnails(batch) => {
                 self.owner.send(OwnerMsg::RequestThumbnails(batch));
@@ -777,14 +782,8 @@ impl ContentEventSink for CapyContentSink {
                     buttons,
                 });
             }
-            RoutedContentEvent::ContentGeometry {
-                logical_size,
-                scale,
-            } => {
-                self.owner.send(OwnerMsg::CanvasGeometry {
-                    logical_size,
-                    scale,
-                });
+            RoutedContentEvent::ContentGeometry { layout } => {
+                self.owner.send(OwnerMsg::CanvasGeometry { layout });
             }
             RoutedContentEvent::RequestClose => {
                 self.owner.send(OwnerMsg::RequestClose);
@@ -796,7 +795,6 @@ impl ContentEventSink for CapyContentSink {
 pub struct CapyCtkApp {
     host: WorkspaceHost,
     non_canvas_focus: Arc<AtomicBool>,
-    navigator_overviews: Vec<NavigatorOverviewSpec>,
     status_subscription: Option<mpsc::Sender<StatusInterest>>,
     status_visible: bool,
     preview_token: u64,
@@ -818,7 +816,6 @@ impl CapyCtkApp {
         Self {
             host,
             non_canvas_focus,
-            navigator_overviews: Vec::new(),
             status_subscription: None,
             status_visible: false,
             preview_token: 0,
@@ -832,9 +829,6 @@ impl CapyCtkApp {
             chrome: ChromePublisher {
                 chrome,
                 owner,
-                last_backdrops: ScaledStillBackdrops::default(),
-                last_full_cache: false,
-                last_hold: false,
             },
             env_dark_override: dark_theme_override_from_env(),
         }
@@ -962,30 +956,6 @@ impl CtkApp for CapyCtkApp {
         vec![proof_texture]
     }
 
-    fn resize_fallback(&self) -> ResizeFallback<UiSnapshot> {
-        let chrome = Arc::clone(&self.chrome.chrome);
-        let env_dark = self.env_dark_override;
-        Box::new(move |logical_size, scale, window_chrome, snapshot, now_ns| {
-            let mut host = WorkspaceHost::new();
-            host.set_accessibility_active(false);
-            host.set_window_chrome(window_chrome);
-            if let Some(snap) = snapshot {
-                host.update_snapshot(snap, now_ns);
-            }
-            let built = host.build_scene(
-                [logical_size[0].max(1) as f32, logical_size[1].max(1) as f32],
-                scale.max(0.5) as f32,
-                env_dark,
-                now_ns,
-            );
-            chrome.still_backdrops.store(Arc::new(ScaledStillBackdrops {
-                scale: scale.max(0.5) as f32,
-                rects: built.still_backdrops,
-            }));
-            built.scene
-        })
-    }
-
     fn handle_input(&mut self, input: AppInput) -> InputOutcome<CapyAction> {
         match input {
             AppInput::Pointer {
@@ -1053,8 +1023,8 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.dispatch_pointer_for_scene(ev, scene_seq);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::Scroll { pos, delta, modifiers, input_ns: _, now_ns } => {
-                let out = self.host.scroll_event_with_modifiers(pos, delta, modifiers, now_ns);
+            AppInput::Scroll { pos, delta, modifiers, scene_seq, input_ns: _, now_ns } => {
+                let out = self.host.scroll_event_for_scene(pos, delta, modifiers, now_ns, scene_seq);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::Key { key, input_ns, now_ns } => {
@@ -1211,9 +1181,10 @@ impl CtkApp for CapyCtkApp {
                     scroll_sync: Some((key, self.host.scroll_offset(key))),
                 }
             }
-            AppEvent::ScenePresented { scene_seq } => {
-                self.host.ack_scene_presented(scene_seq);
-                AppDirty::default().into()
+            AppEvent::ScenePresented { scene_seq, retain_from, pointer, now_ns } => {
+                let popup_changed = self.host.ack_scene_presented_retaining(scene_seq, retain_from);
+                let out = self.host.presented_hover(pointer.map(|sample| (sample.pos, sample.source, sample.modifiers)), now_ns);
+                AppDirty { rebuild: out.needs_rebuild || popup_changed, a11y: out.a11y_changed || out.popup_changed || popup_changed }.into()
             }
             AppEvent::CompositorSettled { now_ns } => {
                 let changed = self.host.on_compositor_settled(now_ns);
@@ -1229,9 +1200,7 @@ impl CtkApp for CapyCtkApp {
                         ..Default::default()
                     },
                     CapyUiEvent::ContentMoving(moving) => {
-                        if self.host.set_canvas_camera_moving(moving) {
-                            self.chrome.hold(self.host.glass().need_embedded_sync(moving));
-                        }
+                        self.host.set_canvas_camera_moving(moving);
                         AppDirty::default()
                     }
                     CapyUiEvent::CanvasCursorHint(cursor) => {
@@ -1303,6 +1272,13 @@ impl CtkApp for CapyCtkApp {
     fn build_a11y_tree(&mut self) -> accesskit::TreeUpdate {
         self.host.build_accessibility_tree()
     }
+    fn native_popup_a11y(&self) -> Option<accesskit::TreeUpdate> {
+        self.host.native_popup_a11y()
+    }
+    fn build_frame_a11y(&mut self, popup: Option<&accesskit::TreeUpdate>) -> accesskit::TreeUpdate {
+        self.host.build_frame_a11y(popup)
+    }
+
 
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<CapyAction> {
         let preview_context = self.host.snapshot().map_or(0, |snap| {
@@ -1324,10 +1300,6 @@ impl CtkApp for CapyCtkApp {
                 CapyAction::Ui { action, seq, accepted_ns: now_ns }
             })
             .collect();
-        if built.navigator_overviews != self.navigator_overviews {
-            self.navigator_overviews.clone_from(&built.navigator_overviews);
-            actions.push(CapyAction::NavigatorOverviews(built.navigator_overviews));
-        }
         if !built.requested_thumbnails.is_empty() {
             actions.push(CapyAction::RequestThumbnails(built.requested_thumbnails));
         }
@@ -1380,12 +1352,20 @@ impl CtkApp for CapyCtkApp {
             self.waveform_revision = waveform_revision;
             actions.push(CapyAction::SetWaveform(built.waveform_request));
         }
-        self.chrome.publish(
-            ScaledStillBackdrops { scale, rects: built.still_backdrops },
-            built.need_full_cache,
-            built.need_subsurface_sync,
-        );
+        let canvas_chrome_revision = self.host.snapshot().map_or(0, |snap| {
+            let dark = self.env_dark_override.unwrap_or(snap.settings.theme == layer_ui::Theme::Dark);
+            let palette = snap.settings.palette_for(if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light });
+            self.chrome.publish(ChromePixels {
+                backdrops: ScaledStillBackdrops { scale, rects: built.still_backdrops },
+                full_cache: built.need_full_cache,
+                surround: palette.surround_linear,
+                blur: palette.glass.blur,
+                overviews: built.navigator_overviews,
+            }, self.host.glass().has_unbound_settling())
+        });
+        self.host.bind_glass_receipt(canvas_chrome_revision);
         BuiltAppScene {
+            canvas_chrome_revision,
             scene: built.scene,
             motion: built.motion,
             actions,
@@ -1431,16 +1411,6 @@ impl CtkApp for CapyCtkApp {
     fn ime_state(&mut self) -> ImeCursorState {
         self.sync_content_focus();
         self.host.ime_state()
-    }
-
-    fn drag_state(&self) -> DragState {
-        if !self.host.has_active_drag() {
-            return DragState::Idle;
-        }
-        match self.host.active_direct_gesture() {
-            Some(binding) => DragState::Bound(binding),
-            None => DragState::Pending,
-        }
     }
 
     fn desired_cursor(&self) -> CursorIcon {
@@ -1725,21 +1695,25 @@ mod tests {
 
         let menu_scene = std::cell::RefCell::new(None);
         let sync_ui = |tx: &mpsc::Sender<CapyUiMsg>| {
-            let (reply_tx, reply_rx) = mpsc::channel();
-            tx.send(UiMsg::App(CapyUiEvent::Sync(reply_tx), Delivery::AfterRender)).unwrap();
-            reply_rx.recv_timeout(Duration::from_secs(2)).expect("ui sync");
-            for msg in comp_rx.try_iter() {
-                match msg {
-                    ctk_runtime::state::CompMsg::Scene { scene_seq, hit_regions, .. } =>
-                        shared.ui.publish_presented_hits_arc(scene_seq, hit_regions),
-                    ctk_runtime::state::CompMsg::PopupScene { slot: PopupSlot::Menu, generation, scene, .. } =>
-                        *menu_scene.borrow_mut() = Some((generation, scene)),
-                    _ => {}
+            loop {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                tx.send(UiMsg::App(CapyUiEvent::Sync(reply_tx), Delivery::AfterRender)).unwrap();
+                reply_rx.recv_timeout(Duration::from_secs(2)).expect("ui sync");
+                let mut presented = None;
+                for msg in comp_rx.try_iter() {
+                    match msg {
+                        ctk_runtime::state::CompMsg::Scene { frame, .. } => {
+                            shared.ui.present_frame(&frame);
+                            presented = Some(frame.scene_seq);
+                        }
+                        ctk_runtime::state::CompMsg::PopupScene { slot: PopupSlot::Menu, generation, scene, .. } =>
+                            *menu_scene.borrow_mut() = Some((generation, scene)),
+                        _ => {}
+                    }
                 }
+                let Some(scene_seq) = presented else { break };
+                tx.send(UiMsg::ScenePresented { scene_seq }).unwrap();
             }
-            let (r2_tx, r2_rx) = mpsc::channel();
-            tx.send(UiMsg::App(CapyUiEvent::Sync(r2_tx), Delivery::AfterRender)).unwrap();
-            r2_rx.recv_timeout(Duration::from_secs(2)).expect("ui present ack sync");
         };
         let query_rect = |tx: &mpsc::Sender<CapyUiMsg>, target: TargetQuery| {
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -1974,7 +1948,7 @@ mod tests {
         sync_ui(&ui_tx);
         let before_resize = *shell.opened.lock().unwrap().last().unwrap();
         assert_ne!(before_resize.generation, spec_a.generation);
-        ui_tx.send(UiMsg::Viewport { logical_size: [viewport[0] as u32, 300], scale: 1.0 }).unwrap();
+        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, logical_size: [viewport[0] as u32, 300], scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default() })).unwrap();
         sync_ui(&ui_tx);
         let short = *shell.opened.lock().unwrap().last().unwrap();
         assert_eq!(short.generation, before_resize.generation);
@@ -2113,6 +2087,37 @@ mod tests {
     }
 
     #[test]
+    fn zen_chrome_remains_opaque_until_the_sampled_fade_finishes() {
+        use layer_ui::{CommandId, UiAction};
+        use layer_ui_app::TargetQuery;
+        let viewport = [1600.0, 1000.0];
+        let (mut session, mut snap, mut seq) = measured_presentation_session(viewport);
+        let motion = session.dispatch(UiAction::SystemMotionChanged { reduced: false }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, motion, seq);
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 0 });
+        let initial = app.build_scene(viewport, 1.0, 0);
+        let blend = app.host.target_rect(TargetQuery::LayerBlend).unwrap();
+        let point = [blend.x + blend.width * 0.5, blend.y + blend.height * 0.5];
+        assert!(initial.scene.hit_regions.opaque_at(point));
+
+        let zen = session.dispatch(UiAction::Invoke { command: CommandId::ZenMode }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, zen, seq);
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 1_000_000 });
+        let first = app.build_scene(viewport, 1.0, 1_000_000);
+        assert!(first.scene.hit_regions.opaque_at(point));
+        let middle = app.build_scene(viewport, 1.0, 91_000_000);
+        assert!(middle.scene.hit_regions.opaque_at(point));
+        assert!(app.host.target_rect(TargetQuery::LayerBlend).is_some());
+        let end = app.build_scene(viewport, 1.0, 201_000_000);
+        assert!(!end.scene.hit_regions.opaque_at(point));
+        assert!(app.host.target_rect(TargetQuery::LayerBlend).is_none());
+    }
+
+    #[test]
     fn delayed_scene_presentation_routes_down_to_visible_owner_and_part() {
         use ctk::{KeyModifiers, MouseButton};
         use ctk_runtime::router::{InputRouter, InputTimestamp, RouterAction, RouterInput};
@@ -2126,6 +2131,10 @@ mod tests {
 
         let viewport = [1600.0_f32, 1000.0_f32];
         let (mut session, mut snap, mut seq) = measured_presentation_session(viewport);
+        let motion = session.dispatch(UiAction::SystemMotionChanged { reduced: true }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, motion, seq);
+        assert!(snap.settings.reduced_motion);
         let layer_a = snap.document.layers[0].id;
 
         let shared = Arc::new(SharedState::<UiSnapshot>::default());
@@ -2166,8 +2175,8 @@ mod tests {
         let take_latest_scene = || {
             let mut latest = None;
             for msg in comp_rx.try_iter() {
-                if let CompMsg::Scene { scene_seq, hit_regions, .. } = msg {
-                    latest = Some((scene_seq, hit_regions));
+                if let CompMsg::Scene { frame, .. } = msg {
+                    latest = Some((frame.scene_seq, frame));
                 }
             }
             latest.expect("submitted scene")
@@ -2177,7 +2186,7 @@ mod tests {
         sync_only();
         assert_eq!(shared.ui.presented_scene_seq(), 0, "unpresented scene must not publish hits");
         let (seq_a, hits_a) = take_latest_scene();
-        shared.ui.publish_presented_hits_arc(seq_a, hits_a);
+        shared.ui.present_frame(&hits_a);
         sync_only();
         let row_a_rect = query_target(TargetQuery::LayerRow(layer_a));
         let row_pixel = [row_a_rect.x + row_a_rect.width * 0.5, row_a_rect.y + row_a_rect.height * 0.5];
@@ -2231,7 +2240,7 @@ mod tests {
             "click before B presentation must select visible layer A ({layer_a}), got {before_ack:?}"
         );
 
-        shared.ui.publish_presented_hits_arc(seq_b, hits_b);
+        shared.ui.present_frame(&hits_b);
         sync_only();
         let _ = action_rx.try_iter().count();
         let _ = click(row_pixel, 200);
@@ -2260,7 +2269,7 @@ mod tests {
             !pre_zen.iter().any(|a| matches!(a, RouterAction::ContentPointer { .. })),
             "before Zen scene C is presented, blend pixel must still hit UI chrome"
         );
-        shared.ui.publish_presented_hits_arc(seq_c, hits_c);
+        shared.ui.present_frame(&hits_c);
         sync_only();
         let post_zen = click(blend_pixel, 400);
         assert!(
@@ -2273,8 +2282,8 @@ mod tests {
         snap = snap.publish_session(&mut session, c_unzen, seq);
         ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
         sync_only();
-        let (seq_d, hits_d) = take_latest_scene();
-        let candidates: Vec<_> = hits_d.0.iter().map(|hit| [
+        let (_seq_d, hits_d) = take_latest_scene();
+        let candidates: Vec<_> = hits_d.scene.hit_regions.0.iter().map(|hit| [
             hit.rect.x + hit.rect.width * 0.5, hit.rect.y + hit.rect.height * 0.5,
         ]).collect();
         let (probe_tx, probe_rx) = mpsc::channel();
@@ -2283,7 +2292,7 @@ mod tests {
         let wedge = candidates.into_iter().zip(hits).find_map(|(pos, hit)|
             hit.is_some_and(|h| h.contains("ToolbarSize(")).then_some(pos)
         ).expect("real mounted brush wedge hit");
-        shared.ui.publish_presented_hits_arc(seq_d, hits_d);
+        shared.ui.present_frame(&hits_d);
         sync_only();
         let mut content = Vec::new();
         router.handle(RouterInput::PointerMove { position_logical: wedge, scale: 1.0, modifiers: mods, time: InputTimestamp::same(500) },
@@ -2293,11 +2302,11 @@ mod tests {
         router.handle(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0,
             modifiers: mods, press_grant: None, time: InputTimestamp::same(510) }, |a| content.push(a));
         sync_only();
-        let (seq_preview, hits_preview) = take_latest_scene();
-        let transient = hits_preview.1.expect("actual stationary wedge opens the nonmodal preview");
+        let (_seq_preview, hits_preview) = take_latest_scene();
+        let transient = hits_preview.scene.hit_regions.1.expect("actual stationary wedge opens the nonmodal preview");
         let canvas = [viewport[0] * 0.5, viewport[1] * 0.5];
-        assert!(!transient.contains(canvas) && !hits_preview.opaque_at(canvas));
-        shared.ui.publish_presented_hits_arc(seq_preview, hits_preview);
+        assert!(!transient.contains(canvas) && !hits_preview.scene.hit_regions.opaque_at(canvas));
+        shared.ui.present_frame(&hits_preview);
         sync_only();
 
         content.clear();
@@ -2308,9 +2317,9 @@ mod tests {
         assert!(matches!(content.last(), Some(RouterAction::ContentPointer { phase: PointerPhase::Down, .. })));
         assert!(!router.pointer_captured_by_ui(), "the same outside press begins the canvas contact");
         sync_only();
-        let (seq_dismissed, hits_dismissed) = take_latest_scene();
-        assert!(hits_dismissed.1.is_none(), "the actual app closed the preview on the outside Down");
-        shared.ui.publish_presented_hits_arc(seq_dismissed, hits_dismissed);
+        let (_seq_dismissed, hits_dismissed) = take_latest_scene();
+        assert!(hits_dismissed.scene.hit_regions.1.is_none(), "the actual app closed the preview on the outside Down");
+        shared.ui.present_frame(&hits_dismissed);
         let ui_receipt = shared.telemetry.newest_ui_input_ns.load(Ordering::Acquire);
         assert_eq!(ui_receipt, 520, "only the outside Down delivers a transient dismissal");
         let before = content.len();
@@ -2343,6 +2352,10 @@ mod tests {
 
         let viewport = [1600.0_f32, 1000.0_f32];
         let (mut session, mut snap, mut seq) = measured_presentation_session(viewport);
+        let motion = session.dispatch(UiAction::SystemMotionChanged { reduced: true }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, motion, seq);
+        assert!(snap.settings.reduced_motion);
         let layer_a = snap.document.layers[0].id;
 
         let shared = Arc::new(SharedState::<UiSnapshot>::default());
@@ -2384,8 +2397,8 @@ mod tests {
         let take_latest_scene = || {
             let mut latest = None;
             for msg in comp_rx.try_iter() {
-                if let CompMsg::Scene { scene_seq, hit_regions, .. } = msg {
-                    latest = Some((scene_seq, hit_regions));
+                if let CompMsg::Scene { frame, .. } = msg {
+                    latest = Some((frame.scene_seq, frame));
                 }
             }
             latest.expect("submitted scene")
@@ -2394,7 +2407,7 @@ mod tests {
         ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
         sync_only();
         let (seq_a, hits_a) = take_latest_scene();
-        shared.ui.publish_presented_hits_arc(seq_a, hits_a);
+        shared.ui.present_frame(&hits_a);
         sync_only();
         let row_a_rect = query_target(TargetQuery::LayerRow(layer_a));
         let row_pixel = [row_a_rect.x + row_a_rect.width * 0.5, row_a_rect.y + row_a_rect.height * 0.5];
@@ -2438,7 +2451,7 @@ mod tests {
         let row_actions = stage_click(row_pixel, 100);
         assert!(row_actions.is_empty(), "chrome hit must not emit content pointer");
 
-        shared.ui.publish_presented_hits_arc(seq_b, Arc::clone(&hits_b));
+        shared.ui.present_frame(&hits_b);
         ui_tx.send(UiMsg::ScenePresented { scene_seq: seq_b }).unwrap();
         sync_only();
 
@@ -2451,7 +2464,7 @@ mod tests {
             sync_only();
             let (seq_n, hits_n) = take_latest_scene();
             latest_seq = seq_n;
-            shared.ui.publish_presented_hits_arc(seq_n, hits_n);
+            shared.ui.present_frame(&hits_n);
             ui_tx.send(UiMsg::ScenePresented { scene_seq: seq_n }).unwrap();
             sync_only();
         }
@@ -2487,7 +2500,7 @@ mod tests {
         ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
         sync_only();
         let (seq_zen, hits_zen) = take_latest_scene();
-        shared.ui.publish_presented_hits_arc(seq_zen, hits_zen);
+        shared.ui.present_frame(&hits_zen);
         ui_tx.send(UiMsg::ScenePresented { scene_seq: seq_zen }).unwrap();
         sync_only();
         for msg in staged_rx.try_iter() {
@@ -2606,6 +2619,40 @@ mod tests {
         assert_eq!(tabs.order(), &[id_a, id_b]);
         assert!(tabs.close(id_a));
         assert_eq!(tabs.order(), &[id_b]);
+    }
+
+    #[test]
+    fn real_workspace_scene_publishes_the_exact_theme_and_scale_epoch() {
+        let (_session, mut snap) = make_test_session_and_snap();
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let chrome = Arc::new(CapyChrome::default());
+        let gate = Arc::new(ctk_runtime::state::CanvasGeometryGate::default());
+        chrome.bind_gate(gate.clone());
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, chrome.clone());
+        app.env_dark_override = None;
+        let settings = Arc::make_mut(&mut snap.settings);
+        settings.palette = settings.palette_for(layer_ui::Theme::Light);
+        settings.theme = layer_ui::Theme::Light;
+        let viewport = [1400.0, 900.0];
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 1 });
+        let first = app.build_scene(viewport, 1.0, 1).canvas_chrome_revision;
+        assert_ne!(first, 0);
+        assert_eq!(gate.requested().chrome, first);
+        assert_eq!(chrome.request.load().pixels.as_ref().unwrap().surround, snap.settings.palette.surround_linear);
+        assert_eq!(app.build_scene(viewport, 1.0, 1).canvas_chrome_revision, first);
+        let settings = Arc::make_mut(&mut snap.settings);
+        settings.palette = settings.palette_for(layer_ui::Theme::Dark);
+        settings.theme = layer_ui::Theme::Dark;
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 2 });
+        let dark = app.build_scene(viewport, 1.0, 2).canvas_chrome_revision;
+        assert!(dark > first);
+        assert_eq!(chrome.request.load().pixels.as_ref().unwrap().surround, snap.settings.palette.surround_linear);
+        let scaled = app.build_scene(viewport, 2.0, 3).canvas_chrome_revision;
+        assert!(scaled > dark);
+        let published = chrome.request.load();
+        assert_eq!(published.revision, scaled);
+        assert_eq!(published.pixels.as_ref().unwrap().backdrops.scale, 2.0);
+        assert_eq!(gate.requested().chrome, scaled);
     }
 
     #[test]

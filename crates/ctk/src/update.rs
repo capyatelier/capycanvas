@@ -1,5 +1,4 @@
 use accesskit::NodeId;
-use ctk_scene::TransformId;
 
 use crate::dispatch::{CaptureAction, Effect};
 use crate::window_chrome::WindowCommand;
@@ -172,13 +171,6 @@ impl<I> Update<I> {
         self
     }
 
-    pub fn with_clear_override_opt(mut self, tx: Option<TransformId>) -> Self {
-        if let Some(tx) = tx {
-            self.push_effect(Effect::ClearOverride(tx));
-        }
-        self
-    }
-
     pub fn with_window_command(mut self, cmd: WindowCommand) -> Self {
         self.push_window_command(cmd);
         self
@@ -299,11 +291,11 @@ mod tests {
     #[test]
     fn flat_map_preserves_original_and_expanded_operation_order_and_flags() {
         let input = Update::ignored().with_focus(NodeId(1)).with_intent(2u8)
-            .with_effect(Effect::ClearOverride(TransformId::ROOT)).with_capture().with_ime_changed();
+            .with_effect(Effect::CancelFling(crate::ScrollAreaKey(1))).with_capture().with_ime_changed();
         let mapped = input.flat_map(|id| Update::intent(id as u64).with_focus(NodeId(3)));
         assert!(mapped.consumed && mapped.rebuild && mapped.ime_changed && mapped.requests_capture());
         assert_eq!(mapped.ops, vec![UpdateOp::Focus(NodeId(1)), UpdateOp::Intent(2u64),
-            UpdateOp::Focus(NodeId(3)), UpdateOp::Effect(Effect::ClearOverride(TransformId::ROOT))]);
+            UpdateOp::Focus(NodeId(3)), UpdateOp::Effect(Effect::CancelFling(crate::ScrollAreaKey(1)))]);
         let released = Update::intent(1u8).with_capture().flat_map(|_| Update::<()>::ignored().with_release());
         assert!(released.releases_capture());
     }

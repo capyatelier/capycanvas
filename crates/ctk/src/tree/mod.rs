@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ctk_scene::{TransformId, TransformIdAllocator, TransformTree};
 
-pub use invalidation::{DepGenerations, DepMask, KeyedGenerations, PodDamageTracker, hash_key};
+pub use invalidation::{PodDamageTracker, hash_key};
 
 const DYNAMIC_WIDGET_ID_BASE: u64 = 1u64 << 48;
 const KEYED_WIDGET_ID_BIT: u64 = 1u64 << 63;

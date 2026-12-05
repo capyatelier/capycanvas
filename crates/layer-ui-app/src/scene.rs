@@ -4,12 +4,12 @@ use std::time::Duration;
 use accesskit::ActionRequest;
 use ctk::a11y::TreeBuilder;
 use ctk::{
-    AnimProp, AnimTarget, Animation, Component, ComponentInput, Components, LocalHit, PodDamageTracker,
+    AnimProp, Component, ComponentInput, Components, LocalHit, PodDamageTracker,
     PointerPhase, RoutedHit, SceneAssembly, Transition, Update, hash_key,
 };
 use ctk_scene::{EffectId, Rect};
-use layer_ui::{LayoutResolveInput, Panel, ResolvedLayout, UiSnapshot};
-use layer_ui_kit::{BUBBLE_SPRING, CAPY_METRICS, CapyTheme};
+use layer_ui::{Panel, ResolvedLayout, UiSnapshot};
+use layer_ui_kit::{CAPY_METRICS, CapyTheme};
 
 use crate::a11y;
 use crate::bubbles::{self, BubbleComponent, BubblesController};
@@ -22,13 +22,13 @@ use crate::hit::{ComponentKey, DrawerId, PanelSlot};
 use crate::host::{BuildFrameCtx, BuiltScene, CapyCtx, CapyEventCtx, HostState, ZEN_FADE_DURATION_NS};
 use crate::inventory::WorkspaceInventory;
 use crate::overlays::{
-    build_canvas_overlay, build_popups_overlay, canvas_overlay_fingerprint, canvas_overlay_visible,
+    build_canvas_overlay, build_popups_overlay, canvas_overlay_visible,
     close_menu_in, handle_canvas_pointer, handle_popups_key, handle_popups_pointer,
-    is_active_menu_valid, popups_overlay_fingerprint, popups_overlay_visible,
+    is_active_menu_valid, popups_overlay_visible,
 };
 use crate::panel_ctx::PanelRenderOutput;
 use crate::panels::navigator::NavigatorOverviewSpec;
-use crate::panels::{AppIntent, BUILTIN_PANELS, PanelEvent};
+use crate::panels::{AppIntent, PanelEvent};
 use crate::property_nodes::{PropertyTarget, ScenePropertyNodes};
 use crate::targets::extract_scene_bindings;
 use crate::workspace::{self, GroupComponent, WorkspaceController};
@@ -62,6 +62,8 @@ impl CapyComponent {
     }
 }
 
+pub(crate) type BuildInputs<'a, 'frame> = ctk::BuildInputs<'a, 'frame, CapyComponent>;
+
 impl Component for CapyComponent {
     type Key = ComponentKey;
     type BuildCtx<'a> = CapyCtx<'a>;
@@ -80,6 +82,7 @@ impl Component for CapyComponent {
             Self::Panel(slot, p) => K::Panel(*slot, *p),
         }
     }
+    fn can_reuse(&self) -> bool { !matches!(self, Self::Header(header) if header.has_tab_drag()) }
     fn visible(&self, ctx: &CapyCtx<'_>) -> bool {
         match self {
             Self::Header(_) => true, Self::Bridges => workspace::bridges_visible(ctx),
@@ -94,36 +97,45 @@ impl Component for CapyComponent {
     fn translation(&self, ctx: &CapyCtx<'_>) -> [f32; 2] {
         match self {
             Self::Group(g) => g.translation(ctx),
+            Self::CollapsedColumn(id) => workspace::collapsed_column_translation(*id, ctx),
             Self::Bubble(b) => bubbles::bubble_translation(b.id, ctx),
             _ => [0.0, 0.0],
         }
     }
-    fn fingerprint(&self, ctx: &CapyCtx<'_>) -> u64 {
+    fn build(&mut self, inputs: &mut BuildInputs<'_, '_>, out: &mut crate::retained::CapyPaintCtx<'_>) {
+        #[cfg(test)]
+        crate::tests::record_mounted_build(self.key());
         match self {
-            Self::Header(h) => h.fingerprint(ctx), Self::Bridges => workspace::bridges_fingerprint(ctx),
-            Self::CollapsedColumn(id) => workspace::collapsed_column_fingerprint(*id, ctx),
-            Self::Group(g) => g.fingerprint(ctx), Self::Workspace => workspace::workspace_fingerprint(ctx),
-            Self::DropHint => workspace::drop_hint_fingerprint(ctx), Self::Drawer(d) => d.fingerprint(ctx),
-            Self::Bubble(b) => bubbles::bubble_fingerprint(b.id, ctx),
-            Self::Canvas => canvas_overlay_fingerprint(ctx),
-            Self::Popups => popups_overlay_fingerprint(ctx), Self::Panel(_, _) => 0,
+            Self::Bridges => workspace::build_bridges(inputs, out),
+            Self::DropHint => workspace::build_drop_hint(inputs, out),
+            Self::Header(h) => h.build(inputs, out),
+            Self::CollapsedColumn(id) => workspace::build_collapsed_column(*id, inputs, out),
+            Self::Group(g) => g.build(inputs.current_frame(), out),
+            Self::Workspace => workspace::build_workspace(inputs, out),
+            Self::Drawer(d) => d.build(inputs.current_frame(), out),
+            Self::Bubble(b) => b.build(inputs.current_frame(), out),
+            Self::Canvas => build_canvas_overlay(inputs, out),
+            Self::Popups => build_popups_overlay(inputs, out),
+            Self::Panel(_, _) => {}
         }
     }
-    fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx<'_>) {
+    #[cfg(debug_assertions)]
+    fn verify_cached(&self, inputs: &mut BuildInputs<'_, '_>, out: &mut crate::retained::CapyPaintCtx<'_>) -> bool {
         match self {
-            Self::Header(h) => h.build(ctx, out), Self::Bridges => workspace::build_bridges(ctx, out),
-            Self::CollapsedColumn(id) => workspace::build_collapsed_column(*id, ctx, out),
-            Self::Group(g) => g.build(ctx, out), Self::Workspace => workspace::build_workspace(ctx, out),
-            Self::DropHint => workspace::build_drop_hint(ctx, out), Self::Drawer(d) => d.build(ctx, out),
-            Self::Bubble(b) => b.build(ctx, out),
-            Self::Canvas => build_canvas_overlay(ctx, out),
-            Self::Popups => build_popups_overlay(ctx, out), Self::Panel(_, _) => {}
+            Self::Bridges => workspace::build_bridges(inputs, out),
+            Self::DropHint => workspace::build_drop_hint(inputs, out),
+            Self::Workspace => workspace::build_workspace(inputs, out),
+            Self::Header(header) => { header.paint(inputs, out); }
+            Self::CollapsedColumn(id) => workspace::build_collapsed_column(*id, inputs, out),
+            Self::Canvas => build_canvas_overlay(inputs, out),
+            Self::Popups => build_popups_overlay(inputs, out),
+            _ => return false,
         }
+        true
     }
     fn accessibility(&self, ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
         match self {
             Self::Canvas => a11y::canvas::emit(ctx, tree),
-            Self::Popups => a11y::popups::emit(ctx, tree),
             _ => {}
         }
     }
@@ -146,16 +158,13 @@ impl Component for CapyComponent {
                     action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,
                 }).unwrap_or_else(Update::ignored)
             }
-            (Self::CollapsedColumn(_), I::Pointer(ev, _)) => {
-                workspace::handle_collapsed_column_pointer(ctx.state(), down_hit, ev)
-            }
-            (Self::Group(g), I::Pointer(ev, _)) => g.handle_pointer(ctx.state(), down_hit, ev),
+            (Self::Group(g), I::Pointer(ev, _)) => g.handle_pointer(ctx.layout(), down_hit, ev),
             (Self::Workspace, I::Pointer(ev, _)) => {
-                WorkspaceController::handle_pointer_in(ctx.state_mut(), ev, down_hit)
+                { let layout = ctx.layout_arc(); WorkspaceController::handle_pointer_in(ctx.state_mut(), &layout, ev, down_hit) }
             }
-            (Self::Drawer(d), I::Pointer(ev, _)) => d.handle_pointer(ctx.state(), down_hit, ev),
+            (Self::Drawer(d), I::Pointer(ev, _)) => d.handle_pointer(ctx.layout(), down_hit, ev),
             (Self::Bubble(_), I::Pointer(ev, _)) => {
-                BubblesController::handle_pointer_in(ctx.state_mut(), ev, down_hit)
+                { let layout = ctx.layout_arc(); BubblesController::handle_pointer_in(ctx.state_mut(), &layout, ev, down_hit) }
             }
             (Self::Canvas, I::Pointer(ev, inter)) => handle_canvas_pointer(ctx, hit_target, ev, inter),
             (Self::Popups, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, ev),
@@ -169,12 +178,12 @@ impl Component for CapyComponent {
                 let Some(mount) = hit_target.map(|h| h.mount)
                     .or_else(|| ctx.state().panels.mount_for(*slot, *panel))
                 else { return Update::ignored() };
-                let part = |h: Option<LocalHit>| h.and_then(|x| ctx.state().parts.panel_for_mount(mount, x));
+                let part = |h: Option<LocalHit>| h.and_then(|x| ctx.parts().panel_for_mount(mount, x));
                 match input {
                     I::Pointer(ev, interaction) => {
                         let over = interaction.is_hovered();
                         let p = if ev.phase == PointerPhase::Up && over {
-                            hit_target.and_then(|h| ctx.state().parts.with_panel(h, |_, part| {
+                            hit_target.and_then(|h| ctx.parts().with_panel(h, |_, part| {
                                 part.is_button().then(|| part.clone())
                             }).flatten())
                         } else { part(down_hit) };
@@ -182,7 +191,7 @@ impl Component for CapyComponent {
                             v.event(PanelEvent::Pointer { event: ev, part: p.as_ref(), hit_rect, ctx: pc })
                         });
                         if !update.consumed && let Some(hit) = hit_target
-                            && ctx.state().parts.with_panel(hit, |_, part| part.is_button()) == Some(true)
+                            && ctx.parts().with_panel(hit, |_, part| part.is_button()) == Some(true)
                         {
                             update.merge(ctk::button_pointer_update(ev.phase, over, || {
                                 ctx.activate_panel_hit(hit).unwrap_or_else(Update::ignored)
@@ -246,18 +255,23 @@ pub(crate) fn update_snapshot(
     let reduced_motion = state.reduced_motion_override.unwrap_or(next.settings.reduced_motion);
     state.motion.set_reduced_motion(reduced_motion);
     components.set_reduced_motion(reduced_motion);
-    let snap_changed = state.generations.update_from_snapshot(state.snapshot.as_deref(), &next);
-    if let Some(prev) = state.snapshot.as_deref() && !Arc::ptr_eq(&prev.layout, &next.layout) {
-        let (pl, nl) = (&prev.layout.workspace.layout, &next.layout.workspace.layout);
-        let custom = state.resolved.as_ref().into_iter().flat_map(|r| &r.groups)
-            .map(|g| g.active).filter(|p| matches!(p, Panel::CustomToolbar(_)));
-        for panel in BUILTIN_PANELS.iter().copied().chain(custom) {
-            state.panel_config_gens.advance_if(panel, pl.panel(panel).ok() != nl.panel(panel).ok());
-        }
-    }
+    let snap_changed = state.snapshot.as_ref().is_none_or(|prev| !Arc::ptr_eq(prev, &next));
 
-    let (ws_rec, ws_tx) = state.workspace.reconcile(next.acked_action_seq);
-    let bubble_tx = state.bubbles.reconcile(next.acked_action_seq);
+    let workspace_changed = state.snapshot.as_ref().is_some_and(|prev| prev.layout.workspace_id != next.layout.workspace_id);
+    if workspace_changed {
+        if let Some(previous) = state.resolved.take() {
+            for group in &previous.groups { state.glass.remove(GlassSurfaceId::Group(group.id)); }
+            for column in &previous.collapsed { state.glass.remove(GlassSurfaceId::CollapsedColumn(column.id)); }
+        }
+        for id in state.workspace.animating_surfaces() { state.shell.glass.remove(id); }
+        state.workspace = WorkspaceController::new();
+        for id in state.open_drawers.drain(..) { state.shell.glass.remove(GlassSurfaceId::Drawer(id)); }
+        for (id, _) in state.drawer_transitions.drain() { state.shell.glass.remove(GlassSurfaceId::Drawer(id)); }
+        state.shell.epochs.bump_glass();
+    }
+    let ws_rec = state.workspace.reconcile(next.acked_action_seq);
+    state.bubbles.sync_homing(state.snapshot.as_deref(), &next, now_ns, reduced_motion);
+    let bubble_reconciled = state.bubbles.reconcile(next.acked_action_seq);
     state.bubbles.retain_stamp_previews(&next);
     let prev_rename = state.panels.inline_rename_focus_node();
     let preferred_rename_mount = components.focused_owner()
@@ -272,41 +286,28 @@ pub(crate) fn update_snapshot(
             components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID));
         }
     }
-    let reconciled = ws_rec || bubble_tx.is_some();
-    for tx in ws_tx.into_iter().chain(bubble_tx) { state.motion.clear_local_offset(tx); }
-    if reconciled && state.settle_moving_glass() { state.generations.bump_glass(); }
+    let reconciled = ws_rec || bubble_reconciled;
+    if reconciled && state.settle_moving_glass() { state.shell.epochs.bump_glass(); }
 
     let zen_now = next.layout.workspace.zen_mode;
+    let target = if zen_now { 0.0 } else { 1.0 };
     if had_snapshot && zen_now != state.last_zen_mode {
-        let fade = Transition::new(
-            AnimProp::Opacity, CAPY_METRICS.motion.ease_out, Duration::from_nanos(ZEN_FADE_DURATION_NS),
-        );
-        let (from, to) = if zen_now { (1.0, 0.0) } else { (0.0, 1.0) };
-        let zen_id = state.zen_effect_id;
-        state.shell.motion.start(Animation::tween(
-            AnimTarget::Effect(zen_id), fade, [from, 0.0], [to, 0.0], now_ns,
-        ));
-        for idx in 0..32u32 { state.shell.glass.mark_moving(GlassSurfaceId::HeaderBar(idx)); }
-        state.generations.bump_glass();
-    }
+        let fade = Transition::new(AnimProp::Opacity, CAPY_METRICS.motion.ease_out, Duration::from_nanos(ZEN_FADE_DURATION_NS));
+        let was_fading = !state.zen_fade.is_empty();
+        state.zen_fade.start((), state.zen_opacity, target, fade, now_ns, reduced_motion);
+        if !state.zen_fade.is_empty() {
+            for idx in 0..32u32 { state.shell.glass.mark_moving(GlassSurfaceId::HeaderBar(idx)); }
+            state.shell.epochs.bump_glass();
+        } else if was_fading {
+            for idx in 0..32u32 {
+                if state.glass.mark_settled(GlassSurfaceId::HeaderBar(idx)) { state.shell.epochs.bump_glass(); }
+            }
+        }
+    } else if !had_snapshot { state.zen_opacity = target; }
+    if reduced_motion { state.zen_opacity = target; }
     state.last_zen_mode = zen_now;
 
     sync_drawer_transitions(state, &next, now_ns);
-
-    for p in next.bubble_placements.iter() {
-        if let Some(tx) = state.property_nodes.transform(&PropertyTarget::Bubble(p.id)) && p.homing {
-            let prev = state.snapshot.as_ref()
-                .and_then(|s| s.bubble_placements.iter().find(|x| x.id == p.id))
-                .map_or(p.center, |x| x.center);
-            let anim = Animation::spring(
-                AnimTarget::Transform(tx), AnimProp::Translation, BUBBLE_SPRING, prev, p.center, now_ns,
-            );
-            if state.motion.retarget(anim) {
-                state.glass.mark_moving(GlassSurfaceId::Bubble(p.id));
-                state.generations.bump_glass();
-            }
-        }
-    }
 
     let search = next.command_search.as_ref().as_ref();
     let param_key = search.and_then(|s| s.parameter.as_ref()).map(|p| p.id.as_str());
@@ -339,7 +340,6 @@ pub(crate) fn build_scene_inner(
 ) -> BuiltScene {
     let (viewport, scale) = ([viewport[0].max(1.0), viewport[1].max(1.0)], scale.max(0.5));
     (state.last_viewport, state.last_scale) = (viewport, scale);
-    state.popups.set_viewport(Rect::new(0.0, 0.0, viewport[0], viewport[1]));
     let chrome = state.window_chrome.chrome();
     let window_control_states = state.window_control_states(components);
     let mut assembly =
@@ -349,10 +349,22 @@ pub(crate) fn build_scene_inner(
 
     let snapshot = state.snapshot.clone();
     let (mut motion_settled, snapshot_missing) = (false, snapshot.is_none());
-    let zen = snapshot.as_ref().is_some_and(|s| s.layout.workspace.zen_mode);
-    let zen_opacity = if zen { 0.0 } else { 1.0 };
+    let zen_target = if snapshot.as_ref().is_some_and(|s| s.layout.workspace.zen_mode) { 0.0 } else { 1.0 };
+    let zen_was_animating = !state.zen_fade.is_empty();
+    let reduced = state.motion.reduced_motion();
+    if reduced { state.zen_fade.clear(); }
+    state.zen_fade.step(now_ns);
+    let zen_opacity = state.zen_fade.sample(&(), zen_target, now_ns);
+    state.zen_opacity = zen_opacity;
+    let zen_hidden = zen_opacity == 0.0;
+    let zen_fading = !state.zen_fade.is_empty();
+    if zen_was_animating && !zen_fading {
+        for idx in 0..32u32 {
+            if state.glass.mark_settled(GlassSurfaceId::HeaderBar(idx)) { state.shell.epochs.bump_glass(); }
+        }
+        motion_settled = true;
+    }
     let zen_effect = assembly.effects.push(Some(EffectId::ROOT), zen_opacity);
-    state.zen_effect_id = zen_effect;
     damage.begin_frame();
 
     let (dark, colors_fp) = (theme.palette.dark, theme.colors_fingerprint());
@@ -361,27 +373,30 @@ pub(crate) fn build_scene_inner(
     let (mut header_geom, mut resolved_owned, mut optimistic_sdr) = (None, None, None);
 
     let scene_keys = if let Some(snap) = snapshot.as_ref() {
+        let old_motion: Vec<_> = state.bubbles.motion_ids().collect();
+        state.bubbles.step_layout_motion(snap, now_ns, reduced);
+        let new_motion: Vec<_> = state.bubbles.motion_ids().collect();
+        for id in &new_motion {
+            if state.glass.mark_moving(GlassSurfaceId::Bubble(*id)) { state.shell.epochs.bump_glass(); }
+        }
+        for id in old_motion.into_iter().filter(|id| !new_motion.contains(id)) {
+            if state.glass.mark_settled(GlassSurfaceId::Bubble(id)) { state.shell.epochs.bump_glass(); }
+            motion_settled = true;
+        }
         header_geom = Some(resolve_header_geometry_with_order(
             snap, viewport[0], chrome, &theme.metrics, Some(&state.system_status), state.window_control_order,
         ));
-        let mut resolved = opt_layout.as_ref().map_or_else(
-            || snap.layout_input.resolve(viewport).with_panel_bridges(),
-            |l| {
-                LayoutResolveInput::from(l.clone())
-                    .with_phone(snap.layout.phone.clone())
-                    .resolve(viewport)
-                    .with_panel_bridges()
-            },
-        );
+        let effective = opt_layout.as_ref().unwrap_or(&**snap.layout_input);
+        let mut resolved = snap.layout_input.with_layout(effective).resolve(viewport);
         let previous_motion: Vec<_> = state.workspace.animating_surfaces().collect();
-        state.workspace.interpolate_layout(state.resolved.as_ref(), &mut resolved, now_ns, state.motion.reduced_motion(), snap.acked_action_seq);
+        state.workspace.interpolate_layout(state.resolved.as_deref(), &mut resolved, effective, now_ns, reduced, snap.acked_action_seq);
+        resolved = resolved.with_panel_bridges();
         let current_motion: Vec<_> = state.workspace.animating_surfaces().collect();
         for id in current_motion {
-            if state.shell.glass.mark_moving(id) { state.generations.bump_glass(); }
+            if state.shell.glass.mark_moving(id) { state.shell.epochs.bump_glass(); }
         }
         for id in previous_motion.into_iter().filter(|id| !state.workspace.surface_animating(*id)) {
-            let rev = state.shell.next_chrome_rev();
-            if state.shell.glass.mark_settled(id, rev) { state.generations.bump_glass(); }
+            if state.shell.glass.mark_settled(id) { state.shell.epochs.bump_glass(); }
         }
         state.panel_vectors.resolve(&mut resolved, scale);
         if let Some(inv) = inventory.as_deref_mut() {
@@ -390,10 +405,6 @@ pub(crate) fn build_scene_inner(
         }
         motion_settled |= settle_drawer_transitions(state, now_ns);
         state.shell.settle_elapsed_motion(now_ns, |_| None);
-        for group in &resolved.groups {
-            let prev = state.resolved.as_ref().and_then(|r| r.groups.iter().find(|g| g.id == group.id));
-            state.group_gens.advance_if(group.id, prev != Some(group));
-        }
         state.workspace.retain_tabs(|id| resolved.groups.iter().any(|g| g.id == id && g.tabs_visible)
             || all_drawers(snap).any(|d| d.tabs.as_ref().is_some_and(|t| t.group == id)));
         let keys = scene_component_keys(state, snap, &resolved);
@@ -411,7 +422,7 @@ pub(crate) fn build_scene_inner(
     };
     state.apply_capture_transition(unmount_tr, None, &mut unmount_out);
     state.apply_update(components, unmount_upd, &mut unmount_out);
-    state.parts.retain_live(components.mounts());
+    state.parts_builder.retain_live(components.mounts());
     let prev_rename = state.panels.inline_rename_focus_node();
     let preferred_rename_mount = components.focused_owner()
         .and_then(|key| components.mounts().get(&key));
@@ -430,14 +441,14 @@ pub(crate) fn build_scene_inner(
     if state.popups.is_opener_stale(components.mounts()) {
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
-    if unmount_out.glass_changed { state.generations.bump_glass(); }
+    if unmount_out.glass_changed { state.shell.epochs.bump_glass(); }
 
-    let effective_layout = snapshot.as_deref().map(|s| opt_layout.as_ref().unwrap_or(&s.layout.workspace.layout));
+    let effective_layout = snapshot.as_deref().map(|s| opt_layout.as_ref().unwrap_or(&**s.layout_input));
     let mut splice = assembly.splice_target();
     let frame = BuildFrameCtx {
         snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_ref(),
-        header_geometry: header_geom.as_ref(), theme, colors_fp, dark, chrome, window_control_states,
-        zen_effect, optimistic_sdr, viewport, scale, want_inventory: inventory.is_some(),
+        header_geometry: header_geom.as_ref(), theme, chrome, window_control_states,
+        zen_effect, zen_hidden, zen_fading, optimistic_sdr, viewport, scale, want_inventory: inventory.is_some(),
         show_scrollbars: state.show_scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
     };
     components.build_scene_with_time(
@@ -488,6 +499,7 @@ pub(crate) fn build_scene_inner(
         damage.record_subtree(comp.key(), subtree, tr, &CAPY_METRICS.elevation, CAPY_METRICS.dirty_expand_pad);
     });
 
+    state.parts = state.parts_builder.snapshot();
     extract_scene_bindings(&assembly.hits, &state.parts, &mut property_nodes);
     state.panels.sync_rename_box();
     if let Some(snap) = snapshot.as_deref() {
@@ -506,15 +518,11 @@ pub(crate) fn build_scene_inner(
             );
         }
         state.panels.shared.desired_waveform_key = output.waveform_request.as_ref().map(|source| source.revision);
-        state.workspace.sync_drag_transform(resolved_owned.as_ref(), &property_nodes);
-        for (target, &tx) in &property_nodes.transforms {
-            if let PropertyTarget::Bubble(id) = *target { state.bubbles.sync_drag_transform(id, tx); }
-        }
         for (&key, b) in &property_nodes.scrolls {
             state.panels.on_scroll_built(key, *b);
             state.motion.rebind_scroll_fling(key, b.scroll_id, b.transform_id, b.max_scroll_y);
         }
-        (state.header_geometry, state.resolved) = (header_geom, resolved_owned);
+        (state.header_geometry, state.resolved) = (header_geom, resolved_owned.map(Arc::new));
     }
     let property_nodes = Arc::new(property_nodes);
     state.property_nodes = Arc::clone(&property_nodes);
@@ -527,7 +535,8 @@ pub(crate) fn build_scene_inner(
         viewport, chrome.outer_corner_radius, surface_hash, force_full, now_ns, damage, &state.motion,
     );
     scene.hit_regions.1 = output.toolbar_transient;
-    state.hits = hits;
+    state.hits = Arc::new(hits);
+    state.layout = Arc::new(crate::host::LayoutTree::from_state(state, opt_layout));
     components.reconcile_long_press_target(&state.hits);
     let pruned_upd = components.drain_pruned_focus(&mut CapyEventCtx::new(
         state, &[], components.focused_node(), now_ns,
@@ -539,19 +548,12 @@ pub(crate) fn build_scene_inner(
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
     let (mut actions, mut effects) = (Vec::new(), Vec::new());
-    let card_measure_key = state.generations.stamp(crate::retained::CHROME_DEP_THEME | crate::retained::CHROME_DEP_LOCALIZATION
-        | crate::retained::panel_deps_mask(crate::panels::panel_deps(Panel::Layers).union(crate::panels::panel_deps(Panel::Properties))));
-    if let Some(action) = state.bubbles.measure_card(snapshot.as_deref(), card_measure_key, &theme.metrics) { actions.push(action); }
-    let bar_measure_key = state.generations.stamp_with(
-        crate::retained::CHROME_DEP_CANVAS_BAR | crate::retained::CHROME_DEP_THEME, snapshot.is_some());
-    if bar_measure_key != state.canvas_bar_measure_key {
-        let measure = snapshot.as_deref().and_then(|snap| snap.canvas_bar.as_ref().as_ref()
-            .map(|bar| layer_ui_kit::components::header::canvas_bar_measure(bar, &theme)));
-        if measure != state.last_canvas_bar_measure {
-            if let Some(measure) = &measure { actions.push(layer_ui::UiAction::MeasureCanvasBar { measure: measure.clone() }); }
-            state.last_canvas_bar_measure = measure;
-        }
-        state.canvas_bar_measure_key = bar_measure_key;
+    if let Some(action) = state.bubbles.measure_card(snapshot.as_deref(), &theme.metrics) { actions.push(action); }
+    let measure = snapshot.as_deref().and_then(|snap| snap.canvas_bar.as_ref().as_ref()
+        .map(|bar| layer_ui_kit::components::header::canvas_bar_measure(bar, &theme)));
+    if measure != state.last_canvas_bar_measure {
+        if let Some(measure) = &measure { actions.push(layer_ui::UiAction::MeasureCanvasBar { measure: measure.clone() }); }
+        state.last_canvas_bar_measure = measure;
     }
     for op in unmount_out.ops {
         match op {
@@ -564,12 +566,12 @@ pub(crate) fn build_scene_inner(
         requested_filter_previews, waveform_request, navigator_overviews, .. } = output;
     BuiltScene {
         scene, still_backdrops,
-        need_full_cache: state.glass.need_full_cache() || state.motion.is_active() || state.workspace.has_size_transition() || !state.drawer_transitions.is_empty(),
+        need_full_cache: state.glass.need_full_cache() || state.motion.is_active() || state.bubbles.has_layout_motion() || !state.zen_fade.is_empty() || state.workspace.has_size_transition() || !state.drawer_transitions.is_empty(),
         need_subsurface_sync: state.glass.need_embedded_sync(state.canvas_camera_moving),
         motion: state.motion.clone(), zen_effect, requested_thumbnails, requested_brush_swatches,
         waveform_request, requested_toolbar_stamp, requested_filter_previews, navigator_overviews,
         property_nodes, a11y_changed: motion_settled || unmount_out.a11y_changed,
-        animating: components.has_active_transitions() || state.workspace.has_size_transition() || !state.drawer_transitions.is_empty() || components.iter().any(CapyComponent::has_active_slide), actions, effects,
+        animating: components.has_active_transitions() || state.bubbles.has_layout_motion() || !state.zen_fade.is_empty() || state.workspace.has_size_transition() || !state.drawer_transitions.is_empty() || components.iter().any(CapyComponent::has_active_slide), actions, effects,
     }
 }
 
@@ -580,7 +582,7 @@ pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
 fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayout) -> Vec<ComponentKey> {
     let mut keys = vec![ComponentKey::Header, ComponentKey::Bridges];
     keys.extend(res.collapsed.iter().map(|c| ComponentKey::CollapsedColumn(c.id)));
-    let ordered = state.workspace.ordered_group_ids(res, snap.workspace_update.drag.as_ref());
+    let ordered = state.workspace.ordered_group_ids(res, state.workspace.drag_presentation(snap));
     keys.extend(ordered.map(ComponentKey::Group));
     keys.extend([ComponentKey::Workspace, ComponentKey::DropHint]);
     let drawers = all_drawers(snap);

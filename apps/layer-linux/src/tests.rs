@@ -8948,11 +8948,15 @@ fn native_panel_slider_input() {
         w.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 });
         let panel = w.panel_widget(Panel::ToolSettings);
         let size = named::<crate::number_control::NumberControl>(&panel, "tool-setting-size");
-        let opacity = named::<crate::number_control::NumberControl>(&panel, "tool-setting-opacity");
+        let flow = named::<crate::number_control::NumberControl>(&panel, "tool-setting-flow");
         until(|| size.is_mapped() && size.width() > 0, "panel slider allocated");
         pump(150);
-        let defaults = [size.value(), opacity.value()];
-        let scale = descendant::<gtk::Scale>(&size).unwrap();
+        let defaults = [size.value(), flow.value()];
+        let mut tracks = widgets(size.upcast_ref())
+            .filter_map(|widget| widget.downcast::<gtk::Scale>().ok())
+            .filter(|track| track.is_mapped() && track.width() > 0 && track.height() > 0);
+        let scale = tracks.next().expect("mounted brush-size track");
+        assert!(tracks.next().is_none(), "ambiguous mounted brush-size track");
         let title = find_css(size.upcast_ref(), "number-title").unwrap().downcast::<gtk::Label>().unwrap();
         let bar = scale.compute_bounds(&size).unwrap();
         let text = title.compute_bounds(&size).unwrap();
@@ -8966,7 +8970,6 @@ fn native_panel_slider_input() {
         let value = find_css(size.upcast_ref(), "number-value").unwrap().compute_bounds(&size).unwrap();
         assert_eq!(size.width() as f32 - value.x() - value.width(), 0.);
         assert_eq!(value.y() + value.height(), bar.y() + bar.height(), "the readout aligns with the slider's bottom");
-        let flow = named::<crate::number_control::NumberControl>(&panel, "tool-setting-flow");
         assert_eq!(flow.compute_bounds(&panel).unwrap().y() - size.compute_bounds(&panel).unwrap().y() - size.height() as f32, 4.);
         assert!(find_css(size.upcast_ref(), "number-step").is_none());
         for device in ["mouse", "touch", "pen"] {
@@ -9031,7 +9034,7 @@ fn native_panel_slider_input() {
             assert_eq!(size.value().fract(), 0., "large sizes snap to whole pixels on the slider");
             assert!(!descendant::<gtk::Entry>(&size).unwrap().is_mapped(), "slider drag keeps the value editor closed");
         }
-        for (field, default) in [(&size, defaults[0]), (&opacity, defaults[1])] {
+        for (field, default) in [(&size, defaults[0]), (&flow, defaults[1])] {
             edit_number(field, if field == &size { "123.5" } else { "35.5%" });
             assert!((field.value() - if field == &size { 123.5 } else { 0.355 }).abs() < 0.00001,
                 "text editing preserves fractional values independently of slider snapping");

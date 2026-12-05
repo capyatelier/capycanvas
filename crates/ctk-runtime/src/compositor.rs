@@ -2,13 +2,13 @@ use crate::bucket::BucketedExtent;
 use crate::pacing::next_latch_slot;
 use crate::platform::{BackdropSource, CompositorPlatform, GpuBackendFactory, LoopWaker, PopupAck};
 use crate::state::{
-    CompMsg, PendingFrameMeta, PendingPopupFeedback, PopupFrameSample, PopupSlot, SharedState,
-    SharedTelemetry, TextureKey, TexturePoolSpec, UiMsg,
+    CanvasPair, CompMsg, PendingFrameMeta, PendingPopupFeedback, PopupFrameSample, PopupSlot, SharedState,
+    SharedTelemetry, SurfaceConfigure, TextureKey, TexturePoolSpec, UiMsg,
 };
-use crate::ui::{CtkApp, ResizeFallback};
+use crate::ui::CtkApp;
 use ctk::CompositorMotionState;
 use ctk_render::{BackdropBinding, CompositorDriver, PassTarget, SurfaceColorSpace, UiRenderer};
-use ctk_scene::{DamageTracker, PixelRect, Rect, SceneTransaction, TransformId};
+use ctk_scene::{DamageTracker, PixelRect, Rect, SceneTransaction};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
@@ -28,12 +28,6 @@ impl PendingSceneDamage {
     fn mark_full(&mut self) {
         self.full_redraw = true;
         self.dirty_rects.clear();
-    }
-
-    fn add_rect(&mut self, rect: Rect) {
-        if !self.full_redraw && !rect.is_empty() {
-            self.dirty_rects.push(rect);
-        }
     }
 
     fn merge_scene(&mut self, scene: &SceneTransaction) {
@@ -64,12 +58,12 @@ impl PendingSceneDamage {
 }
 
 #[derive(Default)]
-struct LocalTransformOrder {
-    last_seq: HashMap<TransformId, u64>,
+struct ScrollInputOrder {
+    last_seq: HashMap<ctk_scene::ScrollId, u64>,
 }
 
-impl LocalTransformOrder {
-    fn accept(&mut self, id: TransformId, input_seq: u64) -> bool {
+impl ScrollInputOrder {
+    fn accept(&mut self, id: ctk_scene::ScrollId, input_seq: u64) -> bool {
         if input_seq == 0 {
             return true;
         }
@@ -81,12 +75,40 @@ impl LocalTransformOrder {
         true
     }
 
-    fn clear(&mut self, id: TransformId) {
-        self.last_seq.remove(&id);
-    }
-
     fn clear_all(&mut self) {
         self.last_seq.clear();
+    }
+}
+
+#[derive(Default)]
+struct MainConfigureTracker {
+    pending: Option<SurfaceConfigure>,
+    presented: Option<SurfaceConfigure>,
+}
+
+impl MainConfigureTracker {
+    fn receive(&mut self, mut next: SurfaceConfigure) -> bool {
+        if self.pending.or(self.presented).is_some_and(|c| c.generation >= next.generation) { return false; }
+        if next.serial == 0 {
+            next.serial = self.pending.map_or(0, |c| c.serial);
+        }
+        self.pending = Some(next);
+        true
+    }
+
+    fn ready(&self, generation: u64, scene: Option<&SceneTransaction>) -> Option<SurfaceConfigure> {
+        let cfg = self.pending.or(self.presented)?;
+        let list = &scene?.display_list;
+        (cfg.generation == generation
+            && (list.viewport.width - cfg.logical_size[0].max(1) as f32).abs() < 0.5
+            && (list.viewport.height - cfg.logical_size[1].max(1) as f32).abs() < 0.5
+            && (list.scale - cfg.scale.max(0.5) as f32).abs() < 0.01).then_some(cfg)
+    }
+
+    fn presented(&mut self, cfg: SurfaceConfigure) {
+        if self.pending.is_some_and(|c| c.generation == cfg.generation) { self.pending = None; }
+        else if let Some(pending) = &mut self.pending && pending.serial == cfg.serial { pending.serial = 0; }
+        self.presented = Some(cfg);
     }
 }
 
@@ -705,7 +727,6 @@ pub(crate) fn spawn_compositor_thread<App: CtkApp>(
     shared: Arc<SharedState<App::Snapshot>>,
     ui_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
     rx: mpsc::Receiver<CompMsg>,
-    resize_fallback: ResizeFallback<App::Snapshot>,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("ctk-comp".into())
@@ -718,7 +739,6 @@ pub(crate) fn spawn_compositor_thread<App: CtkApp>(
                 shared,
                 ui_tx,
                 rx,
-                resize_fallback,
             ) {
                 eprintln!("ctk-comp error: {err}");
             }
@@ -769,7 +789,6 @@ fn run_compositor<App: CtkApp>(
     shared: Arc<SharedState<App::Snapshot>>,
     ui_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
     rx: mpsc::Receiver<CompMsg>,
-    mut resize_fallback: ResizeFallback<App::Snapshot>,
 ) -> Result<(), String> {
     let instance = gpu_factory.create_instance();
     let (gpu, mut main_target, format, alpha_mode, present_mode) =
@@ -823,17 +842,15 @@ fn run_compositor<App: CtkApp>(
         PooledPopupState::new(&instance, &adapter, platform.as_ref(), PopupSlot::Tooltip)?;
 
     let mut current_extent: Option<BucketedExtent> = None;
-    let mut latest_scene: Option<Arc<SceneTransaction>> = None;
-    let mut latest_hit_regions: Option<Arc<ctk_scene::HitTestRegions>> = None;
+    let mut latest_frame: Option<Arc<crate::state::Frame>> = None;
     let mut frame_scene: Option<SceneTransaction> = None;
     let mut current_scene_seq = 0u64;
     let mut last_presented_scene_seq = 0u64;
-    let mut fallback_scene_active = false;
     let mut motion = CompositorMotionState::new();
-    let mut transform_order = LocalTransformOrder::default();
+    let mut scroll_order = ScrollInputOrder::default();
     let mut was_animating = false;
     let mut animating = false;
-    let mut pending_configure: Option<(u32, [u32; 2], f64, bool, u64)> = None;
+    let mut configure = MainConfigureTracker::default();
     let mut dirty = false;
     let mut scene_replaced = false;
     let mut latest_scene_presented = true;
@@ -852,38 +869,29 @@ fn run_compositor<App: CtkApp>(
         let mut parent_commit_only = false;
 
         let mut process = |msg: CompMsg| match msg {
-            CompMsg::Configure {
-                serial,
-                logical_size,
-                scale,
-                resizing,
-                input_ns,
-            } => {
-                pending_configure = Some((serial, logical_size, scale, resizing, input_ns));
-                dirty = true;
-                dirty_input_ns = dirty_input_ns.max(input_ns);
+            CompMsg::Configure(cfg) => {
+                if configure.receive(cfg) {
+                    dirty = true;
+                    dirty_input_ns = dirty_input_ns.max(cfg.input_ns);
+                }
             }
             CompMsg::Scene {
-                scene_seq,
-                scene,
-                hit_regions,
+                frame,
                 motion: next_motion,
                 animating: next_animating,
                 input_ns,
                 ui_build_ns,
             } => {
                 if !latest_scene_presented
-                    && let Some(prev) = latest_scene.as_deref()
+                    && let Some(prev) = latest_frame.as_ref().map(|frame| &frame.scene)
                 {
                     pending_damage.merge_scene(prev);
                 }
-                latest_scene = Some(scene);
-                latest_hit_regions = Some(hit_regions);
                 latest_scene_presented = false;
-                current_scene_seq = scene_seq;
-                fallback_scene_active = false;
-                motion.clear_all_local_offsets();
-                transform_order.clear_all();
+                current_scene_seq = frame.scene_seq;
+                latest_frame = Some(frame);
+                motion.clear_scroll_offsets();
+                scroll_order.clear_all();
                 motion.last_bounds.clear();
                 motion.sync_from(&next_motion);
                 animating = next_animating;
@@ -892,31 +900,11 @@ fn run_compositor<App: CtkApp>(
                 dirty_input_ns = dirty_input_ns.max(input_ns);
                 latest_ui_build_ns = latest_ui_build_ns.saturating_add(ui_build_ns);
             }
-            CompMsg::LocalTransform {
-                scene_seq,
-                id,
-                offset,
-                input_ns,
-                input_seq,
-            } => {
-                if !fallback_scene_active
-                    && (scene_seq == 0 || scene_seq == current_scene_seq)
-                    && transform_order.accept(id, input_seq)
-                {
-                    motion.set_local_offset(id, offset);
+            CompMsg::ScrollTo { scene_seq, id, offset_y, input_ns, input_seq } => {
+                if scene_seq == current_scene_seq && scroll_order.accept(id, input_seq) {
+                    motion.set_scroll_offset(id, offset_y);
                     dirty = true;
                     dirty_input_ns = dirty_input_ns.max(input_ns);
-                }
-            }
-            CompMsg::ClearLocalTransform { scene_seq, id } => {
-                if !fallback_scene_active && (scene_seq == 0 || scene_seq == current_scene_seq) {
-                    motion.clear_local_offset(id);
-                    transform_order.clear(id);
-                    if let Some(prev_bounds) = motion.last_bounds.remove(&id) {
-                        pending_damage.add_rect(prev_bounds);
-                    }
-                    dirty = true;
-                    scene_replaced = true;
                 }
             }
             CompMsg::UploadTexture {
@@ -960,6 +948,7 @@ fn run_compositor<App: CtkApp>(
                     let _ = ui_tx.send(UiMsg::AnimationTick);
                 }
             }
+            CompMsg::CanvasReady => {},
             CompMsg::ParentCommitOnly => {
                 parent_commit_only = true;
             }
@@ -1056,11 +1045,24 @@ fn run_compositor<App: CtkApp>(
         let mut target_present_ns = 0u64;
         let mut wait_deadline_ns: Option<u64> = None;
 
-        let can_present_now = if !has_presented_once {
-            pending_configure.is_some()
-        } else if pending_configure.is_some() {
+        let live_geometry = shared.shell.layout.load().geometry_epoch;
+        let paired = shared.canvas_geometry.pending_pair();
+        let render_frame = paired.as_ref().map(|p| &p.frame).or(latest_frame.as_ref());
+        let rendering_earlier_pair = paired.as_ref().is_some_and(|p| latest_frame.as_ref().is_none_or(|latest| latest.scene_seq != p.frame.scene_seq));
+        let ready_configure = paired.as_ref().map(|pair| pair.configure).or_else(|| {
+            let frame = render_frame?;
+            configure.ready(frame.configure_generation, Some(&frame.scene)).filter(|cfg| {
+                cfg.generation == live_geometry && frame.canvas_epoch.geometry == cfg.generation
+            })
+        });
+        let canvas_requires_commit = render_frame.is_some_and(|frame| shared.canvas_geometry.requires_commit(frame.canvas_epoch));
+        let slot_open = if ready_configure.is_none() {
+            false
+        } else if !has_presented_once {
+            configure.pending.is_some()
+        } else if configure.pending.is_some() {
             true
-        } else if dirty || motion.is_active() {
+        } else if dirty || motion.is_active() || canvas_requires_commit {
             if let Some(period_ns) = shared.compositor.ui_clock.refresh() {
                 let lead_ns = shared.compositor.ui_latch.lock().unwrap().effective_lead(period_ns);
                 if let Some((slot_present, latch_at)) = next_latch_slot(
@@ -1080,40 +1082,43 @@ fn run_compositor<App: CtkApp>(
                         false
                     }
                 } else {
-                    dirty && !frame_callback_inflight
+                    (dirty || canvas_requires_commit) && !frame_callback_inflight
                 }
             } else {
-                dirty && !frame_callback_inflight
+                (dirty || canvas_requires_commit) && !frame_callback_inflight
             }
         } else {
             false
         };
 
-        if !can_present_now {
-            if parent_commit_only && has_presented_once {
-                platform.commit_main_only();
+        if slot_open && paired.is_none() && let (Some(frame), Some(cfg)) = (render_frame, ready_configure) {
+            shared.canvas_geometry.offer_frame(CanvasPair {
+                frame: Arc::clone(frame), configure: cfg,
+                input_ns: dirty_input_ns, ui_build_ns: latest_ui_build_ns,
+            });
+        }
+        let ready = ready_configure.filter(|_| slot_open && render_frame.is_some_and(|frame| {
+            shared.canvas_geometry.can_commit(frame.canvas_epoch)
+        }));
+        let Some(cfg) = ready else {
+            if parent_commit_only && has_presented_once && configure.pending.is_none() {
+                shared.canvas_geometry.commit_parent_only(|| platform.commit_main_only());
             }
             waker.wait_until(wait_deadline_ns);
             continue;
-        }
+        };
 
         let frame_start_ns = shared.now_ns();
         let cpu_before = thread_cpu_ms();
-
-        let (logical_size, scale, configure_serial, force_full, is_resizing) =
-            if let Some((serial, sz, sc, resizing, cfg_input)) = pending_configure.take() {
-                dirty_input_ns = dirty_input_ns.max(cfg_input);
-                let size_changed = current_extent.is_none_or(|prev| {
-                    prev.logical != sz
-                        || prev.physical != BucketedExtent::from_logical(sz, sc).physical
-                });
-                (sz, sc, Some(serial), size_changed, resizing)
-            } else if let Some(ext) = current_extent {
-                let layout = shared.shell.layout.load();
-                (ext.logical, layout.scale, None, false, false)
-            } else {
-                continue;
-            };
+        let logical_size = cfg.logical_size;
+        let scale = cfg.scale;
+        let configuring = configure.presented.is_none_or(|prev| prev.generation != cfg.generation);
+        let configure_serial = configuring.then_some(if configure.presented.is_some_and(|prev| prev.serial == cfg.serial) { 0 } else { cfg.serial });
+        let force_full = configuring && configure.presented.is_none_or(|prev| {
+            prev.logical_size != logical_size || prev.scale.to_bits() != scale.to_bits()
+        });
+        let is_resizing = cfg.resizing;
+        if configure.pending.is_some() { dirty_input_ns = dirty_input_ns.max(cfg.input_ns); }
 
         let extent = BucketedExtent::from_logical_sticky(
             logical_size,
@@ -1135,6 +1140,7 @@ fn run_compositor<App: CtkApp>(
         };
         if needs_reconfig {
             main_target.configure(&device, &make_config());
+            current_extent = Some(extent);
             driver.damage.clear();
             pending_damage.mark_full();
             shared
@@ -1146,45 +1152,21 @@ fn run_compositor<App: CtkApp>(
             pending_damage.mark_full();
         }
 
-        let scene_matches = latest_scene.as_ref().is_some_and(|s| {
-            (s.display_list.viewport.width - extent.logical[0] as f32).abs() < 0.5
-                && (s.display_list.viewport.height - extent.logical[1] as f32).abs() < 0.5
-                && (s.display_list.scale - scale as f32).abs() < 0.01
-        });
-        if !scene_matches {
-            let snap_guard = shared.model.snapshot.load_full();
-            let fallback_start = std::time::Instant::now();
-            let chrome = shared.shell.layout.load().window_chrome();
-            let mut scene = resize_fallback(
-                extent.logical,
-                scale,
-                chrome,
-                (*snap_guard).clone(),
-                frame_start_ns,
-            );
-            latest_ui_build_ns = latest_ui_build_ns.saturating_add(
-                fallback_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-            );
-            scene.full_redraw = true;
-            pending_damage.mark_full();
-            let fb_hits = Arc::new(std::mem::take(&mut scene.hit_regions));
-            latest_scene = Some(Arc::new(scene));
-            latest_hit_regions = Some(fb_hits);
-            latest_scene_presented = false;
-            fallback_scene_active = true;
-            motion.clear_all_local_offsets();
-            transform_order.clear_all();
-            motion.last_bounds.clear();
-            scene_replaced = true;
-        }
-
-        let Some(base_scene) = latest_scene.as_deref() else {
+        let Some(base_scene) = render_frame.map(|frame| &frame.scene) else {
             continue;
         };
 
         let animations_active_before = motion.is_active();
-        let motion_active_before = animations_active_before || !motion.local_offsets.is_empty();
-        let active_scene: &SceneTransaction = if motion_active_before || !pending_damage.is_empty() {
+        let motion_active_before = animations_active_before || motion.has_scroll_offsets();
+        let active_scene: &SceneTransaction = if rendering_earlier_pair {
+            let working = match frame_scene.as_mut() {
+                Some(existing) => { existing.copy_from(base_scene); existing }
+                None => frame_scene.insert(base_scene.clone()),
+            };
+            working.full_redraw = true;
+            working.dirty_rects.clear();
+            working
+        } else if motion_active_before || !pending_damage.is_empty() {
             let working = match frame_scene.as_mut() {
                 Some(existing) => {
                     existing.copy_from(base_scene);
@@ -1227,7 +1209,8 @@ fn run_compositor<App: CtkApp>(
             base_scene
         };
 
-        if !scene_needs_present(
+        let canvas_epoch = render_frame.expect("ready frame").canvas_epoch;
+        if !shared.canvas_geometry.requires_commit(canvas_epoch) && !scene_needs_present(
             has_presented_once,
             needs_reconfig,
             force_full,
@@ -1238,19 +1221,15 @@ fn run_compositor<App: CtkApp>(
             &driver.damage,
         ) {
             if parent_commit_only {
-                platform.commit_main_only();
+                shared.canvas_geometry.commit_parent_only(|| platform.commit_main_only());
             }
             dirty = false;
             scene_replaced = false;
             latest_scene_presented = true;
-            let presented_seq = if fallback_scene_active { 0 } else { current_scene_seq };
-            if (fallback_scene_active || presented_seq != last_presented_scene_seq)
-                && let Some(regions) = latest_hit_regions.as_ref()
-            {
-                shared
-                    .ui
-                    .publish_presented_hits_arc(presented_seq, Arc::clone(regions));
-                last_presented_scene_seq = presented_seq;
+            if let Some(frame) = render_frame && frame.scene_seq != last_presented_scene_seq {
+                shared.ui.present_frame(frame);
+                last_presented_scene_seq = frame.scene_seq;
+                let _ = ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
             }
             pending_damage.clear();
             dirty_input_ns = 0;
@@ -1258,14 +1237,17 @@ fn run_compositor<App: CtkApp>(
             continue;
         }
 
-        let Some(frame) = main_target.acquire(&device, make_config, || {
-            driver.damage.clear();
-            pending_damage.mark_full();
-            shared
-                .telemetry
-                .swapchain_reconfigures
-                .fetch_add(1, Ordering::AcqRel);
-        }) else {
+        if paired.is_none() && cfg.generation != shared.shell.layout.load().geometry_epoch { continue; }
+        let gate = &shared.canvas_geometry;
+        let Some((commit, frame)) = gate.acquire_frame_for_pair(canvas_epoch, paired.as_ref(), || {
+            main_target.acquire(&device, make_config, || {
+                driver.damage.clear();
+                pending_damage.mark_full();
+                shared.telemetry.swapchain_reconfigures.fetch_add(1, Ordering::AcqRel);
+            })
+        }) else { continue };
+        let Some(frame) = frame else {
+            drop(commit);
             if let Some(backoff) = failed_acquire_backoff(
                 submitted_slot_ns,
                 &mut last_submitted_present_ns,
@@ -1335,72 +1317,76 @@ fn run_compositor<App: CtkApp>(
                 .collect()
         };
 
-        platform.set_main_viewport(extent.viewport_source(), extent.viewport_destination());
-        if let Some(serial) = configure_serial {
-            platform.ack_main_configure(serial, extent.logical);
-        }
+        commit.present(|| {
+            platform.set_main_viewport(extent.viewport_source(), extent.viewport_destination());
+            if let Some(serial) = configure_serial {
+                platform.ack_main_configure(serial, extent.logical);
+            }
 
-        platform.request_main_frame_callback();
-        frame_callback_inflight = true;
+            platform.request_main_frame_callback();
+            frame_callback_inflight = true;
 
-        let frame_end_ns = shared.now_ns();
-        let cpu_after = thread_cpu_ms();
-        shared
-            .compositor
-            .ui_latch
-            .lock()
-            .unwrap()
-            .observe_render_duration(frame_end_ns.saturating_sub(frame_start_ns));
-        let meta = PendingFrameMeta {
-            frame_start_ns,
-            frame_end_ns,
-            newest_input_ns: dirty_input_ns,
-            ui_build_ns: latest_ui_build_ns,
-            target_present_ns,
-            logical_size: extent.logical,
-            cpu_prepare_ns: profile.cpu_prepare_ns,
-            cpu_encode_ns: profile.cpu_encode_ns,
-            cpu_submit_ns: profile.cpu_submit_ns,
-            gpu_pass_ns: profile.gpu_pass_ns,
-            alloc_count: profile.alloc_count,
-            swapchain_reconfigured: needs_reconfig,
-            thread_cpu_ms: (cpu_after - cpu_before).max(0.0),
-        };
-        register_main_presentation_feedback(&shared.telemetry, platform.as_ref(), meta);
+            let frame_end_ns = shared.now_ns();
+            let cpu_after = thread_cpu_ms();
+            shared
+                .compositor
+                .ui_latch
+                .lock()
+                .unwrap()
+                .observe_render_duration(frame_end_ns.saturating_sub(frame_start_ns));
+            let meta = PendingFrameMeta {
+                frame_start_ns,
+                frame_end_ns,
+                newest_input_ns: paired.as_ref().filter(|_| rendering_earlier_pair).map_or(dirty_input_ns, |p| p.input_ns),
+                ui_build_ns: paired.as_ref().filter(|_| rendering_earlier_pair).map_or(latest_ui_build_ns, |p| p.ui_build_ns),
+                target_present_ns,
+                logical_size: extent.logical,
+                cpu_prepare_ns: profile.cpu_prepare_ns,
+                cpu_encode_ns: profile.cpu_encode_ns,
+                cpu_submit_ns: profile.cpu_submit_ns,
+                gpu_pass_ns: profile.gpu_pass_ns,
+                alloc_count: profile.alloc_count,
+                swapchain_reconfigured: needs_reconfig,
+                thread_cpu_ms: (cpu_after - cpu_before).max(0.0),
+            };
+            register_main_presentation_feedback(&shared.telemetry, platform.as_ref(), meta);
 
-        platform.flush();
+            platform.flush_before_main_present();
 
-        drop(target_view);
-        frame.present(
-            &device,
-            &queue,
-            platform.as_ref(),
-            None,
-            extent.physical,
-            &present_damage,
-        );
-        platform.flush();
+            drop(target_view);
+            frame.present(
+                &device,
+                &queue,
+                platform.as_ref(),
+                None,
+                extent.physical,
+                &present_damage,
+            );
+            platform.finish_main_viewport(extent.viewport_source(), extent.viewport_destination());
+            platform.flush_main_commit();
+        });
 
         if submitted_slot_ns != 0 {
             last_submitted_present_ns = submitted_slot_ns;
         }
         current_extent = Some(extent);
         has_presented_once = true;
-        dirty = false;
-        scene_replaced = false;
-        latest_scene_presented = true;
-        let presented_seq = if fallback_scene_active { 0 } else { current_scene_seq };
-        if (fallback_scene_active || presented_seq != last_presented_scene_seq)
-            && let Some(regions) = latest_hit_regions.as_ref()
-        {
-            shared
-                .ui
-                .publish_presented_hits_arc(presented_seq, Arc::clone(regions));
-            last_presented_scene_seq = presented_seq;
+        configure.presented(cfg);
+        if let Some(frame) = render_frame && frame.scene_seq != last_presented_scene_seq {
+            shared.ui.present_frame(frame);
+            last_presented_scene_seq = frame.scene_seq;
+            let _ = ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
         }
-        pending_damage.clear();
-        dirty_input_ns = 0;
-        latest_ui_build_ns = 0;
+        dirty = rendering_earlier_pair;
+        scene_replaced = rendering_earlier_pair;
+        latest_scene_presented = !rendering_earlier_pair;
+        if rendering_earlier_pair {
+            pending_damage.mark_full();
+        } else {
+            pending_damage.clear();
+            dirty_input_ns = 0;
+            latest_ui_build_ns = 0;
+        }
         shared.telemetry.ui_presents.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -1496,6 +1482,75 @@ fn register_popup_presentation_feedback(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn main_configure_requires_latest_live_geometry_and_keeps_serial_until_present() {
+        let mut tracker = MainConfigureTracker::default();
+        let cfg = |generation, serial, logical_size, scale| SurfaceConfigure {
+            generation, serial, logical_size, scale, resizing: true, input_ns: generation,
+            chrome: ctk::WindowChromeState::default(),
+        };
+        let scene = |w, h, scale| SceneTransaction::empty(ctk_scene::Size::new(w, h), scale);
+        let first = cfg(1, 100, [640, 480], 1.0);
+        assert!(tracker.receive(first));
+        assert!(tracker.ready(0, Some(&scene(640.0, 480.0, 1.0))).is_none());
+        assert!(tracker.ready(1, Some(&scene(400.0, 300.0, 1.0))).is_none());
+        assert_eq!(tracker.ready(1, Some(&scene(640.0, 480.0, 1.0))), Some(first));
+        let second = cfg(2, 101, [640, 480], 1.0);
+        assert!(tracker.receive(second));
+        assert!(!tracker.receive(first));
+        assert!(tracker.ready(1, Some(&scene(640.0, 480.0, 1.0))).is_none());
+        assert!(tracker.receive(cfg(3, 0, [640, 480], 2.0)));
+        assert!(tracker.ready(3, Some(&scene(640.0, 480.0, 1.0))).is_none());
+        let wanted = cfg(3, 101, [640, 480], 2.0);
+        let live = scene(640.0, 480.0, 2.0);
+        assert_eq!(tracker.ready(3, Some(&live)), Some(wanted));
+        assert_eq!(tracker.pending, Some(wanted), "acquire failure must not consume configure");
+        assert_eq!(tracker.ready(3, Some(&live)), Some(wanted));
+        tracker.presented(wanted);
+        assert!(tracker.pending.is_none());
+        assert_eq!(tracker.ready(3, Some(&live)), Some(wanted));
+        assert!(tracker.receive(cfg(4, 0, [640, 480], 1.0)));
+        assert_eq!(tracker.pending.unwrap().serial, 0, "never ack an already presented serial twice");
+    }
+
+    #[test]
+    fn native_configure_and_chrome_advance_only_after_canvas_submission() {
+        use crate::state::{CanvasEpoch, CanvasGeometryGate};
+        let gate = CanvasGeometryGate::default();
+        let mut tracker = MainConfigureTracker::default();
+        let old = CanvasEpoch { geometry: 1, chrome: 1 };
+        let next = CanvasEpoch { geometry: 2, chrome: 2 };
+        gate.register_owner(10);
+        gate.request_geometry(1, [640, 480]);
+        gate.request_chrome(1);
+        assert!(gate.publish_canvas_epoch(10, old, [640, 480], || Ok(true)).unwrap());
+        assert!(gate.commit_frame(old, || {}));
+        gate.set_active(10, true);
+        let cfg = SurfaceConfigure {
+            generation: 2, serial: 101, logical_size: [640, 480], scale: 2.0,
+            resizing: true, input_ns: 1, chrome: ctk::WindowChromeState::default(),
+        };
+        tracker.receive(cfg);
+        gate.request_geometry(2, cfg.physical_extent());
+        gate.request_chrome(2);
+        let scene = SceneTransaction::empty(ctk_scene::Size::new(640.0, 480.0), 2.0);
+        assert_eq!(tracker.ready(2, Some(&scene)), Some(cfg));
+        assert!(!gate.can_commit(next));
+        assert_eq!(tracker.pending, Some(cfg));
+        let frame = crate::state::offer_test_pair(&gate, next, cfg, 2);
+        assert!(!gate.publish_canvas_epoch(10, CanvasEpoch { geometry: 2, chrome: 1 }, cfg.physical_extent(), || panic!("old theme")).unwrap());
+        assert!(!gate.publish_canvas_epoch(10, next, cfg.physical_extent(), || Ok(false)).unwrap());
+        assert!(!gate.can_commit(next));
+        assert!(gate.publish_canvas_epoch(10, next, cfg.physical_extent(), || Err("native child publication failed".into())).is_err());
+        assert!(!gate.can_commit(next));
+        assert!(gate.publish_canvas_epoch(10, next, cfg.physical_extent(), || Ok(true)).unwrap());
+        assert!(gate.can_commit(next));
+        let pair = gate.pending_pair().unwrap();
+        assert!(Arc::ptr_eq(&pair.frame, &frame));
+        assert!(gate.commit_frame_for_pair(next, Some(&pair), || tracker.presented(cfg)));
+        assert!(tracker.pending.is_none());
+    }
+
     use super::*;
     use crate::pacing::{INITIAL_LATCH_LEAD_NS, PresentationClock, TestPresentationClock, UiLatchPacer};
 
@@ -1521,15 +1576,14 @@ mod tests {
     }
 
     #[test]
-    fn local_transform_order_rejects_stale_ui_override_after_newer_shell_update() {
-        let mut order = LocalTransformOrder::default();
-        let mut t = ctk_scene::TransformTree::new();
-        let tx = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    fn scroll_order_rejects_stale_ui_scroll_after_newer_shell_input() {
+        let mut order = ScrollInputOrder::default();
+        let tx = crate::state::push_test_scroll(&mut ctk_scene::ScrollTree::new(), ctk_scene::TransformId::ROOT);
         assert!(order.accept(tx, 10));
         assert!(!order.accept(tx, 8));
         assert!(order.accept(tx, 10));
         assert!(order.accept(tx, 11));
-        order.clear(tx);
+        order.clear_all();
         assert!(order.accept(tx, 1));
     }
 
@@ -1817,7 +1871,7 @@ mod tests {
         clip_moved.clips.push(ctk_scene::ClipNode {
             rect: Rect::new(0.0, 0.0, 100.0, 100.0),
             radii: ctk_scene::Radii::ZERO,
-            transform: TransformId::ROOT,
+            transform: ctk_scene::TransformId::ROOT,
             parent: None,
         });
         assert!(scene_needs_present(true, false, false, false, false, false, &clip_moved, &damage));

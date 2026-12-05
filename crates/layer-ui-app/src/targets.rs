@@ -11,11 +11,11 @@ use crate::{
     SliderId, bubbles::BubblePart, drawers::DrawerPart, header::{HeaderPart, window_control_labels},
     hit::{ComponentKey, SceneHits, TargetQuery}, host::HostState, overlays::OverlayPart,
     panel_ctx::scroll_keys, panels::{PanelPart, PanelPartKey, toolbar::toolbar_tile_tooltip},
-    property_nodes::{PropertyTarget, ScenePropertyNodes, SliderTransformBinding},
+    property_nodes::{ScenePropertyNodes, SliderTransformBinding},
     workspace::WorkspacePart,
 };
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum MountedParts {
     Header(PartTable<HeaderPart>), Workspace(PartTable<WorkspacePart>),
     Drawer(PartTable<DrawerPart>), Bubble(PartTable<BubblePart>),
@@ -23,7 +23,7 @@ enum MountedParts {
     Panel(Panel, MountedPanelParts),
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct MountedPanelParts {
     pub hits: PartTable<PanelPart, PanelPartKey>,
     pub a11y: HashMap<NodeId, A11yBinding>,
@@ -32,19 +32,18 @@ pub(crate) struct MountedPanelParts {
 macro_rules! part_slot {
     ($take:ident, $put:ident, $var:ident, $ty:ty) => {
         pub(crate) fn $take(&self, m: MountId) -> PartTable<$ty> {
-            match self.by_mount.borrow_mut().remove(&m).and_then(|arc| Arc::try_unwrap(arc).ok()) {
+            match self.take_unique(m) {
                 Some(MountedParts::$var(mut t)) => { t.clear(); t }
                 _ => PartTable::new(),
             }
         }
         pub(crate) fn $put(&self, m: MountId, t: PartTable<$ty>) {
-            self.by_mount.borrow_mut().insert(m, Arc::new(MountedParts::$var(t)));
+            self.publish(m, MountedParts::$var(t));
         }
     };
     ($take:ident, $put:ident, $get:ident, $var:ident, $ty:ty, $op:ident) => {
-        part_slot!($take, $put, $var, $ty);
         pub(crate) fn $get(&self, hit: LocalHit) -> Option<$ty> {
-            match self.by_mount.borrow().get(&hit.mount)?.as_ref() {
+            match self.by_mount.get(&hit.mount)?.as_ref() {
                 MountedParts::$var(t) => t.resolve_hit(hit).$op(),
                 _ => None,
             }
@@ -53,45 +52,69 @@ macro_rules! part_slot {
 }
 
 #[derive(Clone, Default)]
-pub struct ScenePartTables {
-    by_mount: RefCell<HashMap<MountId, Arc<MountedParts>>>,
+pub(crate) struct ScenePartBuilder {
+    by_mount: RefCell<Arc<HashMap<MountId, Arc<MountedParts>>>>,
 }
 
-impl ScenePartTables {
-    pub fn new() -> Self { Self::default() }
-    pub(crate) fn retain_live(&self, mounts: &MountRegistry<ComponentKey>) {
-        self.by_mount.borrow_mut().retain(|&m, _| mounts.is_live(m));
-    }
-    #[cfg(test)]
-    pub(crate) fn mount_parts_ptr(&self, m: MountId) -> Option<usize> {
-        self.by_mount.borrow().get(&m).map(|arc| Arc::as_ptr(arc) as usize)
-    }
-    #[cfg(test)]
-    pub(crate) fn popups_len(&self) -> usize {
-        self.by_mount.borrow().values().find_map(|p| match p.as_ref() {
-            MountedParts::Popups(t) => Some(t.len()),
-            _ => None,
-        }).unwrap_or(0)
+impl ScenePartBuilder {
+    pub(crate) fn new() -> Self { Self::default() }
+    pub(crate) fn snapshot(&self) -> ScenePartTables { ScenePartTables { by_mount: self.by_mount.borrow().clone() } }
+
+    fn take_unique(&self, m: MountId) -> Option<MountedParts> {
+        let mut map = self.by_mount.borrow_mut();
+        let entries = Arc::get_mut(&mut map)?;
+        if Arc::strong_count(entries.get(&m)?) != 1 { return None; }
+        Arc::try_unwrap(entries.remove(&m)?).ok()
     }
 
-    part_slot!(take_header, put_header, header, Header, HeaderPart, cloned);
+    fn publish(&self, m: MountId, next: MountedParts) {
+        let mut map = self.by_mount.borrow_mut();
+        if map.get(&m).is_some_and(|old| old.as_ref() == &next) { return; }
+        Arc::make_mut(&mut map).insert(m, Arc::new(next));
+    }
+    pub(crate) fn retain_live(&self, mounts: &MountRegistry<ComponentKey>) {
+        let mut map = self.by_mount.borrow_mut();
+        if map.keys().any(|&m| !mounts.is_live(m)) { Arc::make_mut(&mut map).retain(|&m, _| mounts.is_live(m)); }
+    }
+    pub(crate) fn put_header(&self, m: MountId, t: PartTable<HeaderPart>) { self.publish(m, MountedParts::Header(t)); }
     part_slot!(take_workspace, put_workspace, Workspace, WorkspacePart);
-    part_slot!(take_drawer, put_drawer, drawer, Drawer, DrawerPart, copied);
-    part_slot!(take_bubble, put_bubble, bubble, Bubble, BubblePart, copied);
-    part_slot!(take_canvas, put_canvas, Canvas, OverlayPart);
-    part_slot!(take_popups, put_popups, Popups, OverlayPart);
+    part_slot!(take_drawer, put_drawer, Drawer, DrawerPart);
+    part_slot!(take_bubble, put_bubble, Bubble, BubblePart);
+    pub(crate) fn put_canvas(&self, m: MountId, t: PartTable<OverlayPart>) { self.publish(m, MountedParts::Canvas(t)); }
+    pub(crate) fn put_popups(&self, m: MountId, t: PartTable<OverlayPart>) { self.publish(m, MountedParts::Popups(t)); }
 
     pub(crate) fn take_panel(&self, m: MountId) -> MountedPanelParts {
-        match self.by_mount.borrow_mut().remove(&m).and_then(|arc| Arc::try_unwrap(arc).ok()) {
+        match self.take_unique(m) {
             Some(MountedParts::Panel(_, mut t)) => { t.hits.clear(); t.a11y.clear(); t }
             _ => MountedPanelParts::default(),
         }
     }
     pub(crate) fn put_panel(&self, m: MountId, p: Panel, t: MountedPanelParts) {
-        self.by_mount.borrow_mut().insert(m, Arc::new(MountedParts::Panel(p, t)));
+        self.publish(m, MountedParts::Panel(p, t));
     }
+}
+
+#[derive(Clone, Default)]
+pub struct ScenePartTables { by_mount: Arc<HashMap<MountId, Arc<MountedParts>>> }
+impl ScenePartTables {
+    pub fn new() -> Self { Self::default() }
+    part_slot!(take_header, put_header, header, Header, HeaderPart, cloned);
+    part_slot!(take_drawer, put_drawer, drawer, Drawer, DrawerPart, copied);
+    part_slot!(take_bubble, put_bubble, bubble, Bubble, BubblePart, copied);
+    #[cfg(test)]
+    pub(crate) fn mount_parts_ptr(&self, m: MountId) -> Option<usize> {
+        self.by_mount.get(&m).map(|arc| Arc::as_ptr(arc) as usize)
+    }
+    #[cfg(test)]
+    pub(crate) fn popups_len(&self) -> usize {
+        self.by_mount.values().find_map(|p| match p.as_ref() {
+            MountedParts::Popups(t) => Some(t.len()),
+            _ => None,
+        }).unwrap_or(0)
+    }
+
     pub(crate) fn workspace(&self, hit: LocalHit) -> Option<WorkspacePart> {
-        match self.by_mount.borrow().get(&hit.mount)?.as_ref() {
+        match self.by_mount.get(&hit.mount)?.as_ref() {
             MountedParts::Workspace(t) => t.resolve_hit(hit).copied(),
             MountedParts::Drawer(t) => match t.resolve_hit(hit)? {
                 DrawerPart::ColumnGrip { group, panel, transform_id } => {
@@ -111,20 +134,20 @@ impl ScenePartTables {
         }
     }
     pub(crate) fn with_header<R>(&self, hit: LocalHit, f: impl FnOnce(&HeaderPart) -> R) -> Option<R> {
-        let map = self.by_mount.borrow();
+        let map = &self.by_mount;
         match map.get(&hit.mount)?.as_ref() {
             MountedParts::Header(t) => Some(f(t.resolve_hit(hit)?)),
             _ => None,
         }
     }
     pub(crate) fn with_overlay<R>(&self, hit: LocalHit, f: impl FnOnce(&OverlayPart) -> R) -> Option<R> {
-        match self.by_mount.borrow().get(&hit.mount)?.as_ref() {
+        match self.by_mount.get(&hit.mount)?.as_ref() {
             MountedParts::Canvas(t) | MountedParts::Popups(t) => Some(f(t.resolve_hit(hit)?)),
             _ => None,
         }
     }
     pub(crate) fn with_panel<R>(&self, hit: LocalHit, f: impl FnOnce(Panel, &PanelPart) -> R) -> Option<R> {
-        let map = self.by_mount.borrow();
+        let map = &self.by_mount;
         match map.get(&hit.mount)?.as_ref() {
             MountedParts::Panel(p, t) => Some(f(*p, t.hits.resolve_hit(hit)?)),
             _ => None,
@@ -137,20 +160,20 @@ impl ScenePartTables {
         (hit.mount == mount).then(|| self.panel(hit).map(|(_, p)| p)).flatten()
     }
     pub(crate) fn a11y_binding(&self, mount: MountId, node: NodeId) -> Option<A11yBinding> {
-        match self.by_mount.borrow().get(&mount)?.as_ref() {
+        match self.by_mount.get(&mount)?.as_ref() {
             MountedParts::Panel(_, parts) => parts.a11y.get(&node).cloned(),
             _ => None,
         }
     }
     #[cfg(test)]
     pub(crate) fn a11y_len(&self, mount: MountId) -> usize {
-        match self.by_mount.borrow().get(&mount).map(Arc::as_ref) {
+        match self.by_mount.get(&mount).map(Arc::as_ref) {
             Some(MountedParts::Panel(_, parts)) => parts.a11y.len(),
             _ => 0,
         }
     }
     pub(crate) fn describe_hit(&self, hit: LocalHit) -> String {
-        let map = self.by_mount.borrow();
+        let map = &self.by_mount;
         let desc = match map.get(&hit.mount).map(Arc::as_ref) {
             Some(MountedParts::Header(t)) => t.resolve_hit(hit).map(|p| format!("{p:?}")),
             Some(MountedParts::Workspace(t)) => t.resolve_hit(hit).map(|p| format!("{p:?}")),
@@ -164,10 +187,10 @@ impl ScenePartTables {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum LayerA11yKind { Row, Visibility, Selection, Name, RenameInput }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum A11yBinding {
     Action(UiAction),
     ContextMenu(LocalHit),
@@ -221,9 +244,6 @@ pub(crate) fn extract_scene_bindings(
                 nodes.insert_slider((panel, id.clone()), SliderTransformBinding {
                     transform_id: *tx, track: track_offset.translate(rect.x, rect.y), vertical: *vertical,
                 });
-            }
-            PanelPart::LayerRow { id, tx, .. } => {
-                nodes.insert_transform(PropertyTarget::LayerRow(hit.mount, *id), *tx);
             }
             _ => {}
         });

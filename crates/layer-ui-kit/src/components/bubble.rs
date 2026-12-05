@@ -45,18 +45,14 @@ pub struct BubbleVisualState {
     pub history_halves: [Interaction; 2],
     pub lifted: bool,
     pub homing: bool,
-    pub apply_lift_scale: bool,
+    pub lift_scale: f32,
 }
 
 impl BubbleVisualState {
     pub fn scale(&self) -> f32 {
         if self.homing {
             BUBBLE_HOMING_SCALE
-        } else if self.lifted && self.apply_lift_scale {
-            BUBBLE_LIFTED_SCALE
-        } else {
-            1.0
-        }
+        } else { self.lift_scale }
     }
 
     pub fn alpha(&self, enabled: bool) -> f32 {
@@ -528,8 +524,8 @@ mod tests {
         type Target = u32;
         type Msg = ();
         fn key(&self) -> u8 { 0 }
-        fn fingerprint(&self, _: &()) -> u64 { 1 }
-        fn build(&mut self, _: &(), out: &mut PaintCtx<'_, u32, u8>) {
+
+        fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u32, u8>) {
             if let Some(f) = self.0.take() {
                 f(out);
             }
@@ -642,7 +638,7 @@ mod tests {
             history_halves: [Interaction::default(); 2],
             lifted: false,
             homing: false,
-            apply_lift_scale: true,
+            lift_scale: 1.0,
         };
         let (res, cmds) = capture([240.0, 240.0], |ctx| {
             paint_bubble(
@@ -697,7 +693,7 @@ mod tests {
             history_halves: [Interaction::default(); 2],
             lifted: false,
             homing: true,
-            apply_lift_scale: true,
+            lift_scale: 1.0,
         };
         let (homing_res, homing_cmds) = capture([240.0, 240.0], |ctx| {
             paint_bubble(
@@ -724,7 +720,7 @@ mod tests {
             history_halves: [Interaction::default(); 2],
             lifted: true,
             homing: false,
-            apply_lift_scale: true,
+            lift_scale: BUBBLE_LIFTED_SCALE,
         };
         let (lifted_res, lifted_cmds) = capture([240.0, 240.0], |ctx| {
             paint_bubble(

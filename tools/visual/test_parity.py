@@ -422,6 +422,52 @@ class StateAndConfigTests(unittest.TestCase):
 
 
 class A11yAndMetricTests(unittest.TestCase):
+    def test_atspi_address_must_belong_to_private_runtime(self):
+        runtime = Path("/mnt/localssd/parity-runtime")
+        for address in (
+            f"unix:path={runtime}/at-spi/bus",
+            f"unix:path={runtime}/at-spi/bus_0,guid=abcdef123456",
+        ):
+            self.assertTrue(parity_a11y.private_atspi_address(address, runtime))
+        for address in (
+            "unix:path=/run/user/1000/at-spi/bus",
+            f"unix:path={runtime}-other/at-spi/bus",
+            f"unix:path={runtime}/at-spi/../bus",
+            f"unix:path={runtime}/at-spi/bus;unix:path=/run/user/1000/at-spi/bus",
+            f"unix:path={runtime}/at-spi/bus,guid=abcd;unix:path=/run/user/1000/at-spi/bus",
+            f"unix:abstract={runtime}/at-spi/bus",
+        ):
+            self.assertFalse(parity_a11y.private_atspi_address(address, runtime))
+
+    def test_drawer_check_state_matches_native_menu_button_point(self):
+        nodes = [
+            dict(role="menu item", name="", window_bounds=[1221, 620, 205, 32],
+                 states=["showing", "visible", "checkable"]),
+            dict(role="menu item", name="", window_bounds=[1221, 665, 205, 32],
+                 states=["showing", "visible", "checkable", "checked"]),
+        ]
+        self.assertFalse(parity_a11y.select_node(nodes, "drawer-setting-off")["found"])
+        self.assertEqual(parity_a11y.select_node(nodes, "drawer-setting-off@1323.5,636")["bounds"],
+                         [1221, 620, 205, 32])
+        self.assertFalse(parity_a11y.select_node(nodes, "drawer-setting-on@1323.5,636")["found"])
+        self.assertTrue(parity_a11y.select_node(nodes, "drawer-setting-on@1323.5,681")["found"])
+        self.assertFalse(parity_a11y.select_node(nodes, "drawer-setting-off@nan,636")["found"])
+
+    def test_brush_scroller_locator_survives_scrolling_initial_preset_out_of_view(self):
+        def node(role, name, path, bounds, **extra):
+            return dict(role=role, name=name, path=path, window_bounds=bounds, states=["showing", "visible"], **extra)
+        nodes = [
+            node("panel", "", [0], [86, 48, 242, 278]),
+            node("button", "", [0, 0], [86, 48, 95, 36], description="Tool Set"),
+            node("label", "Tool Set", [0, 0, 0], [106, 53, 59, 18]),
+            node("scroll pane", "", [0, 1], [86, 84, 242, 242]),
+            node("label", "G-Pen", [0, 1, 0], [250, -35, 58, 26]),
+            node("panel", "Tool", [1], [86, 332, 242, 278]),
+            node("scroll pane", "", [1, 0], [86, 368, 242, 242]),
+        ]
+        self.assertFalse(parity_a11y.select_node(nodes, "panel:Tool Set/G-Pen")["found"])
+        self.assertEqual(parity_a11y.select_node(nodes, "brushes-list")["bounds"], [86, 84, 242, 242])
+
     def test_a11y_selectors_locate_chunk1_targets_on_both_hosts(self):
         for host in ("gtk", "gpu"):
             nodes_default = make_synthetic_a11y(host, "default")["nodes"]

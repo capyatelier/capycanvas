@@ -1,10 +1,9 @@
 use ctk::a11y::labeled_button;
-use ctk::widget::slider::slider_thumb_offset;
 use ctk::{
-    Effect, ImeCursorState, Interaction, PointerEvent,
+    ImeCursorState, Interaction, PointerEvent,
     PointerPhase, SliderCatalog, SliderGroup, Update, hash_key,
 };
-use ctk_scene::{CursorIcon, Radii, Rect, TransformId};
+use ctk_scene::{CursorIcon, Radii, Rect};
 use layer_core::{EffectValue, GradientDefinition};
 use layer_ui::{
     Axis, ColorSlot, ContactPhase, Localizer, MessageId, Panel, PanelScrollMeasurement, PhoneAction, ToolOption,
@@ -45,9 +44,6 @@ use crate::targets::A11yBinding;
 #[derive(Clone, Debug)]
 struct ActiveBrushTile {
     slider_id: SliderId,
-    tx: TransformId,
-    track: Rect,
-    vertical: bool,
     control: ToolbarControl,
     context: ToolbarContext,
 }
@@ -91,14 +87,14 @@ impl ToolbarPanel {
 
     pub(crate) fn has_brush_contact(&self) -> bool { self.active_brush_tile.is_some() }
 
-    pub(crate) fn invalidate_brush_context(&mut self) -> (bool, Option<TransformId>) {
-        let tx = self.active_brush_tile.take().map(|drag| drag.tx);
+    pub(crate) fn invalidate_brush_context(&mut self) -> bool {
+        let had_drag = self.active_brush_tile.take().is_some();
         let had_preview = self.brush_slider.shows_preview();
         self.brush_slider.cancel();
         let changed = self.sliders.discard_optimistic_where(|id| matches!(id, SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_)));
-        let changed = changed || had_preview || tx.is_some();
+        let changed = changed || had_preview || had_drag;
         if changed { self.bump_rev(); }
-        (changed, tx)
+        changed
     }
 
     pub(crate) fn dismiss_preview(&mut self) -> bool {
@@ -275,7 +271,6 @@ impl PanelModule for ToolbarPanel {
                 if let BrushSliderEvent::Cancelled { origin_value } = self.brush_slider.cancel() {
                     if let Some(active) = active {
                         u.merge(self.sliders.set_value(active.slider_id, origin_value, Some(0), Self::brush_contact(active.control, ContactPhase::Cancel)));
-                        u.push_effect(Effect::ClearOverride(active.tx));
                     }
                     u = u.with_release().with_rebuild();
                 }
@@ -415,7 +410,7 @@ impl ToolbarPanel {
     ) -> Option<Update<AppIntent>> {
         match event.phase {
             PointerPhase::Down => {
-                let Some(PanelPart::Slider { id, tx, track_offset, vertical, numeric, value }) = part else { return None };
+                let Some(PanelPart::Slider { id, track_offset, vertical, numeric, value, .. }) = part else { return None };
                 let (tile_id, control) = match id {
                     SliderId::ToolbarSize(t) => (*t, ToolbarControl::BrushSizeSlider),
                     SliderId::ToolbarStrength(t) => (*t, ToolbarControl::BrushStrengthSlider),
@@ -435,25 +430,21 @@ impl ToolbarPanel {
                     &bookmarks, loc,
                 );
                 self.preview_serial = self.preview_serial.wrapping_add(1);
-                self.active_brush_tile = Some(ActiveBrushTile { slider_id: id.clone(), tx: *tx, track, vertical: *vertical, control, context });
+                self.active_brush_tile = Some(ActiveBrushTile { slider_id: id.clone(), control, context });
                 self.bump_rev();
                 let mut out = Update::intent(Self::brush_contact(control, ContactPhase::Down)).with_capture().with_rebuild();
-                if let BrushSliderEvent::Updated { value, fill, .. } = change {
+                if let BrushSliderEvent::Updated { value, .. } = change {
                     let msg = AppIntent::Ui(Self::brush_action(control, context, value));
                     out.merge(self.sliders.set_value(id.clone(), value, None, msg));
-                    out.push_effect(Effect::OverrideTransform(*tx, slider_thumb_offset(track, *vertical, fill)));
                 }
                 Some(out)
             }
             PointerPhase::Move => {
                 let active = self.active_brush_tile.clone()?;
                 let mut upd = Update::consumed();
-                if let BrushSliderEvent::Updated { value, fill, .. } = self.brush_slider.move_pointer(event.pos, event.viewport) {
+                if let BrushSliderEvent::Updated { value, .. } = self.brush_slider.move_pointer(event.pos, event.viewport) {
                     let msg = AppIntent::Ui(Self::brush_action(active.control, active.context, value));
-                    let offset = slider_thumb_offset(active.track, active.vertical, fill);
-                    let mut set = self.sliders.set_value(active.slider_id, value, None, msg);
-                    set.push_effect(Effect::OverrideTransform(active.tx, offset));
-                    upd.merge(set);
+                    upd.merge(self.sliders.set_value(active.slider_id, value, None, msg));
                     self.bump_rev();
                 }
                 Some(upd)
@@ -464,9 +455,7 @@ impl ToolbarPanel {
                 let mut upd = Update::consumed().with_release().with_rebuild();
                 if let BrushSliderEvent::Updated { value, .. } = ev {
                     let msg = AppIntent::Ui(Self::brush_action(active.control, active.context, value));
-                    let mut set = self.sliders.set_value(active.slider_id, value, Some(ctx.alloc_action_seq()), msg);
-                    set.push_effect(Effect::ClearOverride(active.tx));
-                    upd.merge(set);
+                    upd.merge(self.sliders.set_value(active.slider_id, value, Some(ctx.alloc_action_seq()), msg));
                 }
                 upd.push_intent(Self::brush_contact(active.control, ContactPhase::Up));
                 self.bump_rev();
@@ -475,7 +464,7 @@ impl ToolbarPanel {
             PointerPhase::Cancel | PointerPhase::Leave => {
                 let active = self.active_brush_tile.take()?;
                 let ev = self.brush_slider.cancel();
-                let mut upd = Update::consumed().with_release().with_effect(Effect::ClearOverride(active.tx)).with_rebuild();
+                let mut upd = Update::consumed().with_release().with_rebuild();
                 if let BrushSliderEvent::Cancelled { origin_value } = ev {
                     let msg = Self::brush_contact(active.control, ContactPhase::Cancel);
                     upd.merge(self.sliders.set_value(active.slider_id, origin_value, Some(ctx.alloc_action_seq()), msg));
@@ -675,9 +664,10 @@ mod tests {
         let mut host = WorkspaceHost::with_platform(Platform::Gtk);
         host.update_snapshot(Arc::new(snap), 1);
         host.build_scene([1440.0, 900.0], 1.0, Some(true), 1);
-        let track = host.hits().iter().find_map(|(r, h)| host.parts().with_panel(*h, |_, part| {
+        let (slider_id, thumb, track, vertical, numeric) = host.hits().iter().find_map(|(r, h)| host.parts().with_panel(*h, |_, part| {
             match part {
-                PanelPart::Slider { id: SliderId::ToolbarSize(_), track_offset, .. } => Some(track_offset.translate(r.x, r.y)),
+                PanelPart::Slider { id: id @ SliderId::ToolbarSize(_), tx, track_offset, vertical, numeric, .. } =>
+                    Some((id.clone(), *tx, track_offset.translate(r.x, r.y), *vertical, numeric.clone())),
                 _ => None,
             }
         }).flatten()).expect("toolbar wedge");
@@ -687,7 +677,21 @@ mod tests {
         assert_eq!(session.state().brush.diameter, 32.0);
         let painted = host.build_scene([1440.0, 900.0], 1.0, Some(true), 101);
         assert!(painted.requested_toolbar_stamp);
-        host.set_toolbar_stamp(Some((77_777, 128, 128, 32.0, 1.0)));
+        let thumb_position = |frame: &crate::BuiltScene| frame.scene.transforms.get(thumb).unwrap().translation;
+        let fill = resolve_slider_fill_and_text(&numeric, 32.0).0;
+        assert_eq!(thumb_position(&painted), ctk::widget::slider::slider_thumb_offset(track, vertical, fill));
+        let move_pos = if vertical { [pos[0], pos[1] - track.height * 0.2] }
+            else { [pos[0] + track.width * 0.2, pos[1]] };
+        let movement = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, move_pos, [1440.0, 900.0], 101));
+        assert!(movement.needs_rebuild);
+        let value = host.optimistic_slider(&slider_id).unwrap();
+        assert!(value > 32.0);
+        let live = host.build_scene([1440.0, 900.0], 1.0, Some(true), 101);
+        assert_eq!(thumb_position(&live), ctk::widget::slider::slider_thumb_offset(track, vertical,
+            resolve_slider_fill_and_text(&numeric, value).0));
+        assert_ne!(thumb_position(&painted), thumb_position(&live));
+        for action in movement.actions() { session.dispatch(action).unwrap(); }
+        host.set_toolbar_stamp(Some((77_777, 128, 128, value, 1.0)));
         let painted = host.build_scene([1440.0, 900.0], 1.0, Some(true), 102);
         assert!(painted.scene.display_list.commands.iter().any(|cmd| matches!(
             cmd, ctk_scene::DrawCmd::Image { texture_id: 77_777, .. }

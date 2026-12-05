@@ -391,6 +391,7 @@ impl<M, A> PopupModel<M, A> {
 pub enum TooltipPhase<M, A> {
     Idle,
     Armed { text: String, anchor_rect: Rect, due_ns: u64 },
+    Browsing { until_ns: u64 },
     Visible(PopupModel<M, A>),
 }
 
@@ -524,7 +525,7 @@ impl<M, A> PopupStack<M, A> {
         self.menus.len()
     }
 
-    fn viewport(&self) -> Rect {
+    pub fn viewport(&self) -> Rect {
         self.last_viewport.unwrap_or(Rect::new(0.0, 0.0, 10_000.0, 10_000.0))
     }
 
@@ -556,13 +557,14 @@ impl<M, A> PopupStack<M, A> {
     pub fn tooltip(&self) -> Option<&PopupModel<M, A>> {
         match &self.tooltip {
             TooltipPhase::Visible(model) => Some(model),
-            TooltipPhase::Idle | TooltipPhase::Armed { .. } => None,
+            TooltipPhase::Idle | TooltipPhase::Armed { .. } | TooltipPhase::Browsing { .. } => None,
         }
     }
 
     pub fn next_timer_ns(&self) -> Option<u64> {
         match &self.tooltip {
             TooltipPhase::Armed { due_ns, .. } => Some(*due_ns),
+            TooltipPhase::Browsing { until_ns } => Some(*until_ns),
             TooltipPhase::Idle | TooltipPhase::Visible(_) => None,
         }
     }
@@ -822,80 +824,87 @@ impl<M, A> PopupStack<M, A> {
         true
     }
 
-    pub fn arm_tooltip(&mut self, text: String, anchor_rect: Rect, now_ns: u64) -> bool {
-        if !self.menus.is_empty() {
-            return self.close_tooltip();
+    pub fn reanchor_tooltip(&mut self, anchor_rect: Rect) -> bool {
+        match &mut self.tooltip {
+            TooltipPhase::Armed { anchor_rect: anchor, .. } => { *anchor = anchor_rect; false }
+            TooltipPhase::Visible(tip) if tip.anchor_rect != normalize_anchor(anchor_rect) => {
+                tip.anchor_rect = normalize_anchor(anchor_rect);
+                self.bump_content_rev();
+                true
+            }
+            _ => false,
         }
-        let same_visible = matches!(
-            &self.tooltip,
-            TooltipPhase::Visible(e)
-                if matches!(&e.kind, PopupKind::Tooltip { text: t } if t == &text)
-                    && (e.anchor_rect.x - anchor_rect.x).abs() < 1.0
-                    && (e.anchor_rect.y - anchor_rect.y).abs() < 1.0
-        );
-        if same_visible {
+    }
+
+    pub fn derive_tooltip(
+        &mut self, target: Option<(String, Rect)>, same_target: bool, style: &TooltipStyle, now_ns: u64,
+    ) -> bool {
+        if !self.menus.is_empty() { return self.close_tooltip(); }
+        let Some((text, anchor_rect)) = target else {
+            if matches!(self.tooltip, TooltipPhase::Visible(_)) {
+                self.tooltip = TooltipPhase::Browsing { until_ns: now_ns.saturating_add(TOOLTIP_DELAY_NS) };
+                self.bump_content_rev();
+                return true;
+            }
+            if !matches!(self.tooltip, TooltipPhase::Browsing { until_ns } if now_ns < until_ns) {
+                self.tooltip = TooltipPhase::Idle;
+            }
             return false;
-        }
-        let same_armed = matches!(
-            &self.tooltip,
-            TooltipPhase::Armed { text: t, anchor_rect: a, .. }
-                if t == &text
-                    && (a.x - anchor_rect.x).abs() < 1.0
-                    && (a.y - anchor_rect.y).abs() < 1.0
-        );
-        if same_armed {
-            return false;
-        }
-        let was_visible = matches!(self.tooltip, TooltipPhase::Visible(_));
-        self.tooltip = TooltipPhase::Armed {
-            text,
-            anchor_rect,
-            due_ns: now_ns.saturating_add(TOOLTIP_DELAY_NS),
         };
-        was_visible
+        match &mut self.tooltip {
+            TooltipPhase::Visible(_) => self.show_tooltip(text, anchor_rect, style, now_ns, same_target),
+            TooltipPhase::Browsing { until_ns } if now_ns < *until_ns =>
+                self.show_tooltip(text, anchor_rect, style, now_ns, false),
+            TooltipPhase::Armed { text: armed, anchor_rect: anchor, .. } if same_target => {
+                *armed = text;
+                *anchor = anchor_rect;
+                false
+            }
+            _ => {
+                self.tooltip = TooltipPhase::Armed {
+                    text, anchor_rect, due_ns: now_ns.saturating_add(TOOLTIP_DELAY_NS),
+                };
+                false
+            }
+        }
     }
 
     pub fn tick_tooltip(&mut self, now_ns: u64, style: &TooltipStyle) -> bool {
-        if !self.menus.is_empty() {
-            return self.close_tooltip();
+        if !self.menus.is_empty() { return self.close_tooltip(); }
+        if matches!(&self.tooltip, TooltipPhase::Browsing { until_ns } if now_ns >= *until_ns) {
+            self.tooltip = TooltipPhase::Idle;
+            return false;
         }
-        let ready = matches!(&self.tooltip, TooltipPhase::Armed { due_ns, .. } if now_ns >= *due_ns);
-        if !ready {
+        if !matches!(&self.tooltip, TooltipPhase::Armed { due_ns, .. } if now_ns >= *due_ns) {
             return false;
         }
         let TooltipPhase::Armed { text, anchor_rect, .. } =
-            std::mem::replace(&mut self.tooltip, TooltipPhase::Idle)
-        else {
-            return false;
-        };
-        let id = self.alloc_id();
-        self.tooltip = TooltipPhase::Visible(PopupModel::tooltip(id, text, anchor_rect, style, now_ns));
+            std::mem::replace(&mut self.tooltip, TooltipPhase::Idle) else { return false };
+        self.show_tooltip(text, anchor_rect, style, now_ns, false)
+    }
+
+    fn show_tooltip(
+        &mut self, text: String, anchor_rect: Rect, style: &TooltipStyle, input_ns: u64, same_target: bool,
+    ) -> bool {
+        let anchor_rect = normalize_anchor(anchor_rect);
+        let (id, opened_ns) = if let TooltipPhase::Visible(tip) = &mut self.tooltip {
+            if matches!(&tip.kind, PopupKind::Tooltip { text: t } if t == &text) {
+                if tip.anchor_rect == anchor_rect { return false; }
+                tip.anchor_rect = anchor_rect;
+                if !same_target { tip.opened_input_ns = input_ns; }
+                self.bump_content_rev();
+                return true;
+            }
+            (tip.id, if same_target { tip.opened_input_ns } else { input_ns })
+        } else { (self.alloc_id(), input_ns) };
+        self.tooltip = TooltipPhase::Visible(PopupModel::tooltip(id, text, anchor_rect, style, opened_ns));
         self.bump_content_rev();
         true
     }
 
-    pub fn open_tooltip(
-        &mut self,
-        text: String,
-        anchor_rect: Rect,
-        style: &TooltipStyle,
-        input_ns: u64,
-    ) -> bool {
-        if !self.menus.is_empty() {
-            return false;
-        }
-        let same_tip = self.tooltip().is_some_and(|e| {
-            matches!(&e.kind, PopupKind::Tooltip { text: t } if t == &text)
-                && (e.anchor_rect.x - anchor_rect.x).abs() < 1.0
-                && (e.anchor_rect.y - anchor_rect.y).abs() < 1.0
-        });
-        if same_tip {
-            return false;
-        }
-        let id = self.alloc_id();
-        self.tooltip = TooltipPhase::Visible(PopupModel::tooltip(id, text, anchor_rect, style, input_ns));
-        self.bump_content_rev();
-        true
+    pub fn open_tooltip(&mut self, text: String, anchor_rect: Rect, style: &TooltipStyle, input_ns: u64) -> bool {
+        if !self.menus.is_empty() { return false; }
+        self.show_tooltip(text, anchor_rect, style, input_ns, true)
     }
 
     pub fn close_menu(&mut self) -> bool {
@@ -1123,6 +1132,10 @@ impl PopupA11yIds {
         stack.visible_menus().find_map(|(level, popup)| self.item_index(popup, node).map(|i| (level, i)))
     }
 
+    pub fn contains_node<M, A>(self, stack: &PopupStack<M, A>, node: NodeId) -> bool {
+        self.menu_level(stack, node).is_some() || self.visible_item(stack, node).is_some()
+    }
+
     pub fn handle_action<M: Clone, A: Clone, Msg>(
         self, stack: &mut PopupStack<M, A>, node: NodeId, action: Action, map_action: impl FnOnce(A) -> Msg,
     ) -> Option<Update<Msg>> {
@@ -1266,13 +1279,47 @@ mod tests {
     use ctk_scene::TextMeasurer;
 
     #[test]
+    fn tooltip_anchor_motion_does_not_restart_the_same_tip() {
+        use crate::style::{DefaultClass, DefaultTheme, SurfaceTone, TooltipCatalog};
+        let style = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
+        let mut stack = PopupStack::<u64, u64>::new();
+        let a = Rect::new(10., 20., 30., 20.);
+        let b = a.translate(5., 0.);
+        stack.derive_tooltip(Some(("Brush".into(), a)), false, &style, 1);
+        let due = stack.next_timer_ns().unwrap();
+        stack.derive_tooltip(Some(("Brush".into(), b)), true, &style, 10);
+        assert_eq!(stack.next_timer_ns(), Some(due));
+        assert!(stack.tick_tooltip(due, &style));
+        let tip = stack.tooltip().unwrap();
+        let id = tip.id;
+        assert_eq!(tip.anchor_rect, b);
+        stack.derive_tooltip(Some(("Brush".into(), a)), true, &style, due + 1);
+        assert_eq!(stack.tooltip().map(|tip| (tip.id, tip.anchor_rect)), Some((id, a)));
+        let rev = stack.content_rev();
+        assert!(!stack.derive_tooltip(Some(("Brush".into(), a)), true, &style, due + 2));
+        assert_eq!(stack.content_rev(), rev);
+        assert!(stack.derive_tooltip(Some(("Eraser".into(), b)), false, &style, due + 3));
+        assert_eq!(stack.tooltip().unwrap().id, id);
+        assert!(stack.derive_tooltip(None, false, &style, due + 4));
+        assert!(stack.tooltip().is_none());
+        assert!(stack.derive_tooltip(Some(("Pen".into(), a)), false, &style, due + 5));
+        assert!(stack.tooltip().is_some());
+        assert!(stack.derive_tooltip(None, false, &style, due + 6));
+        let expiry = stack.next_timer_ns().unwrap();
+        assert!(!stack.tick_tooltip(expiry, &style));
+        assert!(stack.next_timer_ns().is_none());
+        assert!(!stack.derive_tooltip(Some(("Pen".into(), a)), false, &style, expiry + 1));
+        assert_eq!(stack.next_timer_ns(), Some(expiry + 1 + TOOLTIP_DELAY_NS));
+    }
+
+    #[test]
     fn popup_stack_arm_tooltip_waits_500ms_and_navigates_submenus() {
         let theme = DefaultTheme::dark();
         let menu_style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
         let tip_style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
         let mut stack: PopupStack<&str, u32> = PopupStack::new();
 
-        assert!(!stack.arm_tooltip("Tip".into(), Rect::new(10.0, 20.0, 30.0, 20.0), 1_000));
+        assert!(!stack.derive_tooltip(Some(("Tip".into(), Rect::new(10.0, 20.0, 30.0, 20.0))), false, &tip_style, 1_000));
         assert!(stack.tooltip().is_none());
         assert_eq!(stack.next_timer_ns(), Some(1_000 + TOOLTIP_DELAY_NS));
         assert!(!stack.tick_tooltip(1_000 + TOOLTIP_DELAY_NS - 1, &tip_style));

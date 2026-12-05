@@ -1,6 +1,6 @@
 use crate::state::PopupGesture;
 use crate::state::{
-    CompMsg, CompSender, DirectContact, GesturePhase, PopupSlot, PopupSurface, RuntimeCore,
+    CompMsg, CompSender, GesturePhase, PointerHoverSample, PopupSlot, PopupSurface, RuntimeCore,
     ShellUiMsg, ShellUiSender,
 };
 use ctk::{
@@ -97,10 +97,7 @@ pub enum RoutedContentEvent {
         rotation: f32,
     },
     Pen(PenSample),
-    ContentGeometry {
-        logical_size: [u32; 2],
-        scale: f64,
-    },
+    ContentGeometry { layout: Arc<crate::state::ShellLayout> },
     RequestClose,
 }
 
@@ -297,6 +294,11 @@ impl InputRouter {
         }
     }
 
+    fn remember_hover(&self, pos: [f32; 2], source: PointerSource, modifiers: KeyModifiers) {
+        self.shared.shell.remember_hover(pos.iter().all(|v| v.is_finite())
+            .then_some(PointerHoverSample { pos, source, modifiers }));
+    }
+
     pub fn capture_pen_for_ui(&mut self, tool_id: u64) {
         self.pen_captures
             .insert(tool_id, (self.pointer_logical, CaptureTarget::Ui));
@@ -370,7 +372,6 @@ impl InputRouter {
             .collect();
         for &slot in &ui_touch_slots {
             if let Some((contact_id, pos, _)) = self.touch_contacts.remove(&slot) {
-                self.clear_direct_gesture(Some(DirectContact::Touch(contact_id)));
                 let input_seq = self.shared.shell.alloc_input_seq();
                 self.ui_tx.send(ShellUiMsg::Touch {
                     id: contact_id,
@@ -427,41 +428,6 @@ impl InputRouter {
             .store(input_ns, Ordering::Release);
     }
 
-    fn forward_direct_gesture(
-        &self,
-        contact: DirectContact,
-        pos: [f32; 2],
-        input_ns: u64,
-        input_seq: u64,
-    ) {
-        let guard = self.shared.ui.direct_gesture.load();
-        if let Some(gesture) = guard.as_ref()
-            && let Some((ids, offset)) = gesture.evaluate(contact, pos)
-        {
-            for &id in ids {
-                let _ = self.comp_tx.send(CompMsg::LocalTransform {
-                    scene_seq: gesture.scene_seq,
-                    id,
-                    offset,
-                    input_ns,
-                    input_seq,
-                });
-            }
-        }
-    }
-
-    fn clear_direct_gesture(&self, contact: Option<DirectContact>) {
-        let guard = self.shared.ui.direct_gesture.load();
-        let matches = match (guard.as_ref(), contact) {
-            (Some(_), None) => true,
-            (Some(g), Some(c)) => g.contact == c,
-            (None, _) => false,
-        };
-        if matches {
-            self.shared.ui.direct_gesture.store(Arc::new(None));
-        }
-    }
-
     fn dismiss_popup(&mut self, slot: PopupSlot, emit: &mut impl FnMut(RouterAction)) {
         let Some(generation) = self.popup_generation(slot) else {
             return;
@@ -484,20 +450,6 @@ impl InputRouter {
     ) {
         self.note_ui_input(input_ns);
         let input_seq = self.shared.shell.alloc_input_seq();
-        let contact = match source {
-            PointerSource::Mouse { .. } => DirectContact::Pointer,
-            PointerSource::Touch { id } => DirectContact::Touch(id),
-            PointerSource::Pen { tool_id } => DirectContact::Pen(tool_id),
-        };
-        match phase {
-            PointerPhase::Move => {
-                self.forward_direct_gesture(contact, position_logical, input_ns, input_seq);
-            }
-            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => {
-                self.clear_direct_gesture(Some(contact));
-            }
-            PointerPhase::Down => {}
-        }
         self.ui_tx.send(ShellUiMsg::Pointer {
             phase,
             source,
@@ -527,18 +479,6 @@ impl InputRouter {
             CaptureTarget::Ui => {
                 self.note_ui_input(time.ui_ns);
                 let input_seq = self.shared.shell.alloc_input_seq();
-                match phase {
-                    PointerPhase::Move => self.forward_direct_gesture(
-                        DirectContact::Touch(id),
-                        position_logical,
-                        time.ui_ns,
-                        input_seq,
-                    ),
-                    PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => {
-                        self.clear_direct_gesture(Some(DirectContact::Touch(id)));
-                    }
-                    PointerPhase::Down => {}
-                }
                 self.ui_tx.send(ShellUiMsg::Touch {
                     id,
                     phase,
@@ -575,6 +515,7 @@ impl InputRouter {
                 self.pointer_surface = surface;
                 self.pointer_logical = position_logical;
                 if let Some(ps) = surface {
+                    self.shared.shell.clear_hover_source(PointerSource::Mouse { button: MouseButton::Primary });
                     if self.matches_popup(ps) {
                         self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
                             slot: ps.slot,
@@ -583,8 +524,10 @@ impl InputRouter {
                         });
                     }
                 } else {
-                    *self.shared.telemetry.observed_pointer.lock().unwrap() =
-                        Some(position_logical);
+                    if self.pointer_capture.is_none() {
+                        self.remember_hover(position_logical, PointerSource::Mouse { button: MouseButton::Primary }, KeyModifiers::default());
+                    }
+                    *self.shared.telemetry.observed_pointer.lock().unwrap() = Some(position_logical);
                 }
             }
             RouterInput::PointerMove {
@@ -618,6 +561,9 @@ impl InputRouter {
                     return;
                 }
                 *self.shared.telemetry.observed_pointer.lock().unwrap() = Some(position_logical);
+                if self.pointer_capture.is_none() || matches!(self.pointer_capture, Some((CaptureTarget::Ui, _))) {
+                    self.remember_hover(position_logical, PointerSource::Mouse { button: MouseButton::Primary }, modifiers);
+                }
                 match self.pointer_capture {
                     Some((CaptureTarget::Ui, button)) => {
                         self.deliver_ui_pointer(
@@ -656,8 +602,8 @@ impl InputRouter {
                         if self.pointer_over_chrome || self.tooltip_generation.is_some() {
                             self.pointer_over_chrome = false;
                             self.ui_tx.send(ShellUiMsg::PointerHover {
-                                position_logical: None,
-                                source: None,
+                                position_logical: Some(position_logical),
+                                source: Some(PointerSource::Mouse { button: MouseButton::Primary }),
                                 modifiers,
                                 input_ns: time.ui_ns,
                             });
@@ -672,6 +618,7 @@ impl InputRouter {
                 }
             }
             RouterInput::PointerLeave { time_ns } => {
+                self.shared.shell.clear_hover_source(PointerSource::Mouse { button: MouseButton::Primary });
                 self.pointer_over_chrome = false;
                 if self.pointer_surface.take().is_none() {
                     self.ui_tx.send(ShellUiMsg::PointerHover {
@@ -697,6 +644,9 @@ impl InputRouter {
                     }
                     self.pointer_capture = None;
                     let pos = self.pointer_logical;
+                    if matches!(active_target, CaptureTarget::Ui | CaptureTarget::Content) && self.pointer_surface.is_none() {
+                        self.remember_hover(pos, PointerSource::Mouse { button }, modifiers);
+                    }
                     match active_target {
                         CaptureTarget::Ui => self.deliver_ui_pointer(
                             PointerPhase::Up,
@@ -723,6 +673,7 @@ impl InputRouter {
                 if !pressed {
                     return;
                 }
+                self.shared.shell.remember_hover(None);
                 if let Some(ps) = self.pointer_surface {
                     if button == MouseButton::Primary && self.matches_popup(ps) {
                         self.pointer_capture = Some((CaptureTarget::Popup(ps), button));
@@ -754,6 +705,7 @@ impl InputRouter {
                 match target {
                     CaptureTarget::Ui => {
                         self.pointer_over_chrome = true;
+                        self.remember_hover(pos, PointerSource::Mouse { button }, modifiers);
                         self.deliver_ui_pointer(
                             PointerPhase::Down, PointerSource::Mouse { button }, pos,
                             modifiers, press_grant, scene_seq, time.ui_ns,
@@ -825,11 +777,12 @@ impl InputRouter {
                     }
                     return;
                 }
-                if self.menu_generation.is_some() || !self.hits_ui(pos)
+                if self.menu_generation.is_some()
                     || (delta_logical[0].abs() <= 1e-4 && delta_logical[1].abs() <= 1e-4)
                 {
                     return;
                 }
+                let Some(scene_seq) = self.shared.ui.pin_presented_scene_at(pos) else { return };
                 self.note_ui_input(time_ns);
                 let input_seq = self.shared.shell.alloc_input_seq();
                 if delta_logical[1].abs() > 1e-4 {
@@ -839,19 +792,20 @@ impl InputRouter {
                         .direct_scrolls
                         .lock()
                         .unwrap()
-                        .apply_axis(pos, delta_logical[1], input_seq);
-                    if let Some((scene_seq, key, id, offset)) = direct {
+                        .apply_axis(scene_seq, pos, delta_logical[1], input_seq);
+                    if let Some((scene_seq, key, id, offset_y)) = direct {
                         let _ = self.comp_tx.send(CompMsg::CancelScrollFling(key));
-                        let _ = self.comp_tx.send(CompMsg::LocalTransform {
+                        let _ = self.comp_tx.send(CompMsg::ScrollTo {
                             scene_seq,
                             id,
-                            offset,
+                            offset_y,
                             input_ns: time_ns,
                             input_seq,
                         });
                     }
                 }
                 self.ui_tx.send(ShellUiMsg::Scroll {
+                    scene_seq,
                     position_logical: pos,
                     delta_logical,
                     modifiers,
@@ -869,6 +823,7 @@ impl InputRouter {
                 time,
             } => match phase {
                 PointerPhase::Down => {
+                    self.shared.shell.remember_hover(None);
                     let pos = position_logical.unwrap_or([0.0, 0.0]);
                     let contact_id = self.next_touch_id;
                     self.next_touch_id += 1;
@@ -954,7 +909,6 @@ impl InputRouter {
                 }
             },
             RouterInput::TouchCancelAll { scale, time } => {
-                self.clear_direct_gesture(None);
                 let drained: Vec<_> = self.touch_contacts.drain().collect();
                 for (_, (contact_id, pos, target)) in drained {
                     self.deliver_touch(
@@ -1045,6 +999,7 @@ impl InputRouter {
                 *pos = position_logical;
                 match *target {
                     CaptureTarget::Ui => {
+                        self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
                         self.deliver_ui_pointer(
                             PointerPhase::Move,
                             PointerSource::Pen { tool_id },
@@ -1069,6 +1024,11 @@ impl InputRouter {
                 false
             }
             PenContactPhase::Up | PenContactPhase::Cancel => {
+                if phase == PenContactPhase::Up && surface.is_none() {
+                    self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
+                } else {
+                    self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
+                }
                 let Some((_, target)) = self.pen_captures.remove(&tool_id) else {
                     return true;
                 };
@@ -1092,6 +1052,7 @@ impl InputRouter {
                 false
             }
             PenContactPhase::Down => {
+                self.shared.shell.remember_hover(None);
                 if let Some(ps) = surface {
                     if self.matches_popup(ps) {
                         self.pen_captures
@@ -1119,6 +1080,7 @@ impl InputRouter {
                 }
                 if let Some(scene_seq) = self.hit_ui_scene(position_logical) {
                     self.pen_over_chrome = true;
+                    self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
                     self.pen_captures
                         .insert(tool_id, (position_logical, CaptureTarget::Ui));
                     self.deliver_ui_pointer(
@@ -1150,6 +1112,7 @@ impl InputRouter {
                     return false;
                 }
                 if let Some(ps) = surface {
+                    self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
                     if self.matches_popup(ps) {
                         self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
                             slot: ps.slot,
@@ -1160,6 +1123,7 @@ impl InputRouter {
                     emit(RouterAction::ContentPointerHover(None));
                     return false;
                 }
+                self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
                 if self.hits_ui(position_logical) {
                     self.pen_over_chrome = true;
                     self.ui_tx.send(ShellUiMsg::PointerHover {
@@ -1174,8 +1138,8 @@ impl InputRouter {
                 if self.pen_over_chrome {
                     self.pen_over_chrome = false;
                     self.ui_tx.send(ShellUiMsg::PointerHover {
-                        position_logical: None,
-                        source: None,
+                        position_logical: Some(position_logical),
+                        source: Some(PointerSource::Pen { tool_id }),
                         modifiers,
                         input_ns,
                     });
@@ -1186,9 +1150,9 @@ impl InputRouter {
     }
 
     fn clear_pen_surface(&mut self, tool_id: u64, input_ns: u64) {
+        self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
         let mut cancelled_ui_capture = false;
         if let Some((last_pos, target)) = self.pen_captures.remove(&tool_id) {
-            self.clear_direct_gesture(Some(DirectContact::Pen(tool_id)));
             if target == CaptureTarget::Ui {
                 cancelled_ui_capture = true;
                 self.deliver_ui_pointer(
@@ -1287,9 +1251,8 @@ mod allocations;
 mod tests {
     use super::*;
     use crate::platform::LoopWaker;
-    use crate::state::DirectGestureState;
-    use ctk::{DirectGestureBinding, DirectScrollTarget, KeyModifiers, ScrollAreaKey};
-    use ctk_scene::{HitRegionBuilder, Radii, Rect, ShapeKind, TransformId, TransformTree};
+    use ctk::{DirectScrollTarget, KeyModifiers, ScrollAreaKey};
+    use ctk_scene::{HitRegionBuilder, Radii, Rect, ShapeKind, TransformId};
     use std::sync::mpsc;
 
     struct NoopWaker;
@@ -1416,6 +1379,33 @@ mod tests {
         assert_eq!(f.pen(9, PenContactPhase::Down, [500.0, 80.0], 43), (true, vec![]));
         assert!(f.ui_rx.try_recv().is_err(), "stale presented generation must not dismiss twice");
         assert_eq!(f.pen(9, PenContactPhase::Up, [500.0, 80.0], 44), (true, vec![]));
+    }
+
+    #[test]
+    fn canvas_hover_sample_survives_without_ui_messages_and_is_cleared_during_content_contact() {
+        let mut f = RouterFixture::new();
+        let modifiers = KeyModifiers { shift: true, ..Default::default() };
+        let source = PointerSource::Mouse { button: MouseButton::Primary };
+        let pos = [500., 300.];
+        f.send(RouterInput::PointerMove { position_logical: pos, scale: 1., modifiers, time: InputTimestamp::same(1) });
+        assert_eq!(f.shared.shell.hover_sample(), Some(PointerHoverSample { pos, source, modifiers }));
+        assert!(f.ui_rx.try_recv().is_err(), "quiet canvas hover retains input without UI work");
+        let button = |pressed, now_ns| RouterInput::PointerButton {
+            button: MouseButton::Primary, pressed, scale: 1., modifiers, press_grant: None,
+            time: InputTimestamp::same(now_ns),
+        };
+        assert!(matches!(f.send(button(true, 2)).as_slice(), [RouterAction::ContentPointer { phase: PointerPhase::Down, .. }]));
+        assert!(f.shared.shell.hover_sample().is_none());
+        for i in 3..=20 {
+            f.send(RouterInput::PointerMove { position_logical: [100., 100.], scale: 1., modifiers, time: InputTimestamp::same(i) });
+            assert!(f.shared.shell.hover_sample().is_none());
+            assert!(f.ui_rx.try_recv().is_err(), "canvas capture must not synthesize hover");
+        }
+        f.send(button(false, 21));
+        assert_eq!(f.shared.shell.hover_sample(), Some(PointerHoverSample { pos: [100., 100.], source, modifiers }));
+        assert!(f.ui_rx.try_recv().is_err());
+        f.send(RouterInput::PointerLeave { time_ns: 22 });
+        assert!(f.shared.shell.hover_sample().is_none());
     }
 
     #[test]
@@ -1761,98 +1751,38 @@ mod tests {
     }
 
     #[test]
-    fn direct_gesture_and_direct_scroll_emit_compositor_transforms_with_monotonic_seq() {
+    fn captured_ui_drag_delivers_one_terminal_and_allocates_nothing_on_steady_motion() {
         let mut f = RouterFixture::new();
-        let mods = KeyModifiers::default();
-
-        f.send(RouterInput::PointerMove {
-            position_logical: [100.0, 200.0],
-            scale: 1.0,
-            modifiers: mods,
-            time: InputTimestamp::same(10),
-        });
-        f.send(RouterInput::PointerButton {
-            button: MouseButton::Primary,
-            pressed: true,
-            scale: 1.0,
-            modifiers: mods,
-            press_grant: None,
-            time: InputTimestamp::same(20),
-        });
-        while f.ui_rx.try_recv().is_ok() {}
-
-        let mut t = TransformTree::new();
-        let tx3 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
-        let tx19 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
-        let tx21 = t.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
-
-        f.shared.ui.direct_gesture.store(Arc::new(Some(DirectGestureState {
-            scene_seq: 7,
-            contact: DirectContact::Pointer,
-            binding: DirectGestureBinding::Translate {
-                transforms: ctk::DirectTransforms::Many([tx3, tx19, tx21].into()),
-                origin: [100.0, 200.0],
-                base_offset: [0.0, 0.0],
-                axis_mask: [1.0, 0.0],
-                clamp_min: [-80.0, 0.0],
-                clamp_max: [80.0, 0.0],
-            },
-        })));
-
-        let motion = |x, ns| RouterInput::PointerMove {
-            position_logical: [x, 200.0], scale: 1.0, modifiers: mods, time: InputTimestamp::same(ns),
-        };
+        let motion = |x, t| RouterInput::PointerMove { position_logical: [x, 200.0], scale: 1.0,
+            modifiers: KeyModifiers::default(), time: InputTimestamp::same(t) };
+        let button = |pressed, t| RouterInput::PointerButton { button: MouseButton::Primary, pressed, scale: 1.0,
+            modifiers: KeyModifiers::default(), press_grant: None, time: InputTimestamp::same(t) };
+        f.send(motion(100.0, 10));
+        f.send(button(true, 20));
         f.send(motion(110.0, 25));
-        assert_eq!(f.comp_rx.try_iter().count(), 3);
-        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::Pointer { phase: PointerPhase::Move, .. })));
+        let _ = f.ui_rx.try_iter().count();
         let (_, allocations) = super::allocations::count_heap_allocs(|| {
-            f.router.handle(motion(140.0, 30), |_| panic!("captured UI motion escaped to the canvas"));
+            f.router.handle(motion(500.0, 30), |_| panic!("captured UI contact escaped to canvas"));
         });
-        assert_eq!(allocations, 0, "mounted transform routing allocated on a steady pointer sample");
-        let seq1 = match f.comp_rx.try_recv().unwrap() {
-            CompMsg::LocalTransform {
-                scene_seq,
-                id,
-                offset,
-                input_ns,
-                input_seq,
-            } => {
-                assert_eq!((scene_seq, id, offset, input_ns), (7, tx3, [40.0, 0.0], 30));
-                input_seq
-            }
-            _ => panic!("expected LocalTransform for direct gesture"),
-        };
-        for expected in [tx19, tx21] {
-            assert!(matches!(f.comp_rx.try_recv(), Ok(CompMsg::LocalTransform {
-                scene_seq: 7, id, offset: [40.0, 0.0], input_ns: 30, input_seq,
-            }) if id == expected && input_seq == seq1));
+        assert_eq!(allocations, 0);
+        f.send(button(false, 40));
+        for expected in [PointerPhase::Move, PointerPhase::Up] {
+            assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::Pointer { phase, .. }) if phase == expected));
         }
-        let ui_seq1 = match f.ui_rx.try_recv().unwrap() {
-            ShellUiMsg::Pointer {
-                phase: PointerPhase::Move,
-                input_seq,
-                ..
-            } => input_seq,
-            _ => panic!("expected ShellUiMsg::Pointer Move"),
-        };
-        assert_eq!(seq1, ui_seq1);
+        assert!(f.ui_rx.try_recv().is_err() && f.comp_rx.try_recv().is_err());
+    }
 
-        f.send(RouterInput::PointerButton {
-            button: MouseButton::Primary,
-            pressed: false,
-            scale: 1.0,
-            modifiers: mods,
-            press_grant: None,
-            time: InputTimestamp::same(40),
-        });
-        assert!(f.shared.ui.direct_gesture.load().is_none());
-        let _ = f.ui_rx.try_recv();
-
+    #[test]
+    fn direct_axis_scroll_emits_an_ordered_scroll_node_update_and_one_ui_event() {
+        let mut f = RouterFixture::new();
+        let scroll = crate::state::push_test_scroll(&mut ctk_scene::ScrollTree::new(), TransformId::ROOT);
+        let regions = Arc::clone(&f.shared.ui.presented_hits().regions);
+        f.shared.ui.publish_presented_hits_arc(8, regions);
         f.shared.ui.direct_scrolls.lock().unwrap().update(
             8,
             vec![DirectScrollTarget {
                 key: ScrollAreaKey(4),
-                transform_id: tx19,
+                scroll_id: scroll,
                 viewport_rect: Rect::new(0.0, 0.0, 300.0, 900.0),
                 offset_y: 10.0,
                 max_scroll_y: 200.0,
@@ -1873,19 +1803,19 @@ mod tests {
             CompMsg::CancelScrollFling(ScrollAreaKey(4))
         ));
         let seq2 = match f.comp_rx.try_recv().unwrap() {
-            CompMsg::LocalTransform {
+            CompMsg::ScrollTo {
                 scene_seq,
                 id,
-                offset,
+                offset_y,
                 input_ns,
                 input_seq,
             } => {
-                assert_eq!((scene_seq, id, offset, input_ns), (8, tx19, [0.0, -35.0], 50));
+                assert_eq!((scene_seq, id, offset_y, input_ns), (8, scroll, 35.0, 50));
                 input_seq
             }
-            _ => panic!("expected LocalTransform for direct scroll"),
+            _ => panic!("expected scroll node update"),
         };
-        assert!(seq2 > seq1);
+        assert!(seq2 > 0);
         let ui_seq2 = match f.ui_rx.try_recv().unwrap() {
             ShellUiMsg::Scroll {
                 input_seq,
@@ -1898,79 +1828,7 @@ mod tests {
             _ => panic!("expected ShellUiMsg::Scroll"),
         };
         assert_eq!(seq2, ui_seq2);
-
-        f.send(RouterInput::Touch {
-            slot: 3,
-            surface: None,
-            phase: PointerPhase::Down,
-            position_logical: Some([100.0, 200.0]),
-            scale: 1.0,
-            press_grant: None,
-            time: InputTimestamp::same(60),
-        });
-        let touch_id = match f.ui_rx.try_recv().unwrap() {
-            ShellUiMsg::Touch {
-                id,
-                phase: PointerPhase::Down,
-                ..
-            } => id,
-            _ => panic!("expected ShellUiMsg::Touch Down"),
-        };
-        f.shared.ui.direct_gesture.store(Arc::new(Some(DirectGestureState {
-            scene_seq: 9,
-            contact: DirectContact::Touch(touch_id),
-            binding: DirectGestureBinding::Translate {
-                transforms: ctk::DirectTransforms::One(tx21),
-                origin: [100.0, 200.0],
-                base_offset: [0.0, 0.0],
-                axis_mask: [0.0, 1.0],
-                clamp_min: [0.0, -60.0],
-                clamp_max: [0.0, 60.0],
-            },
-        })));
-        f.send(RouterInput::Touch {
-            slot: 3,
-            surface: None,
-            phase: PointerPhase::Move,
-            position_logical: Some([100.0, 230.0]),
-            scale: 1.0,
-            press_grant: None,
-            time: InputTimestamp::same(70),
-        });
-        let seq3 = match f.comp_rx.try_recv().unwrap() {
-            CompMsg::LocalTransform {
-                scene_seq,
-                id,
-                offset,
-                input_ns,
-                input_seq,
-            } => {
-                assert_eq!((scene_seq, id, offset, input_ns), (9, tx21, [0.0, 30.0], 70));
-                input_seq
-            }
-            _ => panic!("expected LocalTransform for touch direct gesture"),
-        };
-        assert!(seq3 > seq2);
-        let ui_seq3 = match f.ui_rx.try_recv().unwrap() {
-            ShellUiMsg::Touch {
-                id,
-                phase: PointerPhase::Move,
-                input_seq,
-                ..
-            } if id == touch_id => input_seq,
-            _ => panic!("expected ShellUiMsg::Touch Move"),
-        };
-        assert_eq!(seq3, ui_seq3);
-        f.send(RouterInput::Touch {
-            slot: 3,
-            surface: None,
-            phase: PointerPhase::Up,
-            position_logical: None,
-            scale: 1.0,
-            press_grant: None,
-            time: InputTimestamp::same(80),
-        });
-        assert!(f.shared.ui.direct_gesture.load().is_none());
+        assert!(f.comp_rx.try_recv().is_err() && f.ui_rx.try_recv().is_err());
     }
 
     #[test]
@@ -1992,8 +1850,8 @@ mod tests {
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::PointerHover {
-                position_logical: None,
-                source: None,
+                position_logical: Some([500.0, 300.0]),
+                source: Some(PointerSource::Mouse { .. }),
                 input_ns: 10,
                 ..
             }

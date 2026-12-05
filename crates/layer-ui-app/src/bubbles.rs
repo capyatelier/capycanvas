@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use accesskit::NodeId;
 use ctk::{
-    AnimProp, AnimTarget, Animation, CompositorMotionState, DEFAULT_DRAG_SLOP, DoubleClickTracker,
-    Effect, Interaction, LocalHit, OptimisticDrag, PointerEvent, PointerPhase, Transition, Update,
+    AnimProp, AnimTarget, Animation, DEFAULT_DRAG_SLOP, DoubleClickTracker,
+    Interaction, LocalHit, OptimisticDrag, PointerEvent, PointerPhase, StyleTweens, Transition, Update,
     hash_key,
 };
 use ctk_scene::{GlassMode, TransformId};
@@ -12,7 +12,7 @@ use layer_ui::{
     BubbleAction, BubbleAdjustment, BubbleCard, BubbleGrab, BubbleHit, BubblePlacement, ColorWheelGeometry, ContactPhase, Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::{
-    CAPY_METRICS,
+    CAPY_METRICS, BUBBLE_SPRING,
     components::bubble::{
         BUBBLE_LIFTED_SCALE, BubbleA11y, BubbleVisualState, paint_bubble,
     },
@@ -23,11 +23,11 @@ use crate::{
     a11y,
     glass::GlassSurfaceId,
     hit::{ComponentKey, PanelSlot},
-    host::{CapyCtx, DirectGestureBinding, HostState},
+    host::{CapyCtx, HostState},
     panels::AppIntent,
     panel_ctx::{PanelRenderOutput, paint_mounted_panel},
     property_nodes::PropertyTarget,
-    retained::{CHROME_DEP_BUBBLES, CHROME_DEP_LOCALIZATION, CapyPaintCtx, panel_deps_mask},
+    retained::CapyPaintCtx,
 };
 
 pub const BRUSH_STAMP_TEXTURE_BASE: u64 = 0x5000_0000;
@@ -45,19 +45,20 @@ enum BubbleContact {
         id: u32,
         start_center: [f32; 2],
         start_pos: [f32; 2],
-        tx: Option<TransformId>,
+        scale: f32,
         pressed_half: Option<usize>,
     },
     Moving(OptimisticDrag<BubbleDragKind>),
     Adjust {
         id: u32,
         center: [f32; 2],
+        scale: f32,
         part: BubbleAdjustment,
     },
 }
 
 fn shift(c: [f32; 2], d: [f32; 2]) -> [f32; 2] { [c[0] + d[0], c[1] + d[1]] }
-fn local_of(pos: [f32; 2], center: [f32; 2]) -> [f32; 2] { [pos[0] - center[0], pos[1] - center[1]] }
+fn local_of(pos: [f32; 2], center: [f32; 2], scale: f32) -> [f32; 2] { [(pos[0] - center[0]) / scale, (pos[1] - center[1]) / scale] }
 fn drag_intent(id: u32, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2]) -> AppIntent {
     AppIntent::Ui(UiAction::Bubble {
         action: BubbleAction::Drag { grab: BubbleGrab::Bubble { id }, phase, position, viewport },
@@ -66,48 +67,32 @@ fn drag_intent(id: u32, phase: ContactPhase, position: [f32; 2], viewport: [f32;
 fn placement(snap: &UiSnapshot, id: u32) -> Option<&BubblePlacement> {
     snap.bubble_placements.iter().find(|p| p.id == id)
 }
-fn lift_scale_tween(tx: TransformId, from: f32, to: f32, now_ns: u64) -> Animation {
-    Animation::tween(
-        AnimTarget::Transform(tx),
-        Transition::new(
-            AnimProp::Scale,
-            CAPY_METRICS.motion.ease_out,
-            Duration::from_nanos(POLICY_BUBBLE_LIFT_DURATION_NS),
-        ),
-        [from, from],
-        [to, to],
-        now_ns,
-    )
-}
 
 #[derive(Clone, Debug, Default)]
 pub struct BubblesController {
     stamp_textures: HashMap<u32, (u64, f32)>,
     stamp_gens: HashMap<u32, u64>,
     contact: Option<BubbleContact>,
+    homing: HashMap<u32, Animation>,
+    lift_tweens: StyleTweens<u32, f32>,
+    lift_targets: HashMap<u32, f32>,
+    lift_samples: HashMap<u32, f32>,
     last_ring_click: DoubleClickTracker<(u32, usize)>,
     last_intensity_click: DoubleClickTracker<u32>,
-    card_measure_key: Option<u64>,
+    last_card_measure: Option<(u32, bool, layer_ui::PanelScrollMeasurement, f32)>,
 }
 impl BubblesController {
     pub fn new() -> Self { Self::default() }
     pub fn has_active_interaction(&self) -> bool { self.contact.is_some() }
-    pub(crate) fn measure_card(&mut self, snapshot: Option<&UiSnapshot>, key: u64, metrics: &layer_ui_kit::CapyMetrics) -> Option<UiAction> {
+    pub(crate) fn measure_card(&mut self, snapshot: Option<&UiSnapshot>, metrics: &layer_ui_kit::CapyMetrics) -> Option<UiAction> {
         let Some((snap, id, card)) = snapshot.and_then(|snap| snap.bubbles.iter().find_map(|b| b.view.card.as_ref().map(|card| (snap, b.view.id, card)))) else {
-            self.card_measure_key = None;
+            self.last_card_measure = None;
             return None;
         };
-        let key = hash_key((key, id, card.full, card.size[0].to_bits()));
-        if self.card_measure_key == Some(key) { return None; }
-        self.card_measure_key = Some(key);
         let (measurement, properties_height) = crate::panels::measure_bubble_card(snap, card, metrics);
+        let result = (id, card.full, measurement, properties_height);
+        if self.last_card_measure.replace(result) == Some(result) { return None; }
         (card.metrics != Some((measurement, properties_height))).then_some(UiAction::Bubble { action: BubbleAction::MeasureCard { id, measurement, properties_height } })
-    }
-    pub fn is_dragging(&self, id: u32) -> bool {
-        matches!(
-            self.contact,
-            Some(BubbleContact::Moving(ref d)) if d.kind.id == id && !d.is_released()
-        )
     }
     pub(crate) fn has_face_contact(&self, id: u32) -> bool {
         match self.contact.as_ref() {
@@ -122,36 +107,58 @@ impl BubblesController {
             _ => None,
         }
     }
-    pub fn reconcile(&mut self, acked_action_seq: u64) -> Option<TransformId> {
-        let mut clear_contact = false;
-        let cleared_tx = if let Some(BubbleContact::Moving(d)) = self.contact.as_mut() {
-            let mut slot = Some(*d);
-            let (_, tx) = OptimisticDrag::reconcile(&mut slot, acked_action_seq);
-            match slot {
-                Some(updated) => *d = updated,
-                None => clear_contact = true,
+    pub fn reconcile(&mut self, acked_action_seq: u64) -> bool {
+        let Some(BubbleContact::Moving(d)) = self.contact.as_mut() else { return false; };
+        let mut slot = Some(*d);
+        let reconciled = OptimisticDrag::reconcile(&mut slot, acked_action_seq);
+        match slot {
+            Some(updated) => *d = updated,
+            None => self.contact = None,
+        }
+        reconciled
+    }
+    pub(crate) fn sync_homing(&mut self, prev: Option<&UiSnapshot>, next: &UiSnapshot, now_ns: u64, reduced: bool) {
+        if reduced { return; }
+        for p in next.bubble_placements.iter().filter(|p| p.homing) {
+            if let Some(anim) = self.homing.get_mut(&p.id) { anim.to = p.center; continue; }
+            let Some(prev) = prev.filter(|prev| placement(prev, p.id).is_some()) else { continue; };
+            let from = self.center_for(p.id, prev);
+            if from != p.center {
+                self.homing.insert(p.id, Animation::spring(AnimTarget::Transform(TransformId::ROOT),
+                    AnimProp::Translation, BUBBLE_SPRING, from, p.center, now_ns));
             }
-            tx
-        } else {
-            None
-        };
-        if clear_contact {
-            self.contact = None;
         }
-        cleared_tx
     }
-    pub fn active_direct_gesture(&self) -> Option<DirectGestureBinding> {
+    pub(crate) fn lifted_for(&self, id: u32, snap: &UiSnapshot) -> bool {
         match self.contact.as_ref() {
-            Some(BubbleContact::Moving(d)) => d.direct_gesture(d.kind.start),
-            _ => None,
+            Some(BubbleContact::Moving(d)) if d.kind.id == id => !d.is_released(),
+            _ => placement(snap, id).is_some_and(|p| p.lifted),
         }
     }
-    pub(crate) fn sync_drag_transform(&mut self, id: u32, tx: TransformId) {
-        match self.contact.as_mut() {
-            Some(BubbleContact::Pending { id: bid, tx: slot, .. }) if *bid == id => *slot = Some(tx),
-            Some(BubbleContact::Moving(d)) if d.kind.id == id => d.transform_id = Some(tx),
-            _ => {}
+    pub(crate) fn step_layout_motion(&mut self, snap: &UiSnapshot, now_ns: u64, reduced: bool) {
+        self.homing.retain(|id, anim| !reduced && placement(snap, *id).is_some_and(|p| p.homing) && anim.step(now_ns));
+        let dead: Vec<_> = self.lift_targets.keys().copied().filter(|id| placement(snap, *id).is_none()).collect();
+        for id in dead { self.lift_targets.remove(&id); self.lift_samples.remove(&id); self.lift_tweens.remove(&id); }
+        if reduced { self.lift_tweens.clear(); }
+        let transition = Transition::new(AnimProp::Scale, CAPY_METRICS.motion.ease_out, Duration::from_nanos(POLICY_BUBBLE_LIFT_DURATION_NS));
+        for p in snap.bubble_placements.iter() {
+            let target = if self.lifted_for(p.id, snap) { BUBBLE_LIFTED_SCALE } else { 1.0 };
+            if let Some(previous) = self.lift_targets.insert(p.id, target) && previous != target {
+                let from = self.lift_tweens.sample(&p.id, previous, now_ns);
+                self.lift_tweens.start(p.id, from, target, transition, now_ns, reduced);
+            }
         }
+        self.lift_tweens.step(now_ns);
+        for (&id, &target) in &self.lift_targets {
+            self.lift_samples.insert(id, self.lift_tweens.sample(&id, target, now_ns));
+        }
+    }
+    pub(crate) fn lift_scale(&self, id: u32, snap: &UiSnapshot) -> f32 {
+        self.lift_samples.get(&id).copied().unwrap_or_else(|| if self.lifted_for(id, snap) { BUBBLE_LIFTED_SCALE } else { 1.0 })
+    }
+    pub(crate) fn has_layout_motion(&self) -> bool { !self.homing.is_empty() || !self.lift_tweens.is_empty() }
+    pub(crate) fn motion_ids(&self) -> impl Iterator<Item=u32> + '_ {
+        self.homing.keys().copied().chain(self.lift_targets.keys().copied().filter(|id| self.lift_tweens.contains_key(id)))
     }
     pub fn set_stamp_preview(&mut self, bubble_id: u32, preview: Option<(u64, f32)>) -> bool {
         let changed = match preview {
@@ -165,50 +172,46 @@ impl BubblesController {
         self.stamp_textures.retain(|id, _| snapshot.bubbles.iter().any(|b| b.view.id == *id && b.view.stamp.is_some()));
         self.stamp_gens.retain(|id, _| snapshot.bubbles.iter().any(|b| b.view.id == *id));
     }
-    pub(crate) fn center_for(
-        &self, id: u32, snap: &UiSnapshot, motion: &CompositorMotionState, tx: Option<TransformId>,
-    ) -> [f32; 2] {
-        if let Some(BubbleContact::Moving(d)) = self.contact.as_ref()
-            && d.kind.id == id
-        {
+    pub(crate) fn center_for(&self, id: u32, snap: &UiSnapshot) -> [f32; 2] {
+        if let Some(BubbleContact::Moving(d)) = self.contact.as_ref() && d.kind.id == id {
             return shift(d.kind.start, d.delta());
         }
-        let sp = tx.and_then(|t| motion.animation(AnimTarget::Transform(t), AnimProp::Translation));
-        if let Some(s) = sp { return s.value; }
+        if let Some(anim) = self.homing.get(&id) { return anim.value; }
         placement(snap, id).map_or(bubble::FALLBACK_CENTER, |p| p.center)
     }
-    fn current_center(state: &HostState, id: u32, fallback: [f32; 2]) -> [f32; 2] {
-        state.snapshot.as_deref().map_or(fallback, |snap| {
-            let tx = state.property_nodes.transform(&PropertyTarget::Bubble(id));
-            state.bubbles.center_for(id, snap, &state.motion, tx)
-        })
+    fn current_pose(layout: &crate::host::LayoutTree, id: u32, fallback: [f32; 2]) -> ([f32; 2], f32) {
+        let face = layout.snapshot.as_deref().and_then(|snap| snap.bubbles.iter().find(|b| b.view.id == id));
+        layout.hits.iter().find_map(|(r, hit)| {
+            if !matches!(layout.parts.bubble(*hit), Some(BubblePart::Face { id: painted, .. }) if painted == id) { return None; }
+            let scale = face.filter(|b| b.view.card.is_none()).map_or(1.0, |b| r.width / b.view.face[0].max(1.0));
+            Some(([r.x + r.width * 0.5, r.y + r.height * 0.5], if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }))
+        }).unwrap_or((fallback, 1.0))
     }
     pub(crate) fn handle_pointer_in(
-        state: &mut HostState, event: &PointerEvent, hit: Option<LocalHit>,
+        state: &mut HostState, layout: &crate::host::LayoutTree, event: &PointerEvent, hit: Option<LocalHit>,
     ) -> Update<AppIntent> {
         use {BubbleAction as A, BubblePart as P, ContactPhase as C};
         let (pos, act) = (event.pos, |action| Update::intent(AppIntent::Ui(UiAction::Bubble { action })));
         match event.phase {
-            PointerPhase::Down => match hit.and_then(|h| state.parts.bubble(h)) {
+            PointerPhase::Down => match hit.and_then(|h| layout.parts.bubble(h)) {
                 Some(part @ (P::Face { id, .. } | P::HistoryHalf { id, .. })) => {
-                    let start_center = Self::current_center(state, id, pos);
-                    let (fallback, pressed_half) = match part {
-                        P::Face { transform_id, .. } => (Some(transform_id), None),
-                        P::HistoryHalf { index, .. } => (None, Some(index)),
+                    let (start_center, scale) = Self::current_pose(layout, id, pos);
+                    let pressed_half = match part {
+                        P::Face { .. } => None,
+                        P::HistoryHalf { index, .. } => Some(index),
                         _ => unreachable!(),
                     };
-                    let tx = state.property_nodes.transform(&PropertyTarget::Bubble(id)).or(fallback);
                     state.glass.mark_moving(GlassSurfaceId::Bubble(id));
-                    state.generations.bump_glass();
+                    state.shell.epochs.bump_glass();
                     state.bubbles.contact = Some(BubbleContact::Pending {
-                        id, start_center, start_pos: pos, tx, pressed_half,
+                        id, start_center, start_pos: pos, scale, pressed_half,
                     });
                     Update::consumed().with_capture()
                 }
                 Some(p) => {
                     let id = p.id();
-                    let center = Self::current_center(state, id, pos);
-                    let local = local_of(pos, center);
+                    let (center, scale) = Self::current_pose(layout, id, pos);
+                    let local = local_of(pos, center, scale);
                     let part = match p {
                         P::Ring { ring_index, .. } => {
                             if state.bubbles.last_ring_click.record((id, ring_index), pos, event.now_ns) {
@@ -218,7 +221,7 @@ impl BubblesController {
                         }
                         P::Bead { .. } => BubbleAdjustment::Beads,
                         P::Wheel { .. } => {
-                            let Some(snap) = state.snapshot.as_deref() else { return Update::ignored(); };
+                            let Some(snap) = layout.snapshot.as_deref() else { return Update::ignored(); };
                             let Some((layout, colors)) = snap.bubbles.iter().find(|b| b.view.id == id).and_then(|b| b.view.color.zip(b.wheel.as_ref())) else { return Update::ignored(); };
                             let size = layout.wheel_size();
                             let wheel = ColorWheelGeometry::new(size).and_then(|g| g.hit_shape(local.map(|v| v + size * 0.5), colors.shape));
@@ -234,33 +237,26 @@ impl BubblesController {
                         P::Choose { .. } => BubbleAdjustment::Choose,
                         _ => unreachable!(),
                     };
-                    state.bubbles.contact = Some(BubbleContact::Adjust { id, center, part });
+                    state.bubbles.contact = Some(BubbleContact::Adjust { id, center, scale, part });
                     act(part.action(id, C::Down, local)).with_capture()
                 }
                 None => Update::ignored(),
             },
             PointerPhase::Move => match state.bubbles.contact.take() {
-                Some(BubbleContact::Pending { id, start_center, start_pos, tx, pressed_half }) => {
+                Some(BubbleContact::Pending { id, start_center, start_pos, scale, pressed_half }) => {
                     let dist = (pos[0] - start_pos[0]).hypot(pos[1] - start_pos[1]);
                     if dist >= DEFAULT_DRAG_SLOP {
                         let mut drag = OptimisticDrag::start(
-                            BubbleDragKind { id, start: start_center }, tx, start_pos,
+                            BubbleDragKind { id, start: start_center }, start_pos,
                         );
-                        let next = shift(start_center, drag.move_to(pos));
+                        drag.move_to(pos);
                         state.bubbles.contact = Some(BubbleContact::Moving(drag));
                         state.shell.set_capture_cursor(Some(ctk_scene::CursorIcon::Grabbing));
-                        let mut upd = Update::intent(drag_intent(id, C::Down, start_pos, event.viewport))
-                            .with_intent(drag_intent(id, C::Move, pos, event.viewport));
-                        if let Some(t) = tx {
-                            upd.push_effect(Effect::OverrideTransform(t, next));
-                            state.shell.motion.start(lift_scale_tween(
-                                t, 1.0, BUBBLE_LIFTED_SCALE, event.now_ns,
-                            ));
-                        }
-                        upd
+                        Update::intent(drag_intent(id, C::Down, start_pos, event.viewport))
+                            .with_intent(drag_intent(id, C::Move, pos, event.viewport))
                     } else {
                         state.bubbles.contact = Some(BubbleContact::Pending {
-                            id, start_center, start_pos, tx, pressed_half,
+                            id, start_center, start_pos, scale, pressed_half,
                         });
                         Update::consumed()
                     }
@@ -270,30 +266,25 @@ impl BubblesController {
                         state.bubbles.contact = Some(BubbleContact::Moving(d));
                         return Update::ignored();
                     }
-                    let next = shift(d.kind.start, d.move_to(pos));
+                    d.move_to(pos);
                     let id = d.kind.id;
-                    let tx = d.transform_id;
                     state.bubbles.contact = Some(BubbleContact::Moving(d));
-                    let mut upd = Update::intent(drag_intent(id, C::Move, pos, event.viewport));
-                    if let Some(t) = tx {
-                        upd.push_effect(Effect::OverrideTransform(t, next));
-                    }
-                    upd
+                    Update::intent(drag_intent(id, C::Move, pos, event.viewport))
                 }
-                Some(BubbleContact::Adjust { id, center, part }) => {
+                Some(BubbleContact::Adjust { id, center, scale, part }) => {
                     if part == BubbleAdjustment::Ring { state.bubbles.last_ring_click = DoubleClickTracker::default(); }
                     if part == BubbleAdjustment::Intensity { state.bubbles.last_intensity_click = DoubleClickTracker::default(); }
-                    state.bubbles.contact = Some(BubbleContact::Adjust { id, center, part });
-                    act(part.action(id, C::Move, local_of(pos, center)))
+                    state.bubbles.contact = Some(BubbleContact::Adjust { id, center, scale, part });
+                    act(part.action(id, C::Move, local_of(pos, center, scale)))
                 }
                 None => Update::ignored(),
             },
             PointerPhase::Up => match state.bubbles.contact.take() {
-                Some(BubbleContact::Pending { id, start_center, start_pos, pressed_half, .. }) => {
+                Some(BubbleContact::Pending { id, start_center, start_pos, scale, pressed_half, .. }) => {
                     if state.glass.remove(GlassSurfaceId::Bubble(id)) {
-                        state.generations.bump_glass();
+                        state.shell.epochs.bump_glass();
                     }
-                    let local = local_of(pos, start_center);
+                    let local = local_of(pos, start_center, scale);
                     let within_slop = (pos[0] - start_pos[0]).hypot(pos[1] - start_pos[1]) < DEFAULT_DRAG_SLOP;
                     let eligible = state.snapshot.as_deref()
                         .and_then(|s| s.bubbles.iter().find(|b| b.view.id == id))
@@ -313,27 +304,18 @@ impl BubblesController {
                         return Update::ignored();
                     }
                     let id = d.kind.id;
-                    let tx = d.release(pos, state.shell.next_action_seq());
-                    if let Some(t) = tx {
-                        state.shell.motion.start(lift_scale_tween(
-                            t, BUBBLE_LIFTED_SCALE, 1.0, event.now_ns,
-                        ));
-                    }
+                    d.release(pos, state.shell.next_action_seq());
                     state.bubbles.contact = Some(BubbleContact::Moving(d));
-                    state.generations.bump_glass();
-                    Update::intent(drag_intent(id, C::Up, pos, event.viewport))
-                        .with_release().with_clear_override_opt(tx)
+                    state.shell.epochs.bump_glass();
+                    Update::intent(drag_intent(id, C::Up, pos, event.viewport)).with_release()
                 }
-                Some(BubbleContact::Adjust { id, center, part }) => {
-                    act(part.action(id, C::Up, local_of(pos, center))).with_release()
+                Some(BubbleContact::Adjust { id, center, scale, part }) => {
+                    act(part.action(id, C::Up, local_of(pos, center, scale))).with_release()
                 }
                 None => Update::ignored(),
             },
             PointerPhase::Cancel | PointerPhase::Leave => {
-                if let Some(BubbleContact::Moving(d)) = state.bubbles.contact.as_ref()
-                    && let Some(tx) = d.transform_id
-                { state.shell.motion.cancel_target(AnimTarget::Transform(tx)); }
-                state.generations.bump_glass();
+                state.shell.epochs.bump_glass();
                 state.bubbles.cancel_interaction(event)
             }
         }
@@ -345,10 +327,9 @@ impl BubblesController {
             BubbleContact::Moving(d) => Update::intent(drag_intent(
                 d.kind.id, ContactPhase::Cancel, event.pos, event.viewport,
             ))
-            .with_release()
-            .with_clear_override_opt(d.transform_id),
-            BubbleContact::Adjust { id, center, part } => Update::intent(AppIntent::Ui(UiAction::Bubble {
-                action: part.action(id, ContactPhase::Cancel, local_of(event.pos, center)),
+            .with_release(),
+            BubbleContact::Adjust { id, center, scale, part } => Update::intent(AppIntent::Ui(UiAction::Bubble {
+                action: part.action(id, ContactPhase::Cancel, local_of(event.pos, center, scale)),
             }))
             .with_release(),
         }
@@ -357,9 +338,9 @@ impl BubblesController {
 
 fn bubble_glass_state(id: u32, snap: &UiSnapshot, state: &HostState) -> (bool, bool, GlassMode, bool) {
     let p = placement(snap, id);
-    let lifted = p.is_some_and(|p| p.lifted);
+    let lifted = state.bubbles.lifted_for(id, snap);
     let homing = p.is_some_and(|p| p.homing);
-    let (mode, include) = state.glass.surface_state(GlassSurfaceId::Bubble(id), lifted || homing);
+    let (mode, include) = state.glass.surface_state(GlassSurfaceId::Bubble(id), lifted || homing || state.bubbles.motion_ids().any(|active| active == id));
     (lifted, homing, mode, include)
 }
 pub(crate) fn card_panel(card: &BubbleCard) -> Panel {
@@ -389,23 +370,7 @@ pub(crate) fn bubble_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
 pub(crate) fn bubble_translation(id: u32, ctx: &CapyCtx<'_>) -> [f32; 2] {
     let Some(snap) = ctx.frame().snapshot else { return [0.0, 0.0] };
     let s = ctx.state();
-    s.bubbles.center_for(id, snap, &s.motion, s.property_nodes.transform(&PropertyTarget::Bubble(id)))
-}
-pub(crate) fn bubble_fingerprint(id: u32, ctx: &CapyCtx<'_>) -> u64 {
-    let (f, s) = (ctx.frame(), ctx.state());
-    let Some(snap) = f.snapshot else { return 0 };
-    let (lifted, homing, mode, include) = bubble_glass_state(id, snap, s);
-    let bubble = snap.bubbles.iter().find(|b| b.view.id == id);
-    let swatches = bubble.into_iter().flat_map(|b| b.view.brush_previews()).fold(0, |fp, p| hash_key((
-        fp, p, s.panels.shared.brush_swatches.get(&p).copied(), s.panels.shared.brush_swatch_revs.get(&p).copied(),
-    )));
-    let panel = bubble.and_then(|b| b.view.card.as_ref()).map(card_panel);
-    let deps = panel.map_or(CHROME_DEP_BUBBLES, |panel| CHROME_DEP_BUBBLES | CHROME_DEP_LOCALIZATION | panel_deps_mask(crate::panels::panel_deps(panel)));
-    s.generations.stamp_with(deps, (
-        swatches, s.bubbles.stamp_gens.get(&id).copied().unwrap_or(0), lifted, homing,
-        std::mem::discriminant(&mode), include, f.scale.to_bits(), f.colors_fp,
-        panel.map(|p| s.panels.state_revision_for(PanelSlot::Bubble(id), p)),
-    ))
+    s.bubbles.center_for(id, snap)
 }
 
 fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>, output: Option<&mut PanelRenderOutput>) {
@@ -433,7 +398,7 @@ fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>, output: 
     };
     let face_state = interaction(face_part, ids.root, pressed_half.is_none());
     let half_states = [0, 1].map(|index| interaction(BubblePart::HistoryHalf { id, index }, ids.half(index), pressed_half == Some(index)));
-    let mut parts = s.parts.take_bubble(mount);
+    let mut parts = s.parts_builder.take_bubble(mount);
     out.set_root_transform(tx);
     let stamp = s.bubbles.stamp_textures.get(&id).copied();
     let swatch = |p| s.panels.shared.brush_swatches.get(&p).map(|s| s.0);
@@ -443,7 +408,7 @@ fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>, output: 
         history_halves: half_states,
         lifted,
         homing,
-        apply_lift_scale: !s.bubbles.is_dragging(id),
+        lift_scale: s.bubbles.lift_scale(id, snap),
     };
     let res = out.with_transform(tx, |out| {
         let painted = paint_bubble(
@@ -466,7 +431,7 @@ fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>, output: 
         }
         painted
     });
-    s.parts.put_bubble(mount, parts);
+    s.parts_builder.put_bubble(mount, parts);
     out.set_base_rect(res.bounds, lifted);
 }
 
@@ -507,7 +472,6 @@ pub(crate) fn accessibility_action(
 mod tests {
     use std::sync::Arc;
 
-    use ctk::Effect;
     use ctk_scene::DrawCmd;
     use layer_ui::{
         BubbleAction, BubbleGrab, ContactPhase, Localizer, Platform, PointerButton,
@@ -709,10 +673,10 @@ mod tests {
         let has_blend_header = |host: &WorkspaceHost| host.hits().iter_entries().any(|(_, _, owner, hit)| *owner == layers_key
             && host.parts().panel(*hit).is_some_and(|(_, part)| matches!(part, PanelPart::LayerBlendButton { .. })));
         assert!(!has_blend_header(&host));
-        let (row_id, row_tx) = host.hits().iter_entries().find_map(|(_, _, owner, hit)| {
+        let (row_id, thumb) = host.hits().iter_entries().find_map(|(r, _, owner, hit)| {
             if *owner != layers_key { return None; }
             match host.parts().panel(*hit)?.1 {
-                PanelPart::LayerRow { id, tx, .. } if s1.document.layers.iter().any(|l| l.id == id && l.has_thumbnail && !l.adjustment_effect) => Some((id, tx)),
+                PanelPart::LayerRow { id, geometry, .. } if s1.document.layers.iter().any(|l| l.id == id && l.has_thumbnail && !l.adjustment_effect) => Some((id, geometry.at_body(*r).thumb)),
                 _ => None,
             }
         }).expect("mounted thumbnail row");
@@ -720,7 +684,19 @@ mod tests {
         assert!(built.requested_thumbnails.contains(&(row_id, rev, false)));
         assert!(host.set_layer_thumbnail(row_id, false, rev, 0x1234));
         let built = host.build_scene(vp, 1., Some(true), 2);
-        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 0x1234, transform, .. } if *transform == row_tx)));
+        assert!(built.scene.display_list.commands.iter().any(|c| {
+            let DrawCmd::Image { texture_id: 0x1234, rect, transform, .. } = c else { return false; };
+            let mut offset = [0.0; 2];
+            let mut cur = Some(*transform);
+            while let Some(id) = cur {
+                let Some(node) = built.scene.transforms.get(id) else { break; };
+                offset = [offset[0] + node.translation[0], offset[1] + node.translation[1]];
+                cur = node.parent;
+            }
+            let actual = rect.translate(offset[0], offset[1]);
+            let expected = thumb.inset(ctk_scene::Edges::all(1.0));
+            actual.to_array().into_iter().zip(expected.to_array()).all(|(a, b)| (a - b).abs() < 0.001)
+        }));
         let scroll = |host: &WorkspaceHost| host.hits().iter_entries().find_map(|(r, _, owner, hit)| {
             if *owner != layers_key { return None; }
             match host.parts().panel(*hit)?.1 {
@@ -909,7 +885,7 @@ mod tests {
             a,
             UiAction::Bubble { action: BubbleAction::Drag { phase: ContactPhase::Move, .. } }
         )));
-        assert!(drag_mv.effects().iter().any(|e| matches!(e, Effect::OverrideTransform(_, _))));
+        assert!(drag_mv.needs_rebuild);
         let drag_up = host.pointer_event(
             ContactPhase::Up,
             PointerButton::Primary,

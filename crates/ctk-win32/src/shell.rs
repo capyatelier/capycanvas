@@ -558,6 +558,7 @@ impl VBlankPacer {
 }
 
 struct Win32CompositorPlatform {
+    geometry_gate: Arc<ctk_runtime::state::CanvasGeometryGate>,
     dcomp: Arc<Mutex<DCompTree>>,
     vblank: Arc<VBlankPacer>,
     vblank_thread: Option<JoinHandle<()>>,
@@ -604,7 +605,7 @@ impl CompositorPlatform for Win32CompositorPlatform {
             .map_err(|e| format!("create_popup_surface({slot:?}) failed: {e}"))
     }
 
-    fn set_main_viewport(&self, source: (f64, f64, f64, f64), _dest: (i32, i32)) {
+    fn finish_main_viewport(&self, source: (f64, f64, f64, f64), _dest: (i32, i32)) {
         let w = source.2.round().max(1.0) as u32;
         let h = source.3.round().max(1.0) as u32;
         let mut prev = self.last_main_clip.lock().unwrap();
@@ -617,6 +618,8 @@ impl CompositorPlatform for Win32CompositorPlatform {
     }
 
     fn ack_main_configure(&self, _serial: u32, _logical: [u32; 2]) {}
+
+    fn flush_before_main_present(&self) {}
 
     fn request_main_frame_callback(&self) {
         self.vblank.request_frame_callback();
@@ -657,9 +660,13 @@ impl CompositorPlatform for Win32CompositorPlatform {
         let _ = tree.commit();
     }
 
-    fn flush(&self) {
+    fn flush_main_commit(&self) {
         let mut tree = self.dcomp.lock().unwrap();
         let _ = tree.commit_if_dirty();
+    }
+
+    fn flush(&self) {
+        self.geometry_gate.commit_parent_only(|| self.flush_main_commit());
     }
 }
 
@@ -977,10 +984,7 @@ impl ShellState {
 
     fn sync_content_sink(&mut self) {
         while let Ok(sink) = self.content_bind_rx.try_recv() {
-            sink.on_content_event(RoutedContentEvent::ContentGeometry {
-                logical_size: self.logical_size,
-                scale: self.scale,
-            });
+            sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: self.shared.shell.layout.load_full() });
             self.content_sink = Some(sink);
         }
     }
@@ -1099,8 +1103,9 @@ impl ShellState {
         let refresh_hz = query_dwm_timing()
             .map(|(_, period_ns)| 1_000_000_000.0 / period_ns.max(1) as f64)
             .unwrap_or(60.0);
-        let prev_activated = self.shared.shell.layout.load().activated;
+        let previous = self.shared.shell.layout.load();
         let layout = ShellLayout {
+            geometry_epoch: previous.geometry_epoch.wrapping_add(1).max(1),
             logical_size: self.logical_size,
             scale: self.scale,
             refresh_hz,
@@ -1108,29 +1113,25 @@ impl ShellState {
             fullscreen: fullscreen_style(window_style(self.hwnd)),
             tiled: TiledEdges::default(),
             capabilities: caps,
-            activated: prev_activated,
+            activated: previous.activated,
             configured: true,
         };
-        let chrome = layout.window_chrome();
+        let configure = ctk_runtime::state::SurfaceConfigure::from_layout(&layout, self.configure_serial, self.resizing, input_ns);
         self.shared.shell.layout.store(Arc::new(layout));
-        let _ = self.comp_tx.send(CompMsg::Configure {
-            serial: self.configure_serial,
-            logical_size: self.logical_size,
-            scale: self.scale,
-            resizing: self.resizing,
-            input_ns,
-        });
-        self.ui_tx.send(ShellUiMsg::Viewport {
-            logical_size: self.logical_size,
-            scale: self.scale,
-        });
-        self.ui_tx.send(ShellUiMsg::WindowChrome(chrome));
+        self.shared.canvas_geometry.request_geometry(configure.generation, configure.physical_extent());
+        let _ = self.comp_tx.send(CompMsg::Configure(configure));
+        self.ui_tx.send(ShellUiMsg::Viewport(configure));
         self.sync_content_sink();
         if let Some(sink) = &self.content_sink {
-            sink.on_content_event(RoutedContentEvent::ContentGeometry {
-                logical_size: self.logical_size,
-                scale: self.scale,
-            });
+            sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: self.shared.shell.layout.load_full() });
+        }
+    }
+
+    fn commit_popup_placement(&self) {
+        if !self.shared.canvas_geometry.try_commit_parent_only(|| {
+            let _ = self.dcomp.lock().unwrap().commit_if_dirty();
+        }) {
+            let _ = self.comp_tx.send(CompMsg::ParentCommitOnly);
         }
     }
 
@@ -1151,8 +1152,8 @@ impl ShellState {
         {
             let mut tree = self.dcomp.lock().unwrap();
             let _ = tree.set_popup_placement(spec.slot, offset_phys, size_phys, true);
-            let _ = tree.commit_if_dirty();
         }
+        self.commit_popup_placement();
         let active = ActivePopupRect {
             generation: spec.generation,
             rect_logical: rect,
@@ -1197,8 +1198,8 @@ impl ShellState {
         {
             let mut tree = self.dcomp.lock().unwrap();
             let _ = tree.set_popup_placement(slot, [0.0, 0.0], [0.0, 0.0], false);
-            let _ = tree.commit_if_dirty();
         }
+        self.commit_popup_placement();
         match slot {
             PopupSlot::Menu => self
                 .shared
@@ -2224,9 +2225,14 @@ fn spawn_win32_shell_thread(
                 let dcomp = Arc::new(Mutex::new(DCompTree::new(hwnd)?));
                 let content_visual = dcomp.lock().unwrap().visual_raw(VisualRole::Content);
                 let dcomp_for_commit = Arc::clone(&dcomp);
+                let geometry_for_commit = shared.canvas_geometry.clone();
                 let commit_dcomp: Arc<dyn Fn() -> Result<(), String> + Send + Sync> =
-                    Arc::new(move || dcomp_for_commit.lock().unwrap().commit());
+                    Arc::new(move || {
+                        let mut tree = dcomp_for_commit.lock().unwrap();
+                        if geometry_for_commit.can_parent_commit() { tree.commit() } else { Ok(()) }
+                    });
                 let dcomp_for_clip = Arc::clone(&dcomp);
+                let geometry_for_clip = shared.canvas_geometry.clone();
                 let set_content_clip: Arc<dyn Fn([u32; 2]) -> Result<(), String> + Send + Sync> =
                     Arc::new(move |physical| {
                         let mut tree = dcomp_for_clip.lock().unwrap();
@@ -2235,7 +2241,7 @@ fn spawn_win32_shell_thread(
                             physical[0].max(1) as f32,
                             physical[1].max(1) as f32,
                         )?;
-                        tree.commit_if_dirty()
+                        if geometry_for_clip.can_parent_commit() { tree.commit_if_dirty() } else { Ok(()) }
                     });
 
                 let (screen_extent, screen_ppi) = query_monitor_info(hwnd);
@@ -2248,6 +2254,7 @@ fn spawn_win32_shell_thread(
 
                 let (vblank, vblank_thread) = VBlankPacer::start(Arc::clone(&shared), comp_tx.clone());
                 let compositor = Box::new(Win32CompositorPlatform {
+                    geometry_gate: shared.canvas_geometry.clone(),
                     dcomp: Arc::clone(&dcomp),
                     vblank,
                     vblank_thread: Some(vblank_thread),

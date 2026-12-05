@@ -40,6 +40,7 @@ pub fn geometry_of(area: &gtk::Picture) -> Geometry {
         .downcast_ref::<crate::window::Window>()
         .map_or(0., crate::window::Window::corner_radius);
     Geometry {
+        epoch: 0,
         position: [
             (bounds.x() as f64 + dx).round() as i32,
             (bounds.y() as f64 + dy).round() as i32,

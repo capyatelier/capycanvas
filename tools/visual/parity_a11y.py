@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import math
+import os
 import re
 import sys
 import time
@@ -218,10 +220,21 @@ def _size_nodes(visible):
 
 def select_node(nodes, query_kind):
     visible = [n for n in nodes if valid_bounds(n.get("window_bounds")) and _is_showing(n)]
-    if query_kind in ("drawer-setting-on", "drawer-setting-off"):
-        checked = query_kind.endswith("-on")
+    drawer_query, at, coordinates = query_kind.partition("@")
+    if drawer_query in ("drawer-setting-on", "drawer-setting-off"):
+        checked = drawer_query.endswith("-on")
+        point = None
+        if at:
+            try:
+                point = [float(x) for x in coordinates.split(",")]
+            except ValueError:
+                return {"found": False}
+            if len(point) != 2 or not all(math.isfinite(x) for x in point):
+                return {"found": False}
         nodes = [n for n in visible if normalize_role(n.get("role")) == "menuitem"
-                 and _named(n, "Open individual panels") and ("checked" in (n.get("states") or [])) == checked]
+                 and ("checked" in (n.get("states") or [])) == checked
+                 and (("checkable" in (n.get("states") or []) and rect_contains_point(n["window_bounds"], point))
+                      if point is not None else _named(n, "Open individual panels"))]
         return _node_result(nodes[0]) if len(nodes) == 1 else {"found": False}
     if query_kind.startswith("author-id:"):
         author_id = query_kind.split(":", 1)[1]
@@ -296,7 +309,7 @@ def select_node(nodes, query_kind):
         if query_kind in prefixes:
             node = next((n for n in visible if (n.get("id") or "").startswith(prefixes[query_kind]) and (query_kind != "native-drawer" or normalize_role(n.get("role")) == "panel")), None)
         elif query_kind == "brushes-list":
-            panel = select_node(visible, "panel:Tool Set/G-Pen")
+            panel = select_node(visible, "panel:Tool Set")
             node = next((n for n in visible if normalize_role(n.get("role")) in ("scroll pane", "list") and panel.get("found") and rect_contains_point(panel["bounds"], center_of(n["window_bounds"])) and n["window_bounds"][3] > 100), None)
         else:
             node = None
@@ -560,45 +573,55 @@ def select_node(nodes, query_kind):
     raise ValueError(f"Unknown query kind: {query_kind}")
 
 
-def enable_atspi_bus(timeout_secs=8.0):
+def private_atspi_address(address, runtime_dir):
+    return isinstance(address, str) and re.fullmatch(
+        rf"unix:path={re.escape(str(runtime_dir))}/at-spi/bus(?:_[0-9]+)?(?:,guid=[a-fA-F0-9]+)?", address
+    ) is not None
+
+
+def enable_atspi_bus(launcher_pid, timeout_secs=8.0):
     import gi
 
     gi.require_version("Gio", "2.0")
     gi.require_version("GLib", "2.0")
     from gi.repository import Gio, GLib
 
+    runtime_dir = os.environ["XDG_RUNTIME_DIR"]
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    flags = Gio.DBusCallFlags.NO_AUTO_START
+
+    def dbus(name, parameters, result_type):
+        return bus.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            name, GLib.Variant("(s)", (parameters,)), GLib.VariantType(result_type), flags, 2000, None,
+        ).unpack()[0]
+
     deadline = time.monotonic() + timeout_secs
     while True:
         try:
-            for prop in ("IsEnabled", "ScreenReaderEnabled"):
-                bus.call_sync(
-                    "org.a11y.Bus",
-                    "/org/a11y/bus",
-                    "org.freedesktop.DBus.Properties",
-                    "Set",
-                    GLib.Variant("(ssv)", ("org.a11y.Status", prop, GLib.Variant("b", True))),
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    2000,
-                    None,
-                )
-            address = bus.call_sync(
-                "org.a11y.Bus",
-                "/org/a11y/bus",
-                "org.a11y.Bus",
-                "GetAddress",
-                None,
-                GLib.VariantType("(s)"),
-                Gio.DBusCallFlags.NONE,
-                2000,
-                None,
-            ).unpack()[0]
-            return address
-        except Exception as err:
+            owner = dbus("GetNameOwner", "org.a11y.Bus", "(s)")
+            break
+        except GLib.Error as err:
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"AT-SPI bus not ready: {err}") from err
+                raise RuntimeError(f"Private AT-SPI launcher did not own bus: {err}") from err
             time.sleep(0.05)
+
+    actual_pid = dbus("GetConnectionUnixProcessID", owner, "(u)")
+    if actual_pid != launcher_pid:
+        raise RuntimeError(f"AT-SPI launcher PID mismatch: expected {launcher_pid}, got {actual_pid}")
+    address = bus.call_sync(
+        owner, "/org/a11y/bus", "org.a11y.Bus", "GetAddress", None,
+        GLib.VariantType("(s)"), flags, 2000, None,
+    ).unpack()[0]
+    if not private_atspi_address(address, runtime_dir):
+        raise RuntimeError(f"AT-SPI bus outside private runtime: {address}")
+    for prop in ("IsEnabled", "ScreenReaderEnabled"):
+        bus.call_sync(
+            owner, "/org/a11y/bus", "org.freedesktop.DBus.Properties", "Set",
+            GLib.Variant("(ssv)", ("org.a11y.Status", prop, GLib.Variant("b", True))),
+            None, flags, 2000, None,
+        )
+    return address
 
 
 def collect_atspi_tree(pid, wait_secs=5.0, max_nodes=10000, max_depth=60, include_text_bounds=True):
@@ -735,6 +758,7 @@ def main(argv=None):
 
     p_enable = sub.add_parser("enable")
     p_enable.add_argument("--timeout", type=float, default=8.0)
+    p_enable.add_argument("--launcher-pid", required=True, type=int)
 
     p_dump = sub.add_parser("dump")
     p_dump.add_argument("pid", type=int)
@@ -749,7 +773,7 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     if args.command == "enable":
-        print(enable_atspi_bus(timeout_secs=args.timeout))
+        print(enable_atspi_bus(args.launcher_pid, timeout_secs=args.timeout))
         return 0
 
     if args.command == "dump":

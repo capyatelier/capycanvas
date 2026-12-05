@@ -3,7 +3,7 @@ use std::{cell::Cell, collections::HashMap, sync::Arc};
 use accesskit::{Action, NodeId, Role};
 use ctk::a11y::{FocusPriority, labeled_button, labeled_node};
 use ctk::{
-    DEFAULT_DRAG_SLOP, DoubleClickTracker, Effect, GestureArbiter,
+    DEFAULT_DRAG_SLOP, DoubleClickTracker, GestureArbiter,
     GestureDecision, ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry,
     InlineTextEditor, Interaction, KeyPress, PointerEvent, PointerPhase, ScrollAreaKey,
     ScrollBinding, ScrollView, SliderGroup, Span, Update, VirtualList, allows_drag_scroll,
@@ -38,8 +38,8 @@ use crate::panels::{
 };
 use crate::popup::active_document_id_str;
 use crate::{
-    SliderId, host::DirectGestureBinding, inventory::ElementKind,
-    panel_ctx::PanelContentContext, property_nodes::PropertyTarget,
+    SliderId, inventory::ElementKind,
+    panel_ctx::PanelContentContext,
     targets::{A11yBinding, LayerA11yKind, hit_test_layer_row_scrolled, hit_test_scroll},
 };
 
@@ -85,7 +85,6 @@ struct LayerRowDrag {
     document: u64,
     id: u64,
     thumbnail_rect: Rect,
-    transform_id: Option<TransformId>,
     scroll_binding: Option<(ScrollId, Option<TransformId>, f32, f32)>,
     can_swipe_left: bool,
     can_reorder: bool,
@@ -195,29 +194,6 @@ impl LayersPanel {
         else { self.swipe_offsets.insert(id, to); }
     }
 
-    pub(crate) fn active_direct_gesture(&self) -> Option<DirectGestureBinding> {
-        if let Some(binding) = self.sliders.direct_gesture() { return Some(binding); }
-        let Some(drag) = &self.row_drag else { return self.scroll.direct_gesture() };
-        match drag.arbiter.decision {
-            GestureDecision::VerticalScroll => {
-                let (_, Some(tx), max_y, start_y) = drag.scroll_binding? else { return None };
-                Some(DirectGestureBinding::Scroll {
-                    key: self.scroll.key(), transform_id: tx, origin_y: drag.arbiter.origin[1],
-                    start_offset_y: start_y, max_scroll_y: max_y, slop_cleared: true,
-                })
-            }
-            GestureDecision::HorizontalSwipe => {
-                let min_x = if drag.can_swipe_left { -SWIPE_REVEAL_WIDTH } else { 0.0 };
-                let max_x = drag.right_swipe.as_ref().map_or(0.0, |_| LAYER_SWIPE_RIGHT_THRESHOLD + LAYER_SWIPE_RIGHT_OVERSCROLL);
-                Some(DirectGestureBinding::Translate {
-                    transforms: ctk::DirectTransforms::One(drag.transform_id?), origin: drag.arbiter.origin, base_offset: [0.0, 0.0],
-                    axis_mask: [1.0, 0.0], clamp_min: [min_x, 0.0], clamp_max: [max_x, 0.0],
-                })
-            }
-            GestureDecision::Undecided | GestureDecision::Drag => None,
-        }
-    }
-
     fn start_rename(&mut self, id: u64, snapshot: Option<&UiSnapshot>, scale: f32) {
         self.last_scale = scale;
         let init = snapshot.and_then(|s| s.document.layers.iter().find(|l| l.id == id)).map_or("", |l| l.label.as_str());
@@ -278,7 +254,7 @@ impl LayersPanel {
                     self.bump();
                     Update::consumed().with_focus(self.rename_node).with_ime_changed()
                 },
-                Some(PanelPart::LayerRow { id, tx, geometry, can_swipe_left, right_swipe, .. }) => {
+                Some(PanelPart::LayerRow { id, geometry, can_swipe_left, right_swipe, .. }) => {
                     let geometry = geometry.at_body(hit_r);
                     let can_rename = ctx.snapshot.and_then(|s| s.document.layers.iter().find(|l| l.id == *id)).is_some_and(|l| l.can_rename);
                     if self.last_layer_click.record(*id, event.pos, event.now_ns) && can_rename {
@@ -305,7 +281,7 @@ impl LayersPanel {
                     let at_rest = self.swipe_offsets.get(id).is_none_or(|offset| offset.abs() <= POLICY_SWIPE_OFFSET_EPSILON);
                     let can_reorder = layer.is_some_and(|l| l.can_drag(source, handle, at_rest));
                     self.row_drag = Some(LayerRowDrag {
-                        document, id: *id, thumbnail_rect: geometry.thumb, transform_id: Some(*tx), scroll_binding,
+                        document, id: *id, thumbnail_rect: geometry.thumb, scroll_binding,
                         can_swipe_left: *can_swipe_left, can_reorder, prefer_drag: handle && can_reorder, right_swipe: right_swipe.clone(),
                         arbiter: GestureArbiter::new(event.pos, event.now_ns, DEFAULT_DRAG_SLOP), drop_target: None,
                     });
@@ -324,6 +300,7 @@ impl LayersPanel {
                 let (dx, dy) = (event.pos[0] - ox, event.pos[1] - oy);
                 let can_scroll = drag.scroll_binding.is_some_and(|(_, _, max_y, _)| max_y > 0.5);
                 let allow_swipe = allows_drag_scroll(event.source);
+                let previous_decision = drag.arbiter.decision;
                 match drag.arbiter.arbitrate(event.pos, event.source, allow_swipe && drag.can_swipe_left, allow_swipe && drag.right_swipe.is_some(), can_scroll, drag.prefer_drag) {
                     GestureDecision::Undecided => {}
                     GestureDecision::HorizontalSwipe => {
@@ -332,17 +309,16 @@ impl LayersPanel {
                             else if dx > 0.0 && drag.right_swipe.is_some() { dx.clamp(0.0, max_r) } else { 0.0 };
                         self.swipe_returns.remove(&drag.id);
                         self.swipe_offsets.insert(drag.id, clamped);
-                        if let Some(tx) = drag.transform_id { resp.push_effect(Effect::OverrideTransform(tx, [clamped, 0.0])); }
                         self.bump();
                         resp.rebuild = true;
                     }
                     GestureDecision::VerticalScroll => {
                         drag.arbiter.update_velocity(event.pos, event.now_ns);
-                        if let Some((_, stx, max_y, start_y)) = drag.scroll_binding { self.scroll.apply_offset(start_y - dy, max_y, stx, &mut resp); }
+                        if let Some((_, _, max_y, start_y)) = drag.scroll_binding { self.scroll.apply_offset(start_y - dy, max_y, &mut resp); }
                     }
                     GestureDecision::Drag => {
                         let next = drag.can_reorder.then(|| drop_target_at(ctx, drag.id, event.pos)).flatten();
-                        if next != drag.drop_target {
+                        if drag.can_reorder && (previous_decision != GestureDecision::Drag || next != drag.drop_target) {
                             drag.drop_target = next;
                             self.bump();
                             resp.rebuild = true;
@@ -353,11 +329,7 @@ impl LayersPanel {
             }
             PointerPhase::Up => {
                 let Some(drag) = self.row_drag.take() else { return handle_scroll_view_pointer(&mut self.scroll, event, part, ctx); };
-                let clear_tx = match (drag.arbiter.decision, drag.scroll_binding) {
-                    (GestureDecision::VerticalScroll, Some((_, Some(tx), _, _))) => Some(tx),
-                    _ => drag.transform_id,
-                };
-                let mut resp = Update::consumed().with_release().with_clear_override_opt(clear_tx);
+                let mut resp = Update::consumed().with_release();
                 match drag.arbiter.decision {
                     GestureDecision::Undecided => {
                         let layer = ctx.snapshot.and_then(|s| s.document.layers.iter().find(|l| l.id == drag.id));
@@ -424,8 +396,7 @@ impl LayersPanel {
             self.swipe_offsets.remove(&drag.id);
             self.swipe_returns.remove(&drag.id);
             self.bump();
-            let clear_tx = drag.scroll_binding.and_then(|(_, stx, _, _)| stx).or(drag.transform_id);
-            resp.merge(Update::consumed().with_release().with_clear_override_opt(clear_tx).with_rebuild());
+            resp.merge(Update::consumed().with_release().with_rebuild());
         }
         resp
     }
@@ -495,7 +466,7 @@ impl PanelModule for LayersPanel {
             | PanelEvent::LongPress { event: ctk::LongPressEvent { pos, .. }, part, ctx, .. } => self.open_row_context(part, Rect::new(pos[0], pos[1], 1.0, 1.0), None, ctx),
             PanelEvent::ContextMenu { part, anchor, opener, ctx } => self.open_row_context(Some(part), anchor, Some(opener), ctx),
             PanelEvent::Activate { key, ctx, .. } if key == footer_more_key() => self.open_footer_more(ctx),
-            PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { tx, max_scroll_y, .. }, .. } => self.scroll.handle_wheel(delta[1], *max_scroll_y, Some(*tx)),
+            PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { max_scroll_y, .. }, .. } => self.scroll.handle_wheel(delta[1], *max_scroll_y),
             PanelEvent::Key { key, focused, .. } => self.handle_key(key, focused),
             PanelEvent::Ime(i) => self.handle_ime(i),
             PanelEvent::FocusLost(node) if node == self.rename_node => self.commit_rename_on_focus_lost(),
@@ -570,7 +541,6 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
             let layer = &layers[idx];
             let swipe_dx = state.swipe_offsets.get(&layer.id).copied().unwrap_or(0.0);
             let off_x = if swipe_dx.abs() > POLICY_SWIPE_OFFSET_EPSILON { swipe_dx } else { 0.0 };
-            let row_tx = ctx.alloc_transform(PropertyTarget::LayerRow(ctx.panel_mount, layer.id), Some(scope.transform), [off_x, 0.0], [1.0, 1.0]);
             if swipe_dx < -POLICY_SWIPE_TRAY_SHOW_THRESHOLD && !layer.swipe_actions.is_empty() {
                 let count = layer.swipe_actions.len().min(3);
                 for (ai, sa) in layer.swipe_actions.iter().take(count).enumerate() {
@@ -580,7 +550,8 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
                     if sa.enabled { ctx.push_action_hit(ar, key, UiAction::Layer { action: sa.action.clone() }); }
                 }
             }
-            let layout = LayerRowLayout { idx, row_r, row_tx, swipe_dx, list_node, compact };
+            let row_r = row_r.translate(off_x, 0.0);
+            let layout = LayerRowLayout { idx, row_r, list_node, compact };
             let (row_rename, thumb_r) = paint_layer_row(ctx, state, layer, layout, doc_id_str, doc_id_arc.as_ref());
             if row_rename.is_some() { rename_box = row_rename; }
             if state.dragging_id == Some(layer.id) { paint_layer_drag_ghost(&mut ctx.paint, ctx.theme, row_r, &layer.label); }
@@ -637,7 +608,7 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect, doc_id: Op
     }
 }
 
-struct LayerRowLayout { idx: usize, row_r: Rect, row_tx: TransformId, swipe_dx: f32, list_node: NodeId, compact: bool }
+struct LayerRowLayout { idx: usize, row_r: Rect, list_node: NodeId, compact: bool }
 
 fn control_action(document: u64, layer: &LayerState, control: LayerRowControl) -> (u64, Option<UiAction>) {
     use LayerRowControl as C;
@@ -658,19 +629,18 @@ fn control_action(document: u64, layer: &LayerState, control: LayerRowControl) -
 }
 
 fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'_>, layer: &LayerState, layout: LayerRowLayout, doc_id_str: Option<&str>, doc_id: Option<&Arc<str>>) -> (Option<Rect>, Rect) {
-    let LayerRowLayout { idx, row_r, row_tx, swipe_dx, list_node, compact } = layout;
+    let LayerRowLayout { idx, row_r, list_node, compact } = layout;
     let active_rename = state.inline_rename.and_then(|(id, g)| (id == layer.id).then_some(g));
     let view = LayerRowView::with_mode(row_r, layer, &ctx.theme.metrics, active_rename, ctx.slider_override(&SliderId::LayerOpacity(layer.id)), compact);
-    let shifted = |rect: Rect| rect.translate(swipe_dx, 0.0);
     let row_node = layer_row_node_id(ctx.panel_mount, doc_id_str, layer.id);
     let document = ctx.snapshot.document.document_file.epoch;
     let row_part = PanelPart::LayerRow {
-        document, id: layer.id, tx: row_tx, geometry: view.hit_geometry(),
+        document, id: layer.id, geometry: view.hit_geometry(),
         can_swipe_left: !layer.swipe_actions.is_empty(), right_swipe: layer.right_swipe.clone(),
     };
     let mut interaction = LayerRowInteraction::default();
     interaction.row = ctx.interaction_for(&row_part, Some(row_node));
-    let body_hit = ctx.mount_control(shifted(view.body), row_part, row_node, CursorIcon::Default, crate::panel_ctx::MountedFocus::Button, None).map(|(_, bounds)| bounds);
+    let body_hit = ctx.mount_control(view.body, row_part, row_node, CursorIcon::Default, crate::panel_ctx::MountedFocus::Button, None).map(|(_, bounds)| bounds);
     let (mut vis_hit, mut sel_hit) = (None, None);
     for (control, rect) in view.controls() {
         let (key, action) = control_action(document, layer, control);
@@ -679,7 +649,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
             if let Some(action) = action {
                 let part = PanelPart::Action { key, action };
                 let node = ctx.button_node(&part.key()).unwrap();
-                if let Some((hit, bounds)) = ctx.mount_control(shifted(rect), part, node, CursorIcon::Pointer, crate::panel_ctx::MountedFocus::Button, None)
+                if let Some((hit, bounds)) = ctx.mount_control(rect, part, node, CursorIcon::Pointer, crate::panel_ctx::MountedFocus::Button, None)
                     && idx < 512 && ctx.declares_a11y()
                 {
                     let label = ctx.snapshot.settings.localization.text(MessageId::NATIVE_LAYERS_MASK_PREVIEW);
@@ -695,20 +665,19 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
             }
             continue;
         }
-        let hit = action.and_then(|action| ctx.push_action_hit(shifted(rect), key, action));
+        let hit = action.and_then(|action| ctx.push_action_hit(rect, key, action));
         match control { LayerRowControl::Visibility => vis_hit = hit, LayerRowControl::Selection => sel_hit = hit, _ => {} }
     }
     let rn = ctx.scoped_node(LAYER_RENAME_NODE_ID);
     let rename_hit = view.rename_box.and_then(|rect| {
         let part = PanelPart::LayerRenameInput { id: layer.id };
         interaction.rename = ctx.interaction_for(&part, Some(rn));
-        ctx.mount_control(shifted(rect), part, rn, CursorIcon::Text, crate::panel_ctx::MountedFocus::Text, None).map(|(_, bounds)| bounds)
+        ctx.mount_control(rect, part, rn, CursorIcon::Text, crate::panel_ctx::MountedFocus::Text, None).map(|(_, bounds)| bounds)
     });
     let thumb_tex = view.wants_thumbnail().then(|| resolve_thumbnail(ctx, state.thumbnails, layer.id, layer.paint_revision, false)).flatten();
     let mask_tex = view.slots.mask.and_then(|_| layer.mask_id.and_then(|id| resolve_thumbnail(ctx, state.thumbnails, id, layer.mask_revision, true)));
     let sy = ctx.paint.scroll_y();
     let clip = ctx.visible_clip();
-    let prev_tx = std::mem::replace(&mut ctx.paint.transform, row_tx);
     let mut inventory = ctx.inventory.as_deref_mut();
     view.paint(&mut ctx.paint, ctx.theme, &interaction, thumb_tex, mask_tex, state.dragging_id == Some(layer.id),
         |kind, rect, label| if let Some(inv) = inventory.as_deref_mut() {
@@ -716,9 +685,8 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
                 LayerRowElement::Row => ElementKind::ListRow, LayerRowElement::Button => ElementKind::Button,
                 LayerRowElement::Drawing => ElementKind::CustomDrawing, LayerRowElement::Label => ElementKind::TextRun,
             };
-            inv.record_visible(kind, shifted(rect), label, sy, clip);
+            inv.record_visible(kind, rect, label, sy, clip);
         });
-    ctx.paint.transform = prev_tx;
 
     if idx < 512 && ctx.declares_a11y() && let Some(body_hit) = body_hit {
         let loc = &*ctx.snapshot.settings.localization;
@@ -760,7 +728,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
             ctx.declare(Some(row_node), nn, || labeled_button(format!("layer-{}-name", layer.id), layer.label.as_str(), name_hit));
         }
     }
-    (view.rename_box.map(|r| shifted(r).translate(0.0, -sy)), view.slots.thumb)
+    (view.rename_box.map(|r| r.translate(0.0, -sy)), view.slots.thumb)
 }
 
 fn paint_layers_footer(ctx: &mut PanelContentContext<'_>, rect: Rect) -> Option<(NodeId, Rect, f32)> {
@@ -848,7 +816,7 @@ mod tests {
         let stale_mask = PanelPart::Action { key: mask_action_key(1, 42), action: UiAction::Layer { action: LayerAction::Select { id: 42, mask: true } } };
         let stale = panel.handle_pointer(&ev, Some(&stale_mask), Rect::new(0., 0., 28., 28.), &mut pctx);
         assert!(stale.consumed && stale.ops.is_empty());
-        let stale_row = PanelPart::LayerRow { document: 1, id: 42, tx: TransformId::ROOT,
+        let stale_row = PanelPart::LayerRow { document: 1, id: 42,
             geometry: layer_ui_kit::components::layer_row::LayerRowHitGeometry { row: Rect::new(0., 0., 80., 40.), thumb: Rect::new(0., 0., 28., 28.), grip: None },
             can_swipe_left: false, right_swipe: None };
         let stale = panel.handle_pointer(&ev, Some(&stale_row), Rect::new(0., 0., 80., 40.), &mut pctx);

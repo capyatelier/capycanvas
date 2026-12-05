@@ -28,11 +28,7 @@ use crate::{
     a11y, glass::GlassSurfaceId, hit::ComponentKey,
     host::{CapyCtx, CapyEventCtx, HostState, empty_event_ctx},
     panels::{AppIntent, PanelPart}, popup::{AppPopupKey, active_document_id_str, menu_sections},
-    retained::{
-        CHROME_DEP_CANVAS_BAR, CHROME_DEP_COMMAND_SEARCH, CHROME_DEP_GLASS, CHROME_DEP_HOST,
-        CHROME_DEP_LAYOUT, CHROME_DEP_LOCALIZATION, CHROME_DEP_THEME, CHROME_DEP_WORKSPACE_UPDATE,
-        CapyPaintCtx,
-    },
+    retained::CapyPaintCtx,
     scene::CapyComponent,
 };
 
@@ -100,39 +96,24 @@ fn open_canvas_menu(state: &HostState) -> Option<CanvasBarMenuId> {
     }
 }
 
-pub(crate) fn canvas_overlay_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
-    let (f, s) = (ctx.frame(), ctx.state());
-    if f.snapshot.is_none() { return 0; }
-    s.generations.stamp_with(
-        CHROME_DEP_HOST
-            | CHROME_DEP_CANVAS_BAR
-            | CHROME_DEP_LOCALIZATION
-            | CHROME_DEP_LAYOUT
-            | CHROME_DEP_THEME
-            | CHROME_DEP_GLASS
-            | CHROME_DEP_WORKSPACE_UPDATE,
-        (f.viewport.map(f32::to_bits), f.scale.to_bits(), f.colors_fp, f.dark, open_canvas_menu(s)),
-    )
-}
-pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
-    let (f, s) = (ctx.frame(), ctx.state());
-    let Some(snap) = f.snapshot else { return };
-    let (theme, loc) = (&f.theme, &snap.settings.localization);
+pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
+    let Some(loc) = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.settings.localization.clone())) else { return };
+    let loc = loc.as_ref();
+    let theme = &inputs.read(|ctx| ctx.frame().theme);
     let Some(mount) = out.mount_id(&ComponentKey::Canvas) else { return };
-    let mut parts = s.parts.take_canvas(mount);
+    let mut parts = ctk::PartTable::new();
     let mut bounds = Rect::ZERO;
-    let fallback_wa = Bounds { x: 0.0, y: 0.0, width: f.viewport[0], height: f.viewport[1] };
-    let wa = f.resolved.map_or(fallback_wa, |r| r.work_area);
-    let status_bounds = f.resolved.map_or(Bounds::default(), |r| r.status);
-    let (mode, bd) = s.glass.surface_state(GlassSurfaceId::HeaderBar(u32::MAX - 1), false);
+    let (mode, bd) = inputs.read(|ctx| ctx.state().glass.surface_state(GlassSurfaceId::HeaderBar(u32::MAX - 1), false));
     let glass = GlassState::new(mode, bd);
 
-    let bar_rect = snap.canvas_bar.as_ref().as_ref().and_then(|bar| {
+    let bar = inputs.read_ref(|ctx| ctx.frame().snapshot?.canvas_bar.as_ref().as_ref());
+    let bar_rect = bar.as_ref().and_then(|bar| {
+        let context = bar.context;
         paint_canvas_bar(
             bar,
-            snap.workspace_update.canvas_bar,
-            snap.canvas_bar_menu(bar.context, CanvasBarMenuId::More).is_some(),
-            open_canvas_menu(s),
+            inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.workspace_update.canvas_bar)),
+            inputs.read(move |ctx| ctx.frame().snapshot.is_some_and(|s| s.canvas_bar_menu(context, CanvasBarMenuId::More).is_some())),
+            inputs.read(|ctx| open_canvas_menu(ctx.state())),
             loc,
             theme,
             glass,
@@ -146,14 +127,16 @@ pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
         out.record_damage(r);
     }
 
-    let base_notice = f
-        .resolved
-        .map(|r| r.notice)
-        .unwrap_or_else(|| NoticePlacement::resolve(f.viewport, wa, status_bounds))
+    let base_notice = inputs.read(|ctx| {
+        let f = ctx.frame();
+        f.resolved.map(|r| r.notice).unwrap_or_else(|| NoticePlacement::resolve(f.viewport,
+            Bounds { x: 0., y: 0., width: f.viewport[0], height: f.viewport[1] }, Bounds::default()))
+    })
         .above(bar_rect.map(rect_to_bounds));
 
     let owner = ComponentKey::Canvas;
-    let notice_rect = snap.host.notice.as_ref().map(|notice| {
+    let notice = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.notice.as_ref());
+    let notice_rect = notice.as_ref().map(|notice| {
         let specs: Vec<NoticeActionSpec<'_>> = notice
             .actions
             .iter()
@@ -185,7 +168,7 @@ pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
         nr
     });
 
-    if let Some(err) = snap.host.host_error.as_deref() {
+    if let Some(err) = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.host_error.as_ref()).as_deref() {
         let err_placement = base_notice.above_notice(notice_rect.map(rect_to_bounds));
         let restart_label = layer_ui::bootstrap_view(loc).restart_canvas;
         let (err_rect, _) = paint_host_error_banner(out, theme, err, restart_label.as_ref(), err_placement, glass, |out, rect| {
@@ -204,7 +187,7 @@ pub(crate) fn build_canvas_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
         );
     }
 
-    s.parts.put_canvas(mount, parts);
+    inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.put_canvas(mount, parts));
     out.set_base_rect(bounds, false);
 }
 
@@ -213,18 +196,18 @@ pub(crate) fn handle_canvas_pointer(
 ) -> Update<AppIntent> {
     let state = ctx.state();
     let down = ev.phase == PointerPhase::Down;
-    hit.and_then(|hit| state.parts.with_overlay(hit, |part| {
+    hit.and_then(|hit| ctx.parts().with_overlay(hit, |part| {
         if down && matches!(part, OverlayPart::CanvasBarAction { enabled: false, .. }
             | OverlayPart::CanvasBarMenu { enabled: false, .. } | OverlayPart::NoticeAction { enabled: false, .. }) {
             return Update::consumed();
         }
         button_pointer_update(ev.phase, interaction.is_hovered(), || {
-            canvas_part_intent(state, part, hit).map_or_else(Update::consumed, Update::intent)
+            canvas_part_intent(state, ctx.hits(), part, hit).map_or_else(Update::consumed, Update::intent)
         })
     })).unwrap_or_else(|| if down { Update::ignored() } else { Update::ignored().with_release() })
 }
 
-pub(crate) fn canvas_part_intent(state: &HostState, part: &OverlayPart, hit: LocalHit) -> Option<AppIntent> {
+pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits, part: &OverlayPart, hit: LocalHit) -> Option<AppIntent> {
     let snap = state.snapshot.as_deref()?;
     match part {
         OverlayPart::CanvasBarAction { context, action, enabled: true, .. }
@@ -233,7 +216,7 @@ pub(crate) fn canvas_part_intent(state: &HostState, part: &OverlayPart, hit: Loc
         }
         OverlayPart::CanvasBarMenu { context, id, enabled: true, .. } => {
             let model = snap.canvas_bar_menu(*context, *id)?;
-            let rect = state.hits.iter().find_map(|(rect, h)| (*h == hit).then_some(*rect))?;
+            let rect = hits.iter().find_map(|(rect, h)| (*h == hit).then_some(*rect))?;
             Some(AppIntent::OpenContextMenu {
                 key: AppPopupKey::CanvasBarMenu { context: *context, id: *id }, model: model.clone(), anchor: rect,
                 opener: Some((hit.mount, part.node())),
@@ -252,32 +235,29 @@ pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
         s.command_search.is_some() || pending_close_confirm(&s.host.requests).is_some()
     })
 }
-pub(crate) fn popups_overlay_fingerprint(ctx: &CapyCtx<'_>) -> u64 {
-    let (f, s) = (ctx.frame(), ctx.state());
-    s.generations.stamp_with(
-        CHROME_DEP_HOST | CHROME_DEP_COMMAND_SEARCH | CHROME_DEP_LAYOUT | CHROME_DEP_LOCALIZATION | CHROME_DEP_THEME,
-        (
-            f.viewport.map(f32::to_bits), f.scale.to_bits(), f.colors_fp,
-            s.workspace.optimistic_layout_key(), s.workspace_close_recovery_open,
-            s.command_search.editor().map(ctk::InlineTextEditor::paint_key),
-        ),
-    )
-}
-pub(crate) fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
-    let (f, s) = (ctx.frame(), ctx.state());
-    let Some(snap) = f.snapshot else { return };
-    let (theme, c, loc) = (&f.theme, &f.theme.palette, &snap.settings.localization);
-    let fallback_wa = Bounds { x: 0.0, y: 0.0, width: f.viewport[0], height: f.viewport[1] };
-    let wa = f.resolved.map_or(fallback_wa, |r| r.work_area);
+pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
+    let Some(loc) = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.settings.localization.clone())) else { return };
+    let loc = loc.as_ref();
+    let theme = &inputs.read(|ctx| ctx.frame().theme);
+    let c = &theme.palette;
+    let viewport = inputs.read(|ctx| ctx.frame().viewport);
+    let wa = inputs.read(|ctx| {
+        let f = ctx.frame();
+        f.resolved.map_or(Bounds { x: 0., y: 0., width: f.viewport[0], height: f.viewport[1] }, |r| r.work_area)
+    });
     let Some(mount) = out.mount_id(&ComponentKey::Popups) else { return };
-    let mut parts = s.parts.take_popups(mount);
+    let mut parts = ctk::PartTable::new();
     let mut reg = |part: OverlayPart| parts.register_hit(mount, part.part_key(), part);
     let mut painted = false;
-    if let (Some(search), Some(editor)) = (snap.command_search.as_ref(), s.command_search.editor()) {
-        paint_command_search(search, editor, loc, wa, f.viewport, theme, &mut reg, out);
+    let search = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.command_search.clone()));
+    if let Some(search) = search.as_deref().and_then(Option::as_ref)
+        && let Some(editor) = inputs.current_frame().state().command_search.editor()
+    {
+        paint_command_search(search, editor, loc, wa, viewport, theme, &mut reg, out);
         painted = true;
     }
-    if let Some((id, heading)) = pending_close_confirm(&snap.host.requests) {
+    if let Some((id, heading)) = inputs.read(|ctx| pending_close_confirm(&ctx.frame().snapshot?.host.requests)
+        .map(|(id, heading)| (id, heading.to_owned()))) {
         let (spec, save) = (layer_ui::new_document_spec(loc), loc.text(MessageId::COMMON_SAVE));
         let buttons = [
             ModalDialogButton::new(spec.cancel.as_ref(), c.control_fill, c.text,
@@ -291,8 +271,8 @@ pub(crate) fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
                 a11y::CLOSE_CONFIRM_SAVE_NODE_ID),
         ];
         ModalDialog {
-            class: CapyDialog::Modal, viewport: f.viewport, card_w: dm::CLOSE_CONFIRM_CARD_WIDTH,
-            heading, description: spec.unsaved_description.as_ref(),
+            class: CapyDialog::Modal, viewport, card_w: dm::CLOSE_CONFIRM_CARD_WIDTH,
+            heading: &heading, description: spec.unsaved_description.as_ref(),
             backdrop: reg(OverlayPart::CloseConfirmBackdrop), buttons: &buttons,
             btn_gap: dm::CLOSE_CONFIRM_BTN_GAP, root_id: a11y::ROOT_NODE_ID,
             dialog_id: a11y::CLOSE_CONFIRM_DIALOG_NODE_ID, focus_id: a11y::CLOSE_CONFIRM_SAVE_NODE_ID,
@@ -300,7 +280,7 @@ pub(crate) fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
         }.paint(out, theme);
         painted = true;
     }
-    if s.workspace_close_recovery_open {
+    if inputs.read(|ctx| ctx.state().workspace_close_recovery_open) {
         let copy = layer_ui::bootstrap_view(loc);
         let buttons = [
             ModalDialogButton::new(copy.common.keep_open.as_ref(), c.control_fill, c.text,
@@ -311,7 +291,7 @@ pub(crate) fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
                 a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID),
         ];
         ModalDialog {
-            class: CapyDialog::Modal, viewport: f.viewport, card_w: dm::RECOVERY_CARD_WIDTH,
+            class: CapyDialog::Modal, viewport, card_w: dm::RECOVERY_CARD_WIDTH,
             heading: copy.recovery.workspace_not_saved.as_ref(),
             description: copy.recovery.close_save_failed.as_ref(),
             backdrop: reg(OverlayPart::WorkspaceCloseRecoveryBackdrop), buttons: &buttons,
@@ -321,16 +301,16 @@ pub(crate) fn build_popups_overlay(ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>
         }.paint(out, theme);
         painted = true;
     }
-    s.parts.put_popups(mount, parts);
-    if painted { out.set_base_rect(Rect::new(0.0, 0.0, f.viewport[0], f.viewport[1]), false); }
+    inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.put_popups(mount, parts));
+    if painted { out.set_base_rect(Rect::new(0.0, 0.0, viewport[0], viewport[1]), false); }
 }
 
 pub(crate) fn handle_popups_pointer(
     ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent,
 ) -> Update<AppIntent> {
     if ev.phase != PointerPhase::Down { return Update::ignored(); }
+    let mut update = hit.and_then(|h| ctx.parts().with_overlay(h, |p| popup_part_update(ctx.state(), p))).unwrap_or_else(Update::ignored);
     let state = ctx.state_mut();
-    let mut update = hit.and_then(|h| state.parts.with_overlay(h, |p| popup_part_update(state, p))).unwrap_or_else(Update::ignored);
     if update.last_focus() == Some(a11y::COMMAND_SEARCH_NODE_ID)
         && let Some(rect) = crate::targets::target_rect(state, crate::TargetQuery::CommandSearch)
     {
@@ -372,11 +352,12 @@ fn popup_part_update(state: &HostState, part: &OverlayPart) -> Update<AppIntent>
     }
 }
 
-pub(crate) fn overlay_click(state: &HostState, node: NodeId) -> Option<Update<AppIntent>> {
-    state.hits.iter().find_map(|(_, hit)| state.parts.with_overlay(*hit, |part| (part.node() == Some(node)).then(|| {
+pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Update<AppIntent>> {
+    let state = ctx.state();
+    ctx.hits().iter().find_map(|(_, hit)| ctx.parts().with_overlay(*hit, |part| (part.node() == Some(node)).then(|| {
         match part {
             OverlayPart::CanvasBarAction { .. } | OverlayPart::CanvasBarMenu { .. } | OverlayPart::NoticeAction { .. } | OverlayPart::RestartCanvas =>
-                canvas_part_intent(state, part, *hit).map_or_else(Update::consumed, Update::intent),
+                canvas_part_intent(state, ctx.hits(), part, *hit).map_or_else(Update::consumed, Update::intent),
             _ => popup_part_update(state, part),
         }
     })).flatten())
@@ -407,7 +388,7 @@ pub(crate) fn handle_popups_key(
     }
     if s.popups.top_menu().is_some() {
         let style = menu_style_for_state(s, s.popups.open_menu_key());
-        let vp = Rect::new(0.0, 0.0, s.last_viewport[0], s.last_viewport[1]);
+        let vp = s.popups.viewport();
         return match s.popups.handle_menu_key(key, &style, vp, now_ns) {
             MenuKeyOutcome::Moved(_) => {
                 if s.popups.depth() == 1 && matches!(key.keysym, ctk::text_edit::KEYSYM_LEFT | ctk::text_edit::KEYSYM_RIGHT)
@@ -568,7 +549,7 @@ pub(crate) fn open_context_menu(
         anchor, &style, input_ns, opener, out, empty_event_ctx,
     );
     if opened { state.popups.prefer_submenu_pages(pages); }
-    if out.glass_changed { state.generations.bump_glass(); }
+    if out.glass_changed { state.shell.epochs.bump_glass(); }
     opened
 }
 pub(crate) fn open_app_menu_in(
@@ -609,7 +590,7 @@ pub(crate) fn close_menu_in(
     out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
     let closed = close_menu_popup(components, state, now_ns, out, empty_event_ctx);
-    if out.glass_changed { state.generations.bump_glass(); }
+    if out.glass_changed { state.shell.epochs.bump_glass(); }
     closed
 }
 

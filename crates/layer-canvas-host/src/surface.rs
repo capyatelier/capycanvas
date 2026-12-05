@@ -7,6 +7,7 @@ use crate::{display_color::ViewColor, frame_clock::FrameClock, pacing::StrokeFra
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Geometry {
+    pub epoch: u64,
     pub position: [i32; 2],
     pub scale: i32,
     pub corner_radius: f32,

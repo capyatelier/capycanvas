@@ -169,6 +169,8 @@ impl<K: Clone> TreeBuilder<K> {
         self.current_owner = prev;
     }
 
+    pub fn finish_update(self, root_node: Node) -> TreeUpdate { self.finish(root_node).update }
+
     pub(crate) fn finish(mut self, root_node: Node) -> BuiltTree<K> {
         self.flush_deferred();
         self.current_owner = None;

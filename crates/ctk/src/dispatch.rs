@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use ctk_scene::{Rect, TransformId};
+use ctk_scene::{Rect};
 
 use crate::motion::ScrollFlingAnim;
 use crate::mount::MountId;
@@ -251,8 +251,8 @@ pub(crate) enum CaptureAction {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Effect {
-    OverrideTransform(TransformId, [f32; 2]),
-    ClearOverride(TransformId),
+
+
     ScrollTo(ScrollAreaKey, f32),
     StartFling(ScrollFlingAnim),
     CancelFling(ScrollAreaKey),
@@ -261,15 +261,14 @@ pub enum Effect {
 #[derive(Clone, Copy, Debug)]
 pub struct OptimisticDrag<K> {
     pub kind: K,
-    pub transform_id: Option<TransformId>,
     pub origin: [f32; 2],
     pub current: [f32; 2],
     pub release_pending_seq: Option<u64>,
 }
 
 impl<K> OptimisticDrag<K> {
-    pub fn start(kind: K, transform_id: Option<TransformId>, origin: [f32; 2]) -> Self {
-        Self { kind, transform_id, origin, current: origin, release_pending_seq: None }
+    pub fn start(kind: K, origin: [f32; 2]) -> Self {
+        Self { kind, origin, current: origin, release_pending_seq: None }
     }
 
     pub fn is_released(&self) -> bool {
@@ -290,35 +289,18 @@ impl<K> OptimisticDrag<K> {
         self.delta()
     }
 
-    pub fn release(&mut self, pos: [f32; 2], seq: u64) -> Option<TransformId> {
+    pub fn release(&mut self, pos: [f32; 2], seq: u64) {
         self.current = pos;
         self.release_pending_seq = Some(seq);
-        self.transform_id
     }
 
-    pub fn reconcile(slot: &mut Option<Self>, acked_seq: u64) -> (bool, Option<TransformId>) {
-        if !slot
-            .as_ref()
-            .and_then(|d| d.release_pending_seq)
-            .is_some_and(|seq| acked_seq >= seq)
-        {
-            return (false, None);
-        }
-        (true, slot.take().and_then(|d| d.transform_id))
+    pub fn reconcile(slot: &mut Option<Self>, acked_seq: u64) -> bool {
+        if slot.as_ref().and_then(|d| d.release_pending_seq).is_some_and(|seq| seq <= acked_seq) {
+            *slot = None;
+            true
+        } else { false }
     }
 
-    pub fn direct_gesture(&self, base_offset: [f32; 2]) -> Option<crate::motion::DirectGestureBinding> {
-        if self.is_released() {
-            return None;
-        }
-        Some(crate::motion::DirectGestureBinding::translate(
-            crate::DirectTransforms::One(self.transform_id?),
-            self.origin,
-            base_offset,
-            [1.0, 1.0],
-            1.0e6,
-        ))
-    }
 }
 
 pub fn click_button_pointer<I>(

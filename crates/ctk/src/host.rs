@@ -113,7 +113,7 @@ struct HoverSample {
 }
 
 pub struct WindowShell<PK, PM, G, T, O> {
-    pub hits: OwnedHits<T, O>,
+    pub hits: std::sync::Arc<OwnedHits<T, O>>,
     pub glass: GlassOwnership<G>,
     pub motion: CompositorMotionState,
     pub popups: PopupStack<PK, PM>,
@@ -122,7 +122,6 @@ pub struct WindowShell<PK, PM, G, T, O> {
     pub last_viewport: [f32; 2],
     pub last_scale: f32,
     pub next_action_seq: u64,
-    pub chrome_rev_counter: u64,
     pub pending_full_redraw: bool,
     canvas_cursor_hint: CursorIcon,
     hovered_cursor: Option<CursorIcon>,
@@ -148,7 +147,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         G: Copy + Eq + Hash,
     {
         Self {
-            hits: OwnedHits::new(),
+            hits: std::sync::Arc::new(OwnedHits::new()),
             glass: GlassOwnership::new(),
             motion: CompositorMotionState::new(),
             popups: PopupStack::new(),
@@ -157,7 +156,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             last_viewport: [1200.0, 900.0],
             last_scale: 1.0,
             next_action_seq: 1,
-            chrome_rev_counter: 1,
             pending_full_redraw: true,
             canvas_cursor_hint: CursorIcon::Default,
             hovered_cursor: None,
@@ -205,30 +203,14 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         }
     }
 
-    pub fn can_rehit_hover_cursor(&self) -> bool {
-        self.hover_sample.is_some() && self.capture_cursor.is_none() && self.popups.top_menu().is_none()
-    }
-
-    pub fn rehit_hover_cursor(&mut self, scrolls: &[ScrollHitOffset]) -> bool {
-        if !self.can_rehit_hover_cursor() { return false; }
-        let Some(sample) = self.hover_sample else { return false; };
-        let next = self.hits.cursor_at(sample.pos, scrolls);
-        self.set_hovered_cursor(next)
+    pub fn retained_hover(&self) -> Option<([f32; 2], Option<PointerSource>, KeyModifiers)> {
+        self.hover_sample.map(|sample| (sample.pos, sample.source, sample.modifiers))
     }
 
     pub fn next_action_seq(&mut self) -> u64 {
         let seq = self.next_action_seq;
         self.next_action_seq += 1;
         seq
-    }
-
-    pub fn next_chrome_rev(&mut self) -> u64
-    where
-        G: Copy + Eq + Hash,
-    {
-        let rev = self.chrome_rev_counter.max(self.glass.chrome_presented() + 1);
-        self.chrome_rev_counter = rev + 1;
-        rev
     }
 
     pub fn desired_cursor(&self) -> CursorIcon {
@@ -303,8 +285,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     where
         G: Copy + Eq + Hash,
     {
-        let handoff = self.next_chrome_rev();
-        let settled = self.glass.mark_all_moving_settled(handoff);
+        let settled = self.glass.mark_all_moving_settled();
         if settled {
             self.epochs.bump_glass();
         }
@@ -319,9 +300,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         let mut settled_any = false;
         for target in finished {
             if let Some(surface) = map(target) {
-                let rev = self.next_chrome_rev();
-                self.glass.mark_settled(surface, rev);
-                settled_any = true;
+                settled_any |= self.glass.mark_settled(surface);
             }
         }
         if settled_any {
@@ -397,6 +376,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
 
     pub fn dismiss_top_popup<C: Component<Key = O>>(&mut self, components: &mut Components<C>) -> bool {
         let (changed, closed) = self.popups.dismiss_top();
+        self.last_tooltip_key = None;
         if closed {
             components.clear_hover_for(&self.popup_key);
             self.hovered_cursor = None;
@@ -408,16 +388,19 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         changed
     }
 
+    pub fn close_tooltip(&mut self) -> bool {
+        self.last_tooltip_key = None;
+        self.popups.close_tooltip()
+    }
+
     pub fn dismiss_all_popups<C: Component<Key = O>>(&mut self, components: &mut Components<C>) -> bool {
         let (menu, tip) = self.popups.dismiss_all();
+        self.last_tooltip_key = None;
         if menu {
             components.clear_hover_for(&self.popup_key);
             self.hovered_cursor = None;
         }
-        if menu || tip {
-            self.last_tooltip_key = None;
-            self.epochs.bump_popup();
-        }
+        if menu || tip { self.epochs.bump_popup(); }
         menu || tip
     }
 
@@ -504,6 +487,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     pub fn dispatch_hover<C: Component<Key = O, Target = T>, Msg>(
         &mut self,
         components: &mut Components<C>,
+        hits: &OwnedHits<T, O>,
         has_active_drag: bool,
         pos: Option<[f32; 2]>,
         source: Option<PointerSource>,
@@ -511,6 +495,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         scrolls: &[ScrollHitOffset],
         tooltip_epoch: u64,
         now_ns: u64,
+        tooltip_style: &TooltipStyle,
         tooltip_for: impl FnOnce(&T) -> Option<String>,
     ) -> WindowOutcome<Msg>
     where
@@ -521,57 +506,31 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         let effective_pos = self.remember_hover(pos, source, modifiers);
         let prev_cursor = self.desired_cursor();
         let before = components.interaction_snapshot();
-        if self.popups.top_menu().is_none() {
-            let next_hover = effective_pos
-                .filter(|_| !has_active_drag)
-                .and_then(|pt| {
-                    self.hits
-                        .hit_test_owned_scrolled(pt, scrolls)
-                        .map(|(_, o, t, _)| (o, t.clone()))
-                });
-            let next_cursor = effective_pos
-                .filter(|_| !has_active_drag)
-                .and_then(|pt| self.hits.cursor_at(pt, scrolls));
-            self.set_hovered_cursor(next_cursor);
-            components.route_hover(next_hover);
+        let menu_open = self.popups.top_menu().is_some();
+        let pt = effective_pos.filter(|_| !menu_open && !has_active_drag && self.capture_cursor.is_none());
+        let next = pt.and_then(|p| hits.hit_test_owned_scrolled(p, scrolls));
+        if !menu_open {
+            let cursor = pt.and_then(|p| hits.cursor_at(p, scrolls));
+            self.set_hovered_cursor(cursor);
+            components.route_hover(next.as_ref().map(|(_, owner, target, _)| (owner.clone(), (**target).clone())));
         } else {
             components.clear_hover_if(|k, _| k != &self.popup_key);
         }
         self.invalidate_pointer_paint(components, &before, &mut out);
-        if self.desired_cursor() != prev_cursor {
-            out.cursor_changed = true;
-        }
-        let Some(pt) = effective_pos.filter(|_| self.popups.top_menu().is_none() && !has_active_drag)
-        else {
+        out.cursor_changed = self.desired_cursor() != prev_cursor;
+        let changed = if pt.is_none() {
+            self.close_tooltip()
+        } else if let Some((_, _, target, rect)) = next {
+            let same_target = self.last_tooltip_key.as_ref().is_some_and(|(prev, _)| prev == target);
+            if same_target && self.last_tooltip_key.as_ref().is_some_and(|(_, ep)| *ep == tooltip_epoch) {
+                self.popups.reanchor_tooltip(rect)
+            } else {
+                self.last_tooltip_key = Some((target.clone(), tooltip_epoch));
+                self.popups.derive_tooltip(tooltip_for(target).map(|text| (text, rect)), same_target, tooltip_style, now_ns)
+            }
+        } else {
             self.last_tooltip_key = None;
-            if self.popups.close_tooltip() {
-                out.popup_changed = true;
-                out.a11y_changed = true;
-                self.epochs.bump_popup();
-            }
-            return out;
-        };
-        let hit = self.hits.hit_test_scrolled(pt, scrolls);
-        let changed = match hit {
-            Some((_, target, rect)) => {
-                let same = self
-                    .last_tooltip_key
-                    .as_ref()
-                    .is_some_and(|(prev, ep)| prev == target && *ep == tooltip_epoch);
-                if same {
-                    false
-                } else {
-                    self.last_tooltip_key = Some((target.clone(), tooltip_epoch));
-                    match tooltip_for(target) {
-                        Some(text) => self.popups.arm_tooltip(text, rect, now_ns),
-                        None => self.popups.close_tooltip(),
-                    }
-                }
-            }
-            None => {
-                self.last_tooltip_key = None;
-                self.popups.close_tooltip()
-            }
+            self.popups.derive_tooltip(None, false, tooltip_style, now_ns)
         };
         if changed {
             out.popup_changed = true;
@@ -612,7 +571,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
                 let binding = scrolls.get(&key)?;
                 Some(DirectScrollTarget {
                     key,
-                    transform_id: binding.transform_id,
+                    scroll_id: binding.scroll_id,
                     viewport_rect: *rect,
                     offset_y: offset_of(key).clamp(0.0, max_scroll_y),
                     max_scroll_y,
@@ -824,6 +783,7 @@ where
 
 pub fn dispatch_secondary_click<C, S, PK, PM, G>(
     components: &mut Components<C>,
+    hits: &OwnedHits<C::Target, C::Key>,
     state: &mut S,
     scrolls: &[ScrollHitOffset],
     event: SecondaryClickEvent,
@@ -848,7 +808,7 @@ where
         if allows_hover(event.source) {
             let _ = shell.remember_hover(Some(event.pos), Some(event.source), event.modifiers);
         }
-        shell.hits.routed_hit_scrolled(event.pos, scrolls)
+        hits.routed_hit_scrolled(event.pos, scrolls)
     };
     let Some((routed, rect)) = hit else {
         return out;
@@ -876,6 +836,7 @@ where
 
 pub fn dispatch_pointer_event<C, S, PK, PM, G>(
     components: &mut Components<C>,
+    hits: &OwnedHits<C::Target, C::Key>,
     state: &mut S,
     scrolls: &[ScrollHitOffset],
     event: PointerEvent,
@@ -901,13 +862,13 @@ where
     if event.phase == PointerPhase::Down {
         let hit = {
             let shell = state.as_mut();
-            if shell.popups.close_tooltip() {
+            if shell.close_tooltip() {
                 out.popup_changed = true;
                 out.a11y_changed = true;
                 shell.epochs.bump_popup();
             }
-            down_cursor = shell.hits.cursor_at(event.pos, scrolls);
-            shell.hits.routed_hit_scrolled(event.pos, scrolls)
+            down_cursor = hits.cursor_at(event.pos, scrolls);
+            hits.routed_hit_scrolled(event.pos, scrolls)
         };
         if on_down(components, state, &event, &hit, &mut out) {
             return out;
@@ -919,7 +880,7 @@ where
         let shell = state.as_mut();
         (
             shell.desired_cursor(),
-            shell.hits.pointer_hit_scrolled(
+            hits.pointer_hit_scrolled(
                 event.phase,
                 event.pos,
                 components.has_capture(),
@@ -962,7 +923,7 @@ where
     let mut out = WindowOutcome::default();
     let prev_cursor = {
         let shell = state.as_mut();
-        if shell.popups.close_tooltip() {
+        if shell.close_tooltip() {
             out.popup_changed = true;
             out.a11y_changed = true;
             shell.epochs.bump_popup();
@@ -1011,6 +972,8 @@ pub fn dispatch_accessibility_action<C, S, PK, PM, G>(
     components: &mut Components<C>,
     state: &mut S,
     req: &ActionRequest,
+    layout: Option<&crate::component::SemanticLayout<C::Key>>,
+    popup_owner: Option<C::Key>,
     scrolls: &[ScrollHitOffset],
     make_ctx: impl for<'a> FnOnce(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
 ) -> WindowOutcome<C::Msg>
@@ -1021,7 +984,13 @@ where
     let before = state.as_mut().epochs;
     let upd = {
         let mut ctx = make_ctx(state, scrolls);
-        components.route_accessibility_action(&mut ctx, req)
+        if let Some(owner) = popup_owner {
+            components.route_accessibility_action_owned(&mut ctx, req, Some(owner), false)
+        } else if let Some(layout) = layout {
+            components.route_accessibility_action_for_layout(&mut ctx, req, layout)
+        } else {
+            components.route_accessibility_action(&mut ctx, req)
+        }
     };
     let mut out = WindowOutcome::default();
     if let Some(upd) = upd {

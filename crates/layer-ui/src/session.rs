@@ -1,5 +1,5 @@
 use crate::interaction::{Interaction, PointerContact};
-use crate::layout::{EdgeOwner, OwnerResize, ResizeDrag};
+use crate::layout::DividerDrag;
 use crate::*;
 use layer_core::{DefaultBrushPreset, Document, LayerKind, StrokeTool};
 #[cfg(test)]
@@ -364,7 +364,7 @@ pub struct UiSession<R: CanvasRenderer> {
     toolbar_brushes: Vec<layer_core::BrushSnapshot>,
     automatic_camera_revision: u64,
     workspace_view_revision: Option<u64>,
-    divider_drag: Option<(u32, ResizeDrag)>,
+    divider_drag: Option<(u32, DividerDrag)>,
     edge_contacts: edge_contacts::EdgeContacts,
     floating_resize: Option<FloatingResize>,
     floating_auto_fit: Vec<(u32, Vec<Panel>)>,
@@ -2059,6 +2059,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             content_revision: self.workspace_content_revision,
             canvas_bar: self.canvas_bar_presentation().copied(),
             drag: self.workspace_drag.map(|drag| WorkspaceDragPresentation {
+                item: drag.original,
+                position: drag.position,
                 group: drag.floating.and_then(|id| {
                     self.layout(drag.viewport)
                         .groups
@@ -4529,9 +4531,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         return Err("Invalid divider position".into());
                     }
                     if phase == ContactPhase::Down {
-                        let divider = self.divider(id, viewport)?;
-                        let mut drag = ResizeDrag::new(position, divider.bounds);
-                        drag.owner = self.state.workspace.layout.owner_resize(&divider, &self.layout(viewport), position[1]);
+                        let drag = self.layout_resolve_input().begin_divider_drag(id, position, viewport)?;
                         self.workspace_history.begin(&self.state.workspace);
                         self.divider_drag = Some((id, drag));
                         (0, false)
@@ -4540,7 +4540,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                             .divider_drag
                             .filter(|(active, _)| *active == id)
                             else {return Ok(UiChange::default());};
-                        if let Err(error)=self.resize_divider(id, position, viewport, &mut drag) {
+                        let original = &self.workspace_history.gesture_start().ok_or("Divider drag is not active")?.layout;
+                        let resolver = self.layout_resolve_input().with_layout(original);
+                        if let Err(error) = self.state.workspace.layout.drag_divider(id, position, viewport, &mut drag, original, &resolver) {
                             self.divider_drag=None;
                             self.workspace_history.finish(&self.state.workspace);
                             return Err(error);
@@ -5320,111 +5322,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             .into_iter()
             .find(|d| d.id == id)
             .ok_or_else(|| "Unknown divider".into())
-    }
-
-    fn resize_divider(
-        &mut self,
-        id: u32,
-        position: [f32; 2],
-        viewport: [f32; 2],
-        drag: &mut ResizeDrag,
-    ) -> Result<(), String> {
-        let point = drag.position(position);
-        if self.layout(viewport).dividers.iter().find(|d| d.id == id).is_some_and(|d| d.fixed) {
-            return Ok(());
-        }
-        let Some(mut owner) = drag.owner else {
-            return self.state.workspace.layout.resize_workspace(id, point, viewport);
-        };
-        for _ in 0..2 {
-            if !self.state.workspace.layout.owner_open(owner.owner) {
-                if owner.closes(point[0]) {
-                    break;
-                }
-                owner = self.open_owner(owner, id, viewport)?;
-                continue;
-            }
-            if owner.closes(point[0]) {
-                owner = self.close_owner(owner, viewport)?;
-            } else {
-                owner.caught |= owner.catches(point[0]);
-                if owner.caught {
-                    self.state.workspace.layout.resize_workspace(id, point, viewport)?;
-                }
-            }
-            break;
-        }
-        drag.owner = Some(owner);
-        Ok(())
-    }
-
-    fn owner_width(&self, owner: EdgeOwner, viewport: [f32; 2]) -> Option<f32> {
-        let resolved = self.layout(viewport);
-        match owner {
-            EdgeOwner::Member(member) => resolved.collapsed.iter().find_map(|c| c.open.as_ref().filter(|o| o.column == member)).map(|o| o.bounds.width),
-            EdgeOwner::Column(column) | EdgeOwner::Stack(column) => self.state.workspace.layout.column_width_before_resize(column, viewport),
-        }
-    }
-
-    fn open_owner(&mut self, mut owner: OwnerResize, id: u32, viewport: [f32; 2]) -> Result<OwnerResize, String> {
-        let layout = &mut self.state.workspace.layout;
-        match owner.owner {
-            EdgeOwner::Column(column) if owner.caught => {
-                if let Some(c) = layout.collapsed.iter_mut().find(|c| c.root == column) {
-                    c.expanded_width = owner.reopen_width;
-                }
-                layout.set_column_collapsed(column, false, viewport)?;
-            }
-            EdgeOwner::Column(column) => layout.expand_column_for_resize(column, viewport)?,
-            EdgeOwner::Member(member) => {
-                if owner.caught && let Some(c) = layout.collapsed.iter_mut().find(|c| c.root == member) {
-                    c.expanded_width = owner.reopen_width;
-                }
-                layout.column_stack_mut(member).open_column = Some(member);
-            }
-            EdgeOwner::Stack(stack) => {
-                let reach = |c: &CollapsedColumnPlacement| c.bounds.distance_to([c.bounds.x, owner.cross]);
-                let member = self.layout(viewport).collapsed.iter()
-                    .filter(|c| c.stack == stack)
-                    .min_by(|a, b| reach(a).total_cmp(&reach(b)))
-                    .map(|c| c.id)
-                    .ok_or("The stack has no visible member")?;
-                self.state.workspace.layout.column_stack_mut(stack).open_column = Some(member);
-            }
-        }
-        let divider = self.divider(id, viewport)?;
-        owner = self.state.workspace.layout.owner_resize(&divider, &self.layout(viewport), owner.cross)
-            .ok_or("The opened column has no edge")?
-            .opened_from(owner);
-        if !owner.caught {
-            owner.hold = self.owner_width(owner.owner, viewport).ok_or("The opened column is not visible")?;
-        }
-        Ok(owner)
-    }
-
-    fn close_owner(&mut self, mut owner: OwnerResize, viewport: [f32; 2]) -> Result<OwnerResize, String> {
-        if !owner.caught {
-            let mut restored = self.workspace_history.gesture_start().ok_or("Divider drag is not active")?.layout.clone();
-            restored.adopt_runtime(&self.state.workspace.layout);
-            restored.column_scroll.clone_from(&self.state.workspace.layout.column_scroll);
-            self.state.workspace.layout = restored;
-            return Ok(owner);
-        }
-        let root = owner.owner.root();
-        owner.reopen_width = self.owner_width(owner.owner, viewport).unwrap_or(owner.reopen_width);
-        let original = self.workspace_history.gesture_start().and_then(|s| {
-            s.layout.collapsed.iter().find(|c| c.root == root).map(|c| c.expanded_width)
-                .or_else(|| s.layout.column_width_before_resize(root, viewport))
-        });
-        let layout = &mut self.state.workspace.layout;
-        match owner.owner {
-            EdgeOwner::Member(member) => layout.column_stack_mut(member).open_column = None,
-            EdgeOwner::Column(column) | EdgeOwner::Stack(column) => layout.set_column_collapsed(column, true, viewport)?,
-        }
-        if let Some(width) = original && let Some(c) = layout.collapsed.iter_mut().find(|c| c.root == root) {
-            c.expanded_width = width;
-        }
-        Ok(owner)
     }
 
     pub fn input_ui_pending(&self)->bool {self.pressure_meter_changed || self.tilt_meter_changed}

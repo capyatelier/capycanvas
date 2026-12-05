@@ -1,6 +1,63 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+
+#[derive(Default)]
+pub struct ChildGuard {
+    children: Vec<Child>,
+    atspi_launcher: Option<Child>,
+}
+
+impl ChildGuard {
+    pub fn push(&mut self, child: Child) -> &mut Child {
+        self.children.push(child);
+        self.children.last_mut().unwrap()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        for child in self.children.iter_mut().rev() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(launcher) = self.atspi_launcher.as_mut() {
+            if launcher.try_wait().ok().flatten().is_none() {
+                let _ = Command::new("/usr/bin/kill").args(["-TERM", &launcher.id().to_string()]).status();
+            }
+            let _ = launcher.wait();
+        }
+    }
+}
+
+pub fn enable_atspi(guards: &mut ChildGuard, helper: &Path) -> String {
+    let launcher = Command::new("/usr/libexec/at-spi-bus-launcher")
+        .arg("--launch-immediately")
+        .env("ATSPI_DBUS_IMPLEMENTATION", "dbus-daemon")
+        .env_remove("G_DEBUG")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn private AT-SPI launcher");
+    let pid = launcher.id();
+    guards.atspi_launcher = Some(launcher);
+    let output = Command::new("/usr/bin/python3").arg(helper)
+        .args(["enable", "--launcher-pid", &pid.to_string()])
+        .output().expect("enable private AT-SPI bus");
+    assert!(output.status.success(), "AT-SPI enable failed: {}", String::from_utf8_lossy(&output.stderr));
+    let address = String::from_utf8(output.stdout).expect("utf8 AT-SPI address").trim().to_string();
+    assert!(!address.is_empty(), "empty AT-SPI address");
+    eprintln!("AT-SPI private launcher {pid}: {address}");
+
+    let registry = Command::new("/usr/libexec/at-spi2-registryd")
+        .env("AT_SPI_BUS_ADDRESS", &address)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn at-spi2-registryd");
+    guards.push(registry);
+    address
+}
 
 pub type Rect = [f64; 4];
 
@@ -51,6 +108,16 @@ impl Journey {
 }
 
 fn center(r: Rect) -> [f64; 2] { [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5] }
+
+#[allow(dead_code)]
+pub fn empty_rail_below_icons(rail_icon: Rect, panes: &[Rect], icons: &[Rect]) -> Option<Rect> {
+    let contains = |r: Rect, p: [f64; 2]| p[0] >= r[0] && p[0] < r[0] + r[2] && p[1] >= r[1] && p[1] < r[1] + r[3];
+    let pane = panes.iter().copied().find(|r| contains(*r, center(rail_icon)))?;
+    let end = icons.iter().copied().filter(|r| contains(pane, center(*r)))
+        .fold(pane[1], |bottom, icon| bottom.max(icon[1] + icon[3]));
+    let height = pane[1] + pane[3] - end;
+    (height > 8.0).then_some([pane[0], end, pane[2], height])
+}
 
 fn query(helper: &Path, bus: &str, pid: u32, kind: &str, format: &str) -> Option<Vec<f64>> {
     let output = Command::new("/usr/bin/python3").arg(helper)
@@ -205,7 +272,7 @@ fn run_recipe(
         "press" | "drag-size" | "scrub-size" => {
             perform(&[Event::Point(point), Event::Wait(140), Event::Button(true), Event::Wait(100)]);
             outcome.cleanup.insert(0, Event::Button(false));
-            if *numeric == "1" { outcome.cleanup.splice(..0, escape()); }
+            if *numeric == "1" && *cleanup != "escape" { outcome.cleanup.splice(..0, escape()); }
             if *action != "press" {
                 let to = if *action == "drag-size" { [point[0] + rect[2] * 0.2, point[1]] } else { [point[0], point[1] - 16.0] };
                 perform(&[Event::Point(to), Event::Wait(180)]);
@@ -254,18 +321,44 @@ mod tests {
     }
 
     #[test]
+    fn held_readout_releases_before_dismissing_the_editor_but_drag_cancels_before_release() {
+        let rect = [268.0, 386.0, 52.0, 26.0];
+        for (action, cleanup, expected) in [("press", "escape", "release"), ("scrub-size", "", "escape")] {
+            let row = format!("number\t\tsize-readout\t{action}\t\t{cleanup}\t1");
+            let outcome = run_recipe("number", &row, [720.0, 450.0],
+                |_| Some(rect), || Some(18.0), |_| false, |_| {}).unwrap();
+            assert!(outcome.observed);
+            outcome.finish(|events| match expected {
+                "release" => assert!(matches!(events, [Event::Button(false), Event::Key(0xff1b, true), ..])),
+                _ => assert!(matches!(events, [Event::Key(0xff1b, true), Event::Key(0xff1b, false), Event::Wait(_), Event::Button(false), ..])),
+            });
+        }
+    }
+
+    #[test]
+    fn empty_rail_excludes_other_columns_and_mounted_icons() {
+        let rail = [1398.0, 182.0, 36.0, 36.0];
+        let pane = [1398.0, 48.0, 36.0, 820.0];
+        let other = [0.0, 48.0, 36.0, 820.0];
+        assert_eq!(empty_rail_below_icons(rail, &[other, pane], &[rail, [1398.0, 220.0, 36.0, 36.0], [0.0, 700.0, 36.0, 36.0]]),
+            Some([1398.0, 256.0, 36.0, 612.0]));
+        assert!(empty_rail_below_icons(rail, &[pane], &[rail, [1398.0, 830.0, 36.0, 36.0]]).is_none());
+    }
+
+    #[test]
     fn drawer_setup_uses_secondary_native_option_before_rail_click() {
         let rail = [1398.0, 182.0, 36.0, 36.0];
+        let empty = [1398.0, 270.0, 36.0, 550.0];
         let option = [1200.0, 200.0, 150.0, 30.0];
         let drawer = [1100.0, 150.0, 292.0, 500.0];
         let mut points = Vec::new();
         let mut secondary = Vec::new();
-        let result = run_recipe("drawer", "drawer\tenable-drawer:rail:Layers\trail:Layers\tclick\tnative-drawer\tescape\t0", [720.0, 450.0],
-            |kind| match kind { "rail:Layers" => Some(rail), "drawer-setting-off" => Some(option), "native-drawer" => Some(drawer), _ => None },
+        let result = run_recipe("drawer", "drawer\tenable-drawer:rail-empty:Layers\trail:Layers\tclick\tnative-drawer\tescape\t0", [720.0, 450.0],
+            |kind| match kind { "rail-empty:Layers" => Some(empty), "rail:Layers" => Some(rail), "drawer-setting-off" => Some(option), "native-drawer" => Some(drawer), _ => None },
             || None, |_| false, |events| for event in events { match event { Event::Point(p) => points.push(*p), Event::Secondary(down) => secondary.push(*down), _ => {} } },
         ).unwrap();
         assert_eq!(secondary, vec![true, false]);
-        assert_eq!(points, vec![center(rail), center(option), center(rail)]);
+        assert_eq!(points, vec![center(empty), center(option), center(rail)]);
         assert_eq!(result.opener, Some(rail));
         assert_eq!(result.target, Some(drawer));
         assert!(result.observed);

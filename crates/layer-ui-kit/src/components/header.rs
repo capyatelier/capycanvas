@@ -563,14 +563,6 @@ impl DocumentTabDragState {
             && now_ns.saturating_sub(self.anim_start_ns) < TAB_SLIDE_DURATION_NS
     }
 
-    pub fn fingerprint_at(&self, now_ns: u64) -> u64 {
-        let sampled = if self.dragging && self.anim_from != self.target_offsets {
-            now_ns.min(self.anim_start_ns.saturating_add(TAB_SLIDE_DURATION_NS))
-        } else { 0 };
-        hash_key((self.dragging, self.source_index, self.dragged_x.to_bits(),
-            self.anim_start_ns, sampled, self.before_id.as_deref()))
-    }
-
     pub fn pointer_move(&mut self, pos: [f32; 2], now_ns: u64, slop: f32) -> DocumentTabDragStep {
         let delta = [pos[0] - self.origin[0], pos[1] - self.origin[1]];
         if !self.dragging {
@@ -1454,8 +1446,8 @@ mod tests {
         type Msg = ();
 
         fn key(&self) -> u8 { 1 }
-        fn fingerprint(&self, _: &()) -> u64 { 1 }
-        fn build(&mut self, _: &(), out: &mut PaintCtx<'_, (), u8>) {
+
+        fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, (), u8>) {
             if let Some(f) = self.0.take() {
                 f(out);
             }

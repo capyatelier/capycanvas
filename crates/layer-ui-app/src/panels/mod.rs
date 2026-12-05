@@ -27,7 +27,6 @@ use layer_ui_kit::{CAPY_METRICS, CapyMetrics, metric_style_tag, metrics::panel};
 
 use crate::{
     SliderId, header::resolve_header_geometry, hit::{ComponentKey, PanelSlot, SceneHits},
-    host::DirectGestureBinding,
     panel_ctx::{PanelContentContext, resolve_slider_fill_and_text, resolve_slider_position, scroll_keys},
     property_nodes::ScenePropertyNodes, targets::{ScenePartTables, hit_test_scroll},
 };
@@ -92,11 +91,11 @@ pub enum PanelPart {
     NumericDial { id: SliderId, numeric: NumericControl, value: f32 },
     NumericRange { ids: [SliderId; 2], numerics: [NumericControl; 2], values: [f32; 2], vertical: bool },
     ScrollArea { key: ScrollAreaKey, tx: TransformId, max_scroll_y: f32 },
-    Scrollbar { key: ScrollAreaKey, track: Rect, content_height: f32, max_scroll_y: f32, tx: TransformId },
+    Scrollbar { key: ScrollAreaKey, track: Rect, content_height: f32 },
     ToolbarTile { tile_id: u32, control: ToolbarControl },
     LayerBlendButton { document_id: Option<Arc<str>>, layer_id: u64, node: NodeId },
     LayerRow {
-        document: u64, id: u64, tx: TransformId, geometry: layer_ui_kit::components::layer_row::LayerRowHitGeometry,
+        document: u64, id: u64, geometry: layer_ui_kit::components::layer_row::LayerRowHitGeometry,
         can_swipe_left: bool, right_swipe: Option<LayerAction>,
     },
     LayerRenameInput { id: u64 }, ProofDial { size: f32 }, NavigatorOverview,
@@ -146,46 +145,6 @@ impl PanelPart {
         }
     }
     pub fn part_key(&self) -> u64 { self.key().token() }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct PanelDeps(u32);
-impl PanelDeps {
-    pub const NONE: Self = Self(0); pub const COUNT: usize = 18;
-    pub const DOCUMENT_LAYERS: Self = Self(1 << 0); pub const DOCUMENT_PROPERTIES: Self = Self(1 << 1);
-    pub const DOCUMENT_ADJUSTMENTS: Self = Self(1 << 2); pub const DOCUMENT_FILTERS: Self = Self(1 << 3);
-    pub const DOCUMENT_TABS: Self = Self(1 << 4); pub const BRUSH_STATE: Self = Self(1 << 5);
-    pub const BRUSH_COLORS: Self = Self(1 << 6); pub const BRUSH_LIBRARY: Self = Self(1 << 7);
-    pub const BRUSH_TOOL_SETTINGS: Self = Self(1 << 8); pub const BRUSH_TOOL_SET: Self = Self(1 << 9);
-    pub const BRUSH_TOOL_OPTIONS: Self = Self(1 << 10); pub const COMMANDS: Self = Self(1 << 11);
-    pub const CAMERA: Self = Self(1 << 12); pub const HISTOGRAMS: Self = Self(1 << 13);
-    pub const STATS: Self = Self(1 << 14); pub const PROOF: Self = Self(1 << 15);
-    pub const HDR: Self = Self(1 << 16);
-    pub const NAVIGATOR_COMMANDS: Self = Self(1 << 17);
-    pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
-    pub const fn intersects(self, other: Self) -> bool { (self.0 & other.0) != 0 }
-    pub const fn bits(self) -> u32 { self.0 }
-}
-
-pub fn panel_deps(panel: Panel) -> PanelDeps {
-    match panel {
-        Panel::Layers => PanelDeps::DOCUMENT_LAYERS,
-        Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => PanelDeps::BRUSH_TOOL_SET,
-        Panel::ToolSettings => PanelDeps::BRUSH_TOOL_SETTINGS,
-        Panel::Sizes => PanelDeps::BRUSH_STATE,
-        Panel::Color => PanelDeps::BRUSH_COLORS.union(PanelDeps::HDR).union(PanelDeps::PROOF),
-        Panel::Palettes => PanelDeps::BRUSH_LIBRARY.union(PanelDeps::BRUSH_COLORS).union(PanelDeps::HDR),
-        Panel::Properties => PanelDeps::DOCUMENT_PROPERTIES.union(PanelDeps::HDR),
-        Panel::Adjustments => PanelDeps::DOCUMENT_ADJUSTMENTS.union(PanelDeps::DOCUMENT_FILTERS),
-        Panel::FilterTypes => PanelDeps::DOCUMENT_FILTERS,
-        Panel::Navigator => PanelDeps::CAMERA.union(PanelDeps::DOCUMENT_TABS).union(PanelDeps::NAVIGATOR_COMMANDS),
-        Panel::Histogram | Panel::Waveform => PanelDeps::HISTOGRAMS,
-        Panel::Stats => PanelDeps::STATS,
-        Panel::Proof => PanelDeps::PROOF.union(PanelDeps::HDR),
-        Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => PanelDeps::COMMANDS
-            .union(PanelDeps::BRUSH_STATE).union(PanelDeps::BRUSH_COLORS)
-            .union(PanelDeps::BRUSH_TOOL_SETTINGS).union(PanelDeps::BRUSH_TOOL_OPTIONS),
-    }
 }
 
 pub struct PanelMeasureContext<'a> {
@@ -407,8 +366,8 @@ pub fn dispatch_standard_panel_event(
                 None => Update::ignored(),
             }
         }
-        PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { tx, max_scroll_y, .. }, .. } =>
-            scroll.map_or_else(Update::ignored, |sv| sv.handle_wheel(delta[1], *max_scroll_y, Some(*tx))),
+        PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { max_scroll_y, .. }, .. } =>
+            scroll.map_or_else(Update::ignored, |sv| sv.handle_wheel(delta[1], *max_scroll_y)),
         PanelEvent::Scroll { delta, modifiers, part: PanelPart::Slider { id, numeric, value, .. } } =>
             sliders.map_or_else(Update::ignored, |sg| handle_slider_wheel(sg, id, numeric, *value, delta[1], modifiers)),
         PanelEvent::Cancel => {
@@ -427,11 +386,11 @@ pub fn dispatch_standard_panel_event(
 pub fn handle_scrollbar_pointer(
     scroll: &mut ScrollView, event: &PointerEvent, part: Option<&PanelPart>,
 ) -> Option<Update<AppIntent>> {
-    let (track, ch, tx) = match part {
-        Some(PanelPart::Scrollbar { track, content_height: ch, tx, .. }) => (*track, *ch, Some(*tx)),
-        _ => (Rect::ZERO, 0.0, None),
+    let (track, ch) = match part {
+        Some(PanelPart::Scrollbar { track, content_height: ch, .. }) => (*track, *ch),
+        _ => (Rect::ZERO, 0.0),
     };
-    scroll.handle_scrollbar_pointer(event, track, ch, tx)
+    scroll.handle_scrollbar_pointer(event, track, ch)
 }
 
 pub const BRUSH_SWATCH_TEXTURE_BASE: u64 = 0x5100_0000;
@@ -594,16 +553,11 @@ impl PanelRegistry {
         self.instances.values().any(|instance| matches!(&instance.body, PanelBody::Toolbar(toolbar) if toolbar.has_brush_contact()))
     }
 
-    pub(crate) fn invalidate_toolbar_brush_context(&mut self) -> (bool, Vec<TransformId>) {
-        let (mut changed, mut transforms) = (false, Vec::new());
-        for instance in self.instances.values_mut() {
-            if let PanelBody::Toolbar(toolbar) = &mut instance.body {
-                let (local, tx) = toolbar.invalidate_brush_context();
-                changed |= local;
-                transforms.extend(tx);
-            }
-        }
-        (changed, transforms)
+    pub(crate) fn invalidate_toolbar_brush_context(&mut self) -> bool {
+        self.instances.values_mut().fold(false, |changed, instance| match &mut instance.body {
+            PanelBody::Toolbar(toolbar) => changed | toolbar.invalidate_brush_context(),
+            _ => changed,
+        })
     }
     pub(crate) fn dismiss_toolbar_preview(&mut self, generation: u64) -> bool {
         self.instances.iter_mut().any(|(&mount, instance)| match &mut instance.body {
@@ -788,9 +742,6 @@ impl PanelRegistry {
         };
         inst.body.revision(shared)
     }
-    pub fn state_revision_for(&self, slot: PanelSlot, panel: Panel) -> u64 {
-        self.mount_for(slot, panel).map_or(0, |m| self.state_revision(m))
-    }
     pub fn has_any_active_interaction(&self) -> bool {
         self.instances.values().any(|i| {
             i.body.has_extra_interaction()
@@ -806,13 +757,6 @@ impl PanelRegistry {
     }
     pub fn built_scroll_offset(&self, key: ScrollAreaKey) -> f32 {
         self.scroll_view_by_key(key).map_or(0.0, ScrollView::built_offset_y)
-    }
-    pub fn active_direct_gesture(&self) -> Option<DirectGestureBinding> {
-        self.instances.values().find_map(|inst| {
-            let layers = match &inst.body { PanelBody::Layers(l) => l.active_direct_gesture(), _ => None };
-            layers.or_else(|| inst.body.sliders().and_then(SliderGroup::direct_gesture))
-                .or_else(|| inst.body.scroll().and_then(ScrollView::direct_gesture))
-        })
     }
     pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32, max_y: Option<f32>) -> bool {
         self.instances.values_mut().filter_map(|i| i.body.scroll_mut())
@@ -983,8 +927,8 @@ pub fn handle_slider_group_pointer(
     part: Option<&PanelPart>, hit_rect: Rect, ctx: &mut PanelEventCtx<'_>,
 ) -> Option<Update<AppIntent>> {
     let slider_hit = match part {
-        Some(PanelPart::Slider { id, tx, track_offset, vertical, numeric, value }) => Some(SliderHit {
-            id, transform_id: *tx, track: track_offset.translate(hit_rect.x, hit_rect.y),
+        Some(PanelPart::Slider { id, track_offset, vertical, numeric, value, .. }) => Some(SliderHit {
+            id, track: track_offset.translate(hit_rect.x, hit_rect.y),
             vertical: *vertical, value: match id {
                 SliderId::ToolSetting(name) => ctx.snapshot
                     .and_then(|s| s.brush.tool_settings.iter().find(|field| field.id == *name))
@@ -994,9 +938,8 @@ pub fn handle_slider_group_pointer(
         }),
         _ => None,
     };
-    sliders.handle_pointer(event, slider_hit, || ctx.alloc_action_seq(), |n, cur, f| {
-        let v = resolve_slider_position(n, cur, f); (v, resolve_slider_fill_and_text(n, v).0)
-    }, |id, phase, val| slider_msg(id, pointer_to_contact(phase), val))
+    sliders.handle_pointer(event, slider_hit, || ctx.alloc_action_seq(), resolve_slider_position,
+        |id, phase, val| slider_msg(id, pointer_to_contact(phase), val))
 }
 pub fn cancel_slider_group(sliders: &mut AppSliderGroup) -> Update<AppIntent> {
     sliders.cancel(|id, val| slider_msg(id, ContactPhase::Cancel, val))

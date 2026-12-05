@@ -4,32 +4,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[path = "../../../tools/visual/parity_journey.rs"]
 mod parity_journey;
-
-struct ChildGuard(Vec<Child>);
-
-impl ChildGuard {
-    fn new() -> Self {
-        Self(Vec::new())
-    }
-
-    fn push(&mut self, child: Child) {
-        self.0.push(child);
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        for child in self.0.iter_mut().rev() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
 
 struct RemoteInput {
     dir: PathBuf,
@@ -214,6 +193,8 @@ fn widget_bounds(selector: &str) -> Vec<[f64; 4]> {
         if (matches(&widget.widget_name()) || matches(widget.type_().name())
             || widget.css_classes().iter().any(|class| matches(class))
             || selector.strip_prefix("label:").is_some_and(|text| widget.downcast_ref::<gtk::Label>().is_some_and(|label| label.text() == text))
+            || selector.strip_prefix("model-button:").is_some_and(|text|
+                widget.type_().name() == "GtkModelButton" && widget.property::<String>("text") == text)
             || selector == "column-drawer-root" && widget.widget_name().strip_prefix("column-drawer-").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())))
             && widget.width() > 0 && widget.height() > 0
             && !found.contains(widget)
@@ -277,7 +258,7 @@ fn widget_bounds(selector: &str) -> Vec<[f64; 4]> {
         let ancestors = std::mem::take(&mut widgets);
         for ancestor in ancestors { find(&ancestor, descendant, &mut widgets); }
     }
-    widgets.into_iter().filter_map(|widget| bounds(widget, &window, name.starts_with("label:"))).collect()
+    widgets.into_iter().filter_map(|widget| bounds(widget, &window, name.starts_with("label:") || name.starts_with("model-button:"))).collect()
 }
 
 struct CursorProbe(PathBuf);
@@ -352,41 +333,6 @@ impl CursorProbe {
             }
         });
     }
-}
-
-fn enable_atspi(guards: &mut ChildGuard, helper: &Path) -> String {
-    let launcher = Command::new("/usr/libexec/at-spi-bus-launcher")
-        .arg("--launch-immediately")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn at-spi-bus-launcher");
-    guards.push(launcher);
-
-    let output = Command::new("/usr/bin/python3")
-        .arg(helper)
-        .arg("enable")
-        .output()
-        .expect("enable AT-SPI bus");
-    assert!(
-        output.status.success(),
-        "parity_a11y.py enable failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let address = String::from_utf8(output.stdout)
-        .expect("utf8 bus address")
-        .trim()
-        .to_string();
-    assert!(!address.is_empty(), "empty AT-SPI bus address");
-
-    let registry = Command::new("/usr/libexec/at-spi2-registryd")
-        .env("AT_SPI_BUS_ADDRESS", &address)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn at-spi2-registryd");
-    guards.push(registry);
-    address
 }
 
 fn query_a11y(helper: &Path, bus_addr: &str, pid: u32, kind: &str, wait_secs: &str) -> Option<Value> {
@@ -713,8 +659,8 @@ fn native_parity_capture() {
     )
     .expect("write settings.json");
 
-    let mut guards = ChildGuard::new();
-    let bus_addr = enable_atspi(&mut guards, &a11y_helper);
+    let mut guards = parity_journey::ChildGuard::default();
+    let bus_addr = parity_journey::enable_atspi(&mut guards, &a11y_helper);
 
     let mut input = RemoteInput::new();
     let cursor_probe = CursorProbe::new(&private_input);
@@ -728,13 +674,11 @@ fn native_parity_capture() {
         .env_remove("G_DEBUG");
     let child = cmd.spawn().expect("spawn layer-linux");
     let pid = child.id();
-    guards.push(child);
+    let child = guards.push(child);
 
     let ready_deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < ready_deadline {
-        if let Some(child) = guards.0.last_mut()
-            && let Ok(Some(status)) = child.try_wait()
-        {
+        if let Ok(Some(status)) = child.try_wait() {
             panic!("layer-linux exited early before exposing Layers blend selector: {status}");
         }
         if query_a11y(&a11y_helper, &bus_addr, pid, "layer-blend", "1.0").is_some() {
@@ -1117,14 +1061,21 @@ fn native_parity_capture() {
                         tabs.sort_by(|a, b| a[0].total_cmp(&b[0]));
                         (tabs.len() >= 2).then(|| tabs[0])
                     },
+                    "rail-empty:Layers" => parity_journey::empty_rail_below_icons(
+                        cursor_probe.widget("column-icon-Layers")?,
+                        &cursor_probe.widgets("column-scroll-*"),
+                        &cursor_probe.widgets("column-icon-*"),
+                    ),
                     "native-drawer" => {
                         let roots = cursor_probe.widgets("column-drawer-root");
                         (roots.len() == 1).then(|| roots[0])
                     },
-                    "drawer-setting-off" | "drawer-setting-on" => query(kind).and_then(|_| {
-                        let labels = cursor_probe.widgets("label:Open individual panels");
-                        (labels.len() == 1).then(|| labels[0])
-                    }),
+                    "drawer-setting-off" | "drawer-setting-on" => {
+                        let buttons = cursor_probe.widgets("model-button:Open individual panels");
+                        let [rect] = buttons.as_slice() else { return None };
+                        let point = [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5];
+                        query(&format!("{kind}@{},{}", point[0], point[1])).map(|_| *rect)
+                    },
                     "dock-right-edge" => cursor_probe.widgets("drag-immediate").into_iter().filter(|r| r[0] > f64::from(width) * 0.5 && r[2] <= 10.0 && r[3] > 100.0).min_by(|a, b| a[0].total_cmp(&b[0])),
                     "layers-grip" => query("tab:Layers").and_then(|tab| cursor_probe.widgets("panel-tab-bar>layer-grip-symbolic").into_iter().find(|r| (r[1] - tab[1]).abs() < 24.0 && r[0] > tab[0])),
                     kind if kind.starts_with("popup:") => query(kind).and_then(|_| cursor_probe.widget("GtkPopoverMenu").or_else(|| cursor_probe.widget("GtkPopover"))),

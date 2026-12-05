@@ -151,7 +151,9 @@ fn scripted_slider_drag_updates_brush_and_records_tagged_frames() {
 
     headless.app().clear_window_frames();
     headless.app().clear_action_to_snapshot_ns();
+    let down_ns = headless.clock().now_ns();
     headless.touch_drag(0, center, end, 24, 4);
+    let drag_ns = down_ns..=headless.clock().now_ns();
     headless.sync_shell();
 
     assert!(
@@ -164,14 +166,14 @@ fn scripted_slider_drag_updates_brush_and_records_tagged_frames() {
         "slider drag did not change brush diameter from {size_before}"
     );
 
-    let frames = headless.app().window_frames();
-    let tagged: Vec<_> = frames.iter().filter(|f| f.newest_input_ns > 0).collect();
     assert!(
-        !tagged.is_empty(),
-        "slider drag produced no input-tagged frames"
+        wait_until(Duration::from_secs(10), || {
+            headless.app().window_frames().iter().any(|f| drag_ns.contains(&f.newest_input_ns))
+        }),
+        "no presentation reported input from the slider drag at {drag_ns:?}"
     );
     assert!(
-        tagged.iter().all(|f| f.presented_ns >= f.newest_input_ns),
+        headless.app().window_frames().iter().all(|f| f.presented_ns >= f.newest_input_ns),
         "presented_ns must not precede newest_input_ns"
     );
     assert!(
@@ -434,6 +436,72 @@ fn scripted_inline_rename_ime_and_key_journey() {
         "日本"
     );
 
+    headless.close();
+}
+
+#[test]
+fn maximize_without_input_reaches_quiet() {
+    let app = HeadlessApp::launch(HeadlessAppConfig::default()
+        .with_initial_size([1100, 760])
+        .with_maximized_size([1440, 900])).unwrap();
+    layer_ui_driver::resize::assert_maximize_reaches_quiet(app.app());
+    app.close();
+}
+
+#[test]
+fn released_column_edge_reaches_quiet() {
+    use ctk_headless::InputPhase;
+
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()
+        .with_initial_size([1600, 1000])
+        .with_refresh_hz(120.0)
+        .with_presentation_mode(PresentationMode::Manual)).unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let edge = || rect_center(app.target_rect(TargetQuery::RightColumnEdge).unwrap());
+    let present = || (headless.presentation().main_presents(), headless.canvas().presents());
+    let touch = |phase, position_logical| headless.inject(HeadlessEvent::Touch {
+        slot: 0, phase, position_logical,
+    });
+    let settled = || {
+        let q = app.query_owner().unwrap();
+        let gate = &app.shared.canvas_geometry;
+        let epoch = gate.requested();
+        q.frames_idle && !q.pending_document_edits && !q.workspace_images_pending &&
+            !q.workspace_busy && gate.can_commit(epoch) && !gate.requires_commit(epoch)
+    };
+    let timeout = Duration::from_secs(15);
+    assert!(wait_until(timeout, || { headless.tick_vblank(); settled() }));
+    let start = edge();
+    touch(InputPhase::Down, start);
+    touch(InputPhase::Move, [start[0] - 120.0, start[1]]);
+    assert!(wait_until(timeout, || {
+        headless.tick_vblank();
+        edge()[0] < start[0] - 100.0
+    }), "column edge never moved");
+
+    for x in [90.0, 60.0, 30.0, 0.0] {
+        touch(InputPhase::Move, [start[0] - x, start[1]]);
+        headless.sync_shell();
+        app.sync_ui();
+    }
+    touch(InputPhase::Up, start);
+    headless.sync_shell();
+    app.sync_ui();
+    let after_up = present();
+    assert!(wait_until(timeout, || {
+        headless.tick_vblank();
+        (edge()[0] - start[0]).abs() < 1.0 && settled()
+    }), "released column edge did not return to a quiet canvas");
+    let at_rest = present();
+    assert!(at_rest.0 - after_up.0 <= 16 && at_rest.1 - after_up.1 <= 16,
+        "release exceeded 16 workspace or canvas presentations: {after_up:?} -> {at_rest:?}");
+    for _ in 0..16 {
+        headless.tick_vblank();
+        headless.sync_shell();
+        app.sync_ui();
+        assert_eq!(present(), at_rest, "workspace or canvas presented again without input");
+    }
     headless.close();
 }
 

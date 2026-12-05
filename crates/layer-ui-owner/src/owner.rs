@@ -34,7 +34,6 @@ use layer_ui::{
     EffectAction, Localizer, NumericOperation, PointerButton, PointerKind, ResizeEdge,
     TouchPolicy, UiAction, UiChange, UiInput, UiLanguage, UiSession, UiSnapshot, WorkspacePreset, format_window_title,
 };
-use layer_ui_app::panels::navigator::NavigatorOverviewSpec;
 use layer_workspace::{Owner as WorkspaceOwner, StoreWorker, WorkspaceController, WorkspaceInput};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
@@ -71,15 +70,27 @@ enum SnapshotDelivery {
     Skip,
 }
 
+#[derive(Clone, Copy)]
+enum SnapshotSource {
+    Action,
+    Change,
+    CanvasFrame { external_regions: u32 },
+}
+
 fn classify_snapshot_delivery(
     regions: u32,
-    force_notify_ui: bool,
+    source: SnapshotSource,
     headroom_changed: bool,
     active_stroke: bool,
     same_slot_continuous: bool,
 ) -> SnapshotDelivery {
     let chrome_visible = (regions & !CHROME_IGNORED_REGIONS) != 0;
-    let structural = (regions & !STROKE_DEFERRED_REGIONS) != 0 || headroom_changed;
+    let force_notify_ui = matches!(source, SnapshotSource::Action);
+    let urgent = match source {
+        SnapshotSource::CanvasFrame { external_regions } if active_stroke => external_regions,
+        _ => regions,
+    };
+    let structural = (urgent & !STROKE_DEFERRED_REGIONS) != 0 || headroom_changed;
     let throttle = !structural && same_slot_continuous;
     if !throttle && (force_notify_ui || structural || (!active_stroke && chrome_visible)) {
         SnapshotDelivery::SendNow
@@ -273,6 +284,7 @@ struct OwnerWakeHost {
     waker: Arc<dyn LoopWaker>,
     owner: OwnerSender,
     comp_tx: CompSender,
+    geometry_gate: Arc<ctk_runtime::state::CanvasGeometryGate>,
 }
 
 impl WakeHost for OwnerWakeHost {
@@ -290,6 +302,12 @@ impl WakeHost for OwnerWakeHost {
 
     fn request_parent_commit(&self) {
         let _ = self.comp_tx.send(CompMsg::ParentCommitOnly);
+    }
+
+    fn publish_canvas_epoch(&self, owner: u64, geometry: u64, chrome: u64, extent: [u32; 2], publish: &mut dyn FnMut() -> Result<bool, String>) -> Result<bool, String> {
+        let published = self.geometry_gate.publish_canvas_epoch(owner, ctk_runtime::state::CanvasEpoch { geometry, chrome }, extent, publish)?;
+        if published { let _ = self.comp_tx.send(CompMsg::CanvasReady); }
+        Ok(published)
     }
 
     fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) {
@@ -333,10 +351,17 @@ pub fn spawn_owner_thread(
     ui_tx: mpsc::Sender<UiMsg>,
     comp_tx: CompSender,
 ) -> Result<JoinHandle<()>, String> {
+    let release_owner = owner.clone();
+    let end_gate = shared.canvas_geometry.clone();
+    let end_comp = comp_tx.clone();
+    shared.canvas_geometry.set_commit_sink(Arc::new(move |owner, epoch| release_owner.send(OwnerMsg::CanvasCommitted { owner, epoch })));
+    let offer_owner = owner.clone();
+    shared.canvas_geometry.set_offer_sink(Arc::new(move |owner| offer_owner.send(OwnerMsg::CanvasFrameOffered { owner })));
     let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost {
         waker: init.waker.clone(),
         owner: owner.clone(),
         comp_tx: comp_tx.clone(),
+        geometry_gate: Arc::clone(&shared.canvas_geometry),
     });
     std::thread::Builder::new()
         .name("capy-owner".into())
@@ -344,6 +369,8 @@ pub fn spawn_owner_thread(
             if let Err(err) = run_owner(init, shared, rx, owner, wake, ui_tx, comp_tx) {
                 eprintln!("capy-owner error: {err}");
             }
+            end_gate.register_owner(0);
+            let _ = end_comp.send(CompMsg::CanvasReady);
         })
         .map_err(|e| e.to_string())
 }
@@ -490,6 +517,7 @@ struct OwnerRuntime {
     snapshot: UiSnapshot,
     cursor: CanvasCursor,
     configured_geometry: bool,
+    geometry_epoch: u64,
     logical_size: [u32; 2],
     scale: f64,
     corner_radius: f32,
@@ -501,11 +529,9 @@ struct OwnerRuntime {
     touch_seq: u64,
     pinch_anchor: Option<([f32; 2], f32)>,
     action_seq: u64,
-    last_chrome_presented: u64,
     last_camera_moving: bool,
     last_canvas_cursor: ctk_scene::CursorIcon,
     env_dark_override: Option<bool>,
-    cached_surround: Option<(Arc<layer_ui::snapshot::SettingsSnapshot>, bool, [f32; 4])>,
     deferred_ui_snapshot: bool,
     last_ui_notify_slot: u64,
     last_continuous_edit_ns: u64,
@@ -527,7 +553,6 @@ struct OwnerRuntime {
     launch_probe_emitted: bool,
     awaiting_document_frame: Option<u64>,
     non_canvas_focus: Arc<AtomicBool>,
-    navigator_overviews: Vec<NavigatorOverviewSpec>,
     drawing_tabs: DrawingTabStore<RenderWorker>,
     latency_trace: Option<Arc<LatencyTrace>>,
     pending_pen_sequences: Vec<u64>,
@@ -979,7 +1004,11 @@ fn configure_incoming_session(
 fn retire_session_for_switch(
     session: &mut UiSession<RenderWorker>,
     inbox: &mut Inbox<OwnerMsg>,
+    gate: &ctk_runtime::state::CanvasGeometryGate,
+    comp_tx: &CompSender,
 ) -> Option<CanvasTransition> {
+    gate.register_owner(0);
+    let _ = comp_tx.send(CompMsg::CanvasReady);
     let transition = session
         .engine()
         .backend()
@@ -1058,15 +1087,13 @@ impl OwnerRuntime {
     }
 
     fn physical_extent(&self) -> [u32; 2] {
-        [
-            ((self.logical_size[0] as f64) * self.scale).round().max(1.0) as u32,
-            ((self.logical_size[1] as f64) * self.scale).round().max(1.0) as u32,
-        ]
+        ctk_runtime::state::physical_extent(self.logical_size, self.scale)
     }
 
     fn geometry(&self) -> Geometry {
         let scale_i = self.scale.round().max(1.0) as i32;
         Geometry {
+            epoch: self.geometry_epoch,
             position: [0, 0],
             scale: scale_i,
             corner_radius: self.corner_radius * (self.scale as f32 / scale_i as f32),
@@ -1263,7 +1290,7 @@ impl OwnerRuntime {
             ..Default::default()
         };
         self.action_seq += 1;
-        self.publish_snapshot(full_change, true);
+        self.publish_snapshot(full_change, SnapshotSource::Action);
     }
 
     fn focus_canvas_if_needed(&self) {
@@ -1272,7 +1299,8 @@ impl OwnerRuntime {
         }
     }
 
-    fn publish_snapshot(&mut self, mut change: UiChange, force_notify_ui: bool) {
+    fn publish_snapshot(&mut self, mut change: UiChange, source: SnapshotSource) {
+        let force_notify_ui = matches!(source, SnapshotSource::Action);
         if change.regions & layer_ui::regions::HOST != 0 {
             match service_fullscreen_requests(&mut self.session, self.shell.as_ref()) {
                 Ok(regions) => {
@@ -1314,7 +1342,7 @@ impl OwnerRuntime {
                 == self.last_ui_notify_slot;
         match classify_snapshot_delivery(
             change.regions,
-            force_notify_ui,
+            source,
             headroom_changed,
             active_stroke,
             same_slot_continuous,
@@ -1344,7 +1372,7 @@ impl OwnerRuntime {
             regions,
             ..Default::default()
         };
-        self.publish_snapshot(change, force);
+        self.publish_snapshot(change, if force { SnapshotSource::Action } else { SnapshotSource::Change });
         if accepted_ns > 0 {
             let elapsed = self.now_ns().saturating_sub(accepted_ns);
             self.shared
@@ -1389,13 +1417,13 @@ impl OwnerRuntime {
     }
 
     fn sync_chrome_status(&mut self) {
-        if let layer_canvas_host::glass::ChromeState::Visible(_, rev) =
-            self.session.renderer_mut().chrome_status().state()
-        {
-            if rev > self.last_chrome_presented {
-                self.last_chrome_presented = rev;
-                let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::ChromePresented(rev), Delivery::Inline));
-            }
+        use layer_canvas_host::glass::ChromeState;
+        let status = self.session.renderer_mut().chrome_status();
+        let owner = status.owner();
+        let visible = matches!(status.state(), ChromeState::Visible(_, _)) && status.accepting();
+        let active = visible && !self.session.rendering_suspended() && self.session.state().host_error.is_none();
+        if self.shared.canvas_geometry.set_active(owner, active) {
+            let _ = self.comp_tx.send(CompMsg::CanvasReady);
         }
     }
 
@@ -1463,6 +1491,7 @@ impl OwnerRuntime {
     ) -> Result<(), String> {
         let close_open = self.close_state == WindowCloseState::Open;
         let geom = self.geometry();
+        let gate = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
             services: &self.services,
             parent: &self.parent,
@@ -1484,7 +1513,7 @@ impl OwnerRuntime {
                     session,
                     tid,
                     |active, color| {
-                        let transition = retire_session_for_switch(active, inbox);
+                        let transition = retire_session_for_switch(active, inbox, &gate, env.comp_tx);
                         env.spawn(color, transition)
                     },
                     |incoming, prev| configure_incoming_session(incoming, prev, geom),
@@ -1497,7 +1526,7 @@ impl OwnerRuntime {
             self.finish_active_session_swap()?;
         }
         self.action_seq += 1;
-        self.publish_snapshot(change, true);
+        self.publish_snapshot(change, SnapshotSource::Action);
         self.service_document_close(inbox);
         Ok(())
     }
@@ -1511,7 +1540,7 @@ impl OwnerRuntime {
             regions: layer_ui::regions::DOCUMENT,
             ..Default::default()
         };
-        self.publish_snapshot(change, true);
+        self.publish_snapshot(change, SnapshotSource::Action);
         true
     }
 
@@ -1524,7 +1553,7 @@ impl OwnerRuntime {
             regions: layer_ui::regions::DOCUMENT,
             ..Default::default()
         };
-        self.publish_snapshot(change, true);
+        self.publish_snapshot(change, SnapshotSource::Action);
         true
     }
 
@@ -1593,20 +1622,6 @@ impl OwnerRuntime {
     fn resolved_dark(&self) -> bool {
         self.env_dark_override
             .unwrap_or_else(|| !matches!(self.snapshot.settings.theme, layer_ui::Theme::Light))
-    }
-
-    fn resolved_surround(&mut self) -> [f32; 4] {
-        let dark = self.resolved_dark();
-        if let Some((ref cached_settings, cached_dark, surround)) = self.cached_surround
-            && cached_dark == dark
-            && Arc::ptr_eq(cached_settings, &self.snapshot.settings)
-        {
-            return surround;
-        }
-        let theme = if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light };
-        let surround = self.snapshot.settings.palette_for(theme).surround_linear;
-        self.cached_surround = Some((Arc::clone(&self.snapshot.settings), dark, surround));
-        surround
     }
 
     fn sync_host_measurements(&mut self) -> u32 {
@@ -1755,7 +1770,7 @@ impl OwnerRuntime {
                 self.needs_present = true;
             }
         }
-        self.publish_snapshot(change, true);
+        self.publish_snapshot(change, SnapshotSource::Action);
         change.needs_present() || (change.regions & layer_ui::regions::LAYOUT) != 0
     }
 
@@ -1780,7 +1795,7 @@ impl OwnerRuntime {
                 | layer_ui::regions::COMMANDS,
             ..Default::default()
         };
-        self.publish_snapshot(change, true);
+        self.publish_snapshot(change, SnapshotSource::Action);
     }
 
     fn has_pending_document_request(&self) -> bool {
@@ -1802,7 +1817,7 @@ impl OwnerRuntime {
             regions: layer_ui::regions::HOST | layer_ui::regions::DOCUMENT | layer_ui::regions::COMMANDS | layer_ui::regions::BRUSH,
             ..Default::default()
         };
-        self.publish_snapshot(change, true);
+        self.publish_snapshot(change, SnapshotSource::Action);
     }
 
     fn request_window_close(&mut self) {
@@ -1816,7 +1831,7 @@ impl OwnerRuntime {
         match self.session.request_session_close() {
             Ok(change) => {
                 self.action_seq += 1;
-                self.publish_snapshot(change, true);
+                self.publish_snapshot(change, SnapshotSource::Action);
                 self.close_state = WindowCloseState::AwaitingSessionCapture;
                 self.advance_window_close();
             }
@@ -1883,7 +1898,7 @@ impl OwnerRuntime {
         );
         if let Some(change) = change {
             self.action_seq += 1;
-            self.publish_snapshot(change, true);
+            self.publish_snapshot(change, SnapshotSource::Action);
         }
     }
 
@@ -1895,7 +1910,7 @@ impl OwnerRuntime {
     ) -> Result<(), String> {
         let change = self.session.respond_document_close(id, decision)?;
         self.action_seq += 1;
-        self.publish_snapshot(change, true);
+        self.publish_snapshot(change, SnapshotSource::Action);
         if matches!(decision, layer_ui::CloseDecision::Save) {
             self.service_pending_closing_save();
         }
@@ -1958,7 +1973,7 @@ impl OwnerRuntime {
                 ..Default::default()
             };
             self.action_seq += 1;
-            self.publish_snapshot(reset, true);
+            self.publish_snapshot(reset, SnapshotSource::Action);
         }
     }
 
@@ -2067,9 +2082,10 @@ impl OwnerRuntime {
         let extent = self.physical_extent();
         self.prepare_startup()?;
         let geom = self.geometry();
-        let surround = self.resolved_surround();
-        let backdrops = to_backdrop_regions(&self.chrome.still_backdrops.load());
-        let overviews_spec = &self.navigator_overviews;
+        let request = self.chrome.request.load_full();
+        let pixels = request.pixels.as_ref();
+        let surround = pixels.map_or(self.session.state().palette.surround_linear, |pixels| pixels.surround);
+        let overviews_spec = pixels.map_or(&[][..], |pixels| pixels.overviews.as_slice());
         let overviews: Vec<layer_render_wgpu::OverviewPlacement> = if overviews_spec.is_empty() {
             Vec::new()
         } else {
@@ -2120,46 +2136,20 @@ impl OwnerRuntime {
                     .collect()
             })
         };
-        let backdrop_full_cache = self.chrome.backdrop_full_cache.load(Ordering::Acquire);
-        let chrome_hold = self.chrome.chrome_hold.load(Ordering::Acquire);
+        let backdrop_full_cache = pixels.is_some_and(|pixels| pixels.full_cache);
         let backdrop_hold = self.session.hold_canvas_backdrop();
-        let blur = self.session.state().palette.glass.blur;
-        let backdrop_style = layer_render_wgpu::BackdropBlurStyle {
-            levels: blur.levels,
-            offset: blur.offset,
-        };
+        let blur = pixels.map_or(self.session.state().palette.glass.blur, |pixels| pixels.blur);
+        let backdrop_style = layer_render_wgpu::BackdropBlurStyle { levels: blur.levels, offset: blur.offset };
         let renderer = self.session.renderer_mut();
         renderer.surround = surround;
         renderer.backdrop_hold = backdrop_hold;
         renderer.backdrop_style = backdrop_style;
-        let mut chrome_dirty = false;
-        if renderer.backdrops.as_slice() != backdrops.as_slice() {
-            renderer.backdrops = backdrops;
-            chrome_dirty = true;
+        if renderer.chrome != request.revision {
+            renderer.backdrops = pixels.map_or_else(Vec::new, |pixels| to_backdrop_regions(&pixels.backdrops));
         }
-        if renderer.overviews != overviews {
-            renderer.overviews = overviews;
-            chrome_dirty = true;
-        }
-        if renderer.backdrop_full_cache != backdrop_full_cache {
-            renderer.backdrop_full_cache = backdrop_full_cache;
-            chrome_dirty = true;
-        }
-        if renderer.chrome_hold != chrome_hold {
-            renderer.chrome_hold = chrome_hold;
-            chrome_dirty = true;
-        }
-        if chrome_dirty {
-            renderer.chrome = renderer.chrome.wrapping_add(1).max(1);
-        }
-        if matches!(
-            renderer.chrome_status().state(),
-            layer_canvas_host::glass::ChromeState::Ready(_)
-        ) {
-            renderer.chrome = renderer.chrome.max(1);
-            renderer.chrome_hold = chrome_hold;
-            let _ = renderer.start_chrome(renderer.chrome);
-        }
+        if renderer.overviews != overviews { renderer.overviews = overviews; }
+        renderer.backdrop_full_cache = backdrop_full_cache;
+        renderer.chrome = request.revision;
         self.waiting_for_worker = !renderer.ready()?;
         if self.waiting_for_worker {
             renderer.present_chrome().map_err(|e| e.to_string())?;
@@ -2212,7 +2202,8 @@ impl OwnerRuntime {
         self.session
             .renderer_mut()
             .request_launch_frame(launch.frame, owner)?;
-        changed.regions |= resized.regions | std::mem::take(&mut self.pending_regions);
+        let external_regions = resized.regions | std::mem::take(&mut self.pending_regions);
+        changed.regions |= external_regions;
         self.needs_present =
             post_frame_needs_present(&changed, self.session.frame_demand(), launch_wake);
         self.observe_workspace_regions(changed.regions);
@@ -2221,7 +2212,7 @@ impl OwnerRuntime {
         self.poll_layer_thumbnails();
         let now_ns = self.now_ns();
         self.pump_deferred_thumbnails(now_ns);
-        self.publish_snapshot(changed, false);
+        self.publish_snapshot(changed, SnapshotSource::CanvasFrame { external_regions });
         self.flush_deferred_ui_snapshot();
         Ok(())
     }
@@ -2282,7 +2273,7 @@ impl OwnerRuntime {
             }
         }
         self.observe_workspace_regions(change.regions);
-        self.publish_snapshot(change, true);
+        self.publish_snapshot(change, SnapshotSource::Action);
         if self.session.state().document_file.close_ready || self.window_close_queued {
             self.service_document_close(inbox);
             self.drain_queued_window_close();
@@ -2294,7 +2285,7 @@ impl OwnerRuntime {
         &mut self,
         inbox: &mut Inbox<OwnerMsg>,
     ) -> Option<CanvasTransition> {
-        retire_session_for_switch(&mut self.session, inbox)
+        retire_session_for_switch(&mut self.session, inbox, &self.shared.canvas_geometry, &self.comp_tx)
     }
 
     fn spawn_worker_for_color(
@@ -2317,7 +2308,7 @@ impl OwnerRuntime {
     }
 
     fn finish_active_session_swap(&mut self) -> Result<(), String> {
-        self.last_chrome_presented = 0;
+        self.shared.canvas_geometry.register_owner(self.session.renderer_mut().chrome_status().owner());
         let now = self.now_ns();
         self.filter_previews.reset(now);
         self.brush_preview.invalidate();
@@ -2405,6 +2396,7 @@ impl OwnerRuntime {
         inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<(), String> {
         let geom = self.geometry();
+        let gate = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
             services: &self.services,
             parent: &self.parent,
@@ -2420,7 +2412,7 @@ impl OwnerRuntime {
             &mut self.session,
             target_id,
             |active, color| {
-                let transition = retire_session_for_switch(active, inbox);
+                let transition = retire_session_for_switch(active, inbox, &gate, env.comp_tx);
                 env.spawn(color, transition)
             },
             |incoming, prev| configure_incoming_session(incoming, prev, geom),
@@ -2436,6 +2428,7 @@ impl OwnerRuntime {
         inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<(), String> {
         let geom = self.geometry();
+        let gate = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
             services: &self.services,
             parent: &self.parent,
@@ -2450,7 +2443,7 @@ impl OwnerRuntime {
         let closed = self.drawing_tabs.close_active_tab(
             &mut self.session,
             |active, color| {
-                let transition = retire_session_for_switch(active, inbox);
+                let transition = retire_session_for_switch(active, inbox, &gate, env.comp_tx);
                 env.spawn(color, transition)
             },
             |incoming, prev| configure_incoming_session(incoming, prev, geom),
@@ -2548,6 +2541,10 @@ impl OwnerRuntime {
             overviews_count: engine.backend().overviews.len(),
             next_presentation_ns,
             frame_period_ns,
+            #[cfg(any(test, feature = "test-support"))]
+            workspace_images_pending: !self.thumbnails.deferred.is_empty() || !self.thumbnails.pending.is_empty()
+                || !self.thumbnails.deferred_uploads.is_empty() || !self.pending_brush_swatches.is_empty()
+                || self.brush_preview.pending || self.brush_textures.pending(),
             #[cfg(any(test, feature = "test-support"))]
             stats: engine.backend().stats.clone(),
         }
@@ -2750,7 +2747,9 @@ impl OwnerRuntime {
         }
         let initial_corner_radius = shared.shell.layout.load().outer_corner_radius();
         let initial_scale_i = init.initial_scale.round().max(1.0) as i32;
+        shared.canvas_geometry.register_owner(session.renderer_mut().chrome_status().owner());
         session.renderer_mut().geometry = Some(Geometry {
+            epoch: 0,
             position: [0, 0],
             scale: initial_scale_i,
             corner_radius: initial_corner_radius * (init.initial_scale as f32 / initial_scale_i as f32),
@@ -2785,6 +2784,7 @@ impl OwnerRuntime {
             snapshot: initial_snapshot,
             cursor: CanvasCursor::default(),
             configured_geometry: false,
+            geometry_epoch: 0,
             logical_size: init.initial_logical,
             scale: init.initial_scale,
             corner_radius: initial_corner_radius,
@@ -2796,11 +2796,9 @@ impl OwnerRuntime {
             touch_seq: 0,
             pinch_anchor: None,
             action_seq: 0,
-            last_chrome_presented: 0,
             last_camera_moving: false,
             last_canvas_cursor: ctk_scene::CursorIcon::Hidden,
             env_dark_override: dark_theme_override_from_env(),
-            cached_surround: None,
             deferred_ui_snapshot: false,
             last_ui_notify_slot: 0,
             last_continuous_edit_ns: 0,
@@ -2827,7 +2825,6 @@ impl OwnerRuntime {
             status_live_ink: false,
             pending_system_status: None,
             pending_window_control_order: None,
-            navigator_overviews: Vec::new(),
             drawing_tabs,
             latency_trace,
             pending_pen_sequences: Vec::new(),
@@ -2980,8 +2977,11 @@ impl OwnerLoopState {
                 }
                 GesturePhase::End => self.rt.pinch_anchor = None,
             },
-            OwnerMsg::CanvasGeometry { logical_size, scale } => {
-                let layout = self.rt.shared.shell.layout.load_full();
+            OwnerMsg::CanvasGeometry { layout } => {
+                if !layout.configured || self.rt.configured_geometry && layout.geometry_epoch <= self.rt.geometry_epoch { return; }
+                let (logical_size, scale) = (layout.logical_size, layout.scale);
+                let epoch_changed = self.rt.geometry_epoch != layout.geometry_epoch;
+                self.rt.geometry_epoch = layout.geometry_epoch;
                 let corner_radius = layout.outer_corner_radius();
                 let mut regions = sync_shell_fullscreen(&mut self.rt.session, &layout)
                     .map_or(0, |change| change.regions);
@@ -2990,7 +2990,7 @@ impl OwnerLoopState {
                     || self.rt.logical_size != logical_size
                     || (self.rt.scale - scale).abs() > 1e-4;
                 let radius_changed = (self.rt.corner_radius - corner_radius).abs() > 1e-3;
-                if size_or_scale_changed || radius_changed {
+                if size_or_scale_changed || radius_changed || epoch_changed {
                     let first_configure = !self.rt.configured_geometry;
                     self.rt.configured_geometry = true;
                     self.rt.logical_size = logical_size;
@@ -3021,15 +3021,25 @@ impl OwnerLoopState {
                         revision: self.rt.session.state().revision,
                         regions,
                         ..Default::default()
-                    }, true);
+                    }, SnapshotSource::Action);
+                }
+            }
+            OwnerMsg::CanvasCommitted { owner, epoch } => {
+                let renderer = self.rt.session.renderer_mut();
+                if renderer.chrome_status().owner() == owner {
+                    renderer.release_canvas_epoch(epoch.geometry, epoch.chrome);
+                    let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ChromePresented(epoch.chrome), Delivery::Inline));
+                }
+            }
+            OwnerMsg::CanvasFrameOffered { owner } => {
+                let renderer = self.rt.session.renderer_mut();
+                if renderer.chrome_status().owner() == owner {
+                    renderer.wake_canvas_pair();
+                    self.rt.needs_present = true;
+                    *immediate_expedite = true;
                 }
             }
             OwnerMsg::ChromeChanged => {
-                self.rt.needs_present = true;
-                *immediate_expedite = true;
-            }
-            OwnerMsg::NavigatorOverviews(overviews) => {
-                self.rt.navigator_overviews = overviews;
                 self.rt.needs_present = true;
                 *immediate_expedite = true;
             }
@@ -3062,7 +3072,7 @@ impl OwnerLoopState {
                         if (change.regions & layer_ui::regions::HOST) != 0 {
                             self.rt.tick_workspaces();
                         }
-                        self.rt.publish_snapshot(change, true);
+                        self.rt.publish_snapshot(change, SnapshotSource::Action);
                         self.rt.service_document_close(inbox);
                         self.rt.drain_queued_window_close();
                         Ok(())
@@ -3289,18 +3299,10 @@ impl ModelApp for OwnerLoopState {
                     regions: layer_ui::regions::BUBBLES,
                     ..Default::default()
                 };
-                self.rt.publish_snapshot(change, true);
+                self.rt.publish_snapshot(change, SnapshotSource::Action);
             }
         }
-        if matches!(
-            self.rt.session.renderer_mut().chrome_status().state(),
-            layer_canvas_host::glass::ChromeState::Ready(_)
-        ) {
-            let hold = self.rt.chrome.chrome_hold.load(Ordering::Acquire);
-            let renderer = self.rt.session.renderer_mut();
-            renderer.chrome = renderer.chrome.max(1);
-            renderer.chrome_hold = hold;
-            let _ = renderer.start_chrome(renderer.chrome);
+        if self.rt.session.renderer_mut().grant_ready_chrome().unwrap_or(false) {
             self.rt.needs_present = true;
             self.tick.immediate_expedite = true;
         }
@@ -4767,6 +4769,33 @@ mod tests {
     }
 
     #[test]
+    fn first_admitted_pen_defers_frame_metadata_until_release() {
+        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk,
+            Localizer::shared(UiLanguage::English)).unwrap();
+        session.set_viewport([1200., 800.], [1200, 800]).unwrap();
+        session.frame(0, 0).unwrap();
+        let [x, y, w, h] = session.state().camera.work_area;
+        let pen = |phase, time_ns| PenEvent {
+            device_id: 1, sequence: time_ns, timestamp_ns: time_ns, view_revision: 0,
+            surface_position: Point { x: (x + w * 0.5) as f32, y: (y + h * 0.5) as f32 },
+            pressure: if phase == PenPhase::Down { 1. } else { 0. }, tilt_radians: [0.; 2],
+            twist_radians: 0., distance: 0., phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        };
+        let source = SnapshotSource::CanvasFrame { external_regions: 0 };
+        session.pen(pen(PenPhase::Down, 1_000_000));
+        let down = session.frame(10_000_000, 18_000_000).unwrap();
+        assert!(session.engine().has_active_stroke() && session.state().settings.pen_seen);
+        assert_ne!(down.regions & layer_ui::regions::SETTINGS, 0);
+        assert_eq!(classify_snapshot_delivery(down.regions, source, false, true, false), SnapshotDelivery::Defer);
+        let configure = SnapshotSource::CanvasFrame { external_regions: layer_ui::regions::LAYOUT };
+        assert_eq!(classify_snapshot_delivery(down.regions | layer_ui::regions::LAYOUT, configure, false, true, false), SnapshotDelivery::SendNow);
+        session.pen(pen(PenPhase::Up, 20_000_000));
+        let up = session.frame(30_000_000, 38_000_000).unwrap();
+        assert!(!session.engine().has_active_stroke());
+        assert_eq!(classify_snapshot_delivery(up.regions, source, false, false, false), SnapshotDelivery::SendNow);
+    }
+
+    #[test]
     fn snapshot_delivery_publishes_command_search_and_unlisted_regions_without_force() {
         let localization = Localizer::shared(UiLanguage::English);
         let mut session = UiSession::blank_localized(
@@ -4783,11 +4812,11 @@ mod tests {
             .unwrap();
         assert_eq!(search_change.regions, layer_ui::regions::COMMAND_SEARCH);
         assert_eq!(
-            classify_snapshot_delivery(search_change.regions, false, false, false, false),
+            classify_snapshot_delivery(search_change.regions, SnapshotSource::Change, false, false, false),
             SnapshotDelivery::SendNow
         );
         assert_eq!(
-            classify_snapshot_delivery(search_change.regions, false, false, true, true),
+            classify_snapshot_delivery(search_change.regions, SnapshotSource::Change, false, true, true),
             SnapshotDelivery::SendNow
         );
 
@@ -4815,33 +4844,33 @@ mod tests {
 
         for (region, idle, stroke, same_slot) in table {
             assert_eq!(
-                classify_snapshot_delivery(region, false, false, false, false),
+                classify_snapshot_delivery(region, SnapshotSource::Change, false, false, false),
                 idle,
                 "idle delivery for region {region:#x}"
             );
             assert_eq!(
-                classify_snapshot_delivery(region, false, false, true, false),
+                classify_snapshot_delivery(region, SnapshotSource::Change, false, true, false),
                 stroke,
                 "stroke delivery for region {region:#x}"
             );
             assert_eq!(
-                classify_snapshot_delivery(region, false, false, false, true),
+                classify_snapshot_delivery(region, SnapshotSource::Change, false, false, true),
                 same_slot,
                 "same-slot delivery for region {region:#x}"
             );
             assert_eq!(
-                classify_snapshot_delivery(region, false, true, true, true),
+                classify_snapshot_delivery(region, SnapshotSource::Change, true, true, true),
                 SnapshotDelivery::SendNow,
                 "headroom change must publish region {region:#x}"
             );
         }
 
         assert_eq!(
-            classify_snapshot_delivery(future_region, false, false, false, false),
+            classify_snapshot_delivery(future_region, SnapshotSource::Change, false, false, false),
             SnapshotDelivery::SendNow
         );
         assert_eq!(
-            classify_snapshot_delivery(future_region, false, false, true, true),
+            classify_snapshot_delivery(future_region, SnapshotSource::Change, false, true, true),
             SnapshotDelivery::SendNow
         );
     }
@@ -4942,11 +4971,11 @@ mod tests {
         assert_ne!(show_bar.change.regions & layer_ui::regions::CANVAS_BAR, 0);
         assert!(session.state().canvas_bar.is_some());
         assert_eq!(
-            classify_snapshot_delivery(layer_ui::regions::CANVAS_BAR, false, false, false, false),
+            classify_snapshot_delivery(layer_ui::regions::CANVAS_BAR, SnapshotSource::Change, false, false, false),
             SnapshotDelivery::SendNow
         );
         assert_eq!(
-            classify_snapshot_delivery(layer_ui::regions::CANVAS_BAR, false, false, true, false),
+            classify_snapshot_delivery(layer_ui::regions::CANVAS_BAR, SnapshotSource::Change, false, true, false),
             SnapshotDelivery::Defer
         );
 
@@ -4963,11 +4992,11 @@ mod tests {
         assert!(down.paint);
         assert_eq!(down.change.regions, layer_ui::regions::CANVAS_BAR_GEOMETRY);
         assert_eq!(
-            classify_snapshot_delivery(down.change.regions, false, false, false, false),
+            classify_snapshot_delivery(down.change.regions, SnapshotSource::Change, false, false, false),
             SnapshotDelivery::Skip
         );
         assert_eq!(
-            classify_snapshot_delivery(down.change.regions, false, false, true, false),
+            classify_snapshot_delivery(down.change.regions, SnapshotSource::Change, false, true, false),
             SnapshotDelivery::Skip
         );
 
@@ -4984,7 +5013,7 @@ mod tests {
         assert!(up.paint);
         assert_eq!(up.change.regions, layer_ui::regions::CANVAS_BAR_GEOMETRY);
         assert_eq!(
-            classify_snapshot_delivery(up.change.regions, false, false, false, false),
+            classify_snapshot_delivery(up.change.regions, SnapshotSource::Change, false, false, false),
             SnapshotDelivery::Skip
         );
     }

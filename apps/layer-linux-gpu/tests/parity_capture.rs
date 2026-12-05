@@ -1,4 +1,3 @@
-use atspi::proxy::bus::{BusProxy, StatusProxy};
 use layer_core::DefaultBrushPreset;
 use layer_ui::{CommandId, CustomizationAction, Panel, Theme, UiAction};
 use layer_ui_app::{ElementKind, TargetQuery, WorkspaceInventory};
@@ -8,32 +7,11 @@ use layer_ui_owner::app::GpuApp;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[path = "../../../tools/visual/parity_journey.rs"]
 mod parity_journey;
-
-struct ChildGuard(Vec<Child>);
-
-impl ChildGuard {
-    fn new() -> Self {
-        Self(Vec::new())
-    }
-
-    fn push(&mut self, child: Child) {
-        self.0.push(child);
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        for child in self.0.iter_mut().rev() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
 
 fn perform_journey(input: &mut RemoteInput, events: &[parity_journey::Event]) {
     use parity_journey::Event::*;
@@ -265,50 +243,6 @@ fn quiet(app: &GpuApp) {
     let _ = wait_owner_quiet(app, Duration::from_secs(10), Duration::from_millis(100));
     std::thread::sleep(Duration::from_millis(300));
     app.sync_ui();
-}
-
-fn enable_atspi(guards: &mut ChildGuard) -> String {
-    let launcher = Command::new("/usr/libexec/at-spi-bus-launcher")
-        .arg("--launch-immediately")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn at-spi-bus-launcher");
-    guards.push(launcher);
-
-    let address = pollster::block_on(async {
-        let session = zbus::Connection::session()
-            .await
-            .expect("private session bus");
-        let status = StatusProxy::new(&session)
-            .await
-            .expect("AT-SPI status proxy");
-        let start = Instant::now();
-        loop {
-            if status.set_is_enabled(true).await.is_ok()
-                && status.set_screen_reader_enabled(true).await.is_ok()
-            {
-                break;
-            }
-            assert!(start.elapsed() < Duration::from_secs(8), "AT-SPI bus not ready");
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        BusProxy::new(&session)
-            .await
-            .expect("AT-SPI bus proxy")
-            .get_address()
-            .await
-            .expect("AT-SPI bus address")
-    });
-
-    let registry = Command::new("/usr/libexec/at-spi2-registryd")
-        .env("AT_SPI_BUS_ADDRESS", &address)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn at-spi2-registryd");
-    guards.push(registry);
-    address
 }
 
 fn dump_a11y(helper: &Path, bus_addr: &str, out_path: &Path) -> bool {
@@ -618,8 +552,8 @@ fn native_parity_capture() {
         std::env::var_os("CAPY_PARITY_A11Y_HELPER").expect("CAPY_PARITY_A11Y_HELPER"),
     );
 
-    let mut guards = ChildGuard::new();
-    let bus_addr = enable_atspi(&mut guards);
+    let mut guards = parity_journey::ChildGuard::default();
+    let bus_addr = parity_journey::enable_atspi(&mut guards, &a11y_helper);
 
     let mut input = RemoteInput::new().settle_ms(30).timeout_secs(60);
     let app = layer_linux_gpu::launch_app("art.capycanvas.ParityGpu", size)
@@ -960,6 +894,19 @@ fn native_parity_capture() {
                         let bubble = snapshot.bubbles.iter().find(|b| b.view.preview == Some(DefaultBrushPreset::GPen as u32))?;
                         query(&format!("author-id:bubble-{}", bubble.view.id)).and_then(|_| native(TargetQuery::Bubble(bubble.view.id)))
                     },
+                    "rail-empty:Layers" => {
+                        let rail = query("rail:Layers")?;
+                        let viewport = app.shared.ui.presented_hits().viewport?;
+                        let cx = (rail[0] + rail[2] * 0.5) as f32;
+                        let start = (rail[1] + rail[3]) as u32 + 4;
+                        let points: Vec<_> = (start..viewport.height as u32).step_by(24)
+                            .map(|y| [cx, y as f32]).collect();
+                        let hits = app.query_hits(points.clone());
+                        points.into_iter().zip(hits).find_map(|(point, hit)| {
+                            hit.is_some_and(|h| h.contains("CollapsedColumnBody"))
+                                .then_some([f64::from(point[0]) - 0.5, f64::from(point[1]) - 0.5, 1.0, 1.0])
+                        })
+                    },
                     "native-drawer" => {
                         let snapshot = app.shared.model.snapshot.load_full();
                         let snapshot = snapshot.as_ref().as_ref()?;
@@ -977,7 +924,7 @@ fn native_parity_capture() {
                             match kind {
                                 "horizontal-size" => h.contains("toolsettings") && h.contains("size") && h.contains("slider"),
                                 "vertical-size" => h.contains("toolbar") && h.contains("size") && h.contains("slider"),
-                                _ => h.contains("toolsettings") && h.contains("size") && !h.contains("slider"),
+                                _ => h.contains("toolsettings::numericreadout {") && h.contains("toolsetting(\"size\")"),
                             }
                         })
                     }),

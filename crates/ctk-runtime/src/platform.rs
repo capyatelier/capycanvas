@@ -62,7 +62,10 @@ pub trait CompositorPlatform: Send + 'static {
         instance: &wgpu::Instance,
         slot: PopupSlot,
     ) -> Result<wgpu::Surface<'static>, String>;
-    fn set_main_viewport(&self, source: (f64, f64, f64, f64), dest: (i32, i32));
+    fn set_main_viewport(&self, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
+    fn finish_main_viewport(&self, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
+    fn flush_before_main_present(&self) { self.flush(); }
+    fn flush_main_commit(&self) { self.flush(); }
     fn ack_main_configure(&self, serial: u32, logical: [u32; 2]);
     fn request_main_frame_callback(&self);
     fn request_main_presentation_feedback(&self, seq: u64) -> bool;

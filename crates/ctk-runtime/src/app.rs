@@ -57,7 +57,6 @@ impl<App: CtkApp> CtkAppHost<App> {
         let (shell_ready, content_bind_tx, shell_thread) =
             platform.spawn_shell(config, shared.core.clone(), comp_tx.clone(), shell_ui_tx)?;
 
-        let resize_fallback = app.resize_fallback();
         let ui_thread = spawn_ui_thread(
             app,
             shared.clone(),
@@ -76,7 +75,6 @@ impl<App: CtkApp> CtkAppHost<App> {
             shared.clone(),
             ui_tx.clone(),
             comp_rx,
-            resize_fallback,
         );
 
         Ok((

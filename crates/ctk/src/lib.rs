@@ -29,7 +29,7 @@ pub mod window_chrome;
 pub use a11y::{FocusPriority, TreeBuilder};
 pub use anim::{AnimProp, Curve, Transition};
 pub use component::{
-    Component, ComponentInput, Components, ScrollController, ScrollView, SliderController,
+    BuildInputs, Component, ComponentInput, Components, ScrollController, ScrollView, SliderController,
     SliderGroup, SliderHit, controls_revision,
 };
 pub use coords::{
@@ -64,8 +64,8 @@ pub use layout::{
     place, resize_rect_by_edges, strip_natural_width, visible_rows,
 };
 pub use motion::{
-    AnimTarget, Animation, AnimationStepOutcome, CompositorMotionState, DirectGestureBinding,
-    DirectScrollTarget, DirectTransforms, ScrollFlingAnim,
+    AnimTarget, Animation, AnimationStepOutcome, CompositorMotionState,
+    DirectScrollTarget, ScrollFlingAnim,
 };
 pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountRegistry, PartTable, Target};
 pub use overlay::{
@@ -108,7 +108,7 @@ pub use text_edit::{
     KeyModifiers, KeyPress,
 };
 pub use tree::{
-    DepGenerations, DepMask, KeyedGenerations, PodDamageTracker, StableTransformPool, WidgetId,
+    PodDamageTracker, StableTransformPool, WidgetId,
     hash_key,
 };
 pub use update::{PressAuthority, PressGrant, Update, UpdateOp};

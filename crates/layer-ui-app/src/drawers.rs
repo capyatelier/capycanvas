@@ -22,11 +22,9 @@ use crate::{
     hit::{ComponentKey, DrawerId, PanelSlot},
     host::{CapyCtx, HostState},
     panel_ctx::{PanelRenderOutput, paint_mounted_panel},
-    panels::{AppIntent, PanelDeps},
+    panels::AppIntent,
     property_nodes::PropertyTarget,
-    retained::{
-        CHROME_DEP_CUSTOMIZATION, CHROME_DEP_LOCALIZATION, CapyPaintCtx, panel_deps_mask, rect_bits,
-    },
+    retained::CapyPaintCtx,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,7 +110,7 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
             state.drawer_transitions.remove(&id);
             state.shell.glass.remove(GlassSurfaceId::Drawer(id));
         }
-        state.generations.bump_glass();
+        state.shell.epochs.bump_glass();
     }
     for &id in &next_ids {
         if state.open_drawers.contains(&id) { continue }
@@ -124,7 +122,7 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
                 .unwrap_or_else(|| target.closed());
             state.drawer_transitions.insert(id, DrawerTransition { from, start_ns: now_ns, retiring: None });
             state.shell.glass.mark_moving(GlassSurfaceId::Drawer(id));
-            state.generations.bump_glass();
+            state.shell.epochs.bump_glass();
         }
     }
     state.open_drawers = next_ids;
@@ -139,18 +137,17 @@ pub(crate) fn settle_drawer_transitions(state: &mut HostState, now_ns: u64) -> b
         state.drawer_transitions.remove(&id);
         if retiring { state.shell.glass.remove(GlassSurfaceId::Drawer(id)); }
         else {
-            let rev = state.shell.next_chrome_rev();
-            state.shell.glass.mark_settled(GlassSurfaceId::Drawer(id), rev);
+            state.shell.glass.mark_settled(GlassSurfaceId::Drawer(id));
         }
     }
-    if !done.is_empty() { state.generations.bump_glass(); }
+    if !done.is_empty() { state.shell.epochs.bump_glass(); }
     !done.is_empty()
 }
 
 struct ResolvedDrawerFrame<'a> {
     snapshot: &'a UiSnapshot, drawer: &'a ContentDrawer, placement: DrawerPlacement,
     rect: Rect, content_rect: Rect, connection: Option<DrawerConnection>, radii: Radii,
-    tx: TransformId, glass: GlassState, animating: bool, retiring: bool,
+    tx: TransformId, glass: GlassState, animating: bool,
 }
 fn resolve_drawer_frame<'a>(ctx: &'a CapyCtx<'_>, id: DrawerId) -> Option<ResolvedDrawerFrame<'a>> {
     let (f, s) = (ctx.frame(), ctx.state());
@@ -172,7 +169,7 @@ fn resolve_drawer_frame<'a>(ctx: &'a CapyCtx<'_>, id: DrawerId) -> Option<Resolv
     let radii = connection.map_or(Radii::uniform(r), |c| connected_radii(r, c.square_corners));
     Some(ResolvedDrawerFrame {
         snapshot, drawer, placement, rect, content_rect, connection, radii, tx,
-        glass: GlassState::new(mode, bd), animating, retiring,
+        glass: GlassState::new(mode, bd), animating,
     })
 }
 
@@ -188,28 +185,6 @@ impl DrawerComponent {
     }
     pub(crate) fn has_active_slide(&self) -> bool { self.slide_active }
     pub(crate) fn visible(&self, ctx: &CapyCtx<'_>) -> bool { resolve_drawer_frame(ctx, self.id).is_some() }
-    pub(crate) fn fingerprint(&self, ctx: &CapyCtx<'_>) -> u64 {
-        let Some(df) = resolve_drawer_frame(ctx, self.id) else { return 0 };
-        let (f, s) = (ctx.frame(), ctx.state());
-        let (mut deps, mut revs) = (PanelDeps::NONE, 0xcbf2_9ce4_8422_2325_u64);
-        let slot = PanelSlot::Drawer(self.id);
-        for &panel in df.drawer.columns.iter().flatten() {
-            deps = deps.union(crate::panels::panel_deps(panel));
-            revs = revs.wrapping_mul(0x1000_0000_01b3) ^ s.panels.state_revision_for(slot, panel);
-        }
-        let conn_key = df.connection.map(|c| {
-            (rect_bits(bounds_to_rect(c.bounds)), c.radii.map(f32::to_bits), c.square_corners)
-        });
-        let active_tab = df.drawer.tabs.as_ref().map(|t| (t.active, t.panels.len(), s.workspace.tab_offset(t.group).to_bits()));
-        let tab_drag = df.drawer.tabs.as_ref().is_some_and(|t| s.workspace.is_dragging_tab_in(t.group));
-        let slide = (tab_drag || self.tab_slides.is_active(f.now_ns)).then_some(f.now_ns);
-        let mask = CHROME_DEP_CUSTOMIZATION | CHROME_DEP_LOCALIZATION | panel_deps_mask(deps);
-        s.generations.stamp_with(mask, (
-            rect_bits(df.rect), conn_key, df.radii.0.map(f32::to_bits), revs, active_tab,
-            std::mem::discriminant(&df.glass.mode), df.glass.include_in_backdrops,
-            (df.animating, df.retiring, slide), f.zen_effect, f.scale.to_bits(), f.colors_fp,
-        ))
-    }
     pub(crate) fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
         self.panel_output = PanelRenderOutput::default();
         self.slide_active = false;
@@ -221,7 +196,7 @@ impl DrawerComponent {
             DrawerAnchor::Column { group, .. } => Some(group),
             _ => None,
         };
-        let mut table = s.parts.take_drawer(drawer_mount);
+        let mut table = s.parts_builder.take_drawer(drawer_mount);
         let body_hit = table.register_hit(
             drawer_mount,
             DrawerPart::Body { id: self.id, transform_id: tx, tab: None }.part_key(),
@@ -271,7 +246,7 @@ impl DrawerComponent {
                         let part = DrawerPart::Body { id: self.id, transform_id: tx, tab: Some((tab_group, tabs.panels[idx], idx)) };
                         table.register_hit(drawer_mount, part.part_key(), part)
                     }, || fallback_grip));
-                    if !df.animating && !df.snapshot.layout.workspace.zen_mode {
+                    if !df.animating && !f.zen_hidden {
                         crate::workspace::declare_dock_tabs(out, drawer_parent, tab_group, &tabs.panels, tabs.active,
                             &df.snapshot.layout.workspace.layout, loc, &allocation);
                     }
@@ -295,15 +270,15 @@ impl DrawerComponent {
                     });
             });
         })));
-        s.parts.put_drawer(drawer_mount, table);
+        s.parts_builder.put_drawer(drawer_mount, table);
     }
     pub(crate) fn handle_pointer(
-        &mut self, state: &HostState, hit: Option<LocalHit>, event: &PointerEvent,
+        &mut self, layout: &crate::host::LayoutTree, hit: Option<LocalHit>, event: &PointerEvent,
     ) -> Update<AppIntent> {
         if event.phase != PointerPhase::Down {
             return Update::ignored();
         }
-        match hit.and_then(|h| state.parts.drawer(h)) {
+        match hit.and_then(|h| layout.parts.drawer(h)) {
             Some(DrawerPart::Body { tab: None, .. }) => Update::consumed(),
             _ => Update::ignored(),
         }

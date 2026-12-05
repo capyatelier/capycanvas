@@ -1887,8 +1887,8 @@ mod tests {
         type Target = ();
         type Msg = ();
         fn key(&self) -> u8 { 0 }
-        fn fingerprint(&self, _: &()) -> u64 { 1 }
-        fn build(&mut self, _: &(), out: &mut PaintCtx<'_, (), u8>) {
+
+        fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, (), u8>) {
             if let Some(f) = self.0.take() {
                 f(out);
             }

@@ -1,9 +1,51 @@
-use crate::protocol::AppLauncher;
+use crate::protocol::{AppLauncher, wait_owner_quiet};
+use layer_ui_owner::app::GpuApp;
 use crate::remote_input::RemoteInput;
 use crate::timing::{percentile, summarize_window_frames};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+pub fn assert_maximize_reaches_quiet(app: &GpuApp) {
+    let deadline = Duration::from_secs(15);
+    app.wait_configured(deadline).expect("initial configure");
+    let before = app.ui_presents();
+    let scene = app.shared.ui.presented_scene_seq();
+    app.maximize();
+    let start = Instant::now();
+    while !app.layout().maximized || app.shared.ui.presented_scene_seq() <= scene {
+        assert!(start.elapsed() < deadline, "maximized workspace frame was never presented");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let owner = wait_owner_quiet(app, deadline, Duration::from_millis(200)).expect("quiet after maximize");
+    let interval = Duration::from_nanos(owner.frame_period_ns.max(1));
+    let publications = || (app.ui_presents(), owner.stats.lock().unwrap().camera_publications.len());
+    let mut ready = None;
+    let settled = loop {
+        let counters = publications();
+        assert!(counters.0 - before <= 16, "maximize exceeded 16 UI presents");
+        let current = app.query_owner().unwrap();
+        if current.workspace_images_pending || !current.frames_idle {
+            ready = None;
+        } else {
+            let (previous, since) = ready.get_or_insert((counters, Instant::now()));
+            if *previous != counters {
+                *previous = counters;
+                *since = Instant::now();
+            } else if since.elapsed() >= interval * 2 {
+                break (counters, current.frames_rendered);
+            }
+        }
+        assert!(start.elapsed() < deadline, "maximized workspace never finished presenting its images");
+        std::thread::sleep(interval);
+    };
+    assert!(settled.0.0 > before, "maximize did not present");
+    for _ in 0..16 {
+        std::thread::sleep(interval);
+        assert_eq!(publications(), settled.0, "workspace or canvas presented again without input");
+        assert_eq!(app.query_owner().unwrap().frames_rendered, settled.1, "canvas rendered again without input");
+    }
+}
 
 pub fn run_native_window_resize_presentations(launch_app: AppLauncher) {
     let output = PathBuf::from(std::env::var_os("LAYER_TEST_ARTIFACTS").expect("LAYER_TEST_ARTIFACTS"));

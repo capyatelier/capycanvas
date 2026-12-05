@@ -2,7 +2,6 @@ pub use ctk_runtime::state::GesturePhase;
 use layer_engine::PenEvent;
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{ContactPhase, PenDeviceInfo, PointerButton, UiAction, UiSnapshot};
-use layer_ui_app::panels::navigator::NavigatorOverviewSpec;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
@@ -65,12 +64,10 @@ pub enum OwnerMsg {
         scale: f32,
         rotation: f32,
     },
-    CanvasGeometry {
-        logical_size: [u32; 2],
-        scale: f64,
-    },
+    CanvasGeometry { layout: Arc<ctk_runtime::state::ShellLayout> },
+    CanvasCommitted { owner: u64, epoch: ctk_runtime::state::CanvasEpoch },
+    CanvasFrameOffered { owner: u64 },
     ChromeChanged,
-    NavigatorOverviews(Vec<NavigatorOverviewSpec>),
     Dispatch(UiAction, mpsc::Sender<Result<(), String>>),
     DispatchAsync {
         action: UiAction,
@@ -154,6 +151,8 @@ pub struct OwnerQuery {
     pub overviews_count: usize,
     pub next_presentation_ns: u64,
     pub frame_period_ns: u64,
+    #[cfg(any(test, feature = "test-support"))]
+    pub workspace_images_pending: bool,
     #[cfg(any(test, feature = "test-support"))]
     pub stats: Arc<std::sync::Mutex<layer_canvas_host::timing::Stats>>,
 }

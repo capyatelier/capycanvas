@@ -23,7 +23,6 @@ pub enum PropertyTarget {
     Bubble(u32),
     Scroll(ScrollAreaKey),
     SliderThumb(MountId, SliderId),
-    LayerRow(MountId, u64),
 }
 
 pub type ScenePropertyNodes = TransformRegistry<PropertyTarget, (Panel, SliderId)>;

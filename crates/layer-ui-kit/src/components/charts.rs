@@ -1676,8 +1676,9 @@ mod tests {
         type Target = ();
         type Msg = ();
         fn key(&self) -> u8 { 0 }
-        fn fingerprint(&self, _: &CapyTheme) -> u64 { 1 }
-        fn build(&mut self, theme: &CapyTheme, ctx: &mut PaintCtx<'_, (), u8>) {
+
+        fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, ctx: &mut PaintCtx<'_, (), u8>) {
+            let theme = inputs.current_frame();
             if let Some(f) = self.0.take() { f(ctx, theme); }
         }
     }

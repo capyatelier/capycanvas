@@ -76,7 +76,7 @@ pub(crate) fn paint_mounted_panel<'a>(
 ) {
     let panel_key = ComponentKey::Panel(slot, panel);
     let Some(panel_mount) = out.mount_id(&panel_key) else { return };
-    let mut mounted = s.parts.take_panel(panel_mount);
+    let mut mounted = s.parts_builder.take_panel(panel_mount);
     {
         let mut pctx = PanelContentContext {
             paint: out.reborrow(), parts: &mut mounted.hits, a11y_bindings: &mut mounted.a11y,
@@ -111,7 +111,7 @@ pub(crate) fn paint_mounted_panel<'a>(
     } else {
         out.stamp_owner(panel_key);
     }
-    s.parts.put_panel(panel_mount, panel, mounted);
+    s.parts_builder.put_panel(panel_mount, panel, mounted);
 }
 
 fn paint_bubble_card_footer(ctx: &mut PanelContentContext<'_>, id: u32, card: &layer_ui::BubbleCard, footer: Rect) {
@@ -282,11 +282,6 @@ impl PanelContentContext<'_> {
     pub fn slider_value(&self, id: &SliderId, base: f32) -> f32 {
         self.slider_override(id).unwrap_or(base)
     }
-    pub fn alloc_transform(
-        &mut self, target: PropertyTarget, parent: Option<TransformId>, tr: [f32; 2], sc: [f32; 2],
-    ) -> TransformId {
-        self.paint.alloc_transform_with_parent(self.allocator, target, parent, tr, sc)
-    }
     pub fn slider_thumb(&mut self, id: &SliderId, track: Rect, vertical: bool, fill: f32) -> TransformId {
         self.paint.slider_thumb(self.allocator, PropertyTarget::SliderThumb(self.panel_mount, id.clone()), track, vertical, fill)
     }
@@ -421,7 +416,7 @@ impl PanelContentContext<'_> {
         if self.show_scrollbars && scope.max_scroll_y > 0.5 {
             self.paint.show_scrollbars = true;
             let bar = PanelPart::Scrollbar {
-                key, track: viewport, content_height, max_scroll_y: scope.max_scroll_y, tx: scope.transform,
+                key, track: viewport, content_height,
             };
             let state = self.interaction_for(&bar, None);
             if let Some(t) = self.paint.end_scroll_with_bar(

@@ -57,8 +57,7 @@ pub(crate) fn camera_readout_key(snap: Option<&UiSnapshot>) -> (i32, i32) {
     )
 }
 
-pub(crate) fn camera_readout(snap: Option<&UiSnapshot>) -> String {
-    let (z, deg) = camera_readout_key(snap);
+pub(crate) fn format_camera_readout(z: i32, deg: i32) -> String {
     format!("{z}% · {deg}°")
 }
 
@@ -68,5 +67,5 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
         return crate::targets::target_rect(ctx.state(), crate::TargetQuery::CanvasViewInfo)
             .map(|_| Update::intent(AppIntent::Ui(UiAction::Invoke { command: CommandId::FitCanvas })));
     }
-    crate::overlays::overlay_click(ctx.state(), req.target_node)
+    crate::overlays::overlay_click(ctx, req.target_node)
 }

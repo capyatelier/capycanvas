@@ -32,6 +32,9 @@ fn error(e: impl std::fmt::Display) -> String {
 }
 
 pub trait WakeHost: Send + Sync + 'static {
+    fn publish_canvas_epoch(&self, _owner: u64, _geometry: u64, _chrome: u64, _extent: [u32; 2], publish: &mut dyn FnMut() -> Result<bool, String>) -> Result<bool, String> {
+        publish()
+    }
     fn wake_canvas(&self);
     fn chrome_ready(&self, owner: u64);
     fn brush_stamp(&self, owner: u64);
@@ -177,7 +180,10 @@ impl ChromeHandoff {
         true
     }
     fn changed(&self) -> bool { self.requested != self.published }
-    fn needs_publication(&self) -> bool { self.synchronized.is_none() && (self.changed() || self.first == FirstChrome::Granted) }
+    fn needs_publication(&self, epoch_managed: bool) -> bool {
+        self.can_present() && (self.synchronized.is_none() || epoch_managed)
+            && (self.changed() || self.first == FirstChrome::Granted)
+    }
     fn ready(&mut self) { assert_eq!(self.first, FirstChrome::Preparing); self.first = FirstChrome::Ready; }
     fn grant(&mut self, revision: u64) -> bool {
         if self.first != FirstChrome::Ready { return false; }
@@ -722,9 +728,11 @@ enum Command {
     CancelFilterPreviews(u64),
     Frame(Box<Frame>, Option<Presentation>),
     Wake,
+    CanvasFrameOffered,
     PreparationReady,
     Present(Option<Presentation>),
     ReleaseChrome(u64),
+    ReleaseCanvasEpoch { geometry: u64, chrome: u64 },
     Asset(AssetId, layer_core::ProjectAsset),
     Release(AssetId),
     #[cfg(any(test, feature = "test-support"))]
@@ -887,6 +895,7 @@ pub struct RenderWorker {
     commands: mpsc::Sender<Command>,
     chrome_updates: mpsc::Sender<ChromeUpdate>,
     chrome_sent: Option<(u64, bool)>,
+    initial_chrome_granted: bool,
     input_order: u64,
     replies: mpsc::Receiver<Reply>,
     failure: Arc<std::sync::OnceLock<String>>,
@@ -979,6 +988,12 @@ impl RenderWorker {
         self.chrome_sent = Some((revision, self.chrome_hold));
         self.send(Command::Wake).map_err(error)
     }
+    pub fn grant_ready_chrome(&mut self) -> Result<bool, String> {
+        if self.initial_chrome_granted || !matches!(self.presented_chrome.state(), crate::glass::ChromeState::Ready(_)) { return Ok(false); }
+        self.start_chrome(self.chrome)?;
+        self.initial_chrome_granted = true;
+        Ok(true)
+    }
     pub fn chrome_status(&self) -> &Arc<ChromeStatus> { &self.presented_chrome }
     #[cfg(any(test, feature = "test-support"))]
     pub fn pending_dependency(&self) -> Result<mpsc::Receiver<(usize, bool)>, BackendError> {
@@ -988,6 +1003,10 @@ impl RenderWorker {
     }
     pub fn set_hidden(&mut self, hidden: bool) {
         if self.hidden != hidden && self.send(Command::Hidden(hidden)).is_ok() { self.hidden = hidden; }
+    }
+    pub fn wake_canvas_pair(&self) { let _ = self.send(Command::CanvasFrameOffered); }
+    pub fn release_canvas_epoch(&self, geometry: u64, chrome: u64) {
+        let _ = self.send(Command::ReleaseCanvasEpoch { geometry, chrome });
     }
     pub fn release_chrome(&self, revision: u64) -> impl FnOnce() + 'static {
         let commands = self.commands.clone();
@@ -1193,6 +1212,7 @@ impl RenderWorker {
             commands,
             chrome_updates,
             chrome_sent: None,
+            initial_chrome_granted: false,
             input_order: 0,
             replies,
             failure: Arc::default(),
@@ -2065,6 +2085,8 @@ struct Worker {
     chrome_requests: ChromeRequests,
     presented_chrome: Arc<ChromeStatus>,
     initial_completion: Option<Arc<AtomicBool>>,
+    geometry_hold: Option<[u64; 2]>,
+    last_canvas_epoch: Option<[u64; 2]>,
     launch_frame: LaunchFrame,
     last_owner: Option<u64>,
     backing_publications: Vec<layer_core::raster::RasterRevision>,
@@ -2179,7 +2201,7 @@ impl Worker {
                 reply.send(Reply::LaunchPresented(frame)).map_err(error)?;
             }
             if self.child.take_initial_commit() && self.chrome.initial_applied() {
-                self.child.synchronize(false)?;
+                if self.geometry_hold.is_none() { self.child.synchronize(false)?; }
                 self.initial_completion = None;
                 self.presented_chrome.publish(self.chrome.published);
                 notify_chrome_ready(&self.wake, &self.presented_chrome);
@@ -2274,7 +2296,7 @@ impl Worker {
             };
             if queued.is_none() {
                 if self.pending_present && self.renderer.has_presentable_frame() {
-                    if let Some(target) = self.acquire()? { self.publish(target, None, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?; }
+                    self.present(None, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
                 } else {
                     self.publish_chrome(#[cfg(any(test, feature = "test-support"))] count.load(Ordering::Acquire))?;
                 }
@@ -2473,7 +2495,7 @@ impl Worker {
                 }
                 continue;
             }
-            if self.initial_completion.is_some() && !matches!(command, Command::Stop | Command::Park(_) | Command::CanvasTransition(_) | Command::Hidden(_) | Command::Wake | Command::PreparationReady | Command::ReleaseChrome(_)) {
+            if self.initial_completion.is_some() && !matches!(command, Command::Stop | Command::Park(_) | Command::CanvasTransition(_) | Command::Hidden(_) | Command::Wake | Command::CanvasFrameOffered | Command::PreparationReady | Command::ReleaseChrome(_) | Command::ReleaseCanvasEpoch { .. }) {
                 deferred.push_back(command);
                 continue;
             }
@@ -2689,6 +2711,7 @@ impl Worker {
                     }
                 }
                 Command::Wake => (),
+                Command::CanvasFrameOffered => self.pending_present = true,
                 Command::PreparationReady => {
                     if let Some(wake) = &self.preparation_wake { wake.take(); }
                     if let Some(preparation) = &self.preparation { preparation.queued.store(false, Ordering::Release); }
@@ -2699,13 +2722,21 @@ impl Worker {
                     }
                 }
                 Command::ReleaseChrome(revision) => {
-                    if self.chrome.release(revision) {
+                    if self.chrome.release(revision) && self.geometry_hold.is_none() {
                         self.child.synchronize(false)?;
+                    }
+                }
+                Command::ReleaseCanvasEpoch { geometry, chrome } => {
+                    if self.geometry_hold == Some([geometry, chrome]) {
+                        self.geometry_hold = None;
+                        self.pending_present |= self.geometry.is_some_and(|g| [g.epoch, self.chrome.requested] != [geometry, chrome]);
+                        self.chrome.release(chrome);
+                        if self.chrome.synchronized.is_none() && self.chrome.first == FirstChrome::Visible { self.child.synchronize(false)?; }
                     }
                 }
                 Command::Present(_) => {
                     self.apply_presentation()?;
-                    if let Some(target) = self.acquire()? { self.publish(target, None, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?; }
+                    self.present(None, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
                 }
                 Command::Frame(frame, _) => {
                     #[cfg(any(test, feature = "test-support"))]
@@ -2916,6 +2947,8 @@ impl Worker {
             chrome_requests: ChromeRequests::default(),
             presented_chrome,
             initial_completion: None,
+            geometry_hold: None,
+            last_canvas_epoch: None,
             launch_frame: LaunchFrame::default(),
             last_owner: None,
             backing_publications: Vec::new(),
@@ -2976,7 +3009,7 @@ impl Worker {
         let settled = !pending
             && !settling
             && self.renderer.settled()
-            && (!self.pending_present || self.hidden);
+            && (self.hidden || !self.pending_present && !self.chrome.changed() && self.geometry_hold.is_none());
         report.settled.store(settled, Ordering::Release);
         update_pending_work(report, pending, &self.wake, &self.presented_chrome);
         demand
@@ -3086,16 +3119,15 @@ impl Worker {
     }
     fn publish_chrome(&mut self, #[cfg(any(test, feature = "test-support"))] queued_frames_at_admission: usize) -> Result<(), String> {
         self.apply_pending_chrome()?;
-        if self.chrome.needs_publication()
-            && self.renderer.has_presentable_frame()
-            && let Some(target) = self.acquire()? {
-            self.publish(target, None, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] Some(queued_frames_at_admission))?;
+        let epoch_managed = self.geometry.is_some_and(|geometry| geometry.epoch != 0);
+        if self.chrome.needs_publication(epoch_managed) && self.renderer.has_presentable_frame() {
+            self.present(None, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] Some(queued_frames_at_admission))?;
         }
         Ok(())
     }
     fn set_chrome(&mut self, chrome: &ChromePresentation) -> Result<(), String> {
         if !self.chrome.request(chrome.revision, chrome.hold) { return Ok(()); }
-        if self.chrome.release_unheld() { self.child.synchronize(false)?; }
+        if self.chrome.release_unheld() && self.geometry_hold.is_none() { self.child.synchronize(false)?; }
         self.apply_chrome(chrome);
         Ok(())
     }
@@ -3124,7 +3156,7 @@ impl Worker {
         }
     }
     fn set_view(&mut self, view: ViewState, geometry: Geometry) -> Result<(), String> {
-        if self.chrome.release_unheld() { self.child.synchronize(false)?; }
+        if self.chrome.release_unheld() && self.geometry_hold.is_none() { self.child.synchronize(false)?; }
         self.presenter.set_corner_radius(geometry.corner_radius * geometry.scale as f32);
         self.last_view = Some(view);
         self.geometry_changed |= self.geometry != Some(geometry);
@@ -3203,16 +3235,8 @@ impl Worker {
         if !frame.present {return Ok(true);}
         self.pending_present = presentation_needed(self.last_view, self.chrome.changed() || self.geometry_changed,
             |view| self.presenter.needs_present(&self.renderer, view, self.surround));
-        let target = if self.pending_present {
-            #[cfg(any(test, feature = "test-support"))]
-            let target = timing.acquire(|| self.acquire())?;
-            #[cfg(not(any(test, feature = "test-support")))]
-            let target = self.acquire()?;
-            target
-        } else { None };
-        if let Some(target) = target {
-            self.publish(
-                target,
+        if self.pending_present {
+            self.present(
                 frame.stroke_target,
                 #[cfg(any(test, feature = "test-support"))]
                 Some(timing),
@@ -3268,9 +3292,14 @@ impl Worker {
         self.presenter.set_target_retention(TargetRetention::for_surface(&self.config));
     }
 
-    fn acquire(&mut self) -> Result<Option<AcquiredCanvasTarget>, String> {
+    fn present(
+        &mut self,
+        stroke_target: Option<StrokeTarget>,
+        #[cfg(any(test, feature = "test-support"))] timing: Option<&mut crate::timing::Timing>,
+        #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
+    ) -> Result<(), String> {
         if let Some(transition) = &self.transition {
-            let Some(native) = transition.take() else { return Ok(None); };
+            let Some(native) = transition.take() else { return Ok(()); };
             self.transition = None;
             if let Some(mut native) = native {
                 native.child.set_clock(self.clock.clone());
@@ -3283,11 +3312,60 @@ impl Worker {
                 self.presenter.adopt_held(native.held);
             }
         }
+        if self.geometry_hold.is_some() { return Ok(()); }
         if self.chrome.release_unheld() { self.child.synchronize(false)?; }
-        if !self.chrome.can_present() { return Ok(None); }
-        if !self.presenter.pipelines_ready(&self.renderer) || !self.presenter.chrome_ready() {return Ok(None);}
-        if !self.renderer.has_presentable_frame() { return Ok(None); }
+        if !self.chrome.can_present() { return Ok(()); }
+        if !self.presenter.pipelines_ready(&self.renderer) || !self.presenter.chrome_ready() {return Ok(());}
+        if !self.renderer.has_presentable_frame() { return Ok(()); }
         let view = self.last_view.expect("rendered document");
+        let epoch = [self.geometry.expect("rendered geometry").epoch, self.chrome.requested];
+        if epoch[0] == 0 || self.last_canvas_epoch == Some(epoch) {
+            self.present_to_surface(view, None, stroke_target, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+        } else {
+            let wake = self.wake.clone();
+            let owner = self.presented_chrome.owner;
+            let mut admitted = false;
+            let mut target = stroke_target;
+            #[cfg(any(test, feature = "test-support"))]
+            let mut timing = timing;
+            wake.publish_canvas_epoch(owner, epoch[0], epoch[1], [view.width_px, view.height_px], &mut || {
+                admitted = true;
+                self.present_to_surface(view, Some(epoch), target.take(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)
+            })?;
+            if !admitted {
+                self.pending_present = false;
+                self.geometry_changed = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn present_to_surface(
+        &mut self, view: ViewState, epoch: Option<[u64; 2]>, stroke_target: Option<StrokeTarget>,
+        #[cfg(any(test, feature = "test-support"))] mut timing: Option<&mut crate::timing::Timing>,
+        #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
+    ) -> Result<bool, String> {
+        #[cfg(any(test, feature = "test-support"))]
+        let acquired = match timing.as_deref_mut() {
+            Some(timing) => timing.acquire(|| self.acquire_target(view))?,
+            None => self.acquire_target(view)?,
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let acquired = self.acquire_target(view)?;
+        let Some(surface) = acquired else {
+            self.pending_present = true;
+            return Ok(false);
+        };
+        if let Some(epoch) = epoch {
+            self.child.synchronize(true)?;
+            self.geometry_hold = Some(epoch);
+        }
+        self.publish_inner(surface, stroke_target, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+        if let Some(epoch) = epoch { self.last_canvas_epoch = Some(epoch); }
+        Ok(true)
+    }
+
+    fn acquire_target(&mut self, view: ViewState) -> Result<Option<AcquiredCanvasTarget>, String> {
         let target_extent = if self.child.has_viewport() {
             let bucket = |px: u32| px.max(1).div_ceil(128) * 128;
             let needed = [bucket(view.width_px), bucket(view.height_px)];
@@ -3346,7 +3424,7 @@ impl Worker {
         }
     }
 
-    fn publish(
+    fn publish_inner(
         &mut self,
         target: AcquiredCanvasTarget,
         stroke_target: Option<StrokeTarget>,

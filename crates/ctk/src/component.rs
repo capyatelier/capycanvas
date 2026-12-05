@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::Arc;
 
 use accesskit::{ActionRequest, Node, NodeId, TreeUpdate};
 use ctk_scene::{Rect, ScrollId, TransformId};
@@ -13,7 +14,7 @@ use crate::dispatch::{
 use crate::focus::{FocusManager, FocusModality, FocusScopeKind};
 use crate::hit::{OwnedHits, RoutedHit};
 use crate::interaction::{Interaction, InteractionSnapshot};
-use crate::motion::{DirectGestureBinding, ScrollFlingAnim};
+use crate::motion::ScrollFlingAnim;
 use crate::mount::{MountId, MountRegistry};
 use crate::paint::PaintCtx;
 use crate::pointer::{LongPressEvent, SecondaryClickEvent, allows_drag_scroll};
@@ -22,7 +23,6 @@ use crate::style::ControlTransitions;
 use crate::text_edit::{ImeEvent, KeyPress};
 use crate::update::Update;
 use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding, Scrollbar};
-use crate::widget::slider::slider_thumb_offset;
 
 #[derive(Clone, Copy, Debug)]
 pub enum ComponentInput<'a> {
@@ -35,7 +35,73 @@ pub enum ComponentInput<'a> {
     FocusLost(NodeId),
 }
 
-pub trait Component {
+type ReadCheck<C> = Box<dyn for<'a> Fn(&<C as Component>::BuildCtx<'a>) -> bool + Send + Sync>;
+
+pub struct BuildInputs<'a, 'frame, C: Component + 'a> {
+    context: &'a C::BuildCtx<'frame>,
+    checks: &'a mut Vec<ReadCheck<C>>,
+    reusable: bool,
+    verify: bool,
+}
+
+impl<'a, 'frame, C: Component> BuildInputs<'a, 'frame, C> {
+    pub fn read<V, F>(&mut self, select: F) -> V
+    where
+        V: Clone + PartialEq + Send + Sync + 'static,
+        F: for<'p> Fn(&C::BuildCtx<'p>) -> V + Send + Sync + 'static,
+    {
+        let value = select(self.context);
+        let previous = value.clone();
+        self.checks.push(Box::new(move |ctx| select(ctx) == previous));
+        value
+    }
+
+    pub fn read_ref<V, F>(&mut self, select: F) -> Option<V>
+    where
+        V: Clone + PartialEq + Send + Sync + 'static,
+        F: for<'p, 'b> Fn(&'b C::BuildCtx<'p>) -> Option<&'b V> + Send + Sync + 'static,
+    {
+        let value = select(self.context).cloned();
+        let previous = value.clone();
+        self.checks.push(Box::new(move |ctx| select(ctx) == previous.as_ref()));
+        value
+    }
+
+    pub fn read_shared<V, F>(&mut self, select: F) -> Option<Arc<V>>
+    where
+        V: Send + Sync + 'static,
+        F: for<'p> Fn(&C::BuildCtx<'p>) -> Option<Arc<V>> + Send + Sync + 'static,
+    {
+        let value = select(self.context);
+        let previous = value.clone();
+        self.checks.push(Box::new(move |ctx| match (select(ctx), &previous) {
+            (Some(current), Some(previous)) => Arc::ptr_eq(&current, previous),
+            (None, None) => true,
+            _ => false,
+        }));
+        value
+    }
+
+    pub fn publish<V>(&self, value: V, write: fn(&C::BuildCtx<'frame>, V)) {
+        if !self.verify { write(self.context, value); }
+    }
+
+    pub fn current_frame(&mut self) -> &'a C::BuildCtx<'frame> {
+        self.reusable = false;
+        self.context
+    }
+}
+
+struct CacheInputs<C: Component> {
+    reads: Vec<ReadCheck<C>>,
+    reusable: bool,
+    interaction: Vec<(C::Key, u64)>,
+    viewport: [f32; 2],
+    scale: f32,
+    font_epoch: u64,
+}
+
+pub trait Component: Sized {
     type Key: Eq + Hash + Clone;
     type BuildCtx<'a>;
     type EventCtx<'a>;
@@ -43,10 +109,12 @@ pub trait Component {
     type Msg;
 
     fn key(&self) -> Self::Key;
+    fn can_reuse(&self) -> bool { true }
     fn visible(&self, _ctx: &Self::BuildCtx<'_>) -> bool { true }
     fn translation(&self, _ctx: &Self::BuildCtx<'_>) -> [f32; 2] { [0.0, 0.0] }
-    fn fingerprint(&self, ctx: &Self::BuildCtx<'_>) -> u64;
-    fn build(&mut self, ctx: &Self::BuildCtx<'_>, out: &mut PaintCtx<'_, Self::Target, Self::Key>);
+    fn build(&mut self, ctx: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, Self::Target, Self::Key>);
+    #[cfg(debug_assertions)]
+    fn verify_cached(&self, _ctx: &mut BuildInputs<'_, '_, Self>, _out: &mut PaintCtx<'_, Self::Target, Self::Key>) -> bool { false }
     fn accessibility(&self, _ctx: &Self::BuildCtx<'_>, _tree: &mut TreeBuilder<Self::Key>) {}
 
     fn handle(
@@ -69,7 +137,7 @@ pub trait Component {
 }
 
 type ComponentHit<C> = (RoutedHit<<C as Component>::Target, <C as Component>::Key>, Rect);
-type ComponentCache<C> = SubtreeCache<(u64, u64), <C as Component>::Target, <C as Component>::Key>;
+type ComponentCache<C> = SubtreeCache<CacheInputs<C>, <C as Component>::Target, <C as Component>::Key>;
 
 struct InteractionState<K, T> {
     hovered: Option<(K, T)>,
@@ -93,17 +161,10 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
         Self::bump_in(&mut self.owner_revs, key);
     }
 
-    fn interaction_fp(&self, key: &K, subtree: &RetainedSubtree<T, K>) -> u64 {
-        if !subtree.used_interaction() {
-            return 0;
-        }
-        let mut h = self.owner_rev(key);
-        for hit_owner in subtree.distinct_hit_owners() {
-            if hit_owner != key {
-                h = h.wrapping_mul(0x1000_0000_01b3) ^ self.owner_rev(hit_owner);
-            }
-        }
-        h
+    fn read_owners(&self, key: &K, subtree: &RetainedSubtree<T, K>) -> Vec<(K, u64)> {
+        if !subtree.used_interaction() { return Vec::new(); }
+        std::iter::once(key).chain(subtree.distinct_hit_owners().iter().filter(|owner| *owner != key))
+            .map(|owner| (owner.clone(), self.owner_rev(owner))).collect()
     }
 
     fn owner_rev(&self, key: &K) -> u64 { self.owner_revs.get(key).copied().unwrap_or(0) }
@@ -186,6 +247,19 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
     }
 }
 
+pub struct SemanticLayout<K: Eq + Hash> {
+    pub update: TreeUpdate,
+    owners: Arc<NodeOwners<K>>,
+    mounts: HashMap<K, MountId>,
+}
+impl<K: Eq + Hash + Clone> SemanticLayout<K> {
+    pub fn owner_mount(&self, node: NodeId) -> Option<(K, MountId)> {
+        let owner = self.owners.owner_of(node)?;
+        let mount = *self.mounts.get(&owner)?;
+        Some((owner, mount))
+    }
+}
+
 pub struct Components<C: Component> {
     entries: Vec<C>,
     index: HashMap<C::Key, usize>,
@@ -198,7 +272,7 @@ pub struct Components<C: Component> {
     dispatcher: InputDispatcher<C::Key>,
     interaction: InteractionState<C::Key, C::Target>,
     transitions: RefCell<ControlTransitions<C::Key>>,
-    a11y_owners: RefCell<NodeOwners<C::Key>>,
+    a11y_owners: RefCell<Arc<NodeOwners<C::Key>>>,
     declares_a11y: bool,
 }
 
@@ -214,7 +288,7 @@ impl<C: Component> Components<C> {
             focus_owners: HashMap::new(), fallback_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()),
-            a11y_owners: RefCell::new(NodeOwners::default()), declares_a11y: true,
+            a11y_owners: RefCell::new(Arc::default()), declares_a11y: true,
         }
     }
 
@@ -239,6 +313,8 @@ impl<C: Component> Components<C> {
     pub fn focus(&self) -> &FocusManager { &self.focus }
     pub fn focus_mut(&mut self) -> &mut FocusManager { &mut self.focus }
 
+    pub fn accessibility_active(&self) -> bool { self.declares_a11y }
+
     pub fn set_accessibility_active(&mut self, active: bool) -> bool {
         self.declares_a11y = active;
         active && self.caches.values().any(|c| c.last_visible && !c.subtree.declares_a11y())
@@ -248,6 +324,7 @@ impl<C: Component> Components<C> {
         let key = component.key();
         let _ = self.mounts.mount(&key);
         if let Some(&idx) = self.index.get(&key) {
+            self.caches.remove(&key);
             self.entries[idx] = component;
         } else {
             let idx = self.entries.len();
@@ -580,7 +657,7 @@ impl<C: Component> Components<C> {
         &mut self, ctx: &C::BuildCtx<'p>, viewport: [f32; 2], scale: f32,
         target: &mut SubtreeSpliceTarget<'_, C::Target, C::Key>,
     ) where
-        C::Target: Clone,
+        C::Target: Clone + PartialEq,
     {
         self.build_scene_with(ctx, viewport, scale, target, |_, _, _| {});
     }
@@ -593,7 +670,7 @@ impl<C: Component> Components<C> {
         target: &mut SubtreeSpliceTarget<'_, C::Target, C::Key>,
         on_spliced: impl FnMut(&C, &RetainedSubtree<C::Target, C::Key>, [f32; 2]),
     ) where
-        C::Target: Clone,
+        C::Target: Clone + PartialEq,
     {
         self.build_scene_with_time(ctx, viewport, scale, 0, target, on_spliced);
     }
@@ -607,7 +684,7 @@ impl<C: Component> Components<C> {
         target: &mut SubtreeSpliceTarget<'_, C::Target, C::Key>,
         mut on_spliced: impl FnMut(&C, &RetainedSubtree<C::Target, C::Key>, [f32; 2]),
     ) where
-        C::Target: Clone,
+        C::Target: Clone + PartialEq,
     {
         let prev_focused = self.focus.focused();
         let prev_event = prev_focused.and_then(|id| self.event_owner_of(id));
@@ -621,36 +698,59 @@ impl<C: Component> Components<C> {
         let transitions = &self.transitions;
         let focus = &mut self.focus;
         let focus_owners = &mut self.focus_owners;
+        let font_epoch = crate::style::text_measure::font_epoch();
+        #[cfg(debug_assertions)]
+        let verify = *{
+            static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            VERIFY.get_or_init(|| std::env::var_os("CTK_VERIFY_RETAINED").is_some())
+        };
         for component in &mut self.entries {
             if !component.visible(ctx) { continue; }
             let key = component.key();
-            let fp = component.fingerprint(ctx);
             let translation = component.translation(ctx);
             let cache = self.caches.entry(key.clone()).or_default();
-            let interaction_fp = interaction.interaction_fp(&key, &cache.subtree);
+            let interaction_changed = cache.key.as_ref().is_some_and(|input| input.interaction.iter()
+                .any(|(owner, revision)| interaction.owner_rev(owner) != *revision));
             cache.last_visible = true;
             cache.last_translation = translation;
             let missing_a11y = declares_a11y && !cache.subtree.declares_a11y();
-            let subtree = cache.ensure_built(
-                (fp, interaction_fp),
-                missing_a11y,
-                |next_rev| {
-                    let mut builder = SubtreeBuilder::new(
-                        viewport,
-                        scale,
-                        declares_a11y,
-                        interaction.snapshot(focus, self.dispatcher.shows_press()),
-                    );
-                    transitions.borrow_mut().set_current_owner(Some(key.clone()));
-                    let mut paint = PaintCtx::from_builder(&mut builder)
-                        .with_mounts(&self.mounts)
-                        .with_transitions(transitions, now_ns);
-                    component.build(ctx, &mut paint);
-                    transitions.borrow_mut().set_current_owner(None);
-                    builder.finish_owned(next_rev, key.clone())
-                },
-                |built| (fp, interaction.interaction_fp(&key, built)),
-            );
+            let can_reuse = component.can_reuse();
+            let hit = can_reuse && !missing_a11y && cache.key.as_ref().is_some_and(|input|
+                input.reusable && input.viewport == viewport && input.scale == scale && input.font_epoch == font_epoch
+                    && !interaction_changed && input.reads.iter().all(|check| check(ctx)));
+            if !hit {
+                let mut checks = cache.key.take().map_or_else(Vec::new, |input| input.reads);
+                checks.clear();
+                let mut inputs = BuildInputs { context: ctx, checks: &mut checks, reusable: true, verify: false };
+                let mut builder = SubtreeBuilder::new(viewport, scale, declares_a11y, interaction.snapshot(focus, self.dispatcher.shows_press()));
+                transitions.borrow_mut().set_current_owner(Some(key.clone()));
+                let mut paint = PaintCtx::from_builder(&mut builder).with_mounts(&self.mounts).with_transitions(transitions, now_ns);
+                component.build(&mut inputs, &mut paint);
+                transitions.borrow_mut().set_current_owner(None);
+                let reusable = can_reuse && inputs.reusable;
+                let mut product = builder.finish_owned(cache.subtree.revision, key.clone());
+                if cache.subtree.revision == 0 || interaction_changed || product != cache.subtree {
+                    product.revision = product.revision.wrapping_add(1);
+                    cache.subtree = product;
+                }
+                cache.key = Some(CacheInputs { reads: checks, reusable, viewport, scale, font_epoch,
+                    interaction: interaction.read_owners(&key, &cache.subtree) });
+            } else {
+                #[cfg(debug_assertions)]
+                if verify {
+                    let mut checks = Vec::new();
+                    let mut inputs = BuildInputs { context: ctx, checks: &mut checks, reusable: true, verify: true };
+                    let mut builder = SubtreeBuilder::new(viewport, scale, cache.subtree.declares_a11y(), interaction.snapshot(focus, self.dispatcher.shows_press()));
+                    let preview_transitions = RefCell::new(transitions.borrow().clone());
+                    preview_transitions.borrow_mut().set_current_owner(Some(key.clone()));
+                    let mut paint = PaintCtx::from_builder(&mut builder).with_mounts(&self.mounts).with_transitions(&preview_transitions, now_ns);
+                    if component.verify_cached(&mut inputs, &mut paint) {
+                        let check = builder.finish_owned(cache.subtree.revision, key.clone());
+                        assert!(inputs.reusable && check == cache.subtree, "cached component differs from fresh output");
+                    }
+                }
+            }
+            let subtree = &cache.subtree;
             subtree.emit_focus_entries_with(|entry, hit_owner| {
                 focus.register(entry);
                 let event_owner = hit_owner.cloned().unwrap_or_else(|| key.clone());
@@ -672,8 +772,14 @@ impl<C: Component> Components<C> {
     }
 
     pub fn build_accessibility<'p>(
-        &self, ctx: &C::BuildCtx<'p>, mut tree: TreeBuilder<C::Key>, root_node: Node,
+        &self, ctx: &C::BuildCtx<'p>, tree: TreeBuilder<C::Key>, root_node: Node,
     ) -> TreeUpdate {
+        self.build_semantic_layout(ctx, tree, root_node).update
+    }
+
+    pub fn build_semantic_layout<'p>(
+        &self, ctx: &C::BuildCtx<'p>, mut tree: TreeBuilder<C::Key>, root_node: Node,
+    ) -> SemanticLayout<C::Key> {
         if let Some(focus) = self.focus.focused() {
             tree = tree.with_requested_focus(Some(focus));
         }
@@ -692,8 +798,13 @@ impl<C: Component> Components<C> {
             });
         }
         let built = tree.finish(root_node);
-        *self.a11y_owners.borrow_mut() = built.owners;
-        built.update
+        let owners = Arc::new(built.owners);
+        *self.a11y_owners.borrow_mut() = owners.clone();
+        let mounts = self.entries.iter().filter_map(|component| {
+            let key = component.key();
+            self.mounts.get(&key).map(|mount| (key, mount))
+        }).collect();
+        SemanticLayout { update: built.update, owners, mounts }
     }
 
     pub fn route_pointer<'p>(
@@ -955,9 +1066,24 @@ impl<C: Component> Components<C> {
     pub fn route_accessibility_action<'p>(
         &mut self, ctx: &mut C::EventCtx<'p>, req: &ActionRequest,
     ) -> Option<Update<C::Msg>> {
+        let owner = self.event_owner_of(req.target_node);
+        self.route_accessibility_action_owned(ctx, req, owner, true)
+    }
+
+    pub fn route_accessibility_action_for_layout<'p>(
+        &mut self, ctx: &mut C::EventCtx<'p>, req: &ActionRequest, layout: &SemanticLayout<C::Key>,
+    ) -> Option<Update<C::Msg>> {
+        let (owner, mount) = layout.owner_mount(req.target_node)?;
+        if self.mounts.get(&owner) != Some(mount) { return None; }
+        self.route_accessibility_action_owned(ctx, req, Some(owner), false)
+    }
+
+    pub fn route_accessibility_action_owned<'p>(
+        &mut self, ctx: &mut C::EventCtx<'p>, req: &ActionRequest, owner: Option<C::Key>, allow_fallback: bool,
+    ) -> Option<Update<C::Msg>> {
         if req.action == accesskit::Action::Focus {
             if !self.focus.contains_entry(req.target_node) {
-                match self.event_owner_of(req.target_node) {
+                match owner.clone() {
                     Some(owner) => {
                         let &idx = self.index.get(&owner)?;
                         if let Some(update) = self.entries[idx].accessibility_action(ctx, req) {
@@ -983,12 +1109,12 @@ impl<C: Component> Components<C> {
             lost.consumed = true;
             return Some(lost);
         }
-        let resp = if let Some(key) = self.event_owner_of(req.target_node) {
+        let resp = if let Some(key) = owner {
             let &idx = self.index.get(&key)?;
             self.entries[idx].accessibility_action(ctx, req)
-        } else {
+        } else if allow_fallback {
             self.entries.iter_mut().find_map(|c| c.accessibility_action(ctx, req))
-        };
+        } else { None };
         if let Some(r) = resp {
             if let Some(node) = r.last_focus() {
                 let (_, mut lost) = self.transition_focus(ctx, Some(node), FocusModality::Keyboard);
@@ -1012,7 +1138,6 @@ pub(crate) fn slider_fraction(track: Rect, vertical: bool, pos: [f32; 2]) -> f32
 #[derive(Clone, Debug)]
 struct ActiveSliderDrag<Id> {
     id: Id,
-    transform_id: TransformId,
     track: Rect,
     vertical: bool,
     initial_value: f32,
@@ -1043,12 +1168,6 @@ impl<Id: Eq + Hash> SliderController<Id> {
     }
     pub(crate) fn is_dragging(&self) -> bool { self.active.is_some() }
 
-    pub fn direct_gesture(&self) -> Option<DirectGestureBinding> {
-        self.active.as_ref().map(|a| DirectGestureBinding::SliderThumb {
-            transform_id: a.transform_id, track: a.track, vertical: a.vertical,
-        })
-    }
-
     fn set_value(&mut self, id: Id, value: f32, release_seq: Option<u64>) {
         self.optimistic.insert(id, (value, release_seq));
         self.revision = self.revision.wrapping_add(1);
@@ -1056,61 +1175,60 @@ impl<Id: Eq + Hash> SliderController<Id> {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_drag(
-        &mut self, id: Id, transform_id: TransformId, track: Rect, vertical: bool,
-        initial_value: f32, pos: [f32; 2], resolve: impl FnOnce(f32) -> (f32, f32),
-    ) -> (f32, [f32; 2])
+        &mut self, id: Id, track: Rect, vertical: bool,
+        initial_value: f32, pos: [f32; 2], resolve: impl FnOnce(f32) -> f32,
+    ) -> f32
     where
         Id: Clone,
     {
-        let (next, fill) = resolve(slider_fraction(track, vertical, pos));
+        let next = resolve(slider_fraction(track, vertical, pos));
         self.optimistic.insert(id.clone(), (next, None));
         self.active = Some(ActiveSliderDrag {
-            id, transform_id, track, vertical, initial_value, optimistic_value: next,
+            id, track, vertical, initial_value, optimistic_value: next,
         });
         self.revision = self.revision.wrapping_add(1);
-        (next, slider_thumb_offset(track, vertical, fill))
+        next
     }
 
     pub(crate) fn move_drag(
-        &mut self, pos: [f32; 2], resolve: impl FnOnce(&Id, f32, f32) -> (f32, f32),
-    ) -> Option<(Id, f32, TransformId, [f32; 2])>
+        &mut self, pos: [f32; 2], resolve: impl FnOnce(&Id, f32, f32) -> f32,
+    ) -> Option<(Id, f32)>
     where
         Id: Clone,
     {
         let active = self.active.as_mut()?;
         let frac = slider_fraction(active.track, active.vertical, pos);
-        let (next, fill) = resolve(&active.id, active.optimistic_value, frac);
+        let next = resolve(&active.id, active.optimistic_value, frac);
         if (next - active.optimistic_value).abs() <= 1e-6 { return None; }
         active.optimistic_value = next;
-        let (id, tx) = (active.id.clone(), active.transform_id);
-        let offset = slider_thumb_offset(active.track, active.vertical, fill);
+        let id = active.id.clone();
         self.optimistic.insert(id.clone(), (next, None));
         self.revision = self.revision.wrapping_add(1);
-        Some((id, next, tx, offset))
+        Some((id, next))
     }
 
     pub(crate) fn end_drag(
         &mut self, pos: [f32; 2], release_seq: u64,
-        resolve: impl FnOnce(&Id, f32, f32) -> (f32, f32),
-    ) -> Option<(Id, f32, TransformId)>
+        resolve: impl FnOnce(&Id, f32, f32) -> f32,
+    ) -> Option<(Id, f32)>
     where
         Id: Clone,
     {
         let active = self.active.take()?;
         let frac = slider_fraction(active.track, active.vertical, pos);
-        let (next, _) = resolve(&active.id, active.optimistic_value, frac);
+        let next = resolve(&active.id, active.optimistic_value, frac);
         self.optimistic.insert(active.id.clone(), (next, Some(release_seq)));
         if (next - active.optimistic_value).abs() > 1e-6 {
             self.revision = self.revision.wrapping_add(1);
         }
-        Some((active.id, next, active.transform_id))
+        Some((active.id, next))
     }
 
-    pub(crate) fn cancel_drag(&mut self) -> Option<(Id, f32, TransformId)> {
+    pub(crate) fn cancel_drag(&mut self) -> Option<(Id, f32)> {
         let active = self.active.take()?;
         self.optimistic.remove(&active.id);
         self.revision = self.revision.wrapping_add(1);
-        Some((active.id, active.initial_value, active.transform_id))
+        Some((active.id, active.initial_value))
     }
 
     pub(crate) fn reconcile(&mut self, acked_action_seq: u64) -> bool {
@@ -1125,7 +1243,6 @@ impl<Id: Eq + Hash> SliderController<Id> {
 #[derive(Clone, Copy, Debug)]
 pub struct SliderHit<'a, Id, Meta> {
     pub id: &'a Id,
-    pub transform_id: TransformId,
     pub track: Rect,
     pub vertical: bool,
     pub value: f32,
@@ -1183,18 +1300,6 @@ impl SliderPrecision {
         pos
     }
 
-    fn direct_gesture(&self, tx: TransformId, track: Rect, vertical: bool) -> Option<DirectGestureBinding> {
-        if self.pending { return None; }
-        let base_offset = slider_thumb_offset(track, vertical, self.base_fill);
-        let (axis_mask, clamp_min, clamp_max) = if vertical {
-            ([0.0, self.gain], [0.0, -track.height - base_offset[1]], [0.0, -base_offset[1]])
-        } else {
-            ([self.gain, 0.0], [-base_offset[0], 0.0], [track.width - base_offset[0], 0.0])
-        };
-        Some(DirectGestureBinding::Translate {
-            transforms: crate::DirectTransforms::One(tx), origin: self.base_pos, base_offset, axis_mask, clamp_min, clamp_max,
-        })
-    }
 }
 
 fn accept_all_sliders<Id>(_: &Id) -> bool { true }
@@ -1229,14 +1334,6 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
     pub fn revision(&self) -> u64 { self.controller.revision() }
     pub fn has_active(&self) -> bool { self.controller.has_active() }
     pub fn is_dragging(&self) -> bool { self.controller.is_dragging() }
-    pub fn direct_gesture(&self) -> Option<DirectGestureBinding> {
-        if let Some(precision) = self.precision {
-            let active = self.controller.active.as_ref()?;
-            precision.direct_gesture(active.transform_id, active.track, active.vertical)
-        } else {
-            self.controller.direct_gesture()
-        }
-    }
     pub fn optimistic_value(&self, id: &Id) -> Option<f32> { self.controller.optimistic_value(id) }
 
     pub fn set_value<Msg>(
@@ -1259,12 +1356,12 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
 
     pub fn cancel<Msg>(&mut self, make_msg: impl FnOnce(&Id, f32) -> Msg) -> Update<Msg> {
         self.precision = None;
-        let Some((id, initial_value, tx)) = self.controller.cancel_drag() else {
+        let Some((id, initial_value)) = self.controller.cancel_drag() else {
             return Update::ignored();
         };
         Update::intent(make_msg(&id, initial_value))
             .with_release()
-            .with_effect(Effect::ClearOverride(tx))
+
             .with_rebuild()
     }
 
@@ -1273,7 +1370,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
         event: &PointerEvent,
         hit: Option<SliderHit<'_, Id, Meta>>,
         alloc_seq: impl FnOnce() -> u64,
-        mut resolve: impl FnMut(&Meta, f32, f32) -> (f32, f32),
+        mut resolve: impl FnMut(&Meta, f32, f32) -> f32,
         make_msg: impl FnOnce(&Id, PointerPhase, f32) -> Msg,
     ) -> Option<Update<Msg>>
     where
@@ -1285,8 +1382,8 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                 let hit = hit?;
                 self.metas.insert(hit.id.clone(), hit.meta.clone());
                 let initial = self.controller.optimistic_value(hit.id).unwrap_or(hit.value);
-                let (next, thumb_offset) = self.controller.begin_drag(
-                    hit.id.clone(), hit.transform_id, hit.track, hit.vertical, initial,
+                let next = self.controller.begin_drag(
+                    hit.id.clone(), hit.track, hit.vertical, initial,
                     event.pos, |frac| resolve(hit.meta, initial, frac),
                 );
                 if self.precise_hold && matches!(event.source, PointerSource::Mouse { .. }) {
@@ -1296,7 +1393,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                 Some(
                     Update::intent(make_msg(hit.id, PointerPhase::Down, next))
                         .with_capture()
-                        .with_effect(Effect::OverrideTransform(hit.transform_id, thumb_offset))
+
                         .with_rebuild(),
                 )
             }
@@ -1307,13 +1404,13 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                 } else { event.pos };
                 let metas = &self.metas;
                 let mut resp = Update::consumed();
-                if let Some((id, next, tx, offset)) =
+                if let Some((id, next)) =
                     self.controller.move_drag(pos, |id, cur, frac| {
-                        metas.get(id).map_or((cur, frac), |meta| resolve(meta, cur, frac))
+                        metas.get(id).map_or(cur, |meta| resolve(meta, cur, frac))
                     })
                 {
                     resp.push_intent(make_msg(&id, PointerPhase::Move, next));
-                    resp.push_effect(Effect::OverrideTransform(tx, offset));
+
                     resp.rebuild = true;
                 }
                 Some(resp)
@@ -1324,14 +1421,14 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                     p.mapped_pos(event, active.track, active.vertical)
                 } else { event.pos };
                 let metas = &self.metas;
-                let (id, next, tx) =
+                let (id, next) =
                     self.controller.end_drag(pos, alloc_seq(), |id, cur, frac| {
-                        metas.get(id).map_or((cur, frac), |meta| resolve(meta, cur, frac))
+                        metas.get(id).map_or(cur, |meta| resolve(meta, cur, frac))
                     })?;
                 Some(
                     Update::intent(make_msg(&id, PointerPhase::Up, next))
                         .with_release()
-                        .with_effect(Effect::ClearOverride(tx))
+
                         .with_rebuild(),
                 )
             }
@@ -1345,7 +1442,6 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
 
 #[derive(Clone, Copy, Debug)]
 struct ThumbDragState {
-    transform_id: Option<TransformId>,
     viewport: Rect,
     content_height: f32,
     max_scroll_y: f32,
@@ -1393,16 +1489,6 @@ impl ScrollView {
     pub fn revision(&self) -> u64 { self.revision }
     pub fn has_active_drag(&self) -> bool { self.drag.is_some() || self.thumb_drag.is_some() }
 
-    pub fn direct_gesture(&self) -> Option<DirectGestureBinding> {
-        let drag = self.drag.as_ref()?;
-        let transform_id = drag.transform_id?;
-        Some(DirectGestureBinding::Scroll {
-            key: self.key, transform_id, origin_y: drag.origin_y,
-            start_offset_y: drag.start_offset_y, max_scroll_y: drag.max_scroll_y,
-            slop_cleared: drag.moved,
-        })
-    }
-
     pub fn sync_offset(&mut self, offset_y: f32, max_scroll_y: Option<f32>) -> bool {
         let clamped = max_scroll_y.map_or(offset_y.max(0.0), |m| offset_y.clamp(0.0, m.max(0.0)));
         self.offset_y = clamped;
@@ -1420,7 +1506,6 @@ impl ScrollView {
         event: &PointerEvent,
         viewport: Rect,
         content_height: f32,
-        transform_id: Option<TransformId>,
     ) -> Option<Update<Msg>> {
         let max_scroll_y = (content_height - viewport.height).max(0.0);
         if max_scroll_y <= 0.5 && self.thumb_drag.is_none() {
@@ -1447,7 +1532,6 @@ impl ScrollView {
                 }
                 if thumb.expand(4.0).contains(event.pos) {
                     self.thumb_drag = Some(ThumbDragState {
-                        transform_id,
                         viewport,
                         content_height,
                         max_scroll_y,
@@ -1462,7 +1546,7 @@ impl ScrollView {
                 }
                 let next = bar.track_click_offset(event.pos[1], 2.0, 20.0)?;
                 let mut u = Update::consumed().with_effect(Effect::CancelFling(self.key)).with_rebuild();
-                self.apply_offset(next, max_scroll_y, transform_id, &mut u);
+                self.apply_offset(next, max_scroll_y, &mut u);
                 self.revision = self.revision.wrapping_add(1);
                 Some(u)
             }
@@ -1477,16 +1561,15 @@ impl ScrollView {
                 };
                 let next = drag_bar.drag_offset(td.start_offset_y, event.pos[1] - td.origin_y, 2.0, 20.0);
                 let mut u = Update::consumed().with_rebuild();
-                self.apply_offset(next, td.max_scroll_y, td.transform_id, &mut u);
+                self.apply_offset(next, td.max_scroll_y, &mut u);
                 Some(u)
             }
             PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => {
-                let td = self.thumb_drag.take()?;
+                self.thumb_drag.take()?;
                 self.revision = self.revision.wrapping_add(1);
                 Some(
                     Update::consumed()
                         .with_release()
-                        .with_clear_override_opt(td.transform_id)
                         .with_rebuild(),
                 )
             }
@@ -1526,15 +1609,11 @@ impl ScrollView {
         &mut self,
         offset_y: f32,
         max_scroll_y: f32,
-        transform_id: Option<TransformId>,
         resp: &mut Update<Msg>,
     ) {
         let next = offset_y.clamp(0.0, max_scroll_y.max(0.0));
         let needs_rebuild = self.sync_offset(next, Some(max_scroll_y));
         resp.push_effect(Effect::ScrollTo(self.key, next));
-        if let Some(tx) = transform_id {
-            resp.push_effect(Effect::OverrideTransform(tx, [0.0, -next]));
-        }
         resp.rebuild |= needs_rebuild;
     }
 
@@ -1567,10 +1646,9 @@ impl ScrollView {
         &mut self,
         delta_y: f32,
         max_scroll_y: f32,
-        transform_id: Option<TransformId>,
     ) -> Update<Msg> {
         let mut resp = Update::consumed().with_effect(Effect::CancelFling(self.key));
-        self.apply_offset(self.offset_y + delta_y, max_scroll_y, transform_id, &mut resp);
+        self.apply_offset(self.offset_y + delta_y, max_scroll_y, &mut resp);
         resp
     }
 
@@ -1608,24 +1686,21 @@ impl ScrollView {
         drag.velocity_y = drag.velocity_y * 0.4 + inst_v * 0.6;
         drag.last_y = pos[1];
         drag.last_ns = now_ns;
-        let (next_y, max_y, tx) =
-            (drag.start_offset_y + dy_total, drag.max_scroll_y, drag.transform_id);
-        self.apply_offset(next_y, max_y, tx, &mut resp);
+        let (next, max) = (drag.start_offset_y + dy_total, drag.max_scroll_y);
+        self.apply_offset(next, max, &mut resp);
         resp
     }
 
     pub(crate) fn end_drag<Msg>(&mut self, now_ns: u64, released_action: Option<Msg>) -> Update<Msg> {
-        if let Some(td) = self.thumb_drag.take() {
+        if self.thumb_drag.take().is_some() {
             self.revision = self.revision.wrapping_add(1);
             return Update::consumed()
                 .with_release()
-                .with_clear_override_opt(td.transform_id)
                 .with_rebuild();
         }
         let Some(drag) = self.drag.take() else { return Update::ignored() };
         let mut resp = Update::consumed()
-            .with_release()
-            .with_clear_override_opt(drag.transform_id);
+            .with_release();
         if !drag.moved {
             if let Some(msg) = released_action {
                 resp.push_intent(msg);
@@ -1647,16 +1722,13 @@ impl ScrollView {
     }
 
     pub fn cancel_drag<Msg>(&mut self) -> Update<Msg> {
-        if let Some(td) = self.thumb_drag.take() {
+        if self.thumb_drag.take().is_some() {
             return Update::consumed()
                 .with_release()
-                .with_clear_override_opt(td.transform_id)
                 .with_rebuild();
         }
-        let Some(drag) = self.drag.take() else { return Update::ignored() };
-        Update::consumed()
-            .with_release()
-            .with_clear_override_opt(drag.transform_id)
+        if self.drag.take().is_none() { return Update::ignored(); }
+        Update::consumed().with_release()
     }
 }
 

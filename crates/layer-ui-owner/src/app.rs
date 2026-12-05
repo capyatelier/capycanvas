@@ -109,6 +109,7 @@ impl GpuApp {
             platform,
         )?;
 
+        chrome.bind_gate(Arc::clone(&host.shared.canvas_geometry));
         let canvas_init = make_canvas_host(embedded)?;
         let status_services = services.clone();
         let status_owner = owner.clone();

@@ -683,8 +683,11 @@ impl ShellBridge {
         }
     }
 
-    fn publish_layout(&self) {
+    fn publish_layout(&self, advance: bool) {
+        let previous = self.shared.shell.layout.load();
+        let geometry_epoch = if advance { previous.geometry_epoch.wrapping_add(1).max(1) } else { previous.geometry_epoch };
         self.shared.shell.layout.store(Arc::new(ShellLayout {
+            geometry_epoch,
             logical_size: self.window.logical_size,
             scale: self.window.scale,
             refresh_hz: self.clock.refresh_hz(),
@@ -698,8 +701,9 @@ impl ShellBridge {
     }
 
     fn send_configure(&mut self, serial: u32, resizing: bool, focus_changed: bool, input_ns: u64) {
-        self.publish_layout();
-        let chrome = self.shared.shell.layout.load().window_chrome();
+        self.publish_layout(true);
+        let configure = ctk_runtime::state::SurfaceConfigure::from_layout(&self.shared.shell.layout.load(), serial, resizing, input_ns);
+        self.shared.canvas_geometry.request_geometry(configure.generation, configure.physical_extent());
         if focus_changed {
             self.ui_tx
                 .send(ShellUiMsg::WindowFocus(self.window.activated));
@@ -708,23 +712,10 @@ impl ShellBridge {
             .telemetry
             .newest_ui_input_ns
             .store(input_ns, Ordering::Release);
-        let _ = self.comp_tx.send(CompMsg::Configure {
-            serial,
-            logical_size: self.window.logical_size,
-            scale: self.window.scale,
-            resizing,
-            input_ns,
-        });
-        self.ui_tx.send(ShellUiMsg::WindowChrome(chrome));
-        self.ui_tx.send(ShellUiMsg::Viewport {
-            logical_size: self.window.logical_size,
-            scale: self.window.scale,
-        });
+        let _ = self.comp_tx.send(CompMsg::Configure(configure));
+        self.ui_tx.send(ShellUiMsg::Viewport(configure));
         if let Some(sink) = &self.content_sink {
-            sink.on_content_event(RoutedContentEvent::ContentGeometry {
-                logical_size: self.window.logical_size,
-                scale: self.window.scale,
-            });
+            sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: self.shared.shell.layout.load_full() });
         }
     }
 
@@ -1207,7 +1198,7 @@ impl ShellBridge {
             HeadlessEvent::WindowFocus(focused) => {
                 if self.window.activated != focused {
                     self.window.activated = focused;
-                    self.publish_layout();
+                    self.publish_layout(false);
                     self.ui_tx.send(ShellUiMsg::WindowFocus(focused));
                 }
             }

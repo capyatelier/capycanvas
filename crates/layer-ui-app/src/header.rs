@@ -38,10 +38,10 @@ use crate::a11y::{
 };
 use crate::{
     glass::GlassSurfaceId, hit::{ComponentKey, WindowControlButton},
-    host::{BuildFrameCtx, CapyCtx, CapyEventCtx, HostState},
+    host::{CapyEventCtx, HostState},
     overlays::open_app_menu_in, panels::AppIntent, popup::AppPopupKey,
-    retained::{CHROME_DEP_GLASS, CHROME_DEP_HEADER, CHROME_DEP_THEME, CapyPaintCtx},
-    scene::CapyComponent,
+    retained::CapyPaintCtx,
+    scene::{BuildInputs, CapyComponent},
 };
 
 const POLICY_DRAG_SLOP: f32 = 4.0;
@@ -175,22 +175,33 @@ pub(crate) fn window_control_probes(mount: MountId) -> [LocalHit; 3] {
     WindowControlButton::ALL.map(|b| LocalHit::probe(mount, HeaderPart::WindowControl(b).part_key()))
 }
 pub(crate) fn hover_switch_app_menu(
-    components: &mut Components<CapyComponent>, state: &mut HostState, pos: [f32; 2],
+    components: &mut Components<CapyComponent>, state: &mut HostState, layout: &crate::host::LayoutTree, pos: [f32; 2],
     now_ns: u64, out: &mut WindowOutcome<AppIntent>,
 ) -> bool {
     let Some(AppPopupKey::Application(open_menu)) = state.popups.open_menu_key() else { return false };
     let open_menu = *open_menu;
-    let Some((_, hit, hit_rect)) = state.hits.hit_test(pos) else { return false };
-    let Some(HeaderPart::MenuButton(hovered)) = state.parts.header(*hit) else { return false };
+    let Some((_, hit, hit_rect)) = layout.hits.hit_test(pos) else { return false };
+    if !components.mounts().is_live(hit.mount) { return false; }
+    let Some(HeaderPart::MenuButton(hovered)) = layout.parts.header(*hit) else { return false };
     if !ApplicationMenu::switches_on_hover(Some(open_menu), hovered) { return false; }
     let opener = Some((hit.mount, Some(menu_node_id(hovered))));
     components.clear_hover_for(&ComponentKey::Header);
     open_app_menu_in(components, state, hovered, hit_rect, now_ns, opener, out)
 }
 
+struct HeaderPaintFrame {
+    theme: layer_ui_kit::CapyTheme,
+    viewport: [f32; 2],
+    chrome: WindowChromeState,
+    window_control_states: [Interaction; 3],
+    window_control_order: ctk::WindowControlOrder,
+    system_status: layer_ui_kit::components::header::SystemStatus,
+    zen_effect: ctk_scene::EffectId,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_window_controls(
-    out: &mut CapyPaintCtx<'_>, parts: &mut PartTable<HeaderPart>, mount: MountId, f: &BuildFrameCtx<'_>,
+    out: &mut CapyPaintCtx<'_>, parts: &mut PartTable<HeaderPart>, mount: MountId, f: &HeaderPaintFrame,
     size: HeaderSize, emit_hits: bool, loc: &Localizer, ch: &mut Vec<NodeId>,
 ) -> Rect {
     let labels = std::cell::LazyCell::new(|| window_control_labels(loc));
@@ -241,28 +252,35 @@ impl HeaderComponent {
         }
     }
     pub(crate) fn has_active_slide(&self) -> bool { self.slide_active }
-    pub(crate) fn fingerprint(&self, ctx: &CapyCtx<'_>) -> u64 {
-        let (f, s) = (ctx.frame(), ctx.state());
-        let open_menu = match s.popups.open_menu_key() {
-            Some(AppPopupKey::Application(m)) => Some(menu_idx(*m)), _ => None,
-        };
-        s.generations.stamp_with(
-            CHROME_DEP_HEADER | CHROME_DEP_THEME | CHROME_DEP_GLASS,
-            (f.viewport[0].to_bits(), f.scale.to_bits(), f.dark, f.zen_effect,
-             f.chrome, f.window_control_states, f.colors_fp, open_menu,
-             self.tab_drag().map_or(0, |drag| drag.fingerprint_at(f.now_ns))),
-        )
+    pub(crate) fn has_tab_drag(&self) -> bool { self.tab_drag().is_some() }
+
+    pub(crate) fn build(&mut self, inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
+        (self.tab_strip_rect, self.slide_active) = self.paint(inputs, out);
     }
-    pub(crate) fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
-        let (f, s) = (ctx.frame(), ctx.state());
-        self.slide_active = self.tab_drag().is_some_and(|d| d.slide_active_at(f.now_ns));
-        let Some(mount) = out.mount_id(&ComponentKey::Header) else { return };
-        let (mut parts, mut ch) = (s.parts.take_header(mount), Vec::new());
-        self.tab_strip_rect = Rect::ZERO;
-        let bounds = if let (Some(snap), Some(geom)) = (f.snapshot, f.header_geometry) {
-            paint_header_into(ctx, snap, geom, &mut parts, mount, out, &mut ch,
-                self.press.as_ref().and_then(|press| match press { HeaderPress::Tab(drag, _) => Some(drag), _ => None }),
-                &mut self.tab_strip_rect)
+
+    pub(crate) fn paint(&self, inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) -> (Rect, bool) {
+        let Some(mount) = out.mount_id(&ComponentKey::Header) else { return (Rect::ZERO, false) };
+        let layout = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.layout.clone()));
+        let settings = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.settings.clone()));
+        let geometry = inputs.read_ref(|ctx| ctx.frame().header_geometry);
+        let f = HeaderPaintFrame {
+            theme: inputs.read(|ctx| ctx.frame().theme),
+            viewport: inputs.read(|ctx| ctx.frame().viewport),
+            chrome: inputs.read(|ctx| ctx.frame().chrome),
+            window_control_states: inputs.read(|ctx| ctx.frame().window_control_states),
+            window_control_order: inputs.read(|ctx| ctx.frame().window_control_order),
+            system_status: inputs.read(|ctx| ctx.frame().system_status.clone()),
+            zen_effect: inputs.read(|ctx| ctx.frame().zen_effect),
+        };
+        let loc = settings.as_ref().map(|s| s.localization.clone())
+            .unwrap_or_else(|| Localizer::shared(layer_ui::UiLanguage::English));
+        let mut parts = PartTable::new();
+        let mut ch = Vec::new();
+        let mut tab_strip_rect = Rect::ZERO;
+        let drag = self.tab_drag();
+        let now_ns = drag.map_or(0, |_| inputs.read(|ctx| ctx.frame().now_ns));
+        let bounds = if let (Some(layout), Some(settings), Some(geom)) = (layout.as_deref(), settings.as_deref(), geometry.as_ref()) {
+            paint_header_into(inputs, &f, layout, settings, geom, &mut parts, mount, out, &mut ch, drag, now_ns, &mut tab_strip_rect)
         } else {
             let (m, sz) = (&f.theme.metrics, HeaderSize::Small);
             let strip = Rect::new(0.0, 0.0, f.viewport[0], sz.height());
@@ -270,26 +288,27 @@ impl HeaderComponent {
             let i = m.header_fallback_inset;
             let fb = Rect::new(i, i, (f.viewport[0] - i * 2.0).max(FALLBACK_MIN_WIDTH), m.header_fallback_height);
             header_fallback_surface(out, &f.theme, fb);
-            let wc = paint_window_controls(out, &mut parts, mount, f, sz, true, &s.localizer(), &mut ch);
+            let wc = paint_window_controls(out, &mut parts, mount, &f, sz, true, &loc, &mut ch);
             union_non_empty(fb, wc)
         };
-        s.parts.put_header(mount, parts);
+        inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.put_header(mount, parts));
         out.set_base_rect(bounds, false);
         if out.declares_a11y() && !ch.is_empty() {
-            let h = f.header_geometry.map_or(A11Y_FALLBACK_HEIGHT, |g| g.size.height());
+            let h = geometry.as_ref().map_or(A11Y_FALLBACK_HEIGHT, |g| g.size.height());
             let rect = AkRect::new(0.0, 0.0, f64::from(f.viewport[0]), f64::from(h));
-            let label = s.localizer().text(MessageId::NATIVE_HEADER_APPLICATION_HEADER);
+            let label = loc.text(MessageId::NATIVE_HEADER_APPLICATION_HEADER);
             out.a11y(Some(DRAWING_WORKSPACE_ROOT_NODE_ID), HEADER_NODE_ID, || {
                 container_node(Role::Toolbar, "title-bar", label.as_ref(), rect, ch)
             });
         }
+        (tab_strip_rect, drag.is_some_and(|d| d.slide_active_at(now_ns)))
     }
     pub(crate) fn handle_pointer(
         &mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, hit_rect: Rect,
         event: &PointerEvent, interaction: Interaction,
     ) -> Update<AppIntent> {
         use HeaderPart as P;
-        let part = hit.and_then(|h| ctx.state().parts.header(h));
+        let part = hit.and_then(|h| ctx.parts().header(h));
         let (down, hovered) = (event.phase == PointerPhase::Down, interaction.contains(Interaction::HOVER));
         if let Some(u) = self.handle_press(ctx.state(), part.as_ref(), event, hovered) { return u; }
         if let (Some(p), Some(hit)) = (part.as_ref(), hit)
@@ -297,7 +316,7 @@ impl HeaderComponent {
         {
             if down && !control_enabled(ctx.state(), p) { return Update::consumed(); }
             let intent = || control_intent(ctx.state(), p, hit, if hit_rect.is_empty() {
-                ctx.state().find_header_rect(|part| part == p).unwrap_or(hit_rect)
+                ctx.hits().iter().find_map(|(rect, hit)| ctx.layout().parts.header(*hit).filter(|part| part == p).map(|_| *rect)).unwrap_or(hit_rect)
             } else { hit_rect });
             if matches!(p, P::MenuButton(_) | P::Overflow { .. } | P::WorkspaceCompact | P::WorkspaceOptions) {
                 return if down { intent().map_or_else(Update::consumed, Update::intent) } else { Update::consumed() };
@@ -371,34 +390,35 @@ impl HeaderComponent {
 
 #[allow(clippy::too_many_arguments)]
 fn paint_header_into(
-    ctx: &CapyCtx<'_>, snap: &UiSnapshot, geom: &HeaderGeometry,
+    inputs: &mut BuildInputs<'_, '_>, f: &HeaderPaintFrame, workspace: &layer_ui::snapshot::LayoutSnapshot,
+    settings: &layer_ui::snapshot::SettingsSnapshot, geom: &HeaderGeometry,
     parts: &mut PartTable<HeaderPart>, mount: MountId, out: &mut CapyPaintCtx<'_>, ch: &mut Vec<NodeId>,
-    tab_drag: Option<&DocumentTabDragState>,
+    tab_drag: Option<&DocumentTabDragState>, now_ns: u64,
     tab_strip_rect: &mut Rect,
 ) -> Rect {
     use {ApplicationMenu as AM, HeaderItem as I, HeaderPart as P};
-    let (f, s, hk) = (ctx.frame(), ctx.state(), ComponentKey::Header);
-    let (theme, glass, m) = (&f.theme, &s.glass, &f.theme.metrics);
-    let layout = &snap.layout.workspace.layout;
-    let projected = layout.header.projected_for(snap.settings.platform);
-    let (size, zen, loc) = (geom.size, snap.layout.workspace.zen_mode, &snap.settings.localization);
-    let (fullscreen, editing) = (f.chrome.fullscreen || snap.layout.fullscreen, snap.customization.header_editing);
+    let hk = ComponentKey::Header;
+    let (theme, m) = (&f.theme, &f.theme.metrics);
+    let layout = &workspace.workspace.layout;
+    let projected = layout.header.projected_for(settings.platform);
+    let (size, zen, loc) = (geom.size, inputs.read(|ctx| ctx.frame().zen_hidden), &settings.localization);
+    let (fullscreen, editing) = (f.chrome.fullscreen || workspace.fullscreen, inputs.read(|ctx| ctx.frame().snapshot.is_some_and(|s| s.customization.header_editing)));
     let (pill_r, mut union_bounds) = (size.tile() * 0.5, Rect::ZERO);
-    let open_menu = match s.popups.open_menu_key() { Some(AppPopupKey::Application(menu)) => Some(*menu), _ => None };
-    let paint_pill = |out: &mut CapyPaintCtx<'_>, b: &mut Rect, cls: CapySurface, r: Rect, sid: u32| {
+    let open_menu = inputs.read(|ctx| match ctx.state().popups.open_menu_key() { Some(AppPopupKey::Application(menu)) => Some(*menu), _ => None });
+    let paint_pill = |inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>, b: &mut Rect, cls: CapySurface, r: Rect, sid: u32| {
         *b = b.union(r); out.record_damage(r);
-        let (mode, bd) = glass.surface_state(GlassSurfaceId::HeaderBar(sid), zen);
+        let (mode, bd) = inputs.read(move |ctx| ctx.state().glass.surface_state(GlassSurfaceId::HeaderBar(sid), zen || ctx.frame().zen_fading));
         out.with_effect(f.zen_effect, |o| header_pill(o, theme, cls, r, pill_r, GlassState::new(mode, bd)));
     };
-    let paint_zen = |out: &mut CapyPaintCtx<'_>, parts: &mut PartTable<HeaderPart>, b: &mut Rect, ch: &mut Vec<NodeId>, r: Rect| {
+    let paint_zen = |inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>, parts: &mut PartTable<HeaderPart>, b: &mut Rect, ch: &mut Vec<NodeId>, r: Rect| {
         *b = b.union(r); out.record_damage(r);
-        let (mode, bd) = glass.surface_state(GlassSurfaceId::HeaderBar(u32::MAX), false);
+        let (mode, bd) = inputs.read(|ctx| ctx.state().glass.surface_state(GlassSurfaceId::HeaderBar(u32::MAX), false));
         let hit = reg(parts, mount, P::ZenButton);
         let st = out.interaction_for_owned(&hk, &hit, Some(ZEN_NODE_ID));
-        paint_zen_button(out, theme, r, snap.settings.settings.zen_icon.icon(), size.capy_icon() as f32, st, GlassState::new(mode, bd));
+        paint_zen_button(out, theme, r, settings.settings.zen_icon.icon(), size.capy_icon() as f32, st, GlassState::new(mode, bd));
         out.shaped_hit(r, ShapeKind::Circle, Radii::uniform(r.width.min(r.height) * 0.5), CursorIcon::Default, hit);
         focus_part(out, mount, &P::ZenButton, true);
-        push_a11y(out, ch, ZEN_NODE_ID, || toggle_button("zen-capy", loc.text(MessageId::COMMAND_ZEN_MODE).as_ref(), r, zen, true));
+        push_a11y(out, ch, ZEN_NODE_ID, || toggle_button("zen-capy", loc.text(MessageId::COMMAND_ZEN_MODE).as_ref(), r, workspace.workspace.zen_mode, true));
     };
     if !zen {
         let strip = Rect::new(0.0, 0.0, f.viewport[0], size.height());
@@ -410,30 +430,31 @@ fn paint_header_into(
     }
     for (i, bar) in geom.bars.iter().enumerate() {
         let r = bounds_to_rect(bar.bounds);
-        if !r.is_empty() { paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, r, i as u32); }
+        if !r.is_empty() { paint_pill(inputs, out, &mut union_bounds, CapySurface::HeaderBar, r, i as u32); }
     }
-    let drag_snap = tab_drag.and_then(|d| d.visual_for(&snap.document.tabs, f.now_ns));
+
     for placed in &geom.items {
         let Ok(entry) = projected.entry(placed.id) else { continue };
         let (id, item, rect) = (entry.id, entry.item, bounds_to_rect(placed.bounds));
         if rect.is_empty() { continue; }
-        if item == I::Capy { paint_zen(out, parts, &mut union_bounds, ch, rect); continue; }
+        if item == I::Capy { paint_zen(inputs, out, parts, &mut union_bounds, ch, rect); continue; }
         if matches!(item, I::Clock | I::Battery) && !fullscreen && !editing { continue; }
         if (item == I::Clock && !editing && f.system_status.clock_text.is_none())
             || (item == I::Battery && !editing && f.system_status.battery.is_none()) { continue; }
         if !matches!(item, I::Space) && !geom.bars.iter().any(|b| b.items.contains(&id)) {
             let cls = if item == I::Workspaces { CapySurface::HeaderWorkspaces } else { CapySurface::HeaderBar };
-            paint_pill(out, &mut union_bounds, cls, rect, 100 + id);
+            paint_pill(inputs, out, &mut union_bounds, cls, rect, 100 + id);
         }
         out.with_effect(f.zen_effect, |out| match item {
             I::DocumentTitle => {
-                let tabs = &snap.document.tabs;
+                let tabs = inputs.read_ref(|ctx| ctx.frame().snapshot.map(|s| &s.document.tabs)).unwrap_or_default();
+                let drag_snap = tab_drag.and_then(|d| d.visual_for(&tabs, now_ns));
                 *tab_strip_rect = rect;
                 let compact = tabs.len() > 1 && DocumentTabs::compact(rect.width, tabs.len());
                 let fallback = loc.text(MessageId::DOCUMENTS_UNTITLED);
                 let drag = drag_snap.as_ref().map(|(src, dx, offsets)| DocumentTabDragVisual { source_index: *src, dragged_x: *dx, offsets });
                 let mut tab_nodes = Vec::new();
-                paint_document_tabs(out, theme, &DocumentTabsSpec { rect, tabs, compact, fallback_title: fallback.as_ref(), drag },
+                paint_document_tabs(out, theme, &DocumentTabsSpec { rect, tabs: &tabs, compact, fallback_title: fallback.as_ref(), drag },
                     |out, idx, tab_r, close_r| {
                         if compact {
                             let st = bind_button(out, parts, mount, P::DrawingTabCompact { id }, tab_r, !zen, true, ch, || {
@@ -473,19 +494,19 @@ fn paint_header_into(
                 });
             }
             I::Workspaces => {
-                let sw = &snap.layout.workspace_switcher;
+                let sw = &workspace.workspace_switcher;
                 let fallback_msg = if layout.panel_group(layer_ui::Panel::Histogram).is_some() { MessageId::WORKSPACE_BUILTIN_PHOTOGRAPHER }
                     else if layout.panel_group(layer_ui::Panel::Navigator).is_some() { MessageId::WORKSPACE_BUILTIN_ILLUSTRATOR }
                     else { MessageId::WORKSPACE_BUILTIN_PAINTER };
                 let fallback = loc.text(fallback_msg);
                 let names: Vec<&str> = sw.iter().map(|c| c.name.as_str()).collect();
                 let widths: Vec<f32> = sw.iter().map(|c| header_workspace_item_width(&c.name, m)).collect();
-                let active_ws = snap.layout.workspace_id.as_deref();
+                let active_ws = workspace.workspace_id.as_deref();
                 let active_idx = active_ws.and_then(|aid| sw.iter().position(|c| c.id == aid));
-                let ready = snap.layout.workspace_ready;
+                let ready = workspace.workspace_ready;
                 paint_workspace_switcher(out, theme, &WorkspaceSwitcherSpec {
                     rect, compact: geom.compact.contains(&id), names: &names, widths: &widths,
-                    active_idx, ready, fallback_title: fallback.as_ref(), has_options: snap.workspace_switcher_options.is_some(),
+                    active_idx, ready, fallback_title: fallback.as_ref(), has_options: inputs.read(|ctx| ctx.frame().snapshot.is_some_and(|s| s.workspace_switcher_options.is_some())),
                 }, |out, target, pr| {
                     let idx = match target {
                         WorkspaceSwitcherTarget::Choice(idx) => idx,
@@ -517,18 +538,24 @@ fn paint_header_into(
                 }); }
             },
             I::Menu | I::Settings | I::Fullscreen | I::Tool { .. } => {
-                let (icon, enabled, selected, drawer_open, has_variants) = header_tool_state(snap, id, item, f.chrome, open_menu);
+                let chrome = f.chrome;
+                let (icon, enabled, selected, drawer_open, has_variants, label, has_menu) = inputs.read(move |ctx| {
+                    let snap = ctx.frame().snapshot.expect("mounted header");
+                    let (icon, enabled, selected, drawer_open, variants) = header_tool_state(snap, id, item, chrome, open_menu);
+                    let view = snap.header_items.iter().find(|view| view.id == id);
+                    (icon.to_owned(), enabled, selected, drawer_open, variants,
+                        view.map(|view| view.label.clone()), view.is_some_and(|view| view.menu))
+                });
                 let part = if item == I::Menu { P::MenuButton(AM::Primary) } else { P::Item { id, item } };
                 let st = bind_button(out, parts, mount, part, rect, !zen, enabled || has_variants, ch, || {
                     if item == I::Menu { return menu_button_node(loc, AM::Primary, rect); }
-                    let view = snap.header_items.iter().find(|view| view.id == id);
                     let mut node = toggle_button(format!("header-item-{id}"),
-                        view.map_or_else(|| item.localized_label(loc), |view| view.label.clone()), rect, selected, enabled || has_variants);
-                    if view.is_some_and(|view| view.menu) { node.set_has_popup(HasPopup::Menu); }
+                        label.unwrap_or_else(|| item.localized_label(loc)), rect, selected, enabled || has_variants);
+                    if has_menu { node.set_has_popup(HasPopup::Menu); }
                     node
                 }).with(Interaction::SELECTED, selected).with(Interaction::DISABLED, !enabled);
                 paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                    rect, icon, icon_size: size.icon() as f32, state: st, drawer_open, has_variants,
+                    rect, icon: &icon, icon_size: size.icon() as f32, state: st, drawer_open, has_variants,
                 });
             }
             I::Space | I::Capy => {}
@@ -539,7 +566,7 @@ fn paint_header_into(
         let rect = bounds_to_rect(*ob);
         if rect.is_empty() { continue; }
         if !geom.bars.iter().any(|b| b.overflow == Some(zone)) {
-            paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect, 200 + zone as u32);
+            paint_pill(inputs, out, &mut union_bounds, CapySurface::HeaderBar, rect, 200 + zone as u32);
         }
         let st = bind_button(out, parts, mount, P::Overflow { zone }, rect, !zen, true, ch, || popup_button(
             format!("header-overflow-{zone}"), layer_ui::HeaderZone::ALL[zone].overflow_label(loc).as_ref(), rect));
@@ -549,7 +576,7 @@ fn paint_header_into(
     }
     if geom.capy_item.is_none() {
         let zr = bounds_to_rect(geom.zen_button);
-        if !zr.is_empty() { paint_zen(out, parts, &mut union_bounds, ch, zr); }
+        if !zr.is_empty() { paint_zen(inputs, out, parts, &mut union_bounds, ch, zr); }
     }
     let wc = out.with_effect(f.zen_effect, |o| paint_window_controls(o, parts, mount, f, size, !zen, loc, ch));
     union_non_empty(union_bounds, wc)
@@ -569,8 +596,8 @@ pub(crate) fn window_title(snap: Option<&UiSnapshot>, loc: &Localizer) -> String
 pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
     if req.action != Action::Click { return None; }
     let (s, node) = (ctx.state(), req.target_node);
-    if let Some((rect, hit, part)) = s.hits.iter().find_map(|(r, h)| {
-        let p = s.parts.header(*h)?;
+    if let Some((rect, hit, part)) = ctx.hits().iter().find_map(|(r, h)| {
+        let p = ctx.parts().header(*h)?;
         (part_node(&p) == node).then_some((*r, *h, p))
     }) {
         return Some(control_intent(s, &part, hit, rect).map_or_else(Update::ignored, Update::intent));
@@ -1086,19 +1113,22 @@ mod tests {
             item: HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } },
         }.action()).unwrap();
         let first = snapshot_of(&mut session);
-        let mut generations = crate::retained::StateGenerations::new();
-        generations.update_from_snapshot(None, &first);
-        let unchanged_stamp = generations.stamp(CHROME_DEP_HEADER);
+        let mut host = WorkspaceHost::new();
+        let vp = [1400., 800.];
+        host.update_snapshot(Arc::new(first.clone()), 0);
+        host.build_scene(vp, 1., Some(true), 0);
+        let original = host.header_revision();
         let mut identical = first.clone();
         identical.header_items = first.header_items.to_vec().into();
-        generations.update_from_snapshot(Some(&first), &identical);
-        assert_eq!(generations.stamp(CHROME_DEP_HEADER), unchanged_stamp);
-
+        host.update_snapshot(Arc::new(identical.clone()), 1);
+        host.build_scene(vp, 1., Some(true), 1);
+        assert_eq!(host.header_revision(), original);
         let change = session.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
         let next = identical.publish_session(&mut session, change, 1);
         assert_ne!(identical.header_items, next.header_items);
-        generations.update_from_snapshot(Some(&identical), &next);
-        assert_ne!(generations.stamp(CHROME_DEP_HEADER), unchanged_stamp);
+        host.update_snapshot(Arc::new(next), 2);
+        host.build_scene(vp, 1., Some(true), 2);
+        assert!(host.header_revision() > original);
     }
 
     #[test]

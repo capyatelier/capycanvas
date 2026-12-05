@@ -42,6 +42,11 @@ impl BrushTextureUploads {
 
     pub fn swatch_pending(&self, id: u32) -> bool { self.swatches.contains_key(&id) }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn pending(&self) -> bool {
+        !self.swatches.is_empty() || self.preview_inflight.is_some() || self.preview_waiting.is_some()
+    }
+
     fn submit(&mut self, key: TextureKey, pool: TexturePoolSpec, stamp: BrushStamp) -> Option<u64> {
         self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
         let ticket = self.next_ticket;

@@ -622,7 +622,7 @@ pub struct HeaderItemRole {
 pub fn tab_drag_moves_window(delta: [f32; 2]) -> bool {
     delta.into_iter().all(f32::is_finite) && delta[1].abs() > delta[0].abs()
 }
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct HeaderGeometry {
     pub size: HeaderSize,
     pub capy_item: Option<u32>,
