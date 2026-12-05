@@ -783,11 +783,14 @@ impl WgpuRasterizer {
         let gpu = self.raster_tiers.raster.used();
         let raster_pins = self.raster_pins();
         let raster_floor = raster_pins.max(WORKING_BYTES);
+        let required = gpu.saturating_sub(self.wet.evictable_history())
+            .saturating_add(self.projected_restore_bytes().max(self.memory.lane.borrow().wanted))
+            .saturating_add(raster_floor.saturating_sub(raster_pins)).max(WORKING_BYTES);
+        let headroom = self.wet.history_headroom();
         self.warm_report(MemoryReport {ram_bytes:ram,gpu_bytes:gpu,
             pinned_ram_bytes:self.raster_buffers.working.used().max(WORKING_BYTES),
             pinned_gpu_bytes:raster_floor,demand_ram_bytes:ram.max(WORKING_BYTES),
-            demand_gpu_bytes:gpu.saturating_add(self.projected_restore_bytes().max(self.memory.lane.borrow().wanted))
-                .saturating_add(raster_floor.saturating_sub(raster_pins)).max(WORKING_BYTES),..Default::default()},0)
+            demand_gpu_bytes:required, optional_gpu_bytes:if headroom == 0 { 0 } else { gpu.max(required).saturating_add(headroom) }},0)
     }
     fn staging_memory_report(&self)->MemoryReport {
         let [uploads,pinned]=self.uploads.memory_bytes();let [restore,restore_pinned]=self.restore_uploads.memory_bytes();

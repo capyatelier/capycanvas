@@ -11,11 +11,11 @@ impl WgpuRasterizer {
     }
     pub(crate) fn pinned_paint_bytes(&self) -> u64 {
         let evictable = self.memory.evictable_paint(|| self.evictable_native_color_bytes());
-        self.paint_memory_bytes().saturating_sub(evictable).saturating_sub(self.idle_original_bytes())
+        self.paint_memory_bytes().saturating_sub(self.wet.evictable_history()).saturating_sub(evictable).saturating_sub(self.idle_original_bytes())
     }
     #[cfg(test)]
     pub(crate) fn walked_pinned_paint_bytes(&self) -> u64 {
-        self.paint_memory_bytes().saturating_sub(self.evictable_native_color_bytes())
+        self.paint_memory_bytes().saturating_sub(self.wet.evictable_history()).saturating_sub(self.evictable_native_color_bytes())
             .saturating_sub(self.liquify.as_ref().map_or(0, |liquify| liquify.walked_idle_original_bytes()))
     }
     fn evictable_native_color_bytes(&self) -> u64 {
@@ -184,6 +184,8 @@ impl WgpuRasterizer {
         self.retire_native_color(pages, leases, encoder);
     }
     pub(crate) fn evict_color(&mut self, bytes: u64, batches: &[DabBatch], tiles: &[Vec<BrushTile>]) -> (Vec<PageSurface>, Vec<Arc<crate::residency::Lease>>) {
+        if bytes == 0 { return Default::default(); }
+        let bytes = self.wet.release_history(bytes);
         if bytes == 0 { return Default::default(); }
         let leases = self.offer_native_color(batches, tiles);
         self.evict_originals(|r| { r.raster_tiers.raster.heap().evict(bytes, crate::residency::Class::Fallback); });

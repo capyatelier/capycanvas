@@ -2427,3 +2427,18 @@ fn worker_drains_cold_display_decode_and_wakes_host_frame() {
     assert!(follow_up_frames >= 1, "display waiting on a cold decode must wake a host follow-up frame");
     assert_eq!(final_demand, FrameDemand::Wait);
 }
+
+#[test]
+fn queued_worker_frames_hide_the_previous_wash_capture() {
+    let (mut worker, _commands, _chrome, _reply) = channels(Default::default());
+    let target = SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(0));
+    let revision = layer_core::raster::RasterRevision::pending().identity();
+    let proof = layer_render::WetLayerStatus { target, stroke: layer_core::StrokeId(1), current_capture: Some(revision) };
+    worker.report.wet.lock().unwrap().wet = vec![proof];
+    for (queued, settling) in [(1, false), (0, true), (0, false)] {
+        worker.in_flight.store(queued, Ordering::Release);
+        worker.report.settling.store(settling, Ordering::Release);
+        let current_capture = (queued == 0 && !settling).then_some(revision);
+        assert_eq!(worker.wet_status().wet, [layer_render::WetLayerStatus { current_capture, ..proof }]);
+    }
+}

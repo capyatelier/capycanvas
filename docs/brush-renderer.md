@@ -66,8 +66,8 @@ stroke-ID-keyed R32Float coverage. Partial-opacity pointwise paint retains one
 immutable RGBA starting page per touched page; loaded wet paint
 uses the spatial GPU reservoir; and smudge uses ordered backtrace advection. Watercolor
 injects its accepted dabs into a wash that the GPU keeps simulating on the
-layer's Paper after pen-up, and paces its changes into the layer's own pages; it
-uses no reservoir or stroke coverage. See
+layer's Paper after pen-up, and paces its changes into the layer's own pages.
+The brush carries water and pigment in its own belly and tip. See
 [layer-wide watercolor](reference/painterly-paint-state.md#layer-wide-watercolor).
 The optional after-stroke edge remains only for non-watercolor brushes that
 request it.

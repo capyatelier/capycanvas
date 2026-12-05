@@ -1,6 +1,6 @@
 use super::{BrushRecordInit, CoarseForce, Dab, Phase, Timeline, WetLayer, BRUSH_SLOTS, CELL_PIXELS, SAMPLES, TILE_PIXELS};
 use crate::{frame_demand::{Input, Outstanding}, submission::CommandEncoder, GpuRasterError, PipelineDevice};
-use layer_core::{paper::PaperBinding, raster::{RasterIdentity, RasterRevision}, BrushExecution, Selection, SourceTarget, StrokeId, WatercolorTip};
+use layer_core::{raster::{RasterIdentity, RasterRevision}, BrushExecution, SourceTarget, StrokeId, WatercolorTip};
 use layer_render::{DabBatch, DabBatchKind, DabMode, DabStyle, FramePacket, WetStatus};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, OnceLock, Weak};
@@ -388,13 +388,7 @@ pub(crate) fn bead_tiles(patch: LastPatch, expand_px: f32, tiles: [u32; 2]) -> V
     rows.flat_map(move |y| cols.clone().filter(move |&x| tile_hits_circle([x, y], center, radius, expand_px)).map(move |x| [x, y])).collect()
 }
 
-#[derive(Clone, PartialEq)]
-pub(crate) struct Context { pub paper: Option<PaperBinding>, pub selection: Option<Arc<Selection>>, pub alpha_locked: bool }
-impl Context {
-    pub(crate) fn of(style: &DabStyle) -> Self {
-        Self { paper: style.paper.clone(), selection: style.selection.clone(), alpha_locked: style.alpha_locked }
-    }
-}
+pub(crate) use layer_render::WetContext as Context;
 
 pub(crate) fn tile_grid(extent: [u32; 2]) -> [u32; 2] { extent.map(|n| n.div_ceil(TILE_PIXELS)) }
 
@@ -487,7 +481,7 @@ pub(crate) fn preview_batch_support(
     (alloc, bake)
 }
 
-pub(crate) enum Op { Drop(SourceTarget), Disown(SourceTarget), Close(SourceTarget), Backstop(SourceTarget), Settle(Box<crate::scene::Settlement>), Inject(Vec<(usize, usize)>) }
+pub(crate) enum Op { Restore(SourceTarget, RasterIdentity, bool), Drop(SourceTarget), Disown(SourceTarget), Close(SourceTarget), Backstop(SourceTarget), Settle(Box<crate::scene::Settlement>), Inject(Vec<(usize, usize)>) }
 
 #[derive(Default)]
 pub(crate) struct Writes { pub tiles: BTreeSet<[u32; 2]>, pub capture: Option<RasterRevision>, pub reset: bool, pub growth: Vec<[u32; 2]> }
@@ -507,29 +501,26 @@ pub(crate) struct Plan {
 }
 
 #[derive(Clone)]
-struct Sample { ticket: u64, paper: u64, epoch: u64, steps: u64, taken: u64, slots: Arc<[(u32, [u32; 2], u32)]>, words: Option<Option<(Arc<[u32]>, bool)>> }
+struct Sample { ticket: u64, session: u64, paper: u64, epoch: u64, steps: u64, taken: u64, slots: Arc<[(u32, [u32; 2], u32)]>, words: Option<Option<(Arc<[u32]>, bool)>> }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub(crate) struct Written { pub projection: u64, since: u64, drift: f32, peak: Option<f32>, frame: u64, due: Option<u64>, native_contact: bool }
 
 #[derive(Clone)]
-pub(crate) struct WetTarget {
-    pub layer: WetLayer,
+pub(super) struct WetBase {
+    pub view: wgpu::TextureView,
+    pub charge: Arc<crate::residency::Charge>,
+}
+
+#[derive(Clone)]
+pub(crate) struct WashState {
     pub context: Context,
-    pub bases: BTreeMap<[u32; 2], Option<wgpu::TextureView>>,
-    pub frozen: bool,
-    pub ending: Option<RasterIdentity>,
-    pub ended: bool,
+    pub(super) bases: BTreeMap<[u32; 2], Option<WetBase>>,
     pub stroke: StrokeId,
     pub projection: u64,
     pub written: BTreeMap<[u32; 2], Written>,
-    pub fresh: BTreeSet<[u32; 2]>,
-    pub captured: Option<RasterIdentity>,
-    pub freeze: u64,
     pub inked: u64,
     pub selection: Option<Arc<crate::selection_clip::SelectionClip>>,
-    pub charge: Arc<crate::residency::Charge>,
-    pub session: u64,
     pub binary: bool,
     pub(crate) momentum: bool,
     clear_coarse_on_resume: bool,
@@ -539,10 +530,33 @@ pub(crate) struct WetTarget {
     samples: VecDeque<Sample>,
     stepped: u64,
     observed: u64,
+}
+
+impl WashState {
+    pub(super) fn new(context: Context, binary: bool) -> Self {
+        Self { context, binary, bases: BTreeMap::new(), stroke: StrokeId(0), projection: 0, written: BTreeMap::new(),
+                inked: 0, selection: None, momentum: true, clear_coarse_on_resume: false, requests: BTreeSet::new(),
+                epoch: 0, dry_since: None, samples: VecDeque::new(), stepped: 0, observed: 0 }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WetTarget {
+    pub layer: WetLayer,
+    pub frozen: bool,
+    pub ending: Option<RasterIdentity>,
+    pub ended: bool,
+    pub fresh: BTreeSet<[u32; 2]>,
+    pub captured: Option<(RasterIdentity, u64)>,
+    pub freeze: u64,
+    pub charge: Arc<crate::residency::Charge>,
+    pub session: u64,
     pub(crate) strokes: BTreeMap<StrokeId, StrokeRecord>,
     pub(crate) brush_slots_used: u8,
+    paper_offset: u64,
     pub(crate) coarse_done_this_frame: bool,
     forces_collected_this_frame: bool,
+    pub state: WashState,
 }
 
 impl WetTarget {
@@ -577,31 +591,30 @@ impl WetTarget {
         let grid = self.tiles();
         Some([inside(at[0], grid[0])?, inside(at[1], grid[1])?])
     }
-    pub(crate) fn requested(&self) -> impl Iterator<Item = [u32; 2]> + '_ { self.requests.iter().copied().filter(|_| !self.frozen && !self.ended) }
+    pub(crate) fn requested(&self) -> impl Iterator<Item = [u32; 2]> + '_ { self.state.requests.iter().copied().filter(|_| !self.frozen && !self.ended) }
     fn allocate(&mut self, encoder: &mut CommandEncoder, tiles: impl IntoIterator<Item = [u32; 2]>) -> Result<bool, GpuRasterError> {
         let list: Vec<[u32; 2]> = tiles.into_iter().collect();
         let allocated = self.layer.allocate_batch(encoder, &list).ok_or(GpuRasterError::StrokeMemory)?;
-        if allocated { self.epoch += 1; }
+        if allocated { self.state.epoch += 1; }
         Ok(allocated)
     }
-    pub(crate) fn unread(&self) -> impl Iterator<Item = [u32; 2]> + '_ { self.layer.tiles().filter(|tile| !self.bases.contains_key(tile)) }
+    pub(crate) fn unread(&self) -> impl Iterator<Item = [u32; 2]> + '_ { self.layer.tiles().filter(|tile| !self.state.bases.contains_key(tile)) }
     pub(crate) fn stale(&self) -> impl Iterator<Item = [u32; 2]> + '_ { self.layer.tiles().filter(|tile| !self.current(*tile)) }
-    pub(crate) fn current(&self, tile: [u32; 2]) -> bool { self.written.get(&tile).is_some_and(|written| written.projection == self.projection) }
+    pub(crate) fn current(&self, tile: [u32; 2]) -> bool { self.state.written.get(&tile).is_some_and(|written| written.projection == self.state.projection) }
     pub(crate) fn due(&self, tile: [u32; 2], ahead: u64, frame: u64) -> Option<f32> {
-        let written = self.written.get(&tile).copied().unwrap_or_default();
-        if self.binary { return (ahead > 0 || written.projection != self.projection).then_some(f32::INFINITY); }
-        let steps = self.stepped + ahead;
+        let written = self.state.written.get(&tile).copied().unwrap_or_default();
+        if self.state.binary { return (ahead > 0 || written.projection != self.state.projection).then_some(f32::INFINITY); }
+        let steps = self.state.stepped + ahead;
         if steps <= written.since { return None; }
         let Some(peak) = written.peak else { return Some(f32::INFINITY) };
-        let lag = written.drift + steps.saturating_sub(written.since.max(self.observed)) as f32 * peak;
+        let lag = written.drift + steps.saturating_sub(written.since.max(self.state.observed)) as f32 * peak;
         let lag = if written.native_contact { lag * (CELL_PIXELS * CELL_PIXELS) as f32 } else { lag };
         (lag >= EPSILON || written.due.is_some() || written.drift > 0. && frame.saturating_sub(written.frame) >= STALEST).then_some(lag)
     }
     pub(crate) fn overdue(&self, tile: [u32; 2], frame: u64) -> Option<u64> {
-        self.written.get(&tile)?.due.filter(|due| frame.saturating_sub(*due) >= STALEST)
+        self.state.written.get(&tile)?.due.filter(|due| frame.saturating_sub(*due) >= STALEST)
     }
     fn lagging(&self) -> bool { self.layer.tiles().any(|tile| self.due(tile, 0, u64::MAX).is_some()) }
-    pub(crate) fn bytes(&self) -> u64 { self.layer.bytes() + self.bases.values().flatten().count() as u64 * PAGE_BYTES }
 }
 
 #[derive(Clone)]
@@ -610,7 +623,7 @@ struct Step {
     projection: u64,
     written: BTreeMap<[u32; 2], Written>,
     fresh: BTreeSet<[u32; 2]>,
-    captured: Option<RasterIdentity>,
+    captured: Option<(RasterIdentity, u64)>,
     ended: bool,
     frozen: (bool, u64),
     samples: usize,
@@ -622,24 +635,29 @@ struct Step {
 }
 impl Step {
     fn of(wet: &WetTarget) -> Self {
-        Self { phase: wet.layer.phase(), projection: wet.projection, written: wet.written.clone(), fresh: wet.fresh.clone(), captured: wet.captured,
-            ended: wet.ended, frozen: (wet.frozen, wet.freeze), samples: wet.samples.len(), stepped: wet.stepped,
-            momentum: wet.momentum, clear_coarse_on_resume: wet.clear_coarse_on_resume,
+        Self { phase: wet.layer.phase(), projection: wet.state.projection, written: wet.state.written.clone(), fresh: wet.fresh.clone(), captured: wet.captured,
+            ended: wet.ended, frozen: (wet.frozen, wet.freeze), samples: wet.state.samples.len(), stepped: wet.state.stepped,
+            momentum: wet.state.momentum, clear_coarse_on_resume: wet.state.clear_coarse_on_resume,
             strokes: wet.strokes.clone(), brush_slots_used: wet.brush_slots_used }
     }
     fn undo(self, wet: &mut WetTarget) {
         wet.layer.set_phase(self.phase);
-        (wet.projection, wet.written, wet.fresh, wet.captured, wet.ended, wet.stepped) = (self.projection, self.written, self.fresh, self.captured, self.ended, self.stepped);
+        (wet.state.projection, wet.state.written, wet.fresh, wet.captured, wet.ended, wet.state.stepped) = (self.projection, self.written, self.fresh, self.captured, self.ended, self.stepped);
         (wet.frozen, wet.freeze) = self.frozen;
-        (wet.momentum, wet.clear_coarse_on_resume) = (self.momentum, self.clear_coarse_on_resume);
+        (wet.state.momentum, wet.state.clear_coarse_on_resume) = (self.momentum, self.clear_coarse_on_resume);
         (wet.strokes, wet.brush_slots_used) = (self.strokes, self.brush_slots_used);
-        wet.samples.truncate(self.samples);
+        wet.state.samples.truncate(self.samples);
     }
 }
 
 enum Prior { Absent, Whole(Box<WetTarget>), Stepped(Box<Step>) }
 
 struct Activity { target: SourceTarget, session: u64, ticket: u64, words: Option<(Arc<[u32]>, bool)> }
+impl Activity {
+    fn requested<'a>(&self, samples: &'a mut VecDeque<Sample>) -> Option<&'a mut Sample> {
+        samples.iter_mut().find(|sample| sample.ticket == self.ticket && sample.session == self.session)
+    }
+}
 
 #[derive(Clone)]
 struct Capture { target: SourceTarget, revision: RasterRevision, session: u64, projection: u64 }
@@ -723,7 +741,25 @@ struct FrameDecision {
     applied: bool,
 }
 
+#[derive(Clone)]
+pub(super) struct SavedWash {
+    target: SourceTarget,
+    revision: RasterIdentity,
+    pub(super) fields: super::history::Fields,
+    pub(super) mark: Option<Watermark>,
+    paper: u64,
+    charge: Arc<crate::residency::Charge>,
+    confirmed: bool,
+    restore_bytes: u64,
+    pub(super) state: WashState,
+}
+
+const WET_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
+const WET_HISTORY_STATES: usize = 4;
+
 struct Snapshot {
+    confirmed: Vec<(SourceTarget, RasterIdentity)>,
+    saved: Vec<SavedWash>,
     timeline: Timeline,
     projection: u64,
     sessions: u64,
@@ -732,6 +768,7 @@ struct Snapshot {
     targets: BTreeMap<SourceTarget, Prior>,
     ordinals: BTreeMap<SourceTarget, Option<Watermark>>,
     reports: [usize; 2],
+    restored: Vec<(SourceTarget, RasterIdentity)>,
     ladder: Ladder,
 }
 
@@ -765,6 +802,7 @@ fn period_ns(display_hz: u32) -> u64 { 1_000_000_000 / u64::from(display_hz.max(
 
 pub(crate) struct Wet {
     state: WetState,
+    history: VecDeque<SavedWash>,
     staged: Option<Snapshot>,
     origin: web_time::Instant,
     tickets: u64,
@@ -773,6 +811,7 @@ pub(crate) struct Wet {
     receiver: mpsc::Receiver<Activity>,
     dropped: Vec<(SourceTarget, StrokeId)>,
     unowned: Vec<SourceTarget>,
+    restored: Vec<layer_render::WetRestore>,
     quiet: BTreeMap<SourceTarget, (u64, web_time::Instant)>,
     leases: std::sync::Mutex<Vec<Weak<LeaseState>>>,
     writes: u64,
@@ -826,8 +865,8 @@ struct StepTimer {
 impl Default for Wet {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel();
-        Self { state: WetState::default(), staged: None, origin: web_time::Instant::now(), tickets: 0, flat_paper: None,
-            sender, receiver, dropped: Vec::new(), unowned: Vec::new(), quiet: BTreeMap::new(), leases: Default::default(), writes: 0, frames: 0,
+        Self { state: WetState::default(), history: Default::default(), staged: None, origin: web_time::Instant::now(), tickets: 0, flat_paper: None,
+            sender, receiver, dropped: Vec::new(), unowned: Vec::new(), restored: Vec::new(), quiet: BTreeMap::new(), leases: Default::default(), writes: 0, frames: 0,
             budget: FIRST_BUDGET, display_hz: 60, mode_epoch: 0, strain: 0, headroom: false, step_samples: 0, timer: None,
             ladder: Ladder::default(), frame_prepared: false, frame_decisions: BTreeMap::new(), frame_due: None,
             frame_steps: 0, frame_step_full: None, frame_step_tiles: 0,
@@ -845,7 +884,7 @@ impl Wet {
     }
     pub(crate) fn owns(&self, target: SourceTarget, tile: [u32; 2]) -> bool { self.target(target).is_some_and(|wet| wet.layer.slot(tile).is_some()) }
     pub(crate) fn watermark(&self, target: SourceTarget) -> Option<Watermark> { self.state.ordinals.get(&target).copied() }
-    pub(crate) fn flowing(&self) -> bool { self.state.targets.values().any(|wet| !wet.ended && (!wet.frozen || !wet.samples.is_empty())) }
+    pub(crate) fn flowing(&self) -> bool { self.state.targets.values().any(|wet| !wet.ended && (!wet.frozen || !wet.state.samples.is_empty())) }
     pub(crate) fn writing(&self) -> bool {
         self.flowing() || self.state.targets.iter().any(|(&target, wet)| !wet.ended && !self.leased(target) && wet.lagging())
     }
@@ -898,8 +937,8 @@ impl Wet {
             timer.early_missed = false;
         }
         let state = &self.state;
-        self.staged = Some(Snapshot { timeline: state.timeline, projection: state.projection, sessions: state.sessions, freezes: state.freezes, captures: None,
-            targets: BTreeMap::new(), ordinals: BTreeMap::new(), reports: [self.dropped.len(), self.unowned.len()],
+        self.staged = Some(Snapshot { confirmed: Vec::new(), saved: Vec::new(), timeline: state.timeline, projection: state.projection, sessions: state.sessions, freezes: state.freezes, captures: None,
+            targets: BTreeMap::new(), ordinals: BTreeMap::new(), reports: [self.dropped.len(), self.unowned.len()], restored: Vec::new(),
             ladder: self.ladder.clone() });
     }
     fn touch(&mut self, target: SourceTarget) {
@@ -944,9 +983,34 @@ impl Wet {
                 timer.timer.submitted(queue);
             }
         }
-        if self.staged.take().is_none() { return; }
+        let Some(staged) = self.staged.take() else { return };
+        if !staged.restored.is_empty() && staged.reports[1] > 0 {
+            let mut prior = staged.reports[1];
+            self.unowned.retain(|target| {
+                let keep = prior == 0 || !staged.restored.iter().any(|(restored, _)| restored == target);
+                prior = prior.saturating_sub(1);
+                keep
+            });
+        }
+        for (target, revision) in staged.restored {
+            let wash = self.target(target).filter(|wet| !wet.ended).map(|wet| (wet.state.stroke, wet.state.context.clone()));
+            self.restored.push(layer_render::WetRestore { target, revision, wash: Ok(wash) });
+        }
+        for (target, revision) in staged.confirmed {
+            if let Some(saved) = self.history.iter_mut().find(|s| s.target == target && s.revision == revision) { saved.confirmed = true; }
+        }
+        if !staged.saved.is_empty() {
+            for saved in staged.saved {
+                self.history.retain(|old| old.target != saved.target || old.confirmed && old.revision != saved.revision);
+                self.history.push_back(saved);
+            }
+            let mut retained: u64 = self.history.iter().map(|s| s.charge.bytes()).sum();
+            while self.history.len() > WET_HISTORY_STATES || retained > WET_HISTORY_BYTES {
+                retained -= self.history.pop_front().unwrap().charge.bytes();
+            }
+        }
         for wet in self.state.targets.values_mut() {
-            if wet.charge.bytes() != wet.bytes() { wet.charge = Arc::new(tier.charge(wet.bytes())); }
+            if wet.charge.bytes() != wet.layer.bytes() { wet.charge = Arc::new(tier.charge(wet.layer.bytes())); }
         }
     }
     pub(crate) fn abandon(&mut self) {
@@ -987,7 +1051,7 @@ impl Wet {
     fn changed(&mut self, target: SourceTarget) {
         self.state.projection += 1;
         let projection = self.state.projection;
-        if let Some(wet) = self.stepping_mut(target) { wet.projection = projection; }
+        if let Some(wet) = self.stepping_mut(target) { wet.state.projection = projection; }
     }
     pub(crate) fn writes(&self) -> u64 { self.writes }
     pub(crate) fn frames(&self) -> u64 { self.frames }
@@ -1024,7 +1088,7 @@ impl Wet {
             if !wet.frozen && !wet.ended {
                 any_active = true;
                 let tiles = wet.layer.tile_count().max(1);
-                let est = if wet.momentum {
+                let est = if wet.state.momentum {
                     self.ladder.predicted_full_ns(tiles)
                 } else {
                     self.ladder.predicted_lattice_ns(tiles)
@@ -1053,7 +1117,7 @@ impl Wet {
         for wet in self.state.targets.values() {
             if !wet.frozen && !wet.ended {
                 any_active = true;
-                any_full |= wet.momentum;
+                any_full |= wet.state.momentum;
                 tiles = tiles.saturating_add(wet.layer.tile_count());
             }
         }
@@ -1061,22 +1125,22 @@ impl Wet {
     }
     fn decide_down(&mut self, target: SourceTarget, min_tiles: u32) {
         let raw_budget = self.raw_tick_budget_ns();
-        let Some((current_momentum, current_tiles)) = self.state.targets.get(&target).map(|wet| (wet.momentum, wet.layer.tile_count())) else { return };
+        let Some((current_momentum, current_tiles)) = self.state.targets.get(&target).map(|wet| (wet.state.momentum, wet.layer.tile_count())) else { return };
         let tiles = current_tiles.max(min_tiles).max(1);
         let est_full = self.ladder.predicted_full_ns(tiles);
         if current_momentum {
             if est_full > 0 && est_full > raw_budget
                 && let Some(wet) = self.target_mut(target)
             {
-                wet.momentum = false;
-                wet.clear_coarse_on_resume = false;
+                wet.state.momentum = false;
+                wet.state.clear_coarse_on_resume = false;
                 wet.layer.clear_pending_coarse();
             }
         } else if (est_full == 0 || est_full.saturating_mul(5) <= raw_budget.saturating_mul(4))
             && let Some(wet) = self.target_mut(target)
         {
-            wet.momentum = true;
-            wet.clear_coarse_on_resume = true;
+            wet.state.momentum = true;
+            wet.state.clear_coarse_on_resume = true;
             wet.layer.clear_pending_coarse();
         }
     }
@@ -1113,7 +1177,7 @@ impl Wet {
             if stroke_started {
                 self.decide_down(target, tiles);
             }
-            (self.state.targets[&target].momentum, stroke_started)
+            (self.state.targets[&target].state.momentum, stroke_started)
         } else {
             let raw_budget = self.raw_tick_budget_ns();
             let est_full = self.ladder.predicted_full_ns(tiles);
@@ -1134,14 +1198,14 @@ impl Wet {
             if let Some(wet) = self.state.targets.get(&target)
                 && let Some(dec) = self.frame_decisions.get_mut(&target)
             {
-                dec.momentum = wet.momentum;
+                dec.momentum = wet.state.momentum;
             }
         }
         let survives = self.frame_decisions.get(&target).is_some_and(|d| d.survives);
         let Some(wet) = self.state.targets.get(&target) else {
             return WashDecision { momentum: true, do_early: false };
         };
-        let momentum = wet.momentum;
+        let momentum = wet.state.momentum;
         let coarse_done = wet.coarse_done_this_frame;
         let do_early = if survives {
             let due = self.decide_due(now);
@@ -1339,12 +1403,12 @@ impl Wet {
     pub(crate) fn timeline_mut(&mut self) -> &mut Timeline { &mut self.state.timeline }
     #[cfg(test)]
     pub(crate) fn request(&mut self, target: SourceTarget, tile: [u32; 2]) {
-        if let Some(wet) = self.state.targets.get_mut(&target) { wet.requests.insert(tile); }
+        if let Some(wet) = self.state.targets.get_mut(&target) { wet.state.requests.insert(tile); }
     }
     #[cfg(test)]
     pub(crate) fn advance(&mut self, target: SourceTarget, steps: u64) {
         for _ in 0..steps {
-            self.state.targets.get_mut(&target).unwrap().stepped += 1;
+            self.state.targets.get_mut(&target).unwrap().state.stepped += 1;
             self.changed(target);
         }
     }
@@ -1357,27 +1421,27 @@ impl Wet {
             let (change, borders) = change(tile);
             (words[slot as usize * 5 + 2], words[slot as usize * 5 + 3]) = (change.to_bits(), borders);
         }
-        let sample = Sample { ticket: 0, paper: 0, epoch: wet.epoch, steps: wet.stepped, taken: wet.layer.steps(), slots, words: Some(Some((words.into(), false))) };
+        let sample = Sample { ticket: 0, session: wet.session, paper: 0, epoch: wet.state.epoch, steps: wet.state.stepped, taken: wet.layer.steps(), slots, words: Some(Some((words.into(), false))) };
         observe(wet, sample, &mut self.state.freezes, &mut self.changes);
     }
     pub(crate) fn wrote(&mut self, target: SourceTarget, tile: [u32; 2]) {
         self.writes += 1;
         let frame = self.frames;
         let Some(wet) = self.stepping_mut(target) else { return };
-        let written = wet.written.entry(tile).or_default();
-        *written = Written { projection: wet.projection, since: wet.stepped, drift: 0., frame, due: None, ..*written };
+        let written = wet.state.written.entry(tile).or_default();
+        *written = Written { projection: wet.state.projection, since: wet.state.stepped, drift: 0., frame, due: None, ..*written };
         wet.fresh.remove(&tile);
     }
     pub(crate) fn note_due(&mut self, target: SourceTarget) {
         let frame = self.frames;
         let Some(wet) = self.target(target) else { return };
-        let due: Vec<_> = wet.layer.tiles().filter(|&tile| wet.written.get(&tile).is_none_or(|written| written.due.is_none()) && wet.due(tile, 0, frame).is_some()).collect();
+        let due: Vec<_> = wet.layer.tiles().filter(|&tile| wet.state.written.get(&tile).is_none_or(|written| written.due.is_none()) && wet.due(tile, 0, frame).is_some()).collect();
         if due.is_empty() { return; }
         let Some(wet) = self.stepping_mut(target) else { return };
-        for tile in due { wet.written.entry(tile).or_default().due = Some(frame); }
+        for tile in due { wet.state.written.entry(tile).or_default().due = Some(frame); }
     }
     pub(crate) fn reset(&mut self, target: SourceTarget) {
-        if let Some(wet) = self.stepping_mut(target).filter(|wet| !wet.ended) { for written in wet.written.values_mut() { written.projection = 0; } }
+        if let Some(wet) = self.stepping_mut(target).filter(|wet| !wet.ended) { for written in wet.state.written.values_mut() { written.projection = 0; } }
     }
 
     pub(crate) fn end_at(&mut self, target: SourceTarget, pending: RasterIdentity) {
@@ -1386,14 +1450,14 @@ impl Wet {
     pub(crate) fn capture(&mut self, target: SourceTarget, revision: &RasterRevision) {
         let identity = revision.identity();
         let Some(wet) = self.stepping_mut(target) else { return };
-        wet.captured = Some(identity);
+        wet.captured = Some((identity, wet.state.projection));
         if wet.ending == Some(identity) { wet.ended = true; }
-        let (session, projection) = (wet.session, wet.projection);
+        let (session, projection) = (wet.session, wet.state.projection);
         self.note_captures();
         self.state.captures.push(Capture { target, revision: revision.clone(), session, projection });
     }
     pub(crate) fn flushed(&self, target: SourceTarget, revision: &RasterRevision) -> bool {
-        self.target(target).is_some_and(|wet| wet.captured == Some(revision.identity()))
+        self.target(target).is_some_and(|wet| wet.captured.is_some_and(|(id, _)| id == revision.identity()))
     }
 
     pub(crate) fn forget(&mut self, target: SourceTarget) {
@@ -1411,7 +1475,7 @@ impl Wet {
     }
     fn retire(&mut self, target: SourceTarget) {
         self.touch(target);
-        if let Some(wet) = self.state.targets.remove(&target) { self.dropped.push((target, wet.stroke)); }
+        if let Some(wet) = self.state.targets.remove(&target) { self.dropped.push((target, wet.state.stroke)); }
         if self.capturing(target) {
             self.note_captures();
             self.state.captures.retain(|capture| capture.target != target);
@@ -1434,16 +1498,15 @@ impl Wet {
         for lease in self.leases(target) { lease.cancelled.store(true, Ordering::Release); }
     }
 
-    pub(crate) fn create(&mut self, target: SourceTarget, layer: WetLayer, context: Context, binary: bool, charge: crate::residency::Charge) -> &mut WetTarget {
+    pub(crate) fn create(&mut self, target: SourceTarget, layer: WetLayer, state: WashState, charge: crate::residency::Charge) -> &mut WetTarget {
         self.touch(target);
         self.state.sessions += 1;
         let session = self.state.sessions;
         self.state.targets.entry(target).or_insert(WetTarget {
-            layer, context, bases: BTreeMap::new(), frozen: false, ending: None, ended: false,
-            stroke: StrokeId(0), projection: 0, written: BTreeMap::new(), fresh: BTreeSet::new(), captured: None, freeze: 0, inked: 0, selection: None,
-            charge: Arc::new(charge), session, binary, momentum: true, clear_coarse_on_resume: false,
-            requests: BTreeSet::new(), epoch: 0, dry_since: None, samples: VecDeque::new(), stepped: 0, observed: 0,
-            strokes: BTreeMap::new(), brush_slots_used: 0, coarse_done_this_frame: false, forces_collected_this_frame: false,
+            layer, frozen: false, ending: None, ended: false, fresh: BTreeSet::new(), captured: None, freeze: 0,
+            charge: Arc::new(charge), session, strokes: BTreeMap::new(), brush_slots_used: 0, paper_offset: 0,
+            coarse_done_this_frame: false, forces_collected_this_frame: false,
+            state,
         })
     }
 
@@ -1452,7 +1515,7 @@ impl Wet {
         let mut any_lattice = false;
         for wet in self.state.targets.values() {
             if !wet.frozen && !wet.ended {
-                if wet.momentum { any_full = true; } else { any_lattice = true; }
+                if wet.state.momentum { any_full = true; } else { any_lattice = true; }
             }
         }
         let empty = (any_full && self.ladder.full_per_tile_ns == 0.0)
@@ -1566,13 +1629,13 @@ impl Wet {
         if !self.state.targets.contains_key(&target) {
             return Ok(());
         }
-        let paper = self.state.timeline.paper();
+        let paper = self.state.timeline.paper().saturating_sub(self.target(target).map_or(0, |wet| wet.paper_offset));
         let momentum = decision.momentum;
         let do_early = has_dabs && decision.do_early && self.state.targets.get(&target).is_some_and(|wet| !wet.coarse_done_this_frame);
         {
             let wet = self.target_mut(target).ok_or(GpuRasterError::Invariant("a watercolor target has no wet layer"))?;
-            if has_dabs && momentum && wet.clear_coarse_on_resume {
-                wet.clear_coarse_on_resume = false;
+            if has_dabs && momentum && wet.state.clear_coarse_on_resume {
+                wet.state.clear_coarse_on_resume = false;
                 wet.layer.clear_coarse_velocity(encoder);
             }
             let grid = wet.tiles();
@@ -1658,10 +1721,10 @@ impl Wet {
                     wet.layer.inject_stroke(encoder, uploads, stroke.slot, &gpu_dabs, stroke.ridge_k > 0.0, stroke.shear_k > 0.0)?;
                     let fresh: Vec<_> = dab_support_tiles(&gpu_dabs, stroke.transport_margin_cells(), BAKE_MARGIN, true, grid).into_iter().filter(|tile| wet.layer.slot(*tile).is_some()).collect();
                     if gpu_dabs.iter().any(|dab| dab.native_contact) {
-                        for tile in &fresh { wet.written.entry(*tile).or_default().native_contact = true; }
+                        for tile in &fresh { wet.state.written.entry(*tile).or_default().native_contact = true; }
                     }
                     wet.fresh.extend(fresh);
-                    wet.stroke = wet.stroke.max(stroke_id);
+                    wet.state.stroke = wet.state.stroke.max(stroke_id);
                     *any_mutated = true;
                 }
                 Ok(())
@@ -1704,7 +1767,7 @@ impl Wet {
                             wet.layer.apply_bead(encoder, uploads, &patch, dwell_factor, rec.slot)?;
                             let fresh: Vec<_> = bead_tiles(patch, BAKE_MARGIN, grid).into_iter().filter(|tile| wet.layer.slot(*tile).is_some()).collect();
                             wet.fresh.extend(fresh);
-                            wet.stroke = wet.stroke.max(batch.stroke_id);
+                            wet.state.stroke = wet.state.stroke.max(batch.stroke_id);
                             any_mutated = true;
                         }
                     }
@@ -1716,9 +1779,9 @@ impl Wet {
             }
             if any_mutated {
                 wet.frozen = false;
-                wet.dry_since = None;
-                wet.epoch += 1;
-                wet.inked = paper;
+                wet.state.dry_since = None;
+                wet.state.epoch += 1;
+                wet.state.inked = paper;
             }
         }
         if any_mutated {
@@ -1729,9 +1792,9 @@ impl Wet {
     }
 
     pub(crate) fn admit_requests(&mut self, encoder: &mut CommandEncoder, target: SourceTarget, admitted: &[[u32; 2]]) -> Result<(), GpuRasterError> {
-        if self.target(target).is_none_or(|wet| wet.requests.is_empty() && admitted.is_empty()) { return Ok(()); }
+        if self.target(target).is_none_or(|wet| wet.state.requests.is_empty() && admitted.is_empty()) { return Ok(()); }
         let wet = self.target_mut(target).unwrap();
-        wet.requests.clear();
+        wet.state.requests.clear();
         if wet.allocate(encoder, admitted.iter().copied())? { self.changed(target); }
         Ok(())
     }
@@ -1783,7 +1846,9 @@ impl Wet {
             if timer.timer.has_completed() { timer.timer.resolve_completed(encoder.prologue()); }
             if timer.early.has_completed() { timer.early.resolve_completed(encoder.prologue()); }
         }
-        let stepping: Vec<_> = self.state.targets.iter().filter(|(_, wet)| !wet.frozen && !wet.ended).map(|(&target, _)| target).collect();
+        let stepping: Vec<_> = self.state.targets.iter().filter(|(target, wet)| !wet.frozen && !wet.ended
+            && !self.staged.iter().flat_map(|frame| &frame.restored).any(|&(t, revision)|
+                t == **target && wet.captured == Some((revision, wet.state.projection)))).map(|(&target, _)| target).collect();
         let due = if stepping.is_empty() {
             self.frame_due = None;
             0
@@ -1795,7 +1860,7 @@ impl Wet {
         let mut stepped_tiles = 0u32;
         for &target in &stepping {
             if let Some(wet) = self.state.targets.get(&target) {
-                if wet.momentum { any_full = true; } else { any_lattice = true; }
+                if wet.state.momentum { any_full = true; } else { any_lattice = true; }
                 stepped_tiles = stepped_tiles.saturating_add(wet.layer.tile_count());
             }
         }
@@ -1813,31 +1878,37 @@ impl Wet {
         for &target in &stepping { self.touch_step(target); }
         for &target in &stepping {
             let wet = self.state.targets.get_mut(&target).unwrap();
-            if wet.momentum && wet.clear_coarse_on_resume {
-                wet.clear_coarse_on_resume = false;
+            if wet.state.momentum && wet.state.clear_coarse_on_resume {
+                wet.state.clear_coarse_on_resume = false;
                 wet.layer.clear_coarse_velocity(encoder);
             }
         }
+        let start_paper = self.state.timeline.paper();
         for step_i in 0..due {
-            let tick = self.state.timeline.tick();
             for &target in &stepping {
                 let wet = self.state.targets.get_mut(&target).unwrap();
-                if !wet.momentum || (step_i == 0 && std::mem::take(&mut wet.coarse_done_this_frame)) {
+                let tick = self.state.timeline.tick(wet.paper_offset);
+                if !wet.state.momentum || (step_i == 0 && std::mem::take(&mut wet.coarse_done_this_frame)) {
                     wet.layer.step_lattice(encoder, uploads, tick)?;
                 } else {
                     wet.layer.coarse.hold_contacts(wet.strokes.values().filter_map(StrokeRecord::held_drag));
                     wet.layer.step(encoder, uploads, tick)?;
                 }
-                wet.stepped += 1;
+                wet.state.stepped += 1;
                 self.changed(target);
             }
             self.state.timeline.advance();
         }
         if let Some(timer) = self.timer.as_mut().filter(|_| timed) { timer.timer.end_encoded(encoder.diagnostics()); }
         let paper = self.state.timeline.paper();
+        for &(target, revision) in self.staged.iter().flat_map(|frame| &frame.restored) {
+            if let Some(wash) = self.state.targets.get_mut(&target).filter(|wash| wash.captured == Some((revision, wash.state.projection))) {
+                wash.paper_offset += paper - start_paper;
+            }
+        }
         for &target in &stepping {
             let wet = self.state.targets.get_mut(&target).unwrap();
-            if paper.saturating_sub(wet.inked) >= FORCED_PAPER { freeze(wet, &mut self.state.freezes); }
+            if paper.saturating_sub(wet.paper_offset).saturating_sub(wet.state.inked) >= FORCED_PAPER { freeze(wet, &mut self.state.freezes); }
         }
         Ok(stepping)
     }
@@ -1845,8 +1916,8 @@ impl Wet {
     pub(crate) fn sample_activity(&mut self, device: &PipelineDevice, encoder: &mut CommandEncoder, targets: &[SourceTarget]) {
         let paper = self.state.timeline.paper();
         for &target in targets {
-            if self.state.targets.get(&target).is_some_and(|wet| wet.samples.len() < SAMPLES) {
-                self.read_activity(device, encoder, target, paper);
+            if self.state.targets.get(&target).is_some_and(|wet| wet.state.samples.len() < SAMPLES) {
+                self.read_activity(device, encoder, target, paper.saturating_sub(self.state.targets[&target].paper_offset));
             }
         }
     }
@@ -1856,7 +1927,7 @@ impl Wet {
         let ticket = self.tickets;
         let wet = self.state.targets.get_mut(&target).unwrap();
         let (readback, size) = wet.layer.sample(encoder);
-        wet.samples.push_back(Sample { ticket, paper, epoch: wet.epoch, steps: wet.stepped, taken: wet.layer.steps(), slots: wet.layer.residents().into(), words: None });
+        wet.state.samples.push_back(Sample { ticket, session: wet.session, paper, epoch: wet.state.epoch, steps: wet.state.stepped, taken: wet.layer.steps(), slots: wet.layer.residents().into(), words: None });
         let (session, sender) = (wet.session, self.sender.clone());
         crate::raster::map_then(device, Some(encoder), &readback, size,
             |bytes| {
@@ -1920,14 +1991,19 @@ impl Wet {
     pub(crate) fn receive(&mut self) -> Vec<SourceTarget> {
         self.drain_step_timer();
         while let Ok(activity) = self.receiver.try_recv() {
-            let Some(wet) = self.state.targets.get_mut(&activity.target).filter(|wet| wet.session == activity.session) else { continue };
-            let Some(sample) = wet.samples.iter_mut().find(|sample| sample.ticket == activity.ticket) else { continue };
+            for saved in self.history.iter_mut().chain(self.staged.iter_mut().flat_map(|stage| &mut stage.saved)).filter(|saved| saved.target == activity.target) {
+                if let Some(sample) = activity.requested(&mut saved.state.samples) {
+                    sample.words = Some(activity.words.clone());
+                }
+            }
+            let Some(wet) = self.state.targets.get_mut(&activity.target) else { continue };
+            let Some(sample) = activity.requested(&mut wet.state.samples) else { continue };
             sample.words = Some(activity.words);
         }
         let freezes = &mut self.state.freezes;
         for wet in self.state.targets.values_mut() {
-            while wet.samples.front().is_some_and(|sample| sample.words.is_some()) {
-                let sample = wet.samples.pop_front().unwrap();
+            while wet.state.samples.front().is_some_and(|sample| sample.words.is_some()) {
+                let sample = wet.state.samples.pop_front().unwrap();
                 observe(wet, sample, freezes, &mut self.changes);
             }
         }
@@ -1940,12 +2016,95 @@ impl Wet {
                 return false;
             }
             if !capture.revision.host_backed() { return true; }
-            if wash.is_some_and(|wet| wet.projection == capture.projection && (wet.frozen || wet.ended)) {
+            if wash.is_some_and(|wet| wet.state.projection == capture.projection && (wet.frozen || wet.ended)) {
                 settled.push(capture.target);
             }
             false
         });
         settled
+    }
+
+    pub(crate) fn history_headroom(&self) -> u64 {
+        let capture = self.state.targets.values().filter(|wet| !wet.frozen && !wet.ended).map(|wet|
+            super::history::Fields::bytes(&wet.layer).min(WET_HISTORY_BYTES));
+        capture.chain(self.history.iter().map(|saved| saved.restore_bytes)).max().unwrap_or(0)
+    }
+    pub(crate) fn evictable_history(&self) -> u64 {
+        self.history.iter().filter(|saved| Arc::strong_count(&saved.charge) == 1).map(|saved| saved.charge.bytes()).sum()
+    }
+
+    pub(crate) fn release_history(&mut self, mut bytes: u64) -> u64 {
+        self.history.retain(|saved| {
+            if bytes == 0 || Arc::strong_count(&saved.charge) != 1 { return true; }
+            bytes = bytes.saturating_sub(saved.charge.bytes());
+            false
+        });
+        bytes
+    }
+
+    pub(super) fn remember_history(&mut self, target: SourceTarget, revision: RasterIdentity, ending: bool, tier: &Arc<crate::residency::Tier>, encoder: &mut CommandEncoder) {
+        let Some(wet) = self.target(target).filter(|wet| !wet.frozen && wet.strokes.is_empty() && wet.layer.tile_count() > 0) else { return };
+        let bytes = super::history::Fields::bytes(&wet.layer);
+        let Some(staged) = &self.staged else { return };
+        let staged_bytes: u64 = staged.saved.iter().map(|s| s.charge.bytes()).sum();
+        if bytes + staged_bytes > WET_HISTORY_BYTES { return; }
+        let Ok(room) = tier.admit_unevicted(crate::residency::Class::Refinement, bytes) else { return };
+        let charge = Arc::new(room.charge());
+        encoder.hold(charge.clone());
+        let wet = &self.state.targets[&target];
+        let fields = super::history::Fields::capture(&wet.layer, encoder);
+        let restore_bytes = fields.working_bytes();
+        let saved = SavedWash { target, revision, fields, restore_bytes, state: wet.state.clone(), mark: self.watermark(target),
+            paper: self.state.timeline.paper().saturating_sub(wet.paper_offset), charge, confirmed: ending };
+        self.staged.as_mut().unwrap().saved.push(saved);
+    }
+
+    pub(super) fn confirm_predecessor(&mut self, target: SourceTarget, tier: &Arc<crate::residency::Tier>, encoder: &mut CommandEncoder) {
+        if let Some((revision, _)) = self.target(target).and_then(|wet| wet.captured)
+            && self.history.iter().any(|saved| saved.target == target && saved.revision == revision) {
+            self.staged.as_mut().unwrap().confirmed.push((target, revision));
+        } else if let Some(wet) = self.target(target)
+            && let Some((revision, projection)) = wet.captured
+            && projection == wet.state.projection {
+            self.remember_history(target, revision, true, tier, encoder);
+        }
+    }
+
+    pub(super) fn restore_input(&self, target: SourceTarget, revision: RasterIdentity, extent: [u32; 2]) -> Option<&SavedWash> {
+        self.history.iter().rev().find(|s| s.target == target && s.revision == revision && s.fields.extent() == extent)
+    }
+
+    pub(super) fn rewind(&mut self, device: &PipelineDevice, tier: &Arc<crate::residency::Tier>, encoder: &mut CommandEncoder,
+        (target, revision): (SourceTarget, RasterIdentity), upcoming: Option<&[[u32; 2]]>, now: web_time::Instant) -> Result<(), GpuRasterError> {
+        self.forget(target);
+        self.staged.as_mut().unwrap().restored.push((target, revision));
+        let Some(extra) = upcoming else { return Ok(()) };
+        let Some(saved) = self.history.iter().rev().find(|s| s.target == target && s.revision == revision) else { return Ok(()) };
+        let mut capacity = saved.fields.tiles.clone();
+        if !extra.is_empty() {
+            capacity.extend_from_slice(extra);
+            capacity.sort_unstable();
+            capacity.dedup();
+        }
+        let bytes = if extra.is_empty() { saved.restore_bytes } else {
+            WetLayer::atlas_bytes(saved.fields.extent(), &capacity)
+        };
+        let Ok(room) = tier.admit_unevicted(crate::residency::Class::Refinement, bytes) else { return Ok(()) };
+        let saved = saved.clone();
+        let mut layer = match saved.fields.restore(device, encoder, &capacity) {
+            Ok(layer) => layer,
+            Err(GpuRasterError::StrokeMemory) => { encoder.hold(room); return Ok(()); }
+            Err(error) => return Err(error),
+        };
+        layer.select(saved.state.selection.as_ref().and_then(|clip| clip.buffer.as_ref()));
+        encoder.hold(saved.charge);
+        let offset = self.state.timeline.paper().saturating_sub(saved.paper);
+        self.mark(target, saved.mark);
+        let wet = self.create(target, layer, saved.state, room.charge());
+        wet.paper_offset = offset;
+        wet.captured = Some((revision, wet.state.projection));
+        self.state.timeline.start(now.saturating_duration_since(self.origin).as_nanos() as u64);
+        Ok(())
     }
 
     pub(crate) fn status(&mut self) -> WetStatus {
@@ -1957,8 +2116,12 @@ impl Wet {
         let targets = &self.state.targets;
         self.quiet.retain(|target, _| targets.contains_key(target));
         WetStatus {
-            wet: targets.iter().map(|(&target, wash)| (target, wash.stroke)).collect(), dropped: std::mem::take(&mut self.dropped), quiet,
-            unowned: std::mem::take(&mut self.unowned),
+            wet: targets.iter().map(|(&target, wash)| layer_render::WetLayerStatus {
+                target, stroke: wash.state.stroke,
+                current_capture: wash.captured.filter(|&(_, projection)| !wash.ended && wash.ending.is_none() && projection == wash.state.projection)
+                    .map(|(id, _)| id),
+            }).collect(), dropped: std::mem::take(&mut self.dropped), quiet,
+            unowned: std::mem::take(&mut self.unowned), restores: Some(std::mem::take(&mut self.restored)),
         }
     }
 
@@ -1970,13 +2133,13 @@ impl Wet {
 }
 
 fn observe(wet: &mut WetTarget, sample: Sample, freezes: &mut u64, changes: &mut Vec<Option<f32>>) {
-    let observed = std::mem::replace(&mut wet.observed, sample.steps);
+    let observed = std::mem::replace(&mut wet.state.observed, sample.steps);
     let Some(Some((words, coarse_moving))) = sample.words else {
-        wet.dry_since = None;
-        for written in wet.written.values_mut() { written.peak = None; }
+        wet.state.dry_since = None;
+        for written in wet.state.written.values_mut() { written.peak = None; }
         return;
     };
-    if sample.epoch == wet.epoch && !coarse_moving {
+    if sample.epoch == wet.state.epoch && !coarse_moving {
         wet.layer.set_coarse_moving(false);
     }
     let mut wettest = 0f32;
@@ -1993,7 +2156,7 @@ fn observe(wet: &mut WetTarget, sample: Sample, freezes: &mut u64, changes: &mut
         wettest = wettest.max(water);
         for bit in (0..4).filter(|bit| edges & (1 << bit) != 0) {
             let Some(neighbour) = wet.neighbour(tile, BORDERS[bit]) else { continue };
-            if wet.layer.slot(neighbour).is_none() && !wet.frozen && !wet.ended { wet.requests.insert(neighbour); }
+            if wet.layer.slot(neighbour).is_none() && !wet.frozen && !wet.ended { wet.state.requests.insert(neighbour); }
         }
         let change = f32::from_bits(step_change) + f32::from_bits(carry_change);
         add(slot, change);
@@ -2003,13 +2166,13 @@ fn observe(wet: &mut WetTarget, sample: Sample, freezes: &mut u64, changes: &mut
     }
     for (slot, change) in changes.drain(..).enumerate() {
         let (Some(change), Some((tile, _))) = (change, wet.layer.resident(slot as u32)) else { continue };
-        let written = wet.written.entry(tile).or_default();
+        let written = wet.state.written.entry(tile).or_default();
         written.drift += sample.steps.saturating_sub(observed.max(written.since)) as f32 * change;
         written.peak = Some(change);
     }
-    if wet.frozen || wet.ended || sample.epoch != wet.epoch { return; }
-    if wettest >= SETTLE { wet.dry_since = None; return; }
-    let since = *wet.dry_since.get_or_insert(sample.paper);
+    if wet.frozen || wet.ended || sample.epoch != wet.state.epoch { return; }
+    if wettest >= SETTLE { wet.state.dry_since = None; return; }
+    let since = *wet.state.dry_since.get_or_insert(sample.paper);
     if sample.paper.saturating_sub(since) >= SETTLED_PAPER { freeze(wet, freezes); }
 }
 
@@ -2017,5 +2180,71 @@ fn freeze(wet: &mut WetTarget, freezes: &mut u64) {
     *freezes += 1;
     wet.frozen = true;
     wet.freeze = *freezes;
-    wet.requests.clear();
+    wet.state.requests.clear();
+}
+
+#[cfg(test)]
+mod rewind_tests {
+    use super::*;
+
+    #[test]
+    fn a_rewound_wash_accepts_only_activity_requested_at_its_checkpoint() {
+        let target = SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(0));
+        let mut saved = VecDeque::from([Sample { ticket: 11, session: 3, paper: 24, epoch: 1, steps: 4, taken: 4,
+            slots: Arc::from([]), words: None }]);
+        let mut restored = saved.clone();
+        let activity = |session, ticket| Activity { target, session, ticket, words: Some((Arc::from([2u32]), true)) };
+        for queue in [&mut saved, &mut restored] {
+            assert!(activity(3, 12).requested(queue).is_none());
+            assert!(activity(4, 11).requested(queue).is_none());
+            let completed = activity(3, 11);
+            let sample = completed.requested(queue).unwrap();
+            sample.words = Some(completed.words);
+            assert_eq!(queue[0].words.as_ref().unwrap().as_ref().unwrap().0.as_ref(), [2]);
+        }
+    }
+    #[test]
+    fn sixty_four_tiles_with_shared_bases_fit_the_rewind_copy_budget() {
+        let r = crate::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let tier = Arc::new(crate::residency::Tier::default());
+        tier.set_limit(1024 * 1024 * 1024, 0);
+        let mut wet = Wet::default();
+        let target = SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(0));
+        let tiles: Vec<[u32; 2]> = (0..8).flat_map(|y| (0..8).map(move |x| [x, y])).collect();
+        let extent = [8 * TILE_PIXELS; 2];
+        let paper = wet.flat_paper(&r.device, &r.queue);
+        let mut layer = WetLayer::new_for_tiles(&r.device, super::super::pipelines(&r).clone(), paper, super::super::Grain::FLAT, extent, &tiles).unwrap();
+        let mut encoder = CommandEncoder::new(&r.device, &Default::default());
+        assert_eq!(layer.allocate_batch(&mut encoder, &tiles), Some(true));
+        assert_eq!(layer.tile_count(), 64);
+        let copy_bytes = super::super::history::Fields::bytes(&layer);
+        let base_bytes = tiles.len() as u64 * PAGE_BYTES;
+        assert!(copy_bytes < WET_HISTORY_BYTES && copy_bytes + base_bytes > WET_HISTORY_BYTES);
+        let charge = tier.charge(layer.bytes());
+        let context = Context { paper: None, selection: None, alpha_locked: false };
+        wet.begin();
+        let wash = wet.create(target, layer, WashState::new(context, false), charge);
+        for &tile in &tiles {
+            let page = crate::test_support::page_texture(&r, wgpu::TextureFormat::Rgba32Float);
+            wash.state.bases.insert(tile, Some(WetBase { view: page.create_view(&Default::default()), charge: Arc::new(tier.charge(PAGE_BYTES)) }));
+        }
+        wash.state.stroke = StrokeId(1);
+        let revision = RasterRevision::pending().identity();
+        let before = tier.used();
+        wet.remember_history(target, revision, true, &tier, &mut encoder);
+        assert_eq!(wet.staged.as_ref().unwrap().saved.len(), 1, "a 64-tile copy is {copy_bytes} bytes; its {base_bytes} bytes of live bases are shared, not copied");
+        assert_eq!(tier.used() - before, copy_bytes, "charge only the new checkpoint buffer");
+        encoder.submit(&r.queue).unwrap();
+        crate::test_support::complete_device(&r.device);
+        wet.accept(&tier, &r.queue);
+        assert!(wet.restore_input(target, revision, extent).is_some(), "the 64-tile checkpoint remains available");
+        wet.begin();
+        let mut restore = CommandEncoder::new(&r.device, &Default::default());
+        wet.rewind(&r.device, &tier, &mut restore, (target, revision), Some(&[]), web_time::Instant::now()).unwrap();
+        restore.submit(&r.queue).unwrap();
+        crate::test_support::complete_device(&r.device);
+        wet.accept(&tier, &r.queue);
+        assert_eq!(wet.target(target).map(|wash| wash.layer.tile_count()), Some(64), "rewind restores all saved tiles");
+    }
+
 }

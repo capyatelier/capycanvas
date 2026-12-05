@@ -41,7 +41,10 @@ impl Timeline {
     pub(crate) fn seal(&self) -> Option<u64> { self.boundary(0) }
     #[cfg(test)]
     pub(crate) fn next_due(&self) -> Option<u64> { self.boundary(1) }
-    pub(crate) fn tick(&self) -> Tick { Tick { grow: self.paper >= self.growth } }
+    pub(crate) fn tick(&self, offset: u64) -> Tick {
+        let until_growth = self.growth.saturating_sub(self.paper);
+        Tick { grow: (until_growth + offset % GROWTH_UNITS).is_multiple_of(GROWTH_UNITS) }
+    }
     #[cfg(test)]
     pub(crate) fn due(&mut self, present_ns: u64) -> u64 {
         self.due_paced(present_ns, 0, MAX_STEPS_PER_FRAME, 1)
@@ -84,5 +87,31 @@ impl Timeline {
         if let Some((_, count)) = self.anchor.as_mut() { *count += 1; }
         if self.paper >= self.growth { self.growth += GROWTH_UNITS; }
         self.paper += STEP_UNITS;
+    }
+}
+
+#[cfg(test)]
+mod rewind_tests {
+    use super::*;
+
+    #[test]
+    fn rewinding_one_wash_keeps_each_wash_on_its_own_growth_tick() {
+        for phase in 0..4 {
+            for delay in 1..=8 {
+                let mut clock = Timeline::default();
+                for _ in 0..phase { clock.advance(); }
+                let mut original = clock;
+                for _ in 0..delay { clock.advance(); }
+                let offset = clock.paper() - original.paper();
+                let mut other = clock;
+                for _ in 0..12 {
+                    assert_eq!(clock.tick(offset), original.tick(0));
+                    assert_eq!(clock.tick(0), other.tick(0));
+                    clock.advance();
+                    original.advance();
+                    other.advance();
+                }
+            }
+        }
     }
 }

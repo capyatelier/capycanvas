@@ -1,5 +1,5 @@
 use super::*;
-use layer_core::{authored::ArtworkCapture, raster::RasterRevision, Selection};
+use layer_core::{authored::ArtworkCapture, raster::RasterRevision};
 use std::collections::{BTreeMap, BTreeSet};
 
 const DISPLAY_RATES: [u32; 5] = [30, 45, 60, 90, 120];
@@ -23,17 +23,7 @@ impl fmt::Display for WetCaptureError {
     }
 }
 
-#[derive(Clone, PartialEq)]
-struct WashContext {
-    paper: Option<layer_core::paper::PaperBinding>,
-    selection: Option<Arc<Selection>>,
-    alpha_locked: bool,
-}
-impl WashContext {
-    fn of(style: &DabStyle) -> Self {
-        Self { paper: style.paper.clone(), selection: style.selection.clone(), alpha_locked: style.alpha_locked }
-    }
-}
+use layer_render::WetContext as WashContext;
 
 #[derive(Clone)]
 enum Ending {
@@ -74,10 +64,15 @@ struct Display { presented: Option<u64>, intervals: std::collections::VecDeque<u
 pub(super) struct WetTargets {
     sent: BTreeMap<SourceTarget, Vec<StrokeId>>,
     contexts: BTreeMap<SourceTarget, WashContext>,
-    reported: BTreeSet<SourceTarget>,
+    reported: BTreeMap<SourceTarget, Option<layer_core::raster::RasterIdentity>>,
     ended: BTreeSet<SourceTarget>,
     handoffs: BTreeSet<SourceTarget>,
     navigation: Vec<(SourceTarget, RasterRevision)>,
+    pen_down: Option<PenDown>,
+    latest_up: Option<(SourceTarget, layer_core::raster::RasterIdentity)>,
+    rewind_capable: bool,
+    painted: BTreeSet<SourceTarget>,
+    restoring: BTreeMap<SourceTarget, layer_core::raster::RasterIdentity>,
     freezes: BTreeMap<SourceTarget, u64>,
     refusals: Vec<SourceTarget>,
     refresh: Option<WetRefresh>,
@@ -90,6 +85,13 @@ pub(super) struct WetTargets {
     display: Display,
 }
 
+struct PenDown {
+    contact: (u64, u64),
+    target: SourceTarget,
+    revision: layer_core::raster::RasterIdentity,
+    submitted: bool,
+}
+
 struct WetRefresh {
     roots: Vec<(SourceTarget, RasterRevision, bool)>,
     waiters: Vec<Waiter>,
@@ -98,8 +100,39 @@ struct WetRefresh {
 }
 
 impl WetTargets {
+    pub(super) fn expect_restore(&mut self, target: SourceTarget, revision: layer_core::raster::RasterIdentity) {
+        if self.rewind_capable && self.painted.contains(&target) { self.restoring.insert(target, revision); }
+    }
+    pub(super) fn awaits_restore(&self, target: SourceTarget, revision: layer_core::raster::RasterIdentity) -> bool {
+        self.restoring.get(&target) == Some(&revision)
+    }
+    pub(super) fn acknowledge(&mut self, restore: layer_render::WetRestore) {
+        let layer_render::WetRestore { target, revision, wash } = restore;
+        if !self.awaits_restore(target, revision) { return; }
+        self.restoring.remove(&target);
+        self.freezes.remove(&target);
+        if wash.is_err() {
+            let refused = self.waiting.extract_if(.., |waiter| waiter.boundary.as_ref().is_some_and(|b| b.targets.contains(&target)));
+            self.completed.extend(refused.map(|waiter| (waiter.capture, Err(WetCaptureError::Failed("Could not restore the wet paint".into())))));
+        }
+        if let Ok(Some((stroke, context))) = wash {
+            self.ended.remove(&target);
+            self.sent.insert(target, vec![stroke]);
+            self.contexts.insert(target, context);
+        } else {
+            self.ended.insert(target);
+            self.sent.remove(&target);
+            self.contexts.remove(&target);
+        }
+    }
+    pub(super) fn capture_receipt(&mut self, packet: layer_render::FramePacket<'_>, publication: Option<&RasterRevision>) {
+        self.latest_up = publication.filter(|_| packet.commit_rasters).and_then(|publication| {
+            packet.dab_batches.iter().rev().find(|batch| batch.stroke_end && batch.style.execution == BrushExecution::Watercolor
+                && packet.scene.raster(batch.target) == Some(publication)).map(|batch| (batch.target, publication.identity()))
+        });
+    }
     pub(super) fn unsubmitted(&self) -> bool {
-        self.refresh.as_ref().is_some_and(|refresh| !refresh.submitted)
+        self.refresh.as_ref().is_some_and(|refresh| !refresh.submitted) || self.pen_down.as_ref().is_some_and(|down| !down.submitted)
     }
     pub(super) fn flowing(&self) -> bool {
         self.targets().iter().any(|target| !self.freezes.contains_key(target))
@@ -107,10 +140,15 @@ impl WetTargets {
     pub(super) fn demand(&self) -> Option<layer_render::FrameDemand> {
         (self.refresh.is_some() || !self.waiting.is_empty() || !self.handoffs.is_empty()).then_some(layer_render::FrameDemand::Work)
     }
-    pub(super) fn in_flight(&self) -> bool {
-        self.refresh.is_some()
+    fn history_waits_for_root(&self, root: &RasterRevision) -> bool {
+        if self.rewind_capable { root.try_data().is_none() } else { !root.host_backed() }
+    }
+    pub(super) fn history_waits_for_refresh(&self) -> bool {
+        self.refresh.as_ref().is_some_and(|refresh| !refresh.submitted || !refresh.waiters.is_empty()
+            || refresh.roots.iter().any(|(_, root, ending)| !ending || self.history_waits_for_root(root)))
     }
     pub(super) fn submitted(&mut self, batches: &[DabBatch], commit: bool, active: Option<StrokeId>) -> bool {
+        if commit && let Some(down) = &mut self.pen_down { down.submitted = true; }
         if commit && let Some(refresh) = self.refresh.as_mut().filter(|refresh| !refresh.submitted) {
             refresh.submitted = true;
             let handed = refresh.waiters.extract_if(.., |waiter| refresh.error.is_none() && waiter.snapshot.is_none() && matches!(waiter.ending, Ending::Only(_)));
@@ -126,6 +164,7 @@ impl WetTargets {
         }
         let mut wet_active = false;
         for batch in batches.iter().filter(|batch| wet_batch(batch)) {
+            self.painted.insert(batch.target);
             let strokes = self.sent.entry(batch.target).or_default();
             if strokes.last() != Some(&batch.stroke_id) { strokes.push(batch.stroke_id); }
             self.contexts.insert(batch.target, WashContext::of(&batch.style));
@@ -142,13 +181,13 @@ impl WetTargets {
         self.sent.retain(|_, strokes| !strokes.is_empty());
     }
     fn targets(&self) -> BTreeSet<SourceTarget> {
-        self.sent.keys().copied().chain(self.reported.iter().copied().filter(|target| !self.ended.contains(target))).collect()
+        self.restoring.keys().chain(self.sent.keys()).copied().chain(self.reported.keys().copied().filter(|target| !self.ended.contains(target))).collect()
     }
     fn refreshing(&self, target: SourceTarget) -> bool {
         self.refresh.as_ref().is_some_and(|refresh| refresh.roots.iter().any(|(refreshed, _, _)| *refreshed == target))
     }
     fn holds(&self, target: SourceTarget) -> bool {
-        self.refresh.as_ref().is_some_and(|refresh| !refresh.submitted && refresh.roots.iter().any(|(refreshed, _, _)| *refreshed == target))
+        self.restoring.contains_key(&target) || self.refresh.as_ref().is_some_and(|refresh| !refresh.submitted && refresh.roots.iter().any(|(refreshed, _, _)| *refreshed == target))
             || self.waiting.iter().any(|waiter| waiter.boundary.as_ref().is_some_and(|boundary| boundary.targets.contains(&target)))
     }
 }
@@ -196,6 +235,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     pub fn wet_washes(&self) -> Vec<(SourceTarget, Option<StrokeId>)> {
         self.wet.targets().into_iter().map(|target| (target, self.wet.sent.get(&target).and_then(|strokes| strokes.first().copied()))).collect()
+    }
+
+    pub fn history_waits_for_wet(&self) -> bool {
+        self.wet.history_waits_for_refresh() || !self.wet.waiting.is_empty()
     }
 
     pub fn wet_refresh_pending(&self) -> bool {
@@ -249,11 +292,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     pub fn refresh_flowing_wet(&mut self, interval: std::time::Duration) -> Result<(), DocumentError> {
         if self.wet.held || self.wet_refresh_pending() || self.stamp_journal.has_unpublished() || self.wet.changed_at.is_some_and(|at| at.elapsed() < interval) { return Ok(()); }
-        let targets: Vec<_> = self.wet.reported.iter().copied().filter(|target| !self.wet.ended.contains(target) && self.wet_ready(*target)).map(|target| (target, false)).collect();
+        let targets: Vec<_> = self.wet.reported.keys().copied().filter(|target| !self.wet.ended.contains(target) && self.wet_ready(*target)).map(|target| (target, false)).collect();
         self.issue_wet_refresh(targets, Vec::new())
     }
 
     pub fn settle_wet(&mut self) -> Result<(), DocumentError> {
+        self.editor.settle_refreshes()?;
         self.settle_wet_refresh()?;
         self.advance_wet()
     }
@@ -271,7 +315,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.wet.navigation.clear();
             return Err(error);
         }
-        if self.wet.navigation.iter().any(|(_, root)| !root.host_backed()) { return Err(DocumentError::InvalidLayerOperation(BUSY)); }
+        if self.wet.navigation.iter().any(|(_, root)| self.wet.history_waits_for_root(root)) { return Err(DocumentError::InvalidLayerOperation(BUSY)); }
         self.wet.navigation.clear();
         let targets = self.history_handoff(redo);
         if targets.is_empty() { return Ok(()); }
@@ -297,6 +341,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub(super) fn wet_input_consumed(&mut self) {
+        self.wet.pen_down = None;
         for waiter in &mut self.wet.waiting { waiter.input = waiter.input.saturating_sub(1); }
         self.reach_wet_boundaries();
     }
@@ -315,6 +360,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             };
             self.wet.completed.insert(waiter.capture, result);
         }
+        self.wet.restoring.clear();
+        self.wet.painted.clear();
+        self.wet.rewind_capable = false;
+        self.wet.latest_up = None;
+        self.wet.pen_down = None;
         let WetTargets { sent, contexts, reported, ended, handoffs, freezes, .. } = &mut self.wet;
         sent.clear();
         contexts.clear();
@@ -341,8 +391,36 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub(super) fn contact_waits_for_refresh(&mut self, event: &PenEvent) -> Result<bool, DocumentError> {
         if event.phase != PenPhase::Down || event.flags.contains(SampleFlags::CORRECTION) || self.active_stroke.is_some() { return Ok(false); }
         let Some((target, context)) = self.contact_wash(event) else { return Ok(false) };
+        let compatible = context.is_some_and(|context| self.wet.contexts.get(&target) == Some(&context));
+        if compatible && self.wet.targets().contains(&target) {
+            let contact = (event.device_id, event.sequence);
+            let current = self.document().target_raster(target).unwrap().identity();
+            if let Some(down) = &self.wet.pen_down
+                && down.contact == contact && down.target == target && down.revision == current
+            {
+                return Ok(!down.submitted || self.wet.holds(target));
+            }
+            if self.wet.holds(target) {
+                if self.wet.refresh.as_ref().is_some_and(|refresh| !refresh.submitted && refresh.roots.iter()
+                    .any(|(id, root, end)| *id == target && !end && root.identity() == current)) {
+                    self.editor.keep_wash_predecessor(target, current);
+                    self.wet.pen_down = Some(PenDown { contact, target, revision: current, submitted: false });
+                }
+                return Ok(true);
+            }
+            if self.wet.latest_up == Some((target, current)) || (self.wet.reported.get(&target) == Some(&Some(current))
+                && self.document().target_raster(target).is_some_and(|root| root.try_data().is_some_and(|data| data.is_ok()))) {
+                self.editor.keep_wash_predecessor(target, current);
+                return Ok(false);
+            }
+            let revision = RasterRevision::pending();
+            let identity = revision.identity();
+            self.editor.refresh_submitted_wash(target, current, revision)?;
+            self.wet.pen_down = Some(PenDown { contact, target, revision: identity, submitted: false });
+            return Ok(true);
+        }
         if self.wet.holds(target) { return Ok(true); }
-        if !self.wet.targets().contains(&target) || context.is_some_and(|context| self.wet.contexts.get(&target) == Some(&context)) { return Ok(false); }
+        if !self.wet.targets().contains(&target) { return Ok(false); }
         self.wet.handoffs.insert(target);
         self.advance_wet()?;
         Ok(true)
@@ -351,6 +429,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub(super) fn active_restore(&mut self) {
         if let Some(active) = self.active_stroke.as_ref().filter(|active| active.wet_submitted) {
             self.restore_rasters.retain(|(target, _)| *target != active.target);
+            self.wet.expect_restore(active.target, active.before.identity());
             self.restore_rasters.push((active.target, active.before.clone()));
         }
     }
@@ -382,9 +461,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub(super) fn display_rate(&self) -> Option<u32> { self.wet.display.hertz }
 
     pub(super) fn poll_wet(&mut self) -> Result<(), DocumentError> {
-        let layer_render::WetStatus { wet, dropped, quiet, unowned } = self.backend.wet_status();
+        let layer_render::WetStatus { wet, dropped, quiet, unowned, restores } = self.backend.wet_status();
         let WetTargets { sent, contexts, reported, ended, .. } = &mut self.wet;
-        *reported = wet.into_iter().map(|(target, _)| target).collect();
+        *reported = wet.into_iter().map(|w| (w.target, w.current_capture)).collect();
         for (target, stroke) in dropped {
             ended.remove(&target);
             if let Some(strokes) = sent.get_mut(&target) { strokes.retain(|sent| *sent > stroke); }
@@ -393,6 +472,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         ended.retain(|target| document.target_raster(*target).is_some());
         sent.retain(|target, strokes| !strokes.is_empty() && document.target_raster(*target).is_some());
         contexts.retain(|target, _| sent.contains_key(target));
+        self.wet.rewind_capable = restores.is_some();
+        for restore in restores.into_iter().flatten() { self.wet.acknowledge(restore); }
         let wet = self.wet.targets();
         for (target, freeze) in quiet.into_iter().filter(|(target, _)| wet.contains(target)) {
             let newest = self.wet.freezes.entry(target).or_insert(freeze);
@@ -490,6 +571,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn wet_ready(&self, target: SourceTarget) -> bool {
         matches!(target, SourceTarget::Paint(_))
             && self.document().target_raster(target).is_some_and(|root| root.host_backed())
+            && !self.wet.restoring.contains_key(&target)
+            && self.wet.pen_down.as_ref().is_none_or(|down| down.target != target)
             && self.active_stroke.as_ref().is_none_or(|active| active.target != target)
             && !self.batches.iter().any(|batch| batch.target == target)
             && !self.restore_rasters.iter().any(|(restored, _)| *restored == target)
@@ -504,7 +587,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let mut targets = BTreeMap::new();
         for waiter in std::mem::take(&mut self.wet.waiting) {
             let Some(boundary) = &waiter.boundary else { self.wet.waiting.push(waiter); continue };
-            let live: Vec<_> = boundary.targets.iter().copied().filter(|target| self.document().target_raster(*target).is_some()).collect();
+            let live: Vec<_> = boundary.targets.intersection(&wet).copied().filter(|target| self.document().target_raster(*target).is_some()).collect();
             if let Some(cause) = failure(live.iter().filter_map(|target| self.document().target_raster(*target))) {
                 self.wet.completed.insert(waiter.capture, Err(cause));
             } else if live.is_empty() {
@@ -537,7 +620,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let expected = self.document().target_raster(target).unwrap().identity();
             let revision = RasterRevision::pending();
             if let Err(cause) = self.editor.refresh_raster(target, expected, revision.clone()) { error = Some(cause.to_string()); break; }
-            if end { self.backend.end_wash(target, revision.identity()); }
+            if end {
+                if self.wet.rewind_capable { self.editor.keep_wash_predecessor(target, revision.identity()); }
+                self.backend.end_wash(target, revision.identity());
+            }
             roots.push((target, revision, end));
         }
         if roots.is_empty() {

@@ -763,7 +763,9 @@ impl CoarseState {
         self.groups.clear();
     }
 
-    #[cfg(test)]
+    pub(super) fn tile_count(&self) -> usize { self.tiles.len() }
+    pub(super) fn slot_order(&self) -> Vec<[u32; 2]> { self.occupants.iter().flatten().copied().collect() }
+
     pub(crate) fn u_texture(&self) -> &wgpu::Texture {
         &self.atlas.u[self.u_parity].texture
     }
@@ -783,7 +785,6 @@ impl CoarseState {
         &self.atlas.q[0].texture
     }
 
-    #[cfg(test)]
     pub(crate) fn tile_slot(&self, ctile: [u32; 2]) -> Option<u32> {
         self.tiles.get(&ctile).copied()
     }
@@ -1171,7 +1172,7 @@ impl CoarseState {
         Some(())
     }
 
-    fn allocate_coarse_tile(
+    pub(super) fn allocate_coarse_tile(
         &mut self,
         device: &PipelineDevice,
         encoder: &mut CommandEncoder,

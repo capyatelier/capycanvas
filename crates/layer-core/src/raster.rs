@@ -1075,6 +1075,31 @@ mod tests {
         assert!(!editor.can_redo(), "ordinary failed-root handling drops the Redo step that held it");
     }
     #[test]
+    fn a_failed_pen_down_capture_keeps_both_strokes_in_history() {
+        use crate::{Document, Edit, Editor};
+        for failed_stroke in [false, true] {
+            let mut editor = Editor::new(Document::new(crate::authored::PortableId::random(), 256, 256, crate::DocumentNames { paint: "Ink".into(), paper: "Paper".into() }));
+            let target = editor.document().working.target.unwrap();
+            let prior = RasterRevision::backed(RasterData::default());
+            editor.perform(Edit::SetRaster { target, revision: prior.clone() }).unwrap();
+            let checkpoint = editor.checkpoint();
+            let saved = RasterRevision::pending();
+            editor.refresh_raster(target, prior.identity(), saved.clone()).unwrap();
+            let boundary = RasterRevision::pending();
+            editor.refresh_submitted_wash(target, saved.identity(), boundary.clone()).unwrap();
+            let next = RasterRevision::pending();
+            editor.perform(Edit::SetRaster { target, revision: next.clone() }).unwrap();
+            boundary.publish(Err("capture refused".into())).unwrap();
+            editor.settle_refreshes().unwrap();
+            saved.publish(Err("save capture refused".into())).unwrap();
+            next.publish(if failed_stroke { Err("stroke refused".into()) } else { Ok(RasterData::default()) }).unwrap();
+            assert_eq!(editor.recover_failed_rasters().unwrap(), usize::from(failed_stroke));
+            if !failed_stroke { assert!(editor.undo().unwrap()); }
+            assert_eq!((editor.checkpoint(), editor.document().target_raster(target)), (checkpoint, Some(&prior)));
+            assert!(editor.undo().unwrap());
+        }
+    }
+    #[test]
     fn a_refresh_needs_a_backed_predecessor_and_history_shares_its_held_tiles() {
         use crate::{Document, Edit, Editor, RecordChange};
         let mut editor = Editor::new(Document::new(crate::authored::PortableId::random(), 512, 512, crate::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() }));

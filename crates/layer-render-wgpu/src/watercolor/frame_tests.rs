@@ -625,10 +625,10 @@ fn a_nonfinal_slice_injects_but_leaves_steps_and_the_capture_to_the_final_slice(
     std::thread::sleep(Duration::from_millis(40));
     paint_mut(&mut layer).raster = RasterRevision::pending();
     let root = paint(&layer).raster.clone();
-    let projection = r.wet.target(target).unwrap().projection;
+    let projection = r.wet.target(target).unwrap().state.projection;
     submit_ready(&mut r, FramePacket { commit_rasters: false, composite_all: false, ..packet(layer.scene(), EXTENT) }).unwrap();
     assert!(!r.wet.flushed(target, &root), "a nonfinal slice flushes nothing");
-    assert_eq!(r.wet.target(target).unwrap().projection, projection, "a nonfinal slice runs no step");
+    assert_eq!(r.wet.target(target).unwrap().state.projection, projection, "a nonfinal slice runs no step");
     idle(&mut r, &layer);
     assert!(r.wet.flushed(target, &root) && stale(&r, target) == 0, "the final slice flushes the wash");
 }
@@ -647,11 +647,11 @@ fn a_settlement_continuation_does_no_wet_work() {
     let frame = FramePacket { dabs: &[contact], dab_batches: std::slice::from_ref(&stroke), ..packet(layer.scene(), EXTENT) };
     let plan = r.plan_wet(frame, true);
     assert!(plan.ops.is_empty() && plan.writes.is_empty() && plan.outputs.is_empty(), "a continuation plans no injection, step or flush");
-    let (projection, written) = (r.wet.target(target).unwrap().projection, r.wet.writes());
+    let (projection, written) = (r.wet.target(target).unwrap().state.projection, r.wet.writes());
     r.wet_plan = plan;
     r.submit_frame(frame, None, true, Instant::now()).unwrap();
     let wet = r.wet.target(target).unwrap();
-    assert!(wet.projection == projection && r.wet.watermark(target).is_some_and(|mark| mark.accepted == 1) && r.wet.writes() == written && !r.wet.flushed(target, &root),
+    assert!(wet.state.projection == projection && r.wet.watermark(target).is_some_and(|mark| mark.accepted == 1) && r.wet.writes() == written && !r.wet.flushed(target, &root),
         "a continuation leaves the wash and the layer as the producing frame fixed them");
 }
 
@@ -893,7 +893,7 @@ fn a_replay_with_nothing_new_neither_disowns_a_newer_wash_nor_closes_an_ended_on
     let replay = stroke_of(&layer, locked, 2, &new);
     assert_eq!(planned(&r, &replay, new), 0, "a replay of the ended stroke leaves it awaiting its capture");
     submit_ready(&mut r, FramePacket { dabs: &[new], dab_batches: std::slice::from_ref(&replay), ..packet(layer.scene(), EXTENT) }).unwrap();
-    assert!(r.wet.target(target).is_some_and(|wet| wet.ended && wet.stroke == StrokeId(2)) && r.wet_status().unowned.is_empty(), "the ended wash is kept");
+    assert!(r.wet.target(target).is_some_and(|wet| wet.ended && wet.state.stroke == StrokeId(2)) && r.wet_status().unowned.is_empty(), "the ended wash is kept");
 }
 
 #[test]
@@ -918,7 +918,7 @@ fn discarded_frames_leave_the_wash_its_writes_and_its_capture_as_they_were() {
     idle(&mut r, &layer);
     assert!(!r.test.discard_frame, "the stepping frame was dropped");
     let after = r.wet.target(target).unwrap();
-    assert!(after.projection == before.projection && after.written == before.written, "a dropped step leaves the projection and its writes as they were");
+    assert!(after.state.projection == before.state.projection && after.state.written == before.state.written, "a dropped step leaves the projection and its writes as they were");
 
     paint_mut(&mut layer).raster = RasterRevision::pending();
     let root = paint(&layer).raster.clone();
@@ -980,7 +980,7 @@ fn a_frozen_wash_reports_quiet_and_drops_after_its_capture_and_a_thawed_one_is_k
     let mut layer = paint_document(EXTENT, "settling wash");
     draw(&mut r, &mut layer, drying(), 1, blue([200., 200.], 60.), false);
     let target = target(&layer);
-    assert_eq!(r.wet_status().wet, vec![(target, StrokeId(1))], "the wash reports its newest stroke");
+    assert_eq!(r.wet_status().wet.iter().map(|wash| (wash.target, wash.stroke)).collect::<Vec<_>>(), vec![(target, StrokeId(1))], "the wash reports its newest stroke");
     until(&mut r, &layer, "the wash freezes, catches up and stops asking for frames", |r| frozen(r, target) && !r.outstanding_terms().iter().any(|(term, _)| *term == "watercolor"));
     let status = r.wet_status();
     let [(quiet, generation)] = status.quiet[..] else { panic!("one quiet report: {:?}", status.quiet) };
@@ -1020,7 +1020,7 @@ fn a_wash_freezes_twenty_paper_seconds_after_its_last_dab() {
     std::thread::sleep(Duration::from_millis(20));
     idle(&mut r, &layer);
     assert!(!frozen(&r, target), "a fresh wash flows");
-    let inked = r.wet.target(target).unwrap().inked;
+    let inked = r.wet.target(target).unwrap().state.inked;
     let paper = r.wet.timeline_mut().paper();
     r.wet.timeline_mut().age(inked + 20 * 360 - paper - 1);
     assert!(!frozen(&r, target));
@@ -1101,7 +1101,7 @@ fn a_transform_prepared_over_a_live_wash_is_not_adopted_before_the_wash_hands_of
     r.set_transform_preview(Some(&preview)).unwrap();
     idle(&mut r, &layer);
     let wet = r.wet.target_mut(target).unwrap();
-    (wet.ended, wet.projection) = (false, wet.projection + 1);
+    (wet.ended, wet.state.projection) = (false, wet.state.projection + 1);
     assert!(stale(&r, target) > 0, "the wash has stepped past its last write");
     let transform = layer_core::RasterOperation { placement: layer_core::Affine::IDENTITY, coverage: layer_core::CoverageSnapshot::reveal_all(layer.artwork.coverage.next_handle(), EXTENT, [0; 2]),
         kind: layer_core::RasterOperationKind::Transform(preview.transform.clone()) };
@@ -1632,7 +1632,7 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
     let wet = tight.wet.target(target).unwrap();
     assert_eq!(wet.layer.resident.bytes() + wet.layer.growing.list.bytes() + wet.layer.inject_list.bytes(), dispatch_lists);
     assert_eq!(wet.layer.bytes(), super::WetLayer::atlas_bytes(single, &[[0, 0]]));
-    assert_eq!(wet.charge.bytes(), wet.bytes());
+    assert_eq!(wet.charge.bytes(), wet.layer.bytes());
     assert!(wet.charge.bytes() >= super::WetLayer::atlas_bytes(single, &[[0, 0]]));
     assert_eq!(wet.layer.growth_bytes(&[[1, 0]]), 0);
     let carry_bytes = |rows: u32| {
@@ -1670,7 +1670,7 @@ fn stationary_painted_neighbour_matches_forced_bake_after_border_strip_update() 
         let out = crate::test_support::page_texture(r, wgpu::TextureFormat::Rgba32Float);
         let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
         let mut uploads = crate::Uploads::new(&r.device, 4096);
-        let base = r.wet.target(target).unwrap().bases.get(&tile).and_then(Option::as_ref);
+        let base = r.wet.target(target).unwrap().state.bases.get(&tile).and_then(Option::as_ref).map(|base| &base.view);
         probe.bake(&mut encoder, &mut uploads, tile, base, &out.create_view(&Default::default()), super::Finish::default()).unwrap();
         uploads.finish(&encoder);
         encoder.submit(&r.queue);
@@ -2165,7 +2165,7 @@ fn cold_wet_admission_charges_large_document_coarse_grids_and_multi_row_peak() {
     );
     let cold_wet = cold.wet.target(target(&layer)).unwrap();
     assert_eq!(cold_wet.layer.bytes(), super::WetLayer::atlas_bytes(huge, &[[0, 0]]));
-    assert_eq!(cold_wet.charge.bytes(), cold_wet.bytes());
+    assert_eq!(cold_wet.charge.bytes(), cold_wet.layer.bytes());
 
     let multi_extent = [8192u32, 8192];
     let spaced: Vec<[u32; 2]> = (0..5u32).flat_map(|y| (0..5u32).map(move |x| [x * 6, y * 6])).collect();
@@ -2211,7 +2211,7 @@ fn cold_wet_admission_charges_large_document_coarse_grids_and_multi_row_peak() {
     submit_ready(&mut r, grow_frame).unwrap();
     let grown = r.wet.target(multi_target).unwrap();
     assert_eq!(grown.layer.tiles().count(), spaced.len());
-    assert_eq!(grown.charge.bytes(), grown.bytes());
+    assert_eq!(grown.charge.bytes(), grown.layer.bytes());
 }
 
 #[test]
@@ -2445,7 +2445,7 @@ fn warm_aba_zero_tick_admission_resizes_coarse_atlas_once_in_order() {
     assert_eq!(grown.layer.steps(), full_steps_before, "full submission must remain a zero-tick frame");
     assert_eq!(grown.layer.coarse_atlas_rows(), 4);
     assert_eq!(grown.layer.tiles().count(), 12);
-    assert_eq!(grown.charge.bytes(), grown.bytes());
+    assert_eq!(grown.charge.bytes(), grown.layer.bytes());
 }
 
 fn drain_gpu(r: &mut WgpuRasterizer, scene: layer_core::SceneView<'_>, extent: [u32; 2]) {
@@ -2598,14 +2598,14 @@ fn per_tile_cost_model_demotes_only_at_down_and_recovers_on_smaller_wash() {
         r.wet.stepped_tiles(30_000_000, true, 1);
         r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick + 30_000_000), 1);
     }
-    assert!(r.wet.target(t1).unwrap().momentum, "heavy ticks never demote mid-stroke");
+    assert!(r.wet.target(t1).unwrap().state.momentum, "heavy ticks never demote mid-stroke");
     assert_eq!(r.wet.tick_interval(), 3, "budgeted tick schedule spaces heavy full ticks during the stroke");
 
     let t0 = web_time::Instant::now() + Duration::from_secs(10);
     let d2 = blue([128., 128.], 24.);
     let s2 = DabBatch { stroke_id: StrokeId(2), style: style.clone(), damage: d2.bounds(), ..batch(t1) };
     submit_wet_at(&mut r, FramePacket { dabs: &[d2], dab_batches: &[s2], ..packet(layer.scene(), extent) }, t0);
-    assert!(!r.wet.target(t1).unwrap().momentum, "over-budget full cost demotes at accepted Down");
+    assert!(!r.wet.target(t1).unwrap().state.momentum, "over-budget full cost demotes at accepted Down");
 
     for _ in 0..16 {
         r.wet.stepped_tiles(2_000_000, false, 1);
@@ -2614,14 +2614,14 @@ fn per_tile_cost_model_demotes_only_at_down_and_recovers_on_smaller_wash() {
     let d3 = blue([144., 128.], 24.);
     let s3 = DabBatch { stroke_id: StrokeId(3), style: style.clone(), damage: d3.bounds(), ..batch(t1) };
     submit_wet_at(&mut r, FramePacket { dabs: &[d3], dab_batches: &[s3], ..packet(layer.scene(), extent) }, t0 + Duration::from_millis(17));
-    assert!(!r.wet.target(t1).unwrap().momentum, "cheap 2 ms lattice ticks on the same 30 ms full footprint must never promote");
+    assert!(!r.wet.target(t1).unwrap().state.momentum, "cheap 2 ms lattice ticks on the same 30 ms full footprint must never promote");
 
     for _ in 0..16 {
         r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
     }
     let s4 = DabBatch { stroke_id: StrokeId(4), style: style.clone(), damage: d3.bounds(), ..batch(t1) };
     submit_wet_at(&mut r, FramePacket { dabs: &[d3], dab_batches: &[s4], ..packet(layer.scene(), extent) }, t0 + Duration::from_millis(34));
-    assert!(!r.wet.target(t1).unwrap().momentum, "idle zero-tick frames alone must never promote");
+    assert!(!r.wet.target(t1).unwrap().state.momentum, "idle zero-tick frames alone must never promote");
 
     let mut small = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let layer2 = paint_document(extent, "small wash after large");
@@ -2636,7 +2636,7 @@ fn per_tile_cost_model_demotes_only_at_down_and_recovers_on_smaller_wash() {
     let b_small = DabBatch { stroke_id: StrokeId(1), style: style.clone(), damage: d1.bounds(), ..batch(t2) };
     submit_ready(&mut small, FramePacket { dabs: &[d1], dab_batches: &[b_small], ..packet(layer2.scene(), extent) }).unwrap();
     drain_gpu(&mut small, layer2.scene(), extent);
-    assert!(small.wet.target(t2).unwrap().momentum, "1-tile wash after 100-tile 20 ms wash predicts 0.2 ms and keeps full mode");
+    assert!(small.wet.target(t2).unwrap().state.momentum, "1-tile wash after 100-tile 20 ms wash predicts 0.2 ms and keeps full mode");
 
     let mut promo = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let layer3 = paint_document(extent, "30hz promote");
@@ -2651,13 +2651,13 @@ fn per_tile_cost_model_demotes_only_at_down_and_recovers_on_smaller_wash() {
     }
     let s_demote = DabBatch { stroke_id: StrokeId(2), style: style.clone(), damage: d2.bounds(), ..batch(t3) };
     submit_wet_at(&mut promo, FramePacket { dabs: &[d2], dab_batches: &[s_demote], ..packet(layer3.scene(), extent) }, t0);
-    assert!(!promo.wet.target(t3).unwrap().momentum);
+    assert!(!promo.wet.target(t3).unwrap().state.momentum);
 
     promo.wet.set_display_rate(30);
-    assert!(!promo.wet.target(t3).unwrap().momentum, "display rate change waits for next Down to promote");
+    assert!(!promo.wet.target(t3).unwrap().state.momentum, "display rate change waits for next Down to promote");
     let s_promote = DabBatch { stroke_id: StrokeId(3), style, damage: d3.bounds(), ..batch(t3) };
     submit_wet_at(&mut promo, FramePacket { dabs: &[d3], dab_batches: &[s_promote], ..packet(layer3.scene(), extent) }, t0 + Duration::from_millis(34));
-    assert!(promo.wet.target(t3).unwrap().momentum, "20 ms full fits 0.8x of 28.6 ms 30 Hz budget and promotes at Down");
+    assert!(promo.wet.target(t3).unwrap().state.momentum, "20 ms full fits 0.8x of 28.6 ms 30 Hz budget and promotes at Down");
 }
 
 #[test]
@@ -2694,7 +2694,7 @@ fn cost_ladder_gpu_skips_coarse_on_momentum_off_and_zeroes_velocity_on_resume() 
     };
     submit_wet_at(&mut r, FramePacket { dabs: &s1_dabs, dab_batches: &[s1], ..packet(layer.scene(), extent) }, t0);
     submit_wet_at(&mut r, FramePacket { dabs: &[], dab_batches: &[], ..packet(layer.scene(), extent) }, t0 + Duration::from_nanos(16_666_667));
-    assert!(r.wet.target(target).unwrap().momentum);
+    assert!(r.wet.target(target).unwrap().state.momentum);
     assert!(r.wet.target(target).unwrap().layer.coarse_is_moving(), "full model stroke must drive coarse flow");
     let u_peak_s1 = float_pixels(&r, r.wet.target(target).unwrap().layer.coarse.u_texture())
         .into_iter().map(|p| p[0].abs().max(p[1].abs())).fold(0f32, f32::max);
@@ -2705,7 +2705,7 @@ fn cost_ladder_gpu_skips_coarse_on_momentum_off_and_zeroes_velocity_on_resume() 
         r.wet.timed_with_steps(1_000_000, Gpu::Elapsed(non_tick), 0);
         r.wet.stepped_tiles(8_000_000, true, 1);
     }
-    assert!(r.wet.target(target).unwrap().momentum, "overload waits for next pen-down");
+    assert!(r.wet.target(target).unwrap().state.momentum, "overload waits for next pen-down");
 
     let mut d3 = ink([144., 128.], 28., [0.9, 0.1, 0.1, 1.]);
     d3.motion = [18., 0.];
@@ -2721,7 +2721,7 @@ fn cost_ladder_gpu_skips_coarse_on_momentum_off_and_zeroes_velocity_on_resume() 
     };
     r.wet.timeline_mut().stop();
     submit_wet_at(&mut r, FramePacket { dabs: &[d3], dab_batches: &[s2], ..packet(layer.scene(), extent) }, t0 + Duration::from_millis(40));
-    assert!(!r.wet.target(target).unwrap().momentum, "next pen-down after 8 ms full over 6.33 ms 120 Hz budget disables momentum");
+    assert!(!r.wet.target(target).unwrap().state.momentum, "next pen-down after 8 ms full over 6.33 ms 120 Hz budget disables momentum");
     assert_eq!(r.wet.tick_interval(), 1, "momentum-off uses lattice cost so contact rate holds");
     assert!(!r.wet.target(target).unwrap().layer.coarse_is_moving(), "momentum-off skips pushing coarse forces");
     let px = live_pixels(&r, target, [0, 0]);
@@ -2732,7 +2732,7 @@ fn cost_ladder_gpu_skips_coarse_on_momentum_off_and_zeroes_velocity_on_resume() 
         r.wet.timed_with_steps(2_000_000, Gpu::Elapsed(non_tick), 0);
         r.wet.stepped_tiles(2_000_000, false, 1);
     }
-    assert!(!r.wet.target(target).unwrap().momentum, "clear frames must not re-enable momentum mid-stroke");
+    assert!(!r.wet.target(target).unwrap().state.momentum, "clear frames must not re-enable momentum mid-stroke");
 
     let d4 = blue([128., 128.], 24.);
     let s3 = DabBatch {
@@ -2747,7 +2747,7 @@ fn cost_ladder_gpu_skips_coarse_on_momentum_off_and_zeroes_velocity_on_resume() 
     };
     r.wet.timeline_mut().stop();
     submit_wet_at(&mut r, FramePacket { dabs: &[d4], dab_batches: &[s3], ..packet(layer.scene(), extent) }, t0 + Duration::from_millis(60));
-    assert!(r.wet.target(target).unwrap().momentum, "next pen-down where measured 8 ms full fits 0.8x of 14.67 ms 60 Hz budget restores full model");
+    assert!(r.wet.target(target).unwrap().state.momentum, "next pen-down where measured 8 ms full fits 0.8x of 14.67 ms 60 Hz budget restores full model");
     assert!(!r.wet.target(target).unwrap().layer.coarse_is_moving(), "zero-motion stroke after resume must start coarse velocity at zero");
     let u_peak_s3 = float_pixels(&r, r.wet.target(target).unwrap().layer.coarse.u_texture())
         .into_iter().map(|p| p[0].abs().max(p[1].abs())).fold(0f32, f32::max);
@@ -2798,7 +2798,7 @@ fn abandoned_promotion_and_retry_match_clean_submission_including_capture_and_re
         let s2 = DabBatch { stroke_id: StrokeId(3), style: style.clone(), damage: d3.bounds(), ..batch(t) };
         r.wet.timeline_mut().stop();
         submit_wet_at(&mut r, FramePacket { dabs: &[d3], dab_batches: &[s2], ..packet(layer.scene(), extent) }, t0 + Duration::from_millis(40));
-        assert!(!r.wet.target(t).unwrap().momentum);
+        assert!(!r.wet.target(t).unwrap().state.momentum);
 
         r.wet.set_display_rate(60);
         for _ in 0..16 {
@@ -2838,7 +2838,7 @@ fn abandoned_promotion_and_retry_match_clean_submission_including_capture_and_re
     submit_ready(&mut retried, FramePacket { dabs: &[d4], dab_batches: &[s3_retry.clone()], ..packet(retry_doc.scene(), extent) }).unwrap();
     assert!(!retried.test.discard_frame);
     assert!(abandoned_rev.failed(), "abandoned frame fails its pending revision");
-    assert!(!retried.wet.target(tr).unwrap().momentum, "abandoned promotion must roll back per-wash momentum");
+    assert!(!retried.wet.target(tr).unwrap().state.momentum, "abandoned promotion must roll back per-wash momentum");
 
     let redo_retry = RasterRevision::pending();
     paint_mut(&mut retry_doc).raster = redo_retry.clone();
@@ -2853,7 +2853,7 @@ fn abandoned_promotion_and_retry_match_clean_submission_including_capture_and_re
         idle_in(&mut retried, &retry_doc, extent);
     }
     assert!(redo_retry.wait_data().is_ok());
-    assert!(retried.wet.target(tr).unwrap().momentum, "retried Down must promote cleanly");
+    assert!(retried.wet.target(tr).unwrap().state.momentum, "retried Down must promote cleanly");
 
     let u_clean = float_pixels(&clean, clean.wet.target(tc).unwrap().layer.coarse.u_texture());
     let u_retry = float_pixels(&retried, retried.wet.target(tr).unwrap().layer.coarse.u_texture());
@@ -2925,7 +2925,7 @@ fn down_decides_level_and_due_count_together_before_early_coarse_and_finish() {
     let mut enc = crate::submission::CommandEncoder::new(&r.device, &Default::default());
     let present_t2 = t0 + Duration::from_nanos(33_333_334);
     r.run_wet(0, frame, present_t2, &mut enc).unwrap();
-    assert!(!r.wet.target(t).unwrap().momentum, "Down demoted before deciding due ticks");
+    assert!(!r.wet.target(t).unwrap().state.momentum, "Down demoted before deciding due ticks");
     assert!(!r.wet.target(t).unwrap().layer.coarse_is_moving(), "demoted Down must not collect or step coarse");
     let steps_before_finish = r.wet.target(t).unwrap().layer.steps();
     r.finish_wet(frame, present_t2, &mut enc).unwrap();
@@ -2952,7 +2952,7 @@ fn down_decides_level_and_due_count_together_before_early_coarse_and_finish() {
     let mut enc_p = crate::submission::CommandEncoder::new(&r.device, &Default::default());
     let present_t3 = t0 + Duration::from_nanos(50_000_000);
     r.run_wet(0, promo_frame, present_t3, &mut enc_p).unwrap();
-    assert!(r.wet.target(t).unwrap().momentum, "Down promoted before collecting forces and deciding due ticks");
+    assert!(r.wet.target(t).unwrap().state.momentum, "Down promoted before collecting forces and deciding due ticks");
     assert!(r.wet.target(t).unwrap().coarse_done_this_frame, "promoted Down must run early A8 before inject on the same due decision");
     r.finish_wet(promo_frame, present_t3, &mut enc_p).unwrap();
     assert_eq!(r.wet.target(t).unwrap().layer.steps(), steps_after_finish + 1, "finish consumes the same cached due count without re-running A8");
@@ -2984,7 +2984,7 @@ fn interleaved_aba_down_demotion_preserves_layer_a_forces_level_and_pixels() {
         let ba1 = DabBatch { stroke_id: StrokeId(1), stroke_end: false, style: style.clone(), damage: a1.bounds(), ..batch(ta) };
         submit_ready(&mut r, FramePacket { dabs: &[a1], dab_batches: &[ba1], ..packet(doc.scene(), extent) }).unwrap();
         drain_gpu(&mut r, doc.scene(), extent);
-        assert!(r.wet.target(ta).unwrap().momentum);
+        assert!(r.wet.target(ta).unwrap().state.momentum);
         let stroke_speed = |r: &WgpuRasterizer| r.wet.target(ta).unwrap().strokes[&StrokeId(1)].last_patch.unwrap().speed;
         let first_speed = stroke_speed(&r);
         assert!(first_speed > 0.0);
@@ -3001,8 +3001,8 @@ fn interleaved_aba_down_demotion_preserves_layer_a_forces_level_and_pixels() {
             r.wet.timeline_mut().stop();
             submit_ready(&mut r, FramePacket { dabs: &[b1], dab_batches: &[bb1], ..packet(doc.scene(), extent) }).unwrap();
             drain_gpu(&mut r, doc.scene(), extent);
-            assert!(!r.wet.target(tb).unwrap().momentum, "Down on layer B demotes layer B");
-            assert!(r.wet.target(ta).unwrap().momentum, "Down on layer B must keep layer A in full mode");
+            assert!(!r.wet.target(tb).unwrap().state.momentum, "Down on layer B demotes layer B");
+            assert!(r.wet.target(ta).unwrap().state.momentum, "Down on layer B must keep layer A in full mode");
             assert_eq!(stroke_speed(&r), first_speed, "Down on layer B must preserve layer A stroke speed");
             assert!(r.wet.target(ta).unwrap().layer.coarse_is_moving(), "Down on layer B must preserve layer A queued forces");
         }
@@ -3097,7 +3097,7 @@ fn interleaved_aba_same_tick_packet_matches_across_b_positions() {
             }
         }
         submit_wet_at(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, t1);
-        let mom = r.wet.target(ta).unwrap().momentum;
+        let mom = r.wet.target(ta).unwrap().state.momentum;
         let u_a = float_pixels(&r, r.wet.target(ta).unwrap().layer.coarse.u_texture());
         let px_a = live_pixels(&r, ta, [0, 0]);
         (mom, u_a, px_a)
@@ -3135,7 +3135,7 @@ fn renderer_without_timestamp_queries_demotes_under_sustained_late_gpu_completio
     submit_ready(&mut r, FramePacket { dabs: &[d1], dab_batches: &[s1], ..packet(layer.scene(), extent) }).unwrap();
     drain_gpu(&mut r, layer.scene(), extent);
     r.wet.set_display_rate(60);
-    assert!(r.wet.target(t).unwrap().momentum);
+    assert!(r.wet.target(t).unwrap().state.momentum);
 
     for _ in 0..8 {
         let done = Arc::new(OnceLock::new());
@@ -3164,14 +3164,14 @@ fn renderer_without_timestamp_queries_demotes_under_sustained_late_gpu_completio
     let _ = done.set(sub + Duration::from_millis(40));
     r.wet.observe(Vec::new(), sub + Duration::from_millis(41));
     assert_eq!(r.wet.step_costs(), 1, "delivery at +40 ms must record true elapsed tick cost");
-    assert!(r.wet.target(t).unwrap().momentum, "late completion holds full mode until Down");
+    assert!(r.wet.target(t).unwrap().state.momentum, "late completion holds full mode until Down");
 
     let mut d2 = ink([144., 128.], 24., [0.9, 0.1, 0.1, 1.]);
     d2.motion = [18., 0.];
     let s2 = DabBatch { stroke_id: StrokeId(2), style, damage: d2.bounds(), ..batch(t) };
     r.wet.timeline_mut().stop();
     submit_wet_at(&mut r, FramePacket { dabs: &[d2], dab_batches: &[s2], ..packet(layer.scene(), extent) }, t0 + Duration::from_millis(60));
-    assert!(!r.wet.target(t).unwrap().momentum, "delivered 40 ms completion through Wet::observe must demote at next Down");
+    assert!(!r.wet.target(t).unwrap().state.momentum, "delivered 40 ms completion through Wet::observe must demote at next Down");
     assert!(!r.wet.target(t).unwrap().layer.coarse_is_moving(), "demoted wash without timestamps must skip coarse forces");
 }
 
@@ -3734,8 +3734,8 @@ fn steer29_new_second_wash_paper_clock_matches_whether_b_down_is_before_or_after
         submit_wet_at(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, t2);
         let steps_t2 = r.wet.target(ta).unwrap().layer.steps() - steps_t1;
         let interval = r.wet.tick_interval();
-        let mom_a = r.wet.target(ta).unwrap().momentum;
-        let mom_b = r.wet.target(tb).unwrap().momentum;
+        let mom_a = r.wet.target(ta).unwrap().state.momentum;
+        let mom_b = r.wet.target(tb).unwrap().state.momentum;
         let u_a = float_pixels(&r, r.wet.target(ta).unwrap().layer.coarse.u_texture());
         let px_a = live_pixels(&r, ta, [0, 0]);
         (steps_t2, interval, mom_a, mom_b, u_a, px_a)
@@ -3876,6 +3876,322 @@ fn small_rounds_keep_a_loaded_mark_over_a_long_stroke() {
         assert!(start >= 2. && end >= 0.6 * start && covered >= 190,
             "{preset:?} {diameter}px: start OD={start}, end OD={end}, covered end columns={covered}/200");
     }
+}
+
+type HistoryFields = BTreeMap<(bool, [u32; 2]), Vec<Vec<u8>>>;
+
+fn history_fields(r: &WgpuRasterizer, target: SourceTarget) -> HistoryFields {
+    let layer = &r.wet.target(target).expect("the native checkpoint restores a wet wash").layer;
+    let fields = layer.fields();
+    let textures = [fields[0], fields[1], fields[2], fields[3], layer.dry_cov_texture(), &layer.atlas.hold.texture];
+    let mut result = HistoryFields::new();
+    let mut collect = |texture: &wgpu::Texture, coarse, side: u32, tiles: Vec<([u32; 2], [u32; 2])>| {
+        let bytes = crate::layer_tests::page_bytes(r, texture);
+        let pixel_bytes = texture.format().block_copy_size(None).unwrap() as usize;
+        let width = texture.width() as usize;
+        let side = side as usize;
+        for (tile, origin) in tiles {
+            let [x, y] = origin.map(|v| v as usize);
+            result.entry((coarse, tile)).or_default().push((y..y + side).flat_map(|row| {
+                let offset = (row * width + x) * pixel_bytes;
+                bytes[offset..offset + side * pixel_bytes].iter().copied()
+            }).collect());
+        }
+    };
+    for texture in textures {
+        collect(texture, false, super::SLOT_CELLS, layer.tiles().map(|tile| (tile, super::slot_origin(layer.slot(tile).unwrap()))).collect());
+    }
+    use super::coarse::{COARSE_SLOTS, COARSE_TILE};
+    collect(layer.coarse.u_texture(), true, COARSE_TILE, layer.coarse.slot_order().into_iter().map(|tile| {
+        let slot = layer.coarse.tile_slot(tile).unwrap();
+        (tile, [slot % COARSE_SLOTS * COARSE_TILE, slot / COARSE_SLOTS * COARSE_TILE])
+    }).collect());
+    result
+}
+
+#[test]
+fn native_wet_history_rewinds_two_captured_stroke_boundaries_and_refuses_optionally() {
+    use layer_core::{Edit, Editor};
+    let extent = EXTENT;
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut doc = paint_document(extent, "wet history");
+    let a = target(&doc);
+    let (_, b) = crate::layer_tests::placement::append_paint(&mut doc, "independent wash", layer_core::authored::PaintSource {
+        domain: extent, color_mode: Default::default(), raster: Default::default(), base: None, operations: Default::default(),
+    });
+    let mut editor = Editor::new(doc);
+    let mark = |r: &mut WgpuRasterizer, doc: &Document, target, id, contact| {
+        let batch = DabBatch { target, ..stroke_of(doc, wash(), id, &contact) };
+        held_mark(r, doc, extent, contact, batch, true);
+    };
+    let refresh = |r: &mut WgpuRasterizer, editor: &mut Editor, ending: bool| {
+        let root = RasterRevision::pending();
+        let prior = editor.document().target_raster(a).unwrap().identity();
+        editor.refresh_raster(a, prior, root.clone()).unwrap();
+        if ending { r.end_wash(a, root.identity()); }
+        r.wet.timeline_mut().stop();
+        idle(r, editor.document());
+        root.wait_data().unwrap().tiles.values().for_each(|tile| { tile.wait_backing().unwrap(); });
+        editor.settle_refreshes().unwrap();
+        root
+    };
+    mark(&mut r, editor.document(), b, 1, blue([400., 400.], 38.));
+    let before_first = RasterRevision::pending();
+    editor.refresh_raster(a, editor.document().target_raster(a).unwrap().identity(), before_first.clone()).unwrap();
+    mark(&mut r, editor.document(), a, 2, blue([220., 180.], 60.));
+    before_first.wait_data().unwrap().tiles.values().for_each(|tile| { tile.wait_backing().unwrap(); });
+    editor.settle_refreshes().unwrap();
+    let first_fields = history_fields(&r, a);
+    let first_pixels = wet_pixels(&r, a);
+    assert!(first_pixels.values().flatten().any(|pixel| pixel[3] > 0.5));
+    let root = RasterRevision::pending();
+    editor.perform(Edit::SetRaster { target: a, revision: root.clone() }).unwrap();
+    r.wet.timeline_mut().stop();
+    mark(&mut r, editor.document(), a, 3, ink([280., 180.], 50., [0.8, 0.1, 0.2, 1.]));
+    root.wait_data().unwrap().tiles.values().for_each(|tile| { tile.wait_backing().unwrap(); });
+    let before_second = refresh(&mut r, &mut editor, false);
+    let second_fields = history_fields(&r, a);
+    let second_pixels = wet_pixels(&r, a);
+    assert!(first_fields != second_fields, "the later stroke changes the saved water and pigment");
+    let next_tick = |r: &mut WgpuRasterizer, doc: &Document| {
+        for _ in 0..16 { r.wet.timed(0, Gpu::Elapsed(0)); }
+        r.wet.set_display_rate(60);
+        r.wet.timeline_mut().stop();
+        r.wet.timeline_mut().start(0);
+        let steps = r.wet.target(a).unwrap().layer.steps();
+        idle(r, doc);
+        assert_eq!(r.wet.target(a).unwrap().layer.steps(), steps + 1, "the wash advances exactly one actual paper tick");
+        history_fields(r, a)
+    };
+    let next_fields = next_tick(&mut r, editor.document());
+
+    let root = RasterRevision::pending();
+    editor.perform(Edit::SetRaster { target: a, revision: root.clone() }).unwrap();
+    mark(&mut r, editor.document(), a, 4, ink([220., 270.], 45., [0.1, 0.7, 0.2, 1.]));
+    root.wait_data().unwrap().tiles.values().for_each(|tile| { tile.wait_backing().unwrap(); });
+    let outgoing = refresh(&mut r, &mut editor, true);
+    let outgoing_fields = history_fields(&r, a);
+    let outgoing_pixels = wet_pixels(&r, a);
+    assert!(outgoing_fields != second_fields);
+
+    let independent = history_fields(&r, b);
+    let independent_session = r.wet.target(b).unwrap().session;
+    let restore = |r: &mut WgpuRasterizer, doc: &Document, expected: &RasterRevision, stroke: StrokeId,
+        fields: &HistoryFields, pixels: &BTreeMap<[u32; 2], Vec<[f32; 4]>>, discard: bool| {
+        assert_eq!(doc.target_raster(a), Some(expected));
+        let restore = [(a, expected.clone())];
+        let frame = FramePacket { restore_rasters: &restore, ..packet(doc.scene(), extent) };
+        r.wet.timeline_mut().stop();
+        if discard {
+            let before = history_fields(r, a);
+            r.test.discard_frame = true;
+            submit_ready(r, frame).unwrap();
+            assert!(!r.test.discard_frame, "the restore encoder was discarded");
+            assert!(r.wet_status().restores.unwrap().is_empty(), "abandonment emits no restore receipt");
+            assert!(before == history_fields(r, a), "abandonment keeps the old wet fields");
+        }
+        r.wet.timeline_mut().stop();
+        submit_ready(r, frame).unwrap();
+        let status = r.wet_status();
+        let receipts = status.restores.unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!((receipts[0].target, receipts[0].revision), (a, expected.identity()));
+        assert_eq!(receipts[0].wash.as_ref().unwrap().as_ref().map(|(stroke, _)| *stroke), Some(stroke), "the native root restores its own wash");
+        assert!(history_fields(r, a) == *fields, "fine and coarse fields rewind to the exact captured stroke boundary");
+        for (&tile, original) in pixels {
+            let error = difference(&stored_pixels(r, a, tile), original);
+            assert!(error <= STORED, "the native raster matches its captured projection: stroke {stroke:?}, tile {tile:?}, error={error}");
+        }
+        assert_eq!(r.wet.target(b).unwrap().session, independent_session);
+        assert!(history_fields(r, b) == independent, "the independent wash does not rewind");
+    };
+
+    assert_eq!(editor.undo_len(), 2);
+    assert!(editor.undo().unwrap());
+    restore(&mut r, editor.document(), &before_second, StrokeId(3), &second_fields, &second_pixels, false);
+    assert!(editor.undo().unwrap());
+    restore(&mut r, editor.document(), &before_first, StrokeId(2), &first_fields, &first_pixels, true);
+    assert!(editor.redo().unwrap());
+    restore(&mut r, editor.document(), &before_second, StrokeId(3), &second_fields, &second_pixels, false);
+    assert!(editor.redo().unwrap());
+    restore(&mut r, editor.document(), &outgoing, StrokeId(4), &outgoing_fields, &outgoing_pixels, false);
+
+    assert!(editor.undo().unwrap());
+    restore(&mut r, editor.document(), &before_second, StrokeId(3), &second_fields, &second_pixels, false);
+    assert!(next_tick(&mut r, editor.document()) == next_fields, "the resumed paper tick matches the original wash at the captured phase");
+
+    assert!(editor.undo().unwrap());
+    let grant = r.raster_tiers.paint.grant();
+    r.raster_tiers.paint.set_grant(0);
+    r.wet.timeline_mut().stop();
+    submit_ready(&mut r, FramePacket { restore_rasters: &[(a, before_first.clone())], ..packet(editor.document().scene(), extent) }).unwrap();
+    r.raster_tiers.paint.set_grant(grant);
+    let receipts = r.wet_status().restores.unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!((receipts[0].target, receipts[0].revision), (a, before_first.identity()));
+    assert!(receipts[0].wash == Ok(None) && r.wet.target(a).is_none(), "no optional room still restores the exact dry native root");
+    for (&tile, original) in &first_pixels {
+        assert!(difference(&stored_pixels(&mut r, a, tile), original) <= STORED);
+    }
+    assert_eq!(r.wet.target(b).unwrap().session, independent_session);
+}
+
+#[test]
+fn native_pen_down_captures_the_flow_before_the_next_contact_and_undo_restores_it() {
+    use crate::test_support::{pen, view, wait_until};
+    use layer_core::BrushStabilization;
+    use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenPhase, SampleFlags, ViewTransform, input_queue};
+
+    let doc = paint_document(EXTENT, "pen history");
+    let target = target(&doc);
+    let owner = crate::layer_tests::placement::occurrence_id(&doc);
+    let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let (mut input, consumer) = input_queue(128);
+    let mut engine = CanvasEngine::new(renderer, doc, consumer, view(EXTENT), ViewTransform::IDENTITY).unwrap();
+    engine.set_active_layer(owner).unwrap();
+    engine.hold_wet_refreshes(true);
+    engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    brush.diameter = 100.;
+    brush.stabilization = BrushStabilization { strength: 0., pressure_smoothing: 0., ..brush.stabilization };
+    engine.set_brush(brush).unwrap();
+
+    let draw = |engine: &mut CanvasEngine<WgpuRasterizer>, time| {
+        wait_until("the queued pen samples reach the renderer", || {
+            engine.render_frame_for(time, time + 16_666_667).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            if engine.has_pending_input() || engine.has_pending_document_edits() { Err(()) } else { Ok(()) }
+        });
+    };
+    draw(&mut engine, 1_000_000_000);
+    for i in 0..=8u64 {
+        let phase = if i == 0 { PenPhase::Down } else if i == 8 { PenPhase::Up } else { PenPhase::Move };
+        let mut event = pen(i + 1, phase, [100. + i as f32 * 9., 200.], SampleFlags::PRIMARY);
+        event.timestamp_ns = 1_250_000_000 + i * 8_333_333;
+        input.push(event).unwrap();
+        draw(&mut engine, event.timestamp_ns);
+    }
+    let lifted = engine.document().target_raster(target).unwrap().clone();
+    wait_until("the first native stroke is backed", || {
+        engine.render_frame_for(1_400_000_000, 1_416_666_667).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        lifted.host_backed().then_some(()).ok_or(())
+    });
+    std::thread::sleep(Duration::from_millis(40));
+    draw(&mut engine, 1_500_000_000);
+
+    let consumed = engine.metrics().input_events;
+    let mut down = pen(10, PenPhase::Down, [300., 200.], SampleFlags::PRIMARY);
+    down.timestamp_ns = 1_600_000_000;
+    input.push(down).unwrap();
+    let before = wait_until("the pre-Down root is submitted before the queued contact", || {
+        engine.render_frame_for(down.timestamp_ns, down.timestamp_ns + 16_666_667).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        assert_eq!(engine.metrics().input_events, consumed, "the next Down is not consumed while its separate wet capture is pending");
+        let root = engine.document().target_raster(target).unwrap().clone();
+        if root != lifted && engine.backend().wet.flushed(target, &root) { Ok(root) } else { Err(()) }
+    });
+    assert!(engine.backend_mut().wet_status().wet.iter().any(|wash| wash.target == target && wash.current_capture == Some(before.identity())));
+    let fields = history_fields(engine.backend(), target);
+    let captured = wet_pixels(engine.backend(), target);
+    draw(&mut engine, down.timestamp_ns + 16_666_667);
+    for i in 0..=6u64 {
+        let phase = if i == 6 { PenPhase::Up } else { PenPhase::Move };
+        let mut event = pen(11 + i, phase, [300. + i as f32 * 12., 200.], SampleFlags::PRIMARY);
+        event.timestamp_ns = 1_625_000_000 + i * 8_333_333;
+        input.push(event).unwrap();
+        draw(&mut engine, event.timestamp_ns);
+    }
+    assert_ne!(engine.document().target_raster(target).unwrap(), &before);
+    assert!(history_fields(engine.backend(), target) != fields, "the second real contact changes the wet simulation");
+
+    engine.hold_wet_refreshes(false);
+    engine.backend_mut().wet.timeline_mut().age(20 * 360);
+    wait_until("the second wash dries and its atlas is released", || {
+        engine.render_frame_for(1_780_000_000, 1_796_666_667).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        (engine.backend().wet.target(target).is_none() && !engine.wet_refresh_pending()).then_some(()).ok_or(())
+    });
+    let dry = engine.document().target_raster(target).unwrap().clone();
+    assert!(dry.host_backed());
+
+    wait_until("Undo restores the stroke boundary after drying", || {
+        match engine.undo() {
+            Ok(true) => Ok(()),
+            Ok(false) => panic!("the second stroke did not enter history"),
+            Err(layer_core::DocumentError::InvalidLayerOperation("Raster backing is busy; retry the edit")) => {
+                engine.render_frame_for(1_800_000_000, 1_816_666_667).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+                Err(())
+            }
+            Err(error) => panic!("undo failed: {error}"),
+        }
+    });
+    assert_eq!(engine.document().target_raster(target), Some(&before));
+    wait_until("the renderer restores the captured native wash", || {
+        engine.backend_mut().wet.timeline_mut().stop();
+        engine.render_frame_for(1_900_000_000, 1_916_666_667).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        if engine.has_pending_document_edits() { Err(()) } else { Ok(()) }
+    });
+    assert!(history_fields(engine.backend(), target) == fields, "Undo restores the exact pre-Down fields");
+    for (&tile, original) in &captured {
+        let error = difference(&stored_pixels(engine.backend_mut(), target, tile), original);
+        assert!(error <= STORED, "Undo raster tile {tile:?}: {error}");
+    }
+}
+
+#[test]
+fn native_wet_history_restore_with_a_first_dab_matches_a_separate_restore_and_dab() {
+    let extent = [1024, 512];
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut doc = paint_document(extent, "restore plus contact");
+    let target = target(&doc);
+    let seed = blue([90., 100.], 32.);
+    let seed_batch = stroke_of(&doc, wash(), 1, &seed);
+    held_mark(&mut r, &doc, extent, seed, seed_batch, true);
+    let prior = RasterRevision::pending();
+    paint_mut(&mut doc).raster = prior.clone();
+    r.wet.timeline_mut().stop();
+    idle(&mut r, &doc);
+    backed(&doc);
+    let prior_tiles = r.wet.target(target).unwrap().layer.tiles().collect::<Vec<_>>();
+    assert!(!prior_tiles.contains(&[2, 0]), "the checkpoint does not already hold the new contact's tile");
+
+    let later = blue([155., 100.], 40.);
+    draw(&mut r, &mut doc, wash(), 2, later, false);
+    let contact = ink([520., 100.], 30., [0.8, 0.1, 0.2, 1.]);
+    let new_stroke = stroke_of(&doc, wash(), 3, &contact);
+    let restored = [(target, prior.clone())];
+
+    r.wet.timeline_mut().stop();
+    submit_ready(&mut r, FramePacket { restore_rasters: &restored, ..packet(doc.scene(), extent) }).unwrap();
+    let receipts = r.wet_status().restores.unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].wash.as_ref().unwrap().as_ref().map(|(stroke, _)| *stroke), Some(StrokeId(1)));
+    let steps = r.wet.target(target).unwrap().layer.steps();
+    paint_mut(&mut doc).raster = RasterRevision::pending();
+    r.wet.timeline_mut().stop();
+    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: std::slice::from_ref(&new_stroke), ..packet(doc.scene(), extent) }).unwrap();
+    assert_eq!(r.wet.target(target).unwrap().layer.steps(), steps);
+    backed(&doc);
+    let separate = history_fields(&r, target);
+    let pixels = stored_pixels(&mut r, target, [2, 0]);
+    assert!(at(&pixels, [520, 100])[3] > 0.);
+
+    let combined = RasterRevision::pending();
+    paint_mut(&mut doc).raster = combined.clone();
+    r.wet.timeline_mut().stop();
+    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[new_stroke], restore_rasters: &restored, ..packet(doc.scene(), extent) }).unwrap();
+    assert_eq!(r.wet.target(target).unwrap().layer.steps(), steps);
+    let receipts = r.wet_status().restores.unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!((receipts[0].target, receipts[0].revision), (target, prior.identity()));
+    assert_eq!(receipts[0].wash.as_ref().unwrap().as_ref().map(|(stroke, _)| *stroke), Some(StrokeId(3)));
+    assert!(history_fields(&r, target) == separate, "combined restore plus first dab matches separate submissions");
+    assert!(difference(&stored_pixels(&mut r, target, [2, 0]), &pixels) <= STORED);
+    backed(&doc);
+    assert!(combined.host_backed(), "the combined contact publishes the new native root");
 }
 
 #[test]

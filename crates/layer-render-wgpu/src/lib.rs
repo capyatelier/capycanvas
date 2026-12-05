@@ -3827,6 +3827,7 @@ impl WgpuRasterizer {
     }
 }
 impl CanvasRenderer for WgpuRasterizer {
+    fn discard_wash(&mut self, target: SourceTarget) { self.wet.forget(target); }
     fn wet_status(&mut self) -> layer_render::WetStatus { self.wet.status() }
     fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) { self.wet.end_at(target, pending); }
     fn set_display_rate(&mut self, hertz: u32) { self.wet.set_display_rate(hertz); }
@@ -3919,7 +3920,10 @@ impl CanvasRenderer for WgpuRasterizer {
         let claimant = self.memory.claim(Some(operation));
         let ready = self.lane_exhausted() || self.raster_dependencies_ready(packet, preview);
         self.memory.claim(claimant);
-        if let Some(error) = self.take_lane_failure(operation) { self.held_frame = None; return layer_render::SubmissionTurn::Refused(self.drawn.refusal(operation), error); }
+        if let Some(error) = self.take_lane_failure(operation) {
+            self.held_frame = None;
+            return layer_render::SubmissionTurn::Refused(self.drawn.refusal(operation), error);
+        }
         if !ready { self.held_frame = self.held_frame.take().or_else(|| self.lane_hold()); return layer_render::SubmissionTurn::Held; }
         self.ready_since = Some(turn);
         layer_render::SubmissionTurn::Ready(layer_render::ReadySubmission::new(self.memory.lane_generation(), packet))
@@ -3932,7 +3936,9 @@ impl CanvasRenderer for WgpuRasterizer {
         self.memory.claim(claimant);
         debug_assert!(!result.as_ref().is_err_and(Self::is_preparation_pending), "a ready frame must not defer preparation during submission");
         let ended = self.take_lane_failure(operation).is_some();
-        if let Err(error) = &result && (ended || Self::is_memory_refusal(error)) { self.refusals.push_back(self.drawn.refusal(operation)); }
+        if let Err(error) = &result && (ended || Self::is_memory_refusal(error)) {
+            self.refusals.push_back(self.drawn.refusal(operation));
+        }
         result
     }
     fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { self.refusals.pop_front() }

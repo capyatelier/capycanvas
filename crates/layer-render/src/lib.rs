@@ -398,12 +398,56 @@ pub struct DabBatch {
     pub damage: Rect,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct WetContext {
+    pub paper: Option<layer_core::paper::PaperBinding>,
+    pub selection: Option<std::sync::Arc<layer_core::Selection>>,
+    pub alpha_locked: bool,
+}
+impl WetContext {
+    pub fn of(style: &DabStyle) -> Self {
+        Self { paper: style.paper.clone(), selection: style.selection.clone(), alpha_locked: style.alpha_locked }
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct WetRestore {
+    pub target: SourceTarget,
+    pub revision: layer_core::raster::RasterIdentity,
+    pub wash: Result<Option<(StrokeId, WetContext)>, ()>,
+}
+pub fn refuse_wet_restores(renderer: &mut impl CanvasRenderer, roots: &[(SourceTarget, layer_core::raster::RasterRevision)]) -> Vec<WetRestore> {
+    roots.iter().map(|(target, root)| {
+        renderer.discard_wash(*target);
+        WetRestore { target: *target, revision: root.identity(), wash: Err(()) }
+    }).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WetLayerStatus {
+    pub target: SourceTarget,
+    pub stroke: StrokeId,
+    pub current_capture: Option<layer_core::raster::RasterIdentity>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct WetStatus {
-    pub wet: Vec<(SourceTarget, StrokeId)>,
+    pub restores: Option<Vec<WetRestore>>,
+    pub wet: Vec<WetLayerStatus>,
     pub dropped: Vec<(SourceTarget, StrokeId)>,
     pub quiet: Vec<(SourceTarget, u64)>,
     pub unowned: Vec<SourceTarget>,
+}
+
+impl WetStatus {
+    pub fn record_restores(&mut self, restores: impl IntoIterator<Item = WetRestore>) {
+        let accepted = self.restores.get_or_insert_with(Vec::new);
+        for restore in restores {
+            self.quiet.retain(|(target, _)| *target != restore.target);
+            self.unowned.retain(|target| *target != restore.target);
+            self.dropped.retain(|(target, _)| *target != restore.target);
+            accepted.push(restore);
+        }
+    }
 }
 
 pub const WATERCOLOR_TRANSPORT_MARGIN: f32 = 32.;
@@ -1031,6 +1075,7 @@ pub struct PreparationContext {
 /// into GPU resources; the trait intentionally exposes no host pixel target.
 pub trait CanvasRenderer {
     type Error: std::error::Error + 'static;
+    fn discard_wash(&mut self, _target: SourceTarget) {}
     fn wet_status(&mut self) -> WetStatus;
     fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity);
     fn set_display_rate(&mut self, hertz: u32);
@@ -1290,6 +1335,17 @@ impl std::error::Error for BackendError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restore_retires_only_earlier_notifications_for_its_layer() {
+        let [a, b] = [0, 1].map(|i| SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(i)));
+        let mut status = WetStatus { quiet: vec![(a, 1), (b, 2)], dropped: vec![(a, StrokeId(1))], unowned: vec![a, b], ..Default::default() };
+        status.record_restores([WetRestore { target: a, revision: 3, wash: Ok(None) }]);
+        status.quiet.push((a, 4));
+        assert_eq!(status.quiet, [(b, 2), (a, 4)]);
+        assert!(status.dropped.is_empty());
+        assert_eq!(status.unowned, [b]);
+    }
 
     #[test]
     fn region_preparation_admits_only_valid_cacheable_sources() {

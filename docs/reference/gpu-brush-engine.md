@@ -337,9 +337,10 @@ and Color Mixer raise coverage only toward sampled coverage. Repeated contact
 does not turn uniformly faint paint opaque; density controls transfer rather
 than inventing coverage.
 
-Watercolor uses neither the reservoir nor these exchanges. Its accepted dabs
-inject water and pigment into a wash that keeps flowing and drying on its own
-clock after pen-up and is written into the layer's pages; see
+Watercolor carries clean paint and picked-up pigment in separate belly and
+tip compartments. Its accepted dabs exchange pigment with the paper. The wash
+keeps flowing and drying on its own clock after pen-up. For the simulation
+and its writes into the layer, see
 [layer-wide watercolor](painterly-paint-state.md#layer-wide-watercolor). A
 layer saved with watercolor wetness keeps a sparse channel that records
 water/material membership independently of pigment density and stays wet until
@@ -438,8 +439,8 @@ map with each live raster revision, but does not serialize it: a restored pixel
 revision without a map starts a new session from those pixels. A Watercolor wash
 changes with time, but nothing replays it: Save keeps the pixels its capture
 wrote into the layer, without the wash's simulation state, so a reopened drawing
-shows those pixels and no longer flows. Versioned material checkpoints remain
-deferred.
+shows the captured wash dry. Undo and Redo within the open drawing can also
+restore the flow while its GPU history checkpoint is resident.
 
 ## Performance requirements
 
@@ -491,10 +492,9 @@ Reserved by this design, not implemented now:
 - bristle simulation;
 - pigment reactions.
 
-The Watercolor wash is a bounded fluid model: a five-direction lattice
-Boltzmann flow on 4×4-pixel cells with evaporation, pinning and a growing
-extent, stepped on its own clock until it dries. It has no pigment separation
-or carried color. Saved watercolor wetness remains until the layer is merged
+Watercolor moves water and pigment on 4×4-pixel paper cells. A coarser
+velocity grid carries a moving wash. On the paper grid, water spreads,
+collects at the edges and evaporates. Saved watercolor wetness remains until the layer is merged
 down or the next Watercolor stroke on it bakes the wetness into the layer.
 
 ## References

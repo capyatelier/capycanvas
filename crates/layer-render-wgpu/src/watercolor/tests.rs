@@ -245,6 +245,35 @@ impl Harness {
     }
 }
 
+#[test]
+fn a_wet_field_copy_rewinds_pigment_and_velocity_across_a_tile_edge() {
+    let h = Harness::new(false);
+    let tiles = [[1, 0], [0, 0]];
+    let mut live = h.layer_in(&tiles, [512, 256]);
+    for tile in tiles {
+        h.set_tile(&live, tile, |[x, y]| prewet(1.4 + y as f32 / 256., x as f32 / 256.));
+    }
+    live.push_coarse_forces(&[CoarseForce::from_velocity([64., 32.], 10., [1.7, 0.4], 1.)]);
+    h.steps(&mut live, 0..5, TRANSPORT);
+    let memory = h.run(|encoder| history::Fields::capture(&live, encoder));
+    let restore = || h.run(|encoder| memory.restore(&h.r.device, encoder, &tiles).unwrap());
+    let original = h.tile_rgba(&live, 0, tiles[0]);
+    let mut rewound = restore();
+    for serial in 5..13 {
+        for tile in tiles {
+            for field in 0..4 {
+                let a = h.tile_field(&live, field, tile);
+                let b = h.tile_field(&rewound, field, tile);
+                assert!(a == b, "field {field} tile {tile:?} tick {serial}, first differing byte {:?}", a.iter().zip(b).position(|(a, b)| *a != b));
+            }
+        }
+        h.steps(&mut live, serial..serial + 1, TRANSPORT);
+        h.steps(&mut rewound, serial..serial + 1, TRANSPORT);
+    }
+    assert!(original != h.tile_rgba(&live, 0, tiles[0]));
+    assert!(original == h.tile_rgba(&restore(), 0, tiles[0]));
+}
+
 fn tick(serial: u64) -> Tick {
     Tick { grow: serial.is_multiple_of(4) }
 }
@@ -686,7 +715,7 @@ fn fixed_60hz_clock_produces_identical_fields_across_display_rates_and_switches(
                 let now_ns = seg_start_ns + frame * 1_000_000_000 / u64::from(hz);
                 let due = timeline.due_paced(now_ns + 4_000_000, strain, super::timeline::MAX_STEPS_PER_FRAME, 1);
                 for _ in 0..due {
-                    let tick = timeline.tick();
+                    let tick = timeline.tick(0);
                     h.run(|encoder| h.step(encoder, &mut layer, tick, Look::default()));
                     timeline.advance();
                 }
@@ -699,7 +728,7 @@ fn fixed_60hz_clock_produces_identical_fields_across_display_rates_and_switches(
                 fields.push(h.tile_field(&layer, f, t));
             }
         }
-        (fields, h.totals(&layer, &tiles), timeline.paper(), timeline.tick().grow)
+        (fields, h.totals(&layer, &tiles), timeline.paper(), timeline.tick(0).grow)
     };
 
     let ref_60 = run_schedule(&[(60, 60)], 0);
@@ -736,7 +765,7 @@ fn the_timeline_runs_due_steps_and_drops_what_it_cannot_catch_up() {
     assert_eq!({ timeline }.due(1_000 * ms + 16_666_666), 0);
     assert_eq!(timeline.due(1_034 * ms), 2);
     for grow in [true, false] {
-        assert_eq!(timeline.tick(), Tick { grow });
+        assert_eq!(timeline.tick(0), Tick { grow });
         timeline.advance();
     }
     assert_eq!(timeline.seal(), Some(1_033_333_334));
@@ -749,7 +778,7 @@ fn the_timeline_runs_due_steps_and_drops_what_it_cannot_catch_up() {
     assert_eq!(timeline.paper(), 4 * 6, "four reference 60 Hz steps");
     timeline.stop();
     timeline.start(3_000 * ms);
-    assert_eq!((timeline.tick(), timeline.paper()), (Tick { grow: true }, 4 * 6));
+    assert_eq!((timeline.tick(0), timeline.paper()), (Tick { grow: true }, 4 * 6));
     assert_eq!(timeline.due(3_017 * ms), 1);
 }
 
@@ -769,7 +798,7 @@ fn each_step_is_due_at_the_instant_the_timeline_names() {
 #[test]
 fn growth_comes_every_fifteenth_of_a_second_of_paper_time() {
     let mut timeline = Timeline::default();
-    let grown: Vec<u64> = (0..60).filter(|_| { let grow = timeline.tick().grow; timeline.advance(); grow }).collect();
+    let grown: Vec<u64> = (0..60).filter(|_| { let grow = timeline.tick(0).grow; timeline.advance(); grow }).collect();
     assert_eq!(grown, (0..15).map(|i| i * 4).collect::<Vec<_>>());
 }
 
@@ -2366,7 +2395,7 @@ fn sub_threshold_rim_transfer_forwards_drift_and_schedules_neighbour_within_stal
         let target = crate::layer_tests::placement::target(&doc);
         let mut wet = super::Wet::default();
         let charge = h.r.raster_tiers.paint.charge(0);
-        wet.create(target, layer, super::wet::Context { paper: None, selection: None, alpha_locked: false }, false, charge);
+        wet.create(target, layer, super::wet::WashState::new(super::wet::Context { paper: None, selection: None, alpha_locked: false }, false), charge);
         for &tile in &tiles {
             wet.wrote(target, tile);
         }

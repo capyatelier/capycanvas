@@ -110,7 +110,7 @@ impl CanvasRenderer for Recorder {
     fn wet_status(&mut self) -> layer_render::WetStatus {
         layer_render::WetStatus {
             wet: self.wet.wet.clone(), dropped: std::mem::take(&mut self.wet.dropped), quiet: std::mem::take(&mut self.wet.quiet),
-            unowned: std::mem::take(&mut self.wet.unowned),
+            unowned: std::mem::take(&mut self.wet.unowned), restores: self.wet.restores.as_mut().map(std::mem::take),
         }
     }
     fn end_wash(&mut self, target: layer_core::authored::SourceTarget, pending: layer_core::raster::RasterIdentity) { self.ended.push((target, pending)); }

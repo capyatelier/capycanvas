@@ -20,7 +20,7 @@ The renderer implements these bounded kinds of state:
 | --- | --- | --- | --- |
 | Stroke coverage | two sparse R32Float 256×256 pages per touched color page | keyed to layer + stroke ID | uniform accumulation |
 | Starting paint | one immutable sparse RGBA page per touched color page | keyed to layer + stroke ID | partial-opacity pointwise paint, erase and retouch |
-| Watercolor wash | per-layer atlas of 64×64-cell slots: f32 water, pigment, flow, deposit, dry-tooth coverage and hold, packed contact coverage for the sixteen pixels in a cell, extent words, links, paper, coarse momentum grid and per-stroke GPU brush records | from its first dab until the capture that ends it is backed | simulated flow, written into the layer's pages |
+| Watercolor wash | per-layer atlas of 64×64-cell slots: f32 water, pigment, flow, deposit and hold, dry-tooth coverage and packed contact coverage for the sixteen pixels in a cell, extent words, links, paper, coarse momentum grid and per-stroke GPU brush records | from its first dab until the capture that ends it is backed | simulated flow, written into the layer's pages |
 | Watercolor wetness | one sparse R32Float surface per saved page; saved as U8/U16 tiles | persistent until merge | material identity and live edges of saved watercolor layers |
 | Wet brush reservoir | two 64×64 RGBA32Float textures | active wet stroke; reused | spatial carried RGB + paint amount for oils/gouache |
 
@@ -52,8 +52,8 @@ only lifecycle contract needed by the renderer:
   batch carries what it picked up.
 
 The engine never merges batches across stroke identity or past a stroke-end
-boundary. Undo and load restore committed raster tiles rather than replaying
-strokes.
+boundary. Undo and load restore committed pixels. Recent Watercolor history can also
+restore the moving wash.
 
 ## Material transfer
 
@@ -105,44 +105,30 @@ immediate one-contact destination ordering.
 
 ## Layer-wide watercolor
 
-A Watercolor stroke paints a wash that the renderer simulates on its layer. Only
-accepted dabs paint: each persistent dab injects water and pigment in the frame
-that carries it, a replayed batch skips the dabs its stroke has already
-injected, and predicted dabs neither inject nor draw. At stroke start the
-renderer snapshots a GPU brush record from the brush's diameter, water load,
-capacity, paint absorbance, pull, sharpness, bristle/blot character, ridge, hair
-drag, tip shape and seeded hair tracks, plus a tip pigment compartment and
-starting wetness sample. Each accepted contact advances bent teardrop/shaped-tip
-kinematics (Pointed round, Flat, Mop, Rigger or Filbert) from position, pressure,
-sample interval and tilt, exchanges water and pigment against the frame-opening
-reservoir with bristle character, dry-paper tooth, free-film/halo lift and tip
-exchange, applies rework ridge flux and six-track hair shear, and feeds coarse
-momentum forcing. Each inject accounts for clean paint and picked-up pigment
-separately in each colour channel. After a moving tip lays extra film, the next
-input frame reads the remaining brush load even if the paper clock skips a
-tick. An advancing wash or a lift can exchange pigment between the belly and tip, up to their
-equilibrium concentrations. On pen-up, a dwell-gated lift bead
-transfers capped excess water and pigment from the remaining belly load. The
-wash keeps flowing, spreading and drying after pen-up. It keeps each 256×256
-tile it reaches as a slot of 64×64 cells, 4×4 pixels each, in the layer's atlas:
-water moves by a coarse momentum advector plus a five-direction two-rate lattice
-Boltzmann flow whose links the layer's Paper blocks, an extent mask grows into
-wet cells 15 times a second of paper time, and wet/dry coverage with dry-brush
-tooth shapes the baked edge. Positive film transfer depends on both contact
-time and distance travelled across the brush footprint. For fine marks, the
-bake distributes pigment over the individual document pixels the tip touched.
-The paper edge takes over when the brush spans the spread filter and the
-contact is at least two paper cells across. A change to a partially covered
-cell can show up to sixteen
-times as strongly in one of those pixels. The refresh threshold accounts for
-that. The selection closes the links of the cells it excludes. The wash steps on a fixed 60 Hz clock of paper time (at most two steps
-a frame) paced by measured GPU tile cost; coarse momentum demotes cleanly to
-lattice-only between strokes when full steps exceed frame budget. It freezes
-once its wettest cell has stayed settled for half a second of paper time, or
-once 20 seconds of paper time have passed since its last ink. A frozen wash
-stops stepping and growing but keeps its atlas: the engine then ends it with a
-capture, whose frame writes every tile that trails the wash, and the renderer
-releases the atlas once that capture is backed.
+Watercolor paints accepted contacts once and skips predictions. At pen-down the
+renderer opens a brush record with water and pigment in its belly and tip.
+Position, pressure, tilt and the time between samples determine where the tip
+touches the paper. The brush lays water and pigment along that path, picks up
+paint from wet paper and catches on the grain of dry paper. A moving tip pushes
+pigment ahead and drags it along its bristles. The record accounts for clean
+paint and picked-up pigment separately in each colour channel. The next input
+frame uses what remains even when the wash took no simulation step. Holding
+the brush still before lifting can leave a bead from the remaining load.
+
+Each 256×256-pixel tile holds 64×64 paper cells. A coarse velocity grid carries
+the moving wash. A five-direction, two-rate lattice moves water between paper
+cells, and the selection closes its excluded faces. The wet edge can spread
+15 times per second of paper time. For fine marks, the bake distributes pigment
+over the individual pixels the tip touched. A change to a partly covered cell
+can show up to sixteen times as strongly in one pixel, which the refresh
+threshold accounts for.
+
+The wash uses fixed 1/60-second steps and runs at most two per frame. Measured
+GPU cost sets the pace. Between strokes the renderer can turn off coarse flow
+and continue on the paper grid. It freezes the wash after half a second of
+settled paper time or after 20 seconds of paper time since the last ink. Its
+ending capture writes every tile still behind the wash. The renderer releases
+the atlas once the capture is backed.
 
 The wash writes into its layer's own live pages. A write bakes the layer's
 pixels from before the wash under the wash's paint, as an ordinary raster write
@@ -160,6 +146,12 @@ that reads the layer, parking and quit) it captures the wash as the layer's root
 with `refresh_raster`, once the input queued before the request has been drawn.
 An action that writes a wet layer first hands it over with an ending capture,
 and the wash ends at that root.
+
+Starting another stroke in a moving wash records the layer as it looks at
+pen-down. Undo returns to that point. Redo returns to the point where Undo
+interrupted the wash. For recent strokes, when memory allows, the renderer also keeps the water,
+pigment and flow on the GPU so the wash can continue from either point.
+Evicting this copy leaves the exact captured pixels available in history.
 
 Tool Options and Brush Settings expose Brush shape under Tip (Pointed round,
 Flat, Mop, Rigger and Filbert) and promote Water load as Watercolor's primary
@@ -268,7 +260,7 @@ WebGPU read/write rules; each page kernel writes its whole inactive page.
 ## Painter presets and benchmark proof
 
 Preset IDs 15–24 cover Textured Flat, Dry Scumble, Pastel Block, Transparent
-Glaze, Opaque Gouache, Watercolor Wash, Wet Watercolor, Loaded Oil, Palette
+Glaze, Opaque Gouache, Round Wash, Wet-in-Wet Round, Loaded Oil, Palette
 Knife, and Natural Blender. Every sample uses four medium/large,
 pressure-varying strokes in a shared coral/indigo/gold/teal palette over
 localized swatches.
@@ -306,8 +298,8 @@ simulated wash replaced. See the `artifacts/brush-validation/README.md`.
 
 ## Future physical paint boundary
 
-A later physical prototype may add pigment load, paper absorption, height, or
-bristle state. It should preserve this ownership:
+Further persistent material channels, such as paint height, follow the same
+ownership rules:
 
 - add versioned sparse material channels behind `layer-render-wgpu`;
 - sample them in feature-specific GPU passes, never on the CPU;
@@ -318,6 +310,6 @@ bristle state. It should preserve this ownership:
 - retain the current dry, uniform, bounded smudge, ordered liquify, and bounded wet
   reservoir paths for brushes that do not request the more expensive simulation.
 
-The Watercolor wash already changes with time. It keeps predictions out of its
-state and makes its pixels durable through raster captures rather than material
-checkpoints; see [layer-wide watercolor](#layer-wide-watercolor).
+Watercolor saves the captured pixels in the drawing. Its GPU checkpoints keep
+recent flow available for Undo and Redo while the drawing is open. See
+[layer-wide watercolor](#layer-wide-watercolor).

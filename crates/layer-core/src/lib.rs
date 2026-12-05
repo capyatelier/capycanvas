@@ -2735,7 +2735,7 @@ pub struct Editor {
 #[derive(Debug)]
 struct Amend { inverse: Edit, from: u64, to: u64 }
 #[derive(Debug)]
-struct Refresh { target: SourceTarget, pending: raster::RasterRevision, predecessor: raster::RasterRevision }
+struct Refresh { stroke_boundary: bool, target: SourceTarget, pending: raster::RasterRevision, predecessor: raster::RasterRevision }
 pub(crate) fn json_len(value: &impl serde::Serialize) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
@@ -3188,27 +3188,61 @@ impl Editor {
         Ok(entry)
     }
     pub fn refresh_raster(&mut self, target: SourceTarget, expected: raster::RasterIdentity, revision: raster::RasterRevision) -> Result<(), DocumentError> {
+        self.refresh_raster_after(target, expected, revision, false)
+    }
+    pub fn keep_wash_predecessor(&mut self, target: SourceTarget, mut revision: raster::RasterIdentity) {
+        for refresh in self.refreshes.iter_mut().rev() {
+            if refresh.target == target && refresh.pending.identity() == revision {
+                refresh.stroke_boundary = true;
+                revision = refresh.predecessor.identity();
+            }
+        }
+    }
+    pub fn refresh_submitted_wash(&mut self, target: SourceTarget, expected: raster::RasterIdentity, revision: raster::RasterRevision) -> Result<(), DocumentError> {
+        self.refresh_raster_after(target, expected, revision, true)
+    }
+    fn refresh_raster_after(&mut self, target: SourceTarget, expected: raster::RasterIdentity, revision: raster::RasterRevision, submitted: bool) -> Result<(), DocumentError> {
         self.settle_refreshes()?;
         let current = self.document.target_raster(target).ok_or(DocumentError::MissingTarget(target))?;
         if current.identity() != expected {
             return Err(DocumentError::InvalidLayerOperation("The layer changed before it was refreshed"));
         }
-        if !current.host_backed() || self.refreshes.iter().any(|refresh| refresh.target == target) {
+        if !submitted && (!current.host_backed() || self.refreshes.iter().any(|refresh| refresh.target == target)) {
             return Err(DocumentError::InvalidLayerOperation("Wait for the layer's previous capture"));
         }
         let Edit::SetRaster { revision: predecessor, .. } = self.document.apply(Edit::SetRaster { target, revision: revision.clone() })? else {
             return Err(DocumentError::InvalidLayerOperation("A raster refresh must replace one raster"));
         };
-        self.refreshes.push(Refresh { target, pending: revision, predecessor });
+        if submitted { self.keep_wash_predecessor(target, predecessor.identity()); }
+        self.refreshes.push(Refresh { stroke_boundary: submitted, target, pending: revision, predecessor });
         self.update_memory();
         Ok(())
     }
     pub fn settle_refreshes(&mut self) -> Result<(), DocumentError> {
+        if self.refreshes.is_empty() { return Ok(()); }
         let (mut settled, mut failure) = (false, None);
-        for refresh in std::mem::take(&mut self.refreshes) {
+        let mut failed = BTreeMap::new();
+        for mut refresh in std::mem::take(&mut self.refreshes) {
+            if let Some(root) = failed.get(&refresh.predecessor.identity()) {
+                refresh.predecessor = raster::RasterRevision::clone(root);
+            }
             if refresh.pending.host_backed() { settled = true; continue; }
             if !refresh.pending.failed() { self.refreshes.push(refresh); continue; }
             settled = true;
+            failed.insert(refresh.pending.identity(), refresh.predecessor.clone());
+            if refresh.stroke_boundary {
+                fn replace(edit: &mut Edit, refresh: &Refresh) {
+                    match edit {
+                        Edit::SetRaster { target, revision } if *target == refresh.target && *revision == refresh.pending => {
+                            *revision = refresh.predecessor.clone();
+                        }
+                        Edit::Batch(edits) => edits.iter_mut().for_each(|edit| replace(edit, refresh)),
+                        _ => {}
+                    }
+                }
+                for entry in self.undo.iter_mut().chain(&mut self.redo) { replace(&mut entry.edit, &refresh); }
+                for amend in &mut self.amends { replace(&mut amend.inverse, &refresh); }
+            }
             if self.document.target_raster(refresh.target).is_some_and(|root| root.identity() == refresh.pending.identity())
                 && let Err(error) = self.document.apply(Edit::SetRaster { target: refresh.target, revision: refresh.predecessor.clone() }) {
                 failure.get_or_insert(error);

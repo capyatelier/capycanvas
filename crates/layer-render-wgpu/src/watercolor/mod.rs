@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 mod coarse;
 mod frame;
+mod history;
 mod timeline;
 mod wet;
 #[cfg(test)]

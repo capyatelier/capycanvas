@@ -39,7 +39,15 @@ pub(crate) struct Legacy {
 
 impl WgpuRasterizer {
     fn restart_at(&self, packet: FramePacket<'_>, target: SourceTarget) -> Option<Op> {
-        if packet.restore_rasters.iter().any(|(restored, _)| *restored == target) { return Some(Op::Drop(target)); }
+        if let Some((_, root)) = packet.restore_rasters.iter().find(|(restored, _)| *restored == target) {
+            let revision = root.identity();
+            let resume = self.wet.restore_input(target, revision, packet.scene.target_extent(target)).is_some_and(|saved| {
+                !self.transform_preview.iter().any(|p| p.target == target || p.companion(packet.scene).is_some_and(|c| c.target == target))
+                    && packet.dab_batches.iter().find(|b| b.target == target && b.kind != DabBatchKind::Preview)
+                        .is_none_or(|batch| simulated(batch) && saved.state.context == Context::of(&batch.style))
+            });
+            return Some(Op::Restore(target, revision, resume));
+        }
         let live = self.wet.target(target).is_some_and(|wet| !wet.ended) && !self.resets(packet);
         self.root_changed(packet.scene, target).then_some(if live { Op::Disown(target) } else { Op::Drop(target) })
     }
@@ -91,15 +99,25 @@ impl WgpuRasterizer {
         let mut plan = Plan { ready: true, settling, ..Default::default() };
         if settling { return plan; }
         let (mut outputs, mut required) = (BTreeSet::new(), BTreeSet::new());
-        let restarts: BTreeMap<_, _> = self.wet.targets().keys().copied().chain(self.wet.marked()).filter_map(|target| Some((target, self.restart_at(packet, target)?))).collect();
+        let restarts: BTreeMap<_, _> = self.wet.targets().keys().copied().chain(self.wet.marked()).chain(packet.restore_rasters.iter().map(|(target, _)| *target)
+            .filter(|target| matches!(target, SourceTarget::Paint(_)))).filter_map(|target| Some((target, self.restart_at(packet, target)?))).collect();
         let restarted: BTreeSet<_> = restarts.keys().copied().collect();
         let mut marks: BTreeMap<SourceTarget, Option<Watermark>> = restarts.iter()
             .map(|(&target, op)| (target, self.wet.watermark(target).filter(|_| matches!(op, Op::Disown(_))).map(|mark| Watermark { closed: true, ..mark }))).collect();
+        for (&target, op) in &restarts {
+            if let Op::Restore(_, revision, true) = op
+                && let Some(saved) = self.wet.restore_input(target, *revision, packet.scene.target_extent(target)) {
+                marks.insert(target, saved.mark);
+                if packet.dab_batches.iter().any(|b| b.target == target && b.kind == DabBatchKind::Persistent) {
+                    outputs.extend(saved.fields.tiles.iter().map(|&tile| (target, tile)));
+                }
+            }
+        }
         plan.ops.extend(restarts.into_values().map(|op| (0, op)));
         let (mut washes, mut ended) = (BTreeMap::new(), BTreeSet::new());
         for (&target, wet) in self.wet.targets().iter().filter(|(target, _)| !restarted.contains(*target)) {
             if wet.ended { ended.insert(target); continue; }
-            washes.insert(target, Wash { context: Some(wet.context.clone()), existing: true, ..Default::default() });
+            washes.insert(target, Wash { context: Some(wet.state.context.clone()), existing: true, ..Default::default() });
         }
         let backstop = |plan: &mut Plan, outputs: &mut BTreeSet<_>, marks: &mut BTreeMap<_, Option<Watermark>>, washes: &mut BTreeMap<SourceTarget, Wash>, position: usize, target: SourceTarget| {
             let Some(wash) = washes.remove(&target) else { return };
@@ -209,7 +227,7 @@ impl WgpuRasterizer {
                 paced.extend(held.iter().filter(|tile| !inked.contains(*tile)).filter_map(|&tile| match current {
                     None => Some((u64::MAX, f32::INFINITY, 0, target, tile)),
                     Some(wet) => Some((wet.overdue(tile, frame).unwrap_or(u64::MAX), wet.due(tile, ahead, frame)?,
-                        wet.written.get(&tile).map_or(0, |written| written.projection), target, tile)),
+                        wet.state.written.get(&tile).map_or(0, |written| written.projection), target, tile)),
                 }));
             }
             let extent = packet.scene.target_extent(target);
@@ -303,7 +321,7 @@ impl WgpuRasterizer {
         layer.select(selection.as_ref().and_then(|clip| clip.buffer.as_ref()));
         let charge = self.raster_tiers.paint.charge(0);
         let binary = scene.color_mode(batch.target) == layer_core::color::LayerColorMode::TwoTone;
-        self.wet.create(batch.target, layer, Context::of(&batch.style), binary, charge).selection = selection;
+        self.wet.create(batch.target, layer, super::wet::WashState::new(Context::of(&batch.style), binary), charge).state.selection = selection;
         Ok(())
     }
 
@@ -327,6 +345,11 @@ impl WgpuRasterizer {
         while self.wet_plan.ops.front().is_some_and(|(at, _)| *at <= position) {
             let Some((_, op)) = self.wet_plan.ops.pop_front() else { break };
             match op {
+                Op::Restore(target, revision, resume) => {
+                    let upcoming = self.wet_plan.cold_tiles.get(&target).map_or(&[][..], Vec::as_slice);
+                    self.wet.rewind(&self.device, &self.raster_tiers.paint, encoder, (target, revision), resume.then_some(upcoming), now)?;
+                    self.wet.clear_frame_decision(target);
+                }
                 Op::Drop(target) => {
                     self.wet.forget(target);
                     self.wet.clear_frame_decision(target);
@@ -355,6 +378,9 @@ impl WgpuRasterizer {
                     settled?;
                 }
                 Op::Inject(items) => {
+                    if let Some((index, _)) = items.iter().find(|&&(i, skip)| skip == 0 && packet.dab_batches[i].first_stroke_dab == 0 && packet.dab_batches[i].dab_count > 0) {
+                        self.wet.confirm_predecessor(packet.dab_batches[*index].target, &self.raster_tiers.paint, encoder);
+                    }
                     if !self.wet.frame_prepared() {
                         self.prepare_frame_wet(packet, &items);
                     }
@@ -431,7 +457,7 @@ impl WgpuRasterizer {
         scan_items(first_items, &stopped);
         for (_, op) in &self.wet_plan.ops {
             match op {
-                Op::Backstop(t) | Op::Drop(t) | Op::Disown(t) | Op::Close(t) => { stopped.insert(*t); }
+                Op::Restore(t, ..) | Op::Backstop(t) | Op::Drop(t) | Op::Disown(t) | Op::Close(t) => { stopped.insert(*t); }
                 Op::Inject(more) => scan_items(more, &stopped),
                 Op::Settle(_) => {}
             }
@@ -479,7 +505,7 @@ impl WgpuRasterizer {
         let mut later_batches = Vec::new();
         for (_, op) in &self.wet_plan.ops {
             match op {
-                Op::Backstop(t) | Op::Drop(t) | Op::Disown(t) | Op::Close(t) if *t == target => break,
+                Op::Restore(t, ..) | Op::Backstop(t) | Op::Drop(t) | Op::Disown(t) | Op::Close(t) if *t == target => break,
                 Op::Inject(more) => {
                     for &(index, skip) in more {
                         if packet.dab_batches[index].target == target {
@@ -518,6 +544,7 @@ impl WgpuRasterizer {
         let targets: Vec<_> = self.wet.targets().keys().copied().collect();
         for &target in &targets { self.read_bases(target, encoder)?; }
         let stepped = if packet.commit_rasters { self.wet.step(&self.device, &self.queue, &mut self.uploads, encoder, now)? } else { Vec::new() };
+        let mut checkpoints = Vec::new();
         for (target, planned) in writes {
             let Some(wet) = self.wet.target(target).filter(|wet| !wet.ended) else { continue };
             let flush = planned.reset || planned.capture.is_some();
@@ -528,9 +555,18 @@ impl WgpuRasterizer {
             };
             self.write_wash(target, tiles, flush, packet.scene, encoder)?;
             self.wet.note_due(target);
-            if let Some(root) = &planned.capture { self.wet.capture(target, root); }
+            if let Some(root) = &planned.capture {
+                let ending = self.wet.target(target).is_some_and(|wet| wet.ending == Some(root.identity()));
+                if ending || !packet.dab_batches.iter().any(|batch| batch.target == target && batch.dab_count > 0) {
+                    checkpoints.push((target, root.identity(), ending));
+                }
+                self.wet.capture(target, root);
+            }
         }
         self.wet.sample_activity(&self.device, encoder, &stepped);
+        for (target, revision, ending) in checkpoints {
+            self.wet.remember_history(target, revision, ending, &self.raster_tiers.paint, encoder);
+        }
         if let Some(reservation) = self.wet_reservation.take() { self.commit_raster_working(reservation); }
         Ok(())
     }
@@ -542,7 +578,7 @@ impl WgpuRasterizer {
     }
 
     fn write_wash(&mut self, target: SourceTarget, tiles: Vec<[u32; 2]>, flush: bool, scene: SceneView<'_>, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
-        let Some(alpha_locked) = self.wet.target(target).filter(|_| !tiles.is_empty()).map(|wet| wet.context.alpha_locked) else { return Ok(()) };
+        let Some(alpha_locked) = self.wet.target(target).filter(|_| !tiles.is_empty()).map(|wet| wet.state.context.alpha_locked) else { return Ok(()) };
         let frame = self.wet.frames();
         let mut seen = BTreeSet::new();
         let ready: Vec<[u32; 2]> = tiles.into_iter().filter(|&tile| seen.insert(tile)
@@ -563,9 +599,9 @@ impl WgpuRasterizer {
                 let page = prepared_raster_output(layer.pages.iter_mut().find(|page| page.coordinate == tile))?;
                 let write = page.active_mut().write(&intent, &receipt).ok_or(GpuRasterError::Invariant("a wet tile's live page is not writable"))?;
                 let wet = self.wet.stepping_mut(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
-                let base = wet.bases.get(&tile).ok_or(GpuRasterError::Invariant("a wet tile has no base"))?.as_ref();
+                let base = wet.state.bases.get(&tile).ok_or(GpuRasterError::Invariant("a wet tile has no base"))?.as_ref();
                 write.value().preview.set(None);
-                wet.layer.bake_prepared(encoder, tile, base, &write.value().view, finish)?;
+                wet.layer.bake_prepared(encoder, tile, base.map(|base| &base.view), &write.value().view, finish)?;
                 let written = write.encoded(layer_core::raster::ContentName::fresh()).certified(crate::resident::Delta::InPlace(PixelRect::full([PAGE_SIZE; 2])))
                     .publish(&receipt);
                 self.record_raster_write(target, written)?;
@@ -581,12 +617,12 @@ impl WgpuRasterizer {
         let unread: Vec<_> = self.wet.target(target).map_or_else(Vec::new, |wet| wet.unread().collect());
         for tile in unread {
             let base = self.wet_base(target, tile, encoder)?;
-            self.wet.target_mut(target).unwrap().bases.insert(tile, base);
+            self.wet.target_mut(target).unwrap().state.bases.insert(tile, base);
         }
         Ok(())
     }
 
-    fn wet_base(&mut self, target: SourceTarget, tile: [u32; 2], encoder: &mut CommandEncoder) -> Result<Option<wgpu::TextureView>, GpuRasterError> {
+    fn wet_base(&mut self, target: SourceTarget, tile: [u32; 2], encoder: &mut CommandEncoder) -> Result<Option<super::wet::WetBase>, GpuRasterError> {
         const UNADMITTED: GpuRasterError = GpuRasterError::Invariant("a wet base was not admitted before its dab");
         let empty = crate::raster::contents::empty_page(self.wet.target(target).map_or([0; 2], |wet| wet.layer.extent()), RasterPlane::Color, tile);
         let version = self.current_raster_version(target, RasterPlane::Color, tile)?;
@@ -599,7 +635,11 @@ impl WgpuRasterizer {
             format: self.device.working_format(), usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
         });
         encoder.copy_texture_to_texture(texture.as_image_copy(), copy.as_image_copy(), PAGE);
-        Ok(Some(copy.create_view(&Default::default())))
+        let bytes = u64::from(PAGE.width * PAGE.height * copy.format().block_copy_size(None).unwrap());
+        drop(self.wet_reservation.as_mut().and_then(|held| held.split(bytes)));
+        let base = super::wet::WetBase { view: copy.create_view(&Default::default()), charge: Arc::new(self.raster_tiers.paint.charge(bytes)) };
+        encoder.hold(base.charge.clone());
+        Ok(Some(base))
     }
 
     pub(crate) fn accept_wet(&mut self) {

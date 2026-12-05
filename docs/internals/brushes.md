@@ -527,15 +527,16 @@ passes per page or batch; only preparing decoded source tiles, a page's
 starting paint, a pen-up edge or healing ends it. Dry, clone and healing
 batches keep one pass each: sharing a pass across them added about 0.8 ms of
 GPU time per update on the MovinkPad 11. A frame's commands and bindings stay allocated until the GPU finishes it.
-A frame therefore consumes input only until its committed contacts reach 512
-page jobs; Dither charges its larger batches as equivalent six-contact groups.
-A slower device keeps the rest of the input queued
-for the next frame instead of building one frame from its whole backlog. A
-Watercolor wash runs at most two steps a frame, so a device that falls behind
-drops the steps it cannot catch up instead of piling them up. A replay that
-repaints a whole stroke, after a taper repair or a renderer rebuild, is
-submitted in windows of at most 512 page jobs; the layer is captured once, after
-the last window, so the result matches a single-frame replay.
+Wet material, smudge and Liquify contacts have a per-frame allowance of 512
+page jobs. Dither charges its larger batches as equivalent six-contact groups.
+The engine queues the remaining input for a later frame. Watercolor has its
+own schedule. Its paper clock advances at most two simulation steps per
+frame. Accepted contacts can inject paint even on frames without a step.
+Save and history use the pixels captured from that wash. See
+[layer-wide watercolor](../reference/painterly-paint-state.md#layer-wide-watercolor).
+
+When a taper repair or renderer rebuild replays material page jobs, the
+engine captures the layer after the final window.
 
 Liquify composes eight-dab chunks into retained displacement and footprint maps,
 then reconstructs changed color from the original source. At Fit zoom, a cached

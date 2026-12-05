@@ -1260,6 +1260,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn queue_target_restore(&mut self, target: SourceTarget) {
         if let Some(current) = self.document().target_raster(target).cloned() {
             self.restore_rasters.retain(|(t, _)| *t != target);
+            self.wet.expect_restore(target, current.identity());
             self.restore_rasters.push((target, current));
             self.raster_dirty = true;
         }
@@ -1559,7 +1560,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn navigate(&mut self, redo: bool) -> Result<bool, DocumentError> {
         self.clear_liquify_preview();
         self.require_renderer_color(self.history_color(redo))?;
-        if self.wet.in_flight() {
+        if self.wet.history_waits_for_refresh() {
             return Err(DocumentError::InvalidLayerOperation("Raster backing is busy; retry the edit"));
         }
         self.flush_pending_edits()?;
@@ -1589,6 +1590,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 document.target_raster(*target).is_some()
                     && !changed.iter().any(|(id, _)| id == target)
             });
+            for (target, root) in &changed { self.wet.expect_restore(*target, root.identity()); }
             self.restore_rasters.extend(changed);
         }
         self.transform_preview = None;
@@ -2003,20 +2005,24 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             });
         let operation = packet.operation();
         let result = match result.map(|()| self.backend.submission_turn(packet, self.transform_preview.as_ref())) {
-            Ok(SubmissionTurn::Ready(ready)) => self.backend.submit_ready(ready, packet).map(Some),
-            Ok(SubmissionTurn::Held) => Ok(None),
-            Ok(SubmissionTurn::Refused(refusal, error)) if B::is_memory_refusal(&error) => return self.refuse_operation(refusal),
-            Ok(SubmissionTurn::Refused(_, error)) | Err(error) => Err(error),
+            Ok(SubmissionTurn::Ready(ready)) => self.backend.submit_ready(ready, packet).map_err(|e| (None, e)),
+            Ok(SubmissionTurn::Held) => { self.pending_frame = Some(PreparedFrame { held: true, ..frame }); return Ok(()); }
+            Ok(SubmissionTurn::Refused(refusal, error)) => Err((Some(refusal), error)),
+            Err(error) => Err((None, error)),
         };
         let result = match result {
-            Ok(None) => { self.pending_frame = Some(PreparedFrame { held: true, ..frame }); return Ok(()); }
-            Err(error) if B::is_memory_refusal(&error) => {
-                let drawn = self.admitted_samples.last().filter(|_| self.active_stroke.as_ref().is_some_and(|active| active.id == operation)).map_or(0, |(dabs, _)| *dabs);
-                let refusal = self.backend.take_refused_stroke().unwrap_or(layer_render::Refusal { stroke: operation, drawn });
-                self.refuse_operation(refusal)?;
-                return self.refuse_reported_edits().map(drop);
-            },
-            result => result.map(drop).map_err(EngineError::Backend),
+            Ok(()) => Ok(()),
+            Err((refusal, error)) => {
+                for restore in layer_render::refuse_wet_restores(&mut self.backend, packet.restore_rasters) { self.wet.acknowledge(restore); }
+                if B::is_memory_refusal(&error) {
+                    if let Some(refusal) = refusal { return self.refuse_operation(refusal); }
+                    let drawn = self.admitted_samples.last().filter(|_| self.active_stroke.as_ref().is_some_and(|active| active.id == operation)).map_or(0, |(dabs, _)| *dabs);
+                    let refusal = self.backend.take_refused_stroke().unwrap_or(layer_render::Refusal { stroke: operation, drawn });
+                    self.refuse_operation(refusal)?;
+                    return self.refuse_reported_edits().map(drop);
+                }
+                Err(EngineError::Backend(error))
+            }
         };
         if result.is_ok() {
             for batch in packet
@@ -2036,6 +2042,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         if result.is_ok() {
             let active = self.active_stroke.as_ref().map(|active| active.id);
+            self.wet.capture_receipt(packet, self.completed_publication.as_ref());
             if self.wet.submitted(packet.dab_batches, commit_rasters, active) && let Some(active) = &mut self.active_stroke { active.wet_submitted = true; }
         }
 
@@ -2192,7 +2199,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let active = self.active_stroke.as_ref().is_some_and(|active| active.id == stroke);
         if active { self.cancel_active(); self.liquify_preview = None; }
         if layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, stroke, false) || active { self.pending_frame = None; }
-        if stroke.0 == 0 { self.restore_rasters.clear(); return; }
+        if stroke.0 == 0 {
+            self.restore_rasters.retain(|(target, root)| self.wet.awaits_restore(*target, root.identity()));
+            return;
+        }
         if let Some(cancelled) = self.stamp_journal.cancel(stroke) {
             if let Some(pub_rev) = cancelled.publication
                 && pub_rev.try_data().is_none()
@@ -4549,7 +4559,7 @@ mod tests {
         fn wet_status(&mut self) -> layer_render::WetStatus {
             layer_render::WetStatus {
                 wet: self.wet.wet.clone(), dropped: std::mem::take(&mut self.wet.dropped), quiet: std::mem::take(&mut self.wet.quiet),
-                unowned: std::mem::take(&mut self.wet.unowned),
+                unowned: std::mem::take(&mut self.wet.unowned), restores: self.wet.restores.as_mut().map(std::mem::take),
             }
         }
         fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) { self.ended.push((target, pending)); }

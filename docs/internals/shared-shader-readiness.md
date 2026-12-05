@@ -29,19 +29,18 @@ selection can wait for compilation, while later selections reuse those handles.
 Startup cannot fail because of shaders needed only by an unused brush.
 Each material operation compiles its own modules, specialized for brushes
 without contact; other contacts share a module that reads each dab's flags.
-Dry kernels for other blend modes and wet and watercolor page kernels are also
-specialized for the brush blend mode; Smudge has one per contact and blender kind.
+Dry kernels for other blend modes and wet material page kernels specialize
+for the brush blend mode. Smudge has one per contact and blender kind.
 Non-dry operations exclude dry relief. Deposit and coverage retain their
 captured contact capabilities.
 Material recipes use the captured contact flags, accumulation and blend mode, with
 separate entries for destination targets, gathering and reservoir exchange.
-Smudge and wet brushes prepare the page kernel their commits write and
-the color kernel their predictions write; wet brushes also prepare the
-reservoir exchange, all compute. Watercolor prepares one kernel that
-writes color, coverage and wetness for both. These kernels read only the
-pages around the page they write. Wet and watercolor brushes anticipate far
-variants of them, which read gathered taps, and the gathers after selection;
-only a batch whose taps reach beyond those pages waits for the ones it runs.
+Smudge and wet brushes prepare their committed page and prediction kernels.
+Wet brushes also prepare reservoir exchange. Distant taps require gathered
+pages and their kernels. Watercolor prepares its wash simulation, brush
+exchange and layer writes together. A selected stroke also needs its selection
+clip. A stroke over saved wetness prepares the kernel that bakes those older
+pages into the layer. Predicted Watercolor contacts draw no paint.
 Liquify prepares the selected mode's map kernel, its shared original-image
 reconstruction kernel and original mip reductions. Map recipes distinguish
 analytic untextured tips without a selection from the general coverage path.

@@ -505,14 +505,18 @@ impl Frame {
             refusal.steps &= !self.commit_rasters;
         }
         let abandoned = withdrew && self.batches.is_empty();
-        if abandoned { self.pending_rasters.fail("Not enough memory to submit the raster edit", |owner| owner.0 != 0 && refusals.iter().any(|refusal| refusal.stroke == owner)); }
+        if abandoned {
+            self.pending_rasters.fail("Not enough memory to submit the raster edit", |owner| owner.0 != 0 && refusals.iter().any(|refusal| refusal.stroke == owner));
+        }
         abandoned
     }
     fn refuse(&mut self, report: &FrameReport, refusal: layer_render::Refusal) -> std::task::Poll<bool> {
         let trimmed = layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, refusal.stroke, refusal.drawn != 0);
         if !trimmed && refusal.drawn != 0 && !self.batches.is_empty() { return std::task::Poll::Pending; }
         let retries = trimmed && !self.batches.is_empty();
-        if !retries { self.pending_rasters.fail("Not enough memory to submit the raster edit", |owner| owner == refusal.stroke); }
+        if !retries {
+            self.pending_rasters.fail("Not enough memory to submit the raster edit", |owner| owner == refusal.stroke);
+        }
         report.refuse(Refusal { number: 0, stroke: refusal.stroke, drawn: refusal.drawn, steps: !self.commit_rasters });
         std::task::Poll::Ready(retries)
     }
@@ -698,6 +702,7 @@ enum Command {
     MovingPixels(Option<(SourceTarget, layer_core::Selection)>),
     Retouch(Option<layer_render::RetouchPreparation>),
     Liquify(Option<SourceTarget>),
+    DiscardWash(SourceTarget),
     EndWash(SourceTarget, layer_core::raster::RasterIdentity),
     DisplayRate(u32),
     Regions(Option<layer_render::RegionPreparation>),
@@ -1486,12 +1491,14 @@ impl Drop for RenderWorker {
 }
 impl CanvasRenderer for RenderWorker {
     fn wet_status(&mut self) -> layer_render::WetStatus {
+        let current = self.in_flight.load(Ordering::Acquire) == 0 && !self.has_pending_submission();
         let mut status = self.report.wet.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         layer_render::WetStatus {
-            wet: status.wet.clone(), dropped: std::mem::take(&mut status.dropped), quiet: std::mem::take(&mut status.quiet),
-            unowned: std::mem::take(&mut status.unowned),
+            wet: status.wet.iter().copied().map(|mut wash| { if !current { wash.current_capture = None; } wash }).collect(), dropped: std::mem::take(&mut status.dropped), quiet: std::mem::take(&mut status.quiet),
+            unowned: std::mem::take(&mut status.unowned), restores: status.restores.as_mut().map(std::mem::take),
         }
     }
+    fn discard_wash(&mut self, target: SourceTarget) { let _ = self.send(Command::DiscardWash(target)); }
     fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) {
         let _ = self.send(Command::EndWash(target, pending));
     }
@@ -2604,6 +2611,7 @@ impl Worker {
                 Command::MovingPixels(pixels) => self.renderer.prepare_moving_pixels(pixels),
                 Command::Retouch(retouch) => self.renderer.prepare_retouch(retouch.as_ref()),
                 Command::Liquify(target) => self.renderer.prepare_liquify(target),
+                Command::DiscardWash(target) => self.renderer.discard_wash(target),
                 Command::EndWash(target, pending) => self.renderer.end_wash(target, pending),
                 Command::DisplayRate(hertz) => self.renderer.set_display_rate(hertz),
                 Command::Regions(regions)=>self.renderer.prepare_regions(regions.as_ref()),
@@ -2989,9 +2997,11 @@ impl Worker {
         if let Some(stroke) = self.renderer.take_retouch_miss() {
             report.retouch_miss.store(stroke.0, Ordering::Release);
         }
-        let layer_render::WetStatus { wet, dropped, quiet, unowned } = self.renderer.wet_status();
+        let layer_render::WetStatus { wet, dropped, quiet, unowned, restores } = self.renderer.wet_status();
         let mut status = report.wet.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = status.wet != wet || !dropped.is_empty() || !quiet.is_empty() || !unowned.is_empty();
+        let changed = status.wet.iter().map(|w| (w.target, w.stroke)).ne(wet.iter().map(|w| (w.target, w.stroke)))
+            || !dropped.is_empty() || !quiet.is_empty() || !unowned.is_empty() || restores.as_ref().is_some_and(|items| !items.is_empty());
+        if let Some(restores) = restores { status.record_restores(restores); }
         status.wet = wet;
         status.dropped.extend(dropped);
         status.quiet.extend(quiet);
@@ -3095,20 +3105,28 @@ impl Worker {
         report: &FrameReport,
         #[cfg(any(test, feature = "test-support"))] timing: &mut crate::timing::Timing,
     ) -> Result<bool, String> {
-        if frame.withdraw_refused(report) {
+        let withdrew = frame.withdraw_refused(report);
+        let drawn = if withdrew {
             self.renderer.set_canvas_transition(frame.canvas_transition);
             self.carried.0.append(&mut frame.pending_rasters.0);
-            return Ok(true);
+            Ok(true)
+        } else {
+            if frame.commit_rasters { frame.pending_rasters.take(&mut self.carried, frame.scene.view(), frame.stamp_publication.as_ref()); }
+            if self.initial_completion.is_some() || !startup.canvas_ready
+                || !self.renderer.can_submit() || !frame.dabs.is_empty() && !startup.brush_ready
+                || frame.waits_for_raster() && !self.renderer.raster_ready() {
+                return Ok(false);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            timing.begin(frame.queued_ns);
+            self.draw(frame, report, #[cfg(any(test, feature = "test-support"))] timing)
+        };
+        if !matches!(drawn, Ok(false)) && !frame.restore_rasters.is_empty() {
+            let refused = layer_render::refuse_wet_restores(&mut self.renderer, &frame.restore_rasters);
+            report.wet.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record_restores(refused);
         }
-        if frame.commit_rasters { frame.pending_rasters.take(&mut self.carried, frame.scene.view(), frame.stamp_publication.as_ref()); }
-        if self.initial_completion.is_some() || !startup.canvas_ready
-            || !self.renderer.can_submit() || !frame.dabs.is_empty() && !startup.brush_ready
-            || frame.waits_for_raster() && !self.renderer.raster_ready() {
-            return Ok(false);
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        timing.begin(frame.queued_ns);
-        if !self.draw(frame, report, #[cfg(any(test, feature = "test-support"))] timing)? { self.report_frame(report); return Ok(false); }
+        if withdrew { return Ok(true); }
+        if !drawn? { self.report_frame(report); return Ok(false); }
         if let Some((_, pub_rev)) = &frame.stamp_publication {
             self.backing_publications.push(pub_rev.clone());
         }
@@ -3236,6 +3254,7 @@ impl Worker {
                 return Ok(true);
             },
         }
+        frame.restore_rasters.clear();
         self.last_owner = Some(frame.scene.view().owner());
         if self.renderer.has_pending_submission() { frame.pending_rasters.0.clear(); }
         #[cfg(any(test, feature = "test-support"))]

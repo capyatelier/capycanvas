@@ -227,6 +227,32 @@ fn a_dry_contact_on_a_flowing_layer_is_held_until_its_handoff_is_submitted() {
 }
 
 #[test]
+fn the_next_watercolor_stroke_undoes_to_its_own_pen_down() {
+    let (mut input, mut engine, target) = watercolor_engine("Wet predecessor");
+    wet_stroke(&mut input, &mut engine, 1);
+    let first_up = root(&engine, target);
+    let checkpoint = engine.checkpoint();
+    engine.backend_mut().hold_captures = true;
+    input.push(event(10, PenPhase::Down, 8.)).unwrap();
+    engine.render_frame().unwrap();
+    let down = engine.document().target_raster(target).unwrap().clone();
+    assert_ne!(down.identity(), first_up);
+    assert_eq!(engine.checkpoint(), checkpoint);
+    assert!(!engine.has_active_stroke());
+    engine.render_frame().unwrap();
+    assert!(engine.has_active_stroke());
+    assert!(engine.backend().ended.is_empty());
+    down.publish(Ok(layer_core::raster::RasterData::default())).unwrap();
+    engine.backend_mut().hold_captures = false;
+    input.push(event(11, PenPhase::Move, 20.)).unwrap();
+    input.push(event(12, PenPhase::Up, 30.)).unwrap();
+    engine.render_frame().unwrap();
+    engine.render_frame().unwrap();
+    assert!(navigate(&mut engine, false));
+    assert_eq!(root(&engine, target), down.identity());
+}
+
+#[test]
 fn a_compatible_watercolor_contact_keeps_its_wash_and_a_new_context_ends_it() {
     let (mut input, mut engine, target) = watercolor_engine("Compatible contact");
     wet_stroke(&mut input, &mut engine, 1);
@@ -266,6 +292,116 @@ fn undo_of_a_wet_entry_ends_its_wash_and_redo_restores_what_was_shown() {
     engine.backend_mut().wet.quiet.push((target, 1));
     engine.render_frame().unwrap();
     assert_eq!((root(&engine, target), engine.backend().ended.len()), (handoff, 1), "a late quiet for the ended wash is harmless");
+}
+
+#[test]
+fn rewind_can_navigate_after_publication_while_the_outgoing_tiles_are_being_backed() {
+    use layer_core::raster::{RasterData, RasterPlane, RasterTile, TileKey};
+    let (mut input, mut engine, target) = watercolor_engine("Undo before backing");
+    engine.backend_mut().wet.restores = Some(Vec::new());
+    wet_stroke(&mut input, &mut engine, 1);
+    engine.backend_mut().hold_captures = true;
+    assert!(engine.undo().is_err());
+    engine.render_frame().unwrap();
+    let handoff = engine.document().target_raster(target).unwrap().clone();
+    assert!(engine.history_waits_for_wet());
+    let tile = RasterTile::pending(RasterPlane::Color.descriptor(engine.document().composition().color));
+    handoff.publish(Ok(RasterData { tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, tile)].into_iter().collect(), watercolor: None })).unwrap();
+    assert!(!handoff.host_backed() && !engine.history_waits_for_wet());
+    assert!(engine.undo().unwrap());
+    assert!(engine.can_redo());
+}
+
+fn undo_two_watercolor_contacts(name: &str) -> (InputProducer<PenEvent>, CanvasEngine<RecordingRenderer>, SourceTarget, u64, StrokeId) {
+    let (mut input, mut engine, target) = watercolor_engine(name);
+    engine.backend_mut().wet.restores = Some(Vec::new());
+    engine.render_frame().unwrap();
+    wet_stroke(&mut input, &mut engine, 1);
+    let first = engine.backend().persistent_batches.iter().find(|(_, start, _, count)| *start && *count != 0).unwrap().0;
+    wet_stroke(&mut input, &mut engine, 4);
+    let outgoing = root(&engine, target);
+    assert!(navigate(&mut engine, false));
+    assert_ne!(root(&engine, target), outgoing);
+    assert_eq!((engine.undo_len(), engine.redo_len()), (1, 1));
+    assert!(engine.is_wet(), "Undo must protect its pending restore before the backend confirms it");
+    (input, engine, target, outgoing, first)
+}
+
+#[test]
+fn save_after_undo_waits_for_its_matching_wet_restore_receipt() {
+    let (_, mut engine, target, old, stroke) = undo_two_watercolor_contacts("Save after wet Undo");
+    let restored = root(&engine, target);
+    let checkpoint = engine.checkpoint();
+    let end_count = engine.backend().ended.len();
+    let context = layer_render::WetContext {
+        paper: Some(engine.document().paper_binding(target)), selection: None, alpha_locked: false,
+    };
+    engine.backend_mut().hold_captures = true;
+    let save = engine.request_wet_capture(None, Some(1)).unwrap().expect("the queued restore is a wet boundary");
+    assert_eq!(engine.wet_capture(save), None);
+    engine.render_frame().unwrap();
+    assert_eq!(engine.backend().restored_rasters, [(target, restored)]);
+    assert_eq!(root(&engine, target), restored);
+    engine.backend_mut().wet.restores.as_mut().unwrap().push(layer_render::WetRestore { target, revision: old, wash: Ok(None) });
+    engine.backend_mut().wet.quiet.push((target, 1));
+    engine.render_frame().unwrap();
+    assert_eq!(engine.wet_capture(save), None, "an old receipt cannot release the Save");
+    assert_eq!(root(&engine, target), restored, "old quiet cannot capture a wash while its restore is unresolved");
+    assert_eq!(engine.backend().ended.len(), end_count);
+    engine.backend_mut().wet.wet = vec![layer_render::WetLayerStatus { target, stroke, current_capture: None }];
+    engine.backend_mut().wet.restores.as_mut().unwrap().push(layer_render::WetRestore { target, revision: restored, wash: Ok(Some((stroke, context))) });
+    engine.render_frame().unwrap();
+    let captured = engine.document().target_raster(target).unwrap().clone();
+    assert_ne!(captured.identity(), restored, "Save captures the restored live wash, not its old raster");
+    assert_eq!(engine.wet_capture(save), None, "Save waits for its newly captured backing");
+    assert_eq!(engine.backend().ended.len(), end_count, "matching receipt clears the old wash's quiet state");
+    assert_eq!(engine.wet_washes(), [(target, Some(stroke))]);
+    captured.publish(Ok(layer_core::raster::RasterData::default())).unwrap();
+    engine.backend_mut().hold_captures = false;
+    engine.render_frame().unwrap();
+    let snapshot = engine.take_wet_capture(save).expect("Save completed").unwrap().expect("Save snapshot");
+    assert_eq!(paint_raster(&snapshot, target), captured.identity());
+    assert_eq!(engine.checkpoint(), checkpoint);
+    assert!(engine.take_wet_capture(save).is_none() && engine.is_wet());
+}
+
+#[test]
+fn save_after_undo_of_an_evicted_wash_uses_its_dry_receipt() {
+    let (_, mut engine, target, old, _) = undo_two_watercolor_contacts("Save after dry fallback");
+    let restored = root(&engine, target);
+    let checkpoint = engine.checkpoint();
+    let save = engine.request_wet_capture(None, Some(1)).unwrap().expect("the restore has not been acknowledged");
+    engine.render_frame().unwrap();
+    assert_eq!(engine.backend().restored_rasters, [(target, restored)]);
+    engine.backend_mut().wet.restores.as_mut().unwrap().push(layer_render::WetRestore { target, revision: old, wash: Ok(None) });
+    engine.render_frame().unwrap();
+    assert_eq!(engine.wet_capture(save), None, "the old dry receipt is not this restore");
+    engine.backend_mut().wet.restores.as_mut().unwrap().push(layer_render::WetRestore { target, revision: restored, wash: Ok(None) });
+    engine.render_frame().unwrap();
+    let snapshot = engine.take_wet_capture(save).expect("a dry fallback is already backed").unwrap().expect("Save snapshot");
+    assert_eq!(paint_raster(&snapshot, target), restored);
+    assert_eq!((engine.checkpoint(), root(&engine, target)), (checkpoint, restored));
+    assert!(!engine.is_wet() && engine.take_wet_capture(save).is_none());
+}
+
+#[test]
+fn save_after_a_queued_restore_is_refused_does_not_wait_forever() {
+    let (_, mut engine, target, old, _) = undo_two_watercolor_contacts("Refused wet restore");
+    let restored = root(&engine, target);
+    let save = engine.request_wet_capture(None, Some(1)).unwrap().expect("the restore has not been acknowledged");
+    engine.backend_mut().operation = StrokeId(0);
+    engine.backend_mut().refuse_queued = true;
+    engine.render_frame().unwrap();
+    assert_eq!(engine.backend().restored_rasters, [(target, restored)]);
+    assert_eq!(engine.wet_capture(save), None);
+    engine.backend_mut().wet.restores.as_mut().unwrap().push(layer_render::WetRestore { target, revision: old, wash: Err(()) });
+    engine.render_frame().unwrap();
+    assert_eq!(engine.wet_capture(save), None, "an old refusal cannot fail a newer restore");
+    engine.backend_mut().wet.restores.as_mut().unwrap().push(layer_render::WetRestore { target, revision: restored, wash: Err(()) });
+    engine.backend_mut().refuse_queued = true;
+    engine.render_frame().unwrap();
+    assert!(matches!(engine.take_wet_capture(save), Some(Err(_))), "a definitively refused restore must resolve the waiting Save with a failure");
+    assert!(!engine.wet_refresh_pending() && !engine.is_wet(), "the refused restore must not keep a permanent wet fence");
 }
 
 #[test]
@@ -663,4 +799,32 @@ fn a_save_snapshot_holds_the_root_its_boundary_captured_and_not_a_later_contact(
     let capture = engine.take_wet_capture(save).expect("the save completes").unwrap().expect("a snapshot");
     let SourceTarget::Paint(handle) = target else { panic!("paint target") };
     assert_eq!(capture.artwork.paint.get(handle).unwrap().raster.identity(), saved.identity(), "the snapshot holds the root its boundary captured");
+}
+
+#[test]
+fn a_generic_restore_submission_failure_releases_the_waiting_save_and_wet_fence() {
+    let (_, mut engine, target, _, _) = undo_two_watercolor_contacts("Failed wet restore");
+    let restored = root(&engine, target);
+    let save = engine.request_wet_capture(None, Some(1)).unwrap().expect("Save waits for the queued restore");
+    assert_eq!(engine.wet_capture(save), None);
+    engine.backend_mut().fail_submit = true;
+    assert!(engine.render_frame().is_err(), "the restore frame fails generically, not as a memory refusal");
+    engine.backend_mut().fail_submit = false;
+    assert!(matches!(engine.take_wet_capture(save), Some(Err(_))), "the failed restore must resolve its waiting Save");
+    assert!(!engine.is_wet() && !engine.wet_refresh_pending(), "a failed restore must release the wet fence");
+    assert_eq!(root(&engine, target), restored, "the native restored root remains the document root");
+    engine.render_frame().unwrap();
+    assert!(engine.can_redo(), "history navigation remains available after the restore failure");
+}
+
+#[test]
+fn a_current_published_wash_starts_the_next_contact_in_its_first_frame() {
+    let (mut input, mut engine, target) = watercolor_engine("Current pen-down");
+    wet_stroke(&mut input, &mut engine, 1);
+    let capture = root(&engine, target);
+    engine.backend_mut().wet.wet = vec![layer_render::WetLayerStatus { target, stroke: StrokeId(1), current_capture: Some(capture) }];
+    input.push(event(10, PenPhase::Down, 12.)).unwrap();
+    engine.render_frame().unwrap();
+    assert!(engine.has_active_stroke());
+    assert_eq!(root(&engine, target), capture);
 }

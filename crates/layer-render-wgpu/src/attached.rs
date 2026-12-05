@@ -13,6 +13,7 @@ impl AttachedRenderer {
     }
 }
 impl CanvasRenderer for AttachedRenderer {
+    fn discard_wash(&mut self, target: layer_core::authored::SourceTarget) { if let Some(gpu) = self.0.as_deref_mut() { gpu.discard_wash(target); } }
     fn wet_status(&mut self) -> layer_render::WetStatus { self.0.as_deref_mut().map(WgpuRasterizer::wet_status).unwrap_or_default() }
     fn end_wash(&mut self, target: layer_core::authored::SourceTarget, pending: layer_core::raster::RasterIdentity) {
         if let Some(gpu) = self.0.as_deref_mut() { gpu.end_wash(target, pending); }
