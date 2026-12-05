@@ -128,6 +128,10 @@ pub enum RouterInput {
     PointerLeave {
         time_ns: u64,
     },
+    PointerCancel {
+        scale: f32,
+        time: InputTimestamp,
+    },
     PointerButton {
         button: MouseButton,
         pressed: bool,
@@ -227,7 +231,7 @@ pub struct InputRouter {
     next_touch_id: u64,
     pen_captures: HashMap<u64, ([f32; 2], CaptureTarget)>,
     pen_over_chrome: bool,
-    pinch_scale: f32,
+    pinch_scale: Option<f32>,
     menu_generation: Option<u64>,
     tooltip_generation: Option<u64>,
     dismissed_transient: Option<u64>,
@@ -251,7 +255,7 @@ impl InputRouter {
             next_touch_id: 1,
             pen_captures: HashMap::new(),
             pen_over_chrome: false,
-            pinch_scale: 1.0,
+            pinch_scale: None,
             menu_generation: None,
             tooltip_generation: None,
             dismissed_transient: None,
@@ -463,6 +467,29 @@ impl InputRouter {
         });
     }
 
+    fn finish_pointer(
+        &self,
+        (target, button): (CaptureTarget, MouseButton),
+        phase: PointerPhase,
+        scale: f32,
+        modifiers: KeyModifiers,
+        time: InputTimestamp,
+        emit: &mut impl FnMut(RouterAction),
+    ) {
+        let pos = self.pointer_logical;
+        match target {
+            CaptureTarget::Ui => self.deliver_ui_pointer(
+                phase, PointerSource::Mouse { button }, pos, modifiers, None, None, time.ui_ns,
+            ),
+            CaptureTarget::Content => emit(RouterAction::ContentPointer {
+                id: 1, phase, button,
+                position_physical: Point::<WindowLogical>::from_array(pos).to_physical(OutputScale::new(scale)).to_array(),
+                time_ns: time.content_ns,
+            }),
+            CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal => {}
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn deliver_touch(
         &self,
@@ -618,6 +645,17 @@ impl InputRouter {
                     }
                 }
             }
+            RouterInput::PointerCancel { scale, time } => {
+                if let Some(capture) = self.pointer_capture.take() {
+                    self.finish_pointer(capture, PointerPhase::Cancel, scale, KeyModifiers::default(), time, &mut emit);
+                }
+                if let Some(scale) = self.pinch_scale.take() {
+                    emit(RouterAction::ContentPinch {
+                        phase: GesturePhase::End, origin_physical: [0.0; 2], delta_physical: [0.0; 2],
+                        scale, rotation: 0.0,
+                    });
+                }
+            }
             RouterInput::PointerLeave { time_ns } => {
                 self.shared.shell.clear_hover_source(PointerSource::Mouse { button: MouseButton::Primary });
                 self.pointer_over_chrome = false;
@@ -648,27 +686,7 @@ impl InputRouter {
                     if matches!(active_target, CaptureTarget::Ui | CaptureTarget::Content) && self.pointer_surface.is_none() {
                         self.remember_hover(pos, PointerSource::Mouse { button }, modifiers);
                     }
-                    match active_target {
-                        CaptureTarget::Ui => self.deliver_ui_pointer(
-                            PointerPhase::Up,
-                            PointerSource::Mouse { button },
-                            pos,
-                            modifiers,
-                            None,
-                            None,
-                            time.ui_ns,
-                        ),
-                        CaptureTarget::Content => emit(RouterAction::ContentPointer {
-                            id: 1,
-                            phase: PointerPhase::Up,
-                            button,
-                            position_physical: Point::<WindowLogical>::from_array(pos)
-                                .to_physical(OutputScale::new(scale))
-                                .to_array(),
-                            time_ns: time.content_ns,
-                        }),
-                        CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal => {}
-                    }
+                    self.finish_pointer((active_target, button), PointerPhase::Up, scale, modifiers, time, &mut emit);
                     return;
                 }
                 if !pressed {
@@ -940,17 +958,11 @@ impl InputRouter {
                         origin_logical.unwrap_or(self.pointer_logical)
                     }
                 };
-                let scale = match phase {
-                    GesturePhase::Begin => {
-                        self.pinch_scale = gesture_scale.unwrap_or(1.0);
-                        self.pinch_scale
-                    }
-                    GesturePhase::Update => {
-                        self.pinch_scale = gesture_scale.unwrap_or(self.pinch_scale);
-                        self.pinch_scale
-                    }
-                    GesturePhase::End => gesture_scale.unwrap_or(self.pinch_scale),
-                };
+                let scale = gesture_scale.unwrap_or(match phase {
+                    GesturePhase::Begin => 1.0,
+                    GesturePhase::Update | GesturePhase::End => self.pinch_scale.unwrap_or(1.0),
+                });
+                self.pinch_scale = (phase != GesturePhase::End).then_some(scale);
                 let output_scale = OutputScale::new(scale_factor);
                 emit(RouterAction::ContentPinch {
                     phase,
@@ -1743,6 +1755,39 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn pointer_withdrawal_cancels_the_captured_owner_and_only_an_active_pinch() {
+        let mut f = RouterFixture::new();
+        let button = |pressed| RouterInput::PointerButton {
+            button: MouseButton::Primary, pressed, scale: 2.0, modifiers: KeyModifiers::default(),
+            press_grant: None, time: InputTimestamp::same(10),
+        };
+        let withdrawn = || RouterInput::PointerCancel { scale: 2.0, time: InputTimestamp::same(20) };
+        let enter = |x| RouterInput::PointerEnter { surface: None, position_logical: [x, 75.0] };
+        f.send(enter(350.0));
+        f.send(button(true));
+        f.send(RouterInput::Pinch {
+            phase: GesturePhase::Begin, origin_logical: None, delta_logical: [0.0; 2],
+            scale_factor: 2.0, gesture_scale: Some(1.5), rotation_radians: 0.0,
+        });
+        assert!(matches!(f.send(withdrawn()).as_slice(), [
+            RouterAction::ContentPointer { phase: PointerPhase::Cancel, position_physical: [700.0, 150.0], .. },
+            RouterAction::ContentPinch { phase: GesturePhase::End, scale: 1.5, .. },
+        ]));
+        assert!(f.send(withdrawn()).is_empty());
+        f.send(enter(25.0));
+        f.send(button(true));
+        f.send(withdrawn());
+        assert!(f.ui_rx.try_iter().any(|event| matches!(event,
+            ShellUiMsg::Pointer { phase: PointerPhase::Cancel, .. }
+        )));
+        assert!(!f.router.has_pointer_capture());
+        f.send(enter(350.0));
+        assert!(matches!(f.send(button(true)).as_slice(), [
+            RouterAction::ContentPointer { phase: PointerPhase::Down, .. },
+        ]));
     }
 
     #[test]

@@ -2208,14 +2208,10 @@ fn spawn_shell_thread(
     let thread = std::thread::Builder::new()
         .name("ctk-shell".into())
         .spawn(move || {
-            if let Err(err) = run_shell(
-                config,
-                shared,
-                comp_tx,
-                ui_tx,
-                ready_tx,
-                content_bind_rx,
-            ) {
+            let result = Connection::connect_to_env().map_err(|err| err.to_string()).and_then(|conn| {
+                run_shell(conn, config, shared, comp_tx, ui_tx, ready_tx, content_bind_rx)
+            });
+            if let Err(err) = result {
                 eprintln!("ctk-shell error: {err}");
             }
         })
@@ -2228,6 +2224,7 @@ fn spawn_shell_thread(
 }
 
 fn run_shell(
+    conn: Connection,
     config: ShellLaunchConfig,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
@@ -2235,7 +2232,6 @@ fn run_shell(
     ready_tx: mpsc::Sender<Result<ShellReady<WaylandEmbeddedSurface>, String>>,
     content_bind_rx: mpsc::Receiver<Arc<dyn ContentEventSink>>,
 ) -> Result<(), String> {
-    let conn = Connection::connect_to_env().map_err(|e| e.to_string())?;
     let (globals, event_queue) = registry_queue_init::<ShellState>(&conn).map_err(|e| e.to_string())?;
     let qh = event_queue.handle();
 
@@ -2914,6 +2910,14 @@ impl Dispatch<WpPresentationFeedback, FeedbackTag> for ShellState {
     }
 }
 
+fn release_seat_device<P: Proxy>(device: P, since: u32, release: impl FnOnce(&P), conn: &Connection) {
+    if device.version() >= since {
+        release(&device);
+    } else {
+        let _ = conn.backend().destroy_object(&device.id());
+    }
+}
+
 impl Dispatch<WlSeat, ()> for ShellState {
     fn event(
         state: &mut Self,
@@ -2927,6 +2931,39 @@ impl Dispatch<WlSeat, ()> for ShellState {
             capabilities: WEnum::Value(caps),
         } = event
         {
+            let now = monotonic_ns();
+            if !caps.contains(wl_seat::Capability::Pointer) && let Some(pointer) = state.pointer.take() {
+                if let Some(pinch) = state.pinch.take() {
+                    pinch.destroy();
+                }
+                if let Some(shape) = state.cursor_shape_device.take() { shape.destroy(); }
+                if let Some(surface) = state.pointer_cursor_surface.take() { surface.destroy(); }
+                state.pointer_cursor.on_leave();
+                state.serials.clear_pointer_primary();
+                state.serials.pointer_secondary = None;
+                if matches!(state.serials.last_popup_grab, Some((_, PopupGrabSource::Pointer))) {
+                    state.serials.last_popup_grab = None;
+                }
+                state.route_input(RouterInput::PointerCancel { scale: state.scale as f32, time: InputTimestamp::same(now) }, conn);
+                state.route_input(RouterInput::PointerLeave { time_ns: now }, conn);
+                release_seat_device(pointer, wl_pointer::REQ_RELEASE_SINCE, WlPointer::release, conn);
+            }
+            if !caps.contains(wl_seat::Capability::Touch) && let Some(touch) = state.touch.take() {
+                state.serials.clear_all_touches();
+                state.route_input(RouterInput::TouchCancelAll { scale: state.scale as f32, time: InputTimestamp::same(now) }, conn);
+                release_seat_device(touch, wl_touch::REQ_RELEASE_SINCE, WlTouch::release, conn);
+            }
+            if !caps.contains(wl_seat::Capability::Keyboard) && let Some(keyboard) = state.keyboard.take() {
+                state.xkb_state = None;
+                state.key_repeat = None;
+                state.cached_modifiers = KeyModifiers::default();
+                state.serials.keyboard = None;
+                if matches!(state.serials.last_popup_grab, Some((_, PopupGrabSource::Keyboard))) {
+                    state.serials.last_popup_grab = None;
+                }
+                state.route_input(RouterInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Cancel), time_ns: now }, conn);
+                release_seat_device(keyboard, wl_keyboard::REQ_RELEASE_SINCE, WlKeyboard::release, conn);
+            }
             let mut bound = false;
             if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
                 let ptr = seat.get_pointer(qh, ());
@@ -2969,12 +3006,13 @@ impl Dispatch<WlSeat, ()> for ShellState {
 impl Dispatch<WlPointer, ()> for ShellState {
     fn event(
         state: &mut Self,
-        _proxy: &WlPointer,
+        proxy: &WlPointer,
         event: wl_pointer::Event,
         _data: &(),
         conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if state.pointer.as_ref() != Some(proxy) { return; }
         match event {
             wl_pointer::Event::Enter {
                 serial,
@@ -3139,12 +3177,13 @@ impl Dispatch<WlPointer, ()> for ShellState {
 impl Dispatch<WlTouch, ()> for ShellState {
     fn event(
         state: &mut Self,
-        _proxy: &WlTouch,
+        proxy: &WlTouch,
         event: wl_touch::Event,
         _data: &(),
         conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if state.touch.as_ref() != Some(proxy) { return; }
         let now = monotonic_ns();
         let scale = state.scale as f32;
         match event {
@@ -3226,12 +3265,13 @@ impl Dispatch<WlTouch, ()> for ShellState {
 impl Dispatch<WlKeyboard, ()> for ShellState {
     fn event(
         state: &mut Self,
-        _proxy: &WlKeyboard,
+        proxy: &WlKeyboard,
         event: wl_keyboard::Event,
         _data: &(),
         conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if state.keyboard.as_ref() != Some(proxy) { return; }
         match event {
             wl_keyboard::Event::Keymap {
                 format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
@@ -3359,12 +3399,13 @@ impl Dispatch<ZwpTextInputV3, ()> for ShellState {
 impl Dispatch<ZwpPointerGesturePinchV1, ()> for ShellState {
     fn event(
         state: &mut Self,
-        _proxy: &ZwpPointerGesturePinchV1,
+        proxy: &ZwpPointerGesturePinchV1,
         event: zwp_pointer_gesture_pinch_v1::Event,
         _data: &(),
         conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if state.pinch.as_ref() != Some(proxy) { return; }
         let scale_factor = state.scale as f32;
         let input = match event {
             zwp_pointer_gesture_pinch_v1::Event::Begin { .. } => RouterInput::Pinch {
@@ -4526,3 +4567,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "seat_wire_test.rs"]
+mod seat_wire_test;
