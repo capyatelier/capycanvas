@@ -2170,6 +2170,35 @@ mod tests {
     }
 
     #[test]
+    fn waveform_log_checkbox_paints_a_visible_check_and_unchecked_histogram_has_none() {
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let clip = layer_ui::HistogramView::default();
+        let icons = crate::capy_icons();
+        for checked in [false, true] {
+            let mut view = layer_ui::HistogramView::default();
+            view.logarithmic = checked;
+            let layout = ScopePanelRects::compute(Rect::new(0., 0., 247., 324.), &crate::CAPY_METRICS, checked).unwrap();
+            let [log, _, _] = layout.toggle_items(&view, &clip, &loc);
+            let commands = paint_with(|ctx, theme| { layout.paint_toggle(ctx, theme, &log, Interaction::NONE); });
+            let mut marks = commands.iter().filter_map(|cmd| match cmd {
+                DrawCmd::Icon { rect, icon, tint, .. } => Some((rect, icon, tint)), _ => None,
+            });
+            if checked {
+                let (rect, icon, tint) = marks.next().expect("checked scope control has a mark");
+                assert_eq!((rect.width, rect.height), (16., 16.));
+                assert!(tint[3] > 0.);
+                let svg = icons.svg_for_id(*icon).expect("checked scope glyph is in the shipped kit");
+                let tree = resvg::usvg::Tree::from_str(svg, &Default::default()).unwrap();
+                let mut pixels = resvg::tiny_skia::Pixmap::new(16, 16).unwrap();
+                resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
+                for (x, y) in [(4, 8), (6, 10), (11, 5)] { assert!(pixels.pixel(x, y).unwrap().alpha() > 128); }
+                assert_eq!(pixels.pixel(4, 4).unwrap().alpha(), 0);
+            }
+            assert!(marks.next().is_none());
+        }
+    }
+
+    #[test]
     fn scope_controls_keep_distinct_waveform_log_and_shared_clip_bindings() {
         use layer_ui::{HistogramAction, HistogramView, Localizer, UiLanguage};
         let loc = Localizer::shared(UiLanguage::English);

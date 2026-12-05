@@ -30,7 +30,7 @@ const HOVER_TR: Transition =
     Transition::new(AnimProp::Opacity, Curve::Smoothstep, Duration::from_millis(150));
 
 pub const CAPY_ICONS: IconNames = IconNames {
-    check: "object-select-symbolic",
+    check: "layer-check-symbolic",
     submenu_back: "go-previous-symbolic",
     submenu_arrow: "go-next-symbolic",
     dropdown_arrow: "pan-down-symbolic",
