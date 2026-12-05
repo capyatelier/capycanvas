@@ -35,10 +35,11 @@ impl WorkspaceHost {
 }
 
 #[derive(Default)]
-struct DummyRenderer;
+struct DummyRenderer { color: layer_core::color::DocumentColor }
 
 impl layer_render::CanvasRenderer for DummyRenderer {
     type Error = std::io::Error;
+    fn document_color(&self) -> layer_core::color::DocumentColor { self.color }
 
     fn wet_status(&mut self) -> layer_render::WetStatus {
         Default::default()
@@ -69,7 +70,7 @@ impl layer_render::CanvasRenderer for DummyRenderer {
 
 fn test_session_for(platform: Platform) -> UiSession<DummyRenderer> {
     let mut session = UiSession::blank_localized(
-        DummyRenderer,
+        DummyRenderer::default(),
         [1600, 1000],
         platform,
         Localizer::shared(UiLanguage::English),
@@ -878,6 +879,7 @@ fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
     let mut snap0 = (*snap_from(&mut session, None, 0)).clone();
     snap0.is_float_document = true;
     snap0.preview_sdr = true;
+    snap0.proof_mode = layer_ui::ProofMode::Sdr;
     Arc::make_mut(&mut snap0.settings).preview_sdr = true;
     host.update_snapshot(Arc::new(snap0), 0);
     let built = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
@@ -941,6 +943,57 @@ fn apply_host_measurements(
         })
         .unwrap();
     snap_from(session, Some(&snap1), 2)
+}
+
+#[test]
+fn paint_left_stack_fits_actual_palette_and_color_body_at_native_capture_size() {
+    let viewport = [1440., 900.];
+    let mut session = test_session();
+    assert_eq!(session.state().color_library.active_palette().swatches.len(), 17);
+    let snap = apply_host_measurements(&mut session, viewport, 1., 1);
+    let batch = measure_panel_batch(&snap, viewport, 1., true, 2);
+    let reports: Vec<_> = batch.reports.iter()
+        .filter(|r| matches!(r.request.identity.panel, Panel::Color | Panel::Palettes))
+        .map(|r| (r.request.identity.panel, r.body)).collect();
+    assert_eq!(reports.iter().map(|(p, body)| (*p, body.unwrap().content_height)).collect::<Vec<_>>(),
+        [(Panel::Color, 242.), (Panel::Palettes, 218.)]);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let (_, inventory) = host.build_scene_with_inventory(viewport, 1., Some(true), 0);
+    for (panel, expected) in [
+        ("Brushes", [48., 278.]),
+        ("ToolSettings", [332., 278.]),
+        ("Color", [616., 278.]),
+    ] {
+        let b = inventory.panels[panel].rect;
+        assert_eq!([b[1], b[3]], expected, "{panel}: measured bodies {reports:?}");
+    }
+    let size = inventory.panels["ToolSettings"].elements.iter()
+        .find(|e| e.kind == crate::inventory::ElementKind::Slider && e.text.as_deref() == Some("Brush size"))
+        .expect("actual size slider row");
+    assert_eq!([size.rect[1], size.rect[3]], [376., 36.]);
+    let foreground = host.target_arr(TargetQuery::ColorSlot(layer_ui::ColorSlot::Foreground)).expect("actual foreground swatch");
+    assert_eq!([foreground[1], foreground[2], foreground[3]], [840., 38., 38.]);
+
+    let palette = session.state().color_library.active_palette();
+    let original = palette.id;
+    let color = palette.swatches[0].id;
+    let action = |action| UiAction::Color { action: layer_ui::ColorAction::Library { action } };
+    let used = session.dispatch(action(layer_ui::ColorLibraryAction::Use { id: color })).unwrap();
+    assert_eq!(used.regions & regions::LAYOUT, 0);
+    let imported = session.dispatch(action(layer_ui::ColorLibraryAction::Import {
+        name: "Large test palette".into(),
+        swatches: (0..30).map(|i| (format!("Swatch {i}"), layer_core::color::RgbColor::BLACK)).collect(),
+    })).unwrap();
+    assert_ne!(imported.regions & regions::LAYOUT, 0);
+    let larger = apply_host_measurements(&mut session, viewport, 1., 2);
+    let color_height = |snap: &UiSnapshot| snap.layout_input.resolve(viewport).groups.iter()
+        .find(|g| g.active == Panel::Color).unwrap().bounds.height;
+    assert!(color_height(&larger) > 278., "the larger current palette needs four rows");
+    let selected = session.dispatch(action(layer_ui::ColorLibraryAction::SelectPalette { id: original })).unwrap();
+    assert_ne!(selected.regions & regions::LAYOUT, 0);
+    let original = apply_host_measurements(&mut session, viewport, 1., 3);
+    assert_eq!(color_height(&original), 278.);
 }
 
 #[test]
@@ -1111,6 +1164,75 @@ fn l1e_all_content_panels_render_real_elements_and_reflow_on_resize() {
     let wide_layers = &wide_inv.panels["Layers"];
     let narrow_layers = &narrow_inv.panels["Layers"];
     assert!(narrow_layers.rect[3] < wide_layers.rect[3]);
+}
+
+#[test]
+fn mounted_hdr_intensity_accessibility_edits_the_live_float_document_and_retires_stale_slots() {
+    use accesskit::{Action, ActionData, ActionRequest, NodeId, TreeId};
+    use layer_core::color::SampleDepth;
+    use layer_ui::{ColorAction, ColorSlot, HdrIntensityArc};
+    let request = |node: NodeId, action, data| ActionRequest { action, target_tree: TreeId::ROOT, target_node: node, data };
+    let slider = |host: &WorkspaceHost| host.build_accessibility_tree().nodes.into_iter()
+        .find(|(_, n)| n.author_id() == Some("color-hdr-intensity")).expect("mounted HDR slider");
+    for depth in [SampleDepth::F16, SampleDepth::F32] {
+        let viewport = [1600., 1000.];
+        let mut document = layer_core::Document::new(layer_core::PortableId::random(), 32, 32,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+        document.artwork.compositions.get_mut(document.artwork.root).unwrap().color.depth = depth;
+        let mut session = UiSession::new(DummyRenderer { color: document.composition().color }, document, [1600, 1000], Platform::Gtk).unwrap();
+        p6_show_panel(&mut session, Panel::Color);
+        session.dispatch(UiAction::Color { action: ColorAction::HdrIntensity { stops: 11.5 } }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap = apply_host_measurements(&mut session, viewport, 1., 1);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene(viewport, 1., Some(true), 1);
+        let (id, control) = slider(&host);
+        let range = HdrIntensityArc::range(11.5, depth);
+        assert_eq!((control.min_numeric_value(), control.max_numeric_value()), (Some(f64::from(range[0])), Some(f64::from(range[1]))));
+        assert_eq!(control.numeric_value_step(), Some(0.1));
+        for action in [Action::SetValue, Action::Increment, Action::Decrement] { assert!(control.supports_action(action)); }
+        for data in [None, Some(ActionData::Value("invalid".into())), Some(ActionData::NumericValue(f64::INFINITY)), Some(ActionData::NumericValue(f64::NAN)), Some(ActionData::NumericValue(1000.))] {
+            assert!(host.apply_accessibility_action(request(id, Action::SetValue, data), 2).actions().is_empty());
+        }
+        for (time, action, value, expected) in [(3, Action::SetValue, Some(5.), 5.), (4, Action::Increment, None, 5.1), (5, Action::Decrement, None, 5.)] {
+            let out = host.apply_accessibility_action(request(id, action, value.map(ActionData::NumericValue)), time);
+            let [edit]: [UiAction; 1] = out.actions().try_into().unwrap();
+            assert!(matches!(&edit, UiAction::ColorEdit { context, .. } if *context == session.color_edit_context()));
+            let change = session.dispatch(edit).unwrap();
+            assert!((session.state().colors.hdr_intensity() - expected).abs() < 0.001);
+            snap = Arc::new(snap.publish_session(&mut session, change, time));
+            host.update_snapshot(snap.clone(), time);
+            host.build_scene(viewport, 1., Some(true), time);
+            let (live, n) = slider(&host);
+            assert_eq!(live, id);
+            assert!((n.numeric_value().unwrap() - f64::from(expected)).abs() < 0.001);
+        }
+        let queued: Vec<_> = (0..2).map(|_| host.apply_accessibility_action(request(id, Action::Increment, None), 6).actions().pop().unwrap()).collect();
+        for edit in queued { session.dispatch(edit).unwrap(); }
+        assert!((session.state().colors.hdr_intensity() - 5.2).abs() < 0.001);
+        let stale = host.apply_accessibility_action(request(id, Action::Decrement, None), 6).actions().pop().unwrap();
+        for (time, slot) in [(7, ColorSlot::Background), (8, ColorSlot::Transparent)] {
+            let change = session.dispatch(UiAction::Color { action: ColorAction::Select { slot } }).unwrap();
+            snap = Arc::new(snap.publish_session(&mut session, change, time));
+            host.update_snapshot(snap.clone(), time);
+            assert!(host.apply_accessibility_action(request(id, Action::Increment, None), time).actions().is_empty());
+            let before = session.state().colors.clone();
+            session.dispatch(stale.clone()).unwrap();
+            assert_eq!(session.state().colors, before);
+            host.build_scene(viewport, 1., Some(true), time);
+            let (current, node) = slider(&host);
+            assert_ne!(current, id);
+            assert!(host.apply_accessibility_action(request(id, Action::Increment, None), time).actions().is_empty());
+            assert_eq!(node.is_disabled(), slot == ColorSlot::Transparent);
+            if slot == ColorSlot::Transparent {
+                for (action, data) in [(Action::SetValue, Some(ActionData::NumericValue(1.))), (Action::Increment, None), (Action::Decrement, None)] {
+                    assert!(!node.supports_action(action));
+                    assert!(host.apply_accessibility_action(request(current, action, data), time).actions().is_empty());
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1421,10 +1543,19 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
         "日本"
     );
 
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 131_000_000);
     let tree = host.build_accessibility_tree();
-    assert!(tree.nodes.iter().any(|(id, n)| {
-        *id == crate::a11y::LAYER_RENAME_NODE_ID && n.value() == Some("日本")
-    }));
+    let rename = crate::a11y::LAYER_RENAME_NODE_ID;
+    let run = crate::a11y::LAYER_RENAME_RUN_NODE_ID;
+    let input = &tree.nodes.iter().find(|(id, _)| *id == rename).expect("rename input").1;
+    let text = &tree.nodes.iter().find(|(id, _)| *id == run).expect("rename text run").1;
+    let target = host.target_rect(TargetQuery::LayerRenameInput).expect("live rename hit");
+    let bounds = ctk::a11y::ak_rect(target);
+    assert_eq!(input.value(), Some("日本"));
+    assert_eq!(input.bounds(), Some(bounds));
+    assert_eq!(text.bounds(), Some(bounds));
+    assert!(input.children().contains(&run));
+    assert_eq!(tree.focus, rename);
 
     let enter = host.key_event(
         &KeyPress {
@@ -1441,7 +1572,111 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
         } if *id == first_id && name == "日本"
     )));
     assert!(!host.is_renaming_layer());
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 141_000_000);
+    assert!(host.target_rect(TargetQuery::LayerRenameInput).is_none());
+    let retired = host.build_accessibility_tree();
+    assert!(retired.nodes.iter().all(|(id, _)| *id != rename && *id != run));
+    let stale = host.apply_accessibility_action(accesskit::ActionRequest {
+        action: accesskit::Action::SetValue,
+        target_tree: accesskit::TreeId::ROOT,
+        target_node: rename,
+        data: Some(accesskit::ActionData::Value("stale".into())),
+    }, 142_000_000);
+    assert!(!stale.consumed && stale.actions().is_empty());
+    assert!(!host.is_renaming_layer());
     let _ = session.dispatch(enter.actions()[0].clone());
+}
+
+#[test]
+fn retained_toolbar_reacts_to_published_command_availability_without_rebuilding_equal_snapshot() {
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    let before = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(Arc::clone(&before), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let (panel, tile_id, command) = host.hits().iter().find_map(|(_, hit)| match host.parts().panel(*hit) {
+        Some((panel, PanelPart::ToolbarTile { tile_id, control: control @ layer_ui::ToolbarControl::Command { command } }))
+            if !control.has_variants() && before.commands.iter().any(|c| c.id == command && c.enabled) => Some((panel, tile_id, command)),
+        _ => None,
+    }).expect("visible command tile without a variants menu");
+    let group = before.layout.workspace.layout.panel_group(panel).expect("toolbar group");
+    let initial = host.group_revision(group).unwrap();
+    let mut next = (*before).clone();
+    let disabled = Arc::make_mut(&mut next.commands).iter_mut().find(|c| c.id == command).unwrap();
+    disabled.enabled = false;
+    disabled.disabled_reason = Some("Unavailable".into());
+    let next = Arc::new(next);
+    host.update_snapshot(Arc::clone(&next), 1_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
+    assert!(host.group_revision(group).unwrap() > initial);
+    assert!(!host.hits().iter().any(|(_, hit)| matches!(host.parts().panel(*hit),
+        Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == panel && t == tile_id)),
+        "disabled command must retire the previously clickable tile hit");
+
+    let settled = host.group_revision(group).unwrap();
+    let mut equal = (*next).clone();
+    equal.commands = Arc::from(next.commands.to_vec());
+    host.update_snapshot(Arc::new(equal), 2_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    assert_eq!(host.group_revision(group).unwrap(), settled,
+        "a republished equal command list must not dirty its mounted toolbar");
+}
+
+#[test]
+fn retained_panel_dependencies_cover_published_control_inputs() {
+    use crate::{panels::{panel_deps, PanelDeps}, retained::{StateGenerations, panel_deps_mask}};
+    for (panel, input) in [
+        (Panel::Color, PanelDeps::PROOF),
+        (Panel::Palettes, PanelDeps::HDR),
+        (Panel::Properties, PanelDeps::HDR),
+        (Panel::Navigator, PanelDeps::NAVIGATOR_COMMANDS),
+        (Panel::Proof, PanelDeps::PROOF),
+        (Panel::ToolSettings, PanelDeps::BRUSH_TOOL_SETTINGS),
+    ] {
+        let mut generations = StateGenerations::new();
+        let mask = panel_deps_mask(panel_deps(panel));
+        let before = generations.stamp(mask);
+        generations.bump_deps(input);
+        assert_ne!(generations.stamp(mask), before, "{panel:?} must invalidate for {input:?}");
+    }
+}
+
+#[test]
+fn retained_palette_and_proof_dependencies_track_content_without_size_changes() {
+    use crate::{panels::PanelDeps, retained::{StateGenerations, panel_deps_mask}};
+    let mut session = test_session();
+    let mut before = (*snap_from(&mut session, None, 1)).clone();
+    let color = before.brush.colors.definition();
+    let palette = &mut Arc::make_mut(&mut before.brush).color_library.palettes[0];
+    palette.swatches = vec![
+        layer_ui::SavedColor { id: 1001, name: "A".into(), color },
+        layer_ui::SavedColor { id: 1002, name: "B".into(), color },
+    ];
+    let mut after = before.clone();
+    Arc::make_mut(&mut after.brush).color_library.palettes[0].swatches.swap(0, 1);
+    let mut gens = StateGenerations::new();
+    gens.update_from_snapshot(None, &before);
+    let palette_dep = panel_deps_mask(PanelDeps::BRUSH_LIBRARY);
+    let proof_dep = panel_deps_mask(PanelDeps::PROOF);
+    let (p0, f0) = (gens.stamp(palette_dep), gens.stamp(proof_dep));
+    gens.update_from_snapshot(Some(&before), &after);
+    assert_ne!(gens.stamp(palette_dep), p0);
+    assert_eq!(gens.stamp(proof_dep), f0);
+
+    let reordered = after.clone();
+    Arc::make_mut(&mut after.brush).color_library.palettes[0].swatches[0].name = "Renamed".into();
+    let p1 = gens.stamp(palette_dep);
+    gens.update_from_snapshot(Some(&reordered), &after);
+    assert_ne!(gens.stamp(palette_dep), p1);
+
+    let renamed = after.clone();
+    after.proof_mode = layer_ui::ProofMode::Print;
+    after.proof_profile_name = Some("Proof profile".into());
+    let p2 = gens.stamp(palette_dep);
+    gens.update_from_snapshot(Some(&renamed), &after);
+    assert_eq!(gens.stamp(palette_dep), p2);
+    assert_ne!(gens.stamp(proof_dep), f0);
 }
 
 #[test]
@@ -1483,7 +1718,7 @@ fn tool_set_list_keeps_the_brushes_scroll_area_bounds_while_its_group_is_pressed
 #[test]
 fn l1e_layout_parity_across_1600x1000_1100x760_and_2x_800x500() {
     let mut resize_session = UiSession::blank_localized(
-        DummyRenderer,
+        DummyRenderer::default(),
         [1100, 760],
         Platform::Gtk,
         Localizer::shared(UiLanguage::English),
@@ -2277,6 +2512,7 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_transform_dir
     let mut host = WorkspaceHost::new();
     host.update_snapshot(snap0.clone(), 0);
     let built0 = host.build_scene(viewport, 1.0, Some(true), 0);
+    assert!(std::ptr::eq(host.property_nodes(), built0.property_nodes.as_ref()));
 
     let layers_group = session
         .state()
@@ -2350,6 +2586,9 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_transform_dir
     let snap1 = Arc::new(snap0.publish_session(&mut session, c1, 1));
     host.update_snapshot(snap1, 10_000_000);
     let built1 = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
+    assert!(std::ptr::eq(host.property_nodes(), built1.property_nodes.as_ref()));
+    assert!(!Arc::ptr_eq(&built0.property_nodes, &built1.property_nodes));
+    assert_eq!(built0.property_nodes.scroll_transform(crate::scroll_keys::LAYERS), Some(scroll_tx));
 
     assert_eq!(built1.property_nodes.transform(&crate::PropertyTarget::Group(layers_group)), Some(group_tx));
     assert_eq!(
@@ -2500,6 +2739,47 @@ fn wheel_scroll_under_44_px_updates_hit_testing_without_rebuild() {
 }
 
 #[test]
+fn layer_row_mounted_swipe_keeps_painted_geometry_and_accessibility_on_the_same_row() {
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let (id, hit, mounted) = host.hits().iter().find_map(|(rect, hit)| {
+        match host.parts().panel(*hit) {
+            Some((_, PanelPart::LayerRow { id, geometry, can_swipe_left: true, .. })) =>
+                Some((id, *rect, geometry.at_body(*rect))),
+            _ => None,
+        }
+    }).expect("mounted swipeable row");
+    let start = [hit.x + hit.width * 0.6, hit.y + hit.height * 0.5];
+    assert!(host.touch_event(1, ContactPhase::Down, start, viewport, 1_000_000).consumed);
+    let end = [start[0] - 60.0, start[1]];
+    let _ = host.touch_event(1, ContactPhase::Move, end, viewport, 2_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 3_000_000);
+    let (row_receipt, moved) = host.hits().iter().find_map(|(r, hit)| match host.parts().panel(*hit) {
+        Some((_, PanelPart::LayerRow { id: current, geometry, .. })) if current == id => Some((*hit, geometry.at_body(*r))),
+        _ => None,
+    }).expect("same mounted row after swipe");
+    assert_eq!(moved.thumb, mounted.thumb.translate(-60.0, 0.0));
+    assert_eq!(moved.row, mounted.row.translate(-60.0, 0.0));
+    let (scroll_id, viewport_rect) = host.hits().iter_entries().find_map(|(r, scroll_id, _, hit)| {
+        (hit.mount == row_receipt.mount && matches!(host.parts().panel(*hit), Some((_, PanelPart::ScrollArea { .. }))))
+            .then(|| (scroll_id.unwrap(), *r))
+    }).expect("actual mounted list clip");
+    let visible_row = moved.row.intersect(viewport_rect);
+    assert!(!visible_row.is_empty() && visible_row.width < moved.row.width, "swipe must partially clip the moved row");
+    let visible_body = host.hits().visible_rect(&[ctk::ScrollHitOffset { scroll_id, viewport_rect, delta_y: 0.0 }], |hit| *hit == row_receipt).expect("visible mounted body hit");
+    let tree = host.build_accessibility_tree();
+    let by_name = |name: String| tree.nodes.iter().find(|(_, node)| node.author_id() == Some(name.as_str())).unwrap().1.bounds();
+    assert_eq!(by_name(format!("layer-row-{id}")), Some(ctk::a11y::ak_rect(visible_row)));
+    assert_eq!(by_name(format!("layer-{id}-name")), Some(ctk::a11y::ak_rect(visible_body)));
+    let _ = host.touch_event(1, ContactPhase::Cancel, end, viewport, 4_000_000);
+}
+
+#[test]
 fn layer_row_undecided_drag_activates_direct_scroll_and_swipe_bindings() {
     let viewport = [1600.0_f32, 1000.0_f32];
     let mut session = test_session();
@@ -2620,7 +2900,7 @@ fn scroll_container_selection_matches_paint_order_and_skips_non_scrollable_overl
         let mount = reg.get(&comp).expect("mounted");
         let part = PanelPart::ScrollArea { key, tx, max_scroll_y };
         let mut table = parts.take_panel(mount);
-        let hit = table.register_keyed(mount, part.key(), part);
+        let hit = table.hits.register_keyed(mount, part.key(), part);
         parts.put_panel(mount, panel, table);
         hit
     };
@@ -3340,6 +3620,97 @@ impl A11yHarness {
 }
 
 #[test]
+fn panel_buttons_activate_on_release_inside_the_mounted_control() {
+    let mut h = A11yHarness::windows();
+    let tree = h.tree();
+    let (zoom, node) = tree.invocable("navigator-ZoomIn");
+    let zoom_at = rect_center(non_empty_bounds(node));
+    let outside = [h.viewport[0] / 2.0, h.viewport[1] / 2.0];
+    let expected = UiAction::Invoke { command: CommandId::ZoomIn };
+    assert!(h.pointer(ContactPhase::Down, zoom_at).actions().is_empty());
+    assert!(h.pointer(ContactPhase::Up, outside).actions().is_empty());
+    assert!(h.pointer(ContactPhase::Down, zoom_at).actions().is_empty());
+    assert_eq!(h.pointer(ContactPhase::Up, zoom_at).actions(), vec![expected.clone()]);
+    assert_eq!(h.click(zoom).actions(), vec![expected.clone()]);
+    h.focus(zoom);
+    assert_eq!(h.key(ctk::text_edit::KEYSYM_SPACE, " ", KeyModifiers::default()).actions(), vec![expected]);
+
+    let sizes = h.tree().req("panel-tab-sizes").0;
+    h.click_sync(sizes);
+    let tree = h.tree();
+    let (preset, node) = tree.invocable("size-preset-2");
+    let preset_at = rect_center(non_empty_bounds(node));
+    let set_size = UiAction::SetBrushSize { value: 2.0 };
+    assert!(h.touch(23, ContactPhase::Down, preset_at).actions().is_empty());
+    assert!(h.touch(23, ContactPhase::Up, outside).actions().is_empty());
+    assert!(h.touch(24, ContactPhase::Down, preset_at).actions().is_empty());
+    assert_eq!(h.touch(24, ContactPhase::Up, preset_at).actions(), vec![set_size.clone()]);
+    assert_eq!(h.click(preset).actions(), vec![set_size]);
+
+    h.sync(vec![UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Proof, visible: true } }]);
+    let group = h.session.state().workspace.layout.panel_group(Panel::Proof).unwrap();
+    h.sync(vec![UiAction::SelectPanelTab { group, panel: Panel::Proof }]);
+    let tree = h.tree();
+    let key = crate::panels::proof::mode_button_key(layer_ui::ProofMode::Print);
+    let (mode, button) = tree.invocable(&format!("proof-mode-{key}"));
+    let mode_at = rect_center(non_empty_bounds(button));
+    assert!(h.pointer(ContactPhase::Down, mode_at).proof_actions().is_empty());
+    assert!(h.pointer(ContactPhase::Up, outside).proof_actions().is_empty());
+    assert!(h.pointer(ContactPhase::Down, mode_at).proof_actions().is_empty());
+    let check_mode = |out: crate::UiEventOutcome| assert!(matches!(out.proof_actions().as_slice(), [layer_ui::proof_panel::ProofAction::Mode { mode: layer_ui::ProofMode::Print }]));
+    check_mode(h.pointer(ContactPhase::Up, mode_at));
+    check_mode(h.click(mode));
+    h.focus(mode);
+    check_mode(h.key(ctk::text_edit::KEYSYM_SPACE, " ", KeyModifiers::default()));
+    h.host.set_accessibility_active(false);
+    let t = h.tick();
+    h.host.build_scene(h.viewport, 1.0, Some(true), t);
+    assert!(h.host.focus_entries().iter().any(|entry| entry.node == mode));
+    assert_eq!(h.host.focused_a11y_node(), Some(mode));
+    assert!(h.click(mode).proof_actions().is_empty());
+    check_mode(h.key(ctk::text_edit::KEYSYM_SPACE, " ", KeyModifiers::default()));
+    h.host.set_accessibility_active(true);
+    let t = h.tick();
+    h.host.build_scene(h.viewport, 1.0, Some(true), t);
+
+    h.sync(vec![UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::FilterTypes, visible: true } }]);
+    let group = h.session.state().workspace.layout.panel_group(Panel::FilterTypes).unwrap();
+    h.sync(vec![UiAction::SelectPanelTab { group, panel: Panel::FilterTypes }]);
+    let tree = h.tree();
+    let (_, cancel) = tree.invocable("filter-types-cancel");
+    let cancel_at = rect_center(non_empty_bounds(cancel));
+    assert!(h.pointer(ContactPhase::Down, cancel_at).actions().is_empty());
+    assert!(h.pointer(ContactPhase::Up, outside).actions().is_empty());
+    assert!(h.pointer(ContactPhase::Down, cancel_at).actions().is_empty());
+    assert_eq!(h.pointer(ContactPhase::Up, cancel_at).actions(), vec![UiAction::Effect { action: layer_ui::EffectAction::CancelFilter }]);
+}
+
+#[test]
+fn dock_accessibility_retires_hidden_tabs_without_fabricating_single_tile_headers() {
+    let mut h = A11yHarness::windows();
+    let tree = h.tree();
+    let mut hidden_strip = false;
+    let mut zen_hidden = Vec::new();
+    for g in &h.host.resolved_layout().unwrap().groups {
+        let ids = g.panels.iter().map(|&panel| crate::a11y::panel_tab_node_id(g.id, panel));
+        if !g.tabs_visible {
+            hidden_strip = true;
+            assert!(!tree.0.nodes.iter().any(|(id, _)| *id == accesskit::NodeId(crate::a11y::PANEL_TABLIST_OFFSET + u64::from(g.id))));
+            for id in ids { assert!(!tree.0.nodes.iter().any(|(nid, _)| *nid == id)); }
+            assert!(tree.0.nodes.iter().any(|(id, _)| *id == accesskit::NodeId(crate::a11y::PANEL_GROUP_BASE + u64::from(g.id))));
+        } else if !g.zen_kept {
+            zen_hidden.extend(ids);
+        }
+    }
+    assert!(hidden_strip && !zen_hidden.is_empty(), "exercise actual single-tile and Zen-hidden strips");
+    assert!(zen_hidden.iter().all(|id| tree.0.nodes.iter().any(|(nid, _)| nid == id)));
+    h.sync(vec![UiAction::Invoke { command: CommandId::ZenMode }]);
+    let zen = h.tree();
+    assert!(zen_hidden.iter().all(|id| !zen.0.nodes.iter().any(|(nid, _)| nid == id)));
+    for id in zen_hidden { assert!(h.click(id).actions().is_empty()); }
+}
+
+#[test]
 fn windows_uia_tree_hierarchy_canvas_camera_and_automation_ids() {
     let mut h = A11yHarness::windows();
     let tree = h.tree();
@@ -3361,7 +3732,9 @@ fn windows_uia_tree_hierarchy_canvas_camera_and_automation_ids() {
     let canvas_bounds = accesskit::Rect::new(0.0, 0.0, f64::from(h.viewport[0]), f64::from(h.viewport[1]));
     assert_eq!(canvas.bounds(), Some(canvas_bounds));
 
-    let (view_info_id, _) = tree.invocable("canvas-view-info");
+    let (view_info_id, view_info) = tree.invocable("canvas-view-info");
+    let target = h.host.target_rect(TargetQuery::CanvasViewInfo).expect("actual canvas info hit");
+    assert_eq!(view_info.bounds(), Some(ctk::a11y::ak_rect(target)));
     let expected_camera = format!(
         "{}% · {}°",
         (h.snap.camera.zoom * 100.0).round() as i32,
@@ -3369,6 +3742,7 @@ fn windows_uia_tree_hierarchy_canvas_camera_and_automation_ids() {
     );
     let (camera_id, camera) = tree.assert_text("canvas-camera", &expected_camera);
     assert_eq!(camera.role(), accesskit::Role::Label);
+    assert_eq!(camera.bounds(), view_info.bounds());
     assert_eq!(tree.parent_of(camera_id), Some(view_info_id));
 
     let canvas_parent = tree.parent_of(canvas_id).expect("canvas parent");
@@ -3507,6 +3881,86 @@ fn windows_uia_tree_hierarchy_canvas_camera_and_automation_ids() {
 }
 
 #[test]
+fn tool_set_accessibility_bounds_follow_row_identity_not_equal_actions() {
+    let mut h = A11yHarness::windows();
+    let mut snap = (*h.snap).clone();
+    let tool_set = &mut Arc::make_mut(&mut snap.brush).tool_set;
+    let first = tool_set.subtools.first().expect("painted tool row").clone();
+    let mut second = first.clone();
+    second.label = "Same action, second row".into();
+    tool_set.subtools = vec![first, second];
+    h.with_snapshot(Arc::new(snap));
+    let tree = h.tree();
+    let a = tree.req("tool-subtool-0").1.bounds().expect("first painted bounds");
+    let b = tree.req("tool-subtool-1").1.bounds().expect("second painted bounds");
+    assert!(b.y0 > a.y0, "second row must have its own actual bounds: {a:?}, {b:?}");
+}
+
+#[test]
+fn canvas_view_info_accessibility_retires_when_zen_hides_the_hit() {
+    for dark in [false, true] {
+        let viewport = [1280.0, 860.0];
+        let mut session = test_session();
+        let before = snap_from(&mut session, None, 1);
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.update_snapshot(Arc::clone(&before), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(dark), 0);
+        let tree = host.build_accessibility_tree();
+        let node = crate::a11y::CANVAS_VIEW_INFO_NODE_ID;
+        let bounds = host.target_rect(TargetQuery::CanvasViewInfo).expect("actual camera badge hit");
+        let item = &tree.nodes.iter().find(|(id, _)| *id == node).expect("camera badge node").1;
+        assert_eq!(item.bounds(), Some(ctk::a11y::ak_rect(bounds)));
+        let req = accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None };
+        let clicked = host.apply_accessibility_action(req.clone(), 1_000_000);
+        assert!(clicked.actions().iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::FitCanvas })));
+
+        session.dispatch(UiAction::Invoke { command: CommandId::ZenMode }).unwrap();
+        let after = snap_from(&mut session, Some(&before), 2);
+        host.update_snapshot(after, 2_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(dark), 2_000_000);
+        assert!(host.target_rect(TargetQuery::CanvasViewInfo).is_none());
+        let retired = host.build_accessibility_tree();
+        assert!(retired.nodes.iter().all(|(id, _)| *id != node && *id != crate::a11y::CANVAS_CAMERA_NODE_ID));
+        assert!(host.apply_accessibility_action(req, 3_000_000).actions().is_empty());
+    }
+}
+
+#[test]
+fn numeric_readout_scroll_preserves_pending_input_until_it_can_commit() {
+    let mut h = A11yHarness::windows();
+    let tree = h.tree();
+    let (input, node) = tree.req("tool-setting-size");
+    let bounds = node.bounds().unwrap();
+    let pos = [((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32];
+    h.focus(input);
+    h.key(ctk::text_edit::KEYSYM_RETURN, "", KeyModifiers::default());
+    assert!(h.host.ime_state().enabled);
+    let t = h.tick();
+    h.host.ime_event(&ImeEvent { preedit: Some("4".into()), ..Default::default() }, t);
+    for delta in [[1., 0.], [0., -1.]] {
+        let t = h.tick();
+        assert!(h.host.scroll_event(pos, delta, t).actions().is_empty());
+        assert!(h.host.ime_state().composing);
+        assert_eq!(h.host.focused_a11y_node(), Some(input));
+    }
+    let t = h.tick();
+    h.host.ime_event(&ImeEvent { commit: Some("invalid".into()), ..Default::default() }, t);
+    let t = h.tick();
+    let invalid = h.host.scroll_event(pos, [0., -1.], t);
+    assert!(invalid.consumed && invalid.actions().is_empty());
+    assert!(h.host.ime_state().enabled);
+    h.key(b'a'.into(), "", KeyModifiers { ctrl: true, ..Default::default() });
+    let t = h.tick();
+    h.host.ime_event(&ImeEvent { commit: Some("41".into()), ..Default::default() }, t);
+    let t = h.tick();
+    let wheel = h.host.scroll_event(pos, [0., -1.], t);
+    h.sync(wheel.actions());
+    assert_eq!(h.session.state().brush.diameter, 42.0);
+    assert!(!h.host.ime_state().enabled);
+}
+
+#[test]
 fn windows_uia_focus_sliders_and_invoke_roundtrips() {
     let mut h = A11yHarness::windows();
     let tree0 = h.tree();
@@ -3526,6 +3980,15 @@ fn windows_uia_focus_sliders_and_invoke_roundtrips() {
 
     h.set_val_sync(size_slider_id, accesskit::ActionData::NumericValue(18.0));
     assert!((h.session.state().brush.diameter - 18.0).abs() < 0.01);
+
+    let step = h.tree().req("tool-setting-size-slider").1.numeric_value_step().unwrap();
+    for (action, expected) in [(accesskit::Action::Increment, 18.0 + step), (accesskit::Action::Decrement, 18.0)] {
+        let update = h.a11y(action, size_slider_id, None);
+        h.sync(update.actions());
+        assert_eq!(f64::from(h.session.state().brush.diameter), expected);
+    }
+    assert!(h.set_val(size_slider_id, accesskit::ActionData::NumericValue(f64::NAN)).actions().is_empty());
+    assert!(h.set_val(size_input_id, accesskit::ActionData::Value("27broken".into())).actions().is_empty());
 
     h.set_val_sync(opacity_slider_id, accesskit::ActionData::NumericValue(0.35));
     assert!((h.session.state().layers[0].opacity - 0.35).abs() < 0.02);
@@ -3550,6 +4013,59 @@ fn windows_uia_focus_sliders_and_invoke_roundtrips() {
 
     let tab_out = h.click(tree_blend.req("panel-tab-sizes").0);
     assert!(tab_out.actions().iter().any(|a| matches!(a, UiAction::SelectPanelTab { panel: Panel::Sizes, .. })));
+}
+
+#[test]
+fn command_search_ime_owns_composition_and_first_escape_with_accessibility_inactive() {
+    let mut h = A11yHarness::windows();
+    h.host.set_accessibility_active(false);
+    h.sync(vec![UiAction::Invoke { command: CommandId::SearchCommands }]);
+    let state = h.host.ime_state();
+    assert!(state.enabled && !state.cursor_rect.is_empty());
+    let t = h.tick();
+    let preedit = h.host.ime_event(&ctk::ImeEvent { preedit: Some("変換".into()), ..Default::default() }, t);
+    assert!(preedit.consumed && preedit.actions().is_empty());
+    assert!(h.host.ime_state().composing);
+    let input = h.host.target_rect(TargetQuery::CommandSearch).unwrap();
+    let scene = h.host.build_scene(h.viewport, 1.0, Some(true), t).scene;
+    assert!(scene.display_list.commands.iter().any(|cmd| {
+        let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return false };
+        let rect = world_rect_of_cmd(&scene, *rect, *transform);
+        input.contains([rect.x, rect.y]) && rect.height == 1.5 && rect.width >= 8.0
+            && (rect.y - (input.max_y() - 3.0)).abs() < 1.0
+    }), "preedit underline must appear in the actual search input");
+    let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
+    assert!(escape.consumed && escape.actions().is_empty());
+    assert!(!h.host.ime_state().composing);
+    let t = h.tick();
+    let commit = h.host.ime_event(&ctk::ImeEvent { commit: Some("Zoom".into()), ..Default::default() }, t);
+    h.sync(commit.actions());
+    assert_eq!(h.snap.command_search.as_ref().as_ref().unwrap().query, "Zoom");
+    let end = h.host.ime_state().cursor_rect;
+    let left = h.key(ctk::text_edit::KEYSYM_LEFT, "", KeyModifiers::default());
+    assert!(left.consumed && left.actions().is_empty());
+    let moved = h.host.ime_state().cursor_rect;
+    assert!(moved.x < end.x);
+    let t = h.tick();
+    let scene = h.host.build_scene(h.viewport, 1.0, Some(true), t).scene;
+    assert!(scene.dirty_rects.iter().any(|r| !r.intersect(input).is_empty()) || scene.full_redraw,
+        "moving the caret must invalidate the retained input even when the query stays the same");
+    let cursor_x = |scene: &ctk_scene::SceneTransaction| scene.display_list.commands.iter().find_map(|cmd| {
+        let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return None };
+        let rect = world_rect_of_cmd(scene, *rect, *transform);
+        (input.contains([rect.x, rect.y]) && rect.width == 1.5 && rect.height >= 10.0).then_some(rect.x)
+    }).expect("mounted text caret");
+    let caret = cursor_x(&scene);
+    assert!(moved.x <= caret && caret <= moved.max_x(), "native candidate bounds must include the painted caret");
+    let click = [input.x + 1.0, input.y + input.height * 0.5];
+    h.host.pointer_event(ContactPhase::Down, PointerButton::Primary, click, h.viewport, t + 1);
+    let start = h.host.ime_state();
+    assert_eq!(start.cursor_byte, 0);
+    let at_start = h.host.build_scene(h.viewport, 1.0, Some(true), t + 1).scene;
+    assert!((cursor_x(&at_start) - start.cursor_rect.x).abs() < 1.0);
+    let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
+    h.sync(escape.actions());
+    assert!(h.snap.command_search.is_none() && !h.host.ime_state().enabled);
 }
 
 #[test]
@@ -3616,29 +4132,6 @@ fn windows_uia_command_search_and_canvas_bar_end_to_end() {
 }
 
 #[test]
-fn command_search_ime_owns_composition_and_first_escape_with_accessibility_inactive() {
-    let mut h = A11yHarness::windows();
-    h.host.set_accessibility_active(false);
-    h.sync(vec![UiAction::Invoke { command: CommandId::SearchCommands }]);
-    let state = h.host.ime_state();
-    assert!(state.enabled && !state.cursor_rect.is_empty());
-    let t = h.tick();
-    let preedit = h.host.ime_event(&ctk::ImeEvent { preedit: Some("変換".into()), ..Default::default() }, t);
-    assert!(preedit.consumed && preedit.actions().is_empty());
-    assert!(h.host.ime_state().composing);
-    let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
-    assert!(escape.consumed && escape.actions().is_empty());
-    assert!(!h.host.ime_state().composing);
-    let t = h.tick();
-    let commit = h.host.ime_event(&ctk::ImeEvent { commit: Some("Zoom".into()), ..Default::default() }, t);
-    h.sync(commit.actions());
-    assert_eq!(h.snap.command_search.as_ref().as_ref().unwrap().query, "Zoom");
-    let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
-    h.sync(escape.actions());
-    assert!(h.snap.command_search.is_none() && !h.host.ime_state().enabled);
-}
-
-#[test]
 fn curves_plot_exposes_a11y_node_and_dispatches_touch_drag() {
     let mut h = A11yHarness::windows();
     let owner = h.snap.document.layers.iter().find(|l| l.selected).expect("selected layer").id;
@@ -3696,8 +4189,8 @@ fn multi_tab_header_click_selects_inactive_drawing_tab() {
     let mut h = A11yHarness::windows();
     let mut snap = (*h.snap).clone();
     Arc::make_mut(&mut snap.document).tabs = vec![
-        layer_ui::DocumentTab { id: "tab-1".into(), title: "Photo".into(), active: true, modified: false, width: 1000, height: 1000 },
-        layer_ui::DocumentTab { id: "tab-2".into(), title: "Vector".into(), active: false, modified: false, width: 1000, height: 1000 },
+        layer_ui::DocumentTab { id: "tab-1".into(), title: "Photo".into(), active: true, modified: false, location: String::new(), width: 1000, height: 1000 },
+        layer_ui::DocumentTab { id: "tab-2".into(), title: "Vector".into(), active: false, modified: false, location: String::new(), width: 1000, height: 1000 },
     ];
     h.with_snapshot(Arc::new(snap));
 
@@ -4585,6 +5078,56 @@ fn layers_blend_selector_end_to_end_mouse_pen_keyboard_a11y_escape_and_stale_lay
 }
 
 #[test]
+fn stationary_layer_name_double_click_rehits_rename_cursor_and_escape_restores_row_cursor() {
+    use ctk_scene::CursorIcon;
+    let viewport = [1600.0, 1000.0];
+    for initially_selected in [true, false] {
+        let mut session = test_session();
+        session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let id = snap.document.layers.iter().find(|layer| layer.can_rename && layer.selected == initially_selected)
+            .expect("renameable selected and unselected rows").id;
+        let mut host = WorkspaceHost::new();
+        host.set_canvas_cursor_hint(CursorIcon::Hidden);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let row = host.target_rect(TargetQuery::LayerRow(id)).unwrap();
+        let pt = [row.x + row.width * 0.6, row.y + row.height * 0.5];
+        let _ = host.pointer_hover(Some(pt), 1_000_000);
+        assert_eq!(host.desired_cursor(), CursorIcon::Default);
+        let mut seq = 2;
+        for (phase, time) in [(ContactPhase::Down, 10_000_000), (ContactPhase::Up, 20_000_000)] {
+            let out = host.pointer_event(phase, PointerButton::Primary, pt, viewport, time);
+            for action in out.actions() { session.dispatch(action).unwrap(); seq += 1; }
+            snap = snap_from(&mut session, Some(&snap), seq);
+            host.update_snapshot(snap.clone(), time);
+            let _ = host.build_scene(viewport, 1.0, Some(true), time);
+        }
+        assert!(snap.document.layers.iter().any(|layer| layer.id == id && layer.selected));
+        let second = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 80_000_000);
+        assert!(second.actions().iter().any(|action| matches!(action,
+            UiAction::Layer { action: LayerAction::BeginRename { id: target } } if *target == id)));
+        for action in second.actions() { session.dispatch(action).unwrap(); seq += 1; }
+        snap = snap_from(&mut session, Some(&snap), seq);
+        host.update_snapshot(snap.clone(), 81_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 81_000_000);
+        assert!(host.target_rect(TargetQuery::LayerRenameInput).unwrap().contains(pt));
+        assert_eq!(host.desired_cursor(), CursorIcon::Text, "no pointer motion after the editor replaces the row");
+        let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 82_000_000);
+
+        let cancelled = host.key_event(&KeyPress {
+            keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default(),
+        }, 90_000_000);
+        for action in cancelled.actions() { session.dispatch(action).unwrap(); seq += 1; }
+        snap = snap_from(&mut session, Some(&snap), seq);
+        host.update_snapshot(snap, 91_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 91_000_000);
+        assert!(host.target_rect(TargetQuery::LayerRenameInput).is_none());
+        assert_eq!(host.desired_cursor(), CursorIcon::Default);
+    }
+}
+
+#[test]
 fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_focus_lost() {
     let viewport = [1600.0_f32, 1000.0_f32];
     let mut session = test_session();
@@ -4645,56 +5188,6 @@ fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_foc
 }
 
 #[test]
-fn stationary_layer_name_double_click_rehits_rename_cursor_and_escape_restores_row_cursor() {
-    use ctk_scene::CursorIcon;
-    let viewport = [1600.0, 1000.0];
-    for initially_selected in [true, false] {
-        let mut session = test_session();
-        session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
-        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
-        let id = snap.document.layers.iter().find(|layer| layer.can_rename && layer.selected == initially_selected)
-            .expect("renameable selected and unselected rows").id;
-        let mut host = WorkspaceHost::new();
-        host.set_canvas_cursor_hint(CursorIcon::Hidden);
-        host.update_snapshot(snap.clone(), 0);
-        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
-        let row = host.target_rect(TargetQuery::LayerRow(id)).unwrap();
-        let pt = [row.x + row.width * 0.6, row.y + row.height * 0.5];
-        let _ = host.pointer_hover(Some(pt), 1_000_000);
-        assert_eq!(host.desired_cursor(), CursorIcon::Default);
-        let mut seq = 2;
-        for (phase, time) in [(ContactPhase::Down, 10_000_000), (ContactPhase::Up, 20_000_000)] {
-            let out = host.pointer_event(phase, PointerButton::Primary, pt, viewport, time);
-            for action in out.actions() { session.dispatch(action).unwrap(); seq += 1; }
-            snap = snap_from(&mut session, Some(&snap), seq);
-            host.update_snapshot(snap.clone(), time);
-            let _ = host.build_scene(viewport, 1.0, Some(true), time);
-        }
-        assert!(snap.document.layers.iter().any(|layer| layer.id == id && layer.selected));
-        let second = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 80_000_000);
-        assert!(second.actions().iter().any(|action| matches!(action,
-            UiAction::Layer { action: LayerAction::BeginRename { id: target } } if *target == id)));
-        for action in second.actions() { session.dispatch(action).unwrap(); seq += 1; }
-        snap = snap_from(&mut session, Some(&snap), seq);
-        host.update_snapshot(snap.clone(), 81_000_000);
-        let _ = host.build_scene(viewport, 1.0, Some(true), 81_000_000);
-        assert!(host.target_rect(TargetQuery::LayerRenameInput).unwrap().contains(pt));
-        assert_eq!(host.desired_cursor(), CursorIcon::Text, "no pointer motion after the editor replaces the row");
-        let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 82_000_000);
-
-        let cancelled = host.key_event(&KeyPress {
-            keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default(),
-        }, 90_000_000);
-        for action in cancelled.actions() { session.dispatch(action).unwrap(); seq += 1; }
-        snap = snap_from(&mut session, Some(&snap), seq);
-        host.update_snapshot(snap, 91_000_000);
-        let _ = host.build_scene(viewport, 1.0, Some(true), 91_000_000);
-        assert!(host.target_rect(TargetQuery::LayerRenameInput).is_none());
-        assert_eq!(host.desired_cursor(), CursorIcon::Default);
-    }
-}
-
-#[test]
 fn cursor_resolution_tracks_buttons_sliders_dividers_grips_and_hidden_canvas() {
     use ctk_scene::CursorIcon;
     let viewport = [1600.0_f32, 1000.0_f32];
@@ -4710,13 +5203,18 @@ fn cursor_resolution_tracks_buttons_sliders_dividers_grips_and_hidden_canvas() {
 
     let blend = host.target_rect(TargetQuery::LayerBlend).expect("layer blend");
     let _ = host.pointer_hover(Some([blend.x + blend.width * 0.5, blend.y + blend.height * 0.5]), 2_000_000);
-    assert_eq!(host.desired_cursor(), CursorIcon::Pointer);
+    assert_eq!(host.desired_cursor(), CursorIcon::Default);
 
     let slider = host.target_rect(TargetQuery::LayerOpacitySlider).expect("layer opacity slider");
     let _ = host.pointer_hover(Some([slider.x + slider.width * 0.5, slider.y + slider.height * 0.5]), 3_000_000);
     assert_eq!(host.desired_cursor(), CursorIcon::EwResize);
 
     let edge = host.target_rect(TargetQuery::RightColumnEdge).expect("right column divider");
+    let model = host.resolved_layout().expect("resolved layout");
+    assert!(model.dividers.iter().any(|divider| layer_ui_kit::bounds_to_rect(divider.bounds) == edge));
+    let tree = host.build_accessibility_tree();
+    assert!(tree.nodes.iter().any(|(_, n)| n.role() == accesskit::Role::Splitter
+        && n.bounds() == Some(ctk::a11y::ak_rect(edge))));
     let _ = host.pointer_hover(Some([edge.x + edge.width * 0.5, edge.y + edge.height * 0.5]), 4_000_000);
     assert_eq!(host.desired_cursor(), CursorIcon::ColResize);
 
@@ -4812,7 +5310,7 @@ fn layer_row_long_press_secondary_click_and_hover_propagate_modality() {
     let layer_id = snap.document.layers[0].id;
 
     let mut host = WorkspaceHost::new();
-    host.update_snapshot(snap, 0);
+    host.update_snapshot(snap.clone(), 0);
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
 
     let row = host.target_rect(TargetQuery::LayerRow(layer_id)).expect("layer row");
@@ -4835,7 +5333,12 @@ fn layer_row_long_press_secondary_click_and_hover_propagate_modality() {
     assert_eq!(due, 10_000_000 + LONG_PRESS_NS);
 
     let lp_out = host.tick_timers(due);
-    assert!(lp_out.popup_changed);
+    assert!(host.active_menu_popup().is_none());
+    let request = lp_out.actions().into_iter().find(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == layer_id)).expect("long-press row request");
+    let seq = host.next_action_seq();
+    let change = session.dispatch(request).unwrap();
+    let snap = Arc::new(snap.publish_session(&mut session, change, seq));
+    host.update_snapshot(snap.clone(), due);
     assert!(host.active_menu_popup().is_some());
     assert!(!host.has_pointer_capture());
     assert!(!host.has_active_drag());
@@ -4849,7 +5352,12 @@ fn layer_row_long_press_secondary_click_and_hover_propagate_modality() {
         modifiers: KeyModifiers { shift: true, ..KeyModifiers::default() },
         now_ns: due + 20_000_000,
     });
-    assert!(sec.popup_changed);
+    assert!(host.active_menu_popup().is_none());
+    let request = sec.actions().into_iter().find(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == layer_id)).expect("secondary-click row request");
+    let seq = host.next_action_seq();
+    let change = session.dispatch(request).unwrap();
+    let snap = Arc::new(snap.publish_session(&mut session, change, seq));
+    host.update_snapshot(snap, due + 20_000_000);
     assert!(host.active_menu_popup().is_some());
 }
 
@@ -5000,27 +5508,43 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
     };
     let _ = host.key_event(&tab_key, 2_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
-    let mut previous_header_revision = host.header_revision();
-    let mut previous_group_revision = host.group_revision(layers_group).unwrap();
-    let mut header_invalidated = false;
-    let mut visited = std::collections::HashSet::new();
-    for step in 0_u64.. {
-        let now = 3_000_000 + step * 1_000;
-        let out = host.key_event(&tab_key, now);
+    let first = host.focused_a11y_node().expect("initial Tab selects a registered node");
+    let mut seen = std::collections::HashSet::from([first]);
+    let mut saw_header_exit = false;
+    let mut saw_layers_tab = false;
+    let mut time = 3_000_000;
+    loop {
+        let prev = host.focused_a11y_node().expect("Tab retains focus");
+        let entries = host.focus_entries();
+        let index = entries.iter().position(|entry| entry.node == prev).expect("focused node in traversal order");
+        let expected = entries[(index + 1) % entries.len()].node;
+        let prev_owner = host.focused_render_owner();
+        let prev_header_rev = host.header_revision();
+        let prev_group_rev = host.group_revision(layers_group).unwrap();
+        let out = host.key_event(&tab_key, time);
         assert!(out.consumed && out.needs_rebuild);
-        let _ = host.build_scene(viewport, 1.0, Some(true), now);
-        let focused = host.focused_a11y_node().expect("mounted focus entry");
-        assert!(visited.insert(focused), "focus traversal wrapped before reaching Layers blend");
-        header_invalidated |= host.header_revision() > previous_header_revision;
-        let group_revision = host.group_revision(layers_group).unwrap();
-        if focused == crate::a11y::LAYER_BLEND_NODE_ID {
-            assert!(header_invalidated, "header focus invalidates during keyboard traversal with AT off");
-            assert!(group_revision > previous_group_revision, "new painted Layers owner invalidates on focus entry");
+        let _ = host.build_scene(viewport, 1.0, Some(true), time);
+        time += 1;
+        let next = host.focused_a11y_node().expect("Tab selects a registered node");
+        assert_eq!(next, expected, "Tab must follow the declared focus order");
+        if prev_owner == Some(crate::ComponentKey::Header)
+            && host.focused_render_owner() != prev_owner
+        {
+            saw_header_exit = true;
+            assert!(host.header_revision() > prev_header_rev,
+                "previous painted owner must invalidate on Tab with AT off");
+        }
+        if next == crate::a11y::LAYER_BLEND_NODE_ID {
+            saw_layers_tab = true;
+            assert_eq!(host.focused_render_owner(), Some(crate::ComponentKey::Group(layers_group)));
+            assert!(host.group_revision(layers_group).unwrap() > prev_group_rev,
+                "new painted owner must invalidate on Tab with AT off");
             break;
         }
-        previous_header_revision = host.header_revision();
-        previous_group_revision = group_revision;
+        if !seen.insert(next) { break; }
     }
+    assert!(saw_layers_tab, "Tab must reach LAYER_BLEND_NODE_ID before repeating a node with AT off");
+    assert!(saw_header_exit, "Tab must leave and invalidate the painted header on its way to Layers");
 
     let row_r = host.target_rect(TargetQuery::LayerRow(layer_id)).expect("layer row");
     let row_pt = [row_r.x + row_r.width * 0.5, row_r.y + row_r.height * 0.5];
@@ -5448,6 +5972,66 @@ fn two_simultaneous_panel_placements_keep_distinct_mounts_tables_and_scroll_stat
 }
 
 #[test]
+fn mounted_numeric_ime_follows_focus_between_dock_and_drawer_with_retained_scene() {
+    use accesskit::{Action, ActionRequest, TreeId};
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    if let Some(group) = session.state().workspace.layout.panel_group(Panel::ToolSettings) {
+        let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::ToolSettings });
+    }
+    let mut snap = (*apply_host_measurements(&mut session, viewport, 1.0, 1)).clone();
+    let header_id = snap.layout.workspace.layout.header.entries().next().unwrap().id;
+    let mut cust = (*snap.customization).clone();
+    cust.drawer = Some(layer_ui::ContentDrawer {
+        layer_properties: None, tool_set: None, sets_column: false,
+        anchor: layer_ui::DrawerAnchor::Header { id: header_id },
+        dismissal: layer_ui::DrawerDismissal::OutsideContact,
+        tabs: None, columns: vec![vec![Panel::ToolSettings]], compact: false,
+    });
+    snap.customization = Arc::new(cust);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(Arc::new(snap), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    host.build_scene(viewport, 1.0, Some(true), 500_000_000);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let base = crate::a11y::slider_input_node_id(Panel::ToolSettings, &crate::SliderId::ToolSetting("size"));
+    let nodes: Vec<_> = host.focus_entries().iter().filter_map(|entry|
+        (entry.node == base || entry.node == ctk::a11y::keyed_node(base.0, entry.mount))
+            .then_some((entry.mount, entry.node))
+    ).collect();
+    assert_eq!(nodes.len(), 2, "both tool settings copies have independent readout focus");
+    assert_ne!(nodes[0].0, nodes[1].0);
+    let focus = |host: &mut WorkspaceHost, node, time| host.apply_accessibility_action(
+        ActionRequest { action: Action::Focus, target_tree: TreeId::ROOT, target_node: node, data: None }, time);
+    let enter = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() };
+    focus(&mut host, nodes[0].1, 510_000_000);
+    assert!(host.key_event(&enter, 520_000_000).consumed);
+    assert!(host.ime_state().enabled);
+    assert!(host.ime_event(&ImeEvent { preedit: Some("17".into()), ..Default::default() }, 530_000_000).consumed);
+    let first = host.ime_state();
+    assert!(first.composing);
+    host.build_scene(viewport, 1.0, Some(true), 540_000_000);
+    host.record_submitted_scene(2);
+    assert_eq!(host.submitted_inputs_len(), 2);
+
+    focus(&mut host, nodes[1].1, 550_000_000);
+    assert_eq!(host.focused_a11y_node(), Some(nodes[1].1));
+    assert!(!host.ime_state().enabled, "focus loss must retire the first editor even while old scene is retained");
+    assert!(!host.ime_event(&ImeEvent { commit: Some("99".into()), ..Default::default() }, 560_000_000).consumed);
+    assert!(host.key_event(&enter, 570_000_000).consumed);
+    let second = host.ime_state();
+    assert!(second.enabled && !second.composing);
+    assert_ne!(second.cursor_rect, first.cursor_rect);
+    assert!(host.ime_event(&ImeEvent { commit: Some("38".into()), ..Default::default() }, 580_000_000).consumed);
+    let committed = host.key_event(&enter, 590_000_000);
+    assert!(committed.actions().iter().any(|a| matches!(a,
+        UiAction::SetToolSetting { id, value } if id == "size" && *value == 38.0)));
+    assert!(!host.ime_state().enabled);
+}
+
+#[test]
 fn tab_switch_within_group_unmounts_hidden_panel_and_retires_focus_popup_and_a11y() {
     let viewport = [1600.0, 1000.0];
     let mut session = test_session();
@@ -5827,11 +6411,11 @@ fn increased_contrast_changes_live_control_borders_and_focus_ring_in_rendered_sc
 
 #[test]
 fn opacity_slider_drag_shares_unchanged_mount_parts_and_skips_a11y_bindings_when_inactive() {
-    let viewport = [1280.0, 860.0];
+    let viewport = [1600.0, 1000.0];
     let mut session = test_session();
     let layers_group = session.state().workspace.layout.panel_group(Panel::Layers).expect("layers group");
     let _ = session.dispatch(UiAction::SelectPanelTab { group: layers_group, panel: Panel::Layers });
-    let snap = snap_from(&mut session, None, 1);
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
     let mut host = WorkspaceHost::new();
     host.set_accessibility_active(false);
     host.update_snapshot(snap, 0);
@@ -5844,11 +6428,18 @@ fn opacity_slider_drag_shares_unchanged_mount_parts_and_skips_a11y_bindings_when
     let layers_key = crate::ComponentKey::Panel(crate::hit::PanelSlot::Group(layers_group), Panel::Layers);
     assert_eq!(host.a11y_bindings_len(&layers_key), 0);
 
-    let slider = host.target_rect(TargetQuery::LayerOpacitySlider).expect("opacity slider");
+    let slider = host.hits().iter().find_map(|(rect, hit)| {
+        matches!(host.parts().panel(*hit), Some((Panel::Layers, PanelPart::Slider { id: crate::SliderId::LayerOpacity(_), .. }))).then_some(*rect)
+    }).expect("mounted Layers opacity slider");
     let p0 = [slider.x + slider.width * 0.85, slider.y + slider.height * 0.5];
     let p1 = [slider.x + slider.width * 0.35, slider.y + slider.height * 0.5];
-    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, p0, viewport, 10_000_000);
-    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, p1, viewport, 20_000_000);
+    let (_, owner, _, _) = host.hits().hit_test_owned(p0).expect("actual Layers opacity hit");
+    assert_eq!(owner, layers_key);
+    let pointer = |phase, pos, now_ns| ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, viewport, now_ns);
+    let down = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Down, p0, 10_000_000), 1);
+    assert!(last_override(&down).is_some() && host.has_pointer_capture(), "real opacity slider contact");
+    let movement = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Move, p1, 20_000_000), 1);
+    assert!(last_override(&movement).is_some(), "slider motion must change its value");
     let _ = host.build_scene(viewport, 1.0, Some(true), 20_000_000);
     host.record_submitted_scene(2);
 
@@ -5859,9 +6450,27 @@ fn opacity_slider_drag_shares_unchanged_mount_parts_and_skips_a11y_bindings_when
     host.ack_scene_presented(2);
     assert!(host.submitted_inputs_len() <= 2);
 
+    let receipt = host.hits().iter().find_map(|(_, hit)| {
+        matches!(host.parts().panel(*hit), Some((Panel::Layers, PanelPart::Slider { id: crate::SliderId::LayerOpacity(_), .. }))).then_some(*hit)
+    }).expect("presented slider receipt");
+    let presented = host.parts().clone();
+    assert_eq!(presented.a11y_len(receipt.mount), 0);
     assert!(host.set_accessibility_active(true));
     let _ = host.build_scene(viewport, 1.0, Some(true), 30_000_000);
     assert!(host.a11y_bindings_len(&layers_key) > 0);
+    assert_eq!(presented.a11y_len(receipt.mount), 0);
+    assert!(presented.panel(receipt).is_some(), "previously presented contact retains its canonical part table");
+    let with_at = host.parts().clone();
+    assert!(with_at.a11y_len(receipt.mount) > 0);
+    assert!(!host.set_accessibility_active(false), "AT deactivation alone does not force a repaint");
+    let revision = host.group_revision(layers_group).unwrap();
+    let motion = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Move, p0, 31_000_000), 2);
+    assert!(motion.consumed && motion.needs_rebuild && last_override(&motion).is_some(), "previously presented contact still drives the live slider: {:?}", motion.actions());
+    let _ = host.build_scene(viewport, 1.0, Some(true), 31_000_000);
+    assert!(host.group_revision(layers_group).unwrap() > revision, "motion rebuilds owning Layers group");
+    assert_eq!(host.a11y_bindings_len(&layers_key), 0);
+    assert!(with_at.a11y_len(receipt.mount) > 0, "rebuild must not mutate retained earlier declarations");
+    assert!(with_at.panel(receipt).is_some());
 }
 
 #[test]
@@ -6074,7 +6683,7 @@ fn held_blend_button_across_document_switch_sharing_layer_id_emits_zero_menu_ope
             doc.tabs.push(layer_ui::DocumentTab {
                 id: doc_id.to_owned(),
                 title: doc_id.to_owned(),
-                active: true, modified: false,
+                active: true, modified: false, location: String::new(),
                 width: 1600,
                 height: 1000,
             });
@@ -6171,6 +6780,23 @@ fn retired_scene_seq_does_not_fall_through_to_latest_part_table() {
     assert!(!stale_down.consumed && stale_down.actions().is_empty() && !host.has_pointer_capture());
 }
 
+fn deliver_layer_context_request(
+    host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>,
+    outcome: crate::UiEventOutcome, target_layer: u64, now_ns: u64,
+) {
+    let actions = outcome.actions();
+    let [action @ UiAction::LayerContextMenu { target, .. }] = actions.as_slice() else {
+        panic!("expected one layer context request, got {actions:?}");
+    };
+    assert_eq!(target.layer, target_layer);
+    assert!(host.active_menu_popup().is_none());
+    let change = session.dispatch(action.clone()).unwrap();
+    let seq = host.next_action_seq();
+    let snap = host.snapshot().unwrap().publish_session(session, change, seq);
+    host.update_snapshot(Arc::new(snap), now_ns);
+    assert!(host.active_menu_popup().is_some());
+}
+
 #[test]
 fn layer_row_context_menu_targets_invoked_unselected_row_via_secondary_click_and_long_press() {
     let viewport = [1600.0_f32, 1000.0_f32];
@@ -6233,14 +6859,14 @@ fn layer_row_context_menu_targets_invoked_unselected_row_via_secondary_click_and
     };
 
     let sec = host.secondary_click(pt1, 1_000_000);
-    assert!(sec.popup_changed);
+    deliver_layer_context_request(&mut host, &mut session, sec, layer_1, 1_000_001);
     let _ = assert_row1_destructive_actions(&host);
     assert!(host.close_menu_popup());
 
     let _ = host.pen_event_with_tool(7, ContactPhase::Down, pt1, viewport, 10_000_000);
     let due = host.next_timer_ns().expect("long-press timer armed");
     let lp = host.tick_timers(due);
-    assert!(lp.popup_changed);
+    deliver_layer_context_request(&mut host, &mut session, lp, layer_1, due + 1);
     let delete_rect = assert_row1_destructive_actions(&host);
     let _ = host.pen_event_with_tool(7, ContactPhase::Up, pt1, viewport, due + 1_000_000);
 
@@ -6322,7 +6948,7 @@ fn stationary_pen_hold_preserves_blend_and_opacity_capture_while_layer_row_opens
     let due = host.next_timer_ns().expect("layer row must still arm long-press timer");
     assert_eq!(due, r_down_ns + LONG_PRESS_NS);
     let r_lp = host.tick_timers(due);
-    assert!(r_lp.popup_changed && host.active_menu_popup().is_some(), "layer row long-press must still open context menu");
+    deliver_layer_context_request(&mut host, &mut session, r_lp, layer_id, due + 1);
     assert!(!host.has_pointer_capture());
 }
 
@@ -6648,4 +7274,708 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
     let tree4 = host.build_accessibility_tree();
     assert!(rename_editors(&tree4).is_empty());
     assert_eq!(tree4.nodes.iter().filter(|(_, n)| n.role() == Role::TextInput).count(), base_text_inputs);
+}
+
+fn p6_show_panel(session: &mut UiSession<DummyRenderer>, panel: Panel) {
+    session.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetPanelVisible { panel, visible: true },
+    }).unwrap();
+    if let Some(group) = session.state().workspace.layout.panel_group(panel) {
+        session.dispatch(UiAction::SelectPanelTab { group, panel }).unwrap();
+    }
+}
+
+#[test]
+fn color_readout_concave_press_release_cancel_and_accessibility_share_button() {
+    use layer_ui::{ColorAction, ColorPanelLayout};
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Color);
+    let viewport = [1600., 1000.];
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let snap = apply_host_measurements(&mut session, viewport, 1., 1);
+    let description = snap.brush.colors.picker_description_localized(
+        layer_core::color::RgbSpace::Srgb, snap.is_float_document, &snap.settings.localization,
+    );
+    host.update_snapshot(snap, 0);
+    host.build_scene(viewport, 1., Some(true), 0);
+    let tree = host.build_accessibility_tree();
+    let (node, button) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("color-readout")).expect("mounted readout");
+    assert_invocable_button(button, &description);
+    assert_eq!(button.label(), Some(description.as_str()));
+    let node = *node;
+    let bounds = non_empty_bounds(button);
+    let rect = [bounds.x0 as f32, bounds.y0 as f32, (bounds.x1 - bounds.x0) as f32, (bounds.y1 - bounds.y0) as f32];
+    let corner = [rect[0] + 4., rect[1] + 4.];
+    let cutout = [rect[0] + rect[2] - 4., rect[1] + rect[3] - 4.];
+    assert!(ColorPanelLayout::readout_contains(rect, corner));
+    assert!(!ColorPanelLayout::readout_contains(rect, cutout));
+    let toggles = |out: &crate::UiEventOutcome| out.actions().iter().filter(|a| matches!(a, UiAction::Color { action: ColorAction::ToggleReadout })).count();
+    let pointer = |host: &mut WorkspaceHost, phase, pos, t| host.pointer_event(phase, PointerButton::Primary, pos, viewport, t);
+    assert_eq!(toggles(&pointer(&mut host, ContactPhase::Down, corner, 1_000_000)), 0);
+    assert_eq!(toggles(&pointer(&mut host, ContactPhase::Cancel, corner, 2_000_000)), 0);
+    assert_eq!(toggles(&pointer(&mut host, ContactPhase::Down, corner, 3_000_000)), 0);
+    assert_eq!(toggles(&pointer(&mut host, ContactPhase::Up, cutout, 4_000_000)), 0);
+    assert_eq!(toggles(&pointer(&mut host, ContactPhase::Down, corner, 5_000_000)), 0);
+    assert_eq!(toggles(&pointer(&mut host, ContactPhase::Up, corner, 6_000_000)), 1);
+    assert_eq!(toggles(&a11y_click(&mut host, node, 7_000_000)), 1);
+    let _ = a11y_action(&mut host, accesskit::Action::Focus, node, None, 8_000_000);
+    let enter = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: Default::default() };
+    assert_eq!(toggles(&host.key_event(&enter, 9_000_000)), 1);
+    assert_eq!(toggles(&pointer(&mut host, ContactPhase::Down, cutout, 10_000_000)), 0);
+    assert_eq!(toggles(&pointer(&mut host, ContactPhase::Up, cutout, 11_000_000)), 0);
+}
+
+#[test]
+fn p6_properties_filter_button_opens_shared_menu_not_workspace_edit() {
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Properties);
+    let menu = session.state().layer_properties.add_filter.clone().expect("paint layer filter menu");
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 1), 0);
+    let (_, inv) = host.build_scene_with_inventory([1600.0, 1000.0], 1.0, Some(true), 0);
+    let button = inv.panels["Properties"].elements.iter().find(|e| e.kind == ElementKind::MenuButton && e.text.as_deref() == Some(menu.title.as_str())).unwrap();
+    let [x, y, w, h] = button.rect;
+    let event = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [x + w * 0.5, y + h * 0.5], [1600.0, 1000.0], 1_000_000);
+    assert!(event.actions().is_empty(), "opening Add Filter must not modify the workspace");
+    let popup = host.active_menu_popup().expect("shared add-filter menu");
+    assert!(popup.items.iter().any(|i| menu.sections.iter().flatten().any(|s| i.label == s.label)));
+    host.close_menu_popup();
+    host.build_scene([1600.0, 1000.0], 1.0, Some(true), 2_000_000);
+    let tree = host.build_accessibility_tree();
+    let (node, button) = tree.nodes.iter().find(|(_, n)| {
+        n.author_id().is_some_and(|id| id.starts_with("panel-menu-")) && n.label() == Some(menu.title.as_str())
+    }).unwrap();
+    assert_invocable_button(button, &menu.title);
+    let actual = rect_center(non_empty_bounds(button));
+    assert!((actual[0] - x - w * 0.5).abs() < 1.0 && (actual[1] - y - h * 0.5).abs() < 1.0);
+    let at = a11y_click(&mut host, *node, 3_000_000);
+    assert!(at.actions().is_empty() && host.active_menu_popup().is_some());
+    host.close_menu_popup();
+    host.build_scene([1600.0, 1000.0], 1.0, Some(true), 4_000_000);
+    let _ = a11y_action(&mut host, accesskit::Action::Focus, *node, None, 5_000_000);
+    let key = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: Default::default() };
+    let keyboard = host.key_event(&key, 6_000_000);
+    assert!(keyboard.actions().is_empty() && host.active_menu_popup().is_some());
+}
+
+#[test]
+fn p6_palette_scroll_reaches_last_swatch_and_dispatches_its_id() {
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_ui::{ColorAction, ColorLibraryAction, PaletteGridLayout};
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Palettes);
+    let palette = session.state().color_library.active;
+    for i in 0..240 {
+        let color = RgbColor::new(RgbSpace::Srgb, [i as f32 / 240.0, 0.25, 0.5, 1.0]).unwrap();
+        session.dispatch(UiAction::Color { action: ColorAction::Library {
+            action: ColorLibraryAction::Store { palette, name: format!("test swatch {i}"), color },
+        }}).unwrap();
+    }
+    let library = &session.state().color_library;
+    let active = library.palettes.iter().find(|p| p.id == palette).unwrap();
+    let idx = active.swatches.len() - 1;
+    let id = active.swatches[idx].id;
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 1), 0);
+    let (_, inv) = host.build_scene_with_inventory([1600.0, 1000.0], 1.0, Some(true), 0);
+    let [x, y, w, h] = inv.panels["Palettes"].rect;
+    let panel = ctk_scene::Rect::new(x, y, w, h);
+    let scroll = host.direct_scroll_targets().into_iter().find(|s| panel.contains([s.viewport_rect.x + 1.0, s.viewport_rect.y + 1.0]) && s.max_scroll_y > 100.0).expect("palette grid scroll");
+    assert!(host.sync_scroll_offset(scroll.key, scroll.max_scroll_y));
+    host.build_scene([1600.0, 1000.0], 1.0, Some(true), 1_000_000);
+    let grid = PaletteGridLayout::new(scroll.viewport_rect.width.round() as i32);
+    let cell = grid.cell(idx);
+    let pos = [scroll.viewport_rect.x + cell.x + cell.width * 0.5, scroll.viewport_rect.y + cell.y + cell.height * 0.5 - scroll.max_scroll_y];
+    assert!(scroll.viewport_rect.contains(pos));
+    host.pointer_event(ContactPhase::Down, PointerButton::Primary, pos, [1600.0, 1000.0], 2_000_000);
+    let event = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pos, [1600.0, 1000.0], 3_000_000);
+    assert!(event.actions().iter().any(|a| matches!(a, UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Use { id: selected } } } if *selected == id)));
+}
+
+#[test]
+fn p6_proof_pending_print_and_external_off_follow_shared_mode() {
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Proof);
+    session.select_proof_mode(layer_ui::ProofMode::Print).unwrap();
+    let snapshot = apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 1);
+    assert_eq!(snapshot.proof_mode, layer_ui::ProofMode::Print);
+    assert!(!snapshot.soft_proof);
+    let copy = layer_ui::color_feature_copy::ProofCopy::new(&snapshot.settings.localization);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snapshot.clone(), 0);
+    let (_, inv) = host.build_scene_with_inventory([1600.0, 1000.0], 1.0, Some(true), 0);
+    assert!(inv.panels["Proof"].elements.iter().any(|e| e.kind == ElementKind::Button && e.text.as_deref() == Some(copy.profile.as_ref())));
+    session.select_proof_mode(layer_ui::ProofMode::Off).unwrap();
+    host.update_snapshot(snap_from(&mut session, Some(&snapshot), 3), 1_000_000);
+    let (_, inv) = host.build_scene_with_inventory([1600.0, 1000.0], 1.0, Some(true), 1_000_000);
+    assert!(!inv.panels["Proof"].elements.iter().any(|e| e.kind == ElementKind::Button && e.text.as_deref() == Some(copy.profile.as_ref())));
+}
+
+#[test]
+fn p6_color_edit_uses_existing_slot_editor_request() {
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Color);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 1), 0);
+    let (_, inv) = host.build_scene_with_inventory([1600.0, 1000.0], 1.0, Some(true), 0);
+    let tree = host.build_accessibility_tree();
+    for (slot, message) in [
+        (layer_ui::ColorSlot::Foreground, layer_ui::MessageId::COMMANDS_FOREGROUND_COLOR),
+        (layer_ui::ColorSlot::Background, layer_ui::MessageId::COMMANDS_BACKGROUND_COLOR),
+        (layer_ui::ColorSlot::Transparent, layer_ui::MessageId::COMMANDS_TRANSPARENT_PAINT),
+    ] {
+        let label = session.localization().text(message);
+        let hit = host.target_rect(TargetQuery::ColorSlot(slot)).unwrap();
+        let (id, node) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Button
+            && n.label() == Some(label.as_ref()) && n.bounds() == Some(ctk::a11y::ak_rect(hit))).unwrap();
+        assert!(node.supports_action(accesskit::Action::Click));
+        let activation = a11y_click(&mut host, *id, 1);
+        assert!(activation.actions().iter().any(|action| matches!(action,
+            UiAction::Color { action: layer_ui::ColorAction::Select { slot: selected } } if *selected == slot)));
+    }
+    let button = inv.panels["Color"].elements.iter().find(|e| e.kind == ElementKind::Button && e.text.as_deref() == Some("document-edit-symbolic")).unwrap();
+    let [x, y, w, h] = button.rect;
+    host.pointer_event(ContactPhase::Down, PointerButton::Primary, [x + w * 0.5, y + h * 0.5], [1600.0, 1000.0], 1_000_000);
+    let event = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [x + w * 0.5, y + h * 0.5], [1600.0, 1000.0], 2_000_000);
+    assert!(event.actions().iter().any(|a| matches!(a, UiAction::ColorSlotMenu { slot: layer_ui::ColorSlot::Foreground, library: false })));
+}
+
+#[test]
+fn p6_property_color_swatch_requests_the_field_and_does_not_edit_it() {
+    use layer_ui::{EffectAction, PropertyKind, HostRequestKind};
+    let mut session = test_session();
+    session.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "solid_color".into() } }).unwrap();
+    p6_show_panel(&mut session, Panel::Properties);
+    let view = &session.state().layer_properties;
+    let control = view.controls.iter().find(|c| matches!(c.kind, PropertyKind::Color { .. })).unwrap();
+    let original = control.value.clone();
+    let key = control.key.clone();
+    let label = control.label.clone();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 1), 0);
+    host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+    let tree = host.build_accessibility_tree();
+    let (node, button) = tree.nodes.iter().find(|(_, n)| n.label() == Some(label.as_str()) && n.author_id().is_some_and(|id| id.starts_with("panel-action-"))).unwrap();
+    assert_invocable_button(button, &label);
+    let result = a11y_click(&mut host, *node, 1_000_000);
+    let action = result.actions().into_iter().find(|a| matches!(a, UiAction::PropertyColorMenu { target } if target.key == key)).expect("property editor action");
+    session.dispatch(action).unwrap();
+    assert!(session.state().requests.iter().any(|r| matches!(&r.kind, HostRequestKind::PropertyColor { target, .. } if target.key == key)));
+    assert_eq!(session.state().layer_properties.controls.iter().find(|c| c.key == key).unwrap().value, original);
+}
+
+#[test]
+fn p6_row_context_selects_clicked_nonactive_layer_and_rejects_stale_receipt() {
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let active = session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+    let other = session.state().layers.iter().find(|l| l.id != active && !l.group && l.can_rename && l.paper.is_none()).unwrap().id;
+    session.dispatch(UiAction::Layer { action: LayerAction::ToggleSelection { id: other } }).unwrap();
+    let target = session.state().layers.iter().find(|l| l.id != active && l.id != other && !l.group && l.can_rename && l.paper.is_none()).unwrap().id;
+    assert!(!session.state().layers.iter().find(|l| l.id == target).unwrap().selected);
+    let mut host = WorkspaceHost::new();
+    let initial = apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 1);
+    host.update_snapshot(initial.clone(), 0);
+    host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
+    let row = host.hits().iter().find_map(|(r, hit)| match host.parts().panel(*hit) {
+        Some((Panel::Layers, PanelPart::LayerRow { id, .. })) if id == target => Some(*r),
+        _ => None,
+    }).expect("rendered nonactive layer row");
+    let at = [row.x + row.width * 0.5, row.y + row.height * 0.5];
+    let down = host.secondary_click(at, 1_000_000);
+    let request = down.actions().into_iter().find(|a| matches!(a, UiAction::LayerContextMenu { target: t, .. } if t.layer == target && !t.mask)).expect("clicked layer request");
+    assert!(host.active_menu_popup().is_none(), "menu waits for authoritative selection");
+    let seq = host.next_action_seq();
+    let change = session.dispatch(request).unwrap();
+    let receipt = Arc::new(initial.publish_session(&mut session, change, seq));
+    assert_eq!(session.state().layer_tools.editing_layer.as_ref().unwrap().id, target);
+    let model = receipt.layer_context_receipt.as_ref().unwrap();
+    assert_eq!(model.target.layer, target);
+    assert!(host.update_snapshot(receipt.clone(), 2_000_000));
+    let popup = host.active_menu_popup().expect("clicked layer context menu");
+    assert!(popup.items.iter().any(|item| model.menu.sections.iter().flatten().any(|entry| item.label == entry.label)));
+    assert!(popup.items.iter().any(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::Delete { id } }) if id == target)));
+    assert!(popup.items.iter().any(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::Clear { id } }) if id == target)));
+    assert!(!popup.items.iter().any(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::DeleteSelected }))));
+    host.close_menu_popup();
+    host.build_scene([1600.0, 1000.0], 1.0, Some(true), 3_000_000);
+    let down = host.secondary_click(at, 4_000_000);
+    let request = down.actions().into_iter().find(|a| matches!(a, UiAction::LayerContextMenu { .. })).unwrap();
+    let seq = host.next_action_seq();
+    let change = session.dispatch(request).unwrap();
+    let mut stale = receipt.publish_session(&mut session, change, seq);
+    Arc::make_mut(&mut stale.document).document_file.epoch += 1;
+    host.update_snapshot(Arc::new(stale), 5_000_000);
+    assert!(host.active_menu_popup().is_none(), "old document receipt must not open on the new document");
+    let restored = snap_from(&mut session, Some(&receipt), host.next_action_seq());
+    host.update_snapshot(restored.clone(), 6_000_000);
+    host.build_scene([1600.0, 1000.0], 1.0, Some(true), 6_000_000);
+    let down = host.secondary_click(at, 7_000_000);
+    let request = down.actions().into_iter().find(|a| matches!(a, UiAction::LayerContextMenu { .. })).unwrap();
+    let change = session.dispatch(request).unwrap();
+    let snap = Arc::new(restored.publish_session(&mut session, change, host.next_action_seq()));
+    host.update_snapshot(snap, 8_000_000);
+    let popup = host.active_menu_popup().expect("live row menu after stale reply");
+    let delete = popup.items.iter().find(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::Delete { id } }) if id == target)).unwrap().rect;
+    let point = [delete.x + delete.width * 0.5, delete.y + delete.height * 0.5];
+    let result = host.popup_pointer_click(point);
+    assert_eq!(result.actions(), vec![UiAction::Layer { action: LayerAction::Delete { id: target } }]);
+    session.dispatch(result.actions().pop().unwrap()).unwrap();
+    assert!(!session.state().layers.iter().any(|l| l.id == target));
+    assert!(session.state().layers.iter().any(|l| l.id == active));
+    assert!(session.state().layers.iter().any(|l| l.id == other));
+}
+
+#[test]
+fn p6_adjustment_search_opens_with_focus_and_edits_the_real_query() {
+    use layer_ui::FilterPickerAction;
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Adjustments);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let first = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    host.update_snapshot(first.clone(), 0);
+    let (_, inv) = host.build_scene_with_inventory(viewport, 1.0, Some(true), 0);
+    let button = inv.panels["Adjustments"].elements.iter().find(|e| e.kind == ElementKind::Button && e.text.as_deref() == Some("system-search-symbolic")).unwrap();
+    let [x, y, w, h] = button.rect;
+    let point = [x + w * 0.5, y + h * 0.5];
+    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, 1_000_000);
+    assert!(down.actions().is_empty());
+    let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, 2_000_000);
+    let toggle = up.actions().into_iter().find(|a| matches!(a, UiAction::FilterPicker { action: FilterPickerAction::ToggleSearch })).expect("search toggle");
+    session.dispatch(toggle).unwrap();
+    let snap = snap_from(&mut session, Some(&first), host.next_action_seq());
+    host.update_snapshot(snap.clone(), 3_000_000);
+    host.build_scene(viewport, 1.0, Some(true), 3_000_000);
+    assert!(host.text_input_active());
+    let key = KeyPress { keysym: u32::from('b'), utf8: "blur".into(), modifiers: Default::default() };
+    let typed = host.key_event(&key, 4_000_000);
+    let search = typed.actions().into_iter().find(|a| matches!(a, UiAction::FilterPicker { action: FilterPickerAction::Search { query } } if query == "blur")).expect("typed query");
+    session.dispatch(search).unwrap();
+    assert_eq!(session.state().filter_picker.search.as_deref(), Some("blur"));
+    let next = snap_from(&mut session, Some(&snap), host.next_action_seq());
+    host.update_snapshot(next, 5_000_000);
+    host.build_scene(viewport, 1.0, Some(true), 5_000_000);
+    let tree = host.build_accessibility_tree();
+    let (node, field) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::TextInput && n.label() == Some(first.document.filter_picker.search_label.as_ref())).unwrap();
+    assert_eq!(field.value(), Some("blur"));
+    assert!(field.supports_action(accesskit::Action::SetValue));
+    let set = a11y_action(&mut host, accesskit::Action::SetValue, *node, Some(accesskit::ActionData::Value("curves".into())), 6_000_000);
+    let action = set.actions().into_iter().find(|a| matches!(a, UiAction::FilterPicker { action: FilterPickerAction::Search { query } } if query == "curves")).expect("AT query");
+    session.dispatch(action).unwrap();
+    assert_eq!(session.state().filter_picker.search.as_deref(), Some("curves"));
+}
+
+#[test]
+fn p6_palette_name_editor_commits_the_selected_swatch_id() {
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_ui::{ColorAction, ColorLibraryAction};
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Palettes);
+    let palette = session.state().color_library.active;
+    let color = RgbColor::new(RgbSpace::Srgb, [0.23, 0.34, 0.45, 1.0]).unwrap();
+    session.dispatch(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Store { palette, name: "editable swatch".into(), color } } }).unwrap();
+    let swatch = session.state().color_library.palettes.iter().find(|p| p.id == palette).unwrap().swatches.last().unwrap().id;
+    session.dispatch(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Use { id: swatch } } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(apply_host_measurements(&mut session, viewport, 1.0, 1), 0);
+    let (_, inv) = host.build_scene_with_inventory(viewport, 1.0, Some(true), 0);
+    let label = inv.panels["Palettes"].elements.iter().find(|e| e.kind == ElementKind::TextRun && e.text.as_deref() == Some("editable swatch")).unwrap();
+    let [x, y, w, h] = label.rect;
+    let label_rect = ctk_scene::Rect::new(x, y, w, h);
+    let tree = host.build_accessibility_tree();
+    let (node, _) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some("editable swatch") && label_rect.contains(rect_center(non_empty_bounds(n)))).expect("palette name button");
+    let clicked = a11y_click(&mut host, *node, 1_000_000);
+    assert!(clicked.actions().is_empty());
+    host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    let tree = host.build_accessibility_tree();
+    let (node, field) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::TextInput && n.label() == Some("editable swatch")).unwrap();
+    assert_eq!(field.value(), Some("editable swatch"));
+    let set = a11y_action(&mut host, accesskit::Action::SetValue, *node, Some(accesskit::ActionData::Value("renamed swatch".into())), 3_000_000);
+    assert!(set.actions().is_empty());
+    let key = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: Default::default() };
+    let commit = host.key_event(&key, 4_000_000);
+    let rename = commit.actions().into_iter().find(|a| matches!(a, UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Rename { id, name } } } if *id == swatch && name == "renamed swatch")).expect("renames the selected swatch");
+    session.dispatch(rename).unwrap();
+    assert_eq!(session.state().color_library.palettes.iter().find(|p| p.id == palette).unwrap().swatches.iter().find(|s| s.id == swatch).unwrap().name, "renamed swatch");
+}
+
+#[test]
+fn p6_layers_more_opens_the_selected_mask_context_not_application_menu() {
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    let id = session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+    session.dispatch(UiAction::Layer { action: LayerAction::AddMask { id, replace: false } }).unwrap();
+    session.dispatch(UiAction::Layer { action: LayerAction::Select { id, mask: true } }).unwrap();
+    assert!(session.state().layer_tools.editing_layer.as_ref().unwrap().mask_selected);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let initial = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    host.update_snapshot(initial.clone(), 0);
+    let (_, inv) = host.build_scene_with_inventory(viewport, 1.0, Some(true), 0);
+    let button = inv.panels["Layers"].elements.iter().find(|e| e.kind == ElementKind::MenuButton && e.text.as_deref() == Some("layer-more-small-symbolic")).unwrap();
+    let [x, y, w, h] = button.rect;
+    let point = [x + w * 0.5, y + h * 0.5];
+    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, 1_000_000);
+    assert!(down.actions().is_empty());
+    let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, 2_000_000);
+    let request = up.actions().into_iter().find(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == id && target.mask)).expect("mask context request");
+    let change = session.dispatch(request).unwrap();
+    let snap = Arc::new(initial.publish_session(&mut session, change, host.next_action_seq()));
+    assert!(snap.layer_context_receipt.as_ref().unwrap().target.mask);
+    host.update_snapshot(snap, 3_000_000);
+    let popup = host.active_menu_popup().expect("mask context menu");
+    assert!(popup.items.iter().any(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::DeleteMask { id: layer } }) if layer == id)));
+    assert!(!popup.items.iter().any(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::Delete { .. } }))));
+}
+
+fn p6_gradient_control(session: &UiSession<DummyRenderer>, panel: Panel) -> layer_ui::PropertyControl {
+    match panel {
+        Panel::Properties => session.state().layer_properties.controls.iter().find(|c| c.gradient.is_some()).unwrap().clone(),
+        Panel::ToolSettings => session.state().tool_extra.iter().find_map(|o| match o {
+            layer_ui::ToolOption::Gradient(control) => Some(control.as_ref().clone()), _ => None,
+        }).unwrap(),
+        _ => panic!("gradient panel"),
+    }
+}
+
+fn p6_gradient_value(session: &UiSession<DummyRenderer>, panel: Panel) -> layer_core::GradientDefinition {
+    let layer_core::EffectValue::Gradient(value) = p6_gradient_control(session, panel).value else { panic!("gradient value") };
+    value
+}
+
+fn p6_gradient_journey(panel: Panel) {
+    use layer_ui::{EffectAction, GradientEdit, GradientDestination, HostRequestKind};
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    match panel {
+        Panel::Properties => session.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "gradient_map".into() } }).unwrap(),
+        Panel::ToolSettings => session.dispatch(UiAction::Invoke { command: CommandId::Gradient }).unwrap(),
+        _ => panic!("gradient panel"),
+    };
+    p6_show_panel(&mut session, panel);
+    let original = p6_gradient_value(&session, panel);
+    assert_eq!(original.stops.len(), 2);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snapshot = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    host.update_snapshot(snapshot.clone(), 0);
+    let (_, inv) = host.build_scene_with_inventory(viewport, 1.0, Some(true), 0);
+    let panel_rect = inv.panels[if panel == Panel::Properties { "Properties" } else { "ToolSettings" }].rect;
+    let panel_bounds = ctk_scene::Rect::new(panel_rect[0], panel_rect[1], panel_rect[2], panel_rect[3]);
+    let get_bar = |host: &WorkspaceHost| host.hits().iter().find_map(|(rect, hit)| match host.parts().panel(*hit) {
+        Some((p, PanelPart::GradientBar { target, .. })) if p == panel => Some((*rect, target)), _ => None,
+    });
+    let bar = get_bar(&host);
+    if bar.as_ref().is_none_or(|(r, _)| !panel_bounds.contains([r.x + r.width * 0.5, r.y + r.height * 0.25])) {
+        let scroll = host.direct_scroll_targets().into_iter().find(|s| panel_bounds.contains([s.viewport_rect.x + 1.0, s.viewport_rect.y + 1.0]) && s.max_scroll_y > 0.0).expect("gradient panel scroll");
+        host.sync_scroll_offset(scroll.key, scroll.max_scroll_y);
+        host.build_scene(viewport, 1.0, Some(true), 100_000);
+    }
+    let (bar, target) = get_bar(&host).expect("real gradient bar hit");
+    assert_eq!(matches!(target, GradientDestination::Tool { .. }), panel == Panel::ToolSettings);
+    let geom = layer_ui_kit::components::controls::GradientBarGeometry::new(bar);
+    let point = |fraction: f32| [geom.start_x + geom.span * fraction, bar.y + bar.height * 0.25];
+    let mut now = 1_000_000;
+    let apply = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, snapshot: &mut Arc<UiSnapshot>, out: crate::UiEventOutcome, now: u64| {
+        let actions = out.actions();
+        assert!(!actions.is_empty(), "gradient event must emit actual owner action");
+        for action in actions { session.dispatch(action).unwrap(); }
+        *snapshot = snap_from(session, Some(snapshot), host.next_action_seq());
+        host.update_snapshot(snapshot.clone(), now);
+        host.build_scene(viewport, 1.0, Some(true), now);
+    };
+    for (phase, fraction) in [(ContactPhase::Down, 0.45), (ContactPhase::Move, 0.60), (ContactPhase::Up, 0.65)] {
+        now += 1_000_000;
+        let out = host.pointer_event(phase, PointerButton::Primary, point(fraction), viewport, now);
+        assert!(out.actions().iter().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gesture { phase: actual, action } } if *actual == phase && matches!(action.as_ref(), EffectAction::Gradient { .. }))));
+        apply(&mut host, &mut session, &mut snapshot, out, now);
+    }
+    let after = p6_gradient_value(&session, panel);
+    assert_eq!(after.stops.len(), 3);
+    assert!((after.stops[1].position - 0.65).abs() < 0.02);
+    for (phase, fraction) in [(ContactPhase::Down, 0.25), (ContactPhase::Move, 0.30), (ContactPhase::Cancel, 0.30)] {
+        now += 1_000_000;
+        let out = host.pointer_event(phase, PointerButton::Primary, point(fraction), viewport, now);
+        apply(&mut host, &mut session, &mut snapshot, out, now);
+    }
+    assert_eq!(p6_gradient_value(&session, panel), after, "cancel restores gradient contact baseline");
+    let tree = host.build_accessibility_tree();
+    let (stop, _) = tree.nodes.iter().find(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("gradient-stop-") && id.ends_with("-1"))).expect("interior stop accessible");
+    now += 1_000_000;
+    let out = a11y_click(&mut host, *stop, now);
+    apply(&mut host, &mut session, &mut snapshot, out, now);
+    let tree = host.build_accessibility_tree();
+    let (position, input) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::TextInput && n.author_id().is_some_and(|id| id.starts_with("gradient") && id.ends_with("-position"))).expect("shared gradient position input");
+    assert!(input.supports_action(accesskit::Action::SetValue));
+    now += 1_000_000;
+    let out = a11y_action(&mut host, accesskit::Action::SetValue, *position, Some(accesskit::ActionData::Value("72%".into())), now);
+    assert!(out.actions().iter().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Position { index: 1, .. }, .. } })));
+    apply(&mut host, &mut session, &mut snapshot, out, now);
+    assert!((p6_gradient_value(&session, panel).stops[1].position - 0.72).abs() < 0.02);
+    let current = p6_gradient_value(&session, panel).interpolation;
+    let model = p6_gradient_control(&session, panel).gradient.unwrap();
+    let label = &model.interpolations.iter().find(|(value, _)| *value == current).unwrap().1;
+    let desired = model.interpolations.iter().find(|(value, _)| *value != current).unwrap().0;
+    let tree = host.build_accessibility_tree();
+    let (dropdown, _) = tree.nodes.iter().find(|(_, n)| n.label() == Some(label.as_str()) && n.has_popup() == Some(accesskit::HasPopup::Menu)).expect("gradient interpolation selector");
+    now += 1_000_000;
+    let opened = a11y_click(&mut host, *dropdown, now);
+    assert!(opened.actions().is_empty());
+    let menu = host.active_menu_popup().expect("gradient interpolation menu");
+    let choice = menu.items.iter().find(|item| matches!(item.action, Some(UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Interpolation { value }, .. } }) if value == desired)).unwrap().rect;
+    now += 1_000_000;
+    let out = host.popup_pointer_click([choice.x + choice.width * 0.5, choice.y + choice.height * 0.5]);
+    apply(&mut host, &mut session, &mut snapshot, out, now);
+    assert_eq!(p6_gradient_value(&session, panel).interpolation, desired);
+    let tree = host.build_accessibility_tree();
+    let (bucket, _) = tree.nodes.iter().find(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("gradient-") && id.ends_with("-bucket"))).expect("gradient use selected color");
+    now += 1_000_000;
+    let out = a11y_click(&mut host, *bucket, now);
+    assert!(out.actions().iter().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::UseCurrentColor { index: 1 }, .. } })));
+    apply(&mut host, &mut session, &mut snapshot, out, now);
+    assert_eq!(p6_gradient_value(&session, panel).stops[1].color, session.state().colors.definition());
+    let copy = layer_ui::NativeCopy::new(&snapshot.settings.localization).color;
+    let tree = host.build_accessibility_tree();
+    let (color, _) = tree.nodes.iter().find(|(_, n)| n.label() == Some(copy.edit.as_ref()) && n.role() == accesskit::Role::Button && n.author_id().is_some_and(|id| id.starts_with("gradient-") && id.ends_with("-stop-color"))).expect("gradient stop color button");
+    now += 1_000_000;
+    let out = a11y_click(&mut host, *color, now);
+    assert!(out.actions().iter().any(|a| matches!(a, UiAction::GradientColorMenu { target } if target.index == 1)));
+    let before = p6_gradient_value(&session, panel);
+    apply(&mut host, &mut session, &mut snapshot, out, now);
+    assert_eq!(p6_gradient_value(&session, panel), before);
+    let request = session.state().requests.iter().find_map(|r| match &r.kind { HostRequestKind::GradientColor { target, .. } => Some(target.clone()), _ => None }).expect("typed gradient picker request");
+    let new_color = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.2, 0.8, 0.4, 0.6]).unwrap();
+    session.dispatch(UiAction::GradientColorValue { target: request.clone(), color: new_color }).unwrap();
+    assert_eq!(p6_gradient_value(&session, panel).stops[1].color, new_color);
+    let stale_color = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.3, 0.1, 0.9, 1.0]).unwrap();
+    session.dispatch(UiAction::GradientColorValue { target: request, color: stale_color }).unwrap();
+    assert_eq!(p6_gradient_value(&session, panel).stops[1].color, new_color, "late picker cannot overwrite changed gradient");
+    snapshot = snap_from(&mut session, Some(&snapshot), host.next_action_seq());
+    host.update_snapshot(snapshot.clone(), now);
+    host.build_scene(viewport, 1.0, Some(true), now);
+    let model = p6_gradient_control(&session, panel).gradient.unwrap();
+    let reverse_label = model.reverse_label;
+    let tree = host.build_accessibility_tree();
+    let (reverse, _) = tree.nodes.iter().find(|(_, n)| n.label() == Some(reverse_label.as_str()) && n.role() == accesskit::Role::Button).unwrap();
+    now += 1_000_000;
+    let out = a11y_click(&mut host, *reverse, now);
+    apply(&mut host, &mut session, &mut snapshot, out, now);
+    assert!((p6_gradient_value(&session, panel).stops[1].position - 0.28).abs() < 0.02);
+    let tree = host.build_accessibility_tree();
+    let (remove, _) = tree.nodes.iter().find(|(_, n)| n.label() == Some(copy.remove_stop.as_ref()) && n.role() == accesskit::Role::Button).unwrap();
+    now += 1_000_000;
+    let out = a11y_click(&mut host, *remove, now);
+    apply(&mut host, &mut session, &mut snapshot, out, now);
+    assert_eq!(p6_gradient_value(&session, panel).stops.len(), 2);
+    let tree = host.build_accessibility_tree();
+    let (reset, _) = tree.nodes.iter().find(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("gradient-") && id.ends_with("-reset"))).expect("gradient reset");
+    now += 1_000_000;
+    let out = a11y_click(&mut host, *reset, now);
+    assert!(out.actions().iter().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Reset, .. } })));
+    apply(&mut host, &mut session, &mut snapshot, out, now);
+    assert_eq!(p6_gradient_value(&session, panel), original);
+}
+
+#[test]
+fn p6_gradient_properties_real_contact_numeric_and_color_operations() { p6_gradient_journey(Panel::Properties); }
+
+#[test]
+fn p6_gradient_tool_settings_real_contact_numeric_and_color_operations() { p6_gradient_journey(Panel::ToolSettings); }
+
+#[test]
+fn p6_palette_swatch_context_renames_clicked_color_after_owner_selection_and_returns_focus() {
+    use layer_core::color::{RgbColor, RgbSpace};
+    use layer_ui::{ColorAction, ColorLibraryAction, PaletteCommand};
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Palettes);
+    let library = |action| UiAction::Color { action: ColorAction::Library { action } };
+    session.dispatch(library(ColorLibraryAction::CreatePalette { name: "context palette".into() })).unwrap();
+    let palette = session.state().color_library.active;
+    for (name, rgb) in [("First color", [0.2, 0.3, 0.5, 1.0]), ("Clicked color", [0.7, 0.2, 0.4, 1.0])] {
+        session.dispatch(library(ColorLibraryAction::Store { palette, name: name.into(), color: RgbColor::new(RgbSpace::Srgb, rgb).unwrap() })).unwrap();
+    }
+    let saved = &session.state().color_library.active_palette().swatches;
+    let (first, clicked) = (saved[0].id, saved[1].id);
+    session.dispatch(library(ColorLibraryAction::Use { id: first })).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snapshot = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    host.update_snapshot(snapshot.clone(), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let tree = host.build_accessibility_tree();
+    let (opener, button) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Clicked color") && n.role() == accesskit::Role::Button).unwrap();
+    let point = rect_center(non_empty_bounds(button));
+    let opener = *opener;
+    let initial = host.secondary_click(point, 1_000_000);
+    assert!(initial.actions().is_empty());
+    assert!(host.active_menu_popup().is_some());
+    assert_eq!(session.state().color_library.selected, Some(first));
+    host.close_menu_popup();
+    assert_eq!(host.focused_a11y_node(), Some(opener));
+    host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    let tree = host.build_accessibility_tree();
+    assert!(tree.nodes.iter().find(|(id, _)| *id == opener).unwrap().1.supports_action(accesskit::Action::ShowContextMenu));
+    let opened = a11y_action(&mut host, accesskit::Action::ShowContextMenu, opener, None, 2_100_000);
+    assert!(opened.actions().is_empty() && host.active_menu_popup().is_some());
+    assert!(host.close_menu_popup());
+    host.build_scene(viewport, 1.0, Some(true), 2_200_000);
+    for (keysym, shift) in [(ctk::text_edit::KEYSYM_MENU, false), (ctk::text_edit::KEYSYM_F10, true)] {
+        let key = KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers { shift, ..Default::default() } };
+        let opened = host.key_event(&key, 2_300_000);
+        assert!(opened.actions().is_empty() && host.active_menu_popup().is_some());
+        assert!(host.close_menu_popup());
+        host.build_scene(viewport, 1.0, Some(true), 2_400_000);
+        assert_eq!(host.focused_a11y_node(), Some(opener));
+    }
+    host.secondary_click(point, 3_000_000);
+    let menu = host.active_menu_popup().unwrap();
+    assert!(menu.items.iter().any(|item| matches!(item.action, Some(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Remove { id } } }) if id == clicked)));
+    let rename = menu.items.iter().find(|item| matches!(item.action, Some(UiAction::PaletteCommand { command: PaletteCommand::RenameColor { id }, .. }) if id == clicked)).unwrap().rect;
+    let picked = host.popup_pointer_click([rename.x + rename.width * 0.5, rename.y + rename.height * 0.5]);
+    let action = picked.actions().into_iter().find(|a| matches!(a, UiAction::PaletteCommand { command: PaletteCommand::RenameColor { id }, .. } if *id == clicked)).expect("clicked swatch rename action");
+    assert!(!host.text_input_active(), "editor must wait for selection receipt");
+    host.update_snapshot(snapshot.clone(), 4_000_000);
+    assert!(!host.text_input_active(), "stale snapshot must not open the wrong editor");
+    session.dispatch(action).unwrap();
+    snapshot = snap_from(&mut session, Some(&snapshot), host.next_action_seq());
+    host.update_snapshot(snapshot.clone(), 5_000_000);
+    host.build_scene(viewport, 1.0, Some(true), 5_000_000);
+    assert_eq!(session.state().color_library.selected, Some(clicked));
+    let tree = host.build_accessibility_tree();
+    let (field, node) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::TextInput && n.value() == Some("Clicked color")).unwrap();
+    assert!(node.supports_action(accesskit::Action::SetValue) && host.text_input_active());
+    assert_eq!(host.focused_a11y_node(), Some(*field));
+    a11y_action(&mut host, accesskit::Action::SetValue, *field, Some(accesskit::ActionData::Value("Renamed clicked color".into())), 6_000_000);
+    let enter = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: Default::default() };
+    let committed = host.key_event(&enter, 7_000_000);
+    assert!(committed.actions().iter().any(|a| matches!(a, UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Rename { id, name } } } if *id == clicked && name == "Renamed clicked color")));
+    for action in committed.actions() { session.dispatch(action).unwrap(); }
+    assert_eq!(session.state().color_library.swatch(clicked).unwrap().name, "Renamed clicked color");
+    assert_eq!(session.state().color_library.swatch(first).unwrap().name, "First color");
+    snapshot = snap_from(&mut session, Some(&snapshot), host.next_action_seq());
+    host.update_snapshot(snapshot, 8_000_000);
+    host.build_scene(viewport, 1.0, Some(true), 8_000_000);
+    assert_eq!(host.focused_a11y_node(), Some(opener), "inline rename returns to its actual swatch");
+    host.pen_event_with_tool(12, ContactPhase::Down, point, viewport, 9_000_000);
+    let due = host.next_timer_ns().expect("stationary swatch pen hold");
+    let hold = host.tick_timers(due);
+    assert!(hold.popup_changed && host.active_menu_popup().is_some());
+    assert!(!host.has_pointer_capture());
+    host.pen_event_with_tool(12, ContactPhase::Up, point, viewport, due + 1_000_000);
+    let menu = host.active_menu_popup().expect("swatch hold opens menu without selecting/reordering");
+    let remove = menu.items.iter().find(|item| matches!(item.action, Some(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Remove { id } } }) if id == clicked)).unwrap().rect;
+    let removed = host.popup_pointer_click([remove.x + remove.width * 0.5, remove.y + remove.height * 0.5]);
+    assert_eq!(removed.actions(), vec![library(ColorLibraryAction::Remove { id: clicked })]);
+    session.dispatch(removed.actions().pop().unwrap()).unwrap();
+    assert!(session.state().color_library.swatch(clicked).is_none());
+    assert!(session.state().color_library.swatch(first).is_some());
+}
+
+#[test]
+fn mounted_color_slots_and_wheel_use_the_owner_context_and_restore_focus() {
+    use accesskit::Action;
+    use layer_ui::{ColorAction, ColorSlot, ContextTarget, HostRequestKind};
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Color);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let initial = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    host.update_snapshot(initial.clone(), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let slot = ColorSlot::Background;
+    let target = ContextTarget::ColorSlot { slot };
+    let rect = host.target_rect(TargetQuery::ColorSlot(slot)).unwrap();
+    let point = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+    let tree = host.build_accessibility_tree();
+    let (node, button) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Button
+        && n.bounds() == Some(ctk::a11y::ak_rect(rect))).unwrap();
+    let node = *node;
+    assert!(button.supports_action(Action::ShowContextMenu));
+    let menu = session.context_menu(target).unwrap();
+    let assert_menu = |host: &WorkspaceHost, model: &layer_ui::ContextMenu| {
+        let popup = host.active_menu_popup().unwrap();
+        let expected: Vec<_> = model.sections.iter().flatten().map(|i| (i.label.as_str(), i.enabled, i.action.as_ref())).collect();
+        let got: Vec<_> = popup.items.iter().map(|i| (i.label.as_str(), i.enabled, i.action.as_ref())).collect();
+        assert_eq!(got, expected);
+    };
+    host.secondary_click(point, 1_000_000);
+    assert_menu(&host, &menu);
+    assert_eq!(session.state().display_colors().slot, ColorSlot::Foreground);
+    let edit_row = host.active_menu_popup().unwrap().items[0].rect;
+    let pick = host.popup_pointer_click([edit_row.x + edit_row.width * 0.5, edit_row.y + edit_row.height * 0.5]);
+    assert_eq!(pick.actions(), [UiAction::ColorSlotMenu { slot, library: false }]);
+    assert_eq!(host.focused_a11y_node(), Some(node));
+    host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    let key = KeyPress { keysym: ctk::text_edit::KEYSYM_F10, utf8: String::new(), modifiers: KeyModifiers { shift: true, ..Default::default() } };
+    assert!(host.key_event(&key, 3_000_000).consumed);
+    assert_menu(&host, &menu);
+    host.close_menu_popup();
+    host.build_scene(viewport, 1.0, Some(true), 4_000_000);
+    assert!(a11y_action(&mut host, Action::ShowContextMenu, node, None, 5_000_000).consumed);
+    assert_menu(&host, &menu);
+    host.close_menu_popup();
+    host.build_scene(viewport, 1.0, Some(true), 6_000_000);
+    host.pen_event(ContactPhase::Down, point, viewport, 10_000_000);
+    let deadline = host.next_timer_ns().unwrap();
+    host.tick_timers(deadline + 1);
+    assert_menu(&host, &menu);
+    assert!(host.pen_event(ContactPhase::Up, point, viewport, deadline + 2).actions().is_empty());
+    host.close_menu_popup();
+    host.build_scene(viewport, 1.0, Some(true), deadline + 3);
+
+    let t = deadline + 100_000_000;
+    host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, t);
+    let select = host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 1);
+    assert!(select.actions_iter().any(|a| matches!(a, UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } })));
+    for a in select.actions() { session.dispatch(a).unwrap(); }
+    let selected = snap_from(&mut session, Some(&initial), 10);
+    host.update_snapshot(selected.clone(), t + 2);
+    host.build_scene(viewport, 1.0, Some(true), t + 3);
+    let edit = host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, t + 50_000_000);
+    assert_eq!(edit.actions(), [UiAction::ColorSlotMenu { slot, library: false }]);
+    for a in edit.actions() { session.dispatch(a).unwrap(); }
+    assert!(session.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::ColorSlot { slot: ColorSlot::Background, library: false })));
+    assert!(host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 50_000_001).actions().is_empty());
+
+    let wheel = host.target_rect(TargetQuery::ColorWheel).unwrap();
+    let center = [wheel.x + wheel.width * 0.5, wheel.y + wheel.height * 0.5];
+    session.dispatch(UiAction::Color { action: ColorAction::PickWheel {
+        part: layer_ui::ColorWheelPart::Field, point: [130.0, 100.0], size: 200.0,
+    }}).unwrap();
+    host.update_snapshot(snap_from(&mut session, Some(&selected), 11), t + 59_000_000);
+    host.build_scene(viewport, 1.0, Some(true), t + 59_000_001);
+    let wheel_menu = session.context_menu(ContextTarget::ColorWheel).unwrap();
+    assert!(wheel_menu.sections[0][0].enabled);
+    host.secondary_click(center, t + 60_000_000);
+    assert_menu(&host, &wheel_menu);
+    host.close_menu_popup();
+    let wheel_node = host.focused_a11y_node().unwrap();
+    host.build_scene(viewport, 1.0, Some(true), t + 61_000_000);
+    assert!(a11y_action(&mut host, Action::ShowContextMenu, wheel_node, None, t + 62_000_000).consumed);
+    assert_menu(&host, &wheel_menu);
+    let stale_row = host.build_accessibility_tree().nodes.into_iter().find(|(_, n)|
+        n.role() == accesskit::Role::MenuItem && n.label() == Some(wheel_menu.sections[0][0].label.as_str())).unwrap().0;
+    let mut other = test_session();
+    p6_show_panel(&mut other, Panel::Color);
+    host.update_snapshot(apply_host_measurements(&mut other, viewport, 1.0, 12), t + 63_000_000);
+    assert!(host.active_menu_popup().is_none());
+    assert!(a11y_click(&mut host, stale_row, t + 63_000_001).actions().is_empty());
+    host.build_scene(viewport, 1.0, Some(true), t + 64_000_000);
+    assert!(host.pen_event(ContactPhase::Down, point, viewport, t + 65_000_000).consumed);
+    let due = host.next_timer_ns().unwrap();
+    host.update_snapshot(selected, t + 66_000_000);
+    host.build_scene(viewport, 1.0, Some(true), t + 67_000_000);
+    assert!(host.tick_timers(due + 1).actions().is_empty() && host.active_menu_popup().is_none());
+    assert!(host.pen_event(ContactPhase::Up, point, viewport, due + 2).actions().is_empty());
 }

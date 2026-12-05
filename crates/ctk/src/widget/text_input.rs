@@ -2,7 +2,7 @@ use ctk_scene::{Radii, Rect, TextAlign};
 
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
-use crate::style::TextInputCatalog;
+use crate::style::{TextInputCatalog, TextInputStyle};
 use crate::text_edit::InlineEditorGeometry;
 
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +53,11 @@ pub struct TextInputView<'a, C> {
     pub state: Interaction,
 }
 
+pub fn editor_line_rect(rect: Rect, style: TextInputStyle) -> Rect {
+    Rect::new(rect.x + style.pad_x, rect.y + (rect.height - 15.0) * 0.5,
+        (rect.width - style.pad_x * 2.0).max(8.0), style.text.line_height)
+}
+
 impl<C: Copy> TextInputView<'_, C> {
     pub fn paint<T, O, Th: TextInputCatalog<Class = C>>(
         &self,
@@ -67,19 +72,17 @@ impl<C: Copy> TextInputView<'_, C> {
             .border(style.border)
             .focus_ring(style.focus_ring)
             .finish();
-        let pad_x = style.pad_x;
-        let pad_y = (r.height - 15.0) * 0.5;
+        let text_rect = editor_line_rect(r, style);
         for sel in &geom.selection_rects {
-            let sel_rect = Rect::new(r.x + pad_x + sel.x, r.y + pad_y + sel.y, sel.width, sel.height.min(r.height - 4.0));
+            let sel_rect = Rect::new(text_rect.x + sel.x, text_rect.y + sel.y, sel.width, sel.height.min(r.height - 4.0));
             ctx.declare(sel_rect).radii(Radii::uniform(2.0)).fill(style.selection_fill).finish();
         }
-        let text_rect = Rect::new(r.x + pad_x, r.y + pad_y, (r.width - pad_x * 2.0).max(8.0), style.text.line_height);
         ctx.declare(text_rect).text(geom.display_text.as_str(), style.text, style.text_color, TextAlign::Start).max_lines(Some(1)).finish();
         if let Some(ul) = geom.preedit_underline {
-            ctx.declare(Rect::new(r.x + pad_x + ul.x, r.y + ul.y, ul.width, ul.height)).radii(Radii::uniform(0.5)).fill(style.preedit_color).finish();
+            ctx.declare(Rect::new(text_rect.x + ul.x, r.y + ul.y, ul.width, ul.height)).radii(Radii::uniform(0.5)).fill(style.preedit_color).finish();
         }
         if let Some(caret) = geom.caret_rect {
-            let caret_rect = Rect::new(r.x + pad_x + caret.x, r.y + pad_y + caret.y.min(2.0), caret.width, caret.height.min(r.height - 6.0));
+            let caret_rect = Rect::new(text_rect.x + caret.x, text_rect.y + caret.y.min(2.0), caret.width, caret.height.min(r.height - 6.0));
             ctx.declare(caret_rect).radii(Radii::uniform(0.5)).fill(style.caret_color).finish();
         }
     }

@@ -568,8 +568,13 @@ fn returning_a_wheel_retires_its_contact_before_layout_undo_reuses_the_id() {
     for all in [false,true] {
         let mut s=desk();
         let id=take_ring(&mut s,FAR);
-        wheel_contact(&mut s,id,ContactPhase::Down,ColorWheelPart::Field,[20.,-10.]).unwrap();
-        act(&mut s,if all {BubbleAction::PutBackAll} else {BubbleAction::PutBack {id}}).unwrap();
+        let down = wheel_contact(&mut s,id,ContactPhase::Down,ColorWheelPart::Field,[20.,-10.]).unwrap();
+        let snap = UiSnapshot::from_state(s.state(), down, 0).publish_session(&mut s, down, 0);
+        let returned = act(&mut s,if all {BubbleAction::PutBackAll} else {BubbleAction::PutBack {id}}).unwrap();
+        let published = snap.publish_session(&mut s, returned, 1);
+        let history = s.context_menu(ContextTarget::ColorWheel).unwrap();
+        assert!(history.sections[0][0].enabled);
+        assert_eq!(published.color_panel_menu(ContextTarget::ColorWheel).unwrap(), history);
         invoke(&mut s,CommandId::UndoWorkspace);
         assert!(s.state.workspace.layout.bubbles.get(id).is_some());
         let color=RgbColor::new(RgbSpace::Srgb,[0.7,0.2,0.4,1.]).unwrap();

@@ -122,7 +122,7 @@ pub use color::{
     ColorLibrary, ColorLibraryAction, ColorPalette, ColorReorderPreview, SavedColor,
     PaletteChoiceView, PaletteCommand, PaletteExport, PaletteFileRequest, PaletteFormat, PaletteGridLayout, palette_file, PaletteMenuItem, PaletteMenuTarget, PalettePanelView,
     PaletteTileView, SwatchSectionView, SwatchSheetView, selected_swatch,
-    HdrIntensityArc, ColorBubbleArc, ColorBubbleLayout, ColorAction, ColorEditContext, ColorComponentView, ColorHueStop, ColorArcCaption, BareColorWheel, ColorPanelFit, ColorPanelLayout, ColorPanelView, ColorReadout, ColorShape, ColorSlot, ColorSpace, ColorState,
+    HdrIntensityArc, ColorBubbleArc, ColorBubbleLayout, ColorAction, ColorEditContext, ColorMenuContext, ColorComponentView, ColorHueStop, ColorArcCaption, BareColorWheel, ColorPanelFit, ColorPanelLayout, ColorPanelView, ColorReadout, ColorShape, ColorSlot, ColorSpace, ColorState,
     ColorSwatchView, PaintPairView, PaintSwatchView, ColorWheelGeometry, ColorWheelPart, okhsv_hue_parameters, render_color_field, render_hue_guide_in, render_hue_ring_f16_in,
 };
 pub use tool_settings::{
@@ -1543,6 +1543,14 @@ pub struct PropertyColorTarget {
     pub key: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GradientColorTarget {
+    pub document_epoch: u64,
+    pub destination: GradientDestination,
+    pub index: usize,
+    pub original: layer_core::GradientDefinition,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LayerFillColor {
     pub key: String,
@@ -1554,6 +1562,7 @@ pub struct LayerFillColor {
 pub struct DocumentTab {
     pub id: String,
     pub title: String,
+    pub location: String,
     pub active: bool,
     pub modified: bool,
     pub width: u32,
@@ -1645,6 +1654,9 @@ pub enum UiAction {
     LayerContextMenu { request: u64, target: LayerContextTarget },
     PropertyColorMenu { target: PropertyColorTarget },
     PropertyColorValue { target: PropertyColorTarget, color: layer_core::color::RgbColor },
+    GradientColorMenu { target: GradientColorTarget },
+    GradientColorValue { target: GradientColorTarget, color: layer_core::color::RgbColor },
+    PaletteCommand { request: u64, command: PaletteCommand },
     CurveEditor { target: CurveEditorTarget, action: CurveEditorAction },
     PressureCalibration { action: PressureCalibrationAction },
     TiltCalibration { action: TiltCalibrationAction },

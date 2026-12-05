@@ -8,11 +8,22 @@ pub struct PaletteGridLayout {
 }
 impl PaletteGridLayout {
     pub const GAP: i32 = 4;
+    pub const VIEWPORT_MIN_ROWS: usize = 2;
+    pub const VIEWPORT_MAX_ROWS: usize = 4;
     pub fn new(width: i32) -> Self {
         let width = width.max(1);
         let columns = ((width + Self::GAP) / (40 + Self::GAP)).max(6)
             .min(((width + Self::GAP) / (Self::GAP + 1)).max(1));
         Self { columns, pitch: ((width + Self::GAP) / columns).clamp(Self::GAP + 1, 40 + Self::GAP), width }
+    }
+    pub fn rows_for_cells(self, cells: usize) -> usize {
+        cells.div_ceil(self.columns as usize).max(1)
+    }
+    pub fn height_for_rows(self, rows: usize) -> i32 {
+        rows.max(1) as i32 * self.pitch - Self::GAP
+    }
+    pub fn preferred_viewport_height(self, cells: usize) -> i32 {
+        self.height_for_rows(self.rows_for_cells(cells).clamp(Self::VIEWPORT_MIN_ROWS, Self::VIEWPORT_MAX_ROWS))
     }
     pub fn cell(self, index: usize) -> crate::Bounds {
         let cell = (self.width + Self::GAP) as f32 / self.columns as f32;
@@ -193,6 +204,12 @@ impl ColorLibrary {
         self.current_name(current)
             .map_or_else(|| localizer.text(Self::suggested_name(current)).to_string(), str::to_owned)
     }
+    pub fn selected_color_name(&self, current: RgbColor, localizer: &crate::Localizer) -> String {
+        self.palettes.iter().find(|p| p.id == self.active)
+            .and_then(|palette| selected_swatch(palette, current, self.selected))
+            .and_then(|id| self.swatch(id))
+            .map_or_else(|| self.color_name(current, localizer), |swatch| swatch.name.clone())
+    }
     pub fn color_detail(colors: &ColorState) -> String {
         let mut detail = Self::hex_preview(colors.picker_base());
         if colors.hdr_intensity() != 0. {
@@ -221,6 +238,37 @@ impl ColorLibrary {
             };
             palette.swatches[index].color
         })
+    }
+    pub fn context_menu(&self, target: PaletteMenuTarget, request: u64, localizer: &crate::Localizer) -> Result<crate::ContextMenu, String> {
+        fn entry(item: PaletteMenuItem, request: u64) -> crate::ContextMenuItem {
+            let mut result = match item.command {
+                Some(PaletteCommand::Library { action }) => crate::ContextMenuItem::command(item.label.as_ref(), crate::UiAction::Color { action: ColorAction::Library { action } }),
+                Some(command) => crate::ContextMenuItem::command(item.label.as_ref(), crate::UiAction::PaletteCommand { request, command }),
+                None => crate::ContextMenuItem::submenu(&item.label, item.sections.into_iter().map(|section| section.into_iter().map(|item| entry(item, request)).collect()).collect()),
+            };
+            result.enabled = item.enabled;
+            result
+        }
+        let title = match target {
+            PaletteMenuTarget::Library => localizer.text(crate::MessageId::WORKSPACE_PANEL_PALETTES).to_string(),
+            PaletteMenuTarget::Palette { id } => self.palettes.iter().find(|p| p.id == id).ok_or("Palette no longer exists")?.name.clone(),
+            PaletteMenuTarget::Color { id } => self.swatch(id).ok_or("Swatch no longer exists")?.name.clone(),
+        };
+        let sections = self.menu(target, localizer)?.into_iter().map(|section| section.into_iter().map(|item| entry(item, request)).collect()).collect();
+        Ok(crate::ContextMenu { title, sections })
+    }
+
+    pub(crate) fn command_enabled(&self, command: &PaletteCommand, localizer: &crate::Localizer) -> bool {
+        let target = match command {
+            PaletteCommand::NewPalette | PaletteCommand::ImportPalette => PaletteMenuTarget::Library,
+            PaletteCommand::RenamePalette { id } | PaletteCommand::RemovePalette { id } | PaletteCommand::ExportPalette { id, .. } => PaletteMenuTarget::Palette { id: *id },
+            PaletteCommand::RenameColor { id } => PaletteMenuTarget::Color { id: *id },
+            PaletteCommand::Library { .. } => return true,
+        };
+        fn contains(sections: &[Vec<PaletteMenuItem>], command: &PaletteCommand) -> bool {
+            sections.iter().flatten().any(|i| i.enabled && (i.command.as_ref() == Some(command) || contains(&i.sections, command)))
+        }
+        self.menu(target, localizer).is_ok_and(|sections| contains(&sections, command))
     }
     pub fn menu(&self, target: PaletteMenuTarget, localizer: &crate::Localizer) -> Result<Vec<Vec<PaletteMenuItem>>, String> {
         use PaletteCommand as C;
@@ -343,7 +391,7 @@ impl PalettePanelView {
                     active: p.id == palette.id,
                 })
                 .collect(),
-            color_name: selected.and_then(|id| library.swatch(id)).map_or_else(|| library.color_name(current, localizer), |swatch| swatch.name.clone()),
+            color_name: library.selected_color_name(current, localizer),
             color_detail: ColorLibrary::color_detail(colors),
             can_name: !colors.transparent(),
             can_undo: library.can_undo_reorder(palette.id, false),
@@ -355,6 +403,16 @@ impl PalettePanelView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_viewport_uses_actual_cells_with_two_to_four_rows() {
+        let grid = PaletteGridLayout::new(226);
+        assert_eq!((grid.columns, grid.pitch), (6, 38));
+        assert_eq!(grid.rows_for_cells(17 + 1), 3);
+        assert_eq!(grid.preferred_viewport_height(17 + 1), 110);
+        assert_eq!(grid.preferred_viewport_height(1), 72);
+        assert_eq!(grid.preferred_viewport_height(4096 + 1), 148);
+    }
 
     #[test]
     fn palette_grid_cells_fit_constrained_columns_without_horizontal_overflow() {

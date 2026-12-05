@@ -589,6 +589,21 @@ fn new_draw_cmd_world_bounds_and_gradient_helpers() {
 }
 
 #[test]
+fn masked_hit_region_excludes_the_circle_at_its_translated_rect() {
+    let rect = Rect::new(20., 30., 100., 100.);
+    let mut builder = HitRegionBuilder::new();
+    let id = builder.push(rect, true, None);
+    builder.set_mask(id, crate::HitMask::OutsideCircle { center: [100., 100.], radius: 80. });
+    let regions = builder.build();
+    assert_eq!(regions.hit_test([24., 34.]).map(|r| r.id), Some(id));
+    assert_eq!(regions.hit_test([116., 126.]), None);
+    assert_eq!(regions.hit_test([19., 34.]), None);
+    let region = regions.hit_test([24., 34.]).unwrap();
+    assert!(region.contains_at(rect.translate(50., -20.), [74., 14.]));
+    assert!(!region.contains_at(rect.translate(50., -20.), [166., 106.]));
+}
+
+#[test]
 fn hit_regions_respect_circle_and_squircle_shapes_and_signed_radii() {
     use crate::{CursorIcon, GlassMode};
 

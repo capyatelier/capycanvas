@@ -137,16 +137,18 @@ pub struct UiSnapshot {
     pub sdr_rendition: layer_core::color::hdr::SdrRendition,
     pub is_float_document: bool,
     pub display_headroom: f32,
+    pub proof_mode: crate::ProofMode,
+    pub proof_profile_name: Option<String>,
     pub layer_context_receipt: Option<Arc<crate::LayerContextReceipt>>,
     pub layout_input: Arc<crate::LayoutResolveInput<'static>>,
     pub stats: Arc<Option<crate::StatsView>>,
     pub application_menus: Arc<[(crate::ApplicationMenu, crate::ContextMenu)]>,
-    pub layer_menus: Arc<[(u64, bool, crate::ContextMenu)]>,
     pub header_items: Arc<[crate::HeaderItemView]>,
     pub workspace_switcher_menu: Option<Arc<crate::ContextMenu>>,
     pub workspace_switcher_options: Option<Arc<crate::ContextMenu>>,
     pub drawing_selector_menu: Option<Arc<crate::ContextMenu>>,
     pub header_menus: Arc<[(u32, crate::ContextMenu)]>,
+    pub color_menu_context: Option<crate::ColorMenuContext>,
     canvas_bar_menus: Arc<[(crate::CanvasBarMenuId, crate::ContextMenu)]>,
 }
 
@@ -182,18 +184,24 @@ impl UiSnapshot {
         self.canvas_bar_menus.iter().find_map(|(key, menu)| (*key == id).then_some(menu))
     }
 
+    pub fn color_panel_menu(&self, target: crate::ContextTarget) -> Option<crate::ContextMenu> {
+        let settings = &self.settings;
+        let menu = self.color_menu_context?.menu(target, &settings.localization).ok()?;
+        Some(menu.with_shortcuts_localized(&settings.settings, settings.platform, &settings.localization))
+    }
+
+    pub fn color_menu_changed(&self, previous: &Self) -> bool {
+        self.color_menu_context != previous.color_menu_context || !Arc::ptr_eq(&self.settings, &previous.settings) && {
+            let (now, old) = (&self.settings, &previous.settings);
+            now.platform != old.platform || !Arc::ptr_eq(&now.localization, &old.localization)
+                || now.settings.keymap != old.settings.keymap || now.settings.shortcuts != old.settings.shortcuts
+        }
+    }
+
     pub fn application_menu(&self, menu: crate::ApplicationMenu) -> Option<&crate::ContextMenu> {
         self.application_menus
             .iter()
             .find_map(|(id, model)| (*id == menu).then_some(model))
-    }
-
-    pub fn layer_menu(&self, id: u64, mask: bool) -> Option<&crate::ContextMenu> {
-        self.layer_menus
-            .iter()
-            .find_map(|(layer_id, is_mask, model)| {
-                (*layer_id == id && *is_mask == mask).then_some(model)
-            })
     }
 
     pub fn from_state(state: &UiState, change: UiChange, acked_action_seq: u64) -> Self {
@@ -205,7 +213,6 @@ impl UiSnapshot {
             fullscreen: state.fullscreen,
             settings_open: state.settings_open,
             soft_proof: state.soft_proof,
-            layer_context_receipt: None,
             preview_sdr: state.preview_sdr,
             hdr_display_available: state.hdr_display_available,
             gamut_warning: state.gamut_warning,
@@ -287,18 +294,27 @@ impl UiSnapshot {
             sdr_rendition: layer_core::color::hdr::SdrRendition::default(),
             is_float_document: false,
             display_headroom: 1.0,
+            proof_mode: if state.soft_proof {
+                crate::ProofMode::Print
+            } else if state.preview_sdr {
+                crate::ProofMode::Sdr
+            } else {
+                crate::ProofMode::Off
+            },
+            proof_profile_name: None,
+            layer_context_receipt: None,
             layout_input: Arc::new(
                 crate::LayoutResolveInput::from(state.workspace.layout.clone())
                     .with_phone(state.phone.clone()),
             ),
             stats: Arc::new(None),
             application_menus: Arc::from([]),
-            layer_menus: Arc::from([]),
             header_items: Arc::from([]),
             workspace_switcher_menu: None,
             workspace_switcher_options: None,
             drawing_selector_menu: None,
             header_menus: Arc::from([]),
+            color_menu_context: None,
             canvas_bar_menus: Arc::from([]),
         }
     }
@@ -469,6 +485,14 @@ impl UiSnapshot {
             sdr_rendition: self.sdr_rendition,
             is_float_document: self.is_float_document,
             display_headroom: self.display_headroom,
+            proof_mode: if state.soft_proof {
+                crate::ProofMode::Print
+            } else if state.preview_sdr {
+                crate::ProofMode::Sdr
+            } else {
+                crate::ProofMode::Off
+            },
+            proof_profile_name: self.proof_profile_name.clone(),
             layer_context_receipt: self.layer_context_receipt.clone(),
             layout_input: if layout_dirty {
                 Arc::new(
@@ -480,12 +504,12 @@ impl UiSnapshot {
             },
             stats: Arc::clone(&self.stats),
             application_menus: Arc::clone(&self.application_menus),
-            layer_menus: Arc::clone(&self.layer_menus),
             header_items: self.header_items.clone(),
             workspace_switcher_menu: self.workspace_switcher_menu.clone(),
             workspace_switcher_options: self.workspace_switcher_options.clone(),
             drawing_selector_menu: self.drawing_selector_menu.clone(),
             header_menus: self.header_menus.clone(),
+            color_menu_context: self.color_menu_context,
             canvas_bar_menus: self.canvas_bar_menus.clone(),
         }
     }
@@ -497,7 +521,6 @@ impl UiSnapshot {
         acked_action_seq: u64,
     ) -> Self {
         let mut next = self.publish_delta(session.state(), change, acked_action_seq);
-        next.layer_context_receipt = session.layer_context_receipt.clone();
         let mask = change.regions;
         let next_ws_id = session.managed_workspace.as_ref().map(|w| w.id.as_str());
         let next_ws_switcher = session
@@ -529,9 +552,15 @@ impl UiSnapshot {
             next.bubbles = Arc::from(session.bubble_presentations());
             next.bubble_placements = Arc::from(session.bubble_placements());
         }
-        if (mask & (regions::DOCUMENT | regions::SETTINGS)) != 0 || self.revision == 0 {
+        next.proof_mode = session.proof_panel_mode();
+        if next.color_menu_context.is_none() || mask & (regions::BRUSH | regions::DOCUMENT) != 0 {
+            next.color_menu_context = Some(session.color_menu_context());
+        }
+        next.layer_context_receipt = session.layer_context_receipt.clone();
+        if (mask & (regions::DOCUMENT | regions::SETTINGS | regions::COMMANDS)) != 0 || self.revision == 0 {
             next.sdr_rendition = session.effective_sdr_rendition();
             next.is_float_document = session.engine().document().composition().color.depth.is_float();
+            next.proof_profile_name = session.engine().document().output().proof.as_ref().map(|p| p.name.clone());
         }
         let stats_active = session
             .state()
@@ -555,23 +584,6 @@ impl UiSnapshot {
                 session.application_menu(crate::ApplicationMenu::Primary),
             ));
             next.application_menus = Arc::from(menus);
-        }
-        if self.layer_menus.is_empty()
-            || (mask & (regions::DOCUMENT | regions::COMMANDS | regions::SETTINGS)) != 0
-        {
-            let layers = &session.state().layers;
-            let mut menus = Vec::with_capacity(layers.len());
-            for layer in layers {
-                if let Ok(menu) = session.layer_menu(layer.id, false) {
-                    menus.push((layer.id, false, menu));
-                }
-                if layer.has_mask
-                    && let Ok(menu) = session.layer_menu(layer.id, true)
-                {
-                    menus.push((layer.id, true, menu));
-                }
-            }
-            next.layer_menus = Arc::from(menus);
         }
         if self.header_items.is_empty() || (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::BRUSH | regions::SETTINGS)) != 0 {
             next.header_items = session.header_view_with(None).items.into();
@@ -1056,5 +1068,29 @@ mod tests {
             switched.layout.workspace_id.as_deref(),
             Some("builtin:workspace:photographer")
         );
+    }
+
+    #[test]
+    fn publish_session_projects_proof_panel_mode_and_profile_name() {
+        let mut session = UiSession::blank_localized(
+            Recorder::default(),
+            [1600, 1000],
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        )
+        .unwrap();
+        let ch0 = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+        let snap0 = UiSnapshot::from_state(session.state(), ch0, 0).publish_session(&mut session, ch0, 0);
+        assert_eq!(snap0.proof_mode, crate::ProofMode::Off);
+        assert_eq!(snap0.proof_profile_name, None);
+
+        let ch1 = session.select_proof_mode(crate::ProofMode::Print).unwrap();
+        let snap1 = snap0.publish_session(&mut session, ch1, 1);
+        assert_eq!(snap1.proof_mode, crate::ProofMode::Print);
+        assert!(!snap1.soft_proof);
+
+        let ch2 = session.select_proof_mode(crate::ProofMode::Off).unwrap();
+        let snap2 = snap1.publish_session(&mut session, ch2, 2);
+        assert_eq!(snap2.proof_mode, crate::ProofMode::Off);
     }
 }

@@ -733,7 +733,7 @@ impl ContextMenuItem {
     pub fn is_heading(&self) -> bool {
         self.action.is_none() && self.enabled && self.sections.is_empty()
     }
-    pub(crate) fn submenu(label: &str, sections: Vec<Vec<Self>>) -> Self {
+    pub fn submenu(label: &str, sections: Vec<Vec<Self>>) -> Self {
         let sections: Vec<_> = sections.into_iter().filter(|s| !s.is_empty()).collect();
         Self {
             page: None,

@@ -48,6 +48,13 @@ impl PanelInventory {
         self.elements.push(InventoryElement { kind, rect: rect.to_array(), text: owned });
     }
 
+    pub(crate) fn record_visible(&mut self, kind: ElementKind, rect: Rect, text: Option<&str>, scroll_y: f32, clip: Rect) {
+        let r = rect.translate(0.0, -scroll_y);
+        if r.width >= 1.0 && r.height >= 1.0
+            && r.max_x() > clip.x && r.x < clip.max_x() && r.max_y() > clip.y && r.y < clip.max_y()
+        { self.record(kind, r, text); }
+    }
+
     pub fn count(&self, kind: ElementKind) -> usize { self.counts.get(&kind).copied().unwrap_or(0) }
     pub fn total_elements(&self) -> usize { self.elements.len() }
 }

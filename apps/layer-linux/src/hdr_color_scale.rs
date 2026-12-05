@@ -188,7 +188,7 @@ impl HdrColorScale {
             .property("draw-value", false)
             .build();
         obj.set_range(-2., 6.);
-        obj.set_increments(0.1, 1.);
+        obj.set_increments(HdrIntensityArc::STEP, 1.);
         obj.set_round_digits(2);
         obj.set_has_origin(false);
         obj.add_css_class("hdr-color-scale");

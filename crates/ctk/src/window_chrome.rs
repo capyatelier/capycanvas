@@ -1,8 +1,5 @@
 use std::hash::{Hash, Hasher};
 
-use accesskit::{Action, ActionRequest, Node, NodeId};
-
-use crate::a11y::action_button;
 use crate::dispatch::{DoubleClickTracker, PointerEvent, PointerPhase};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
@@ -234,53 +231,6 @@ pub fn resolve_window_control_states(
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WindowControlA11yIds {
-    pub minimize: NodeId,
-    pub maximize: NodeId,
-    pub close: NodeId,
-}
-
-impl WindowControlA11yIds {
-    pub const fn id_for(self, button: WindowControlButton) -> NodeId {
-        match button {
-            WindowControlButton::Minimize => self.minimize,
-            WindowControlButton::Maximize => self.maximize,
-            WindowControlButton::Close => self.close,
-        }
-    }
-
-    pub fn button_for(self, node: NodeId) -> Option<WindowControlButton> {
-        WindowControlButton::ALL.into_iter().find(|&b| self.id_for(b) == node)
-    }
-
-    pub fn declare<S: AsRef<str>>(
-        self, labels: &WindowControlLabels<S>, maximized: bool,
-        mut rect_for: impl FnMut(WindowControlButton) -> Option<Rect>, mut push: impl FnMut(NodeId, Node),
-    ) {
-        for button in WindowControlButton::ALL {
-            if let Some(rect) = rect_for(button) {
-                push(self.id_for(button), action_button(labels.label_for(button, maximized), rect));
-            }
-        }
-    }
-
-    pub fn accessibility_action<Msg>(
-        self,
-        req: &ActionRequest,
-        has_button: impl FnOnce(WindowControlButton) -> bool,
-        make_msg: impl FnOnce(WindowCommand) -> Msg,
-    ) -> Option<Update<Msg>> {
-        if req.action != Action::Click { return None; }
-        let button = self.button_for(req.target_node)?;
-        Some(if has_button(button) {
-            Update::intent(make_msg(button.command()))
-        } else {
-            Update::ignored()
-        })
-    }
-}
-
 pub fn concentric_window_radii(
     rect: Rect,
     radii: Radii,
@@ -320,9 +270,11 @@ impl<C: Copy> WindowControls<C> {
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
-        make_hit: impl FnMut(WindowControlButton) -> T,
+        mut make_hit: impl FnMut(WindowControlButton) -> T,
     ) -> Rect {
-        self.paint_ordered(ctx, theme, WindowControlOrder::RIGHT, make_hit)
+        self.paint_ordered(ctx, theme, WindowControlOrder::RIGHT, |ctx, button, rect| {
+            ctx.hit_unconditional_cursor(rect, ctk_scene::CursorIcon::Pointer, make_hit(button));
+        })
     }
 
     pub fn paint_ordered<T, O, Th: WindowControlsCatalog<Class = C>>(
@@ -330,7 +282,7 @@ impl<C: Copy> WindowControls<C> {
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
         order: WindowControlOrder,
-        mut make_hit: impl FnMut(WindowControlButton) -> T,
+        mut bind: impl FnMut(&mut PaintCtx<'_, T, O>, WindowControlButton, Rect),
     ) -> Rect {
         let layout = self.metrics.layout_ordered(self.viewport_width, self.chrome, order);
         let disc_d = (self.metrics.tile * (2.0 / 3.0)).round();
@@ -368,7 +320,7 @@ impl<C: Copy> WindowControls<C> {
             bounds = if bounds.is_empty() { rect } else { bounds.union(rect) };
             ctx.record_damage(rect);
             if self.emit_hits {
-                ctx.hit_unconditional_cursor(rect, ctk_scene::CursorIcon::Pointer, make_hit(button));
+                bind(ctx, button, rect);
             }
         }
         bounds
@@ -789,17 +741,6 @@ mod tests {
         assert_eq!(out.content_damage_base.len(), 3);
         assert_eq!(out.hits.iter().count(), 3);
 
-        let ids = WindowControlA11yIds { minimize: NodeId(1), maximize: NodeId(2), close: NodeId(3) };
-        let labels = WindowControlLabels { minimize: "Min", maximize: "Max", restore: "Restore", close: "Close" };
-        let mut declared = Vec::new();
-        ids.declare(&labels, true, |b| out.hits.iter().find_map(|(r, t)| (*t == b).then_some(*r)), |id, n| declared.push((id, n)));
-        assert_eq!(declared.len(), 3);
-        assert_eq!(declared[1].1.label(), Some("Restore"));
-
-        let req = ActionRequest { action: Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: NodeId(3), data: None };
-        let resp = ids.accessibility_action(&req, |_| true, |c| c).expect("close click");
-        assert_eq!(resp.intents_iter().collect::<Vec<_>>(), vec![&WindowCommand::Close]);
-
         let mut chrome = WindowChromeInteraction::new();
         let ev = |phase, pos| PointerEvent::mouse(MouseButton::Primary, phase, pos, [1200.0, 800.0], 1_000);
         let down = chrome.handle_pointer(false, Some(WindowControlButton::Close), &ev(PointerPhase::Down, [1180.0, 20.0]), Interaction::HOVER, |c| c).unwrap();
@@ -862,7 +803,7 @@ mod tests {
             states: [Interaction::DISABLED, Interaction::FOCUS_VISIBLE, Interaction::NONE],
             emit_hits: true,
         }
-        .paint_ordered(&mut ctx, &theme, WindowControlOrder::LEFT, |b| b);
+        .paint_ordered(&mut ctx, &theme, WindowControlOrder::LEFT, |ctx, b, rect| ctx.hit_unconditional(rect, b));
         assert!(out.list.commands.iter().any(|c| matches!(c, DrawCmd::StrokeQuad { .. })));
     }
 }

@@ -1,10 +1,13 @@
-use ctk::{Border, GlassArcSpec, Interaction, PaintCtx, RingArcSpec, Shadow, SurfaceCatalog};
+use accesskit::{NodeId, Role};
+use ctk::{Border, GlassArcSpec, Interaction, PaintCtx, RingArcSpec, Shadow, SurfaceCatalog, hash_key};
+use ctk::a11y::{labeled_button, labeled_node};
 use ctk_scene::{
-    Color, CursorIcon, GlassMode, HitArc, Radii, Rect, ShadowCutout, ShapeKind, StrokeAlign, TextAlign,
+    Color, CursorIcon, GlassMode, HitArc, Radii, Rect, ShadowCutout, ShapeKind, StrokeAlign, TextAlign, TransformId,
 };
 use layer_ui::{Bead, BubbleKind, BubblePresentation, ChooserKind, RING_TRACK};
 use layer_core::color::hdr::SdrRendition;
 use super::charts::{paint_color_wheel, paint_color_marker, paint_hdr_arc_cmd, paint_hdr_zero_tick_segment};
+use super::surface::{GlassState, glass_surface_with_cutout};
 
 use crate::theme::{CapySurface, CapyTheme};
 
@@ -63,14 +66,43 @@ impl BubbleVisualState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BubbleHitPart {
-    Face,
-    HistoryHalf(usize),
-    Ring(usize),
-    Bead(usize),
-    Wheel,
-    Intensity,
-    Choose(usize),
+pub enum BubblePart {
+    Face { id: u32, transform_id: TransformId },
+    HistoryHalf { id: u32, index: usize },
+    Ring { id: u32, ring_index: usize },
+    Bead { id: u32, bead_index: usize },
+    Wheel { id: u32 },
+    Intensity { id: u32 },
+    Choose { id: u32, index: usize },
+}
+impl BubblePart {
+    pub fn id(self) -> u32 {
+        match self {
+            Self::Face { id, .. } | Self::HistoryHalf { id, .. } | Self::Ring { id, .. } | Self::Bead { id, .. }
+            | Self::Wheel { id } | Self::Intensity { id } | Self::Choose { id, .. } => id,
+        }
+    }
+    pub fn part_key(&self) -> u64 {
+        match self {
+            Self::Face { id, .. } => hash_key((1u8, *id)),
+            Self::HistoryHalf { id, index } => hash_key((2u8, *id, *index)),
+            Self::Ring { id, ring_index } => hash_key((3u8, *id, *ring_index)),
+            Self::Bead { id, bead_index } => hash_key((4u8, *id, *bead_index)),
+            Self::Wheel { id } => hash_key((5u8, *id)),
+            Self::Intensity { id } => hash_key((6u8, *id)),
+            Self::Choose { id, index } => hash_key((7u8, *id, *index)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct BubbleA11y {
+    pub parent: NodeId,
+    pub root: NodeId,
+    pub card: NodeId,
+}
+impl BubbleA11y {
+    pub fn half(self, index: usize) -> NodeId { NodeId(self.root.0 + 1 + index as u64) }
 }
 
 pub struct BubblePaintResult {
@@ -106,9 +138,27 @@ pub fn paint_bubble<T, O>(
     brush_swatch: impl Fn(u32) -> Option<u64>,
     wheel_display: (f32, SdrRendition),
     state: BubbleVisualState,
-    mode: GlassMode,
-    mut hit: impl FnMut(BubbleHitPart) -> T,
+    glass: GlassState,
+    a11y: Option<BubbleA11y>,
+    mut hit: impl FnMut(BubblePart) -> T,
 ) -> BubblePaintResult {
+    let mode = glass.mode;
+    let id = bubble.view.id;
+    let face = BubblePart::Face { id, transform_id: ctx.transform };
+    let face_cursor = if state.lifted { CursorIcon::Grabbing } else { CursorIcon::Grab };
+    if let Some(card) = &bubble.view.card {
+        let [w, h] = card.size;
+        let rect = Rect::new(-w * 0.5, -h * 0.5, w, h);
+        let radii = Radii::uniform(theme.metrics.radius.surface);
+        glass_surface_with_cutout(ctx, theme, if state.lifted { CapySurface::PanelElevated } else { CapySurface::Panel }, rect, radii,
+            ShapeKind::Squircle, glass, Some(ShadowCutout { rect, radii, shape: ShapeKind::Squircle }));
+        ctx.shaped_hit(rect, ShapeKind::Squircle, radii, face_cursor, hit(face));
+        if let Some(a11y) = a11y {
+            ctx.a11y(Some(a11y.parent), a11y.root, || labeled_node(Role::Group, format!("bubble-{id}"), &bubble.view.label, Some(rect)));
+            ctx.a11y(Some(a11y.root), a11y.card, || labeled_node(Role::Group, "bubble-card", &bubble.view.label, Some(rect)));
+        }
+        return BubblePaintResult { bounds: rect, face_rect: rect, face_radii: radii };
+    }
     let m = &theme.metrics;
     let c = &theme.palette;
     let scale = state.scale();
@@ -187,7 +237,7 @@ pub fn paint_bubble<T, O>(
                 Rect::new(-outer, -outer, outer * 2.0, outer * 2.0),
                 HitArc { radius: r_scaled, start: band_start_deg.to_radians(), sweep: band_sweep_deg.to_radians(), thickness: band_scaled },
                 CursorIcon::Grab,
-                hit(BubbleHitPart::Ring(ring_idx)),
+                hit(BubblePart::Ring { id, ring_index: ring_idx }),
             );
         }
     }
@@ -231,10 +281,20 @@ pub fn paint_bubble<T, O>(
         .glass(face_tint, mode)
         .border(face_style.border)
         .finish();
-    let face_cursor = if state.lifted { CursorIcon::Grabbing } else { CursorIcon::Grab };
-    ctx.shaped_hit(face_rect, shape, radii, face_cursor, hit(BubbleHitPart::Face));
+    ctx.shaped_hit(face_rect, shape, radii, face_cursor, hit(face));
 
-    if bubble.view.kind == BubbleKind::History && bubble.view.buttons.len() >= 2 {
+    let history = bubble.view.kind == BubbleKind::History && bubble.view.buttons.len() >= 2;
+    if !history && let Some(a11y) = a11y {
+        ctx.a11y(Some(a11y.parent), a11y.root, || {
+            let mut n = labeled_button(format!("bubble-{id}"), &bubble.view.label, face_rect);
+            if !bubble.view.enabled { n.set_disabled(); }
+            n
+        });
+    }
+    if history {
+        if let Some(a11y) = a11y {
+            ctx.a11y(Some(a11y.parent), a11y.root, || labeled_node(Role::Group, format!("bubble-{id}"), &bubble.view.label, Some(face_rect)));
+        }
         let btn_sz = m.bubble_history_btn_size * scale;
         let icon_sz = m.icon.xl * scale;
         for (idx, btn) in bubble.view.buttons.iter().take(2).enumerate() {
@@ -263,15 +323,23 @@ pub fn paint_bubble<T, O>(
                 ShapeKind::Circle,
                 hr_radii,
                 if state.lifted { CursorIcon::Grabbing } else { CursorIcon::Pointer },
-                hit(BubbleHitPart::HistoryHalf(idx)),
+                hit(BubblePart::HistoryHalf { id, index: idx }),
             );
+            if let Some(a11y) = a11y {
+                let suffix = if idx == 0 { "undo" } else { "redo" };
+                ctx.a11y(Some(a11y.root), a11y.half(idx), || {
+                    let mut n = labeled_button(format!("bubble-{id}-{suffix}"), &btn.label, hr);
+                    if !btn.enabled { n.set_disabled(); }
+                    n
+                });
+            }
         }
     } else if let (Some(layout), Some(colors)) = (bubble.view.color, &bubble.wheel) {
         let (headroom, rendition) = wheel_display;
         let wheel_size = layout.wheel_size() * scale;
         let wheel = square_at([0.; 2], wheel_size);
         paint_color_wheel(ctx, theme, wheel, colors, headroom, rendition);
-        ctx.shaped_hit(wheel, ShapeKind::Circle, Radii::uniform(wheel_size * 0.5), CursorIcon::Crosshair, hit(BubbleHitPart::Wheel));
+        ctx.shaped_hit(wheel, ShapeKind::Circle, Radii::uniform(wheel_size * 0.5), CursorIcon::Crosshair, hit(BubblePart::Wheel { id }));
         if let Some(color) = &bubble.color {
             let intensity = &color.intensity;
             let arc = intensity.geometry;
@@ -291,7 +359,7 @@ pub fn paint_bubble<T, O>(
             bounds = bounds.union(Rect::new(b.x, b.y, b.width, b.height).scale(scale));
             if intensity.enabled {
                 ctx.arc_hit(rect, HitArc { radius: arc.radius * scale, start: angle,
-                    sweep: std::f32::consts::PI - angle * 2., thickness: (arc.width + 6.) * scale }, CursorIcon::Crosshair, hit(BubbleHitPart::Intensity));
+                    sweep: std::f32::consts::PI - angle * 2., thickness: (arc.width + 6.) * scale }, CursorIcon::Crosshair, hit(BubblePart::Intensity { id }));
             }
         }
     } else if !bubble.view.icon.is_empty() {
@@ -363,7 +431,7 @@ pub fn paint_bubble<T, O>(
             ShapeKind::Circle,
             bead_radii,
             CursorIcon::Pointer,
-            hit(BubbleHitPart::Bead(bead_idx)),
+            hit(BubblePart::Bead { id, bead_index: bead_idx }),
         );
     }
 
@@ -394,7 +462,7 @@ pub fn paint_bubble<T, O>(
                 bounds = bounds.union(tag);
             }
         }
-        if item.enabled { ctx.shaped_hit(r, ShapeKind::Squircle, radii, CursorIcon::Pointer, hit(BubbleHitPart::Choose(index))); }
+        if item.enabled { ctx.shaped_hit(r, ShapeKind::Squircle, radii, CursorIcon::Pointer, hit(BubblePart::Choose { id, index })); }
         bounds = bounds.union(r);
     }
 
@@ -438,6 +506,7 @@ pub fn paint_bubble<T, O>(
             bounds = bounds.union(stamp_rect);
         }
     }
+    if glass.include_in_backdrops { ctx.push_still_backdrop(face_rect, radii); }
     BubblePaintResult { bounds, face_rect, face_radii: radii }
 }
 
@@ -552,15 +621,15 @@ mod tests {
         }
     }
 
-    fn test_hit(part: BubbleHitPart) -> u32 {
+    fn test_hit(part: BubblePart) -> u32 {
         match part {
-            BubbleHitPart::Face => 1,
-            BubbleHitPart::HistoryHalf(i) => 10 + i as u32,
-            BubbleHitPart::Ring(i) => 20 + i as u32,
-            BubbleHitPart::Bead(i) => 30 + i as u32,
-            BubbleHitPart::Wheel => 40,
-            BubbleHitPart::Intensity => 41,
-            BubbleHitPart::Choose(i) => 50 + i as u32,
+            BubblePart::Face { .. } => 1,
+            BubblePart::HistoryHalf { index: i, .. } => 10 + i as u32,
+            BubblePart::Ring { ring_index: i, .. } => 20 + i as u32,
+            BubblePart::Bead { bead_index: i, .. } => 30 + i as u32,
+            BubblePart::Wheel { .. } => 40,
+            BubblePart::Intensity { .. } => 41,
+            BubblePart::Choose { index: i, .. } => 50 + i as u32,
         }
     }
 
@@ -584,7 +653,8 @@ mod tests {
                 |_| None,
                 (0., SdrRendition::default()),
                 state,
-                GlassMode::StillContentBlur,
+                GlassState::new(GlassMode::StillContentBlur, true),
+                None,
                 test_hit,
             )
         });
@@ -638,7 +708,8 @@ mod tests {
                 |_| None,
                 (0., SdrRendition::default()),
                 homing_state,
-                GlassMode::MovingOwnsBlur,
+                GlassState::new(GlassMode::MovingOwnsBlur, false),
+                None,
                 test_hit,
             )
         });
@@ -664,7 +735,8 @@ mod tests {
                 |_| None,
                 (0., SdrRendition::default()),
                 lifted_state,
-                GlassMode::MovingOwnsBlur,
+                GlassState::new(GlassMode::MovingOwnsBlur, false),
+                None,
                 test_hit,
             )
         });

@@ -5,7 +5,7 @@ use ctk_scene::{Color, ShapeKind};
 use crate::anim::{AnimProp, Curve, Transition};
 use crate::interaction::Interaction;
 use crate::style::{
-    ActionBarCatalog, ActionBarStyle, Border, ButtonCatalog, ButtonStyle, CheckboxCatalog,
+    Border, ButtonCatalog, ButtonStyle, CheckboxCatalog,
     CheckboxStyle, ColorTokens, DialogCatalog, DialogStyle, FocusRing, GlassSurfaceStyle,
     IconRole, MenuButtonCatalog, MenuButtonStyle, MenuCatalog, MenuStyle, ScrollbarCatalog,
     ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow,
@@ -34,9 +34,6 @@ pub enum DefaultToastClass { #[default] Info, Error }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DefaultDialogClass { #[default] Modal, Search }
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum DefaultActionBarClass { #[default] Standard, Accent }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DefaultWindowControlClass { #[default] Standard, Close }
@@ -374,6 +371,7 @@ impl MenuCatalog for DefaultTheme {
             surface_radius: t.radius.control + 4.0,
             pad_x: 6.0, pad_y: 6.0, row_height: 28.0,
             separator_height: 9.0, separator_color: c.border,
+            anchor_align: crate::PlacementAlign::Start, anchor_gap: 0.0,
             min_width: 196.0, max_width: 280.0, item_radius: t.radius.control, item_fill,
             text_color: if state.is_disabled() { c.secondary_text.with_alpha(0.45) } else { c.text },
             shortcut_color: c.secondary_text, icon_color: c.secondary_text, check_color: c.accent,
@@ -421,11 +419,6 @@ impl DialogCatalog for DefaultTheme {
         } else {
             c.control_fill
         };
-        let input_border = if state.is_focused() || state.is_selected() {
-            Border::new(c.accent, t.border.emphasis)
-        } else {
-            b_std
-        };
         DialogStyle {
             scrim: c.scrim, surface_fill: c.surface, surface_border: b_std, radius: 16.0,
             heading_color: c.text, heading: TypeStyle { size: 15.0, line_height: 24.0, weight: 600.0 },
@@ -436,8 +429,6 @@ impl DialogCatalog for DefaultTheme {
             row_selected_fill: c.selection, row_selected_border: self.std_border(c.accent),
             row_text: Self::regular_sized(13.0, 18.0),
             row_text_color: c.text, row_disabled_color: c.secondary_text,
-            input_fill: c.control_fill, input_border,
-            input_text: Self::regular_sized(13.0, 18.0),
         }
     }
 }
@@ -452,35 +443,6 @@ impl ToastCatalog for DefaultTheme {
             fill: c.surface, border: self.std_border(if err { c.error } else { c.border }),
             radius: 12.0, text_color: if err { c.error } else { c.text },
             text: Self::regular_sized(12.5, 16.0),
-        }
-    }
-}
-
-impl ActionBarCatalog for DefaultTheme {
-    type Class = DefaultActionBarClass;
-
-    fn action_bar_style(
-        &self, class: Self::Class, _: SurfaceTone, state: Interaction,
-    ) -> ActionBarStyle {
-        let c = &self.tokens.color;
-        let accent = class == DefaultActionBarClass::Accent || state.is_selected();
-        let b_std = self.std_border(c.border);
-        let base_fill = if accent { c.accent } else { c.control_fill };
-        let button_fill = if state.is_disabled() {
-            base_fill.with_alpha(base_fill.0[3] * 0.45)
-        } else if state.is_pressed() {
-            base_fill.alpha_over(c.text, 0.16)
-        } else if state.is_hovered() {
-            base_fill.alpha_over(c.text, 0.08)
-        } else {
-            base_fill
-        };
-        let button_text_color = if accent { c.accent_fg } else { self.fg(state.is_disabled()) };
-        ActionBarStyle {
-            fill: c.surface, border: b_std, radius: 14.0, text: Self::regular_sized(12.5, 16.0),
-            button_fill,
-            button_border: if state.is_focus_visible() { self.std_border(c.accent) } else { b_std },
-            button_text_color,
         }
     }
 }

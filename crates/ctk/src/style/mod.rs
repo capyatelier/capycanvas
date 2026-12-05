@@ -10,7 +10,7 @@ pub mod motion;
 pub mod text_measure;
 
 pub use defaults::{
-    DefaultActionBarClass, DefaultButtonClass, DefaultClass, DefaultDialogClass,
+    DefaultButtonClass, DefaultClass, DefaultDialogClass,
     DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,
     DefaultWindowControlClass,
 };
@@ -318,6 +318,7 @@ pub trait SeparatorCatalog {
 pub struct MenuStyle {
     pub surface_fill: Color, pub surface_border: Border, pub surface_shadow: Shadow, pub surface_radius: f32,
     pub pad_x: f32, pub pad_y: f32, pub row_height: f32, pub separator_height: f32, pub separator_color: Color,
+    pub anchor_align: crate::PlacementAlign, pub anchor_gap: f32,
     pub min_width: f32, pub max_width: f32, pub item_radius: f32, pub item_fill: Color,
     pub text_color: Color, pub shortcut_color: Color, pub icon_color: Color, pub check_color: Color,
     pub text: TypeStyle, pub shortcut_text: TypeStyle, pub icon_size: f32,
@@ -347,7 +348,7 @@ pub struct DialogStyle {
     pub button_text: TypeStyle, pub close_icon: &'static str, pub close_fill: Color,
     pub close_border: Border, pub close_icon_color: Color, pub row_selected_fill: Color,
     pub row_selected_border: Border, pub row_text: TypeStyle, pub row_text_color: Color,
-    pub row_disabled_color: Color, pub input_fill: Color, pub input_border: Border, pub input_text: TypeStyle,
+    pub row_disabled_color: Color,
 }
 
 pub trait DialogCatalog {
@@ -361,17 +362,6 @@ pub struct ToastStyle { pub fill: Color, pub border: Border, pub radius: f32, pu
 pub trait ToastCatalog {
     type Class: Copy + Default;
     fn toast_style(&self, class: Self::Class, tone: SurfaceTone) -> ToastStyle;
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ActionBarStyle {
-    pub fill: Color, pub border: Border, pub radius: f32, pub text: TypeStyle,
-    pub button_fill: Color, pub button_border: Border, pub button_text_color: Color,
-}
-
-pub trait ActionBarCatalog {
-    type Class: Copy + Default;
-    fn action_bar_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ActionBarStyle;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

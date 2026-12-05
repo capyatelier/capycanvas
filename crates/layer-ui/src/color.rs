@@ -44,7 +44,7 @@ pub enum ColorSpace {
     Hls,
 }
 /// Field projection is independent of the readout's color model.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Hash, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorShape {
     #[default]
@@ -75,7 +75,7 @@ impl ColorReadout {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Hash, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorSlot {
     #[default]
@@ -91,7 +91,7 @@ pub enum ColorWheelPart {
     Hue,
     Field,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Hash, Eq, Serialize, Deserialize)]
 pub struct ColorEditContext {
     pub(crate) document: u64,
     pub(crate) epoch: u64,
@@ -101,12 +101,23 @@ pub struct ColorEditContext {
     pub(crate) paint_slot: ColorSlot,
     pub(crate) shape: ColorShape,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorMenuContext {
+    pub edit: ColorEditContext,
+    pub(crate) history: [bool; 2],
+}
+
+impl ColorEditContext {
+    pub fn for_slot(self, slot: ColorSlot) -> Self { Self { slot, paint_slot: slot, ..self } }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ColorAction {
     QuickColor { white: bool },
     /// Multiply the bounded picker color in linear light, retaining its coordinates.
     HdrIntensity { stops: f32 },
+    StepHdrIntensity { steps: i8 },
     SetSlot { slot: ColorSlot, color: RgbColor },
     SetSlotIntensity { slot: ColorSlot, color: RgbColor, stops: f32 },
     Library { action: ColorLibraryAction },
@@ -663,6 +674,12 @@ impl ColorState {
                 self.set_color(if white { RgbColor::WHITE } else { RgbColor::BLACK })?;
             }
             ColorAction::HdrIntensity { stops } => self.set_hdr_intensity(stops)?,
+            ColorAction::StepHdrIntensity { steps } => {
+                let live = self.hdr_intensity();
+                let [min, max] = HdrIntensityArc::range(live, self.hdr_depth());
+                let next = f64::from(live) + f64::from(steps) * HdrIntensityArc::STEP;
+                self.set_hdr_intensity(next.clamp(f64::from(min), f64::from(max)) as f32)?;
+            }
             ColorAction::SetSlotIntensity { slot, color, stops } => {
                 if slot == ColorSlot::Transparent { return Err("Choose foreground or background".into()); }
                 if self.hdr_picker.is_none() { return Err("HDR intensity requires an HDR drawing".into()); }
@@ -1278,6 +1295,18 @@ impl ColorPanelLayout {
         }
         Some(high)
     }
+    fn wheel_inset(size: f32) -> f32 {
+        14. + ((176. - size) / 12.).clamp(0., 4.)
+    }
+    pub fn readout_hit_radius(width: f32) -> f32 {
+        let size = width * 2.;
+        if !size.is_finite() || size < 128. { 1. }
+        else { (size - 2. * Self::wheel_inset(size)) * 0.49 + 2. }
+    }
+    pub fn readout_contains([x, y, w, h]: [f32; 4], [px, py]: [f32; 2]) -> bool {
+        px >= x && py >= y && px <= x + w && py <= y + h
+            && (px - x - w).hypot(py - y - h) >= Self::readout_hit_radius(w)
+    }
     pub fn circle_contains([x, y, width, height]: [f32; 4], point: [f32; 2]) -> bool {
         [x, y, width, height, point[0], point[1]].into_iter().all(f32::is_finite)
             && width > 0. && height > 0.
@@ -1314,7 +1343,7 @@ impl ColorPanelLayout {
         if !size.is_finite() || size < 128. {
             return None;
         }
-        let inset = 14. + ((176. - size) / 12.).clamp(0., 4.);
+        let inset = Self::wheel_inset(size);
         let wheel = [inset, inset, size - 2. * inset, size - 2. * inset];
         let outer = wheel[2] * 0.49;
         let fg = (size * 0.17).round().clamp(30., 44.);

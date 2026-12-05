@@ -61,12 +61,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn forget_paint_history(&mut self) {
         self.color_history = ColorHistories::default();
     }
-    fn can_step_paint(&self, redo: bool) -> bool {
-        if self.paint_mask() {
-            self.color_history.mask.can_step(&self.selection_masks.colors, redo)
-        } else {
-            self.color_history.artwork.can_step(&self.state.colors, redo)
-        }
+    fn paint_history_capabilities(&self) -> [bool; 2] {
+        let (history, colors) = if self.paint_mask() { (&self.color_history.mask, &self.selection_masks.colors) }
+            else { (&self.color_history.artwork, &self.state.colors) };
+        [history.can_step(colors, false), history.can_step(colors, true)]
+    }
+    pub(crate) fn color_menu_context(&self) -> ColorMenuContext {
+        ColorMenuContext { edit: self.color_edit_context(), history: self.paint_history_capabilities() }
     }
     fn paint_restored(&mut self, mask: bool) -> Result<(u32, bool), String> {
         if mask {
@@ -89,6 +90,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             false
         }
     }
+    pub(super) fn commit_color_contact(&mut self) -> u32 {
+        let before = self.paint_history_capabilities();
+        if self.end_color_contact() && self.paint_history_capabilities() != before { regions::BRUSH } else { 0 }
+    }
     pub(super) fn step_paint(&mut self, redo: bool) -> Result<(u32, bool), String> {
         self.end_color_contact();
         let mask = self.paint_mask();
@@ -106,10 +111,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((0, false))
             }
             ContactPhase::Move => Ok((0, false)),
-            ContactPhase::Up => {
-                self.end_color_contact();
-                Ok((0, false))
-            }
+            ContactPhase::Up => Ok((self.commit_color_contact(), false)),
             ContactPhase::Cancel => {
                 let Some((started, start)) = self.color_history.contact.take() else { return Ok((0, false)) };
                 let colors = self.paints(mask).1;
@@ -160,21 +162,40 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.color_history.claimed = false;
     }
 
-    pub(super) fn color_wheel_menu(&self) -> Result<ContextMenu, String> {
-        let copy = crate::native_copy::ColorCopy::new(self.localization());
-        Ok(ContextMenu { title: copy.color.to_string(), sections: vec![self.paint_history_items()] })
+}
+
+impl ColorSlot {
+    pub(super) fn validate_menu(self, loc: &Localizer) -> Result<(), String> {
+        if matches!(self, Self::Foreground | Self::Background) { Ok(()) }
+        else { Err(loc.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string()) }
     }
-    pub(super) fn paint_history_items(&self) -> Vec<ContextMenuItem> {
-        [(MessageId::WORKSPACE_COLOR_UNDO, ColorAction::Undo, false), (MessageId::WORKSPACE_COLOR_REDO, ColorAction::Redo, true)]
-            .into_iter()
-            .map(|(label, action, redo)| {
-                let mut item = ContextMenuItem::command(
-                    self.localization().text(label).to_string(),
-                    UiAction::ColorEdit { context: self.color_edit_context(), action },
-                );
-                item.enabled = self.can_step_paint(redo);
+}
+
+impl ColorMenuContext {
+    pub(crate) fn menu(self, target: ContextTarget, loc: &Localizer) -> Result<ContextMenu, String> {
+        let copy = crate::native_copy::ColorCopy::new(loc);
+        match target {
+            ContextTarget::ColorWheel => Ok(ContextMenu { title: copy.color.to_string(), sections: vec![self.history_items(loc)] }),
+            ContextTarget::ColorSlot { slot } => {
+                slot.validate_menu(loc)?;
+                let mut swap = ContextMenuItem::command(copy.swap.to_string(), UiAction::Color { action: ColorAction::Swap });
+                swap.icon = Some("layer-color-swap-symbolic".into());
+                Ok(ContextMenu { title: copy.controls.to_string(), sections: vec![vec![
+                    ContextMenuItem::command(copy.edit_menu.to_string(), UiAction::ColorSlotMenu { slot, library: false }),
+                    ContextMenuItem::command(copy.palettes.to_string(), UiAction::ColorSlotMenu { slot, library: true }),
+                    swap,
+                ]] })
+            }
+            _ => Err(loc.text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string()),
+        }
+    }
+    pub(super) fn history_items(self, loc: &Localizer) -> Vec<ContextMenuItem> {
+        [(MessageId::WORKSPACE_COLOR_UNDO, ColorAction::Undo), (MessageId::WORKSPACE_COLOR_REDO, ColorAction::Redo)]
+            .into_iter().zip(self.history)
+            .map(|((label, action), enabled)| {
+                let mut item = ContextMenuItem::command(loc.text(label).to_string(), UiAction::ColorEdit { context: self.edit, action });
+                item.enabled = enabled;
                 item
-            })
-            .collect()
+            }).collect()
     }
 }

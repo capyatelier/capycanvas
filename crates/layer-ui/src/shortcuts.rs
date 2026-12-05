@@ -74,6 +74,13 @@ pub struct NativeKeyBinding {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub control: bool,
 }
+impl NativeKeyBinding {
+    pub fn localized_label(&self, platform: Platform, localization: &Localizer) -> String {
+        let mut chord = self.chord.clone();
+        chord.command |= self.control;
+        chord.localized_label(platform, localization)
+    }
+}
 impl KeyChord {
     fn apple_control(&self, platform: Platform) -> bool {
         platform.apple() && self.command && self.key == "tab"

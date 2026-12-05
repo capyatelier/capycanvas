@@ -504,32 +504,6 @@ pub fn paint_palette_selector_button<T, O>(
     MenuButton { class: CapyMenuButton::PaletteSelector, rect, icon: None, label, state }.paint(ctx, theme)
 }
 
-pub fn paint_swatch_tile<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    color: Option<[f32; 4]>,
-    state: Interaction,
-) {
-    let (m, c) = (&theme.metrics, &theme.palette);
-    let selected = state.contains(Interaction::SELECTED);
-    let (fill, border) = match color {
-        Some(rgba) => (
-            Color(rgba),
-            if selected {
-                Border::new(c.accent, m.border.thumb)
-            } else {
-                theme.std_border(c.border)
-            },
-        ),
-        None => (
-            theme.state_tint(c.control_fill, state, 0.08, 0.16),
-            Border::new(c.border, m.border.thin),
-        ),
-    };
-    ctx.declare(rect).radius(m.radius.md).fill(fill).border(border).finish();
-}
-
 pub fn paint_property_color_swatch<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -1008,6 +982,75 @@ pub fn paint_adjustment_row<T, O>(
     (prev_r, icon_r, text_r)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradientBarGeometry {
+    pub rect: Rect,
+    pub hit_rect: Rect,
+    pub start_x: f32,
+    pub span: f32,
+}
+
+const GRADIENT_STOP_INSET: f32 = 6.0;
+const GRADIENT_STOP_HIT_RADIUS: f32 = 8.0;
+const GRADIENT_BAR_HEIGHT: f32 = 28.0;
+
+impl GradientBarGeometry {
+    pub fn new(rect: Rect) -> Self {
+        Self { rect, hit_rect: Rect::new(rect.x, rect.y, rect.width, rect.height + GRADIENT_STOP_INSET + GRADIENT_STOP_HIT_RADIUS),
+            start_x: rect.x + GRADIENT_STOP_INSET, span: (rect.width - 2.0 * GRADIENT_STOP_INSET).max(1.0) }
+    }
+    pub fn position(self, x: f32) -> f32 { ((x - self.start_x) / self.span).clamp(0.0, 1.0) }
+    pub fn nearest(self, positions: &[f32], x: f32) -> Option<usize> {
+        let p = self.position(x);
+        positions.iter().enumerate().map(|(i, pos)| (i, (pos - p).abs() * self.span))
+            .filter(|(_, distance)| *distance < GRADIENT_STOP_HIT_RADIUS)
+            .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+    }
+    pub fn stop_rect(self, position: f32) -> Rect {
+        let x = self.start_x + position.clamp(0.0, 1.0) * self.span;
+        let y = self.rect.max_y() + GRADIENT_STOP_INSET;
+        Rect::new(x - GRADIENT_STOP_HIT_RADIUS, y - GRADIENT_STOP_HIT_RADIUS, 2.0 * GRADIENT_STOP_HIT_RADIUS, 2.0 * GRADIENT_STOP_HIT_RADIUS)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradientEditorLayout {
+    pub label: Rect,
+    pub interpolation: Rect,
+    pub reverse: Rect,
+    pub reset: Rect,
+    pub bar: GradientBarGeometry,
+    pub position: Rect,
+    pub remove: Rect,
+    pub color: Rect,
+    pub bucket: Rect,
+}
+
+pub fn gradient_editor_height(m: &CapyMetrics) -> f32 {
+    m.typography.label.line_height + m.control_height * 2.0 + GRADIENT_BAR_HEIGHT
+        + GRADIENT_STOP_INSET + GRADIENT_STOP_HIT_RADIUS + m.spacing.sm * 3.0 + m.spacing.md
+}
+
+impl GradientEditorLayout {
+    pub fn compute(rect: Rect, m: &CapyMetrics) -> Self {
+        let gap = m.spacing.sm;
+        let h = m.control_height;
+        let button = h.min(((rect.width - gap * 3.0) / 4.0).max(0.0));
+        let label = Rect::new(rect.x, rect.y, rect.width, m.typography.label.line_height);
+        let top = label.max_y() + gap;
+        let reset = Rect::new(rect.max_x() - button, top, button, h);
+        let reverse = Rect::new(reset.x - gap - button, top, button, h);
+        let interpolation = Rect::new(rect.x, top, (reverse.x - gap - rect.x).max(0.0), h);
+        let bar = GradientBarGeometry::new(Rect::new(rect.x, interpolation.max_y() + gap, rect.width, GRADIENT_BAR_HEIGHT));
+        let bottom = bar.hit_rect.max_y() + gap;
+        let bucket = Rect::new(rect.max_x() - button, bottom, button, h);
+        let color = Rect::new(bucket.x - gap - button, bottom, button, h);
+        let remove = Rect::new(color.x - gap - button, bottom, button, h);
+        let position = Rect::new(rect.x, bottom, (remove.x - gap - rect.x).max(0.0), h);
+        Self { label, interpolation, reverse, reset, bar, position, remove, color, bucket }
+    }
+}
+
 pub fn paint_gradient_bar<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -1015,6 +1058,7 @@ pub fn paint_gradient_bar<T, O>(
     radii: Radii,
     gradient: &GradientDefinition,
     selected_stop: Option<usize>,
+    interaction: Interaction,
 ) {
     let stops: Vec<GradientBarStop> = gradient
         .stops
@@ -1040,11 +1084,13 @@ pub fn paint_gradient_bar<T, O>(
         clip: ctx.clip,
         effect: ctx.effect,
     }));
-    ctx.declare(rect).radius(radii.0[0]).border(theme.std_border(theme.palette.border)).finish();
+    let focus = interaction.is_focus_visible().then_some(ctk::FocusRing { color: if theme.high_contrast { theme.palette.text } else { theme.palette.accent }, width: theme.metrics.border.thumb, offset: theme.metrics.border.thumb });
+    ctx.declare(rect).radius(radii.0[0]).border(theme.std_border(theme.palette.border)).focus_ring(focus).finish();
     if let Some(selected) = selected_stop {
-        let span = (rect.width - 12.0).max(1.0);
+        let geometry = GradientBarGeometry::new(rect);
         for (i, stop) in stops.iter().enumerate() {
-            let (cx, cy) = (rect.x + 6.0 + stop.position * span, rect.max_y() + 6.0);
+            let stop_r = geometry.stop_rect(stop.position);
+            let (cx, cy) = (stop_r.x + stop_r.width * 0.5, stop_r.y + stop_r.height * 0.5);
             let rad = if i == selected { 4.0 } else { 2.5 };
             let fill = if i == selected { theme.palette.accent } else { theme.palette.text };
             let r = Rect::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0);
@@ -1202,7 +1248,7 @@ impl ToolSettingsRow<'_> {
             }
             Self::Choice { .. } => tsm::CHOICE_HEIGHT,
             Self::CheckItem(_) | Self::Action { .. } => tsm::CHECK_HEIGHT,
-            Self::Gradient(_) => tsm::GRADIENT_HEIGHT,
+            Self::Gradient(_) => gradient_editor_height(&crate::CAPY_METRICS),
             Self::CommandGroup { label, segmented: true, .. } if label.is_empty() => {
                 tsm::SEGMENTED_HEIGHT
             }
@@ -1527,103 +1573,112 @@ pub fn paint_color_picker_sections<T, O>(
     (texts, hits)
 }
 
-pub struct ChoiceGridPainted {
+#[derive(Clone, Copy)]
+pub enum ToolChoiceItem<'a> {
+    Choice(&'a ToolSetItem),
+    Command(&'a CommandState),
+}
+
+impl<'a> ToolChoiceItem<'a> {
+    pub fn label(self) -> &'a str { match self { Self::Choice(i) => &i.label, Self::Command(i) => &i.label } }
+    pub fn icon(self) -> Option<&'static str> { match self { Self::Choice(i) => (!i.icon.is_empty()).then_some(i.icon), Self::Command(i) => i.icon } }
+    pub fn enabled(self) -> bool { match self { Self::Choice(i) => i.enabled, Self::Command(i) => i.enabled } }
+    pub fn selected(self) -> bool { match self { Self::Choice(i) => i.selected, Self::Command(i) => i.selected } }
+    pub fn action(self) -> UiAction { match self { Self::Choice(i) => i.action.clone(), Self::Command(i) => UiAction::Invoke { command: i.id } } }
+}
+
+pub fn tool_choice_menu<'a>(label: &str, items: impl Iterator<Item = ToolChoiceItem<'a>> + Clone) -> Option<layer_ui::ContextMenu> {
+    if !items.clone().any(ToolChoiceItem::enabled) { return None; }
+    Some(layer_ui::ContextMenu { title: label.to_owned(), sections: vec![items.map(|item| {
+        let mut choice = layer_ui::ContextMenuItem::command(item.label(), item.action());
+        choice.selected = Some(item.selected());
+        choice.enabled = item.enabled();
+        choice.icon = item.icon().map(Into::into);
+        choice
+    }).collect()] })
+}
+
+#[derive(Clone, Copy)]
+pub enum ToolControlStyle {
+    Segmented { vertical: bool },
+    Grid { columns: usize },
+    Check { compact: bool },
+    Button,
+    ActionRow { kind: ToolActionRow, brush_changed: bool },
+}
+
+pub struct ToolControlItem<'a> {
+    pub key: u64,
+    pub transition_key: u64,
+    pub choice: ToolChoiceItem<'a>,
+    pub state: Interaction,
+}
+
+pub struct ToolControlPainted {
     pub index: usize,
     pub rect: Rect,
-    pub key: u64,
     pub icon_rect: Option<Rect>,
     pub text_rect: Option<Rect>,
 }
 
-pub fn paint_choice_grid<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    row_idx: usize,
-    cols: usize,
-    items: &[ToolSetItem],
-    states: &[Interaction],
-) -> Vec<ChoiceGridPainted> {
-    let gap = theme.metrics.spacing.sm;
-    let grid = Grid::new(cols.max(1), tsm::SEG_BTN_SIZE).gap(gap, gap);
-    items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let r = grid.cell(rect.width, index).translate(rect.x, rect.y);
-            let key = hash_key((8u8, row_idx, index));
-            let state = states.get(index).copied().unwrap_or_default().with(Interaction::SELECTED, item.selected);
-            let (icon_rect, text_rect) =
-                paint_choice_grid_cell(ctx, theme, r, item.icon, item.label.as_ref(), state);
-            ChoiceGridPainted { index, rect: r, key, icon_rect, text_rect }
-        })
-        .collect()
-}
-
-pub struct ToolActionPainted {
-    pub index: usize,
-    pub rect: Rect,
-    pub key: u64,
-    pub icon_rect: Option<Rect>,
-    pub text_rect: Option<Rect>,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn paint_tool_action_row<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    row_idx: usize,
-    row_kind: ToolActionRow,
-    commands: &[&CommandState],
-    brush_changed: bool,
-    states: &[Interaction],
-) -> Vec<ToolActionPainted> {
-    if commands.is_empty() {
-        return Vec::new();
+pub fn paint_tool_controls<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
+    style: ToolControlStyle, items: &[ToolControlItem<'_>],
+) -> Vec<ToolControlPainted> {
+    if let ToolControlStyle::Segmented { vertical } = style {
+        let segments: Vec<_> = items.iter().map(|i| SegmentedItem {
+            label: i.choice.icon().is_none().then_some(i.choice.label()), icon: i.choice.icon(),
+            selected: i.choice.selected(), state: i.state,
+        }).collect();
+        let mut painted = Vec::with_capacity(items.len());
+        SegmentedControl { class: CapyClass, rect, items: &segments }.paint_linked(ctx, theme, vertical, |index, rect, _| {
+            let has_icon = items[index].choice.icon().is_some();
+            painted.push(ToolControlPainted { index, rect, icon_rect: has_icon.then_some(rect), text_rect: (!has_icon).then_some(rect) });
+        });
+        return painted;
     }
-    let (m, gap, count) = (&theme.metrics, theme.metrics.spacing.sm, commands.len());
-    let item_w = ((rect.width - gap * count.saturating_sub(1) as f32) / count as f32)
-        .max(tsm::SEG_BTN_SIZE);
-    commands
-        .iter()
-        .enumerate()
-        .map(|(index, cmd)| {
-            let br = Rect::new(rect.x + index as f32 * (item_w + gap), rect.y, item_w, rect.height);
-            let key = hash_key((9u8, row_idx, index));
-            let state = states.get(index).copied().unwrap_or_default().with(Interaction::SELECTED, cmd.selected);
-            let (icon_rect, text_rect) = if row_kind.icon_only() && let Some(icon) = cmd.icon {
-                let ir = place(br, Span::Center { size: m.icon.md }, Span::Center { size: m.icon.md });
-                paint_control_icon_button(
-                    ctx,
-                    theme,
-                    ControlIconButton {
-                        rect: br,
-                        radius: m.radius.control,
-                        icon,
-                        icon_rect: ir,
-                        state,
-                        secondary_icon: false,
-                    },
-                );
-                (Some(ir), None)
-            } else {
-                let is_edit = cmd.id == CommandId::EditBrush;
-                let tr = paint_tool_action_button(
-                    ctx,
-                    theme,
-                    br,
-                    cmd.icon,
-                    cmd.label.as_ref(),
-                    is_edit,
-                    is_edit && brush_changed,
-                    state,
-                );
-                (None, Some(tr))
-            };
-            ToolActionPainted { index, rect: br, key, icon_rect, text_rect }
-        })
-        .collect()
+    let m = &theme.metrics;
+    let gap = m.spacing.sm;
+    let count = items.len().max(1);
+    items.iter().enumerate().map(|(index, item)| {
+        let r = match style {
+            ToolControlStyle::Grid { columns } => Grid::new(columns.max(1), tsm::SEG_BTN_SIZE).gap(gap, gap)
+                .cell(rect.width, index).translate(rect.x, rect.y),
+            ToolControlStyle::Check { compact: true } => {
+                let w = (rect.width / count as f32).max(tbm::OPTION_SEG_MIN_SIZE);
+                Rect::new(rect.x + index as f32 * w, rect.y, w, rect.height)
+            }
+            ToolControlStyle::ActionRow { .. } => {
+                let w = ((rect.width - gap * count.saturating_sub(1) as f32) / count as f32).max(tsm::SEG_BTN_SIZE);
+                Rect::new(rect.x + index as f32 * (w + gap), rect.y, w, rect.height)
+            }
+            _ => rect,
+        };
+        let (choice, state) = (item.choice, item.state.with(Interaction::SELECTED, item.choice.selected()));
+        ctx.set_transition_key(item.transition_key, state);
+        let (icon_rect, text_rect) = match style {
+            ToolControlStyle::Grid { .. } => paint_choice_grid_cell(ctx, theme, r, choice.icon().unwrap_or(""), choice.label(), state),
+            ToolControlStyle::Check { compact } => {
+                Checkbox { class: if compact { CapyCheckbox::Compact } else { CapyCheckbox::Standard },
+                    rect: r, checked: choice.selected(), label: Some(choice.label()), state }.paint(ctx, theme);
+                (None, Some(r))
+            }
+            ToolControlStyle::Button => (None, Some(paint_control_button(ctx, theme, r, choice.label(), true, state))),
+            ToolControlStyle::ActionRow { kind, brush_changed } => {
+                if kind.icon_only() && let Some(icon) = choice.icon() {
+                    let ir = centered_square(r, m.icon.md);
+                    paint_control_icon_button(ctx, theme, ControlIconButton { rect: r, radius: m.radius.control, icon,
+                        icon_rect: ir, state, secondary_icon: false });
+                    (Some(ir), None)
+                } else {
+                    let edit = matches!(choice, ToolChoiceItem::Command(c) if c.id == CommandId::EditBrush);
+                    (None, Some(paint_tool_action_button(ctx, theme, r, choice.icon(), choice.label(), edit, edit && brush_changed, state)))
+                }
+            }
+            ToolControlStyle::Segmented { .. } => unreachable!(),
+        };
+        ToolControlPainted { index, rect: r, icon_rect, text_rect }
+    }).collect()
 }
 
 pub fn tool_options_slot_sizes(
@@ -1702,36 +1757,6 @@ pub fn toolbar_option_numeric_layout(
         track_h,
     );
     (lw, track_r)
-}
-
-pub fn paint_toolbar_option_checklist<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    tile_id: u32,
-    opt_idx: usize,
-    items: &[ToolSetItem],
-    states: &[Interaction],
-) -> Vec<(usize, Rect, u64)> {
-    let count = items.len().max(1);
-    let cell_w = (rect.width / count as f32).max(tbm::OPTION_SEG_MIN_SIZE);
-    items
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let cr = Rect::new(rect.x + i as f32 * cell_w, rect.y, cell_w, rect.height);
-            let key = hash_key((4u8, tile_id, opt_idx, i));
-            Checkbox {
-                class: CapyCheckbox::Compact,
-                rect: cr,
-                checked: item.selected,
-                label: Some(item.label.as_ref()),
-                state: states.get(i).copied().unwrap_or_default(),
-            }
-            .paint(ctx, theme);
-            (i, cr, key)
-        })
-        .collect()
 }
 
 pub fn is_toolbar_tile_drawer_open(

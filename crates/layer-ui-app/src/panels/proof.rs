@@ -7,7 +7,7 @@ use layer_ui::proof_panel::{
     ProofAction, SDR_READOUT_ICONS, SdrControlEdit, sdr_control, sdr_dial_hit, sdr_from_pad,
     sdr_number_controls, sdr_tone_pad,
 };
-use layer_ui::{CommandId, ContactPhase, Panel, PanelScrollMeasurement, ProofMode, UiAction};
+use layer_ui::{CommandId, ContactPhase, PanelScrollMeasurement, ProofMode, UiAction};
 use layer_ui_kit::components::charts::{
     PROOF_SEGMENTED_HEIGHT, ProofDialSpec, paint_proof_dial, paint_proof_mode_segmented,
     paint_proof_print_body, proof_measured_height,
@@ -19,14 +19,14 @@ use crate::SliderId;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppIntent, AppSliderGroup, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, PanelPart,
-    cancel_slider_group, handle_action_button_pointer, handle_slider_group_pointer,
+    AppIntent, AppSliderGroup, PanelEvent, PanelMeasureContext, PanelModule, PanelPart,
+    cancel_slider_group,  handle_slider_group_pointer, bind_panel_button, PanelButtonOptions,
 };
 
 pub const PROOF_DIAL_TEXTURE_ID: u64 = 20_000;
 pub const PROOF_DIAL_TEXTURE_EDGE: u32 = 256;
 
-fn mode_button_key(mode: ProofMode) -> u64 {
+pub(crate) fn mode_button_key(mode: ProofMode) -> u64 {
     hash_key((30u8, match mode { ProofMode::Off => 0u8, ProofMode::Sdr => 1, ProofMode::Print => 2 }))
 }
 
@@ -49,7 +49,6 @@ pub struct ProofPanel {
     pub(crate) sliders: AppSliderGroup,
     dial_drag: Option<ProofDialDrag>,
     optimistic_sdr: Option<(SdrRendition, Option<u64>)>,
-    pending_mode: Option<ProofMode>,
     last_part_click: DoubleClickTracker<u8>,
     revision: u64,
 }
@@ -58,18 +57,12 @@ impl Default for ProofPanel { fn default() -> Self { Self::new() } }
 impl ProofPanel {
     pub fn new() -> Self {
         let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::ProofNumber(_)));
-        Self { sliders, dial_drag: None, optimistic_sdr: None, pending_mode: None, last_part_click: DoubleClickTracker::new(), revision: 0 }
+        Self { sliders, dial_drag: None, optimistic_sdr: None, last_part_click: DoubleClickTracker::new(), revision: 0 }
     }
     pub(crate) fn extra_revision(&self) -> u64 { self.revision }
     pub(crate) fn has_extra_interaction(&self) -> bool { self.dial_drag.is_some() || self.optimistic_sdr.is_some_and(|(_, s)| s.is_some()) }
     pub(crate) fn optimistic_sdr(&self) -> Option<SdrRendition> { self.optimistic_sdr.map(|(r, _)| r) }
     fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
-
-    fn active_mode(&self, snapshot: &layer_ui::UiSnapshot) -> ProofMode {
-        if snapshot.soft_proof { ProofMode::Print }
-        else if snapshot.preview_sdr && snapshot.is_float_document { ProofMode::Sdr }
-        else { self.pending_mode.filter(|&m| m != ProofMode::Sdr || snapshot.is_float_document).unwrap_or(ProofMode::Off) }
-    }
 
     fn commit_dial(&mut self, next: SdrRendition, seq: Option<u64>, msg: AppIntent) -> Update<AppIntent> {
         self.optimistic_sdr = Some((next, seq));
@@ -89,11 +82,9 @@ impl ProofPanel {
 }
 
 impl PanelModule for ProofPanel {
-    fn panel(&self) -> Panel { Panel::Proof }
-    fn deps(&self) -> PanelDeps { PanelDeps::PROOF.union(PanelDeps::HDR).union(PanelDeps::COMMANDS) }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-        (proof_measured_height(ctx.inner_width, self.active_mode(ctx.snapshot), ctx.metrics), Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
+        (proof_measured_height(ctx.inner_width, ctx.snapshot.proof_mode, ctx.metrics), Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
@@ -101,19 +92,35 @@ impl PanelModule for ProofPanel {
         let (m, snapshot) = (ctx.theme.metrics, ctx.snapshot);
         let copy = ProofCopy::new(&snapshot.settings.localization);
         let avail_w = (body.width - PAD * 2.0).max(MIN_AVAIL_WIDTH);
-        let (mode, hdr) = (self.active_mode(snapshot), snapshot.is_float_document);
+        let (mode, hdr) = (snapshot.proof_mode, snapshot.is_float_document);
 
         let seg_r = Rect::new(body.x + PAD, body.y + PAD, avail_w, PROOF_SEGMENTED_HEIGHT);
-        let modes = [ProofMode::Off, ProofMode::Sdr, ProofMode::Print];
-        let labels = [copy.mode_off.as_ref(), "SDR", copy.mode_print.as_ref()];
-        let states = std::array::from_fn(|i| ctx.action_state(mode_button_key(modes[i]), modes[i] != ProofMode::Sdr || hdr));
-        let sel_idx = match mode { ProofMode::Off => 0, ProofMode::Sdr => 1, ProofMode::Print => 2 };
-        let seg_rects = paint_proof_mode_segmented(&mut ctx.paint, ctx.theme, seg_r, labels, sel_idx, states);
+        let mut modes = vec![ProofMode::Off];
+        let mut labels = vec![copy.mode_off.as_ref()];
+        if hdr {
+            modes.push(ProofMode::Sdr);
+            labels.push("SDR");
+        }
+        modes.push(ProofMode::Print);
+        labels.push(copy.mode_print.as_ref());
+        let states: Vec<_> = modes.iter().map(|&mode| {
+            let node = ctx.scoped_node(accesskit::NodeId(hash_key(("proof-mode", mode_button_key(mode)))));
+            ctx.interaction_for(&PanelPart::ProofMode { mode }, Some(node))
+                .with(ctk::Interaction::DISABLED, snapshot.document.document_file.busy)
+        }).collect();
+        let sel_idx = modes.iter().position(|m| *m == mode).unwrap_or(0);
+        let seg_rects = paint_proof_mode_segmented(&mut ctx.paint, ctx.theme, seg_r, &labels, sel_idx, &states);
         for (i, m_item) in modes.into_iter().enumerate() {
             ctx.record(ElementKind::Toggle, seg_rects[i], Some(labels[i]));
             ctx.record(ElementKind::TextRun, seg_rects[i], Some(labels[i]));
-            if m_item != ProofMode::Sdr || hdr {
-                ctx.push_action_hit(seg_rects[i], mode_button_key(m_item), UiAction::Invoke { command: CommandId::SoftProof });
+            if !snapshot.document.document_file.busy {
+                let node = ctx.scoped_node(accesskit::NodeId(hash_key(("proof-mode", mode_button_key(m_item)))));
+                let part = PanelPart::ProofMode { mode: m_item };
+                ctx.bind_control(seg_rects[i], part, node, CursorIcon::Pointer, crate::panel_ctx::MountedFocus::Button, None, |hit, world| {
+                    let mut b = ctk::a11y::labeled_button(format!("proof-mode-{}", mode_button_key(m_item)), labels[i], world);
+                    if m_item == mode { b.set_state_description(snapshot.settings.localization.text(layer_ui::MessageId::NATIVE_SEARCH_SELECTED).as_ref()); }
+                    (crate::targets::A11yBinding::PanelButton(hit), b)
+                });
             }
         }
 
@@ -157,7 +164,13 @@ impl PanelModule for ProofPanel {
             ProofMode::Print => {
                 let gamut_enabled = snapshot.commands.iter().find(|c| c.id == CommandId::GamutWarning).is_some_and(|c| c.enabled);
                 let (gk, gamut_st) = (hash_key((31u8, 0u64)), ctx.action_state(hash_key((31u8, 0u64)), gamut_enabled));
-                let sw_r = paint_proof_print_body(&mut ctx.paint, ctx.theme, body.x + PAD, content_y, avail_w, copy.print_profile.as_ref(), copy.gamut_warning.as_ref(), snapshot.gamut_warning, gamut_st);
+                let setup = CommandId::SoftProofSetup;
+                let profile_enabled = snapshot.commands.iter().any(|c| c.id == setup && c.enabled);
+                let profile_key = hash_key((31u8, 1u64));
+                let profile_state = ctx.action_state(profile_key, profile_enabled);
+                let (prof_r, sw_r) = paint_proof_print_body(&mut ctx.paint, ctx.theme, body.x + PAD, content_y, avail_w, copy.profile.as_ref(), snapshot.proof_profile_name.as_deref().unwrap_or(copy.profile_choice.as_ref()), profile_state, copy.gamut_warning.as_ref(), snapshot.gamut_warning, gamut_st);
+                ctx.record(ElementKind::Button, prof_r, Some(copy.profile.as_ref()));
+                bind_panel_button(ctx, prof_r, profile_key, UiAction::Invoke { command: setup }, &copy.profile, PanelButtonOptions { enabled: profile_enabled, ..Default::default() });
                 ctx.record(ElementKind::Toggle, sw_r, Some(copy.gamut_warning.as_ref()));
                 if gamut_enabled { ctx.push_action_hit(sw_r, gk, UiAction::Invoke { command: CommandId::GamutWarning }); }
             }
@@ -170,16 +183,7 @@ impl PanelModule for ProofPanel {
                 if let Some(upd) = handle_slider_group_pointer(&mut self.sliders, event, part, hit_rect, ctx) { return upd; }
                 match event.phase {
                     PointerPhase::Down => {
-                        if let Some(PanelPart::Action { key, .. }) = part {
-                            for mode in [ProofMode::Off, ProofMode::Sdr, ProofMode::Print] {
-                                if *key == mode_button_key(mode) {
-                                    self.pending_mode = Some(mode);
-                                    self.bump();
-                                    return Update::intent(AppIntent::Proof(ProofAction::Mode { mode })).with_rebuild();
-                                }
-                            }
-                        }
-                        let Some(PanelPart::ProofDial { size }) = part else { return handle_action_button_pointer(event, part); };
+                        let Some(PanelPart::ProofDial { size }) = part else { return Update::ignored(); };
                         let local = [event.pos[0] - hit_rect.x, event.pos[1] - hit_rect.y];
                         let Some(dp) = sdr_dial_hit(*size, local) else { return Update::consumed(); };
                         let initial = ctx.snapshot.map_or_else(SdrRendition::default, |s| s.sdr_rendition);
@@ -209,9 +213,6 @@ impl PanelModule for ProofPanel {
             PanelEvent::Cancel => self.cancel_interaction(),
             PanelEvent::Reconcile { snapshot, .. } => {
                 let _ = self.sliders.reconcile(snapshot.acked_action_seq);
-                if snapshot.soft_proof { self.pending_mode = Some(ProofMode::Print); }
-                else if snapshot.preview_sdr { self.pending_mode = Some(ProofMode::Sdr); }
-                else if self.pending_mode == Some(ProofMode::Sdr) && !snapshot.is_float_document { self.pending_mode = Some(ProofMode::Off); }
                 if let Some((_, Some(seq))) = self.optimistic_sdr && snapshot.acked_action_seq >= seq {
                     self.optimistic_sdr = None;
                     self.bump();
@@ -253,19 +254,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mode_segment_click_and_double_click_arc_reset_dispatch_proof_actions() {
+    fn double_click_arc_resets_the_proof_control() {
         let mut panel = ProofPanel::new();
         let (mut seq, parts, hits, nodes) = (1u64, crate::targets::ScenePartTables::new(), crate::hit::SceneHits::new(), crate::property_nodes::ScenePropertyNodes::default());
         let mut pctx = crate::panels::PanelEventCtx {
-            panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), snapshot: None,
+            panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, snapshot: None,
             hits: &hits, parts: &parts, scroll_offsets: &[], property_nodes: &nodes, scale: 1.0, next_action_seq: &mut seq,
         };
-        let ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 10.0], [400.0, 400.0], 0);
-        for mode in [ProofMode::Sdr, ProofMode::Print, ProofMode::Off] {
-            let part = PanelPart::Action { key: mode_button_key(mode), action: UiAction::Invoke { command: CommandId::SoftProof } };
-            let upd = panel.event(PanelEvent::Pointer { event: &ev, part: Some(&part), hit_rect: Rect::ZERO, ctx: &mut pctx });
-            assert!(upd.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Proof(ProofAction::Mode { mode: m })) if *m == mode)));
-        }
         let geom = ParameterDialGeometry::new(200.0).unwrap();
         let (arc_pt, dial_r, part) = (geom.arcs[0].point(0.5), Rect::new(0.0, 0.0, 200.0, 200.0), PanelPart::ProofDial { size: 200.0 });
         for (phase, ts) in [(PointerPhase::Down, 1_000_000), (PointerPhase::Up, 10_000_000)] {

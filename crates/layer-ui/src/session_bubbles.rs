@@ -305,10 +305,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         if state.chooser.is_some_and(|c| layout.get(c.id).is_none()) {
             state.chooser = None;
         }
-        let dropped_wheel = state.wheel.is_some_and(|c| layout.get(c.id).is_none());
-        if dropped_wheel {
-            state.wheel = None;
-        }
         state.scroll.retain(|(id, _)| layout.get(*id).is_some());
         let items: Vec<_> = layout.bubbles.iter().map(|b| (b.id, b.center(viewport), if hdr && b.source.kind() == BubbleKind::Color { Shape::circle(b.diameter(narrow, layout.show_sliders) * 0.5) } else { b.shape(narrow, pair, layout.show_sliders) })).collect();
         if !state.desk.matches(&items, bounds) {
@@ -316,9 +312,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let grown = self.bubble_growth();
         self.bubble_state.desk.grow(grown);
-        if dropped_wheel {
-            self.end_color_contact();
-        }
+    }
+
+    pub(super) fn commit_removed_color_bubble(&mut self) -> u32 {
+        if self.bubble_state.wheel.is_some_and(|wheel| self.state.workspace.layout.bubbles.get(wheel.id).is_none()) {
+            self.bubble_state.wheel = None;
+            self.commit_color_contact()
+        } else { 0 }
     }
 
     fn bubble_growth(&self) -> Vec<(u32, Vec<Shape>)> {
@@ -1424,7 +1424,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         match bubble.source {
             BubbleSource::Control { control: ToolbarControl::Brush { id: brush } } => sections.extend(self.ring_menu(brush)),
             BubbleSource::Control { control: ToolbarControl::Color } => {
-                sections.push(self.paint_history_items());
+                sections.push(self.color_menu_context().history_items(localization));
                 sections.push(vec![
                     options(MessageId::WORKSPACE_BUBBLE_RECENT_COLORS, o.recent, BubbleOption::Recent),
                     options(MessageId::WORKSPACE_BUBBLE_PALETTE, o.palette, BubbleOption::Palette),

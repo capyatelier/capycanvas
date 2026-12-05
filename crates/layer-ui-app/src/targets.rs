@@ -20,7 +20,13 @@ enum MountedParts {
     Header(PartTable<HeaderPart>), Workspace(PartTable<WorkspacePart>),
     Drawer(PartTable<DrawerPart>), Bubble(PartTable<BubblePart>),
     Canvas(PartTable<OverlayPart>), Popups(PartTable<OverlayPart>),
-    Panel(Panel, PartTable<PanelPart, PanelPartKey>),
+    Panel(Panel, MountedPanelParts),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct MountedPanelParts {
+    pub hits: PartTable<PanelPart, PanelPartKey>,
+    pub a11y: HashMap<NodeId, A11yBinding>,
 }
 
 macro_rules! part_slot {
@@ -75,13 +81,13 @@ impl ScenePartTables {
     part_slot!(take_canvas, put_canvas, Canvas, OverlayPart);
     part_slot!(take_popups, put_popups, Popups, OverlayPart);
 
-    pub(crate) fn take_panel(&self, m: MountId) -> PartTable<PanelPart, PanelPartKey> {
+    pub(crate) fn take_panel(&self, m: MountId) -> MountedPanelParts {
         match self.by_mount.borrow_mut().remove(&m).and_then(|arc| Arc::try_unwrap(arc).ok()) {
-            Some(MountedParts::Panel(_, mut t)) => { t.clear(); t }
-            _ => PartTable::new(),
+            Some(MountedParts::Panel(_, mut t)) => { t.hits.clear(); t.a11y.clear(); t }
+            _ => MountedPanelParts::default(),
         }
     }
-    pub(crate) fn put_panel(&self, m: MountId, p: Panel, t: PartTable<PanelPart, PanelPartKey>) {
+    pub(crate) fn put_panel(&self, m: MountId, p: Panel, t: MountedPanelParts) {
         self.by_mount.borrow_mut().insert(m, Arc::new(MountedParts::Panel(p, t)));
     }
     pub(crate) fn workspace(&self, hit: LocalHit) -> Option<WorkspacePart> {
@@ -95,7 +101,7 @@ impl ScenePartTables {
                     Some(WorkspacePart::PanelTab { group: *group, panel: *panel, index: *index, transform_id: *transform_id }),
                 DrawerPart::Body { .. } => None,
             },
-            MountedParts::Panel(_, t) => match t.resolve_hit(hit)? {
+            MountedParts::Panel(_, t) => match t.hits.resolve_hit(hit)? {
                 PanelPart::TileGrip { group, panel, tx } => {
                     Some(WorkspacePart::GroupGrip { group: *group, panel: *panel, transform_id: *tx })
                 }
@@ -120,7 +126,7 @@ impl ScenePartTables {
     pub(crate) fn with_panel<R>(&self, hit: LocalHit, f: impl FnOnce(Panel, &PanelPart) -> R) -> Option<R> {
         let map = self.by_mount.borrow();
         match map.get(&hit.mount)?.as_ref() {
-            MountedParts::Panel(p, t) => Some(f(*p, t.resolve_hit(hit)?)),
+            MountedParts::Panel(p, t) => Some(f(*p, t.hits.resolve_hit(hit)?)),
             _ => None,
         }
     }
@@ -130,6 +136,19 @@ impl ScenePartTables {
     pub(crate) fn panel_for_mount(&self, mount: MountId, hit: LocalHit) -> Option<PanelPart> {
         (hit.mount == mount).then(|| self.panel(hit).map(|(_, p)| p)).flatten()
     }
+    pub(crate) fn a11y_binding(&self, mount: MountId, node: NodeId) -> Option<A11yBinding> {
+        match self.by_mount.borrow().get(&mount)?.as_ref() {
+            MountedParts::Panel(_, parts) => parts.a11y.get(&node).cloned(),
+            _ => None,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn a11y_len(&self, mount: MountId) -> usize {
+        match self.by_mount.borrow().get(&mount).map(Arc::as_ref) {
+            Some(MountedParts::Panel(_, parts)) => parts.a11y.len(),
+            _ => 0,
+        }
+    }
     pub(crate) fn describe_hit(&self, hit: LocalHit) -> String {
         let map = self.by_mount.borrow();
         let desc = match map.get(&hit.mount).map(Arc::as_ref) {
@@ -138,7 +157,7 @@ impl ScenePartTables {
             Some(MountedParts::Drawer(t)) => t.resolve_hit(hit).map(|p| format!("{p:?}")),
             Some(MountedParts::Bubble(t)) => t.resolve_hit(hit).map(|p| format!("{p:?}")),
             Some(MountedParts::Canvas(t) | MountedParts::Popups(t)) => t.resolve_hit(hit).map(|p| format!("{p:?}")),
-            Some(MountedParts::Panel(pan, t)) => t.resolve_hit(hit).map(|p| format!("{pan:?}::{p:?}")),
+            Some(MountedParts::Panel(pan, t)) => t.hits.resolve_hit(hit).map(|p| format!("{pan:?}::{p:?}")),
             None => None,
         };
         desc.unwrap_or_else(|| format!("{hit:?}"))
@@ -150,39 +169,14 @@ pub(crate) enum LayerA11yKind { Row, Visibility, Selection, Name, RenameInput }
 
 #[derive(Clone, Debug)]
 pub(crate) enum A11yBinding {
-    PanelButton(LocalHit),
-    ContextMenu(LocalHit),
     Action(UiAction),
-    LayerBlend { layer_id: u64, anchor: Rect, document_id: Option<Arc<str>> },
+    ContextMenu(LocalHit),
+    PanelButton(LocalHit),
+    PanelTextInput(u64),
+    HdrIntensity(layer_ui::ColorEditContext),
     Layer { kind: LayerA11yKind, document_id: Option<Arc<str>>, layer_id: u64 },
     Slider { id: SliderId, numeric: NumericControl, value: f32 },
     SliderInput { id: SliderId, numeric: NumericControl, value: f32 },
-    ToolbarTile { panel: Panel, tile_id: u32 },
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct SceneA11yBindings {
-    by_mount: RefCell<HashMap<MountId, HashMap<NodeId, A11yBinding>>>,
-}
-
-impl SceneA11yBindings {
-    pub(crate) fn retain_live(&self, mounts: &MountRegistry<ComponentKey>) {
-        self.by_mount.borrow_mut().retain(|&m, _| mounts.is_live(m));
-    }
-    #[cfg(test)]
-    pub(crate) fn mount_len(&self, m: MountId) -> usize {
-        self.by_mount.borrow().get(&m).map_or(0, HashMap::len)
-    }
-    pub(crate) fn take(&self, m: MountId) -> HashMap<NodeId, A11yBinding> {
-        let mut map = self.by_mount.borrow_mut().remove(&m).unwrap_or_default();
-        map.clear(); map
-    }
-    pub(crate) fn put(&self, m: MountId, map: HashMap<NodeId, A11yBinding>) {
-        self.by_mount.borrow_mut().insert(m, map);
-    }
-    pub(crate) fn get(&self, m: MountId, node: NodeId) -> Option<A11yBinding> {
-        self.by_mount.borrow().get(&m)?.get(&node).cloned()
-    }
 }
 
 pub fn hit_test_scroll(
@@ -202,11 +196,11 @@ pub fn hit_test_scroll(
 pub fn hit_test_layer_row_scrolled(
     hits: &SceneHits, parts: &ScenePartTables, mount: MountId, pos: [f32; 2],
     scroll_offsets: &[ScrollHitOffset],
-) -> Option<(u64, Rect)> {
+) -> Option<(u64, layer_ui_kit::components::layer_row::LayerRowHitGeometry)> {
     hits.hit_test_scrolled_with(pos, scroll_offsets, |_, _, hit, rect, _| {
         (hit.mount == mount).then(|| {
             parts.with_panel(*hit, |_, part| match part {
-                PanelPart::LayerRow { id, .. } => Some((*id, rect)),
+                PanelPart::LayerRow { id, geometry, .. } => Some((*id, geometry.at_body(rect))),
                 _ => None,
             }).flatten()
         }).flatten()
@@ -253,7 +247,7 @@ pub(crate) fn tooltip_for(
         }
         HeaderPart::DrawingTab { id } => snap
             .and_then(|s| s.document.tabs.iter().find(|t| t.id == *id))
-            .map(|t| t.title.clone()),
+            .map(|t| layer_ui::DocumentTabLabel::tooltip_text(&t.title, &t.location)),
         HeaderPart::DrawingTabClose { id } => snap
             .and_then(|s| s.document.tabs.iter().find(|t| t.id == *id))
             .map(|t| format!("{} {}", loc.text(MessageId::COMMON_CLOSE), t.title)),
@@ -312,8 +306,7 @@ pub(crate) fn target_rect(state: &HostState, target: TargetQuery) -> Option<Rect
         Q::PopupMenu => state.popups.top_menu().map(|pm| pm.placed_rect(vp)),
         Q::PopupTooltip => state.popups.tooltip().map(|pm| pm.placed_rect(vp)),
         Q::LayerBlend => fp(&|pt| matches!(pt, PP::LayerBlendButton { .. })),
-        Q::LayerRenameInput => fp(&|pt| matches!(pt, PP::LayerRenameInput { .. }))
-            .or_else(|| state.panels.inline_rename_editor().map(|(_, e)| e.box_rect)),
+        Q::LayerRenameInput => fp(&|pt| matches!(pt, PP::LayerRenameInput { .. })),
         Q::SizeSlider => fp(&|pt| matches!(
             pt, PP::Slider { id: SliderId::ToolbarSize(_) | SliderId::ToolSetting("size"), .. }
         )),
@@ -326,7 +319,7 @@ pub(crate) fn target_rect(state: &HostState, target: TargetQuery) -> Option<Rect
         Q::ProofDial => fp(&|pt| matches!(pt, PP::ProofDial { .. })),
         Q::ColorWheel => h.iter().find_map(|(r, x)| match p.panel(*x) {
             Some((_, PP::ColorWheelStage { wheel_offset: o, wheel_size: s, .. })) => {
-                Some(Rect::new(r.x + o[0], r.y + o[1], s, s))
+                Some(crate::panels::color::wheel_rect(*r, o, s))
             }
             _ => None,
         }),

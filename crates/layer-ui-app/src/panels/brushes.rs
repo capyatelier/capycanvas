@@ -1,74 +1,39 @@
-use accesskit::{Node, NodeId, Role};
-use ctk::a11y::{labeled_node, set_click_enabled};
+use accesskit::{NodeId, Role};
+use ctk::a11y::{keyed_node, labeled_node, set_click_enabled};
 use ctk::{
-    Interaction, ScrollAreaKey, ScrollView, Span, Update, VirtualList, hash_key,
+    DEFAULT_DRAG_SLOP, Interaction, LocalHit, PointerPhase, PointerSource, ScrollAreaKey, ScrollView, Span, Update, VirtualList, hash_key,
     in_scroll_hit_range, place,
 };
-use ctk_scene::Rect;
+use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
-    Localizer, MessageId, Panel, PanelScrollMeasurement, ToolSetItem, ToolSetPresentation,
-    ToolSetView, UiAction, tool_set_columns,
+    BubbleAction, BubbleGrab, ContactPhase, MessageId, Panel, PanelScrollMeasurement, ToolSetItem, ToolSetPresentation, ToolSetView, UiAction,
 };
 use layer_ui_kit::CapySeparator;
 use layer_ui_kit::components::controls::{
-    BrushPreviewRowSpec, paint_brush_group_chip, paint_brush_preview_row, paint_tool_set_row_styled,
+    BrushPreviewRowSpec, ToolSetLayout, paint_brush_group_chip, paint_brush_preview_row,
+    paint_tool_set_row_styled,
 };
-use layer_ui_kit::metrics::brushes::*;
+use layer_ui_kit::metrics::brushes::{MIN_BODY_SIZE, MIN_VIEWPORT_SIZE};
 
 use crate::a11y::{BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, TOOL_GROUP_BASE};
 use crate::inventory::ElementKind;
+use crate::hit::{ComponentKey, PanelSlot};
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
-    dispatch_standard_panel_event,
+    AppIntent, PanelEvent, PanelMeasureContext, PanelModule, PanelPart,
+    dispatch_standard_panel_event, handle_scroll_view_pointer,
 };
 use crate::targets::A11yBinding;
 
-const POLICY_GROUP_CHAR_WIDTH: f32 = 8.0;
-
-pub struct BrushesPanel { pub(crate) scroll: ScrollView<AppIntent> }
+pub struct BrushesPanel { pub(crate) scroll: ScrollView, tear: ChoiceTear }
 
 impl BrushesPanel {
-    pub fn new(scroll_key: ScrollAreaKey) -> Self { Self { scroll: ScrollView::new(scroll_key) } }
-}
-
-fn estimate_group_widths(items: &[ToolSetItem], pad: f32) -> Vec<f32> {
-    items
-        .iter()
-        .map(|g| (g.label.len() as f32 * POLICY_GROUP_CHAR_WIDTH + pad).max(GROUP_CHIP_TARGET_WIDTH))
-        .collect()
-}
-
-fn measured_group_widths(ctx: &PanelContentContext<'_>, items: &[ToolSetItem]) -> Vec<f32> {
-    let m = ctx.theme.metrics;
-    let extra = m.icon.md + m.spacing.md * 2.0 + m.spacing.sm * 2.0;
-    items
-        .iter()
-        .map(|g| {
-            let tw = ctx.paint.measure_text(g.label.as_ref(), m.typography.body, None).width;
-            (tw + extra).max(m.control_height)
-        })
-        .collect()
-}
-
-fn group_cell_rect(
-    origin: Rect,
-    col_widths: &[f32],
-    row_h: f32,
-    gap: f32,
-    idx: usize,
-) -> Rect {
-    let cols = col_widths.len().max(1);
-    let col = idx % cols;
-    let row = idx / cols;
-    let x = origin.x + col_widths[..col].iter().sum::<f32>() + col as f32 * gap;
-    let y = origin.y + row as f32 * (row_h + gap);
-    Rect::new(x, y, col_widths[col], row_h)
+    pub fn new(scroll_key: ScrollAreaKey) -> Self { Self { scroll: ScrollView::new(scroll_key), tear: ChoiceTear::default() } }
+    pub(crate) fn has_extra_interaction(&self) -> bool { self.tear.is_active() }
+    pub(crate) fn is_tearing(&self) -> bool { self.tear.is_tearing() }
 }
 
 impl PanelModule for BrushesPanel {
-    fn panel(&self) -> Panel { Panel::Brushes }
-    fn deps(&self) -> PanelDeps { PanelDeps::BRUSH_TOOL_SET }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         measure_tool_set(ctx, &ctx.snapshot.brush.tool_set.presentation(Panel::Brushes, false))
@@ -81,7 +46,115 @@ impl PanelModule for BrushesPanel {
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
-        dispatch_standard_panel_event(Some(&mut self.scroll), None, event)
+        self.tear.event(&mut self.scroll, event)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ChoiceTear { press: Option<ChoicePress> }
+
+struct ChoicePress {
+    grab: BubbleGrab,
+    part_key: u64,
+    source: ComponentKey,
+    contact: PointerSource,
+    bounds: Rect,
+    origin: [f32; 2],
+    last: [f32; 2],
+    viewport: [f32; 2],
+    moved: bool,
+    scrolling: bool,
+    tearing: bool,
+}
+
+impl ChoicePress {
+    fn drag(&self, phase: ContactPhase) -> AppIntent {
+        AppIntent::Ui(UiAction::Bubble { action: BubbleAction::Drag { grab: self.grab, phase, position: self.last, viewport: self.viewport } })
+    }
+    fn same_choice(&self, part: &PanelPart) -> bool {
+        matches!(part, PanelPart::ToolChoice { grab, source, .. } if *grab == self.grab && *source == self.source && part.part_key() == self.part_key)
+    }
+}
+
+impl ChoiceTear {
+    pub(crate) fn is_active(&self) -> bool { self.press.is_some() }
+    pub(crate) fn is_tearing(&self) -> bool { self.press.as_ref().is_some_and(|press| press.tearing) }
+    pub(crate) fn event(&mut self, scroll: &mut ScrollView, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
+        match event {
+            PanelEvent::Pointer { event, part, hit_rect, ctx } => {
+                if event.phase == PointerPhase::Down {
+                    if self.press.is_some() { return Update::consumed(); }
+                    if let Some(part @ PanelPart::ToolChoice { grab, source, .. }) = part {
+                        let bounds = ctx.hits.iter_entries().filter(|(r, _, owner, _)| **owner == *source && r.contains(event.pos))
+                            .map(|(r, _, _, _)| *r).max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)));
+                        if let Some(bounds) = bounds {
+                            self.press = Some(ChoicePress { grab: *grab, part_key: part.part_key(), source: *source, contact: event.source,
+                                bounds, origin: event.pos, last: event.pos, viewport: event.viewport, moved: false, scrolling: false, tearing: false });
+                            let update = handle_scroll_view_pointer(scroll, event, Some(part), ctx);
+                            return if scroll.has_active_drag() { update } else { update.with_capture() };
+                        }
+                    }
+                }
+                let Some(mut press) = self.press.take() else {
+                    return dispatch_standard_panel_event(Some(scroll), None, PanelEvent::Pointer { event, part, hit_rect, ctx });
+                };
+                if press.contact != event.source { self.press = Some(press); return Update::consumed(); }
+                press.last = event.pos;
+                press.viewport = event.viewport;
+                let [dx, dy] = [event.pos[0] - press.origin[0], event.pos[1] - press.origin[1]];
+                press.moved |= dx.hypot(dy) >= DEFAULT_DRAG_SLOP;
+                if press.tearing {
+                    let phase = match event.phase {
+                        PointerPhase::Move => ContactPhase::Move,
+                        PointerPhase::Up => ContactPhase::Up,
+                        _ => ContactPhase::Cancel,
+                    };
+                    let update = Update::intent(press.drag(phase));
+                    if phase == ContactPhase::Move { self.press = Some(press); return update; }
+                    return update.with_release();
+                }
+                match event.phase {
+                    PointerPhase::Move => {
+                        if scroll.has_active_drag() && dy.abs() >= DEFAULT_DRAG_SLOP && dy.abs() >= dx.abs() { press.scrolling = true; }
+                        if press.scrolling {
+                            self.press = Some(press);
+                            return handle_scroll_view_pointer(scroll, event, None, ctx);
+                        }
+                        let probe = LocalHit::probe(ctx.panel_mount, press.part_key);
+                        if !ctx.parts.panel_for_mount(ctx.panel_mount, probe).is_some_and(|part| press.same_choice(&part)) {
+                            return scroll.cancel_drag().with_release();
+                        }
+                        if press.moved && !press.bounds.contains(event.pos) {
+                            let mut update = scroll.cancel_drag();
+                            press.tearing = true;
+                            update.merge(Update::intent(press.drag(ContactPhase::Down)).with_intent(press.drag(ContactPhase::Move)).with_capture());
+                            self.press = Some(press);
+                            return update;
+                        }
+                        self.press = Some(press);
+                        Update::consumed()
+                    }
+                    PointerPhase::Up => {
+                        let release = (!press.moved).then(|| part.filter(|part| press.same_choice(part))).flatten();
+                        if scroll.has_active_drag() { return handle_scroll_view_pointer(scroll, event, release, ctx); }
+                        let mut update = Update::consumed().with_release();
+                        if let Some(action) = release.and_then(PanelPart::button_action) { update.push_intent(AppIntent::Ui(action.clone())); }
+                        update
+                    }
+                    PointerPhase::Cancel | PointerPhase::Leave => scroll.cancel_drag().with_release(),
+                    PointerPhase::Down => unreachable!(),
+                }
+            }
+            PanelEvent::Cancel => {
+                let mut update = scroll.cancel_drag();
+                if let Some(press) = self.press.take() {
+                    if press.tearing { update.push_intent(press.drag(ContactPhase::Cancel)); }
+                    update = update.with_release();
+                }
+                update
+            }
+            other => dispatch_standard_panel_event(Some(scroll), None, other),
+        }
     }
 }
 
@@ -92,238 +165,152 @@ pub(crate) fn paint_tool_set_presentation(
     pres: &ToolSetPresentation<'_>,
     view: &ToolSetView,
 ) {
-    let declares_a11y = matches!(panel, Panel::Brushes | Panel::Tools);
-    if body.width < MIN_BODY_SIZE || body.height < MIN_BODY_SIZE {
-        if declares_a11y {
-            declare_tool_set(ctx, &view.groups, &view.subtools, &[], None);
-        }
-        return;
-    }
     let m = ctx.theme.metrics;
-    let inset = Span::inset(m.spacing.panel_inset, MIN_VIEWPORT_SIZE);
-    let list_vp = place(body, inset, inset);
-    let mut hits = Vec::new();
-
-    let natural = measured_group_widths(ctx, pres.groups);
-    let col_widths = tool_set_columns(list_vp.width, &natural, pres.groups_are_rows);
-    let col_count = col_widths.len().max(1);
-    let group_rows = pres.groups.len().div_ceil(col_count);
-    let group_row_h = pres.group_height;
-    let group_gap = pres.spacing;
-    let groups_block_h = if pres.groups.is_empty() {
-        0.0
-    } else {
-        group_rows as f32 * group_row_h + group_rows.saturating_sub(1) as f32 * group_gap
-    };
-    let has_divider = !pres.groups.is_empty() && !pres.subtools.is_empty();
-    let groups_h = if has_divider {
-        groups_block_h + pres.gap * 2.0 + m.spacing.separator
-    } else {
-        groups_block_h
-    };
-
-    let has_previews = pres.subtools.iter().any(|i| i.preview.is_some());
-    let sub_row_h = if has_previews { m.brush_row_height } else { pres.plain_height };
-    let list = VirtualList::new(pres.subtools.len(), sub_row_h + ROW_GAP, sub_row_h);
-
-    ctx.with_scroll(list_vp, groups_h + list.height(), |ctx, scope| {
-        let scroll_y = scope.offset_y;
-        if !col_widths.is_empty() {
-            for (idx, group) in pres.groups.iter().enumerate() {
-                let r = group_cell_rect(list_vp, &col_widths, group_row_h, group_gap, idx);
-                if !in_scroll_hit_range(r.y - scroll_y, r.height, list_vp) { continue; }
-                let node = (declares_a11y && idx < 128)
-                    .then(|| ctx.scoped_node(NodeId(TOOL_GROUP_BASE + idx as u64)));
-                paint_group_item(ctx, r, group, hash_key((1u8, idx)), node, pres.groups_are_rows, &mut hits);
-            }
-        }
-        if has_divider {
-            let sep = place(
-                list_vp,
-                Span::Fill {
-                    before: m.spacing.sm,
-                    after: m.spacing.lg - m.spacing.sm,
-                    min: SEPARATOR_MIN_WIDTH,
-                },
-                Span::start(groups_block_h + pres.gap, m.spacing.separator),
-            );
-            ctx.separator(sep, CapySeparator::Border);
-        }
-        for idx in list.rows(groups_h - scroll_y, list_vp.height) {
-            let row_r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y + groups_h);
-            let node = (declares_a11y && idx < 512)
-                .then(|| ctx.scoped_node(NodeId(BRUSH_ROW_BASE + idx as u64)));
-            paint_subtool_item(ctx, row_r, &pres.subtools[idx], hash_key((2u8, idx)), node, &mut hits);
-        }
+    let list_vp = (body.width >= MIN_BODY_SIZE && body.height >= MIN_BODY_SIZE).then(|| {
+        let inset = Span::inset(m.spacing.panel_inset, MIN_VIEWPORT_SIZE);
+        place(body, inset, inset)
     });
+    let list_node = tool_node(ctx, BRUSHES_LIST_NODE_ID);
+    if matches!(panel, Panel::Brushes | Panel::Tools) && ctx.declares_a11y() {
+        let label = ctx.snapshot.settings.localization.text(MessageId::WORKSPACE_PANEL_BRUSHES);
+        ctx.declare(None, list_node, || labeled_node(Role::List, "", label.as_ref(), list_vp));
+    }
+    let Some(list_vp) = list_vp else {
+        visit_tool_items(ctx, &view.groups, 0..0, Some(pres.groups_are_rows), list_node, |_| None);
+        visit_tool_items(ctx, &view.subtools, 0..0, None, list_node, |_| None);
+        return;
+    };
+    let layout = ToolSetLayout::compute(pres, list_vp.width, &m, |text, style| {
+        ctx.paint.measure_text(text, style, None).width
+    });
+    let list = VirtualList::new(layout.sub_count, layout.sub_stride, layout.sub_row_h);
+    ctx.with_scroll(list_vp, layout.groups_h + list.height(), |ctx, scope| {
+        let scroll_y = scope.offset_y;
+        let group_count = if layout.col_widths.is_empty() { 0 } else { pres.groups.len() };
+        visit_tool_items(ctx, &view.groups, 0..group_count, Some(pres.groups_are_rows), list_node, |idx| {
+            let r = layout.group_cell_rect(list_vp, idx);
+            in_scroll_hit_range(r.y - scroll_y, r.height, list_vp).then_some(r)
+        });
+        if layout.has_divider {
+            ctx.separator(layout.divider_rect(list_vp, &m), CapySeparator::Border);
+        }
+        let rows = list.rows(layout.groups_h - scroll_y, list_vp.height);
+        visit_tool_items(ctx, &view.subtools, rows, None, list_node, |idx| {
+            Some(list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y + layout.groups_h))
+        });
+    });
+}
 
-    if declares_a11y {
-        declare_tool_set(ctx, &view.groups, &view.subtools, &hits, Some(list_vp));
+fn tool_node(ctx: &PanelContentContext<'_>, base: NodeId) -> NodeId {
+    if ctx.panel == Panel::Brushes { ctx.scoped_node(base) }
+    else { keyed_node(base.0, (ctx.panel, ctx.panel_mount)) }
+}
+
+fn visit_tool_items(
+    ctx: &mut PanelContentContext<'_>, items: &[ToolSetItem], visible: std::ops::Range<usize>,
+    group_as_row: Option<bool>, list_node: NodeId, rect_at: impl Fn(usize) -> Option<Rect>,
+) {
+    let (base, limit, prefix, parent, key_kind) = if group_as_row.is_some() {
+        (TOOL_GROUP_BASE, 128, "tool-group", None, 1u8)
+    } else { (BRUSH_ROW_BASE, 512, "tool-subtool", Some(list_node), 2u8) };
+    let exposes = matches!(ctx.panel, Panel::Brushes | Panel::Tools);
+    let count = if exposes && ctx.declares_a11y() { items.len().min(limit) } else { 0 };
+    for idx in (0..count).chain(visible.start.max(count)..visible.end) {
+        let item = &items[idx];
+        let node = (exposes && idx < limit).then(|| tool_node(ctx, NodeId(base + idx as u64)));
+        let bounds = visible.contains(&idx).then(|| rect_at(idx)).flatten().and_then(|r| {
+            paint_item(ctx, r, item, hash_key((key_kind, idx)), node, group_as_row)
+        });
+        if idx < count {
+            let id = node.unwrap();
+            if item.enabled && (bounds.is_none() || BubbleGrab::for_choice(&item.action).is_none()) { ctx.bind_a11y(id, A11yBinding::Action(item.tap_action().clone())); }
+            let loc = &*ctx.snapshot.settings.localization;
+            ctx.declare(parent, id, || {
+                let mut btn = labeled_node(Role::Button, format!("{prefix}-{idx}"), item.label.as_ref(), bounds);
+                if item.selected { btn.set_state_description(loc.text(MessageId::NATIVE_SEARCH_SELECTED).as_ref()); }
+                set_click_enabled(&mut btn, item.enabled);
+                btn
+            });
+        }
     }
 }
 
-fn paint_group_item<'a>(
+fn paint_item(
     ctx: &mut PanelContentContext<'_>,
     r: Rect,
-    item: &'a ToolSetItem,
+    item: &ToolSetItem,
     key: u64,
     node: Option<NodeId>,
-    as_row: bool,
-    hits: &mut Vec<(&'a UiAction, Rect)>,
-) {
+    group_as_row: Option<bool>,
+) -> Option<Rect> {
     let label = item.label.as_ref();
     let state = ctx.interaction_for_action(key, node)
         .with(Interaction::SELECTED, item.selected)
         .with(Interaction::DISABLED, !item.enabled);
     let unavailable = item.enabled && item.disabled_reason.is_some();
-    let (kind, (ir, tr)) = if as_row {
-        let rects = paint_tool_set_row_styled(
-            &mut ctx.paint, ctx.theme, r, item.icon, label, state, 2, unavailable, item.changed,
-        );
-        (ElementKind::ListRow, rects)
-    } else {
-        let rects = paint_brush_group_chip(&mut ctx.paint, ctx.theme, r, item.icon, label, state);
-        (ElementKind::Button, rects)
+    let (kind, (ir, tr)) = match group_as_row {
+        Some(true) => (
+            ElementKind::ListRow,
+            paint_tool_set_row_styled(&mut ctx.paint, ctx.theme, r, item.icon, label, state, 2, unavailable, item.changed),
+        ),
+        Some(false) => (
+            ElementKind::Button,
+            paint_brush_group_chip(&mut ctx.paint, ctx.theme, r, item.icon, label, state),
+        ),
+        None => {
+            let rects = if let Some(swatch_id) = item.preview {
+                let swatch = ctx.shared.brush_swatches.get(&swatch_id).copied();
+                let stale = ctx.shared.brush_swatch_gen.get(&swatch_id).copied()
+                    != Some(ctx.snapshot.brush.toolbar_context_generation);
+                if (swatch.is_none() || stale) && !ctx.output.requested_brush_swatches.contains(&swatch_id) {
+                    ctx.output.requested_brush_swatches.push(swatch_id);
+                }
+                let l = paint_brush_preview_row(
+                    &mut ctx.paint, ctx.theme,
+                    BrushPreviewRowSpec { rect: r, icon: item.icon, label, swatch, changed: item.changed, unavailable, state },
+                );
+                (l.icon_rect, l.label_rect)
+            } else {
+                paint_tool_set_row_styled(&mut ctx.paint, ctx.theme, r, item.icon, label, state, 1, unavailable, item.changed)
+            };
+            (ElementKind::ListRow, rects)
+        }
     };
     ctx.record(kind, r, Some(label));
     ctx.record(ElementKind::Icon, ir, Some(item.icon));
     ctx.record(ElementKind::TextRun, tr, Some(label));
-    if item.enabled && let Some(b) = ctx.push_action_hit(r, key, item.tap_action().clone()) {
-        hits.push((&item.action, b));
-    }
-}
-
-fn paint_subtool_item<'a>(
-    ctx: &mut PanelContentContext<'_>,
-    r: Rect,
-    item: &'a ToolSetItem,
-    key: u64,
-    node: Option<NodeId>,
-    hits: &mut Vec<(&'a UiAction, Rect)>,
-) {
-    let label = item.label.as_ref();
-    let state = ctx.interaction_for_action(key, node)
-        .with(Interaction::SELECTED, item.selected)
-        .with(Interaction::DISABLED, !item.enabled);
-    let unavailable = item.enabled && item.disabled_reason.is_some();
-    let (ir, tr) = if let Some(swatch_id) = item.preview {
-        let swatch = ctx.shared.brush_swatches.get(&swatch_id).copied();
-        let stale = ctx.shared.brush_swatch_gen.get(&swatch_id).copied()
-            != Some(ctx.snapshot.brush.toolbar_context_generation);
-        if (swatch.is_none() || stale) && !ctx.requested_brush_swatches.contains(&swatch_id) {
-            ctx.requested_brush_swatches.push(swatch_id);
+    if item.enabled {
+        let source = match ctx.slot { PanelSlot::Group(id) => Some(ComponentKey::Group(id)), PanelSlot::Drawer(id) => Some(ComponentKey::Drawer(id)), _ => None };
+        if let (Some(grab), Some(source)) = (BubbleGrab::for_choice(&item.action), source) {
+            let part = PanelPart::ToolChoice { key, action: item.tap_action().clone(), grab, source };
+            if let Some(node) = node {
+                let (hit, bounds) = ctx.mount_control(r, part, node, CursorIcon::Pointer, crate::panel_ctx::MountedFocus::Button, None)?;
+                ctx.bind_a11y(node, A11yBinding::PanelButton(hit));
+                return Some(bounds.intersect(ctx.visible_clip()));
+            }
+            return ctx.push_part_cursor(r, CursorIcon::Pointer, part);
         }
-        let layout = paint_brush_preview_row(
-            &mut ctx.paint,
-            ctx.theme,
-            BrushPreviewRowSpec {
-                rect: r,
-                icon: item.icon,
-                label,
-                swatch,
-                changed: item.changed,
-                unavailable,
-                state,
-            },
-        );
-        (layout.icon_rect, layout.label_rect)
-    } else {
-        paint_tool_set_row_styled(
-            &mut ctx.paint, ctx.theme, r, item.icon, label, state, 1, unavailable, item.changed,
-        )
-    };
-    ctx.record(ElementKind::ListRow, r, Some(label));
-    ctx.record(ElementKind::Icon, ir, Some(item.icon));
-    ctx.record(ElementKind::TextRun, tr, Some(label));
-    if item.enabled && let Some(b) = ctx.push_action_hit(r, key, item.tap_action().clone()) {
-        hits.push((&item.action, b));
+        ctx.push_action_hit(r, key, item.tap_action().clone())
     }
+    else { ctx.paint.resolve_hit_rect(r).map(|(rect, _)| rect) }
 }
 
 pub(crate) fn measure_tool_set(
     ctx: &PanelMeasureContext<'_>, pres: &ToolSetPresentation<'_>,
 ) -> (f32, Option<PanelScrollMeasurement>) {
-    let m = ctx.metrics;
-    let pad = m.icon.md + m.spacing.md * 2.0;
-    let natural = estimate_group_widths(pres.groups, pad);
-    let cols = tool_set_columns(ctx.inner_width, &natural, pres.groups_are_rows).len().max(1);
-    let group_rows = pres.groups.len().div_ceil(cols);
-    let groups_block_h = if pres.groups.is_empty() {
-        0.0
-    } else {
-        group_rows as f32 * pres.group_height + group_rows.saturating_sub(1) as f32 * pres.spacing
-    };
-    let groups_h = if !pres.groups.is_empty() && !pres.subtools.is_empty() {
-        groups_block_h + pres.gap * 2.0 + m.spacing.separator
-    } else {
-        groups_block_h
-    };
-    let has_previews = pres.subtools.iter().any(|i| i.preview.is_some());
-    let sub_row_h = if has_previews { m.brush_row_height } else { pres.plain_height };
-    let sub_h = pres.subtools.len() as f32 * (sub_row_h + ROW_GAP);
-    let h = m.spacing.panel_inset * 2.0 + groups_h + sub_h;
+    let layout = ToolSetLayout::measure_shared(pres, ctx.inner_width, ctx.metrics);
+    let h = ctx.metrics.spacing.panel_inset * 2.0 + layout.content_height();
     (h, Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
-}
-
-pub(crate) fn tool_set_list(loc: &Localizer, bounds: Option<Rect>) -> Node {
-    labeled_node(Role::List, "", loc.text(MessageId::WORKSPACE_PANEL_BRUSHES).as_ref(), bounds)
-}
-
-pub(crate) fn declare_tool_set(
-    ctx: &mut PanelContentContext<'_>, groups: &[ToolSetItem],
-    subtools: &[ToolSetItem], hits: &[(&UiAction, Rect)], list_bounds: Option<Rect>,
-) {
-    let scoped = |ctx: &PanelContentContext<'_>, base: NodeId| {
-        if ctx.panel == Panel::Brushes {
-            ctx.scoped_node(base)
-        } else {
-            ctk::a11y::keyed_node(base.0, (ctx.panel, ctx.panel_mount))
-        }
-    };
-    let list_node = scoped(ctx, BRUSHES_LIST_NODE_ID);
-    for (idx, group) in groups.iter().take(128).enumerate() {
-        if group.enabled {
-            let id = scoped(ctx, NodeId(TOOL_GROUP_BASE + idx as u64));
-            ctx.bind_a11y(id, A11yBinding::Action(group.tap_action().clone()));
-        }
-    }
-    for (idx, item) in subtools.iter().take(512).enumerate() {
-        if item.enabled {
-            let id = scoped(ctx, NodeId(BRUSH_ROW_BASE + idx as u64));
-            ctx.bind_a11y(id, A11yBinding::Action(item.tap_action().clone()));
-        }
-    }
-    if !ctx.declares_a11y() { return; }
-    let loc = &*ctx.snapshot.settings.localization;
-    ctx.declare(None, list_node, || tool_set_list(loc, list_bounds));
-    let selected = loc.text(MessageId::NATIVE_SEARCH_SELECTED);
-    let bounds_of = |item: &ToolSetItem| hits.iter().find(|(a, _)| **a == item.action).map(|&(_, r)| r);
-    let button = |item: &ToolSetItem, author_id: String, bounds: Option<Rect>| {
-        let mut btn = labeled_node(Role::Button, author_id, item.label.as_ref(), bounds);
-        if item.selected { btn.set_state_description(selected.as_ref()); }
-        set_click_enabled(&mut btn, item.enabled);
-        btn
-    };
-    let fallback = (!ctx.a11y.bounds.is_empty()).then_some(ctx.a11y.bounds);
-    for (idx, group) in groups.iter().take(128).enumerate() {
-        let btn = button(group, format!("tool-group-{idx}"), bounds_of(group).or(fallback));
-        let id = scoped(ctx, NodeId(TOOL_GROUP_BASE + idx as u64));
-        ctx.declare(None, id, || btn);
-    }
-    for (idx, item) in subtools.iter().take(512).enumerate() {
-        let btn = button(item, format!("tool-subtool-{idx}"), bounds_of(item));
-        let id = scoped(ctx, NodeId(BRUSH_ROW_BASE + idx as u64));
-        ctx.declare(Some(list_node), id, || btn);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layer_ui::{CommandId, Panel, ToolSetItem, ToolSetView};
+    use layer_ui::{CommandId, Panel, ToolSetItem, ToolSetView, UiAction};
+    use layer_ui_kit::metrics::brushes::ROW_GAP;
 
     #[test]
-    fn brushes_measure_uses_54px_row_on_56px_stride_and_tool_set_columns() {
+    fn brushes_measure_uses_54px_row_on_56px_stride_and_shaped_tool_set_columns() {
         let make_group = |lbl: &str| ToolSetItem {
             enabled: true, disabled_reason: None, label: lbl.into(), icon: "brush",
             action: UiAction::Invoke { command: CommandId::EditBrush },
@@ -336,7 +323,7 @@ mod tests {
             selected: id == 1, preview: Some(id), changed: id == 1,
         };
         let view = ToolSetView {
-            groups: vec![make_group("Inking"), make_group("Painting"), make_group("Sketching")],
+            groups: vec![make_group("Inking"), make_group("Painting"), make_group("日本語")],
             subtools: vec![make_brush(1), make_brush(2), make_brush(3)],
             edit: None,
         };
@@ -344,8 +331,8 @@ mod tests {
         assert_eq!(layer_ui_kit::CAPY_METRICS.brush_row_height, 54.0);
         assert_eq!(layer_ui_kit::CAPY_METRICS.brush_row_height + ROW_GAP, 56.0);
         let pres = view.presentation(Panel::Brushes, false);
-        let cols = tool_set_columns(226.0, &estimate_group_widths(pres.groups, 28.0), pres.groups_are_rows);
-        assert!(!cols.is_empty());
-        assert!((cols.iter().sum::<f32>() + (cols.len() - 1) as f32 * 2.0 - 226.0).abs() <= 1.0);
+        let layout = ToolSetLayout::measure_shared(&pres, 226.0, &layer_ui_kit::CAPY_METRICS);
+        assert!(!layout.col_widths.is_empty());
+        assert!((layout.col_widths.iter().sum::<f32>() + (layout.col_widths.len() - 1) as f32 * 2.0 - 226.0).abs() <= 1.0);
     }
 }

@@ -83,7 +83,7 @@ pub fn resolve_header_geometry_with_order(
     let (fullscreen, editing, docs) = (chrome.fullscreen || snapshot.layout.fullscreen, snapshot.customization.header_editing, snapshot.document.tabs.len().max(1));
     let title = single_document_title(snapshot);
     let menus_w = strip_natural_width(
-        m.header_menu_bar_pad, m.header_menu_bar_gap, m.header_menu_bar_min_width,
+        m.header_menu_bar_pad, m.header_menu_bar_gap, size.tile(),
         ApplicationMenu::ALL.iter().map(|am| header_menu_item_width(am.localized_label(loc).as_ref(), m)),
     );
     let sw = &snapshot.layout.workspace_switcher;
@@ -120,12 +120,12 @@ pub fn ease_out_cubic(t: f32) -> f32 {
 
 pub fn header_menu_item_width(label: &str, m: &CapyMetrics) -> f32 {
     let w = measure_text_style(label, m.typography.label, None, Some(1))[0];
-    (w + m.header_menu_item_pad).max(m.header_menu_item_min_width)
+    (w + m.header_menu_item_pad).ceil()
 }
 
 pub fn header_workspace_item_width(name: &str, m: &CapyMetrics) -> f32 {
     let w = measure_text_style(name, m.typography.label, None, Some(1))[0];
-    (w + m.header_menu_item_pad).min(WORKSPACE_ITEM_MAX_WIDTH)
+    (w + m.header_menu_item_pad).ceil().min(WORKSPACE_ITEM_MAX_WIDTH)
 }
 
 pub fn header_workspace_switcher_width(widths: impl IntoIterator<Item = f32>, has_options: bool, m: &CapyMetrics) -> f32 {
@@ -138,7 +138,7 @@ pub fn header_workspace_switcher_width(widths: impl IntoIterator<Item = f32>, ha
 pub fn header_single_title_width(title: &str, m: &CapyMetrics) -> f32 {
     let style = TypeStyle { weight: 600.0, ..m.typography.body };
     let w = measure_text_style(title, style, None, Some(1))[0];
-    (w + m.header_title_pad).clamp(m.header_title_min_width, m.header_title_max_width)
+    (w + m.header_title_pad).ceil()
 }
 
 pub fn header_clock_measured_width(text: &str, m: &CapyMetrics) -> f32 {
@@ -150,7 +150,7 @@ const DISABLED_TOOL_ALPHA: f32 = 0.45;
 const DISABLED_BAR_ALPHA: f32 = 0.30;
 const CAPTION_ALPHA: f32 = 0.80;
 const TAB_CLOSE_SIZE: f32 = 24.0;
-const TAB_CLOSE_ICON_SIZE: f32 = 12.0;
+const TAB_CLOSE_ICON_SIZE: f32 = 16.0;
 const TAB_DIVIDER_HEIGHT_RATIO: f32 = 0.80;
 const CANVAS_BAR_HEIGHT: f32 = 36.0;
 const CANVAS_BAR_CLEARANCE: f32 = 5.0;
@@ -683,7 +683,7 @@ pub fn paint_document_tabs<T, O>(
     if spec.tabs.len() <= 1 {
         let single_title = format_single_document_title(spec.tabs.first(), spec.fallback_title);
         let style = TypeStyle { weight: 600.0, ..m.typography.body };
-        let pad = m.spacing.xl;
+        let pad = m.header_title_pad * 0.5;
         let tw = (rect.width - pad * 2.0).max(16.0);
         let th = style.line_height;
         ctx.declare(Rect::new(rect.x + pad, rect.y + (rect.height - th) * 0.5, tw, th))
@@ -791,13 +791,8 @@ pub fn paint_document_tabs<T, O>(
                 }
                 el.focus_ring(close_ring).finish();
             }
-            let icon_tint = if close_state.is_hovered() || close_state.is_pressed() {
-                c.text
-            } else {
-                c.secondary_text
-            };
             ctx.declare(cr)
-                .icon(m.icons.window_close, icon_tint, Some(TAB_CLOSE_ICON_SIZE))
+                .icon(m.icons.window_close, c.text, Some(TAB_CLOSE_ICON_SIZE))
                 .finish();
         }
     };
@@ -1502,6 +1497,39 @@ mod tests {
     }
 
     #[test]
+    fn native_header_natural_text_width_rounds_full_label_and_centers_title_in_both_themes() {
+        let tabs = [layer_ui::DocumentTab { id: "9".into(), title: "A long illustrative drawing — 空を描く".into(),
+            active: true, modified: true, location: String::new(), width: 1234, height: 5678 }];
+        let caption = format_single_document_title(tabs.first(), "Untitled");
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let m = &theme.metrics;
+            for label in ["F", "File", "編集", "Extra long workspace label"] {
+                let natural = (measure_text_style(label, m.typography.label, None, Some(1))[0]
+                    + m.header_menu_item_pad).ceil();
+                assert_eq!(header_menu_item_width(label, m), natural);
+                assert_eq!(header_workspace_item_width(label, m), natural.min(WORKSPACE_ITEM_MAX_WIDTH));
+            }
+            let style = TypeStyle { weight: 600.0, ..m.typography.body };
+            let width = header_single_title_width(&caption, m);
+            let text_w = measure_text_style(&caption, style, None, Some(1))[0].ceil();
+            assert_eq!(width, text_w + 16.0);
+            assert!(width > 280.0, "the shared header allocator, not an intrinsic width clamp, handles long titles");
+            let rect = Rect::new(100.0, 6.0, width, HeaderSize::Small.tile());
+            let cmds = capture_cmds([1200.0, 600.0], |ctx| {
+                paint_document_tabs(ctx, &theme, &DocumentTabsSpec { rect, tabs: &tabs, compact: false, fallback_title: "Untitled", drag: None },
+                    |_, _, _, _| (Interaction::default(), Interaction::default()));
+            });
+            let run = cmds.iter().find_map(|command| match command {
+                DrawCmd::TextRun(run) if run.text.as_ref() == caption.as_str() => Some(run),
+                _ => None,
+            }).unwrap();
+            assert_eq!(run.rect.width, text_w);
+            assert_eq!(run.rect.x, rect.x + 8.0);
+            assert_eq!(run.rect.y + run.rect.height * 0.5, rect.y + rect.height * 0.5);
+        }
+    }
+
+    #[test]
     fn workspace_switcher_nat_width_includes_options_and_scroller_cap_once() {
         let m = &CAPY_METRICS;
         let pad = m.spacing.pad_compact * 2.0;
@@ -1517,7 +1545,7 @@ mod tests {
     fn document_tabs_paint_single_weight600_and_multi_with_idle_dividers_close_and_drag_offset() {
         let theme = CapyTheme::dark_default();
         let rect = Rect::new(100.0, 6.0, 600.0, 36.0);
-        let single_tab = [layer_ui::DocumentTab { id: "1".into(), title: "Sketch".into(), active: true, modified: true, width: 1920, height: 1080 }];
+        let single_tab = [layer_ui::DocumentTab { id: "1".into(), title: "Sketch".into(), active: true, modified: true, location: String::new(), width: 1920, height: 1080 }];
         let single_cmds = capture_cmds([1000.0, 600.0], |ctx| {
             paint_document_tabs(
                 ctx,
@@ -1532,9 +1560,9 @@ mod tests {
         )));
 
         let multi = [
-            layer_ui::DocumentTab { id: "1".into(), title: "One".into(), active: true, modified: false, width: 800, height: 600 },
-            layer_ui::DocumentTab { id: "2".into(), title: "Two".into(), active: false, modified: false, width: 800, height: 600 },
-            layer_ui::DocumentTab { id: "3".into(), title: "Three".into(), active: false, modified: true, width: 800, height: 600 },
+            layer_ui::DocumentTab { id: "1".into(), title: "One".into(), active: true, modified: false, location: String::new(), width: 800, height: 600 },
+            layer_ui::DocumentTab { id: "2".into(), title: "Two".into(), active: false, modified: false, location: String::new(), width: 800, height: 600 },
+            layer_ui::DocumentTab { id: "3".into(), title: "Three".into(), active: false, modified: true, location: String::new(), width: 800, height: 600 },
         ];
         let mut close_count = 0usize;
         let multi_cmds = capture_cmds([1000.0, 600.0], |ctx| {
@@ -1551,6 +1579,9 @@ mod tests {
             );
         });
         assert_eq!(close_count, 3);
+        assert_eq!(multi_cmds.iter().filter(|command| matches!(command,
+            DrawCmd::Icon { icon, rect, tint, .. } if icon.as_str() == theme.metrics.icons.window_close
+                && rect.width == 16.0 && rect.height == 16.0 && *tint == theme.palette.text.0)).count(), 3);
         let dividers = multi_cmds.iter().filter(|c| matches!(
             c,
             DrawCmd::QuadSdf { rect: r, .. } if (r.width - 1.0).abs() < 0.01 && (r.height - 36.0 * 0.8).abs() < 0.5
@@ -1616,6 +1647,12 @@ mod tests {
                 icon: None, icon_only: false, separated: true, accent: true, checked: None, enabled: true,
             },
         ];
+        with_shared_measurer(|measurer| { measurer.fonts().wait_until_ready(); measurer.sync_fonts(); });
+        let mut label = items[1];
+        label.label = "iiiiiiiiii";
+        let narrow = measure_canvas_action_bar(&theme, None, &[label]);
+        label.label = "WWWWWWWWWW";
+        assert!(measure_canvas_action_bar(&theme, None, &[label])[0] > narrow[0]);
         let size = measure_canvas_action_bar(&theme, Some("Transform"), &items);
         assert_eq!(size[1], 36.0);
         assert!(size[0] > 100.0);

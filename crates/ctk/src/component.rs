@@ -1354,7 +1354,7 @@ struct ThumbDragState {
 }
 
 #[derive(Clone, Debug)]
-struct ScrollDragState<Msg> {
+struct ScrollDragState {
     scroll_id: ScrollId,
     transform_id: Option<TransformId>,
     max_scroll_y: f32,
@@ -1364,23 +1364,22 @@ struct ScrollDragState<Msg> {
     last_ns: u64,
     velocity_y: f32,
     moved: bool,
-    pending_tap_msg: Option<Msg>,
 }
 
 #[derive(Clone, Debug)]
-pub struct ScrollView<Msg> {
+pub struct ScrollView {
     key: ScrollAreaKey,
     offset_y: f32,
     built_offset_y: f32,
     rebuild_threshold: f32,
-    drag: Option<ScrollDragState<Msg>>,
+    drag: Option<ScrollDragState>,
     thumb_drag: Option<ThumbDragState>,
     revision: u64,
 }
 
-pub type ScrollController<Msg> = ScrollView<Msg>;
+pub type ScrollController = ScrollView;
 
-impl<Msg> ScrollView<Msg> {
+impl ScrollView {
     pub fn new(key: ScrollAreaKey) -> Self {
         Self {
             key, offset_y: 0.0, built_offset_y: 0.0,
@@ -1416,7 +1415,7 @@ impl<Msg> ScrollView<Msg> {
         self.on_built(binding.scroll_id, binding.transform_id, binding.max_scroll_y);
     }
 
-    pub fn handle_scrollbar_pointer(
+    pub fn handle_scrollbar_pointer<Msg>(
         &mut self,
         event: &PointerEvent,
         viewport: Rect,
@@ -1494,26 +1493,21 @@ impl<Msg> ScrollView<Msg> {
         }
     }
 
-    pub fn handle_pointer(
+    pub fn handle_pointer<Msg>(
         &mut self,
         event: &PointerEvent,
         area: Option<(ScrollId, TransformId, f32)>,
-        tap_msg: Option<Msg>,
+        released_action: Option<Msg>,
     ) -> Update<Msg> {
         match event.phase {
-            PointerPhase::Down => match (area, tap_msg) {
-                (Some((scroll_id, transform_id, max_scroll_y)), msg)
-                    if allows_drag_scroll(event.source) && (msg.is_none() || max_scroll_y > 0.5) =>
-                {
-                    self.begin_drag(
-                        scroll_id, Some(transform_id), max_scroll_y, event.pos, event.now_ns, msg,
-                    )
+            PointerPhase::Down => match area {
+                Some((sid, tx, max)) if allows_drag_scroll(event.source) && max > 0.0 => {
+                    self.begin_drag(sid, Some(tx), max, event.pos, event.now_ns)
                 }
-                (_, Some(msg)) => Update::intent(msg),
                 _ => Update::ignored(),
             },
             PointerPhase::Move => self.move_drag(event.pos, event.now_ns),
-            PointerPhase::Up => self.end_drag(event.now_ns),
+            PointerPhase::Up => self.end_drag(event.now_ns, released_action),
             PointerPhase::Cancel | PointerPhase::Leave => self.cancel_drag(),
         }
     }
@@ -1528,7 +1522,7 @@ impl<Msg> ScrollView<Msg> {
         }
     }
 
-    pub fn apply_offset(
+    pub fn apply_offset<Msg>(
         &mut self,
         offset_y: f32,
         max_scroll_y: f32,
@@ -1544,7 +1538,7 @@ impl<Msg> ScrollView<Msg> {
         resp.rebuild |= needs_rebuild;
     }
 
-    pub fn maybe_start_fling(
+    pub fn maybe_start_fling<Msg>(
         &self,
         scroll_id: ScrollId,
         transform_id: Option<TransformId>,
@@ -1569,7 +1563,7 @@ impl<Msg> ScrollView<Msg> {
         }
     }
 
-    pub fn handle_wheel(
+    pub fn handle_wheel<Msg>(
         &mut self,
         delta_y: f32,
         max_scroll_y: f32,
@@ -1580,14 +1574,13 @@ impl<Msg> ScrollView<Msg> {
         resp
     }
 
-    pub(crate) fn begin_drag(
+    pub(crate) fn begin_drag<Msg>(
         &mut self,
         scroll_id: ScrollId,
         transform_id: Option<TransformId>,
         max_scroll_y: f32,
         pos: [f32; 2],
         now_ns: u64,
-        pending_tap_msg: Option<Msg>,
     ) -> Update<Msg> {
         self.drag = Some(ScrollDragState {
             scroll_id,
@@ -1599,12 +1592,11 @@ impl<Msg> ScrollView<Msg> {
             last_ns: now_ns,
             velocity_y: 0.0,
             moved: false,
-            pending_tap_msg,
         });
         Update::consumed().with_scroll_capture(self.key)
     }
 
-    pub(crate) fn move_drag(&mut self, pos: [f32; 2], now_ns: u64) -> Update<Msg> {
+    pub(crate) fn move_drag<Msg>(&mut self, pos: [f32; 2], now_ns: u64) -> Update<Msg> {
         let mut resp = Update::ignored();
         let Some(drag) = self.drag.as_mut() else { return resp };
         resp.consumed = true;
@@ -1622,7 +1614,7 @@ impl<Msg> ScrollView<Msg> {
         resp
     }
 
-    pub(crate) fn end_drag(&mut self, now_ns: u64) -> Update<Msg> {
+    pub(crate) fn end_drag<Msg>(&mut self, now_ns: u64, released_action: Option<Msg>) -> Update<Msg> {
         if let Some(td) = self.thumb_drag.take() {
             self.revision = self.revision.wrapping_add(1);
             return Update::consumed()
@@ -1635,7 +1627,7 @@ impl<Msg> ScrollView<Msg> {
             .with_release()
             .with_clear_override_opt(drag.transform_id);
         if !drag.moved {
-            if let Some(msg) = drag.pending_tap_msg {
+            if let Some(msg) = released_action {
                 resp.push_intent(msg);
                 resp.rebuild = true;
             }
@@ -1654,7 +1646,7 @@ impl<Msg> ScrollView<Msg> {
         resp
     }
 
-    pub fn cancel_drag(&mut self) -> Update<Msg> {
+    pub fn cancel_drag<Msg>(&mut self) -> Update<Msg> {
         if let Some(td) = self.thumb_drag.take() {
             return Update::consumed()
                 .with_release()
@@ -1668,8 +1660,8 @@ impl<Msg> ScrollView<Msg> {
     }
 }
 
-pub fn controls_revision<Id: Eq + Hash, Meta, Msg>(
-    extra: u64, sliders: Option<&SliderGroup<Id, Meta>>, scroll: Option<&ScrollView<Msg>>,
+pub fn controls_revision<Id: Eq + Hash, Meta>(
+    extra: u64, sliders: Option<&SliderGroup<Id, Meta>>, scroll: Option<&ScrollView>,
 ) -> u64 {
     extra
         .wrapping_add(sliders.map_or(0, SliderGroup::revision).wrapping_mul(31))

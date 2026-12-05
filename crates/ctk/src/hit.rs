@@ -1,5 +1,5 @@
 use ctk_scene::{
-    CursorIcon, HitArc, HitRegionBuilder, HitTestRegions, NodeId, Radii, Rect, ScrollId, ScrollOffset,
+    CursorIcon, HitMask, HitRegionBuilder, HitTestRegions, NodeId, Radii, Rect, ScrollId, ScrollOffset,
     ShapeKind,
 };
 
@@ -84,7 +84,7 @@ pub(crate) struct HitEntry<T> {
     pub(crate) rect: Rect,
     pub(crate) shape: ShapeKind,
     pub(crate) radii: Radii,
-    pub(crate) arc: Option<HitArc>,
+    pub(crate) mask: Option<HitMask>,
     pub(crate) cursor: CursorIcon,
     pub(crate) opaque: bool,
     pub(crate) scroll_id: Option<ScrollId>,
@@ -203,9 +203,9 @@ impl<T> HitRegistry<T> {
         self.push_entry(rect, shape, radii, cursor, opaque, scroll_id, false, target)
     }
 
-    pub fn push_arc(&mut self, rect: Rect, arc: HitArc, cursor: CursorIcon, scroll_id: Option<ScrollId>, target: T) -> NodeId {
+    pub fn push_masked(&mut self, rect: Rect, mask: HitMask, cursor: CursorIcon, scroll_id: Option<ScrollId>, target: T) -> NodeId {
         let id = self.push_shaped(rect, ShapeKind::Circle, Radii::ZERO, cursor, true, scroll_id, target);
-        self.regions.set_arc(id, arc);
+        self.regions.set_mask(id, mask);
         id
     }
 
@@ -255,7 +255,7 @@ impl<T> HitRegistry<T> {
                 rect: r.rect,
                 shape: r.shape,
                 radii: r.radii,
-                arc: r.arc,
+                mask: r.mask,
                 cursor,
                 opaque: r.opaque,
                 scroll_id: r.scroll_id,
@@ -496,7 +496,7 @@ impl<T, O> OwnedHits<T, O> {
                 entry.scroll_viewport,
                 routed,
             );
-            if let Some(arc) = entry.arc { self.inner.regions.set_arc(id, arc); }
+            if let Some(mask) = entry.mask { self.inner.regions.set_mask(id, mask); }
         }
     }
 

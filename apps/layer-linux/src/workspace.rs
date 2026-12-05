@@ -1093,6 +1093,10 @@ impl Drop for Workspace {
 }
 
 impl Workspace {
+    pub(crate) fn palette_command(self: &Rc<Self>, command: layer_ui::PaletteCommand) {
+        self.palette_panel.menu_command(command);
+    }
+
     pub(crate) fn recovery(&self) -> Rc<crate::recovery::Recovery> { self.recovery.borrow().clone() }
     pub(crate) fn localization(&self) -> std::sync::Arc<layer_ui::Localizer> { self.localization.borrow().clone() }
 

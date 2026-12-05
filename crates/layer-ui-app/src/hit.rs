@@ -62,6 +62,7 @@ pub enum TargetQuery {
 pub enum PanelSlot {
     Group(u32),
     Drawer(DrawerId),
+    Bubble(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

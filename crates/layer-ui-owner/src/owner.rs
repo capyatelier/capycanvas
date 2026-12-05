@@ -587,7 +587,7 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
             let old = &previous.document.document_file;
             let file = &state.document_file;
             old.title() == file.title() && old.recovered == file.recovered
-                && old.location.is_none() == file.location.is_none() && old.unsaved_name.is_none() == file.unsaved_name.is_none()
+                && old.location == file.location && old.unsaved_name == file.unsaved_name
                 && Arc::ptr_eq(&previous.settings.localization, &snap.settings.localization)
         });
         let same_new_command = previous.is_some_and(|previous| {
@@ -610,6 +610,7 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
             tabs.push(layer_ui::DocumentTab {
                 id: id.to_string(), active: id == selected,
                 title: if self.order().len() == 1 { tab.title.clone() } else { label.title.clone() },
+                location: label.location.clone(),
                 modified: label.modified, width: tab.width, height: tab.height,
             });
             Some(label)
@@ -1267,7 +1268,7 @@ impl OwnerRuntime {
 
     fn focus_canvas_if_needed(&self) {
         if self.non_canvas_focus.swap(false, Ordering::AcqRel) {
-            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::FocusCanvas, Delivery::BeforeRender));
+            let _ = self.ui_tx.send(UiMsg::ContentFocus);
         }
     }
 
@@ -4397,7 +4398,7 @@ mod tests {
             title: "heavy-4k".into(),
             width: 3840,
             height: 2160,
-            active: true, modified: false,
+            active: true, modified: false, location: String::new(),
         };
         assert_eq!(
             format_window_title(std::slice::from_ref(&tab), false, "Capy Canvas"),
@@ -5568,6 +5569,7 @@ mod tests {
         store.sync_snapshot(&active, &mut snap, None);
         let dirty = snap.document.tabs.iter().find(|tab| tab.id == "1").unwrap();
         assert!(!dirty.active && dirty.modified);
+        assert_eq!(dirty.location, format!("file://{}", missing_path.display()));
         let dirty_caption = format!("• {}", dirty.title);
         let selector = snap.drawing_selector_menu.as_ref().unwrap();
         assert!(selector.sections.iter().flatten().any(|row| row.label == dirty_caption
@@ -5714,6 +5716,7 @@ mod tests {
         store.sync_snapshot(&active, &mut saved, Some(&previous_tabs));
         let saved_tab = saved.document.tabs.iter().find(|tab| tab.id == "1").unwrap();
         assert!(!saved_tab.modified);
+        assert_eq!(saved_tab.location, format!("file://{}", valid_path.display()));
         let saved_caption = saved_tab.title.clone();
         assert!(saved.drawing_selector_menu.as_ref().unwrap().sections.iter().flatten().any(|row|
             row.label == saved_caption && matches!(&row.action, Some(UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id: 1, close: false } }))));

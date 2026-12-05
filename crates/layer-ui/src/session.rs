@@ -853,25 +853,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_feedback_config();
         self.changed(regions::SETTINGS, false)
     }
-    fn color_slot_menu(&self, slot: ColorSlot) -> Result<ContextMenu, String> {
-        if !matches!(slot, ColorSlot::Foreground | ColorSlot::Background) {
-            return Err(self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string());
-        }
-        let copy = crate::native_copy::ColorCopy::new(self.localization());
-        let mut swap = ContextMenuItem::command(copy.swap.to_string(), UiAction::Color { action: ColorAction::Swap });
-        swap.icon = Some("layer-color-swap-symbolic".into());
-        Ok(ContextMenu { title: copy.controls.to_string(), sections: vec![vec![
-            ContextMenuItem::command(copy.edit_menu.to_string(), UiAction::ColorSlotMenu { slot, library: false }),
-            ContextMenuItem::command(copy.palettes.to_string(), UiAction::ColorSlotMenu { slot, library: true }),
-            swap,
-        ]] })
-    }
-
     pub fn context_menu(&self, target: ContextTarget) -> Result<ContextMenu, String> {
         let mut menu = match target {
             ContextTarget::ToolVariants { anchor } => self.tool_variants_menu(anchor),
-            ContextTarget::ColorSlot { slot } => self.color_slot_menu(slot),
-            ContextTarget::ColorWheel => self.color_wheel_menu(),
+            ContextTarget::ColorSlot { .. } | ContextTarget::ColorWheel => self.color_menu_context().menu(target, self.localization()),
             ContextTarget::Bubble { id } => self.bubble_menu(id),
             ContextTarget::BubblePalettes { id } => self.bubble_palette_menu(id),
             ContextTarget::ZenMode => self.state.workspace.layout.header.capy_context_menu(self.state.workspace.zen_mode, self.localization()),
@@ -3566,8 +3551,41 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 (0, false)
             }
+            UiAction::GradientColorMenu { target } => {
+                self.require_idle()?;
+                if let Some(color) = self.gradient_color_target(&target) {
+                    self.request(HostRequestKind::GradientColor { target, color })?;
+                }
+                (HOST, false)
+            }
+            UiAction::GradientColorValue { target, color } => {
+                if self.gradient_color_target(&target).is_some() {
+                    let position = target.original.stops[target.index].position;
+                    return self.dispatch(UiAction::Effect { action: EffectAction::Gradient {
+                        target: target.destination, edit: GradientEdit::Stop { index: Some(target.index), position, color: Some(color), remove: false },
+                    } });
+                }
+                (0, false)
+            }
+            UiAction::PaletteCommand { command, .. } => {
+                match command {
+                    PaletteCommand::Library { action } => return self.dispatch(UiAction::Color { action: ColorAction::Library { action } }),
+                    PaletteCommand::RenameColor { id } => {
+                        if self.state.color_library.active_palette().swatches.iter().any(|s| s.id == id) {
+                            return self.dispatch(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Use { id } } });
+                        }
+                        (0, false)
+                    }
+                    command => {
+                        if self.state.color_library.command_enabled(&command, self.localization()) {
+                            self.request(HostRequestKind::PaletteCommand { command })?;
+                            (HOST, false)
+                        } else { (0, false) }
+                    }
+                }
+            }
             UiAction::ColorSlotMenu { slot, library } => {
-                self.color_slot_menu(slot)?;
+                slot.validate_menu(self.localization())?;
                 if library {
                     let color = self.dispatch(UiAction::Color { action: ColorAction::Select { slot } })?;
                     let mut change = self.reveal_panel(Panel::Palettes)?;
@@ -4220,6 +4238,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 action: ColorAction::Library { action },
             } => {
                 let mut affected = BRUSH;
+                let swatch_count = self.state.color_library.active_palette().swatches.len();
                 let action = self.state.color_library.prepare_creation(action, self.localization())?;
                 if let Some(color) = self.state.color_library.apply(action)? {
                     if self.selection_masks.target().is_some() {
@@ -4231,6 +4250,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                             self.state.colors.preview(self.state.colors.definition());
                         self.apply_brush()?;
                     }
+                }
+                if self.state.color_library.active_palette().swatches.len() != swatch_count {
+                    affected |= LAYOUT;
                 }
                 (affected, false)
             }
@@ -4250,7 +4272,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(self.changed(BRUSH | DOCUMENT, true));
                 }
                 let hdr = self.engine.document().composition().color.depth.is_float();
-                if matches!(action, ColorAction::HdrIntensity { .. } | ColorAction::SetSlotIntensity { .. }) && !hdr {
+                if matches!(action, ColorAction::HdrIntensity { .. } | ColorAction::StepHdrIntensity { .. } | ColorAction::SetSlotIntensity { .. }) && !hdr {
                     return Err("HDR intensity requires an HDR drawing".into());
                 }
                 self.state.colors.set_document_depth(self.engine.document().composition().color.depth)?;
@@ -6524,6 +6546,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.requests.push(HostRequest { id, kind });
         self.host_requests_changed = true;
     }
+    fn gradient_color_target(&self, target: &crate::GradientColorTarget) -> Option<layer_core::color::RgbColor> {
+        if self.state.document_file.epoch != target.document_epoch { return None; }
+        let control = match &target.destination {
+            GradientDestination::Tool { .. } => self.state.tool_extra.iter().find_map(|option| match option {
+                ToolOption::Gradient(control) if control.gradient.as_ref().is_some_and(|c| c.destination == target.destination) => Some(control.as_ref()),
+                _ => None,
+            }),
+            GradientDestination::Effect { layer, key, .. } => {
+                let view = &self.state.layer_properties;
+                if view.layer != Some(*layer) || !view.enabled { return None; }
+                view.controls.iter().find(|c| c.key == *key)
+            }
+        }?;
+        let controls = control.gradient.as_ref()?;
+        if control.disabled || controls.destination != target.destination || controls.selected != target.index { return None; }
+        let layer_core::EffectValue::Gradient(gradient) = &control.value else { return None };
+        if *gradient != target.original { return None; }
+        gradient.stops.get(target.index).map(|stop| stop.color)
+    }
+
     fn property_color_target(&self, target: &crate::PropertyColorTarget) -> Option<(layer_core::color::RgbColor, bool)> {
         let view = &self.state.layer_properties;
         if self.state.document_file.epoch != target.document_epoch || view.epoch != target.property_epoch
@@ -7018,6 +7060,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let geometry_requested = regions & regions::CANVAS_BAR_GEOMETRY != 0;
         self.state.phone.swapped = self.state.settings.phone_swap_sides;
         let mut regions = regions & !regions::CANVAS_BAR_GEOMETRY;
+        if regions & (regions::LAYOUT | regions::BUBBLES) != 0 { regions |= self.commit_removed_color_bubble(); }
         let menu = if self.state.phone.menu { self.phone_menu() } else { None };
         if self.state.phone.menu_navigation.retain(menu.as_ref()) { regions |= regions::LAYOUT | regions::CUSTOMIZATION; }
         regions |= if std::mem::take(&mut self.host_requests_changed) { regions::HOST } else { 0 };
@@ -7659,6 +7702,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.tabs = vec![DocumentTab {
             id: doc.artwork.id.to_string(),
             title: self.state.document_file.title().into(),
+            location: crate::DocumentTabLabel::location_for(&self.state.document_file, self.localization()),
             active: true,
             modified: self.state.document_file.modified,
             width: doc.composition().size[0],

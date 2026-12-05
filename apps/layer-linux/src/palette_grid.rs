@@ -59,21 +59,21 @@ mod imp {
         }
         fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
             let minimum = (layer_ui::PANEL_MIN_WIDTH - 2. * layer_ui::PANEL_CONTENT_INSET) as i32;
-            let (columns, pitch) = cells(if for_size < 0 { minimum } else { for_size });
+            let grid = layer_ui::PaletteGridLayout::new(if for_size < 0 { minimum } else { for_size });
             let size = if orientation == gtk::Orientation::Horizontal {
                 minimum
             } else {
                 let rows = if self.history_rows.get() > 0 {
-                    self.history_rows.get()
+                    self.history_rows.get() as usize
                 } else {
-                    ((self.children.borrow().len() as i32 + columns - 1) / columns).max(1)
+                    grid.rows_for_cells(self.children.borrow().len())
                 };
-                rows * pitch - GAP
+                grid.height_for_rows(rows)
             };
             (
                 if orientation == gtk::Orientation::Horizontal { 0 }
                 else if self.history_rows.get() > 0 {
-                    pitch - GAP
+                    grid.height_for_rows(1)
                 } else {
                     size
                 },

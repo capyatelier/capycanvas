@@ -518,7 +518,7 @@ impl ColorEditor {
     fn apply_action(&mut self, action: ColorEditorAction) -> Result<(), ColorEditorError> {
         match action {
             ColorEditorAction::Wheel { action } => match action {
-                ColorAction::PickWheel { .. } | ColorAction::Shape { .. } | ColorAction::HdrIntensity { .. } => self.picker.apply(action),
+                ColorAction::PickWheel { .. } | ColorAction::Shape { .. } | ColorAction::HdrIntensity { .. } | ColorAction::StepHdrIntensity { .. } => self.picker.apply(action),
                 _ => Err("Unsupported color editor action".into()),
             },
             ColorEditorAction::Value { row, index, text } => {

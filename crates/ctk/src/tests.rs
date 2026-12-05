@@ -216,7 +216,7 @@ fn update_merge_keeps_every_effect_in_emission_order() {
 #[test]
 fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
     let area = ScrollAreaKey(42);
-    let mut scroll: ScrollController<&str> = ScrollController::new(area);
+    let mut scroll = ScrollController::new(area);
     let mut transforms = TransformTree::new();
     let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
     let mut scrolls = ScrollTree::new();
@@ -227,25 +227,25 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
         transform: tx,
     });
 
-    let down = scroll.begin_drag(sid, Some(tx), 400.0, [50.0, 100.0], 1_000_000, Some("tap"));
+    let down = scroll.begin_drag::<()>(sid, Some(tx), 400.0, [50.0, 100.0], 1_000_000);
     assert!(down.consumed);
-    let small = scroll.move_drag([50.0, 98.0], 5_000_000);
+    let small = scroll.move_drag::<()>([50.0, 98.0], 5_000_000);
     assert!(small.effects_vec().is_empty());
-    let up = scroll.end_drag(10_000_000);
+    let up = scroll.end_drag(10_000_000, Some("tap"));
     assert_eq!(up.intents_vec(), vec!["tap"]);
     assert!(!up.effects_iter().any(|e| matches!(e, Effect::StartFling(_))));
 
-    let _ = scroll.begin_drag(sid, Some(tx), 400.0, [50.0, 200.0], 20_000_000, Some("tap"));
-    let mv = scroll.move_drag([50.0, 140.0], 36_000_000);
+    let _ = scroll.begin_drag::<()>(sid, Some(tx), 400.0, [50.0, 200.0], 20_000_000);
+    let mv = scroll.move_drag::<()>([50.0, 140.0], 36_000_000);
     assert_eq!(mv.effects_vec(), vec![Effect::ScrollTo(area, 60.0), Effect::OverrideTransform(tx, [0.0, -60.0])]);
-    let up_fling = scroll.end_drag(40_000_000);
+    let up_fling = scroll.end_drag(40_000_000, Some("tap"));
     assert!(up_fling.intents_vec().is_empty());
     let Some(Effect::StartFling(fling)) = up_fling.effects_iter().last().copied() else { panic!("scroll fling") };
     assert_eq!(fling.key, area);
     assert_eq!(fling.scroll_id, sid);
 
-    let _ = scroll.begin_drag(sid, Some(tx), 400.0, [50.0, 200.0], 50_000_000, None);
-    let cancel = scroll.cancel_drag();
+    let _ = scroll.begin_drag::<()>(sid, Some(tx), 400.0, [50.0, 200.0], 50_000_000);
+    let cancel = scroll.cancel_drag::<()>();
     assert_eq!(cancel.effects_vec(), vec![Effect::ClearOverride(tx)]);
     assert!(!scroll.has_active_drag());
 }
@@ -358,7 +358,7 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
     assert_eq!(cancel.intents_vec(), vec![(1, PointerPhase::Cancel, 20.0)]);
     assert!(!group.has_active());
 
-    let mut scroll: ScrollView<u32> = ScrollView::new(ScrollAreaKey(9));
+    let mut scroll = ScrollView::new(ScrollAreaKey(9));
     let mut scrolls = ScrollTree::new();
     let scroll_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
     let scroll_id = scrolls.push(ScrollNode {
@@ -367,21 +367,21 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
         viewport_size: Size::new(200.0, 200.0),
         transform: scroll_tx,
     });
-    let mouse_bg = scroll.handle_pointer(&down_ev, Some((scroll_id, scroll_tx, 200.0)), None);
+    let mouse_bg = scroll.handle_pointer::<()>(&down_ev, Some((scroll_id, scroll_tx, 200.0)), None);
     assert!(!mouse_bg.consumed && !scroll.has_active_drag());
     let mouse_tap = scroll.handle_pointer(&down_ev, Some((scroll_id, scroll_tx, 200.0)), Some(42));
-    assert_eq!(mouse_tap.intents_vec(), vec![42]);
+    assert!(!mouse_tap.consumed);
     assert!(!scroll.has_active_drag());
 
     let pen_down = PointerEvent::pen(7, PointerPhase::Down, [120.0, 24.0], [400.0, 400.0], 1_000_000);
-    let tap_down = scroll.handle_pointer(&pen_down, Some((scroll_id, scroll_tx, 200.0)), Some(42));
+    let tap_down = scroll.handle_pointer::<()>(&pen_down, Some((scroll_id, scroll_tx, 200.0)), None);
     assert!(tap_down.requests_capture());
     assert!(matches!(
         scroll.direct_gesture(),
         Some(crate::DirectGestureBinding::Scroll { key, transform_id, slop_cleared: false, .. })
             if key == ScrollAreaKey(9) && transform_id == scroll_tx
     ));
-    let tap_up = scroll.handle_pointer(&pen_down.with_phase(PointerPhase::Up), None, None);
+    let tap_up = scroll.handle_pointer(&pen_down.with_phase(PointerPhase::Up), None, Some(42));
     assert_eq!(tap_up.capture, CaptureAction::Release);
     assert_eq!(tap_up.intents_vec(), vec![42]);
 }
@@ -441,7 +441,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
         HitEntry {
             rect: Rect::new(0.0, 0.0, 100.0, 80.0),
             radii: Radii::ZERO,
-            arc: None,
+            mask: None,
             shape: ShapeKind::Squircle,
             cursor: CursorIcon::Default,
             opaque: true,
@@ -452,7 +452,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
         HitEntry {
             rect: Rect::new(5.0, 50.0, 90.0, 20.0),
             radii: Radii::ZERO,
-            arc: None,
+            mask: None,
             shape: ShapeKind::Squircle,
             cursor: CursorIcon::Default,
             opaque: true,
@@ -1940,7 +1940,7 @@ fn a11y_slider_helpers_populate_bounds_and_actions() {
         value: 0.75,
         min: 0.0,
         max: 1.0,
-        step: 0.01,
+        step: 0.001,
         hit_rect: Rect::new(10.0, 4.0, 100.0, 32.0),
         track: Rect::new(10.0, 20.0, 100.0, 12.0),
     };
@@ -1948,6 +1948,7 @@ fn a11y_slider_helpers_populate_bounds_and_actions() {
     assert_eq!(slider.role(), Role::Slider);
     assert_eq!(slider.author_id(), Some("opacity-slider"));
     assert_eq!(slider.numeric_value(), Some(0.75));
+    assert_eq!(slider.numeric_value_step(), Some(spec.step));
     assert!(slider.supports_action(Action::SetValue));
     let input = crate::a11y::slider_input_node("opacity", "Opacity", "75%", spec.hit_rect);
     assert_eq!(input.role(), Role::TextInput);
@@ -1966,22 +1967,22 @@ fn a11y_slider_helpers_populate_bounds_and_actions() {
     let focusable = crate::a11y::focusable_node(Role::Splitter, "sp", "", spec.hit_rect);
     assert_eq!(focusable.label(), None);
     assert!(focusable.supports_action(Action::Focus));
-    assert_eq!(crate::a11y::parse_scaled_number("75%", 100.0, 0.0, 1.0), Some(0.75));
-    assert_eq!(crate::a11y::parse_scaled_number("abc", 100.0, 0.0, 1.0), None);
+    use crate::a11y::SliderAction;
     let set_req = accesskit::ActionRequest {
         action: Action::SetValue,
         target_tree: accesskit::TreeId::ROOT,
         target_node: accesskit::NodeId(1),
         data: Some(accesskit::ActionData::NumericValue(1.5)),
     };
-    assert_eq!(crate::a11y::resolve_slider_action(&set_req, 0.5, 0.0, 1.0, |f| f), Some(1.0));
+    assert_eq!(SliderAction::from_request(&set_req), Some(SliderAction::Set(1.5)));
     let inc_req = accesskit::ActionRequest {
         action: Action::Increment,
         target_tree: accesskit::TreeId::ROOT,
         target_node: accesskit::NodeId(1),
         data: None,
     };
-    assert!((crate::a11y::resolve_slider_action(&inc_req, 0.5, 0.0, 1.0, |f| f).unwrap() - 0.55).abs() < 1e-5);
+    assert_eq!(SliderAction::from_request(&inc_req), Some(SliderAction::Step(1)));
+    assert_eq!(SliderAction::from_request(&accesskit::ActionRequest { action: Action::Increment, ..set_req }), None);
 }
 
 #[test]
@@ -2458,25 +2459,33 @@ fn accessibility_focus_rebuilds_only_when_interactive_owner_changes() {
     };
 
     let r1 = comps.route_accessibility_action(&mut (), &focus(NodeId(20))).unwrap();
-    assert!(r1.consumed && r1.last_focus() == Some(NodeId(20)));
+    assert!(r1.consumed && !r1.rebuild && r1.last_focus() == Some(NodeId(20)));
     assert_eq!(comps.focused_node(), Some(NodeId(20)));
 
     let r2 = comps.route_accessibility_action(&mut (), &focus(NodeId(20))).unwrap();
-    assert!(r2.consumed && r2.last_focus().is_none());
+    assert!(r2.consumed && !r2.rebuild && r2.last_focus().is_none());
 
     let r3 = comps.route_accessibility_action(&mut (), &focus(NodeId(30))).unwrap();
-    assert!(r3.consumed && r3.last_focus() == Some(NodeId(30)));
+    assert!(r3.consumed && r3.rebuild && r3.last_focus() == Some(NodeId(30)));
     assert_eq!(comps.focused_node(), Some(NodeId(30)));
 
     let r4 = comps.route_accessibility_action(&mut (), &focus(NodeId(30))).unwrap();
-    assert!(r4.consumed && r4.last_focus().is_none());
+    assert!(r4.consumed && !r4.rebuild && r4.last_focus().is_none());
 
     let r5 = comps.route_accessibility_action(&mut (), &focus(NodeId(20))).unwrap();
-    assert!(r5.consumed && r5.last_focus() == Some(NodeId(20)));
+    assert!(r5.consumed && r5.rebuild && r5.last_focus() == Some(NodeId(20)));
+    assert!(comps.route_accessibility_action(&mut (), &focus(NodeId(99))).is_none());
+    assert_eq!(comps.focused_node(), Some(NodeId(20)), "unknown AT target must not steal live focus");
 
-    let r6 = comps.route_accessibility_action(&mut (), &focus(NodeId(99)));
-    assert!(r6.is_none(), "unknown accessibility nodes must not take live focus");
-    assert_eq!(comps.focused_node(), Some(NodeId(20)));
+    comps.sync_order(&[FocusKey::Static], |_| panic!("existing static component must be retained"));
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+    let mut splice = assembly.splice_target();
+    comps.build_scene(&(), [200.0, 100.0], 1.0, &mut splice);
+    let _ = comps.build_accessibility(&(), crate::TreeBuilder::new(NodeId(1), NodeId(1)), Node::new(Role::Window));
+    assert!(comps.route_accessibility_action(&mut (), &focus(NodeId(30))).is_none());
+    let live = comps.route_accessibility_action(&mut (), &focus(NodeId(20))).unwrap();
+    assert!(live.consumed && !live.rebuild && live.last_focus().is_none());
+    assert_eq!(comps.focused_node(), Some(NodeId(20)), "retired AT target must not steal current focus");
 }
 
 #[test]

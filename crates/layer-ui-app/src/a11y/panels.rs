@@ -1,35 +1,55 @@
-use accesskit::{Action, ActionData, ActionRequest, NodeId};
-use ctk::a11y::{FocusPriority, TreeBuilder, keyed_node, parse_scaled_number, resolve_slider_action};
+use accesskit::{Action, ActionData, ActionRequest};
+use ctk::a11y::SliderAction;
 use ctk::Update;
 use layer_ui::{
-    ContactPhase, CustomizationAction, DrawerAnchor, LayerAction, NumericOperation, Panel,
-    UiAction, UiSnapshot,
+    ContactPhase, CustomizationAction, LayerAction, NumericOperation, Panel, UiAction,
 };
-use layer_ui_kit::CAPY_METRICS;
 
 use crate::{
-    SliderId, drawers::resolve_drawer_placement, hit::{ComponentKey, DrawerId, PanelSlot},
-    host::{CapyCtx, CapyEventCtx, HostState}, panel_ctx::resolve_slider_position, workspace::WorkspacePart,
+    SliderId, hit::PanelSlot, workspace::WorkspacePart,
+    host::{CapyEventCtx, HostState},
     panels::AppIntent, popup::active_document_id_str, targets::{A11yBinding, LayerA11yKind},
 };
-use super::{
-    COLUMN_DRAWER_BASE, LAYER_RENAME_NODE_ID, LAYER_RENAME_RUN_NODE_ID, PANEL_GROUP_BASE,
-    TOOL_DRAWER_NODE_ID, action_update, column_icon_node_id, layer_row_node_id, panel_tab_node_id,
-};
+use super::{action_update, column_icon_node_id, panel_tab_node_id};
 
-pub(crate) fn emit_group(id: u32, ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
-    let s = ctx.state();
-    let Some(g) = s.resolved.as_ref().and_then(|r| r.groups.iter().find(|g| g.id == id)) else { return };
-    let (gid, slot) = (NodeId(PANEL_GROUP_BASE + u64::from(g.id)), PanelSlot::Group(g.id));
-    if let Some(snap) = s.snapshot.as_deref() && tree.contains(gid) {
-        tree.emit_keyed(ComponentKey::Panel(slot, g.active), |t| emit_panel_content(ctx, t, snap, slot, g.active));
-    }
-}
 pub(crate) fn action_group(id: u32, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
-    if req.action != Action::Click { return None; }
-    let g = ctx.state().resolved.as_ref()?.groups.iter().find(|g| g.id == id)?;
-    let panel = g.panels.iter().copied().find(|&p| panel_tab_node_id(g.id, p) == req.target_node)?;
-    Some(action_update(UiAction::SelectPanelTab { group: g.id, panel }))
+    let (idx, panel) = {
+        let s = ctx.state();
+        let g = s.resolved.as_ref()?.groups.iter().find(|g| g.id == id && g.tabs_visible)?;
+        let snap = s.snapshot.as_ref()?;
+        let layout = &snap.layout.workspace.layout;
+        if snap.layout.workspace.zen_mode && !layout.shows_in_zen(id) { return None; }
+        let (idx, panel) = find_tab(id, &g.panels, req)?;
+        if layout.panel_group(panel) != Some(id) || layout.group_panels(id).ok()? != g.panels.as_slice() { return None; }
+        (idx, panel)
+    };
+    action_dock_tab(id, idx, panel, ctx, req)
+}
+
+pub(crate) fn action_drawer(id: crate::hit::DrawerId, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
+    let (group, idx, panel) = {
+        let s = ctx.state();
+        let snap = s.snapshot.as_ref()?;
+        if snap.layout.workspace.zen_mode || s.drawer_transitions.contains_key(&id) { return None; }
+        let tabs = crate::drawers::find_drawer(snap, id)?.tabs.as_ref()?;
+        let (idx, panel) = find_tab(tabs.group, &tabs.panels, req)?;
+        (tabs.group, idx, panel)
+    };
+    action_dock_tab(group, idx, panel, ctx, req)
+}
+
+fn find_tab(group: u32, panels: &[Panel], req: &ActionRequest) -> Option<(usize, Panel)> {
+    panels.iter().copied().enumerate().find(|(_, panel)| panel_tab_node_id(group, *panel) == req.target_node)
+}
+
+fn action_dock_tab(group: u32, idx: usize, panel: Panel, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
+    let mut update = match req.action {
+        Action::Click => action_update(UiAction::SelectPanelTab { group, panel }),
+        Action::ScrollIntoView => Update::consumed(),
+        _ => return None,
+    };
+    if ctx.state_mut().workspace.reveal_tab(group, idx)? { update = update.with_rebuild(); }
+    Some(update)
 }
 pub(crate) fn action_collapsed_column(
     col_id: u32, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest,
@@ -44,85 +64,37 @@ pub(crate) fn action_collapsed_column(
     Some(action_update(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group, panel } }))
 }
 
-pub(crate) fn emit_drawer(id: DrawerId, ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
-    let s = ctx.state();
-    let Some(snap) = s.snapshot.as_deref() else { return };
-    let found = snap.customization.drawer.as_ref()
-        .filter(|d| DrawerId::from_anchor(d.anchor) == id).map(|d| (d, TOOL_DRAWER_NODE_ID))
-        .or_else(|| snap.customization.column_drawers.iter().find_map(|d| match d.anchor {
-            DrawerAnchor::Column { group, .. } if DrawerId::from_anchor(d.anchor) == id => {
-                Some((d, NodeId(COLUMN_DRAWER_BASE + u64::from(group))))
-            }
-            _ => None,
-        }));
-    let Some((drawer, did)) = found else { return };
-    if resolve_drawer_placement(drawer, &snap.layout.workspace.layout, s.last_viewport, &CAPY_METRICS).is_none()
-        || !tree.contains(did)
-    { return; }
-    let slot = PanelSlot::Drawer(id);
-    for &panel in drawer.columns.iter().flatten() {
-        tree.emit_keyed(ComponentKey::Panel(slot, panel), |t| emit_panel_content(ctx, t, snap, slot, panel));
-    }
-}
-
-fn emit_panel_content(
-    ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>, snap: &UiSnapshot,
-    slot: PanelSlot, panel: Panel,
-) {
-    let s = ctx.state();
-    tree.emit_deferred(&ComponentKey::Panel(slot, panel));
-    if panel == Panel::Layers
-        && let Some(mount) = s.panels.mount_for(slot, panel)
-        && let Some((lid, editor)) = s.panels.inline_rename_for(mount)
-        && snap.document.layers.iter().any(|l| l.id == lid)
-    {
-        let doc = active_document_id_str(snap);
-        let row_node = layer_row_node_id(mount, doc, lid);
-        let scope = |base: NodeId| if s.panels.is_primary(mount) { base } else { keyed_node(base.0, mount) };
-        let (rename_node, run_node) = (scope(LAYER_RENAME_NODE_ID), scope(LAYER_RENAME_RUN_NODE_ID));
-        let (input, run) = editor.accessibility(format!("layer-{lid}-rename"), "Rename layer", run_node);
-        tree.push_node(run_node, run);
-        tree.push_child(row_node, rename_node, input);
-        tree.request_focus(FocusPriority::INLINE_EDIT, rename_node);
-    }
-}
-
 pub(crate) fn action_panel(
     slot: PanelSlot, panel: Panel, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest,
 ) -> Option<Update<AppIntent>> {
     use {A11yBinding as B, LayerA11yKind as K};
     let mount = ctx.state().panels.mount_for(slot, panel)?;
-    let binding = ctx.state().a11y_bindings.get(mount, req.target_node)?;
+    let binding = ctx.state().parts.a11y_binding(mount, req.target_node)?;
     match binding {
-        B::PanelButton(hit) if req.action == Action::Click => ctx.activate_panel_hit(hit),
-        B::ContextMenu(hit) if matches!(req.action, Action::Click | Action::Expand) => ctx.activate_panel_hit(hit),
         B::Action(act) if req.action == Action::Click => Some(action_update(act)),
-        B::ToolbarTile { panel, tile_id } if req.action == Action::Click => {
-            Some(action_update(UiAction::ActivateTile { panel, tile: tile_id }))
-        }
-        B::LayerBlend { layer_id, anchor, document_id } if req.action == Action::Click => {
-            let Some(snap) = ctx.state().snapshot.as_deref() else { return Some(Update::ignored()) };
-            let tools = &snap.document.layer_tools;
-            let live = active_document_id_str(snap) == document_id.as_deref()
-                && tools.controls.blend
-                && tools.blend_menu.is_some()
-                && tools.editing_layer.as_ref().is_some_and(|l| l.id == layer_id)
-                && ctx.state().hits.iter().any(|(_, h)| matches!(
-                    ctx.state().parts.panel_for_mount(mount, *h),
-                    Some(crate::panels::PanelPart::LayerBlendButton {
-                        document_id: part_doc, layer_id: lid, ..
-                    }) if lid == layer_id && part_doc.as_deref() == document_id.as_deref()
-                ));
-            if !live {
-                return Some(Update::ignored());
+        B::HdrIntensity(context) => {
+            let snap = ctx.state().snapshot.as_deref()?;
+            let colors = &snap.brush.colors;
+            if snap.color_menu_context.map(|live| live.edit) != Some(context) || !snap.is_float_document || colors.transparent() {
+                return None;
             }
-            Some(Update::intent(AppIntent::OpenLayerBlendMenu {
-                document_id,
-                layer_id,
-                anchor,
-                opener: Some((mount, Some(req.target_node))),
-            }).with_focus(req.target_node))
+            let action = match ctk::a11y::SliderAction::from_request(req)? {
+                ctk::a11y::SliderAction::Set(value) => {
+                    let [min, max] = layer_ui::HdrIntensityArc::range(colors.hdr_intensity(), colors.hdr_depth());
+                    if !(f64::from(min)..=f64::from(max)).contains(&value) { return None; }
+                    layer_ui::ColorAction::HdrIntensity { stops: value as f32 }
+                }
+                ctk::a11y::SliderAction::Step(steps) => layer_ui::ColorAction::StepHdrIntensity { steps },
+            };
+            Some(action_update(UiAction::ColorEdit { context, action }))
         }
+        B::PanelTextInput(key) if req.action == Action::SetValue => {
+            let Some(ActionData::Value(text)) = req.data.as_ref() else { return None };
+            Some(ctx.with_panel(mount, |v, _| v.event(crate::panels::PanelEvent::SetText { key, text })))
+        }
+        B::PanelButton(hit) if req.action == Action::Click => ctx.activate_panel_hit(hit),
+        B::PanelButton(hit) if req.action == Action::ShowContextMenu => ctx.show_panel_context_hit(hit, req.target_node),
+        B::ContextMenu(hit) if matches!(req.action, Action::Click | Action::Expand) => ctx.activate_panel_hit(hit),
         B::Layer { kind, document_id, layer_id } => {
             let Some(layer) = live_layer(ctx.state(), document_id.as_deref(), layer_id) else {
                 return Some(Update::ignored());
@@ -131,6 +103,11 @@ pub(crate) fn action_panel(
             let layer_act = |action| Some(action_update(UiAction::Layer { action }));
             match (kind, req.action) {
                 (K::Row | K::Name, Action::Click) => layer_act(LayerAction::Select { id, mask: false }),
+                (K::Row, Action::ShowContextMenu) => {
+                    let document = ctx.state().snapshot.as_ref()?.document.document_file.epoch;
+                    let key = crate::panels::PanelPartKey::LayerRow { document, layer: id };
+                    ctx.show_panel_context_hit(ctk::LocalHit::probe(mount, key.token()), req.target_node)
+                }
                 (K::Row, Action::ScrollIntoView) => {
                     let _ = ctx.state_mut().scroll_layer_into_view_for(mount, id);
                     Some(Update::consumed())
@@ -154,7 +131,6 @@ pub(crate) fn action_panel(
                     let live = s.panels.optimistic_slider(&id).unwrap_or(value);
                     numeric.resolve(f64::from(live), NumericOperation::Expression { text: text.to_string() })
                         .map(|r| r.value as f32).ok()
-                        .or_else(|| parse_scaled_number(text, numeric.scale, numeric.min as f32, numeric.max as f32))
                 }
                 _ => None,
             };
@@ -163,10 +139,12 @@ pub(crate) fn action_panel(
         B::Slider { id, numeric, value } => {
             let s = ctx.state_mut();
             let live = s.panels.optimistic_slider(&id).unwrap_or(value);
-            let next = resolve_slider_action(
-                req, live, numeric.min as f32, numeric.max as f32, |f| resolve_slider_position(&numeric, live, f),
-            );
-            Some(next.map_or_else(Update::ignored, |v| apply_slider_a11y_value(s, &id, v)))
+            let operation = match SliderAction::from_request(req)? {
+                SliderAction::Set(value) => NumericOperation::Value { value },
+                SliderAction::Step(step) => NumericOperation::Step { steps: f64::from(step) },
+            };
+            let next = numeric.resolve(f64::from(live), operation).ok()?;
+            Some(apply_slider_a11y_value(s, &id, next.value as f32))
         }
         _ => None,
     }
@@ -189,6 +167,12 @@ fn apply_slider_a11y_value(s: &mut HostState, slider_id: &SliderId, value: f32) 
                 m, AppIntent::Ui(UiAction::Effect { action: layer_ui::EffectAction::Gesture { .. } })
             ));
             upd.push_intent(AppIntent::Ui(UiAction::SetLayerOpacity { id: Some(*id), opacity: value }));
+        }
+        SliderId::GradientPosition { target, index } => {
+            upd.retain_intents(|m| !matches!(m, AppIntent::Ui(UiAction::Effect { action: layer_ui::EffectAction::Gesture { .. } })));
+            upd.push_intent(AppIntent::Ui(UiAction::Effect { action: layer_ui::EffectAction::Gradient {
+                target: target.clone(), edit: layer_ui::GradientEdit::Position { index: *index, operation: NumericOperation::Value { value: f64::from(value) } },
+            } }));
         }
         SliderId::ToolSetting(name) => {
             upd.retain_intents(|m| !matches!(m, AppIntent::Ui(UiAction::ToolSettingContact { .. })));

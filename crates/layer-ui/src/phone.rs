@@ -1000,10 +1000,7 @@ impl PhoneMenu {
                 } else { String::new() };
                 item.bindings.retain(|binding| binding.chord.available(platform));
                 item.bindings.truncate(1);
-                let hint = item.bindings.first().map(|binding| {
-                    let mut chord = binding.chord.clone(); chord.command |= binding.control;
-                    chord.localized_label(platform, localization)
-                }).unwrap_or_default();
+                let hint = item.bindings.first().map(|binding| binding.localized_label(platform, localization)).unwrap_or_default();
                 let is_heading = item.is_heading();
                 let action = item.action.map(|action| if page.route.page == Some(crate::MenuPageId::Drawings) { action }
                     else { crate::UiAction::Phone { action: PhoneAction::MenuActivate { route: page.route.clone(), action: Box::new(action) } } });

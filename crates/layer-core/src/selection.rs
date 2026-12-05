@@ -43,7 +43,7 @@ impl SelectionMaskProperties {
 
 /// A paintable selection destination. Artwork and visibility masks have their
 /// own targets; a saved mask is never clipped by the current selection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Hash, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SelectionTarget {
     Current,
     Saved(crate::authored::OccurrenceHandle),

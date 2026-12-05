@@ -229,6 +229,8 @@ pub fn set_click_enabled(node: &mut Node, enabled: bool) {
         node.add_action(Action::Focus);
     } else {
         node.set_disabled();
+        node.remove_action(Action::Click);
+        node.remove_action(Action::Focus);
     }
 }
 
@@ -362,7 +364,7 @@ pub fn slider_node(spec: &SliderA11ySpec<'_>) -> Node {
     slider.set_numeric_value(spec.value);
     slider.set_min_numeric_value(spec.min);
     slider.set_max_numeric_value(spec.max);
-    slider.set_numeric_value_step(spec.step.max(0.01));
+    slider.set_numeric_value_step(spec.step);
     for act in [Action::SetValue, Action::Increment, Action::Decrement, Action::Focus] {
         slider.add_action(act);
     }
@@ -382,25 +384,19 @@ pub fn slider_input_node(author_id: impl Into<String>, label: &str, formatted_va
     input
 }
 
-pub fn parse_scaled_number(text: &str, scale: f64, min: f32, max: f32) -> Option<f32> {
-    let end = text.char_indices()
-        .find(|&(_, c)| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+')))
-        .map_or(text.len(), |(idx, _)| idx);
-    let v = text[..end].parse::<f64>().ok()?;
-    let unscaled = if scale.abs() > 1e-9 { v / scale } else { v };
-    Some((unscaled as f32).clamp(min, max))
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SliderAction {
+    Set(f64),
+    Step(i8),
 }
 
-pub fn resolve_slider_action(
-    req: &ActionRequest, live: f32, min: f32, max: f32, resolve_position: impl FnOnce(f32) -> f32,
-) -> Option<f32> {
-    match req.action {
-        Action::SetValue => match req.data.as_ref()? {
-            ActionData::NumericValue(v) => Some((*v as f32).clamp(min, max)),
+impl SliderAction {
+    pub fn from_request(request: &ActionRequest) -> Option<Self> {
+        match (request.action, request.data.as_ref()) {
+            (Action::SetValue, Some(ActionData::NumericValue(value))) if value.is_finite() => Some(Self::Set(*value)),
+            (Action::Increment, None) => Some(Self::Step(1)),
+            (Action::Decrement, None) => Some(Self::Step(-1)),
             _ => None,
-        },
-        Action::Increment => Some(resolve_position(((live - min) / (max - min).max(1e-6) + 0.05).clamp(0.0, 1.0))),
-        Action::Decrement => Some(resolve_position(((live - min) / (max - min).max(1e-6) - 0.05).clamp(0.0, 1.0))),
-        _ => None,
+        }
     }
 }

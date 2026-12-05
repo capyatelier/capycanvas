@@ -7,7 +7,7 @@ use crate::{DEFAULT_DRAG_SLOP, GestureArbiter, GestureDecision, PointerPhase, Po
 use crate::a11y::{FocusPriority, TreeBuilder, ak_rect, set_click_enabled, toggled};
 use crate::mount::{MountId, MountRegistry};
 use crate::overlay::menu::MenuPopup;
-use crate::placement::{Placement, PlacementRequest, PlacementSide, normalize_anchor, place_anchored};
+use crate::placement::{Placement, PlacementRequest, PlacementSide, PlacementAlign, normalize_anchor, place_anchored};
 use crate::style::{
     BuildMeasureCtx, MenuCatalog, MenuStyle, TooltipStyle, with_shared_measurer,
 };
@@ -108,6 +108,7 @@ pub struct PopupModel<M, A> {
     pub anchor_rect: Rect,
     pub placement_side: PlacementSide,
     pub placement_gap: f32,
+    pub placement_align: PlacementAlign,
     pub logical_size: [u32; 2],
     natural_size: [u32; 2],
     pub(crate) scroll_y: f32,
@@ -257,7 +258,8 @@ impl<M, A> PopupModel<M, A> {
             kind: PopupKind::Menu { menu, title },
             anchor_rect: normalize_anchor(anchor_rect),
             placement_side: PlacementSide::Bottom,
-            placement_gap: 0.0,
+            placement_gap: style.anchor_gap,
+            placement_align: style.anchor_align,
             logical_size: [width.ceil() as u32, height.ceil() as u32],
             natural_size: [width.ceil() as u32, height.ceil() as u32],
             scroll_y: 0.0,
@@ -299,6 +301,7 @@ impl<M, A> PopupModel<M, A> {
             anchor_rect: normalize_anchor(anchor_rect),
             placement_side: PlacementSide::Bottom,
             placement_gap: TOOLTIP_ANCHOR_GAP,
+            placement_align: PlacementAlign::Start,
             logical_size: [w.ceil() as u32, h.ceil() as u32],
             natural_size: [w.ceil() as u32, h.ceil() as u32],
             scroll_y: 0.0,
@@ -319,6 +322,7 @@ impl<M, A> PopupModel<M, A> {
                 (viewport.max_y() - self.anchor_rect.max_y()).max(self.anchor_rect.y - viewport.y).min(viewport.height),
             PlacementSide::Left | PlacementSide::Right => viewport.height,
         };
+        let available_height = available_height - self.placement_gap;
         let width = self.natural_size[0].min(viewport.width.floor().max(1.0) as u32);
         let height = self.natural_size[1].min(available_height.floor().max(1.0) as u32);
         if self.logical_size == [width, height] { return false; }
@@ -349,7 +353,8 @@ impl<M, A> PopupModel<M, A> {
         place_anchored(
             PlacementRequest::new(self.anchor_rect, size, viewport)
                 .with_side(self.placement_side)
-                .with_gap(self.placement_gap),
+                .with_gap(self.placement_gap)
+                .with_align(self.placement_align),
         )
     }
 
@@ -682,6 +687,8 @@ impl<M, A> PopupStack<M, A> {
         child.placement_side = if parent.placement_side == PlacementSide::Left {
             PlacementSide::Left
         } else { PlacementSide::Right };
+        child.placement_gap = 0.0;
+        child.placement_align = PlacementAlign::Start;
         child.fit_viewport(viewport);
         let placement = child.placement(viewport);
         let overlaps = self.visible_menus().any(|(_, m)| !placement.rect.intersect(m.placed_rect(viewport)).is_empty());

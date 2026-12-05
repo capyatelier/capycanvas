@@ -12,7 +12,7 @@ use crate::retained::SubtreeBuilder;
 use crate::style::{MenuCatalog, TooltipCatalog};
 
 pub use dialog::{
-    ActionBar, ActionBarItem, ModalDialog, ModalDialogButton, ModalKeyAction, SearchDialog,
+    ModalDialog, ModalDialogButton, ModalKeyAction, SearchDialog,
     SearchDialogIds, SearchDialogState, SearchKeyAction, classify_modal_key,
 };
 pub use menu::MenuPopup;

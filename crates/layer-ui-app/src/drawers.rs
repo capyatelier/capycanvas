@@ -7,22 +7,21 @@ use ctk::{
 };
 use ctk_scene::{CursorIcon, Radii, Rect, TransformId};
 use layer_ui::{
-    ColumnDrawerMeasurement, ContentDrawer, DockLayout, DrawerAnchor, DrawerConnection,
+    ColumnDrawerMeasurement, ContentDrawer, DrawerAnchor, DrawerConnection,
     DrawerPlacement, Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::surface::{
-    GlassState, dock_tab_bar, dock_tab_item, drawer_column_divider, drawer_surface_clipped, panel_grip,
+    GlassState, dock_tab_bar, dock_tab_items, drawer_surface_clipped, paint_drawer_columns, panel_grip,
 };
 use layer_ui_kit::{
-    CAPY_METRICS, CapyMetrics, DRAWER_ANIM_DURATION_NS, bounds_to_rect,
-    metrics::drawer,
+    CAPY_METRICS, DRAWER_ANIM_DURATION_NS, bounds_to_rect,
 };
 use crate::{
     a11y::{COLUMN_DRAWER_BASE, TOOL_DRAWER_NODE_ID, WORKSPACE_CONTAINER_NODE_ID},
     glass::GlassSurfaceId,
     hit::{ComponentKey, DrawerId, PanelSlot},
     host::{CapyCtx, HostState},
-    panel_ctx::{PanelA11y, PanelRenderOutput, paint_mounted_panel},
+    panel_ctx::{PanelRenderOutput, paint_mounted_panel},
     panels::{AppIntent, PanelDeps},
     property_nodes::PropertyTarget,
     retained::{
@@ -54,22 +53,7 @@ pub(crate) fn find_drawer(snap: &UiSnapshot, id: DrawerId) -> Option<&ContentDra
 pub(crate) fn drawer_column_group(snap: &UiSnapshot, id: DrawerId) -> Option<u32> {
     match find_drawer(snap, id)?.anchor { DrawerAnchor::Column { group, .. } => Some(group), _ => None }
 }
-fn drawer_body_height(drawer: &ContentDrawer, layout: &DockLayout, panel: Panel, metrics: &CapyMetrics) -> f32 {
-    let measured = layout.measurements.iter().find(|m| m.panel == panel)
-        .map_or(metrics.drawer_min_body_height, |m| m.content_height);
-    measured.max(drawer.body_minimum_height(panel))
-}
-pub fn resolve_drawer_placement(
-    drawer: &ContentDrawer, layout: &DockLayout, viewport: [f32; 2], metrics: &CapyMetrics,
-) -> Option<DrawerPlacement> {
-    let max_h = (viewport[1] - drawer::VIEWPORT_RESERVE_HEIGHT).max(drawer::MIN_MAX_HEIGHT);
-    let tab_h = if drawer.tabs.is_some() { metrics.tab_bar_height } else { 0.0 };
-    let heights: Vec<f32> = drawer.columns.iter().map(|col| {
-        (col.iter().map(|p| drawer_body_height(drawer, layout, *p, metrics)).sum::<f32>()
-            + metrics.spacing.sm * col.len().saturating_sub(1) as f32 + tab_h).min(max_h)
-    }).collect();
-    drawer.placement(layout, viewport, &heights)
-}
+pub use layer_ui_kit::components::surface::resolve_drawer_placement;
 pub fn measure_column_drawers_action(snapshot: &UiSnapshot, viewport: [f32; 2]) -> UiAction {
     let layout = &snapshot.layout.workspace.layout;
     let measurements = snapshot.customization.column_drawers.iter().filter_map(|drawer| {
@@ -274,18 +258,9 @@ impl DrawerComponent {
                     let tab_group = tabs.group;
                     let tab_drag = df.snapshot.workspace_update.drag.as_ref().and_then(|d| d.tab.as_ref()).filter(|t| t.group == tab_group);
                     let reduced = s.motion.reduced_motion();
-                    if tab_drag.is_none() { self.tab_slides.clear(); }
-                    let items: Vec<_> = tabs.panels.iter().enumerate().map(|(idx, &panel)| {
-                        let mut item = dock_tab_item(out, theme, &df.snapshot.layout.workspace.layout, loc,
-                            panel, panel == tabs.active, df.placement.tab_presentations.get(idx));
-                        if let Some(drag) = tab_drag {
-                            let target = drag.preview.offsets.x(idx);
-                            self.tab_slides.set_target(panel, target, f.now_ns, reduced);
-                            item.preview_dx = self.tab_slides.sample(&panel, target, f.now_ns);
-                            if drag.panel == panel { item.dragged_x_w = Some((drag.preview.bounds.x, drag.preview.bounds.width)); }
-                        }
-                        item
-                    }).collect();
+                    let items = dock_tab_items(out, theme, &df.snapshot.layout.workspace.layout, loc,
+                        &tabs.panels, tabs.active, &df.placement.tab_presentations, tab_drag, &mut self.tab_slides,
+                        f.now_ns, reduced, 0.0);
                     self.slide_active = self.tab_slides.is_active(f.now_ns);
                     let tab_rect = Rect::new(df.content_rect.x, df.content_rect.y, df.content_rect.width, m.tab_bar_height);
                     let fallback_grip = grip_hit.unwrap_or(body_hit);
@@ -296,6 +271,10 @@ impl DrawerComponent {
                         let part = DrawerPart::Body { id: self.id, transform_id: tx, tab: Some((tab_group, tabs.panels[idx], idx)) };
                         table.register_hit(drawer_mount, part.part_key(), part)
                     }, || fallback_grip));
+                    if !df.animating && !df.snapshot.layout.workspace.zen_mode {
+                        crate::workspace::declare_dock_tabs(out, drawer_parent, tab_group, &tabs.panels, tabs.active,
+                            &df.snapshot.layout.workspace.layout, loc, &allocation);
+                    }
                     s.workspace.remember_tabs(tab_group, (!df.animating).then_some(allocation), [0.0, 0.0]);
                     out.stamp_owner(ComponentKey::Workspace);
                 } else if let Some(gh) = grip_hit {
@@ -307,44 +286,13 @@ impl DrawerComponent {
                     }
                 }
 
-                let default_body_y = df.rect.y + tab_h;
-                let default_col_h = (df.content_rect.max_y() - default_body_y).max(0.0);
-                for (col_idx, col_panels) in df.drawer.columns.iter().enumerate() {
-                    let col_rect = df.placement.columns.get(col_idx).map_or_else(
-                        || Rect::new(df.content_rect.x, default_body_y, df.content_rect.width, default_col_h),
-                        |c| {
-                            let local_y = c.y.max(tab_h);
-                            let local_h = (c.y + c.height - local_y).max(0.0);
-                            Rect::new(df.rect.x + c.x, df.rect.y + local_y, c.width, local_h)
-                        },
-                    );
-                    if col_idx > 0 {
-                        drawer_column_divider(out, theme, col_rect.x, col_rect.y, col_rect.height);
-                    }
-                    let count = col_panels.len();
-                    if count == 0 || col_rect.width < 1.0 || col_rect.height < 1.0 {
-                        continue;
-                    }
-                    let gap = if count > 1 { m.spacing.sm } else { 0.0 };
-                    let layout = &df.snapshot.layout.workspace.layout;
-                    let total = col_panels.iter().map(|&p| drawer_body_height(df.drawer, layout, p, m)).sum::<f32>().max(1.0);
-                    let available = (col_rect.height - gap * (count - 1) as f32).max(0.0);
-                    let mut y = col_rect.y;
-                    for &panel in col_panels {
-                        let height = available * drawer_body_height(df.drawer, layout, panel, m) / total;
-                        let body = Rect::new(col_rect.x, y, col_rect.width, height);
-                        y += height + gap;
-                        if body.width < 1.0 || body.height < 1.0 {
-                            continue;
-                        }
+                paint_drawer_columns(out, theme, df.drawer, &df.snapshot.layout.workspace.layout,
+                    &df.placement, df.rect, df.content_rect, |out, panel, body| {
                         out.with_interactive(!df.animating, |out| {
-                            paint_mounted_panel(
-                                s, f, out, PanelSlot::Drawer(self.id), panel, body,
-                                PanelA11y { parent: drawer_parent, bounds: df.rect }, df.snapshot, None, &mut self.panel_output, None,
-                            );
+                            paint_mounted_panel(s, f, out, PanelSlot::Drawer(self.id), panel, body,
+                                drawer_parent, df.snapshot, None, &mut self.panel_output, None);
                         });
-                    }
-                }
+                    });
             });
         })));
         s.parts.put_drawer(drawer_mount, table);
@@ -481,6 +429,18 @@ mod tests {
                 _ => None,
             })
             .expect("clickable column drawer tab hit");
+        let second_tab = crate::a11y::panel_tab_node_id(multi_group.id, second_panel);
+        let first_tab = crate::a11y::panel_tab_node_id(multi_group.id, first_panel);
+        let tree = host.build_accessibility_tree();
+        let at = |id| tree.nodes.iter().find(|(nid, _)| *nid == id).map(|(_, n)| n).expect("real mounted drawer tab");
+        let node = at(second_tab);
+        assert_eq!(node.bounds(), Some(ctk::a11y::ak_rect(second_tab_rect)));
+        assert_eq!(node.role(), accesskit::Role::Tab);
+        assert!(node.supports_action(accesskit::Action::Click) && node.is_selected().is_none());
+        assert_ne!(at(first_tab).state_description(), node.state_description());
+        let tablist = at(accesskit::NodeId(crate::a11y::PANEL_TABLIST_OFFSET + u64::from(multi_group.id)));
+        assert_eq!(tablist.role(), accesskit::Role::TabList);
+        assert!(tablist.children().contains(&first_tab) && tablist.children().contains(&second_tab));
 
         let click = host.pointer_event(
             ContactPhase::Down,
@@ -536,6 +496,12 @@ mod tests {
         let _ = host.build_scene(vp, 1.0, Some(true), 650_000_000);
         assert_eq!(next.customization.column_drawers.iter().find_map(|d| d.tabs.as_ref().filter(|t| t.group == multi_group.id)).unwrap().active, second_panel);
         assert!(host.target_rect(TargetQuery::DrawerGrip(second_panel)).is_some());
+        let tree = host.build_accessibility_tree();
+        let active = tree.nodes.iter().find(|(id, _)| *id == second_tab).unwrap().1.state_description();
+        assert_eq!(active, Some(next.settings.localization.text(layer_ui::MessageId::NATIVE_SEARCH_SELECTED).as_ref()));
+        let select = host.apply_accessibility_action(accesskit::ActionRequest { action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT, target_node: first_tab, data: None }, 660_000_000);
+        assert!(select.actions().iter().any(|a| matches!(a, UiAction::SelectPanelTab { group, panel } if *group == multi_group.id && *panel == first_panel)));
     }
 
 }

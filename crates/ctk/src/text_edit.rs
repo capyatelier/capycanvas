@@ -24,6 +24,8 @@ pub const KEYSYM_DOWN: u32 = 0xff54;
 pub const KEYSYM_PAGE_UP: u32 = 0xff55;
 pub const KEYSYM_PAGE_DOWN: u32 = 0xff56;
 pub const KEYSYM_END: u32 = 0xff57;
+pub const KEYSYM_MENU: u32 = 0xff67;
+pub const KEYSYM_F10: u32 = 0xffc7;
 pub const KEYSYM_KP_ENTER: u32 = 0xff8d;
 pub const KEYSYM_DELETE: u32 = 0xffff;
 
@@ -40,6 +42,11 @@ pub struct KeyPress {
     pub keysym: u32,
     pub utf8: String,
     pub modifiers: KeyModifiers,
+}
+
+pub fn context_menu_key(key: &KeyPress) -> bool {
+    !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
+        && (key.keysym == KEYSYM_MENU || key.keysym == KEYSYM_F10 && key.modifiers.shift)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -74,6 +81,21 @@ pub struct InlineEditorGeometry {
     pub selection_rects: Vec<Rect>,
     pub caret_rect: Option<Rect>,
     pub preedit_underline: Option<Rect>,
+}
+
+impl InlineEditorGeometry {
+    pub fn accessibility(&self, author_id: String, label: &str, bounds: Rect, run_id: NodeId) -> (Node, Node) {
+        let run = text_run_node(self.display_text.clone(), bounds);
+        let mut input = Node::new(Role::TextInput);
+        input.set_author_id(author_id);
+        input.set_label(label);
+        input.set_value(self.display_text.clone());
+        input.set_bounds(ak_rect(bounds));
+        input.set_children(vec![run_id]);
+        input.add_action(Action::Focus);
+        input.add_action(Action::SetValue);
+        (input, run)
+    }
 }
 
 pub struct InlineTextEditor {
@@ -128,6 +150,11 @@ impl InlineTextEditor {
 
     pub fn raw_text(&self) -> &str { self.editor.raw_text() }
     pub fn is_composing(&self) -> bool { self.editor.is_composing() }
+
+    pub fn paint_key(&self) -> impl std::hash::Hash + '_ {
+        let selection = self.editor.raw_selection();
+        (self.raw_text(), selection.anchor().index(), selection.focus().index(), self.editor.raw_compose())
+    }
 
     pub fn display_text(&self) -> String { self.raw_text().to_owned() }
 
@@ -303,24 +330,12 @@ impl InlineTextEditor {
         }
     }
 
-    pub fn accessibility(&self, author_id: String, label: &str, run_id: NodeId) -> (Node, Node) {
-        let text = self.display_text();
-        let run = text_run_node(text.clone(), self.box_rect);
-        let mut input = Node::new(Role::TextInput);
-        input.set_author_id(author_id);
-        input.set_label(label);
-        input.set_value(text);
-        input.set_bounds(ak_rect(self.box_rect));
-        input.set_children(vec![run_id]);
-        input.add_action(Action::Focus);
-        input.add_action(Action::SetValue);
-        (input, run)
-    }
+    pub fn paint_geometry(&self) -> InlineEditorGeometry { self.paint_geometry_in(self.box_rect) }
 
-    pub fn paint_geometry(&self) -> InlineEditorGeometry {
+    pub fn paint_geometry_in(&self, rect: Rect) -> InlineEditorGeometry {
         let inv_scale = 1.0 / self.scale.max(0.5);
-        let max_w = (self.box_rect.width - 8.0).max(4.0);
-        let box_h = self.box_rect.height.max(14.0);
+        let max_w = (rect.width - 8.0).max(4.0);
+        let box_h = rect.height.max(14.0);
         let selection_rects: Vec<Rect> = self
             .editor
             .selection_geometry()
@@ -339,12 +354,17 @@ impl InlineTextEditor {
             let h = ((bb.y1 - bb.y0) as f32 * inv_scale).clamp(12.0, box_h);
             Rect::new(x, y, 1.5, h)
         });
-        let preedit_underline = self.editor.raw_compose().as_ref().map(|_| {
-            let bb = self.editor.ime_cursor_area();
-            let x = (bb.x0 as f32 * inv_scale).clamp(0.0, max_w);
-            let x1 = (bb.x1 as f32 * inv_scale).clamp(x + 4.0, max_w.max(x + 4.0));
-            Rect::new(x, (box_h - 3.0).max(2.0), (x1 - x).max(8.0), 1.5)
-        });
+        let mut preedit_underline = None::<Rect>;
+        if let (Some(range), Some(layout)) = (self.editor.raw_compose(), self.editor.try_layout()) {
+            let cursor = |index| parley::Cursor::from_byte_index(layout, index,
+                if index == self.raw_text().len() { parley::layout::Affinity::Upstream } else { parley::layout::Affinity::Downstream });
+            parley::Selection::new(cursor(range.start), cursor(range.end)).geometry_with(layout, |bb, _| {
+                let x = (bb.x0 as f32 * inv_scale).clamp(0.0, max_w);
+                let right = (bb.x1 as f32 * inv_scale).clamp(x, max_w);
+                let mark = Rect::new(x, (box_h - 3.0).max(2.0), (right - x).max(1.0), 1.5);
+                preedit_underline = Some(preedit_underline.map_or(mark, |existing| existing.union(mark)));
+            });
+        }
         InlineEditorGeometry {
             display_text: self.display_text(),
             selection_rects,
@@ -360,4 +380,18 @@ fn floor_char_boundary(s: &str, mut index: usize) -> usize {
         index -= 1;
     }
     index
+}
+
+#[cfg(test)]
+mod context_menu_keys {
+    use super::*;
+
+    #[test]
+    fn context_menu_and_shift_f10_are_distinct_from_other_shortcuts() {
+        let key = |keysym, modifiers| KeyPress { keysym, utf8: String::new(), modifiers };
+        assert!(context_menu_key(&key(KEYSYM_MENU, KeyModifiers::default())));
+        assert!(context_menu_key(&key(KEYSYM_F10, KeyModifiers { shift: true, ..Default::default() })));
+        assert!(!context_menu_key(&key(KEYSYM_F10, KeyModifiers::default())));
+        assert!(!context_menu_key(&key(KEYSYM_MENU, KeyModifiers { ctrl: true, ..Default::default() })));
+    }
 }

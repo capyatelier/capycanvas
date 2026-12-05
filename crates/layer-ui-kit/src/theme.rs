@@ -1,11 +1,11 @@
 use std::time::Duration;
 
 use ctk::style::defaults::{
-    DefaultActionBarClass, DefaultClass, DefaultDialogClass, DefaultSliderClass,
+    DefaultClass, DefaultDialogClass, DefaultSliderClass,
     DefaultTabBarClass, DefaultTheme, DefaultToastClass,
 };
 use ctk::{
-    ActionBarCatalog, ActionBarStyle, AnimProp, Border, BorderTokens, ButtonCatalog, ButtonStyle,
+    AnimProp, Border, BorderTokens, ButtonCatalog, ButtonStyle,
     CheckboxCatalog, CheckboxStyle, ColorTokens, Curve, DialogCatalog, DialogStyle,
     ElevationTokens, FocusRing, GlassSurfaceStyle, IconNames, IconRole, IconTokens, Interaction,
     MenuButtonCatalog, MenuButtonStyle, MenuCatalog, MenuStyle, MotionTokens, RadiusTokens,
@@ -76,6 +76,11 @@ pub fn platform_tag(platform: Platform) -> &'static str {
 
 pub fn metric_style_tag(platform: Platform, scale: f32, dark: bool) -> String {
     format!("gpu:{}:{}:{dark}", platform_tag(platform), scale.round() as i32)
+}
+
+pub fn srgb_from_rgb_color(c: layer_core::color::RgbColor) -> [f32; 4] {
+    let enc = c.encoded_in(RgbSpace::Srgb).unwrap_or(c.rgba);
+    [enc[0].clamp(0.0, 1.0), enc[1].clamp(0.0, 1.0), enc[2].clamp(0.0, 1.0), 1.0]
 }
 
 pub fn color_from_hex(hex: layer_color::HexColor, alpha: f32) -> Color {
@@ -380,14 +385,8 @@ pub struct CapyMetrics {
     pub header_workspaces_width: f32,
     pub header_clock_width: f32,
     pub header_battery_width: f32,
-    pub header_title_min_width: f32,
-    pub header_title_max_width: f32,
-    pub header_title_char_width: f32,
     pub header_title_pad: f32,
-    pub header_menu_char_width: f32,
     pub header_menu_item_pad: f32,
-    pub header_menu_item_min_width: f32,
-    pub header_menu_bar_min_width: f32,
     pub header_menu_bar_pad: f32,
     pub header_menu_bar_gap: f32,
     pub header_compact_menu_threshold: f32,
@@ -481,14 +480,8 @@ impl CapyMetrics {
             header_workspaces_width: 144.0,
             header_clock_width: 56.0,
             header_battery_width: 44.0,
-            header_title_min_width: 140.0,
-            header_title_max_width: 280.0,
-            header_title_char_width: 8.4,
-            header_title_pad: 36.0,
-            header_menu_char_width: 8.2,
+            header_title_pad: 16.0,
             header_menu_item_pad: 16.0,
-            header_menu_item_min_width: 32.0,
-            header_menu_bar_min_width: 168.0,
             header_menu_bar_pad: 5.0,
             header_menu_bar_gap: 2.0,
             header_compact_menu_threshold: 120.0,
@@ -595,13 +588,6 @@ pub enum CapyToast {
     #[default]
     Info,
     Error,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapyActionBar {
-    #[default]
-    Standard,
-    Accent,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1189,10 +1175,19 @@ impl MenuCatalog for CapyTheme {
         s.surface_fill = c.popup_surface;
         s.surface_border = self.std_border(c.popover_border);
         s.surface_shadow = self.shadow(false);
+        s.anchor_align = ctk::PlacementAlign::Center;
+        s.anchor_gap = 12.0;
+        s.min_width = 122.0;
         s.max_width = 360.0;
         s.row_height = 32.0;
-        s.text = m.typography.label;
-        s.shortcut_text = m.typography.caption;
+        s.pad_x = 7.0;
+        s.pad_y = 7.0;
+        s.separator_height = 13.0;
+        s.surface_radius = 15.0;
+        s.item_radius = 9.0;
+        s.text = m.typography.body;
+        s.shortcut_text = m.typography.body;
+        s.check_color = c.text;
         if state.contains(Interaction::DISABLED) {
             s.text_color = c.text.with_alpha(0.5);
         }
@@ -1234,7 +1229,6 @@ impl DialogCatalog for CapyTheme {
         let mut s = self.ctk_base().dialog_style(dc, tone, state);
         s.surface_fill = self.palette.popup_surface;
         s.surface_border = self.std_border(self.palette.popover_border);
-        s.input_fill = self.palette.text_input_fill;
         s
     }
 }
@@ -1250,23 +1244,6 @@ impl ToastCatalog for CapyTheme {
             s.fill = self.palette.popup_surface;
             s.border = self.std_border(self.palette.popover_border);
         }
-        s
-    }
-}
-
-impl ActionBarCatalog for CapyTheme {
-    type Class = CapyActionBar;
-
-    fn action_bar_style(
-        &self,
-        class: Self::Class,
-        tone: SurfaceTone,
-        state: Interaction,
-    ) -> ActionBarStyle {
-        use DefaultActionBarClass::{Accent, Standard};
-        let ac = if class == CapyActionBar::Accent { Accent } else { Standard };
-        let mut s = self.ctk_base().action_bar_style(ac, tone, state);
-        s.border = self.high_contrast_border();
         s
     }
 }

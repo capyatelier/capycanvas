@@ -1,6 +1,6 @@
 use ctk::{Border, Flex, InlineEditorGeometry, Interaction, Main, PaintCtx, Span, TextInputView, place};
 use ctk_scene::{Color, Edges, FillStyle, IconId, Radii, Rect, ShapeKind, StrokeAlign, TextAlign, TextTruncate};
-use layer_ui::LayerFooterButton;
+use layer_ui::{LayerConnection, LayerFooterButton, LayerRelationKind, LayerState};
 
 use crate::CapyMetrics;
 use crate::metrics::layers as lm;
@@ -85,10 +85,6 @@ impl SwipeReturn {
 
 pub fn layer_depth_indent(depth: u32) -> f32 {
     (depth as f32 * lm::DEPTH_STEP).min(lm::DEPTH_MAX)
-}
-
-pub fn layer_row_thumb_x(row_x: f32, depth: u32, m: &CapyMetrics) -> f32 {
-    row_x + m.spacing.pad_compact + lm::ACTION_BTN_SIZE * 2.0 + m.spacing.xs * 3.0 + layer_depth_indent(depth)
 }
 
 pub fn resolve_layer_drop_kind(is_group: bool, has_paper: bool, fraction: f32, on_thumb: bool) -> LayerDropKind {
@@ -222,6 +218,13 @@ pub struct LayerRowSlots {
 }
 
 impl LayerRowSlots {
+    pub fn for_layer(row: Rect, layer: &LayerState, m: &CapyMetrics) -> Self {
+        Self::for_mode(row, layer, m, false)
+    }
+    fn for_mode(row: Rect, layer: &LayerState, m: &CapyMetrics, compact: bool) -> Self {
+        Self::compute_mode(row, layer.depth, layer.selection_layer, layer.has_mask, layer.paper.is_some(), layer.can_drop_below, m, compact)
+    }
+
     pub fn compute(
         row_r: Rect,
         depth: u32,
@@ -231,13 +234,17 @@ impl LayerRowSlots {
         can_drop_below: bool,
         m: &CapyMetrics,
     ) -> Self {
+        Self::compute_mode(row_r, depth, selection_layer, has_mask, has_paper, can_drop_below, m, false)
+    }
+
+    fn compute_mode(row_r: Rect, depth: u32, selection_layer: bool, has_mask: bool, has_paper: bool, can_drop_below: bool, m: &CapyMetrics, compact: bool) -> Self {
         let (sp, ic) = (m.spacing, m.icon);
         let sq = |size| Span::Center { size };
         let btn = (Main::Fixed(lm::ACTION_BTN_SIZE), sq(lm::ACTION_BTN_SIZE));
-        let mut slots = Flex::row()
-            .slot_after(sp.xs, btn.0, btn.1)
-            .slot_after(sp.xs, btn.0, btn.1)
-            .slot_after(sp.xs + layer_depth_indent(depth), Main::Fixed(LAYER_THUMB_SIZE), sq(LAYER_THUMB_SIZE));
+        let mut slots = Flex::row().slot_after(sp.xs, btn.0, btn.1);
+        if !compact { slots = slots.slot_after(sp.xs, btn.0, btn.1); }
+        slots = slots.slot_after(sp.xs + layer_depth_indent(depth), Main::Fixed(LAYER_THUMB_SIZE), sq(LAYER_THUMB_SIZE));
+        let selection_layer = selection_layer && !compact;
         let mut trail = sp.sm;
         if selection_layer {
             slots = slots.slot_after(trail, btn.0, btn.1);
@@ -264,7 +271,7 @@ impl LayerRowSlots {
         let mut next = || rects.next().unwrap_or(Rect::ZERO);
         Self {
             eye: next(),
-            sel: next(),
+            sel: if compact { Rect::ZERO } else { next() },
             thumb: next(),
             load: selection_layer.then(&mut next),
             mask: has_mask.then(|| (next(), next())),
@@ -273,6 +280,175 @@ impl LayerRowSlots {
             lock: next(),
             grip: can_drop_below.then(&mut next),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerRowHitGeometry {
+    pub row: Rect,
+    pub thumb: Rect,
+    pub grip: Option<Rect>,
+}
+
+impl LayerRowHitGeometry {
+    pub fn relative_to_body(row: Rect, slots: LayerRowSlots, body: Rect) -> Self {
+        Self { row, thumb: slots.thumb, grip: slots.grip }.translated(-body.x, -body.y)
+    }
+
+    pub fn translated(self, dx: f32, dy: f32) -> Self {
+        Self {
+            row: self.row.translate(dx, dy), thumb: self.thumb.translate(dx, dy),
+            grip: self.grip.map(|r| r.translate(dx, dy)),
+        }
+    }
+
+    pub fn at_body(self, body: Rect) -> Self { self.translated(body.x, body.y) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerRowControl { Visibility, Selection, Load, Link, Mask, Paper }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerRowElement { Row, Button, Drawing, Label }
+
+#[derive(Default)]
+pub struct LayerRowInteraction {
+    pub row: Interaction,
+    pub rename: Interaction,
+    controls: [Interaction; 6],
+}
+
+impl LayerRowInteraction {
+    pub fn set(&mut self, control: LayerRowControl, state: Interaction) { self.controls[control as usize] = state; }
+    fn get(&self, control: LayerRowControl) -> Interaction { self.controls[control as usize] }
+}
+
+pub struct LayerRowView<'a> {
+    pub row: Rect,
+    pub slots: LayerRowSlots,
+    pub body: Rect,
+    pub rename_box: Option<Rect>,
+    pub layer: &'a LayerState,
+    rename: Option<&'a InlineEditorGeometry>,
+    subtitle: Option<String>,
+}
+
+impl<'a> LayerRowView<'a> {
+    pub fn new(row: Rect, layer: &'a LayerState, m: &CapyMetrics, rename: Option<&'a InlineEditorGeometry>, opacity_override: Option<f32>) -> Self {
+        Self::with_mode(row, layer, m, rename, opacity_override, false)
+    }
+    pub fn with_mode(row: Rect, layer: &'a LayerState, m: &CapyMetrics, rename: Option<&'a InlineEditorGeometry>, opacity_override: Option<f32>, compact: bool) -> Self {
+        let slots = LayerRowSlots::for_mode(row, layer, m, compact);
+        let body = Rect::new(slots.thumb.x, row.y, (row.max_x() - slots.thumb.x).max(lm::BODY_HIT_MIN_WIDTH), row.height);
+        let rename_box = rename.map(|_| layer_rename_box_rect(row, slots.label, m));
+        Self { row, slots, body, layer, rename, rename_box,
+            subtitle: (!compact).then(|| layer_row_subtitle(rename.is_some(), opacity_override, &layer.description)).flatten() }
+    }
+
+    pub fn wants_thumbnail(&self) -> bool { self.layer.has_thumbnail && !self.layer.adjustment_effect }
+    pub fn hit_geometry(&self) -> LayerRowHitGeometry { LayerRowHitGeometry::relative_to_body(self.row, self.slots, self.body) }
+    pub fn controls(&self) -> impl Iterator<Item = (LayerRowControl, Rect)> {
+        use LayerRowControl as C;
+        let s = self.slots;
+        [Some((C::Visibility, s.eye)), Some((C::Selection, s.sel)), s.load.map(|r| (C::Load, r)),
+         s.mask.map(|(r, _)| (C::Link, r)), s.mask.map(|(_, r)| (C::Mask, r)), s.paper.map(|r| (C::Paper, r))]
+            .into_iter().flatten().filter(|(_, rect)| !rect.is_empty())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint<T, O>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, interaction: &LayerRowInteraction,
+        thumbnail: Option<u64>, mask_thumbnail: Option<u64>, dragging: bool,
+        mut element: impl FnMut(LayerRowElement, Rect, Option<&str>),
+    ) {
+        use {LayerIconTone as Tone, LayerRowControl as C, LayerRowElement as E};
+        let (layer, row, slots, ic) = (self.layer, self.row, self.slots, theme.metrics.icon);
+        let state = interaction.row.with(Interaction::SELECTED, layer.selected);
+        element(E::Row, row, Some(&layer.label));
+        paint_layer_row_frame(ctx, theme, row, dragging, state);
+        let visible = layer.visible && !layer.visibility_blocked;
+        paint_layer_icon(ctx, theme, slots.eye, if visible { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" },
+            ic.md, if visible { Tone::Active } else { Tone::Dim }, interaction.get(C::Visibility));
+        element(E::Button, slots.eye, Some("visibility"));
+        if !slots.sel.is_empty() {
+            paint_layer_icon(ctx, theme, slots.sel, layer.selection_icon, ic.md,
+                if layer.drawing || layer.selected { Tone::Accent } else { Tone::Subtle }, interaction.get(C::Selection));
+            element(E::Button, slots.sel, Some(layer.selection_icon));
+        }
+
+        let wants_thumb = self.wants_thumbnail();
+        element(E::Button, slots.thumb, None);
+        if wants_thumb { element(E::Drawing, slots.thumb, None); }
+        let folder_icon = layer.group.then_some(if layer.collapsed { "layer-folder-symbolic" } else { "layer-folder-open-symbolic" });
+        paint_layer_thumbnail(ctx, theme, &LayerThumbSpec {
+            rect: slots.thumb, texture_id: thumbnail,
+            fill_color: layer.fill_color.as_ref().map(|fc| crate::theme::srgb_from_rgb_color(fc.color)),
+            fallback_icon: (!wants_thumb).then(|| folder_icon.or(layer.content_icon.as_deref())).flatten(),
+            editing: layer.content_selected,
+            type_badge_icon: wants_thumb.then(|| folder_icon.or_else(|| (!layer.selection_layer).then_some(layer.content_icon.as_deref()).flatten())).flatten(),
+            pass_through_icon: layer.pass_through.then_some("layer-group-pass-through-symbolic"),
+            state,
+        });
+        if let Some(r) = slots.load {
+            let icon = "layer-selection-load-symbolic";
+            paint_layer_icon(ctx, theme, r, icon, ic.md, Tone::Active, interaction.get(C::Load));
+            element(E::Button, r, Some(icon));
+        }
+        if let Some((link, mask)) = slots.mask {
+            let icon = if layer.mask_linked { "layer-link-symbolic" } else { "layer-unlink-symbolic" };
+            paint_layer_icon(ctx, theme, link, icon, ic.xs, Tone::Subtle, interaction.get(C::Link));
+            element(E::Button, link, Some(icon));
+            element(E::Button, mask, None); element(E::Drawing, mask, None);
+            paint_layer_mask_thumbnail(ctx, theme, mask, mask_thumbnail, layer.mask_selected, !layer.mask_enabled, interaction.get(C::Mask));
+        }
+        if let Some(r) = slots.paper {
+            element(E::Button, r, Some("paper-texture"));
+            paint_paper_tile(ctx, theme, r, None, layer.content_selected && !wants_thumb, interaction.get(C::Paper));
+        }
+        if let Some(r) = slots.grip {
+            ctx.declare(r).icon("layer-grip-symbolic", theme.palette.secondary_text.with_alpha(0.45), Some(ic.md)).finish();
+        }
+        if layer.locked || layer.alpha_locked {
+            ctx.declare(slots.lock).icon(if layer.locked { "layer-lock-symbolic" } else { "layer-alpha-lock-symbolic" },
+                theme.palette.secondary_text, Some(ic.chevron)).finish();
+        }
+        if let (Some(geometry), Some(r)) = (self.rename, self.rename_box) {
+            paint_layer_inline_rename(ctx, theme, r, geometry, interaction.rename);
+            element(E::Label, r, Some(&geometry.display_text));
+        } else {
+            let title = paint_layer_row_labels(ctx, theme, row, slots.label, &layer.label, self.subtitle.as_deref(), !visible);
+            element(E::Label, title, Some(&layer.label));
+        }
+    }
+}
+
+pub fn paint_layer_connections<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, list: Rect,
+    layers: &[LayerState], connections: &[LayerConnection], visible: std::ops::Range<usize>,
+) {
+    paint_layer_connections_mode(ctx, theme, list, layers, connections, visible, false);
+}
+
+pub fn paint_layer_connections_mode<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, list: Rect,
+    layers: &[LayerState], connections: &[LayerConnection], visible: std::ops::Range<usize>, compact: bool,
+) {
+    if connections.is_empty() || visible.is_empty() { return; }
+    let m = &theme.metrics;
+    let order: std::collections::HashMap<_, _> = layers.iter().enumerate().map(|(i, l)| (l.id, i)).collect();
+    let anchor = &layers[visible.start];
+    let row = Rect::new(list.x, list.y + visible.start as f32 * m.layer_row_stride(), list.width, m.layer_row_height);
+    let column = LayerRowSlots::for_mode(row, anchor, m, compact).thumb.x - layer_depth_indent(anchor.depth);
+    for conn in connections {
+        let (Some(&a), Some(&b)) = (order.get(&conn.from), order.get(&conn.to)) else { continue; };
+        if a >= b || a >= visible.end || b < visible.start { continue; }
+        let kind = match conn.kind {
+            LayerRelationKind::Clip => LayerConnectionKind::Clip,
+            LayerRelationKind::Effect if b == a + 1 => LayerConnectionKind::Effect,
+            LayerRelationKind::Effect => continue,
+        };
+        let (top, bottom) = layer_connection_span(kind, list.y, m.layer_row_stride(), m.layer_row_height, a, b);
+        paint_layer_connection(ctx, theme, kind, column + layer_depth_indent(conn.depth), top, bottom);
     }
 }
 
@@ -323,194 +499,88 @@ pub fn paint_layer_row_frame<T, O>(
     }
 }
 
+fn tile_background<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, solid: Option<Color>) {
+    let c = &theme.palette;
+    let element = ctx.declare(rect).radii(Radii::uniform(LAYER_THUMB_RADIUS)).shape(ShapeKind::Squircle)
+        .border(Border::new(c.text.with_alpha(0.10), 1.0));
+    match solid {
+        Some(color) => element.fill(color),
+        None => element.fill_style(FillStyle::checker(4.0, c.checker_light.0, c.checker_dark.0)),
+    }.finish();
+}
+
+fn tile_content<T, O>(ctx: &mut PaintCtx<'_, T, O>, rect: Rect, texture_id: Option<u64>, tint: Color, fill: Option<Color>) {
+    let inset = rect.inset(Edges::all(1.0));
+    if inset.is_empty() { return; }
+    let radii = Radii::uniform((LAYER_THUMB_RADIUS - 1.0).max(0.0));
+    if let Some(tex) = texture_id {
+        ctx.with_clip(inset, radii, |ctx| {
+            ctx.declare(inset).image(tex, [0.0, 0.0, 1.0, 1.0], tint).finish();
+        });
+    } else if let Some(color) = fill {
+        ctx.declare(inset).fill(color).radii(radii).shape(ShapeKind::Squircle).finish();
+    }
+}
+
+fn tile_outline<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, editing: bool, state: Interaction, content: bool) {
+    let c = &theme.palette;
+    let (ink, width, offset, align) = if editing { (c.accent, 3.0, -2.0, StrokeAlign::Outside) }
+        else if state.is_pressed() { (c.text.with_alpha(if content { 0.35 } else { 0.28 }), 1.5, 0.0, StrokeAlign::Inside) }
+        else if state.is_hovered() { (c.text.with_alpha(if content { 0.22 } else { 0.28 }), 1.5, 0.0, StrokeAlign::Inside) }
+        else { return; };
+    ctx.declare(rect).radii(Radii::uniform(LAYER_THUMB_RADIUS)).shape(ShapeKind::Squircle)
+        .stroke(ink, width, offset, align).finish();
+}
+
 pub fn paint_layer_thumbnail<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    spec: &LayerThumbSpec<'_>,
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, spec: &LayerThumbSpec<'_>,
 ) {
     let c = &theme.palette;
-    let radii = Radii::uniform(LAYER_THUMB_RADIUS);
     if let Some(icon) = spec.fallback_icon && spec.texture_id.is_none() && spec.fill_color.is_none() {
-        ctx.declare(spec.rect)
-            .icon_id(IconId::intern(icon), c.text, Some(theme.metrics.icon.xl))
-            .finish();
+        ctx.declare(spec.rect).icon_id(IconId::intern(icon), c.text, Some(theme.metrics.icon.xl)).finish();
     } else {
-        let border = Border::new(c.text.with_alpha(0.10), 1.0);
-        ctx.declare(spec.rect)
-            .fill_style(FillStyle::checker(4.0, c.checker_light.0, c.checker_dark.0))
-            .radii(radii)
-            .shape(ShapeKind::Squircle)
-            .border(border)
-            .finish();
-        if let Some(tex) = spec.texture_id {
-            let inset = spec.rect.inset(Edges::all(1.0));
-            if !inset.is_empty() {
-                ctx.with_clip(inset, Radii::uniform((LAYER_THUMB_RADIUS - 1.0).max(0.0)), |ctx| {
-                    ctx.declare(inset)
-                        .image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE)
-                        .finish();
-                });
-            }
-        } else if let Some(rgba) = spec.fill_color {
-            let inset = spec.rect.inset(Edges::all(1.0));
-            if !inset.is_empty() {
-                ctx.declare(inset)
-                    .fill(rgba_from_slice(c.text, rgba))
-                    .radii(Radii::uniform((LAYER_THUMB_RADIUS - 1.0).max(0.0)))
-                    .shape(ShapeKind::Squircle)
-                    .finish();
-            }
-        }
+        tile_background(ctx, theme, spec.rect, None);
+        tile_content(ctx, spec.rect, spec.texture_id, Color::WHITE, spec.fill_color.map(|rgba| rgba_from_slice(c.text, rgba)));
     }
-    if spec.editing {
-        ctx.declare(spec.rect)
-            .radii(radii)
-            .shape(ShapeKind::Squircle)
-            .stroke(c.accent, 3.0, -2.0, StrokeAlign::Outside)
-            .finish();
-    } else if spec.state.contains(Interaction::PRESSED) {
-        ctx.declare(spec.rect)
-            .radii(radii)
-            .shape(ShapeKind::Squircle)
-            .stroke(c.text.with_alpha(0.35), 1.5, 0.0, StrokeAlign::Inside)
-            .finish();
-    } else if spec.state.contains(Interaction::HOVER) {
-        ctx.declare(spec.rect)
-            .radii(radii)
-            .shape(ShapeKind::Squircle)
-            .stroke(c.text.with_alpha(0.22), 1.5, 0.0, StrokeAlign::Inside)
-            .finish();
-    }
-    if let Some(icon) = spec.type_badge_icon {
-        let badge = Rect::new(
-            spec.rect.max_x() - LAYER_TYPE_BADGE_SIZE,
-            spec.rect.max_y() - LAYER_TYPE_BADGE_SIZE,
-            LAYER_TYPE_BADGE_SIZE,
-            LAYER_TYPE_BADGE_SIZE,
-        );
-        ctx.declare(badge)
-            .fill(c.text_input_fill)
-            .radii(Radii::uniform(2.0))
-            .finish();
-        ctx.declare(badge.inset(Edges::all(1.0)))
-            .icon_id(IconId::intern(icon), c.text, Some(LAYER_TYPE_BADGE_ICON))
-            .finish();
-    }
-    if let Some(icon) = spec.pass_through_icon {
-        let badge = Rect::new(
-            spec.rect.x,
-            spec.rect.max_y() - LAYER_TYPE_BADGE_SIZE,
-            LAYER_TYPE_BADGE_SIZE,
-            LAYER_TYPE_BADGE_SIZE,
-        );
-        ctx.declare(badge)
-            .fill(c.text_input_fill)
-            .radii(Radii::uniform(2.0))
-            .finish();
-        ctx.declare(badge.inset(Edges::all(1.0)))
-            .icon_id(IconId::intern(icon), c.accent, Some(LAYER_TYPE_BADGE_ICON))
-            .finish();
+    tile_outline(ctx, theme, spec.rect, spec.editing, spec.state, true);
+    for (icon, x, ink) in [
+        (spec.type_badge_icon, spec.rect.max_x() - LAYER_TYPE_BADGE_SIZE, c.text),
+        (spec.pass_through_icon, spec.rect.x, c.accent),
+    ] {
+        let Some(icon) = icon else { continue };
+        let badge = Rect::new(x, spec.rect.max_y() - LAYER_TYPE_BADGE_SIZE, LAYER_TYPE_BADGE_SIZE, LAYER_TYPE_BADGE_SIZE);
+        ctx.declare(badge).fill(c.text_input_fill).radii(Radii::uniform(2.0)).finish();
+        ctx.declare(badge.inset(Edges::all(1.0))).icon_id(IconId::intern(icon), ink, Some(LAYER_TYPE_BADGE_ICON)).finish();
     }
 }
 
 pub fn paint_layer_mask_thumbnail<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    texture_id: Option<u64>,
-    editing: bool,
-    disabled: bool,
-    state: Interaction,
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, texture_id: Option<u64>,
+    editing: bool, disabled: bool, state: Interaction,
 ) {
     let c = &theme.palette;
-    let radii = Radii::uniform(LAYER_THUMB_RADIUS);
-    ctx.declare(rect)
-        .fill_style(FillStyle::checker(4.0, c.checker_light.0, c.checker_dark.0))
-        .radii(radii)
-        .shape(ShapeKind::Squircle)
-        .border(Border::new(c.text.with_alpha(0.10), 1.0))
-        .finish();
-    let inset = rect.inset(Edges::all(1.0));
-    if !inset.is_empty() {
-        if let Some(tex) = texture_id {
-            let tint = if disabled { Color::WHITE.with_alpha(0.45) } else { Color::WHITE };
-            ctx.with_clip(inset, Radii::uniform((LAYER_THUMB_RADIUS - 1.0).max(0.0)), |ctx| {
-                ctx.declare(inset)
-                    .image(tex, [0.0, 0.0, 1.0, 1.0], tint)
-                    .finish();
-            });
-        } else {
-            let fill = if disabled { c.surface_strip.with_alpha(0.45) } else { c.text.with_alpha(0.72) };
-            ctx.declare(inset)
-                .fill(fill)
-                .radii(Radii::uniform((LAYER_THUMB_RADIUS - 1.0).max(0.0)))
-                .shape(ShapeKind::Squircle)
-                .finish();
-        }
-    }
+    tile_background(ctx, theme, rect, None);
+    let tint = if disabled { Color::WHITE.with_alpha(0.45) } else { Color::WHITE };
+    let fill = if disabled { c.surface_strip.with_alpha(0.45) } else { c.text.with_alpha(0.72) };
+    tile_content(ctx, rect, texture_id, tint, Some(fill));
     if disabled {
-        ctx.declare(rect)
-            .icon("layer-close-symbolic", c.error.with_alpha(0.85), Some(LAYER_TYPE_BADGE_ICON))
-            .finish();
+        ctx.declare(rect).icon("layer-close-symbolic", c.error.with_alpha(0.85), Some(LAYER_TYPE_BADGE_ICON)).finish();
     }
-    if editing {
-        ctx.declare(rect)
-            .radii(radii)
-            .shape(ShapeKind::Squircle)
-            .stroke(c.accent, 3.0, -2.0, StrokeAlign::Outside)
-            .finish();
-    } else if state.contains(Interaction::HOVER) || state.contains(Interaction::PRESSED) {
-        ctx.declare(rect)
-            .radii(radii)
-            .shape(ShapeKind::Squircle)
-            .stroke(c.text.with_alpha(0.28), 1.5, 0.0, StrokeAlign::Inside)
-            .finish();
-    }
+    tile_outline(ctx, theme, rect, editing, state, false);
 }
 
 pub fn paint_paper_tile<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    texture_id: Option<u64>,
-    editing: bool,
-    state: Interaction,
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, texture_id: Option<u64>,
+    editing: bool, state: Interaction,
 ) {
     let c = &theme.palette;
-    let radii = Radii::uniform(LAYER_THUMB_RADIUS);
-    ctx.declare(rect)
-        .fill(mix_opaque(c.panel_opaque, c.text, 0.14))
-        .radii(radii)
-        .shape(ShapeKind::Squircle)
-        .border(Border::new(c.text.with_alpha(0.10), 1.0))
-        .finish();
-    if let Some(tex) = texture_id {
-        let inset = rect.inset(Edges::all(1.0));
-        if !inset.is_empty() {
-            ctx.with_clip(inset, Radii::uniform((LAYER_THUMB_RADIUS - 1.0).max(0.0)), |ctx| {
-                ctx.declare(inset)
-                    .image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE)
-                    .finish();
-            });
-        }
+    tile_background(ctx, theme, rect, Some(mix_opaque(c.panel_opaque, c.text, 0.14)));
+    if texture_id.is_some() {
+        tile_content(ctx, rect, texture_id, Color::WHITE, None);
     } else {
-        ctx.declare(rect)
-            .icon("layer-paper-symbolic", c.secondary_text, Some(theme.metrics.icon.sm))
-            .finish();
+        ctx.declare(rect).icon("layer-paper-symbolic", c.secondary_text, Some(theme.metrics.icon.sm)).finish();
     }
-    if editing {
-        ctx.declare(rect)
-            .radii(radii)
-            .shape(ShapeKind::Squircle)
-            .stroke(c.accent, 3.0, -2.0, StrokeAlign::Outside)
-            .finish();
-    } else if state.contains(Interaction::HOVER) || state.contains(Interaction::PRESSED) {
-        ctx.declare(rect)
-            .radii(radii)
-            .shape(ShapeKind::Squircle)
-            .stroke(c.text.with_alpha(0.28), 1.5, 0.0, StrokeAlign::Inside)
-            .finish();
-    }
+    tile_outline(ctx, theme, rect, editing, state, false);
 }
 
 pub fn paint_add_paper_row<T, O>(
@@ -547,11 +617,17 @@ pub fn paint_add_paper_row<T, O>(
     let start_x = (rect.x + (rect.width - total) * 0.5).max(rect.x + LAYER_ROW_PAD_X);
     let ir = Rect::new(start_x, rect.y + (rect.height - m.icon.md) * 0.5, m.icon.md, m.icon.md);
     ctx.declare(ir).icon_id(IconId::intern(icon), ink, Some(m.icon.md)).finish();
-    let tr = Rect::new(ir.max_x() + gap, rect.y, (rect.max_x() - ir.max_x() - gap - 4.0).max(0.0), rect.height);
+    let tr = Rect::new(
+        ir.max_x() + gap,
+        rect.y + (rect.height - ts.line_height) * 0.5,
+        (rect.max_x() - ir.max_x() - gap - 4.0).max(0.0),
+        ts.line_height,
+    );
     if !tr.is_empty() {
         ctx.declare(tr)
             .text(label, ts, ink, TextAlign::Start)
             .text_truncate(TextTruncate::Ellipsis)
+            .max_lines(Some(1))
             .finish();
     }
 }
@@ -925,6 +1001,53 @@ mod tests {
         asm.list.commands
     }
 
+    fn group_row(id: u64) -> LayerState {
+        LayerState {
+            id, label: format!("Group {id}"), description: String::new(), selection_layer: false, quick_mask: false,
+            can_rename: true, has_thumbnail: false, content_icon: None, can_delete: true, swipe_actions: Vec::new(),
+            visible: true, visibility_blocked: false, adjustment_effect: false, opacity: 1.0, selected: false,
+            mask_selected: false, content_selected: false, selection_icon: "layer-selection-symbolic",
+            load_selection_tooltip: "", editing: false, drawing: false, has_mask: false, mask_enabled: false,
+            mask_linked: false, alpha_locked: false, locked: false, relationship: None, right_swipe: None,
+            pass_through: false, reference: false, group: true, object: false, can_drop_below: true,
+            drag_from_handle: true, drag_from_body: &[], depth: 0, collapsed: false, blend: 0,
+            blend_label: String::new(), paint_revision: 0, mask_revision: 0, mask_id: None, fill_color: None, paper: None,
+        }
+    }
+
+    #[test]
+    fn complete_idle_layer_row_has_no_background_quad_and_publishes_its_painted_slots() {
+        let row = Rect::new(0.0, 10.0, 280.0, 36.0);
+        let layer = group_row(1);
+        let mut reported = Vec::new();
+        let commands = paint_with(|ctx, theme| {
+            let view = LayerRowView::new(row, &layer, &theme.metrics, None, None);
+            let hit = view.body.translate(-52.0, -4.0);
+            let geometry = view.hit_geometry().at_body(hit);
+            assert_eq!(geometry.row, row.translate(-52.0, -4.0));
+            assert_eq!(geometry.thumb, view.slots.thumb.translate(-52.0, -4.0));
+            assert_eq!(geometry.grip, view.slots.grip.map(|r| r.translate(-52.0, -4.0)));
+            view.paint(ctx, theme, &LayerRowInteraction::default(), None, None, false,
+                |kind, rect, _| reported.push((kind, rect)));
+        });
+        assert!(!commands.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { .. })));
+        let thumb = LayerRowSlots::for_layer(row, &layer, &crate::CAPY_METRICS).thumb;
+        assert!(reported.contains(&(LayerRowElement::Button, thumb)));
+        assert!(commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, rect, .. }
+            if icon.as_str() == "layer-folder-open-symbolic" && rect.x >= thumb.x && rect.max_x() <= thumb.max_x())));
+    }
+
+    #[test]
+    fn layer_connections_use_real_order_when_both_endpoints_are_outside_the_visible_slice() {
+        let layers = [group_row(1), group_row(2), group_row(3)];
+        let list = Rect::new(0.0, 0.0, 280.0, 108.0);
+        let clip = LayerConnection { kind: LayerRelationKind::Clip, from: 1, to: 3, depth: 0 };
+        let effect = LayerConnection { kind: LayerRelationKind::Effect, ..clip };
+        let commands = paint_with(|ctx, theme| paint_layer_connections(ctx, theme, list, &layers, &[clip, effect], 1..2));
+        assert_eq!(commands.iter().filter(|cmd| matches!(cmd, DrawCmd::QuadSdf { .. })).count(), 1);
+        assert!(!commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { .. })));
+    }
+
     #[test]
     fn flat_row_emits_zero_quads_at_rest_and_borderless_selection_when_selected() {
         let idle = paint_with(|ctx, t| {
@@ -1019,7 +1142,6 @@ mod tests {
         let s0 = LayerRowSlots::compute(row, 0, false, false, false, false, m);
         let s1 = LayerRowSlots::compute(row, 1, false, false, false, false, m);
         assert!((s1.thumb.x - s0.thumb.x - 8.0).abs() < 0.01);
-        assert!((s1.thumb.x - layer_row_thumb_x(0.0, 1, m)).abs() < 0.01);
 
         let ret = SwipeReturn { from: -144.0, to: 0.0, start_ns: 1_000_000 };
         assert!((ret.eval(1_000_000).0 + 144.0).abs() < 0.01);

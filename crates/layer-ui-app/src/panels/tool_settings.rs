@@ -1,63 +1,58 @@
 use ctk::{
-    Checkbox, Flex, ImeCursorState, Interaction, Main,
-    PointerPhase, ScrollAreaKey, ScrollView, SegmentedItem, SliderGroup, Span,
+    Flex, ImeCursorState, Interaction, Main,
+    PointerPhase, ScrollAreaKey, ScrollView, SliderGroup, Span,
     Update, hash_key, place,
 };
-use ctk_scene::{CursorIcon, Radii, Rect, Size, TextAlign};
-use layer_core::{EffectValue, GradientDefinition};
+use ctk_scene::{CursorIcon, Rect, Size, TextAlign};
 use layer_ui::{
-    CommandState, NumericKind, Panel, PanelScrollMeasurement, ToolActionRow, ToolSetItem,
-    ToolSetting, UiAction,
+    NumericKind, Panel, PanelScrollMeasurement, ToolSetting,
 };
 use layer_ui_kit::components::controls::{
-    TextRole, ToolSettingsRow, beside_row_rects, build_tool_settings_rows, labeled_segmented_rects,
-    paint_choice_grid,
-    paint_color_picker_sections, paint_segmented_entries, paint_tool_action_row,
+    TextRole, ToolChoiceItem, ToolControlStyle, ToolSettingsRow, beside_row_rects, build_tool_settings_rows, labeled_segmented_rects,
+    paint_color_picker_sections,
 };
 use layer_ui_kit::components::number_row::{
     NumberRow, NumberRowMode,
 };
 use layer_ui_kit::metrics::tool_settings::*;
-use layer_ui_kit::CapyCheckbox;
 
 use crate::SliderId;
 use crate::a11y::{slider_input_node_id, slider_node_id};
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, resolve_slider_fill_and_text};
 use crate::panels::{
-    AppIntent, AppSliderGroup, NumericPanelControls, PanelDeps, PanelEvent, PanelMeasureContext,
+    AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelMeasureContext,
     PanelModule, PanelPart, PanelPartKey,
-    dispatch_standard_panel_event, paint_context_menu_button, tool_choice_menu, menu_choice,
+    dispatch_standard_panel_event, paint_tool_choice_menu, paint_tool_controls,
 };
 
 const POLICY_SCROLL_OVERSCAN: f32 = 80.0;
 
 pub struct ToolSettingsPanel {
     pub(crate) sliders: AppSliderGroup,
-    pub(crate) scroll: ScrollView<AppIntent>,
+    pub(crate) scroll: ScrollView,
     controls: NumericPanelControls,
+    gradient: super::gradient::GradientEditor,
 }
 
 impl ToolSettingsPanel {
     pub fn new(scroll_key: ScrollAreaKey) -> Self {
         Self {
-            sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::ToolSetting(_))).with_hold_precision(),
+            sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::ToolSetting(_) | SliderId::GradientPosition { target: layer_ui::GradientDestination::Tool { .. }, .. })).with_hold_precision(),
             scroll: ScrollView::new(scroll_key),
-            controls: NumericPanelControls::new(Panel::ToolSettings),
+            controls: NumericPanelControls::new(Panel::ToolSettings), gradient: Default::default(),
         }
     }
 
     pub(crate) fn extra_revision(&self) -> u64 { self.controls.revision }
-    pub(crate) fn has_extra_interaction(&self) -> bool { self.controls.state.has_active_drag() }
-    pub(crate) fn is_editing(&self) -> bool { self.controls.state.is_editing() }
-    pub(crate) fn has_ime_preedit(&self) -> bool { self.controls.state.has_ime_preedit() }
-    pub(crate) fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
+    pub(crate) fn has_extra_interaction(&self) -> bool { self.controls.state.has_active_drag() || self.gradient.dragging() }
 
 }
 
 impl PanelModule for ToolSettingsPanel {
-    fn panel(&self) -> Panel { Panel::ToolSettings }
-    fn deps(&self) -> PanelDeps { crate::panels::panel_deps(Panel::ToolSettings) }
+    fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::InlineTextEditor> { self.controls.active_editor(node) }
+    fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
+
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         if ctx.snapshot.document.layer_tools.tool.picks_color() {
@@ -65,10 +60,10 @@ impl PanelModule for ToolSettingsPanel {
             let h = ctx.metrics.spacing.panel_inset * 2.0 + rows * MEASURE_ROW_HEIGHT;
             return (h, Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }));
         }
-        let count = ctx.snapshot.brush.tool_settings.len()
-            + ctx.snapshot.brush.tool_extra.len()
-            + ctx.snapshot.brush.tool_actions.len().min(4);
-        let h = ctx.metrics.spacing.panel_inset * 2.0 + count as f32 * MEASURE_ROW_HEIGHT;
+        let rows = build_tool_settings_rows(&ctx.snapshot.brush.tool_settings, &ctx.snapshot.brush.tool_extra,
+            &ctx.snapshot.brush.tool_actions, &ctx.snapshot.commands, &ctx.snapshot.settings.localization);
+        let gap = ctx.metrics.spacing.sm;
+        let h = ctx.metrics.spacing.panel_inset * 2.0 + rows.iter().map(|row| row.height(ctx.inner_width, gap) + gap).sum::<f32>();
         (h, Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
     }
 
@@ -131,8 +126,8 @@ impl PanelModule for ToolSettingsPanel {
                 let mut combined = if event.phase == PointerPhase::Down {
                     self.controls.blur(&mut self.sliders, || ctx.alloc_action_seq())
                 } else { Update::ignored() };
-                combined.merge(dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders),
-                    PanelEvent::Pointer { event, part, hit_rect, ctx }));
+                combined.merge(self.gradient.pointer(event, part, hit_rect).unwrap_or_else(|| dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders),
+                    PanelEvent::Pointer { event, part, hit_rect, ctx })));
                 if event.phase == PointerPhase::Down && combined.consumed
                     && let Some(PanelPart::Slider { id, .. }) = part
                 { combined.push_focus(self.controls.slider_node(id)); }
@@ -140,11 +135,15 @@ impl PanelModule for ToolSettingsPanel {
             }
             PanelEvent::Scroll { delta, modifiers, part } => self.controls.wheel(&mut self.sliders, delta, modifiers, part)
                 .unwrap_or_else(|| dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders), PanelEvent::Scroll { delta, modifiers, part })),
-            PanelEvent::Key { key, focused, ctx } => self.controls.key(&mut self.sliders, key, focused, ctx),
+            PanelEvent::Key { key, focused, ctx } => {
+                let upd = self.gradient.key(key, focused, ctx);
+                if upd.consumed { upd } else { self.controls.key(&mut self.sliders, key, focused, ctx) }
+            }
             PanelEvent::Ime(ime) => self.controls.ime(&mut self.sliders, ime),
             PanelEvent::FocusLost(node) => self.controls.focus_lost(&mut self.sliders, node),
             PanelEvent::Cancel => {
                 let mut out = self.controls.cancel(&mut self.sliders);
+                out.merge(self.gradient.cancel());
                 out.merge(dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders), PanelEvent::Cancel));
                 out
             }
@@ -176,7 +175,8 @@ impl ToolSettingsPanel {
                 let (grid_r, setting_rects) = beside_row_rects(
                     r, (*columns).max(1) as usize, choice_items.len(), settings.len(), row_gap, m.spacing.lg,
                 );
-                paint_choice_grid_row(ctx, grid_r, idx, (*columns).max(1) as usize, choice_items);
+                paint_tool_controls(ctx, grid_r, ToolControlStyle::Grid { columns: *columns as usize },
+                    choice_items.iter().map(ToolChoiceItem::Choice), |i| hash_key((8u8, idx, i)));
                 for (s, sr) in settings.iter().zip(setting_rects) {
                     self.paint_setting_row(ctx, s, sr);
                 }
@@ -184,67 +184,42 @@ impl ToolSettingsPanel {
             ToolSettingsRow::Choice { label, labeled: true, segmented: true, items, .. } => {
                 let (lr, seg_r) = labeled_segmented_rects(r, items.len(), &m);
                 ctx.text(lr, label, TextRole::Body, TextAlign::Start);
-                paint_segmented_choices(ctx, seg_r, idx, items);
+                paint_tool_controls(ctx, seg_r, ToolControlStyle::Segmented { vertical: false },
+                    items.iter().map(ToolChoiceItem::Choice), |i| hash_key((4u8, idx, i)));
             }
             ToolSettingsRow::Choice { label, segmented: true, items, .. } => {
                 let seg_r = paint_titled_slot(ctx, r, label, CHOICE_SEG_HEIGHT);
-                paint_segmented_choices(ctx, seg_r, idx, items);
+                paint_tool_controls(ctx, seg_r, ToolControlStyle::Segmented { vertical: false },
+                    items.iter().map(ToolChoiceItem::Choice), |i| hash_key((4u8, idx, i)));
             }
             ToolSettingsRow::Choice { label, columns: Some(cols), items, .. } => {
                 let grid_r = paint_titled_slot(ctx, r, label, (r.height - m.typography.label.line_height).max(SEG_BTN_SIZE));
-                paint_choice_grid_row(ctx, grid_r, idx, (*cols).max(1) as usize, items);
+                paint_tool_controls(ctx, grid_r, ToolControlStyle::Grid { columns: *cols as usize },
+                    items.iter().map(ToolChoiceItem::Choice), |i| hash_key((8u8, idx, i)));
             }
             ToolSettingsRow::Choice { label, items, .. } => {
                 let btn_r = paint_titled_slot(ctx, r, label, SEG_BTN_SIZE);
-                let sel = items.iter().find(|i| i.selected).or_else(|| items.first());
-                let key = hash_key((5u8, idx));
-                let model = tool_choice_menu(label, items);
-                paint_context_menu_button(ctx, btn_r, sel.filter(|i| !i.icon.is_empty()).map(|i| i.icon),
-                    sel.map_or("", |i| i.label.as_ref()), key, model);
+                paint_tool_choice_menu(ctx, btn_r, label, hash_key((5u8, idx)), items.iter().map(ToolChoiceItem::Choice));
             }
-            ToolSettingsRow::CheckItem(item) => paint_checkbox(
-                ctx, r, hash_key((1u8, idx)), item.selected, item.label.as_ref(), item.enabled, item.action.clone(),
-            ),
-            ToolSettingsRow::Gradient(control) => {
-                let bar_r = paint_titled_slot(ctx, r, control.label.as_str(), m.typography.header.line_height);
-                ctx.record(ElementKind::CustomDrawing, bar_r, None);
-                let def_grad = GradientDefinition::default();
-                let grad = match &control.value { EffectValue::Gradient(g) => g, _ => &def_grad };
-                ctx.gradient_bar(bar_r, Radii::uniform(m.radius.control), grad, None);
+            ToolSettingsRow::CheckItem(item) => paint_tool_controls(ctx, r, ToolControlStyle::Check { compact: false },
+                std::iter::once(ToolChoiceItem::Choice(item)), |_| hash_key((1u8, idx))),
+            ToolSettingsRow::Gradient(control) => self.gradient.paint(ctx, r, control, &self.controls, !control.disabled),
+            ToolSettingsRow::Action { state, checkable } => {
+                let (style, code) = if *checkable { (ToolControlStyle::Check { compact: false }, 2u8) } else { (ToolControlStyle::Button, 3u8) };
+                paint_tool_controls(ctx, r, style, std::iter::once(ToolChoiceItem::Command(state)), |_| hash_key((code, idx)));
             }
-            ToolSettingsRow::Action { state, checkable: true } => paint_checkbox(
-                ctx, r, hash_key((2u8, idx)), state.selected, state.label.as_ref(),
-                state.enabled, UiAction::Invoke { command: state.id },
-            ),
-            ToolSettingsRow::Action { state, checkable: false } => {
-                let key = hash_key((3u8, idx));
-                let st = ctx.action_state(key, state.enabled).with(Interaction::SELECTED, state.selected);
-                ctx.control_button(r, state.label.as_ref(), true, st);
-                if state.enabled { ctx.push_action_hit(r, key, UiAction::Invoke { command: state.id }); }
-            }
-            ToolSettingsRow::CommandGroup { label, segmented: true, commands } => {
-                let seg_r = paint_titled_slot(ctx, r, label, SEG_BTN_SIZE);
-                paint_command_segmented(ctx, seg_r, idx, commands);
-            }
-            ToolSettingsRow::CommandGroup { label, segmented: false, commands } => {
+            ToolSettingsRow::CommandGroup { label, segmented, commands } => {
                 let btn_r = paint_titled_slot(ctx, r, label, SEG_BTN_SIZE);
-                let sel = commands.iter().find(|c| c.selected).or_else(|| commands.first());
-                let key = hash_key((6u8, idx));
-                let model = commands.iter().any(|c| c.enabled).then(|| layer_ui::ContextMenu {
-                    title: label.to_string(),
-                    sections: vec![commands.iter().map(|c| {
-                        let mut item = menu_choice(c.label.as_ref(), UiAction::Invoke { command: c.id }, c.selected);
-                        item.enabled = c.enabled;
-                        item.icon = c.icon.map(Into::into);
-                        item
-                    }).collect()],
-                });
-                paint_context_menu_button(ctx, btn_r, sel.and_then(|c| c.icon),
-                    sel.map_or("", |c| c.label.as_ref()), key, model);
+                let items = commands.iter().copied().map(ToolChoiceItem::Command);
+                if *segmented {
+                    paint_tool_controls(ctx, btn_r, ToolControlStyle::Segmented { vertical: false }, items, |i| hash_key((7u8, idx, i)));
+                } else {
+                    paint_tool_choice_menu(ctx, btn_r, label, hash_key((6u8, idx)), items);
+                }
             }
-            ToolSettingsRow::ActionRow { row_kind, commands } => {
-                paint_action_row(ctx, r, idx, *row_kind, commands, brush_changed);
-            }
+            ToolSettingsRow::ActionRow { row_kind, commands } => paint_tool_controls(ctx, r,
+                ToolControlStyle::ActionRow { kind: *row_kind, brush_changed },
+                commands.iter().copied().map(ToolChoiceItem::Command), |i| hash_key((9u8, idx, i))),
         }
     }
 
@@ -318,81 +293,6 @@ fn paint_titled_slot(ctx: &mut PanelContentContext<'_>, r: Rect, label: &str, h:
     Rect::new(r.x, r.y + m.typography.label.line_height, r.width, h)
 }
 
-fn paint_checkbox(
-    ctx: &mut PanelContentContext<'_>, r: Rect, key: u64, checked: bool, label: &str,
-    enabled: bool, action: UiAction,
-) {
-    let state = ctx.action_state(key, enabled);
-    Checkbox { class: CapyCheckbox::Standard, rect: r, checked, label: Some(label), state }
-        .paint(&mut ctx.paint, ctx.theme);
-    ctx.record(ElementKind::Toggle, r, Some(label));
-    ctx.record(ElementKind::TextRun, r, Some(label));
-    if enabled { ctx.push_action_hit(r, key, action); }
-}
-
-fn paint_segmented_choices(ctx: &mut PanelContentContext<'_>, rect: Rect, row_idx: usize, items: &[ToolSetItem]) {
-    ctx.record(ElementKind::Segmented, rect, None);
-    let seg_items: Vec<SegmentedItem<'_>> = items.iter().enumerate().map(|(i, item)| {
-        let icon = (!item.icon.is_empty()).then_some(item.icon);
-        SegmentedItem {
-            label: icon.is_none().then_some(item.label.as_ref()), icon, selected: item.selected,
-            state: ctx.action_state(hash_key((4u8, row_idx, i)), item.enabled),
-        }
-    }).collect();
-    for seg in paint_segmented_entries(&mut ctx.paint, ctx.theme, rect, false, &seg_items) {
-        let item = &items[seg.index];
-        ctx.record(ElementKind::Toggle, seg.rect, Some(item.label.as_ref()));
-        if !item.icon.is_empty() { ctx.record(ElementKind::Icon, seg.rect, Some(item.icon)); }
-        else { ctx.record(ElementKind::TextRun, seg.rect, Some(item.label.as_ref())); }
-        if item.enabled { ctx.push_action_hit(seg.rect, hash_key((4u8, row_idx, seg.index)), item.action.clone()); }
-    }
-}
-
-fn paint_command_segmented(ctx: &mut PanelContentContext<'_>, rect: Rect, row_idx: usize, commands: &[&CommandState]) {
-    ctx.record(ElementKind::Segmented, rect, None);
-    let seg_items: Vec<SegmentedItem<'_>> = commands.iter().enumerate().map(|(i, cmd)| SegmentedItem {
-        label: cmd.icon.is_none().then_some(cmd.label.as_ref()), icon: cmd.icon,
-        selected: cmd.selected, state: ctx.action_state(hash_key((7u8, row_idx, i)), cmd.enabled),
-    }).collect();
-    for seg in paint_segmented_entries(&mut ctx.paint, ctx.theme, rect, false, &seg_items) {
-        let cmd = commands[seg.index];
-        ctx.record(ElementKind::Toggle, seg.rect, Some(cmd.label.as_ref()));
-        if let Some(icon) = cmd.icon { ctx.record(ElementKind::Icon, seg.rect, Some(icon)); }
-        else { ctx.record(ElementKind::TextRun, seg.rect, Some(cmd.label.as_ref())); }
-        if cmd.enabled {
-            ctx.push_action_hit(seg.rect, hash_key((7u8, row_idx, seg.index)), UiAction::Invoke { command: cmd.id });
-        }
-    }
-}
-
-fn paint_choice_grid_row(ctx: &mut PanelContentContext<'_>, rect: Rect, row_idx: usize, cols: usize, items: &[ToolSetItem]) {
-    let states: Vec<_> = items.iter().enumerate().map(|(i, item)| ctx.action_state(hash_key((8u8, row_idx, i)), item.enabled)).collect();
-    for cell in paint_choice_grid(&mut ctx.paint, ctx.theme, rect, row_idx, cols, items, &states) {
-        let item = &items[cell.index];
-        ctx.record(ElementKind::Toggle, cell.rect, Some(item.label.as_ref()));
-        if let Some(ir) = cell.icon_rect { ctx.record(ElementKind::Icon, ir, Some(item.icon)); }
-        if let Some(tr) = cell.text_rect { ctx.record(ElementKind::TextRun, tr, Some(item.label.as_ref())); }
-        if item.enabled { ctx.push_action_hit(cell.rect, cell.key, item.action.clone()); }
-    }
-}
-
-fn paint_action_row(
-    ctx: &mut PanelContentContext<'_>, rect: Rect, row_idx: usize, row_kind: ToolActionRow,
-    commands: &[&CommandState], brush_changed: bool,
-) {
-    let states: Vec<_> = commands.iter().enumerate().map(|(i, cmd)| ctx.action_state(hash_key((9u8, row_idx, i)), cmd.enabled)).collect();
-    let painted = paint_tool_action_row(
-        &mut ctx.paint, ctx.theme, rect, row_idx, row_kind, commands, brush_changed, &states,
-    );
-    for p in painted {
-        let cmd = commands[p.index];
-        ctx.record(ElementKind::Button, p.rect, Some(cmd.label.as_ref()));
-        if let Some(ir) = p.icon_rect && let Some(ic) = cmd.icon { ctx.record(ElementKind::Icon, ir, Some(ic)); }
-        if let Some(tr) = p.text_rect { ctx.record(ElementKind::TextRun, tr, Some(cmd.label.as_ref())); }
-        if cmd.enabled { ctx.push_action_hit(p.rect, p.key, UiAction::Invoke { command: cmd.id }); }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -400,7 +300,7 @@ mod tests {
     use ctk::text_edit::{KEYSYM_ESCAPE, KEYSYM_RETURN};
     use ctk::{ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerEvent, PointerPhase};
     use layer_ui::{
-        ColorPickerAction, CommandId, Localizer, Platform, ToolOption, UiChange,
+        ColorPickerAction, CommandId, Localizer, Platform, ToolActionRow, ToolOption, ToolSetItem, UiAction, UiChange,
         UiLanguage, UiSession, UiSnapshot, regions,
     };
     use layer_ui_kit::components::controls::push_tool_option_rows;
@@ -532,11 +432,37 @@ mod tests {
     }
 
     #[test]
+    fn mounted_tool_choice_pointer_and_accessibility_use_the_same_live_action() {
+        let (mut s, mut host) = build_host();
+        s.dispatch(UiAction::Invoke { command: CommandId::TonalSelect }).unwrap();
+        host.update_snapshot(Arc::new(snapshot_of(&s)), 2);
+        host.build_scene([1440.0, 900.0], 1.0, Some(true), 3);
+        let tree = host.build_accessibility_tree();
+        let (rect, node, action) = host.hits().iter().find_map(|(rect, hit)| {
+            host.parts().with_panel(*hit, |panel, part| {
+                let PanelPart::Action { key, action } = part else { return None };
+                if panel != Panel::ToolSettings { return None; }
+                let node = crate::panel_ctx::panel_button_base_node(panel, &PanelPartKey::Action(*key))?;
+                let a11y = tree.nodes.iter().find(|(n, _)| *n == node)?.1.clone();
+                a11y.is_selected().is_some().then_some((*rect, node, action.clone()))
+            }).flatten()
+        }).expect("mounted tool settings segmented choice");
+        let a11y = &tree.nodes.iter().find(|(n, _)| *n == node).unwrap().1;
+        assert_eq!(a11y.bounds(), Some(ctk::a11y::ak_rect(rect)));
+        assert!(a11y.supports_action(accesskit::Action::Click) && a11y.supports_action(accesskit::Action::Focus));
+        let at = host.apply_accessibility_action(accesskit::ActionRequest {
+            action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,
+        }, 10);
+        assert_eq!(at.actions(), vec![action.clone()]);
+        assert_eq!(click_center(&mut host, rect, 20).actions(), vec![action]);
+    }
+
+    #[test]
     fn numeric_readout_click_owns_focus_expression_commit_escape_ime_and_cursor_hover() {
         let (mut s, mut host) = build_host();
         let initial = s.state().tool_settings.iter().find(|ts| ts.id == "size").unwrap().value;
         assert!((initial - 48.0).abs() > 1.0);
-        host.focus_canvas();
+        host.focus_canvas(0);
         assert_eq!(host.focused_a11y_node(), Some(DRAWING_CANVAS_NODE_ID));
 
         let readout_r = find_readout_rect(&host, "size");

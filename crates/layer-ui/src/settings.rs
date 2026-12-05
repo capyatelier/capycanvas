@@ -974,6 +974,8 @@ pub struct HostRequest {
 pub enum HostRequestKind {
     ColorSlot { slot: crate::ColorSlot, library: bool },
     PropertyColor { target: crate::PropertyColorTarget, color: layer_core::color::RgbColor, opaque: bool },
+    GradientColor { target: crate::GradientColorTarget, color: layer_core::color::RgbColor },
+    PaletteCommand { command: crate::PaletteCommand },
     AdjacentDrawing { forward: bool },
     Drawings,
     SelectDrawing { id: u64, close: bool },

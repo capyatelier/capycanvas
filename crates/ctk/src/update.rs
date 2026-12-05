@@ -264,6 +264,22 @@ impl<I> Update<I> {
         }
     }
 
+    pub fn flat_map<J>(self, mut f: impl FnMut(I) -> Update<J>) -> Update<J> {
+        let mut out = Update {
+            ops: Vec::with_capacity(self.ops.len()), consumed: self.consumed, rebuild: self.rebuild,
+            ime_changed: self.ime_changed, capture: self.capture, long_press: self.long_press,
+        };
+        for op in self.ops {
+            match op {
+                UpdateOp::Intent(i) => out.merge(f(i)),
+                UpdateOp::Effect(e) => out.push_effect(e),
+                UpdateOp::Focus(n) => out.push_focus(n),
+                UpdateOp::WindowCommand(cmd) => out.ops.push(UpdateOp::WindowCommand(cmd)),
+            }
+        }
+        out
+    }
+
     pub fn merge(&mut self, other: Self) {
         self.ops.extend(other.ops);
         self.consumed |= other.consumed;
@@ -273,5 +289,22 @@ impl<I> Update<I> {
         if other.capture != CaptureAction::None {
             self.capture = other.capture;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_map_preserves_original_and_expanded_operation_order_and_flags() {
+        let input = Update::ignored().with_focus(NodeId(1)).with_intent(2u8)
+            .with_effect(Effect::ClearOverride(TransformId::ROOT)).with_capture().with_ime_changed();
+        let mapped = input.flat_map(|id| Update::intent(id as u64).with_focus(NodeId(3)));
+        assert!(mapped.consumed && mapped.rebuild && mapped.ime_changed && mapped.requests_capture());
+        assert_eq!(mapped.ops, vec![UpdateOp::Focus(NodeId(1)), UpdateOp::Intent(2u64),
+            UpdateOp::Focus(NodeId(3)), UpdateOp::Effect(Effect::ClearOverride(TransformId::ROOT))]);
+        let released = Update::intent(1u8).with_capture().flat_map(|_| Update::<()>::ignored().with_release());
+        assert!(released.releases_capture());
     }
 }

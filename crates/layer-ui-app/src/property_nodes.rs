@@ -11,6 +11,7 @@ pub enum SliderId {
     ToolSetting(&'static str),
     LayerOpacity(u64),
     LayerProperty { layer: u64, key: String },
+    GradientPosition { target: layer_ui::GradientDestination, index: usize },
     ProofNumber(&'static str),
 }
 

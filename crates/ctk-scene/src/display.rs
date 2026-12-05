@@ -695,9 +695,26 @@ impl HitArc {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum HitMask {
+    Arc(HitArc),
+    OutsideCircle { center: [f32; 2], radius: f32 },
+}
+
+impl HitMask {
+    fn contains(self, rect: Rect, point: [f32; 2]) -> bool {
+        rect.contains(point) && match self {
+            Self::Arc(arc) => arc.contains(rect, point),
+            Self::OutsideCircle { center, radius } => {
+                (point[0] - rect.x - center[0]).hypot(point[1] - rect.y - center[1]) >= radius
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitRegion {
     pub id: NodeId,
-    pub arc: Option<HitArc>,
+    pub mask: Option<HitMask>,
     pub rect: Rect,
     pub shape: ShapeKind,
     pub radii: Radii,
@@ -711,7 +728,7 @@ impl HitRegion {
     }
 
     pub fn contains_at(&self, rect: Rect, point: [f32; 2]) -> bool {
-        self.arc.map_or_else(|| rect_contains_shape(rect, self.shape, self.radii, point), |arc| rect.contains(point) && arc.contains(rect, point))
+        self.mask.map_or_else(|| rect_contains_shape(rect, self.shape, self.radii, point), |mask| mask.contains(rect, point))
     }
 }
 
@@ -735,12 +752,12 @@ impl HitRegionBuilder {
         scroll_id: Option<ScrollId>,
     ) -> NodeId {
         let id = NodeId::from_raw((self.regions.len() + 1) as u32);
-        self.regions.push(HitRegion { id, rect, shape, radii, opaque, scroll_id, arc: None });
+        self.regions.push(HitRegion { id, rect, shape, radii, opaque, scroll_id, mask: None });
         id
     }
-    pub fn set_arc(&mut self, id: NodeId, arc: HitArc) {
+    pub fn set_mask(&mut self, id: NodeId, mask: HitMask) {
         if let Some(index) = self.index_of(id) {
-            self.regions[index].arc = Some(arc);
+            self.regions[index].mask = Some(mask);
         }
     }
 

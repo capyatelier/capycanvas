@@ -1,61 +1,40 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use accesskit::{NodeId, Role};
-use ctk::a11y::{labeled_button, labeled_node};
+use accesskit::NodeId;
 use ctk::{
     AnimProp, AnimTarget, Animation, CompositorMotionState, DEFAULT_DRAG_SLOP, DoubleClickTracker,
     Effect, Interaction, LocalHit, OptimisticDrag, PointerEvent, PointerPhase, Transition, Update,
     hash_key,
 };
-use ctk_scene::{GlassMode, Rect, TransformId};
+use ctk_scene::{GlassMode, TransformId};
 use layer_ui::{
-    BubbleAction, BubbleAdjustment, BubbleGrab, BubbleHit, BubbleKind, BubblePlacement, ColorWheelGeometry, ContactPhase, UiAction, UiSnapshot,
+    BubbleAction, BubbleAdjustment, BubbleCard, BubbleGrab, BubbleHit, BubblePlacement, ColorWheelGeometry, ContactPhase, Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::{
     CAPY_METRICS,
     components::bubble::{
-        BUBBLE_LIFTED_SCALE, BubbleHitPart, BubbleVisualState, paint_bubble,
+        BUBBLE_LIFTED_SCALE, BubbleA11y, BubbleVisualState, paint_bubble,
     },
+    components::surface::GlassState,
     metrics::bubble,
 };
 use crate::{
     a11y,
     glass::GlassSurfaceId,
-    hit::ComponentKey,
+    hit::{ComponentKey, PanelSlot},
     host::{CapyCtx, DirectGestureBinding, HostState},
     panels::AppIntent,
+    panel_ctx::{PanelRenderOutput, paint_mounted_panel},
     property_nodes::PropertyTarget,
-    retained::{CHROME_DEP_BUBBLES, CapyPaintCtx},
+    retained::{CHROME_DEP_BUBBLES, CHROME_DEP_LOCALIZATION, CapyPaintCtx, panel_deps_mask},
 };
 
 pub const BRUSH_STAMP_TEXTURE_BASE: u64 = 0x5000_0000;
 const BUBBLE_NODE_BASE: u64 = 85_000;
 const POLICY_BUBBLE_LIFT_DURATION_NS: u64 = 120_000_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BubblePart {
-    Face { id: u32, transform_id: TransformId },
-    HistoryHalf { id: u32, index: usize },
-    Ring { id: u32, ring_index: usize },
-    Bead { id: u32, bead_index: usize },
-    Wheel { id: u32 },
-    Intensity { id: u32 },
-    Choose { id: u32, index: usize },
-}
-impl BubblePart {
-    pub fn part_key(&self) -> u64 {
-        match self {
-            Self::Face { id, .. } => hash_key((1u8, *id)),
-            Self::HistoryHalf { id, index } => hash_key((2u8, *id, *index)),
-            Self::Ring { id, ring_index } => hash_key((3u8, *id, *ring_index)),
-            Self::Bead { id, bead_index } => hash_key((4u8, *id, *bead_index)),
-            Self::Wheel { id } => hash_key((5u8, *id)),
-            Self::Intensity { id } => hash_key((6u8, *id)),
-            Self::Choose { id, index } => hash_key((7u8, *id, *index)),
-        }
-    }
-}
+pub use layer_ui_kit::components::bubble::BubblePart;
 
 #[derive(Clone, Copy, Debug)]
 struct BubbleDragKind { id: u32, start: [f32; 2] }
@@ -108,10 +87,22 @@ pub struct BubblesController {
     contact: Option<BubbleContact>,
     last_ring_click: DoubleClickTracker<(u32, usize)>,
     last_intensity_click: DoubleClickTracker<u32>,
+    card_measure_key: Option<u64>,
 }
 impl BubblesController {
     pub fn new() -> Self { Self::default() }
     pub fn has_active_interaction(&self) -> bool { self.contact.is_some() }
+    pub(crate) fn measure_card(&mut self, snapshot: Option<&UiSnapshot>, key: u64, metrics: &layer_ui_kit::CapyMetrics) -> Option<UiAction> {
+        let Some((snap, id, card)) = snapshot.and_then(|snap| snap.bubbles.iter().find_map(|b| b.view.card.as_ref().map(|card| (snap, b.view.id, card)))) else {
+            self.card_measure_key = None;
+            return None;
+        };
+        let key = hash_key((key, id, card.full, card.size[0].to_bits()));
+        if self.card_measure_key == Some(key) { return None; }
+        self.card_measure_key = Some(key);
+        let (measurement, properties_height) = crate::panels::measure_bubble_card(snap, card, metrics);
+        (card.metrics != Some((measurement, properties_height))).then_some(UiAction::Bubble { action: BubbleAction::MeasureCard { id, measurement, properties_height } })
+    }
     pub fn is_dragging(&self, id: u32) -> bool {
         matches!(
             self.contact,
@@ -214,10 +205,11 @@ impl BubblesController {
                     });
                     Update::consumed().with_capture()
                 }
-                Some(part @ (P::Ring { id, .. } | P::Bead { id, .. })) => {
+                Some(p) => {
+                    let id = p.id();
                     let center = Self::current_center(state, id, pos);
                     let local = local_of(pos, center);
-                    let part = match part {
+                    let part = match p {
                         P::Ring { ring_index, .. } => {
                             if state.bubbles.last_ring_click.record((id, ring_index), pos, event.now_ns) {
                                 return act(A::ResetRing { id, position: local });
@@ -225,15 +217,6 @@ impl BubblesController {
                             BubbleAdjustment::Ring
                         }
                         P::Bead { .. } => BubbleAdjustment::Beads,
-                        _ => unreachable!(),
-                    };
-                    state.bubbles.contact = Some(BubbleContact::Adjust { id, center, part });
-                    act(part.action(id, C::Down, local)).with_capture()
-                }
-                Some(p @ (P::Wheel { id } | P::Intensity { id } | P::Choose { id, .. })) => {
-                    let center = Self::current_center(state, id, pos);
-                    let local = local_of(pos, center);
-                    let part = match p {
                         P::Wheel { .. } => {
                             let Some(snap) = state.snapshot.as_deref() else { return Update::ignored(); };
                             let Some((layout, colors)) = snap.bubbles.iter().find(|b| b.view.id == id).and_then(|b| b.view.color.zip(b.wheel.as_ref())) else { return Update::ignored(); };
@@ -379,6 +362,27 @@ fn bubble_glass_state(id: u32, snap: &UiSnapshot, state: &HostState) -> (bool, b
     let (mode, include) = state.glass.surface_state(GlassSurfaceId::Bubble(id), lifted || homing);
     (lifted, homing, mode, include)
 }
+pub(crate) fn card_panel(card: &BubbleCard) -> Panel {
+    if card.properties { Panel::Properties } else { Panel::Layers }
+}
+
+pub(crate) struct BubbleComponent {
+    pub id: u32,
+    pub panel_output: Option<Box<PanelRenderOutput>>,
+}
+impl BubbleComponent {
+    pub(crate) fn new(id: u32) -> Self { Self { id, panel_output: None } }
+    pub(crate) fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
+        let Some(snap) = ctx.frame().snapshot else { return; };
+        let has_card = snap.bubbles.iter().any(|b| b.view.id == self.id && b.view.card.is_some());
+        if has_card {
+            **self.panel_output.get_or_insert_with(Box::default) = PanelRenderOutput::default();
+        } else {
+            self.panel_output = None;
+        }
+        build_bubble(self.id, ctx, out, self.panel_output.as_deref_mut());
+    }
+}
 pub(crate) fn bubble_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
     ctx.frame().snapshot.is_some_and(|s| s.bubbles.iter().any(|b| b.view.id == id))
 }
@@ -391,15 +395,20 @@ pub(crate) fn bubble_fingerprint(id: u32, ctx: &CapyCtx<'_>) -> u64 {
     let (f, s) = (ctx.frame(), ctx.state());
     let Some(snap) = f.snapshot else { return 0 };
     let (lifted, homing, mode, include) = bubble_glass_state(id, snap, s);
-    let swatches = snap.bubbles.iter().find(|b| b.view.id == id).into_iter().flat_map(|b| b.view.brush_previews()).fold(0, |fp, p| hash_key((
+    let bubble = snap.bubbles.iter().find(|b| b.view.id == id);
+    let swatches = bubble.into_iter().flat_map(|b| b.view.brush_previews()).fold(0, |fp, p| hash_key((
         fp, p, s.panels.shared.brush_swatches.get(&p).copied(), s.panels.shared.brush_swatch_revs.get(&p).copied(),
     )));
-    s.generations.stamp_with(CHROME_DEP_BUBBLES, (
+    let panel = bubble.and_then(|b| b.view.card.as_ref()).map(card_panel);
+    let deps = panel.map_or(CHROME_DEP_BUBBLES, |panel| CHROME_DEP_BUBBLES | CHROME_DEP_LOCALIZATION | panel_deps_mask(crate::panels::panel_deps(panel)));
+    s.generations.stamp_with(deps, (
         swatches, s.bubbles.stamp_gens.get(&id).copied().unwrap_or(0), lifted, homing,
         std::mem::discriminant(&mode), include, f.scale.to_bits(), f.colors_fp,
+        panel.map(|p| s.panels.state_revision_for(PanelSlot::Bubble(id), p)),
     ))
 }
-pub(crate) fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
+
+fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>, output: Option<&mut PanelRenderOutput>) {
     let (f, s) = (ctx.frame(), ctx.state());
     let Some(snap) = f.snapshot else { return };
     let Some(bubble) = snap.bubbles.iter().find(|b| b.view.id == id) else { return };
@@ -408,27 +417,22 @@ pub(crate) fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_
     let owner = ComponentKey::Bubble(id);
     let Some(mount) = out.mount_id(&owner) else { return };
     let face_part = BubblePart::Face { id, transform_id: tx };
-    let bubble_nid = NodeId(BUBBLE_NODE_BASE + u64::from(id) * 4);
+    let ids = BubbleA11y {
+        parent: a11y::WORKSPACE_CONTAINER_NODE_ID,
+        root: NodeId(BUBBLE_NODE_BASE + u64::from(id) * 4),
+        card: NodeId(hash_key(("bubble-card", id))),
+    };
     let active_contact = lifted || s.bubbles.has_face_contact(id);
     let pressed_half = s.bubbles.pressed_history_half(id);
-    let face_state = if active_contact && pressed_half.is_none() {
-        Interaction::PRESSED
-    } else if active_contact {
-        Interaction::default()
-    } else {
-        let face_probe = LocalHit::probe(mount, face_part.part_key());
-        out.interaction_for_owned(&owner, &face_probe, Some(bubble_nid))
+    let mut interaction = |part: BubblePart, node, pressed| {
+        if active_contact {
+            if pressed { Interaction::PRESSED } else { Interaction::default() }
+        } else {
+            out.interaction_for_owned(&owner, &LocalHit::probe(mount, part.part_key()), Some(node))
+        }
     };
-    let half_states = if active_contact {
-        [0usize, 1].map(|index| {
-            if pressed_half == Some(index) { Interaction::PRESSED } else { Interaction::default() }
-        })
-    } else {
-        [0usize, 1].map(|index| {
-            let probe = LocalHit::probe(mount, BubblePart::HistoryHalf { id, index }.part_key());
-            out.interaction_for_owned(&owner, &probe, Some(NodeId(bubble_nid.0 + 1 + index as u64)))
-        })
-    };
+    let face_state = interaction(face_part, ids.root, pressed_half.is_none());
+    let half_states = [0, 1].map(|index| interaction(BubblePart::HistoryHalf { id, index }, ids.half(index), pressed_half == Some(index)));
     let mut parts = s.parts.take_bubble(mount);
     out.set_root_transform(tx);
     let stamp = s.bubbles.stamp_textures.get(&id).copied();
@@ -450,51 +454,19 @@ pub(crate) fn build_bubble(id: u32, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_
             swatch,
             wheel_display,
             visual,
-            mode,
-            |part| {
-                let part = match part {
-                    BubbleHitPart::Face => face_part,
-                    BubbleHitPart::HistoryHalf(index) => BubblePart::HistoryHalf { id, index },
-                    BubbleHitPart::Ring(ring_index) => BubblePart::Ring { id, ring_index },
-                    BubbleHitPart::Bead(bead_index) => BubblePart::Bead { id, bead_index },
-                    BubbleHitPart::Wheel => BubblePart::Wheel { id },
-                    BubbleHitPart::Intensity => BubblePart::Intensity { id },
-                    BubbleHitPart::Choose(index) => BubblePart::Choose { id, index },
-                };
-                parts.register_hit(mount, part.part_key(), part)
-            },
+            GlassState::new(mode, include),
+            Some(ids),
+            |part| parts.register_hit(mount, part.part_key(), part),
         );
-        if bubble.view.kind == BubbleKind::History && bubble.view.buttons.len() >= 2 {
-            out.a11y(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), bubble_nid, || {
-                labeled_node(
-                    Role::Group,
-                    format!("bubble-{id}"),
-                    &bubble.view.label,
-                    Some(painted.face_rect),
-                )
-            });
-            let half_sz = f.theme.metrics.bubble_history_btn_size;
-            for (idx, btn) in bubble.view.buttons.iter().take(2).enumerate() {
-                let hc = bubble.history[idx];
-                let hr = Rect::new(hc[0] - half_sz * 0.5, hc[1] - half_sz * 0.5, half_sz, half_sz);
-                let suffix = if idx == 0 { "undo" } else { "redo" };
-                out.a11y(Some(bubble_nid), NodeId(bubble_nid.0 + 1 + idx as u64), || {
-                    let mut n = labeled_button(format!("bubble-{id}-{suffix}"), &btn.label, hr);
-                    if !btn.enabled { n.set_disabled(); }
-                    n
-                });
-            }
-        } else {
-            out.a11y(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), bubble_nid, || {
-                let mut n = labeled_button(format!("bubble-{id}"), &bubble.view.label, painted.face_rect);
-                if !bubble.view.enabled { n.set_disabled(); }
-                n
+        if let (Some(card), Some(output)) = (&bubble.view.card, output) {
+            out.stamp_owner(owner);
+            out.with_clip(painted.face_rect, painted.face_radii, |out| {
+                paint_mounted_panel(s, f, out, PanelSlot::Bubble(id), card_panel(card), painted.face_rect, ids.card, snap, None, output, None);
             });
         }
         painted
     });
     s.parts.put_bubble(mount, parts);
-    if include { out.push_still_backdrop(res.face_rect, res.face_radii); }
     out.set_base_rect(res.bounds, lifted);
 }
 
@@ -697,6 +669,178 @@ mod tests {
             for action in update.actions() { session.dispatch(action.clone()).unwrap(); }
         }
         assert_eq!(session.state().brush.preset, brush);
+    }
+
+    #[test]
+    fn mounted_layer_bubble_measures_scrolls_restores_focus_and_retires_its_real_panel() {
+        use crate::{ComponentKey, PanelSlot, panels::PanelPart};
+        use layer_ui::{LayerAction, Panel};
+        let vp = [1600., 1000.];
+        let mut session = make_session();
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let control = ToolbarControl::Panel { panel: Panel::Layers };
+        layout.insert_tools(Panel::Toolbar, None, &[control]).unwrap();
+        let grab = layout.panels.iter().find_map(|cfg| {
+            let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+            let tile = tiles.iter().find(|t| t.control == control)?;
+            Some(BubbleGrab::Tile { panel: cfg.id, tile: tile.id })
+        }).expect("layers bubble tile");
+        session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+        let _ = session.finish_workspace_startup();
+        for _ in 0..28 { session.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap(); }
+        let id = spawn_bubble(&mut session, grab, [720., 450.]);
+        if session.bubbles().iter().find(|b| b.id == id).unwrap().card.is_none() {
+            session.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id, position: [0.; 2] } }).unwrap();
+        }
+        let layers_key = ComponentKey::Panel(PanelSlot::Bubble(id), Panel::Layers);
+        let properties_key = ComponentKey::Panel(PanelSlot::Bubble(id), Panel::Properties);
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let s0 = snap(&mut session, None, 1);
+        host.update_snapshot(s0.clone(), 0);
+        let built = host.build_scene(vp, 1., Some(true), 0);
+        let measure = built.actions.iter().find(|a| matches!(a, UiAction::Bubble { action: BubbleAction::MeasureCard { id: bid, .. } } if *bid == id)).expect("actual mounted card measurement");
+        session.dispatch(measure.clone()).unwrap();
+        let s1 = snap(&mut session, Some(&s0), 2);
+        host.update_snapshot(s1.clone(), 1);
+        let built = host.build_scene(vp, 1., Some(true), 1);
+        assert!(host.mount_parts_ptr(&layers_key).is_some());
+        assert!(host.mount_parts_ptr(&properties_key).is_none());
+        let has_blend_header = |host: &WorkspaceHost| host.hits().iter_entries().any(|(_, _, owner, hit)| *owner == layers_key
+            && host.parts().panel(*hit).is_some_and(|(_, part)| matches!(part, PanelPart::LayerBlendButton { .. })));
+        assert!(!has_blend_header(&host));
+        let (row_id, row_tx) = host.hits().iter_entries().find_map(|(_, _, owner, hit)| {
+            if *owner != layers_key { return None; }
+            match host.parts().panel(*hit)?.1 {
+                PanelPart::LayerRow { id, tx, .. } if s1.document.layers.iter().any(|l| l.id == id && l.has_thumbnail && !l.adjustment_effect) => Some((id, tx)),
+                _ => None,
+            }
+        }).expect("mounted thumbnail row");
+        let rev = s1.document.layers.iter().find(|l| l.id == row_id).unwrap().paint_revision;
+        assert!(built.requested_thumbnails.contains(&(row_id, rev, false)));
+        assert!(host.set_layer_thumbnail(row_id, false, rev, 0x1234));
+        let built = host.build_scene(vp, 1., Some(true), 2);
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 0x1234, transform, .. } if *transform == row_tx)));
+        let scroll = |host: &WorkspaceHost| host.hits().iter_entries().find_map(|(r, _, owner, hit)| {
+            if *owner != layers_key { return None; }
+            match host.parts().panel(*hit)?.1 {
+                PanelPart::ScrollArea { key, max_scroll_y, .. } if max_scroll_y > 0. => Some((key, [r.x + r.width * 0.5, r.y + r.height * 0.5])),
+                _ => None,
+            }
+        }).expect("mounted bubble scroll area");
+        let (scroll_key, point) = scroll(&host);
+        assert!(host.scroll_event(point, [0., 120.], 3_000_000).consumed);
+        let _ = host.build_scene(vp, 1., Some(true), 4_000_000);
+        let offset = host.scroll_offset(scroll_key);
+        assert!(offset > 0.);
+
+        let footer = |host: &WorkspaceHost| host.build_accessibility_tree().nodes.into_iter().find(|(_, n)| n.author_id() == Some("bubble-layer-properties")).unwrap().0;
+        let req = |target_node, action| accesskit::ActionRequest { action, target_tree: accesskit::TreeId::ROOT, target_node, data: None };
+        let open = footer(&host);
+        assert!(host.focus_entries().iter().any(|f| f.node == open));
+        let _ = host.apply_accessibility_action(req(open, accesskit::Action::Focus), 5_000_000);
+        assert_eq!(host.focused_a11y_node(), Some(open));
+        assert_eq!(host.focused_render_owner(), Some(ComponentKey::Bubble(id)));
+        let change = host.apply_accessibility_action(req(open, accesskit::Action::Click), 6_000_000);
+        assert!(change.actions().iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Properties { id: bid } } if *bid == id)));
+        for action in change.actions() { session.dispatch(action.clone()).unwrap(); }
+        let s2 = snap(&mut session, Some(&s1), 3);
+        host.update_snapshot(s2.clone(), 7_000_000);
+        let _ = host.build_scene(vp, 1., Some(true), 7_000_000);
+        assert!(host.mount_parts_ptr(&layers_key).is_none());
+        assert!(host.mount_parts_ptr(&properties_key).is_some());
+        let back = footer(&host);
+        assert_ne!(open, back);
+        let change = host.apply_accessibility_action(req(back, accesskit::Action::Click), 8_000_000);
+        for action in change.actions() { session.dispatch(action.clone()).unwrap(); }
+        let s3 = snap(&mut session, Some(&s2), 4);
+        host.update_snapshot(s3.clone(), 9_000_000);
+        let _ = host.build_scene(vp, 1., Some(true), 9_000_000);
+        let (restored_key, _) = scroll(&host);
+        assert!((host.scroll_offset(restored_key) - offset).abs() < 1.);
+        assert!(host.mount_parts_ptr(&properties_key).is_none());
+        session.dispatch(UiAction::Bubble { action: BubbleAction::Option { id, option: layer_ui::BubbleOption::Full { full: true } } }).unwrap();
+        let s4 = snap(&mut session, Some(&s3), 5);
+        host.update_snapshot(s4.clone(), 10_000_000);
+        let full = host.build_scene(vp, 1., Some(true), 10_000_000);
+        assert!(has_blend_header(&host));
+        assert!(full.actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::MeasureCard { id: bid, measurement, .. } } if *bid == id && measurement.fixed_height > layer_ui::PANEL_CONTENT_INSET * 2.)));
+        let stale = footer(&host);
+        session.dispatch(UiAction::Bubble { action: BubbleAction::PutBack { id } }).unwrap();
+        host.update_snapshot(snap(&mut session, Some(&s4), 6), 11_000_000);
+        let _ = host.build_scene(vp, 1., Some(true), 11_000_000);
+        assert!(host.mount_parts_ptr(&layers_key).is_none());
+        assert!(!host.focus_entries().iter().any(|f| f.node == stale));
+        assert!(host.apply_accessibility_action(req(stale, accesskit::Action::Click), 12_000_000).actions().is_empty());
+    }
+
+    #[test]
+    fn mounted_gpen_subtool_tears_once_into_canvas_and_keeps_tap_and_scroll_separate() {
+        use crate::panels::PanelPart;
+        let vp = [1600., 1000.];
+        let mut session = make_session();
+        session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
+        session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetPanelVisible { panel: layer_ui::Panel::Brushes, visible: true } }).unwrap();
+        session.set_viewport(vp, [1600, 1000]).unwrap();
+        let s0 = snap(&mut session, None, 1);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(s0.clone(), 0);
+        let _ = host.build_scene(vp, 1., Some(true), 0);
+        let source = |host: &WorkspaceHost| {
+            let (row, part) = host.hits().iter_entries().find_map(|(rect, _, _, hit)| {
+                let (_, part) = host.parts().panel(*hit)?;
+                matches!(part, PanelPart::ToolChoice { grab: BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } }, .. }).then_some((*rect, part))
+            }).expect("mounted G-Pen choice");
+            let PanelPart::ToolChoice { action, source, .. } = part else { unreachable!() };
+            let point = [row.x + row.width * 0.5, row.y + row.height * 0.5];
+            let bounds = host.hits().iter_entries().filter(|(rect, _, owner, _)| **owner == source && rect.contains(point))
+                .map(|(rect, _, _, _)| *rect).max_by(|a,b| (a.width*a.height).total_cmp(&(b.width*b.height))).unwrap();
+            (point, bounds, action)
+        };
+        let (start, bounds, tap) = source(&host);
+        let pointer = |host: &mut WorkspaceHost, phase, point, time| host.pointer_event(phase, PointerButton::Primary, point, vp, time);
+        assert!(pointer(&mut host, ContactPhase::Down, start, 1).actions().is_empty());
+        assert_eq!(pointer(&mut host, ContactPhase::Up, start, 2).actions(), vec![tap]);
+        let inside = [start[0], (start[1] + 20.).min(bounds.max_y() - 1.)];
+        assert!(inside[1] - start[1] > 6.);
+        assert!(pointer(&mut host, ContactPhase::Down, start, 3).actions().is_empty());
+        assert!(pointer(&mut host, ContactPhase::Move, inside, 4).actions().is_empty());
+        assert!(pointer(&mut host, ContactPhase::Up, inside, 5).actions().is_empty());
+        assert!(host.touch_event(10, ContactPhase::Down, start, vp, 6).actions().is_empty());
+        let touch = host.touch_event(10, ContactPhase::Move, [start[0], start[1] - 20.], vp, 7);
+        assert!(touch.actions().is_empty());
+        assert!(host.touch_event(10, ContactPhase::Cancel, start, vp, 8).actions().is_empty());
+
+        let _ = host.build_scene(vp, 1., Some(true), 9);
+        let (start, bounds, _) = source(&host);
+        let area = s0.layout_input.resolve(vp).work_area;
+        let dest = [area.x + area.width * 0.5, area.y + area.height * 0.5];
+        assert!(!bounds.contains(dest));
+        assert!(pointer(&mut host, ContactPhase::Down, start, 10).actions().is_empty());
+        let crossed = pointer(&mut host, ContactPhase::Move, dest, 11);
+        let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } };
+        assert_eq!(crossed.actions(), [ContactPhase::Down, ContactPhase::Move].map(|phase| UiAction::Bubble {
+            action: BubbleAction::Drag { grab, phase, position: dest, viewport: vp }
+        }));
+        for action in crossed.actions() { session.dispatch(action).unwrap(); }
+        let s1 = snap(&mut session, Some(&s0), 2);
+        assert_eq!(s1.bubbles.len(), 1);
+        let id = s1.bubbles[0].view.id;
+        assert!(s1.bubble_placements.iter().any(|p| p.id == id && p.lifted));
+        host.update_snapshot(s1.clone(), 12);
+        let _ = host.build_scene(vp, 1., Some(true), 12);
+        let end = [dest[0] + 20., dest[1] + 10.];
+        for phase in [ContactPhase::Move, ContactPhase::Up] {
+            let update = pointer(&mut host, phase, end, 13);
+            assert_eq!(update.actions(), vec![UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: end, viewport: vp } }]);
+            for action in update.actions() { session.dispatch(action).unwrap(); }
+        }
+        let s2 = snap(&mut session, Some(&s1), 3);
+        assert_eq!(s2.bubbles.len(), 1);
+        assert_eq!(s2.bubbles[0].view.id, id);
+        assert_eq!(s2.bubbles[0].view.preview, Some(1));
+        assert!(s2.bubble_placements.iter().any(|p| p.id == id && !p.lifted));
+        assert_eq!(session.state().brush.preset, 1);
     }
 
     #[test]

@@ -184,7 +184,6 @@ pub enum CapyUiEvent {
     WindowControlOrder(ctk::WindowControlOrder),
     FilterPreviewStatus { key: String, revision: u64, retained: Vec<Arc<str>> },
     WorkspaceCloseRecovery(bool),
-    FocusCanvas,
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
     Sync(mpsc::Sender<()>),
     #[cfg(any(test, feature = "test-support"))]
@@ -867,6 +866,10 @@ impl CapyCtkApp {
         self.host.resident_brush_swatch_rev(id)
     }
 
+    fn sync_content_focus(&self) {
+        self.non_canvas_focus.store(self.host.focused_a11y_node().is_some_and(|node| node != DRAWING_CANVAS_NODE_ID), Ordering::Release);
+    }
+
     fn convert_outcome(
         &mut self,
         out: UiEventOutcome,
@@ -906,6 +909,7 @@ impl CapyCtkApp {
             };
             ops.push(mapped);
         }
+        self.sync_content_focus();
         InputOutcome {
             ops,
             dirty: AppDirty {
@@ -1109,11 +1113,15 @@ impl CtkApp for CapyCtkApp {
                     PopupSlot::Menu => self.host.close_menu_popup(),
                     PopupSlot::Tooltip => self.host.close_tooltip_popup(),
                 };
-                AppDirty { a11y: changed, ..Default::default() }.into()
+                AppDirty { rebuild: changed && slot == PopupSlot::Menu, a11y: changed }.into()
             }
             AppInput::TransientDismissed { generation, .. } => {
                 let changed = self.host.dismiss_toolbar_preview(generation);
                 AppDirty { rebuild: changed, a11y: changed, ..Default::default() }.into()
+            }
+            AppInput::ContentFocus { now_ns } => {
+                let out = self.host.focus_canvas(now_ns);
+                self.convert_outcome(out, now_ns)
             }
             AppInput::WindowFocus(focused) => {
                 let changed = !focused && self.host.dismiss_all_popups();
@@ -1252,9 +1260,6 @@ impl CtkApp for CapyCtkApp {
                         let changed = self.host.set_workspace_close_recovery(open);
                         AppDirty { rebuild: changed, a11y: changed }
                     }
-                    CapyUiEvent::FocusCanvas => {
-                        AppDirty { a11y: self.host.focus_canvas(), ..Default::default() }
-                    }
                     CapyUiEvent::QueryTarget(target, reply) => {
                         let _ = reply.send(self.host.target_rect(target));
                         AppDirty::default()
@@ -1296,10 +1301,7 @@ impl CtkApp for CapyCtkApp {
     }
 
     fn build_a11y_tree(&mut self) -> accesskit::TreeUpdate {
-        let tree = self.host.build_accessibility_tree();
-        self.non_canvas_focus
-            .store(tree.focus != DRAWING_CANVAS_NODE_ID, Ordering::Release);
-        tree
+        self.host.build_accessibility_tree()
     }
 
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<CapyAction> {
@@ -1427,6 +1429,7 @@ impl CtkApp for CapyCtkApp {
     }
 
     fn ime_state(&mut self) -> ImeCursorState {
+        self.sync_content_focus();
         self.host.ime_state()
     }
 
@@ -2606,6 +2609,62 @@ mod tests {
     }
 
     #[test]
+    fn native_command_search_scene_enables_ime_until_the_editor_closes() {
+        let (mut session, initial) = make_test_session_and_snap();
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let mut snap = Arc::new(initial);
+        let viewport = [1400.0, 900.0];
+        app.notify(AppEvent::Snapshot { snapshot: Arc::clone(&snap), now_ns: 0 });
+        assert!(!app.build_scene(viewport, 1.0, 0).ime_active);
+        for (seq, action, active) in [
+            (1, UiAction::Invoke { command: layer_ui::CommandId::SearchCommands }, true),
+            (2, UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Close }, false),
+        ] {
+            let changed = session.dispatch(action).unwrap();
+            snap = Arc::new(snap.publish_session(&mut session, changed, seq));
+            app.notify(AppEvent::Snapshot { snapshot: Arc::clone(&snap), now_ns: seq });
+            assert_eq!(app.build_scene(viewport, 1.0, seq).ime_active, active);
+            assert_eq!(app.ime_state().enabled, active);
+        }
+    }
+
+    #[test]
+    fn content_focus_blurs_numeric_editor_and_commits_with_accessibility_off() {
+        let (_session, snap) = make_test_session_and_snap();
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let focus = Arc::new(AtomicBool::new(false));
+        let mut app = CapyCtkApp::new(Arc::clone(&focus), owner, Arc::new(CapyChrome::default()));
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
+        let viewport = [1400.0, 900.0];
+        app.build_scene(viewport, 1.0, 1);
+        let points: Vec<_> = app.host.hits().iter().map(|(r, _)| [r.x + r.width * 0.5, r.y + r.height * 0.5]).collect();
+        let probes = app.host.hit_probe(&points);
+        let pos = points.into_iter().zip(probes).find_map(|(pos, hit)| {
+            hit.is_some_and(|h| h.contains("NumericReadout") && h.contains("ToolSetting(\"size\")")).then_some(pos)
+        }).expect("mounted size readout");
+        for (phase, now_ns) in [(ctk::PointerPhase::Down, 2), (ctk::PointerPhase::Up, 3)] {
+            app.handle_input(AppInput::Pointer {
+                phase, source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+                pos, viewport, modifiers: ctk::KeyModifiers::default(), press_grant: None,
+                scene_seq: 0, input_ns: now_ns, now_ns,
+            });
+        }
+        assert!(app.ime_state().enabled);
+        assert!(focus.load(Ordering::Acquire), "focus receipt must update without AT tree publication");
+        let text = app.handle_input(AppInput::Ime {
+            ime: ctk::ImeEvent { commit: Some("38".into()), ..Default::default() }, input_ns: 4, now_ns: 4,
+        });
+        assert!(text.consumed);
+        let blur = app.handle_input(AppInput::ContentFocus { now_ns: 5 });
+        assert!(blur.ops.iter().any(|op| matches!(op, OutcomeOp::Action(CapyAction::Ui {
+            action: UiAction::SetToolSetting { id, value }, ..
+        }) if id == "size" && *value == 38.0)));
+        assert!(!app.ime_state().enabled && !focus.load(Ordering::Acquire));
+        assert!(app.handle_input(AppInput::ContentFocus { now_ns: 6 }).ops.is_empty());
+    }
+
+    #[test]
     fn native_control_order_event_applies_real_header_hits_and_is_idempotent() {
         let (_session, snap) = make_test_session_and_snap();
         let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
@@ -2780,7 +2839,7 @@ mod tests {
             title: "Other".into(),
             width: 100,
             height: 100,
-            active: true, modified: false,
+            active: true, modified: false, location: String::new(),
         }];
         let k_doc = snap.waveform_request(true).unwrap().revision;
         assert_ne!(k_log, k_doc);

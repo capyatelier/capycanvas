@@ -154,6 +154,7 @@ pub enum AppInput {
     },
     TransientDismissed { generation: u64, now_ns: u64 },
     WindowFocus(bool),
+    ContentFocus { now_ns: u64 },
     AccessibilityAction {
         request: accesskit::ActionRequest,
         now_ns: u64,
@@ -825,6 +826,7 @@ impl<App: CtkApp> UiLoop<App> {
                 self.a11y.set_focused(focused);
                 DispatchedMsg::input(AppInput::WindowFocus(focused), 0)
             }
+            UiMsg::ContentFocus => DispatchedMsg::input(AppInput::ContentFocus { now_ns: now }, 0),
             UiMsg::AccessibilityAction(request) => {
                 DispatchedMsg::input(AppInput::AccessibilityAction { request, now_ns: now }, now)
             }
@@ -1668,6 +1670,7 @@ mod tests {
                 }
                 AppInput::TransientDismissed { .. } => ("transient_dismissed", InputOutcome::default()),
                 AppInput::WindowFocus(_) => ("window_focus", InputOutcome::default()),
+                AppInput::ContentFocus { .. } => ("content_focus", InputOutcome::default()),
                 AppInput::AccessibilityAction { .. } => (
                     "a11y_action",
                     InputOutcome { ops: vec![OutcomeOp::Action("a11y")], ..Default::default() },
@@ -1917,6 +1920,7 @@ mod tests {
             UiMsg::Key { key: KeyPress { keysym: b'a' as u32, utf8: "a".into(), modifiers: ctk::KeyModifiers::default() }, input_ns: 170 },
             UiMsg::Ime { ime: ImeEvent { commit: Some("x".into()), ..Default::default() }, input_ns: 180 },
             UiMsg::WindowFocus(false),
+            UiMsg::ContentFocus,
             UiMsg::AccessibilityAction(accesskit::ActionRequest {
                 action: accesskit::Action::Click,
                 target_tree: accesskit::TreeId::ROOT,
@@ -1945,7 +1949,7 @@ mod tests {
         let recorded_inputs = inputs.lock().unwrap().clone();
         for tag in [
             "pointer", "secondary", "popup_motion", "popup_click", "popup_dismissed", "hover",
-            "touch", "scroll", "key", "ime", "window_focus", "a11y_action",
+            "touch", "scroll", "key", "ime", "window_focus", "content_focus", "a11y_action",
         ] {
             assert!(recorded_inputs.contains(&tag), "missing {tag} in {recorded_inputs:?}");
         }

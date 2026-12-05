@@ -9,6 +9,8 @@ pub struct HdrIntensityArc {
     end_angle: f32,
 }
 impl HdrIntensityArc {
+    pub const STEP: f64 = 0.1;
+
     pub fn range(stops: f32, depth: layer_core::color::SampleDepth) -> [f32; 2] {
         [(-2f32).min(stops.floor()), 6f32.max(stops.ceil()).min(depth.max_linear().log2())]
     }

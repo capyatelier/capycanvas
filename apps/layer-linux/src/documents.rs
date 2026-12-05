@@ -446,7 +446,7 @@ impl Documents {
         let select = row.first_child().and_downcast::<gtk::Button>().unwrap();
         let title = select.child().unwrap().last_child().and_downcast::<gtk::Label>().unwrap();
         title.set_label(&format!("{}{}", if label.modified { "• " } else { "" }, label.title));
-        select.set_tooltip_text(Some(&format!("{}\n{}", label.title, label.location)));
+        select.set_tooltip_text(Some(&layer_ui::DocumentTabLabel::tooltip_text(&label.title, &label.location)));
         select.update_property(&[gtk::accessible::Property::Label(&format!("Switch to {}", label.title))]);
         row.last_child().unwrap().set_tooltip_text(Some(&format!("Close {}", label.title)));
     }

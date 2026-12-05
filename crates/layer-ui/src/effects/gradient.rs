@@ -1,7 +1,7 @@
 use super::*;
 use layer_core::{ColorMixSpace,GradientDefinition,GradientStop};
 
-#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
+#[derive(Clone,Debug,PartialEq,Eq,Hash,Serialize,Deserialize)]
 #[serde(tag="kind",rename_all="snake_case")]
 pub enum GradientDestination {
     Tool {epoch:u64},

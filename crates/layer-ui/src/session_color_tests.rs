@@ -1130,6 +1130,44 @@ fn color_slot_context_keeps_slot_identity_and_opens_shared_palettes() {
     }
 }
 
+#[test]
+fn published_color_menu_reuses_its_inputs_and_updates_after_a_completed_wheel_contact() {
+    let mut s = session(Platform::Gtk);
+    let initial = UiSnapshot::from_state(s.state(), UiChange::default(), 0);
+    let mut published = initial.publish_session(&mut s, UiChange::default(), 0);
+    let slot = ContextTarget::ColorSlot { slot: ColorSlot::Foreground };
+    let wheel = ContextTarget::ColorWheel;
+    for target in [slot, ContextTarget::ColorSlot { slot: ColorSlot::Background }, wheel] {
+        assert_eq!(published.color_panel_menu(target).unwrap(), s.context_menu(target).unwrap());
+    }
+    let theme = s.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    let restyled = published.publish_session(&mut s, theme, 1);
+    assert!(!restyled.color_menu_changed(&published));
+    let camera = restyled.publish_session(&mut s, UiChange { regions: regions::CAMERA, ..Default::default() }, 2);
+    assert!(!camera.color_menu_changed(&restyled));
+    let key = KeyChord { key: "k".into(), command: true, shift: true, alt: true };
+    s.state.settings.shortcuts.insert("color.swap".into(), vec![key.clone()]);
+    published = camera.publish_session(&mut s, UiChange { regions: regions::SETTINGS, ..Default::default() }, 3);
+    assert!(published.color_menu_changed(&camera));
+    let updated = published.color_panel_menu(slot).unwrap();
+    assert_eq!(updated, s.context_menu(slot).unwrap());
+    assert_eq!(updated.sections[0][2].bindings, vec![key.native_binding(Platform::Gtk)]);
+
+    s.dispatch(UiAction::ColorContact { phase: ContactPhase::Down }).unwrap();
+    let move_change = s.dispatch(UiAction::Color { action: ColorAction::PickWheel {
+        part: ColorWheelPart::Field, point: [140., 70.], size: 200.,
+    } }).unwrap();
+    let moved = published.publish_session(&mut s, move_change, 4);
+    assert!(!moved.color_panel_menu(wheel).unwrap().sections[0][0].enabled);
+    let released = s.dispatch(UiAction::ColorContact { phase: ContactPhase::Up }).unwrap();
+    assert_ne!(released.regions & regions::BRUSH, 0);
+    let up = moved.publish_session(&mut s, released, 5);
+    assert!(up.color_menu_changed(&moved));
+    let history = up.color_panel_menu(wheel).unwrap();
+    assert_eq!(history, s.context_menu(wheel).unwrap());
+    assert!(history.sections[0][0].enabled && !history.sections[0][1].enabled);
+}
+
 fn wheel_drag(s: &mut UiSession<Recorder>, points: &[[f32; 2]]) {
     s.dispatch(UiAction::ColorContact { phase: ContactPhase::Down }).unwrap();
     for &point in points {
@@ -1317,4 +1355,31 @@ fn a_swap_during_a_wheel_contact_keeps_each_step_with_its_paint() {
     s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
     s.dispatch(UiAction::Color { action: ColorAction::Undo }).unwrap();
     assert_eq!(s.state.colors.background, original.foreground);
+}
+
+#[test]
+fn palette_context_rename_selects_the_exact_active_swatch_and_external_commands_are_requests() {
+    use layer_core::color::{RgbColor, RgbSpace};
+    let mut s = session(Platform::Gtk);
+    let action = |action| UiAction::Color { action: ColorAction::Library { action } };
+    s.dispatch(action(ColorLibraryAction::CreatePalette { name: "Context test".into() })).unwrap();
+    let palette = s.state.color_library.active;
+    let color = RgbColor::new(RgbSpace::Srgb, [0.23, 0.34, 0.45, 1.0]).unwrap();
+    for name in ["First", "Second"] { s.dispatch(action(ColorLibraryAction::Store { palette, name: name.into(), color })).unwrap(); }
+    let ids: Vec<_> = s.state.color_library.active_palette().swatches.iter().map(|swatch| swatch.id).collect();
+    s.dispatch(action(ColorLibraryAction::Use { id: ids[0] })).unwrap();
+    let model = s.state.color_library.context_menu(PaletteMenuTarget::Color { id: ids[1] }, 42, s.localization()).unwrap();
+    let rename = model.sections.iter().flatten().find_map(|item| match &item.action {
+        Some(a @ UiAction::PaletteCommand { request: 42, command: PaletteCommand::RenameColor { id } }) if *id == ids[1] => Some(a.clone()),
+        _ => None,
+    }).unwrap();
+    s.dispatch(rename.clone()).unwrap();
+    assert_eq!(s.state.color_library.selected, Some(ids[1]));
+    assert_eq!(s.state.color_library.selected_color_name(color, s.localization()), "Second");
+    s.dispatch(action(ColorLibraryAction::CreatePalette { name: "Another".into() })).unwrap();
+    assert_eq!(s.dispatch(rename).unwrap().regions, 0, "a stale swatch context cannot rename another palette");
+    let count = s.state.color_library.palettes.len();
+    s.dispatch(UiAction::PaletteCommand { request: 0, command: PaletteCommand::NewPalette }).unwrap();
+    assert_eq!(s.state.color_library.palettes.len(), count);
+    assert!(s.state.requests.iter().any(|r| matches!(r.kind, HostRequestKind::PaletteCommand { command: PaletteCommand::NewPalette })));
 }

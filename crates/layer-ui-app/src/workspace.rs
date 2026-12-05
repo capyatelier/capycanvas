@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::HashMap, sync::{Arc, OnceLock}};
 
-use accesskit::{NodeId, Rect as AkRect, Role};
+use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, focusable_node, labeled_button, labeled_node};
 pub use ctk::concentric_window_radii;
 use ctk::widget::tab_bar::{DockTabAllocation, TabSlideTracker};
@@ -16,12 +16,12 @@ use layer_ui::{
     ResizeEdge, ResolvedLayout, TabHit, UiAction, UiSnapshot, WorkspaceDragPresentation,
 };
 use layer_ui_kit::components::surface::{
-    GlassState, collapsed_column_divider, collapsed_column_icon, dock_tab_bar, dock_tab_item, drop_hint_overlay,
+    GlassState, collapsed_column_divider, collapsed_column_icon, dock_tab_bar, dock_tab_items, drop_hint_overlay,
     glass_surface_with_cutout, panel_bridge_surface, panel_grip, status_bubble_pill,
     tabbed_glass_shell,
 };
 use layer_ui_kit::{
-    CapySurface, bounds_to_rect, metrics::{panel, workspace},
+    CapySurface, bounds_to_rect, metrics::panel,
     rect_to_bounds,
 };
 use crate::{
@@ -31,7 +31,7 @@ use crate::{
     hit::{ComponentKey, PanelSlot},
     host::{CapyCtx, DirectGestureBinding, HostState},
     inventory::PanelInventory,
-    panel_ctx::{PanelA11y, PanelRenderOutput, paint_mounted_panel},
+    panel_ctx::{PanelRenderOutput, paint_mounted_panel},
     panels::AppIntent,
     property_nodes::{PropertyTarget, ScenePropertyNodes},
     retained::{
@@ -208,6 +208,19 @@ impl WorkspaceController {
         let changed = (offset - old).abs() > POLICY_SCROLL_EPSILON;
         if changed { strips.pending_scroll.insert(group, offset); }
         Some(changed)
+    }
+    pub(crate) fn reveal_tab(&mut self, group: u32, index: usize) -> Option<bool> {
+        let (point, delta) = {
+            let strips = self.tab_strips.borrow();
+            let strip = strips.geometry.groups.get(&group)?;
+            if strip.clip.is_empty() { return None; }
+            let offset = strips.pending_scroll.get(&group).copied().unwrap_or(strip.scroll_offset);
+            let tab = strip.tabs.get(index)?.translate(strip.scroll_offset - offset, 0.0);
+            let delta = if tab.x < strip.clip.x || tab.width > strip.clip.width { tab.x - strip.clip.x }
+                else { (tab.max_x() - strip.clip.max_x()).max(0.0) };
+            ([strip.clip.x + strip.clip.width * 0.5, strip.clip.y + strip.clip.height * 0.5], delta)
+        };
+        Some(self.scroll_tabs(group, point, [delta, 0.0]).unwrap_or(false))
     }
     pub(crate) fn has_size_transition(&self) -> bool { !self.size_transitions.is_empty() }
     pub(crate) fn surface_animating(&self, surface: GlassSurfaceId) -> bool {
@@ -854,27 +867,33 @@ fn declare_group_a11y(
             loc.text(MessageId::DOCUMENTS_DELIVERY_MOVE_GROUP).as_ref(), gr,
         ));
     }
-    if !out.declares_a11y() { return; }
-    let tabbar_ak = AkRect::new(
-        f64::from(gf.rect.x), f64::from(gf.rect.y),
-        f64::from(gf.rect.x + gf.rect.width), f64::from(gf.rect.y + workspace::TAB_A11Y_BAR_HEIGHT),
-    );
-    let mut tab_ids = Vec::with_capacity(g.panels.len());
-    for (idx, &panel) in g.panels.iter().enumerate() {
-        let tid = a11y::panel_tab_node_id(g.id, panel);
-        let bounds = strip.filter(|_| gf.interactive)
-            .and_then(|strip| strip.visible_tab(idx)).map_or(tabbar_ak, ak_rect);
-        if bounds.x1 <= bounds.x0 || bounds.y1 <= bounds.y0 { continue; }
-        let label = gf.layout.panel(panel).map_or_else(|_| panel.localized_label(loc).to_string(), |c| c.title_localized(loc));
-        out.a11y(None, tid, || a11y::labeled_tab(
-            format!("panel-tab-{}", a11y::panel_slug(panel)), &label, bounds,
-        ));
-        tab_ids.push(tid);
+    if gf.interactive && let Some(strip) = strip {
+        declare_dock_tabs(out, group_node_id, g.id, &g.panels, g.active, gf.layout, loc, strip);
     }
-    if !tab_ids.is_empty() {
-        let tablist_id = NodeId(a11y::PANEL_TABLIST_OFFSET + u64::from(g.id));
-        out.a11y(Some(group_node_id), tablist_id, || container_node(
-            Role::TabList, "", format!("{} Tabs", g.active.localized_label(loc)), tabbar_ak, tab_ids,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn declare_dock_tabs(
+    out: &mut CapyPaintCtx<'_>, parent: NodeId, group: u32, panels: &[Panel], active: Panel,
+    layout: &DockLayout, loc: &layer_ui::Localizer, strip: &DockTabAllocation,
+) {
+    if !out.declares_a11y() || !out.interactive || strip.clip.is_empty() { return; }
+    let mut children = Vec::with_capacity(panels.len());
+    for (idx, &panel) in panels.iter().enumerate() {
+        let Some(bounds) = strip.visible_tab(idx) else { continue };
+        let tid = a11y::panel_tab_node_id(group, panel);
+        out.a11y(None, tid, || {
+            let label = layout.panel(panel).map_or_else(|_| panel.localized_label(loc).to_string(), |c| c.title_localized(loc));
+            let mut node = a11y::labeled_tab(format!("panel-tab-{}", a11y::panel_slug(panel)), &label, ak_rect(bounds));
+            if panel == active { node.set_state_description(loc.text(MessageId::NATIVE_SEARCH_SELECTED).as_ref()); }
+            if strip.scroll_max > 0.0 { node.add_action(accesskit::Action::ScrollIntoView); }
+            node
+        });
+        children.push(tid);
+    }
+    if !children.is_empty() {
+        out.a11y(Some(parent), NodeId(a11y::PANEL_TABLIST_OFFSET + u64::from(group)), || container_node(
+            Role::TabList, "", format!("{} Tabs", active.localized_label(loc)), ak_rect(strip.clip), children,
         ));
     }
 }
@@ -911,7 +930,7 @@ impl GroupComponent {
             (s.generations.stamp(CHROME_DEP_WORKSPACE_UPDATE), gf.translation.map(f32::to_bits))
         });
         let bridge_cutout = f.resolved.and_then(|r| bridge_cutout_for_group(r, gf.group.id));
-        let sdr = (active == Panel::Color).then_some(f.panel_input.optimistic_sdr).flatten()
+        let sdr = (active == Panel::Color).then_some(f.optimistic_sdr).flatten()
             .map(|r| [r.exposure.to_bits(), r.headroom.to_bits()]);
         s.generations.stamp_with(CHROME_DEP_LOCALIZATION | panel_deps_mask(crate::panels::panel_deps(active)), (
             (
@@ -976,7 +995,7 @@ impl GroupComponent {
                 s.workspace.remember_tabs(gid, allocation.filter(|_| gf.interactive), gf.translation);
                 let mut inv = f.want_inventory.then(|| PanelInventory::new(format!("{active:?}"), gf.rect));
                 paint_mounted_panel(
-                    s, f, out, slot, active, body, PanelA11y { parent: group_node_id, bounds: gf.rect }, gf.snapshot,
+                    s, f, out, slot, active, body, group_node_id, gf.snapshot,
                     Some((gf.layout, g)), &mut self.panel_output, inv.as_mut(),
                 );
                 self.inventory = inv;
@@ -1026,23 +1045,9 @@ fn paint_group_tabs(
     let tab_drag = gf.drag_pres.and_then(|d| d.tab.as_ref()).filter(|t| t.group == group.id);
     let now_ns = f.now_ns;
     let reduced_motion = s.motion.reduced_motion() || gf.snapshot.settings.reduced_motion;
-    if tab_drag.is_none() {
-        tab_slides.clear();
-    } else {
-        tab_slides.retain(|p| group.panels.contains(p));
-    }
-    let (world_origin_x, loc) = (rect.x + gf.translation[0], &gf.snapshot.settings.localization);
-    let items: Vec<_> = group.panels.iter().enumerate().map(|(idx, &panel)| {
-        let mut item = dock_tab_item(out, theme, gf.layout, loc, panel, panel == group.active, group.tab_presentations.get(idx));
-        let target_dx = tab_drag.map_or(0.0, |td| td.preview.offsets.x(idx));
-        if tab_drag.is_some() {
-            tab_slides.set_target(panel, target_dx, now_ns, reduced_motion);
-            item.preview_dx = tab_slides.sample(&panel, target_dx, now_ns);
-        }
-        item.dragged_x_w = tab_drag.filter(|td| td.panel == panel)
-            .map(|td| (rect.x + td.preview.bounds.x - world_origin_x, td.preview.bounds.width));
-        item
-    }).collect();
+    let items = dock_tab_items(out, theme, gf.layout, &gf.snapshot.settings.localization,
+        &group.panels, group.active, &group.tab_presentations, tab_drag, tab_slides,
+        now_ns, reduced_motion, gf.translation[0]);
     let dragging = tab_drag.is_some()
         || is_group_dragged(group.id, gf.drag_pres, s.workspace.drag.as_ref())
         || s.workspace.is_dragging_tab_in(group.id);
@@ -1342,6 +1347,7 @@ mod tests {
 
     #[test]
     fn scrolling_a_mounted_dock_strip_updates_the_next_drag_geometry() {
+        use super::{a11y, ak_rect, MessageId, NodeId, Rect, Role};
         let viewport = [1600.0, 1000.0];
         let mut session = make_session();
         let group = session.state().workspace.layout.panel_group(Panel::Layers).unwrap();
@@ -1356,8 +1362,38 @@ mod tests {
             action: CustomizationAction::SetTabStyle { group, style: layer_ui::TabStyle::Name },
         }).unwrap();
         let mut host = WorkspaceHost::new();
-        host.update_snapshot(snap(&mut session, None, 1), 0);
+        let initial = snap(&mut session, None, 1);
+        host.update_snapshot(initial.clone(), 0);
         host.build_scene(viewport, 1.0, Some(true), 1);
+        let assert_tabs = |host: &WorkspaceHost| {
+            let g = host.resolved_layout().unwrap().groups.iter().find(|g| g.id == group).unwrap();
+            let tree = host.build_accessibility_tree();
+            let node = |id| tree.nodes.iter().find(|(key, _)| *key == id).map(|(_, node)| node).unwrap();
+            let list = node(NodeId(a11y::PANEL_TABLIST_OFFSET + u64::from(group)));
+            let grip = host.hits().iter().find_map(|(r, hit)| matches!(host.parts().workspace(*hit), Some(super::WorkspacePart::GroupGrip { group: id, .. }) if id == group).then_some(*r)).unwrap();
+            assert_eq!(list.role(), Role::TabList);
+            assert!(list.bounds().unwrap().x1 <= f64::from(grip.x));
+            let selected = initial.settings.localization.text(MessageId::NATIVE_SEARCH_SELECTED);
+            let mut hidden = Vec::new();
+            for &panel in &g.panels {
+                let id = a11y::panel_tab_node_id(group, panel);
+                assert!(list.children().contains(&id));
+                let tab = node(id);
+                assert_eq!(tab.role(), Role::Tab);
+                assert!(tab.supports_action(accesskit::Action::Click) && tab.supports_action(accesskit::Action::ScrollIntoView));
+                assert!(tab.is_selected().is_none(), "UIA Invoke must remain available");
+                assert_eq!(tab.state_description(), (panel == g.active).then_some(selected.as_ref()));
+                let hit = host.hits().iter().find_map(|(r, hit)| matches!(host.parts().workspace(*hit), Some(super::WorkspacePart::PanelTab { group: id, panel: p, .. }) if id == group && p == panel).then_some(*r));
+                if let Some(hit) = hit { assert_eq!(tab.bounds(), Some(ak_rect(hit))); }
+                else {
+                    assert_eq!(tab.bounds(), Some(ak_rect(Rect::ZERO)), "offscreen tab may not own the tabbar");
+                    hidden.push(panel);
+                }
+            }
+            hidden
+        };
+        let initially_hidden = assert_tabs(&host);
+        assert!(!initially_hidden.is_empty(), "actual native-sized strip must overflow");
         let visible = |host: &WorkspaceHost| host.hits().iter().find_map(|(rect, hit)| {
             matches!(host.parts().workspace(*hit), Some(super::WorkspacePart::PanelTab { group: id, .. }) if id == group)
                 .then_some([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5])
@@ -1371,9 +1407,25 @@ mod tests {
         host.touch_event(1, ContactPhase::Cancel, before, viewport, 3);
         assert!(host.scroll_event(before, [80.0, 0.0], 4).needs_rebuild);
         host.build_scene(viewport, 1.0, Some(true), 5);
+        assert_tabs(&host);
         let after = visible(&host);
         assert!(first_x(&host.touch_event(2, ContactPhase::Down, after, viewport, 6)) < old_x);
-        host.touch_event(2, ContactPhase::Cancel, after, viewport, 7);
+        let cancel = host.touch_event(2, ContactPhase::Cancel, after, viewport, 7);
+        for action in cancel.actions() { session.dispatch(action).unwrap(); }
+        let panel = *initially_hidden.last().unwrap();
+        let node = a11y::panel_tab_node_id(group, panel);
+        let request = |action| accesskit::ActionRequest { action, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None };
+        let reveal = host.apply_accessibility_action(request(accesskit::Action::ScrollIntoView), 8);
+        assert!(reveal.consumed && reveal.needs_rebuild && reveal.actions().is_empty());
+        host.build_scene(viewport, 1.0, Some(true), 9);
+        assert!(!assert_tabs(&host).contains(&panel));
+        let select = host.apply_accessibility_action(request(accesskit::Action::Click), 10);
+        assert!(select.actions().iter().any(|a| matches!(a, UiAction::SelectPanelTab { group: id, panel: p } if *id == group && *p == panel)));
+        for action in select.actions() { session.dispatch(action).unwrap(); }
+        host.update_snapshot(snap(&mut session, Some(&initial), 2), 11);
+        host.build_scene(viewport, 1.0, Some(true), 12);
+        assert_tabs(&host);
+        assert_eq!(host.resolved_layout().unwrap().groups.iter().find(|g| g.id == group).unwrap().active, panel);
     }
 
     #[test]

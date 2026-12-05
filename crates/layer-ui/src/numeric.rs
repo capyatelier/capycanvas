@@ -524,8 +524,8 @@ impl NumericControl {
         let text = bounded_numeric_text(source)?;
         let text = text.trim();
         if text.is_empty() { return self.default_value.ok_or(NumericError::ExpressionRequired); }
-        let text = if self.unit.is_empty() { text }
-            else { text.strip_suffix(&self.unit).unwrap_or(text).trim_end() };
+        let unit = if self.unit.is_empty() && self.scale == 100.0 { "%" } else { self.unit.as_str() };
+        let text = text.strip_suffix(unit).unwrap_or(text).trim_end();
         // fasteval has a diagnostic print() builtin. Number fields expose only
         // math, not string literals or diagnostic output.
         if text.contains(['"', '\''])
@@ -762,6 +762,7 @@ mod tests {
         let percent = expr(&NumericControl::percent(), "25+25%").unwrap();
         assert_eq!(percent.value, 0.5);
         assert_eq!(percent.text, "50 %");
+        assert_eq!(expr(&NumericControl::layer_opacity(), "37%").unwrap().value, 0.37);
     }
     #[test]
     fn slider_and_typed_limits_and_steps() {

@@ -1016,10 +1016,7 @@ mod wheel_button {
             let o = self.obj();
             let (w, h) = (o.width() as f64, o.height() as f64);
             if self.readout.get() {
-                let r = ColorPanelLayout::new((w * 2.) as f32)
-                    .map(|layout| layout.wheel[2] as f64 * 0.49 + 2.)
-                    .unwrap_or(1.);
-                x >= 0. && y >= 0. && x <= w && y <= h && (x - w).hypot(y - h) >= r
+                ColorPanelLayout::readout_contains([0., 0., w as f32, h as f32], [x as f32, y as f32])
             } else {
                 o.compute_bounds(&*o).is_some_and(|b| ColorPanelLayout::circle_contains(
                     [b.x(), b.y(), b.width(), b.height()], [x as f32, y as f32],

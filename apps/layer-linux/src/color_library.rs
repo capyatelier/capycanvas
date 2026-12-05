@@ -73,12 +73,12 @@ fn palette_choice_id(name: &str) -> Option<u64> {
 }
 impl PalettePanel {
     pub fn content_measurement(&self, width: i32) -> (f32, layer_ui::PanelScrollMeasurement) {
-        let (_, pitch) = crate::palette_grid::cells(width - 2 * layer_ui::PANEL_CONTENT_INSET as i32);
-        self.scroll.set_min_content_height(2 * pitch - crate::palette_grid::GAP);
-        self.scroll.set_max_content_height(4 * pitch - crate::palette_grid::GAP);
+        let grid = layer_ui::PaletteGridLayout::new(width - 2 * layer_ui::PANEL_CONTENT_INSET as i32);
+        self.scroll.set_min_content_height(grid.height_for_rows(layer_ui::PaletteGridLayout::VIEWPORT_MIN_ROWS));
+        self.scroll.set_max_content_height(grid.height_for_rows(layer_ui::PaletteGridLayout::VIEWPORT_MAX_ROWS));
         let height = self.root.measure(gtk::Orientation::Vertical, width).1 as f32;
         let viewport = self.scroll.measure(gtk::Orientation::Vertical, width - 2 * layer_ui::PANEL_CONTENT_INSET as i32).1 as f32;
-        (height, layer_ui::PanelScrollMeasurement { fixed_height: (height - viewport).max(0.), unit_height: pitch as f32 })
+        (height, layer_ui::PanelScrollMeasurement { fixed_height: (height - viewport).max(0.), unit_height: grid.pitch as f32 })
     }
     pub fn new() -> Rc<Self> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -606,7 +606,7 @@ impl PalettePanel {
         }
         model
     }
-    fn menu_command(self: &Rc<Self>, command: PaletteCommand) {
+    pub(crate) fn menu_command(self: &Rc<Self>, command: PaletteCommand) {
         let palette_name = |id| {
             self.library.borrow().as_ref().and_then(|l| {
                 l.palettes
@@ -807,11 +807,7 @@ impl PalettePanel {
         self.selector_label.set_text(&palette.name);
         self.selector
             .set_tooltip_text(Some(&layer_ui::NativeCaption::ChoosePalette { name: palette.name.clone() }.message(&workspace.localization())));
-        let name = self
-            .selected
-            .get()
-            .and_then(|id| library.swatch(id))
-            .map_or_else(|| library.color_name(current, &workspace.localization()), |s| s.name.clone());
+        let name = library.selected_color_name(current, &workspace.localization());
         self.name_label.set_text(&name);
         self.name
             .set_tooltip_text(Some(&format!("{name} · {}", copy.rename_help)));

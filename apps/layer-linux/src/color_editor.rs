@@ -1287,14 +1287,6 @@ pub fn show(workspace: &Rc<Workspace>, slot: ColorSlot) {
     });
 }
 
-pub fn choose(
-    workspace: &Rc<Workspace>,
-    definition: RgbColor,
-    accepted: impl FnOnce(&Rc<Workspace>, RgbColor) + 'static,
-) {
-    choose_opaque(workspace, definition, false, accepted);
-}
-
 pub(crate) fn edit_fill(workspace: &Rc<Workspace>, layer: u64, fill: layer_ui::LayerFillColor) {
     choose_opaque(workspace, fill.color, fill.opaque, move |workspace, color| {
         workspace.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Set { layer, key: fill.key, value: layer_core::EffectValue::Color(color) } });
@@ -1304,6 +1296,12 @@ pub(crate) fn edit_fill(workspace: &Rc<Workspace>, layer: u64, fill: layer_ui::L
 pub(crate) fn edit_property(workspace: &Rc<Workspace>, target: layer_ui::PropertyColorTarget, color: RgbColor, opaque: bool) {
     choose_opaque(workspace, color, opaque, move |workspace, color| {
         workspace.dispatch(UiAction::PropertyColorValue { target, color });
+    });
+}
+
+pub(crate) fn edit_gradient(workspace: &Rc<Workspace>, target: layer_ui::GradientColorTarget, color: RgbColor) {
+    choose_opaque(workspace, color, false, move |workspace, color| {
+        workspace.dispatch(UiAction::GradientColorValue { target, color });
     });
 }
 

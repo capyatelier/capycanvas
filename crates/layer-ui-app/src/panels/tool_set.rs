@@ -4,21 +4,23 @@ use layer_ui::{Panel, PanelScrollMeasurement, ToolSetView, UiSnapshot};
 use layer_ui_kit::metrics::panel::DEFAULT_MEASURE_HEIGHT;
 
 use crate::panel_ctx::PanelContentContext;
-use crate::panels::brushes::{measure_tool_set, paint_tool_set_presentation};
+use crate::panels::brushes::{ChoiceTear, measure_tool_set, paint_tool_set_presentation};
 use crate::panels::{
-    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
-    dispatch_standard_panel_event,
+    AppIntent, PanelEvent, PanelMeasureContext, PanelModule,
 };
 
 pub struct ToolSetPanel {
     panel: Panel,
-    pub(crate) scroll: ScrollView<AppIntent>,
+    pub(crate) scroll: ScrollView,
+    tear: ChoiceTear,
 }
 
 impl ToolSetPanel {
     pub fn new(panel: Panel, scroll_key: ScrollAreaKey) -> Self {
-        Self { panel, scroll: ScrollView::new(scroll_key) }
+        Self { panel, scroll: ScrollView::new(scroll_key), tear: ChoiceTear::default() }
     }
+    pub(crate) fn has_extra_interaction(&self) -> bool { self.tear.is_active() }
+    pub(crate) fn is_tearing(&self) -> bool { self.tear.is_tearing() }
 
     fn view<'a>(&self, snap: &'a UiSnapshot) -> &'a ToolSetView {
         match self.panel {
@@ -31,8 +33,6 @@ impl ToolSetPanel {
 }
 
 impl PanelModule for ToolSetPanel {
-    fn panel(&self) -> Panel { self.panel }
-    fn deps(&self) -> PanelDeps { PanelDeps::BRUSH_TOOL_SET }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         let view = self.view(ctx.snapshot);
@@ -51,7 +51,7 @@ impl PanelModule for ToolSetPanel {
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
-        dispatch_standard_panel_event(Some(&mut self.scroll), None, event)
+        self.tear.event(&mut self.scroll, event)
     }
 }
 

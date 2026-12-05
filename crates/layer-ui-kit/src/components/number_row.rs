@@ -532,11 +532,11 @@ mod tests {
             NumericFieldBegin { id: "size", rect, value: 24.0, font_size: UI_FONT_PX, scale: 1.0, policy: size_policy.clone() },
             &down,
         );
-        assert!(u.capture);
+        assert!(u.requests_capture());
         let up = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [170.0, 20.0], [400.0, 400.0], 2);
         let edit_u = ctrls.continue_pointer(&up, 1.0).unwrap();
         assert!(ctrls.is_editing() && !ctrls.has_active_drag());
-        assert!(edit_u.release && edit_u.ime_changed && edit_u.focus_edit == Some("size"));
+        assert!(edit_u.releases_capture() && edit_u.ime_changed && edit_u.intents_iter().eq([&NumericControlAction::FocusEdit("size")]));
 
         for (sym, ch) in [(0x0032, "2"), (0x0034, "4"), (0x002a, "*"), (0x0032, "2")] {
             let k = KeyPress { keysym: sym, utf8: ch.to_owned(), modifiers: KeyModifiers::default() };
@@ -544,17 +544,17 @@ mod tests {
         }
         let enter = KeyPress { keysym: 0xff0d, utf8: String::new(), modifiers: KeyModifiers::default() };
         let committed = ctrls.handle_key(&enter).unwrap();
-        assert!(committed.focus_clear && committed.ime_changed);
+        assert!(committed.ime_changed);
         assert!(matches!(
-            committed.actions.as_slice(),
-            [NumericControlAction::DirectValue { id: "size", value }] if (*value - 48.0).abs() < 1e-3
+            committed.intents_iter().cloned().collect::<Vec<_>>().as_slice(),
+            [NumericControlAction::ClearFocus, NumericControlAction::DirectValue { id: "size", value }] if (*value - 48.0).abs() < 1e-3
         ));
 
         let c1 = ctrls.label_click("size", [20.0, 20.0], 1_000, &size_policy);
-        assert!(c1.actions.is_empty());
+        assert!(!c1.has_intents());
         let c2 = ctrls.label_click("size", [21.0, 20.0], 100_000_000, &size_policy);
         assert!(matches!(
-            c2.actions.as_slice(),
+            c2.intents_iter().cloned().collect::<Vec<_>>().as_slice(),
             [NumericControlAction::DirectValue { id: "size", value }] if (*value - 16.0).abs() < 1e-3
         ));
 
@@ -573,8 +573,8 @@ mod tests {
             },
             &r_down,
         );
-        assert!(r_start.capture);
+        assert!(r_start.requests_capture());
         let r_cancel = ctrls.cancel();
-        assert_eq!(r_cancel.actions.len(), 1);
+        assert_eq!(r_cancel.intents_iter().count(), 1);
     }
 }

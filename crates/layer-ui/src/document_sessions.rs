@@ -495,6 +495,14 @@ impl DocumentTabLabel {
         args.set("number", id);
         localization.format(MessageId::DOCUMENTS_UNTITLED_NUMBERED, &args)
     }
+    pub fn location_for(file: &DocumentFileState, localization: &Localizer) -> String {
+        file.location.as_ref().map(|location| {
+            if location.uri.starts_with("browser:") { location.name.clone() } else { location.uri.clone() }
+        }).unwrap_or_else(|| localization.text(MessageId::DOCUMENTS_UNSAVED_DRAWING).to_string())
+    }
+    pub fn tooltip_text(title: &str, location: &str) -> String {
+        format!("{title}\n{location}")
+    }
     fn with_title(id: u64, file: &DocumentFileState, title: String, localization: &Localizer) -> Self {
         let title=if file.recovered {
             let mut args=FluentArgs::new();args.set("name",title);
@@ -506,17 +514,7 @@ impl DocumentTabLabel {
             modified: file.modified,
             uri: file.location.as_ref().map(|l| l.uri.clone()),
             export_uri: file.export_uri.clone(),
-            location: file
-                .location
-                .as_ref()
-                .map(|l| {
-                    if l.uri.starts_with("browser:") {
-                        l.name.clone()
-                    } else {
-                        l.uri.clone()
-                    }
-                })
-                .unwrap_or_else(|| localization.text(MessageId::DOCUMENTS_UNSAVED_DRAWING).to_string()),
+            location: Self::location_for(file, localization),
         }
     }
 }

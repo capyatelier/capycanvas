@@ -1,6 +1,6 @@
 use ctk::text_edit::{
     KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_KP_ENTER,
-    KEYSYM_LEFT, KEYSYM_PAGE_DOWN, KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_RIGHT,
+    KEYSYM_LEFT, KEYSYM_MENU, KEYSYM_PAGE_DOWN, KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_RIGHT,
 };
 use ctk::{KeyModifiers, KeyPress};
 
@@ -23,6 +23,7 @@ const VK_UP: u16 = 0x26;
 const VK_RIGHT: u16 = 0x27;
 const VK_DOWN: u16 = 0x28;
 const VK_DELETE: u16 = 0x2E;
+const VK_APPS: u16 = 0x5D;
 const VK_NUMPAD0: u16 = 0x60;
 const VK_NUMPAD9: u16 = 0x69;
 const VK_F1: u16 = 0x70;
@@ -61,6 +62,7 @@ fn vk_to_keysym(vk: u16, extended: bool, modifiers: KeyModifiers, utf8: &str) ->
         VK_RIGHT => KEYSYM_RIGHT,
         VK_DOWN => KEYSYM_DOWN,
         VK_DELETE => KEYSYM_DELETE,
+        VK_APPS => KEYSYM_MENU,
         VK_F1..=VK_F12 => KEYSYM_F1 + u32::from(vk - VK_F1),
         0x30..=0x39 => u32::from(vk),
         VK_NUMPAD0..=VK_NUMPAD9 => 0x0030 + u32::from(vk - VK_NUMPAD0),
@@ -192,6 +194,8 @@ mod tests {
         assert_eq!(vk_to_keysym(VK_ESCAPE, false, none, ""), KEYSYM_ESCAPE);
         assert_eq!(vk_to_keysym(VK_RETURN, false, none, ""), KEYSYM_RETURN);
         assert_eq!(vk_to_keysym(VK_RETURN, true, none, ""), KEYSYM_KP_ENTER);
+        assert_eq!(vk_to_keysym(VK_APPS, false, none, ""), KEYSYM_MENU);
+        assert_eq!(vk_to_keysym(VK_F1 + 9, false, none, ""), ctk::text_edit::KEYSYM_F10);
         assert_eq!(vk_to_keysym(b'K' as u16, false, ctrl, ""), b'k' as u32);
         assert_eq!(vk_to_keysym(b'N' as u16, false, ctrl_shift, ""), b'N' as u32);
         assert_eq!(vk_to_keysym(b'0' as u16, false, ctrl, ""), b'0' as u32);

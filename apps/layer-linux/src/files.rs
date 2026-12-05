@@ -193,6 +193,14 @@ impl Workspace {
                                     crate::color_editor::edit_property(&w, target, color, opaque);
                                     Ok(())
                                 }
+                                HostRequestKind::GradientColor { target, color } => {
+                                    crate::color_editor::edit_gradient(&w, target, color);
+                                    Ok(())
+                                }
+                                HostRequestKind::PaletteCommand { command } => {
+                                    w.palette_command(command);
+                                    Ok(())
+                                }
                                 HostRequestKind::Drawings => {
                                     w.show_drawings();
                                     Ok(())

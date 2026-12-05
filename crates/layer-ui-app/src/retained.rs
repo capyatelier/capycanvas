@@ -1,7 +1,7 @@
 use std::{hash::Hash, sync::Arc};
 pub use ctk::rect_bits;
 use ctk::{DepGenerations, DepMask, LocalHit};
-use layer_ui::{CommandState, UiSnapshot};
+use layer_ui::UiSnapshot;
 use crate::{hit::ComponentKey, panels::PanelDeps};
 
 const DEP_HEADER: u8 = 32; const DEP_LAYOUT: u8 = 33; const DEP_CUSTOMIZATION: u8 = 34;
@@ -96,6 +96,7 @@ impl StateGenerations {
                 || crate::popup::active_document_id_str(prev) != crate::popup::active_document_id_str(next),
                 PanelDeps::DOCUMENT_LAYERS);
             add(prev.document.layer_properties != next.document.layer_properties, PanelDeps::DOCUMENT_PROPERTIES);
+            add(prev.document.layer_tools.tool.picks_color() != next.document.layer_tools.tool.picks_color(), PanelDeps::BRUSH_TOOL_SETTINGS);
             if prev.document.tabs != next.document.tabs {
                 add(true, PanelDeps::DOCUMENT_TABS);
                 self.gens.bump_bit(DEP_HEADER);
@@ -114,10 +115,17 @@ impl StateGenerations {
             add(prev.brush.colors != next.brush.colors, PanelDeps::BRUSH_COLORS);
             let (pl, nl) = (&prev.brush.color_library, &next.brush.color_library);
             add(pl.active != nl.active || pl.selected != nl.selected || pl.history != nl.history
-                || pl.palettes.len() != nl.palettes.len() || pl.palettes.iter().zip(nl.palettes.iter())
-                    .any(|(a, b)| a.id != b.id || a.name != b.name || a.swatches.len() != b.swatches.len()),
-                PanelDeps::BRUSH_LIBRARY);
-            add(prev.brush.tool_settings != next.brush.tool_settings, PanelDeps::BRUSH_TOOL_SETTINGS);
+                || pl.palettes != nl.palettes || pl.pending_name != nl.pending_name, PanelDeps::BRUSH_LIBRARY);
+            let brush_changed = |brush: &layer_ui::snapshot::BrushSnapshot| {
+                brush.tool_set.subtools.iter().chain(&brush.tool_panels.tools.subtools)
+                    .any(|i| i.selected && i.changed)
+            };
+            let picker_controls = |p: &layer_ui::ColorPickerState| (p.calibrating, p.layer, p.can_sample_layer, p.sample_width, p.sample_sizes);
+            add(prev.brush.tool_settings != next.brush.tool_settings
+                || prev.brush.tool_extra != next.brush.tool_extra
+                || prev.brush.tool_actions != next.brush.tool_actions
+                || brush_changed(&prev.brush) != brush_changed(&next.brush)
+                || picker_controls(&prev.brush.color_picker) != picker_controls(&next.brush.color_picker), PanelDeps::BRUSH_TOOL_SETTINGS);
             add(prev.brush.tool_set != next.brush.tool_set || prev.brush.tool_panels != next.brush.tool_panels,
                 PanelDeps::BRUSH_TOOL_SET);
             add(prev.brush.tool_options != next.brush.tool_options
@@ -126,7 +134,14 @@ impl StateGenerations {
         }
         if !Arc::ptr_eq(&prev.commands, &next.commands) {
             any = true;
-            add(commands_selection_changed(&prev.commands, &next.commands), PanelDeps::COMMANDS);
+            add(prev.commands.as_ref() != next.commands.as_ref(), PanelDeps::COMMANDS);
+            let tool_command = |c: &&layer_ui::CommandState| next.brush.tool_actions.iter().any(|a| a.command == c.id);
+            add(prev.commands.iter().filter(tool_command).ne(next.commands.iter().filter(tool_command)), PanelDeps::BRUSH_TOOL_SETTINGS);
+            let navigator_command = |c: &&layer_ui::CommandState| layer_ui::NAVIGATOR_COMMANDS.contains(&c.id);
+            add(prev.commands.iter().filter(navigator_command).ne(next.commands.iter().filter(navigator_command)), PanelDeps::NAVIGATOR_COMMANDS);
+            let proof_command = |c: &&layer_ui::CommandState| matches!(c.id, layer_ui::CommandId::GamutWarning | layer_ui::CommandId::SoftProofSetup);
+            add(prev.commands.iter().filter(proof_command).map(|c| (c.id, c.enabled))
+                .ne(next.commands.iter().filter(proof_command).map(|c| (c.id, c.enabled))), PanelDeps::PROOF);
         }
         if !Arc::ptr_eq(&prev.camera, &next.camera) { any = true; add(true, PanelDeps::CAMERA); }
         if !Arc::ptr_eq(&prev.histograms, &next.histograms) { any = true; add(true, PanelDeps::HISTOGRAMS); }
@@ -135,6 +150,7 @@ impl StateGenerations {
         let headroom_diff = (prev.display_headroom - next.display_headroom).abs() > POLICY_HEADROOM_EPSILON;
         if prev.sdr_rendition != next.sdr_rendition || prev.preview_sdr != next.preview_sdr
             || prev.soft_proof != next.soft_proof || prev.gamut_warning != next.gamut_warning || headroom_diff
+            || prev.proof_mode != next.proof_mode || prev.proof_profile_name != next.proof_profile_name
         { any = true; add(true, PanelDeps::PROOF); }
         if prev.is_float_document != next.is_float_document
             || prev.hdr_display_available != next.hdr_display_available || headroom_diff
@@ -144,10 +160,6 @@ impl StateGenerations {
     }
 }
 
-fn commands_selection_changed(prev: &[CommandState], next: &[CommandState]) -> bool {
-    prev.len() != next.len()
-        || prev.iter().zip(next.iter()).any(|(a, b)| a.id != b.id || a.selected != b.selected)
-}
 pub type RetainedSubtree = ctk::RetainedSubtree<LocalHit, ComponentKey>;
 pub type SubtreeBuilder = ctk::SubtreeBuilder<LocalHit, ComponentKey>;
 pub type CapyPaintCtx<'a> = ctk::PaintCtx<'a, LocalHit, ComponentKey>;

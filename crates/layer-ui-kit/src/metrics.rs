@@ -29,8 +29,6 @@ pub mod bubble {
 }
 
 pub mod color {
-    pub const MIN_MEASURE_WIDTH: f32 = 128.0;
-    pub const MEASURE_EXTRA_HEIGHT: f32 = 14.0;
     pub const MIN_BODY_SIZE: f32 = 48.0;
     pub const FALLBACK_MIN_SIZE: f32 = 128.0;
     pub const FALLBACK_MAX_SIZE: f32 = 260.0;
@@ -154,8 +152,6 @@ pub mod overlay {
 }
 
 pub mod palettes {
-    pub const MEASURE_VISIBLE_ROWS: f32 = 4.0;
-    pub const MEASURE_SWATCH_GAP: f32 = 4.0;
     pub const MEASURE_CHROME_EXTRA: f32 = 28.0;
     pub const MIN_BODY_WIDTH: f32 = 32.0;
     pub const MIN_BODY_HEIGHT: f32 = 48.0;
@@ -183,9 +179,6 @@ pub mod properties {
     pub const CURVE_PLOT_HEIGHT: f32 = 124.0;
     pub const CURVE_ROW_HEIGHT: f32 = 152.0;
     pub const CURVE_MEASURE_HEIGHT: f32 = 160.0;
-    pub const GRADIENT_BAR_HEIGHT: f32 = 28.0;
-    pub const GRADIENT_ROW_HEIGHT: f32 = 68.0;
-    pub const GRADIENT_MEASURE_HEIGHT: f32 = 72.0;
     pub const SECTION_HEIGHT: f32 = 20.0;
     pub const SWATCH_WIDTH: f32 = 36.0;
     pub const MEASURE_TITLE_HEIGHT: f32 = 22.0;
@@ -213,17 +206,12 @@ pub mod properties {
     pub const CHOICE_MENU_MIN_WIDTH: f32 = 40.0;
     pub const COLOR_TRAIL_RESERVE: f32 = 48.0;
     pub const COLOR_LABEL_MIN_WIDTH: f32 = 24.0;
-    pub const GRADIENT_LABEL_GAP: f32 = 14.0;
 }
 
 pub mod sizes {
-    pub const TILE_HEIGHT: f32 = 44.0;
     pub const SLIDER_HEIGHT: f32 = 48.0;
-    pub const GRID_TOP_GAP: f32 = 10.0;
-    pub const MEASURE_GAP: f32 = 12.0;
     pub const MIN_BODY_SIZE: f32 = 24.0;
     pub const MIN_VIEWPORT_SIZE: f32 = 16.0;
-    pub const MIN_CELL_WIDTH: f32 = 28.0;
 }
 
 pub mod slider {
@@ -267,7 +255,6 @@ pub mod tool_settings {
     pub const SEGMENTED_HEIGHT: f32 = 28.0;
     pub const CHOICE_HEIGHT: f32 = 38.0;
     pub const CHECK_HEIGHT: f32 = 26.0;
-    pub const GRADIENT_HEIGHT: f32 = 36.0;
     pub const SEG_BTN_SIZE: f32 = 26.0;
     pub const MEASURE_ROW_HEIGHT: f32 = 48.0;
     pub const MIN_BODY_SIZE: f32 = 24.0;
@@ -309,5 +296,4 @@ pub mod workspace {
     pub const FLOATING_MIN_HEIGHT: f32 = 80.0;
     pub const TAB_GRIP_MIN_WIDTH: f32 = 24.0;
     pub const TAB_CLIP_MIN_WIDTH: f32 = 32.0;
-    pub const TAB_A11Y_BAR_HEIGHT: f32 = 28.0;
 }

@@ -891,6 +891,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         input_ns: u64,
     },
     WindowFocus(bool),
+    ContentFocus,
     AccessibilityActivated,
     AccessibilityAction(accesskit::ActionRequest),
     Touch {

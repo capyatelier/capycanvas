@@ -13,7 +13,7 @@ pub use color_shaders::{
 };
 pub use icons::capy_icons;
 pub use theme::{
-    BUBBLE_SPRING, CAPY_ICONS, CAPY_METRICS, CapyActionBar, CapyButton, CapyCheckbox, CapyClass,
+    BUBBLE_SPRING, CAPY_ICONS, CAPY_METRICS, CapyButton, CapyCheckbox, CapyClass,
     CapyDialog, CapyMenuButton, CapyMetrics, CapyPalette, CapySeparator, CapySlider, CapySurface,
     CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, DRAWER_ANIM_DURATION_NS, UI_FONT_PX,
     bounds_to_rect, color_from_glass, color_from_hex, default_platform, metric_style_tag,
@@ -26,7 +26,7 @@ mod tests {
     use std::path::Path;
 
     use ctk::{
-        ActionBarCatalog, ButtonCatalog, CheckboxCatalog, ColorTokens, DefaultTheme, DialogCatalog,
+        ButtonCatalog, CheckboxCatalog, ColorTokens, DefaultTheme, DialogCatalog,
         Interaction, MenuButtonCatalog, MenuCatalog, ScrollbarCatalog, SegmentedCatalog,
         SeparatorCatalog, SliderCatalog, SurfaceCatalog, SurfaceTone, TabBarCatalog,
         TextInputCatalog, ToastCatalog, ToggleCatalog, Tokens, TooltipCatalog,
@@ -253,7 +253,6 @@ mod tests {
         assert_ne!(swapped.tooltip_style(CapyClass, SurfaceTone::Opaque).surface_fill, dark.palette.popup_surface);
         assert_ne!(swapped.dialog_style(CapyDialog::Modal, SurfaceTone::Opaque, Interaction::NONE).surface_fill, dark.palette.surface);
         assert_ne!(swapped.toast_style(CapyToast::Info, SurfaceTone::Opaque).fill, dark.palette.surface);
-        assert_ne!(swapped.action_bar_style(CapyActionBar::Accent, SurfaceTone::Opaque, Interaction::NONE).button_fill, dark.palette.accent);
         assert_ne!(swapped.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::NONE).icon_color, dark.palette.text);
         assert_ne!(swapped.surface_style(CapySurface::Panel, SurfaceTone::Glass).tint, dark.palette.surface);
     }

@@ -69,7 +69,7 @@ pub use motion::{
 };
 pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountRegistry, PartTable, Target};
 pub use overlay::{
-    ActionBar, ActionBarItem, MenuKeyOutcome, MenuPopup, ModalDialog, ModalDialogButton,
+    MenuKeyOutcome, MenuPopup, ModalDialog, ModalDialogButton,
     ModalKeyAction, PopupA11yIds, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel,
     PopupStack, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction,
     TOOLTIP_DELAY_NS, ToastBanner, TooltipPhase, TooltipPopup,
@@ -89,9 +89,9 @@ pub use retained::{
     SubtreeSpliceTarget, SubtreeTransform, TransformRegistry, rect_bits,
 };
 pub use style::{
-    ActionBarCatalog, ActionBarStyle, Border, BorderTokens, BuildMeasureCtx,
+    Border, BorderTokens, BuildMeasureCtx,
     ButtonCatalog, ButtonStyle, CachedTextMeasurer, CheckboxCatalog, CheckboxStyle, ColorTokens,
-    ControlTransitions, DefaultActionBarClass, DefaultButtonClass, DefaultClass, DefaultDialogClass,
+    ControlTransitions, DefaultButtonClass, DefaultClass, DefaultDialogClass,
     DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,
     DefaultWindowControlClass, DialogCatalog, DialogStyle, ElevationTokens, FocusRing,
     GlassSurfaceStyle, IconNames, IconRole, IconTokens, Lerp, MenuButtonCatalog, MenuButtonStyle,
@@ -128,7 +128,7 @@ pub use widget::{
 };
 pub use window_chrome::{
     FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,
-    WindowChromeInteraction, WindowChromeState, WindowCommand, WindowControlA11yIds,
+    WindowChromeInteraction, WindowChromeState, WindowCommand,
     WindowControlButton, WindowControlLabels, WindowControlLayout, WindowControlMetrics, WindowControlOrder,
     WindowControls, concentric_window_radii, resolve_window_control_states,
 };

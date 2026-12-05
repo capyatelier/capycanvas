@@ -1,6 +1,6 @@
 use ctk::{Checkbox, Grid, Interaction, Span, Update, hash_key, place};
 use ctk_scene::{Rect, TextAlign};
-use layer_ui::{HistogramAction, MessageId, Panel, PanelScrollMeasurement, UiAction};
+use layer_ui::{ContextMenu, HistogramAction, MessageId, PanelScrollMeasurement, UiAction};
 use layer_ui_kit::CapyCheckbox;
 use layer_ui_kit::components::charts::{
     paint_flat_icon_button, paint_histogram_chart, paint_waveform_chart,
@@ -11,8 +11,8 @@ use layer_ui_kit::metrics::histogram::*;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
-    dispatch_standard_panel_event,
+    AppIntent, PanelEvent, PanelMeasureContext, PanelModule,
+    dispatch_standard_panel_event, menu_choice, paint_context_menu_button,
 };
 
 pub struct HistogramPanel {
@@ -24,8 +24,6 @@ impl HistogramPanel {
 }
 
 impl PanelModule for HistogramPanel {
-    fn panel(&self) -> Panel { if self.waveform { Panel::Waveform } else { Panel::Histogram } }
-    fn deps(&self) -> PanelDeps { PanelDeps::HISTOGRAMS }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         let t = ctx.metrics;
@@ -45,25 +43,28 @@ impl PanelModule for HistogramPanel {
         let view = if waveform { &ctx.snapshot.histograms.waveform } else { &ctx.snapshot.histograms.histogram };
         let shared_clip = &ctx.snapshot.histograms.histogram;
         let hist = |action| UiAction::Histogram { action };
-        let next_idx = |cur: u8, len: usize| if len == 0 { 0 } else { ((cur as usize + 1) % len) as u8 };
 
         let mut y = body.y + pad;
         let fb_src = loc.text(MessageId::COMMANDS_CANVAS);
         let fb_ch = loc.text(MessageId::RESOURCES_PARAMETER_CURVES_CURVE_0);
         let src_label = view.sources.get(view.source as usize).map_or(&*fb_src, |s| s.as_ref());
         let ch_label = view.channels.get(view.channel as usize).map_or(&*fb_ch, |s| s.as_ref());
-        let src_ui = hist(HistogramAction::Source { index: next_idx(view.source, view.sources.len()) });
-        ctx.menu_button(halves.cell(inner_w, 0).translate(content.x, y), None, src_label, Some((hash_key(1u8), src_ui)));
-        let next_ch = next_idx(view.channel, view.channels.len());
-        let ch_act = if waveform { HistogramAction::WaveformChannel { index: next_ch } } else { HistogramAction::Channel { index: next_ch } };
-        ctx.menu_button(halves.cell(inner_w, 1).translate(content.x, y), None, ch_label, Some((hash_key(2u8), hist(ch_act))));
+        let source_label = loc.text(MessageId::TOOLBAR_SOURCE);
+        let channel_label = loc.text(MessageId::NATIVE_COLOR_CHANNEL);
+        let source = ContextMenu { title: source_label.to_string(), sections: vec![view.sources.iter().enumerate().map(|(i, label)| menu_choice(label.to_string(), hist(HistogramAction::Source { index: i as u8 }), i == view.source as usize)).collect()] };
+        let channel = ContextMenu { title: channel_label.to_string(), sections: vec![view.channels.iter().enumerate().map(|(i, label)| {
+            let action = if waveform { HistogramAction::WaveformChannel { index: i as u8 } } else { HistogramAction::Channel { index: i as u8 } };
+            menu_choice(label.to_string(), hist(action), i == view.channel as usize)
+        }).collect()] };
+        paint_context_menu_button(ctx, halves.cell(inner_w, 0).translate(content.x, y), None, src_label, hash_key(("scope-source", waveform)), (!view.sources.is_empty()).then_some(source));
+        paint_context_menu_button(ctx, halves.cell(inner_w, 1).translate(content.x, y), None, ch_label, hash_key(("scope-channel", waveform)), (!view.channels.is_empty()).then_some(channel));
         y += m.control_height + m.spacing.sm;
 
         let footer_need = m.spacing.sm * 2.0 + FOOTER_LOG_RESERVE + m.control_height + pad;
         let chart_r = Rect::new(content.x, y, inner_w, (body.max_y() - y - footer_need).clamp(CHART_MIN_HEIGHT, CHART_MAX_HEIGHT));
         if waveform {
-            *ctx.waveform_request = ctx.snapshot.waveform_request(ctx.theme.palette.dark);
-            let tex = ctx.waveform_request.as_ref().and_then(|source| {
+            ctx.output.waveform_request = ctx.snapshot.waveform_request(ctx.theme.palette.dark);
+            let tex = ctx.output.waveform_request.as_ref().and_then(|source| {
                 ctx.shared.waveform_texture.filter(|(rev, ..)| *rev == source.revision).map(|(_, tex, ..)| tex)
             });
             paint_waveform_chart(&mut ctx.paint, ctx.theme, chart_r, tex, &view.axis);

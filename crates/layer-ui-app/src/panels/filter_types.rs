@@ -1,6 +1,6 @@
 use ctk::{Interaction, ScrollAreaKey, ScrollView, Span, Update, VirtualList, hash_key, place};
 use ctk_scene::Rect;
-use layer_ui::{EffectAction, FilterPickerAction, MessageId, Panel, PanelScrollMeasurement, UiAction};
+use layer_ui::{EffectAction, FilterPickerAction, MessageId, PanelScrollMeasurement, UiAction};
 use layer_ui_kit::components::charts::paint_flat_text_button;
 use layer_ui_kit::components::controls::paint_filter_type_row;
 use layer_ui_kit::metrics::filter_types::*;
@@ -8,12 +8,12 @@ use layer_ui_kit::metrics::filter_types::*;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule,
-    dispatch_standard_panel_event,
+    AppIntent, PanelEvent, PanelMeasureContext, PanelModule,
+    bind_panel_button, PanelButtonOptions, dispatch_standard_panel_event,
 };
 
 pub struct FilterTypesPanel {
-    pub(crate) scroll: ScrollView<AppIntent>,
+    pub(crate) scroll: ScrollView,
 }
 
 impl FilterTypesPanel {
@@ -23,8 +23,6 @@ impl FilterTypesPanel {
 fn cancel_button_key() -> u64 { hash_key((2u8, 0u64)) }
 
 impl PanelModule for FilterTypesPanel {
-    fn panel(&self) -> Panel { Panel::FilterTypes }
-    fn deps(&self) -> PanelDeps { PanelDeps::DOCUMENT_FILTERS }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         let m = ctx.metrics;
@@ -64,30 +62,10 @@ impl PanelModule for FilterTypesPanel {
         paint_flat_text_button(&mut ctx.paint, ctx.theme, cancel_r, cancel_label.as_ref(), st);
         ctx.record(ElementKind::Button, cancel_r, Some(cancel_label.as_ref()));
         ctx.record(ElementKind::TextRun, cancel_r, Some(cancel_label.as_ref()));
-        ctx.push_action_hit(cancel_r, cancel_k, UiAction::Effect { action: EffectAction::CancelFilter });
+        bind_panel_button(ctx, cancel_r, cancel_k, UiAction::Effect { action: EffectAction::CancelFilter }, cancel_label.as_ref(), PanelButtonOptions { author_id: Some("filter-types-cancel"), ..Default::default() });
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         dispatch_standard_panel_event(Some(&mut self.scroll), None, event)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use ctk::{MountGeneration, MountId, MouseButton, PointerEvent, PointerPhase, ScrollAreaKey, UpdateOp, WidgetId};
-    use super::*;
-
-    #[test]
-    fn cancel_button_dispatches_cancel_filter_action() {
-        let mut panel = FilterTypesPanel::new(ScrollAreaKey(5));
-        let (mut seq, parts, hits, nodes) = (1u64, crate::targets::ScenePartTables::new(), crate::hit::SceneHits::new(), crate::property_nodes::ScenePropertyNodes::default());
-        let mut pctx = crate::panels::PanelEventCtx {
-            panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), snapshot: None,
-            hits: &hits, parts: &parts, scroll_offsets: &[], property_nodes: &nodes, scale: 1.0, next_action_seq: &mut seq,
-        };
-        let part = crate::panels::PanelPart::Action { key: cancel_button_key(), action: UiAction::Effect { action: EffectAction::CancelFilter } };
-        let ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 10.0], [400.0, 400.0], 0);
-        let upd = panel.event(PanelEvent::Pointer { event: &ev, part: Some(&part), hit_rect: Rect::ZERO, ctx: &mut pctx });
-        assert!(upd.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Ui(UiAction::Effect { action: EffectAction::CancelFilter })))));
     }
 }

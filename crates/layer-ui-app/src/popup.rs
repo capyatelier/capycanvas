@@ -1,18 +1,20 @@
 use ctk::{MountId, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupStack};
 use ctk_scene::IconId;
-use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, UiAction, UiSnapshot};
+use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, Localizer, Platform, UiAction, UiSnapshot};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppPopupKey {
     Application(ApplicationMenu),
     LayerBlend { document_id: Option<String>, layer_id: u64, opener_mount: MountId },
-    LayerRow { document_id: Option<String>, layer_id: u64, mask: bool, opener_mount: MountId },
     WorkspaceSwitcher,
     WorkspaceOptions,
     DrawingSelector,
     HeaderOverflow { zone: usize },
     CanvasBarMenu { context: layer_ui::CanvasBarContext, id: layer_ui::CanvasBarMenuId },
+    ColorContext { target: layer_ui::ContextTarget, context: layer_ui::ColorEditContext },
     ContextMenu(u64),
+    PanelContext { key: u64, panel: layer_ui::Panel, stamp: u64 },
+    LayerContext { request: u64, target: layer_ui::LayerContextTarget },
 }
 
 pub type AppPopupKind = PopupKind<AppPopupKey>;
@@ -29,15 +31,11 @@ pub fn active_document_id_str(snap: &UiSnapshot) -> Option<&str> {
         .map(|t| t.id.as_str())
 }
 
-pub fn active_document_id(snap: &UiSnapshot) -> Option<String> {
-    active_document_id_str(snap).map(str::to_owned)
+pub fn menu_sections(model: &ContextMenu, platform: Platform, localization: &Localizer) -> Vec<Vec<PopupItemSpec<UiAction>>> {
+    convert_sections(&model.sections, platform, localization)
 }
 
-pub fn menu_sections(model: &ContextMenu) -> Vec<Vec<PopupItemSpec<UiAction>>> {
-    convert_sections(&model.sections)
-}
-
-fn convert_sections(sections: &[Vec<ContextMenuItem>]) -> Vec<Vec<PopupItemSpec<UiAction>>> {
+fn convert_sections(sections: &[Vec<ContextMenuItem>], platform: Platform, localization: &Localizer) -> Vec<Vec<PopupItemSpec<UiAction>>> {
     sections
         .iter()
         .map(|sec| {
@@ -46,11 +44,12 @@ fn convert_sections(sections: &[Vec<ContextMenuItem>]) -> Vec<Vec<PopupItemSpec<
                     if item.is_heading() {
                         return PopupItemSpec::heading(item.label.clone());
                     }
-                    let submenu = convert_sections(&item.sections);
+                    let submenu = convert_sections(&item.sections, platform, localization);
                     PopupItemSpec {
                         label: item.label.clone(),
                         icon: item.icon.as_deref().filter(|n| !n.is_empty()).map(IconId::intern),
-                        shortcut: (!item.hint.is_empty()).then(|| item.hint.clone()),
+                        shortcut: item.bindings.first().map(|binding| binding.localized_label(platform, localization))
+                            .or_else(|| (!item.hint.is_empty()).then(|| item.hint.clone())),
                         enabled: item.enabled,
                         selected: item.selected,
                         heading: false,
@@ -122,7 +121,7 @@ mod tests {
             title: "Filter".into(),
             sections: vec![vec![heading, keep_open_item, parent]],
         };
-        let converted = menu_sections(&model);
+        let converted = menu_sections(&model, Platform::Gtk, &Localizer::shared(layer_ui::UiLanguage::English));
         assert_eq!(converted.len(), 1);
         assert_eq!(converted[0].len(), 3);
         assert!(converted[0][0].heading);
@@ -136,4 +135,17 @@ mod tests {
         assert_eq!(child.selected, Some(true));
         assert!(child.icon.is_some());
     }
+}
+
+pub(crate) fn panel_context_stamp(snap: &UiSnapshot, panel: layer_ui::Panel) -> u64 {
+    use layer_ui::Panel;
+    let layer = snap.document.layer_tools.editing_layer.as_ref().map(|l| (l.id, l.mask_selected));
+    let target = match panel {
+        Panel::Layers => ctk::hash_key(layer),
+        Panel::Properties => ctk::hash_key((snap.document.layer_properties.layer, snap.document.layer_properties.epoch)),
+        Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => snap.toolbar_context_generation,
+        Panel::Adjustments | Panel::FilterTypes => snap.filter_catalog_revision,
+        _ => 0,
+    };
+    ctk::hash_key((snap.document.document_file.epoch, snap.layout.workspace_id.as_deref(), target))
 }

@@ -1,18 +1,18 @@
 use accesskit::{Action, Node, Role};
-use ctk::a11y::ak_rect;
+use ctk::a11y::{SliderA11ySpec, ak_rect, keyed_node, slider_node};
 use ctk::{DoubleClickTracker, Interaction, PointerPhase, Update, hash_key};
 use ctk_scene::{CursorIcon, Rect};
 use layer_core::color::RgbSpace;
 use layer_ui::{
-    ColorAction, ColorLibrary, ColorPanelLayout, ColorReadout, ColorSlot,
-    ColorWheelGeometry, ColorWheelPart, ContactPhase, HdrIntensityArc, MessageId, Panel,
+    ColorAction, ColorPanelLayout, ColorReadout, ColorSlot, ContextTarget,
+    ColorWheelGeometry, ColorWheelPart, ContactPhase, HdrIntensityArc, MessageId,
     PanelScrollMeasurement, UiAction,
 };
 use layer_ui_kit::components::charts::{
-    HdrSwatchTileSpec, SWATCH_BG_HALO, SWATCH_FG_HALO, hdr_headroom, paint_color_edit_strip,
+    HdrSwatchTileSpec, SWATCH_BG_HALO, SWATCH_FG_HALO, hdr_headroom,
     paint_color_hdr_arc_overlay, paint_color_readout, paint_color_shape_button,
     paint_color_utility_button, paint_color_wheel,
-    paint_hdr_swatch_tile, readout_concave_contains,
+    paint_hdr_swatch_tile,
 };
 use layer_ui_kit::metrics::color::*;
 
@@ -20,14 +20,13 @@ use crate::a11y::{COLOR_WHEEL_NODE_ID, HDR_ARC_NODE_ID};
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppIntent, PanelDeps, PanelEvent, PanelMeasureContext, PanelModule, PanelPart,
-    handle_action_button_pointer, linear_srgb_from_rgb_color, rgb_hex,
+    AppIntent, PanelEvent, PanelEventCtx, PanelMeasureContext, PanelModule, PanelPart,
+     linear_srgb_from_rgb_color, bind_panel_button, PanelButtonOptions,
 };
 
-const POLICY_HDR_EV_MIN: f64 = -4.0;
-const POLICY_HDR_EV_MAX: f64 = 4.0;
-const POLICY_HDR_EV_STEP: f64 = 0.1;
-const POLICY_EDIT_STRIP_HEIGHT: f32 = 24.0;
+pub(crate) fn wheel_rect(stage: Rect, offset: [f32; 2], size: f32) -> Rect {
+    Rect::new(stage.x + offset[0], stage.y + offset[1], size, size)
+}
 
 fn edit_button_key() -> u64 { hash_key((4u8, 0u64)) }
 
@@ -36,12 +35,14 @@ enum ColorDrag {
     HdrArc { stage_rect: Rect, size: f32, range: [f32; 2] },
 }
 
+#[derive(PartialEq)]
+enum ColorClick { Intensity, Slot(layer_ui::ColorEditContext) }
+
 pub struct ColorPanel {
     drag: Option<ColorDrag>,
-    last_arc_click: DoubleClickTracker,
+    last_click: DoubleClickTracker<ColorClick>,
+    pressed_slot: Option<(ColorSlot, layer_ui::ColorEditContext)>,
     pending_release_seq: Option<u64>,
-    edit_open: bool,
-    revision: u64,
 }
 
 fn color_contact(phase: ContactPhase) -> AppIntent { AppIntent::Ui(UiAction::ColorContact { phase }) }
@@ -54,16 +55,46 @@ fn color_layout(width: f32, hdr: bool) -> Option<ColorPanelLayout> {
 impl Default for ColorPanel { fn default() -> Self { Self::new() } }
 impl ColorPanel {
     pub fn new() -> Self {
-        Self { drag: None, last_arc_click: DoubleClickTracker::new(), pending_release_seq: None, edit_open: false, revision: 0 }
+        Self { drag: None, last_click: DoubleClickTracker::new(), pressed_slot: None, pending_release_seq: None }
     }
-    pub(crate) fn extra_revision(&self) -> u64 { self.revision }
     pub(crate) fn has_extra_interaction(&self) -> bool { self.drag.is_some() || self.pending_release_seq.is_some() }
+
+    fn editable_slot(part: &PanelPart) -> Option<ColorSlot> {
+        match part.button_action()? {
+            UiAction::Color { action: ColorAction::Select { slot: slot @ (ColorSlot::Foreground | ColorSlot::Background) } } => Some(*slot),
+            _ => None,
+        }
+    }
+
+    fn context_menu(&mut self, part: Option<&PanelPart>, anchor: Rect, point: Option<[f32; 2]>, ctx: &PanelEventCtx<'_>) -> Update<AppIntent> {
+        let (Some(part), Some(snap)) = (part, ctx.snapshot) else { return Update::ignored() };
+        let (target, base_node, anchor) = match part {
+            PanelPart::ColorWheelStage { wheel_offset, wheel_size, .. } => {
+                let wheel = wheel_rect(anchor, *wheel_offset, *wheel_size);
+                if point.is_some_and(|pos| !wheel.contains(pos)) { return Update::ignored(); }
+                (ContextTarget::ColorWheel, COLOR_WHEEL_NODE_ID, wheel)
+            }
+            _ => {
+                let Some(slot) = Self::editable_slot(part) else { return Update::ignored(); };
+                let Some(node) = crate::panel_ctx::panel_button_base_node(layer_ui::Panel::Color, &part.key()) else { return Update::ignored(); };
+                (ContextTarget::ColorSlot { slot }, node, anchor)
+            }
+        };
+        let (Some(context), Some(model)) = (snap.color_menu_context, snap.color_panel_menu(target)) else { return Update::ignored(); };
+        self.last_click.clear();
+        let node = ctx.scoped_node(base_node);
+        let anchor = point.map_or(anchor, |p| Rect::new(p[0], p[1], 1.0, 1.0));
+        Update::intent(AppIntent::OpenContextMenu { key: crate::AppPopupKey::ColorContext { target, context: context.edit },
+            model, anchor, opener: Some((ctx.panel_mount, Some(node))) }).with_focus(node)
+    }
 
     fn start_drag(&mut self, drag: ColorDrag, action: ColorAction) -> Update<AppIntent> {
         (self.drag, self.pending_release_seq) = (Some(drag), None);
         Update::intent(color_contact(ContactPhase::Down)).with_intent(color_msg(action)).with_capture()
     }
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
+        self.last_click.clear();
+        self.pressed_slot = None;
         self.pending_release_seq = None;
         if self.drag.take().is_none() { return Update::ignored(); }
         Update::intent(color_contact(ContactPhase::Cancel)).with_release()
@@ -71,13 +102,11 @@ impl ColorPanel {
 }
 
 impl PanelModule for ColorPanel {
-    fn panel(&self) -> Panel { Panel::Color }
-    fn deps(&self) -> PanelDeps { PanelDeps::BRUSH_COLORS.union(PanelDeps::HDR).union(PanelDeps::PROOF) }
 
     fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-        let w = ctx.inner_width.max(MIN_MEASURE_WIDTH);
-        let h = color_layout(w, ctx.snapshot.is_float_document).map_or(w, |l| l.height().ceil());
-        (h + MEASURE_EXTRA_HEIGHT, None)
+        let h = ColorPanelLayout::fit(ctx.inner_width, None, 0., ctx.snapshot.is_float_document)
+            .map_or(ctx.inner_width, |fit| fit.height.ceil());
+        (h + ctx.metrics.spacing.panel_inset * 2., None)
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
@@ -85,9 +114,8 @@ impl PanelModule for ColorPanel {
         let (m, snapshot) = (ctx.theme.metrics, ctx.snapshot);
         let pad = m.spacing.panel_inset;
         let colors = &snapshot.brush.colors;
-        let edit_reserve = if self.edit_open && !colors.transparent() { POLICY_EDIT_STRIP_HEIGHT + m.spacing.sm } else { 0.0 };
         let inner_w = (body.width - pad * 2.0).max(MIN_BODY_SIZE);
-        let inner_h = (body.height - pad * 2.0 - edit_reserve).max(MIN_BODY_SIZE);
+        let inner_h = (body.height - pad * 2.0).max(MIN_BODY_SIZE);
         let hdr = snapshot.is_float_document;
         let (size, layout) = if let Some(fit) = ColorPanelLayout::fit(inner_w, Some(inner_h), 0.0, hdr) {
             (fit.size, fit.layout)
@@ -113,102 +141,120 @@ impl PanelModule for ColorPanel {
             stage_size: size, wheel_offset: [wheel_r.x - stage_r.x, wheel_r.y - stage_r.y],
             wheel_size: wheel_r.width, shape: colors.shape, hdr_range, hdr_sensitive: !colors.transparent(),
         };
-        let stage_state = ctx.interaction_for(&stage_part, None);
-        ctx.push_part_cursor(stage_r, CursorIcon::Crosshair, stage_part);
-        if ctx.interactive() {
-            let loc = &snapshot.settings.localization;
-            ctx.declare(None, COLOR_WHEEL_NODE_ID, || {
-                let mut w = Node::new(Role::ColorWell);
-                w.set_label(&*loc.text(MessageId::WORKSPACE_CONTROL_COLOR_WHEEL));
-                w.set_bounds(ak_rect(wheel_r));
-                w.add_action(Action::Focus);
-                w
+        let wheel_node = ctx.scoped_node(COLOR_WHEEL_NODE_ID);
+        let wheel_bounds = ctx.paint.resolve_hit_rect(wheel_r).map(|(r, _)| r.intersect(ctx.visible_clip()));
+        let loc = &snapshot.settings.localization;
+        let stage_world = ctx.bind_control(stage_r, stage_part, wheel_node, CursorIcon::Crosshair, crate::panel_ctx::MountedFocus::Numeric, None, |hit, world| {
+            let mut node = Node::new(Role::ColorWell);
+            node.set_label(&*loc.text(MessageId::WORKSPACE_CONTROL_COLOR_WHEEL));
+            node.set_bounds(ak_rect(wheel_bounds.unwrap_or(world)));
+            node.add_action(Action::Focus);
+            node.add_action(Action::ShowContextMenu);
+            (crate::targets::A11yBinding::PanelButton(hit), node)
+        });
+        if ctx.declares_a11y() && let (Some(bounds), Some([min, max]), Some(context)) =
+            (stage_world, hdr_range, snapshot.color_menu_context.map(|live| live.edit))
+        {
+            let node = keyed_node(HDR_ARC_NODE_ID.0, (ctx.panel_mount, context));
+            let bounds = bounds.intersect(ctx.visible_clip());
+            if !colors.transparent() { ctx.bind_a11y(node, crate::targets::A11yBinding::HdrIntensity(context)); }
+            ctx.declare(None, node, || {
+                let mut slider = slider_node(&SliderA11ySpec { author_id: "color-hdr-intensity", label: &loc.text(MessageId::NATIVE_COLOR_INTENSITY_EV),
+                    hit_rect: bounds, track: Rect::ZERO, value: f64::from(ev), min: f64::from(min), max: f64::from(max), step: HdrIntensityArc::STEP });
+                slider.remove_action(Action::Focus);
+                if colors.transparent() {
+                    slider.set_disabled();
+                    for action in [Action::SetValue, Action::Increment, Action::Decrement] { slider.remove_action(action); }
+                }
+                slider
             });
-            if hdr_range.is_some() {
-                ctx.declare(None, HDR_ARC_NODE_ID, || {
-                    let mut a = Node::new(Role::Slider);
-                    a.set_label(&*loc.text(MessageId::NATIVE_COLOR_INTENSITY_EV));
-                    a.set_bounds(ak_rect(stage_r));
-                    a.set_numeric_value(f64::from(ev));
-                    a.set_min_numeric_value(POLICY_HDR_EV_MIN);
-                    a.set_max_numeric_value(POLICY_HDR_EV_MAX);
-                    a.set_numeric_value_step(POLICY_HDR_EV_STEP);
-                    a.add_action(Action::SetValue);
-                    a
-                });
-            }
         }
 
         paint_color_wheel(&mut ctx.paint, ctx.theme, wheel_r, colors, headroom, rendition);
         ctx.record(ElementKind::CustomDrawing, wheel_r, None);
 
         if let Some(range) = hdr_range
-            && let Some((ev_r, ev_text)) = paint_color_hdr_arc_overlay(&mut ctx.paint, ctx.theme, stage_r, body, edit_reserve, range, ev, lin(colors.picker_base()), headroom, rendition)
+            && let Some((ev_r, ev_text)) = paint_color_hdr_arc_overlay(&mut ctx.paint, ctx.theme, stage_r, body, 0.0, range, ev, lin(colors.picker_base()), headroom, rendition)
         {
             ctx.record(ElementKind::Slider, stage_r, None);
             ctx.record(ElementKind::TextRun, ev_r, Some(ev_text.as_str()));
         }
 
-        let fg = (ColorSlot::Foreground, at(layout.foreground), Some(lin(colors.foreground)), SWATCH_FG_HALO);
-        let bg = (ColorSlot::Background, at(layout.background), Some(lin(colors.background)), SWATCH_BG_HALO);
-        let tr = (ColorSlot::Transparent, at(layout.transparent), None, SWATCH_BG_HALO);
+        let loc = &snapshot.settings.localization;
+        let fg = (ColorSlot::Foreground, MessageId::COMMANDS_FOREGROUND_COLOR, at(layout.foreground), Some(lin(colors.foreground)), SWATCH_FG_HALO);
+        let bg = (ColorSlot::Background, MessageId::COMMANDS_BACKGROUND_COLOR, at(layout.background), Some(lin(colors.background)), SWATCH_BG_HALO);
+        let tr = (ColorSlot::Transparent, MessageId::COMMANDS_TRANSPARENT_PAINT, at(layout.transparent), None, SWATCH_BG_HALO);
         let order = if colors.front_swatch() == ColorSlot::Background { [fg, bg, tr] } else { [bg, fg, tr] };
-        for (slot, rect, lin_rgba, halo) in order {
+        for (slot, label, rect, lin_rgba, halo) in order {
             let key = hash_key((1u8, std::mem::discriminant(&slot)));
             let st = ctx.interaction_for_circle_action(key, None);
             let spec = HdrSwatchTileSpec::circle(rect, lin_rgba, slot == ColorSlot::Transparent, headroom, rendition, halo, colors.slot == slot, st);
             paint_hdr_swatch_tile(&mut ctx.paint, ctx.theme, &spec);
             ctx.record(ElementKind::Button, rect, None);
-            ctx.push_circle_action_hit(rect, key, UiAction::Color { action: ColorAction::Select { slot } });
+            bind_panel_button(ctx, rect, key, UiAction::Color { action: ColorAction::Select { slot } }, &loc.text(label),
+                PanelButtonOptions { circle: true, context_menu: matches!(slot, ColorSlot::Foreground | ColorSlot::Background), toggled: Some(colors.slot == slot), ..Default::default() });
         }
 
-        for (idx, ((r, rot), s)) in layout.shapes.into_iter().zip(layout.shape_rotations).zip(colors.other_shapes()).enumerate() {
-            let (rect, key) = (at(r), hash_key((2u8, idx)));
+        for ((r, rot), s) in layout.shapes.into_iter().zip(layout.shape_rotations).zip(colors.other_shapes()) {
+            let (rect, key) = (at(r), hash_key((2u8, std::mem::discriminant(&s))));
             let st = ctx.interaction_for_circle_action(key, None);
             paint_color_shape_button(&mut ctx.paint, ctx.theme, rect, s, rot, st);
             ctx.record(ElementKind::Button, rect, None);
-            ctx.push_circle_action_hit(rect, key, UiAction::Color { action: ColorAction::Shape { shape: s } });
+            let label = layer_ui::NativeCaption::ColorShape { shape: s }.message(loc);
+            bind_panel_button(ctx, rect, key, UiAction::Color { action: ColorAction::Shape { shape: s } }, &label,
+                PanelButtonOptions { circle: true, ..Default::default() });
         }
 
         let (swap_r, swap_k) = (at(layout.swap), hash_key(3u8));
         let swap_st = ctx.interaction_for_circle_action(swap_k, None);
         paint_color_utility_button(&mut ctx.paint, ctx.theme, swap_r, "layer-color-swap-symbolic", swap_st);
         ctx.record(ElementKind::Button, swap_r, None);
-        ctx.push_circle_action_hit(swap_r, swap_k, UiAction::Color { action: ColorAction::Swap });
+        bind_panel_button(ctx, swap_r, swap_k, UiAction::Color { action: ColorAction::Swap },
+            &loc.text(MessageId::COMMANDS_SWAP_FOREGROUND_AND_BACKGROUND), PanelButtonOptions { circle: true, ..Default::default() });
 
         let (edit_r, edit_enabled, edit_k) = (at(layout.edit), !colors.transparent(), edit_button_key());
-        let edit_st = if edit_enabled { ctx.interaction_for_action(edit_k, None).with(Interaction::SELECTED, self.edit_open) } else { Interaction::DISABLED };
+        let edit_st = if edit_enabled { ctx.interaction_for_circle_action(edit_k, None) } else { Interaction::DISABLED };
         paint_color_utility_button(&mut ctx.paint, ctx.theme, edit_r, "document-edit-symbolic", edit_st);
-        ctx.record(ElementKind::Button, edit_r, None);
-        if edit_enabled { ctx.push_action_hit(edit_r, edit_k, UiAction::Color { action: ColorAction::Swap }); }
+        ctx.record(ElementKind::Button, edit_r, Some("document-edit-symbolic"));
+        let label = snapshot.settings.localization.text(MessageId::NATIVE_COLOR_EDIT);
+        bind_panel_button(ctx, edit_r, edit_k, UiAction::ColorSlotMenu { slot: colors.slot, library: false }, &label, PanelButtonOptions { circle: true, enabled: edit_enabled, ..Default::default() });
 
         let (readout_r, vals) = (at(layout.readout), colors.readout_text());
+        let readout_key = hash_key(5u8);
         let oog = colors.readout_out_of_gamut(RgbSpace::Srgb, snapshot.preview_sdr);
-        paint_color_readout(&mut ctx.paint, ctx.theme, readout_r, &vals, colors.readout == ColorReadout::Rgb, oog, stage_state);
+        let state = ctx.interaction_for_action(readout_key, None);
+        paint_color_readout(&mut ctx.paint, ctx.theme, readout_r, &vals, colors.readout == ColorReadout::Rgb, oog, state);
+        let description = colors.picker_description_localized(RgbSpace::Srgb, hdr, loc);
+        bind_panel_button(ctx, readout_r, readout_key, UiAction::Color { action: ColorAction::ToggleReadout }, &description,
+            PanelButtonOptions {
+                author_id: Some("color-readout"),
+                hit_mask: Some(ctk_scene::HitMask::OutsideCircle {
+                    center: [readout_r.width, readout_r.height],
+                    radius: ColorPanelLayout::readout_hit_radius(readout_r.width),
+                }),
+                ..Default::default()
+            });
         ctx.record(ElementKind::TextRun, readout_r, Some(vals[0].as_str()));
 
-        if self.edit_open && edit_enabled {
-            let strip_r = Rect::new(body.x + pad, (body.max_y() - pad - POLICY_EDIT_STRIP_HEIGHT).max(stage_r.max_y() + m.spacing.xs), inner_w, POLICY_EDIT_STRIP_HEIGHT);
-            let (hex, detail) = (rgb_hex(colors.definition()), ColorLibrary::color_detail(colors));
-            paint_color_edit_strip(&mut ctx.paint, ctx.theme, strip_r, &hex, &detail);
-            ctx.record(ElementKind::TextRun, strip_r, Some(hex.as_str()));
-        }
+
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         match event {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => match event.phase {
                 PointerPhase::Down => {
-                    if let Some(PanelPart::Action { key, .. }) = part && *key == edit_button_key() {
-                        if ctx.snapshot.is_some_and(|s| s.brush.colors.transparent()) { return Update::consumed(); }
-                        self.edit_open = !self.edit_open;
-                        self.revision = self.revision.wrapping_add(1);
-                        return Update::consumed().with_rebuild();
+                    if let Some(slot) = part.and_then(Self::editable_slot) && let Some(snap) = ctx.snapshot {
+                        let Some(context) = snap.color_menu_context.map(|live| live.edit) else { return Update::ignored(); };
+                        if self.last_click.record(ColorClick::Slot(context.for_slot(slot)), event.pos, event.now_ns) {
+                            return Update::intent(AppIntent::Ui(UiAction::ColorSlotMenu { slot, library: false }));
+                        }
+                        self.pressed_slot = Some((slot, context));
+                        return Update::consumed().with_capture().with_long_press();
                     }
                     let Some(PanelPart::ColorWheelStage { stage_size, wheel_offset, wheel_size, shape, hdr_range, hdr_sensitive }) = part else {
-                        return handle_action_button_pointer(event, part);
+                        return Update::ignored();
                     };
-                    let wheel_rect = Rect::new(hit_rect.x + wheel_offset[0], hit_rect.y + wheel_offset[1], *wheel_size, *wheel_size);
+                    let wheel_rect = wheel_rect(hit_rect, *wheel_offset, *wheel_size);
                     let wheel_pt = local_pt(wheel_rect, event.pos);
                     if let Some(wp) = ColorWheelGeometry::new(*wheel_size).and_then(|g| g.hit_shape(wheel_pt, *shape)) {
                         return self.start_drag(ColorDrag::Wheel { wheel_rect, size: *wheel_size, part: wp }, ColorAction::PickWheel { part: wp, point: wheel_pt, size: *wheel_size });
@@ -217,17 +263,12 @@ impl PanelModule for ColorPanel {
                     if let Some(range) = *hdr_range && *hdr_sensitive
                         && let Some(arc) = HdrIntensityArc::new(*stage_size).filter(|a| a.contains(stage_pt))
                     {
-                        if self.last_arc_click.record((), event.pos, event.now_ns) {
+                        if self.last_click.record(ColorClick::Intensity, event.pos, event.now_ns) {
                             return Update::intent(color_contact(ContactPhase::Down))
                                 .with_intent(color_msg(ColorAction::HdrIntensity { stops: 0.0 }))
                                 .with_intent(color_contact(ContactPhase::Up));
                         }
                         return self.start_drag(ColorDrag::HdrArc { stage_rect: hit_rect, size: *stage_size, range }, ColorAction::HdrIntensity { stops: arc.value(stage_pt, range) });
-                    }
-                    if let Some(layout) = color_layout(*stage_size, hdr_range.is_some())
-                        && readout_concave_contains(stage_pt, layout.readout, *wheel_size)
-                    {
-                        return Update::intent(color_msg(ColorAction::ToggleReadout));
                     }
                     Update::consumed()
                 }
@@ -239,44 +280,33 @@ impl PanelModule for ColorPanel {
                     None => Update::ignored(),
                 },
                 PointerPhase::Up => {
+                    if let Some((slot, expected)) = self.pressed_slot.take() {
+                        let live = ctx.snapshot.and_then(|s| s.color_menu_context).map(|receipt| receipt.edit);
+                        if live != Some(expected) || part.and_then(Self::editable_slot) != Some(slot) {
+                            self.last_click.clear();
+                            return Update::consumed().with_release();
+                        }
+                    }
                     if self.drag.take().is_none() { return Update::ignored(); }
                     self.pending_release_seq = Some(ctx.alloc_action_seq());
                     Update::intent(color_contact(ContactPhase::Up)).with_release()
                 }
                 PointerPhase::Cancel | PointerPhase::Leave => self.cancel_interaction(),
             },
+            PanelEvent::SecondaryClick { event, part, hit_rect, ctx } => self.context_menu(part, hit_rect, Some(event.pos), ctx),
+            PanelEvent::LongPress { event, part, hit_rect, ctx } => {
+                let Some((_, expected)) = self.pressed_slot else { return Update::ignored(); };
+                if ctx.snapshot.and_then(|s| s.color_menu_context).is_some_and(|live| live.edit == expected) {
+                    self.context_menu(part, hit_rect, Some(event.pos), ctx)
+                } else { Update::ignored() }
+            }
+            PanelEvent::ContextMenu { part, anchor, ctx, .. } => self.context_menu(Some(part), anchor, None, ctx),
             PanelEvent::Cancel => self.cancel_interaction(),
             PanelEvent::Reconcile { snapshot, .. } => {
-                if snapshot.brush.colors.transparent() && self.edit_open {
-                    self.edit_open = false;
-                    self.revision = self.revision.wrapping_add(1);
-                }
                 if self.pending_release_seq.is_some_and(|s| snapshot.acked_action_seq >= s) { self.pending_release_seq = None; }
                 Update::ignored()
             }
             _ => Update::ignored(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use ctk::{MountGeneration, MountId, MouseButton, PointerEvent, PointerPhase, UpdateOp, WidgetId};
-    use crate::panels::PanelEventCtx;
-    use super::*;
-
-    #[test]
-    fn edit_button_toggles_edit_strip_instead_of_toggle_readout() {
-        let mut panel = ColorPanel::new();
-        let (mut seq, parts, hits, nodes) = (1u64, crate::targets::ScenePartTables::new(), crate::hit::SceneHits::new(), crate::property_nodes::ScenePropertyNodes::default());
-        let mut pctx = PanelEventCtx {
-            panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), snapshot: None,
-            hits: &hits, parts: &parts, scroll_offsets: &[], property_nodes: &nodes, scale: 1.0, next_action_seq: &mut seq,
-        };
-        let part = PanelPart::Action { key: edit_button_key(), action: UiAction::Color { action: ColorAction::Swap } };
-        let ev = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 10.0], [400.0, 400.0], 0);
-        let upd = panel.event(PanelEvent::Pointer { event: &ev, part: Some(&part), hit_rect: Rect::new(0.0, 0.0, 20.0, 20.0), ctx: &mut pctx });
-        assert!(panel.edit_open);
-        assert!(!upd.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Ui(UiAction::Color { action: ColorAction::ToggleReadout })))));
     }
 }

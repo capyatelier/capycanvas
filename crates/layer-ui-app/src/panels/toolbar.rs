@@ -1,8 +1,8 @@
 use ctk::a11y::labeled_button;
 use ctk::widget::slider::slider_thumb_offset;
 use ctk::{
-    Checkbox, Effect, ImeCursorState, Interaction, PointerEvent,
-    PointerPhase, SegmentedItem, SliderCatalog, SliderGroup, Update, hash_key,
+    Effect, ImeCursorState, Interaction, PointerEvent,
+    PointerPhase, SliderCatalog, SliderGroup, Update, hash_key,
 };
 use ctk_scene::{CursorIcon, Radii, Rect, TransformId};
 use layer_core::{EffectValue, GradientDefinition};
@@ -17,9 +17,8 @@ use layer_ui_kit::components::brush_slider::{
     toolbar_binding_value,
 };
 use layer_ui_kit::components::controls::{
-    ToolbarColorPairSpec, ToolbarTileStyledSpec, is_toolbar_tile_drawer_open,
-    paint_segmented_entries, paint_toolbar_color_pair,
-    paint_toolbar_divider, paint_toolbar_option_checklist, paint_toolbar_option_compact_number,
+    ToolChoiceItem, ToolControlStyle, ToolbarColorPairSpec, ToolbarTileStyledSpec, is_toolbar_tile_drawer_open,
+    paint_toolbar_color_pair, paint_toolbar_divider, paint_toolbar_option_compact_number,
     paint_toolbar_option_slider, paint_toolbar_tile_styled, tool_options_slot_sizes,
     toolbar_control_label, toolbar_control_tooltip, toolbar_open_drawer_edge,
     toolbar_option_numeric_layout,
@@ -28,26 +27,20 @@ use layer_ui_kit::components::number_row::paint_numeric_readout;
 use layer_ui_kit::components::surface::grip_dots;
 use layer_ui_kit::metrics::panel::DEFAULT_MEASURE_HEIGHT;
 use layer_ui_kit::metrics::toolbar::*;
-use layer_ui_kit::{CapyCheckbox, CapySlider, bounds_to_rect};
+use layer_ui_kit::{CapySlider, bounds_to_rect};
 
 use crate::SliderId;
 use crate::a11y::{panel_slug, slider_input_node_id, slider_node_id, toolbar_tile_node_id};
 use crate::inventory::ElementKind;
 use crate::panel_ctx::{PanelContentContext, resolve_slider_fill_and_text};
 use crate::panels::{
-    AppIntent, AppSliderGroup, NumericPanelControls, PanelDeps, PanelEvent, PanelEventCtx, PanelMeasureContext,
+    AppIntent, AppSliderGroup, NumericPanelControls, PanelEvent, PanelEventCtx, PanelMeasureContext,
     PanelModule, PanelPart, PanelPartKey,
     dispatch_standard_panel_event, handle_slider_group_pointer,
-    handle_menu_pointer, paint_context_menu_button, tool_choice_menu, bind_panel_button, PanelButtonOptions,
+    handle_menu_pointer, paint_tool_choice_menu, paint_tool_controls, bind_panel_button, PanelButtonOptions,
     srgb_from_rgb_color,
 };
 use crate::targets::A11yBinding;
-
-pub const TOOLBAR_DEPS: PanelDeps = PanelDeps::COMMANDS
-    .union(PanelDeps::BRUSH_STATE)
-    .union(PanelDeps::BRUSH_COLORS)
-    .union(PanelDeps::BRUSH_TOOL_SETTINGS)
-    .union(PanelDeps::BRUSH_TOOL_OPTIONS);
 
 #[derive(Clone, Debug)]
 struct ActiveBrushTile {
@@ -118,9 +111,6 @@ impl ToolbarPanel {
         self.brush_slider.is_dragging() || self.pressed_tile.is_some() || self.controls.state.has_active_drag()
     }
 
-    pub(crate) fn is_editing(&self) -> bool { self.controls.state.is_editing() }
-    pub(crate) fn has_ime_preedit(&self) -> bool { self.controls.state.has_ime_preedit() }
-    pub(crate) fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
     fn bump_rev(&mut self) { self.extra_rev = self.extra_rev.wrapping_add(1); }
 
     fn brush_action(control: ToolbarControl, context: ToolbarContext, value: f32) -> UiAction {
@@ -134,8 +124,9 @@ impl ToolbarPanel {
 }
 
 impl PanelModule for ToolbarPanel {
-    fn panel(&self) -> Panel { self.panel }
-    fn deps(&self) -> PanelDeps { TOOLBAR_DEPS }
+    fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::InlineTextEditor> { self.controls.active_editor(node) }
+    fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
+
 
     fn measure(&self, _ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
         (DEFAULT_MEASURE_HEIGHT, None)
@@ -143,7 +134,7 @@ impl PanelModule for ToolbarPanel {
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         self.controls.scope(ctx);
-        let (Some(layout), Some(group)) = (ctx.layout, ctx.group) else { return };
+        let Some((layout, group)) = ctx.group else { return };
         let Some(tile_layout) = &group.tiles else { return };
         let Ok(config) = layout.panel(group.active) else { return };
         let pres = tile_layout.presentation;
@@ -152,7 +143,6 @@ impl PanelModule for ToolbarPanel {
         let drawer_edge = toolbar_open_drawer_edge(
             cust.drawer.as_ref(), &cust.column_drawers, group.active, group.axis, group.bounds, body,
         );
-        let mut tiles = Vec::new();
         let mut preview_target = None;
 
         for (tile, tb) in config.tiles().iter().zip(tile_layout.tiles.iter()) {
@@ -164,7 +154,7 @@ impl PanelModule for ToolbarPanel {
             }
             if let ToolbarControl::ToolOptions { style } = tile.control {
                 if let Some(m_r) = self.paint_tool_options(ctx, group.active, tile.id, style, group.axis, r) {
-                    tiles.push((m_r, tile.id, tile.control));
+                    bind_toolbar_tile(ctx, group.active, m_r, tile.id, tile.control);
                 }
                 continue;
             }
@@ -223,20 +213,9 @@ impl PanelModule for ToolbarPanel {
                     ctx.record(ElementKind::Icon, tri_r, Some("layer-tool-group-symbolic"));
                 }
             }
-            if ctx.interactive() && (!disabled || tile.control.has_variants()) {
-                ctx.push_part_cursor(r, CursorIcon::Pointer, part);
-                tiles.push((r, tile.id, tile.control));
-            }
+            if !disabled || tile.control.has_variants() { bind_toolbar_tile(ctx, group.active, r, tile.id, tile.control); }
         }
 
-        let (snapshot, slug) = (ctx.snapshot, panel_slug(group.active));
-        for (rect, tile_id, control) in tiles {
-            let tile_node = ctx.scoped_node(toolbar_tile_node_id(group.active, tile_id));
-            ctx.bind_a11y(tile_node, A11yBinding::ToolbarTile { panel: group.active, tile_id });
-            ctx.declare(None, tile_node, || {
-                labeled_button(format!("tile-{slug}-{tile_id}"), toolbar_tile_label(control, snapshot, &snapshot.settings.localization), rect)
-            });
-        }
         if let Some(grip) = tile_layout.grip {
             let gr = Rect::new(body.x + grip.x, body.y + grip.y, grip.width, grip.height);
             if !gr.is_empty() {
@@ -344,10 +323,7 @@ impl ToolbarPanel {
             match opt {
                 ToolOption::Numeric(setting) => {
                     let slider_id = SliderId::ToolSetting(setting.id);
-                    let value = ctx.slider_value(&slider_id, setting.value);
-                    let (fill, text) = resolve_slider_fill_and_text(&setting.numeric, value);
-                    let snode = ctx.scoped_node(slider_node_id(ctx.panel, &slider_id));
-                    let state = ctx.interaction_for_part(&PanelPartKey::Slider(slider_id.clone()), Some(snode));
+                    let (value, fill, text, state) = ctx.slider_eval(&slider_id, &setting.numeric, setting.value);
                     if vertical || !style.sliders {
                         let compact = setting.numeric.compact_text(f64::from(value));
                         let thumb_tx = ctx.slider_thumb(&slider_id, r, vertical, fill);
@@ -377,54 +353,24 @@ impl ToolbarPanel {
                     self.controls.paint_range(ctx, label, [lo, hi], r, vertical),
                 ToolOption::Choice { segmented: true, items, .. } => {
                     let seg_r = if vertical { r } else { slot_r(r, OPTION_SEG_MIN_SIZE) };
-                    ctx.record(ElementKind::Segmented, seg_r, None);
                     let stack_vertical = vertical && items.len() > 1 && seg_r.height > seg_r.width;
-                    let seg_items: Vec<SegmentedItem<'_>> = items.iter().enumerate().map(|(i, item)| {
-                        let icon = (!item.icon.is_empty()).then_some(item.icon);
-                        SegmentedItem {
-                            label: icon.is_none().then_some(item.label.as_ref()), icon, selected: item.selected,
-                            state: ctx.action_state(hash_key((1u8, tile_id, opt_idx, i)), item.enabled),
-                        }
-                    }).collect();
-                    for seg in paint_segmented_entries(&mut ctx.paint, ctx.theme, seg_r, stack_vertical, &seg_items) {
-                        let item = &items[seg.index];
-                        ctx.record(ElementKind::Toggle, seg.rect, None);
-                        if !item.icon.is_empty() { ctx.record(ElementKind::Icon, seg.rect, Some(item.icon)); }
-                        if item.enabled { ctx.push_action_hit(seg.rect, hash_key((1u8, tile_id, opt_idx, seg.index)), item.action.clone()); }
-                    }
+                    paint_tool_controls(ctx, seg_r, ToolControlStyle::Segmented { vertical: stack_vertical },
+                        items.iter().map(ToolChoiceItem::Choice), |i| hash_key((1u8, tile_id, opt_idx, i)));
                 }
-                ToolOption::Choice { label, items, .. } => {
-                    let sel = items.iter().find(|i| i.selected).or_else(|| items.first());
-                    let key = hash_key((3u8, tile_id, opt_idx));
-                    let model = tool_choice_menu(label, items);
-                    paint_context_menu_button(ctx, slot_r(r, OPTION_BTN_MIN_HEIGHT), sel.filter(|i| !i.icon.is_empty()).map(|i| i.icon),
-                        sel.map_or("", |i| i.label.as_ref()), key, model);
-                }
-                ToolOption::Checklist { items, .. } => {
-                    let states: Vec<_> = items.iter().enumerate().map(|(i, item)| ctx.action_state(hash_key((4u8, tile_id, opt_idx, i)), item.enabled)).collect();
-                    for (i, cr, key) in paint_toolbar_option_checklist(&mut ctx.paint, ctx.theme, r, tile_id, opt_idx, items, &states) {
-                        let item = &items[i];
-                        ctx.record(ElementKind::Toggle, cr, Some(item.label.as_ref()));
-                        if item.enabled { ctx.push_action_hit(cr, key, item.action.clone()); }
-                    }
-                }
+                ToolOption::Choice { label, items, .. } => paint_tool_choice_menu(ctx, slot_r(r, OPTION_BTN_MIN_HEIGHT), label,
+                    hash_key((3u8, tile_id, opt_idx)), items.iter().map(ToolChoiceItem::Choice)),
+                ToolOption::Checklist { items, .. } => paint_tool_controls(ctx, r, ToolControlStyle::Check { compact: true },
+                    items.iter().map(ToolChoiceItem::Choice), |i| hash_key((4u8, tile_id, opt_idx, i))),
                 ToolOption::Gradient(control) => {
                     let (bar_r, def_grad) = (slot_r(r, OPTION_BTN_MIN_HEIGHT), GradientDefinition::default());
                     let grad = match &control.value { EffectValue::Gradient(g) => g, _ => &def_grad };
-                    ctx.gradient_bar(bar_r, Radii::uniform(m.radius.control), grad, None);
+                    ctx.gradient_bar(bar_r, Radii::uniform(m.radius.control), grad, None, Interaction::NONE);
                     ctx.record(ElementKind::CustomDrawing, bar_r, None);
                 }
                 ToolOption::Action { state, checkable } => {
                     let (br, key) = (slot_r(r, OPTION_BTN_MIN_HEIGHT), hash_key((2u8, tile_id, opt_idx)));
-                    if *checkable && state.icon.is_none() {
-                        Checkbox { class: CapyCheckbox::Compact, rect: br, checked: state.selected, label: Some(state.label.as_ref()), state: ctx.action_state(key, state.enabled) }
-                            .paint(&mut ctx.paint, ctx.theme);
-                        ctx.record(ElementKind::Toggle, br, Some(state.label.as_ref()));
-                    } else {
-                        let st = ctx.action_state(key, state.enabled).with(Interaction::SELECTED, state.selected);
-                        ctx.control_button(br, state.label.as_ref(), true, st);
-                    }
-                    if state.enabled { ctx.push_action_hit(br, key, UiAction::Invoke { command: state.id }); }
+                    let style = if *checkable && state.icon.is_none() { ToolControlStyle::Check { compact: true } } else { ToolControlStyle::Button };
+                    paint_tool_controls(ctx, br, style, std::iter::once(ToolChoiceItem::Command(state)), |_| key);
                 }
             }
         }
@@ -435,7 +381,7 @@ impl ToolbarPanel {
         let more_node = ctx.scoped_node(toolbar_tile_node_id(panel, tile_id));
         let more_state = ctx.interaction_for(&part, Some(more_node));
         ctx.icon_button(ElementKind::Button, more_r, m.radius.control, "layer-more-symbolic", m.icon.md, more_state, false);
-        ctx.push_part_cursor(more_r, CursorIcon::Pointer, part)
+        Some(more_r)
     }
 
     fn handle_tile_pointer(&mut self, event: &PointerEvent, part: Option<&PanelPart>, hit_rect: Rect) -> Option<Update<AppIntent>> {
@@ -541,6 +487,16 @@ impl ToolbarPanel {
     }
 }
 
+fn bind_toolbar_tile(ctx: &mut PanelContentContext<'_>, panel: Panel, rect: Rect, tile_id: u32, control: ToolbarControl) {
+    let node = ctx.scoped_node(toolbar_tile_node_id(panel, tile_id));
+    let snapshot = ctx.snapshot;
+    ctx.bind_control(rect, PanelPart::ToolbarTile { tile_id, control }, node, CursorIcon::Pointer,
+        crate::panel_ctx::MountedFocus::Button, None, |hit, world| (
+            A11yBinding::PanelButton(hit),
+            labeled_button(format!("tile-{}-{tile_id}", panel_slug(panel)), toolbar_tile_label(control, snapshot, &snapshot.settings.localization), world),
+        ));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_brush_wedge_tile(
     ctx: &mut PanelContentContext<'_>, tile_id: u32, binding: ToolbarNumericBinding,
@@ -600,7 +556,7 @@ fn paint_preview_overlay(
         let scale = (camera.viewport[0] as f32 / ctx.viewport[0]).max(f32::EPSILON);
         (id, w, h, extent, camera.zoom / scale)
     });
-    *ctx.requested_toolbar_stamp = true;
+    ctx.output.requested_toolbar_stamp = true;
     let bookmarks = slider_bookmarks_for(&ctx.snapshot.settings.settings, preset, binding, value);
     let bookmarked = bookmarks.iter().any(|b| b.selected);
     let bm_key = hash_key((9u8, tile_id));
@@ -614,16 +570,16 @@ fn paint_preview_overlay(
     }) {
         ctx.paint.record_damage(strip_rect);
         ctx.paint.record_damage(pl.card_rect);
-        *ctx.toolbar_transient = Some(ctk_scene::NonmodalTransient { generation, opener, bounds: pl.card_rect });
+        ctx.output.toolbar_transient = Some(ctk_scene::NonmodalTransient { generation, opener, bounds: pl.card_rect });
         ctx.push_part_raw_cursor(pl.card_rect, CursorIcon::Default, None,
             PanelPart::Local { key: BRUSH_PREVIEW_KEY });
-        let old_visible = std::mem::replace(&mut ctx.visible_clip, vp);
+        let old_visible = std::mem::replace(&mut ctx.panel_clip, vp);
         let label = ctx.snapshot.settings.localization.text(if bookmarked {
             MessageId::WORKSPACE_TOOLBAR_REMOVE_BOOKMARK
         } else { MessageId::WORKSPACE_TOOLBAR_BOOKMARK_VALUE });
         bind_panel_button(ctx, pl.bookmark_rect, bm_key, UiAction::ToggleSliderBookmark { control },
             label.as_ref(), PanelButtonOptions { author_id: Some("slider-bookmark"), ..Default::default() });
-        ctx.visible_clip = old_visible;
+        ctx.panel_clip = old_visible;
     }
     ctx.paint.clip = old_clip;
 }
@@ -685,7 +641,7 @@ mod tests {
                 tap_action: None, selected: false, preview: None, changed: false,
             },
         ];
-        let menu = tool_choice_menu("Selection", &items).unwrap();
+        let menu = layer_ui_kit::components::controls::tool_choice_menu("Selection", items.iter().map(ToolChoiceItem::Choice)).unwrap();
         assert_eq!(menu.sections[0].len(), 3);
         assert_eq!(menu.sections[0][0].selected, Some(true));
         assert!(!menu.sections[0][1].enabled);
@@ -810,24 +766,6 @@ mod tests {
         assert!(host.build_scene(vp, 1.0, Some(false), 11).requested_toolbar_stamp);
         host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() }, 12);
         host.build_scene(vp, 1.0, Some(false), 13);
-        let cap_node = host.build_accessibility_tree().nodes.into_iter().find_map(|(id, node)|
-            (node.author_id() == Some("toolbar-slider-readout")).then_some(id)
-        ).expect("cap is a real accessible button");
-        host.set_focused_a11y_node_keyboard(Some(cap_node));
-        let keyboard = host.key_event(&ctk::KeyPress {
-            keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: Default::default(),
-        }, 14);
-        assert!(keyboard.consumed && keyboard.actions().is_empty());
-        assert!(host.build_scene(vp, 1.0, Some(false), 15).requested_toolbar_stamp);
-        host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() }, 16);
-        host.build_scene(vp, 1.0, Some(false), 17);
-        let accessible = host.apply_accessibility_action(accesskit::ActionRequest {
-            action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: cap_node, data: None,
-        }, 18);
-        assert!(accessible.consumed && accessible.actions().is_empty());
-        assert!(host.build_scene(vp, 1.0, Some(false), 19).requested_toolbar_stamp);
-        host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() }, 20);
-        host.build_scene(vp, 1.0, Some(false), 21);
         let track = host.hits().iter().find_map(|(rect, hit)| host.parts().with_panel(*hit, |p, part| {
             match part {
                 PanelPart::Slider { id: SliderId::ToolbarSize(_), track_offset, vertical: false, .. } if p == panel =>

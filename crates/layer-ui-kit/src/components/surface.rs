@@ -1,10 +1,11 @@
 use ctk::glass::{ConcaveFillet, SignedGlass, backdrop_radii};
-use ctk::widget::tab_bar::{TAB_FOOT_RADIUS, TAB_GRIP_ICON_SIZE};
+use ctk::widget::tab_bar::{TAB_FOOT_RADIUS, TAB_GRIP_ICON_SIZE, TabSlideTracker};
 use ctk::{Border, ButtonCatalog, DockTabBar, DockTabItem, GripDots, IconButton, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
 use ctk_scene::{
     ClipId, Color, GlassMode, Radii, Rect, ShadowCutout, ShapeKind, TextAlign, TransformId,
 };
-use layer_ui::{DIVIDER_LENGTH, DockLayout, DrawerConnection, Edge, Localizer, Panel, PanelBridge, TabPresentation};
+use layer_ui::{ContentDrawer, DIVIDER_LENGTH, DockLayout, DrawerConnection, DrawerPlacement, Edge, Localizer, Panel, PanelBridge, TabPresentation, WorkspaceTabPresentation};
+use crate::{CapyMetrics, metrics::drawer};
 
 use crate::components::controls::paint_text_styled;
 use crate::theme::{CapyButton, CapySurface, CapyTabBar, CapyTheme, bounds_to_rect};
@@ -28,24 +29,40 @@ pub fn dock_tab_width(theme: &CapyTheme, tone: SurfaceTone, text_width: f32, sho
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn dock_tab_item<T, O>(
+pub fn dock_tab_items<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, layout: &DockLayout, loc: &Localizer,
-    panel: Panel, active: bool, presentation: Option<&TabPresentation>,
-) -> DockTabItem<String> {
-    let (label, icon) = layout.panel(panel).map_or_else(
-        |_| (panel.localized_label(loc).to_string(), panel.icon()),
-        |config| (config.title_localized(loc), config.icon()),
-    );
-    let show_icon = presentation.is_none_or(|p| p.show_icon);
-    let show_name = presentation.is_none_or(|p| p.show_name);
+    panels: &[Panel], active: Panel, presentations: &[TabPresentation],
+    drag: Option<&WorkspaceTabPresentation>, slides: &mut TabSlideTracker<Panel>,
+    now_ns: u64, reduced_motion: bool, translation_x: f32,
+) -> Vec<DockTabItem<String>> {
+    if drag.is_none() { slides.clear(); }
+    else { slides.retain(|p| panels.contains(p)); }
     let style = theme.tab_bar_measure_style(CapyTabBar::Dock, ctx.tone);
-    let width = if show_name { ctx.measure_text(&label, style.text, None).width } else { 0.0 };
-    DockTabItem {
-        natural_w: dock_tab_width(theme, ctx.tone, width, show_icon, show_name),
-        label, icon, active, show_icon, show_name,
-        hover_bottom: presentation.map_or([0, 0], |p| p.hover_bottom),
-        preview_dx: 0.0, dragged_x_w: None,
-    }
+    panels.iter().enumerate().map(|(idx, &panel)| {
+        let (label, icon) = layout.panel(panel).map_or_else(
+            |_| (panel.localized_label(loc).to_string(), panel.icon()),
+            |config| (config.title_localized(loc), config.icon()),
+        );
+        let presentation = presentations.get(idx);
+        let show_icon = presentation.is_none_or(|p| p.show_icon);
+        let show_name = presentation.is_none_or(|p| p.show_name);
+        let width = if show_name { ctx.measure_text(&label, style.text, None).width } else { 0.0 };
+        let mut item = DockTabItem {
+            natural_w: dock_tab_width(theme, ctx.tone, width, show_icon, show_name),
+            label, icon, active: panel == active, show_icon, show_name,
+            hover_bottom: presentation.map_or([0, 0], |p| p.hover_bottom),
+            preview_dx: 0.0, dragged_x_w: None,
+        };
+        if let Some(drag) = drag {
+            let target = drag.preview.offsets.x(idx);
+            slides.set_target(panel, target, now_ns, reduced_motion);
+            item.preview_dx = slides.sample(&panel, target, now_ns);
+            if panel == drag.panel {
+                item.dragged_x_w = Some((drag.preview.bounds.x - translation_x, drag.preview.bounds.width));
+            }
+        }
+        item
+    }).collect()
 }
 
 pub fn dock_tab_bar<'a, S>(
@@ -368,6 +385,53 @@ pub fn drawer_surface_clipped<T, O>(
         ctx.set_base_rect(outer, false);
         ctx.push_clip(reveal_clip, rect, radii, transform)
     })
+}
+
+fn drawer_body_height(drawer: &ContentDrawer, layout: &DockLayout, panel: Panel, metrics: &CapyMetrics) -> f32 {
+    let measured = layout.measurements.iter().find(|m| m.panel == panel)
+        .map_or(metrics.drawer_min_body_height, |m| m.content_height);
+    measured.max(drawer.body_minimum_height(panel))
+}
+
+pub fn resolve_drawer_placement(
+    drawer: &ContentDrawer, layout: &DockLayout, viewport: [f32; 2], metrics: &CapyMetrics,
+) -> Option<DrawerPlacement> {
+    let max_h = (viewport[1] - drawer::VIEWPORT_RESERVE_HEIGHT).max(drawer::MIN_MAX_HEIGHT);
+    let tab_h = if drawer.tabs.is_some() { metrics.tab_bar_height } else { 0.0 };
+    let heights: Vec<_> = drawer.columns.iter().map(|col| {
+        (col.iter().map(|p| drawer_body_height(drawer, layout, *p, metrics)).sum::<f32>()
+            + metrics.spacing.sm * col.len().saturating_sub(1) as f32 + tab_h).min(max_h)
+    }).collect();
+    drawer.placement(layout, viewport, &heights)
+}
+
+pub fn paint_drawer_columns<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, drawer: &ContentDrawer, layout: &DockLayout,
+    placement: &DrawerPlacement, rect: Rect, content_rect: Rect,
+    mut paint: impl FnMut(&mut PaintCtx<'_, T, O>, Panel, Rect),
+) {
+    let m = &theme.metrics;
+    let tab_h = if drawer.tabs.is_some() { m.tab_bar_height } else { 0.0 };
+    let default_y = rect.y + tab_h;
+    for (idx, panels) in drawer.columns.iter().enumerate() {
+        let col = placement.columns.get(idx).map_or_else(
+            || Rect::new(content_rect.x, default_y, content_rect.width, (content_rect.max_y() - default_y).max(0.0)),
+            |c| {
+                let y = c.y.max(tab_h);
+                Rect::new(rect.x + c.x, rect.y + y, c.width, (c.y + c.height - y).max(0.0))
+            },
+        );
+        if idx > 0 { drawer_column_divider(ctx, theme, col.x, col.y, col.height); }
+        if panels.is_empty() || col.width < 1.0 || col.height < 1.0 { continue; }
+        let total = panels.iter().map(|&p| drawer_body_height(drawer, layout, p, m)).sum::<f32>().max(1.0);
+        let available = (col.height - m.spacing.sm * panels.len().saturating_sub(1) as f32).max(0.0);
+        let mut y = col.y;
+        for &panel in panels {
+            let height = available * drawer_body_height(drawer, layout, panel, m) / total;
+            if height >= 1.0 { paint(ctx, panel, Rect::new(col.x, y, col.width, height)); }
+            y += height + m.spacing.sm;
+        }
+    }
 }
 
 pub fn drawer_column_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, x: f32, y: f32, height: f32) {

@@ -82,6 +82,46 @@ pub struct PaintCtx<'a, T = (), O = ()> {
     last_control_key: Option<(u64, u8)>,
 }
 
+pub struct MountedButton {
+    pub hit: crate::LocalHit,
+    pub node: NodeId,
+    pub cursor: CursorIcon,
+    pub enabled: bool,
+}
+
+pub enum ButtonParent<'a> {
+    Node(NodeId),
+    Children(&'a mut Vec<NodeId>),
+}
+
+impl MountedButton {
+    pub fn bind<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, rect: Rect,
+        parent: ButtonParent<'_>, make_node: impl FnOnce() -> Node) -> Interaction
+    {
+        ctx.hit_unconditional_cursor(rect, self.cursor, self.hit);
+        if self.enabled {
+            ctx.register_focus_owned(FocusEntry { node: self.node, mount: self.hit.mount, part_key: self.hit.part_key,
+                scope: crate::FocusScopeId::ROOT, takes_text: false, takes_space: true }, owner);
+        }
+        let state = ctx.interaction_for_owned(&owner, &self.hit, Some(self.node));
+        if !ctx.declares_a11y() { return state; }
+        let parent = match parent {
+            ButtonParent::Node(parent) => Some(parent),
+            ButtonParent::Children(children) => {
+                if children.contains(&self.node) { return state; }
+                children.push(self.node);
+                None
+            }
+        };
+        ctx.a11y_owned(parent, self.node, owner, || {
+            let mut node = make_node();
+            crate::a11y::set_click_enabled(&mut node, self.enabled);
+            node
+        });
+        state
+    }
+}
+
 impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn from_builder(out: &'a mut SubtreeBuilder<T, O>) -> Self {
         Self {
@@ -410,9 +450,13 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn arc_hit(&mut self, rect: Rect, arc: ctk_scene::HitArc, cursor: CursorIcon, target: T) -> Option<Rect> {
+        self.masked_hit(rect, ctk_scene::HitMask::Arc(arc), cursor, target)
+    }
+
+    pub fn masked_hit(&mut self, rect: Rect, mask: ctk_scene::HitMask, cursor: CursorIcon, target: T) -> Option<Rect> {
         self.last_control_key = None;
         let (world, sid) = self.resolve_hit_rect(rect)?;
-        self.out.hits.push_arc(world, arc, cursor, sid, target);
+        self.out.hits.push_masked(world, mask, cursor, sid, target);
         Some(world)
     }
 
