@@ -102,7 +102,6 @@ pub struct HeaderPaintFrame {
     pub theme: crate::CapyTheme,
     pub viewport: [f32; 2],
     pub chrome: WindowChromeState,
-    pub window_control_states: [Interaction; 3],
     pub window_control_order: ctk::WindowControlOrder,
     pub system_status: SystemStatus,
     pub zen_effect: ctk_scene::EffectId,
@@ -115,10 +114,10 @@ fn paint_window_controls<O: Copy + Eq + std::hash::Hash>(
     let labels = std::cell::LazyCell::new(|| window_control_labels(loc));
     WindowControls {
         class_standard: CapyWindowControl::Standard, class_close: CapyWindowControl::Close,
-        metrics: window_control_metrics(size), viewport_width: f.viewport[0], chrome: f.chrome, states: f.window_control_states, emit_hits,
+        metrics: window_control_metrics(size), viewport_width: f.viewport[0], chrome: f.chrome,
     }.paint_ordered(out, &f.theme, f.window_control_order, |out, button, rect| {
-        controls.bind_header(out, HeaderPart::WindowControl(button), rect, Some(true), ch,
-            || ctk::a11y::action_button(labels.label_for(button, f.chrome.maximized), rect));
+        controls.bind_header(out, HeaderPart::WindowControl(button), rect, emit_hits.then_some(true), ch,
+            || ctk::a11y::action_button(labels.label_for(button, f.chrome.maximized), rect))
     })
 }
 

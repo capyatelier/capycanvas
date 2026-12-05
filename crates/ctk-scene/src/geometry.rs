@@ -192,6 +192,7 @@ impl Rect {
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self { Self { x, y, width, height } }
 
     pub const fn from_size([width, height]: [f32; 2]) -> Self { Self::new(0.0, 0.0, width, height) }
+    pub const fn from_array([x, y, width, height]: [f32; 4]) -> Self { Self::new(x, y, width, height) }
 
     pub fn from_min_max(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Self {
         Self { x: min_x, y: min_y, width: (max_x - min_x).max(0.0), height: (max_y - min_y).max(0.0) }

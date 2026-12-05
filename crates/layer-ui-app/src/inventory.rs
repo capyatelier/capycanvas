@@ -2,13 +2,7 @@ use std::collections::BTreeMap;
 
 use ctk_scene::Rect;
 
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ElementKind {
-    TextRun, Slider, Toggle, Segmented, MenuButton, Icon, ListRow, Button, CustomDrawing,
-}
+pub use layer_ui_kit::components::ElementKind;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InventoryElement {
@@ -22,8 +16,6 @@ pub struct InventoryElement {
 pub struct PanelInventory {
     pub panel: String,
     pub rect: [f32; 4],
-    pub counts: BTreeMap<ElementKind, usize>,
-    pub texts: Vec<String>,
     pub elements: Vec<InventoryElement>,
 }
 
@@ -42,21 +34,21 @@ impl PanelInventory {
     }
 
     pub fn record(&mut self, kind: ElementKind, rect: Rect, text: Option<&str>) {
-        *self.counts.entry(kind).or_insert(0) += 1;
         let owned = text.filter(|t| !t.is_empty()).map(str::to_owned);
-        if let Some(t) = &owned { self.texts.push(t.clone()); }
         self.elements.push(InventoryElement { kind, rect: rect.to_array(), text: owned });
+    }
+
+    pub(crate) fn recorder(inventory: Option<&mut Self>, scroll_y: f32, clip: Rect) -> impl FnMut(ElementKind, Rect, Option<&str>) + '_ {
+        let mut inventory = inventory;
+        move |kind, rect, text| {
+            if let Some(panel) = inventory.as_deref_mut() { panel.record_visible(kind, rect, text, scroll_y, clip); }
+        }
     }
 
     pub(crate) fn record_visible(&mut self, kind: ElementKind, rect: Rect, text: Option<&str>, scroll_y: f32, clip: Rect) {
         let r = rect.translate(0.0, -scroll_y);
-        if r.width >= 1.0 && r.height >= 1.0
-            && r.max_x() > clip.x && r.x < clip.max_x() && r.max_y() > clip.y && r.y < clip.max_y()
-        { self.record(kind, r, text); }
+        if r.width >= 1.0 && r.height >= 1.0 && !r.intersect(clip).is_empty() { self.record(kind, r, text); }
     }
-
-    pub fn count(&self, kind: ElementKind) -> usize { self.counts.get(&kind).copied().unwrap_or(0) }
-    pub fn total_elements(&self) -> usize { self.elements.len() }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]

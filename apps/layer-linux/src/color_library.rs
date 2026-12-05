@@ -802,12 +802,11 @@ impl PalettePanel {
             self.name_stack.set_visible_child_name("label");
             self.error(None);
         }
-        self.selected
-            .set(layer_ui::selected_swatch(palette, current, library.selected));
+        let (selected, name) = library.selected_color_info(current, &workspace.localization());
+        self.selected.set(selected);
         self.selector_label.set_text(&palette.name);
         self.selector
             .set_tooltip_text(Some(&layer_ui::NativeCaption::ChoosePalette { name: palette.name.clone() }.message(&workspace.localization())));
-        let name = library.selected_color_name(current, &workspace.localization());
         self.name_label.set_text(&name);
         self.name
             .set_tooltip_text(Some(&format!("{name} · {}", copy.rename_help)));

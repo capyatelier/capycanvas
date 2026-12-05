@@ -373,16 +373,10 @@ pub fn slider_node(spec: &SliderA11ySpec<'_>) -> Node {
     slider
 }
 
-pub fn slider_input_node(author_id: impl Into<String>, label: &str, formatted_value: impl Into<String>, hit_rect: Rect) -> Node {
-    let readout_w = 68.0_f32.min(hit_rect.width);
-    let readout_h = (hit_rect.height * 0.5).max(16.0).min(hit_rect.height);
-    let mut input = Node::new(Role::TextInput);
-    input.set_author_id(author_id);
-    input.set_label(format!("Edit {label}"));
-    input.set_value(formatted_value);
-    input.set_bounds(ak_rect(Rect::new(hit_rect.max_x() - readout_w, hit_rect.y, readout_w, readout_h)));
-    input.add_action(Action::SetValue);
-    input.add_action(Action::Focus);
+pub fn value_input_node(author_id: impl Into<String>, label: impl Into<String>, value: impl Into<String>, bounds: Rect, enabled: bool) -> Node {
+    let mut input = labeled_node(Role::TextInput, author_id, label, Some(bounds));
+    input.set_value(value);
+    if enabled { input.add_action(Action::SetValue); input.add_action(Action::Focus); } else { input.set_disabled(); }
     input
 }
 

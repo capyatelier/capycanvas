@@ -21,9 +21,11 @@ pub use theme::{
 };
 
 #[cfg(test)]
+#[path = "../../../tools/validation/ui_boundary.rs"]
+mod ui_boundary;
+
+#[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::Path;
 
     use ctk::{
         ButtonCatalog, CheckboxCatalog, ColorTokens, DefaultTheme, DialogCatalog,
@@ -53,34 +55,8 @@ mod tests {
     }
 
     #[test]
-    fn layer_ui_kit_has_no_app_or_session_dependencies() {
-        let manifest = include_str!("../Cargo.toml");
-        for forbidden in ["layer-ui-app", "layer-workspace", "layer-engine", "layer-host", "layer-ui-owner"] {
-            assert!(
-                !manifest.contains(forbidden),
-                "layer-ui-kit must not depend on {forbidden}"
-            );
-        }
-    }
-
-    #[test]
     fn layer_ui_kit_single_source_and_state_boundary_scan() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let theme_src = fs::read_to_string(root.join("theme.rs")).expect("read theme.rs");
-        assert!(
-            !theme_src.contains("Color(["),
-            "theme.rs must derive every color from ThemePalette, never hardcoded Color([...]) arrays"
-        );
-        for file in [
-            "surface.rs", "controls.rs", "layer_row.rs", "bubble.rs",
-            "header.rs", "number_row.rs", "brush_slider.rs",
-        ] {
-            let src = fs::read_to_string(root.join("components").join(file)).expect("read component");
-            assert!(
-                !src.contains("Interaction::NONE"),
-                "components/{file} must accept live Interaction state instead of hardcoding Interaction::NONE"
-            );
-        }
+        ui_boundary::scan();
     }
 
     #[test]

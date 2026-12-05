@@ -1481,7 +1481,7 @@ impl ResizeEdge {
             Self::TopRight | Self::BottomLeft => "nesw-resize",
         }
     }
-    fn handles(b: Bounds) -> Vec<FloatingResizeHandle> {
+    pub fn handles(b: Bounds) -> Vec<FloatingResizeHandle> {
         const HIT: f32 = 6.0;
         let right = b.x + b.width;
         let bottom = b.y + b.height;

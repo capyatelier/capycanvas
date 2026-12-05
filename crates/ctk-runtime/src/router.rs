@@ -1151,31 +1151,24 @@ impl InputRouter {
 
     fn clear_pen_surface(&mut self, tool_id: u64, input_ns: u64) {
         self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
-        let mut cancelled_ui_capture = false;
-        if let Some((last_pos, target)) = self.pen_captures.remove(&tool_id) {
-            if target == CaptureTarget::Ui {
-                cancelled_ui_capture = true;
-                self.deliver_ui_pointer(
-                    PointerPhase::Cancel,
-                    PointerSource::Pen { tool_id },
-                    last_pos,
-                    KeyModifiers::default(),
-                    None,
-                    0,
-                    input_ns,
-                );
-            }
-        }
-        if self.pen_over_chrome {
-            self.pen_over_chrome = false;
-            if !cancelled_ui_capture {
-                self.ui_tx.send(ShellUiMsg::PointerHover {
-                    position_logical: None,
-                    source: None,
-                    modifiers: KeyModifiers::default(),
-                    input_ns,
-                });
-            }
+        let was_over_chrome = std::mem::take(&mut self.pen_over_chrome);
+        if let Some((last_pos, CaptureTarget::Ui)) = self.pen_captures.remove(&tool_id) {
+            self.deliver_ui_pointer(
+                PointerPhase::Cancel,
+                PointerSource::Pen { tool_id },
+                last_pos,
+                KeyModifiers::default(),
+                None,
+                0,
+                input_ns,
+            );
+        } else if was_over_chrome {
+            self.ui_tx.send(ShellUiMsg::PointerHover {
+                position_logical: None,
+                source: None,
+                modifiers: KeyModifiers::default(),
+                input_ns,
+            });
         }
     }
 

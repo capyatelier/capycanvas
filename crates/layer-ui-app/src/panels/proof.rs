@@ -1,26 +1,24 @@
-use ctk::{DoubleClickTracker, PointerPhase, SliderGroup, Update, hash_key};
+use ctk::{DoubleClickTracker, PointerPhase, ScrollAreaKey, ScrollView, SliderGroup, Update, hash_key};
 use ctk_scene::{CursorIcon, Rect, TextAlign};
 use layer_core::color::hdr::SdrRendition;
-use layer_ui::color_feature_copy::ProofCopy;
 use layer_ui::parameter_pad::ParameterDialGeometry;
 use layer_ui::proof_panel::{
-    ProofAction, SDR_READOUT_ICONS, SdrControlEdit, sdr_control, sdr_dial_hit, sdr_from_pad,
-    sdr_number_controls, sdr_tone_pad,
+    PrintProofControl, PrintProofEdit, ProofAction, SDR_READOUT_ICONS, SdrControlEdit, sdr_control, sdr_dial_hit, sdr_dial_recipe,
+    localized_number_controls, proof_intents, proof_simulations,
 };
-use layer_ui::{CommandId, ContactPhase, PanelScrollMeasurement, ProofMode, UiAction};
+use layer_ui::{CommandId, ContactPhase, ContextMenu, ProofMode, UiAction};
 use layer_ui_kit::components::charts::{
-    PROOF_SEGMENTED_HEIGHT, ProofDialSpec, paint_proof_dial, paint_proof_mode_segmented,
-    paint_proof_print_body, proof_measured_height,
-};
+    ProofDialSpec, paint_proof_dial, paint_proof_mode_segmented,
+    ProofPrintLayout, paint_panel_checkbox, paint_proof_status, };
 use layer_ui_kit::components::controls::TextRole;
-use layer_ui_kit::metrics::proof::*;
+use layer_ui_kit::components::panel_layout::ProofPanelLayout;
 
 use crate::SliderId;
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
-    AppIntent, AppSliderGroup, PanelEvent, PanelMeasureContext, PanelModule, PanelPart,
-    cancel_slider_group,  handle_slider_group_pointer, bind_panel_button, PanelButtonOptions,
+    AppIntent, AppSliderGroup, PanelEvent, PanelModule, PanelPart,
+    cancel_slider_group, bind_button_target, bind_panel_button, PanelButtonOptions, dispatch_standard_panel_event, menu_choice, paint_context_menu_button, selected_choice_menu,
 };
 
 pub const PROOF_DIAL_TEXTURE_ID: u64 = 20_000;
@@ -47,17 +45,18 @@ impl ProofDialDrag {
 
 pub struct ProofPanel {
     pub(crate) sliders: AppSliderGroup,
+    pub(crate) scroll: ScrollView,
     dial_drag: Option<ProofDialDrag>,
     optimistic_sdr: Option<(SdrRendition, Option<u64>)>,
     last_part_click: DoubleClickTracker<u8>,
     revision: u64,
 }
 
-impl Default for ProofPanel { fn default() -> Self { Self::new() } }
+impl Default for ProofPanel { fn default() -> Self { Self::new(crate::panel_ctx::scroll_keys::PROOF) } }
 impl ProofPanel {
-    pub fn new() -> Self {
+    pub fn new(scroll_key: ScrollAreaKey) -> Self {
         let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::ProofNumber(_)));
-        Self { sliders, dial_drag: None, optimistic_sdr: None, last_part_click: DoubleClickTracker::new(), revision: 0 }
+        Self { sliders, scroll: ScrollView::new(scroll_key), dial_drag: None, optimistic_sdr: None, last_part_click: DoubleClickTracker::new(), revision: 0 }
     }
     pub(crate) fn extra_revision(&self) -> u64 { self.revision }
     pub(crate) fn has_extra_interaction(&self) -> bool { self.dial_drag.is_some() || self.optimistic_sdr.is_some_and(|(_, s)| s.is_some()) }
@@ -72,6 +71,7 @@ impl ProofPanel {
 
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
         let mut upd = cancel_slider_group(&mut self.sliders);
+        upd.merge(self.scroll.cancel_drag());
         if let Some(drag) = self.dial_drag.take() {
             self.optimistic_sdr = None;
             self.bump();
@@ -83,59 +83,34 @@ impl ProofPanel {
 
 impl PanelModule for ProofPanel {
 
-    fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-        (proof_measured_height(ctx.inner_width, ctx.snapshot.proof_mode, ctx.metrics), Some(PanelScrollMeasurement { fixed_height: 0.0, unit_height: 0.0 }))
-    }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        if body.width < MIN_BODY_SIZE || body.height < MIN_BODY_SIZE { return; }
         let (m, snapshot) = (ctx.theme.metrics, ctx.snapshot);
-        let copy = ProofCopy::new(&snapshot.settings.localization);
-        let avail_w = (body.width - PAD * 2.0).max(MIN_AVAIL_WIDTH);
-        let (mode, hdr) = (snapshot.proof_mode, snapshot.is_float_document);
-
-        let seg_r = Rect::new(body.x + PAD, body.y + PAD, avail_w, PROOF_SEGMENTED_HEIGHT);
-        let mut modes = vec![ProofMode::Off];
-        let mut labels = vec![copy.mode_off.as_ref()];
-        if hdr {
-            modes.push(ProofMode::Sdr);
-            labels.push("SDR");
-        }
-        modes.push(ProofMode::Print);
-        labels.push(copy.mode_print.as_ref());
-        let states: Vec<_> = modes.iter().map(|&mode| {
-            let node = ctx.scoped_node(accesskit::NodeId(hash_key(("proof-mode", mode_button_key(mode)))));
-            ctx.interaction_for(&PanelPart::ProofMode { mode }, Some(node))
-                .with(ctk::Interaction::DISABLED, snapshot.document.document_file.busy)
+        let loc = &snapshot.settings.localization;
+        let Some(layout) = ProofPanelLayout::new(body, &m) else { return };
+        let mode = snapshot.proof_mode;
+        let enabled = !snapshot.document.document_file.busy;
+        let node_for = |mode| accesskit::NodeId(hash_key(("proof-mode", mode_button_key(mode))));
+        let choices: Vec<_> = ProofMode::available(snapshot.is_float_document).iter().map(|&mode| {
+            let node = ctx.scoped_node(node_for(mode));
+            let state = ctx.interaction_for(&PanelPart::ProofMode { mode }, Some(node)).with(ctk::Interaction::DISABLED, !enabled);
+            (mode, mode.label(loc), state)
         }).collect();
-        let sel_idx = modes.iter().position(|m| *m == mode).unwrap_or(0);
-        let seg_rects = paint_proof_mode_segmented(&mut ctx.paint, ctx.theme, seg_r, &labels, sel_idx, &states);
-        for (i, m_item) in modes.into_iter().enumerate() {
-            ctx.record(ElementKind::Toggle, seg_rects[i], Some(labels[i]));
-            ctx.record(ElementKind::TextRun, seg_rects[i], Some(labels[i]));
-            if !snapshot.document.document_file.busy {
-                let node = ctx.scoped_node(accesskit::NodeId(hash_key(("proof-mode", mode_button_key(m_item)))));
-                let part = PanelPart::ProofMode { mode: m_item };
-                ctx.bind_control(seg_rects[i], part, node, CursorIcon::Pointer, crate::panel_ctx::MountedFocus::Button, None, |hit, world| {
-                    let mut b = ctk::a11y::labeled_button(format!("proof-mode-{}", mode_button_key(m_item)), labels[i], world);
-                    if m_item == mode { b.set_state_description(snapshot.settings.localization.text(layer_ui::MessageId::NATIVE_SEARCH_SELECTED).as_ref()); }
-                    (crate::targets::A11yBinding::PanelButton(hit), b)
-                });
-            }
+        let rects = paint_proof_mode_segmented(&mut ctx.paint, ctx.theme, layout.modes, &choices, mode);
+        for ((choice, label, _), rect) in choices.into_iter().zip(rects) {
+            ctx.record(ElementKind::Toggle, rect, Some(&label));
+            ctx.record(ElementKind::TextRun, rect, Some(&label));
+            let node = ctx.scoped_node(node_for(choice));
+            let author = ctx.declares_a11y().then(|| format!("proof-mode-{}", mode_button_key(choice)));
+            bind_button_target(ctx, rect, PanelPart::ProofMode { mode: choice }, node, &label, PanelButtonOptions {
+                enabled, selected: Some(choice == mode), author_id: author.as_deref(), ..Default::default()
+            });
         }
-
-        let content_y = seg_r.max_y() + m.spacing.sm;
-        let rem_h = (body.max_y() - content_y - PAD).max(0.0);
         match mode {
-            ProofMode::Off => {
-                let r = Rect::new(body.x + PAD, content_y + m.spacing.sm, avail_w, m.typography.label.line_height);
-                ctx.text(r, if hdr { copy.normal.as_ref() } else { copy.sdr_unavailable.as_ref() }, TextRole::CaptionSecondary, TextAlign::Center);
-            }
+            ProofMode::Off => {}
             ProofMode::Sdr => {
-                let has_sliders = rem_h >= SLIDERS_MIN_BODY_HEIGHT - PROOF_SEGMENTED_HEIGHT;
-                let sliders_h = if has_sliders { SLIDERS_RESERVE_HEIGHT } else { 0.0 };
-                let dial_size = avail_w.min((rem_h - sliders_h).max(DIAL_MIN)).clamp(DIAL_MIN, DIAL_MAX);
-                let dial_rect = Rect::new(body.x + (body.width - dial_size) * 0.5, content_y, dial_size, dial_size);
+                let (dial_rect, sliders) = layout.sdr(&m);
+                let dial_size = dial_rect.width;
                 let Some(geom) = ParameterDialGeometry::new(dial_size) else { return };
                 let recipe = effective_proof_recipe(ctx);
                 let spec = ProofDialSpec {
@@ -151,36 +126,21 @@ impl PanelModule for ProofPanel {
                     ctx.record(ElementKind::TextRun, *tr, Some(txt.as_str()));
                 }
                 ctx.push_part_cursor(dial_rect, CursorIcon::Crosshair, PanelPart::ProofDial { size: dial_size });
-                if has_sliders {
-                    let mut sy = dial_rect.max_y() + m.spacing.lg;
-                    for (idx, c) in sdr_number_controls().iter().enumerate() {
-                        if sy + SLIDER_HEIGHT > body.max_y() - m.spacing.sm { break; }
-                        let base = if idx == 0 { recipe.exposure } else { recipe.highlight_color };
-                        ctx.numeric_slider(SliderId::ProofNumber(c.key), c.label, &c.numeric, base, Rect::new(body.x + PAD, sy, avail_w, SLIDER_HEIGHT));
-                        sy += SLIDER_HEIGHT + m.spacing.sm;
-                    }
+                let values = [recipe.exposure, recipe.highlight_color];
+                for (((control, label), rect), value) in localized_number_controls(loc).into_iter().zip(sliders).zip(values) {
+                    ctx.numeric_slider(SliderId::ProofNumber(control.key), &label, &control.numeric, value, rect);
                 }
             }
-            ProofMode::Print => {
-                let gamut_enabled = snapshot.commands.iter().find(|c| c.id == CommandId::GamutWarning).is_some_and(|c| c.enabled);
-                let (gk, gamut_st) = (hash_key((31u8, 0u64)), ctx.action_state(hash_key((31u8, 0u64)), gamut_enabled));
-                let setup = CommandId::SoftProofSetup;
-                let profile_enabled = snapshot.commands.iter().any(|c| c.id == setup && c.enabled);
-                let profile_key = hash_key((31u8, 1u64));
-                let profile_state = ctx.action_state(profile_key, profile_enabled);
-                let (prof_r, sw_r) = paint_proof_print_body(&mut ctx.paint, ctx.theme, body.x + PAD, content_y, avail_w, copy.profile.as_ref(), snapshot.proof_print.profile_name.as_deref().unwrap_or(copy.profile_choice.as_ref()), profile_state, copy.gamut_warning.as_ref(), snapshot.gamut_warning, gamut_st);
-                ctx.record(ElementKind::Button, prof_r, Some(copy.profile.as_ref()));
-                bind_panel_button(ctx, prof_r, profile_key, UiAction::Invoke { command: setup }, &copy.profile, PanelButtonOptions { enabled: profile_enabled, ..Default::default() });
-                ctx.record(ElementKind::Toggle, sw_r, Some(copy.gamut_warning.as_ref()));
-                if gamut_enabled { ctx.push_action_hit(sw_r, gk, UiAction::Invoke { command: CommandId::GamutWarning }); }
-            }
+            ProofMode::Print => paint_print_controls(ctx, layout.content),
         }
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         match event {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => {
-                if let Some(upd) = handle_slider_group_pointer(&mut self.sliders, event, part, hit_rect, ctx) { return upd; }
+                if self.dial_drag.is_none() && !matches!(part, Some(PanelPart::ProofDial { .. })) {
+                    return dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders), PanelEvent::Pointer { event, part, hit_rect, ctx });
+                }
                 match event.phase {
                     PointerPhase::Down => {
                         let Some(PanelPart::ProofDial { size }) = part else { return Update::ignored(); };
@@ -210,7 +170,7 @@ impl PanelModule for ProofPanel {
                     PointerPhase::Cancel | PointerPhase::Leave => self.cancel_interaction(),
                 }
             }
-            PanelEvent::Cancel => self.cancel_interaction(),
+
             PanelEvent::Reconcile { snapshot, .. } => {
                 let _ = self.sliders.reconcile(snapshot.acked_action_seq);
                 if let Some((_, Some(seq))) = self.optimistic_sdr && snapshot.acked_action_seq >= seq {
@@ -219,26 +179,81 @@ impl PanelModule for ProofPanel {
                 }
                 Update::ignored()
             }
-            _ => Update::ignored(),
+            other => dispatch_standard_panel_event(Some(&mut self.scroll), Some(&mut self.sliders), other),
         }
     }
 }
 
-pub fn apply_proof_dial_point(recipe: SdrRendition, size: f32, part: u8, point: [f32; 2]) -> SdrRendition {
-    let Some(geom) = ParameterDialGeometry::new(size) else { return recipe };
-    let mut next = recipe;
-    match part {
-        0 => next = sdr_from_pad(next, sdr_tone_pad().values(geom.field.disc_components(point).map(f64::from))),
-        1 | 2 => {
-            let c = &sdr_number_controls()[part as usize - 1].numeric;
-            let raw = c.min + (c.max - c.min) * f64::from(geom.arcs[part as usize - 1].fraction(point));
-            let snapped = ((raw / c.step).round() * c.step).clamp(c.min, c.max) as f32;
-            if part == 1 { next.exposure = snapped; } else { next.highlight_color = snapped; }
+fn paint_print_controls(ctx: &mut PanelContentContext<'_>, content: Rect) {
+    use PrintProofControl as C;
+    let (snapshot, m) = (ctx.snapshot, ctx.theme.metrics);
+    let loc = &snapshot.settings.localization;
+    let print = &snapshot.proof_print;
+
+    let layout = ProofPrintLayout::compute(content, &m, print.busy || print.error.is_some());
+    let drawing = snapshot.document.tabs.iter().find(|tab| tab.active).map(|tab| tab.id.clone());
+    let edit = |edit| UiAction::PrintProof { document_epoch: snapshot.document.document_file.epoch, drawing: drawing.clone(), edit };
+    let enabled = !snapshot.document.document_file.busy;
+    ctx.with_scroll(content, layout.content_height.max(content.height), |ctx, _| {
+        for (index, (kind, label_rect, rect)) in layout.rows.iter().copied().enumerate() {
+            let label = kind.localized_label(loc);
+            let key = hash_key(("proof-print", index));
+            if let Some(label_rect) = label_rect {
+                ctx.text(label_rect, &label, TextRole::Body, TextAlign::Start);
+            }
+            match kind {
+                C::Profile => {
+                    let selected = print.profile_name.as_ref().map(|name| layer_ui::ExportProfileCaption::for_name(name.clone()).message(loc));
+                    let chosen = selected.unwrap_or_else(|| loc.text(layer_ui::MessageId::COLOR_FEATURES_PROOF_PROFILE_CHOICE).to_string());
+                    let model = (enabled && (print.profile_name.is_none() || print.builtin_profile.is_some())).then(|| ContextMenu {
+                        title: label.to_string(), sections: vec![layer_ui::profile_library::ProfilePickerPurpose::Proof.standard().into_iter().filter_map(|profile| {
+                            let layer_core::color::ColorProfile::Builtin(space) = profile.profile else { return None };
+                            Some(menu_choice(profile.display_name(loc), edit(PrintProofEdit::Profile { space }), print.builtin_profile == Some(space)))
+                        }).collect()],
+                    });
+                    paint_context_menu_button(ctx, rect, None, &chosen, key, model);
+                }
+                C::Simulation | C::Intent => {
+                    let (selected, model) = if kind == C::Simulation {
+                        selected_choice_menu(&label, print.simulation, enabled, proof_simulations(loc).map(|c| (c.value, c.label)), |value| edit(PrintProofEdit::Simulation { value }))
+                    } else {
+                        selected_choice_menu(&label, print.intent, enabled, proof_intents(loc).map(|c| (c.value, c.label)), |value| edit(PrintProofEdit::Intent { value }))
+                    };
+                    paint_context_menu_button(ctx, rect, None, &selected, key, model);
+                }
+                C::BlackPointCompensation | C::GamutWarning => {
+                    let (on, enabled, action, author_id) = if kind == C::BlackPointCompensation {
+                        (print.bpc, enabled && print.bpc_available(), edit(PrintProofEdit::BlackPointCompensation { enabled: !print.bpc }), "proof-bpc")
+                    } else {
+                        (snapshot.gamut_warning, snapshot.commands.iter().any(|c| c.id == CommandId::GamutWarning && c.enabled), UiAction::Invoke { command: CommandId::GamutWarning }, "proof-gamut-warning")
+                    };
+                    let state = ctx.action_state(key, enabled);
+                    paint_panel_checkbox(&mut ctx.paint, ctx.theme, rect, on, &label, state);
+                    ctx.record(ElementKind::Toggle, rect, Some(&label));
+                    bind_panel_button(ctx, rect, key, action, &label, PanelButtonOptions {
+                        role: accesskit::Role::CheckBox, author_id: Some(author_id), enabled, toggled: Some(on), ..Default::default()
+                    });
+                }
+            }
         }
-        3 => next = SdrRendition { headroom: recipe.headroom, ..Default::default() },
-        _ => {}
-    }
-    next
+        if let Some(rect) = layout.status {
+            let preparing = loc.text(layer_ui::MessageId::COLOR_FEATURES_PROOF_PREPARING);
+            let status = print.error.as_deref().unwrap_or(&preparing);
+            paint_proof_status(&mut ctx.paint, ctx.theme, rect, status);
+            ctx.record(ElementKind::TextRun, rect, Some(status));
+            if ctx.declares_a11y() && let Some((world, _)) = ctx.paint.resolve_hit_rect(rect) {
+                let world = world.intersect(ctx.visible_clip());
+                if !world.is_empty() {
+                    let node = ctx.scoped_node(accesskit::NodeId(hash_key("proof-print-status")));
+                    ctx.declare(None, node, || ctk::a11y::labeled_node(accesskit::Role::Label, "proof-setup-status", status, Some(world)));
+                }
+            }
+        }
+    });
+}
+
+fn apply_proof_dial_point(recipe: SdrRendition, size: f32, part: u8, point: [f32; 2]) -> SdrRendition {
+    ParameterDialGeometry::new(size).and_then(|geom| sdr_dial_recipe(&geom, recipe, part, point).ok()).unwrap_or(recipe)
 }
 
 fn effective_proof_recipe(ctx: &PanelContentContext<'_>) -> SdrRendition {
@@ -255,8 +270,8 @@ mod tests {
 
     #[test]
     fn double_click_arc_resets_the_proof_control() {
-        let mut panel = ProofPanel::new();
-        let (mut seq, parts, hits, nodes) = (1u64, crate::targets::ScenePartTables::new(), crate::hit::SceneHits::new(), crate::property_nodes::ScenePropertyNodes::default());
+        let mut panel = ProofPanel::default();
+        let (mut seq, parts, hits, nodes) = (1u64, crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::property_nodes::ScenePropertyNodes::default());
         let mut pctx = crate::panels::PanelEventCtx {
             panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, snapshot: None,
             hits: &hits, parts: &parts, scroll_offsets: &[], property_nodes: &nodes, scale: 1.0, next_action_seq: &mut seq,

@@ -9,7 +9,7 @@ mod proof_work;
 mod brush_textures;
 
 pub use app::{CanvasHostInit, GpuApp};
-pub use layer_ui_app::SystemStatus;
+pub use layer_ui_kit::components::header::SystemStatus;
 pub use ctk::WindowControlOrder;
 pub use capy_app::{
     CapyAction, CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState,

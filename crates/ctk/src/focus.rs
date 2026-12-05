@@ -3,7 +3,7 @@ use std::hash::Hash;
 use accesskit::NodeId;
 
 use crate::mount::{MountId, MountRegistry};
-use crate::text_edit::{KEYSYM_KP_ENTER, KEYSYM_RETURN, KEYSYM_SPACE, KeyPress};
+use crate::text_edit::{activation_key, KeyPress};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FocusScopeId(pub u64);
@@ -319,10 +319,7 @@ impl FocusManager {
         if entry.takes_text {
             return true;
         }
-        let plain = !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo;
-        entry.takes_space
-            && plain
-            && matches!(key.keysym, KEYSYM_SPACE | KEYSYM_RETURN | KEYSYM_KP_ENTER)
+        entry.takes_space && activation_key(key)
     }
 
     pub fn unwind_escape(&mut self) -> EscapeAction {
@@ -349,7 +346,7 @@ impl FocusManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text_edit::KeyModifiers;
+    use crate::text_edit::{KeyModifiers, KEYSYM_SPACE};
 
     #[test]
     fn focus_traversal_traps_modal_and_restores_opener_on_pop() {

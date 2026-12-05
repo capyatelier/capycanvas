@@ -29,7 +29,7 @@ mod color_picker_session;
 mod effect_analysis;
 #[path = "histogram.rs"]
 mod histogram;
-pub use histogram::{HistogramAction, HistogramView};
+pub use histogram::{HistogramAction, HistogramMenuKind, HistogramToggleKind, HistogramView};
 #[path = "calibration.rs"]
 pub(crate) mod calibration;
 #[path="targeted_curve.rs"]
@@ -186,7 +186,7 @@ pub use renderer_lifecycle::ThumbnailRequests;
 pub use document_files::*;
 pub use effects::{
     GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact, AdjustmentChoice, EffectAction, FilterCategoryChoice, FilterPickerAction, FilterPickerState,
-    LayerPropertiesView, LayerPaper, PaperPickerView, PaperTileView, PropertyDisclosure, LayerDrawerSizing, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain,
+    LayerPropertiesView, LayerPaper, PaperPickerView, PaperTileView, PropertyDisclosure, LayerDrawerSizing, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain,
 };
 pub use filter_loading::FilterLoadState;
 

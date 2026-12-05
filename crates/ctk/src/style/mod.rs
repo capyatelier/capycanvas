@@ -14,7 +14,7 @@ pub use defaults::{
     DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,
     DefaultWindowControlClass,
 };
-pub use motion::{ControlTransitions, Lerp, StyleTweens};
+pub use motion::{ControlTransitions, Lerp, RetainedTweens, StyleTweens};
 pub use text_measure::{
     BuildMeasureCtx, CachedTextMeasurer, ParleyTextMeasurer, TextMeasureCache, estimate_text_width,
     with_shared_measurer,

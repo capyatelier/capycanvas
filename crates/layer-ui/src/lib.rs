@@ -122,7 +122,7 @@ pub use color::{
     ColorLibrary, ColorLibraryAction, ColorPalette, ColorReorderPreview, SavedColor,
     PaletteChoiceView, PaletteCommand, PaletteExport, PaletteFileRequest, PaletteFormat, PaletteGridLayout, palette_file, PaletteMenuItem, PaletteMenuTarget, PalettePanelView,
     PaletteTileView, SwatchSectionView, SwatchSheetView, selected_swatch,
-    HdrIntensityArc, ColorBubbleArc, ColorBubbleLayout, ColorAction, ColorContactKind, ColorContactScope, ColorEditContext, ColorMenuContext, ColorComponentView, ColorHueStop, ColorArcCaption, BareColorWheel, ColorPanelFit, ColorPanelLayout, ColorPanelView, ColorReadout, ColorShape, ColorSlot, ColorSpace, ColorState,
+    HdrIntensityArc, ColorBubbleArc, ColorBubbleLayout, ColorAction, ColorContactKind, ColorContactScope, ColorStageContact, ColorEditContext, ColorMenuContext, ColorComponentView, ColorHueStop, ColorArcCaption, BareColorWheel, ColorPanelFit, ColorPanelLayout, ColorPanelView, ColorReadout, ColorShape, ColorSlot, ColorSpace, ColorState,
     ColorSwatchView, PaintPairView, PaintSwatchView, ColorWheelGeometry, ColorWheelPart, okhsv_hue_parameters, render_color_field, render_hue_guide_in, render_hue_ring_f16_in,
 };
 pub use tool_settings::{
@@ -180,14 +180,14 @@ pub use workspace_manager_ui::{ManagedWorkspace, WorkspaceChoice, WorkspaceComma
 mod stats;
 mod readout;
 pub use readout::{byte_share, byte_size, Chip, Meter, MeterRow, MeterSection, MeterSegment, MeterTone, Tip, TipLine};
-pub use session::{HistogramAction, HistogramView};
+pub use session::{HistogramAction, HistogramMenuKind, HistogramToggleKind, HistogramView};
 pub use session::{
     AdjustmentChoice, ApplicationLink, ApplicationMenu, MenuPageId, ZoomMenu, NAVIGATOR_COMMANDS, clipboard_document, ClipboardCapture, CloseDecision,
     LARGE_CLIP_PIXELS, PasteMode, PixelClip, clipboard_color_changes,
     DEFAULT_DOCUMENT_EXTENT,
     DocumentColorOperation, DocumentIdleReason, ExportRepeat, DocumentHostError, DocumentHostErrorCopy, HostRequestFailure, DocumentExport, DocumentFileState, DocumentLocation, DocumentRequest, EffectAction, FilterCategoryChoice, pending_close_confirm,
     FilterLoadState, FilterPickerAction, FilterPickerState, LayerPropertiesView, PropertyDisclosure, LayerDrawerSizing,
-    MAX_NEW_DOCUMENT_DIMENSION, LayerPaper, PaperPickerView, PaperTileView, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, new_drawing, new_document_spec,
+    MAX_NEW_DOCUMENT_DIMENSION, LayerPaper, PaperPickerView, PaperTileView, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, new_drawing, new_document_spec,
 };
 pub use stats::{StatRow, StatsView};
 

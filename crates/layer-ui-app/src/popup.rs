@@ -1,4 +1,4 @@
-use ctk::{MountId, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupStack};
+use ctk::{MountId, PopupItemLayout, PopupItemSpec, PopupModel};
 use ctk_scene::IconId;
 use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, Localizer, Platform, UiAction, UiSnapshot};
 
@@ -32,10 +32,8 @@ impl AppPopupKey {
     }
 }
 
-pub type AppPopupKind = PopupKind<AppPopupKey>;
 pub type AppPopupItemLayout = PopupItemLayout<UiAction>;
 pub type AppPopupModel = PopupModel<AppPopupKey, UiAction>;
-pub type AppPopupStack = PopupStack<AppPopupKey, UiAction>;
 
 pub fn active_document_id_str(snap: &UiSnapshot) -> Option<&str> {
     layer_ui::DocumentTab::active_or_first(&snap.document.tabs).map(|tab| tab.id.as_str())

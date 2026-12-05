@@ -16,33 +16,10 @@ use std::{
     },
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Page {
-    #[default]
-    Off,
-    Sdr,
-    Print,
-}
-impl Page {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Sdr => "sdr",
-            Self::Print => "print",
-        }
-    }
-    fn mode(self) -> ProofMode {
-        match self {
-            Self::Off => ProofMode::Off,
-            Self::Sdr => ProofMode::Sdr,
-            Self::Print => ProofMode::Print,
-        }
-    }
-}
 #[derive(Default)]
 struct Model {
     identity: Cell<Option<(u64, DocumentColor)>>,
-    page: Cell<Page>,
+    page: Cell<ProofMode>,
     print: RefCell<PrintProofSettings>,
     saved_proof: RefCell<Option<ProofRecipe>>,
     print_dirty: Cell<bool>,
@@ -142,11 +119,7 @@ impl ProofPanel {
         if self.model.identity.get() != Some(identity) {
             self.cancel_job();
             self.model.identity.set(Some(identity));
-            self.model.page.set(match mode {
-                ProofMode::Off => Page::Off,
-                ProofMode::Sdr => Page::Sdr,
-                ProofMode::Print => Page::Print,
-            });
+            self.model.page.set(mode);
             self.model.print_dirty.set(false);
             self.model.error.borrow_mut().take();
             for p in self.views() {
@@ -209,7 +182,7 @@ impl ProofPanel {
             p.update_all(&w);
         });
     }
-    pub fn open(self: &Rc<Self>, w: &Rc<Workspace>, page: Page) -> Result<(), String> {
+    pub fn open(self: &Rc<Self>, w: &Rc<Workspace>, page: ProofMode) -> Result<(), String> {
         self.ensure(w);
         let change = {
             let mut gpu = w.gpu.borrow_mut();
@@ -221,14 +194,14 @@ impl ProofPanel {
         self.update_all(w);
         Ok(())
     }
-    fn set_page(self: &Rc<Self>, w: &Rc<Workspace>, page: Page) {
+    fn set_page(self: &Rc<Self>, w: &Rc<Workspace>, page: ProofMode) {
         if self.model.page.replace(page) != page {
             self.model
                 .serial
                 .set(self.model.serial.get().wrapping_add(1));
         }
         self.model.error.borrow_mut().take();
-        if page != Page::Print {
+        if page != ProofMode::Print {
             self.cancel_job();
         }
         let result = w
@@ -236,10 +209,10 @@ impl ProofPanel {
             .borrow_mut()
             .as_mut()
             .ok_or("Canvas unavailable".into())
-            .and_then(|g| g.session.select_proof_mode(page.mode()));
+            .and_then(|g| g.session.select_proof_mode(page));
         *self.model.error.borrow_mut()=result.as_ref().err().cloned();
         w.changed(result.map_err(|reason:layer_ui::ColorFeatureError|reason.proof_message(&w.localization())));
-        if page == Page::Print && self.model.print_dirty.get() {
+        if page == ProofMode::Print && self.model.print_dirty.get() {
             self.prepare_print(w);
         }
         self.update_all(w);
@@ -282,11 +255,11 @@ impl ProofPanel {
         {
             glib::timeout_future(std::time::Duration::from_millis(20)).await;
         }
-        if self.model.page.get() == Page::Print && self.model.print_dirty.get()
+        if self.model.page.get() == ProofMode::Print && self.model.print_dirty.get()
             && let Some(form) = self.form.borrow().as_ref() {
                 (form.chooser.selected)()?;
             }
-        if self.model.page.get() == Page::Print
+        if self.model.page.get() == ProofMode::Print
             && let Some(error) = self.model.error.borrow().as_ref() { return Err(error.proof_message(&w.localization())); }
         Ok(())
     }
@@ -317,7 +290,7 @@ impl ProofPanel {
     fn prepare_print(self: &Rc<Self>, w: &Rc<Workspace>) {
         if self.model.busy.get()
             || !self.model.print_dirty.get()
-            || self.model.page.get() != Page::Print
+            || self.model.page.get() != ProofMode::Print
         {
             return;
         }
@@ -424,21 +397,16 @@ impl ProofPanel {
         f.updating.set(true);
         // The shared selection includes first-profile setup. Menu Off must also
         // cancel it, so a late worker cannot unexpectedly enable print proofing.
-        let page = match mode {
-            ProofMode::Off => Page::Off,
-            ProofMode::Sdr => Page::Sdr,
-            ProofMode::Print => Page::Print,
-        };
-        if self.model.page.replace(page) != page {
+        if self.model.page.replace(mode) != mode {
             self.model
                 .serial
                 .set(self.model.serial.get().wrapping_add(1));
         }
-        if page != Page::Print {
+        if mode != ProofMode::Print {
             self.cancel_job();
         }
-        f.mode.set_active_name(Some(page.name()));
-        f.stack.set_visible_child_name(page.name());
+        f.mode.set_active_name(Some(mode.id()));
+        f.stack.set_visible_child_name(mode.id());
         f.dial.set_recipe(recipe);
         let p = self.model.print.borrow();
         if let Some(profile) = &p.profile
@@ -472,10 +440,8 @@ impl ProofPanel {
 impl Form {
     fn new(panel: &Rc<ProofPanel>, w: &Rc<Workspace>, space: RgbSpace, hdr: bool) -> Rc<Self> {
         let copy = layer_ui::color_feature_copy::ProofCopy::new(&w.localization());
-        let mut modes = vec![("off", copy.mode_off.as_ref())];
-        if hdr { modes.push(("sdr", "SDR")); }
-        modes.push(("print", copy.mode_print.as_ref()));
-        let mode = panel_controls::segmented("proof-mode", &modes);
+        let choices: Vec<_> = ProofMode::available(hdr).iter().map(|m| (m.id(), m.label(&w.localization()))).collect();
+        let mode = panel_controls::segmented("proof-mode", &choices.iter().map(|(id, label)| (*id, label.as_ref())).collect::<Vec<_>>());
         panel.root.append(&mode);
         let stack = gtk::Stack::builder()
             .vhomogeneous(false)
@@ -565,8 +531,9 @@ impl Form {
             let Some(f) = weak.upgrade() else { return false };
             f.updating.set(true);
             let copy = layer_ui::color_feature_copy::ProofCopy::new(localization);
-            if let Some(toggle) = f.mode.toggle_by_name("off") { toggle.set_label(Some(&copy.mode_off)); }
-            if let Some(toggle) = f.mode.toggle_by_name("print") { toggle.set_label(Some(&copy.mode_print)); }
+            for &mode in ProofMode::available(hdr) {
+                if let Some(toggle) = f.mode.toggle_by_name(mode.id()) { toggle.set_label(Some(&mode.label(localization))); }
+            }
             for (field, label) in &captions { if let Some(label) = label.upgrade() { label.set_label(&field.localized_label(localization)); } }
             for (dropdown, choices) in [
                 (&f.simulation, layer_ui::proof_panel::proof_simulations(localization).iter().map(|c| c.label.clone()).collect::<Vec<_>>()),
@@ -594,15 +561,10 @@ impl Form {
             #[weak]
             f,
             move |mode| {
-                if !f.updating.get() {
-                    panel.set_page(
-                        &w,
-                        match mode.active_name().as_deref() {
-                            Some("sdr") => Page::Sdr,
-                            Some("print") => Page::Print,
-                            _ => Page::Off,
-                        },
-                    );
+                if !f.updating.get()
+                    && let Some(choice) = ProofMode::available(hdr).iter().find(|m| Some(m.id()) == mode.active_name().as_deref())
+                {
+                    panel.set_page(&w, *choice);
                 }
             }
         ));
@@ -675,12 +637,5 @@ pub(crate) fn run(w: &Rc<Workspace>) -> Result<(), String> {
         .as_ref()
         .map(|g| g.session.proof_panel_mode())
         .unwrap_or_default();
-    w.proof_panel.open(
-        w,
-        match mode {
-            ProofMode::Off => Page::Off,
-            ProofMode::Sdr => Page::Sdr,
-            ProofMode::Print => Page::Print,
-        },
-    )
+    w.proof_panel.open(w, mode)
 }

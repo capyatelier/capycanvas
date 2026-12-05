@@ -1,6 +1,6 @@
 //! Portable Proof control definitions and print-option policy. Hosts supply
 //! native widgets, profile I/O and asynchronous preparation, not option semantics.
-use crate::{ExportProfile, NumericControl, NumericKind};
+use crate::{ExportProfile, MessageId, NumericControl};
 use layer_core::color::{ProofRecipe, RenderingIntent};
 use serde::{Deserialize, Serialize};
 
@@ -345,7 +345,7 @@ pub fn sdr_dial_recipe(
     match part {
         0 => recipe = sdr_from_pad(recipe, sdr_tone_pad().values(g.field.disc_components(p).map(f64::from))),
         1 | 2 => {
-            let control = &sdr_number_controls()[part as usize - 1].numeric;
+            let control = SDR_NUMBERS[part as usize - 1];
             let value = control.min + (control.max - control.min) * f64::from(g.arcs[part as usize - 1].fraction(p));
             let value = ((value / control.step).round() * control.step).clamp(control.min, control.max) as f32;
             if part == 1 { recipe.exposure = value; } else { recipe.highlight_color = value; }
@@ -550,54 +550,26 @@ pub fn sdr_tone_pad() -> crate::parameter_pad::ParameterPadSpec {
         ],
     }
 }
+#[derive(Clone, Copy)]
+struct SdrNumber {
+    key: &'static str, label: &'static str, message: MessageId,
+    min: f64, max: f64, step: f64, scale: f64,
+}
+const SDR_NUMBERS: [SdrNumber; 2] = [
+    SdrNumber { key: "exposure", label: "Brightness", message: MessageId::COLOR_FEATURES_PROOF_BRIGHTNESS,
+        min: -2., max: 2., step: 0.04, scale: 25. },
+    SdrNumber { key: "highlight_color", label: "Color intensity", message: MessageId::COLOR_FEATURES_PROOF_HIGHLIGHT_COLOR,
+        min: 0., max: 1., step: 0.01, scale: 100. },
+];
+impl SdrNumber {
+    fn control(self, endpoint_labels: Option<[String; 2]>) -> ProofNumberControl {
+        let numeric = NumericControl { resolution: self.step, scale: self.scale, endpoint_labels,
+            ..NumericControl::number(self.min, self.max, self.step, 0).unit("%") };
+        ProofNumberControl { key: self.key, label: self.label, numeric }
+    }
+}
 pub fn sdr_number_controls() -> [ProofNumberControl; 2] {
-    [
-        (
-            "exposure",
-            "Brightness",
-            -2.,
-            2.,
-            0.04,
-            0,
-            "%",
-            25.,
-            -2.,
-            2.,
-        ),
-        (
-            "highlight_color",
-            "Color intensity",
-            0.,
-            1.,
-            0.01,
-            0,
-            "%",
-            100.,
-            0.,
-            1.,
-        ),
-    ]
-    .map(
-        |(key, label, min, max, step, digits, unit, scale, soft_min, soft_max)| {
-            let mut numeric = NumericControl::number(min, max, step, digits).unit(unit);
-            numeric.kind = NumericKind::Slider;
-            numeric.scale = scale;
-            numeric.resolution = step;
-            numeric.soft_min = soft_min;
-            numeric.soft_max = soft_max;
-            if key == "highlight_color" {
-                numeric.resolution = 0.01;
-            }
-            if key == "highlight_color" {
-                numeric.endpoint_labels = Some(["White".into(), "Color".into()]);
-            }
-            ProofNumberControl {
-                key,
-                label,
-                numeric,
-            }
-        },
-    )
+    [SDR_NUMBERS[0].control(None), SDR_NUMBERS[1].control(Some(["White".into(), "Color".into()]))]
 }
 
 /// Contrast is logarithmic: bottom 0.5x, center 1x, top 2x. Balance trades
@@ -622,10 +594,16 @@ pub fn sdr_pad_values(recipe: layer_core::color::hdr::SdrRendition) -> [f64; 2] 
     [f64::from(recipe.balance), f64::from(recipe.contrast.log2())]
 }
 
+pub fn number_label(key: &str) -> Option<crate::MessageId> {
+    SDR_NUMBERS.iter().find(|control| control.key == key).map(|control| control.message)
+}
+pub fn localized_number_controls(loc: &crate::Localizer) -> [(ProofNumberControl, std::sync::Arc<str>); 2] {
+    let [exposure, color] = SDR_NUMBERS;
+    let endpoints = [MessageId::COLOR_FEATURES_PROOF_WHITE, MessageId::COLOR_FEATURES_PROOF_COLOR].map(|id| loc.text(id).to_string());
+    [(exposure.control(None), loc.text(exposure.message)), (color.control(Some(endpoints)), loc.text(color.message))]
+}
 pub fn localized_numbers(localizer: &crate::Localizer) -> serde_json::Value {
-    let mut controls = sdr_number_controls();
-    controls[1].numeric.endpoint_labels = Some([localizer.text(crate::MessageId::COLOR_FEATURES_PROOF_WHITE).to_string(), localizer.text(crate::MessageId::COLOR_FEATURES_PROOF_COLOR).to_string()]);
-    serde_json::Value::Array(controls.into_iter().zip([localizer.text(crate::MessageId::COLOR_FEATURES_PROOF_BRIGHTNESS), localizer.text(crate::MessageId::COLOR_FEATURES_PROOF_HIGHLIGHT_COLOR)]).map(|(control, label)|
+    serde_json::Value::Array(localized_number_controls(localizer).into_iter().map(|(control, label)|
         serde_json::json!({"key":control.key,"label":label,"numeric":control.numeric})).collect())
 }
 pub fn localized_pad(localizer: &crate::Localizer) -> serde_json::Value {

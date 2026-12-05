@@ -1,16 +1,12 @@
 use accesskit::{Action, ActionRequest};
 use ctk::{Components, Interaction, LocalHit, MouseButton, PointerEvent, PointerPhase, PointerSource,
     PressGrant, Update, WindowCommand, WindowOutcome, button_pointer_update, hash_key};
-pub use ctk::{
-    FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,
-    WindowChromeState, WindowControlLabels, WindowControlMetrics,
-};
+use ctk::{TiledEdges, WindowCapabilities, WindowChromeState};
 use ctk_scene::Rect;
 use layer_ui::{ApplicationMenu, CommandId, DrawerAnchor, HeaderGeometry, HeaderItem, Localizer, UiAction, UiSnapshot, WorkspaceCommand};
 use layer_ui_kit::components::header::{HeaderModel, DocumentTabDragState, DocumentTabDragStep, DocumentTabDropOutcome};
 use layer_ui_kit::components::header::mounted::{self, HeaderContent, HeaderPaintFrame, part_node};
 pub use layer_ui_kit::components::header::mounted::{HeaderPart, menu_node_id, window_control_probes};
-pub use layer_ui_kit::components::header::{window_control_labels, window_control_metrics, window_control_buttons};
 use layer_ui_kit::components::surface::GlassState;
 use crate::{
     glass::GlassSurfaceId, hit::ComponentKey,
@@ -33,7 +29,7 @@ fn header_model<'a>(
 
 pub(crate) fn resolve_header_geometry_with_order(
     snap: &UiSnapshot, width: f32, chrome: WindowChromeState, metrics: &layer_ui_kit::CapyMetrics,
-    status: Option<&crate::SystemStatus>, order: ctk::WindowControlOrder,
+    status: Option<&layer_ui_kit::components::header::SystemStatus>, order: ctk::WindowControlOrder,
 ) -> HeaderGeometry {
     header_model(&snap.layout, &snap.settings, &snap.document.tabs, snap.customization.header_editing,
         snap.workspace_switcher_options.is_some()).resolve(width, chrome, metrics, status, order)
@@ -41,7 +37,7 @@ pub(crate) fn resolve_header_geometry_with_order(
 
 pub(crate) fn resolve_header_geometry(snap: &UiSnapshot, width: f32) -> HeaderGeometry {
     let chrome = WindowChromeState::from_flags(false, snap.layout.fullscreen, TiledEdges::default(), WindowCapabilities::default());
-    resolve_header_geometry_with_order(snap, width, chrome, &crate::CAPY_METRICS, None, ctk::WindowControlOrder::default())
+    resolve_header_geometry_with_order(snap, width, chrome, &layer_ui_kit::CAPY_METRICS, None, ctk::WindowControlOrder::default())
 }
 
 const POLICY_DRAG_SLOP: f32 = 4.0;
@@ -73,12 +69,13 @@ fn control_enabled(s: &HostState, p: &HeaderPart) -> bool {
         _ => true,
     }
 }
-fn control_intent(s: &HostState, p: &HeaderPart, hit: LocalHit, anchor: Rect) -> Option<AppIntent> {
+fn control_intent(ctx: &CapyEventCtx<'_>, p: &HeaderPart, hit: LocalHit, anchor: Rect) -> Option<AppIntent> {
+    let s = ctx.state();
     use HeaderPart as P;
     let snap = s.snapshot.as_deref()?;
     if !control_enabled(s, p) { return None; }
     let opener = Some((hit.mount, Some(part_node(p))));
-    if let Some((key, model)) = header_popup(snap, s.header_geometry.as_ref(), p) {
+    if let Some((key, model)) = header_popup(snap, ctx.layout().header_geometry.as_deref(), p) {
         return Some(AppIntent::OpenContextMenu { key, model, anchor, opener });
     }
     Some(match p {
@@ -151,7 +148,6 @@ impl HeaderComponent {
             theme: inputs.read(|ctx| ctx.frame().theme),
             viewport: inputs.read(|ctx| ctx.frame().viewport),
             chrome: inputs.read(|ctx| ctx.frame().chrome),
-            window_control_states: inputs.read(|ctx| ctx.frame().window_control_states),
             window_control_order: inputs.read(|ctx| ctx.frame().window_control_order),
             system_status: inputs.read(|ctx| ctx.frame().system_status.clone()),
             zen_effect: inputs.read(|ctx| ctx.frame().zen_effect),
@@ -179,7 +175,7 @@ impl HeaderComponent {
                 movable && (ctx.frame().zen_hidden || ctx.frame().zen_fading)));
             GlassState::new(mode, backdrop)
         });
-        inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.put_header(mount, parts));
+        inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Header(parts)));
         (tab_strip_rect, drag.is_some_and(|d| d.slide_active_at(now_ns)))
     }
     pub(crate) fn handle_pointer(
@@ -194,8 +190,8 @@ impl HeaderComponent {
             && !matches!(p, P::WindowControl(_) | P::DragRegion)
         {
             if down && !control_enabled(ctx.state(), p) { return Update::consumed(); }
-            let intent = || control_intent(ctx.state(), p, hit, if hit_rect.is_empty() {
-                ctx.hits().iter().find_map(|(rect, hit)| ctx.layout().parts.header(*hit).filter(|part| part == p).map(|_| *rect)).unwrap_or(hit_rect)
+            let intent = || control_intent(ctx, p, hit, if hit_rect.is_empty() {
+                ctx.layout().find_header_rect(|part| part == p).unwrap_or(hit_rect)
             } else { hit_rect });
             if matches!(p, P::MenuButton(_) | P::Overflow { .. } | P::WorkspaceCompact | P::WorkspaceOptions) {
                 return if down { intent().map_or_else(Update::consumed, Update::intent) } else { Update::consumed() };
@@ -281,7 +277,7 @@ pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionReque
     }) {
         return Some(match part {
             HeaderPart::WindowControl(button) => Update::consumed().with_window_command(button.command()),
-            _ => control_intent(s, &part, hit, rect).map_or_else(Update::ignored, Update::intent),
+            _ => control_intent(ctx, &part, hit, rect).map_or_else(Update::ignored, Update::intent),
         });
     }
     let snap = s.snapshot.as_deref()?;
@@ -292,6 +288,7 @@ pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionReque
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::OutcomeActions;
     use ctk::{WindowControlButton, a11y::ak_rect};
     use ctk_scene::CursorIcon;
     use layer_ui_kit::bounds_to_rect;
@@ -300,7 +297,7 @@ mod tests {
     use super::*;
     use layer_ui::ToolbarControl;
     use std::sync::Arc;
-    use crate::host::SystemStatus;
+    use layer_ui_kit::components::header::SystemStatus;
     use layer_ui_kit::CAPY_METRICS;
     use crate::TargetQuery;
     use crate::host::{AppOutputOp, WorkspaceHost};
@@ -394,6 +391,19 @@ mod tests {
         let built = host.build_scene([1400.0, 800.0], 1.0, Some(true), 1_000);
         assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(r) if r.text.as_ref() == "09:41" && r.tabular_nums)));
         assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(r) if r.text.as_ref() == "76" && r.tabular_nums)));
+        let items = built.actions.iter().find_map(|a| match a {
+            UiAction::MeasureHeader { items, .. } => Some(items), _ => None,
+        }).expect("the document receives the mounted fullscreen header bounds");
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+        let frame = host.presented_layout().unwrap();
+        let header = frame.header_geometry.as_ref().unwrap();
+        for id in [clock_id, bat_id] {
+            let mounted = header.items.iter().find(|item| item.id == id).unwrap();
+            assert!(items.contains(mounted));
+        }
+        let again = host.build_scene([1400., 600.], 1., Some(true), 2_000);
+        assert!(!again.actions.iter().any(|a| matches!(a, UiAction::MeasureHeader { .. })));
     }
 
     #[test]
@@ -613,8 +623,14 @@ mod tests {
             snap.layout.workspace.layout.header.entry(*id).is_ok_and(|e| matches!(e.item, HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::FitCanvas } }))
         })).expect("hidden fit tool");
         let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
         host.update_snapshot(Arc::clone(&snap), 0);
         let _ = host.build_scene([480.0, 800.0], 1.0, Some(true), 10_000);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+        let _ = host.build_scene([3000.0, 800.0], 1.0, Some(true), 10_500);
+        host.record_submitted_scene(2);
+        assert!(resolve_header_geometry(&snap, 3000.0).hidden[zone].is_empty());
         let ov = part_node(&HeaderPart::Overflow { zone });
         let clicked = host.apply_accessibility_action(ActionRequest {
             action: Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: ov, data: None,
@@ -626,7 +642,7 @@ mod tests {
             if snap.layout.workspace.layout.header.entry(*id).is_ok_and(|e| matches!(e.item, HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::FitCanvas } })))).expect("enabled hidden fit command");
         let rect = hidden.rect;
         let selected = host.popup_pointer_click([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]);
-        let action = selected.actions().into_iter().next().expect("hidden header activation");
+        let action = selected.into_ui_actions().next().expect("hidden header activation");
         session.dispatch(action).unwrap();
         assert!(host.active_menu_popup().is_none());
         let (key, menu) = header_popup(&snap, Some(&geom), &HeaderPart::WorkspaceCompact).unwrap();
@@ -690,7 +706,7 @@ mod tests {
         let item = host.active_menu_popup().unwrap().items[0].rect;
         let point = [item.x + item.width * 0.5, item.y + item.height * 0.5];
         let out = host.popup_pointer_click(point);
-        assert!(out.actions().iter().any(|a| matches!(a, UiAction::WorkspaceManager {
+        assert!(out.ui_actions().any(|a| matches!(a, UiAction::WorkspaceManager {
             command: WorkspaceCommand::ShowInSwitcher { visible: true, .. }
         })));
         assert!(host.active_menu_popup().is_some());
@@ -698,7 +714,7 @@ mod tests {
         host.update_snapshot(Arc::new(snap), 3_000);
         assert_eq!(host.active_menu_popup().unwrap().items[0].selected, Some(true));
         let out = host.popup_pointer_click(point);
-        assert!(out.actions().iter().any(|a| matches!(a, UiAction::WorkspaceManager {
+        assert!(out.ui_actions().any(|a| matches!(a, UiAction::WorkspaceManager {
             command: WorkspaceCommand::ShowInSwitcher { visible: false, .. }
         })));
     }

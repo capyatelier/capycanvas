@@ -136,7 +136,7 @@ pub trait Component: Sized {
     }
 }
 
-type ComponentHit<C> = (RoutedHit<<C as Component>::Target, <C as Component>::Key>, Rect);
+pub(crate) type ComponentHit<C> = (RoutedHit<<C as Component>::Target, <C as Component>::Key>, Rect);
 type ComponentCache<C> = SubtreeCache<CacheInputs<C>, <C as Component>::Target, <C as Component>::Key>;
 
 struct InteractionState<K, T> {
@@ -249,10 +249,18 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
 
 pub struct SemanticLayout<K: Eq + Hash> {
     pub update: TreeUpdate,
+    scroll_bounds: HashMap<NodeId, crate::retained::ScrollA11yBounds>,
     owners: Arc<NodeOwners<K>>,
     mounts: HashMap<K, MountId>,
 }
 impl<K: Eq + Hash + Clone> SemanticLayout<K> {
+    pub fn project_scroll_bounds(&self, update: &mut TreeUpdate, mut offset: impl FnMut(TransformId) -> Option<f32>) {
+        for (id, node) in &mut update.nodes {
+            if let Some(bounds) = self.scroll_bounds.get(id) && let Some(y) = offset(bounds.transform) {
+                bounds.apply(node, y);
+            }
+        }
+    }
     pub fn owner_mount(&self, node: NodeId) -> Option<(K, MountId)> {
         let owner = self.owners.owner_of(node)?;
         let mount = *self.mounts.get(&owner)?;
@@ -733,7 +741,7 @@ impl<C: Component> Components<C> {
                 transitions.borrow_mut().set_current_owner(None);
                 let reusable = can_reuse && inputs.reusable;
                 let mut product = builder.finish_owned(cache.subtree.revision, key.clone());
-                if cache.subtree.revision == 0 || interaction_changed || product != cache.subtree {
+                if cache.subtree.revision == 0 || product != cache.subtree {
                     product.revision = product.revision.wrapping_add(1);
                     cache.subtree = product;
                 }
@@ -787,6 +795,7 @@ impl<C: Component> Components<C> {
         if let Some(focus) = self.focus.focused() {
             tree = tree.with_requested_focus(Some(focus));
         }
+        let mut scroll_bounds = HashMap::new();
         for component in &self.entries {
             let key = component.key();
             let cached = self.caches.get(&key);
@@ -795,7 +804,7 @@ impl<C: Component> Components<C> {
                     && cache.last_visible
                     && cache.subtree.has_declared_a11y()
                 {
-                    cache.subtree.emit_declared_a11y(cache.last_translation, builder);
+                    cache.subtree.emit_declared_a11y(cache.last_translation, builder, &mut scroll_bounds);
                 }
                 component.accessibility(ctx, builder);
                 builder.flush_deferred();
@@ -808,7 +817,7 @@ impl<C: Component> Components<C> {
             let key = component.key();
             self.mounts.get(&key).map(|mount| (key, mount))
         }).collect();
-        SemanticLayout { update: built.update, owners, mounts }
+        SemanticLayout { update: built.update, scroll_bounds, owners, mounts }
     }
 
     pub fn route_pointer<'p>(
@@ -1340,10 +1349,14 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
     pub fn is_dragging(&self) -> bool { self.controller.is_dragging() }
     pub fn optimistic_value(&self, id: &Id) -> Option<f32> { self.controller.optimistic_value(id) }
 
+    pub fn set_optimistic_value(&mut self, id: Id, value: f32, release_seq: Option<u64>) {
+        self.controller.set_value(id, value, release_seq);
+    }
+
     pub fn set_value<Msg>(
         &mut self, id: Id, value: f32, release_seq: Option<u64>, msg: Msg,
     ) -> Update<Msg> {
-        self.controller.set_value(id, value, release_seq);
+        self.set_optimistic_value(id, value, release_seq);
         Update::intent(msg).with_rebuild()
     }
 
@@ -1501,8 +1514,8 @@ impl ScrollView {
         needs_rebuild
     }
 
-    pub fn on_binding(&mut self, binding: ScrollBinding) {
-        self.on_built(binding.scroll_id, binding.transform_id, binding.max_scroll_y);
+    pub fn on_binding(&mut self, binding: ScrollBinding, built_offset_y: f32) {
+        self.on_built(binding.scroll_id, binding.transform_id, binding.max_scroll_y, built_offset_y);
     }
 
     pub fn handle_scrollbar_pointer<Msg>(
@@ -1599,9 +1612,9 @@ impl ScrollView {
         }
     }
 
-    fn on_built(&mut self, scroll_id: ScrollId, transform_id: TransformId, max_scroll_y: f32) {
+    fn on_built(&mut self, scroll_id: ScrollId, transform_id: TransformId, max_scroll_y: f32, built_offset_y: f32) {
         self.offset_y = self.offset_y.clamp(0.0, max_scroll_y.max(0.0));
-        self.built_offset_y = self.offset_y;
+        self.built_offset_y = built_offset_y.clamp(0.0, max_scroll_y.max(0.0));
         if let Some(drag) = self.drag.as_mut() {
             drag.scroll_id = scroll_id;
             drag.transform_id = Some(transform_id);
@@ -1644,6 +1657,11 @@ impl ScrollView {
                 last_ns: now_ns,
             }));
         }
+    }
+
+    pub fn reveal<Msg>(&mut self, start: f32, size: f32, binding: ScrollBinding) -> Update<Msg> {
+        let delta = crate::widget::scrollbar::reveal_delta(start, size, self.offset_y, binding.viewport_rect.height);
+        if delta == 0. { Update::consumed() } else { self.handle_wheel(delta, binding.max_scroll_y) }
     }
 
     pub fn handle_wheel<Msg>(

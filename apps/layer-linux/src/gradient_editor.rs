@@ -35,16 +35,15 @@ impl GradientEditor {
             for (button,label) in [(&remove,&copy.remove_stop),(&reset,&copy.reset_gradient),(&bucket,&copy.use_selected)] {button.set_tooltip_text(Some(label));button.update_property(&[gtk::accessible::Property::Label(label)]);}
             true
         }));
-        let action=Rc::new(glib::clone!(#[strong] controls,move |edit| EffectAction::Gradient {target:controls.borrow().destination.clone(),edit}));
-        let dispatch:Rc<dyn Fn(GradientEdit,Option<ContactPhase>)>=Rc::new(glib::clone!(#[weak] w,#[strong] action,move |edit,phase| {
-            let action=action(edit);w.dispatch(UiAction::Effect {action:phase.map_or_else(||action.clone(),|phase|EffectAction::Gesture {phase,action:Box::new(action.clone())})});
+        let dispatch:Rc<dyn Fn(GradientEdit,Option<ContactPhase>)>=Rc::new(glib::clone!(#[weak] w,#[strong] controls,move |edit,phase| {
+            w.dispatch(controls.borrow().destination.edit_action(edit,phase));
         }));
         let sync:Rc<dyn Fn()>=Rc::new(glib::clone!(#[weak] w,#[strong] value,#[strong] controls,#[strong] selected,#[strong] updating,#[strong] color,
             #[weak] bar,#[weak] position,#[weak] remove,#[weak] interpolation,#[weak] reverse,move || {
             updating.set(true);
             let gradient=value.borrow();let c=controls.borrow();let index=c.selected.min(gradient.stops.len()-1);selected.set(index);
             let stop=&gradient.stops[index];color.set_color(stop.color,w.view_color());position.set_value(stop.position.into());
-            let interior=index>0 && index+1<gradient.stops.len();position.set_sensitive(interior);remove.set_sensitive(interior);
+            let interior=GradientTrack::movable_stop(index,gradient.stops.len());position.set_sensitive(interior);remove.set_sensitive(interior);
             let labels=c.interpolations.iter().map(|(_,label)|label.as_str()).collect::<Vec<_>>();
             let model=interpolation.model().unwrap().downcast::<gtk::StringList>().unwrap();
             if labels.len()!=model.n_items() as usize || labels.iter().enumerate().any(|(i,label)|model.string(i as u32).as_deref()!=Some(*label)) {model.splice(0,model.n_items(),&labels);}
@@ -89,25 +88,27 @@ impl GradientEditor {
             use gtk::gdk::Key;
             match key {
                 Key::Escape=>cancel(),
-                Key::Delete|Key::BackSpace=>{cancel();dispatch(GradientEdit::Stop {index:Some(selected.get()),position:0.,color:None,remove:true},None);},
+                Key::Delete|Key::BackSpace=>{cancel();dispatch(GradientEdit::remove_stop(selected.get()),None);},
                 Key::Left|Key::Right=> {
                     let phase=if held.replace(Some(key)).is_some() {ContactPhase::Move} else {ContactPhase::Down};
-                    dispatch(GradientEdit::Position {index:selected.get(),operation:layer_ui::NumericOperation::Step {steps:if key==Key::Left {-1.} else {1.}*if modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK) {10.} else {1.}}},Some(phase));
+                    dispatch(GradientEdit::step_stop(selected.get(),if key==Key::Left {-1.} else {1.}*if modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK) {10.} else {1.}),Some(phase));
                 },
                 _=>return glib::Propagation::Proceed,
             };glib::Propagation::Stop
         }));
         keys.connect_key_released(glib::clone!(#[strong] held,#[strong] selected,#[strong] dispatch,move |_,key,_,_| {
             if held.get()==Some(key) {held.set(None);
-                dispatch(GradientEdit::Position {index:selected.get(),operation:layer_ui::NumericOperation::Step {steps:0.}},Some(ContactPhase::Up));}
+                dispatch(GradientEdit::step_stop(selected.get(),0.),Some(ContactPhase::Up));}
         }));bar.add_controller(keys);
         color.widget.connect_clicked(glib::clone!(#[weak] w,#[strong] selected,#[strong] value,#[strong] controls,move |_| {
             let Some(document_epoch) = w.gpu.borrow().as_ref().map(|g| g.session.state().document_file.epoch) else { return; };
             let target = layer_ui::GradientColorTarget { document_epoch, destination: controls.borrow().destination.clone(), index: selected.get(), original: value.borrow().clone() };
             w.dispatch(UiAction::GradientColorMenu { target });
         }));
-        bind_number(&position,w,glib::clone!(#[strong] selected,#[strong] action,move |value|action(GradientEdit::Position {index:selected.get(),operation:layer_ui::NumericOperation::Value {value}})));
-        remove.connect_clicked(glib::clone!(#[strong] selected,#[strong] dispatch,move |_| {let index=selected.get();selected.set(index.saturating_sub(1));dispatch(GradientEdit::Stop {index:Some(index),position:0.,color:None,remove:true},None);}));
+        bind_number(&position,w,glib::clone!(#[strong] selected,#[strong] controls,move |value| EffectAction::Gradient {
+            target:controls.borrow().destination.clone(),edit:GradientEdit::Position {index:selected.get(),operation:layer_ui::NumericOperation::Value {value}},
+        }));
+        remove.connect_clicked(glib::clone!(#[strong] selected,#[strong] dispatch,move |_| {let index=selected.get();selected.set(index.saturating_sub(1));dispatch(GradientEdit::remove_stop(index),None);}));
         reset.connect_clicked(glib::clone!(#[strong] dispatch,move |_|dispatch(GradientEdit::Reset,None)));
         Self {root,position,value,controls,sync}
     }

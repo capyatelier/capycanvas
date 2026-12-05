@@ -15,7 +15,7 @@ use ctk_runtime::state::{
 };
 use ctk_runtime::ui::{
     AppDirty, AppEvent, AppInput, AppPopupDescriptor, BuiltAppScene, CtkApp,
-    InputOutcome, NotifyOutcome, OutcomeOp,
+    InputOutcome, NotifyOutcome,
 };
 use ctk_scene::{CursorIcon, Rect, SceneTransaction};
 use layer_canvas_host::frame_clock::FrameClock;
@@ -27,13 +27,10 @@ use layer_ui::{
     CommandId, ContactPhase, DocumentLocation, KeyChord, Localizer, PenDeviceInfo,
     Platform, PointerButton, Settings, UiAction, UiLanguage, UiSnapshot, shortcut_key,
 };
-use layer_ui_app::a11y::{
-    DRAWING_CANVAS_NODE_ID, DRAWING_TABS_NODE_ID, ROOT_NODE_ID, drawing_tab_node_id,
-};
-use layer_ui_app::panels::navigator::NavigatorOverviewSpec;
+use layer_ui_kit::components::{charts::NavigatorOverviewSpec, header::{SystemStatus, ids::{DRAWING_TABS_NODE_ID, ROOT_NODE_ID, drawing_tab_node_id}}};
 use layer_ui_app::{
     BRUSH_STAMP_TEXTURE_BASE, BRUSH_SWATCH_TEXTURE_BASE, LAYER_THUMB_POOL_CAPACITY,
-    LAYER_THUMB_TEXTURE_BASE, PROOF_DIAL_TEXTURE_EDGE, PROOF_DIAL_TEXTURE_ID, SystemStatus,
+    LAYER_THUMB_TEXTURE_BASE, PROOF_DIAL_TEXTURE_EDGE, PROOF_DIAL_TEXTURE_ID, DRAWING_CANVAS_NODE_ID,
     TargetQuery, UiEventOutcome, WAVEFORM_TEXTURE_ID, WorkspaceHost,
 };
 use std::path::{Path, PathBuf};
@@ -776,7 +773,7 @@ impl CapyCtkApp {
         use layer_ui_app::SessionCommand;
         let dirty = AppDirty { rebuild: out.needs_rebuild || out.glass_changed, a11y: out.a11y_changed };
         let consumed = out.consumed;
-        let ops = out.into_ops().into_iter().map(|op| op.map_action(|command| CapyAction(match command {
+        let ops = out.ops.into_iter().map(|op| op.map_action(|command| CapyAction(match command {
             SessionCommand::Ui(action) => OwnerMsg::DispatchAsync { action, seq: self.host.next_action_seq(), accepted_ns },
             SessionCommand::Proof(action) => OwnerMsg::DispatchProofAsync { action, seq: self.host.next_action_seq(), accepted_ns },
             SessionCommand::SelectDrawingTab(id) => OwnerMsg::SelectDrawingTab(id),
@@ -813,7 +810,7 @@ impl CtkApp for CapyCtkApp {
         renderer: &mut UiRenderer,
         ui_tx: &mpsc::Sender<CapyUiMsg>,
     ) -> Vec<wgpu::Texture> {
-        layer_ui_app::register_capy_render_nodes(renderer);
+        layer_ui_kit::color_shaders::register_capy_render_nodes(renderer);
         let proof_rgba = layer_ui::proof_panel::sdr_direction_texture(PROOF_DIAL_TEXTURE_EDGE);
         let proof_texture = upload_rgba_texture(
             device,
@@ -963,7 +960,7 @@ impl CtkApp for CapyCtkApp {
             }
             AppInput::TransientDismissed { generation, .. } => {
                 let changed = self.host.dismiss_toolbar_preview(generation);
-                AppDirty { rebuild: changed, a11y: changed, ..Default::default() }.into()
+                AppDirty { rebuild: changed, a11y: changed }.into()
             }
             AppInput::ContentFocus { now_ns } => {
                 let out = self.host.focus_canvas(now_ns);
@@ -971,7 +968,7 @@ impl CtkApp for CapyCtkApp {
             }
             AppInput::WindowFocus(focused) => {
                 let changed = !focused && self.host.dismiss_all_popups();
-                AppDirty { rebuild: changed, a11y: changed, ..Default::default() }.into()
+                AppDirty { rebuild: changed, a11y: changed }.into()
             }
             AppInput::AccessibilityAction { request, now_ns } => {
                 let out = self.host.apply_accessibility_action(request, now_ns);
@@ -1057,10 +1054,11 @@ impl CtkApp for CapyCtkApp {
                     scroll_sync: Some((key, self.host.scroll_offset(key))),
                 }
             }
-            AppEvent::ScenePresented { scene_seq, retain_from, pointer, now_ns } => {
+            AppEvent::ScenePresented { scene_seq, retain_from, scroll_offsets, pointer, now_ns } => {
                 let popup_changed = self.host.ack_scene_presented_retaining(scene_seq, retain_from);
+                let scroll_changed = self.host.ack_presented_scrolls(scene_seq, scroll_offsets);
                 let out = self.host.presented_hover(pointer.map(|sample| (sample.pos, sample.source, sample.modifiers)), now_ns);
-                AppDirty { rebuild: out.needs_rebuild || popup_changed, a11y: out.a11y_changed || out.popup_changed || popup_changed }.into()
+                AppDirty { rebuild: out.needs_rebuild || popup_changed, a11y: out.a11y_changed || out.popup_changed || popup_changed || scroll_changed }.into()
             }
             AppEvent::CompositorSettled { now_ns } => {
                 let changed = self.host.on_compositor_settled(now_ns);
@@ -1127,7 +1125,7 @@ impl CtkApp for CapyCtkApp {
                     #[cfg(any(test, feature = "test-support"))]
                     CapyUiEvent::QueryRenameText(reply) => {
                         let _ = reply
-                            .send(self.host.inline_rename_editor().map(|e| e.display_text()));
+                            .send(self.host.layer_rename_text());
                         AppDirty::default()
                     }
                     #[cfg(any(test, feature = "test-support"))]
@@ -1176,11 +1174,11 @@ impl CtkApp for CapyCtkApp {
                 CapyAction(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns })
             })
             .collect();
-        if !built.requested_thumbnails.is_empty() {
-            actions.push(CapyAction(OwnerMsg::RequestThumbnails(built.requested_thumbnails)));
+        if !built.panels.requested_thumbnails.is_empty() {
+            actions.push(CapyAction(OwnerMsg::RequestThumbnails(built.panels.requested_thumbnails)));
         }
-        if !built.requested_brush_swatches.is_empty() {
-            let requests = built
+        if !built.panels.requested_brush_swatches.is_empty() {
+            let requests = built.panels
                 .requested_brush_swatches
                 .into_iter()
                 .map(|id| (id, self.host.resident_brush_swatch_rev(id)))
@@ -1188,7 +1186,7 @@ impl CtkApp for CapyCtkApp {
             actions.push(CapyAction(OwnerMsg::RequestBrushSwatches(requests)));
         }
         let preview_targets = self.host.snapshot().map_or((false, None, 0), |s| (
-            built.requested_toolbar_stamp,
+            built.panels.requested_toolbar_stamp,
             s.bubbles.iter().find(|b| b.view.stamp.is_some()).map(|b| b.view.id),
             preview_context,
         ));
@@ -1206,7 +1204,7 @@ impl CtkApp for CapyCtkApp {
             self.preview_targets = preview_targets;
         }
         let catalog_rev = self.host.snapshot().map_or(0, |snap| snap.filter_catalog_revision);
-        let mut visible = built.requested_filter_previews;
+        let mut visible = built.panels.requested_filter_previews;
         visible.truncate(64);
         if self.filter_preview_dirty || self.filter_preview_demand.visible != visible
             || (!visible.is_empty() && self.filter_preview_demand.catalog_rev != catalog_rev)
@@ -1223,10 +1221,10 @@ impl CtkApp for CapyCtkApp {
                 actions.push(CapyAction(OwnerMsg::SetFilterPreviewDemand(demand)));
             }
         }
-        let waveform_revision = built.waveform_request.as_ref().map(|source| source.revision);
+        let waveform_revision = built.panels.waveform_request.as_ref().map(|source| source.revision);
         if self.waveform_revision != waveform_revision {
             self.waveform_revision = waveform_revision;
-            actions.push(CapyAction(OwnerMsg::SetWaveform(built.waveform_request)));
+            actions.push(CapyAction(OwnerMsg::SetWaveform(built.panels.waveform_request)));
         }
         let canvas_chrome_revision = self.host.snapshot().map_or(0, |snap| {
             let dark = self.env_dark_override.unwrap_or(snap.settings.theme == layer_ui::Theme::Dark);
@@ -1236,8 +1234,8 @@ impl CtkApp for CapyCtkApp {
                 full_cache: built.need_full_cache,
                 surround: palette.surround_linear,
                 blur: palette.glass.blur,
-                overviews: built.navigator_overviews,
-            }, self.host.glass().has_unbound_settling())
+                overviews: built.panels.navigator_overviews,
+            }, self.host.has_unbound_glass())
         });
         self.host.bind_glass_receipt(canvas_chrome_revision);
         BuiltAppScene {
@@ -1300,6 +1298,7 @@ impl CtkApp for CapyCtkApp {
 
 #[cfg(test)]
 mod tests {
+    use ctk_runtime::ui::OutcomeOp;
     use layer_ui::CloseDecision;
     use super::*;
 
@@ -1721,7 +1720,7 @@ mod tests {
             .send(UiMsg::AccessibilityAction(accesskit::ActionRequest {
                 action: accesskit::Action::Focus,
                 target_tree: accesskit::TreeId::ROOT,
-                target_node: layer_ui_app::a11y::LAYER_BLEND_NODE_ID,
+                target_node: layer_ui_app::LAYER_BLEND_NODE_ID,
                 data: None,
             }))
             .unwrap();
@@ -1770,7 +1769,7 @@ mod tests {
             .send(UiMsg::AccessibilityAction(accesskit::ActionRequest {
                 action: accesskit::Action::Click,
                 target_tree: accesskit::TreeId::ROOT,
-                target_node: layer_ui_app::a11y::LAYER_BLEND_NODE_ID,
+                target_node: layer_ui_app::LAYER_BLEND_NODE_ID,
                 data: None,
             }))
             .unwrap();
@@ -1827,6 +1826,8 @@ mod tests {
         assert_ne!(before_resize.generation, spec_a.generation);
         ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, logical_size: [viewport[0] as u32, 300], scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default() })).unwrap();
         sync_ui(&ui_tx);
+        let resize_actions = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
+        assert!(resize_actions.iter().all(|a| matches!(a, UiAction::MeasureHeader { .. } | UiAction::MeasureCanvasBar { .. })), "resize emitted {resize_actions:?}");
         let short = *shell.opened.lock().unwrap().last().unwrap();
         assert_eq!(short.generation, before_resize.generation);
         assert!(short.logical_size[1] <= 300, "native bounds {short:?} after resizing {before_resize:?}");
@@ -1970,17 +1971,19 @@ mod tests {
         let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let sink = CapyActionSink::new(owner.clone());
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
-        let mut input = UiEventOutcome::default();
-        input.consumed = true;
-        input.glass_changed = true;
-        input.a11y_changed = true;
-        input.ops = vec![
-            OutcomeOp::Action(SessionCommand::Ui(UiAction::Invoke { command: CommandId::Undo })),
-            OutcomeOp::Effect(ctk::Effect::CancelFling(ctk::ScrollAreaKey(42))),
-            OutcomeOp::Action(SessionCommand::SelectDrawingTab("7".into())),
-            OutcomeOp::WindowCommand(ctk::WindowCommand::Close),
-            OutcomeOp::Action(SessionCommand::Proof(ProofAction::Reveal)),
-        ];
+        let input = UiEventOutcome {
+            consumed: true,
+            glass_changed: true,
+            a11y_changed: true,
+            ops: vec![
+                OutcomeOp::Action(SessionCommand::Ui(UiAction::Invoke { command: CommandId::Undo })),
+                OutcomeOp::Effect(ctk::Effect::CancelFling(ctk::ScrollAreaKey(42))),
+                OutcomeOp::Action(SessionCommand::SelectDrawingTab("7".into())),
+                OutcomeOp::WindowCommand(ctk::WindowCommand::Close),
+                OutcomeOp::Action(SessionCommand::Proof(ProofAction::Reveal)),
+            ],
+            ..UiEventOutcome::default()
+        };
         let output = app.convert_outcome(input, 77);
         assert!(output.consumed && output.dirty.rebuild && output.dirty.a11y);
         assert!(matches!(output.ops.as_slice(), [
@@ -2027,6 +2030,59 @@ mod tests {
         let end = app.build_scene(viewport, 1.0, 201_000_000);
         assert!(!end.scene.hit_regions.opaque_at(point));
         assert!(app.host.target_rect(TargetQuery::LayerBlend).is_none());
+    }
+
+    #[test]
+    fn presented_direct_scroll_moves_tool_rows_in_accessibility_without_scene_rebuild() {
+        use layer_ui::{CustomizationAction, Panel};
+        let viewport = [1440., 900.];
+        let (mut session, mut snap, mut seq) = measured_presentation_session(viewport);
+        let changed = session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Brushes, visible: true } }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, changed, seq);
+        if let Some(group) = session.state().workspace.layout.panel_group(Panel::Brushes) {
+            let changed = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Brushes }).unwrap();
+            seq += 1;
+            snap = snap.publish_session(&mut session, changed, seq);
+        }
+        let changed = session.dispatch(UiAction::MeasurePanels { measurements: layer_ui_app::measure_panel_batch(&snap, viewport, 1., true, seq) }).unwrap();
+        snap = snap.publish_session(&mut session, changed, seq + 1);
+        let tools = &mut Arc::make_mut(&mut snap.brush).tool_set;
+        let first = tools.subtools.first().expect("actual first tool choice").clone();
+        tools.subtools = (0..20).map(|index| {
+            let mut choice = first.clone();
+            choice.label = format!("Tool choice {index}").into();
+            choice
+        }).collect();
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        app.set_accessibility_active(true);
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
+        let frame = app.build_scene(viewport, 1., 0);
+        app.on_scene_submitted(1);
+        app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), pointer: None, now_ns: 1 });
+        let row = |app: &mut CapyCtkApp| app.build_a11y_tree().nodes.into_iter().find_map(|(_, node)| {
+            (node.author_id() == Some("tool-subtool-1")).then(|| node.bounds()).flatten()
+        }).expect("mounted second tool accessibility row");
+        let before = row(&mut app);
+        let point = [((before.x0 + before.x1) * 0.5) as f32, ((before.y0 + before.y1) * 0.5) as f32];
+        let target = frame.direct_scroll_targets.iter().find(|target| target.viewport_rect.contains(point) && target.max_scroll_y >= 40.).expect("mounted tool scroll");
+        let out = app.handle_input(AppInput::Scroll { scene_seq: 1, pos: point, delta: [0., 40.], modifiers: Default::default(), input_ns: 2, now_ns: 2 });
+        assert!(out.consumed && !out.dirty.rebuild);
+        app.notify(AppEvent::ScrollOffsetSync { key: target.key, offset_y: 40. });
+        let future = app.build_scene(viewport, 1., 3);
+        app.on_scene_submitted(2);
+        assert_eq!(row(&mut app), before, "unpresented compositor offset and future scene do not move semantics");
+        app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([(target.key, 40.)]), pointer: None, now_ns: 3 });
+        let after = row(&mut app);
+        assert_eq!(after.y0, before.y0 - 40., "actual direct-scroll offset must move the retained semantic row");
+        let offsets = future.direct_scroll_targets.iter().map(|target| (target.key, future.scene.scrolls.get(target.scroll_id).unwrap().offset.current()[1])).collect::<Arc<[_]>>();
+        assert_eq!(offsets.iter().find(|(key, _)| *key == target.key).map(|(_, offset)| *offset), Some(40.), "replacement scene preserves the subthreshold offset of retained commands");
+        app.notify(AppEvent::ScenePresented { scene_seq: 2, retain_from: 1, scroll_offsets: offsets, pointer: None, now_ns: 4 });
+        let second = row(&mut app);
+        assert_eq!(second, after, "newly presented retained scene keeps actual scrolled geometry");
+        app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([(target.key, 0.)]), pointer: None, now_ns: 5 });
+        assert_eq!(row(&mut app), second, "stale prior scene receipt cannot overwrite the currently presented bounds");
     }
 
     #[test]
@@ -2195,6 +2251,8 @@ mod tests {
         ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
         sync_only();
         let (_seq_d, hits_d) = take_latest_scene();
+        shared.ui.present_frame(&hits_d);
+        sync_only();
         let candidates: Vec<_> = hits_d.scene.hit_regions.0.iter().map(|hit| [
             hit.rect.x + hit.rect.width * 0.5, hit.rect.y + hit.rect.height * 0.5,
         ]).collect();
@@ -2204,8 +2262,6 @@ mod tests {
         let wedge = candidates.into_iter().zip(hits).find_map(|(pos, hit)|
             hit.is_some_and(|h| h.contains("ToolbarSize(")).then_some(pos)
         ).expect("real mounted brush wedge hit");
-        shared.ui.present_frame(&hits_d);
-        sync_only();
         let mut content = Vec::new();
         router.handle(RouterInput::PointerMove { position_logical: wedge, scale: 1.0, modifiers: mods, time: InputTimestamp::same(500) },
             |a| content.push(a));
@@ -2597,7 +2653,11 @@ mod tests {
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
         let viewport = [1400.0, 900.0];
         app.build_scene(viewport, 1.0, 1);
-        let points: Vec<_> = app.host.hits().iter().map(|(r, _)| [r.x + r.width * 0.5, r.y + r.height * 0.5]).collect();
+        let (_, inventory) = app.host.build_scene_with_inventory(viewport, 1.0, Some(true), 1);
+        let points: Vec<_> = inventory.panels["ToolSettings"].elements.iter().map(|el| {
+            let [x, y, width, height] = el.rect;
+            [x + width * 0.5, y + height * 0.5]
+        }).collect();
         let probes = app.host.hit_probe(&points);
         let pos = points.into_iter().zip(probes).find_map(|(pos, hit)| {
             hit.is_some_and(|h| h.contains("NumericReadout") && h.contains("ToolSetting(\"size\")")).then_some(pos)

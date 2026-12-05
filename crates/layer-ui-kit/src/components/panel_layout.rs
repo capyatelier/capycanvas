@@ -1,0 +1,140 @@
+use ctk::{Grid, Span, VirtualList, place};
+use ctk_scene::Rect;
+use layer_ui::{NAVIGATOR_COMMANDS, PanelScrollMeasurement};
+use crate::CapyMetrics;
+use crate::metrics::{adjustments, filter_types, layers, navigator, proof};
+use super::charts::PROOF_SEGMENTED_HEIGHT;
+
+pub struct ColorPanelStage {
+    pub rect: Rect,
+    pub layout: layer_ui::ColorPanelLayout,
+}
+
+impl ColorPanelStage {
+    pub fn measure(width: f32, hdr: bool, m: &CapyMetrics) -> f32 {
+        layer_ui::ColorPanelLayout::fit(width, None, 0.0, hdr).map_or(width, |fit| fit.height.ceil()) + 2.0 * m.spacing.panel_inset
+    }
+    pub fn fit(body: Rect, hdr: bool, m: &CapyMetrics) -> Option<Self> {
+        let min = crate::metrics::color::MIN_BODY_SIZE;
+        if body.width < min || body.height < min { return None; }
+        let pad = m.spacing.panel_inset;
+        let inner_width = (body.width - pad * 2.0).max(min);
+        let inner_height = (body.height - pad * 2.0).max(min);
+        let fit = layer_ui::ColorPanelLayout::fit(inner_width, Some(inner_height), 0.0, hdr)?;
+        let height = fit.layout.height();
+        let top = pad + ((inner_height - height).max(0.0) * 0.5).min(pad);
+        Some(Self { rect: place(body, Span::Center { size: fit.size }, Span::start(top, height)), layout: fit.layout })
+    }
+    pub fn part(&self, bounds: [f32; 4]) -> Rect { Rect::from_array(bounds).translate(self.rect.x, self.rect.y) }
+}
+
+#[derive(Clone, Copy)]
+pub enum ListPanel { Adjustments, FilterTypes, Navigator }
+
+pub struct ListPanelLayout {
+    pub content: Rect,
+    pub controls: Rect,
+}
+
+impl ListPanel {
+    fn gap(self, m: &CapyMetrics) -> f32 {
+        match self { Self::Navigator => m.spacing.sm, _ => m.spacing.md }
+    }
+    pub fn measure(self, m: &CapyMetrics) -> PanelScrollMeasurement {
+        let unit_height = match self {
+            Self::Adjustments => adjustments::MEASURE_UNIT,
+            Self::FilterTypes => filter_types::ROW_HEIGHT + m.spacing.xs,
+            Self::Navigator => 0.0,
+        };
+        PanelScrollMeasurement { fixed_height: 2.0 * m.spacing.panel_inset + m.control_height + self.gap(m), unit_height }
+    }
+    pub fn layout(self, body: Rect, m: &CapyMetrics) -> Option<ListPanelLayout> {
+        let (min_body, min_content) = match self {
+            Self::Adjustments => ([adjustments::MIN_BODY_WIDTH, adjustments::MIN_BODY_HEIGHT], [adjustments::MIN_HEADER_WIDTH, adjustments::MIN_LIST_HEIGHT]),
+            Self::FilterTypes => ([filter_types::MIN_BODY_WIDTH, filter_types::MIN_BODY_HEIGHT], [filter_types::MIN_LIST_WIDTH, filter_types::MIN_LIST_HEIGHT]),
+            Self::Navigator => ([navigator::MIN_BODY_WIDTH, navigator::MIN_BODY_HEIGHT], [navigator::MIN_OVERVIEW_SIZE; 2]),
+        };
+        if body.width < min_body[0] || body.height < min_body[1] { return None; }
+        let pad = m.spacing.panel_inset;
+        let across = Span::inset(pad, min_content[0]);
+        let gap = self.gap(m);
+        let reserve = m.control_height + gap;
+        let before = if matches!(self, Self::Adjustments) { reserve } else { 0.0 };
+        let content = place(body, across, Span::Fill { before: pad + before, after: pad + reserve - before, min: min_content[1] });
+        let top = if matches!(self, Self::Adjustments) { body.y + pad } else { content.max_y() + gap };
+        Some(ListPanelLayout { content, controls: Rect::new(content.x, top, content.width, m.control_height) })
+    }
+}
+
+impl ListPanelLayout {
+    pub fn adjustment_fields(&self, m: &CapyMetrics) -> (Rect, Rect) {
+        let field = place(self.controls, Span::Fill { before: 0.0, after: self.controls.height + m.spacing.sm, min: adjustments::MIN_DROPDOWN_WIDTH }, Span::FILL);
+        let search = Rect::new(field.max_x() + m.spacing.sm, field.y, field.height, field.height);
+        (field, search)
+    }
+    pub fn empty_label(&self, m: &CapyMetrics) -> Rect {
+        place(self.content, Span::FILL, Span::start(m.spacing.md, m.typography.body.line_height))
+    }
+    pub fn filter_rows(&self, count: usize, m: &CapyMetrics) -> VirtualList {
+        VirtualList::new(count, filter_types::ROW_HEIGHT + m.spacing.xs, filter_types::ROW_HEIGHT)
+    }
+    pub fn cancel_button(&self, label_width: f32, m: &CapyMetrics) -> Rect {
+        let width = (label_width + 2.0 * m.spacing.xl).clamp(filter_types::CANCEL_LABEL_MIN_WIDTH, self.controls.width);
+        place(self.controls, Span::start(0.0, width), Span::FILL)
+    }
+    pub fn navigator_buttons(&self, m: &CapyMetrics) -> impl Iterator<Item = Rect> {
+        let grid = Grid::new(NAVIGATOR_COMMANDS.len(), self.controls.height).gap(m.spacing.sm, 0.0).min_cell(navigator::MIN_BUTTON_WIDTH);
+        (0..NAVIGATOR_COMMANDS.len()).map(move |index| grid.cell(self.controls.width, index).translate(self.controls.x, self.controls.y))
+    }
+}
+
+pub struct LayerPanelLayout {
+    pub header: Option<Rect>,
+    pub list: Rect,
+    pub footer: Option<Rect>,
+}
+
+impl LayerPanelLayout {
+    pub fn measure(count: usize, compact: bool, m: &CapyMetrics) -> (f32, PanelScrollMeasurement) {
+        let fixed_height = if compact { layer_ui::PANEL_CONTENT_INSET * 2.0 } else { layers::HEADER_HEIGHT + layers::FOOTER_HEIGHT + layers::MEASURE_EXTRA_HEIGHT };
+        let unit_height = m.layer_row_stride();
+        (fixed_height + count as f32 * unit_height, PanelScrollMeasurement { fixed_height, unit_height })
+    }
+    pub fn new(body: Rect, compact: bool, m: &CapyMetrics) -> Self {
+        let pad = m.spacing.pad_compact;
+        let across = Span::inset(pad, layers::HEADER_MIN_WIDTH);
+        let header = (!compact).then(|| place(body, across, Span::start(pad, layers::HEADER_HEIGHT)));
+        let footer = (!compact && body.height >= layers::HEADER_HEIGHT + layers::FOOTER_HEIGHT + layers::FOOTER_SHOW_MIN_LIST_HEIGHT)
+            .then(|| place(body, across, Span::End { inset: pad, size: layers::FOOTER_HEIGHT }));
+        let before = header.map_or(layer_ui::PANEL_CONTENT_INSET, |r| r.max_y() - body.y + m.spacing.sm);
+        let bottom_pad = if compact { layer_ui::PANEL_CONTENT_INSET } else { pad };
+        let after = bottom_pad + footer.map_or(0.0, |r| r.height + pad);
+        Self { header, list: place(body, Span::FILL, Span::Fill { before, after, min: layers::LIST_MIN_HEIGHT }), footer }
+    }
+}
+
+pub struct ProofPanelLayout {
+    pub modes: Rect,
+    pub content: Rect,
+}
+
+impl ProofPanelLayout {
+    pub fn new(body: Rect, m: &CapyMetrics) -> Option<Self> {
+        if body.width < proof::MIN_BODY_SIZE || body.height < proof::MIN_BODY_SIZE { return None; }
+        let across = Span::inset(proof::PAD, proof::MIN_AVAIL_WIDTH);
+        let modes = place(body, across, Span::start(proof::PAD, PROOF_SEGMENTED_HEIGHT));
+        let content = place(body, across, Span::Fill { before: proof::PAD + modes.height + m.spacing.sm, after: proof::PAD, min: 0.0 });
+        Some(Self { modes, content })
+    }
+    pub fn sdr(&self, m: &CapyMetrics) -> (Rect, impl Iterator<Item = Rect>) {
+        let sliders = self.content.height >= proof::SLIDERS_MIN_BODY_HEIGHT - PROOF_SEGMENTED_HEIGHT;
+        let reserve = if sliders { proof::SLIDERS_RESERVE_HEIGHT } else { 0.0 };
+        let size = self.content.width.min((self.content.height - reserve).max(proof::DIAL_MIN)).clamp(proof::DIAL_MIN, proof::DIAL_MAX);
+        let dial = place(self.content, Span::Center { size }, Span::start(0.0, size));
+        let available = self.content.max_y() + proof::PAD - m.spacing.sm;
+        let step = proof::SLIDER_HEIGHT + m.spacing.sm;
+        let rows = (0..).map(move |index| Rect::new(self.content.x, dial.max_y() + m.spacing.lg + index as f32 * step,
+            self.content.width, proof::SLIDER_HEIGHT)).take_while(move |r| sliders && r.max_y() <= available);
+        (dial, rows)
+    }
+}

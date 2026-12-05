@@ -14,9 +14,9 @@ use layer_ui::{
     ApplicationMenu, LayerAction, Localizer, NewDocumentOptions, Panel, Platform, UiAction,
     UiChange, UiLanguage, UiSession, UiSnapshot, regions,
 };
-use layer_ui_app::{SliderId, WorkspaceHost};
-use layer_ui_app::a11y::{
-    HEADER_MENU_BASE, LAYER_RENAME_NODE_ID, LAYERS_LIST_NODE_ID, POPUP_MENU_NODE_ID, ROOT_NODE_ID,
+use layer_ui_app::{AppOutputOp, SessionCommand, SliderId, WorkspaceHost};
+use layer_ui_app::{
+    HEADER_MENU_BASE, LAYER_RENAME_NODE_ID, LAYERS_LIST_NODE_ID, ROOT_NODE_ID,
     ZEN_NODE_ID, slider_node_id,
 };
 use ctk::ImeEvent;
@@ -134,11 +134,12 @@ fn accesskit_tree_covers_l1_widgets_and_actions() {
     assert!(by_id.contains_key(&LAYERS_LIST_NODE_ID));
     assert_eq!(by_id[&LAYER_RENAME_NODE_ID].role(), Role::TextInput);
     assert_eq!(by_id[&LAYER_RENAME_NODE_ID].value(), Some("日本語レイヤー"));
-    assert_eq!(by_id[&POPUP_MENU_NODE_ID].role(), Role::Menu);
-    assert_eq!(by_id[&POPUP_MENU_NODE_ID].is_expanded(), Some(true));
+    let menu = by_id.values().find(|n| n.role() == Role::Menu && n.label() == Some("File")).expect("open File menu");
+    assert_eq!(menu.is_expanded(), Some(true));
     assert_eq!(by_id[&opacity_slider].role(), Role::Slider);
     assert_eq!(by_id[&opacity_slider].author_id(), Some("layer-opacity-slider"));
 
+    assert!(host.close_menu_popup());
     let zen_out = host.apply_accessibility_action(
         ActionRequest {
             action: Action::Click,
@@ -148,11 +149,8 @@ fn accesskit_tree_covers_l1_widgets_and_actions() {
         },
         4_000_000,
     );
-    assert!(zen_out.actions().iter().any(|a| matches!(
-        a,
-        UiAction::Invoke {
-            command: layer_ui::CommandId::ZenMode
-        }
+    assert!(zen_out.ops.iter().any(|op| matches!(op,
+        AppOutputOp::Action(SessionCommand::Ui(UiAction::Invoke { command: layer_ui::CommandId::ZenMode }))
     )));
 
     let slider_out = host.apply_accessibility_action(
@@ -165,7 +163,7 @@ fn accesskit_tree_covers_l1_widgets_and_actions() {
         5_000_000,
     );
     assert!(slider_out.consumed);
-    assert!(!slider_out.actions().is_empty());
+    assert!(slider_out.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(_)))));
 }
 
 #[derive(Debug)]
@@ -448,8 +446,8 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
                 &mut nodes,
             )
             .await;
-            if nodes.iter().any(|n| n.name == "Capy Canvas")
-                && nodes.iter().any(|n| n.name == "Zen Mode")
+            if nodes.iter().any(|n| n.name == "Untitled · Capy Canvas")
+                && nodes.iter().any(|n| n.name == "Zen mode")
                 && nodes.iter().any(|n| n.name == "Rename layer")
                 && nodes.iter().any(|n| n.role == atspi::Role::Menu)
             {
@@ -460,7 +458,7 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
 
         let zen = nodes
             .iter()
-            .find(|n| n.name == "Zen Mode")
+            .find(|n| n.name == "Zen mode")
             .unwrap_or_else(|| panic!("missing Zen Mode node in AT-SPI tree: {nodes:#?}"));
         assert!(
             matches!(zen.role, atspi::Role::ToggleButton | atspi::Role::Button),
@@ -495,6 +493,8 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
         assert!(nodes.iter().any(|n| n.role == atspi::Role::ListItem));
         assert!(nodes.iter().any(|n| n.role == atspi::Role::PageTab));
 
+        assert!(host.close_menu_popup());
+        bridge.update_tree(host.build_accessibility_tree());
         let zen_action = ActionProxy::builder(&bus_conn)
             .destination(zen.dest.clone())
             .unwrap()
@@ -509,11 +509,8 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
             .expect("ActionHandler received AT-SPI action");
         assert_eq!(received.target_node, ZEN_NODE_ID);
         let outcome = host.apply_accessibility_action(received, 9_000_000);
-        assert!(outcome.actions().iter().any(|a| matches!(
-            a,
-            UiAction::Invoke {
-                command: layer_ui::CommandId::ZenMode
-            }
+        assert!(outcome.ops.iter().any(|op| matches!(op,
+            AppOutputOp::Action(SessionCommand::Ui(UiAction::Invoke { command: layer_ui::CommandId::ZenMode }))
         )));
     });
 }

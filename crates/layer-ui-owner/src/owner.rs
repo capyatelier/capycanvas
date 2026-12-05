@@ -511,7 +511,7 @@ struct OwnerRuntime {
     chrome: Arc<CapyChrome>,
     status_activity: mpsc::Sender<StatusInterest>,
     status_live_ink: bool,
-    pending_system_status: Option<layer_ui_app::SystemStatus>,
+    pending_system_status: Option<layer_ui_kit::components::header::SystemStatus>,
     pending_window_control_order: Option<ctk::WindowControlOrder>,
     session: UiSession<RenderWorker>,
     workspaces: Option<WorkspaceController<StoreWorker>>,
@@ -1002,7 +1002,7 @@ fn configure_incoming_session(
         incoming.renderer_mut().present_frames = true;
         Ok(())
     })();
-    if result.is_err() { let _ = incoming.renderer_mut().stop(); }
+    if result.is_err() { drop(incoming.renderer_mut().stop()); }
     result
 }
 
@@ -1642,14 +1642,15 @@ impl OwnerRuntime {
             self.measurement_generation = self.measurement_generation.saturating_add(1).max(1);
         }
         let mut regions = 0u32;
-        let header_action = layer_ui_app::measure_header_action(&self.snapshot, viewport[0]);
-        if let Ok(change) = self.session.dispatch(header_action) {
-            if change.regions != 0 {
-                regions |= change.regions;
-                self.snapshot = self
-                    .snapshot
-                    .publish_session(&mut self.session, change, self.action_seq);
-            }
+        let layout = &self.snapshot.layout.workspace.layout;
+        let height = layout.header.size.height();
+        if layout.header_presentation.height != height
+            && let Ok(change) = self.session.dispatch(layer_ui::UiAction::MeasureHeader {
+                height, items: layout.header_presentation.items.clone(),
+            })
+        {
+            regions |= change.regions;
+            self.snapshot = self.snapshot.publish_session(&mut self.session, change, self.action_seq);
         }
         let batch = layer_ui_app::measure_panel_batch(
             &self.snapshot,
@@ -5188,8 +5189,10 @@ mod tests {
         {
             let t = (idx as u64 + 1) * 16_000_000;
             let out = host.touch_event(1, phase, pos, viewport, t);
-            for action in out.actions() {
-                if let Ok(change) = session.dispatch(action) {
+            for op in out.ops {
+                if let layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui(action)) = op
+                    && let Ok(change) = session.dispatch(action)
+                {
                     seq += 1;
                     snap = snap.publish_session(&mut session, change, seq);
                 }
@@ -5724,7 +5727,7 @@ mod tests {
         assert_eq!(unchanged.document.tabs, snap.document.tabs);
         assert!(Arc::ptr_eq(unchanged.drawing_selector_menu.as_ref().unwrap(), selector));
         let mut previous_tabs = snap.clone();
-        let tab_node = layer_ui_app::a11y::drawing_tab_node_id(&snap.document.tabs[0].id);
+        let tab_node = layer_ui_kit::components::header::ids::drawing_tab_node_id(&snap.document.tabs[0].id);
         let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
         let visible = app.build_scene([1600.0, 800.0], 1.0, 0);
         let paints_caption = |built: &ctk_runtime::ui::BuiltAppScene<crate::capy_app::CapyAction>, caption: &str| {

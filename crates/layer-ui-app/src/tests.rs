@@ -9,18 +9,34 @@ use layer_ui::{
 use ctk_scene::{DrawCmd, GlassMode, ScrollNode, ScrollTree, Size, SyncedScrollOffset, TransformId, TransformTree};
 
 use ctk::{
-    Effect,
+    Effect, WindowControlButton,
     ImeEvent, KeyModifiers, KeyPress, MAX_POOLED_VISIBLE_ROWS, ScrollAreaKey,
 };
 
 use crate::host::ZEN_FADE_DURATION_NS;
+use crate::{AppOutputOp, SessionCommand};
 
 
 use crate::inventory::ElementKind;
 use crate::{
-    DrawerId, PROOF_DIAL_TEXTURE_ID, PanelPart, TargetQuery,
-    WindowControlButton, WorkspaceHost, measure_header_action, measure_panel_batch,
+    hit::DrawerId, PROOF_DIAL_TEXTURE_ID, panels::PanelPart, TargetQuery,
+    WorkspaceHost, measure_header_action, measure_panel_batch,
 };
+
+pub(super) trait OutcomeActions {
+    fn ui_actions(&self) -> impl DoubleEndedIterator<Item = &UiAction>;
+    fn into_ui_actions(self) -> impl DoubleEndedIterator<Item = UiAction>;
+}
+
+impl OutcomeActions for crate::UiEventOutcome {
+    fn ui_actions(&self) -> impl DoubleEndedIterator<Item = &UiAction> {
+        self.ops.iter().filter_map(|op| match op { AppOutputOp::Action(SessionCommand::Ui(a)) => Some(a), _ => None })
+    }
+
+    fn into_ui_actions(self) -> impl DoubleEndedIterator<Item = UiAction> {
+        self.ops.into_iter().filter_map(|op| match op { AppOutputOp::Action(SessionCommand::Ui(a)) => Some(a), _ => None })
+    }
+}
 
 impl WorkspaceHost {
     fn target_arr(&self, target: TargetQuery) -> Option<[f32; 4]> {
@@ -141,8 +157,7 @@ fn workspace_host_resolves_illustrator_targets_and_optimistic_divider_drag_recon
     assert!(down.consumed);
     assert!(host.has_active_drag());
     assert!(down
-        .actions()
-        .iter()
+        .ui_actions()
         .any(|a| matches!(a, UiAction::DragDivider { phase: ContactPhase::Down, .. })));
 
     let moved_pos = [start[0] - 80.0, start[1]];
@@ -172,7 +187,7 @@ fn workspace_host_resolves_illustrator_targets_and_optimistic_divider_drag_recon
         17_000_000,
     );
     assert!(host.has_active_drag());
-    for action in down.actions().into_iter().chain(moved.actions()).chain(up.actions()) {
+    for action in down.into_ui_actions().chain(moved.into_ui_actions()).chain(up.into_ui_actions()) {
         let _ = session.dispatch(action);
     }
 
@@ -202,7 +217,7 @@ fn panel_drag_publishes_mounted_transform_and_drop_hint() {
         [1600.0, 1000.0],
         1_000_000,
     );
-    assert!(down.actions().iter().any(|a| matches!(
+    assert!(down.ui_actions().any(|a| matches!(
         a,
         UiAction::DragWorkspace {
             item: DockItem::Group { .. },
@@ -220,7 +235,7 @@ fn panel_drag_publishes_mounted_transform_and_drop_hint() {
         9_000_000,
     );
     let group = session.state().workspace.layout.panel_group(Panel::Layers).unwrap();
-    let tx_id = host.transform(&crate::PropertyTarget::Group(group)).unwrap();
+    let tx_id = host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Group(group)).unwrap();
     let moving = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 9_000_001);
     let offset = moving.scene.transforms.get(tx_id).unwrap().translation;
     assert_ne!(tx_id, TransformId::ROOT);
@@ -230,7 +245,7 @@ fn panel_drag_publishes_mounted_transform_and_drop_hint() {
     assert!((moved_grip[0] - grip[0] - offset[0]).abs() < 0.1);
     assert!((moved_grip[1] - grip[1] - offset[1]).abs() < 0.1);
 
-    for action in down.actions().into_iter().chain(mv.actions()) {
+    for action in down.into_ui_actions().chain(mv.into_ui_actions()) {
         let _ = session.dispatch(action);
     }
     let snap1 = snap_from(&mut session, Some(&snap0), 1);
@@ -264,7 +279,7 @@ fn zen_toggle_samples_opacity_and_hit_visibility_on_each_app_frame() {
         1_000_000,
     );
     assert!(down.consumed);
-    assert!(down.actions().is_empty());
+    assert!(down.ui_actions().next().is_none());
     let click = host.pointer_event(
         ContactPhase::Up,
         PointerButton::Primary,
@@ -272,13 +287,13 @@ fn zen_toggle_samples_opacity_and_hit_visibility_on_each_app_frame() {
         [1600.0, 1000.0],
         2_000_000,
     );
-    assert!(click.actions().iter().any(|a| matches!(
+    assert!(click.ui_actions().any(|a| matches!(
         a,
         UiAction::Invoke {
             command: CommandId::ZenMode
         }
     )));
-    for a in click.actions() {
+    for a in click.into_ui_actions() {
         session.dispatch(a).unwrap();
     }
     let snap1 = snap_from(&mut session, Some(&snap0), 1);
@@ -365,7 +380,7 @@ fn bubble_homing_samples_paint_hit_and_accessibility_in_one_app_frame() {
         let expected = ctk::a11y::ak_rect(rect);
         assert!([actual.x0, actual.y0, actual.x1, actual.y1].into_iter().zip([expected.x0, expected.y0, expected.x1, expected.y1])
             .all(|(a, b)| (a - b).abs() < 0.001));
-        let tx = built.property_nodes.transform(&crate::PropertyTarget::Bubble(bubble_id)).unwrap();
+        let tx = host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Bubble(bubble_id)).unwrap();
         assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
             DrawCmd::GlassPanel { rect: local, transform, .. } if *transform == tx && world_rect_of_cmd(&built.scene, *local, *transform).to_array().into_iter().zip(rect.to_array()).all(|(a,b)| (a-b).abs() < 0.001))));
         assert!(!built.motion.is_active());
@@ -421,19 +436,19 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
         [1600.0, 1000.0],
         1_000_000,
     );
-    assert!(down.actions().is_empty());
+    assert!(down.ui_actions().next().is_none());
     let click = host.pointer_event(
         ContactPhase::Up, PointerButton::Primary,
         [icon_rect[0] + icon_rect[2] * 0.5, icon_rect[1] + icon_rect[3] * 0.5],
         [1600.0, 1000.0], 2_000_000,
     );
-    assert!(click.actions().iter().any(|a| matches!(
+    assert!(click.ui_actions().any(|a| matches!(
         a,
         UiAction::Customize {
             action: CustomizationAction::ToggleColumnDrawer { panel: Panel::Layers, .. }
         }
     )));
-    for a in click.actions() {
+    for a in click.into_ui_actions() {
         let _ = session.dispatch(a);
     }
     let snap1 = snap_from(&mut session, Some(&snap0), 2);
@@ -457,9 +472,9 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
 
     let close_pos = [icon_rect[0] + icon_rect[2] * 0.5, icon_rect[1] + icon_rect[3] * 0.5];
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, close_pos, [1600.0, 1000.0], 420_000_000);
-    assert!(down.actions().is_empty());
+    assert!(down.ui_actions().next().is_none());
     let closed = host.pointer_event(ContactPhase::Up, PointerButton::Primary, close_pos, [1600.0, 1000.0], 421_000_000);
-    for a in closed.actions() { session.dispatch(a).unwrap(); }
+    for a in closed.into_ui_actions() { session.dispatch(a).unwrap(); }
     let snap2 = snap_from(&mut session, Some(&snap1), 3);
     assert!(snap2.customization.column_drawers.is_empty());
     host.update_snapshot(snap2, 430_000_000);
@@ -552,15 +567,15 @@ fn measure_column_drawers_action_enables_column_drawer_drag() {
     let center = [800.0, 500.0];
     let down = host.touch_event(1, ContactPhase::Down, start, [1600.0, 1000.0], 410_000_000);
     assert!(down.consumed);
-    for a in down.actions() {
+    for a in down.into_ui_actions() {
         session.dispatch(a).expect("drawer drag down must succeed");
     }
     let mv = host.touch_event(1, ContactPhase::Move, center, [1600.0, 1000.0], 426_000_000);
-    for a in mv.actions() {
+    for a in mv.into_ui_actions() {
         session.dispatch(a).expect("drawer drag move must succeed");
     }
     let up = host.touch_event(1, ContactPhase::Up, center, [1600.0, 1000.0], 442_000_000);
-    for a in up.actions() {
+    for a in up.into_ui_actions() {
         session.dispatch(a).expect("drawer drag up must succeed");
     }
 }
@@ -616,8 +631,8 @@ fn column_drawer_grip_target_never_falls_back_to_collapsed_icon() {
     let start = [grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5];
     let down = host.touch_event(1, ContactPhase::Down, start, [1600.0, 1000.0], 410_000_000);
     assert!(down.consumed);
-    assert!(down.actions().iter().any(|a| matches!(a, UiAction::DragWorkspace { .. })));
-    assert!(!down.actions().iter().any(|a| matches!(
+    assert!(down.ui_actions().any(|a| matches!(a, UiAction::DragWorkspace { .. })));
+    assert!(!down.ui_actions().any(|a| matches!(
         a,
         UiAction::Customize {
             action: CustomizationAction::ToggleColumnDrawer { .. }
@@ -643,7 +658,7 @@ fn float_and_return_panel_drag_restores_exact_dock_placement_in_light_and_dark()
 
         let mut step_touch = |phase: ContactPhase, pos: [f32; 2], t: u64| -> bool {
             let out = host.touch_event(1, phase, pos, [1600.0, 1000.0], t);
-            for a in out.actions() {
+            for a in out.into_ui_actions() {
                 let _ = session.dispatch(a);
                 seq += 1;
             }
@@ -706,6 +721,32 @@ fn snap_with_n_layers(base: &UiSnapshot, count: usize) -> Arc<UiSnapshot> {
 }
 
 #[test]
+fn accessible_layer_reveal_scrolls_the_mounted_list_and_keeps_visible_rows_still() {
+    let mut session = test_session();
+    let snapshot = snap_with_n_layers(&snap_from(&mut session, None, 0), 100);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(snapshot, 0);
+    host.build_scene([1440., 904.], 1., Some(false), 1);
+    let stride = layer_ui_kit::CAPY_METRICS.layer_row_stride();
+    let key = crate::panel_ctx::scroll_keys::LAYERS;
+    let partial = stride * 2. + layer_ui_kit::CAPY_METRICS.layer_row_height / 2.;
+    assert!(host.sync_scroll_offset(key, partial));
+    host.build_scene([1440., 904.], 1., Some(false), 2);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let tree = host.build_accessibility_tree();
+    let node = |author| tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author)).unwrap().0;
+    let reveal = |host: &mut WorkspaceHost, target_node| host.apply_accessibility_action(accesskit::ActionRequest {
+        action: accesskit::Action::ScrollIntoView, target_tree: accesskit::TreeId::ROOT, target_node, data: None,
+    }, 2);
+    let visible = reveal(&mut host, node("layer-row-103"));
+    assert!(!visible.ops.iter().any(|op| matches!(op, crate::AppOutputOp::Effect(ctk::Effect::ScrollTo(..)))));
+    let clipped = reveal(&mut host, node("layer-row-102"));
+    assert!(clipped.ops.iter().any(|op| matches!(op, crate::AppOutputOp::Effect(ctk::Effect::ScrollTo(_, offset)) if *offset == stride * 2.)));
+}
+
+#[test]
 fn virtualized_layer_list_caps_rendered_rows_and_thumbnails_at_10x_scale() {
     let mut session = test_session();
     let base = snap_from(&mut session, None, 0);
@@ -721,18 +762,18 @@ fn virtualized_layer_list_caps_rendered_rows_and_thumbnails_at_10x_scale() {
     let built_1000 = host_1000.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
 
     assert!(
-        !built_1000.requested_thumbnails.is_empty(),
+        !built_1000.panels.requested_thumbnails.is_empty(),
         "visible layers must request thumbnails"
     );
     assert!(
-        built_1000.requested_thumbnails.len() <= MAX_POOLED_VISIBLE_ROWS,
+        built_1000.panels.requested_thumbnails.len() <= MAX_POOLED_VISIBLE_ROWS,
         "requested {} thumbnails > {}",
-        built_1000.requested_thumbnails.len(),
+        built_1000.panels.requested_thumbnails.len(),
         MAX_POOLED_VISIBLE_ROWS
     );
     assert_eq!(
-        built_100.requested_thumbnails.len(),
-        built_1000.requested_thumbnails.len()
+        built_100.panels.requested_thumbnails.len(),
+        built_1000.panels.requested_thumbnails.len()
     );
     assert_eq!(
         built_100.scene.display_list.commands.len(),
@@ -787,7 +828,7 @@ fn optimistic_layer_opacity_and_brush_size_sliders_update_immediately_and_reconc
         1_000_000,
     );
     assert!(down.consumed);
-    assert!(down.actions().iter().any(|a| matches!(
+    assert!(down.ui_actions().any(|a| matches!(
         a,
         UiAction::Effect {
             action: layer_ui::EffectAction::Gesture {
@@ -818,7 +859,7 @@ fn optimistic_layer_opacity_and_brush_size_sliders_update_immediately_and_reconc
         17_000_000,
     );
     let mut seq = 0u64;
-    for a in down.actions().into_iter().chain(mv.actions()).chain(up.actions()) {
+    for a in down.into_ui_actions().chain(mv.into_ui_actions()).chain(up.into_ui_actions()) {
         session.dispatch(a).unwrap();
         seq += 1;
     }
@@ -854,12 +895,11 @@ fn virtualized_brushes_scroll_launches_compositor_fling_and_settles() {
     assert!(mv.consumed);
     let up = host.touch_event(7, ContactPhase::Up, [x, y1], [1600.0, 1000.0], 35_000_000);
     let fling = up
-        .effects()
-        .iter()
-        .find_map(|e| match *e { Effect::StartFling(f) => Some(f), _ => None })
+        .ops.into_iter()
+        .find_map(|op| match op { AppOutputOp::Effect(Effect::StartFling(f)) => Some(f), _ => None })
         .expect("brushes swipe must launch compositor scroll fling");
-    let mut comp = host.motion().clone();
-    let mut scene = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 35_000_000).scene;
+    let frame = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 35_000_000);
+    let (mut comp, mut scene) = (frame.motion, frame.scene);
     let step1 = comp.apply_and_step(35_000_000 + 8_000_000, &mut scene);
     assert!(step1.changed);
     assert!(!step1.scroll_updates.is_empty());
@@ -908,7 +948,7 @@ fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
         1_000_000,
     );
     assert!(down.consumed);
-    assert!(!down.proof_actions().is_empty());
+    assert!(down.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Proof(_)))));
     let mv = host.pointer_event(
         ContactPhase::Move,
         PointerButton::Primary,
@@ -916,7 +956,7 @@ fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
         [1600.0, 1000.0],
         9_000_000,
     );
-    assert!(!mv.proof_actions().is_empty());
+    assert!(mv.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Proof(_)))));
     assert!(mv.needs_rebuild);
     let up = host.pointer_event(
         ContactPhase::Up,
@@ -925,7 +965,7 @@ fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
         [1600.0, 1000.0],
         17_000_000,
     );
-    assert!(!up.proof_actions().is_empty());
+    assert!(up.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Proof(_)))));
 }
 
 fn apply_host_measurements(
@@ -963,7 +1003,7 @@ fn paint_left_stack_fits_actual_palette_and_color_body_at_native_capture_size() 
         .filter(|r| matches!(r.request.identity.panel, Panel::Color | Panel::Palettes))
         .map(|r| (r.request.identity.panel, r.body)).collect();
     assert_eq!(reports.iter().map(|(p, body)| (*p, body.unwrap().content_height)).collect::<Vec<_>>(),
-        [(Panel::Color, 242.), (Panel::Palettes, 218.)]);
+        [(Panel::Color, 242.), (Panel::Palettes, 218. + layer_ui_kit::CAPY_METRICS.typography.caption.line_height)]);
     let mut host = WorkspaceHost::new();
     host.update_snapshot(snap, 0);
     let (_, inventory) = host.build_scene_with_inventory(viewport, 1., Some(true), 0);
@@ -1075,7 +1115,7 @@ fn l1e_work_area_and_panel_rectangles_match_gtk_measurements_at_1x_and_2x() {
                     );
                 }
                 assert!(
-                    panel_inv.total_elements() > 0,
+                    !panel_inv.elements.is_empty(),
                     "panel {key} rendered zero elements in {preset:?} scale={scale}"
                 );
             }
@@ -1126,16 +1166,16 @@ fn l1e_all_content_panels_render_real_elements_and_reflow_on_resize() {
             .get(&key)
             .unwrap_or_else(|| panic!("content panel {key} not present in inventory"));
         assert!(
-            panel_inv.total_elements() >= 2,
+            panel_inv.elements.len() >= 2,
             "content panel {key} rendered only {} elements: {:?}",
-            panel_inv.total_elements(),
-            panel_inv.counts
+            panel_inv.elements.len(),
+            panel_inv.elements
         );
         if panel != Panel::Navigator {
             assert!(
-                panel_inv.count(ElementKind::TextRun) > 0,
+                panel_inv.elements.iter().any(|e| e.kind == ElementKind::TextRun),
                 "content panel {key} rendered no text runs: {:?}",
-                panel_inv.counts
+                panel_inv.elements
             );
         }
     }
@@ -1200,11 +1240,13 @@ fn mounted_hdr_intensity_accessibility_edits_the_live_float_document_and_retires
         assert_eq!(control.numeric_value_step(), Some(0.1));
         for action in [Action::SetValue, Action::Increment, Action::Decrement] { assert!(control.supports_action(action)); }
         for data in [None, Some(ActionData::Value("invalid".into())), Some(ActionData::NumericValue(f64::INFINITY)), Some(ActionData::NumericValue(f64::NAN)), Some(ActionData::NumericValue(1000.))] {
-            assert!(host.apply_accessibility_action(request(id, Action::SetValue, data), 2).actions().is_empty());
+            assert!(host.apply_accessibility_action(request(id, Action::SetValue, data), 2).ui_actions().next().is_none());
         }
         for (time, action, value, expected) in [(3, Action::SetValue, Some(5.), 5.), (4, Action::Increment, None, 5.1), (5, Action::Decrement, None, 5.)] {
             let out = host.apply_accessibility_action(request(id, action, value.map(ActionData::NumericValue)), time);
-            let [edit]: [UiAction; 1] = out.actions().try_into().unwrap();
+            let mut edits = out.into_ui_actions();
+            let edit = edits.next().unwrap();
+            assert!(edits.next().is_none());
             assert!(matches!(&edit, UiAction::ColorEdit { context, .. } if *context == session.color_edit_context()));
             let change = session.dispatch(edit).unwrap();
             assert!((session.state().colors.hdr_intensity() - expected).abs() < 0.001);
@@ -1215,27 +1257,27 @@ fn mounted_hdr_intensity_accessibility_edits_the_live_float_document_and_retires
             assert_eq!(live, id);
             assert!((n.numeric_value().unwrap() - f64::from(expected)).abs() < 0.001);
         }
-        let queued: Vec<_> = (0..2).map(|_| host.apply_accessibility_action(request(id, Action::Increment, None), 6).actions().pop().unwrap()).collect();
+        let queued: Vec<_> = (0..2).map(|_| host.apply_accessibility_action(request(id, Action::Increment, None), 6).into_ui_actions().next_back().unwrap()).collect();
         for edit in queued { session.dispatch(edit).unwrap(); }
         assert!((session.state().colors.hdr_intensity() - 5.2).abs() < 0.001);
-        let stale = host.apply_accessibility_action(request(id, Action::Decrement, None), 6).actions().pop().unwrap();
+        let stale = host.apply_accessibility_action(request(id, Action::Decrement, None), 6).into_ui_actions().next_back().unwrap();
         for (time, slot) in [(7, ColorSlot::Background), (8, ColorSlot::Transparent)] {
             let change = session.dispatch(UiAction::Color { action: ColorAction::Select { slot } }).unwrap();
             snap = Arc::new(snap.publish_session(&mut session, change, time));
             host.update_snapshot(snap.clone(), time);
-            assert!(host.apply_accessibility_action(request(id, Action::Increment, None), time).actions().is_empty());
+            assert!(host.apply_accessibility_action(request(id, Action::Increment, None), time).ui_actions().next().is_none());
             let before = session.state().colors.clone();
             session.dispatch(stale.clone()).unwrap();
             assert_eq!(session.state().colors, before);
             host.build_scene(viewport, 1., Some(true), time);
             let (current, node) = slider(&host);
             assert_ne!(current, id);
-            assert!(host.apply_accessibility_action(request(id, Action::Increment, None), time).actions().is_empty());
+            assert!(host.apply_accessibility_action(request(id, Action::Increment, None), time).ui_actions().next().is_none());
             assert_eq!(node.is_disabled(), slot == ColorSlot::Transparent);
             if slot == ColorSlot::Transparent {
                 for (action, data) in [(Action::SetValue, Some(ActionData::NumericValue(1.))), (Action::Increment, None), (Action::Decrement, None)] {
                     assert!(!node.supports_action(action));
-                    assert!(host.apply_accessibility_action(request(current, action, data), time).actions().is_empty());
+                    assert!(host.apply_accessibility_action(request(current, action, data), time).ui_actions().next().is_none());
                 }
             }
         }
@@ -1271,7 +1313,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
             .display_list
             .commands
             .iter()
-            .any(|c| crate::is_color_control_cmd(c, crate::ColorControlKind::Wheel))
+            .any(|c| layer_ui_kit::color_shaders::is_color_control_cmd(c, layer_ui_kit::color_shaders::ColorControlKind::Wheel))
     );
 
     let mut hdr_snap = (*sdr_snap).clone();
@@ -1290,7 +1332,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
             .display_list
             .commands
             .iter()
-            .any(|c| crate::is_color_control_cmd(c, crate::ColorControlKind::HdrArc))
+            .any(|c| layer_ui_kit::color_shaders::is_color_control_cmd(c, layer_ui_kit::color_shaders::ColorControlKind::HdrArc))
     );
 
     let wheel = host.target_arr(TargetQuery::ColorWheel).expect("color:wheel");
@@ -1305,7 +1347,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         2_000_000,
     );
     assert!(down.consumed);
-    assert!(down.actions().iter().any(|a| matches!(
+    assert!(down.ui_actions().any(|a| matches!(
         a,
         UiAction::ScopedColorContact {
             phase: ContactPhase::Down,
@@ -1323,7 +1365,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         [1600.0, 1000.0],
         3_000_000,
     );
-    assert!(up.actions().iter().any(|a| matches!(
+    assert!(up.ui_actions().any(|a| matches!(
         a,
         UiAction::ScopedColorContact {
             phase: ContactPhase::Up, action: None, ..
@@ -1341,7 +1383,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         [1600.0, 1000.0],
         10_000_000,
     );
-    assert!(arc_down.actions().iter().any(|a| matches!(
+    assert!(arc_down.ui_actions().any(|a| matches!(
         a,
         UiAction::ScopedColorContact {
             phase: ContactPhase::Down, action: Some(layer_ui::ColorAction::HdrIntensity { stops }), ..
@@ -1361,7 +1403,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         [1600.0, 1000.0],
         100_000_000,
     );
-    assert!(arc_dbl.actions().iter().any(|a| matches!(
+    assert!(arc_dbl.ui_actions().any(|a| matches!(
         a,
         UiAction::ScopedColorContact {
             phase: ContactPhase::Down, action: Some(layer_ui::ColorAction::HdrIntensity { stops }), ..
@@ -1377,7 +1419,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
     let nav_snap = apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 2);
     host.update_snapshot(nav_snap, 200_000_000);
     let built_nav = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 200_000_000);
-    assert_eq!(built_nav.navigator_overviews.len(), 1);
+    assert_eq!(built_nav.panels.navigator_overviews.len(), 1);
     assert!(
         built_nav
             .scene
@@ -1395,7 +1437,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         [1600.0, 1000.0],
         210_000_000,
     );
-    assert!(nav_down.actions().iter().any(|a| matches!(
+    assert!(nav_down.ui_actions().any(|a| matches!(
         a,
         UiAction::Navigator {
             phase: ContactPhase::Down,
@@ -1409,7 +1451,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         [1600.0, 1000.0],
         220_000_000,
     );
-    assert!(nav_mv.actions().iter().any(|a| matches!(
+    assert!(nav_mv.ui_actions().any(|a| matches!(
         a,
         UiAction::Navigator {
             phase: ContactPhase::Move,
@@ -1423,7 +1465,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
         [1600.0, 1000.0],
         230_000_000,
     );
-    assert!(nav_up.actions().iter().any(|a| matches!(
+    assert!(nav_up.ui_actions().any(|a| matches!(
         a,
         UiAction::Navigator {
             phase: ContactPhase::Up,
@@ -1467,7 +1509,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
 
     let esc = host.key_event(
         &KeyPress {
-            keysym: crate::text_edit::KEYSYM_ESCAPE,
+            keysym: ctk::text_edit::KEYSYM_ESCAPE,
             utf8: String::new(),
             modifiers: KeyModifiers::default(),
         },
@@ -1516,7 +1558,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
         [1600.0, 1000.0],
         100_000_000,
     );
-    assert!(dbl.actions().iter().any(|a| matches!(
+    assert!(dbl.ui_actions().any(|a| matches!(
         a,
         UiAction::Layer {
             action: layer_ui::LayerAction::BeginRename { id }
@@ -1548,7 +1590,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
     );
     assert!(commit_out.ime_changed);
     assert_eq!(
-        host.inline_rename_editor().unwrap().display_text(),
+        host.layer_rename_text().unwrap(),
         "日本"
     );
 
@@ -1568,13 +1610,13 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
 
     let enter = host.key_event(
         &KeyPress {
-            keysym: crate::text_edit::KEYSYM_RETURN,
+            keysym: ctk::text_edit::KEYSYM_RETURN,
             utf8: "\r".to_owned(),
             modifiers: KeyModifiers::default(),
         },
         140_000_000,
     );
-    assert!(enter.actions().iter().any(|a| matches!(
+    assert!(enter.ui_actions().any(|a| matches!(
         a,
         UiAction::Layer {
             action: layer_ui::LayerAction::Rename { id, name }
@@ -1591,9 +1633,36 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
         target_node: rename,
         data: Some(accesskit::ActionData::Value("stale".into())),
     }, 142_000_000);
-    assert!(!stale.consumed && stale.actions().is_empty());
+    assert!(!stale.consumed && stale.ui_actions().next().is_none());
     assert!(!host.is_renaming_layer());
-    let _ = session.dispatch(enter.actions()[0].clone());
+    let _ = session.dispatch(enter.into_ui_actions().next().unwrap());
+}
+
+#[test]
+fn mounted_toolbar_tile_activates_only_inside_and_rejects_a_retired_presented_tile() {
+    let mut h = A11yHarness::windows();
+    let tree = h.tree();
+    let (node, button) = tree.by_prefix_and_label("tile-toolbar-", "Blend");
+    let inside = rect_center(non_empty_bounds(button));
+    let panel = Panel::Toolbar;
+    let tile = h.snap.layout.workspace.layout.panel(panel).unwrap().tiles().iter()
+        .find(|t| crate::a11y::toolbar_tile_node_id(panel, t.id) == node).unwrap().id;
+    h.host.record_submitted_scene(1);
+    h.host.ack_scene_presented(1);
+    let viewport = h.viewport;
+    let pointer = |host: &mut WorkspaceHost, phase, pos, t| host.dispatch_pointer_for_scene(
+        ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, viewport, t), 1);
+    assert!(pointer(&mut h.host, ctk::PointerPhase::Down, inside, 1).ui_actions().next().is_none());
+    assert!(h.host.has_pointer_capture());
+    assert!(pointer(&mut h.host, ctk::PointerPhase::Up, [0., 0.], 2).ui_actions().next().is_none());
+    assert!(!h.host.has_pointer_capture());
+    pointer(&mut h.host, ctk::PointerPhase::Down, inside, 3);
+    assert_eq!(pointer(&mut h.host, ctk::PointerPhase::Up, inside, 4).into_ui_actions().collect::<Vec<_>>(), [UiAction::ActivateTile { panel, tile }]);
+    pointer(&mut h.host, ctk::PointerPhase::Down, inside, 5);
+    h.session.dispatch(UiAction::Customize { action: CustomizationAction::RemoveTool { panel, tile } }).unwrap();
+    h.host.update_snapshot(snap_from(&mut h.session, Some(&h.snap), h.seq + 1), 6);
+    assert!(pointer(&mut h.host, ctk::PointerPhase::Up, inside, 6).ui_actions().next().is_none());
+    assert!(!h.host.has_pointer_capture());
 }
 
 #[test]
@@ -1604,7 +1673,7 @@ fn retained_toolbar_reacts_to_published_command_availability_without_rebuilding_
     let mut host = WorkspaceHost::new();
     host.update_snapshot(Arc::clone(&before), 0);
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
-    let (panel, tile_id, command) = host.hits().iter().find_map(|(_, hit)| match host.parts().panel(*hit) {
+    let (panel, tile_id, command) = host.latest_layout().hits.iter().find_map(|(_, hit)| match host.latest_layout().parts.panel(*hit) {
         Some((panel, PanelPart::ToolbarTile { tile_id, control: control @ layer_ui::ToolbarControl::Command { command } }))
             if !control.has_variants() && before.commands.iter().any(|c| c.id == command && c.enabled) => Some((panel, tile_id, command)),
         _ => None,
@@ -1619,7 +1688,7 @@ fn retained_toolbar_reacts_to_published_command_availability_without_rebuilding_
     host.update_snapshot(Arc::clone(&next), 1_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
     assert!(host.group_revision(group).unwrap() > initial);
-    assert!(!host.hits().iter().any(|(_, hit)| matches!(host.parts().panel(*hit),
+    assert!(!host.latest_layout().hits.iter().any(|(_, hit)| matches!(host.latest_layout().parts.panel(*hit),
         Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == panel && t == tile_id)),
         "disabled command must retire the previously clickable tile hit");
 
@@ -1633,10 +1702,10 @@ fn retained_toolbar_reacts_to_published_command_availability_without_rebuilding_
 }
 
 thread_local! {
-    static MOUNTED_BUILDS: std::cell::RefCell<Option<Vec<crate::ComponentKey>>> = const { std::cell::RefCell::new(None) };
+    static MOUNTED_BUILDS: std::cell::RefCell<Option<Vec<crate::hit::ComponentKey>>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) fn record_mounted_build(key: crate::ComponentKey) {
+pub(crate) fn record_mounted_build(key: crate::hit::ComponentKey) {
     MOUNTED_BUILDS.with_borrow_mut(|builds| { if let Some(builds) = builds { builds.push(key); } });
 }
 
@@ -1650,14 +1719,14 @@ fn brush_only_publication_skips_unchanged_mounted_chrome_builds() {
     MOUNTED_BUILDS.set(Some(Vec::new()));
     host.build_scene(vp, 1., Some(true), 0);
     let initial = MOUNTED_BUILDS.replace(Some(Vec::new())).unwrap();
-    assert!(initial.contains(&crate::ComponentKey::Header) && initial.contains(&crate::ComponentKey::Workspace));
+    assert!(initial.contains(&crate::hit::ComponentKey::Header) && initial.contains(&crate::hit::ComponentKey::Workspace));
     let mut next = (*first).clone();
     Arc::make_mut(&mut next.brush).brush.diameter += 9.;
     host.update_snapshot(Arc::new(next), 1);
     host.build_scene(vp, 1., Some(true), 1);
     let after = MOUNTED_BUILDS.take().unwrap();
-    assert!(after.iter().any(|k| matches!(k, crate::ComponentKey::Group(_))));
-    assert!(!after.iter().any(|k| matches!(k, crate::ComponentKey::Header | crate::ComponentKey::Workspace | crate::ComponentKey::Bridges)));
+    assert!(after.iter().any(|k| matches!(k, crate::hit::ComponentKey::Group(_))));
+    assert!(!after.iter().any(|k| matches!(k, crate::hit::ComponentKey::Header | crate::hit::ComponentKey::Workspace | crate::hit::ComponentKey::Bridges)));
     assert!(after.len() + 2 <= initial.len(), "{initial:?} then {after:?}");
 }
 
@@ -1709,6 +1778,121 @@ fn mounted_palette_reorders_and_renames_equal_length_swatches() {
 }
 
 #[test]
+fn palette_press_uses_presented_grid_and_rejects_replaced_palette() {
+    use layer_ui::{ColorAction, ColorLibraryAction, ColorPalette, SavedColor};
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Palettes);
+    let vp = [1600., 1000.];
+    let mut snapshot = (*apply_host_measurements(&mut session, vp, 1., 0)).clone();
+    let color = snapshot.brush.colors.definition();
+    let library = &mut Arc::make_mut(&mut snapshot.brush).color_library;
+    library.active = library.palettes[0].id;
+    library.palettes[0].swatches = vec![
+        SavedColor { id: 1001, name: "Presented swatch A".into(), color },
+        SavedColor { id: 1002, name: "Presented swatch B".into(), color },
+    ];
+    library.palettes.push(ColorPalette { id: 2000, name: "Replacement".into(), swatches: vec![
+        SavedColor { id: 2001, name: "Replacement swatch".into(), color },
+    ] });
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(Arc::new(snapshot.clone()), 0);
+    let (_, inv_a) = host.build_scene_with_inventory(vp, 1., Some(true), 1);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let swatch_point = |host: &WorkspaceHost| {
+        let tree = host.build_accessibility_tree();
+        let (id, node) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some("Presented swatch B")).unwrap();
+        (*id, rect_center(non_empty_bounds(node)))
+    };
+    let (_, point_a) = swatch_point(&host);
+    let narrow = [1200., 1000.];
+    let (_, inv_b) = host.build_scene_with_inventory(narrow, 1., Some(true), 2);
+    host.record_submitted_scene(2);
+    assert_ne!(inv_a.panels["Palettes"].rect, inv_b.panels["Palettes"].rect);
+    let click = |host: &mut WorkspaceHost, phase, point, scene_seq, time| {
+        host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, point, vp, time), scene_seq)
+    };
+    let _ = click(&mut host, ctk::PointerPhase::Down, point_a, 1, 3);
+    assert!(host.has_pointer_capture(), "Down on visible A must not use built B grid");
+    let up = click(&mut host, ctk::PointerPhase::Up, point_a, 1, 4);
+    assert!(up.ui_actions().any(|a| matches!(a, UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Use { id: 1002 } } })));
+    host.ack_scene_presented(2);
+    let (node_b, point_b) = swatch_point(&host);
+    let accessible = a11y_action(&mut host, accesskit::Action::Click, node_b, None, 4);
+    assert!(accessible.ui_actions().any(|a| matches!(a, UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Use { id: 1002 } } })));
+    Arc::make_mut(&mut snapshot.brush).color_library.active = 2000;
+    host.update_snapshot(Arc::new(snapshot), 5);
+    host.build_scene(narrow, 1., Some(true), 6);
+    host.record_submitted_scene(3);
+    let stale = click(&mut host, ctk::PointerPhase::Down, point_b, 2, 7);
+    assert!(stale.ui_actions().next().is_none() && !host.has_pointer_capture(), "visible retired palette must not be claimed against replacement");
+    assert!(click(&mut host, ctk::PointerPhase::Up, point_b, 2, 8).ui_actions().next().is_none());
+    assert!(a11y_action(&mut host, accesskit::Action::Click, node_b, None, 9).ui_actions().next().is_none());
+}
+
+#[test]
+fn palette_name_button_rejects_an_unpresented_duplicate_color_selection() {
+    use layer_ui::{ColorAction, ColorLibraryAction};
+    let vp = [1600., 1000.];
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Palettes);
+    let command = |action| UiAction::Color { action: ColorAction::Library { action } };
+    session.dispatch(command(ColorLibraryAction::CreatePalette { name: "Duplicate definitions".into() })).unwrap();
+    let palette = session.state().color_library.active;
+    let color = session.state().display_colors().definition();
+    for name in ["First definition", "Other definition"] {
+        session.dispatch(command(ColorLibraryAction::Store { palette, name: name.into(), color })).unwrap();
+    }
+    let swatches = &session.state().color_library.active_palette().swatches;
+    let (first, other) = (swatches[0].id, swatches[1].id);
+    session.dispatch(command(ColorLibraryAction::Use { id: first })).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let a = apply_host_measurements(&mut session, vp, 1., 1);
+    host.update_snapshot(a.clone(), 0);
+    let (_, inventory) = host.build_scene_with_inventory(vp, 1., Some(true), 1);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let name_point = |inventory: &crate::inventory::WorkspaceInventory, label: &str| {
+        let [x, y, w, h] = inventory.panels["Palettes"].elements.iter().find(|e| e.kind == ElementKind::TextRun && e.text.as_deref() == Some(label)).unwrap().rect;
+        [x + w * 0.5, y + h * 0.5]
+    };
+    let point = name_point(&inventory, "First definition");
+    let name_button = |host: &WorkspaceHost, label: &str, point: [f32; 2]| {
+        let tree = host.build_accessibility_tree();
+        tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some(label)
+            && non_empty_bounds(n).contains(accesskit::Point::new(f64::from(point[0]), f64::from(point[1])))).unwrap().0
+    };
+    let old_node = name_button(&host, "First definition", point);
+    session.dispatch(command(ColorLibraryAction::Use { id: other })).unwrap();
+    let b = snap_from(&mut session, Some(&a), 2);
+    host.update_snapshot(b, 2);
+    let (_, next_inventory) = host.build_scene_with_inventory(vp, 1., Some(true), 3);
+    host.record_submitted_scene(2);
+    for phase in [ctk::PointerPhase::Down, ctk::PointerPhase::Up] {
+        let update = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, point, vp, 4), 1);
+        assert!(update.ui_actions().next().is_none());
+    }
+    a11y_click(&mut host, old_node, 5);
+    assert!(!host.text_input_active(), "unpresented equal-color successor cannot open the prior name button");
+    host.ack_scene_presented(2);
+    let node = name_button(&host, "Other definition", name_point(&next_inventory, "Other definition"));
+    assert_eq!(node, old_node);
+    a11y_click(&mut host, node, 6);
+    assert!(host.text_input_active());
+    host.build_scene(vp, 1., Some(true), 7);
+    host.record_submitted_scene(3);
+    host.ack_scene_presented(3);
+    let field = host.build_accessibility_tree().nodes.into_iter().find(|(_, n)| n.role() == accesskit::Role::TextInput && n.value() == Some("Other definition")).unwrap().0;
+    a11y_action(&mut host, accesskit::Action::SetValue, field, Some(accesskit::ActionData::Value("Revised name".into())), 8);
+    let enter = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: Default::default() };
+    let committed = host.key_event(&enter, 9);
+    assert!(committed.ui_actions().any(|a| matches!(a, UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Rename { id, name } } } if *id == other && name == "Revised name")));
+    assert_eq!(host.focused_a11y_node(), Some(node));
+}
+
+#[test]
 fn tool_set_list_keeps_the_brushes_scroll_area_bounds_while_its_group_is_pressed() {
     let viewport = [1600.0, 1000.0];
     let mut session = test_session();
@@ -1727,7 +1911,7 @@ fn tool_set_list_keeps_the_brushes_scroll_area_bounds_while_its_group_is_pressed
         viewport,
         1_000_000,
     );
-    for action in down.actions() {
+    for action in down.into_ui_actions() {
         let _ = session.dispatch(action);
     }
     host.update_snapshot(snap_from(&mut session, Some(&snap), 3), 2_000_000);
@@ -1827,7 +2011,7 @@ fn panel_drag_2x_returns_layers_in_place_without_offsetting_source_group() {
 
     let mut step_touch = |phase: ContactPhase, pos: [f32; 2], t: u64| {
         let out = host.touch_event(1, phase, pos, viewport, t);
-        for action in out.actions() {
+        for action in out.into_ui_actions() {
             if let UiAction::DragWorkspace { phase: ContactPhase::Move, ref tabs, .. } = action
                 && let Some(tab16) = tabs.iter().find(|tab| tab.group == 16)
             {
@@ -1886,7 +2070,7 @@ fn panel_resize_after_panel_drag_returns_to_starting_width_at_1x_and_2x() {
         let mut seq = 10u64;
         let mut step_touch = |phase: ContactPhase, pos: [f32; 2], t: u64| {
             let out = host.touch_event(1, phase, pos, viewport, t);
-            for action in out.actions() {
+            for action in out.into_ui_actions() {
                 seq += 1;
                 let _ = session.dispatch(action);
                 snap = snap_from(&mut session, Some(&snap), seq);
@@ -1920,9 +2104,9 @@ fn slider_drag_span_stays_unclamped_at_1x_and_2x() {
         host.update_snapshot(snap, 0);
         let _ = host.build_scene(viewport, scale, Some(true), 0);
         let (slider, vertical) = host
-            .hits()
+            .latest_layout().hits
             .iter()
-            .find_map(|(rect, hit)| match host.parts().panel(*hit) {
+            .find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
                 Some((
                     _,
                     PanelPart::Slider {
@@ -1947,12 +2131,12 @@ fn slider_drag_span_stays_unclamped_at_1x_and_2x() {
             let offset = span * (std::f32::consts::PI * p).sin();
             let point = if vertical { [cx, cy - offset] } else { [cx + offset, cy] };
             let mv = host.touch_event(1, ContactPhase::Move, point, viewport, 1_000_000 + i as u64 * 10_000_000);
-            if mv.actions().is_empty() && prev_val.is_some() {
+            if mv.ui_actions().next().is_none() && prev_val.is_some() {
                 clamped_steps += 1;
             }
-            if let Some(UiAction::ToolbarEdit { action, .. }) = mv.actions().last() {
+            if let Some(UiAction::ToolbarEdit { action, .. }) = mv.ui_actions().next_back() {
                 prev_val = Some(format!("{action:?}"));
-            } else if let Some(a) = mv.actions().last() {
+            } else if let Some(a) = mv.ui_actions().next_back() {
                 prev_val = Some(format!("{a:?}"));
             }
         }
@@ -2079,7 +2263,7 @@ fn cancel_mid_drag_on_one_panel_allows_touch_on_another_panel() {
     assert!(cancel.consumed);
     assert!(!host.has_pointer_capture());
     assert!(!host.has_active_drag());
-    assert!(cancel.actions().iter().any(|a| matches!(
+    assert!(cancel.ui_actions().any(|a| matches!(
         a,
         UiAction::Effect {
             action: layer_ui::EffectAction::Gesture {
@@ -2103,15 +2287,14 @@ fn cancel_mid_drag_on_one_panel_allows_touch_on_another_panel() {
     assert!(host.has_pointer_capture());
     let other_mv = host.touch_event(2, ContactPhase::Move, s1, viewport, 28_000_000);
     assert!(other_mv.consumed);
-    assert!(!other_mv.actions().is_empty());
+    assert!(other_mv.ui_actions().next().is_some());
     let other_up = host.touch_event(2, ContactPhase::Up, s1, viewport, 36_000_000);
     assert!(other_up.consumed);
     assert!(!host.has_pointer_capture());
     for action in other_down
-        .actions()
-        .into_iter()
-        .chain(other_mv.actions())
-        .chain(other_up.actions())
+        .into_ui_actions()
+        .chain(other_mv.into_ui_actions())
+        .chain(other_up.into_ui_actions())
     {
         let _ = session.dispatch(action);
     }
@@ -2137,7 +2320,7 @@ fn cancel_mid_drag_on_one_panel_allows_touch_on_another_panel() {
     assert!(leave.consumed);
     assert!(!host.has_pointer_capture());
     assert!(!host.has_active_drag());
-    assert!(leave.actions().iter().any(|a| matches!(
+    assert!(leave.ui_actions().any(|a| matches!(
         a,
         UiAction::ScopedColorContact {
             phase: ContactPhase::Cancel, action: None, ..
@@ -2297,8 +2480,8 @@ fn single_slider_scrub_rebuilds_only_owning_panel_with_live_value() {
         layer_slider[0] + layer_slider[2] * 0.5,
         layer_slider[1] + layer_slider[3] * 0.5,
     ];
-    let (_, owner, _, _) = host.hits().hit_test_owned(p0).expect("slider owner");
-    let crate::ComponentKey::Panel(_, owning_panel) = owner else {
+    let (_, owner, _, _) = host.latest_layout().hits.hit_test_owned(p0).expect("slider owner");
+    let crate::hit::ComponentKey::Panel(_, owning_panel) = owner else {
         panic!("expected panel owner for opacity slider, got {owner:?}");
     };
     let owning_group = session
@@ -2311,8 +2494,8 @@ fn single_slider_scrub_rebuilds_only_owning_panel_with_live_value() {
     if let Some(layer_id) = snap0.document.layer_properties.layer {
         let sid = crate::SliderId::LayerOpacity(layer_id);
         if let (Some(layers_tx), Some(props_tx)) = (
-            host.property_nodes().slider_transform(&(Panel::Layers, sid.clone())),
-            host.property_nodes().slider_transform(&(Panel::Properties, sid)),
+            host.latest_layout().property_nodes.slider_transform(&(Panel::Layers, sid.clone())),
+            host.latest_layout().property_nodes.slider_transform(&(Panel::Properties, sid)),
         ) {
             assert_ne!(layers_tx, props_tx);
         }
@@ -2355,8 +2538,8 @@ fn single_slider_scrub_rebuilds_only_owning_panel_with_live_value() {
         size_slider[0] + size_slider[2] * 0.35,
         size_slider[1] + size_slider[3] * 0.5,
     ];
-    let (_, size_owner, _, _) = host.hits().hit_test_owned(s0).expect("size slider owner");
-    let crate::ComponentKey::Panel(_, size_panel) = size_owner else {
+    let (_, size_owner, _, _) = host.latest_layout().hits.hit_test_owned(s0).expect("size slider owner");
+    let crate::hit::ComponentKey::Panel(_, size_panel) = size_owner else {
         panic!("expected panel owner for size slider, got {size_owner:?}");
     };
     let size_group = session
@@ -2416,7 +2599,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
         .panel_group(Panel::Layers)
         .expect("layers group");
     let layers_tx = host
-        .transform(&crate::PropertyTarget::Group(layers_group))
+        .latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Group(layers_group))
         .expect("stable group transform");
     assert_ne!(layers_tx, TransformId::ROOT);
 
@@ -2444,7 +2627,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
             (step + 2) as u64 * 8_000_000,
         );
         let built = host.build_scene(viewport, 1.0, Some(true), (step + 2) as u64 * 8_000_000);
-        assert_eq!(host.transform(&crate::PropertyTarget::Group(layers_group)), Some(layers_tx));
+        assert_eq!(host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Group(layers_group)), Some(layers_tx));
         assert_eq!(
             host.group_revision(layers_group),
             Some(rev_after_down),
@@ -2500,7 +2683,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
     let bubble_id = b_snap.bubbles[0].view.id;
     host.update_snapshot(b_snap, 110_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 110_000_000);
-    let b_tx = host.transform(&crate::PropertyTarget::Bubble(bubble_id)).expect("bubble transform");
+    let b_tx = host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Bubble(bubble_id)).expect("bubble transform");
     let b_rect = host.target_arr(TargetQuery::Bubble(bubble_id)).unwrap();
     let bc = [b_rect[0] + b_rect[2] * 0.5, b_rect[1] + b_rect[3] * 0.5];
     let _ = host.pointer_event(
@@ -2519,7 +2702,7 @@ fn panel_group_drag_and_bubble_move_reuse_cached_commands_via_stable_transforms(
         128_000_000,
     );
     let b_built = host.build_scene(viewport, 1.0, Some(true), 128_000_000);
-    assert_eq!(host.transform(&crate::PropertyTarget::Bubble(bubble_id)), Some(b_tx));
+    assert_eq!(host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Bubble(bubble_id)), Some(b_tx));
     let moved = host.target_arr(TargetQuery::Bubble(bubble_id)).unwrap();
     assert!((moved[0] + moved[2] * 0.5 - bc[0] - 60.0).abs() < 0.1);
     assert!((moved[1] + moved[3] * 0.5 - bc[1] - 40.0).abs() < 0.1);
@@ -2544,8 +2727,10 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_follow_live_s
     let snap0 = apply_host_measurements(&mut session, viewport, 1.0, 1);
     let mut host = WorkspaceHost::new();
     host.update_snapshot(snap0.clone(), 0);
-    let built0 = host.build_scene(viewport, 1.0, Some(true), 0);
-    assert!(std::ptr::eq(host.property_nodes(), built0.property_nodes.as_ref()));
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let first = host.presented_layout().unwrap();
 
     let layers_group = session
         .state()
@@ -2553,18 +2738,16 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_follow_live_s
         .layout
         .panel_group(Panel::Layers)
         .expect("layers group");
-    let group_tx = built0
-        .property_nodes
-        .transform(&crate::PropertyTarget::Group(layers_group))
+    let group_tx = first.property_nodes
+        .transform(&crate::property_nodes::PropertyTarget::Group(layers_group))
         .expect("group property node");
-    assert_eq!(host.transform(&crate::PropertyTarget::Group(layers_group)), Some(group_tx));
+    assert_eq!(host.latest_layout().property_nodes.transform(&crate::property_nodes::PropertyTarget::Group(layers_group)), Some(group_tx));
     assert_ne!(group_tx, TransformId::ROOT);
 
-    let scroll_tx = built0
-        .property_nodes
-        .scroll_transform(crate::scroll_keys::LAYERS)
+    let scroll_tx = first.property_nodes
+        .scroll_transform(crate::panel_ctx::scroll_keys::LAYERS)
         .expect("layers scroll property node");
-    assert_eq!(host.property_nodes().scroll_transform(crate::scroll_keys::LAYERS), Some(scroll_tx));
+    assert_eq!(host.latest_layout().property_nodes.scroll_transform(crate::panel_ctx::scroll_keys::LAYERS), Some(scroll_tx));
     assert_ne!(scroll_tx, TransformId::ROOT);
 
     let layer_id = session.state().layers[0].id;
@@ -2576,32 +2759,31 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_follow_live_s
         slider_rect[1] + slider_rect[3] * 0.5,
     ];
     let (_, slider_owner, slider_raw_hit, _) = host
-        .hits()
+        .latest_layout().hits
         .hit_test_owned(slider_pt)
         .expect("hit_test_owned slider");
-    let slider_tx = match host.parts().panel(*slider_raw_hit) {
+    let slider_tx = match host.latest_layout().parts.panel(*slider_raw_hit) {
         Some((_, PanelPart::Slider { tx, .. })) => tx,
         other => panic!("expected slider part, got {other:?}"),
     };
-    let crate::ComponentKey::Panel(_, slider_panel) = slider_owner else {
+    let crate::hit::ComponentKey::Panel(_, slider_panel) = slider_owner else {
         panic!("expected panel owner for slider, got {slider_owner:?}");
     };
     let slider_key = (slider_panel, slider_id.clone());
-    let slider_binding = built0
-        .property_nodes
+    let slider_binding = first.property_nodes
         .slider(&slider_key)
         .expect("panel slider binding");
-    assert_eq!(host.property_nodes().slider(&slider_key), Some(slider_binding));
-    assert_eq!(host.property_nodes().slider_transform(&slider_key), Some(slider_binding.transform_id));
+    assert_eq!(host.latest_layout().property_nodes.slider(&slider_key), Some(slider_binding));
+    assert_eq!(host.latest_layout().property_nodes.slider_transform(&slider_key), Some(slider_binding.transform_id));
     assert_ne!(slider_binding.transform_id, TransformId::ROOT);
     assert_eq!(slider_tx, slider_binding.transform_id);
 
     let grip = host.target_arr(TargetQuery::GroupGrip(Panel::Layers)).unwrap();
     let (_, grip_hit, _) = host
-        .hits()
+        .latest_layout().hits
         .hit_test([grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5])
         .expect("group grip hit");
-    let (hit_group, hit_tx) = match host.parts().workspace(*grip_hit) {
+    let (hit_group, hit_tx) = match host.latest_layout().parts.workspace(*grip_hit) {
         Some(crate::workspace::WorkspacePart::GroupGrip { group, transform_id, .. }) => {
             (group, transform_id)
         }
@@ -2619,17 +2801,17 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_follow_live_s
     let snap1 = Arc::new(snap0.publish_session(&mut session, c1, 1));
     host.update_snapshot(snap1, 10_000_000);
     let built1 = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
-    assert!(std::ptr::eq(host.property_nodes(), built1.property_nodes.as_ref()));
-    assert!(!Arc::ptr_eq(&built0.property_nodes, &built1.property_nodes));
-    assert_eq!(built0.property_nodes.scroll_transform(crate::scroll_keys::LAYERS), Some(scroll_tx));
+    let second = &host.latest_layout().property_nodes;
+    assert!(!Arc::ptr_eq(&first.property_nodes, second));
+    assert_eq!(first.property_nodes.scroll_transform(crate::panel_ctx::scroll_keys::LAYERS), Some(scroll_tx));
 
-    assert_eq!(built1.property_nodes.transform(&crate::PropertyTarget::Group(layers_group)), Some(group_tx));
+    assert_eq!(second.transform(&crate::property_nodes::PropertyTarget::Group(layers_group)), Some(group_tx));
     assert_eq!(
-        built1.property_nodes.scroll_transform(crate::scroll_keys::LAYERS),
+        second.scroll_transform(crate::panel_ctx::scroll_keys::LAYERS),
         Some(scroll_tx)
     );
     assert_eq!(
-        built1.property_nodes.slider_transform(&slider_key),
+        second.slider_transform(&slider_key),
         Some(slider_binding.transform_id)
     );
 
@@ -2638,7 +2820,7 @@ fn stable_property_nodes_for_panels_scroll_views_and_slider_thumbs_follow_live_s
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 16_000_000);
     assert!(down.consumed && down.needs_rebuild);
     let moved = host.build_scene(viewport, 1.0, Some(true), 16_000_000);
-    assert_eq!(moved.property_nodes.slider_transform(&slider_key), Some(slider_binding.transform_id));
+    assert_eq!(host.latest_layout().property_nodes.slider_transform(&slider_key), Some(slider_binding.transform_id));
     assert_ne!(moved.scene.transforms.world_offset(slider_binding.transform_id), old_offset);
     assert!(host.optimistic_slider(&slider_id).unwrap() > 0.4);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 24_000_000);
@@ -2672,8 +2854,6 @@ fn measure_panel_batch_derives_platform_style_from_snapshot_and_covers_all_regis
         assert!(!batch.context.style.contains("gpu-wayland"));
     }
 
-    let registered = crate::registered_content_panels();
-    assert_eq!(registered.len(), 17);
     for expected in [
         Panel::Layers,
         Panel::Brushes,
@@ -2693,10 +2873,10 @@ fn measure_panel_batch_derives_platform_style_from_snapshot_and_covers_all_regis
         Panel::Stats,
         Panel::Proof,
     ] {
-        assert!(
-            registered.contains(&expected),
-            "missing registered panel {expected:?}"
-        );
+        p6_show_panel(&mut session, expected);
+        let snap = snap_from(&mut session, None, 0);
+        let batch = measure_panel_batch(&snap, viewport, 1.0, true, 1);
+        assert!(batch.reports.iter().any(|r| r.request.identity.panel == expected && r.body.is_some()), "missing mounted measurement for {expected:?}");
     }
 }
 
@@ -2717,9 +2897,9 @@ fn wheel_scroll_under_44_px_updates_hit_testing_without_rebuild() {
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
 
     let layer_rows: Vec<(u64, ctk_scene::Rect)> = host
-        .hits()
+        .latest_layout().hits
         .iter()
-        .filter_map(|(rect, hit)| match host.parts().panel(*hit) {
+        .filter_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
             Some((_, PanelPart::LayerRow { id, .. })) => Some((id, *rect)),
             _ => None,
         })
@@ -2739,7 +2919,7 @@ fn wheel_scroll_under_44_px_updates_hit_testing_without_rebuild() {
     let scroll_out = host.scroll_event(click_pt, [0.0, delta_y], 10_000_000);
     assert!(scroll_out.consumed);
     assert!(!scroll_out.needs_rebuild);
-    assert!(scroll_out.effects().contains(&Effect::ScrollTo(crate::scroll_keys::LAYERS, delta_y)));
+    assert!(scroll_out.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(Effect::ScrollTo(crate::panel_ctx::scroll_keys::LAYERS, y)) if *y == delta_y)));
 
     let down = host.pointer_event(
         ContactPhase::Down,
@@ -2757,14 +2937,14 @@ fn wheel_scroll_under_44_px_updates_hit_testing_without_rebuild() {
         30_000_000,
     );
     assert!(
-        up.actions().iter().any(|a| matches!(
+        up.ui_actions().any(|a| matches!(
             a,
             UiAction::Layer {
                 action: LayerAction::Select { id, mask: false }
             } if *id == id1
         )),
         "expected click after 30px wheel scroll to select row {id1}, got {:?}",
-        up.actions()
+        up.ops
     );
 }
 
@@ -2777,8 +2957,8 @@ fn layer_row_mounted_swipe_keeps_painted_geometry_and_accessibility_on_the_same_
     let mut host = WorkspaceHost::new();
     host.update_snapshot(snap, 0);
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
-    let (id, hit, mounted) = host.hits().iter().find_map(|(rect, hit)| {
-        match host.parts().panel(*hit) {
+    let (id, hit, mounted) = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+        match host.latest_layout().parts.panel(*hit) {
             Some((_, PanelPart::LayerRow { id, geometry, can_swipe_left: true, .. })) =>
                 Some((id, *rect, geometry.at_body(*rect))),
             _ => None,
@@ -2789,19 +2969,19 @@ fn layer_row_mounted_swipe_keeps_painted_geometry_and_accessibility_on_the_same_
     let end = [start[0] - 60.0, start[1]];
     let _ = host.touch_event(1, ContactPhase::Move, end, viewport, 2_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 3_000_000);
-    let (row_receipt, moved) = host.hits().iter().find_map(|(r, hit)| match host.parts().panel(*hit) {
+    let (row_receipt, moved) = host.latest_layout().hits.iter().find_map(|(r, hit)| match host.latest_layout().parts.panel(*hit) {
         Some((_, PanelPart::LayerRow { id: current, geometry, .. })) if current == id => Some((*hit, geometry.at_body(*r))),
         _ => None,
     }).expect("same mounted row after swipe");
     assert_eq!(moved.thumb, mounted.thumb.translate(-60.0, 0.0));
     assert_eq!(moved.row, mounted.row.translate(-60.0, 0.0));
-    let (scroll_id, viewport_rect) = host.hits().iter_entries().find_map(|(r, scroll_id, _, hit)| {
-        (hit.mount == row_receipt.mount && matches!(host.parts().panel(*hit), Some((_, PanelPart::ScrollArea { .. }))))
+    let (scroll_id, viewport_rect) = host.latest_layout().hits.iter_entries().find_map(|(r, scroll_id, _, hit)| {
+        (hit.mount == row_receipt.mount && matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::ScrollArea { .. }))))
             .then(|| (scroll_id.unwrap(), *r))
     }).expect("actual mounted list clip");
     let visible_row = moved.row.intersect(viewport_rect);
     assert!(!visible_row.is_empty() && visible_row.width < moved.row.width, "swipe must partially clip the moved row");
-    let visible_body = host.hits().visible_rect(&[ctk::ScrollHitOffset { scroll_id, viewport_rect, delta_y: 0.0 }], |hit| *hit == row_receipt).expect("visible mounted body hit");
+    let visible_body = host.latest_layout().hits.visible_rect(&[ctk::ScrollHitOffset { scroll_id, viewport_rect, delta_y: 0.0 }], |hit| *hit == row_receipt).expect("visible mounted body hit");
     let tree = host.build_accessibility_tree();
     let by_name = |name: String| tree.nodes.iter().find(|(_, node)| node.author_id() == Some(name.as_str())).unwrap().1.bounds();
     assert_eq!(by_name(format!("layer-row-{id}")), Some(ctk::a11y::ak_rect(visible_row)));
@@ -2809,7 +2989,7 @@ fn layer_row_mounted_swipe_keeps_painted_geometry_and_accessibility_on_the_same_
     let near_origin = [start[0] - 0.05, start[1]];
     let _ = host.touch_event(1, ContactPhase::Move, near_origin, viewport, 4_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 5_000_000);
-    let resting = host.hits().iter().find_map(|(r, hit)| match host.parts().panel(*hit) {
+    let resting = host.latest_layout().hits.iter().find_map(|(r, hit)| match host.latest_layout().parts.panel(*hit) {
         Some((_, PanelPart::LayerRow { id: current, geometry, .. })) if current == id => Some(geometry.at_body(*r)),
         _ => None,
     }).expect("same row when the visual swipe offset is below epsilon");
@@ -2828,7 +3008,7 @@ fn layer_reorder_drag_paints_on_the_first_sample_even_without_a_drop_target() {
     let mut host = WorkspaceHost::new();
     host.update_snapshot(snap.clone(), 0);
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
-    let rows: Vec<_> = host.hits().iter().filter_map(|(rect, hit)| match host.parts().panel(*hit) {
+    let rows: Vec<_> = host.latest_layout().hits.iter().filter_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
         Some((_, PanelPart::LayerRow { id, geometry, .. })) => Some((id, geometry.at_body(*rect))),
         _ => None,
     }).collect();
@@ -2855,7 +3035,7 @@ fn layer_reorder_drag_paints_on_the_first_sample_even_without_a_drop_target() {
     assert!(movement.needs_rebuild);
     let _ = host.build_scene(viewport, 1.0, Some(true), 3);
     let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, end, viewport, 4);
-    assert!(up.actions().iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Drop { id: source, target: dest, .. } } if *source == id && *dest == target)));
+    assert!(up.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Drop { id: source, target: dest, .. } } if *source == id && *dest == target)));
     assert!(!host.has_active_drag());
 }
 
@@ -2876,9 +3056,9 @@ fn layer_row_undecided_drag_updates_scroll_and_swipe_geometry() {
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
 
     let row_rect = host
-        .hits()
+        .latest_layout().hits
         .iter()
-        .find_map(|(rect, hit)| match host.parts().panel(*hit) {
+        .find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
             Some((_, PanelPart::LayerRow { can_swipe_left: true, .. })) => Some(*rect),
             _ => None,
         })
@@ -2888,28 +3068,28 @@ fn layer_row_undecided_drag_updates_scroll_and_swipe_geometry() {
     let down = host.touch_event(1, ContactPhase::Down, start, viewport, 1_000_000);
     assert!(down.consumed);
     assert!(host.has_active_drag());
-    assert_eq!(host.scroll_offset(crate::scroll_keys::LAYERS), 0.0);
+    assert_eq!(host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS), 0.0);
 
     let _ = host.touch_event(1, ContactPhase::Move, [start[0], start[1] - 24.0], viewport, 2_000_000);
-    assert!(host.scroll_offset(crate::scroll_keys::LAYERS) > 0.0);
+    assert!(host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS) > 0.0);
     let _ = host.touch_event(1, ContactPhase::Up, [start[0], start[1] - 24.0], viewport, 3_000_000);
     assert!(!host.has_active_drag());
 
     let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
     let layers_vp = host
-        .hits()
+        .latest_layout().hits
         .iter()
-        .find_map(|(rect, hit)| match host.parts().panel(*hit) {
-            Some((_, PanelPart::ScrollArea { key, .. })) if key == crate::scroll_keys::LAYERS => {
+        .find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::ScrollArea { key, .. })) if key == crate::panel_ctx::scroll_keys::LAYERS => {
                 Some(*rect)
             }
             _ => None,
         })
         .expect("layers scroll viewport");
     let swipe_row = host
-        .hits()
+        .latest_layout().hits
         .iter()
-        .find_map(|(rect, hit)| match host.parts().panel(*hit) {
+        .find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
             Some((_, PanelPart::LayerRow { can_swipe_left: true, .. }))
                 if layers_vp.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]) =>
             {
@@ -2930,7 +3110,7 @@ fn layer_row_undecided_drag_updates_scroll_and_swipe_geometry() {
         1_005_000_000,
     );
     assert!(host.has_active_drag());
-    let offset_before = host.scroll_offset(crate::scroll_keys::LAYERS);
+    let offset_before = host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS);
     let moved = host.touch_event(
         2,
         ContactPhase::Move,
@@ -2939,9 +3119,9 @@ fn layer_row_undecided_drag_updates_scroll_and_swipe_geometry() {
         1_006_000_000,
     );
     assert!(moved.needs_rebuild);
-    assert_eq!(host.scroll_offset(crate::scroll_keys::LAYERS), offset_before);
+    assert_eq!(host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS), offset_before);
     let _ = host.build_scene(viewport, 1.0, Some(true), 1_006_000_000);
-    assert!(host.hits().iter().any(|(rect, hit)| matches!(host.parts().panel(*hit), Some((_, PanelPart::LayerRow { .. }))
+    assert!(host.latest_layout().hits.iter().any(|(rect, hit)| matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::LayerRow { .. }))
         ) && (rect.x - (swipe_row.x - 24.0)).abs() < 0.1));
 }
 
@@ -2965,35 +3145,38 @@ fn scroll_container_selection_matches_paint_order_and_skips_non_scrollable_overl
     let s3 = push_scroll(tx3);
 
     let keys = [
-        crate::ComponentKey::Panel(crate::PanelSlot::Group(1), Panel::Brushes),
-        crate::ComponentKey::Panel(crate::PanelSlot::Group(2), Panel::Layers),
-        crate::ComponentKey::Panel(crate::PanelSlot::Group(3), Panel::ToolSettings),
+        crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::Group(1), Panel::Brushes),
+        crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::Group(2), Panel::Layers),
+        crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::Group(3), Panel::ToolSettings),
     ];
     let mut reg = ctk::MountRegistry::new();
     reg.sync_keys(&keys);
-    let parts = crate::targets::ScenePartBuilder::new();
+    let parts = crate::targets::ScenePartBuilder::default();
 
-    let reg_scroll = |comp: crate::ComponentKey, panel: Panel, key: ScrollAreaKey, tx: TransformId, max_scroll_y: f32| {
+    let reg_scroll = |comp: crate::hit::ComponentKey, panel: Panel, key: ScrollAreaKey, tx: TransformId, max_scroll_y: f32| {
         let mount = reg.get(&comp).expect("mounted");
         let part = PanelPart::ScrollArea { key, tx, max_scroll_y };
-        let mut table = parts.take_panel(mount);
+        let mut table = crate::targets::MountedParts::take_panel(&parts, mount);
         let hit = table.hits.register_keyed(mount, part.key(), part);
-        parts.put_panel(mount, panel, table);
+        parts.publish(mount, crate::targets::MountedParts::Panel(panel, table));
         hit
     };
-    let h1 = reg_scroll(keys[0], Panel::Brushes, crate::scroll_keys::BRUSHES, tx1, 120.0);
-    let h2 = reg_scroll(keys[1], Panel::Layers, crate::scroll_keys::LAYERS, tx2, 80.0);
-    let h3 = reg_scroll(keys[2], Panel::ToolSettings, crate::scroll_keys::TOOL_SETTINGS, tx3, 0.0);
-    let parts = parts.snapshot();
+    let h1 = reg_scroll(keys[0], Panel::Brushes, crate::panel_ctx::scroll_keys::BRUSHES, tx1, 120.0);
+    let h2 = reg_scroll(keys[1], Panel::Layers, crate::panel_ctx::scroll_keys::LAYERS, tx2, 80.0);
+    let h3 = reg_scroll(keys[2], Panel::ToolSettings, crate::panel_ctx::scroll_keys::TOOL_SETTINGS, tx3, 0.0);
+    let parts = crate::targets::ScenePartTables(parts.snapshot());
 
-    let mut hits = crate::SceneHits::new();
+    let mut hits = crate::hit::SceneHits::new();
     let shared_rect = ctk_scene::Rect::new(100.0, 100.0, 200.0, 300.0);
     hits.push_scroll_viewport(shared_rect, s1, keys[0], h1);
     hits.push_scroll_viewport(shared_rect, s2, keys[1], h2);
     hits.push_scroll_viewport(shared_rect, s3, keys[2], h3);
     let point = [150.0, 200.0];
-    let picked = crate::targets::hit_test_scroll(&hits, &parts, point).expect("topmost scrollable");
-    assert_eq!(picked.2, crate::scroll_keys::LAYERS);
+    let mut nodes = crate::property_nodes::ScenePropertyNodes::default();
+    crate::targets::extract_scene_bindings(&hits, &parts, &mut nodes);
+    let (_, key, binding) = crate::targets::hit_test_scroll(&hits, &parts, &nodes, point).expect("topmost scrollable");
+    assert_eq!(key, crate::panel_ctx::scroll_keys::LAYERS);
+    assert_eq!(binding.viewport_rect, shared_rect);
 
     let targets: Vec<(ScrollAreaKey, ctk_scene::Rect, f32)> = hits
         .iter()
@@ -3005,7 +3188,7 @@ fn scroll_container_selection_matches_paint_order_and_skips_non_scrollable_overl
         })
         .collect();
     let idx = ctk::select_scrollable_index(&targets, point, |t| t.1, |t| t.2).unwrap();
-    assert_eq!(targets[idx].0, picked.2);
+    assert_eq!(targets[idx].0, key);
 }
 
 #[test]
@@ -3022,7 +3205,7 @@ fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radiu
 
         assert_eq!(
             built.scene.display_list.corner_radius,
-            crate::FLOATING_WINDOW_CORNER_RADIUS
+            ctk::FLOATING_WINDOW_CORNER_RADIUS
         );
 
         let min_rect = host.target_arr(TargetQuery::WindowControl(WindowControlButton::Minimize)).expect("window:minimize");
@@ -3101,11 +3284,11 @@ fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radiu
             .expect("hovered minimize disc");
         assert_ne!(hover_fill, disc_fill);
 
-        let caps = crate::WindowCapabilities::default();
-        host.set_window_chrome(crate::WindowChromeState::from_flags(
+        let caps = ctk::WindowCapabilities::default();
+        host.set_window_chrome(ctk::WindowChromeState::from_flags(
             true,
             false,
-            crate::TiledEdges::default(),
+            ctk::TiledEdges::default(),
             caps,
         ));
         let built_max = host.build_scene(viewport, 1.0, Some(dark), 210_000_000);
@@ -3127,10 +3310,10 @@ fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radiu
             vec!["window-minimize", "window-restore", "window-close"]
         );
 
-        host.set_window_chrome(crate::WindowChromeState::from_flags(
+        host.set_window_chrome(ctk::WindowChromeState::from_flags(
             false,
             false,
-            crate::TiledEdges {
+            ctk::TiledEdges {
                 left: true,
                 ..Default::default()
             },
@@ -3139,11 +3322,11 @@ fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radiu
         let built_tiled = host.build_scene(viewport, 1.0, Some(dark), 30_000_000);
         assert_eq!(built_tiled.scene.display_list.corner_radius, 0.0);
 
-        host.set_window_chrome(crate::WindowChromeState::from_flags(
+        host.set_window_chrome(ctk::WindowChromeState::from_flags(
             false,
             false,
-            crate::TiledEdges::default(),
-            crate::WindowCapabilities {
+            ctk::TiledEdges::default(),
+            ctk::WindowCapabilities {
                 minimize: false,
                 maximize: true,
                 window_menu: true,
@@ -3154,10 +3337,10 @@ fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radiu
         assert!(host.target_arr(TargetQuery::WindowControl(WindowControlButton::Maximize)).is_some());
         assert!(host.target_arr(TargetQuery::WindowControl(WindowControlButton::Close)).is_some());
 
-        host.set_window_chrome(crate::WindowChromeState::from_flags(
+        host.set_window_chrome(ctk::WindowChromeState::from_flags(
             false,
             true,
-            crate::TiledEdges::default(),
+            ctk::TiledEdges::default(),
             caps,
         ));
         let built_fs = host.build_scene(viewport, 1.0, Some(dark), 40_000_000);
@@ -3189,23 +3372,23 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
     ] {
         let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 1_000_000);
         assert!(down.consumed);
-        assert_eq!(down.window_command(), None);
+        assert!(!down.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(_))));
         let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 2_000_000);
         assert!(up.consumed);
-        assert_eq!(up.window_command(), Some(&expected));
+        assert!(matches!(up.ops.as_slice(), [AppOutputOp::WindowCommand(command)] if *command == expected));
     }
 
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, close_c, viewport, 3_000_000);
     let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [800.0, 200.0], viewport, 4_000_000);
     let canceled = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [800.0, 200.0], viewport, 5_000_000);
-    assert_eq!(canceled.window_command(), None);
+    assert!(!canceled.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(_))));
 
     let drag_pt = (100..1500)
         .step_by(10)
         .map(|x| [x as f32, 22.0])
         .find(|&pt| {
-            host.hits().hit_test(pt).is_some_and(|(_, hit, _)| {
-                matches!(host.parts().header(*hit), Some(crate::header::HeaderPart::DragRegion))
+            host.latest_layout().hits.hit_test(pt).is_some_and(|(_, hit, _)| {
+                matches!(host.latest_layout().parts.header(*hit), Some(crate::header::HeaderPart::DragRegion))
             })
         })
         .expect("empty header drag point");
@@ -3226,7 +3409,7 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         viewport,
         6_000_000,
     );
-    assert_eq!(no_grant_move.window_command(), None);
+    assert!(!no_grant_move.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(_))));
     let _ = host.pointer_event(
         ContactPhase::Up,
         PointerButton::Primary,
@@ -3246,7 +3429,7 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         .with_press_grant(Some(grant(11))),
     );
     assert!(d1.consumed);
-    assert_eq!(d1.window_command(), None);
+    assert!(!d1.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(_))));
     let m1 = host.pointer_event(
         ContactPhase::Move,
         PointerButton::Primary,
@@ -3254,34 +3437,25 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         viewport,
         515_000_000,
     );
-    assert!(matches!(m1.window_command(), Some(ctk::WindowCommand::StartMove(g)) if g.serial() == Some(11)));
+    assert!(matches!(m1.ops.as_slice(), [AppOutputOp::WindowCommand(ctk::WindowCommand::StartMove(g))] if g.serial() == Some(11)));
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [drag_pt[0] + 10.0, drag_pt[1]], viewport, 520_000_000);
 
     let c1 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 1_000_000_000);
-    assert_eq!(c1.window_command(), None);
+    assert!(!c1.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(_))));
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drag_pt, viewport, 1_010_000_000);
     let c2 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 1_100_000_000);
-    assert_eq!(
-        c2.window_command(),
-        Some(&ctk::WindowCommand::ToggleMaximize)
-    );
+    assert!(matches!(c2.ops.as_slice(), [AppOutputOp::WindowCommand(command)] if *command == ctk::WindowCommand::ToggleMaximize));
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drag_pt, viewport, 1_110_000_000);
 
     let menu_out = host.secondary_click(drag_pt, 1_300_000_000);
     assert!(menu_out.consumed);
-    assert_eq!(
-        menu_out.window_command(),
-        Some(&ctk::WindowCommand::ShowWindowMenu { position: drag_pt })
-    );
+    assert!(matches!(menu_out.ops.as_slice(), [AppOutputOp::WindowCommand(command)] if *command == ctk::WindowCommand::ShowWindowMenu { position: drag_pt }));
 
     let on_button_secondary = host.secondary_click(close_c, 1_310_000_000);
-    assert_eq!(on_button_secondary.window_command(), None);
+    assert!(!on_button_secondary.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(_))));
 
     let a11y_close = a11y_click(&mut host, crate::a11y::WINDOW_CLOSE_NODE_ID, 1_320_000_000);
-    assert_eq!(
-        a11y_close.window_command(),
-        Some(&ctk::WindowCommand::Close)
-    );
+    assert!(matches!(a11y_close.ops.as_slice(), [AppOutputOp::WindowCommand(command)] if *command == ctk::WindowCommand::Close));
 
     let td = host.dispatch_pointer(
         ctk::PointerEvent::touch(10, ctk::PointerPhase::Down, drag_pt, viewport, 1_800_000_000)
@@ -3295,14 +3469,11 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         viewport,
         1_810_000_000,
     );
-    assert!(matches!(tm.window_command(), Some(ctk::WindowCommand::StartMove(g)) if g.serial() == Some(12)));
+    assert!(matches!(tm.ops.as_slice(), [AppOutputOp::WindowCommand(ctk::WindowCommand::StartMove(g))] if g.serial() == Some(12)));
     let next_down = host.touch_event(11, ContactPhase::Down, close_c, viewport, 420_000_000);
     assert!(next_down.consumed);
     let next_up = host.touch_event(11, ContactPhase::Up, close_c, viewport, 430_000_000);
-    assert_eq!(
-        next_up.window_command(),
-        Some(&ctk::WindowCommand::Close)
-    );
+    assert!(matches!(next_up.ops.as_slice(), [AppOutputOp::WindowCommand(command)] if *command == ctk::WindowCommand::Close));
 }
 
 #[test]
@@ -3341,10 +3512,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         viewport,
         2_000_000,
     );
-    assert_eq!(
-        cancel_out.close_confirm_response(),
-        Some((req_id, layer_ui::CloseDecision::Cancel))
-    );
+    assert!(matches!(cancel_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CloseConfirm(id, d))] if *id == req_id && *d == layer_ui::CloseDecision::Cancel));
 
     let discard_out = host.pointer_event(
         ContactPhase::Down,
@@ -3353,10 +3521,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         viewport,
         3_000_000,
     );
-    assert_eq!(
-        discard_out.close_confirm_response(),
-        Some((req_id, layer_ui::CloseDecision::Discard))
-    );
+    assert!(matches!(discard_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CloseConfirm(id, d))] if *id == req_id && *d == layer_ui::CloseDecision::Discard));
 
     let save_out = host.pointer_event(
         ContactPhase::Down,
@@ -3365,36 +3530,27 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         viewport,
         3_500_000,
     );
-    assert_eq!(
-        save_out.close_confirm_response(),
-        Some((req_id, layer_ui::CloseDecision::Save))
-    );
+    assert!(matches!(save_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CloseConfirm(id, d))] if *id == req_id && *d == layer_ui::CloseDecision::Save));
 
     let esc_out = host.key_event(
         &KeyPress {
-            keysym: crate::text_edit::KEYSYM_ESCAPE,
+            keysym: ctk::text_edit::KEYSYM_ESCAPE,
             utf8: String::new(),
             modifiers: KeyModifiers::default(),
         },
         4_000_000,
     );
-    assert_eq!(
-        esc_out.close_confirm_response(),
-        Some((req_id, layer_ui::CloseDecision::Cancel))
-    );
+    assert!(matches!(esc_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CloseConfirm(id, d))] if *id == req_id && *d == layer_ui::CloseDecision::Cancel));
 
     let enter_out = host.key_event(
         &KeyPress {
-            keysym: crate::text_edit::KEYSYM_RETURN,
+            keysym: ctk::text_edit::KEYSYM_RETURN,
             utf8: "\r".into(),
             modifiers: KeyModifiers::default(),
         },
         4_500_000,
     );
-    assert_eq!(
-        enter_out.close_confirm_response(),
-        Some((req_id, layer_ui::CloseDecision::Save))
-    );
+    assert!(matches!(enter_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CloseConfirm(id, d))] if *id == req_id && *d == layer_ui::CloseDecision::Save));
 
     let tree = host.build_accessibility_tree();
     assert_eq!(tree.focus, crate::a11y::CLOSE_CONFIRM_SAVE_NODE_ID);
@@ -3424,7 +3580,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         assert_eq!(nodes[&node_id].label(), Some(label));
         assert_invocable_button(&nodes[&node_id], label);
         let a11y_out = a11y_click(&mut host, node_id, 5_000_000);
-        assert_eq!(a11y_out.close_confirm_response(), Some((req_id, expected)));
+        assert!(matches!(a11y_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CloseConfirm(id, d))] if *id == req_id && *d == expected));
     }
 
     assert!(host.set_workspace_close_recovery(true));
@@ -3442,7 +3598,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         viewport,
         6_100_000,
     );
-    assert_eq!(keep_out.workspace_close_recovery(), Some(false));
+    assert!(matches!(keep_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(false))]));
     let discard_ws_out = host.pointer_event(
         ContactPhase::Down,
         PointerButton::Primary,
@@ -3450,7 +3606,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         viewport,
         6_200_000,
     );
-    assert_eq!(discard_ws_out.workspace_close_recovery(), Some(true));
+    assert!(matches!(discard_ws_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(true))]));
 
     let recovery_tree = host.build_accessibility_tree();
     assert_eq!(
@@ -3469,7 +3625,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
     ] {
         assert_eq!(recovery_nodes[&node_id].role(), accesskit::Role::Button);
         let a11y_out = a11y_click(&mut host, node_id, 6_300_000);
-        assert_eq!(a11y_out.workspace_close_recovery(), Some(expected));
+        assert!(matches!(a11y_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(d))] if *d == expected));
     }
 }
 
@@ -3630,7 +3786,7 @@ impl A11yHarness {
         self.host.build_scene(self.viewport, 1.0, Some(true), t)
     }
 
-    fn sync(&mut self, actions: Vec<UiAction>) {
+    fn sync(&mut self, actions: impl IntoIterator<Item = UiAction>) {
         for a in actions {
             self.session.dispatch(a).unwrap();
             self.seq += 1;
@@ -3665,7 +3821,7 @@ impl A11yHarness {
 
     fn click_sync(&mut self, node: accesskit::NodeId) {
         let out = self.click(node);
-        self.sync(out.actions());
+        self.sync(out.into_ui_actions());
     }
 
     fn focus(&mut self, node: accesskit::NodeId) -> crate::UiEventOutcome {
@@ -3678,7 +3834,7 @@ impl A11yHarness {
 
     fn set_val_sync(&mut self, node: accesskit::NodeId, data: accesskit::ActionData) {
         let out = self.set_val(node, data);
-        self.sync(out.actions());
+        self.sync(out.into_ui_actions());
     }
 
     fn pointer(&mut self, phase: ContactPhase, pos: [f32; 2]) -> crate::UiEventOutcome {
@@ -3705,13 +3861,13 @@ fn panel_buttons_activate_on_release_inside_the_mounted_control() {
     let zoom_at = rect_center(non_empty_bounds(node));
     let outside = [h.viewport[0] / 2.0, h.viewport[1] / 2.0];
     let expected = UiAction::Invoke { command: CommandId::ZoomIn };
-    assert!(h.pointer(ContactPhase::Down, zoom_at).actions().is_empty());
-    assert!(h.pointer(ContactPhase::Up, outside).actions().is_empty());
-    assert!(h.pointer(ContactPhase::Down, zoom_at).actions().is_empty());
-    assert_eq!(h.pointer(ContactPhase::Up, zoom_at).actions(), vec![expected.clone()]);
-    assert_eq!(h.click(zoom).actions(), vec![expected.clone()]);
+    assert!(h.pointer(ContactPhase::Down, zoom_at).ui_actions().next().is_none());
+    assert!(h.pointer(ContactPhase::Up, outside).ui_actions().next().is_none());
+    assert!(h.pointer(ContactPhase::Down, zoom_at).ui_actions().next().is_none());
+    assert!(h.pointer(ContactPhase::Up, zoom_at).ui_actions().eq([&expected]));
+    assert!(h.click(zoom).ui_actions().eq([&expected]));
     h.focus(zoom);
-    assert_eq!(h.key(ctk::text_edit::KEYSYM_SPACE, " ", KeyModifiers::default()).actions(), vec![expected]);
+    assert!(h.key(ctk::text_edit::KEYSYM_SPACE, " ", KeyModifiers::default()).ui_actions().eq([&expected]));
 
     let sizes = h.tree().req("panel-tab-sizes").0;
     h.click_sync(sizes);
@@ -3719,11 +3875,11 @@ fn panel_buttons_activate_on_release_inside_the_mounted_control() {
     let (preset, node) = tree.invocable("size-preset-2");
     let preset_at = rect_center(non_empty_bounds(node));
     let set_size = UiAction::SetBrushSize { value: 2.0 };
-    assert!(h.touch(23, ContactPhase::Down, preset_at).actions().is_empty());
-    assert!(h.touch(23, ContactPhase::Up, outside).actions().is_empty());
-    assert!(h.touch(24, ContactPhase::Down, preset_at).actions().is_empty());
-    assert_eq!(h.touch(24, ContactPhase::Up, preset_at).actions(), vec![set_size.clone()]);
-    assert_eq!(h.click(preset).actions(), vec![set_size]);
+    assert!(h.touch(23, ContactPhase::Down, preset_at).ui_actions().next().is_none());
+    assert!(h.touch(23, ContactPhase::Up, outside).ui_actions().next().is_none());
+    assert!(h.touch(24, ContactPhase::Down, preset_at).ui_actions().next().is_none());
+    assert!(h.touch(24, ContactPhase::Up, preset_at).ui_actions().eq([&set_size]));
+    assert!(h.click(preset).ui_actions().eq([&set_size]));
 
     h.sync(vec![UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Proof, visible: true } }]);
     let group = h.session.state().workspace.layout.panel_group(Panel::Proof).unwrap();
@@ -3732,10 +3888,10 @@ fn panel_buttons_activate_on_release_inside_the_mounted_control() {
     let key = crate::panels::proof::mode_button_key(layer_ui::ProofMode::Print);
     let (mode, button) = tree.invocable(&format!("proof-mode-{key}"));
     let mode_at = rect_center(non_empty_bounds(button));
-    assert!(h.pointer(ContactPhase::Down, mode_at).proof_actions().is_empty());
-    assert!(h.pointer(ContactPhase::Up, outside).proof_actions().is_empty());
-    assert!(h.pointer(ContactPhase::Down, mode_at).proof_actions().is_empty());
-    let check_mode = |out: crate::UiEventOutcome| assert!(matches!(out.proof_actions().as_slice(), [layer_ui::proof_panel::ProofAction::Mode { mode: layer_ui::ProofMode::Print }]));
+    assert!(h.pointer(ContactPhase::Down, mode_at).ops.iter().all(|op| !matches!(op, AppOutputOp::Action(SessionCommand::Proof(_)))));
+    assert!(h.pointer(ContactPhase::Up, outside).ops.iter().all(|op| !matches!(op, AppOutputOp::Action(SessionCommand::Proof(_)))));
+    assert!(h.pointer(ContactPhase::Down, mode_at).ops.iter().all(|op| !matches!(op, AppOutputOp::Action(SessionCommand::Proof(_)))));
+    let check_mode = |out: crate::UiEventOutcome| assert!(matches!(out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::Proof(layer_ui::proof_panel::ProofAction::Mode { mode: layer_ui::ProofMode::Print }))]));
     check_mode(h.pointer(ContactPhase::Up, mode_at));
     check_mode(h.click(mode));
     h.focus(mode);
@@ -3745,7 +3901,7 @@ fn panel_buttons_activate_on_release_inside_the_mounted_control() {
     h.host.build_scene(h.viewport, 1.0, Some(true), t);
     assert!(h.host.focus_entries().iter().any(|entry| entry.node == mode));
     assert_eq!(h.host.focused_a11y_node(), Some(mode));
-    assert!(h.click(mode).proof_actions().is_empty());
+    assert!(h.click(mode).ops.iter().all(|op| !matches!(op, AppOutputOp::Action(SessionCommand::Proof(_)))));
     check_mode(h.key(ctk::text_edit::KEYSYM_SPACE, " ", KeyModifiers::default()));
     h.host.set_accessibility_active(true);
     let t = h.tick();
@@ -3757,10 +3913,55 @@ fn panel_buttons_activate_on_release_inside_the_mounted_control() {
     let tree = h.tree();
     let (_, cancel) = tree.invocable("filter-types-cancel");
     let cancel_at = rect_center(non_empty_bounds(cancel));
-    assert!(h.pointer(ContactPhase::Down, cancel_at).actions().is_empty());
-    assert!(h.pointer(ContactPhase::Up, outside).actions().is_empty());
-    assert!(h.pointer(ContactPhase::Down, cancel_at).actions().is_empty());
-    assert_eq!(h.pointer(ContactPhase::Up, cancel_at).actions(), vec![UiAction::Effect { action: layer_ui::EffectAction::CancelFilter }]);
+    assert!(h.pointer(ContactPhase::Down, cancel_at).ui_actions().next().is_none());
+    assert!(h.pointer(ContactPhase::Up, outside).ui_actions().next().is_none());
+    assert!(h.pointer(ContactPhase::Down, cancel_at).ui_actions().next().is_none());
+    assert!(h.pointer(ContactPhase::Up, cancel_at).ui_actions().eq([&UiAction::Effect { action: layer_ui::EffectAction::CancelFilter }]));
+}
+
+#[test]
+fn p6_filter_categories_publish_their_painted_row_and_dispatch_the_named_choice() {
+    let mut h = A11yHarness::windows();
+    p6_show_panel(&mut h.session, Panel::FilterTypes);
+    h.sync(vec![]);
+    let categories = &h.snap.document.filter_categories;
+    let all = categories.iter().find(|c| c.id.is_none()).unwrap().label.clone();
+    let choice = categories.iter().find(|c| c.id.is_some()).unwrap().clone();
+    let category = choice.id.as_deref().unwrap();
+    let tree = h.tree();
+    let (_, first) = tree.invocable("filter-type-all");
+    assert_eq!(first.label(), Some(all.as_ref()));
+    assert_eq!(first.state_description(), Some(h.snap.settings.localization.text(layer_ui::MessageId::NATIVE_SEARCH_SELECTED).as_ref()));
+    let (id, row) = tree.invocable(&format!("filter-type-{category}"));
+    assert_eq!(row.label(), Some(choice.label.as_ref()));
+    let at = rect_center(non_empty_bounds(row));
+    let expected = UiAction::FilterPicker { action: layer_ui::FilterPickerAction::Category { category: choice.id.clone() } };
+    assert!(h.pointer(ContactPhase::Down, at).ui_actions().next().is_none());
+    assert!(h.pointer(ContactPhase::Up, at).ui_actions().eq([&expected]));
+    assert!(h.click(id).ui_actions().eq([&expected]));
+    h.click_sync(id);
+    assert_eq!(h.session.state().filter_picker.category, choice.id);
+    let tree = h.tree();
+    assert_eq!(tree.invocable("filter-type-all").1.state_description(), None);
+    assert!(tree.invocable(&format!("filter-type-{category}")).1.state_description().is_some());
+}
+
+#[test]
+fn p6_stats_exposes_the_renderer_metric_labels_and_values_at_the_painted_locations() {
+    let mut h = A11yHarness::windows();
+    p6_show_panel(&mut h.session, Panel::Stats);
+    h.sync(vec![]);
+    let mut next = (*h.snap).clone();
+    let stats = h.session.renderer_stats();
+    let (index, row) = stats.rows.iter().enumerate().find(|(_, row)| row.label.contains("FPS")).unwrap();
+    let (label, value) = (row.label.clone(), row.value.clone());
+    next.stats = Arc::new(Some(stats));
+    h.with_snapshot(Arc::new(next));
+    let tree = h.tree();
+    let (_, label_node) = tree.assert_text(&format!("stats-metric-{index}-name"), &label);
+    let (_, value_node) = tree.assert_text(&format!("stats-metric-{index}-value"), &value);
+    let (name, reading) = (non_empty_bounds(label_node), non_empty_bounds(value_node));
+    assert!(name.x1 <= reading.x0 && name.y0 == reading.y0 && name.y1 == reading.y1);
 }
 
 #[test]
@@ -3789,12 +3990,13 @@ fn dock_accessibility_retires_hidden_tabs_without_fabricating_single_tile_header
     let _ = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
     let zen = h.tree();
     assert!(zen_hidden.iter().all(|id| !zen.0.nodes.iter().any(|(nid, _)| nid == id)));
-    for id in zen_hidden { assert!(h.click(id).actions().is_empty()); }
+    for id in zen_hidden { assert!(h.click(id).ui_actions().next().is_none()); }
 }
 
 #[test]
 fn windows_uia_tree_hierarchy_canvas_camera_and_automation_ids() {
     let mut h = A11yHarness::windows();
+    let (_, inventory) = h.host.build_scene_with_inventory(h.viewport, 1.0, Some(true), 0);
     let tree = h.tree();
     assert_eq!(tree.focus(), crate::a11y::DRAWING_CANVAS_NODE_ID);
 
@@ -3889,6 +4091,18 @@ fn windows_uia_tree_hierarchy_canvas_camera_and_automation_ids() {
     assert_eq!(op_slider.min_numeric_value(), Some(0.0));
     assert_eq!(op_slider.max_numeric_value(), Some(1.0));
     non_empty_bounds(op_slider);
+    let (control, id) = h.host.latest_layout().hits.iter().find_map(|(rect, hit)| h.host.latest_layout().parts.with_panel(*hit, |panel, part| match part {
+        PanelPart::Slider { id: id @ crate::SliderId::LayerOpacity(_), .. } if panel == Panel::Layers => Some((*rect, id.clone())),
+        _ => None,
+    }).flatten()).unwrap();
+    let input = tree.node(crate::a11y::slider_input_node_id(Panel::Layers, &id));
+    assert_eq!(input.author_id(), Some("layer-opacity"));
+    let painted_readout = inventory.panels["Layers"].elements.iter().find(|el| {
+        el.kind == ElementKind::TextRun && el.text.as_deref().is_some_and(|text| text.ends_with('%'))
+            && control.contains(rect_center(ctk::a11y::ak_rect(ctk_scene::Rect::from_array(el.rect))))
+    }).unwrap();
+    assert_eq!(input.bounds(), Some(ctk::a11y::ak_rect(ctk_scene::Rect::from_array(painted_readout.rect))));
+
 
     let (_, size_input) = tree.req("tool-setting-size");
     assert_eq!(size_input.role(), accesskit::Role::TextInput);
@@ -3995,7 +4209,7 @@ fn canvas_view_info_accessibility_retires_when_zen_hides_the_hit() {
         assert_eq!(item.bounds(), Some(ctk::a11y::ak_rect(bounds)));
         let req = accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None };
         let clicked = host.apply_accessibility_action(req.clone(), 1_000_000);
-        assert!(clicked.actions().iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::FitCanvas })));
+        assert!(clicked.ui_actions().any(|a| matches!(a, UiAction::Invoke { command: CommandId::FitCanvas })));
 
         session.dispatch(UiAction::Invoke { command: CommandId::ZenMode }).unwrap();
         let after = snap_from(&mut session, Some(&before), 2);
@@ -4004,7 +4218,7 @@ fn canvas_view_info_accessibility_retires_when_zen_hides_the_hit() {
         assert!(host.target_rect(TargetQuery::CanvasViewInfo).is_none());
         let retired = host.build_accessibility_tree();
         assert!(retired.nodes.iter().all(|(id, _)| *id != node && *id != crate::a11y::CANVAS_CAMERA_NODE_ID));
-        assert!(host.apply_accessibility_action(req, 3_000_000).actions().is_empty());
+        assert!(host.apply_accessibility_action(req, 3_000_000).ui_actions().next().is_none());
     }
 }
 
@@ -4022,7 +4236,7 @@ fn numeric_readout_scroll_preserves_pending_input_until_it_can_commit() {
     h.host.ime_event(&ImeEvent { preedit: Some("4".into()), ..Default::default() }, t);
     for delta in [[1., 0.], [0., -1.]] {
         let t = h.tick();
-        assert!(h.host.scroll_event(pos, delta, t).actions().is_empty());
+        assert!(h.host.scroll_event(pos, delta, t).ui_actions().next().is_none());
         assert!(h.host.ime_state().composing);
         assert_eq!(h.host.focused_a11y_node(), Some(input));
     }
@@ -4030,14 +4244,14 @@ fn numeric_readout_scroll_preserves_pending_input_until_it_can_commit() {
     h.host.ime_event(&ImeEvent { commit: Some("invalid".into()), ..Default::default() }, t);
     let t = h.tick();
     let invalid = h.host.scroll_event(pos, [0., -1.], t);
-    assert!(invalid.consumed && invalid.actions().is_empty());
+    assert!(invalid.consumed && invalid.ui_actions().next().is_none());
     assert!(h.host.ime_state().enabled);
     h.key(b'a'.into(), "", KeyModifiers { ctrl: true, ..Default::default() });
     let t = h.tick();
     h.host.ime_event(&ImeEvent { commit: Some("41".into()), ..Default::default() }, t);
     let t = h.tick();
     let wheel = h.host.scroll_event(pos, [0., -1.], t);
-    h.sync(wheel.actions());
+    h.sync(wheel.into_ui_actions());
     assert_eq!(h.session.state().brush.diameter, 42.0);
     assert!(!h.host.ime_state().enabled);
 }
@@ -4056,7 +4270,7 @@ fn windows_uia_focus_sliders_and_invoke_roundtrips() {
 
     let set_text = h.set_val(size_input_id, accesskit::ActionData::Value("42".into()));
     assert!(set_text.consumed);
-    h.sync(set_text.actions());
+    h.sync(set_text.into_ui_actions());
     assert!((h.session.state().brush.diameter - 42.0).abs() < 0.01);
     assert_eq!(h.tree().req("tool-setting-size").1.value(), Some("42 px"));
 
@@ -4066,11 +4280,11 @@ fn windows_uia_focus_sliders_and_invoke_roundtrips() {
     let step = h.tree().req("tool-setting-size-slider").1.numeric_value_step().unwrap();
     for (action, expected) in [(accesskit::Action::Increment, 18.0 + step), (accesskit::Action::Decrement, 18.0)] {
         let update = h.a11y(action, size_slider_id, None);
-        h.sync(update.actions());
+        h.sync(update.into_ui_actions());
         assert_eq!(f64::from(h.session.state().brush.diameter), expected);
     }
-    assert!(h.set_val(size_slider_id, accesskit::ActionData::NumericValue(f64::NAN)).actions().is_empty());
-    assert!(h.set_val(size_input_id, accesskit::ActionData::Value("27broken".into())).actions().is_empty());
+    assert!(h.set_val(size_slider_id, accesskit::ActionData::NumericValue(f64::NAN)).ui_actions().next().is_none());
+    assert!(h.set_val(size_input_id, accesskit::ActionData::Value("27broken".into())).ui_actions().next().is_none());
 
     h.set_val_sync(opacity_slider_id, accesskit::ActionData::NumericValue(0.35));
     assert!((h.session.state().layers[0].opacity - 0.35).abs() < 0.02);
@@ -4094,7 +4308,7 @@ fn windows_uia_focus_sliders_and_invoke_roundtrips() {
     assert!(h.snap.brush.tool_set.subtools.iter().any(|s| s.label.as_ref() == "Soft Blender" && s.selected));
 
     let tab_out = h.click(tree_blend.req("panel-tab-sizes").0);
-    assert!(tab_out.actions().iter().any(|a| matches!(a, UiAction::SelectPanelTab { panel: Panel::Sizes, .. })));
+    assert!(tab_out.ui_actions().any(|a| matches!(a, UiAction::SelectPanelTab { panel: Panel::Sizes, .. })));
 }
 
 #[test]
@@ -4105,13 +4319,13 @@ fn modal_escape_preserves_capture_until_the_next_escape() {
     assert!(h.pointer(ContactPhase::Down, pos).consumed && h.host.has_pointer_capture());
     h.host.set_workspace_close_recovery(true);
     let modal = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
-    assert_eq!(modal.workspace_close_recovery(), Some(false));
+    assert!(matches!(modal.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(false))]));
     assert!(h.host.has_pointer_capture());
     h.host.set_workspace_close_recovery(false);
     assert!(h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default()).consumed && !h.host.has_pointer_capture());
-    assert!(h.pointer(ContactPhase::Up, pos).window_command().is_none());
+    assert!(h.pointer(ContactPhase::Up, pos).ops.iter().all(|op| !matches!(op, AppOutputOp::WindowCommand(_))));
     let next = h.key(u32::from('k'), "", KeyModifiers { ctrl: true, ..Default::default() });
-    assert!(matches!(next.actions().as_slice(), [UiAction::Invoke { command: CommandId::SearchCommands }]));
+    assert!(next.ui_actions().eq([&UiAction::Invoke { command: CommandId::SearchCommands }]));
 }
 
 #[test]
@@ -4123,10 +4337,10 @@ fn command_search_composition_precedes_a_native_menu_on_escape() {
     let anchor = h.host.ime_state().cursor_rect;
     assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::File, anchor, now + 1));
     let preedit = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
-    assert!(preedit.consumed && preedit.ime_changed && preedit.actions().is_empty());
+    assert!(preedit.consumed && preedit.ime_changed && preedit.ui_actions().next().is_none());
     assert!(!h.host.ime_state().composing && h.host.active_menu_popup().is_some());
     let menu = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
-    assert!(menu.consumed && menu.popup_changed && menu.actions().is_empty());
+    assert!(menu.consumed && menu.popup_changed && menu.ui_actions().next().is_none());
     assert!(h.host.active_menu_popup().is_none() && h.snap.command_search.is_some());
 }
 
@@ -4139,7 +4353,7 @@ fn command_search_ime_owns_composition_and_first_escape_with_accessibility_inact
     assert!(state.enabled && !state.cursor_rect.is_empty());
     let t = h.tick();
     let preedit = h.host.ime_event(&ctk::ImeEvent { preedit: Some("変換".into()), ..Default::default() }, t);
-    assert!(preedit.consumed && preedit.actions().is_empty());
+    assert!(preedit.consumed && preedit.ui_actions().next().is_none());
     assert!(h.host.ime_state().composing);
     let input = h.host.target_rect(TargetQuery::CommandSearch).unwrap();
     let scene = h.host.build_scene(h.viewport, 1.0, Some(true), t).scene;
@@ -4150,15 +4364,15 @@ fn command_search_ime_owns_composition_and_first_escape_with_accessibility_inact
             && (rect.y - (input.max_y() - 3.0)).abs() < 1.0
     }), "preedit underline must appear in the actual search input");
     let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
-    assert!(escape.consumed && escape.actions().is_empty());
+    assert!(escape.consumed && escape.ui_actions().next().is_none());
     assert!(!h.host.ime_state().composing);
     let t = h.tick();
     let commit = h.host.ime_event(&ctk::ImeEvent { commit: Some("Zoom".into()), ..Default::default() }, t);
-    h.sync(commit.actions());
+    h.sync(commit.into_ui_actions());
     assert_eq!(h.snap.command_search.as_ref().as_ref().unwrap().query, "Zoom");
     let end = h.host.ime_state().cursor_rect;
     let left = h.key(ctk::text_edit::KEYSYM_LEFT, "", KeyModifiers::default());
-    assert!(left.consumed && left.actions().is_empty());
+    assert!(left.consumed && left.ui_actions().next().is_none());
     let moved = h.host.ime_state().cursor_rect;
     assert!(moved.x < end.x);
     let t = h.tick();
@@ -4179,7 +4393,7 @@ fn command_search_ime_owns_composition_and_first_escape_with_accessibility_inact
     let at_start = h.host.build_scene(h.viewport, 1.0, Some(true), t + 1).scene;
     assert!((cursor_x(&at_start) - start.cursor_rect.x).abs() < 1.0);
     let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
-    h.sync(escape.actions());
+    h.sync(escape.into_ui_actions());
     assert!(h.snap.command_search.is_none() && !h.host.ime_state().enabled);
 }
 
@@ -4190,7 +4404,7 @@ fn windows_uia_command_search_and_canvas_bar_end_to_end() {
 
     let open_search = h.key(b'k' as u32, "", ctrl);
     assert!(open_search.consumed);
-    h.sync(open_search.actions());
+    h.sync(open_search.into_ui_actions());
     assert!(h.snap.command_search.is_some());
 
     let search_tree = h.tree();
@@ -4208,7 +4422,7 @@ fn windows_uia_command_search_and_canvas_bar_end_to_end() {
     let (res0_id, res0) = filtered_tree.invocable("command-result-0");
     assert_eq!(res0.label(), Some("Zoom in"));
     assert_ne!(res0_id, retired);
-    assert!(h.click(retired).actions().is_empty());
+    assert!(h.click(retired).ui_actions().next().is_none());
     assert!(!res0.is_disabled());
 
     h.click_sync(res0_id);
@@ -4222,7 +4436,7 @@ fn windows_uia_command_search_and_canvas_bar_end_to_end() {
 
     let open_again = h.key(b'k' as u32, "", ctrl);
     assert!(open_again.consumed);
-    h.sync(open_again.actions());
+    h.sync(open_again.into_ui_actions());
     assert!(h.snap.command_search.is_some());
     h.set_val_sync(
         crate::a11y::COMMAND_SEARCH_NODE_ID,
@@ -4233,8 +4447,8 @@ fn windows_uia_command_search_and_canvas_bar_end_to_end() {
     assert_eq!(tr_res0.label(), Some("Transform Selection Outline"));
     assert!(!tr_res0.is_disabled());
 
-    let enter_out = h.key(crate::text_edit::KEYSYM_RETURN, "\r", KeyModifiers::default());
-    h.sync(enter_out.actions());
+    let enter_out = h.key(ctk::text_edit::KEYSYM_RETURN, "\r", KeyModifiers::default());
+    h.sync(enter_out.into_ui_actions());
     assert!(h.snap.command_search.is_none());
     assert!(h.snap.canvas_bar.is_some());
 
@@ -4272,7 +4486,7 @@ fn curves_plot_exposes_a11y_node_and_dispatches_touch_drag() {
         (ContactPhase::Up, [cx, cy - 20.0]),
     ] {
         let out = h.touch(1, phase, pos);
-        assert!(out.actions().iter().any(|a| matches!(a, UiAction::CurveEditor { .. })));
+        assert!(out.ui_actions().any(|a| matches!(a, UiAction::CurveEditor { .. })));
     }
 }
 
@@ -4313,18 +4527,18 @@ fn multi_tab_header_click_selects_inactive_drawing_tab() {
     let pt = rect_center(non_empty_bounds(tree.req("drawing-tab-tab-2").1));
 
     let down = h.pointer(ContactPhase::Down, pt);
-    assert!(down.consumed && down.select_drawing_tab().is_none());
+    assert!(down.consumed && down.ops.iter().all(|op| !matches!(op, AppOutputOp::Action(SessionCommand::SelectDrawingTab(_)))));
     let up = h.pointer(ContactPhase::Up, pt);
-    assert!(up.consumed && up.select_drawing_tab() == Some("tab-2"));
+    assert!(up.consumed && matches!(up.ops.as_slice(), [AppOutputOp::Action(SessionCommand::SelectDrawingTab(id))] if id == "tab-2"));
 
     let _ = h.pointer(ContactPhase::Down, pt);
     let outside = h.pointer(ContactPhase::Up, [h.viewport[0] * 0.5, h.viewport[1] * 0.5]);
-    assert_eq!(outside.select_drawing_tab(), None);
+    assert!(outside.ops.iter().all(|op| !matches!(op, AppOutputOp::Action(SessionCommand::SelectDrawingTab(_)))));
 
     let touch_down = h.touch(1, ContactPhase::Down, pt);
-    assert!(touch_down.consumed && touch_down.select_drawing_tab().is_none());
+    assert!(touch_down.consumed && touch_down.ops.iter().all(|op| !matches!(op, AppOutputOp::Action(SessionCommand::SelectDrawingTab(_)))));
     let touch_up = h.touch(1, ContactPhase::Up, pt);
-    assert!(touch_up.consumed && touch_up.select_drawing_tab() == Some("tab-2"));
+    assert!(touch_up.consumed && matches!(touch_up.ops.as_slice(), [AppOutputOp::Action(SessionCommand::SelectDrawingTab(id))] if id == "tab-2"));
 }
 
 #[test]
@@ -4346,8 +4560,8 @@ fn workspace_switcher_header_buttons_expose_toggled_state_and_switch() {
     assert_eq!(paint_node.toggled(), Some(accesskit::Toggled::False));
     let pt = rect_center(non_empty_bounds(paint_node));
 
-    let is_paint_switch = |actions: &[UiAction]| {
-        actions.iter().any(|a| {
+    let is_paint_switch = |out: crate::UiEventOutcome| {
+        out.ui_actions().any(|a| {
             matches!(
                 a,
                 UiAction::WorkspaceManager { command: layer_ui::WorkspaceCommand::Switch { id } }
@@ -4357,17 +4571,17 @@ fn workspace_switcher_header_buttons_expose_toggled_state_and_switch() {
     };
 
     let down = h.pointer(ContactPhase::Down, pt);
-    assert!(down.consumed && down.actions().is_empty());
-    assert!(is_paint_switch(&h.pointer(ContactPhase::Up, pt).actions()));
+    assert!(down.consumed && down.ui_actions().next().is_none());
+    assert!(is_paint_switch(h.pointer(ContactPhase::Up, pt)));
 
     let _ = h.pointer(ContactPhase::Down, pt);
-    assert!(h.pointer(ContactPhase::Cancel, pt).actions().is_empty());
+    assert!(h.pointer(ContactPhase::Cancel, pt).ui_actions().next().is_none());
 
     let touch_down = h.touch(1, ContactPhase::Down, pt);
-    assert!(touch_down.consumed && touch_down.actions().is_empty());
-    assert!(is_paint_switch(&h.touch(1, ContactPhase::Up, pt).actions()));
+    assert!(touch_down.consumed && touch_down.ui_actions().next().is_none());
+    assert!(is_paint_switch(h.touch(1, ContactPhase::Up, pt)));
 
-    assert!(is_paint_switch(&h.click(paint_id).actions()));
+    assert!(is_paint_switch(h.click(paint_id)));
 }
 
 #[test]
@@ -4535,222 +4749,12 @@ fn unrelated_layout_tab_switch_does_not_rebuild_untouched_panel_groups() {
     assert_eq!(revs1[&untouched_id], revs0[&untouched_id], "untouched group {untouched_id} rebuilt on unrelated tab switch");
 }
 
-fn is_policy_const_line(trimmed: &str) -> bool {
-    let rest = trimmed
-        .strip_prefix("pub(crate) ")
-        .or_else(|| trimmed.strip_prefix("pub(super) "))
-        .or_else(|| trimmed.strip_prefix("pub "))
-        .unwrap_or(trimmed);
-    rest.starts_with("const POLICY_")
-}
-
-fn disallowed_float_literals(line: &str) -> Vec<String> {
-    const ALLOW: [&str; 4] = ["0.0", "0.5", "1.0", "2.0"];
-    let trimmed = line.trim();
-    if is_policy_const_line(trimmed) {
-        return Vec::new();
-    }
-    let b = line.as_bytes();
-    let (mut i, mut out) = (0usize, Vec::new());
-    while i < b.len() {
-        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
-            break;
-        }
-        if b[i] == b'"' {
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if b[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if b[i].is_ascii_digit() {
-            let preceded = i > 0
-                && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'.');
-            let start = i;
-            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
-                i += 1;
-            }
-            if preceded {
-                continue;
-            }
-            let mut is_float = false;
-            if i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
-                is_float = true;
-                i += 1;
-                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
-                    i += 1;
-                }
-            }
-            if i < b.len() && matches!(b[i], b'e' | b'E') {
-                let mut j = i + 1;
-                if j < b.len() && matches!(b[j], b'+' | b'-') {
-                    j += 1;
-                }
-                if j < b.len() && b[j].is_ascii_digit() {
-                    is_float = true;
-                    i = j;
-                    while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
-                        i += 1;
-                    }
-                }
-            }
-            if is_float {
-                let raw = &line[start..i];
-                let norm: String = raw.chars().filter(|&c| c != '_').collect();
-                if !ALLOW.contains(&norm.as_str()) {
-                    out.push(norm);
-                }
-                for suffix in ["_f32", "f32", "_f64", "f64"] {
-                    if line[i..].starts_with(suffix) {
-                        i += suffix.len();
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        i += 1;
-    }
-    out
-}
+#[path = "../../../tools/validation/ui_boundary.rs"]
+mod ui_boundary;
 
 #[test]
 fn layer_ui_app_boundary_scan_forbids_raw_style_and_draw_cmds() {
-    assert_eq!(
-        disallowed_float_literals("let x = 12.0 + 0.56 - 4.0_f32 + 1e-4;"),
-        vec!["12.0", "0.56", "4.0", "1e-4"],
-    );
-    assert!(disallowed_float_literals("let x = (a * 0.5 + 1.0 - 2.0).max(0.0);").is_empty());
-    assert!(disallowed_float_literals("let s = \"12.0\"; let t = pair.0 + row2_y;").is_empty());
-    assert!(disallowed_float_literals("const POLICY_SLOP: f32 = 16.0;").is_empty());
-    assert_eq!(disallowed_float_literals("const ROW_HEIGHT: f32 = 24.0;"), vec!["24.0"]);
-
-    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut stack = vec![src_dir];
-    let mut files = Vec::new();
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs")
-                && path.file_name().is_some_and(|n| n != "tests.rs")
-            {
-                files.push(path);
-            }
-        }
-    }
-    assert!(files.len() >= 20, "expected full layer-ui-app source tree");
-    let forbidden = [
-        "DrawCmd::",
-        ".with_alpha(",
-        "CustomRenderNode",
-        "CapyTokens",
-        "PanelView",
-        "SubtreePaint",
-        "push_scrolled_action_hit",
-        "@fragment",
-        "@vertex",
-        "fn fs_main",
-        "HitTarget",
-        "EventResponse",
-        "AppMsg",
-        "SetInlineRename",
-        "CommitInlineRename",
-        "drawer_key(",
-    ];
-    let mut violations = Vec::new();
-    for path in &files {
-        let rel = path.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap();
-        let text = std::fs::read_to_string(path).unwrap();
-        let mut in_cfg_test_mod = false;
-        let mut brace_depth = 0usize;
-        let mut in_merge_outcome = false;
-        let mut merge_depth = 0usize;
-        for (idx, line) in text.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed == "#[cfg(test)]" {
-                let next = text.lines().nth(idx + 1).map(str::trim).unwrap_or("");
-                if next.starts_with("mod ") && next.contains('{') {
-                    in_cfg_test_mod = true;
-                    brace_depth = 0;
-                    continue;
-                }
-            }
-            if in_cfg_test_mod {
-                brace_depth += line.bytes().filter(|&b| b == b'{').count();
-                brace_depth = brace_depth.saturating_sub(line.bytes().filter(|&b| b == b'}').count());
-                if brace_depth == 0 && line.contains('}') {
-                    in_cfg_test_mod = false;
-                }
-                continue;
-            }
-            if trimmed.starts_with("fn merge_outcome") {
-                in_merge_outcome = true;
-                merge_depth = 0;
-            }
-            if in_merge_outcome {
-                merge_depth += line.bytes().filter(|&b| b == b'{').count();
-                merge_depth = merge_depth.saturating_sub(line.bytes().filter(|&b| b == b'}').count());
-                if trimmed.starts_with("_ =>") {
-                    violations.push(format!(
-                        "{}:{}: wildcard `_ =>` forbidden in app intent handler",
-                        rel.display(),
-                        idx + 1,
-                    ));
-                }
-                if merge_depth == 0 && line.contains('}') {
-                    in_merge_outcome = false;
-                }
-            }
-            for pat in forbidden {
-                if trimmed.contains(pat) {
-                    violations.push(format!("{}:{}: forbidden `{pat}`", rel.display(), idx + 1));
-                }
-            }
-            if let Some(pos) = trimmed.find(".unwrap_or(\"") {
-                let rest = &trimmed[pos + 12..];
-                if let Some(end) = rest.find('"') {
-                    let lit = &rest[..end];
-                    if lit.chars().any(|c| c.is_ascii_alphabetic()) {
-                        violations.push(format!(
-                            "{}:{}: English fallback literal `{lit}`",
-                            rel.display(),
-                            idx + 1
-                        ));
-                    }
-                }
-            }
-            if trimmed.contains("[0.0, 0.0, 0.0,") || trimmed.contains("[1.0, 1.0, 1.0,") {
-                violations.push(format!(
-                    "{}:{}: raw RGBA float literal",
-                    rel.display(),
-                    idx + 1
-                ));
-            }
-            for lit in disallowed_float_literals(line) {
-                violations.push(format!(
-                    "{}:{}: disallowed float literal `{lit}` \
-                     (use layer_ui_kit::metrics or `const POLICY_*`)",
-                    rel.display(),
-                    idx + 1,
-                ));
-            }
-        }
-    }
-    assert!(
-        violations.is_empty(),
-        "layer-ui-app boundary violations:\n{}",
-        violations.join("\n")
-    );
+    ui_boundary::scan();
 }
 
 #[test]
@@ -4984,19 +4988,19 @@ fn zen_button_activates_on_release_inside_and_cancels_outside_and_respects_circl
 
     let corner_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, corner, viewport, 1_000_000);
     let corner_up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, corner, viewport, 2_000_000);
-    assert!(!corner_down.actions().iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
-    assert!(!corner_up.actions().iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
+    assert!(!corner_down.ui_actions().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
+    assert!(!corner_up.ui_actions().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
 
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, viewport, 3_000_000);
     assert!(down.consumed);
-    assert!(down.actions().is_empty());
+    assert!(down.ui_actions().next().is_none());
     let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [800.0, 500.0], viewport, 4_000_000);
     let up_out = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [800.0, 500.0], viewport, 5_000_000);
-    assert!(up_out.actions().is_empty());
+    assert!(up_out.ui_actions().next().is_none());
 
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, viewport, 6_000_000);
     let up_in = host.pointer_event(ContactPhase::Up, PointerButton::Primary, center, viewport, 7_000_000);
-    assert!(up_in.actions().iter().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
+    assert!(up_in.ui_actions().any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode })));
 }
 
 #[test]
@@ -5009,9 +5013,9 @@ fn tooltip_waits_500ms_and_toolbar_tile_shows_localized_title_not_debug_format()
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
 
     let tile_rect = host
-        .hits()
+        .latest_layout().hits
         .iter()
-        .find_map(|(rect, hit)| match host.parts().panel(*hit) {
+        .find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
             Some((_, PanelPart::ToolbarTile { .. })) => Some(*rect),
             _ => None,
         })
@@ -5049,9 +5053,9 @@ fn mouse_drag_does_not_drag_scroll_layers_while_pen_and_scrollbar_do() {
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
 
     let row_rect = host
-        .hits()
+        .latest_layout().hits
         .iter()
-        .find_map(|(rect, hit)| match host.parts().panel(*hit) {
+        .find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
             Some((_, PanelPart::LayerRow { .. })) => Some(*rect),
             _ => None,
         })
@@ -5060,23 +5064,23 @@ fn mouse_drag_does_not_drag_scroll_layers_while_pen_and_scrollbar_do() {
 
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, viewport, 1_000_000);
     let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [start[0], start[1] - 30.0], viewport, 2_000_000);
-    assert_eq!(host.scroll_offset(crate::scroll_keys::LAYERS), 0.0);
+    assert_eq!(host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS), 0.0);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [start[0], start[1] - 30.0], viewport, 3_000_000);
-    assert_eq!(host.scroll_offset(crate::scroll_keys::LAYERS), 0.0);
+    assert_eq!(host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS), 0.0);
 
     let _ = host.pen_event_with_tool(42, ContactPhase::Down, start, viewport, 500_000_000);
     let _ = host.pen_event_with_tool(42, ContactPhase::Move, [start[0], start[1] - 30.0], viewport, 501_000_000);
-    assert!(host.scroll_offset(crate::scroll_keys::LAYERS) > 0.0);
+    assert!(host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS) > 0.0);
     let _ = host.pen_event_with_tool(42, ContactPhase::Up, [start[0], start[1] - 30.0], viewport, 502_000_000);
-    assert!(host.scroll_offset(crate::scroll_keys::LAYERS) > 0.0);
+    assert!(host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS) > 0.0);
 
-    let _ = host.sync_scroll_offset(crate::scroll_keys::LAYERS, 0.0);
+    let _ = host.sync_scroll_offset(crate::panel_ctx::scroll_keys::LAYERS, 0.0);
     let _ = host.build_scene(viewport, 1.0, Some(true), 520_000_000);
     let bar_rect = host
-        .hits()
+        .latest_layout().hits
         .iter()
-        .find_map(|(rect, hit)| match host.parts().panel(*hit) {
-            Some((_, PanelPart::Scrollbar { key, .. })) if key == crate::scroll_keys::LAYERS => Some(*rect),
+        .find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::Scrollbar { key, .. })) if key == crate::panel_ctx::scroll_keys::LAYERS => Some(*rect),
             _ => None,
         })
         .expect("mouse scrollbar hit on layers list");
@@ -5097,7 +5101,7 @@ fn mouse_drag_does_not_drag_scroll_layers_while_pen_and_scrollbar_do() {
         viewport,
         23_000_000,
     );
-    assert!(host.scroll_offset(crate::scroll_keys::LAYERS) > 0.0);
+    assert!(host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS) > 0.0);
 }
 
 #[test]
@@ -5147,7 +5151,7 @@ fn layers_blend_selector_end_to_end_mouse_pen_keyboard_a11y_escape_and_stale_lay
     assert!(esc.consumed && esc.popup_changed);
     assert!(host.active_menu_popup().is_none());
     assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
-    assert!(esc.actions().is_empty(), "Escape on blend menu must not emit a restore write");
+    assert!(esc.ui_actions().next().is_none(), "Escape on blend menu must not emit a restore write");
 
     let space_key = KeyPress {
         keysym: ctk::text_edit::KEYSYM_SPACE,
@@ -5167,7 +5171,7 @@ fn layers_blend_selector_end_to_end_mouse_pen_keyboard_a11y_escape_and_stale_lay
     let commit = host.key_event(&enter_key, 6_000_000);
     assert!(commit.consumed && commit.popup_changed);
     assert!(host.active_menu_popup().is_none());
-    assert!(!commit.actions().is_empty());
+    assert!(commit.ui_actions().next().is_some());
 
     let a11y_open = host.apply_accessibility_action(
         accesskit::ActionRequest {
@@ -5213,7 +5217,7 @@ fn stationary_layer_name_double_click_updates_cursor_only_when_editor_is_present
         let mut seq = 2;
         for (phase, time) in [(ContactPhase::Down, 10_000_000), (ContactPhase::Up, 20_000_000)] {
             let out = host.pointer_event(phase, PointerButton::Primary, pt, viewport, time);
-            for action in out.actions() { session.dispatch(action).unwrap(); seq += 1; }
+            for action in out.into_ui_actions() { session.dispatch(action).unwrap(); seq += 1; }
             snap = snap_from(&mut session, Some(&snap), seq);
             host.update_snapshot(snap.clone(), time);
             let _ = host.build_scene(viewport, 1.0, Some(true), time);
@@ -5222,28 +5226,34 @@ fn stationary_layer_name_double_click_updates_cursor_only_when_editor_is_present
         }
         assert!(snap.document.layers.iter().any(|layer| layer.id == id && layer.selected));
         let second = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pt, viewport, 80_000_000);
-        assert!(second.actions().iter().any(|action| matches!(action,
+        assert!(second.ui_actions().any(|action| matches!(action,
             UiAction::Layer { action: LayerAction::BeginRename { id: target } } if *target == id)));
-        for action in second.actions() { session.dispatch(action).unwrap(); seq += 1; }
+        for action in second.into_ui_actions() { session.dispatch(action).unwrap(); seq += 1; }
         snap = snap_from(&mut session, Some(&snap), seq);
         host.update_snapshot(snap.clone(), 81_000_000);
         let _ = host.build_scene(viewport, 1.0, Some(true), 81_000_000);
-        assert!(host.target_rect(TargetQuery::LayerRenameInput).unwrap().contains(pt));
         frame += 1; host.record_submitted_scene(frame);
+        assert_eq!(host.target_rect(TargetQuery::LayerRenameInput), None);
+        assert_eq!(host.target_rect(TargetQuery::LayerRow(id)), Some(row));
         assert_eq!(host.desired_cursor(), CursorIcon::Default, "unpresented editor must not change cursor");
-        host.ack_scene_presented(frame); host.presented_hover(sample, 81_000_000);
+        host.ack_scene_presented(frame);
+        let editor = host.target_rect(TargetQuery::LayerRenameInput).unwrap();
+        assert!(editor.contains(pt));
+        host.presented_hover(sample, 81_000_000);
         assert_eq!(host.desired_cursor(), CursorIcon::Text, "no pointer motion after the editor replaces the row");
         let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pt, viewport, 82_000_000);
 
         let cancelled = host.key_event(&KeyPress {
             keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default(),
         }, 90_000_000);
-        for action in cancelled.actions() { session.dispatch(action).unwrap(); seq += 1; }
+        for action in cancelled.into_ui_actions() { session.dispatch(action).unwrap(); seq += 1; }
         snap = snap_from(&mut session, Some(&snap), seq);
         host.update_snapshot(snap, 91_000_000);
         let _ = host.build_scene(viewport, 1.0, Some(true), 91_000_000);
-        assert!(host.target_rect(TargetQuery::LayerRenameInput).is_none());
-        frame += 1; host.record_submitted_scene(frame); host.ack_scene_presented(frame);
+        frame += 1; host.record_submitted_scene(frame);
+        assert_eq!(host.target_rect(TargetQuery::LayerRenameInput), Some(editor));
+        host.ack_scene_presented(frame);
+        assert_eq!(host.target_rect(TargetQuery::LayerRenameInput), None);
         host.presented_hover(sample, 91_000_000);
         assert_eq!(host.desired_cursor(), CursorIcon::Default);
     }
@@ -5270,12 +5280,13 @@ fn stationary_tooltip_follows_only_presented_layout_without_rearming() {
     let (id, anchor) = (tip.id, tip.anchor_rect);
     host.build_scene([1605., 1000.], 1., Some(true), due + 1);
     host.record_submitted_scene(2);
-    let new_rect = host.target_rect(query).unwrap();
-    assert_ne!(rect, new_rect);
-    assert!(new_rect.contains(point));
+    assert_eq!(host.target_rect(query), Some(rect));
     host.presented_hover(sample, due + 2);
     assert_eq!(host.active_tooltip_popup().map(|tip| (tip.id, tip.anchor_rect)), Some((id, anchor)));
     host.ack_scene_presented(2);
+    let new_rect = host.target_rect(query).unwrap();
+    assert_ne!(rect, new_rect);
+    assert!(new_rect.contains(point));
     let updated = host.presented_hover(sample, due + 3);
     assert!(updated.popup_changed);
     assert_eq!(host.active_tooltip_popup().map(|tip| (tip.id, tip.anchor_rect)), Some((id, new_rect)));
@@ -5337,7 +5348,7 @@ fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_foc
         520_000_000,
     );
     assert!(!host.is_renaming_layer());
-    assert!(outside.actions().iter().any(|a| matches!(
+    assert!(outside.ui_actions().any(|a| matches!(
         a,
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "Sketch"
     )));
@@ -5487,7 +5498,7 @@ fn layer_row_long_press_secondary_click_and_hover_propagate_modality() {
 
     let lp_out = host.tick_timers(due);
     assert!(host.active_menu_popup().is_none());
-    let request = lp_out.actions().into_iter().find(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == layer_id)).expect("long-press row request");
+    let request = lp_out.into_ui_actions().find(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == layer_id)).expect("long-press row request");
     let seq = host.next_action_seq();
     let change = session.dispatch(request).unwrap();
     let snap = Arc::new(snap.publish_session(&mut session, change, seq));
@@ -5506,7 +5517,7 @@ fn layer_row_long_press_secondary_click_and_hover_propagate_modality() {
         now_ns: due + 20_000_000,
     });
     assert!(host.active_menu_popup().is_none());
-    let request = sec.actions().into_iter().find(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == layer_id)).expect("secondary-click row request");
+    let request = sec.into_ui_actions().find(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == layer_id)).expect("secondary-click row request");
     let seq = host.next_action_seq();
     let change = session.dispatch(request).unwrap();
     let snap = Arc::new(snap.publish_session(&mut session, change, seq));
@@ -5576,7 +5587,7 @@ fn blend_escape_preserves_external_edit_and_invalidates_on_editing_switch_or_dis
     );
     assert!(esc.consumed && esc.popup_changed);
     assert!(host.active_menu_popup().is_none());
-    assert!(esc.actions().is_empty(), "Escape must never overwrite external blend edit");
+    assert!(esc.ui_actions().next().is_none(), "Escape must never overwrite external blend edit");
     assert_eq!(
         session.state().layers.iter().find(|l| l.id == layer_a).unwrap().blend,
         multiply_val
@@ -5605,7 +5616,7 @@ fn blend_escape_preserves_external_edit_and_invalidates_on_editing_switch_or_dis
         },
         6_000_000,
     );
-    assert!(enter.actions().is_empty());
+    assert!(enter.ui_actions().next().is_none());
 
     let mut disabled_snap = (*snap_b).clone();
     let mut doc = (*disabled_snap.document).clone();
@@ -5622,7 +5633,7 @@ fn blend_escape_preserves_external_edit_and_invalidates_on_editing_switch_or_dis
         },
         8_000_000,
     );
-    assert!(host.active_menu_popup().is_none() && kb_disabled.actions().is_empty());
+    assert!(host.active_menu_popup().is_none() && kb_disabled.ui_actions().next().is_none());
     let at_disabled = host.apply_accessibility_action(
         accesskit::ActionRequest {
             action: accesskit::Action::Click,
@@ -5632,7 +5643,7 @@ fn blend_escape_preserves_external_edit_and_invalidates_on_editing_switch_or_dis
         },
         9_000_000,
     );
-    assert!(host.active_menu_popup().is_none() && at_disabled.actions().is_empty());
+    assert!(host.active_menu_popup().is_none() && at_disabled.ui_actions().next().is_none());
 }
 
 #[test]
@@ -5660,7 +5671,10 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
         modifiers: KeyModifiers::default(),
     };
     let _ = host.key_event(&tab_key, 2_000_000);
-    let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    let mut current = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    let close = host.target_rect(TargetQuery::WindowControl(ctk::WindowControlButton::Close)).expect("window close");
+    let close_center = ctk_scene::Rect::new(close.x + close.width * 0.5, close.y + close.height * 0.5, 0., 0.);
+    let mut saw_close_focus = false;
     let first = host.focused_a11y_node().expect("initial Tab selects a registered node");
     let mut seen = std::collections::HashSet::from([first]);
     let mut saw_header_exit = false;
@@ -5671,16 +5685,23 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
         let entries = host.focus_entries();
         let index = entries.iter().position(|entry| entry.node == prev).expect("focused node in traversal order");
         let expected = entries[(index + 1) % entries.len()].node;
+        if prev == crate::a11y::WINDOW_CLOSE_NODE_ID {
+            saw_close_focus = true;
+            assert!(find_focus_ring_around(&current.scene, close_center).is_some(), "keyboard-focused window close must paint a visible ring");
+        }
         let prev_owner = host.focused_render_owner();
         let prev_header_rev = host.header_revision();
         let prev_group_rev = host.group_revision(layers_group).unwrap();
         let out = host.key_event(&tab_key, time);
         assert!(out.consumed && out.needs_rebuild);
-        let _ = host.build_scene(viewport, 1.0, Some(true), time);
+        current = host.build_scene(viewport, 1.0, Some(true), time);
+        if prev == crate::a11y::WINDOW_CLOSE_NODE_ID {
+            assert!(find_focus_ring_around(&current.scene, close_center).is_none(), "departed window focus must retire its ring");
+        }
         time += 1;
         let next = host.focused_a11y_node().expect("Tab selects a registered node");
         assert_eq!(next, expected, "Tab must follow the declared focus order");
-        if prev_owner == Some(crate::ComponentKey::Header)
+        if prev_owner == Some(crate::hit::ComponentKey::Header)
             && host.focused_render_owner() != prev_owner
         {
             saw_header_exit = true;
@@ -5689,7 +5710,7 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
         }
         if next == crate::a11y::LAYER_BLEND_NODE_ID {
             saw_layers_tab = true;
-            assert_eq!(host.focused_render_owner(), Some(crate::ComponentKey::Group(layers_group)));
+            assert_eq!(host.focused_render_owner(), Some(crate::hit::ComponentKey::Group(layers_group)));
             assert!(host.group_revision(layers_group).unwrap() > prev_group_rev,
                 "new painted owner must invalidate on Tab with AT off");
             break;
@@ -5698,6 +5719,7 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
     }
     assert!(saw_layers_tab, "Tab must reach LAYER_BLEND_NODE_ID before repeating a node with AT off");
     assert!(saw_header_exit, "Tab must leave and invalidate the painted header on its way to Layers");
+    assert!(saw_close_focus, "Tab must reach the actual mounted window close control");
 
     let row_r = host.target_rect(TargetQuery::LayerRow(layer_id)).expect("layer row");
     let row_pt = [row_r.x + row_r.width * 0.5, row_r.y + row_r.height * 0.5];
@@ -5719,7 +5741,7 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
     );
     assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
     assert!(!host.is_renaming_layer(), "AT Focus away must commit and end inline rename");
-    assert!(at_focus.actions().iter().any(|a| matches!(
+    assert!(at_focus.ui_actions().any(|a| matches!(
         a,
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "Ink"
     )));
@@ -5732,12 +5754,12 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
         },
         63_000_000,
     );
-    assert!(!post_key.consumed && post_key.actions().is_empty());
+    assert!(!post_key.consumed && post_key.ui_actions().next().is_none());
     let post_ime = host.ime_event(
         &ctk::ImeEvent { commit: Some("EXTRA".into()), ..Default::default() },
         64_000_000,
     );
-    assert!(!post_ime.consumed && post_ime.actions().is_empty());
+    assert!(!post_ime.consumed && post_ime.ui_actions().next().is_none());
     let _ = host.build_scene(viewport, 1.0, Some(true), 65_000_000);
 
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, row_pt, viewport, 500_000_000);
@@ -5790,29 +5812,12 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
         assert_ne!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
     }
 
-    let mut open_then_close = ctk::WindowOutcome::default();
-    open_then_close.ops.push(ctk::UpdateOp::Intent(crate::AppIntent::OpenAppMenu {
-        menu: layer_ui::ApplicationMenu::File,
-        anchor: ctk_scene::Rect::new(10.0, 10.0, 50.0, 24.0),
-        opener: None,
-    }));
-    open_then_close
-        .ops
-        .push(ctk::UpdateOp::Intent(crate::AppIntent::CloseActivePopup));
-    let _ = host.drain_window_outcome_for_test(open_then_close, 700_000_000);
-    assert!(host.active_menu_popup().is_none(), "open followed by close must finish closed");
-
-    let mut close_then_open = ctk::WindowOutcome::default();
-    close_then_open
-        .ops
-        .push(ctk::UpdateOp::Intent(crate::AppIntent::CloseActivePopup));
-    close_then_open.ops.push(ctk::UpdateOp::Intent(crate::AppIntent::OpenAppMenu {
-        menu: layer_ui::ApplicationMenu::File,
-        anchor: ctk_scene::Rect::new(10.0, 10.0, 50.0, 24.0),
-        opener: None,
-    }));
-    let _ = host.drain_window_outcome_for_test(close_then_open, 705_000_000);
-    assert!(host.active_menu_popup().is_some(), "close followed by open must finish open");
+    let file_anchor = host.target_rect(TargetQuery::Menu(layer_ui::ApplicationMenu::File)).unwrap();
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, file_anchor, 700_000_000));
+    assert!(host.key_event(&esc_key, 701_000_000).popup_changed);
+    assert!(host.active_menu_popup().is_none());
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, file_anchor, 705_000_000));
+    assert!(host.active_menu_popup().is_some());
 }
 
 #[test]
@@ -5862,9 +5867,8 @@ fn touch_scroll_drag_and_fling_keep_compositor_direct_without_per_move_rebuilds(
     let up = host.touch_event(1, ContactPhase::Up, [lx, start_y - total_dy], viewport, up_t);
     assert!(up.consumed);
     let fling = up
-        .effects()
-        .into_iter()
-        .find_map(|e| match e { Effect::StartFling(f) => Some(f), _ => None })
+        .ops.into_iter()
+        .find_map(|op| match op { AppOutputOp::Effect(Effect::StartFling(f)) => Some(f), _ => None })
         .expect("touch swipe must start compositor fling");
     let _ = host.build_scene(viewport, 1.0, Some(true), up_t);
 
@@ -5898,14 +5902,14 @@ fn slider_move_without_value_change_triggers_zero_rebuilds() {
         host.pointer_event(ContactPhase::Move, PointerButton::Primary, mid, viewport, 14_000_000);
     assert!(noop_move.consumed);
     assert!(!noop_move.needs_rebuild, "duplicate slider move at same position must not rebuild");
-    assert!(noop_move.actions().is_empty());
+    assert!(noop_move.ui_actions().next().is_none());
 
     let shifted = [slider.x + slider.width * 0.25, slider.y + slider.height * 0.5];
     let moved = host.pointer_event(ContactPhase::Move, PointerButton::Primary, shifted, viewport, 18_000_000);
-    assert!(moved.consumed && moved.needs_rebuild && !moved.actions().is_empty());
+    assert!(moved.consumed && moved.needs_rebuild && moved.ui_actions().next().is_some());
 
     let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, shifted, viewport, 22_000_000);
-    assert!(up.consumed && up.needs_rebuild && !up.actions().is_empty());
+    assert!(up.consumed && up.needs_rebuild && up.ui_actions().next().is_some());
 }
 
 #[test]
@@ -6044,7 +6048,7 @@ fn steady_popup_hover_keeps_constant_part_table_and_zero_redraws_after_transitio
     assert!(open.popup_changed);
     let menu = host.active_menu_popup().expect("blend menu open").clone();
     assert!(menu.items.len() > 1);
-    assert_eq!(host.parts().popups_len(), 0);
+    assert_eq!(host.popups_len(), 0);
 
     let item = menu.items.iter().find(|it| it.is_interactive()).expect("interactive menu item");
     let pt = [item.rect.x + item.rect.width * 0.5, item.rect.y + item.rect.height * 0.5];
@@ -6059,7 +6063,7 @@ fn steady_popup_hover_keeps_constant_part_table_and_zero_redraws_after_transitio
     }
     assert_eq!(changes, 0, "steady hover over same popup item must not request redraws");
     assert_eq!(
-        host.parts().popups_len(),
+        host.popups_len(),
         0,
         "steady popup hover must not grow popup part table"
     );
@@ -6098,11 +6102,11 @@ fn two_simultaneous_panel_placements_keep_distinct_mounts_tables_and_scroll_stat
     let _ = host.build_scene(viewport, 1.0, Some(true), 500_000_000);
 
     let layer_scrolls: Vec<_> = host
-        .hits()
+        .latest_layout().hits
         .iter_entries()
-        .filter_map(|(&rect, _, &owner, &hit)| match (owner, host.parts().panel(hit)) {
+        .filter_map(|(&rect, _, &owner, &hit)| match (owner, host.latest_layout().parts.panel(hit)) {
             (
-                crate::ComponentKey::Panel(slot, Panel::Layers),
+                crate::hit::ComponentKey::Panel(slot, Panel::Layers),
                 Some((Panel::Layers, crate::panels::PanelPart::ScrollArea { key, max_scroll_y, .. })),
             ) if max_scroll_y > ctk::MIN_SCROLLABLE_EXTENT => Some((slot, hit.mount, key, rect)),
             _ => None,
@@ -6179,7 +6183,7 @@ fn mounted_numeric_ime_follows_focus_between_dock_and_drawer_with_retained_scene
     assert_ne!(second.cursor_rect, first.cursor_rect);
     assert!(host.ime_event(&ImeEvent { commit: Some("38".into()), ..Default::default() }, 580_000_000).consumed);
     let committed = host.key_event(&enter, 590_000_000);
-    assert!(committed.actions().iter().any(|a| matches!(a,
+    assert!(committed.ui_actions().any(|a| matches!(a,
         UiAction::SetToolSetting { id, value } if id == "size" && *value == 38.0)));
     assert!(!host.ime_state().enabled);
 }
@@ -6229,8 +6233,8 @@ fn tab_switch_within_group_unmounts_hidden_panel_and_retires_focus_popup_and_a11
     assert!(host.active_menu_popup().is_none(), "unmounting Layers tab must close its blend popup");
     assert_ne!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
     assert!(
-        !host.hits().iter_entries().any(|(_, _, owner, _)| {
-            matches!(owner, crate::ComponentKey::Panel(_, Panel::Layers))
+        !host.latest_layout().hits.iter_entries().any(|(_, _, owner, _)| {
+            matches!(owner, crate::hit::ComponentKey::Panel(_, Panel::Layers))
         }),
         "hidden Layers tab must be unmounted from scene hits"
     );
@@ -6243,7 +6247,7 @@ fn tab_switch_within_group_unmounts_hidden_panel_and_retires_focus_popup_and_a11
         },
         30_000_000,
     );
-    assert!(stale_click.actions().is_empty(), "stale AT action on unmounted tab must be rejected");
+    assert!(stale_click.ui_actions().next().is_none(), "stale AT action on unmounted tab must be rejected");
 }
 
 #[test]
@@ -6285,23 +6289,23 @@ fn stale_layer_a11y_visibility_node_tracks_stable_layer_id_across_reorder_and_re
     };
     let before_rebuild = host.apply_accessibility_action(req.clone(), 11_000_000);
     assert!(
-        before_rebuild.actions().iter().any(|a| matches!(
+        before_rebuild.ui_actions().any(|a| matches!(
             a, UiAction::Layer { action: LayerAction::Visibility { id, value } }
             if *id == target_layer && *value == !target_visible
         )),
         "stale node before rebuild must still target stable layer_id {target_layer}, got {:?}",
-        before_rebuild.actions()
+        before_rebuild.ops
     );
 
     let _ = host.build_scene(viewport, 1.0, Some(true), 12_000_000);
     let after_rebuild = host.apply_accessibility_action(req.clone(), 13_000_000);
     assert!(
-        after_rebuild.actions().iter().any(|a| matches!(
+        after_rebuild.ui_actions().any(|a| matches!(
             a, UiAction::Layer { action: LayerAction::Visibility { id, value } }
             if *id == target_layer && *value == !target_visible
         )),
         "rebuilt tree must preserve stable node ID for layer {target_layer}, got {:?}",
-        after_rebuild.actions()
+        after_rebuild.ops
     );
 
     let _ = session.dispatch(UiAction::Layer { action: LayerAction::Select { id: target_layer, mask: false } });
@@ -6310,14 +6314,14 @@ fn stale_layer_a11y_visibility_node_tracks_stable_layer_id_across_reorder_and_re
     assert!(!snap2.document.layers.iter().any(|l| l.id == target_layer));
     host.update_snapshot(snap2, 20_000_000);
     let deleted_click = host.apply_accessibility_action(req, 21_000_000);
-    assert!(deleted_click.actions().is_empty(), "deleted layer AT node must reject click");
+    assert!(deleted_click.ui_actions().next().is_none(), "deleted layer AT node must reject click");
 }
 
 #[test]
 fn equal_action_parts_never_collide_and_action_change_preserves_control_identity() {
     use crate::panels::{PanelPart, PanelPartKey};
     let mut reg = ctk::MountRegistry::new();
-    let mount = reg.mount(&crate::ComponentKey::Panel(crate::hit::PanelSlot::Group(1), Panel::Properties));
+    let mount = reg.mount(&crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::Group(1), Panel::Properties));
     let mut table: ctk::PartTable<PanelPart, PanelPartKey> = ctk::PartTable::new();
     let act = UiAction::Invoke { command: layer_ui::CommandId::Undo };
     let p1 = PanelPart::Action { key: 101, action: act.clone() };
@@ -6333,7 +6337,6 @@ fn equal_action_parts_never_collide_and_action_change_preserves_control_identity
         action: UiAction::Invoke { command: layer_ui::CommandId::Redo },
     };
     assert_eq!(p1.key(), p1_updated.key(), "updating action payload must preserve control key");
-    assert_eq!(p1.part_key(), p1_updated.part_key());
     let h1_after = table.register_keyed(mount, p1_updated.key(), p1_updated.clone());
     assert_eq!(h1_after, h1, "re-registering same key must keep identical LocalHit");
     assert_eq!(table.resolve_hit(h1), Some(&p1_updated));
@@ -6576,49 +6579,49 @@ fn opacity_slider_drag_shares_unchanged_mount_parts_and_skips_a11y_bindings_when
     host.record_submitted_scene(1);
     host.ack_scene_presented(1);
 
-    let header_ptr0 = host.mount_parts_ptr(&crate::ComponentKey::Header).expect("header parts");
-    let ws_ptr0 = host.mount_parts_ptr(&crate::ComponentKey::Workspace).expect("workspace parts");
-    let layers_key = crate::ComponentKey::Panel(crate::hit::PanelSlot::Group(layers_group), Panel::Layers);
+    let header_ptr0 = host.mount_parts_ptr(&crate::hit::ComponentKey::Header).expect("header parts");
+    let ws_ptr0 = host.mount_parts_ptr(&crate::hit::ComponentKey::Workspace).expect("workspace parts");
+    let layers_key = crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::Group(layers_group), Panel::Layers);
     assert_eq!(host.a11y_bindings_len(&layers_key), 0);
 
-    let slider = host.hits().iter().find_map(|(rect, hit)| {
-        matches!(host.parts().panel(*hit), Some((Panel::Layers, PanelPart::Slider { id: crate::SliderId::LayerOpacity(_), .. }))).then_some(*rect)
+    let slider = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+        matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Layers, PanelPart::Slider { id: crate::SliderId::LayerOpacity(_), .. }))).then_some(*rect)
     }).expect("mounted Layers opacity slider");
     let p0 = [slider.x + slider.width * 0.85, slider.y + slider.height * 0.5];
     let p1 = [slider.x + slider.width * 0.35, slider.y + slider.height * 0.5];
-    let (_, owner, _, _) = host.hits().hit_test_owned(p0).expect("actual Layers opacity hit");
+    let (_, owner, _, _) = host.latest_layout().hits.hit_test_owned(p0).expect("actual Layers opacity hit");
     assert_eq!(owner, layers_key);
     let pointer = |phase, pos, now_ns| ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, viewport, now_ns);
     let down = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Down, p0, 10_000_000), 1);
     assert!(down.needs_rebuild && host.has_pointer_capture(), "real opacity slider contact");
     let movement = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Move, p1, 20_000_000), 1);
-    assert!(movement.needs_rebuild && !movement.actions().is_empty(), "slider motion must change its value");
+    assert!(movement.needs_rebuild && movement.ui_actions().next().is_some(), "slider motion must change its value");
     let _ = host.build_scene(viewport, 1.0, Some(true), 20_000_000);
     host.record_submitted_scene(2);
 
-    assert_eq!(host.mount_parts_ptr(&crate::ComponentKey::Header), Some(header_ptr0));
-    assert_eq!(host.mount_parts_ptr(&crate::ComponentKey::Workspace), Some(ws_ptr0));
+    assert_eq!(host.mount_parts_ptr(&crate::hit::ComponentKey::Header), Some(header_ptr0));
+    assert_eq!(host.mount_parts_ptr(&crate::hit::ComponentKey::Workspace), Some(ws_ptr0));
     assert_eq!(host.a11y_bindings_len(&layers_key), 0);
 
     host.ack_scene_presented(2);
     assert!(host.submitted_inputs_len() <= 2);
 
-    let receipt = host.hits().iter().find_map(|(_, hit)| {
-        matches!(host.parts().panel(*hit), Some((Panel::Layers, PanelPart::Slider { id: crate::SliderId::LayerOpacity(_), .. }))).then_some(*hit)
+    let receipt = host.latest_layout().hits.iter().find_map(|(_, hit)| {
+        matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Layers, PanelPart::Slider { id: crate::SliderId::LayerOpacity(_), .. }))).then_some(*hit)
     }).expect("presented slider receipt");
-    let presented = host.parts().clone();
+    let presented = host.latest_layout().parts.clone();
     assert_eq!(presented.a11y_len(receipt.mount), 0);
     assert!(host.set_accessibility_active(true));
     let _ = host.build_scene(viewport, 1.0, Some(true), 30_000_000);
     assert!(host.a11y_bindings_len(&layers_key) > 0);
     assert_eq!(presented.a11y_len(receipt.mount), 0);
     assert!(presented.panel(receipt).is_some(), "previously presented contact retains its canonical part table");
-    let with_at = host.parts().clone();
+    let with_at = host.latest_layout().parts.clone();
     assert!(with_at.a11y_len(receipt.mount) > 0);
     assert!(!host.set_accessibility_active(false), "AT deactivation alone does not force a repaint");
     let revision = host.group_revision(layers_group).unwrap();
     let motion = host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Move, p0, 31_000_000), 2);
-    assert!(motion.consumed && motion.needs_rebuild && !motion.actions().is_empty(), "previously presented contact still drives the live slider: {:?}", motion.actions());
+    assert!(motion.consumed && motion.needs_rebuild && motion.ui_actions().next().is_some(), "previously presented contact still drives the live slider: {:?}", motion.ops);
     let _ = host.build_scene(viewport, 1.0, Some(true), 31_000_000);
     assert!(host.group_revision(layers_group).unwrap() > revision, "motion rebuilds owning Layers group");
     assert_eq!(host.a11y_bindings_len(&layers_key), 0);
@@ -6653,18 +6656,18 @@ fn snapshot_begin_rename_focuses_editor_for_ime_and_enter_commit() {
         20_000_000,
     );
     assert!(pre.consumed);
-    assert_eq!(host.inline_rename_editor().map(|e| e.display_text()).as_deref(), Some("にほん"));
+    assert_eq!(host.layer_rename_text().as_deref(), Some("にほん"));
 
     let com = host.ime_event(&ctk::ImeEvent { commit: Some("日本".into()), ..Default::default() }, 30_000_000);
     assert!(com.consumed);
-    assert_eq!(host.inline_rename_editor().map(|e| e.display_text()).as_deref(), Some("日本"));
+    assert_eq!(host.layer_rename_text().as_deref(), Some("日本"));
 
     let enter = host.key_event(
         &ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: ctk::KeyModifiers::default() },
         40_000_000,
     );
     assert!(enter.consumed);
-    assert!(enter.actions().iter().any(|a| matches!(
+    assert!(enter.ui_actions().any(|a| matches!(
         a,
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "日本"
     )));
@@ -6799,7 +6802,7 @@ fn stale_published_popup_a11y_node_after_layer_switch_and_reopen_emits_zero_acti
         },
         4_000_000,
     );
-    assert!(stale_out.actions().is_empty(), "retired popup AT node must emit zero actions, got {:?}", stale_out.actions());
+    assert!(stale_out.ui_actions().next().is_none(), "retired popup AT node must emit zero actions, got {:?}", stale_out.ops);
     assert!(!stale_out.consumed);
     assert!(host.active_menu_popup().is_some(), "retired popup AT click must leave live menu intact");
 
@@ -6813,9 +6816,9 @@ fn stale_published_popup_a11y_node_after_layer_switch_and_reopen_emits_zero_acti
         5_000_000,
     );
     assert!(
-        live_out.actions().iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Blend { id, .. } } if *id == layer_1)),
+        live_out.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Blend { id, .. } } if *id == layer_1)),
         "live popup AT node must emit blend action for layer 1, got {:?}",
-        live_out.actions()
+        live_out.ops
     );
 }
 
@@ -6922,8 +6925,9 @@ fn presented_layout_keeps_semantics_and_popup_anchor_on_the_prior_frame() {
     let (node, old) = read(&host);
     host.build_scene(b_view, 1., Some(true), 1_000_000);
     host.record_submitted_scene(2);
-    let next = host.target_rect(TargetQuery::LayerBlend).expect("frame B blend");
-    assert_ne!(blend, next, "fixture must change mounted geometry");
+    assert_eq!(host.target_rect(TargetQuery::LayerBlend), Some(blend));
+    let center = [blend.x + blend.width / 2., blend.y + blend.height / 2.];
+    assert!(host.hit_probe(&[center])[0].as_ref().is_some_and(|target| target.contains("LayerBlendButton")));
     let (still_node, still) = read(&host);
     assert_eq!(still_node, node);
     assert_eq!(still.bounds(), old.bounds(), "unpresented B cannot replace frame A semantics");
@@ -6936,6 +6940,8 @@ fn presented_layout_keeps_semantics_and_popup_anchor_on_the_prior_frame() {
     assert_eq!(placed_a, host.active_menu_popup().unwrap().placed_rect(a_bounds));
     assert_eq!(placed_a.intersect(a_bounds), placed_a);
     assert!(host.ack_scene_presented_retaining(2, 2), "presented resize must reflow open popup");
+    let next = host.target_rect(TargetQuery::LayerBlend).expect("frame B blend");
+    assert_ne!(next, blend, "both geometry reads must follow the presentation");
     assert_eq!(host.menu_surface().unwrap().1, host.active_menu_popup().unwrap().placed_rect(b_bounds));
     let popup = host.native_popup_a11y().expect("applied popup receipt");
     let leaf = popup.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::MenuItem).unwrap().0;
@@ -6946,7 +6952,7 @@ fn presented_layout_keeps_semantics_and_popup_anchor_on_the_prior_frame() {
     assert_ne!(shown.bounds(), old.bounds());
     let pos = [blend.x + blend.width * 0.5, blend.y + blend.height * 0.5];
     let stale = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pos, a_view, 3_000_000), 1);
-    assert!(!stale.consumed && stale.actions().is_empty() && !host.has_pointer_capture());
+    assert!(!stale.consumed && stale.ui_actions().next().is_none() && !host.has_pointer_capture());
 }
 
 #[test]
@@ -6976,20 +6982,20 @@ fn retired_scene_seq_does_not_fall_through_to_latest_part_table() {
         ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pt, viewport, 2_000_000),
         1,
     );
-    assert!(!stale_down.consumed && stale_down.actions().is_empty() && !host.has_pointer_capture());
+    assert!(!stale_down.consumed && stale_down.ui_actions().next().is_none() && !host.has_pointer_capture());
 }
 
 fn deliver_layer_context_request(
     host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>,
     outcome: crate::UiEventOutcome, target_layer: u64, now_ns: u64,
 ) {
-    let actions = outcome.actions();
-    let [action @ UiAction::LayerContextMenu { target, .. }] = actions.as_slice() else {
-        panic!("expected one layer context request, got {actions:?}");
+    let mut actions = outcome.into_ui_actions();
+    let (Some(action @ UiAction::LayerContextMenu { .. }), None) = (actions.next(), actions.next()) else {
+        panic!("expected one layer context request");
     };
-    assert_eq!(target.layer, target_layer);
+    assert!(matches!(&action, UiAction::LayerContextMenu { target, .. } if target.layer == target_layer));
     assert!(host.active_menu_popup().is_none());
-    let change = session.dispatch(action.clone()).unwrap();
+    let change = session.dispatch(action).unwrap();
     let seq = host.next_action_seq();
     let snap = host.snapshot().unwrap().publish_session(session, change, seq);
     host.update_snapshot(Arc::new(snap), now_ns);
@@ -7073,12 +7079,8 @@ fn layer_row_context_menu_targets_invoked_unselected_row_via_secondary_click_and
         delete_rect.x + delete_rect.width * 0.5,
         delete_rect.y + delete_rect.height * 0.5,
     ]);
-    let actions = click_delete.actions();
-    assert_eq!(
-        actions,
-        vec![UiAction::Layer { action: LayerAction::Delete { id: layer_1 } }]
-    );
-    for action in actions {
+    assert!(click_delete.ui_actions().eq([&UiAction::Layer { action: LayerAction::Delete { id: layer_1 } }]));
+    for action in click_delete.into_ui_actions() {
         let _ = session.dispatch(action).unwrap();
     }
     assert_eq!(session.state().layers.len(), initial_count - 1);
@@ -7131,13 +7133,13 @@ fn stationary_pen_hold_preserves_blend_and_opacity_capture_while_layer_row_opens
     let s_up = host.pen_event_with_tool(12, ContactPhase::Up, slider_pt, viewport, s_down_ns + LONG_PRESS_NS + 60_000_000);
     assert!(!host.has_pointer_capture());
     assert!(
-        s_up.actions().iter().any(|a| matches!(
+        s_up.ui_actions().any(|a| matches!(
             a,
             UiAction::Effect { action: layer_ui::EffectAction::Gesture { phase: ContactPhase::Up, .. } }
                 | UiAction::SetLayerOpacity { .. }
         )),
         "physical Up after stationary pen hold must commit opacity slider release, got {:?}",
-        s_up.actions()
+        s_up.ops
     );
 
     let row_rect = host.target_rect(TargetQuery::LayerRow(layer_id)).expect("layer row");
@@ -7193,17 +7195,17 @@ fn a11y_popup_activation_pops_menu_focus_scope_with_and_without_opener() {
     assert!(picked.consumed && picked.popup_changed);
     assert!(host.active_menu_popup().is_none());
     assert!(
-        picked.actions().iter().any(|a| matches!(
+        picked.ui_actions().any(|a| matches!(
             a,
             UiAction::Layer { action: LayerAction::Blend { id, .. } } if *id == layer_id
         )),
         "AT Multiply activation must emit blend action, got {:?}",
-        picked.actions()
+        picked.ops
     );
     assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
     assert!(!host.control_takes_key(&key_a), "closed AT menu must not retain keyboard shortcut ownership");
     let shortcut_a = host.key_event(&key_a, 4_000_000);
-    assert!(!shortcut_a.consumed && shortcut_a.actions().is_empty());
+    assert!(!shortcut_a.consumed && shortcut_a.ui_actions().next().is_none());
     let tab_after = host.key_event(&key_tab, 5_000_000);
     assert!(tab_after.consumed, "Tab must traverse controls after AT menu completion");
     assert_ne!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
@@ -7235,7 +7237,7 @@ fn a11y_popup_activation_pops_menu_focus_scope_with_and_without_opener() {
     let stale = host.apply_accessibility_action(
         ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: removed_item, data: None }, 12_100_000,
     );
-    assert!(!stale.consumed && stale.actions().is_empty());
+    assert!(!stale.consumed && stale.ui_actions().next().is_none());
     assert!(host.open_menu_popup(layer_ui::ApplicationMenu::Edit, menu_rect, 12_200_000));
     let item_node = menu_item(&mut host);
     assert_ne!(item_node, removed_item);
@@ -7248,7 +7250,7 @@ fn a11y_popup_activation_pops_menu_focus_scope_with_and_without_opener() {
     assert_eq!(host.focused_a11y_node(), Some(crate::a11y::DRAWING_CANVAS_NODE_ID));
     assert!(!host.control_takes_key(&key_a));
     let shortcut_a2 = host.key_event(&key_a, 14_000_000);
-    assert!(!shortcut_a2.consumed && shortcut_a2.actions().is_empty());
+    assert!(!shortcut_a2.consumed && shortcut_a2.ui_actions().next().is_none());
     let tab_after2 = host.key_event(&key_tab, 15_000_000);
     assert!(tab_after2.consumed, "Tab must traverse live controls after AT completes an openerless menu");
     assert_ne!(host.focused_a11y_node(), Some(crate::a11y::DRAWING_CANVAS_NODE_ID));
@@ -7292,11 +7294,11 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
     let _ = host.build_scene(viewport, 1.0, Some(true), 500_000_000);
 
     let layer_rows = |h: &WorkspaceHost| -> Vec<(crate::hit::PanelSlot, ctk::MountId, ctk_scene::Rect)> {
-        h.hits()
+        h.latest_layout().hits
             .iter_entries()
-            .filter_map(|(&rect, _, &owner, &hit)| match (owner, h.parts().panel(hit)) {
+            .filter_map(|(&rect, _, &owner, &hit)| match (owner, h.latest_layout().parts.panel(hit)) {
                 (
-                    crate::ComponentKey::Panel(slot, Panel::Layers),
+                    crate::hit::ComponentKey::Panel(slot, Panel::Layers),
                     Some((Panel::Layers, crate::panels::PanelPart::LayerRow { id, .. })),
                 ) if id == layer_id => Some((slot, hit.mount, rect)),
                 _ => None,
@@ -7348,9 +7350,9 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
     assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_RENAME_NODE_ID));
 
     let rename_hits1: Vec<_> = host
-        .hits()
+        .latest_layout().hits
         .iter_entries()
-        .filter_map(|(&rect, _, _, &hit)| match host.parts().panel(hit) {
+        .filter_map(|(&rect, _, _, &hit)| match host.latest_layout().parts.panel(hit) {
             Some((Panel::Layers, crate::panels::PanelPart::LayerRenameInput { id })) if id == layer_id => {
                 Some((hit.mount, rect))
             }
@@ -7391,11 +7393,11 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
         630_000_000,
     );
     assert!(enter.consumed && !host.is_renaming_layer() && !host.ime_state().enabled);
-    assert!(enter.actions().iter().any(|a| matches!(
+    assert!(enter.ui_actions().any(|a| matches!(
         a,
         UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "背景"
     )));
-    for act in enter.actions() {
+    for act in enter.into_ui_actions() {
         let _ = session.dispatch(act).unwrap();
     }
     let snap2 = with_drawer(snap_from(&mut session, Some(&snap1), 3));
@@ -7410,11 +7412,11 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drawer_pt, viewport, 710_000_000);
     let dbl = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drawer_pt, viewport, 760_000_000);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drawer_pt, viewport, 770_000_000);
-    assert!(dbl.actions().iter().any(|a| matches!(
+    assert!(dbl.ui_actions().any(|a| matches!(
         a,
         UiAction::Layer { action: LayerAction::BeginRename { id } } if *id == layer_id
     )));
-    for act in dbl.actions() {
+    for act in dbl.into_ui_actions() {
         let _ = session.dispatch(act).unwrap();
     }
     let snap3 = with_drawer(snap_from(&mut session, Some(&snap2), 4));
@@ -7431,9 +7433,9 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
     assert_eq!(host.focused_a11y_node(), Some(drawer_rename_node));
 
     let rename_hits3: Vec<_> = host
-        .hits()
+        .latest_layout().hits
         .iter_entries()
-        .filter_map(|(&rect, _, _, &hit)| match host.parts().panel(hit) {
+        .filter_map(|(&rect, _, _, &hit)| match host.latest_layout().parts.panel(hit) {
             Some((Panel::Layers, crate::panels::PanelPart::LayerRenameInput { id })) if id == layer_id => {
                 Some((hit.mount, rect))
             }
@@ -7463,8 +7465,8 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
         790_000_000,
     );
     assert!(esc.consumed && !host.is_renaming_layer() && !host.ime_state().enabled);
-    assert!(esc.actions().iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::CancelRename })));
-    for act in esc.actions() {
+    assert!(esc.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::CancelRename })));
+    for act in esc.into_ui_actions() {
         let _ = session.dispatch(act).unwrap();
     }
     let snap4 = with_drawer(snap_from(&mut session, Some(&snap3), 5));
@@ -7509,7 +7511,7 @@ fn color_readout_concave_press_release_cancel_and_accessibility_share_button() {
     let cutout = [rect[0] + rect[2] - 4., rect[1] + rect[3] - 4.];
     assert!(ColorPanelLayout::readout_contains(rect, corner));
     assert!(!ColorPanelLayout::readout_contains(rect, cutout));
-    let toggles = |out: &crate::UiEventOutcome| out.actions().iter().filter(|a| matches!(a, UiAction::Color { action: ColorAction::ToggleReadout })).count();
+    let toggles = |out: &crate::UiEventOutcome| out.ui_actions().filter(|a| matches!(a, UiAction::Color { action: ColorAction::ToggleReadout })).count();
     let pointer = |host: &mut WorkspaceHost, phase, pos, t| host.pointer_event(phase, PointerButton::Primary, pos, viewport, t);
     assert_eq!(toggles(&pointer(&mut host, ContactPhase::Down, corner, 1_000_000)), 0);
     assert_eq!(toggles(&pointer(&mut host, ContactPhase::Cancel, corner, 2_000_000)), 0);
@@ -7537,7 +7539,7 @@ fn p6_properties_filter_button_opens_shared_menu_not_workspace_edit() {
     let button = inv.panels["Properties"].elements.iter().find(|e| e.kind == ElementKind::MenuButton && e.text.as_deref() == Some(menu.title.as_str())).unwrap();
     let [x, y, w, h] = button.rect;
     let event = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [x + w * 0.5, y + h * 0.5], [1600.0, 1000.0], 1_000_000);
-    assert!(event.actions().is_empty(), "opening Add Filter must not modify the workspace");
+    assert!(event.ui_actions().next().is_none(), "opening Add Filter must not modify the workspace");
     let popup = host.active_menu_popup().expect("shared add-filter menu");
     assert!(popup.items.iter().any(|i| menu.sections.iter().flatten().any(|s| i.label == s.label)));
     host.close_menu_popup();
@@ -7550,13 +7552,13 @@ fn p6_properties_filter_button_opens_shared_menu_not_workspace_edit() {
     let actual = rect_center(non_empty_bounds(button));
     assert!((actual[0] - x - w * 0.5).abs() < 1.0 && (actual[1] - y - h * 0.5).abs() < 1.0);
     let at = a11y_click(&mut host, *node, 3_000_000);
-    assert!(at.actions().is_empty() && host.active_menu_popup().is_some());
+    assert!(at.ui_actions().next().is_none() && host.active_menu_popup().is_some());
     host.close_menu_popup();
     host.build_scene([1600.0, 1000.0], 1.0, Some(true), 4_000_000);
     let _ = a11y_action(&mut host, accesskit::Action::Focus, *node, None, 5_000_000);
     let key = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: Default::default() };
     let keyboard = host.key_event(&key, 6_000_000);
-    assert!(keyboard.actions().is_empty() && host.active_menu_popup().is_some());
+    assert!(keyboard.ui_actions().next().is_none() && host.active_menu_popup().is_some());
 }
 
 #[test]
@@ -7590,26 +7592,91 @@ fn p6_palette_scroll_reaches_last_swatch_and_dispatches_its_id() {
     assert!(scroll.viewport_rect.contains(pos));
     host.pointer_event(ContactPhase::Down, PointerButton::Primary, pos, [1600.0, 1000.0], 2_000_000);
     let event = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pos, [1600.0, 1000.0], 3_000_000);
-    assert!(event.actions().iter().any(|a| matches!(a, UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Use { id: selected } } } if *selected == id)));
+    assert!(event.ui_actions().any(|a| matches!(a, UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Use { id: selected } } } if *selected == id)));
 }
 
 #[test]
 fn p6_proof_pending_print_and_external_off_follow_shared_mode() {
+    use layer_core::color::{ColorProfile, ProofRecipe, RenderingIntent, RgbSpace};
+    use layer_ui::proof_panel::{PrintProofEdit, PrintProofControl};
     let mut session = test_session();
     p6_show_panel(&mut session, Panel::Proof);
     session.select_proof_mode(layer_ui::ProofMode::Print).unwrap();
-    let snapshot = apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 1);
+    let vp = [1600., 1000.];
+    let snapshot = apply_host_measurements(&mut session, vp, 1.0, 1);
     assert_eq!(snapshot.proof_mode, layer_ui::ProofMode::Print);
     assert!(!snapshot.soft_proof);
-    let copy = layer_ui::color_feature_copy::ProofCopy::new(&snapshot.settings.localization);
+    let loc = &snapshot.settings.localization;
+    let copy = layer_ui::color_feature_copy::ProofCopy::new(loc);
     let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
     host.update_snapshot(snapshot.clone(), 0);
-    let (_, inv) = host.build_scene_with_inventory([1600.0, 1000.0], 1.0, Some(true), 0);
-    assert!(inv.panels["Proof"].elements.iter().any(|e| e.kind == ElementKind::Button && e.text.as_deref() == Some(copy.profile.as_ref())));
+    let (_, inv) = host.build_scene_with_inventory(vp, 1.0, Some(true), 0);
+    for control in PrintProofControl::ALL {
+        let label = control.localized_label(loc);
+        assert!(inv.panels["Proof"].elements.iter().any(|e| e.text.as_deref() == Some(label.as_ref())), "{control:?} mounted");
+    }
+    let tree = host.build_accessibility_tree();
+    let (profile, _) = tree.nodes.iter().find(|(_, n)| n.label() == Some(copy.profile_choice.as_ref())).unwrap();
+    assert!(a11y_click(&mut host, *profile, 1).popup_changed);
+    let popup = host.active_menu_popup().unwrap();
+    let item = popup.items.iter().find(|item| matches!(item.action, Some(UiAction::PrintProof { edit: PrintProofEdit::Profile { space: RgbSpace::Srgb }, .. }))).unwrap();
+    let out = host.popup_pointer_click([item.rect.x + item.rect.width * 0.5, item.rect.y + item.rect.height * 0.5]);
+    assert!(out.ui_actions().any(|a| matches!(a, UiAction::PrintProof { document_epoch, edit: PrintProofEdit::Profile { space: RgbSpace::Srgb }, .. } if *document_epoch == snapshot.document.document_file.epoch)));
+    let mut proof = ProofRecipe::new("Printer".into(), ColorProfile::Builtin(RgbSpace::Srgb));
+    proof.conversion.intent = RenderingIntent::AbsoluteColorimetric;
+    proof.conversion.black_point_compensation = false;
+    session.set_proof_recipe(Some(proof)).unwrap();
+    let next = snap_from(&mut session, Some(&snapshot), 2);
+    host.update_snapshot(next.clone(), 2);
+    host.build_scene(vp, 1., Some(true), 2);
+    let tree = host.build_accessibility_tree();
+    let (_, bpc) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("proof-bpc")).unwrap();
+    assert_eq!(bpc.role(), accesskit::Role::CheckBox);
+    assert!(!bpc.supports_action(accesskit::Action::Click), "absolute proof disables BPC");
+    let (gamut, _) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("proof-gamut-warning")).unwrap();
+    assert!(a11y_click(&mut host, *gamut, 3).ui_actions().any(|a| matches!(a, UiAction::Invoke { command: CommandId::GamutWarning })));
     session.select_proof_mode(layer_ui::ProofMode::Off).unwrap();
-    host.update_snapshot(snap_from(&mut session, Some(&snapshot), 3), 1_000_000);
-    let (_, inv) = host.build_scene_with_inventory([1600.0, 1000.0], 1.0, Some(true), 1_000_000);
-    assert!(!inv.panels["Proof"].elements.iter().any(|e| e.kind == ElementKind::Button && e.text.as_deref() == Some(copy.profile.as_ref())));
+    host.update_snapshot(snap_from(&mut session, Some(&next), 3), 1_000_000);
+    let (_, inv) = host.build_scene_with_inventory(vp, 1.0, Some(true), 1_000_000);
+    assert!(!inv.panels["Proof"].elements.iter().any(|e| e.text.as_deref() == Some(copy.profile.as_ref()) || e.text.as_deref() == Some(copy.sdr_unavailable.as_ref())));
+}
+
+#[test]
+fn scopes_mount_native_logarithmic_clipping_and_status_controls() {
+    use layer_ui::HistogramAction;
+    for (panel, prefix) in [(Panel::Histogram, "histogram"), (Panel::Waveform, "waveform")] {
+        let mut session = test_session();
+        p6_show_panel(&mut session, panel);
+        let vp = [1600., 1000.];
+        let mut snapshot = (*apply_host_measurements(&mut session, vp, 1., 1)).clone();
+        let histograms = Arc::make_mut(&mut snapshot.histograms);
+        let view = if panel == Panel::Histogram { &mut histograms.histogram } else { &mut histograms.waveform };
+        view.status = "Exact".into();
+        view.logarithmic = false;
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.update_snapshot(Arc::new(snapshot), 0);
+        host.build_scene(vp, 1., Some(true), 0);
+        let tree = host.build_accessibility_tree();
+        let find = |name: &str| tree.nodes.iter().find(|(_, n)| n.author_id().is_some_and(|id| id == format!("{prefix}-{name}"))).unwrap();
+        let (log, node) = find("log");
+        assert_eq!(node.role(), accesskit::Role::CheckBox);
+        assert!(node.supports_action(accesskit::Action::Click) && node.toggled().is_some());
+        let out = a11y_click(&mut host, *log, 1);
+        assert!(out.ui_actions().any(|a| match a { UiAction::Histogram { action: HistogramAction::Logarithmic { enabled: true } } => panel == Panel::Histogram,
+            UiAction::Histogram { action: HistogramAction::WaveformLogarithmic { enabled: true } } => panel == Panel::Waveform, _ => false }));
+        for (name, expected) in [("shadows", HistogramAction::Shadows { enabled: true }), ("highlights", HistogramAction::Highlights { enabled: true })] {
+            let (id, node) = find(name);
+            assert_eq!(node.role(), accesskit::Role::Button);
+            assert!(node.supports_action(accesskit::Action::Click) && node.toggled().is_some());
+            assert!(a11y_click(&mut host, *id, 2).ui_actions().any(|a| matches!(a, UiAction::Histogram { action } if *action == expected)));
+        }
+        let (_, status) = find("status");
+        assert_eq!(status.label(), Some("Exact"));
+        assert_eq!(status.role(), accesskit::Role::Label);
+        assert!(!status.supports_action(accesskit::Action::Click));
+    }
 }
 
 #[test]
@@ -7632,14 +7699,41 @@ fn p6_color_edit_uses_existing_slot_editor_request() {
             && n.label() == Some(label.as_ref()) && n.bounds() == Some(ctk::a11y::ak_rect(hit))).unwrap();
         assert!(node.supports_action(accesskit::Action::Click));
         let activation = a11y_click(&mut host, *id, 1);
-        assert!(activation.actions().iter().any(|action| matches!(action,
+        assert!(activation.ui_actions().any(|action| matches!(action,
             UiAction::Color { action: layer_ui::ColorAction::Select { slot: selected } } if *selected == slot)));
     }
     let button = inv.panels["Color"].elements.iter().find(|e| e.kind == ElementKind::Button && e.text.as_deref() == Some("document-edit-symbolic")).unwrap();
     let [x, y, w, h] = button.rect;
     host.pointer_event(ContactPhase::Down, PointerButton::Primary, [x + w * 0.5, y + h * 0.5], [1600.0, 1000.0], 1_000_000);
     let event = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [x + w * 0.5, y + h * 0.5], [1600.0, 1000.0], 2_000_000);
-    assert!(event.actions().iter().any(|a| matches!(a, UiAction::ColorSlotMenu { slot: layer_ui::ColorSlot::Foreground, library: false })));
+    assert!(event.ui_actions().any(|a| matches!(a, UiAction::ColorSlotMenu { slot: layer_ui::ColorSlot::Foreground, library: false })));
+}
+
+#[test]
+fn p6_property_switch_publishes_and_updates_the_real_effect_parameter() {
+    use layer_core::EffectValue;
+    use layer_ui::EffectAction;
+    let mut h = A11yHarness::windows();
+    h.session.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "photo_filter".into() } }).unwrap();
+    p6_show_panel(&mut h.session, Panel::Properties);
+    h.sync(vec![]);
+    let props = &h.snap.document.layer_properties;
+    let control = props.controls.iter().find(|c| c.key == "preserve_luminance").unwrap();
+    let label = control.label.clone();
+    let layer = props.layer.unwrap();
+    let tree = h.tree();
+    let (node, toggle) = tree.req("property-preserve_luminance");
+    assert_eq!(toggle.role(), accesskit::Role::Switch);
+    assert_eq!(toggle.label(), Some(label.as_str()));
+    assert_eq!(toggle.toggled(), Some(accesskit::Toggled::True));
+    let center = rect_center(non_empty_bounds(toggle));
+    let action = UiAction::Effect { action: EffectAction::Set { layer, key: control.key.clone(), value: EffectValue::Toggle(false) } };
+    assert!(h.pointer(ContactPhase::Down, center).ui_actions().next().is_none());
+    assert!(h.pointer(ContactPhase::Up, center).ui_actions().eq([&action]));
+    assert!(h.click(node).ui_actions().eq([&action]));
+    h.click_sync(node);
+    let tree = h.tree();
+    assert_eq!(tree.req("property-preserve_luminance").1.toggled(), Some(accesskit::Toggled::False));
 }
 
 #[test]
@@ -7661,7 +7755,7 @@ fn p6_property_color_swatch_requests_the_field_and_does_not_edit_it() {
     let (node, button) = tree.nodes.iter().find(|(_, n)| n.label() == Some(label.as_str()) && n.author_id().is_some_and(|id| id.starts_with("panel-action-"))).unwrap();
     assert_invocable_button(button, &label);
     let result = a11y_click(&mut host, *node, 1_000_000);
-    let action = result.actions().into_iter().find(|a| matches!(a, UiAction::PropertyColorMenu { target } if target.key == key)).expect("property editor action");
+    let action = result.into_ui_actions().find(|a| matches!(a, UiAction::PropertyColorMenu { target } if target.key == key)).expect("property editor action");
     session.dispatch(action).unwrap();
     assert!(session.state().requests.iter().any(|r| matches!(&r.kind, HostRequestKind::PropertyColor { target, .. } if target.key == key)));
     assert_eq!(session.state().layer_properties.controls.iter().find(|c| c.key == key).unwrap().value, original);
@@ -7681,13 +7775,13 @@ fn p6_row_context_selects_clicked_nonactive_layer_and_rejects_stale_receipt() {
     let initial = apply_host_measurements(&mut session, [1600.0, 1000.0], 1.0, 1);
     host.update_snapshot(initial.clone(), 0);
     host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
-    let row = host.hits().iter().find_map(|(r, hit)| match host.parts().panel(*hit) {
+    let row = host.latest_layout().hits.iter().find_map(|(r, hit)| match host.latest_layout().parts.panel(*hit) {
         Some((Panel::Layers, PanelPart::LayerRow { id, .. })) if id == target => Some(*r),
         _ => None,
     }).expect("rendered nonactive layer row");
     let at = [row.x + row.width * 0.5, row.y + row.height * 0.5];
     let down = host.secondary_click(at, 1_000_000);
-    let request = down.actions().into_iter().find(|a| matches!(a, UiAction::LayerContextMenu { target: t, .. } if t.layer == target && !t.mask)).expect("clicked layer request");
+    let request = down.into_ui_actions().find(|a| matches!(a, UiAction::LayerContextMenu { target: t, .. } if t.layer == target && !t.mask)).expect("clicked layer request");
     assert!(host.active_menu_popup().is_none(), "menu waits for authoritative selection");
     let seq = host.next_action_seq();
     let change = session.dispatch(request).unwrap();
@@ -7704,7 +7798,7 @@ fn p6_row_context_selects_clicked_nonactive_layer_and_rejects_stale_receipt() {
     host.close_menu_popup();
     host.build_scene([1600.0, 1000.0], 1.0, Some(true), 3_000_000);
     let down = host.secondary_click(at, 4_000_000);
-    let request = down.actions().into_iter().find(|a| matches!(a, UiAction::LayerContextMenu { .. })).unwrap();
+    let request = down.into_ui_actions().find(|a| matches!(a, UiAction::LayerContextMenu { .. })).unwrap();
     let seq = host.next_action_seq();
     let change = session.dispatch(request).unwrap();
     let mut stale = receipt.publish_session(&mut session, change, seq);
@@ -7715,7 +7809,7 @@ fn p6_row_context_selects_clicked_nonactive_layer_and_rejects_stale_receipt() {
     host.update_snapshot(restored.clone(), 6_000_000);
     host.build_scene([1600.0, 1000.0], 1.0, Some(true), 6_000_000);
     let down = host.secondary_click(at, 7_000_000);
-    let request = down.actions().into_iter().find(|a| matches!(a, UiAction::LayerContextMenu { .. })).unwrap();
+    let request = down.into_ui_actions().find(|a| matches!(a, UiAction::LayerContextMenu { .. })).unwrap();
     let change = session.dispatch(request).unwrap();
     let snap = Arc::new(restored.publish_session(&mut session, change, host.next_action_seq()));
     host.update_snapshot(snap, 8_000_000);
@@ -7723,8 +7817,8 @@ fn p6_row_context_selects_clicked_nonactive_layer_and_rejects_stale_receipt() {
     let delete = popup.items.iter().find(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::Delete { id } }) if id == target)).unwrap().rect;
     let point = [delete.x + delete.width * 0.5, delete.y + delete.height * 0.5];
     let result = host.popup_pointer_click(point);
-    assert_eq!(result.actions(), vec![UiAction::Layer { action: LayerAction::Delete { id: target } }]);
-    session.dispatch(result.actions().pop().unwrap()).unwrap();
+    assert!(result.ui_actions().eq([&UiAction::Layer { action: LayerAction::Delete { id: target } }]));
+    session.dispatch(result.into_ui_actions().next_back().unwrap()).unwrap();
     assert!(!session.state().layers.iter().any(|l| l.id == target));
     assert!(session.state().layers.iter().any(|l| l.id == active));
     assert!(session.state().layers.iter().any(|l| l.id == other));
@@ -7745,9 +7839,9 @@ fn p6_adjustment_search_opens_with_focus_and_edits_the_real_query() {
     let [x, y, w, h] = button.rect;
     let point = [x + w * 0.5, y + h * 0.5];
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, 1_000_000);
-    assert!(down.actions().is_empty());
+    assert!(down.ui_actions().next().is_none());
     let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, 2_000_000);
-    let toggle = up.actions().into_iter().find(|a| matches!(a, UiAction::FilterPicker { action: FilterPickerAction::ToggleSearch })).expect("search toggle");
+    let toggle = up.into_ui_actions().find(|a| matches!(a, UiAction::FilterPicker { action: FilterPickerAction::ToggleSearch })).expect("search toggle");
     session.dispatch(toggle).unwrap();
     let snap = snap_from(&mut session, Some(&first), host.next_action_seq());
     host.update_snapshot(snap.clone(), 3_000_000);
@@ -7755,7 +7849,7 @@ fn p6_adjustment_search_opens_with_focus_and_edits_the_real_query() {
     assert!(host.text_input_active());
     let key = KeyPress { keysym: u32::from('b'), utf8: "blur".into(), modifiers: Default::default() };
     let typed = host.key_event(&key, 4_000_000);
-    let search = typed.actions().into_iter().find(|a| matches!(a, UiAction::FilterPicker { action: FilterPickerAction::Search { query } } if query == "blur")).expect("typed query");
+    let search = typed.into_ui_actions().find(|a| matches!(a, UiAction::FilterPicker { action: FilterPickerAction::Search { query } } if query == "blur")).expect("typed query");
     session.dispatch(search).unwrap();
     assert_eq!(session.state().filter_picker.search.as_deref(), Some("blur"));
     let next = snap_from(&mut session, Some(&snap), host.next_action_seq());
@@ -7766,7 +7860,7 @@ fn p6_adjustment_search_opens_with_focus_and_edits_the_real_query() {
     assert_eq!(field.value(), Some("blur"));
     assert!(field.supports_action(accesskit::Action::SetValue));
     let set = a11y_action(&mut host, accesskit::Action::SetValue, *node, Some(accesskit::ActionData::Value("curves".into())), 6_000_000);
-    let action = set.actions().into_iter().find(|a| matches!(a, UiAction::FilterPicker { action: FilterPickerAction::Search { query } } if query == "curves")).expect("AT query");
+    let action = set.into_ui_actions().find(|a| matches!(a, UiAction::FilterPicker { action: FilterPickerAction::Search { query } } if query == "curves")).expect("AT query");
     session.dispatch(action).unwrap();
     assert_eq!(session.state().filter_picker.search.as_deref(), Some("curves"));
 }
@@ -7793,18 +7887,32 @@ fn p6_palette_name_editor_commits_the_selected_swatch_id() {
     let tree = host.build_accessibility_tree();
     let (node, _) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some("editable swatch") && label_rect.contains(rect_center(non_empty_bounds(n)))).expect("palette name button");
     let clicked = a11y_click(&mut host, *node, 1_000_000);
-    assert!(clicked.actions().is_empty());
+    assert!(clicked.ui_actions().next().is_none());
     host.build_scene(viewport, 1.0, Some(true), 2_000_000);
     let tree = host.build_accessibility_tree();
     let (node, field) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::TextInput && n.label() == Some("editable swatch")).unwrap();
     assert_eq!(field.value(), Some("editable swatch"));
     let set = a11y_action(&mut host, accesskit::Action::SetValue, *node, Some(accesskit::ActionData::Value("renamed swatch".into())), 3_000_000);
-    assert!(set.actions().is_empty());
+    assert!(set.ui_actions().next().is_none());
     let key = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: Default::default() };
     let commit = host.key_event(&key, 4_000_000);
-    let rename = commit.actions().into_iter().find(|a| matches!(a, UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Rename { id, name } } } if *id == swatch && name == "renamed swatch")).expect("renames the selected swatch");
+    let rename = commit.into_ui_actions().find(|a| matches!(a, UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Rename { id, name } } } if *id == swatch && name == "renamed swatch")).expect("renames the selected swatch");
     session.dispatch(rename).unwrap();
     assert_eq!(session.state().color_library.palettes.iter().find(|p| p.id == palette).unwrap().swatches.iter().find(|s| s.id == swatch).unwrap().name, "renamed swatch");
+    let snapshot = snap_from(&mut session, None, host.next_action_seq());
+    host.update_snapshot(snapshot.clone(), 5_000_000);
+    host.build_scene(viewport, 1.0, Some(true), 5_000_000);
+    let tree = host.build_accessibility_tree();
+    let (node, _) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::Button && n.label() == Some("renamed swatch") && label_rect.contains(rect_center(non_empty_bounds(n)))).unwrap();
+    a11y_click(&mut host, *node, 6_000_000);
+    host.build_scene(viewport, 1.0, Some(true), 6_000_000);
+    assert!(host.text_input_active());
+    let mut stale = (*snapshot).clone();
+    Arc::make_mut(&mut stale.document).document_file.epoch += 1;
+    host.update_snapshot(Arc::new(stale), 7_000_000);
+    host.build_scene(viewport, 1.0, Some(true), 7_000_000);
+    assert!(!host.text_input_active(), "document switch retires the captured palette editor");
+    assert!(!host.key_event(&key, 8_000_000).ui_actions().any(|a| matches!(a, UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Rename { .. } } })));
 }
 
 #[test]
@@ -7822,16 +7930,22 @@ fn p6_layers_more_opens_the_selected_mask_context_not_application_menu() {
     let (_, inv) = host.build_scene_with_inventory(viewport, 1.0, Some(true), 0);
     let button = inv.panels["Layers"].elements.iter().find(|e| e.kind == ElementKind::MenuButton && e.text.as_deref() == Some("layer-more-small-symbolic")).unwrap();
     let [x, y, w, h] = button.rect;
+    let anchor = ctk_scene::Rect::new(x, y, w, h);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    host.build_scene([1220., 800.], 1.0, Some(true), 500_000);
+    host.record_submitted_scene(2);
     let point = [x + w * 0.5, y + h * 0.5];
-    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, 1_000_000);
-    assert!(down.actions().is_empty());
-    let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, 2_000_000);
-    let request = up.actions().into_iter().find(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == id && target.mask)).expect("mask context request");
+    let down = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, point, viewport, 1_000_000), 1);
+    assert!(down.ui_actions().next().is_none());
+    let up = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, point, viewport, 2_000_000), 1);
+    let request = up.into_ui_actions().find(|a| matches!(a, UiAction::LayerContextMenu { target, .. } if target.layer == id && target.mask)).expect("mask context request");
     let change = session.dispatch(request).unwrap();
     let snap = Arc::new(initial.publish_session(&mut session, change, host.next_action_seq()));
     assert!(snap.layer_context_receipt.as_ref().unwrap().target.mask);
     host.update_snapshot(snap, 3_000_000);
     let popup = host.active_menu_popup().expect("mask context menu");
+    assert_eq!(popup.anchor_rect, anchor, "pending footer layout must not replace the presented anchor");
     assert!(popup.items.iter().any(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::DeleteMask { id: layer } }) if layer == id)));
     assert!(!popup.items.iter().any(|item| matches!(item.action, Some(UiAction::Layer { action: LayerAction::Delete { .. } }))));
 }
@@ -7870,7 +7984,7 @@ fn p6_gradient_journey(panel: Panel) {
     let (_, inv) = host.build_scene_with_inventory(viewport, 1.0, Some(true), 0);
     let panel_rect = inv.panels[if panel == Panel::Properties { "Properties" } else { "ToolSettings" }].rect;
     let panel_bounds = ctk_scene::Rect::new(panel_rect[0], panel_rect[1], panel_rect[2], panel_rect[3]);
-    let get_bar = |host: &WorkspaceHost| host.hits().iter().find_map(|(rect, hit)| match host.parts().panel(*hit) {
+    let get_bar = |host: &WorkspaceHost| host.latest_layout().hits.iter().find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
         Some((p, PanelPart::GradientBar { target, .. })) if p == panel => Some((*rect, target)), _ => None,
     });
     let bar = get_bar(&host);
@@ -7882,12 +7996,11 @@ fn p6_gradient_journey(panel: Panel) {
     let (bar, target) = get_bar(&host).expect("real gradient bar hit");
     assert_eq!(matches!(target, GradientDestination::Tool { .. }), panel == Panel::ToolSettings);
     let geom = layer_ui_kit::components::controls::GradientBarGeometry::new(bar);
-    let point = |fraction: f32| [geom.start_x + geom.span * fraction, bar.y + bar.height * 0.25];
+    let point = |fraction: f32| [geom.rect.x + geom.track.x(fraction), bar.y + bar.height * 0.25];
     let mut now = 1_000_000;
     let apply = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, snapshot: &mut Arc<UiSnapshot>, out: crate::UiEventOutcome, now: u64| {
-        let actions = out.actions();
-        assert!(!actions.is_empty(), "gradient event must emit actual owner action");
-        for action in actions { session.dispatch(action).unwrap(); }
+        assert!(out.ui_actions().next().is_some(), "gradient event must emit actual owner action");
+        for action in out.into_ui_actions() { session.dispatch(action).unwrap(); }
         *snapshot = snap_from(session, Some(snapshot), host.next_action_seq());
         host.update_snapshot(snapshot.clone(), now);
         host.build_scene(viewport, 1.0, Some(true), now);
@@ -7895,7 +8008,7 @@ fn p6_gradient_journey(panel: Panel) {
     for (phase, fraction) in [(ContactPhase::Down, 0.45), (ContactPhase::Move, 0.60), (ContactPhase::Up, 0.65)] {
         now += 1_000_000;
         let out = host.pointer_event(phase, PointerButton::Primary, point(fraction), viewport, now);
-        assert!(out.actions().iter().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gesture { phase: actual, action } } if *actual == phase && matches!(action.as_ref(), EffectAction::Gradient { .. }))));
+        assert!(out.ui_actions().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gesture { phase: actual, action } } if *actual == phase && matches!(action.as_ref(), EffectAction::Gradient { .. }))));
         apply(&mut host, &mut session, &mut snapshot, out, now);
     }
     let after = p6_gradient_value(&session, panel);
@@ -7913,11 +8026,24 @@ fn p6_gradient_journey(panel: Panel) {
     let out = a11y_click(&mut host, *stop, now);
     apply(&mut host, &mut session, &mut snapshot, out, now);
     let tree = host.build_accessibility_tree();
+    let (_, selected_stop) = tree.nodes.iter().find(|(id, _)| id == stop).unwrap();
+    assert!(selected_stop.supports_action(accesskit::Action::Click) && selected_stop.is_selected().is_none());
+    assert_eq!(selected_stop.state_description(), Some(snapshot.settings.localization.text(layer_ui::MessageId::NATIVE_SEARCH_SELECTED).as_ref()));
+    let (bar, _) = tree.nodes.iter().find(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("gradient-bar-"))).unwrap();
+    now += 1_000_000;
+    a11y_action(&mut host, accesskit::Action::Focus, *bar, None, now);
+    let arrow = KeyPress { keysym: ctk::text_edit::KEYSYM_RIGHT, utf8: String::new(), modifiers: Default::default() };
+    now += 1_000_000;
+    let out = host.key_event(&arrow, now);
+    assert!(out.ui_actions().eq([&target.edit_action(GradientEdit::step_stop(1, 1.), None)]));
+    apply(&mut host, &mut session, &mut snapshot, out, now);
+    assert!(p6_gradient_value(&session, panel).stops[1].position > after.stops[1].position);
+    let tree = host.build_accessibility_tree();
     let (position, input) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::TextInput && n.author_id().is_some_and(|id| id.starts_with("gradient") && id.ends_with("-position"))).expect("shared gradient position input");
     assert!(input.supports_action(accesskit::Action::SetValue));
     now += 1_000_000;
     let out = a11y_action(&mut host, accesskit::Action::SetValue, *position, Some(accesskit::ActionData::Value("72%".into())), now);
-    assert!(out.actions().iter().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Position { index: 1, .. }, .. } })));
+    assert!(out.ui_actions().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Position { index: 1, .. }, .. } })));
     apply(&mut host, &mut session, &mut snapshot, out, now);
     assert!((p6_gradient_value(&session, panel).stops[1].position - 0.72).abs() < 0.02);
     let current = p6_gradient_value(&session, panel).interpolation;
@@ -7928,7 +8054,7 @@ fn p6_gradient_journey(panel: Panel) {
     let (dropdown, _) = tree.nodes.iter().find(|(_, n)| n.label() == Some(label.as_str()) && n.has_popup() == Some(accesskit::HasPopup::Menu)).expect("gradient interpolation selector");
     now += 1_000_000;
     let opened = a11y_click(&mut host, *dropdown, now);
-    assert!(opened.actions().is_empty());
+    assert!(opened.ui_actions().next().is_none());
     let menu = host.active_menu_popup().expect("gradient interpolation menu");
     let choice = menu.items.iter().find(|item| matches!(item.action, Some(UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Interpolation { value }, .. } }) if value == desired)).unwrap().rect;
     now += 1_000_000;
@@ -7939,7 +8065,7 @@ fn p6_gradient_journey(panel: Panel) {
     let (bucket, _) = tree.nodes.iter().find(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("gradient-") && id.ends_with("-bucket"))).expect("gradient use selected color");
     now += 1_000_000;
     let out = a11y_click(&mut host, *bucket, now);
-    assert!(out.actions().iter().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::UseCurrentColor { index: 1 }, .. } })));
+    assert!(out.ui_actions().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::UseCurrentColor { index: 1 }, .. } })));
     apply(&mut host, &mut session, &mut snapshot, out, now);
     assert_eq!(p6_gradient_value(&session, panel).stops[1].color, session.state().colors.definition());
     let copy = layer_ui::NativeCopy::new(&snapshot.settings.localization).color;
@@ -7947,7 +8073,7 @@ fn p6_gradient_journey(panel: Panel) {
     let (color, _) = tree.nodes.iter().find(|(_, n)| n.label() == Some(copy.edit.as_ref()) && n.role() == accesskit::Role::Button && n.author_id().is_some_and(|id| id.starts_with("gradient-") && id.ends_with("-stop-color"))).expect("gradient stop color button");
     now += 1_000_000;
     let out = a11y_click(&mut host, *color, now);
-    assert!(out.actions().iter().any(|a| matches!(a, UiAction::GradientColorMenu { target } if target.index == 1)));
+    assert!(out.ui_actions().any(|a| matches!(a, UiAction::GradientColorMenu { target } if target.index == 1)));
     let before = p6_gradient_value(&session, panel);
     apply(&mut host, &mut session, &mut snapshot, out, now);
     assert_eq!(p6_gradient_value(&session, panel), before);
@@ -7979,7 +8105,7 @@ fn p6_gradient_journey(panel: Panel) {
     let (reset, _) = tree.nodes.iter().find(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("gradient-") && id.ends_with("-reset"))).expect("gradient reset");
     now += 1_000_000;
     let out = a11y_click(&mut host, *reset, now);
-    assert!(out.actions().iter().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Reset, .. } })));
+    assert!(out.ui_actions().any(|a| matches!(a, UiAction::Effect { action: EffectAction::Gradient { edit: GradientEdit::Reset, .. } })));
     apply(&mut host, &mut session, &mut snapshot, out, now);
     assert_eq!(p6_gradient_value(&session, panel), original);
 }
@@ -8016,7 +8142,7 @@ fn p6_palette_swatch_context_renames_clicked_color_after_owner_selection_and_ret
     let point = rect_center(non_empty_bounds(button));
     let opener = *opener;
     let initial = host.secondary_click(point, 1_000_000);
-    assert!(initial.actions().is_empty());
+    assert!(initial.ui_actions().next().is_none());
     assert!(host.active_menu_popup().is_some());
     assert_eq!(session.state().color_library.selected, Some(first));
     host.close_menu_popup();
@@ -8025,13 +8151,13 @@ fn p6_palette_swatch_context_renames_clicked_color_after_owner_selection_and_ret
     let tree = host.build_accessibility_tree();
     assert!(tree.nodes.iter().find(|(id, _)| *id == opener).unwrap().1.supports_action(accesskit::Action::ShowContextMenu));
     let opened = a11y_action(&mut host, accesskit::Action::ShowContextMenu, opener, None, 2_100_000);
-    assert!(opened.actions().is_empty() && host.active_menu_popup().is_some());
+    assert!(opened.ui_actions().next().is_none() && host.active_menu_popup().is_some());
     assert!(host.close_menu_popup());
     host.build_scene(viewport, 1.0, Some(true), 2_200_000);
     for (keysym, shift) in [(ctk::text_edit::KEYSYM_MENU, false), (ctk::text_edit::KEYSYM_F10, true)] {
         let key = KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers { shift, ..Default::default() } };
         let opened = host.key_event(&key, 2_300_000);
-        assert!(opened.actions().is_empty() && host.active_menu_popup().is_some());
+        assert!(opened.ui_actions().next().is_none() && host.active_menu_popup().is_some());
         assert!(host.close_menu_popup());
         host.build_scene(viewport, 1.0, Some(true), 2_400_000);
         assert_eq!(host.focused_a11y_node(), Some(opener));
@@ -8041,7 +8167,7 @@ fn p6_palette_swatch_context_renames_clicked_color_after_owner_selection_and_ret
     assert!(menu.items.iter().any(|item| matches!(item.action, Some(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Remove { id } } }) if id == clicked)));
     let rename = menu.items.iter().find(|item| matches!(item.action, Some(UiAction::PaletteCommand { command: PaletteCommand::RenameColor { id }, .. }) if id == clicked)).unwrap().rect;
     let picked = host.popup_pointer_click([rename.x + rename.width * 0.5, rename.y + rename.height * 0.5]);
-    let action = picked.actions().into_iter().find(|a| matches!(a, UiAction::PaletteCommand { command: PaletteCommand::RenameColor { id }, .. } if *id == clicked)).expect("clicked swatch rename action");
+    let action = picked.into_ui_actions().find(|a| matches!(a, UiAction::PaletteCommand { command: PaletteCommand::RenameColor { id }, .. } if *id == clicked)).expect("clicked swatch rename action");
     assert!(!host.text_input_active(), "editor must wait for selection receipt");
     host.update_snapshot(snapshot.clone(), 4_000_000);
     assert!(!host.text_input_active(), "stale snapshot must not open the wrong editor");
@@ -8057,8 +8183,8 @@ fn p6_palette_swatch_context_renames_clicked_color_after_owner_selection_and_ret
     a11y_action(&mut host, accesskit::Action::SetValue, *field, Some(accesskit::ActionData::Value("Renamed clicked color".into())), 6_000_000);
     let enter = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: Default::default() };
     let committed = host.key_event(&enter, 7_000_000);
-    assert!(committed.actions().iter().any(|a| matches!(a, UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Rename { id, name } } } if *id == clicked && name == "Renamed clicked color")));
-    for action in committed.actions() { session.dispatch(action).unwrap(); }
+    assert!(committed.ui_actions().any(|a| matches!(a, UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Rename { id, name } } } if *id == clicked && name == "Renamed clicked color")));
+    for action in committed.into_ui_actions() { session.dispatch(action).unwrap(); }
     assert_eq!(session.state().color_library.swatch(clicked).unwrap().name, "Renamed clicked color");
     assert_eq!(session.state().color_library.swatch(first).unwrap().name, "First color");
     snapshot = snap_from(&mut session, Some(&snapshot), host.next_action_seq());
@@ -8074,8 +8200,8 @@ fn p6_palette_swatch_context_renames_clicked_color_after_owner_selection_and_ret
     let menu = host.active_menu_popup().expect("swatch hold opens menu without selecting/reordering");
     let remove = menu.items.iter().find(|item| matches!(item.action, Some(UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::Remove { id } } }) if id == clicked)).unwrap().rect;
     let removed = host.popup_pointer_click([remove.x + remove.width * 0.5, remove.y + remove.height * 0.5]);
-    assert_eq!(removed.actions(), vec![library(ColorLibraryAction::Remove { id: clicked })]);
-    session.dispatch(removed.actions().pop().unwrap()).unwrap();
+    assert!(removed.ui_actions().eq([&library(ColorLibraryAction::Remove { id: clicked })]));
+    session.dispatch(removed.into_ui_actions().next_back().unwrap()).unwrap();
     assert!(session.state().color_library.swatch(clicked).is_none());
     assert!(session.state().color_library.swatch(first).is_some());
 }
@@ -8113,7 +8239,7 @@ fn mounted_color_slots_and_wheel_use_the_owner_context_and_restore_focus() {
     assert_eq!(session.state().display_colors().slot, ColorSlot::Foreground);
     let edit_row = host.active_menu_popup().unwrap().items[0].rect;
     let pick = host.popup_pointer_click([edit_row.x + edit_row.width * 0.5, edit_row.y + edit_row.height * 0.5]);
-    assert_eq!(pick.actions(), [UiAction::ColorSlotMenu { slot, library: false }]);
+    assert!(pick.ui_actions().eq([&UiAction::ColorSlotMenu { slot, library: false }]));
     assert_eq!(host.focused_a11y_node(), Some(node));
     host.build_scene(viewport, 1.0, Some(true), 2_000_000);
     let key = KeyPress { keysym: ctk::text_edit::KEYSYM_F10, utf8: String::new(), modifiers: KeyModifiers { shift: true, ..Default::default() } };
@@ -8129,23 +8255,23 @@ fn mounted_color_slots_and_wheel_use_the_owner_context_and_restore_focus() {
     let deadline = host.next_timer_ns().unwrap();
     host.tick_timers(deadline + 1);
     assert_menu(&host, &menu);
-    assert!(host.pen_event(ContactPhase::Up, point, viewport, deadline + 2).actions().is_empty());
+    assert!(host.pen_event(ContactPhase::Up, point, viewport, deadline + 2).ui_actions().next().is_none());
     host.close_menu_popup();
     host.build_scene(viewport, 1.0, Some(true), deadline + 3);
 
     let t = deadline + 100_000_000;
     host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, t);
     let select = host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 1);
-    assert!(select.actions_iter().any(|a| matches!(a, UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } })));
-    for a in select.actions() { session.dispatch(a).unwrap(); }
+    assert!(select.ui_actions().any(|a| matches!(a, UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } })));
+    for a in select.into_ui_actions() { session.dispatch(a).unwrap(); }
     let selected = snap_from(&mut session, Some(&initial), 10);
     host.update_snapshot(selected.clone(), t + 2);
     host.build_scene(viewport, 1.0, Some(true), t + 3);
     let edit = host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, t + 50_000_000);
-    assert_eq!(edit.actions(), [UiAction::ColorSlotMenu { slot, library: false }]);
-    for a in edit.actions() { session.dispatch(a).unwrap(); }
+    assert!(edit.ui_actions().eq([&UiAction::ColorSlotMenu { slot, library: false }]));
+    for a in edit.into_ui_actions() { session.dispatch(a).unwrap(); }
     assert!(session.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::ColorSlot { slot: ColorSlot::Background, library: false })));
-    assert!(host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 50_000_001).actions().is_empty());
+    assert!(host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 50_000_001).ui_actions().next().is_none());
 
     let wheel = host.target_rect(TargetQuery::ColorWheel).unwrap();
     let center = [wheel.x + wheel.width * 0.5, wheel.y + wheel.height * 0.5];
@@ -8169,14 +8295,14 @@ fn mounted_color_slots_and_wheel_use_the_owner_context_and_restore_focus() {
     p6_show_panel(&mut other, Panel::Color);
     host.update_snapshot(apply_host_measurements(&mut other, viewport, 1.0, 12), t + 63_000_000);
     assert!(host.active_menu_popup().is_none());
-    assert!(a11y_click(&mut host, stale_row, t + 63_000_001).actions().is_empty());
+    assert!(a11y_click(&mut host, stale_row, t + 63_000_001).ui_actions().next().is_none());
     host.build_scene(viewport, 1.0, Some(true), t + 64_000_000);
     assert!(host.pen_event(ContactPhase::Down, point, viewport, t + 65_000_000).consumed);
     let due = host.next_timer_ns().unwrap();
     host.update_snapshot(selected, t + 66_000_000);
     host.build_scene(viewport, 1.0, Some(true), t + 67_000_000);
-    assert!(host.tick_timers(due + 1).actions().is_empty() && host.active_menu_popup().is_none());
-    assert!(host.pen_event(ContactPhase::Up, point, viewport, due + 2).actions().is_empty());
+    assert!(host.tick_timers(due + 1).ui_actions().next().is_none() && host.active_menu_popup().is_none());
+    assert!(host.pen_event(ContactPhase::Up, point, viewport, due + 2).ui_actions().next().is_none());
 }
 
 
@@ -8199,21 +8325,21 @@ fn mounted_color_drag_cannot_retarget_or_cancel_a_replacement_contact() {
         let [x, y] = geom.disc_marker(sv);
         [rect.x + x, rect.y + y]
     };
-    let dispatch = |s: &mut UiSession<DummyRenderer>, actions: Vec<UiAction>| {
-        for action in actions { s.dispatch(action).unwrap(); }
+    let dispatch = |s: &mut UiSession<DummyRenderer>, out: crate::UiEventOutcome| {
+        for action in out.into_ui_actions() { s.dispatch(action).unwrap(); }
     };
     let initial_color = session.state().display_colors().clone();
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, world([0.7, 0.6]), viewport, 2);
     assert!(down.consumed && host.has_pointer_capture());
-    dispatch(&mut session, down.actions());
+    dispatch(&mut session, down);
     assert_ne!(session.state().display_colors(), &initial_color);
     session.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
     let selected = session.state().display_colors().clone();
     let stale = host.pointer_event(ContactPhase::Move, PointerButton::Primary, world([0.3, 0.2]), viewport, 3);
-    dispatch(&mut session, stale.actions());
+    dispatch(&mut session, stale);
     assert_eq!(session.state().display_colors(), &selected, "held wheel cannot retarget to another slot");
-    let delayed = host.pointer_leave(viewport, 4).actions();
-    assert!(!delayed.is_empty());
+    let delayed = host.pointer_leave(viewport, 4);
+    assert!(delayed.ui_actions().next().is_some());
     let newer = snap_from(&mut session, Some(&initial), 10);
     host.update_snapshot(newer, 5);
     host.build_scene(viewport, 1., Some(true), 6);
@@ -8221,18 +8347,18 @@ fn mounted_color_drag_cannot_retarget_or_cancel_a_replacement_contact() {
     assert!(host.hit_probe(&[world([0.4, 0.5])])[0].as_ref().is_some_and(|hit| hit.contains("ColorWheelStage")),
         "prior presented wheel remains physically hittable");
     let old_down = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, world([0.4, 0.5]), viewport, 7), 1);
-    assert!(old_down.actions().is_empty() && !host.has_pointer_capture(), "presented old slot cannot be rebound to a new model");
+    assert!(old_down.ui_actions().next().is_none() && !host.has_pointer_capture(), "presented old slot cannot be rebound to a new model");
     host.ack_scene_presented(2);
     let before_replacement = session.state().display_colors().clone();
     let new_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, world([0.9, 0.7]), viewport, 8);
     assert!(new_down.consumed && host.has_pointer_capture());
-    dispatch(&mut session, new_down.actions());
+    dispatch(&mut session, new_down);
     let picked = session.state().display_colors().clone();
     assert_ne!(&picked, &before_replacement);
     dispatch(&mut session, delayed);
     assert_eq!(session.state().display_colors(), &picked, "late cancel must not restore successor");
     let new_cancel = host.pointer_leave(viewport, 9);
-    dispatch(&mut session, new_cancel.actions());
+    dispatch(&mut session, new_cancel);
     assert_eq!(session.state().display_colors(), &before_replacement);
 }
 

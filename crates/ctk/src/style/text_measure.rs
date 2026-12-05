@@ -161,10 +161,10 @@ impl FontSource for SystemFontSource {
                 (g, ids)
             }).collect()
         };
-        if let Some((_, ids)) = family_ids.iter().find(|(g, _)| *g == GenericFamily::SansSerif) {
-            if let Some(font_cx) = self.font_cx.as_mut() {
-                font_cx.collection.set_generic_families(GenericFamily::SansSerif, ids.iter().copied());
-            }
+        if let Some((_, ids)) = family_ids.iter().find(|(g, _)| *g == GenericFamily::SansSerif)
+            && let Some(font_cx) = self.font_cx.as_mut()
+        {
+            font_cx.collection.set_generic_families(GenericFamily::SansSerif, ids.iter().copied());
         }
         let mut packages = Vec::new();
         for (generic, ids) in family_ids {

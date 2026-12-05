@@ -1,9 +1,9 @@
-use ctk::{HitRegistry as GenericHitRegistry, LocalHit, OwnedHits};
-pub use ctk::{WindowCommand, WindowControlButton};
+use ctk::{LocalHit, OwnedHits};
+use ctk::WindowControlButton;
 use layer_ui::{ApplicationMenu, CloseDecision, ColorSlot, DrawerAnchor, Panel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DrawerId {
+pub(crate) enum DrawerId {
     Header(u32),
     Tile { panel: Panel, tile: u32 },
     Column { column: u32, group: u32 },
@@ -59,14 +59,14 @@ pub enum TargetQuery {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PanelSlot {
+pub(crate) enum PanelSlot {
     Group(u32),
     Drawer(DrawerId),
     Bubble(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ComponentKey {
+pub(crate) enum ComponentKey {
     Header,
     Bridges,
     CollapsedColumn(u32),
@@ -80,5 +80,4 @@ pub enum ComponentKey {
     Panel(PanelSlot, Panel),
 }
 
-pub type HitRegistry = GenericHitRegistry<LocalHit>;
-pub type SceneHits = OwnedHits<LocalHit, ComponentKey>;
+pub(crate) type SceneHits = OwnedHits<LocalHit, ComponentKey>;

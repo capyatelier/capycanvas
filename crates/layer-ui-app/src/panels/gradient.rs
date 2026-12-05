@@ -1,43 +1,24 @@
 use accesskit::{Action, NodeId, Role};
-use ctk::{Interaction, KeyPress, PointerEvent, PointerPhase, Update, hash_key};
+use ctk::{Interaction, PointerEvent, PointerPhase, Update, hash_key};
 use ctk_scene::{CursorIcon, Radii, Rect, TextAlign};
 use layer_core::EffectValue;
-use layer_ui::{ContactPhase, ContextMenu, EffectAction, GradientColorTarget, GradientDestination, GradientEdit, MessageId, NumericControl, NumericOperation, PropertyControl, UiAction};
-use layer_ui_kit::components::{charts::{HdrSwatchTileSpec, hdr_headroom, paint_hdr_swatch_tile}, controls::{GradientBarGeometry, GradientEditorLayout, TextRole}, number_row::paint_numeric_readout};
+use layer_ui::{ContactPhase, GradientColorTarget, GradientDestination, GradientEdit, GradientStopContact, GradientTrack, MessageId, NumericControl, NumericOperation, PropertyControl, UiAction};
+use layer_ui_kit::components::{charts::{HdrSwatchTileSpec, hdr_headroom, paint_hdr_swatch_tile}, controls::{GradientEditorLayout, TextRole}, number_row::paint_numeric_readout};
 
 use crate::{SliderId, a11y::slider_input_node_id, inventory::ElementKind, panel_ctx::{PanelContentContext, resolve_slider_fill_and_text}, targets::A11yBinding};
-use super::{AppIntent, NumericPanelControls, PanelButtonOptions, PanelEventCtx, PanelPart, PanelPartKey, bind_panel_button, linear_srgb_from_rgb_color, menu_choice, paint_context_menu_button};
+use super::{AppIntent, NumericPanelControls, PanelButtonOptions, PanelIcon, PanelEvent, PanelPart, PanelPartKey, bind_panel_button, paint_panel_icon_button, linear_srgb_from_rgb_color, selected_choice_menu, paint_context_menu_button};
 
 const POLICY_GRADIENT_FAST_STEPS: f64 = 10.0;
 
-fn edit_action(target: &GradientDestination, edit: GradientEdit) -> UiAction {
-    UiAction::Effect { action: EffectAction::Gradient { target: target.clone(), edit } }
-}
-
-fn edit_intent(target: &GradientDestination, edit: GradientEdit, phase: Option<ContactPhase>) -> AppIntent {
-    let action = EffectAction::Gradient { target: target.clone(), edit };
-    AppIntent::from(UiAction::Effect { action: if let Some(phase) = phase { EffectAction::Gesture { phase, action: Box::new(action) } } else { action } })
-}
-
 pub(crate) fn position_action(target: &GradientDestination, index: usize, operation: NumericOperation, phase: Option<ContactPhase>) -> AppIntent {
-    edit_intent(target, GradientEdit::Position { index, operation }, phase)
+    target.edit_action(GradientEdit::Position { index, operation }, phase).into()
 }
 
-fn stop_edit(index: Option<usize>, position: f32) -> GradientEdit {
-    GradientEdit::Stop { index, position, color: None, remove: false }
-}
+struct StopDrag { target: GradientDestination, contact: GradientStopContact, origin_x: f32 }
 
-struct StopDrag {
-    target: GradientDestination,
-    index: usize,
-    position: f32,
-    origin_x: f32,
-    span: f32,
-}
 impl StopDrag {
     fn contact(&self, phase: ContactPhase, x: f32) -> AppIntent {
-        let position = (self.position + (x - self.origin_x) / self.span).clamp(0.0, 1.0);
-        edit_intent(&self.target, stop_edit(Some(self.index), position), Some(phase))
+        self.target.edit_action(self.contact.moved_edit(x - self.origin_x), Some(phase)).into()
     }
 }
 
@@ -55,14 +36,9 @@ impl GradientEditor {
         match event.phase {
             PointerPhase::Down => {
                 let Some(PanelPart::GradientBar { target, positions, can_add, node, .. }) = part else { return None; };
-                let geom = GradientBarGeometry::new(rect);
-                let position = geom.position(event.pos[0]);
-                let existing = geom.nearest(positions, event.pos[0]);
-                if existing.is_none() && !can_add { return Some(Update::consumed()); }
-                let index = existing.unwrap_or_else(|| positions.partition_point(|pos| *pos < position));
-                let position = existing.map_or(position, |i| positions[i]);
-                let intent = edit_intent(target, stop_edit(existing, position), Some(ContactPhase::Down));
-                self.drag = Some(StopDrag { target: target.clone(), index, position, origin_x: event.pos[0], span: geom.span });
+                let Some(contact) = GradientTrack::new(rect.width).begin(positions.iter().copied(), event.pos[0] - rect.x, *can_add) else { return Some(Update::consumed()); };
+                let intent = target.edit_action(contact.initial_edit(), Some(ContactPhase::Down)).into();
+                self.drag = Some(StopDrag { target: target.clone(), contact, origin_x: event.pos[0] });
                 Some(Update::intent(intent).with_capture().with_focus(*node))
             }
             PointerPhase::Move => self.drag.as_ref().map(|d| Update::intent(d.contact(ContactPhase::Move, event.pos[0]))),
@@ -71,28 +47,26 @@ impl GradientEditor {
         }
     }
 
-    pub fn key(&mut self, key: &KeyPress, focused: Option<NodeId>, ctx: &PanelEventCtx<'_>) -> Update<AppIntent> {
+    pub fn event(&mut self, event: &PanelEvent<'_, '_>) -> Option<Update<AppIntent>> {
         use ctk::text_edit::{KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_ESCAPE, KEYSYM_LEFT, KEYSYM_RIGHT};
-        if key.keysym == KEYSYM_ESCAPE && self.drag.is_some() { return self.cancel(); }
-        if key.modifiers.ctrl || key.modifiers.alt || key.modifiers.logo { return Update::ignored(); }
-        let Some(focused) = focused else { return Update::ignored(); };
-        for (_, hit) in ctx.hits.iter() {
-            if hit.mount != ctx.panel_mount { continue; }
-            let command = ctx.parts.with_panel(*hit, |_, part| {
-                let PanelPart::GradientBar { target, selected, positions, node, .. } = part else { return None; };
-                if *node != focused { return None; }
-                let interior = *selected > 0 && *selected + 1 < positions.len();
-                let edit = match key.keysym {
-                    KEYSYM_BACKSPACE | KEYSYM_DELETE if interior => GradientEdit::Stop { index: Some(*selected), position: positions[*selected], color: None, remove: true },
-                    KEYSYM_LEFT | KEYSYM_RIGHT if interior => GradientEdit::Position { index: *selected,
-                        operation: NumericOperation::Step { steps: if key.keysym == KEYSYM_LEFT { -1.0 } else { 1.0 } * if key.modifiers.shift { POLICY_GRADIENT_FAST_STEPS } else { 1.0 } } },
-                    _ => return None,
-                };
-                Some(edit_intent(target, edit, None))
-            }).flatten();
-            if let Some(command) = command { return Update::intent(command); }
+        match event {
+            PanelEvent::Pointer { event, part, hit_rect, .. } => self.pointer(event, *part, *hit_rect),
+
+            PanelEvent::Key { key, .. } if key.keysym == KEYSYM_ESCAPE && self.dragging() => Some(self.cancel()),
+            PanelEvent::Key { key, hit: Some(hit), ctx, .. } if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo =>
+                ctx.parts.with_panel(*hit, |_, part| {
+                    let PanelPart::GradientBar { target, selected, positions, .. } = part else { return None; };
+                    if !GradientTrack::movable_stop(*selected, positions.len()) { return None; }
+                    let edit = match key.keysym {
+                        KEYSYM_BACKSPACE | KEYSYM_DELETE => GradientEdit::remove_stop(*selected),
+                        KEYSYM_LEFT | KEYSYM_RIGHT => GradientEdit::step_stop(*selected, if key.keysym == KEYSYM_LEFT { -1. } else { 1. } *
+                            if key.modifiers.shift { POLICY_GRADIENT_FAST_STEPS } else { 1. }),
+                        _ => return None,
+                    };
+                    Some(Update::intent(target.edit_action(edit, None).into()))
+                }).flatten(),
+            _ => None,
         }
-        Update::ignored()
     }
 
     pub fn paint(&self, ctx: &mut PanelContentContext<'_>, rect: Rect, control: &PropertyControl, numbers: &NumericPanelControls, enabled: bool) {
@@ -105,17 +79,14 @@ impl GradientEditor {
         let author = |name: &str| match target { GradientDestination::Tool { .. } => format!("gradient-{name}"), GradientDestination::Effect { key, .. } => format!("gradient-{key}-{name}") };
         let layout = GradientEditorLayout::compute(rect, &m);
         ctx.text(layout.label, &control.label, TextRole::CaptionSecondary, TextAlign::Start);
-        let selected = model.interpolations.iter().find(|(value, _)| *value == gradient.interpolation).map(|(_, label)| label.as_str()).unwrap_or("");
-        let menu = enabled.then(|| ContextMenu { title: model.interpolation_label.clone(), sections: vec![model.interpolations.iter().map(|(value, label)| {
-            menu_choice(label, edit_action(target, GradientEdit::Interpolation { value: *value }), *value == gradient.interpolation)
-        }).collect()] });
-        paint_context_menu_button(ctx, layout.interpolation, None, selected, key("interpolation"), menu);
+        let (selected, menu) = selected_choice_menu(&model.interpolation_label, gradient.interpolation, enabled,
+            model.interpolations.iter().map(|(value, label)| (*value, label)), |value| target.edit_action(GradientEdit::Interpolation { value }, None));
+        paint_context_menu_button(ctx, layout.interpolation, None, &selected, key("interpolation"), menu);
         let button = |ctx: &mut PanelContentContext<'_>, rect, label: &str, icon: &'static str, name: &str, edit, enabled| {
             let action_key = key(name);
-            let state = ctx.action_state(action_key, enabled);
-            ctx.icon_button(ElementKind::Button, rect, m.radius.control, icon, m.icon.md, state, false);
             let author_id = ctx.declares_a11y().then(|| author(name));
-            bind_panel_button(ctx, rect, action_key, edit_action(target, edit), label, PanelButtonOptions { enabled, author_id: author_id.as_deref(), ..Default::default() });
+            paint_panel_icon_button(ctx, rect, action_key, target.edit_action(edit, None), label,
+                PanelButtonOptions { enabled, author_id: author_id.as_deref(), ..Default::default() }, PanelIcon::Standard(icon));
         };
         button(ctx, layout.reverse, &model.reverse_label, "layer-flip-horizontal-symbolic", "reverse", GradientEdit::Reverse, enabled);
         button(ctx, layout.reset, &loc.text(MessageId::NATIVE_COLOR_RESET_GRADIENT), "layer-reset-symbolic", "reset", GradientEdit::Reset, enabled);
@@ -125,7 +96,7 @@ impl GradientEditor {
         ctx.record(ElementKind::CustomDrawing, layout.bar.rect, Some(&control.label));
         if enabled {
             let part = PanelPart::GradientBar { target: target.clone(), positions: gradient.stops.iter().map(|s| s.position).collect(), selected: model.selected, can_add: model.can_add, node: bar_node };
-            if let Some((_, world)) = ctx.mount_control(layout.bar.hit_rect, part, bar_node, CursorIcon::Pointer, crate::panel_ctx::MountedFocus::Numeric, None) {
+            if let Some((_, world)) = ctx.mount_control(layout.bar.hit_rect, part, crate::panel_ctx::MountedFocus::Numeric.control(bar_node, CursorIcon::Pointer), None) {
                 let world = world.intersect(ctx.visible_clip());
                 ctx.declare(None, bar_node, || ctk::a11y::focusable_node(Role::Canvas, format!("gradient-bar-{}", key("bar")), loc.text(MessageId::NATIVE_COLOR_ADD_STOP).as_ref(), world));
                 if ctx.declares_a11y() {
@@ -135,20 +106,20 @@ impl GradientEditor {
                         let world = world.intersect(ctx.visible_clip());
                         if world.is_empty() { continue; }
                         let node = ctx.scoped_node(NodeId(hash_key(("gradient-stop", target, i))));
-                        ctx.bind_a11y(node, A11yBinding::Action(edit_action(target, stop_edit(Some(i), stop.position))));
+                        ctx.bind_a11y(node, A11yBinding::Action(target.edit_action(GradientEdit::Stop { index: Some(i), position: stop.position, color: None, remove: false }, None)));
                         ctx.declare(Some(bar_node), node, || {
                             let readout = resolve_slider_fill_and_text(&NumericControl::percent(), stop.position).1;
                             let label = format!("{} {readout}", loc.text(MessageId::TOOL_CONTROL_GROUP_POSITION));
                             let mut n = ctk::a11y::labeled_node(Role::Button, format!("gradient-stop-{}-{i}", key("bar")), label, Some(world));
                             n.add_action(Action::Click);
-                            n.set_selected(i == model.selected);
+                            if i == model.selected { n.set_state_description(loc.text(MessageId::NATIVE_SEARCH_SELECTED).as_ref()); }
                             n
                         });
                     }
                 }
             }
         }
-        let interior = enabled && model.selected > 0 && model.selected + 1 < gradient.stops.len();
+        let interior = enabled && GradientTrack::movable_stop(model.selected, gradient.stops.len());
         let id = SliderId::GradientPosition { target: target.clone(), index: model.selected };
         let numeric = NumericControl::percent();
         let position = ctx.slider_value(&id, stop.position);
@@ -159,7 +130,7 @@ impl GradientEditor {
         paint_numeric_readout(&mut ctx.paint, ctx.theme, layout.position, &readout, state, editing.as_ref().map(|(g, _)| g), editing.as_ref().is_some_and(|(_, invalid)| *invalid));
         ctx.record(ElementKind::TextRun, layout.position, Some(&readout));
         ctx.bind_standalone_numeric(id, layout.position, &numeric, position, interior, editing.is_some());
-        button(ctx, layout.remove, &loc.text(MessageId::NATIVE_COLOR_REMOVE_STOP), "layer-minus-symbolic", "remove", GradientEdit::Stop { index: Some(model.selected), position: stop.position, color: None, remove: true }, interior);
+        button(ctx, layout.remove, &loc.text(MessageId::NATIVE_COLOR_REMOVE_STOP), "layer-minus-symbolic", "remove", GradientEdit::remove_stop(model.selected), interior);
         let headroom = hdr_headroom(snapshot.is_float_document, snapshot.preview_sdr, snapshot.display_headroom);
         let rendition = ctx.optimistic_sdr.unwrap_or(snapshot.sdr_rendition);
         let state = ctx.action_state(key("color"), enabled);

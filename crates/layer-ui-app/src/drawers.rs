@@ -1,20 +1,15 @@
 use std::sync::Arc;
-use accesskit::{NodeId, Role};
-use ctk::a11y::labeled_node;
-use ctk::widget::tab_bar::TabSlideTracker;
-use ctk::{
-    Curve, LocalHit, PointerEvent, PointerPhase, Update, connected_radii, hash_key,
-};
-use ctk_scene::{CursorIcon, Radii, Rect, TransformId};
+use accesskit::NodeId;
+use ctk_scene::CursorIcon;
 use layer_ui::{
-    ColumnDrawerMeasurement, ContentDrawer, DrawerAnchor, DrawerConnection,
+    Bounds, ColumnDrawerMeasurement, ContentDrawer, DrawerAnchor,
     DrawerPlacement, Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::surface::{
-    GlassState, dock_tab_bar, dock_tab_items, drawer_surface_clipped, paint_drawer_columns, panel_grip,
+    GlassState, DockTabFrame, DrawerSurfaceGeometry, PanelShellNode, bind_panel_shell, dock_tab_strip_rect, drawer_surface_clipped, paint_drawer_columns, panel_grip,
 };
 use layer_ui_kit::{
-    CAPY_METRICS, DRAWER_ANIM_DURATION_NS, bounds_to_rect,
+    CAPY_METRICS, DRAWER_ANIM_DURATION_NS,
 };
 use crate::{
     a11y::{COLUMN_DRAWER_BASE, TOOL_DRAWER_NODE_ID, WORKSPACE_CONTAINER_NODE_ID},
@@ -22,25 +17,10 @@ use crate::{
     hit::{ComponentKey, DrawerId, PanelSlot},
     host::{CapyCtx, HostState},
     panel_ctx::{PanelRenderOutput, paint_mounted_panel},
-    panels::AppIntent,
     property_nodes::PropertyTarget,
     retained::CapyPaintCtx,
+    workspace::{DockTabMount, MountedTabStrip, WorkspacePart, reg},
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DrawerPart {
-    Body { id: DrawerId, transform_id: TransformId, tab: Option<(u32, Panel, usize)> },
-    ColumnGrip { group: u32, panel: Panel, transform_id: TransformId },
-}
-impl DrawerPart {
-    pub fn part_key(&self) -> u64 {
-        match self {
-            Self::Body { id, tab: None, .. } => hash_key((1u8, *id)),
-            Self::Body { id, tab: Some((group, panel, _)), .. } => hash_key((3u8, *id, *group, *panel)),
-            Self::ColumnGrip { group, panel, .. } => hash_key((2u8, *group, *panel)),
-        }
-    }
-}
 
 pub(crate) fn all_drawers(snap: &UiSnapshot) -> impl Iterator<Item = &ContentDrawer> + Clone {
     snap.customization.drawer.iter().chain(snap.customization.column_drawers.iter())
@@ -48,10 +28,7 @@ pub(crate) fn all_drawers(snap: &UiSnapshot) -> impl Iterator<Item = &ContentDra
 pub(crate) fn find_drawer(snap: &UiSnapshot, id: DrawerId) -> Option<&ContentDrawer> {
     all_drawers(snap).find(|d| DrawerId::from_anchor(d.anchor) == id)
 }
-pub(crate) fn drawer_column_group(snap: &UiSnapshot, id: DrawerId) -> Option<u32> {
-    match find_drawer(snap, id)?.anchor { DrawerAnchor::Column { group, .. } => Some(group), _ => None }
-}
-pub use layer_ui_kit::components::surface::resolve_drawer_placement;
+pub use layer_ui_kit::components::surface::{drawer_slide_progress, resolve_drawer_placement};
 pub fn measure_column_drawers_action(snapshot: &UiSnapshot, viewport: [f32; 2]) -> UiAction {
     let layout = &snapshot.layout.workspace.layout;
     let measurements = snapshot.customization.column_drawers.iter().filter_map(|drawer| {
@@ -62,70 +39,56 @@ pub fn measure_column_drawers_action(snapshot: &UiSnapshot, viewport: [f32; 2]) 
     }).collect();
     UiAction::MeasureColumnDrawers { measurements }
 }
-pub fn drawer_slide_progress(elapsed_ns: u64, reduced_motion: bool) -> f32 {
-    if reduced_motion || elapsed_ns >= DRAWER_ANIM_DURATION_NS {
-        return 1.0;
-    }
-    let raw = (elapsed_ns as f32 / DRAWER_ANIM_DURATION_NS as f32).clamp(0.0, 1.0);
-    Curve::EASE_OUT_CUBIC.sample(raw)
-}
-pub fn drawer_interpolated_placement(
-    from: &DrawerPlacement, to: &DrawerPlacement, elapsed_ns: u64, reduced_motion: bool,
-) -> DrawerPlacement {
-    to.interpolate_from(from, drawer_slide_progress(elapsed_ns, reduced_motion))
-}
 #[derive(Clone)]
 pub(crate) struct DrawerTransition {
-    from: DrawerPlacement,
+    from: Bounds,
     start_ns: u64,
     pub(crate) retiring: Option<Arc<UiSnapshot>>,
 }
 
 impl DrawerTransition {
-    fn sample(&self, target: &DrawerPlacement, now_ns: u64, reduced_motion: bool) -> DrawerPlacement {
-        let end = if self.retiring.is_some() { target.closed() } else { target.clone() };
-        drawer_interpolated_placement(&self.from, &end, now_ns.saturating_sub(self.start_ns), reduced_motion)
+    fn sample(&self, target: &DrawerPlacement, now_ns: u64, reduced: bool) -> Bounds {
+        let end = if self.retiring.is_some() { target.closed_bounds() } else { target.bounds };
+        end.interpolate_from(self.from, drawer_slide_progress(now_ns.saturating_sub(self.start_ns), reduced))
     }
 }
 
 pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, now_ns: u64) {
-    let next_ids: Vec<_> = all_drawers(next).map(|d| DrawerId::from_anchor(d.anchor)).collect();
+    let previous = state.snapshot.clone().filter(|s| s.layout.workspace_id == next.layout.workspace_id);
     let reduced = state.motion.reduced_motion();
     let viewport = state.last_viewport;
-    let place = |snap: &UiSnapshot, id| resolve_drawer_placement(
-        find_drawer(snap, id)?, &snap.layout.workspace.layout, viewport, &CAPY_METRICS,
-    );
-    for &id in &state.open_drawers {
-        if next_ids.contains(&id) { continue }
-        let source = state.snapshot.clone().and_then(|snap| {
-            let target = place(&snap, id)?;
-            let from = state.drawer_transitions.get(&id)
-                .map_or_else(|| target.clone(), |t| t.sample(&target, now_ns, reduced));
-            Some((snap, from))
-        });
-        if !reduced && let Some((snap, from)) = source {
-            state.drawer_transitions.insert(id, DrawerTransition { from, start_ns: now_ns, retiring: Some(snap) });
-            state.shell.glass.mark_moving(GlassSurfaceId::Drawer(id));
-        } else {
-            state.drawer_transitions.remove(&id);
-            state.shell.glass.remove(GlassSurfaceId::Drawer(id));
+    let place = |snap: &UiSnapshot, drawer: &ContentDrawer|
+        resolve_drawer_placement(drawer, &snap.layout.workspace.layout, viewport, &CAPY_METRICS);
+    if let Some(snap) = previous.as_ref() {
+        for drawer in all_drawers(snap) {
+            let id = DrawerId::from_anchor(drawer.anchor);
+            if find_drawer(next, id).is_some() { continue; }
+            if !reduced && let Some(target) = place(snap, drawer) {
+                let from = state.drawer_transitions.get(&id).map_or(target.bounds, |t| t.sample(&target, now_ns, reduced));
+                state.drawer_transitions.insert(id, DrawerTransition { from, start_ns: now_ns, retiring: Some(snap.clone()) });
+                state.shell.glass.mark_moving(GlassSurfaceId::Drawer(id));
+            } else {
+                state.drawer_transitions.remove(&id);
+                state.shell.glass.remove(GlassSurfaceId::Drawer(id));
+            }
         }
-        state.shell.epochs.bump_glass();
     }
-    for &id in &next_ids {
-        if state.open_drawers.contains(&id) { continue }
-        if reduced { continue }
-        if let Some(target) = place(next, id) {
+    if reduced { return; }
+    for drawer in all_drawers(next) {
+        let id = DrawerId::from_anchor(drawer.anchor);
+        if previous.as_deref().is_some_and(|s| find_drawer(s, id).is_some()) { continue; }
+        if let Some(target) = place(next, drawer) {
             let from = state.drawer_transitions.get(&id)
-                .and_then(|t| t.retiring.as_deref().and_then(|snap| place(snap, id))
-                    .map(|previous| t.sample(&previous, now_ns, reduced)))
-                .unwrap_or_else(|| target.closed());
+                .and_then(|t| {
+                    let snap = t.retiring.as_deref()?;
+                    let previous = place(snap, find_drawer(snap, id)?)?;
+                    Some(t.sample(&previous, now_ns, reduced))
+                })
+                .unwrap_or_else(|| target.closed_bounds());
             state.drawer_transitions.insert(id, DrawerTransition { from, start_ns: now_ns, retiring: None });
             state.shell.glass.mark_moving(GlassSurfaceId::Drawer(id));
-            state.shell.epochs.bump_glass();
         }
     }
-    state.open_drawers = next_ids;
 }
 
 pub(crate) fn settle_drawer_transitions(state: &mut HostState, now_ns: u64) -> bool {
@@ -140,153 +103,107 @@ pub(crate) fn settle_drawer_transitions(state: &mut HostState, now_ns: u64) -> b
             state.shell.glass.mark_settled(GlassSurfaceId::Drawer(id));
         }
     }
-    if !done.is_empty() { state.shell.epochs.bump_glass(); }
     !done.is_empty()
-}
-
-struct ResolvedDrawerFrame<'a> {
-    snapshot: &'a UiSnapshot, drawer: &'a ContentDrawer, placement: DrawerPlacement,
-    rect: Rect, content_rect: Rect, connection: Option<DrawerConnection>, radii: Radii,
-    tx: TransformId, glass: GlassState, animating: bool,
-}
-fn resolve_drawer_frame<'a>(ctx: &'a CapyCtx<'_>, id: DrawerId) -> Option<ResolvedDrawerFrame<'a>> {
-    let (f, s) = (ctx.frame(), ctx.state());
-    let transition = s.drawer_transitions.get(&id);
-    let retiring = transition.is_some_and(|t| t.retiring.is_some());
-    let snapshot = transition.and_then(|t| t.retiring.as_deref()).or(f.snapshot)?;
-    let layout = if retiring { &snapshot.layout.workspace.layout } else { f.effective_layout? };
-    let drawer = find_drawer(snapshot, id)?;
-    let target = resolve_drawer_placement(drawer, layout, f.viewport, &f.theme.metrics)?;
-    let placement = transition.map_or_else(|| target.clone(), |t| t.sample(&target, f.now_ns, s.motion.reduced_motion())).snapped(f.scale);
-    let rect = bounds_to_rect(placement.bounds);
-    if rect.width < 1.0 || rect.height < 1.0 { return None; }
-    let content_rect = Rect::new(rect.x, rect.y, target.bounds.width, target.bounds.height);
-    let tx = s.allocator.id_for(PropertyTarget::Drawer(id));
-    let animating = transition.is_some();
-    let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Drawer(id), animating);
-    let r = f.theme.metrics.radius.surface;
-    let connection = placement.connection().filter(|c| !bounds_to_rect(c.bounds).is_empty());
-    let radii = connection.map_or(Radii::uniform(r), |c| connected_radii(r, c.square_corners));
-    Some(ResolvedDrawerFrame {
-        snapshot, drawer, placement, rect, content_rect, connection, radii, tx,
-        glass: GlassState::new(mode, bd), animating,
-    })
 }
 
 pub(crate) struct DrawerComponent {
     pub(crate) id: DrawerId,
     pub(crate) panel_output: PanelRenderOutput,
-    tab_slides: TabSlideTracker<Panel>,
-    slide_active: bool,
+    tab_strip: MountedTabStrip,
 }
 impl DrawerComponent {
     pub(crate) fn new(id: DrawerId) -> Self {
-        Self { id, panel_output: PanelRenderOutput::default(), tab_slides: TabSlideTracker::new(), slide_active: false }
+        Self { id, panel_output: PanelRenderOutput::default(), tab_strip: MountedTabStrip::default() }
     }
-    pub(crate) fn has_active_slide(&self) -> bool { self.slide_active }
-    pub(crate) fn visible(&self, ctx: &CapyCtx<'_>) -> bool { resolve_drawer_frame(ctx, self.id).is_some() }
+    pub(crate) fn has_active_slide(&self) -> bool { self.tab_strip.active }
+    pub(crate) fn tab_allocation(&self) -> Option<(u32, &Arc<ctk::widget::tab_bar::DockTabAllocation>)> { self.tab_strip.allocation() }
     pub(crate) fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
         self.panel_output = PanelRenderOutput::default();
-        self.slide_active = false;
-        let Some(df) = resolve_drawer_frame(ctx, self.id) else { return };
+        self.tab_strip.begin_build();
         let (f, s) = (ctx.frame(), ctx.state());
-        let (theme, m, tx, loc) = (&f.theme, &f.theme.metrics, df.tx, &df.snapshot.settings.localization);
+        let transition = s.drawer_transitions.get(&self.id);
+        let retiring = transition.and_then(|t| t.retiring.as_deref());
+        let Some(snapshot) = retiring.or(f.snapshot) else { return };
+        let Some(layout) = retiring.map(|s| &s.layout.workspace.layout).or(f.effective_layout) else { return };
+        let Some(drawer) = find_drawer(snapshot, self.id) else { return };
+        if drawer.tabs.is_none() { self.tab_strip.clear(); }
+        let (theme, m, loc) = (&f.theme, &f.theme.metrics, &snapshot.settings.localization);
+        let Some(mut placement) = resolve_drawer_placement(drawer, layout, f.viewport, m) else { return };
+        let full = placement.bounds;
+        if let Some(t) = transition { placement.bounds = t.sample(&placement, f.now_ns, s.motion.reduced_motion()); }
+        let placement = placement.snapped(f.scale);
+        let Some(geometry) = DrawerSurfaceGeometry::resolve(&placement, full, m) else { return };
+        let (rect, content, radii) = (geometry.rect, geometry.content, geometry.radii);
+        let tx = s.allocator.id_for(PropertyTarget::Drawer(self.id));
+        let animating = transition.is_some();
+        let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Drawer(self.id), animating);
+        let glass = GlassState::new(mode, bd);
         let Some(drawer_mount) = out.mount_id(&ComponentKey::Drawer(self.id)) else { return };
-        let column_group = match df.drawer.anchor {
+        let column_group = match drawer.anchor {
             DrawerAnchor::Column { group, .. } => Some(group),
             _ => None,
         };
-        let mut table = s.parts_builder.take_drawer(drawer_mount);
-        let body_hit = table.register_hit(
-            drawer_mount,
-            DrawerPart::Body { id: self.id, transform_id: tx, tab: None }.part_key(),
-            DrawerPart::Body { id: self.id, transform_id: tx, tab: None },
-        );
-        let active_panel = df.drawer.tabs.as_ref().map(|t| t.active)
-            .or_else(|| df.drawer.columns.first().and_then(|c| c.first()).copied())
+        let mut table = crate::targets::MountedParts::take_workspace(&s.parts_builder, drawer_mount);
+        let body_hit = reg(&mut table, drawer_mount, WorkspacePart::DrawerBody { id: self.id, transform_id: tx });
+        let active_panel = drawer.tabs.as_ref().map(|t| t.active)
+            .or_else(|| drawer.columns.first().and_then(|c| c.first()).copied())
             .unwrap_or(Panel::Layers);
         let grip_hit = column_group.map(|group| {
-            let p = DrawerPart::ColumnGrip { group, panel: active_panel, transform_id: tx };
-            table.register_hit(drawer_mount, p.part_key(), p)
+            reg(&mut table, drawer_mount, WorkspacePart::GroupGrip { group, panel: active_panel, transform_id: tx })
         });
-        let has_tab_bar = df.drawer.tabs.is_some();
-        let tab_h = if has_tab_bar { m.tab_bar_height } else { 0.0 };
+        let has_tab_bar = drawer.tabs.is_some();
         out.set_root_transform(tx);
-        out.with_transform(tx, |out| out.with_effect(f.zen_effect, |out| out.with_accessibility(!df.animating, |out| {
+        out.with_transform(tx, |out| out.with_effect(f.zen_effect, |out| out.with_accessibility(!animating, |out| {
             let clip = drawer_surface_clipped(
-                out, theme, df.rect, df.connection, df.radii, df.glass, df.animating, tab_h, tx,
+                out, theme, &geometry, glass, animating, has_tab_bar, tx,
             );
-            out.hit_unconditional_shaped(df.rect, ctk_scene::ShapeKind::Squircle, df.radii, CursorIcon::Default, body_hit);
-            out.stamp_owner(ComponentKey::Drawer(self.id));
-            let tool = df.snapshot.customization.drawer.as_ref().is_some_and(|d| std::ptr::eq(d, df.drawer));
-            let drawer_parent = column_group.filter(|_| !tool).map_or(TOOL_DRAWER_NODE_ID, |group| NodeId(COLUMN_DRAWER_BASE + u64::from(group)));
-            out.a11y(Some(WORKSPACE_CONTAINER_NODE_ID), drawer_parent, || {
-                let author = match df.drawer.anchor {
-                    DrawerAnchor::Column { group, .. } if drawer_parent != TOOL_DRAWER_NODE_ID =>
-                        format!("column-drawer-{group}"),
-                    _ => "tool-drawer".to_owned(),
-                };
-                labeled_node(Role::Group, author, "", Some(df.rect))
-            });
+            let tool = snapshot.customization.drawer.as_ref().is_some_and(|d| std::ptr::eq(d, drawer));
+            let column = column_group.filter(|_| !tool);
+            let drawer_parent = column.map_or(TOOL_DRAWER_NODE_ID, |group| NodeId(COLUMN_DRAWER_BASE + u64::from(group)));
+            bind_panel_shell(out, rect, radii, Some(body_hit), ComponentKey::Drawer(self.id), Some(PanelShellNode {
+                parent: WORKSPACE_CONTAINER_NODE_ID, node: drawer_parent,
+                author: column.map_or_else(|| "tool-drawer".into(), |group| format!("column-drawer-{group}")), label: "",
+            }));
             out.with_clip_id(Some(clip), |out| {
-                if let Some(tabs) = &df.drawer.tabs {
+                if let Some(tabs) = &drawer.tabs {
                     let tab_group = tabs.group;
-                    let tab_drag = df.snapshot.workspace_update.drag.as_ref().and_then(|d| d.tab.as_ref()).filter(|t| t.group == tab_group);
-                    let reduced = s.motion.reduced_motion();
-                    let items = dock_tab_items(out, theme, &df.snapshot.layout.workspace.layout, loc,
-                        &tabs.panels, tabs.active, &df.placement.tab_presentations, tab_drag, &mut self.tab_slides,
-                        f.now_ns, reduced, 0.0);
-                    self.slide_active = self.tab_slides.is_active(f.now_ns);
-                    let tab_rect = Rect::new(df.content_rect.x, df.content_rect.y, df.content_rect.width, m.tab_bar_height);
+                    let tab_drag = snapshot.workspace_update.drag.as_ref().and_then(|d| d.tab.as_ref()).filter(|t| t.group == tab_group);
                     let fallback_grip = grip_hit.unwrap_or(body_hit);
-                    let allocation = out.with_interactive(!df.animating, |out| dock_tab_bar(
-                        theme, tab_rect, df.radii, df.glass.mode, &items, s.workspace.tab_offset(tab_group),
-                        tab_drag.is_some() || s.workspace.is_dragging_tab_in(tab_group),
-                    ).paint(out, theme, |idx| {
-                        let part = DrawerPart::Body { id: self.id, transform_id: tx, tab: Some((tab_group, tabs.panels[idx], idx)) };
-                        table.register_hit(drawer_mount, part.part_key(), part)
-                    }, || fallback_grip));
-                    if !df.animating && !f.zen_hidden {
-                        crate::workspace::declare_dock_tabs(out, drawer_parent, tab_group, &tabs.panels, tabs.active,
-                            &df.snapshot.layout.workspace.layout, loc, &allocation);
-                    }
-                    s.workspace.remember_tabs(tab_group, (!df.animating).then_some(allocation), [0.0, 0.0]);
-                    out.stamp_owner(ComponentKey::Workspace);
+                    self.tab_strip.paint(s, out, theme, &mut table, DockTabMount {
+                        group: tab_group, mount: drawer_mount, transform: tx, parent: drawer_parent, grip: fallback_grip, grip_node: false,
+                        interactive: !animating, accessible: !animating && !f.zen_hidden,
+                    }, DockTabFrame {
+                        rect: content, radii, glass: glass.mode, layout: &snapshot.layout.workspace.layout, localizer: loc,
+                        panels: &tabs.panels, active: tabs.active, presentations: &placement.tab_presentations,
+                        drag: tab_drag, translation: [0.0, 0.0],
+                        dragging: tab_drag.is_some() || s.workspace.is_dragging_tab_in(tab_group),
+                        now_ns: f.now_ns, reduced_motion: s.motion.reduced_motion(),
+                    });
                 } else if let Some(gh) = grip_hit {
-                    let grip = Rect::new(df.rect.x, df.rect.y, df.rect.width, m.tab_bar_height).intersect(df.rect);
+                    let grip = dock_tab_strip_rect(rect, m).intersect(rect);
                     panel_grip(out, theme, grip, false);
-                    if !df.animating && !grip.is_empty() {
+                    if !animating && !grip.is_empty() {
                         out.hit_unconditional_cursor(grip, CursorIcon::Grab, gh);
                         out.stamp_owner(ComponentKey::Workspace);
                     }
                 }
 
-                paint_drawer_columns(out, theme, df.drawer, &df.snapshot.layout.workspace.layout,
-                    &df.placement, df.rect, df.content_rect, |out, panel, body| {
-                        out.with_interactive(!df.animating, |out| {
+                paint_drawer_columns(out, theme, drawer, &snapshot.layout.workspace.layout,
+                    &placement, &geometry, |out, panel, body| {
+                        out.with_interactive(!animating, |out| {
                             paint_mounted_panel(s, f, out, PanelSlot::Drawer(self.id), panel, body,
-                                drawer_parent, df.snapshot, None, &mut self.panel_output, None);
+                                drawer_parent, snapshot, None, &mut self.panel_output);
                         });
                     });
             });
         })));
-        s.parts_builder.put_drawer(drawer_mount, table);
-    }
-    pub(crate) fn handle_pointer(
-        &mut self, layout: &crate::host::LayoutTree, hit: Option<LocalHit>, event: &PointerEvent,
-    ) -> Update<AppIntent> {
-        if event.phase != PointerPhase::Down {
-            return Update::ignored();
-        }
-        match hit.and_then(|h| layout.parts.drawer(h)) {
-            Some(DrawerPart::Body { tab: None, .. }) => Update::consumed(),
-            _ => Update::ignored(),
-        }
+        s.parts_builder.publish(drawer_mount, crate::targets::MountedParts::Workspace(table));
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::OutcomeActions;
     use std::sync::Arc;
 
     use ctk_scene::DrawCmd;
@@ -296,7 +213,7 @@ mod tests {
         WorkspaceCapture, WorkspacePreset, regions,
     };
 
-    use super::DrawerPart;
+    use super::WorkspacePart;
     use crate::{TargetQuery, WorkspaceHost};
 
     #[derive(Default)]
@@ -342,6 +259,62 @@ mod tests {
             None => UiSnapshot::from_state(session.state(), change, 0).publish_session(session, change, seq),
         };
         Arc::new(next)
+    }
+
+    #[test]
+    fn drawer_zero_reveal_and_reversal_keep_only_the_mounted_bounds() {
+        let vp = [1600.0, 1000.0];
+        let mut session = make_session();
+        let group = session.state().workspace.layout.panel_group(layer_ui::Panel::Layers).unwrap();
+        session.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group, collapsed: true } }).unwrap();
+        let column = session.state().workspace.layout.collapsed_column_for_group(group).unwrap();
+        session.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column, drawers: true } }).unwrap();
+        let toggle = |session: &mut UiSession<StubRenderer>| {
+            session.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group, panel: layer_ui::Panel::Layers } }).unwrap();
+        };
+        let initial = snap(&mut session, None, 1);
+        let mut host = WorkspaceHost::new();
+        let mut frame = 0;
+        let mut present = |host: &mut WorkspaceHost, time| {
+            host.build_scene(vp, 1.0, Some(true), time);
+            frame += 1;
+            host.record_submitted_scene(frame);
+            host.ack_scene_presented(frame);
+        };
+        host.update_snapshot(initial.clone(), 0);
+        present(&mut host, 0);
+
+        toggle(&mut session);
+        let opened = snap(&mut session, Some(&initial), 2);
+        session.dispatch(super::measure_column_drawers_action(&opened, vp)).unwrap();
+        let opened = snap(&mut session, Some(&opened), 3);
+        host.update_snapshot(opened.clone(), 10_000_000);
+        present(&mut host, 10_000_000);
+        assert!(host.has_animating_drawers());
+        assert!(host.target_rect(TargetQuery::Drawer).is_none(), "a zero-width reveal cannot own hits");
+        let partial_time = 55_000_000;
+        present(&mut host, partial_time);
+        let opening = host.target_rect(TargetQuery::Drawer).unwrap();
+
+        toggle(&mut session);
+        let closed = snap(&mut session, Some(&opened), 4);
+        host.update_snapshot(closed.clone(), partial_time);
+        present(&mut host, partial_time);
+        assert_eq!(host.target_rect(TargetQuery::Drawer), Some(opening), "closing starts from the displayed reveal");
+        let closing_time = 75_000_000;
+        present(&mut host, closing_time);
+        let closing = host.target_rect(TargetQuery::Drawer).unwrap();
+        assert!(closing.width < opening.width || closing.height < opening.height);
+
+        toggle(&mut session);
+        let reopened = snap(&mut session, Some(&closed), 5);
+        host.update_snapshot(reopened, closing_time);
+        present(&mut host, closing_time);
+        assert_eq!(host.target_rect(TargetQuery::Drawer), Some(closing), "reopening starts from the displayed closing bounds");
+        present(&mut host, 400_000_000);
+        let full = host.target_rect(TargetQuery::Drawer).unwrap();
+        assert!(full.width > closing.width || full.height > closing.height);
+        assert!(!host.has_animating_drawers());
     }
 
     #[test]
@@ -391,12 +364,16 @@ mod tests {
         let s0 = snap(&mut session, Some(&opened), 3);
         host.update_snapshot(s0.clone(), 10_000_000);
         let built = host.build_scene(vp, 1.0, Some(true), 400_000_000);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+        let receipt = host.presented_layout().unwrap();
+        let strip = receipt.tabs.strip(multi_group.id).expect("presented drawer tab allocation");
 
         let second_tab_rect = host
-            .hits()
+            .latest_layout().hits
             .iter()
-            .find_map(|(r, h)| match host.parts().drawer(*h) {
-                Some(DrawerPart::Body { tab: Some((g, p, _)), .. })
+            .find_map(|(r, h)| match host.latest_layout().parts.workspace(*h) {
+                Some(WorkspacePart::PanelTab { group: g, panel: p, .. })
                     if g == multi_group.id && p == second_panel =>
                 {
                     Some(*r)
@@ -410,11 +387,15 @@ mod tests {
         let at = |id| tree.nodes.iter().find(|(nid, _)| *nid == id).map(|(_, n)| n).expect("real mounted drawer tab");
         let node = at(second_tab);
         assert_eq!(node.bounds(), Some(ctk::a11y::ak_rect(second_tab_rect)));
+        assert_eq!(strip.visible_tab(1), Some(second_tab_rect));
+        let drag_region = host.target_rect(TargetQuery::DrawerGrip(first_panel)).unwrap();
+        assert_eq!(drag_region.intersect(strip.grip), strip.grip, "the painted grip remains inside the full empty-strip drag target");
         assert_eq!(node.role(), accesskit::Role::Tab);
         assert!(node.supports_action(accesskit::Action::Click) && node.is_selected().is_none());
         assert_ne!(at(first_tab).state_description(), node.state_description());
         let tablist = at(accesskit::NodeId(crate::a11y::PANEL_TABLIST_OFFSET + u64::from(multi_group.id)));
         assert_eq!(tablist.role(), accesskit::Role::TabList);
+        assert_eq!(tablist.bounds(), Some(ctk::a11y::ak_rect(strip.clip)));
         assert!(tablist.children().contains(&first_tab) && tablist.children().contains(&second_tab));
 
         let click = host.pointer_event(
@@ -427,7 +408,7 @@ mod tests {
             vp,
             410_000_000,
         );
-        assert!(click.actions().iter().any(|a| matches!(
+        assert!(click.ui_actions().any(|a| matches!(
             a,
             UiAction::SelectPanelTab { group, panel }
                 if *group == multi_group.id && *panel == second_panel
@@ -462,13 +443,15 @@ mod tests {
             ))
             .count();
         assert_eq!(body_title_hits, 0, "column drawer must not duplicate tab title inside body");
-        for action in click.actions() { session.dispatch(action).unwrap(); }
+        for action in click.into_ui_actions() { session.dispatch(action).unwrap(); }
         let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary,
             [second_tab_rect.x + second_tab_rect.width * 0.5, second_tab_rect.y + second_tab_rect.height * 0.5], vp, 420_000_000);
-        for action in up.actions() { session.dispatch(action).unwrap(); }
+        for action in up.into_ui_actions() { session.dispatch(action).unwrap(); }
         let next = snap(&mut session, Some(&s0), 4);
         host.update_snapshot(next.clone(), 430_000_000);
         let _ = host.build_scene(vp, 1.0, Some(true), 650_000_000);
+        host.record_submitted_scene(2);
+        host.ack_scene_presented(2);
         assert_eq!(next.customization.column_drawers.iter().find_map(|d| d.tabs.as_ref().filter(|t| t.group == multi_group.id)).unwrap().active, second_panel);
         assert!(host.target_rect(TargetQuery::DrawerGrip(second_panel)).is_some());
         let tree = host.build_accessibility_tree();
@@ -476,7 +459,7 @@ mod tests {
         assert_eq!(active, Some(next.settings.localization.text(layer_ui::MessageId::NATIVE_SEARCH_SELECTED).as_ref()));
         let select = host.apply_accessibility_action(accesskit::ActionRequest { action: accesskit::Action::Click,
             target_tree: accesskit::TreeId::ROOT, target_node: first_tab, data: None }, 660_000_000);
-        assert!(select.actions().iter().any(|a| matches!(a, UiAction::SelectPanelTab { group, panel } if *group == multi_group.id && *panel == first_panel)));
+        assert!(select.ui_actions().any(|a| matches!(a, UiAction::SelectPanelTab { group, panel } if *group == multi_group.id && *panel == first_panel)));
     }
 
 }

@@ -78,6 +78,10 @@ pub fn metric_style_tag(platform: Platform, scale: f32, dark: bool) -> String {
     format!("gpu:{}:{}:{dark}", platform_tag(platform), scale.round() as i32)
 }
 
+pub fn linear_srgb_from_rgb_color(c: layer_core::color::RgbColor) -> [f32; 4] {
+    c.linear_in(RgbSpace::Srgb).unwrap_or(c.rgba)
+}
+
 pub fn srgb_from_rgb_color(c: layer_core::color::RgbColor) -> [f32; 4] {
     let enc = c.encoded_in(RgbSpace::Srgb).unwrap_or(c.rgba);
     [enc[0].clamp(0.0, 1.0), enc[1].clamp(0.0, 1.0), enc[2].clamp(0.0, 1.0), 1.0]

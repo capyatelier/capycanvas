@@ -65,10 +65,7 @@ impl NumberFieldPolicy for NumericControlPolicy {
         self.0.resolve(value, NumericOperation::Format).map_or(0.0, |r| r.fill as f32)
     }
 
-    fn value_at(&self, fill: f32) -> f64 {
-        let op = NumericOperation::Position { position: f64::from(fill.clamp(0.0, 1.0)) };
-        self.0.resolve(0.0, op).map_or(0.0, |r| r.value)
-    }
+    fn value_at(&self, current: f64, fill: f32) -> f64 { self.0.resolve_position(current, fill) }
 
     fn dial_scale(&self) -> f64 {
         self.0.scale
@@ -244,6 +241,17 @@ impl NumberRow<'_> {
             paint_numeric_readout(ctx, theme, layout.readout_rect, text, self.readout_state, self.editor, self.invalid);
         }
         layout
+    }
+
+    pub fn inventory(&self, rect: Rect, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>)) {
+        use super::ElementKind as E;
+        match self.mode {
+            NumberRowMode::Compact { .. } => record(E::Slider, rect, Some(self.readout)),
+            NumberRowMode::Toolbar { .. } => record(E::Slider, self.layout.track_rect.unwrap_or(rect), None),
+            _ => record(E::Slider, rect, Some(self.label)),
+        }
+        if !self.layout.label_rect.is_empty() { record(E::TextRun, self.layout.label_rect, Some(self.label)); }
+        if !matches!(self.mode, NumberRowMode::Compact { .. }) { record(E::TextRun, self.layout.readout_rect, Some(self.readout)); }
     }
 
     fn paint_panel<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme) -> NumberRowLayout {
@@ -531,6 +539,16 @@ mod tests {
         assert_eq!(policy.parse("24 * 2"), Some(48.0));
         assert_eq!(policy.scrub(120.0, 4.0, false), 121.0);
         assert!((policy.scrub(120.0, 2.0, true) - 120.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn focused_slider_end_preserves_a_value_above_the_soft_limit() {
+        let policy = NumericControlPolicy(NumericControl { max: 10.0, ..NumericControl::percent() });
+        let end = KeyPress { keysym: ctk::text_edit::KEYSYM_END, utf8: String::new(), modifiers: KeyModifiers::default() };
+        let update = NumericControlsState::new().mounted_key(&end, |_| Some(ctk::widget::number_field::NumericTarget::Slider {
+            id: "gain", value: 2.125, policy,
+        }), |_| true).unwrap();
+        assert!(update.intents_iter().eq([&NumericControlAction::DirectValue { id: "gain", value: 2.125 }]));
     }
 
     #[test]

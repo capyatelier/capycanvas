@@ -4,6 +4,11 @@ use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::ScrollbarCatalog;
 
+pub(crate) fn reveal_delta(start: f32, size: f32, viewport_start: f32, viewport_size: f32) -> f32 {
+    if start < viewport_start || size > viewport_size { start - viewport_start }
+    else { (start + size - viewport_start - viewport_size).max(0.) }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScrollAreaKey(pub u64);
 

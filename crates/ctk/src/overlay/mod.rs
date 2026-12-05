@@ -23,6 +23,8 @@ pub use stack::{
 pub use toast::{ToastBanner, toast_banner_rect};
 pub use tooltip::TooltipPopup;
 
+pub fn pointer_anchor([x, y]: [f32; 2]) -> Rect { Rect::new(x, y, 1.0, 1.0) }
+
 pub fn build_popup_scene<K, A, MC, TC, Th>(
     popup: &PopupModel<K, A>, menu_class: MC, tooltip_class: TC,
     hovered_item: Option<usize>, scale: f32, theme: &Th,

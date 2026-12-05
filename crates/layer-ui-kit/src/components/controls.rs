@@ -28,6 +28,51 @@ use crate::theme::{
     CapyTheme, bounds_to_rect,
 };
 
+pub fn paint_separator<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, class: CapySeparator) {
+    Separator { class, rect }.paint(ctx, theme);
+}
+
+pub fn paint_standard_menu_button<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, icon: Option<&'static str>, label: &str, state: Interaction) -> MenuButtonLayout {
+    MenuButton { class: CapyMenuButton::Standard, rect, icon, label, state }.paint(ctx, theme)
+}
+
+pub struct PanelSliderDraw<'a> {
+    pub label: Option<&'a str>,
+    pub readout: &'a str,
+    pub fill: f32,
+    pub rect: Rect,
+    pub state: Interaction,
+}
+pub struct PanelSliderLayout {
+    pub label: Option<Rect>,
+    pub readout: Rect,
+    pub track: Rect,
+    pub thumb: TransformId,
+}
+impl PanelSliderDraw<'_> {
+    pub fn paint<T, O, K: Eq + std::hash::Hash>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, pool: &ctk::StableTransformPool<K>, key: K,
+        mut record: impl FnMut(super::ElementKind, Rect, Option<&str>)) -> PanelSliderLayout {
+        use ctk::{CompactSlider, LabeledSlider};
+        let Self { label, readout, fill, rect, state } = self;
+        let layout = if let Some(label) = label {
+            let class = CapySlider::Labeled;
+            let layout = LabeledSlider::<CapySlider>::layout(rect, &theme.slider_style(class, ctx.tone, state));
+            let thumb = ctx.slider_thumb(pool, key, layout.track_rect, false, fill);
+            LabeledSlider { class, label, readout, fill, rect, thumb_transform: thumb, state }.paint(ctx, theme);
+            PanelSliderLayout { label: Some(layout.label_rect), readout: layout.readout_rect, track: layout.track_rect, thumb }
+        } else {
+            let thumb = ctx.slider_thumb(pool, key, rect, false, fill);
+            let readout = CompactSlider { class: CapySlider::Compact, readout, fill, rect, thumb_transform: thumb, state }.paint(ctx, theme);
+            PanelSliderLayout { label: None, readout, track: rect, thumb }
+        };
+        use super::ElementKind as E;
+        record(E::Slider, rect, Some(label.unwrap_or(readout)));
+        if let (Some(label), Some(bounds)) = (label, layout.label) { record(E::TextRun, bounds, Some(label)); }
+        record(E::TextRun, layout.readout, Some(readout));
+        layout
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextRole {
     Title,
@@ -354,7 +399,7 @@ pub fn paint_toolbar_divider<T, O>(
             (rect.height - inset * 2.0).max(4.0),
         )
     };
-    Separator { class: CapySeparator::Divider, rect: div }.paint(ctx, theme);
+    paint_separator(ctx, theme, div, CapySeparator::Divider);
 }
 
 pub fn paint_toolbar_option_compact_number<T, O>(
@@ -657,30 +702,6 @@ pub fn paint_brush_preview_row<T, O>(
     BrushPreviewRowLayout { preview_rect, icon_rect, label_rect, dot_rect }
 }
 
-pub fn paint_brush_subtool_row<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    icon: &'static str,
-    label: &str,
-    state: Interaction,
-) -> (Rect, Rect) {
-    let layout = paint_brush_preview_row(
-        ctx,
-        theme,
-        BrushPreviewRowSpec {
-            rect,
-            icon,
-            label,
-            swatch: None,
-            changed: false,
-            unavailable: false,
-            state,
-        },
-    );
-    (layout.icon_rect, layout.label_rect)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn paint_tool_set_row_styled<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
@@ -737,18 +758,6 @@ pub fn paint_tool_set_row_styled<T, O>(
             .finish();
     }
     res
-}
-
-pub fn paint_tool_set_row<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    icon: &'static str,
-    label: &str,
-    state: Interaction,
-    max_lines: u32,
-) -> (Rect, Rect) {
-    paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, max_lines, false, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -901,30 +910,21 @@ pub fn paint_adjustment_row<T, O>(
 pub struct GradientBarGeometry {
     pub rect: Rect,
     pub hit_rect: Rect,
-    pub start_x: f32,
-    pub span: f32,
+    pub track: layer_ui::GradientTrack,
 }
 
-const GRADIENT_STOP_INSET: f32 = 6.0;
-const GRADIENT_STOP_HIT_RADIUS: f32 = 8.0;
 const GRADIENT_BAR_HEIGHT: f32 = 28.0;
 
 impl GradientBarGeometry {
     pub fn new(rect: Rect) -> Self {
-        Self { rect, hit_rect: Rect::new(rect.x, rect.y, rect.width, rect.height + GRADIENT_STOP_INSET + GRADIENT_STOP_HIT_RADIUS),
-            start_x: rect.x + GRADIENT_STOP_INSET, span: (rect.width - 2.0 * GRADIENT_STOP_INSET).max(1.0) }
-    }
-    pub fn position(self, x: f32) -> f32 { ((x - self.start_x) / self.span).clamp(0.0, 1.0) }
-    pub fn nearest(self, positions: &[f32], x: f32) -> Option<usize> {
-        let p = self.position(x);
-        positions.iter().enumerate().map(|(i, pos)| (i, (pos - p).abs() * self.span))
-            .filter(|(_, distance)| *distance < GRADIENT_STOP_HIT_RADIUS)
-            .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+        use layer_ui::GradientTrack as Track;
+        Self { rect, hit_rect: Rect::new(rect.x, rect.y, rect.width, rect.height + Track::INSET + Track::HIT_RADIUS), track: Track::new(rect.width) }
     }
     pub fn stop_rect(self, position: f32) -> Rect {
-        let x = self.start_x + position.clamp(0.0, 1.0) * self.span;
-        let y = self.rect.max_y() + GRADIENT_STOP_INSET;
-        Rect::new(x - GRADIENT_STOP_HIT_RADIUS, y - GRADIENT_STOP_HIT_RADIUS, 2.0 * GRADIENT_STOP_HIT_RADIUS, 2.0 * GRADIENT_STOP_HIT_RADIUS)
+        use layer_ui::GradientTrack as Track;
+        let x = self.rect.x + self.track.x(position);
+        let y = self.rect.max_y() + Track::INSET;
+        Rect::new(x - Track::HIT_RADIUS, y - Track::HIT_RADIUS, 2. * Track::HIT_RADIUS, 2. * Track::HIT_RADIUS)
     }
 }
 
@@ -943,7 +943,7 @@ pub struct GradientEditorLayout {
 
 pub fn gradient_editor_height(m: &CapyMetrics) -> f32 {
     m.typography.label.line_height + m.control_height * 2.0 + GRADIENT_BAR_HEIGHT
-        + GRADIENT_STOP_INSET + GRADIENT_STOP_HIT_RADIUS + m.spacing.sm * 3.0 + m.spacing.md
+        + layer_ui::GradientTrack::INSET + layer_ui::GradientTrack::HIT_RADIUS + m.spacing.sm * 3.0 + m.spacing.md
 }
 
 impl GradientEditorLayout {
@@ -1113,6 +1113,93 @@ impl ToolSetLayout {
 
     pub fn content_height(&self) -> f32 {
         self.groups_h + self.sub_count as f32 * self.sub_stride
+    }
+}
+
+pub struct ToolSetMounted<'a> {
+    pres: ToolSetPresentation<'a>,
+    pub viewport: Option<Rect>,
+    layout: Option<ToolSetLayout>,
+    pub exposes: bool,
+}
+pub enum ToolSetPart<'a> { Choice(ToolSetChoice<'a>), Divider(Rect) }
+#[derive(Clone, Copy)]
+pub struct ToolSetChoice<'a> {
+    pub item: &'a ToolSetItem,
+    pub index: usize,
+    group_rows: Option<bool>,
+    pub rect: Option<Rect>,
+    pub visible: bool,
+    pub has_node: bool,
+    pub declares: bool,
+}
+impl ToolSetChoice<'_> {
+    pub fn group(self) -> bool { self.group_rows.is_some() }
+    pub fn key(self) -> u64 { ctk::hash_key((if self.group() { 1u8 } else { 2u8 }, self.index)) }
+    pub fn preview(self) -> Option<u32> { (!self.group()).then_some(self.item.preview).flatten() }
+    pub fn node(self, loc: &Localizer, bounds: Option<Rect>) -> accesskit::Node {
+        let item = self.item;
+        let prefix = if self.group() { "tool-group" } else { "tool-subtool" };
+        let mut node = ctk::a11y::labeled_node(accesskit::Role::Button, format!("{prefix}-{}", self.index), item.label.as_ref(), bounds);
+        if item.selected { node.set_state_description(loc.text(layer_ui::MessageId::NATIVE_SEARCH_SELECTED).as_ref()); }
+        ctk::a11y::set_click_enabled(&mut node, item.enabled);
+        node
+    }
+    pub fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, state: Interaction,
+        swatch: Option<(u64, u32, u32)>, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>)) {
+        use super::ElementKind as E;
+        let (item, rect) = (self.item, self.rect.expect("visible measured choice"));
+        let state = state.with(Interaction::SELECTED, item.selected).with(Interaction::DISABLED, !item.enabled);
+        let unavailable = item.enabled && item.disabled_reason.is_some();
+        let (icon, label) = (item.icon, item.label.as_ref());
+        let (kind, (ir, tr)) = match self.group_rows {
+            Some(true) => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, 2, unavailable, item.changed)),
+            Some(false) => (E::Button, paint_brush_group_chip(ctx, theme, rect, icon, label, state)),
+            None if item.preview.is_some() => {
+                let row = paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec { rect, icon, label, swatch, changed: item.changed, unavailable, state });
+                (E::ListRow, (row.icon_rect, row.label_rect))
+            }
+            None => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, 1, unavailable, item.changed)),
+        };
+        record(kind, rect, Some(label)); record(E::Icon, ir, Some(icon)); record(E::TextRun, tr, Some(label));
+    }
+}
+impl<'a> ToolSetMounted<'a> {
+    pub fn new(body: Rect, panel: Panel, pres: ToolSetPresentation<'a>, m: &CapyMetrics, measure: impl FnMut(&str, TypeStyle) -> f32) -> Self {
+        let viewport = (body.width >= bm::MIN_BODY_SIZE && body.height >= bm::MIN_BODY_SIZE).then(|| {
+            let inset = Span::inset(m.spacing.panel_inset, bm::MIN_VIEWPORT_SIZE);
+            place(body, inset, inset)
+        });
+        let layout = viewport.map(|r| ToolSetLayout::compute(&pres, r.width, m, measure));
+        Self { pres, viewport, layout, exposes: matches!(panel, Panel::Brushes | Panel::Tools) }
+    }
+    pub fn content_height(&self) -> f32 { self.layout.as_ref().map_or(0., ToolSetLayout::content_height) }
+    pub fn list_node(&self, loc: &Localizer) -> accesskit::Node {
+        ctk::a11y::labeled_node(accesskit::Role::List, "", loc.text(layer_ui::MessageId::WORKSPACE_PANEL_BRUSHES).as_ref(), self.viewport)
+    }
+    pub fn visit(&self, scroll_y: f32, declares: bool, m: &CapyMetrics, mut visit: impl FnMut(ToolSetPart<'a>)) {
+        let geometry = self.layout.as_ref().zip(self.viewport);
+        for group in [true, false] {
+            let items = if group { self.pres.groups } else { self.pres.subtools };
+            let list = geometry.map(|(l, _)| ctk::VirtualList::new(l.sub_count, l.sub_stride, l.sub_row_h));
+            let visible = geometry.map_or(0..0, |(l, vp)| if group {
+                0..if l.col_widths.is_empty() { 0 } else { items.len() }
+            } else { list.unwrap().rows(l.groups_h - scroll_y, vp.height) });
+            if !group && let Some((l, vp)) = geometry && l.has_divider {
+                visit(ToolSetPart::Divider(l.divider_rect(vp, m)));
+            }
+            let limit = if group { 128 } else { 512 };
+            let count = if self.exposes && declares { items.len().min(limit) } else { 0 };
+            for index in (0..count).chain(visible.start.max(count)..visible.end) {
+                let rect = geometry.and_then(|(l, vp)| if group {
+                    (!l.col_widths.is_empty()).then(|| l.group_cell_rect(vp, index))
+                } else { Some(list.unwrap().row(vp.width, index).translate(vp.x, vp.y + l.groups_h)) });
+                let paint = visible.contains(&index) && rect.is_some_and(|r| !group || ctk::in_scroll_hit_range(r.y - scroll_y, r.height, self.viewport.unwrap()));
+                if !paint && index >= count { continue; }
+                visit(ToolSetPart::Choice(ToolSetChoice { item: &items[index], index, group_rows: group.then_some(self.pres.groups_are_rows),
+                    rect, visible: paint, has_node: self.exposes && index < limit, declares: index < count }));
+            }
+        }
     }
 }
 

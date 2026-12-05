@@ -224,37 +224,33 @@ impl GpuApp {
             .map_err(|_| "capy-owner stopped during query".to_string())
     }
 
-    pub fn target_rect(&self, target: TargetQuery) -> Option<[f32; 4]> {
+    fn query_after_render<T>(&self, timeout: Duration, request: impl FnOnce(mpsc::Sender<T>) -> CapyUiEvent) -> Option<T> {
         let (tx, rx) = mpsc::channel();
-        let _ = self.host.ui_tx.send(UiMsg::App(CapyUiEvent::QueryTarget(target, tx), Delivery::AfterRender));
-        rx.recv_timeout(Duration::from_secs(5)).ok().flatten().map(|r| r.to_array())
+        self.host.ui_tx.send(UiMsg::App(request(tx), Delivery::AfterRender)).ok()?;
+        rx.recv_timeout(timeout).ok()
+    }
+
+    pub fn target_rect(&self, target: TargetQuery) -> Option<[f32; 4]> {
+        self.query_after_render(Duration::from_secs(5), |reply| CapyUiEvent::QueryTarget(target, reply))?.map(|r| r.to_array())
     }
 
     pub fn sync_ui(&self) {
-        let (tx, rx) = mpsc::channel();
-        let _ = self.host.ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender));
-        let _ = rx.recv_timeout(Duration::from_secs(5));
+        self.query_after_render(Duration::from_secs(5), CapyUiEvent::Sync);
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn query_inventory(&self) -> Option<layer_ui_app::WorkspaceInventory> {
-        let (tx, rx) = mpsc::channel();
-        let _ = self.host.ui_tx.send(UiMsg::App(CapyUiEvent::QueryInventory(tx), Delivery::AfterRender));
-        rx.recv_timeout(Duration::from_secs(5)).ok()
+        self.query_after_render(Duration::from_secs(5), CapyUiEvent::QueryInventory)
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn query_rename_text(&self) -> Option<String> {
-        let (tx, rx) = mpsc::channel();
-        let _ = self.host.ui_tx.send(UiMsg::App(CapyUiEvent::QueryRenameText(tx), Delivery::AfterRender));
-        rx.recv_timeout(Duration::from_secs(5)).ok().flatten()
+        self.query_after_render(Duration::from_secs(5), CapyUiEvent::QueryRenameText)?
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn query_hits(&self, points: Vec<[f32; 2]>) -> Vec<Option<String>> {
-        let (tx, rx) = mpsc::channel();
-        let _ = self.host.ui_tx.send(UiMsg::App(CapyUiEvent::QueryHits(points, tx), Delivery::AfterRender));
-        rx.recv_timeout(Duration::from_secs(30)).unwrap_or_default()
+        self.query_after_render(Duration::from_secs(30), |reply| CapyUiEvent::QueryHits(points, reply)).unwrap_or_default()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -360,8 +356,8 @@ impl GpuApp {
 
 fn run_system_status(
     rx: mpsc::Receiver<StatusInterest>,
-    mut sample: impl FnMut() -> Option<(layer_ui_app::SystemStatus, Duration)>,
-    mut publish: impl FnMut(layer_ui_app::SystemStatus) -> bool,
+    mut sample: impl FnMut() -> Option<(layer_ui_kit::components::header::SystemStatus, Duration)>,
+    mut publish: impl FnMut(layer_ui_kit::components::header::SystemStatus) -> bool,
 ) {
     let mut visible = false;
     let mut live_ink = false;
@@ -422,7 +418,7 @@ mod status_tests {
         let mut published = Vec::new();
         run_system_status(rx, || {
             samples += 1;
-            Some((layer_ui_app::SystemStatus { clock_text: Some("12:34".into()), battery: None }, Duration::from_secs(60)))
+            Some((layer_ui_kit::components::header::SystemStatus { clock_text: Some("12:34".into()), battery: None }, Duration::from_secs(60)))
         }, |status| {
             published.push(status);
             true

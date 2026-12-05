@@ -14,6 +14,38 @@ pub enum HistogramAction {
     Highlights { enabled: bool },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HistogramMenuKind { Source, Channel }
+impl HistogramMenuKind {
+    pub fn menu(self, waveform: bool, title: &str, choices: &[Arc<str>], selected: u8) -> Option<crate::ContextMenu> {
+        (!choices.is_empty()).then(|| crate::ContextMenu { title: title.to_string(), sections: vec![
+            choices.iter().enumerate().map(|(i, label)| {
+                let index = i as u8;
+                let action = match self {
+                    Self::Source => HistogramAction::Source { index },
+                    Self::Channel if waveform => HistogramAction::WaveformChannel { index },
+                    Self::Channel => HistogramAction::Channel { index },
+                };
+                let mut item = crate::ContextMenuItem::command(label.to_string(), crate::UiAction::Histogram { action });
+                item.selected = Some(i == selected as usize);
+                item
+            }).collect()]
+        })
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HistogramToggleKind { Logarithmic, Shadows, Highlights }
+impl HistogramToggleKind {
+    pub fn action(self, waveform: bool, enabled: bool) -> HistogramAction {
+        match self {
+            Self::Logarithmic if waveform => HistogramAction::WaveformLogarithmic { enabled },
+            Self::Logarithmic => HistogramAction::Logarithmic { enabled },
+            Self::Shadows => HistogramAction::Shadows { enabled },
+            Self::Highlights => HistogramAction::Highlights { enabled },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct HistogramView {
     pub source: u8,

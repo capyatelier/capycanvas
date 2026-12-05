@@ -31,7 +31,7 @@ fn split_atlas(atlas: FilterPreviewImage, space: RgbSpace) -> Vec<DecodedFilterP
         .map(|(id, rgba)| {
             let mut rgba = rgba.to_vec();
             if let Some(matrix) = transform {
-                for pixel in rgba.chunks_exact_mut(4) {
+                for pixel in rgba.as_chunks_mut::<4>().0 {
                     let linear = [pixel[0], pixel[1], pixel[2]].map(|v| space.decode(f64::from(v) / 255.));
                     let encoded = layer_core::color::rgb::apply(matrix, linear)
                         .map(|v| (RgbSpace::Srgb.encode(v).clamp(0., 1.) * 255.).round() as u8);

@@ -412,8 +412,65 @@ pub struct LayerPropertiesView {
     pub curve_max: Option<f32>,
     pub curve_white: Option<f32>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropertyHeaderPart<'a> {
+    Pages, Resource, Group { index: usize, id: &'static str, label: &'a str }, Command { index: usize, label: &'a str },
+}
 impl LayerPropertiesView {
     pub fn drawer_toggle_enabled(&self, open: bool) -> bool { open || self.layer.is_some() }
+
+    pub fn resource_actions(&self) -> impl Iterator<Item = (usize, &PropertyActionView)> {
+        self.actions.iter().enumerate().filter(|(_, a)| matches!(a.action, EffectAction::LookupPreset { .. }))
+    }
+
+    pub fn group_actions(&self, id: &'static str) -> impl Iterator<Item = (usize, &PropertyActionView)> {
+        self.actions.iter().enumerate().filter(move |(_, a)| a.group.as_ref().is_some_and(|g| g.id == id))
+    }
+
+    pub fn header_parts(&self) -> impl Iterator<Item = PropertyHeaderPart<'_>> {
+        let mut groups = Vec::new();
+        (self.pages.len() > 1).then_some(PropertyHeaderPart::Pages).into_iter()
+            .chain(self.resource_label.is_some().then_some(PropertyHeaderPart::Resource))
+            .chain(self.actions.iter().enumerate().filter_map(move |(index, a)| {
+                if matches!(a.action, EffectAction::LookupPreset { .. }) { return None; }
+                if let Some(group) = &a.group {
+                    if groups.contains(&group.id) { return None; }
+                    groups.push(group.id);
+                    Some(PropertyHeaderPart::Group { index, id: group.id, label: &group.label })
+                } else { Some(PropertyHeaderPart::Command { index, label: &a.label }) }
+            }))
+    }
+
+    pub fn header_menu<'a>(&'a self, part: PropertyHeaderPart<'a>) -> Option<(&'a str, Option<ContextMenu>)> {
+        let choice = |label: &str, action, selected| {
+            let mut item = ContextMenuItem::command(label, UiAction::Effect { action });
+            item.selected = selected;
+            item
+        };
+        let (label, title, items) = match part {
+            PropertyHeaderPart::Pages => {
+                let current = self.page.as_deref().and_then(|id| self.pages.iter().position(|p| p.id == id)).unwrap_or(0);
+                let label = self.pages.get(current).map_or("", |p| p.label.as_str());
+                let items = self.enabled.then(|| self.pages.iter().enumerate().map(|(i, p)|
+                    choice(&p.label, EffectAction::SelectPage { layer: self.layer.unwrap_or(0), page: p.id.clone() }, Some(i == current))).collect());
+                (label, label, items)
+            }
+            PropertyHeaderPart::Resource => {
+                let title = self.resource_label.as_deref().unwrap_or_default();
+                let label = self.resource_selection.and_then(|i| self.actions.get(i)).map(|a| a.label.as_str())
+                    .or(self.resource_name.as_deref()).unwrap_or(title);
+                let items = self.enabled.then(|| self.resource_actions().map(|(i, a)|
+                    choice(&a.label, a.action.clone(), Some(self.resource_selection == Some(i)))).collect());
+                (label, title, items)
+            }
+            PropertyHeaderPart::Group { id, label, .. } => {
+                let items = self.enabled.then(|| self.group_actions(id).map(|(_, a)| choice(&a.label, a.action.clone(), None)).collect());
+                (label, label, items)
+            }
+            PropertyHeaderPart::Command { .. } => return None,
+        };
+        Some((label, items.map(|items| ContextMenu { title: title.into(), sections: vec![items] })))
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct PropertyDisclosure {
@@ -1829,5 +1886,46 @@ mod resource_tests {
 
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod property_header_tests {
+    use super::*;
+
+    #[test]
+    fn property_header_preserves_group_and_resource_action_identity() {
+        let group = PropertyActionGroup { id: "picker", label: "Picker".into() };
+        let action = |label: &str, group, action| PropertyActionView { label: label.into(), icon: None, group, action };
+        let mut view = LayerPropertiesView {
+            layer: Some(17), enabled: true, resource_label: Some("Resource".into()), resource_selection: Some(1),
+            pages: vec![PropertyPageView { id: "a".into(), label: "A".into() }, PropertyPageView { id: "b".into(), label: "B".into() }],
+            page: Some("b".into()),
+            actions: vec![
+                action("First", Some(group.clone()), EffectAction::TargetCurve { layer: 17, epoch: 2 }),
+                action("None", None, EffectAction::LookupPreset { layer: 17, epoch: 2, preset: None }),
+                action("Second", Some(group), EffectAction::AutoLevels { layer: 17, epoch: 2 }),
+                action("Import", None, EffectAction::ImportLookup { layer: 17, epoch: 2 }),
+            ], ..Default::default()
+        };
+        let parts = view.header_parts().collect::<Vec<_>>();
+        assert_eq!(parts, vec![PropertyHeaderPart::Pages, PropertyHeaderPart::Resource,
+            PropertyHeaderPart::Group { index: 0, id: "picker", label: "Picker" },
+            PropertyHeaderPart::Command { index: 3, label: "Import" }]);
+        let (label, menu) = view.header_menu(parts[0]).unwrap();
+        assert_eq!(label, "B");
+        assert_eq!(menu.unwrap().sections[0][1].selected, Some(true));
+        let (_, menu) = view.header_menu(parts[1]).unwrap();
+        let menu = menu.unwrap();
+        assert_eq!(menu.sections[0][0].selected, Some(true));
+        assert_eq!(menu.sections[0][0].action, Some(UiAction::Effect { action: view.actions[1].action.clone() }));
+        let (_, menu) = view.header_menu(parts[2]).unwrap();
+        let items = &menu.unwrap().sections[0];
+        assert_eq!(items.iter().map(|item| item.action.clone()).collect::<Vec<_>>(),
+            vec![Some(UiAction::Effect { action: view.actions[0].action.clone() }), Some(UiAction::Effect { action: view.actions[2].action.clone() })]);
+        assert!(items.iter().all(|item| item.selected.is_none()));
+        assert!(view.header_menu(parts[3]).is_none());
+        view.enabled = false;
+        assert!(view.header_menu(PropertyHeaderPart::Resource).unwrap().1.is_none());
     }
 }

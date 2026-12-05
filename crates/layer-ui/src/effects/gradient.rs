@@ -17,6 +17,16 @@ pub enum GradientEdit {
     UseCurrentColor {index:usize},
     Reset,
 }
+impl GradientDestination {
+    pub fn edit_action(&self, edit: GradientEdit, phase: Option<ContactPhase>) -> UiAction {
+        let action = EffectAction::Gradient { target: self.clone(), edit };
+        UiAction::Effect { action: match phase { Some(phase) => EffectAction::Gesture { phase, action: Box::new(action) }, None => action } }
+    }
+}
+impl GradientEdit {
+    pub fn remove_stop(index: usize) -> Self { Self::Stop { index: Some(index), position: 0., color: None, remove: true } }
+    pub fn step_stop(index: usize, steps: f64) -> Self { Self::Position { index, operation: NumericOperation::Step { steps } } }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GradientTrack {
     span: f32,
@@ -35,6 +45,7 @@ impl GradientTrack {
     pub const HIT_RADIUS: f32 = 8.;
 
     pub fn new(width: f32) -> Self { Self { span: (width - 2. * Self::INSET).max(1.) } }
+    pub fn movable_stop(index: usize, count: usize) -> bool { index > 0 && index < count.saturating_sub(1) }
     pub fn x(self, position: f32) -> f32 { Self::INSET + position.clamp(0., 1.) * self.span }
     pub fn begin(self, positions: impl IntoIterator<Item = f32>, x: f32, can_add: bool) -> Option<GradientStopContact> {
         let position = ((x - Self::INSET) / self.span).clamp(0., 1.);
@@ -153,7 +164,7 @@ impl<R:CanvasRenderer> UiSession<R> {
                 if let Some(index)=index {
                     if index>=gradient.stops.len() {return Err(self.localization().text(MessageId::RESOURCES_ERROR_UNKNOWN_GRADIENT_STOP).to_string());}
                     if remove {
-                        if index>0 && index+1<gradient.stops.len() {gradient.stops.remove(index);}
+                        if GradientTrack::movable_stop(index, gradient.stops.len()) {gradient.stops.remove(index);}
                     } else {
                         move_stop(&mut gradient,index,position);
                         if let Some(color)=color {gradient.stops[index].color=color;}
@@ -190,7 +201,7 @@ impl<R:CanvasRenderer> UiSession<R> {
     }
 }
 fn move_stop(gradient:&mut GradientDefinition,index:usize,position:f32) {
-    if index>0 && index+1<gradient.stops.len() {
+    if GradientTrack::movable_stop(index, gradient.stops.len()) {
         let lower=gradient.stops[index-1].position.next_up();let upper=gradient.stops[index+1].position.next_down();
         if lower<=upper {gradient.stops[index].position=position.clamp(lower,upper);}
     }

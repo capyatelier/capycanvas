@@ -7,8 +7,8 @@ use ctk_scene::{
     TextAlign, TextRun, TransformId, TransformTree,
 };
 
-use layer_ui_app::color_shaders::{ColorControlKind, color_control_cmd};
-use layer_ui_app::theme::{CAPY_METRICS, color_from_glass, color_from_hex, default_platform};
+use layer_ui_kit::color_shaders::{ColorControlKind, color_control_cmd};
+use layer_ui_kit::theme::{CAPY_METRICS, color_from_glass, color_from_hex, default_platform};
 
 pub struct BenchmarkScene {
     pub scene: SceneTransaction,

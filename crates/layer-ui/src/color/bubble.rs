@@ -1,4 +1,4 @@
-use super::{ColorPanelLayout, ColorWheelGeometry, HdrIntensityArc};
+use super::{ColorPanelLayout, ColorShape, ColorWheelGeometry, ColorWheelPart, HdrIntensityArc};
 use crate::{Bounds, RING_RIM};
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -31,6 +31,14 @@ impl ColorBubbleLayout {
     }
 
     pub fn wheel_size(self) -> f32 { self.diameter - 2. * RING_RIM }
+
+    pub fn wheel_point(self, local: [f32; 2]) -> [f32; 2] {
+        local.map(|v| v + self.wheel_size() * 0.5)
+    }
+
+    pub fn wheel_hit(self, local: [f32; 2], shape: ColorShape) -> Option<ColorWheelPart> {
+        ColorWheelGeometry::new(self.wheel_size())?.hit_shape(self.wheel_point(local), shape)
+    }
 
     pub fn margin(self) -> f32 {
         self.diameter * 0.5 - ColorWheelGeometry::new(self.wheel_size()).unwrap().outer

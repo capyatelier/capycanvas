@@ -95,9 +95,8 @@ impl BrushTextureUploads {
             BRUSH_STAMP_NAMESPACE => {
                 if self.preview_inflight != Some(ready.ticket) { return None; }
                 self.preview_inflight = None;
-                let accepted = self.preview_expected.take() == Some(ready.ticket)
-                    && self.preview_token == Some(ready.key.id);
-                accepted
+                self.preview_expected.take() == Some(ready.ticket)
+                    && self.preview_token == Some(ready.key.id)
             }
             _ => false,
         };

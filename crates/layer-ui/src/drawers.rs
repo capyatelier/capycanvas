@@ -420,9 +420,9 @@ impl DrawerPlacement {
             ..self.clone()
         }
     }
-    pub fn closed(&self) -> Self {
+    pub fn closed_bounds(&self) -> Bounds {
         let a = self.anchor;
-        let bounds = match self.direction {
+        match self.direction {
             Edge::Bottom => Bounds {
                 y: a.y + a.height + WORKSPACE_SPACING,
                 height: 0.0,
@@ -443,11 +443,10 @@ impl DrawerPlacement {
                 width: 0.0,
                 ..a
             },
-        };
-        Self {
-            bounds,
-            ..self.clone()
         }
+    }
+    pub fn closed(&self) -> Self {
+        Self { bounds: self.closed_bounds(), ..self.clone() }
     }
 }
 

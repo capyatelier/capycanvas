@@ -6,9 +6,9 @@ use layer_ui::{
     UiLanguage, UiSession, UiSnapshot, WorkspaceCapture, WorkspacePreset, regions,
 };
 use layer_ui_app::{
-    UiEventOutcome, WorkspaceHost, measure_header_action, measure_panel_batch,
-    register_capy_render_nodes,
+    WorkspaceHost, measure_header_action, measure_panel_batch,
 };
+use layer_ui_kit::color_shaders::register_capy_render_nodes;
 use layer_ui_driver::bench_scenes::{g0_benchmark_scene, l1_benchmark_scene};
 use ctk_render::{BackdropBinding, CompositorDriver, SurfaceColorSpace, UiRenderer};
 use ctk_scene::{Rect, SceneTransaction};
@@ -130,13 +130,12 @@ impl L1eBenchState {
     }
 
     fn build(&mut self, logical_vp: [f32; 2], scale: f32, frame: u32) -> SceneTransaction {
-        let mut out = UiEventOutcome::default();
         let opacity = 0.25 + 0.70 * ((frame as f32 * 0.21).sin() * 0.5 + 0.5);
         self.host.set_slider_value(
             &SliderId::LayerOpacity(self.active_layer_id),
             opacity,
             ContactPhase::Move,
-            &mut out,
+            &mut Default::default(),
         );
         self.host
             .build_scene(logical_vp, scale, Some(true), u64::from(frame) * 8_333_333)

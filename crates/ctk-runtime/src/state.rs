@@ -549,6 +549,7 @@ pub struct PresentedHitSnapshot {
     pub scene_seq: u64,
     pub regions: Arc<HitTestRegions>,
     pub viewport: Option<ctk_scene::Size>,
+    pub scroll_offsets: Arc<[(ScrollAreaKey, f32)]>,
     pub(crate) platform: Option<Arc<crate::ui::FramePlatform>>,
 }
 
@@ -574,15 +575,37 @@ impl UiOwned {
     }
 
     pub fn present_frame(&self, frame: &Frame) {
+        self.present_frame_sampled(frame, &frame.scene.scrolls);
+    }
+
+    pub(crate) fn present_frame_sampled(&self, frame: &Frame, scrolls: &ctk_scene::ScrollTree) -> bool {
+        let sampled = || frame.direct_scroll_targets.iter().map(|target| {
+            (target.key, scrolls.get(target.scroll_id).map_or(target.offset_y, |node| node.offset.current()[1]))
+        });
+        let unchanged = |prev: &PresentedHitSnapshot| prev.scene_seq > frame.scene_seq
+            || (prev.scene_seq == frame.scene_seq && sampled().eq(prev.scroll_offsets.iter().copied()));
+        if unchanged(&self.presented_hits.load()) { return false; }
         let _pins = self.input_pins.lock().unwrap();
-        let mut scrolls = self.direct_scrolls.lock().unwrap();
-        scrolls.update(frame.scene_seq, frame.direct_scroll_targets.clone());
-        self.presented_hits.store(Arc::new(PresentedHitSnapshot {
-            scene_seq: frame.scene_seq,
-            regions: Arc::new(frame.scene.hit_regions.clone()),
-            viewport: Some(frame.scene.display_list.viewport),
-            platform: Some(Arc::clone(&frame.platform)),
-        }));
+        let prev = self.presented_hits.load_full();
+        if unchanged(&prev) { return false; }
+        let offsets = sampled().collect::<Arc<[_]>>();
+        if prev.scene_seq == frame.scene_seq {
+            let mut next = (*prev).clone();
+            next.scroll_offsets = offsets;
+            self.presented_hits.store(Arc::new(next));
+        } else {
+            let mut targets = frame.direct_scroll_targets.clone();
+            for (target, (_, offset_y)) in targets.iter_mut().zip(offsets.iter()) { target.offset_y = *offset_y; }
+            self.direct_scrolls.lock().unwrap().update(frame.scene_seq, targets);
+            self.presented_hits.store(Arc::new(PresentedHitSnapshot {
+                scene_seq: frame.scene_seq,
+                regions: Arc::new(frame.scene.hit_regions.clone()),
+                viewport: Some(frame.scene.display_list.viewport),
+                scroll_offsets: offsets,
+                platform: Some(Arc::clone(&frame.platform)),
+            }));
+        }
+        true
     }
 
     pub fn pin_presented_scene_at(&self, pos: [f32; 2]) -> Option<u64> {

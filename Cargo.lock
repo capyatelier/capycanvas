@@ -784,6 +784,7 @@ dependencies = [
  "accesskit",
  "ctk-scene",
  "parley",
+ "proc-macro2",
 ]
 
 [[package]]
@@ -2188,6 +2189,7 @@ dependencies = [
  "layer-ui-driver",
  "layer-ui-owner",
  "pollster",
+ "serde_json",
  "zbus",
 ]
 
@@ -2261,6 +2263,7 @@ dependencies = [
  "layer-render",
  "layer-ui",
  "layer-ui-kit",
+ "proc-macro2",
  "serde",
 ]
 
@@ -2285,6 +2288,7 @@ dependencies = [
  "layer-render-wgpu",
  "layer-ui",
  "layer-ui-app",
+ "layer-ui-kit",
  "layer-ui-owner",
  "libc",
  "png 0.17.16",
@@ -2307,6 +2311,8 @@ dependencies = [
  "layer-core",
  "layer-ui",
  "pollster",
+ "proc-macro2",
+ "serde",
  "wgpu",
 ]
 
@@ -2329,6 +2335,7 @@ dependencies = [
  "layer-render-wgpu",
  "layer-ui",
  "layer-ui-app",
+ "layer-ui-kit",
  "layer-workspace",
  "pollster",
  "serde",

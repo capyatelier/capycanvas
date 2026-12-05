@@ -18,6 +18,7 @@ ctk = { path = "../ctk" }
 ctk-scene = { path = "../ctk-scene" }
 ctk-render = { path = "../ctk-render" }
 layer-ui-app = { path = "../layer-ui-app" }
+layer-ui-kit = { path = "../layer-ui-kit" }
 layer-canvas-host = { path = "../layer-canvas-host", features = ["test-support"] }
 ctk-headless = { path = "../ctk-headless" }
 ctk-runtime = { path = "../ctk-runtime" }

@@ -1,11 +1,11 @@
 pub(crate) mod canvas; pub(crate) mod panels; pub(crate) mod popups;
 
-use accesskit::{ActionRequest, Node, NodeId, Role, TreeUpdate};
+use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{TreeBuilder, keyed_node, viewport_ak_rect};
-pub(crate) use ctk::a11y::{label_node, labeled_tab};
+pub(crate) use ctk::a11y::label_node;
 use ctk::{MountId, Update};
 use layer_ui::{Panel, UiAction};
-use crate::{hit::ComponentKey, host::{HostState, UiEventOutcome, WorkspaceHost}, panels::AppIntent};
+use crate::{hit::ComponentKey, host::HostState, panels::AppIntent};
 
 pub use layer_ui_kit::components::header::ids::*;
 pub const DRAWING_CANVAS_NODE_ID: NodeId = NodeId(8);
@@ -16,7 +16,6 @@ pub const NAVIGATOR_OVERVIEW_NODE_ID: NodeId = NodeId(22); pub const LAYER_NEW_N
 pub const LAYER_DELETE_NODE_ID: NodeId = NodeId(24); pub const TOOL_DRAWER_NODE_ID: NodeId = NodeId(25);
 pub const LAYER_BLEND_NODE_ID: NodeId = NodeId(26);
 
-pub const WORKSPACE_SWITCH_BASE: u64 = 300;
 pub const PANEL_GROUP_BASE: u64 = 1_000;
 pub const GROUP_GRIP_BASE: u64 = 5_000; pub const PANEL_TABLIST_OFFSET: u64 = 10_000;
 pub const DIVIDER_BASE: u64 = 15_000; pub const COLUMN_DRAWER_BASE: u64 = 18_000;
@@ -32,8 +31,6 @@ pub const CURVE_PLOT_BASE: u64 = 52_000; pub const TOOL_GROUP_BASE: u64 = 55_000
 pub const BRUSHES_LIST_NODE_ID: NodeId = NodeId(60_000); pub const BRUSH_ROW_BASE: u64 = 60_100;
 pub const TOOLBAR_TILE_BASE: u64 = 65_000; pub const POPUP_MENU_NODE_ID: NodeId = NodeId(70_000);
 pub const POPUP_ITEM_BASE: u64 = 70_100; pub const TOOLTIP_NODE_ID: NodeId = NodeId(79_000);
-
-pub const HOST_ALERT_NODE_ID: NodeId = NodeId(80_200);
 
 pub fn slider_node_id(panel: Panel, id: &crate::SliderId) -> NodeId { keyed_node(SLIDER_BASE, (panel, id)) }
 pub fn slider_input_node_id(panel: Panel, id: &crate::SliderId) -> NodeId { keyed_node(SLIDER_INPUT_BASE, (panel, id)) }
@@ -63,9 +60,4 @@ pub(crate) fn new_tree_builder(state: &HostState) -> (TreeBuilder<ComponentKey>,
     root.set_label(crate::header::window_title(state.snapshot.as_deref(), &loc));
     root.set_bounds(vp_rect);
     (tree, root)
-}
-
-pub fn build_tree_update(host: &WorkspaceHost) -> TreeUpdate { host.build_accessibility_tree() }
-pub fn apply_accessibility_action(host: &mut WorkspaceHost, req: ActionRequest, now_ns: u64) -> UiEventOutcome {
-    host.apply_accessibility_action(req, now_ns)
 }

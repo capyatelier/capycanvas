@@ -12,3 +12,6 @@ parley = { version = "0.13", default-features = false, features = ["std", "compl
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 parley = { version = "0.13", default-features = false, features = ["std", "system", "complex-scripts"] }
+
+[dev-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }

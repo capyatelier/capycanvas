@@ -27,7 +27,7 @@ pub trait NumberFieldPolicy {
     fn fill_of(&self, _value: f64) -> f32 {
         0.0
     }
-    fn value_at(&self, fill: f32) -> f64 {
+    fn value_at(&self, _current: f64, fill: f32) -> f64 {
         f64::from(fill)
     }
     fn dial_scale(&self) -> f64 {
@@ -118,7 +118,7 @@ impl NumberFieldPolicy for LinearNumberPolicy {
         ((value - self.min) / span).clamp(0.0, 1.0) as f32
     }
 
-    fn value_at(&self, fill: f32) -> f64 {
+    fn value_at(&self, _current: f64, fill: f32) -> f64 {
         self.min + f64::from(fill.clamp(0.0, 1.0)) * (self.max - self.min)
     }
 }
@@ -525,6 +525,14 @@ pub struct NumericRangeBegin<K, P> {
     pub vertical: bool,
 }
 
+pub enum NumericTarget<K, P> {
+    Readout(NumericFieldBegin<K, P>),
+    Dial(NumericDialBegin<K, P>),
+    Slider { id: K, value: f32, policy: P },
+    Range(NumericRangeBegin<K, P>),
+    Label(K, P),
+}
+
 struct ActiveField<K, P> {
     id: K,
     state: NumberFieldState,
@@ -548,6 +556,7 @@ struct ActiveRange<K, P> {
     state: RangeSliderState,
     rect: Rect,
     fills: [f32; 2],
+    origins: [f32; 2],
     vertical: bool,
 }
 
@@ -636,6 +645,56 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         self.field.as_mut().and_then(|f| f.state.ime_state())
     }
 
+    pub fn pointer(
+        &mut self, event: &PointerEvent, scale: f32,
+        target: impl FnOnce() -> Option<NumericTarget<K, P>>,
+    ) -> Option<NumericControlsUpdate<K>> {
+        if event.phase != PointerPhase::Down { return self.continue_pointer(event, scale); }
+        Some(match target()? {
+            NumericTarget::Readout(field) => self.begin_field(field, event),
+            NumericTarget::Dial(dial) => self.begin_dial(dial, event),
+            NumericTarget::Range(range) => self.begin_range(range, event),
+            NumericTarget::Label(id, policy) => self.label_click(id, event.pos, event.now_ns, &policy),
+            NumericTarget::Slider { .. } => return None,
+        })
+    }
+
+    pub fn mounted_key(
+        &mut self, key: &KeyPress,
+        target: impl FnOnce(bool) -> Option<NumericTarget<K, P>>,
+        focused: impl Fn(&K) -> bool,
+    ) -> Option<NumericControlsUpdate<K>> {
+        use crate::text_edit::{KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_UP, KEYSYM_DOWN, KEYSYM_HOME, KEYSYM_END};
+        if self.is_active() { return self.handle_key(key); }
+        if key.modifiers.ctrl || key.modifiers.alt || key.modifiers.logo { return None; }
+        let edit = crate::text_edit::activation_key(key);
+        if !edit && !matches!(key.keysym, KEYSYM_LEFT | KEYSYM_RIGHT | KEYSYM_UP | KEYSYM_DOWN | KEYSYM_HOME | KEYSYM_END) { return None; }
+        match target(edit)? {
+            NumericTarget::Readout(field) if edit => Some(self.begin_keyboard_field(field)),
+            NumericTarget::Dial(dial) if !edit => { self.focus_dial(dial); self.handle_key(key) }
+            NumericTarget::Range(range) if !edit => {
+                let handle = range.ids.iter().position(focused)?;
+                self.mount_range(range, RangeSliderState::new()).state.set_focused_handle(handle as u8);
+                self.handle_key(key)
+            }
+            NumericTarget::Slider { id, value, policy } if !edit => {
+                let value = match key.keysym {
+                    KEYSYM_HOME => policy.value_at(f64::from(value), 0.0),
+                    KEYSYM_END => policy.value_at(f64::from(value), 1.0),
+                    _ => policy.step(f64::from(value), if matches!(key.keysym, KEYSYM_LEFT | KEYSYM_DOWN) { -1.0 } else { 1.0 }, false),
+                } as f32;
+                Some(Update::intent(NumericControlAction::DirectValue { id, value }).with_rebuild())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn blur_control(&mut self, matches: impl Fn(&K) -> bool) -> Option<NumericControlsUpdate<K>> {
+        if self.editing_id().is_some_and(&matches) { return self.handle_focus_lost(); }
+        if self.focused_control().is_some_and(matches) { self.clear_inactive_focus(); }
+        None
+    }
+
     pub fn label_click(
         &mut self,
         id: K,
@@ -655,6 +714,17 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         out
     }
 
+    fn finish_editing(&mut self) -> NumericControlsUpdate<K> {
+        if self.is_editing() { self.handle_focus_lost().unwrap_or_default() } else { Update::ignored() }
+    }
+
+    fn mount_field(&mut self, spec: NumericFieldBegin<K, P>, state: NumberFieldState) {
+        self.dial = None;
+        self.range = None;
+        self.field = Some(ActiveField { id: spec.id, state, policy: spec.policy, rect: spec.rect,
+            font_size: spec.font_size, scrub_started: false });
+    }
+
     pub fn begin_field(
         &mut self,
         spec: NumericFieldBegin<K, P>,
@@ -671,13 +741,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
             }
             return Update::intent(NumericControlAction::FocusEdit(spec.id)).with_ime_changed();
         }
-        let mut out = if self.is_editing() {
-            self.handle_focus_lost().unwrap_or_default()
-        } else {
-            Update::ignored()
-        };
-        self.dial = None;
-        self.range = None;
+        let mut out = self.finish_editing();
         let mut state = NumberFieldState::Idle;
         let _ = state.handle_pointer(
             event,
@@ -687,48 +751,31 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
             spec.scale,
             &spec.policy,
         );
-        self.field = Some(ActiveField {
-            id: spec.id,
-            state,
-            policy: spec.policy,
-            rect: spec.rect,
-            font_size: spec.font_size,
-            scrub_started: false,
-        });
+        self.mount_field(spec, state);
         out.consumed = true;
         out.rebuild = true;
         out.with_pointer_cursor_capture()
     }
 
     pub fn begin_keyboard_field(&mut self, spec: NumericFieldBegin<K, P>) -> NumericControlsUpdate<K> {
-        self.dial = None;
-        self.range = None;
         let mut state = NumberFieldState::Idle;
         state.begin_edit(f64::from(spec.value), spec.rect, spec.font_size, spec.scale, &spec.policy);
-        let id = spec.id;
-        self.field = Some(ActiveField {
-            id: id.clone(), state, policy: spec.policy, rect: spec.rect,
-            font_size: spec.font_size, scrub_started: false,
-        });
+        let id = spec.id.clone();
+        self.mount_field(spec, state);
         Update::intent(NumericControlAction::FocusEdit(id)).with_ime_changed()
     }
 
-    pub fn focus_dial(&mut self, spec: NumericDialBegin<K, P>) {
+    fn focus_dial(&mut self, spec: NumericDialBegin<K, P>) {
         self.field = None;
         self.range = None;
         self.dial = Some(ActiveDial { id: spec.id, state: DialState::new(), policy: spec.policy, rect: spec.rect, value: spec.value });
     }
 
-    pub fn focus_range(&mut self, spec: NumericRangeBegin<K, P>, handle: u8) {
+    fn mount_range(&mut self, spec: NumericRangeBegin<K, P>, state: RangeSliderState) -> &mut ActiveRange<K, P> {
         self.field = None;
         self.dial = None;
-        let mut state = RangeSliderState::new();
-        state.set_focused_handle(handle);
-        let fills = [
-            spec.policies[0].fill_of(f64::from(spec.values[0])),
-            spec.policies[1].fill_of(f64::from(spec.values[1])),
-        ];
-        self.range = Some(ActiveRange { ids: spec.ids, policies: spec.policies, state, rect: spec.rect, fills, vertical: spec.vertical });
+        let fills = std::array::from_fn(|i| spec.policies[i].fill_of(f64::from(spec.values[i])));
+        self.range.insert(ActiveRange { ids: spec.ids, policies: spec.policies, state, rect: spec.rect, fills, origins: spec.values, vertical: spec.vertical })
     }
 
     pub fn begin_dial(
@@ -736,11 +783,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         spec: NumericDialBegin<K, P>,
         event: &PointerEvent,
     ) -> NumericControlsUpdate<K> {
-        let mut out = if self.is_editing() {
-            self.handle_focus_lost().unwrap_or_default()
-        } else {
-            Update::ignored()
-        };
+        let mut out = self.finish_editing();
         self.range = None;
         let mut state = self.dial.take().filter(|a| a.id == spec.id).map_or_else(DialState::new, |a| a.state);
         let scale = spec.policy.dial_scale();
@@ -782,46 +825,25 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         spec: NumericRangeBegin<K, P>,
         event: &PointerEvent,
     ) -> NumericControlsUpdate<K> {
-        let mut out = if self.is_editing() {
-            self.handle_focus_lost().unwrap_or_default()
-        } else {
-            Update::ignored()
-        };
-        let mut fills = [
-            spec.policies[0].fill_of(f64::from(spec.values[0])),
-            spec.policies[1].fill_of(f64::from(spec.values[1])),
-        ];
-        self.dial = None;
-        let mut state = self.range.take().filter(|r| r.ids == spec.ids).map_or_else(RangeSliderState::new, |r| r.state);
+        let mut out = self.finish_editing();
+        let state = self.range.take().filter(|r| r.ids == spec.ids).map_or_else(RangeSliderState::new, |r| r.state);
+        let active = self.mount_range(spec, state);
         out.consumed = true;
         out.capture = CaptureAction::Request;
-        if let RangeSliderOutcome::Changed { values: next, handle, .. } = state.handle_pointer_axis(
-            event,
-            spec.rect,
-            RANGE_SLIDER_INSET,
-            fills,
-            0.0,
-            spec.vertical,
+        if let RangeSliderOutcome::Changed { values: next, handle, .. } = active.state.handle_pointer_axis(
+            event, active.rect, RANGE_SLIDER_INSET, active.fills, 0.0, active.vertical,
         ) {
-            fills = next;
+            active.fills = next;
             let idx = usize::from(handle);
-            numeric_focus(&mut out, NumericControlAction::FocusEdit(spec.ids[idx].clone()));
+            numeric_focus(&mut out, NumericControlAction::FocusEdit(active.ids[idx].clone()));
             out.push_intent(NumericControlAction::SetValue {
-                id: spec.ids[idx].clone(),
-                value: spec.policies[idx].value_at(next[idx]) as f32,
+                id: active.ids[idx].clone(),
+                value: active.policies[idx].value_at(f64::from(active.origins[idx]), next[idx]) as f32,
                 phase: PointerPhase::Down,
                 commit: false,
             });
             out.rebuild = true;
         }
-        self.range = Some(ActiveRange {
-            ids: spec.ids,
-            policies: spec.policies,
-            state,
-            rect: spec.rect,
-            fills,
-            vertical: spec.vertical,
-        });
         out
     }
 
@@ -850,7 +872,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
                     let idx = usize::from(handle);
                     out.push_intent(NumericControlAction::SetValue {
                         id: active.ids[idx].clone(),
-                        value: active.policies[idx].value_at(values[idx]) as f32,
+                        value: active.policies[idx].value_at(f64::from(active.origins[idx]), values[idx]) as f32,
                         phase: if commit { PointerPhase::Up } else { PointerPhase::Move },
                         commit,
                     });
@@ -861,7 +883,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
                 RangeSliderOutcome::Restored(vals) => {
                     let i = usize::from(active.state.focused_handle);
                     out.push_intent(NumericControlAction::SetValue {
-                        id: active.ids[i].clone(), value: active.policies[i].value_at(vals[i]) as f32,
+                        id: active.ids[i].clone(), value: active.policies[i].value_at(f64::from(active.origins[i]), vals[i]) as f32,
                         phase: PointerPhase::Cancel, commit: true,
                     });
                     out.capture = CaptureAction::Release;
@@ -1039,14 +1061,14 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
                     active.fills = values;
                     let idx = usize::from(handle);
                     let id = active.ids[idx].clone();
-                    let val = active.policies[idx].value_at(values[idx]) as f32;
+                    let val = active.policies[idx].value_at(f64::from(active.origins[idx]), values[idx]) as f32;
                     self.range = Some(active);
                     return Some(Update::intent(NumericControlAction::DirectValue { id, value: val }).with_rebuild());
                 }
                 RangeSliderOutcome::Restored(vals) => {
                     let i = usize::from(active.state.focused_handle);
                     return Some(Update::intent(NumericControlAction::SetValue {
-                        id: active.ids[i].clone(), value: active.policies[i].value_at(vals[i]) as f32,
+                        id: active.ids[i].clone(), value: active.policies[i].value_at(f64::from(active.origins[i]), vals[i]) as f32,
                         phase: PointerPhase::Cancel, commit: true,
                     }).with_release().with_rebuild());
                 }
@@ -1137,7 +1159,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         {
             let i = usize::from(r.state.focused_handle);
             out.ops.push(UpdateOp::Intent(NumericControlAction::SetValue {
-                id: r.ids[i].clone(), value: r.policies[i].value_at(vals[i]) as f32,
+                id: r.ids[i].clone(), value: r.policies[i].value_at(f64::from(r.origins[i]), vals[i]) as f32,
                 phase: PointerPhase::Cancel, commit: true,
             }));
             out.rebuild = true;

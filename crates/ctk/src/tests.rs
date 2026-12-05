@@ -1411,14 +1411,8 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
                 metrics,
                 viewport_width: 1200.0,
                 chrome,
-                states: [
-                    Interaction::HOVER,
-                    Interaction::NONE,
-                    Interaction::PRESSED | Interaction::HOVER,
-                ],
-                emit_hits: false,
             }
-            .paint(&mut ctx, &dark, |b| b);
+            .paint(&mut ctx, &dark, [Interaction::HOVER, Interaction::NONE, Interaction::PRESSED | Interaction::HOVER], false, |b| b);
         }
         (buttons, out.list)
     };
@@ -1883,9 +1877,10 @@ fn a11y_slider_helpers_populate_bounds_and_actions() {
     assert_eq!(slider.numeric_value(), Some(0.75));
     assert_eq!(slider.numeric_value_step(), Some(spec.step));
     assert!(slider.supports_action(Action::SetValue));
-    let input = crate::a11y::slider_input_node("opacity", "Opacity", "75%", spec.hit_rect);
+    let input = crate::a11y::value_input_node("opacity", "Edit Opacity", "75%", spec.hit_rect, true);
     assert_eq!(input.role(), Role::TextInput);
     assert_eq!(input.label(), Some("Edit Opacity"));
+    assert_eq!(input.bounds(), Some(crate::a11y::ak_rect(spec.hit_rect)));
     assert_eq!(input.value(), Some("75%"));
     assert_eq!(
         crate::a11y::union_non_empty(Rect::ZERO, Rect::new(5.0, 6.0, 10.0, 20.0)),
@@ -2088,12 +2083,13 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
         tx: TransformId::ROOT, rect: Rect::new(10.0, 10.0, 80.0, 24.0), node_id: accesskit::NodeId(2),
         builds: 0, a11y_calls: 0, pointer_calls: 0,
     }));
-    std::sync::Arc::make_mut(&mut shell.hits).push(Rect::new(10.0, 10.0, 80.0, 24.0), true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
+    let mut hits = crate::OwnedHits::new();
+    hits.push(Rect::new(10.0, 10.0, 80.0, 24.0), true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
     let tip_style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
     let mut tooltip_calls = 0usize;
     let hover = shell.dispatch_hover::<ToyComponent, ToyMsg>(
         &mut comps,
-        &shell.hits.clone(),
+        &hits,
         false,
         Some([20.0, 20.0]),
         Some(PointerSource::Mouse { button: MouseButton::Primary }),
@@ -2112,7 +2108,7 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     for step in 1..=50u64 {
         let steady = shell.dispatch_hover::<ToyComponent, ToyMsg>(
             &mut comps,
-            &shell.hits.clone(),
+            &hits,
             false,
             Some([20.0 + (step % 5) as f32, 20.0]),
             Some(PointerSource::Mouse { button: MouseButton::Primary }),
@@ -2131,7 +2127,7 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     assert_eq!(tooltip_calls, 1);
     let _locale_changed = shell.dispatch_hover::<ToyComponent, ToyMsg>(
         &mut comps,
-        &shell.hits.clone(),
+        &hits,
         false,
         Some([20.0, 20.0]),
         Some(PointerSource::Mouse { button: MouseButton::Primary }),
@@ -2165,7 +2161,7 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
     assert!(timer_out.popup_changed);
     assert!(shell.popups.tooltip().is_some());
     let down = crate::dispatch_pointer_event(
-        &mut comps, &shell.hits.clone(), &mut shell, &[],
+        &mut comps, &hits, &mut shell, &[],
         PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], [400.0, 300.0], 20),
         |_, _, _, _, _| false,
         |_, _| ToyCtx { button_radius: 1, slider_radius: 1, slider_visible: false, label: "Go", button_offset: [0.0; 2], root_a11y: accesskit::NodeId(1), routed_events: 0 },
@@ -2275,29 +2271,29 @@ fn pointer_press_rebuilds_only_interactive_component() {
     let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
     let mut splice = assembly.splice_target();
     comps.build_scene(&(), [200.0, 100.0], 1.0, &mut splice);
-    shell.hits = std::sync::Arc::new(assembly.hits);
+    let hits = assembly.hits;
 
     let down_static = crate::dispatch_pointer_event(
-        &mut comps, &shell.hits.clone(), &mut shell, &[],
+        &mut comps, &hits, &mut shell, &[],
         PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [80.0, 20.0], [200.0, 100.0], 1),
         |_, _, _, _, _| false, |_, _| (),
     );
     assert!(!down_static.needs_rebuild);
     let up_static = crate::dispatch_pointer_event(
-        &mut comps, &shell.hits.clone(), &mut shell, &[],
+        &mut comps, &hits, &mut shell, &[],
         PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Up, [80.0, 20.0], [200.0, 100.0], 2),
         |_, _, _, _, _| false, |_, _| (),
     );
     assert!(!up_static.needs_rebuild);
 
     let down_interactive = crate::dispatch_pointer_event(
-        &mut comps, &shell.hits.clone(), &mut shell, &[],
+        &mut comps, &hits, &mut shell, &[],
         PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], [200.0, 100.0], 3),
         |_, _, _, _, _| false, |_, _| (),
     );
     assert!(down_interactive.needs_rebuild);
     let up_interactive = crate::dispatch_pointer_event(
-        &mut comps, &shell.hits.clone(), &mut shell, &[],
+        &mut comps, &hits, &mut shell, &[],
         PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Up, [20.0, 20.0], [200.0, 100.0], 4),
         |_, _, _, _, _| false, |_, _| (),
     );
@@ -2306,7 +2302,7 @@ fn pointer_press_rebuilds_only_interactive_component() {
     assert!(leave.needs_rebuild);
     let touch = PointerEvent::touch(1, PointerPhase::Down, [20.0, 20.0], [200.0, 100.0], 6);
     let touch_cancel = touch.with_phase(PointerPhase::Cancel);
-    let touch_down = crate::dispatch_pointer_event(&mut comps, &shell.hits.clone(), &mut shell, &[], touch, |_, _, _, _, _| false, |_, _| ());
+    let touch_down = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch, |_, _, _, _, _| false, |_, _| ());
     assert!(touch_down.needs_rebuild);
     let build_fill = |comps: &mut crate::Components<PressComp>| {
         let mut scene = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
@@ -2317,11 +2313,11 @@ fn pointer_press_rebuilds_only_interactive_component() {
         }).expect("interactive button fill")
     };
     assert_eq!(build_fill(&mut comps), ctk_scene::Color::WHITE.0);
-    let cancel = crate::dispatch_pointer_event(&mut comps, &shell.hits.clone(), &mut shell, &[], touch_cancel, |_, _, _, _, _| false, |_, _| ());
+    let cancel = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch_cancel, |_, _, _, _, _| false, |_, _| ());
     assert!(cancel.needs_rebuild);
     assert_eq!(build_fill(&mut comps), [0.3; 4]);
     let down = PointerEvent::touch(2, PointerPhase::Down, [20.0, 20.0], [200.0, 100.0], 8);
-    let _ = crate::dispatch_pointer_event(&mut comps, &shell.hits.clone(), &mut shell, &[], down, |_, _, _, _, _| false, |_, _| ());
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], down, |_, _, _, _, _| false, |_, _| ());
     assert_eq!(build_fill(&mut comps), ctk_scene::Color::WHITE.0);
     let mut cancelled = crate::WindowOutcome::default();
     crate::cancel_active_capture(&mut comps, &mut shell, 9, &mut cancelled, |_| ());
@@ -2407,6 +2403,24 @@ fn accessibility_focus_rebuilds_only_when_interactive_owner_changes() {
     assert!(comps.route_accessibility_action(&mut (), &focus(NodeId(99))).is_none());
     assert_eq!(comps.focused_node(), Some(NodeId(20)), "unknown AT target must not steal live focus");
 
+    let check_frame = |comps: &mut crate::Components<FocusComp>, revision, expected_fill| {
+        let mut scene = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+        comps.build_scene(&(), [200.0, 100.0], 1.0, &mut scene.splice_target());
+        assert_eq!(comps.revision(&FocusKey::Interactive), Some(revision));
+        let actual_fill = scene.list.commands.iter().rev().find_map(|command| match command {
+            ctk_scene::DrawCmd::QuadSdf { fill, .. } => Some(*fill), _ => None,
+        });
+        assert_eq!(actual_fill, Some(expected_fill));
+    };
+    check_frame(&mut comps, 1, [0.2; 4]);
+    let _ = comps.transition_focus(&mut (), Some(NodeId(30)), crate::FocusModality::Pointer);
+    check_frame(&mut comps, 1, [0.2; 4]);
+    let _ = comps.route_accessibility_action(&mut (), &focus(NodeId(30))).unwrap();
+    check_frame(&mut comps, 2, ctk_scene::Color::WHITE.0);
+    check_frame(&mut comps, 2, ctk_scene::Color::WHITE.0);
+    let _ = comps.route_accessibility_action(&mut (), &focus(NodeId(20))).unwrap();
+    check_frame(&mut comps, 3, [0.2; 4]);
+
     comps.sync_order(&[FocusKey::Static], |_| panic!("existing static component must be retained"));
     let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
     let mut splice = assembly.splice_target();
@@ -2431,8 +2445,8 @@ fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
     }));
     let mouse = PointerSource::Mouse { button: MouseButton::Primary };
     let style = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
-    std::sync::Arc::make_mut(&mut shell.hits).push_shaped_cursor(rect, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Default, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
-    let presented = shell.hits.clone();
+    let mut presented = crate::OwnedHits::new();
+    presented.push_shaped_cursor(rect, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Default, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
     let sample = Some([20.0, 20.0]);
     shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &presented, false, sample, Some(mouse),
         crate::KeyModifiers::default(), &[], 1, 10, &style, |_| Some("A".into()));
@@ -2440,15 +2454,14 @@ fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
     assert!(shell.popups.tick_tooltip(due, &style));
     let id = shell.popups.tooltip().unwrap().id;
 
-    shell.hits = std::sync::Arc::new(crate::OwnedHits::new());
+    let mut next = crate::OwnedHits::new();
     let moved = rect.translate(5., 0.);
-    std::sync::Arc::make_mut(&mut shell.hits).push_shaped_cursor(moved, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Text, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
+    next.push_shaped_cursor(moved, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Text, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
     let unchanged = shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &presented, false, sample, Some(mouse),
         crate::KeyModifiers::default(), &[], 1, due + 1, &style, |_| panic!("same presented target"));
     assert!(!unchanged.popup_changed && !unchanged.cursor_changed && !unchanged.needs_rebuild);
     assert_eq!(shell.desired_cursor(), CursorIcon::Default);
     assert_eq!(shell.popups.tooltip().unwrap().anchor_rect, rect);
-    let next = shell.hits.clone();
     let rederived = shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &next, false, sample, Some(mouse),
         crate::KeyModifiers::default(), &[], 1, due + 2, &style, |_| panic!("same target content"));
     assert!(rederived.popup_changed && rederived.cursor_changed);
@@ -2564,7 +2577,8 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     let mut shell: WindowShell<u8, (), u8, Part, Key> =
         WindowShell::new(Key::Header, Key::Popups, [Part(90), Part(91), Part(92)]);
     let rect_a = Rect::new(10.0, 10.0, 80.0, 40.0);
-    std::sync::Arc::make_mut(&mut shell.hits).push_shaped_cursor(
+    let mut hits = crate::OwnedHits::new();
+    hits.push_shaped_cursor(
         rect_a,
         ShapeKind::Squircle,
         Radii::ZERO,
@@ -2583,7 +2597,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     let pen = PointerSource::Pen { tool_id: 7 };
     let _ = crate::dispatch_pointer_event(
         &mut comps,
-        &shell.hits.clone(), &mut shell,
+        &hits, &mut shell,
         &[],
         PointerEvent::pen(7, PointerPhase::Down, [20.0, 20.0], vp, 100),
         |_, _, _, _, _| false,
@@ -2594,7 +2608,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
 
     let second_finger_up = crate::dispatch_pointer_event(
         &mut comps,
-        &shell.hits.clone(), &mut shell,
+        &hits, &mut shell,
         &[],
         PointerEvent::touch(99, PointerPhase::Up, [20.0, 20.0], vp, 200),
         |_, _, _, _, _| false,
@@ -2612,7 +2626,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
 
     let trailing_up = crate::dispatch_pointer_event(
         &mut comps,
-        &shell.hits.clone(), &mut shell,
+        &hits, &mut shell,
         &[],
         PointerEvent::pen(7, PointerPhase::Up, [20.0, 20.0], vp, 100 + LONG_PRESS_NS + 50),
         |_, _, _, _, _| false,
@@ -2623,7 +2637,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
 
     let _ = crate::dispatch_pointer_event(
         &mut comps,
-        &shell.hits.clone(), &mut shell,
+        &hits, &mut shell,
         &[],
         PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], vp, 1_000),
         |_, _, _, _, _| false,
@@ -2632,7 +2646,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     assert_eq!(shell.next_timer_ns(&comps), None);
     let _ = crate::dispatch_pointer_event(
         &mut comps,
-        &shell.hits.clone(), &mut shell,
+        &hits, &mut shell,
         &[],
         PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [20.0, 20.0], vp, 1_000 + LONG_PRESS_NS),
         |_, _, _, _, _| false,
@@ -2641,7 +2655,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
 
     let _ = crate::dispatch_pointer_event(
         &mut comps,
-        &shell.hits.clone(), &mut shell,
+        &hits, &mut shell,
         &[],
         PointerEvent::touch(5, PointerPhase::Down, [20.0, 20.0], vp, 2_000),
         |_, _, _, _, _| false,
@@ -2650,7 +2664,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     assert!(shell.next_timer_ns(&comps).is_some());
     let _ = crate::dispatch_pointer_event(
         &mut comps,
-        &shell.hits.clone(), &mut shell,
+        &hits, &mut shell,
         &[],
         PointerEvent::touch(5, PointerPhase::Move, [20.0 + LONG_PRESS_SLOP + 1.0, 20.0], vp, 2_100),
         |_, _, _, _, _| false,
@@ -2677,7 +2691,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
 
     let _ = crate::dispatch_pointer_event(
         &mut comps,
-        &shell.hits.clone(), &mut shell,
+        &hits, &mut shell,
         &[],
         PointerEvent::touch(6, PointerPhase::Down, [20.0, 20.0], vp, 3_000),
         |_, _, _, _, _| false,
@@ -2700,7 +2714,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     comps.push(CaptureComp { key: Key::A, scroll: area_a, events: Vec::new() });
     let sec_out = crate::dispatch_secondary_click(
         &mut comps,
-        &shell.hits.clone(), &mut shell,
+        &hits, &mut shell,
         &[],
         SecondaryClickEvent {
             source: PointerSource::Pen { tool_id: 9 },
@@ -2715,16 +2729,16 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         sec_out.intents_vec(),
         vec![Msg::Secondary(PointerSource::Pen { tool_id: 9 }, 1, true)]
     );
-    shell.dispatch_hover::<CaptureComp, Msg>(&mut comps, &shell.hits.clone(), false, Some([20.0, 20.0]),
+    shell.dispatch_hover::<CaptureComp, Msg>(&mut comps, &hits, false, Some([20.0, 20.0]),
         Some(pen), KeyModifiers::default(), &[], 1, 4_100, &tip_style, |_| None);
     assert_eq!(shell.desired_cursor(), CursorIcon::Grab);
     let _ = crate::dispatch_pointer_event(
-        &mut comps, &shell.hits.clone(), &mut shell, &[],
+        &mut comps, &hits, &mut shell, &[],
         PointerEvent::pen(7, PointerPhase::Down, [20.0, 20.0], vp, 4_200),
         |_, _, _, _, _| false, |_, _| (),
     );
     let cancel = crate::dispatch_pointer_event(
-        &mut comps, &shell.hits.clone(), &mut shell, &[],
+        &mut comps, &hits, &mut shell, &[],
         PointerEvent::pen(7, PointerPhase::Cancel, [20.0, 20.0], vp, 4_300),
         |_, _, _, _, _| false, |_, _| (),
     );
@@ -2735,53 +2749,12 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
 
 }
 
+#[path = "../../../tools/validation/ui_boundary.rs"]
+mod ui_boundary;
+
 #[test]
 fn ctk_boundary_scan_enforces_clean_toolkit_rules() {
-    use std::fs;
-    use std::path::Path;
-
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let cargo = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
-    assert!(!cargo.contains("layer-"), "ctk must not depend on layer-* crates");
-
-    fn strip_tests(src: &str) -> &str {
-        src.split("#[cfg(test)]").next().unwrap_or(src)
-    }
-
-    fn visit_rs(dir: &Path, f: &mut impl FnMut(&Path, &str)) {
-        for entry in fs::read_dir(dir).expect("read_dir") {
-            let path = entry.expect("entry").path();
-            if path.is_dir() {
-                visit_rs(&path, f);
-            } else if path.extension().is_some_and(|e| e == "rs")
-                && path.file_name().is_none_or(|n| n != "tests.rs")
-            {
-                let content = fs::read_to_string(&path).expect("read rs");
-                f(&path, strip_tests(&content));
-            }
-        }
-    }
-
-    let forbidden_capy = ["layer_ui", "layer_core", "Capy", "capy_", "Brush", "ZenMode", "zen_mode"];
-    visit_rs(&root.join("src"), &mut |path, prod| {
-        for needle in forbidden_capy {
-            assert!(!prod.contains(needle), "{}: forbidden identifier {needle}", path.display());
-        }
-        assert!(!prod.contains("EventResponse"), "{}: EventResponse must be removed", path.display());
-        assert!(!prod.contains("SubtreePaint"), "{}: SubtreePaint must be removed", path.display());
-        assert!(!prod.contains("SubtreePainter"), "{}: SubtreePainter must be removed", path.display());
-        assert!(!prod.contains("\npub fn emit_"), "{}: emit_* free function must be removed", path.display());
-        assert!(!prod.contains("\npub fn paint_"), "{}: paint_* free function must be removed", path.display());
-
-        let rel = path.strip_prefix(root.join("src")).unwrap().to_string_lossy();
-        if rel.starts_with("widget/") || rel.starts_with("overlay/") || rel == "window_chrome.rs" {
-            assert!(!prod.contains("too_many_arguments"), "{}: too_many_arguments allow forbidden", path.display());
-            assert!(!prod.contains("Color(["), "{}: colour literal forbidden", path.display());
-            assert!(!prod.contains("Color::rgba"), "{}: colour literal forbidden", path.display());
-            assert!(!prod.contains(".with_alpha("), "{}: alpha literal forbidden", path.display());
-            assert!(!prod.contains("\"Menu\""), "{}: hardcoded English UI string forbidden", path.display());
-        }
-    });
+    ui_boundary::scan();
 }
 
 #[test]
@@ -2842,7 +2815,8 @@ fn ignored_long_press_preserves_original_capture_through_physical_up() {
     for enroll in [false, true] {
         let mut shell: WindowShell<u8, (), u8, Part, Key> =
             WindowShell::new(Key::Header, Key::Popups, [Part(90), Part(91), Part(92)]);
-        std::sync::Arc::make_mut(&mut shell.hits).push_shaped_cursor(
+        let mut hits = crate::OwnedHits::new();
+        hits.push_shaped_cursor(
             Rect::new(10.0, 10.0, 80.0, 40.0),
             ShapeKind::Squircle,
             Radii::ZERO,
@@ -2857,7 +2831,7 @@ fn ignored_long_press_preserves_original_capture_through_physical_up() {
 
         let _ = crate::dispatch_pointer_event(
             &mut comps,
-            &shell.hits.clone(), &mut shell,
+            &hits, &mut shell,
             &[],
             PointerEvent::pen(5, PointerPhase::Down, [20.0, 20.0], vp, 100),
             |_, _, _, _, _| false,
@@ -2873,7 +2847,7 @@ fn ignored_long_press_preserves_original_capture_through_physical_up() {
 
         let up = crate::dispatch_pointer_event(
             &mut comps,
-            &shell.hits.clone(), &mut shell,
+            &hits, &mut shell,
             &[],
             PointerEvent::pen(5, PointerPhase::Up, [20.0, 20.0], vp, 100 + LONG_PRESS_NS + 50),
             |_, _, _, _, _| false,
@@ -2882,4 +2856,22 @@ fn ignored_long_press_preserves_original_capture_through_physical_up() {
         assert_eq!(up.intents_vec(), vec![Msg::Released]);
         assert!(!comps.has_capture());
     }
+}
+
+#[test]
+fn input_layouts_keep_the_published_contact_origin_across_eviction() {
+    let mut frames = crate::retained::InputLayouts::default();
+    let down = std::sync::Arc::new("down");
+    frames.submit(1, down.clone());
+    frames.submit(1, std::sync::Arc::new("duplicate"));
+    assert!(std::sync::Arc::ptr_eq(&frames.present(1, 1).unwrap(), &down));
+    frames.capture(1, down.clone());
+    frames.submit(2, std::sync::Arc::new("next"));
+    assert!(frames.present(3, 3).is_none());
+    assert_eq!(frames.presented_seq(), 1);
+    assert!(frames.present(2, 2).is_some());
+    assert_eq!(frames.submitted_count(), 1);
+    assert!(std::sync::Arc::ptr_eq(frames.at(1).unwrap(), &down));
+    frames.release();
+    assert!(frames.at(1).is_none());
 }

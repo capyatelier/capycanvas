@@ -44,7 +44,7 @@ pub struct PreparedProof {
 }
 
 pub enum OwnerMsg {
-    SystemStatus(layer_ui_app::SystemStatus),
+    SystemStatus(layer_ui_kit::components::header::SystemStatus),
     WindowControlOrder(ctk::WindowControlOrder),
     Pen {
         event: PenEvent,

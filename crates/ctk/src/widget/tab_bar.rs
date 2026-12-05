@@ -1,95 +1,43 @@
-use std::collections::HashMap;
+use std::time::Duration;
 use std::hash::Hash;
 
 use ctk_scene::{Color, CursorIcon, GlassMode, Radii, Rect, ShapeKind, TextAlign, TextTruncate};
 
-use crate::anim::Curve;
+use crate::anim::{AnimProp, Curve, Transition};
 use crate::glass::ConcaveFillet;
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
-use crate::style::{BuildMeasureCtx, TabBarCatalog, TypeStyle};
+use crate::style::{BuildMeasureCtx, RetainedTweens, TabBarCatalog, TypeStyle};
 
 pub const TAB_FOOT_RADIUS: f32 = 6.0;
 pub const TAB_SLIDE_DURATION_NS: u64 = 120_000_000;
 pub const TAB_GRIP_ICON_SIZE: f32 = 16.0;
 
-#[derive(Clone, Copy, Debug)]
-struct TabSlideEntry {
-    from: f32,
-    to: f32,
-    start_ns: u64,
-}
-
-impl TabSlideEntry {
-    fn sample(&self, now_ns: u64) -> f32 {
-        if (self.to - self.from).abs() <= 0.05
-            || now_ns >= self.start_ns.saturating_add(TAB_SLIDE_DURATION_NS)
-        {
-            return self.to;
-        }
-        let t = now_ns.saturating_sub(self.start_ns) as f32 / TAB_SLIDE_DURATION_NS as f32;
-        let eased = Curve::EASE_OUT_CUBIC.sample(t.clamp(0.0, 1.0));
-        self.from + (self.to - self.from) * eased
-    }
-
-    fn is_active(&self, now_ns: u64) -> bool {
-        (self.to - self.from).abs() > 0.05
-            && now_ns < self.start_ns.saturating_add(TAB_SLIDE_DURATION_NS)
-    }
-}
+const TAB_SLIDE_EPSILON: f32 = 0.05;
 
 #[derive(Clone, Debug)]
-pub struct TabSlideTracker<K> {
-    entries: HashMap<K, TabSlideEntry>,
-}
+pub struct TabSlideTracker<K>(RetainedTweens<K, f32>);
 
 impl<K> Default for TabSlideTracker<K> {
-    fn default() -> Self {
-        Self { entries: HashMap::new() }
-    }
+    fn default() -> Self { Self(RetainedTweens::default()) }
 }
 
 impl<K: Eq + Hash> TabSlideTracker<K> {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
     pub fn set_target(&mut self, key: K, target: f32, now_ns: u64, reduced_motion: bool) {
-        if reduced_motion {
-            self.entries
-                .insert(key, TabSlideEntry { from: target, to: target, start_ns: now_ns });
-            return;
-        }
-        match self.entries.get(&key).copied() {
-            Some(entry) if (entry.to - target).abs() <= 0.05 => {}
-            Some(entry) => {
-                let current = entry.sample(now_ns);
-                self.entries
-                    .insert(key, TabSlideEntry { from: current, to: target, start_ns: now_ns });
-            }
-            None => {
-                let from = if target.abs() > 0.05 { 0.0 } else { target };
-                self.entries
-                    .insert(key, TabSlideEntry { from, to: target, start_ns: now_ns });
-            }
-        }
+        if !reduced_motion && self.0.target(&key).is_some_and(|to| (to - target).abs() <= TAB_SLIDE_EPSILON) { return; }
+        let initial = if target.abs() > TAB_SLIDE_EPSILON { 0.0 } else { target };
+        let from = self.0.sample_at(&key, initial, now_ns);
+        let snap = reduced_motion || (from - target).abs() <= TAB_SLIDE_EPSILON;
+        let transition = Transition::new(AnimProp::Translation, Curve::EASE_OUT_CUBIC, Duration::from_nanos(TAB_SLIDE_DURATION_NS));
+        self.0.set_target(key, target, initial, transition, now_ns, snap);
     }
 
-    pub fn sample(&self, key: &K, fallback: f32, now_ns: u64) -> f32 {
-        self.entries.get(key).map_or(fallback, |e| e.sample(now_ns))
-    }
-
-    pub fn is_active(&self, now_ns: u64) -> bool {
-        self.entries.values().any(|e| e.is_active(now_ns))
-    }
-
-    pub fn retain(&mut self, keep: impl Fn(&K) -> bool) {
-        self.entries.retain(|k, _| keep(k));
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
+    pub fn sample(&self, key: &K, fallback: f32, now_ns: u64) -> f32 { self.0.sample_at(key, fallback, now_ns) }
+    pub fn is_active(&self, now_ns: u64) -> bool { self.0.active_at(now_ns).next().is_some() }
+    pub fn retain(&mut self, keep: impl Fn(&K) -> bool) { self.0.retain(keep); }
+    pub fn clear(&mut self) { self.0.clear(); }
 }
 
 pub fn connected_radii(radius: f32, square_corners: [bool; 4]) -> Radii {
@@ -265,6 +213,35 @@ impl DockTabAllocation {
     pub fn visible_tab(&self, index: usize) -> Option<Rect> {
         self.tabs.get(index).map(|r| r.intersect(self.clip))
     }
+
+    pub fn translated(mut self, offset: [f32; 2]) -> Self {
+        if offset != [0.0, 0.0] {
+            let translate = |r: Rect| r.translate(offset[0], offset[1]);
+            self.clip = translate(self.clip);
+            self.grip = translate(self.grip);
+            for rect in &mut self.tabs { *rect = translate(*rect); }
+        }
+        self
+    }
+
+    fn offset_by(&self, current: f32, delta: f32) -> f32 {
+        let offset = (current + delta).clamp(0.0, self.scroll_max);
+        if (offset - current).abs() > TAB_SCROLL_EPSILON { offset } else { current }
+    }
+
+    pub fn scroll_by(&self, pos: [f32; 2], current: f32, delta: [f32; 2]) -> Option<f32> {
+        if !self.clip.contains(pos) || self.scroll_max <= 0.0 { return None; }
+        let delta = if delta[0].abs() > TAB_SCROLL_EPSILON { delta[0] } else { delta[1] };
+        Some(self.offset_by(current, delta))
+    }
+
+    pub fn reveal_offset(&self, index: usize, current: f32) -> Option<f32> {
+        if self.clip.is_empty() { return None; }
+        let tab = self.tabs.get(index)?.translate(self.scroll_offset - current, 0.0);
+        if self.scroll_max <= 0.0 { return Some(current); }
+        let delta = super::scrollbar::reveal_delta(tab.x, tab.width, self.clip.x, self.clip.width);
+        Some(self.offset_by(current, delta))
+    }
 }
 
 fn paint_tab_surface<T, O>(
@@ -284,6 +261,7 @@ fn paint_tab_surface<T, O>(
     };
 }
 
+const TAB_SCROLL_EPSILON: f32 = 0.01;
 const TAB_TRAILING_PAD: f32 = 6.0;
 const TAB_WIDTH_SLOP: f32 = 2.0;
 
@@ -643,6 +621,27 @@ mod tests {
     use crate::retained::SubtreeBuilder;
     use crate::style::{DefaultTabBarClass, DefaultTheme, SurfaceTone, TextMeasureCache};
     use ctk_scene::{Size, TextMeasurer};
+
+    #[test]
+    fn dock_tab_scroll_reveals_clipped_tabs_and_uses_the_painted_strip() {
+        let allocation = DockTabAllocation {
+            clip: Rect::new(10., 20., 100., 36.),
+            tabs: vec![Rect::new(10., 20., 70., 36.), Rect::new(80., 20., 70., 36.),
+                Rect::new(150., 20., 120., 36.)],
+            grip: Rect::new(110., 20., 22., 36.),
+            scroll_max: 160., scroll_offset: 0.,
+        }.translated([40., 50.]);
+        let inside = [65., 90.];
+        assert_eq!(allocation.scroll_by(inside, 0., [20., 90.]), Some(20.));
+        assert_eq!(allocation.scroll_by(inside, 20., [0.001, 30.]), Some(50.));
+        assert_eq!(allocation.scroll_by(inside, 50., [0., 0.001]), Some(50.));
+        assert_eq!(allocation.scroll_by(inside, 50., [1000., 0.]), Some(160.));
+        assert_eq!(allocation.scroll_by([160., 90.], 50., [30., 0.]), None);
+        assert_eq!(allocation.reveal_offset(1, 20.), Some(40.));
+        assert_eq!(allocation.reveal_offset(0, 40.), Some(0.));
+        assert_eq!(allocation.reveal_offset(2, 0.), Some(140.));
+        assert_eq!(allocation.visible_tab(1), Some(Rect::new(120., 70., 30., 36.)));
+    }
 
     #[test]
     fn tab_bar_resolves_all_five_interaction_states_and_measures_text() {

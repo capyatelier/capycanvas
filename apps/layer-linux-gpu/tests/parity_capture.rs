@@ -1,10 +1,9 @@
 use layer_core::DefaultBrushPreset;
 use layer_ui::{CommandId, CustomizationAction, Panel, Theme, UiAction};
-use layer_ui_app::{ElementKind, TargetQuery, WorkspaceInventory};
+use layer_ui_app::TargetQuery;
 use layer_ui_driver::protocol::{DriverInput, InputDriver, wait_owner_quiet};
 use layer_ui_driver::remote_input::RemoteInput;
 use layer_ui_owner::app::GpuApp;
-use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -52,59 +51,6 @@ struct StateCapture<'a> {
     status: &'a str,
 }
 
-fn json_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn json_opt_str(value: Option<&str>) -> String {
-    match value {
-        Some(text) => json_escape(text),
-        None => "null".to_string(),
-    }
-}
-
-fn json_opt_bool(value: Option<bool>) -> &'static str {
-    match value {
-        Some(true) => "true",
-        Some(false) => "false",
-        None => "null",
-    }
-}
-
-fn json_rect_f32(rect: [f32; 4]) -> String {
-    format!("[{:.2}, {:.2}, {:.2}, {:.2}]", rect[0], rect[1], rect[2], rect[3])
-}
-
-fn json_opt_rect_f32(rect: Option<[f32; 4]>) -> String {
-    match rect {
-        Some(r) => json_rect_f32(r),
-        None => "null".to_string(),
-    }
-}
-
-fn json_opt_point(pt: Option<[f64; 2]>) -> String {
-    match pt {
-        Some([x, y]) => format!("[{x:.2}, {y:.2}]"),
-        None => "null".to_string(),
-    }
-}
-
 fn valid_rect_f32(rect: [f32; 4]) -> bool {
     rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0
 }
@@ -131,107 +77,6 @@ fn brush_preset_label(preset_id: u32) -> String {
     }
 }
 
-fn canonical_cursor_name(raw: &str) -> (&'static str, &'static str) {
-    let cleaned = raw.trim().to_ascii_lowercase();
-    let token = match cleaned.as_str() {
-        "default" => Some("default"),
-        "none" => Some("none"),
-        "pointer" => Some("pointer"),
-        "text" => Some("text"),
-        "crosshair" => Some("crosshair"),
-        "grab" => Some("grab"),
-        "grabbing" => Some("grabbing"),
-        "move" => Some("move"),
-        "zoom-in" => Some("zoom-in"),
-        "zoom-out" => Some("zoom-out"),
-        "col-resize" => Some("col-resize"),
-        "row-resize" => Some("row-resize"),
-        "ew-resize" => Some("ew-resize"),
-        "ns-resize" => Some("ns-resize"),
-        "nwse-resize" => Some("nwse-resize"),
-        "nesw-resize" => Some("nesw-resize"),
-        "n-resize" => Some("n-resize"),
-        "s-resize" => Some("s-resize"),
-        "e-resize" => Some("e-resize"),
-        "w-resize" => Some("w-resize"),
-        "ne-resize" => Some("ne-resize"),
-        "nw-resize" => Some("nw-resize"),
-        "se-resize" => Some("se-resize"),
-        "sw-resize" => Some("sw-resize"),
-        "not-allowed" => Some("not-allowed"),
-        "all-scroll" => Some("all-scroll"),
-        "context-menu" => Some("context-menu"),
-        "help" => Some("help"),
-        "progress" => Some("progress"),
-        "wait" => Some("wait"),
-        "cell" => Some("cell"),
-        "copy" => Some("copy"),
-        "alias" => Some("alias"),
-        "no-drop" => Some("no-drop"),
-        _ => None,
-    };
-    match token {
-        Some(name) => (name, "gpu_runtime_applied"),
-        None => ("unavailable", "unavailable"),
-    }
-}
-
-fn element_kind_str(kind: ElementKind) -> &'static str {
-    match kind {
-        ElementKind::TextRun => "text_run",
-        ElementKind::Slider => "slider",
-        ElementKind::Toggle => "toggle",
-        ElementKind::Segmented => "segmented",
-        ElementKind::MenuButton => "menu_button",
-        ElementKind::Icon => "icon",
-        ElementKind::ListRow => "list_row",
-        ElementKind::Button => "button",
-        ElementKind::CustomDrawing => "custom_drawing",
-    }
-}
-
-fn serialize_inventory(inv: &WorkspaceInventory) -> String {
-    let mut out = String::new();
-    let _ = write!(
-        out,
-        "{{\"viewport\":[{:.2},{:.2}],\"scale\":{:.2},\"work_area\":{},\"panels\":{{",
-        inv.viewport[0],
-        inv.viewport[1],
-        inv.scale,
-        json_rect_f32(inv.work_area)
-    );
-    for (p_idx, (name, panel)) in inv.panels.iter().enumerate() {
-        if p_idx > 0 {
-            out.push(',');
-        }
-        let _ = write!(
-            out,
-            "{}:{{\"panel\":{},\"rect\":{},\"elements\":[",
-            json_escape(name),
-            json_escape(&panel.panel),
-            json_rect_f32(panel.rect)
-        );
-        for (e_idx, elem) in panel.elements.iter().enumerate() {
-            if e_idx > 0 {
-                out.push(',');
-            }
-            let _ = write!(
-                out,
-                "{{\"kind\":{},\"rect\":{}",
-                json_escape(element_kind_str(elem.kind)),
-                json_rect_f32(elem.rect)
-            );
-            if let Some(text) = &elem.text {
-                let _ = write!(out, ",\"text\":{}", json_escape(text));
-            }
-            out.push('}');
-        }
-        out.push_str("]}");
-    }
-    out.push_str("}}\n");
-    out
-}
-
 fn center(rect: [f32; 4]) -> [f64; 2] {
     [
         f64::from(rect[0] + rect[2] * 0.5),
@@ -256,22 +101,16 @@ fn dump_a11y(helper: &Path, bus_addr: &str, out_path: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn query_a11y_focused_editable(helper: &Path, bus_addr: &str, target: &str) -> (bool, bool) {
-    let Ok(output) = Command::new("/usr/bin/python3")
-        .arg(helper)
+fn rename_editor_state(helper: &Path, bus_addr: &str, target: &str) -> (Option<[f32; 4]>, bool, bool) {
+    let output = Command::new("/usr/bin/python3").arg(helper)
         .args(["query", &std::process::id().to_string(), target, "--wait", "1.0"])
-        .env("AT_SPI_BUS_ADDRESS", bus_addr)
-        .output()
-    else {
-        return (false, false);
-    };
-    if !output.status.success() {
-        return (false, false);
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let focused = text.contains("\"focused\": true");
-    let editable = text.contains("\"editable\": true");
-    (focused, editable)
+        .env("AT_SPI_BUS_ADDRESS", bus_addr).output();
+    let Some(node) = output.ok().filter(|out| out.status.success())
+        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+        .filter(|node| node["found"] == true)
+    else { return (None, false, false); };
+    let rect = serde_json::from_value(node["bounds"].clone()).ok().filter(|r| valid_rect_f32(*r));
+    (rect, node["focused"] == true, node["editable"] == true)
 }
 
 fn show_panel(app: &GpuApp, panel: Panel) -> bool {
@@ -313,18 +152,7 @@ fn show_panel(app: &GpuApp, panel: Panel) -> bool {
 }
 
 fn find_layers_blend_rect(app: &GpuApp) -> Option<[f32; 4]> {
-    if let Some(rect) = app.target_rect(TargetQuery::LayerBlend)
-        && valid_rect_f32(rect)
-    {
-        return Some(rect);
-    }
-    let inv = app.query_inventory()?;
-    let layers = inv.panels.get("Layers")?;
-    layers
-        .elements
-        .iter()
-        .find(|e| e.kind == ElementKind::MenuButton && valid_rect_f32(e.rect))
-        .map(|e| e.rect)
+    app.target_rect(TargetQuery::LayerBlend).filter(|rect| valid_rect_f32(*rect))
 }
 
 fn active_layer_rect(app: &GpuApp, helper: &Path, bus_addr: &str, control: &str) -> Option<[f32; 4]> {
@@ -361,19 +189,12 @@ fn wait_for_rename_editor(
     let Some(id) = owner.editing_layer else { return (None, false, false); };
     let target = format!("author-id:layer-{id}-rename");
     let deadline = Instant::now() + Duration::from_millis(800);
-    while Instant::now() < deadline {
+    loop {
         app.sync_ui();
-        if app.query_rename_text().is_some()
-            && let Some(rect) = active_layer_rect(app, helper, bus_addr, "rename")
-        {
-            let (focused, editable) = query_a11y_focused_editable(helper, bus_addr, &target);
-            if focused && editable { return (Some(rect), true, true); }
-        }
+        let state = rename_editor_state(helper, bus_addr, &target);
+        if (state.0.is_some() && state.1 && state.2) || Instant::now() >= deadline { return state; }
         std::thread::sleep(Duration::from_millis(30));
     }
-    let rect = active_layer_rect(app, helper, bus_addr, "rename");
-    let (focused, editable) = query_a11y_focused_editable(helper, bus_addr, &target);
-    (rect, focused, editable)
 }
 
 fn move_neutral(app: &GpuApp, input: &mut RemoteInput) {
@@ -410,13 +231,13 @@ fn capture_and_record(ctx: &CaptureContext<'_>, input: &mut RemoteInput, rec: &S
             DriverInput::Capture { name: rec.state.to_string() },
         ],
     );
-    let (cursor, cursor_source) = canonical_cursor_name(ctx.app.applied_cursor().css_name());
+    let cursor = ctx.app.applied_cursor().css_name();
     let menu_mapped = ctx.app.menu_popup_mapped();
     let tooltip_mapped = ctx.app.tooltip_popup_mapped();
     let inv = ctx.app.query_inventory();
     let inv_path = ctx.out_dir.join(format!("{}.inventory.json", rec.state));
     if let Some(ref inventory) = inv {
-        let _ = std::fs::write(&inv_path, serialize_inventory(inventory));
+        std::fs::write(&inv_path, serde_json::to_vec(inventory).expect("serialize panel inventory")).expect("write panel inventory");
     }
     let a11y_path = ctx.out_dir.join(format!("{}.a11y.json", rec.state));
     let a11y_ok = dump_a11y(ctx.helper, ctx.bus_addr, &a11y_path);
@@ -436,66 +257,23 @@ fn capture_and_record(ctx: &CaptureContext<'_>, input: &mut RemoteInput, rec: &S
         .and_then(|i| i.panels.get("Layers"))
         .map(|p| p.rect);
     let png = ctx.out_dir.join(format!("{}.png", rec.state));
-    let panels_json = match layers_rect {
-        Some(rect) => format!("{{\"Layers\":{}}}", json_rect_f32(rect)),
-        None => "{}".to_string(),
-    };
-    let editing_json = editing_layer.map_or_else(|| "null".to_string(), |id| id.to_string());
-    let meta = format!(
-        "{{\"run_id\":{},\"state\":{},\"host\":\"gpu\",\"theme\":{},\"scale\":{:.2},\
-         \"logical_size\":[{},{}],\"fixture\":{},\"reduced_motion\":{},\
-         \"brush_preset\":{},\"brush_preset_id\":{},\"brush_diameter\":{:.2},\
-         \"workspace_id\":{},\"editing_layer\":{},\"layer_count\":{},\
-         \"png\":{},\"a11y\":{},\"a11y_ok\":{},\"inventory\":{},\
-         \"work_area\":[{:.2},{:.2},{:.2},{:.2}],\"panels\":{},\
-         \"opener_rect\":{},\"popup_rect\":{},\"rename_rect\":{},\
-         \"target_rect\":{},\"target_name\":{},\"point\":{},\
-         \"menu_popup_mapped\":{},\"tooltip_popup_mapped\":{},\
-         \"rename_focused\":{},\"rename_editable\":{},\
-         \"cursor\":{},\"cursor_source\":{},\"status\":{},\"step\":{},\"exists\":{}}}",
-        json_escape(ctx.run_id),
-        json_escape(rec.state),
-        json_escape(ctx.theme),
-        layout.scale,
-        layout.logical_size[0],
-        layout.logical_size[1],
-        json_escape(ctx.fixture),
-        ctx.reduced_motion,
-        json_escape(ctx.brush_preset),
-        brush_preset_id,
-        brush_diameter,
-        json_opt_str(workspace_id),
-        editing_json,
-        layer_count,
-        json_escape(&png.to_string_lossy()),
-        json_escape(&a11y_path.to_string_lossy()),
-        a11y_ok,
-        json_escape(&inv_path.to_string_lossy()),
-        work_area[0],
-        work_area[1],
-        work_area[2],
-        work_area[3],
-        panels_json,
-        json_opt_rect_f32(rec.opener_rect),
-        json_opt_rect_f32(rec.popup_rect),
-        json_opt_rect_f32(rec.rename_rect),
-        json_opt_rect_f32(rec.target_rect),
-        json_opt_str(rec.target_name),
-        json_opt_point(rec.point),
-        menu_mapped,
-        tooltip_mapped,
-        json_opt_bool(rec.rename_focused),
-        json_opt_bool(rec.rename_editable),
-        json_escape(cursor),
-        json_escape(cursor_source),
-        json_escape(rec.status),
-        json_escape(rec.step),
-        png.is_file(),
-    );
-    let _ = std::fs::write(
-        ctx.out_dir.join(format!("{}.meta.json", rec.state)),
-        format!("{meta}\n"),
-    );
+    let panels: std::collections::BTreeMap<_, _> = layers_rect.map(|rect| ("Layers", rect)).into_iter().collect();
+    let meta = serde_json::json!({
+        "run_id": ctx.run_id, "state": rec.state, "host": "gpu", "theme": ctx.theme,
+        "scale": layout.scale, "logical_size": layout.logical_size, "fixture": ctx.fixture,
+        "reduced_motion": ctx.reduced_motion, "brush_preset": ctx.brush_preset,
+        "brush_preset_id": brush_preset_id, "brush_diameter": brush_diameter,
+        "workspace_id": workspace_id, "editing_layer": editing_layer, "layer_count": layer_count,
+        "png": png.to_string_lossy(), "a11y": a11y_path.to_string_lossy(),
+        "a11y_ok": a11y_ok, "inventory": inv_path.to_string_lossy(), "work_area": work_area, "panels": panels,
+        "opener_rect": rec.opener_rect, "popup_rect": rec.popup_rect, "rename_rect": rec.rename_rect,
+        "target_rect": rec.target_rect, "target_name": rec.target_name, "point": rec.point,
+        "menu_popup_mapped": menu_mapped, "tooltip_popup_mapped": tooltip_mapped,
+        "rename_focused": rec.rename_focused, "rename_editable": rec.rename_editable,
+        "cursor": cursor, "cursor_source": "gpu_runtime_applied", "status": rec.status,
+        "step": rec.step, "exists": png.is_file(),
+    });
+    std::fs::write(ctx.out_dir.join(format!("{}.meta.json", rec.state)), meta.to_string()).expect("write capture metadata");
     let mut manifest = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -510,16 +288,27 @@ fn gpu_parity_helpers_validate_cursor_brush_and_bounds() {
     assert_eq!(parse_size("1440x900"), [1440, 900]);
     assert_eq!(brush_preset_label(DefaultBrushPreset::GPen as u32), "G-Pen");
     assert_eq!(brush_preset_label(DefaultBrushPreset::Pencil as u32), "Pencil");
-    assert_eq!(
-        canonical_cursor_name("pointer"),
-        ("pointer", "gpu_runtime_applied")
-    );
-    assert_eq!(
-        canonical_cursor_name("unknown"),
-        ("unavailable", "unavailable")
-    );
+    assert_eq!(ctk_scene::CursorIcon::Pointer.css_name(), "pointer");
     assert!(valid_rect_f32([10.0, 20.0, 100.0, 40.0]));
     assert!(!valid_rect_f32([10.0, 20.0, 0.0, 40.0]));
+}
+
+#[test]
+fn inventory_report_preserves_measured_bounds_and_element_labels() {
+    let rect = ctk_scene::Rect::new(12.5, 18.25, 94.5, 22.0);
+    let mut inventory: layer_ui_app::WorkspaceInventory = serde_json::from_value(serde_json::json!({
+        "viewport": [640.0, 480.0], "scale": 1.5, "work_area": rect.to_array(),
+        "panels": {"Layers": {"panel": "Layers", "rect": rect.to_array(), "elements": []}},
+    })).unwrap();
+    let panel = inventory.panels.get_mut("Layers").unwrap();
+    panel.record(layer_ui_app::ElementKind::ListRow, rect, Some("Ink \"blue\""));
+    panel.record(layer_ui_app::ElementKind::CustomDrawing, rect, None);
+    assert_eq!(serde_json::to_value(inventory).unwrap()["panels"]["Layers"], serde_json::json!({
+        "panel": "Layers", "rect": rect.to_array(), "elements": [
+            {"kind": "list_row", "rect": rect.to_array(), "text": "Ink \"blue\""},
+            {"kind": "custom_drawing", "rect": rect.to_array()},
+        ],
+    }));
 }
 
 #[test]

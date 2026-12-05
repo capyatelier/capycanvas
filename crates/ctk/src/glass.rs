@@ -84,27 +84,37 @@ pub enum GlassSurfaceState {
 pub struct GlassOwnership<K> {
     states: HashMap<K, GlassSurfaceState>,
     chrome_presented: u64,
+    revision: crate::Epoch,
 }
 
 impl<K> Default for GlassOwnership<K> {
-    fn default() -> Self { Self { states: HashMap::new(), chrome_presented: 0 } }
+    fn default() -> Self { Self { states: HashMap::new(), chrome_presented: 0, revision: crate::Epoch::ZERO } }
 }
 
 impl<K: Copy + Eq + Hash> GlassOwnership<K> {
     pub fn new() -> Self { Self::default() }
 
+    pub fn revision(&self) -> crate::Epoch { self.revision }
+
+    fn changed(&mut self, changed: bool) -> bool {
+        if changed { self.revision.bump(); }
+        changed
+    }
+
     pub fn mark_moving(&mut self, id: K) -> bool {
-        self.states.insert(id, GlassSurfaceState::Moving) != Some(GlassSurfaceState::Moving)
+        let changed = self.states.insert(id, GlassSurfaceState::Moving) != Some(GlassSurfaceState::Moving);
+        self.changed(changed)
     }
 
     pub fn remove(&mut self, id: K) -> bool {
-        self.states.remove(&id).is_some()
+        let changed = self.states.remove(&id).is_some();
+        self.changed(changed)
     }
 
     pub fn mark_settled(&mut self, id: K) -> bool {
         if self.states.get(&id) != Some(&GlassSurfaceState::Moving) { return false; }
         self.states.insert(id, GlassSurfaceState::Settling { handoff_chrome_rev: None });
-        true
+        self.changed(true)
     }
 
     pub fn mark_all_moving_settled(&mut self) -> bool {
@@ -115,7 +125,7 @@ impl<K: Copy + Eq + Hash> GlassOwnership<K> {
                 changed = true;
             }
         }
-        changed
+        self.changed(changed)
     }
 
     pub fn has_unbound_settling(&self) -> bool {
@@ -142,7 +152,7 @@ impl<K: Copy + Eq + Hash> GlassOwnership<K> {
             GlassSurfaceState::Still => false,
             _ => true,
         });
-        transitioned
+        self.changed(transitioned)
     }
 
     pub fn state(&self, id: K) -> GlassSurfaceState { self.states.get(&id).copied().unwrap_or(GlassSurfaceState::Still) }

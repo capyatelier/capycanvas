@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
@@ -7,35 +7,33 @@ use accesskit::{ActionRequest, NodeId, TreeUpdate};
 use ctk::text_edit::{KEYSYM_ESCAPE, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB};
 use ctk::{
     ComponentInput, Components, CompositorMotionState, Effect, EventOutcome,
-    ImeCursorState, ImeEvent, InlineTextEditor, Interaction, KeyModifiers, KeyPress,
+    ImeCursorState, ImeEvent, InlineTextEditor, KeyModifiers, KeyPress,
     LocalHit, MountId, MouseButton, PodDamageTracker, PointerEvent, PointerPhase,
     PointerSource, RoutedHit, ScrollAreaKey, ScrollHitOffset, ScrollInput, SearchDialogState,
-    SecondaryClickEvent, StableTransformPool, StillBackdropRect, SurfaceTone, ToastCatalog,
-    TooltipCatalog, UpdateOp, WindowChromeState, WindowCommand, WindowControlLabels, WindowOutcome,
+    SecondaryClickEvent, StableTransformPool, StillBackdropRect, SurfaceTone,
+    TooltipCatalog, UpdateOp, WindowChromeState, WindowOutcome,
     WindowShell, build_popup_scene, dispatch_accessibility_action, dispatch_component_input,
     dispatch_leave, dispatch_pointer_event, dispatch_secondary_click, dispatch_timers,
-    fill_scroll_hit_offsets, live_scroll_hit_offsets, popup_pointer_click, toast_banner_rect,
+    fill_scroll_hit_offsets, popup_pointer_click,
 };
-pub use ctk::DirectScrollTarget;
-use ctk_scene::{CursorIcon, EffectId, Rect, SceneTransaction, TransformId};
+use ctk::DirectScrollTarget;
+use ctk_scene::{CursorIcon, EffectId, Rect, SceneTransaction};
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
-    ApplicationMenu, CloseDecision, CommandId, ContactPhase, CustomizationAction, DockLayout,
+    ApplicationMenu, CommandId, ContactPhase, CustomizationAction, DockLayout,
     HeaderGeometry, LayerAction, Localizer, Panel, PanelVectorCache, Platform, PointerButton,
     ResolvedLayout, Theme, UiAction, UiLanguage, UiSnapshot, pending_close_confirm,
 };
-use layer_ui_kit::{CAPY_METRICS, CapyClass, CapyTheme, CapyToast, default_platform};
+use layer_ui_kit::{CapyClass, CapyTheme, default_platform};
 
 use crate::SliderId;
 use crate::a11y;
 use crate::bubbles::BubblesController;
-use crate::glass::{GlassOwnership, GlassSurfaceId};
-use crate::header::{HeaderPart, menu_node_id, window_control_labels, window_control_probes};
+use crate::glass::GlassSurfaceId;
+use crate::header::{HeaderPart, menu_node_id, window_control_probes};
 use crate::hit::{ComponentKey, DrawerId, SceneHits, TargetQuery};
 use crate::inventory::WorkspaceInventory;
 use crate::overlays::{close_menu_in, open_app_menu_in, open_blend_menu_in};
-use crate::panel_ctx::scroll_keys;
-use crate::panels::navigator::NavigatorOverviewSpec;
 use crate::panels::{AppIntent, SessionCommand, PanelEventCtx, PanelModule, PanelPart, PanelRegistry};
 use crate::popup::{AppPopupKey, AppPopupModel};
 use crate::property_nodes::{PropertyTarget, ScenePropertyNodes};
@@ -49,63 +47,19 @@ type CapyShell = WindowShell<AppPopupKey, UiAction, GlassSurfaceId, LocalHit, Co
 
 pub(crate) const ZEN_FADE_DURATION_NS: u64 = 180_000_000;
 
-pub use layer_ui_kit::components::header::SystemStatus;
+use layer_ui_kit::components::header::SystemStatus;
 
 pub type AppOutputOp = ctk::OutcomeOp<SessionCommand>;
 
-#[derive(Debug, Default)]
-pub struct UiEventOutcome(EventOutcome<AppOutputOp>);
-
-impl Deref for UiEventOutcome {
-    type Target = EventOutcome<AppOutputOp>;
-    fn deref(&self) -> &Self::Target { &self.0 }
-}
-impl DerefMut for UiEventOutcome {
-    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
-}
-
-impl UiEventOutcome {
-    pub fn into_ops(self) -> Vec<AppOutputOp> { self.0.ops }
-    pub fn actions_iter(&self) -> impl Iterator<Item = &UiAction> {
-        self.ops.iter().filter_map(|op| match op { AppOutputOp::Action(SessionCommand::Ui(a)) => Some(a), _ => None })
-    }
-    pub fn actions(&self) -> Vec<UiAction> { self.actions_iter().cloned().collect() }
-    pub fn proof_actions(&self) -> Vec<ProofAction> {
-        self.ops.iter().filter_map(|op| match op { AppOutputOp::Action(SessionCommand::Proof(a)) => Some(a.clone()), _ => None })
-            .collect()
-    }
-    pub fn effects(&self) -> Vec<Effect> {
-        self.ops.iter().filter_map(|op| match op { AppOutputOp::Effect(e) => Some(*e), _ => None }).collect()
-    }
-    pub fn window_command(&self) -> Option<&WindowCommand> {
-        self.ops.iter().find_map(|op| match op { AppOutputOp::WindowCommand(c) => Some(c), _ => None })
-    }
-    pub fn select_drawing_tab(&self) -> Option<&str> {
-        self.ops.iter().rev()
-            .find_map(|op| match op { AppOutputOp::Action(SessionCommand::SelectDrawingTab(id)) => Some(id.as_str()), _ => None })
-    }
-    pub fn close_confirm_response(&self) -> Option<(u32, CloseDecision)> {
-        self.ops.iter().rev()
-            .find_map(|op| match op { AppOutputOp::Action(SessionCommand::CloseConfirm(id, d)) => Some((*id, *d)), _ => None })
-    }
-    pub fn workspace_close_recovery(&self) -> Option<bool> {
-        self.ops.iter().rev()
-            .find_map(|op| match op { AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(d)) => Some(*d), _ => None })
-    }
-}
+pub type UiEventOutcome = EventOutcome<AppOutputOp>;
 
 #[derive(Clone, Debug)]
 pub struct BuiltScene {
     pub scene: SceneTransaction, pub still_backdrops: Vec<StillBackdropRect>,
     pub need_full_cache: bool, pub need_subsurface_sync: bool,
     pub motion: CompositorMotionState, pub zen_effect: EffectId,
-    pub requested_thumbnails: Vec<(u64, u64, bool)>,
-    pub requested_brush_swatches: Vec<u32>,
-    pub requested_toolbar_stamp: bool,
-    pub requested_filter_previews: Vec<std::sync::Arc<str>>,
-    pub waveform_request: Option<layer_ui::snapshot::WaveformRequest>,
-    pub navigator_overviews: Vec<NavigatorOverviewSpec>,
-    pub property_nodes: Arc<ScenePropertyNodes>, pub a11y_changed: bool,
+    pub panels: crate::panel_ctx::PanelRenderOutput,
+    pub a11y_changed: bool,
     pub animating: bool,
     pub actions: Vec<UiAction>, pub effects: Vec<Effect>,
 }
@@ -116,6 +70,7 @@ pub(crate) struct LayoutTree {
     pub(crate) parts: ScenePartTables,
     pub(crate) tabs: Arc<crate::workspace::WorkspaceTabs>,
     pub(crate) resolved: Option<Arc<ResolvedLayout>>,
+    pub(crate) header_geometry: Option<Arc<HeaderGeometry>>,
     pub(crate) optimistic_layout: Option<Arc<DockLayout>>,
     pub(crate) property_nodes: Arc<ScenePropertyNodes>,
     pub(crate) snapshot: Option<Arc<UiSnapshot>>,
@@ -124,37 +79,35 @@ pub(crate) struct LayoutTree {
     pub(crate) scale: f32,
     pub(crate) viewport: [f32; 2],
     pub(crate) built_scroll_offsets: HashMap<ScrollAreaKey, f32>,
+    pub(crate) sampled_scroll_offsets: Option<Arc<[(ScrollAreaKey, f32)]>>,
     pub(crate) semantics: Option<Arc<ctk::component::SemanticLayout<ComponentKey>>>,
 }
 impl LayoutTree {
-    pub(crate) fn from_state(state: &HostState, optimistic_layout: Option<DockLayout>) -> Self {
-        Self {
-            hits: state.shell.hits.clone(), parts: state.parts.clone(), tabs: state.workspace.measured_tabs(),
-            resolved: state.resolved.clone(), optimistic_layout: optimistic_layout.map(Arc::new), property_nodes: state.property_nodes.clone(),
-            snapshot: state.snapshot.clone(), maximized: state.window_chrome.chrome().maximized, zen_hidden: state.zen_opacity == 0.0,
-            scale: state.last_scale, viewport: state.last_viewport, semantics: None,
-            built_scroll_offsets: state.property_nodes.scrolls.keys().map(|&k| (k, state.panels.built_scroll_offset(k))).collect(),
-        }
+    pub(crate) fn find_header_rect(&self, pred: impl Fn(&HeaderPart) -> bool) -> Option<Rect> {
+        self.hits.iter().find_map(|(r, h)| self.parts.with_header(*h, &pred).filter(|&ok| ok).map(|_| *r))
+    }
+    fn scroll_hit_offsets(&self, live: Option<&PanelRegistry>, out: &mut Vec<ScrollHitOffset>) {
+        let built = |key| self.built_scroll_offsets.get(&key).copied().unwrap_or(0.);
+        fill_scroll_hit_offsets(&self.property_nodes.scrolls, built,
+            |key| live.map_or_else(|| self.sampled_scroll_offsets.as_deref().and_then(|values| values.iter().find(|(k, _)| *k == key)).map_or_else(|| built(key), |(_, y)| *y), |panels| panels.scroll_offset(key)), out);
     }
 }
-
 type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, CapyTheme);
 
 pub(crate) struct HostState {
-    pub(crate) shell: CapyShell, pub(crate) parts: ScenePartTables,
+    pub(crate) shell: CapyShell,
     pub(crate) parts_builder: crate::targets::ScenePartBuilder,
     pub(crate) snapshot: Option<Arc<UiSnapshot>>,
-    pub(crate) platform: Platform, pub(crate) resolved: Option<Arc<ResolvedLayout>>,
+    pub(crate) platform: Platform,
     pub(crate) layout: Arc<LayoutTree>,
-    pub(crate) header_geometry: Option<HeaderGeometry>, pub(crate) panels: PanelRegistry,
-    pub(crate) workspace: WorkspaceController, pub(crate) open_drawers: Vec<DrawerId>,
+    pub(crate) panels: PanelRegistry,
+    pub(crate) workspace: WorkspaceController,
     pub(crate) drawer_transitions: HashMap<DrawerId, crate::drawers::DrawerTransition>,
     pub(crate) bubbles: BubblesController, pub(crate) panel_vectors: PanelVectorCache,
     pub(crate) allocator: StableTransformPool<PropertyTarget>,
-    pub(crate) property_nodes: Arc<ScenePropertyNodes>,
     pub(crate) last_zen_mode: bool, pub(crate) zen_opacity: f32, pub(crate) zen_fade: ctk::StyleTweens<(), f32>,
     pub(crate) canvas_camera_moving: bool, pub(crate) workspace_close_recovery_open: bool,
-    pub(crate) command_search: SearchDialogState, pub(crate) high_contrast_override: Option<bool>,
+    pub(crate) command_search: SearchDialogState,
     pub(crate) reduced_motion_override: Option<bool>,
     pub(crate) system_status: SystemStatus,
     pub(crate) window_control_order: ctk::WindowControlOrder,
@@ -169,18 +122,25 @@ impl DerefMut for HostState { fn deref_mut(&mut self) -> &mut CapyShell { &mut s
 impl AsMut<CapyShell> for HostState { fn as_mut(&mut self) -> &mut CapyShell { &mut self.shell } }
 
 impl HostState {
+    pub(crate) fn has_layout_motion(&self) -> bool {
+        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty()
+    }
+    pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
+        self.has_layout_motion() || components.has_active_transitions() || components.iter().any(CapyComponent::has_active_slide)
+    }
+
     fn with_platform(platform: Platform, header_mount: MountId) -> Self {
         let probes = window_control_probes(header_mount);
         Self {
             shell: WindowShell::new(ComponentKey::Header, ComponentKey::Popups, probes),
-            parts: ScenePartTables::new(), parts_builder: crate::targets::ScenePartBuilder::new(),
-            snapshot: None, platform, resolved: None, layout: Arc::default(), header_geometry: None,
-            panels: PanelRegistry::new(), workspace: WorkspaceController::new(), open_drawers: Vec::new(), drawer_transitions: HashMap::new(),
+            parts_builder: crate::targets::ScenePartBuilder::default(),
+            snapshot: None, platform, layout: Arc::default(),
+            panels: PanelRegistry::new(), workspace: WorkspaceController::new(), drawer_transitions: HashMap::new(),
             bubbles: BubblesController::new(), panel_vectors: PanelVectorCache::default(),
-            allocator: StableTransformPool::new(), property_nodes: Arc::default(),
+            allocator: StableTransformPool::new(),
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
             canvas_camera_moving: false, workspace_close_recovery_open: false,
-            command_search: SearchDialogState::default(), high_contrast_override: None,
+            command_search: SearchDialogState::default(),
             reduced_motion_override: None,
             system_status: SystemStatus::default(),
             window_control_order: ctk::WindowControlOrder::default(),
@@ -194,8 +154,7 @@ impl HostState {
             Some(snap) => (Some(&snap.settings), snap.settings.platform, dark_override.unwrap_or(snap.settings.theme == Theme::Dark)),
             None => (None, self.platform, dark_override.unwrap_or(true)),
         };
-        let high_contrast = self.high_contrast_override
-            .unwrap_or_else(|| settings_arc.is_some_and(|s| s.high_contrast));
+        let high_contrast = settings_arc.is_some_and(|s| s.high_contrast);
         if let Some((cs, cp, cd, chc, theme)) = self.cached_theme.borrow().as_ref()
             && *cp == platform && *cd == dark && *chc == high_contrast
             && match (cs, settings_arc) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false }
@@ -220,25 +179,9 @@ impl HostState {
     pub(crate) fn pending_close_confirm(&self) -> Option<(u32, &str)> {
         pending_close_confirm(&self.snapshot.as_ref()?.host.requests)
     }
-    pub(crate) fn find_header_rect(&self, pred: impl Fn(&HeaderPart) -> bool) -> Option<Rect> {
-        self.hits.iter().find_map(|(r, h)| self.parts.with_header(*h, &pred).filter(|&ok| ok).map(|_| *r))
-    }
     pub(crate) fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32) -> bool {
-        let max_y = self.property_nodes.scroll(key).map(|b| b.max_scroll_y);
+        let max_y = self.layout.property_nodes.scroll(key).map(|b| b.max_scroll_y);
         self.panels.sync_scroll_offset(key, offset_y, max_y)
-    }
-    fn scroll_layer_to(&mut self, key: ScrollAreaKey, layer_id: u64) -> bool {
-        let Some(idx) = self.snapshot.as_ref()
-            .and_then(|s| s.document.layers.iter().position(|l| l.id == layer_id))
-        else { return false };
-        self.sync_scroll_offset(key, idx as f32 * CAPY_METRICS.layer_row_stride())
-    }
-    pub(crate) fn scroll_layer_into_view(&mut self, id: u64) -> bool {
-        self.scroll_layer_to(scroll_keys::LAYERS, id)
-    }
-    pub(crate) fn scroll_layer_into_view_for(&mut self, mount: MountId, id: u64) -> bool {
-        let Some(key) = self.panels.scroll_key_for(mount) else { return false };
-        self.scroll_layer_to(key, id)
     }
     pub(crate) fn with_panel<R>(
         &mut self, layout: &LayoutTree, mount: MountId, scroll_offsets: &[ScrollHitOffset],
@@ -266,9 +209,10 @@ impl HostState {
 pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) snapshot: Option<&'a UiSnapshot>, pub(crate) effective_layout: Option<&'a DockLayout>,
     pub(crate) resolved: Option<&'a ResolvedLayout>,
+    pub(crate) bridges: &'a layer_ui_kit::components::surface::PanelBridgeLayout,
     pub(crate) header_geometry: Option<&'a HeaderGeometry>,
     pub(crate) theme: CapyTheme,
-    pub(crate) chrome: WindowChromeState, pub(crate) window_control_states: [Interaction; 3],
+    pub(crate) chrome: WindowChromeState,
     pub(crate) zen_effect: EffectId, pub(crate) zen_hidden: bool, pub(crate) zen_fading: bool, pub(crate) optimistic_sdr: Option<layer_core::color::hdr::SdrRendition>,
     pub(crate) viewport: [f32; 2], pub(crate) scale: f32,
     pub(crate) want_inventory: bool, pub(crate) show_scrollbars: bool,
@@ -293,7 +237,7 @@ impl<'a> CapyCtx<'a> {
 
 pub(crate) struct CapyEventCtx<'a> {
     state: &'a mut HostState, layout: Arc<LayoutTree>, origin: Arc<LayoutTree>, scroll_offsets: &'a [ScrollHitOffset],
-    focused: Option<NodeId>, now_ns: u64,
+    focused: Option<NodeId>, focused_hit: Option<LocalHit>, now_ns: u64,
 }
 impl<'a> CapyEventCtx<'a> {
     pub(crate) fn new(
@@ -310,7 +254,7 @@ impl<'a> CapyEventCtx<'a> {
     fn with_contact(
         state: &'a mut HostState, layout: Arc<LayoutTree>, origin: Arc<LayoutTree>, scroll_offsets: &'a [ScrollHitOffset],
         focused: Option<NodeId>, now_ns: u64,
-    ) -> Self { Self { state, layout, origin, scroll_offsets, focused, now_ns } }
+    ) -> Self { Self { state, layout, origin, scroll_offsets, focused, focused_hit: None, now_ns } }
     pub(crate) fn layout(&self) -> &LayoutTree { &self.layout }
     pub(crate) fn layout_arc(&self) -> Arc<LayoutTree> { self.layout.clone() }
     pub(crate) fn parts(&self) -> &ScenePartTables { &self.origin.parts }
@@ -318,6 +262,7 @@ impl<'a> CapyEventCtx<'a> {
 
     pub(crate) fn state(&self) -> &HostState { self.state }
     pub(crate) fn state_mut(&mut self) -> &mut HostState { self.state }
+    pub(crate) fn focused_hit(&self) -> Option<LocalHit> { self.focused_hit }
     pub(crate) fn focused(&self) -> Option<NodeId> { self.focused }
 
     pub(crate) fn activate_panel_hit(&mut self, hit: LocalHit) -> Option<ctk::Update<AppIntent>> {
@@ -326,8 +271,10 @@ impl<'a> CapyEventCtx<'a> {
         if panel == Panel::Layers && !crate::panels::layers::row_control_is_live(&part, self.state.snapshot.as_deref()?) {
             return Some(ctk::Update::ignored());
         }
-        if let PanelPart::ToolbarTile { tile_id, .. } = part {
-            return Some(ctk::Update::intent(AppIntent::from(UiAction::ActivateTile { panel, tile: tile_id })));
+        if let PanelPart::ToolbarTile { tile_id, control } = part {
+            let current = self.state.snapshot.as_ref()?.layout.workspace.layout.panel(panel).ok()?.tiles();
+            return current.iter().any(|tile| tile.id == tile_id && tile.control == control).then(||
+                ctk::Update::intent(AppIntent::from(UiAction::ActivateTile { panel, tile: tile_id })));
         }
         self.activate_panel_part(hit.mount, &part, rect)
     }
@@ -350,8 +297,8 @@ impl<'a> CapyEventCtx<'a> {
                         opener: Some((mount, Some(*node))) }).with_focus(*node)
                 })
             }
-            PanelPart::LocalButton { key } => Some(self.with_panel(mount, |v, ctx| v.event(
-                crate::panels::PanelEvent::Activate { key: *key, hit_rect: rect, ctx }
+            PanelPart::LocalButton { .. } | PanelPart::LayerFooterMore { .. } | PanelPart::PaletteName { .. } | PanelPart::PaletteSwatch { .. } => Some(self.with_panel(mount, |v, ctx| v.event(
+                crate::panels::PanelEvent::Activate { part, hit_rect: rect, ctx }
             ))),
             PanelPart::ProofMode { mode } => Some(ctk::Update::intent(AppIntent::from(ProofAction::Mode { mode: *mode }))),
             PanelPart::LayerRow { id, .. } => Some(ctk::Update::intent(AppIntent::from(UiAction::Layer { action: LayerAction::Select { id: *id, mask: false } }))),
@@ -371,8 +318,6 @@ pub(crate) fn empty_event_ctx(state: &mut HostState) -> CapyEventCtx<'_> {
     CapyEventCtx::new(state, &[], None, 0)
 }
 
-struct SubmittedLayout { scene_seq: u64, layout: Arc<LayoutTree> }
-
 struct PendingLayerContext {
     request: u64,
     target: layer_ui::LayerContextTarget,
@@ -384,8 +329,7 @@ struct PendingLayerContext {
 
 pub struct WorkspaceHost {
     state: HostState, components: Components<CapyComponent>, damage: PodDamageTracker,
-    submitted_inputs: VecDeque<SubmittedLayout>, latest_submitted_seq: u64,
-    presented_scene_seq: u64, retain_from: u64, captured_input_seq: Option<u64>, scroll_offsets: Vec<ScrollHitOffset>,
+    inputs: ctk::retained::InputLayouts<LayoutTree>, scroll_offsets: Vec<ScrollHitOffset>,
     pending_layer_context: Option<PendingLayerContext>,
 }
 impl Default for WorkspaceHost { fn default() -> Self { Self::new() } }
@@ -401,35 +345,31 @@ impl WorkspaceHost {
         let state = HostState::with_platform(platform, header_mount);
         Self {
             state, components, damage: PodDamageTracker::new(),
-            submitted_inputs: VecDeque::new(), latest_submitted_seq: 0,
-            presented_scene_seq: 0, retain_from: 0, captured_input_seq: None, scroll_offsets: Vec::new(),
+            inputs: Default::default(), scroll_offsets: Vec::new(),
             pending_layer_context: None,
         }
     }
 
     pub fn record_submitted_scene(&mut self, scene_seq: u64) {
-        self.latest_submitted_seq = scene_seq;
-        self.submitted_inputs.push_back(SubmittedLayout { scene_seq, layout: self.state.layout.clone() });
-        self.prune_submitted_inputs();
+        self.inputs.submit(scene_seq, self.state.layout.clone());
     }
 
     pub fn ack_scene_presented(&mut self, scene_seq: u64) {
         self.ack_scene_presented_retaining(scene_seq, scene_seq);
     }
     pub fn ack_scene_presented_retaining(&mut self, scene_seq: u64, retain_from: u64) -> bool {
-        let mut popup_changed = false;
-        if scene_seq > self.presented_scene_seq {
-            self.presented_scene_seq = scene_seq;
-            if let Some(layout) = self.layout_for_scene(scene_seq) {
-                popup_changed = self.sync_popup_viewport(layout.viewport);
-            }
-        }
-        self.retain_from = self.retain_from.max(retain_from);
-        self.prune_submitted_inputs();
-        popup_changed
+        self.inputs.present(scene_seq, retain_from).is_some_and(|layout| self.sync_popup_viewport(layout.viewport))
+    }
+    pub fn ack_presented_scrolls(&mut self, scene_seq: u64, offsets: Arc<[(ScrollAreaKey, f32)]>) -> bool {
+        if self.inputs.presented_seq() != scene_seq { return false; }
+        let Some(layout) = self.inputs.at_mut(scene_seq) else { return false; };
+        let sampled = (!offsets.iter().all(|(key, y)| layout.built_scroll_offsets.get(key).copied().unwrap_or(0.) == *y)).then_some(offsets);
+        if layout.sampled_scroll_offsets == sampled { return false; }
+        Arc::make_mut(layout).sampled_scroll_offsets = sampled;
+        true
     }
     fn sync_popup_viewport(&mut self, viewport: [f32; 2]) -> bool {
-        let vp = Rect::new(0., 0., viewport[0], viewport[1]);
+        let vp = Rect::from_size(viewport);
         let changed = self.state.popups.viewport() != vp;
         let visible = self.state.popups.root_menu().is_some() || self.state.popups.tooltip().is_some();
         self.state.popups.set_viewport(vp);
@@ -437,24 +377,15 @@ impl WorkspaceHost {
     }
     fn layout_for_scene(&self, scene_seq: u64) -> Option<Arc<LayoutTree>> {
         if scene_seq == 0 { return Some(self.state.layout.clone()); }
-        self.submitted_inputs.iter().find(|entry| entry.scene_seq == scene_seq).map(|entry| entry.layout.clone())
+        self.inputs.at(scene_seq).cloned()
     }
     pub(crate) fn presented_layout(&self) -> Option<Arc<LayoutTree>> {
-        (self.presented_scene_seq != 0).then(|| self.layout_for_scene(self.presented_scene_seq)).flatten()
+        self.inputs.presented().cloned()
     }
-    fn prune_submitted_inputs(&mut self) {
-        let retained = self.retain_from;
-        let captured = self.captured_input_seq;
-        self.submitted_inputs.retain(|s| {
-            s.scene_seq >= retained || Some(s.scene_seq) == captured || s.scene_seq == self.latest_submitted_seq
-        });
-    }
-
     pub fn set_accessibility_active(&mut self, active: bool) -> bool {
         self.components.set_accessibility_active(active)
     }
     pub fn focused_a11y_node(&self) -> Option<NodeId> { self.components.focused_node() }
-    pub fn set_focused_a11y_node(&mut self, node: Option<NodeId>) { self.components.set_focus(node); }
     pub fn set_focused_a11y_node_keyboard(&mut self, node: Option<NodeId>) {
         self.components.set_focus_with_modality(node, true);
     }
@@ -469,28 +400,14 @@ impl WorkspaceHost {
     }
     pub fn last_hover_source(&self) -> Option<PointerSource> { self.state.last_hover_source() }
     pub fn last_hover_modifiers(&self) -> KeyModifiers { self.state.last_hover_modifiers() }
-    pub fn scroll_layer_into_view(&mut self, id: u64) -> bool { self.state.scroll_layer_into_view(id) }
-    pub fn host_banner_rect(&self) -> Rect {
-        let style = self.state.resolved_theme(None).toast_style(CapyToast::Info, SurfaceTone::Opaque);
-        toast_banner_rect(self.state.last_viewport, &style)
-    }
-    pub fn workspace_close_recovery_open(&self) -> bool { self.state.workspace_close_recovery_open }
-    pub fn window_chrome(&self) -> WindowChromeState { self.state.window_chrome.chrome() }
-    pub fn window_control_labels(&self) -> WindowControlLabels<Arc<str>> {
-        window_control_labels(&self.state.localizer())
-    }
-    pub fn pending_close_confirm(&self) -> Option<(u32, &str)> { self.state.pending_close_confirm() }
     pub fn platform(&self) -> Platform { self.state.platform }
-    pub fn property_nodes(&self) -> &ScenePropertyNodes { &self.state.property_nodes }
-    pub fn transform(&self, k: &PropertyTarget) -> Option<TransformId> { self.state.property_nodes.transform(k) }
-    pub fn last_viewport(&self) -> [f32; 2] { self.state.last_viewport }
-    pub fn hits(&self) -> &SceneHits { &self.state.hits }
+    pub(crate) fn latest_layout(&self) -> &LayoutTree { &self.state.layout }
     pub fn hit_probe(&self, pts: &[[f32; 2]]) -> Vec<Option<String>> {
-        let offsets = live_scroll_hit_offsets(
-            &self.state.property_nodes.scrolls,
-            |k| self.state.panels.built_scroll_offset(k), |k| self.scroll_offset(k),
-        );
-        hit_probe(&self.state, pts, &offsets)
+        let presented = self.presented_layout();
+        let layout = presented.as_ref().unwrap_or(&self.state.layout);
+        let mut offsets = Vec::new();
+        layout.scroll_hit_offsets(presented.is_none().then_some(&self.state.panels), &mut offsets);
+        hit_probe(layout, pts, &offsets)
     }
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> { self.state.panels.optimistic_slider(id) }
     pub fn active_menu_popup(&self) -> Option<&AppPopupModel> { self.state.popups.top_menu() }
@@ -501,9 +418,7 @@ impl WorkspaceHost {
     pub fn popup_content_rev(&self, dark: Option<bool>) -> u64 {
         ctk::hash_key((self.state.popups.content_rev(), self.state.resolved_theme(dark).colors_fingerprint()))
     }
-    pub fn inline_rename_editor(&self) -> Option<&InlineTextEditor> {
-        self.state.panels.inline_rename_editor().map(|(_, e)| e)
-    }
+    pub fn layer_rename_text(&self) -> Option<String> { self.state.panels.inline_rename_editor().map(|(_, editor)| editor.display_text()) }
     pub fn is_renaming_layer(&self) -> bool { self.state.panels.inline_rename_editor().is_some() }
     fn search_input_focused(&self) -> bool {
         self.components.focused_node() == Some(a11y::COMMAND_SEARCH_NODE_ID)
@@ -537,16 +452,11 @@ impl WorkspaceHost {
     pub fn text_input_active(&self) -> bool { self.search_input_focused() || self.focused_panel_editor().is_some() }
     pub fn set_inline_rename_text(&mut self, text: &str) { self.state.panels.set_inline_rename_text(text); }
     pub fn snapshot(&self) -> Option<&Arc<UiSnapshot>> { self.state.snapshot.as_ref() }
-    pub fn resolved_layout(&self) -> Option<&ResolvedLayout> { self.state.resolved.as_deref() }
-    pub fn header_geometry(&self) -> Option<&HeaderGeometry> { self.state.header_geometry.as_ref() }
-    pub fn glass(&self) -> &GlassOwnership { &self.state.glass }
+    pub fn resolved_layout(&self) -> Option<&ResolvedLayout> { self.state.layout.resolved.as_deref() }
+    pub fn has_unbound_glass(&self) -> bool { self.state.glass.has_unbound_settling() }
     pub fn bind_glass_receipt(&mut self, revision: u64) { self.state.glass.bind_settling_receipt(revision); }
-    pub fn motion(&self) -> &CompositorMotionState { &self.state.motion }
     pub fn has_pointer_capture(&self) -> bool { self.components.has_capture() }
     pub fn next_action_seq(&mut self) -> u64 { self.state.next_action_seq() }
-    pub fn set_stamp_texture(&mut self, id: u32, tex: Option<u64>) -> bool {
-        self.set_stamp_preview(id, tex.map(|texture| (texture, 1.0)))
-    }
     pub fn set_stamp_preview(&mut self, id: u32, tex: Option<(u64, f32)>) -> bool {
         self.state.bubbles.set_stamp_preview(id, tex)
     }
@@ -558,7 +468,7 @@ impl WorkspaceHost {
         self.sync_ime_composing();
         let scale = self.state.last_scale;
         if self.search_input_focused()
-            && let Some(line) = target_rect(&self.state, TargetQuery::CommandSearch)
+            && let Some(line) = self.target_rect(TargetQuery::CommandSearch)
                 .map(|rect| ctk::widget::text_input::editor_line_rect(rect, self.state.search_input_style()))
             && let Some(editor) = self.state.command_search.editor_mut()
         {
@@ -567,19 +477,16 @@ impl WorkspaceHost {
         }
         self.focused_mount_node().map_or_else(ImeCursorState::default, |(mount, node)| self.state.panels.ime_state(mount, node))
     }
-    pub fn target_rect(&self, target: TargetQuery) -> Option<Rect> { target_rect(&self.state, target) }
+    pub fn target_rect(&self, target: TargetQuery) -> Option<Rect> {
+        let presented = self.presented_layout();
+        target_rect(&self.state, presented.as_deref().unwrap_or_else(|| self.latest_layout()), target)
+    }
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.state.reduced_motion_override = Some(reduced);
         self.state.motion.set_reduced_motion(reduced);
         self.components.set_reduced_motion(reduced);
     }
-    pub fn set_high_contrast(&mut self, high_contrast: bool) -> bool {
-        let prev = self.state.high_contrast_override.replace(high_contrast);
-        prev != Some(high_contrast)
-    }
-    pub fn has_active_transitions(&self) -> bool {
-        self.components.has_active_transitions() || self.state.bubbles.has_layout_motion() || !self.state.zen_fade.is_empty() || self.state.workspace.has_size_transition() || !self.state.drawer_transitions.is_empty() || self.components.iter().any(|c| c.has_active_slide())
-    }
+    pub fn has_active_transitions(&self) -> bool { self.state.is_animating(&self.components) }
     pub fn close_tooltip_popup(&mut self) -> bool { self.state.shell.close_tooltip() }
     pub fn focus_canvas(&mut self, now_ns: u64) -> UiEventOutcome {
         let focused = self.components.focused_node();
@@ -629,42 +536,30 @@ impl WorkspaceHost {
         let shared = &mut self.state.panels.shared;
         let before = shared.filter_preview_textures.len();
         shared.filter_preview_textures.retain(|_, (_, existing)| *existing != tex);
-        let changed = shared.filter_preview_textures.len() != before;
-        if changed { shared.filter_preview_rev = shared.filter_preview_rev.wrapping_add(1); }
-        changed
+        shared.filter_preview_textures.len() != before
     }
     pub fn set_filter_preview_texture(&mut self, id: u64, bundled: bool, generation: u64, tex: u64) -> bool {
         let shared = &mut self.state.panels.shared;
         shared.filter_preview_textures.retain(|key, (_, existing)| *key == (id, bundled) || *existing != tex);
-        let changed = shared.filter_preview_textures.insert((id, bundled), (generation, tex)) != Some((generation, tex));
-        if changed { shared.filter_preview_rev = shared.filter_preview_rev.wrapping_add(1); }
-        changed
+        shared.filter_preview_textures.insert((id, bundled), (generation, tex)) != Some((generation, tex))
     }
     pub fn retain_filter_previews(&mut self, generation: u64, rows: &[std::sync::Arc<str>]) -> bool {
         let shared = &mut self.state.panels.shared;
         let before = shared.filter_preview_textures.len();
         shared.filter_preview_textures.retain(|(id, bundled), (rev, _)| *bundled || (*rev == generation && rows.iter().any(|r| ctk::hash_key(r.as_ref()) == *id)));
-        let changed = shared.filter_preview_textures.len() != before;
-        if changed { shared.filter_preview_rev = shared.filter_preview_rev.wrapping_add(1); }
-        changed
+        shared.filter_preview_textures.len() != before
     }
     pub fn set_toolbar_stamp(&mut self, stamp: Option<(u64, u32, u32, f32, f32)>) -> bool {
         self.state.panels.set_toolbar_stamp(stamp)
     }
     pub fn resident_brush_swatch_rev(&self, id: u32) -> Option<u64> {
-        self.state.panels.shared.brush_swatch_revs.get(&id).copied()
+        self.state.panels.shared.brush_swatch_revision(id)
     }
     pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32) -> bool {
-        let shared = &self.state.panels.shared;
-        let bubble_changed = self.state.snapshot.as_ref().is_some_and(|snap| snap.bubbles.iter().flat_map(|b| b.view.brush_previews()).any(|brush| {
-            if brush == id {
-                shared.brush_swatch_revs.get(&brush).copied() != Some(rev)
-                    || shared.brush_swatches.get(&brush).copied() != Some((tex, width, height))
-            } else {
-                shared.brush_swatches.get(&brush).is_some_and(|&(old_tex, _, _)| old_tex == tex)
-            }
-        }));
-        self.state.panels.set_brush_swatch(id, rev, tex, width, height) || bubble_changed
+        let snapshot = self.state.snapshot.as_deref();
+        self.state.panels.set_brush_swatch(id, rev, tex, width, height, |brush| {
+            snapshot.is_some_and(|snap| snap.bubbles.iter().flat_map(|b| b.view.brush_previews()).any(|id| id == brush))
+        })
     }
     pub fn set_waveform_texture(&mut self, rev: u64, tex: u64, width: u32, height: u32) -> bool {
         self.state.panels.set_waveform_texture(rev, tex, width, height)
@@ -688,14 +583,11 @@ impl WorkspaceHost {
         std::mem::replace(&mut self.state.canvas_camera_moving, moving) != moving
     }
     pub fn ack_chrome_presented(&mut self, rev: u64) -> bool {
-        let changed = self.state.glass.ack_chrome_presented(rev);
-        if changed { self.state.shell.epochs.bump_glass(); }
-        changed
+        self.state.glass.ack_chrome_presented(rev)
     }
     pub fn on_compositor_settled(&mut self, _now_ns: u64) -> bool {
         let motion = self.state.motion.clear_active();
-        let glass = !self.has_active_drag() && self.state.settle_moving_glass();
-        if glass { self.state.shell.epochs.bump_glass(); }
+        let glass = !self.has_active_drag() && self.state.glass.mark_all_moving_settled();
         glass || motion
     }
     pub fn set_workspace_close_recovery(&mut self, open: bool) -> bool {
@@ -703,15 +595,12 @@ impl WorkspaceHost {
         if changed { self.state.pending_full_redraw = true; }
         changed
     }
-    pub fn set_platform(&mut self, platform: Platform) {
-        self.state.platform = platform;
-    }
     pub fn has_animating_drawers(&self) -> bool { !self.state.drawer_transitions.is_empty() }
     pub fn tick_timers(&mut self, now_ns: u64) -> UiEventOutcome {
         let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
         let focused = self.components.focused_node();
         let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
-        let origin = self.captured_input_seq.and_then(|seq| self.layout_for_scene(seq)).unwrap_or_else(|| layout.clone());
+        let origin = self.inputs.captured().unwrap_or(&layout).clone();
         let mut win = dispatch_timers(&mut self.components, &mut self.state, now_ns, &style, |s| {
             CapyEventCtx::with_contact(s, layout, origin, &[], focused, now_ns)
         });
@@ -741,28 +630,15 @@ impl WorkspaceHost {
     }
     pub fn has_active_drag(&self) -> bool {
         self.components.has_capture() || self.state.workspace.has_active_interaction()
-            || self.state.bubbles.has_active_interaction() || self.state.panels.has_any_active_interaction()
+            || self.state.bubbles.interaction.has_active_interaction() || self.state.panels.has_any_active_interaction()
     }
-    fn fill_live_scroll_hit_offsets(&mut self) {
-        let layout = self.state.layout.clone();
-        self.fill_layout_scroll_hit_offsets_live(&layout);
-    }
-    fn fill_layout_scroll_hit_offsets_live(&mut self, layout: &LayoutTree) {
-        fill_scroll_hit_offsets(
-            &layout.property_nodes.scrolls, |k| layout.built_scroll_offsets.get(&k).copied().unwrap_or(0.),
-            |k| self.state.panels.scroll_offset(k), &mut self.scroll_offsets,
-        );
-    }
-    pub(crate) fn fill_layout_scroll_hit_offsets(&mut self, layout: &LayoutTree) {
-        fill_scroll_hit_offsets(
-            &layout.property_nodes.scrolls, |k| layout.built_scroll_offsets.get(&k).copied().unwrap_or(0.),
-            |k| layout.built_scroll_offsets.get(&k).copied().unwrap_or(0.), &mut self.scroll_offsets,
-        );
+    fn fill_scroll_offsets(&mut self, layout: &LayoutTree, presented: bool) {
+        layout.scroll_hit_offsets((!presented).then_some(&self.state.panels), &mut self.scroll_offsets);
     }
     pub fn direct_scroll_targets(&self) -> Vec<DirectScrollTarget> {
-        let parts = &self.state.parts;
-        self.state.shell.direct_scroll_targets(
-            &self.state.property_nodes.scrolls,
+        let parts = &self.state.layout.parts;
+        self.state.layout.hits.direct_scroll_targets(
+            &self.state.layout.property_nodes.scrolls,
             |h| parts.with_panel(*h, |_, part| match part {
                 PanelPart::ScrollArea { key, max_scroll_y, .. } => Some((*key, *max_scroll_y)),
                 _ => None,
@@ -810,16 +686,13 @@ impl WorkspaceHost {
         }
     }
     pub fn popup_scroll(&mut self, pos: [f32; 2], delta_y: f32) -> bool {
-        let changed = self.state.popups.scroll_menu(pos, delta_y);
-        if changed { self.state.epochs.bump_popup(); }
-        changed
+        self.state.popups.scroll_menu(pos, delta_y)
     }
     pub fn popup_touch(&mut self, id: u64, phase: PointerPhase, pos: [f32; 2], now_ns: u64) -> UiEventOutcome {
         let before = self.state.popups.content_rev();
         if let Some(click) = self.state.popups.touch_menu(id, phase, pos, now_ns) { return self.popup_pointer_click(click); }
         let changed = before != self.state.popups.content_rev();
-        if changed { self.state.epochs.bump_popup(); }
-        UiEventOutcome(EventOutcome { consumed: true, popup_changed: changed, a11y_changed: changed, ..Default::default() })
+        UiEventOutcome { consumed: true, popup_changed: changed, a11y_changed: changed, ..Default::default() }
     }
     pub fn popup_pointer_click(&mut self, pos: [f32; 2]) -> UiEventOutcome {
         let opener_mount = self.state.popups.opener().map(|(m, _)| m);
@@ -842,8 +715,7 @@ impl WorkspaceHost {
     fn secondary_click_in_layout(&mut self, event: SecondaryClickEvent, layout: Arc<LayoutTree>, presented: bool) -> UiEventOutcome {
         self.pending_layer_context = None;
         self.sync_popup_viewport(layout.viewport);
-        if presented { self.fill_layout_scroll_hit_offsets(&layout); }
-        else { self.fill_layout_scroll_hit_offsets_live(&layout); }
+        self.fill_scroll_offsets(&layout, presented);
         if layout.hits.routed_hit_scrolled(event.pos, &self.scroll_offsets).is_some_and(|(r, _)| !self.components.mounts().is_live(r.target.mount)) {
             return UiEventOutcome::default();
         }
@@ -888,7 +760,7 @@ impl WorkspaceHost {
         &mut self, layout: &LayoutTree, pos: Option<[f32; 2]>, source: Option<PointerSource>,
         modifiers: KeyModifiers, now_ns: u64,
     ) -> UiEventOutcome {
-        self.fill_layout_scroll_hit_offsets(layout);
+        self.fill_scroll_offsets(layout, true);
         let drag = self.has_active_drag();
         let snap = layout.snapshot.as_deref();
         let epoch = ctk::hash_key((snap.map(|s| (s.revision, std::mem::discriminant(&s.settings.localization.language()))), layout.maximized));
@@ -908,28 +780,26 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
 
-    fn dispatch_input(
-        &mut self, key: &ComponentKey, hit: Option<&RoutedHit<LocalHit, ComponentKey>>,
-        rect: Rect, input: ComponentInput<'_>, now_ns: u64,
-    ) -> WindowOutcome<AppIntent> {
+    fn dispatch_focused_input(&mut self, key: &ComponentKey, input: ComponentInput<'_>, now_ns: u64) -> WindowOutcome<AppIntent> {
         let presented = self.presented_layout();
-        let layout = presented.clone().unwrap_or_else(|| self.state.layout.clone());
-        if presented.is_some() { self.fill_layout_scroll_hit_offsets(&layout); }
-        else { self.fill_layout_scroll_hit_offsets_live(&layout); }
-        self.dispatch_input_in_layout(key, hit, rect, input, now_ns, layout)
+        let layout = presented.as_ref().unwrap_or(&self.state.layout).clone();
+        self.fill_scroll_offsets(&layout, presented.is_some());
+        self.dispatch_input_in_layout(key, None, input, now_ns, layout)
     }
     fn dispatch_input_in_layout(
-        &mut self, key: &ComponentKey, hit: Option<&RoutedHit<LocalHit, ComponentKey>>,
-        rect: Rect, input: ComponentInput<'_>, now_ns: u64, layout: Arc<LayoutTree>,
+        &mut self, key: &ComponentKey, hit: Option<(RoutedHit<LocalHit, ComponentKey>, Rect)>,
+        input: ComponentInput<'_>, now_ns: u64, layout: Arc<LayoutTree>,
     ) -> WindowOutcome<AppIntent> {
         let focused = self.components.focused_node();
-        dispatch_component_input(&mut self.components, &mut self.state, key, hit, rect, input, &self.scroll_offsets,
-            |s, sc| CapyEventCtx::with_layout(s, layout, sc, focused, now_ns))
+        let focused_hit = self.components.focus().focused_entry().filter(|e| self.components.mounts().key_of(e.mount) == Some(key))
+            .map(|e| LocalHit::probe(e.mount, e.part_key));
+        dispatch_component_input(&mut self.components, &mut self.state, key, hit, input, &self.scroll_offsets,
+            |state, offsets| CapyEventCtx { focused_hit, ..CapyEventCtx::with_layout(state, layout, offsets, focused, now_ns) })
     }
 
     fn route_key(&mut self, owner: ComponentKey, key: &KeyPress, now_ns: u64) -> Option<UiEventOutcome> {
         let opener = self.state.popups.opener().map(|(mount, _)| mount);
-        let win = self.dispatch_input(&owner, None, Rect::ZERO, ComponentInput::Key(key), now_ns);
+        let win = self.dispatch_focused_input(&owner, ComponentInput::Key(key), now_ns);
         if !win.consumed { return None; }
         if owner == ComponentKey::Popups { self.record_popup_rename_invoker(opener, &win); }
         let mut out = self.finish_outcome(win, now_ns);
@@ -956,25 +826,27 @@ impl WorkspaceHost {
             return self.finish_outcome(win, now_ns);
         }
         if escape && self.state.panels.dismiss_toolbar_previews() {
-            return UiEventOutcome(EventOutcome { consumed: true, needs_rebuild: true, ..Default::default() });
+            return UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() };
         }
         if let Some(owner) = focused && !priority.contains(&focused)
             && let Some(out) = self.route_key(owner, key, now_ns) { return out; }
         if key.keysym == KEYSYM_ESCAPE
             && self.state.snapshot.as_ref().is_some_and(|s| s.customization.drawer.is_some())
         {
-            return UiEventOutcome(EventOutcome {
+            return UiEventOutcome {
                 ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Customize { action: CustomizationAction::CloseExpanded }))],
                 consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
-            });
+            };
         }
         let plain = !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo;
         let context_menu = ctk::text_edit::context_menu_key(key);
         if (context_menu || crate::panels::activation_key(key))
             && let Some(entry) = self.components.focus().focused_entry().copied().filter(|e| !e.takes_text)
         {
-            self.fill_live_scroll_hit_offsets();
-            let mut ctx = CapyEventCtx::new(&mut self.state, &self.scroll_offsets, Some(entry.node), now_ns);
+            let presented = self.presented_layout();
+            let layout = presented.as_ref().unwrap_or(&self.state.layout).clone();
+            self.fill_scroll_offsets(&layout, presented.is_some());
+            let mut ctx = CapyEventCtx::with_layout(&mut self.state, layout, &self.scroll_offsets, Some(entry.node), now_ns);
             let hit = LocalHit::probe(entry.mount, entry.part_key);
             let update = if context_menu { ctx.show_panel_context_hit(hit, entry.node) } else { ctx.activate_panel_hit(hit) };
             if let Some(update) = update {
@@ -1005,7 +877,7 @@ impl WorkspaceHost {
     pub fn ime_event(&mut self, ime: &ImeEvent, now_ns: u64) -> UiEventOutcome {
         if !self.text_input_active() { return UiEventOutcome::default(); }
         let Some(owner) = self.focused_input_owner() else { return UiEventOutcome::default() };
-        let win = self.dispatch_input(&owner, None, Rect::ZERO, ComponentInput::Ime(ime), now_ns);
+        let win = self.dispatch_focused_input(&owner, ComponentInput::Ime(ime), now_ns);
         self.finish_outcome(win, now_ns)
     }
     fn capture_layout_semantics(&mut self) {
@@ -1021,6 +893,12 @@ impl WorkspaceHost {
     pub fn build_frame_a11y(&self, popup: Option<&TreeUpdate>) -> TreeUpdate {
         if let Some(layout) = self.presented_layout() && let Some(semantics) = &layout.semantics {
             let mut update = semantics.update.clone();
+            if let Some(offsets) = &layout.sampled_scroll_offsets {
+                semantics.project_scroll_bounds(&mut update, |transform| {
+                    let key = layout.property_nodes.scrolls.iter().find_map(|(key, binding)| (binding.transform_id == transform).then_some(key))?;
+                    offsets.iter().find_map(|(k, y)| (k == key).then_some(*y))
+                });
+            }
             if let Some(focus) = self.components.focused_node() && update.nodes.iter().any(|(id, _)| *id == focus) {
                 update.focus = focus;
             }
@@ -1040,8 +918,7 @@ impl WorkspaceHost {
         let focused = self.components.focused_node();
         let presented = self.presented_layout();
         let layout = presented.clone().unwrap_or_else(|| self.state.layout.clone());
-        if presented.is_some() { self.fill_layout_scroll_hit_offsets(&layout); }
-        else { self.fill_layout_scroll_hit_offsets_live(&layout); }
+        self.fill_scroll_offsets(&layout, presented.is_some());
         let popup_owner = a11y::popups::contains_native_node(&self.state, req.target_node).then_some(ComponentKey::Popups);
         let ctx_layout = layout.clone();
         let win = dispatch_accessibility_action(
@@ -1059,19 +936,19 @@ impl WorkspaceHost {
     }
     pub fn scroll_event_for_scene(&mut self, pos: [f32; 2], delta: [f32; 2], modifiers: KeyModifiers, now_ns: u64, scene_seq: u64) -> UiEventOutcome {
         let Some(layout) = self.layout_for_scene(scene_seq) else { return UiEventOutcome::default(); };
-        if scene_seq != 0 { self.fill_layout_scroll_hit_offsets(&layout); }
-        else { self.fill_layout_scroll_hit_offsets_live(&layout); }
-        if layout.hits.routed_hit_scrolled(pos, &self.scroll_offsets).is_some_and(|(h, _)| !self.components.mounts().is_live(h.target.mount)) {
+        self.fill_scroll_offsets(&layout, scene_seq != 0);
+        let top = layout.hits.routed_hit_scrolled(pos, &self.scroll_offsets);
+        if top.as_ref().is_some_and(|(h, _)| !self.components.mounts().is_live(h.target.mount)) {
             return UiEventOutcome::default();
         }
-        if let Some((_, _, hit, _)) = layout.hits.hit_test_owned_scrolled(pos, &self.scroll_offsets) {
-            let part = layout.parts.workspace(*hit);
+        if let Some((hit, _)) = &top {
+            let part = layout.parts.workspace(hit.target);
             let group = match part {
                 Some(crate::workspace::WorkspacePart::PanelTab { group, .. } | crate::workspace::WorkspacePart::GroupBody { group, .. }) => Some(group),
                 _ => None,
             };
-            if let Some(group) = group && let Some(changed) = self.state.workspace.scroll_tabs(&layout.tabs, group, pos, delta) {
-                return UiEventOutcome(EventOutcome { consumed: true, needs_rebuild: changed, ..Default::default() });
+            if let Some(group) = group && let Some(changed) = self.state.workspace.tabs.scroll_tabs(&layout.tabs, group, pos, delta) {
+                return UiEventOutcome { consumed: true, needs_rebuild: changed, ..Default::default() };
             }
             let column = match part {
                 Some(crate::workspace::WorkspacePart::CollapsedColumnIcon { column, .. }
@@ -1082,39 +959,27 @@ impl WorkspaceHost {
                 && c.scroll_max > 0.0
             {
                 let offset = (c.scroll_offset + delta[1]).clamp(0.0, c.scroll_max);
-                return UiEventOutcome(EventOutcome { consumed: true, needs_rebuild: true,
-                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::MeasureColumnScroll { column: c.id, offset }))], ..Default::default() });
+                return UiEventOutcome { consumed: true, needs_rebuild: true,
+                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::MeasureColumnScroll { column: c.id, offset }))], ..Default::default() };
             }
         }
-        if let Some((_, owner @ ComponentKey::Panel(_, _), hit, rect)) =
-            layout.hits.hit_test_owned_scrolled(pos, &self.scroll_offsets)
+        let scroll = ScrollInput::new(pos, delta, now_ns).with_modifiers(modifiers);
+        let mut dispatch = |hit: RoutedHit<LocalHit, ComponentKey>, rect| {
+            let (mount, owner) = (hit.target.mount, hit.owner);
+            let before = self.state.panels.state_revision(mount);
+            let mut win = self.dispatch_input_in_layout(&owner, Some((hit, rect)), ComponentInput::Scroll(&scroll), now_ns, layout.clone());
+            win.needs_rebuild |= self.state.panels.state_revision(mount) != before;
+            win
+        };
+        if let Some((hit, rect)) = top && layout.parts.with_panel(hit.target, |_, p|
+            matches!(p, PanelPart::NumericReadout { .. } | PanelPart::NumericDial { .. } | PanelPart::Slider { .. })) == Some(true)
         {
-            let hit = *hit;
-            let numeric = layout.parts.with_panel(hit, |_, part| {
-                matches!(
-                    part,
-                    PanelPart::NumericReadout { .. }
-                        | PanelPart::NumericDial { .. }
-                        | PanelPart::Slider { .. }
-                )
-            }).unwrap_or(false);
-            if numeric {
-                let (routed, scroll) = (RoutedHit { owner, target: hit }, ScrollInput::new(pos, delta, now_ns).with_modifiers(modifiers));
-                let before = self.state.panels.state_revision(hit.mount);
-                let mut win = self.dispatch_input_in_layout(&owner, Some(&routed), rect, ComponentInput::Scroll(&scroll), now_ns, layout.clone());
-                if win.consumed {
-                    if self.state.panels.state_revision(hit.mount) != before { win.needs_rebuild = true; }
-                    return self.finish_outcome(win, now_ns);
-                }
-            }
+            let win = dispatch(hit, rect);
+            if win.consumed { return self.finish_outcome(win, now_ns); }
         }
-        let Some((owner @ ComponentKey::Panel(_, _), hit, _, _, _, _, rect)) =
-            hit_test_scroll(&layout.hits, &layout.parts, pos)
+        let Some((hit, _, binding)) = hit_test_scroll(&layout.hits, &layout.parts, &layout.property_nodes, pos)
         else { return UiEventOutcome::default() };
-        let (routed, scroll) = (RoutedHit { owner, target: hit }, ScrollInput::new(pos, delta, now_ns).with_modifiers(modifiers));
-        let before = self.state.panels.state_revision(hit.mount);
-        let mut win = self.dispatch_input_in_layout(&owner, Some(&routed), rect, ComponentInput::Scroll(&scroll), now_ns, layout.clone());
-        if self.state.panels.state_revision(hit.mount) != before { win.needs_rebuild = true; }
+        let win = dispatch(hit, binding.viewport_rect);
         self.finish_outcome(win, now_ns)
     }
     pub fn update_snapshot(&mut self, next: Arc<UiSnapshot>, now_ns: u64) -> bool {
@@ -1142,10 +1007,8 @@ impl WorkspaceHost {
             let focused = self.components.focused_node();
             ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut canceled,
                 |state| CapyEventCtx::new(state, &[], focused, now_ns));
-            if canceled.glass_changed { self.state.shell.epochs.bump_glass(); }
             toolbar_changed |= canceled.needs_rebuild;
-            self.captured_input_seq = None;
-            self.prune_submitted_inputs();
+            self.inputs.release();
         }
         if toolbar_context_changed {
             toolbar_changed |= self.state.panels.invalidate_toolbar_brush_context();
@@ -1172,7 +1035,7 @@ impl WorkspaceHost {
         let mut out = WindowOutcome::default();
         let opened = crate::overlays::open_context_menu(
             &mut self.components, &mut self.state,
-            crate::AppPopupKey::LayerContext { request: pending.request, target: pending.target },
+            crate::popup::AppPopupKey::LayerContext { request: pending.request, target: pending.target },
             &model, pending.anchor, now_ns, Some((pending.mount, pending.opener)), &mut out,
         );
         opened || changed
@@ -1202,39 +1065,30 @@ impl WorkspaceHost {
     pub fn dispatch_pointer_for_scene(&mut self, event: PointerEvent, scene_seq: u64) -> UiEventOutcome {
         let is_down = event.phase == PointerPhase::Down;
         let had_capture = self.components.has_capture();
-        let geometry_seq = if is_down { scene_seq } else if scene_seq != 0 { scene_seq } else { self.presented_scene_seq };
+        let geometry_seq = if is_down || scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
         let Some(layout) = self.layout_for_scene(geometry_seq) else { return UiEventOutcome::default(); };
-        let target_seq = if is_down { (scene_seq != 0).then_some(scene_seq) } else { self.captured_input_seq };
-        let origin = match target_seq { Some(seq) => match self.layout_for_scene(seq) {
-            Some(origin) => origin, None => return UiEventOutcome::default(),
-        }, None => layout.clone() };
-        let out = self.dispatch_pointer_in_layout(event, layout, origin, geometry_seq != 0);
+        let origin = if is_down { &layout } else { self.inputs.captured().unwrap_or(&layout) }.clone();
+        let out = self.dispatch_pointer_in_layout(event, layout.clone(), origin, geometry_seq != 0);
         if is_down && self.components.has_capture() && !had_capture {
-            self.captured_input_seq = target_seq;
-        } else if !self.components.has_capture() {
-            self.captured_input_seq = None;
-            self.prune_submitted_inputs();
+            self.inputs.capture(scene_seq, layout);
         }
         out
     }
     pub fn dispatch_pointer(&mut self, event: PointerEvent) -> UiEventOutcome {
-        let layout = self.state.layout.clone();
-        self.dispatch_pointer_in_layout(event, layout.clone(), layout, false)
+        self.dispatch_pointer_for_scene(event, 0)
     }
     fn dispatch_pointer_in_layout(&mut self, event: PointerEvent, layout: Arc<LayoutTree>, origin: Arc<LayoutTree>, presented: bool) -> UiEventOutcome {
         if event.phase == PointerPhase::Down {
             self.pending_layer_context = None;
             self.sync_popup_viewport(layout.viewport);
         }
-        if presented { self.fill_layout_scroll_hit_offsets(&layout); }
-        else { self.fill_layout_scroll_hit_offsets_live(&layout); }
+        self.fill_scroll_offsets(&layout, presented);
         if event.phase == PointerPhase::Down && layout.hits.routed_hit_scrolled(event.pos, &self.scroll_offsets)
             .is_some_and(|(r, _)| !self.components.mounts().is_live(r.target.mount)) {
             return UiEventOutcome::default();
         }
         let ctx_layout = layout.clone();
-        let (now_ns, focused, before_glass) =
-            (event.now_ns, self.components.focused_node(), self.state.shell.epochs.glass.raw());
+        let (now_ns, focused) = (event.now_ns, self.components.focused_node());
         let mut win = dispatch_pointer_event(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
             |components, state, ev, hit, out| {
@@ -1255,10 +1109,10 @@ impl WorkspaceHost {
                                  PanelPart::LayerBlendButton { document_id, layer_id, .. })
                                     if prev_layer == layer_id && *opener_mount == routed.target.mount
                                         && prev_doc.as_deref() == document_id.as_deref())
+                            && let Some(update) = CapyEventCtx::with_layout(state, layout.clone(), &[], focused, now_ns)
+                                .activate_panel_part(routed.target.mount, &part, *r)
                         {
-                            if let Some(update) = CapyEventCtx::with_layout(state, layout.clone(), &[], focused, now_ns).activate_panel_part(routed.target.mount, &part, *r) {
-                                state.apply_update(components, update, out);
-                            }
+                            state.apply_update(components, update, out);
                         }
                     }
                     return true;
@@ -1270,13 +1124,13 @@ impl WorkspaceHost {
             },
             |s, sc| CapyEventCtx::with_contact(s, ctx_layout, origin, sc, focused, now_ns),
         );
-        if self.state.shell.epochs.glass.raw() != before_glass { win.glass_changed = true; }
         if win.has_intents() { win.needs_rebuild = true; }
         self.finish_outcome(win, now_ns)
     }
 
     fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
         self.reconcile_closed_menu(&mut win);
+        if !self.components.has_capture() { self.inputs.release(); }
         let mut out = UiEventOutcome::default();
         self.merge_outcome(win, now_ns, &mut out);
         if out.ime_changed {
@@ -1289,7 +1143,6 @@ impl WorkspaceHost {
         out
     }
     fn merge_outcome(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64, out: &mut UiEventOutcome) {
-        if win.glass_changed { self.state.shell.epochs.bump_glass(); }
         out.merge_changes(&win);
         for op in win.ops {
             match op {
@@ -1332,12 +1185,6 @@ impl WorkspaceHost {
                             &mut self.components, &mut self.state, document_id, layer_id, anchor, now_ns, opener, &mut nested,
                         ) { self.merge_outcome(nested, now_ns, out); }
                     }
-                    AppIntent::CloseActivePopup => {
-                        let mut nested = WindowOutcome::default();
-                        if close_menu_in(&mut self.components, &mut self.state, now_ns, &mut nested)
-                            || nested.has_ops() || nested.glass_changed
-                        { self.merge_outcome(nested, now_ns, out); }
-                    }
                 },
             }
         }
@@ -1347,37 +1194,33 @@ impl WorkspaceHost {
         self.build_scene_with_theme(vp, sc, self.state.resolved_theme(dark), now_ns)
     }
     pub fn build_scene_with_theme(&mut self, vp: [f32; 2], sc: f32, theme: CapyTheme, now_ns: u64) -> BuiltScene {
-        if self.presented_scene_seq == 0 { self.sync_popup_viewport(vp); }
-        let built = scene::build_scene_inner(
-            &mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, None,
-        );
-        self.capture_layout_semantics();
-        built
+        self.build_frame(vp, sc, theme, now_ns, None)
     }
     pub fn build_scene_with_inventory(
         &mut self, vp: [f32; 2], sc: f32, dark: Option<bool>, now_ns: u64,
     ) -> (BuiltScene, WorkspaceInventory) {
-        if self.presented_scene_seq == 0 { self.sync_popup_viewport(vp); }
-        let (theme, mut inv) = (self.state.resolved_theme(dark), WorkspaceInventory::new(vp, sc, [0.0; 4]));
-        let built = scene::build_scene_inner(
-            &mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, Some(&mut inv),
-        );
-        self.capture_layout_semantics();
-        (built, inv)
+        let mut inventory = WorkspaceInventory::new(vp, sc, [0.0; 4]);
+        let frame = self.build_frame(vp, sc, self.state.resolved_theme(dark), now_ns, Some(&mut inventory));
+        (frame, inventory)
     }
 
-    #[cfg(test)]
-    pub(crate) fn drain_window_outcome_for_test(&mut self, w: WindowOutcome<AppIntent>, t: u64) -> UiEventOutcome {
-        self.finish_outcome(w, t)
+    fn build_frame(&mut self, vp: [f32; 2], sc: f32, theme: CapyTheme, now_ns: u64, inventory: Option<&mut WorkspaceInventory>) -> BuiltScene {
+        if self.inputs.presented_seq() == 0 { self.sync_popup_viewport(vp); }
+        let built = scene::build_scene_inner(&mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, inventory);
+        self.capture_layout_semantics();
+        built
     }
-    #[cfg(test)] pub(crate) fn parts(&self) -> &ScenePartTables { &self.state.parts }
+
+    #[cfg(test)] pub(crate) fn popups_len(&self) -> usize {
+        self.components.mounts().get(&ComponentKey::Popups).map_or(0, |mount| self.state.layout.parts.overlay_len(mount))
+    }
     #[cfg(test)] pub(crate) fn mount_parts_ptr(&self, key: &ComponentKey) -> Option<usize> {
-        self.components.mounts().get(key).and_then(|m| self.state.parts.mount_parts_ptr(m))
+        self.components.mounts().get(key).and_then(|m| self.state.layout.parts.mount_parts_ptr(m))
     }
     #[cfg(test)] pub(crate) fn a11y_bindings_len(&self, key: &ComponentKey) -> usize {
-        self.components.mounts().get(key).map_or(0, |m| self.state.parts.a11y_len(m))
+        self.components.mounts().get(key).map_or(0, |m| self.state.layout.parts.a11y_len(m))
     }
-    #[cfg(test)] pub(crate) fn submitted_inputs_len(&self) -> usize { self.submitted_inputs.len() }
+    #[cfg(test)] pub(crate) fn submitted_inputs_len(&self) -> usize { self.inputs.submitted_count() }
     #[cfg(test)] pub(crate) fn focus_entries(&self) -> &[ctk::FocusEntry] { self.components.focus().entries() }
     #[cfg(test)] pub(crate) fn focused_render_owner(&self) -> Option<ComponentKey> { self.components.focused_render_owner() }
     #[cfg(test)] pub(crate) fn header_revision(&self) -> u64 { self.components.revision(&ComponentKey::Header).unwrap_or(0) }

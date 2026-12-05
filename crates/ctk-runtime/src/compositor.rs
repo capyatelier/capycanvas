@@ -1157,6 +1157,7 @@ fn run_compositor<App: CtkApp>(
         };
 
         let animations_active_before = motion.is_active();
+        let scroll_motion_before = motion.has_scroll_motion();
         let motion_active_before = animations_active_before || motion.has_scroll_offsets();
         let active_scene: &SceneTransaction = if rendering_earlier_pair {
             let working = match frame_scene.as_mut() {
@@ -1227,7 +1228,7 @@ fn run_compositor<App: CtkApp>(
             scene_replaced = false;
             latest_scene_presented = true;
             if let Some(frame) = render_frame && frame.scene_seq != last_presented_scene_seq {
-                shared.ui.present_frame(frame);
+                shared.ui.present_frame_sampled(frame, &active_scene.scrolls);
                 last_presented_scene_seq = frame.scene_seq;
                 let _ = ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
             }
@@ -1372,8 +1373,10 @@ fn run_compositor<App: CtkApp>(
         current_extent = Some(extent);
         has_presented_once = true;
         configure.presented(cfg);
-        if let Some(frame) = render_frame && frame.scene_seq != last_presented_scene_seq {
-            shared.ui.present_frame(frame);
+        if let Some(frame) = render_frame
+            && (frame.scene_seq != last_presented_scene_seq || scroll_motion_before)
+            && shared.ui.present_frame_sampled(frame, &active_scene.scrolls)
+        {
             last_presented_scene_seq = frame.scene_seq;
             let _ = ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
         }

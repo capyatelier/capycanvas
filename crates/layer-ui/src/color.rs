@@ -140,6 +140,38 @@ impl ColorContactScope {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ColorStageContact {
+    Wheel { origin: [f32; 2], size: f32, part: ColorWheelPart },
+    Intensity { origin: [f32; 2], size: f32, range: [f32; 2] },
+}
+
+impl ColorStageContact {
+    pub fn hit(origin: [f32; 2], size: f32, wheel: [f32; 4], shape: ColorShape,
+        hdr_range: Option<[f32; 2]>, hdr_sensitive: bool, point: [f32; 2]) -> Option<Self> {
+        let wheel_origin = [origin[0] + wheel[0], origin[1] + wheel[1]];
+        let local = |o: [f32; 2]| [point[0] - o[0], point[1] - o[1]];
+        if let Some(part) = ColorWheelGeometry::new(wheel[2]).and_then(|g| g.hit_shape(local(wheel_origin), shape)) {
+            return Some(Self::Wheel { origin: wheel_origin, size: wheel[2], part });
+        }
+        let range = hdr_range.filter(|_| hdr_sensitive)?;
+        HdrIntensityArc::new(size).filter(|arc| arc.contains(local(origin)))?;
+        Some(Self::Intensity { origin, size, range })
+    }
+
+    pub fn kind(self) -> ColorContactKind {
+        match self { Self::Wheel { .. } => ColorContactKind::Wheel, Self::Intensity { .. } => ColorContactKind::Intensity }
+    }
+
+    pub fn action(self, point: [f32; 2]) -> Option<ColorAction> {
+        let local = |o: [f32; 2]| [point[0] - o[0], point[1] - o[1]];
+        Some(match self {
+            Self::Wheel { origin, size, part } => ColorAction::PickWheel { part, point: local(origin), size },
+            Self::Intensity { origin, size, range } => ColorAction::HdrIntensity { stops: HdrIntensityArc::new(size)?.value(local(origin), range) },
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ColorAction {

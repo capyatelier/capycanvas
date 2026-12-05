@@ -85,7 +85,32 @@ pub struct PaintCtx<'a, T = (), O = ()> {
 #[derive(Clone, Copy)]
 pub enum MountedFocus { Button, Numeric, NumericText, Text }
 
+pub enum MountedHitShape { Rect, Circle, Mask(ctk_scene::HitMask) }
+
+pub struct MountedControlSpec {
+    pub node: NodeId,
+    pub cursor: CursorIcon,
+    pub focus: MountedFocus,
+}
+pub struct MountedControl {
+    pub hit: crate::LocalHit,
+    pub spec: MountedControlSpec,
+    pub shape: MountedHitShape,
+}
+impl MountedControl {
+    pub fn bind<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, rect: Rect, clip: Rect) -> Option<Rect> {
+        let world = match self.shape {
+            MountedHitShape::Mask(mask) => ctx.masked_hit(rect, mask, self.spec.cursor, self.hit),
+            MountedHitShape::Circle => ctx.circle_hit_cursor(rect, self.spec.cursor, self.hit),
+            MountedHitShape::Rect => ctx.hit_cursor(rect, self.spec.cursor, self.hit),
+        }?;
+        if world.intersect(clip).is_empty() { return None; }
+        self.spec.focus.register(ctx, owner, self.hit, self.spec.node);
+        Some(world)
+    }
+}
 impl MountedFocus {
+    pub fn control(self, node: NodeId, cursor: CursorIcon) -> MountedControlSpec { MountedControlSpec { node, cursor, focus: self } }
     pub fn register<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, hit: crate::LocalHit, node: NodeId) {
         ctx.register_focus_owned(FocusEntry { node, mount: hit.mount, part_key: hit.part_key, scope: crate::FocusScopeId::ROOT,
             takes_text: matches!(self, Self::Text | Self::NumericText), takes_space: matches!(self, Self::Text | Self::Button) }, owner);
@@ -407,6 +432,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             return None;
         }
         Scrollbar { class, viewport, content_height, offset_y, state }.paint(self, theme)
+            .map(|thumb| Rect::new(thumb.x, viewport.y, (viewport.max_x() - thumb.x).max(thumb.width), viewport.height))
     }
 
     pub fn with_scroll<R, K: Eq + Hash>(
@@ -532,6 +558,17 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         &mut self, parent: Option<NodeId>, id: NodeId, owner: O, node: impl FnOnce() -> Node,
     ) {
         self.out.push_a11y_owned(parent, id, node, owner);
+    }
+
+    pub fn a11y_owned_scrolled(
+        &mut self, parent: Option<NodeId>, id: NodeId, owner: O, rect: Rect, clip: Rect, node: impl FnOnce() -> Node,
+    ) {
+        if let Some(scroll) = self.scroll && let Some(scroll_node) = self.out.scrolls.get(scroll.scroll_id) {
+            let geometry = crate::retained::ScrollA11yBounds { transform: scroll_node.transform, rect, clip, offset_y: scroll.offset_y };
+            self.out.push_a11y_owned_scrolled(parent, id, node, owner, geometry);
+        } else {
+            self.a11y_owned(parent, id, owner, node);
+        }
     }
 
     pub fn request_focus(&mut self, priority: FocusPriority, id: NodeId) {

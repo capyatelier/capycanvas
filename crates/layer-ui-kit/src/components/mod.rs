@@ -5,4 +5,13 @@ pub mod controls;
 pub mod header;
 pub mod layer_row;
 pub mod number_row;
+pub mod panel_layout;
 pub mod surface;
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementKind {
+    TextRun, Slider, Toggle, Segmented, MenuButton, Icon, ListRow, Button, CustomDrawing,
+}

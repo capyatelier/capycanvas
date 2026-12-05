@@ -175,6 +175,23 @@ fn everything(size: f32) -> BubbleOptions {
 }
 
 #[test]
+fn bubble_wheel_contacts_use_centered_layout_coordinates() {
+    for diameter in COLOR_RING_SIZES {
+        for hdr in [false, true] {
+            let layout = ColorBubbleLayout::new(diameter, hdr);
+            let size = layout.wheel_size();
+            let center = [size * 0.5; 2];
+            assert_eq!(layout.wheel_point([0.; 2]), center);
+            for shape in [ColorShape::Circle, ColorShape::Square, ColorShape::Triangle] {
+                assert_eq!(layout.wheel_hit([0.; 2], shape), Some(ColorWheelPart::Field));
+                assert_eq!(layout.wheel_hit([size * 0.44, 0.], shape), Some(ColorWheelPart::Hue));
+                assert_eq!(layout.wheel_hit([size * 0.52, 0.], shape), None);
+            }
+        }
+    }
+}
+
+#[test]
 fn hdr_bubble_contour_keeps_panel_proportions_and_equal_margins() {
     for size in [128., 136., 216., 280., 344., 352.] {
         let layout = ColorBubbleLayout::new(size, true);

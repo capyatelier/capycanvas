@@ -57,7 +57,7 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let view = CanvasOverlayView { theme, loc, glass, notice: notice.as_ref(), error: error.as_deref(), placement: base_notice,
         bar, presentation, has_more, open_menu };
     let parts = mount_canvas_overlay(out, ComponentKey::Canvas, mount, view, canvas_bar_part);
-    inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.put_canvas(mount, parts));
+    inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
 }
 
 fn canvas_bar_part(context: CanvasBarContext, target: CanvasBarTarget<'_>, enabled: bool) -> OverlayPart {
@@ -137,7 +137,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         .and_then(|search| inputs.current_frame().state().command_search.editor().map(|editor| (search, editor)));
     let view = DialogView { area: wa, viewport, search: active_editor, pending, recovery };
     let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view);
-    inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.put_popups(mount, parts));
+    inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
 }
 
 pub(crate) fn handle_popups_pointer(
@@ -145,10 +145,10 @@ pub(crate) fn handle_popups_pointer(
 ) -> Update<AppIntent> {
     if ev.phase != PointerPhase::Down { return Update::ignored(); }
     let mut update = hit.and_then(|h| ctx.parts().with_overlay(h, |p| popup_part_update(ctx.state(), p))).unwrap_or_else(Update::ignored);
-    let state = ctx.state_mut();
     if update.last_focus() == Some(a11y::COMMAND_SEARCH_NODE_ID)
-        && let Some(rect) = crate::targets::target_rect(state, crate::TargetQuery::CommandSearch)
+        && let Some(rect) = crate::targets::target_rect(ctx.state(), ctx.layout(), crate::TargetQuery::CommandSearch)
     {
+        let state = ctx.state_mut();
         let (style, scale) = (state.search_input_style(), state.last_scale);
         if let Some(editor) = state.command_search.editor_mut() {
             editor.set_box_rect(rect, scale);
@@ -220,6 +220,7 @@ pub(crate) fn handle_popups_key(
     ctx: &mut CapyEventCtx<'_>, key: &KeyPress, now_ns: u64,
 ) -> Update<AppIntent> {
     let search_focused = ctx.focused() == Some(a11y::COMMAND_SEARCH_NODE_ID);
+    let layout = ctx.layout_arc();
     let s = ctx.state_mut();
     if let Some(update) = close_prompt_update(s, ModalActivation::Key(classify_modal_key(key))) { return update; }
     if s.popups.top_menu().is_some() && !(search_focused && s.command_search.is_composing()) {
@@ -235,21 +236,19 @@ pub(crate) fn handle_popups_key(
                     for step in 1..menus.len() {
                         let next = if key.keysym == ctk::text_edit::KEYSYM_RIGHT { index + step } else { index + menus.len() - step };
                         let menu = menus[next % menus.len()];
-                        if let Some((anchor, hit)) = s.hits.iter().find(|(_, h)| matches!(s.parts.header(**h),
+                        if let Some((anchor, hit)) = layout.hits.iter().find(|(_, h)| matches!(layout.parts.header(**h),
                             Some(crate::header::HeaderPart::MenuButton(m)) if m == menu)) {
                             let opener = Some((hit.mount, Some(crate::header::menu_node_id(menu))));
                             return Update::intent(AppIntent::OpenAppMenu { menu, anchor: *anchor, opener });
                         }
                     }
                 }
-                s.epochs.bump_popup();
                 Update::consumed()
             }
             MenuKeyOutcome::OpenedSubmenu | MenuKeyOutcome::ClosedSubmenu | MenuKeyOutcome::ClosedAll => {
-                s.epochs.bump_popup(); Update::consumed()
+                Update::consumed()
             }
             MenuKeyOutcome::Activated { action, .. } => {
-                s.epochs.bump_popup();
                 let mut upd = Update::consumed();
                 if let Some(a) = action { upd.push_intent(AppIntent::from(a)); }
                 upd
@@ -285,8 +284,8 @@ pub(crate) fn is_blend_opener_valid(
         && active_document_id_str(snap) == document_id
         && tools.controls.blend && tools.blend_menu.is_some()
         && tools.editing_layer.as_ref().is_some_and(|l| l.id == layer_id)
-        && (!check_hits || state.hits.iter().any(|(_, h)| matches!(
-            state.parts.panel_for_mount(opener_mount, *h),
+        && (!check_hits || state.layout.hits.iter().any(|(_, h)| matches!(
+            state.layout.parts.panel_for_mount(opener_mount, *h),
             Some(PanelPart::LayerBlendButton { document_id: part_doc, layer_id: lid, .. })
                 if lid == layer_id && part_doc.as_deref() == document_id
         )))
@@ -298,7 +297,7 @@ pub(crate) fn is_active_menu_valid(
 ) -> bool {
     use crate::header::HeaderPart as H;
     if state.popups.is_opener_stale(mounts) { return false; }
-    let opener_live = |part: &dyn Fn(&H) -> bool| !check_hits || state.popups.opener().is_none() || state.find_header_rect(part).is_some();
+    let opener_live = |part: &dyn Fn(&H) -> bool| !check_hits || state.popups.opener().is_none() || state.layout.find_header_rect(part).is_some();
     match state.popups.open_menu_key() {
         None => true,
         Some(AppPopupKey::Application(menu)) => !snap.layout.workspace.zen_mode &&
@@ -325,7 +324,7 @@ pub(crate) fn is_active_menu_valid(
         Some(AppPopupKey::CanvasBarMenu { context, id }) => {
             state.snapshot.as_deref().and_then(crate::popup::active_document_id_str) == crate::popup::active_document_id_str(snap)
                 && snap.canvas_bar_menu(*context, *id).is_some()
-                && (!check_hits || state.hits.iter().any(|(_, h)| state.parts.with_overlay(*h, |p| matches!(p,
+                && (!check_hits || state.layout.hits.iter().any(|(_, h)| state.layout.parts.with_overlay(*h, |p| matches!(p,
                     OverlayPart::CanvasBarMenu { context: c, id: key, enabled: true, .. } if c == context && key == id)) == Some(true)))
         }
         Some(_) => true,
@@ -347,10 +346,7 @@ pub(crate) fn refresh_active_menu(state: &mut HostState, previous: Option<&layer
     let Some(model) = model else { return false };
     let sections = menu_sections(model, snap.settings.platform, &snap.settings.localization);
     let style = menu_style_for_state(state, Some(key));
-    if state.popups.refresh_menu(sections, &style) {
-        state.epochs.bump_popup();
-        true
-    } else { false }
+    state.popups.refresh_menu(sections, &style)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -373,7 +369,6 @@ pub(crate) fn open_context_menu(
         anchor, &style, input_ns, opener, out, empty_event_ctx,
     );
     if opened { state.popups.prefer_submenu_pages(pages); }
-    if out.glass_changed { state.shell.epochs.bump_glass(); }
     opened
 }
 pub(crate) fn open_app_menu_in(
@@ -411,13 +406,12 @@ pub(crate) fn close_menu_in(
     components: &mut Components<CapyComponent>, state: &mut HostState, now_ns: u64,
     out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
-    let closed = close_menu_popup(components, state, now_ns, out, empty_event_ctx);
-    if out.glass_changed { state.shell.epochs.bump_glass(); }
-    closed
+    close_menu_popup(components, state, now_ns, out, empty_event_ctx)
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::tests::OutcomeActions;
     use layer_ui::NoticeActionId;
     use super::*;
     use std::sync::Arc;
@@ -506,9 +500,9 @@ mod tests {
         Arc::make_mut(&mut snap.host).notice.as_mut().unwrap().text = "Updated text".into();
         host.update_snapshot(Arc::new(snap), NOTICE_TIMEOUT_NS / 2);
         let is_decline = |action: &UiAction| matches!(action, UiAction::Notice { id: 17, accept: false, action: None });
-        assert!(!host.tick_timers(NOTICE_TIMEOUT_NS - 1).actions().iter().any(is_decline));
-        assert!(host.tick_timers(NOTICE_TIMEOUT_NS).actions().iter().any(is_decline));
-        assert!(!host.tick_timers(NOTICE_TIMEOUT_NS + 1).actions().iter().any(is_decline));
+        assert!(!host.tick_timers(NOTICE_TIMEOUT_NS - 1).ui_actions().any(is_decline));
+        assert!(host.tick_timers(NOTICE_TIMEOUT_NS).ui_actions().any(is_decline));
+        assert!(!host.tick_timers(NOTICE_TIMEOUT_NS + 1).ui_actions().any(is_decline));
     }
 
     #[test]
@@ -581,7 +575,7 @@ mod tests {
         host.update_snapshot(Arc::new(snapshot_of(session)), 1);
         if session.canvas_bar_presentation().is_some_and(|p| p.layout.is_none()) {
             let due = host.next_timer_ns().expect("canvas-bar reveal deadline");
-            for action in host.tick_timers(due).actions() { session.dispatch(action).unwrap(); }
+            for action in host.tick_timers(due).into_ui_actions() { session.dispatch(action).unwrap(); }
             host.update_snapshot(Arc::new(snapshot_of(session)), due);
         }
         let built = host.build_scene(viewport, 1.0, Some(dark), BAR_READY_NS);
@@ -671,7 +665,7 @@ mod tests {
         let mut now = BAR_READY_NS + 2;
         if session.canvas_bar_presentation().unwrap().layout.is_none() {
             now = host.next_timer_ns().expect("bar reveal after the resize");
-            for action in host.tick_timers(now).actions() { session.dispatch(action).unwrap(); }
+            for action in host.tick_timers(now).into_ui_actions() { session.dispatch(action).unwrap(); }
             host.update_snapshot(Arc::new(snapshot_of(&mut session)), now);
         }
         let current = session.canvas_bar_presentation().unwrap();
@@ -680,11 +674,11 @@ mod tests {
         let bar = session.state().canvas_bar.as_ref().unwrap();
         assert!(bar.items.iter().skip(shown).any(|item| matches!(&item.option,
             layer_ui::ToolOption::Action { state, .. } if state.id == CommandId::InvertSelection)));
-        assert!(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, point, narrow, now + 1)).actions().is_empty());
+        assert!(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, point, narrow, now + 1)).ui_actions().next().is_none());
         let click = accesskit::ActionRequest {
             action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: *id, data: None,
         };
-        assert!(host.apply_accessibility_action(click, now + 2).actions().is_empty());
+        assert!(host.apply_accessibility_action(click, now + 2).ui_actions().next().is_none());
     }
 
     #[test]

@@ -48,10 +48,15 @@ impl Lerp for Shadow {
 struct TweenEntry<V> { from: V, to: V, transition: Transition, start_ns: u64 }
 
 impl<V: Lerp> TweenEntry<V> {
+    fn done(&self, now_ns: u64) -> bool {
+        self.transition.duration.is_zero() || now_ns >= self.start_ns
+            .saturating_add(self.transition.delay.as_nanos() as u64)
+            .saturating_add(self.transition.duration.as_nanos() as u64)
+    }
     fn sample(&self, now_ns: u64) -> (V, bool) {
+        if self.done(now_ns) { return (self.to, true); }
         let dur = self.transition.duration.as_nanos() as u64;
         let start = self.start_ns.saturating_add(self.transition.delay.as_nanos() as u64);
-        if dur == 0 || now_ns >= start.saturating_add(dur) { return (self.to, true); }
         let raw = now_ns.saturating_sub(start) as f32 / dur as f32;
         (self.from.lerp(self.to, self.transition.curve.sample(raw)), false)
     }
@@ -96,6 +101,36 @@ impl<K: Eq + Hash, V: Lerp + PartialEq> StyleTweens<K, V> {
         self.entries.retain(|_, entry| !entry.sample(now_ns).1);
         !self.entries.is_empty()
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct RetainedTweens<K, V> { entries: HashMap<K, TweenEntry<V>>, now_ns: u64 }
+
+impl<K, V> Default for RetainedTweens<K, V> {
+    fn default() -> Self { Self { entries: HashMap::new(), now_ns: 0 } }
+}
+
+impl<K: Eq + Hash, V: Lerp + PartialEq> RetainedTweens<K, V> {
+    pub fn set_target(&mut self, key: K, target: V, initial: V, transition: Transition, now_ns: u64, reduced: bool) {
+        self.now_ns = now_ns;
+        let previous = self.entries.get(&key);
+        if !reduced && previous.is_some_and(|e| e.to == target) { return; }
+        let transition = transition.effective(reduced);
+        let from = if transition.duration.is_zero() { target } else { previous.map_or(initial, |e| e.sample(now_ns).0) };
+        self.entries.insert(key, TweenEntry { from, to: target, transition, start_ns: now_ns });
+    }
+    pub fn target(&self, key: &K) -> Option<V> { self.entries.get(key).map(|entry| entry.to) }
+    pub fn sample_at(&self, key: &K, fallback: V, now_ns: u64) -> V {
+        self.entries.get(key).map_or(fallback, |entry| entry.sample(now_ns).0)
+    }
+    pub fn sample(&self, key: &K, fallback: V) -> V { self.sample_at(key, fallback, self.now_ns) }
+    pub fn step(&mut self, now_ns: u64) { self.now_ns = now_ns; }
+    pub fn active_at(&self, now_ns: u64) -> impl Iterator<Item = &K> {
+        self.entries.iter().filter_map(move |(key, e)| (e.from != e.to && !e.done(now_ns)).then_some(key))
+    }
+    pub fn active(&self) -> impl Iterator<Item = &K> { self.active_at(self.now_ns) }
+    pub fn retain(&mut self, keep: impl Fn(&K) -> bool) { self.entries.retain(|key, _| keep(key)); }
+    pub fn clear(&mut self) { self.entries.clear(); }
 }
 
 pub(crate) trait TransitionResolver {
@@ -272,6 +307,30 @@ mod tests {
         assert!(tweens.step(50_000_000));
         assert!(!tweens.step(100_000_000));
         assert!(tweens.is_empty());
+    }
+
+    #[test]
+    fn retained_tweens_keep_settled_targets_and_retarget_from_the_actual_sample() {
+        let mut tweens = RetainedTweens::<u32, f32>::default();
+        let tr = Transition::new(AnimProp::Scale, Curve::Smoothstep, Duration::from_millis(100));
+        tweens.set_target(7, 1., 1., tr, 0, false);
+        assert!(tweens.active().next().is_none());
+        tweens.set_target(7, 1.04, 1.04, tr, 1, false);
+        tweens.step(50_000_001);
+        let middle = tweens.sample(&7, 0.);
+        assert!(middle > 1. && middle < 1.04);
+        assert_eq!(tweens.active().copied().collect::<Vec<_>>(), [7]);
+        tweens.set_target(7, 1., 1., tr, 50_000_001, false);
+        assert_eq!(tweens.sample(&7, 0.), middle);
+        tweens.step(150_000_001);
+        assert_eq!(tweens.target(&7), Some(1.));
+        assert_eq!(tweens.sample(&7, 0.), 1.);
+        assert!(tweens.active().next().is_none());
+        tweens.set_target(7, 1.04, 1.04, tr, 160_000_000, true);
+        assert_eq!(tweens.sample(&7, 0.), 1.04);
+        assert!(tweens.active().next().is_none());
+        tweens.retain(|_| false);
+        assert_eq!(tweens.target(&7), None);
     }
 
     #[test]

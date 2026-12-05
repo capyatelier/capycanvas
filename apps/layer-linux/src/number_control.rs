@@ -1174,8 +1174,11 @@ impl NumberControl {
         use gtk::gdk::EventType as E;
         let kind = event.event_type();
         self.imp().slider_keyboard.set(kind == E::KeyPress);
-        if kind == E::KeyPress && event.downcast_ref::<gtk::gdk::KeyEvent>().is_some_and(|e| e.keyval() == gtk::gdk::Key::Escape) {
-            if self.cancel_slider_contact(true) { return glib::Propagation::Stop; }
+        if kind == E::KeyPress
+            && event.downcast_ref::<gtk::gdk::KeyEvent>().is_some_and(|e| e.keyval() == gtk::gdk::Key::Escape)
+            && self.cancel_slider_contact(true)
+        {
+            return glib::Propagation::Stop;
         }
         let primary = event.downcast_ref::<gtk::gdk::ButtonEvent>().is_some_and(|e| e.button() == 1);
         let touch = matches!(kind, E::TouchBegin | E::TouchEnd | E::TouchCancel);

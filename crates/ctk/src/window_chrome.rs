@@ -222,13 +222,8 @@ impl WindowControlMetrics {
     }
 }
 
-pub fn resolve_window_control_states(
-    mut interaction_of: impl FnMut(WindowControlButton) -> Interaction,
-) -> [Interaction; 3] {
-    WindowControlButton::ALL.map(|b| {
-        let raw = interaction_of(b);
-        if raw.is_pressed() && !raw.is_hovered() { Interaction::NONE } else { raw }
-    })
+fn window_control_interaction(raw: Interaction) -> Interaction {
+    raw.with(Interaction::PRESSED, raw.is_pressed() && raw.is_hovered())
 }
 
 pub fn concentric_window_radii(
@@ -261,8 +256,6 @@ pub struct WindowControls<C> {
     pub metrics: WindowControlMetrics,
     pub viewport_width: f32,
     pub chrome: WindowChromeState,
-    pub states: [Interaction; 3],
-    pub emit_hits: bool,
 }
 
 impl<C: Copy> WindowControls<C> {
@@ -270,10 +263,12 @@ impl<C: Copy> WindowControls<C> {
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
+        states: [Interaction; 3], emit_hits: bool,
         mut make_hit: impl FnMut(WindowControlButton) -> T,
     ) -> Rect {
         self.paint_ordered(ctx, theme, WindowControlOrder::RIGHT, |ctx, button, rect| {
-            ctx.hit_unconditional_cursor(rect, ctk_scene::CursorIcon::Pointer, make_hit(button));
+            if emit_hits { ctx.hit_unconditional_cursor(rect, ctk_scene::CursorIcon::Pointer, make_hit(button)); }
+            states[button.index()]
         })
     }
 
@@ -282,7 +277,7 @@ impl<C: Copy> WindowControls<C> {
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
         order: WindowControlOrder,
-        mut bind: impl FnMut(&mut PaintCtx<'_, T, O>, WindowControlButton, Rect),
+        mut bind: impl FnMut(&mut PaintCtx<'_, T, O>, WindowControlButton, Rect) -> Interaction,
     ) -> Rect {
         let layout = self.metrics.layout_ordered(self.viewport_width, self.chrome, order);
         let disc_d = (self.metrics.tile * (2.0 / 3.0)).round();
@@ -293,7 +288,7 @@ impl<C: Copy> WindowControls<C> {
             } else {
                 self.class_standard
             };
-            let state = self.states[button.index()];
+            let state = window_control_interaction(bind(ctx, button, rect));
             let style = theme.window_controls_style(class, ctx.tone, state);
             ctx.set_transition_key(hash_key((0x5743_u32, button.index())), state);
             let disc_fill = ctx.transition_fill(style.disc_fill, style.transition);
@@ -319,9 +314,6 @@ impl<C: Copy> WindowControls<C> {
                 .finish();
             bounds = if bounds.is_empty() { rect } else { bounds.union(rect) };
             ctx.record_damage(rect);
-            if self.emit_hits {
-                bind(ctx, button, rect);
-            }
         }
         bounds
     }
@@ -570,10 +562,8 @@ mod tests {
                 metrics: SMALL_METRICS,
                 viewport_width: 1200.0,
                 chrome,
-                states,
-                emit_hits: false,
             }
-            .paint(&mut ctx, theme, |b| b);
+            .paint(&mut ctx, theme, states, false, |b| b);
             out.list
         };
         let dark_list = paint(
@@ -711,14 +701,15 @@ mod tests {
     fn window_control_helpers_emit_a11y_states_and_pointer_commands() {
         use crate::dispatch::{CaptureAction, MouseButton};
 
-        let states = resolve_window_control_states(|b| match b {
+        let states = WindowControlButton::ALL.map(|b| window_control_interaction(match b {
             WindowControlButton::Minimize => Interaction::PRESSED,
             WindowControlButton::Maximize => Interaction::HOVER,
             WindowControlButton::Close => Interaction::PRESSED | Interaction::HOVER,
-        });
+        }));
         assert_eq!(states[0], Interaction::NONE);
         assert_eq!(states[1], Interaction::HOVER);
         assert_eq!(states[2], Interaction::PRESSED | Interaction::HOVER);
+        assert_eq!(window_control_interaction(Interaction::PRESSED | Interaction::FOCUS_VISIBLE), Interaction::FOCUS_VISIBLE);
 
         use crate::retained::SubtreeBuilder;
         use crate::style::{DefaultTheme, DefaultWindowControlClass};
@@ -732,10 +723,8 @@ mod tests {
                 metrics: SMALL_METRICS,
                 viewport_width: 1200.0,
                 chrome: WindowChromeState::default(),
-                states,
-                emit_hits: true,
             }
-            .paint(&mut ctx, &theme, |b| b)
+            .paint(&mut ctx, &theme, states, true, |b| b)
         };
         assert!(!bounds.is_empty());
         assert_eq!(out.content_damage_base.len(), 3);
@@ -800,10 +789,11 @@ mod tests {
             metrics: SMALL_METRICS,
             viewport_width: 1200.0,
             chrome: floating,
-            states: [Interaction::DISABLED, Interaction::FOCUS_VISIBLE, Interaction::NONE],
-            emit_hits: true,
         }
-        .paint_ordered(&mut ctx, &theme, WindowControlOrder::LEFT, |ctx, b, rect| ctx.hit_unconditional(rect, b));
+        .paint_ordered(&mut ctx, &theme, WindowControlOrder::LEFT, |ctx, b, rect| {
+            ctx.hit_unconditional(rect, b);
+            [Interaction::DISABLED, Interaction::FOCUS_VISIBLE, Interaction::NONE][b.index()]
+        });
         assert!(out.list.commands.iter().any(|c| matches!(c, DrawCmd::StrokeQuad { .. })));
     }
 }

@@ -192,17 +192,13 @@ impl SwatchSheetView {
     }
 }
 
-pub fn selected_swatch(
-    palette: &ColorPalette,
-    current: RgbColor,
-    previous: Option<u64>,
-) -> Option<u64> {
-    palette
-        .swatches
-        .iter()
-        .find(|s| Some(s.id) == previous && s.color == current)
+fn selected_swatch_ref(palette: &ColorPalette, current: RgbColor, previous: Option<u64>) -> Option<&SavedColor> {
+    palette.swatches.iter().find(|s| Some(s.id) == previous && s.color == current)
         .or_else(|| palette.swatches.iter().find(|s| s.color == current))
-        .map(|s| s.id)
+}
+
+pub fn selected_swatch(palette: &ColorPalette, current: RgbColor, previous: Option<u64>) -> Option<u64> {
+    selected_swatch_ref(palette, current, previous).map(|s| s.id)
 }
 
 impl ColorLibrary {
@@ -213,11 +209,18 @@ impl ColorLibrary {
         self.current_name(current)
             .map_or_else(|| localizer.text(Self::suggested_name(current)).to_string(), str::to_owned)
     }
+    pub fn active_swatch(&self, palette: u64, id: u64) -> Option<&SavedColor> {
+        (self.active == palette).then(|| self.active_palette().swatches.iter().find(|s| s.id == id)).flatten()
+    }
+    pub fn selected_color(&self, current: RgbColor) -> Option<&SavedColor> {
+        selected_swatch_ref(self.active_palette(), current, self.selected)
+    }
+    pub fn selected_color_info(&self, current: RgbColor, localizer: &crate::Localizer) -> (Option<u64>, String) {
+        let saved = self.selected_color(current);
+        (saved.map(|s| s.id), saved.map_or_else(|| self.color_name(current, localizer), |s| s.name.clone()))
+    }
     pub fn selected_color_name(&self, current: RgbColor, localizer: &crate::Localizer) -> String {
-        self.palettes.iter().find(|p| p.id == self.active)
-            .and_then(|palette| selected_swatch(palette, current, self.selected))
-            .and_then(|id| self.swatch(id))
-            .map_or_else(|| self.color_name(current, localizer), |swatch| swatch.name.clone())
+        self.selected_color_info(current, localizer).1
     }
     pub fn color_detail(colors: &ColorState) -> String {
         let mut detail = Self::hex_preview(colors.picker_base());
@@ -385,7 +388,7 @@ impl PalettePanelView {
     ) -> Self {
         let current = colors.definition();
         let palette = library.active_palette();
-        let selected = selected_swatch(palette, current, library.selected);
+        let (selected, color_name) = library.selected_color_info(current, localizer);
         let recently_used = localizer.text(crate::MessageId::NATIVE_PALETTES_RECENTLY_USED);
         let tile = |id, name: &str, color: RgbColor| PaletteTileView {
             id,
@@ -419,7 +422,7 @@ impl PalettePanelView {
                     active: p.id == palette.id,
                 })
                 .collect(),
-            color_name: library.selected_color_name(current, localizer),
+            color_name,
             color_detail: ColorLibrary::color_detail(colors),
             can_name: !colors.transparent(),
             can_undo: library.can_undo_reorder(palette.id, false),
@@ -589,6 +592,12 @@ mod tests {
         state.set_color(color).unwrap();
         let view = PalettePanelView::new(&state, &library, "", |c| state.preview(c), &crate::Localizer::shared(crate::UiLanguage::English));
         assert_eq!(view.swatches.iter().filter(|t| t.current).count(), 1);
+        let (selected, label) = library.selected_color_info(color, &english);
+        let saved = library.active_swatch(library.active, selected.unwrap()).unwrap();
+        assert_eq!(label, saved.name);
+        assert_eq!(view.color_name, saved.name);
+        assert!(view.swatches.iter().any(|tile| tile.id == selected && tile.current));
+        assert!(library.active_swatch(u64::MAX, saved.id).is_none());
         assert!(view.can_undo && !view.can_redo);
         assert_eq!(view.palettes[0].preview.len(), 2);
         assert_eq!(

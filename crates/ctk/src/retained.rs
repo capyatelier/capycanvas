@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -16,12 +16,72 @@ use crate::motion::CompositorMotionState;
 use crate::tree::PodDamageTracker;
 use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding};
 
+pub struct InputLayouts<L> {
+    submitted: VecDeque<(u64, Arc<L>)>,
+    presented: u64,
+    capture: Option<(u64, Arc<L>)>,
+}
+
+impl<L> Default for InputLayouts<L> {
+    fn default() -> Self { Self { submitted: VecDeque::new(), presented: 0, capture: None } }
+}
+
+impl<L> InputLayouts<L> {
+    pub fn submit(&mut self, seq: u64, layout: Arc<L>) {
+        if seq != 0 && self.submitted.back().is_none_or(|(last, _)| seq > *last) {
+            self.submitted.push_back((seq, layout));
+        }
+    }
+
+    pub fn at(&self, seq: u64) -> Option<&Arc<L>> {
+        self.submitted.iter().rev().chain(&self.capture).find(|(id, _)| *id == seq).map(|(_, layout)| layout)
+    }
+
+    pub fn at_mut(&mut self, seq: u64) -> Option<&mut Arc<L>> {
+        self.submitted.iter_mut().rev().find(|(id, _)| *id == seq).map(|(_, layout)| layout)
+    }
+
+    pub fn present(&mut self, seq: u64, retain_from: u64) -> Option<Arc<L>> {
+        let next = (seq > self.presented).then(|| self.at(seq).cloned()).flatten();
+        if next.is_some() { self.presented = seq; }
+        let oldest = retain_from.min(self.presented);
+        while self.submitted.front().is_some_and(|(id, _)| *id < oldest) { self.submitted.pop_front(); }
+        next
+    }
+
+    pub fn presented_seq(&self) -> u64 { self.presented }
+    pub fn presented(&self) -> Option<&Arc<L>> { if self.presented == 0 { None } else { self.at(self.presented) } }
+    pub fn captured(&self) -> Option<&Arc<L>> { self.capture.as_ref().map(|(_, layout)| layout) }
+    pub fn capture(&mut self, seq: u64, layout: Arc<L>) { self.capture = Some((seq, layout)); }
+    pub fn release(&mut self) { self.capture = None; }
+    pub fn submitted_count(&self) -> usize { self.submitted.len() }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeclaredA11yNode<O> {
     pub parent: Option<accesskit::NodeId>,
     pub id: accesskit::NodeId,
     pub node: accesskit::Node,
     pub owner: Option<O>,
+    scroll: Option<ScrollA11yBounds>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollA11yBounds {
+    pub transform: TransformId,
+    pub rect: Rect,
+    pub clip: Rect,
+    pub offset_y: f32,
+}
+impl ScrollA11yBounds {
+    fn translated(mut self, dx: f32, dy: f32) -> Self {
+        self.rect = self.rect.translate(dx, dy); self.clip = self.clip.translate(dx, dy); self
+    }
+    pub fn apply(&self, node: &mut accesskit::Node, offset_y: f32) {
+        let rect = self.rect.translate(0., -offset_y).intersect(self.clip);
+        if rect.is_empty() { node.clear_bounds(); }
+        else { node.set_bounds(crate::a11y::ak_rect(rect)); }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -180,10 +240,10 @@ impl<T, O> SubtreeBuilder<T, O> {
 
     fn push_declared_a11y(
         &mut self, parent: Option<accesskit::NodeId>, id: accesskit::NodeId,
-        node: impl FnOnce() -> accesskit::Node, owner: Option<O>,
+        node: impl FnOnce() -> accesskit::Node, owner: Option<O>, scroll: Option<ScrollA11yBounds>,
     ) {
         if self.declares_a11y {
-            self.a11y_nodes.push(DeclaredA11yNode { parent, id, node: node(), owner });
+            self.a11y_nodes.push(DeclaredA11yNode { parent, id, node: node(), owner, scroll });
         }
     }
 
@@ -191,14 +251,24 @@ impl<T, O> SubtreeBuilder<T, O> {
         &mut self, parent: Option<accesskit::NodeId>, id: accesskit::NodeId,
         node: impl FnOnce() -> accesskit::Node,
     ) {
-        self.push_declared_a11y(parent, id, node, None);
+        self.push_declared_a11y(parent, id, node, None, None);
     }
 
     pub fn push_a11y_owned(
         &mut self, parent: Option<accesskit::NodeId>, id: accesskit::NodeId,
         node: impl FnOnce() -> accesskit::Node, owner: O,
     ) {
-        self.push_declared_a11y(parent, id, node, Some(owner));
+        self.push_declared_a11y(parent, id, node, Some(owner), None);
+    }
+
+    pub(crate) fn push_a11y_owned_scrolled(&mut self, parent: Option<accesskit::NodeId>, id: accesskit::NodeId,
+        node: impl FnOnce() -> accesskit::Node, owner: O, scroll: ScrollA11yBounds,
+    ) {
+        self.push_declared_a11y(parent, id, || {
+            let mut node = node();
+            scroll.apply(&mut node, scroll.offset_y);
+            node
+        }, Some(owner), Some(scroll));
     }
 
     pub fn request_a11y_focus(&mut self, priority: FocusPriority, id: accesskit::NodeId) {
@@ -437,7 +507,7 @@ impl<T, O> RetainedSubtree<T, O> {
         }
     }
 
-    pub fn emit_declared_a11y(&self, translation: [f32; 2], tree: &mut TreeBuilder<O>)
+    pub fn emit_declared_a11y(&self, translation: [f32; 2], tree: &mut TreeBuilder<O>, scroll_bounds: &mut HashMap<accesskit::NodeId, ScrollA11yBounds>)
     where
         O: Clone,
     {
@@ -448,6 +518,7 @@ impl<T, O> RetainedSubtree<T, O> {
             if moved && let Some(b) = node.bounds() {
                 node.set_bounds(accesskit::Rect::new(b.x0 + dx, b.y0 + dy, b.x1 + dx, b.y1 + dy));
             }
+            if let Some(scroll) = entry.scroll { scroll_bounds.insert(entry.id, scroll.translated(translation[0], translation[1])); }
             match (&entry.owner, entry.parent) {
                 (Some(owner), parent) => tree.defer(owner.clone(), parent, entry.id, node),
                 (None, Some(parent)) => { tree.push_child(parent, entry.id, node); }

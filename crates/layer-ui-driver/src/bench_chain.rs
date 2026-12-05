@@ -2309,6 +2309,12 @@ pub fn run_native_l1e_gpu_inventory_and_captures(launch_app: AppLauncher) {
             "work_area": owner.camera_json["work_area"],
         });
         let mut doc = serde_json::to_value(&inv).unwrap();
+        for (name, panel) in &inv.panels {
+            let mut counts = std::collections::BTreeMap::new();
+            for element in &panel.elements { *counts.entry(element.kind).or_insert(0usize) += 1; }
+            doc["panels"][name]["counts"] = json!(counts);
+            doc["panels"][name]["texts"] = json!(panel.elements.iter().filter_map(|e| e.text.as_deref()).collect::<Vec<_>>());
+        }
         doc["camera"] = camera_json;
         let json_path = PathBuf::from(&out_dir).join(format!("{tag}.inventory.json"));
         std::fs::write(&json_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();

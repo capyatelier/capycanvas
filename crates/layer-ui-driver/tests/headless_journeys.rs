@@ -3,11 +3,12 @@ use layer_ui::{
     CloseDecision, CommandId, ContactPhase, LayerAction, Panel, Theme, UiAction,
     pending_close_confirm,
 };
-use layer_ui_app::a11y::{
+use layer_ui_kit::components::header::ids::{
     CLOSE_CONFIRM_CANCEL_NODE_ID, CLOSE_CONFIRM_DISCARD_NODE_ID, CLOSE_CONFIRM_SAVE_NODE_ID,
-    LAYERS_LIST_NODE_ID, ROOT_NODE_ID, WINDOW_CLOSE_NODE_ID, ZEN_NODE_ID,
+    ROOT_NODE_ID, WINDOW_CLOSE_NODE_ID, ZEN_NODE_ID,
 };
-use layer_ui_app::{TargetQuery, WindowControlButton};
+use ctk::WindowControlButton;
+use layer_ui_app::{LAYERS_LIST_NODE_ID, TargetQuery};
 use layer_ui_driver::headless::{HeadlessApp, HeadlessAppConfig, HeadlessInputDriver};
 use layer_ui_driver::protocol::{DriverInput, JourneySession};
 use ctk_headless::{

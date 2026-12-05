@@ -30,8 +30,6 @@ pub mod bubble {
 
 pub mod color {
     pub const MIN_BODY_SIZE: f32 = 48.0;
-    pub const FALLBACK_MIN_SIZE: f32 = 128.0;
-    pub const FALLBACK_MAX_SIZE: f32 = 260.0;
     pub const HDR_CAPTION_GAP: f32 = 3.0;
     pub const HDR_CAPTION_MIN_FONT: f32 = 9.0;
     pub const READOUT_MAX_WIDTH: f32 = 140.0;
@@ -156,7 +154,6 @@ pub mod palettes {
     pub const MIN_BODY_WIDTH: f32 = 32.0;
     pub const MIN_BODY_HEIGHT: f32 = 48.0;
     pub const MIN_INNER_WIDTH: f32 = 24.0;
-    pub const SELECTOR_WIDTH_RATIO: f32 = 0.48;
     pub const SELECTOR_MIN_WIDTH: f32 = 64.0;
     pub const INFO_MIN_WIDTH: f32 = 20.0;
 }

@@ -62,10 +62,8 @@ impl<T> Tracked<T> {
 pub struct ShellEpochs {
     pub scene: Epoch,
     pub interaction: Epoch,
-    pub glass: Epoch,
     pub motion: Epoch,
     pub a11y: Epoch,
-    pub popup: Epoch,
     pub ime: Epoch,
     pub cursor: Epoch,
 }
@@ -78,17 +76,6 @@ impl ShellEpochs {
     pub fn bump_interaction(&mut self) {
         self.interaction.bump();
         self.scene.bump();
-    }
-
-    pub fn bump_glass(&mut self) {
-        self.glass.bump();
-        self.scene.bump();
-    }
-
-    pub fn bump_popup(&mut self) {
-        self.popup.bump();
-        self.a11y.bump();
-        self.cursor.bump();
     }
 
     pub fn bump_ime(&mut self) {

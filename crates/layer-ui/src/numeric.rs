@@ -400,6 +400,10 @@ impl NumericControl {
             && self.quantized(self.value_at_position(position), self.fine_resolution())
                 == self.quantized(value.clamp(self.soft_min, self.soft_max), self.fine_resolution())
     }
+    pub fn resolve_position(&self, current: f64, position: f32) -> f64 {
+        self.resolve(current, NumericOperation::Position { position: f64::from(position.clamp(0.0, 1.0)) })
+            .map_or(current, |result| result.value)
+    }
     pub fn values_equal(&self, left: f64, right: f64) -> bool {
         self.check().is_ok() && left.is_finite() && right.is_finite()
             && self.quantized(left, self.fine_resolution()) == self.quantized(right, self.fine_resolution())

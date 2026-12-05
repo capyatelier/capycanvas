@@ -1037,8 +1037,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(change);
         }
         let action = if let Some(part) = wheel.part {
-            let size = self.color_bubble(self.bubble(id)?).wheel_size();
-            ColorAction::PickWheel { part, point: position.map(|v| v + size / 2.), size }
+            let layout = self.color_bubble(self.bubble(id)?);
+            ColorAction::PickWheel { part, point: layout.wheel_point(position), size: layout.wheel_size() }
         } else {
             let arc = self.color_bubble(self.bubble(id)?).intensity.ok_or("This bubble has no intensity control")?;
             let colors = self.state.display_colors();

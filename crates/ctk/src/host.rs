@@ -1,27 +1,24 @@
-use std::collections::HashMap;
-use std::fmt::Debug;
 use std::hash::Hash;
 
 use accesskit::{ActionRequest, NodeId};
 use ctk_scene::{CursorIcon, Rect};
 
-use crate::component::{Component, ComponentInput, Components};
+use crate::component::{Component, ComponentHit, ComponentInput, Components};
 use crate::dispatch::{CaptureCursorPolicy, CaptureTransition, Effect, PointerEvent, PointerPhase, PointerSource};
 use crate::epoch::ShellEpochs;
 use crate::focus::FocusScopeKind;
 use crate::glass::GlassOwnership;
-use crate::hit::{MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset};
-use crate::interaction::{Interaction, InteractionSnapshot};
-use crate::motion::{AnimTarget, CompositorMotionState, DirectScrollTarget};
+use crate::hit::{OwnedHits, ScrollHitOffset};
+use crate::interaction::InteractionSnapshot;
+use crate::motion::CompositorMotionState;
 use crate::mount::MountId;
 use crate::overlay::stack::{PopupItemSpec, PopupStack};
 use crate::pointer::{SecondaryClickEvent, allows_hover, resolve_cursor};
 use crate::style::{MenuStyle, TooltipStyle};
 use crate::text_edit::KeyModifiers;
 use crate::update::{Update, UpdateOp};
-use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding};
 use crate::window_chrome::{
-    WindowChromeInteraction, WindowChromeState, WindowControlButton, resolve_window_control_states,
+    WindowChromeInteraction, WindowChromeState, WindowControlButton,
 };
 
 #[derive(Debug)]
@@ -66,10 +63,10 @@ impl<Op> EventOutcome<Op> {
 }
 
 impl<Msg> WindowOutcome<Msg> {
-    fn observe_input_epochs(&mut self, before: ShellEpochs, after: ShellEpochs) {
-        self.popup_changed |= after.popup != before.popup;
+    fn observe_popup(&mut self, before: u64, after: u64) {
+        self.popup_changed |= after != before;
         self.cursor_changed |= self.popup_changed;
-        self.a11y_changed |= self.popup_changed || before.a11y != after.a11y;
+        self.a11y_changed |= self.popup_changed;
     }
 
     pub fn has_ops(&self) -> bool {
@@ -130,7 +127,6 @@ struct HoverSample {
 enum CaptureCursor { Fixed(CursorIcon), UnderPointer(PointerSource) }
 
 pub struct WindowShell<PK, PM, G, T, O> {
-    pub hits: std::sync::Arc<OwnedHits<T, O>>,
     pub glass: GlassOwnership<G>,
     pub motion: CompositorMotionState,
     pub popups: PopupStack<PK, PM>,
@@ -164,7 +160,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         G: Copy + Eq + Hash,
     {
         Self {
-            hits: std::sync::Arc::new(OwnedHits::new()),
             glass: GlassOwnership::new(),
             motion: CompositorMotionState::new(),
             popups: PopupStack::new(),
@@ -299,52 +294,12 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
                 if self.set_capture_cursor(None) {
                     out.cursor_changed = true;
                 }
-                if self.settle_moving_glass() {
+                if self.glass.mark_all_moving_settled() {
                     out.glass_changed = true;
                 }
             }
             CaptureTransition::Unchanged => {}
         }
-    }
-
-    pub fn settle_moving_glass(&mut self) -> bool
-    where
-        G: Copy + Eq + Hash,
-    {
-        let settled = self.glass.mark_all_moving_settled();
-        if settled {
-            self.epochs.bump_glass();
-        }
-        settled
-    }
-
-    pub fn settle_elapsed_motion(&mut self, now_ns: u64, map: impl Fn(AnimTarget) -> Option<G>) -> bool
-    where
-        G: Copy + Eq + Hash,
-    {
-        let finished = self.motion.settle_elapsed_tweens(now_ns);
-        let mut settled_any = false;
-        for target in finished {
-            if let Some(surface) = map(target) {
-                settled_any |= self.glass.mark_settled(surface);
-            }
-        }
-        if settled_any {
-            self.epochs.bump_glass();
-        }
-        settled_any
-    }
-
-    pub fn window_control_states<C: Component<Key = O, Target = T>>(
-        &self,
-        components: &Components<C>,
-    ) -> [Interaction; 3]
-    where
-        T: PartialEq,
-    {
-        resolve_window_control_states(|b| {
-            components.target_interaction(&self.header_key, &self.window_controls[control_index(b)])
-        })
     }
 
     fn invalidate_pointer_paint<C, Msg>(
@@ -407,10 +362,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             components.clear_hover_for(&self.popup_key);
             self.hovered_cursor = None;
         }
-        if changed {
-            self.last_tooltip_key = None;
-            self.epochs.bump_popup();
-        }
         changed
     }
 
@@ -426,7 +377,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             components.clear_hover_for(&self.popup_key);
             self.hovered_cursor = None;
         }
-        if menu || tip { self.epochs.bump_popup(); }
         menu || tip
     }
 
@@ -438,7 +388,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         let hit = self.popups.hit_pane(pos);
         let interactive = hit.is_some_and(|(_, row)| row.is_some());
         let changed = self.popups.hover_menu_item(hit);
-        if changed { self.epochs.bump_popup(); }
         self.set_hovered_cursor(Some(if interactive { CursorIcon::Pointer } else { CursorIcon::Default })) || changed
     }
 
@@ -501,7 +450,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             components.clear_hover_for(&self.popup_key);
             out.popup_changed = true;
             out.a11y_changed = true;
-            self.epochs.bump_popup();
         }
         if previous_id.is_some() && self.popups.top_menu().is_none() {
             out.cursor_changed = self.set_hovered_cursor(None);
@@ -565,50 +513,11 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         if changed {
             out.popup_changed = true;
             out.a11y_changed = true;
-            self.epochs.bump_popup();
         }
         out
     }
 
-    pub fn hit_probe(&self, points: &[[f32; 2]], scrolls: &[ScrollHitOffset]) -> Vec<Option<String>>
-    where
-        T: Debug,
-        O: Clone + Debug,
-    {
-        points
-            .iter()
-            .map(|&pos| {
-                self.hits
-                    .hit_test_owned_scrolled(pos, scrolls)
-                    .map(|(_, owner, target, rect)| format!("{owner:?} {target:?} {:?}", rect.to_array()))
-            })
-            .collect()
-    }
 
-    pub fn direct_scroll_targets(
-        &self,
-        scrolls: &HashMap<ScrollAreaKey, ScrollBinding>,
-        mut extract: impl FnMut(&T) -> Option<(ScrollAreaKey, f32)>,
-        mut offset_of: impl FnMut(ScrollAreaKey) -> f32,
-    ) -> Vec<DirectScrollTarget> {
-        self.hits
-            .iter()
-            .filter_map(|(rect, target)| {
-                let (key, max_scroll_y) = extract(target)?;
-                if max_scroll_y <= MIN_SCROLLABLE_EXTENT {
-                    return None;
-                }
-                let binding = scrolls.get(&key)?;
-                Some(DirectScrollTarget {
-                    key,
-                    scroll_id: binding.scroll_id,
-                    viewport_rect: *rect,
-                    offset_y: offset_of(key).clamp(0.0, max_scroll_y),
-                    max_scroll_y,
-                })
-            })
-            .collect()
-    }
 }
 
 impl<PK, PM, G, T, O> AsMut<Self> for WindowShell<PK, PM, G, T, O> {
@@ -677,7 +586,6 @@ where
     if shell.set_hovered_cursor(Some(CursorIcon::Default)) {
         out.cursor_changed = true;
     }
-    shell.epochs.bump_popup();
     out.popup_changed = true;
     out.a11y_changed = true;
     true
@@ -719,7 +627,6 @@ where
         }
         let closed = shell.popups.close_menu();
         if closed {
-            shell.epochs.bump_popup();
             out.popup_changed = true;
             out.a11y_changed = true;
             out.cursor_changed = true;
@@ -754,7 +661,6 @@ where
             return consumed;
         }
         if shell.popups.close_to_depth(level + 1) {
-            shell.epochs.bump_popup();
             consumed.popup_changed = true;
             consumed.a11y_changed = true;
             consumed.needs_rebuild = true;
@@ -790,7 +696,6 @@ where
     let prev_cursor = {
         let shell = state.as_mut();
         if shell.popups.tick_tooltip(now_ns, tooltip_style) {
-            shell.epochs.bump_popup();
             out.popup_changed = true;
             out.a11y_changed = true;
         }
@@ -874,7 +779,7 @@ pub fn dispatch_pointer_event<C, S, PK, PM, G>(
         &mut Components<C>,
         &mut S,
         &PointerEvent,
-        &Option<(RoutedHit<C::Target, C::Key>, Rect)>,
+        &Option<ComponentHit<C>>,
         &mut WindowOutcome<C::Msg>,
     ) -> bool,
     make_ctx: impl for<'a> FnOnce(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
@@ -886,6 +791,7 @@ where
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
+    let before_glass = state.as_mut().glass.revision();
     let cancelled_hover = state.as_mut().remember_pointer_position(&event);
     let mut hit_for_down = None;
     let mut down_cursor = None;
@@ -895,12 +801,12 @@ where
             if shell.close_tooltip() {
                 out.popup_changed = true;
                 out.a11y_changed = true;
-                shell.epochs.bump_popup();
             }
             down_cursor = hits.cursor_at(event.pos, scrolls);
             hits.routed_hit_scrolled(event.pos, scrolls)
         };
         if on_down(components, state, &event, &hit, &mut out) {
+            out.glass_changed |= state.as_mut().glass.revision() != before_glass;
             return out;
         }
         hit_for_down = hit;
@@ -941,6 +847,7 @@ where
         out.cursor_changed = true;
     }
     shell.apply_update(components, upd, &mut out);
+    out.glass_changed |= shell.glass.revision() != before_glass;
     out
 }
 
@@ -963,7 +870,6 @@ where
         if shell.close_tooltip() {
             out.popup_changed = true;
             out.a11y_changed = true;
-            shell.epochs.bump_popup();
         }
         shell.desired_cursor()
     };
@@ -984,8 +890,7 @@ pub fn dispatch_component_input<C, S, PK, PM, G>(
     components: &mut Components<C>,
     state: &mut S,
     target_key: &C::Key,
-    hit: Option<&RoutedHit<C::Target, C::Key>>,
-    rect: Rect,
+    hit: Option<ComponentHit<C>>,
     input: ComponentInput<'_>,
     scrolls: &[ScrollHitOffset],
     make_ctx: impl for<'a> FnOnce(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
@@ -996,10 +901,11 @@ where
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
-    let before = state.as_mut().epochs;
+    let before = state.as_mut().popups.content_rev();
     let mut out = WindowOutcome::default();
     let upd = {
         let mut ctx = make_ctx(state, scrolls);
+        let (hit, rect) = hit.as_ref().map_or((None, Rect::ZERO), |(hit, rect)| (Some(hit), *rect));
         components.route_input(target_key, &mut ctx, hit, rect, input)
     };
     if upd.capture == crate::dispatch::CaptureAction::Release && components.captured_owner().as_ref() == Some(target_key) {
@@ -1009,7 +915,7 @@ where
         state.as_mut().invalidate_pointer_paint(components, &previous, &mut out);
     }
     state.as_mut().apply_update(components, upd, &mut out);
-    out.observe_input_epochs(before, state.as_mut().epochs);
+    out.observe_popup(before, state.as_mut().popups.content_rev());
     out
 }
 
@@ -1026,7 +932,7 @@ where
     C: Component,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
-    let before = state.as_mut().epochs;
+    let before = state.as_mut().popups.content_rev();
     let upd = {
         let mut ctx = make_ctx(state, scrolls);
         if let Some(owner) = popup_owner {
@@ -1041,7 +947,7 @@ where
     if let Some(upd) = upd {
         state.as_mut().apply_update(components, upd, &mut out);
     }
-    out.observe_input_epochs(before, state.as_mut().epochs);
+    out.observe_popup(before, state.as_mut().popups.content_rev());
     let invokes = out.ops.iter().any(|op| matches!(op, UpdateOp::Intent(_) | UpdateOp::WindowCommand(_)));
     out.a11y_changed |= invokes;
     out.needs_rebuild |= invokes || out.last_focus().is_some_and(|node| {

@@ -295,8 +295,12 @@ impl<K> OptimisticDrag<K> {
         self.release_pending_seq = Some(seq);
     }
 
+    pub fn is_acknowledged(&self, acked_seq: u64) -> bool {
+        self.release_pending_seq.is_some_and(|seq| seq <= acked_seq)
+    }
+
     pub fn reconcile(slot: &mut Option<Self>, acked_seq: u64) -> bool {
-        if slot.as_ref().and_then(|d| d.release_pending_seq).is_some_and(|seq| seq <= acked_seq) {
+        if slot.as_ref().is_some_and(|d| d.is_acknowledged(acked_seq)) {
             *slot = None;
             true
         } else { false }

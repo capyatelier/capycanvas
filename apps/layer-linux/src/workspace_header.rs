@@ -1075,20 +1075,9 @@ impl Header {
         }
     }
     fn measurements(&self) -> Vec<HeaderItemBounds> {
-        let geometry = self.geometry.borrow();
-        let mut items = geometry.items.clone();
-        for (zone, ids) in geometry.hidden.iter().enumerate() {
-            if let Some(bounds) = geometry.overflow[zone] {
-                items.extend(ids.iter().map(|id| HeaderItemBounds { id: *id, bounds }));
-            }
-        }
-        items.retain(|m| {
-            self.model
-                .borrow()
-                .as_ref()
-                .is_some_and(|model| model.entry(m.id).is_ok())
-        });
-        items
+        self.model.borrow().as_ref().map_or_else(Vec::new, |model| {
+            self.geometry.borrow().measured_items(model).collect()
+        })
     }
     pub fn drawer_button(&self, id: u32) -> Option<gtk::Button> {
         self.items

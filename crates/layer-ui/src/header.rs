@@ -644,6 +644,13 @@ pub struct HeaderBar {
 }
 
 impl HeaderGeometry {
+    pub fn measured_items<'a>(&'a self, model: &'a HeaderLayout) -> impl Iterator<Item = HeaderItemBounds> + 'a {
+        let hidden = self.hidden.iter().zip(self.overflow).flat_map(|(ids, bounds)| {
+            bounds.into_iter().flat_map(move |bounds| ids.iter().map(move |&id| HeaderItemBounds { id, bounds }))
+        });
+        self.items.iter().copied().chain(hidden).filter(|item| model.entry(item.id).is_ok())
+    }
+
     pub fn role_at(&self, point: [f32; 2]) -> Option<TitleBarRole> {
         if self.overflow.iter().flatten().any(|b| b.contains(point[0], point[1])) {
             return Some(TitleBarRole::Control);

@@ -710,7 +710,7 @@ impl EffectPanels {
             self.property_buttons.borrow_mut().clear();self.property_groups.borrow_mut().clear();self.property_choice.borrow_mut().take();
             while let Some(child) = self.property_actions.first_child() { self.property_actions.remove(&child); }
             if let Some(label)=&view.resource_label {
-                let actions:Vec<_>=view.actions.iter().enumerate().filter(|(_,action)|matches!(action.action,EffectAction::LookupPreset {..})).collect();
+                let actions:Vec<_>=view.resource_actions().collect();
                 let mut labels:Vec<_>=actions.iter().map(|(_,action)|action.label.as_str()).collect();
                 let selected=view.resource_selection.and_then(|selected|actions.iter().position(|(index,_)|*index==selected)).unwrap_or(labels.len());
                 if selected==labels.len() {labels.push(view.resource_name.as_deref().unwrap_or(label));}
@@ -733,12 +733,13 @@ impl EffectPanels {
                     if !panel.properties_updating.get() && let Some(action)=actions.get(choice.selected() as usize) {w.dispatch(UiAction::Effect {action:action.clone()});}
                 }));self.property_actions.append(&choice);*self.property_choice.borrow_mut()=Some(choice);
             }
-            let mut grouped = Vec::new();
-            for (index,action) in view.actions.iter().enumerate() {
-                if matches!(action.action,EffectAction::LookupPreset {..}) {continue;}
+            for part in view.header_parts() {
+                let index = match part {
+                    layer_ui::PropertyHeaderPart::Group { index, .. } | layer_ui::PropertyHeaderPart::Command { index, .. } => index,
+                    _ => continue,
+                };
+                let action = &view.actions[index];
                 if let Some(group) = &action.group {
-                    if grouped.contains(&group.id) { continue; }
-                    grouped.push(group.id);
                     let menu = gtk::MenuButton::new();menu.set_widget_name("property-picker-menu");
                     if let Some(icon)=&action.icon {menu.set_child(Some(&crate::icons::image(icon)));}
                     else {menu.set_label(&group.label);}
@@ -746,7 +747,7 @@ impl EffectPanels {
                     let choices = gtk::Box::new(gtk::Orientation::Vertical, 0);
                     let popover = gtk::Popover::builder().child(&choices).build();
                     self.property_groups.borrow_mut().push((index,menu.clone()));
-                    for (index,choice) in view.actions.iter().enumerate().filter(|(_,choice)| choice.group.as_ref().map(|value|value.id) == Some(group.id)) {
+                    for (index,choice) in view.group_actions(group.id) {
                         let button = gtk::Button::with_label(&choice.label);button.add_css_class("flat");
                         button.set_widget_name("property-picker");self.property_buttons.borrow_mut().push((index,button.clone()));
                         let action=choice.action.clone();
@@ -770,7 +771,7 @@ impl EffectPanels {
             }
         }
         if let Some(choice)=self.property_choice.borrow().as_ref() {
-            let actions:Vec<_>=view.actions.iter().enumerate().filter(|(_,action)|matches!(action.action,EffectAction::LookupPreset {..})).collect();
+            let actions:Vec<_>=view.resource_actions().collect();
             let mut labels:Vec<_>=actions.iter().map(|(_,action)|action.label.as_str()).collect();
             let selected=view.resource_selection.and_then(|selected|actions.iter().position(|(index,_)|*index==selected)).unwrap_or(labels.len());
             if selected==labels.len() {labels.push(view.resource_name.as_deref().unwrap_or(""));}

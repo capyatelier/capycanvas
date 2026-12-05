@@ -1601,7 +1601,7 @@ impl Bubble {
         let wheel = self.imp().wheel.borrow().as_ref()?.clone();
         let point = self.compute_point(&wheel, &graphene::Point::new(position[0] + self.width() as f32 * 0.5, position[1] + self.height() as f32 * 0.5))?;
         let (size, origin) = wheel.drawing_bounds();
-        let diameter = self.imp().view.borrow().as_ref()?.diameter - RING_RIM * 2.;
+        let diameter = self.imp().view.borrow().as_ref()?.color?.wheel_size();
         (size > 0.).then(|| [(point.x() - origin[0]) / size * diameter - diameter * 0.5, (point.y() - origin[1]) / size * diameter - diameter * 0.5])
     }
 
@@ -1612,9 +1612,9 @@ impl Bubble {
             return None;
         }
         let position = self.wheel_position(position)?;
-        let size = self.imp().view.borrow().as_ref()?.diameter - RING_RIM * 2.;
+        let layout = self.imp().view.borrow().as_ref()?.color?;
         let shape = w.gpu.borrow().as_ref()?.session.state().preview_colors().shape;
-        ColorWheelGeometry::new(size)?.hit_shape(position.map(|v| v + size / 2.), shape).map(|part| (part, position))
+        layout.wheel_hit(position, shape).map(|part| (part, position))
     }
 
     fn begin_contact(&self, w: &Rc<Workspace>, id: u32, hit: Option<BubbleHit>, position: [f32; 2], at: [f32; 2]) -> Option<Contact> {
@@ -1629,8 +1629,10 @@ impl Bubble {
                 let part = BubbleAdjustment::for_hit(hit, wheel)?;
                 if part == BubbleAdjustment::Choose { self.hot_item(position); }
                 w.dispatch(UiAction::Bubble { action: part.action(id, ContactPhase::Down, position) });
-                if part == BubbleAdjustment::Intensity {
-                    if let Some(scale) = self.imp().wheel.borrow().as_ref().and_then(|wheel| wheel.intensity()) { scale.grab_focus(); }
+                if part == BubbleAdjustment::Intensity
+                    && let Some(scale) = self.imp().wheel.borrow().as_ref().and_then(|wheel| wheel.intensity())
+                {
+                    scale.grab_focus();
                 }
                 Contact::Adjust { part, claimed: part != BubbleAdjustment::Beads }
             }

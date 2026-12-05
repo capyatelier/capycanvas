@@ -427,7 +427,6 @@ pub struct PopupStack<M, A> {
     touch: Option<MenuTouch>,
     opener: Option<(MountId, Option<NodeId>)>,
     tooltip: TooltipPhase<M, A>,
-    staged: Option<(M, String, Vec<Vec<PopupItemSpec<A>>>)>,
     last_style: Option<MenuStyle>,
     last_viewport: Option<Rect>,
     next_id: u64,
@@ -442,7 +441,6 @@ impl<M, A> Default for PopupStack<M, A> {
             touch: None,
             opener: None,
             tooltip: TooltipPhase::Idle,
-            staged: None,
             last_style: None,
             last_viewport: None,
             next_id: 1,
@@ -486,14 +484,6 @@ impl<M, A> PopupStack<M, A> {
 
     pub fn prefer_submenu_pages(&mut self, prefer: bool) {
         self.prefer_pages = prefer;
-    }
-
-    pub fn stage_menu(&mut self, menu: M, title: String, sections: Vec<Vec<PopupItemSpec<A>>>) {
-        self.staged = Some((menu, title, sections));
-    }
-
-    pub fn take_staged_menu(&mut self) -> Option<(M, String, Vec<Vec<PopupItemSpec<A>>>)> {
-        self.staged.take()
     }
 
     pub fn content_rev(&self) -> u64 {
@@ -912,7 +902,6 @@ impl<M, A> PopupStack<M, A> {
         self.menus.clear();
         self.touch = None;
         self.opener = None;
-        self.staged = None;
         self.bump_content_rev();
         true
     }

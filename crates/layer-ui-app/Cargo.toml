@@ -15,4 +15,5 @@ accesskit = "0.25"
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
 layer-render = { path = "../layer-render" }

@@ -8,6 +8,19 @@ use layer_core::{ColorTransition, PreparedColorTransition, Document, Edit, Recor
 #[serde(rename_all = "snake_case")]
 pub enum ProofMode { #[default] Off, Sdr, Print }
 
+impl ProofMode {
+    pub const fn available(hdr: bool) -> &'static [Self] {
+        if hdr { &[Self::Off, Self::Sdr, Self::Print] } else { &[Self::Off, Self::Print] }
+    }
+    pub const fn id(self) -> &'static str {
+        match self { Self::Off => "off", Self::Sdr => "sdr", Self::Print => "print" }
+    }
+    pub fn label(self, loc: &Localizer) -> std::sync::Arc<str> {
+        match self { Self::Off => loc.text(MessageId::COLOR_FEATURES_PROOF_MODE_OFF), Self::Sdr => "SDR".into(),
+            Self::Print => loc.text(MessageId::COLOR_FEATURES_PROOF_MODE_PRINT) }
+    }
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
     fn sdr_rendition_edit(&self, recipe: layer_core::color::hdr::SdrRendition) -> Result<Edit, String> {
         let document = self.engine.document();

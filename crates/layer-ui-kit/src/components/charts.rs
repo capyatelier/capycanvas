@@ -1,4 +1,4 @@
-use ctk::{Border, Interaction, PaintCtx, RingArcSpec, SegmentedControl, SegmentedItem, Separator, ToggleSwitch, visible_rows};
+use ctk::{Border, Checkbox, Grid, Interaction, MenuButton, PaintCtx, Span, place, RingArcSpec, SegmentedControl, SegmentedItem, Separator, ToggleSwitch, visible_rows};
 use ctk_scene::{
     Color, Edges, FillStyle, GradientStop, GradientStops, IconId, PolylineVertex, Radii, Rect,
     ShapeKind, StrokeAlign, TextAlign, TextTruncate,
@@ -7,14 +7,14 @@ use layer_core::color::hdr::SdrRendition;
 use layer_ui::parameter_pad::ParameterDialGeometry;
 use layer_ui::proof_panel::{SDR_READOUT_ICONS, sdr_pad_values, sdr_tone_pad};
 use layer_ui::{
-    AdjustmentChoice, ColorShape, LayerPropertiesView, Localizer, MessageId, Meter, MeterTone, PropertyKind, StatsView,
+    AdjustmentChoice, ColorShape, LayerPropertiesView, Localizer, MessageId, Meter, MeterTone, PropertyKind, StatsView, PaletteGridLayout,
     TRANSPARENCY_CHECKER_CELL, TileStyle, brush_size_presets,
 };
 
 use crate::CapyMetrics;
 use crate::color_shaders::{ColorControlKind, color_control_cmd};
 use crate::metrics::{adjustments as am, panel as pm, properties as prm, sizes as sm, stats as stm};
-use crate::theme::{CapyClass, CapySeparator, CapyTheme};
+use crate::theme::{CapyCheckbox, CapyClass, CapyMenuButton, CapySeparator, CapyTheme};
 
 pub const SWATCH_TILE_RADIUS: f32 = 4.0;
 pub const PALETTE_TILE_INSET: f32 = 3.0;
@@ -118,6 +118,101 @@ pub fn snap_rect_inward(r: Rect, scale: f32) -> Rect {
     Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
+use layer_ui::PropertyHeaderPart;
+
+fn property_header_rows<'a>(width: f32, m: &CapyMetrics, parts: impl Iterator<Item = PropertyHeaderPart<'a>>,
+    mut visit: impl FnMut(PropertyHeaderPart<'a>, Rect)) -> usize {
+    let (mut x, mut rows) = (0.0, 0usize);
+    for part in parts {
+        let desired = match part {
+            PropertyHeaderPart::Pages => (width * prm::PAGE_MENU_WIDTH_RATIO).clamp(prm::PAGE_MENU_MIN_WIDTH, prm::PAGE_MENU_MAX_WIDTH),
+            PropertyHeaderPart::Resource => width,
+            PropertyHeaderPart::Group { label, .. } | PropertyHeaderPart::Command { label, .. } => {
+                let text = (label.chars().count() as f32 * prm::ACTION_BTN_CHAR_WIDTH + prm::ACTION_BTN_PAD_X)
+                    .clamp(prm::ACTION_BTN_MIN_WIDTH, prm::ACTION_BTN_MAX_WIDTH);
+                if matches!(part, PropertyHeaderPart::Group { .. }) { text + m.icon.sm } else { text }
+            }
+        };
+        let w = desired.min(width);
+        if rows == 0 || x > 0.0 && x + w > width { x = 0.0; rows += 1; }
+        visit(part, Rect::new(x, (rows - 1) as f32 * (m.control_height + m.spacing.md), w, m.control_height));
+        x += w + m.spacing.sm;
+    }
+    rows
+}
+
+pub struct PropertyPanelLayout<'a> {
+    pub viewport: Rect,
+    pub title: Rect,
+    pub layer_type: Option<Rect>,
+    pub add_filter: Option<Rect>,
+    pub actions: Vec<(PropertyHeaderPart<'a>, Rect)>,
+    pub controls: Rect,
+    pub content_height: f32,
+}
+impl<'a> PropertyPanelLayout<'a> {
+    pub fn measured_height(props: &LayerPropertiesView, width: f32, m: &CapyMetrics) -> f32 {
+        let rows = property_header_rows(width, m, props.header_parts(), |_, _| {});
+        m.spacing.panel_inset * 2.0 + properties_content_height(props, m, rows)
+    }
+    pub fn viewport(body: Rect, m: &CapyMetrics) -> Option<Rect> {
+        if body.width < prm::MIN_BODY_SIZE || body.height < prm::MIN_BODY_SIZE { return None; }
+        let inset = Span::inset(m.spacing.panel_inset, prm::MIN_VIEWPORT_SIZE);
+        Some(place(body, inset, inset))
+    }
+    pub fn compute(viewport: Rect, props: &'a LayerPropertiesView, m: &CapyMetrics) -> Self {
+        let title = Rect::new(viewport.x, viewport.y, viewport.width, m.typography.title.line_height);
+        let type_y = viewport.y + prm::TITLE_ROW_HEIGHT;
+        let width = if props.add_filter.is_some() {
+            (viewport.width * prm::ADD_FILTER_WIDTH_RATIO).clamp(prm::ADD_FILTER_MIN_WIDTH, prm::ADD_FILTER_MAX_WIDTH)
+        } else { 0. };
+        let layer_type = (!props.layer_type.is_empty()).then(|| Rect::new(viewport.x, type_y + m.spacing.pad_compact,
+            (viewport.width - width - m.spacing.md).max(prm::LAYER_TYPE_MIN_WIDTH), m.typography.header.line_height));
+        let add_filter = props.add_filter.as_ref().map(|_| Rect::new(viewport.max_x() - width, type_y, width, m.control_height));
+        let row_step = m.control_height + m.spacing.md;
+        let actions_y = type_y + if layer_type.is_some() || add_filter.is_some() { row_step } else { 0. };
+        let mut actions = Vec::new();
+        let action_rows = property_header_rows(viewport.width, m, props.header_parts(), |part, r| actions.push((part, r.translate(viewport.x, actions_y))));
+        let controls = Rect::new(viewport.x, actions_y + action_rows as f32 * row_step, viewport.width, 0.);
+        let content_height = properties_content_height(props, m, action_rows).max(viewport.height);
+        Self { viewport, title, layer_type, add_filter, actions, controls, content_height }
+    }
+}
+
+pub struct PropertyControlRects {
+    pub label: Rect,
+    pub primary: Rect,
+    pub secondary: Option<Rect>,
+}
+impl PropertyControlRects {
+    pub fn compute(row: Rect, control: &layer_ui::PropertyControl, m: &CapyMetrics) -> Self {
+        let label = |width| Rect::new(row.x, row.y + m.spacing.md, width, m.typography.label.line_height);
+        let (label, primary, secondary) = match &control.kind {
+            PropertyKind::Number { .. } => (Rect::ZERO, Rect::new(row.x, row.y, row.width, prm::NUMBER_ROW_HEIGHT), None),
+            PropertyKind::Toggle => (label((row.width - prm::TOGGLE_TRAIL_RESERVE).max(prm::TOGGLE_LABEL_MIN_WIDTH)),
+                properties_toggle_rect(row.max_x(), row.y, m), None),
+            PropertyKind::Choice { .. } => {
+                let w = (row.width * prm::CHOICE_LABEL_RATIO).clamp(prm::CHOICE_LABEL_MIN_WIDTH, prm::CHOICE_LABEL_MAX_WIDTH);
+                (label(w), Rect::new(row.x + w + m.spacing.sm, row.y, (row.width - w - m.spacing.sm).max(prm::CHOICE_MENU_MIN_WIDTH), m.control_height), None)
+            }
+            PropertyKind::Color { .. } => {
+                let swatch = properties_swatch_rect(row.max_x(), row.y, m);
+                let (swatch, bucket) = if control.color_action.is_some() {
+                    let width = m.control_height;
+                    (swatch.translate(-width - m.spacing.xs, 0.), Some(Rect::new(swatch.max_x() - width, row.y, width, m.control_height)))
+                } else { (swatch, None) };
+                (label((row.width - prm::COLOR_TRAIL_RESERVE).max(prm::COLOR_LABEL_MIN_WIDTH)), swatch, bucket)
+            }
+            PropertyKind::Curve => {
+                let plot = Rect::new(row.x, row.y, row.width, prm::CURVE_PLOT_HEIGHT);
+                (Rect::new(row.x, plot.max_y() + m.spacing.sm, row.width, m.typography.label.line_height), plot, None)
+            }
+            PropertyKind::Gradient => (Rect::ZERO, row, None),
+        };
+        Self { label, primary, secondary }
+    }
+}
+
 pub fn properties_control_height(kind: &PropertyKind, m: &CapyMetrics) -> f32 {
     match kind {
         PropertyKind::Number { .. } => prm::NUMBER_ROW_HEIGHT + m.spacing.sm,
@@ -127,22 +222,34 @@ pub fn properties_control_height(kind: &PropertyKind, m: &CapyMetrics) -> f32 {
     }
 }
 
-pub fn properties_content_height(props: &LayerPropertiesView, m: &CapyMetrics, action_rows: usize) -> f32 {
-    let row_step = m.control_height + m.spacing.md;
-    let has_type = !props.layer_type.is_empty() || props.add_filter.is_some();
-    let mut h = prm::TITLE_ROW_HEIGHT + row_step * (usize::from(has_type) + action_rows) as f32;
-    let mut last_sec: Option<&str> = None;
-    for c in &props.controls {
-        if let Some(sec) = c.section.as_deref() && last_sec != Some(sec) {
-            last_sec = Some(sec);
-            h += prm::SECTION_HEIGHT;
-        }
-        h += properties_control_height(&c.kind, m);
+pub fn visit_property_controls(
+    props: &LayerPropertiesView, m: &CapyMetrics, rect: Rect,
+    mut visit: impl FnMut(usize, &layer_ui::PropertyControl, Rect, Option<(&str, Rect)>),
+) -> f32 {
+    let mut y = rect.y;
+    let mut previous_section = None;
+    for (idx, control) in props.controls.iter().enumerate() {
+        let section = control.section.as_deref().filter(|sec| previous_section != Some(*sec)).map(|sec| {
+            previous_section = Some(sec);
+            let r = Rect::new(rect.x, y + m.spacing.xs, rect.width, m.typography.label.line_height);
+            y += prm::SECTION_HEIGHT;
+            (sec, r)
+        });
+        let height = properties_control_height(&control.kind, m);
+        visit(idx, control, Rect::new(rect.x, y, rect.width, height), section);
+        y += height;
     }
-    h + prm::CONTENT_BOTTOM_PAD
+    y - rect.y
 }
 
-#[derive(Clone, Copy)]
+fn properties_content_height(props: &LayerPropertiesView, m: &CapyMetrics, action_rows: usize) -> f32 {
+    let has_type = !props.layer_type.is_empty() || props.add_filter.is_some();
+    prm::TITLE_ROW_HEIGHT + (m.control_height + m.spacing.md) * (usize::from(has_type) + action_rows) as f32
+        + visit_property_controls(props, m, Rect::ZERO, |_, _, _, _| {})
+        + prm::CONTENT_BOTTOM_PAD
+}
+
+#[derive(Clone, Copy, Hash)]
 enum StatsSlot { Metric(usize), Plot, Divider, Heading, MemoryMetric(usize), MemoryMeter(usize), Recording }
 
 fn visit_stats_slots(stats: Option<&StatsView>, m: &CapyMetrics, rect: Rect, mut visit: impl FnMut(Rect, StatsSlot)) -> f32 {
@@ -181,6 +288,7 @@ pub struct BrushSizeGrid {
     columns: usize,
     tile: [f32; 2],
     gap: f32,
+    slider_height: f32,
     top: f32,
     rows: usize,
 }
@@ -206,8 +314,13 @@ impl BrushSizeGrid {
         let gap = TileStyle::Small.gap();
         let columns = ((width + gap) / (tile[0] + gap)).floor().max(1.0) as usize;
         let rows = if presets { SIZE_PRESETS.len().div_ceil(columns) } else { 0 };
-        let top = if slider { sm::SLIDER_HEIGHT + if presets { metrics.spacing.md } else { 0.0 } } else { 0.0 };
-        Self { columns, tile, gap, top, rows }
+        let slider_height = if slider { sm::SLIDER_HEIGHT } else { 0.0 };
+        let top = slider_height + if slider && presets { metrics.spacing.md } else { 0.0 };
+        Self { columns, tile, gap, slider_height, top, rows }
+    }
+
+    pub fn slider_rect(&self, viewport: Rect) -> Option<Rect> {
+        (self.slider_height > 0.0).then(|| Rect::new(viewport.x, viewport.y, viewport.width, self.slider_height))
     }
 
     pub fn height(&self) -> f32 {
@@ -228,91 +341,244 @@ impl BrushSizeGrid {
     }
 }
 
-pub fn palette_slot_at(viewport: Rect, pitch: f32, columns: usize, swatch_count: usize, scroll_y: f32, pos: [f32; 2]) -> usize {
-    let p = pitch.max(1.0);
-    let col = (((pos[0] - viewport.x) / p).floor().max(0.0) as usize).min(columns.saturating_sub(1));
-    let row = ((pos[1] - viewport.y + scroll_y) / p).floor().max(0.0) as usize;
-    (row * columns + col).min(swatch_count)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaletteSwatchGeometry {
+    pub viewport: Rect,
+    pub grid: PaletteGridLayout,
+    pub scroll_id: ctk_scene::ScrollId,
+    pub built_offset: f32,
+    pub swatch_count: usize,
 }
 
-pub fn palette_visible_rows(offset_y: f32, vp_height: f32, pitch: f32, total_rows: usize) -> std::ops::Range<usize> {
-    visible_rows(total_rows, offset_y, vp_height, pitch)
+impl PaletteSwatchGeometry {
+    pub fn sampled(mut self, offsets: &[ctk::ScrollHitOffset]) -> Self {
+        self.built_offset -= offsets.iter().find(|o| o.scroll_id == self.scroll_id).map_or(0., |o| o.delta_y);
+        self
+    }
+    pub fn slot_at(self, pos: [f32; 2]) -> Option<usize> {
+        if !self.viewport.contains(pos) { return None; }
+        let point = [pos[0] - self.viewport.x, pos[1] - self.viewport.y + self.built_offset];
+        Some(self.grid.slot_at(point, self.swatch_count + 1).unwrap_or(self.swatch_count))
+    }
 }
 
 pub struct PalettePanelRects {
-    pub x: f32,
-    pub inner_w: f32,
-    pub hist_y: f32,
-    pub sep1_y: f32,
+    pub history: Rect,
+    pub history_divider: Rect,
     pub scroll_vp: Rect,
-    pub sep2_y: f32,
+    pub scroll_divider: Rect,
     pub sel_r: Rect,
-    pub name_r: Rect,
+    pub info: PaletteInfoRects,
 }
 
 impl PalettePanelRects {
-    pub fn compute(body: Rect, hist_rows: usize, pitch: f32, gap: f32, cell_h: f32, m: &CapyMetrics) -> Self {
+    pub fn grid(body_width: f32, m: &CapyMetrics) -> PaletteGridLayout {
+        PaletteGridLayout::new((body_width - m.spacing.panel_inset * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH).round() as i32)
+    }
+    pub fn measured_height(grid: PaletteGridLayout, count: usize, m: &CapyMetrics) -> (f32, layer_ui::PanelScrollMeasurement) {
+        let pitch = grid.pitch as f32;
+        let fixed = m.spacing.panel_inset * 2.0 + pitch + crate::metrics::palettes::MEASURE_CHROME_EXTRA + PaletteInfoRects::height(m);
+        (fixed + grid.preferred_viewport_height(count) as f32, layer_ui::PanelScrollMeasurement { fixed_height: fixed, unit_height: pitch })
+    }
+    pub fn footer_widths<T, O>(
+        ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, body: Rect,
+        palette: &str, name: &str, detail: &str, state: Interaction,
+    ) -> [f32; 2] {
+        use ctk::style::MenuButtonCatalog;
+        const SELECTOR_MAX_CHARS: usize = 14;
+        let m = &theme.metrics;
+        let style = theme.menu_button_style(CapyMenuButton::PaletteSelector, ctx.tone, state);
+        let sample = Rect::new(0., 0., body.width, m.control_height);
+        let layout = MenuButton::<CapyMenuButton>::layout(sample, false, &style);
+        let prefix = palette.char_indices().nth(SELECTOR_MAX_CHARS).map_or(palette, |(end, _)| &palette[..end]);
+        let overhead = layout.text_rect.x + (sample.max_x() - layout.chevron_rect.x) + style.text_gap;
+        let selector = (ctx.measure_text(prefix, style.text, None).width + overhead).ceil();
+        let info = (ctx.measure_text(name, m.typography.label, None).width + 2. * m.spacing.md)
+            .max(ctx.measure_text(detail, m.typography.caption, None).width + m.spacing.md).ceil();
+        [selector, info]
+    }
+    pub fn compute(body: Rect, hist_rows: usize, grid: PaletteGridLayout, [selector, info]: [f32; 2], m: &CapyMetrics) -> Self {
+        let (pitch, gap, cell_h) = (grid.pitch as f32, PaletteGridLayout::GAP as f32, (grid.pitch - PaletteGridLayout::GAP).max(12) as f32);
         let pad = m.spacing.panel_inset;
         let (x, inner_w) = (body.x + pad, (body.width - pad * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH));
         let hist_y = body.y + pad;
         let sep1_y = hist_y + hist_rows as f32 * pitch - gap + m.spacing.md;
         let scroll_y = sep1_y + pm::SEPARATOR_STEP;
-        let scroll_vp = Rect::new(x, scroll_y, inner_w, (body.max_y() - scroll_y - (m.control_height + m.spacing.xl) - pad).max(cell_h));
+        let scroll_vp = Rect::new(x, scroll_y, inner_w, (body.max_y() - scroll_y - (PaletteInfoRects::height(m) + m.spacing.xl) - pad).max(cell_h));
         let sep2_y = scroll_vp.max_y() + m.spacing.sm;
         let foot_y = sep2_y + m.spacing.pad_compact;
-        let sel_w = (inner_w * crate::metrics::palettes::SELECTOR_WIDTH_RATIO).max(crate::metrics::palettes::SELECTOR_MIN_WIDTH);
-        let sel_r = Rect::new(x, foot_y, sel_w, m.control_height);
-        let info_x = sel_r.max_x() + m.spacing.md;
-        let name_r = Rect::new(info_x, foot_y, (body.max_x() - pad - info_x).max(crate::metrics::palettes::INFO_MIN_WIDTH), m.control_height);
-        Self { x, inner_w, hist_y, sep1_y, scroll_vp, sep2_y, sel_r, name_r }
+        let available = (inner_w - m.spacing.sm).max(0.);
+        let min = crate::metrics::palettes::SELECTOR_MIN_WIDTH.min(available);
+        let max = (available - crate::metrics::palettes::INFO_MIN_WIDTH).max(min);
+        let sel_w = if selector + info <= available { selector } else { available * selector / (selector + info).max(1.) }.clamp(min, max);
+        let sel_r = Rect::new(x, foot_y + m.typography.caption.line_height * 0.5, sel_w, m.control_height);
+        let info_x = sel_r.max_x() + m.spacing.sm;
+        let info = PaletteInfoRects::compute(Rect::new(info_x, foot_y, (body.max_x() - pad - info_x).max(crate::metrics::palettes::INFO_MIN_WIDTH), PaletteInfoRects::height(m)), m);
+        let divider = |y| Rect::new(x, y, inner_w, m.spacing.separator);
+        Self { history: Rect::new(x, hist_y, inner_w, hist_rows as f32 * pitch - gap), history_divider: divider(sep1_y),
+            scroll_vp, scroll_divider: divider(sep2_y), sel_r, info }
     }
 }
 
-pub enum StatsRecord<'a> { Text(&'a str), Drawing, Button }
+#[derive(Clone, Copy)]
+pub enum PaletteCell<'a> {
+    Expand { expanded: bool },
+    History { index: usize, color: layer_core::color::RgbColor },
+    Empty,
+    Saved { palette: u64, value: &'a layer_ui::SavedColor, selected: bool, geometry: PaletteSwatchGeometry },
+    Add { palette: u64 },
+}
+
+impl PaletteCell<'_> {
+    pub fn icon(self) -> Option<&'static str> {
+        match self {
+            Self::Expand { expanded } => Some(if expanded { "pan-up-symbolic" } else { "pan-down-symbolic" }),
+            Self::Add { .. } => Some("layer-plus-symbolic"),
+            _ => None,
+        }
+    }
+    pub fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
+        display: (f32, SdrRendition), state: Interaction,
+    ) {
+        let (color, selected) = match self {
+            Self::Expand { expanded } => return paint_flat_icon_button(ctx, theme, rect, self.icon().unwrap(), theme.metrics.icon.sm, state.with(Interaction::SELECTED, expanded)),
+            Self::Add { .. } => return paint_palette_add_tile(ctx, theme, rect, state),
+            Self::History { color, .. } => (Some(color), false),
+            Self::Saved { value, selected, .. } => (Some(value.color), selected),
+            Self::Empty => (None, false),
+        };
+        paint_palette_swatch_tile(ctx, theme, rect, color.map(crate::theme::linear_srgb_from_rgb_color), display.0, display.1,
+            selected, state.with(Interaction::SELECTED, selected));
+    }
+}
+
+pub struct PalettePanelPaint<'a> {
+    pub rects: PalettePanelRects,
+    pub palette: &'a layer_ui::ColorPalette,
+    pub name: String,
+    pub detail: String,
+    grid: PaletteGridLayout,
+    history: &'a [layer_core::color::RgbColor],
+    expanded: bool,
+    pub selected: Option<u64>,
+}
+
+pub struct PalettePanelPaintSpec<'a> {
+    pub library: &'a layer_ui::ColorLibrary,
+    pub colors: &'a layer_ui::ColorState,
+    pub localizer: &'a Localizer,
+    pub expanded: bool,
+    pub selector_state: Interaction,
+}
+
+impl<'a> PalettePanelPaint<'a> {
+    pub fn compute<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, body: Rect, spec: PalettePanelPaintSpec<'a>) -> Option<Self> {
+        use crate::metrics::palettes::{MIN_BODY_HEIGHT, MIN_BODY_WIDTH};
+        if body.width < MIN_BODY_WIDTH || body.height < MIN_BODY_HEIGHT { return None; }
+        let m = &theme.metrics;
+        let palette = spec.library.active_palette();
+        let (selected, name) = spec.library.selected_color_info(spec.colors.definition(), spec.localizer);
+        let detail = layer_ui::ColorLibrary::color_detail(spec.colors);
+        let grid = PalettePanelRects::grid(body.width, m);
+        let widths = PalettePanelRects::footer_widths(ctx, theme, body, &palette.name, &name, &detail, spec.selector_state);
+        let rects = PalettePanelRects::compute(body, Self::history_rows(spec.expanded), grid, widths, m);
+        Some(Self { rects, palette, name, detail, grid, history: &spec.library.history, expanded: spec.expanded, selected })
+    }
+
+    fn history_rows(expanded: bool) -> usize { if expanded { 4 } else { 1 } }
+    fn cell(&self, area: Rect, index: usize) -> Rect {
+        crate::theme::bounds_to_rect(self.grid.cell(index)).translate(area.x, area.y)
+    }
+    pub fn history_cells(&self) -> impl Iterator<Item = (Rect, PaletteCell<'a>)> + '_ {
+        let cols = self.grid.columns as usize;
+        let expand_index = cols.saturating_sub(1);
+        (0..cols * Self::history_rows(self.expanded)).map(move |slot| {
+            let cell = if slot == expand_index {
+                PaletteCell::Expand { expanded: self.expanded }
+            } else {
+                let index = slot - usize::from(slot > expand_index);
+                self.history.get(index).copied().map_or(PaletteCell::Empty, |color| PaletteCell::History { index, color })
+            };
+            (self.cell(self.rects.history, slot), cell)
+        })
+    }
+    pub fn scroll_height(&self) -> f32 {
+        (self.grid.height_for_rows(self.grid.rows_for_cells(self.palette.swatches.len() + 1)) as f32).max(self.rects.scroll_vp.height)
+    }
+    fn swatch_geometry(&self, scope: ctk::ScrollScope) -> PaletteSwatchGeometry {
+        PaletteSwatchGeometry { viewport: self.rects.scroll_vp, grid: self.grid, scroll_id: scope.scroll_id, built_offset: scope.offset_y, swatch_count: self.palette.swatches.len() }
+    }
+    pub fn saved_cells<'b>(&'b self, scope: ctk::ScrollScope, order: Option<&'b [u64]>) -> impl Iterator<Item = (Rect, PaletteCell<'a>)> + 'b {
+        let geometry = self.swatch_geometry(scope);
+        let swatches = &self.palette.swatches;
+        let count = swatches.len() + 1;
+        let cols = self.grid.columns as usize;
+        let rows = visible_rows(self.grid.rows_for_cells(count), scope.offset_y, self.rects.scroll_vp.height, self.grid.pitch as f32);
+        ((rows.start * cols).min(count)..(rows.end * cols).min(count)).map(move |index| {
+            let cell = if let Some(original) = swatches.get(index) {
+                let value = order.and_then(|order| order.get(index)).and_then(|id| swatches.iter().find(|s| s.id == *id)).unwrap_or(original);
+                PaletteCell::Saved { palette: self.palette.id, value, selected: self.selected == Some(value.id), geometry }
+            } else { PaletteCell::Add { palette: self.palette.id } };
+            (self.cell(self.rects.scroll_vp, index), cell)
+        })
+    }
+}
+
+use super::ElementKind;
 
 pub fn paint_stats_panel<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
-    stats: Option<&StatsView>, loc: &Localizer, mut record: impl FnMut(Rect, StatsRecord<'_>),
+    stats: Option<&StatsView>, loc: &Localizer, parent: accesskit::NodeId, mut record: impl FnMut(ElementKind, Rect, Option<&str>),
 ) {
     let samples = stats.map_or(&[][..], |s| s.samples.as_slice());
     let budget = stats.map_or(STATS_FRAME_BUDGET_MS, |s| if s.budget_ms > 0.0 { s.budget_ms } else { STATS_FRAME_BUDGET_MS });
     let fallback = [("CPU · ms", "—"), ("GPU · ms", "—"), ("FPS", "—")];
     let memory_title = loc.text(MessageId::DIAGNOSTICS_MEMORY_TITLE);
     visit_stats_slots(stats, &theme.metrics, rect, |r, slot| match slot {
-        StatsSlot::Metric(idx) => {
-            let (label, value) = stats.map_or_else(|| fallback[idx], |s| (s.rows[idx].label.as_str(), s.rows[idx].value.as_str()));
-            let text = paint_stats_metric_row(ctx, theme, r, label, value, None, false);
-            record(text, StatsRecord::Text(value));
+        StatsSlot::Metric(idx) | StatsSlot::MemoryMetric(idx) => {
+            let (group, label, value, chip, warning) = if let StatsSlot::MemoryMetric(_) = slot {
+                let row = &stats.unwrap().memory.rows[idx];
+                ("memory", row.label.as_str(), row.value.as_str(), row.chip.as_ref().map(|ch| (ch.label.as_ref(), ch.warning)), row.warning)
+            } else {
+                let (label, value) = stats.map_or_else(|| fallback[idx], |s| (s.rows[idx].label.as_str(), s.rows[idx].value.as_str()));
+                ("metric", label, value, None, false)
+            };
+            let (caption, number) = paint_stats_metric_row(ctx, theme, r, label, value, chip, warning);
+            for (field, painted, text) in [("name", caption, label), ("value", Some(number), value)] {
+                let Some(painted) = painted else { continue };
+                record(ElementKind::TextRun, painted, Some(text));
+                if ctx.declares_a11y() && let Some((world, _)) = ctx.resolve_hit_rect(painted) {
+                    let visible = world.intersect(rect);
+                    if !visible.is_empty() {
+                        let node = ctk::a11y::keyed_node(parent.0, ("stats", slot, field));
+                        ctx.a11y(Some(parent), node, || ctk::a11y::label_node(format!("stats-{group}-{idx}-{field}"), text, visible));
+                    }
+                }
+            }
         }
         StatsSlot::Plot => {
             paint_stats_plot_card(ctx, theme, r, samples, budget);
-            record(r, StatsRecord::Drawing);
+            record(ElementKind::CustomDrawing, r, None);
         }
         StatsSlot::Divider => Separator { class: CapySeparator::Border, rect: r }.paint(ctx, theme),
         StatsSlot::Heading => {
             let title = stats.map(|s| s.memory.title.as_str()).filter(|t| !t.is_empty()).unwrap_or(memory_title.as_ref());
             let chip = stats.and_then(|s| s.memory.chip.as_ref()).map(|ch| (ch.label.as_ref(), ch.warning));
             if let Some(text) = paint_stats_section_header(ctx, theme, r, title, chip) {
-                record(text, StatsRecord::Text(title));
+                record(ElementKind::TextRun, text, Some(title));
             }
-        }
-        StatsSlot::MemoryMetric(idx) => {
-            let row = &stats.unwrap().memory.rows[idx];
-            let chip = row.chip.as_ref().map(|ch| (ch.label.as_ref(), ch.warning));
-            let text = paint_stats_metric_row(ctx, theme, r, &row.label, &row.value, chip, row.warning);
-            record(text, StatsRecord::Text(&row.value));
         }
         StatsSlot::MemoryMeter(idx) => {
             if let Some(meter) = &stats.unwrap().memory.rows[idx].meter {
                 paint_stats_memory_bar(ctx, theme, r, meter);
-                record(r, StatsRecord::Drawing);
+                record(ElementKind::CustomDrawing, r, None);
             }
         }
         StatsSlot::Recording => {
             let label = loc.text(MessageId::NATIVE_COLOR_STROKE_RECORDING);
             let text = crate::components::controls::paint_control_button(ctx, theme, r, label.as_ref(), false, Interaction::DISABLED);
-            record(r, StatsRecord::Button);
-            record(text, StatsRecord::Text(label.as_ref()));
+            record(ElementKind::Button, r, None);
+            record(ElementKind::TextRun, text, Some(label.as_ref()));
         }
     });
 }
@@ -321,17 +587,21 @@ pub fn properties_toggle_rect(right: f32, y: f32, m: &CapyMetrics) -> Rect {
     Rect::new(right - m.prop_toggle_width, y + (m.control_height - m.prop_toggle_height) * 0.5, m.prop_toggle_width, m.prop_toggle_height)
 }
 
+pub fn paint_property_toggle<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, on: bool, state: Interaction) {
+    ToggleSwitch { class: CapyClass, rect, on, state }.paint(ctx, theme);
+}
+
 pub fn properties_swatch_rect(right: f32, y: f32, m: &CapyMetrics) -> Rect {
     Rect::new(right - prm::SWATCH_WIDTH, y + m.spacing.xs, prm::SWATCH_WIDTH, m.control_height - m.spacing.sm)
 }
 
 
 
-pub fn proof_measured_height(inner_width: f32, mode: layer_ui::ProofMode, m: &CapyMetrics) -> f32 {
+pub fn proof_measured_height(inner_width: f32, mode: layer_ui::ProofMode, has_status: bool, m: &CapyMetrics) -> f32 {
     let body_h = match mode {
-        layer_ui::ProofMode::Off => m.typography.label.line_height + m.spacing.md,
+        layer_ui::ProofMode::Off => 0.,
         layer_ui::ProofMode::Sdr => inner_width.clamp(crate::metrics::proof::DIAL_MIN, crate::metrics::proof::DIAL_MAX) + crate::metrics::proof::MEASURE_SLIDERS_EXTRA,
-        layer_ui::ProofMode::Print => m.control_height * 2.0 + m.spacing.lg * 2.0,
+        layer_ui::ProofMode::Print => ProofPrintLayout::height(m, has_status),
     };
     m.spacing.panel_inset * 2.0 + PROOF_SEGMENTED_HEIGHT + m.spacing.sm + body_h
 }
@@ -368,6 +638,102 @@ pub fn paint_color_wheel<T, O>(
     let def = colors.definition();
     let linear = def.linear_in(layer_core::color::RgbSpace::Srgb).unwrap_or(def.rgba);
     paint_color_wheel_markers(ctx, theme, rect, colors, hue, linear, headroom, rendition);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ColorPanelButton {
+    Swatch(layer_ui::ColorSlot),
+    Shape(ColorShape, f32),
+    Swap,
+    Edit,
+    Readout,
+}
+
+#[derive(Clone, Copy)]
+pub struct ColorPanelItem {
+    pub rect: Rect,
+    pub kind: ColorPanelButton,
+}
+impl ColorPanelItem {
+    pub fn key(self) -> u64 {
+        match self.kind {
+            ColorPanelButton::Swatch(slot) => ctk::hash_key((1u8, std::mem::discriminant(&slot))),
+            ColorPanelButton::Shape(shape, _) => ctk::hash_key((2u8, std::mem::discriminant(&shape))),
+            ColorPanelButton::Swap => ctk::hash_key(3u8),
+            ColorPanelButton::Edit => ctk::hash_key((4u8, 0u64)),
+            ColorPanelButton::Readout => ctk::hash_key(5u8),
+        }
+    }
+    pub fn circle(self) -> bool { self.kind != ColorPanelButton::Readout }
+    pub fn enabled(self, colors: &layer_ui::ColorState) -> bool { self.kind != ColorPanelButton::Edit || !colors.transparent() }
+    pub fn label(self, colors: &layer_ui::ColorState, hdr: bool, loc: &Localizer) -> String {
+        use layer_ui::ColorSlot::*;
+        match self.kind {
+            ColorPanelButton::Swatch(slot) => loc.text(match slot {
+                Foreground => MessageId::COMMANDS_FOREGROUND_COLOR, Background => MessageId::COMMANDS_BACKGROUND_COLOR,
+                Transparent => MessageId::COMMANDS_TRANSPARENT_PAINT, Temporary => unreachable!(),
+            }).to_string(),
+            ColorPanelButton::Shape(shape, _) => layer_ui::NativeCaption::ColorShape { shape }.message(loc),
+            ColorPanelButton::Swap => loc.text(MessageId::COMMANDS_SWAP_FOREGROUND_AND_BACKGROUND).to_string(),
+            ColorPanelButton::Edit => loc.text(MessageId::NATIVE_COLOR_EDIT).to_string(),
+            ColorPanelButton::Readout => colors.picker_description_localized(layer_core::color::RgbSpace::Srgb, hdr, loc),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, colors: &layer_ui::ColorState,
+        headroom: f32, rendition: SdrRendition, preview_sdr: bool, state: Interaction) -> Option<String> {
+        use layer_ui::ColorSlot::*;
+        match self.kind {
+            ColorPanelButton::Swatch(slot) => {
+                let lin = crate::theme::linear_srgb_from_rgb_color;
+                let (rgba, halo) = match slot {
+                    Foreground => (Some(lin(colors.foreground)), SWATCH_FG_HALO),
+                    Background => (Some(lin(colors.background)), SWATCH_BG_HALO),
+                    Transparent => (None, SWATCH_BG_HALO), Temporary => unreachable!(),
+                };
+                paint_hdr_swatch_tile(ctx, theme, &HdrSwatchTileSpec::circle(self.rect, rgba, slot == Transparent,
+                    headroom, rendition, halo, colors.slot == slot, state));
+            }
+            ColorPanelButton::Shape(shape, rotation) => paint_color_shape_button(ctx, theme, self.rect, shape, rotation, state),
+            ColorPanelButton::Swap => paint_color_utility_button(ctx, theme, self.rect, "layer-color-swap-symbolic", state),
+            ColorPanelButton::Edit => {
+                paint_color_utility_button(ctx, theme, self.rect, "document-edit-symbolic", state);
+                return Some("document-edit-symbolic".into());
+            }
+            ColorPanelButton::Readout => {
+                let vals = colors.readout_text();
+                paint_color_readout(ctx, theme, self.rect, &vals, colors.readout == layer_ui::ColorReadout::Rgb,
+                    colors.readout_out_of_gamut(layer_core::color::RgbSpace::Srgb, preview_sdr), state);
+                return vals.into_iter().next();
+            }
+        }
+        None
+    }
+}
+
+impl super::panel_layout::ColorPanelStage {
+    pub fn buttons(&self, colors: &layer_ui::ColorState) -> [ColorPanelItem; 8] {
+        use layer_ui::ColorSlot::*;
+        let layout = &self.layout;
+        let item = |r, kind| ColorPanelItem { rect: self.part(r), kind };
+        let fg = item(layout.foreground, ColorPanelButton::Swatch(Foreground));
+        let bg = item(layout.background, ColorPanelButton::Swatch(Background));
+        let [first, second] = if colors.front_swatch() == Background { [fg, bg] } else { [bg, fg] };
+        let shapes = colors.other_shapes();
+        [first, second, item(layout.transparent, ColorPanelButton::Swatch(Transparent)),
+            item(layout.shapes[0], ColorPanelButton::Shape(shapes[0], layout.shape_rotations[0])),
+            item(layout.shapes[1], ColorPanelButton::Shape(shapes[1], layout.shape_rotations[1])),
+            item(layout.swap, ColorPanelButton::Swap), item(layout.edit, ColorPanelButton::Edit),
+            item(layout.readout, ColorPanelButton::Readout)]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_picker<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, body: Rect,
+        colors: &layer_ui::ColorState, headroom: f32, rendition: SdrRendition, ev: f32, range: Option<[f32; 2]>) -> Option<(Rect, String)> {
+        paint_color_wheel(ctx, theme, self.part(self.layout.wheel), colors, headroom, rendition);
+        paint_color_hdr_arc_overlay(ctx, theme, self.rect, body, 0.0, range?, ev,
+            crate::theme::linear_srgb_from_rgb_color(colors.picker_base()), headroom, rendition)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -409,15 +775,11 @@ pub fn paint_proof_mode_segmented<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     rect: Rect,
-    labels: &[&str],
-    selected_idx: usize,
-    states: &[Interaction],
+    choices: &[(layer_ui::ProofMode, std::sync::Arc<str>, Interaction)],
+    selected: layer_ui::ProofMode,
 ) -> Vec<Rect> {
-    let items: Vec<SegmentedItem<'_>> = labels.iter().enumerate().map(|(i, &label)| SegmentedItem {
-        label: Some(label),
-        icon: None,
-        selected: selected_idx == i,
-        state: states.get(i).copied().unwrap_or_default(),
+    let items: Vec<_> = choices.iter().map(|(mode, label, state)| SegmentedItem {
+        label: Some(label), icon: None, selected: *mode == selected, state: *state,
     }).collect();
     let mut rects = vec![Rect::ZERO; items.len()];
     SegmentedControl { class: CapyClass, rect, items: &items }.paint_linked(ctx, theme, false, |i, r, _| {
@@ -427,68 +789,51 @@ pub fn paint_proof_mode_segmented<T, O>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn paint_proof_print_body<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    origin_x: f32,
-    content_y: f32,
-    avail_w: f32,
-    profile_label: &str,
-    profile_value: &str,
-    profile_state: Interaction,
-    gamut_label: &str,
-    gamut_on: bool,
-    gamut_state: Interaction,
-) -> (Rect, Rect) {
-    let (m, c) = (&theme.metrics, &theme.palette);
-    let mut y = content_y + m.spacing.xs;
-    let label_w = (avail_w * 0.36).clamp(44.0, 88.0);
-    let text_off = (m.control_height - m.typography.label.line_height) * 0.5;
-    ctx.declare(Rect::new(origin_x, y + text_off, label_w, m.typography.label.line_height))
-        .text(profile_label, m.typography.body, c.text, TextAlign::Start)
-        .text_truncate(TextTruncate::Ellipsis)
-        .max_lines(Some(1))
-        .finish();
-    let btn_x = origin_x + label_w + m.spacing.sm;
-    let prof_r = Rect::new(btn_x, y, (origin_x + avail_w - btn_x).max(40.0), m.control_height);
-    let disabled = profile_state.contains(Interaction::DISABLED);
-    let fill = if disabled {
-        c.native_control_fill.with_alpha(0.45)
-    } else if profile_state.contains(Interaction::PRESSED) {
-        c.control_active
-    } else if profile_state.contains(Interaction::HOVER) {
-        c.control_hover
-    } else {
-        c.native_control_fill
-    };
-    let ink = if disabled { c.secondary_text.with_alpha(0.45) } else { c.text };
-    ctx.declare(prof_r)
-        .fill(fill)
-        .radius(m.radius.control)
-        .shape(ShapeKind::Squircle)
-        .finish();
-    ctx.declare(Rect::new(prof_r.x + m.spacing.sm, prof_r.y + text_off, (prof_r.width - m.spacing.sm * 2.0).max(0.0), m.typography.label.line_height))
-        .text(profile_value, m.typography.label, ink, TextAlign::Start)
-        .text_truncate(TextTruncate::Ellipsis)
-        .max_lines(Some(1))
-        .finish();
+pub struct ProofPrintLayout {
+    pub rows: [(layer_ui::proof_panel::PrintProofControl, Option<Rect>, Rect); 5],
+    pub status: Option<Rect>,
+    pub content_height: f32,
+}
 
-    y += m.control_height + m.spacing.md;
-    let row_r = Rect::new(origin_x, y, avail_w, m.control_height);
-    let lw = (avail_w - m.prop_toggle_width - m.spacing.sm).max(crate::metrics::proof::MIN_AVAIL_WIDTH);
-    ctx.declare(Rect::new(row_r.x, row_r.y + text_off, lw, m.typography.label.line_height))
-        .text(gamut_label, m.typography.body, c.text, TextAlign::Start)
-        .text_truncate(TextTruncate::Ellipsis)
-        .max_lines(Some(1))
-        .finish();
-    let sw_r = Rect::new(row_r.max_x() - m.prop_toggle_width, row_r.y + (row_r.height - m.prop_toggle_height) * 0.5, m.prop_toggle_width, m.prop_toggle_height);
-    ToggleSwitch { class: CapyClass, rect: sw_r, on: gamut_on, state: gamut_state }.paint(ctx, theme);
-    (prof_r, sw_r)
+impl ProofPrintLayout {
+    pub fn height(m: &CapyMetrics, has_status: bool) -> f32 {
+        use layer_ui::proof_panel::PrintProofControl as C;
+        m.spacing.xs + C::ALL.len() as f32 * (m.control_height + m.spacing.sm)
+            + if has_status { m.typography.label.line_height * 2. + m.spacing.sm } else { 0. }
+    }
+    pub fn compute(content: Rect, m: &CapyMetrics, has_status: bool) -> Self {
+        use layer_ui::proof_panel::PrintProofControl as C;
+        let label_width = (content.width * 0.36).clamp(44., 88.);
+        let rows = std::array::from_fn(|i| {
+            let kind = C::ALL[i];
+            let y = content.y + m.spacing.xs + i as f32 * (m.control_height + m.spacing.sm);
+            let row = Rect::new(content.x, y, content.width, m.control_height);
+            if matches!(kind, C::BlackPointCompensation | C::GamutWarning) { (kind, None, row) }
+            else {
+                let label = place(row, Span::start(0., label_width), Span::Center { size: m.typography.label.line_height });
+                let control = place(row, Span::Fill { before: label_width + m.spacing.sm, after: 0., min: 40. }, Span::FILL);
+                (kind, Some(label), control)
+            }
+        });
+        let status = has_status.then(|| Rect::new(content.x, rows[4].2.max_y() + m.spacing.sm, content.width, m.typography.label.line_height * 2.));
+        Self { rows, status, content_height: Self::height(m, has_status) }
+    }
+}
+
+pub fn paint_proof_status<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, text: &str) {
+    let (style, ink) = super::controls::TextRole::CaptionSecondary.resolve(theme);
+    super::controls::paint_text_styled(ctx, rect, text, style, ink, TextAlign::Start, Some(2));
+}
+
+pub fn paint_panel_checkbox<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, checked: bool, label: &str, state: Interaction) -> Rect {
+    Checkbox { class: CapyCheckbox::Standard, rect, checked, label: Some(label), state }.paint(ctx, theme)
 }
 
 pub struct AdjustmentsLayout<'a> {
-    pub headings: Vec<(f32, &'a str)>,
-    pub item_ys: Vec<f32>,
+    headings: Vec<(f32, &'a str)>,
+    item_ys: Vec<f32>,
+    items: &'a [AdjustmentChoice],
+    stride: f32,
     pub content_height: f32,
 }
 
@@ -506,7 +851,22 @@ impl<'a> AdjustmentsLayout<'a> {
             item_ys.push(cur_y);
             cur_y += stride;
         }
-        Self { headings, item_ys, content_height: cur_y }
+        Self { headings, item_ys, items, stride, content_height: cur_y }
+    }
+
+    fn visible_row(&self, viewport: Rect, offset: f32, y: f32, height: f32) -> Option<(Rect, bool)> {
+        let bottom = offset + viewport.height;
+        (y + height >= offset - self.stride && y <= bottom + self.stride).then(||
+            (place(viewport, Span::FILL, Span::start(y, height)), y + height > offset && y < bottom))
+    }
+
+    pub fn headings(&self, viewport: Rect, offset: f32) -> impl Iterator<Item = (Rect, &'a str)> {
+        self.headings.iter().filter_map(move |&(y, label)| self.visible_row(viewport, offset, y, CATEGORY_HEADING_HEIGHT).map(|(r, _)| (r, label)))
+    }
+
+    pub fn rows(&self, viewport: Rect, offset: f32) -> impl Iterator<Item = (&'a AdjustmentChoice, Rect, bool)> {
+        self.items.iter().zip(&self.item_ys).filter_map(move |(item, &y)|
+            self.visible_row(viewport, offset, y, am::ROW_HEIGHT).map(|(r, visible)| (item, r, visible)))
     }
 }
 
@@ -526,6 +886,24 @@ pub fn paint_hdr_swatch_tile<T, O>(
             .stroke(c.panel_opaque, spec.halo_width, 0.0, StrokeAlign::Outside)
             .finish();
     }
+    paint_swatch_fill(ctx, theme, spec);
+    if spec.shape == ShapeKind::Circle {
+        let highlighted = (spec.selected && spec.selected_outline)
+            || spec.state.contains(Interaction::HOVER)
+            || spec.state.contains(Interaction::PRESSED);
+        let (rim_color, rim_width) = if highlighted { (c.text, 2.0) } else { (c.text.with_alpha(0.25), 1.0) };
+        ctx.declare(spec.rect)
+            .radii(spec.radii)
+            .shape(ShapeKind::Circle)
+            .stroke(rim_color, rim_width, -rim_width, StrokeAlign::Outside)
+            .finish();
+    } else {
+        paint_swatch_outline(ctx, theme, spec.rect, spec.radii, spec.shape, spec.selected && spec.selected_outline, spec.state);
+    }
+}
+
+fn paint_swatch_fill<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, spec: &HdrSwatchTileSpec) {
+    let c = &theme.palette;
     if spec.transparent_checker {
         ctx.declare(spec.rect)
             .fill_style(FillStyle::checker(5.0, c.checker_light.0, c.checker_dark.0))
@@ -557,35 +935,21 @@ pub fn paint_hdr_swatch_tile<T, O>(
             .shape(spec.shape)
             .finish();
     }
-    if spec.shape == ShapeKind::Circle {
-        let highlighted = (spec.selected && spec.selected_outline)
-            || spec.state.contains(Interaction::HOVER)
-            || spec.state.contains(Interaction::PRESSED);
-        let (rim_color, rim_width) = if highlighted { (c.text, 2.0) } else { (c.text.with_alpha(0.25), 1.0) };
-        ctx.declare(spec.rect)
-            .radii(spec.radii)
-            .shape(ShapeKind::Circle)
-            .stroke(rim_color, rim_width, -rim_width, StrokeAlign::Outside)
-            .finish();
-    } else if spec.selected && spec.selected_outline {
-        ctx.declare(spec.rect)
-            .radii(spec.radii)
-            .shape(spec.shape)
-            .stroke(c.accent, 2.0, -2.0, StrokeAlign::Outside)
-            .finish();
-    } else if spec.state.contains(Interaction::PRESSED) {
-        ctx.declare(spec.rect)
-            .radii(spec.radii)
-            .shape(spec.shape)
-            .stroke(c.accent, 2.0, 0.0, StrokeAlign::Inside)
-            .finish();
-    } else if spec.state.contains(Interaction::HOVER) {
-        ctx.declare(spec.rect)
-            .radii(spec.radii)
-            .shape(spec.shape)
-            .stroke(c.text.with_alpha(0.55), 1.5, 0.0, StrokeAlign::Inside)
-            .finish();
-    }
+}
+
+fn paint_swatch_outline<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, radii: Radii,
+    shape: ShapeKind, selected: bool, state: Interaction,
+) {
+    let c = &theme.palette;
+    let (color, width, offset, align) = if selected {
+        (c.accent, 2.0, -2.0, StrokeAlign::Outside)
+    } else if state.contains(Interaction::PRESSED) {
+        (c.accent, 2.0, 0.0, StrokeAlign::Inside)
+    } else if state.contains(Interaction::HOVER) {
+        (c.text.with_alpha(0.55), 1.5, 0.0, StrokeAlign::Inside)
+    } else { return; };
+    ctx.declare(rect).radii(radii).shape(shape).stroke(color, width, offset, align).finish();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -600,30 +964,14 @@ pub fn paint_palette_swatch_tile<T, O>(
     state: Interaction,
 ) {
     if rect.is_empty() { return; }
-    let (c, r) = (&theme.palette, Radii::uniform(theme.metrics.radius.control));
+    let radii = Radii::uniform(theme.metrics.radius.control);
     let inner = rect.inset(Edges::all(PALETTE_TILE_INSET));
     if !inner.is_empty() {
-        if let Some(lin) = linear_rgba {
-            let params = [
-                lin[0], lin[1], lin[2], lin[3], r.0[0], 0.0, headroom, TRANSPARENCY_CHECKER_CELL,
-                rendition.exposure, rendition.headroom, 0.0, 0.0,
-            ];
-            push_color_control(ctx, inner, ColorControlKind::HdrSwatch, params);
-        } else {
-            ctx.declare(inner)
-                .fill(c.text.with_alpha(0.05))
-                .radii(r)
-                .shape(ShapeKind::Squircle)
-                .finish();
-        }
+        let mut spec = HdrSwatchTileSpec::tile(inner, linear_rgba, headroom, rendition, selected, true, state);
+        spec.radii = radii;
+        paint_swatch_fill(ctx, theme, &spec);
     }
-    if selected {
-        ctx.declare(rect).radii(r).shape(ShapeKind::Squircle).stroke(c.accent, 2.0, -2.0, StrokeAlign::Outside).finish();
-    } else if state.contains(Interaction::PRESSED) {
-        ctx.declare(rect).radii(r).shape(ShapeKind::Squircle).stroke(c.accent, 2.0, 0.0, StrokeAlign::Inside).finish();
-    } else if state.contains(Interaction::HOVER) {
-        ctx.declare(rect).radii(r).shape(ShapeKind::Squircle).stroke(c.text.with_alpha(0.55), 1.5, 0.0, StrokeAlign::Inside).finish();
-    }
+    paint_swatch_outline(ctx, theme, rect, radii, ShapeKind::Squircle, selected, state);
 }
 
 pub fn paint_palette_add_tile<T, O>(
@@ -880,6 +1228,124 @@ pub fn paint_hdr_ev_caption<T, O>(
         .finish();
 }
 
+pub use layer_ui::{HistogramMenuKind as ScopeMenuKind, HistogramToggleKind as ScopeToggleKind};
+
+pub struct ScopeMenu<'a> {
+    pub kind: ScopeMenuKind,
+    pub rect: Rect,
+    pub title: std::sync::Arc<str>,
+    pub label: std::sync::Arc<str>,
+    pub choices: &'a [std::sync::Arc<str>],
+    pub selected: u8,
+}
+impl ScopeMenu<'_> {
+    pub fn key(&self, waveform: bool) -> u64 {
+        ctk::hash_key((if self.kind == ScopeMenuKind::Source { "scope-source" } else { "scope-channel" }, waveform))
+    }
+}
+
+pub struct ScopeToggle {
+    pub kind: ScopeToggleKind,
+    pub rect: Rect,
+    pub active: bool,
+    pub label: std::sync::Arc<str>,
+    pub icon: Option<&'static str>,
+}
+
+impl ScopeToggle {
+    pub fn key(&self) -> u64 {
+        match self.kind { ScopeToggleKind::Logarithmic => ctk::hash_key(3u8), ScopeToggleKind::Shadows => ctk::hash_key((4u8, 0usize)), ScopeToggleKind::Highlights => ctk::hash_key((4u8, 1usize)) }
+    }
+    pub fn name(&self) -> &'static str {
+        match self.kind { ScopeToggleKind::Logarithmic => "log", ScopeToggleKind::Shadows => "shadows", ScopeToggleKind::Highlights => "highlights" }
+    }
+}
+
+pub struct ScopePanelRects {
+    pub menus: [Rect; 2],
+    pub chart: Rect,
+    pub logarithmic: Rect,
+    pub status: Rect,
+    pub toggles: [Rect; 2],
+}
+
+impl ScopePanelRects {
+    pub fn measured_height(m: &CapyMetrics) -> f32 {
+        use crate::metrics::histogram::*;
+        m.spacing.panel_inset * 2.0 + m.control_height * 2.0 + CHART_MAX_HEIGHT
+            + m.typography.label.line_height + MEASURE_LOG_ROW_HEIGHT + m.spacing.sm * MEASURE_GAP_COUNT
+    }
+
+    pub fn compute(body: Rect, m: &CapyMetrics) -> Option<Self> {
+        use crate::metrics::histogram::*;
+        if body.width < MIN_BODY_WIDTH || body.height < MIN_BODY_HEIGHT { return None; }
+        let pad = m.spacing.panel_inset;
+        let content = place(body, Span::inset(pad, MIN_CONTENT_WIDTH), Span::FILL);
+        let halves = Grid::new(2, m.control_height).gap(m.spacing.sm, 0.).min_cell(MIN_DROPDOWN_WIDTH);
+        let menus = std::array::from_fn(|i| halves.cell(content.width, i).translate(content.x, body.y + pad));
+        let y = body.y + pad + m.control_height + m.spacing.sm;
+        let footer_need = m.spacing.sm * 2.0 + FOOTER_LOG_RESERVE + m.control_height + pad;
+        let chart = Rect::new(content.x, y, content.width, (body.max_y() - y - footer_need).clamp(CHART_MIN_HEIGHT, CHART_MAX_HEIGHT));
+        let logarithmic = Rect::new(content.x, chart.max_y() + m.spacing.sm, content.width, m.typography.title.line_height);
+        let y = logarithmic.y + LOG_ROW_STEP;
+        let status = Rect::new(content.x, y + m.spacing.md, (content.width - TOGGLE_WIDTH * 2.0 - m.spacing.lg).max(STATUS_MIN_WIDTH), m.typography.label.line_height);
+        let toggles = std::array::from_fn(|i| Rect::new(body.max_x() - pad - TOGGLE_WIDTH * (2 - i) as f32
+            - if i == 0 { m.spacing.xs } else { 0. }, y, TOGGLE_WIDTH, m.control_height));
+        Some(Self { menus, chart, logarithmic, status, toggles })
+    }
+
+    pub fn menu_items<'a>(&self, view: &'a layer_ui::HistogramView, loc: &Localizer) -> [ScopeMenu<'a>; 2] {
+        let menu = |kind, rect, title, fallback, choices: &'a [std::sync::Arc<str>], selected: u8| ScopeMenu {
+            kind, rect, title: loc.text(title), label: choices.get(selected as usize).cloned().unwrap_or_else(|| loc.text(fallback)), choices, selected,
+        };
+        [menu(ScopeMenuKind::Source, self.menus[0], MessageId::TOOLBAR_SOURCE, MessageId::COMMANDS_CANVAS, &view.sources, view.source),
+            menu(ScopeMenuKind::Channel, self.menus[1], MessageId::NATIVE_COLOR_CHANNEL, MessageId::RESOURCES_PARAMETER_CURVES_CURVE_0, &view.channels, view.channel)]
+    }
+
+    pub fn toggle_items(&self, view: &layer_ui::HistogramView, clip: &layer_ui::HistogramView, loc: &Localizer) -> [ScopeToggle; 3] {
+        [ScopeToggle { kind: ScopeToggleKind::Logarithmic, rect: self.logarithmic, active: view.logarithmic,
+            label: view.labels.first().cloned().unwrap_or_else(|| loc.text(MessageId::NATIVE_COLOR_LOG_COUNTS)), icon: None },
+         ScopeToggle { kind: ScopeToggleKind::Shadows, rect: self.toggles[0], active: clip.shadows,
+            label: clip.labels.get(1).cloned().unwrap_or_else(|| loc.text(MessageId::RESOURCES_HISTOGRAM_SHADOWS)), icon: Some("layer-tonal-shadows-symbolic") },
+         ScopeToggle { kind: ScopeToggleKind::Highlights, rect: self.toggles[1], active: clip.highlights,
+            label: clip.labels.get(2).cloned().unwrap_or_else(|| loc.text(MessageId::RESOURCES_HISTOGRAM_HIGHLIGHTS)), icon: Some("layer-tonal-highlights-symbolic") }]
+    }
+
+    pub fn paint_toggle<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, item: &ScopeToggle, state: Interaction) -> Option<Rect> {
+        if let Some(icon) = item.icon {
+            paint_flat_icon_button(ctx, theme, item.rect, icon, theme.metrics.icon.md, state.with(Interaction::SELECTED, item.active));
+            None
+        } else {
+            Some(self.paint_logarithmic(ctx, theme, item.active, &item.label, state))
+        }
+    }
+
+    pub fn paint_logarithmic<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, checked: bool, label: &str, state: Interaction) -> Rect {
+        use crate::metrics::histogram::{LOG_LABEL_MIN_WIDTH, LOG_LABEL_OFFSET};
+        let r = self.logarithmic;
+        let m = &theme.metrics;
+        let checkbox = paint_panel_checkbox(ctx, theme, r, checked, label, state);
+        Rect::new(checkbox.max_x() + m.spacing.md, r.y + m.spacing.xs, (r.width - LOG_LABEL_OFFSET).max(LOG_LABEL_MIN_WIDTH), m.typography.label.line_height)
+    }
+}
+
+fn paint_scope_background<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
+    inset: f32, horizontal: bool,
+) -> Option<Rect> {
+    ctx.declare(rect).fill(theme.palette.surface_subtle)
+        .radius(theme.metrics.radius.sm).shape(ShapeKind::Squircle).finish();
+    let inner = rect.inset(Edges::all(inset));
+    if inner.width < 8.0 || inner.height < 8.0 { return None; }
+    let grid_color = theme.palette.text.with_alpha(0.08);
+    for frac in [0.25_f32, 0.5, 0.75] {
+        let line = if horizontal { Rect::new(inner.x, inner.y + inner.height * frac, inner.width, 1.0) }
+            else { Rect::new(inner.x + inner.width * frac, inner.y, 1.0, inner.height) };
+        ctx.declare(line).fill(grid_color).finish();
+    }
+    Some(inner)
+}
+
 pub fn paint_histogram_chart<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -889,22 +1355,7 @@ pub fn paint_histogram_chart<T, O>(
 ) {
     let c = &theme.palette;
     let m = &theme.metrics;
-    ctx.declare(rect)
-        .fill(c.surface_subtle)
-        .radius(m.radius.sm)
-        .shape(ShapeKind::Squircle)
-        .finish();
-    let inner = rect.inset(Edges::all(4.0));
-    if inner.width < 8.0 || inner.height < 8.0 {
-        return;
-    }
-    let grid_color = c.text.with_alpha(0.08);
-    for frac in [0.25_f32, 0.5, 0.75] {
-        let gx = inner.x + inner.width * frac;
-        ctx.declare(Rect::new(gx, inner.y, 1.0, inner.height))
-            .fill(grid_color)
-            .finish();
-    }
+    let Some(inner) = paint_scope_background(ctx, theme, rect, 4.0, false) else { return; };
     for (ch, bins) in series {
         if bins.is_empty() {
             continue;
@@ -956,22 +1407,7 @@ pub fn paint_waveform_chart<T, O>(
 ) {
     let c = &theme.palette;
     let m = &theme.metrics;
-    ctx.declare(rect)
-        .fill(c.surface_subtle)
-        .radius(m.radius.sm)
-        .shape(ShapeKind::Squircle)
-        .finish();
-    let inner = rect.inset(Edges::all(2.0));
-    if inner.width < 8.0 || inner.height < 8.0 {
-        return;
-    }
-    let grid_color = c.text.with_alpha(0.08);
-    for frac in [0.25_f32, 0.5, 0.75] {
-        let gy = inner.y + inner.height * frac;
-        ctx.declare(Rect::new(inner.x, gy, inner.width, 1.0))
-            .fill(grid_color)
-            .finish();
-    }
+    let Some(inner) = paint_scope_background(ctx, theme, rect, 2.0, true) else { return; };
     if let Some(tex) = texture_id {
         ctx.with_clip(inner, Radii::uniform((m.radius.sm - 1.0).max(0.0)), |ctx| {
             ctx.declare(inner)
@@ -1081,28 +1517,47 @@ pub fn paint_curve_plot<T, O>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavigatorOverviewSpec {
+    pub overview_rect: Rect,
+    pub clip_rect: Rect,
+    pub opacity: f32,
+    pub outline_linear: [f32; 3],
+}
+
+pub struct NavigatorImage {
+    pub geometry: Option<layer_ui::NavigatorGeometry>,
+    pub clip: Rect,
+    pub scale: f32,
+    pub visible: bool,
+}
+
 pub fn paint_navigator_frame<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     rect: Rect,
-    state: Interaction,
-) {
+    state: Interaction, image: NavigatorImage,
+) -> Option<NavigatorOverviewSpec> {
     if state.contains(Interaction::FOCUS_VISIBLE) {
         ctx.declare(rect)
             .radius(theme.metrics.radius.sm)
             .stroke(theme.palette.accent, 1.5, 0.0, StrokeAlign::Inside)
             .finish();
     }
+    let bounds = crate::bounds_to_rect(image.geometry?.image).translate(rect.x, rect.y);
+    let clip_rect = snap_rect_inward(bounds, image.scale).intersect(image.clip);
+    if clip_rect.is_empty() { return None; }
+    ctx.punch_hole(clip_rect);
+    let [r, g, b, _] = theme.palette.text.0;
+    Some(NavigatorOverviewSpec {
+        overview_rect: rect, clip_rect, opacity: if image.visible { 1.0 } else { 0.0 },
+        outline_linear: [r, g, b].map(layer_core::color::srgb_decode),
+    })
 }
 
-pub fn paint_flat_icon_button<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    icon: &str,
-    icon_size: f32,
-    state: Interaction,
-) {
+pub(crate) fn paint_flat_button_background<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, state: Interaction,
+) -> Color {
     let c = &theme.palette;
     let disabled = state.contains(Interaction::DISABLED);
     let selected = state.contains(Interaction::SELECTED);
@@ -1124,13 +1579,24 @@ pub fn paint_flat_icon_button<T, O>(
             .shape(ShapeKind::Squircle)
             .finish();
     }
-    let ink = if disabled {
+    if disabled {
         c.secondary_text.with_alpha(0.42)
     } else if selected {
         c.accent
     } else {
         c.text
-    };
+    }
+}
+
+pub fn paint_flat_icon_button<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    icon: &str,
+    icon_size: f32,
+    state: Interaction,
+) {
+    let ink = paint_flat_button_background(ctx, theme, rect, state);
     ctx.declare(rect)
         .icon_id(IconId::intern(icon), ink, Some(icon_size))
         .finish();
@@ -1265,7 +1731,7 @@ pub fn paint_stats_chip<T, O>(
         .finish();
 }
 
-pub fn paint_stats_metric_row<T, O>(
+fn paint_stats_metric_row<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     rect: Rect,
@@ -1273,10 +1739,10 @@ pub fn paint_stats_metric_row<T, O>(
     value: &str,
     chip: Option<(&str, bool)>,
     warning: bool,
-) -> Rect {
+) -> (Option<Rect>, Rect) {
     let c = &theme.palette;
     let ts = theme.metrics.typography.caption;
-    let val_w = ctx.measure_text(value, ts, Some(rect.width * 0.6)).width.clamp(24.0, rect.width * 0.6);
+    let val_w = ctx.measure_text(value, ts, Some(rect.width * 0.6)).width.max(24.0).min(rect.width * 0.6);
     let val_r = Rect::new(rect.max_x() - val_w, rect.y, val_w, rect.height);
     let val_ink = if warning { c.error } else { c.text };
     ctx.declare(val_r)
@@ -1299,13 +1765,14 @@ pub fn paint_stats_metric_row<T, O>(
         }
     }
     let lw = (right_edge - rect.x).max(0.0);
-    if lw > 4.0 {
-        ctx.declare(Rect::new(rect.x, rect.y, lw, rect.height))
+    let label_rect = (lw > 4.0).then(|| Rect::new(rect.x, rect.y, lw, rect.height));
+    if let Some(bounds) = label_rect {
+        ctx.declare(bounds)
             .text(label, ts, c.secondary_text, TextAlign::Start)
             .text_truncate(TextTruncate::Ellipsis)
             .finish();
     }
-    val_r
+    (label_rect, val_r)
 }
 
 pub fn format_proof_readouts(sdr: SdrRendition) -> [String; 4] {
@@ -1463,11 +1930,9 @@ pub fn paint_adjustment_item_row<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     rect: Rect,
-    icon: &str,
-    label: &str,
+    item: &layer_ui::AdjustmentChoice,
     state: Interaction,
     texture: Option<u64>,
-    animated: bool,
 ) -> (Rect, Rect, Rect) {
     let c = &theme.palette;
     let m = &theme.metrics;
@@ -1506,17 +1971,17 @@ pub fn paint_adjustment_item_row<T, O>(
     let icon_r = Rect::new(rect.x + m.spacing.sm, row_y + (row_h - icon_sz) * 0.5, icon_sz, icon_sz);
     let ink = if selected { c.accent } else { c.text };
     ctx.declare(icon_r)
-        .icon_id(IconId::intern(icon), ink, Some(icon_sz))
+        .icon_id(IconId::intern(&item.icon), ink, Some(icon_sz))
         .finish();
     let tx = icon_r.max_x() + m.spacing.sm;
-    let trailing = if animated { icon_sz + m.spacing.sm } else { 0.0 };
-    if animated {
+    let trailing = if item.animated { icon_sz + m.spacing.sm } else { 0.0 };
+    if item.animated {
         let mark = Rect::new(rect.max_x() - m.spacing.sm - icon_sz, icon_r.y, icon_sz, icon_sz);
         ctx.declare(mark).icon("layer-animation-symbolic", ink, Some(icon_sz)).finish();
     }
     let text_r = Rect::new(tx, row_y, (rect.max_x() - tx - m.spacing.sm - trailing).max(0.0), row_h);
     ctx.declare(text_r)
-        .text(label, m.typography.label, ink, TextAlign::Start)
+        .text(item.label.as_ref(), m.typography.label, ink, TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis)
         .finish();
     (prev_r, icon_r, text_r)
@@ -1561,25 +2026,7 @@ pub fn paint_flat_text_button<T, O>(
     label: &str,
     state: Interaction,
 ) {
-    let c = &theme.palette;
-    let disabled = state.contains(Interaction::DISABLED);
-    let fill = if disabled {
-        Color::TRANSPARENT
-    } else if state.contains(Interaction::PRESSED) {
-        c.text.with_alpha(0.16)
-    } else if state.contains(Interaction::HOVER) {
-        c.control_hover
-    } else {
-        Color::TRANSPARENT
-    };
-    if fill.0[3] > 0.001 {
-        ctx.declare(rect)
-            .fill(fill)
-            .radius(theme.metrics.radius.control)
-            .shape(ShapeKind::Squircle)
-            .finish();
-    }
-    let ink = if disabled { c.secondary_text.with_alpha(0.42) } else { c.text };
+    let ink = paint_flat_button_background(ctx, theme, rect, state.with(Interaction::SELECTED, false));
     ctx.declare(Rect::new(rect.x + 8.0, rect.y, (rect.width - 16.0).max(0.0), rect.height))
         .text(label, theme.metrics.typography.label, ink, TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis)
@@ -1600,62 +2047,29 @@ pub fn paint_category_heading<T, O>(
         .finish();
 }
 
-pub fn paint_palettes_info_row<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    title: &str,
-    detail: Option<&str>,
-    state: Interaction,
-) -> (Option<Rect>, Option<Rect>) {
-    let c = &theme.palette;
-    let fill = if state.contains(Interaction::PRESSED) {
-        c.text.with_alpha(0.12)
-    } else if state.contains(Interaction::HOVER) {
-        c.text.with_alpha(0.06)
-    } else {
-        Color::TRANSPARENT
-    };
-    if fill.0[3] > 0.001 {
-        ctx.declare(rect)
-            .fill(fill)
-            .radius(theme.metrics.radius.sm)
-            .shape(ShapeKind::Squircle)
-            .finish();
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaletteInfoRects {
+    pub name: Rect,
+    pub detail: Rect,
+}
+impl PaletteInfoRects {
+    pub fn height(m: &CapyMetrics) -> f32 { m.control_height + m.typography.caption.line_height }
+    pub fn compute(rect: Rect, m: &CapyMetrics) -> Self {
+        let name = Rect::new(rect.x, rect.y, rect.width, m.control_height);
+        let detail = Rect::new(rect.x, name.max_y(), (rect.width - m.spacing.md).max(0.), m.typography.caption.line_height);
+        Self { name, detail }
     }
-    let ts = theme.metrics.typography.caption;
-    let line_h = ts.line_height.min(rect.height).max(1.0);
-    let text_y = rect.y + (rect.height - line_h) * 0.5;
-    let mut right_edge = rect.max_x() - 2.0;
-    let inner_w = (right_edge - (rect.x + 2.0)).max(0.0);
-    let mut detail_r = None;
-    if let Some(det) = detail.filter(|d| !d.is_empty()) {
-        let measured = ctx.measure_text(det, ts, None).width + 6.0;
-        let dw = measured.min(inner_w * 0.55).max(0.0);
-        if dw > 4.0 {
-            let dr = Rect::new(right_edge - dw, text_y, dw, line_h);
-            ctx.declare(dr)
-                .text(det, ts, c.secondary_text, TextAlign::End)
-                .text_tabular_nums(true)
-                .text_truncate(TextTruncate::Ellipsis)
-                .max_lines(Some(1))
-                .finish();
-            detail_r = Some(dr);
-            right_edge = dr.x - 6.0;
-        }
+    pub fn paint_detail<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, detail: &str) {
+        ctx.declare(self.detail).text(detail, theme.metrics.typography.caption, theme.palette.secondary_text, TextAlign::End)
+            .text_tabular_nums(true).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
     }
-    let lw = (right_edge - (rect.x + 2.0)).max(0.0);
-    let mut name_r = None;
-    if lw > 4.0 {
-        let nr = Rect::new(rect.x + 2.0, text_y, lw, line_h);
-        ctx.declare(nr)
-            .text(title, ts, c.text, TextAlign::Start)
-            .text_truncate(TextTruncate::Ellipsis)
-            .max_lines(Some(1))
-            .finish();
-        name_r = Some(nr);
+    pub fn paint_name<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, title: &str, state: Interaction) {
+        let m = &theme.metrics;
+        let ink = paint_flat_button_background(ctx, theme, self.name, state);
+        let text = place(self.name, Span::inset(m.spacing.md, 0.), Span::FILL);
+        ctx.declare(text).text(title, m.typography.label, ink, TextAlign::End)
+            .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
     }
-    (name_r, detail_r)
 }
 
 #[cfg(test)]
@@ -1667,6 +2081,71 @@ mod tests {
     use layer_ui::parameter_pad::ParameterDialGeometry;
 
     use super::*;
+
+    #[test]
+    fn color_stage_items_keep_overlap_order_stable_keys_and_origin_geometry() {
+        use layer_ui::{ColorAction, ColorSlot, ColorStageContact, ColorWheelPart};
+        let colors = layer_ui::ColorState::default();
+        let stage = super::super::panel_layout::ColorPanelStage::fit(Rect::new(10., 20., 242., 278.), false, &crate::CAPY_METRICS).unwrap();
+        let items = stage.buttons(&colors);
+        assert_eq!(items[0].kind, ColorPanelButton::Swatch(ColorSlot::Background));
+        assert_eq!(items[1].kind, ColorPanelButton::Swatch(ColorSlot::Foreground));
+        assert_eq!(items[1].rect, stage.part(stage.layout.foreground));
+        assert_eq!(items[1].key(), ctk::hash_key((1u8, std::mem::discriminant(&ColorSlot::Foreground))));
+        assert_eq!(items[7].key(), ctk::hash_key(5u8));
+        let drag = ColorStageContact::hit([100., 200.], 240., [10., 10., 200., 200.],
+            ColorShape::Circle, None, false, [210., 310.]).unwrap();
+        assert_eq!(drag.action([230., 350.]), Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point: [120., 140.], size: 200. }));
+    }
+
+    #[test]
+    fn scope_controls_keep_distinct_waveform_log_and_shared_clip_bindings() {
+        use layer_ui::{HistogramAction, HistogramView, Localizer, UiLanguage};
+        let loc = Localizer::shared(UiLanguage::English);
+        let mut view = HistogramView::default(); view.logarithmic = true;
+        let mut clip = HistogramView::default(); clip.shadows = true;
+        let rects = ScopePanelRects::compute(Rect::new(0., 0., 242., 500.), &crate::CAPY_METRICS).unwrap();
+        let [log, shadow, highlight] = rects.toggle_items(&view, &clip, &loc);
+        assert!(log.active && shadow.active && !highlight.active);
+        assert_eq!(log.kind.action(true, false), HistogramAction::WaveformLogarithmic { enabled: false });
+        assert_eq!(log.kind.action(false, false), HistogramAction::Logarithmic { enabled: false });
+        assert_eq!(shadow.kind.action(true, false), HistogramAction::Shadows { enabled: false });
+        assert_eq!(highlight.key(), ctk::hash_key((4u8, 1usize)));
+    }
+
+    #[test]
+    fn properties_measurement_uses_the_same_section_and_row_geometry_as_paint() {
+        let make = |section: Option<&str>, kind, value: layer_core::EffectValue| layer_ui::PropertyControl {
+            curve: None, gradient: None, paper: None, page: None, plot: Vec::new(),
+            key: String::new(), label: String::new(), section: section.map(str::to_owned),
+            section_id: None, kind, default: value.clone(), value, modified: false, color_action: None, disabled: false,
+        };
+        let props = LayerPropertiesView {
+            controls: vec![
+                make(Some("a"), PropertyKind::Toggle, layer_core::EffectValue::Toggle(true)),
+                make(None, PropertyKind::Number { numeric: layer_ui::NumericControl::percent() }, layer_core::EffectValue::Number(0.5)),
+                make(Some("a"), PropertyKind::Curve, layer_core::EffectValue::Curve(Vec::new())),
+                make(Some("b"), PropertyKind::Toggle, layer_core::EffectValue::Toggle(false)),
+            ],
+            ..Default::default()
+        };
+        let m = &crate::CAPY_METRICS;
+        let rect = Rect::new(30., 40., 220., 0.);
+        let mut rows = Vec::new();
+        let mut sections = Vec::new();
+        let extent = visit_property_controls(&props, m, rect, |idx, _, row, section| {
+            rows.push(row);
+            if let Some((_, section)) = section { sections.push((idx, section)); }
+        });
+        assert_eq!(sections.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(), [0, 3]);
+        assert_eq!(rows[0].y, rect.y + prm::SECTION_HEIGHT);
+        assert_eq!(rows[1].y, rows[0].max_y());
+        assert_eq!(rows[2].y, rows[1].max_y());
+        assert_eq!(rows[3].y, rows[2].max_y() + prm::SECTION_HEIGHT);
+        assert_eq!(rows[3].max_y() - rect.y, extent);
+        assert_eq!(properties_content_height(&props, m, 2),
+            prm::TITLE_ROW_HEIGHT + 2. * (m.control_height + m.spacing.md) + extent + prm::CONTENT_BOTTOM_PAD);
+    }
 
     struct TestComp<F>(Option<F>);
     impl<F: FnOnce(&mut PaintCtx<'_, (), u8>, &CapyTheme)> Component for TestComp<F> {
@@ -1843,16 +2322,16 @@ mod tests {
             chart_label: String::new(), chart_after_rows: 2,
         };
         assert!(stats_content_height(Some(&rich), m) > base_stats);
-        for stats in [None, Some(&rich)] {
-            let rect = Rect::new(8.0, 12.0, 220.0, 400.0);
+        for (stats, width) in [(None, 20.0), (None, 220.0), (Some(&rich), 220.0)] {
+            let rect = Rect::new(8.0, 12.0, width, 400.0);
             let loc = Localizer::shared(layer_ui::UiLanguage::English);
             let mut last_button = None;
             let mut text_bounds = Vec::new();
             let cmds = paint_with(|ctx, theme| {
-                paint_stats_panel(ctx, theme, rect, stats, &loc, |bounds, record| match record {
-                    StatsRecord::Button => last_button = Some(bounds),
-                    StatsRecord::Text(value) => text_bounds.push((bounds, value.to_owned())),
-                    StatsRecord::Drawing => {},
+                paint_stats_panel(ctx, theme, rect, stats, &loc, accesskit::NodeId(1), |kind, bounds, label| match (kind, label) {
+                    (ElementKind::Button, _) => last_button = Some(bounds),
+                    (ElementKind::TextRun, Some(value)) => text_bounds.push((bounds, value.to_owned())),
+                    _ => {},
                 });
             });
             assert_eq!(last_button.unwrap().max_y() + m.spacing.md,
@@ -1869,29 +2348,66 @@ mod tests {
     }
 
     #[test]
-    fn palette_visible_rows_exposes_later_rows_when_scrolled_down() {
-        let top = palette_visible_rows(0.0, 160.0, 32.0, 60);
-        assert!(top.contains(&0) && top.contains(&4));
-        let scrolled = palette_visible_rows(1024.0, 160.0, 32.0, 60);
-        assert!(scrolled.contains(&32) && scrolled.contains(&36));
-        assert!(!scrolled.contains(&0));
+    fn palette_visible_cells_use_actual_scroll_scope_and_mounted_swatch_identity() {
+        let mut library = layer_ui::ColorLibrary::canonical();
+        let colors = layer_ui::ColorState::default();
+        let color = colors.definition();
+        library.palettes[0].swatches = (2..242).map(|id| layer_ui::SavedColor { id, name: format!("Swatch {id}"), color }).collect();
+        library.selected = Some(241);
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let _ = paint_with(|ctx, theme| {
+            let plan = PalettePanelPaint::compute(ctx, theme, Rect::new(0., 0., 242., 278.), PalettePanelPaintSpec {
+                library: &library, colors: &colors, localizer: &loc, expanded: false, selector_state: Interaction::default(),
+            }).unwrap();
+            let pool = ctk::StableTransformPool::<u32>::new();
+            let viewport = plan.rects.scroll_vp;
+            let height = plan.scroll_height();
+            for (offset, at_end) in [(0., false), (height - viewport.height, true)] {
+                ctx.with_scroll(&pool, ctk::ScrollSpec { key: 1, viewport, content_height: height, offset_y: offset }, |_, _| (), |ctx, scope| {
+                    let cells = plan.saved_cells(scope, None).collect::<Vec<_>>();
+                    assert!(cells.len() < library.palettes[0].swatches.len());
+                    assert_eq!(cells.iter().any(|(_, cell)| matches!(cell, PaletteCell::Add { .. })), at_end);
+                    let (rect, cell) = cells.iter().find(|(_, cell)| matches!(cell, PaletteCell::Saved { value, .. } if value.id == if at_end {241} else {2})).unwrap();
+                    let PaletteCell::Saved { value, selected, geometry, .. } = cell else { unreachable!() };
+                    assert_eq!(*selected, at_end);
+                    let pos = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5 - scope.offset_y];
+                    assert_eq!(geometry.slot_at(pos), Some((value.id - 2) as usize));
+                    cell.paint(ctx, theme, *rect, (0., Default::default()), Interaction::default());
+                });
+            }
+        });
     }
 
     #[test]
-    fn paint_palettes_info_row_keeps_name_and_detail_disjoint_and_single_line() {
-        let mut rects = (None, None);
-        let cmds = paint_with(|ctx, t| {
-            rects = paint_palettes_info_row(
-                ctx, t, Rect::new(116.0, 200.0, 109.0, 26.0),
-                "Foreground color", Some("#2E2E2E"), Interaction::default(),
-            );
+    fn palette_footer_reserves_the_actual_menu_and_caption_widths() {
+        let _ = paint_with(|ctx, t| {
+            let m = &t.metrics;
+            let body = Rect::new(0., 0., 242., 278.);
+            let grid = PalettePanelRects::grid(body.width, m);
+            let state = Interaction::default();
+            let widths = PalettePanelRects::footer_widths(ctx, t, body, "Ocean Study", "Charcoal", "#2E2E2E", state);
+            let rects = PalettePanelRects::compute(body, 1, grid, widths, m);
+            assert!(rects.sel_r.width >= widths[0] && rects.info.name.width >= widths[1]);
+            let layout = super::super::controls::paint_palette_selector_button(ctx, t, rects.sel_r, "Ocean Study", state);
+            let text_width = ctx.measure_text("Ocean Study", m.typography.caption, None).width;
+            assert!(layout.text_rect.width >= text_width, "mounted menu label must fit: {:?} vs {text_width}", layout.text_rect);
         });
-        let (name_r, detail_r) = (rects.0.expect("name rect"), rects.1.expect("detail rect"));
-        assert!(name_r.max_x() <= detail_r.x);
+    }
+
+    #[test]
+    fn palette_info_uses_native_stacked_name_and_detail_without_width_clipping() {
+        let m = &crate::CAPY_METRICS;
+        let info = PaletteInfoRects::compute(Rect::new(116., 200., 109., PaletteInfoRects::height(m)), m);
+        let cmds = paint_with(|ctx, t| {
+            info.paint_name(ctx, t, "Charcoal", Interaction::default());
+            info.paint_detail(ctx, t, "#2E2E2E");
+        });
+        assert_eq!(info.name.max_y(), info.detail.y);
+        assert!(info.name.width >= info.detail.width);
         let runs: Vec<_> = cmds.iter().filter_map(|c| match c { DrawCmd::TextRun(r) => Some(r), _ => None }).collect();
         assert_eq!(runs.len(), 2);
         assert!(runs.iter().all(|r| r.max_lines == Some(1)));
-        assert!(runs[1].rect.max_x() <= runs[0].rect.x);
+        assert!(runs[0].rect.max_y() <= runs[1].rect.y);
     }
 
     #[test]

@@ -1,19 +1,23 @@
 use accesskit::{NodeId, Role};
-use ctk::{Border, GlassArcSpec, Interaction, PaintCtx, RingArcSpec, Shadow, SurfaceCatalog, hash_key};
+use ctk::{Update, Border, GlassArcSpec, Interaction, PaintCtx, RingArcSpec, Shadow, SurfaceCatalog, hash_key};
 use ctk::a11y::{labeled_button, labeled_node};
 use ctk_scene::{
-    Color, CursorIcon, GlassMode, HitArc, Radii, Rect, ShadowCutout, ShapeKind, StrokeAlign, TextAlign, TransformId,
+    Color, CursorIcon, GlassMode, HitArc, Radii, Rect, ShadowCutout, ShapeKind, StrokeAlign, TextAlign,
 };
-use layer_ui::{Bead, BubbleKind, BubblePresentation, ChooserKind, RING_TRACK};
+use layer_ui::{Bead, BubbleHit, BubbleKind, BubblePresentation, ChooserKind, RING_TRACK};
 use layer_core::color::hdr::SdrRendition;
 use super::charts::{paint_color_wheel, paint_color_marker, paint_hdr_arc_cmd, paint_hdr_zero_tick_segment};
-use super::surface::{GlassState, glass_surface_with_cutout};
+use super::surface::{GlassState, dock_panel_shell};
 
 use crate::theme::{CapySurface, CapyTheme};
 
 pub const BUBBLE_HOMING_ALPHA: f32 = 0.55;
 pub const BUBBLE_HOMING_SCALE: f32 = 0.82;
 pub const BUBBLE_LIFTED_SCALE: f32 = 1.04;
+pub fn bubble_lift_transition() -> ctk::Transition {
+    ctk::Transition::new(ctk::AnimProp::Scale, crate::CAPY_METRICS.motion.ease_out, std::time::Duration::from_millis(120))
+}
+
 pub const BUBBLE_DISABLED_ALPHA: f32 = 0.45;
 const RING_DISABLED_ALPHA: f32 = 0.4;
 const BUBBLE_SHADOW_SPREAD: f32 = 8.0;
@@ -63,7 +67,7 @@ impl BubbleVisualState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BubblePart {
-    Face { id: u32, transform_id: TransformId },
+    Face { id: u32 },
     HistoryHalf { id: u32, index: usize },
     Ring { id: u32, ring_index: usize },
     Bead { id: u32, bead_index: usize },
@@ -76,6 +80,17 @@ impl BubblePart {
         match self {
             Self::Face { id, .. } | Self::HistoryHalf { id, .. } | Self::Ring { id, .. } | Self::Bead { id, .. }
             | Self::Wheel { id } | Self::Intensity { id } | Self::Choose { id, .. } => id,
+        }
+    }
+    pub fn hit(self) -> BubbleHit {
+        match self {
+            Self::Face { .. } => BubbleHit::Face,
+            Self::HistoryHalf { index, .. } => BubbleHit::Half(index),
+            Self::Ring { .. } => BubbleHit::Ring,
+            Self::Bead { .. } => BubbleHit::Bead,
+            Self::Wheel { .. } => BubbleHit::Wheel,
+            Self::Intensity { .. } => BubbleHit::Intensity,
+            Self::Choose { index, .. } => BubbleHit::Item(index),
         }
     }
     pub fn part_key(&self) -> u64 {
@@ -98,7 +113,28 @@ pub struct BubbleA11y {
     pub card: NodeId,
 }
 impl BubbleA11y {
+    pub fn new(parent: NodeId, id: u32, base: u64) -> Self {
+        Self { parent, root: NodeId(base + u64::from(id) * 4), card: NodeId(hash_key(("bubble-card", id))) }
+    }
+    pub fn tap(self, bubble: &BubblePresentation, req: &accesskit::ActionRequest) -> Option<Update<(u32, [f32; 2])>> {
+        if req.action != accesskit::Action::Click { return None; }
+        let sub = req.target_node.0.checked_sub(self.root.0)?;
+        let (enabled, position) = match sub {
+            0 => (bubble.view.enabled, [0., 0.]),
+            1 | 2 => {
+                let idx = (sub - 1) as usize;
+                (bubble.view.buttons.get(idx)?.enabled, bubble.history[idx])
+            }
+            _ => return None,
+        };
+        Some(if enabled { Update::intent((bubble.view.id, position)) } else { Update::consumed() })
+    }
     pub fn half(self, index: usize) -> NodeId { NodeId(self.root.0 + 1 + index as u64) }
+}
+
+pub fn bubble_pose(face: Rect, bubble: Option<&BubblePresentation>) -> ([f32; 2], f32) {
+    let scale = bubble.filter(|b| b.view.card.is_none()).map_or(1.0, |b| face.width / b.view.face[0].max(1.0));
+    ([face.x + face.width * 0.5, face.y + face.height * 0.5], if scale.is_finite() && scale > 0.0 { scale } else { 1.0 })
 }
 
 pub struct BubblePaintResult {
@@ -140,14 +176,14 @@ pub fn paint_bubble<T, O>(
 ) -> BubblePaintResult {
     let mode = glass.mode;
     let id = bubble.view.id;
-    let face = BubblePart::Face { id, transform_id: ctx.transform };
-    let face_cursor = if state.lifted { CursorIcon::Grabbing } else { CursorIcon::Grab };
+    let face = BubblePart::Face { id };
+    let face_cursor = if state.lifted { CursorIcon::Grabbing } else { CursorIcon::Default };
     if let Some(card) = &bubble.view.card {
         let [w, h] = card.size;
         let rect = Rect::new(-w * 0.5, -h * 0.5, w, h);
         let radii = Radii::uniform(theme.metrics.radius.surface);
-        glass_surface_with_cutout(ctx, theme, if state.lifted { CapySurface::PanelElevated } else { CapySurface::Panel }, rect, radii,
-            ShapeKind::Squircle, glass, Some(ShadowCutout { rect, radii, shape: ShapeKind::Squircle }));
+        dock_panel_shell(ctx, theme, if state.lifted { CapySurface::PanelElevated } else { CapySurface::Panel }, (rect, radii),
+            glass, false, Some(ShadowCutout { rect, radii, shape: ShapeKind::Squircle }));
         ctx.shaped_hit(rect, ShapeKind::Squircle, radii, face_cursor, hit(face));
         if let Some(a11y) = a11y {
             ctx.a11y(Some(a11y.parent), a11y.root, || labeled_node(Role::Group, format!("bubble-{id}"), &bubble.view.label, Some(rect)));
@@ -232,7 +268,7 @@ pub fn paint_bubble<T, O>(
             ctx.arc_hit(
                 Rect::new(-outer, -outer, outer * 2.0, outer * 2.0),
                 HitArc { radius: r_scaled, start: band_start_deg.to_radians(), sweep: band_sweep_deg.to_radians(), thickness: band_scaled },
-                CursorIcon::Grab,
+                CursorIcon::Default,
                 hit(BubblePart::Ring { id, ring_index: ring_idx }),
             );
         }
@@ -243,13 +279,14 @@ pub fn paint_bubble<T, O>(
     } else {
         ShapeKind::Circle
     };
-    let face_class = if bubble.view.selected {
+    let face_class = if bubble.view.selected && matches!(bubble.view.kind, BubbleKind::Dial | BubbleKind::Brush | BubbleKind::Medium | BubbleKind::Controls) {
         CapySurface::BubbleFaceSelected
     } else {
         CapySurface::BubbleFace
     };
     let face_style = theme.surface_style(face_class, ctx.tone);
-    let face_tint = mul_alpha(theme.state_tint(face_style.tint, state.face, 0.07, 0.14), alpha);
+    let face_state = if matches!(bubble.view.kind, BubbleKind::Color | BubbleKind::History) { state.face.with(Interaction::HOVER, false).with(Interaction::PRESSED, false) } else { state.face };
+    let face_tint = mul_alpha(theme.state_tint(face_style.tint, face_state, 0.07, 0.14), alpha);
     if let (Some(layout), Some(color)) = (bubble.view.color, &bubble.color) {
         let arc = color.intensity.geometry;
         let angle = arc.end_angle();
@@ -318,7 +355,7 @@ pub fn paint_bubble<T, O>(
                 hr,
                 ShapeKind::Circle,
                 hr_radii,
-                if state.lifted { CursorIcon::Grabbing } else { CursorIcon::Pointer },
+                if state.lifted { CursorIcon::Grabbing } else { CursorIcon::Default },
                 hit(BubblePart::HistoryHalf { id, index: idx }),
             );
             if let Some(a11y) = a11y {
@@ -490,17 +527,15 @@ pub fn paint_bubble<T, O>(
         bounds = bounds.union(pill);
     }
 
-    if let Some(stamp) = bubble.view.stamp {
-        if let Some((texture_id, extent)) = stamp_texture {
-            let [sw, sh] = stamp.size.map(|side| side * extent * scale);
-            let [scx, scy] = sp(stamp.center);
-            let stamp_rect = Rect::new(scx - sw * 0.5, scy - sh * 0.5, sw, sh);
-            let tint = bubble.stamp_color.map_or(c.text.with_alpha(alpha), |v| {
-                Color::rgba(v[0], v[1], v[2], v[3] * alpha)
-            });
-            ctx.declare(stamp_rect).image(texture_id, [0.0, 0.0, 1.0, 1.0], tint).finish();
-            bounds = bounds.union(stamp_rect);
-        }
+    if let (Some(stamp), Some((texture_id, extent))) = (bubble.view.stamp, stamp_texture) {
+        let [sw, sh] = stamp.size.map(|side| side * extent * scale);
+        let [scx, scy] = sp(stamp.center);
+        let stamp_rect = Rect::new(scx - sw * 0.5, scy - sh * 0.5, sw, sh);
+        let tint = bubble.stamp_color.map_or(c.text.with_alpha(alpha), |v| {
+            Color::rgba(v[0], v[1], v[2], v[3] * alpha)
+        });
+        ctx.declare(stamp_rect).image(texture_id, [0.0, 0.0, 1.0, 1.0], tint).finish();
+        bounds = bounds.union(stamp_rect);
     }
     if glass.include_in_backdrops { ctx.push_still_backdrop(face_rect, radii); }
     BubblePaintResult { bounds, face_rect, face_radii: radii }

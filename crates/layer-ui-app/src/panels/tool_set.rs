@@ -1,12 +1,11 @@
 use ctk::{ScrollAreaKey, ScrollView, Update};
 use ctk_scene::Rect;
-use layer_ui::{Panel, PanelScrollMeasurement, ToolSetView, UiSnapshot};
-use layer_ui_kit::metrics::panel::DEFAULT_MEASURE_HEIGHT;
+use layer_ui::{Panel, ToolSetView, UiSnapshot};
 
 use crate::panel_ctx::PanelContentContext;
-use crate::panels::brushes::{ChoiceTear, measure_tool_set, paint_tool_set_presentation};
+use crate::panels::brushes::{ChoiceTear, paint_tool_set_presentation};
 use crate::panels::{
-    AppIntent, PanelEvent, PanelMeasureContext, PanelModule,
+    AppIntent, PanelEvent, PanelModule,
 };
 
 pub struct ToolSetPanel {
@@ -22,8 +21,8 @@ impl ToolSetPanel {
     pub(crate) fn has_extra_interaction(&self) -> bool { self.tear.is_active() }
     pub(crate) fn is_tearing(&self) -> bool { self.tear.is_tearing() }
 
-    fn view<'a>(&self, snap: &'a UiSnapshot) -> &'a ToolSetView {
-        match self.panel {
+    pub(super) fn view(panel: Panel, snap: &UiSnapshot) -> &ToolSetView {
+        match panel {
             Panel::BrushSets => &snap.brush.tool_panels.brush_sets,
             Panel::SculptSets => &snap.brush.tool_panels.sculpt_sets,
             Panel::Tools => &snap.brush.tool_panels.tools,
@@ -34,20 +33,11 @@ impl ToolSetPanel {
 
 impl PanelModule for ToolSetPanel {
 
-    fn measure(&self, ctx: &PanelMeasureContext<'_>) -> (f32, Option<PanelScrollMeasurement>) {
-        let view = self.view(ctx.snapshot);
-        match self.panel {
-            Panel::Tools | Panel::BrushSets | Panel::SculptSets => {
-                measure_tool_set(ctx, &view.presentation(self.panel, false))
-            }
-            _ => (DEFAULT_MEASURE_HEIGHT, None),
-        }
-    }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        let view = self.view(ctx.snapshot);
+        let view = Self::view(self.panel, ctx.snapshot);
         let pres = view.presentation(self.panel, false);
-        paint_tool_set_presentation(ctx, body, self.panel, &pres, view);
+        paint_tool_set_presentation(ctx, body, self.panel, &pres);
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {

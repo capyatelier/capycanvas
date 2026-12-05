@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use crate::motion::DirectScrollTarget;
 use ctk_scene::{
     CursorIcon, HitMask, HitRegionBuilder, HitTestRegions, NodeId, Radii, Rect, ScrollId, ScrollOffset,
     ShapeKind,
@@ -386,6 +388,30 @@ impl<T, O> Default for OwnedHits<T, O> {
 }
 
 impl<T, O> OwnedHits<T, O> {
+    pub fn direct_scroll_targets(
+        &self,
+        scrolls: &HashMap<ScrollAreaKey, ScrollBinding>,
+        mut extract: impl FnMut(&T) -> Option<(ScrollAreaKey, f32)>,
+        mut offset_of: impl FnMut(ScrollAreaKey) -> f32,
+    ) -> Vec<DirectScrollTarget> {
+        self.iter()
+            .filter_map(|(rect, target)| {
+                let (key, max_scroll_y) = extract(target)?;
+                if max_scroll_y <= MIN_SCROLLABLE_EXTENT {
+                    return None;
+                }
+                let binding = scrolls.get(&key)?;
+                Some(DirectScrollTarget {
+                    key,
+                    scroll_id: binding.scroll_id,
+                    viewport_rect: *rect,
+                    offset_y: offset_of(key).clamp(0.0, max_scroll_y),
+                    max_scroll_y,
+                })
+            })
+            .collect()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

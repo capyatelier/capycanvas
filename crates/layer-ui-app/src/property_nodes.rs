@@ -16,7 +16,7 @@ pub enum SliderId {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum PropertyTarget {
+pub(crate) enum PropertyTarget {
     Group(u32),
     CollapsedColumn(u32),
     Drawer(DrawerId),
@@ -25,4 +25,4 @@ pub enum PropertyTarget {
     SliderThumb(MountId, SliderId),
 }
 
-pub type ScenePropertyNodes = TransformRegistry<PropertyTarget, (Panel, SliderId)>;
+pub(crate) type ScenePropertyNodes = TransformRegistry<PropertyTarget, (Panel, SliderId)>;

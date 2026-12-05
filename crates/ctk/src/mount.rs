@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
 use std::hash::Hash;
 
 use crate::tree::{WidgetId, hash_key};
@@ -245,6 +245,42 @@ impl<P> PartTable<P, u64> {
     }
 }
 
+pub struct MountedParts<P>(Arc<HashMap<MountId, Arc<P>>>);
+impl<P> Default for MountedParts<P> { fn default() -> Self { Self(Arc::default()) } }
+impl<P> Clone for MountedParts<P> { fn clone(&self) -> Self { Self(self.0.clone()) } }
+impl<P> MountedParts<P> {
+    pub fn get(&self, mount: &MountId) -> Option<&Arc<P>> { self.0.get(mount) }
+    pub fn values(&self) -> impl Iterator<Item = &Arc<P>> { self.0.values() }
+}
+
+pub struct MountedPartBuilder<P>(RefCell<MountedParts<P>>);
+impl<P> Default for MountedPartBuilder<P> { fn default() -> Self { Self(RefCell::default()) } }
+impl<P: PartialEq> MountedPartBuilder<P> {
+    pub fn snapshot(&self) -> MountedParts<P> { self.0.borrow().clone() }
+    pub fn take_unique(&self, mount: MountId) -> Option<P> {
+        let mut parts = self.0.borrow_mut();
+        let entries = Arc::get_mut(&mut parts.0)?;
+        if Arc::strong_count(entries.get(&mount)?) != 1 { return None; }
+        Arc::try_unwrap(entries.remove(&mount)?).ok()
+    }
+    pub fn take_table<T, K>(&self, mount: MountId, extract: impl FnOnce(P) -> Option<PartTable<T, K>>) -> PartTable<T, K> {
+        let mut table = self.take_unique(mount).and_then(extract).unwrap_or_default();
+        table.clear();
+        table
+    }
+    pub fn publish(&self, mount: MountId, next: P) {
+        let mut parts = self.0.borrow_mut();
+        if parts.get(&mount).is_some_and(|old| old.as_ref() == &next) { return; }
+        Arc::make_mut(&mut parts.0).insert(mount, Arc::new(next));
+    }
+    pub fn retain_live<K: Eq + Hash + Clone>(&self, mounts: &MountRegistry<K>) {
+        let mut parts = self.0.borrow_mut();
+        if parts.0.keys().any(|&mount| !mounts.is_live(mount)) {
+            Arc::make_mut(&mut parts.0).retain(|&mount, _| mounts.is_live(mount));
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MountRegistry<K> {
     live: HashMap<K, MountId>,
@@ -328,6 +364,26 @@ impl<K: Eq + Hash + Clone> MountRegistry<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mounted_parts_preserve_presented_snapshots_and_reclaim_unique_parts() {
+        let mut mounts = MountRegistry::new();
+        let mount = mounts.mount(&"panel");
+        let builder = MountedPartBuilder::default();
+        builder.publish(mount, vec![1]);
+        let present = builder.snapshot();
+        builder.publish(mount, vec![1]);
+        assert!(Arc::ptr_eq(present.get(&mount).unwrap(), builder.snapshot().get(&mount).unwrap()));
+        assert_eq!(builder.take_unique(mount), None);
+        builder.publish(mount, vec![2]);
+        assert_eq!(present.get(&mount).unwrap().as_slice(), &[1]);
+        assert_eq!(builder.take_unique(mount), Some(vec![2]));
+        builder.publish(mount, vec![3]);
+        mounts.unmount(&"panel");
+        builder.retain_live(&mounts);
+        assert!(builder.snapshot().get(&mount).is_none());
+        assert_eq!(present.get(&mount).unwrap().as_slice(), &[1]);
+    }
 
     #[test]
     fn mount_registry_bumps_generation_on_remount_and_rejects_stale_ids() {

@@ -44,6 +44,11 @@ pub struct KeyPress {
     pub modifiers: KeyModifiers,
 }
 
+pub fn activation_key(key: &KeyPress) -> bool {
+    !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
+        && matches!(key.keysym, KEYSYM_RETURN | KEYSYM_KP_ENTER | KEYSYM_SPACE)
+}
+
 pub fn context_menu_key(key: &KeyPress) -> bool {
     !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
         && (key.keysym == KEYSYM_MENU || key.keysym == KEYSYM_F10 && key.modifiers.shift)
@@ -95,6 +100,121 @@ impl InlineEditorGeometry {
         input.add_action(Action::Focus);
         input.add_action(Action::SetValue);
         (input, run)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EditEnd { Continue, Commit, Cancel, Blur }
+
+pub enum TextEditEvent<'a> {
+    Press { rect: Rect, pos: [f32; 2], padding: f32 },
+    Key { key: &'a KeyPress, focused: Option<NodeId> },
+    SetText(&'a str),
+    Ime(&'a ImeEvent),
+    Blur(NodeId),
+}
+
+pub struct TextEditResult {
+    pub end: EditEnd,
+    pub committed_change: Option<String>,
+    pub focus: Option<NodeId>,
+}
+
+pub struct MountedTextEditor {
+    editor: Option<Box<InlineTextEditor>>,
+    node: std::cell::Cell<Option<NodeId>>,
+    rect: std::cell::Cell<Option<Rect>>,
+    scale: f32,
+    revision: u64,
+}
+
+impl Default for MountedTextEditor {
+    fn default() -> Self {
+        Self { editor: None, node: Default::default(), rect: Default::default(), scale: 1., revision: 0 }
+    }
+}
+
+impl MountedTextEditor {
+    pub fn opened(&self) -> bool { self.editor.is_some() }
+    pub fn revision(&self) -> u64 { self.revision }
+    pub fn node(&self) -> Option<NodeId> { self.node.get() }
+    pub fn editor(&self) -> Option<&InlineTextEditor> { self.editor.as_deref() }
+    pub fn active_editor(&self, node: NodeId) -> Option<&InlineTextEditor> {
+        (self.node() == Some(node)).then_some(self.editor()).flatten()
+    }
+    pub fn place(&self, node: NodeId, rect: Option<Rect>) { self.node.set(Some(node)); self.rect.set(rect); }
+    pub fn begin(&mut self, text: &str, font_size: f32, scale: f32, rect: Option<Rect>) -> Option<NodeId> {
+        self.scale = scale;
+        if let Some(rect) = rect { self.rect.set(Some(rect)); }
+        let mut editor = InlineTextEditor::new(text, font_size, scale);
+        if let Some(rect) = self.rect.get() { editor.set_box_rect(rect, scale); }
+        self.editor = Some(Box::new(editor));
+        self.bump();
+        self.node()
+    }
+    pub fn close(&mut self) -> Option<Box<InlineTextEditor>> {
+        let editor = self.editor.take()?;
+        self.bump();
+        Some(editor)
+    }
+    pub fn set_scale(&mut self, scale: f32) {
+        if self.scale != scale { self.scale = scale; self.sync(); }
+    }
+    fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
+    pub fn sync(&mut self) {
+        if let (Some(editor), Some(rect)) = (&mut self.editor, self.rect.get())
+            && (editor.box_rect != rect || (editor.scale - self.scale.max(0.5)).abs() > 1e-3)
+        { editor.set_box_rect(rect, self.scale); }
+    }
+    pub fn ime_state(&mut self) -> Option<ImeCursorState> {
+        self.sync();
+        Some(self.editor.as_mut()?.ime_state())
+    }
+    pub fn handle(&mut self, event: TextEditEvent<'_>, live: bool) -> Option<TextEditResult> {
+        let node = self.node();
+        self.sync();
+        let editor = self.editor.as_mut()?;
+        let (mut focus, mut before) = (None, None);
+        let end = match event {
+            TextEditEvent::Press { rect, pos, padding } => {
+                editor.set_box_rect(rect, self.scale);
+                self.rect.set(Some(rect));
+                editor.move_to_point(pos, padding);
+                focus = node;
+                EditEnd::Continue
+            }
+            TextEditEvent::Key { key, focused } if node == focused && node.is_some()
+                && !matches!(key.keysym, KEYSYM_TAB | KEYSYM_ISO_LEFT_TAB) => {
+                before = live.then(|| editor.committed_text());
+                match editor.handle_key(key) {
+                    InlineEditResult::Continue => EditEnd::Continue,
+                    InlineEditResult::Commit(_) => EditEnd::Commit,
+                    InlineEditResult::Cancel => EditEnd::Cancel,
+                }
+            }
+            TextEditEvent::SetText(text) => {
+                before = live.then(|| editor.committed_text());
+                editor.set_text_and_select_end(text);
+                focus = node;
+                EditEnd::Continue
+            }
+            TextEditEvent::Ime(ime) => {
+                before = live.then(|| editor.committed_text());
+                editor.apply_ime(ime);
+                EditEnd::Continue
+            }
+            TextEditEvent::Blur(lost) if node == Some(lost) => {
+                editor.apply_ime(&ImeEvent::default());
+                EditEnd::Blur
+            }
+            _ => return None,
+        };
+        let committed_change = before.and_then(|before| {
+            let after = editor.committed_text();
+            (before != after).then_some(after)
+        });
+        self.bump();
+        Some(TextEditResult { end, committed_change, focus })
     }
 }
 
@@ -385,6 +505,29 @@ fn floor_char_boundary(s: &str, mut index: usize) -> usize {
 #[cfg(test)]
 mod context_menu_keys {
     use super::*;
+
+    #[test]
+    fn mounted_editor_rejects_unfocused_key_and_keeps_preedit_escape_local() {
+        let mut editor = MountedTextEditor::default();
+        let node = NodeId(7);
+        let rect = Rect::new(12., 16., 160., 28.);
+        let escape = KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() };
+        editor.place(node, Some(rect));
+        assert_eq!(editor.begin("original", 14., 1., None), Some(node));
+        let preedit = ImeEvent { preedit: Some("仮".into()), ..Default::default() };
+        assert!(editor.handle(TextEditEvent::Ime(&preedit), false).is_some());
+        assert!(editor.editor().unwrap().is_composing());
+        assert!(editor.handle(TextEditEvent::Key { key: &escape, focused: Some(NodeId(8)) }, false).is_none());
+        assert!(editor.editor().unwrap().is_composing());
+        assert!(editor.handle(TextEditEvent::Key { key: &escape, focused: Some(node) }, false).unwrap().end == EditEnd::Continue);
+        assert!(!editor.editor().unwrap().is_composing());
+        assert!(editor.handle(TextEditEvent::Key { key: &escape, focused: Some(node) }, false).unwrap().end == EditEnd::Cancel);
+        assert!(editor.handle(TextEditEvent::Blur(NodeId(8)), false).is_none());
+        assert_eq!(editor.handle(TextEditEvent::SetText("changed"), true).unwrap().committed_change.as_deref(), Some("changed"));
+        assert!(editor.handle(TextEditEvent::Blur(node), false).unwrap().end == EditEnd::Blur);
+        assert_eq!(editor.close().unwrap().committed_text(), "changed");
+        assert!(!editor.opened());
+    }
 
     #[test]
     fn context_menu_and_shift_f10_are_distinct_from_other_shortcuts() {

@@ -1260,7 +1260,7 @@ fn cached_shadow_matches_analytical_across_panels_pills_and_rails() {
                 let mask = 1.0 - (0.5 - panel_d).clamp(0.0, 1.0);
                 let z = 2.0 * squircle_sdf_cpu(pt, sb, r_px) / blur_px;
                 let t = 1.0 / (1.0 + 0.2316419 * z.abs());
-                let tail = 0.39894228 * (-0.5 * z * z).exp() * t
+                let tail = 0.398_942_3 * (-0.5 * z * z).exp() * t
                     * (0.31938153 + t * (-0.35656378 + t * (1.7814779 + t * (-1.821256 + 1.3302744 * t))));
                 let falloff = if z < 0.0 { 1.0 - tail } else { tail };
                 let expected = (alpha * falloff * mask * 255.0).round() as i32;

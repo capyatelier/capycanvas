@@ -67,7 +67,7 @@ pub use motion::{
     AnimTarget, Animation, AnimationStepOutcome, CompositorMotionState,
     DirectScrollTarget, ScrollFlingAnim,
 };
-pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountRegistry, PartTable, Target};
+pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountRegistry, MountedPartBuilder, MountedParts, PartTable, Target};
 pub use overlay::{
     MenuKeyOutcome, MenuPopup, ModalDialog, ModalDialogButton,
     ModalKeyAction, PopupA11yIds, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel,
@@ -104,7 +104,7 @@ pub use style::{
     with_shared_measurer,
 };
 pub use text_edit::{
-    ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor,
+    EditEnd, ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor, MountedTextEditor, TextEditEvent, TextEditResult,
     KeyModifiers, KeyPress,
 };
 pub use tree::{
@@ -130,7 +130,7 @@ pub use window_chrome::{
     FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,
     WindowChromeInteraction, WindowChromeState, WindowCommand,
     WindowControlButton, WindowControlLabels, WindowControlLayout, WindowControlMetrics, WindowControlOrder,
-    WindowControls, concentric_window_radii, resolve_window_control_states,
+    WindowControls, concentric_window_radii,
 };
 
 #[cfg(test)]

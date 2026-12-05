@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
 use accesskit::{Node, NodeId};
-use ctk::a11y::{SliderA11ySpec, ak_rect, keyed_node, slider_input_node, slider_node};
+use ctk::a11y::{SliderA11ySpec, keyed_node, value_input_node, slider_node};
 use ctk::{
-    CompactSlider, Interaction, LabeledSlider, LocalHit, MountId, PaintCtx,
-    PartTable, ScrollScope, ScrollSpec, ScrollView, Separator, SliderCatalog,
+    Interaction, LocalHit, MountId, PaintCtx,
+    PartTable, ScrollScope, ScrollSpec, ScrollView,
     Span, StableTransformPool, place,
 };
 use ctk_scene::{CursorIcon, Radii, Rect, ScrollId, TextAlign, TransformId};
@@ -14,15 +14,15 @@ use layer_ui::{
     NumericOperation, Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::controls::{
-    ControlIconButton, TextRole, paint_control_button, paint_control_icon_button,
-    paint_gradient_bar, paint_text,
+    ControlIconButton, PanelSliderDraw, TextRole, paint_control_button, paint_control_icon_button,
+    paint_gradient_bar, paint_separator, paint_text,
 };
-use layer_ui_kit::{CapyClass, CapySeparator, CapySlider, CapyTheme, metrics::slider};
+use layer_ui_kit::{CapyClass, CapySeparator, CapyTheme, components::layer_row::BubbleCardLayout, metrics::slider};
 
 use crate::a11y::{slider_input_node_id, slider_node_id};
 use crate::hit::{ComponentKey, PanelSlot};
 use crate::host::{BuildFrameCtx, HostState};
-use crate::inventory::{ElementKind, PanelInventory};
+use crate::inventory::{ElementKind, PanelInventory, WorkspaceInventory};
 use crate::panels::{AppSliderGroup, PanelPart, PanelPartKey, PanelSharedData, navigator::NavigatorOverviewSpec};
 use crate::retained::CapyPaintCtx;
 use crate::targets::A11yBinding;
@@ -62,21 +62,41 @@ pub struct PanelRenderOutput {
     pub requested_thumbnails: Vec<(u64, u64, bool)>,
     pub requested_brush_swatches: Vec<u32>,
     pub requested_toolbar_stamp: bool,
-    pub toolbar_transient: Option<ctk_scene::NonmodalTransient>,
+    pub(crate) toolbar_transient: Option<ctk_scene::NonmodalTransient>,
     pub requested_filter_previews: Vec<std::sync::Arc<str>>,
     pub waveform_request: Option<layer_ui::snapshot::WaveformRequest>,
     pub navigator_overviews: Vec<NavigatorOverviewSpec>,
+    pub(crate) inventory: Option<PanelInventory>,
+}
+impl PanelRenderOutput {
+    pub(crate) fn merge_from(&mut self, other: &Self, translation: [f32; 2], inventory: Option<&mut WorkspaceInventory>) {
+        let [dx, dy] = translation;
+        if let (Some(workspace), Some(panel)) = (inventory, other.inventory.as_ref()) {
+            workspace.insert(panel.translated(dx, dy));
+        }
+        self.requested_thumbnails.extend_from_slice(&other.requested_thumbnails);
+        self.requested_brush_swatches.extend_from_slice(&other.requested_brush_swatches);
+        self.requested_toolbar_stamp |= other.requested_toolbar_stamp;
+        if let Some(receipt) = other.toolbar_transient { self.toolbar_transient = Some(receipt.translated(dx, dy)); }
+        for id in &other.requested_filter_previews {
+            if !self.requested_filter_previews.contains(id) { self.requested_filter_previews.push(id.clone()); }
+        }
+        if let Some(request) = &other.waveform_request { self.waveform_request = Some(request.clone()); }
+        self.navigator_overviews.extend(other.navigator_overviews.iter().map(|ov| NavigatorOverviewSpec {
+            overview_rect: ov.overview_rect.translate(dx, dy), clip_rect: ov.clip_rect.translate(dx, dy), ..*ov
+        }));
+    }
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_mounted_panel<'a>(
     s: &HostState, f: &BuildFrameCtx<'a>, out: &mut CapyPaintCtx<'_>,
     slot: PanelSlot, panel: Panel, body: Rect, a11y_parent: NodeId,
     snapshot: &'a UiSnapshot, group: Option<(&'a DockLayout, &'a GroupPlacement)>,
-    output: &mut PanelRenderOutput, inventory: Option<&mut PanelInventory>,
+    output: &mut PanelRenderOutput,
 ) {
     let panel_key = ComponentKey::Panel(slot, panel);
     let Some(panel_mount) = out.mount_id(&panel_key) else { return };
-    let mut mounted = s.parts_builder.take_panel(panel_mount);
+    let mut mounted = crate::targets::MountedParts::take_panel(&s.parts_builder, panel_mount);
     {
         let mut pctx = PanelContentContext {
             paint: out.reborrow(), parts: &mut mounted.hits, a11y_bindings: &mut mounted.a11y,
@@ -85,21 +105,23 @@ pub(crate) fn paint_mounted_panel<'a>(
             snapshot, group, theme: &f.theme,
             optimistic_sdr: f.optimistic_sdr, scroll_state: None,
             slider_overrides: None, allocator: &s.allocator, a11y_parent,
-            output, inventory, panel_clip: body, viewport: f.viewport, show_scrollbars: f.show_scrollbars,
+            output, panel_clip: body, viewport: f.viewport, show_scrollbars: f.show_scrollbars,
         };
         let card = match slot {
             PanelSlot::Bubble(id) => snapshot.bubbles.iter().find(|b| b.view.id == id).and_then(|b| b.view.card.as_ref()).map(|card| (id, card)),
             _ => None,
         };
-        let content = if card.is_some() { Rect::new(body.x, body.y, body.width, (body.height - layer_ui::LayerDrawerSizing::FOOTER_HEIGHT).max(0.)) } else { body };
+        let card = card.map(|(id, card)| (id, card, BubbleCardLayout::compute(body, card.full, card.properties,
+            card.full && !card.properties && !snapshot.document.layer_properties.disclosure.summary.is_empty(), &f.theme.metrics)));
+        let content = card.as_ref().map_or(body, |(_, _, layout)| layout.content);
         if group.is_none() || (content.width >= layer_ui_kit::metrics::panel::MIN_BODY_EXTENT
             && content.height >= layer_ui_kit::metrics::panel::MIN_BODY_EXTENT)
         {
             pctx.panel_clip = content;
             s.panels.paint_panel(panel_mount, &mut pctx, content);
-            if let Some((id, card)) = card {
+            if let Some((id, card, layout)) = card {
                 pctx.panel_clip = body;
-                paint_bubble_card_footer(&mut pctx, id, card, Rect::new(body.x, content.max_y(), body.width, body.height - content.height));
+                paint_bubble_card_footer(&mut pctx, id, card, &layout);
             }
         }
     }
@@ -111,52 +133,36 @@ pub(crate) fn paint_mounted_panel<'a>(
     } else {
         out.stamp_owner(panel_key);
     }
-    s.parts_builder.put_panel(panel_mount, panel, mounted);
+    s.parts_builder.publish(panel_mount, crate::targets::MountedParts::Panel(panel, mounted));
 }
 
-fn paint_bubble_card_footer(ctx: &mut PanelContentContext<'_>, id: u32, card: &layer_ui::BubbleCard, footer: Rect) {
+fn paint_bubble_card_footer(ctx: &mut PanelContentContext<'_>, id: u32, card: &layer_ui::BubbleCard, layout: &BubbleCardLayout) {
     use crate::panels::{bind_panel_button, PanelButtonOptions};
     use layer_ui::{BubbleAction, LayerFooterButton};
-    use layer_ui_kit::components::layer_row::paint_layer_footer_button;
+    use layer_ui_kit::components::layer_row::{paint_layer_footer_button, paint_layer_icon, LayerIconTone};
     let (snapshot, theme) = (ctx.snapshot, ctx.theme);
     let m = &theme.metrics;
-    ctx.separator(Rect::new(footer.x, footer.y, footer.width, 1.), CapySeparator::Divider);
-    let footer = Rect::new(footer.x, footer.y + 1., footer.width, (footer.height - 1.).max(0.));
-    let mut disclosure_rect = footer;
-    if !card.full && !card.properties {
-        let add = Rect::new(footer.x, footer.y, footer.height, footer.height);
-        let icon = place(add, Span::Center { size: m.icon.md }, Span::Center { size: m.icon.md });
+    ctx.separator(layout.divider, CapySeparator::Divider);
+    if let Some((add, icon)) = layout.add {
         let action = snapshot.document.layer_tools.footer.iter().find(|slot| slot.button == LayerFooterButton::NewLayer && slot.item.enabled).and_then(|slot| slot.item.action.clone());
         let key = ctk::hash_key(("bubble-new-layer", id));
         let state = ctx.action_state(key, action.is_some());
         paint_layer_footer_button(&mut ctx.paint, ctx.theme, add, icon, "layer-add-layer-symbolic", state);
         let label = snapshot.settings.localization.text(MessageId::COMMAND_ADD_LAYER);
         bind_panel_button(ctx, add, key, action.clone(), &label, PanelButtonOptions { author_id: Some("bubble-new-layer"), enabled: action.is_some(), ..Default::default() });
-        disclosure_rect.x += add.width;
-        disclosure_rect.width -= add.width;
     }
     let props = &snapshot.document.layer_properties;
     let enabled = props.drawer_toggle_enabled(card.properties);
     let label = if card.full { if card.properties { &props.disclosure.return_label } else { &props.disclosure.label } } else { &card.disclosure };
-    let summary = (card.full && !card.properties && !props.disclosure.summary.is_empty()).then_some(props.disclosure.summary.as_str());
     let key = ctk::hash_key(("bubble-layer-properties", id));
     let state = ctx.action_state(key, enabled);
-    let chevron = Rect::new(disclosure_rect.max_x() - m.spacing.panel_inset - m.icon.sm, disclosure_rect.y + (disclosure_rect.height - m.icon.sm) * 0.5, m.icon.sm, m.icon.sm);
-    paint_layer_footer_button(&mut ctx.paint, ctx.theme, disclosure_rect, chevron, "layer-chevron-down-symbolic", state);
-    let mut label_left = disclosure_rect.x + m.spacing.panel_inset;
-    if card.full {
-        let icon = Rect::new(label_left, disclosure_rect.y + (disclosure_rect.height - m.icon.md) * 0.5, m.icon.md, m.icon.md);
-        ctx.paint.declare(icon).icon("layer-properties-symbolic", ctx.theme.palette.text, Some(m.icon.md)).finish();
-        label_left += icon.width + m.spacing.sm;
+    paint_layer_footer_button(&mut ctx.paint, ctx.theme, layout.disclosure, layout.chevron, "layer-chevron-down-symbolic", state);
+    if let Some(icon) = layout.icon {
+        paint_layer_icon(&mut ctx.paint, ctx.theme, icon, "layer-properties-symbolic", m.icon.md, LayerIconTone::Active, Interaction::default());
     }
-    let width = (chevron.x - m.spacing.sm - label_left).max(0.);
-    let align = if card.full { TextAlign::Start } else { TextAlign::End };
-    let label_height = m.typography.body.line_height;
-    let summary_height = summary.map_or(0., |_| m.typography.caption.line_height);
-    let y = disclosure_rect.y + (disclosure_rect.height - label_height - summary_height) * 0.5;
-    ctx.text(Rect::new(label_left, y, width, label_height), label, TextRole::Body, align);
-    if let Some(summary) = summary { ctx.text(Rect::new(label_left, y + label_height, width, summary_height), summary, TextRole::CaptionSecondary, align); }
-    bind_panel_button(ctx, disclosure_rect, key, UiAction::Bubble { action: BubbleAction::Properties { id } }, label,
+    ctx.text(layout.label, label, TextRole::Body, layout.align);
+    if let Some(summary) = layout.summary { ctx.text(summary, &props.disclosure.summary, TextRole::CaptionSecondary, layout.align); }
+    bind_panel_button(ctx, layout.disclosure, key, UiAction::Bubble { action: BubbleAction::Properties { id } }, label,
         PanelButtonOptions { author_id: Some("bubble-layer-properties"), enabled, ..Default::default() });
 }
 
@@ -169,11 +175,11 @@ pub struct PanelContentContext<'a> {
     pub optimistic_sdr: Option<SdrRendition>, pub(crate) scroll_state: Option<&'a ScrollView>,
     pub(crate) slider_overrides: Option<&'a AppSliderGroup>, pub allocator: &'a StableTransformPool<PropertyTarget>,
     pub a11y_parent: NodeId, pub output: &'a mut PanelRenderOutput,
-    pub inventory: Option<&'a mut PanelInventory>, pub(crate) panel_clip: Rect, pub viewport: [f32; 2], pub show_scrollbars: bool,
+    pub(crate) panel_clip: Rect, pub viewport: [f32; 2], pub show_scrollbars: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum MountedFocus { Button, Numeric, NumericText, Text }
+pub(crate) use ctk::paint::MountedFocus;
+use ctk::paint::MountedControlSpec;
 
 pub(crate) fn panel_button_base_node(panel: Panel, key: &PanelPartKey) -> Option<NodeId> {
     let (kind, key) = match *key {
@@ -189,6 +195,8 @@ pub(crate) fn panel_button_base_node(panel: Panel, key: &PanelPartKey) -> Option
 pub(crate) fn scoped_panel_node(primary: bool, mount: MountId, base: NodeId) -> NodeId {
     if primary { base } else { keyed_node(base.0, mount) }
 }
+
+enum NumericNode { Slider { track: Rect }, Readout, Standalone { enabled: bool } }
 
 impl PanelContentContext<'_> {
     pub fn component_key(&self) -> ComponentKey { ComponentKey::Panel(self.slot, self.panel) }
@@ -209,35 +217,31 @@ impl PanelContentContext<'_> {
     pub(crate) fn button_node(&self, key: &PanelPartKey) -> Option<NodeId> {
         panel_button_base_node(self.panel, key).map(|node| self.scoped_node(node))
     }
-    pub(crate) fn register_focus(&mut self, node: NodeId, part_key: u64, focus: MountedFocus) {
-        self.paint.register_focus_owned(ctk::FocusEntry {
-            node, mount: self.panel_mount, part_key, scope: ctk::FocusScopeId::ROOT,
-            takes_text: matches!(focus, MountedFocus::Text | MountedFocus::NumericText),
-            takes_space: matches!(focus, MountedFocus::Text | MountedFocus::Button),
-        }, self.component_key());
+    fn register_focus(&mut self, node: NodeId, hit: LocalHit, focus: MountedFocus) {
+        let owner = self.component_key();
+        focus.register(&mut self.paint, owner, hit, node);
     }
-    pub(crate) fn mount_control(&mut self, rect: Rect, part: PanelPart, node: NodeId,
-        cursor: CursorIcon, focus: MountedFocus, mask: Option<ctk_scene::HitMask>,
+    pub(crate) fn mount_control(&mut self, rect: Rect, part: PanelPart, spec: MountedControlSpec,
+        mask: Option<ctk_scene::HitMask>,
     ) -> Option<(LocalHit, Rect)> {
         self.paint.resolve_hit_rect(rect)?;
-        let circle = matches!(part, PanelPart::CircleAction { .. });
+        use ctk::paint::MountedHitShape;
+        let shape = mask.map(MountedHitShape::Mask).unwrap_or_else(|| if matches!(part, PanelPart::CircleAction { .. }) { MountedHitShape::Circle } else { MountedHitShape::Rect });
         let hit = self.register_part(part);
-        let world = if let Some(mask) = mask { self.paint.masked_hit(rect, mask, cursor, hit) }
-            else if circle { self.paint.circle_hit_cursor(rect, cursor, hit) }
-            else { self.paint.hit_cursor(rect, cursor, hit) }?;
-        if world.intersect(self.visible_clip()).is_empty() { return None; }
-        self.register_focus(node, hit.part_key, focus);
-        Some((hit, world))
+        let (owner, clip) = (self.component_key(), self.visible_clip());
+        ctk::paint::MountedControl { hit, spec, shape }
+            .bind(&mut self.paint, owner, rect, clip).map(|world| (hit, world))
     }
-    pub(crate) fn bind_control(&mut self, rect: Rect, part: PanelPart, node: NodeId,
-        cursor: CursorIcon, focus: MountedFocus, mask: Option<ctk_scene::HitMask>,
+    pub(crate) fn bind_control(&mut self, rect: Rect, part: PanelPart, spec: MountedControlSpec,
+        mask: Option<ctk_scene::HitMask>,
         semantics: impl FnOnce(LocalHit, Rect) -> (A11yBinding, Node),
     ) -> Option<Rect> {
-        let (hit, world) = self.mount_control(rect, part, node, cursor, focus, mask)?;
+        let node = spec.node;
+        let (hit, world) = self.mount_control(rect, part, spec, mask)?;
         if self.declares_a11y() {
             let (binding, declaration) = semantics(hit, world.intersect(self.visible_clip()));
             self.bind_a11y(node, binding);
-            self.declare(None, node, || declaration);
+            self.declare_scrolled(None, node, rect, || declaration);
         }
         Some(world)
     }
@@ -273,7 +277,7 @@ impl PanelContentContext<'_> {
     }
     pub fn record(&mut self, kind: ElementKind, rect: Rect, text: Option<&str>) {
         let clip = self.visible_clip();
-        let Some(inv) = self.inventory.as_deref_mut() else { return };
+        let Some(inv) = self.output.inventory.as_mut() else { return };
         inv.record_visible(kind, rect, text, self.paint.scroll_y(), clip);
     }
     pub fn slider_override(&self, id: &SliderId) -> Option<f32> {
@@ -292,13 +296,10 @@ impl PanelContentContext<'_> {
     ) {
         let Some(rect) = hit_rect.filter(|_| self.paint.interactive) else { return };
         let (sy, scroll_id) = (self.paint.scroll_y(), self.paint.active_scroll().map(|s| s.scroll_id));
-        let (sr, st) = (rect.translate(0.0, -sy), track.translate(0.0, -sy));
-        let s_readout = readout_rect.map(|r| r.translate(0.0, -sy));
         let a11y_track = match id {
-            SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_) => sr,
-            _ => st,
+            SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_) => rect,
+            _ => track,
         };
-        self.declare_slider(&id, sr, a11y_track, s_readout, numeric, value);
         let node = self.scoped_node(slider_node_id(self.panel, &id));
         let cursor = match id {
             SliderId::ToolSetting(_) | SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_) => CursorIcon::Default,
@@ -306,60 +307,43 @@ impl PanelContentContext<'_> {
             _ => CursorIcon::EwResize,
         };
         let part = PanelPart::Slider {
-            id, tx, track_offset: st.translate(-sr.x, -sr.y), vertical, numeric: numeric.clone(), value,
+            id: id.clone(), tx, track_offset: track.translate(-rect.x, -rect.y), vertical, numeric: numeric.clone(), value,
         };
-        if matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_)) {
-            self.register_focus(node, part.part_key(), MountedFocus::Numeric);
+        let hit = self.register_part(part);
+        if let Some(bounds) = readout_rect && self.declares_a11y() {
+            let input = self.scoped_node(slider_input_node_id(self.panel, &id));
+            self.declare_numeric(input, &id, numeric, value, bounds, NumericNode::Readout, Some((hit, 0)));
         }
-        self.push_part_raw_cursor(sr, cursor, scroll_id, part);
+        self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Slider { track: a11y_track }, Some((hit, 0)));
+        if matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_)) {
+            self.register_focus(node, hit, MountedFocus::Numeric);
+        }
+        self.paint.hit_raw_cursor(rect.translate(0.0, -sy), scroll_id, cursor, hit);
     }
-    pub fn bind_numeric_readout(&mut self, node: NodeId, part: PanelPart, rect: Rect, editing: bool) {
-        self.register_focus(node, part.part_key(), if editing { MountedFocus::NumericText } else { MountedFocus::Numeric });
-        self.push_part_cursor(rect, if editing { CursorIcon::Text } else { CursorIcon::NsResize }, part);
+    pub fn bind_numeric_readout(&mut self, node: NodeId, part: PanelPart, rect: Rect, editing: bool) -> LocalHit {
+        let hit = self.register_part(part);
+        self.register_focus(node, hit, if editing { MountedFocus::NumericText } else { MountedFocus::Numeric });
+        self.paint.hit_cursor(rect, if editing { CursorIcon::Text } else { CursorIcon::NsResize }, hit);
+        hit
     }
     pub(crate) fn bind_standalone_numeric(&mut self, id: SliderId, rect: Rect, numeric: &NumericControl, value: f32, enabled: bool, editing: bool) {
         let node = self.scoped_node(slider_input_node_id(self.panel, &id));
         let Some((world, _)) = self.paint.resolve_hit_rect(rect) else { return };
-        let world = world.intersect(self.visible_clip());
-        if world.is_empty() { return; }
-        if enabled {
-            self.bind_numeric_readout(node, PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value }, rect, editing);
-            self.bind_a11y(node, A11yBinding::SliderInput { id: id.clone(), numeric: numeric.clone(), value });
-        }
-        if self.declares_a11y() {
-            let (_, aid) = slider_author_ids(&id);
-            let label = slider_label(&id, self.snapshot);
-            let formatted = resolve_slider_fill_and_text(numeric, value).1;
-            self.declare(None, node, || {
-                let mut n = ctk::a11y::labeled_node(accesskit::Role::TextInput, aid.unwrap_or_default(), &label, Some(world));
-                n.set_value(formatted);
-                if enabled { n.add_action(accesskit::Action::SetValue); n.add_action(accesskit::Action::Focus); } else { n.set_disabled(); }
-                n
-            });
-        }
+        if world.intersect(self.visible_clip()).is_empty() { return; }
+        let binding = enabled.then(|| (self.bind_numeric_readout(node, PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value }, rect, editing), 0));
+        self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Standalone { enabled }, binding);
     }
-    pub fn bind_range_handles(
-        &mut self, part: &PanelPart, ids: &[SliderId; 2], numerics: &[NumericControl; 2],
-        values: [f32; 2], layout: ctk::RangeSliderLayout,
-    ) {
-        for (i, handle) in [layout.low_handle, layout.high_handle].into_iter().enumerate() {
+    pub fn bind_range_handles(&mut self, part: PanelPart, layout: layer_ui_kit::components::number_row::RangeSliderRowLayout) {
+        let PanelPart::NumericRange { ids, numerics, values, vertical } = &part else { return };
+        let hit = self.register_part(part.clone());
+        for (i, handle) in [layout.slider.low_handle, layout.slider.high_handle].into_iter().enumerate() {
             let id = &ids[i];
             let node = self.scoped_node(slider_input_node_id(self.panel, id));
-            self.register_focus(node, part.part_key(), MountedFocus::Numeric);
-            if self.declares_a11y() {
-                let numeric = &numerics[i];
-                let value = values[i];
-                let label = slider_label(id, self.snapshot);
-                let aid = slider_author_ids(id).0;
-                let dy = -self.paint.scroll_y();
-                self.bind_a11y(node, A11yBinding::Slider { id: id.clone(), numeric: numeric.clone(), value });
-                self.declare(None, node, || slider_node(&SliderA11ySpec {
-                    author_id: &aid, label: &label, hit_rect: handle.translate(0.0, dy),
-                    track: Rect::ZERO,
-                    value: f64::from(value), min: numeric.min, max: numeric.max, step: numeric.step,
-                }));
-            }
+            self.register_focus(node, hit, MountedFocus::Numeric);
+            self.declare_numeric(node, id, &numerics[i], values[i], handle, NumericNode::Slider { track: Rect::ZERO }, Some((hit, i as u8)));
         }
+        let cursor = if *vertical { CursorIcon::NsResize } else { CursorIcon::EwResize };
+        self.paint.hit_cursor(layout.slider_rect, cursor, hit);
     }
     pub fn push_action_hit(&mut self, rect: Rect, key: u64, action: UiAction) -> Option<Rect> {
         self.push_part_cursor(rect, CursorIcon::Pointer, PanelPart::Action { key, action })
@@ -377,34 +361,30 @@ impl PanelContentContext<'_> {
     pub fn declare(&mut self, parent: Option<NodeId>, id: NodeId, node: impl FnOnce() -> Node) {
         self.paint.a11y_owned(Some(parent.unwrap_or(self.a11y_parent)), id, self.component_key(), node);
     }
-    fn declare_slider(
-        &mut self, id: &SliderId, hit_rect: Rect, track: Rect, readout_rect: Option<Rect>,
-        numeric: &NumericControl, value: f32,
-    ) {
+    pub fn declare_scrolled(&mut self, parent: Option<NodeId>, id: NodeId, rect: Rect, node: impl FnOnce() -> Node) {
+        let (owner, clip) = (self.component_key(), self.visible_clip());
+        self.paint.a11y_owned_scrolled(Some(parent.unwrap_or(self.a11y_parent)), id, owner, rect, clip, node);
+    }
+    fn declare_numeric(&mut self, node: NodeId, id: &SliderId, numeric: &NumericControl, value: f32, bounds: Rect, kind: NumericNode, target: Option<(LocalHit, u8)>) {
         if !self.declares_a11y() { return; }
-        let (slider_aid, input_aid) = slider_author_ids(id);
-        let slider_id = self.scoped_node(slider_node_id(self.panel, id));
-        self.bind_a11y(slider_id, A11yBinding::Slider { id: id.clone(), numeric: numeric.clone(), value });
-        if input_aid.is_some() {
-            let input_id = self.scoped_node(slider_input_node_id(self.panel, id));
-            self.bind_a11y(input_id, A11yBinding::SliderInput { id: id.clone(), numeric: numeric.clone(), value });
-        }
-        let label = slider_label(id, self.snapshot);
-        if let Some(aid) = input_aid {
-            let formatted = resolve_slider_fill_and_text(numeric, value).1;
-            let input_id = self.scoped_node(slider_input_node_id(self.panel, id));
-            self.declare(None, input_id, || {
-                let mut node = slider_input_node(aid, &label, formatted, readout_rect.unwrap_or(hit_rect));
-                if let Some(r) = readout_rect {
-                    node.set_bounds(ak_rect(r));
-                }
-                node
-            });
-        }
-        self.declare(None, slider_id, || slider_node(&SliderA11ySpec {
-            author_id: &slider_aid, label: &label, hit_rect, track,
-            value: f64::from(value), min: numeric.min, max: numeric.max, step: numeric.step,
-        }));
+        let (author, label, editable) = slider_presentation(id, self.snapshot);
+        let enabled = !matches!(kind, NumericNode::Standalone { enabled: false });
+        let input = !matches!(kind, NumericNode::Slider { .. });
+        let declaration = match kind {
+            NumericNode::Slider { track } => slider_node(&SliderA11ySpec { author_id: &format!("{author}-slider"), label: &label, hit_rect: bounds, track,
+                value: f64::from(value), min: numeric.min, max: numeric.max, step: numeric.step }),
+            NumericNode::Readout | NumericNode::Standalone { .. } => {
+                if matches!(kind, NumericNode::Readout) && !editable { return; }
+                let label = if matches!(kind, NumericNode::Readout) {
+                    layer_ui::NumericLabels::new(&label, &self.snapshot.settings.localization).edit
+                } else { label };
+                value_input_node(if editable { author } else { String::new() }, label, resolve_slider_fill_and_text(numeric, value).1, bounds, enabled)
+            }
+        };
+        if let Some((hit, index)) = target { self.bind_a11y(node, A11yBinding::Numeric { hit, index, input }); }
+        let bounds = declaration.bounds().map(|b| Rect::new(b.x0 as f32, b.y0 as f32, b.width() as f32, b.height() as f32));
+        if let Some(bounds) = bounds { self.declare_scrolled(None, node, bounds, || declaration); }
+        else { self.declare(None, node, || declaration); }
     }
     pub fn visible_clip(&self) -> Rect {
         self.paint.active_scroll().map_or(self.panel_clip, |scroll| scroll.viewport)
@@ -427,10 +407,7 @@ impl PanelContentContext<'_> {
                 key, track: viewport, content_height,
             };
             let state = self.interaction_for(&bar, None);
-            if let Some(t) = self.paint.end_scroll_with_bar(
-                guard, viewport, content_height, CapyClass, state, self.theme,
-            ) {
-                let band = Rect::new(t.x, viewport.y, (viewport.max_x() - t.x).max(t.width), viewport.height);
+            if let Some(band) = self.paint.end_scroll_with_bar(guard, viewport, content_height, CapyClass, state, self.theme) {
                 self.push_part_cursor(band, CursorIcon::Pointer, bar);
             }
         } else {
@@ -443,7 +420,7 @@ impl PanelContentContext<'_> {
         self.record(ElementKind::TextRun, rect, Some(text));
     }
     pub fn separator(&mut self, rect: Rect, class: CapySeparator) {
-        Separator { class, rect }.paint(&mut self.paint, self.theme);
+        paint_separator(&mut self.paint, self.theme, rect, class);
     }
     pub fn control_button(&mut self, rect: Rect, label: &str, caption_size: bool, state: Interaction) {
         let text_rect = paint_control_button(&mut self.paint, self.theme, rect, label, caption_size, state);
@@ -476,35 +453,22 @@ impl PanelContentContext<'_> {
         &mut self, id: SliderId, label: &str, numeric: &NumericControl, base_value: f32, rect: Rect, enabled: bool,
     ) {
         if rect.width < slider::LABELED_MIN_WIDTH || rect.height < slider::LABELED_MIN_HEIGHT { return; }
-        let (value, fill, readout, state) = self.slider_eval(&id, numeric, base_value);
-        let state = state.with(Interaction::DISABLED, !enabled);
-        let layout = LabeledSlider::<CapySlider>::layout(
-            rect, &self.theme.slider_style(CapySlider::Labeled, self.paint.tone, state),
-        );
-        let thumb_tx = self.slider_thumb(&id, layout.track_rect, false, fill);
-        LabeledSlider {
-            class: CapySlider::Labeled, label, readout: readout.as_str(),
-            fill, rect, thumb_transform: thumb_tx, state,
-        }.paint(&mut self.paint, self.theme);
-        self.record(ElementKind::Slider, rect, Some(label));
-        self.record(ElementKind::TextRun, layout.label_rect, Some(label));
-        self.record(ElementKind::TextRun, layout.readout_rect, Some(readout.as_str()));
-        self.bind_slider(id, thumb_tx, layout.track_rect, false, enabled.then_some(rect), Some(layout.readout_rect), numeric, value);
+        self.paint_numeric_slider(id, Some(label), numeric, base_value, rect, enabled);
     }
     pub fn compact_opacity_slider(
         &mut self, id: SliderId, numeric: &NumericControl, base_value: f32, rect: Rect, enabled: bool,
     ) {
         if rect.width < slider::COMPACT_MIN_WIDTH || rect.height < slider::COMPACT_MIN_HEIGHT { return; }
-        let (value, fill, readout, live) = self.slider_eval(&id, numeric, base_value);
-        let readout_text = format!("{readout}%");
-        let thumb_tx = self.slider_thumb(&id, rect, false, fill);
-        let text_r = CompactSlider {
-            class: CapySlider::Compact, readout: readout_text.as_str(), fill, rect,
-            thumb_transform: thumb_tx, state: live.with(Interaction::DISABLED, !enabled),
-        }.paint(&mut self.paint, self.theme);
-        self.record(ElementKind::Slider, rect, Some(readout_text.as_str()));
-        self.record(ElementKind::TextRun, text_r, Some(readout_text.as_str()));
-        self.bind_slider(id, thumb_tx, rect, false, enabled.then_some(rect), None, numeric, value);
+        self.paint_numeric_slider(id, None, numeric, base_value, rect, enabled);
+    }
+    fn paint_numeric_slider(&mut self, id: SliderId, label: Option<&str>, numeric: &NumericControl, base_value: f32, rect: Rect, enabled: bool) {
+        let (value, fill, mut readout, state) = self.slider_eval(&id, numeric, base_value);
+        if label.is_none() { readout.push('%'); }
+        let (sy, clip) = (self.paint.scroll_y(), self.visible_clip());
+        let record = PanelInventory::recorder(self.output.inventory.as_mut(), sy, clip);
+        let layout = PanelSliderDraw { label, readout: &readout, fill, rect, state: state.with(Interaction::DISABLED, !enabled) }
+            .paint(&mut self.paint, self.theme, self.allocator, PropertyTarget::SliderThumb(self.panel_mount, id.clone()), record);
+        self.bind_slider(id, layout.thumb, layout.track, false, enabled.then_some(rect), Some(layout.readout), numeric, value);
     }
 }
 
@@ -520,37 +484,20 @@ pub fn resolve_slider_fill_and_text(numeric: &NumericControl, value: f32) -> (f3
     }
 }
 
-pub fn resolve_slider_position(numeric: &NumericControl, current: f32, position: f32) -> f32 {
-    let op = NumericOperation::Position { position: f64::from(position.clamp(0.0, 1.0)) };
-    numeric.resolve(f64::from(current), op).map_or(current, |r| r.value as f32)
-}
-
-fn slider_author_ids(id: &SliderId) -> (String, Option<String>) {
+fn slider_presentation(id: &SliderId, snap: &UiSnapshot) -> (String, String, bool) {
+    let text = |key| snap.settings.localization.text(key).to_string();
     match id {
-        SliderId::ToolSetting(n) => (format!("tool-setting-{n}-slider"), Some(format!("tool-setting-{n}"))),
-        SliderId::LayerOpacity(_) => ("layer-opacity-slider".to_owned(), Some("layer-opacity".to_owned())),
-        SliderId::ToolbarSize(t) => (format!("toolbar-size-{t}-slider"), None),
-        SliderId::ToolbarStrength(t) => (format!("toolbar-strength-{t}-slider"), None),
-        SliderId::LayerProperty { key, .. } => (format!("layer-property-{key}-slider"), None),
+        SliderId::ToolSetting(name) => (format!("tool-setting-{name}"), snap.brush.tool_settings.iter().find(|setting| setting.id == *name)
+            .map_or_else(|| (*name).to_owned(), |setting| setting.label.to_string()), true),
+        SliderId::LayerOpacity(_) => ("layer-opacity".into(), text(MessageId::RESOURCES_OPACITY), true),
+        SliderId::ToolbarSize(tool) => (format!("toolbar-size-{tool}"), text(MessageId::WORKSPACE_CONTROL_BRUSH_SIZE), false),
+        SliderId::ToolbarStrength(tool) => (format!("toolbar-strength-{tool}"), text(MessageId::WORKSPACE_CONTROL_BRUSH_OPACITY), false),
+        SliderId::LayerProperty { key, .. } => (format!("layer-property-{key}"), snap.document.layer_properties.controls.iter()
+            .find(|control| control.key == *key).map_or_else(|| key.clone(), |control| control.label.clone()), false),
         SliderId::GradientPosition { target, .. } => {
-            let base = match target { layer_ui::GradientDestination::Tool { .. } => "gradient".to_owned(), layer_ui::GradientDestination::Effect { key, .. } => format!("gradient-{key}") };
-            (format!("{base}-position-slider"), Some(format!("{base}-position")))
+            let prefix = match target { layer_ui::GradientDestination::Tool { .. } => "gradient".into(), layer_ui::GradientDestination::Effect { key, .. } => format!("gradient-{key}") };
+            (format!("{prefix}-position"), text(MessageId::TOOL_CONTROL_GROUP_POSITION), true)
         }
-        SliderId::ProofNumber(k) => (format!("proof-{k}-slider"), None),
-    }
-}
-
-fn slider_label(id: &SliderId, snap: &UiSnapshot) -> String {
-    let loc = &snap.settings.localization;
-    match id {
-        SliderId::ToolbarSize(_) => loc.text(MessageId::WORKSPACE_CONTROL_BRUSH_SIZE).to_string(),
-        SliderId::ToolbarStrength(_) => loc.text(MessageId::WORKSPACE_CONTROL_BRUSH_OPACITY).to_string(),
-        SliderId::ToolSetting(name) => snap.brush.tool_settings.iter().find(|ts| ts.id == *name)
-            .map_or_else(|| (*name).to_owned(), |ts| ts.label.to_string()),
-        SliderId::LayerOpacity(_) => loc.text(MessageId::RESOURCES_OPACITY).to_string(),
-        SliderId::LayerProperty { key, .. } => snap.document.layer_properties.controls.iter()
-            .find(|c| c.key == *key).map_or_else(|| key.clone(), |c| c.label.clone()),
-        SliderId::GradientPosition { .. } => loc.text(MessageId::TOOL_CONTROL_GROUP_POSITION).to_string(),
-        SliderId::ProofNumber(key) => (*key).to_owned(),
+        SliderId::ProofNumber(key) => (format!("proof-{key}"), layer_ui::proof_panel::number_label(key).map_or_else(|| (*key).to_owned(), text), false),
     }
 }

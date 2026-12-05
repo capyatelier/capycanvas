@@ -2,11 +2,11 @@ use accesskit::{Action, ActionData, ActionRequest};
 use ctk::a11y::SliderAction;
 use ctk::Update;
 use layer_ui::{
-    ContactPhase, CustomizationAction, LayerAction, NumericOperation, Panel, UiAction,
+    CustomizationAction, LayerAction, NumericOperation, Panel, UiAction,
 };
 
 use crate::{
-    SliderId, hit::PanelSlot, workspace::WorkspacePart,
+    hit::PanelSlot, workspace::WorkspacePart,
     host::{CapyEventCtx, HostState},
     panels::AppIntent, popup::active_document_id_str, targets::{A11yBinding, LayerA11yKind},
 };
@@ -49,7 +49,7 @@ fn action_dock_tab(group: u32, idx: usize, panel: Panel, ctx: &mut CapyEventCtx<
         _ => return None,
     };
     let layout = ctx.layout_arc();
-    if ctx.state_mut().workspace.reveal_tab(&layout.tabs, group, idx)? { update = update.with_rebuild(); }
+    if ctx.state_mut().workspace.tabs.reveal_tab(&layout.tabs, group, idx)? { update = update.with_rebuild(); }
     Some(update)
 }
 pub(crate) fn action_collapsed_column(
@@ -92,9 +92,15 @@ pub(crate) fn action_panel(
             let Some(ActionData::Value(text)) = req.data.as_ref() else { return None };
             Some(ctx.with_panel(mount, |v, _| v.event(crate::panels::PanelEvent::SetText { key, text })))
         }
-        B::PanelButton(hit) if req.action == Action::Click => ctx.activate_panel_hit(hit),
-        B::PanelButton(hit) if req.action == Action::ShowContextMenu => ctx.show_panel_context_hit(hit, req.target_node),
-        B::ContextMenu(hit) if matches!(req.action, Action::Click | Action::Expand) => ctx.activate_panel_hit(hit),
+        B::PanelButton(hit) => {
+            let menu = ctx.parts().with_panel(hit, |_, part| matches!(part, crate::panels::PanelPart::Menu { .. })).unwrap_or(false);
+            match req.action {
+                Action::Click => ctx.activate_panel_hit(hit),
+                Action::Expand if menu => ctx.activate_panel_hit(hit),
+                Action::ShowContextMenu if !menu => ctx.show_panel_context_hit(hit, req.target_node),
+                _ => None,
+            }
+        },
         B::Layer { kind, document_id, layer_id } => {
             let Some(layer) = live_layer(ctx.state(), document_id.as_deref(), layer_id) else {
                 return Some(Update::ignored());
@@ -106,11 +112,18 @@ pub(crate) fn action_panel(
                 (K::Row, Action::ShowContextMenu) => {
                     let document = ctx.state().snapshot.as_ref()?.document.document_file.epoch;
                     let key = crate::panels::PanelPartKey::LayerRow { document, layer: id };
-                    ctx.show_panel_context_hit(ctk::LocalHit::probe(mount, key.token()), req.target_node)
+                    let hit = ctx.parts().panel_hit(mount, &key)?;
+                    ctx.show_panel_context_hit(hit, req.target_node)
                 }
                 (K::Row, Action::ScrollIntoView) => {
-                    let _ = ctx.state_mut().scroll_layer_into_view_for(mount, id);
-                    Some(Update::consumed())
+                    let layout = ctx.layout();
+                    let index = layout.snapshot.as_ref()?.document.layers.iter().position(|row| row.id == id)?;
+                    let key = ctx.state().panels.scroll_key_for(mount)?;
+                    let binding = layout.property_nodes.scroll(key)?;
+                    let metrics = &layer_ui_kit::CAPY_METRICS;
+                    Some(ctx.state_mut().panels.layers_mut(mount)?.scroll.reveal(
+                        index as f32 * metrics.layer_row_stride(), metrics.layer_row_height, binding,
+                    ))
                 }
                 (K::Selection, Action::Click) => layer_act(LayerAction::ToggleSelection { id }),
                 (K::Visibility, Action::Click) => layer_act(LayerAction::Visibility { id, value: !visible }),
@@ -124,27 +137,26 @@ pub(crate) fn action_panel(
                 _ => Some(Update::ignored()),
             }
         }
-        B::SliderInput { id, numeric, value } if req.action == Action::SetValue => {
-            let s = ctx.state_mut();
-            let parsed = match req.data.as_ref() {
-                Some(ActionData::Value(text)) => {
-                    let live = s.panels.optimistic_slider(&id).unwrap_or(value);
-                    numeric.resolve(f64::from(live), NumericOperation::Expression { text: text.to_string() })
-                        .map(|r| r.value as f32).ok()
+        B::Numeric { hit, index, input } => {
+            let part = ctx.parts().panel_for_mount(mount, hit)?;
+            let (id, numeric, value) = part.numeric_value_at(index)?;
+            let operation = if input {
+                if req.action != Action::SetValue { return None; }
+                let Some(ActionData::Value(text)) = req.data.as_ref() else { return Some(Update::ignored()); };
+                NumericOperation::Expression { text: text.to_string() }
+            } else {
+                match SliderAction::from_request(req)? {
+                    SliderAction::Set(value) => NumericOperation::Value { value },
+                    SliderAction::Step(step) => NumericOperation::Step { steps: f64::from(step) },
                 }
-                _ => None,
             };
-            Some(parsed.map_or_else(Update::ignored, |next| apply_slider_a11y_value(s, &id, next)))
-        }
-        B::Slider { id, numeric, value } => {
             let s = ctx.state_mut();
-            let live = s.panels.optimistic_slider(&id).unwrap_or(value);
-            let operation = match SliderAction::from_request(req)? {
-                SliderAction::Set(value) => NumericOperation::Value { value },
-                SliderAction::Step(step) => NumericOperation::Step { steps: f64::from(step) },
-            };
-            let next = numeric.resolve(f64::from(live), operation).ok()?;
-            Some(apply_slider_a11y_value(s, &id, next.value as f32))
+            let live = s.panels.optimistic_slider(id).unwrap_or(value);
+            match numeric.resolve(f64::from(live), operation) {
+                Ok(next) => { let seq = s.next_action_seq(); Some(s.panels.set_direct_slider_value(id, next.value as f32, seq)) }
+                Err(_) if input => Some(Update::ignored()),
+                Err(_) => None,
+            }
         }
         _ => None,
     }
@@ -156,30 +168,4 @@ fn live_layer<'a>(
     let snap = s.snapshot.as_deref()?;
     (active_document_id_str(snap) == document_id)
         .then(|| snap.document.layers.iter().find(|l| l.id == layer_id)).flatten()
-}
-
-fn apply_slider_a11y_value(s: &mut HostState, slider_id: &SliderId, value: f32) -> Update<AppIntent> {
-    let seq = Some(s.next_action_seq());
-    let mut upd = s.panels.set_slider_value(slider_id, value, ContactPhase::Up, seq);
-    match slider_id {
-        SliderId::LayerOpacity(id) => {
-            upd.retain_intents(|m| !matches!(
-                m, AppIntent::Session(crate::SessionCommand::Ui(UiAction::Effect { action: layer_ui::EffectAction::Gesture { .. } }))
-            ));
-            upd.push_intent(AppIntent::from(UiAction::SetLayerOpacity { id: Some(*id), opacity: value }));
-        }
-        SliderId::GradientPosition { target, index } => {
-            upd.retain_intents(|m| !matches!(m, AppIntent::Session(crate::SessionCommand::Ui(UiAction::Effect { action: layer_ui::EffectAction::Gesture { .. } }))));
-            upd.push_intent(AppIntent::from(UiAction::Effect { action: layer_ui::EffectAction::Gradient {
-                target: target.clone(), edit: layer_ui::GradientEdit::Position { index: *index, operation: NumericOperation::Value { value: f64::from(value) } },
-            } }));
-        }
-        SliderId::ToolSetting(name) => {
-            upd.retain_intents(|m| !matches!(m, AppIntent::Session(crate::SessionCommand::Ui(UiAction::ToolSettingContact { .. }))));
-            upd.push_intent(AppIntent::from(UiAction::SetToolSetting { id: (*name).into(), value }));
-        }
-        _ => {}
-    }
-    upd.consumed = true;
-    upd
 }
