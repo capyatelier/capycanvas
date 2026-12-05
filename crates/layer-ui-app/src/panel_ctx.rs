@@ -67,13 +67,17 @@ pub struct PanelRenderOutput {
     pub requested_filter_previews: Vec<std::sync::Arc<str>>,
     pub waveform_request: Option<layer_ui::snapshot::WaveformRequest>,
     pub navigator_overviews: Vec<NavigatorOverviewSpec>,
-    pub(crate) inventory: Option<PanelInventory>,
+    pub(crate) inventory: Vec<PanelInventory>,
 }
 impl PanelRenderOutput {
+    pub(crate) fn inventory_panel(&mut self, collect: bool, panel: Panel, rect: Rect) {
+        if collect { self.inventory.push(PanelInventory::new(format!("{panel:?}"), rect)); }
+    }
+
     pub(crate) fn merge_from(&mut self, other: &Self, translation: [f32; 2], inventory: Option<&mut WorkspaceInventory>) {
         let [dx, dy] = translation;
-        if let (Some(workspace), Some(panel)) = (inventory, other.inventory.as_ref()) {
-            workspace.insert(panel.translated(dx, dy));
+        if let Some(workspace) = inventory {
+            for panel in &other.inventory { workspace.insert(panel.translated(dx, dy)); }
         }
         self.requested_thumbnails.extend_from_slice(&other.requested_thumbnails);
         self.requested_brush_swatches.extend_from_slice(&other.requested_brush_swatches);
@@ -272,7 +276,7 @@ impl<'a> PanelContentContext<'a> {
     }
     pub fn record(&mut self, kind: ElementKind, rect: Rect, text: Option<&str>) {
         let clip = self.visible_clip();
-        let Some(inv) = self.output.inventory.as_mut() else { return };
+        let Some(inv) = self.output.inventory.last_mut() else { return };
         inv.record_visible(kind, rect, text, self.paint.scroll_y(), clip);
     }
     pub fn slider_override(&self, id: &SliderId) -> Option<f32> {

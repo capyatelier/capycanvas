@@ -72,6 +72,7 @@ mod unsupported_session;
 mod wayland;
 mod window;
 mod workspace;
+pub use workspace::drawing_work_area;
 mod zoom_readout;
 
 use adw::prelude::*;

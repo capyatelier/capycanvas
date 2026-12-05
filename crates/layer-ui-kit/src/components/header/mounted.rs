@@ -1,7 +1,7 @@
 use super::*;
 use super::ids::*;
 use ctk::paint::{ButtonParent, MountedButton};
-use accesskit::{HasPopup, Node, NodeId, Rect as AkRect, Role};
+use accesskit::{HasPopup, Node, NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_tab, toggle_button, union_non_empty};
 use ctk::{LocalHit, MountId, PartTable, WindowControls};
 use layer_ui::{DocumentTabs, DrawerAnchor};
@@ -98,7 +98,15 @@ fn menu_button_node(loc: &Localizer, menu: ApplicationMenu, rect: Rect) -> Node 
 pub fn window_control_probes(mount: MountId) -> [LocalHit; 3] {
     WindowControlButton::ALL.map(|b| LocalHit::probe(mount, HeaderPart::WindowControl(b).part_key()))
 }
+#[derive(Clone, Copy, Default)]
+pub struct HeaderPaintBounds {
+    pub rect: Rect,
+    pub tab_strip: Rect,
+    pub workspace_switcher: Option<Rect>,
+}
+
 pub struct HeaderPaintFrame {
+    pub want_inventory: bool,
     pub theme: crate::CapyTheme,
     pub viewport: [f32; 2],
     pub chrome: WindowChromeState,
@@ -158,40 +166,43 @@ pub fn mount_header<O: Copy + Eq + std::hash::Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, f: &HeaderPaintFrame,
     content: Option<HeaderContent<'_>>,
     glass: GlassState,
-) -> (PartTable<HeaderPart>, Rect) {
+) -> (PartTable<HeaderPart>, HeaderPaintBounds) {
     let loc = content.as_ref().map(|c| Arc::clone(c.model.loc))
         .unwrap_or_else(|| Localizer::shared(layer_ui::UiLanguage::English));
     let mut controls = ChromeMount::new(owner, mount);
     let mut ch = Vec::new();
-    let mut tab_strip_rect = Rect::ZERO;
+    let size = content.as_ref().map_or(HeaderSize::Small, |c| c.geometry.size);
+    let mut painted = HeaderPaintBounds {
+        rect: Rect::new(0.0, 0.0, f.viewport[0], size.height()),
+        ..Default::default()
+    };
     let bounds = if let Some(content) = content.as_ref() {
-        paint_header_into(glass, &mut controls, f, content, out, &mut ch, &mut tab_strip_rect)
+        paint_header_into(glass, &mut controls, f, content, out, &mut ch, &mut painted)
     } else {
-        let (m, sz) = (&f.theme.metrics, HeaderSize::Small);
-        let strip = Rect::new(0.0, 0.0, f.viewport[0], sz.height());
-        if !strip.is_empty() { out.hit_unconditional(strip, controls.hit(HeaderPart::DragRegion)); }
+        if !painted.rect.is_empty() { out.hit_unconditional(painted.rect, controls.hit(HeaderPart::DragRegion)); }
+        let m = &f.theme.metrics;
         let i = m.header_fallback_inset;
         let fb = Rect::new(i, i, (f.viewport[0] - i * 2.0).max(FALLBACK_MIN_WIDTH), m.header_fallback_height);
         header_fallback_surface(out, &f.theme, fb);
-        let wc = paint_window_controls(&mut controls, out, f, sz, true, &loc, &mut ch);
+        let wc = paint_window_controls(&mut controls, out, f, size, true, &loc, &mut ch);
         union_non_empty(fb, wc)
     };
     out.set_base_rect(bounds, false);
     if out.declares_a11y() && !ch.is_empty() {
-        let h = content.as_ref().map_or(A11Y_FALLBACK_HEIGHT, |c| c.geometry.size.height());
-        let rect = AkRect::new(0.0, 0.0, f64::from(f.viewport[0]), f64::from(h));
+        let mut rect = ak_rect(painted.rect);
+        if content.is_none() { rect.y1 = f64::from(A11Y_FALLBACK_HEIGHT); }
         let label = loc.text(MessageId::NATIVE_HEADER_APPLICATION_HEADER);
         out.a11y(Some(DRAWING_WORKSPACE_ROOT_NODE_ID), HEADER_NODE_ID, || {
             container_node(Role::Toolbar, "title-bar", label.as_ref(), rect, ch)
         });
     }
-    (controls.parts, tab_strip_rect)
+    (controls.parts, painted)
 }
 
 fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
     glass: GlassState, controls: &mut ChromeMount<O, HeaderPart>, f: &HeaderPaintFrame, content: &HeaderContent<'_>,
     out: &mut PaintCtx<'_, LocalHit, O>, ch: &mut Vec<NodeId>,
-    tab_strip_rect: &mut Rect,
+    painted: &mut HeaderPaintBounds,
 ) -> Rect {
     use {ApplicationMenu as AM, HeaderItem as I, HeaderPart as P};
     let (model, geom) = (&content.model, content.geometry);
@@ -202,7 +213,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
     let open_menu = content.open_menu;
     let paint_pill = |out: &mut PaintCtx<'_, LocalHit, O>, b: &mut Rect, cls: CapySurface, r: Rect, glass: GlassState| {
         *b = b.union(r); out.record_damage(r);
-        out.with_effect(f.zen_effect, |o| header_pill(o, theme, cls, r, pill_r, glass));
+        out.with_effect(f.zen_effect, |o| header_pill(o, theme, cls, r, pill_r, glass))
     };
     let paint_zen = |out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, HeaderPart>, b: &mut Rect, ch: &mut Vec<NodeId>, r: Rect, glass: GlassState| {
         *b = b.union(r); out.record_damage(r);
@@ -214,16 +225,20 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         push_a11y(out, ch, ZEN_NODE_ID, || toggle_button("zen-capy", loc.text(MessageId::COMMAND_ZEN_MODE).as_ref(), r, content.zen_mode, true));
     };
     if !zen {
-        let strip = Rect::new(0.0, 0.0, f.viewport[0], size.height());
-        if !strip.is_empty() { out.hit_unconditional(strip, controls.hit(P::DragRegion)); }
+        if !painted.rect.is_empty() { out.hit_unconditional(painted.rect, controls.hit(P::DragRegion)); }
         for region in &geom.native_drag_regions {
             let r = bounds_to_rect(*region);
             if !r.is_empty() { out.hit_unconditional(r, controls.hit(P::DragRegion)); }
         }
     }
+    let workspace = if f.want_inventory && !zen {
+        model.header.entries().find(|e| e.item == I::Workspaces).map(|entry| entry.id)
+    } else { None };
     for bar in &geom.bars {
         let r = bounds_to_rect(bar.bounds);
-        if !r.is_empty() { paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, r, glass); }
+        if r.is_empty() { continue; }
+        let surface = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, r, glass);
+        if workspace.is_some_and(|id| bar.items.contains(&id)) { painted.workspace_switcher = surface; }
     }
 
     for placed in &geom.items {
@@ -236,13 +251,14 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             || (item == I::Battery && !editing && f.system_status.battery.is_none()) { continue; }
         if !matches!(item, I::Space) && !geom.bars.iter().any(|b| b.items.contains(&id)) {
             let cls = if item == I::Workspaces { CapySurface::HeaderWorkspaces } else { CapySurface::HeaderBar };
-            paint_pill(out, &mut union_bounds, cls, rect, glass);
+            let surface = paint_pill(out, &mut union_bounds, cls, rect, glass);
+            if workspace == Some(id) { painted.workspace_switcher = surface; }
         }
         out.with_effect(f.zen_effect, |out| match item {
             I::DocumentTitle => {
                 let tabs = model.tabs;
                 let drag_snap = content.drag.and_then(|(drag, now_ns)| drag.visual_for(tabs, now_ns));
-                *tab_strip_rect = rect;
+                painted.tab_strip = rect;
                 let compact = tabs.len() > 1 && DocumentTabs::compact(rect.width, tabs.len());
                 let fallback = loc.text(MessageId::DOCUMENTS_UNTITLED);
                 let drag = drag_snap.as_ref().map(|(src, dx, offsets)| DocumentTabDragVisual { source_index: *src, dragged_x: *dx, offsets });
@@ -342,7 +358,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let rect = bounds_to_rect(*ob);
         if rect.is_empty() { continue; }
         if !geom.bars.iter().any(|b| b.overflow == Some(zone)) {
-            paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect, glass);
+            let _ = paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect, glass);
         }
         let st = controls.bind_header(out, P::Overflow { zone }, rect, (!zen).then_some(true), ch, || popup_button(
             format!("header-overflow-{zone}"), layer_ui::HeaderZone::ALL[zone].overflow_label(loc).as_ref(), rect));

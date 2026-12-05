@@ -1,0 +1,68 @@
+{
+  "oracle_item": 9,
+  "workspace": "photo",
+  "theme": "light",
+  "state": "photo-default",
+  "scale": 1,
+  "source_rect": [6, 212, 36, 391],
+  "sources": {
+    "gtk": {
+      "frame": "sweepS38/photo/gtk/light/photo-default.png",
+      "rgb_sha256": "8108d2a6153ababa40bcca8ca24a00c16a2ea53b9079dc97a3a3fb608644ab3f"
+    },
+    "gpu": {
+      "frame": "sweepS38/photo/gpu/light/photo-default.png",
+      "rgb_sha256": "c0136be15233fd0ecd89b85ea51d3b7059de1c8ecf2f7152954dc01f9b5d3d98"
+    }
+  },
+  "features": [
+    {
+      "feature": "photo-toolbox",
+      "states": ["photo-default"],
+      "expected": {
+        "toolbar/button/pen": ["local_fraction"],
+        "toolbar/button/lasso selection": ["local_fraction"],
+        "toolbar/button/gradient": ["local_fraction"],
+        "toolbar/button/auto select": ["local_fraction"],
+        "toolbar/button/paint selection": ["local_fraction"]
+      },
+      "landmarks": [
+        {"name": "Pen selected fill", "element": "toolbar/button/pen", "rect": [4, 20, 7, 8]},
+        {"name": "Pen glyph", "element": "toolbar/button/pen", "rect": [12, 12, 12, 12]},
+        {"name": "Lasso Selection glyph", "element": "toolbar/button/lasso selection", "rect": [10, 10, 16, 16]},
+        {"name": "Auto Select glyph", "element": "toolbar/button/auto select", "rect": [10, 10, 16, 16]},
+        {"name": "Paint Selection glyph", "element": "toolbar/button/paint selection", "rect": [10, 10, 16, 16]},
+        {"name": "Gradient glyph", "element": "toolbar/button/gradient", "rect": [10, 10, 16, 16]}
+      ],
+      "capture": {
+        "gtk": {
+          "logical_size": [36, 391],
+          "meta": {"panels": {"toolbar": [0, -122, 36, 804]}},
+          "a11y": {
+            "nodes": [
+              {"role": "button", "name": "Lasso selection · Lasso selection / Polygonal lasso (M)", "path": [0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4, 0], "states": ["focusable", "sensitive", "showing", "visible", "has-popup"], "window_bounds": [0, 2, 36, 36]},
+              {"role": "button", "name": "Auto select · Auto select / Select by color / Tonal range (W)", "path": [0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 5, 0], "states": ["focusable", "sensitive", "showing", "visible", "has-popup"], "window_bounds": [0, 40, 36, 36]},
+              {"role": "button", "name": "Paint selection", "path": [0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 6, 0], "states": ["focusable", "sensitive", "showing", "visible"], "window_bounds": [0, 78, 36, 36]},
+              {"role": "button", "name": "Pen · Brush (P)", "path": [0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 8, 0], "states": ["focusable", "pressed", "sensitive", "showing", "visible", "has-popup"], "window_bounds": [0, 126, 36, 36]},
+              {"role": "button", "name": "Linear · Gradient / Fill / Lasso fill / Enclose and Fill / Paint unfilled areas (G)", "path": [0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 14, 0], "states": ["focusable", "sensitive", "showing", "visible", "has-popup"], "window_bounds": [0, 354, 36, 36]}
+            ]
+          }
+        },
+        "gpu": {
+          "logical_size": [36, 391],
+          "meta": {"panels": {"toolbar": [0, -122, 36, 804]}},
+          "a11y": {
+            "nodes": [
+              {"role": "button", "name": "Lasso selection", "id": "tile-toolbar-48", "path": [0, 0, 0, 7, 4], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [0, 2, 36, 36]},
+              {"role": "button", "name": "Auto select", "id": "tile-toolbar-49", "path": [0, 0, 0, 7, 5], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [0, 40, 36, 36]},
+              {"role": "button", "name": "Paint selection", "id": "tile-toolbar-50", "path": [0, 0, 0, 7, 6], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [0, 78, 36, 36]},
+              {"role": "button", "name": "Pen", "id": "tile-toolbar-52", "path": [0, 0, 0, 7, 7], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [0, 126, 36, 36]},
+              {"role": "button", "name": "Gradient", "id": "tile-toolbar-58", "path": [0, 0, 0, 7, 13], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [0, 354, 36, 36]}
+            ]
+          },
+          "inventory": {"panels": {"Toolbar": {"rect": [0, -122, 36, 804], "elements": []}}}
+        }
+      }
+    }
+  ]
+}

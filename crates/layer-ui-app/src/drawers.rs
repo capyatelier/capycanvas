@@ -171,6 +171,7 @@ impl MountedDockSurface {
 
                 paint_drawer_columns(out, theme, drawer, &snapshot.layout.workspace.layout,
                     &placement, &geometry, |out, panel, body| {
+                        self.panel_output.inventory_panel(f.want_inventory && !animating, panel, body);
                         paint_mounted_panel(s, f, out, PanelSlot::Drawer(id), panel, body,
                             drawer_parent, snapshot, None, &mut self.panel_output);
                     });
@@ -341,7 +342,10 @@ mod tests {
         session.dispatch(super::measure_column_drawers_action(&opened, vp)).unwrap();
         let s0 = snap(&mut session, Some(&opened), 3);
         host.update_snapshot(s0.clone(), 10_000_000);
-        let built = host.build_scene(vp, 1.0, Some(true), 400_000_000);
+        let (built, inventory) = host.build_scene_with_inventory(vp, 1.0, Some(true), 400_000_000);
+        let panel = inventory.panels.get(&format!("{first_panel:?}")).expect("mounted drawer panel inventory");
+        assert!(panel.rect[2] > 0. && panel.rect[3] > 0. && !panel.elements.is_empty());
+        assert!(!inventory.panels.contains_key(&format!("{second_panel:?}")));
         host.record_submitted_scene(1);
         host.ack_scene_presented(1);
         let receipt = host.presented_layout().unwrap();

@@ -1,0 +1,84 @@
+{
+  "oracle_item": 3,
+  "workspace": "paint",
+  "theme": "light",
+  "state": "panel-brushes",
+  "scale": 1,
+  "source_rect": [94, 378, 226, 188],
+  "sources": {
+    "gtk": {
+      "frame": "sweepS38/paint/gtk/light/panel-brushes.png",
+      "rgb_sha256": "04289d803a416a70077cabce9c9d7ca40c394c1bd94da233db621ad8a4fc74b5"
+    },
+    "gpu": {
+      "frame": "sweepS38/paint/gpu/light/panel-brushes.png",
+      "rgb_sha256": "2ea498e381644efbab9de98e9de265a599e9b3527588f3e3b1860526b8195d1c"
+    }
+  },
+  "features": [
+    {
+      "feature": "paint-tool-rows",
+      "states": ["paint-default", "paint-panel-tool-settings"],
+      "expected": {
+        "toolsettings/button/pressure": ["presence"],
+        "toolsettings/button/pen dynamics#1": ["presence"],
+        "toolsettings/button/pen dynamics#2": ["presence"],
+        "toolsettings/button/edit brush…": ["bounds_px"],
+        "toolsettings/panel/toolsettings": ["local_fraction"]
+      },
+      "presence": {
+        "toolsettings/button/pressure": "GTK only",
+        "toolsettings/button/pen dynamics#1": "GTK only",
+        "toolsettings/button/pen dynamics#2": "GTK only"
+      },
+      "landmarks": [
+        {"name": "Brush size pressure glyph", "element": "toolsettings/panel/toolsettings", "rect": [83, 50, 20, 14]},
+        {"name": "Strength dynamics glyph", "element": "toolsettings/panel/toolsettings", "rect": [70, 90, 20, 14]},
+        {"name": "Hardness dynamics glyph", "element": "toolsettings/panel/toolsettings", "rect": [77, 130, 20, 14]},
+        {
+          "name": "Trailing span of the Edit Brush button",
+          "element": "toolsettings/panel/toolsettings",
+          "rect": [140, 208, 75, 18]
+        }
+      ],
+      "capture": {
+        "gtk": {
+          "logical_size": [226, 188],
+          "a11y": {
+            "nodes": [
+              {"role": "button", "name": "Pressure", "states": ["showing", "visible"], "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], "window_bounds": [75, 4, 20, 14]},
+              {"role": "toggle button", "name": "Pressure", "states": ["showing", "visible"], "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0], "window_bounds": [75, 4, 20, 14]},
+              {"role": "button", "name": "Pen dynamics", "states": ["showing", "visible"], "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], "window_bounds": [62, 44, 20, 14]},
+              {"role": "toggle button", "name": "Pen dynamics", "states": ["showing", "visible"], "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], "window_bounds": [62, 44, 20, 14]},
+              {"role": "button", "name": "Pen dynamics", "states": ["showing", "visible"], "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1], "window_bounds": [69, 84, 20, 14]},
+              {"role": "toggle button", "name": "Pen dynamics", "states": ["showing", "visible"], "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0], "window_bounds": [69, 84, 20, 14]},
+              {"role": "button", "description": "Edit Brush… (F5)", "states": ["showing", "visible"], "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0], "window_bounds": [0, 158, 122, 26]},
+              {"role": "label", "name": "Edit Brush…", "states": ["showing", "visible"], "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 1], "window_bounds": [22, 162, 88, 18]}
+            ]
+          },
+          "meta": {"panels": {"ToolSettings": [-8, -46, 242, 278]}}
+        },
+        "gpu": {
+          "logical_size": [226, 188],
+          "a11y": {
+            "nodes": [
+              {"role": "button", "name": "Edit Brush…", "id": "panel-action-18248923073534747681", "states": ["showing", "visible"], "path": [0, 0, 0, 8, 10], "window_bounds": [0, 158, 226, 28]}
+            ]
+          },
+          "meta": {"panels": {"ToolSettings": [-8.0, -46.0, 242.0, 278.0]}},
+          "inventory": {
+            "panels": {
+              "ToolSettings": {
+                "rect": [-8.0, -46.0, 242.0, 278.0],
+                "elements": [
+                  {"kind": "button", "rect": [0.0, 158.0, 226.0, 28.0], "text": "Edit Brush…"},
+                  {"kind": "text_run", "rect": [80.08952, 163.0, 89.82096, 18.0], "text": "Edit Brush…"}
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

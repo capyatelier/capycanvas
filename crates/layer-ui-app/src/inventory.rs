@@ -10,7 +10,7 @@ impl crate::panel_ctx::PanelContentContext<'_> {
         &mut dyn FnMut(ElementKind, Rect, Option<&str>),
     ) -> R) -> R {
         let clip = self.visible_clip();
-        let mut record = PanelInventory::recorder(self.output.inventory.as_mut(), self.paint.scroll_y(), clip);
+        let mut record = PanelInventory::recorder(self.output.inventory.last_mut(), self.paint.scroll_y(), clip);
         draw(&mut self.paint, self.theme, &mut record)
     }
 }
@@ -63,7 +63,27 @@ impl PanelInventory {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HeaderInventory {
+    pub rect: [f32; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_switcher: Option<[f32; 4]>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PaintedTextRun {
+    pub text: String,
+    pub rect: [f32; 4],
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_weight: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceInventory {
+    #[serde(default)]
+    pub header: HeaderInventory,
+    #[serde(default)]
+    pub text_runs: Vec<PaintedTextRun>,
     pub viewport: [f32; 2],
     pub scale: f32,
     pub work_area: [f32; 4],
@@ -72,7 +92,19 @@ pub struct WorkspaceInventory {
 
 impl WorkspaceInventory {
     pub fn new(viewport: [f32; 2], scale: f32, work_area: [f32; 4]) -> Self {
-        Self { viewport, scale, work_area, panels: BTreeMap::new() }
+        Self { viewport, scale, work_area, ..Default::default() }
+    }
+    pub(crate) fn record_text_runs(&mut self, scene: &ctk_scene::SceneTransaction) {
+        use ctk_scene::FontFamilyKind;
+        for (run, rect) in scene.text_runs_in_view() {
+            let family = match run.family {
+                FontFamilyKind::SansSerif => "sans-serif",
+                FontFamilyKind::Serif => "serif",
+                FontFamilyKind::Monospace => "monospace",
+            };
+            self.text_runs.push(PaintedTextRun { text: run.text.to_string(), rect: rect.to_array(), font_family: family.into(),
+                font_size: run.font_size, font_weight: run.font_weight });
+        }
     }
     pub fn insert(&mut self, panel: PanelInventory) { self.panels.insert(panel.panel.clone(), panel); }
 }

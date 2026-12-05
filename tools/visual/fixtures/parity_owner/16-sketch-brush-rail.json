@@ -1,0 +1,61 @@
+{
+  "oracle_item": 16,
+  "workspace": "sketch",
+  "theme": "light",
+  "state": "sketch-default",
+  "scale": 1,
+  "source_rect": [6, 161, 54, 636],
+  "sources": {
+    "gtk": {
+      "frame": "sweepS38/sketch/native-raw/gtk/light/sketch-default.png",
+      "rgb_sha256": "4b40d711811b46f3ede83c1a67f40feadbbfa1f8079d4bacbffaf9c52cb59dd2"
+    },
+    "gpu": {
+      "frame": "sweepS38/sketch/native-raw/gpu/light/sketch-default.png",
+      "rgb_sha256": "aef07f90c79030d4c33f5fc7aaed4d38aa2eaf5f84db2dec5c9865ce67915c0d"
+    }
+  },
+  "features": [
+    {
+      "feature": "sketch-brush-rail",
+      "states": ["sketch-default"],
+      "expected": {
+        "customtoolbar(19)/panel/customtoolbar(19)": ["local_fraction"],
+        "customtoolbar(19)/button/move all tabs": ["local_fraction"]
+      },
+      "landmarks": [
+        {"name": "size thumb width", "element": "customtoolbar(19)/panel/customtoolbar(19)", "rect": [5, 120, 11, 9]},
+        {"name": "size track width", "element": "customtoolbar(19)/panel/customtoolbar(19)", "rect": [14, 27, 8, 42]},
+        {"name": "strength thumb width", "element": "customtoolbar(19)/panel/customtoolbar(19)", "rect": [5, 291, 11, 10]},
+        {"name": "strength track width", "element": "customtoolbar(19)/panel/customtoolbar(19)", "rect": [14, 400, 9, 40]},
+        {"name": "bottom grip glyph", "element": "customtoolbar(19)/button/move all tabs", "rect": [18, 5, 18, 10]}
+      ],
+      "capture": {
+        "gtk": {
+          "logical_size": [54, 636],
+          "meta": {"panels": {"CustomToolbar(19)": [0, 0, 54, 636]}},
+          "a11y": {
+            "nodes": [
+              {"role": "panel", "path": [0, 0, 0, 0, 0, 0, 0, 3], "states": ["sensitive", "showing", "visible"], "window_bounds": [0, 0, 54, 636]},
+              {"role": "slider", "name": "Brush size slider", "path": [0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 1], "states": ["focusable", "sensitive", "showing", "vertical", "visible"], "window_bounds": [0, 10, 54, 202]},
+              {"role": "slider", "name": "Strength slider", "path": [0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 2, 1], "states": ["focusable", "sensitive", "showing", "vertical", "visible"], "window_bounds": [0, 290, 54, 202]},
+              {"role": "image", "name": "Drag to move panel", "path": [0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 5], "states": ["sensitive", "showing", "visible"], "window_bounds": [0, 616, 54, 20]}
+            ]
+          }
+        },
+        "gpu": {
+          "logical_size": [54, 636],
+          "meta": {"panels": {"CustomToolbar(19)": [0.0, 0.0, 54.0, 636.0]}},
+          "a11y": {
+            "nodes": [
+              {"role": "panel", "name": "Toolbar", "id": "workspace-group-20", "path": [0, 0, 0, 0], "states": ["enabled", "sensitive", "showing", "visible"], "window_bounds": [0, 0, 54, 636]},
+              {"role": "button", "name": "Move all tabs", "id": "group-grip-20", "path": [0, 0, 0, 0, 0], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [0, 616, 54, 20]},
+              {"role": "slider", "name": "Brush size", "id": "toolbar-size-17-slider", "path": [0, 0, 0, 0, 1], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [0, 8, 54, 206]},
+              {"role": "slider", "name": "Brush opacity", "id": "toolbar-strength-18-slider", "path": [0, 0, 0, 0, 3], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [0, 288, 54, 206]}
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

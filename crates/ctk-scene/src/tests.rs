@@ -447,6 +447,29 @@ fn icon_id_interns_and_matches_static_ids() {
 }
 
 #[test]
+fn text_runs_in_view_keep_logical_bounds_and_exclude_hidden_text() {
+    use crate::{SceneTransaction, TextRun};
+    let mut frame = SceneTransaction::empty(Size::new(100., 100.), 2.);
+    let offset = frame.transforms.push(Some(TransformId::ROOT), [10., 20.], [1., 1.]);
+    frame.transforms.resolve();
+    let clip = frame.clips.push(ClipNode { parent: None, rect: Rect::new(0., 0., 50., 50.),
+        radii: Radii::ZERO, transform: TransformId::ROOT });
+    let hidden = frame.effects.push(Some(EffectId::ROOT), 0.);
+    frame.effects.resolve();
+    let list = std::sync::Arc::make_mut(&mut frame.display_list);
+    for (name, x, clip, effect) in [
+        ("partially clipped", 35., Some(clip), EffectId::ROOT),
+        ("fully clipped", 50., Some(clip), EffectId::ROOT),
+        ("outside", 100., None, EffectId::ROOT),
+        ("transparent", 0., None, hidden),
+    ] {
+        list.push(DrawCmd::TextRun(TextRun::new(name, Rect::new(x, 0., 20., 16.), 12., [1.; 4], offset, clip, effect)));
+    }
+    let runs: Vec<_> = frame.text_runs_in_view().map(|(run, rect)| (run.text.as_ref(), rect)).collect();
+    assert_eq!(runs, [("partially clipped", Rect::new(45., 20., 20., 16.))]);
+}
+
+#[test]
 fn text_measure_cache_deduplicates_by_full_style_and_bounds() {
     use crate::{FontFamilyKind, TextMeasureCache, TextMeasureRequest, TextMeasurer, TextStyle};
 

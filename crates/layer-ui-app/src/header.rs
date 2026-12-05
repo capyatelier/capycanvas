@@ -5,7 +5,7 @@ use ctk::{TiledEdges, WindowCapabilities, WindowChromeState};
 use ctk_scene::Rect;
 use layer_ui::{ApplicationMenu, CommandId, DrawerAnchor, HeaderGeometry, HeaderItem, Localizer, UiAction, UiSnapshot, WorkspaceCommand};
 use layer_ui_kit::components::header::{HeaderModel, DocumentTabDragState, DocumentTabDragStep, DocumentTabDropOutcome};
-use layer_ui_kit::components::header::mounted::{self, HeaderContent, HeaderPaintFrame, part_node};
+use layer_ui_kit::components::header::mounted::{self, HeaderContent, HeaderPaintBounds, HeaderPaintFrame, part_node};
 pub use layer_ui_kit::components::header::mounted::{HeaderPart, menu_node_id, window_control_probes};
 use layer_ui_kit::components::surface::GlassState;
 use crate::{
@@ -117,7 +117,7 @@ enum HeaderPress {
 #[derive(Default)]
 pub(crate) struct HeaderComponent {
     press: Option<HeaderPress>,
-    tab_strip_rect: Rect,
+    pub(crate) painted: HeaderPaintBounds,
     slide_active: bool,
 }
 impl HeaderComponent {
@@ -131,15 +131,16 @@ impl HeaderComponent {
     pub(crate) fn has_tab_drag(&self) -> bool { self.tab_drag().is_some() }
 
     pub(crate) fn build(&mut self, inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
-        (self.tab_strip_rect, self.slide_active) = self.paint(inputs, out);
+        (self.painted, self.slide_active) = self.paint(inputs, out);
     }
 
-    pub(crate) fn paint(&self, inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) -> (Rect, bool) {
-        let Some(mount) = out.mount_id(&ComponentKey::Header) else { return (Rect::ZERO, false) };
+    pub(crate) fn paint(&self, inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) -> (HeaderPaintBounds, bool) {
+        let Some(mount) = out.mount_id(&ComponentKey::Header) else { return (HeaderPaintBounds::default(), false) };
         let layout = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.layout.clone()));
         let settings = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.settings.clone()));
         let geometry = inputs.read_ref(|ctx| ctx.frame().header_geometry);
         let f = HeaderPaintFrame {
+            want_inventory: inputs.read(|ctx| ctx.frame().want_inventory),
             theme: inputs.read(|ctx| ctx.frame().theme),
             viewport: inputs.read(|ctx| ctx.frame().viewport),
             chrome: inputs.read(|ctx| ctx.frame().chrome),
@@ -167,9 +168,9 @@ impl HeaderComponent {
         });
         let (mode, backdrop) = inputs.read(|ctx| ctx.state().glass.surface_state(GlassSurfaceId::Header,
             ctx.frame().zen_hidden || ctx.frame().zen_fading));
-        let (parts, tab_strip_rect) = mounted::mount_header(out, ComponentKey::Header, mount, &f, content, GlassState::new(mode, backdrop));
+        let (parts, painted) = mounted::mount_header(out, ComponentKey::Header, mount, &f, content, GlassState::new(mode, backdrop));
         inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Header(parts)));
-        (tab_strip_rect, drag.is_some_and(|d| d.slide_active_at(now_ns)))
+        (painted, drag.is_some_and(|d| d.slide_active_at(now_ns)))
     }
     pub(crate) fn handle_pointer(
         &mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, hit_rect: Rect,
@@ -208,7 +209,7 @@ impl HeaderComponent {
                         HeaderPress::MiddleClose(id.clone()),
                     HeaderPart::DrawingTab { id } => {
                         let tabs = &state.snapshot.as_deref()?.document.tabs;
-                        let drag = DocumentTabDragState::begin_for_tabs(id, tabs, event.pos, self.tab_strip_rect, event.now_ns)?;
+                        let drag = DocumentTabDragState::begin_for_tabs(id, tabs, event.pos, self.painted.tab_strip, event.now_ns)?;
                         HeaderPress::Tab(Box::new(drag), event.take_press_grant())
                     }
                     HeaderPart::ZenButton => HeaderPress::Zen(event.pos, event.take_press_grant()),
@@ -412,6 +413,46 @@ mod tests {
         let _ = host.dispatch_pointer(down);
         let out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [start[0] + 12.0, start[1]], [1400.0, 800.0], 20_000));
         assert!(out.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(WindowCommand::StartMove(_)))));
+    }
+
+    #[test]
+    fn inventory_reports_mounted_header_and_painted_workspace_well() {
+        let (mut host, base) = make_host_with_tabs(1);
+        let mut snap = (*base).clone();
+        let layout = Arc::make_mut(&mut snap.layout);
+        layout.workspace_ready = true;
+        layout.workspace_id = Some("one".into());
+        layout.workspace_switcher = vec![layer_ui::WorkspaceChoice { id: "one".into(), name: "Pinned Sketch".into() }];
+        layout.workspace.layout.header.size = HeaderSize::Medium;
+        let workspace = layout.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Workspaces).unwrap().id;
+        let viewport = [1600., 800.];
+        host.update_snapshot(Arc::new(snap.clone()), 10_000);
+        let (frame, inventory) = host.build_scene_with_inventory(viewport, 1.0, Some(false), 10_000);
+        let commands = &frame.scene.display_list.commands;
+        let label = commands.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Pinned Sketch" => Some(run),
+            _ => None,
+        }).expect("workspace label was painted");
+        let text = inventory.text_runs.iter().find(|r| r.text == "Pinned Sketch").unwrap();
+        let label_rect = frame.scene.transforms.transform_rect(label.transform, label.rect);
+        assert_eq!(text.rect, label_rect.to_array());
+        assert_eq!((text.font_size, text.font_weight), (label.font_size, label.font_weight));
+        assert_eq!(text.font_family, "sans-serif");
+        let center = [label_rect.x + label_rect.width / 2.0, label_rect.y + label_rect.height / 2.0];
+        let wells: Vec<_> = commands.iter().filter_map(|c| match c {
+            DrawCmd::GlassPanel { rect, .. } if rect.contains(center) => Some(rect.to_array()),
+            _ => None,
+        }).collect();
+        assert_eq!(wells, [inventory.header.workspace_switcher.expect("visible switcher")]);
+        let tree = host.build_accessibility_tree();
+        let toolbar = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("title-bar")).unwrap();
+        assert_eq!(toolbar.1.bounds(), Some(ak_rect(Rect::from_array(inventory.header.rect))));
+        let (_, cached) = host.build_scene_with_inventory(viewport, 1.0, Some(false), 20_000);
+        assert_eq!(cached.header, inventory.header);
+        Arc::make_mut(&mut snap.layout).workspace.layout.header.remove(workspace).unwrap();
+        host.update_snapshot(Arc::new(snap), 30_000);
+        let (_, changed) = host.build_scene_with_inventory(viewport, 1.0, Some(false), 30_000);
+        assert!(changed.header.workspace_switcher.is_none());
     }
 
     #[test]

@@ -1,0 +1,65 @@
+{
+  "oracle_item": 10,
+  "workspace": "photo",
+  "theme": "light",
+  "state": "photo-default",
+  "scale": 1,
+  "source_rect": [1194, 163, 233, 244],
+  "sources": {
+    "gtk": {
+      "frame": "sweepS38/photo/gtk/light/photo-default.png",
+      "rgb_sha256": "0410610fc3209ab4e8a4a0bc30bb5d57c3005c2104d46a614c6cf65b3194bc3c"
+    },
+    "gpu": {
+      "frame": "sweepS38/photo/gpu/light/photo-default.png",
+      "rgb_sha256": "648563b09772be92f6b316aec4f2c6ba3e1895f011294794e45d2408bb10b953"
+    }
+  },
+  "features": [
+    {
+      "feature": "photo-histogram",
+      "states": ["photo-default", "photo-panel-histogram"],
+      "expected": {
+        "histogram/panel/histogram": ["local_fraction"],
+        "histogram/checkbox/log counts": ["bounds_px"],
+        "histogram/label/exact": ["bounds_px"]
+      },
+      "landmarks": [
+        {"name": "Left axis tick below the plot", "element": "histogram/panel/histogram", "rect": [8, 238, 13, 18]},
+        {"name": "Right axis tick below the plot", "element": "histogram/panel/histogram", "rect": [229, 238, 12, 18]},
+        {"name": "Left axis tick inside the plot", "element": "histogram/panel/histogram", "rect": [9, 215, 13, 17]},
+        {"name": "Right axis tick inside the plot", "element": "histogram/panel/histogram", "rect": [219, 215, 14, 17]},
+        {"name": "Upper right plot frame", "element": "histogram/panel/histogram", "rect": [203, 74, 29, 8]}
+      ],
+      "capture": {
+        "gtk": {
+          "logical_size": [233, 244],
+          "meta": {"panels": {"histogram": [-7, -73, 247, 324]}},
+          "a11y": {
+            "nodes": [
+              {"role": "label", "name": "0", "path": [0, 0, 0, 0, 0, 0, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 2, 0], "states": ["sensitive", "showing", "visible"], "window_bounds": [1, 165, 225, 18]},
+              {"role": "label", "name": "1", "path": [0, 0, 0, 0, 0, 0, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 2, 1], "states": ["sensitive", "showing", "visible"], "window_bounds": [226, 165, 6, 18]},
+              {"role": "check box", "name": "Log counts", "path": [0, 0, 0, 0, 0, 0, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 3], "states": ["focusable", "sensitive", "showing", "visible", "checkable"], "window_bounds": [1, 187, 231, 26]},
+              {"role": "label", "name": "Log counts", "path": [0, 0, 0, 0, 0, 0, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 3, 1], "states": ["sensitive", "showing", "visible"], "window_bounds": [21, 187, 211, 18], "text_bounds": [21, 187, 69, 18]},
+              {"role": "label", "name": "Exact", "path": [0, 0, 0, 0, 0, 0, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 4, 0], "states": ["sensitive", "showing", "visible"], "window_bounds": [1, 217, 176, 26], "text_bounds": [1, 221, 33, 18]}
+            ]
+          }
+        },
+        "gpu": {
+          "logical_size": [233, 244],
+          "meta": {"panels": {"histogram": [-3, -73, 243, 326]}},
+          "a11y": {
+            "nodes": [
+              {"role": "check box", "name": "Log counts", "id": "histogram-log", "path": [0, 0, 0, 8, 4], "states": ["enabled", "focusable", "sensitive", "showing", "visible", "checkable"], "window_bounds": [5, 165, 227, 18]}
+            ]
+          },
+          "inventory": {
+            "panels": {
+              "Histogram": {"rect": [-3, -73, 243, 326], "elements": [{"kind": "text_run", "rect": [5.0, 195.0, 163.0, 18.0], "text": "Exact"}]}
+            }
+          }
+        }
+      }
+    }
+  ]
+}

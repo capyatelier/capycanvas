@@ -638,6 +638,12 @@ glib::wrapper! {
     pub struct DockSurface(ObjectSubclass<allocation::DockSurface>)
         @extends gtk::Widget, @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
+pub fn drawing_work_area(widget: &gtk::Widget) -> Option<Bounds> {
+    let surface = widget.downcast_ref::<DockSurface>()?;
+    let workspace = surface.imp().owner.borrow().upgrade()?;
+    Some(workspace.resolved().work_area)
+}
+
 impl DockSurface {
     /// A retained, input-transparent drag image above docked and drawer content.
     fn set_drag_overlay(&self, overlay: Option<(gtk::gsk::RenderNode, gtk::graphene::Point)>) {

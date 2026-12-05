@@ -1,0 +1,46 @@
+{
+  "oracle_item": 11,
+  "workspace": "photo",
+  "theme": "light",
+  "state": "photo-default",
+  "scale": 1,
+  "source_rect": [1194, 536, 239, 72],
+  "sources": {
+    "gtk": {
+      "frame": "sweepS38/photo/gtk/light/photo-default.png",
+      "rgb_sha256": "2885a08501b20a19204bbd2d084d04fd115b7ddee9e08620cfeacc962310950d"
+    },
+    "gpu": {
+      "frame": "sweepS38/photo/gpu/light/photo-default.png",
+      "rgb_sha256": "c8a0b566c765461dd015d5cd77838db1248a8eb6f6f8040911caf2742bab0c64"
+    }
+  },
+  "features": [
+    {
+      "feature": "photo-properties",
+      "states": ["photo-default"],
+      "expected": {"properties/label/color mode": ["presence"], "properties/panel/properties": ["bounds_px", "local_fraction"]},
+      "landmarks": [
+        {"name": "Color mode at the bottom of the viewport", "element": "properties/panel/properties", "rect": [8, 166, 88, 18]},
+        {"name": "Scroll indicator", "element": "properties/panel/properties", "rect": [237, 117, 8, 41]}
+      ],
+      "capture": {
+        "gtk": {
+          "logical_size": [239, 72],
+          "meta": {"panels": {"properties": [-7, -116, 247, 187]}},
+          "a11y": {
+            "nodes": [
+              {"role": "label", "name": "Color mode", "path": [0, 0, 0, 0, 0, 0, 0, 5, 0, 1, 0, 0, 0, 0, 0, 0, 2, 2, 0], "states": ["sensitive", "showing", "visible"], "window_bounds": [1, 50, 83, 26], "text_bounds": [1, 54, 72, 18]}
+            ]
+          }
+        },
+        "gpu": {
+          "logical_size": [239, 72],
+          "meta": {"panels": {"properties": [-3, -114, 243, 186]}},
+          "a11y": {"nodes": []},
+          "inventory": {"panels": {"Properties": {"rect": [-3, -114, 243, 186], "elements": []}}}
+        }
+      }
+    }
+  ]
+}

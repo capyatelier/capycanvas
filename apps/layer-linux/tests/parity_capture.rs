@@ -7,6 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[path = "parity_capture/font_reference.rs"]
+mod font_reference;
+
+#[path = "parity_capture/widgets.rs"]
+mod widgets;
+
 #[path = "../../../tools/visual/parity_journey.rs"]
 mod parity_journey;
 
@@ -77,7 +83,6 @@ struct ReceiptConfig<'a> {
 
 struct StateReceipt<'a> {
     state: &'a str,
-    layers_rect: Option<[f64; 4]>,
     opener_rect: Option<[f64; 4]>,
     popup_rect: Option<[f64; 4]>,
     rename_rect: Option<[f64; 4]>,
@@ -186,79 +191,92 @@ fn active_in_process_window() -> Option<gtk::Window> {
         .or_else(|| (mapped.len() == 1).then(|| mapped[0].clone()))
 }
 
-fn widget_bounds(selector: &str) -> Vec<[f64; 4]> {
-    fn find(widget: &gtk::Widget, selector: &str, found: &mut Vec<gtk::Widget>) {
-        if !widget.is_mapped() { return; }
-        let matches = |name: &str| selector.strip_suffix('*').map_or(name == selector, |prefix| name.starts_with(prefix));
-        if (matches(&widget.widget_name()) || matches(widget.type_().name())
-            || widget.css_classes().iter().any(|class| matches(class))
-            || selector.strip_prefix("label:").is_some_and(|text| widget.downcast_ref::<gtk::Label>().is_some_and(|label| label.text() == text))
-            || selector.strip_prefix("model-button:").is_some_and(|text|
-                widget.type_().name() == "GtkModelButton" && widget.property::<String>("text") == text)
-            || selector == "column-drawer-root" && widget.widget_name().strip_prefix("column-drawer-").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())))
-            && widget.width() > 0 && widget.height() > 0
-            && !found.contains(widget)
-        {
-            found.push(widget.clone());
-        }
-        let mut child = widget.first_child();
-        while let Some(node) = child {
-            find(&node, selector, found);
-            child = node.next_sibling();
-        }
+fn find_widgets(widget: &gtk::Widget, selector: &str, found: &mut Vec<gtk::Widget>) {
+    if !widget.is_mapped() { return; }
+    let matches = |name: &str| selector.strip_suffix('*').map_or(name == selector, |prefix| name.starts_with(prefix));
+    if (matches(&widget.widget_name()) || matches(widget.type_().name())
+        || widget.css_classes().iter().any(|class| matches(class))
+        || selector.strip_prefix("label:").is_some_and(|text| widget.downcast_ref::<gtk::Label>().is_some_and(|label| label.text() == text))
+        || selector.split_once(':').is_some_and(|(query, text)|
+            matches!(query, "model-button-checked" | "model-button-unchecked")
+                && widget.type_().name() == "GtkModelButton" && widget.property::<String>("text") == text
+                && widget.find_property("active").is_some() && widget.property::<bool>("active") == (query == "model-button-checked"))
+        || selector == "column-drawer-root" && widget.widget_name().strip_prefix("column-drawer-").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())))
+        && widget.width() > 0 && widget.height() > 0
+        && !found.contains(widget)
+    {
+        found.push(widget.clone());
     }
-    fn bounds(widget: gtk::Widget, window: &gtk::Window, popup_label: bool) -> Option<[f64; 4]> {
-        let popup = widget.is::<gtk::Popover>() || widget.type_().name() == "GtkTooltipWindow";
-        let widget = if popup {
-            widget.first_child().filter(|child| child.is_mapped())?
-        } else { widget };
-        let native = widget.native()?;
-        let root_surface = window.surface()?;
-        let mut surface = native.surface()?;
-        if surface == root_surface {
-            if popup || popup_label { return None; }
-            let r = widget.compute_bounds(window)?;
-            return Some([r.x().into(), r.y().into(), r.width().into(), r.height().into()]);
-        }
-        let native_widget = native.clone().dynamic_cast::<gtk::Widget>().ok()?;
-        let rect = widget.compute_bounds(&native_widget)?;
-        let (tx, ty) = native.surface_transform();
-        let mut x = f64::from(rect.x()) - tx;
-        let mut y = f64::from(rect.y()) - ty;
-        let w = f64::from(rect.width());
-        let h = f64::from(rect.height());
-        if x < 0.0 || y < 0.0 || w <= 0.0 || h <= 0.0
-            || x + w > f64::from(surface.width()) || y + h > f64::from(surface.height())
-        { return None; }
-        while surface != root_surface {
-            let popup = surface.dynamic_cast::<gtk::gdk::Popup>().ok()?;
-            x += f64::from(popup.position_x());
-            y += f64::from(popup.position_y());
-            surface = popup.parent()?;
-        }
-        if x < 0.0 || y < 0.0 || x + w > f64::from(root_surface.width())
-            || y + h > f64::from(root_surface.height())
-        { return None; }
-        Some([x, y, w, h])
+    let mut child = widget.first_child();
+    while let Some(node) = child {
+        find_widgets(&node, selector, found);
+        child = node.next_sibling();
     }
+}
+fn window_rect(widget: gtk::Widget, window: &gtk::Window, popup_label: bool) -> Option<[f64; 4]> {
+    let popup = widget.is::<gtk::Popover>() || widget.type_().name() == "GtkTooltipWindow";
+    let widget = if widget.is::<gtk::Popover>() {
+        widget.first_child().filter(|child| child.is_mapped())?
+    } else { widget };
+    let native = widget.native()?;
+    let root_surface = window.surface()?;
+    let mut surface = native.surface()?;
+    if surface == root_surface {
+        if popup || popup_label { return None; }
+        let r = widget.compute_bounds(window)?;
+        return Some([r.x().into(), r.y().into(), r.width().into(), r.height().into()]);
+    }
+    let native_widget = native.clone().dynamic_cast::<gtk::Widget>().ok()?;
+    let rect = widget.compute_bounds(&native_widget)?;
+    let (tx, ty) = native.surface_transform();
+    let mut x = f64::from(rect.x()) + tx;
+    let mut y = f64::from(rect.y()) + ty;
+    let w = f64::from(rect.width());
+    let h = f64::from(rect.height());
+    if x < 0.0 || y < 0.0 || w <= 0.0 || h <= 0.0
+        || x + w > f64::from(surface.width()) || y + h > f64::from(surface.height())
+    { return None; }
+    while surface != root_surface {
+        let popup = surface.dynamic_cast::<gtk::gdk::Popup>().ok()?;
+        x += f64::from(popup.position_x());
+        y += f64::from(popup.position_y());
+        surface = popup.parent()?;
+    }
+    if x < 0.0 || y < 0.0 || x + w > f64::from(root_surface.width())
+        || y + h > f64::from(root_surface.height())
+    { return None; }
+    Some([x, y, w, h])
+}
 
+fn tooltip_observation(window: &gtk::Window) -> Option<Value> {
+    let mut tooltips = Vec::new();
+    find_widgets(window.upcast_ref(), "GtkTooltipWindow", &mut tooltips);
+    if tooltips.is_empty() { return None; }
+    let [tooltip] = tooltips.as_slice() else { return Some(json!({"mapped":true})); };
+    let rect = window_rect(tooltip.clone(), window, true);
+    let mut labels = Vec::new();
+    find_widgets(tooltip, "GtkLabel", &mut labels);
+    let mut labels = labels.iter().filter_map(|label| label.downcast_ref::<gtk::Label>())
+        .filter(|label| !label.text().is_empty());
+    let label = labels.next().filter(|_| labels.next().is_none());
+    let label_rect = label.and_then(|label| window_rect(label.clone().upcast(), window, true));
+    Some(json!({"text":label.map(|label|label.text().to_string()),"rect":rect,"label_rect":label_rect}))
+}
+
+fn widget_bounds(selector: &str) -> Vec<[f64; 4]> {
     let Some(window) = active_in_process_window() else { return Vec::new(); };
     let (name, descendant) = selector.split_once('>').map_or((selector, None), |(a, b)| (a, Some(b)));
-    let mut widgets = Vec::new();
-    find(window.upcast_ref(), name, &mut widgets);
-    if name == "GtkTooltipWindow" {
-        let toplevels = gtk::Window::toplevels();
-        for i in 0..toplevels.n_items() {
-            if let Some(root) = toplevels.item(i).and_then(|item| item.downcast::<gtk::Widget>().ok()) {
-                find(&root, name, &mut widgets);
-            }
-        }
+    if let Some(text) = name.strip_prefix("tooltip:") {
+        return tooltip_observation(&window).filter(|tooltip| tooltip["text"].as_str() == Some(text))
+            .and_then(|tooltip| serde_json::from_value(tooltip["rect"].clone()).ok()).into_iter().collect();
     }
+    let mut widgets = Vec::new();
+    find_widgets(window.upcast_ref(), name, &mut widgets);
     if let Some(descendant) = descendant {
         let ancestors = std::mem::take(&mut widgets);
-        for ancestor in ancestors { find(&ancestor, descendant, &mut widgets); }
+        for ancestor in ancestors { find_widgets(&ancestor, descendant, &mut widgets); }
     }
-    widgets.into_iter().filter_map(|widget| bounds(widget, &window, name.starts_with("label:") || name.starts_with("model-button:"))).collect()
+    widgets.into_iter().filter_map(|widget| window_rect(widget, &window, name.starts_with("label:") || name.starts_with("model-button-"))).collect()
 }
 
 struct CursorProbe(PathBuf);
@@ -292,6 +310,10 @@ impl CursorProbe {
             .and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default()
     }
 
+    fn drawing_view(&self, details: bool) -> Value {
+        self.request(&json!({"type":"drawing_view","details":details})).unwrap_or(Value::Null)
+    }
+
     fn reduced_motion(&self) -> Option<bool> {
         self.request(&json!({"type": "reduced_motion"}))?.as_bool()
     }
@@ -318,6 +340,15 @@ impl CursorProbe {
                 let (send, receive) = std::sync::mpsc::channel();
                 gtk::glib::idle_add_once(move || {
                     let reply = match query.get("type").and_then(Value::as_str) {
+                        Some("drawing_view") => {
+                            let details = query["details"].as_bool().unwrap_or(false);
+                            widgets::capture(details).map(|mut inventory| {
+                                if details {
+                                    inventory["native_tooltip"] = active_in_process_window().as_ref().and_then(tooltip_observation).unwrap_or(Value::Null);
+                                }
+                                inventory
+                            }).unwrap_or(Value::Null)
+                        }
                         Some("cursor") => json!(observed_cursor()),
                         Some("widget") => json!(query.get("name").and_then(Value::as_str).map(widget_bounds)),
                         Some("reduced_motion") => json!(gtk::Settings::default().map(|s| !s.is_gtk_enable_animations())),
@@ -351,6 +382,11 @@ fn query_a11y(helper: &Path, bus_addr: &str, pid: u32, kind: &str, wait_secs: &s
 }
 
 fn dump_a11y(helper: &Path, bus_addr: &str, pid: u32, out_path: &Path) -> bool {
+    let input = PathBuf::from(std::env::var_os("LAYER_NATIVE_INPUT_DIR").expect("private native input directory"));
+    let inventory = CursorProbe::new(&input).drawing_view(true);
+    let inventory_path = out_path.with_file_name(out_path.file_name().unwrap().to_str().unwrap().replace(".a11y.json",".inventory.json"));
+    std::fs::write(inventory_path,serde_json::to_vec(&inventory).unwrap()).expect("write observed GTK widget allocation inventory");
+
     Command::new("/usr/bin/python3")
         .arg(helper)
         .args(["dump", &pid.to_string()])
@@ -501,11 +537,11 @@ fn move_neutral(input: &mut RemoteInput, width: u32, height: u32) {
 fn write_state_receipt(cfg: &ReceiptConfig<'_>, rec: &StateReceipt<'_>) {
     let png = cfg.out_dir.join(format!("{}.png", rec.state));
     let a11y = cfg.out_dir.join(format!("{}.a11y.json", rec.state));
-    let mut panels = serde_json::Map::new();
-    if let Some(rect) = rec.layers_rect {
-        panels.insert("Layers".into(), json!(rect));
-    }
-    let meta = json!({
+    let inventory_path = cfg.out_dir.join(format!("{}.inventory.json",rec.state));
+    let inventory: Value = std::fs::read(&inventory_path).ok().and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let panels: serde_json::Map<_,_> = inventory["panels"].as_object().into_iter().flatten().map(|(k,p)|(k.clone(),p["rect"].clone())).collect();
+    let mut meta = json!({
+        "inventory":inventory_path,
         "run_id": cfg.run_id,
         "state": rec.state,
         "host": "gtk",
@@ -535,6 +571,7 @@ fn write_state_receipt(cfg: &ReceiptConfig<'_>, rec: &StateReceipt<'_>) {
         "step": rec.step,
         "exists": png.is_file(),
     });
+    parity_journey::workspace::metadata(&mut meta,&inventory,rec.state,&a11y);
     let meta_path = cfg.out_dir.join(format!("{}.meta.json", rec.state));
     std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).expect("serialize meta"))
         .expect("write meta");
@@ -731,7 +768,27 @@ fn native_parity_capture() {
         brush_preset: &brush_preset,
     };
 
+    let (_, id) = parity_journey::workspace::workspace();
+    let matrix = states.iter().any(|s|parity_journey::workspace::drawing_state(s));
+    let states = if matrix {
+        let observed = cursor_probe.drawing_view(false);
+        let button = (observed["workspace_id"] != id).then(|| parity_journey::workspace::bounds(&observed["workspace_buttons"][id])).flatten();
+        let view = parity_journey::workspace::switch(|| cursor_probe.drawing_view(false),button,&mut |e|perform_journey(&mut input,e));
+        parity_journey::workspace::expand(states,&view)
+    } else { states };
     for state in &states {
+        if parity_journey::workspace::drawing_state(state) {
+            if let Some((_,panel))=state.split_once("-panel-") {
+                parity_journey::workspace::activate(panel,||cursor_probe.drawing_view(false),&mut |e|perform_journey(&mut input,e));
+            }
+            move_neutral(&mut input,width,height);
+            input.perform(json!([{"capture":state}]));
+            let ok=dump_a11y(&a11y_helper,&bus_addr,pid,&out_dir.join(format!("{state}.a11y.json")));
+            let (cursor,cursor_source)=cursor_probe.read();
+            write_state_receipt(&cfg,&StateReceipt {state,opener_rect:None,popup_rect:None,rename_rect:None,target_rect:None,target_name:Some(state),point:None,
+                menu_popup_mapped:false,rename_focused:None,rename_editable:None,cursor,cursor_source,a11y_ok:ok,status:"captured",step:"observed drawing workspace"});
+            continue;
+        }
         let layers_rect = query_a11y(&a11y_helper, &bus_addr, pid, "layers-panel", "2.0")
             .and_then(|v| rect_array(&v));
 
@@ -750,7 +807,6 @@ fn native_parity_capture() {
                     &cfg,
                     &StateReceipt {
                         state,
-                        layers_rect,
                         opener_rect: None,
                         popup_rect: None,
                         rename_rect: None,
@@ -787,7 +843,6 @@ fn native_parity_capture() {
                         &cfg,
                         &StateReceipt {
                             state,
-                            layers_rect,
                             opener_rect: None,
                             popup_rect: None,
                             rename_rect: None,
@@ -810,7 +865,6 @@ fn native_parity_capture() {
                         &cfg,
                         &StateReceipt {
                             state,
-                            layers_rect,
                             opener_rect: None,
                             popup_rect: None,
                             rename_rect: None,
@@ -864,7 +918,6 @@ fn native_parity_capture() {
                         &cfg,
                         &StateReceipt {
                             state,
-                            layers_rect,
                             opener_rect: None,
                             popup_rect: None,
                             rename_rect: None,
@@ -886,7 +939,6 @@ fn native_parity_capture() {
                         &cfg,
                         &StateReceipt {
                             state,
-                            layers_rect,
                             opener_rect: None,
                             popup_rect: None,
                             rename_rect: None,
@@ -930,7 +982,6 @@ fn native_parity_capture() {
                         &cfg,
                         &StateReceipt {
                             state,
-                            layers_rect,
                             opener_rect,
                             popup_rect,
                             rename_rect: None,
@@ -952,7 +1003,6 @@ fn native_parity_capture() {
                         &cfg,
                         &StateReceipt {
                             state,
-                            layers_rect,
                             opener_rect: None,
                             popup_rect: None,
                             rename_rect: None,
@@ -1008,7 +1058,6 @@ fn native_parity_capture() {
                         &cfg,
                         &StateReceipt {
                             state,
-                            layers_rect,
                             opener_rect: label_rect,
                             popup_rect: None,
                             rename_rect,
@@ -1030,7 +1079,6 @@ fn native_parity_capture() {
                         &cfg,
                         &StateReceipt {
                             state,
-                            layers_rect,
                             opener_rect: None,
                             popup_rect: None,
                             rename_rect: None,
@@ -1053,6 +1101,7 @@ fn native_parity_capture() {
                 let query = |kind: &str| parity_journey::rect(&a11y_helper, &bus_addr, pid, kind);
                 let locate = |kind: &str| match kind {
                     "horizontal-size" => cursor_probe.widget("tool-setting-size>GtkScale").filter(|_| query(kind).is_some()),
+                    "header-zen" => cursor_probe.widget("zen-capy"),
                     "native-bubble" => cursor_probe.widget("tool-bubble"),
                     "system-clock" => cursor_probe.widget("system-clock").filter(|_| query(kind).is_some()),
                     "document-tabs" => (cursor_probe.widgets("document-tab").len() >= 2).then(|| cursor_probe.widget("document-tabs")).flatten(),
@@ -1066,20 +1115,21 @@ fn native_parity_capture() {
                         &cursor_probe.widgets("column-scroll-*"),
                         &cursor_probe.widgets("column-icon-*"),
                     ),
+                    kind if kind.starts_with("mounted-panel:") => parity_journey::workspace::bounds(&cursor_probe.drawing_view(false)["panels"][&kind[14..]]["rect"]),
                     "native-drawer" => {
                         let roots = cursor_probe.widgets("column-drawer-root");
                         (roots.len() == 1).then(|| roots[0])
                     },
                     "drawer-setting-off" | "drawer-setting-on" => {
-                        let buttons = cursor_probe.widgets("model-button:Open individual panels");
-                        let [rect] = buttons.as_slice() else { return None };
-                        let point = [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5];
-                        query(&format!("{kind}@{},{}", point[0], point[1])).map(|_| *rect)
+                        let selector = if kind == "drawer-setting-on" { "model-button-checked:Open individual panels" }
+                            else { "model-button-unchecked:Open individual panels" };
+                        let buttons = cursor_probe.widgets(selector);
+                        (buttons.len() == 1).then(|| buttons[0])
                     },
                     "dock-right-edge" => cursor_probe.widgets("drag-immediate").into_iter().filter(|r| r[0] > f64::from(width) * 0.5 && r[2] <= 10.0 && r[3] > 100.0).min_by(|a, b| a[0].total_cmp(&b[0])),
                     "layers-grip" => query("tab:Layers").and_then(|tab| cursor_probe.widgets("panel-tab-bar>layer-grip-symbolic").into_iter().find(|r| (r[1] - tab[1]).abs() < 24.0 && r[0] > tab[0])),
                     kind if kind.starts_with("popup:") => query(kind).and_then(|_| cursor_probe.widget("GtkPopoverMenu").or_else(|| cursor_probe.widget("GtkPopover"))),
-                    kind if kind.starts_with("tooltip:") => query(kind).and_then(|_| cursor_probe.widget("GtkTooltipWindow")),
+                    kind if kind.starts_with("tooltip:") => cursor_probe.widget(kind),
                     _ => query(kind),
                 };
                 let journey = parity_journey::run(other, [f64::from(width) * 0.5, f64::from(height) * 0.5], locate,
@@ -1096,7 +1146,7 @@ fn native_parity_capture() {
                     .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                     .and_then(|doc| captured_menu_mapped(&doc));
                 write_state_receipt(&cfg, &StateReceipt {
-                    state, layers_rect, opener_rect: journey.opener, popup_rect: journey.popup,
+                    state, opener_rect: journey.opener, popup_rect: journey.popup,
                     rename_rect: None, target_rect: journey.target, target_name: Some(state), point: journey.point,
                     menu_popup_mapped: menu_mapped.unwrap_or(false), rename_focused: None, rename_editable: None,
                     cursor, cursor_source, a11y_ok: a11y_ok && menu_mapped.is_some(), status: "captured",
@@ -1111,4 +1161,10 @@ fn native_parity_capture() {
 
     key_chord(&mut input, 0xffe9, 0xffc1, 200);
     input.finish();
+}
+
+#[test]
+#[ignore = "native font controls; use the private parity harness"]
+fn native_parity_font_reference() {
+    font_reference::capture_only();
 }

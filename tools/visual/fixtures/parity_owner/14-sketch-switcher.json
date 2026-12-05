@@ -1,0 +1,61 @@
+{
+  "oracle_item": 14,
+  "workspace": "sketch",
+  "theme": "light",
+  "state": "sketch-default",
+  "scale": 1,
+  "source_rect": [600, 0, 240, 64],
+  "sources": {
+    "gtk": {
+      "frame": "sweepS38/sketch/native-raw/gtk/light/sketch-default.png",
+      "rgb_sha256": "81cc111d1d97eda0592a34a5a77876568c6c3b661ecab40bbf4726fb5c52d625"
+    },
+    "gpu": {
+      "frame": "sweepS38/sketch/native-raw/gpu/light/sketch-default.png",
+      "rgb_sha256": "cde5b351383507cd559bb91776c256a5699d329b579c8c81f9699fed85dce232"
+    }
+  },
+  "features": [
+    {
+      "feature": "sketch-options-ink",
+      "states": ["sketch-default"],
+      "expected": {"header/button/workspace options": ["local_fraction"], "header/group/header": ["local_fraction"]},
+      "landmarks": [{"name": "ellipsis ink", "element": "header/group/header", "rect": [809, 26, 3, 12]}],
+      "sheet_crop": [186, 10, 43, 40],
+      "capture": {
+        "gtk": {
+          "logical_size": [43, 40],
+          "meta": {"header_rect": [-786, -10, 1440, 64]},
+          "a11y": {
+            "nodes": [
+              {"role": "button", "name": "Workspace options", "path": [0, 0, 0, 0, 0, 0, 0, 1, 9, 0, 0, 0, 1], "states": ["sensitive", "showing", "visible"], "window_bounds": [9, 4, 20, 26]},
+              {"role": "toggle button", "name": "Workspace options", "path": [0, 0, 0, 0, 0, 0, 0, 1, 9, 0, 0, 0, 1, 0], "states": ["focusable", "sensitive", "showing", "visible", "has-popup"], "window_bounds": [9, 4, 20, 26]}
+            ]
+          }
+        },
+        "gpu": {
+          "logical_size": [43, 40],
+          "meta": {"header_rect": [-786, -10, 1440, 64]},
+          "a11y": {
+            "nodes": [
+              {"role": "button", "name": "Workspace options", "id": "workspace-switcher-options", "path": [0, 0, 1, 8], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [14, 9, 20, 26]}
+            ]
+          }
+        }
+      }
+    },
+    {
+      "feature": "sketch-switcher",
+      "expected": {"header/group/workspace switcher": ["bounds_px"]},
+      "states": ["sketch-default"],
+      "landmarks": [
+        {"name": "outer corner radius", "element": "header/group/workspace switcher", "rect": [0, 0, 19, 19]},
+        {"name": "inner well padding", "element": "header/group/workspace switcher", "rect": [8, 3, 35, 11]}
+      ],
+      "capture": {
+        "gtk": {"logical_size": [240, 64], "meta": {"workspace_switcher_rect": [15, 14, 210, 36]}, "a11y": {"nodes": []}},
+        "gpu": {"logical_size": [240, 64], "meta": {"workspace_switcher_rect": [15, 8, 210, 48]}, "a11y": {"nodes": []}}
+      }
+    }
+  ]
+}

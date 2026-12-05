@@ -288,10 +288,10 @@ pub fn header_pill<T, O>(
     rect: Rect,
     radius: f32,
     glass: GlassState,
-) {
+) -> Option<Rect> {
     let style = theme.surface_style(class, ctx.tone);
     if style.tint.0[3] <= 0.0 && style.border.width <= 0.0 && style.shadow.blur_radius <= 0.0 {
-        return;
+        return None;
     }
     ctx.glass_surface(
         rect,
@@ -301,6 +301,7 @@ pub fn header_pill<T, O>(
         glass.mode,
         glass.include_in_backdrops,
     );
+    Some(rect)
 }
 
 pub fn header_fallback_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {

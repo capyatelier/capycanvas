@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, PngImagePlugin
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -52,13 +52,15 @@ def write_synthetic_capture_cell(
         img = make_synthetic_frame(w, h, theme, state, host)
         if (px_w, px_h) != (w, h):
             img = img.resize((px_w, px_h), Image.NEAREST)
-        img.save(png_path)
+        color = PngImagePlugin.PngInfo()
+        color.add(b"sRGB", bytes([0]))
+        img.save(png_path, pnginfo=color)
     a11y_doc = make_synthetic_a11y(host, state) if a11y is None else a11y
     a11y_path = out_dir / f"{state}.a11y.json"
     if a11y_doc is not None:
         a11y_path.write_text(json.dumps(a11y_doc))
     if cursor is None:
-        cursor = parity.STATE_SPECS[state].expected_cursor or "default"
+        cursor = parity.state_spec(state).expected_cursor or "default"
     if menu_popup_mapped is None:
         menu_popup_mapped = state == "blend-menu-open"
     if rename_focused is None and state == "rename-editor":
@@ -69,6 +71,7 @@ def write_synthetic_capture_cell(
     blend_y = 462 if host == "gtk" else 464
     blend_w = 112 if host == "gtk" else 113
     meta = {
+        "workspace_id": parity.WORKSPACE_IDS[parity.state_spec(state).workspace],
         "run_id": run_id,
         "state": state,
         "host": host,
@@ -988,6 +991,37 @@ class A11yAndMetricTests(unittest.TestCase):
             self.assertEqual(parity.find_popup_bounds(spec, a11y, meta), content)
             self.assertEqual(parity.find_target_bounds(spec, a11y, meta), content)
 
+    def test_header_hover_requires_an_observed_target_without_a_mapped_tooltip(self):
+        spec = parity.STATE_SPECS["hover-header-tool"]
+        node = {"role": "button", "name": "Zen mode (Tab)", "path": [1], "window_bounds": [6, 6, 36, 36], "states": ["visible", "showing"]}
+        cap = {"meta": {"host": "gtk"}, "a11y": {"nodes": [node]}, "inventory": {}}
+        for host, container, key, absent, present in [
+            ("gtk", cap["inventory"], "native_tooltip", None, {"text": "Zen mode (Tab)"}),
+            ("gpu", cap["meta"], "tooltip_popup_mapped", False, True),
+        ]:
+            cap["meta"]["host"] = host
+            self.assertFalse(parity.captured_semantic(cap, spec, spec.target_query))
+            container[key] = present
+            self.assertFalse(parity.captured_semantic(cap, spec, spec.target_query))
+            container[key] = absent
+            self.assertTrue(parity.captured_semantic(cap, spec, spec.target_query))
+        cap["a11y"]["nodes"] = []
+        self.assertFalse(parity.captured_semantic(cap, spec, spec.target_query))
+
+    def test_gtk_tooltip_needs_matching_popup_content_at_the_captured_location(self):
+        spec = parity.STATE_SPECS["tooltip-pen"]
+        rect = [0, 88, 73, 32]
+        meta = {"host": "gtk", "popup_rect_source": "gtk_gdk_popup_content", "popup_rect": rect}
+        cap = {"meta": meta, "a11y": {"nodes": []}, "inventory": {}}
+        self.assertFalse(parity.captured_semantic(cap, spec, spec.verify_query))
+        tip = {"text": "Pen (P)", "rect": [0, 0, 73, 32]}
+        cap["inventory"]["native_tooltip"] = tip
+        self.assertFalse(parity.captured_semantic(cap, spec, spec.verify_query))
+        tip["rect"] = rect
+        self.assertTrue(parity.captured_semantic(cap, spec, spec.verify_query))
+        tip["text"] = "Zen mode (Tab)"
+        self.assertFalse(parity.captured_semantic(cap, spec, spec.verify_query))
+
     def test_popup_interior_probe_skips_gtk_shadow_margin(self):
         gtk_img = Image.new("RGB", (1440, 900), (183, 183, 183))
         gpu_img = Image.new("RGB", (1440, 900), (183, 183, 183))
@@ -1033,16 +1067,19 @@ class EndToEndOfflineCliTests(unittest.TestCase):
             make_synthetic_frame(1280, 800, "light", "default", "gtk").save(extra_gtk / "hovered-layer-row.png")
 
             proc = subprocess.run(
-                [sys.executable, str(TOOLS_DIR / "parity.py"), "--compare-only", str(root)],
+                [sys.executable, str(TOOLS_DIR / "parity.py"), "--compare-only", str(root),
+                 "--states", ",".join(parity.DEFAULT_STATES)],
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
             summary = json.loads(proc.stdout)
+            self.assertEqual(summary["verdict"], "incomplete")
+            self.assertGreater(summary["failed_elements"], 0)
             self.assertTrue(summary["acquisition_complete"])
             self.assertEqual(summary["run_id"], "run-e2e-1")
             self.assertEqual(summary["pair_count"], 10)
-            self.assertEqual(summary["gtk_only_count"], 1)
+            self.assertEqual(summary["gtk_only_count"], 0)
             self.assertEqual(summary["gpu_only_count"], 0)
             self.assertIsNotNone(summary["max_bounds_delta"])
 
@@ -1052,7 +1089,7 @@ class EndToEndOfflineCliTests(unittest.TestCase):
             self.assertIn("# GTK vs GPU Parity Report", report_md)
             self.assertIn("`blend-menu-open`", report_md)
             self.assertIn("`rename-editor`", report_md)
-            self.assertIn("`light/hovered-layer-row`", report_md)
+            self.assertNotIn("`light/hovered-layer-row`", report_md)
 
             for theme in ("light", "dark"):
                 for state in parity.DEFAULT_STATES:
@@ -1372,7 +1409,7 @@ class EndToEndOfflineCliTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         data = json.loads(proc.stdout)
-        self.assertEqual(data["default_states"], list(parity.DEFAULT_STATES))
+        self.assertEqual(data["default_states"], list(parity.FULL_STATES))
         self.assertGreaterEqual(len(data["states"]), 5)
 
 

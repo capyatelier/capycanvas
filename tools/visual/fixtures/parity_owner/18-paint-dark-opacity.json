@@ -1,0 +1,70 @@
+{
+  "oracle_item": 18,
+  "workspace": "paint",
+  "theme": "dark",
+  "state": "panel-color",
+  "scale": 1,
+  "source_rect": [1150, 560, 242, 43],
+  "sources": {
+    "gtk": {
+      "frame": "sweepS38/paint/gtk/dark/panel-color.png",
+      "rgb_sha256": "ce06704c6b49ac2ee8e3d727f623f39d56d76bc5df1018b04ac0a4dcbe3af040"
+    },
+    "gpu": {
+      "frame": "sweepS38/paint/gpu/dark/panel-color.png",
+      "rgb_sha256": "5d10d083ac93c79711fa755627787f91c1ada91dbb7fd06a37bccf5f43375c48"
+    }
+  },
+  "features": [
+    {
+      "feature": "paint-dark-opacity",
+      "expected": {"layers/slider/opacity": ["flat_delta_e", "interior_fraction"]},
+      "states": ["paint-default", "paint-panel-layers"],
+      "landmarks": [{"name": "light-grey filled field", "element": "layers/slider/opacity", "rect": [4, 3, 26, 8]}],
+      "raster": [
+        {
+          "name": "unfilled GTK opacity field",
+          "element": "layers/slider/opacity",
+          "host": "gtk",
+          "rect": [12, 4, 16, 5],
+          "reference": [12, 30, 16, 2],
+          "min_rise": -4,
+          "max_rise": 4
+        },
+        {
+          "name": "light-grey GPU block on the Dark surrounding panel",
+          "element": "layers/slider/opacity",
+          "host": "gpu",
+          "rect": [12, 4, 16, 5],
+          "reference": [12, 30, 16, 2],
+          "min_rise": 80
+        }
+      ],
+      "capture": {
+        "gtk": {
+          "logical_size": [242, 43],
+          "meta": {"panels": {"Layers": [0, 0, 242, 43]}},
+          "a11y": {
+            "nodes": [
+              {"role": "button", "name": "Layer blend mode", "path": [0, 0, 0, 0, 0, 0, 0, 11, 0, 1, 0, 0, 0, 0, 0, 0, 0], "states": ["sensitive", "showing", "visible"], "window_bounds": [0, 5, 112, 26]},
+              {"role": "toggle button", "name": "Layer blend mode", "path": [0, 0, 0, 0, 0, 0, 0, 11, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], "states": ["focusable", "sensitive", "showing", "visible", "has-popup"], "window_bounds": [0, 5, 112, 26]},
+              {"role": "slider", "path": [0, 0, 0, 0, 0, 0, 0, 11, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0], "states": ["focusable", "horizontal", "sensitive", "showing", "visible"], "window_bounds": [118, 5, 58, 26]},
+              {"role": "button", "name": "100", "description": "Edit Layer opacity", "path": [0, 0, 0, 0, 0, 0, 0, 11, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0], "states": ["focusable", "sensitive", "showing", "visible"], "window_bounds": [182, 5, 48, 26]}
+            ]
+          }
+        },
+        "gpu": {
+          "logical_size": [242, 43],
+          "meta": {"panels": {"Layers": [0, 0, 242, 43]}},
+          "a11y": {
+            "nodes": [
+              {"role": "button", "name": "Normal", "id": "layer-blend", "path": [0, 0, 0, 12, 2], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [5, 11, 113, 26]},
+              {"role": "entry", "name": "Edit Opacity", "id": "layer-opacity", "path": [0, 0, 0, 12, 3], "states": ["editable", "enabled", "focusable", "sensitive", "showing", "single-line", "visible", "selectable-text"], "window_bounds": [130, 15, 101, 18]},
+              {"role": "slider", "name": "Opacity", "id": "layer-opacity-slider", "path": [0, 0, 0, 12, 4], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [124, 11, 113, 26]}
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

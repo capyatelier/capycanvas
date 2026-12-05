@@ -7,7 +7,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from PIL import Image
+from PIL import Image, ImageCms, PngImagePlugin
+from capture_colors import read_parity_capture
 
 SCRIPT = Path(__file__).with_name("compare.py")
 GAMMA22_PROFILE = base64.b64decode(
@@ -182,6 +183,42 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(report["dimensions"], [3, 2])
         self.assertEqual(report["exact_different_pixels"], 1)
         self.assertEqual(report["maximum_channel_error"], 7)
+
+    def test_native_parity_preserves_raw_crops_and_normalizes_declared_transfer(self):
+        path = self.root / "reference.png"
+        Image.new("RGB", (3, 2), (8, 32, 128)).save(path)
+        self.declare_native_encoding()
+        raw, measured, description = read_parity_capture(path)
+        self.assertEqual(raw.getpixel((0, 0)), (8, 32, 128))
+        self.assertEqual(measured.getpixel((0, 0)), (2, 26, 129))
+        self.assertIn("gamma 2.2", description)
+        self.declare_native_encoding(transfer=7)
+        _, srgb, _ = read_parity_capture(path)
+        self.assertEqual(raw.tobytes(), srgb.tobytes())
+
+    def test_native_parity_requires_consistent_evidence(self):
+        path = self.root / "reference.png"
+        with self.assertRaisesRegex(ValueError, "missing native color"):
+            read_parity_capture(path)
+        self.declare_native_encoding(primaries=5)
+        with self.assertRaisesRegex(ValueError, "invalid capture colorimetry"):
+            read_parity_capture(path)
+        self.declare_native_encoding()
+        tagged = PngImagePlugin.PngInfo()
+        tagged.add(b"sRGB", bytes([0]))
+        self.reference.save(path, pnginfo=tagged)
+        with self.assertRaisesRegex(ValueError, "conflicting sRGB"):
+            read_parity_capture(path)
+        self.reference.save(path, icc_profile=ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+        with self.assertRaisesRegex(ValueError, "ICC declarations disagree"):
+            read_parity_capture(path)
+        Image.new("RGBA", (3, 2), (30, 40, 50, 0)).save(path)
+        with self.assertRaisesRegex(ValueError, "opaque editor screenshot"):
+            read_parity_capture(path)
+        self.reference.save(path)
+        path.with_suffix(".json").write_text(json.dumps({"dimensions": [2, 3], "pixel_encoding": "gamma22-on-srgb"}))
+        with self.assertRaisesRegex(ValueError, "dimensions disagree"):
+            read_parity_capture(path)
 
     def test_transparency_cannot_conceal_missing_canvas(self):
         result = self.run_compare(Image.new("RGBA", (3, 2), (20, 40, 60, 0)))

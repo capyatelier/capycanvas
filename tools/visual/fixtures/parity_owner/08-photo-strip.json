@@ -1,0 +1,88 @@
+{
+  "oracle_item": 8,
+  "workspace": "photo",
+  "theme": "light",
+  "state": "photo-default",
+  "scale": 1,
+  "source_rect": [696, 47, 613, 38],
+  "sources": {
+    "gtk": {
+      "frame": "sweepS38/photo/gtk/light/photo-default.png",
+      "rgb_sha256": "84fb6e5f7d663f8b582ede0fd8c94e9bd1249d7689041a61e8c40c6be9bfc953"
+    },
+    "gpu": {
+      "frame": "sweepS38/photo/gpu/light/photo-default.png",
+      "rgb_sha256": "e835780bd34f83ca5b4020cacb3a5ca47aa9c91b07d2804fc6e2045172cd4a57"
+    }
+  },
+  "features": [
+    {
+      "feature": "photo-strip",
+      "states": ["photo-default"],
+      "expected": {
+        "commands/panel/commands": ["local_fraction"],
+        "commands/label/hardness": ["extent_px", "local_fraction"],
+        "commands/label/smoothing": ["extent_px", "local_fraction"],
+        "commands/entry/edit strength": ["bounds_px", "local_fraction"],
+        "commands/slider/hardness": ["bounds_px"],
+        "commands/slider/smoothing": ["bounds_px"]
+      },
+      "landmarks": [
+        {"name": "Hardness label ending", "element": "commands/label/hardness", "rect": [43, 4, 21, 12]},
+        {"name": "Smoothing label ending", "element": "commands/label/smoothing", "rect": [48, 4, 24, 12]},
+        {"name": "Strength percent sign", "element": "commands/panel/commands", "rect": [876, 9, 14, 17]}
+      ],
+      "capture": {
+        "gtk": {
+          "logical_size": [613, 38],
+          "meta": {"panels": {"commands": [-690, 1, 1428, 36]}},
+          "a11y": {
+            "nodes": [
+              {"role": "label", "name": "Strength", "description": "Strength — double-click to reset", "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 9, 4, 0], "states": ["sensitive", "showing", "visible"], "window_bounds": [19, 6, 60, 26], "text_bounds": [19, 10, 50, 18]},
+              {"role": "slider", "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 9, 4, 1, 0, 0], "states": ["focusable", "horizontal", "sensitive", "showing", "visible"], "window_bounds": [83, 6, 60, 26]},
+              {"role": "button", "name": "100 %", "description": "Edit Strength", "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 9, 4, 1, 0, 1, 0, 0], "states": ["focusable", "sensitive", "showing", "visible"], "window_bounds": [145, 6, 63, 26]},
+              {"role": "label", "name": "100 %", "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 9, 4, 1, 0, 1, 0, 0, 0, 0, 0, 0], "states": ["sensitive", "showing", "visible"], "window_bounds": [147, 10, 47, 18], "text_bounds": [147, 10, 32, 18]},
+              {"role": "label", "name": "Hardness", "description": "Hardness — double-click to reset", "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 9, 5, 0], "states": ["sensitive", "showing", "visible"], "window_bounds": [220, 6, 67, 26], "text_bounds": [220, 10, 58, 18]},
+              {"role": "slider", "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 9, 5, 1, 0, 0], "states": ["focusable", "horizontal", "sensitive", "showing", "visible"], "window_bounds": [291, 6, 60, 26]},
+              {"role": "button", "name": "96 %", "description": "Edit Hardness", "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 9, 5, 1, 0, 1, 0, 0], "states": ["focusable", "sensitive", "showing", "visible"], "window_bounds": [353, 6, 63, 26]},
+              {"role": "label", "name": "96 %", "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 9, 5, 1, 0, 1, 0, 0, 0, 0, 0, 0], "states": ["sensitive", "showing", "visible"], "window_bounds": [359, 10, 38, 18], "text_bounds": [359, 10, 23, 18]},
+              {"role": "label", "name": "Smoothing", "description": "Smoothing — double-click to reset", "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 9, 6, 0], "states": ["sensitive", "showing", "visible"], "window_bounds": [428, 6, 75, 26], "text_bounds": [428, 10, 66, 18]},
+              {"role": "slider", "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 9, 6, 1, 0, 0], "states": ["focusable", "horizontal", "sensitive", "showing", "visible"], "window_bounds": [507, 6, 60, 26]},
+              {"role": "button", "name": "10", "description": "Edit Smoothing", "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 9, 6, 1, 0, 1, 0, 0], "states": ["focusable", "sensitive", "showing", "visible"], "window_bounds": [569, 6, 41, 26]},
+              {"role": "label", "name": "10", "path": [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 9, 6, 1, 0, 1, 0, 0, 0, 0, 0, 0], "states": ["sensitive", "showing", "visible"], "window_bounds": [573, 10, 20, 18], "text_bounds": [573, 10, 10, 18]}
+            ]
+          }
+        },
+        "gpu": {
+          "logical_size": [613, 38],
+          "meta": {"panels": {"commands": [-690, 1, 1428, 36]}},
+          "a11y": {
+            "nodes": [
+              {"role": "entry", "name": "Edit Strength", "id": "tool-setting-flow", "path": [0, 0, 0, 6, 10], "states": ["editable", "enabled", "focusable", "sensitive", "showing", "single-line", "visible", "selectable-text"], "window_bounds": [162, 11, 36, 15]},
+              {"role": "slider", "name": "Strength", "id": "tool-setting-flow-slider", "path": [0, 0, 0, 6, 11], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [62, 11, 96, 16]},
+              {"role": "entry", "name": "Edit Hardness", "id": "tool-setting-hardness", "path": [0, 0, 0, 6, 12], "states": ["editable", "enabled", "focusable", "sensitive", "showing", "single-line", "visible", "selectable-text"], "window_bounds": [364, 11, 36, 15]},
+              {"role": "slider", "name": "Hardness", "id": "tool-setting-hardness-slider", "path": [0, 0, 0, 6, 13], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [264, 11, 96, 16]},
+              {"role": "entry", "name": "Edit Smoothing", "id": "tool-setting-smoothing_strength", "path": [0, 0, 0, 6, 14], "states": ["editable", "enabled", "focusable", "sensitive", "showing", "single-line", "visible", "selectable-text"], "window_bounds": [574, 11, 36, 15]},
+              {"role": "slider", "name": "Smoothing", "id": "tool-setting-smoothing_strength-slider", "path": [0, 0, 0, 6, 15], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [474, 11, 96, 16]}
+            ]
+          },
+          "inventory": {
+            "panels": {
+              "Commands": {
+                "rect": [-690, 1, 1428, 36],
+                "elements": [
+                  {"kind": "text_run", "rect": [2.0, 11.0, 58.4, 16.0], "text": "Strength"},
+                  {"kind": "text_run", "rect": [162.4, 11.5, 36.0, 15.0], "text": "100 %"},
+                  {"kind": "text_run", "rect": [204.4, 11.0, 58.4, 16.0], "text": "Hardness"},
+                  {"kind": "text_run", "rect": [364.8, 11.5, 36.0, 15.0], "text": "96 %"},
+                  {"kind": "text_run", "rect": [406.8, 11.0, 65.2, 16.0], "text": "Smoothing"},
+                  {"kind": "text_run", "rect": [574.0, 11.5, 36.0, 15.0], "text": "10"}
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

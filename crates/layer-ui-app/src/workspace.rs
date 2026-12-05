@@ -29,7 +29,6 @@ use crate::{
     glass::GlassSurfaceId,
     hit::{ComponentKey, PanelSlot},
     host::{CapyCtx, HostState},
-    inventory::PanelInventory,
     panel_ctx::{PanelRenderOutput, paint_mounted_panel},
     panels::AppIntent,
     property_nodes::PropertyTarget,
@@ -672,7 +671,7 @@ impl MountedDockSurface {
                 if interactive && !g.tabs_visible && let Some(grip) = preferred_grip {
                     declare_group_grip(out, group_node_id, NodeId(a11y::GROUP_GRIP_BASE + u64::from(gid)), gid, grip, loc);
                 }
-                self.panel_output.inventory = f.want_inventory.then(|| PanelInventory::new(format!("{active:?}"), rect));
+                self.panel_output.inventory_panel(f.want_inventory, active, rect);
                 paint_mounted_panel(s, f, out, slot, active, body, group_node_id, snapshot,
                     Some((layout, g)), &mut self.panel_output);
                 if let Some(grip) = footer_grip {

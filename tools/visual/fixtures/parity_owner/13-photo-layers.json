@@ -1,0 +1,59 @@
+{
+  "oracle_item": 13,
+  "workspace": "photo",
+  "theme": "light",
+  "state": "photo-layers",
+  "scale": 1,
+  "source_rect": [1187, 644, 247, 41],
+  "sources": {
+    "gtk": {
+      "frame": "sweepS38/photo/gtk/light/photo-layers.png",
+      "rgb_sha256": "0f7afa869ecd64415739615ab4a569f00886b8cd33c70dfebdbe529973af7861"
+    },
+    "gpu": {
+      "frame": "sweepS38/photo/gpu/light/photo-layers.png",
+      "rgb_sha256": "fab0b9016e5874a0a9f049f21c36ada52d279564672e662e57a0e1b06f448db0"
+    }
+  },
+  "features": [
+    {
+      "feature": "photo-layers",
+      "expected": {
+        "layers/slider/opacity": ["bounds_px", "interior_fraction"],
+        "layers/button/layer blend mode": ["interior_fraction"],
+        "layers/entry/edit opacity": ["interior_fraction"]
+      },
+      "states": ["photo-default", "photo-panel-layers"],
+      "landmarks": [
+        {"name": "blend chevron", "element": "layers/button/layer blend mode", "rect": [96, 5, 14, 16]},
+        {"name": "opacity track / number field fill", "element": "layers/slider/opacity", "rect": [4, 3, 26, 8]},
+        {"name": "opacity value", "element": "layers/entry/edit opacity", "rect": [5, 4, 34, 11]}
+      ],
+      "capture": {
+        "gtk": {
+          "logical_size": [247, 41],
+          "meta": {"panels": {"Layers": [0, 0, 247, 41]}},
+          "a11y": {
+            "nodes": [
+              {"role": "button", "name": "Layer blend mode", "path": [0, 0, 0, 0, 0, 0, 0, 6, 0, 1, 0, 0, 0, 0, 0, 0, 0], "states": ["sensitive", "showing", "visible"], "window_bounds": [0, 5, 115, 26]},
+              {"role": "toggle button", "name": "Layer blend mode", "path": [0, 0, 0, 0, 0, 0, 0, 6, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], "states": ["focusable", "sensitive", "showing", "visible", "has-popup"], "window_bounds": [0, 5, 115, 26]},
+              {"role": "slider", "path": [0, 0, 0, 0, 0, 0, 0, 6, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0], "states": ["focusable", "horizontal", "sensitive", "showing", "visible"], "window_bounds": [121, 5, 60, 26]},
+              {"role": "button", "name": "100", "description": "Edit Layer opacity", "path": [0, 0, 0, 0, 0, 0, 0, 6, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0], "states": ["focusable", "sensitive", "showing", "visible"], "window_bounds": [187, 5, 48, 26]}
+            ]
+          }
+        },
+        "gpu": {
+          "logical_size": [247, 41],
+          "meta": {"panels": {"Layers": [0, 0, 247, 41]}},
+          "a11y": {
+            "nodes": [
+              {"role": "button", "name": "Normal", "id": "layer-blend", "path": [0, 0, 0, 10, 2], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [9, 12, 113, 26]},
+              {"role": "entry", "name": "Edit Opacity", "id": "layer-opacity", "path": [0, 0, 0, 10, 3], "states": ["editable", "enabled", "focusable", "sensitive", "showing", "single-line", "visible", "selectable-text"], "window_bounds": [134, 16, 101, 18]},
+              {"role": "slider", "name": "Opacity", "id": "layer-opacity-slider", "path": [0, 0, 0, 10, 4], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [128, 12, 113, 26]}
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

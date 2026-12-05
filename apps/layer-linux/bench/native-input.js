@@ -17,39 +17,41 @@ if (!output) throw new Error('Set LAYER_NATIVE_INPUT_DIR to an empty temporary d
 // incremental window damage. WidgetPaintable.render_texture cannot test that.
 const captureDir = GLib.getenv('LAYER_NATIVE_CAPTURE_DIR');
 imports.searchPath.unshift(GLib.path_get_dirname(imports.system.programPath));
-const windowCapture = new imports['window-capture'].WindowCapture(captureDir, GLib.getenv('LAYER_NATIVE_CAPTURE_ENCODING'));
-const monitorCapture = new imports['window-capture'].WindowCapture(captureDir, GLib.getenv('LAYER_NATIVE_CAPTURE_ENCODING'));
+const {WindowCapture} = imports['window-capture'];
+const encoding = GLib.getenv('LAYER_NATIVE_CAPTURE_ENCODING');
+const stillCapture = new WindowCapture(captureDir, encoding);
+const recordingCapture = new WindowCapture(captureDir, encoding);
 let captureFailure;
-let capturePipeline, captureSink;
-const captureFrame = name => {
-    if (!captureDir || !/^[a-z0-9-]+$/.test(name)) throw Error('Invalid native capture request');
-    return monitorCapture.capture({name, maximized: false, monitor: true});
-};
-const recording = {name: null, samples: [], timer: 0, events: [], sink: null, window: false};
+const recording = {name: null, samples: [], timer: 0, events: [], sink: null};
 const pullRecorded = () => {
     for (let sample; (sample = recording.sink.try_pull_sample(0));)
         recording.samples.push({sample, ns: GLib.get_monotonic_time() * 1000});
 };
-const startRecording = (name, sink = captureSink, window = false) => {
-    if (!captureDir || !/^[a-z0-9-]+$/.test(name) || recording.name || !sink)
+const startRecording = (name, monitor, maximized = false) => {
+    const validName = monitor ? /^[a-z0-9-]+$/ : /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+    if (!captureDir || typeof name !== 'string' || !validName.test(name) || recording.name)
         throw Error('Invalid native recording request');
+    if (!recordingCapture.active) recordingCapture.begin(name, maximized, true, monitor);
+    if (recordingCapture.error) throw recordingCapture.error;
+    if (GLib.get_monotonic_time() >= recordingCapture.active.deadline)
+        throw Error(`Compositor recording timed out: ${name}`);
+    const sink = recordingCapture.active.sink;
+    if (!sink?.last_sample) return false;
     recording.name = name;
     recording.sink = sink;
-    recording.window = window;
-    const sample = sink.try_pull_sample(0) ?? sink.last_sample;
-    recording.samples = sample ? [{sample, ns: GLib.get_monotonic_time() * 1000}] : [];
+    recording.samples = [{sample: sink.try_pull_sample(0) ?? sink.last_sample, ns: GLib.get_monotonic_time() * 1000}];
     recording.events = [];
-    sink.set_property('max-buffers', 600);
     recording.timer = GLib.timeout_add(GLib.PRIORITY_HIGH, 2, () => {
         pullRecorded();
         return GLib.SOURCE_CONTINUE;
     });
+    return true;
 };
 const stopRecording = () => {
     if (!recording.name) throw Error('No native recording is active');
     GLib.source_remove(recording.timer);
     pullRecorded();
-    recording.sink.set_property('max-buffers', 1);
+    if (recordingCapture.error) throw recordingCapture.error;
     const {Gst, GstVideo} = imports.gi;
     const directory = `${captureDir}/${recording.name}`;
     GLib.mkdir_with_parents(directory, 0o755);
@@ -65,7 +67,7 @@ const stopRecording = () => {
     GLib.file_set_contents(`${directory}/frames.json`, JSON.stringify(frames));
     GLib.file_set_contents(`${directory}/events.json`, JSON.stringify(recording.events));
     print(`Recorded ${frames.length} compositor frames: ${recording.name}`);
-    if (recording.window) windowCapture.close();
+    recordingCapture.close();
     recording.name = null;
     recording.samples = [];
     recording.sink = null;
@@ -158,11 +160,10 @@ const process = launcher.spawnv(launch);
 let passed = false;
 process.wait_async(null, (p, result) => {
     p.wait_finish(result);
-    if (windowCapture.active || monitorCapture.active) captureFailure ??= Error('Test exited during compositor capture');
-    windowCapture.close();
-    monitorCapture.close();
-    passed = p.get_successful() && !captureFailure && !windowCapture.error && !monitorCapture.error;
-    if (capturePipeline) capturePipeline.set_state(imports.gi.Gst.State.NULL);
+    if (stillCapture.active || recordingCapture.active) captureFailure ??= Error('Test exited during compositor capture');
+    stillCapture.close();
+    recordingCapture.close();
+    passed = p.get_successful() && !captureFailure && !stillCapture.error && !recordingCapture.error;
     tabletProxy?.force_exit();
     loop.quit();
 });
@@ -187,20 +188,6 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             [{'remote-desktop-session-id': new GLib.Variant('s', id)}])[0];
         touchStream = castCall(path, `${cast}.Session`, 'RecordMonitor', '(sa{sv})',
             ['', captureDir ? {'cursor-mode': new GLib.Variant('u', 0)} : {}])[0];
-        if (captureDir) {
-            sessionBus.signal_subscribe(cast, `${cast}.Stream`, 'PipeWireStreamAdded', touchStream,
-                null, Gio.DBusSignalFlags.NONE, (_connection, _sender, _path, _iface, _signal, params) => {
-                    print(`Compositor capture stream: ${params.deep_unpack()[0]}`);
-                    const {Gst, GstApp, GstVideo, GdkPixbuf} = imports.gi;
-                    Gst.init(null);
-                    capturePipeline = Gst.parse_launch(`pipewiresrc path=${params.deep_unpack()[0]} ! videoconvert ! video/x-raw,format=RGB ! appsink name=frames max-buffers=1 drop=true sync=false`);
-                    captureSink = capturePipeline.get_by_name('frames');
-                    const bus = capturePipeline.get_bus();
-                    bus.add_signal_watch();
-                    bus.connect('message::error', (_bus, message) => { throw Error(message.parse_error().join(': ')); });
-                    capturePipeline.set_state(Gst.State.PLAYING);
-                });
-        }
     }
     send('Start', '()', []);
     send('NotifyPointerMotionRelative', '(dd)', [-10000, -10000]);
@@ -225,11 +212,8 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, interval, () => {
             if (GLib.get_monotonic_time() < resumeAt) return GLib.SOURCE_CONTINUE;
             if (Gio.File.new_for_path(`${output}/finished`).query_exists(null)) {
-                windowCapture.close();
-                if (capturePipeline) {
-                    capturePipeline.set_state(imports.gi.Gst.State.NULL);
-                    capturePipeline = null;
-                }
+                stillCapture.close();
+                recordingCapture.close();
                 send('Stop', '()', []);
                 return GLib.SOURCE_REMOVE;
             }
@@ -248,35 +232,18 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             } else {
                 const event = events[index++];
                 if (tracing) trace.push({ns: GLib.get_monotonic_time() * 1000, event});
-                if ('capture_window' in event || event.capture) {
+                if ('capture_window' in event || event.capture || event.record_window || event.record_start || event.record_stop) {
                     try {
-                        const captured = 'capture_window' in event ? windowCapture.capture(event.capture_window) : captureFrame(event.capture);
-                        if (!captured) index--;
+                        if (event.record_stop) stopRecording();
+                        else if (event.record_window || event.record_start) {
+                            const {name, maximized = false} = event.record_window ?? {name: event.record_start};
+                            if (!startRecording(name, !event.record_window, maximized)) index--;
+                        } else if (!stillCapture.capture(event.capture_window ?? {name: event.capture, monitor: true, maximized: false})) index--;
                     } catch (error) {
                         captureFailure = error;
                         process.force_exit();
                         return GLib.SOURCE_REMOVE;
                     }
-                    return GLib.SOURCE_CONTINUE;
-                }
-                if (event.record_window) {
-                    const {name, maximized = false} = event.record_window;
-                    if (!captureDir || typeof name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name))
-                        throw Error('Invalid window recording request');
-                    if (!windowCapture.active) windowCapture.begin(name, maximized, true);
-                    if (windowCapture.error) throw windowCapture.error;
-                    if (GLib.get_monotonic_time() >= windowCapture.active.deadline)
-                        throw Error('Window recording timed out');
-                    if (!windowCapture.active.sink?.last_sample) index--;
-                    else startRecording(name, windowCapture.active.sink, true);
-                    return GLib.SOURCE_CONTINUE;
-                }
-                if (event.record_start) {
-                    startRecording(event.record_start);
-                    return GLib.SOURCE_CONTINUE;
-                }
-                if (event.record_stop) {
-                    stopRecording();
                     return GLib.SOURCE_CONTINUE;
                 }
                 if ('wait_ms' in event) {
@@ -382,6 +349,8 @@ GLib.timeout_add(GLib.PRIORITY_DEFAULT, nativeTest ? nativeTestTimeout : workspa
     return GLib.SOURCE_REMOVE;
 });
 loop.run();
-windowCapture.close();
-if (captureFailure || windowCapture.error) throw captureFailure || windowCapture.error;
+stillCapture.close();
+recordingCapture.close();
+if (captureFailure || stillCapture.error || recordingCapture.error)
+    throw captureFailure || stillCapture.error || recordingCapture.error;
 if (!passed) throw new Error('Native input benchmark failed');

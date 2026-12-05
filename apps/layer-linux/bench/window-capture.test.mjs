@@ -43,14 +43,16 @@ function harness(encoding = null) {
             if (method === 'RecordWindow' && state.recordFailure) throw Error('Window not found');
             if (method === 'Stop' && state.stopFailure) throw Error('Session stop failed');
             if (method === 'Start') {
-                for (const callback of state.signals.values())
-                    callback(null, null, null, null, null, {deep_unpack: () => [42]});
+                for (const sub of state.signals.values()) {
+                    if (!sub.announced) sub.callback(null, null, null, null, null, {deep_unpack: () => [42]});
+                    sub.announced = true;
+                }
             }
             return {deep_unpack: () => method === 'CreateSession' ? [`/session/${++state.sessions}`] : ['/stream']};
         },
         signal_subscribe(_destination, _iface, _signal, _stream, _arg, _flags, callback) {
             const id = state.signals.size + 1;
-            state.signals.set(id, callback);
+            state.signals.set(id, {callback, announced: false});
             return id;
         },
         signal_unsubscribe(id) { assert.ok(state.signals.delete(id)); },
@@ -267,4 +269,66 @@ test('process-finish cleanup is idempotent and session-stop errors remain failur
     second.state.stopFailure = true;
     assert.throws(() => second.capture.capture('failure'), /Session stop failed/);
     assertClosed(second.state, second.capture);
+});
+
+test('native input opens still and recording streams only for their own capture commands', () => {
+    const {context, state} = harness();
+    const {Gio, GLib, Gst} = context.imports.gi;
+    const environment = {WAYLAND_DISPLAY: 'layer-bench-test', LAYER_NATIVE_INPUT_DIR: '/steps',
+        LAYER_NATIVE_CAPTURE_DIR: '/captures', LAYER_NATIVE_EVENT_MS: '16'};
+    const commands = [{capture: 'before'}, {record_start: 'motion'}, {capture: 'during'}, {record_stop: true}];
+    let ready = false, finish;
+    const timers = new Map();
+    Object.assign(GLib, {
+        getenv: key => environment[key] ?? null, path_get_dirname: () => '.', source_remove() {},
+        timeout_add(_priority, delay, callback) { timers.set(delay, callback); return delay; },
+        MainLoop: class {
+            quit() {}
+            run() {
+                ready = true;
+                timers.get(100)();
+                assert.equal(state.pipelines.length, 0, 'initializing remote input opens no media pipeline');
+                const step = timers.get(16);
+                step();
+                assert.equal(state.pipelines.length, 1);
+                assert.equal(state.pipelines[0].actions.at(-1), 'null');
+                step();
+                assert.equal(state.pipelines.length, 2);
+                assert.equal(state.pipelines[1].actions.at(-1), 'playing');
+                step();
+                assert.equal(state.pipelines.length, 3);
+                assert.equal(state.pipelines[2].actions.at(-1), 'null');
+                step();
+                assert.equal(state.pipelines[1].actions.at(-1), 'null');
+                finish();
+            }
+        },
+    });
+    const child = {wait_async(_cancel, finished) { finish = () => finished(child); },
+        wait_finish() {}, get_successful: () => true};
+    Object.assign(Gio, {
+        File: {new_for_path: path => ({
+            query_exists: () => path.endsWith('/ready') ? ready : path.endsWith('/step-0.json'),
+            load_contents: () => [true, new TextEncoder().encode(JSON.stringify(commands))],
+        })}, SubprocessFlags: {NONE: 0}, SubprocessLauncher: class { spawnv() { return child; } },
+    });
+    const dbus = Gio.DBus.session.call_sync.bind(Gio.DBus.session);
+    Gio.DBus.session.call_sync = (...args) => args[3] === 'Get'
+        ? {deep_unpack: () => [{deep_unpack: () => 'remote-desktop-id'}]} : dbus(...args);
+    const parse = Gst.parse_launch;
+    Gst.parse_launch = command => {
+        const pipeline = parse(command);
+        let queued = true;
+        pipeline.get_by_name = () => ({last_sample: state.frame, set_property() {},
+            try_pull_sample() { const sample = queued ? state.frame : null; queued = false; return sample; }});
+        return pipeline;
+    };
+    state.format = 'RGB';
+    const imports = {gi: context.imports.gi, searchPath: [], system: {programPath: 'native-input.js'},
+        'window-capture': {WindowCapture: context.WindowCapture}};
+    vm.runInNewContext(readFileSync(new URL('./native-input.js', import.meta.url), 'utf8'),
+        {imports, ARGV: ['--workspace-motion'], TextDecoder, print() {}});
+    const written = state.writes.map(w => w.path);
+    assert.ok(written.includes('/captures/before.png') && written.includes('/captures/during.png'));
+    assert.ok(written.includes('/captures/motion/frames.json') && written.includes('/captures/motion/0000.rgb'));
 });

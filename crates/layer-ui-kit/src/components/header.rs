@@ -1286,23 +1286,23 @@ mod tests {
 
     struct PaintHarness<F>(Option<F>);
 
-    impl<F: FnOnce(&mut PaintCtx<'_, (), u8>)> Component for PaintHarness<F> {
+    impl<F: FnOnce(&mut PaintCtx<'_, ctk::LocalHit, u8>)> Component for PaintHarness<F> {
         type Key = u8;
         type BuildCtx<'a> = ();
         type EventCtx<'a> = ();
-        type Target = ();
+        type Target = ctk::LocalHit;
         type Msg = ();
 
         fn key(&self) -> u8 { 1 }
 
-        fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, (), u8>) {
+        fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, ctk::LocalHit, u8>) {
             if let Some(f) = self.0.take() {
                 f(out);
             }
         }
     }
 
-    fn capture_cmds(viewport: [f32; 2], f: impl FnOnce(&mut PaintCtx<'_, (), u8>)) -> Vec<DrawCmd> {
+    fn capture_cmds(viewport: [f32; 2], f: impl FnOnce(&mut PaintCtx<'_, ctk::LocalHit, u8>)) -> Vec<DrawCmd> {
         let mut comps = Components::new();
         let mut f = Some(f);
         comps.sync_order(&[1u8], |_| PaintHarness(f.take()));
@@ -1367,6 +1367,35 @@ mod tests {
             assert_eq!(run.rect.x, rect.x + 8.0);
             assert_eq!(run.rect.y + run.rect.height * 0.5, rect.y + rect.height * 0.5);
         }
+    }
+
+    #[test]
+    fn grouped_workspace_inventory_uses_the_painted_bar() {
+        let header = layer_ui::HeaderLayout::default();
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let model = HeaderModel { header: &header, loc: &loc, tabs: &[], workspaces: &[],
+            platform: layer_ui::Platform::Gtk, insets: [0.; 3], fullscreen: false, editing: false, has_options: false };
+        let frame = mounted::HeaderPaintFrame {
+            viewport: [1400., 800.], theme: CapyTheme::light_default(), chrome: Default::default(),
+            zen_effect: ctk_scene::EffectId::ROOT, want_inventory: true, system_status: Default::default(),
+            window_control_order: Default::default(),
+        };
+        let mut geometry = model.resolve(frame.viewport[0], frame.chrome, &CAPY_METRICS, None, frame.window_control_order);
+        let item = header.entries().find(|e| e.item == HeaderItem::Workspaces).unwrap();
+        let cell = crate::bounds_to_rect(geometry.items.iter().find(|i| i.id == item.id).unwrap().bounds);
+        let bar = Rect::new(cell.x - 20., cell.y, cell.width + 20., cell.height);
+        geometry.bars.push(layer_ui::HeaderBar { bounds: rect_to_bounds(bar), items: vec![item.id], overflow: None });
+        let mut receipt = None;
+        let cmds = capture_cmds(frame.viewport, |out| {
+            let mount = out.mount_id(&1).unwrap();
+            let content = mounted::HeaderContent { geometry: &geometry, model, drag: None, tools: &[], active_workspace: None,
+                workspace_fallback: MessageId::WORKSPACE_WORKSPACES, workspace_ready: true, settings_open: false,
+                zen_mode: false, zen_icon: "capy-looking-up", drawer: None, zen_hidden: false, open_menu: None };
+            receipt = mounted::mount_header(out, 1, mount, &frame, Some(content), glass()).1.workspace_switcher;
+        });
+        assert!(cmds.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { rect, .. } if *rect == bar)));
+        assert!(!cmds.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { rect, .. } if *rect == cell)));
+        assert_eq!(receipt, Some(bar));
     }
 
     #[test]

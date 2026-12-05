@@ -1,4 +1,7 @@
 //! Real Wayland contacts, native paint, history and GTK Save/Open.
+#[path = "../tests/parity_capture/paint_bounds.rs"]
+mod paint_bounds;
+
 use super::*;
 use super::new_photo::{capture_ui, chooser, finish, invoke, ready};
 use layer_core::color::{DocumentColor, RgbColor, RgbSpace, SampleDepth};
@@ -146,12 +149,17 @@ fn native_fill_hold_preview_with_three_reference_layers() {
         <[u8;4]>::try_from(&image.bytes[y*image.stride as usize+x*4..][..4]).unwrap()
     };
     let before=raster(&w);let checkpoint=ui_session(&w).engine().checkpoint();
+    assert!(paint_bounds::bounds(w.fill_gesture.upcast_ref()).is_none());
     input.perform(serde_json::json!([{"point":[at.x(),at.y()],"down":true}]));
     until(|| {pump(10);healthy(&w);state(&w).fill_gesture.is_some_and(|gesture|gesture.pill.is_some())
         && ui_session(&w).engine().backend().fill_preview_ready().is_some()},"three-reference held Fill preview");
     assert_eq!(raster(&w),before);assert_eq!(ui_session(&w).engine().checkpoint(),checkpoint);
     until(|| {pump(10);healthy(&w);let shown=displayed();
         i16::from(shown[1])-i16::from(shown[0]).max(i16::from(shown[2]))>40},"the held Fill preview is green away from the cursor");
+    let overlay = paint_bounds::bounds(w.fill_gesture.upcast_ref()).expect("held fill paints a foreground overlay");
+    let pill = state(&w).fill_gesture.unwrap().pill.unwrap().bounds;
+    assert!(overlay.contains_point(&gtk::graphene::Point::new(pill.x+pill.width/2.,pill.y+pill.height/2.)));
+    assert!(overlay.width() < w.fill_gesture.width() as f32 && overlay.height() < w.fill_gesture.height() as f32);
     capture_ui(&w,&output,"three-reference-fill-held-Light.png");
     let shown=displayed();assert!(i16::from(shown[1])-i16::from(shown[0]).max(i16::from(shown[2]))>40,"held preview is green: {shown:?}");
     let frame=ui_session(&w).engine().metrics().frames;w.wake();

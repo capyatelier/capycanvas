@@ -815,6 +815,19 @@ pub struct SceneTransaction {
 }
 
 impl SceneTransaction {
+    pub fn text_runs_in_view(&self) -> impl Iterator<Item = (&TextRun, Rect)> {
+        let size = self.display_list.viewport;
+        let viewport = Rect::new(0., 0., size.width, size.height);
+        self.display_list.commands.iter().filter_map(move |cmd| {
+            let DrawCmd::TextRun(run) = cmd else { return None };
+            if run.text.is_empty() || run.color[3] * self.effects.effective_opacity(run.effect) <= 0. { return None; }
+            let rect = self.transforms.transform_rect(run.transform, run.rect);
+            let clip = run.clip.and_then(|id| self.clips.resolved(id, &self.transforms));
+            let visible = clip.map_or(viewport, |(clip, _)| clip.intersect(viewport));
+            (!rect.intersect(visible).is_empty()).then_some((run, rect))
+        })
+    }
+
     pub fn empty(viewport: Size, scale: f32) -> Self {
         Self {
             display_list: Arc::new(DisplayList::new(viewport, scale)),

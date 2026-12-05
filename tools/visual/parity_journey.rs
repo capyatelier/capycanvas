@@ -1,3 +1,5 @@
+#[path = "parity_workspace.rs"]
+pub mod workspace;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::process::{Child, Command, Stdio};
@@ -220,6 +222,16 @@ fn run_recipe(
             perform(&[Event::Key(0xffe3, true), Event::Key(key, true), Event::Key(key, false), Event::Key(0xffe3, false), Event::Wait(400)]);
             continue;
         }
+        if kind == "collapse-open" {
+            let panel = target.strip_prefix("rail:").expect("collapsed panel rail");
+            let Some(rail) = locate(target) else { return Some(outcome) };
+            let mounted = format!("mounted-panel:{panel}");
+            if locate(&mounted).is_some() {
+                click(&mut perform, center(rail));
+                if locate(&mounted).is_some() { return Some(outcome); }
+            }
+            continue;
+        }
         if kind == "enable-drawer" {
             let Some(rect) = locate(target) else { return Some(outcome); };
             perform(&[Event::Point(center(rect)), Event::Secondary(true), Event::Wait(50), Event::Secondary(false), Event::Wait(300)]);
@@ -343,6 +355,22 @@ mod tests {
         assert_eq!(empty_rail_below_icons(rail, &[other, pane], &[rail, [1398.0, 220.0, 36.0, 36.0], [0.0, 700.0, 36.0, 36.0]]),
             Some([1398.0, 256.0, 36.0, 612.0]));
         assert!(empty_rail_below_icons(rail, &[pane], &[rail, [1398.0, 830.0, 36.0, 36.0]]).is_none());
+    }
+
+    #[test]
+    fn collapsed_columns_setup_closes_an_open_projection_once() {
+        use std::cell::Cell;
+        let rail = [200., 60., 32., 32.];
+        let body = [48., 60., 152., 220.];
+        let open = Cell::new(true);
+        let clicks = Cell::new(0);
+        for _ in 0..2 {
+            let r = run_recipe("collapsed-columns", "collapsed-columns\tcollapse-open:rail:Layers\trail:Layers\tview\t\t\t0", [0.,0.],
+                |k| match k { "rail:Layers" => Some(rail), "mounted-panel:Layers" => open.get().then_some(body), _ => None },
+                || None, |_| false, |events| if events.iter().any(|e|matches!(e,Event::Button(true))) { clicks.set(clicks.get()+1); open.set(!open.get()); });
+            assert!(r.unwrap().observed && !open.get());
+        }
+        assert_eq!(clicks.get(), 1);
     }
 
     #[test]

@@ -440,6 +440,10 @@ pub(crate) fn build_scene_inner(
     components.build_scene_with_time(
         &CapyCtx::build(state, frame), viewport, scale, now_ns, &mut splice,
         |comp, subtree, tr| {
+        if let (Some(inv), CapyComponent::Header(header)) = (inventory.as_deref_mut(), comp) {
+            inv.header.rect = header.painted.rect.translate(tr[0], tr[1]).to_array();
+            inv.header.workspace_switcher = header.painted.workspace_switcher.map(|rect| rect.translate(tr[0], tr[1]).to_array());
+        }
         let (panel_out, tab_allocation) = match comp {
             CapyComponent::Group(_, surface) | CapyComponent::Drawer(_, surface) => (Some(&surface.panel_output), surface.tabs.allocation()),
             CapyComponent::Bubble(b) => (b.panel_output.as_deref(), None),
@@ -491,6 +495,7 @@ pub(crate) fn build_scene_inner(
     let (mut scene, hits, still_backdrops) = assembly.finalize(
         viewport, chrome.outer_corner_radius, surface_hash, force_full, now_ns, damage, &state.motion,
     );
+    if let Some(inv) = inventory { inv.record_text_runs(&scene); }
     if !scene.full_redraw { scene.dirty_rects.extend(scroll_damage); }
     scene.hit_regions.1 = output.toolbar_transient;
     let previous = &state.layout;

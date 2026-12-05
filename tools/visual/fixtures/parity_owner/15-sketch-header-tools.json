@@ -1,0 +1,52 @@
+{
+  "oracle_item": 15,
+  "workspace": "sketch",
+  "theme": "light",
+  "state": "sketch-default",
+  "scale": 1,
+  "source_rect": [1324, 4, 112, 56],
+  "sources": {
+    "gtk": {
+      "frame": "sweepS38/sketch/native-raw/gtk/light/sketch-default.png",
+      "rgb_sha256": "ec7500f0725d4da82eb61ba37391c6e03230a733324a892360613809b8b90de8"
+    },
+    "gpu": {
+      "frame": "sweepS38/sketch/native-raw/gpu/light/sketch-default.png",
+      "rgb_sha256": "6cd2e5d711bb7feea40b4562580376498feb81e35929523930f115ad48ccc9e7"
+    }
+  },
+  "features": [
+    {
+      "feature": "sketch-header-tools",
+      "states": ["sketch-default"],
+      "expected": {"header/button/brush color": ["local_fraction"], "header/button/close": ["local_fraction"]},
+      "landmarks": [
+        {"name": "foreground colour", "element": "header/button/brush color", "rect": [13, 13, 14, 14]},
+        {"name": "background colour and overlap outline", "element": "header/button/brush color", "rect": [27, 26, 12, 12]},
+        {"name": "close glyph strokes", "element": "header/button/close", "rect": [17, 17, 14, 14]}
+      ],
+      "capture": {
+        "gtk": {
+          "logical_size": [112, 56],
+          "meta": {"header_rect": [-1324, -4, 1440, 64]},
+          "a11y": {
+            "nodes": [
+              {"role": "button", "name": "Close", "description": "Close the window", "path": [0, 0, 0, 0, 0, 0, 0, 1, 2, 0], "states": ["focusable", "sensitive", "showing", "visible"], "window_bounds": [60, 4, 48, 48]},
+              {"role": "button", "name": "Brush color", "path": [0, 0, 0, 0, 0, 0, 0, 1, 15, 0], "states": ["focusable", "sensitive", "showing", "visible"], "window_bounds": [4, 4, 48, 48]}
+            ]
+          }
+        },
+        "gpu": {
+          "logical_size": [112, 56],
+          "meta": {"header_rect": [-1324, -4, 1440, 64]},
+          "a11y": {
+            "nodes": [
+              {"role": "toggle button", "name": "Brush color", "id": "header-item-12", "path": [0, 0, 1, 14], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [4, 4, 48, 48]},
+              {"role": "button", "name": "Close", "path": [0, 0, 1, 15], "states": ["enabled", "focusable", "sensitive", "showing", "visible"], "window_bounds": [60, 4, 48, 48]}
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

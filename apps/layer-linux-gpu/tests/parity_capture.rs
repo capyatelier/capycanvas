@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 #[path = "../../../tools/visual/parity_journey.rs"]
 mod parity_journey;
+use parity_journey::workspace::drawing_state;
 
 fn perform_journey(input: &mut RemoteInput, events: &[parity_journey::Event]) {
     use parity_journey::Event::*;
@@ -252,13 +253,9 @@ fn capture_and_record(ctx: &CaptureContext<'_>, input: &mut RemoteInput, rec: &S
     let layer_count = owner_q.as_ref().map_or(0, |q| q.layer_labels.len());
     let brush_preset_id = owner_q.as_ref().map_or(0, |q| q.active_brush_preset);
     let brush_diameter = owner_q.as_ref().map_or(0.0, |q| q.active_brush_diameter);
-    let layers_rect = inv
-        .as_ref()
-        .and_then(|i| i.panels.get("Layers"))
-        .map(|p| p.rect);
     let png = ctx.out_dir.join(format!("{}.png", rec.state));
-    let panels: std::collections::BTreeMap<_, _> = layers_rect.map(|rect| ("Layers", rect)).into_iter().collect();
-    let meta = serde_json::json!({
+    let panels: std::collections::BTreeMap<_,_> = inv.iter().flat_map(|i| &i.panels).map(|(k,p)| (k,p.rect)).collect();
+    let mut meta = serde_json::json!({
         "run_id": ctx.run_id, "state": rec.state, "host": "gpu", "theme": ctx.theme,
         "scale": layout.scale, "logical_size": layout.logical_size, "fixture": ctx.fixture,
         "reduced_motion": ctx.reduced_motion, "brush_preset": ctx.brush_preset,
@@ -273,6 +270,9 @@ fn capture_and_record(ctx: &CaptureContext<'_>, input: &mut RemoteInput, rec: &S
         "cursor": cursor, "cursor_source": "gpu_runtime_applied", "status": rec.status,
         "step": rec.step, "exists": png.is_file(),
     });
+    if drawing_state(rec.state) {
+        parity_journey::workspace::metadata(&mut meta, &drawing_view(ctx.app), rec.state, &a11y_path);
+    }
     std::fs::write(ctx.out_dir.join(format!("{}.meta.json", rec.state)), meta.to_string()).expect("write capture metadata");
     let mut manifest = std::fs::OpenOptions::new()
         .create(true)
@@ -376,7 +376,8 @@ fn with_native_workspace(run: impl FnOnce(&CaptureContext<'_>, &mut RemoteInput,
         .ok()
         .map_or_else(|| "unknown".to_string(), |q| brush_preset_label(q.active_brush_preset));
 
-    assert!(show_panel(&app, Panel::Layers), "Layers panel not visible");
+    let matrix = std::env::var("CAPY_PARITY_STATES").is_ok_and(|raw| raw.split(',').any(drawing_state));
+    if !matrix { assert!(show_panel(&app, Panel::Layers), "Layers panel not visible"); }
     move_neutral(&app, &mut input);
 
     let ctx = CaptureContext {
@@ -423,6 +424,20 @@ fn native_parity_capture() {
     with_native_workspace(capture_states);
 }
 
+fn drawing_view(app: &GpuApp) -> serde_json::Value {
+    let snapshot = app.shared.model.snapshot.load_full();
+    let panels = snapshot.as_ref().as_ref().into_iter().flat_map(|s| &s.layout.workspace.layout.panels);
+    let mut tabs = serde_json::Map::new();
+    let mut rails = serde_json::Map::new();
+    for panel in panels.map(|p| p.id) {
+        for (query, result) in [(TargetQuery::Tab(panel), &mut tabs), (TargetQuery::Collapsed(panel), &mut rails)] {
+            if let Some(rect) = app.target_rect(query) { result.insert(format!("{panel:?}"),serde_json::json!(rect)); }
+        }
+    }
+    serde_json::json!({"workspace_id":app.query_owner().ok().and_then(|q| q.workspace_id),
+        "panels":app.query_inventory().map(|i| i.panels),"tabs":tabs,"rails":rails})
+}
+
 fn capture_states(ctx: &CaptureContext<'_>, input: &mut RemoteInput, size: [u32; 2]) {
     let app = ctx.app;
     let states_raw = std::env::var("CAPY_PARITY_STATES")
@@ -433,8 +448,25 @@ fn capture_states(ctx: &CaptureContext<'_>, input: &mut RemoteInput, size: [u32;
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .collect();
+    let states = if states.iter().any(|state| drawing_state(state)) {
+        let (_, id) = parity_journey::workspace::workspace();
+        let current = app.query_owner().ok().and_then(|q| q.workspace_id);
+        let button = (current.as_deref() != Some(id)).then(|| ctx.a11y_rect(&format!("author-id:workspace-switch-{id}"))).flatten();
+        let view = parity_journey::workspace::switch(|| drawing_view(app), button, &mut |e| perform_journey(input,e));
+        parity_journey::workspace::expand(states, &view)
+    } else { states };
     for state in &states {
         match state.as_str() {
+            name if drawing_state(name) => {
+                if let Some((_, panel)) = name.split_once("-panel-") {
+                    parity_journey::workspace::activate(panel, || drawing_view(app), &mut |e| perform_journey(input,e));
+                }
+                move_neutral(app,input);
+                quiet(app);
+                capture_and_record(ctx,input,&StateCapture {state, opener_rect:None, popup_rect:None,
+                    rename_rect:None, target_rect:None, target_name:Some(name), point:None, rename_focused:None,
+                    rename_editable:None, step:"observed drawing workspace", status:"captured"});
+            }
             "default" => {
                 move_neutral(app, input);
                 let layers_rect = app
@@ -699,6 +731,7 @@ fn capture_states(ctx: &CaptureContext<'_>, input: &mut RemoteInput, size: [u32;
                 let query = |kind: &str| ctx.a11y_rect(kind);
                 let native = |target| app.target_rect(target).map(|r| r.map(f64::from));
                 let locate = |kind: &str| match kind {
+                    "header-zen" => native(TargetQuery::Zen),
                     "dock-right-edge" => native(TargetQuery::RightColumnEdge),
                     "layers-grip" => native(TargetQuery::GroupGrip(Panel::Layers)),
                     "brushes-list" => native(TargetQuery::BrushesList),
@@ -716,6 +749,7 @@ fn capture_states(ctx: &CaptureContext<'_>, input: &mut RemoteInput, size: [u32;
                         query(&format!("author-id:bubble-{}", bubble.view.id)).and_then(|_| native(TargetQuery::Bubble(bubble.view.id)))
                     },
                     "rail-empty:Layers" => empty_layers_rail(ctx),
+                    kind if kind.starts_with("mounted-panel:") => app.query_inventory()?.panels.get(&kind[14..]).map(|p| p.rect.map(f64::from)),
                     "native-drawer" => {
                         let snapshot = app.shared.model.snapshot.load_full();
                         let snapshot = snapshot.as_ref().as_ref()?;
@@ -801,5 +835,17 @@ fn native_collapsed_rail_drawer() {
             "Escape left the drawer visible");
         assert!(snap().customization.column_drawers.is_empty(), "Escape left the drawer open");
         assert!(ctx.a11y_rect(&drawer_node).is_none(), "Escape left the drawer accessible");
+    });
+}
+
+#[test]
+#[ignore = "native font controls; use the private parity harness"]
+fn native_parity_font_reference() {
+    use layer_ui_driver::golden::font_reference;
+    font_reference::with_private_target(|out, run_id, theme, scale| {
+        let app = layer_linux_gpu::launch_app("art.capycanvas.ParityFontReference", [320, 320]).unwrap();
+        app.wait_configured(Duration::from_secs(20)).unwrap();
+        font_reference::capture(out, run_id, theme, scale);
+        app.close();
     });
 }

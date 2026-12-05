@@ -1,0 +1,46 @@
+{
+  "oracle_item": 5,
+  "workspace": "paint",
+  "theme": "light",
+  "state": "panel-brushes",
+  "scale": 1,
+  "source_rect": [312, 152, 8, 30],
+  "sources": {
+    "gtk": {
+      "frame": "sweepS38/paint/gtk/light/panel-brushes.png",
+      "rgb_sha256": "ae922d3d75e62c1e5d0bf5de537832231a699a0a1f25091889cac1b31f4b6b9c"
+    },
+    "gpu": {
+      "frame": "sweepS38/paint/gpu/light/panel-brushes.png",
+      "rgb_sha256": "20f3aa1e23886644fbda8b700526db1d34623647186abdc0d9d6050397bc0f58"
+    }
+  },
+  "features": [
+    {
+      "feature": "paint-brush-scrollbar",
+      "states": ["paint-default", "paint-panel-brushes"],
+      "expected": {"brushes/panel/brushes": ["local_fraction"]},
+      "raster": [
+        {
+          "name": "Unbroken idle brush-list background",
+          "element": "brushes/panel/brushes",
+          "host": "gtk",
+          "rect": [226, 104, 8, 30],
+          "max_range": 4
+        },
+        {
+          "name": "Visible idle brush-list thumb against its track",
+          "element": "brushes/panel/brushes",
+          "host": "gpu",
+          "rect": [226, 104, 8, 30],
+          "min_range": 20
+        }
+      ],
+      "landmarks": [{"name": "Idle brush-list scrollbar thumb", "element": "brushes/panel/brushes", "rect": [228, 104, 4, 30]}],
+      "capture": {
+        "gtk": {"logical_size": [8, 30], "a11y": {"nodes": []}, "meta": {"panels": {"Brushes": [-226.0, -104.0, 242.0, 278.0]}}},
+        "gpu": {"logical_size": [8, 30], "a11y": {"nodes": []}, "meta": {"panels": {"Brushes": [-226.0, -104.0, 242.0, 278.0]}}}
+      }
+    }
+  ]
+}
