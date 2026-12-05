@@ -47,6 +47,7 @@ pub(crate) struct ShapedGlyph {
 #[derive(Clone, Debug)]
 pub(crate) struct ShapedText {
     pub(crate) baseline_px: f32,
+    pub(crate) control_shift_px: f32,
     pub(crate) glyphs: Vec<ShapedGlyph>,
 }
 
@@ -347,7 +348,7 @@ impl GlyphAtlas {
 
         if run.truncate == TextTruncate::Ellipsis && let Some(limit_w) = max_width && limit_w > 0.0 && !run.text.is_empty() {
             if max_lines == 0 {
-                return ShapedText { glyphs: Vec::new(), baseline_px: 0. };
+                return ShapedText { glyphs: Vec::new(), baseline_px: 0., control_shift_px: 0. };
             }
             let allowed = if run.max_lines.is_some() {
                 max_lines
@@ -364,11 +365,19 @@ impl GlyphAtlas {
             }
         }
 
+        let root = layout.root_span_metrics();
+        let mut cap_height = None;
         let mut glyphs = Vec::new();
         for line in layout.lines().take(max_lines) {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
                 let run = glyph_run.run();
+                if cap_height.is_none() {
+                    let m = run.font_metrics();
+                    if root.is_some_and(|r| m.ascent.round() == r.ascent && m.descent.round() == r.descent) {
+                        cap_height = m.cap_height.filter(|h| h.is_finite() && *h > 0.);
+                    }
+                }
                 let font_id = self.fonts.intern(run.font(), run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(c.to_bits())));
                 let size_px = glyph_run.run().font_size();
                 for glyph in glyph_run.positioned_glyphs() {
@@ -382,7 +391,10 @@ impl GlyphAtlas {
                 }
             }
         }
-        ShapedText { glyphs, baseline_px: layout.lines().next().map_or(0., |line| line.metrics().baseline) }
+        let first = layout.lines().next().map(|line| *line.metrics());
+        let baseline_px = first.map_or(0., |line| line.baseline);
+        let control_shift_px = first.zip(cap_height).map_or(0., |(line, cap)| (line.line_height + cap) * 0.5 - baseline_px);
+        ShapedText { glyphs, baseline_px, control_shift_px }
     }
 
     pub(crate) fn placed_glyph(

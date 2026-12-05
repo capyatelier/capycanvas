@@ -1804,6 +1804,28 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
 }
 
 #[test]
+fn mounted_text_input_uses_its_measured_line_for_static_and_editable_text() {
+    use crate::{DefaultClass, DefaultTheme, Interaction, PaintCtx, SurfaceTone, TextInput, TextInputCatalog};
+    use ctk_scene::TextBaseline;
+    let rect = Rect::new(2., 5., 120., 37.);
+    let theme = DefaultTheme::dark();
+    let style = theme.text_input_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+    let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([160., 64.], 1.5, true, crate::InteractionSnapshot::empty());
+    let mut ctx = PaintCtx::from_builder(&mut out);
+    TextInput { class: DefaultClass, rect, text: "Opacity", placeholder: None, state: Interaction::NONE }.paint(&mut ctx, &theme);
+    let geometry = crate::InlineEditorGeometry { display_text: "Opacity".into(), ..Default::default() };
+    crate::TextInputView { class: DefaultClass, rect, geometry: &geometry, state: Interaction::FOCUSED }.paint(&mut ctx, &theme);
+    let mut runs = out.list.commands.iter().filter_map(|c| if let DrawCmd::TextRun(r) = c { Some(r) } else { None });
+    let run = runs.next().unwrap();
+    let editing = runs.next().unwrap();
+    assert_eq!((editing.rect, editing.baseline, editing.style()), (run.rect, run.baseline, run.style()));
+    assert_eq!(run.rect, crate::widget::text_input::editor_line_rect(rect, style));
+    assert_eq!(run.rect.y + run.rect.height * 0.5, rect.y + rect.height * 0.5);
+    assert_eq!(run.style().line_height, ctk_scene::TextStyle::from(style.text).line_height);
+    assert_eq!(run.baseline, TextBaseline::ControlCenter);
+}
+
+#[test]
 fn paint_ctx_with_scroll_emits_widgets_and_offsets_hits_automatically() {
     use crate::{
         DefaultClass, DefaultSliderClass, DefaultTheme, Interaction, LabeledSlider, MenuButton,

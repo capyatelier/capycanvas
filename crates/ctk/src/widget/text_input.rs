@@ -32,12 +32,7 @@ impl<C: Copy> TextInput<'_, C> {
         } else {
             (self.text, style.text_color)
         };
-        let text_r = Rect::new(
-            self.rect.x + style.pad_x,
-            self.rect.y + (self.rect.height - style.text.line_height) * 0.5,
-            (self.rect.width - style.pad_x * 2.0).max(8.0),
-            style.text.line_height,
-        );
+        let text_r = editor_line_rect(self.rect, style);
         ctx.declare(text_r)
             .text(display, style.text, color, TextAlign::Start)
             .max_lines(Some(1))
@@ -54,7 +49,7 @@ pub struct TextInputView<'a, C> {
 }
 
 pub fn editor_line_rect(rect: Rect, style: TextInputStyle) -> Rect {
-    Rect::new(rect.x + style.pad_x, rect.y + (rect.height - 15.0) * 0.5,
+    Rect::new(rect.x + style.pad_x, rect.y + (rect.height - style.text.line_height) * 0.5,
         (rect.width - style.pad_x * 2.0).max(8.0), style.text.line_height)
 }
 

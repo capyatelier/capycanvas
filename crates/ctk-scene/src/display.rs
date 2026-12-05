@@ -355,11 +355,19 @@ pub struct PositionedGlyph {
 
 pub fn f32_key(v: f32) -> u32 { if v == 0.0 { 0 } else { v.to_bits() } }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum TextBaseline {
+    #[default]
+    Natural,
+    ControlCenter,
+    FromTop(f32),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextRun {
     pub glyph_fragment: bool,
     pub rotation: crate::Rotation,
-    pub baseline_from_top: Option<f32>,
+    pub baseline: TextBaseline,
     pub text_key: u64,
     pub text: Arc<str>,
     pub rect: Rect,
@@ -393,7 +401,7 @@ impl TextRun {
         Self {
             glyph_fragment: false,
             rotation: crate::Rotation::IDENTITY,
-            baseline_from_top: None,
+            baseline: TextBaseline::Natural,
             text_key,
             text,
             rect,
@@ -418,6 +426,11 @@ impl TextRun {
     pub fn with_wrap(mut self, wrap: TextWrap) -> Self { self.wrap = wrap; self }
     pub fn with_tabular_nums(mut self, tabular_nums: bool) -> Self { self.tabular_nums = tabular_nums; self }
     pub fn with_line_height(mut self, line_height: Option<f32>) -> Self { self.line_height = line_height; self }
+    pub fn with_control_line(mut self, line_height: f32) -> Self {
+        self.line_height = Some(line_height / self.font_size.max(1.0));
+        self.baseline = TextBaseline::ControlCenter;
+        self
+    }
     pub fn with_align(mut self, align: TextAlign) -> Self { self.align = align; self }
     pub fn with_max_lines(mut self, max_lines: Option<u32>) -> Self { self.max_lines = max_lines; self }
     pub fn with_truncate(mut self, truncate: TextTruncate) -> Self { self.truncate = truncate; self }

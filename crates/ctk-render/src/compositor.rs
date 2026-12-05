@@ -2482,8 +2482,11 @@ impl UiRenderer {
                         }
                     }
                     let shaped = self.glyph_atlas.shape_text_run(run, scale);
-                    let baseline_shift = run.baseline_from_top.map_or(0., |offset|
-                        offset * tx.transforms.world_scale(run.transform)[1] * scale - shaped.baseline_px);
+                    let baseline_shift = match run.baseline {
+                        ctk_scene::TextBaseline::Natural => 0.,
+                        ctk_scene::TextBaseline::ControlCenter => shaped.control_shift_px,
+                        ctk_scene::TextBaseline::FromTop(offset) => offset * tx.transforms.world_scale(run.transform)[1] * scale - shaped.baseline_px,
+                    };
                     let origin_px = [layout_px.x, layout_px.y + baseline_shift];
                     let glyphs = shaped.glyphs.clone();
                     let pivot = [layout_px.x + layout_px.width * 0.5, layout_px.y + layout_px.height * 0.5];

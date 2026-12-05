@@ -915,7 +915,8 @@ impl<T, O> Element<'_, '_, T, O> {
                 .with_truncate(self.text_truncate);
             run.glyph_fragment = self.glyph_fragment;
             run.rotation = self.atlas_rotation;
-            run.baseline_from_top = self.text_baseline;
+            if let Some(offset) = self.text_baseline { run.baseline = ctk_scene::TextBaseline::FromTop(offset); }
+            else { run = run.with_control_line(style.line_height); }
             list.push(DrawCmd::TextRun(run));
         }
         match self.hit {

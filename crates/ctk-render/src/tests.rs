@@ -564,6 +564,61 @@ fn squircle_corners_match_superellipse_and_corner_fit() {
 }
 
 #[test]
+fn control_baselines_center_cap_ink_without_recentering_descenders_or_authored_text() {
+    use ctk_scene::TextBaseline;
+    let mut fonts = parley::FontContext::new();
+    let mut families: Vec<_> = ["Segoe UI", "Adwaita Sans", "Cantarell"].into_iter()
+        .filter(|name| fonts.collection.family_id(name).is_some()).collect();
+    if cfg!(windows) { assert!(families.contains(&"Segoe UI")); }
+    if families.is_empty() {
+        families.push(["Helvetica Neue", "Noto Sans", "Liberation Sans", "Arial"].into_iter()
+            .find(|name| fonts.collection.family_id(name).is_some()).expect("installed UI font"));
+    }
+    let (device, queue) = headless_device();
+    for family in families {
+        for scale in [1., 1.5] {
+            let row = (32. * scale) as usize;
+            let size = Size::new(128., 32. * 7.);
+            let extent = [(size.width * scale) as u32, (size.height * scale) as u32];
+            let mut list = DisplayList::new(size, scale);
+            for (i, (text, height)) in [("H", 16.), ("H", 18.), ("H", 24.), ("H    gjpq", 18.),
+                ("H", 18.), ("H", 18.), ("H\nH", 16.)].into_iter().enumerate() {
+                let top = if i == 6 { 0. } else { (32. - height) * 0.5 };
+                let rect = Rect::new(2., 32. * i as f32 + top, 120., if i == 6 { 32. } else { height });
+                let mut run = TextRun::new(text, rect, 11. * 96. / 72., [1.; 4], TransformId::ROOT, None, EffectId::ROOT)
+                    .with_family(FontFamilyKind::Named(family)).with_control_line(height);
+                if i == 4 || i == 5 { run.baseline = TextBaseline::FromTop(if i == 4 { 13. } else { 17. }); }
+                list.push(DrawCmd::TextRun(run));
+            }
+            let scene = SceneTransaction { display_list: Arc::new(list), transforms: TransformTree::new(), clips: Default::default(),
+                effects: EffectTree::new(), scrolls: ScrollTree::new(), hit_regions: Default::default(), dirty_rects: Vec::new(), full_redraw: true };
+            let (texture, view) = create_target(&device, extent);
+            let mut renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+            renderer.set_font_context(parley::FontContext::new());
+            CompositorDriver::new(&device, &queue, renderer).render(&device, &queue, &view, extent, 0, None, Some(&scene));
+            let pixels = readback_rgba8(&device, &queue, &texture, extent);
+            let bands = |index: usize, x_end: usize| {
+                let stride = extent[0] as usize;
+                (0..row).filter(|y| {
+                    let start = (row * index + y) * stride * 4;
+                    pixels[start..start + 4 * x_end].as_chunks::<4>().0.iter().any(|p| p[0] >= 128)
+                }).collect::<Vec<_>>()
+            };
+            let width = extent[0] as usize;
+            let cap = bands(1, width);
+            let cap_mid = (*cap.first().unwrap() + cap.last().unwrap() + 1) as f32 * 0.5;
+            assert!((cap_mid - row as f32 * 0.5).abs() <= 1., "{family} at {scale}× cap ink {cap:?}");
+            for i in [0, 2, 3] { assert_eq!(bands(i, (20. * scale) as usize), cap, "{family} row {i} at {scale}×"); }
+            assert!(bands(3, width).last().unwrap() > cap.last().unwrap(), "{family} descenders");
+            assert_eq!(bands(4, width).into_iter().map(|y| y + (4. * scale) as usize).collect::<Vec<_>>(), bands(5, width));
+            let wrapped = bands(6, width);
+            let (a, b) = wrapped.split_at(wrapped.partition_point(|y| *y < row / 2));
+            assert_eq!(a.iter().map(|y| y + row / 2).collect::<Vec<_>>(), b, "{family} wrapped baselines");
+        }
+    }
+}
+
+#[test]
 fn text_shaper_measures_lines_and_wraps_with_the_render_shaping() {
     use ctk_scene::TextMeasurer;
     let mut shaper = crate::TextShaper::default();
