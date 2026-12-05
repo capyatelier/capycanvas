@@ -3500,14 +3500,10 @@ impl ModelApp for OwnerLoopState {
                 && !self.rt.launch_probe_emitted
                 && self.rt.services.wants_launch_probe(),
         });
-        if !self.rt.session.engine().has_active_stroke() && !self.rt.session.engine().has_pending_input()
-            && self.rt.session.engine().backend().telemetry_enabled() && self.rt.awaiting_document_frame.is_none()
+        if self.rt.session.engine().backend().telemetry_enabled() && self.rt.awaiting_document_frame.is_none()
         {
-            if now_wait >= self.next_stats_sample_ns {
-                self.next_stats_sample_ns = now_wait.saturating_add(200_000_000);
-                if self.rt.snapshot.refresh_renderer_stats(&self.rt.session) {
-                    let _ = self.rt.ui_tx.send(UiMsg::Snapshot(self.rt.share_snapshot()));
-                }
+            if let Some(sample) = poll_renderer_stats(&self.rt.session, &mut self.rt.snapshot, now_wait, &mut self.next_stats_sample_ns) {
+                let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::RendererStats(sample), Delivery::BeforeRender));
             }
             next.at(self.next_stats_sample_ns);
         }
@@ -3610,6 +3606,13 @@ fn thumbnail_pump_ready(
     }
     let period = period_ns.max(1_000_000);
     last_thumbnail_submit_ns == 0 || now_ns.saturating_sub(last_thumbnail_submit_ns) >= period
+}
+
+fn poll_renderer_stats<R: CanvasRenderer>(session: &UiSession<R>, snapshot: &mut UiSnapshot, now: u64,
+    next: &mut u64) -> Option<layer_ui::snapshot::RendererStatsUpdate> {
+    if now < *next { return None; }
+    *next = now.saturating_add(200_000_000);
+    snapshot.refresh_renderer_stats(session).then(|| snapshot.renderer_stats_update())
 }
 
 struct OwnerWaitInput {
@@ -5101,6 +5104,10 @@ mod tests {
             Localizer::shared(UiLanguage::English)).unwrap();
         session.set_viewport([1200., 800.], [1200, 800]).unwrap();
         session.frame(0, 0).unwrap();
+        let stats = layer_ui::Panel::Stats;
+        session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetPanelVisible { panel: stats, visible: true } }).unwrap();
+        let group = session.state().workspace.layout.panel_group(stats).unwrap();
+        session.dispatch(UiAction::SelectPanelTab { group, panel: stats }).unwrap();
         let profile = layer_core::color::ColorProfile::Builtin(layer_core::color::RgbSpace::Srgb);
         let proof = layer_core::color::ProofRecipe::new("Print target ".repeat(64), profile);
         let change = session.set_proof_recipe(Some(proof)).unwrap();
@@ -5118,6 +5125,11 @@ mod tests {
         session.pen(pen(PenPhase::Down, 1_000_000));
         let down = session.frame(10_000_000, 18_000_000).unwrap();
         assert!(session.engine().has_active_stroke() && session.state().settings.pen_seen);
+        let mut reads = UiSnapshot::from_state(session.state(), down, 0);
+        let mut next = 0;
+        assert!(poll_renderer_stats(&session, &mut reads, 10_000_000, &mut next).is_some(), "captured contact projects fresh renderer telemetry");
+        assert!(poll_renderer_stats(&session, &mut reads, 20_000_000, &mut next).is_none());
+        assert!(poll_renderer_stats(&session, &mut reads, 210_000_000, &mut next).is_none(), "an unchanged stage does not schedule a frame");
         assert_ne!(down.regions & layer_ui::regions::SETTINGS, 0);
         let active = before.publish_session_with_proof(&mut session, down, 0, Some(revision),
             |_| panic!("pen frame entered the unchanged print-proof worker"));

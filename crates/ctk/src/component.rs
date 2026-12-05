@@ -674,29 +674,16 @@ impl<C: Component> Components<C> {
     ) where
         C::Target: Clone + PartialEq,
     {
-        self.build_scene_with(ctx, viewport, scale, target, |_, _, _| {});
+        self.build_selected(ctx, (viewport, scale), 0, target, |_| true, |_, _, _| {});
     }
 
-    pub fn build_scene_with<'p>(
+    pub fn build_selected<'p>(
         &mut self,
         ctx: &C::BuildCtx<'p>,
-        viewport: [f32; 2],
-        scale: f32,
-        target: &mut SubtreeSpliceTarget<'_, C::Target, C::Key>,
-        on_spliced: impl FnMut(&C, &RetainedSubtree<C::Target, C::Key>, [f32; 2]),
-    ) where
-        C::Target: Clone + PartialEq,
-    {
-        self.build_scene_with_time(ctx, viewport, scale, 0, target, on_spliced);
-    }
-
-    pub fn build_scene_with_time<'p>(
-        &mut self,
-        ctx: &C::BuildCtx<'p>,
-        viewport: [f32; 2],
-        scale: f32,
+        (viewport, scale): ([f32; 2], f32),
         now_ns: u64,
         target: &mut SubtreeSpliceTarget<'_, C::Target, C::Key>,
+        rebuild: impl Fn(&C::Key) -> bool,
         mut on_spliced: impl FnMut(&C, &RetainedSubtree<C::Target, C::Key>, [f32; 2]),
     ) where
         C::Target: Clone + PartialEq,
@@ -731,9 +718,10 @@ impl<C: Component> Components<C> {
             cache.last_translation = translation;
             let missing_a11y = declares_a11y && !cache.subtree.declares_a11y();
             let can_reuse = component.can_reuse();
-            let hit = can_reuse && !missing_a11y && cache.key.as_ref().is_some_and(|input|
-                input.reusable && input.viewport == viewport && input.scale == scale && input.font_epoch == font_epoch
-                    && !interaction_changed && input.reads.iter().all(|check| check(ctx)));
+            let retained = !rebuild(&key);
+            let hit = !missing_a11y && cache.key.as_ref().is_some_and(|input|
+                input.viewport == viewport && input.scale == scale && input.font_epoch == font_epoch
+                    && !interaction_changed && (retained || (can_reuse && input.reusable && input.reads.iter().all(|check| check(ctx)))));
             if !hit {
                 let mut checks = cache.key.take().map_or_else(Vec::new, |input| input.reads);
                 checks.clear();
@@ -753,7 +741,7 @@ impl<C: Component> Components<C> {
                     interaction: interaction.read_owners(&key, &cache.subtree) });
             } else {
                 #[cfg(debug_assertions)]
-                if verify {
+                if verify && !retained {
                     let mut checks = Vec::new();
                     let mut inputs = BuildInputs { context: ctx, checks: &mut checks, reusable: true, verify: true };
                     let mut builder = SubtreeBuilder::new(viewport, scale, cache.subtree.declares_a11y(), interaction.snapshot(focus, self.dispatcher.shows_press()));

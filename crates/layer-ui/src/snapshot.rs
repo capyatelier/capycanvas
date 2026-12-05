@@ -178,6 +178,8 @@ pub struct UiSnapshot {
     pub layer_context_receipt: Option<Arc<crate::LayerContextReceipt>>,
     pub layout_input: Arc<crate::LayoutResolveInput<'static>>,
     pub stats: Arc<Option<crate::StatsView>>,
+    stats_observation: Option<StatsObservation>,
+    stats_revision: u64,
     pub recording_button: RecordingButton,
     pub application_menus: Arc<[(crate::ApplicationMenu, crate::ContextMenu)]>,
     pub header_items: Arc<[crate::HeaderItemView]>,
@@ -188,6 +190,41 @@ pub struct UiSnapshot {
     pub header_menus: Arc<[(u32, crate::ContextMenu)]>,
     pub color_menu_context: Option<crate::ColorMenuContext>,
     canvas_bar_menus: Arc<[(crate::CanvasBarMenuId, crate::ContextMenu)]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StatsObservation {
+    language: crate::UiLanguage,
+    cpu: u64,
+    gpu: u64,
+    rate: Option<layer_render::FrameRate>,
+    measured_gpu: bool,
+    memory: Option<web_time::Instant>,
+    budget: Option<web_time::Instant>,
+}
+
+#[derive(Clone)]
+pub struct RendererStatsUpdate {
+    workspace: Option<String>,
+    document: Option<String>,
+    epoch: u64,
+    locale: Arc<Localizer>,
+    revision: u64,
+    stats: Arc<Option<crate::StatsView>>,
+}
+
+impl RendererStatsUpdate {
+    pub fn apply(&self, current: &mut Arc<UiSnapshot>) -> bool {
+        if current.layout.workspace_id != self.workspace || current.document.document_file.epoch != self.epoch
+            || DocumentTab::active_or_first(&current.document.tabs).map(|tab| tab.id.as_str()) != self.document.as_deref()
+            || !Arc::ptr_eq(&current.settings.localization, &self.locale) || self.revision <= current.stats_revision {
+            return false;
+        }
+        let current = Arc::make_mut(current);
+        current.stats_revision = self.revision;
+        current.stats = self.stats.clone();
+        true
+    }
 }
 
 impl UiSnapshot {
@@ -262,12 +299,24 @@ impl UiSnapshot {
         self.toolbar_tiles.get(&(panel, id)).filter(|tile| tile.choice.control == control)
     }
 
+    pub fn renderer_stats_update(&self) -> RendererStatsUpdate {
+        RendererStatsUpdate { workspace: self.layout.workspace_id.clone(),
+            document: DocumentTab::active_or_first(&self.document.tabs).map(|tab| tab.id.clone()),
+            epoch: self.document.document_file.epoch, locale: self.settings.localization.clone(), revision: self.stats_revision, stats: self.stats.clone() }
+    }
+
     pub fn refresh_renderer_stats<R: layer_render::CanvasRenderer>(&mut self, session: &UiSession<R>) -> bool {
-        if !session.renderer_stats_visible() || session.engine().has_active_stroke() || session.engine().has_pending_input() {
+        if !session.renderer_stats_visible() {
             return false;
         }
-        let view = session.renderer_stats();
+        let sample = session.engine().backend().telemetry();
+        let observation = StatsObservation { language: session.localization().language(),
+            cpu: sample.cpu.count, gpu: sample.gpu.count, rate: sample.frame_rate, measured_gpu: sample.gpu_timestamps,
+            memory: sample.memory.map(|m| m.sampled_at), budget: sample.memory_budget.as_ref().map(|b| b.sampled_at) };
+        if self.stats_observation.replace(observation) == Some(observation) { return false; }
+        let view = session.stats_from_telemetry(sample);
         if self.stats.as_ref().as_ref().is_some_and(|old| old.same_presentation(&view)) { return false; }
+        self.stats_revision += 1;
         self.stats = Arc::new(Some(view));
         true
     }
@@ -379,7 +428,7 @@ impl UiSnapshot {
                 crate::LayoutResolveInput::from(state.workspace.layout.clone())
                     .with_phone(state.phone.clone()),
             ),
-            stats: Arc::new(None),
+            stats: Arc::new(None), stats_observation: None, stats_revision: 0,
             recording_button: RecordingButton::default(),
             application_menus: Arc::from([]),
             header_items: Arc::from([]),
@@ -580,7 +629,7 @@ impl UiSnapshot {
             } else {
                 Arc::clone(&self.layout_input)
             },
-            stats: Arc::clone(&self.stats),
+            stats: Arc::clone(&self.stats), stats_observation: self.stats_observation, stats_revision: self.stats_revision,
             recording_button: self.recording_button,
             application_menus: Arc::clone(&self.application_menus),
             header_items: self.header_items.clone(),
@@ -672,7 +721,8 @@ impl UiSnapshot {
             next.sdr_rendition = session.effective_sdr_rendition();
             next.is_float_document = session.engine().document().composition().color.depth.is_float();
         }
-        if mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::SETTINGS) != 0 {
+        if mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::SETTINGS) != 0
+            && !session.engine().has_active_stroke() && !session.engine().has_pending_input() {
             next.refresh_renderer_stats(session);
         }
         if self.application_menus.is_empty()

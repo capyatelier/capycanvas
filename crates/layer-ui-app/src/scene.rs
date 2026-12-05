@@ -344,9 +344,12 @@ pub(crate) fn update_snapshot(
 pub(crate) fn build_scene_inner(
     state: &mut HostState, components: &mut Components<CapyComponent>, damage: &mut PodDamageTracker,
     viewport: [f32; 2], scale: f32, theme: CapyTheme, now_ns: u64,
-    mut inventory: Option<&mut WorkspaceInventory>,
+    mut inventory: Option<&mut WorkspaceInventory>, repaint_panel: Option<Panel>,
 ) -> BuiltScene {
     let (viewport, scale) = ([viewport[0].max(1.0), viewport[1].max(1.0)], scale.max(0.5));
+    let repaint = repaint_panel.filter(|_| viewport == state.last_viewport && scale == state.last_scale
+        && !state.pending_full_redraw && !state.is_animating(components) && inventory.is_none()
+        && state.layout.resolved.is_some() && state.layout.header_geometry.is_some());
     (state.last_viewport, state.last_scale) = (viewport, scale);
     let chrome = state.window_chrome.chrome();
     let mut assembly =
@@ -377,21 +380,29 @@ pub(crate) fn build_scene_inner(
     let (mut header_geom, mut resolved_owned, mut optimistic_sdr) = (None, None, None);
 
     let mut bridges = Default::default();
-    let scene_keys = if let Some(snap) = snapshot.as_ref() {
+    let scene_keys = if let (Some(_), Some(snap)) = (repaint, snapshot.as_ref()) {
+        header_geom = state.layout.header_geometry.clone();
+        resolved_owned = state.layout.resolved.clone();
+        bridges = state.layout.bridges.clone();
+        optimistic_sdr = state.panels.optimistic_sdr();
+        scene_component_keys(state, snap, resolved_owned.as_deref().unwrap())
+    } else if let Some(snap) = snapshot.as_ref() {
         let old_motion = state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble).collect();
         state.bubbles.interaction.step_layout_motion(&snap.bubble_placements, now_ns, reduced);
         motion_settled |= state.shell.glass.settle_finished_motion(old_motion,
             state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble));
-        header_geom = Some(resolve_header_geometry_with_order(
+        header_geom = Some(Arc::new(resolve_header_geometry_with_order(
             snap, viewport[0], chrome, &theme.metrics, Some(&state.system_status), state.window_control_order,
-        ));
+        )));
         let effective = opt_layout.as_ref().unwrap_or(&**snap.layout_input);
         let mut resolved = snap.layout_input.with_layout(effective).resolve(viewport);
         let previous_motion: Vec<_> = state.workspace.animating_surfaces().collect();
         let previous = state.layout.snapshot.as_ref().filter(|s| s.layout.workspace_id == snap.layout.workspace_id)
             .and(state.layout.resolved.as_deref());
         state.workspace.interpolate_layout(previous, &mut resolved, effective, now_ns, reduced, snap.acked_action_seq);
-        (resolved, bridges) = workspace::presented_bridges(&state.workspace, snap, resolved, &mut state.panel_vectors, scale);
+        let (presented, contours) = workspace::presented_bridges(&state.workspace, snap, resolved, &mut state.panel_vectors, scale);
+        resolved = presented;
+        bridges = Arc::new(contours);
         state.shell.glass.settle_finished_motion(previous_motion, state.workspace.animating_surfaces());
         if let Some(inv) = inventory.as_deref_mut() {
             let w = resolved.work_area;
@@ -401,7 +412,7 @@ pub(crate) fn build_scene_inner(
         state.motion.settle_elapsed_tweens(now_ns);
         let keys = scene_component_keys(state, snap, &resolved);
         optimistic_sdr = state.panels.optimistic_sdr();
-        resolved_owned = Some(resolved);
+        resolved_owned = Some(Arc::new(resolved));
         keys
     } else {
         static_component_keys()
@@ -428,17 +439,20 @@ pub(crate) fn build_scene_inner(
 
     let effective_layout = snapshot.as_deref().map(|s| opt_layout.as_ref().unwrap_or(&**s.layout_input));
     let mut splice = assembly.splice_target();
-    let drawers = crate::drawers::presented_drawers(state, snapshot.as_deref(), effective_layout, viewport, scale, now_ns);
+    let drawers = if repaint.is_some() { state.layout.drawers.clone() } else {
+        crate::drawers::presented_drawers(state, snapshot.as_deref(), effective_layout, viewport, scale, now_ns).into()
+    };
     let frame = BuildFrameCtx {
-        snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_ref(), drawers: &drawers, bridges: &bridges,
-        header_geometry: header_geom.as_ref(), theme, chrome,
+        snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, bridges: &bridges,
+        header_geometry: header_geom.as_deref(), theme, chrome,
         zen_effect, zen_hidden, zen_fading, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         show_scrollbars: state.show_scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
     };
     let mut tabs = workspace::previous_tabs(state).cloned().unwrap_or_default();
     let mut live_tab_groups = Vec::new();
-    components.build_scene_with_time(
-        &CapyCtx::build(state, frame), viewport, scale, now_ns, &mut splice,
+    let owners = repaint.map(|panel| state.panels.paint_owners(panel));
+    components.build_selected(
+        &CapyCtx::build(state, frame), (viewport, scale), now_ns, &mut splice, |key| owners.as_ref().is_none_or(|owners| owners.contains(key)),
         |comp, subtree, tr| {
         if let (Some(inv), CapyComponent::CollapsedColumn(_, dividers)) = (inventory.as_deref_mut(), comp) {
             inv.rail_separators.extend(dividers.iter().map(|line| line.translate(tr[0], tr[1]).to_array()));
@@ -503,8 +517,8 @@ pub(crate) fn build_scene_inner(
     scene.hit_regions.1 = output.panel_transient;
     let previous = &state.layout;
     let header_geom = header_geom.map(|header| match &previous.header_geometry {
-        Some(last) if **last == header => last.clone(),
-        _ => Arc::new(header),
+        Some(last) if last == &header => last.clone(),
+        _ => header,
     });
     let (mut actions, mut effects) = (Vec::new(), Vec::new());
     if let (Some(header), Some(snap)) = (&header_geom, snapshot.as_deref()) {
@@ -522,7 +536,7 @@ pub(crate) fn build_scene_inner(
         }
     }
     state.layout = Arc::new(crate::host::LayoutTree {
-        hits: Arc::new(hits), parts, tabs, resolved: resolved_owned.map(Arc::new),
+        hits: Arc::new(hits), parts, tabs, bridges, drawers, resolved: resolved_owned,
         header_geometry: header_geom, optimistic_layout: opt_layout.map(Arc::new), snapshot: state.snapshot.clone(),
         maximized: chrome.maximized, zen_hidden, scale, viewport,
         scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, semantics: None,

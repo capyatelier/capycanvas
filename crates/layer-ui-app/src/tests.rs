@@ -4754,14 +4754,36 @@ fn mounted_stats_receive_a_late_renderer_sample_without_layout_changes_and_settl
     let mut next = (*h.snap).clone();
     assert!(next.refresh_renderer_stats(&h.session));
     let projection = next.stats.clone();
-    let scene = h.with_snapshot(Arc::new(next));
+    let active_group = h.session.state().workspace.layout.panel_group(Panel::Stats).unwrap();
+    let prior_layout = std::ptr::from_ref(h.host.resolved_layout().unwrap());
+    let prior_document = h.host.snapshot().unwrap().document.clone();
+    Arc::make_mut(&mut next.document).document_file.modified = true;
+    let sample = next.renderer_stats_update();
+    assert!(h.host.update_renderer_stats(&sample));
+    assert!(Arc::ptr_eq(&h.host.snapshot().unwrap().document, &prior_document));
+    assert!(!h.host.update_renderer_stats(&sample));
+    MOUNTED_BUILDS.set(Some(Vec::new()));
+    h.host.repaint_panel(Panel::Stats);
+    let scene = h.host.build_scene(h.viewport, 1., Some(true), 220_000_000);
+    assert_eq!(MOUNTED_BUILDS.take().unwrap(), [crate::hit::ComponentKey::Group(active_group)]);
+    assert!(!scene.scene.full_redraw);
+    assert_eq!(prior_layout, std::ptr::from_ref(h.host.resolved_layout().unwrap()), "retained resolved geometry");
     for (metric, reading) in [(0, "1.25 / 1.25 / 1.25"), (1, "0.75 / 0.75 / 0.75")] {
         h.tree().assert_text(&format!("stats-metric-{metric}-value"), reading);
         assert!(scene.scene.text_runs_in_view().any(|(run, _)| run.text.as_ref() == reading));
     }
-    let mut settled = (*h.snap).clone();
+    let mut settled = (*h.host.snapshot().unwrap().as_ref()).clone();
     assert!(!settled.refresh_renderer_stats(&h.session));
     assert!(Arc::ptr_eq(&settled.stats, &projection));
+    h.session.renderer_mut().telemetry.cpu.push(2.5);
+    assert!(next.refresh_renderer_stats(&h.session));
+    h.host.update_snapshot(Arc::new(next), 420_000_000);
+    assert!(!h.host.update_renderer_stats(&sample), "a queued sample cannot replace a newer ordinary snapshot");
+    assert!(!h.session.zen_keeps(active_group));
+    h.session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ZenMode }).unwrap();
+    assert!(!h.session.renderer_stats_visible(), "concealed diagnostic group does not request telemetry");
+    h.session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ZenMode }).unwrap();
+    assert!(h.session.renderer_stats_visible());
 }
 
 #[test]

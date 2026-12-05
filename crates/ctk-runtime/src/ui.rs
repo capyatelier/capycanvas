@@ -208,6 +208,7 @@ pub enum AppEvent<S = (), Q = ()> {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NotifyOutcome {
+    pub repaint: bool,
     pub dirty: AppDirty,
     pub scroll_sync: Option<(ScrollAreaKey, f32)>,
 }
@@ -250,6 +251,7 @@ pub trait CtkApp: Send + 'static {
     fn handle_input(&mut self, input: AppInput) -> InputOutcome<Self::Action>;
     fn notify(&mut self, event: AppEvent<Self::Snapshot, Self::Query>) -> NotifyOutcome;
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<Self::Action>;
+    fn prepare_repaint(&mut self) {}
     fn on_scene_submitted(&mut self, _scene_seq: u64) {}
     fn build_a11y_tree(&mut self) -> accesskit::TreeUpdate;
     fn native_popup_a11y(&self) -> Option<accesskit::TreeUpdate> { None }
@@ -555,7 +557,7 @@ pub fn spawn_ui_thread<App: CtkApp>(
                 reconciler: PlatformReconciler::new(),
                 last_platform: Arc::default(),
                 parent_platform: None,
-                dirty: AppDirty::default(),
+                dirty: AppDirty::default(), repaint: false,
                 a11y_activated: false,
                 accessible_from: 0,
                 latest_input_ns: 0,
@@ -604,6 +606,7 @@ struct UiLoop<App: CtkApp> {
     last_platform: Arc<FramePlatform>,
     parent_platform: Option<(u64, Arc<FramePlatform>)>,
     dirty: AppDirty,
+    repaint: bool,
     a11y_activated: bool,
     accessible_from: u64,
     latest_input_ns: u64,
@@ -965,6 +968,7 @@ impl<App: CtkApp> UiLoop<App> {
 
     fn apply_notify_outcome(&mut self, out: NotifyOutcome) {
         self.dirty.merge(out.dirty);
+        self.repaint |= out.repaint;
         if let Some((key, offset_y)) = out.scroll_sync {
             self.shared
                 .ui
@@ -1085,12 +1089,14 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             dirty.rebuild = true;
             dirty.a11y = true;
         }
-        if dirty.rebuild {
+        let repaint = std::mem::take(&mut self.repaint);
+        if dirty.rebuild || repaint {
             self.sync_presented_scene();
             dirty.merge(std::mem::take(&mut self.dirty));
             let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
             let sc = self.scale.max(0.5) as f32;
             let build_start = std::time::Instant::now();
+            if repaint && !dirty.rebuild { self.app.prepare_repaint(); }
             let built = self.app.build_scene(vp, sc, now_ns);
             let ui_build_ns = build_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             for action in built.actions {
@@ -1723,6 +1729,7 @@ mod tests {
                     (
                         "scroll_sync",
                         NotifyOutcome {
+                            repaint: false,
                             dirty: AppDirty { rebuild: true, ..Default::default() },
                             scroll_sync: Some((key, self.scroll_offset)),
                         },

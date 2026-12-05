@@ -71,6 +71,8 @@ pub(crate) struct LayoutTree {
     pub(crate) parts: ScenePartTables,
     pub(crate) tabs: Arc<layer_ui_kit::components::dock::DockTabSnapshot>,
     pub(crate) resolved: Option<Arc<ResolvedLayout>>,
+    pub(crate) bridges: Arc<layer_ui_kit::components::surface::PanelBridgeLayout>,
+    pub(crate) drawers: Arc<[crate::drawers::PresentedDrawer]>,
     pub(crate) header_geometry: Option<Arc<HeaderGeometry>>,
     pub(crate) optimistic_layout: Option<Arc<DockLayout>>,
     pub(crate) scroll_bindings: Arc<ScrollBindings>,
@@ -369,6 +371,7 @@ pub struct WorkspaceHost {
     inputs: ctk::retained::InputLayouts<LayoutTree>, scroll_offsets: Vec<ScrollHitOffset>,
     pending_layer_context: Option<PendingLayerContext>,
     key_modifiers: KeyModifiers,
+    repaint_panel: Option<Panel>,
 }
 impl Default for WorkspaceHost { fn default() -> Self { Self::new() } }
 
@@ -384,7 +387,7 @@ impl WorkspaceHost {
         Self {
             state, components, damage: PodDamageTracker::new(),
             inputs: Default::default(), scroll_offsets: Vec::new(),
-            pending_layer_context: None, key_modifiers: KeyModifiers::default(),
+            pending_layer_context: None, key_modifiers: KeyModifiers::default(), repaint_panel: None,
         }
     }
 
@@ -492,6 +495,11 @@ impl WorkspaceHost {
         self.components.focus_mut().set_ime_composing(composing);
     }
     pub fn text_input_active(&self) -> bool { self.search_input_focused() || self.focused_panel_editor().is_some() }
+    pub fn update_renderer_stats(&mut self, sample: &layer_ui::snapshot::RendererStatsUpdate) -> bool {
+        self.state.panels.contains(Panel::Stats) && self.state.snapshot.as_mut().is_some_and(|current| sample.apply(current))
+    }
+
+    pub fn repaint_panel(&mut self, panel: Panel) { self.repaint_panel = Some(panel); }
     pub fn snapshot(&self) -> Option<&Arc<UiSnapshot>> { self.state.snapshot.as_ref() }
     pub fn content_gesture_region(&self) -> Option<Arc<dyn ctk::pointer::ContentGestureRegion>> {
         let layout = &self.state.layout;
@@ -1195,7 +1203,7 @@ impl WorkspaceHost {
 
     fn build_frame(&mut self, vp: [f32; 2], sc: f32, theme: CapyTheme, now_ns: u64, inventory: Option<&mut WorkspaceInventory>) -> BuiltScene {
         if self.inputs.presented_seq() == 0 { self.sync_popup_viewport(vp); }
-        let built = scene::build_scene_inner(&mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, inventory);
+        let built = scene::build_scene_inner(&mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, inventory, self.repaint_panel.take());
         self.capture_layout_semantics();
         built
     }

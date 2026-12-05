@@ -2540,6 +2540,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn renderer_stats_with_frame_rate(&self, frame_rate: Option<layer_render::FrameRate>) -> crate::StatsView {
         let mut telemetry = self.engine.backend().telemetry();
         telemetry.frame_rate = frame_rate.or(telemetry.frame_rate);
+        self.stats_from_telemetry(telemetry)
+    }
+    pub(crate) fn stats_from_telemetry(&self, telemetry: layer_render::RendererTelemetry) -> crate::StatsView {
         crate::StatsView {
             selection_values: self.selection_masks.refine_values,
             selection_previews: self.selection_masks.refine_previews,
@@ -6948,11 +6951,12 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn renderer_stats_visible(&self) -> bool {
         let layout = &self.state.workspace.layout;
-        let docked = layout.active_panel(Panel::Stats) == Some(Panel::Stats)
-            && layout.panel_group(Panel::Stats).and_then(|g| layout.collapsed_column_for_group(g))
-                .is_none_or(|column| layout.column_stack(column).open_column == Some(column));
+        let zen = self.state.workspace.zen_mode;
+        let docked = layout.active_panel(Panel::Stats) == Some(Panel::Stats) && layout.panel_group(Panel::Stats).is_some_and(|group|
+            (!zen || self.zen_keeps(group)) && layout.collapsed_column_for_group(group)
+                .is_none_or(|column| layout.column_stack(column).open_column == Some(column)));
         let popups = &self.state.customization;
-        docked || popups.drawer.iter().chain(&popups.column_drawers)
+        docked || !zen && popups.drawer.iter().chain(&popups.column_drawers)
             .any(|d| d.columns.iter().any(|c| c.contains(&Panel::Stats)))
     }
     fn changed(&mut self, regions: u32, canvas_wake: bool) -> UiChange {

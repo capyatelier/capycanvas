@@ -140,6 +140,7 @@ pub struct LaunchProbeInfo {
 }
 
 pub enum CapyUiEvent {
+    RendererStats(layer_ui::snapshot::RendererStatsUpdate),
     ChromePresented(u64),
     ContentMoving(bool),
     CanvasCursorHint(CursorIcon),
@@ -1135,6 +1136,7 @@ impl CtkApp for CapyCtkApp {
             AppEvent::ScrollOffsetSync { key, offset_y } => {
                 let changed = self.host.sync_scroll_offset(key, offset_y);
                 NotifyOutcome {
+                    repaint: false,
                     dirty: AppDirty { rebuild: changed, ..Default::default() },
                     scroll_sync: Some((key, self.host.scroll_offset(key))),
                 }
@@ -1154,6 +1156,10 @@ impl CtkApp for CapyCtkApp {
                 #[cfg(not(any(test, feature = "test-support")))]
                 let _ = (viewport, scale, now_ns);
                 let dirty = match query {
+                    CapyUiEvent::RendererStats(sample) => {
+                        let repaint = self.host.update_renderer_stats(&sample);
+                        return NotifyOutcome { repaint, dirty: AppDirty { a11y: repaint, ..Default::default() }, ..Default::default() };
+                    }
                     CapyUiEvent::ChromePresented(rev) => AppDirty {
                         rebuild: self.host.ack_chrome_presented(rev),
                         ..Default::default()
@@ -1238,6 +1244,8 @@ impl CtkApp for CapyCtkApp {
         self.host.build_frame_a11y(popup)
     }
 
+
+    fn prepare_repaint(&mut self) { self.host.repaint_panel(layer_ui::Panel::Stats); }
 
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<CapyAction> {
         let preview_context = self.host.snapshot().map_or(0, |snap| {

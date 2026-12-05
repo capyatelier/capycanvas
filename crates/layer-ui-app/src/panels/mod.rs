@@ -744,6 +744,14 @@ impl PanelRegistry {
         }
     }
 
+    pub(crate) fn contains(&self, panel: Panel) -> bool { self.instances.values().any(|i| i.panel == panel) }
+
+    pub(crate) fn paint_owners(&self, panel: Panel) -> Vec<ComponentKey> {
+        self.instances.values().filter(|i| i.panel == panel).map(|i| match i.slot {
+            PanelSlot::Group(id) => ComponentKey::Group(id), PanelSlot::Drawer(id) => ComponentKey::Drawer(id),
+            PanelSlot::Bubble(id) => ComponentKey::Bubble(id),
+        }).collect()
+    }
     pub(crate) fn mount_for(&self, slot: PanelSlot, panel: Panel) -> Option<MountId> {
         self.instances.iter().find_map(|(&m, i)| (i.slot == slot && i.panel == panel).then_some(m))
     }
