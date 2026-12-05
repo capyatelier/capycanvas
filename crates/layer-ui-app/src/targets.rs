@@ -57,7 +57,6 @@ impl ScenePartTables {
     pub(crate) fn retain_live(&self, mounts: &MountRegistry<ComponentKey>) {
         self.by_mount.borrow_mut().retain(|&m, _| mounts.is_live(m));
     }
-    pub(crate) fn has_mount(&self, m: MountId) -> bool { self.by_mount.borrow().contains_key(&m) }
     #[cfg(test)]
     pub(crate) fn mount_parts_ptr(&self, m: MountId) -> Option<usize> {
         self.by_mount.borrow().get(&m).map(|arc| Arc::as_ptr(arc) as usize)

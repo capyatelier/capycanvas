@@ -6091,3 +6091,324 @@ fn stationary_pen_hold_preserves_blend_and_opacity_capture_while_layer_row_opens
     assert!(r_lp.popup_changed && host.active_menu_popup().is_some(), "layer row long-press must still open context menu");
     assert!(!host.has_pointer_capture());
 }
+
+#[test]
+fn a11y_popup_activation_pops_menu_focus_scope_with_and_without_opener() {
+    use accesskit::{Action, ActionRequest, Role, TreeId};
+
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let layer_id = snap.document.layer_tools.editing_layer.as_ref().expect("editing layer").id;
+
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(Arc::clone(&snap), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let key_a = ctk::KeyPress { keysym: 0x61, utf8: "a".into(), modifiers: ctk::KeyModifiers::default() };
+    let key_tab = ctk::KeyPress {
+        keysym: ctk::text_edit::KEYSYM_TAB, utf8: String::new(), modifiers: ctk::KeyModifiers::default(),
+    };
+
+    let blend_rect = host.target_rect(TargetQuery::LayerBlend).expect("layer blend");
+    let blend_pt = [blend_rect.x + blend_rect.width * 0.5, blend_rect.y + blend_rect.height * 0.5];
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, blend_pt, viewport, 1_000_000);
+    let open = host.pointer_event(ContactPhase::Up, PointerButton::Primary, blend_pt, viewport, 2_000_000);
+    assert!(open.popup_changed && host.active_menu_popup().is_some());
+    assert!(host.control_takes_key(&key_a));
+
+    let tree = host.build_accessibility_tree();
+    let multiply_node = tree
+        .nodes
+        .iter()
+        .find_map(|(id, node)| {
+            (node.role() == Role::MenuItem && node.author_id() == Some("menu-multiply")).then_some(*id)
+        })
+        .expect("published Multiply menu item");
+    let picked = host.apply_accessibility_action(
+        ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: multiply_node, data: None },
+        3_000_000,
+    );
+    assert!(picked.consumed && picked.popup_changed);
+    assert!(host.active_menu_popup().is_none());
+    assert!(
+        picked.actions().iter().any(|a| matches!(
+            a,
+            UiAction::Layer { action: LayerAction::Blend { id, .. } } if *id == layer_id
+        )),
+        "AT Multiply activation must emit blend action, got {:?}",
+        picked.actions()
+    );
+    assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
+    assert!(!host.control_takes_key(&key_a), "closed AT menu must not retain keyboard shortcut ownership");
+    let shortcut_a = host.key_event(&key_a, 4_000_000);
+    assert!(!shortcut_a.consumed && shortcut_a.actions().is_empty());
+    let tab_after = host.key_event(&key_tab, 5_000_000);
+    assert!(tab_after.consumed, "Tab must traverse controls after AT menu completion");
+    assert_ne!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID));
+    assert!(host.focused_a11y_node().is_some());
+
+    let menu_rect = host.target_rect(TargetQuery::MainMenu).expect("main header menu");
+    let menu_pt = [menu_rect.x + menu_rect.width * 0.5, menu_rect.y + menu_rect.height * 0.5];
+    let open_main = host.pointer_event(ContactPhase::Down, PointerButton::Primary, menu_pt, viewport, 10_000_000);
+    assert!(open_main.popup_changed && host.active_menu_popup().is_some());
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, menu_pt, viewport, 11_000_000);
+    assert!(host.control_takes_key(&key_a));
+
+    let mut snap_no_menu = (*snap).clone();
+    let mut layout_snap = (*snap_no_menu.layout).clone();
+    for zone in &mut layout_snap.workspace.layout.header.zones {
+        zone.retain(|e| !matches!(e.item, layer_ui::HeaderItem::Menu | layer_ui::HeaderItem::MenuLabels));
+    }
+    snap_no_menu.layout = Arc::new(layout_snap);
+    host.update_snapshot(Arc::new(snap_no_menu), 12_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 12_000_000);
+    assert!(host.target_rect(TargetQuery::MainMenu).is_none(), "opener button must be removed");
+    assert!(host.active_menu_popup().is_some(), "menu must remain open for AT completion");
+
+    let tree_removed = host.build_accessibility_tree();
+    let item_node = tree_removed
+        .nodes
+        .iter()
+        .find_map(|(id, node)| {
+            (node.role() == Role::MenuItem && !node.is_disabled() && node.supports_action(Action::Click))
+                .then_some(*id)
+        })
+        .expect("published clickable menu item");
+    let picked2 = host.apply_accessibility_action(
+        ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: item_node, data: None },
+        13_000_000,
+    );
+    assert!(picked2.consumed && picked2.popup_changed);
+    assert!(host.active_menu_popup().is_none());
+    assert_eq!(host.focused_a11y_node(), Some(crate::a11y::DRAWING_CANVAS_NODE_ID));
+    assert!(!host.control_takes_key(&key_a));
+    let shortcut_a2 = host.key_event(&key_a, 14_000_000);
+    assert!(!shortcut_a2.consumed && shortcut_a2.actions().is_empty());
+    let tab_after2 = host.key_event(&key_tab, 15_000_000);
+    assert!(tab_after2.consumed, "Tab must traverse live controls after AT menu closes with removed opener");
+    assert_ne!(host.focused_a11y_node(), Some(crate::a11y::DRAWING_CANVAS_NODE_ID));
+    assert!(host.focused_a11y_node().is_some());
+}
+
+#[test]
+fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
+    use accesskit::Role;
+
+    let viewport = [1280.0_f32, 720.0_f32];
+    let mut session = test_session();
+    if let Some(group) = session.state().workspace.layout.panel_group(Panel::Layers) {
+        let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Layers });
+    }
+    let layer_id = session.state().layers[0].id;
+    let base_snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let header_id = base_snap.layout.workspace.layout.header.entries().next().expect("header item").id;
+    let with_drawer = |snap: Arc<UiSnapshot>| -> Arc<UiSnapshot> {
+        let mut s = (*snap).clone();
+        let mut cust = (*s.customization).clone();
+        cust.drawer = Some(layer_ui::ContentDrawer {
+            layer_properties: None,
+            tool_set: None,
+            sets_column: false,
+            anchor: layer_ui::DrawerAnchor::Header { id: header_id },
+            dismissal: layer_ui::DrawerDismissal::OutsideContact,
+            tabs: None,
+            columns: vec![vec![Panel::Layers]],
+            compact: false,
+        });
+        s.customization = Arc::new(cust);
+        Arc::new(s)
+    };
+
+    let snap0 = with_drawer(Arc::clone(&base_snap));
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(Arc::clone(&snap0), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 500_000_000);
+
+    let layer_rows = |h: &WorkspaceHost| -> Vec<(crate::hit::PanelSlot, ctk::MountId, ctk_scene::Rect)> {
+        h.hits()
+            .iter_entries()
+            .filter_map(|(&rect, _, &owner, &hit)| match (owner, h.parts().panel(hit)) {
+                (
+                    crate::ComponentKey::Panel(slot, Panel::Layers),
+                    Some((Panel::Layers, crate::panels::PanelPart::LayerRow { id, .. })),
+                ) if id == layer_id => Some((slot, hit.mount, rect)),
+                _ => None,
+            })
+            .collect()
+    };
+    let rows0 = layer_rows(&host);
+    assert_eq!(rows0.len(), 2, "expected both group and drawer Layers rows: {rows0:?}");
+    let group_row = rows0
+        .iter()
+        .copied()
+        .find(|(s, _, _)| matches!(s, crate::hit::PanelSlot::Group(_)))
+        .expect("group row");
+    let drawer_row = rows0
+        .iter()
+        .copied()
+        .find(|(s, _, _)| matches!(s, crate::hit::PanelSlot::Drawer(_)))
+        .expect("drawer row");
+    assert_ne!(group_row.1, drawer_row.1);
+
+    let base_text_inputs = host
+        .build_accessibility_tree()
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == Role::TextInput)
+        .count();
+    let rename_editors = |tree: &accesskit::TreeUpdate| -> Vec<accesskit::NodeId> {
+        tree.nodes
+            .iter()
+            .filter(|(_, n)| {
+                n.role() == Role::TextInput && n.author_id().is_some_and(|a| a.ends_with("-rename"))
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    assert!(rename_editors(&host.build_accessibility_tree()).is_empty());
+
+    let _ = session.dispatch(UiAction::Layer { action: LayerAction::BeginRename { id: layer_id } }).unwrap();
+    let snap1 = with_drawer(snap_from(&mut session, Some(&base_snap), 2));
+    assert!(host.update_snapshot(Arc::clone(&snap1), 600_000_000));
+    let _ = host.build_scene(viewport, 1.0, Some(true), 600_000_000);
+
+    let tree1 = host.build_accessibility_tree();
+    assert_eq!(
+        tree1.nodes.iter().filter(|(_, n)| n.role() == Role::TextInput).count(),
+        base_text_inputs + 1
+    );
+    assert_eq!(rename_editors(&tree1), vec![crate::a11y::LAYER_RENAME_NODE_ID]);
+    assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_RENAME_NODE_ID));
+
+    let rename_hits1: Vec<_> = host
+        .hits()
+        .iter_entries()
+        .filter_map(|(&rect, _, _, &hit)| match host.parts().panel(hit) {
+            Some((Panel::Layers, crate::panels::PanelPart::LayerRenameInput { id })) if id == layer_id => {
+                Some((hit.mount, rect))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rename_hits1.len(), 1);
+    assert_eq!(rename_hits1[0].0, group_row.1);
+
+    let ime1 = host.ime_state();
+    assert!(ime1.enabled);
+    let box1 = rename_hits1[0].1;
+    assert!(
+        ime1.cursor_rect.x >= box1.x - 1.0
+            && ime1.cursor_rect.x <= box1.max_x() + 1.0
+            && ime1.cursor_rect.y >= box1.y - 1.0
+            && ime1.cursor_rect.y <= box1.max_y() + 1.0,
+        "IME cursor {:?} must match single owner mount rename box {:?}",
+        ime1.cursor_rect,
+        box1
+    );
+
+    let pre = host.ime_event(
+        &ctk::ImeEvent {
+            preedit: Some("仮".into()),
+            preedit_cursor: Some((0, "仮".len() as i32)),
+            ..Default::default()
+        },
+        610_000_000,
+    );
+    assert!(pre.consumed && host.ime_state().composing);
+    let com = host.ime_event(&ctk::ImeEvent { commit: Some("背景".into()), ..Default::default() }, 620_000_000);
+    assert!(com.consumed);
+    let enter = host.key_event(
+        &ctk::KeyPress {
+            keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: ctk::KeyModifiers::default(),
+        },
+        630_000_000,
+    );
+    assert!(enter.consumed && !host.is_renaming_layer() && !host.ime_state().enabled);
+    assert!(enter.actions().iter().any(|a| matches!(
+        a,
+        UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer_id && name == "背景"
+    )));
+    for act in enter.actions() {
+        let _ = session.dispatch(act).unwrap();
+    }
+    let snap2 = with_drawer(snap_from(&mut session, Some(&snap1), 3));
+    host.update_snapshot(Arc::clone(&snap2), 640_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 640_000_000);
+    let tree2 = host.build_accessibility_tree();
+    assert!(rename_editors(&tree2).is_empty());
+    assert_eq!(tree2.nodes.iter().filter(|(_, n)| n.role() == Role::TextInput).count(), base_text_inputs);
+
+    let drawer_pt = [drawer_row.2.x + drawer_row.2.width * 0.5, drawer_row.2.y + drawer_row.2.height * 0.5];
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drawer_pt, viewport, 700_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drawer_pt, viewport, 710_000_000);
+    let dbl = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drawer_pt, viewport, 760_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drawer_pt, viewport, 770_000_000);
+    assert!(dbl.actions().iter().any(|a| matches!(
+        a,
+        UiAction::Layer { action: LayerAction::BeginRename { id } } if *id == layer_id
+    )));
+    for act in dbl.actions() {
+        let _ = session.dispatch(act).unwrap();
+    }
+    let snap3 = with_drawer(snap_from(&mut session, Some(&snap2), 4));
+    host.update_snapshot(Arc::clone(&snap3), 780_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 780_000_000);
+
+    let drawer_rename_node = ctk::a11y::keyed_node(crate::a11y::LAYER_RENAME_NODE_ID.0, drawer_row.1);
+    let tree3 = host.build_accessibility_tree();
+    assert_eq!(
+        tree3.nodes.iter().filter(|(_, n)| n.role() == Role::TextInput).count(),
+        base_text_inputs + 1
+    );
+    assert_eq!(rename_editors(&tree3), vec![drawer_rename_node]);
+    assert_eq!(host.focused_a11y_node(), Some(drawer_rename_node));
+
+    let rename_hits3: Vec<_> = host
+        .hits()
+        .iter_entries()
+        .filter_map(|(&rect, _, _, &hit)| match host.parts().panel(hit) {
+            Some((Panel::Layers, crate::panels::PanelPart::LayerRenameInput { id })) if id == layer_id => {
+                Some((hit.mount, rect))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rename_hits3.len(), 1);
+    assert_eq!(rename_hits3[0].0, drawer_row.1);
+
+    let ime3 = host.ime_state();
+    assert!(ime3.enabled);
+    let box3 = rename_hits3[0].1;
+    assert!(
+        ime3.cursor_rect.x >= box3.x - 1.0
+            && ime3.cursor_rect.x <= box3.max_x() + 1.0
+            && ime3.cursor_rect.y >= box3.y - 1.0
+            && ime3.cursor_rect.y <= box3.max_y() + 1.0,
+        "drawer-invoked IME cursor {:?} must match drawer rename box {:?}",
+        ime3.cursor_rect,
+        box3
+    );
+
+    let esc = host.key_event(
+        &ctk::KeyPress {
+            keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: ctk::KeyModifiers::default(),
+        },
+        790_000_000,
+    );
+    assert!(esc.consumed && !host.is_renaming_layer() && !host.ime_state().enabled);
+    assert!(esc.actions().iter().any(|a| matches!(a, UiAction::Layer { action: LayerAction::CancelRename })));
+    for act in esc.actions() {
+        let _ = session.dispatch(act).unwrap();
+    }
+    let snap4 = with_drawer(snap_from(&mut session, Some(&snap3), 5));
+    host.update_snapshot(Arc::clone(&snap4), 800_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
+    let tree4 = host.build_accessibility_tree();
+    assert!(rename_editors(&tree4).is_empty());
+    assert_eq!(tree4.nodes.iter().filter(|(_, n)| n.role() == Role::TextInput).count(), base_text_inputs);
+}

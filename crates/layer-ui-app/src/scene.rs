@@ -227,7 +227,9 @@ pub(crate) fn update_snapshot(
     let (ws_rec, ws_tx) = state.workspace.reconcile(next.acked_action_seq);
     let bubble_tx = state.bubbles.reconcile(next.acked_action_seq);
     let prev_rename = state.panels.inline_rename_focus_node();
-    let panels_rec = state.panels.reconcile_all(&next, state.last_scale);
+    let preferred_rename_mount = components.focused_owner()
+        .and_then(|key| components.mounts().get(&key));
+    let panels_rec = state.panels.reconcile_all(&next, state.last_scale, preferred_rename_mount);
     let next_rename = state.panels.inline_rename_focus_node();
     if next_rename != prev_rename {
         if let Some(node) = next_rename {
@@ -399,11 +401,19 @@ pub(crate) fn build_scene_inner(
     state.parts.retain_live(components.mounts());
     state.a11y_bindings.retain_live(components.mounts());
     let prev_rename = state.panels.inline_rename_focus_node();
-    state.panels.sync_mounts(components.mounts(), &scene_keys, snapshot.as_deref(), scale);
+    let preferred_rename_mount = components.focused_owner()
+        .and_then(|key| components.mounts().get(&key));
+    state.panels.sync_mounts(
+        components.mounts(), &scene_keys, snapshot.as_deref(), scale, preferred_rename_mount,
+    );
     let next_rename = state.panels.inline_rename_focus_node();
-    if next_rename != prev_rename && let Some(node) = next_rename {
-        components.set_focus(Some(node));
-        components.focus_mut().set_focused_takes_text(true);
+    if next_rename != prev_rename {
+        if let Some(node) = next_rename {
+            components.set_focus(Some(node));
+            components.focus_mut().set_focused_takes_text(true);
+        } else if prev_rename.is_some() && components.focused_node() == prev_rename {
+            components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID));
+        }
     }
     if state.popups.is_opener_stale(components.mounts()) {
         close_menu_in(components, state, now_ns, &mut unmount_out);
@@ -457,6 +467,7 @@ pub(crate) fn build_scene_inner(
     });
 
     extract_scene_bindings(&assembly.hits, &state.parts, &mut property_nodes);
+    state.panels.sync_rename_box();
     if snapshot.is_some() {
         state.workspace.sync_drag_transform(&property_nodes);
         for (target, &tx) in &property_nodes.transforms {

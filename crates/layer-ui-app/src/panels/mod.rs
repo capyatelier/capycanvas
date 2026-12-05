@@ -63,6 +63,7 @@ pub enum AppIntent {
         anchor: Rect,
         opener: Option<(MountId, Option<NodeId>)>,
     },
+    ActivatePopupItem(usize),
     CloseActivePopup,
 }
 
@@ -296,9 +297,9 @@ macro_rules! match_sliders {
 }
 
 impl PanelBody {
-    fn new(panel: Panel, sk: ScrollAreaKey) -> Self {
+    fn new(panel: Panel, sk: ScrollAreaKey, rename_node: NodeId) -> Self {
         match panel {
-            Panel::Layers => Self::Layers(Box::new(LayersPanel::new(sk))),
+            Panel::Layers => Self::Layers(Box::new(LayersPanel::new(sk, rename_node))),
             Panel::Brushes => Self::Brushes(BrushesPanel::new(sk)),
             Panel::Tools | Panel::BrushSets | Panel::SculptSets => Self::ToolSet(ToolSetPanel::new(panel, sk)),
             Panel::ToolSettings => Self::ToolSettings(ToolSettingsPanel::new(sk)),
@@ -342,18 +343,84 @@ struct PanelInstance { slot: PanelSlot, panel: Panel, scroll_key: ScrollAreaKey,
 
 #[derive(Default)]
 pub struct PanelRegistry {
-    instances: HashMap<MountId, PanelInstance>, pub(crate) shared: PanelSharedData,
+    instances: HashMap<MountId, PanelInstance>,
+    rename_owner: Option<MountId>,
+    pending_rename_mount: Option<MountId>,
+    pub(crate) shared: PanelSharedData,
 }
 
 impl PanelRegistry {
     pub fn new() -> Self { Self::default() }
     pub fn deps(&self, p: Panel) -> PanelDeps { panel_deps(p) }
 
+    fn is_live_layers_mount(&self, mount: MountId) -> bool {
+        self.instances.get(&mount).is_some_and(|i| i.panel == Panel::Layers)
+    }
+
+    pub(crate) fn prefer_rename_mount(&mut self, mount: MountId) {
+        if self.is_live_layers_mount(mount) {
+            self.pending_rename_mount = Some(mount);
+        }
+    }
+
+    pub(crate) fn mount_has_inline_rename(&self, mount: MountId) -> bool {
+        matches!(
+            self.instances.get(&mount).map(|i| &i.body),
+            Some(PanelBody::Layers(l)) if l.inline_rename_editor().is_some()
+        )
+    }
+
+    pub(crate) fn claim_rename_owner(&mut self, mount: MountId) {
+        if !self.is_live_layers_mount(mount) { return; }
+        if let Some(prev) = self.rename_owner && prev != mount
+            && let Some(PanelBody::Layers(l)) = self.instances.get_mut(&prev).map(|i| &mut i.body)
+        {
+            let _ = l.clear_rename_state();
+        }
+        self.rename_owner = Some(mount);
+        self.pending_rename_mount = None;
+    }
+
+    pub(crate) fn release_rename_owner(&mut self, mount: MountId) {
+        if self.rename_owner == Some(mount) {
+            self.rename_owner = None;
+        }
+    }
+
+    fn select_rename_owner(&mut self, preferred: Option<MountId>) -> Option<MountId> {
+        if let Some(m) = self.rename_owner && self.is_live_layers_mount(m) {
+            return Some(m);
+        }
+        if let Some(m) = self.pending_rename_mount.take() && self.is_live_layers_mount(m) {
+            return Some(m);
+        }
+        if let Some(m) = preferred && self.is_live_layers_mount(m) {
+            return Some(m);
+        }
+        self.instances.iter()
+            .find_map(|(&m, i)| (i.panel == Panel::Layers && i.is_primary).then_some(m))
+            .or_else(|| {
+                self.instances.iter()
+                    .filter_map(|(&m, i)| (i.panel == Panel::Layers).then_some(m))
+                    .min_by_key(|m| (m.widget, m.generation))
+            })
+    }
+
     pub(crate) fn sync_mounts(
         &mut self, mounts: &MountRegistry<ComponentKey>, keys: &[ComponentKey],
-        snapshot: Option<&UiSnapshot>, scale: f32,
+        snapshot: Option<&UiSnapshot>, scale: f32, preferred_rename_mount: Option<MountId>,
     ) {
+        let had_layers = self.instances.values().any(|i| i.panel == Panel::Layers);
+        let prev_owner = self.rename_owner;
         self.instances.retain(|&m, _| mounts.is_live(m));
+        let owner_unmounted = prev_owner.is_some_and(|m| !self.instances.contains_key(&m));
+        if owner_unmounted {
+            self.rename_owner = None;
+        }
+        if self.pending_rename_mount.is_some_and(|m| !self.instances.contains_key(&m)) {
+            self.pending_rename_mount = None;
+        }
+        let mut new_layers = Vec::new();
         for &key in keys {
             let ComponentKey::Panel(slot, panel) = key else { continue };
             let Some(mount) = mounts.get(&key) else { continue };
@@ -361,11 +428,36 @@ impl PanelRegistry {
             let is_primary = !self.instances.values().any(|i| i.panel == panel && i.is_primary);
             let scroll_key = if is_primary { scroll_keys::for_panel(panel) }
                 else { ScrollAreaKey(hash_key((mount, panel))) };
-            let mut body = PanelBody::new(panel, scroll_key);
-            if let Some(snap) = snapshot {
+            let rename_node = if is_primary {
+                crate::a11y::LAYER_RENAME_NODE_ID
+            } else {
+                ctk::a11y::keyed_node(crate::a11y::LAYER_RENAME_NODE_ID.0, mount)
+            };
+            let mut body = PanelBody::new(panel, scroll_key, rename_node);
+            if panel == Panel::Layers {
+                new_layers.push(mount);
+            } else if let Some(snap) = snapshot {
                 let _ = body.as_module_mut().event(PanelEvent::Reconcile { snapshot: snap, scale });
             }
             self.instances.insert(mount, PanelInstance { slot, panel, scroll_key, is_primary, body });
+        }
+        if let Some(snap) = snapshot {
+            let can_assign_rename = snap.document.layer_tools.rename_layer.is_some()
+                && (owner_unmounted || (!had_layers && !new_layers.is_empty()));
+            if can_assign_rename {
+                self.rename_owner = self.select_rename_owner(preferred_rename_mount);
+            }
+            let owner = self.rename_owner;
+            for mount in new_layers {
+                if let Some(PanelBody::Layers(l)) = self.instances.get_mut(&mount).map(|i| &mut i.body) {
+                    l.reconcile_layers(snap, scale, Some(mount) == owner);
+                }
+            }
+            if owner_unmounted && let Some(mount) = owner
+                && let Some(PanelBody::Layers(l)) = self.instances.get_mut(&mount).map(|i| &mut i.body)
+            {
+                l.reconcile_layers(snap, scale, true);
+            }
         }
     }
 
@@ -465,47 +557,79 @@ impl PanelRegistry {
         if !emitted { combined.push_intent(slider_msg(id, phase, value)); }
         combined
     }
-    pub fn reconcile_all(&mut self, snapshot: &UiSnapshot, scale: f32) -> bool {
-        self.instances.values_mut().fold(false, |changed, inst| {
+    pub fn reconcile_all(
+        &mut self, snapshot: &UiSnapshot, scale: f32, preferred_rename_mount: Option<MountId>,
+    ) -> bool {
+        if snapshot.document.layer_tools.rename_layer.is_some() {
+            self.rename_owner = self.select_rename_owner(preferred_rename_mount);
+        } else {
+            self.pending_rename_mount = None;
+        }
+        let owner = self.rename_owner;
+        let mut changed = false;
+        for (&mount, inst) in &mut self.instances {
             let before = inst.body.revision(0);
-            let _ = inst.body.as_module_mut().event(PanelEvent::Reconcile { snapshot, scale });
-            changed || inst.body.revision(0) != before
-        })
+            match &mut inst.body {
+                PanelBody::Layers(layers) => {
+                    let _ = layers.reconcile_layers(snapshot, scale, Some(mount) == owner);
+                }
+                body => {
+                    let _ = body.as_module_mut().event(PanelEvent::Reconcile { snapshot, scale });
+                }
+            }
+            changed |= inst.body.revision(0) != before;
+        }
+        if snapshot.document.layer_tools.rename_layer.is_none() && self.rename_owner_layers().is_none() {
+            self.rename_owner = None;
+        }
+        changed
     }
     pub fn optimistic_sdr(&self) -> Option<SdrRendition> {
         self.instances.values().find_map(|i| match &i.body { PanelBody::Proof(p) => p.optimistic_sdr(), _ => None })
     }
+    fn rename_owner_layers(&self) -> Option<&LayersPanel> {
+        let mount = self.rename_owner?;
+        match &self.instances.get(&mount)?.body {
+            PanelBody::Layers(l) if l.inline_rename_editor().is_some() => Some(l),
+            _ => None,
+        }
+    }
+    fn rename_owner_layers_mut(&mut self) -> Option<&mut LayersPanel> {
+        let mount = self.rename_owner?;
+        match &mut self.instances.get_mut(&mount)?.body {
+            PanelBody::Layers(l) if l.inline_rename_editor().is_some() => Some(l),
+            _ => None,
+        }
+    }
+    pub(crate) fn sync_rename_box(&mut self) {
+        if let Some(l) = self.rename_owner_layers_mut() {
+            l.sync_rename_box();
+        }
+    }
     pub fn ime_state(&mut self) -> ImeCursorState {
-        self.instances.values_mut().find_map(|i| match &mut i.body {
-            PanelBody::Layers(l) if l.inline_rename_editor().is_some() => Some(l.ime_state()), _ => None,
-        }).unwrap_or_default()
+        self.rename_owner_layers_mut().map_or_else(ImeCursorState::default, LayersPanel::ime_state)
     }
     pub fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> {
-        self.instances.values().find_map(|i| match &i.body {
-            PanelBody::Layers(l) => l.inline_rename_editor(), _ => None,
-        })
+        self.rename_owner_layers().and_then(LayersPanel::inline_rename_editor)
     }
     pub(crate) fn inline_rename_focus_node(&self) -> Option<NodeId> {
-        self.instances.values().find_map(|i| match &i.body {
-            PanelBody::Layers(l) if l.inline_rename_editor().is_some() => Some(l.rename_focus_node()),
-            _ => None,
-        })
+        self.rename_owner_layers().map(LayersPanel::rename_focus_node)
     }
     pub(crate) fn inline_rename_for(&self, mount: MountId) -> Option<(u64, &InlineTextEditor)> {
+        if self.rename_owner != Some(mount) { return None; }
         match &self.instances.get(&mount)?.body { PanelBody::Layers(l) => l.inline_rename_editor(), _ => None }
     }
     pub fn set_inline_rename_text(&mut self, text: &str) {
-        if let Some(l) = self.instances.values_mut().find_map(|i| match &mut i.body {
-            PanelBody::Layers(l) if l.inline_rename_editor().is_some() => Some(l), _ => None,
-        }) { l.set_inline_rename_text(text); }
+        if let Some(l) = self.rename_owner_layers_mut() { l.set_inline_rename_text(text); }
     }
     pub(crate) fn set_inline_rename_text_for(&mut self, mount: MountId, text: &str) {
+        if self.rename_owner != Some(mount) { return; }
         if let Some(PanelBody::Layers(l)) = self.instances.get_mut(&mount).map(|i| &mut i.body) {
             l.set_inline_rename_text(text);
         }
     }
     pub fn has_ime_preedit(&self) -> bool {
-        self.instances.values().any(|i| matches!(&i.body, PanelBody::Layers(l) if l.has_ime_preedit()))
+        self.rename_owner_layers().is_some_and(LayersPanel::has_ime_preedit)
     }
     pub fn set_layer_thumbnail(&mut self, id: u64, mask: bool, rev: u64, tex: u64) -> bool {
         let changed = self.shared.layer_thumbnails.insert((id, mask), (rev, tex)) != Some((rev, tex));
@@ -623,7 +747,9 @@ pub fn measure_panel_batch(
         let inner_width = (width - metrics.spacing.panel_inset * 2.0).max(panel::DEFAULT_MEASURE_INNER_MIN);
         let mctx = PanelMeasureContext { snapshot, metrics, width, inner_width, doc_size };
         let p = request.identity.panel;
-        let (content_height, scroll) = PanelBody::new(p, scroll_keys::for_panel(p)).as_module().measure(&mctx);
+        let (content_height, scroll) = PanelBody::new(
+            p, scroll_keys::for_panel(p), crate::a11y::LAYER_RENAME_NODE_ID,
+        ).as_module().measure(&mctx);
         let title = p.localized_label(&snapshot.settings.localization);
         let mw = with_shared_measurer(|c| c.measure(TextMeasureRequest::new(&title, tab_ts)).width);
         let tab_w = (mw + tabs::MEASURE_PAD_WIDTH).max(tabs::MEASURE_MIN_WIDTH);

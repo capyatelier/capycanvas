@@ -78,7 +78,7 @@ pub struct LayersPanel {
     row_drag: Option<LayerRowDrag>, swipe_offsets: HashMap<u64, f32>,
     pending_blend_press: Option<PendingBlendPress>,
     blend_anchor: RefCell<Option<BlendAnchor>>,
-    rename_node: Cell<NodeId>,
+    rename_node: NodeId,
     inline_rename: Option<(u64, InlineTextEditor)>,
     optimistic_rename_layer: Option<u64>, last_layer_click: DoubleClickTracker<u64>,
     rename_box: Cell<Option<(Rect, f32)>>, last_scale: f32, revision: u64,
@@ -87,12 +87,12 @@ pub struct LayersPanel {
 fn layer_msg(action: LayerAction) -> AppIntent { AppIntent::Ui(UiAction::Layer { action }) }
 
 impl LayersPanel {
-    pub fn new(scroll_key: ScrollAreaKey) -> Self {
+    pub fn new(scroll_key: ScrollAreaKey, rename_node: NodeId) -> Self {
         Self {
             sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_))),
             scroll: ScrollView::new(scroll_key),
             row_drag: None, swipe_offsets: HashMap::new(), pending_blend_press: None,
-            blend_anchor: RefCell::new(None), rename_node: Cell::new(LAYER_RENAME_NODE_ID),
+            blend_anchor: RefCell::new(None), rename_node,
             inline_rename: None, optimistic_rename_layer: None,
             last_layer_click: DoubleClickTracker::new(),
             rename_box: Cell::new(None), last_scale: 1.0, revision: 0,
@@ -108,14 +108,14 @@ impl LayersPanel {
     pub(crate) fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> {
         self.inline_rename.as_ref().map(|(id, editor)| (*id, editor))
     }
-    pub(crate) fn rename_focus_node(&self) -> NodeId { self.rename_node.get() }
+    pub(crate) fn rename_focus_node(&self) -> NodeId { self.rename_node }
     pub(crate) fn set_inline_rename_text(&mut self, text: &str) {
         if let Some((_, e)) = self.inline_rename.as_mut() { e.set_text_and_select_end(text); self.bump(); }
     }
     pub(crate) fn has_ime_preedit(&self) -> bool {
         self.inline_rename.as_ref().is_some_and(|(_, e)| e.paint_geometry().preedit_underline.is_some())
     }
-    fn sync_rename_box(&mut self) {
+    pub(crate) fn sync_rename_box(&mut self) {
         if let (Some((_, ed)), Some((r, s))) = (self.inline_rename.as_mut(), self.rename_box.get()) {
             ed.set_box_rect(r, s);
         }
@@ -209,7 +209,7 @@ impl LayersPanel {
                     });
                     Update::consumed().with_capture().with_focus(*node)
                 }
-                Some(PanelPart::LayerRenameInput { .. }) => Update::consumed().with_focus(self.rename_node.get()),
+                Some(PanelPart::LayerRenameInput { .. }) => Update::consumed().with_focus(self.rename_node),
                 Some(PanelPart::LayerRow {
                     id, tx, row_offset_x, row_width, can_swipe_left, right_swipe,
                 }) => {
@@ -218,7 +218,7 @@ impl LayersPanel {
                         self.start_rename(*id, ctx.snapshot, ctx.scale);
                         self.optimistic_rename_layer = Some(*id);
                         return Update::intent(layer_msg(LayerAction::BeginRename { id: *id }))
-                            .with_focus(self.rename_node.get()).with_ime_changed();
+                            .with_focus(self.rename_node).with_ime_changed();
                     }
                     let prev_swipes = self.swipe_offsets.len();
                     self.swipe_offsets.retain(|k, _| *k == *id);
@@ -346,7 +346,7 @@ impl LayersPanel {
     ) -> Update<AppIntent> {
         self.sync_rename_box();
         if let Some((id, editor)) = self.inline_rename.as_mut() {
-            if focused.is_some_and(|f| f != self.rename_node.get()) { return Update::ignored(); }
+            if focused.is_some_and(|f| f != self.rename_node) { return Update::ignored(); }
             let (id, result) = (*id, editor.handle_key(key));
             self.bump();
             return match result {
@@ -397,9 +397,20 @@ impl LayersPanel {
         }
         resp
     }
-    fn reconcile(&mut self, snapshot: &UiSnapshot, scale: f32) -> bool {
+    pub(crate) fn clear_rename_state(&mut self) -> bool {
+        let had = self.inline_rename.is_some() || self.optimistic_rename_layer.is_some();
+        self.inline_rename = None;
+        self.optimistic_rename_layer = None;
+        self.rename_box.set(None);
+        if had { self.bump(); }
+        had
+    }
+    pub(crate) fn reconcile_layers(&mut self, snapshot: &UiSnapshot, scale: f32, allow_rename: bool) -> bool {
         self.last_scale = scale;
         let mut changed = self.sliders.reconcile(snapshot.acked_action_seq);
+        if !allow_rename {
+            return changed | self.clear_rename_state();
+        }
         match snapshot.document.layer_tools.rename_layer {
             Some(id) => {
                 if self.optimistic_rename_layer == Some(id) { self.optimistic_rename_layer = None; }
@@ -409,7 +420,8 @@ impl LayersPanel {
                 }
             }
             None if self.optimistic_rename_layer.is_none() && self.inline_rename.is_some() => {
-                self.inline_rename = None; self.rename_box.set(None); self.bump(); changed = true;
+                self.clear_rename_state();
+                changed = true;
             }
             None => {}
         }
@@ -430,7 +442,6 @@ impl PanelModule for LayersPanel {
     }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        self.rename_node.set(ctx.scoped_node(LAYER_RENAME_NODE_ID));
         *self.blend_anchor.borrow_mut() = None;
         let rename_geom = self.inline_rename.as_ref().map(|(id, e)| (*id, e.paint_geometry()));
         let state = LayersPaintState {
@@ -474,9 +485,9 @@ impl PanelModule for LayersPanel {
             }
             PanelEvent::Key { key, focused, ctx } => self.handle_key(key, focused, ctx),
             PanelEvent::Ime(i) => self.handle_ime(i),
-            PanelEvent::FocusLost(node) if node == self.rename_node.get() => self.commit_rename_on_focus_lost(),
+            PanelEvent::FocusLost(node) if node == self.rename_node => self.commit_rename_on_focus_lost(),
             PanelEvent::Cancel => self.cancel_interaction(),
-            PanelEvent::Reconcile { snapshot: s, scale } => { self.reconcile(s, scale); Update::ignored() }
+            PanelEvent::Reconcile { snapshot: s, scale } => { self.reconcile_layers(s, scale, false); Update::ignored() }
             _ => Update::ignored(),
         }
     }

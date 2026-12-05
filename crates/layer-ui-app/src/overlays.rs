@@ -400,6 +400,9 @@ pub(crate) fn close_menu_in(
     out: &mut ctk::WindowOutcome<AppIntent>,
 ) -> bool {
     let closed = close_menu_popup(components, state, now_ns, out, empty_event_ctx);
+    if closed {
+        sync_popup_item_parts(state, components.mounts().get(&ComponentKey::Popups));
+    }
     if out.glass_changed { state.generations.bump_glass(); }
     closed
 }

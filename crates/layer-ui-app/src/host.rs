@@ -21,8 +21,8 @@ use ctk_scene::{CursorIcon, EffectId, Rect, SceneTransaction, TransformId};
 use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
     ApplicationMenu, CloseDecision, CommandId, ContactPhase, CustomizationAction, DockLayout,
-    HeaderGeometry, Localizer, Panel, PanelVectorCache, Platform, PointerButton, ResolvedLayout,
-    Theme, UiAction, UiLanguage, UiSnapshot, pending_close_confirm,
+    HeaderGeometry, LayerAction, Localizer, Panel, PanelVectorCache, Platform, PointerButton,
+    ResolvedLayout, Theme, UiAction, UiLanguage, UiSnapshot, pending_close_confirm,
 };
 use layer_ui_kit::metrics::overlay as om;
 use layer_ui_kit::{CAPY_METRICS, CapyClass, CapyTheme, CapyToast, default_platform};
@@ -36,6 +36,7 @@ use crate::hit::{ComponentKey, DrawerId, SceneHits, TargetQuery};
 use crate::inventory::WorkspaceInventory;
 use crate::overlays::{
     OverlayPart, close_menu_in, open_app_menu_in, open_blend_menu_in, open_layer_row_menu_in,
+    sync_popup_item_parts,
 };
 use crate::panel_ctx::{PanelRenderInput, scroll_keys};
 use crate::panels::navigator::NavigatorOverviewSpec;
@@ -193,12 +194,22 @@ impl HostState {
         &mut self, mount: MountId, scroll_offsets: &[ScrollHitOffset],
         f: impl FnOnce(&mut dyn PanelModule, &mut PanelEventCtx<'_>) -> R,
     ) -> Option<R> {
-        let mut ctx = PanelEventCtx {
-            panel_mount: mount, snapshot: self.snapshot.as_deref(), hits: &self.shell.hits,
-            parts: &self.parts, scroll_offsets, property_nodes: &self.property_nodes,
-            scale: self.shell.last_scale, next_action_seq: &mut self.shell.next_action_seq,
+        let had_rename = self.panels.mount_has_inline_rename(mount);
+        let result = {
+            let mut ctx = PanelEventCtx {
+                panel_mount: mount, snapshot: self.snapshot.as_deref(), hits: &self.shell.hits,
+                parts: &self.parts, scroll_offsets, property_nodes: &self.property_nodes,
+                scale: self.shell.last_scale, next_action_seq: &mut self.shell.next_action_seq,
+            };
+            f(self.panels.get_mut_by_mount(mount)?, &mut ctx)
         };
-        Some(f(self.panels.get_mut_by_mount(mount)?, &mut ctx))
+        let has_rename = self.panels.mount_has_inline_rename(mount);
+        if has_rename {
+            self.panels.claim_rename_owner(mount);
+        } else if had_rename {
+            self.panels.release_rename_owner(mount);
+        }
+        Some(result)
     }
 }
 
@@ -414,8 +425,24 @@ impl WorkspaceHost {
     pub fn set_window_chrome(&mut self, chrome: WindowChromeState) -> bool {
         self.state.set_window_chrome(&mut self.components, chrome)
     }
-    pub fn dismiss_top_popup(&mut self) -> bool { self.state.dismiss_top_popup(&mut self.components) }
-    pub fn dismiss_all_popups(&mut self) -> bool { self.state.dismiss_all_popups(&mut self.components) }
+    pub fn dismiss_top_popup(&mut self) -> bool {
+        let had_menu = self.state.popups.top_menu().is_some();
+        let changed = self.state.dismiss_top_popup(&mut self.components);
+        if had_menu && self.state.popups.top_menu().is_none() {
+            sync_popup_item_parts(&self.state, self.components.mounts().get(&ComponentKey::Popups));
+            self.pop_menu_focus_scope(&mut WindowOutcome::default());
+        }
+        changed
+    }
+    pub fn dismiss_all_popups(&mut self) -> bool {
+        let had_menu = self.state.popups.top_menu().is_some();
+        let changed = self.state.dismiss_all_popups(&mut self.components);
+        if had_menu && self.state.popups.top_menu().is_none() {
+            sync_popup_item_parts(&self.state, self.components.mounts().get(&ComponentKey::Popups));
+            self.pop_menu_focus_scope(&mut WindowOutcome::default());
+        }
+        changed
+    }
     pub fn close_menu_popup(&mut self) -> bool {
         close_menu_in(&mut self.components, &mut self.state, 0, &mut WindowOutcome::default())
     }
@@ -542,15 +569,37 @@ impl WorkspaceHost {
         let parts = &self.state.parts;
         self.state.shell.popup_pointer_motion(&mut self.components, |i| parts.popup_item_hit(mount, i), pos)
     }
+    fn record_popup_rename_invoker(&mut self, opener_mount: Option<MountId>, win: &WindowOutcome<AppIntent>) {
+        if let Some(mount) = opener_mount && win.ops.iter().any(|op| matches!(
+            op,
+            UpdateOp::Intent(AppIntent::Ui(UiAction::Layer { action: LayerAction::BeginRename { .. } }))
+        )) {
+            self.state.panels.prefer_rename_mount(mount);
+        }
+    }
+    fn activate_popup_item_outcome(&mut self, index: usize) -> WindowOutcome<AppIntent> {
+        let opener_mount = self.state.popups.opener().map(|(m, _)| m);
+        let mut win = self.state.activate_popup_item(&mut self.components, index, AppIntent::Ui);
+        self.record_popup_rename_invoker(opener_mount, &win);
+        if win.popup_changed && self.state.popups.top_menu().is_none() {
+            sync_popup_item_parts(&self.state, self.components.mounts().get(&ComponentKey::Popups));
+            self.pop_menu_focus_scope(&mut win);
+        }
+        win
+    }
     pub fn popup_pointer_click(&mut self, pos: [f32; 2]) -> UiEventOutcome {
+        let opener_mount = self.state.popups.opener().map(|(m, _)| m);
         let win = popup_pointer_click(
             &mut self.components, &mut self.state, pos, 0, AppIntent::Ui, empty_event_ctx,
         );
+        self.record_popup_rename_invoker(opener_mount, &win);
+        if win.popup_changed {
+            sync_popup_item_parts(&self.state, self.components.mounts().get(&ComponentKey::Popups));
+        }
         self.finish_outcome(win, 0)
     }
     pub fn activate_popup_item(&mut self, index: usize) -> UiEventOutcome {
-        let mut win = self.state.activate_popup_item(&mut self.components, index, AppIntent::Ui);
-        if win.popup_changed && self.state.popups.top_menu().is_none() { self.pop_menu_focus_scope(&mut win); }
+        let win = self.activate_popup_item_outcome(index);
         self.finish_outcome(win, 0)
     }
     pub fn secondary_click(&mut self, pos: [f32; 2], now_ns: u64) -> UiEventOutcome {
@@ -622,10 +671,12 @@ impl WorkspaceHost {
             self.components.focus_mut().set_ime_composing(self.state.panels.has_ime_preedit());
             if win.consumed { return self.finish_outcome(win, now_ns); }
         }
+        let opener_mount = self.state.popups.opener().map(|(m, _)| m);
         let had_menu = self.state.popups.top_menu().is_some();
         let mut popups =
             self.dispatch_input(&ComponentKey::Popups, None, Rect::ZERO, ComponentInput::Key(key), now_ns);
         if popups.consumed {
+            self.record_popup_rename_invoker(opener_mount, &popups);
             if had_menu && self.state.popups.top_menu().is_none() {
                 self.components.clear_hover_for(&ComponentKey::Popups);
                 self.state.set_hovered_cursor(None);
@@ -847,6 +898,10 @@ impl WorkspaceHost {
                         if open_layer_row_menu_in(
                             &mut self.components, &mut self.state, document_id, layer_id, mask, anchor, now_ns, opener, &mut nested,
                         ) { self.merge_outcome(nested, now_ns, out); }
+                    }
+                    AppIntent::ActivatePopupItem(index) => {
+                        let nested = self.activate_popup_item_outcome(index);
+                        self.merge_outcome(nested, now_ns, out);
                     }
                     AppIntent::CloseActivePopup => {
                         let mut nested = WindowOutcome::default();
