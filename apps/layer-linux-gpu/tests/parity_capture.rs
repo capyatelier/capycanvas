@@ -263,7 +263,7 @@ fn capture_and_record(ctx: &CaptureContext<'_>, input: &mut RemoteInput, rec: &S
     let panels: std::collections::BTreeMap<_,_> = inv.iter().flat_map(|i| &i.panels).map(|(k,p)| (k,p.rect)).collect();
     let mut meta = serde_json::json!({
         "run_id": ctx.run_id, "state": rec.state, "host": "gpu", "theme": ctx.theme,
-        "scale": layout.scale, "logical_size": layout.logical_size, "fixture": ctx.fixture,
+        "scale": layout.scale, "logical_size": layout.logical_size(), "fixture": ctx.fixture,
         "reduced_motion": ctx.reduced_motion, "brush_preset": ctx.brush_preset,
         "brush_preset_id": brush_preset_id, "brush_diameter": brush_diameter,
         "workspace_id": workspace_id, "editing_layer": editing_layer, "layer_count": layer_count,
@@ -408,8 +408,8 @@ fn with_native_workspace(run: impl FnOnce(&CaptureContext<'_>, &mut RemoteInput,
             let layout = app.layout();
             let inv = app.query_inventory().expect("mounted workspace");
             let presented = app.shared.telemetry.window_frames.lock().unwrap().last().map(|f| f.logical_size);
-            if layout.activated && presented==Some(layout.logical_size) && inv.viewport==layout.logical_size.map(|v|v as f32) {
-                view["viewport"] = serde_json::json!(layout.logical_size);
+            if layout.activated && presented==Some(layout.logical_size()) && inv.viewport==layout.logical_size().map(|v|v as f32) {
+                view["viewport"] = serde_json::json!(layout.logical_size());
             }
             view["scale"] = serde_json::json!(layout.scale);
             view["work_area"] = serde_json::json!(inv.work_area);
@@ -435,7 +435,7 @@ impl CaptureContext<'_> {
     fn foreground(&self) -> foreground::State {
         let layout = self.app.layout();
         let geometry = (layout.configured && (layout.maximized || layout.fullscreen))
-            .then_some((layout.logical_size, layout.scale));
+            .then_some((layout.logical_size(), layout.scale));
         let presented = self.app.shared.compositor.ui_clock.refresh().and_then(|_| {
             self.app.shared.telemetry.window_frames.lock().unwrap().last().map(|frame| frame.logical_size)
         });

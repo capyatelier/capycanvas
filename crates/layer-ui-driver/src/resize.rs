@@ -77,7 +77,7 @@ pub fn run_native_window_resize_presentations(launch_app: AppLauncher) {
         "host": "gpu-wayland",
         "surface_scale": layout.scale,
         "refresh_hz": layout.refresh_hz,
-        "logical_size": layout.logical_size,
+        "logical_size": layout.logical_size(),
         "theme": std::env::var("CAPY_NATIVE_TEST_THEME").unwrap_or_else(|_| "dark".into()),
         "camera": {
             "zoom": owner_init.camera_json["zoom"],
@@ -109,7 +109,7 @@ pub fn run_native_window_resize_presentations(launch_app: AppLauncher) {
             .observed_pointer()
             .expect("pointer inside private window");
         let origin = [800.0 - local[0], 500.0 - local[1]];
-        let size = app.layout().logical_size;
+        let size = app.layout().logical_size();
         let corner = [
             origin[0] + size[0] as f32 - 1.0,
             origin[1] + size[1] as f32 - 1.0,

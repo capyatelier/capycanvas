@@ -185,8 +185,8 @@ pub(crate) fn resize_edge_for_layout(layout: &ShellLayout, pos: [f32; 2]) -> Opt
     if layout.maximized || layout.fullscreen {
         return None;
     }
-    let w = layout.logical_size[0] as f32;
-    let h = layout.logical_size[1] as f32;
+    let w = layout.logical_size()[0] as f32;
+    let h = layout.logical_size()[1] as f32;
     if !pos[0].is_finite()
         || !pos[1].is_finite()
         || pos[0] < 0.0
@@ -1970,7 +1970,7 @@ impl ShellState {
         let geometry_epoch = if advance { prev.geometry_epoch.wrapping_add(1).max(1) } else { prev.geometry_epoch };
         self.shared.shell.layout.store(Arc::new(ShellLayout {
             geometry_epoch,
-            logical_size: self.logical_size,
+            size: ctk_runtime::state::SurfaceSize::Logical(self.logical_size),
             scale: self.scale,
             refresh_hz: self.refresh_hz,
             maximized: self.pending_maximized,
@@ -3944,7 +3944,7 @@ mod tests {
     #[test]
     fn resize_edge_hit_testing_covers_all_eight_edges_and_disables_when_maximized_or_fullscreen() {
         let layout = ShellLayout {
-            logical_size: [1200, 800],
+            size: ctk_runtime::state::SurfaceSize::Logical([1200, 800]),
             ..ShellLayout::default()
         };
 

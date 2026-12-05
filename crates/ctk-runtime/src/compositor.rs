@@ -3,7 +3,7 @@ use crate::pacing::next_latch_slot;
 use crate::platform::{BackdropSource, CompositorPlatform, GpuBackendFactory, LoopWaker, PopupAck};
 use crate::state::{
     CanvasPair, CompMsg, PendingFrameMeta, PendingPopupFeedback, PopupFrameSample, PopupSlot, SharedState,
-    SharedTelemetry, SurfaceConfigure, TextureKey, TexturePoolSpec, UiMsg,
+    SharedTelemetry, SurfaceConfigure, SurfaceSize, TextureKey, TexturePoolSpec, UiMsg,
 };
 use crate::ui::CtkApp;
 use ctk::CompositorMotionState;
@@ -99,9 +99,10 @@ impl MainConfigureTracker {
     fn ready(&self, generation: u64, scene: Option<&SceneTransaction>) -> Option<SurfaceConfigure> {
         let cfg = self.pending.or(self.presented)?;
         let list = &scene?.display_list;
+        let logical = cfg.logical_size();
         (cfg.generation == generation
-            && (list.viewport.width - cfg.logical_size[0].max(1) as f32).abs() < 0.5
-            && (list.viewport.height - cfg.logical_size[1].max(1) as f32).abs() < 0.5
+            && (list.viewport.width - logical[0].max(1) as f32).abs() < 0.5
+            && (list.viewport.height - logical[1].max(1) as f32).abs() < 0.5
             && (list.scale - cfg.scale.max(0.5) as f32).abs() < 0.01).then_some(cfg)
     }
 
@@ -367,12 +368,8 @@ impl PopupSlotTracker {
             self.active_scale = cfg.scale;
             self.opened_input_ns = self.opened_input_ns.max(cfg.opened_input_ns);
         }
-        let extent = BucketedExtent::from_logical_sticky(
-            self.active_logical,
-            self.active_scale,
-            self.current_extent,
-            false,
-        );
+        let extent = BucketedExtent::from_size(SurfaceSize::Logical(self.active_logical), self.active_scale)
+            .sticky(self.current_extent, false);
         let needs_reconfig = extent.needs_reconfigure(self.current_extent);
         Some(PreparedPopupRender {
             generation: self.configured_gen,
@@ -1110,22 +1107,17 @@ fn run_compositor<App: CtkApp>(
 
         let frame_start_ns = shared.now_ns();
         let cpu_before = thread_cpu_ms();
-        let logical_size = cfg.logical_size;
         let scale = cfg.scale;
         let configuring = configure.presented.is_none_or(|prev| prev.generation != cfg.generation);
         let configure_serial = configuring.then_some(if configure.presented.is_some_and(|prev| prev.serial == cfg.serial) { 0 } else { cfg.serial });
         let force_full = configuring && configure.presented.is_none_or(|prev| {
-            prev.logical_size != logical_size || prev.scale.to_bits() != scale.to_bits()
+            prev.size != cfg.size || prev.scale.to_bits() != scale.to_bits()
         });
         let is_resizing = cfg.resizing;
         if configure.pending.is_some() { dirty_input_ns = dirty_input_ns.max(cfg.input_ns); }
 
-        let extent = BucketedExtent::from_logical_sticky(
-            logical_size,
-            scale,
-            current_extent,
-            !is_resizing && configure_serial == Some(0),
-        );
+        let extent = BucketedExtent::from_size(cfg.size, scale)
+            .sticky(current_extent, !is_resizing && configure_serial == Some(0));
         let needs_reconfig = extent.needs_reconfigure(current_extent);
         let make_config = || wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -1485,11 +1477,56 @@ fn register_popup_presentation_feedback(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn main_surface_uses_the_reported_allocation_for_crop_and_canvas_publication() {
+        use crate::state::{CanvasEpoch, CanvasGeometryGate, ShellLayout};
+        for (factor, native_logical, logical_physical) in [
+            (1.0, [1025, 769], [683, 513]),
+            (1.5, [683, 513], [1025, 770]),
+            (2.0, [513, 385], [1366, 1026]),
+        ] {
+
+            let sizes = [
+                (SurfaceSize::Physical([1025, 769]), native_logical, [1025, 769]),
+                (SurfaceSize::Logical([683, 513]), [683, 513], logical_physical),
+            ];
+            for (size, logical, physical) in sizes {
+                let shell = ShellLayout { size, scale: factor, geometry_epoch: 1, ..Default::default() };
+
+                let cfg = SurfaceConfigure::from_layout(&shell, 1, false, 0);
+                let scene = SceneTransaction::empty(ctk_scene::Size::new(logical[0] as f32, logical[1] as f32), factor as f32);
+                let mut tracker = MainConfigureTracker::default();
+                assert!(tracker.receive(cfg));
+                let live = tracker.ready(1, Some(&scene)).unwrap();
+
+                let extent = BucketedExtent::from_size(live.size, live.scale);
+
+                assert_eq!(extent.physical, physical, "native pixel extent at {factor}x");
+                assert_eq!(extent.viewport_source(), (0., 0., f64::from(physical[0]), f64::from(physical[1])));
+                assert_eq!(extent.viewport_destination(), (logical[0] as i32, logical[1] as i32));
+                let gate = CanvasGeometryGate::default();
+                gate.register_owner(10);
+                gate.request_geometry(1, cfg.physical_extent());
+                gate.request_chrome(1);
+                let epoch = CanvasEpoch { geometry: 1, chrome: 1 };
+                crate::state::offer_test_pair(&gate, epoch, cfg, 1);
+                let rounded = ctk::OutputScale::new(factor).physical_extent(logical);
+                if rounded != physical {
+                    assert!(!gate.publish_canvas_epoch(10, epoch, rounded, || panic!("wrong client extent")).unwrap());
+                }
+                assert_eq!(shell.physical_extent(), physical);
+                assert!(gate.publish_canvas_epoch(10, epoch, shell.physical_extent(), || Ok(true)).unwrap());
+                assert!(gate.can_commit(epoch));
+            }
+        }
+    }
+
     #[test]
     fn main_configure_requires_latest_live_geometry_and_keeps_serial_until_present() {
         let mut tracker = MainConfigureTracker::default();
         let cfg = |generation, serial, logical_size, scale| SurfaceConfigure {
-            generation, serial, logical_size, scale, resizing: true, input_ns: generation,
+            generation, serial, size: SurfaceSize::Logical(logical_size), scale, resizing: true, input_ns: generation,
             chrome: ctk::WindowChromeState::default(),
         };
         let scene = |w, h, scale| SceneTransaction::empty(ctk_scene::Size::new(w, h), scale);
@@ -1530,7 +1567,7 @@ mod tests {
         assert!(gate.commit_frame(old, || {}));
         gate.set_active(10, true);
         let cfg = SurfaceConfigure {
-            generation: 2, serial: 101, logical_size: [640, 480], scale: 2.0,
+            generation: 2, serial: 101, size: SurfaceSize::Logical([640, 480]), scale: 2.0,
             resizing: true, input_ns: 1, chrome: ctk::WindowChromeState::default(),
         };
         tracker.receive(cfg);

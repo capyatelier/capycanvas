@@ -133,7 +133,7 @@ fn launch_initial_scene_and_offscreen_pixel_readback() {
     assert!(query.paint_ready);
     assert!(query.frames_rendered > 0);
     assert!(headless.app().layout().configured);
-    assert_eq!(headless.app().layout().logical_size, [1200, 900]);
+    assert_eq!(headless.app().layout().logical_size(), [1200, 900]);
     assert!(headless.app().ui_presents() > 0);
     assert!(headless.presentation().main_presents() > 0);
     assert!(headless.canvas().presents() > 0);
@@ -659,7 +659,7 @@ fn scripted_window_resize_and_maximize_journey() {
         }),
         "in-bucket resize did not present [1140, 768]"
     );
-    assert_eq!(headless.app().layout().logical_size, [1140, 768]);
+    assert_eq!(headless.app().layout().logical_size(), [1140, 768]);
     assert_eq!(
         headless.app().swapchain_reconfigures(),
         reconfig_initial,
@@ -677,14 +677,14 @@ fn scripted_window_resize_and_maximize_journey() {
         }),
         "cross-bucket resize did not present [1320, 920]"
     );
-    assert_eq!(headless.app().layout().logical_size, [1320, 920]);
+    assert_eq!(headless.app().layout().logical_size(), [1320, 920]);
     assert!(headless.app().swapchain_reconfigures() > reconfig_initial);
 
     headless.app().maximize();
     assert!(
         wait_until(Duration::from_secs(10), || {
             let layout = headless.app().layout();
-            layout.maximized && layout.logical_size == [1600, 1000]
+            layout.maximized && layout.logical_size() == [1600, 1000]
         }),
         "maximize did not apply configured maximized_size"
     );
@@ -693,7 +693,7 @@ fn scripted_window_resize_and_maximize_journey() {
     assert!(
         wait_until(Duration::from_secs(10), || {
             let layout = headless.app().layout();
-            !layout.maximized && layout.logical_size == [1320, 920]
+            !layout.maximized && layout.logical_size() == [1320, 920]
         }),
         "unmaximize did not restore pre-maximize size"
     );

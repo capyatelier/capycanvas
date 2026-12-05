@@ -123,19 +123,14 @@ unsafe extern "system" {
 pub(crate) fn ime_cursor_rect_physical(
     cursor_rect: Rect,
     scale: f64,
-    client_logical_size: [u32; 2],
+    client_px: [u32; 2],
 ) -> RECT {
     let safe_scale = if scale.is_finite() && scale > 0.0 {
         scale.max(0.5)
     } else {
         1.0
     };
-    let max_w = (f64::from(client_logical_size[0].max(1)) * safe_scale)
-        .round()
-        .max(1.0) as i32;
-    let max_h = (f64::from(client_logical_size[1].max(1)) * safe_scale)
-        .round()
-        .max(1.0) as i32;
+    let [max_w, max_h] = client_px.map(|px| px.clamp(1, i32::MAX as u32) as i32);
     let x = if cursor_rect.x.is_finite() {
         f64::from(cursor_rect.x)
     } else {
@@ -839,9 +834,7 @@ struct ShellState {
     hwnd: HWND,
     hwnd_atomic: Arc<AtomicUsize>,
     min_size: [u32; 2],
-    logical_size: [u32; 2],
     scale: f64,
-    maximized: bool,
     fullscreen_restore: Option<FullscreenRestore>,
     resizing: bool,
     tracking_mouse_leave: bool,
@@ -948,7 +941,7 @@ impl ShellState {
         let rect = ime_cursor_rect_physical(
             self.ime_desired.cursor_rect,
             self.scale,
-            self.logical_size,
+            self.shared.shell.layout.load().physical_extent(),
         );
         let comp = CompositionForm {
             dw_style: CFS_FORCE_POSITION,
@@ -1031,6 +1024,11 @@ impl ShellState {
     }
 
     fn publish_layout(&mut self, input_ns: u64) {
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut client) }.is_err() || client.right <= client.left || client.bottom <= client.top {
+            return;
+        }
+        let client_px = [(client.right - client.left) as u32, (client.bottom - client.top) as u32];
         self.configure_serial = self.configure_serial.wrapping_add(1).max(1);
         let caps = WindowCapabilities {
             minimize: true,
@@ -1043,10 +1041,10 @@ impl ShellState {
         let previous = self.shared.shell.layout.load();
         let layout = ShellLayout {
             geometry_epoch: previous.geometry_epoch.wrapping_add(1).max(1),
-            logical_size: self.logical_size,
+            size: ctk_runtime::state::SurfaceSize::Physical(client_px),
             scale: self.scale,
             refresh_hz,
-            maximized: self.maximized,
+            maximized: unsafe { IsZoomed(self.hwnd) }.as_bool(),
             fullscreen: fullscreen_style(window_style(self.hwnd)),
             tiled: TiledEdges::default(),
             capabilities: caps,
@@ -1081,7 +1079,7 @@ impl ShellState {
         ];
         let rect = match spec.placed_origin {
             Some([x, y]) => [x, y, spec.logical_size[0] as f32, spec.logical_size[1] as f32],
-            None => place_popup_logical(anchor, spec.logical_size, self.logical_size),
+            None => place_popup_logical(anchor, spec.logical_size, self.shared.shell.layout.load().logical_size()),
         };
         let s = self.scale.max(0.5) as f32;
         let offset_phys = [(rect[0] * s).round(), (rect[1] * s).round()];
@@ -1164,64 +1162,48 @@ impl ShellState {
         }
     }
 
-    fn set_fullscreen(&mut self, fullscreen: bool) {
-        if fullscreen == fullscreen_style(window_style(self.hwnd)) { return; }
-        let result = if fullscreen {
-            FullscreenRestore::enter(self.hwnd).map(|restore| self.fullscreen_restore = Some(restore))
-        } else if let Some(restore) = self.fullscreen_restore {
-            restore.leave(self.hwnd).map(|()| self.fullscreen_restore = None)
-        } else {
-            return;
-        };
-        if let Err(error) = result {
-            eprintln!("Win32 fullscreen: {error}");
-        }
-        let mut client = RECT::default();
-        if unsafe { GetClientRect(self.hwnd, &mut client) }.is_ok() {
-            let scale = f64::from(unsafe { GetDpiForWindow(self.hwnd) }.max(96)) / 96.0;
-            if (self.scale - scale).abs() > 1e-4 {
-                self.scale = scale;
-                self.cursors.reload_for_dpi((scale * 96.0).round() as u32);
-                if self.pointer_in_client { self.apply_cursor(); }
-            }
-            self.logical_size = [
-                (f64::from(client.right - client.left) / scale).round().max(1.0) as u32,
-                (f64::from(client.bottom - client.top) / scale).round().max(1.0) as u32,
-            ];
-        }
-        self.maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
-        self.publish_layout(qpc_now_ns());
-    }
-
-    fn drain_commands(&mut self) {
-        let mut cmds = Vec::new();
-        while let Ok(cmd) = self.cmd_rx.try_recv() {
-            cmds.push(cmd);
-        }
-        for cmd in cmds {
+    fn drain_commands(cell: &RefCell<Self>, hwnd: HWND) {
+        loop {
+            let Ok(cmd) = cell.borrow().cmd_rx.try_recv() else { return };
             match cmd {
                 ShellCmd::Minimize => {
-                    let _ = unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
+                    let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
                 }
                 ShellCmd::Maximize => {
-                    let _ = unsafe { ShowWindow(self.hwnd, SW_MAXIMIZE) };
+                    let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
                 }
                 ShellCmd::Unmaximize => {
-                    let _ = unsafe { ShowWindow(self.hwnd, SW_RESTORE) };
+                    let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
                 }
                 ShellCmd::ToggleMaximize => {
-                    let zoomed = unsafe { IsZoomed(self.hwnd) }.as_bool();
+                    let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
                     let _ = unsafe {
-                        ShowWindow(self.hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE })
+                        ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE })
                     };
                 }
-                ShellCmd::SetFullscreen(fullscreen) => self.set_fullscreen(fullscreen),
+                ShellCmd::SetFullscreen(fullscreen) => {
+                    if fullscreen == fullscreen_style(window_style(hwnd)) { continue; }
+                    let (saved, serial) = { let state = cell.borrow(); (state.fullscreen_restore, state.configure_serial) };
+                    let result = if fullscreen {
+                        FullscreenRestore::enter(hwnd).map(Some)
+                    } else if let Some(restore) = saved {
+                        restore.leave(hwnd).map(|()| None)
+                    } else { continue; };
+                    match result {
+                        Ok(restore) => {
+                            let mut state = cell.borrow_mut();
+                            state.fullscreen_restore = restore;
+                            if state.configure_serial == serial { state.publish_layout(qpc_now_ns()); }
+                        }
+                        Err(error) => eprintln!("Win32 fullscreen: {error}"),
+                    }
+                }
                 ShellCmd::StartMove(grant) => {
-                    if self.consume_win32_grant(grant) {
+                    if cell.borrow_mut().consume_win32_grant(grant) {
                         let _ = unsafe { ReleaseCapture() };
                         let _ = unsafe {
                             SendMessageW(
-                                self.hwnd,
+                                hwnd,
                                 WM_NCLBUTTONDOWN,
                                 Some(WPARAM(HTCAPTION as usize)),
                                 Some(LPARAM(0)),
@@ -1232,7 +1214,7 @@ impl ShellState {
                 ShellCmd::ShowWindowMenu(_) => {
                     let _ = unsafe {
                         PostMessageW(
-                            Some(self.hwnd),
+                            Some(hwnd),
                             WM_SYSCOMMAND,
                             WPARAM(SC_KEYMENU as usize),
                             LPARAM(b' ' as isize),
@@ -1240,15 +1222,15 @@ impl ShellState {
                     };
                 }
                 ShellCmd::SetLogicalSize(size) => {
-                    if fullscreen_style(window_style(self.hwnd)) { continue; }
-                    let s = self.scale.max(0.5);
-                    let w = (f64::from(size[0].max(self.min_size[0])) * s).round() as i32;
-                    let h = (f64::from(size[1].max(self.min_size[1])) * s).round() as i32;
+                    if fullscreen_style(window_style(hwnd)) { continue; }
+                    let (s, min_size) = { let state = cell.borrow(); (state.scale.max(0.5), state.min_size) };
+                    let w = (f64::from(size[0].max(min_size[0])) * s).round() as i32;
+                    let h = (f64::from(size[1].max(min_size[1])) * s).round() as i32;
                     let dpi = (s * 96.0).round() as u32;
                     let (outer_w, outer_h) = frameless_window_outer_size(w, h, dpi);
                     let _ = unsafe {
                         SetWindowPos(
-                            self.hwnd,
+                            hwnd,
                             None,
                             0,
                             0,
@@ -1260,33 +1242,35 @@ impl ShellState {
                 }
                 ShellCmd::SetTitle(title) => {
                     let wide = to_wide_null(&title);
-                    let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr())) };
+                    let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(wide.as_ptr())) };
                 }
                 ShellCmd::SetCursor(icon) => {
-                    self.desired_cursor = icon;
-                    if self.pointer_in_client {
-                        self.apply_cursor();
+                    let mut state = cell.borrow_mut();
+                    state.desired_cursor = icon;
+                    if state.pointer_in_client {
+                        state.apply_cursor();
                     }
                 }
                 ShellCmd::OpenPopup(spec) => {
-                    self.open_popup(spec);
+                    cell.borrow_mut().open_popup(spec);
                 }
                 ShellCmd::ClosePopup { slot, generation } => {
-                    self.close_popup_if_generation(slot, Some(generation), false);
+                    cell.borrow_mut().close_popup_if_generation(slot, Some(generation), false);
                 }
                 ShellCmd::SetImeState(ime) => {
-                    self.ime_desired = ime;
-                    self.apply_ime_state();
+                    let mut state = cell.borrow_mut();
+                    state.ime_desired = ime;
+                    state.apply_ime_state();
                 }
                 ShellCmd::RequestClose => {
-                    self.sync_content_sink();
-                    if let Some(sink) = &self.content_sink {
+                    let mut state = cell.borrow_mut();
+                    state.sync_content_sink();
+                    if let Some(sink) = &state.content_sink {
                         sink.on_content_event(RoutedContentEvent::RequestClose);
                     }
                 }
                 ShellCmd::CloseWindow => {
-                    self.hwnd_atomic.store(0, Ordering::Release);
-                    let _ = unsafe { DestroyWindow(self.hwnd) };
+                    let _ = unsafe { DestroyWindow(hwnd) };
                 }
             }
         }
@@ -1774,9 +1758,7 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_APP_SHELL_CMD => {
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                state.drain_commands();
-            }
+            ShellState::drain_commands(cell, hwnd);
             return LRESULT(0);
         }
         WM_APP_BIND_CONTENT => {
@@ -1833,65 +1815,31 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_SIZE => {
-            let width = signed_lo_word(lparam);
-            let height = signed_hi_word(lparam);
-            if width > 0
-                && height > 0
-                && let Ok(mut state) = cell.try_borrow_mut()
-            {
-                let s = state.scale.max(0.5);
-                state.logical_size = [
-                    (f64::from(width) / s).round().max(1.0) as u32,
-                    (f64::from(height) / s).round().max(1.0) as u32,
-                ];
-                state.maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+            if wparam.0 != windows::Win32::UI::WindowsAndMessaging::SIZE_MINIMIZED as usize
+                && let Ok(mut state) = cell.try_borrow_mut() {
                 state.publish_layout(qpc_now_ns());
             }
             return LRESULT(0);
         }
         WM_DPICHANGED => {
-            let new_dpi = (wparam.0 & 0xFFFF).max(96) as f64;
-            let new_scale = new_dpi / 96.0;
+            let dpi = (wparam.0 & 0xffff).max(96) as u32;
+            let scale = f64::from(dpi) / 96.0;
+            let (serial, events) = {
+                let mut state = cell.borrow_mut();
+                state.scale = scale;
+                state.cursors.reload_for_dpi(dpi);
+                if state.pointer_in_client { state.apply_cursor(); }
+                (state.configure_serial, state.a11y.update_scale(scale))
+            };
             let suggested = unsafe { &*(lparam.0 as *const RECT) };
-            let _ = unsafe {
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            };
-            let events = {
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    state.scale = new_scale;
-                    state.cursors.reload_for_dpi(new_dpi.round() as u32);
-                    if state.pointer_in_client {
-                        state.apply_cursor();
-                    }
-                    let mut client = RECT::default();
-                    if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
-                        let w = (client.right - client.left).max(1) as f64;
-                        let h = (client.bottom - client.top).max(1) as f64;
-                        state.logical_size = [
-                            (w / new_scale).round().max(1.0) as u32,
-                            (h / new_scale).round().max(1.0) as u32,
-                        ];
-                    }
-                    if state.ime_desired.enabled {
-                        state.apply_ime_state();
-                    }
-                    state.publish_layout(qpc_now_ns());
-                    state.a11y.update_scale(new_scale)
-                } else {
-                    Vec::new()
-                }
-            };
-            for batch in events {
-                batch.raise();
+            let _ = unsafe { SetWindowPos(hwnd, None, suggested.left, suggested.top,
+                suggested.right - suggested.left, suggested.bottom - suggested.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+            {
+                let mut state = cell.borrow_mut();
+                if serial == state.configure_serial { state.publish_layout(qpc_now_ns()); }
+                if state.ime_desired.enabled { state.apply_ime_state(); }
             }
+            for batch in events { batch.raise(); }
             return LRESULT(0);
         }
         WM_SETFOCUS => {
@@ -2158,17 +2106,6 @@ fn spawn_win32_shell_thread(
                     )
                 };
 
-                let mut client = RECT::default();
-                let _ = unsafe { GetClientRect(hwnd, &mut client) };
-                let logical_size = [
-                    (f64::from((client.right - client.left).max(1)) / scale)
-                        .round()
-                        .max(1.0) as u32,
-                    (f64::from((client.bottom - client.top).max(1)) / scale)
-                        .round()
-                        .max(1.0) as u32,
-                ];
-
                 let dcomp = Arc::new(Mutex::new(DCompTree::new(hwnd)?));
                 let content_visual = dcomp.lock().unwrap().visual_raw(VisualRole::Content);
                 let dcomp_for_commit = Arc::clone(&dcomp);
@@ -2231,9 +2168,7 @@ fn spawn_win32_shell_thread(
                     hwnd,
                     hwnd_atomic: Arc::clone(&hwnd_for_shell),
                     min_size: config.min_size,
-                    logical_size,
                     scale,
-                    maximized: false,
                     fullscreen_restore: None,
                     resizing: false,
                     tracking_mouse_leave: false,
@@ -2335,6 +2270,9 @@ fn spawn_win32_shell_thread(
 }
 
 #[cfg(test)]
+mod native_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2380,6 +2318,9 @@ mod tests {
             (overflow.left, overflow.top, overflow.right, overflow.bottom),
             (799, 599, 800, 600)
         );
+
+        let fractional = ime_cursor_rect_physical(Rect::new(900.0, 700.0, 8.0, 16.0), 1.5, [1025, 769]);
+        assert_eq!((fractional.left, fractional.top, fractional.right, fractional.bottom), (1024, 768, 1025, 769));
 
         let invalid = ime_cursor_rect_physical(
             Rect::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0),

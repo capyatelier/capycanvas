@@ -1347,6 +1347,7 @@ impl CtkApp for CapyCtkApp {
 
 #[cfg(test)]
 mod tests {
+    use ctk_runtime::state::SurfaceSize;
     use ctk_runtime::ui::OutcomeOp;
     use layer_ui::CloseDecision;
     use super::*;
@@ -1617,7 +1618,7 @@ mod tests {
 
         let shared = Arc::new(SharedState::<UiSnapshot>::default());
         shared.shell.layout.store(Arc::new(ctk_runtime::state::ShellLayout {
-            logical_size: [viewport[0] as u32, viewport[1] as u32],
+            size: SurfaceSize::Logical([viewport[0] as u32, viewport[1] as u32]),
             configured: true,
             ..ctk_runtime::state::ShellLayout::default()
         }));
@@ -1900,7 +1901,7 @@ mod tests {
         sync_ui(&ui_tx);
         let before_resize = shell.opened.lock().unwrap().last().cloned().unwrap();
         assert_ne!(before_resize.generation, spec_a.generation);
-        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, logical_size: [viewport[0] as u32, 300], scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default() })).unwrap();
+        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([viewport[0] as u32, 300]), scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default() })).unwrap();
         sync_ui(&ui_tx);
         let resize_actions = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(resize_actions.iter().all(|a| matches!(a, UiAction::MeasureHeader { .. } | UiAction::MeasureCanvasBar { .. })), "resize emitted {resize_actions:?}");
@@ -2230,7 +2231,7 @@ mod tests {
         let shared = Arc::new(SharedState::<UiSnapshot>::default());
         shared.shell.layout.store(Arc::new(ctk_runtime::state::ShellLayout {
             geometry_epoch: 1,
-            logical_size: [viewport[0] as u32, viewport[1] as u32],
+            size: SurfaceSize::Logical([viewport[0] as u32, viewport[1] as u32]),
             configured: true,
             ..ctk_runtime::state::ShellLayout::default()
         }));
@@ -2483,7 +2484,7 @@ mod tests {
 
         let shared = Arc::new(SharedState::<UiSnapshot>::default());
         shared.shell.layout.store(Arc::new(ctk_runtime::state::ShellLayout {
-            logical_size: [viewport[0] as u32, viewport[1] as u32], configured: true,
+            size: SurfaceSize::Logical([viewport[0] as u32, viewport[1] as u32]), configured: true,
             ..Default::default()
         }));
         let (ui_tx, ui_rx) = mpsc::channel();
@@ -2588,7 +2589,7 @@ mod tests {
 
         let shared = Arc::new(SharedState::<UiSnapshot>::default());
         shared.shell.layout.store(Arc::new(ctk_runtime::state::ShellLayout {
-            logical_size: [viewport[0] as u32, viewport[1] as u32],
+            size: SurfaceSize::Logical([viewport[0] as u32, viewport[1] as u32]),
             configured: true,
             ..ctk_runtime::state::ShellLayout::default()
         }));
@@ -2857,14 +2858,14 @@ mod tests {
         let (owner, rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let chrome = Arc::new(CapyChrome::default());
         let gate = Arc::new(CanvasGeometryGate::default());
-        let cfg = SurfaceConfigure { generation: 1, serial: 1, logical_size: [1400, 900], scale: 1.,
+        let cfg = SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([1400, 900]), scale: 1.,
             resizing: false, input_ns: 0, chrome: Default::default() };
         gate.request_geometry(cfg.generation, cfg.physical_extent());
         gate.register_owner(9);
         gate.set_active(9, true);
         chrome.bind_gate(gate.clone());
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, chrome.clone());
-        let vp = cfg.logical_size.map(|v| v as f32);
+        let vp = cfg.logical_size().map(|v| v as f32);
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 1 });
         let offer = |built: BuiltAppScene<CapyAction>, seq| {
             let epoch = CanvasEpoch { geometry: cfg.generation, chrome: built.canvas_chrome_revision };

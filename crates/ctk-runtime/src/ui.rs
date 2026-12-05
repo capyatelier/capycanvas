@@ -13,7 +13,7 @@ use ctk::{
 use ctk_render::UiRenderer;
 use ctk_scene::{CursorIcon, SceneTransaction};
 #[cfg(test)] use ctk_scene::Size;
-#[cfg(test)] use crate::state::SurfaceConfigure;
+#[cfg(test)] use crate::state::{SurfaceConfigure, SurfaceSize};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, mpsc};
@@ -708,7 +708,7 @@ impl<App: CtkApp> UiLoop<App> {
             UiMsg::Viewport(configure) => {
                 if configure.generation <= self.configure_generation { return; }
                 self.configure_generation = configure.generation;
-                self.logical_size = configure.logical_size;
+                self.logical_size = configure.logical_size();
                 self.scale = configure.scale;
                 self.latest_input_ns = self.latest_input_ns.max(configure.input_ns);
                 self.dirty.rebuild = true;
@@ -1214,7 +1214,7 @@ mod tests {
     fn describe(msg: &UiMsg<u32, ()>) -> String {
         match msg {
             UiMsg::Snapshot(snapshot) => format!("snapshot {snapshot}"),
-            UiMsg::Viewport(c) => format!("viewport {:?} {}", c.logical_size, c.scale),
+            UiMsg::Viewport(c) => format!("viewport {:?} {}", c.logical_size(), c.scale),
             UiMsg::Pointer { phase, source, position_logical, input_ns, input_seq, .. } => {
                 format!("pointer {phase:?} {source:?} {position_logical:?} {input_ns} {input_seq}")
             }
@@ -1293,7 +1293,7 @@ mod tests {
             scroll(18.0, 6),
             UiMsg::Snapshot(Arc::new(1)),
             UiMsg::Snapshot(Arc::new(2)),
-            UiMsg::Viewport(SurfaceConfigure { generation: 1, serial: 1, logical_size: [10, 20], scale: 2.0, resizing: false, input_ns: 0, chrome: WindowChromeState::default() }),
+            UiMsg::Viewport(SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([10, 20]), scale: 2.0, resizing: false, input_ns: 0, chrome: WindowChromeState::default() }),
             UiMsg::Snapshot(Arc::new(3)),
             touch_move(1, 1.0, 10),
             touch_move(2, 2.0, 11),
@@ -2055,7 +2055,7 @@ mod tests {
         let mut scenes = Vec::new();
         for generation in 1..=2 {
             ui_tx.send(UiMsg::Viewport(SurfaceConfigure { generation, serial: generation as u32,
-                logical_size: [640, 480], scale: 1.0, resizing: false, input_ns: 0,
+                size: SurfaceSize::Logical([640, 480]), scale: 1.0, resizing: false, input_ns: 0,
                 chrome: WindowChromeState::default(),
             })).unwrap();
             let _ = sync_ui_barrier(&ui_tx);

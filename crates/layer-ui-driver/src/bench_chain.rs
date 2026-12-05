@@ -1830,7 +1830,7 @@ pub fn run_native_pen_contact_crosses_panel_without_stall(app_id: &str, launch_a
     let layout = app.layout();
     let area = before.work_area_logical;
     let start = [area[0] + area[2] * 0.5, area[1] + area[3] * 0.5];
-    let over_panel = [layout.logical_size[0] as f64 - 80.0, start[1]];
+    let over_panel = [layout.logical_size()[0] as f64 - 80.0, start[1]];
     assert!(
         !app.blocks_canvas([start[0] as f32, start[1] as f32]),
         "stroke start {start:?} must be on canvas"
@@ -2370,7 +2370,7 @@ pub fn run_native_hdr_picker_intensity_shape_and_input(launch_app: AppLauncher) 
     let theme = std::env::var("CAPY_NATIVE_TEST_THEME").unwrap_or_else(|_| "dark".into());
     let scale = app.layout().scale;
     let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
-    let layout_sz = app.layout().logical_size;
+    let layout_sz = app.layout().logical_size();
     let viewport = [layout_sz[0] as f32, layout_sz[1] as f32];
 
     let mut fixture = layer_ui::WorkspaceState::default();

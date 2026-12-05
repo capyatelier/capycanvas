@@ -61,10 +61,32 @@ pub struct PopupFrameSample {
     pub presented_ns: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceSize {
+    Logical([u32; 2]),
+    Physical([u32; 2]),
+}
+
+impl SurfaceSize {
+    pub fn logical_size(self, scale: ctk::OutputScale) -> [u32; 2] {
+        match self {
+            Self::Logical(size) => size,
+            Self::Physical(size) => scale.logical_extent(size).map(|n| n as u32),
+        }
+    }
+
+    pub fn physical_extent(self, scale: ctk::OutputScale) -> [u32; 2] {
+        match self {
+            Self::Logical(size) => scale.physical_extent(size),
+            Self::Physical(size) => size.map(|n| n.max(1)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellLayout {
     pub geometry_epoch: u64,
-    pub logical_size: [u32; 2],
+    pub size: SurfaceSize,
     pub scale: f64,
     pub refresh_hz: f64,
     pub maximized: bool,
@@ -76,6 +98,10 @@ pub struct ShellLayout {
 }
 
 impl ShellLayout {
+    pub fn logical_size(&self) -> [u32; 2] { self.size.logical_size(ctk::OutputScale::new(self.scale)) }
+
+    pub fn physical_extent(&self) -> [u32; 2] { self.size.physical_extent(ctk::OutputScale::new(self.scale)) }
+
     pub fn window_chrome(&self) -> WindowChromeState {
         WindowChromeState::from_flags(
             self.maximized,
@@ -94,7 +120,7 @@ impl Default for ShellLayout {
     fn default() -> Self {
         Self {
             geometry_epoch: 0,
-            logical_size: [1200, 900],
+            size: SurfaceSize::Logical([1200, 900]),
             scale: 1.0,
             refresh_hz: 60.0,
             maximized: false,
@@ -849,22 +875,20 @@ pub enum TexturePoolSpec {
 pub struct SurfaceConfigure {
     pub generation: u64,
     pub serial: u32,
-    pub logical_size: [u32; 2],
+    pub size: SurfaceSize,
     pub scale: f64,
     pub resizing: bool,
     pub input_ns: u64,
     pub chrome: WindowChromeState,
 }
 
-pub fn physical_extent(logical: [u32; 2], scale: f64) -> [u32; 2] {
-    crate::bucket::BucketedExtent::from_logical(logical, scale).physical
-}
-
 impl SurfaceConfigure {
-    pub fn physical_extent(&self) -> [u32; 2] { physical_extent(self.logical_size, self.scale) }
+    pub fn logical_size(&self) -> [u32; 2] { self.size.logical_size(ctk::OutputScale::new(self.scale)) }
+
+    pub fn physical_extent(&self) -> [u32; 2] { self.size.physical_extent(ctk::OutputScale::new(self.scale)) }
 
     pub fn from_layout(layout: &ShellLayout, serial: u32, resizing: bool, input_ns: u64) -> Self {
-        Self { generation: layout.geometry_epoch, serial, logical_size: layout.logical_size,
+        Self { generation: layout.geometry_epoch, serial, size: layout.size,
             scale: layout.scale, resizing, input_ns, chrome: layout.window_chrome() }
     }
 }
@@ -1257,7 +1281,7 @@ pub mod test_support {
 
 #[cfg(test)]
 pub(crate) fn offer_test_pair(gate: &CanvasGeometryGate, epoch: CanvasEpoch, cfg: SurfaceConfigure, scene_seq: u64) -> Arc<Frame> {
-    let size = ctk_scene::Size::new(cfg.logical_size[0] as f32, cfg.logical_size[1] as f32);
+    let size = ctk_scene::Size::new(cfg.logical_size()[0] as f32, cfg.logical_size()[1] as f32);
     test_support::offer_scene(gate, cfg, epoch, scene_seq, SceneTransaction::empty(size, cfg.scale as f32))
 }
 
@@ -1274,7 +1298,7 @@ mod tests {
         let offers = Arc::new(Mutex::new(Vec::new()));
         let offered = offers.clone();
         gate.set_offer_sink(Arc::new(move |owner| offered.lock().unwrap().push(owner)));
-        let cfg = |generation, logical_size| SurfaceConfigure { generation, serial: generation as u32, logical_size, scale: 1., resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default() };
+        let cfg = |generation, logical_size| SurfaceConfigure { generation, serial: generation as u32, size: SurfaceSize::Logical(logical_size), scale: 1., resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default() };
         let first = CanvasEpoch { geometry: 1, chrome: 1 };
         let second = CanvasEpoch { geometry: 2, chrome: 1 };
         let skipped = CanvasEpoch { geometry: 2, chrome: 2 };
@@ -1344,7 +1368,7 @@ mod tests {
         };
         let present = || images.set(images.get() + 1);
         let cfg = SurfaceConfigure {
-            generation: 1, serial: 1, logical_size: [640, 480], scale: 1.0,
+            generation: 1, serial: 1, size: SurfaceSize::Logical([640, 480]), scale: 1.0,
             resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default(),
         };
         gate.request_geometry(1, cfg.physical_extent());
@@ -1377,7 +1401,7 @@ mod tests {
 
     #[test]
     fn a_new_geometry_or_appearance_cancels_an_unpublished_motion_offer() {
-        let cfg = SurfaceConfigure { generation: 1, serial: 1, logical_size: [640, 480], scale: 1.,
+        let cfg = SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([640, 480]), scale: 1.,
             resizing: false, input_ns: 0, chrome: Default::default() };
         let first = CanvasEpoch { geometry: 1, chrome: 1 };
         for resize in [false, true] {
@@ -1402,7 +1426,7 @@ mod tests {
         let gate = CanvasGeometryGate::default();
         let epoch = |chrome| CanvasEpoch { geometry: 1, chrome };
         let cfg = SurfaceConfigure {
-            generation: 1, serial: 1, logical_size: [640, 480], scale: 1.0,
+            generation: 1, serial: 1, size: SurfaceSize::Logical([640, 480]), scale: 1.0,
             resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default(),
         };
         gate.request_geometry(1, cfg.physical_extent());

@@ -674,7 +674,7 @@ impl ShellBridge {
         let geometry_epoch = if advance { previous.geometry_epoch.wrapping_add(1).max(1) } else { previous.geometry_epoch };
         self.shared.shell.layout.store(Arc::new(ShellLayout {
             geometry_epoch,
-            logical_size: self.window.logical_size,
+            size: ctk_runtime::state::SurfaceSize::Logical(self.window.logical_size),
             scale: self.window.scale,
             refresh_hz: self.clock.refresh_hz(),
             maximized: self.window.maximized,

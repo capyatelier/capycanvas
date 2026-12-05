@@ -45,7 +45,7 @@ impl<App: CtkApp> CtkAppHost<App> {
         let a11y_factory = platform.accessibility_factory();
         let shared = Arc::new(SharedState::with_clocks(clock, ui_clock));
         shared.shell.layout.store(Arc::new(ShellLayout {
-            logical_size: config.initial_size,
+            size: crate::state::SurfaceSize::Logical(config.initial_size),
             ..Default::default()
         }));
 

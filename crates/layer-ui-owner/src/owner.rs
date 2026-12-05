@@ -15,7 +15,7 @@ use ctk_runtime::model::{
     self, Batch, Coalesce, Demand, Inbox, ModelApp, ModelMsg, NextWake, Route, coalesce,
 };
 use ctk_runtime::platform::{LoopWaker, ShellHandle};
-use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd};
+use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd, SurfaceSize};
 use layer_canvas_host::clock::FRAME_NS;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::latency_trace::LatencyTrace;
@@ -544,7 +544,7 @@ struct OwnerRuntime {
     cursor_dirty: bool,
     configured_geometry: bool,
     geometry_epoch: u64,
-    logical_size: [u32; 2],
+    size: SurfaceSize,
     scale: OutputScale,
     corner_radius: f32,
     needs_present: bool,
@@ -1118,9 +1118,10 @@ impl OwnerRuntime {
         self.shared.now_ns()
     }
 
-    fn physical_extent(&self) -> [u32; 2] {
-        self.scale.physical_extent(self.logical_size)
+    fn logical_viewport(&self) -> [f32; 2] {
+        self.size.logical_size(self.scale).map(|n| n.max(1) as f32)
     }
+    fn physical_extent(&self) -> [u32; 2] { self.size.physical_extent(self.scale) }
 
     fn geometry(&self) -> Geometry {
         Geometry {
@@ -1295,10 +1296,7 @@ impl OwnerRuntime {
         let probe = LaunchProbeInfo {
             process_id: std::process::id(),
             ready_qpc_ns: self.now_ns(),
-            viewport: [
-                self.logical_size[0].max(1) as f32,
-                self.logical_size[1].max(1) as f32,
-            ],
+            viewport: self.logical_viewport(),
             density: self.scale.factor().max(0.5),
             backend: surface.backend,
             adapter: surface.adapter,
@@ -1663,10 +1661,7 @@ impl OwnerRuntime {
     }
 
     fn sync_host_measurements(&mut self) -> u32 {
-        let viewport = [
-            self.logical_size[0].max(1) as f32,
-            self.logical_size[1].max(1) as f32,
-        ];
+        let viewport = self.logical_viewport();
         let scale_f = self.scale.factor().clamp(0.5, 8.0);
         let dark = self.resolved_dark();
         if self.last_measure_style != Some((self.scale, dark)) {
@@ -2216,7 +2211,7 @@ impl OwnerRuntime {
             renderer.geometry = Some(geom);
         }
         let resized = self.session.set_viewport(
-            [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32],
+            self.logical_viewport(),
             extent,
         )?;
         let clock = &self.session.engine().backend().clock;
@@ -2376,7 +2371,7 @@ impl OwnerRuntime {
         self.brush_preview.invalidate();
         self.brush_textures.reset_renderer();
         let _ = self.session.set_viewport(
-            [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32],
+            self.logical_viewport(),
             self.physical_extent(),
         );
         self.thumbnails.clear();
@@ -2684,7 +2679,7 @@ impl OwnerRuntime {
         if phase == ContactPhase::Down {
             let _ = self.session.set_touch_policy(TouchPolicy::logical(self.scale.factor()));
         }
-        let viewport = self.logical_size.map(|size| size.max(1) as f32);
+        let viewport = self.logical_viewport();
         let Ok(reply) = contact.apply(&mut self.session, viewport, self.scale.factor()) else { return };
         self.pending_regions |= reply.change.regions;
         self.needs_present |= reply.change.needs_present();
@@ -2820,7 +2815,7 @@ impl OwnerRuntime {
             cursor_dirty: false,
             configured_geometry: false,
             geometry_epoch: 0,
-            logical_size: init.initial_logical,
+            size: SurfaceSize::Logical(init.initial_logical),
             scale,
             corner_radius: initial_corner_radius,
             needs_present: true,
@@ -3022,7 +3017,7 @@ impl OwnerLoopState {
             },
             OwnerMsg::CanvasGeometry { layout } => {
                 if !layout.configured || self.rt.configured_geometry && layout.geometry_epoch <= self.rt.geometry_epoch { return; }
-                let (logical_size, scale) = (layout.logical_size, OutputScale::new(layout.scale));
+                let scale = OutputScale::new(layout.scale);
                 let epoch_changed = self.rt.geometry_epoch != layout.geometry_epoch;
                 self.rt.geometry_epoch = layout.geometry_epoch;
                 let corner_radius = layout.outer_corner_radius();
@@ -3030,21 +3025,17 @@ impl OwnerLoopState {
                     .map_or(0, |change| change.regions);
                 self.rt.pending_regions |= regions;
                 let size_or_scale_changed = !self.rt.configured_geometry
-                    || self.rt.logical_size != logical_size
+                    || self.rt.size != layout.size
                     || self.rt.scale != scale;
                 let radius_changed = (self.rt.corner_radius - corner_radius).abs() > 1e-3;
                 if size_or_scale_changed || radius_changed || epoch_changed {
                     let first_configure = !self.rt.configured_geometry;
                     self.rt.configured_geometry = true;
-                    self.rt.logical_size = logical_size;
+                    self.rt.size = layout.size;
                     self.rt.scale = scale;
                     self.rt.corner_radius = corner_radius;
                     if size_or_scale_changed {
-                        let extent = self.rt.physical_extent();
-                        if let Ok(resized) = self.rt.session.set_viewport(
-                            [logical_size[0].max(1) as f32, logical_size[1].max(1) as f32],
-                            extent,
-                        ) {
+                        if let Ok(resized) = self.rt.session.set_viewport(self.rt.logical_viewport(), self.rt.physical_extent()) {
                             self.rt.pending_regions |= resized.regions;
                         }
                         let measured = self.rt.sync_host_measurements();
@@ -3417,7 +3408,7 @@ impl ModelApp for OwnerLoopState {
             &mut self.tick.immediate_expedite,
         );
         let immediate_expedite = self.tick.immediate_expedite;
-        let valid_viewport = self.rt.logical_size[0] > 1 && self.rt.logical_size[1] > 1;
+        let valid_viewport = self.rt.logical_viewport().into_iter().all(|n| n > 1.);
         if should_render && valid_viewport {
             let deadline_ns = self.pace.next_deadline_ns;
             let scheduled_ns = (!immediate_expedite && self.pace.timer_is_frame_pace && deadline_ns != 0 && now_ns >= deadline_ns)
