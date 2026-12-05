@@ -352,7 +352,7 @@ fn paint_preview_overlay(
         }) {
             ctx.paint.record_damage(strip_rect);
             ctx.paint.record_damage(pl.card_rect);
-            ctx.output.panel_transient = Some(ctk_scene::NonmodalTransient { generation, opener, bounds: pl.card_rect });
+            ctx.output.panel_transient = Some(ctk_scene::NonmodalTransient { generation, opener, bounds: ctk_scene::PopupOutline::rectangular(pl.card_rect) });
             ctx.push_part_raw_cursor(pl.card_rect, CursorIcon::Default, None,
                 PanelPart::Local { key: BRUSH_PREVIEW_KEY });
             let label = ctx.snapshot.settings.localization.text(if bookmarked {

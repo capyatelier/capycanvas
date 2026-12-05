@@ -2,7 +2,8 @@ use ctk_scene::{Radii, Rect, SceneTransaction, TextAlign, TextTruncate};
 
 use crate::interaction::Interaction;
 use crate::overlay::popup_scene;
-use crate::overlay::stack::{MenuPointer, PopupItemLayout, PopupModel};
+use ctk_scene::PopupPointer;
+use crate::overlay::stack::{PopoverSurface, PopupItemLayout, PopupModel};
 use crate::paint::PaintCtx;
 use crate::style::{FocusRing, MenuCatalog, TypeStyle};
 
@@ -30,26 +31,10 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
     }
 
     pub(super) fn paint_pane<T, O, Th: MenuCatalog<Class = C>>(
-        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, pane: Rect, pointer: Option<MenuPointer>, focus_visible: bool,
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, pane: Rect, pointer: Option<PopupPointer>, focus_visible: bool,
     ) {
         let base = theme.menu_style(self.class, ctx.tone, Interaction::NONE);
-        let mut surface = ctx.declare(pane).shape(base.surface_shape)
-            .radii(Radii::uniform(base.surface_radius))
-            .fill(base.surface_fill)
-            .border(base.surface_border);
-        if base.surface_shadow.color.0[3] > 0.0 || base.surface_shadow.blur_radius > 0.0 {
-            surface = surface.shadow(base.surface_shadow);
-        }
-        surface.finish();
-        if let Some(pointer) = pointer {
-            ctx.with_clip(pointer.clip, Radii::ZERO, |ctx| {
-                let border = base.surface_border;
-                let outline = base.surface_fill.alpha_over(border.color, border.color.0[3]);
-                ctx.declare(pointer.diamond).icon(pointer.icon, outline, None).finish();
-                let inner = pointer.diamond.expand(-border.width * std::f32::consts::SQRT_2);
-                ctx.declare(inner).icon(pointer.icon, base.surface_fill, None).finish();
-            });
-        }
+        PopoverSurface::new(pane, pointer, &base).paint(ctx, &base);
         let rows = self.popup.row_viewport().translate(pane.x, pane.y);
         ctx.with_clip(rows, Radii::uniform((base.surface_radius - (rows.y-pane.y)).max(0.)), |ctx| self.paint_rows(ctx, theme, pane, focus_visible));
     }
@@ -86,8 +71,8 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
         popup_scene(self.popup.logical_size, self.scale, |ctx, hits| {
             self.paint(ctx, theme);
             let [w,h] = self.popup.logical_size;
-            super::stack::MenuBody::new(Rect::new(0., 0., w as f32, h as f32),
-                &theme.menu_style(self.class, ctx.tone, Interaction::NONE)).add_input(hits);
+            PopoverSurface::new(Rect::new(0., 0., w as f32, h as f32), None,
+                &theme.menu_style(self.class, ctx.tone, Interaction::NONE)).outline.input_rects(|rect| { hits.push(rect, true, None); });
         })
     }
 }

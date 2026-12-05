@@ -20,6 +20,10 @@ pub enum AppPopupKey {
 }
 
 impl AppPopupKey {
+    pub(crate) fn menu_class(&self) -> layer_ui_kit::CapyMenu {
+        if let Self::PanelContext(key) = self { key.popup } else { Default::default() }
+    }
+
     pub(crate) fn published_model<'a>(&self, snap: &'a UiSnapshot) -> Option<&'a ContextMenu> {
         match self {
             Self::Application(menu) => snap.application_menu(*menu)
@@ -69,11 +73,11 @@ pub fn menu_sections(model: &ContextMenu, platform: Platform, localization: &Loc
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PanelMenuKey { pub(crate) id: u64, panel: layer_ui::Panel, stamp: u64 }
+pub struct PanelMenuKey { pub(crate) id: u64, pub(crate) popup: layer_ui_kit::CapyMenu, panel: layer_ui::Panel, stamp: u64 }
 
 impl PanelMenuKey {
     pub(crate) fn new(id: u64, panel: layer_ui::Panel, snap: &UiSnapshot) -> Self {
-        Self { id, panel, stamp: panel_context_stamp(snap, panel) }
+        Self { id, panel, popup: Default::default(), stamp: panel_context_stamp(snap, panel) }
     }
 
     pub(crate) fn is_live(self, snap: &UiSnapshot) -> bool { self.stamp == panel_context_stamp(snap, self.panel) }

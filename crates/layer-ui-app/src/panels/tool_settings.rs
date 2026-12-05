@@ -144,15 +144,15 @@ impl PanelModule for ToolSettingsPanel {
             let vp = Rect::from_size(ctx.viewport);
             ctx.with_overlay(|ctx| {
                 let title = loc.text(layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS);
-                let state = ctx.interaction_for_part(&PanelPartKey::Local(DYNAMICS_SURFACE), None);
-                let popup = layer_ui_kit::components::number_row::PenDynamicsPopover::paint(&mut ctx.paint, ctx.theme,
-                    anchor, vp, &title, setting, state);
-                ctx.paint.record_damage(popup.rect);
-                ctx.output.panel_transient = Some(ctk_scene::NonmodalTransient { generation: self.generation(ctx.panel_mount), opener: anchor, bounds: popup.rect });
-                ctx.push_part_raw_cursor(popup.rect, CursorIcon::Default, None, PanelPart::Local { key: DYNAMICS_SURFACE });
+                let popup = layer_ui_kit::components::number_row::PenDynamicsPopover::paint(&mut ctx.paint, ctx.theme, anchor, vp, &title, setting);
+                ctx.output.panel_transient = Some(ctk_scene::NonmodalTransient { generation: self.generation(ctx.panel_mount), opener: anchor, bounds: popup.outline });
+                let hit = ctx.register_part(PanelPart::Local { key: DYNAMICS_SURFACE });
+                popup.outline.input_rects(|rect| ctx.paint.hit_raw_cursor(rect, None, CursorIcon::Default, hit));
                 for (i, dynamic) in setting.details.dynamics.iter().enumerate() {
                     let amount = &dynamic.setting;
-                    self.controls.paint_number(ctx, popup.row(i), BoundNumber { id: SliderId::ToolSetting(amount.id), label: &amount.label,
+                    let rect = popup.row(i);
+                    if rect.is_empty() { continue; }
+                    self.controls.paint_number(ctx, rect, BoundNumber { id: SliderId::ToolSetting(amount.id), label: &amount.label,
                         numeric: &amount.numeric, value: amount.value, style: ToolNumberStyle::Inline, dynamics: None, enabled: true });
                 }
             });

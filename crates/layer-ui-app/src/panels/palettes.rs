@@ -222,7 +222,7 @@ impl PanelModule for PalettesPanel {
         ctx.separator(rects.scroll_divider, CapySeparator::Border);
         let pal_name = &plan.palette.name;
         ctx.with_inventory(|paint, theme, record| paint_panel_menu(paint, theme, layer_ui_kit::CapyMenuButton::PaletteSelector, rects.sel_r, None, pal_name, sel_st, record));
-        bind_context_menu(ctx, rects.sel_r, sel_k, pal_name, library.selector_menu(loc));
+        bind_context_menu(ctx, rects.sel_r, sel_k, pal_name, layer_ui_kit::CapyMenu::Context, library.selector_menu(loc));
 
         let sw_name = &plan.name;
         let detail = rects.info.paint_detail(&mut ctx.paint, ctx.theme, &plan.detail);

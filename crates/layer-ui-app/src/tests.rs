@@ -1413,6 +1413,16 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     assert!(click(&mut host, point, 1).consumed);
     let view = host.build_scene(viewport, 1., Some(true), 3);
     let first = view.scene.hit_regions.1.expect("presented pen dynamics popover");
+    let pointer = view.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == "layer-menu-pointer-symbolic" =>
+            Some(world_rect_of_cmd(&view.scene, *rect, *transform)), _ => None,
+    }).expect("Pen dynamics uses the anchored popup pointer");
+    let body = first.bounds.rect;
+    assert_eq!(body.width, 322., "280px native content plus the widget margins, padding and border");
+    let toward = if body.y >= first.opener.max_y() { body.y - 2. } else { body.max_y() + 2. };
+    assert!(first.contains([pointer.x + pointer.width * 0.5, toward]));
+    assert!(!first.contains([body.x, body.y]));
+    assert!(body.x >= 6. && body.max_x() <= viewport[0] - 6.);
     host.record_submitted_scene(1);
     host.ack_scene_presented(1);
     let presented = host.presented_layout().unwrap();
@@ -8612,6 +8622,43 @@ fn p6_proof_pending_print_and_external_off_follow_shared_mode() {
     host.update_snapshot(snap_from(&mut session, Some(&next), 3), 1_000_000);
     let (_, inv) = host.build_scene_with_inventory(vp, 1.0, Some(true), 1_000_000);
     assert!(!inv.panels["Proof"].elements.iter().any(|e| e.text.as_deref() == Some(copy.profile.as_ref()) || e.text.as_deref() == Some(copy.sdr_unavailable.as_ref())));
+}
+
+#[test]
+fn mounted_scope_dropdown_uses_the_label_list_and_opener_width() {
+    let vp = [1600., 1000.];
+    let mut session = test_session();
+    p6_show_panel(&mut session, Panel::Histogram);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(apply_host_measurements(&mut session, vp, 1., 1), 0);
+    host.build_scene(vp, 1., Some(false), 0);
+    let key = ctk::hash_key(("scope-source", false));
+    let rect = host.latest_layout().hits.iter().find_map(|(rect, hit)|
+        matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Histogram, PanelPart::Menu { key: k, .. })) if k.id == key).then_some(*rect)).unwrap();
+    let point = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+    host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, vp, 1);
+    let body = host.target_rect(TargetQuery::PopupMenu).unwrap();
+    let (_, surface) = host.menu_placement().unwrap();
+    let scene = host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.).unwrap();
+    let labels: Vec<_> = scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+        DrawCmd::TextRun(run) => Some(world_rect_of_cmd(&scene, run.rect, run.transform)), _ => None,
+    }).collect();
+    let shadows: Vec<_> = scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+        DrawCmd::ShadowSdf { rect, offset, blur_radius, spread, color, .. } => {
+            assert_eq!(rect.width, body.width);
+            let ink = rect.shadow_bounds(*offset, *blur_radius, *spread);
+            assert!(ink.max_x() <= surface.width);
+            Some((offset[1], *blur_radius, *spread, color[3]))
+        }
+        _ => None,
+    }).collect();
+    assert_eq!(shadows, [(2., 14., 3., 0.05), (1., 5., 1., 0.09)]);
+    assert_eq!(body.y, rect.max_y() + 6., "the stock dropdown has a gap above its list");
+    assert!(body.width >= rect.width.ceil(), "popup width {} is below opener width {}", body.width, rect.width);
+    assert!(labels.len() >= 2);
+    assert_eq!(labels[1].y - labels[0].y, 36.);
+    assert_eq!(labels[0].x + surface.x - body.x, 19., "label factory leaves no check column");
+    assert!(!scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { .. })));
 }
 
 #[test]

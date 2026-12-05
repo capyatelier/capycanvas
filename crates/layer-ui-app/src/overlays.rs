@@ -214,7 +214,7 @@ fn menu_style_for_state(state: &HostState, key: Option<&AppPopupKey>) -> ctk::Me
         Some(AppPopupKey::ColorContext { target, .. }) => Some(target.presentation()),
         _ => None,
     };
-    state.resolved_theme(None).popup_menu_style(presentation)
+    state.resolved_theme(None).popup_menu_style(key.map(AppPopupKey::menu_class).unwrap_or_default(), presentation)
 }
 
 pub(crate) fn handle_popups_key(

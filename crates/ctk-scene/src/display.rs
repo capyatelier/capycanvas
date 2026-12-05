@@ -805,17 +805,91 @@ impl HitRegionBuilder {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PopupPointer { pub diamond: Rect, pub clip: Rect, pub icon: &'static str }
+
+impl PopupPointer {
+    fn input_rects(self, mut add: impl FnMut(Rect)) {
+        let r = self.diamond.width * 0.5;
+        let [cx, cy] = [self.diamond.x + r, self.diamond.y + r];
+        for y in self.clip.y.floor() as i32..self.clip.max_y().ceil() as i32 {
+            let center = y as f32 + 0.5;
+            if center < self.clip.y || center >= self.clip.max_y() { continue; }
+            let reach = r - (center - cy).abs();
+            let left = ((cx - reach).max(self.clip.x) - 0.5).ceil();
+            let right = ((cx + reach).min(self.clip.max_x()) - 0.5).ceil();
+            if right > left { add(Rect::new(left, y as f32, right - left, 1.)); }
+        }
+    }
+
+    fn contains(self, [x, y]: [f32; 2]) -> bool {
+        let r = self.diamond.width * 0.5;
+        self.clip.contains([x, y]) && (x - self.diamond.x - r).abs() + (y - self.diamond.y - r).abs() <= r
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PopupOutline {
+    pub rect: Rect, pub radius: f32, pub shape: ShapeKind, pub pointer: Option<PopupPointer>,
+}
+
+impl PopupOutline {
+    pub const fn rectangular(rect: Rect) -> Self {
+        Self { rect, radius: 0., shape: ShapeKind::Squircle, pointer: None }
+    }
+
+    pub fn translated(self, x: f32, y: f32) -> Self {
+        Self { rect: self.rect.translate(x, y), pointer: self.pointer.map(|p| PopupPointer {
+            diamond: p.diamond.translate(x, y), clip: p.clip.translate(x, y), ..p
+        }), ..self }
+    }
+
+    fn inset_at(&self, y: f32) -> f32 {
+        let r = self.radius;
+        let dy = r - (y - self.rect.y).min(self.rect.max_y() - y);
+        if dy <= 0. || r <= 0. { return 0.; }
+        let t = (dy / r).clamp(0., 1.);
+        let span = match self.shape {
+            ShapeKind::Circle => (1. - t*t).sqrt(),
+            ShapeKind::Squircle => (1. - t.powi(4)).sqrt().sqrt(),
+        };
+        r * (1. - span)
+    }
+
+    pub fn contains(&self, point: [f32; 2]) -> bool {
+        let dx = self.inset_at(point[1]);
+        (self.rect.contains(point) && point[0] >= self.rect.x + dx && point[0] < self.rect.max_x() - dx)
+            || self.pointer.is_some_and(|p| p.contains(point))
+    }
+
+    pub fn input_rects(self, mut add: impl FnMut(Rect)) {
+        let edge = |n: f32| (n - 0.5).ceil() as i32;
+        let middle_top = edge(self.rect.y + self.radius);
+        let middle_bottom = edge(self.rect.max_y() - self.radius);
+        if middle_bottom > middle_top {
+            add(Rect::new(self.rect.x, middle_top as f32, self.rect.width, (middle_bottom-middle_top) as f32));
+        }
+        for y in (edge(self.rect.y)..middle_top).chain(middle_bottom..edge(self.rect.max_y())) {
+            let dx = self.inset_at(y as f32 + 0.5);
+            let left = edge(self.rect.x + dx);
+            let right = edge(self.rect.max_x() - dx);
+            if right > left { add(Rect::new(left as f32, y as f32, (right-left) as f32, 1.)); }
+        }
+        if let Some(p) = self.pointer { p.input_rects(add); }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NonmodalTransient {
     pub generation: u64,
     pub opener: Rect,
-    pub bounds: Rect,
+    pub bounds: PopupOutline,
 }
 impl NonmodalTransient {
     pub fn contains(&self, point: [f32; 2]) -> bool {
         self.opener.contains(point) || self.bounds.contains(point)
     }
     pub fn translated(self, x: f32, y: f32) -> Self {
-        Self { opener: self.opener.translate(x, y), bounds: self.bounds.translate(x, y), ..self }
+        Self { opener: self.opener.translate(x, y), bounds: self.bounds.translated(x, y), ..self }
     }
 }
 

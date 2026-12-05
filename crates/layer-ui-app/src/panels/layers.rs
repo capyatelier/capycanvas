@@ -774,7 +774,7 @@ fn paint_layers_footer(ctx: &mut PanelContentContext<'_>, rect: Rect) {
         }
         ctx.record(if menu { ElementKind::MenuButton } else { ElementKind::Button }, r, Some(&item.label));
         if menu && enabled {
-            bind_context_menu(ctx, r, key, &item.label, ContextMenu { title: item.label.clone(), sections: item.sections.clone() });
+            bind_context_menu(ctx, r, key, &item.label, layer_ui_kit::CapyMenu::Button, ContextMenu { title: item.label.clone(), sections: item.sections.clone() });
         } else {
             let part = item.action.clone().map_or(PanelPart::LocalButton { key }, |action| PanelPart::Action { key, action });
             super::bind_button_target(ctx, r, part, node, &item.label,

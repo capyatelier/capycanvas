@@ -707,7 +707,7 @@ impl WorkspaceHost {
         self.popup_scene_with_theme(slot, &self.state.resolved_theme(dark), scale)
     }
     pub(crate) fn popup_scene_with_theme(&self, slot: ctk::PopupSlot, theme: &CapyTheme, scale: f32) -> Option<SceneTransaction> {
-        self.state.popups.surface_scene(slot, CapyClass, scale, theme)
+        self.state.popups.surface_scene(slot, self.state.popups.open_menu_key().map(AppPopupKey::menu_class).unwrap_or_default(), scale, theme)
     }
     pub fn popup_pointer_motion(&mut self, pos: [f32; 2]) -> bool {
         self.state.shell.popup_pointer_motion(pos)

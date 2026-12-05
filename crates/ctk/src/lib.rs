@@ -71,7 +71,7 @@ pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountReg
 pub use overlay::{
     MenuKeyOutcome, MenuPopup, ModalDialog, ModalDialogButton,
     ModalKeyAction, PopupA11yIds, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel,
-    PopupStack, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction,
+    PopoverSurface, PopupStack, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction,
     TOOLTIP_DELAY_NS, ToastBanner, TooltipPhase, TooltipPopup,
     classify_modal_key, toast_banner_rect,
 };

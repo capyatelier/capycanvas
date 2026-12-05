@@ -204,7 +204,7 @@ fn paint_print_controls(ctx: &mut PanelContentContext<'_>, content: Rect) {
                             Some(menu_choice(profile.display_name(loc), edit(PrintProofEdit::Profile { space }), print.builtin_profile == Some(space)))
                         }).collect()],
                     });
-                    paint_context_menu_button(ctx, rect, layer_ui_kit::CapyMenuButton::ChoiceField, None, &chosen, key, model);
+                    paint_context_menu_button(ctx, rect, layer_ui_kit::CapyMenuButton::ChoiceMenu, None, &chosen, key, model);
                 }
                 C::Simulation | C::Intent => {
                     let (selected, model) = if kind == C::Simulation {

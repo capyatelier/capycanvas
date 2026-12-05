@@ -242,25 +242,26 @@ impl<'a> PenDynamicsButton<'a> {
 }
 
 pub struct PenDynamicsPopover {
-    pub rect: Rect,
+    pub outline: ctk_scene::PopupOutline,
     first: Rect,
     pitch: f32,
 }
 impl PenDynamicsPopover {
     pub fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect,
-        title: &str, setting: &layer_ui::ToolSetting, state: Interaction) -> Self {
-        use ctk::{MenuCatalog, PlacementRequest, place_anchored};
-        let menu = theme.menu_style(CapyClass, ctx.tone, state);
+        title: &str, setting: &layer_ui::ToolSetting) -> Self {
+        let menu = theme.popup_menu_style(crate::CapyMenu::Button, None);
         let m = &theme.metrics;
         let pitch = m.control_height + m.spacing.sm;
-        let w = 304_f32.min(viewport.width);
         let header = m.typography.header.line_height + m.spacing.sm + m.typography.caption.line_height + m.spacing.md;
-        let height = 10. + header + setting.details.dynamics.len() as f32 * pitch - m.spacing.sm + 12.;
-        let bounds = place_anchored(PlacementRequest::new(opener, ctk_scene::Size::new(w, height), viewport)
-            .with_align(menu.anchor_align).with_gap(menu.anchor_gap)).rect;
-        ctx.declare(bounds).radius(menu.surface_radius).fill(menu.surface_fill).border(menu.surface_border).shadow(menu.surface_shadow).finish();
-        let line = |y, height| Rect::new(bounds.x + 12., y, (bounds.width - 24.).max(0.), height);
-        let heading = line(bounds.y + 10., m.typography.header.line_height);
+        let inset = m.spacing.panel_inset + menu.surface_border.width;
+        let height = inset * 2. + 10. + header + setting.details.dynamics.len() as f32 * pitch - m.spacing.sm + 12.;
+        let surface = ctk::PopoverSurface::place(opener, ctk_scene::Size::new(280. + (12. + inset) * 2., height), viewport, m.spacing.panel_inset, &menu);
+        let bounds = surface.outline.rect;
+        ctx.record_damage(surface.ink_bounds(&menu).intersect(viewport));
+        surface.paint(ctx, &menu);
+        let content = bounds.expand(-inset);
+        let line = |y, height| Rect::new(content.x + 12., y, (content.width - 24.).max(0.), height);
+        let heading = line(content.y + 10., m.typography.header.line_height);
         let sub = line(heading.max_y() + m.spacing.sm, m.typography.caption.line_height);
         super::controls::paint_text_styled(ctx, heading, title, m.typography.header, theme.palette.text, TextAlign::Start, Some(1));
         super::controls::paint_text_styled(ctx, sub, &setting.label, m.typography.caption, theme.palette.secondary_text, TextAlign::Start, Some(1));
@@ -270,13 +271,13 @@ impl PenDynamicsPopover {
         let label_width = dynamics.iter().map(|d| ctx.measure_text(&d.setting.label, m.typography.body, None).width.ceil())
             .fold(0., f32::max).min(max_label).min(first.width);
         for (i, d) in dynamics.iter().enumerate() {
-            let label = Rect { width: label_width, ..first.translate(0., i as f32 * pitch) };
+            let label = Rect { width: label_width, ..first.translate(0., i as f32 * pitch) }.intersect(content);
             paint_text_styled(ctx, label, &d.setting.label, m.typography.body, theme.palette.text, TextAlign::Start, Some(1));
         }
         let before = (label_width + m.spacing.md).min(first.width);
-        Self { rect: bounds, first: Rect { x: first.x + before, width: first.width - before, ..first }, pitch }
+        Self { outline: surface.outline, first: Rect { x: first.x + before, width: first.width - before, ..first }, pitch }
     }
-    pub fn row(&self, idx: usize) -> Rect { self.first.translate(0., idx as f32 * self.pitch) }
+    pub fn row(&self, idx: usize) -> Rect { self.first.translate(0., idx as f32 * self.pitch).intersect(self.outline.rect) }
 }
 
 impl NumberRowLayout {

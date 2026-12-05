@@ -1,7 +1,7 @@
 use std::hash::Hash;
 
 use accesskit::{Action, HasPopup, Node, NodeId, Role};
-use ctk_scene::{HitRegionBuilder, IconId, Rect, SceneTransaction, ShapeKind, Size, TextMeasureRequest, TextStyle};
+use ctk_scene::{IconId, PopupOutline, PopupPointer, Radii, Rect, SceneTransaction, Size, TextMeasureRequest, TextStyle};
 
 use crate::{DEFAULT_DRAG_SLOP, GestureArbiter, GestureDecision, PointerPhase, PointerSource, ScrollExtent};
 use crate::a11y::{FocusPriority, TreeBuilder, ak_rect, set_click_enabled, toggled};
@@ -100,105 +100,80 @@ impl<A> PopupItemLayout<A> {
     }
 }
 
-pub(super) struct MenuBody {
-    rect: Rect,
-    radius: f32,
-    shape: ShapeKind,
-}
+pub struct PopoverSurface { pub outline: PopupOutline }
 
-impl MenuBody {
-    pub(super) fn new(rect: Rect, style: &MenuStyle) -> Self {
-        Self { rect, shape: style.surface_shape, radius: style.surface_radius.min(rect.width.min(rect.height) * 0.5) }
+impl PopoverSurface {
+    pub(super) fn new(rect: Rect, pointer: Option<PopupPointer>, style: &MenuStyle) -> Self {
+        Self { outline: PopupOutline { rect, shape: style.surface_shape,
+            radius: style.surface_radius.min(rect.width.min(rect.height) * 0.5), pointer } }
     }
 
-    fn inset_at(&self, y: f32) -> f32 {
-        let r = self.radius;
-        let dy = r - (y - self.rect.y).min(self.rect.max_y() - y);
-        if dy <= 0. || r <= 0. { return 0.; }
-        let t = (dy / r).clamp(0., 1.);
-        let span = match self.shape {
-            ShapeKind::Circle => (1. - t*t).sqrt(),
-            ShapeKind::Squircle => (1. - t.powi(4)).sqrt().sqrt(),
-        };
-        r * (1. - span)
+    pub fn place(anchor: Rect, size: Size, viewport: Rect, margin: f32, style: &MenuStyle) -> Self {
+        let inset = margin.min((viewport.width.min(viewport.height) - 1.).max(0.) * 0.5);
+        let available = viewport.expand(-inset);
+        let size = Size::new(size.width.min(available.width), size.height.min(available.height));
+        let at = place_anchored(PlacementRequest::new(anchor, size, available)
+            .with_align(style.anchor_align).with_gap(style.anchor_gap));
+        Self::new(at.rect, menu_pointer(at, anchor, style), style)
     }
 
-    fn contains(&self, point: [f32; 2]) -> bool {
-        let dx = self.inset_at(point[1]);
-        self.rect.contains(point) && point[0] >= self.rect.x + dx && point[0] < self.rect.max_x() - dx
-    }
-
-    pub(super) fn add_input(&self, hits: &mut HitRegionBuilder) {
-        let edge = |n: f32| (n - 0.5).ceil() as i32;
-        let middle_top = edge(self.rect.y + self.radius);
-        let middle_bottom = edge(self.rect.max_y() - self.radius);
-        if middle_bottom > middle_top {
-            hits.push(Rect::new(self.rect.x, middle_top as f32, self.rect.width, (middle_bottom-middle_top) as f32), true, None);
+    pub fn ink_bounds(&self, style: &MenuStyle) -> Rect {
+        let mut rect = self.outline.rect;
+        for (shadow, spread) in style.surface_shadows.into_iter().flatten() {
+            if shadow.color.0[3] > 0. { rect = rect.union(self.outline.rect.shadow_bounds(shadow.offset, shadow.blur_radius, spread)); }
         }
-        for y in (edge(self.rect.y)..middle_top).chain(middle_bottom..edge(self.rect.max_y())) {
-            let dx = self.inset_at(y as f32 + 0.5);
-            let left = edge(self.rect.x + dx);
-            let right = edge(self.rect.max_x() - dx);
-            if right > left { hits.push(Rect::new(left as f32, y as f32, (right-left) as f32, 1.), true, None); }
+        self.outline.pointer.map_or(rect, |p| rect.union(p.clip))
+    }
+
+    pub fn paint<T, O>(&self, ctx: &mut crate::PaintCtx<'_, T, O>, base: &MenuStyle) {
+        let radii = Radii::uniform(base.surface_radius);
+        for (shadow, spread) in base.surface_shadows.into_iter().flatten() {
+            if shadow.color.0[3] > 0. { ctx.declare(self.outline.rect).shape(base.surface_shape)
+                .radii(radii).shadow(shadow).shadow_spread(spread).finish(); }
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct MenuPointer {
-    pub diamond: Rect,
-    pub clip: Rect,
-    pub icon: &'static str,
-}
-
-impl MenuPointer {
-    fn new(placement: Placement, anchor: Rect, style: &MenuStyle) -> Option<Self> {
-        let icon = style.pointer_icon?;
-        let body = placement.rect;
-        let vertical = matches!(placement.side, PlacementSide::Top | PlacementSide::Bottom);
-        let (start, span, center) = if vertical {
-            (body.x, body.width, anchor.x + anchor.width * 0.5)
-        } else {
-            (body.y, body.height, anchor.y + anchor.height * 0.5)
-        };
-        let space = match placement.side {
-            PlacementSide::Bottom => body.y - anchor.max_y(),
-            PlacementSide::Top => anchor.y - body.max_y(),
-            PlacementSide::Right => body.x - anchor.max_x(),
-            PlacementSide::Left => anchor.x - body.max_x(),
-        };
-        let r = style.anchor_gap.min(space).min(span * 0.5);
-        if r <= 0. { return None; }
-        let inset = (style.surface_radius + r).min(span * 0.5);
-        let across = center.clamp(start + inset, start + span - inset);
-        let seam = style.surface_border.width;
-        let (cx, cy, clip) = match placement.side {
-            PlacementSide::Bottom => (across, body.y, Rect::new(across-r, body.y-r, r*2., r+seam)),
-            PlacementSide::Top => (across, body.max_y(), Rect::new(across-r, body.max_y()-seam, r*2., r+seam)),
-            PlacementSide::Right => (body.x, across, Rect::new(body.x-r, across-r, r+seam, r*2.)),
-            PlacementSide::Left => (body.max_x(), across, Rect::new(body.max_x()-seam, across-r, r+seam, r*2.)),
-        };
-        Some(Self { diamond: Rect::new(cx-r, cy-r, r*2., r*2.), clip, icon })
-    }
-
-    fn add_input(self, hits: &mut HitRegionBuilder) {
-        let r = self.diamond.width * 0.5;
-        let [cx, cy] = [self.diamond.x + r, self.diamond.y + r];
-        for y in self.clip.y.floor() as i32..self.clip.max_y().ceil() as i32 {
-            let center = y as f32 + 0.5;
-            if center < self.clip.y || center >= self.clip.max_y() { continue; }
-            let reach = r - (center - cy).abs();
-            let left = ((cx - reach).max(self.clip.x) - 0.5).ceil();
-            let right = ((cx + reach).min(self.clip.max_x()) - 0.5).ceil();
-            if right > left { hits.push(Rect::new(left, y as f32, right - left, 1.), true, None); }
+        ctx.declare(self.outline.rect).shape(base.surface_shape).radii(radii)
+            .fill(base.surface_fill).border(base.surface_border).finish();
+        if let Some(pointer) = self.outline.pointer {
+            ctx.with_clip(pointer.clip, Radii::ZERO, |ctx| {
+                let border = base.surface_border;
+                let outline = base.surface_fill.alpha_over(border.color, border.color.0[3]);
+                ctx.declare(pointer.diamond).icon(pointer.icon, outline, None).finish();
+                let inner = pointer.diamond.expand(-border.width * std::f32::consts::SQRT_2);
+                ctx.declare(inner).icon(pointer.icon, base.surface_fill, None).finish();
+            });
         }
     }
-
-    fn contains(self, [x, y]: [f32; 2]) -> bool {
-        let r = self.diamond.width * 0.5;
-        self.clip.contains([x, y]) && (x - self.diamond.x - r).abs() + (y - self.diamond.y - r).abs() <= r
-    }
 }
+
+fn menu_pointer(placement: Placement, anchor: Rect, style: &MenuStyle) -> Option<PopupPointer> {
+    let icon = style.pointer_icon?;
+    let body = placement.rect;
+    let vertical = matches!(placement.side, PlacementSide::Top | PlacementSide::Bottom);
+    let (start, span, center) = if vertical {
+        (body.x, body.width, anchor.x + anchor.width * 0.5)
+    } else {
+        (body.y, body.height, anchor.y + anchor.height * 0.5)
+    };
+    let space = match placement.side {
+        PlacementSide::Bottom => body.y - anchor.max_y(),
+        PlacementSide::Top => anchor.y - body.max_y(),
+        PlacementSide::Right => body.x - anchor.max_x(),
+        PlacementSide::Left => anchor.x - body.max_x(),
+    };
+    let r = style.anchor_gap.min(space).min(span * 0.5);
+    if r <= 0. { return None; }
+    let inset = (style.surface_radius + r).min(span * 0.5);
+    let across = center.clamp(start + inset, start + span - inset);
+    let seam = style.surface_border.width;
+    let (cx, cy, clip) = match placement.side {
+        PlacementSide::Bottom => (across, body.y, Rect::new(across-r, body.y-r, r*2., r+seam)),
+        PlacementSide::Top => (across, body.max_y(), Rect::new(across-r, body.max_y()-seam, r*2., r+seam)),
+        PlacementSide::Right => (body.x, across, Rect::new(body.x-r, across-r, r+seam, r*2.)),
+        PlacementSide::Left => (body.max_x(), across, Rect::new(body.max_x()-seam, across-r, r+seam, r*2.)),
+    };
+    Some(PopupPointer { diamond: Rect::new(cx-r, cy-r, r*2., r*2.), clip, icon })
+}
+
 
 #[derive(Clone, Debug)]
 pub struct PopupModel<M, A> {
@@ -289,6 +264,7 @@ impl<M, A> PopupModel<M, A> {
         let section_gutters: Vec<(bool, bool)> = flat
             .iter()
             .map(|sec| {
+                if style.label_list { return (false, false); }
                 let has_check = sec.iter().any(|i| !i.heading && i.selected.is_some());
                 let has_icon = sec.iter().any(|i| !i.heading && i.icon.is_some());
                 let dual = sec.iter().any(|i| !i.heading && i.selected.is_some() && i.icon.is_some());
@@ -316,7 +292,8 @@ impl<M, A> PopupModel<M, A> {
                 ));
             }
         }
-        let width = (max_text_w + style.pad_x * 2.0).clamp(style.min_width, style.max_width);
+        let min_width = if style.label_list { style.min_width.max(anchor_rect.width) } else { style.min_width };
+        let width = (max_text_w + style.pad_x * 2.0).clamp(min_width, style.max_width.max(min_width));
         let row_w = (width - style.pad_x * 2.0).max(32.0);
         let (mut y, mut items, mut separator_ys) = (style.pad_y, Vec::new(), Vec::new());
         for (s_idx, (section, (sec_gutter, sec_dual))) in flat.into_iter().zip(section_gutters).enumerate() {
@@ -626,21 +603,17 @@ impl<M, A> PopupStack<M, A> {
     pub fn menu_bounds(&self) -> Option<Rect> {
         let viewport = self.viewport();
         let style = self.last_style.as_ref()?;
-        let shadow = style.surface_shadow;
         let bounds = self.visible_menus().map(|(level, pane)| {
             let at = pane.placement(viewport);
-            let mut bounds = at.rect;
-            if shadow.color.0[3] > 0. { bounds = bounds.shadow_bounds(shadow.offset, shadow.blur_radius, 0.); }
-            if let Some(pointer) = self.pane_pointer(level, pane, at) { bounds = bounds.union(pointer.clip); }
-            bounds
+            PopoverSurface::new(at.rect, self.pane_pointer(level, pane, at), style).ink_bounds(style)
         }).reduce(Rect::union)?.intersect(viewport);
         let (x, y) = (bounds.x.floor(), bounds.y.floor());
         Some(Rect::new(x, y, bounds.max_x().ceil()-x, bounds.max_y().ceil()-y))
     }
 
-    fn pane_pointer(&self, level: usize, pane: &PopupModel<M, A>, at: Placement) -> Option<MenuPointer> {
+    fn pane_pointer(&self, level: usize, pane: &PopupModel<M, A>, at: Placement) -> Option<PopupPointer> {
         if level != 0 && !pane.page { return None; }
-        MenuPointer::new(at, pane.anchor_rect, self.last_style.as_ref()?)
+        menu_pointer(at, pane.anchor_rect, self.last_style.as_ref()?)
     }
 
     pub fn opener(&self) -> Option<(MountId, Option<NodeId>)> {
@@ -836,11 +809,8 @@ impl<M, A> PopupStack<M, A> {
         let world = [pos[0] + bounds.x, pos[1] + bounds.y];
         self.visible_menus().rev().find_map(|(level, pane)| {
             let at = pane.placement(viewport);
-            if MenuBody::new(at.rect, self.last_style.as_ref()?).contains(world) {
-                Some((level, pane.hit_item([world[0] - at.rect.x, world[1] - at.rect.y])))
-            } else {
-                self.pane_pointer(level, pane, at).filter(|p| p.contains(world)).map(|_| (level, None))
-            }
+            let surface = PopoverSurface::new(at.rect, self.pane_pointer(level, pane, at), self.last_style.as_ref()?);
+            surface.outline.contains(world).then(|| (level, pane.hit_item([world[0] - at.rect.x, world[1] - at.rect.y])))
         })
     }
 
@@ -1208,14 +1178,14 @@ impl<M, A> PopupStack<M, A> {
     }
 
     pub fn surface_scene<C: Copy, Th>(&self, slot: crate::PopupSlot, class: C, scale: f32, theme: &Th) -> Option<SceneTransaction>
-    where Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog<Class = C> + crate::style::TooltipCatalog<Class = C> {
+    where Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog + crate::style::TooltipCatalog {
         match slot {
             crate::PopupSlot::Menu => self.menu_scene(class, scale, theme),
-            crate::PopupSlot::Tooltip => Some(super::TooltipPopup { class, popup: self.tooltip()?, scale }.scene(theme)),
+            crate::PopupSlot::Tooltip => Some(super::TooltipPopup { class: Default::default(), popup: self.tooltip()?, scale }.scene(theme)),
         }
     }
 
-    fn menu_scene<C: Copy, Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog<Class = C>>(&self, class: C, scale: f32, theme: &Th) -> Option<SceneTransaction> {
+    fn menu_scene<C: Copy, Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog>(&self, class: C, scale: f32, theme: &Th) -> Option<SceneTransaction> {
         let bounds = self.menu_bounds()?;
         let viewport = self.viewport();
         let size = [bounds.width.ceil() as u32, bounds.height.ceil() as u32];
@@ -1224,16 +1194,13 @@ impl<M, A> PopupStack<M, A> {
             for (level, popup) in self.visible_menus() {
                 let at = popup.placement(viewport);
                 let pane = at.rect.translate(-bounds.x, -bounds.y);
-                let pointer = self.pane_pointer(level, popup, at).map(|p| MenuPointer {
-                    diamond: p.diamond.translate(-bounds.x, -bounds.y), clip: p.clip.translate(-bounds.x, -bounds.y), ..p
-                });
-                MenuBody::new(pane, style).add_input(input);
-                if let Some(p) = pointer { p.add_input(input); }
+                let outline = PopoverSurface::new(at.rect, self.pane_pointer(level, popup, at), style).outline.translated(-bounds.x, -bounds.y);
+                outline.input_rects(|rect| { input.push(rect, true, None); });
                 MenuPopup { class, popup, hovered_item: popup.highlighted, scale }.paint_pane(
-                    ctx, theme, pane, pointer, level + 1 == self.depth() && popup.keyboard_focus,
+                    ctx, theme, pane, outline.pointer, level + 1 == self.depth() && popup.keyboard_focus,
                 );
                 if popup.natural_size[1] > popup.logical_size[1] {
-                    crate::Scrollbar { class, viewport: pane, content_height: popup.natural_size[1] as f32,
+                    crate::Scrollbar { class: Default::default(), viewport: pane, content_height: popup.natural_size[1] as f32,
                         offset_y: popup.scroll_y, state: crate::Interaction::NONE }.paint(ctx, theme, crate::widget::ScrollbarPresentation::Always);
                 }
             }
@@ -1439,6 +1406,28 @@ mod tests {
     use ctk_scene::TextMeasurer;
 
     #[test]
+    fn anchored_popover_insets_edges_and_preserves_the_toward_opener_hit_after_flip() {
+        let mut style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        style.anchor_align = PlacementAlign::Center;
+        style.anchor_gap = 12.;
+        style.pointer_icon = Some("pointer");
+        let vp = Rect::new(11., 17., 260., 180.);
+        for (x, y) in [(vp.x, vp.y), (vp.max_x() - 30., vp.max_y() - 20.)] {
+            let anchor = Rect::new(x, y, 30., 20.);
+            let surface = PopoverSurface::place(anchor, Size::new(128., 72.), vp, 8., &style);
+            let body = surface.outline.rect;
+            assert!(body.x >= vp.x + 8. && body.max_x() <= vp.max_x() - 8.);
+            assert!(body.y >= vp.y + 8. && body.max_y() <= vp.max_y() - 8.);
+            let p = surface.outline.pointer.unwrap();
+            let point = [p.diamond.x + p.diamond.width * 0.5, if y == vp.y { body.y - 2. } else { body.max_y() + 2. }];
+            assert!(surface.outline.contains(point) && surface.ink_bounds(&style).contains(point));
+            assert!(!surface.outline.contains([body.x + 0.5, body.y + 0.5]));
+            let spans = |pt| { let mut covered = false; surface.outline.input_rects(|r| covered |= r.contains(pt)); covered };
+            assert!(spans(point) && !spans([body.x + 0.5, body.y + 0.5]));
+        }
+    }
+
+    #[test]
     fn menu_pointer_flips_at_the_viewport_edge_and_keeps_shadow_out_of_row_hits() {
         let viewport = Rect::new(0., 0., 300., 150.);
         let anchor = Rect::new(1., 122., 30., 20.);
@@ -1473,7 +1462,7 @@ mod tests {
         }
         assert!(stack.pane_pointer(1, pane, at).is_none());
         style.pointer_icon = None;
-        assert!(MenuPointer::new(at, anchor, &style).is_none());
+        assert!(menu_pointer(at, anchor, &style).is_none());
     }
 
     #[test]

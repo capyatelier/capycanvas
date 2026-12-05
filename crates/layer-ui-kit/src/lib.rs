@@ -14,7 +14,7 @@ pub use color_shaders::{
 pub use icons::capy_icons;
 pub use theme::{
     CAPY_ICONS, CAPY_METRICS, CapyButton, CapyCheckbox, CapyClass,
-    CapyDialog, CapyMenuButton, CapyMetrics, CapyPalette, CapySegmented, CapySeparator, CapySlider, CapySurface,
+    CapyDialog, CapyMenu, CapyMenuButton, CapyMetrics, CapyPalette, CapySegmented, CapySeparator, CapySlider, CapySurface,
     CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, DRAWER_ANIM_DURATION_NS, UI_FONT_PX,
     bounds_to_rect, color_from_glass, color_from_hex, default_platform, metric_style_tag,
     platform_tag, rect_to_bounds, selected_if,
@@ -58,7 +58,7 @@ mod tests {
     fn popup_menu_uses_native_rows_foreground_and_registered_pointer_in_both_themes() {
         let icons = crate::icons::capy_icons();
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
-            let style = theme.popup_menu_style(Some(layer_ui::MenuTarget::Button.presentation()));
+            let style = theme.popup_menu_style(CapyMenu::Context, Some(layer_ui::MenuTarget::Button.presentation()));
             assert_eq!((style.row_height, style.pad_x, style.item_pad_x, style.shortcut_gap), (32., 7., 12., 12.));
             assert_eq!(style.surface_shape, ctk_scene::ShapeKind::Circle);
             assert_eq!(style.text_color, theme.palette.view_foreground);
@@ -66,10 +66,10 @@ mod tests {
             assert_eq!(style.submenu_color.0[3], style.text_color.0[3] * 0.30);
             assert_eq!(style.icon_size, 16.);
             assert_eq!(style.shortcut_color.0[3], style.text_color.0[3] * 0.55);
-            let disabled = theme.menu_style(CapyClass, SurfaceTone::Opaque, Interaction::DISABLED);
+            let disabled = theme.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::DISABLED);
             assert_eq!(disabled.text_color.0[3], style.text_color.0[3] * 0.5);
             assert_eq!(disabled.shortcut_color.0[3], disabled.text_color.0[3] * 0.55);
-            assert!(theme.popup_menu_style(Some(layer_ui::MenuTarget::LayerRow.presentation())).pointer_icon.is_none());
+            assert!(theme.popup_menu_style(CapyMenu::Context, Some(layer_ui::MenuTarget::LayerRow.presentation())).pointer_icon.is_none());
             let svg = icons.svg(style.pointer_icon.unwrap()).unwrap().replace("currentColor", "#ffffff");
             let tree = resvg::usvg::Tree::from_str(&svg, &Default::default()).unwrap();
             let mut pixels = resvg::tiny_skia::Pixmap::new(24, 24).unwrap();
@@ -77,6 +77,19 @@ mod tests {
             let row_ink = |y| (0..24).filter(|x| pixels.pixel(*x, y).unwrap().alpha() >= 128).count();
             assert!(row_ink(1) < row_ink(6) && row_ink(6) < row_ink(11));
             assert_eq!(row_ink(1), row_ink(22));
+        }
+    }
+
+    #[test]
+    fn popup_rows_match_native_hover_pressed_and_checked_states() {
+        for theme in [CapyTheme::dark_default(), CapyTheme::light_default()] {
+            for class in [CapyMenu::Button, CapyMenu::ChoiceList] {
+                let fill = |state| theme.menu_style(class, SurfaceTone::Opaque, state).item_fill;
+                let fg = theme.palette.view_foreground;
+                for (state, alpha) in [(Interaction::SELECTED, 0.), (Interaction::HOVER, 0.10), (Interaction::PRESSED, 0.19)] {
+                    assert_eq!(fill(state), fg.with_alpha(fg.0[3] * alpha));
+                }
+            }
         }
     }
 
@@ -203,7 +216,7 @@ mod tests {
                 let surface = theme.surface_style(CapySurface::Panel, tone);
                 let btn = theme.button_style(CapyButton::Standard, tone, Interaction::NONE);
                 let accent_btn = theme.button_style(CapyButton::Accent, tone, Interaction::NONE);
-                let menu = theme.menu_style(CapyClass, tone, Interaction::NONE);
+                let menu = theme.menu_style(CapyMenu::Context, tone, Interaction::NONE);
                 let tip = theme.tooltip_style(CapyClass, tone);
                 assert!(contrast_ratio(btn.text_color, surface.tint) >= 4.5);
                 assert!(contrast_ratio(accent_btn.text_color, accent_btn.fill) >= 3.0);
@@ -249,7 +262,7 @@ mod tests {
         assert_ne!(swapped.tab_bar_style(CapyTabBar::Dock, SurfaceTone::Opaque, Interaction::SELECTED).tab_fill, dark.palette.surface);
         assert_ne!(swapped.scrollbar_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE).thumb_fill, dark.palette.secondary_text);
         assert_ne!(swapped.separator_style(CapySeparator::Border, SurfaceTone::Opaque).color, dark.palette.border);
-        assert_ne!(swapped.menu_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE).surface_fill, dark.palette.popup_surface);
+        assert_ne!(swapped.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::NONE).surface_fill, dark.palette.popup_surface);
         assert_ne!(swapped.tooltip_style(CapyClass, SurfaceTone::Opaque).surface_fill, dark.palette.popup_surface);
         assert_ne!(swapped.dialog_style(CapyDialog::Modal, SurfaceTone::Opaque, Interaction::NONE).surface_fill, dark.palette.surface);
         assert_ne!(swapped.toast_style(CapyToast::Info, SurfaceTone::Opaque).fill, dark.palette.surface);

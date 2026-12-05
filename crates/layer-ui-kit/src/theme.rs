@@ -561,6 +561,7 @@ pub enum CapyMenuButton {
     #[default]
     Standard,
     PaletteSelector,
+    ChoiceMenu,
     ChoiceField,
     VerticalChoice,
 }
@@ -637,9 +638,12 @@ impl Default for CapyTheme {
 impl CapyTheme {
     pub const FONT_FAMILIES: &'static [&'static str] = &[layer_ui::ColorArcCaption::FONT_FAMILY];
 
-    pub fn popup_menu_style(&self, presentation: Option<layer_ui::MenuPresentation>) -> MenuStyle {
-        let mut style = self.menu_style(CapyClass, SurfaceTone::Opaque, Interaction::default());
-        if presentation.is_some_and(|p| p.has_arrow) {
+    pub fn popup_menu_style(&self, class: CapyMenu, presentation: Option<layer_ui::MenuPresentation>) -> MenuStyle {
+        let mut style = self.menu_style(class, SurfaceTone::Opaque, Interaction::default());
+        if class == CapyMenu::ChoiceList {
+            style.anchor_align = ctk::PlacementAlign::Start;
+            style.anchor_gap = 6.;
+        } else if class == CapyMenu::Button || presentation.is_some_and(|p| p.has_arrow) {
             style.pointer_icon = Some("layer-menu-pointer-symbolic");
         } else {
             style.anchor_gap = 0.;
@@ -1085,7 +1089,7 @@ impl MenuButtonCatalog for CapyTheme {
             s.chevron_color = c.secondary_text.with_alpha(0.4);
         }
         match class {
-            CapyMenuButton::Standard | CapyMenuButton::ChoiceField | CapyMenuButton::VerticalChoice => {
+            CapyMenuButton::Standard | CapyMenuButton::ChoiceMenu | CapyMenuButton::ChoiceField | CapyMenuButton::VerticalChoice => {
                 if class != CapyMenuButton::Standard {
                     let base = if class == CapyMenuButton::VerticalChoice { Color::TRANSPARENT } else { c.text_input_fill };
                     s.fill = if dis { base.with_alpha(base.0[3] * 0.5) } else { self.state_tint(base, state, 0.08, 0.16) };
@@ -1095,7 +1099,7 @@ impl MenuButtonCatalog for CapyTheme {
                 s.chevron_color = s.text_color;
                 s.metrics.chevron_size = if class == CapyMenuButton::VerticalChoice { 0. } else { m.icon.md };
                 s.metrics.text_gap = m.spacing.sm;
-                if class == CapyMenuButton::ChoiceField { s.metrics = m.choice_field_metrics(); }
+                if matches!(class, CapyMenuButton::ChoiceField | CapyMenuButton::ChoiceMenu) { s.metrics = m.choice_field_metrics(); }
             }
             CapyMenuButton::PaletteSelector => {
                 s.fill = self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
@@ -1216,20 +1220,34 @@ impl SeparatorCatalog for CapyTheme {
     }
 }
 
-impl MenuCatalog for CapyTheme {
-    type Class = CapyClass;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CapyMenu { #[default] Context, Button, ChoiceList }
 
-    fn menu_style(&self, _: Self::Class, tone: SurfaceTone, state: Interaction) -> MenuStyle {
+impl CapyMenuButton {
+    pub fn popup(self) -> CapyMenu {
+        match self {
+            Self::ChoiceField | Self::VerticalChoice => CapyMenu::ChoiceList,
+            Self::ChoiceMenu | Self::Standard | Self::PaletteSelector => CapyMenu::Button,
+        }
+    }
+}
+
+impl MenuCatalog for CapyTheme {
+    type Class = CapyMenu;
+
+    fn menu_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> MenuStyle {
         let (m, c) = (&self.metrics, &self.palette);
         let mut s = self.ctk_base().menu_style(DefaultClass, tone, state);
         s.surface_fill = c.popup_surface;
         s.surface_border = self.std_border(c.popover_border);
-        s.surface_shadow = self.shadow(false);
+        s.surface_shadows = [(2., 14., 3., 0.05), (1., 5., 1., 0.09)].map(|(dy, blur_radius, spread, alpha)|
+            Some((Shadow { color: Color([0., 0., 0., alpha]), offset: [0., dy], blur_radius }, spread)));
         s.anchor_align = ctk::PlacementAlign::Center;
         s.anchor_gap = 12.0;
         s.min_width = 122.0;
         s.max_width = 360.0;
-        s.row_height = 32.0;
+        s.label_list = class == CapyMenu::ChoiceList;
+        s.row_height = if s.label_list { m.typography.body.line_height + 18. } else { 32. };
         s.pad_x = 7.0;
         s.pad_y = 7.0;
         s.separator_height = 13.0;
@@ -1249,13 +1267,8 @@ impl MenuCatalog for CapyTheme {
         s.separator_color = c.border;
         s.icon_size = m.icon.md;
         s.submenu_color = foreground.with_alpha(s.text_color.0[3] * 0.30);
-        if state.contains(Interaction::PRESSED) {
-            s.item_fill = c.text.with_alpha(0.16);
-        } else if state.contains(Interaction::HOVER) {
-            s.item_fill = c.text.with_alpha(0.08);
-        } else if state.contains(Interaction::SELECTED) {
-            s.item_fill = c.selection;
-        }
+        let mix = if state.is_disabled() { 0. } else if state.is_pressed() { 0.19 } else if state.is_hovered() { 0.10 } else { 0. };
+        s.item_fill = foreground.with_alpha(foreground.0[3] * mix);
         s
     }
 }

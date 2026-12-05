@@ -313,7 +313,7 @@ pub(crate) fn paint_labeled_context_menu_button(
     ctx.with_inventory(|paint, theme, record| layer_ui_kit::components::controls::paint_panel_menu(
         paint, theme, class, rect, icon, label, state, record,
     ));
-    if let Some(model) = model { bind_context_menu(ctx, rect, key, accessible_label, model); }
+    if let Some(model) = model { bind_context_menu(ctx, rect, key, accessible_label, class.popup(), model); }
 }
 
 pub(crate) struct PanelButtonOptions<'a> {
@@ -389,10 +389,11 @@ pub(crate) fn bind_button_target(
 }
 
 pub(crate) fn bind_context_menu(
-    ctx: &mut PanelContentContext<'_>, rect: Rect, key: u64, label: &str, model: layer_ui::ContextMenu,
+    ctx: &mut PanelContentContext<'_>, rect: Rect, key: u64, label: &str, popup: layer_ui_kit::CapyMenu, model: layer_ui::ContextMenu,
 ) {
     let node = ctx.button_node(&PanelPartKey::Menu(key)).unwrap();
-    let key = crate::popup::PanelMenuKey::new(key, ctx.panel, ctx.snapshot);
+    let mut key = crate::popup::PanelMenuKey::new(key, ctx.panel, ctx.snapshot);
+    key.popup = popup;
     let part = PanelPart::Menu { key, model: Arc::new(model), node };
     bind_button_target(ctx, rect, part, node, label, PanelButtonOptions { has_popup: true, ..Default::default() });
 }

@@ -1472,7 +1472,7 @@ mod tests {
             let mut regions = f.shared.ui.presented_hits().regions.as_ref().clone();
             regions.1 = Some(ctk_scene::NonmodalTransient {
                 generation, opener: Rect::new(20.0, 20.0, 40.0, 80.0),
-                bounds: Rect::new(62.0, 20.0, 100.0, 100.0),
+                bounds: ctk_scene::PopupOutline::rectangular(Rect::new(62.0, 20.0, 100.0, 100.0)),
             });
             f.shared.ui.publish_presented_hits(generation, regions);
         };
