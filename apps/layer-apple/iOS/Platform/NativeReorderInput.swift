@@ -18,7 +18,11 @@ private struct ReorderInputHost: UIViewRepresentable {
 
 /// Window recognizers share this marker's coordinates and control-key focus.
 final class ReorderInputView: UIView, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
-    weak var model: (any NativeReorderModel)?
+    weak var model: (any NativeReorderModel)? {
+        didSet {
+            if oldValue?.layerTouchModel !== model?.layerTouchModel { layerTouches?.detach(); layerTouches = nil }
+        }
+    }
     private weak var attached: UIWindow?
     private weak var touch: UITouch?
     private weak var phoneTouch: UITouch?
@@ -81,10 +85,7 @@ final class ReorderInputView: UIView, UIGestureRecognizerDelegate, UIPointerInte
         guard window !== attached else { return }
         detach(); attached = window
         attachPhoneContacts()
-        if let layer = model?.layerTouchModel {
-            let recognizer = layerRecognizer(layer)
-            layerTouches = recognizer; attached?.addGestureRecognizer(recognizer)
-        }
+        attachLayerTouches()
         attached?.addGestureRecognizer(pan); attached?.addGestureRecognizer(press); attached?.addGestureRecognizer(secondary)
         attachEdges(); attachBubbles()
         updateViewport()
@@ -97,7 +98,7 @@ final class ReorderInputView: UIView, UIGestureRecognizerDelegate, UIPointerInte
         cancel(detaching: true); attached?.removeGestureRecognizer(pan); attached?.removeGestureRecognizer(press)
         if let phoneContacts { phoneContacts.cancel(); attached?.removeGestureRecognizer(phoneContacts); self.phoneContacts = nil }
         attached?.removeGestureRecognizer(secondary); attached = nil
-        if let layerTouches { layerTouches.isEnabled = false; layerTouches.view?.removeGestureRecognizer(layerTouches); self.layerTouches = nil }
+        layerTouches?.detach(); layerTouches = nil
         if let bubbles { bubbles.view?.removeGestureRecognizer(bubbles); self.bubbles = nil }
         if let edge { edge.cancel(); edge.view?.removeGestureRecognizer(edge); self.edge = nil }
         if let edgePointer { edgePointer.view?.removeInteraction(edgePointer); self.edgePointer = nil }
@@ -108,16 +109,18 @@ final class ReorderInputView: UIView, UIGestureRecognizerDelegate, UIPointerInte
         if let bubbleHover { bubbleHover.view?.removeGestureRecognizer(bubbleHover); self.bubbleHover = nil }
     }
     func validate() {
-        if layerTouches == nil, let layer = model?.layerTouchModel, attached != nil {
-            let recognizer = layerRecognizer(layer)
-            layerTouches = recognizer; attached?.addGestureRecognizer(recognizer)
-        }
+        attachLayerTouches()
         updateViewport(); attachPhoneContacts(); attachEdges(); attachBubbles()
         if let workspace = model as? WorkspaceReorderInteraction {
             workspace.updatePhone()
             if !workspace.enabled { workspace.phone.cancel() }
         }
         if isFirstResponder, model?.bubbleInput?.acceptsIntensityKeys != true { releaseKeyboard() }
+    }
+    private func attachLayerTouches() {
+        guard layerTouches == nil, let layer = model?.layerTouchModel, let attached else { return }
+        let recognizer = layerRecognizer(layer)
+        layerTouches = recognizer; attached.addGestureRecognizer(recognizer)
     }
     private func attachPhoneContacts() {
         guard phoneContacts == nil, let attached, phoneInput != nil else { return }

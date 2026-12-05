@@ -16,7 +16,7 @@ final class PanelTouchRecognizer: UIGestureRecognizer {
     }
     static func attach(_ current: PanelTouchRecognizer?, to view: UIView, surface: ColorTouchSurface?, retire: @escaping () -> Void) -> PanelTouchRecognizer? {
         guard current?.shared !== surface else { return current }
-        if let current { current.finishAll(); view.removeGestureRecognizer(current); current.shared?.remove(view) }
+        current?.detach()
         guard let surface else { return nil }
         let recognizer = PanelTouchRecognizer(shared: surface, begin: { touch in
             let key = ObjectIdentifier(touch)
@@ -54,6 +54,10 @@ final class PanelTouchRecognizer: UIGestureRecognizer {
         let remaining = contacts
         contacts.removeAll()
         for contact in remaining.values { contact("cancel") }
+    }
+    func detach() {
+        finishAll()
+        if let view { shared?.remove(view); view.removeGestureRecognizer(self) }
     }
     override func reset() { finishAll(); super.reset() }
     override func canPrevent(_ other: UIGestureRecognizer) -> Bool { claimed }

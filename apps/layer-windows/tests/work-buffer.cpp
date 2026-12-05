@@ -435,6 +435,18 @@ int main() {
     }
     std::cout<<"Pointer movement: recorded short mouse travel stays inside DPI-scaled native bounds; every history sample can latch movement\n";
 
+    {
+        PanelContacts<uint64_t> panel;
+        panel.tracked.emplace(1,90);assert(!panel.pending());
+        assert(!panel.tracked.emplace(1,120).second&&panel.tracked.at(1)==90);
+        panel.tracked.emplace(2,150);assert(panel.pending());panel.claimed=true;
+        assert(!panel.release(1)&&panel.claimed&&!panel.pending());
+        panel.tracked.emplace(3,180);assert(!panel.pending());
+        assert(!panel.release(2)&&panel.claimed);
+        assert(panel.release(3)&&!panel.claimed&&panel.tracked.empty());
+        panel.tracked.emplace(1,210);assert(!panel.pending());
+        auto canceled=panel.drain();assert(canceled.at(1)==210&&panel.tracked.empty()&&!panel.claimed);
+    }
     struct CompletionCase {PointerCompletion event;bool canceled,inContact,customCancel,nativeCancel;};
     for(auto test:{
         CompletionCase{PointerCompletion::Released,false,false,false,false},

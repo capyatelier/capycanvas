@@ -1,5 +1,5 @@
 #include "pch.h"
-#include "NativeJson.h"
+#include "ColorTouch.h"
 #include "LayerRowDrag.h"
 #include "LayersView.h"
 #include "WorkspaceQuery.h"
@@ -8,11 +8,6 @@
 using namespace CapyLayers;
 using Windows::Foundation::Point;
 namespace NativeInput=Microsoft::UI::Input;
-namespace {
-bool inside(DependencyObject node,DependencyObject const& parent){
-    while(node){if(node==parent)return true;node=VisualTreeHelper::GetParent(node);}return false;
-}
-}
 struct LayerRowDrag::Impl:std::enable_shared_from_this<Impl>{
     std::weak_ptr<LayersView> view;
     std::weak_ptr<WorkspaceData> context;
@@ -23,10 +18,8 @@ struct LayerRowDrag::Impl:std::enable_shared_from_this<Impl>{
     ScrollView list{nullptr};
     std::weak_ptr<LayerRow> source;
     Input::Pointer pointer{nullptr};
-    struct TouchContact { Input::Pointer pointer; double row; Point point; std::vector<weak_ref<UIElement>> path; };
-    std::map<uint32_t,TouchContact> touches;
-    bool multitouch=false;
-    uint64_t touchTimestamp=0;
+    struct TouchContact { Input::Pointer pointer; double row; PanelTouchSample sample; std::vector<weak_ref<UIElement>> path; };
+    PanelContacts<TouchContact> touches;
     hstring touchEpoch;
     std::optional<uint32_t> rejected;
     PointerGesture recognizer;
@@ -61,61 +54,56 @@ struct LayerRowDrag::Impl:std::enable_shared_from_this<Impl>{
         for(auto const& entry:route)if(auto node=entry.get();node&&PointerGesture::Captured(node,contact.PointerId()))node.ReleasePointerCapture(contact);
         return surface.CapturePointer(contact);
     }
-    void sendTouch(uint32_t contact,hstring const& phase,TouchContact const& value){
-        auto owner=view.lock();if(!owner||!owner->data->input)return;
-        double scale=surface.XamlRoot()?surface.XamlRoot().RasterizationScale():1.;A coordinates;
-        coordinates.Append(N(value.point.X*scale));coordinates.Append(N(value.point.Y*scale));
-        owner->data->input(CapyUi::JsonUnsignedFields(to_string(O({{L"type",S(L"layer_touch")},
-            {L"phase",S(phase)},{L"position",coordinates}}).Stringify()),
-            {{"surface",reinterpret_cast<uintptr_t>(get_abi(surface))},{"id",contact},
-                {"row",uint64_t(value.row)},{"time_ns",touchTimestamp}}));
-    }
     bool cancelTouches(hstring reason=L"touch_cancel"){
-        if(touches.empty())return false;
+        if(touches.tracked.empty())return false;
         if(trace)lastCancel=O({{L"reason",S(reason)},{L"generation",N(double(generation))},
-            {L"touch_contacts",N(double(touches.size()))},{L"multitouch",B(multitouch)}});
-        auto pending=std::move(touches);touches.clear();
+            {L"touch_contacts",N(double(touches.tracked.size()))},{L"multitouch",B(touches.claimed)}});
+        bool captured=touches.claimed;auto pending=touches.drain();
         for(auto const& [contact,value]:pending){
-            sendTouch(contact,L"cancel",value);
-            if(auto owner=view.lock())owner->data->pointerCancels.Forget(contact,this);
+            if(auto owner=view.lock()){
+                value.sample.send(*owner->data,surface,contact,L"cancel",uint64_t(value.row));
+                owner->data->pointerCancels.Forget(contact,this);
+            }
         }
-        if(multitouch){multitouch=false;release();ignoreClick=true;deferClick();}
+        if(captured){release();ignoreClick=true;deferClick();}
         publish();
         return true;
     }
     bool touch(PointerRoutedEventArgs const& e,hstring const& phase){
         auto point=e.GetCurrentPoint(surface);if(point.PointerDeviceType()!=NativeInput::PointerDeviceType::Touch)return false;
-        auto contact=e.Pointer().PointerId();touchTimestamp=point.Timestamp()*1000;
-        if(point.Properties().IsCanceled()){bool handled=multitouch;cancelTouches(L"pointer_canceled");if(handled)e.Handled(true);return handled;}
+        auto contact=e.Pointer().PointerId();auto sample=PanelTouchSample::from(point);
+        if(point.Properties().IsCanceled()){
+            if(auto found=touches.tracked.find(contact);found!=touches.tracked.end())found->second.sample=sample;
+            bool handled=touches.claimed;cancelTouches(L"pointer_canceled");if(handled)e.Handled(true);return handled;}
         auto owner=view.lock();if(!owner)return false;
         if(phase==L"down"){
-            if(touches.contains(contact)){if(multitouch)e.Handled(true);return multitouch;}
+            if(touches.tracked.contains(contact)){if(touches.claimed)e.Handled(true);return touches.claimed;}
             std::shared_ptr<LayerRow> row;
             auto original=e.OriginalSource().try_as<DependencyObject>();
-            for(auto const& [element,candidate]:owner->rows)if(inside(original,candidate->root)&&!candidate->renaming){row=candidate;break;}
+            for(auto const& [element,candidate]:owner->rows)if(descendantOf(original,candidate->root)&&!candidate->renaming){row=candidate;break;}
             if(!row)return false;
-            if(touches.empty())touchEpoch=epochOf(owner->data);
-            TouchContact value{e.Pointer(),row->id,point.Position(),{}};
+            if(touches.tracked.empty())touchEpoch=epochOf(owner->data);
+            TouchContact value{e.Pointer(),row->id,sample,{}};
             for(auto node=original;node;node=VisualTreeHelper::GetParent(node)){
                 if(auto element=node.try_as<UIElement>())value.path.push_back(make_weak(element));if(node==surface)break;
             }
-            touches.emplace(contact,std::move(value));
+            touches.tracked.emplace(contact,std::move(value));
         }
-        auto found=touches.find(contact);if(found==touches.end())return false;
-        auto at=point.Position();
-        if(phase==L"move"&&at.X==found->second.point.X&&at.Y==found->second.point.Y){if(multitouch)e.Handled(true);return multitouch;}
-        found->second.point=at;sendTouch(contact,phase,found->second);
-        if(touches.size()>=2&&!multitouch){
-            if(owner->data->cancelEdge)for(auto const& contact:touches)if(!owner->data->cancelEdge(contact.first)){
+        auto found=touches.tracked.find(contact);if(found==touches.tracked.end())return false;
+        auto previous=std::exchange(found->second.sample,sample);
+        if(phase==L"move"&&sample.position.X==previous.position.X&&sample.position.Y==previous.position.Y){if(touches.claimed)e.Handled(true);return touches.claimed;}
+        sample.send(*owner->data,surface,contact,phase,uint64_t(found->second.row));
+        if(touches.pending()){
+            if(owner->data->cancelEdge)for(auto const& contact:touches.tracked)if(!owner->data->cancelEdge(contact.first)){
                 cancelTouches(L"edge_contact");e.Handled(true);return true;
             }
-            cancel(L"multiple_contacts",true);multitouch=true;ignoreClick=true;suppressContext=true;
+            cancel(L"multiple_contacts",true);touches.claimed=true;ignoreClick=true;suppressContext=true;
             releasing=true;bool captured=true;
-            for(auto const& [id,value]:touches)owner->data->pointerCancels.Forget(id,this);
-            for(auto const& [id,value]:touches)owner->data->pointerCancels.Cancel(id);
+            for(auto const& [id,value]:touches.tracked)owner->data->pointerCancels.Forget(id,this);
+            for(auto const& [id,value]:touches.tracked)owner->data->pointerCancels.Cancel(id);
             scrollInput=ScrollClaim{list.HorizontalScrollMode(),list.VerticalScrollMode()};
             list.HorizontalScrollMode(ScrollingScrollMode::Disabled);list.VerticalScrollMode(ScrollingScrollMode::Disabled);
-            for(auto const& [contactId,value]:touches){
+            for(auto const& [contactId,value]:touches.tracked){
                 owner->data->pointerCancels.Observe(contactId,this,[weak=weak_from_this()]{if(auto self=weak.lock())self->cancel(L"touch_capture_handoff");});
                 captured=capture(value.pointer,value.path)&&captured;
             }
@@ -123,10 +111,10 @@ struct LayerRowDrag::Impl:std::enable_shared_from_this<Impl>{
             if(!captured){cancelTouches(L"capture_failed");e.Handled(true);return true;}
             publish();
         }
-        bool handled=multitouch;
+        bool handled=touches.claimed;
         if(phase==L"up"){
-            owner->data->pointerCancels.Forget(contact,this);touches.erase(contact);
-            if(multitouch&&touches.empty()){multitouch=false;release();ignoreClick=true;deferClick();publish();}
+            owner->data->pointerCancels.Forget(contact,this);
+            if(touches.release(contact)){release();ignoreClick=true;deferClick();publish();}
         }
         if(handled)e.Handled(true);
         return handled;
@@ -148,7 +136,7 @@ struct LayerRowDrag::Impl:std::enable_shared_from_this<Impl>{
         return true;
     }
     void publish(){
-        auto contact=(multitouch||held||dragging||swiping||(pointer&&grip))?L"input":L"";
+        auto contact=(touches.claimed||held||dragging||swiping||(pointer&&grip))?L"input":L"";
         auto tag=surface.Tag().try_as<J>();if(!tag||str(tag,L"edge_contact")!=contact)edgeTag(surface,L"edge_contact",S(contact));
         if(!trace)return;
         auto owner=view.lock();
@@ -157,8 +145,8 @@ struct LayerRowDrag::Impl:std::enable_shared_from_this<Impl>{
             {L"source",id>=0?N(id):JsonValue::CreateNullValue()},{L"generation",N(double(generation))},
             {L"device",S(device==NativeInput::PointerDeviceType::Mouse?L"mouse":device==NativeInput::PointerDeviceType::Pen?L"pen":L"touch")},
             {L"grip",B(grip)},{L"mask",B(mask)},{L"captured",B(owns(surface))},{L"ignore_click",B(ignoreClick)},
-            {L"touch_contacts",N(double(touches.size()))},{L"multitouch",B(multitouch)},
-            {L"touch_captures",N(double(std::count_if(touches.begin(),touches.end(),[&](auto const& entry){return PointerGesture::Captured(surface,entry.first);})))},
+            {L"touch_contacts",N(double(touches.tracked.size()))},{L"multitouch",B(touches.claimed)},
+            {L"touch_captures",N(double(std::count_if(touches.tracked.begin(),touches.tracked.end(),[&](auto const& entry){return PointerGesture::Captured(surface,entry.first);})))},
             {L"pickup",B(pickup)},{L"initial_swipe",N(initialSwipe)},
             {L"source_swipe",sourceRow?N(sourceRow->swipePresenter.Offset()):JsonValue::CreateNullValue()},
             {L"source_grip_opacity",sourceRow?N(sourceRow->grip.Opacity()):JsonValue::CreateNullValue()},
@@ -245,7 +233,7 @@ struct LayerRowDrag::Impl:std::enable_shared_from_this<Impl>{
             if(trace){lastIgnoredDown=O({{L"generation",N(double(generation))},{L"pointer_id",N(e.Pointer().PointerId())},{L"reason",S(L"drop_pending")}});publish();}
             e.Handled(true);return;
         }
-        if(!touches.empty()&&touch(e,L"down"))return;
+        if(!touches.tracked.empty()&&touch(e,L"down"))return;
         auto owner=view.lock();if(owner&&owner->data->claimBubbleContact(e))return;
         if(touch(e,L"down"))return;
         if(pointer){if(pointer.PointerId()!=e.Pointer().PointerId())cancel(L"multiple_contacts");return;}
@@ -254,17 +242,17 @@ struct LayerRowDrag::Impl:std::enable_shared_from_this<Impl>{
         if(!owner||!original)return;
         auto point=e.GetCurrentPoint(surface);
         if(!PointerGesture::PrimaryContact(point))return;
-        for(auto const& [element,row]:owner->rows)if(inside(original,row->root)){
-            if(row->renaming||inside(original,row->rename)||!row->current())return;
+        for(auto const& [element,row]:owner->rows)if(descendantOf(original,row->root)){
+            if(row->renaming||descendantOf(original,row->rename)||!row->current())return;
             source=row;id=row->id;epoch=row->epoch;pointer=e.Pointer();device=point.PointerDeviceType();
             owner->data->pointerCancels.Observe(pointer.PointerId(),this,[weak=weak_from_this()]{if(auto self=weak.lock())self->cancel(L"capture_handoff");});
-            grip=inside(original,row->grip);mask=inside(original,row->mask);initialSwipe=std::max(0.,row->swipePresenter.Offset());row->swipe(initialSwipe,false);
+            grip=descendantOf(original,row->grip);mask=descendantOf(original,row->mask);initialSwipe=std::max(0.,row->swipePresenter.Offset());row->swipe(initialSwipe,false);
             pickup=initialSwipe==0&&movable(row->model());
             for(auto const& [key,other]:owner->rows)if(other!=row)other->swipe(0);
             origin=position=point.Position();initialScroll=list.VerticalOffset();windowHandle=GetAncestor(GetForegroundWindow(),GA_ROOTOWNER);
             for(auto node=original;node&&node!=surface;node=VisualTreeHelper::GetParent(node))
                 if(auto item=node.try_as<UIElement>())path.emplace_back(make_weak(item));
-            if((mask||inside(original,row->content))&&row->loadThumbnail(mask,e.KeyModifiers())){ignoreClick=true;pickup=false;e.Handled(true);}
+            if((mask||descendantOf(original,row->content))&&row->loadThumbnail(mask,e.KeyModifiers())){ignoreClick=true;pickup=false;e.Handled(true);}
             if(grip&&pickup){ignoreClick=true;if(!claim())return;}
             recognizing=true;recognizer.Begin(row->root,point,device==NativeInput::PointerDeviceType::Mouse?NativeInput::GestureSettings::None:NativeInput::GestureSettings::Hold);
             tickAt=std::chrono::steady_clock::now();timer.Start();publish();return;
@@ -431,7 +419,7 @@ struct LayerRowDrag::Impl:std::enable_shared_from_this<Impl>{
         surface.AddHandler(UIElement::PointerMovedEvent(),box_value(PointerEventHandler([weak=weak_from_this()](auto&&,auto&& e){if(auto self=weak.lock())self->motion(e);})),true);
         surface.AddHandler(UIElement::PointerReleasedEvent(),box_value(PointerEventHandler([weak=weak_from_this()](auto&&,auto&& e){if(auto self=weak.lock())self->up(e);})),true);
         surface.AddHandler(UIElement::PointerCanceledEvent(),box_value(PointerEventHandler([weak=weak_from_this()](auto&&,PointerRoutedEventArgs const& e){
-            if(auto self=weak.lock();self&&!self->releasing&&self->touches.contains(e.Pointer().PointerId()))self->cancelTouches(L"pointer_canceled");
+            if(auto self=weak.lock();self&&!self->releasing&&self->touches.tracked.contains(e.Pointer().PointerId()))self->cancelTouches(L"pointer_canceled");
             if(auto self=weak.lock();self&&!self->releasing&&!self->finishing&&self->pointer&&self->pointer.PointerId()==e.Pointer().PointerId())self->cancel(L"pointer_canceled");
         })),true);
         PointerGesture::OnLeaving(surface,[weak=weak_from_this()](PointerRoutedEventArgs const& e){
@@ -442,7 +430,7 @@ struct LayerRowDrag::Impl:std::enable_shared_from_this<Impl>{
         });
         surface.AddHandler(UIElement::PointerCaptureLostEvent(),box_value(PointerEventHandler([weak=weak_from_this()](auto&&,PointerRoutedEventArgs const& e){
             if(auto self=weak.lock();self&&!self->releasing){
-                auto contactId=e.Pointer().PointerId();bool paired=self->multitouch&&self->touches.contains(contactId);
+                auto contactId=e.Pointer().PointerId();bool paired=self->touches.claimed&&self->touches.tracked.contains(contactId);
                 if(!paired&&(self->finishing||!self->pointer||self->pointer.PointerId()!=contactId))return;
                 auto point=e.GetCurrentPoint(self->surface);bool captured=PointerGesture::Captured(self->surface,contactId);
                 if(paired){if(!captured)self->cancelTouches(L"capture_lost");self->publish();}
@@ -468,7 +456,7 @@ void LayerRowDrag::Attach(std::shared_ptr<LayerRow> const& row){
         [weak=std::weak_ptr(impl)](auto&&,auto&& e){if(auto self=weak.lock())self->down(e);})),true);
 }
 void LayerRowDrag::Refresh(){
-    if(auto owner=impl->view.lock();owner&&!impl->touches.empty()&&impl->touchEpoch!=epochOf(owner->data))impl->cancel(L"document_changed");
+    if(auto owner=impl->view.lock();owner&&!impl->touches.tracked.empty()&&impl->touchEpoch!=epochOf(owner->data))impl->cancel(L"document_changed");
     if(impl->pointer){
         if(!impl->current())impl->cancel(L"source_invalid");
         else if(impl->dragging){++impl->revision;impl->answered.reset();impl->placement=L"";impl->normalizedTarget=-1;impl->effectOwner=-1;impl->marks();impl->query();}

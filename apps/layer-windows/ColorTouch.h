@@ -1,35 +1,42 @@
 #pragma once
 #include "UiControls.h"
 #include "NativeJson.h"
-#include <map>
+#include "PointerCompletion.h"
 #include <winrt/Microsoft.UI.Input.h>
 
 namespace CapyUi {
-struct ColorTouches {
-    using Point=Windows::Foundation::Point;
-    std::map<uint32_t,Point> contacts;
-    bool claimed()const{return contacts.size()>=2;}
+struct PanelTouchSample {
+    Windows::Foundation::Point position;
+    uint64_t time;
+    void send(WorkspaceData& data,UIElement const& surface,uint32_t id,hstring const& phase,std::optional<uint64_t> row={})const{
+        if(!data.input)return;
+        double scale=surface.XamlRoot()?surface.XamlRoot().RasterizationScale():1.;
+        A at;at.Append(N(position.X*scale));at.Append(N(position.Y*scale));
+        auto packet=to_string(O({{L"type",S(row?L"layer_touch":L"color_touch")},{L"phase",S(phase)},{L"position",at}}).Stringify());
+        if(row)packet=JsonUnsignedFields(std::move(packet),{{"row",*row}});
+        data.input(JsonUnsignedFields(std::move(packet),{{"surface",reinterpret_cast<uintptr_t>(get_abi(surface))},{"id",id},{"time_ns",time}}));
+    }
+    static PanelTouchSample from(Microsoft::UI::Input::PointerPoint const& point){return {point.Position(),point.Timestamp()*1000};}
+};
+struct ColorTouches:PanelContacts<PanelTouchSample> {
     bool forward(WorkspaceData& data,UIElement const& surface,Microsoft::UI::Input::PointerPoint const& point,hstring phase,bool inside){
         if(point.PointerDeviceType()!=Microsoft::UI::Input::PointerDeviceType::Touch)return false;
         auto id=point.PointerId();
         if(point.Properties().IsCanceled())phase=L"cancel";
-        if(phase==L"down"){if(!inside||contacts.contains(id))return claimed();contacts[id]=point.Position();}
-        auto found=contacts.find(id);if(found==contacts.end())return false;
-        found->second=point.Position();
-        send(data,surface,id,phase,found->second,point.Timestamp()*1000);
-        bool result=claimed();
-        if(phase==L"up"||phase==L"cancel")contacts.erase(found);
-        return result;
+        auto sample=PanelTouchSample::from(point);
+        if(phase==L"down"&&(!inside||!tracked.emplace(id,sample).second))return claimed;
+        auto found=tracked.find(id);if(found==tracked.end())return false;
+        found->second=sample;sample.send(data,surface,id,phase);
+        if(pending())claimed=true;
+        bool owned=claimed;
+        if(phase==L"up"||phase==L"cancel")release(id);
+        return owned;
+    }
+    void cancel(WorkspaceData& data,UIElement const& surface,uint32_t id){
+        if(auto found=tracked.find(id);found!=tracked.end()){auto sample=found->second;release(id);sample.send(data,surface,id,L"cancel");}
     }
     void cancel(WorkspaceData& data,UIElement const& surface){
-        for(auto const& [id,at]:std::exchange(contacts,{}))send(data,surface,id,L"cancel",at,0);
-    }
-    static void send(WorkspaceData& data,UIElement const& surface,uint32_t id,hstring const& phase,Point at,uint64_t time){
-        if(!data.input)return;
-        double scale=surface.XamlRoot()?surface.XamlRoot().RasterizationScale():1.;
-        A position;position.Append(N(at.X*scale));position.Append(N(at.Y*scale));
-        data.input(JsonUnsignedFields(to_string(O({{L"type",S(L"color_touch")},{L"phase",S(phase)},{L"position",position}}).Stringify()),
-            {{"surface",reinterpret_cast<uintptr_t>(get_abi(surface))},{"id",id},{"time_ns",time}}));
+        for(auto const& [id,sample]:drain())sample.send(data,surface,id,L"cancel");
     }
 };
 }

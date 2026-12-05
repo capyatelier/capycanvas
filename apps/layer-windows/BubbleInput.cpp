@@ -244,7 +244,7 @@ void WorkspaceBubbles::Impl::up(PointerRoutedEventArgs const& e,bool cancelled){
     releasing=true;inputRoot.ReleasePointerCapture(e.Pointer());releasing=false;contactSurface();wake();
 }
 bool WorkspaceBubbles::Impl::cancel(bool abandon){
-    bool had=contact||candidate||menuOwner.Active()||!colorTouches.contacts.empty(),redraw=had;dismiss();auto c=std::exchange(contact,{});auto source=std::exchange(candidate,{});
+    bool had=contact||candidate||menuOwner.Active()||!colorTouches.tracked.empty(),redraw=had;dismiss();auto c=std::exchange(contact,{});auto source=std::exchange(candidate,{});
     if(source)data->pointerCancels.Forget(source->pointer.PointerId(),this);
     for(auto const& [id,record]:records){had|=record->pressed;redraw|=record->pressed||record->hovered&&record->hovered.ValueType()!=JsonValueType::Null;record->pressed=false;record->hovered=nullptr;}
     hovering=false;

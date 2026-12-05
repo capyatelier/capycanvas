@@ -220,7 +220,7 @@ struct View:std::enable_shared_from_this<View>{
     }
     void cancel(){if(wheelCapture)wheelCapture->Cancel();if(touchCapture)touchCapture->Cancel();}
     bool joinsTouches(Microsoft::UI::Input::PointerPoint const& p)const{
-        return p.PointerDeviceType()==Microsoft::UI::Input::PointerDeviceType::Touch&&!touches.contacts.empty();
+        return p.PointerDeviceType()==Microsoft::UI::Input::PointerDeviceType::Touch&&!touches.tracked.empty();
     }
     bool historyArea(Point at)const{
         if(side<1)return false;
@@ -233,13 +233,13 @@ struct View:std::enable_shared_from_this<View>{
     void touch(PointerRoutedEventArgs const& e,hstring phase){
         auto p=e.GetCurrentPoint(stage);auto id=p.PointerId();
         if(p.PointerDeviceType()!=Microsoft::UI::Input::PointerDeviceType::Touch)return;
-        if(phase==L"down"&&!touches.contacts.contains(id)){
+        if(phase==L"down"&&!touches.tracked.contains(id)){
             if(!historyArea(p.Position()))return;
             bool held=PointerGesture::Captured(root,id)||PointerGesture::Captured(arcTrack,id);
             if(!touchCapture->Begin(e,!held))return;
         }
-        bool claimed=touches.claimed();
-        if(touches.forward(*data,stage,p,phase,phase==L"down"&&historyArea(p.Position()))){
+        bool claimed=touches.claimed;
+        if(touches.forward(*data,stage,p,phase,phase==L"down")){
             if(!claimed){wheelCapture->HandOff();if(arcCapture)arcCapture->HandOff();}
             e.Handled(true);
         }
@@ -284,9 +284,7 @@ struct View:std::enable_shared_from_this<View>{
         }});
         touchCapture=captureControl(data,root,[weak](uint32_t id,bool cancel,PointerRoutedEventArgs const* event){if(auto self=weak.lock()){
             if(event)self->touch(*event,cancel?L"cancel":L"up");
-            else if(auto found=self->touches.contacts.find(id);found!=self->touches.contacts.end()){
-                ColorTouches::send(*self->data,self->stage,id,L"cancel",found->second,0);self->touches.contacts.erase(found);
-            }
+            else self->touches.cancel(*self->data,self->stage,id);
         }},PointerCaptureLoss::CompleteLift);
         root.PointerPressed([weak](auto&&,PointerRoutedEventArgs const& e){if(auto self=weak.lock()){
             auto p=e.GetCurrentPoint(self->wheel);
@@ -307,7 +305,7 @@ struct View:std::enable_shared_from_this<View>{
                 auto middle=array(self->intensityArc->at(.5),L"point");at={float(middle.GetNumberAt(0)),float(middle.GetNumberAt(1))};
             }else if(!self->historyArea(at))return;
             e.Handled(true);
-            if(!self->wheelCapture->Active()&&(!self->arcCapture||!self->arcCapture->Active())&&self->touches.contacts.empty())self->showMenu(self->stage,O({{L"kind",S(L"color_wheel")}}),at);
+            if(!self->wheelCapture->Active()&&(!self->arcCapture||!self->arcCapture->Active())&&self->touches.tracked.empty())self->showMenu(self->stage,O({{L"kind",S(L"color_wheel")}}),at);
         }});
         root.ContextCanceled([weak](auto&&,auto&&){if(auto self=weak.lock())self->menuOwner.Cancel();});
         root.Loaded([weak](auto&&,auto&&){if(auto self=weak.lock()){

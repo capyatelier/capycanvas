@@ -357,6 +357,17 @@ private final class NativeRotation: UIRotationGestureRecognizer {
         try require(store.workspace.input.phone.pointerDown && store.workspace.input.phone.active,
             "The next phone-bar contact begins normally")
         observer.touchesEnded([contact], with: event)
+        let firstLayer = LayerRowInteraction(), nextLayer = LayerRowInteraction()
+        input.model = firstLayer; input.validate()
+        guard let firstOwner = window.gestureRecognizers?.first(where: { $0 is PanelTouchRecognizer }) else {
+            throw HostFailure(message: "The mounted Layers view needs a contact owner")
+        }
+        input.model = nextLayer; input.validate()
+        try require(firstOwner.view == nil && window.gestureRecognizers?.filter { $0 is PanelTouchRecognizer }.count == 1,
+            "Rebinding a marker to a different Layers view retires its old contact owner")
+        input.model = store.workspace.input; input.validate()
+        try require(window.gestureRecognizers?.contains { $0 is PanelTouchRecognizer } == false,
+            "Rebinding to the workspace retires the Layers owner")
         passed("PASS: UIKit raw phone contact rejects a native cover and retains ordinary physical tap completion")
     }
 

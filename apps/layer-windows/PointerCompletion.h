@@ -7,6 +7,16 @@
 #include <utility>
 
 namespace CapyUi {
+template<class Contact> struct PanelContacts {
+    std::map<uint32_t,Contact> tracked;
+    bool claimed=false;
+    bool pending()const{return !claimed&&tracked.size()>=2;}
+    bool release(uint32_t id){
+        if(!tracked.erase(id)||!tracked.empty())return false;
+        return std::exchange(claimed,false);
+    }
+    auto drain(){claimed=false;return std::exchange(tracked,{});}
+};
 class PointerCancelRegistry {
     std::map<uint32_t,std::map<void const*,std::function<void()>>> owners;
 public:
