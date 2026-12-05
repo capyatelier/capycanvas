@@ -10,7 +10,7 @@ pub(crate) struct BucketedExtent {
 impl BucketedExtent {
     pub(crate) fn from_logical(logical: [u32; 2], scale: f64) -> Self {
         let clamped_logical = [logical[0].max(1), logical[1].max(1)];
-        let physical = ctk_scene::OutputScale::new(scale).physical_extent(clamped_logical);
+        let physical = ctk::OutputScale::new(scale).physical_extent(clamped_logical);
         let swapchain = [bucket_dim(physical[0]), bucket_dim(physical[1])];
         Self {
             logical: clamped_logical,
@@ -84,7 +84,7 @@ mod tests {
         for (factor, physical) in [(1.25, [125, 625]), (1.5, [150, 750]), (1.75, [175, 875])] {
             let extent = BucketedExtent::from_logical([100, 500], factor);
             assert_eq!(extent.physical, physical);
-            assert_eq!(ctk_scene::OutputScale::new(factor).logical_extent(physical), [100, 500]);
+            assert_eq!(ctk::OutputScale::new(factor).logical_extent(physical), [100, 500]);
         }
         assert_eq!(BucketedExtent::from_logical([5, 5], 1.3).physical, [7, 7]);
     }

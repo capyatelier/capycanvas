@@ -783,6 +783,7 @@ version = "1.1.0"
 dependencies = [
  "accesskit",
  "ctk-scene",
+ "display-geometry",
  "parley",
  "proc-macro2",
 ]
@@ -899,6 +900,10 @@ dependencies = [
  "bitflags 2.13.1",
  "objc2",
 ]
+
+[[package]]
+name = "display-geometry"
+version = "1.1.0"
 
 [[package]]
 name = "displaydoc"
@@ -2209,7 +2214,7 @@ version = "1.1.0"
 dependencies = [
  "ash",
  "crc32fast",
- "ctk-scene",
+ "display-geometry",
  "futures-channel",
  "futures-util",
  "image-webp",

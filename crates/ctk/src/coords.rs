@@ -1,6 +1,6 @@
 use std::marker::PhantomData;
 
-pub use ctk_scene::OutputScale;
+pub use display_geometry::OutputScale;
 use ctk_scene::Rect;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

@@ -1,0 +1,7 @@
+[package]
+name = "display-geometry"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Logical and physical display geometry shared by canvas hosts and CTK"

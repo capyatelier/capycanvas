@@ -12,7 +12,7 @@ test-support = []
 bake = ["dep:webpkit"]
 
 [dependencies]
-ctk-scene = { path = "../ctk-scene" }
+display-geometry = { path = "../display-geometry" }
 layer-core = { path = "../layer-core" }
 layer-color = { path = "../layer-color" }
 layer-render = { path = "../layer-render" }
