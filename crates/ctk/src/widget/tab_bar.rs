@@ -330,7 +330,6 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
 
         struct PreparedTab<T> {
             idx: usize,
-            base_r: Rect,
             draw_r: Rect,
             hit_r: Rect,
             hit: T,
@@ -366,7 +365,7 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
                     active_paint_r = Some(clamped);
                 }
             }
-            prepared.push(PreparedTab { idx, base_r, draw_r, hit_r, hit, dragged });
+            prepared.push(PreparedTab { idx, draw_r, hit_r, hit, dragged });
             x += w;
         }
 
@@ -489,86 +488,80 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
                 }
             };
 
-            let mut active_entry: Option<PreparedTab<T>> = None;
-            ctx.with_clip(tabs_clip_r, Radii::ZERO, |ctx| {
-                for entry in prepared {
-                    let item = &self.items[entry.idx];
-                    if item.active {
-                        active_entry = Some(entry);
-                        continue;
-                    }
-                    let state = ctx.interaction_for(&entry.hit, None)
-                        .with(Interaction::SELECTED, item.active);
-                    let style = theme.tab_bar_style(self.class, ctx.tone, state);
-                    let tab_fill = ctx.transition_fill(style.tab_fill, style.transition);
-                    if tab_fill.0[3] > 0.0 || style.focus_ring.is_some() {
-                        let r_top = top_radius.min(entry.draw_r.width * 0.5).min(self.rect.height);
-                        let flush_left = entry.idx == 0 && entry.draw_r.x <= self.rect.x + 0.5;
-                        let r_tl = if flush_left { self.radii.0[0].min(entry.draw_r.width * 0.5) } else { r_top };
-                        let bl = f32::from(item.hover_bottom[0]).max(0.0);
-                        let br = f32::from(item.hover_bottom[1]).max(0.0);
-                        ctx.declare(entry.draw_r)
-                            .radii(Radii::new(r_tl, r_top, br, bl))
-                            .shape(ShapeKind::Squircle)
-                            .fill(tab_fill)
-                            .focus_ring(style.focus_ring)
-                            .finish();
-                        if tab_fill.0[3] > 0.0 {
-                            if item.hover_bottom[0] < 0 {
-                                let r = f32::from(-item.hover_bottom[0]);
-                                ConcaveFillet {
-                                    rect: Rect::new(entry.draw_r.x - r, entry.draw_r.max_y() - r, r, r),
-                                    radii: Radii::new(r, 0.0, 0.0, 0.0),
-                                    fill: tab_fill,
+            let active = prepared.iter().find(|entry| self.items[entry.idx].active);
+            let exposed = match active.filter(|entry| entry.dragged) {
+                Some(entry) => {
+                    let left = entry.draw_r.x.clamp(tabs_clip_r.x, tabs_clip_r.max_x());
+                    let right = entry.draw_r.max_x().clamp(left, tabs_clip_r.max_x());
+                    [Rect::new(tabs_clip_r.x, tabs_clip_r.y, left - tabs_clip_r.x, tabs_clip_r.height),
+                     Rect::new(right, tabs_clip_r.y, tabs_clip_r.max_x() - right, tabs_clip_r.height)]
+                }
+                None => [tabs_clip_r, Rect::ZERO],
+            };
+            for visible in exposed.into_iter().filter(|rect| !rect.is_empty()) {
+                ctx.with_clip(visible, Radii::ZERO, |ctx| {
+                    for entry in &prepared {
+                        let item = &self.items[entry.idx];
+                        let foot = item.hover_bottom.map(|radius| f32::from(radius).abs());
+                        if item.active || entry.draw_r.expand(foot[0].max(foot[1])).intersect(visible).is_empty() {
+                            continue;
+                        }
+                        let state = ctx.interaction_for(&entry.hit, None)
+                            .with(Interaction::SELECTED, false);
+                        let style = theme.tab_bar_style(self.class, ctx.tone, state);
+                        let tab_fill = ctx.transition_fill(style.tab_fill, style.transition);
+                        if tab_fill.0[3] > 0.0 || style.focus_ring.is_some() {
+                            let r_top = top_radius.min(entry.draw_r.width * 0.5).min(self.rect.height);
+                            let flush_left = entry.idx == 0 && entry.draw_r.x <= self.rect.x + 0.5;
+                            let r_tl = if flush_left { self.radii.0[0].min(entry.draw_r.width * 0.5) } else { r_top };
+                            let bl = f32::from(item.hover_bottom[0]).max(0.0);
+                            let br = f32::from(item.hover_bottom[1]).max(0.0);
+                            ctx.declare(entry.draw_r)
+                                .radii(Radii::new(r_tl, r_top, br, bl))
+                                .shape(ShapeKind::Squircle)
+                                .fill(tab_fill)
+                                .focus_ring(style.focus_ring)
+                                .finish();
+                            if tab_fill.0[3] > 0.0 {
+                                if item.hover_bottom[0] < 0 {
+                                    let r = f32::from(-item.hover_bottom[0]);
+                                    ConcaveFillet {
+                                        rect: Rect::new(entry.draw_r.x - r, entry.draw_r.max_y() - r, r, r),
+                                        radii: Radii::new(r, 0.0, 0.0, 0.0),
+                                        fill: tab_fill,
+                                    }
+                                    .draw(ctx);
                                 }
-                                .draw(ctx);
-                            }
-                            if item.hover_bottom[1] < 0 {
-                                let r = f32::from(-item.hover_bottom[1]);
-                                ConcaveFillet {
-                                    rect: Rect::new(entry.draw_r.max_x(), entry.draw_r.max_y() - r, r, r),
-                                    radii: Radii::new(0.0, r, 0.0, 0.0),
-                                    fill: tab_fill,
+                                if item.hover_bottom[1] < 0 {
+                                    let r = f32::from(-item.hover_bottom[1]);
+                                    ConcaveFillet {
+                                        rect: Rect::new(entry.draw_r.max_x(), entry.draw_r.max_y() - r, r, r),
+                                        radii: Radii::new(0.0, r, 0.0, 0.0),
+                                        fill: tab_fill,
+                                    }
+                                    .draw(ctx);
                                 }
-                                .draw(ctx);
                             }
                         }
+                        paint_content(ctx, item, entry.draw_r, &style, state);
                     }
-                    paint_content(ctx, item, entry.draw_r, &style, state);
-                    if !entry.hit_r.is_empty() {
-                        ctx.hit_cursor(entry.hit_r, tab_cursor, entry.hit);
-                    }
-                }
-
-                if let Some(entry) = active_entry.as_ref().filter(|e| !e.dragged) {
-                    let item = &self.items[entry.idx];
-                    let state = ctx.interaction_for(&entry.hit, None)
-                        .with(Interaction::SELECTED, item.active);
-                    let style = theme.tab_bar_style(self.class, ctx.tone, state);
-                    if let Some(ring) = style.focus_ring {
-                        let r_top = top_radius.min(entry.draw_r.width * 0.5).min(self.rect.height);
-                        ctx.declare(entry.draw_r)
-                            .radii(Radii::new(r_top, r_top, 0.0, 0.0))
-                            .shape(ShapeKind::Squircle)
-                            .focus_ring(Some(ring))
-                            .finish();
-                    }
-                    paint_content(ctx, item, entry.draw_r, &style, state);
-                }
-            });
-
-            if let Some(entry) = active_entry {
+                });
+            }
+            if let Some(entry) = active {
                 let item = &self.items[entry.idx];
-                if entry.dragged {
-                    let state = ctx.interaction_for(&entry.hit, None)
-                        .with(Interaction::SELECTED, item.active);
-                    let style = theme.tab_bar_style(self.class, ctx.tone, state);
+                let state = ctx.interaction_for(&entry.hit, None).with(Interaction::SELECTED, true);
+                let style = theme.tab_bar_style(self.class, ctx.tone, state);
+                ctx.with_clip(tabs_clip_r, Radii::ZERO, |ctx| {
+                    if !entry.dragged && let Some(ring) = style.focus_ring {
+                        let radius = top_radius.min(entry.draw_r.width * 0.5).min(self.rect.height);
+                        ctx.declare(entry.draw_r).radii(Radii::new(radius, radius, 0., 0.))
+                            .shape(ShapeKind::Squircle).focus_ring(Some(ring)).finish();
+                    }
                     paint_content(ctx, item, entry.draw_r, &style, state);
-                }
-                let hit_r = if entry.dragged { entry.base_r.intersect(self.rect) } else { entry.hit_r };
-                if !hit_r.is_empty() {
-                    ctx.hit_cursor(hit_r, tab_cursor, entry.hit);
-                }
+                });
+            }
+            for entry in prepared {
+                if !entry.hit_r.is_empty() { ctx.hit_cursor(entry.hit_r, tab_cursor, entry.hit); }
             }
 
             self.grip_icon.paint(ctx, grip, self.grip_color.unwrap_or(base.grip_dot_color), false);
@@ -838,6 +831,35 @@ mod tests {
         let empty_strip = [grip_r.x - 1.0, pt[1]];
         assert_eq!(assembly.hits.hit_test(empty_strip).map(|(_, t, _)| *t), Some(98));
         assert_eq!(assembly.hits.cursor_at(empty_strip, &[]), Some(CursorIcon::Grab));
+    }
+
+    #[test]
+    fn sliding_neighbour_paints_only_outside_the_held_tab() {
+        let items = [("Properties", 200., None), ("Layers", 76., Some((60., 76.)))]
+            .map(|(label, natural_w, dragged_x_w)| DockTabItem {
+                natural_w, label, icon: "layers-symbolic", icon_size: 16., active: dragged_x_w.is_some(),
+                show_icon: true, show_name: true, hover_bottom: [0; 2], preview_dx: 0., dragged_x_w,
+            });
+        let theme = DefaultTheme::dark();
+        let mut builder = SubtreeBuilder::<u32, u32>::new([300., 36.], 1., false, crate::InteractionSnapshot::empty());
+        let strip = Rect::new(0., 0., 300., 36.);
+        let allocation = DockTabBar {
+            class: DefaultTabBarClass::Dock, rect: strip, radii: Radii::uniform(18.),
+            top_radius: 18., foot_radius: TAB_FOOT_RADIUS, grip_size: [20., 24.],
+            grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
+            grip_color: None, glass_mode: None, dragging: true, scroll_offset: 0., items: &items,
+        }.paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, 98, 99);
+        let xf = ctk_scene::TransformTree::new();
+        let visible = |label: &str, x| builder.list.commands.iter().any(|cmd| {
+            let ctk_scene::DrawCmd::TextRun(run) = cmd else { return false };
+            if run.text.as_ref() != label { return false; }
+            let clip = run.clip.and_then(|id| builder.clips.resolved(id, &xf)).map_or(strip, |c| c.0);
+            run.rect.intersect(clip).contains([x, 18.])
+        });
+        assert!(visible("Properties", 45.) && visible("Properties", 145.));
+        assert!(!visible("Properties", 110.), "neighbour label bleeds through the held tab");
+        assert!(visible("Layers", 110.));
+        assert_eq!(allocation.visible_tab(1).unwrap().x, 200., "reordering keeps its original slots");
     }
 
     #[test]
