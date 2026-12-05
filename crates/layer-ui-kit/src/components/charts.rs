@@ -2499,9 +2499,10 @@ mod tests {
             let mut last_button = Rect::default();
             let mut text_bounds = Vec::new();
             let cmds = paint_with(|ctx, theme| {
-                last_button = paint_stats_panel(ctx, theme, rect, stats, &loc, accesskit::NodeId(1), |kind, bounds, label| match (kind, label) {
-                    (ElementKind::TextRun, Some(value)) => text_bounds.push((bounds, value.to_owned())),
-                    _ => {},
+                last_button = paint_stats_panel(ctx, theme, rect, stats, &loc, accesskit::NodeId(1), |kind, bounds, label| {
+                    if let (ElementKind::TextRun, Some(value)) = (kind, label) {
+                        text_bounds.push((bounds, value.to_owned()));
+                    }
                 });
             });
             assert_eq!(last_button.max_y(),

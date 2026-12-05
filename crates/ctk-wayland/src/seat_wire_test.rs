@@ -35,7 +35,7 @@ impl SeatServer {
             bytes.push(0);
             let mut args = vec![index as u32 + 1, bytes.len() as u32];
             bytes.resize(bytes.len().next_multiple_of(4), 0);
-            args.extend(bytes.chunks_exact(4).map(|word| u32::from_ne_bytes(word.try_into().unwrap())));
+            args.extend(bytes.as_chunks::<4>().0.iter().copied().map(u32::from_ne_bytes));
             args.push(VERSIONS[index]);
             self.event(self.registry, wl_registry::EVT_GLOBAL_OPCODE, &args);
         }
@@ -49,7 +49,7 @@ impl SeatServer {
         let opcode = word as u16;
         let mut bytes = vec![0; (word >> 16) as usize - 8];
         self.socket.read_exact(&mut bytes).unwrap();
-        let args: Vec<_> = bytes.chunks_exact(4).map(|word| u32::from_ne_bytes(word.try_into().unwrap())).collect();
+        let args: Vec<_> = bytes.as_chunks::<4>().0.iter().copied().map(u32::from_ne_bytes).collect();
         if object == 1 {
             match opcode {
                 wl_display::REQ_GET_REGISTRY_OPCODE => { self.registry = args[0]; self.announce_globals(); }
