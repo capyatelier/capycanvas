@@ -33,7 +33,7 @@ const TEA_K: f32 = 1.0;
 const MAX_COARSE_U: f32 = 64.0;
 const FLAG_ANY_U: u32 = 0u;
 const FLAG_MOVING: u32 = 1u;
-const STATS_TOTAL_WORDS: u32 = 4u;
+const STATS_HEADER_WORDS: u32 = 4u;
 const OUTSIDE_SENTINEL: f32 = 1e20;
 const DISPATCH_VECS: u32 = 1024u;
 
@@ -633,6 +633,9 @@ fn donor_extrema(at: vec2<i32>) -> Extrema {
 }
 
 fn open_donor_extrema(pos: vec2<f32>, anchor: vec2<i32>) -> Extrema {
+    if any(anchor < vec2<i32>(0)) || any(anchor >= cparams.doc_cells) {
+        return Extrema(vec4<f32>(0.0), vec4<f32>(0.0));
+    }
     let last = max(cparams.doc_cells - vec2<i32>(1), vec2<i32>(0));
     let i0 = vec2<i32>(floor(clamp(pos, vec2<f32>(0.0), vec2<f32>(last))));
     let open_box = box_is_open(i0);
@@ -641,6 +644,7 @@ fn open_donor_extrema(pos: vec2<f32>, anchor: vec2<i32>) -> Extrema {
     let hi = min(lo + vec2<i32>(1), last);
     let mask = quad_mask(lo, hi, anchor);
     let anchor_at = lookup_fine(anchor);
+    if !anchor_at.inside { return Extrema(vec4<f32>(0.0), vec4<f32>(0.0)); }
     let v = textureLoad(state_in, anchor_at.at, 0);
     var bounds = Extrema(v, v);
     for (var i = 0u; i < 4u; i += 1u) {
@@ -663,7 +667,7 @@ fn limited_transport(current: vec4<f32>, original: vec4<f32>, forward: vec4<f32>
 
 @compute @workgroup_size(64, 1)
 fn coarse_zero_stats(@builtin(local_invocation_index) lane: u32) {
-    for (var i = lane; i < STATS_TOTAL_WORDS; i += 64u) {
+    for (var i = lane; i < arrayLength(&stats_rw); i += 64u) {
         atomicStore(&stats_rw[i], 0u);
     }
     let stride = arrayLength(&tile_flags) >> 2u;
@@ -895,51 +899,101 @@ fn coarse_div(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(u_out, out_at, vec4<f32>(div, weight, 0.0, 0.0));
 }
 
-@compute @workgroup_size(8, 8)
-fn coarse_jacobi(@builtin(global_invocation_id) id: vec3<u32>) {
-    if stats_ro[FLAG_ANY_U] == 0u { return; }
-    let cs = coarse_slots[id.z];
-    let local = vec2<i32>(id.xy);
-    let c = cs.tile * COARSE_TILE + local;
-    let out_at = coarse_origin(cs.slot) + local;
-    if any(c >= cparams.doc_coarse) {
-        textureStore(q_out, out_at, vec4<f32>(0.0));
-        return;
-    }
-    let dl = textureLoad(u_aux_in, out_at, 0).xy;
-    let nb = (load_q(c + vec2<i32>(1, 0)) + load_q(c + vec2<i32>(-1, 0)))
-        + (load_q(c + vec2<i32>(0, 1)) + load_q(c + vec2<i32>(0, -1)));
-    let q = (nb - dl.x) * dl.y;
-    textureStore(q_out, out_at, vec4<f32>(q, 0.0, 0.0, 0.0));
+var<workgroup> pressure_mid: array<f32, 100>;
+var<workgroup> pressure_active: u32;
+
+fn pressure_neighbours(c: vec2<i32>) -> f32 {
+    return (load_q(c + vec2<i32>(1, 0)) + load_q(c - vec2<i32>(1, 0)))
+        + (load_q(c + vec2<i32>(0, 1)) + load_q(c - vec2<i32>(0, 1)));
+}
+
+fn first_pressure(c: vec2<i32>) -> f32 {
+    let cc = clamp(c, vec2<i32>(0), cparams.doc_coarse - 1);
+    let l = lookup_coarse(cc);
+    if !l.inside { return 0.0; }
+    let dl = textureLoad(u_aux_in, l.at, 0).xy;
+    return (pressure_neighbours(cc) - dl.x) * dl.y;
 }
 
 @compute @workgroup_size(8, 8)
-fn coarse_project(@builtin(global_invocation_id) id: vec3<u32>) {
+fn coarse_jacobi(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32) {
+    if lane == 0u { pressure_active = stats_ro[FLAG_ANY_U]; }
+    if workgroupUniformLoad(&pressure_active) == 0u { return; }
     let cs = coarse_slots[id.z];
     let local = vec2<i32>(id.xy);
     let c = cs.tile * COARSE_TILE + local;
     let out_at = coarse_origin(cs.slot) + local;
-    if any(c >= cparams.doc_coarse) {
-        textureStore(u_out, out_at, vec4<f32>(0.0));
-        textureStore(q_aux_out, out_at, vec4<f32>(0.0));
-        return;
+    let base = c - vec2<i32>(lid.xy);
+    let k = (lid.y + 1u) * 10u + lid.x + 1u;
+    let dl = textureLoad(u_aux_in, out_at, 0).xy;
+    if all(c < cparams.doc_coarse) {
+        pressure_mid[k] = (pressure_neighbours(c) - dl.x) * dl.y;
+    } else {
+        pressure_mid[k] = first_pressure(c);
     }
-    let u0 = textureLoad(u_in, out_at, 0).xy;
-    if atomicLoad(&stats_rw[FLAG_ANY_U]) == 0u {
-        textureStore(u_out, out_at, vec4<f32>(u0, 0.0, 0.0));
-        textureStore(q_aux_out, out_at, vec4<f32>(0.0));
-        return;
+    if lane < 32u {
+        let edge = i32(lane % 8u);
+        var offset = vec2<i32>(edge, -1);
+        switch lane / 8u {
+            case 1u: { offset = vec2<i32>(edge, 8); }
+            case 2u: { offset = vec2<i32>(-1, edge); }
+            case 3u: { offset = vec2<i32>(8, edge); }
+            default: {}
+        }
+        pressure_mid[(offset.y + 1) * 10 + offset.x + 1] = first_pressure(base + offset);
     }
-    let m = textureLoad(meta_in, out_at, 0);
-    let gx = 0.5 * (load_q(c + vec2<i32>(1, 0)) - load_q(c + vec2<i32>(-1, 0)));
-    let gy = 0.5 * (load_q(c + vec2<i32>(0, 1)) - load_q(c + vec2<i32>(0, -1)));
-    let u = clamp_u((u0 - vec2<f32>(gx, gy)) * m.y);
-    let e = dot(u, u) * m.x;
-    if max(abs(u.x), abs(u.y)) > 1e-4 {
-        atomicMax(&stats_rw[FLAG_MOVING], 1u);
+    workgroupBarrier();
+    let nb = (pressure_mid[k + 1u] + pressure_mid[k - 1u]) + (pressure_mid[k + 10u] + pressure_mid[k - 10u]);
+    textureStore(q_out, out_at, vec4<f32>(select(0.0, (nb - dl.x) * dl.y, all(c < cparams.doc_coarse)), 0., 0., 0.));
+}
+
+var<workgroup> projected_motion: atomic<u32>;
+
+@compute @workgroup_size(8, 8)
+fn coarse_project(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    if lane == 0u { atomicStore(&projected_motion, 0u); }
+    workgroupBarrier();
+    let cs = coarse_slots[id.z];
+    let local = vec2<i32>(id.xy);
+    let c = cs.tile * COARSE_TILE + local;
+    let out_at = coarse_origin(cs.slot) + local;
+    var u = vec2<f32>(0.0);
+    var energy = 0.0;
+    if all(c < cparams.doc_coarse) {
+        u = textureLoad(u_in, out_at, 0).xy;
+        if atomicLoad(&stats_rw[FLAG_ANY_U]) != 0u {
+            let m = textureLoad(meta_in, out_at, 0);
+            let gx = 0.5 * (load_q(c + vec2<i32>(1, 0)) - load_q(c - vec2<i32>(1, 0)));
+            let gy = 0.5 * (load_q(c + vec2<i32>(0, 1)) - load_q(c - vec2<i32>(0, 1)));
+            u = clamp_u((u - vec2<f32>(gx, gy)) * m.y);
+            energy = dot(u, u) * m.x;
+            let speed = max(abs(u.x), abs(u.y));
+            if speed > 1e-4 { atomicOr(&projected_motion, select(1u, 3u, speed > 0.25 * D_MIN)); }
+        }
     }
     textureStore(u_out, out_at, vec4<f32>(u, 0.0, 0.0));
-    textureStore(q_aux_out, out_at, vec4<f32>(e, 0.0, 0.0, 0.0));
+    textureStore(q_aux_out, out_at, vec4<f32>(energy, 0.0, 0.0, 0.0));
+    workgroupBarrier();
+    let motion = atomicLoad(&projected_motion);
+    if motion == 0u { return; }
+    if lane == 0u { atomicMax(&stats_rw[FLAG_MOVING], 1u); }
+    if motion < 2u { return; }
+    let block = c - (local % 8);
+    let first = (block - 1) * COARSE_F + 1;
+    let end = (block + 8) * COARSE_F + 3;
+    let apron = i32(MAX_COARSE_U) + 2;
+    let lo = max(first - apron, vec2<i32>(0)) / SLOT;
+    let hi = min((end + apron) / SLOT, cparams.fine_grid - 1);
+    let size = hi - lo + 1;
+    if i32(lane) < size.x * size.y {
+        let tile = lo + vec2<i32>(i32(lane) % size.x, i32(lane) / size.x);
+        let entry = fine_grid[tile.y * cparams.fine_grid.x + tile.x];
+        if entry != 0u {
+            let core = all(tile * SLOT <= end) && all((tile + 1) * SLOT > first);
+            atomicOr(&stats_rw[STATS_HEADER_WORDS + entry - 1u], select(2u, 3u, core));
+        }
+    }
 }
 
 @compute @workgroup_size(8, 8)
@@ -958,10 +1012,14 @@ fn coarse_tea_grad(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(u_out, out_at, vec4<f32>(clamp_u(vec2<f32>(gx, gy)), 0.0, 0.0));
 }
 
+fn carry_core(slot: u32) -> bool { return (stats_ro[STATS_HEADER_WORDS + slot] & 1u) != 0u; }
+fn carry_apron(slot: u32) -> bool { return stats_ro[STATS_HEADER_WORDS + slot] != 0u; }
+
 @compute @workgroup_size(8, 8)
 fn carry_prep(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
     if stats_ro[FLAG_MOVING] == 0u { return; }
     let index = dispatched(gid.z);
+    if !carry_apron(index) { return; }
     let local = vec2<i32>(id.xy);
     let at = fine_padded(index) + local;
     let cat = carry_padded(index) + local;
@@ -998,6 +1056,7 @@ fn carry_prep(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
 fn carry_mf_b1(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
     if stats_ro[FLAG_MOVING] == 0u { return; }
     let index = dispatched(gid.z);
+    if !carry_apron(index) { return; }
     let local = vec2<i32>(id.xy);
     let cat = carry_padded(index) + local;
     let g = fine_slots[index].tile * SLOT + local;
@@ -1038,12 +1097,13 @@ fn carry_mf_b1(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_
 fn carry_disp(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
     if stats_ro[FLAG_MOVING] == 0u { return; }
     let index = dispatched(gid.z);
+    if !carry_apron(index) { return; }
     let local = vec2<i32>(id.xy);
     let cat = carry_padded(index) + local;
     let g = fine_slots[index].tile * SLOT + local;
     let doc_max = max(cparams.doc_cells - vec2<i32>(1), vec2<i32>(0));
     var total = vec4<f32>(0.0);
-    if all(g < cparams.doc_cells) && fine_admitted(g) {
+    if carry_core(index) && all(g < cparams.doc_cells) && fine_admitted(g) {
         let b1_mf = textureLoad(f16_b_in, cat, 0).xy;
         var mf_c = b1_mf.y;
         var m_d = 0.0;
@@ -1089,6 +1149,7 @@ fn carry_disp(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
 fn carry_fwd_fast(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
     if stats_ro[FLAG_MOVING] == 0u || cparams.selected != 0u { return; }
     let index = dispatched(gid.z);
+    if !carry_apron(index) { return; }
     if !is_fast_tile(index) { return; }
     let local = vec2<i32>(id.xy);
     let at = fine_padded(index) + local;
@@ -1126,6 +1187,7 @@ fn carry_fwd_fast(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgro
 fn carry_fwd_hw(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
     if stats_ro[FLAG_MOVING] == 0u { return; }
     let index = dispatched(gid.z);
+    if !carry_apron(index) { return; }
     if cparams.selected == 0u && is_fast_tile(index) { return; }
     let local = vec2<i32>(id.xy);
     let g = fine_slots[index].tile * SLOT + local;
@@ -1169,6 +1231,7 @@ fn carry_fwd_hw(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup
 fn carry_mc_fast(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
     if stats_ro[FLAG_MOVING] == 0u || cparams.selected != 0u { return; }
     let index = dispatched(gid.z);
+    if !carry_core(index) { return; }
     if !is_fast_tile(index) { return; }
     let local = vec2<i32>(id.xy);
     let at = fine_padded(index) + local;
@@ -1197,6 +1260,7 @@ fn carry_mc_fast(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgrou
 fn carry_mc_hw(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
     if stats_ro[FLAG_MOVING] == 0u { return; }
     let index = dispatched(gid.z);
+    if !carry_core(index) { return; }
     if cparams.selected == 0u && is_fast_tile(index) { return; }
     let local = vec2<i32>(id.xy);
     let g = fine_slots[index].tile * SLOT + local;
@@ -1230,8 +1294,8 @@ fn carry_sum_tiles(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocat
     let moving_tick = stats_ro[FLAG_MOVING] != 0u;
     var sb = vec3<f32>(0.0);
     var sa = vec3<f32>(0.0);
-    if moving_tick {
-        let index = dispatched(gid.z);
+    let index = dispatched(gid.z);
+    if moving_tick && carry_core(index) {
         let base = fine_padded(index);
         let bx = i32((lane & 7u) * 8u);
         let by = i32((lane >> 3u) * 8u);
@@ -1344,7 +1408,7 @@ fn carry_apply_full(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workg
     var new_s = old_s;
     var pops = old_pops;
     var dep = old_dep;
-    if moving_tick {
+    if moving_tick && carry_core(index) {
         let mc = bitcast<vec4<f32>>(textureLoad(flux_a_in, at, 0));
         if mc.x >= 0.0 {
             new_s = max(mc * tile_sums_ro[0], vec4<f32>(0.0));

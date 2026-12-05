@@ -795,7 +795,7 @@ impl WetLayer {
         + (ATLAS_SLOTS * SLOT_CELLS * SLOT_CELLS * 4) as u64
         + (PAPER_WIDTH * SLOT_CELLS * 4) as u64 + (ATLAS_SLOTS * RING) as u64 * 32
         + ATLAS_SLOTS as u64 * (ACTIVITY_BYTES * (1 + SAMPLES as u64) + SLOT_BYTES as u64 + TILE_FLAGS_BYTES)
-        + coarse::TILE_SUMS_ROW_BYTES;
+        + coarse::FINE_WORK_ROW_BYTES;
     fn carry_f16_bytes(rows: u32) -> u64 {
         let (_, w, h) = carry_f16_layout(rows * ATLAS_SLOTS);
         u64::from(w) * u64::from(h) * 8 * 3
@@ -827,8 +827,9 @@ impl WetLayer {
         let next = rows.min(self.max_rows);
         if next <= self.atlas.rows { return coarse_growth; }
         let dispatch = self.resident.bytes() + self.growing.list.bytes() + self.inject_list.bytes();
-        let row_bytes = (self.bytes() - Self::carry_f16_bytes(self.atlas.rows) - self.coarse.non_tile_sums_bytes() - FINE_FIXED_BYTES - dispatch) / u64::from(self.atlas.rows);
-        row_bytes * u64::from(next) + Self::carry_f16_bytes(next) + Self::dispatch_bytes(next).saturating_sub(dispatch) + coarse_growth
+        let row_bytes = (self.bytes() - Self::carry_f16_bytes(self.atlas.rows) - self.coarse.fixed_and_coarse_bytes() - FINE_FIXED_BYTES - dispatch) / u64::from(self.atlas.rows);
+        row_bytes * u64::from(next) + Self::carry_f16_bytes(next) + Self::dispatch_bytes(next).saturating_sub(dispatch)
+            + coarse::STATE_FLAGS_BYTES + coarse_growth
     }
     fn slot_buffer(device: &PipelineDevice, capacity: u32) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor slots"), size: u64::from(capacity) * SLOT_BYTES as u64,
@@ -981,7 +982,7 @@ impl WetLayer {
         self.growing.resize(&self.device, capacity);
         self.inject_list.reserve(&self.device, "Watercolor inject", capacity as usize);
         self.groups.clear();
-        self.coarse.ensure_tile_sums(&self.device, capacity);
+        self.coarse.grow_fine_buffers(&self.device, encoder, capacity);
         self.coarse.mark_dirty();
         self.topology_changed = true;
         Some(())

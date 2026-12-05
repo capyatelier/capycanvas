@@ -2771,6 +2771,30 @@ fn cpu_unsliced_coarse_step(
 }
 
 #[test]
+fn distant_tiles_keep_their_fields_when_another_part_of_the_wash_moves() {
+    let h = Harness::new(true);
+    let tiles: Vec<_> = (0..8).map(|x| [x, 0]).collect();
+    let far = [7, 0];
+    let mut layer = h.layer_in(&tiles, [8 * 256, 256]);
+    for &tile in &tiles {
+        h.set_tile(&layer, tile, |[x, _]| prewet(1.6, if x % 16 < 8 { 0.8 } else { 0.2 }));
+    }
+    let fields = |layer: &WetLayer, tile| (0..4).map(|i| h.tile_field(layer, i, tile)).collect::<Vec<_>>();
+    let stationary = fields(&layer, far);
+    let moving = fields(&layer, tiles[0]);
+    let stale = 3.0_f32.to_le_bytes().repeat((4 * SLOT_CELLS * SLOT_CELLS) as usize);
+    h.r.queue.write_texture(slot_copy(layer.flux_textures()[0], layer.slot(far).unwrap()),
+        &stale, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16 * SLOT_CELLS), rows_per_image: None }, SLOT_EXTENT);
+    layer.push_coarse_forces(&[CoarseForce::from_velocity([32., 32.], 12., [0.06, 0.], 4.)]);
+    h.run_with_uploads(|encoder, uploads| layer.step_coarse(encoder, uploads).unwrap());
+    let peak = |t| read_coarse_rgba(&h, t, &layer, [0, 0]).into_iter().map(|v| v[0].abs().max(v[1].abs())).fold(0.0_f32, f32::max);
+    let (velocity, energy_gradient) = (peak(layer.coarse.u_texture()), peak(layer.coarse.u_aux_texture()));
+    assert!(velocity > 0.025 && energy_gradient < 0.0125, "velocity {velocity}, energy gradient {energy_gradient}");
+    assert!(fields(&layer, tiles[0]) != moving);
+    assert!(fields(&layer, far) == stationary);
+}
+
+#[test]
 fn coarse_fields_and_carry_match_unsliced_f5_reference_across_tile_corner() {
     let h = Harness::new(true);
     let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
@@ -5760,4 +5784,74 @@ fn a_ten_pixel_tip_feeds_the_middle_of_a_fast_sample_interval() {
     });
     let state = h.tile_rgba(&layer, 0, [0, 0]);
     assert!(state[31 * 64 + 28][1] > 0.001, "tip pigment must reach halfway between samples");
+}
+
+#[test]
+fn absent_donor_anchor_does_not_sample_the_atlas_origin() {
+    let h = Harness::new(true);
+    let shader = format!("{}\n{}", include_str!("coarse.wgsl"), r#"
+@group(0) @binding(99) var<storage, read_write> probe: array<vec4<f32>, 4>;
+@compute @workgroup_size(1) fn main() {
+    let bounds = open_donor_extrema(vec2<f32>(63.75, 20.0), vec2<i32>(64, 20));
+    probe[0] = bounds.lo;
+    probe[1] = bounds.hi;
+    let valid = open_donor_extrema(vec2<f32>(63.25, 20.0), vec2<i32>(63, 20));
+    probe[2] = valid.lo;
+    probe[3] = valid.hi;
+}"#);
+    let module = h.r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None, source: wgpu::ShaderSource::Wgsl(shader.into()),
+    });
+    let pipeline = h.r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None, layout: None, module: &module, entry_point: Some("main"),
+        compilation_options: Default::default(), cache: None,
+    });
+    let params = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None, usage: wgpu::BufferUsages::UNIFORM,
+        contents: &[128u32, 64, 26, 13, 2, 1, 2, 1, 0, 0, 0, 1, 0, 0, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>(),
+    });
+    let grid = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None, usage: wgpu::BufferUsages::STORAGE, contents: &[1u32, 0].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>(),
+    });
+    let texture = |format| h.r.device.create_texture(&wgpu::TextureDescriptor {
+        label: None, size: wgpu::Extent3d { width: 66, height: 66, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+    });
+    let state = texture(wgpu::TextureFormat::Rgba32Float);
+    let link = texture(wgpu::TextureFormat::R32Uint);
+    let mut cells = vec![[0.5f32, 1., 2., 3.]; 66 * 66];
+    cells[0] = [9., 8., 7., 6.];
+    h.r.queue.write_texture(state.as_image_copy(), &cells.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(66 * 16), rows_per_image: Some(66) }, state.size());
+    let output = h.r.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: 64, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+    });
+    let read = h.r.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: 64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+    });
+    let state_view = state.create_view(&Default::default());
+    let link_view = link.create_view(&Default::default());
+    let bind = h.r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None, layout: &pipeline.get_bind_group_layout(0), entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: grid.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&state_view) },
+            wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(&link_view) },
+            wgpu::BindGroupEntry { binding: 99, resource: output.as_entire_binding() },
+        ],
+    });
+    let mut encoder = h.r.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &read, 0, 64);
+    h.r.queue.submit([encoder.finish()]);
+    let bytes = h.mapped(&read);
+    let values: Vec<[f32; 4]> = bytes.as_chunks::<16>().0.iter().map(|b| std::array::from_fn(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))).collect();
+    assert_eq!(values[2..], [[0.5, 1., 2., 3.]; 2]);
+    assert_eq!(values[..2], [[0.; 4]; 2], "absent anchor inherited unrelated atlas texel");
 }

@@ -18,11 +18,11 @@ const MAX_FORCES: usize = 256;
 const FORCE_STRIDE: u64 = 32;
 const FORCES_BYTES: u64 = MAX_FORCES as u64 * FORCE_STRIDE;
 const COARSE_SLOT_BYTES: u64 = 16;
-pub(crate) const TILE_SUMS_ROW_BYTES: u64 = (super::ATLAS_SLOTS * 32) as u64;
+pub(crate) const FINE_WORK_ROW_BYTES: u64 = (super::ATLAS_SLOTS * 36) as u64;
 const SAMPLES_PER_TICK: f32 = 4.0;
 const FORCE_BETA: f32 = 0.7;
 const FORCE_DRAG: f32 = 0.5;
-const JACOBI_ITERS: usize = 12;
+const JACOBI_PAIRS: usize = 6;
 
 pub(crate) const COARSE_ROW_BYTES: u64 =
     (COARSE_SLOTS * COARSE_TILE * COARSE_TILE) as u64 * (16 + 16 * 2 + 4 * 2)
@@ -162,7 +162,7 @@ impl CBinding {
     }
 }
 
-const COARSE_ENTRIES: [(&str, &[CBinding]); 23] = [
+const COARSE_ENTRIES: [(&str, &[CBinding]); CoarseEntry::CarryReduceAct as usize + 1] = [
     ("coarse_zero_stats", &[CBinding::CParams, CBinding::StatsRw, CBinding::TileFlags]),
     (
         "coarse_restrict",
@@ -243,6 +243,7 @@ const COARSE_ENTRIES: [(&str, &[CBinding]); 23] = [
             CBinding::CParams,
             CBinding::CoarseSlots,
             CBinding::CoarseGrid,
+            CBinding::FineGrid,
             CBinding::StatsRw,
             CBinding::MetaIn,
             CBinding::UIn,
@@ -566,12 +567,7 @@ impl CoarseState {
             coarse_grid_dim,
             fine_grid: Self::grid_buffer(device, "Watercolor fine grid", fine_grid_dim[0] * fine_grid_dim[1]),
             fine_grid_dim,
-            carry_stats: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Watercolor carry stats"),
-                size: CARRY_STATS_BYTES,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
+            carry_stats: Self::new_stats(device, fine_capacity),
             carry_scales: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Watercolor carry scales"),
                 size: CARRY_SCALES_BYTES,
@@ -617,6 +613,13 @@ impl CoarseState {
         })
     }
 
+    fn new_stats(device: &PipelineDevice, capacity: u32) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Watercolor carry activity"), size: CARRY_STATS_BYTES + u64::from(capacity) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        })
+    }
+
     fn tile_sums_buffer(device: &PipelineDevice, fine_capacity: u32) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Watercolor carry tile sums"),
@@ -626,24 +629,27 @@ impl CoarseState {
         })
     }
 
-    pub(crate) fn ensure_tile_sums(&mut self, device: &PipelineDevice, fine_capacity: u32) {
+    pub(crate) fn grow_fine_buffers(&mut self, device: &PipelineDevice, encoder: &mut CommandEncoder, fine_capacity: u32) {
         let need = u64::from(fine_capacity.max(1)) * 32;
         if need > self.tile_sums.size() {
             self.tile_sums = Self::tile_sums_buffer(device, fine_capacity);
+            let stats = Self::new_stats(device, fine_capacity);
+            encoder.copy_buffer_to_buffer(&self.carry_stats, 0, &stats, 0, CARRY_STATS_BYTES);
+            self.carry_stats = stats;
             self.groups.clear();
         }
     }
 
     pub(crate) fn bytes(&self) -> u64 {
-        self.non_tile_sums_bytes() + self.tile_sums.size()
+        self.fixed_and_coarse_bytes() + self.tile_sums.size() + self.carry_stats.size() - CARRY_STATS_BYTES
     }
 
-    pub(crate) fn non_tile_sums_bytes(&self) -> u64 {
+    pub(crate) fn fixed_and_coarse_bytes(&self) -> u64 {
         self.atlas.planes().iter().map(|p| crate::texture_bytes(&p.texture)).sum::<u64>()
             + self.slots_buf.size()
             + self.coarse_grid.size()
             + self.fine_grid.size()
-            + self.carry_stats.size()
+            + CARRY_STATS_BYTES
             + self.carry_scales.size()
             + self.cparams.size()
             + self.forces.size()
@@ -840,8 +846,8 @@ impl CoarseState {
         self.last_cparams = Some(cparam_words);
         self.cparams_receipt = Some(encoder.submission());
         let init_stats = [u32::from(moving), u32::from(moving), 0u32, 0u32];
-        uploads.write_mapped(encoder, &self.carry_stats, 0, CARRY_STATS_BYTES, |mapped| {
-            crate::vector::fill_words(mapped, 0, init_stats.into_iter());
+        uploads.write_mapped(encoder, &self.carry_stats, 0, self.carry_stats.size(), |mapped| {
+            crate::vector::fill_words(mapped, 0, init_stats.into_iter().chain(std::iter::repeat_n(3, (mapped.len() - 16) / 4)));
         })?;
         let spare_p = 1 - fine_parity;
         let cur = &fields[fine_parity];
@@ -984,8 +990,8 @@ impl CoarseState {
         })?;
         self.last_cparams = Some(cparam_words);
         let init_stats = [1u32, 1u32, 0u32, 0u32];
-        uploads.write_mapped(encoder, &self.carry_stats, 0, CARRY_STATS_BYTES, |mapped| {
-            crate::vector::fill_words(mapped, 0, init_stats.into_iter());
+        uploads.write_mapped(encoder, &self.carry_stats, 0, self.carry_stats.size(), |mapped| {
+            crate::vector::fill_words(mapped, 0, init_stats.into_iter().chain(std::iter::repeat_n(3, (mapped.len() - 16) / 4)));
         })?;
         let cur = &fields[fine_parity];
         let up = self.u_parity;
@@ -1539,7 +1545,7 @@ impl CoarseState {
                 ],
             )
         });
-        for iter in 0..JACOBI_ITERS {
+        for iter in 0..JACOBI_PAIRS {
             run(encoder, CoarseEntry::Jacobi, if iter % 2 == 0 { &jac0 } else { &jac1 }, [2, 2, coarse_count]);
         }
 
@@ -1552,6 +1558,7 @@ impl CoarseState {
                     s.cparams.as_entire_binding(),
                     s.slots_buf.as_entire_binding(),
                     s.coarse_grid.as_entire_binding(),
+                    s.fine_grid.as_entire_binding(),
                     s.carry_stats.as_entire_binding(),
                     s.atlas.meta.resource(),
                     s.atlas.u[up].resource(),

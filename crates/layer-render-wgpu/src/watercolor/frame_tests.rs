@@ -1640,7 +1640,7 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
         u64::from(w) * u64::from(h) * 24
     };
     let extra: Vec<[u32; 2]> = (1..=32u32).map(|x| [x, 0]).collect();
-    assert_eq!(wet.layer.growth_bytes(&extra), 2 * super::WetLayer::ROW_BYTES + carry_bytes(2));
+    assert_eq!(wet.layer.growth_bytes(&extra), 2 * super::WetLayer::ROW_BYTES + carry_bytes(2) + super::coarse::STATE_FLAGS_BYTES);
     let many_lo = vec![[0, 0]; super::DISPATCH_SLOTS];
     let many_hi = vec![[0, 0]; super::DISPATCH_SLOTS + 1];
     let chunk_jump = super::WetLayer::atlas_bytes(single, &many_hi) - super::WetLayer::atlas_bytes(single, &many_lo);
