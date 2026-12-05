@@ -407,6 +407,16 @@ These fail on `main` independently of your change. Don't chase them unless they
 are your task, keep their assertions, deadlines and bounds, and remove an entry
 when you fix it. A commit names an unmodified build that reproduces the failure.
 
+- NVIDIA RTX PRO 6000 Blackwell Max-Q (`0e049b338`):
+  `accepted_photo_keeps_raw_lod_for_sparse_watercolor_and_transform_reopen`
+  exceeds its limit of 16 source-page updates when reopening Transform. Main
+  first stops at the accepted-texture identity check. Recording the preceding
+  checks lets the original count run and shows 95–99 updates. The unchanged
+  test at `df6507015` reaches the cap directly and reports 42 updates.
+- GTK (`0e049b338`): `native_toolbar_strength_preview_input` finds more Pencil
+  settings than its expected list, including Roundness and color jitter.
+- GTK (`0e049b338`): `native_tool_controls_compact` measures a 36 px brush
+  size row for G Pen in the Tool panel. Its expected height is 26 px.
 - Metal, M2 Pro Mac mini (`17a4da321`): `dehaze_constant_area_means_keep_exact_airlight_coordinate_ties` reads `0.24999997` against `0.25`.
 - Metal, M2 Pro Mac mini (`17a4da321`): `painterly_blends_high_contrast_hdr_without_a_variance_ceiling` reports an HDR scale mismatch at pixel `8272`.
 - Intel Iris Xe D3D12 (`8f7a9c77`): `saved_artwork_render_contracts` drifts beyond 0.0002 on `domain_warp/F32`.
