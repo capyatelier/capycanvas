@@ -781,10 +781,8 @@ pub struct CapyCtkApp {
 
 impl CapyCtkApp {
     pub fn new(non_canvas_focus: Arc<AtomicBool>, owner: OwnerSender, chrome: Arc<CapyChrome>) -> Self {
-        let mut host = WorkspaceHost::new();
-        host.set_canvas_cursor_hint(CursorIcon::Hidden);
         Self {
-            host,
+            host: WorkspaceHost::new(),
             non_canvas_focus,
             status_subscription: None,
             status_visible: false,

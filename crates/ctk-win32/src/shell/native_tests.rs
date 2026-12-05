@@ -1,6 +1,21 @@
 use super::*;
 use ctk_runtime::state::SurfaceConfigure;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, CWPSTRUCT, GetCursor, GetWindowThreadProcessId,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_NULL};
+
+unsafe extern "system" fn observe_cursor(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let msg = unsafe { &*(l.0 as *const CWPSTRUCT) };
+        if msg.message == WM_NULL && msg.wParam.0 == CURSOR_QUERY {
+            OBSERVED_CURSOR.store(unsafe { GetCursor() }.0 as usize, Ordering::SeqCst);
+        }
+    }
+    unsafe { CallNextHookEx(None, code, w, l) }
+}
+const CURSOR_QUERY: usize = 0x4354_4b43;
+static OBSERVED_CURSOR: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 struct NativeWindow {
     ready: ShellReady<Win32EmbeddedSurface>,
     shared: Arc<RuntimeCore>,
@@ -39,7 +54,16 @@ impl NativeWindow {
     fn extent(&self) -> [u32; 2] {
         SurfaceConfigure::from_layout(&self.shared.shell.layout.load(), 1, false, 0).physical_extent()
     }
-
+    fn cursor(&self) -> HCURSOR {
+        let owner = unsafe { GetWindowThreadProcessId(self.hwnd(), None) };
+        let hook = unsafe { SetWindowsHookExW(WH_CALLWNDPROC, Some(observe_cursor), None, owner) }.unwrap();
+        OBSERVED_CURSOR.store(usize::MAX, Ordering::SeqCst);
+        self.message(WM_NULL, CURSOR_QUERY, 0);
+        unsafe { UnhookWindowsHookEx(hook) }.unwrap();
+        let handle = OBSERVED_CURSOR.load(Ordering::SeqCst);
+        assert_ne!(handle, usize::MAX, "owning Win32 thread did not observe the native cursor");
+        HCURSOR(handle as _)
+    }
 }
 
 impl Drop for NativeWindow {
@@ -71,4 +95,18 @@ fn native_maximize_restore_and_dpi_publish_the_actual_client_allocation() {
         assert_eq!(window.shared.shell.layout.load().scale, dpi as f64 / 96.);
         assert_eq!(window.extent(), [(client.right - client.left) as u32, (client.bottom - client.top) as u32]);
     }
+}
+
+#[test]
+fn captured_client_reentry_applies_the_current_native_cursor_without_setcursor() {
+    let window = NativeWindow::new("ctk.test.native-cursor-source");
+    window.message(WM_SETCURSOR, window.hwnd().0 as usize, HTCLIENT as isize);
+    window.command(ShellCmd::SetCursor(CursorIcon::Hidden));
+    assert!(window.cursor().is_invalid());
+    window.message(WM_LBUTTONDOWN, 1, 20 | (20 << 16));
+    window.message(WM_MOUSELEAVE, 0, 0);
+    window.command(ShellCmd::SetCursor(CursorIcon::Text));
+    window.message(WM_MOUSEMOVE, 1, 30 | (30 << 16));
+    assert_eq!(window.cursor(), unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap());
+    window.message(WM_LBUTTONUP, 0, 30 | (30 << 16));
 }

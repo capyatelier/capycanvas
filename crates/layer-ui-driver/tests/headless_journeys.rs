@@ -97,6 +97,8 @@ fn canvas_hover_outline_yields_to_chrome_and_touch_then_returns() {
         assert!(shows(b,true) && shows(a,false), "canvas reentry, pen={pen}");
         headless.inject(HeadlessEvent::Touch { slot: 2, phase: InputPhase::Down, position_logical: a });
         if !shows(b,false) { failures.push((pen,"touch")); }
+        assert!(wait_until(Duration::from_secs(3), || app.applied_cursor() == ctk_scene::CursorIcon::Default),
+            "no canvas marker on nonpainting touch, but shell applied {:?}", app.applied_cursor());
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         app.owner.send(layer_ui_owner::OwnerMsg::LocalWork(Box::new(move || {
@@ -109,6 +111,7 @@ fn canvas_hover_outline_yields_to_chrome_and_touch_then_returns() {
         headless.sync_shell();
         resume_tx.send(()).unwrap();
         assert!(shows(a,true), "missing reentered outline after touch, pen={pen}");
+        assert!(wait_until(Duration::from_secs(3), || app.applied_cursor() == ctk_scene::CursorIcon::Hidden));
         assert!(shows(b,false), "prior outline survives reentry after touch, pen={pen}");
     }
     headless.pointer_move(b);

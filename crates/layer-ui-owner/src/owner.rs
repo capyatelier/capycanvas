@@ -542,6 +542,7 @@ struct OwnerRuntime {
     snapshot: UiSnapshot,
     cursor: CanvasCursor,
     cursor_dirty: bool,
+    canvas_marker_visible: bool,
     configured_geometry: bool,
     geometry_epoch: u64,
     size: SurfaceSize,
@@ -1340,6 +1341,7 @@ impl OwnerRuntime {
 
     fn publish_snapshot(&mut self, mut change: UiChange, source: SnapshotSource) {
         let force_notify_ui = matches!(source, SnapshotSource::Action);
+        if force_notify_ui { self.update_cursor(); }
         if change.regions & layer_ui::regions::HOST != 0 {
             match service_fullscreen_requests(&mut self.session, self.shell.as_ref()) {
                 Ok(regions) => {
@@ -1467,7 +1469,8 @@ impl OwnerRuntime {
             Some(layer_ui::NavigationMode::ZoomOut) => ctk_scene::CursorIcon::ZoomOut,
             Some(layer_ui::NavigationMode::Rotate) => ctk_scene::CursorIcon::Crosshair,
             None if self.session.state().fill_gesture.as_ref().is_some_and(|g| g.resize_cursor) => ctk_scene::CursorIcon::EwResize,
-            None => ctk_scene::CursorIcon::Hidden,
+            None if self.canvas_marker_visible => ctk_scene::CursorIcon::Hidden,
+            None => ctk_scene::CursorIcon::Default,
         };
         if self.last_canvas_cursor != next_cursor {
             self.last_canvas_cursor = next_cursor;
@@ -2116,6 +2119,7 @@ impl OwnerRuntime {
     fn update_cursor(&mut self) {
         self.cursor_dirty = false;
         self.session.update_canvas_cursor(&mut self.cursor);
+        self.canvas_marker_visible = !self.cursor.segments.is_empty();
         self.session.append_layer_overlay(&mut self.cursor.segments);
         let picker = self.session.color_picker_overlay();
         let renderer = self.session.renderer_mut();
@@ -2813,6 +2817,7 @@ impl OwnerRuntime {
             snapshot: initial_snapshot,
             cursor: CanvasCursor::default(),
             cursor_dirty: false,
+            canvas_marker_visible: false,
             configured_geometry: false,
             geometry_epoch: 0,
             size: SurfaceSize::Logical(init.initial_logical),
@@ -2827,7 +2832,7 @@ impl OwnerRuntime {
             pinch_anchor: None,
             action_seq: 0,
             last_camera_moving: false,
-            last_canvas_cursor: ctk_scene::CursorIcon::Hidden,
+            last_canvas_cursor: ctk_scene::CursorIcon::Default,
             env_dark_override: dark_theme_override_from_env(),
             deferred_ui_snapshot: false,
             last_ui_notify_slot: 0,

@@ -916,6 +916,11 @@ impl ShellState {
         }
     }
 
+    fn mouse_client_input(&mut self) {
+        self.pointer_in_client = true;
+        if self.applied_cursor != Some(self.desired_cursor) { self.apply_cursor(); }
+    }
+
     fn refresh_modifiers(&mut self) -> KeyModifiers {
         let mods = current_modifiers();
         self.cached_modifiers = mods;
@@ -1303,10 +1308,12 @@ impl ShellState {
         }
         match kind {
             PT_PEN => {
+                self.applied_cursor = None;
                 self.handle_pen_pointer(msg, pointer_id);
                 true
             }
             PT_TOUCH => {
+                self.applied_cursor = None;
                 self.handle_touch_pointer(msg, pointer_id);
                 true
             }
@@ -1548,7 +1555,7 @@ impl ShellState {
         let now = qpc_now_ns();
         let scale = self.scale.max(0.5) as f32;
         let modifiers = self.cached_modifiers;
-        self.pointer_in_client = true;
+        self.mouse_client_input();
         if self.route_popup_hover(pos_logical) { return; }
         self.route_input(RouterInput::PointerMove {
             position_logical: pos_logical,
@@ -1559,6 +1566,7 @@ impl ShellState {
     }
 
     fn handle_mouse_button(&mut self, button: MouseButton, pressed: bool, lparam: LPARAM) {
+        self.mouse_client_input();
         let pos_logical = self.client_point_logical(signed_lo_word(lparam), signed_hi_word(lparam));
         let now = qpc_now_ns();
         let scale = self.scale.max(0.5) as f32;
@@ -1914,6 +1922,7 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(1);
                 }
                 state.pointer_in_client = false;
+                state.applied_cursor = None;
             }
         }
         WM_MOUSEMOVE => {
@@ -1926,6 +1935,7 @@ unsafe extern "system" fn wnd_proc(
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.tracking_mouse_leave = false;
                 state.pointer_in_client = false;
+                state.applied_cursor = None;
                 state.route_input(RouterInput::PointerLeave {
                     time_ns: qpc_now_ns(),
                 });
