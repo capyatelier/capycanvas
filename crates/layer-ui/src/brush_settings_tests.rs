@@ -394,7 +394,7 @@ fn the_tool_panel_shows_key_settings_and_brush_settings_turns_others_on_for_that
     s.dispatch(UiAction::SelectBrush { id: spray }).unwrap();
     let ring = tool_settings::ring_defaults(spray, s.engine.configured_brush(), &s.state.tool_settings);
     let key = s.state.tool_settings.iter().map(|setting| setting.id)
-        .filter(|id| ["size", "flow", "strength", "smoothing_strength"].contains(id) || ring.contains(id)).collect::<Vec<_>>();
+        .filter(|id| ["size", "flow", "strength", "watercolor_strength", "smoothing_strength"].contains(id) || ring.contains(id)).collect::<Vec<_>>();
     assert!(key.contains(&"size") && key.len() < s.state.tool_settings.len());
     assert_eq!(panel(&s), key);
 
@@ -1063,7 +1063,8 @@ fn style_only_setting(id: &str) -> bool {
             | "scatter_cell_size"
             | "swirl_size"
             | "watercolor_tip"
-            | "watercolor_character"
+            | "watercolor_character_scale"
+            | "watercolor_capacity"
             | "water_load"
     )
 }
@@ -1150,6 +1151,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                 .unwrap_or_else(|e| panic!("{preset:?} {id} edit to {target} failed: {e}"));
 
             let style_row = style_only_setting(id)
+                || (id == "watercolor_strength" && setup.execution == layer_core::BrushExecution::Watercolor)
                 || (id == "grain_depth" && setup.contact.is_some())
                 || (id == "distortion" && setup.deform.mode == layer_core::LiquifyMode::Crystals);
             if style_row {
@@ -2124,6 +2126,30 @@ fn imported_texture_reuploads_from_shared_mask_on_renderer_reattach() {
 }
 
 #[test]
+fn undoing_watercolor_strength_restores_the_released_paint_override_in_one_step() {
+    use crate::BrushSettingsAction::{Open, Undo, Redo};
+    let mut s = session(Platform::Gtk);
+    let wash = DefaultBrushPreset::WatercolorWash as u32;
+    s.tools.set_override(wash, "paint", 0.2, &s.state.localization).unwrap();
+    s.select_brush(wash).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: Open }).unwrap();
+    for value in [0.6, 0.75] {
+        s.dispatch(UiAction::SetBrushStrength { value }).unwrap();
+    }
+    let edited = s.engine.configured_brush().wet_mix.amount_of_paint;
+    assert_ne!(edited, 0.2);
+    s.dispatch(UiAction::BrushSettings { action: Undo }).unwrap();
+    assert_eq!(s.engine.configured_brush().wet_mix.amount_of_paint, 0.2);
+    assert_eq!(s.tools.overrides[&wash].get("paint"), Some(&0.2));
+    assert!(!s.tools.overrides[&wash].contains_key("watercolor_strength"));
+    assert!(!s.state.brush_settings.as_ref().unwrap().can_undo);
+    s.dispatch(UiAction::BrushSettings { action: Redo }).unwrap();
+    assert_eq!(s.engine.configured_brush().wet_mix.amount_of_paint, edited);
+    assert_eq!(s.tools.overrides[&wash].get("watercolor_strength"), Some(&0.75));
+    assert!(!s.tools.overrides[&wash].contains_key("paint"));
+}
+
+#[test]
 fn working_settings_stay_out_of_brush_history_and_update_default() {
     use crate::BrushSettingsAction;
     let mut s = session(Platform::Gtk);
@@ -2390,7 +2416,7 @@ fn unreadable_watercolor_shape_recovers_per_setting_on_copy_and_builtin() {
 
         let mut built_in = session(Platform::Gtk);
         built_in.dispatch(UiAction::SelectBrush { id: filbert }).unwrap();
-        for (id, value) in [("size", 91.0), ("water_load", 0.5), ("paint", 0.6), ("pull", 0.4)] {
+        for (id, value) in [("size", 91.0), ("water_load", 0.5), ("watercolor_strength", 0.6), ("pull", 0.4)] {
             built_in.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap();
         }
         let mut saved = serde_json::to_value(built_in.editing_state()).unwrap();
@@ -2402,7 +2428,7 @@ fn unreadable_watercolor_shape_recovers_per_setting_on_copy_and_builtin() {
         let brush = reopened.engine.configured_brush();
         assert_eq!(brush.diameter, 91.0);
         assert_eq!(brush.transport.as_ref().unwrap().water_load, 0.5);
-        assert_eq!(brush.wet_mix.amount_of_paint, 0.6);
+        assert_eq!(brush.wet_mix.amount_of_paint, layer_core::watercolor_paint_amount(0.6));
         assert_eq!(brush.wet_mix.pull, 0.4);
         assert_eq!(brush.shape.watercolor_tip, WatercolorTip::Filbert);
     }
@@ -2467,36 +2493,81 @@ fn watercolor_brush_shape_is_reachable_through_toolbar_options_on_every_platform
 }
 
 #[test]
-fn watercolor_character_edits_fiber_strength_and_survives_duplication_and_reopen() {
+fn custom_watercolor_brushes_round_trip_every_focused_control() {
+    use crate::BrushSettingsAction;
+    let english = Localizer::shared(UiLanguage::English);
+    for (preset, edits) in [
+        (DefaultBrushPreset::FlatWash, &[("size", 120.0), ("watercolor_strength", 0.7), ("water_load", 0.6), ("angle", 0.5), ("pull", 0.4),
+            ("watercolor_character_scale", 1.1), ("watercolor_edge_softness", 0.35), ("watercolor_capacity", 2.0)][..]),
+        (DefaultBrushPreset::LiftingBrush, &[("size", 40.0), ("water_load", 0.3), ("pull", 0.8), ("watercolor_character_scale", 0.5),
+            ("watercolor_edge_softness", 0.6), ("watercolor_capacity", 1.5)][..]),
+    ] {
+        let mut s = open_brush_settings(preset);
+        for &(id, value) in edits {
+            s.dispatch(UiAction::SetToolSetting { id: id.into(), value }).unwrap_or_else(|e| panic!("{preset:?} {id}: {e}"));
+        }
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+        let copy = s.state.brush.preset;
+        let edited = s.engine.configured_brush().clone();
+        let saved = serde_json::to_string(&s.editing_state()).unwrap();
+        let mut reopened = session(Platform::Gtk);
+        reopened.restore_editing(EditingState::restore(&saved, &english)).unwrap();
+        for id in [copy, preset as u32] {
+            reopened.dispatch(UiAction::SelectBrush { id }).unwrap();
+            assert_eq!(reopened.engine.configured_brush(), &edited, "{preset:?} {id}");
+            for &(setting, value) in edits {
+                let shown = reopened.state.tool_settings.iter().find(|f| f.id == setting).unwrap_or_else(|| panic!("{preset:?} shows {setting}"));
+                assert!((shown.value - value).abs() < 1e-5, "{preset:?} {setting}: {} vs {value}", shown.value);
+            }
+        }
+        let colourless = preset == DefaultBrushPreset::LiftingBrush;
+        assert_eq!(reopened.state.tool_settings.iter().any(|f| f.id == "watercolor_strength"), !colourless, "{preset:?}");
+        assert_eq!(reopened.engine.configured_brush().wet_mix.dilution, if colourless { 1.0 } else { 0.0 }, "{preset:?}");
+    }
+}
+
+#[test]
+fn watercolor_character_scales_texture_by_preset_ratios_and_survives_duplication_and_reopen() {
     use crate::{BrushSettingsAction, BrushSettingsSection};
 
     let english = Localizer::shared(UiLanguage::English);
     let russian = Localizer::shared(UiLanguage::Russian);
     assert_eq!(
         crate::tools::brush_label_localized(DefaultBrushPreset::Mop as u32, &russian).as_deref(),
-        Some("Мягкая круглая кисть для заливки")
+        Some("Широкая заливка")
     );
 
-    let mut s = open_brush_settings(DefaultBrushPreset::WatercolorWash);
-    let setting = s.state.tool_settings.iter().find(|f| f.id == "watercolor_character").unwrap();
+    let mut s = open_brush_settings(DefaultBrushPreset::WetWatercolor);
+    let setting = s.state.tool_settings.iter().find(|f| f.id == "watercolor_character_scale").unwrap();
     assert_eq!(setting.label.as_ref(), "Character");
     assert_eq!(setting.group_id, "tool-setting-group-watercolor");
+    assert!((setting.value - 0.6).abs() < 1e-6);
     let view = s.state.brush_settings.as_ref().unwrap();
-    assert!(view.group(BrushSettingsSection::Watercolor).unwrap().rows.iter().any(|r| r.setting.id == "watercolor_character"));
+    let watercolor = view.group(BrushSettingsSection::Watercolor).unwrap();
+    for id in ["watercolor_character_scale", "watercolor_edge_softness", "watercolor_capacity"] {
+        assert!(watercolor.rows.iter().any(|r| r.setting.id == id && r.basic), "{id}");
+    }
+    assert!(view.sections.iter().flat_map(|g| &g.rows).any(|r| r.setting.id == "pull" && r.basic));
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "character".into() } }).unwrap();
-    assert!(s.state.brush_settings.as_ref().unwrap().shown.iter().flat_map(|g| &g.rows).any(|r| r.setting.id == "watercolor_character"));
+    assert!(s.state.brush_settings.as_ref().unwrap().shown.iter().flat_map(|g| &g.rows).any(|r| r.setting.id == "watercolor_character_scale"));
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: String::new() } }).unwrap();
 
-    s.dispatch(UiAction::SetToolSetting { id: "watercolor_character".into(), value: 0.62 }).unwrap();
-    assert!((s.engine.configured_brush().contact.unwrap().fiber_strength - 0.62).abs() < 1e-6);
+    let texture = |s: &UiSession<Recorder>| {
+        let contact = s.engine.configured_brush().contact.unwrap();
+        [contact.fiber_strength, contact.ridge, contact.hair_drag]
+    };
+    let expected = [0.25 * 1.2, 0.6 * 2.0, 1.0 * 2.0];
+    let near = |actual: [f32; 3]| actual.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-5);
+    s.dispatch(UiAction::SetToolSetting { id: "watercolor_character_scale".into(), value: 1.2 }).unwrap();
+    assert!(near(texture(&s)), "{:?}", texture(&s));
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
     let copy_id = s.state.brush.preset;
-    assert!((s.engine.configured_brush().contact.unwrap().fiber_strength - 0.62).abs() < 1e-6);
+    assert!(near(texture(&s)), "{:?}", texture(&s));
 
     let saved = serde_json::to_string(&s.editing_state()).unwrap();
     let mut reopened = session(Platform::Gtk);
     reopened.restore_editing(EditingState::restore(&saved, &english)).unwrap();
     reopened.dispatch(UiAction::SelectBrush { id: copy_id }).unwrap();
-    assert!((reopened.engine.configured_brush().contact.unwrap().fiber_strength - 0.62).abs() < 1e-6);
+    assert!(near(texture(&reopened)), "{:?}", texture(&reopened));
 }

@@ -17,6 +17,16 @@ pub const WATERCOLOR_TRANSPORT_LONG_NARROW_ASSET: &str = "builtin:brush-transpor
 pub const WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET: &str = "builtin:brush-transport/long-broad-v1";
 pub const WATERCOLOR_TRANSPORT_SHORT_NARROW_ASSET: &str = "builtin:brush-transport/short-narrow-v1";
 pub const WATERCOLOR_TRANSPORT_SHORT_BROAD_ASSET: &str = "builtin:brush-transport/short-broad-v1";
+pub const WATERCOLOR_FIBER_PER_CHARACTER: f32 = 0.25;
+const WATERCOLOR_STRENGTH_EXPONENT: f32 = 1.5;
+
+pub fn watercolor_paint_amount(strength: f32) -> f32 {
+    strength.powf(WATERCOLOR_STRENGTH_EXPONENT)
+}
+
+pub fn watercolor_strength(paint_amount: f32) -> f32 {
+    paint_amount.powf(WATERCOLOR_STRENGTH_EXPONENT.recip())
+}
 
 /// Stable identifiers for the small built-in brush set exposed across FFI.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -104,7 +114,7 @@ impl DefaultBrushPreset {
         Self::GPen, Self::Pencil, Self::Eraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
-        Self::OpaqueGouache, Self::WatercolorWash, Self::WetWatercolor, Self::LoadedOil, Self::PaletteKnife,
+        Self::OpaqueGouache, Self::WatercolorWash, Self::LoadedOil, Self::PaletteKnife,
         Self::NaturalBlender, Self::PointyPencil, Self::ShadingPencil, Self::Charcoal, Self::RoughGPen,
         Self::CalligraphyPen, Self::AntiquePen, Self::RealisticPen, Self::WetInk, Self::BlottyInk, Self::BrushedInk,
         Self::BristlePaintbrush, Self::LiquifyTwirlClockwise, Self::LiquifyPinch, Self::LiquifyExpand,
@@ -114,8 +124,8 @@ impl DefaultBrushPreset {
         Self::DitherBlender, Self::BlendingKnife, Self::WetBlender, Self::ColorMixer,
         Self::MixingBrush, Self::Sharpen, Self::TextureBlender, Self::HueBlender,
         Self::LiquifyEdge, Self::LiquifyReconstruct, Self::BlendingStump, Self::Tissue,
-        Self::WatercolorDetail, Self::FlatWash, Self::Mop, Self::Filbert, Self::Rigger,
-        Self::WatercolorGlaze, Self::Charger, Self::ClearWater, Self::LiftingBrush, Self::DryBrush,
+        Self::Mop, Self::WatercolorDetail, Self::WetWatercolor, Self::FlatWash, Self::WatercolorGlaze,
+        Self::DryBrush, Self::Rigger, Self::ClearWater, Self::LiftingBrush, Self::Filbert, Self::Charger,
     ];
 }
 
@@ -430,8 +440,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             diameter: 64.0,
             follow_direction: 1.0,
             hardness: 1.0,
-            water_load: 1.0,
-            strength: 0.55,
+            water_load: 0.8,
+            strength: 0.5,
             capacity: 1.8,
             pull: 2.0 / 9.0,
             pull_scale: 1.0,
@@ -446,7 +456,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             follow_direction: 1.0,
             hardness: 1.0,
             water_load: 1.0,
-            strength: 1.3,
+            strength: 0.85,
             capacity: 1.4,
             pull: 0.0,
             pull_scale: 1.0,
@@ -457,11 +467,11 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         }),
         DefaultBrushPreset::WatercolorDetail => watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
-            diameter: 32.0,
+            diameter: 20.0,
             follow_direction: 1.0,
             hardness: 1.0,
-            water_load: 1.0,
-            strength: 1.3,
+            water_load: 0.7,
+            strength: 0.85,
             capacity: 1.5,
             pull: 2.0 / 9.0,
             pull_scale: 1.0,
@@ -475,8 +485,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             diameter: 96.0,
             follow_direction: 0.0,
             hardness: 1.0,
-            water_load: 1.0,
-            strength: 0.6,
+            water_load: 0.7,
+            strength: 0.5,
             capacity: 1.2,
             pull: 2.0 / 9.0,
             pull_scale: 1.0,
@@ -487,11 +497,11 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         }),
         DefaultBrushPreset::Mop => watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Mop,
-            diameter: 144.0,
+            diameter: 160.0,
             follow_direction: 1.0,
             hardness: 0.0,
-            water_load: 1.0,
-            strength: 0.5,
+            water_load: 0.55,
+            strength: 0.45,
             capacity: 3.0,
             pull: 1.0 / 9.0,
             pull_scale: 1.0,
@@ -502,11 +512,11 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         }),
         DefaultBrushPreset::Filbert => watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Filbert,
-            diameter: 80.0,
+            diameter: 72.0,
             follow_direction: 0.0,
             hardness: 0.4,
-            water_load: 0.9,
-            strength: 0.8,
+            water_load: 0.75,
+            strength: 0.63,
             capacity: 1.0,
             pull: 2.0 / 9.0,
             pull_scale: 1.0,
@@ -517,11 +527,11 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         }),
         DefaultBrushPreset::Rigger => watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Rigger,
-            diameter: 32.0,
+            diameter: 24.0,
             follow_direction: 1.0,
             hardness: 1.0,
-            water_load: 1.0,
-            strength: 1.4,
+            water_load: 0.9,
+            strength: 0.9,
             capacity: 2.5,
             pull: 0.0,
             pull_scale: 1.0,
@@ -535,8 +545,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             diameter: 96.0,
             follow_direction: 1.0,
             hardness: 1.0,
-            water_load: 0.85,
-            strength: 0.3,
+            water_load: 0.6,
+            strength: 0.33,
             capacity: 1.6,
             pull: 0.0,
             pull_scale: 0.5,
@@ -551,7 +561,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             follow_direction: 1.0,
             hardness: 1.0,
             water_load: 1.0,
-            strength: 1.4,
+            strength: 0.85,
             capacity: 3.0,
             pull: 0.0,
             pull_scale: 5.0 / 6.0,
@@ -565,7 +575,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             diameter: 64.0,
             follow_direction: 1.0,
             hardness: 1.0,
-            water_load: 0.8,
+            water_load: 0.7,
             strength: 0.0,
             capacity: 1.0,
             pull: 2.0 / 9.0,
@@ -595,8 +605,8 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             diameter: 80.0,
             follow_direction: 1.0,
             hardness: 1.0,
-            water_load: 0.2,
-            strength: 1.5,
+            water_load: 0.25,
+            strength: 0.95,
             capacity: 1.0,
             pull: 2.0 / 9.0,
             pull_scale: 1.0,
@@ -791,7 +801,7 @@ fn watercolor_brush(spec: WatercolorBrushSpec) -> BrushSnapshot {
             ..BrushRendering::default()
         },
         wet_mix: BrushWetMix {
-            amount_of_paint: if pigmented { spec.strength / 1.6 } else { 0.0 },
+            amount_of_paint: watercolor_paint_amount(spec.strength),
             density: 1.0,
             dilution: if pigmented { 0.0 } else { 1.0 },
             attack: 0.82,
@@ -817,7 +827,7 @@ fn watercolor_brush(spec: WatercolorBrushSpec) -> BrushSnapshot {
             edge_roughness: 0.2,
             edge_scale: 24.0,
             fibers: 14.0,
-            fiber_strength: 0.25 * spec.character,
+            fiber_strength: WATERCOLOR_FIBER_PER_CHARACTER * spec.character,
             ridge: spec.ridge,
             hair_drag: spec.hair_drag,
             ..BrushContact::default()
@@ -997,18 +1007,18 @@ mod tests {
         assert_eq!(unique.len(), 75);
 
         let expected: [(DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32); 12] = [
-            (DefaultBrushPreset::WatercolorWash, 20, WatercolorTip::Round, 64.0, 1.0, 4.0, 1.0, 0.55, 1.8, 1.0, 1.0, 1.0, 1.0),
-            (DefaultBrushPreset::WetWatercolor, 21, WatercolorTip::Round, 80.0, 1.0, 4.0, 1.0, 1.3, 1.4, 0.6, 0.6, 0.6, 1.0),
-            (DefaultBrushPreset::WatercolorDetail, 67, WatercolorTip::Round, 32.0, 1.0, 4.0, 1.0, 1.3, 1.5, 1.0, 0.5, 0.5, 0.5),
-            (DefaultBrushPreset::FlatWash, 70, WatercolorTip::Flat, 96.0, 0.0, 4.0, 1.0, 0.6, 1.2, 1.0, 0.8, 0.8, 1.0),
-            (DefaultBrushPreset::Mop, 71, WatercolorTip::Mop, 144.0, 1.0, 1.5, 1.0, 0.5, 3.0, 0.8, 0.5, 0.3, 0.5),
-            (DefaultBrushPreset::Filbert, 72, WatercolorTip::Filbert, 80.0, 0.0, 2.5, 0.9, 0.8, 1.0, 1.0, 0.8, 0.8, 1.0),
-            (DefaultBrushPreset::Rigger, 73, WatercolorTip::Rigger, 32.0, 1.0, 4.0, 1.0, 1.4, 2.5, 0.6, 0.6, 0.5, 0.5),
-            (DefaultBrushPreset::WatercolorGlaze, 68, WatercolorTip::Round, 96.0, 1.0, 4.0, 0.85, 0.3, 1.6, 0.3, 0.4, 0.3, 0.3),
-            (DefaultBrushPreset::Charger, 74, WatercolorTip::Round, 56.0, 1.0, 4.0, 1.0, 1.4, 3.0, 0.5, 0.5, 0.3, 0.5),
-            (DefaultBrushPreset::ClearWater, 69, WatercolorTip::Round, 64.0, 1.0, 4.0, 0.8, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0),
+            (DefaultBrushPreset::WatercolorWash, 20, WatercolorTip::Round, 64.0, 1.0, 4.0, 0.8, 0.5, 1.8, 1.0, 1.0, 1.0, 1.0),
+            (DefaultBrushPreset::Mop, 71, WatercolorTip::Mop, 160.0, 1.0, 1.5, 0.55, 0.45, 3.0, 0.8, 0.5, 0.3, 0.5),
+            (DefaultBrushPreset::WatercolorDetail, 67, WatercolorTip::Round, 20.0, 1.0, 4.0, 0.7, 0.85, 1.5, 1.0, 0.5, 0.5, 0.5),
+            (DefaultBrushPreset::WetWatercolor, 21, WatercolorTip::Round, 80.0, 1.0, 4.0, 1.0, 0.85, 1.4, 0.6, 0.6, 0.6, 1.0),
+            (DefaultBrushPreset::FlatWash, 70, WatercolorTip::Flat, 96.0, 0.0, 4.0, 0.7, 0.5, 1.2, 1.0, 0.8, 0.8, 1.0),
+            (DefaultBrushPreset::WatercolorGlaze, 68, WatercolorTip::Round, 96.0, 1.0, 4.0, 0.6, 0.33, 1.6, 0.3, 0.4, 0.3, 0.3),
+            (DefaultBrushPreset::DryBrush, 76, WatercolorTip::Round, 80.0, 1.0, 4.0, 0.25, 0.95, 1.0, 1.0, 1.5, 1.0, 1.0),
+            (DefaultBrushPreset::Rigger, 73, WatercolorTip::Rigger, 24.0, 1.0, 4.0, 0.9, 0.9, 2.5, 0.6, 0.6, 0.5, 0.5),
+            (DefaultBrushPreset::ClearWater, 69, WatercolorTip::Round, 64.0, 1.0, 4.0, 0.7, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0),
             (DefaultBrushPreset::LiftingBrush, 75, WatercolorTip::Round, 64.0, 1.0, 4.0, 0.12, 0.0, 1.0, 1.5, 1.0, 0.0, 1.0),
-            (DefaultBrushPreset::DryBrush, 76, WatercolorTip::Round, 80.0, 1.0, 4.0, 0.2, 1.5, 1.0, 1.0, 1.5, 1.0, 1.0),
+            (DefaultBrushPreset::Filbert, 72, WatercolorTip::Filbert, 72.0, 0.0, 2.5, 0.75, 0.63, 1.0, 1.0, 0.8, 0.8, 1.0),
+            (DefaultBrushPreset::Charger, 74, WatercolorTip::Round, 56.0, 1.0, 4.0, 1.0, 0.85, 3.0, 0.5, 0.5, 0.3, 0.5),
         ];
 
         let actual_order: Vec<u32> = DefaultBrushPreset::ALL
@@ -1035,8 +1045,10 @@ mod tests {
             let transport = brush.transport.expect("watercolor transport");
             assert!((transport.water_load - load).abs() < 1e-6, "{preset:?}");
             assert!((transport.capacity - capacity).abs() < 1e-6, "{preset:?}");
-            let resolved_strength = brush.wet_mix.amount_of_paint * brush.wet_mix.density * (1.0 - brush.wet_mix.dilution) * 1.6;
-            assert!((resolved_strength - strength).abs() < 1e-5, "{preset:?}: {resolved_strength} vs {strength}");
+            assert!((brush.wet_mix.amount_of_paint - strength.powf(1.5)).abs() < 1e-6, "{preset:?}");
+            assert!((watercolor_strength(brush.wet_mix.amount_of_paint) - strength).abs() < 1e-6, "{preset:?}");
+            assert_eq!(brush.wet_mix.density, 1.0, "{preset:?}");
+            assert_eq!(brush.wet_mix.dilution, if strength > 0.0 { 0.0 } else { 1.0 }, "{preset:?} colourless only without Strength");
             let resolved_pull = (0.6 + 1.8 * brush.wet_mix.pull) * transport.pull_scale;
             assert!((resolved_pull - pull).abs() < 1e-5, "{preset:?}: {resolved_pull} vs {pull}");
 
@@ -1044,9 +1056,17 @@ mod tests {
             assert_eq!(contact.fibers, 14.0, "{preset:?}");
             assert_eq!(contact.edge_roughness, 0.2, "{preset:?}");
             assert_eq!(contact.edge_scale, 24.0, "{preset:?}");
-            assert!((contact.fiber_strength / 0.25 - char_k).abs() < 1e-5, "{preset:?}");
+            assert!((contact.fiber_strength / WATERCOLOR_FIBER_PER_CHARACTER - char_k).abs() < 1e-5, "{preset:?}");
             assert!((contact.ridge - ridge).abs() < 1e-5, "{preset:?}");
             assert!((contact.hair_drag - hair_drag).abs() < 1e-5, "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn watercolor_strength_is_paint_load_to_the_power_one_and_a_half() {
+        for (strength, amount) in [(0.0, 0.0), (0.25, 0.125), (0.5, 0.353_553_4), (0.75, 0.649_519), (1.0, 1.0)] {
+            assert!((watercolor_paint_amount(strength) - amount).abs() < 1e-6, "{strength}");
+            assert!((watercolor_strength(amount) - strength).abs() < 1e-6, "{strength}");
         }
     }
 

@@ -36,7 +36,7 @@ fn primary_fields(context: &str) -> Option<&'static [&'static str]> {
     Some(match context {
         "painting" => &["size", "flow", "hardness", "smoothing_strength"],
         "wet-mixing" => &["size", "flow", "paint", "pull", "smoothing_strength"],
-        "watercolor" => &["size", "flow", "water_load", "paint", "smoothing_strength"],
+        "watercolor" => &["size", "watercolor_strength", "water_load", "smoothing_strength"],
         "smudge" => &["size", "flow", "pull", "spread", "smoothing_strength"],
         "bristles" => &["size", "flow", "bristle_load", "bristle_scale", "smoothing_strength"],
         "liquify-push" | "liquify-twirl" | "liquify-pinch" | "liquify-crystals" => &["size", "strength", "smoothing_strength"],
@@ -421,7 +421,7 @@ fn native_tool_controls_compact() {
                     }
                     let zero = match context { "wet-mixing" => Some("paint"), "watercolor" => Some("water_load"), "smudge" => Some("pull"), "bristles" => Some("bristle_load"), "liquify-push" => Some("strength"), _ => None };
                     if let Some(id) = zero.filter(|id| shown.contains(id)) { family_edit(&w, &mut input, &panel, context, id, "0", 0.); }
-                    let extra = match context { "painting" => Some(("hardness", "37", 0.37)), "wet-mixing" => Some(("pull", "63", 0.63)), "watercolor" => Some(("paint", "37", 0.37)), "bristles" => Some(("bristle_scale", "125", 1.25)), _ => None };
+                    let extra = match context { "painting" => Some(("hardness", "37", 0.37)), "wet-mixing" => Some(("pull", "63", 0.63)), "watercolor" => Some(("watercolor_strength", "37", 0.37)), "bristles" => Some(("bristle_scale", "125", 1.25)), _ => None };
                     if let Some((id, text, value)) = extra.filter(|(id, ..)| shown.contains(id)) { family_edit(&w, &mut input, &panel, context, id, text, value); }
                 }
             }

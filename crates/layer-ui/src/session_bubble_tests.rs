@@ -2871,7 +2871,7 @@ fn blender_profiles_match_primary_controls_and_default_bubbles_on_every_platform
             let mut s = session(platform);
             s.set_viewport(VIEW, [1200, 900]).unwrap();
             let id = take(&mut s, brush(preset), FAR);
-            let primary: Vec<_> = s.state.tool_settings.iter().filter(|c| c.group_id.is_empty() && !matches!(c.id, "size" | "flow" | "strength" | "smoothing_strength")).map(|c| c.id).collect();
+            let primary: Vec<_> = s.state.tool_settings.iter().filter(|c| c.group_id.is_empty() && !matches!(c.id, "size" | "flow" | "strength" | "watercolor_strength" | "smoothing_strength")).map(|c| c.id).collect();
             assert_eq!(primary, expected, "{platform:?}/{preset:?}");
             assert_eq!(view(&s, id).rings.iter().map(|r| r.setting).collect::<Vec<_>>(), expected, "{platform:?}/{preset:?}");
             let grouped: Vec<_> = s.state.tool_settings.iter().filter(|c| !c.group_id.is_empty()).map(|c| c.group_id).collect();
@@ -2938,7 +2938,7 @@ fn blender_hidden_pickup_and_persistence_values_survive_profile_projection_and_r
         assert_eq!(restored.engine.configured_brush().wet_mix.amount_of_paint, 0.23);
         assert_eq!(restored.engine.configured_brush().wet_mix.dilution, 0.41);
         restored.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::MixingBrush as u32 }).unwrap();
-        let primary: Vec<_> = restored.state.tool_settings.iter().filter(|c| c.group_id.is_empty() && !matches!(c.id, "size" | "flow" | "strength" | "smoothing_strength")).map(|c| c.id).collect();
+        let primary: Vec<_> = restored.state.tool_settings.iter().filter(|c| c.group_id.is_empty() && !matches!(c.id, "size" | "flow" | "strength" | "watercolor_strength" | "smoothing_strength")).map(|c| c.id).collect();
         assert_eq!(primary, ["paint", "pull"]);
     }
 }
@@ -3046,7 +3046,7 @@ fn scoped_panel_replacement_retires_old_bubble_color_continuations() {
 
 #[test]
 fn short_work_area_wraps_all_twelve_watercolor_presets_inside_bounds_and_hits_each_in_order() {
-    let expected = [20u32, 21, 67, 70, 71, 72, 73, 68, 74, 69, 75, 76];
+    let expected = [20u32, 71, 67, 21, 70, 68, 76, 73, 69, 75, 72, 74];
     let overlap = |a: [f32; 2], sa: [f32; 2], b: [f32; 2], sb: [f32; 2]| {
         (a[0] - b[0]).abs() < (sa[0] + sb[0]) * 0.5 - 0.5 && (a[1] - b[1]).abs() < (sa[1] + sb[1]) * 0.5 - 0.5
     };
@@ -3167,25 +3167,25 @@ fn short_work_area_wraps_all_twelve_watercolor_presets_inside_bounds_and_hits_ea
 }
 
 #[test]
-fn phone_anchored_chooser_paginates_all_watercolor_presets_and_selects_dry_brush() {
+fn phone_anchored_chooser_paginates_all_watercolor_presets_and_selects_the_last() {
     let expected: Vec<u32> = [
         DefaultBrushPreset::WatercolorWash,
-        DefaultBrushPreset::WetWatercolor,
-        DefaultBrushPreset::WatercolorDetail,
-        DefaultBrushPreset::FlatWash,
         DefaultBrushPreset::Mop,
-        DefaultBrushPreset::Filbert,
-        DefaultBrushPreset::Rigger,
+        DefaultBrushPreset::WatercolorDetail,
+        DefaultBrushPreset::WetWatercolor,
+        DefaultBrushPreset::FlatWash,
         DefaultBrushPreset::WatercolorGlaze,
-        DefaultBrushPreset::Charger,
+        DefaultBrushPreset::DryBrush,
+        DefaultBrushPreset::Rigger,
         DefaultBrushPreset::ClearWater,
         DefaultBrushPreset::LiftingBrush,
-        DefaultBrushPreset::DryBrush,
+        DefaultBrushPreset::Filbert,
+        DefaultBrushPreset::Charger,
     ]
     .into_iter()
     .map(|p| p as u32)
     .collect();
-    let dry_brush = DefaultBrushPreset::DryBrush as u32;
+    let last = DefaultBrushPreset::Charger as u32;
     let overlap = |a: [f32; 2], sa: [f32; 2], b: [f32; 2], sb: [f32; 2]| {
         (a[0] - b[0]).abs() < (sa[0] + sb[0]) * 0.5 - 0.5 && (a[1] - b[1]).abs() < (sa[1] + sb[1]) * 0.5 - 0.5
     };
@@ -3249,11 +3249,11 @@ fn phone_anchored_chooser_paginates_all_watercolor_presets_and_selects_dry_brush
                 seen.push(preset);
             }
         }
-        if let Some(dry) = brushes.iter().find(|item| item.preview == Some(dry_brush)).cloned() {
+        if let Some(item) = brushes.iter().find(|item| item.preview == Some(last)).cloned() {
             assert_eq!(seen, expected, "all 12 watercolor presets are reachable in table order");
-            choose(&mut s, id, ContactPhase::Down, dry.center);
-            choose(&mut s, id, ContactPhase::Up, dry.center);
-            assert_eq!(s.state.brush.preset, dry_brush, "Dry Brush is selectable on a 320x568 viewport");
+            choose(&mut s, id, ContactPhase::Down, item.center);
+            choose(&mut s, id, ContactPhase::Up, item.center);
+            assert_eq!(s.state.brush.preset, last, "Charger is selectable on a 320x568 viewport");
             assert!(view(&s, id).chooser.is_empty());
             return;
         }
@@ -3262,5 +3262,5 @@ fn phone_anchored_chooser_paginates_all_watercolor_presets_and_selects_dry_brush
         choose(&mut s, id, ContactPhase::Up, pager.center);
         assert!(!view(&s, id).chooser.is_empty(), "turning a page keeps the chooser open");
     }
-    panic!("Dry Brush was not reached across chooser pages; saw {seen:?}");
+    panic!("Charger was not reached across chooser pages; saw {seen:?}");
 }

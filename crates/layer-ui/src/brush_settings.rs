@@ -70,7 +70,7 @@ impl BrushSettingsSection {
         match id {
             "size" | "hardness" | "roundness" | "squash_direction" | "angle" | "angle_follow"
             | "watercolor_tip" | "size_jitter" | "rotation_jitter" | "flip_x" | "flip_y" | "initial_direction" | "tilt_gradation" => return Self::Tip,
-            "flow" | "strength" | "spacing" | "spacing_jitter" | "count" | "count_jitter"
+            "flow" | "strength" | "watercolor_strength" | "spacing" | "spacing_jitter" | "count" | "count_jitter"
             | "scatter_along" | "scatter_across" | "scatter_radial" | "scatter_bias" | "timed_emission" => return Self::Stroke,
             "secondary_color" | "stamp_hue_jitter" | "stamp_saturation_jitter" | "stamp_lightness_jitter"
             | "stamp_secondary_jitter" | "stroke_hue_jitter" | "stroke_saturation_jitter"
@@ -234,21 +234,28 @@ pub(crate) struct BrushEdits {
 }
 
 impl BrushValues {
-    fn without_working(&self) -> Self {
-        let mut filtered = self.clone();
-        filtered.overrides.retain(|key, _| !tool_settings::is_working_setting(key));
-        filtered
+    pub(crate) fn keep_working_overrides(&mut self, live: Option<&Overrides>) {
+        for key in tool_settings::WORKING_SETTINGS {
+            let value = live.and_then(|values| values.get(key));
+            if self.overrides.get(key) == value { continue; }
+            if let Some(previous) = tool_settings::supersedes(key)
+                && self.overrides.contains_key(previous) != live.is_some_and(|values| values.contains_key(previous)) {
+                continue;
+            }
+            if let Some(&value) = value { self.overrides.insert(key.into(), value); }
+            else { self.overrides.remove(key); }
+        }
     }
 }
 
 impl BrushEdits {
     pub fn observe(&mut self, preset: u32, current: &BrushValues) -> bool {
-        let current = current.without_working();
         if self.preset != Some(preset) {
-            *self = Self { preset: Some(preset), seen: current, ..Self::default() };
+            *self = Self { preset: Some(preset), seen: current.clone(), ..Self::default() };
             return true;
         }
-        if current == self.seen { return false; }
+        self.seen.keep_working_overrides(Some(&current.overrides));
+        if *current == self.seen { return false; }
         let (now, before) = (&current.overrides, &self.seen.overrides);
         let keys = now.keys().chain(before.keys()).filter(|key| now.get(*key) != before.get(*key))
             .collect::<std::collections::BTreeSet<_>>();
@@ -273,9 +280,9 @@ impl BrushEdits {
             None
         };
         if single.is_none() || single != self.last || self.undo.is_empty() {
-            self.undo.push(std::mem::replace(&mut self.seen, current));
+            self.undo.push(std::mem::replace(&mut self.seen, current.clone()));
         } else {
-            self.seen = current;
+            self.seen = current.clone();
         }
         self.last = single;
         self.redo.clear();
@@ -1886,7 +1893,9 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "squash_direction" => &["aspect", "vertical", "horizontal", "thickness"],
         "angle_follow" => &["rotation", "direction", "azimuth", "tilt", "twist", "barrel"],
         "watercolor_tip" => &["shape", "tip", "round", "flat", "mop", "rigger", "filbert", "watercolor"],
-        "watercolor_character" => &["character", "bristle", "blot", "texture", "watercolor"],
+        "watercolor_character_scale" => &["character", "bristle", "blot", "texture", "ridge", "hair", "watercolor"],
+        "watercolor_edge_softness" => &["edge", "softness", "hardness", "soft", "hard", "watercolor"],
+        "watercolor_capacity" => &["capacity", "holds", "reservoir", "water", "watercolor"],
         "size_jitter" => &["jitter", "random size"],
         "rotation_jitter" => &["jitter", "random angle", "angle jitter"],
         "flip_x" => &["mirror", "horizontal", "random flip"],

@@ -116,13 +116,14 @@ form remains available through overflow. Within one tool context, adding or
 removing fields retains compatible editors and open lists. A context change
 discards old editors and their action bindings.
 
-Brush forms share Size and Strength as their first numeric controls. Immutable
+Size and Strength usually come first. Clear Water and Lifting Brush omit
+Strength because they apply no fresh pigment. Immutable
 brush capabilities and execution family choose the remaining primary controls;
 changing a value to zero does not change that layout. Dry media place Texture
 strength before Material hardness. Bristles promote Load and Scale, wet paint
-promotes Paint and Pull, watercolor promotes Water load and Paint, and smudge
-promotes Pull. Ordinary brushes promote Hardness when applicable. A promoted
-field appears once, without a category heading.
+promotes Paint and Pull, watercolor promotes Water load (and Tip angle for Flat
+and Filbert tips), and smudge promotes Pull. Ordinary brushes promote Hardness
+when applicable. A promoted field appears once, without a category heading.
 
 Smoothing follows the primary fields as one control without a category heading.
 It ranges from 0 to 100, defaults to 6 and uses a logarithmic slider with 30 at

@@ -162,14 +162,23 @@ An action that writes a wet layer first hands it over with an ending capture,
 and the wash ends at that root.
 
 Tool Options and Brush Settings expose Brush shape under Tip (Pointed round,
-Flat, Mop, Rigger and Filbert), promote Water load and Paint as Watercolor's
-primary controls after Size and Strength, and expose Pull and Dilution under
-Mixing and Character under Watercolor. Water load and capacity set the brush
-reservoir's opening water volume, Paint and Dilution set its opening pigment
-absorbance, Pull scales wet pickup, Character scales bristle and blot texture,
-and Brush shape selects the contact tip geometry. The retired wash keys
-(`wet_edge`, `edge_width`, `wet_flow`, `dry_flow` and `distance`) are hidden
-from Tool Settings, Tool Options, Brush Settings and bubble rings, while
+Flat, Mop, Rigger and Filbert) and promote Water load as Watercolor's primary
+control after Size and Strength, with Tip angle for Flat and Filbert tips.
+Strength is the paint load: it stores `amount_of_paint` as Strength^1.5, so
+100% is a full load; Clear Water and Lifting set full dilution and show no
+Strength. Color pickup (under Mixing) and Character, Edge softness and Capacity
+(under Watercolor) stay out of the Tool panel by default on hosts with Brush
+Settings and show in Tool Options elsewhere. Water load and Capacity set the
+brush reservoir's opening water volume, Color pickup scales wet pickup, Edge
+softness is one minus hardness, and Character scales the preset's bristle and
+blot texture, ridge and hair drag together, keeping their authored ratios.
+Strength (`watercolor_strength`), Edge softness (`watercolor_edge_softness`) and Character
+(`watercolor_character_scale`) replace the saved `paint`, `hardness` and
+`watercolor_character` keys when edited. Watercolor hides Flow, Opacity,
+Dilution, Paint load, Hardness, Spacing, Size variation, Rotation variation and
+the old Character from its panels; their saved values still apply. The retired
+wash keys (`wet_edge`, `edge_width`, `wet_flow`, `dry_flow` and `distance`) are
+hidden from Tool Settings, Tool Options, Brush Settings and bubble rings, while
 remaining readable for saved-data compatibility. Watercolor does not use the
 spatial oil/gouache brush reservoir, and Tool Settings hides its Color mixing
 choice, which the wash does not read.

@@ -151,10 +151,8 @@ everything rests.
   logarithmic curve.
   Customized arc selections keep their saved order. A hidden conditional
   setting keeps its saved selection and value and returns when applicable;
-  it still occupies one of the six saved slots. A saved setting that the brush
-  still uses but Tool Settings leaves out, such as Watercolor's Edge width,
-  keeps its arc and its check item until it is unchecked. An explicitly empty
-  selection stays empty rather than returning to the defaults.
+  it still occupies one of the six saved slots. Watercolor keeps saved settings for its old wet edge and transport controls,
+  and omits them from the ring and its menu. An explicitly empty ring stays empty.
 - **Chooser:** a dial rings its media (or, for tools like Select, its tools) in
   44 px circles 84 px out, from the top clockwise. The current medium is
   highlighted with its name, set radially outward beside its icon (as wide as

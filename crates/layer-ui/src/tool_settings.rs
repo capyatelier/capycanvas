@@ -247,7 +247,7 @@ impl Definition {
         get: fn(&BrushSnapshot) -> Option<f32>,
         set: fn(&mut BrushSnapshot, f32) -> bool,
     ) -> Self {
-        Self { id, label, group, numeric, access: Access::Custom { get, set }, editor_only: true, neutral: None }
+        Self { id, label, group, numeric, access: Access::Custom { get, set }, editor_only: false, neutral: None }
     }
 
     fn get(&self, brush: &BrushSnapshot) -> Option<f32> {
@@ -286,6 +286,7 @@ impl Definition {
             "taper_start_widths" | "taper_end_widths" => taper(|mode| mode == TaperMode::Fixed),
             "taper_start_share" | "taper_end_share" => taper(|mode| mode == TaperMode::Proportional),
             "taper_pointiness" => taper(|mode| matches!(mode, TaperMode::Fixed | TaperMode::Proportional)),
+            "watercolor_strength" => brush.wet_mix.dilution < 1.,
             "hardness" => !brush.contact.is_some_and(|c| c.bristles.is_some()),
             "spacing" => brush.contact.is_none() || brush.execution_class() == BrushExecution::Watercolor,
             "spacing_jitter" | "count" | "count_jitter" | "scatter_along" | "scatter_across"
@@ -302,8 +303,11 @@ impl Definition {
         }
     }
 
-    fn panel_hidden(&self, _brush: &BrushSnapshot) -> bool {
-        false
+    fn panel_hidden(&self, brush: &BrushSnapshot) -> bool {
+        brush.execution_class() == BrushExecution::Watercolor && match self.id {
+            "angle" => !chisel(brush),
+            id => WATERCOLOR_HIDDEN.contains(&id),
+        }
     }
 
     fn numeric(&self, brush: &BrushSnapshot) -> NumericControl {
@@ -319,6 +323,13 @@ impl Definition {
     }
 }
 
+const WATERCOLOR_HIDDEN: [&str; 9] =
+    ["flow", "opacity", "dilution", "paint", "spacing", "size_jitter", "rotation_jitter", "hardness", "watercolor_character"];
+
+fn chisel(brush: &BrushSnapshot) -> bool {
+    matches!(brush.shape.watercolor_tip, WatercolorTip::Flat | WatercolorTip::Filbert)
+}
+
 pub(super) fn texture_strength_control() -> NumericControl {
     NumericControl { max: 2., soft_max: 2., ..NumericControl::percent() }
 }
@@ -331,7 +342,8 @@ fn default_primary(brush: &BrushSnapshot) -> &'static [&'static str] {
     } else {
         match brush.execution {
             BrushExecution::Wet => &["paint", "pull"],
-            BrushExecution::Watercolor => &["water_load", "paint"],
+            BrushExecution::Watercolor if chisel(brush) => &["water_load", "angle"],
+            BrushExecution::Watercolor => &["water_load"],
             BrushExecution::Smudge => &["pull", "spread"],
             BrushExecution::Liquify => &[],
             _ => &["hardness"],
@@ -474,7 +486,7 @@ impl ChoiceSetting {
     pub fn value(&self, brush: &BrushSnapshot) -> u8 { (self.get)(brush) }
 }
 
-pub const WORKING_SETTINGS: [&str; 3] = ["size", "flow", "strength"];
+pub const WORKING_SETTINGS: [&str; 4] = ["size", "flow", "strength", "watercolor_strength"];
 
 pub fn is_working_setting(id: &str) -> bool {
     WORKING_SETTINGS.contains(&id)
@@ -613,6 +625,44 @@ fn set_roundness(brush: &mut BrushSnapshot, value: f32) -> bool {
     }
     let clamped = value.clamp(0.02, 1.0);
     brush.aspect = if brush.aspect < 1.0 { clamped } else { (1.0 / clamped).clamp(1.0, 50.0) };
+    true
+}
+
+fn watercolor_strength(brush: &BrushSnapshot) -> Option<f32> {
+    (brush.execution_class() == BrushExecution::Watercolor).then(|| layer_core::watercolor_strength(brush.wet_mix.amount_of_paint))
+}
+
+fn set_watercolor_strength(brush: &mut BrushSnapshot, value: f32) -> bool {
+    let Some(current) = watercolor_strength(brush) else { return false };
+    if value != current { brush.wet_mix.amount_of_paint = layer_core::watercolor_paint_amount(value); }
+    true
+}
+
+fn get_edge_softness(brush: &BrushSnapshot) -> Option<f32> {
+    (brush.execution_class() == BrushExecution::Watercolor).then_some(1.0 - brush.hardness)
+}
+
+fn set_edge_softness(brush: &mut BrushSnapshot, value: f32) -> bool {
+    let Some(current) = get_edge_softness(brush) else { return false };
+    if (value - current).abs() > f32::EPSILON {
+        brush.hardness = 1.0 - value;
+    }
+    true
+}
+
+fn get_watercolor_character(brush: &BrushSnapshot) -> Option<f32> {
+    brush.contact.filter(|_| brush.execution_class() == BrushExecution::Watercolor)
+        .map(|contact| contact.fiber_strength / layer_core::WATERCOLOR_FIBER_PER_CHARACTER)
+}
+
+fn set_watercolor_character(brush: &mut BrushSnapshot, value: f32) -> bool {
+    let Some(current) = get_watercolor_character(brush) else { return false };
+    let Some(contact) = brush.contact.as_mut() else { return false };
+    if current > 0.0 {
+        contact.ridge *= value / current;
+        contact.hair_drag *= value / current;
+    }
+    contact.fiber_strength = layer_core::WATERCOLOR_FIBER_PER_CHARACTER * value;
     true
 }
 
@@ -825,6 +875,17 @@ pub(crate) fn retired(id: &str) -> bool {
     matches!(id, "wet_edge" | "edge_width" | "wet_flow" | "dry_flow" | "distance")
 }
 
+pub(crate) fn supersedes(id: &str) -> Option<&'static str> {
+    match id {
+        "watercolor_strength" => Some("paint"),
+        "paint" => Some("watercolor_strength"),
+        "hardness" => Some("watercolor_edge_softness"),
+        "watercolor_edge_softness" => Some("hardness"),
+        "watercolor_character_scale" => Some("watercolor_character"),
+        _ => None,
+    }
+}
+
 pub(crate) fn editor_only(id: &str) -> bool {
     let row_id = row(id);
     DEFINITIONS.iter().any(|d| (d.id == id || row(d.id) == row_id) && d.editor_only)
@@ -836,6 +897,7 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
         "size"
             | "flow"
             | "strength"
+            | "watercolor_strength"
             | "hardness"
             | "roundness"
             | "angle"
@@ -859,7 +921,9 @@ pub(crate) fn is_basic(id: &str, preset: u32, brush: &BrushSnapshot) -> bool {
             | "pull"
             | "dilution"
             | "water_load"
-            | "watercolor_character"
+            | "watercolor_character_scale"
+            | "watercolor_edge_softness"
+            | "watercolor_capacity"
             | "distortion"
             | "momentum"
     ) {
@@ -928,8 +992,8 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "tilt_gradation" => MessageId::TOOL_SETTING_ABOUT_TILT_GRADATION,
         "alpha_threshold" => MessageId::TOOL_SETTING_ABOUT_ALPHA_THRESHOLD,
         "bristle_scale" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_SCALE,
-        "bristle_load" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_LOAD,
-        "paint" => MessageId::TOOL_SETTING_ABOUT_PAINT,
+        "bristle_load" | "watercolor_capacity" => MessageId::TOOL_SETTING_ABOUT_BRISTLE_LOAD,
+        "paint" | "watercolor_strength" => MessageId::TOOL_SETTING_ABOUT_PAINT,
         "pull" => MessageId::TOOL_SETTING_ABOUT_PULL,
         "dilution" => MessageId::TOOL_SETTING_ABOUT_DILUTION,
         "average_pickup" => MessageId::TOOL_SETTING_ABOUT_AVERAGE_PICKUP,
@@ -955,8 +1019,9 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "dry_flow" => MessageId::TOOL_SETTING_ABOUT_DRY_FLOW,
         "distance" => MessageId::TOOL_SETTING_ABOUT_DISTANCE,
         "water_load" => MessageId::TOOL_SETTING_ABOUT_WATER_LOAD,
+        "watercolor_edge_softness" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_EDGE_SOFTNESS,
         "watercolor_tip" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_TIP,
-        "watercolor_character" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_CHARACTER,
+        "watercolor_character" | "watercolor_character_scale" => MessageId::TOOL_SETTING_ABOUT_WATERCOLOR_CHARACTER,
         "distortion" => MessageId::TOOL_SETTING_ABOUT_DISTORTION,
         "momentum" => MessageId::TOOL_SETTING_ABOUT_MOMENTUM,
         "smoothing_strength" => MessageId::TOOL_SETTING_ABOUT_SMOOTHING_STRENGTH,
@@ -1099,7 +1164,7 @@ pub(crate) fn supports(brush: &BrushSnapshot, id: &str) -> bool {
     DEFINITIONS
         .iter()
         .find(|d| d.id == stored_id)
-        .is_some_and(|d| d.applicable(brush) && !d.panel_hidden(brush) && d.get(brush).is_some())
+        .is_some_and(|d| d.applicable(brush) && d.get(brush).is_some())
 }
 
 const TAPER_START: &str = "taper_start";
@@ -1113,7 +1178,7 @@ pub(crate) fn row(id: &str) -> &str {
     }
 }
 
-const ALWAYS_IN_PANEL: [&str; 4] = ["size", "flow", "strength", "smoothing_strength"];
+const ALWAYS_IN_PANEL: [&str; 5] = ["size", "flow", "strength", "watercolor_strength", "smoothing_strength"];
 
 pub(crate) fn always_in_panel(id: &str) -> bool {
     ALWAYS_IN_PANEL.contains(&id)
@@ -1184,6 +1249,7 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("size", MessageId::TOOL_SETTING_SIZE, None, NumericControl::brush_size, |b| Some(&mut b.diameter)),
     Definition::field("flow", MessageId::TOOL_SETTING_STRENGTH, None, NumericControl::percent, |b| (b.execution != BrushExecution::Liquify).then_some(&mut b.flow)),
     Definition::field("strength", MessageId::TOOL_SETTING_STRENGTH, None, NumericControl::percent, |b| (b.execution == BrushExecution::Liquify).then_some(&mut b.deform.strength)),
+    Definition::custom("watercolor_strength", MessageId::TOOL_SETTING_STRENGTH, None, NumericControl::percent, watercolor_strength, set_watercolor_strength),
     Definition::field("opacity", MessageId::TOOL_SETTING_OPACITY, Some(MessageId::TOOL_SETTING_GROUP_BLENDING), NumericControl::percent, |b| (b.execution != BrushExecution::Liquify).then_some(&mut b.opacity)),
     Definition::field("hardness", MessageId::TOOL_SETTING_HARDNESS, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| (b.tip == BrushTip::AnalyticEllipse && !b.contact.is_some_and(|c| c.dry.is_some())).then_some(&mut b.hardness)),
     Definition::custom(
@@ -1193,7 +1259,7 @@ const DEFINITIONS: &[Definition] = &[
         || NumericControl { min: 0.02, soft_min: 0.05, max: 1.0, soft_max: 1.0, ..NumericControl::percent() },
         get_roundness,
         set_roundness,
-    ).neutral(1.0),
+    ).editor().neutral(1.0),
     Definition::field(
         "spacing",
         MessageId::TOOL_SETTING_SPACING,
@@ -1220,7 +1286,7 @@ const DEFINITIONS: &[Definition] = &[
         },
         get_count,
         set_count,
-    ).neutral(1.0),
+    ).editor().neutral(1.0),
     Definition::field(
         "count_jitter",
         MessageId::BRUSH_SETTINGS_COUNT_VARIATION,
@@ -1348,6 +1414,9 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("distance", MessageId::TOOL_SETTING_DISTANCE, Some(MessageId::TOOL_SETTING_GROUP_BLEED), || NumericControl { soft_max: 40., ..NumericControl::number(0.0, 96.0, 1.0, 1) }.unit("px"), |b| b.transport.as_mut().map(|t| &mut t.distance)),
     Definition::field("water_load", MessageId::TOOL_SETTING_WATER_LOAD, Some(MessageId::TOOL_SETTING_GROUP_BLEED), NumericControl::percent, |b| b.transport.as_mut().map(|t| &mut t.water_load)),
     Definition::field("watercolor_character", MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER, Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR), NumericControl::percent, |b| b.contact.as_mut().filter(|_| b.execution == BrushExecution::Watercolor).map(|c| &mut c.fiber_strength)),
+    Definition::custom("watercolor_character_scale", MessageId::TOOL_SETTING_WATERCOLOR_CHARACTER, Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR), || NumericControl { max: 2., soft_max: 2., ..NumericControl::percent() }, get_watercolor_character, set_watercolor_character),
+    Definition::custom("watercolor_edge_softness", MessageId::TOOL_SETTING_WATERCOLOR_EDGE_SOFTNESS, Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR), NumericControl::percent, get_edge_softness, set_edge_softness),
+    Definition::field("watercolor_capacity", MessageId::TOOL_SETTING_WATERCOLOR_CAPACITY, Some(MessageId::TOOL_SETTING_GROUP_WATERCOLOR), || NumericControl { min: 0.25, soft_min: 0.25, max: 4., soft_max: 4., ..NumericControl::percent() }, |b| b.transport.as_mut().map(|t| &mut t.capacity)),
     Definition::field("distortion", MessageId::TOOL_SETTING_DISTORTION, Some(MessageId::TOOL_SETTING_GROUP_LIQUIFY), NumericControl::percent, |b| (b.execution == BrushExecution::Liquify && b.deform.mode != LiquifyMode::Reconstruct).then_some(&mut b.deform.distortion)),
     Definition::field("momentum", MessageId::TOOL_SETTING_MOMENTUM, Some(MessageId::TOOL_SETTING_GROUP_LIQUIFY), NumericControl::percent, |b| (b.execution == BrushExecution::Liquify && b.deform.mode != LiquifyMode::Reconstruct).then_some(&mut b.deform.momentum)),
     Definition::field(
@@ -1375,7 +1444,7 @@ const DEFINITIONS: &[Definition] = &[
         },
         get_fade_steps,
         set_fade_steps,
-    ).neutral(0.0),
+    ).editor().neutral(0.0),
 ];
 
 fn blender(b: &BrushSnapshot, kind: fn(BlenderKind) -> bool) -> bool {
@@ -1405,7 +1474,7 @@ pub fn shapes_taper(id: &str) -> bool {
 }
 
 pub fn shapes_dab(id: &str) -> bool {
-    matches!(id, "size" | "flow" | "strength" | "opacity" | "hardness" | "roundness" | "angle" | "grain_depth" | "material_hardness" | "bristle_scale" | "bristle_load")
+    matches!(id, "size" | "flow" | "strength" | "watercolor_strength" | "opacity" | "hardness" | "roundness" | "angle" | "grain_depth" | "material_hardness" | "bristle_scale" | "bristle_load")
 }
 
 pub(crate) fn controls(preset: u32, brush: &BrushSnapshot, localizer: &Localizer) -> Vec<ToolSetting> {
@@ -1429,7 +1498,7 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
             let placement = profile.and_then(|profile| profile.placement(d.id));
             let rank = match d.id {
                 "size" => Some(0),
-                "flow" | "strength" => Some(1),
+                "flow" | "strength" | "watercolor_strength" => Some(1),
                 id => if profile.is_some() {
                     placement.and_then(|(i, place)| matches!(place, profiles::Placement::Primary).then_some(i + 2))
                 } else { primary.iter().position(|&p| p == id).map(|i| i + 2) },
@@ -1694,43 +1763,51 @@ mod tests {
     }
 
     #[test]
-    fn watercolor_exposes_effective_wash_controls_and_drops_dead_ones() {
+    fn watercolor_shows_focused_controls_and_keeps_hidden_ones_applied() {
         let english = Localizer::shared(UiLanguage::English);
-        let wash_groups = [MessageId::TOOL_SETTING_GROUP_WATERCOLOR, MessageId::TOOL_SETTING_GROUP_BLEED, MessageId::TOOL_SETTING_GROUP_MIXING];
-        let wash = |preset: DefaultBrushPreset| {
-            let brush = default_brush(preset);
-            let mut shown: Vec<_> = controls(preset as u32, &brush, &english).into_iter().map(|control| control.id)
-                .filter(|id| DEFINITIONS.iter().any(|d| d.id == *id && d.group.is_some_and(|group| wash_groups.contains(&group)))).collect();
-            shown.sort_unstable();
-            shown
-        };
         let dead = ["wet_edge", "edge_width", "wet_flow", "dry_flow", "distance"];
         for preset in [
             DefaultBrushPreset::WatercolorWash,
-            DefaultBrushPreset::WetWatercolor,
-            DefaultBrushPreset::WatercolorDetail,
-            DefaultBrushPreset::FlatWash,
             DefaultBrushPreset::Mop,
-            DefaultBrushPreset::Filbert,
-            DefaultBrushPreset::Rigger,
+            DefaultBrushPreset::WatercolorDetail,
+            DefaultBrushPreset::WetWatercolor,
+            DefaultBrushPreset::FlatWash,
             DefaultBrushPreset::WatercolorGlaze,
-            DefaultBrushPreset::Charger,
+            DefaultBrushPreset::DryBrush,
+            DefaultBrushPreset::Rigger,
             DefaultBrushPreset::ClearWater,
             DefaultBrushPreset::LiftingBrush,
-            DefaultBrushPreset::DryBrush,
+            DefaultBrushPreset::Filbert,
+            DefaultBrushPreset::Charger,
         ] {
             let brush = default_brush(preset);
-            assert_eq!(wash(preset), ["dilution", "paint", "pull", "water_load", "watercolor_character"], "{preset:?}");
+            let colourless = matches!(preset, DefaultBrushPreset::ClearWater | DefaultBrushPreset::LiftingBrush);
+            let chisel = matches!(preset, DefaultBrushPreset::FlatWash | DefaultBrushPreset::Filbert);
+            let shown: Vec<_> = controls(preset as u32, &brush, &english).into_iter().map(|control| control.id).collect();
+            let primary: Vec<_> = ["size", "watercolor_strength", "water_load", "angle"].into_iter()
+                .filter(|id| (*id != "watercolor_strength" || !colourless) && (*id != "angle" || chisel)).collect();
+            assert_eq!(shown[..primary.len()], primary, "{preset:?}");
+            assert_eq!(ring_defaults(preset as u32, &brush, &controls(preset as u32, &brush, &english)), primary[1 + usize::from(!colourless)..], "{preset:?}");
+            for id in ["pull", "watercolor_character_scale", "watercolor_edge_softness", "watercolor_capacity", "smoothing_strength"] {
+                assert!(shown.contains(&id), "{preset:?} shows {id}");
+            }
+            for id in WATERCOLOR_HIDDEN.into_iter().chain(dead).chain((!chisel).then_some("angle")) {
+                assert!(!shown.contains(&id), "{preset:?} hides {id}");
+                assert!(defined(id) && readable(id), "saved compatibility keeps {id} readable");
+            }
             assert!(!color_mixing_visible(&brush), "{preset:?} hides Color mixing");
-            assert_eq!(ring_defaults(preset as u32, &brush, &controls(preset as u32, &brush, &english)), ["water_load", "paint"]);
             let all_applicable: Vec<_> = applicable(preset as u32, &brush, &english).into_iter().map(|c| c.id).collect();
             for id in dead {
                 assert!(!all_applicable.contains(&id), "{preset:?} hides dead {id} from rings");
-                assert!(defined(id) && readable(id), "saved compatibility keeps {id} readable");
             }
-            for (id, value) in [("wet_edge", 0.4), ("edge_width", 3.), ("wet_flow", 0.5), ("dry_flow", 0.4), ("distance", 10.)] {
-                assert!(edit(&brush, id, value, &english).is_ok(), "{preset:?} keeps saved {id}");
+            for (id, value) in [("wet_edge", 0.4), ("edge_width", 3.), ("wet_flow", 0.5), ("dry_flow", 0.4), ("distance", 10.),
+                ("flow", 0.3), ("opacity", 0.7), ("paint", 0.2), ("spacing", 0.05), ("size_jitter", 0.1), ("rotation_jitter", 0.2),
+                ("hardness", 0.6), ("watercolor_character", 0.3), ("angle", 0.5)] {
+                let edited = edit(&brush, id, value, &english).unwrap_or_else(|e| panic!("{preset:?} keeps saved {id}: {e}"));
+                assert_eq!(super::value(&edited, id), Some(value), "{preset:?} applies saved {id}");
             }
+            assert_eq!(supports(&brush, "watercolor_strength"), !colourless, "{preset:?}");
+            assert_eq!(brush.wet_mix.dilution, if colourless { 1.0 } else { 0.0 }, "{preset:?}");
             let tip_choice = choice("watercolor_tip").unwrap();
             assert!(tip_choice.applies(&brush));
             assert_eq!((tip_choice.options)().len(), 5);
@@ -1743,7 +1820,39 @@ mod tests {
             assert!(color_mixing_visible(&default_brush(preset)), "{preset:?} keeps Color mixing");
             assert!(!choice("watercolor_tip").unwrap().applies(&default_brush(preset)));
         }
-        assert!(wash(DefaultBrushPreset::WetRound).contains(&"paint") && wash(DefaultBrushPreset::WetRound).contains(&"dilution"));
+        let wet: Vec<_> = controls(DefaultBrushPreset::WetRound as u32, &default_brush(DefaultBrushPreset::WetRound), &english).into_iter().map(|c| c.id).collect();
+        assert!(["flow", "paint", "dilution", "opacity", "hardness"].iter().all(|id| wet.contains(id)), "{wet:?}");
+    }
+
+    #[test]
+    fn watercolor_strength_sets_paint_load_and_creator_controls_map_to_their_fields() {
+        let english = Localizer::shared(UiLanguage::English);
+        let wash = default_brush(DefaultBrushPreset::WatercolorWash);
+        for (strength, amount) in [(0.0, 0.0), (0.25, 0.125), (0.5, 0.353_553_4), (0.75, 0.649_519), (1.0, 1.0)] {
+            let edited = edit(&wash, "watercolor_strength", strength, &english).unwrap();
+            assert!((edited.wet_mix.amount_of_paint - amount).abs() < 1e-6, "{strength}");
+            assert!((value(&edited, "watercolor_strength").unwrap() - strength).abs() < 1e-6, "{strength}");
+            assert_eq!((edited.flow, edited.opacity, edited.wet_mix.dilution), (wash.flow, wash.opacity, wash.wet_mix.dilution));
+        }
+        for preset in [DefaultBrushPreset::ClearWater, DefaultBrushPreset::LiftingBrush] {
+            let brush = default_brush(preset);
+            assert!(!supports(&brush, "watercolor_strength"), "{preset:?} stays colourless");
+            assert!(!paints_color(&edit(&brush, "paint", 0.5, &english).unwrap()), "{preset:?} keeps dilution");
+        }
+        let soft = edit(&wash, "watercolor_edge_softness", 0.7, &english).unwrap();
+        assert!((soft.hardness - 0.3).abs() < 1e-6);
+        assert_eq!(value(&default_brush(DefaultBrushPreset::Mop), "watercolor_edge_softness"), Some(1.0));
+        assert_eq!(edit(&wash, "watercolor_capacity", 2.5, &english).unwrap().transport.unwrap().capacity, 2.5);
+        let mop = default_brush(DefaultBrushPreset::Mop);
+        let contact = edit(&mop, "watercolor_character_scale", 1.0, &english).unwrap().contact.unwrap();
+        assert!([(contact.fiber_strength, 0.25), (contact.ridge, 0.6), (contact.hair_drag, 1.0)].iter().all(|(a, b)| (a - b).abs() < 1e-6), "{contact:?}");
+        let bare = edit(&mop, "watercolor_character_scale", 0.0, &english).unwrap().contact.unwrap();
+        assert_eq!([bare.fiber_strength, bare.ridge, bare.hair_drag], [0.0; 3]);
+        for id in ["watercolor_strength", "watercolor_character_scale", "watercolor_edge_softness", "watercolor_capacity"] {
+            assert!(edit(&default_brush(DefaultBrushPreset::WetRound), id, 0.5, &english).is_err(), "{id} is Watercolor only");
+        }
+        assert!(!supports_dynamic(&wash, "strength") && supports_dynamic(&default_brush(DefaultBrushPreset::LiquifyPush), "strength"));
+        assert_eq!(supersedes("watercolor_strength"), Some("paint"));
     }
 
     #[test]

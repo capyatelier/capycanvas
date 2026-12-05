@@ -348,18 +348,18 @@ fn switching_from_a_fine_round_to_broad_wash_reports_a_lost_brush_buffer() {
 fn all_twelve_watercolor_presets_resolve_to_a14_gpu_brush_records() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     let expected: [(DefaultBrushPreset, u32, f32, f32, f32, f32, f32, f32, f32, f32, f32); 12] = [
-        (DefaultBrushPreset::WatercolorWash, 0, 8.0, 1.0, 0.55, 1.8, 1.0, 4.0, 1.0, 1.0, 1.0),
-        (DefaultBrushPreset::WetWatercolor, 0, 10.0, 1.0, 1.3, 1.4, 0.6, 4.0, 0.6, 0.6, 1.0),
-        (DefaultBrushPreset::WatercolorDetail, 0, 4.0, 1.0, 1.3, 1.5, 1.0, 4.0, 0.5, 0.5, 0.5),
-        (DefaultBrushPreset::FlatWash, 1, 12.0, 1.0, 0.6, 1.2, 1.0, 4.0, 0.8, 0.8, 1.0),
-        (DefaultBrushPreset::Mop, 2, 18.0, 1.0, 0.5, 3.0, 0.8, 1.5, 0.5, 0.3, 0.5),
-        (DefaultBrushPreset::Filbert, 4, 10.0, 0.9, 0.8, 1.0, 1.0, 2.5, 0.8, 0.8, 1.0),
-        (DefaultBrushPreset::Rigger, 3, 4.0, 1.0, 1.4, 2.5, 0.6, 4.0, 0.6, 0.5, 0.5),
-        (DefaultBrushPreset::WatercolorGlaze, 0, 12.0, 0.85, 0.3, 1.6, 0.3, 4.0, 0.4, 0.3, 0.3),
-        (DefaultBrushPreset::Charger, 0, 7.0, 1.0, 1.4, 3.0, 0.5, 4.0, 0.5, 0.3, 0.5),
-        (DefaultBrushPreset::ClearWater, 0, 8.0, 0.8, 0.0, 1.0, 1.0, 4.0, 1.0, 1.0, 1.0),
+        (DefaultBrushPreset::WatercolorWash, 0, 8.0, 0.8, 0.5, 1.8, 1.0, 4.0, 1.0, 1.0, 1.0),
+        (DefaultBrushPreset::Mop, 2, 20.0, 0.55, 0.45, 3.0, 0.8, 1.5, 0.5, 0.3, 0.5),
+        (DefaultBrushPreset::WatercolorDetail, 0, 2.5, 0.7, 0.85, 1.5, 1.0, 4.0, 0.5, 0.5, 0.5),
+        (DefaultBrushPreset::WetWatercolor, 0, 10.0, 1.0, 0.85, 1.4, 0.6, 4.0, 0.6, 0.6, 1.0),
+        (DefaultBrushPreset::FlatWash, 1, 12.0, 0.7, 0.5, 1.2, 1.0, 4.0, 0.8, 0.8, 1.0),
+        (DefaultBrushPreset::WatercolorGlaze, 0, 12.0, 0.6, 0.33, 1.6, 0.3, 4.0, 0.4, 0.3, 0.3),
+        (DefaultBrushPreset::DryBrush, 0, 10.0, 0.25, 0.95, 1.0, 1.0, 4.0, 1.5, 1.0, 1.0),
+        (DefaultBrushPreset::Rigger, 3, 3.0, 0.9, 0.9, 2.5, 0.6, 4.0, 0.6, 0.5, 0.5),
+        (DefaultBrushPreset::ClearWater, 0, 8.0, 0.7, 0.0, 1.0, 1.0, 4.0, 1.0, 1.0, 1.0),
         (DefaultBrushPreset::LiftingBrush, 0, 8.0, 0.12, 0.0, 1.0, 1.5, 4.0, 1.0, 0.0, 1.0),
-        (DefaultBrushPreset::DryBrush, 0, 10.0, 0.2, 1.5, 1.0, 1.0, 4.0, 1.5, 1.0, 1.0),
+        (DefaultBrushPreset::Filbert, 4, 9.0, 0.75, 0.63, 1.0, 1.0, 2.5, 0.8, 0.8, 1.0),
+        (DefaultBrushPreset::Charger, 0, 7.0, 1.0, 0.85, 3.0, 0.5, 4.0, 0.5, 0.3, 0.5),
     ];
     for (preset, tip_code, r_cells, load, strength, cap_factor, pull, sharp, char_k, ridge, shear) in expected {
         let brush = layer_core::default_brush(preset);
@@ -391,7 +391,7 @@ fn all_twelve_watercolor_presets_resolve_to_a14_gpu_brush_records() {
         if strength == 0.0 {
             assert_eq!(gpu_dab.absorbance, [0.0; 3], "{preset:?} carries zero absorbance");
         } else {
-            let expected_r = -0.2f32.ln() * (strength / 1.6) * (load * cap);
+            let expected_r = -0.2f32.ln() * strength.powf(1.5) * (load * cap);
             let stock_r = init.stock[0] * gpu_dab.absorbance[0];
             assert!((stock_r - expected_r).abs() / expected_r.max(1.0) < 1e-4, "{preset:?}: {stock_r} vs {expected_r}");
         }

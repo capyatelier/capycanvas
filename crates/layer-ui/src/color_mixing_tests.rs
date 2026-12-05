@@ -334,36 +334,138 @@ fn watercolor_toolbar_bindings_edit_live_settings_and_preserve_saved_legacy_over
     let mut s = session(Platform::Gtk);
     s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
     let bound = |s: &mut UiSession<Recorder>, action: UiAction| s.dispatch(UiAction::ToolbarEdit { context: s.state.toolbar_context(), action: Box::new(action) });
-    for dead in ["wet_edge", "edge_width", "wet_flow", "dry_flow", "distance"] {
-        assert!(!s.state.tool_settings.iter().any(|setting| setting.id == dead));
+    let live = ["watercolor_strength", "water_load", "pull", "watercolor_character_scale", "watercolor_edge_softness", "watercolor_capacity"];
+    for hidden in ["wet_edge", "edge_width", "wet_flow", "dry_flow", "distance", "flow", "opacity", "dilution", "paint", "spacing", "size_jitter", "rotation_jitter", "hardness", "watercolor_character"] {
+        assert!(!s.state.tool_settings.iter().any(|setting| setting.id == hidden), "{hidden}");
     }
-    for live in ["water_load", "paint", "pull", "dilution"] {
-        assert!(s.state.tool_settings.iter().any(|setting| setting.id == live));
+    for id in live {
+        assert!(s.state.tool_settings.iter().any(|setting| setting.id == id), "{id}");
     }
-    bound(&mut s, UiAction::SetToolSetting { id: "dilution".into(), value: 0.3 }).unwrap();
-    assert_eq!(s.engine.configured_brush().wet_mix.dilution, 0.3);
     bound(&mut s, UiAction::Invoke { command: CommandId::ColorMixClassic }).unwrap();
     assert_eq!(s.engine.configured_brush().wet_mix.mix_space, ColorMixSpace::Classic);
     assert!(!s.state.tool_actions.iter().any(|action| action.group() == Some(ToolActionGroup::ColorMixing)));
 
+    let legacy = [("flow", 0.3), ("paint", 0.2), ("dilution", 0.3), ("opacity", 0.7), ("hardness", 0.6), ("spacing", 0.05),
+        ("size_jitter", 0.1), ("rotation_jitter", 0.2), ("edge_width", 6.0), ("wet_edge", 0.5)];
     let mut saved_value = serde_json::to_value(s.editing_state()).unwrap();
-    saved_value["tools"]["overrides"][(DefaultBrushPreset::WatercolorWash as u32).to_string()]["edge_width"] = serde_json::json!(6.0);
-    saved_value["tools"]["overrides"][(DefaultBrushPreset::WatercolorWash as u32).to_string()]["wet_edge"] = serde_json::json!(0.5);
+    for (id, value) in legacy {
+        saved_value["tools"]["overrides"][(DefaultBrushPreset::WatercolorWash as u32).to_string()][id] = serde_json::json!(value);
+    }
     let mut reopened = session(Platform::Gtk);
     reopened.restore_editing(EditingState::restore(&saved_value.to_string(), &Localizer::shared(UiLanguage::English))).unwrap();
     reopened.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
     let brush = reopened.engine.configured_brush();
-    assert_eq!((brush.wet_mix.dilution, brush.wet_mix.mix_space, brush.rendering.edge_width, brush.rendering.wet_edge), (0.3, ColorMixSpace::Classic, 6.0, 0.5));
-    bound(&mut reopened, UiAction::StepToolSetting { id: "dilution".into(), steps: 1. }).unwrap();
-    assert!(reopened.engine.configured_brush().wet_mix.dilution > 0.3);
+    assert_eq!((brush.flow, brush.wet_mix.amount_of_paint, brush.wet_mix.dilution, brush.opacity, brush.hardness, brush.spacing),
+        (0.3, 0.2, 0.3, 0.7, 0.6, 0.05));
+    assert_eq!((brush.shape.size_jitter, brush.shape.rotation_jitter, brush.rendering.edge_width, brush.rendering.wet_edge, brush.wet_mix.mix_space),
+        (0.1, 0.2, 6.0, 0.5, ColorMixSpace::Classic));
+    let shown = |s: &UiSession<Recorder>, id: &str| s.state.tool_settings.iter().find(|setting| setting.id == id).unwrap().value;
+    assert!((shown(&reopened, "watercolor_strength") - layer_core::watercolor_strength(0.2)).abs() < 1e-6);
+    assert!((shown(&reopened, "watercolor_edge_softness") - 0.4).abs() < 1e-6);
     let value = crate::tool_settings::value;
-    let defaults = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
-    for id in ["water_load", "paint", "pull", "dilution"] {
+    let defaults = crate::tools::defaults(DefaultBrushPreset::WatercolorWash);
+    for id in live {
         let step = if id == "water_load" { -1. } else { 1. };
         bound(&mut reopened, UiAction::StepToolSetting { id: id.into(), steps: step }).unwrap();
-        assert_ne!(value(reopened.engine.configured_brush(), id), value(&defaults, id));
+        assert_ne!(value(reopened.engine.configured_brush(), id), value(&defaults, id), "{id}");
         bound(&mut reopened, UiAction::ResetToolSetting { id: id.into() }).unwrap();
-        assert_eq!(value(reopened.engine.configured_brush(), id), value(&defaults, id));
+        assert_eq!(value(reopened.engine.configured_brush(), id), value(&defaults, id), "{id}");
+    }
+    let brush = reopened.engine.configured_brush();
+    assert_eq!((brush.wet_mix.amount_of_paint, brush.hardness), (defaults.wet_mix.amount_of_paint, defaults.hardness), "reset replaces the legacy keys it supersedes");
+    assert_eq!((brush.flow, brush.wet_mix.dilution, brush.opacity, brush.spacing), (0.3, 0.3, 0.7, 0.05), "hidden legacy keys stay applied");
+    assert_eq!(crate::ToolbarNumericBinding::BrushStrength.field(&reopened.state).unwrap().id, "watercolor_strength");
+    reopened.dispatch(UiAction::SetBrushStrength { value: 0.75 }).unwrap();
+    assert!((reopened.engine.configured_brush().wet_mix.amount_of_paint - 0.649_519).abs() < 1e-5, "the toolbar and ring Strength set paint load");
+}
+
+#[test]
+fn non_brush_tools_do_not_edit_hidden_watercolor_opacity() {
+    let preset = DefaultBrushPreset::WatercolorWash as u32;
+    let mut s = session(Platform::Gtk);
+    let legacy = 0.7;
+    s.tools.set_override(preset, "opacity", legacy, &s.state.localization).unwrap();
+    s.select_brush(preset).unwrap();
+    let before = s.engine.configured_brush().clone();
+    for command in [CommandId::Fill, CommandId::Gradient, CommandId::Figure, CommandId::LassoFill] {
+        s.dispatch(UiAction::Invoke { command }).unwrap();
+        let offered = s.state.tool_settings.iter().any(|setting| setting.id == "opacity");
+        let edited = s.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 0.2 });
+        assert_eq!(edited.is_ok(), offered, "{command:?} only accepts offered controls");
+        assert_eq!(s.dispatch(UiAction::SetBrushOpacity { value: 0.3 }).is_ok(), offered);
+        s.select_brush(preset).unwrap();
+        assert_eq!(s.engine.configured_brush().opacity, before.opacity, "{command:?} changed Watercolor's hidden opacity");
+        assert_eq!(s.engine.configured_brush().wet_mix.amount_of_paint, before.wet_mix.amount_of_paint);
+    }
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let mut restored = session(Platform::Gtk);
+    restored.restore_editing(EditingState::restore(&saved, &Localizer::shared(UiLanguage::English))).unwrap();
+    restored.select_brush(preset).unwrap();
+    assert_eq!(restored.engine.configured_brush().opacity, legacy, "released opacity still survives reading and writing");
+}
+
+#[test]
+fn watercolor_strength_returns_to_its_preset_without_a_change() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut tools = crate::tools::ToolMemory::default();
+    for (preset, authored) in [(DefaultBrushPreset::WatercolorWash, 0.5), (DefaultBrushPreset::Mop, 0.45)] {
+        let id = preset as u32;
+        let initial = tools.brush(id).unwrap();
+        let projected = crate::tool_settings::value(&initial, "watercolor_strength").unwrap();
+        for returned in [authored, projected] {
+            tools.set_override(id, "watercolor_strength", 0.8, &en).unwrap();
+            assert!(tools.values(id).overrides.contains_key("watercolor_strength"));
+            assert!(!tools.has_changes(id), "Strength is a working setting");
+            tools.set_override(id, "watercolor_strength", returned, &en).unwrap();
+            assert!(!tools.values(id).overrides.contains_key("watercolor_strength"), "{preset:?} returning to Strength {returned} leaves no override");
+            assert_eq!(tools.brush(id).unwrap().wet_mix.amount_of_paint, initial.wet_mix.amount_of_paint);
+        }
+    }
+}
+
+#[test]
+fn converted_liquify_copies_keep_deformation_strength_separate_from_watercolor_paint() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut tools = crate::tools::ToolMemory::default();
+    let original = DefaultBrushPreset::LiquifyPush as u32;
+    tools.set_override(original, "strength", 0.2, &en).unwrap();
+    let liquify = tools.duplicate(original, &en).unwrap();
+    assert_eq!(tools.brush(liquify).unwrap().deform.strength, 0.2);
+    tools.set_brush_type(liquify, crate::BrushType::Watercolor).unwrap();
+    let load = tools.brush(liquify).unwrap().wet_mix.amount_of_paint;
+    let wash = tools.duplicate(liquify, &en).unwrap();
+    let saved = serde_json::to_string(&tools).unwrap();
+    let mut tools: crate::tools::ToolMemory = serde_json::from_str(&saved).unwrap();
+    tools.drop_unreadable();
+    assert_eq!(tools.brush(wash).unwrap().wet_mix.amount_of_paint, load);
+
+    tools.set_override(wash, "watercolor_strength", 0.75, &en).unwrap();
+    let wash = tools.duplicate(wash, &en).unwrap();
+    tools.set_override(wash, "paint", 0.25, &en).unwrap();
+    let copy = tools.duplicate(wash, &en).unwrap();
+    tools.update_default(wash).unwrap();
+    for id in [wash, copy] { assert_eq!(tools.brush(id).unwrap().wet_mix.amount_of_paint, 0.25); }
+
+    let clear = DefaultBrushPreset::ClearWater as u32;
+    tools.set_override(clear, "dilution", 0.5, &en).unwrap();
+    tools.set_override(clear, "watercolor_strength", 0.8, &en).unwrap();
+    assert_eq!(tools.brush(clear).unwrap().wet_mix.amount_of_paint, layer_core::watercolor_paint_amount(0.8));
+}
+
+#[test]
+fn copying_a_custom_wash_keeps_its_edited_character() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut tools = crate::tools::ToolMemory::default();
+    let mop = DefaultBrushPreset::Mop as u32;
+    tools.set_override(mop, "watercolor_character", 0.3, &en).unwrap();
+    let own = tools.duplicate(mop, &en).unwrap();
+    for value in [0., 1.] {
+        tools.set_override(own, "watercolor_character_scale", value, &en).unwrap();
+        let before = tools.brush(own).unwrap().contact.unwrap();
+        let copy = tools.duplicate(own, &en).unwrap();
+        tools.update_default(own).unwrap();
+        for id in [own, copy] { assert_eq!(tools.brush(id).unwrap().contact.unwrap(), before); }
+        if value > 0. { assert!(before.ridge > 0. && before.hair_drag > 0.); }
     }
 }
 

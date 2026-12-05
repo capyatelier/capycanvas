@@ -2666,7 +2666,8 @@ fn cost_ladder_gpu_skips_coarse_on_momentum_off_and_zeroes_velocity_on_resume() 
     let extent = [256, 256];
     let layer = paint_document(extent, "cost ladder gpu");
     let target = target(&layer);
-    let style = wash();
+    let mut style = wash();
+    style.transport.as_mut().unwrap().water_load = 1.0;
     let non_tick = 2_000_000u64;
 
     let seed = blue([96., 128.], 28.);

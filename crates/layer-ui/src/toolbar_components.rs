@@ -117,16 +117,14 @@ impl ToolbarNumericBinding {
             Self::BrushStrength => "flow",
         }
     }
+    pub fn bound_setting<'a>(&self, settings: &'a [ToolSetting]) -> Option<&'a ToolSetting> {
+        settings.iter().find(|field| match self {
+            Self::BrushSize => field.id == "size",
+            Self::BrushStrength => matches!(field.id, "flow" | "strength" | "watercolor_strength"),
+        })
+    }
     pub fn field(&self, state: &UiState) -> Option<ToolSetting> {
-        let id = match self {
-            Self::BrushSize => "size",
-            Self::BrushStrength => state.tool_settings.iter().find(|f| f.id == "flow" || f.id == "strength")?.id,
-        };
-        state
-            .tool_settings
-            .iter()
-            .find(|f| f.id == id)
-            .cloned()
+        self.bound_setting(&state.tool_settings).cloned()
             .map(|mut field| {
                 field.numeric = self.numeric();
                 field
@@ -716,7 +714,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "opacity" => "opacity",
         "flow" => "flow",
         "smoothing_strength" => "edge-smooth",
-        "hardness" => "hardness",
+        "hardness" | "watercolor_edge_softness" => "hardness",
         "roundness" => "ellipse",
         "material_hardness" => "material-hardness",
         "spacing" | "spacing_jitter" => "brush-spacing",
@@ -743,7 +741,7 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "tilt_gradation" => "pen-tilt",
         "bristle_scale" => "bristle-scale",
         "paint" | "bristle_load" => "paint-load",
-        "water_load" => "water",
+        "water_load" | "watercolor_capacity" => "water",
         "pull" => "color-pickup",
         "dilution" => "dilution",
         "wet_edge" => "edge-strength",
@@ -756,12 +754,12 @@ pub fn tool_setting_icon(id: &str) -> &'static str {
         "transform_y" => "position-y",
         "selection_feather" => "feather",
         "edge_offset" => "expand",
-        "strength" => "strength",
+        "strength" | "watercolor_strength" => "strength",
         "distortion" => "distort",
         "momentum" => "motion-blur",
         "tolerance" => "color-select",
         "spread" => "spread",
-        "streaks" | "watercolor_character" => "streaks",
+        "streaks" | "watercolor_character_scale" => "streaks",
         "sharpness" => "sharpen",
         "texture_kept" => "frequency-separation",
         "blend_lightness" => "blend-lightness",

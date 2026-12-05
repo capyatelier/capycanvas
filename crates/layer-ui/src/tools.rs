@@ -226,21 +226,21 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
         MessageId::BRUSH_PRESET_WATERCOLOR_WASH,
         ToolGroup::Watercolor,
     ),
+    (DefaultBrushPreset::Mop, MessageId::BRUSH_PRESET_MOP, ToolGroup::Watercolor),
+    (DefaultBrushPreset::WatercolorDetail, MessageId::BRUSH_PRESET_WATERCOLOR_DETAIL, ToolGroup::Watercolor),
     (
         DefaultBrushPreset::WetWatercolor,
         MessageId::BRUSH_PRESET_WET_WATERCOLOR,
         ToolGroup::Watercolor,
     ),
-    (DefaultBrushPreset::WatercolorDetail, MessageId::BRUSH_PRESET_WATERCOLOR_DETAIL, ToolGroup::Watercolor),
     (DefaultBrushPreset::FlatWash, MessageId::BRUSH_PRESET_FLAT_WASH, ToolGroup::Watercolor),
-    (DefaultBrushPreset::Mop, MessageId::BRUSH_PRESET_MOP, ToolGroup::Watercolor),
-    (DefaultBrushPreset::Filbert, MessageId::BRUSH_PRESET_FILBERT, ToolGroup::Watercolor),
-    (DefaultBrushPreset::Rigger, MessageId::BRUSH_PRESET_RIGGER, ToolGroup::Watercolor),
     (DefaultBrushPreset::WatercolorGlaze, MessageId::BRUSH_PRESET_WATERCOLOR_GLAZE, ToolGroup::Watercolor),
-    (DefaultBrushPreset::Charger, MessageId::BRUSH_PRESET_CHARGER, ToolGroup::Watercolor),
+    (DefaultBrushPreset::DryBrush, MessageId::BRUSH_PRESET_DRY_BRUSH, ToolGroup::Watercolor),
+    (DefaultBrushPreset::Rigger, MessageId::BRUSH_PRESET_RIGGER, ToolGroup::Watercolor),
     (DefaultBrushPreset::ClearWater, MessageId::BRUSH_PRESET_CLEAR_WATER, ToolGroup::Watercolor),
     (DefaultBrushPreset::LiftingBrush, MessageId::BRUSH_PRESET_LIFTING_BRUSH, ToolGroup::Watercolor),
-    (DefaultBrushPreset::DryBrush, MessageId::BRUSH_PRESET_DRY_BRUSH, ToolGroup::Watercolor),
+    (DefaultBrushPreset::Filbert, MessageId::BRUSH_PRESET_FILBERT, ToolGroup::Watercolor),
+    (DefaultBrushPreset::Charger, MessageId::BRUSH_PRESET_CHARGER, ToolGroup::Watercolor),
     (DefaultBrushPreset::LoadedOil, MessageId::BRUSH_PRESET_LOADED_OIL, ToolGroup::Oil),
     (
         DefaultBrushPreset::PaletteKnife,
@@ -727,6 +727,18 @@ pub struct ToolMemory {
     #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
     next_brush: Option<u32>,
 }
+fn overlay_settings(settings: &mut BTreeMap<String, f32>, overrides: &BTreeMap<String, f32>) {
+    for key in overrides.keys() {
+        if let Some(previous) = crate::tool_settings::supersedes(key) { settings.remove(previous); }
+    }
+    settings.extend(overrides.iter().map(|(key, &value)| (key.clone(), value)));
+}
+
+fn ordered_settings(values: &BTreeMap<String, f32>) -> impl Iterator<Item = (&String, &f32)> {
+    let scale = "watercolor_character_scale";
+    values.get_key_value(scale).into_iter().chain(values.iter().filter(move |(key, _)| key.as_str() != scale))
+}
+
 impl ToolMemory {
     pub(crate) fn command_preset(&self, command: CommandId) -> Option<u32> {
         Some(match command {
@@ -761,20 +773,19 @@ impl ToolMemory {
     }
     pub fn set_override(&mut self, id: u32, setting: &str, value: f32, localizer: &Localizer) -> Result<(), String> {
         let defaults = self.type_defaults(id)?;
-        crate::tool_settings::edit(&defaults, setting, value, localizer)?;
+        let edited = crate::tool_settings::edit(&defaults, setting, value, localizer)?;
         let default = crate::tool_settings::value(&defaults, setting).ok_or("Unknown tool setting")?;
-        if value == default {
-            if let Some(values) = self.overrides.get_mut(&id) {
-                values.remove(setting);
-                if values.is_empty() {
-                    self.overrides.remove(&id);
-                }
-            }
+        let values = self.overrides.entry(id).or_default();
+        if let Some(superseded) = crate::tool_settings::supersedes(setting) {
+            values.remove(superseded);
+        }
+        if edited == defaults || value == default {
+            values.remove(setting);
         } else {
-            self.overrides
-                .entry(id)
-                .or_default()
-                .insert(setting.into(), value);
+            values.insert(setting.into(), value);
+        }
+        if values.is_empty() {
+            self.overrides.remove(&id);
         }
         Ok(())
     }
@@ -1046,23 +1057,21 @@ impl ToolMemory {
             Some(target) => crate::brush_settings::rebase_brush_for_type(&brush, target),
             None => brush,
         };
-        values.retain(|setting, &mut value| {
+        let mut unreadable = Vec::new();
+        for (setting, &value) in ordered_settings(values) {
             let apply = if rebased {
                 crate::tool_settings::supports(&current, setting)
             } else {
                 crate::tool_settings::reads(&current, setting)
             };
-            if !apply {
-                return true;
-            }
-            match crate::tool_settings::edit_value(&current, setting, value) {
-                Ok(next) => {
-                    current = next;
-                    true
+            if apply {
+                match crate::tool_settings::edit_value(&current, setting, value) {
+                    Ok(next) => current = next,
+                    Err(_) => unreadable.push(setting.clone()),
                 }
-                Err(_) => false,
             }
-        });
+        }
+        for key in unreadable { values.remove(&key); }
     }
     pub(crate) fn drop_unreadable(&mut self) {
         for own in self.brushes.values_mut() {
@@ -1141,7 +1150,7 @@ impl ToolMemory {
     pub(crate) fn duplicate(&mut self, id: u32, localizer: &Localizer) -> Result<u32, String> {
         let base = self.base(id)? as u32;
         let mut settings = self.brushes.get(&id).map(|own| own.settings.clone()).unwrap_or_default();
-        settings.extend(self.overrides.get(&id).into_iter().flatten().map(|(setting, &value)| (setting.clone(), value)));
+        if let Some(overrides) = self.overrides.get(&id) { overlay_settings(&mut settings, overrides); }
         let mut colors = self.brushes.get(&id).map(|own| own.colors.clone()).unwrap_or_default();
         colors.extend(self.colors.get(&id).into_iter().flatten().map(|(setting, &value)| (setting.clone(), value)));
         let mut curves = self.brushes.get(&id).map(|own| own.curves.clone()).unwrap_or_default();
@@ -1176,14 +1185,9 @@ impl ToolMemory {
         }
         let own = self.brushes.get_mut(&id).ok_or("Only your own brushes can update their default")?;
         if let Some(overrides) = self.overrides.remove(&id) {
-            let mut working = BTreeMap::new();
-            for (key, value) in overrides {
-                if crate::tool_settings::is_working_setting(&key) {
-                    working.insert(key, value);
-                } else {
-                    own.settings.insert(key, value);
-                }
-            }
+            let (working, authoring): (BTreeMap<_, _>, _) = overrides.into_iter()
+                .partition(|(key, _)| crate::tool_settings::is_working_setting(key));
+            overlay_settings(&mut own.settings, &authoring);
             if !working.is_empty() {
                 self.overrides.insert(id, working);
             }
@@ -1222,6 +1226,7 @@ impl ToolMemory {
         }
     }
     pub(crate) fn set_values(&mut self, id: u32, mut values: crate::brush_settings::BrushValues) {
+        values.keep_working_overrides(self.overrides.get(&id));
         if let Some(own) = self.brushes.get_mut(&id) {
             if let Some(baseline) = values.baseline { own.settings = baseline; }
             if let Some(baseline_colors) = values.baseline_colors { own.colors = baseline_colors; }
@@ -1229,14 +1234,6 @@ impl ToolMemory {
             if let Some(baseline_tip) = values.baseline_tip { own.tip = baseline_tip; }
             if let Some(baseline_texture) = values.baseline_texture { own.texture = baseline_texture; }
             if let Some(baseline_brush_type) = values.baseline_brush_type { own.brush_type = baseline_brush_type; }
-        }
-        values.overrides.retain(|key, _| !crate::tool_settings::is_working_setting(key));
-        if let Some(existing) = self.overrides.get(&id) {
-            for (key, &value) in existing {
-                if crate::tool_settings::is_working_setting(key) {
-                    values.overrides.insert(key.clone(), value);
-                }
-            }
         }
         if values.overrides.is_empty() { self.overrides.remove(&id); } else { self.overrides.insert(id, values.overrides); }
         if values.colors.is_empty() { self.colors.remove(&id); } else { self.colors.insert(id, values.colors); }
@@ -1334,6 +1331,9 @@ impl ToolMemory {
         self.defaults_in(id, layer_core::color::RgbSpace::Srgb)
     }
     pub(crate) fn defaults_in(&self, id: u32, space: layer_core::color::RgbSpace) -> Result<BrushSnapshot, String> {
+        self.own_defaults(id, space, false)
+    }
+    fn own_defaults(&self, id: u32, space: layer_core::color::RgbSpace, replace_character: bool) -> Result<BrushSnapshot, String> {
         let mut base = defaults(self.base(id)?);
         let transform = layer_core::color::RgbSpace::Srgb.linear_transform(space);
         for color in [&mut base.color_rgba_linear, &mut base.color_dynamics.secondary_color_rgba_linear] {
@@ -1342,7 +1342,16 @@ impl ToolMemory {
         }
         let base_id = self.base_id(id);
         match self.brushes.get(&id) {
-            Some(own) => Self::configured(base_id, base, &own.settings, &own.colors, &own.curves, own.tip.as_ref(), own.texture.as_ref(), own.brush_type, space),
+            Some(own) => {
+                let mut remaining;
+                let settings = if replace_character && (own.settings.contains_key("watercolor_character") || own.settings.contains_key("watercolor_character_scale")) {
+                    remaining = own.settings.clone();
+                    remaining.remove("watercolor_character");
+                    remaining.remove("watercolor_character_scale");
+                    &remaining
+                } else { &own.settings };
+                Self::configured(base_id, base, settings, &own.colors, &own.curves, own.tip.as_ref(), own.texture.as_ref(), own.brush_type, space)
+            }
             None => Ok(base),
         }
     }
@@ -1357,7 +1366,8 @@ impl ToolMemory {
         })
     }
     pub fn brush(&self, id: u32) -> Result<BrushSnapshot, String> {
-        let defaults = self.defaults(id)?;
+        let replace_character = self.overrides.get(&id).is_some_and(|values| values.contains_key("watercolor_character_scale"));
+        let defaults = self.own_defaults(id, layer_core::color::RgbSpace::Srgb, replace_character)?;
         let empty_overrides = BTreeMap::new();
         let empty_colors = BTreeMap::new();
         let empty_curves = BTreeMap::new();
@@ -1390,7 +1400,7 @@ impl ToolMemory {
             Some(target) => crate::brush_settings::rebase_brush_for_type(&brush, target),
             None => brush,
         };
-        let mut brush = values.iter().try_fold(brush, |brush, (setting, &value)| {
+        let mut brush = ordered_settings(values).try_fold(brush, |brush, (setting, &value)| {
             let apply = if rebased {
                 crate::tool_settings::supports(&brush, setting)
             } else {
@@ -1533,7 +1543,7 @@ mod tests {
         for tool in Tool::ALL {
             assert_eq!(self::tool(tool.default_preset()), tool);
         }
-        let expected_ids = [20, 21, 67, 70, 71, 72, 73, 68, 74, 69, 75, 76];
+        let expected_ids = [20, 71, 67, 21, 70, 68, 76, 73, 69, 75, 72, 74];
         let actual_ids: Vec<u32> = group_presets(ToolGroup::Watercolor).collect();
         assert_eq!(actual_ids, expected_ids);
         let english = Localizer::shared(UiLanguage::English);
@@ -1542,17 +1552,17 @@ mod tests {
             actual_labels,
             [
                 "Round Wash",
-                "Wet-in-Wet Round",
+                "Broad Wash",
                 "Detail Round",
+                "Wet-in-Wet Round",
                 "Flat Wash",
-                "Mop",
-                "Filbert",
-                "Rigger",
                 "Glaze",
-                "Charger",
+                "Dry Brush",
+                "Rigger",
                 "Clear Water",
                 "Lifting Brush",
-                "Dry Brush",
+                "Filbert",
+                "Charger",
             ]
         );
         assert_eq!(ToolGroup::Watercolor.default_preset(), DefaultBrushPreset::WatercolorWash as u32);

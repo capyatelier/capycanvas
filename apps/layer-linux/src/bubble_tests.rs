@@ -1977,7 +1977,7 @@ fn native_blender_control_profiles() {
             d.w.dispatch(UiAction::SelectBrush { id: preset as u32 });
             pump(150);
             let settings = state(&d.w).tool_settings;
-            let primary: Vec<_> = settings.iter().filter(|c| c.group_id.is_empty() && !matches!(c.id, "size" | "flow" | "strength" | "smoothing_strength")).map(|c| c.id).collect();
+            let primary: Vec<_> = settings.iter().filter(|c| c.group_id.is_empty() && !matches!(c.id, "size" | "flow" | "strength" | "watercolor_strength" | "smoothing_strength")).map(|c| c.id).collect();
             assert_eq!(primary, expected, "{theme:?}/{preset:?}");
             let panel = d.w.panel_widget(Panel::ToolSettings);
             let rendered: Vec<_> = widgets(&panel).filter(|widget| widget.widget_name().starts_with("tool-setting-") && widget.is::<crate::number_control::NumberControl>()).map(|widget| widget.widget_name().trim_start_matches("tool-setting-").to_owned()).collect();

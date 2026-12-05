@@ -486,7 +486,7 @@ function Short-FanDocumentKey{
 }
 function Invoke-ShortFanChecks{
     $document=Short-FanDocumentKey;$evidence=[Collections.Generic.List[object]]::new()
-    foreach($spec in @(@{group='watercolor';presets=@(20,21,67,70,71,72,73,68,74,69,75,76)},@{group='pencil';presets=@(2,25,26)})){
+    foreach($spec in @(@{group='watercolor';presets=@(20,71,67,21,70,68,76,73,69,75,72,74)},@{group='pencil';presets=@(2,25,26)})){
         $area=(Model).layout.work_area;$id=Slider-Medium $spec.group ($area.x+$area.width*.5) ($area.y+$area.height*.5)
         foreach($pose in @(@{name='center';x=.5;y=.5},@{name='corner';x=.96;y=.96})){
             $area=(Model).layout.work_area;Move-BubbleVisual $id ($area.x+$area.width*$pose.x) ($area.y+$area.height*$pose.y)
@@ -513,7 +513,7 @@ function Invoke-ShortFanChecks{
         Wait-Until {$null -eq (Packet $id)} 'Short-fan fixture did not put its medium back'
     }
     [IO.File]::WriteAllText((Join-Path $run 'short-fans.json'),($evidence.ToArray()|ConvertTo-Json -Depth 80),[Text.UTF8Encoding]::new($false))
-    $checks.Add('Watercolor-two-and-Pencil-three-native-preset-hit-face-dismissal-and-immediate-halo')
+    $checks.Add('Watercolor-twelve-and-Pencil-three-native-preset-hit-face-dismissal-and-immediate-halo')
 }
 function Restart-BubbleReview([string]$LogName='restart-stderr.log',$SavedState=$null){
     & (Join-Path $PSScriptRoot 'exercise-window.ps1') -ProcessId $review.Id -WindowHandle $drawingWindow.ToInt64() -Action Close -DiscardUnsaved|Out-Null

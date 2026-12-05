@@ -534,7 +534,7 @@ extension XCTestCase {
             ("Pencil", "Pencil", ["Pencil", "Pointy Pencil", "Shading Pencil"]),
             ("Pencil", "Pastel", ["Chalk", "Pastel Block", "Charcoal", "Crayon"]),
             ("Paint Brush", "Paint", ["Paintbrush", "Bristle Paintbrush", "Textured Flat", "Dry Scumble", "Transparent Glaze", "Opaque Gouache", "Multiply Glaze", "Dual Texture"]),
-            ("Paint Brush", "Watercolor", ["Round Wash", "Wet-in-Wet Round", "Detail Round", "Flat Wash", "Mop", "Filbert", "Rigger", "Glaze", "Charger", "Clear Water", "Lifting Brush", "Dry Brush"]),
+            ("Paint Brush", "Watercolor", ["Round Wash", "Broad Wash", "Detail Round", "Wet-in-Wet Round", "Flat Wash", "Glaze", "Dry Brush", "Rigger", "Clear Water", "Lifting Brush", "Filbert", "Charger"]),
             ("Paint Brush", "Oil paint", ["Loaded Oil", "Palette Knife", "Wet Round", "Mixing Brush"]),
             ("Airbrush", "Airbrush", ["Airbrush", "Spray"]), ("Eraser", "Eraser", ["Eraser"]),
         ]
@@ -559,7 +559,7 @@ extension XCTestCase {
                 XCTAssertEqual(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "brush-")).count,
                     presets.count == 1 ? 0 : presets.count)
                 editPaintSize("120", in: app)
-                XCTAssertTrue(app.buttons["number-value-tool-opacity"].exists)
+                XCTAssertEqual(app.buttons["number-value-tool-opacity"].exists, group != "Watercolor")
                 if tool == "Pencil" {
                     let history = ["Undo", "Redo"].map { app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@", "toolbar-tile-commands-", $0)).firstMatch }
                     let historyBefore = history.map(\.isEnabled), paperBefore = settledEditorPixels(in: app)

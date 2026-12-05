@@ -257,7 +257,8 @@ fn toolbar_options_follow_tools_and_preserve_completion_actions() {
         (P::GPen, vec!["size", "flow", "hardness"]),
         (P::BristlePaintbrush, vec!["size", "flow", "bristle_load", "bristle_scale"]),
         (P::WetRound, vec!["size", "flow", "paint", "pull"]),
-        (P::WatercolorWash, vec!["size", "flow", "water_load", "paint"]),
+        (P::WatercolorWash, vec!["size", "watercolor_strength", "water_load"]),
+        (P::FlatWash, vec!["size", "watercolor_strength", "water_load", "angle"]),
         (P::Smudge, vec!["size", "flow", "pull"]),
         (P::LiquifyPush, vec!["size", "strength"]),
     ] {
@@ -1515,8 +1516,9 @@ fn slider_stamp_plan_accepts_every_builtin_tool_context() {
         s.dispatch(UiAction::SelectBrush{id:choice.id}).unwrap();
         assert_eq!((s.state().toolbar_context().brush,s.state().brush.tool),(choice.id,crate::tools::tool(choice.id)));
         let brush=s.engine.configured_brush();brush.validate().unwrap();
-        let strength=ToolbarNumericBinding::BrushStrength.field(s.state()).unwrap().value;
-        assert!(strength>0.,"{}: default Strength",choice.label);
+        let strength=ToolbarNumericBinding::BrushStrength.field(s.state()).map(|field|field.value);
+        let colourless=brush.execution_class()==layer_core::BrushExecution::Watercolor && brush.wet_mix.dilution>=1.;
+        assert_eq!(strength.is_some_and(|strength|strength>0.),!colourless,"{}: default Strength",choice.label);
         let (request,extent)=s.stamp_request().unwrap();
         assert!(!request.bounds.is_empty() && extent.is_finite() && extent>0.,"{}: footprint",choice.label);
         assert!([request.bounds.min.x,request.bounds.min.y,request.bounds.max.x,request.bounds.max.y]
@@ -1525,7 +1527,7 @@ fn slider_stamp_plan_accepts_every_builtin_tool_context() {
         assert!((0.0..=1.0).contains(&request.style.opacity));
         assert_eq!((request.style.tip,request.style.execution),(brush.tip.clone(),brush.execution_class()));
         let shape_only=matches!(crate::tools::tool(choice.id),Tool::Eraser|Tool::Blend|Tool::Liquify|Tool::Clone|Tool::Heal|Tool::SpotHeal);
-        assert_eq!(request.shape_strength,shape_only.then_some(strength),"{}: tool semantics",choice.label);
+        assert_eq!(request.shape_strength,strength.filter(|_|shape_only),"{}: tool semantics",choice.label);
         for dab in request.dabs {
             assert!(dab.radii.into_iter().all(|r|r>0.));
             assert!([dab.center.x,dab.center.y,dab.flow,dab.hardness].into_iter()

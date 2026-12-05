@@ -244,7 +244,7 @@ pub(crate) fn target_rect(state: &HostState, layout: &LayoutTree, target: Target
             pt, PP::Slider { id: SliderId::ToolbarSize(_) | SliderId::ToolSetting("size"), .. }
         )),
         Q::OpacitySlider => fp(&|pt| matches!(pt, PP::Slider {
-            id: SliderId::ToolbarStrength(_) | SliderId::ToolSetting("opacity" | "flow" | "strength"), ..
+            id: SliderId::ToolbarStrength(_) | SliderId::ToolSetting("opacity" | "flow" | "strength" | "watercolor_strength"), ..
         })),
         Q::LayerOpacitySlider => fp(&|pt| matches!(pt, PP::Slider { id: SliderId::LayerOpacity(_), .. })),
         Q::BrushesList => fp(&|pt| matches!(pt, PP::ScrollArea { key, .. } if *key == scroll_keys::BRUSHES)),

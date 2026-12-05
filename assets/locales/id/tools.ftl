@@ -87,7 +87,7 @@ brush-preset-watercolor-detail = Kuas Bulat Detail
 brush-preset-watercolor-glaze = Sapuan Tipis
 brush-preset-clear-water = Air Jernih
 brush-preset-flat-wash = Kuas Pipih Sapuan
-brush-preset-mop = Kuas Mop
+brush-preset-mop = Kuas Sapuan Lebar
 brush-preset-filbert = Kuas Filbert
 brush-preset-rigger = Kuas Rigger
 brush-preset-charger = Kuas Muat Warna
@@ -314,7 +314,9 @@ tool-setting-tonal-lower-tooltip = Dari — batas bawah dalam stop relatif terha
 tool-setting-tonal-upper-tooltip = Hingga — batas atas dalam stop relatif terhadap putih acuan (0)
 
 tool-setting-water-load = Muatan air
+tool-setting-watercolor-capacity = Daya tampung
 tool-setting-watercolor-character = Karakter kuas
+tool-setting-watercolor-edge-softness = Kelembutan tepi
 
 tool-setting-wet-edge = Kekuatan tepi
 
@@ -605,6 +607,7 @@ tool-setting-about-wet-flow = Seberapa bebas warna mengalir ke cat basah.
 tool-setting-about-dry-flow = Seberapa mudah warna merambat ke kertas kering.
 tool-setting-about-distance = Seberapa jauh warna bisa merembes dalam satu langkah.
 tool-setting-about-water-load = Seberapa banyak air yang ditinggalkan setiap goresan di kertas.
+tool-setting-about-watercolor-edge-softness = Seberapa lembut tepi sapuan.
 tool-setting-about-watercolor-tip = Bentuk bulu kuas saat menyentuh kertas.
 tool-setting-about-watercolor-character = Seberapa jelas bekas bulu kuas pada sapuan.
 tool-setting-about-distortion = Memecah lengkungan menjadi kepingan kasar yang tersebar.

@@ -3946,6 +3946,7 @@ fn native_tool_and_color_panels() {
             let shape = named::<gtk::DropDown>(&panel, "tool-choice-watercolor_tip");
             assert!(shape.is_mapped());
             assert_eq!(shape.selected(), tip);
+            assert_eq!(find_named(&panel, "tool-setting-angle").is_some_and(|widget| widget.is_mapped()), tip != 0);
         }
         assert!(
             w.panel_widget(Panel::ToolSettings)
@@ -3966,13 +3967,13 @@ fn native_tool_and_color_panels() {
     w.dispatch(UiAction::SelectBrush {
         id: layer_core::DefaultBrushPreset::WetWatercolor as u32,
     });
-    let flow = named::<crate::number_control::NumberControl>(&w.panel_widget(Panel::ToolSettings), "tool-setting-flow");
-    edit_number(&flow, "25+10");
+    let strength = named::<crate::number_control::NumberControl>(&w.panel_widget(Panel::ToolSettings), "tool-setting-watercolor_strength");
+    edit_number(&strength, "25+10");
     assert!(
         (state(&w)
             .tool_settings
             .iter()
-            .find(|s| s.id == "flow")
+            .find(|s| s.id == "watercolor_strength")
             .unwrap()
             .value
             - 0.35)
@@ -9250,7 +9251,7 @@ fn native_panel_slider_motion() {
     pump(1200);
     let clock = w.surface.frame_clock().unwrap();
     let mut reports = Vec::new();
-    for id in ["size", "opacity", "flow"] {
+    for id in ["size", "water_load", "watercolor_strength"] {
         let field = named::<crate::number_control::NumberControl>(&w.panel_widget(Panel::ToolSettings), &format!("tool-setting-{id}"));
         let scale = descendant::<gtk::Scale>(&field).unwrap();
         let display = find_css(field.upcast_ref(), "number-value").unwrap();

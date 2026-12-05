@@ -559,13 +559,11 @@ pub fn toolbar_binding_value(
     diameter: f32,
     opacity: f32,
 ) -> f32 {
-    let find = |ids: &[&str], fb: f32| {
-        tool_settings.iter().find(|s| ids.contains(&s.id)).map_or(fb, |s| s.value)
+    let fallback = match binding {
+        ToolbarNumericBinding::BrushSize => diameter,
+        ToolbarNumericBinding::BrushStrength => opacity,
     };
-    match binding {
-        ToolbarNumericBinding::BrushSize => find(&["size"], diameter),
-        ToolbarNumericBinding::BrushStrength => find(&["flow", "strength"], opacity),
-    }
+    binding.bound_setting(tool_settings).map_or(fallback, |setting| setting.value)
 }
 
 pub fn bookmark_values_for(

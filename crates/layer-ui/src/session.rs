@@ -4195,6 +4195,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (BRUSH, false)
             }
             UiAction::SetBrushOpacity { value } => {
+                if !self.tool_setting_offered("opacity") && self.bound_brush_setting("opacity").is_none() {
+                    return Err("This setting is not used by the selected tool".into());
+                }
                 NumericControl::percent().validate(value, MessageId::TOOL_SETTING_OPACITY).map_err(|reason| reason.message(&self.state.localization))?;
                 self.state.brush.opacity = value;
                 self.apply_brush()?;
@@ -4203,7 +4206,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (BRUSH, false)
             }
             UiAction::SetBrushStrength { value } => {
-                let id = self.state.tool_settings.iter().find(|f| f.id == "flow" || f.id == "strength")
+                let id = crate::ToolbarNumericBinding::BrushStrength.field(&self.state)
                     .ok_or("Strength is not used by the selected tool")?.id;
                 return self.dispatch(UiAction::SetToolSetting { id: id.into(), value });
             }

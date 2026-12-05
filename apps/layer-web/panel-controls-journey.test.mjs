@@ -134,7 +134,7 @@ export async function checkPanelControls({call,evaluate,settle}) {
   const families=[
     ...[['pencil',2],['pointy-pencil',25],['shading-pencil',26],['charcoal',27],['chalk',6],['pastel',17],['crayon',43]].map(([name,id])=>({name:`dry-${name}`,id,primary:dryPrimary,dry:true})),
     {name:'wet-round',id:11,primary:['size','flow','paint','pull'],zero:'paint',edit:['pull','63',.63]},
-    {name:'watercolor',id:20,primary:['size','flow','water_load','paint'],zero:'water_load',edit:['paint','37',.37]},
+    {name:'watercolor',id:20,primary:['size','watercolor_strength','water_load'],zero:'water_load',edit:['watercolor_strength','37',.37]},
     {name:'bristles',id:35,primary:['size','flow','bristle_load','bristle_scale'],zero:'bristle_load',edit:['bristle_scale','125',1.25]},
     ...[['twirl',13],['pinch',37],['crystals',39]].map(([name,id])=>({name:`liquify-${name}`,id,primary:['size','strength']})),
   ];
