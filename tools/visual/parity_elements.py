@@ -131,14 +131,23 @@ def _elements(capture):
     native_paths = {tuple(w["path"]): w for w in widgets if "path" in w}
     native_tooltip_paths = {p for p,w in native_paths.items() if w["kind"]=="GtkTooltipWindow"} if "native_tooltip" in inv else set()
     brush_labels = defaultdict(set)
+    option_components = set()
+    number_titles = defaultdict(set)
     toolbar_components = {}
     for path, widget in native_paths.items():
+        if "panel-control-row" in widget.get("classes",[]) and native_paths.get(path[:-1],{}).get("kind")=="CapyToolbarComponent":
+            option_components.add(path[:-1])
         if widget["kind"]=="GtkScale" and (m := re.fullmatch(r"component-slider-(\d+)",widget.get("id") or "")):
             for depth in range(len(path)-1,-1,-1):
                 if native_paths.get(path[:depth],{}).get("kind")=="CapyToolbarComponent":
                     toolbar_components[path[:depth]]=m[1]
                     break
         if widget["kind"]=="GtkLabel" and widget.get("label"):
+            if "number-title" in widget.get("classes", []):
+                ancestor = next((path[:i] for i in range(len(path)-1,-1,-1)
+                                 if native_paths.get(path[:i],{}).get("kind")=="CapyNumberControl"), None)
+                if ancestor is not None:
+                    number_titles[ancestor].add(widget["label"])
             for depth in range(len(path)-1,-1,-1):
                 ancestor = native_paths.get(path[:depth], {})
                 if ancestor.get("kind")=="GtkButton" and "brush-choice" in ancestor.get("classes",[]):
@@ -251,6 +260,8 @@ def _elements(capture):
         canvas["accessible_role"] = canvas_nodes[0]["role"]
     elif not canvas and canvas_widget:
         add("canvas", "Canvas host", canvas_widget["rect"], "native", "workspace")
+    for rect in inv.get("rail_separators", []):
+        add("separator","",rect,"inventory","workspace")
     for owner, rect in panels.items():
         add("panel", owner, rect, "panel", owner)
     switcher = (inv.get("header") or {}).get("workspace_switcher") or meta.get("workspace_switcher_rect")
@@ -394,6 +405,9 @@ def _elements(capture):
         candidates = []
         for item in result:
             compatible_role = item["role"]==role or owner=="brushes" and {item["role"],role}=={"button","row"}
+            if (role=="drawing" and source=="inventory" and not key and item["role"]=="canvas"
+                    and item.get("accessible_id")=="navigator-overview" and item["bounds"]==rect):
+                compatible_role = True
             if item["scope"]!=owner or not compatible_role:
                 continue
             if item["source"]!="a11y" and not (source=="display" and role=="label" and key==item["name"]):
@@ -443,6 +457,11 @@ def _elements(capture):
             rect = element.get("visible_rect") or rect
             if valid_bounds(data.get("rect")):
                 rect = _intersection(rect,data["rect"])
+            if kind=="toggle" and not value and valid_bounds(rect):
+                controls = [e for e in result if e["scope"]==_panel(panel) and e["role"] in ("button","checkbox")
+                            and _same_area(e["bounds"],rect)>=.97 and e["source"]=="a11y"]
+                if len(controls)==1 and controls[0]["role"]=="checkbox":
+                    role = "checkbox"
             if role=="slider" and valid_bounds(rect):
                 tracks = [e for e in result if e["role"]=="slider" and e.get("slot_id") and e["scope"]==_panel(panel)
                           and _overlap(rect,e["bounds"])>=e["bounds"][2]*e["bounds"][3]*.99]
@@ -458,6 +477,7 @@ def _elements(capture):
             if item is not None:
                 _text_style(item,element)
 
+    native_observations = {}
     native_controls = {}
     native_paint_parents = {}
     for widget in widgets:
@@ -501,11 +521,22 @@ def _elements(capture):
             rect = widget["paint_rect"]
         kind = _name(widget.get("kind")).removeprefix("gtk")
         classes = widget.get("classes") or []
+        if (kind=="box" and parent.get("kind")=="LayerDockSurface" and "drag-immediate" in classes
+                and widget.get("tooltip")=="Resize dock"):
+            add("separator","Resize dock",widget.get("visible_rect") or rect,"native","workspace",path)
+            continue
         if kind in LAYOUT_WIDGETS or "workspace-switcher" in classes:
             continue
         role = WIDGET_ROLES.get(kind,kind)
         value = widget.get("icon") if role=="icon" else widget.get("label")
         name = value or widget.get("accessible_name") or widget.get("tooltip") or widget.get("id") or ""
+        if kind=="capynumbercontrol" and len(number_titles.get(path, ()))==1:
+            name = next(iter(number_titles[path]))
+        if kind=="scale" and not name:
+            number = next((native_paths[path[:i]] for i in range(len(path)-1,-1,-1)
+                           if native_paths.get(path[:i],{}).get("kind")=="CapyNumberControl"), {})
+            if "number-inline" in number.get("classes", []):
+                name = number.get("tooltip")
         if kind=="capycolorwheel":
             name = "Color wheel"
             if valid_bounds(widget.get("paint_rect")):
@@ -531,6 +562,8 @@ def _elements(capture):
         native_parent = next((native_controls[path[:i]] for i in range(len(path)-1,-1,-1) if path[:i] in native_controls), None) if role in ("icon","drawing") else None
         item = visual(role,name,rect,owner,"native",widget.get("path"),value if role=="label" else None,widget.get("id"),native_parent)
         if item is not None:
+            if "path" in widget:
+                native_observations[path] = item
             if native_parent is not None:
                 native_paint_parents[id(item)] = native_parent
             if role in ("button","tab","row","entry","slider","checkbox"):
@@ -546,6 +579,49 @@ def _elements(capture):
                 item["bounds"] = _intersection(widget["paint_rect"], widget.get("visible_rect") or widget["rect"])
             if widget.get("visible_rect") and widget["visible_rect"]!=rect:
                 item["visible_bounds"]=widget["visible_rect"]
+
+    represented = set()
+    for path, item in native_observations.items():
+        widget = native_paths[path]
+        kind, classes = widget["kind"], widget.get("classes", [])
+        parent = native_paths.get(path[:-1], {})
+        child_role = None
+        direct = False
+        if kind=="GtkButton" and "toolbar-divider" in classes:
+            child_role, direct = "separator", True
+        elif kind=="CapyNumberControl" and "number-inline" in classes:
+            child_role = "slider"
+        elif kind=="CapySwipeRow" and parent.get("kind")=="GtkListItemWidget":
+            enclosing = native_observations.get(path[:-1],{})
+            if enclosing.get("role")=="row" and enclosing["bounds"]==item["bounds"] and enclosing is not item:
+                child_role = "enclosing row"
+        elif kind=="GtkListItemWidget" and parent.get("kind")=="GtkStack":
+            ancestors = [native_paths.get(path[:-i],{}).get("kind") for i in range(1,5)]
+            if ancestors==["GtkStack","GtkBox","GtkToggleButton","GtkDropDown"]:
+                child_role = "dropdown"
+        elif kind=="CapyLayerFooter" or path in option_components and path not in toolbar_components:
+            child_role = "panel"
+        if child_role is None:
+            continue
+        if child_role=="enclosing row":
+            owner = enclosing
+        elif child_role=="dropdown":
+            owner = native_observations.get(path[:-4])
+        else:
+            children = [other for branch,other in native_observations.items()
+                        if len(branch)>len(path) and branch[:len(path)]==path and other is not item and
+                           (not direct or len(branch)==len(path)+1)]
+            owners = [child for child in children if child["role"]==child_role]
+            if child_role=="panel" and children:
+                owners = [e for e in result if e["role"]=="panel" and e["scope"]==item["scope"]]
+            if not owners or child_role=="slider" and not any(c["role"]=="entry" for c in children):
+                continue
+            owner = owners[0] if len(owners)==1 else None
+        if owner and owner is not item:
+            owner.setdefault("native_wrappers",[]).append({
+                "kind":kind, "role":item["role"], "bounds":item["bounds"], "source":item["source"],
+                **{k:item[k] for k in ("native_id","accessible_name","a11y_bounds") if item.get(k)}})
+            represented.add(id(item))
 
     for run in inv.get("text_runs", []):
         rect = run.get("rect")
@@ -579,7 +655,7 @@ def _elements(capture):
         possible = [r for r in rows if r["scope"]==item["scope"] and _overlap(r["bounds"],item["bounds"])>=item["bounds"][2]*item["bounds"][3]*.95]
         if len(possible)==1:
             item["context"] = "row " + possible[0]["name"]
-    return retained
+    return [item for item in retained if id(item) not in represented]
 
 
 def _ordered_matches(left, right):
@@ -611,6 +687,80 @@ def _ordered_matches(left, right):
         else:
             pairs.append((None,item))
     return pairs
+
+
+def _alias_target(gtk, gpu):
+    if gtk["scope"] != gpu["scope"] or gtk.get("context") != gpu.get("context"):
+        return False
+    left, right = gtk["role"], gpu["role"]
+    if left=="separator" and right=="separator":
+        return (gtk["scope"]=="workspace" and gtk["source"]=="native" and gtk["name"]=="resize dock"
+                and re.fullmatch(r"divider-\d+",gpu.get("accessible_id","")) is not None
+                and all(abs(a-b)<=1 for a,b in zip(gtk["bounds"],gpu["bounds"])))
+    if _same_area(gtk["bounds"],gpu["bounds"]) < .85:
+        return False
+    if left=="capynumbercontrol" and right=="slider":
+        return gpu["source"]=="inventory" and gtk["name"]==gpu["name"]!="(unnamed)"
+    if left=="label" and right=="tab":
+        return (gtk["scope"]=="header" and gtk.get("native_id")=="single-document-title"
+                and re.fullmatch(r"drawing-tab-\d+",gpu.get("accessible_id","")) is not None
+                and _canonical(gtk["name"],"tab")==gpu["name"])
+    if left=="row" and right=="button":
+        return gtk["scope"]=="layers" and gtk["name"]==gpu["name"]!="(unnamed)"
+    return (left==right=="drawing" and gtk["scope"]=="histogram" and gtk.get("native_id")=="histogram-chart"
+            and gpu["source"]=="inventory" and gpu["name"]=="(unnamed)")
+
+
+def _unique_matches(left, right, compatible):
+    candidates, origins = defaultdict(list), defaultdict(list)
+    for a in left:
+        for b in right:
+            if compatible(a,b):
+                candidates[id(a)].append(b)
+                origins[id(b)].append(a)
+    matched = set()
+    for a in left:
+        peers = candidates[id(a)]
+        b = peers[0] if len(peers)==1 and len(origins[id(peers[0])])==1 else None
+        if b is not None:
+            matched.add(id(b))
+        yield a,b
+    for b in right:
+        if id(b) not in matched:
+            yield None,b
+
+
+def _same_rule(a, b):
+    ax,ay,aw,ah = a["bounds"]
+    bx,by,bw,bh = b["bounds"]
+    return (aw>ah)==(bw>bh) and max(abs(ax-bx),abs(ay-by),abs(ax+aw-bx-bw),abs(ay+ah-by-bh))<=2
+
+
+def _match_remaining_aliases(rows):
+    left = [row for row in rows if row["gpu"] is None]
+    right = [row for row in rows if row["gtk"] is None]
+    paired = set()
+    for gtk,gpu in _unique_matches(left,right,lambda a,b: _alias_target(a["gtk"],b["gpu"])):
+        if gtk and gpu:
+            gpu["gtk"] = gtk["gtk"]
+            gpu["text"] = gpu["text"] or gtk["text"]
+            paired.add(id(gtk))
+    glyphs = [row for row in right if not row["gtk"] and row["role"]=="button"
+              and row["gpu"]["source"]=="inventory" and row["gpu"]["name"].endswith("-symbolic")]
+    controls = [row for row in rows if row["role"]=="button" and row["gtk"] and row["gpu"]
+                and row["gpu"]["source"]=="a11y"]
+    def same_icon_button(glyph, control):
+        ink, native, mounted = glyph["gpu"], control["gtk"], control["gpu"]
+        return (ink["scope"]==mounted["scope"] and ink.get("context")==mounted.get("context")
+                and _same_area(ink["bounds"],mounted["bounds"])>=.94 and
+                any(part["role"]=="icon" and part["name"]==_canonical(ink["name"],"icon")
+                    for part in native.get("paint_parts",[])))
+    for glyph,control in _unique_matches(glyphs,controls,same_icon_button):
+        if glyph and control:
+            mounted,paint = control["gpu"],glyph["gpu"]
+            mounted.update(bounds=paint["bounds"],source="a11y+inventory",paint_name=paint["name"])
+            paired.add(id(glyph))
+    return [row for row in rows if id(row) not in paired]
 
 
 def match_elements(gtk_capture, gpu_capture):
@@ -649,8 +799,9 @@ def match_elements(gtk_capture, gpu_capture):
         linked = [(l,partners[id(l)]) for l in left if id(l) in partners]
         left_ids = {id(l) for l,r in linked}
         right_ids = {id(r) for l,r in linked}
-        pairs = linked + _ordered_matches([l for l in left if id(l) not in left_ids],
-                                          [r for r in right if id(r) not in right_ids])
+        remaining = ([l for l in left if id(l) not in left_ids], [r for r in right if id(r) not in right_ids])
+        pairs = linked + (list(_unique_matches(*remaining,_same_rule)) if (role,name)==("separator","(unnamed)")
+                          else _ordered_matches(*remaining))
         pairs.sort(key=lambda r: ((r[0] or r[1])["bounds"][1],(r[0] or r[1])["bounds"][0]))
         for index,(gtk,gpu) in enumerate(pairs,1):
             uid = "/".join(str(v).replace("%","%25").replace("/","%2F").replace("#","%23") for v in (scope,context,role,name) if v)
@@ -679,4 +830,4 @@ def match_elements(gtk_capture, gpu_capture):
                     for number, (l,r) in enumerate(parts,1):
                         child = f"{uid}/icon/{kind}" + (f"#{number}" if len(parts)>1 else "")
                         rows.append(dict(id=child,role="icon",gtk=l,gpu=r,text=False))
-    return rows
+    return _match_remaining_aliases(rows)

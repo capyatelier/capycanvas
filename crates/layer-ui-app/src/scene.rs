@@ -32,7 +32,7 @@ use crate::panels::{AppIntent, PanelEvent};
 use crate::workspace::{self, MountedDockSurface, WorkspaceController};
 
 pub(crate) enum CapyComponent {
-    Header(Box<HeaderComponent>), Bridges, CollapsedColumn(u32), Group(u32, MountedDockSurface),
+    Header(Box<HeaderComponent>), Bridges, CollapsedColumn(u32, Vec<ctk_scene::Rect>), Group(u32, MountedDockSurface),
     Workspace, DropHint, Drawer(DrawerId, MountedDockSurface), Bubble(BubbleComponent), Canvas, Popups,
     Panel(PanelSlot, Panel),
 }
@@ -49,7 +49,7 @@ impl CapyComponent {
         use ComponentKey as K;
         match *key {
             K::Header => Self::Header(Box::default()), K::Bridges => Self::Bridges,
-            K::CollapsedColumn(id) => Self::CollapsedColumn(id),
+            K::CollapsedColumn(id) => Self::CollapsedColumn(id, Vec::new()),
             K::Group(id) => Self::Group(id, MountedDockSurface::default()),
             K::Workspace => Self::Workspace, K::DropHint => Self::DropHint,
             K::Drawer(id) => Self::Drawer(id, MountedDockSurface::default()), K::Bubble(id) => Self::Bubble(BubbleComponent::new(id)),
@@ -73,7 +73,7 @@ impl Component for CapyComponent {
         use ComponentKey as K;
         match self {
             Self::Header(_) => K::Header, Self::Bridges => K::Bridges,
-            Self::CollapsedColumn(id) => K::CollapsedColumn(*id), Self::Group(id, _) => K::Group(*id),
+            Self::CollapsedColumn(id, _) => K::CollapsedColumn(*id), Self::Group(id, _) => K::Group(*id),
             Self::Workspace => K::Workspace, Self::DropHint => K::DropHint,
             Self::Drawer(id, _) => K::Drawer(*id), Self::Bubble(b) => K::Bubble(b.id),
             Self::Canvas => K::Canvas, Self::Popups => K::Popups,
@@ -84,7 +84,7 @@ impl Component for CapyComponent {
     fn visible(&self, ctx: &CapyCtx<'_>) -> bool {
         match self {
             Self::Header(_) => true, Self::Bridges => workspace::bridges_visible(ctx),
-            Self::CollapsedColumn(id) => workspace::collapsed_column_visible(*id, ctx),
+            Self::CollapsedColumn(id, _) => workspace::collapsed_column_visible(*id, ctx),
             Self::Group(..) => true, Self::Workspace => workspace::workspace_visible(ctx),
             Self::DropHint => workspace::drop_hint_visible(ctx), Self::Drawer(..) => true,
             Self::Bubble(b) => bubbles::bubble_visible(b.id, ctx),
@@ -95,7 +95,7 @@ impl Component for CapyComponent {
     fn translation(&self, ctx: &CapyCtx<'_>) -> [f32; 2] {
         match self {
             Self::Group(id, _) => workspace::group_translation(ctx, *id),
-            Self::CollapsedColumn(id) => workspace::collapsed_column_translation(*id, ctx),
+            Self::CollapsedColumn(id, _) => workspace::collapsed_column_translation(*id, ctx),
             Self::Bubble(b) => bubbles::bubble_translation(b.id, ctx),
             _ => [0.0, 0.0],
         }
@@ -107,7 +107,7 @@ impl Component for CapyComponent {
             Self::Bridges => workspace::build_bridges(inputs, out),
             Self::DropHint => workspace::build_drop_hint(inputs, out),
             Self::Header(h) => h.build(inputs, out),
-            Self::CollapsedColumn(id) => workspace::build_collapsed_column(*id, inputs, out),
+            Self::CollapsedColumn(id, dividers) => workspace::build_collapsed_column(*id, inputs, out, dividers),
             Self::Group(id, surface) => surface.build_group(*id, inputs.current_frame(), out),
             Self::Workspace => workspace::build_workspace(inputs, out),
             Self::Drawer(id, surface) => surface.build_drawer(*id, inputs.current_frame(), out),
@@ -124,7 +124,7 @@ impl Component for CapyComponent {
             Self::DropHint => workspace::build_drop_hint(inputs, out),
             Self::Workspace => workspace::build_workspace(inputs, out),
             Self::Header(header) => { header.paint(inputs, out); }
-            Self::CollapsedColumn(id) => workspace::build_collapsed_column(*id, inputs, out),
+            Self::CollapsedColumn(id, _) => workspace::build_collapsed_column(*id, inputs, out, &mut Vec::new()),
             Self::Canvas => build_canvas_overlay(inputs, out),
             Self::Popups => build_popups_overlay(inputs, out),
             _ => return false,
@@ -248,7 +248,7 @@ impl Component for CapyComponent {
     ) -> Option<Update<AppIntent>> {
         match self {
             Self::Header(_) => header::accessibility_action(ctx, req),
-            Self::CollapsedColumn(id) => a11y::panels::action_collapsed_column(*id, ctx, req),
+            Self::CollapsedColumn(id, _) => a11y::panels::action_collapsed_column(*id, ctx, req),
             component @ (Self::Group(..) | Self::Drawer(..)) => a11y::panels::action_dock_surface(component.key(), ctx, req),
             Self::Bubble(b) => bubbles::accessibility_action(b.id, ctx, req),
             Self::Canvas => a11y::canvas::action(ctx, req),
@@ -440,6 +440,9 @@ pub(crate) fn build_scene_inner(
     components.build_scene_with_time(
         &CapyCtx::build(state, frame), viewport, scale, now_ns, &mut splice,
         |comp, subtree, tr| {
+        if let (Some(inv), CapyComponent::CollapsedColumn(_, dividers)) = (inventory.as_deref_mut(), comp) {
+            inv.rail_separators.extend(dividers.iter().map(|line| line.translate(tr[0], tr[1]).to_array()));
+        }
         if let (Some(inv), CapyComponent::Header(header)) = (inventory.as_deref_mut(), comp) {
             inv.header.rect = header.painted.rect.translate(tr[0], tr[1]).to_array();
             inv.header.workspace_switcher = header.painted.workspace_switcher.map(|rect| rect.translate(tr[0], tr[1]).to_array());

@@ -15,5 +15,5 @@ pub mod surface;
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ElementKind {
-    TextRun, Slider, Toggle, Segmented, MenuButton, Icon, ListRow, Button, CustomDrawing,
+    TextRun, Slider, Toggle, Segmented, MenuButton, Icon, ListRow, Button, CustomDrawing, Separator,
 }

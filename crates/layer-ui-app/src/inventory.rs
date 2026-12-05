@@ -84,6 +84,8 @@ pub struct WorkspaceInventory {
     pub header: HeaderInventory,
     #[serde(default)]
     pub text_runs: Vec<PaintedTextRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rail_separators: Vec<[f32; 4]>,
     pub viewport: [f32; 2],
     pub scale: f32,
     pub work_area: [f32; 4],

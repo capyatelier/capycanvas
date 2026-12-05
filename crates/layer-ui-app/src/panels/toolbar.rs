@@ -113,7 +113,8 @@ impl PanelModule for ToolbarPanel {
             let r = layer_ui_kit::bounds_to_rect(*tb).translate(body.x, body.y);
             if r.is_empty() { continue; }
             if tile.control == ToolbarControl::Divider {
-                paint_toolbar_divider(&mut ctx.paint, ctx.theme, r, group.axis == Axis::Vertical);
+                let line = paint_toolbar_divider(&mut ctx.paint, ctx.theme, r, group.axis == Axis::Vertical);
+                ctx.record(ElementKind::Separator, line, None);
                 continue;
             }
             if let ToolbarControl::ToolOptions { style } = tile.control {

@@ -146,6 +146,8 @@ def judge_pair(gtk_capture, gpu_capture, gtk_image, gpu_image, *, workspace, the
         element = {"id": pair["id"], "role": pair["role"], "gtk_bounds": bounds[0], "gpu_bounds": bounds[1],
                    "bounds_sources": [side.get("source") if side else None for side in (gtk, gpu)],
                    "metrics": metrics, "status": "pass"}
+        if wrappers := (gtk or {}).get("native_wrappers"):
+            element["gtk_wrappers"] = wrappers
         if pair.get("geometry_only"):
             element["comparison"] = "geometry"
         if gtk and gpu and not missing_paint and is_text:

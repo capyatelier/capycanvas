@@ -492,7 +492,8 @@ pub(crate) fn collapsed_column_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
     collapsed_column(ctx, id).is_some_and(|column| !bounds_to_rect(column.bounds).is_empty())
 }
 
-pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
+pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>, dividers: &mut Vec<Rect>) {
+    dividers.clear();
     use WorkspacePart as P;
     let Some((rect, radii, zen_mode, glass, open_drawer, cutout, content, grip, groups, open)) = inputs.read(move |ctx| {
         let (f, s) = (ctx.frame(), ctx.state());
@@ -507,6 +508,7 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
             column.content, column.grip, column.groups.clone(), column.open.is_some()))
     }) else { return };
     let cid = id;
+    let want_inventory = inputs.read(|ctx| ctx.frame().want_inventory);
     let owner = ComponentKey::CollapsedColumn(cid);
     let Some(mount) = out.mount_id(&owner) else { return };
     inputs.publish(cid, |ctx, cid| { ctx.state().allocator.id_for(PropertyTarget::CollapsedColumn(cid)); });
@@ -520,7 +522,7 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
     out.with_transform(tx, |out| out.with_effect(effect, |out| paint_collapsed_rail(out, theme,
         CollapsedRailFrame { rect, radii, content: bounds_to_rect(content), grip: bounds_to_rect(grip),
             groups: &groups, open, open_drawer, glass, cutout, interactive: !zen_mode },
-        ComponentKey::Workspace, a11y::WORKSPACE_CONTAINER_NODE_ID, (body_hit, grip_hit),
+        (ComponentKey::Workspace, a11y::WORKSPACE_CONTAINER_NODE_ID), (body_hit, grip_hit),
         |group, panel| {
             let (label, icon) = inputs.read(move |ctx| {
                 let snapshot = ctx.frame().snapshot.expect("mounted collapsed column");
@@ -528,7 +530,7 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
             });
             RailIconBinding { hit: reg(&mut table, mount, P::CollapsedColumnIcon { column: cid, group, panel }),
                 node: a11y::column_icon_node_id(cid, group, panel), label, icon }
-        })));
+        }, |line| { if want_inventory { dividers.push(line); } })));
     inputs.publish((mount, table), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Workspace(parts)));
     out.set_base_rect(rect, false);
 }

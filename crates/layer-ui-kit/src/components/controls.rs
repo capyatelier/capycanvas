@@ -359,25 +359,17 @@ pub fn paint_toolbar_divider<T, O>(
     theme: &CapyTheme,
     rect: Rect,
     vertical_bar: bool,
-) {
-    let s = theme.metrics.spacing.separator;
-    let inset = TOOLBAR_DIVIDER_INSET;
-    let div = if vertical_bar {
-        Rect::new(
-            rect.x + inset,
-            rect.y + rect.height * 0.5 - 0.5,
-            (rect.width - inset * 2.0).max(4.0),
-            s,
-        )
-    } else {
-        Rect::new(
-            rect.x + rect.width * 0.5 - 0.5,
-            rect.y + inset,
-            s,
-            (rect.height - inset * 2.0).max(4.0),
-        )
-    };
-    paint_separator(ctx, theme, div, CapySeparator::Divider);
+) -> Rect {
+    let thickness = theme.metrics.spacing.separator;
+    let length = (if vertical_bar { rect.width } else { rect.height } - 2. * TOOLBAR_DIVIDER_INSET).max(4.);
+    let size = if vertical_bar { [length, thickness] } else { [thickness, length] };
+    paint_centered_divider(ctx, theme, rect, size)
+}
+
+pub(super) fn paint_centered_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect, [w, h]: [f32; 2]) -> Rect {
+    let line = Rect::new((slot.x + (slot.width - w) * 0.5).floor(), (slot.y + (slot.height - h) * 0.5).floor(), w, h);
+    paint_separator(ctx, theme, line, CapySeparator::Divider);
+    line
 }
 
 pub fn paint_toolbar_option_compact_number<T, O>(

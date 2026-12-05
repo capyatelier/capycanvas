@@ -44,6 +44,141 @@ class ElementPairing(unittest.TestCase):
         self.assertTrue(pill["text"])
         self.assertEqual(pairs["header/group/workspace switcher"]["gpu"]["bounds"], [1130, 0, 231, 46])
 
+    def test_number_wrapper_uses_its_own_caption_and_leaves_the_inner_track_separate(self):
+        bounds = [5,5,100,36]
+        track = [7,31,90,4]
+        panels = {"Properties":{"rect":[0,0,150,80]}}
+        gtk = capture([], panels, [
+            {"kind":"CapyNumberControl","id":"property-opacity","tooltip":"Transparency","path":[0],"rect":bounds},
+            {"kind":"GtkLabel","classes":["number-title"],"label":"Opacity","path":[0,0],"rect":[5,5,50,16]},
+            {"kind":"GtkScale","path":[0,1],"rect":track}])
+        gpu = capture([], {"Properties":{**panels["Properties"],"elements":[
+            {"kind":"slider","text":"Opacity","rect":bounds},{"kind":"slider","rect":track}]}})
+        pairs = match_elements(gtk,gpu)
+        self.assertEqual([(p["gtk"]["bounds"],p["gpu"]["bounds"]) for p in pairs if p["role"]=="slider"],
+                         [(track,track),(bounds,bounds)])
+        self.assertEqual(next(p["gtk"]["native_id"] for p in pairs if p["id"]=="properties/slider/opacity"),
+                         "property-opacity")
+
+    def test_role_alias_requires_one_peer_on_both_sides_and_agreement_on_name_and_geometry(self):
+        bounds = [2,4,100,36]
+        panel = {"rect":[0,0,180,200]}
+        def candidates(gtk_bounds, gpu_controls):
+            gtk = capture([],{"Tool settings":panel},[
+                {"kind":"CapyNumberControl","path":[i],"tooltip":"Strength","rect":b} for i,b in enumerate(gtk_bounds)])
+            gpu = capture([],{"Tool settings":{**panel,"elements":[
+                {"kind":"slider","text":name,"rect":b} for name,b in gpu_controls]}})
+            return [p for p in match_elements(gtk,gpu) if p["role"]!="panel"]
+        for native, painted in [
+            ([bounds,bounds],[("Strength",bounds)]), ([bounds],[("Strength",bounds),("Strength",bounds)]),
+            ([bounds],[("Opacity",bounds)]), ([bounds],[("Strength",[2,29,100,5])])]:
+            with self.subTest(native=native,painted=painted):
+                self.assertTrue(all(not p["gtk"] or not p["gpu"] for p in candidates(native,painted)))
+
+    def test_document_title_and_dock_handle_require_native_identity_and_keep_real_ink_and_text(self):
+        rect, dock = [600,6,240,36],[328,48,6,846]
+        hdr = {"rect":[0,0,1440,48]}
+        gtk = capture([],widgets=[
+            {"kind":"GtkLabel","path":[0],"id":"single-document-title","label":"Study · 4 × 8","rect":rect},
+            {"kind":"LayerDockSurface","path":[1],"rect":[0,48,1440,852]},
+            {"kind":"GtkBox","classes":["drag-immediate"],"path":[1,0],"tooltip":"Resize dock","rect":dock},
+            {"kind":"GtkSeparator","path":[1,1],"rect":[15,203,56,1]}], header=hdr)
+        gpu = capture([node([0],"tab","Study · 8 × 4",rect,id="drawing-tab-7"),
+                       node([1],"separator","divider-11",dock,id="divider-11")],header=hdr)
+        pairs = {p["id"]:p for p in match_elements(gtk,gpu)}
+        title = pairs["header/tab/study"]
+        self.assertEqual((title["gtk"]["text"],title["gpu"]["text"]),("Study · 4 × 8","Study · 8 × 4"))
+        self.assertTrue(title["text"])
+        handle = pairs["workspace/separator/divider-11"]
+        self.assertEqual((handle["gtk"]["bounds"],handle["gpu"]["bounds"]),(dock,dock))
+        self.assertNotIn("geometry_only",handle)
+        self.assertIsNone(pairs["workspace/separator/(unnamed)"]["gpu"])
+
+    def test_transparent_divider_tile_retains_its_accessible_owner_on_the_actual_line(self):
+        tile, rule = [372,48,8,36], [375,57,1,18]
+        panel = {"rect":[0,40,600,100]}
+        gtk = capture([node([0],"button","Divider",tile),node([0,0],"separator","",rule)],
+                      {"Commands":panel}, [
+            {"kind":"GtkButton","classes":["toolbar-divider"],"path":[0],"id":"tile-58","tooltip":"Divider","rect":tile},
+            {"kind":"GtkSeparator","path":[0,0],"rect":rule}])
+        gpu = capture([],{"Commands":{**panel,"elements":[{"kind":"separator","rect":[375.5,57,1,18]}]}})
+        rows = [r for r in match_elements(gtk,gpu) if r["role"]!="panel"]
+        self.assertEqual(len(rows),1)
+        self.assertEqual((rows[0]["role"],rows[0]["gtk"]["bounds"],rows[0]["gpu"]["bounds"]),
+                         ("separator",rule,[375.5,57,1,18]))
+        self.assertEqual(rows[0]["gtk"]["native_wrappers"],[
+            {"kind":"GtkButton","role":"button","bounds":tile,"source":"a11y+native","native_id":"tile-58",
+             "accessible_name":"Divider","a11y_bounds":tile}])
+        absent = [p for p in match_elements(gtk,capture([],{"Commands":panel})) if p["role"]=="separator"]
+        self.assertIsNone(absent[0]["gpu"])
+
+    def test_rail_rule_requires_one_coincident_painted_line_of_the_same_orientation(self):
+        rect = [1407,127,18,1]
+        gtk = capture([], widgets=[{"kind":"GtkSeparator","path":[0],"rect":rect}])
+        gpu = capture()
+        for rules, matched in [([rect],True), ([[1407,133,18,1]],False), ([[1407,127,1,18]],False),
+                               ([rect, [1407,128,18,1]],False)]:
+            with self.subTest(rules=rules):
+                gpu["inventory"]["rail_separators"] = rules
+                pairs = match_elements(gtk,gpu)
+                self.assertEqual(sum(bool(p["gtk"] and p["gpu"]) for p in pairs),int(matched))
+                self.assertEqual(sum(p["gpu"] is not None for p in pairs),len(rules))
+
+    def test_inline_scale_has_native_paint_accessible_bounds_and_a_separate_editor(self):
+        panel = {"Layers":{"rect":[1150,529,242,365]}}
+        rect, ax, edit = [1274,569,58,26],[1268,565,58,26],[1338,569,48,26]
+        wrapper = [1274,569,112,26]
+        gtk = capture([node([2],"slider","",ax)],panel,[
+            {"kind":"CapyNumberControl","path":[8],"classes":["number-inline"],"rect":wrapper,"tooltip":"Layer opacity"},
+            {"kind":"GtkScale","path":[8,0],"rect":rect},
+            {"kind":"GtkButton","path":[8,1],"panel":"Layers","classes":["number-value"],"tooltip":"Edit Layer Opacity","rect":edit}])
+        gpu = capture([node([0],"slider","Opacity",rect,id="layer-opacity-slider"),
+                       node([1],"text","Edit opacity",edit,id="layer-opacity")],panel)
+        rows = {r["id"]:r for r in match_elements(gtk,gpu)}
+        scale = rows["layers/slider/opacity"]["gtk"]
+        self.assertEqual((scale["bounds"],scale["a11y_bounds"],scale["native_wrappers"][0]["bounds"]),
+                         (rect,ax,wrapper))
+        self.assertEqual(rows["layers/entry/edit opacity"]["gtk"]["bounds"],edit)
+        self.assertFalse(any("capynumbercontrol" in k for k in rows))
+        gtk["inventory"]["native_widgets"].pop()
+        self.assertTrue(any(r["role"]=="capynumbercontrol" for r in match_elements(gtk,gpu)))
+
+    def test_navigator_canvas_owns_anonymous_paint_only_at_its_own_allocation(self):
+        rect = [10,100,150,90]
+        panel = {"Navigator":{"rect":[0,60,200,240]}}
+        canvas = node([0],"canvas","Navigator overview",rect,id="navigator-overview")
+        gtk = capture([],panel,[{"kind":"CapyNavigatorOverview","path":[2],"id":"navigator-overview","rect":rect}])
+        gpu = capture([canvas],{"Navigator":{**panel["Navigator"],"elements":[
+            {"kind":"custom_drawing","rect":rect},{"kind":"custom_drawing","rect":[10,210,80,20]}]}})
+        rows = {r["id"]:r for r in match_elements(gtk,gpu)}
+        self.assertEqual(rows["navigator/canvas/navigator overview"]["gpu"]["source"],"a11y+inventory")
+        self.assertIsNone(rows["navigator/drawing/(unnamed)"]["gtk"])
+
+    def test_symbolic_button_paint_requires_the_same_native_glyph_and_a_unique_mounted_target(self):
+        rect = [2,5,26,26]
+        panel = {"rect":[0,0,120,100]}
+        gtk = capture([node([0],"button","Shadows",rect)],{"Histogram":panel},[
+            {"kind":"GtkButton","path":[0],"tooltip":"Shadows","rect":rect},
+            {"kind":"GtkImage","path":[0,0],"icon":"layer-tonal-shadows-symbolic","rect":[7,10,16,16]}])
+        for glyph, matched in [("layer-tonal-shadows-symbolic",True),("layer-tonal-highlights-symbolic",False)]:
+            with self.subTest(glyph=glyph):
+                gpu = capture([node([0],"button","Shadows",rect)],{"Histogram":{**panel,"elements":[
+                    {"kind":"toggle","text":glyph,"rect":rect}]}})
+                rows = {r["id"]:r for r in match_elements(gtk,gpu)}
+                self.assertEqual(rows["histogram/button/shadows"]["gpu"]["source"],
+                                 "a11y+inventory" if matched else "a11y")
+                self.assertEqual("histogram/button/"+glyph in rows, not matched)
+
+    def test_anonymous_toggle_uses_one_mounted_checkbox_and_keeps_an_orphan_paint(self):
+        rect, other = [5,5,120,26], [5,40,120,26]
+        panel = {"rect":[0,0,150,100]}
+        gtk = capture([node([0],"check box","Log counts",rect)],{"Histogram":panel})
+        gpu = capture([node([0],"check box","Log counts",rect)],{"Histogram":{**panel,"elements":[
+            {"kind":"toggle","rect":rect},{"kind":"toggle","rect":other}]}})
+        rows = {r["id"]:r for r in match_elements(gtk,gpu)}
+        self.assertEqual(rows["histogram/checkbox/log counts"]["gpu"]["source"],"a11y+inventory")
+        self.assertEqual(rows["histogram/button/(unnamed)"]["gpu"]["bounds"],other)
+
     def test_two_opacity_sliders_cannot_cross_panel_boundaries(self):
         panels = {"Layers": {"rect": [1150, 529, 242, 365]}, "Properties": {"rect": [1150, 280, 242, 243]}}
         a = capture([node([0], "slider", "", [1268, 565, 58, 26])], panels)

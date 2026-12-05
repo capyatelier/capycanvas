@@ -6,7 +6,7 @@ use ctk::{Border, ButtonCatalog, DockTabBar, DockTabItem, IconButton, Interactio
 use ctk_scene::{
     ClipId, Color, CursorIcon, GlassMode, Radii, Rect, ShadowCutout, ShapeKind, TextAlign, TransformId,
 };
-use layer_ui::{CollapsedColumnPlacement, CollapsedGroup, ContentDrawer, DrawerAnchor, DIVIDER_LENGTH, DockLayout, DrawerConnection, DrawerPlacement, Edge, GroupPlacement, Localizer, Panel, PanelBridge, ResolvedLayout, MessageId, TabPresentation, WorkspaceTabPresentation};
+use layer_ui::{CollapsedColumnPlacement, CollapsedGroup, ContentDrawer, DrawerAnchor, DockLayout, DrawerConnection, DrawerPlacement, Edge, GroupPlacement, Localizer, Panel, PanelBridge, ResolvedLayout, MessageId, TabPresentation, WorkspaceTabPresentation};
 use crate::CapyMetrics;
 
 use crate::components::controls::paint_text_styled;
@@ -684,8 +684,9 @@ pub struct RailIconBinding<T> {
 }
 pub fn paint_collapsed_rail<T: PartialEq + std::hash::Hash, O: Clone + Eq + std::hash::Hash>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, frame: CollapsedRailFrame<'_>,
-    owner: O, parent: NodeId, hits: (Option<T>, Option<T>),
+    (owner, parent): (O, NodeId), hits: (Option<T>, Option<T>),
     mut bind_icon: impl FnMut(u32, Panel) -> RailIconBinding<T>,
+    mut record_divider: impl FnMut(Rect),
 ) {
     let (body_hit, grip_hit) = hits;
     dock_panel_shell(ctx, theme, CapySurface::CollapsedColumn, (frame.rect, frame.radii), frame.glass, false, frame.cutout);
@@ -693,7 +694,11 @@ pub fn paint_collapsed_rail<T: PartialEq + std::hash::Hash, O: Clone + Eq + std:
     ctx.with_clip(frame.content, frame.radii, |ctx| {
         for group in frame.groups {
             let divider = bounds_to_rect(group.divider);
-            if !divider.is_empty() { collapsed_column_divider(ctx, theme, divider); }
+            if !divider.is_empty() {
+                let size = [divider.width.min(layer_ui::DIVIDER_LENGTH), divider.height];
+                let line = super::controls::paint_centered_divider(ctx, theme, divider, size).intersect(frame.content);
+                if !line.is_empty() { record_divider(line); }
+            }
             for icon in &group.icons {
                 let rect = bounds_to_rect(icon.bounds);
                 let visible = rect.intersect(frame.content);
@@ -750,15 +755,6 @@ pub fn collapsed_column_icon<T, O>(
     }
     let sz = m.icon.xl.min(rect.width - m.spacing.sm).max(m.icon.sm);
     ctx.declare(rect).icon(icon, c.text, Some(sz)).finish();
-}
-
-pub fn collapsed_column_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect) {
-    let w = DIVIDER_LENGTH.min(slot.width);
-    if w <= 0.0 || slot.height <= 0.0 {
-        return;
-    }
-    let rect = Rect::new(slot.x + (slot.width - w) * 0.5, slot.y + (slot.height - 1.0) * 0.5, w, 1.0);
-    ctx.declare(rect).fill(theme.palette.divider).finish();
 }
 
 pub fn panel_grip<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, rotated: bool) {
@@ -938,7 +934,7 @@ mod tests {
                 true,
                 idle,
             );
-            collapsed_column_divider(ctx, &theme, Rect::new(0.0, 40.0, 36.0, 8.0));
+            super::super::controls::paint_toolbar_divider(ctx, &theme, Rect::new(0.0, 40.0, 36.0, 8.0), true);
             panel_grip(ctx, &theme, Rect::new(0.0, 50.0, 36.0, 20.0), true);
         });
         let icon = tile_cmds.iter().find_map(|c| match *c {

@@ -1238,6 +1238,25 @@ fn paint_navigator_shares_the_column_with_properties_and_layers() {
 }
 
 #[test]
+fn mounted_divider_inventory_matches_the_painted_toolbar_and_column_lines() {
+    let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Illustrator);
+    for dark in [false, true] {
+        let (frame, inv) = host.build_scene_with_inventory([1440., 900.], 1., Some(dark), 0);
+        let lines = |panel: &str| inv.panels[panel].elements.iter().filter(|e| e.kind == ElementKind::Separator).map(|e| e.rect).collect::<Vec<_>>();
+        let commands = [375., 499., 585., 709.].map(|x| [x, 57., 1., 18.]);
+        let tools = [203., 289.].map(|y| [15., y, 56., 1.]);
+        let rail = [127., 175.].map(|y| [1407., y, 18., 1.]);
+        assert_eq!(lines("Commands"), commands);
+        assert_eq!(lines("Toolbar"), tools);
+        assert_eq!(inv.rail_separators, rail);
+        for line in commands.into_iter().chain(tools).chain(rail) {
+            assert!(frame.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { rect, transform, .. }
+                if world_rect_of_cmd(&frame.scene, *rect, *transform).to_array() == line)), "{line:?}");
+        }
+    }
+}
+
+#[test]
 fn mounted_navigator_uses_the_native_command_cells_and_grip_ink() {
     use ctk_scene::Rect;
     let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Illustrator);
