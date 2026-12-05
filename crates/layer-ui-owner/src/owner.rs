@@ -2678,7 +2678,7 @@ impl OwnerRuntime {
     }
 
     fn handle_touch(&mut self, contact: crate::owner_state::CanvasTouch) {
-        let crate::owner_state::CanvasTouch { id, phase, position_physical, time_ns, .. } = contact;
+        let crate::owner_state::CanvasTouch { id, phase, position_physical, time, .. } = contact;
         if phase == ContactPhase::Down && !matches!(contact.route, ctk_runtime::router::ContentTouchRoute::ClaimedGesture(_)) {
             let _ = self.session.set_touch_policy(TouchPolicy {
                 tap_ms: 500,
@@ -2690,13 +2690,13 @@ impl OwnerRuntime {
         self.pending_regions |= reply.change.regions;
         self.needs_present |= reply.change.needs_present();
         if (reply.change.regions & layer_ui::regions::CAMERA) != 0 {
-            self.navigation_input_ns = time_ns;
+            self.navigation_input_ns = time.receipt_ns;
             self.needs_present = true;
         }
         if reply.cancel_paint
             && let Some(pos) = self.touch_points.remove(&id)
         {
-            self.emit_pointer_pen(ContactPhase::Cancel, pos, time_ns, ToolKind::Finger);
+            self.emit_pointer_pen(ContactPhase::Cancel, pos, time.receipt_ns, ToolKind::Finger);
         }
         if reply.paint {
             if matches!(phase, ContactPhase::Up | ContactPhase::Cancel) {
@@ -2704,7 +2704,7 @@ impl OwnerRuntime {
             } else {
                 self.touch_points.insert(id, position_physical);
             }
-            self.emit_pointer_pen(phase, position_physical, time_ns, ToolKind::Finger);
+            self.emit_pointer_pen(phase, position_physical, time.receipt_ns, ToolKind::Finger);
         } else if !reply.edge_hold {
             self.touch_points.remove(&id);
         }

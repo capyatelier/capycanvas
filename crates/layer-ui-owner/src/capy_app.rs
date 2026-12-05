@@ -654,14 +654,14 @@ impl ContentEventSink for CapyContentSink {
                 id,
                 phase,
                 position_physical,
-                time_ns,
+                time,
             } => {
                 self.owner.send(OwnerMsg::Touch(crate::owner_state::CanvasTouch {
                     route,
                     id,
                     phase: to_contact_phase(phase),
                     position_physical,
-                    time_ns,
+                    time,
                 }));
             }
             RoutedContentEvent::Pinch {
@@ -2129,6 +2129,32 @@ mod tests {
         assert_eq!(second, after, "newly presented retained scene keeps actual scrolled geometry");
         app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([(target.key, 0.)]), pointer: None, now_ns: 5 });
         assert_eq!(row(&mut app), second, "stale prior scene receipt cannot overwrite the currently presented bounds");
+    }
+
+    #[test]
+    fn routed_two_finger_undo_uses_device_time_when_the_last_release_is_delayed() {
+        use ctk::PointerPhase::{Down, Up};
+        use ctk_runtime::router::{ContentEventSink, InputRouter, InputTimestamp, RouterInput, dispatch_content_action};
+        use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiSender};
+
+        let viewport = [1600., 1000.];
+        let (mut session, _, _) = measured_presentation_session(viewport);
+        let initial = session.state().layers.len();
+        let mut router = InputRouter::new(Arc::new(RuntimeCore::default()),
+            CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)), ShellUiSender::from_channel(mpsc::channel().0));
+        let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(owner, Arc::new(wayland_pen_device_info)));
+        for (slot, phase, event_ms, receipt_ms) in [(0, Down, 1000, 1000), (1, Down, 1010, 1010),
+            (0, Up, 1075, 1075), (1, Up, 1090, 1540)] {
+            assert_eq!(session.state().layers.len(), initial);
+            router.handle(RouterInput::Touch { slot, surface: None, phase, scale: 1., press_grant: None,
+                position_logical: (phase == Down).then_some([750. + 100. * slot as f32, 500.]),
+                time: InputTimestamp::new(event_ms * 1_000_000, receipt_ms * 1_000_000),
+            }, |a| { dispatch_content_action(Some(&sink), a); });
+            let OwnerMsg::Touch(contact) = inbox.try_recv().unwrap() else { panic!("expected canvas contact") };
+            contact.apply(&mut session, viewport, 1.).unwrap();
+        }
+        assert_eq!(session.state().layers.len(), initial - 1, "the 90 ms chord undoes the last layer");
     }
 
     fn mounted_edge_gesture(router: &mut ctk_runtime::router::InputRouter, session: &mut layer_ui::UiSession<TestDummyRenderer>,

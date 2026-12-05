@@ -48,7 +48,7 @@ pub enum RecordingDelivery { Saved, Cancelled }
 
 #[derive(Clone, Debug)]
 pub struct CanvasTouch {
-    pub id: u64, pub phase: ContactPhase, pub position_physical: [f32; 2], pub time_ns: u64,
+    pub id: u64, pub phase: ContactPhase, pub position_physical: [f32; 2], pub time: ctk_runtime::router::InputTimestamp,
     pub route: ctk_runtime::router::ContentTouchRoute,
 }
 
@@ -56,7 +56,8 @@ impl CanvasTouch {
     pub(crate) fn apply<R: layer_render::CanvasRenderer>(self, session: &mut layer_ui::UiSession<R>, viewport: [f32; 2], scale: f32)
         -> Result<layer_ui::InputReply, String> {
         use ctk_runtime::router::ContentTouchRoute;
-        let Self { id, phase, position_physical, time_ns, route } = self;
+        let Self { id, phase, position_physical, time, route } = self;
+        let time_ns = time.event_ns;
         match route {
             ContentTouchRoute::ClaimedGesture(grant) => {
                 let point = position_physical.map(|p| p / scale);

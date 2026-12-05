@@ -13,19 +13,19 @@ use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputTimestamp {
-    ui_ns: u64,
-    content_ns: u64,
+    pub event_ns: u64,
+    pub receipt_ns: u64,
 }
 
 impl InputTimestamp {
-    pub const fn new(ui_ns: u64, content_ns: u64) -> Self {
-        Self { ui_ns, content_ns }
+    pub const fn new(event_ns: u64, receipt_ns: u64) -> Self {
+        Self { event_ns, receipt_ns }
     }
 
     pub const fn same(ns: u64) -> Self {
         Self {
-            ui_ns: ns,
-            content_ns: ns,
+            event_ns: ns,
+            receipt_ns: ns,
         }
     }
 }
@@ -88,7 +88,7 @@ pub enum RoutedContentEvent {
         id: u64,
         phase: PointerPhase,
         position_physical: [f32; 2],
-        time_ns: u64,
+        time: InputTimestamp,
     },
     Pinch {
         phase: GesturePhase,
@@ -210,7 +210,7 @@ pub enum RouterAction {
         id: u64,
         phase: PointerPhase,
         position_physical: [f32; 2],
-        time_ns: u64,
+        time: InputTimestamp,
     },
     ContentPinch {
         phase: GesturePhase,
@@ -534,12 +534,12 @@ impl InputRouter {
         let pos = self.pointer_logical;
         match target {
             CaptureTarget::Ui => self.deliver_ui_pointer(
-                phase, PointerSource::Mouse { button }, pos, modifiers, None, None, time.ui_ns,
+                phase, PointerSource::Mouse { button }, pos, modifiers, None, None, time.event_ns,
             ),
             CaptureTarget::Content => emit(RouterAction::ContentPointer {
                 id: 1, phase, button,
                 position_physical: Point::<WindowLogical>::from_array(pos).to_physical(OutputScale::new(scale)).to_array(),
-                time_ns: time.content_ns,
+                time_ns: time.receipt_ns,
             }),
             CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal => {}
         }
@@ -560,7 +560,7 @@ impl InputRouter {
     ) {
         match target {
             CaptureTarget::Ui => {
-                self.note_ui_input(time.ui_ns);
+                self.note_ui_input(time.event_ns);
                 let input_seq = self.shared.shell.alloc_input_seq();
                 self.ui_tx.send(ShellUiMsg::Touch {
                     id,
@@ -568,7 +568,7 @@ impl InputRouter {
                     position_logical,
                     press_grant,
                     presentation,
-                    input_ns: time.ui_ns,
+                    input_ns: time.event_ns,
                     input_seq,
                 });
             }
@@ -579,12 +579,12 @@ impl InputRouter {
                 position_physical: Point::<WindowLogical>::from_array(position_logical)
                     .to_physical(OutputScale::new(scale))
                     .to_array(),
-                time_ns: time.content_ns,
+                time,
             }),
             CaptureTarget::Popup(surface) if self.matches_popup(surface) => {
-                self.note_ui_input(time.ui_ns);
+                self.note_ui_input(time.event_ns);
                 self.ui_tx.send(ShellUiMsg::PopupGesture { surface,
-                    gesture: PopupGesture::Touch { id, phase, pos: position_logical }, input_ns: time.ui_ns });
+                    gesture: PopupGesture::Touch { id, phase, pos: position_logical }, input_ns: time.event_ns });
             }
             CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal => {}
         }
@@ -658,7 +658,7 @@ impl InputRouter {
                             modifiers,
                             None,
                             None,
-                            time.ui_ns,
+                            time.event_ns,
                         );
                     }
                     Some((CaptureTarget::Content, button)) => emit(RouterAction::ContentPointer {
@@ -668,20 +668,20 @@ impl InputRouter {
                         position_physical: Point::<WindowLogical>::from_array(position_logical)
                             .to_physical(OutputScale::new(scale))
                             .to_array(),
-                        time_ns: time.content_ns,
+                        time_ns: time.receipt_ns,
                     }),
                     Some((CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal, _)) => {}
                     None if self.hits_ui(position_logical) => {
                         self.withdraw_content_hover(&mut emit);
                         self.pointer_over_chrome = true;
-                        self.note_ui_input(time.ui_ns);
+                        self.note_ui_input(time.event_ns);
                         self.ui_tx.send(ShellUiMsg::PointerHover {
                             position_logical: Some(position_logical),
                             source: Some(PointerSource::Mouse {
                                 button: MouseButton::Primary,
                             }),
                             modifiers,
-                            input_ns: time.ui_ns,
+                            input_ns: time.event_ns,
                         });
                     }
                     None => {
@@ -691,7 +691,7 @@ impl InputRouter {
                                 position_logical: Some(position_logical),
                                 source: Some(PointerSource::Mouse { button: MouseButton::Primary }),
                                 modifiers,
-                                input_ns: time.ui_ns,
+                                input_ns: time.event_ns,
                             });
                         }
                         self.content_hover = Some(MOUSE_HOVER);
@@ -699,7 +699,7 @@ impl InputRouter {
                             Point::<WindowLogical>::from_array(position_logical)
                                 .to_physical(OutputScale::new(scale))
                                 .to_array(),
-                            time.content_ns,
+                            time.receipt_ns,
                         ))));
                     }
                 }
@@ -762,20 +762,20 @@ impl InputRouter {
                 if let Some(ps) = self.pointer_surface {
                     if button == MouseButton::Primary && self.matches_popup(ps) {
                         self.pointer_capture = Some((CaptureTarget::Popup(ps), button));
-                        self.note_ui_input(time.ui_ns);
+                        self.note_ui_input(time.event_ns);
                         self.ui_tx.send(ShellUiMsg::PopupPointerClick {
                             slot: ps.slot,
                             generation: ps.generation,
                             source: PointerSource::Mouse { button },
                             position_logical: self.pointer_logical,
-                            input_ns: time.ui_ns,
+                            input_ns: time.event_ns,
                         });
                     } else if self.matches_popup(ps) {
                         self.pointer_capture = Some((CaptureTarget::PopupDismissal, button));
                     }
                     return;
                 }
-                self.dismiss_nonmodal_outside(self.pointer_logical, time.ui_ns);
+                self.dismiss_nonmodal_outside(self.pointer_logical, time.event_ns);
                 if self.menu_generation.is_some() {
                     self.dismiss_popup(PopupSlot::Menu, &mut emit);
                     self.pointer_capture = Some((CaptureTarget::PopupDismissal, button));
@@ -794,7 +794,7 @@ impl InputRouter {
                         self.remember_hover(pos, PointerSource::Mouse { button }, modifiers);
                         self.deliver_ui_pointer(
                             PointerPhase::Down, PointerSource::Mouse { button }, pos,
-                            modifiers, press_grant, presentation, time.ui_ns,
+                            modifiers, press_grant, presentation, time.event_ns,
                         );
                     }
                     CaptureTarget::Content => {
@@ -802,7 +802,7 @@ impl InputRouter {
                         if self.pointer_over_chrome {
                             self.pointer_over_chrome = false;
                             self.ui_tx.send(ShellUiMsg::PointerHover {
-                                position_logical: None, source: None, modifiers, input_ns: time.ui_ns,
+                                position_logical: None, source: None, modifiers, input_ns: time.event_ns,
                             });
                         }
                         emit(RouterAction::ContentPointer {
@@ -812,7 +812,7 @@ impl InputRouter {
                             position_physical: Point::<WindowLogical>::from_array(pos)
                                 .to_physical(OutputScale::new(scale))
                                 .to_array(),
-                            time_ns: time.content_ns,
+                            time_ns: time.receipt_ns,
                         });
                     }
                     CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal => {}
@@ -928,7 +928,7 @@ impl InputRouter {
                         self.deliver_touch(target, contact_id, phase, pos, scale, None, None, time, &mut emit);
                         return;
                     }
-                    self.dismiss_nonmodal_outside(pos, time.ui_ns);
+                    self.dismiss_nonmodal_outside(pos, time.event_ns);
                     if self.menu_generation.is_some() {
                         self.dismiss_popup(PopupSlot::Menu, &mut emit);
                         self.touch_contacts
@@ -987,7 +987,7 @@ impl InputRouter {
                     let (id, mut target) = (*contact_id, *target);
                     if let TouchGesture::Competing { id: pending, origin, time: down, claim } = &mut self.touch_gesture && *pending == id {
                         use ctk::pointer::TouchClaim;
-                        match claim.track(pos, time.ui_ns.saturating_sub(down.ui_ns)) {
+                        match claim.track(pos, time.event_ns.saturating_sub(down.event_ns)) {
                             TouchClaim::Pending => {}
                             TouchClaim::Reject => self.touch_gesture = TouchGesture::None,
                             TouchClaim::Accept(grant) => {
@@ -1324,13 +1324,13 @@ pub fn dispatch_content_action(
             id,
             phase,
             position_physical,
-            time_ns,
+            time,
         } => RoutedContentEvent::Touch {
             route,
             id,
             phase,
             position_physical,
-            time_ns,
+            time,
         },
         RouterAction::ContentPinch {
             phase,
@@ -1430,6 +1430,38 @@ mod tests {
             press_gen: u64::from(serial),
             serial,
         })
+    }
+
+    #[test]
+    fn delayed_delivery_preserves_two_finger_chord_time_on_ui_and_content() {
+        use PointerPhase::{Down, Up};
+        for (x, ui) in [(50.0, true), (500.0, false)] {
+            let mut f = RouterFixture::new();
+            let mut timestamps = Vec::new();
+            for (slot, phase, device_ms, receipt_ms) in [(0, Down, 1000, 1000), (1, Down, 1010, 1010),
+                (0, Up, 1075, 1075), (1, Up, 1090, 1540)] {
+                let actions = f.send(RouterInput::Touch {
+                    slot, phase, surface: None, scale: 1.0, press_grant: None,
+                    position_logical: (phase == Down).then_some([x + 20.0 * slot as f32, 100.0]),
+                    time: InputTimestamp::new(device_ms * 1_000_000, receipt_ms * 1_000_000),
+                });
+                let timestamp = if ui {
+                    assert!(actions.is_empty());
+                    let ShellUiMsg::Touch { phase: received, input_ns, .. } = f.ui_rx.try_recv().unwrap()
+                        else { panic!("expected UI touch") };
+                    assert_eq!(received, phase);
+                    input_ns
+                } else {
+                    let [RouterAction::ContentTouch { phase: received, time, .. }] = actions.as_slice()
+                        else { panic!("expected content touch") };
+                    assert_eq!(*received, phase);
+                    assert_eq!(time.receipt_ns, receipt_ms * 1_000_000);
+                    time.event_ns
+                };
+                timestamps.push(timestamp);
+            }
+            assert_eq!(timestamps[3] - timestamps[0], 90_000_000, "two-finger chord at x={x}");
+        }
     }
 
     #[test]
@@ -1853,7 +1885,7 @@ mod tests {
                 route: ContentTouchRoute::Direct,
                 phase: PointerPhase::Cancel,
                 position_physical: [750.0, 750.0],
-                time_ns: 120,
+                time: InputTimestamp::same(120),
             }]
         );
         assert!(matches!(
