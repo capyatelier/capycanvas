@@ -214,6 +214,9 @@ impl WgpuRasterizer {
         if painting.is_empty() { return None; }
         let mut compiling = crate::compile::Needs::default();
         self.require_brush(super::pipelines(self).kernels(), &mut compiling.compute);
+        if self.wet_plan.ops.iter().any(|(_, op)| matches!(op, Op::Settle(_))) {
+            self.require_brush([&self.pipelines.watercolor_compute.1], &mut compiling.compute);
+        }
         if painting.iter().any(|batch| batch.style.selection.is_some()) { self.require_brush(self.selection_clip.pipelines(), &mut compiling.compute); }
         if !compiling.compute.is_empty() {
             return Some(frame_demand::UnitWait::input(frame_demand::Producer::Compile(Arc::new(compiling))));

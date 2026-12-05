@@ -1192,6 +1192,25 @@ fn a_discarded_settlement_keeps_the_saved_wetness_and_a_restore_with_the_first_d
     submit_ready(&mut r, FramePacket { restore_rasters: &[(target, original.clone())], ..packet(layer.scene(), EXTENT) }).unwrap();
     assert!(r.paint_layers[0].watercolor.is_some(), "the layer holds saved wetness");
     let contact = ink([400., 400.], 30., [0.8, 0.3, 0.2, 1.]);
+    let first = stroke_of(&layer, wash(), 1, &contact);
+    let frame = FramePacket { dabs: &[contact], dab_batches: std::slice::from_ref(&first), ..packet(layer.scene(), EXTENT) };
+    pollster::block_on(r.compilation.prepare_all([&r.pipelines.watercolor_compute.1])).unwrap();
+    crate::test_support::wait_until("the settlement's other inputs are ready", || {
+        r.poll_pending(frame.view).unwrap();
+        match r.submission_turn(frame, None) {
+            layer_render::SubmissionTurn::Ready(_) => Ok(()),
+            layer_render::SubmissionTurn::Held => Err(()),
+            layer_render::SubmissionTurn::Refused(_, error) => panic!("the settlement was refused: {error}"),
+        }
+    });
+    let pipeline = (*r.pipelines.watercolor_compute.1).clone();
+    let paused = r.compilation.batch();
+    Arc::make_mut(&mut r.pipelines).watercolor_compute.1 = crate::deferred::Deferred::new(move || pipeline);
+    let recipe = r.pipelines.watercolor_compute.1.clone();
+    assert!(!recipe.ready());
+    assert!(matches!(r.submission_turn(frame, None), layer_render::SubmissionTurn::Held), "the settlement waits for its cold watercolor recipe");
+    assert!(crate::compile::tests::requested(&r.compilation, &recipe, crate::startup::BRUSH), "the held turn requests the settlement recipe");
+    drop(paused);
     r.test.discard_frame = true;
     draw(&mut r, &mut layer, wash(), 1, contact, false);
     assert!(!r.test.discard_frame, "the settling frame was dropped");
