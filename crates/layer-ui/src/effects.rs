@@ -334,6 +334,10 @@ pub struct AdjustmentChoice {
     pub bundled_preview: bool,
     pub tooltip: String,
 }
+impl AdjustmentChoice {
+    pub const PREVIEW_SIZE: [u32; 2] = layer_render::FILTER_PREVIEW_SIZE;
+}
+
 pub(crate) fn bundled_preview(definition: &layer_core::EffectDefinition) -> bool {
     layer_core::bundled_effect_catalog().get(definition.id()) == Some(definition)
 }

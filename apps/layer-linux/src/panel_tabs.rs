@@ -563,6 +563,5 @@ mod native_rgba_pixels;
 pub(crate) fn tab_widths(button:&gtk::Button)->[f32;2] {
     let content=button.child().unwrap().downcast::<gtk::Box>().unwrap();
     let label=content.last_child().unwrap().downcast::<gtk::Label>().unwrap();
-    let icon=content.first_child().unwrap().width_request().max(16);
-    [16.+icon as f32+content.spacing() as f32+label.layout().pixel_size().0 as f32,36.]
+    layer_ui::PANEL_CONTROL_METRICS.tab_widths(label.layout().pixel_size().0 as f32)
 }

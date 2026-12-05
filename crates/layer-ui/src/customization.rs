@@ -3192,7 +3192,8 @@ mod tests {
         for metrics in [PANEL_CONTROL_METRICS, PanelControlMetrics {icon_size:24.,group_spacing:8.,..PANEL_CONTROL_METRICS}] {
             let caption=60.;
             let padding=16.;
-            let widths=[padding+metrics.icon_size+metrics.group_spacing+caption,36.];
+            let widths=metrics.tab_widths(caption);
+            assert_eq!(widths,[padding+metrics.icon_size+metrics.group_spacing+caption,36.]);
             for (show_icon,show_name,expected) in [(true,true,widths[0]),(false,true,padding+caption),(true,false,widths[1])] {
                 let tab=TabPresentation {show_icon,show_name,hover_bottom:[0;2]};
                 assert_eq!(tab.width(widths,metrics),expected);

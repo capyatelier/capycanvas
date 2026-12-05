@@ -7,8 +7,7 @@ pub mod panel {
 }
 
 pub mod adjustments {
-    pub const ROW_HEIGHT: f32 = 60.0;
-    pub const MEASURE_UNIT: f32 = 64.0;
+    pub const CARD_VERTICAL_PADDING: f32 = 3.0;
     pub const MIN_BODY_WIDTH: f32 = 32.0;
     pub const MIN_BODY_HEIGHT: f32 = 40.0;
     pub const MIN_HEADER_WIDTH: f32 = 20.0;
@@ -18,7 +17,6 @@ pub mod adjustments {
 
 pub mod brushes {
     pub const GROUP_CHIP_TARGET_WIDTH: f32 = 84.0;
-    pub const ROW_GAP: f32 = 2.0;
     pub const MIN_BODY_SIZE: f32 = 24.0;
     pub const MIN_VIEWPORT_SIZE: f32 = 16.0;
     pub const SEPARATOR_MIN_WIDTH: f32 = 4.0;
@@ -39,11 +37,6 @@ pub mod dialog {
     pub const CLOSE_CONFIRM_BTN_GAP: f32 = 8.0;
     pub const RECOVERY_CARD_WIDTH: f32 = 400.0;
     pub const RECOVERY_BTN_GAP: f32 = 10.0;
-}
-
-pub mod drawer {
-    pub const VIEWPORT_RESERVE_HEIGHT: f32 = 96.0;
-    pub const MIN_MAX_HEIGHT: f32 = 160.0;
 }
 
 pub mod filter_types {
@@ -69,20 +62,11 @@ pub mod header {
 }
 
 pub mod histogram {
-    pub const CHART_MIN_HEIGHT: f32 = 48.0;
-    pub const CHART_MAX_HEIGHT: f32 = 160.0;
-    pub const TOGGLE_WIDTH: f32 = 28.0;
-    pub const MEASURE_LOG_ROW_HEIGHT: f32 = 24.0;
-    pub const MEASURE_GAP_COUNT: f32 = 5.0;
+    pub const CHART_HEIGHT: f32 = 160.0;
     pub const MIN_BODY_WIDTH: f32 = 32.0;
     pub const MIN_BODY_HEIGHT: f32 = 64.0;
     pub const MIN_CONTENT_WIDTH: f32 = 24.0;
     pub const MIN_DROPDOWN_WIDTH: f32 = 32.0;
-    pub const FOOTER_LOG_RESERVE: f32 = 22.0;
-    pub const LOG_LABEL_OFFSET: f32 = 22.0;
-    pub const LOG_LABEL_MIN_WIDTH: f32 = 16.0;
-    pub const LOG_ROW_STEP: f32 = 24.0;
-    pub const STATUS_MIN_WIDTH: f32 = 20.0;
 }
 
 pub mod layers {

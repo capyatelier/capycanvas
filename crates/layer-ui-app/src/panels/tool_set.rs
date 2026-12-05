@@ -188,7 +188,6 @@ fn paint_choice(ctx: &mut PanelContentContext<'_>, choice: ToolSetChoice<'_>, li
 mod tests {
     use super::*;
     use layer_ui::{CommandId, Panel, ToolSetItem, ToolSetView, UiAction};
-    use layer_ui_kit::metrics::brushes::ROW_GAP;
 
     #[test]
     fn brushes_measure_uses_54px_row_on_56px_stride_and_shaped_tool_set_columns() {
@@ -209,8 +208,6 @@ mod tests {
             edit: None,
         };
         assert_eq!(view.subtools[0].tap_action(), &UiAction::Invoke { command: CommandId::EditBrush });
-        assert_eq!(layer_ui_kit::CAPY_METRICS.brush_row_height, 54.0);
-        assert_eq!(layer_ui_kit::CAPY_METRICS.brush_row_height + ROW_GAP, 56.0);
         let pres = view.presentation(Panel::Brushes, false);
         let layout = layer_ui_kit::components::controls::ToolSetLayout::measure_shared(&pres, 226.0, &layer_ui_kit::CAPY_METRICS);
         assert!(!layout.col_widths.is_empty());

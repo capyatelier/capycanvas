@@ -21,13 +21,10 @@ pub const PALETTE_TILE_INSET: f32 = 3.0;
 const PALETTE_ADD_ICON: &str = "list-add-symbolic";
 pub const SWATCH_FG_HALO: f32 = 3.0;
 pub const SWATCH_BG_HALO: f32 = 1.0;
-pub const CATEGORY_HEADING_HEIGHT: f32 = 24.0;
-pub const CATEGORY_HEADING_MARGIN_TOP: f32 = 8.0;
 pub const STATS_FRAME_BUDGET_MS: f32 = 1000.0 / 120.0;
 pub const STATS_SECTION_HEADER_HEIGHT: f32 = 22.0;
 pub const STATS_CHIP_HEIGHT: f32 = 16.0;
 pub const PROOF_SEGMENTED_HEIGHT: f32 = 26.0;
-pub const ADJUSTMENTS_CATEGORY_ROW_HEIGHT: f32 = 26.0;
 
 fn circle_rect(cx: f32, cy: f32, radius: f32) -> Rect {
     Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
@@ -842,44 +839,59 @@ pub fn paint_panel_checkbox<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyThem
     Checkbox { class: CapyCheckbox::Standard, rect, checked, label: Some(label), state }.paint(ctx, theme)
 }
 
+pub enum AdjustmentRow<'a> {
+    Category(&'a AdjustmentChoice),
+    Filter(&'a AdjustmentChoice),
+}
+
 pub struct AdjustmentsLayout<'a> {
-    headings: Vec<(f32, &'a str)>,
-    item_ys: Vec<f32>,
     items: &'a [AdjustmentChoice],
-    stride: f32,
+    show_headings: bool,
+    card_height: f32,
+    heading_height: f32,
+    gap: f32,
     pub content_height: f32,
 }
 
+fn adjustment_preview_height(width: f32, m: &CapyMetrics) -> f32 {
+    let [w, h] = AdjustmentChoice::PREVIEW_SIZE;
+    ((width - 2. * m.spacing.md).max(0.) * h as f32 / w as f32).ceil()
+}
+
 impl<'a> AdjustmentsLayout<'a> {
-    pub fn compute(items: &'a [AdjustmentChoice], show_headings: bool, gap: f32) -> Self {
-        let stride = am::ROW_HEIGHT + gap;
-        let (mut headings, mut item_ys, mut cur_y, mut last_cat) = (Vec::new(), Vec::with_capacity(items.len()), 0.0_f32, None);
-        for (idx, item) in items.iter().enumerate() {
-            if show_headings && last_cat != Some(item.category.as_ref()) {
-                last_cat = Some(item.category.as_ref());
-                if idx > 0 { cur_y += CATEGORY_HEADING_MARGIN_TOP; }
-                headings.push((cur_y, item.category_label.as_ref()));
-                cur_y += CATEGORY_HEADING_HEIGHT;
-            }
-            item_ys.push(cur_y);
-            cur_y += stride;
-        }
-        Self { headings, item_ys, items, stride, content_height: cur_y }
+    pub fn compute(items: &'a [AdjustmentChoice], show_headings: bool, width: f32, m: &CapyMetrics) -> Self {
+        let card_height = adjustment_preview_height(width, m) + 2. * am::CARD_VERTICAL_PADDING
+            + m.spacing.sm + m.typography.header.line_height;
+        let heading_height = 2. * m.spacing.panel_inset + m.typography.header.line_height;
+        let gap = m.spacing.xs;
+        let headings = if show_headings && !items.is_empty() {
+            1 + items.windows(2).filter(|pair| pair[0].category != pair[1].category).count()
+        } else { 0 };
+        let content_height = headings as f32 * heading_height + items.len() as f32 * card_height
+            + (headings + items.len()).saturating_sub(1) as f32 * gap;
+        Self { items, show_headings, card_height, heading_height, gap, content_height }
     }
 
-    fn visible_row(&self, viewport: Rect, offset: f32, y: f32, height: f32) -> Option<(Rect, bool)> {
-        let bottom = offset + viewport.height;
-        (y + height >= offset - self.stride && y <= bottom + self.stride).then(||
-            (place(viewport, Span::FILL, Span::start(y, height)), y + height > offset && y < bottom))
+    pub fn first_unit_height(&self) -> f32 {
+        if self.items.is_empty() { 0. }
+        else if self.show_headings { self.heading_height + self.gap }
+        else { self.card_height + self.gap }
     }
 
-    pub fn headings(&self, viewport: Rect, offset: f32) -> impl Iterator<Item = (Rect, &'a str)> {
-        self.headings.iter().filter_map(move |&(y, label)| self.visible_row(viewport, offset, y, CATEGORY_HEADING_HEIGHT).map(|(r, _)| (r, label)))
-    }
-
-    pub fn rows(&self, viewport: Rect, offset: f32) -> impl Iterator<Item = (&'a AdjustmentChoice, Rect, bool)> {
-        self.items.iter().zip(&self.item_ys).filter_map(move |(item, &y)|
-            self.visible_row(viewport, offset, y, am::ROW_HEIGHT).map(|(r, visible)| (item, r, visible)))
+    pub fn rows(&self, viewport: Rect, offset: f32) -> impl Iterator<Item = (AdjustmentRow<'a>, Rect, bool)> + '_ {
+        let rows = self.items.iter().enumerate().flat_map(|(i, item)| {
+            let heading = self.show_headings && (i == 0 || self.items[i - 1].category != item.category);
+            heading.then_some((AdjustmentRow::Category(item), self.heading_height)).into_iter()
+                .chain(std::iter::once((AdjustmentRow::Filter(item), self.card_height)))
+        });
+        rows.scan(0., move |y, (row, height)| {
+            let rect = Rect::new(viewport.x, viewport.y + *y, viewport.width, height);
+            let end = *y + height;
+            let visible = end > offset && *y < offset + viewport.height;
+            let near = end >= offset - self.card_height && *y <= offset + viewport.height + self.card_height;
+            *y = end + self.gap;
+            Some(near.then_some((row, rect, visible)))
+        }).flatten()
     }
 }
 
@@ -1239,27 +1251,30 @@ pub struct ScopePanelRects {
 }
 
 impl ScopePanelRects {
-    pub fn measured_height(m: &CapyMetrics) -> f32 {
-        use crate::metrics::histogram::*;
-        m.spacing.panel_inset * 2.0 + m.control_height * 2.0 + CHART_MAX_HEIGHT
-            + m.typography.label.line_height + MEASURE_LOG_ROW_HEIGHT + m.spacing.sm * MEASURE_GAP_COUNT
+    pub fn measured_height(m: &CapyMetrics, waveform: bool) -> f32 {
+        let axis_row = if waveform { 0. } else { m.typography.body.line_height + m.spacing.sm };
+        m.spacing.panel_inset * 2. + m.control_height * 3. + crate::metrics::histogram::CHART_HEIGHT
+            + m.spacing.sm * 3. + axis_row
     }
 
-    pub fn compute(body: Rect, m: &CapyMetrics) -> Option<Self> {
+    pub fn compute(body: Rect, m: &CapyMetrics, waveform: bool) -> Option<Self> {
         use crate::metrics::histogram::*;
         if body.width < MIN_BODY_WIDTH || body.height < MIN_BODY_HEIGHT { return None; }
         let pad = m.spacing.panel_inset;
+        let gap = m.spacing.sm;
         let content = place(body, Span::inset(pad, MIN_CONTENT_WIDTH), Span::FILL);
-        let halves = Grid::new(2, m.control_height).gap(m.spacing.sm, 0.).min_cell(MIN_DROPDOWN_WIDTH);
+        let halves = Grid::new(2, m.control_height).gap(gap, 0.).min_cell(MIN_DROPDOWN_WIDTH);
         let menus = std::array::from_fn(|i| halves.cell(content.width, i).translate(content.x, body.y + pad));
-        let y = body.y + pad + m.control_height + m.spacing.sm;
-        let footer_need = m.spacing.sm * 2.0 + FOOTER_LOG_RESERVE + m.control_height + pad;
-        let chart = Rect::new(content.x, y, content.width, (body.max_y() - y - footer_need).clamp(CHART_MIN_HEIGHT, CHART_MAX_HEIGHT));
-        let logarithmic = Rect::new(content.x, chart.max_y() + m.spacing.sm, content.width, m.typography.title.line_height);
-        let y = logarithmic.y + LOG_ROW_STEP;
-        let status = Rect::new(content.x, y + m.spacing.md, (content.width - TOGGLE_WIDTH * 2.0 - m.spacing.lg).max(STATUS_MIN_WIDTH), m.typography.label.line_height);
-        let toggles = std::array::from_fn(|i| Rect::new(body.max_x() - pad - TOGGLE_WIDTH * (2 - i) as f32
-            - if i == 0 { m.spacing.xs } else { 0. }, y, TOGGLE_WIDTH, m.control_height));
+        let chart = Rect::new(content.x, menus[0].max_y() + gap, content.width, CHART_HEIGHT);
+        let axis = if waveform { 0. } else { m.typography.body.line_height + gap };
+        let logarithmic = Rect::new(content.x, chart.max_y() + gap + axis, content.width, m.control_height);
+        let y = logarithmic.max_y() + gap;
+        let button = m.control_height;
+        let toggles = std::array::from_fn(|i| {
+            let x = content.max_x() - button - (1 - i) as f32 * (button - m.border.thin);
+            Rect::new(x, y, button, button)
+        });
+        let status = Rect::new(content.x, y, (toggles[0].x - gap - content.x).max(0.), button);
         Some(Self { menus, chart, logarithmic, status, toggles })
     }
 
@@ -1285,34 +1300,15 @@ impl ScopePanelRects {
             paint_flat_icon_button(ctx, theme, item.rect, icon, theme.metrics.icon.md, state.with(Interaction::SELECTED, item.active));
             None
         } else {
-            Some(self.paint_logarithmic(ctx, theme, item.active, &item.label, state))
+            let m = &theme.metrics;
+            let checkbox = Checkbox { class: CapyCheckbox::Standard, rect: item.rect, checked: item.active, label: None, state }.paint(ctx, theme);
+            let start = checkbox.max_x() + m.spacing.sm;
+            let text = place(item.rect, Span::start(start - item.rect.x, (item.rect.max_x() - start).max(0.)),
+                Span::Center { size: m.typography.body.line_height });
+            ctx.declare(text).text(item.label.clone(), m.typography.body, theme.palette.text, TextAlign::Start).max_lines(Some(1)).finish();
+            Some(text)
         }
     }
-
-    pub fn paint_logarithmic<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, checked: bool, label: &str, state: Interaction) -> Rect {
-        use crate::metrics::histogram::{LOG_LABEL_MIN_WIDTH, LOG_LABEL_OFFSET};
-        let r = self.logarithmic;
-        let m = &theme.metrics;
-        let checkbox = paint_panel_checkbox(ctx, theme, r, checked, label, state);
-        Rect::new(checkbox.max_x() + m.spacing.md, r.y + m.spacing.xs, (r.width - LOG_LABEL_OFFSET).max(LOG_LABEL_MIN_WIDTH), m.typography.label.line_height)
-    }
-}
-
-fn paint_scope_background<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
-    inset: f32, horizontal: bool,
-) -> Option<Rect> {
-    ctx.declare(rect).fill(theme.palette.surface_subtle)
-        .radius(theme.metrics.radius.sm).shape(ShapeKind::Squircle).finish();
-    let inner = rect.inset(Edges::all(inset));
-    if inner.width < 8.0 || inner.height < 8.0 { return None; }
-    let grid_color = theme.palette.text.with_alpha(0.08);
-    for frac in [0.25_f32, 0.5, 0.75] {
-        let line = if horizontal { Rect::new(inner.x, inner.y + inner.height * frac, inner.width, 1.0) }
-            else { Rect::new(inner.x + inner.width * frac, inner.y, 1.0, inner.height) };
-        ctx.declare(line).fill(grid_color).finish();
-    }
-    Some(inner)
 }
 
 pub fn paint_histogram_chart<T, O>(
@@ -1321,50 +1317,30 @@ pub fn paint_histogram_chart<T, O>(
     rect: Rect,
     series: &[(usize, Vec<f32>)],
     axis: &[String; 2],
-) {
-    let c = &theme.palette;
-    let m = &theme.metrics;
-    let Some(inner) = paint_scope_background(ctx, theme, rect, 4.0, false) else { return; };
-    for (ch, bins) in series {
-        if bins.is_empty() {
-            continue;
-        }
-        let col = c.histogram_colors[(*ch).min(3)];
-        let fill = col.with_alpha(0.55);
-        let n = bins.len();
-        let step_w = inner.width / n as f32;
-        let col_w = step_w.max(1.0);
-        let mut verts = Vec::with_capacity(n);
-        for (i, &val) in bins.iter().enumerate() {
-            let v = val.clamp(0.0, 1.0);
-            let x = inner.x + i as f32 * step_w;
-            let h = v * inner.height;
-            let y = inner.max_y() - h;
-            if h >= 0.5 {
-                ctx.declare(Rect::new(x, y, col_w, h)).fill(fill).finish();
+) -> [Rect; 2] {
+    for (channel, bins) in series {
+        let color = theme.palette.histogram_colors[(*channel).min(3)].with_alpha(0.55);
+        for (i, &value) in bins.iter().enumerate() {
+            let height = value.clamp(0., 1.) * rect.height;
+            if height > 0. {
+                let x = rect.x + i as f32 * rect.width / bins.len() as f32;
+                let end = rect.x + (i + 1) as f32 * rect.width / bins.len() as f32;
+                ctx.declare(Rect::new(x, rect.max_y() - height, end - x, height)).fill(color).finish();
             }
-            verts.push(PolylineVertex::new([x + step_w * 0.5, y], 1.25, col.0));
-        }
-        if verts.len() >= 2 {
-            ctx.polyline(verts, false);
         }
     }
-    let ts = m.typography.caption;
-    let axis_h = ts.line_height.max(12.0);
-    let ay = inner.max_y() - axis_h;
-    let half_w = (inner.width * 0.48).max(16.0);
-    if !axis[0].is_empty() {
-        ctx.declare(Rect::new(inner.x + 2.0, ay, half_w, axis_h))
-            .text(axis[0].as_str(), ts, c.secondary_text, TextAlign::Start)
-            .text_tabular_nums(true)
-            .finish();
+    let m = &theme.metrics;
+    let style = m.typography.body;
+    let right = ctx.measure_text(&axis[1], style, Some(rect.width)).width.ceil().min(rect.width);
+    let y = rect.max_y() + m.spacing.sm;
+    let labels = [Rect::new(rect.x, y, rect.width - right, style.line_height),
+                  Rect::new(rect.max_x() - right, y, right, style.line_height)];
+    for ((bounds, label), align) in labels.into_iter().zip(axis).zip([TextAlign::Start, TextAlign::End]) {
+        if !label.is_empty() {
+            ctx.declare(bounds).text(label.as_str(), style, theme.palette.text.with_alpha(0.55), align).finish();
+        }
     }
-    if !axis[1].is_empty() {
-        ctx.declare(Rect::new(inner.max_x() - half_w - 2.0, ay, half_w, axis_h))
-            .text(axis[1].as_str(), ts, c.secondary_text, TextAlign::End)
-            .text_tabular_nums(true)
-            .finish();
-    }
+    labels
 }
 
 pub fn paint_waveform_chart<T, O>(
@@ -1376,12 +1352,16 @@ pub fn paint_waveform_chart<T, O>(
 ) {
     let c = &theme.palette;
     let m = &theme.metrics;
-    let Some(inner) = paint_scope_background(ctx, theme, rect, 2.0, true) else { return; };
+    ctx.declare(rect).fill(c.surface_subtle).radius(m.radius.sm).shape(ShapeKind::Squircle).finish();
+    let inner = rect.inset(Edges::all(2.));
+    if inner.width < 8. || inner.height < 8. { return; }
+    for frac in [0.25, 0.5, 0.75] {
+        ctx.declare(Rect::new(inner.x, inner.y + inner.height * frac, inner.width, 1.))
+            .fill(c.text.with_alpha(0.08)).finish();
+    }
     if let Some(tex) = texture_id {
         ctx.with_clip(inner, Radii::uniform((m.radius.sm - 1.0).max(0.0)), |ctx| {
-            ctx.declare(inner)
-                .image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE)
-                .finish();
+            ctx.declare(inner).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
         });
     }
     let ts = m.typography.caption;
@@ -1921,37 +1901,28 @@ pub fn paint_adjustment_item_row<T, O>(
             .shape(ShapeKind::Squircle)
             .finish();
     }
-    let prev_r = Rect::new(rect.x + m.spacing.sm, rect.y + m.spacing.sm, (rect.width - m.spacing.lg).max(12.0), m.adjustment_preview_height);
-    ctx.declare(prev_r)
-        .radius(m.radius.input)
-        .fill(c.surface_subtle)
-        .border(Border::new(c.border, m.border.thin))
-        .finish();
+    let inner_x = rect.x + m.spacing.md;
+    let width = (rect.width - 2. * m.spacing.md).max(0.);
+    let prev_r = Rect::new(inner_x, rect.y + am::CARD_VERTICAL_PADDING, width, adjustment_preview_height(rect.width, m));
     if let Some(texture) = texture {
-        ctx.declare(prev_r)
-            .radius(m.radius.input)
-            .image(texture, [0.0, 0.0, 1.0, 1.0], Color::WHITE)
-            .finish();
+        ctx.declare(prev_r).image(texture, [0., 0., 1., 1.], Color::WHITE).finish();
     }
-    let row_y = prev_r.max_y() + m.spacing.xs;
-    let row_h = (rect.max_y() - row_y - m.spacing.xs).max(12.0);
-    let icon_sz = m.icon.sm;
-    let icon_r = Rect::new(rect.x + m.spacing.sm, row_y + (row_h - icon_sz) * 0.5, icon_sz, icon_sz);
+    let y = prev_r.max_y() + m.spacing.sm;
+    let height = m.typography.header.line_height;
+    let icon_size = m.icon.md;
+    let icon_r = Rect::new(inner_x, y + (height - icon_size) * 0.5, icon_size, icon_size);
     let ink = if selected { c.accent } else { c.text };
-    ctx.declare(icon_r)
-        .icon_id(IconId::intern(&item.icon), ink, Some(icon_sz))
-        .finish();
-    let tx = icon_r.max_x() + m.spacing.sm;
-    let trailing = if item.animated { icon_sz + m.spacing.sm } else { 0.0 };
+    ctx.declare(icon_r).icon_id(IconId::intern(&item.icon), ink, Some(icon_size)).finish();
+    let mut tx = icon_r.max_x() + m.spacing.md;
     if item.animated {
-        let mark = Rect::new(rect.max_x() - m.spacing.sm - icon_sz, icon_r.y, icon_sz, icon_sz);
-        ctx.declare(mark).icon("layer-animation-symbolic", ink, Some(icon_sz)).finish();
+        let size = m.icon.xs;
+        let mark = Rect::new(tx, y + (height - size) * 0.5, size, size);
+        ctx.declare(mark).icon("layer-animation-symbolic", c.secondary_text, Some(size)).finish();
+        tx = mark.max_x() + m.spacing.md;
     }
-    let text_r = Rect::new(tx, row_y, (rect.max_x() - tx - m.spacing.sm - trailing).max(0.0), row_h);
-    ctx.declare(text_r)
-        .text(item.label.as_ref(), m.typography.label, ink, TextAlign::Start)
-        .text_truncate(TextTruncate::Ellipsis)
-        .finish();
+    let text_r = Rect::new(tx, y, (inner_x + width - tx).max(0.), height);
+    ctx.declare(text_r).text(item.label.clone(), m.typography.header, ink, TextAlign::End)
+        .text_truncate(TextTruncate::Ellipsis).finish();
     (prev_r, icon_r, text_r)
 }
 
@@ -2001,18 +1972,25 @@ pub fn paint_flat_text_button<T, O>(
         .finish();
 }
 
+pub fn paint_category_icon<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: Rect, name: &'static str, gap: f32,
+) -> (Rect, Rect) {
+    let size = theme.metrics.icon.md;
+    let icon = place(row, Span::start(0., size), Span::Center { size });
+    ctx.declare(icon).icon_id(IconId::intern(name), theme.palette.text.with_alpha(0.55), Some(size)).finish();
+    let tx = icon.max_x() + gap;
+    (icon, Rect::new(tx, row.y, (row.max_x() - tx).max(0.), row.height))
+}
+
 pub fn paint_category_heading<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    label: &str,
-) {
-    let mut ts = theme.metrics.typography.label;
-    ts.weight = 700.0;
-    ctx.declare(rect)
-        .text(label, ts, theme.palette.text.with_alpha(0.55), TextAlign::Start)
-        .text_truncate(TextTruncate::Ellipsis)
-        .finish();
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, item: &AdjustmentChoice,
+) -> (Rect, Rect) {
+    let m = &theme.metrics;
+    let inner = rect.inset(Edges::all(m.spacing.panel_inset));
+    let (icon, label) = paint_category_icon(ctx, theme, inner, item.category_icon, m.spacing.md);
+    ctx.declare(label).text(item.category_label.clone(), m.typography.header, theme.palette.text.with_alpha(0.55), TextAlign::Start)
+        .text_truncate(TextTruncate::Ellipsis).finish();
+    (icon, label)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2235,7 +2213,7 @@ mod tests {
         let loc = Localizer::shared(UiLanguage::English);
         let mut view = HistogramView::default(); view.logarithmic = true;
         let mut clip = HistogramView::default(); clip.shadows = true;
-        let rects = ScopePanelRects::compute(Rect::new(0., 0., 242., 500.), &crate::CAPY_METRICS).unwrap();
+        let rects = ScopePanelRects::compute(Rect::new(0., 0., 242., 500.), &crate::CAPY_METRICS, true).unwrap();
         let [log, shadow, highlight] = rects.toggle_items(&view, &clip, &loc);
         assert!(log.active && shadow.active && !highlight.active);
         assert_eq!(log.kind.action(true, false), HistogramAction::WaveformLogarithmic { enabled: false });
@@ -2337,6 +2315,41 @@ mod tests {
     }
 
     #[test]
+    fn photo_histogram_empty_plot_leaves_the_panel_surface_visible() {
+        let plot = Rect::new(8., 38., 231., 160.);
+        let commands = paint_with(|ctx, theme| {
+            paint_histogram_chart(ctx, theme, plot, &[], &["0".into(), "1".into()]);
+        });
+        assert!(!commands.iter().any(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect, .. } => !rect.intersect(plot).is_empty(),
+            DrawCmd::FillQuad(fill) => !fill.rect.intersect(plot).is_empty(),
+            _ => false,
+        }), "empty histogram painted a plot background or grid");
+    }
+
+    #[test]
+    fn photo_histogram_places_axis_labels_between_the_bins_and_log_control() {
+        let m = &crate::CAPY_METRICS;
+        let layout = ScopePanelRects::compute(Rect::new(0., 0., 247., 288.), m, false).unwrap();
+        let [left, right] = ["0".to_owned(), "1".to_owned()];
+        let commands = paint_with(|ctx, theme| {
+            paint_histogram_chart(ctx, theme, layout.chart, &[], &[left.clone(), right.clone()]);
+        });
+        let label = |text: &str| commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.text.as_ref() == text => Some(run),
+            _ => None,
+        }).unwrap();
+        let (low, high) = (label(&left), label(&right));
+        let gap = layer_ui::PANEL_CONTROL_SPACING;
+        assert_eq!((low.rect.y, high.rect.y), (layout.chart.max_y() + gap, layout.chart.max_y() + gap));
+        assert_eq!((low.rect.x, high.rect.max_x()), (layout.chart.x, layout.chart.max_x()));
+        assert_eq!((low.align, high.align), (TextAlign::Start, TextAlign::End));
+        assert_eq!(layout.logarithmic.y, low.rect.max_y() + gap);
+        assert_eq!(layout.logarithmic.height, layer_ui::PANEL_CONTROL_METRICS.control_height);
+        assert_eq!(layout.status.y, layout.logarithmic.max_y() + gap);
+    }
+
+    #[test]
     fn histogram_renders_256_bins_and_waveform_renders_image_and_axis() {
         let bins: Vec<f32> = (0..256).map(|i| i as f32 / 255.0).collect();
         let hist_cmds = paint_with(|ctx, t| {
@@ -2346,8 +2359,16 @@ mod tests {
                 &["0".into(), "1".into()],
             );
         });
-        let poly_count = hist_cmds.iter().filter(|c| matches!(c, DrawCmd::Polyline { vertices, .. } if vertices.len() == 256)).count();
-        assert_eq!(poly_count, 2);
+        for channel in &CapyTheme::dark_default().palette.histogram_colors[..2] {
+            let color = channel.with_alpha(0.55).0;
+            let bars = hist_cmds.iter().filter_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, fill, .. } if *fill == color => Some(*rect),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(bars.len(), 255);
+            assert_eq!(bars.last(), Some(&Rect::new(255., 0., 1., 120.)));
+        }
+        assert!(!hist_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::Polyline { .. })));
 
         let wave_cmds = paint_with(|ctx, t| {
             paint_waveform_chart(

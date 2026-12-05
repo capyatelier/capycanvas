@@ -23,7 +23,13 @@ impl PanelContentContext<'_> {
 
 pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect, waveform: bool) {
     let m = ctx.theme.metrics;
-    let Some(rects) = ScopePanelRects::compute(body, &m) else { return; };
+    let Some(rects) = ScopePanelRects::compute(body, &m, waveform) else { return; };
+    ctx.with_scroll(body, ScopePanelRects::measured_height(&m, waveform).max(body.height), |ctx, _| {
+        paint_scope(ctx, rects, waveform);
+    });
+}
+
+fn paint_scope(ctx: &mut PanelContentContext<'_>, rects: ScopePanelRects, waveform: bool) {
     let loc = &ctx.snapshot.settings.localization;
     let view = if waveform { &ctx.snapshot.histograms.waveform } else { &ctx.snapshot.histograms.histogram };
     let shared_clip = &ctx.snapshot.histograms.histogram;
@@ -41,7 +47,13 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect, waveform: boo
         });
         paint_waveform_chart(&mut ctx.paint, ctx.theme, chart_r, tex, &view.axis);
     } else {
-        paint_histogram_chart(&mut ctx.paint, ctx.theme, chart_r, &view.histogram_plot(), &view.axis);
+        let labels = paint_histogram_chart(&mut ctx.paint, ctx.theme, chart_r, &view.histogram_plot(), &view.axis);
+        for (index, (bounds, label)) in labels.into_iter().zip(&view.axis).enumerate() {
+            if !label.is_empty() {
+                ctx.record(ElementKind::TextRun, bounds, Some(label));
+                ctx.status_label(bounds, hash_key(("histogram-axis", index)), || format!("histogram-axis-{index}"), label);
+            }
+        }
     }
     ctx.record(ElementKind::CustomDrawing, chart_r, None);
 
@@ -60,7 +72,7 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect, waveform: boo
     };
     paint_toggle(ctx, &log);
     let status = if view.status.is_empty() { view.description.as_str() } else { view.status.as_ref() };
-    ctx.text(rects.status, status, TextRole::SmallSecondary, TextAlign::Start);
+    ctx.text(rects.status, status, TextRole::BodySecondary, TextAlign::Start);
     if !status.is_empty() {
         ctx.status_label(rects.status, hash_key(("scope-status", waveform)), || format!("{prefix}-status"), status);
     }

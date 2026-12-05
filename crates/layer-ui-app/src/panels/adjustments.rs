@@ -4,7 +4,7 @@ use ctk::{ImeCursorState, Interaction, ScrollAreaKey, ScrollView, Update, hash_k
 use ctk_scene::{Rect, TextAlign};
 use layer_ui::{ContextMenu, FilterPickerAction, MessageId, UiAction};
 use layer_ui_kit::components::charts::{
-    AdjustmentsLayout, paint_adjustment_item_row, paint_category_heading,
+    AdjustmentRow, AdjustmentsLayout, paint_adjustment_item_row, paint_category_heading, paint_category_icon,
     paint_flat_icon_button,
 };
 use layer_ui_kit::components::controls::TextRole;
@@ -52,40 +52,54 @@ impl PanelModule for AdjustmentsPanel {
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let (snapshot, m) = (ctx.snapshot, ctx.theme.metrics);
-        let Some(panel) = ListPanel::Adjustments.layout(body, &m) else { return };
-        let (categories, picker) = (&snapshot.document.filter_categories, &snapshot.document.filter_picker);
-        let default_cat = snapshot.settings.localization.text(MessageId::COLOR_FEATURES_EXPORT_METADATA_ALL);
-        let active_cat = picker.category.as_deref()
-            .and_then(|id| categories.iter().find(|c| c.id.as_deref() == Some(id)))
-            .or_else(|| categories.first())
-            .map_or(default_cat.as_ref(), |c| c.label.as_ref());
+        let split = matches!(ctx.slot, crate::hit::PanelSlot::Drawer(id) if crate::drawers::find_drawer(snapshot, id)
+            .is_some_and(|drawer| drawer.columns.iter().flatten().any(|panel| *panel == layer_ui::Panel::FilterTypes)));
+        let Some(panel) = (ListPanel::Adjustments { split }).layout(body, &m) else { return };
+        let picker = &snapshot.document.filter_picker;
+        if !split {
+            let categories = &snapshot.document.filter_categories;
+            let default_cat = snapshot.settings.localization.text(MessageId::COLOR_FEATURES_EXPORT_METADATA_ALL);
+            let selected = picker.category.as_deref()
+                .and_then(|id| categories.iter().find(|c| c.id.as_deref() == Some(id)))
+                .or_else(|| categories.first());
+            let active_cat = selected.map_or(default_cat.as_ref(), |c| c.label.as_ref());
 
-        let (dd_r, search_r) = panel.adjustment_fields(&m);
-        if !self.search.paint(ctx, dd_r, picker.search_label.as_ref()) {
-            let model = ContextMenu { title: active_cat.into(), sections: vec![categories.iter().map(|cat| {
-                menu_choice(cat.label.to_string(), UiAction::FilterPicker { action: FilterPickerAction::Category { category: cat.id.clone() } }, cat.id == picker.category)
-            }).collect()] };
-            paint_context_menu_button(ctx, dd_r, Some("layer-adjustments-symbolic"), active_cat, category_menu_key(), (!categories.is_empty()).then_some(model));
+            let (dd_r, search_r) = panel.adjustment_fields(&m);
+            if !self.search.paint(ctx, dd_r, picker.search_label.as_ref()) {
+                let model = ContextMenu { title: active_cat.into(), sections: vec![categories.iter().map(|cat| {
+                    menu_choice(cat.label.to_string(), UiAction::FilterPicker { action: FilterPickerAction::Category { category: cat.id.clone() } }, cat.id == picker.category)
+                }).collect()] };
+                let dropdown = if let Some(category) = selected {
+                    let (icon, field) = paint_category_icon(&mut ctx.paint, ctx.theme, dd_r, category.icon, m.spacing.sm);
+                    ctx.record(ElementKind::Icon, icon, Some(category.icon));
+                    field
+                } else { dd_r };
+                paint_context_menu_button(ctx, dropdown, None, active_cat, category_menu_key(), (!categories.is_empty()).then_some(model));
+            }
+            let search_k = search_toggle_key();
+            let search_st = ctx.interaction_for_part(&PanelPartKey::Local(search_k), None).with(Interaction::SELECTED, self.search.opened());
+            paint_flat_icon_button(&mut ctx.paint, ctx.theme, search_r, "system-search-symbolic", m.icon.md, search_st);
+            ctx.record(ElementKind::Button, search_r, Some("system-search-symbolic"));
+            self.toggle_node.set(ctx.button_node(&PanelPartKey::Local(search_k)));
+            bind_panel_button(ctx, search_r, search_k, None, picker.search_label.as_ref(), PanelButtonOptions { toggled: Some(self.search.opened()), ..Default::default() });
         }
-        let search_k = search_toggle_key();
-        let search_st = ctx.interaction_for_part(&PanelPartKey::Local(search_k), None).with(Interaction::SELECTED, self.search.opened());
-        paint_flat_icon_button(&mut ctx.paint, ctx.theme, search_r, "system-search-symbolic", m.icon.md, search_st);
-        ctx.record(ElementKind::Button, search_r, Some("system-search-symbolic"));
-        self.toggle_node.set(ctx.button_node(&PanelPartKey::Local(search_k)));
-        bind_panel_button(ctx, search_r, search_k, None, picker.search_label.as_ref(), PanelButtonOptions { toggled: Some(self.search.opened()), ..Default::default() });
-
         let list_vp = panel.content;
         let adjustments = &snapshot.document.adjustments;
         if adjustments.is_empty() {
             ctx.text(panel.empty_label(&m), picker.empty_label.as_ref(), TextRole::CaptionSecondary, TextAlign::Center);
         } else {
-            let layout = AdjustmentsLayout::compute(adjustments, picker.category.is_none(), m.spacing.xs);
+            let layout = AdjustmentsLayout::compute(adjustments, !split, list_vp.width, &m);
             ctx.with_scroll(list_vp, layout.content_height.max(list_vp.height), |ctx, scope| {
-                for (hr, hlabel) in layout.headings(list_vp, scope.offset_y) {
-                    paint_category_heading(&mut ctx.paint, ctx.theme, hr, hlabel);
-                    ctx.record(ElementKind::TextRun, hr, Some(hlabel));
-                }
-                for (item, r, visible) in layout.rows(list_vp, scope.offset_y) {
+                for (row, r, visible) in layout.rows(list_vp, scope.offset_y) {
+                    let item = match row {
+                        AdjustmentRow::Category(item) => {
+                            let (icon, label) = paint_category_heading(&mut ctx.paint, ctx.theme, r, item);
+                            ctx.record(ElementKind::Icon, icon, Some(item.category_icon));
+                            ctx.record(ElementKind::TextRun, label, Some(&item.category_label));
+                            continue;
+                        }
+                        AdjustmentRow::Filter(item) => item,
+                    };
                     let key = hash_key((1u8, item.id.as_ref()));
                     let selected = picker.selected.as_deref() == Some(item.id.as_ref());
                     let state = ctx.interaction_for_action(key, None).with(Interaction::SELECTED, selected);

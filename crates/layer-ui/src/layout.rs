@@ -71,6 +71,12 @@ pub struct PanelControlMetrics {
     pub drop_hint_body_alpha: f32,
     pub drop_hint_border: f32,
 }
+impl PanelControlMetrics {
+    pub fn tab_widths(self, label_width: f32) -> [f32; 2] {
+        [2. * self.inset + self.icon_size + self.group_spacing + label_width.ceil(), self.tab_bar_height]
+    }
+}
+
 pub const PANEL_CONTROL_METRICS: PanelControlMetrics = PanelControlMetrics {
     inset: PANEL_CONTENT_INSET,
     control_spacing: PANEL_CONTROL_SPACING,
@@ -2971,8 +2977,8 @@ impl DockLayout {
                             })
                     })
                     .sum::<f32>()
-                    + 20.0
-                    + 2.0 * panels.len().saturating_sub(1) as f32
+                    + PANEL_CONTROL_METRICS.tab_grip_width
+                    + TILE_GAP * panels.len().saturating_sub(1) as f32
             })
             .unwrap_or(0.0)
     }

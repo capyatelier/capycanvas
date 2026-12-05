@@ -58,7 +58,7 @@ impl ColorPanelStage {
 }
 
 #[derive(Clone, Copy)]
-pub enum ListPanel { Adjustments, FilterTypes, Navigator }
+pub enum ListPanel { Adjustments { split: bool }, FilterTypes, Navigator }
 
 pub struct ListPanelLayout {
     pub content: Rect,
@@ -69,25 +69,25 @@ impl ListPanel {
     fn gap(self, m: &CapyMetrics) -> f32 {
         match self { Self::Navigator => m.spacing.sm, _ => m.spacing.md }
     }
-    pub fn measure_rows(self, rows: usize, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
-        let scroll = self.measure(m);
-        (scroll.fixed_height + rows as f32 * scroll.unit_height, matches!(self, Self::Adjustments).then_some(scroll))
+    fn fixed_height(self, m: &CapyMetrics) -> f32 { 2. * m.spacing.panel_inset + m.control_height + self.gap(m) }
+
+    pub fn adjustments_height(list: &super::charts::AdjustmentsLayout<'_>, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
+        let fixed = Self::Adjustments { split: false }.fixed_height(m);
+        (fixed + list.content_height, Some(PanelScrollMeasurement {
+            fixed_height: fixed - m.spacing.panel_inset, unit_height: list.first_unit_height(),
+        }))
     }
+
+    pub fn filter_types_height(rows: usize, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
+        (Self::FilterTypes.fixed_height(m) + rows as f32 * (filter_types::ROW_HEIGHT + m.spacing.xs), None)
+    }
+
     pub fn navigator_height(width: f32, document: [u32; 2], m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
-        let scroll = Self::Navigator.measure(m);
-        (scroll.fixed_height + (width * layer_ui::NavigatorGeometry::overview_aspect(document)).round(), Some(scroll))
-    }
-    fn measure(self, m: &CapyMetrics) -> PanelScrollMeasurement {
-        let unit_height = match self {
-            Self::Adjustments => adjustments::MEASURE_UNIT,
-            Self::FilterTypes => filter_types::ROW_HEIGHT + m.spacing.xs,
-            Self::Navigator => 0.0,
-        };
-        PanelScrollMeasurement { fixed_height: 2.0 * m.spacing.panel_inset + m.control_height + self.gap(m), unit_height }
+        (Self::Navigator.fixed_height(m) + (width * layer_ui::NavigatorGeometry::overview_aspect(document)).round(), None)
     }
     pub fn layout(self, body: Rect, m: &CapyMetrics) -> Option<ListPanelLayout> {
         let (min_body, min_content) = match self {
-            Self::Adjustments => ([adjustments::MIN_BODY_WIDTH, adjustments::MIN_BODY_HEIGHT], [adjustments::MIN_HEADER_WIDTH, adjustments::MIN_LIST_HEIGHT]),
+            Self::Adjustments { .. } => ([adjustments::MIN_BODY_WIDTH, adjustments::MIN_BODY_HEIGHT], [adjustments::MIN_HEADER_WIDTH, adjustments::MIN_LIST_HEIGHT]),
             Self::FilterTypes => ([filter_types::MIN_BODY_WIDTH, filter_types::MIN_BODY_HEIGHT], [filter_types::MIN_LIST_WIDTH, filter_types::MIN_LIST_HEIGHT]),
             Self::Navigator => ([navigator::MIN_BODY_WIDTH, navigator::MIN_BODY_HEIGHT], [navigator::MIN_OVERVIEW_SIZE; 2]),
         };
@@ -96,9 +96,13 @@ impl ListPanel {
         let across = Span::inset(pad, min_content[0]);
         let gap = self.gap(m);
         let reserve = m.control_height + gap;
-        let before = if matches!(self, Self::Adjustments) { reserve } else { 0.0 };
-        let content = place(body, across, Span::Fill { before: pad + before, after: pad + reserve - before, min: min_content[1] });
-        let top = if matches!(self, Self::Adjustments) { body.y + pad } else { content.max_y() + gap };
+        let (before, after) = match self {
+            Self::Adjustments { split: true } => (pad, pad),
+            Self::Adjustments { split: false } => (pad + reserve, pad),
+            _ => (pad, pad + reserve),
+        };
+        let content = place(body, across, Span::Fill { before, after, min: min_content[1] });
+        let top = if matches!(self, Self::Adjustments { .. }) { body.y + pad } else { content.max_y() + gap };
         Some(ListPanelLayout { content, controls: Rect::new(content.x, top, content.width, m.control_height) })
     }
 }

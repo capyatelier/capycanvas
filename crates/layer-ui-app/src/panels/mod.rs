@@ -151,7 +151,7 @@ impl PanelPart {
 
 fn measure_panel(snap: &UiSnapshot, panel: Panel, width: f32, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
     use layer_ui_kit::components::{
-        charts::{BrushSizeGrid, PalettePanelRects, ScopePanelRects, proof_measured_height, stats_content_height},
+        charts::{AdjustmentsLayout, BrushSizeGrid, PalettePanelRects, ScopePanelRects, proof_measured_height, stats_content_height},
         controls::ToolSetLayout, panel_layout::{ColorPanelStage, ListPanel},
     };
     let padded = |height: f32| height + 2. * m.spacing.panel_inset;
@@ -159,8 +159,8 @@ fn measure_panel(snap: &UiSnapshot, panel: Panel, width: f32, m: &CapyMetrics) -
     match panel {
         Panel::Layers => { let (height, scroll) = layers_height(snap, false, m); (height, Some(scroll)) }
         Panel::Properties => natural(properties_height(snap, width, m)),
-        Panel::Adjustments => ListPanel::Adjustments.measure_rows(snap.document.adjustments.len(), m),
-        Panel::FilterTypes => ListPanel::FilterTypes.measure_rows(snap.document.filter_categories.len(), m),
+        Panel::Adjustments => ListPanel::adjustments_height(&AdjustmentsLayout::compute(&snap.document.adjustments, true, width, m), m),
+        Panel::FilterTypes => ListPanel::filter_types_height(snap.document.filter_categories.len(), m),
         Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => {
             let view = ToolSetPanel::view(panel, snap).presentation(panel, false);
             natural(padded(ToolSetLayout::measure_shared(&view, width, m).content_height()))
@@ -176,7 +176,7 @@ fn measure_panel(snap: &UiSnapshot, panel: Panel, width: f32, m: &CapyMetrics) -
         Panel::Navigator => ListPanel::navigator_height(width, panel_document_size(snap), m),
         Panel::Stats => natural(padded(stats_content_height(snap.stats.as_ref().as_ref(), m))),
         Panel::Proof => natural(proof_measured_height(width, snap.proof_mode, snap.proof_print.busy || snap.proof_print.error.is_some(), m)),
-        Panel::Histogram | Panel::Waveform => (ScopePanelRects::measured_height(m), None),
+        Panel::Histogram | Panel::Waveform => (ScopePanelRects::measured_height(m, panel == Panel::Waveform), None),
         Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => (panel::DEFAULT_MEASURE_HEIGHT, None),
     }
 }
@@ -496,7 +496,7 @@ struct StandardPanel {
 impl StandardPanel {
     fn new(panel: Panel, key: ScrollAreaKey) -> Self {
         Self { panel,
-            scroll: matches!(panel, Panel::Sizes | Panel::FilterTypes | Panel::Stats).then(|| ScrollView::new(key)),
+            scroll: matches!(panel, Panel::Sizes | Panel::FilterTypes | Panel::Stats | Panel::Histogram | Panel::Waveform).then(|| ScrollView::new(key)),
             sliders: (panel == Panel::Sizes).then(|| SliderGroup::with_filter(|id| matches!(id, SliderId::ToolSetting("size")))),
         }
     }

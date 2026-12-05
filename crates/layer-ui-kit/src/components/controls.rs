@@ -914,9 +914,10 @@ pub struct ToolSetLayout {
 }
 
 impl ToolSetLayout {
-    pub fn compute(
+    fn compute(
         pres: &ToolSetPresentation<'_>,
         width: f32,
+        available_height: Option<f32>,
         m: &CapyMetrics,
         mut measure: impl FnMut(&str, TypeStyle) -> f32,
     ) -> Self {
@@ -942,7 +943,12 @@ impl ToolSetLayout {
             groups_block_h
         };
         let has_previews = pres.subtools.iter().any(|i| i.preview.is_some());
-        let sub_row_h = if has_previews { m.brush_row_height } else { pres.plain_height };
+        let count = pres.subtools.len();
+        let gaps = count.saturating_sub(1) as f32 * pres.spacing;
+        let sub_row_h = if has_previews {
+            let [minimum, natural] = TOOL_PREVIEW_METRICS.heights(m.control_height);
+            available_height.map_or(natural, |height| ((height - groups_h - gaps) / count as f32).clamp(minimum, natural))
+        } else { pres.plain_height };
         Self {
             col_widths,
             group_row_h: pres.group_height,
@@ -952,13 +958,13 @@ impl ToolSetLayout {
             divider_gap: pres.gap,
             groups_h,
             sub_row_h,
-            sub_stride: sub_row_h + bm::ROW_GAP,
-            sub_count: pres.subtools.len(),
+            sub_stride: sub_row_h + pres.spacing,
+            sub_count: count,
         }
     }
 
     pub fn measure_shared(pres: &ToolSetPresentation<'_>, width: f32, m: &CapyMetrics) -> Self {
-        Self::compute(pres, width, m, measure_text_width_shared)
+        Self::compute(pres, width, None, m, measure_text_width_shared)
     }
 
     pub fn group_cell_rect(&self, origin: Rect, idx: usize) -> Rect {
@@ -985,7 +991,7 @@ impl ToolSetLayout {
     }
 
     pub fn content_height(&self) -> f32 {
-        self.groups_h + self.sub_count as f32 * self.sub_stride
+        self.groups_h + self.sub_count as f32 * self.sub_row_h + self.sub_count.saturating_sub(1) as f32 * self.group_gap
     }
 }
 
@@ -1043,7 +1049,7 @@ impl<'a> ToolSetMounted<'a> {
             let inset = Span::inset(m.spacing.panel_inset, bm::MIN_VIEWPORT_SIZE);
             place(body, inset, inset)
         });
-        let layout = viewport.map(|r| ToolSetLayout::compute(&pres, r.width, m, measure));
+        let layout = viewport.map(|r| ToolSetLayout::compute(&pres, r.width, Some(r.height), m, measure));
         Self { pres, viewport, layout, exposes: matches!(panel, Panel::Brushes | Panel::Tools) }
     }
     pub fn content_height(&self) -> f32 { self.layout.as_ref().map_or(0., ToolSetLayout::content_height) }

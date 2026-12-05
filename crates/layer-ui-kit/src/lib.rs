@@ -83,7 +83,6 @@ mod tests {
             (m.dirty_expand_pad, 4.0),
             (m.layer_row_height, 36.0),
             (m.layer_row_stride(), 40.0),
-            (m.brush_row_height, 54.0),
             (metrics::layers::SWIPE_ACTION_WIDTH, 72.0),
         ];
         for (i, &(actual, want)) in expected.iter().enumerate() {

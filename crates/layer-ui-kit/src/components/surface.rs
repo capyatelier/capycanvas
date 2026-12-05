@@ -7,7 +7,7 @@ use ctk_scene::{
     ClipId, Color, CursorIcon, GlassMode, Radii, Rect, ShadowCutout, ShapeKind, TextAlign, TransformId,
 };
 use layer_ui::{CollapsedColumnPlacement, CollapsedGroup, ContentDrawer, DrawerAnchor, DIVIDER_LENGTH, DockLayout, DrawerConnection, DrawerPlacement, Edge, GroupPlacement, Localizer, Panel, PanelBridge, ResolvedLayout, MessageId, TabPresentation, WorkspaceTabPresentation};
-use crate::{CapyMetrics, metrics::drawer};
+use crate::CapyMetrics;
 
 use crate::components::controls::paint_text_styled;
 use crate::theme::{CapyButton, CapySurface, CapyTabBar, CapyTheme, bounds_to_rect};
@@ -33,7 +33,7 @@ pub fn dock_tab_width(theme: &CapyTheme, tone: SurfaceTone, text_width: f32, sho
 pub fn dock_tab_widths(theme: &CapyTheme, label: &str) -> [f32; 2] {
     let style = theme.tab_bar_measure_style(CapyTabBar::Dock, SurfaceTone::Opaque);
     let width = ctk::with_shared_measurer(|m| m.measure(ctk_scene::TextMeasureRequest::new(label, style.text.into())).width);
-    [dock_tab_width(theme, SurfaceTone::Opaque, width, true, true), theme.metrics.tab_icon_only_width]
+    layer_ui::PANEL_CONTROL_METRICS.tab_widths(width)
 }
 
 fn dock_tab_items<T, O>(
@@ -515,11 +515,10 @@ fn drawer_body_height(drawer: &ContentDrawer, layout: &DockLayout, panel: Panel,
 pub fn resolve_drawer_placement(
     drawer: &ContentDrawer, layout: &DockLayout, viewport: [f32; 2], metrics: &CapyMetrics,
 ) -> Option<DrawerPlacement> {
-    let max_h = (viewport[1] - drawer::VIEWPORT_RESERVE_HEIGHT).max(drawer::MIN_MAX_HEIGHT);
     let tab_h = if drawer.tabs.is_some() { metrics.tab_bar_height } else { 0.0 };
     let heights: Vec<_> = drawer.columns.iter().map(|col| {
-        (col.iter().map(|p| drawer_body_height(drawer, layout, *p, metrics)).sum::<f32>()
-            + metrics.spacing.sm * col.len().saturating_sub(1) as f32 + tab_h).min(max_h)
+        col.iter().map(|p| drawer_body_height(drawer, layout, *p, metrics)).sum::<f32>()
+            + metrics.spacing.sm * col.len().saturating_sub(1) as f32 + tab_h
     }).collect();
     drawer.placement(layout, viewport, &heights)
 }

@@ -1438,6 +1438,64 @@ fn paint_left_stack_fits_actual_palette_and_color_body_at_native_capture_size() 
 }
 
 #[test]
+fn brush_preview_rows_use_their_natural_height_in_a_fitted_drawer_and_minimum_in_a_short_dock() {
+    let viewport = [1440., 900.];
+    for preset in [WorkspacePreset::Photographer, WorkspacePreset::Illustrator] {
+        let (mut session, mut host, mut inv) = drawing_panel_fixture(preset);
+        let drawer = preset == WorkspacePreset::Photographer;
+        if drawer {
+            let group = session.state().workspace.layout.panel_group(Panel::Brushes).unwrap();
+            session.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group, panel: Panel::Brushes } }).unwrap();
+            host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 1);
+            inv = host.build_scene_with_inventory(viewport, 1., Some(true), 400_000_000).1;
+        }
+        let panel = &inv.panels["Brushes"];
+        let rows: Vec<_> = panel.elements.iter().filter(|row| row.kind == ElementKind::ListRow).collect();
+        let (first_y, row_height) = if drawer { (159., 66.) } else { (92., 54.) };
+        assert_eq!(rows[0].text.as_deref(), Some("G-Pen"));
+        assert_eq!([rows[0].rect[1], rows[0].rect[3], rows[1].rect[1]], [first_y, row_height, first_y + row_height + 2.]);
+        if drawer {
+            assert_eq!([panel.rect[1], panel.rect[2], panel.rect[3]], [84., 242., 761.]);
+            assert_eq!(rows.len(), 10);
+            assert_eq!(rows.last().unwrap().rect[1] + row_height + layer_ui::PANEL_CONTENT_INSET, panel.rect[1] + panel.rect[3]);
+
+            let short = [viewport[0], 700.];
+            let snapshot = apply_host_measurements(&mut session, short, 1., 1);
+            host.update_snapshot(snapshot, 400_000_001);
+            let (_, resized) = host.build_scene_with_inventory(short, 1., Some(false), 800_000_000);
+            let drawer = &resized.panels["Brushes"];
+            assert_eq!(drawer.rect[1] + drawer.rect[3], short[1] - layer_ui::WORKSPACE_SPACING);
+            assert_eq!(drawer.elements.iter().find(|row| row.kind == ElementKind::ListRow).unwrap().rect[3], 54.);
+        }
+    }
+}
+
+#[test]
+fn photo_publishes_the_native_dock_width_and_allocates_its_three_rows() {
+    ctk::with_shared_measurer(|measurer| measurer.fonts().wait_until_ready());
+    let viewport = [1440., 900.];
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Photographer);
+    let snapshot = apply_host_measurements(&mut session, viewport, 1., 1);
+    let metrics = layer_ui::PANEL_CONTROL_METRICS;
+    let font = layer_ui_kit::CAPY_METRICS.typography.header;
+    let labels = [Panel::Histogram, Panel::Waveform].map(|panel| {
+        let label = snapshot.layout.workspace.layout.panel_label_icon(panel, &snapshot.settings.localization).0;
+        natural_text_width(&label, font.size, font.weight, false)
+    });
+    let tab_chrome = 2. * metrics.inset + metrics.icon_size + metrics.group_spacing;
+    let width = labels.iter().sum::<f32>() + 2. * tab_chrome + layer_ui::TILE_GAP + metrics.tab_grip_width;
+    let x = viewport[0] - layer_ui::WORKSPACE_SPACING - width;
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.update_snapshot(snapshot, 0);
+    for dark in [false, true] {
+        let (_, inv) = host.build_scene_with_inventory(viewport, 1., Some(dark), 0);
+        assert_eq!(["Histogram", "Properties", "Layers"].map(|panel| inv.panels[panel].rect), [
+            [x, 90., width, 324.], [x, 420., width, 187.], [x, 613., width, 281.],
+        ]);
+    }
+}
+
+#[test]
 fn l1e_work_area_and_panel_rectangles_match_gtk_measurements_at_1x_and_2x() {
     for (viewport, scale, expected_work_h) in [
         ([1600.0_f32, 1000.0_f32], 1.0_f32, 904.0_f32),
@@ -8224,6 +8282,71 @@ fn p6_row_context_selects_clicked_nonactive_layer_and_rejects_stale_receipt() {
     assert!(!session.state().layers.iter().any(|l| l.id == target));
     assert!(session.state().layers.iter().any(|l| l.id == active));
     assert!(session.state().layers.iter().any(|l| l.id == other));
+}
+
+fn photo_filters_scene(filtered: bool) -> (crate::BuiltScene, crate::WorkspaceInventory, layer_ui::AdjustmentChoice) {
+    let viewport = [1440., 900.];
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Photographer);
+    p6_show_panel(&mut session, Panel::Adjustments);
+    if filtered {
+        let category = session.state().adjustments.first().unwrap().category.clone();
+        session.dispatch(UiAction::FilterPicker {
+            action: layer_ui::FilterPickerAction::Category { category: Some(category.clone()) },
+        }).unwrap();
+        assert!(session.state().adjustments.iter().all(|item| item.category == category));
+    }
+    let snap = apply_host_measurements(&mut session, viewport, 1., 1);
+    let choice = snap.document.adjustments.first().expect("first visible filter").clone();
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    host.set_filter_preview_texture(ctk::hash_key(choice.id.as_ref()), choice.bundled_preview, 1, 23_456);
+    let (scene, inventory) = host.build_scene_with_inventory(viewport, 1., Some(true), 0);
+    (scene, inventory, choice)
+}
+
+#[test]
+fn photo_filters_heading_paints_its_catalog_icon_before_the_category_name() {
+    for filtered in [false, true] {
+        let (scene, _, choice) = photo_filters_scene(filtered);
+        let commands = &scene.scene.display_list.commands;
+        let (list, preview) = commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::Image { rect, texture_id: 23_456, transform, .. } => Some((*transform, rect)),
+            _ => None,
+        }).expect("mounted filter preview");
+        let heading = commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.transform == list && run.text == choice.category_label && run.rect.max_y() <= preview.y => Some(run),
+            _ => None,
+        }).expect("category heading above the first card in the scrolling list");
+        let symbolic = format!("layer-{}-symbolic", choice.category_icon);
+        assert!(commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { rect, icon, transform, .. }
+            if *transform == heading.transform && (icon.as_str() == choice.category_icon || icon.as_str() == symbolic)
+                && rect.max_x() + layer_ui::PANEL_GROUP_SPACING == heading.rect.x
+                && rect.y < heading.rect.max_y() && rect.max_y() > heading.rect.y)),
+            "missing {} icon alongside {}", choice.category_icon, choice.category_label);
+    }
+}
+
+#[test]
+fn photo_filters_cards_show_the_inset_preview_at_its_native_aspect_and_end_align_the_title() {
+    let (scene, inventory, choice) = photo_filters_scene(false);
+    let commands = &scene.scene.display_list.commands;
+    let row = inventory.panels["Adjustments"].elements.iter()
+        .find(|e| e.kind == ElementKind::ListRow).expect("first filter row");
+    let preview = commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::Image { rect, texture_id: 23_456, .. } => Some(rect),
+        _ => None,
+    }).expect("mounted filter preview image");
+    let title = commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::TextRun(run) if run.text == choice.label => Some(run),
+        _ => None,
+    }).expect("mounted filter caption");
+    assert_eq!(title.align, ctk_scene::TextAlign::End);
+    assert_eq!(title.font_weight, 700.);
+    assert_eq!(row.rect[2] - preview.width, 2. * layer_ui::PANEL_GROUP_SPACING);
+    let [w, h] = layer_render::FILTER_PREVIEW_SIZE;
+    assert!((preview.height - preview.width * h as f32 / w as f32).abs() <= 1.,
+        "distorted {w}×{h} preview in {preview:?}");
+    assert_eq!(title.rect.y - preview.max_y(), layer_ui::PANEL_CONTROL_SPACING);
 }
 
 #[test]
