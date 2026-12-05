@@ -127,7 +127,7 @@ impl PanelModule for ColorPanel {
         let wheel_node = ctx.scoped_node(COLOR_WHEEL_NODE_ID);
         let wheel_bounds = ctx.paint.resolve_hit_rect(wheel_r).map(|(r, _)| r.intersect(ctx.visible_clip()));
         let loc = &snapshot.settings.localization;
-        let stage_world = ctx.bind_control(stage_r, stage_part, crate::panel_ctx::MountedFocus::Numeric.control(wheel_node, CursorIcon::Crosshair), None, |hit, world| {
+        let stage_world = ctx.bind_control(stage_r, stage_part, crate::panel_ctx::MountedFocus::Numeric.control(wheel_node, CursorIcon::Default), None, |hit, world| {
             let mut node = Node::new(Role::ColorWell);
             node.set_label(&*loc.text(MessageId::WORKSPACE_CONTROL_COLOR_WHEEL));
             node.set_bounds(ak_rect(wheel_bounds.unwrap_or(world)));
@@ -182,7 +182,6 @@ impl PanelModule for ColorPanel {
             let mut options = PanelButtonOptions { circle: item.circle(), enabled, ..Default::default() };
             let action = match item.kind {
                 ColorPanelButton::Swatch(slot) => {
-                    options.cursor = CursorIcon::Default;
                     options.context_menu = matches!(slot, ColorSlot::Foreground | ColorSlot::Background);
                     options.toggled = Some(colors.slot == slot);
                     ColorAction::Select { slot }

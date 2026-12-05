@@ -609,6 +609,14 @@ mod tests {
         host.set_accessibility_active(true);
         host.update_snapshot(Arc::new(snap), 1);
         host.build_scene([1440.0, 900.0], 1.0, Some(true), 1);
+        let tile = host.latest_layout().hits.iter().find_map(|(rect, hit)| host.latest_layout().parts.with_panel(*hit, |_, part| {
+            matches!(part, PanelPart::ToolbarTile { control: ToolbarControl::ToolSlot { .. } | ToolbarControl::Command { .. }, .. }).then_some(*rect)
+        }).flatten()).expect("mounted tool button");
+        let center = [tile.x + tile.width * 0.5, tile.y + tile.height * 0.5];
+        for source in [ctk::PointerSource::Mouse { button: MouseButton::Primary }, ctk::PointerSource::Pen { tool_id: 3 }] {
+            host.pointer_hover_with(Some(center), Some(source), Default::default(), 90);
+            assert_eq!(host.desired_cursor(), CursorIcon::Default, "{source:?} over tool button");
+        }
         let (slider_id, thumb, track, vertical, numeric, hit, panel) = host.latest_layout().hits.iter().find_map(|(r, h)| host.latest_layout().parts.with_panel(*h, |panel, part| {
             match part {
                 PanelPart::Slider { id: id @ SliderId::ToolbarSize(_), tx, track_offset, vertical, numeric, .. } =>

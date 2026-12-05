@@ -1,7 +1,7 @@
 use std::hash::Hash;
 
 use accesskit::{Node, NodeId};
-use ctk_scene::{Color, CursorIcon, Radii, Rect, ShapeKind, TextAlign, TextTruncate};
+use ctk_scene::{Color, Radii, Rect, ShapeKind, TextAlign, TextTruncate};
 
 use crate::interaction::Interaction;
 use crate::layout::fit_strip;
@@ -268,7 +268,7 @@ impl<'a, C: Copy, S: AsRef<str>> MenuBar<'a, C, S> {
             }
             .paint(ctx, theme);
             if self.emit_hits {
-                ctx.hit_unconditional_cursor(self.rect, CursorIcon::Pointer, hit);
+                ctx.hit_unconditional(self.rect, hit);
             }
             return;
         }
@@ -311,7 +311,7 @@ impl<'a, C: Copy, S: AsRef<str>> MenuBar<'a, C, S> {
                     .max_lines(Some(1))
                     .finish();
                 if self.emit_hits {
-                    ctx.hit_unconditional_cursor(item_r, CursorIcon::Pointer, hit);
+                    ctx.hit_unconditional(item_r, hit);
                 }
             },
         );
@@ -381,7 +381,7 @@ impl<C: Copy> PillStrip<C> {
                 .max_lines(Some(1))
                 .finish();
             if self.emit_hits {
-                ctx.hit_unconditional_cursor(item_r, CursorIcon::Pointer, hit);
+                ctx.hit_unconditional(item_r, hit);
             }
             x += w + self.gap;
         }

@@ -267,7 +267,7 @@ impl<C: Copy> WindowControls<C> {
         mut make_hit: impl FnMut(WindowControlButton) -> T,
     ) -> Rect {
         self.paint_ordered(ctx, theme, WindowControlOrder::RIGHT, |ctx, button, rect| {
-            if emit_hits { ctx.hit_unconditional_cursor(rect, ctk_scene::CursorIcon::Pointer, make_hit(button)); }
+            if emit_hits { ctx.hit_unconditional(rect, make_hit(button)); }
             states[button.index()]
         })
     }

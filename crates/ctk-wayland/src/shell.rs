@@ -277,16 +277,10 @@ pub(crate) fn resolve_effective_cursor(
     resize_edge: Option<ResizeEdge>,
     desired: CursorIcon,
 ) -> CursorIcon {
-    if on_popup {
-        if desired == CursorIcon::Hidden {
-            CursorIcon::Default
-        } else {
-            desired
-        }
-    } else if let Some(edge) = resize_edge {
-        cursor_icon_for_edge(edge)
-    } else {
-        desired
+    match (on_popup, resize_edge, desired) {
+        (true, _, CursorIcon::Hidden) => CursorIcon::Default,
+        (false, Some(edge), _) => cursor_icon_for_edge(edge),
+        _ => desired,
     }
 }
 
@@ -1850,7 +1844,8 @@ impl ShellState {
                 self.tablet
                     .tools
                     .get(id)
-                    .and_then(|tool| resize_edge_for_layout(&layout, tool.logical_position))
+                    .and_then(|tool| tool.hover_position())
+                    .and_then(|pos| resize_edge_for_layout(&layout, pos))
             };
             let next = resolve_effective_cursor(on_popup, resize_edge, self.desired_cursor);
             let mut target = WaylandTabletCursorTarget {

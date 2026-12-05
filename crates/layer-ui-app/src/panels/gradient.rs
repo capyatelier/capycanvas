@@ -141,7 +141,7 @@ impl GradientEditor {
         ctx.record(ElementKind::CustomDrawing, layout.bar.rect, Some(&control.label));
         if enabled {
             let part = PanelPart::GradientBar { target: target.clone(), positions: gradient.stops.iter().map(|s| s.position).collect(), selected: model.selected, can_add: model.can_add, node: bar_node };
-            if let Some((_, world)) = ctx.mount_control(layout.bar.hit_rect, part, crate::panel_ctx::MountedFocus::Numeric.control(bar_node, CursorIcon::Pointer), None) {
+            if let Some((_, world)) = ctx.mount_control(layout.bar.hit_rect, part, crate::panel_ctx::MountedFocus::Numeric.control(bar_node, CursorIcon::Default), None) {
                 let world = world.intersect(ctx.visible_clip());
                 ctx.declare(None, bar_node, || ctk::a11y::focusable_node(Role::Canvas, format!("gradient-bar-{}", key("bar")), loc.text(MessageId::NATIVE_COLOR_ADD_STOP).as_ref(), world));
                 if ctx.declares_a11y() {

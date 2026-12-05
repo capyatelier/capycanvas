@@ -6253,7 +6253,7 @@ fn cursor_resolution_tracks_buttons_sliders_dividers_grips_and_hidden_canvas() {
 
     let slider = host.target_rect(TargetQuery::LayerOpacitySlider).expect("layer opacity slider");
     let _ = host.pointer_hover(Some([slider.x + slider.width * 0.5, slider.y + slider.height * 0.5]), 3_000_000);
-    assert_eq!(host.desired_cursor(), CursorIcon::EwResize);
+    assert_eq!(host.desired_cursor(), CursorIcon::Default);
 
     let edge = host.target_rect(TargetQuery::RightColumnEdge).expect("right column divider");
     let model = host.resolved_layout().expect("resolved layout");
@@ -6268,6 +6268,14 @@ fn cursor_resolution_tracks_buttons_sliders_dividers_grips_and_hidden_canvas() {
     assert_eq!([grip.width, grip.height], [layer_ui::PANEL_CONTROL_METRICS.tab_grip_width, layer_ui::PANEL_CONTROL_METRICS.tab_grip_height]);
     let _ = host.pointer_hover(Some([grip.x + grip.width * 0.5, grip.y + grip.height * 0.5]), 5_000_000);
     assert_eq!(host.desired_cursor(), CursorIcon::Grab);
+
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, grip, 6_000_000));
+    assert_eq!(host.desired_cursor(), CursorIcon::Grab, "opening a menu leaves the pointer on its opener");
+    let row = host.active_menu_popup().unwrap().items.iter().find(|i| i.is_interactive()).unwrap().rect;
+    host.popup_pointer_motion(host.menu_row_center(row));
+    assert_eq!(host.desired_cursor(), CursorIcon::Default);
+    host.pointer_hover(Some([edge.x + edge.width * 0.5, edge.y + edge.height * 0.5]), 7_000_000);
+    assert_eq!(host.desired_cursor(), CursorIcon::ColResize, "returned to main surface while menu is open");
 }
 
 #[test]
@@ -6300,6 +6308,12 @@ fn unmount_of_dragged_bubble_clears_capture_drag_cursor_and_transform() {
     let _ = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
     let b_rect = host.target_arr(TargetQuery::Bubble(bubble_id)).unwrap();
     let bc = [b_rect[0] + b_rect[2] * 0.5, b_rect[1] + b_rect[3] * 0.5];
+
+    for (source, expected) in [(ctk::PointerSource::Pen { tool_id: 8 }, CursorIcon::Hidden),
+        (ctk::PointerSource::Mouse { button: MouseButton::Primary }, CursorIcon::Default)] {
+        host.pointer_hover_with(Some(bc), Some(source), Default::default(), 19_000_000);
+        assert_eq!(host.desired_cursor(), expected, "{source:?} over the same bubble");
+    }
 
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, viewport, 20_000_000);
     let _ = host.pointer_event(
@@ -6984,7 +6998,7 @@ fn steady_popup_hover_keeps_constant_part_table_and_zero_redraws_after_transitio
     assert!(menu.items.len() > 1);
     assert_eq!(host.popups_len(), 0);
 
-    let item = menu.items.iter().find(|it| it.is_interactive()).expect("interactive menu item");
+    let item = menu.items.iter().rev().find(|it| it.is_interactive()).expect("another interactive menu item");
     let pt = host.menu_row_center(item.rect);
     let first = host.popup_pointer_motion(pt);
     assert!(first);

@@ -124,7 +124,6 @@ impl MountedFocus {
 pub struct MountedButton {
     pub hit: crate::LocalHit,
     pub node: NodeId,
-    pub cursor: CursorIcon,
     pub enabled: bool,
 }
 
@@ -137,7 +136,7 @@ impl MountedButton {
     pub fn bind<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, rect: Rect,
         parent: ButtonParent<'_>, make_node: impl FnOnce() -> Node) -> Interaction
     {
-        ctx.hit_unconditional_cursor(rect, self.cursor, self.hit);
+        ctx.hit_unconditional(rect, self.hit);
         if self.enabled {
             MountedFocus::Button.register(ctx, owner, self.hit, self.node);
         }
@@ -493,7 +492,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         rect: Rect,
         shape: ShapeKind,
         radii: Radii,
-        cursor: CursorIcon,
+        cursor: impl Into<crate::HoverCursors>,
         target: T,
     ) -> Option<Rect> {
         self.last_control_key = None;
@@ -502,11 +501,11 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         Some(world)
     }
 
-    pub fn arc_hit(&mut self, rect: Rect, arc: ctk_scene::HitArc, cursor: CursorIcon, target: T) -> Option<Rect> {
+    pub fn arc_hit(&mut self, rect: Rect, arc: ctk_scene::HitArc, cursor: impl Into<crate::HoverCursors>, target: T) -> Option<Rect> {
         self.masked_hit(rect, ctk_scene::HitMask::Arc(arc), cursor, target)
     }
 
-    pub fn masked_hit(&mut self, rect: Rect, mask: ctk_scene::HitMask, cursor: CursorIcon, target: T) -> Option<Rect> {
+    pub fn masked_hit(&mut self, rect: Rect, mask: ctk_scene::HitMask, cursor: impl Into<crate::HoverCursors>, target: T) -> Option<Rect> {
         self.last_control_key = None;
         let (world, sid) = self.resolve_hit_rect(rect)?;
         self.out.hits.push_masked(world, mask, cursor, sid, target);

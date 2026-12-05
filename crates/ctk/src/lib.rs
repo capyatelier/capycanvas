@@ -81,7 +81,7 @@ pub use paint::{
 };
 pub use placement::{Placement, PlacementAlign, PlacementRequest, PlacementSide, place_anchored};
 pub use pointer::{
-    LONG_PRESS_NS, LONG_PRESS_SLOP, LongPressEvent, SecondaryClickEvent, allows_drag_scroll,
+    CursorRole, HoverCursors, LONG_PRESS_NS, LONG_PRESS_SLOP, LongPressEvent, SecondaryClickEvent, allows_drag_scroll,
     allows_hover, allows_long_press, resolve_cursor,
 };
 pub use retained::{

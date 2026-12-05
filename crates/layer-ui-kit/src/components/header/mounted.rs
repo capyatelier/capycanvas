@@ -55,9 +55,9 @@ pub(super) struct ChromeMount<O, P> { pub owner: O, id: MountId, pub parts: Part
 impl<O: Copy, P: ChromeControl> ChromeMount<O, P> {
     pub fn new(owner: O, id: MountId) -> Self { Self { owner, id, parts: PartTable::new() } }
     pub fn hit(&mut self, part: P) -> LocalHit { self.parts.register_hit(self.id, part.key(), part) }
-    pub fn button(&mut self, part: P, cursor: CursorIcon, enabled: bool) -> MountedButton {
+    pub fn button(&mut self, part: P, enabled: bool) -> MountedButton {
         let node = part.focus_node().expect("mounted button must have a focus node");
-        MountedButton { node, hit: self.hit(part), cursor, enabled }
+        MountedButton { node, hit: self.hit(part), enabled }
     }
 }
 
@@ -82,7 +82,7 @@ impl<O: Copy + Eq + std::hash::Hash> ChromeMount<O, HeaderPart> {
     fn bind_header(&mut self, out: &mut PaintCtx<'_, LocalHit, O>, part: HeaderPart, rect: Rect,
         interactive: Option<bool>, children: &mut Vec<NodeId>, make_node: impl FnOnce() -> Node,
     ) -> Interaction {
-        let button = self.button(part, CursorIcon::Default, interactive.unwrap_or(false));
+        let button = self.button(part, interactive.unwrap_or(false));
         if interactive.is_some() { button.bind(out, self.owner, rect, ButtonParent::Children(children), make_node) }
         else { out.interaction_for_owned(&self.owner, &button.hit, Some(button.node)) }
     }
@@ -221,7 +221,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let hit = controls.hit(P::ZenButton);
         let st = out.interaction_for_owned(&controls.owner, &hit, Some(ZEN_NODE_ID));
         paint_zen_button(out, theme, r, content.zen_icon, size.capy_icon() as f32, st, glass);
-        out.shaped_hit(r, ShapeKind::Circle, Radii::uniform(r.width.min(r.height) * 0.5), CursorIcon::Default, hit);
+        out.shaped_hit(r, ShapeKind::Circle, Radii::uniform(r.width.min(r.height) * 0.5), ctk_scene::CursorIcon::Default, hit);
         ctk::paint::MountedFocus::Button.register(out, controls.owner, hit, ZEN_NODE_ID);
         push_a11y(out, ch, ZEN_NODE_ID, || toggle_button("zen-capy", loc.text(MessageId::COMMAND_ZEN_MODE).as_ref(), r, content.zen_mode, true));
     };

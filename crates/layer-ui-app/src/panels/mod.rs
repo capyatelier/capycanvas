@@ -322,7 +322,7 @@ pub(crate) struct PanelButtonOptions<'a> {
     pub enabled: bool,
     pub circle: bool,
     pub hit_mask: Option<ctk_scene::HitMask>,
-    pub cursor: ctk_scene::CursorIcon,
+    pub cursor: Option<ctk_scene::CursorIcon>,
     pub selected: Option<bool>,
     pub toggled: Option<bool>,
     pub has_popup: bool,
@@ -330,7 +330,7 @@ pub(crate) struct PanelButtonOptions<'a> {
 }
 impl Default for PanelButtonOptions<'_> {
     fn default() -> Self {
-        Self { role: accesskit::Role::Button, author_id: None, enabled: true, circle: false, hit_mask: None, cursor: ctk_scene::CursorIcon::Pointer, selected: None, toggled: None, has_popup: false, context_menu: false }
+        Self { role: accesskit::Role::Button, author_id: None, enabled: true, circle: false, hit_mask: None, cursor: None, selected: None, toggled: None, has_popup: false, context_menu: false }
     }
 }
 
@@ -380,7 +380,7 @@ pub(crate) fn bind_button_target(
         node
     };
     if options.enabled {
-        ctx.bind_control(rect, part, crate::panel_ctx::MountedFocus::Button.control(node, options.cursor), options.hit_mask,
+        ctx.bind_control(rect, part, crate::panel_ctx::MountedFocus::Button.control(node, options.cursor.unwrap_or_else(|| ctk::CursorRole::Widget(options.role).icon())), options.hit_mask,
             |hit, world| (crate::targets::A11yBinding::PanelButton(hit), semantics(world)));
     } else if let Some((world, _)) = ctx.paint.resolve_hit_rect(rect) {
         let world = world.intersect(ctx.visible_clip());

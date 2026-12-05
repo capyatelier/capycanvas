@@ -161,7 +161,11 @@ pub fn paint_bubble<T, O>(
     let mode = glass.mode;
     let id = bubble.view.id;
     let face = BubblePart::Face { id };
-    let face_cursor = if state.lifted { CursorIcon::Grabbing } else { CursorIcon::Default };
+    let idle_cursor = ctk::HoverCursors {
+        mouse: if bubble.view.stamp.is_some() { CursorIcon::Hidden } else { CursorIcon::Default },
+        pen: CursorIcon::Hidden,
+    };
+    let face_cursor = if state.lifted { CursorIcon::Grabbing.into() } else { idle_cursor };
     if let Some(card) = &bubble.view.card {
         let [w, h] = card.size;
         let rect = Rect::new(-w * 0.5, -h * 0.5, w, h);
@@ -252,7 +256,7 @@ pub fn paint_bubble<T, O>(
             ctx.arc_hit(
                 Rect::new(-outer, -outer, outer * 2.0, outer * 2.0),
                 HitArc { radius: r_scaled, start: band_start_deg.to_radians(), sweep: band_sweep_deg.to_radians(), thickness: band_scaled },
-                CursorIcon::Default,
+                idle_cursor,
                 hit(BubblePart::Ring { id, ring_index: ring_idx }),
             );
         }
@@ -335,7 +339,7 @@ pub fn paint_bubble<T, O>(
                 hr,
                 ShapeKind::Circle,
                 hr_radii,
-                if state.lifted { CursorIcon::Grabbing } else { CursorIcon::Default },
+                face_cursor,
                 hit(BubblePart::HistoryHalf { id, index: idx }),
             );
             if let Some(a11y) = a11y {
@@ -352,7 +356,7 @@ pub fn paint_bubble<T, O>(
         let wheel_size = layout.wheel_size() * scale;
         let wheel = square_at([0.; 2], wheel_size);
         paint_color_wheel(ctx, theme, wheel, colors, headroom, rendition);
-        ctx.shaped_hit(wheel, ShapeKind::Circle, Radii::uniform(wheel_size * 0.5), CursorIcon::Crosshair, hit(BubblePart::Wheel { id }));
+        ctx.shaped_hit(wheel, ShapeKind::Circle, Radii::uniform(wheel_size * 0.5), idle_cursor, hit(BubblePart::Wheel { id }));
         if let Some(color) = &bubble.color {
             let intensity = &color.intensity;
             let arc = intensity.geometry;
@@ -372,7 +376,7 @@ pub fn paint_bubble<T, O>(
             bounds = bounds.union(Rect::new(b.x, b.y, b.width, b.height).scale(scale));
             if intensity.enabled {
                 ctx.arc_hit(rect, HitArc { radius: arc.radius * scale, start: angle,
-                    sweep: std::f32::consts::PI - angle * 2., thickness: (arc.width + 6.) * scale }, CursorIcon::Crosshair, hit(BubblePart::Intensity { id }));
+                    sweep: std::f32::consts::PI - angle * 2., thickness: (arc.width + 6.) * scale }, idle_cursor, hit(BubblePart::Intensity { id }));
             }
         }
     } else if !bubble.view.icon.is_empty() {
@@ -443,7 +447,7 @@ pub fn paint_bubble<T, O>(
             bead_rect,
             ShapeKind::Circle,
             bead_radii,
-            CursorIcon::Pointer,
+            idle_cursor,
             hit(BubblePart::Bead { id, bead_index: bead_idx }),
         );
     }
@@ -474,7 +478,7 @@ pub fn paint_bubble<T, O>(
                 bounds = bounds.union(tag);
             }
         }
-        if item.enabled { ctx.shaped_hit(r, ShapeKind::Squircle, radii, CursorIcon::Pointer, hit(BubblePart::Choose { id, index })); }
+        if item.enabled { ctx.shaped_hit(r, ShapeKind::Squircle, radii, idle_cursor, hit(BubblePart::Choose { id, index })); }
         bounds = bounds.union(r);
     }
 

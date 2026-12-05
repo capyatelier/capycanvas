@@ -1441,6 +1441,24 @@ impl OwnerRuntime {
         }
     }
 
+    fn sync_canvas_cursor(&mut self) {
+        let next_cursor = match self.session.navigation_mode() {
+            Some(layer_ui::NavigationMode::Pan) => ctk_scene::CursorIcon::Grab,
+            Some(layer_ui::NavigationMode::Zoom) => ctk_scene::CursorIcon::ZoomIn,
+            Some(layer_ui::NavigationMode::ZoomOut) => ctk_scene::CursorIcon::ZoomOut,
+            Some(layer_ui::NavigationMode::Rotate) => ctk_scene::CursorIcon::Crosshair,
+            None if self.session.state().fill_gesture.as_ref().is_some_and(|g| g.resize_cursor) => ctk_scene::CursorIcon::EwResize,
+            None => ctk_scene::CursorIcon::Hidden,
+        };
+        if self.last_canvas_cursor != next_cursor {
+            self.last_canvas_cursor = next_cursor;
+            let _ = self.ui_tx.send(UiMsg::App(
+                CapyUiEvent::CanvasCursorHint(next_cursor),
+                ctk_runtime::state::Delivery::Inline,
+            ));
+        }
+    }
+
     fn sync_chrome_status(&mut self) {
         use layer_canvas_host::glass::ChromeState;
         let status = self.session.renderer_mut().chrome_status();
@@ -2598,20 +2616,6 @@ impl OwnerRuntime {
     }
 
     fn apply_pointer_reply(&mut self, reply: &layer_ui::InputReply, time_ns: u64) -> bool {
-        let next_cursor = match reply.navigation_cursor {
-            Some(layer_ui::NavigationMode::Pan) => ctk_scene::CursorIcon::Grab,
-            Some(layer_ui::NavigationMode::Zoom) => ctk_scene::CursorIcon::ZoomIn,
-            Some(layer_ui::NavigationMode::ZoomOut) => ctk_scene::CursorIcon::ZoomOut,
-            Some(layer_ui::NavigationMode::Rotate) => ctk_scene::CursorIcon::Crosshair,
-            None => ctk_scene::CursorIcon::Hidden,
-        };
-        if self.last_canvas_cursor != next_cursor {
-            self.last_canvas_cursor = next_cursor;
-            let _ = self.ui_tx.send(UiMsg::App(
-                CapyUiEvent::CanvasCursorHint(next_cursor),
-                ctk_runtime::state::Delivery::Inline,
-            ));
-        }
         self.pending_regions |= reply.change.regions;
         if reply.change.regions != 0 {
             self.batch_regions |= reply.change.regions;
@@ -3357,6 +3361,7 @@ impl ModelApp for OwnerLoopState {
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
         self.rt.sync_chrome_status();
+        self.rt.sync_canvas_cursor();
         self.rt.sync_status_activity();
         self.rt.poll_brush_swatches();
         if let Some(upload) = self.rt.waveform.poll(!self.rt.session.engine().has_active_stroke(), &self.rt.pixel_work) {

@@ -10,7 +10,7 @@ use ctk::{
     WindowControlButton, WindowControlOrder, WINDOW_CONTROL_SPACING,
 };
 use ctk_scene::{
-    Color, CursorIcon, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest,
+    Color, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest,
     TextStyle, TextTruncate,
 };
 use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement, tab_drag_moves_window};
@@ -1255,10 +1255,6 @@ pub fn paint_host_error_banner<T, O>(
     let state = on_restart(ctx, restart_rect);
     paint_notice_action_button(ctx, theme, restart_rect, &action, state);
     (layout.rect, restart_rect)
-}
-
-pub const fn pointer_cursor(enabled: bool) -> CursorIcon {
-    if enabled { CursorIcon::Pointer } else { CursorIcon::Default }
 }
 
 #[cfg(test)]

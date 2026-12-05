@@ -1,7 +1,7 @@
 use accesskit::Role;
 use ctk::a11y::focusable_node;
 use ctk::{PointerPhase, Update, hash_key};
-use ctk_scene::{CursorIcon, Rect};
+use ctk_scene::Rect;
 use layer_ui::{
     ContactPhase, MessageId, NAVIGATOR_COMMANDS, NavigatorGeometry,
     UiAction,
@@ -58,7 +58,7 @@ impl PanelModule for NavigatorPanel {
         if let Some(overview) = paint_navigator_frame(&mut ctx.paint, ctx.theme, overview_r, ov_state, image) {
             ctx.output.navigator_overviews.push(overview);
         }
-        let cursor = if self.overview_drag.is_some() { CursorIcon::Grabbing } else { CursorIcon::Grab };
+        let cursor = ctk::CursorRole::Handle { lifted: self.overview_drag.is_some() }.icon();
         if let Some(world) = ctx.push_part_cursor(overview_r, cursor, ov_part) {
             ctx.declare(None, overview_node, || {
                 let title = snapshot.settings.localization.text(MessageId::NATIVE_COLOR_NAVIGATOR_OVERVIEW);

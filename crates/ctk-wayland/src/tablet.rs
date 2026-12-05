@@ -64,6 +64,10 @@ pub(crate) struct ToolState {
 }
 
 impl ToolState {
+    pub(crate) fn hover_position(&self) -> Option<[f32; 2]> {
+        (!self.is_down).then_some(self.logical_position)
+    }
+
     fn new(device_id: u64) -> Self {
         Self {
             device_id,
@@ -393,6 +397,7 @@ mod tests {
         let warm = registry.commit_frame(&tool_id, [0.0, 0.0], 2.0, 1_000).unwrap();
         let warm_sample = warm.sample.unwrap();
         assert_eq!(warm_sample.phase, PenContactPhase::Down);
+        assert_eq!(registry.tools[&tool_id].hover_position(), None);
         assert_eq!(warm_sample.device.name, "Wacom Intuos Pro");
         assert_eq!(warm_sample.device.vendor_hex.as_deref(), Some("056a"));
         assert_eq!(warm_sample.device.product_hex.as_deref(), Some("0357"));
@@ -427,6 +432,7 @@ mod tests {
             let up = registry.commit_frame(&tool_id, [0.0, 0.0], 2.0, 300_000).unwrap();
             let up_sample = up.sample.unwrap();
             assert_eq!(up_sample.phase, PenContactPhase::Up);
+            assert_eq!(registry.tools[&tool_id].hover_position(), Some(registry.tools[&tool_id].logical_position));
             assert!(Arc::ptr_eq(&up_sample.device, &warm_device));
             emitted += 1;
 

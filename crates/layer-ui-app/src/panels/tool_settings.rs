@@ -314,7 +314,7 @@ impl NumericPanelControls {
         }
         ctx.bind_number_input(&id, numeric, value, layout.readout_rect, editor.is_some());
         if let Some(dial) = layout.dial_rect {
-            ctx.push_part_cursor(dial, CursorIcon::Pointer, PanelPart::NumericDial { id, numeric: numeric.clone(), value });
+            ctx.push_part_cursor(dial, CursorIcon::Default, PanelPart::NumericDial { id, numeric: numeric.clone(), value });
         }
         anchor
     }

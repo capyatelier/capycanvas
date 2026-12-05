@@ -653,7 +653,7 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect, doc_id: Op
     let blend_state = ctx.interaction_for(&blend_part, Some(blend_node)).with(Interaction::DISABLED, !blend_enabled);
     ctx.with_inventory(|paint, theme, record| paint_panel_menu(paint, theme, layer_ui_kit::CapyMenuButton::Standard, hs.blend, None, blend_label, blend_state, record));
     super::bind_button_target(ctx, hs.blend, blend_part, blend_node, blend_label, PanelButtonOptions {
-        enabled: blend_enabled, has_popup: true, author_id: Some("layer-blend"), cursor: CursorIcon::Default, ..Default::default()
+        enabled: blend_enabled, has_popup: true, author_id: Some("layer-blend"), ..Default::default()
     });
     numbers.paint_number(ctx, hs.slider, super::tool_settings::BoundNumber {
         id: SliderId::LayerOpacity(layer_id), label: "", numeric: &NumericControl::layer_opacity(), value: opacity,
@@ -725,7 +725,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
         let part_key = super::PanelPartKey::Action(key);
         interaction.set(control, ctx.interaction_for_part(&part_key, Some(node)).with(Interaction::DISABLED, action.is_none()));
         if let Some(action) = action {
-            ctx.mount_control(rect, PanelPart::Action { key, action }, focus.control(node, CursorIcon::Pointer), None);
+            ctx.mount_control(rect, PanelPart::Action { key, action }, focus.control(node, CursorIcon::Default), None);
         }
     }
     let rn = ctx.scoped_node(LAYER_RENAME_NODE_ID);

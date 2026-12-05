@@ -167,10 +167,10 @@ fn paint_choice(ctx: &mut PanelContentContext<'_>, choice: ToolSetChoice<'_>, li
             if let (Some(grab), Some(source)) = (grab, source) {
                 let part = PanelPart::ToolChoice { key, action, grab, source };
                 if let Some(node) = node {
-                    if let Some((hit, _)) = ctx.mount_control(rect, part, crate::panel_ctx::MountedFocus::Button.control(node, CursorIcon::Pointer), None) {
+                    if let Some((hit, _)) = ctx.mount_control(rect, part, crate::panel_ctx::MountedFocus::Button.control(node, CursorIcon::Default), None) {
                         ctx.bind_a11y(node, A11yBinding::PanelButton(hit)); mounted = true;
                     }
-                } else { ctx.push_part_cursor(rect, CursorIcon::Pointer, part); }
+                } else { ctx.push_part_cursor(rect, CursorIcon::Default, part); }
             } else { ctx.push_action_hit(rect, key, action); }
         }
     }

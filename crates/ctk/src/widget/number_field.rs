@@ -177,10 +177,7 @@ impl NumberFieldState {
     }
 
     pub fn cursor(&self) -> CursorIcon {
-        match self {
-            Self::Editing { .. } => CursorIcon::Text,
-            Self::Idle | Self::Scrubbing { .. } => CursorIcon::NsResize,
-        }
+        crate::CursorRole::NumericReadout { editing: self.is_editing() }.icon()
     }
 
     pub fn active_value(&self) -> Option<f64> {

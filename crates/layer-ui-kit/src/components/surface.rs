@@ -717,7 +717,7 @@ pub fn paint_collapsed_rail<T: PartialEq + std::hash::Hash, O: Clone + Eq + std:
                 let state = ctx.interaction_for_owned(&owner, &binding.hit, Some(binding.node));
                 collapsed_column_icon(ctx, theme, rect, radii, binding.icon, open, state);
                 if frame.interactive {
-                    ctx.hit_unconditional_cursor(visible, CursorIcon::Pointer, binding.hit);
+                    ctx.hit_unconditional(visible, binding.hit);
                     ctx.a11y(Some(parent), binding.node, || labeled_button(
                         format!("column-icon-{}", String::from(icon.panel)), &binding.label, visible,
                     ));

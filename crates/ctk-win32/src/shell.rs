@@ -735,30 +735,21 @@ impl Win32CursorCache {
     }
 
     fn handle(&self, icon: CursorIcon) -> Option<HCURSOR> {
+        use CursorIcon::*;
         match icon {
-            CursorIcon::Hidden => None,
-            CursorIcon::Default => Some(self.arrow),
-            CursorIcon::Pointer | CursorIcon::Grab => Some(self.hand),
-            CursorIcon::Text => Some(self.ibeam),
-            CursorIcon::Crosshair => Some(self.cross),
-            CursorIcon::Grabbing | CursorIcon::Move => Some(self.size_all),
-            CursorIcon::ZoomIn => Some(self.zoom_in.unwrap_or(self.cross)),
-            CursorIcon::ZoomOut => Some(self.zoom_out.unwrap_or(self.cross)),
-            CursorIcon::ColResize
-            | CursorIcon::EwResize
-            | CursorIcon::EResize
-            | CursorIcon::WResize => Some(self.size_we),
-            CursorIcon::RowResize
-            | CursorIcon::NsResize
-            | CursorIcon::NResize
-            | CursorIcon::SResize => Some(self.size_ns),
-            CursorIcon::NwseResize | CursorIcon::NwResize | CursorIcon::SeResize => {
-                Some(self.size_nwse)
-            }
-            CursorIcon::NeswResize | CursorIcon::NeResize | CursorIcon::SwResize => {
-                Some(self.size_nesw)
-            }
-            CursorIcon::NotAllowed => Some(self.no),
+            Hidden => None,
+            Default => Some(self.arrow),
+            Pointer | Grab => Some(self.hand),
+            Text => Some(self.ibeam),
+            Crosshair => Some(self.cross),
+            Grabbing | Move => Some(self.size_all),
+            ZoomIn => Some(self.zoom_in.unwrap_or(self.cross)),
+            ZoomOut => Some(self.zoom_out.unwrap_or(self.cross)),
+            ColResize | EwResize | EResize | WResize => Some(self.size_we),
+            RowResize | NsResize | NResize | SResize => Some(self.size_ns),
+            NwseResize | NwResize | SeResize => Some(self.size_nwse),
+            NeswResize | NeResize | SwResize => Some(self.size_nesw),
+            NotAllowed => Some(self.no),
         }
     }
 
@@ -2350,6 +2341,29 @@ fn spawn_win32_shell_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_platform_cursor_uses_its_windows_handle() {
+        use CursorIcon::*;
+        let load = |id| unsafe { LoadCursorW(None, id) }.unwrap();
+        let mut bank = Win32CursorCache::new(load(IDC_ARROW), 96);
+        for (icon, native) in [(Default, IDC_ARROW), (Pointer, IDC_HAND), (Grab, IDC_HAND), (Text, IDC_IBEAM),
+            (Crosshair, IDC_CROSS), (Grabbing, IDC_SIZEALL), (Move, IDC_SIZEALL),
+            (ColResize, IDC_SIZEWE), (EwResize, IDC_SIZEWE), (EResize, IDC_SIZEWE), (WResize, IDC_SIZEWE),
+            (RowResize, IDC_SIZENS), (NsResize, IDC_SIZENS), (NResize, IDC_SIZENS), (SResize, IDC_SIZENS),
+            (NwseResize, IDC_SIZENWSE), (NwResize, IDC_SIZENWSE), (SeResize, IDC_SIZENWSE),
+            (NeswResize, IDC_SIZENESW), (NeResize, IDC_SIZENESW), (SwResize, IDC_SIZENESW), (NotAllowed, IDC_NO)] {
+            assert_eq!(bank.handle(icon), Some(load(native)), "{icon:?}");
+        }
+        assert_eq!(bank.handle(Hidden), None);
+        for (icon, handle) in [(ZoomIn, bank.zoom_in), (ZoomOut, bank.zoom_out)] {
+            assert!(handle.is_some());
+            assert_eq!(bank.handle(icon), handle);
+        }
+        bank.destroy_custom();
+        assert_eq!(bank.handle(ZoomIn), Some(load(IDC_CROSS)));
+        assert_eq!(bank.handle(ZoomOut), Some(load(IDC_CROSS)));
+    }
 
     #[test]
     fn ime_cursor_rect_scales_and_clamps_to_physical_client_bounds() {

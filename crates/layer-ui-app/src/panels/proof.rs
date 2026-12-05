@@ -118,7 +118,7 @@ impl PanelModule for ProofPanel {
                     sdr: recipe, reset_state: ctx.interaction_for(&PanelPart::ProofDial { size: dial_size }, None),
                 };
                 ctx.with_inventory(|paint, theme, record| paint_proof_dial(paint, theme, &geom, &spec, record));
-                ctx.push_part_cursor(dial_rect, CursorIcon::Crosshair, PanelPart::ProofDial { size: dial_size });
+                ctx.push_part_cursor(dial_rect, CursorIcon::Default, PanelPart::ProofDial { size: dial_size });
                 let values = [recipe.exposure, recipe.highlight_color];
                 for (((control, label), rect), value) in localized_number_controls(loc).into_iter().zip(sliders).zip(values) {
                     ctx.numeric_slider(SliderId::ProofNumber(control.key), &label, &control.numeric, value, rect, true);

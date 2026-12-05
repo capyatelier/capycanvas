@@ -206,13 +206,13 @@ impl PanelModule for PalettesPanel {
         let rects = &plan.rects;
         let display = ctx.color_display();
         for (rect, cell) in plan.history_cells() {
-            paint_palette_cell(ctx, rect, cell, display, CursorIcon::Pointer);
+            paint_palette_cell(ctx, rect, cell, display, CursorIcon::Default);
         }
         ctx.separator(rects.history_divider, CapySeparator::Border);
 
         let reorder = self.drag.filter(PaletteDrag::moved).and_then(|d| d.over_slot.and_then(|slot| library.preview_reorder(d.palette_id, d.swatch_id, slot))).map(|p| p.order);
-        let drag_cursor = if self.drag.as_ref().is_some_and(PaletteDrag::moved) { CursorIcon::Grabbing }
-            else if plan.palette.swatches.len() > 1 { CursorIcon::Grab } else { CursorIcon::Pointer };
+        let drag_cursor = if plan.palette.swatches.len() > 1 { ctk::CursorRole::Handle { lifted: self.drag.as_ref().is_some_and(PaletteDrag::moved) }.icon() }
+            else { CursorIcon::Default };
         ctx.with_scroll(rects.scroll_vp, plan.scroll_height(), |ctx, scope| {
             for (rect, cell) in plan.saved_cells(scope, reorder.as_deref()) {
                 paint_palette_cell(ctx, rect, cell, display, drag_cursor);
@@ -236,7 +236,7 @@ impl PanelModule for PalettesPanel {
             ctx.record(ElementKind::TextRun, text, Some(sw_name));
             let node = ctx.button_node(&PanelPartKey::Local(key)).unwrap();
             let target = NameTarget::new(snapshot, colors.definition(), plan.selected, node);
-            bind_button_target(ctx, name_r, PanelPart::PaletteName { target }, node, sw_name, PanelButtonOptions { enabled, cursor: CursorIcon::Text, ..Default::default() });
+            bind_button_target(ctx, name_r, PanelPart::PaletteName { target }, node, sw_name, PanelButtonOptions { enabled, cursor: Some(CursorIcon::Text), ..Default::default() });
         }
 
     }
@@ -310,7 +310,7 @@ fn paint_palette_cell(
         }
         PaletteCell::Saved { palette, value, selected, geometry } => {
             let part = PanelPart::PaletteSwatch { palette, id: value.id, geometry };
-            paint(Some(part), &value.name, PanelButtonOptions { selected: Some(selected), cursor: drag_cursor, context_menu: true, ..Default::default() });
+            paint(Some(part), &value.name, PanelButtonOptions { selected: Some(selected), cursor: Some(drag_cursor), context_menu: true, ..Default::default() });
         }
         PaletteCell::Add { palette } if !colors.transparent() => {
             let color = colors.definition();

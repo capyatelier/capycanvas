@@ -32,6 +32,24 @@ fn rect_center(rect: [f32; 4]) -> [f32; 2] {
 }
 
 #[test]
+fn stationary_canvas_pointer_follows_tool_changes() {
+    use ctk_scene::CursorIcon;
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900])).unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
+    headless.pointer_move(rect_center(area.map(|v| v as f32)));
+    headless.sync_shell();
+    for (command, expected) in [(CommandId::Hand, CursorIcon::Grab), (CommandId::Zoom, CursorIcon::ZoomIn),
+        (CommandId::RotateView, CursorIcon::Crosshair), (CommandId::Pen, CursorIcon::Hidden)] {
+        app.dispatch(UiAction::Invoke { command }).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || app.applied_cursor() == expected),
+            "{command:?}: expected {expected:?}, got {:?}", app.applied_cursor());
+    }
+    headless.close();
+}
+
+#[test]
 fn canvas_hover_outline_yields_to_chrome_and_touch_then_returns() {
     use ctk_headless::{InputPhase, PenPhase, PenTool};
 

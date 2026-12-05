@@ -183,7 +183,7 @@ impl PanelModule for PropertiesPanel {
                         ctx.record(ElementKind::CustomDrawing, plot_r, None);
                         if row_enabled {
                             let part = PanelPart::CurvePlot { layer_id, key: control.key.clone(), label: control.label.clone(), epoch: control.curve.as_ref().map_or(0, |c| c.epoch) };
-                            if let Some(wr) = ctx.push_part_cursor(plot_r, CursorIcon::Crosshair, part) {
+                            if let Some(wr) = ctx.push_part_cursor(plot_r, CursorIcon::Default, part) {
                                 ctx.declare(None, NodeId(CURVE_PLOT_BASE + curve_seq), || focusable_node(Role::Canvas, format!("property-{}-curve", control.key), label, wr));
                                 curve_seq += 1;
                             }

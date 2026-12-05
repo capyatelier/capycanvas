@@ -296,11 +296,6 @@ impl<'a> PanelContentContext<'a> {
         let rect = hit_rect.filter(|_| self.paint.interactive)?;
         let (sy, scroll_id) = (self.paint.scroll_y(), self.paint.active_scroll().map(|s| s.scroll_id));
         let node = self.scoped_node(slider_node_id(self.panel, &id));
-        let cursor = match id {
-            SliderId::ToolSetting(_) | SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_) => CursorIcon::Default,
-            _ if vertical => CursorIcon::NsResize,
-            _ => CursorIcon::EwResize,
-        };
         let part = PanelPart::Slider {
             id: id.clone(), tx, track_offset: track.translate(-rect.x, -rect.y), vertical, numeric: numeric.clone(), value,
         };
@@ -309,7 +304,7 @@ impl<'a> PanelContentContext<'a> {
         if matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::Layers | Panel::Properties) {
             self.register_focus(node, hit, MountedFocus::Numeric);
         }
-        self.paint.hit_raw_cursor(rect.translate(0.0, -sy), scroll_id, cursor, hit);
+        self.paint.hit_raw(rect.translate(0.0, -sy), scroll_id, hit);
         Some(hit)
     }
     pub fn bind_number_input(&mut self, id: &SliderId, numeric: &NumericControl, value: f32, rect: Rect, editing: bool) {
@@ -321,7 +316,7 @@ impl<'a> PanelContentContext<'a> {
     fn bind_numeric_readout(&mut self, node: NodeId, part: PanelPart, rect: Rect, editing: bool) -> LocalHit {
         let hit = self.register_part(part);
         self.register_focus(node, hit, if editing { MountedFocus::NumericText } else { MountedFocus::Numeric });
-        self.paint.hit_cursor(rect, if editing { CursorIcon::Text } else { CursorIcon::NsResize }, hit);
+        self.paint.hit_cursor(rect, ctk::CursorRole::NumericReadout { editing }.icon(), hit);
         hit
     }
     pub(crate) fn bind_standalone_numeric(&mut self, id: SliderId, rect: Rect, numeric: &NumericControl, value: f32, enabled: bool, editing: bool) {
@@ -332,7 +327,7 @@ impl<'a> PanelContentContext<'a> {
         self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Standalone(binding));
     }
     pub fn bind_range_handles(&mut self, part: PanelPart, layout: layer_ui_kit::components::number_row::RangeSliderRowLayout) {
-        let PanelPart::NumericRange { ids, numerics, values, vertical } = &part else { return };
+        let PanelPart::NumericRange { ids, numerics, values, .. } = &part else { return };
         let hit = self.register_part(part.clone());
         for (i, handle) in [layout.slider.low_handle, layout.slider.high_handle].into_iter().enumerate() {
             let id = &ids[i];
@@ -340,11 +335,10 @@ impl<'a> PanelContentContext<'a> {
             self.register_focus(node, hit, MountedFocus::Numeric);
             self.declare_numeric(node, id, &numerics[i], values[i], handle, NumericNode::Slider { track: Rect::ZERO, hit, index: i as u8 });
         }
-        let cursor = if *vertical { CursorIcon::NsResize } else { CursorIcon::EwResize };
-        self.paint.hit_cursor(layout.slider_rect, cursor, hit);
+        self.paint.hit(layout.slider_rect, hit);
     }
     pub fn push_action_hit(&mut self, rect: Rect, key: u64, action: UiAction) -> Option<Rect> {
-        self.push_part_cursor(rect, CursorIcon::Pointer, PanelPart::Action { key, action })
+        self.push_part_cursor(rect, CursorIcon::Default, PanelPart::Action { key, action })
     }
     pub fn push_part_cursor(&mut self, rect: Rect, cursor: CursorIcon, part: PanelPart) -> Option<Rect> {
         let hit = self.register_part(part);
@@ -398,7 +392,7 @@ impl<'a> PanelContentContext<'a> {
         if let Some(presentation) = self.scrollbar && scope.max_scroll_y > 0.5 {
             let state = self.interaction_for_part(&PanelPartKey::Scrollbar(key), None);
             if let Some(track) = self.paint.end_scroll_with_bar(guard, viewport, CapyClass, state, presentation, self.theme) {
-                self.push_part_cursor(track.band(), CursorIcon::Pointer, PanelPart::Scrollbar { key, track });
+                self.push_part_cursor(track.band(), CursorIcon::Default, PanelPart::Scrollbar { key, track });
             }
         } else {
             self.paint.end_scroll(guard);

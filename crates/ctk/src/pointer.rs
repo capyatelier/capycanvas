@@ -6,22 +6,53 @@ use crate::text_edit::KeyModifiers;
 pub const LONG_PRESS_NS: u64 = 500_000_000;
 pub const LONG_PRESS_SLOP: f32 = 8.0;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorRole {
+    Widget(accesskit::Role),
+    NumericReadout { editing: bool },
+    Handle { lifted: bool },
+    Divider { columns: bool },
+}
+
+impl CursorRole {
+    pub const fn icon(self) -> CursorIcon {
+        use accesskit::Role;
+        match self {
+            Self::Widget(Role::Link) => CursorIcon::Pointer,
+            Self::Widget(Role::TextInput | Role::MultilineTextInput | Role::SearchInput | Role::PasswordInput
+                | Role::EmailInput | Role::PhoneNumberInput | Role::UrlInput)
+                | Self::NumericReadout { editing: true } => CursorIcon::Text,
+            Self::Widget(_) => CursorIcon::Default,
+            Self::NumericReadout { editing: false } => CursorIcon::NsResize,
+            Self::Handle { lifted: false } => CursorIcon::Grab,
+            Self::Handle { lifted: true } => CursorIcon::Grabbing,
+            Self::Divider { columns: true } => CursorIcon::ColResize,
+            Self::Divider { columns: false } => CursorIcon::RowResize,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoverCursors { pub mouse: CursorIcon, pub pen: CursorIcon }
+impl From<CursorIcon> for HoverCursors {
+    fn from(icon: CursorIcon) -> Self { Self { mouse: icon, pen: icon } }
+}
+impl HoverCursors {
+    pub(crate) fn for_source(self, source: Option<PointerSource>) -> CursorIcon {
+        if matches!(source, Some(PointerSource::Pen { .. })) { self.pen } else { self.mouse }
+    }
+}
+
 pub const fn resolve_cursor(
     os_edge: Option<CursorIcon>,
     capture: Option<CursorIcon>,
     hovered: Option<CursorIcon>,
     canvas_hint: CursorIcon,
 ) -> CursorIcon {
-    if let Some(edge) = os_edge {
-        return edge;
+    match (os_edge, capture, hovered) {
+        (Some(icon), _, _) | (_, Some(icon), _) | (_, _, Some(icon)) => icon,
+        _ => canvas_hint,
     }
-    if let Some(cap) = capture {
-        return cap;
-    }
-    if let Some(hov) = hovered {
-        return hov;
-    }
-    canvas_hint
 }
 
 pub const fn allows_drag_scroll(source: PointerSource) -> bool {
@@ -56,6 +87,22 @@ pub struct SecondaryClickEvent {
 mod tests {
     use super::*;
     use crate::dispatch::MouseButton;
+
+    #[test]
+    fn cursor_roles_match_gtk_controls() {
+        use accesskit::Role;
+        use CursorRole::{Divider, Handle, NumericReadout, Widget};
+        for role in [Role::Button, Role::CheckBox, Role::Tab, Role::MenuItem, Role::MenuItemRadio,
+            Role::Slider, Role::ScrollBar, Role::ListItem, Role::Label, Role::Image] {
+            assert_eq!(Widget(role).icon(), CursorIcon::Default, "{role:?}");
+        }
+        for (role, expected) in [(Widget(Role::Link), CursorIcon::Pointer), (Widget(Role::TextInput), CursorIcon::Text),
+            (NumericReadout { editing: true }, CursorIcon::Text), (NumericReadout { editing: false }, CursorIcon::NsResize),
+            (Handle { lifted: false }, CursorIcon::Grab), (Handle { lifted: true }, CursorIcon::Grabbing),
+            (Divider { columns: true }, CursorIcon::ColResize), (Divider { columns: false }, CursorIcon::RowResize)] {
+            assert_eq!(role.icon(), expected);
+        }
+    }
 
     #[test]
     fn cursor_precedence_and_modality_rules() {

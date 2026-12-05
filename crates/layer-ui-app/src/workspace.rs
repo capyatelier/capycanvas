@@ -722,7 +722,7 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
         if bounds.is_empty() { continue; }
         if !zen_mode {
             let part = WorkspacePart::Divider { id, band, axis };
-            let cursor = if axis == Axis::Horizontal { CursorIcon::ColResize } else { CursorIcon::RowResize };
+            let cursor = ctk::CursorRole::Divider { columns: axis == Axis::Horizontal }.icon();
             out.hit_unconditional_cursor(bounds, cursor, reg(&mut table, mount, part));
             out.a11y(
                 Some(a11y::WORKSPACE_CONTAINER_NODE_ID), NodeId(a11y::DIVIDER_BASE + u64::from(id)),
@@ -755,7 +755,7 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
         out.with_effect(effect, |out| {
             status_bubble_pill(out, &theme, pill_rect, &readout, st, pill_glass);
             if !zen_mode {
-                out.hit_unconditional_cursor(pill_rect, CursorIcon::Pointer, hit);
+                out.hit_unconditional(pill_rect, hit);
                 let owner = ComponentKey::Canvas;
                 let label = inputs.read(|ctx| ctx.frame().snapshot.map(|s| s.settings.localization.text(MessageId::COMMAND_ZOOM)).unwrap_or_default());
                 out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::CANVAS_VIEW_INFO_NODE_ID, owner, || {
@@ -1669,8 +1669,10 @@ mod tests {
             c,
             DrawCmd::TextRun(run) if run.font_weight == 700.0 && !run.tabular_nums && run.text.contains('%') && run.text.contains('°')
         )));
-        let _ = host.pointer_hover(Some(pill_center), 5_000_000);
-        assert_eq!(host.desired_cursor(), CursorIcon::Pointer);
+        for source in [ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, ctk::PointerSource::Pen { tool_id: 42 }] {
+            host.pointer_hover_with(Some(pill_center), Some(source), Default::default(), 5_000_000);
+            assert_eq!(host.desired_cursor(), CursorIcon::Default, "{source:?} over status button");
+        }
 
         let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pill_center, vp, 10_000_000);
         assert!(down.consumed);

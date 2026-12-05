@@ -1,12 +1,12 @@
 use super::{CanvasBarTarget, canvas_bar_controls, paint_canvas_action_bar,
-    paint_canvas_notice, paint_host_error_banner, pointer_cursor};
+    paint_canvas_notice, paint_host_error_banner};
 use super::ids as a11y;
 use super::mounted::{ChromeMount, ChromeControl};
 use ctk::paint::ButtonParent;
 use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
 use ctk::{Interaction, LocalHit, ModalDialog, ModalDialogButton, MountId, PaintCtx, SearchDialog, SearchDialogIds, hash_key};
-use ctk_scene::{CursorIcon, Rect};
+use ctk_scene::Rect;
 use layer_ui::{Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarMenuId, CanvasBarView, CloseDecision,
     CommandSearchView, Localizer, MessageId, NoticeActionId, NoticePlacement};
 use crate::components::surface::GlassState;
@@ -100,7 +100,7 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A>(
         let nr = paint_canvas_notice(out, theme, notice.text.as_str(), &notice.actions, base_notice, glass, |out, idx, btn_rect| {
             let act = &notice.actions[idx];
             let part = OverlayPart::NoticeAction { notice_id: notice.id, action_id: act.id, enabled: act.enabled };
-            controls.button(part, pointer_cursor(act.enabled), act.enabled)
+            controls.button(part, act.enabled)
                 .bind(out, owner, btn_rect, ButtonParent::Children(&mut children), || {
                     let mut node = labeled_node(Role::Button, format!("canvas-notice-action-{idx}"), act.label.as_str(), Some(btn_rect));
                     if let Some(reason) = &act.reason { node.set_description(reason.as_str()); }
@@ -123,7 +123,7 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A>(
         let err_placement = base_notice.above_notice(notice_rect.map(rect_to_bounds));
         let restart_label = layer_ui::bootstrap_view(loc).restart_canvas;
         let (err_rect, _) = paint_host_error_banner(out, theme, err, restart_label.as_ref(), err_placement, glass, |out, rect| {
-            controls.button(OverlayPart::RestartCanvas, CursorIcon::Pointer, true)
+            controls.button(OverlayPart::RestartCanvas, true)
                 .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
                     || labeled_button("restart-canvas", restart_label.as_ref(), rect))
         });
@@ -212,7 +212,7 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A>(
         let expanded = match entry.target { CanvasBarTarget::Menu(id) => Some(view.open_menu == Some(id)), _ => None };
         let part = bind(bar.context, entry.target, entry.enabled);
         let key = part.part_key();
-        let st = controls.button(part, pointer_cursor(entry.enabled), entry.enabled)
+        let st = controls.button(part, entry.enabled)
             .bind(out, owner, r, ButtonParent::Children(&mut bar_children), || {
                 let author = match entry.target {
                     CanvasBarTarget::Command(command) => format!("canvas-bar-{}", a11y::command_id_slug(command)),

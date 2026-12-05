@@ -123,6 +123,12 @@ struct HoverSample {
     modifiers: KeyModifiers,
 }
 
+impl HoverSample {
+    fn tracks(self, pointer: PointerSource) -> bool {
+        self.source.is_none_or(|source| matches!((source, pointer), (PointerSource::Mouse { .. }, PointerSource::Mouse { .. })) || source == pointer)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureCursor { Fixed(CursorIcon), UnderPointer(PointerSource) }
 
@@ -196,10 +202,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
                 false
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
-                if self.hover_sample.is_some_and(|sample| sample.source.is_none_or(|source| {
-                    matches!((source, event.source), (PointerSource::Mouse { .. }, PointerSource::Mouse { .. }))
-                        || source == event.source
-                })) {
+                if self.hover_sample.is_some_and(|sample| sample.tracks(event.source)) {
                     self.hover_sample = None;
                     true
                 } else { false }
@@ -218,9 +221,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     }
 
     pub fn desired_cursor(&self) -> CursorIcon {
-        if self.popups.top_menu().is_some() {
-            return self.hovered_cursor.unwrap_or(CursorIcon::Default);
-        }
         let captured = if let Some(CaptureCursor::Fixed(cursor)) = self.capture_cursor { Some(cursor) } else { None };
         resolve_cursor(None, captured, self.hovered_cursor, self.canvas_cursor_hint)
     }
@@ -283,9 +283,10 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
                 }
             }
             CaptureTransition::Released(_) | CaptureTransition::Cancelled(_) => {
-                if self.set_capture_cursor(None) {
-                    out.cursor_changed = true;
+                if let CaptureTransition::Cancelled(source) = transition && self.hover_sample.is_some_and(|sample| sample.tracks(source)) {
+                    out.cursor_changed |= self.set_hovered_cursor(None);
                 }
+                out.cursor_changed |= self.set_capture_cursor(None);
                 if self.glass.mark_all_moving_settled() {
                     out.glass_changed = true;
                 }
@@ -378,9 +379,8 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         if self.popups.top_menu().is_none() { return false; }
         self.hover_sample = None;
         let hit = self.popups.hit_pane(pos);
-        let interactive = hit.is_some_and(|(_, row)| row.is_some());
         let changed = self.popups.hover_menu_item(hit);
-        self.set_hovered_cursor(Some(if interactive { CursorIcon::Pointer } else { CursorIcon::Default })) || changed
+        self.set_hovered_cursor(Some(CursorIcon::Default)) || changed
     }
 
     pub fn apply_update<C: Component<Key = O>, Msg>(
@@ -473,22 +473,23 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         let prev_cursor = self.desired_cursor();
         let before = components.interaction_snapshot();
         let menu_open = self.popups.top_menu().is_some();
-        let pt = effective_pos.filter(|_| !menu_open && !has_active_drag && self.capture_cursor.is_none());
-        let next = pt.and_then(|p| hits.hit_and_cursor(p, scrolls));
+        let pt = effective_pos.filter(|_| !has_active_drag && self.capture_cursor.is_none());
+        let next = pt.and_then(|p| hits.hit_and_cursor(p, scrolls, source));
         if !menu_open {
             match self.capture_cursor {
                 Some(CaptureCursor::UnderPointer(owner)) if source.is_none_or(|s| owner.matches_continuation(s)) =>
-                    { self.set_hovered_cursor(effective_pos.and_then(|p| hits.cursor_at(p, scrolls))); }
+                    { self.set_hovered_cursor(effective_pos.and_then(|p| hits.hit_and_cursor(p, scrolls, source)).map(|(_, _, cursor)| cursor)); }
                 Some(CaptureCursor::UnderPointer(_)) => {}
                 _ => { self.set_hovered_cursor(next.map(|(_, _, cursor)| cursor)); }
             }
             components.route_hover(next.map(|(hit, _, _)| (hit.owner.clone(), hit.target.clone())));
         } else {
+            if effective_pos.is_some() { self.set_hovered_cursor(next.map(|(_, _, cursor)| cursor)); }
             components.clear_hover_if(|k, _| k != &self.popup_key);
         }
         self.invalidate_pointer_paint(components, &before, &mut out);
         out.cursor_changed = self.desired_cursor() != prev_cursor;
-        let changed = if pt.is_none() {
+        let changed = if menu_open || pt.is_none() {
             self.close_tooltip()
         } else if let Some((hit, rect, _)) = next {
             let target = &hit.target;
@@ -576,9 +577,6 @@ where
     }
     out.needs_rebuild = true;
     components.clear_hover_for(&shell.popup_key);
-    if shell.set_hovered_cursor(Some(CursorIcon::Default)) {
-        out.cursor_changed = true;
-    }
     out.popup_changed = true;
     out.a11y_changed = true;
     true
@@ -785,7 +783,7 @@ where
     let mut out = WindowOutcome::default();
     let down = event.phase == PointerPhase::Down;
     let needs_hit = down || (components.has_capture() && matches!(event.phase, PointerPhase::Move | PointerPhase::Up));
-    let current = needs_hit.then(|| hits.hit_and_cursor(event.pos, scrolls)).flatten();
+    let current = needs_hit.then(|| hits.hit_and_cursor(event.pos, scrolls, Some(event.source))).flatten();
     if down && current.is_some_and(|(h, _, _)| !components.target_is_live(&h.target)) { return out; }
     let hit = current.map(|(routed, rect, _)| (routed.clone(), rect));
     let cursor = current.map(|(_, _, cursor)| cursor);

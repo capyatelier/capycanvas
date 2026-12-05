@@ -98,7 +98,7 @@ pub(crate) struct HitEntry<T> {
     pub(crate) shape: ShapeKind,
     pub(crate) radii: Radii,
     pub(crate) mask: Option<HitMask>,
-    pub(crate) cursor: CursorIcon,
+    pub(crate) cursor: crate::HoverCursors,
     pub(crate) opaque: bool,
     pub(crate) scroll_id: Option<ScrollId>,
     pub(crate) scroll_viewport: bool,
@@ -108,7 +108,7 @@ pub(crate) struct HitEntry<T> {
 #[derive(Clone, Debug)]
 pub struct HitRegistry<T> {
     regions: HitRegionBuilder,
-    cursors: Vec<CursorIcon>,
+    cursors: Vec<crate::HoverCursors>,
     scroll_viewports: Vec<bool>,
     targets: Vec<T>,
 }
@@ -151,16 +151,7 @@ impl<T> HitRegistry<T> {
         scroll_id: Option<ScrollId>,
         target: T,
     ) -> NodeId {
-        self.push_entry(
-            rect,
-            ShapeKind::Squircle,
-            Radii::ZERO,
-            CursorIcon::Default,
-            opaque,
-            scroll_id,
-            false,
-            target,
-        )
+        self.push_cursor(rect, CursorIcon::Default, opaque, scroll_id, target)
     }
 
     pub fn push_cursor(
@@ -171,16 +162,7 @@ impl<T> HitRegistry<T> {
         scroll_id: Option<ScrollId>,
         target: T,
     ) -> NodeId {
-        self.push_entry(
-            rect,
-            ShapeKind::Squircle,
-            Radii::ZERO,
-            cursor,
-            opaque,
-            scroll_id,
-            false,
-            target,
-        )
+        self.push_shaped(rect, ShapeKind::Squircle, Radii::ZERO, cursor, opaque, scroll_id, target)
     }
 
     pub fn push_circle(
@@ -190,16 +172,7 @@ impl<T> HitRegistry<T> {
         scroll_id: Option<ScrollId>,
         target: T,
     ) -> NodeId {
-        self.push_entry(
-            rect,
-            ShapeKind::Circle,
-            Radii::ZERO,
-            CursorIcon::Default,
-            opaque,
-            scroll_id,
-            false,
-            target,
-        )
+        self.push_shaped(rect, ShapeKind::Circle, Radii::ZERO, CursorIcon::Default, opaque, scroll_id, target)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -208,7 +181,7 @@ impl<T> HitRegistry<T> {
         rect: Rect,
         shape: ShapeKind,
         radii: Radii,
-        cursor: CursorIcon,
+        cursor: impl Into<crate::HoverCursors>,
         opaque: bool,
         scroll_id: Option<ScrollId>,
         target: T,
@@ -216,7 +189,7 @@ impl<T> HitRegistry<T> {
         self.push_entry(rect, shape, radii, cursor, opaque, scroll_id, false, target)
     }
 
-    pub fn push_masked(&mut self, rect: Rect, mask: HitMask, cursor: CursorIcon, scroll_id: Option<ScrollId>, target: T) -> NodeId {
+    pub fn push_masked(&mut self, rect: Rect, mask: HitMask, cursor: impl Into<crate::HoverCursors>, scroll_id: Option<ScrollId>, target: T) -> NodeId {
         let id = self.push_shaped(rect, ShapeKind::Circle, Radii::ZERO, cursor, true, scroll_id, target);
         self.regions.set_mask(id, mask);
         id
@@ -241,14 +214,14 @@ impl<T> HitRegistry<T> {
         rect: Rect,
         shape: ShapeKind,
         radii: Radii,
-        cursor: CursorIcon,
+        cursor: impl Into<crate::HoverCursors>,
         opaque: bool,
         scroll_id: Option<ScrollId>,
         scroll_viewport: bool,
         target: T,
     ) -> NodeId {
         let id = self.regions.push_shaped(rect, shape, radii, opaque, scroll_id);
-        self.cursors.push(cursor);
+        self.cursors.push(cursor.into());
         self.scroll_viewports.push(scroll_viewport);
         self.targets.push(target);
         id
@@ -278,14 +251,14 @@ impl<T> HitRegistry<T> {
             .collect()
     }
 
-    fn hit_test(&self, point: [f32; 2]) -> Option<(NodeId, &T, Rect, CursorIcon)> {
+    fn hit_test(&self, point: [f32; 2]) -> Option<(NodeId, &T, Rect, crate::HoverCursors)> {
         self.hit_test_with(point, |id, rect, cursor, t| Some((id, t, *rect, cursor)))
     }
 
     fn hit_test_with<'a, R>(
         &'a self,
         point: [f32; 2],
-        mut f: impl FnMut(NodeId, &'a Rect, CursorIcon, &'a T) -> Option<R>,
+        mut f: impl FnMut(NodeId, &'a Rect, crate::HoverCursors, &'a T) -> Option<R>,
     ) -> Option<R> {
         self.regions
             .iter()
@@ -299,7 +272,7 @@ impl<T> HitRegistry<T> {
         &'a self,
         point: [f32; 2],
         scrolls: &[ScrollHitOffset],
-        mut map: impl FnMut(NodeId, &'a T, Rect, CursorIcon, f32) -> Option<R>,
+        mut map: impl FnMut(NodeId, &'a T, Rect, crate::HoverCursors, f32) -> Option<R>,
     ) -> Option<R> {
         self.regions
             .iter()
@@ -530,8 +503,7 @@ impl<T, O> OwnedHits<T, O> {
     }
 
     pub fn cursor_at(&self, point: [f32; 2], scrolls: &[ScrollHitOffset]) -> Option<CursorIcon> {
-        self.inner
-            .hit_test_scrolled_with(point, scrolls, |_, _, _, cursor, _| Some(cursor))
+        self.hit_and_cursor(point, scrolls, None).map(|(_, _, cursor)| cursor)
     }
 
     pub fn hit_test(&self, point: [f32; 2]) -> Option<(NodeId, &T, Rect)> {
@@ -580,8 +552,8 @@ impl<T, O> OwnedHits<T, O> {
             .map(|(_, owner, target, rect)| (RoutedHit { owner, target: target.clone() }, rect))
     }
 
-    pub(crate) fn hit_and_cursor(&self, point: [f32; 2], scrolls: &[ScrollHitOffset]) -> Option<(&RoutedHit<T, O>, Rect, CursorIcon)> {
-        self.inner.hit_test_scrolled_with(point, scrolls, |_, hit, rect, cursor, _| Some((hit, rect, cursor)))
+    pub(crate) fn hit_and_cursor(&self, point: [f32; 2], scrolls: &[ScrollHitOffset], source: Option<crate::PointerSource>) -> Option<(&RoutedHit<T, O>, Rect, CursorIcon)> {
+        self.inner.hit_test_scrolled_with(point, scrolls, |_, hit, rect, cursor, _| Some((hit, rect, cursor.for_source(source))))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Rect, &T)> {
