@@ -98,21 +98,18 @@ impl BrushSliderGeometry {
         if self.vertical { [across, along] } else { [along, across] }
     }
 
+    pub fn thumb_offset(&self, fill: f32) -> [f32; 2] {
+        ctk::slider_thumb_offset(self.travel_rect, self.vertical, fill)
+            .map(|offset| (offset / self.scale).trunc() * self.scale)
+    }
+
     pub fn thumb_rect_at(&self, fill: f32) -> Rect {
-        let f = fill.clamp(0.0, 1.0);
-        let [w, h] = self.thumb_size();
-        let (cx, cy) = if self.vertical {
-            (
-                self.travel_rect.x + self.travel_rect.width * 0.5,
-                self.travel_rect.max_y() - self.travel_rect.height * f,
-            )
-        } else {
-            (
-                self.travel_rect.x + self.travel_rect.width * f,
-                self.travel_rect.y + self.travel_rect.height * 0.5,
-            )
-        };
-        Rect::new(cx - w * 0.5, cy - h * 0.5, w, h)
+        let [width, height] = self.thumb_size();
+        let track = self.travel_rect;
+        let (x, y) = if self.vertical { (track.x + track.width / 2., track.max_y()) }
+            else { (track.x, track.y + track.height / 2.) };
+        let [dx, dy] = self.thumb_offset(fill);
+        Rect::new(x + dx - width / 2., y + dy - height / 2., width, height)
     }
 
     pub fn position_for_point(&self, strip_rect: Rect, viewport: [f32; 2], pos: [f32; 2]) -> f32 {
@@ -293,13 +290,14 @@ impl BrushWedgeSlider<'_> {
 
         let [mark_across, mark_along] = paint.mark.map(|v| v * scale);
         for mark in self.bookmarks {
-            let f = (mark.fill as f32).clamp(0.0, 1.0);
+            let offset = if mark.selected { geom.thumb_offset(mark.fill as f32) }
+                else { ctk::slider_thumb_offset(tr, geom.vertical, mark.fill as f32) };
             let tick = if geom.vertical {
                 let cx = tr.x + tr.width * 0.5;
-                let cy = tr.max_y() - tr.height * f;
+                let cy = tr.max_y() + offset[1];
                 Rect::new(cx - mark_across * 0.5, cy - mark_along * 0.5, mark_across, mark_along)
             } else {
-                let cx = tr.x + tr.width * f;
+                let cx = tr.x + offset[0];
                 let cy = tr.y + tr.height * 0.5;
                 Rect::new(cx - mark_along * 0.5, cy - mark_across * 0.5, mark_along, mark_across)
             };
@@ -367,28 +365,6 @@ impl BrushWedgeSlider<'_> {
             && !self.title.is_empty();
 
         let base_body = m.typography.body;
-        let combined = if self.unit.is_empty() || readout_metrics.units_below {
-            self.value_text.to_owned()
-        } else {
-            format!("{} {}", self.value_text, self.unit)
-        };
-        let measured = ctx.measure_text(&combined, base_body, None);
-        let fit_scale = if measured.width > avail_w && measured.width > 1.0 {
-            (avail_w / measured.width).clamp(MIN_READOUT_FONT_PX / base_body.size, 1.0)
-        } else {
-            1.0
-        };
-        let val_style = TypeStyle {
-            size: (base_body.size * fit_scale).max(MIN_READOUT_FONT_PX),
-            line_height: (base_body.line_height * fit_scale).max(MIN_READOUT_FONT_PX + 2.0),
-            weight: base_body.weight,
-        };
-        let unit_style = TypeStyle {
-            size: (val_style.size * 0.85).max(MIN_READOUT_FONT_PX),
-            line_height: (val_style.line_height * 0.85).max(MIN_READOUT_FONT_PX + 2.0),
-            weight: base_body.weight,
-        };
-
         let mut content_y = cap.y;
         let mut content_h = cap.height;
         if show_title {
@@ -404,31 +380,43 @@ impl BrushWedgeSlider<'_> {
                 .finish();
             let used = title_style.line_height + readout_metrics.gap;
             content_y += used;
-            content_h = (content_h - used).max(val_style.line_height);
+            content_h = (content_h - used).max(base_body.line_height);
         }
 
-        if readout_metrics.units_below && !self.unit.is_empty() {
-            let total_h = val_style.line_height + unit_style.line_height;
-            let top = content_y + (content_h - total_h) * 0.5;
+        let tabular_width = |style: TypeStyle| ctx.measure_styled_text(ctk_scene::TextMeasureRequest::new(
+            self.value_text, ctk_scene::TextStyle::from(style).with_tabular_nums(true))).width.ceil();
+        let has_unit = !self.unit.is_empty();
+        let stacked = has_unit && readout_metrics.units_below;
+        let gap = if has_unit { readout_metrics.gap } else { 0. };
+        let value_width = tabular_width(base_body);
+        let unit_width = ctx.measure_text(self.unit, base_body, None).width.ceil();
+        let (width, height, fixed_x, fixed_y) = if stacked {
+            (value_width.max(unit_width), 2. * base_body.line_height, 0., gap)
+        } else { (value_width + unit_width, base_body.line_height, gap, 0.) };
+        let fit = ((avail_w - fixed_x) / width.max(1.))
+            .min((content_h - 2. * inset - fixed_y) / height.max(1.)).clamp(0.01, 1.);
+        let val_style = TypeStyle { size: base_body.size * fit, line_height: (base_body.line_height * fit).ceil(), ..base_body };
+        if stacked {
+            let total_h = 2. * val_style.line_height + gap;
+            let top = content_y + ((content_h - total_h) / 2.).floor();
             let val_r = Rect::new(cap.x + inset, top, avail_w, val_style.line_height);
-            let unit_r = Rect::new(cap.x + inset, top + val_style.line_height, avail_w, unit_style.line_height);
+            let unit_r = val_r.translate(0., val_style.line_height + gap);
             ctx.declare(val_r)
                 .text(self.value_text, val_style, val_color, TextAlign::Center)
                 .text_tabular_nums(true)
                 .max_lines(Some(1))
                 .finish();
             ctx.declare(unit_r)
-                .text(self.unit, unit_style, unit_color, TextAlign::Center)
+                .text(self.unit, val_style, unit_color, TextAlign::Center)
                 .max_lines(Some(1))
                 .finish();
         } else if !self.unit.is_empty() {
-            let val_w = ctx.measure_text(self.value_text, val_style, None).width;
-            let unit_w = ctx.measure_text(self.unit, unit_style, None).width;
+            let val_w = tabular_width(val_style);
+            let unit_w = ctx.measure_text(self.unit, val_style, None).width;
             let gap = readout_metrics.gap;
             let total_w = (val_w + gap + unit_w).min(avail_w);
             let start_x = cap.x + inset + (avail_w - total_w) * 0.5;
             let vy = content_y + (content_h - val_style.line_height) * 0.5;
-            let uy = content_y + (content_h - unit_style.line_height) * 0.5;
             ctx.declare(Rect::new(start_x, vy, val_w.min(avail_w), val_style.line_height))
                 .text(self.value_text, val_style, val_color, TextAlign::Start)
                 .text_tabular_nums(true)
@@ -436,8 +424,8 @@ impl BrushWedgeSlider<'_> {
                 .finish();
             let ux = start_x + val_w + gap;
             if ux < cap.max_x() - inset {
-                ctx.declare(Rect::new(ux, uy, (cap.max_x() - inset - ux).max(4.0), unit_style.line_height))
-                    .text(self.unit, unit_style, unit_color, TextAlign::Start)
+                ctx.declare(Rect::new(ux, vy, (cap.max_x() - inset - ux).max(4.0), val_style.line_height))
+                    .text(self.unit, val_style, unit_color, TextAlign::Start)
                     .max_lines(Some(1))
                     .finish();
             }

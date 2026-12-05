@@ -289,7 +289,7 @@ impl NumericPanelControls {
         });
         let track = layout.track_rect.unwrap_or(rect);
         let vertical = matches!(style, ToolNumberStyle::Compact { vertical: true, .. });
-        let thumb = ctx.slider_thumb(&id, track, vertical, fill);
+        let thumb = ctx.slider_thumb(&id, ctk::slider_thumb_offset(track, vertical, fill));
         let row = NumberRow { layout, label, readout: &text, mode: NumberRowMode::for_control(style, numeric, fill, value, thumb),
             row_state: state.with(Interaction::DISABLED, !enabled), readout_state: field_state.with(Interaction::DISABLED, !enabled), editor: editor.as_ref().map(|(g, _)| g), invalid: editor.as_ref().is_some_and(|(_, bad)| *bad) };
         row.paint(&mut ctx.paint, ctx.theme);

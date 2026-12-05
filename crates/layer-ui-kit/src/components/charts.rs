@@ -1278,10 +1278,6 @@ impl ScopePanelRects {
         Some(Self { menus, chart, logarithmic, status, toggles })
     }
 
-    pub fn status_text(&self, m: &CapyMetrics) -> Rect {
-        place(self.status, Span::FILL, Span::Center { size: m.typography.body.line_height })
-    }
-
     pub fn menu_items<'a>(&self, view: &'a layer_ui::HistogramView, loc: &Localizer) -> [ScopeMenu<'a>; 2] {
         let menu = |kind, rect, title, fallback, choices: &'a [std::sync::Arc<str>], selected: u8| ScopeMenu {
             kind, rect, title: loc.text(title), label: choices.get(selected as usize).cloned().unwrap_or_else(|| loc.text(fallback)), choices, selected,

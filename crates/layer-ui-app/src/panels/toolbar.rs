@@ -310,7 +310,7 @@ fn paint_brush_wedge_tile(
     let cap_node = ctx.scoped_node(toolbar_tile_node_id(ctx.panel, tile_id));
     let cap_state = ctx.interaction_for_part(&PanelPartKey::ToolbarTile(tile_id), Some(cap_node));
     let geom = BrushSliderGeometry::compute(rect, axis, tile_style, slider_style, BrushSliderMount::Tile);
-    let thumb_tx = ctx.slider_thumb(&slider_id, geom.travel_rect, geom.vertical, fill);
+    let thumb_tx = ctx.slider_thumb(&slider_id, geom.thumb_offset(fill));
     let bookmarks = slider_bookmarks_for(&ctx.snapshot.settings.settings, brush.brush.preset, binding, value);
     BrushWedgeSlider {
         binding, geom, tile_style,
@@ -628,7 +628,7 @@ mod tests {
         assert!(painted.panels.requested_toolbar_stamp);
         let thumb_position = |frame: &crate::BuiltScene| frame.scene.transforms.get(thumb).unwrap().translation;
         let fill = resolve_slider_fill_and_text(&numeric, 32.0).0;
-        assert_eq!(thumb_position(&painted), ctk::widget::slider::slider_thumb_offset(track, vertical, fill));
+        assert_eq!(thumb_position(&painted), ctk::widget::slider::slider_thumb_offset(track, vertical, fill).map(f32::trunc));
         let move_pos = if vertical { [pos[0], pos[1] - track.height * 0.2] }
             else { [pos[0] + track.width * 0.2, pos[1]] };
         let movement = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, move_pos, [1440.0, 900.0], 101));
@@ -637,7 +637,7 @@ mod tests {
         assert!(value > 32.0);
         let live = host.build_scene([1440.0, 900.0], 1.0, Some(true), 101);
         assert_eq!(thumb_position(&live), ctk::widget::slider::slider_thumb_offset(track, vertical,
-            resolve_slider_fill_and_text(&numeric, value).0));
+            resolve_slider_fill_and_text(&numeric, value).0).map(f32::trunc));
         assert_ne!(thumb_position(&painted), thumb_position(&live));
         for action in movement.into_ui_actions() { session.dispatch(action).unwrap(); }
         host.set_toolbar_stamp(Some((77_777, 128, 128, value, 1.0)));

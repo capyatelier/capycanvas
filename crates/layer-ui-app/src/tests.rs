@@ -1298,6 +1298,46 @@ fn mounted_menu_and_action_faces_follow_their_native_control_roles() {
     }
 }
 
+#[test]
+fn mounted_native_ink_for_toolbar_values_matches_the_enabled_numeric_caption() {
+    let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Photographer);
+    for dark in [false, true] {
+        let (frame, inventory) = host.build_scene_with_inventory([1440., 900.], 1., Some(dark), 0);
+        let strip = ctk_scene::Rect::from_array(inventory.panels["Commands"].rect);
+        let palette = host.snapshot().unwrap().settings.palette_for(if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light });
+        let expected = ctk_scene::Color::from_rgb_u8(palette.text.0, 1.).0;
+        let ink = |label| frame.scene.text_runs_in_view().find(|(r, rect)| r.text.as_ref() == label && strip.contains([rect.x, rect.y])).unwrap().0.color;
+        for (label, value) in [("Brush size", "18 px"), ("Strength", "100 %"), ("Hardness", "96 %"), ("Smoothing", "10")] {
+            assert_eq!(ink(label), expected, "{label}");
+            assert_eq!(ink(value), expected, "{value}");
+        }
+    }
+}
+
+#[test]
+fn mounted_native_ink_for_add_paper_uses_the_list_foreground() {
+    let (mut session, mut host, _) = drawing_panel_fixture(WorkspacePreset::Illustrator);
+    let paper = layer_ui::occurrence_token(session.engine().document().bottom_paper().unwrap());
+    session.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Delete { id: paper } }).unwrap();
+    let next = snap_from(&mut session, host.snapshot().map(AsRef::as_ref), 3);
+    host.update_snapshot(next, 0);
+    for dark in [false, true] {
+        let (frame, inventory) = host.build_scene_with_inventory([1440., 900.], 1., Some(dark), 0);
+        let palette = host.snapshot().unwrap().settings.palette_for(if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light });
+        let ink = layer_ui_kit::theme::color_from_glass(palette.controls.foreground).0;
+        let row = inventory.panels["Layers"].elements.iter().find(|e| e.kind == ElementKind::Button && e.text.as_deref() == Some("Add paper")).unwrap();
+        let row = ctk_scene::Rect::from_array(row.rect);
+        let (label, _) = frame.scene.text_runs_in_view().find(|(r, rect)| r.text.as_ref() == "Add paper" && row.contains([rect.x, rect.y])).unwrap();
+        assert_eq!(label.color, ink);
+        let plus = frame.scene.display_list.commands.iter().find_map(|cmd| {
+            let DrawCmd::Icon { icon, tint, rect, transform, .. } = cmd else { return None };
+            let glyph = world_rect_of_cmd(&frame.scene, *rect, *transform);
+            (icon.as_str() == "layer-plus-symbolic" && row.contains([glyph.x, glyph.y])).then_some(*tint)
+        });
+        assert_eq!(plus, Some(ink));
+    }
+}
+
 fn natural_text_width(text: &str, size: f32, weight: f32, tabular: bool) -> f32 {
     let style = ctk_scene::TextStyle::new(size).with_weight(weight).with_tabular_nums(tabular);
     ctk::with_shared_measurer(|m| m.measure(ctk_scene::TextMeasureRequest::new(text, style)).width).ceil()
@@ -1408,6 +1448,41 @@ fn tool_panel_places_edit_brush_at_its_natural_width_and_forwards_activation() {
 }
 
 #[test]
+fn brush_rails_allocate_the_native_thumb_and_fit_the_value_and_unit_together() {
+    use ctk_scene::Rect;
+    for (preset, rail, thumbs) in [
+        (WorkspacePreset::Illustrator, "CustomToolbar(21)", [(10., 713.), (48., 530.)]),
+        (WorkspacePreset::Painter, "CustomToolbar(19)", [(19., 280.), (19., 451.)]),
+    ] {
+        let (_, mut host, _) = drawing_panel_fixture(preset);
+        for dark in [false, true] {
+            let (frame, inventory) = host.build_scene_with_inventory([1440., 900.], 1., Some(dark), 0);
+            let scene = &frame.scene;
+            for (x, y) in thumbs {
+                assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+                    ctk_scene::DrawCmd::QuadSdf { rect, transform, .. }
+                        if scene.transforms.transform_rect(*transform, *rect) == Rect::new(x, y, 28., 12.)
+                )), "{preset:?} thumb at {x},{y}");
+            }
+            if preset == WorkspacePreset::Illustrator {
+                let bounds = Rect::from_array(inventory.panels[rail].rect);
+                let run = |text| inventory.text_runs.iter().find(|r| r.text == text
+                    && r.rect[0] >= bounds.x && r.rect[0] < bounds.max_x()
+                    && r.rect[1] >= bounds.y && r.rect[1] < bounds.y + 54.).unwrap();
+                let size = run("18");
+                let strength = run("100");
+                assert!(strength.font_size < size.font_size);
+                for (value, unit) in [(size, run("px")), (strength, run("%"))] {
+                    assert_eq!(value.font_size, unit.font_size);
+                    assert_eq!(unit.rect[1] - value.rect[1] - value.rect[3], layer_ui::PANEL_COMPOUND_SPACING);
+                    assert_eq!(value.rect[1] + (unit.rect[1] + unit.rect[3] - value.rect[1]) / 2., bounds.y + 27.);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn photo_inline_number_rows_reserve_natural_captions_full_units_and_sixty_pixel_sliders() {
     let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Photographer);
     let (built, inv) = host.build_scene_with_inventory([1440., 900.], 1., Some(true), 0);
@@ -1505,10 +1580,18 @@ fn photo_properties_shows_the_color_mode_selector_before_scrolling() {
         let [x, y, width, height] = inv.panels["Properties"].rect;
         let bottom = y + height;
 
-        let run = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
-            DrawCmd::TextRun(r) if r.text.as_ref() == "Full color" && world_rect_of_cmd(&built.scene, r.rect, r.transform).x >= x => Some(r),
+        let text = |label: &str| built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(r) if r.text.as_ref() == label && {
+                let rect = world_rect_of_cmd(&built.scene, r.rect, r.transform);
+                rect.x >= x && (y..bottom).contains(&rect.y)
+            } => Some(r),
             _ => None,
-        }).expect("painted Color mode choice");
+        }).expect(label);
+        for (caption, value) in [("Color mode", "Full color"), ("Blend mode", "Normal")] {
+            let line_y = |r: &ctk_scene::TextRun| world_rect_of_cmd(&built.scene, r.rect, r.transform).y;
+            assert_eq!(line_y(text(caption)), line_y(text(value)), "{caption} and {value} baseline");
+        }
+        let run = text("Full color");
         let (clip, _) = built.scene.clips.resolved(run.clip.unwrap(), &built.scene.transforms).unwrap();
         let rect = world_rect_of_cmd(&built.scene, run.rect, run.transform);
         assert_eq!(clip.max_y(), bottom, "choice {rect:?} clipped at {clip:?}, panel bottom {bottom}");
@@ -1592,6 +1675,24 @@ fn paint_left_stack_fits_actual_palette_and_color_body_at_native_capture_size() 
     assert_ne!(selected.regions & regions::LAYOUT, 0);
     let original = apply_host_measurements(&mut session, viewport, 1., 3);
     assert_eq!(color_height(&original), 278.);
+}
+
+#[test]
+fn paint_brush_captions_use_the_native_label_allocation() {
+    let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Illustrator);
+    let style = layer_ui_kit::CapyTheme::light_default().metrics.typography.header;
+    for dark in [false, true] {
+        let (frame, inv) = host.build_scene_with_inventory([1440., 900.], 1., Some(dark), 0);
+        for (label, row_y) in [("G-Pen", 92.), ("Monoline", 148.), ("Rough G-Pen", 204.), ("Blotty Ink", 260.)] {
+            let width = natural_text_width(label, style.size, style.weight, false);
+            let expected = [308. - width, row_y + 32., width, 18.];
+            let caption = inv.panels["Brushes"].elements.iter().find(|e| e.kind == ElementKind::TextRun && e.text.as_deref() == Some(label)).unwrap();
+            assert_eq!(caption.rect, expected, "{label}");
+            assert!(frame.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+                DrawCmd::TextRun(run) if run.text.as_ref() == label && run.align == ctk_scene::TextAlign::Start
+                    && world_rect_of_cmd(&frame.scene, run.rect, run.transform).to_array() == expected)));
+        }
+    }
 }
 
 #[test]

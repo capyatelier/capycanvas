@@ -2737,7 +2737,7 @@ fn atlas_rotation_preserves_asymmetric_glyph_and_symbol_ink_and_damage() {
                 let sx = center[0] + cos * dx + sin * dy;
                 let sy = center[1] - sin * dx + cos * dy;
                 let expected = upright_alpha(sx, sy) >= 110.;
-                let actual = alpha(&tilted, x as i32, y as i32) >= 110.;
+                let actual = alpha(&tilted, x as i32, y) >= 110.;
                 intersection += usize::from(expected && actual);
                 union += usize::from(expected || actual);
                 if actual {

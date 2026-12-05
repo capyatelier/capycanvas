@@ -72,7 +72,7 @@ fn paint_scope(ctx: &mut PanelContentContext<'_>, rects: ScopePanelRects, wavefo
     };
     paint_toggle(ctx, &log);
     let status = if view.status.is_empty() { view.description.as_str() } else { view.status.as_ref() };
-    ctx.text(rects.status_text(&ctx.theme.metrics), status, TextRole::BodySecondary, TextAlign::Start);
+    ctx.text(rects.status, status, TextRole::BodySecondary, TextAlign::Start);
     if !status.is_empty() {
         ctx.status_label(rects.status, hash_key(("scope-status", waveform)), || format!("{prefix}-status"), status);
     }

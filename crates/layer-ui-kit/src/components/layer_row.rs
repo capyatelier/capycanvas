@@ -606,10 +606,8 @@ pub fn paint_add_paper_row<T, O>(
     }
     let ink = if state.contains(Interaction::DISABLED) {
         c.secondary_text.with_alpha(0.45)
-    } else if state.contains(Interaction::HOVER) || state.contains(Interaction::PRESSED) {
-        c.text
     } else {
-        c.secondary_text
+        c.view_foreground
     };
     let ts = m.typography.body;
     let tw = ctx.measure_text(label, ts, Some((rect.width - m.icon.md - 18.0).max(12.0))).width;

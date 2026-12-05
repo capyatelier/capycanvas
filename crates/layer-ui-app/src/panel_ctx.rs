@@ -285,8 +285,8 @@ impl<'a> PanelContentContext<'a> {
     pub fn slider_value(&self, id: &SliderId, base: f32) -> f32 {
         self.slider_override(id).unwrap_or(base)
     }
-    pub fn slider_thumb(&mut self, id: &SliderId, track: Rect, vertical: bool, fill: f32) -> TransformId {
-        self.paint.slider_thumb(self.allocator, PropertyTarget::SliderThumb(self.panel_mount, id.clone()), track, vertical, fill)
+    pub fn slider_thumb(&mut self, id: &SliderId, offset: [f32; 2]) -> TransformId {
+        self.paint.alloc_transform(self.allocator, PropertyTarget::SliderThumb(self.panel_mount, id.clone()), offset, [1., 1.])
     }
     #[allow(clippy::too_many_arguments)]
     pub fn bind_slider(

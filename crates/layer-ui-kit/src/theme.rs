@@ -960,6 +960,7 @@ impl SliderCatalog for CapyTheme {
                 s.thumb_diameter = 0.0;
                 s.label_text = t.body;
                 s.readout_text = t.body;
+                s.readout_color = s.label_color;
             }
         }
         s

@@ -117,7 +117,8 @@ pub fn paint_text<T, O>(
     align: TextAlign,
 ) {
     let (style, color) = role.resolve(theme);
-    paint_text_styled(ctx, rect, text, style, color, align, Some(1));
+    let line = place(rect, Span::FILL, Span::Center { size: style.line_height.min(rect.height) });
+    paint_text_styled(ctx, line, text, style, color, align, Some(1));
 }
 
 pub fn paint_text_styled<T, O>(
@@ -563,7 +564,7 @@ pub fn paint_brush_preview_row<T, O>(
 
     let dot_reserve = if spec.changed { BRUSH_SETTING_DOT_SIZE + m.spacing.sm } else { 0.0 };
     let max_name_w = (caption_rect.width - icon_pill.width - m.spacing.sm - dot_reserve).max(20.0);
-    let measured_w = ctx.measure_text(spec.label, m.typography.header, None).width;
+    let measured_w = ctx.measure_text(spec.label, m.typography.header, None).width.ceil();
     let name_pill_w = (measured_w + pad_x * 2.0).min(max_name_w).max(20.0_f32.min(max_name_w));
     let name_pill = Rect::new(
         caption_rect.max_x() - name_pill_w,
@@ -579,7 +580,7 @@ pub fn paint_brush_preview_row<T, O>(
         (name_pill.width - pad_x * 2.0).max(8.0),
         lh,
     );
-    paint_text_styled(ctx, label_rect, spec.label, m.typography.header, fg, TextAlign::End, Some(1));
+    paint_text_styled(ctx, label_rect, spec.label, m.typography.header, fg, TextAlign::Start, Some(1));
 
     let dot_rect = spec.changed.then(|| {
         let dr = Rect::new(
