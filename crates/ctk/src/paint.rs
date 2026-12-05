@@ -663,6 +663,11 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         });
     }
 
+    pub fn step_area(&mut self, rect: Rect, heights: impl Into<Arc<[f32]>>, color: Color) {
+        self.out.list.push(DrawCmd::StepArea { rect, heights: heights.into(), color: color.0,
+            transform: self.transform, clip: self.clip, effect: self.effect });
+    }
+
     pub fn polyline(&mut self, vertices: impl Into<Arc<[PolylineVertex]>>, closed: bool) {
         self.out.list.push(DrawCmd::Polyline {
             vertices: vertices.into(), closed,

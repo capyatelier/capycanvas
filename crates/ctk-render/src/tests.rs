@@ -414,6 +414,39 @@ fn incremental_damage_matches_full_redraw() {
 }
 
 #[test]
+fn histogram_pixels_have_a_continuous_translucent_plateau_and_a_fractional_peak() {
+    let (device, queue) = headless_device();
+    let extent = [236, 20];
+    let (texture, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let mut bins = [0.5; 256];
+    bins[128] = 1.;
+    let mut list = DisplayList::new(Size::new(236., 20.), 1.);
+    list.push(DrawCmd::StepArea {
+        rect: Rect::new(1.25, 1., 231., 16.), heights: bins.into(), color: [1., 0., 0., 0.55],
+        transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+    });
+    let scene = SceneTransaction {
+        display_list: Arc::new(list), transforms: TransformTree::new(), clips: Default::default(),
+        effects: EffectTree::new(), scrolls: ScrollTree::new(), hit_regions: HitTestRegions::default(),
+        dirty_rects: Vec::new(), full_redraw: true,
+    };
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&scene));
+    let bytes = readback_rgba8(&device, &queue, &texture, extent);
+    for x in 0..extent[0] {
+        for (y, interval) in [(13, (1.25_f32, 232.25_f32)), (4, (116.75, 116.75 + 231. / 256.))] {
+            let coverage = ((x as f32 + 1.).min(interval.1) - (x as f32).max(interval.0)).max(0.);
+            let expected = (0.55 * 255. * coverage).round() as u8;
+            let offset = ((y * extent[0] + x) * 4) as usize;
+            let pixel = &bytes[offset..offset + 4];
+            assert!(pixel[0].abs_diff(expected) <= 1 && pixel[3].abs_diff(expected) <= 1
+                && pixel[1] == 0 && pixel[2] == 0, "({x},{y}) {pixel:?}, expected red/alpha {expected}");
+        }
+    }
+}
+
+#[test]
 fn squircle_corners_match_superellipse_and_corner_fit() {
     let (device, queue) = headless_device();
 

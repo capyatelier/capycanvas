@@ -1278,6 +1278,10 @@ impl ScopePanelRects {
         Some(Self { menus, chart, logarithmic, status, toggles })
     }
 
+    pub fn status_text(&self, m: &CapyMetrics) -> Rect {
+        place(self.status, Span::FILL, Span::Center { size: m.typography.body.line_height })
+    }
+
     pub fn menu_items<'a>(&self, view: &'a layer_ui::HistogramView, loc: &Localizer) -> [ScopeMenu<'a>; 2] {
         let menu = |kind, rect, title, fallback, choices: &'a [std::sync::Arc<str>], selected: u8| ScopeMenu {
             kind, rect, title: loc.text(title), label: choices.get(selected as usize).cloned().unwrap_or_else(|| loc.text(fallback)), choices, selected,
@@ -1315,18 +1319,12 @@ pub fn paint_histogram_chart<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     rect: Rect,
-    series: &[(usize, Vec<f32>)],
+    series: impl IntoIterator<Item = (usize, Vec<f32>)>,
     axis: &[String; 2],
 ) -> [Rect; 2] {
     for (channel, bins) in series {
-        let color = theme.palette.histogram_colors[(*channel).min(3)].with_alpha(0.55);
-        for (i, &value) in bins.iter().enumerate() {
-            let height = value.clamp(0., 1.) * rect.height;
-            if height > 0. {
-                let x = rect.x + i as f32 * rect.width / bins.len() as f32;
-                let end = rect.x + (i + 1) as f32 * rect.width / bins.len() as f32;
-                ctx.declare(Rect::new(x, rect.max_y() - height, end - x, height)).fill(color).finish();
-            }
+        if bins.iter().any(|&height| height > 0.) {
+            ctx.step_area(rect, bins, theme.palette.histogram_colors[channel.min(3)].with_alpha(0.55));
         }
     }
     let m = &theme.metrics;
@@ -2298,7 +2296,7 @@ mod tests {
     fn photo_histogram_empty_plot_leaves_the_panel_surface_visible() {
         let plot = Rect::new(8., 38., 231., 160.);
         let commands = paint_with(|ctx, theme| {
-            paint_histogram_chart(ctx, theme, plot, &[], &["0".into(), "1".into()]);
+            paint_histogram_chart(ctx, theme, plot, [], &["0".into(), "1".into()]);
         });
         assert!(!commands.iter().any(|cmd| match cmd {
             DrawCmd::QuadSdf { rect, .. } => !rect.intersect(plot).is_empty(),
@@ -2313,7 +2311,7 @@ mod tests {
         let layout = ScopePanelRects::compute(Rect::new(0., 0., 247., 288.), m, false).unwrap();
         let [left, right] = ["0".to_owned(), "1".to_owned()];
         let commands = paint_with(|ctx, theme| {
-            paint_histogram_chart(ctx, theme, layout.chart, &[], &[left.clone(), right.clone()]);
+            paint_histogram_chart(ctx, theme, layout.chart, [], &[left.clone(), right.clone()]);
         });
         let label = |text: &str| commands.iter().find_map(|cmd| match cmd {
             DrawCmd::TextRun(run) if run.text.as_ref() == text => Some(run),
@@ -2335,18 +2333,19 @@ mod tests {
         let hist_cmds = paint_with(|ctx, t| {
             paint_histogram_chart(
                 ctx, t, Rect::new(0.0, 0.0, 256.0, 120.0),
-                &[(0, bins.clone()), (1, bins.clone())],
+                [(0, bins.clone()), (1, bins.clone())],
                 &["0".into(), "1".into()],
             );
         });
         for channel in &CapyTheme::dark_default().palette.histogram_colors[..2] {
             let color = channel.with_alpha(0.55).0;
-            let bars = hist_cmds.iter().filter_map(|cmd| match cmd {
-                DrawCmd::QuadSdf { rect, fill, .. } if *fill == color => Some(*rect),
+            let plots = hist_cmds.iter().filter_map(|cmd| match cmd {
+                DrawCmd::StepArea { rect, heights, color: ink, .. } if *ink == color => Some((rect, heights)),
                 _ => None,
             }).collect::<Vec<_>>();
-            assert_eq!(bars.len(), 255);
-            assert_eq!(bars.last(), Some(&Rect::new(255., 0., 1., 120.)));
+            assert_eq!(plots.len(), 1);
+            assert_eq!(*plots[0].0, Rect::new(0., 0., 256., 120.));
+            assert_eq!(plots[0].1.as_ref(), bins.as_slice());
         }
         assert!(!hist_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::Polyline { .. })));
 

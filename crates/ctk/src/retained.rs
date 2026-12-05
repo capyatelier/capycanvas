@@ -549,6 +549,7 @@ fn rebase_draw_cmd_clip(cmd: &DrawCmd, clip_offset: ClipOffset) -> DrawCmd {
         | DrawCmd::RingArc { clip, .. }
         | DrawCmd::GlassArc { clip, .. }
         | DrawCmd::ConcaveFillet { clip, .. }
+        | DrawCmd::StepArea { clip, .. }
         | DrawCmd::Polyline { clip, .. }
         | DrawCmd::GlyphRun { clip, .. }
         | DrawCmd::Image { clip, .. }

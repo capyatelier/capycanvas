@@ -991,7 +991,21 @@ impl CheckboxCatalog for CapyTheme {
         let m = &self.metrics;
         s.box_size = 16.0;
         s.box_radius = 4.0;
-        s.check_size = m.icon.sm;
+        s.check_size = m.icon.md;
+        if state.is_selected() {
+            s.box_border = Border::NONE;
+        } else {
+            let opacity = match (self.high_contrast, state.is_pressed(), state.is_hovered()) {
+                (true, true, _) | (true, _, true) => 0.60,
+                (true, _, _) => 0.50,
+                (_, true, _) => 0.25,
+                (_, _, true) => 0.20,
+                _ => 0.15,
+            };
+            let ink = self.palette.text.with_alpha(opacity * if state.is_disabled() { 0.5 } else { 1. });
+            s.box_fill = if state.is_pressed() { ink } else { Color::TRANSPARENT };
+            s.box_border = if state.is_pressed() { Border::NONE } else { Border::new(ink, 2.) };
+        }
         s.focus_ring = self.focus_ring(state);
         if class == CapyCheckbox::Compact {
             s.box_size = m.histogram_checkbox_size;

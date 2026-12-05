@@ -8333,10 +8333,13 @@ fn scopes_mount_native_logarithmic_clipping_and_status_controls() {
         let mut host = WorkspaceHost::new();
         host.set_accessibility_active(true);
         host.update_snapshot(Arc::new(snapshot), 0);
-        host.build_scene(vp, 1., Some(true), 0);
+        let built = host.build_scene(vp, 1., Some(true), 0);
         let tree = host.build_accessibility_tree();
         let find = |name: &str| tree.nodes.iter().find(|(_, n)| n.author_id().is_some_and(|id| id == format!("{prefix}-{name}"))).unwrap();
         let (log, node) = find("log");
+        let bounds = node.bounds().unwrap();
+        let box_rect = ctk_scene::Rect::new(bounds.x0 as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32 - 8., 16., 16.);
+        assert_eq!(find_quad_at(&built.scene, box_rect), Some(([0.; 4], 2.)), "{prefix} unchecked box");
         assert_eq!(node.role(), accesskit::Role::CheckBox);
         assert!(node.supports_action(accesskit::Action::Click) && node.toggled().is_some());
         let out = a11y_click(&mut host, *log, 1);
@@ -8349,6 +8352,13 @@ fn scopes_mount_native_logarithmic_clipping_and_status_controls() {
             assert!(a11y_click(&mut host, *id, 2).ui_actions().any(|a| matches!(a, UiAction::Histogram { action } if *action == expected)));
         }
         let (_, status) = find("status");
+        let bounds = status.bounds().unwrap();
+        assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::TextRun(run)
+            if run.text.as_ref() == "Exact" && {
+                let r = world_rect_of_cmd(&built.scene, run.rect, run.transform);
+                (r.y + r.height * 0.5 - ((bounds.y0 + bounds.y1) * 0.5) as f32).abs() < 0.5
+                    && r.height < (bounds.y1 - bounds.y0) as f32
+            })), "{prefix} status text must be centered in its footer");
         assert_eq!(status.label(), Some("Exact"));
         assert_eq!(status.role(), accesskit::Role::Label);
         assert!(!status.supports_action(accesskit::Action::Click));

@@ -517,6 +517,10 @@ pub enum DrawCmd {
         clip: Option<ClipId>,
         effect: EffectId,
     },
+    StepArea {
+        rect: Rect, heights: Arc<[f32]>, color: [f32; 4],
+        transform: TransformId, clip: Option<ClipId>, effect: EffectId,
+    },
     Polyline {
         vertices: Arc<[PolylineVertex]>,
         closed: bool,
@@ -570,6 +574,7 @@ impl DrawCmd {
             | Self::RingArc { transform, clip, effect, .. }
             | Self::GlassArc { transform, clip, effect, .. }
             | Self::ConcaveFillet { transform, clip, effect, .. }
+            | Self::StepArea { transform, clip, effect, .. }
             | Self::Polyline { transform, clip, effect, .. }
             | Self::GlyphRun { transform, clip, effect, .. }
             | Self::Image { transform, clip, effect, .. }
@@ -588,6 +593,7 @@ impl DrawCmd {
     pub fn world_bounds(&self, transforms: &TransformTree) -> Rect {
         let local = match self {
             Self::QuadSdf { rect, .. }
+            | Self::StepArea { rect, .. }
             | Self::GlassPanel { rect, .. }
             | Self::ConcaveFillet { rect, .. }
             | Self::Image { rect, .. }

@@ -406,6 +406,43 @@ struct CachedClip {
     safe_inner: Option<[f32; 4]>,
 }
 
+fn step_area_spans(plot: Rect, heights: &[f32], visible: PixelRect, mut emit: impl FnMut(Rect, f32)) {
+    if visible.is_empty() || plot.is_empty() || heights.is_empty() { return; }
+    let count = heights.len();
+    let bin_width = plot.width / count as f32;
+    let bottom = plot.max_y().min(visible.max_y() as f32);
+    let mut changes = Vec::new();
+    for x in visible.x..visible.max_x() {
+        let left = (x as f32).max(plot.x);
+        let right = (x as f32 + 1.).min(plot.max_x());
+        let first = (((left - plot.x) / bin_width).floor() as usize).min(count);
+        let end = (((right - plot.x) / bin_width).ceil() as usize).min(count);
+        changes.clear();
+        for (i, &height) in heights[first..end].iter().enumerate() {
+            if !height.is_finite() || height <= 0. { continue; }
+            let a = plot.x + (first + i) as f32 * bin_width;
+            let b = plot.x + (first + i + 1) as f32 * bin_width;
+            let width = right.min(b) - left.max(a);
+            let top = (plot.max_y() - height.clamp(0., 1.) * plot.height).max(visible.y as f32);
+            if width <= 0. || top >= bottom { continue; }
+            for (edge, delta) in [(top, width), (bottom, -width)] {
+                let y = edge.floor() as u32;
+                changes.push((y, delta * (1. - edge.fract())));
+                if edge.fract() > 0. { changes.push((y + 1, delta * edge.fract())); }
+            }
+        }
+        changes.sort_unstable_by_key(|&(y, _)| y);
+        let (mut y, mut coverage) = (0, 0.0_f32);
+        for &(next, change) in &changes {
+            if next > y && coverage > f32::EPSILON {
+                emit(Rect::new(x as f32, y as f32, 1., (next - y) as f32), coverage.min(1.));
+            }
+            coverage += change;
+            y = next;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ResolvedClip {
     Culled,
@@ -1843,6 +1880,26 @@ impl UiRenderer {
                         target_extent,
                         damage_cull,
                     );
+                }
+
+                DrawCmd::StepArea { rect, heights, color, transform, clip, effect } => {
+                    let bounds = tx.transforms.transform_rect(*transform, *rect).scale(scale);
+                    let clip = resolve_cached_clip(&self.resolved_clips, *clip, bounds);
+                    let alpha = color[3] * tx.effects.effective_opacity(*effect);
+                    if alpha <= 0. { continue; }
+                    let Some((clip_rect, _)) = clip.to_shader_clip() else { continue };
+                    let clipped = if clip_rect[2] < 0. { bounds } else { bounds.intersect(Rect::from_array(clip_rect).expand(1.)) };
+                    let pixels = clipped.to_pixel_rect(1., target_extent);
+                    let visible = damage_cull.map_or(pixels, |damage| pixels.intersect(damage));
+                    if visible.is_empty() || is_fully_occluded(
+                        [visible.x as f32, visible.y as f32, visible.max_x() as f32, visible.max_y() as f32],
+                        cmd_idx, &self.occluders,
+                    ) { continue; }
+                    step_area_spans(bounds, heights, visible, |span, coverage| {
+                        let fill = [color[0], color[1], color[2], alpha * coverage];
+                        self.emit_quad_cmd(cmd_idx, span, [0.; 4], 0., ShapeKind::Squircle, fill,
+                            [0.; 4], clip, target_extent, damage_cull);
+                    });
                 }
 
                 DrawCmd::ShadowSdf {
@@ -3500,6 +3557,42 @@ impl CompositorDriver {
             full_redraw: is_full,
             draw_calls,
             present_damage: recorded_present,
+        }
+    }
+}
+
+#[cfg(test)]
+mod step_area_tests {
+    use super::*;
+
+    #[test]
+    fn fractional_histogram_bins_cover_the_interior_once_and_preserve_a_subpixel_peak() {
+        for scale in [1., 1.25, 2.] {
+            let plot = Rect::new(3.25, 4.5, 231., 160.).scale(scale);
+            let size = [500, 350];
+            for heights in [vec![1.; 256], (0..256).map(|i| if i == 17 { 1. } else { 0. }).collect()] {
+                let mut pixels = vec![0.; size[0] as usize * size[1] as usize];
+                step_area_spans(plot, &heights, plot.to_pixel_rect(1., size), |span, coverage| {
+                    assert_eq!(span.x.fract(), 0.);
+                    assert_eq!(span.y.fract(), 0.);
+                    assert_eq!(span.height.fract(), 0.);
+                    for y in span.y as usize..span.max_y() as usize {
+                        let pixel = &mut pixels[y * size[0] as usize + span.x as usize];
+                        assert_eq!(*pixel, 0., "separate alpha blends cover the same device pixel");
+                        *pixel = coverage;
+                    }
+                });
+                if heights[0] == 1. {
+                    for y in plot.y.ceil() as usize..plot.max_y().floor() as usize {
+                        for x in plot.x.ceil() as usize..plot.max_x().floor() as usize {
+                            assert!((pixels[y * size[0] as usize + x] - 1.).abs() < 0.0001);
+                        }
+                    }
+                }
+                let actual = pixels.iter().map(|&a| f64::from(a)).sum::<f64>();
+                let expected = f64::from(plot.width * plot.height * heights.iter().sum::<f32>() / 256.);
+                assert!((actual - expected).abs() < 0.05, "{actual} vs {expected}, {scale}x");
+            }
         }
     }
 }
