@@ -2681,12 +2681,7 @@ impl OwnerRuntime {
         }
         let viewport = self.logical_viewport();
         let Ok(reply) = contact.apply(&mut self.session, viewport, self.scale.factor()) else { return };
-        self.pending_regions |= reply.change.regions;
-        self.needs_present |= reply.change.needs_present();
-        if (reply.change.regions & layer_ui::regions::CAMERA) != 0 {
-            self.navigation_input_ns = time.receipt_ns;
-            self.needs_present = true;
-        }
+        self.apply_pointer_reply(&reply, time.receipt_ns);
         if reply.cancel_paint
             && let Some(pos) = self.touch_points.remove(&id)
         {

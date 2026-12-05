@@ -1792,3 +1792,45 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
 
     headless.close();
 }
+
+#[test]
+fn reversing_a_touch_resize_restores_the_visible_dock_from_either_side() {
+    use ctk_headless::InputPhase;
+
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1920, 1080]).with_scale(2.)).unwrap();
+    let timeout = Duration::from_secs(10);
+    headless.wait_ready(timeout).unwrap();
+    let app = headless.app();
+    let geometry = || (app.query_owner().unwrap().work_area_logical[2], app.target_rect(TargetQuery::RightColumnEdge).unwrap()[0]);
+    for (inset, y) in [(-8., 118.), (14., 238.)] {
+        headless.wait_idle(timeout).unwrap();
+        let (width, edge) = geometry();
+        let x = edge + inset;
+        let send = |phase, x| {
+            headless.inject(HeadlessEvent::Touch { slot: 0, phase, position_logical: [x, y] });
+            headless.sync_shell();
+            headless.advance_frame();
+        };
+        send(InputPhase::Down, x);
+        for dx in [-18., -40., -72., -110.] { send(InputPhase::Move, x + dx); }
+        headless.advance_ms(300);
+        let mut held = geometry();
+        let moved = wait_until(Duration::from_secs(2), || {
+            headless.advance_frame();
+            held = geometry();
+            held.0 < width - 60. && held.1 < edge - 60.
+        });
+        for position in [x - 55., x - 25., edge + 3.] { send(InputPhase::Move, position); }
+        headless.advance_ms(250);
+        send(InputPhase::Up, edge + 3.);
+        headless.wait_idle(timeout).unwrap();
+        let mut released = geometry();
+        let restored = wait_until(Duration::from_secs(2), || {
+            headless.advance_frame();
+            released = geometry();
+            (released.0 - width).abs() <= 2. && (released.1 - edge).abs() <= 2.
+        });
+        assert!(restored, "released at inset {inset}: original {:?}, held {held:?}, released {released:?}", (width, edge));
+        assert!(moved, "held at inset {inset}: original {:?}, held {held:?}", (width, edge));
+    }
+}
