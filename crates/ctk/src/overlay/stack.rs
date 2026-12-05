@@ -1101,7 +1101,7 @@ impl<M, A> PopupStack<M, A> {
                     );
                     if popup.natural_size[1] > popup.logical_size[1] {
                         crate::Scrollbar { class, viewport: pane, content_height: popup.natural_size[1] as f32,
-                            offset_y: popup.scroll_y, state: crate::Interaction::NONE }.paint(ctx, theme);
+                            offset_y: popup.scroll_y, state: crate::Interaction::NONE }.paint(ctx, theme, crate::widget::ScrollbarPresentation::Always);
                     }
                 });
             }

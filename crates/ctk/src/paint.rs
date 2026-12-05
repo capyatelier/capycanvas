@@ -73,7 +73,6 @@ pub struct PaintCtx<'a, T = (), O = ()> {
     pub effect: EffectId,
     pub tone: SurfaceTone,
     pub interactive: bool,
-    pub show_scrollbars: bool,
     scroll: Option<ActiveScroll>,
     measurer: Option<&'a RefCell<CachedTextMeasurer>>,
     mounts: Option<&'a MountRegistry<O>>,
@@ -160,7 +159,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn from_builder(out: &'a mut SubtreeBuilder<T, O>) -> Self {
         Self {
             out, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
-            tone: SurfaceTone::Opaque, interactive: true, show_scrollbars: true,
+            tone: SurfaceTone::Opaque, interactive: true,
             scroll: None, measurer: None, mounts: None,
             transitions: None, now_ns: 0, last_control_key: None,
         }
@@ -194,7 +193,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn reborrow(&mut self) -> PaintCtx<'_, T, O> {
         PaintCtx {
             out: self.out, transform: self.transform, clip: self.clip, effect: self.effect,
-            tone: self.tone, interactive: self.interactive, show_scrollbars: self.show_scrollbars,
+            tone: self.tone, interactive: self.interactive,
             scroll: self.scroll, measurer: self.measurer, mounts: self.mounts,
             transitions: self.transitions, now_ns: self.now_ns, last_control_key: None,
         }
@@ -422,10 +421,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     ) -> Option<Rect> {
         let offset_y = guard.scope.offset_y;
         self.end_scroll(guard);
-        if !self.show_scrollbars || content_height <= viewport.height + 1.0 {
+        if content_height <= viewport.height + 1.0 {
             return None;
         }
-        Scrollbar { class, viewport, content_height, offset_y, state }.paint(self, theme)
+        Scrollbar { class, viewport, content_height, offset_y, state }.paint(self, theme, crate::widget::ScrollbarPresentation::Overlay)
             .map(|thumb| Rect::new(thumb.x, viewport.y, (viewport.max_x() - thumb.x).max(thumb.width), viewport.height))
     }
 

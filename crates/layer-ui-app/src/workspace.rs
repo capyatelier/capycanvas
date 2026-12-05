@@ -719,19 +719,22 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
             );
         }
     }
-    let pill_rect = inputs.read(|ctx| {
+    let status_area = inputs.read(|ctx| {
         let f = ctx.frame();
-        f.resolved.filter(|r| r.phone.is_none()).map(|r| layer_ui_kit::components::surface::canvas_view_info_rect(Some(r.status), f.viewport))
+        let layout = f.effective_layout?;
+        f.resolved.filter(|r| layout.canvas_info.visible && r.phone.is_none())
+            .map(|r| bounds_to_rect(r.work_area).union(bounds_to_rect(r.status)))
             .filter(|r| !r.is_empty())
     });
-    if let Some(pill_rect) = pill_rect {
+    if let Some(area) = status_area {
+        let (zoom, degrees) = inputs.read(|ctx| a11y::canvas::camera_readout_key(ctx.frame().snapshot));
+        let readout = a11y::canvas::format_camera_readout(zoom, degrees);
+        let theme = inputs.read(|ctx| ctx.frame().theme);
+        let pill_rect = layer_ui_kit::components::surface::canvas_view_info_rect(out, &theme, area, &readout);
         let hit = reg(&mut table, mount, WorkspacePart::CanvasViewInfo);
         let st = out.interaction_for_owned(
             &ComponentKey::Workspace, &hit, Some(a11y::CANVAS_VIEW_INFO_NODE_ID),
         );
-        let (zoom, degrees) = inputs.read(|ctx| a11y::canvas::camera_readout_key(ctx.frame().snapshot));
-        let readout = a11y::canvas::format_camera_readout(zoom, degrees);
-        let theme = inputs.read(|ctx| ctx.frame().theme);
         let effect = inputs.read(|ctx| ctx.frame().zen_effect);
         let pill_glass = if zen_mode || inputs.read(|ctx| ctx.frame().zen_fading) {
             GlassState::new(GlassMode::MovingOwnsBlur, false)
@@ -1527,6 +1530,34 @@ mod tests {
     }
 
     #[test]
+    fn workspace_preset_controls_camera_readout_paint_hit_and_accessibility() {
+        let mut session = make_session();
+        for dark in [false, true] {
+            let mut host = WorkspaceHost::new();
+            host.set_accessibility_active(true);
+            host.set_reduced_motion(true);
+            let mut previous = None;
+            for (index, preset) in [WorkspacePreset::Illustrator, WorkspacePreset::Painter, WorkspacePreset::Photographer].into_iter().enumerate() {
+                adopt_preset(&mut session, preset, preset.name());
+                let expected = session.state().workspace.layout.canvas_info.visible;
+                let next = snap(&mut session, previous.as_deref(), index as u64 + 1);
+                previous = Some(next.clone());
+                let tick = index as u64 * 1_000_000;
+                host.update_snapshot(next, tick);
+                let frame = host.build_scene([1440.0, 900.0], 1.0, Some(dark), tick);
+                let readout = frame.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::TextRun(run) if run.text.contains('%') && run.text.contains('°') => Some(run),
+                    _ => None,
+                });
+                let accessible = host.build_accessibility_tree().nodes.iter()
+                    .any(|(_, node)| node.author_id() == Some("canvas-view-info"));
+                assert_eq!((readout.is_some(), host.target_rect(TargetQuery::CanvasViewInfo).is_some(), accessible),
+                    (expected, expected, expected), "{preset:?} dark={dark}");
+            }
+        }
+    }
+
+    #[test]
     fn visible_status_pill_matches_canvas_view_info_a11y_rect_clicks_fit_and_stays_idle() {
         let vp = [1600.0, 1000.0];
         let mut session = make_session();
@@ -1548,7 +1579,7 @@ mod tests {
 
         assert!(built.scene.display_list.commands.iter().any(|c| matches!(
             c,
-            DrawCmd::TextRun(run) if run.tabular_nums && run.text.contains('%') && run.text.contains('°')
+            DrawCmd::TextRun(run) if run.font_weight == 700.0 && !run.tabular_nums && run.text.contains('%') && run.text.contains('°')
         )));
         let _ = host.pointer_hover(Some(pill_center), 5_000_000);
         assert_eq!(host.desired_cursor(), CursorIcon::Pointer);

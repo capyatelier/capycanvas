@@ -1940,12 +1940,12 @@ fn changing_only_type_metrics_rebuilds_the_mounted_camera_readout() {
     host.update_snapshot(snapshot, 0);
     let mut theme = layer_ui_kit::CapyTheme::default();
     let measure = |scene: &crate::BuiltScene| scene.scene.display_list.commands.iter().find_map(|cmd| match cmd {
-        ctk_scene::DrawCmd::TextRun(run) if run.text.contains("% · ") && run.tabular_nums => Some((run.font_size, run.rect.height)),
+        ctk_scene::DrawCmd::TextRun(run) if run.text.contains("% · ") && run.font_weight == 700.0 => Some((run.font_size, run.rect.height)),
         _ => None,
     }).expect("mounted camera readout");
     let old = measure(&host.build_scene_with_theme(viewport, 1., theme, 0));
-    theme.metrics.typography.body.size += 3.;
-    theme.metrics.typography.body.line_height += 4.;
+    theme.metrics.typography.header.size += 3.;
+    theme.metrics.typography.header.line_height += 4.;
     let new = measure(&host.build_scene_with_theme(viewport, 1., theme, 1));
     assert_eq!(new, (old.0 + 3., old.1 + 4.));
 }
@@ -5232,7 +5232,21 @@ fn mouse_drag_does_not_drag_scroll_layers_while_pen_and_scrollbar_do() {
     let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
     let mut host = WorkspaceHost::new();
     host.update_snapshot(snap, 0);
-    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let idle = host.build_scene(viewport, 1.0, Some(true), 0);
+
+    let mouse_bar = |host: &WorkspaceHost| host.latest_layout().hits
+        .iter()
+        .find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::Scrollbar { key, .. })) if key == crate::panel_ctx::scroll_keys::LAYERS => Some(*rect),
+            _ => None,
+        });
+    let band = mouse_bar(&host).expect("overflow exposes the scrollbar edge");
+    let thumb_visible = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().any(|cmd| {
+        let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return false };
+        let r = world_rect_of_cmd(&built.scene, *rect, *transform);
+        (r.max_x() - (band.max_x() - 2.0)).abs() < 0.01 && r.y >= band.y && r.width <= band.width && r.height > r.width * 2.0 && r.height < band.height
+    });
+    assert!(!thumb_visible(&idle));
 
     let row_rect = host
         .latest_layout().hits
@@ -5257,33 +5271,29 @@ fn mouse_drag_does_not_drag_scroll_layers_while_pen_and_scrollbar_do() {
     assert!(host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS) > 0.0);
 
     let _ = host.sync_scroll_offset(crate::panel_ctx::scroll_keys::LAYERS, 0.0);
-    let _ = host.build_scene(viewport, 1.0, Some(true), 520_000_000);
-    let bar_rect = host
-        .latest_layout().hits
-        .iter()
-        .find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
-            Some((_, PanelPart::Scrollbar { key, .. })) if key == crate::panel_ctx::scroll_keys::LAYERS => Some(*rect),
-            _ => None,
-        })
-        .expect("mouse scrollbar hit on layers list");
-    let bar_start = [bar_rect.x + bar_rect.width * 0.5, bar_rect.y + 8.0];
-    let sb_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bar_start, viewport, 21_000_000);
+    assert!(!thumb_visible(&host.build_scene(viewport, 1.0, Some(true), 520_000_000)));
+    let bar_start = [band.x + band.width * 0.5, band.y + 8.0];
+    assert!(host.pointer_hover(Some(bar_start), 521_000_000).needs_rebuild);
+    assert!(thumb_visible(&host.build_scene(viewport, 1.0, Some(true), 522_000_000)));
+    let sb_down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bar_start, viewport, 5_525_000_000);
     assert!(sb_down.consumed);
     let _ = host.pointer_event(
         ContactPhase::Move,
         PointerButton::Primary,
         [bar_start[0], bar_start[1] + 80.0],
         viewport,
-        22_000_000,
+        524_000_000,
     );
     let _ = host.pointer_event(
         ContactPhase::Up,
         PointerButton::Primary,
         [bar_start[0], bar_start[1] + 80.0],
         viewport,
-        23_000_000,
+        525_000_000,
     );
     assert!(host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS) > 0.0);
+    host.pointer_hover(None, 526_000_000);
+    assert!(!thumb_visible(&host.build_scene(viewport, 1.0, Some(true), 527_000_000)));
 }
 
 #[test]

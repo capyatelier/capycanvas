@@ -21,6 +21,9 @@ pub struct ScrollBinding {
     pub max_scroll_y: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollbarPresentation { Overlay, Always }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scrollbar<C> {
     pub class: C,
@@ -74,9 +77,13 @@ impl<C: Copy> Scrollbar<C> {
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
+        presentation: ScrollbarPresentation,
     ) -> Option<Rect> {
         let style = theme.scrollbar_style(self.class, ctx.tone, self.state);
         let thumb = self.thumb_rect(style.thickness, 2.0, 20.0)?;
+        if presentation == ScrollbarPresentation::Overlay && !self.state.intersects(Interaction::HOVER | Interaction::PRESSED | Interaction::FOCUS_VISIBLE) {
+            return Some(thumb);
+        }
         let r = Radii::uniform(style.thickness * 0.5);
         if style.track_fill.0[3] > 0.0 {
             let track = Rect::new(
@@ -123,7 +130,7 @@ mod tests {
             offset_y: 150.0,
             state: Interaction::HOVER,
         }
-        .paint(&mut ctx, &theme);
+        .paint(&mut ctx, &theme, ScrollbarPresentation::Overlay);
         assert!(thumb.is_some());
         assert_eq!(builder.list.commands.len(), 1);
     }

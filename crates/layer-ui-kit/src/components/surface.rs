@@ -162,28 +162,12 @@ pub fn declare_group_grip<T, O>(ctx: &mut PaintCtx<'_, T, O>, parent: NodeId, no
         loc.text(MessageId::DOCUMENTS_DELIVERY_MOVE_GROUP).as_ref(), rect));
 }
 
-pub fn canvas_view_info_rect(status: Option<layer_ui::Bounds>, viewport: [f32; 2]) -> Rect {
-    use crate::metrics::overlay as om;
-    let (w, h) = (om::CAMERA_BADGE_WIDTH, om::CAMERA_BADGE_HEIGHT);
-    if let Some(s) = status
-        && s.width >= om::CAMERA_BADGE_STATUS_MIN_WIDTH
-        && s.height >= om::CAMERA_BADGE_STATUS_MIN_HEIGHT
-    {
-        let (bw, bh) = (w.min(s.width), h.min(s.height));
-        return Rect::new(
-            (s.x + s.width - bw - om::CAMERA_BADGE_STATUS_INSET_X).max(s.x),
-            (s.y + s.height - bh - om::CAMERA_BADGE_STATUS_INSET_Y).max(s.y),
-            bw,
-            bh,
-        );
-    }
-    let i = om::CAMERA_BADGE_VIEWPORT_INSET;
-    Rect::new(
-        (viewport[0] - w - i).max(0.0),
-        (viewport[1] - h - i).max(0.0),
-        w.min(viewport[0]),
-        h.min(viewport[1]),
-    )
+pub fn canvas_view_info_rect<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, area: Rect, text: &str) -> Rect {
+    let measured = ctx.measure_text(text, theme.metrics.typography.header, None);
+    let inset = theme.metrics.spacing.sm.min(area.width * 0.5);
+    let width = (measured.width.ceil() + 2.0 * STATUS_PILL_PAD_X).min(area.width - inset * 2.0);
+    let height = (measured.height.ceil().max(24.0) + 2.0 * STATUS_PILL_PAD_Y).min(area.height);
+    Rect::new(area.max_x() - inset - width, area.max_y() - height, width, height)
 }
 
 const STATUS_PILL_CORNER_RADIUS: f32 = 12.0 * 0.54;
@@ -848,19 +832,10 @@ pub fn status_bubble_pill<T, O>(
         .glass(fill, glass.mode)
         .border(theme.high_contrast_border())
         .finish();
-    let lh = m.typography.body.line_height;
-    let pad_x = STATUS_PILL_PAD_X.min(rect.width * 0.25);
-    let pad_y = STATUS_PILL_PAD_Y.min(rect.height * 0.25);
-    let inner_h = (rect.height - pad_y * 2.0).max(lh);
-    let tr = Rect::new(
-        rect.x + pad_x,
-        rect.y + pad_y + (inner_h - lh) * 0.5,
-        (rect.width - pad_x * 2.0).max(8.0),
-        lh,
-    );
-    ctx.declare(tr)
-        .text(text, m.typography.body, c.text, TextAlign::Center)
-        .text_tabular_nums(true)
+    let font = m.typography.header;
+    let text_rect = Rect::new(rect.x, rect.y + (rect.height - font.line_height) * 0.5, rect.width, font.line_height);
+    ctx.declare(text_rect)
+        .text(text, font, c.text, TextAlign::Center)
         .max_lines(Some(1))
         .finish();
 }
@@ -1040,6 +1015,6 @@ mod tests {
             status_bubble_pill(ctx, &theme, Rect::new(10.0, 10.0, 110.0, 26.0), "100% · 0°", Interaction::HOVER, glass);
         });
         assert!(pill_cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { .. })));
-        assert!(pill_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.tabular_nums && run.text.as_ref() == "100% · 0°")));
+        assert!(pill_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.font_weight == 700.0 && !run.tabular_nums && run.text.as_ref() == "100% · 0°")));
     }
 }

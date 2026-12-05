@@ -389,7 +389,6 @@ impl<'a> PanelContentContext<'a> {
         let scope = guard.scope;
         let res = f(self, scope);
         if self.show_scrollbars && scope.max_scroll_y > 0.5 {
-            self.paint.show_scrollbars = true;
             let bar = PanelPart::Scrollbar {
                 key, track: viewport, content_height,
             };

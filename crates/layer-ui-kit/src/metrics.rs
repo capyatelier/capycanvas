@@ -137,13 +137,6 @@ pub mod navigator {
 }
 
 pub mod overlay {
-    pub const CAMERA_BADGE_WIDTH: f32 = 96.0;
-    pub const CAMERA_BADGE_HEIGHT: f32 = 24.0;
-    pub const CAMERA_BADGE_STATUS_MIN_WIDTH: f32 = 48.0;
-    pub const CAMERA_BADGE_STATUS_MIN_HEIGHT: f32 = 16.0;
-    pub const CAMERA_BADGE_STATUS_INSET_X: f32 = 4.0;
-    pub const CAMERA_BADGE_STATUS_INSET_Y: f32 = 2.0;
-    pub const CAMERA_BADGE_VIEWPORT_INSET: f32 = 8.0;
     pub const DIVIDER_TARGET_MIN_WIDTH: f32 = 6.0;
 }
 
