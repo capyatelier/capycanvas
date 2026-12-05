@@ -1526,12 +1526,12 @@ pub struct ToolControlItem<'a> {
 }
 
 impl ToolControlStyle {
-    pub fn selected(self, choice: ToolChoiceItem<'_>) -> Option<bool> {
-        matches!(self, Self::Segmented { .. } | Self::Grid { .. }).then(|| choice.selected())
-    }
-
-    pub fn toggled(self, choice: ToolChoiceItem<'_>) -> Option<bool> {
-        matches!(self, Self::Check { .. }).then(|| choice.selected())
+    pub fn indicator(self, choice: ToolChoiceItem<'_>) -> Option<ctk::ChoiceIndicator> {
+        match self {
+            Self::Segmented { .. } | Self::Grid { .. } => Some(ctk::ChoiceIndicator::Radio(choice.selected())),
+            Self::Check { .. } => Some(ctk::ChoiceIndicator::Check(choice.selected())),
+            _ => None,
+        }
     }
 }
 
@@ -1542,7 +1542,7 @@ pub fn paint_tool_controls<T, O>(
     use super::ElementKind;
     if matches!(style, ToolControlStyle::Segmented { .. }) { record(ElementKind::Segmented, rect, None); }
     let mut record_choice = |choice: ToolChoiceItem, rect, icon_rect, text_rect| {
-        let kind = if style.selected(choice).is_some() || style.toggled(choice).is_some() { ElementKind::Toggle } else { ElementKind::Button };
+        let kind = if style.indicator(choice).is_some() { ElementKind::Toggle } else { ElementKind::Button };
         record(kind, rect, Some(choice.label()));
         if let Some(r) = icon_rect { record(ElementKind::Icon, r, choice.icon()); }
         if let Some(r) = text_rect { record(ElementKind::TextRun, r, Some(choice.label())); }

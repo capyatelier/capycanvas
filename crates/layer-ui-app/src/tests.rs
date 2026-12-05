@@ -576,7 +576,7 @@ fn collapsed_rail_context_follows_the_column_panel_and_workspace() {
     let matches_menu = |host: &WorkspaceHost, model: layer_ui::ContextMenu| {
         let popup = host.active_menu_popup().expect("rail menu");
         assert!(matches!(&popup.kind, ctk::PopupKind::Menu { title, .. } if title == &model.title));
-        assert!(popup.items.iter().map(|i| (&i.label, i.selected, &i.action)).eq(
+        assert!(popup.items.iter().map(|i| (&i.label, i.selected.map(ctk::ChoiceIndicator::active), &i.action)).eq(
             model.sections.iter().flatten().map(|i| (&i.label, i.selected, &i.action))));
     };
     let icon = host.target_rect(TargetQuery::Collapsed(Panel::Layers)).unwrap();
@@ -7110,7 +7110,7 @@ fn all_menu_bar_headings_mount_the_live_labels_shortcuts_and_enabled_commands() 
         for (row, item) in menu.items.iter().zip(expected) {
             assert_eq!(row.label, item.label);
             assert_eq!(row.enabled, item.enabled && !item.is_heading(), "{}", item.label);
-            assert_eq!(row.selected, item.selected);
+            assert_eq!(row.selected.map(ctk::ChoiceIndicator::active), item.selected);
             assert_eq!(row.has_submenu, !item.sections.is_empty());
             let shortcut = item.bindings.first().map(|key| key.localized_label(Platform::Windows, h.session.localization()))
                 .or_else(|| (!item.hint.is_empty()).then(|| item.hint.clone()));
@@ -7992,7 +7992,7 @@ fn stale_published_popup_a11y_node_after_layer_switch_and_reopen_emits_zero_acti
         .nodes
         .iter()
         .find_map(|(id, node)| {
-            (node.role() == accesskit::Role::MenuItem && node.author_id() == Some("menu-multiply"))
+            (node.role() == accesskit::Role::MenuItemRadio && node.author_id() == Some("menu-multiply"))
                 .then_some(*id)
         })
         .expect("published Multiply menu item on layer 3");
@@ -8015,7 +8015,7 @@ fn stale_published_popup_a11y_node_after_layer_switch_and_reopen_emits_zero_acti
         .nodes
         .iter()
         .find_map(|(id, node)| {
-            (node.role() == accesskit::Role::MenuItem && node.author_id() == Some("menu-multiply"))
+            (node.role() == accesskit::Role::MenuItemRadio && node.author_id() == Some("menu-multiply"))
                 .then_some(*id)
         })
         .expect("published Multiply menu item on layer 1");
@@ -8172,7 +8172,7 @@ fn presented_layout_keeps_semantics_and_popup_anchor_on_the_prior_frame() {
     assert_ne!(next, blend, "both geometry reads must follow the presentation");
     assert_eq!(host.target_rect(TargetQuery::PopupMenu).unwrap(), host.active_menu_popup().unwrap().placed_rect(b_bounds));
     let popup = host.native_popup_a11y().expect("applied popup receipt");
-    let leaf = popup.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::MenuItem).unwrap().0;
+    let leaf = popup.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::MenuItemRadio).unwrap().0;
     host.close_menu_popup();
     assert!(host.build_frame_a11y(Some(&popup)).nodes.iter().any(|(id, _)| *id == leaf));
     assert!(!host.build_frame_a11y(None).nodes.iter().any(|(id, _)| *id == leaf));
@@ -8410,7 +8410,7 @@ fn a11y_popup_activation_pops_menu_focus_scope_with_and_without_opener() {
         .nodes
         .iter()
         .find_map(|(id, node)| {
-            (node.role() == Role::MenuItem && node.author_id() == Some("menu-multiply")).then_some(*id)
+            (node.role() == Role::MenuItemRadio && node.author_id() == Some("menu-multiply")).then_some(*id)
         })
         .expect("published Multiply menu item");
     let picked = host.apply_accessibility_action(
@@ -9056,7 +9056,7 @@ fn mounted_scope_dropdown_uses_the_label_list_and_opener_width() {
     assert!(body.width >= rect.width.ceil(), "popup width {} is below opener width {}", body.width, rect.width);
     assert!(labels.len() >= 2);
     assert_eq!(labels[1].y - labels[0].y, 36.);
-    assert_eq!(labels[0].x + surface.x - body.x, 19., "label factory leaves no check column");
+    assert!(labels[0].x + surface.x - body.x > 19., "active source indicator precedes the label");
     assert!(!scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { .. })));
 }
 
@@ -10148,4 +10148,101 @@ fn mounted_layer_drop_preview_only_paints_the_current_owner_receipt() {
     let invalid_change = session.dispatch(UiAction::LayerDropPreview { probe: invalid }).unwrap();
     assert_eq!(snapshot.publish_session(&mut session, invalid_change, 3).layer_drop_receipt.as_ref().unwrap().hint, None);
     host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, destination, viewport, 9);
+}
+#[test]
+fn mounted_tool_dropdown_paints_and_announces_only_the_selected_sample_size() {
+    let vp = [1440., 1800.];
+    for dark in [false, true] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 1800], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::Invoke { command: CommandId::Eyedropper }).unwrap();
+        p6_show_panel(&mut session, Panel::ToolSettings);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        for (step, next) in layer_ui::COLOR_SAMPLE_WIDTHS.into_iter().cycle().skip(1).take(layer_ui::COLOR_SAMPLE_WIDTHS.len()).enumerate() {
+            let current = session.state().color_picker.sample_width;
+            let t = step as u64 * 10 + 1;
+            host.update_snapshot(apply_host_measurements(&mut session, vp, 1., t), t);
+            host.build_scene(vp, 1., Some(dark), t);
+            let opener = host.latest_layout().hits.iter().find_map(|(_, hit)| match host.latest_layout().parts.panel(*hit) {
+                Some((Panel::ToolSettings, PanelPart::Menu { model, node, .. })) if model.sections.iter().flatten().any(|row| matches!(row.action, Some(UiAction::SetColorSampleSize { .. }))) => Some(node),
+                _ => None,
+            }).expect("mounted Sample size field");
+            assert!(a11y_click(&mut host, opener, t + 1).popup_changed);
+            let scene = host.popup_scene(ctk::PopupSlot::Menu, Some(dark), 1.).unwrap();
+            let tree = host.native_popup_a11y().unwrap();
+            let rows = &host.active_menu_popup().unwrap().items;
+            let label = |width| rows.iter().find(|row| row.action == Some(UiAction::SetColorSampleSize { width })).unwrap().label.as_str();
+            let (active, target) = (label(current), label(next));
+            let text = scene.text_runs_in_view().find(|(run, _)| run.text.as_ref() == active).unwrap().1;
+            let dots: Vec<_> = scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, fill, shape: ctk_scene::ShapeKind::Circle, transform, .. }
+                    if rect.width == rect.height && rect.width > 0. && rect.height < text.height && fill[3] > 0. =>
+                    Some(world_rect_of_cmd(&scene, *rect, *transform)),
+                _ => None,
+            }).collect();
+            assert_eq!(dots.len(), 1, "{current:?} must draw one radio dot (dark={dark})");
+            assert!(dots[0].max_x() < text.x && (dots[0].y + dots[0].height * 0.5 - text.y - text.height * 0.5).abs() <= 1.);
+            let mut activate = None;
+            let mut rows = 0;
+            for (id, node) in &tree.nodes {
+                let Some(checked) = node.toggled() else { continue };
+                rows += 1;
+                assert_eq!(node.role(), accesskit::Role::MenuItemRadio);
+                assert_eq!(checked, ctk::a11y::toggled(node.label() == Some(active)));
+                if node.label() == Some(target) { activate = Some(*id); }
+            }
+            assert_eq!(rows, layer_ui::COLOR_SAMPLE_WIDTHS.len());
+            let outcome = a11y_click(&mut host, activate.unwrap(), t + 2);
+            for action in outcome.into_ui_actions() { session.dispatch(action).unwrap(); }
+            assert_eq!(session.state().color_picker.sample_width, next);
+        }
+    }
+}
+
+#[test]
+fn mounted_g_pen_taper_segments_follow_all_four_modes_in_both_themes() {
+    use CommandId::{TaperAuto, TaperFixed, TaperOff, TaperProportional};
+    let modes = [TaperAuto, TaperOff, TaperFixed, TaperProportional];
+    let vp = [1440., 1800.];
+    for dark in [false, true] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 1800], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::Invoke { command: CommandId::Pen }).unwrap();
+        session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 }).unwrap();
+        p6_show_panel(&mut session, Panel::ToolSettings);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        for (step, current) in modes.into_iter().enumerate() {
+            let anchor = session.state().tool_extra.iter().find_map(|option| match option {
+                layer_ui::ToolOption::Choice { id: "taper", before, .. } => *before, _ => None,
+            }).unwrap();
+            if !session.state().tool_panel_settings().any(|setting| setting.id == anchor) {
+                use layer_ui::BrushSettingsAction::{Close, Open, ShowInToolPanel};
+                for action in [Open, ShowInToolPanel { setting: anchor.into() }, Close] {
+                    session.dispatch(UiAction::BrushSettings { action }).unwrap();
+                }
+            }
+            let t = (step as u64 + 1) * 100_000_000;
+            host.update_snapshot(apply_host_measurements(&mut session, vp, 1., step as u64 + 1), t);
+            let (frame, inventory) = host.build_scene_with_inventory(vp, 1., Some(dark), t);
+            let buttons = &inventory.panels["ToolSettings"].elements;
+            let tree = host.build_accessibility_tree();
+            let mut next = None;
+            for command in modes {
+                let active = current == command;
+                let label = session.command(command).label;
+                let b = buttons.iter().find(|e| e.kind == ElementKind::Toggle && e.text.as_deref() == Some(&label)).expect("mounted taper segment");
+                let [x, y, w, h] = b.rect;
+                let (node, button) = tree.nodes.iter().find(|(_, n)| n.label() == Some(&label) && n.bounds().is_some_and(|r| r.x0 <= f64::from(x + w / 2.) && r.x1 >= f64::from(x + w / 2.) && r.y0 <= f64::from(y + h / 2.) && r.y1 >= f64::from(y + h / 2.))).unwrap();
+                assert_eq!(button.role(), accesskit::Role::RadioButton);
+                assert_eq!(button.toggled(), Some(ctk::a11y::toggled(active)));
+                let ink = frame.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::QuadSdf { rect, fill, transform, .. } if world_rect_of_cmd(&frame.scene, *rect, *transform) == ctk_scene::Rect::new(x, y, w, h) => Some(fill[3]),
+                    _ => None,
+                });
+                assert_eq!(ink.is_some_and(|alpha| alpha > 0.), active, "{command:?} selected surface");
+                if command == modes[(step + 1) % modes.len()] { next = Some(*node); }
+            }
+            for action in a11y_click(&mut host, next.unwrap(), t + 1).into_ui_actions() { session.dispatch(action).unwrap(); }
+        }
+    }
 }

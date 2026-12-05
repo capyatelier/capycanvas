@@ -676,8 +676,8 @@ pub struct ContextMenuItem {
     pub page: Option<crate::MenuPageId>,
     pub icon: Option<std::sync::Arc<str>>,
     pub label: String,
-    /// None is an ordinary command; a value is a checked menu item.
     pub selected: Option<bool>,
+    pub exclusive: bool,
     pub action: Option<UiAction>,
     pub enabled: bool,
     pub hint: String,
@@ -687,11 +687,12 @@ pub struct ContextMenuItem {
 impl Serialize for ContextMenuItem {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut fields = serializer.serialize_struct("ContextMenuItem", 9 + usize::from(self.icon.is_some()) + usize::from(self.page.is_some()))?;
+        let mut fields = serializer.serialize_struct("ContextMenuItem", 9 + usize::from(self.exclusive) + usize::from(self.icon.is_some()) + usize::from(self.page.is_some()))?;
         if let Some(page) = &self.page { fields.serialize_field("page", page)?; }
         if let Some(icon) = &self.icon { fields.serialize_field("icon", icon)?; }
         fields.serialize_field("label", &self.label)?;
         fields.serialize_field("selected", &self.selected)?;
+        if self.exclusive { fields.serialize_field("exclusive", &true)?; }
         fields.serialize_field("action", &self.action)?;
         fields.serialize_field("enabled", &self.enabled)?;
         fields.serialize_field("hint", &self.hint)?;
@@ -717,12 +718,18 @@ impl ContextMenuItem {
             label: label.into(),
             icon: None,
             selected: None,
+            exclusive: false,
             action: Some(action),
             enabled: true,
             hint: String::new(),
             bindings: Vec::new(),
             sections: Vec::new(),
         }
+    }
+    pub fn radio(mut self, selected: bool) -> Self {
+        self.selected = Some(selected);
+        self.exclusive = true;
+        self
     }
     pub(crate) fn edit(label: impl Into<String>, action: CustomizationAction) -> Self {
         Self::command(label, UiAction::Customize { action })
@@ -740,6 +747,7 @@ impl ContextMenuItem {
             label: label.into(),
             icon: None,
             selected: None,
+            exclusive: false,
             action: None,
             enabled: !sections.is_empty(),
             hint: String::new(),
@@ -927,11 +935,9 @@ impl DockLayout {
                 if let Some(style) = t.control.options_style() {
                     let mut choices = Vec::new();
                     for (label, text) in [(localization.text(MessageId::WORKSPACE_TOOL_OPTIONS_TEXT).to_string(), true), (localization.text(MessageId::WORKSPACE_TOOL_OPTIONS_ICONS).to_string(), false)] {
-                        let mut item = entry(label, CustomizationAction::SetToolOptionsStyle {
+                        choices.push(entry(label, CustomizationAction::SetToolOptionsStyle {
                             panel, tile, style: crate::ToolOptionsStyle { text, ..style },
-                        });
-                        item.selected = Some(style.text == text);
-                        choices.push(item);
+                        }).radio(style.text == text));
                     }
                     let mut sliders = entry(localization.text(MessageId::WORKSPACE_SHOW_SLIDERS_MENU).to_string(), CustomizationAction::SetToolOptionsStyle {
                         panel, tile, style: crate::ToolOptionsStyle { sliders: !style.sliders, ..style },
@@ -1089,12 +1095,10 @@ impl DockLayout {
             ]
             .into_iter()
             .map(|style| {
-                let mut item = ContextMenuItem::edit(
+                ContextMenuItem::edit(
                     style.localized_label(localization).to_string(),
                     CustomizationAction::SetTileStyle { panel, style },
-                );
-                item.selected = Some(p.tile_style == style);
-                item
+                ).radio(p.tile_style == style)
             })
             .collect(),
             vec![
@@ -1125,12 +1129,10 @@ impl DockLayout {
         Ok(TabStyle::ALL
             .into_iter()
             .map(|style| {
-                let mut item = ContextMenuItem::edit(
+                ContextMenuItem::edit(
                     style.localized_label(localization).to_string(),
                     CustomizationAction::SetTabStyle { group, style },
-                );
-                item.selected = Some(selected == style);
-                item
+                ).radio(selected == style)
             })
             .collect())
     }

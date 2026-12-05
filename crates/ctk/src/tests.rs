@@ -1429,7 +1429,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
                 icon: None,
                 shortcut: Some("Ctrl+C".into()),
                 enabled: true,
-                selected: Some(true),
+                selected: Some(crate::ChoiceIndicator::Check(true)),
                 heading: false,
                 keep_open: false,
                 has_submenu: false,

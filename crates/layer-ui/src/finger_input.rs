@@ -44,10 +44,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn one_finger_drag_menu(&self) -> ContextMenu {
         let localization = self.localization();
         let items = FingerDrawing::ALL.iter().enumerate().map(|(index, mode)| {
-            let mut item = ContextMenuItem::command(mode.localized_label(localization).to_string(), UiAction::Preferences {
-                action: PreferenceAction::Edit { id: PreferenceId::FingerDrawing, value: PreferenceValue::Choice(index as u32) } });
-            item.selected = Some(*mode == self.state.settings.finger_drawing);
-            item
+            ContextMenuItem::command(mode.localized_label(localization).to_string(), UiAction::Preferences {
+                action: PreferenceAction::Edit { id: PreferenceId::FingerDrawing, value: PreferenceValue::Choice(index as u32) } }).radio(*mode == self.state.settings.finger_drawing)
         }).collect();
         let settings = ContextMenuItem::command(localization.text(MessageId::SETTINGS_MORE_TOUCH_SETTINGS).to_string(),
             UiAction::OpenSettings { page: SettingsPage::Touch });

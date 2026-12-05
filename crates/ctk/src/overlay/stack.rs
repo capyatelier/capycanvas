@@ -27,13 +27,20 @@ pub enum PopupKind<M> {
     Tooltip { text: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceIndicator { Check(bool), Radio(bool) }
+
+impl ChoiceIndicator {
+    pub fn active(self) -> bool { match self { Self::Check(active) | Self::Radio(active) => active } }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PopupItemSpec<A> {
     pub label: String,
     pub icon: Option<IconId>,
     pub shortcut: Option<String>,
     pub enabled: bool,
-    pub selected: Option<bool>,
+    pub selected: Option<ChoiceIndicator>,
     pub heading: bool,
     pub keep_open: bool,
     pub has_submenu: bool,
@@ -85,7 +92,7 @@ pub struct PopupItemLayout<A> {
     pub icon: Option<IconId>,
     pub shortcut: Option<String>,
     pub enabled: bool,
-    pub selected: Option<bool>,
+    pub selected: Option<ChoiceIndicator>,
     pub heading: bool,
     pub keep_open: bool,
     pub has_submenu: bool,
@@ -265,8 +272,8 @@ impl<M, A> PopupModel<M, A> {
         let section_gutters: Vec<(bool, bool)> = flat
             .iter()
             .map(|sec| {
-                if style.label_list { return (false, false); }
                 let has_check = sec.iter().any(|i| !i.heading && i.selected.is_some());
+                if style.label_list { return (has_check, false); }
                 let has_icon = sec.iter().any(|i| !i.heading && i.icon.is_some());
                 let dual = sec.iter().any(|i| !i.heading && i.selected.is_some() && i.icon.is_some());
                 (has_check || has_icon, dual)
@@ -309,7 +316,7 @@ impl<M, A> PopupModel<M, A> {
                     index: items.len(),
                     rect: Rect::new(style.pad_x, y, row_w, row_h),
                     label: item.label,
-                    icon: item.icon,
+                    icon: item.icon.filter(|_| !style.label_list),
                     shortcut: item.shortcut,
                     enabled: item.enabled && !item.heading,
                     selected: item.selected,
@@ -686,7 +693,7 @@ impl<M, A> PopupStack<M, A> {
         model.highlighted = model
             .items
             .iter()
-            .find(|i| i.is_interactive() && i.selected == Some(true))
+            .find(|i| i.is_interactive() && i.selected.is_some_and(crate::ChoiceIndicator::active))
             .map(|i| i.index);
         if let Some(index) = model.highlighted { model.reveal(index); }
         self.touch = None;
@@ -1305,7 +1312,12 @@ impl PopupA11yIds {
         let mut item_ids = Vec::with_capacity(popup.items.len());
         for item in &popup.items {
             let iid = self.item_node(popup.rows_id, item.index);
-            let role = if item.heading { Role::Heading } else { Role::MenuItem };
+            let role = match item.selected {
+                _ if item.heading => Role::Heading,
+                Some(ChoiceIndicator::Check(_)) => Role::MenuItemCheckBox,
+                Some(ChoiceIndicator::Radio(_)) => Role::MenuItemRadio,
+                None => Role::MenuItem,
+            };
             let mut node = Node::new(role);
             node.set_author_id(item_author_id(item));
             node.set_label(item.label.as_str());
@@ -1314,7 +1326,7 @@ impl PopupA11yIds {
                 set_click_enabled(&mut node, item.enabled);
                 node.add_action(Action::ScrollIntoView);
                 if let Some(sel) = item.selected {
-                    node.set_toggled(toggled(sel));
+                    node.set_toggled(toggled(sel.active()));
                 }
                 if item.has_submenu {
                     node.set_has_popup(HasPopup::Menu);
@@ -1538,7 +1550,7 @@ mod tests {
         assert!(popup_tree(&menus).is_none());
         let style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
         let mut choice = PopupItemSpec::command("Choice", Some(()));
-        choice.selected = Some(true);
+        choice.selected = Some(ChoiceIndicator::Radio(true));
         menus.open_menu((), "Menu".into(), vec![vec![choice]], Rect::ZERO, &style, 0);
         let menu = menus.top_menu().unwrap();
         ids.attach(&mut frame, &popup_tree(&menus).unwrap());
@@ -1625,7 +1637,7 @@ mod tests {
         heading.heading = true;
         let mut save = PopupItemSpec::command("Save", Some(2));
         save.shortcut = Some("Ctrl+S".into());
-        save.selected = Some(true);
+        save.selected = Some(ChoiceIndicator::Check(true));
 
         stack.open_menu(
             "file",
@@ -1697,7 +1709,7 @@ mod tests {
         assert!(heading.heading && !heading.is_interactive());
 
         let mut toggle = PopupItemSpec::command("Show Grid", Some(10));
-        toggle.selected = Some(true);
+        toggle.selected = Some(ChoiceIndicator::Check(true));
         toggle.keep_open = true;
         let sibling = PopupItemSpec::command("Show Rulers", Some(11));
 
@@ -1715,6 +1727,10 @@ mod tests {
             &menu_style,
             100,
         );
+        let ids = PopupA11yIds { root: NodeId(1), menu: NodeId(2), item_base: 300, tooltip: NodeId(4) };
+        let tree = ids.tree(&stack, ids.root, |row| row.label.clone()).unwrap();
+        let grid = &tree.nodes.iter().find(|(_, node)| node.label() == Some("Show Grid")).unwrap().1;
+        assert_eq!((grid.role(), grid.toggled()), (Role::MenuItemCheckBox, Some(toggled(true))));
         let menu = stack.surface_spec(crate::PopupSlot::Menu, 2., || 9).unwrap();
         let bounds = stack.menu_bounds().unwrap();
         let pane = stack.root_menu().unwrap().placed_rect(stack.viewport());

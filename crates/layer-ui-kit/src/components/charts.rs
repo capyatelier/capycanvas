@@ -492,7 +492,7 @@ pub fn paint_palette_choice<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyThem
             let dx = width / count as f32;
             let rect = Rect::new(preview.x + index as f32 * dx, preview.y, dx, preview.height);
             let mut spec = HdrSwatchTileSpec::tile(rect, Some(crate::theme::linear_srgb_from_rgb_color(color)),
-                display.0, display.1, false, false, Interaction::NONE);
+                display.0, display.1, false, false, state);
             spec.radii = Radii::uniform(0.);
             paint_swatch_fill(ctx, theme, &spec);
         }

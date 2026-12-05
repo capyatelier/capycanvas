@@ -1,4 +1,4 @@
-use ctk::PopupItemSpec;
+use ctk::{PopupItemSpec, ChoiceIndicator};
 use ctk_scene::IconId;
 use layer_ui::{ContextMenuItem, Localizer, Platform};
 
@@ -13,7 +13,8 @@ pub fn menu_sections<A>(
             .or_else(|| (!item.hint.is_empty()).then(|| item.hint.clone()));
         PopupItemSpec {
             label: item.label.clone(), icon: item.icon.as_deref().filter(|s| !s.is_empty()).map(IconId::intern),
-            shortcut, enabled: item.enabled, selected: item.selected, heading: false, keep_open: item.keep_open(),
+            shortcut, enabled: item.enabled, selected: item.selected.map(if item.exclusive { ChoiceIndicator::Radio } else { ChoiceIndicator::Check }),
+            heading: false, keep_open: item.keep_open(),
             has_submenu: !submenu.is_empty(), submenu, action: bind(item),
         }
     };

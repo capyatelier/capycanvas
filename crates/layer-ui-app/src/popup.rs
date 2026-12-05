@@ -127,7 +127,7 @@ mod tests {
             hint: "Ctrl+B".into(),
             icon: Some(std::sync::Arc::from("blur")),
             enabled: true,
-            selected: Some(true),
+            selected: Some(true), exclusive: false,
             action: Some(UiAction::Invoke { command: CommandId::Settings }),
             bindings: Vec::new(),
             sections: Vec::new(),
@@ -138,7 +138,7 @@ mod tests {
             hint: String::new(),
             icon: None,
             enabled: true,
-            selected: None,
+            selected: None, exclusive: false,
             action: None,
             bindings: Vec::new(),
             sections: Vec::new(),
@@ -149,7 +149,7 @@ mod tests {
             hint: String::new(),
             icon: None,
             enabled: true,
-            selected: Some(true),
+            selected: Some(true), exclusive: false,
             action: Some(UiAction::WorkspaceManager {
                 command: WorkspaceCommand::ShowInSwitcher { id: "painter".into(), visible: true },
             }),
@@ -162,7 +162,7 @@ mod tests {
             hint: String::new(),
             icon: None,
             enabled: true,
-            selected: None,
+            selected: None, exclusive: false,
             action: None,
             bindings: Vec::new(),
             sections: vec![vec![leaf]],
@@ -182,7 +182,7 @@ mod tests {
         let child = &converted[0][2].submenu[0][0];
         assert_eq!(child.label, "Gaussian Blur");
         assert_eq!(child.shortcut.as_deref(), Some("Ctrl+B"));
-        assert_eq!(child.selected, Some(true));
+        assert_eq!(child.selected, Some(ctk::ChoiceIndicator::Check(true)));
         assert_eq!(child.action, Some(UiAction::Invoke { command: CommandId::Settings }));
         assert!(child.icon.is_some());
     }

@@ -43,8 +43,7 @@ pub(crate) fn choice_action(choice: ToolChoiceItem<'_>) -> UiAction {
 pub(crate) fn tool_choice_menu<'a>(label: &str, items: impl Iterator<Item = ToolChoiceItem<'a>> + Clone) -> Option<layer_ui::ContextMenu> {
     if !items.clone().any(ToolChoiceItem::enabled) { return None; }
     Some(layer_ui::ContextMenu { title: label.to_owned(), sections: vec![items.map(|item| {
-        let mut choice = layer_ui::ContextMenuItem::command(item.label(), choice_action(item));
-        choice.selected = Some(item.selected());
+        let mut choice = layer_ui::ContextMenuItem::command(item.label(), choice_action(item)).radio(item.selected());
         choice.enabled = item.enabled();
         choice.icon = item.icon().map(Into::into);
         choice
@@ -567,12 +566,12 @@ mod tests {
                 if panel != Panel::ToolSettings { return None; }
                 let node = crate::panel_ctx::panel_button_base_node(panel, &PanelPartKey::Action(*key))?;
                 let a11y = tree.nodes.iter().find(|(n, _)| *n == node)?.1.clone();
-                a11y.state_description().is_some().then_some((*rect, node, action.clone()))
+                (a11y.toggled() == Some(ctk::a11y::toggled(true))).then_some((*rect, node, action.clone()))
             }).flatten()
         }).expect("mounted tool settings segmented choice");
         let a11y = &tree.nodes.iter().find(|(n, _)| *n == node).unwrap().1;
         assert_eq!(a11y.bounds(), Some(ctk::a11y::ak_rect(rect)));
-        assert!(a11y.is_selected().is_none() && a11y.toggled().is_none());
+        assert_eq!(a11y.role(), accesskit::Role::RadioButton);
         assert!(a11y.supports_action(accesskit::Action::Click) && a11y.supports_action(accesskit::Action::Focus));
         let at = host.apply_accessibility_action(accesskit::ActionRequest {
             action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,

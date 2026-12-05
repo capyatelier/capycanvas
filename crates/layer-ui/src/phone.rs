@@ -1043,10 +1043,8 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
         let workspace = self.managed_workspace.as_ref().filter(|workspace| !workspace.switcher.is_empty())?;
         let localization = self.localization();
         let choices = workspace.switcher.iter().map(|choice| {
-            let mut item = crate::ContextMenuItem::command(&choice.name,
-                crate::UiAction::WorkspaceManager { command: crate::WorkspaceCommand::Switch { id: choice.id.clone() } });
-            item.selected = Some(choice.id == workspace.id);
-            item
+            crate::ContextMenuItem::command(&choice.name,
+                crate::UiAction::WorkspaceManager { command: crate::WorkspaceCommand::Switch { id: choice.id.clone() } }).radio(choice.id == workspace.id)
         }).collect();
         let action = crate::UiAction::Phone { action: PhoneAction::MenuOpen { page: crate::MenuPageId::Workspaces } };
         let mut options = crate::ContextMenuItem::command(localization.text(crate::MessageId::WORKSPACE_SWITCHER_OPTIONS).to_string(), action.clone());

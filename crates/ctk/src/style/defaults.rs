@@ -379,7 +379,7 @@ impl MenuCatalog for DefaultTheme {
             shortcut_color: if state.is_disabled() { c.secondary_text.with_alpha(0.45) } else { c.secondary_text }, icon_color: c.secondary_text, submenu_color: c.secondary_text, check_color: c.accent,
             text: Self::regular_sized(t.typography.label.size, 15.0),
             shortcut_text: Self::regular_sized(t.typography.caption.size, 14.0),
-            icon_size: t.icon.chevron,
+            icon_size: t.icon.chevron, radio_diameter: t.spacing.xs,
             check_icon: t.icons.name(IconRole::Check),
             back_icon: t.icons.name(IconRole::SubmenuBack),
             submenu_icon: t.icons.name(IconRole::SubmenuArrow),

@@ -1272,6 +1272,7 @@ impl MenuCatalog for CapyTheme {
         s.shortcut_color = foreground.with_alpha(s.text_color.0[3] * 0.55);
         s.separator_color = c.border;
         s.icon_size = m.icon.md;
+        s.radio_diameter = m.spacing.sm;
         s.submenu_color = foreground.with_alpha(s.text_color.0[3] * 0.30);
         let mix = if state.is_disabled() { 0. } else if state.is_pressed() { 0.19 } else if state.is_hovered() { 0.10 } else { 0. };
         s.item_fill = foreground.with_alpha(foreground.0[3] * mix);

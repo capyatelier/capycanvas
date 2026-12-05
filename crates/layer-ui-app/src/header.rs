@@ -860,7 +860,7 @@ mod tests {
         assert!(host.active_menu_popup().is_some());
         snap.workspace_switcher_menu = Some(Arc::new(menu(false)));
         host.update_snapshot(Arc::new(snap), 3_000);
-        assert_eq!(host.active_menu_popup().unwrap().items[0].selected, Some(true));
+        assert_eq!(host.active_menu_popup().unwrap().items[0].selected, Some(ctk::ChoiceIndicator::Check(true)));
         let out = host.popup_pointer_click(point);
         assert!(out.ui_actions().any(|a| matches!(a, UiAction::WorkspaceManager {
             command: WorkspaceCommand::ShowInSwitcher { visible: false, .. }

@@ -61,7 +61,7 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
             let state = Interaction::NONE
                 .with(Interaction::HOVER, is_highlighted)
                 .with(Interaction::FOCUS_VISIBLE, is_highlighted && focus_visible && item.enabled)
-                .with(Interaction::SELECTED, item.selected == Some(true))
+                .with(Interaction::SELECTED, item.selected.is_some_and(crate::ChoiceIndicator::active))
                 .with(Interaction::DISABLED, !item.enabled && !item.heading);
             paint_menu_item(ctx, self.class, item, [ox, oy], state, theme);
         }
@@ -124,25 +124,23 @@ fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
     let shortcut_tint = style.shortcut_color;
     let gutter_y = item_rect.y + (item_rect.height - style.icon_size) * 0.5;
     let first_r = Rect::new(item_rect.x + style.item_pad_x, gutter_y, style.icon_size, style.icon_size);
-    let slots = if item.section_has_dual_gutter {
-        let second_r = Rect::new(first_r.max_x() + 6.0, gutter_y, style.icon_size, style.icon_size);
-        if item.selected == Some(true) {
-            ctx.declare(first_r).icon(style.check_icon, check_tint, None).finish();
+    let slots = u8::from(item.section_has_gutter) + u8::from(item.section_has_dual_gutter);
+    if item.section_has_gutter {
+        match item.selected {
+            Some(crate::ChoiceIndicator::Check(true)) => { ctx.declare(first_r).icon(style.check_icon, check_tint, None).finish(); }
+            Some(crate::ChoiceIndicator::Radio(true)) => {
+                let d = style.radio_diameter;
+                let inset = (style.icon_size - d) * 0.5;
+                ctx.declare(Rect::new(first_r.x + inset, first_r.y + inset, d, d))
+                    .shape(ctk_scene::ShapeKind::Circle).radius(d * 0.5).fill(check_tint).finish();
+            }
+            _ => {}
         }
         if let Some(icon) = item.icon {
-            ctx.declare(second_r).icon_id(icon, icon_tint, None).finish();
+            let dx = if item.section_has_dual_gutter { style.icon_size + 6. } else { 0. };
+            ctx.declare(first_r.translate(dx, 0.)).icon_id(icon, icon_tint, None).finish();
         }
-        2
-    } else if item.section_has_gutter {
-        if item.selected == Some(true) {
-            ctx.declare(first_r).icon(style.check_icon, check_tint, None).finish();
-        } else if let Some(icon) = item.icon {
-            ctx.declare(first_r).icon_id(icon, icon_tint, None).finish();
-        }
-        1
-    } else {
-        0
-    };
+    }
     let label_x = item_rect.x + style.label_offset(slots);
     let end = item_rect.max_x() - style.item_pad_x;
     let right_reserve = if item.has_submenu {
@@ -206,7 +204,7 @@ mod tests {
 
         let mut save = PopupItemSpec::command("Save", Some(1u32));
         save.shortcut = Some("Ctrl+S".into());
-        save.selected = Some(true);
+        save.selected = Some(crate::ChoiceIndicator::Check(true));
         let model = PopupModel::from_sections(
             1,
             "file",
@@ -237,7 +235,7 @@ mod tests {
 
         let heading = PopupItemSpec::heading("View");
         let mut checked = PopupItemSpec::command("Grid", Some(1u32));
-        checked.selected = Some(true);
+        checked.selected = Some(crate::ChoiceIndicator::Check(true));
         checked.icon = Some(IconId::from_static("view-grid"));
         let sibling = PopupItemSpec::command("Rulers", Some(2u32));
         let mut disabled = PopupItemSpec::command("Export", Some(3u32));

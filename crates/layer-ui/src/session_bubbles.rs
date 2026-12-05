@@ -1251,12 +1251,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             .palettes
             .iter()
             .map(|palette| {
-                let mut item = ContextMenuItem::command(
+                ContextMenuItem::command(
                     palette.name.clone(),
                     UiAction::Color { action: ColorAction::Library { action: ColorLibraryAction::SelectPalette { id: palette.id } } },
-                );
-                item.selected = Some(palette.id == library.active);
-                item
+                ).radio(palette.id == library.active)
             })
             .collect();
         rows.push(ContextMenuItem::edit(
@@ -1471,6 +1469,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let action = |action| UiAction::Bubble { action };
         let options = |label: MessageId, checked: bool, option: BubbleOption| {
             let mut item = ContextMenuItem::command(text(label), action(BubbleAction::Option { id, option }));
+            if matches!(option, BubbleOption::Size { .. } | BubbleOption::Full { .. }) { return item.radio(checked); }
             item.selected = Some(checked);
             item
         };

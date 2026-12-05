@@ -1448,7 +1448,7 @@ mod tests {
             icon: None,
             hint: "Default icon".into(),
             bindings: Vec::new(),
-            selected: Some(false),
+            selected: Some(false), exclusive: true,
             enabled: true,
             action: Some(action),
             sections: Vec::new(),
@@ -1461,13 +1461,18 @@ mod tests {
                 icon: None,
                 bindings: Vec::new(),
                 hint: String::new(),
-                selected: None,
+                selected: None, exclusive: false,
                 enabled: true,
                 action: None,
                 sections: vec![vec![item]],
             }]],
         }
         .with_shortcuts(&settings, Platform::Android);
+        let wire = serde_json::to_value(&menu).unwrap();
+        let submenu = &wire["sections"][0][0];
+        assert!(submenu["selected"].is_null() && submenu.get("exclusive").is_none());
+        let choice = &submenu["sections"][0][0];
+        assert_eq!((choice["selected"].as_bool(), choice["exclusive"].as_bool()), (Some(false), Some(true)));
         assert_eq!(
             menu.sections[0][0].sections[0][0].hint,
             "Default icon · Ctrl+Shift+I"

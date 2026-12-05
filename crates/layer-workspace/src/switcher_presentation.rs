@@ -40,13 +40,15 @@ impl WorkspaceView {
         };
         let submenu = ContextMenuItem {
             page: None,
-            label: visibility_label, icon: None, selected: None, action: None, enabled: true,
+            label: visibility_label, icon: None, selected: None, exclusive: false, action: None, enabled: true,
             hint: String::new(), bindings: Vec::new(), sections: vec![choices],
         };
         self.switcher_menu = ContextMenu {
             title: localization.text(MessageId::WORKSPACE_WORKSPACES).to_string(),
             sections: vec![self.switcher_display.iter().map(|row| {
-                command(row.title.clone(), WorkspaceCommand::Switch { id: row.id.clone() }, Some(row.current))
+                ContextMenuItem::command(row.title.clone(), UiAction::WorkspaceManager {
+                    command: WorkspaceCommand::Switch { id: row.id.clone() },
+                }).radio(row.current)
             }).collect(), vec![submenu], vec![manage]],
         };
         self.update_switcher_menu_availability();

@@ -1411,7 +1411,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn new_group_blend(&self) -> LayerBlend {
         if self.state.settings.pass_through_groups { LayerBlend::PassThrough } else { LayerBlend::Normal }
     }
-    /// The layer's blend modes in `LayerBlend::MENU` groups, as check items.
+    /// The layer's blend modes in `LayerBlend::MENU` groups, as radio items.
     /// Float documents offer only modes defined above 1, and only groups offer
     /// Pass Through, plus the current one.
     fn blend_sections(&self, handle: OccurrenceHandle, layer: &Occurrence) -> Vec<Vec<ContextMenuItem>> {
@@ -1426,12 +1426,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .iter()
                     .filter(|b| b.offered(layer.kind(), float) || **b == current)
                     .map(|b| ContextMenuItem {
-                        selected: Some(*b == current),
                         enabled,
                         ..ContextMenuItem::command(
                             super::effects::blend_label(*b, self.localization()).as_ref(),
                             UiAction::Layer { action: LayerAction::Blend { id: occurrence_token(handle), value: b.code() } },
-                        )
+                        ).radio(*b == current)
                     })
                     .collect()
             })

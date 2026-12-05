@@ -26,9 +26,7 @@ impl HistogramMenuKind {
                     Self::Channel if waveform => HistogramAction::WaveformChannel { index },
                     Self::Channel => HistogramAction::Channel { index },
                 };
-                let mut item = crate::ContextMenuItem::command(label.to_string(), crate::UiAction::Histogram { action });
-                item.selected = Some(i == selected as usize);
-                item
+                crate::ContextMenuItem::command(label.to_string(), crate::UiAction::Histogram { action }).radio(i == selected as usize)
             }).collect()]
         })
     }

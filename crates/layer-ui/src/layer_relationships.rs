@@ -43,7 +43,7 @@ impl LayerAttachmentControl {
     pub(super) fn menu_item(self) -> ContextMenuItem {
         ContextMenuItem {
             page: None,
-            icon: Some(self.icon.into()), label: self.label, selected: Some(self.checked),
+            icon: Some(self.icon.into()), label: self.label, selected: Some(self.checked), exclusive: false,
             enabled: self.action.is_some(), action: self.action.map(|action| UiAction::Layer { action }),
             hint: self.description, bindings: Vec::new(), sections: Vec::new(),
         }
@@ -77,7 +77,7 @@ pub(super) fn group_mode_menu(doc: &Document, id: OccurrenceHandle, l: &Localize
         page: None,
         icon: Some("layer-group-pass-through-symbolic".into()),
         label: l.text(MessageId::RESOURCES_BLEND_PASS_THROUGH).to_string(),
-        selected: Some(row.passes_through()), enabled: action.is_some(),
+        selected: Some(row.passes_through()), exclusive: false, enabled: action.is_some(),
         action: action.map(|action| UiAction::Layer { action }),
         hint: String::new(), bindings: Vec::new(), sections: Vec::new(),
     })

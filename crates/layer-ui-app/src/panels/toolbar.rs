@@ -511,7 +511,7 @@ mod tests {
             let expected = session.context_menu(layer_ui::ContextTarget::Tile { panel, tile: tile_id }).unwrap();
             let check_menu = |host: &WorkspaceHost| {
                 let menu = host.active_menu_popup().expect("slider context menu");
-                assert!(menu.items.iter().map(|i| (&i.label, i.selected, &i.action))
+                assert!(menu.items.iter().map(|i| (&i.label, i.selected.map(ctk::ChoiceIndicator::active), &i.action))
                     .eq(expected.sections.iter().flatten().map(|i| (&i.label, i.selected, &i.action))));
             };
             for position in [pos, [pos[0], track.y + track.height * 0.5]] {

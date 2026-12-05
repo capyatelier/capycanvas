@@ -649,9 +649,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             .map(|(variant, choice)| {
                 let mut item = ContextMenuItem::command(
                     choice.label.to_string(), choice.action,
-                );
+                ).radio(remembered == variant);
                 item.icon = Some(choice.icon.into());
-                item.selected = Some(remembered == variant);
                 item.enabled = choice.enabled;
                 if let Some(reason) = choice.disabled_reason {
                     item.hint = reason.to_string();

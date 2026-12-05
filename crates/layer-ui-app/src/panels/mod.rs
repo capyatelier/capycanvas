@@ -252,9 +252,7 @@ pub(crate) trait PanelModule: Send {
 pub(crate) use ctk::text_edit::activation_key;
 
 pub(crate) fn menu_choice(label: impl Into<String>, action: UiAction, selected: bool) -> layer_ui::ContextMenuItem {
-    let mut item = layer_ui::ContextMenuItem::command(label, action);
-    item.selected = Some(selected);
-    item
+    layer_ui::ContextMenuItem::command(label, action).radio(selected)
 }
 
 pub(crate) fn selected_choice_menu<V: PartialEq>(
@@ -284,8 +282,14 @@ pub(crate) fn paint_tool_controls<'a>(
     let painted = ctx.with_inventory(|paint, theme, record| paint_tool_controls(paint, theme, rect, style, &items, record));
     for (item, rect) in items.iter().zip(painted) {
         let choice = item.choice;
+        let indicator = style.indicator(choice);
+        let role = match indicator {
+            Some(ctk::ChoiceIndicator::Radio(_)) => accesskit::Role::RadioButton,
+            Some(ctk::ChoiceIndicator::Check(_)) => accesskit::Role::CheckBox,
+            None => accesskit::Role::Button,
+        };
         bind_panel_button(ctx, rect, item.key, tool_settings::choice_action(choice), choice.label(), PanelButtonOptions {
-            enabled: choice.enabled(), selected: style.selected(choice), toggled: style.toggled(choice), ..Default::default()
+            enabled: choice.enabled(), role, toggled: indicator.map(ctk::ChoiceIndicator::active), ..Default::default()
         });
     }
 }

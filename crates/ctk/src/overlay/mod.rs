@@ -16,7 +16,7 @@ pub use dialog::{
 };
 pub use menu::MenuPopup;
 pub use stack::{
-    MenuKeyOutcome, PopupA11yIds, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel,
+    MenuKeyOutcome, PopupA11yIds, PopupItemLayout, PopupItemSpec, ChoiceIndicator, PopupKind, PopupModel,
     PopoverSurface, PopupStack, TOOLTIP_DELAY_NS, TooltipPhase,
 };
 pub use toast::{ToastBanner, toast_banner_rect};

@@ -1270,7 +1270,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             });
         }
         let ToolOption::Choice { label, items, .. } = &item.option else { return None };
-        Some(ContextMenu { title: label.to_string(), sections: vec![choice_items(items, &wrap)] })
+        Some(ContextMenu { title: label.to_string(), sections: vec![choice_items(items, true, &wrap)] })
     }
 
     /// The More menu: items that did not fit, then the context's own menu.
@@ -1288,7 +1288,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 ..ContextMenuItem::command(state.label.as_ref(), wrap(UiAction::Invoke { command: state.id }))
             }],
             (ToolOption::Choice { label, items, .. } | ToolOption::Checklist { label, items, .. }, None) => {
-                vec![ContextMenuItem::submenu(label.as_ref(), vec![choice_items(items, &wrap)])]
+                vec![ContextMenuItem::submenu(label.as_ref(), vec![choice_items(items, matches!(item.option, ToolOption::Choice { .. }), &wrap)])]
             }
             (ToolOption::Gradient(_) | ToolOption::Numeric(_) | ToolOption::Range { .. }, None) => Vec::new(),
         });
@@ -1371,11 +1371,11 @@ fn menu_actions(sections: &[Vec<ContextMenuItem>]) -> Box<dyn Iterator<Item = &U
     Box::new(sections.iter().flatten().flat_map(|item| item.action.iter().chain(menu_actions(&item.sections))))
 }
 
-fn choice_items(items: &[ToolSetItem], wrap: &impl Fn(UiAction) -> UiAction) -> Vec<ContextMenuItem> {
+fn choice_items(items: &[ToolSetItem], exclusive: bool, wrap: &impl Fn(UiAction) -> UiAction) -> Vec<ContextMenuItem> {
     items
         .iter()
         .map(|i| ContextMenuItem {
-            selected: Some(i.selected),
+            selected: Some(i.selected), exclusive,
             enabled: i.enabled,
             ..ContextMenuItem::command(i.label.as_ref(), wrap(i.action.clone()))
         })

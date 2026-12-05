@@ -546,8 +546,7 @@ impl DrawingSelector {
     pub fn new(labels: &[DocumentTabLabel], current: u64, new: &crate::CommandState, localization: &Localizer) -> Self {
         let caption = |label: &DocumentTabLabel| format!("{}{}", if label.modified { "• " } else { "" }, label.title);
         let rows = labels.iter().map(|label| {
-            let mut row = crate::ContextMenuItem::command(caption(label), crate::UiAction::Phone { action: crate::PhoneAction::Drawing { id: label.id, close: false } });
-            row.selected = Some(label.id == current);
+            let mut row = crate::ContextMenuItem::command(caption(label), crate::UiAction::Phone { action: crate::PhoneAction::Drawing { id: label.id, close: false } }).radio(label.id == current);
             row.hint = crate::NativeCaption::CloseDrawing { title: label.title.clone() }.message(localization);
             row
         }).collect();

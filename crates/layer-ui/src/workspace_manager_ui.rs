@@ -63,13 +63,11 @@ impl ManagedWorkspace {
             .into_iter()
             .map(|choice| {
                 let selected = choice.id == self.id;
-                let mut item = command(
+                command(
                     &choice.name,
                     WorkspaceCommand::Switch { id: choice.id },
                     true,
-                );
-                item.selected = Some(selected);
-                item
+                ).radio(selected)
             })
             .collect();
         let mut menu = ContextMenuItem::submenu(
