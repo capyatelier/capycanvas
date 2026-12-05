@@ -186,17 +186,65 @@ fn format_matrix(name: &str, m: [[f64; 3]; 3]) -> String {
     )
 }
 
-fn color_prelude(format: wgpu::TextureFormat, color_space: SurfaceColorSpace) -> String {
+const BT2020_TO_SRGB: [[f64; 3]; 3] = [
+    [1.6604910021084355, -0.5876411387885495, -0.0728498633198849],
+    [-0.1245504745215907, 1.1328998971259603, -0.0083494226043695],
+    [-0.0181507633549053, -0.1005788980080074, 1.1187296613629128],
+];
+
+const PQ_DECODE_WGSL: &str = r#"
+fn pq_to_linear_2020(encoded: vec3<f32>) -> vec3<f32> {
+    let e = pow(max(encoded, vec3<f32>(0.0)), vec3<f32>(32.0 / 2523.0));
+    let l = max(e - 3424.0 / 4096.0, vec3<f32>(0.0)) / max(2413.0 / 128.0 - 2392.0 / 128.0 * e, vec3<f32>(0.000001));
+    return pow(l, vec3<f32>(16384.0 / 2610.0)) / 0.0203;
+}
+"#;
+
+pub(crate) fn resolve_pq_shader(format: wgpu::TextureFormat, output: crate::ChromeOutput) -> String {
+    use crate::{OutputPrimaries as P, OutputTransfer as T};
+    let primaries = match output.primaries {
+        P::Srgb => format_matrix("output_rgb", BT2020_TO_SRGB),
+        P::DisplayP3 => {
+            let matrix = SRGB_TO_DISPLAY_P3.map(|r| std::array::from_fn(|i|
+                r[0] * BT2020_TO_SRGB[0][i] + r[1] * BT2020_TO_SRGB[1][i] + r[2] * BT2020_TO_SRGB[2][i]));
+            format_matrix("output_rgb", matrix)
+        }
+        P::Bt2020 => "fn output_rgb(v: vec3<f32>) -> vec3<f32> { return v; }".into(),
+    };
+    let transfer = match output.transfer {
+        T::Srgb => "sdr_encode(v)",
+        T::Gamma22 => "pow(v, vec3<f32>(1.0 / 2.2))",
+        T::Gamma28 => "pow(v, vec3<f32>(1.0 / 2.8))",
+    };
+    format!("{TRANSFER_WGSL}\n{PQ_DECODE_WGSL}\n{primaries}\nfn output_encode(v: vec3<f32>) -> vec3<f32> {{ return {transfer}; }}\nconst SRGB_ATTACHMENT: bool = {};\n{RESOLVE_WGSL}", format.is_srgb())
+}
+
+const RESOLVE_WGSL: &str = r#"
+@group(0) @binding(0) var working: texture_2d<f32>;
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let corners = array(vec2(-1., -1.), vec2(3., -1.), vec2(-1., 3.));
+    return vec4(corners[i], 0., 1.);
+}
+@fragment fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let sample = textureLoad(working, vec2<i32>(p.xy), 0);
+    if sample.a <= 0.0 { return vec4<f32>(0.0); }
+    let linear = output_rgb(pq_to_linear_2020(sample.rgb / sample.a));
+    let premul = output_encode(clamp(linear, vec3<f32>(0.), vec3<f32>(1.))) * sample.a;
+    return vec4(select(premul, sdr_decode(premul), SRGB_ATTACHMENT), sample.a);
+}
+"#;
+
+fn output_prelude(format: wgpu::TextureFormat, color_space: SurfaceColorSpace) -> String {
     let output_linear = format.is_srgb()
         || matches!(color_space, SurfaceColorSpace::ExtendedLinearSrgb | SurfaceColorSpace::WindowsScrgb);
     let output_pq = color_space == SurfaceColorSpace::Bt2100Pq;
     let output_p3 = color_space == SurfaceColorSpace::DisplayP3;
     if !output_linear && !output_pq && !output_p3 {
-        return format!("{BASE_COLOR_WGSL}\n{SDR_PASSTHROUGH_WGSL}");
+        return format!("{BASE_COLOR_WGSL}\n{TRANSFER_WGSL}\n{SDR_PASSTHROUGH_WGSL}");
     }
     let white_scale = if color_space == SurfaceColorSpace::WindowsScrgb { 2.5375_f32 } else { 1.0_f32 };
     format!(
-        "{BASE_COLOR_WGSL}\n\
+        "{BASE_COLOR_WGSL}\n{TRANSFER_WGSL}\n\
 const OUTPUT_LINEAR: bool = {output_linear};\n\
 const OUTPUT_PQ: bool = {output_pq};\n\
 const OUTPUT_P3: bool = {output_p3};\n\
@@ -207,18 +255,39 @@ const OUTPUT_WHITE_SCALE: f32 = {white_scale:.6};\n\
     )
 }
 
+const DISPLAY_P3_TO_SRGB: [[f64; 3]; 3] = [
+    [1.2249401763, -0.2249401763, 0.0],
+    [-0.0420569547, 1.0420569547, 0.0],
+    [-0.0196375546, -0.0786360456, 1.0982736001],
+];
+
+fn color_prelude(format: wgpu::TextureFormat, color_space: SurfaceColorSpace) -> String {
+    format!("{}\n{}\n{}\n{PQ_DECODE_WGSL}\n{BACKDROP_COLOR_WGSL}",
+        output_prelude(format, color_space),
+        format_matrix("p3_to_srgb", DISPLAY_P3_TO_SRGB),
+        format_matrix("bt2020_to_srgb", BT2020_TO_SRGB))
+}
+
+const BACKDROP_COLOR_WGSL: &str = r#"
+fn backdrop_to_output(sample: vec4<f32>, flags: u32) -> vec3<f32> {
+    let rgb = sample.rgb / max(sample.a, 0.0001);
+    let source = flags >> 28u;
+    if source == 0u || source == 6u { return encode_ui_rgb(rgb); }
+    var linear = rgb;
+    switch source {
+        case 2u: { linear = p3_to_srgb(sdr_decode(rgb)); }
+        case 3u: { linear = p3_to_srgb(rgb); }
+        case 4u: { linear = rgb / 2.5375; }
+        case 5u: { linear = bt2020_to_srgb(pq_to_linear_2020(rgb)); }
+        default: {}
+    }
+    return linear_srgb_to_output(linear, 1.0).rgb;
+}
+"#;
+
 fn shared_prelude(color: &str) -> String { format!("{color}\n{COMMON_WGSL}") }
 
-const BASE_COLOR_WGSL: &str = r#"
-struct Globals {
-    viewport_and_blur: vec4<f32>,
-    reproj_linear: vec4<f32>,
-    reproj_offset: vec4<f32>,
-    window_clip: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> globals: Globals;
-
+const TRANSFER_WGSL: &str = r#"
 fn sdr_decode_c(v: f32) -> f32 {
     let m = abs(v);
     if m <= 0.04045 { return v / 12.92; }
@@ -239,6 +308,18 @@ fn sdr_decode(rgb: vec3<f32>) -> vec3<f32> {
 fn sdr_encode(rgb: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(sdr_encode_c(rgb.r), sdr_encode_c(rgb.g), sdr_encode_c(rgb.b));
 }
+
+"#;
+
+const BASE_COLOR_WGSL: &str = r#"
+struct Globals {
+    viewport_and_blur: vec4<f32>,
+    reproj_linear: vec4<f32>,
+    reproj_offset: vec4<f32>,
+    window_clip: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> globals: Globals;
 
 fn pixel_to_ndc(pixel: vec2<f32>) -> vec4<f32> {
     let uv = pixel * globals.viewport_and_blur.xy;
@@ -306,7 +387,7 @@ fn ui_to_output(rgba: vec4<f32>) -> vec4<f32> {
 
 fn linear_srgb_to_output(linear_rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
     let a = clamp(alpha, 0.0, 1.0);
-    if OUTPUT_PQ { return vec4<f32>(pq_encode(srgb_to_bt2020(max(linear_rgb, vec3<f32>(0.0)))) * a, a); }
+    if OUTPUT_PQ { return vec4<f32>(pq_encode(srgb_to_bt2020(linear_rgb)) * a, a); }
     var lin = linear_rgb;
     if OUTPUT_P3 { lin = srgb_to_p3(lin); }
     if OUTPUT_LINEAR { return vec4<f32>(lin * OUTPUT_WHITE_SCALE * a, a); }
@@ -522,7 +603,7 @@ fn vs_interior(@builtin(vertex_index) vertex: u32, @builtin(instance_index) inst
     let tint_out = ui_to_output(inst.tint);
     let sample_backdrop = inst.params.y > 0.5 && globals.reproj_offset.z > 0.5;
     let opacity_q = u32(round(clamp(inst.params.z, 0.0, 1.0) * 255.0)) & 0xffu;
-    let flags = select(0u, 1u, sample_backdrop) | (opacity_q << 8u);
+    let flags = select(0u, 1u, sample_backdrop) | (opacity_q << 8u) | (u32(globals.reproj_offset.w) << 28u);
     return GlassInteriorOut(
         pixel_to_ndc(pixel),
         uv,
@@ -537,7 +618,7 @@ fn fs_interior(in: GlassInteriorOut) -> @location(0) vec4<f32> {
     var body = tint_out;
     if (flags & 1u) != 0u {
         let blurred = textureSampleLevel(backdrop_tex, backdrop_sampler, in.backdrop_uv, 0.0);
-        let blur_rgb = blurred.rgb / max(blurred.a, 0.0001);
+        let blur_rgb = backdrop_to_output(blurred, flags);
         body = vec4<f32>(tint_out.rgb + blur_rgb * (1.0 - tint_out.a), 1.0);
     }
     let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
@@ -810,7 +891,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         | select(0u, 4u, inst.params.x > 0.0 && border_out.a > 0.0)
         | select(0u, 8u, inst.params.w > 0.5)
         | select(0u, 16u, has_concave)
-        | (opacity_q << 8u) | (border_q << 16u);
+        | (opacity_q << 8u) | (border_q << 16u) | (u32(globals.reproj_offset.w) << 28u);
     let shape_p = vec3<u32>(
         pack_half_u16(max(inst.bounds.zw, vec2<f32>(0.0)) * 0.5),
         pack2x16float(r_signed.xy),
@@ -847,7 +928,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var body = tint_out;
     if (flags & 1u) != 0u {
         let blurred = textureSampleLevel(backdrop_tex, backdrop_sampler, clamp(in.backdrop_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-        body = vec4<f32>(tint_out.rgb + (blurred.rgb / max(blurred.a, 0.0001)) * (1.0 - tint_out.a), 1.0);
+        body = vec4<f32>(tint_out.rgb + backdrop_to_output(blurred, flags) * (1.0 - tint_out.a), 1.0);
     }
     if (flags & 4u) != 0u {
         let border_w = f32((flags >> 16u) & 0xfffu) * 0.0625;
@@ -1303,7 +1384,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let opacity_q = u32(round(clamp(inst.params.z, 0.0, 1.0) * 255.0)) & 0xffu;
     let flags = select(0u, 1u, globals.reproj_offset.z > 0.5)
         | select(0u, 2u, inst.clip_rect.z >= 0.0)
-        | (opacity_q << 8u);
+        | (opacity_q << 8u) | (u32(globals.reproj_offset.w) << 28u);
     return VertexOut(
         pixel_to_ndc(pixel),
         pixel - inst.bounds.xy,
@@ -1327,7 +1408,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (flags & 1u) != 0u {
         let uv = clamp(in.backdrop_uv, vec2<f32>(0.0), vec2<f32>(1.0));
         let blurred = textureSampleLevel(backdrop_tex, backdrop_sampler, uv, 0.0);
-        let blur_rgb = blurred.rgb / max(blurred.a, 0.0001);
+        let blur_rgb = backdrop_to_output(blurred, flags);
         body = vec4<f32>(in.tint_out.rgb + blur_rgb * (1.0 - in.tint_out.a), 1.0);
     }
     let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
@@ -1496,6 +1577,7 @@ impl LazyPipeline {
 }
 
 pub(crate) struct UiPipelines {
+    pub(crate) space: SurfaceColorSpace,
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) shader_prelude: Arc<str>,
     pub(crate) saved_cache: Option<wgpu::PipelineCache>,
@@ -1695,6 +1777,7 @@ impl UiPipelines {
         let (shadow_mask, glass, glass_interior, glyph) = group_b;
 
         Self {
+            space: color_space,
             format,
             shader_prelude: Arc::from(prelude),
             saved_cache: cache.cloned(),

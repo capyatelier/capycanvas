@@ -10,6 +10,7 @@ pub const fn custom_cache_format(surface_format: wgpu::TextureFormat) -> wgpu::T
 }
 
 pub struct CustomRenderInfo<'a> {
+    pub(crate) space: crate::SurfaceColorSpace,
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) cache_format: wgpu::TextureFormat,
     pub(crate) globals_layout: &'a wgpu::BindGroupLayout,
@@ -265,16 +266,30 @@ fn create_custom_pipeline(
 }
 
 #[derive(Default)]
-pub struct CustomPipelineSlot {
+struct PreparedPipelines {
     direct: Arc<OnceLock<wgpu::RenderPipeline>>,
     bake: Option<Arc<OnceLock<wgpu::RenderPipeline>>>,
     prewarm_queued: bool,
 }
 
+#[derive(Default)]
+pub struct CustomPipelineSlot {
+    active: Option<(wgpu::TextureFormat, crate::SurfaceColorSpace)>,
+    retained: Vec<((wgpu::TextureFormat, crate::SurfaceColorSpace), PreparedPipelines)>,
+    slots: PreparedPipelines,
+}
+
 impl CustomPipelineSlot {
     fn sync_slots(&mut self, info: &CustomRenderInfo<'_>) {
-        if info.cache_format != info.format && self.bake.is_none() {
-            self.bake = Some(Arc::new(OnceLock::new()));
+        let target = (info.format, info.space);
+        if self.active != Some(target) {
+            let next = self.retained.iter().position(|(key, _)| *key == target)
+                .map(|index| self.retained.swap_remove(index).1).unwrap_or_default();
+            let old = std::mem::replace(&mut self.slots, next);
+            if let Some(key) = self.active.replace(target) { self.retained.push((key, old)); }
+        }
+        if info.cache_format != info.format && self.slots.bake.is_none() {
+            self.slots.bake = Some(Arc::new(OnceLock::new()));
         }
     }
 
@@ -291,10 +306,10 @@ impl CustomPipelineSlot {
         fs_entry: &'static str,
     ) {
         self.sync_slots(info);
-        if self.prewarm_queued || self.is_ready() {
+        if self.slots.prewarm_queued || self.is_ready() {
             return;
         }
-        self.prewarm_queued = true;
+        self.slots.prewarm_queued = true;
 
         #[cfg(target_arch = "wasm32")]
         {
@@ -312,8 +327,8 @@ impl CustomPipelineSlot {
             let format = info.format;
             let cache_format = info.cache_format;
             let body = wgsl_body();
-            let direct_weak = Arc::downgrade(&self.direct);
-            let bake_weak = self.bake.as_ref().map(Arc::downgrade);
+            let direct_weak = Arc::downgrade(&self.slots.direct);
+            let bake_weak = self.slots.bake.as_ref().map(Arc::downgrade);
 
             queue.push(move || {
                 let Some(direct_slot) = direct_weak.upgrade() else {
@@ -382,7 +397,7 @@ impl CustomPipelineSlot {
         fs_entry: &str,
     ) -> &wgpu::RenderPipeline {
         self.sync_slots(info);
-        let slot = self.bake.as_ref().unwrap_or(&self.direct);
+        let slot = self.slots.bake.as_ref().unwrap_or(&self.slots.direct);
         slot.get_or_init(|| {
             let body = wgsl_body();
             create_custom_pipeline(
@@ -410,7 +425,7 @@ impl CustomPipelineSlot {
         fs_entry: &str,
     ) -> &wgpu::RenderPipeline {
         self.sync_slots(info);
-        self.direct.get_or_init(|| {
+        self.slots.direct.get_or_init(|| {
             let body = wgsl_body();
             create_custom_pipeline(
                 device,
@@ -426,15 +441,15 @@ impl CustomPipelineSlot {
     }
 
     pub fn bake(&self) -> Option<&wgpu::RenderPipeline> {
-        self.bake.as_ref().unwrap_or(&self.direct).get()
+        self.slots.bake.as_ref().unwrap_or(&self.slots.direct).get()
     }
 
     pub fn direct(&self) -> Option<&wgpu::RenderPipeline> {
-        self.direct.get()
+        self.slots.direct.get()
     }
 
     pub fn is_ready(&self) -> bool {
-        self.direct.get().is_some() && self.bake.as_ref().is_none_or(|b| b.get().is_some())
+        self.slots.direct.get().is_some() && self.slots.bake.as_ref().is_none_or(|b| b.get().is_some())
     }
 }
 

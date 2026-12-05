@@ -45,6 +45,7 @@ pub trait WakeHost: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct PublishedBackdrop {
     pub texture: wgpu::Texture,
+    pub color_space: layer_render_wgpu::SdrSurfaceColor,
     pub reprojection: layer_core::Affine,
     pub extent: [u32; 2],
     pub revision: u64,
@@ -3497,11 +3498,12 @@ impl Worker {
             timing.mark(1);
         }
         self.renderer.submit_commands([commands]);
-        let published = self.presenter.cached_backdrop().map(|(texture, reprojection)| {
+        let published = self.presenter.cached_backdrop().map(|(texture, reprojection, color_space)| {
             self.backdrop_revision += 1;
             let size = texture.size();
             PublishedBackdrop {
                 texture: texture.clone(),
+                color_space,
                 reprojection,
                 extent: [size.width, size.height],
                 revision: self.backdrop_revision,

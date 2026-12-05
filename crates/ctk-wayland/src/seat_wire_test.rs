@@ -8,7 +8,8 @@ const VERSIONS: [u32; 3] = [6, 6, 9];
 struct SeatServer {
     socket: UnixStream,
     registry: u32,
-    globals: [u32; 3],
+    globals: [u32; 4],
+    color_version: Option<u32>,
     surface: u32,
     devices: [u32; 3],
     created: Vec<u32>,
@@ -18,7 +19,7 @@ struct SeatServer {
 impl SeatServer {
     fn new(socket: UnixStream) -> Self {
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        Self { socket, registry: 0, globals: [0; 3], surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
+        Self { socket, registry: 0, globals: [0; 4], color_version: None, surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
     }
 
     fn event(&mut self, object: u32, opcode: u16, args: &[u32]) {
@@ -30,18 +31,19 @@ impl SeatServer {
     }
 
     fn announce_globals(&mut self) {
-        for (index, name) in GLOBALS.iter().enumerate() {
+        let globals = GLOBALS.into_iter().zip(VERSIONS).chain(self.color_version.map(|v| ("wp_color_manager_v1", v)));
+        for (index, (name, version)) in globals.enumerate() {
             let mut bytes = name.as_bytes().to_vec();
             bytes.push(0);
             let mut args = vec![index as u32 + 1, bytes.len() as u32];
             bytes.resize(bytes.len().next_multiple_of(4), 0);
             args.extend(bytes.as_chunks::<4>().0.iter().copied().map(u32::from_ne_bytes));
-            args.push(VERSIONS[index]);
+            args.push(version);
             self.event(self.registry, wl_registry::EVT_GLOBAL_OPCODE, &args);
         }
     }
 
-    fn request(&mut self) -> Option<u32> {
+    fn request(&mut self) -> (u32, u16, Vec<u32>) {
         let mut header = [0; 8];
         self.socket.read_exact(&mut header).unwrap();
         let object = u32::from_ne_bytes(header[..4].try_into().unwrap());
@@ -59,11 +61,9 @@ impl SeatServer {
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE {
             let global = args[0] as usize - 1;
             self.globals[global] = *args.last().unwrap();
-            if GLOBALS[global] == "wl_seat" { self.capabilities(wl_seat::Capability::all().bits()); }
+            if GLOBALS.get(global) == Some(&"wl_seat") { self.capabilities(wl_seat::Capability::all().bits()); }
         } else if object == self.globals[0] && opcode == wl_compositor::REQ_CREATE_SURFACE_OPCODE && self.surface == 0 {
             self.surface = args[0];
-        } else if object == self.globals[1] && opcode == xdg_wm_base::REQ_PONG_OPCODE {
-            return Some(args[0]);
         } else if object == self.globals[2] {
             let i = match opcode {
                 wl_seat::REQ_GET_POINTER_OPCODE => 0,
@@ -80,7 +80,14 @@ impl SeatServer {
                 self.devices[i] = 0;
             }
         }
-        None
+        (object, opcode, args)
+    }
+
+    fn wait_request(&mut self, target: u32, request: u16) -> Vec<u32> {
+        loop {
+            let (object, opcode, args) = self.request();
+            if object == target && opcode == request { return args; }
+        }
     }
 
     fn capabilities(&mut self, mask: u32) {
@@ -89,7 +96,7 @@ impl SeatServer {
 
     fn roundtrip(&mut self, serial: u32) {
         self.event(self.globals[1], xdg_wm_base::EVT_PING_OPCODE, &[serial]);
-        while self.request() != Some(serial) {}
+        assert_eq!(self.wait_request(self.globals[1], xdg_wm_base::REQ_PONG_OPCODE), [serial]);
     }
 
     fn pointer_down(&mut self, serial: u32) {
@@ -113,6 +120,30 @@ impl ContentEventSink for Contacts {
     }
 }
 
+struct WireShell {
+    comp_rx: mpsc::Receiver<CompMsg>,
+    ui_rx: mpsc::Receiver<ShellUiMsg>,
+    ready_rx: mpsc::Receiver<Result<ShellReady<WaylandEmbeddedSurface>, String>>,
+    shell: JoinHandle<Result<(), String>>,
+}
+
+fn wire_shell(conn: Connection, sink: Arc<dyn ContentEventSink>) -> WireShell {
+    let (ui_tx, ui_rx) = mpsc::channel();
+    let (comp_tx, comp_rx) = mpsc::channel();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (bind_tx, bind_rx) = mpsc::channel();
+    bind_tx.send(sink).unwrap();
+    let shell = std::thread::spawn(move || run_shell(conn, ShellLaunchConfig {
+        app_id: "ctk.wire-test".into(), title: String::new(), initial_size: [600, 500], min_size: [200, 200],
+    }, Arc::new(RuntimeCore::default()), CompSender::new(comp_tx, Arc::new(EventFdLoopWaker::new().unwrap())),
+       ShellUiSender::from_channel(ui_tx), ready_tx, bind_rx));
+
+    WireShell { comp_rx, ui_rx, ready_rx, shell }
+}
+
+#[path = "color_wire_test.rs"]
+mod color_wire_test;
+
 #[test]
 fn readded_seat_capabilities_restore_native_input_after_cancelling_contacts() {
     let (client, server) = UnixStream::pair().unwrap();
@@ -120,15 +151,7 @@ fn readded_seat_capabilities_restore_native_input_after_cancelling_contacts() {
     let mut server = SeatServer::new(server);
     let (content_tx, content_rx) = mpsc::channel();
     let (time_tx, time_rx) = mpsc::channel();
-    let (ui_tx, ui_rx) = mpsc::channel();
-    let (comp_tx, _comp_rx) = mpsc::channel();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let (bind_tx, bind_rx) = mpsc::channel();
-    bind_tx.send(Arc::new(Contacts(content_tx, time_tx)) as Arc<dyn ContentEventSink>).unwrap();
-    let shell = std::thread::spawn(move || run_shell(conn, ShellLaunchConfig {
-        app_id: "ctk.seat-test".into(), title: String::new(), initial_size: [600, 500], min_size: [200, 200],
-    }, Arc::new(RuntimeCore::default()), CompSender::new(comp_tx, Arc::new(EventFdLoopWaker::new().unwrap())),
-       ShellUiSender::from_channel(ui_tx), ready_tx, bind_rx));
+    let WireShell { ui_rx, ready_rx, shell, .. } = wire_shell(conn, Arc::new(Contacts(content_tx, time_tx)));
 
     while server.devices.contains(&0) { server.request(); }
     let ready = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();

@@ -323,8 +323,18 @@ impl BackdropSource for PublishedBackdropSource {
     fn latest(&self) -> Option<BackdropFrame> {
         let guard = self.0.lock().ok()?;
         let backdrop = guard.as_ref()?;
+        use ctk_render::SurfaceColorSpace as Chrome;
+        use layer_render_wgpu::SdrSurfaceColor as Canvas;
         Some(BackdropFrame {
             texture: backdrop.texture.clone(),
+            color_space: match backdrop.color_space {
+                Canvas::Srgb => Chrome::Srgb,
+                Canvas::DisplayP3 => Chrome::DisplayP3,
+                Canvas::ExtendedLinearSrgb => Chrome::ExtendedLinearSrgb,
+                Canvas::ExtendedSrgb => Chrome::ExtendedSrgb,
+                Canvas::WindowsScrgb => Chrome::WindowsScrgb,
+                Canvas::Bt2100Pq => Chrome::Bt2100Pq,
+            },
             extent: backdrop.extent,
             reprojection: backdrop.reprojection.0,
         })

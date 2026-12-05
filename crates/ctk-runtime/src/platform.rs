@@ -5,6 +5,7 @@ use std::time::Instant;
 use accesskit::{ActionRequest, TreeUpdate};
 
 use crate::router::ContentEventSink;
+pub use ctk_render::ChromeWorkingSpace;
 use crate::state::{CompSender, PopupSlot, RuntimeCore, ShellCmd, ShellUiSender};
 
 pub trait RuntimeClock: Send + Sync + 'static {
@@ -40,7 +41,18 @@ pub trait PopupAck: Send + 'static {
     fn ack(&self, serial: u32, logical: [u32; 2]);
 }
 
+pub use ctk_render::{ChromeOutput, OutputPrimaries, OutputTransfer};
+
+pub type DescribeSurface = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+pub struct PreferredOutput {
+    pub encoding: ChromeOutput,
+    pub identity: u64,
+    pub describe: DescribeSurface,
+}
+
 pub trait CompositorPlatform: Send + 'static {
+    fn srgb_description(&self, _slot: Option<PopupSlot>) -> Option<DescribeSurface> { None }
     fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
         None
     }
@@ -101,6 +113,7 @@ pub type AccessibilityFactory = Box<
 #[derive(Clone)]
 pub struct BackdropFrame {
     pub texture: wgpu::Texture,
+    pub color_space: ctk_render::SurfaceColorSpace,
     pub extent: [u32; 2],
     pub reprojection: [f32; 6],
 }

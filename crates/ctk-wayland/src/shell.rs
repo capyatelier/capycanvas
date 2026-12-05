@@ -1516,6 +1516,7 @@ impl PopupAck for WaylandPopupAck {
 }
 
 struct WaylandCompositorPlatform {
+    colors: Arc<color_output::ColorOutputs>,
     conn: Connection,
     qh: QueueHandle<ShellState>,
     surface: WlSurface,
@@ -1554,6 +1555,11 @@ impl WaylandCompositorPlatform {
 }
 
 impl CompositorPlatform for WaylandCompositorPlatform {
+    fn srgb_description(&self, slot: Option<PopupSlot>) -> Option<ctk_runtime::platform::DescribeSurface> {
+        let surface = match slot { None => &self.surface, Some(PopupSlot::Menu) => &self.menu_surface, Some(PopupSlot::Tooltip) => &self.tooltip_surface };
+        self.colors.prepare(slot, surface, &self.conn, &self.qh)
+    }
+
     fn create_main_surface(
         &self,
         instance: &wgpu::Instance,
@@ -1700,7 +1706,13 @@ impl RuntimePlatform<WaylandEmbeddedSurface> for WaylandRuntimePlatform {
     }
 }
 
+#[path = "color_feedback.rs"]
+mod color_feedback;
+#[path = "color_output.rs"]
+mod color_output;
+
 struct ShellState {
+    color_feedback: color_feedback::ColorFeedback,
     exported_toplevel: Option<String>,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
@@ -2290,6 +2302,7 @@ fn run_shell(
             .collect()
     });
 
+    let _color_manager = globals.bind::<color_feedback::ColorManager, _, _>(&qh, 1..=3, ()).ok();
     let mut event_queue = event_queue;
     let surface = wl_compositor.create_surface(&qh, ());
     let menu_surface = wl_compositor.create_surface(&qh, PopupSlot::Menu);
@@ -2339,7 +2352,9 @@ fn run_shell(
     let display_ptr = conn.backend().display_ptr() as usize;
     let surface_ptr = surface.id().as_ptr() as usize;
 
+    let colors = Arc::new(color_output::ColorOutputs::default());
     let compositor = Box::new(WaylandCompositorPlatform {
+        colors: colors.clone(),
         conn: conn.clone(),
         qh: qh.clone(),
         surface: surface.clone(),
@@ -2355,6 +2370,7 @@ fn run_shell(
     let router = InputRouter::new(shared.clone(), comp_tx.clone(), ui_tx.clone());
     let initial_size = config.initial_size;
     let mut state = ShellState {
+        color_feedback: color_feedback::ColorFeedback::new(colors),
         exported_toplevel: None,
         shared,
         comp_tx,

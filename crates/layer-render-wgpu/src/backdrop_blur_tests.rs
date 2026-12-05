@@ -120,6 +120,28 @@ fn color_bubble_glass_covers_the_bump_and_fades_uniformly() {
 }
 
 #[test]
+fn cached_blur_carries_its_presenter_encoding_across_equal_format_outputs() {
+    let size = [64, 64];
+    let raster = document(size);
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let (target, view_target) = crate::create_target(raster.device(), size, format, "backdrop color state");
+    for color in [crate::SdrSurfaceColor::DisplayP3, crate::SdrSurfaceColor::WindowsScrgb, crate::SdrSurfaceColor::Bt2100Pq] {
+        let mut presenter = ViewportPresenter::for_surface(&raster, format, color).unwrap();
+        presenter.set_backdrop(&raster, &[region([4., 4., 48., 48.], [4.; 4])], Default::default(), false);
+        pollster::block_on(presenter.prepare(&raster)).unwrap();
+        let surround = [0.2, 0.4, 0.7, 1.];
+        presenter.present(&raster, &view_target, view(size, 256.), surround).unwrap();
+        let (cached, _, published_color) = presenter.cached_backdrop().expect("rendered blur cache");
+        assert_eq!((cached.format(), published_color), (target.format(), color));
+        let expected = published_color.clear_color(cached.format(), surround).unwrap();
+        let glass = crate::test_support::float_pixels(&raster, &target)[32 * 64 + 32];
+        for (value, reference) in glass.into_iter().zip([expected.r, expected.g, expected.b, expected.a]) {
+            assert!((f64::from(value) - reference).abs() < 0.002, "{color:?}: sampled glass {glass:?}, expected {expected:?}");
+        }
+    }
+}
+
+#[test]
 fn cached_blur_is_reused_until_a_long_move() {
     let size = [512, 256];
     let r = document(size);

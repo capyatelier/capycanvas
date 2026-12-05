@@ -304,6 +304,21 @@ fn squircle_sdf_cpu(p: [f32; 2], bounds: [f32; 4], radii: [f32; 4]) -> f32 {
 }
 
 #[test]
+fn sampled_backdrop_preserves_primaries_and_decodes_the_transfer_once() {
+    use crate::BackdropSampleSpace as Sample;
+    use SurfaceColorSpace as Color;
+    use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba16Float};
+    for (format, color, expected) in [
+        (Bgra8Unorm, Color::Srgb, Sample::Srgb), (Bgra8UnormSrgb, Color::Srgb, Sample::LinearSrgb),
+        (Bgra8Unorm, Color::DisplayP3, Sample::DisplayP3), (Bgra8UnormSrgb, Color::DisplayP3, Sample::LinearDisplayP3),
+        (Rgba16Float, Color::ExtendedLinearSrgb, Sample::LinearSrgb), (Rgba16Float, Color::ExtendedSrgb, Sample::ExtendedSrgb),
+        (Rgba16Float, Color::WindowsScrgb, Sample::WindowsScrgb), (Rgba16Float, Color::Bt2100Pq, Sample::Bt2100Pq),
+    ] {
+        assert_eq!(Sample::for_view(color, format), expected, "{color:?} in {format:?}");
+    }
+}
+
+#[test]
 fn incremental_damage_matches_full_redraw() {
     let (device, queue) = headless_device();
     let extent = [960, 640];
@@ -311,7 +326,7 @@ fn incremental_damage_matches_full_redraw() {
     let scale = 1.0;
 
     let (_backdrop_tex, backdrop_view, blur_size) = create_backdrop(&device, &queue, extent);
-    let backdrop = BackdropBinding::new(&backdrop_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION);
+    let backdrop = BackdropBinding::new(&backdrop_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
 
     let (inc_tex, inc_view) = create_target(&device, extent);
     let (full_tex, full_view) = create_target(&device, extent);
@@ -1104,7 +1119,7 @@ fn option_a_moving_glass_matches_still_glass_with_zero_trailing_or_seams() {
     let extent = [640u32, 480u32];
     let viewport = [extent[0] as f32, extent[1] as f32];
     let (_backdrop_tex, backdrop_view, blur_size) = create_backdrop(&device, &queue, extent);
-    let backdrop = BackdropBinding::new(&backdrop_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION);
+    let backdrop = BackdropBinding::new(&backdrop_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
 
     let (moving_tex, moving_view) = create_target(&device, extent);
     let (still_tex, still_view) = create_target(&device, extent);
@@ -1747,6 +1762,18 @@ fn custom_render_node_caches_layer_and_supports_direct_draw() {
         assert_eq!(prof.alloc_count, 0, "custom cache allocated on step {step}");
     }
     assert_eq!(driver.renderer.estimated_gpu_bytes(), bytes_after_two);
+
+    for space in [crate::ChromeWorkingSpace::Rec2100Pq, crate::ChromeWorkingSpace::Srgb] {
+        driver.composition.set_working_space(space);
+        let tx = make_scene(14, [0.25, 0.50, 0.75], [0.25, 0.50, 0.75]);
+        driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+        let pixels = readback_rgba8(&device, &queue, &tex, extent);
+        for (x, y) in [(96, 96), (216, 216)] {
+            let got = px_at(&pixels, extent[0], x, y);
+            assert!(got.iter().zip([64, 128, 191, 255]).all(|(v, w)| v.abs_diff(w) <= 2), "{space:?} at {x},{y}: {got:?}");
+        }
+    }
+
 }
 
 #[test]
@@ -2211,11 +2238,84 @@ fn px_at(buf: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 }
 
 #[test]
+fn monitor_blending_changes_one_full_frame_then_preserves_damage_and_popup_alpha() {
+    use crate::ChromeWorkingSpace::{Rec2100Pq, Srgb};
+    let (device, queue) = headless_device();
+    let extent = [96, 32];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let scene = |left: f32| {
+        let mut list = DisplayList::new(Size::new(96., 32.), 1.);
+        for (x, w, fill) in [
+            (0., 64., [1.; 4]),
+            (0., 32., [0., 0., 0., left]),
+            (32., 32., [0., 0., 0., 0.25]),
+            (64., 32., [0.8, 0.4, 0.2, 0.5]),
+        ] {
+            list.push(DrawCmd::QuadSdf { rect: Rect::new(x, 0., w, 32.), radii: Radii::uniform(0.),
+                shape: ShapeKind::Squircle, fill, border_color: [0.; 4], border_width: 0.,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT });
+        }
+        let mut tx = empty_tx(list, ClipTree::new());
+        tx.full_redraw = false;
+        tx.dirty_rects.push(Rect::new(0., 0., 16., 16.));
+        tx
+    };
+    let mut check = |space, output, tx: &SceneTransaction, age, full, expected: [[u8; 4]; 3]| {
+        driver.composition.set_working_space(space);
+        driver.composition.set_output(output);
+        let profile = driver.render(&device, &queue, &view, extent, age, None, Some(tx));
+        assert_eq!(profile.full_redraw, full);
+        let pixels = readback_rgba8(&device, &queue, &tex, extent);
+        for (x, want) in [8, 48, 80].into_iter().zip(expected) {
+            let got = px_at(&pixels, extent[0], x, 8);
+            assert!(got.iter().zip(want).all(|(v, w)| v.abs_diff(w) <= 2), "{space:?} at {x}: {got:?}, expected {want:?}");
+        }
+    };
+    let transparent = [102, 51, 26, 128];
+    check(Srgb, Default::default(), &scene(0.5), 0, true, [[128, 128, 128, 255], [191, 191, 191, 255], transparent]);
+    check(Rec2100Pq, Default::default(), &scene(0.5), 1, true, [[59, 59, 59, 255], [133, 133, 133, 255], transparent]);
+    check(Rec2100Pq, Default::default(), &scene(0.75), 1, false, [[14, 14, 14, 255], [133, 133, 133, 255], transparent]);
+    check(Srgb, Default::default(), &scene(0.5), 1, true, [[128, 128, 128, 255], [191, 191, 191, 255], transparent]);
+    let gamma22 = crate::ChromeOutput { primaries: crate::OutputPrimaries::Srgb, transfer: crate::OutputTransfer::Gamma22 };
+    check(Rec2100Pq, gamma22, &scene(0.5), 1, true, [[61, 61, 61, 255], [132, 132, 132, 255], [101, 51, 27, 128]]);
+    check(Rec2100Pq, gamma22, &scene(0.75), 1, false, [[22, 22, 22, 255], [132, 132, 132, 255], [101, 51, 27, 128]]);
+    let p3 = crate::ChromeOutput { primaries: crate::OutputPrimaries::DisplayP3, transfer: crate::OutputTransfer::Gamma28 };
+    check(Rec2100Pq, p3, &scene(0.5), 1, true, [[83, 83, 83, 255], [152, 152, 152, 255], [101, 65, 44, 128]]);
+
+}
+
+#[test]
+fn glass_composes_real_p3_samples_in_each_surface_working_space() {
+    let (device, queue) = headless_device();
+    let extent = [64, 64];
+    let (texture, view) = create_target(&device, extent);
+    let (blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
+    queue.write_texture(blur.as_image_copy(), &[200, 150, 50, 255], wgpu::TexelCopyBufferLayout::default(), blur.size());
+    let backdrop = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::DisplayP3);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let mut list = DisplayList::new(Size::new(64., 64.), 1.);
+    list.push(DrawCmd::GlassPanel { rect: Rect::new(0., 0., 64., 64.), radii: Radii::uniform(8.),
+        shape: ShapeKind::Squircle, tint: [0.; 4], border_color: [0.; 4], border_width: 0.,
+        mode: GlassMode::MovingOwnsBlur, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT });
+    let tx = empty_tx(list, ClipTree::new());
+    for space in [crate::ChromeWorkingSpace::Srgb, crate::ChromeWorkingSpace::Rec2100Pq] {
+        driver.composition.set_working_space(space);
+        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&tx));
+        let got = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
+        assert!(got.iter().zip([209, 147, 0, 255]).all(|(v, w)| v.abs_diff(w) <= 2), "{space:?}: {got:?}");
+    }
+}
+
+
+#[test]
 fn glass_shape_circle_differs_from_squircle_with_backdrop() {
     let (device, queue) = headless_device();
     let extent = [128u32, 128];
     let (_bd_tex, bd_view, blur_size) = create_backdrop(&device, &queue, extent);
-    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION);
+    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
 
     let render_shape = |shape: ShapeKind, mode: GlassMode| -> Vec<u8> {
         let (tex, view) = create_target(&device, extent);
@@ -2943,7 +3043,7 @@ fn glass_panel_negative_radii_renders_concave_corners() {
     let (device, queue) = headless_device();
     let extent = [160u32, 128];
     let (_bd_tex, bd_view, blur_size) = create_backdrop(&device, &queue, extent);
-    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION);
+    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
 
     let render_panel = |mode: GlassMode, with_underlay: bool| -> Vec<u8> {
         let (tex, view) = create_target(&device, extent);
@@ -3040,7 +3140,7 @@ fn glass_arc_renders_backdrop_in_sweep_and_fallback_stroke() {
     let (device, queue) = headless_device();
     let extent = [192u32, 128];
     let (_bd_tex, bd_view, blur_size) = create_backdrop(&device, &queue, extent);
-    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION);
+    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
 
     let render_arc = |mode: GlassMode, tint: [f32; 4]| -> Vec<u8> {
         let (tex, view) = create_target(&device, extent);

@@ -75,9 +75,37 @@ pub struct PassTarget<'a> {
     pub is_full: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BackdropSampleSpace {
+    Srgb = 0,
+    LinearSrgb = 1,
+    DisplayP3 = 2,
+    LinearDisplayP3 = 3,
+    WindowsScrgb = 4,
+    Bt2100Pq = 5,
+    ExtendedSrgb = 6,
+}
+
+impl BackdropSampleSpace {
+    pub fn for_view(color: SurfaceColorSpace, format: wgpu::TextureFormat) -> Self {
+        match color {
+            SurfaceColorSpace::Srgb if format.is_srgb() => Self::LinearSrgb,
+            SurfaceColorSpace::Srgb => Self::Srgb,
+            SurfaceColorSpace::DisplayP3 if format.is_srgb() => Self::LinearDisplayP3,
+            SurfaceColorSpace::DisplayP3 => Self::DisplayP3,
+            SurfaceColorSpace::ExtendedLinearSrgb => Self::LinearSrgb,
+            SurfaceColorSpace::WindowsScrgb => Self::WindowsScrgb,
+            SurfaceColorSpace::Bt2100Pq => Self::Bt2100Pq,
+            SurfaceColorSpace::ExtendedSrgb => Self::ExtendedSrgb,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct BackdropBinding<'a> {
     view: &'a wgpu::TextureView,
+    pub color_space: BackdropSampleSpace,
     blur_size: [u32; 2],
     reprojection: [f32; 6],
 }
@@ -85,12 +113,8 @@ pub struct BackdropBinding<'a> {
 impl<'a> BackdropBinding<'a> {
     pub const IDENTITY_REPROJECTION: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
-    pub fn new(view: &'a wgpu::TextureView, blur_size: [u32; 2], reprojection: [f32; 6]) -> Self {
-        Self {
-            view,
-            blur_size,
-            reprojection,
-        }
+    pub fn new(view: &'a wgpu::TextureView, blur_size: [u32; 2], reprojection: [f32; 6], color_space: BackdropSampleSpace) -> Self {
+        Self { view, blur_size, reprojection, color_space }
     }
 }
 
@@ -346,6 +370,7 @@ impl TimestampRing {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct CustomCacheKey {
+    working_space: crate::ChromeWorkingSpace,
     node: CustomNodeId,
     group: u32,
     width_bits: u32,
@@ -485,6 +510,8 @@ impl ResolvedClip {
 }
 
 pub struct UiRenderer {
+    working_space: crate::ChromeWorkingSpace,
+    alternate_pipelines: Option<UiPipelines>,
     pipelines: UiPipelines,
     compile_ms: f64,
     globals_buffer: wgpu::Buffer,
@@ -639,6 +666,8 @@ impl UiRenderer {
 
         Self {
             pipelines,
+            alternate_pipelines: None,
+            working_space: crate::ChromeWorkingSpace::Srgb,
             compile_ms,
             globals_buffer,
             globals_bind_group,
@@ -716,6 +745,15 @@ impl UiRenderer {
 
     pub fn register_custom_node(&mut self, id: CustomNodeId, node: Box<dyn CustomRenderNode>) {
         self.custom_nodes.insert(id, node);
+    }
+
+    pub(crate) fn select_working_space(&mut self, device: &wgpu::Device, space: crate::ChromeWorkingSpace) {
+        if self.working_space == space { return; }
+        let alternate = self.alternate_pipelines.get_or_insert_with(|| UiPipelines::compile(
+            device, wgpu::TextureFormat::Rgba16Float, SurfaceColorSpace::Bt2100Pq, self.pipelines.saved_cache.as_ref(),
+        ));
+        std::mem::swap(&mut self.pipelines, alternate);
+        self.working_space = space;
     }
 
     pub fn register_icons(&mut self, icons: Arc<dyn IconSet>) {
@@ -1683,7 +1721,7 @@ impl UiRenderer {
                         0.25 / b.blur_size[1].max(1) as f32,
                     ],
                     [a, b_c, c, d],
-                    [tx_x, ty_y, 1.0, 0.0],
+                    [tx_x, ty_y, 1.0, b.color_space as u8 as f32],
                 )
             }
             None => ([0.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]),
@@ -2696,6 +2734,7 @@ impl UiRenderer {
                         .cache_key
                         .filter(|_| cw <= 1024 && ch <= 1024)
                         .map(|content_key| CustomCacheKey {
+                            working_space: self.working_space,
                             node: draw.node,
                             group: draw.cache_group,
                             width_bits: f32_key(px_bounds.width),
@@ -3123,6 +3162,7 @@ fn window_corners_intersect(window_clip_px: [f32; 3], rect: PixelRect) -> bool {
 
 fn custom_render_info(pipelines: &UiPipelines) -> CustomRenderInfo<'_> {
     CustomRenderInfo {
+        space: pipelines.space,
         format: pipelines.format,
         cache_format: custom_cache_format(pipelines.format),
         globals_layout: &pipelines.globals_layout,
@@ -3412,6 +3452,7 @@ fn subtract_occluders(
 pub struct CompositorDriver {
     pub renderer: UiRenderer,
     pub damage: DamageTracker,
+    pub composition: crate::SurfaceComposition,
     timestamps: TimestampRing,
 }
 
@@ -3419,6 +3460,7 @@ impl CompositorDriver {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, renderer: UiRenderer) -> Self {
         let timestamps = TimestampRing::new(device, queue);
         Self {
+            composition: crate::SurfaceComposition::new(renderer.pipelines.format),
             renderer,
             damage: DamageTracker::new(),
             timestamps,
@@ -3441,6 +3483,7 @@ impl CompositorDriver {
         backdrop: Option<BackdropBinding<'_>>,
         tx: Option<&SceneTransaction>,
     ) -> FrameProfile {
+        self.composition.select(&mut self.renderer, device);
         let gpu_pass_ns = self.timestamps.harvest(device);
         let prep_clock = Clock::start();
 
@@ -3454,12 +3497,13 @@ impl CompositorDriver {
                         present.push(px);
                     }
                 }
-                if scene.full_redraw {
+                let full = scene.full_redraw || self.composition.needs_full_redraw(target_extent);
+                if full {
                     self.damage.sync_clips(&scene.clips, &scene.transforms);
                 } else {
                     self.damage.diff_clips(&scene.clips, &scene.transforms, scale, target_extent, &mut present);
                 }
-                (Some(scene), scene.full_redraw, present)
+                (Some(scene), full, present)
             }
             None => (None, false, Vec::new()),
         };
@@ -3508,8 +3552,8 @@ impl CompositorDriver {
                 self.timestamps.begin_encoder(slot_idx, &mut encoder);
             }
             let pass_ts = ts_slot.and_then(|s| self.timestamps.pass_writes(s));
-            draw_calls = self.renderer.encode_pass(
-                device,
+            draw_calls = self.composition.encode(
+                &self.renderer, device,
                 &mut encoder,
                 PassTarget {
                     view: target_view,

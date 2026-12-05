@@ -411,8 +411,52 @@ impl PopupSlotTracker {
     }
 }
 
+#[derive(Default)]
+struct SurfaceOutput {
+    srgb: Option<crate::platform::DescribeSurface>,
+    preferred: Option<crate::platform::PreferredOutput>,
+    applied: Option<Option<u64>>,
+}
+
+impl SurfaceOutput {
+    fn new(caps: &wgpu::SurfaceCapabilities, format: wgpu::TextureFormat,
+        platform: &dyn CompositorPlatform, slot: Option<PopupSlot>,
+    ) -> Self {
+        let srgb = caps.color_spaces(format).contains(wgpu::SurfaceColorSpaces::PASS_THROUGH)
+            .then(|| platform.srgb_description(slot)).flatten();
+        Self { srgb, ..Default::default() }
+    }
+
+    fn swapchain_space(&self) -> wgpu::SurfaceColorSpace {
+        if self.srgb.is_some() { wgpu::SurfaceColorSpace::PassThrough } else { wgpu::SurfaceColorSpace::Srgb }
+    }
+
+    fn update(&mut self, composition: &mut ctk_render::SurfaceComposition, space: ctk_render::ChromeWorkingSpace,
+        preferred: Option<crate::platform::PreferredOutput>,
+    ) -> bool {
+        let mut changed = composition.set_working_space(space);
+        if self.srgb.is_some() {
+            let id = preferred.as_ref().map(|p| p.identity);
+            changed |= self.preferred.as_ref().map(|p| p.identity) != id;
+            changed |= composition.set_output(preferred.as_ref().map(|p| p.encoding).unwrap_or_default());
+            self.preferred = preferred;
+        }
+        changed
+    }
+
+    fn describe(&mut self) {
+        let Some(srgb) = &self.srgb else { return };
+        let id = self.preferred.as_ref().map(|p| p.identity);
+        if self.applied == Some(id) { return; }
+        self.preferred.as_ref().map(|p| &p.describe).unwrap_or(srgb)();
+        self.applied = Some(id);
+    }
+}
+
 struct PooledPopupState {
+    composition: ctk_render::SurfaceComposition,
     slot: PopupSlot,
+    output: SurfaceOutput,
     target: CompositorTarget,
     format: wgpu::TextureFormat,
     alpha_mode: wgpu::CompositeAlphaMode,
@@ -427,7 +471,7 @@ impl PooledPopupState {
         platform: &dyn CompositorPlatform,
         slot: PopupSlot,
     ) -> Result<Self, String> {
-        let (target, format, alpha_mode, present_mode) =
+        let (target, format, alpha_mode, present_mode, output) =
             if let Some(format) = platform.offscreen_format() {
                 (
                     CompositorTarget::Offscreen {
@@ -437,6 +481,7 @@ impl PooledPopupState {
                     format,
                     wgpu::CompositeAlphaMode::PreMultiplied,
                     wgpu::PresentMode::Mailbox,
+                    SurfaceOutput::default(),
                 )
             } else {
                 let wgpu_surface = platform.create_popup_surface(instance, slot)?;
@@ -450,15 +495,18 @@ impl PooledPopupState {
                     format,
                     alpha_mode,
                     present_mode,
+                    SurfaceOutput::new(&caps, format, platform, Some(slot)),
                 )
             };
         Ok(Self {
             slot,
+            output,
             target,
             format,
             alpha_mode,
             present_mode,
             tracker: PopupSlotTracker::new(),
+            composition: ctk_render::SurfaceComposition::new(format),
         })
     }
 
@@ -475,10 +523,11 @@ impl PooledPopupState {
             return;
         };
         let extent = prepared.extent;
+        let color_space = self.output.swapchain_space();
         let make_config = || wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: self.format,
-            color_space: wgpu::SurfaceColorSpace::Srgb,
+            color_space,
             width: extent.swapchain[0],
             height: extent.swapchain[1],
             present_mode: self.present_mode,
@@ -496,12 +545,13 @@ impl PooledPopupState {
             .texture()
             .create_view(&wgpu::TextureViewDescriptor::default());
         let redraw = [PixelRect::full(extent.swapchain)];
+        self.composition.select(renderer, device);
         let _ = renderer.prepare_scene(device, queue, &prepared.scene, extent.swapchain, None, None);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ui popup encoder"),
         });
-        let _ = renderer.encode_pass(
-            device,
+        let _ = self.composition.encode(
+            renderer, device,
             &mut encoder,
             PassTarget {
                 view: &target_view,
@@ -538,6 +588,7 @@ impl PooledPopupState {
             width: extent.physical[0],
             height: extent.physical[1],
         }];
+        self.output.describe();
         platform.flush();
         drop(target_view);
         frame.present(
@@ -788,7 +839,7 @@ fn run_compositor<App: CtkApp>(
     rx: mpsc::Receiver<CompMsg>,
 ) -> Result<(), String> {
     let instance = gpu_factory.create_instance();
-    let (gpu, mut main_target, format, alpha_mode, present_mode) =
+    let (gpu, mut main_target, format, alpha_mode, present_mode, mut output) =
         if let Some(offscreen_format) = platform.offscreen_format() {
             let gpu = gpu_factory.create_headless(&instance)?;
             (
@@ -800,6 +851,7 @@ fn run_compositor<App: CtkApp>(
                 offscreen_format,
                 wgpu::CompositeAlphaMode::PreMultiplied,
                 wgpu::PresentMode::Mailbox,
+                SurfaceOutput::default(),
             )
         } else {
             let wgpu_surface = platform.create_main_surface(&instance)?;
@@ -815,6 +867,7 @@ fn run_compositor<App: CtkApp>(
                 format,
                 alpha_mode,
                 present_mode,
+                SurfaceOutput::new(&caps, format, platform.as_ref(), None),
             )
         };
     let device = gpu.device;
@@ -872,6 +925,19 @@ fn run_compositor<App: CtkApp>(
                     dirty_input_ns = dirty_input_ns.max(cfg.input_ns);
                 }
             }
+            CompMsg::SurfaceWorkingSpace { surface, space, output: preferred } => match surface {
+                None => {
+                    if output.update(&mut driver.composition, space, preferred) {
+                        driver.damage.clear();
+                        pending_damage.mark_full();
+                        dirty = true;
+                    }
+                }
+                Some(slot) => {
+                    let popup = match slot { PopupSlot::Menu => &mut menu_popup, PopupSlot::Tooltip => &mut tooltip_popup };
+                    if popup.output.update(&mut popup.composition, space, preferred) { popup.tracker.dirty = true; }
+                }
+            },
             CompMsg::Scene {
                 frame,
                 motion: next_motion,
@@ -1122,7 +1188,7 @@ fn run_compositor<App: CtkApp>(
         let make_config = || wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            color_space: wgpu::SurfaceColorSpace::Srgb,
+            color_space: output.swapchain_space(),
             width: extent.swapchain[0],
             height: extent.swapchain[1],
             present_mode,
@@ -1268,7 +1334,8 @@ fn run_compositor<App: CtkApp>(
         let backdrop_binding = backdrop_opt
             .as_ref()
             .zip(backdrop_view.as_ref())
-            .map(|(b, v)| BackdropBinding::new(v, b.extent, b.reprojection));
+            .map(|(b, v)| BackdropBinding::new(v, b.extent, b.reprojection,
+                ctk_render::BackdropSampleSpace::for_view(b.color_space, b.texture.format())));
 
         let profile = driver.render(
             &device,
@@ -1344,6 +1411,7 @@ fn run_compositor<App: CtkApp>(
             };
             register_main_presentation_feedback(&shared.telemetry, platform.as_ref(), meta);
 
+            output.describe();
             platform.flush_before_main_present();
 
             drop(target_view);
@@ -1477,6 +1545,36 @@ fn register_popup_presentation_feedback(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn selected_buffer_description_follows_present_through_same_transfer_and_fallback() {
+        use crate::platform::{ChromeOutput, OutputTransfer, PreferredOutput};
+        use ctk_render::ChromeWorkingSpace::{Rec2100Pq, Srgb};
+        let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = |id| -> crate::platform::DescribeSurface {
+            let trace = trace.clone();
+            Arc::new(move || trace.lock().unwrap().push(id))
+        };
+        let preferred = |id| PreferredOutput {
+            identity: id, encoding: ChromeOutput { transfer: OutputTransfer::Gamma22, ..Default::default() }, describe: record(id),
+        };
+        let mut color = SurfaceOutput { srgb: Some(record(0)), ..Default::default() };
+        let mut surface = ctk_render::SurfaceComposition::new(wgpu::TextureFormat::Bgra8Unorm);
+        assert_eq!(color.swapchain_space(), wgpu::SurfaceColorSpace::PassThrough);
+        color.describe();
+        assert!(color.update(&mut surface, Rec2100Pq, Some(preferred(1))));
+        assert!(color.update(&mut surface, Rec2100Pq, Some(preferred(2))));
+        color.describe();
+        assert!(!color.update(&mut surface, Rec2100Pq, Some(preferred(2))));
+        color.describe();
+        assert!(color.update(&mut surface, Srgb, None));
+        color.describe();
+        let mut fallback = SurfaceOutput::default();
+        assert_eq!(fallback.swapchain_space(), wgpu::SurfaceColorSpace::Srgb);
+        fallback.update(&mut surface, Rec2100Pq, Some(preferred(3)));
+        fallback.describe();
+        assert_eq!(*trace.lock().unwrap(), [0, 2, 0]);
+    }
 
     #[test]
     fn main_surface_uses_the_reported_allocation_for_crop_and_canvas_publication() {

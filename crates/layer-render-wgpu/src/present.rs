@@ -1043,8 +1043,8 @@ impl ViewportPresenter {
         self.backdrop.as_ref().map_or([0; 2], |b| b.frames())
     }
 
-    pub fn cached_backdrop(&self) -> Option<(&wgpu::Texture, layer_core::Affine)> {
-        self.backdrop.as_ref().and_then(|b| b.cached())
+    pub fn cached_backdrop(&self) -> Option<(&wgpu::Texture, layer_core::Affine, SdrSurfaceColor)> {
+        self.backdrop.as_ref()?.cached().map(|(texture, transform)| (texture, transform, self.color))
     }
 
     pub fn damage_area_pixels(&self) -> u64 { self.presented_area }

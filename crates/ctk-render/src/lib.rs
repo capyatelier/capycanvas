@@ -2,10 +2,12 @@ pub mod compositor;
 pub mod custom;
 pub mod icons;
 pub mod layer_cache;
+mod presentation;
 pub mod shaders;
+pub use presentation::{ChromeOutput, ChromeWorkingSpace, OutputPrimaries, OutputTransfer, SurfaceComposition};
 pub mod text;
 
-pub use compositor::{BackdropBinding, CompositorDriver, PassTarget, UiRenderer};
+pub use compositor::{BackdropBinding, BackdropSampleSpace, CompositorDriver, PassTarget, UiRenderer};
 pub use icons::IconSet;
 pub use custom::{
     CustomDrawSpec, CustomPipelineSlot, CustomRenderInfo, CustomRenderNode, CustomStorageBuffer,

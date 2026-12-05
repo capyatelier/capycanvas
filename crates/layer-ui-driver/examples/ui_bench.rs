@@ -437,6 +437,7 @@ fn main() {
         &backdrop_view,
         blur_size,
         BackdropBinding::IDENTITY_REPROJECTION,
+        ctk_render::BackdropSampleSpace::Srgb,
     );
 
     let mut l1e_state = (args.scene == "l1e").then(|| L1eBenchState::new(logical_vp, args.scale));
