@@ -331,7 +331,7 @@ impl PanelBridgeLayout {
             let origin = [group.bounds.x, group.bounds.y];
             let mut lo = [f32::INFINITY; 2];
             let mut hi = [f32::NEG_INFINITY; 2];
-            let mut decode = |commands: &[[i32; 7]], measure: bool| commands.iter().map(|c| {
+            let mut decode = |commands: &[layer_ui::PackedContourCommand], measure: bool| commands.iter().map(|c| {
                 let mut point = |i: usize| {
                     let p = [c[i] as f32 / 1024., c[i+1] as f32 / 1024.];
                     if measure { for a in 0..2 { lo[a] = lo[a].min(p[a]); hi[a] = hi[a].max(p[a]); } }

@@ -1,16 +1,15 @@
 use crate::capy_app::{
     CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState, CapyUiEvent,
-    FrameClockAdapter, HostServices,
+    FrameClockAdapter, HostServices, PenInfoResolver,
 };
 use crate::owner::{OwnerInit, OwnerSender, owner_channel, spawn_owner_thread};
 use crate::owner_state::{OwnerMsg, OwnerQuery, StatusInterest};
 use ctk_runtime::app::CtkAppHost;
 use ctk_runtime::platform::{RuntimePlatform, ShellLaunchConfig};
-use ctk_runtime::router::PenDeviceDescriptor;
 use ctk_runtime::state::{Delivery, PopupFrameSample, ShellLayout, UiMsg, WindowFrameSample};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::surface::CanvasParent;
-use layer_ui::{PenDeviceInfo, ScreenInfo, UiAction};
+use layer_ui::{ScreenInfo, UiAction};
 use layer_ui_app::TargetQuery;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
@@ -57,7 +56,7 @@ pub struct CanvasHostInit {
     pub parent: Arc<dyn CanvasParent>,
     pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
     pub screen: Option<ScreenInfo>,
-    pub pen_info_fn: Arc<dyn Fn(&PenDeviceDescriptor) -> Arc<PenDeviceInfo> + Send + Sync>,
+    pub pen_info_fn: PenInfoResolver,
 }
 
 pub struct GpuApp {

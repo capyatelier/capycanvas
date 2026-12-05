@@ -11,7 +11,7 @@ use ctk::{
 use ctk_scene::CursorIcon;
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
-    ShellHandle, ShellLaunchConfig, ShellReady,
+    ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
     ContentEventSink, InputRouter, InputTimestamp, PenContactPhase, RoutedContentEvent,
@@ -30,7 +30,6 @@ use std::os::fd::{AsFd, FromRawFd};
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
@@ -1694,14 +1693,7 @@ impl RuntimePlatform<WaylandEmbeddedSurface> for WaylandRuntimePlatform {
         shared: Arc<RuntimeCore>,
         comp_tx: CompSender,
         ui_tx: ShellUiSender,
-    ) -> Result<
-        (
-            ShellReady<WaylandEmbeddedSurface>,
-            mpsc::Sender<Arc<dyn ContentEventSink>>,
-            JoinHandle<()>,
-        ),
-        String,
-    > {
+    ) -> Result<SpawnedShell<WaylandEmbeddedSurface>, String> {
         spawn_shell_thread(config, shared, comp_tx, ui_tx)
     }
 }
@@ -2228,14 +2220,7 @@ fn spawn_shell_thread(
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
-) -> Result<
-    (
-        ShellReady<WaylandEmbeddedSurface>,
-        mpsc::Sender<Arc<dyn ContentEventSink>>,
-        JoinHandle<()>,
-    ),
-    String,
-> {
+) -> Result<SpawnedShell<WaylandEmbeddedSurface>, String> {
     let (ready_tx, ready_rx) = mpsc::channel();
     let (content_bind_tx, content_bind_rx) = mpsc::channel::<Arc<dyn ContentEventSink>>();
 

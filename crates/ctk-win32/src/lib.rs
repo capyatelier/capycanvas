@@ -16,5 +16,5 @@ pub use protocol::SingleInstance;
 
 #[cfg(target_os = "windows")]
 pub use shell::{
-    Win32EmbeddedSurface, Win32RuntimePlatform, try_forward_to_existing_instance,
+    OpenFileHandler, Win32EmbeddedSurface, Win32RuntimePlatform, try_forward_to_existing_instance,
 };

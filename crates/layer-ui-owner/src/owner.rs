@@ -1689,27 +1689,23 @@ impl OwnerRuntime {
             dark,
             self.measurement_generation,
         );
-        if self.last_panel_batch.as_ref() != Some(&batch) {
-            if let Ok(change) = self.session.dispatch(layer_ui::UiAction::MeasurePanels {
-                measurements: batch.clone(),
-            }) {
-                self.last_panel_batch = Some(batch);
-                if change.regions != 0 {
-                    regions |= change.regions;
-                    self.snapshot = self
-                        .snapshot
-                        .publish_session(&mut self.session, change, self.action_seq);
-                }
-            }
+        if self.last_panel_batch.as_ref() != Some(&batch)
+            && let Ok(change) = self.session.dispatch(layer_ui::UiAction::MeasurePanels { measurements: batch.clone() })
+        {
+            self.last_panel_batch = Some(batch);
+            regions |= self.publish_measurement(change);
         }
         let drawer_action = layer_ui_app::measure_column_drawers_action(&self.snapshot, viewport);
         if let Ok(change) = self.session.dispatch(drawer_action) {
-            if change.regions != 0 {
-                regions |= change.regions;
-                self.snapshot = self
-                    .snapshot
-                    .publish_session(&mut self.session, change, self.action_seq);
-            }
+            regions |= self.publish_measurement(change);
+        }
+        regions
+    }
+
+    fn publish_measurement(&mut self, change: UiChange) -> u32 {
+        let regions = change.regions;
+        if regions != 0 {
+            self.snapshot = self.snapshot.publish_session(&mut self.session, change, self.action_seq);
         }
         regions
     }

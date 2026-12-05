@@ -1,18 +1,20 @@
 use crate::{Bounds, Edge, Panel, CollapsedColumnPlacement, ResolvedLayout, WORKSPACE_SPACING};
 use serde::{Deserialize, Serialize};
 
+pub type PackedContourCommand = [i32; 7];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PanelVectorSurface {
     pub group: u32,
     pub column: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub commands: Vec<[i32; 7]>,
+    pub commands: Vec<PackedContourCommand>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub triangles: Vec<[i32; 7]>,
 }
 
 impl PanelVectorSurface {
-    pub fn attachment_commands(&self) -> Option<(&[[i32; 7]], &[[i32; 7]])> {
+    pub fn attachment_commands(&self) -> Option<(&[PackedContourCommand], &[PackedContourCommand])> {
         let body = self.commands.iter().rposition(|c| c[0] == 0)?;
         (body > 0).then(|| self.commands.split_at(body))
     }
@@ -47,7 +49,7 @@ struct PanelVectorEntry {
     group: u32,
     generation: u64,
     key: PanelVectorKey,
-    commands: Vec<[i32;7]>,
+    commands: Vec<PackedContourCommand>,
     triangles: Vec<[i32;7]>,
 }
 

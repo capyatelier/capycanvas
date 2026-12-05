@@ -14,7 +14,7 @@ use ctk::{
 use ctk_scene::{CursorIcon, Rect};
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
-    ShellHandle, ShellLaunchConfig, ShellReady,
+    ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
     ContentEventSink, InputRouter, InputTimestamp, PenContactPhase, PenDeviceDescriptor, PenSample,
@@ -85,12 +85,6 @@ use crate::protocol::{
     encode_open_paths_payload, extract_cur_resource, normalize_pen_pressure, place_popup_logical,
     rotation_deg_to_rad, tilt_deg_to_rad,
 };
-
-type SpawnedShell = (
-    ShellReady<Win32EmbeddedSurface>,
-    mpsc::Sender<Arc<dyn ContentEventSink>>,
-    JoinHandle<()>,
-);
 
 const IACE_DEFAULT: u32 = 0x0010;
 const CFS_FORCE_POSITION: u32 = 0x0020;
@@ -308,9 +302,11 @@ pub struct Win32EmbeddedSurface {
 
 unsafe impl Send for Win32EmbeddedSurface {}
 
+pub type OpenFileHandler = Arc<dyn Fn(PathBuf) + Send + Sync>;
+
 pub struct Win32RuntimePlatform {
     instance: Option<SingleInstance>,
-    on_open_file: Option<Arc<dyn Fn(PathBuf) + Send + Sync>>,
+    on_open_file: Option<OpenFileHandler>,
     a11y_hub: Arc<Win32A11yHub>,
 }
 
@@ -336,7 +332,7 @@ impl Win32RuntimePlatform {
 
     pub fn with_open_file_handler(
         mut self,
-        handler: Arc<dyn Fn(PathBuf) + Send + Sync>,
+        handler: OpenFileHandler,
     ) -> Self {
         self.on_open_file = Some(handler);
         self
@@ -374,7 +370,7 @@ impl RuntimePlatform<Win32EmbeddedSurface> for Win32RuntimePlatform {
         shared: Arc<RuntimeCore>,
         comp_tx: CompSender,
         ui_tx: ShellUiSender,
-    ) -> Result<SpawnedShell, String> {
+    ) -> Result<SpawnedShell<Win32EmbeddedSurface>, String> {
         spawn_win32_shell_thread(
             config,
             self.instance,
@@ -856,7 +852,7 @@ struct ShellState {
     cmd_rx: mpsc::Receiver<ShellCmd>,
     dcomp: Arc<Mutex<DCompTree>>,
     a11y: Win32ShellA11y,
-    open_paths: Option<(usize, Arc<dyn Fn(PathBuf) + Send + Sync>)>,
+    open_paths: Option<(usize, OpenFileHandler)>,
     menu_popup: Option<ActivePopupRect>,
     tooltip_popup: Option<ActivePopupRect>,
     pen_devices: HashMap<usize, Arc<PenDeviceDescriptor>>,
@@ -2033,12 +2029,12 @@ unsafe extern "system" fn wnd_proc(
 fn spawn_win32_shell_thread(
     config: ShellLaunchConfig,
     instance: Option<SingleInstance>,
-    on_open_file: Option<Arc<dyn Fn(PathBuf) + Send + Sync>>,
+    on_open_file: Option<OpenFileHandler>,
     a11y_hub: Arc<Win32A11yHub>,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
-) -> Result<SpawnedShell, String> {
+) -> Result<SpawnedShell<Win32EmbeddedSurface>, String> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<ShellReady<Win32EmbeddedSurface>, String>>();
     let (content_bind_tx, content_bind_rx) = mpsc::channel::<Arc<dyn ContentEventSink>>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<ShellCmd>();

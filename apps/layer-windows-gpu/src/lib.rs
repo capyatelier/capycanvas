@@ -13,7 +13,7 @@ mod host {
     use layer_windows_common::photo_reader;
     use crate::storage;
     use ctk_win32::{
-        SingleInstance, Win32EmbeddedSurface, Win32RuntimePlatform, thread_cpu_ms,
+        OpenFileHandler, SingleInstance, Win32EmbeddedSurface, Win32RuntimePlatform, thread_cpu_ms,
         try_forward_to_existing_instance,
     };
     use layer_ui::{DocumentLocation, ImportIntent, ImportOutcome, Platform, ScreenInfo};
@@ -161,7 +161,7 @@ mod host {
         app_id: &str,
         initial_size: [u32; 2],
         instance: SingleInstance,
-        on_open_file: Arc<dyn Fn(PathBuf) + Send + Sync>,
+        on_open_file: OpenFileHandler,
     ) -> Result<GpuApp, String> {
         let window_id = Arc::new(AtomicU64::new(0));
         let services = Arc::new(Win32HostServices {
@@ -210,7 +210,7 @@ mod host {
         }
 
         let (open_tx, open_rx) = mpsc::channel::<PathBuf>();
-        let open_handler: Arc<dyn Fn(PathBuf) + Send + Sync> = Arc::new(move |path| {
+        let open_handler = Arc::new(move |path| {
             let _ = open_tx.send(path);
         });
         let app = launch_app_with_options(APP_ID, DEFAULT_INITIAL_SIZE, instance, open_handler)?;

@@ -616,16 +616,18 @@ pub(crate) fn undo_redo_shortcut(
     None
 }
 
+pub type PenInfoResolver = Arc<dyn Fn(&PenDeviceDescriptor) -> Arc<PenDeviceInfo> + Send + Sync>;
+
 pub struct CapyContentSink {
     owner: OwnerSender,
-    pen_info_fn: Arc<dyn Fn(&PenDeviceDescriptor) -> Arc<PenDeviceInfo> + Send + Sync>,
+    pen_info_fn: PenInfoResolver,
     pen_info_cache: Mutex<std::collections::HashMap<u64, Arc<PenDeviceInfo>>>,
 }
 
 impl CapyContentSink {
     pub fn new(
         owner: OwnerSender,
-        pen_info_fn: Arc<dyn Fn(&PenDeviceDescriptor) -> Arc<PenDeviceInfo> + Send + Sync>,
+        pen_info_fn: PenInfoResolver,
     ) -> Self {
         Self {
             owner,

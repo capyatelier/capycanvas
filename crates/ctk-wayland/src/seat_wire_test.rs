@@ -124,7 +124,7 @@ struct WireShell {
     comp_rx: mpsc::Receiver<CompMsg>,
     ui_rx: mpsc::Receiver<ShellUiMsg>,
     ready_rx: mpsc::Receiver<Result<ShellReady<WaylandEmbeddedSurface>, String>>,
-    shell: JoinHandle<Result<(), String>>,
+    shell: std::thread::JoinHandle<Result<(), String>>,
 }
 
 fn wire_shell(conn: Connection, sink: Arc<dyn ContentEventSink>) -> WireShell {
