@@ -121,6 +121,7 @@ impl ContentEventSink for Contacts {
 }
 
 struct WireShell {
+    shared: Arc<RuntimeCore>,
     comp_rx: mpsc::Receiver<CompMsg>,
     ui_rx: mpsc::Receiver<ShellUiMsg>,
     ready_rx: mpsc::Receiver<Result<ShellReady<WaylandEmbeddedSurface>, String>>,
@@ -133,12 +134,14 @@ fn wire_shell(conn: Connection, sink: Arc<dyn ContentEventSink>) -> WireShell {
     let (ready_tx, ready_rx) = mpsc::channel();
     let (bind_tx, bind_rx) = mpsc::channel();
     bind_tx.send(sink).unwrap();
+    let shared = Arc::new(RuntimeCore::default());
+    let shell_shared = Arc::clone(&shared);
     let shell = std::thread::spawn(move || run_shell(conn, ShellLaunchConfig {
         app_id: "ctk.wire-test".into(), title: String::new(), initial_size: [600, 500], min_size: [200, 200],
-    }, Arc::new(RuntimeCore::default()), CompSender::new(comp_tx, Arc::new(EventFdLoopWaker::new().unwrap())),
+    }, shell_shared, CompSender::new(comp_tx, Arc::new(EventFdLoopWaker::new().unwrap())),
        ShellUiSender::from_channel(ui_tx), ready_tx, bind_rx));
 
-    WireShell { comp_rx, ui_rx, ready_rx, shell }
+    WireShell { shared, comp_rx, ui_rx, ready_rx, shell }
 }
 
 #[path = "color_wire_test.rs"]
@@ -195,4 +198,90 @@ fn readded_seat_capabilities_restore_native_input_after_cancelling_contacts() {
     })));
     ready.shell.send(ShellCmd::CloseWindow);
     shell.join().unwrap().unwrap();
+}
+
+#[test]
+fn transparent_menu_surface_keeps_native_parent_input_and_grabbed_replacement_owns_input() {
+    use wayland_client::protocol::{wl_region, wl_surface};
+    let (client, socket) = UnixStream::pair().unwrap();
+    let mut server = SeatServer::new(socket);
+    let (contact_tx, _contact_rx) = mpsc::channel();
+    let (time_tx, _time_rx) = mpsc::channel();
+    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Contacts(contact_tx, time_tx)));
+    let mut surfaces = Vec::new();
+    let xdg = loop {
+        let (object, opcode, args) = server.request();
+        if object == server.globals[0] && opcode == wl_compositor::REQ_CREATE_SURFACE_OPCODE { surfaces.push(args[0]); }
+        if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { break args[0]; }
+    };
+    let top = server.wait_request(xdg, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+    while server.devices.contains(&0) { server.request(); }
+    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    server.event(top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[600, 500, 0]);
+    server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[100]);
+    server.roundtrip(101);
+    let mut hits = ctk_scene::HitRegionBuilder::new();
+    hits.push(ctk_scene::Rect::new(20., 20., 300., 200.), true, None);
+    shell.shared.ui.publish_presented_hits(17, hits.build());
+    let open = |generation, grab, input_region| ready.shell.send(ShellCmd::OpenPopup(PopupOpenSpec {
+        slot: PopupSlot::Menu, generation, grab, input_region: Some(input_region), opened_input_ns: 1000,
+        anchor_rect: ctk_scene::Rect::new(50., 50., 10., 10.), placed_origin: Some([60., 60.]), logical_size: [120, 120],
+    }));
+    let menu = surfaces[1];
+    let grab_serial = |server: &mut SeatServer| {
+        let xdg = server.wait_request(server.globals[1], xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[0];
+        let popup = server.wait_request(xdg, xdg_surface::REQ_GET_POPUP_OPCODE)[0];
+        let mut grab = None;
+        loop {
+            let (object, opcode, args) = server.request();
+            if object == popup && opcode == xdg_popup::REQ_GRAB_OPCODE { grab = Some(args[1]); }
+            if object == menu && opcode == wl_surface::REQ_COMMIT_OPCODE { break grab; }
+        }
+    };
+    server.pointer_down(170);
+    server.event(server.devices[0], wl_pointer::EVT_BUTTON_OPCODE, &[172, 100, 272, 0]);
+    server.event(server.devices[0], wl_pointer::EVT_LEAVE_OPCODE, &[173, server.surface]);
+    server.roundtrip(174);
+    shell.ui_rx.try_iter().for_each(drop);
+    open(3, false, ctk_scene::HitTestRegions::default());
+    let region = server.wait_request(server.globals[0], wl_compositor::REQ_CREATE_REGION_OPCODE)[0];
+    let (surface, opcode, args) = server.request();
+    assert_eq!((surface, opcode, args.as_slice()), (menu, wl_surface::REQ_SET_INPUT_REGION_OPCODE, [region].as_slice()),
+        "a non-null, empty native input region must reach the compositor");
+    assert_eq!(grab_serial(&mut server), None, "an available opener serial must not grab this seat");
+    server.pointer_down(200);
+    server.event(server.devices[0], wl_pointer::EVT_MOTION_OPCODE, &[110, 275 << 8, 130 << 8]);
+    server.event(server.devices[0], wl_pointer::EVT_BUTTON_OPCODE, &[203, 120, 272, 0]);
+    server.event(server.devices[0], wl_pointer::EVT_AXIS_OPCODE, &[130, 0, 12 << 8]);
+    server.event(server.devices[0], wl_pointer::EVT_FRAME_OPCODE, &[]);
+    server.roundtrip(204);
+    let mut parent = Vec::new();
+    let mut scrolled = false;
+    for msg in shell.ui_rx.try_iter() {
+        match msg {
+            ShellUiMsg::Pointer { phase, position_logical, press_grant, .. } =>
+                parent.push((phase, position_logical, press_grant.and_then(|grant| grant.serial()))),
+            ShellUiMsg::Scroll { .. } => scrolled = true,
+            ShellUiMsg::PopupDismissed { .. } => panic!("the paint surface stole the parent's press"),
+            _ => {}
+        }
+    }
+    assert_eq!(parent, [(PointerPhase::Down, [100., 100.], Some(201)), (PointerPhase::Move, [275., 130.], None),
+        (PointerPhase::Up, [275., 130.], None)]);
+    assert!(scrolled);
+    let mut menu_hits = ctk_scene::HitRegionBuilder::new();
+    menu_hits.push(ctk_scene::Rect::new(0., 0., 120., 120.), true, None);
+    open(4, true, menu_hits.build());
+    let region = server.wait_request(server.globals[0], wl_compositor::REQ_CREATE_REGION_OPCODE)[0];
+    assert_eq!(server.wait_request(region, wl_region::REQ_ADD_OPCODE), [0, 0, 120, 120]);
+    assert_eq!(server.wait_request(menu, wl_surface::REQ_SET_INPUT_REGION_OPCODE), [region]);
+    assert_eq!(grab_serial(&mut server), Some(201));
+    server.event(server.devices[0], wl_pointer::EVT_ENTER_OPCODE, &[206, menu, 20 << 8, 22 << 8]);
+    server.event(server.devices[0], wl_pointer::EVT_BUTTON_OPCODE, &[207, 150, 272, 1]);
+    server.roundtrip(208);
+    assert!(shell.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::PopupPointerClick {
+        slot: PopupSlot::Menu, generation: 4, position_logical: [20., 22.], ..
+    })));
+    ready.shell.send(ShellCmd::CloseWindow);
+    shell.shell.join().unwrap().unwrap();
 }

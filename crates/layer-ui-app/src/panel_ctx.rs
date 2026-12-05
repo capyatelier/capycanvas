@@ -375,12 +375,15 @@ impl<'a> PanelContentContext<'a> {
         let hit = self.register_part(PanelPart::Local { key });
         outline.input_rects(|rect| self.paint.hit_raw_cursor(rect, None, CursorIcon::Default, hit));
     }
-    pub fn with_overlay(&mut self, paint: impl FnOnce(&mut Self)) {
+    pub fn with_overlay(&mut self, surface: Option<u64>, paint: impl FnOnce(&mut Self)) {
         let scope = self.paint.begin_overlay();
         let clip = std::mem::replace(&mut self.panel_clip, Rect::from_size(self.viewport));
         paint(self);
         self.panel_clip = clip;
-        self.paint.end_overlay(scope);
+        match surface {
+            Some(generation) => self.paint.end_surface_overlay(scope, generation),
+            None => self.paint.end_overlay(scope),
+        }
     }
 
     pub fn with_scroll<R>(

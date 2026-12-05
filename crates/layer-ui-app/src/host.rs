@@ -1194,6 +1194,19 @@ impl WorkspaceHost {
     pub fn build_scene(&mut self, vp: [f32; 2], sc: f32, dark: Option<bool>, now_ns: u64) -> BuiltScene {
         self.build_scene_with_theme(vp, sc, self.state.resolved_theme(dark), now_ns)
     }
+    pub fn build_native_scene(&mut self, viewport: [f32; 2], scale: f32, dark: Option<bool>, now_ns: u64) -> BuiltScene {
+        let mut built = self.build_scene(viewport, scale, dark, now_ns);
+        self.state.popups.sync_mounted_surface(&mut self.components, &mut built.scene);
+        built
+    }
+    pub fn dismiss_native_menu(&mut self, surface_id: u64) -> UiEventOutcome {
+        if self.state.popups.menu_surface_id() != surface_id { return UiEventOutcome::default(); }
+        if let Some(generation) = self.state.popups.mounted_surface_generation() {
+            return self.dismiss_panel_transient(Some(generation));
+        }
+        let changed = self.close_menu_popup();
+        UiEventOutcome { consumed: changed, needs_rebuild: changed, popup_changed: changed, a11y_changed: changed, ..Default::default() }
+    }
     pub fn build_scene_with_theme(&mut self, vp: [f32; 2], sc: f32, theme: CapyTheme, now_ns: u64) -> BuiltScene {
         self.build_frame(vp, sc, theme, now_ns, None)
     }

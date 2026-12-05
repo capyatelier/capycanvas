@@ -1297,7 +1297,7 @@ impl<S, P> WaylandPopupSlots<S, P> {
                     active.logical_size = size;
                     active.opened_input_ns = active.opened_input_ns.max(spec.opened_input_ns);
                 }
-                router.set_popup_generation(spec.slot, Some(spec.generation));
+                router.set_popup_generation(spec.slot, spec.input_generation());
                 return;
             }
             if let Some(old) = self.slot_mut(spec.slot).take() {
@@ -1331,7 +1331,7 @@ impl<S, P> WaylandPopupSlots<S, P> {
             logical_size: size,
             opened_input_ns: spec.opened_input_ns,
         });
-        router.set_popup_generation(spec.slot, Some(spec.generation));
+        router.set_popup_generation(spec.slot, spec.input_generation());
     }
 
     pub(crate) fn on_popup_configure(&mut self, tag: PopupTag, width: i32, height: i32) {
@@ -3146,7 +3146,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                             }
                         }
                         if state.router.hits_ui(state.router.pointer_logical())
-                            && !state.popups.is_menu_open()
+                            && state.router.popup_generation(PopupSlot::Menu).is_none()
                         {
                             let seat_id = state.seat_id();
                             press_grant = Some(state.serials.record_pointer_primary(seat_id, serial));
@@ -3242,7 +3242,7 @@ impl Dispatch<WlTouch, ()> for ShellState {
                             return;
                         }
                     }
-                    if state.router.hits_ui(pos) && !state.popups.is_menu_open() {
+                    if state.router.hits_ui(pos) && state.router.popup_generation(PopupSlot::Menu).is_none() {
                         let seat_id = state.seat_id();
                         press_grant = Some(state.serials.record_touch_down(seat_id, id, serial));
                     }
@@ -3752,7 +3752,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                         let popup_surface = committed.surface.popup();
                         if phase == PenContactPhase::Down
                             && popup_surface.is_none()
-                            && !state.popups.is_menu_open()
+                            && state.router.popup_generation(PopupSlot::Menu).is_none()
                             && let (Some(edge), Some(serial)) = (
                                 state.resize_edge_at(committed.logical_position),
                                 committed.down_serial,
@@ -3764,7 +3764,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                         }
                         let press_grant = if phase == PenContactPhase::Down
                             && popup_surface.is_none()
-                            && !state.popups.is_menu_open()
+                            && state.router.popup_generation(PopupSlot::Menu).is_none()
                             && state.router.hits_ui(committed.logical_position)
                         {
                             let seat_id = state.seat_id();

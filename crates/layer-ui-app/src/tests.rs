@@ -1471,11 +1471,16 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
         host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 1)
     };
     assert!(click(&mut host, point, 1).consumed);
-    let view = host.build_scene(viewport, 1., Some(true), 3);
+    let view = host.build_native_scene(viewport, 1., Some(true), 3);
     let first = view.scene.hit_regions.1.expect("presented pen dynamics popover");
-    let pointer = view.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+    let spec = host.popup_surface(ctk::PopupSlot::Menu, Some(true), 1.).expect("separate panel surface");
+    let child = host.popup_scene(ctk::PopupSlot::Menu, Some(true), 1.).unwrap();
+    assert!(!spec.grab && child.hit_regions.0.is_empty() && host.native_popup_a11y().is_none());
+    assert!(!view.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Popover { .. })));
+    let [sx, sy] = spec.placed_origin.unwrap();
+    let pointer = child.display_list.commands.iter().find_map(|cmd| match cmd {
         DrawCmd::Popover { outline, transform, .. } =>
-            outline.pointer.map(|pointer| world_rect_of_cmd(&view.scene, pointer.bounds(), *transform)), _ => None,
+            outline.pointer.map(|pointer| world_rect_of_cmd(&child, pointer.bounds(), *transform).translate(sx, sy)), _ => None,
     }).expect("Pen dynamics uses the anchored popup pointer");
     let body = first.bounds.rect;
     assert_eq!(body.width, 322., "280px native content plus the widget margins, padding and border");
@@ -1519,10 +1524,25 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     assert!(host.build_scene(viewport, 1., Some(true), 15).scene.hit_regions.1.is_none());
     assert_eq!(host.focused_a11y_node(), Some(opener));
     assert!(a11y_action(&mut host, accesskit::Action::Click, opener, None, 16).consumed);
-    let second = host.build_scene(viewport, 1., Some(true), 17).scene.hit_regions.1.unwrap();
+    let second = host.build_native_scene(viewport, 1.25, Some(true), 17).scene.hit_regions.1.unwrap();
     assert_ne!(first.generation, second.generation);
+    let old = host.popup_surface(ctk::PopupSlot::Menu, Some(true), 1.25).unwrap();
+    host.build_native_scene(viewport, 1.25, Some(true), 18);
+    assert_eq!(old, host.popup_surface(ctk::PopupSlot::Menu, Some(true), 1.25).unwrap());
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(80., 10., 35., 20.), 19));
+    let menu = host.popup_surface(ctk::PopupSlot::Menu, Some(true), 1.25).unwrap();
+    assert!(menu.grab && menu.id > old.id);
+    assert!(!host.dismiss_native_menu(old.id).consumed);
+    assert!(!host.popup_scene(ctk::PopupSlot::Menu, Some(true), 1.25).unwrap().hit_regions.0.is_empty());
+    assert!(host.close_menu_popup());
+    assert!(!host.dismiss_native_menu(menu.id).consumed);
+    assert!(host.popup_surface(ctk::PopupSlot::Menu, Some(true), 1.25).is_none());
+    host.build_native_scene(viewport, 1.25, Some(true), 20);
+    let restored = host.popup_surface(ctk::PopupSlot::Menu, Some(true), 1.25).unwrap();
+    assert!(!restored.grab && restored.id > menu.id);
+    assert!(!host.dismiss_native_menu(menu.id).consumed);
     assert!(!host.dismiss_panel_transient(Some(first.generation)).consumed);
-    assert!(host.dismiss_panel_transient(Some(second.generation)).consumed);
+    assert!(host.dismiss_native_menu(restored.id).consumed);
 }
 
 #[test]
@@ -9000,11 +9020,13 @@ fn layer_opacity_popover_binds_only_the_current_mount_layer_and_owner_receipt() 
         doc.layer_tools.opacity_surface = surface;
         doc.layer_tools.opacity_generation = time;
         host.update_snapshot(Arc::new(snap.clone()), time);
-        host.build_scene(vp, 1., Some(false), time).scene.hit_regions.1
+        host.build_native_scene(vp, 1., Some(false), time).scene.hit_regions.1
     };
     assert!(publish(&mut host, &mut snap, 0, 1).is_none());
     assert!(!host.dismiss_panel_transient(None).consumed);
     let receipt = publish(&mut host, &mut snap, ctk::hash_key(mount), 2).expect("matching mounted layer opens its opacity number");
+    let native = host.popup_surface(ctk::PopupSlot::Menu, Some(false), 1.).unwrap();
+    assert!(!native.grab && host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.).unwrap().hit_regions == Default::default());
     let tree = host.build_accessibility_tree();
     let in_popup = |name| tree.nodes.iter().filter(move |(_, node)| node.author_id() == Some(name)
         && node.bounds().is_some_and(|r| receipt.bounds.contains([((r.x0+r.x1)*0.5) as f32, ((r.y0+r.y1)*0.5) as f32])));
@@ -9023,6 +9045,7 @@ fn layer_opacity_popover_binds_only_the_current_mount_layer_and_owner_receipt() 
     assert!(value.ui_actions().any(|a| matches!(a, UiAction::SetLayerOpacity { id: Some(id), opacity } if *id == layer && (*opacity-0.37).abs()<0.001)));
     let next = publish(&mut host, &mut snap, ctk::hash_key(mount), 4).unwrap();
     assert_ne!(receipt.generation, next.generation);
+    assert!(!host.dismiss_native_menu(native.id).consumed);
     assert!(!host.dismiss_panel_transient(Some(receipt.generation)).consumed);
     assert!(host.dismiss_panel_transient(Some(next.generation)).ui_actions().any(|a|
         matches!(a, UiAction::Layer { action: LayerAction::CloseOpacity { generation: Some(4) } })));

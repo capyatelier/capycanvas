@@ -337,7 +337,13 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         OverlayScope { start: self.paint_position(), clip: self.clip.take(), previous_hit_parent: self.out.hits.active_parent.take() }
     }
 
-    pub fn end_overlay(&mut self, scope: OverlayScope) {
+    pub fn end_overlay(&mut self, scope: OverlayScope) { self.close_overlay(scope, None); }
+
+    pub fn end_surface_overlay(&mut self, scope: OverlayScope, generation: u64) {
+        self.close_overlay(scope, Some(generation));
+    }
+
+    fn close_overlay(&mut self, scope: OverlayScope, generation: Option<u64>) {
         self.clip = scope.clip;
         self.out.hits.active_parent = scope.previous_hit_parent;
         let end = self.paint_position();
@@ -345,7 +351,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         while self.out.overlays.last().is_some_and(|r| r.start.commands >= scope.start.commands && r.start.hits >= scope.start.hits) {
             self.out.overlays.pop();
         }
-        self.out.overlays.push(scope.start..end);
+        self.out.overlays.push(crate::retained::PaintOverlay { start: scope.start, end, generation });
     }
 
     pub fn with_transform<R>(&mut self, tx: TransformId, f: impl FnOnce(&mut Self) -> R) -> R {

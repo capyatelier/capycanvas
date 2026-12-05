@@ -1432,7 +1432,13 @@ mod tests {
     fn nonmodal_transient_dismisses_before_original_granted_down_for_each_source() {
         let mut f = RouterFixture::new();
         let mods = KeyModifiers::default();
-        let publish = |f: &RouterFixture, generation| {
+        let publish = |f: &mut RouterFixture, generation| {
+            let spec = crate::state::PopupOpenSpec {
+                slot: PopupSlot::Menu, generation, grab: false, input_region: Some(Default::default()),
+                placed_origin: Some([62., 20.]), logical_size: [100, 100], opened_input_ns: 0,
+                anchor_rect: Rect::new(20., 20., 40., 80.),
+            };
+            f.router.set_popup_generation(spec.slot, spec.input_generation());
             let mut regions = f.shared.ui.presented_hits().regions.as_ref().clone();
             regions.1 = Some(ctk_scene::NonmodalTransient {
                 generation, opener: Rect::new(20.0, 20.0, 40.0, 80.0),
@@ -1440,7 +1446,7 @@ mod tests {
             });
             f.shared.ui.publish_presented_hits(generation, regions);
         };
-        publish(&f, 10);
+        publish(&mut f, 10);
         f.send(RouterInput::PointerEnter { surface: None, position_logical: [250.0, 80.0] });
         assert!(f.send(RouterInput::PointerButton {
             button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods,
@@ -1459,7 +1465,7 @@ mod tests {
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::Pointer { phase: PointerPhase::Up, .. }));
         assert!(f.ui_rx.try_recv().is_err());
 
-        publish(&f, 11);
+        publish(&mut f, 11);
         let touch = |phase, position_logical, ns| RouterInput::Touch {
             slot: 1, surface: None, phase, position_logical: Some(position_logical), scale: 1.0,
             press_grant: None, time: InputTimestamp::same(ns),
@@ -1474,7 +1480,7 @@ mod tests {
             [RouterAction::ContentTouch { phase: PointerPhase::Up, .. }]));
         assert!(f.ui_rx.try_recv().is_err());
 
-        publish(&f, 12);
+        publish(&mut f, 12);
         assert_eq!(f.pen(9, PenContactPhase::Down, [500.0, 80.0], 40), (true, vec![]));
         assert!(matches!(f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::TransientDismissed { generation: 12, input_ns: 40 }));

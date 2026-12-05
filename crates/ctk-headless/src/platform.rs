@@ -645,7 +645,7 @@ impl ShellBridge {
 
     fn menu_position(&self, pos: [f32; 2], captured: Option<PopupSurface>) -> Option<(PopupSurface, [f32; 2])> {
         let menu = self.window.popup(PopupSlot::Menu)?;
-        let surface = PopupSurface { slot: PopupSlot::Menu, generation: menu.generation };
+        let surface = PopupSurface { slot: PopupSlot::Menu, generation: self.router.popup_generation(PopupSlot::Menu)? };
         let rect = ctk_scene::Rect::new(menu.origin[0], menu.origin[1], menu.logical_size[0] as f32, menu.logical_size[1] as f32);
         if captured.map_or_else(|| rect.contains(pos), |owner| owner == surface) {
             Some((surface, [pos[0] - rect.x, pos[1] - rect.y]))
@@ -845,7 +845,7 @@ impl ShellBridge {
                     });
                 }
                 self.router
-                    .set_popup_generation(spec.slot, Some(spec.generation));
+                    .set_popup_generation(spec.slot, spec.input_generation());
                 let _ = self.comp_tx.send(CompMsg::PopupConfigure {
                     slot: spec.slot,
                     generation: spec.generation,

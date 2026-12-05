@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use ctk_scene::{
-    ClipId, ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectTree, Rect,
+    ClipId, ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, EffectTree, Rect,
     SceneTransaction, ScrollNode, ScrollOffset, ScrollTree, Size, TransformId, TransformTree,
 };
 
@@ -104,6 +104,11 @@ pub struct SpliceOffsets {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PaintPosition { pub commands: usize, pub hits: usize }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PaintOverlay {
+    pub start: PaintPosition, pub end: PaintPosition, pub generation: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RetainedSubtree<T, O> {
     pub revision: u64,
@@ -114,7 +119,7 @@ pub struct RetainedSubtree<T, O> {
     transforms: Vec<SubtreeTransform>,
     pub(crate) hits: Vec<HitEntry<T>>,
     hit_owners: Vec<O>,
-    pub(crate) overlays: Vec<std::ops::Range<PaintPosition>>,
+    pub(crate) overlays: Vec<PaintOverlay>,
     distinct_hit_owners: Vec<O>,
     still_backdrops: Vec<StillBackdropRect>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
@@ -166,7 +171,7 @@ pub struct SubtreeBuilder<T, O> {
     pub scrolls: ScrollTree,
     pub hits: HitRegistry<T>,
     hit_owners: Vec<O>,
-    pub(crate) overlays: Vec<std::ops::Range<PaintPosition>>,
+    pub(crate) overlays: Vec<PaintOverlay>,
     pub interaction: InteractionSnapshot<O, T>,
     pub transforms: Vec<SubtreeTransform>,
     pub still_backdrops: Vec<StillBackdropRect>,
@@ -521,9 +526,12 @@ impl<T, O> RetainedSubtree<T, O> {
 
     pub(crate) fn splice_overlays(&self, offsets: SpliceOffsets, translation: [f32; 2],
         target: &mut SubtreeSpliceTarget<'_, T, O>, mut fallback_owner: impl FnMut(&T) -> O,
+        surface_ranges: &mut Vec<(u64, std::ops::Range<usize>)>,
     ) where T: Clone, O: Clone {
         for range in &self.overlays {
-            self.splice_paint(range.clone(), offsets, translation, target, &mut fallback_owner);
+            let start = target.list.commands.len();
+            self.splice_paint(range.start..range.end, offsets, translation, target, &mut fallback_owner);
+            if let Some(generation) = range.generation { surface_ranges.push((generation, start..target.list.commands.len())); }
         }
     }
 
@@ -547,27 +555,204 @@ impl<T, O> RetainedSubtree<T, O> {
 
 fn rebase_draw_cmd_clip(cmd: &DrawCmd, clip_offset: ClipOffset) -> DrawCmd {
     if clip_offset.is_zero() { return cmd.clone(); }
-    let shift = |clip: Option<ClipId>| clip.map(|c| clip_offset.rebase(c));
     let mut copy = cmd.clone();
-    match &mut copy {
-        DrawCmd::QuadSdf { clip, .. }
-        | DrawCmd::Popover { clip, .. }
-        | DrawCmd::ShadowSdf { clip, .. }
-        | DrawCmd::GlassPanel { clip, .. }
-        | DrawCmd::GlassPath { clip, .. }
-        | DrawCmd::StrokeQuad { clip, .. }
-        | DrawCmd::RingArc { clip, .. }
-        | DrawCmd::GlassArc { clip, .. }
-        | DrawCmd::ConcaveFillet { clip, .. }
-        | DrawCmd::StepArea { clip, .. }
-        | DrawCmd::Polyline { clip, .. }
-        | DrawCmd::GlyphRun { clip, .. }
-        | DrawCmd::Image { clip, .. }
-        | DrawCmd::Icon { clip, .. }
-        | DrawCmd::PunchHole { clip, .. } => *clip = shift(*clip),
-        DrawCmd::FillQuad(quad) => quad.clip = shift(quad.clip),
-        DrawCmd::Custom(draw) => draw.clip = shift(draw.clip),
-        DrawCmd::TextRun(run) => run.clip = shift(run.clip),
-    }
+    let clip = copy.properties_mut().1;
+    *clip = clip.map(|id| clip_offset.rebase(id));
     copy
+}
+
+#[derive(Default)]
+struct SurfaceProperties {
+    transforms: HashMap<TransformId, TransformId>,
+    clips: HashMap<ClipId, ClipId>,
+    effects: HashMap<EffectId, EffectId>,
+}
+
+impl SurfaceProperties {
+    fn transform(&mut self, id: TransformId, source: &TransformTree, child: &mut TransformTree, origin: Rect) -> TransformId {
+        *self.transforms.entry(id).or_insert_with(|| {
+            let [x, y] = source.world_offset(id);
+            child.push(None, [x - origin.x, y - origin.y], source.world_scale(id))
+        })
+    }
+
+    fn clip(&mut self, id: ClipId, source: &ClipTree, transforms: &TransformTree, child: &mut SceneTransaction, origin: Rect) -> Option<ClipId> {
+        if let Some(&existing) = self.clips.get(&id) { return Some(existing); }
+        let node = *source.get(id)?;
+        let transform = self.transform(node.transform, transforms, &mut child.transforms, origin);
+        let local = child.clips.push(ClipNode { parent: None, transform, ..node });
+        self.clips.insert(id, local);
+        let parent = node.parent.and_then(|parent| self.clip(parent, source, transforms, child, origin));
+        child.clips.get_mut(local).unwrap().parent = parent;
+        Some(local)
+    }
+}
+
+pub(crate) fn take_surface_commands(scene: &mut SceneTransaction, range: std::ops::Range<usize>) -> Option<(Rect, SceneTransaction)> {
+    let list = &scene.display_list;
+    let window = Rect::new(0., 0., list.viewport.width, list.viewport.height);
+    let visible = |cmd: &DrawCmd| {
+        let bounds = cmd.world_bounds(&scene.transforms).intersect(window);
+        cmd.clip().and_then(|id| scene.clips.resolved(id, &scene.transforms))
+            .map_or(bounds, |(clip, _)| bounds.intersect(clip))
+    };
+    let paint = list.commands.get(range.clone())?.iter().try_fold(Rect::ZERO, |bounds, cmd| {
+        match cmd {
+            DrawCmd::PunchHole { .. }
+            | DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::MovingOwnsBlur, .. }
+            | DrawCmd::GlassPath { mode: ctk_scene::GlassMode::MovingOwnsBlur, .. }
+            | DrawCmd::GlassArc { mode: ctk_scene::GlassMode::MovingOwnsBlur, .. } => None,
+            _ => Some(bounds.union(visible(cmd))),
+        }
+    })?;
+    if paint.is_empty() { return None; }
+    let bounds = Rect::from_min_max(paint.x.floor(), paint.y.floor(), paint.max_x().ceil(), paint.max_y().ceil()).intersect(window);
+    if list.commands[range.end..].iter().any(|cmd| !bounds.intersect(visible(cmd)).is_empty()) { return None; }
+    let mut child = SceneTransaction::empty(Size::new(bounds.width, bounds.height), list.scale);
+    let mut properties = SurfaceProperties::default();
+    let mut commands = Vec::with_capacity(range.len());
+    for mut cmd in Arc::make_mut(&mut scene.display_list).commands.drain(range) {
+        let (transform, clip, effect) = cmd.properties_mut();
+        *transform = properties.transform(*transform, &scene.transforms, &mut child.transforms, bounds);
+        *clip = clip.and_then(|id| properties.clip(id, &scene.clips, &scene.transforms, &mut child, bounds));
+        *effect = *properties.effects.entry(*effect).or_insert_with(|| {
+            let opacity = scene.effects.effective_opacity(*effect);
+            if opacity == 1. { EffectId::ROOT } else { child.effects.push(None, opacity) }
+        });
+        commands.push(cmd);
+    }
+    Arc::get_mut(&mut child.display_list).unwrap().commands = commands;
+    child.transforms.resolve();
+    Some((bounds, child))
+}
+
+#[cfg(test)]
+mod overlay_surface_tests {
+    use super::*;
+    use accesskit::{Node, NodeId, Role};
+    use crate::{BuildInputs, Component, Components, PaintCtx, StableTransformPool};
+    use ctk_scene::{Color, Radii};
+
+    struct Panel { overlaps: bool }
+
+    impl Component for Panel {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
+            out.declare(Rect::new(0., 0., 80., 40.)).fill(Color::WHITE).finish();
+            let scope = out.begin_overlay();
+            let tx = out.alloc_transform(&StableTransformPool::new(), 1, [69.25, 5.5], [2., 1.]);
+            out.with_transform(tx, |out| {
+                out.with_clip(Rect::new(2., 1., 20., 14.), Radii::uniform(2.), |out| {
+                    out.declare(Rect::new(0., 0., 20., 20.)).fill(Color::WHITE).finish();
+                });
+            });
+            out.hit_raw(Rect::new(74., 8., 5., 4.), None, 7);
+            out.a11y(Some(NodeId(1)), NodeId(7), || Node::new(Role::Button));
+            out.end_surface_overlay(scope, 10);
+            let scope = out.begin_overlay();
+            let x = if self.overlaps { 75. } else { 2. };
+            out.declare(Rect::new(x, 8., 3., 2.)).fill(Color::WHITE).finish();
+            out.end_overlay(scope);
+        }
+    }
+
+    fn assemble(components: &mut Components<Panel>, size: [f32; 2]) -> SceneTransaction {
+        let mut assembly = SceneAssembly::new(TransformTree::new(), size, 1.25, 0.);
+        components.build_scene(&(), size, 1.25, &mut assembly.splice_target());
+        let (scene, hits, _) = assembly.finalize(size, 0., 1, true, 0, &mut PodDamageTracker::new(), &CompositorMotionState::new());
+        assert_eq!(hits.hit_test_owned([75., 9.]).map(|(_, owner, target, _)| (owner, *target)), Some((1, 7)));
+        scene
+    }
+
+    #[test]
+    fn retained_surface_rebases_only_its_visible_paint_and_keeps_mounted_input() {
+        let mut components = Components::new();
+        components.push(Panel { overlaps: false });
+        let mut previous = None;
+        for frame in 0..2 {
+            let mut parent = assemble(&mut components, [80., 40.]);
+            if frame == 1 {
+                parent.transforms.push(None, [20., 10.], [1., 1.]);
+                parent.transforms.resolve();
+                parent.dirty_rects.push(Rect::new(1., 2., 3., 4.));
+                parent.full_redraw = false;
+            }
+            let before = parent.clone();
+            assert!(components.take_overlay_surface(9, &mut parent).is_none());
+            let (rect, surface) = components.take_overlay_surface(10, &mut parent).expect("native surface");
+            assert_eq!(rect, Rect::new(73., 6., 7., 15.));
+            assert_eq!(surface.display_list.viewport, Size::new(7., 15.));
+            assert_eq!(surface.display_list.scale, 1.25);
+            assert_eq!(surface.display_list.commands.len(), 1);
+            assert_eq!(parent.display_list.commands, [before.display_list.commands[0].clone(), before.display_list.commands[2].clone()]);
+            let local = &surface.display_list.commands[0];
+            let original = &before.display_list.commands[1];
+            assert_eq!(local.world_bounds(&surface.transforms), original.world_bounds(&parent.transforms).translate(-rect.x, -rect.y));
+            let (clip, radii) = before.clips.resolved(original.clip().unwrap(), &before.transforms).unwrap();
+            assert_eq!(surface.clips.resolved(local.clip().unwrap(), &surface.transforms), Some((clip.translate(-rect.x, -rect.y), radii)));
+            assert_eq!(parent.hit_regions, before.hit_regions);
+            assert!(!parent.hit_regions.0.is_empty());
+            assert_eq!(surface.hit_regions, Default::default());
+            assert!(surface.dirty_rects.is_empty() && surface.full_redraw);
+            let semantics = components.build_accessibility(&(), TreeBuilder::new(NodeId(1), NodeId(1)), Node::new(Role::Window));
+            assert!(semantics.nodes.iter().any(|(id, node)| *id == NodeId(7) && node.role() == Role::Button));
+            if let Some(previous) = &previous { assert_eq!(previous, &surface); }
+            previous = Some(surface);
+        }
+    }
+
+
+    #[test]
+    fn mounted_native_surface_covers_fractional_parent_edge_and_damages_its_vacated_pixels() {
+        let mut components = Components::new();
+        components.push(Panel { overlaps: false });
+        let mut stack = crate::PopupStack::<(), ()>::new();
+        let mut parent = assemble(&mut components, [79.5, 40.]);
+        let rect = Rect::new(73., 6., 6.5, 15.);
+        parent.hit_regions.1 = Some(ctk_scene::NonmodalTransient {
+            generation: 10, opener: Rect::new(3., 2., 5., 4.), bounds: ctk_scene::PopupOutline::rectangular(rect),
+        });
+        parent.full_redraw = false;
+        parent.dirty_rects.clear();
+        stack.sync_mounted_surface(&mut components, &mut parent);
+        let spec = stack.surface_spec(crate::PopupSlot::Menu, 1.25, || panic!("mounted paint owns its theme")).unwrap();
+        assert_eq!(spec.placed_origin, Some([73., 6.]));
+        assert_eq!(spec.logical_size, [7, 15]);
+        assert_eq!(parent.dirty_rects, [rect]);
+        parent.hit_regions.1 = None;
+        parent.dirty_rects.clear();
+        stack.sync_mounted_surface(&mut components, &mut parent);
+        assert_eq!(parent.dirty_rects, [rect]);
+        assert!(stack.mounted_surface_generation().is_none());
+    }
+
+    #[test]
+    fn parent_destination_reads_stay_in_the_original_surface() {
+        let mut components = Components::new();
+        components.push(Panel { overlaps: false });
+        let mut parent = assemble(&mut components, [80., 40.]);
+        let cmd = &mut Arc::make_mut(&mut parent.display_list).commands[1];
+        *cmd = DrawCmd::PunchHole { rect: Rect::new(73., 7., 6., 12.), transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT };
+        let before = parent.clone();
+        assert!(components.take_overlay_surface(10, &mut parent).is_none());
+        assert_eq!(parent, before);
+    }
+
+    #[test]
+    fn later_overlapping_overlay_keeps_original_scene_and_z_order() {
+        let mut components = Components::new();
+        components.push(Panel { overlaps: true });
+        let mut parent = assemble(&mut components, [80., 40.]);
+        let original = parent.clone();
+        assert!(components.take_overlay_surface(10, &mut parent).is_none());
+        assert_eq!(parent, original);
+        assert!(Arc::ptr_eq(&parent.display_list, &original.display_list));
+    }
 }

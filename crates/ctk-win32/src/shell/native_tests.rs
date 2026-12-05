@@ -100,6 +100,46 @@ fn native_maximize_restore_and_dpi_publish_the_actual_client_allocation() {
 }
 
 #[test]
+fn input_transparent_panel_preserves_parent_capture_and_command_menu_replaces_it() {
+    let window = NativeWindow::new("ctk.test.nonmodal-paint-surface");
+    let scale = window.shared.shell.layout.load().scale as f32;
+    let point = |x: f32, y: f32| ((x * scale).round() as isize) | (((y * scale).round() as isize) << 16);
+    let mut hits = ctk_scene::HitRegionBuilder::new();
+    hits.push(Rect::new(10., 10., 400., 250.), true, None);
+    window.shared.ui.publish_presented_hits(19, hits.build());
+    let visible = Rect::new(60., 60., 120., 120.);
+    let open = |generation, grab, input_region| window.command(ShellCmd::OpenPopup(PopupOpenSpec {
+        slot: PopupSlot::Menu, generation, grab, input_region: Some(input_region), placed_origin: Some([visible.x, visible.y]),
+        logical_size: [120, 120], anchor_rect: Rect::new(50., 50., 10., 10.), opened_input_ns: 1000,
+    }));
+    open(3, false, ctk_scene::HitTestRegions::default());
+    window.message(WM_LBUTTONDOWN, 1, point(100., 100.));
+    window.message(WM_MOUSEMOVE, 1, point(240., 120.));
+    window.message(WM_LBUTTONUP, 0, point(240., 120.));
+    let mut packets = Vec::new();
+    for message in window.ui.try_iter() {
+        match message {
+            ShellUiMsg::Pointer { phase, press_grant, position_logical: [x, _], .. } =>
+                packets.push((phase, press_grant.is_some(), x.round() as i32)),
+            ShellUiMsg::PopupDismissed { .. } => panic!("the transparent popup consumed the parent click"),
+            _ => {}
+        }
+    }
+    assert_eq!(packets.first(), Some(&(PointerPhase::Down, true, 100)));
+    assert!(packets.contains(&(PointerPhase::Move, false, 240)));
+    assert_eq!(packets.last(), Some(&(PointerPhase::Up, false, 240)));
+
+    let mut menu_hits = ctk_scene::HitRegionBuilder::new();
+    menu_hits.push(Rect::new(0., 0., visible.width, visible.height), true, None);
+    open(4, true, menu_hits.build());
+    window.message(WM_LBUTTONDOWN, 1, point(100., 100.));
+    assert!(window.ui.try_iter().any(|message| matches!(message, ShellUiMsg::PopupPointerClick {
+        generation: 4, position_logical: [x, y], ..
+    } if (x - 40.).abs() < 1. && (y - 40.).abs() < 1.)));
+    window.message(WM_LBUTTONUP, 0, point(100., 100.));
+}
+
+#[test]
 fn captured_client_reentry_applies_the_current_native_cursor_without_setcursor() {
     let window = NativeWindow::new("ctk.test.native-cursor-source");
     window.message(WM_SETCURSOR, window.hwnd().0 as usize, HTCLIENT as isize);

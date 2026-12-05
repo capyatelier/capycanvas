@@ -483,6 +483,14 @@ struct MenuTouchTarget {
 }
 
 #[derive(Clone, Debug)]
+struct MountedSurface {
+    generation: u64,
+    spec: crate::PopupSurfaceSpec,
+    scene: SceneTransaction,
+    bounds: Rect,
+}
+
+#[derive(Clone, Debug)]
 pub struct PopupStack<M, A> {
     menus: Vec<PopupModel<M, A>>,
     prefer_pages: bool,
@@ -492,6 +500,8 @@ pub struct PopupStack<M, A> {
     last_style: Option<MenuStyle>,
     last_viewport: Option<Rect>,
     next_id: u64,
+    menu_surface_id: u64,
+    mounted_surface: Option<MountedSurface>,
     content_rev: u64,
 }
 
@@ -506,6 +516,8 @@ impl<M, A> Default for PopupStack<M, A> {
             last_style: None,
             last_viewport: None,
             next_id: 1,
+            menu_surface_id: 0,
+            mounted_surface: None,
             content_rev: 1,
         }
     }
@@ -650,6 +662,13 @@ impl<M, A> PopupStack<M, A> {
         id
     }
 
+    pub fn menu_surface_id(&self) -> u64 { self.menu_surface_id }
+
+    fn reserve_menu_surface(&mut self) -> u64 {
+        self.menu_surface_id = self.alloc_id();
+        self.menu_surface_id
+    }
+
     pub fn open_menu(
         &mut self,
         menu: M,
@@ -659,7 +678,7 @@ impl<M, A> PopupStack<M, A> {
         style: &MenuStyle,
         input_ns: u64,
     ) -> &PopupModel<M, A> {
-        let id = self.alloc_id();
+        let id = self.reserve_menu_surface();
         self.tooltip = TooltipPhase::Idle;
         self.last_style = Some(*style);
         let mut model = PopupModel::from_sections(id, menu, title, sections, anchor_rect, style, input_ns);
@@ -1152,7 +1171,37 @@ impl<M, A> PopupStack<M, A> {
         out
     }
 
+    fn mounted_surface(&self, slot: crate::PopupSlot) -> Option<&MountedSurface> {
+        self.mounted_surface.as_ref().filter(|s| slot == crate::PopupSlot::Menu && s.spec.id == self.menu_surface_id)
+    }
+
+    pub fn mounted_surface_generation(&self) -> Option<u64> {
+        self.mounted_surface(crate::PopupSlot::Menu).map(|s| s.generation)
+    }
+
+    pub fn sync_mounted_surface<C: crate::Component>(&mut self, components: &mut crate::Components<C>, parent: &mut SceneTransaction) {
+        let old = self.mounted_surface.take();
+        self.mounted_surface = parent.hit_regions.1.filter(|_| self.menus.is_empty()).and_then(|receipt| {
+            let (bounds, scene) = components.take_overlay_surface(receipt.generation, parent)?;
+            let previous = old.as_ref().filter(|s| s.generation == receipt.generation && s.spec.id == self.menu_surface_id);
+            let id = previous.map_or_else(|| self.reserve_menu_surface(), |s| s.spec.id);
+            let content_rev = previous.map_or(1, |s| s.spec.content_rev.saturating_add(u64::from(s.scene != scene)));
+            let spec = crate::PopupSurfaceSpec {
+                id, anchor_rect: receipt.opener, placed_origin: Some([bounds.x, bounds.y]),
+                logical_size: [bounds.width.ceil() as u32, bounds.height.ceil() as u32],
+                grab: false, opened_input_ns: 0, content_rev, scale_bits: scene.display_list.scale.to_bits(),
+            };
+            Some(MountedSurface { generation: receipt.generation, spec, scene, bounds })
+        });
+        let before = old.as_ref().map(|s| s.bounds);
+        let after = self.mounted_surface.as_ref().map(|s| s.bounds);
+        if before != after && !parent.full_redraw {
+            parent.dirty_rects.extend(before.into_iter().chain(after));
+        }
+    }
+
     pub fn surface_spec(&self, slot: crate::PopupSlot, scale: f32, theme_revision: impl FnOnce() -> u64) -> Option<crate::PopupSurfaceSpec> {
+        if let Some(surface) = self.mounted_surface(slot) { return Some(surface.spec); }
         let (model, bounds) = match slot {
             crate::PopupSlot::Menu => (self.root_menu()?, self.menu_bounds()?),
             crate::PopupSlot::Tooltip => {
@@ -1170,6 +1219,7 @@ impl<M, A> PopupStack<M, A> {
 
     pub fn surface_scene<C: Copy, Th>(&self, slot: crate::PopupSlot, class: C, scale: f32, theme: &Th) -> Option<SceneTransaction>
     where Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog + crate::style::TooltipCatalog {
+        if let Some(surface) = self.mounted_surface(slot) { return Some(surface.scene.clone()); }
         match slot {
             crate::PopupSlot::Menu => self.menu_scene(class, scale, theme),
             crate::PopupSlot::Tooltip => Some(super::TooltipPopup { class: Default::default(), popup: self.tooltip()?, scale }.scene(theme)),

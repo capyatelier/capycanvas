@@ -338,7 +338,7 @@ fn paint_preview_overlay(
     let bm_key = hash_key((9u8, tile_id));
     let bm_state = ctx.interaction_for_action(bm_key, None);
     let vp = Rect::from_size(ctx.viewport);
-    ctx.with_overlay(|ctx| {
+    ctx.with_overlay(None, |ctx| {
         if let Some(pl) = paint_brush_slider_preview(&mut ctx.paint, ctx.theme, &BrushSliderPreviewSpec {
             control, tile_style, axis, value, handle_rect, strip_rect, viewport: vp,
             stamp_texture: stamp, bookmarked,

@@ -1090,6 +1090,7 @@ impl ShellState {
             let _ = tree.set_popup_placement(spec.slot, offset_phys, size_phys, true);
         }
         self.commit_popup_placement();
+        self.router.set_popup_generation(spec.slot, spec.input_generation());
         let active = ActivePopupRect {
             input_region: spec.input_region,
             generation: spec.generation,
@@ -1099,8 +1100,6 @@ impl ShellState {
             PopupSlot::Menu => self.menu_popup = Some(active),
             PopupSlot::Tooltip => self.tooltip_popup = Some(active),
         }
-        self.router
-            .set_popup_generation(spec.slot, Some(spec.generation));
         let _ = self.comp_tx.send(CompMsg::PopupConfigure {
             slot: spec.slot,
             generation: spec.generation,

@@ -609,9 +609,9 @@ pub enum DrawCmd {
     },
 }
 
-impl DrawCmd {
-    fn meta(&self) -> (TransformId, Option<ClipId>, EffectId) {
-        match self {
+macro_rules! command_properties {
+    ($command:expr, $($borrow:tt)+) => {
+        match $command {
             Self::QuadSdf { transform, clip, effect, .. }
             | Self::Popover { transform, clip, effect, .. }
             | Self::ShadowSdf { transform, clip, effect, .. }
@@ -626,11 +626,22 @@ impl DrawCmd {
             | Self::GlyphRun { transform, clip, effect, .. }
             | Self::Image { transform, clip, effect, .. }
             | Self::Icon { transform, clip, effect, .. }
-            | Self::PunchHole { transform, clip, effect, .. } => (*transform, *clip, *effect),
-            Self::FillQuad(fill) => (fill.transform, fill.clip, fill.effect),
-            Self::TextRun(run) => (run.transform, run.clip, run.effect),
-            Self::Custom(draw) => (draw.transform, draw.clip, draw.effect),
+            | Self::PunchHole { transform, clip, effect, .. } => (transform, clip, effect),
+            Self::FillQuad(fill) => ($($borrow)+ fill.transform, $($borrow)+ fill.clip, $($borrow)+ fill.effect),
+            Self::TextRun(run) => ($($borrow)+ run.transform, $($borrow)+ run.clip, $($borrow)+ run.effect),
+            Self::Custom(draw) => ($($borrow)+ draw.transform, $($borrow)+ draw.clip, $($borrow)+ draw.effect),
         }
+    };
+}
+
+impl DrawCmd {
+    fn meta(&self) -> (TransformId, Option<ClipId>, EffectId) {
+        let (transform, clip, effect) = command_properties!(self, &);
+        (*transform, *clip, *effect)
+    }
+
+    pub fn properties_mut(&mut self) -> (&mut TransformId, &mut Option<ClipId>, &mut EffectId) {
+        command_properties!(self, &mut)
     }
 
     pub fn transform(&self) -> TransformId { self.meta().0 }

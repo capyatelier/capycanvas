@@ -1019,12 +1019,12 @@ impl CtkApp for CapyCtkApp {
                     InputOutcome::default()
                 }
             }
-            AppInput::PopupDismissed { slot, .. } => {
-                let changed = match slot {
-                    PopupSlot::Menu => self.host.close_menu_popup(),
-                    PopupSlot::Tooltip => self.host.close_tooltip_popup(),
-                };
-                AppDirty { rebuild: changed && slot == PopupSlot::Menu, a11y: changed }.into()
+            AppInput::PopupDismissed { slot: PopupSlot::Menu, generation } => {
+                let result = self.host.dismiss_native_menu(generation);
+                self.convert_outcome(result, 0)
+            }
+            AppInput::PopupDismissed { slot: PopupSlot::Tooltip, .. } => {
+                AppDirty { a11y: self.host.close_tooltip_popup(), ..Default::default() }.into()
             }
             AppInput::TransientDismissed { generation, now_ns } => {
                 let out = self.host.dismiss_panel_transient(Some(generation));
@@ -1242,7 +1242,7 @@ impl CtkApp for CapyCtkApp {
         }
         let built = self
             .host
-            .build_scene(vp, scale, self.env_dark_override, now_ns);
+            .build_native_scene(vp, scale, self.env_dark_override, now_ns);
         let mut actions: Vec<CapyAction> = built
             .actions
             .into_iter()
@@ -1358,6 +1358,7 @@ impl CtkApp for CapyCtkApp {
 #[cfg(test)]
 mod tests {
     mod surface_pro { include!("tests/surface_pro.rs"); }
+    mod native_panel_popup { include!("tests/native_panel_popup.rs"); }
     use ctk_runtime::state::SurfaceSize;
     use ctk_runtime::ui::OutcomeOp;
     use layer_ui::CloseDecision;

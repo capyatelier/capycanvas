@@ -272,6 +272,7 @@ impl<K: Eq + Hash + Clone> SemanticLayout<K> {
 
 pub struct Components<C: Component> {
     entries: Vec<C>,
+    surface_ranges: Vec<(u64, std::ops::Range<usize>)>,
     index: HashMap<C::Key, usize>,
     caches: HashMap<C::Key, ComponentCache<C>>,
     mounts: MountRegistry<C::Key>,
@@ -294,7 +295,7 @@ impl<C: Component> Default for Components<C> {
 impl<C: Component> Components<C> {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
+            entries: Vec::new(), surface_ranges: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), gestures: None, interaction: InteractionState::default(),
@@ -694,6 +695,7 @@ impl<C: Component> Components<C> {
             static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             VERIFY.get_or_init(|| std::env::var_os("CTK_VERIFY_RETAINED").is_some())
         };
+        self.surface_ranges.clear();
         let mut overlays = Vec::new();
         for component in &mut self.entries {
             if !component.visible(ctx) { continue; }
@@ -753,7 +755,7 @@ impl<C: Component> Components<C> {
             on_spliced(&*component, subtree, translation);
         }
         for (key, translation, offsets) in overlays {
-            self.caches[&key].subtree.splice_overlays(offsets, translation, target, |_| key.clone());
+            self.caches[&key].subtree.splice_overlays(offsets, translation, target, |_| key.clone(), &mut self.surface_ranges);
         }
         if self.focus.reconcile_mounts(&self.mounts) {
             if let Some(ref r) = prev_render { self.interaction.bump(r); }
@@ -765,6 +767,15 @@ impl<C: Component> Components<C> {
                 let _ = self.focus.set_focus(Some(fallback), FocusModality::Programmatic);
             }
         }
+    }
+
+    pub fn take_overlay_surface(&mut self, generation: u64, scene: &mut ctk_scene::SceneTransaction) -> Option<(Rect, ctk_scene::SceneTransaction)> {
+        let mut ranges = self.surface_ranges.iter().filter(|(id, _)| *id == generation);
+        let commands = ranges.next()?.1.clone();
+        if ranges.next().is_some() { return None; }
+        let surface = crate::retained::take_surface_commands(scene, commands)?;
+        self.surface_ranges.clear();
+        Some(surface)
     }
 
     pub fn build_accessibility<'p>(

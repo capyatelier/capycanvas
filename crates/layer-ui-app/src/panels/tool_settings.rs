@@ -141,10 +141,11 @@ impl PanelModule for ToolSettingsPanel {
         if let Some((id, anchor)) = opener && let Some(setting) = ctx.snapshot.brush.tool_panel_settings().find(|s| s.id == id) {
             let loc = &ctx.snapshot.settings.localization;
             let vp = Rect::from_size(ctx.viewport);
-            ctx.with_overlay(|ctx| {
+            let generation = self.generation(ctx.panel_mount);
+            ctx.with_overlay(Some(generation), |ctx| {
                 let title = loc.text(layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS);
                 let popup = layer_ui_kit::components::number_row::PenDynamicsPopover::paint(&mut ctx.paint, ctx.theme, anchor, vp, &title, setting);
-                ctx.bind_popover(popup.outline, anchor, self.generation(ctx.panel_mount), DYNAMICS_SURFACE);
+                ctx.bind_popover(popup.outline, anchor, generation, DYNAMICS_SURFACE);
                 for (i, dynamic) in setting.details.dynamics.iter().enumerate() {
                     let amount = &dynamic.setting;
                     let rect = popup.row(i);
