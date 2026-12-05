@@ -1,117 +1,62 @@
 use super::*;
-use std::collections::BTreeMap;
-
-#[derive(Clone, Copy)]
-struct Contact {
-    row: u64,
-    origin: [f32; 2],
-    position: [f32; 2],
-    time_ns: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LayerGesture {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerGesture {
     Opacity(u64),
     Contents(u64),
     Merge(u64, u64),
 }
 
+impl LayerGesture {
+    pub fn recognized(rows: [u64; 2], intent: contact_gestures::Intent,
+        pinch: Option<contact_gestures::PairMotion>, slop: f32) -> Option<Self> {
+        use contact_gestures::Intent;
+        let [first, last] = rows;
+        match intent {
+            Intent::Tap(2) if first == last => Some(Self::Opacity(first)),
+            Intent::Hold if first == last => Some(Self::Contents(first)),
+            Intent::Transform | Intent::QuickPinch { .. } if first != last
+                && pinch.is_some_and(|p| p.converged(slop, 0.55)) => Some(Self::Merge(first, last)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LayerTouches {
-    surface: u64,
     pub epoch: u64,
-    contacts: BTreeMap<u64, Contact>,
-    pair: Option<[Contact; 2]>,
-    first_ns: u64,
-    last_ns: u64,
-    lift_ns: Option<u64>,
-    hold_ns: Option<u64>,
-    candidate: Option<LayerGesture>,
-    failed: bool,
-    moved: bool,
-    claimed: bool,
-    finished: bool,
+    contacts: contact_gestures::Contacts,
+    rows: [Option<u64>; 2],
 }
 
 impl LayerTouches {
-    pub(super) fn active(&self) -> bool { !self.contacts.is_empty() }
     pub(super) fn pending(&self) -> bool {
-        self.claimed && !self.failed && !self.finished && !self.moved && self.lift_ns.is_none()
-            && self.pair.is_some_and(|pair| pair[0].row == pair[1].row)
+        self.contacts.repeat_fingers() == 2 && self.rows[0] == self.rows[1] && self.contacts.decided().is_none() && self.contacts.repeat_pending()
     }
-    pub(super) fn hold_deadline(&self) -> Option<u64> { self.hold_ns }
-    pub(super) fn cancel(&mut self) { self.failed = true; self.hold_ns = None; }
-    pub(super) fn advance(&mut self, now_ns: u64, policy: TouchPolicy) -> Option<LayerGesture> {
-        if !self.pending() { return None; }
-        let deadline = self.hold_ns.get_or_insert(now_ns.saturating_add(u64::from(policy.tap_ms) * 1_000_000));
-        if now_ns < *deadline { return None; }
-        self.finished = true;
-        Some(LayerGesture::Contents(self.pair?[0].row))
+    pub(super) fn hold_deadline(&self) -> Option<u64> { self.contacts.repeat_deadline() }
+    pub(super) fn cancel(&mut self) { self.contacts.cancel(); }
+    pub(super) fn advance(&mut self, now_ns: u64) -> Option<LayerGesture> {
+        if self.pending() && self.contacts.advance(now_ns).is_some() { Some(LayerGesture::Contents(self.rows[0]?)) } else { None }
     }
     pub(super) fn contact(&mut self, input: &UiInput, epoch: u64, policy: TouchPolicy) -> (bool, Option<LayerGesture>) {
+        use contact_gestures::Intent;
         let UiInput::LayerTouch { surface, id, phase, position, row, time_ns } = *input else { return (false, None); };
-        if phase == ContactPhase::Down && !self.active() {
-            *self = Self { surface, epoch, first_ns: time_ns, ..Self::default() };
+        if phase == ContactPhase::Down && !self.contacts.active() { self.epoch = epoch; self.rows = [None; 2]; }
+        if !self.contacts.in_scope(surface, phase.into()) || (phase != ContactPhase::Down && self.contacts.contact_position(id).is_none()) {
+            return (false, None);
         }
-        if surface != self.surface { self.cancel(); return (false, None); }
-        self.failed |= epoch != self.epoch || time_ns == 0 || self.contacts.get(&id).is_some_and(|contact| time_ns < contact.time_ns)
-            || !position.into_iter().all(f32::is_finite);
-        self.last_ns = self.last_ns.max(time_ns);
-        let mut action = None;
-        match phase {
-            ContactPhase::Down => {
-                self.failed |= self.lift_ns.is_some() || self.contacts.contains_key(&id) || row.is_none();
-                self.first_ns = self.first_ns.min(time_ns);
-                self.contacts.insert(id, Contact { row: row.unwrap_or(0), origin: position, position, time_ns });
-                if self.contacts.len() == 2 {
-                    self.claimed = true;
-                    self.failed |= self.moved || time_ns.saturating_sub(self.first_ns) > u64::from(policy.tap_ms) * 1_000_000;
-                    let mut contacts = self.contacts.values().copied();
-                    self.pair = Some([contacts.next().unwrap(), contacts.next().unwrap()]);
-                } else if self.contacts.len() > 2 { self.failed = true; }
+        if phase == ContactPhase::Down && let Some(slot) = self.rows.get_mut(self.contacts.repeat_fingers()) { *slot = row; }
+        let eligible = self.epoch == epoch && (phase != ContactPhase::Down || row.is_some());
+        let intent = self.contacts.contact(id, phase.into(), Some(position), time_ns, policy.into(), eligible);
+        let action = match self.rows {
+            [Some(first), Some(last)] if phase == ContactPhase::Up => {
+                let pair = self.contacts.released_pair(policy.into());
+                intent.or_else(|| pair.map(|_| Intent::Transform))
+                    .and_then(|kind| LayerGesture::recognized([first, last], kind, pair, policy.slop))
             }
-            ContactPhase::Move | ContactPhase::Up => {
-                let Some(contact) = self.contacts.get_mut(&id) else { return (self.claimed, None); };
-                contact.position = position;
-                contact.time_ns = time_ns;
-                self.moved |= (position[0] - contact.origin[0]).hypot(position[1] - contact.origin[1]) > policy.slop;
-                if phase == ContactPhase::Up {
-                    if self.lift_ns.is_none() {
-                        self.candidate = self.recognize(policy);
-                        self.lift_ns = Some(time_ns);
-                    }
-                    self.contacts.remove(&id);
-                    if !self.active() && !self.failed && !self.finished
-                        && time_ns.saturating_sub(self.lift_ns.unwrap_or(time_ns)) <= u64::from(policy.tap_ms) * 1_000_000 {
-                        action = self.candidate.take();
-                        self.finished = true;
-                    }
-                }
-            }
-            ContactPhase::Cancel => { self.contacts.remove(&id); self.cancel(); }
-        }
-        (self.claimed, action)
-    }
-    fn recognize(&self, policy: TouchPolicy) -> Option<LayerGesture> {
-        let origins = self.pair?;
-        let mut contacts = self.contacts.values().copied();
-        let current = [contacts.next()?, contacts.next()?];
-        let delta: [[f32; 2]; 2] = std::array::from_fn(|i| std::array::from_fn(|axis| current[i].position[axis] - origins[i].origin[axis]));
-        if origins[0].row == origins[1].row {
-            if !self.moved && self.last_ns.saturating_sub(self.first_ns) <= u64::from(policy.tap_ms) * 1_000_000 {
-                return Some(LayerGesture::Opacity(origins[0].row));
-            }
-        } else {
-            let before = [origins[1].origin[0] - origins[0].origin[0], origins[1].origin[1] - origins[0].origin[1]];
-            let after = [current[1].position[0] - current[0].position[0], current[1].position[1] - current[0].position[1]];
-            let length = before[0].hypot(before[1]);
-            if length >= policy.slop * 4. && after[0].hypot(after[1]) < length * 0.55
-                && delta[0][0] * before[0] + delta[0][1] * before[1] > policy.slop * length
-                && delta[1][0] * before[0] + delta[1][1] * before[1] < -policy.slop * length {
-                return Some(LayerGesture::Merge(origins[0].row, origins[1].row));
-            }
-        }
-        None
+            _ => None,
+        };
+        (self.contacts.peak() >= 2, action)
     }
 }
 
@@ -124,7 +69,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (handled, action) = self.layer_interaction.touches.contact(&input, self.state.document_file.epoch, self.interaction.touch_policy);
         let mut change = UiChange::default();
         if !eligible { self.layer_interaction.touches.cancel(); }
-        if eligible && let Some(action) = action { change = self.perform_layer_gesture(action)?; }
+        if eligible && let Some(action) = action { change = self.perform_layer_gesture(self.layer_interaction.touches.epoch, self.layer_interaction.touches.contacts.scope(), action)?; }
         change.canvas_wake |= self.layer_interaction.touches.pending();
         Ok(InputReply { handled, change, ..Default::default() })
     }
@@ -133,10 +78,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.workspace_read_only || self.state.settings_open || self.require_idle().is_err() {
             self.layer_interaction.touches.cancel();
         }
-        let Some(action) = self.layer_interaction.touches.advance(now_ns, self.interaction.touch_policy) else { return Ok(0); };
-        Ok(self.perform_layer_gesture(action)?.regions)
+        let Some(action) = self.layer_interaction.touches.advance(now_ns) else { return Ok(0); };
+        Ok(self.perform_layer_gesture(self.layer_interaction.touches.epoch, self.layer_interaction.touches.contacts.scope(), action)?.regions)
     }
-    fn perform_layer_gesture(&mut self, gesture: LayerGesture) -> Result<UiChange, String> {
+    pub(super) fn perform_layer_gesture(&mut self, document_epoch: u64, surface: u64, gesture: LayerGesture) -> Result<UiChange, String> {
+        if self.state.document_file.epoch != document_epoch || self.workspace_transition || self.workspace_read_only
+            || self.state.settings_open || self.require_idle().is_err() { return Ok(UiChange::default()); }
+        let exists = |id| self.state.layers.iter().any(|row| row.id == id);
+        let live = match gesture {
+            LayerGesture::Opacity(id) | LayerGesture::Contents(id) => exists(id),
+            LayerGesture::Merge(first, last) => first != last && exists(first) && exists(last),
+        };
+        if !live { return Ok(UiChange::default()); }
         match gesture {
             LayerGesture::Opacity(id) => {
                 if self.state.layer_tools.editing_layer.as_ref().is_none_or(|layer| layer.id != id || layer.mask_selected) {
@@ -144,7 +97,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if self.state.layer_tools.controls.opacity {
                     self.state.layer_tools.opacity_popup = Some(id);
-                    self.state.layer_tools.opacity_surface = self.layer_interaction.touches.surface;
+                    self.state.layer_tools.opacity_surface = surface;
+                    self.state.layer_tools.opacity_generation = self.state.revision.wrapping_add(1);
                 }
                 Ok(self.changed(regions::DOCUMENT, false))
             }
@@ -152,7 +106,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 id, mask: false, shift: false, alt: false,
             } }),
             LayerGesture::Merge(first, last) => {
-                self.require_idle()?;
                 self.merge(layer_core::MergeKind::Range { first: occurrence_handle(first)?, last: occurrence_handle(last)? })?;
                 self.refresh_document();
                 Ok(self.changed(regions::DOCUMENT | regions::BRUSH, true))

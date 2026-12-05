@@ -3,7 +3,7 @@ import {createContextPopover} from './context-popover.js';
 import { chooseColor } from "./color-editor.js";
 import { chooseTexture, paperThumbnail } from "./paper-picker.js";
 import { addScrollbar } from "./scrollbars.js";
-import { layerTouchInput } from './layer-touch.js';
+import { layerTouchInput } from './panel-touch.js';
 let thumbnailRequest=0n;
 const thumbnailPending=new Map();
 // Layer widgets only. Selection, references, hierarchy and menu policy are Rust.

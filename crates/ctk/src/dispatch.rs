@@ -1,9 +1,6 @@
 use std::cell::Cell;
-use ctk_scene::{Rect};
 
 use crate::motion::ScrollFlingAnim;
-use crate::mount::MountId;
-use crate::pointer::{LONG_PRESS_NS, LONG_PRESS_SLOP, allows_drag_scroll, allows_long_press};
 use crate::text_edit::KeyModifiers;
 use crate::update::{PressGrant, Update};
 use crate::widget::scrollbar::ScrollAreaKey;
@@ -69,6 +66,8 @@ pub struct PointerEvent {
     pub viewport: [f32; 2],
     pub modifiers: KeyModifiers,
     press_grant: Cell<Option<PressGrant>>,
+    pub device_ns: u64,
+    pub gesture: Option<contact_gestures::Intent>,
     pub now_ns: u64,
 }
 
@@ -100,6 +99,7 @@ impl PointerEvent {
             viewport,
             modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false },
             press_grant: Cell::new(None),
+            device_ns: now_ns, gesture: None,
             now_ns,
         }
     }
@@ -142,6 +142,16 @@ impl PointerEvent {
         Self::mouse(MouseButton::Primary, PointerPhase::Leave, [0.0, 0.0], viewport, now_ns)
     }
 
+    pub fn drag_axis(&self, origin: [f32; 2]) -> Option<contact_gestures::Axis> {
+        match (self.gesture, self.source) {
+            (Some(contact_gestures::Intent::Drag(axis)), _) => Some(axis),
+            (None, PointerSource::Mouse { .. }) => contact_gestures::Axis::motion(origin, self.pos, DEFAULT_DRAG_SLOP),
+            _ => None,
+        }
+    }
+
+    pub const fn with_device_ns(mut self, device_ns: u64) -> Self { self.device_ns = device_ns; self }
+
     pub const fn with_modifiers(mut self, modifiers: KeyModifiers) -> Self {
         self.modifiers = modifiers;
         self
@@ -164,7 +174,7 @@ impl PointerEvent {
             viewport: self.viewport,
             modifiers: self.modifiers,
             press_grant: Cell::new(None),
-            now_ns: self.now_ns,
+            now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
         }
     }
 }
@@ -332,76 +342,6 @@ pub fn button_pointer_update<I>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GestureDecision {
-    Undecided,
-    HorizontalSwipe,
-    VerticalScroll,
-    Drag,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct GestureArbiter {
-    pub origin: [f32; 2],
-    last_pos: [f32; 2],
-    last_ns: u64,
-    pub velocity: [f32; 2],
-    pub decision: GestureDecision,
-    slop: f32,
-}
-
-impl GestureArbiter {
-    pub fn new(origin: [f32; 2], now_ns: u64, slop: f32) -> Self {
-        Self {
-            origin,
-            last_pos: origin,
-            last_ns: now_ns,
-            velocity: [0.0, 0.0],
-            decision: GestureDecision::Undecided,
-            slop,
-        }
-    }
-
-    pub fn update_velocity(&mut self, pos: [f32; 2], now_ns: u64) {
-        let dt_s = (now_ns.saturating_sub(self.last_ns) as f32 / 1_000_000_000.0).max(0.001);
-        let vx = (self.last_pos[0] - pos[0]) / dt_s;
-        let vy = (self.last_pos[1] - pos[1]) / dt_s;
-        self.velocity[0] = self.velocity[0] * 0.4 + vx * 0.6;
-        self.velocity[1] = self.velocity[1] * 0.4 + vy * 0.6;
-        self.last_pos = pos;
-        self.last_ns = now_ns;
-    }
-
-    pub fn arbitrate(
-        &mut self,
-        pos: [f32; 2],
-        source: PointerSource,
-        can_swipe_left: bool,
-        can_swipe_right: bool,
-        can_scroll: bool,
-        prefer_drag: bool,
-    ) -> GestureDecision {
-        if self.decision != GestureDecision::Undecided {
-            return self.decision;
-        }
-        let dx = pos[0] - self.origin[0];
-        let dy = pos[1] - self.origin[1];
-        if dx.hypot(dy) < self.slop {
-            return GestureDecision::Undecided;
-        }
-        if dx.abs() > dy.abs() * 1.15
-            && ((dx < 0.0 && can_swipe_left) || (dx > 0.0 && can_swipe_right))
-        {
-            self.decision = GestureDecision::HorizontalSwipe;
-        } else if can_scroll && !prefer_drag && allows_drag_scroll(source) {
-            self.decision = GestureDecision::VerticalScroll;
-        } else {
-            self.decision = GestureDecision::Drag;
-        }
-        self.decision
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureCursorPolicy { PressedTarget, UnderPointer }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -415,19 +355,12 @@ pub enum CaptureTransition {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ActiveCapture<K> {
-    pub(crate) owner: K,
-    pub(crate) mount_id: Option<MountId>,
-    pub(crate) source: PointerSource,
-    pub(crate) contact_gen: u64,
-    pub(crate) origin: [f32; 2],
-    pub(crate) current: [f32; 2],
-    pub(crate) viewport: [f32; 2],
-    pub(crate) modifiers: KeyModifiers,
-    pub(crate) hit_rect: Rect,
-    pub(crate) started_ns: u64,
-    pub(crate) moved_past_slop: bool,
+    owner: K,
+    source: PointerSource,
+    current: [f32; 2],
+    viewport: [f32; 2],
+    modifiers: KeyModifiers,
     deferred_touch_press: bool,
-    pub(crate) long_press_due_ns: Option<u64>,
 }
 
 impl<K> ActiveCapture<K> {
@@ -446,9 +379,7 @@ impl<K> ActiveCapture<K> {
 #[derive(Clone, Debug)]
 pub(crate) struct InputDispatcher<K> {
     active_capture: Option<ActiveCapture<K>>,
-    long_press_consumed: Option<PointerSource>,
-    next_contact_gen: u64,
-    drag_slop: f32,
+
 }
 
 impl<K> Default for InputDispatcher<K> {
@@ -457,25 +388,8 @@ impl<K> Default for InputDispatcher<K> {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct DueLongPress<K> {
-    pub(crate) owner: K,
-    pub(crate) mount_id: Option<MountId>,
-    pub(crate) source: PointerSource,
-    pub(crate) pos: [f32; 2],
-    pub(crate) modifiers: KeyModifiers,
-    pub(crate) hit_rect: Rect,
-}
-
 impl<K> InputDispatcher<K> {
-    pub(crate) fn new() -> Self {
-        Self {
-            active_capture: None,
-            long_press_consumed: None,
-            next_contact_gen: 1,
-            drag_slop: DEFAULT_DRAG_SLOP,
-        }
-    }
+    pub(crate) fn new() -> Self { Self { active_capture: None } }
 
     pub(crate) fn has_capture(&self) -> bool {
         self.active_capture.is_some()
@@ -492,47 +406,6 @@ impl<K> InputDispatcher<K> {
         self.active_capture.as_ref().map(|c| c.owner.clone())
     }
 
-    pub(crate) fn captured_mount_id(&self) -> Option<MountId> {
-        self.active_capture.as_ref().and_then(|c| c.mount_id)
-    }
-
-    pub(crate) fn next_long_press_deadline_ns(&self) -> Option<u64> {
-        self.active_capture.as_ref().and_then(|c| c.long_press_due_ns)
-    }
-
-    pub(crate) fn cancel_long_press(&mut self) -> bool {
-        self.active_capture
-            .as_mut()
-            .and_then(|c| c.long_press_due_ns.take())
-            .is_some()
-    }
-
-    pub(crate) fn disarm_due_long_press(&mut self, now_ns: u64) -> Option<DueLongPress<K>>
-    where
-        K: Clone,
-    {
-        let cap = self.active_capture.as_mut()?;
-        let due = cap.long_press_due_ns?;
-        if now_ns < due {
-            return None;
-        }
-        cap.long_press_due_ns = None;
-        Some(DueLongPress {
-            owner: cap.owner.clone(),
-            mount_id: cap.mount_id,
-            source: cap.source,
-            pos: cap.current,
-            modifiers: cap.modifiers,
-            hit_rect: cap.hit_rect,
-        })
-    }
-
-    pub(crate) fn commit_long_press(&mut self) -> Option<ActiveCapture<K>> {
-        let cap = self.active_capture.take()?;
-        self.long_press_consumed = Some(cap.source);
-        Some(cap)
-    }
-
     pub(crate) fn take_capture_source(&mut self) -> Option<PointerSource> {
         self.active_capture.take().map(|cap| cap.source)
     }
@@ -543,12 +416,6 @@ impl<K> InputDispatcher<K> {
             return true;
         }
         false
-    }
-
-    fn alloc_contact_gen(&mut self) -> u64 {
-        let generation = self.next_contact_gen;
-        self.next_contact_gen = self.next_contact_gen.wrapping_add(1).max(1);
-        generation
     }
 
     pub(crate) fn cancel_active<I>(
@@ -578,31 +445,13 @@ impl<K> InputDispatcher<K> {
         self.cancel_active(now_ns, cancel_fn)
     }
 
-    pub(crate) fn dispatch_pointer<I, FHit, FRoute>(
+    pub(crate) fn dispatch_pointer<I>(
         &mut self,
-        event: PointerEvent,
-        hit_fn: FHit,
-        mut route_fn: FRoute,
+        event: &PointerEvent,
+        hit_owner: Option<K>,
+        mut route_fn: impl FnMut(K, &PointerEvent) -> Update<I>,
     ) -> (Update<I>, CaptureTransition)
-    where
-        K: Clone,
-        FHit: FnOnce([f32; 2]) -> Option<(K, Option<MountId>, Rect)>,
-        FRoute: FnMut(K, &PointerEvent) -> Update<I>,
-    {
-        if let Some(consumed_src) = self.long_press_consumed
-            && consumed_src.matches_continuation(event.source)
-        {
-            match event.phase {
-                PointerPhase::Move => return (Update::consumed(), CaptureTransition::Unchanged),
-                PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => {
-                    self.long_press_consumed = None;
-                    return (Update::consumed(), CaptureTransition::Unchanged);
-                }
-                PointerPhase::Down => {
-                    self.long_press_consumed = None;
-                }
-            }
-        }
+    where K: Clone {
         match event.phase {
             PointerPhase::Down => {
                 if matches!(
@@ -622,30 +471,17 @@ impl<K> InputDispatcher<K> {
                     cancelled_stale = Some(stale.source);
                     combined.merge(route_fn(stale.owner, &cancel_ev));
                 }
-                let Some((owner, mount_id, hit_rect)) = hit_fn(event.pos) else {
+                let Some(owner) = hit_owner else {
                     let transition = cancelled_stale
                         .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled);
                     return (combined, transition);
                 };
-                let resp = route_fn(owner.clone(), &event);
+                let resp = route_fn(owner.clone(), event);
                 let transition = if resp.requests_capture() {
-                    let contact_gen = self.alloc_contact_gen();
-                    let long_press_due_ns = (resp.long_press && allows_long_press(event.source))
-                        .then(|| event.now_ns.saturating_add(LONG_PRESS_NS));
                     self.active_capture = Some(ActiveCapture {
-                        owner,
-                        mount_id,
-                        source: event.source,
-                        contact_gen,
-                        origin: event.pos,
-                        current: event.pos,
-                        viewport: event.viewport,
+                        owner, source: event.source, current: event.pos, viewport: event.viewport,
                         modifiers: event.modifiers,
-                        hit_rect,
-                        started_ns: event.now_ns,
-                        moved_past_slop: false,
                         deferred_touch_press: event.source.is_touch() && resp.capture == CaptureAction::Scroll,
-                        long_press_due_ns,
                     });
                     CaptureTransition::Started(event.source, if resp.capture == CaptureAction::FollowPointerCursor {
                         CaptureCursorPolicy::UnderPointer
@@ -667,15 +503,8 @@ impl<K> InputDispatcher<K> {
                 cap.current = event.pos;
                 cap.viewport = event.viewport;
                 cap.modifiers = event.modifiers;
-                let dist = (event.pos[0] - cap.origin[0]).hypot(event.pos[1] - cap.origin[1]);
-                if dist >= self.drag_slop {
-                    cap.moved_past_slop = true;
-                }
-                if dist >= LONG_PRESS_SLOP {
-                    cap.long_press_due_ns = None;
-                }
                 let owner = cap.owner.clone();
-                let resp = route_fn(owner, &event);
+                let resp = route_fn(owner, event);
                 if resp.capture == CaptureAction::Release {
                     let src = self.active_capture.take().unwrap().source;
                     return (resp, CaptureTransition::Released(src));
@@ -690,7 +519,7 @@ impl<K> InputDispatcher<K> {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 }
                 let cap = self.active_capture.take().unwrap();
-                let resp = route_fn(cap.owner, &event);
+                let resp = route_fn(cap.owner, event);
                 let transition = if event.phase == PointerPhase::Up {
                     CaptureTransition::Released(cap.source)
                 } else {

@@ -83,6 +83,15 @@ fn is_forbidden_os_crate(name: &str) -> bool {
 }
 
 #[test]
+fn gesture_recognition_is_shared_below_ctk_and_the_existing_hosts() {
+    let packages = load_workspace_deps();
+    assert!(packages["contact-gestures"].all.is_empty());
+    for consumer in ["ctk", "layer-ui"] {
+        assert!(packages[consumer].normal.iter().any(|name| name == "contact-gestures"), "{consumer}");
+    }
+}
+
+#[test]
 fn old_hosts_do_not_depend_on_ctk_or_layer_ui_crates() {
     let packages = load_workspace_deps();
     let old_hosts = [

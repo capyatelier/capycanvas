@@ -66,7 +66,7 @@ internal class BubbleInteraction(val host: CanvasHost, val dock: DockInteraction
     }
     private var candidate: Candidate? = null
     private var contact: Contact? = null
-    private val colorTouches = mutableMapOf<PointerId, Pair<Long, Offset>>()
+    private val colorTouches = PanelTouches(host)
     fun send(action: JSONObject) { host.bubble(action); wake() }
     private fun drag(grab: JSONObject, phase: String, point: Offset) {
         send(obj("type" to "drag", "grab" to grab, "phase" to phase, "position" to point.headerPoint(), "viewport" to dock.viewport))
@@ -360,29 +360,15 @@ internal class BubbleInteraction(val host: CanvasHost, val dock: DockInteraction
         return true
     }
     fun colorTouch(change: PointerInputChange) {
-        if (change.type != PointerType.Touch) return
-        val phase = when {
-            change.changedToDownIgnoreConsumed() -> "down"
-            change.id !in colorTouches -> return
-            change.pressed -> "move"
-            change.isConsumed -> "cancel"
-            else -> "up"
+        colorTouches.route(change, change.position) { point ->
+            target(point / dock.density)?.takeIf { it.view.getString("kind") == "color" }?.colorSurface
         }
-        val surface = if (phase == "down") target(change.position / dock.density)?.takeIf { it.view.getString("kind") == "color" }?.colorSurface ?: return
-            else colorTouches.getValue(change.id).first
-        host.colorTouch(surface, change.id, phase, change.position, change.uptimeMillis)
-        if (change.pressed) colorTouches[change.id] = surface to change.position else colorTouches.remove(change.id)
-    }
-    private fun cancelColorTouches() {
-        val now = android.os.SystemClock.uptimeMillis()
-        colorTouches.forEach { (id, touch) -> host.colorTouch(touch.first, id, "cancel", touch.second, now) }
-        colorTouches.clear()
     }
     private fun abandon() {
         contact?.let { it.hold?.cancel(); it.record.pinch = 1f }
         contact = null; candidate = null; dock.bubbleCaptured = false; dismiss()
     }
-    fun cancel() { refresh(); up(null, true); cancelColorTouches(); clearHover() }
+    fun cancel() { refresh(); up(null, true); colorTouches.cancel(); clearHover() }
     fun key(event: KeyEvent): Boolean {
         if (event.keyCode != KeyEvent.KEYCODE_ESCAPE || contact == null && candidate?.moving != true) return false
         if (event.action == KeyEvent.ACTION_DOWN) cancel()

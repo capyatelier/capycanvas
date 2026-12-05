@@ -42,7 +42,7 @@ internal object Native {
     @JvmStatic external fun finishObjectMotion(handle: Long, commit: Boolean): Long
     @JvmStatic external fun input(handle: Long, input: String): String
     @JvmStatic external fun predictionAvailability(handle: Long, available: Boolean)
-    @JvmStatic external fun touchPolicy(handle: Long, tapMs: Int, slop: Float)
+    @JvmStatic external fun touchPolicy(handle: Long, tapMs: Int, slop: Float, verticalDpi: Float = 0f)
     @JvmStatic external fun pointer(handle: Long, id: Long, tool: Int, button: Int, records: DoubleArray, count: Int, predicted: Boolean, deviceFlags: Int)
     @JvmStatic external fun canvasBarHold(handle: Long): Int
     /** Milliseconds until the next frame: 0 now, -1 none. */

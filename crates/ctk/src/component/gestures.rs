@@ -1,0 +1,298 @@
+use super::*;
+use contact_gestures::{Axis, Contacts, Intent, PairMotion, Phase, Policy};
+
+pub enum ClaimProgress { Pending, Declined, Accepted, Cancelled }
+type DirectionTracker<C> = dyn for<'a> FnMut(&mut <C as Component>::EventCtx<'a>, &PointerEvent, Axis) -> ClaimProgress + Send;
+pub struct DirectionalClaim<C: Component> {
+    pub owner: C::Key,
+    pub track: Box<DirectionTracker<C>>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GestureOffers(u16);
+impl GestureOffers {
+    const DRAG_AFTER_HOLD: u16 = 1 << 12;
+    const SCROLL_VIEWPORT: u16 = 1 << 9;
+    const PREFER_SCROLL: u16 = 1 << 10;
+    const NEEDS_COMPETITOR: u16 = 1 << 11;
+    pub const NONE: Self = Self(0);
+    pub const TAP: Self = Self(1);
+    pub const HOLD: Self = Self(2);
+    pub const HOLD_DRAG: Self = Self(Self::HOLD.0 | Self::DRAG_AFTER_HOLD);
+    pub const HORIZONTAL: Self = Self(4);
+    pub const VERTICAL: Self = Self(8);
+    pub const DRAG: Self = Self(12);
+    pub const MULTI_TAP: Self = Self(16);
+    pub const MULTI_HOLD: Self = Self(32);
+    pub const TRANSFORM: Self = Self(64);
+    pub const QUICK_PINCH: Self = Self(128);
+    pub const SCRUB: Self = Self(256);
+    pub const SCROLL: Self = Self(Self::VERTICAL.0 | Self::SCROLL_VIEWPORT);
+    pub const TAP_IN_SCROLL: Self = Self(Self::TAP.0 | Self::NEEDS_COMPETITOR);
+    pub const DRAG_OR_SCROLL: Self = Self(Self::DRAG.0 | Self::PREFER_SCROLL);
+    fn yields_to_scroll(self, intent: Intent) -> bool {
+        intent == Intent::Drag(Axis::Vertical) && self.0 & Self::PREFER_SCROLL != 0
+    }
+    fn admits(self, intent: Intent, fingers: usize) -> bool {
+        self.0 & match intent {
+            Intent::Tap(1) => Self::TAP,
+            Intent::Tap(_) => Self::MULTI_TAP,
+            Intent::Hold if fingers == 1 => Self::HOLD,
+            Intent::Hold => Self::MULTI_HOLD,
+            Intent::Drag(Axis::Horizontal) => Self::HORIZONTAL,
+            Intent::Drag(Axis::Vertical) => Self::VERTICAL,
+            Intent::Transform => Self::TRANSFORM,
+            Intent::QuickPinch { .. } => Self::QUICK_PINCH,
+            Intent::Scrub => Self::SCRUB,
+        }.0 != 0
+    }
+}
+impl std::ops::BitOr for GestureOffers {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
+}
+
+#[derive(Debug)]
+pub struct ContactGesture<'a, T, K> {
+    pub intent: Intent,
+    pub phase: PointerPhase,
+    paths: &'a [Vec<OfferedTarget<T, K>>],
+    pub pair: Option<PairMotion>,
+    pub policy: Policy,
+    pub first: bool,
+}
+impl<T, K> ContactGesture<'_, T, K> {
+    pub fn original_pair(&self) -> Option<[impl Iterator<Item = &T>; 2]> {
+        let [first, second] = self.paths else { return None };
+        Some([first, second].map(|path| path.iter().map(|((hit, _), _)| &hit.target)))
+    }
+}
+
+type OfferedTarget<T, K> = ((RoutedHit<T, K>, Rect), GestureOffers);
+type OfferPath<C> = Vec<OfferedTarget<<C as Component>::Target, <C as Component>::Key>>;
+pub(super) struct MountedContacts<C: Component> {
+    recognizer: Contacts,
+    policy: Policy,
+    pub(super) source: PointerSource,
+    down: Option<PointerEvent>,
+    paths: Vec<OfferPath<C>>,
+    winner: Option<(ComponentHit<C>, Intent)>,
+    directional: Option<DirectionalClaim<C>>,
+    hold_drag: bool,
+    suppressed: bool,
+    pub(super) direct: bool,
+}
+
+impl<C: Component> MountedContacts<C> {
+    fn new(source: PointerSource, policy: Policy) -> Self {
+        Self { recognizer: Contacts::default(), policy, source, down: None, paths: Vec::new(),
+            winner: None, directional: None, hold_drag: false, suppressed: false, direct: false }
+    }
+    pub(super) fn hold_after_down(event: PointerEvent, hit: ComponentHit<C>, policy: Policy) -> Self {
+        let mut group = Self::new(event.source, policy);
+        group.direct = true;
+        let id = contact_id(event.source);
+        group.recognizer.contact(id, Phase::Down, Some(event.pos), event.device_ns, policy, true);
+        group.add(event, vec![(hit, GestureOffers::HOLD)]);
+        group
+    }
+    pub(super) fn deadline(&self) -> Option<u64> {
+        (!self.suppressed && self.winner.is_none() && (crate::allows_long_press(self.source) || self.paths.first()?.iter().any(|(_, o)| o.0 & GestureOffers::DRAG_AFTER_HOLD != 0)) &&
+            self.paths.first()?.iter().any(|(_, offers)| offers.admits(Intent::Hold, self.paths.len())))
+            .then(|| self.recognizer.repeat_deadline()).flatten()
+    }
+    fn event(&self, intent: Intent, phase: PointerPhase, first: bool) -> ContactGesture<'_, C::Target, C::Key> {
+        ContactGesture { intent, phase, first, policy: self.policy, paths: &self.paths,
+            pair: self.recognizer.pair_motion().or_else(|| self.recognizer.released_pair(self.policy)) }
+    }
+    pub(super) fn cancel(&self, ctx: &mut C::EventCtx<'_>, entries: &mut [C], index: &HashMap<C::Key, usize>) -> Update<C::Msg> {
+        if self.paths.len() > 1 && let Some(((hit, rect), intent)) = &self.winner && let Some(&i) = index.get(&hit.owner) {
+            return entries[i].handle(ctx, Some(hit), *rect, ComponentInput::ContactGesture(&self.event(*intent, PointerPhase::Cancel, false)));
+        }
+        Update::ignored()
+    }
+    fn path_at(ctx: &C::EventCtx<'_>, hits: &OwnedHits<C::Target, C::Key>, scrolls: &[crate::ScrollHitOffset], event: &PointerEvent) -> OfferPath<C>
+    where C::Target: Clone {
+        hits.hit_path(event.pos, scrolls).map(|(hit, rect)| ((hit.clone(), rect),
+            C::gesture_offers(ctx, &hit.target, event, rect).unwrap_or(GestureOffers::NONE))).collect()
+    }
+    fn add(&mut self, ev: PointerEvent, path: OfferPath<C>) {
+        self.paths.push(path);
+        if self.down.is_none() { self.down = Some(ev); }
+    }
+    pub(super) fn reconcile(&mut self, hits: &OwnedHits<C::Target, C::Key>) where C::Target: PartialEq {
+        if (self.winner.is_none() || self.paths.len() > 1) && self.paths.iter().any(|path| path.iter().any(|((hit, _), _)|
+            !hits.contains_owned_target(&hit.owner, &hit.target))) {
+            self.suppressed = true;
+            self.recognizer.cancel();
+        }
+    }
+    fn select(&mut self, intent: Intent) -> bool where C::Target: Clone + PartialEq {
+        let Some(first) = self.paths.first() else { return false };
+        let fingers = self.paths.len();
+        let scroll = intent == Intent::Drag(Axis::Vertical) && first.iter().any(|(_, offers)| offers.0 & GestureOffers::SCROLL_VIEWPORT != 0);
+        let found = first.iter().find(|((hit,_), offers)| offers.admits(intent, fingers)
+            && !(scroll && offers.yields_to_scroll(intent)) && self.paths[1..].iter()
+            .all(|path| path.iter().any(|((other,_), offers)| other == hit && offers.admits(intent, fingers))));
+        self.hold_drag = intent == Intent::Hold && found.is_some_and(|(_, offers)| offers.0 & GestureOffers::DRAG_AFTER_HOLD != 0);
+        self.winner = found.map(|(hit,_)| (hit.clone(),intent));
+        self.suppressed = found.is_none();
+        found.is_some()
+    }
+}
+
+fn contact_id(source: PointerSource) -> u64 {
+    match source { PointerSource::Touch { id } => id, _ => 0 }
+}
+
+fn contact_phase(phase: PointerPhase) -> Phase {
+    match phase {
+        PointerPhase::Down => Phase::Down, PointerPhase::Move => Phase::Move,
+        PointerPhase::Up => Phase::Up, PointerPhase::Cancel | PointerPhase::Leave => Phase::Cancel,
+    }
+}
+
+pub(super) fn observe_direct<C: Component>(group: &mut Option<MountedContacts<C>>, event: &PointerEvent) -> bool {
+    let Some(g) = group.as_mut().filter(|g| g.direct && g.source == event.source) else { return false };
+    let phase = contact_phase(event.phase);
+    if phase == Phase::Down { *group = None; return false; }
+    let consumed = g.winner.is_some();
+    g.recognizer.contact(contact_id(event.source), phase, Some(event.pos), event.device_ns, g.policy, true);
+    if !g.recognizer.active() { *group = None; }
+    consumed
+}
+
+impl<C: Component> Components<C> {
+    pub(crate) fn tick_gesture(&mut self, ctx: &mut C::EventCtx<'_>, now_ns: u64) -> (Update<C::Msg>, CaptureTransition)
+    where C::Target: Clone + PartialEq {
+        let mut out = (Update::ignored(), CaptureTransition::Unchanged);
+        let Some(mut g) = self.gestures.take() else { return out };
+        if g.deadline().is_some() && let Some(intent) = g.recognizer.advance(now_ns) {
+            let first = g.winner.is_none();
+            if first { g.select(intent); }
+            if !g.hold_drag && let Some(((hit, rect), _)) = &g.winner && self.target_is_live(&hit.target) {
+                let ev = g.event(intent, PointerPhase::Move, first);
+                let input = if g.paths.len() == 1 && let Some(down) = &g.down {
+                    let pos = g.recognizer.contact_position(contact_id(g.source)).unwrap_or(down.pos);
+                    ComponentInput::LongPress(LongPressEvent { source: g.source, pos, modifiers: down.modifiers, now_ns })
+                } else { ComponentInput::ContactGesture(&ev) };
+                let update = self.route_input(&hit.owner, ctx, Some(hit), *rect, input);
+                if g.direct {
+                    if !update.consumed && update.ops.is_empty() { return out; }
+                    out = self.cancel_capture_now(ctx, now_ns);
+                }
+                out.0.merge(update);
+            }
+        }
+        self.gestures = Some(g);
+        out
+    }
+
+    pub(crate) fn route_mounted_pointer(&mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target,C::Key>,
+        scrolls: &[crate::ScrollHitOffset], mut event: PointerEvent, current: Option<ComponentHit<C>>,
+    ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
+        if self.gestures.as_ref().is_some_and(|g| g.direct) {
+            return self.route_pointer_with_hit_tracked(ctx, event, current);
+        }
+        let phase = contact_phase(event.phase);
+        let id = contact_id(event.source);
+        let mut down_path = None;
+        if self.gestures.is_none() {
+            let Some((leaf, rect)) = current.as_ref().filter(|_| phase == Phase::Down && !self.dispatcher.has_capture()) else {
+                return self.route_pointer_with_hit_tracked(ctx, event, current);
+            };
+            let directional = C::directional_claim(ctx, leaf, *rect, &event);
+            let ordinary = C::gesture_offers(ctx, &leaf.target, &event, *rect);
+            if directional.is_none() && ordinary.is_none() { return self.route_pointer_with_hit_tracked(ctx, event, current); }
+            let mut path = MountedContacts::<C>::path_at(ctx, hits, scrolls, &event);
+            if ordinary.is_none() && let Some(first) = path.first_mut() { first.1 = GestureOffers::TAP | GestureOffers::DRAG; }
+            if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0) &&
+                !path.iter().any(|(_, offers)| offers.0 & (GestureOffers::SCROLL_VIEWPORT | GestureOffers::MULTI_TAP.0) != 0) {
+                return self.route_pointer_with_hit_tracked(ctx, event, current);
+            }
+            let mut group = MountedContacts::new(event.source, C::gesture_policy(ctx));
+            group.directional = directional.filter(|claim| path.iter().any(|((hit,_),_)| hit.owner == claim.owner));
+            down_path = Some(path);
+            self.gestures = Some(group);
+        }
+        let mut g = self.gestures.take().unwrap();
+        if !(event.source == g.source || (event.source.is_touch() && g.source.is_touch())) {
+            self.gestures = Some(g);
+            return (Update::ignored(), CaptureTransition::Unchanged);
+        }
+        if phase == Phase::Down {
+            if g.winner.is_some() || g.down.is_some() && !event.source.is_touch() {
+                self.gestures = Some(g);
+                return (Update::consumed(), CaptureTransition::Unchanged);
+            }
+            let path = down_path.unwrap_or_else(|| MountedContacts::<C>::path_at(ctx, hits, scrolls, &event));
+            if g.directional.is_some() && matches!(g.recognizer.decided(), Some(Intent::Drag(_))) {
+                g.suppressed = true;
+            }
+            let eligible = !g.suppressed;
+            g.recognizer.contact(id, phase, Some(event.pos), event.device_ns, g.policy, eligible);
+            g.add(event, path);
+            self.gestures = Some(g);
+            return (Update::consumed(), CaptureTransition::Unchanged);
+        }
+        if g.recognizer.contact_position(id).is_none() {
+            self.gestures = Some(g);
+            return (Update::ignored(), CaptureTransition::Unchanged);
+        };
+        let live = g.winner.as_ref().is_none_or(|((hit, _), _)| self.target_is_live(&hit.target));
+        let mut out = Update::consumed();
+        let mut transition = CaptureTransition::Unchanged;
+        if !live || phase == Phase::Cancel || g.suppressed && g.winner.is_some() {
+            out.merge(g.cancel(ctx, &mut self.entries, &self.index));
+            if self.dispatcher.has_capture() { let (cancel, change) = self.cancel_capture_now(ctx,event.now_ns); out.merge(cancel); transition=change; }
+            g.suppressed = true;
+            g.winner = None;
+        }
+        if g.paths.len() == 1 && g.deadline().is_some_and(|deadline| deadline <= event.device_ns)
+            && g.paths[0].iter().any(|(_, offer)| offer.0 & GestureOffers::DRAG_AFTER_HOLD != 0)
+            && let Some(hold) = g.recognizer.advance(event.device_ns) { g.select(hold); }
+        let decision = g.recognizer.contact(id,phase,Some(event.pos),event.device_ns,g.policy,!g.suppressed);
+        let ended = !g.recognizer.active();
+        let first = g.winner.is_none();
+        if !g.suppressed {
+            if first && let Some(intent) = decision.or_else(|| g.recognizer.decided()) {
+                let released_without_owner = phase == Phase::Up && (intent == Intent::Tap(1) && g.paths[0].first().is_none_or(|((hit,_),_)|
+                    current.as_ref().is_none_or(|(under,_)| under != hit)) || matches!(intent, Intent::Drag(_)) && g.directional.is_some());
+                let progress = if released_without_owner {
+                    Some(ClaimProgress::Cancelled)
+                } else if phase == Phase::Move && g.paths.len() == 1 && let Intent::Drag(axis) = intent {
+                    g.directional.as_mut().map(|claim| (claim.track)(ctx, &event, axis))
+                } else { None };
+                match progress {
+                    Some(ClaimProgress::Pending) => {}
+                    Some(ClaimProgress::Cancelled) => g.suppressed = true,
+                    Some(ClaimProgress::Accepted) => {
+                        let owner = &g.directional.as_ref().unwrap().owner;
+                        g.winner = g.paths[0].iter().find(|((hit,_),_)| &hit.owner == owner).map(|(hit,_)| (hit.clone(), intent));
+                    }
+                    _ => { g.select(intent); }
+                }
+            }
+            if let Some(((hit, rect), intent)) = &g.winner {
+                if g.paths.len() > 1 {
+                    if phase == Phase::Move || ended {
+                        let ev = g.event(*intent, event.phase, first);
+                        out.merge(self.route_input(&hit.owner, ctx, Some(hit), *rect, ComponentInput::ContactGesture(&ev)));
+                    }
+                } else if *intent != Intent::Hold || g.hold_drag && (g.down.is_none() || phase == Phase::Move && g.recognizer.moved()) {
+                    event.gesture = Some(*intent);
+                    if let Some(mut down) = g.down.take() {
+                        down.gesture = Some(*intent);
+                        let (begin, change) = self.route_pointer_with_hit_tracked(ctx, down, Some((hit.clone(),*rect)));
+                        out.merge(begin); transition = change;
+                    }
+                    let (update, change) = self.route_pointer_with_hit_tracked(ctx, event, current);
+                    out.merge(update);
+                    if change != CaptureTransition::Unchanged { transition = change; }
+                }
+            }
+        }
+        if !ended { self.gestures = Some(g); }
+        (out, transition)
+    }
+}

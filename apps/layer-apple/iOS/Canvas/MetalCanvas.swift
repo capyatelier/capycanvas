@@ -46,7 +46,6 @@ final class CanvasView: UIView {
     var nextContact: UInt64 = 0
     var ignoredContacts: Set<ObjectIdentifier> = []
     var sensorContacts: Set<ObjectIdentifier> = []
-    var pickerHold: PickerHold?
     var estimates = EstimatedInput()
     var modifiers: UIKeyModifierFlags = []
     var keyRepeat: KeyRepeat?
@@ -113,7 +112,6 @@ final class CanvasView: UIView {
         store.projectFiles.presentationScreen = window?.screen
         shaderActivity.view?.removeGestureRecognizer(shaderActivity)
         calibrationHover.view?.removeGestureRecognizer(calibrationHover)
-        if window == nil { cancelPickerHold() }
         if let window {
             if factsWindow !== window { keyboardScreenFrame = nil; keyboardCoversField = false }
             factsWindow = window

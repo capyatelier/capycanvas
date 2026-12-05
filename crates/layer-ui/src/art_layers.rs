@@ -157,6 +157,7 @@ pub struct LayersView {
     pub editing_layer: Option<LayerState>,
     pub opacity_popup: Option<u64>,
     pub opacity_surface: u64,
+    pub opacity_generation: u64,
     pub rename_layer: Option<u64>,
     pub controls: LayerControls,
     pub attachment: LayerAttachmentControl,
@@ -257,7 +258,7 @@ pub(super) enum NewPlacement { Above, Clipped, Below, Under }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum LayerAction {
-    CloseOpacity,
+    CloseOpacity { #[serde(default, skip_serializing_if = "Option::is_none")] generation: Option<u64> },
     New {
         group: bool,
         clipped: bool,
@@ -988,7 +989,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Err(self.localization().text(MessageId::COMMANDS_PAPER_CANNOT_HAVE_A_MASK).to_string());
         }
         match action {
-            LayerAction::CloseOpacity => self.state.layer_tools.opacity_popup = None,
+            LayerAction::CloseOpacity { .. } => self.state.layer_tools.opacity_popup = None,
             LayerAction::RasterizeSource { id } => self.request_source_edit(SourceUse::Paint(occurrence_handle(id)?), DocumentRequest::RasterizeSource { layer: id })?,
             LayerAction::RepairSourceProfile { id } => self.request_source_edit(SourceUse::from_token(id)?, DocumentRequest::RepairSourceProfile { layer: id })?,
             LayerAction::Visibility { id, value } => {

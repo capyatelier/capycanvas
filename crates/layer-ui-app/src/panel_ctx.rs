@@ -291,14 +291,14 @@ impl<'a> PanelContentContext<'a> {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn bind_slider(
-        &mut self, id: SliderId, tx: TransformId, track: Rect, vertical: bool,
+        &mut self, id: SliderId, tx: TransformId, track: Rect, vertical: bool, surface: crate::panels::SliderSurface,
         hit_rect: Option<Rect>, accessible_track: Rect, numeric: &NumericControl, value: f32,
     ) -> Option<LocalHit> {
         let rect = hit_rect.filter(|_| self.paint.interactive)?;
         let (sy, scroll_id) = (self.paint.scroll_y(), self.paint.active_scroll().map(|s| s.scroll_id));
         let node = self.scoped_node(slider_node_id(self.panel, &id));
         let part = PanelPart::Slider {
-            id: id.clone(), tx, track_offset: track.translate(-rect.x, -rect.y), vertical, numeric: numeric.clone(), value,
+            id: id.clone(), tx, track_offset: track.translate(-rect.x, -rect.y), vertical, surface, numeric: numeric.clone(), value,
         };
         let hit = self.register_part(part);
         self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Slider { track: accessible_track, hit, index: 0 });
@@ -370,6 +370,11 @@ impl<'a> PanelContentContext<'a> {
     pub fn visible_clip(&self) -> Rect {
         self.paint.active_scroll().map_or(self.panel_clip, |scroll| scroll.viewport)
     }
+    pub fn bind_popover(&mut self, outline: ctk_scene::PopupOutline, opener: Rect, generation: u64, key: u64) {
+        self.output.panel_transient = Some(ctk_scene::NonmodalTransient { generation, opener, bounds: outline });
+        let hit = self.register_part(PanelPart::Local { key });
+        outline.input_rects(|rect| self.paint.hit_raw_cursor(rect, None, CursorIcon::Default, hit));
+    }
     pub fn with_overlay(&mut self, paint: impl FnOnce(&mut Self)) {
         let scope = self.paint.begin_overlay();
         let clip = std::mem::replace(&mut self.panel_clip, Rect::from_size(self.viewport));
@@ -423,7 +428,7 @@ impl<'a> PanelContentContext<'a> {
         let (pool, key) = (self.allocator, PropertyTarget::SliderThumb(self.panel_mount, id.clone()));
         let slider = PanelSliderDraw { label, readout: &readout, fill, rect, state: state.with(Interaction::DISABLED, !enabled) };
         let (layout, thumb) = self.with_inventory(|paint, theme, record| slider.paint(paint, theme, pool, key, record));
-        if let Some(hit) = self.bind_slider(id.clone(), thumb, layout.track_rect, false, enabled.then_some(rect), layout.track_rect, numeric, value) {
+        if let Some(hit) = self.bind_slider(id.clone(), thumb, layout.track_rect, false, crate::panels::SliderSurface::Track, enabled.then_some(rect), layout.track_rect, numeric, value) {
             let input = self.scoped_node(slider_input_node_id(self.panel, &id));
             self.declare_numeric(input, &id, numeric, value, layout.readout_rect, NumericNode::Readout(hit));
         }

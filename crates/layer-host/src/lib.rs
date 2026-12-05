@@ -181,6 +181,7 @@ pub struct NativeHost {
     pub ui_color: UiColor,
     pub logical: [f32; 2],
     pub dirty: bool,
+    pub finger_dpi: f32,
     preparation:PreparationWake,
     device_failure: Option<gpu::FailureWake>,
     pub chrome_hidden: bool,
@@ -399,6 +400,7 @@ impl NativeHost {
             ui_color: UiColor::Mapped,
             logical: [1.0, 1.0],
             dirty:true,
+            finger_dpi: 0.,
             preparation:PreparationWake::default(),
             device_failure: None,
             chrome_hidden: false,
@@ -514,6 +516,9 @@ impl NativeHost {
             let previous=self.session.state().revision;
             self.session.set_display_period(self.display_period);
             let change=self.session.frame(now,presentation)?;
+            if let Some(id) = change.cancel_finger && self.last_pen.is_some_and(|p| p.tool == ToolKind::Finger && p.device_id == id) {
+                self.cancel_pen()?;
+            }
             self.apply_change(previous,change);
         }
         Ok(())
@@ -777,6 +782,10 @@ impl NativeHost {
         } else {
             false
         };
+        if touch && !predicted && phase == PenPhase::Down {
+            self.session.set_finger_display_dpi(self.finger_dpi);
+            if physical.flags.contains(SampleFlags::INDIRECT_POINTER) { self.session.decline_indirect_finger_hold(id); }
+        }
         if !preserve_token {
             event.sequence = self.sequence + 1;
         }
@@ -4248,8 +4257,12 @@ mod tests {
         finger(&mut app, 2, 600., 1.);
         let contact = app.take_value().unwrap();
         assert_eq!(contact["state"]["camera"], json!(app.session.state().camera));
-        for i in 1..100 {
-            finger(&mut app, 2, 600. + i as f64, 2.);
+        finger(&mut app, 2, 601., 2.);
+        assert!(app.take_value().is_none());
+        assert_eq!(contact["state"]["camera"], json!(app.session.state().camera));
+        let drag_start = 601. + f64::from(app.session.touch_policy().slop);
+        for i in 0..100 {
+            finger(&mut app, 2, drag_start + f64::from(i), 2.);
             let patch = app.take_value().unwrap();
             assert_eq!(patch["camera"], json!(app.session.state().camera));
             assert_eq!(patch["revision"], app.session.state().revision);
@@ -4471,6 +4484,40 @@ mod tests {
         let expected=control.session.canvas_cursor().unwrap();
         assert_eq!(actual.center,expected.center);
         assert_eq!(actual.mode,expected.mode);
+    }
+
+    #[test]
+    fn only_direct_finger_batches_acquire_the_timed_canvas_loupe() {
+        let (_reference, mut host) = gpu_host(layer_ui::Platform::Android, [32, 32]);
+        host.resize(1200, 900, 2.).unwrap();
+        host.finger_dpi = 320.;
+        let clock = std::cell::Cell::new(1_000_000_000);
+        let timeout = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !host.startup.canvas_ready { frame_step(&mut host, &clock, timeout); }
+        for flags in [SampleFlags::INDIRECT_POINTER, SampleFlags::NONE] {
+            let start = clock.get() + 1;
+            let due = start + u64::from(host.session.touch_policy().tap_ms) * 1_000_000;
+            for (phase, time) in [(1., start), (3., due + 1)] {
+                let view_revision = host.session.state().camera.revision;
+                host.pointer_batch(PointerBatch {
+                    id: 7, tool: 3, button: 0, records: &[600., 450., 1., 0., 0., 0., 0., time as f64, phase],
+                    predicted: false, view_revision, device_flags: flags,
+                }).unwrap();
+                if phase == 1. {
+                    host.prepare_canvas_frame(due - 1, due - 1, true).unwrap();
+                    assert!(host.session.color_picker_overlay().is_none());
+                    host.prepare_canvas_frame(due, due, true).unwrap();
+                    let overlay = host.session.color_picker_overlay();
+                    if flags == SampleFlags::NONE {
+                        let expected_offset = (320. / 25.4) * 10.;
+                        assert!((overlay.unwrap().center[1] - (450. - expected_offset)).abs() < 0.001);
+                    } else {
+                        assert!(overlay.is_none());
+                    }
+                }
+            }
+            clock.set(due+1);
+        }
     }
 
     #[test]

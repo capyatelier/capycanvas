@@ -1,0 +1,264 @@
+//! Device-time recognition for a single contact scope.
+
+mod clock;
+mod motion;
+pub use clock::DeviceMillisClock;
+pub use motion::{Axis, PairMotion, Transform};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase { Down, Move, Up, Cancel }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Policy { pub tap_ms: u32, pub slop: f32 }
+impl Policy {
+    pub const fn logical(scale: f32) -> Self { Self { tap_ms: 500, slop: 8. * scale } }
+    pub fn tap_ns(self) -> u64 { u64::from(self.tap_ms) * 1_000_000 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Intent { Tap(u8), Drag(Axis), Transform, Hold, QuickPinch { outward: bool }, Scrub }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Disposition { #[default] Pending, Accepted(Intent), Rejected }
+
+#[derive(Clone, Debug, Default)]
+struct Chord {
+    first_ns: u64,
+    last_ns: u64,
+    last_down_ns: u64,
+    first_up_ns: Option<u64>,
+    peak: usize,
+    moved: bool,
+    disposition: Disposition,
+    hold_ns: Option<u64>,
+    pair_origin: Option<[[f32; 2]; 2]>,
+    pair_at_lift: Option<PairMotion>,
+    scrub: Option<TouchScrub>,
+}
+
+impl Chord {
+    fn timely(&self, policy: Policy) -> bool {
+        self.peak == 1 || (self.first_ns != 0 && self.last_down_ns.saturating_sub(self.first_ns) <= policy.tap_ns())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Track { id: u64, origin: [f32; 2], position: [f32; 2], time_ns: u64 }
+
+fn positions<const N: usize>(tracks: &[Track]) -> Option<[[f32; 2]; N]> {
+    let group: &[Track; N] = tracks.try_into().ok()?;
+    Some(group.map(|track| track.position))
+}
+
+#[derive(Clone, Debug)]
+pub struct Contacts {
+    scope: u64,
+    points: Vec<Track>,
+    chord: Chord,
+    transform: Option<Transform>,
+    completed_pair: Option<PairMotion>,
+}
+impl Default for Contacts {
+    fn default() -> Self {
+        Self { scope: 0, points: Vec::with_capacity(10), chord: Chord::default(), transform: None, completed_pair: None }
+    }
+}
+impl Contacts {
+    pub fn transform(&self) -> Option<Transform> { self.transform }
+    pub fn pair_motion(&self) -> Option<PairMotion> {
+        Some(PairMotion { origins: self.chord.pair_origin?, current: positions(&self.points)? })
+    }
+    pub fn clear(&mut self) {
+        self.points.clear();
+        self.chord = Chord::default();
+        self.transform = None;
+        self.completed_pair = None;
+    }
+    pub fn scope(&self) -> u64 { self.scope }
+    pub fn in_scope(&mut self, scope: u64, phase: Phase) -> bool {
+        if !self.active() && phase == Phase::Down { self.scope = scope; }
+        if self.scope == scope { return true; }
+        if phase == Phase::Down { self.cancel(); }
+        false
+    }
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ { self.points.iter().map(|p| p.id) }
+    pub fn only(&self, id: u64) -> bool { matches!(self.points.as_slice(), [p] if p.id == id) }
+    pub fn active(&self) -> bool { !self.points.is_empty() }
+    pub fn repeat_fingers(&self) -> usize { self.points.len() }
+    pub fn moved(&self) -> bool { self.chord.moved }
+    pub fn peak(&self) -> usize { self.chord.peak }
+    pub fn contact_position(&self, id: u64) -> Option<[f32; 2]> { self.points.iter().find(|p| p.id == id).map(|p| p.position) }
+    pub fn cancel(&mut self) {
+        self.chord.disposition = Disposition::Rejected;
+        self.transform = None;
+        self.chord.hold_ns = None;
+        self.completed_pair = None;
+    }
+    pub fn stationary(&self) -> bool {
+        self.chord.peak != 0 && !self.chord.moved && self.chord.disposition != Disposition::Rejected
+    }
+    pub fn decided(&self) -> Option<Intent> {
+        if let Disposition::Accepted(intent) = self.chord.disposition { Some(intent) } else { None }
+    }
+    pub fn suspends_navigation(&self) -> bool {
+        self.repeat_fingers() >= 3 || (self.active() && matches!(self.decided(), Some(Intent::Hold | Intent::Scrub)))
+    }
+    pub fn single_hold_contact(&self) -> Option<(u64, [f32; 2])> {
+        let [track] = self.points.as_slice() else { return None };
+        (self.chord.first_ns != 0 && self.chord.peak == 1 && self.chord.hold_ns.is_some())
+            .then_some((track.id, track.position))
+    }
+    pub fn repeat_pending(&self) -> bool { self.chord.hold_ns.is_some() }
+    pub fn decline_single_hold(&mut self, id: u64) {
+        if self.only(id) { self.chord.hold_ns = None; }
+    }
+    pub fn repeat_deadline(&self) -> Option<u64> { self.chord.hold_ns }
+    pub fn advance(&mut self, now_ns: u64) -> Option<Intent> {
+        if now_ns < self.chord.hold_ns? { return None; }
+        self.chord.hold_ns = (self.points.len() > 1).then(|| now_ns.saturating_add(80_000_000));
+        self.chord.disposition = Disposition::Accepted(Intent::Hold);
+        Some(Intent::Hold)
+    }
+    pub fn released_pair(&self, policy: Policy) -> Option<PairMotion> {
+        (self.chord.last_ns.saturating_sub(self.chord.first_up_ns?) <= policy.tap_ns()).then_some(self.completed_pair?)
+    }
+    pub fn contact(&mut self, id: u64, phase: Phase, pos: Option<[f32; 2]>, time_ns: u64, policy: Policy, eligible: bool) -> Option<Intent> {
+        self.transform = None;
+        self.completed_pair = None;
+        let pos = pos.filter(|p| p.iter().all(|v| v.is_finite()));
+        if phase == Phase::Down {
+            self.down(id, pos?, time_ns, policy, eligible);
+            return None;
+        }
+        let before = positions::<2>(&self.points);
+        let index = self.points.iter().position(|p| p.id == id)?;
+        if phase == Phase::Cancel {
+            self.points.remove(index);
+            if eligible && matches!(self.decided(), Some(Intent::Drag(_) | Intent::Transform)) {
+                self.chord.first_up_ns = Some(time_ns);
+                self.chord.pair_at_lift = None;
+            } else { self.cancel(); }
+            return None;
+        }
+        let track = &mut self.points[index];
+        let pos = match (pos, phase) { (Some(p), _) => p, (None, Phase::Up) => track.position, _ => return None };
+        let origin = track.origin;
+        let previous = std::mem::replace(&mut track.position, pos);
+        let backwards = time_ns < std::mem::replace(&mut track.time_ns, time_ns);
+        if !eligible || backwards { self.cancel(); }
+        self.chord.last_ns = self.chord.last_ns.max(time_ns);
+        let axis = Axis::motion(origin, pos, policy.slop);
+        let was_moving = self.chord.moved;
+        self.chord.moved |= axis.is_some();
+        if self.chord.moved { self.chord.hold_ns = None; }
+        if phase == Phase::Up { return self.up(index, time_ns, policy); }
+        if matches!(self.chord.disposition, Disposition::Rejected | Disposition::Accepted(Intent::Hold | Intent::Scrub)) { return None; }
+        let decision = match self.points.len() {
+            1 if self.chord.moved => {
+                self.transform = Some(Transform { from: if was_moving { previous } else { origin }, to: pos, scale: 1., rotation: 0. });
+                Intent::Drag(axis?)
+            }
+            2 if self.chord.moved => {
+                let origins = if was_moving { before? } else { self.chord.pair_origin? };
+                self.transform = PairMotion { origins, current: positions(&self.points)? }.transform();
+                Intent::Transform
+            }
+            3 if self.chord.last_ns.saturating_sub(self.chord.first_ns) <= 2_000_000_000
+                && self.chord.scrub.as_mut().is_some_and(|scrub| scrub.update(positions(&self.points).unwrap(), policy.slop * 2.)) => Intent::Scrub,
+            _ => return None,
+        };
+        if self.chord.disposition != Disposition::Pending { return None; }
+        self.chord.disposition = Disposition::Accepted(decision);
+        Some(decision)
+    }
+    fn down(&mut self, id: u64, pos: [f32; 2], time_ns: u64, policy: Policy, eligible: bool) {
+        if !self.active() { self.chord = Chord { first_ns: time_ns, ..Chord::default() }; }
+        let existing = self.points.iter().position(|p| p.id == id);
+        let track = Track { id, origin: pos, position: pos, time_ns };
+        match existing { Some(index) => self.points[index] = track, None => self.points.push(track) }
+        let count = self.points.len();
+        let chord = &mut self.chord;
+        chord.peak = chord.peak.max(count);
+        chord.first_ns = chord.first_ns.min(time_ns);
+        chord.last_down_ns = chord.last_down_ns.max(time_ns);
+        chord.last_ns = chord.last_ns.max(time_ns);
+        if !eligible || existing.is_some() || (chord.first_up_ns.is_some() && chord.disposition == Disposition::Pending) {
+            chord.disposition = Disposition::Rejected;
+        }
+        let pending = chord.disposition == Disposition::Pending && !chord.moved && chord.timely(policy);
+        chord.hold_ns = (pending && count <= 3).then(|| chord.last_down_ns.saturating_add(policy.tap_ns()));
+        chord.pair_origin = positions(&self.points);
+        chord.scrub = pending.then(|| positions(&self.points)).flatten().map(TouchScrub::new);
+    }
+    fn up(&mut self, index: usize, time_ns: u64, policy: Policy) -> Option<Intent> {
+        if self.chord.first_up_ns.is_none() { self.chord.pair_at_lift = self.pair_motion(); }
+        self.points.remove(index);
+        let chord = &mut self.chord;
+        let first_up = chord.first_up_ns.map_or(time_ns, |ns| ns.min(time_ns));
+        chord.first_up_ns = Some(first_up);
+        chord.hold_ns = None;
+        chord.scrub = None;
+        if !self.points.is_empty() || !chord.timely(policy) || !matches!(chord.disposition, Disposition::Pending | Disposition::Accepted(Intent::Transform)) {
+            return None;
+        }
+        if chord.peak == 2 {
+            self.completed_pair = chord.pair_at_lift;
+            if first_up.saturating_sub(chord.last_down_ns) <= 300_000_000 && chord.last_ns.saturating_sub(first_up) <= 100_000_000
+                && let Some(outward) = self.completed_pair.and_then(|pair| pair.quick_pinch(policy.slop)) {
+                return Some(Intent::QuickPinch { outward });
+            }
+        }
+        (!chord.moved && (1..=4).contains(&chord.peak) && chord.last_ns.saturating_sub(chord.first_ns) <= policy.tap_ns())
+            .then_some(Intent::Tap(chord.peak as u8))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TouchScrub {
+    origins: [[f32; 2]; 3],
+    axis: Option<[f32; 2]>,
+    extremes: [f32; 3],
+    legs: u8,
+    failed: bool,
+}
+impl TouchScrub {
+    fn new(origins: [[f32; 2]; 3]) -> Self {
+        Self { origins, axis: None, extremes: [0.; 3], legs: 0, failed: false }
+    }
+
+    fn update(&mut self, positions: [[f32; 2]; 3], distance: f32) -> bool {
+        if self.failed { return false; }
+        let offsets: [[f32; 2]; 3] = std::array::from_fn(|i| [positions[i][0] - self.origins[i][0], positions[i][1] - self.origins[i][1]]);
+        let axis = if let Some(axis) = self.axis { axis } else {
+            let center = offsets.iter().fold([0.; 2], |sum, p| [sum[0] + p[0] / 3., sum[1] + p[1] / 3.]);
+            let length = center[0].hypot(center[1]);
+            if length < distance { return false; }
+            [center[0] / length, center[1] / length]
+        };
+        if offsets.iter().any(|p| (p[0] * axis[1] - p[1] * axis[0]).abs() > distance) {
+            self.failed = true;
+            return false;
+        }
+        let projected = offsets.map(|p| p[0] * axis[0] + p[1] * axis[1]);
+        if self.legs == 0 {
+            if projected.iter().all(|p| *p >= distance) {
+                self.axis = Some(axis);
+                self.extremes = projected;
+                self.legs = 1;
+            }
+        } else {
+            let direction = if self.legs == 1 { 1. } else { -1. };
+            for (extreme, current) in self.extremes.iter_mut().zip(projected) {
+                if (current - *extreme) * direction > 0. { *extreme = current; }
+            }
+            if projected.iter().zip(self.extremes).all(|(current, extreme)| (extreme - current) * direction >= distance) {
+                self.extremes = projected;
+                self.legs += 1;
+            }
+        }
+        self.legs == 3
+    }
+}
+
+#[cfg(test)]
+mod tests;

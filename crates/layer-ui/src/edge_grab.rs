@@ -46,23 +46,35 @@ pub struct EdgeGrab {
     caught: [bool; 2],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CapturedEdge {
-    pub target: EdgeTarget,
-    pub contact: EdgeContact,
-    pub revision: u64,
-    pub anchor: [f32; 2],
-    pub claim_point: [f32; 2],
+#[derive(Clone, Copy, Debug)]
+pub struct EdgeMotion {
+    grab: EdgeGrab,
+    pub point: [f32; 2],
+    start_ns: Option<u64>,
+    settled: bool,
+}
+impl EdgeMotion {
+    pub fn new(grab: EdgeGrab, point: [f32; 2], time_ns: u64) -> Self {
+        Self { grab, point, start_ns: (time_ns != 0).then_some(time_ns), settled: false }
+    }
+    pub fn moving(&self) -> bool { !self.settled }
+    pub fn sample(&mut self, now_ns: u64) -> [f32; 2] {
+        if self.settled { return self.grab.position(self.point, EDGE_GRAB_CATCH_UP_MS); }
+        if self.start_ns.is_none() && now_ns == 0 { return self.grab.anchor(self.point); }
+        let start = *self.start_ns.get_or_insert(now_ns);
+        let elapsed_ms = std::time::Duration::from_nanos(now_ns.saturating_sub(start)).as_secs_f32() * 1000.;
+        self.settled |= elapsed_ms >= EDGE_GRAB_CATCH_UP_MS;
+        self.grab.position(self.point, elapsed_ms)
+    }
 }
 
-impl CapturedEdge {
+impl EdgeGrab {
     pub(crate) fn workspace_revision(workspace: Option<&str>, layout_generation: u64) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         (workspace, layout_generation).hash(&mut hash);
         hash.finish()
     }
-
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

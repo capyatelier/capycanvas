@@ -314,7 +314,7 @@ fn paint_brush_wedge_tile(
     }
     .paint(&mut ctx.paint, ctx.theme);
     ctx.record(ElementKind::Slider, rect, Some(compact.as_str()));
-    ctx.bind_slider(slider_id, thumb_tx, geom.travel_rect, geom.vertical, Some(geom.track_rect), geom.track_rect, &numeric, value);
+    ctx.bind_slider(slider_id, thumb_tx, geom.travel_rect, geom.vertical, super::SliderSurface::Scrub, Some(geom.track_rect), geom.track_rect, &numeric, value);
     if !geom.cap_rect.is_empty() && let Some(view) = view {
         bind_toolbar_tile(ctx, ctx.panel, geom.cap_rect, tile_id, view);
     }
@@ -675,8 +675,8 @@ mod tests {
         assert!(!transient.scene.hit_regions.opaque_at(canvas), "nonmodal preview must not steal canvas");
         let receipt = transient.scene.hit_regions.1.expect("nonmodal transient receipt");
         assert!(!receipt.contains(canvas));
-        assert!(host.dismiss_panel_transient(receipt.generation));
-        assert!(!host.dismiss_panel_transient(receipt.generation));
+        assert!(host.dismiss_panel_transient(Some(receipt.generation)).consumed);
+        assert!(!host.dismiss_panel_transient(Some(receipt.generation)).consumed);
         let settled = host.build_scene([1440.0, 900.0], 1.0, Some(true), 614_000_000);
         assert!(!settled.panels.requested_toolbar_stamp);
         assert!(!settled.scene.hit_regions.opaque_at(canvas));
@@ -684,7 +684,7 @@ mod tests {
         host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pos, [1440.0, 900.0], 616_000_000));
         let reopened = host.build_scene([1440.0, 900.0], 1.0, Some(true), 616_000_001);
         assert_ne!(reopened.scene.hit_regions.1.unwrap().generation, receipt.generation);
-        assert!(!host.dismiss_panel_transient(receipt.generation), "old presented receipt cannot dismiss a new popup");
+        assert!(!host.dismiss_panel_transient(Some(receipt.generation)).consumed, "old presented receipt cannot dismiss a new popup");
         let escape = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() }, 617_000_000);
         assert!(escape.consumed && escape.needs_rebuild);
         assert!(!host.build_scene([1440.0, 900.0], 1.0, Some(true), 618_000_000).panels.requested_toolbar_stamp);

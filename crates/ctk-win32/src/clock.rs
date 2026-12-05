@@ -7,6 +7,12 @@ pub fn qpc_ticks_to_ns(ticks: u64, freq: u64) -> u64 {
     ((u128::from(ticks) * 1_000_000_000u128) / u128::from(freq)).min(u128::from(u64::MAX)) as u64
 }
 
+fn input_millis_to_qpc_ns(event_ms: u32, tick_ms: u32, receipt_ns: u64) -> u64 {
+    if event_ms == 0 { return receipt_ns; }
+    let age_ms = tick_ms.wrapping_sub(event_ms) as i32;
+    receipt_ns.saturating_sub(u64::from(age_ms.max(0) as u32) * 1_000_000)
+}
+
 fn filetime_100ns_to_ms(kernel_100ns: u64, user_100ns: u64) -> f64 {
     (kernel_100ns.saturating_add(user_100ns)) as f64 / 10_000.0
 }
@@ -41,6 +47,17 @@ mod imp {
 
     pub(crate) fn qpc_count_to_ns(ticks: i64) -> u64 {
         qpc_ticks_to_ns(ticks.max(0) as u64, qpc_frequency())
+    }
+
+    pub(crate) fn pointer_timestamp(info: &windows::Win32::UI::Input::Pointer::POINTER_INFO) -> ctk_runtime::router::InputTimestamp {
+        let receipt_ns = qpc_now_ns();
+        let event_ns = if info.PerformanceCount != 0 {
+            qpc_ticks_to_ns(info.PerformanceCount, qpc_frequency())
+        } else {
+            let tick_ms = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+            super::input_millis_to_qpc_ns(info.dwTime, tick_ms, receipt_ns)
+        };
+        ctk_runtime::router::InputTimestamp::new(event_ns, receipt_ns)
     }
 
     fn ft_to_u64(ft: FILETIME) -> u64 {
@@ -140,7 +157,7 @@ mod imp {
 #[cfg(target_os = "windows")]
 pub use imp::{qpc_now_ns, thread_cpu_ms};
 #[cfg(target_os = "windows")]
-pub(crate) use imp::{WaitableTimerLoopWaker, qpc_count_to_ns};
+pub(crate) use imp::{WaitableTimerLoopWaker, pointer_timestamp, qpc_count_to_ns};
 
 #[cfg(not(target_os = "windows"))]
 pub fn qpc_now_ns() -> u64 {
@@ -163,6 +180,15 @@ impl RuntimeClock for Win32Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn millisecond_pointer_time_preserves_delivery_delay_across_tick_wrap() {
+        let receipt = 20_000_000_000;
+        assert_eq!(input_millis_to_qpc_ns(1050, 1500, receipt), receipt - 450_000_000);
+        assert_eq!(input_millis_to_qpc_ns(u32::MAX - 9, 10, receipt), receipt - 20_000_000);
+        assert_eq!(input_millis_to_qpc_ns(20, 19, receipt), receipt);
+        assert_eq!(input_millis_to_qpc_ns(0, 1500, receipt), receipt);
+    }
 
     #[test]
     fn converts_qpc_ticks_and_filetime_without_overflow() {

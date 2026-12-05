@@ -67,10 +67,13 @@ pub(crate) enum PanelPartKey {
     Action(u64), CircleAction(u64), Menu(u64), Local(u64), Slider(SliderId), NumericReadout(SliderId),
     NumericLabel(SliderId), NumericDial(SliderId), NumericRange(SliderId, SliderId),
     ScrollArea(ScrollAreaKey), Scrollbar(ScrollAreaKey), ToolbarTile(u32), LayerBlendButton { document_id: Option<Arc<str>>, layer: u64 },
-    LayerRow { document: u64, layer: u64 }, LayerRenameInput(u64), ProofDial, CurvePlot(u64, String), GradientBar(layer_ui::GradientDestination), ColorWheelStage,
+    LayerRow { document: u64, layer: u64 }, LayerRenameInput(u64), ProofDial, CurvePlot(u64, String), GradientBar(layer_ui::GradientDestination), ColorWheelStage(Option<layer_ui::ColorEditContext>),
     NavigatorOverview, TileGrip(u32, Panel),
 }
 impl PanelPartKey { pub fn token(&self) -> u64 { hash_key(self) } }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SliderSurface { Track, Scrub }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PanelPart {
@@ -81,7 +84,7 @@ pub(crate) enum PanelPart {
     Menu { key: crate::popup::PanelMenuKey, model: Arc<layer_ui::ContextMenu>, node: NodeId }, Local { key: u64 }, LocalButton { key: u64 },
     ProofMode { mode: layer_ui::ProofMode },
     Slider {
-        id: SliderId, tx: TransformId, track_offset: Rect,
+        id: SliderId, tx: TransformId, track_offset: Rect, surface: SliderSurface,
         vertical: bool, numeric: NumericControl, value: f32,
     },
     NumericReadout { id: SliderId, numeric: NumericControl, value: f32 },
@@ -143,7 +146,7 @@ impl PanelPart {
             Self::ProofDial { .. } => K::ProofDial,
             Self::CurvePlot { layer_id, key, .. } => K::CurvePlot(*layer_id, key.clone()),
             Self::GradientBar { target, .. } => K::GradientBar(target.clone()),
-            Self::ColorWheelStage { .. } => K::ColorWheelStage,
+            Self::ColorWheelStage { context, .. } => K::ColorWheelStage(*context),
             Self::NavigatorOverview => K::NavigatorOverview,
             Self::TileGrip { group, panel, .. } => K::TileGrip(*group, *panel),
         }
@@ -632,9 +635,14 @@ impl PanelRegistry {
             _ => false,
         })
     }
-    pub(crate) fn transient_opener(&self) -> Option<NodeId> {
+    pub(crate) fn transient_opener(&self, snapshot: Option<&UiSnapshot>) -> Option<NodeId> {
         self.instances.iter().find_map(|(&mount, i)| match &i.body {
             PanelBody::ToolSettings(settings) => settings.dynamics_opener(mount, i.is_primary),
+            PanelBody::Layers(_) => {
+                let doc = &snapshot?.document;
+                (doc.layer_tools.opacity_surface == ctk::hash_key(mount)).then_some(())?;
+                Some(crate::a11y::layer_row_node_id(mount, doc.document_file.epoch, doc.layer_tools.opacity_popup?))
+            }
             _ => None,
         })
     }
@@ -802,10 +810,6 @@ impl PanelRegistry {
     }
     pub fn on_scroll_built(&mut self, key: ScrollAreaKey, binding: ScrollBinding) -> f32 {
         for inst in self.instances.values_mut() {
-            if let PanelBody::Layers(l) = &mut inst.body && l.scroll.key() == key {
-                l.on_scroll_built(binding);
-                return l.scroll.offset_y();
-            }
             if let Some(sv) = inst.body.scroll_mut() && sv.key() == key {
                 sv.on_binding(binding);
                 return sv.offset_y();
@@ -1162,18 +1166,11 @@ pub fn slider_msg(id: &SliderId, phase: ContactPhase, value: f32) -> AppIntent {
 pub fn handle_scroll_view_pointer(
     scroll: &mut ScrollView, event: &PointerEvent, part: Option<&PanelPart>, ctx: &PanelEventCtx<'_>,
 ) -> Update<AppIntent> {
-    let area = if event.phase == PointerPhase::Down && ctk::allows_drag_scroll(event.source) {
-        match part {
-            Some(PanelPart::ScrollArea { key, .. }) => ctx.scroll_bindings.get(key).copied(),
-            Some(part) if part.button_action().is_some() =>
-                ctx.scroll_bindings.hit_test(event.pos)
-                    .filter(|(_, key, _)| *key == scroll.key()).map(|(_, _, binding)| binding),
-            _ => None,
-        }
-    } else { None };
-    let released = (event.phase == PointerPhase::Up && scroll.has_active_drag())
-        .then(|| part?.button_action().cloned().map(AppIntent::from)).flatten();
-    scroll.handle_pointer(event, area.map(|b| (b.scroll_id, b.transform_id, b.max_scroll_y)), released)
+    let area = match part {
+        Some(PanelPart::ScrollArea { key, .. }) => ctx.scroll_bindings.get(key).map(|b| (b.scroll_id, b.transform_id, b.max_scroll_y)),
+        _ => None,
+    };
+    scroll.handle_pointer(event, area)
 }
 
 pub fn measure_header_action(snapshot: &UiSnapshot, viewport_width: f32) -> UiAction {

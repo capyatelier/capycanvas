@@ -3,13 +3,13 @@ use std::{collections::HashMap, sync::Arc};
 use accesskit::{NodeId, Role};
 use ctk::a11y::{labeled_node};
 use ctk::{
-    DEFAULT_DRAG_SLOP, DoubleClickTracker, GestureArbiter,
-    GestureDecision, ImeCursorState, ImeEvent, EditEnd, InlineEditorGeometry,
+    DoubleClickTracker, GestureAxis,
+    ImeCursorState, ImeEvent, EditEnd, InlineEditorGeometry,
     InlineTextEditor, MountedTextEditor, TextEditEvent, Interaction, KeyPress, PointerEvent, PointerPhase, ScrollAreaKey,
-    ScrollBinding, ScrollView, SliderGroup, Update, VirtualList, allows_drag_scroll,
+    ScrollView, SliderGroup, Update, VirtualList, allows_drag_scroll,
     hash_key, in_scroll_hit_range,
 };
-use ctk_scene::{CursorIcon, Rect, ScrollId, TransformId};
+use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
     ContextMenu, LayerAction, LayerDropBand, LayerDropHint, LayerDropProbe, LayerDropSurface,
     LayerFooterButton, LayerState, LayerSwipePolicy, MessageId, NumericControl,
@@ -96,27 +96,30 @@ fn row_swipe_offset(swipe: Option<(u64, u64, f32)>, document: u64, id: u64) -> f
     swipe.filter(|(doc, row, _)| *doc == document && *row == id).map_or(0., |(_, _, offset)| offset)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowMotion { Tap, Swipe, Reorder }
+
 struct LayerRowDrag {
     document: u64,
     contact: u64,
     workspace: Option<String>,
     id: u64,
     thumbnail_rect: Rect,
-    scroll_binding: Option<(ScrollId, Option<TransformId>, f32, f32)>,
+    origin: [f32; 2],
     swipe: LayerSwipePolicy,
     swipe_origin: f32,
     can_reorder: bool,
     prefer_drag: bool,
     right_swipe: Option<LayerAction>,
     tap_action: Option<(u64, UiAction)>,
-    arbiter: GestureArbiter,
+    motion: RowMotion,
     preview: Option<LayerDropProbe>,
     hint: Option<LayerDropHint>,
 }
 impl LayerRowDrag {
     fn owner_hint(&self, snapshot: &UiSnapshot) -> Option<LayerDropHint> {
         let probe = self.preview.as_ref()?;
-        if self.arbiter.decision != GestureDecision::Drag
+        if self.motion != RowMotion::Reorder
             || !probe.matches_context(snapshot.document.document_file.epoch, snapshot.document.document_file.revision,
                 snapshot.layout.workspace_id.as_deref()) { return None; }
         snapshot.layer_drop_receipt.as_ref().filter(|r| r.probe == *probe).and_then(|r| r.hint)
@@ -203,13 +206,6 @@ impl LayersPanel {
     pub(crate) fn sync_rename_box(&mut self) {
         self.rename_editor.sync();
     }
-    pub(crate) fn on_scroll_built(&mut self, binding: ScrollBinding) {
-        self.scroll.on_binding(binding);
-        if let Some(d) = self.row_drag.as_mut() && let Some(b) = d.scroll_binding.as_mut() {
-            (b.0, b.1, b.2) = (binding.scroll_id, Some(binding.transform_id), binding.max_scroll_y);
-        }
-    }
-
     fn set_swipe(&mut self, document: u64, id: u64, offset: f32) {
         self.swipe = (offset.abs() > POLICY_SWIPE_OFFSET_EPSILON).then_some((document, id, offset));
     }
@@ -239,7 +235,7 @@ impl LayersPanel {
         upd
     }
     fn active_drag_id(&self) -> Option<u64> {
-        self.row_drag.as_ref().filter(|d| d.can_reorder && d.arbiter.decision == GestureDecision::Drag).map(|d| d.id)
+        self.row_drag.as_ref().filter(|d| d.can_reorder && d.motion == RowMotion::Reorder).map(|d| d.id)
     }
     fn drop_hint(&self, snapshot: &UiSnapshot) -> Option<LayerDropHint> {
         self.row_drag.as_ref()?.owner_hint(snapshot)
@@ -296,9 +292,6 @@ impl LayersPanel {
                     if cleared { self.swipe = None; self.bump(); }
                     let swipe_origin = swipe.offset(0., -row_swipe_offset(self.swipe, document, id)).max(0.);
                     let skey = self.scroll.key();
-                    let scroll_binding = ctx.scroll_bindings.hit_test(event.pos)
-                        .filter(|(_, key, _)| *key == skey)
-                        .map(|(_, _, b)| (b.scroll_id, Some(b.transform_id), b.max_scroll_y, self.scroll.offset_y()));
                     let source = match event.source {
                         ctk::PointerSource::Mouse { .. } => PointerKind::Mouse,
                         ctk::PointerSource::Pen { .. } => PointerKind::Pen,
@@ -308,9 +301,9 @@ impl LayersPanel {
                     let at_rest = swipe_origin == 0.;
                     let can_reorder = geometry.is_some() && layer.is_some_and(|l| l.can_drag(source, handle, at_rest));
                     self.row_drag = Some(LayerRowDrag {
-                        document, id, contact: ctx.alloc_action_seq(), workspace: ctx.snapshot.and_then(|s| s.layout.workspace_id.clone()), thumbnail_rect: geometry.as_ref().map_or(Rect::ZERO, |g| g.thumb), scroll_binding,
+                        document, id, contact: ctx.alloc_action_seq(), workspace: ctx.snapshot.and_then(|s| s.layout.workspace_id.clone()), thumbnail_rect: geometry.as_ref().map_or(Rect::ZERO, |g| g.thumb), origin: event.pos,
                         swipe, swipe_origin, can_reorder, prefer_drag: handle && can_reorder, right_swipe, tap_action,
-                        arbiter: GestureArbiter::new(event.pos, event.now_ns, DEFAULT_DRAG_SLOP), preview: None, hint: None,
+                        motion: RowMotion::Tap, preview: None, hint: None,
                     });
                     let mut upd = Update::consumed().with_scroll_capture(skey);
                     if self.inline_rename.is_none() && geometry.is_some() {
@@ -323,28 +316,26 @@ impl LayersPanel {
             },
             PointerPhase::Move => {
                 let Some(drag) = self.row_drag.as_mut() else { return handle_scroll_view_pointer(&mut self.scroll, event, part, ctx); };
-                let (mut resp, [ox, oy]) = (Update::consumed(), drag.arbiter.origin);
-                let (dx, dy) = (event.pos[0] - ox, event.pos[1] - oy);
-                let can_scroll = drag.scroll_binding.is_some_and(|(_, _, max_y, _)| max_y > 0.5);
-                let allow_swipe = allows_drag_scroll(event.source) && !drag.prefer_drag;
-                let previous_decision = drag.arbiter.decision;
-                let decision = drag.arbiter.arbitrate(event.pos, event.source, allow_swipe && drag.swipe.can_reveal(), allow_swipe && drag.swipe.can_swipe_right(drag.swipe_origin), can_scroll, drag.prefer_drag);
-                if previous_decision == GestureDecision::Undecided && decision != GestureDecision::Undecided {
+                let mut resp = Update::consumed();
+                let dx = event.pos[0] - drag.origin[0];
+                let starting = drag.motion == RowMotion::Tap;
+                if starting {
+                    let Some(axis) = event.drag_axis(drag.origin) else { return resp };
+                    let can_swipe = if dx < 0. { drag.swipe.can_reveal() } else { drag.swipe.can_swipe_right(drag.swipe_origin) };
+                    drag.motion = if axis == GestureAxis::Horizontal && allows_drag_scroll(event.source) && !drag.prefer_drag && can_swipe {
+                        RowMotion::Swipe
+                    } else { RowMotion::Reorder };
                     self.last_layer_click.clear();
                 }
-                match decision {
-                    GestureDecision::Undecided => {}
-                    GestureDecision::HorizontalSwipe => {
+                match drag.motion {
+                    RowMotion::Tap => {}
+                    RowMotion::Swipe => {
                         let (document, id, offset) = (drag.document, drag.id, drag.swipe.offset(drag.swipe_origin, dx));
                         self.set_swipe(document, id, offset);
                         self.bump();
                         resp.rebuild = true;
                     }
-                    GestureDecision::VerticalScroll => {
-                        drag.arbiter.update_velocity(event.pos, event.now_ns);
-                        if let Some((_, _, max_y, start_y)) = drag.scroll_binding { self.scroll.apply_offset(start_y - dy, max_y, &mut resp); }
-                    }
-                    GestureDecision::Drag => {
+                    RowMotion::Reorder => {
                         let candidate = drag.can_reorder.then(|| drop_target_at(ctx, drag.id, event.pos)).flatten()
                             .zip(ctx.snapshot);
                         let same = match (&drag.preview, candidate) {
@@ -365,7 +356,7 @@ impl LayersPanel {
                                 resp.push_intent(AppIntent::from(UiAction::LayerDropPreview { probe: probe.clone() }));
                             }
                         }
-                        if !same || previous_decision != GestureDecision::Drag {
+                        if !same || starting {
                             self.bump();
                             resp.rebuild = true;
                         }
@@ -376,8 +367,8 @@ impl LayersPanel {
             PointerPhase::Up => {
                 let Some(drag) = self.row_drag.take() else { return handle_scroll_view_pointer(&mut self.scroll, event, part, ctx); };
                 let mut resp = Update::consumed().with_release();
-                match drag.arbiter.decision {
-                    GestureDecision::Undecided => {
+                match drag.motion {
+                    RowMotion::Tap => {
                         if let Some((key, action)) = drag.tap_action {
                             if row_swipe_offset(self.swipe, drag.document, drag.id) > 0.
                                 && part.is_some_and(|p| matches!(p, PanelPart::LayerSwipeAction { key: current, action: a, .. } if *current == key && *a == action)
@@ -400,7 +391,7 @@ impl LayersPanel {
                             resp.push_intent(layer_msg(LayerAction::SelectRow { id: drag.id, extend: event.modifiers.shift, toggle: ctrl_meta }));
                         }
                     }
-                    GestureDecision::HorizontalSwipe => {
+                    RowMotion::Swipe => {
                         let offset = row_swipe_offset(self.swipe, drag.document, drag.id);
                         let (target, toggle) = drag.swipe.release(drag.swipe_origin, offset, true);
                         self.set_swipe(drag.document, drag.id, target);
@@ -409,14 +400,11 @@ impl LayersPanel {
                                 .and_then(|l| l.right_swipe.as_ref()) == Some(&action))
                         { resp.push_intent(layer_msg(action)); }
                     }
-                    GestureDecision::VerticalScroll => if let Some((sid, tx, max_y, _)) = drag.scroll_binding {
-                        self.scroll.maybe_start_fling(sid, tx, drag.arbiter.velocity[1], max_y, event.now_ns, &mut resp);
-                    },
-                    GestureDecision::Drag => if drag.can_reorder && let Some((target, fraction, surface)) = drop_target_at(ctx, drag.id, event.pos) {
+                    RowMotion::Reorder => if drag.can_reorder && let Some((target, fraction, surface)) = drop_target_at(ctx, drag.id, event.pos) {
                         resp.push_intent(layer_msg(LayerAction::Drop { id: drag.id, target, fraction, surface }));
                     },
                 }
-                if drag.arbiter.decision != GestureDecision::Undecided { self.bump(); resp.rebuild = true; }
+                if drag.motion != RowMotion::Tap { self.bump(); resp.rebuild = true; }
                 resp
             }
             PointerPhase::Cancel | PointerPhase::Leave => self.cancel_interaction(),
@@ -569,13 +557,22 @@ fn resolve_thumbnail(ctx: &mut PanelContentContext<'_>, thumbs: &HashMap<(u64, b
     hit.map(|(_, tex)| tex)
 }
 
+pub(crate) fn opacity_receipt(snapshot: &UiSnapshot) -> Option<u64> {
+    let tools = &snapshot.document.layer_tools;
+    let layer = tools.opacity_popup?;
+    (tools.editing_layer.as_ref()?.id == layer).then(|| hash_key(("layer-opacity", snapshot.document.document_file.epoch,
+        tools.opacity_surface, layer, tools.opacity_generation)))
+}
+
 fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &LayersPaintState<'_>) -> Option<Rect> {
     let (snapshot, m) = (ctx.snapshot, ctx.theme.metrics);
     let doc_id_str = active_document_id_str(snapshot);
     let doc_id_arc: Option<Arc<str>> = doc_id_str.map(Arc::<str>::from);
     let compact = ctx.bubble_card().is_some_and(|(_, card)| !card.full);
     let frame = LayerPanelLayout::new(body, compact, &m);
-    if let Some(header) = frame.header { paint_layers_header(ctx, header, doc_id_arc.as_ref(), state.numbers); }
+    let tools = &snapshot.document.layer_tools;
+    let open = opacity_receipt(snapshot).filter(|_| ctx.interactive() && tools.opacity_surface == hash_key(ctx.panel_mount));
+    let mut opacity_anchor = None;
     let list_vp = frame.list;
     let (layers, add_paper) = (&snapshot.document.layers, snapshot.document.layer_tools.add_paper.as_ref());
     let list = VirtualList::new(snapshot.document.layer_tools.presented_rows(layers), m.layer_row_height, m.layer_row_height);
@@ -623,6 +620,10 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
                 }
             }
             let row_r = row_r.translate(-offset, 0.0);
+            if open.is_some() && tools.opacity_popup == Some(layer.id) {
+                let anchor = row_r.translate(0., -scope.offset_y).intersect(list_vp);
+                if !anchor.is_empty() { opacity_anchor = Some((anchor, layer)); }
+            }
             let layout = LayerRowLayout { idx, row_r, list_node, compact, swipe };
             let (row_rename, thumb_r) = paint_layer_row(ctx, state, layer, layout);
             if row_rename.is_some() { rename_box = row_rename; }
@@ -632,11 +633,23 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
             }
         }
     });
+    if let Some(header) = frame.header { paint_layers_header(ctx, header, doc_id_arc.as_ref(), state.numbers, opacity_anchor.is_none()); }
     if let Some(footer) = frame.footer { paint_layers_footer(ctx, footer); }
+    if let (Some(generation), Some((anchor, layer))) = (open, opacity_anchor) {
+        ctx.with_overlay(|ctx| {
+            let popup = layer_ui_kit::components::number_row::PanelPopover::number(&mut ctx.paint, ctx.theme, anchor, Rect::from_size(ctx.viewport));
+            ctx.bind_popover(popup.outline, anchor, generation, generation);
+            let label = snapshot.settings.localization.text(MessageId::RESOURCES_OPACITY);
+            state.numbers.paint_number(ctx, popup.content, super::tool_settings::BoundNumber {
+                id: SliderId::LayerOpacity(layer.id), label: &label, numeric: &NumericControl::layer_opacity(), value: layer.opacity,
+                style: layer_ui_kit::components::controls::ToolNumberStyle::Panel, dynamics: None, enabled: tools.controls.opacity,
+            });
+        });
+    }
     rename_box
 }
 
-fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect, doc_id: Option<&Arc<str>>, numbers: &NumericPanelControls) {
+fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect, doc_id: Option<&Arc<str>>, numbers: &NumericPanelControls, bind_opacity: bool) {
     let (snapshot, m) = (ctx.snapshot, ctx.theme.metrics);
     let (tools, loc) = (&snapshot.document.layer_tools, &snapshot.settings.localization);
     let (ed, controls, hs) = (tools.editing_layer.as_ref(), tools.controls, LayerHeaderSlots::compute(rect, &m));
@@ -655,10 +668,10 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect, doc_id: Op
     super::bind_button_target(ctx, hs.blend, blend_part, blend_node, blend_label, PanelButtonOptions {
         enabled: blend_enabled, has_popup: true, author_id: Some("layer-blend"), ..Default::default()
     });
-    numbers.paint_number(ctx, hs.slider, super::tool_settings::BoundNumber {
+    numbers.paint_number_bound(ctx, hs.slider, super::tool_settings::BoundNumber {
         id: SliderId::LayerOpacity(layer_id), label: "", numeric: &NumericControl::layer_opacity(), value: opacity,
         style: layer_ui_kit::components::controls::ToolNumberStyle::Inline, dynamics: None, enabled: controls.opacity && ed.is_some(),
-    });
+    }, bind_opacity);
 
     let att = &tools.attachment;
     let alpha = loc.text(MessageId::RESOURCES_LAYER_MENU_ALPHA_LOCK);
@@ -711,6 +724,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
     if ctx.snapshot.settings.platform == layer_ui::Platform::Windows && view.rename_box.is_none() && let Some((hit, _)) = body_hit {
         focus.register(&mut ctx.paint, owner, hit, LayerRowSemantics::name(row_node));
     }
+    let children = body_hit.map(|(hit, _)| ctx.paint.begin_hit_children(&hit));
     for (control, rect) in view.controls() {
         let node = LayerRowSemantics::control(row_node, control);
         if control == LayerRowControl::Content {
@@ -734,6 +748,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
         interaction.rename = ctx.interaction_for(&part, Some(rn));
         ctx.mount_control(rect, part, crate::panel_ctx::MountedFocus::Text.control(rn, CursorIcon::Text), None);
     }
+    if let Some(scope) = children { ctx.paint.end_hit_children(scope); }
     let thumb_tex = view.wants_thumbnail().then(|| resolve_thumbnail(ctx, state.thumbnails, layer.id, layer.paint_revision, false)).flatten();
     let mask_tex = view.slots.mask.and_then(|_| layer.mask_id.and_then(|id| resolve_thumbnail(ctx, state.thumbnails, id, layer.mask_revision, true)));
     let loc = (!ctx.output.inventory.is_empty()).then_some(ctx.snapshot.settings.localization.as_ref());
@@ -1066,15 +1081,22 @@ mod tests {
 
     #[test]
     fn mouse_drag_never_swipes_while_touch_does() {
-        let mut am = GestureArbiter::new([100.0, 50.0], 0, DEFAULT_DRAG_SLOP);
-        let ms = PointerSource::Mouse { button: MouseButton::Primary };
-        let am_allow = allows_drag_scroll(ms);
-        assert_ne!(am.arbitrate([60.0, 50.0], ms, am_allow, am_allow, true, false), GestureDecision::HorizontalSwipe);
-
-        let mut at = GestureArbiter::new([100.0, 50.0], 0, DEFAULT_DRAG_SLOP);
-        let ts = PointerSource::Touch { id: 1 };
-        let at_allow = allows_drag_scroll(ts);
-        assert_eq!(at.arbitrate([60.0, 50.0], ts, at_allow, at_allow, true, false), GestureDecision::HorizontalSwipe);
+        for source in [PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Touch { id: 1 }, PointerSource::Pen { tool_id: 1 }] {
+            let (mut host, _, _) = mounted_layers(WorkspacePreset::Illustrator, false);
+            let row = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+                matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::LayerRow { swipe, .. })) if swipe.can_reveal()).then_some(*rect)
+            }).unwrap();
+            let start = midway(row);
+            let end = [start[0] - 32., start[1]];
+            host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Down, start, VIEWPORT, 1));
+            host.dispatch_pointer(PointerEvent::from_source(source, PointerPhase::Move, end, VIEWPORT, 2));
+            host.build_scene(VIEWPORT, 1., Some(false), 3);
+            let swiped = host.latest_layout().hits.iter().any(|(rect, hit)| {
+                matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::LayerRow { .. })))
+                    && rect.y == row.y && (rect.x - row.x + 32.).abs() < 0.1
+            });
+            assert_eq!(swiped, allows_drag_scroll(source), "{source:?}");
+        }
     }
 
     #[test]

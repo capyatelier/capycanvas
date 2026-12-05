@@ -61,7 +61,7 @@ __declspec(dllimport) CapyLocalization capy_launch_localization(CapyLaunch);
 __declspec(dllimport) void capy_localization_free(CapyLocalization);
 __declspec(dllimport) CapyLocalization capy_localization_for_tag(char const*);
 __declspec(dllimport) int32_t capy_localization_input(CapyHost,bool);
-__declspec(dllimport) CapyHost capy_create(uint32_t width, uint32_t height, float scale, CapyLaunch);
+__declspec(dllimport) CapyHost capy_create(uint32_t width, uint32_t height, float scale, float vertical_dpi, CapyLaunch);
 /* Borrow while the render owner is parked. Attach on XAML with SetSwapChainHandle. */
 __declspec(dllimport) void* capy_surface_handle(CapyHost);
 __declspec(dllimport) uint64_t capy_surface_generation(CapyHost);
@@ -148,7 +148,7 @@ typedef struct CapyRenderProgress {
 __declspec(dllimport) bool capy_render_progress(CapyHost, uint64_t last, uint64_t displayed, bool statistics, CapyRenderProgress*);
 
 __declspec(dllimport) CapyString capy_error(void);
-__declspec(dllimport) int32_t capy_resize(CapyHost, uint32_t width, uint32_t height, float scale);
+__declspec(dllimport) int32_t capy_resize(CapyHost, uint32_t width, uint32_t height, float scale, float vertical_dpi);
 __declspec(dllimport) int32_t capy_pointer(CapyHost, const CapyPointer*, size_t count);
 /* 1=action rejected (capy_error explains); the host remains usable. -1=fatal. */
 __declspec(dllimport) int32_t capy_action(CapyHost, const char* json);

@@ -4,7 +4,7 @@ import {liveCopy,bindCopy} from './localization.js';
 import { createRasterWorker } from './raster-worker-client.js';
 import { chooseColor } from './color-editor.js';
 import { wheelPainter, wheelPicker, hueStopCache, wheelHit, rgba } from './color-wheel.js';
-import { colorTouchInput } from './color-touch.js';
+import { colorTouchInput } from './panel-touch.js';
 import { createRangeControl } from './range-control.js';
 import { actionField, checklistField, choiceField } from './toolbar-components.js';
 import {gradientEditor} from './gradient.js';

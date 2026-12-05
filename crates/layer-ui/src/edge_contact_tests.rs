@@ -266,32 +266,22 @@ fn a_routed_canvas_touch_drags_the_border_only_after_single_contact_normal_motio
 }
 
 #[test]
-fn a_presented_edge_grant_cannot_redirect_to_another_contact_class_or_a_replaced_divider() {
+fn pending_edge_follows_its_original_dock_across_unrelated_edits_and_retires_on_replacement() {
     let mut s = paint();
     let d = column_edge(&s);
     let origin = [d.bounds.x + d.bounds.width + 16., 500.];
     let end = [origin[0] + 40., origin[1]];
-    let mut pressed = s.layout(VIEW).edge_grab_at(origin, PointerKind::Touch, EdgeContact::Free).unwrap();
-    let EdgeGrabProgress::Claimed(target) = pressed.track(end) else { panic!("expected divider") };
-    let grant = CapturedEdge { target, contact: EdgeContact::Free, revision: s.edge_workspace_revision(), anchor: pressed.anchor(end), claim_point: end };
-    let wrong_class = CapturedEdge { contact: EdgeContact::Pickup, ..grant };
-    let other = CapturedEdge { target: EdgeTarget::Divider { id: d.id + 1, axis: d.axis }, ..grant };
-    let shifted = CapturedEdge { anchor: [grant.anchor[0] + 2., grant.anchor[1]], ..grant };
-    for rejected in [wrong_class, other, shifted] {
-        assert!(!s.admit_edge_touch(7, origin, VIEW, rejected).edge_pending);
-        assert!(!edge(&mut s, 7, ContactPhase::Move, PointerKind::Touch, end, 20).handled);
-    }
-    assert!(s.admit_edge_touch(6, origin, VIEW, grant).edge_pending);
+    let revision = s.edge_workspace_revision();
+    assert!(edge(&mut s, 6, ContactPhase::Down, PointerKind::Touch, origin, 1).edge_pending);
     let previous = s.workspace_model_revision();
     s.dispatch(UiAction::SetBrushSize { value: 37. }).unwrap();
     s.dispatch(UiAction::SetColor { rgba: [0.2, 0.6, 0.1, 1.] }).unwrap();
     assert_ne!(s.workspace_model_revision(), previous);
-    assert_eq!(s.edge_workspace_revision(), grant.revision);
+    assert_eq!(s.edge_workspace_revision(), revision);
     assert_eq!(edge(&mut s, 6, ContactPhase::Move, PointerKind::Touch, end, 20).edge_cursor, Some("col-resize"));
     edge(&mut s, 6, ContactPhase::Cancel, PointerKind::Touch, end, 21);
-    assert!(s.admit_edge_touch(7, origin, VIEW, grant).edge_pending);
+    assert!(edge(&mut s, 7, ContactPhase::Down, PointerKind::Touch, origin, 22).edge_pending);
     s.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group: s.state().workspace.layout.panel_group(Panel::Brushes).unwrap(), collapsed: true } }).unwrap();
-    assert_ne!(s.edge_workspace_revision(), grant.revision);
+    assert_ne!(s.edge_workspace_revision(), revision);
     assert!(!edge(&mut s, 7, ContactPhase::Move, PointerKind::Touch, end, 30).handled);
-    assert!(!s.admit_edge_touch(8, origin, VIEW, grant).edge_pending);
 }

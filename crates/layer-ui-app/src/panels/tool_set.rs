@@ -1,7 +1,7 @@
 use accesskit::NodeId;
 use ctk::a11y::keyed_node;
 use ctk::{
-    DEFAULT_DRAG_SLOP, PointerPhase, PointerSource, ScrollAreaKey, ScrollView, Update,
+    PointerPhase, PointerSource, ScrollAreaKey, ScrollView, Update,
 };
 use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
@@ -15,7 +15,7 @@ use crate::hit::{ComponentKey, PanelSlot};
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
     AppIntent, PanelEvent, PanelModule, PanelPart, PanelPartKey,
-    dispatch_standard_panel_event, handle_scroll_view_pointer,
+    dispatch_standard_panel_event,
 };
 use crate::targets::A11yBinding;
 
@@ -38,9 +38,7 @@ struct ChoicePress {
     source: ComponentKey,
     contact: PointerSource,
     bounds: Rect,
-    origin: [f32; 2],
     moved: bool,
-    scrolling: bool,
     tearing: bool,
 }
 
@@ -83,23 +81,17 @@ impl PanelModule for ToolSetPanel {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => {
                 if event.phase == PointerPhase::Down {
                     if self.press.is_some() { return Update::consumed(); }
-                    if let Some(part @ PanelPart::ToolChoice { key, grab, source, .. }) = part {
-                        let bounds = ctx.hits.iter_entries().filter(|(r, _, owner, _)| **owner == *source && r.contains(event.pos))
-                            .map(|(r, _, _, _)| *r).max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)));
-                        if let Some(bounds) = bounds {
-                            self.press = Some(ChoicePress { grab: *grab, choice_key: *key, source: *source, contact: event.source,
-                                bounds, origin: event.pos, moved: false, scrolling: false, tearing: false });
-                            let update = handle_scroll_view_pointer(scroll, event, Some(part), ctx);
-                            return if scroll.has_active_drag() { update } else { update.with_capture() };
-                        }
+                    if let Some(PanelPart::ToolChoice { key, grab, source, .. }) = part &&
+                        let Some((_, bounds)) = ctx.hits.hit_path(event.pos, ctx.scroll_offsets).find(|(r, _)| r.owner == *source) {
+                        self.press = Some(ChoicePress { grab: *grab, choice_key: *key, source: *source, contact: event.source,
+                            bounds, moved: matches!(event.gesture, Some(ctk::GestureIntent::Drag(_))), tearing: false });
+                        return Update::consumed().with_capture();
                     }
                 }
                 let Some(press) = self.press.as_mut() else {
                     return dispatch_standard_panel_event(Some(scroll), None, PanelEvent::Pointer { event, part, hit_rect, ctx });
                 };
                 if press.contact != event.source { return Update::consumed(); }
-                let [dx, dy] = [event.pos[0] - press.origin[0], event.pos[1] - press.origin[1]];
-                press.moved |= dx.hypot(dy) >= DEFAULT_DRAG_SLOP;
                 if press.tearing {
                     let update = Update::intent(press.drag(super::pointer_to_contact(event.phase), event));
                     if event.phase == PointerPhase::Move { return update; }
@@ -108,10 +100,6 @@ impl PanelModule for ToolSetPanel {
                 }
                 match event.phase {
                     PointerPhase::Move => {
-                        if scroll.has_active_drag() && dy.abs() >= DEFAULT_DRAG_SLOP && dy.abs() >= dx.abs() { press.scrolling = true; }
-                        if press.scrolling {
-                            return handle_scroll_view_pointer(scroll, event, None, ctx);
-                        }
                         let hit = ctx.parts.panel_hit(ctx.panel_mount, &PanelPartKey::Action(press.choice_key));
                         if !hit.and_then(|h| ctx.parts.with_panel(h, |_, part| press.same_choice(part))).unwrap_or(false) {
                             self.press = None;
@@ -128,7 +116,6 @@ impl PanelModule for ToolSetPanel {
                     PointerPhase::Up => {
                         let release = (!press.moved).then(|| part.filter(|part| press.same_choice(part))).flatten();
                         self.press = None;
-                        if scroll.has_active_drag() { return handle_scroll_view_pointer(scroll, event, release, ctx); }
                         let mut update = Update::consumed().with_release();
                         if let Some(action) = release.and_then(PanelPart::button_action) { update.push_intent(AppIntent::from(action.clone())); }
                         update

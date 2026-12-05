@@ -146,15 +146,13 @@ fn held_fingers_repeat_history_and_release_never_adds_a_tap() {
         finger(&mut s, 10, ContactPhase::Down, [300., 400.], 0);
         let down = finger(&mut s, 11, ContactPhase::Down, [400., 400.], 10);
         assert!(down.change.canvas_wake && s.frame_demand() != layer_render::FrameDemand::Wait);
-        for time in [1_020_000_000, 1_519_999_999] { s.frame(time, time).unwrap(); }
+        for time in [1_020_000_000, 1_509_999_999] { s.frame(time, time).unwrap(); }
         assert_eq!(s.state.layers.len(), count);
-        for id in [10, 11] {
-            assert!(!s.input(UiInput::ColorPickerHold { id, position: [300., 400.], offset: 44. }).unwrap().handled);
-        }
-        s.frame(1_520_000_000, 1_520_000_000).unwrap();
+        assert!(s.color_picker_overlay().is_none());
+        s.frame(1_510_000_000, 1_510_000_000).unwrap();
         assert_eq!(s.state.layers.len(), count - 1, "{platform:?}");
-        assert!(!s.input(UiInput::ColorPickerHold { id: 11, position: [400., 400.], offset: 44. }).unwrap().handled);
-        s.frame(1_600_000_000, 1_600_000_000).unwrap();
+        assert!(s.color_picker_overlay().is_none());
+        s.frame(1_590_000_000, 1_590_000_000).unwrap();
         assert_eq!(s.state.layers.len(), count - 2);
         finger(&mut s, 10, ContactPhase::Up, [300., 400.], 700);
         finger(&mut s, 11, ContactPhase::Up, [400., 400.], 710);
@@ -163,9 +161,7 @@ fn held_fingers_repeat_history_and_release_never_adds_a_tap() {
         assert_eq!(s.engine.checkpoint(), checkpoint);
         for id in 0..3 { finger(&mut s, 10 + id, ContactPhase::Down, [300. + id as f32 * 80., 400.], 1000 + id * 10); }
         s.frame(2_030_000_000, 2_030_000_000).unwrap();
-        for id in 10..13 {
-            assert!(!s.input(UiInput::ColorPickerHold { id, position: [300., 400.], offset: 44. }).unwrap().handled);
-        }
+        assert!(s.color_picker_overlay().is_none());
         for time in [2_530_000_000, 2_610_000_000] { s.frame(time, time).unwrap(); }
         for id in 0..3 { finger(&mut s, 10 + id, ContactPhase::Up, [300. + id as f32 * 80., 400.], 1700 + id * 10); }
         assert_live_artwork_eq(s.engine.document(), &painted);
@@ -299,9 +295,7 @@ fn three_finger_scrub_clears_once_at_every_angle_and_undo_restores_the_layer() {
             let angle = (degrees as f32).to_radians();
             let offset = |length: f32| [angle.cos() * length, angle.sin() * length];
             scrub_contacts(&mut s, ContactPhase::Down, [0.; 2], 0, 3);
-            for id in 10..13 {
-                assert!(!s.input(UiInput::ColorPickerHold { id, position: [300., 400.], offset: 44. }).unwrap().handled);
-            }
+            assert!(s.color_picker_overlay().is_none());
             for (step, length) in [60., 0., 60.].into_iter().enumerate() {
                 scrub_contacts(&mut s, ContactPhase::Move, offset(length), 100 + step as u64 * 100, 3);
                 if step < 2 { assert_live_artwork_eq(s.engine.document(), &painted); }
@@ -465,7 +459,7 @@ fn two_and_three_finger_taps_undo_and_redo() {
     assert_ne!(s.engine.document().artwork.paint, painted.artwork.paint);
     let undone = s.engine.document().clone();
     assert_eq!(s.state.camera.view(), camera.view(), "tap jitter never moves the view");
-    assert!(s.state.camera.revision > camera.revision);
+    assert_eq!(s.state.camera.revision, camera.revision);
     tap(&mut s, 3, 1000, 150);
     assert_live_artwork_eq(s.engine.document(), &painted);
     tap(&mut s, 2, 2000, 150);
@@ -486,7 +480,7 @@ fn taps_fail_when_held_moved_staggered_or_untimed() {
     finger(&mut s, 11, ContactPhase::Up, [460., 400.], 2110);
     assert_eq!(s.engine.document(), &painted, "a pinch is not a tap");
     finger(&mut s, 10, ContactPhase::Down, [300., 400.], 3000);
-    finger(&mut s, 11, ContactPhase::Down, [400., 400.], 3010);
+    finger(&mut s, 11, ContactPhase::Down, [400., 400.], 3510);
     finger(&mut s, 10, ContactPhase::Up, [300., 400.], 3050);
     finger(&mut s, 12, ContactPhase::Down, [350., 400.], 3060);
     finger(&mut s, 11, ContactPhase::Up, [400., 400.], 3100);
@@ -524,10 +518,11 @@ fn taps_yield_to_pens_strokes_and_the_picker() {
     let stroked = s.engine.document().clone();
     assert_ne!(stroked.artwork.paint, painted.artwork.paint, "a stroke owns the canvas");
     finger(&mut s, 10, ContactPhase::Down, [300., 400.], 3000);
-    s.input(UiInput::ColorPickerHold { id: 10, position: [300., 400.], offset: 40. }).unwrap();
-    finger(&mut s, 11, ContactPhase::Down, [400., 400.], 3010);
-    finger(&mut s, 11, ContactPhase::Up, [400., 400.], 3050);
-    finger(&mut s, 10, ContactPhase::Up, [300., 400.], 3060);
+    s.frame(4_500_000_000, 4_500_000_000).unwrap();
+    assert!(s.color_picker_overlay().is_some());
+    finger(&mut s, 11, ContactPhase::Down, [400., 400.], 3510);
+    finger(&mut s, 11, ContactPhase::Up, [400., 400.], 3550);
+    finger(&mut s, 10, ContactPhase::Up, [300., 400.], 3560);
     s.frame(13, 13).unwrap();
     assert_live_artwork_eq(s.engine.document(), &stroked);
 }
@@ -1098,4 +1093,90 @@ fn held_fingers_wait_for_their_repeat_deadline_and_a_hidden_window_waits() {
     assert_eq!(s.frame_demand(), layer_render::FrameDemand::Wait);
     s.set_window_hidden(false);
     assert_eq!(s.frame_demand(), demand);
+}
+
+#[test]
+fn device_contact_deadlines_survive_delayed_delivery_and_first_lift_disarms_repeat() {
+    let mut s = session(Platform::Gtk);
+    invoke(&mut s, CommandId::AddLayer);
+    invoke(&mut s, CommandId::AddLayer);
+    let count = s.state.layers.len();
+    finger(&mut s, 1, ContactPhase::Down, [300., 400.], 0);
+    finger(&mut s, 2, ContactPhase::Down, [400., 400.], 10);
+    s.frame(1_509_999_999, 1_509_999_999).unwrap();
+    assert_eq!(s.state.layers.len(), count);
+    s.frame(1_510_000_000, 1_510_000_000).unwrap();
+    assert_eq!(s.state.layers.len(), count - 1, "a delayed first frame must respect the second device Down");
+    finger(&mut s, 1, ContactPhase::Up, [300., 400.], 520);
+    s.frame(1_740_000_000, 1_740_000_000).unwrap();
+    finger(&mut s, 2, ContactPhase::Up, [400., 400.], 750);
+    assert_eq!(s.state.layers.len(), count - 1, "only one member remains after the first release");
+}
+
+#[test]
+fn every_finger_order_selects_only_the_actions_for_a_real_overlap() {
+    fn visit(n: usize, events: &mut Vec<(usize, ContactPhase)>, state: &mut [u8], check: &mut impl FnMut(&[(usize, ContactPhase)])) {
+        if events.len() == n * 2 { check(events); return; }
+        for id in 0..n {
+            let phase = match state[id] { 0 => ContactPhase::Down, 1 => ContactPhase::Up, _ => continue };
+            state[id] += 1;
+            events.push((id, phase));
+            visit(n, events, state, check);
+            events.pop();
+            state[id] -= 1;
+        }
+    }
+    for (n, expected_orders) in [(2, 6), (3, 90)] {
+        let mut orders = 0;
+        visit(n, &mut Vec::new(), &mut vec![0; n], &mut |events| {
+            orders += 1;
+            let mut s = session(Platform::Gtk);
+            bind(&mut s, "touch.tap.2", "command.AddLayer");
+            bind(&mut s, "touch.tap.3", "command.ZenMode");
+            let layers = s.state.layers.len();
+            let mut start = 0;
+            let mut down = 0;
+            let mut expected_layers = layers;
+            let mut expected_zen = s.state.workspace.zen_mode;
+            for (i, &(id, phase)) in events.iter().enumerate() {
+                let position = [300. + 90. * id as f32, 310.];
+                finger(&mut s, id as u64, phase, position, 10 + i as u64 * 10);
+                if phase == ContactPhase::Down { down += 1; } else { down -= 1; }
+                if down == 0 {
+                    let group = &events[start..=i];
+                    let simultaneous = group.iter().take_while(|(_, phase)| *phase == ContactPhase::Down).count();
+                    if simultaneous * 2 == group.len() {
+                        match simultaneous { 2 => expected_layers += 1, 3 => expected_zen = !expected_zen, _ => {} }
+                    }
+                    start = i + 1;
+                }
+                assert_eq!((s.state.layers.len(), s.state.workspace.zen_mode), (expected_layers, expected_zen), "{events:?} at {i}");
+            }
+        });
+        assert_eq!(orders, expected_orders);
+    }
+}
+
+#[test]
+fn tap_slop_keeps_the_live_camera_still_and_exact_boundary_excludes_history() {
+    for displacement in [15., 16., 17.] {
+        let mut s = painted_session();
+        s.set_touch_policy(TouchPolicy { tap_ms: 500, slop: 16. }).unwrap();
+        s.gesture([300., 300.], [400., 370.], 1.4, 0.5).unwrap();
+        let camera = s.state.camera.clone();
+        let checkpoint = s.engine.checkpoint();
+        for (id, x) in [(1, 300.), (2, 400.)] { finger(&mut s, id, ContactPhase::Down, [x, 350.], 10 + id); }
+        for (id, x) in [(1, 300. + displacement), (2, 400. - displacement)] {
+            finger(&mut s, id, ContactPhase::Move, [x, 350.], 50 + id);
+            if displacement < 16. { assert_eq!(s.state.camera, camera, "tap jitter must never reach presentation"); }
+        }
+        for (id, x) in [(1, 300. + displacement), (2, 400. - displacement)] { finger(&mut s, id, ContactPhase::Up, [x, 350.], 90 + id); }
+        if displacement < 16. {
+            assert_ne!(s.engine.checkpoint(), checkpoint);
+            assert_eq!(s.state.camera, camera);
+        } else {
+            assert_eq!(s.engine.checkpoint(), checkpoint, "exactly one slop is motion");
+            assert_eq!(s.state.camera.rotation, 0., "the inward pair fits the canvas");
+        }
+    }
 }

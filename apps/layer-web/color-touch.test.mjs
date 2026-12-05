@@ -4,7 +4,7 @@ import test from 'node:test';
 const listeners=new Map();
 globalThis.window={addEventListener:(type,f)=>listeners.set(type,f),removeEventListener:type=>listeners.delete(type)};
 globalThis.devicePixelRatio=2;
-const {colorTouchInput}=await import('./color-touch.js');
+const {colorTouchInput}=await import('./panel-touch.js');
 
 function harness(claimAt=2) {
   const inputs=[],changes=[];let active=0;
@@ -44,4 +44,48 @@ test('window blur and disposal cancel forwarded contacts',()=>{
   h.touches.dispose();
   assert.equal(h.inputs.at(-1).id,5);
   assert.equal(h.inputs.at(-1).phase,'cancel');
+});
+
+test('two colour bubbles keep their originating surfaces and cancel at the last usable point',()=>{
+  const h=harness();
+  h.touches.route(h.event('pointerdown',1,12),true,{surface:101});
+  h.touches.route(h.event('pointerdown',2,42),true,{surface:202});
+  h.touches.route(h.event('pointerdown',3,5),true,{surface:303});
+  h.touches.route({...h.event('pointercancel',1,NaN),timeStamp:7},false,{surface:202});
+  h.touches.route({...h.event('lostpointercapture',3,0),timeStamp:7.5},false);
+  listeners.get('blur')({timeStamp:8});
+  assert.deepEqual(h.inputs.map(({surface,id,phase,position,time_ns})=>[surface,id,phase,position,time_ns]),[
+    [101,1,'down',[24,10],1500000],[202,2,'down',[84,10],1500000],[303,3,'down',[10,10],1500000],
+    [101,1,'cancel',[24,10],7000000],[303,3,'cancel',[10,10],7500000],[202,2,'cancel',[84,10],8000000]]);
+  h.touches.dispose();
+});
+
+test('Layers keeps immediate inputs native and captures the claimed rows through re-targeting and cancellation',async()=>{
+  const {layerTouchInput}=await import('./panel-touch.js');
+  const handlers=new Map(), captured=new Set(), events=[];
+  const list={addEventListener:(type,fn)=>handlers.set(type,fn),removeEventListener:type=>handlers.delete(type),
+    setPointerCapture:id=>captured.add(id),hasPointerCapture:id=>captured.has(id),releasePointerCapture:id=>captured.delete(id)};
+  let nativeCancels=0;
+  const touches=layerTouchInput({list,rowAt:t=>t.row,app:{input:e=>{events.push(e);return {handled:e.id===2&&e.phase==='down'};}},
+    applyChange(){},wake(){},cancelNative(){nativeCancels++;}});
+  const fire=(type,id,x,row,input=false)=>{
+    const e={type,pointerId:id,pointerType:'touch',clientX:x,clientY:5,timeStamp:10+id,cancelable:true,
+      target:{row,closest:()=>input},preventDefault(){this.prevented=true;},stopImmediatePropagation(){this.stopped=true;}};
+    handlers.get(type)(e);return e;
+  };
+  fire('pointerdown',7,2,44,true);assert.equal(events.length,0);
+  assert.ok(!fire('pointerdown',1,10,11).prevented);
+  assert.ok(fire('pointerdown',2,20,22).stopped);
+  assert.equal(nativeCancels,1);assert.deepEqual([...captured],[1,2]);
+  assert.ok(fire('touchmove',1,4,44).prevented);
+  fire('pointermove',1,30,22);
+  const last=fire('pointerup',1,NaN,99);
+  assert.ok(last.prevented);assert.deepEqual(events.at(-1).position,[60,10]);assert.equal(events.at(-1).row,11);
+  assert.deepEqual([...captured],[2]);
+  assert.ok(fire('click',1,30,22).stopped);
+  handlers.get('lostpointercapture')({target:list,pointerId:2,timeStamp:54});
+  assert.deepEqual([events.at(-1).phase,events.at(-1).row,events.at(-1).time_ns],['cancel',22,54000000]);
+  assert.deepEqual([...captured],[]);
+  assert.ok(!fire('touchmove',1,4,44).prevented);
+  touches.dispose();
 });

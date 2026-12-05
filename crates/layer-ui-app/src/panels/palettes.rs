@@ -1,7 +1,7 @@
 use accesskit::NodeId;
 
 use ctk::{
-    DEFAULT_DRAG_SLOP, GestureArbiter, GestureDecision, ImeCursorState, Interaction, PointerEvent, PointerPhase, ScrollAreaKey, ScrollView, Update,
+    ImeCursorState, Interaction, PointerEvent, PointerPhase, ScrollAreaKey, ScrollView, Update,
     hash_key,
 };
 use ctk_scene::{CursorIcon, Rect};
@@ -33,11 +33,8 @@ fn palette_selector_key() -> u64 { hash_key((11u8, 0u64)) }
 pub(crate) fn info_row_key() -> u64 { hash_key((12u8, 0u64)) }
 
 #[derive(Clone, Copy, Debug)]
-struct PaletteDrag { palette_id: u64, swatch_id: u64, gesture: GestureArbiter, over_slot: Option<usize>, geom: PaletteSwatchGeometry }
+struct PaletteDrag { palette_id: u64, swatch_id: u64, moved: bool, over_slot: Option<usize>, geom: PaletteSwatchGeometry }
 
-impl PaletteDrag {
-    fn moved(&self) -> bool { self.gesture.decision == GestureDecision::Drag }
-}
 
 fn swatch_use(library: &ColorLibrary, palette: u64, id: u64) -> Option<ColorLibraryAction> {
     library.active_swatch(palette, id).map(|swatch| ColorLibraryAction::Use { id: swatch.id })
@@ -223,14 +220,14 @@ impl PalettesPanel {
                     { return Some(Update::consumed()); }
                     let geom = geom.sampled(ctx.scroll_offsets);
                     let slot = geom.slot_at(event.pos);
-                    self.drag = Some(PaletteDrag { palette_id, swatch_id, gesture: GestureArbiter::new(event.pos, event.now_ns, DEFAULT_DRAG_SLOP), over_slot: slot, geom });
+                    self.drag = Some(PaletteDrag { palette_id, swatch_id, moved: matches!(event.gesture, Some(ctk::GestureIntent::Drag(_))), over_slot: slot, geom });
                     return Some(Update::consumed().with_capture().with_long_press());
                 }
                 None
             }
             PointerPhase::Move => {
                 let drag = self.drag.as_mut()?;
-                if drag.gesture.arbitrate(event.pos, event.source, false, false, false, true) != GestureDecision::Drag {
+                if !drag.moved {
                     return Some(Update::consumed());
                 }
                 let next_slot = drag.geom.slot_at(event.pos);
@@ -245,7 +242,7 @@ impl PalettesPanel {
                 let drag = self.drag.take()?;
                 self.bump();
                 let library = ctx.snapshot.map(|s| &s.brush.color_library);
-                let action = if drag.moved() {
+                let action = if drag.moved {
                     let library = library.filter(|library| library.active_swatch(drag.palette_id, drag.swatch_id).is_some());
                     (drag.geom.swatch_count > 1).then(|| drag.geom.slot_at(event.pos)).flatten()
                         .and_then(|slot| library?.preview_reorder(drag.palette_id, drag.swatch_id, slot)?.action)
@@ -255,7 +252,7 @@ impl PalettesPanel {
                 let mut update = if let Some(action) = action {
                     Update::intent(AppIntent::from(UiAction::Color { action: ColorAction::Library { action } }))
                 } else { Update::consumed() }.with_release();
-                if drag.moved() { update = update.with_rebuild(); }
+                if drag.moved { update = update.with_rebuild(); }
                 Some(update)
             }
             PointerPhase::Cancel | PointerPhase::Leave => self.drag.take().map(|_| { self.bump(); Update::consumed().with_release().with_rebuild() }),
@@ -289,8 +286,8 @@ impl PanelModule for PalettesPanel {
             }
             ctx.separator(rects.history_divider, CapySeparator::Border);
 
-            let reorder = self.drag.filter(PaletteDrag::moved).and_then(|d| d.over_slot.and_then(|slot| library.preview_reorder(d.palette_id, d.swatch_id, slot))).map(|p| p.order);
-            let drag_cursor = if plan.palette.swatches.len() > 1 { ctk::CursorRole::Handle { lifted: self.drag.as_ref().is_some_and(PaletteDrag::moved) }.icon() }
+            let reorder = self.drag.filter(|d| d.moved).and_then(|d| d.over_slot.and_then(|slot| library.preview_reorder(d.palette_id, d.swatch_id, slot))).map(|p| p.order);
+            let drag_cursor = if plan.palette.swatches.len() > 1 { ctk::CursorRole::Handle { lifted: self.drag.as_ref().is_some_and(|d| d.moved) }.icon() }
                 else { CursorIcon::Default };
             ctx.with_scroll(rects.scroll_vp, plan.scroll_height(), |ctx, scope| {
                 for (rect, cell) in plan.saved_cells(scope, reorder.as_deref()) {

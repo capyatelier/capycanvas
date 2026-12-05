@@ -71,191 +71,21 @@ impl Default for TouchPolicy {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum TouchGesture {
-    Tap(u8),
-    Hold,
-    QuickPinch { outward: bool },
-    Scrub,
-}
-
-#[derive(Default)]
-pub(crate) struct TouchGestures {
-    contacts: std::collections::BTreeMap<u64, ([f32; 2], [f32; 2], u64)>,
-    first_ns: u64,
-    last_ns: u64,
-    peak: usize,
-    lifted: bool,
-    failed: bool,
-    tap_failed: bool,
-    scrub: Option<TouchScrub>,
-    pinch: Option<([[f32; 2]; 2], u64)>,
-    quick_pinch: Option<bool>,
-    first_lift_ns: u64,
-    repeat_ns: Option<u64>,
-    repeated: bool,
-    pub scrubbed: bool,
-    pub camera: Option<crate::Camera>,
-}
-impl TouchGestures {
-    pub fn active(&self) -> bool {
-        !self.contacts.is_empty()
-    }
-    pub fn fail(&mut self) {
-        self.failed |= self.active();
-    }
-    pub fn suspends_navigation(&self) -> bool {
-        self.contacts.len() >= 3 || ((self.scrubbed || self.repeated) && self.active())
-    }
-    pub fn repeat_pending(&self) -> bool {
-        !self.failed && !self.tap_failed && !self.lifted && (2..=3).contains(&self.contacts.len())
-    }
-    pub fn repeat_fingers(&self) -> usize { self.contacts.len() }
-    pub fn repeat_deadline(&self) -> Option<u64> { self.repeat_ns }
-    pub fn advance(&mut self, now_ns: u64, policy: TouchPolicy) -> Option<TouchGesture> {
-        if !self.repeat_pending() { self.repeat_ns = None; return None; }
-        let deadline = self.repeat_ns.get_or_insert(now_ns.saturating_add(u64::from(policy.tap_ms) * 1_000_000));
-        if now_ns < *deadline { return None; }
-        *deadline = now_ns.saturating_add(80_000_000);
-        self.repeated = true;
-        self.scrub = None;
-        Some(TouchGesture::Hold)
-    }
-    pub(crate) fn contact_position(&self,id:u64)->Option<[f32;2]> {self.contacts.get(&id).map(|(_,current,_)|*current)}
-    pub fn contact(
-        &mut self,
-        id: u64,
-        phase: ContactPhase,
-        position: [f32; 2],
-        time_ns: u64,
-        policy: TouchPolicy,
-        eligible: bool,
-    ) -> Option<TouchGesture> {
-        if phase == ContactPhase::Down && !self.active() {
-            *self = Self { first_ns: time_ns, camera: self.camera.take(), ..Self::default() };
-        }
-        self.failed |= !eligible || time_ns == 0 || self.contacts.get(&id).is_some_and(|(_, _, last)| time_ns < *last)
-            || !position.into_iter().all(f32::is_finite);
-        self.last_ns = self.last_ns.max(time_ns);
-        match phase {
-            ContactPhase::Down => {
-                self.repeat_ns = None;
-                self.failed |= self.lifted || self.contacts.contains_key(&id);
-                self.first_ns = self.first_ns.min(time_ns);
-                self.contacts.insert(id, (position, position, time_ns));
-                self.peak = self.peak.max(self.contacts.len());
-                self.pinch = (self.peak == 2).then(|| ([self.positions()[0], self.positions()[1]], time_ns));
-                self.scrub = (self.peak == 3 && !self.failed && !self.tap_failed
-                    && time_ns.saturating_sub(self.first_ns) <= u64::from(policy.tap_ms) * 1_000_000)
-                    .then(|| TouchScrub::new(self.positions()));
-            }
-            ContactPhase::Move | ContactPhase::Up => {
-                let (start, current, last) = self.contacts.get_mut(&id)?;
-                *current = position;
-                *last = time_ns;
-                self.tap_failed |= (position[0] - start[0]).hypot(position[1] - start[1]) > policy.slop;
-                if phase == ContactPhase::Up {
-                    if !self.lifted {
-                        self.first_lift_ns = time_ns;
-                        self.quick_pinch = self.pinch.and_then(|(origins, start)| {
-                            if self.peak != 2 || self.repeated || time_ns.saturating_sub(start) > 300_000_000 { return None; }
-                            let positions = self.positions();
-                            let vector = |p: [[f32; 2]; 2]| [p[1][0] - p[0][0], p[1][1] - p[0][1]];
-                            let before = vector(origins);
-                            let after = vector([positions[0], positions[1]]);
-                            let length = |p: [f32; 2]| p[0].hypot(p[1]);
-                            let [a, b] = [length(before), length(after)];
-                            let travel = (a - b).abs();
-                            if a < policy.slop * 4. || travel < policy.slop * 2. || (0.75..1.3333334).contains(&(b / a)) { return None; }
-                            let center_travel = length(std::array::from_fn(|i| (positions[0][i] + positions[1][i] - origins[0][i] - origins[1][i]) * 0.5));
-                            if center_travel > travel * 0.5 || (before[0] * after[1] - before[1] * after[0]).abs() > a * b * 0.45 { return None; }
-                            if (0..2).any(|i| length(std::array::from_fn(|axis| positions[i][axis] - origins[i][axis])) < policy.slop) { return None; }
-                            Some(b > a)
-                        });
-                    }
-                    self.contacts.remove(&id);
-                    self.scrub = None;
-                    self.lifted = true;
-                    self.tap_failed |= self.last_ns.saturating_sub(self.first_ns) > u64::from(policy.tap_ms) * 1_000_000;
-                    if !self.active() && !self.failed && time_ns.saturating_sub(self.first_lift_ns) <= 100_000_000
-                        && let Some(outward) = self.quick_pinch.take() {
-                        return Some(TouchGesture::QuickPinch { outward });
-                    }
-                    if !self.active() && !self.failed && !self.tap_failed && !self.repeated && (2..=4).contains(&self.peak) {
-                        return Some(TouchGesture::Tap(self.peak as u8));
-                    }
-                } else if !self.failed && self.last_ns.saturating_sub(self.first_ns) <= 2_000_000_000 {
-                    let positions = self.positions();
-                    if self.scrub.as_mut().is_some_and(|scrub| scrub.update(positions, policy.slop * 2.)) {
-                        self.scrub = None;
-                        self.tap_failed = true;
-                        self.scrubbed = true;
-                        return Some(TouchGesture::Scrub);
-                    }
-                }
-            }
-            ContactPhase::Cancel => {
-                self.contacts.remove(&id)?;
-                self.failed = true;
-                self.scrub = None;
-            }
-        }
-        None
-    }
-
-    fn positions(&self) -> [[f32; 2]; 3] {
-        let mut positions = [[0.; 2]; 3];
-        for (position, (_, current, _)) in positions.iter_mut().zip(self.contacts.values()) {
-            *position = *current;
-        }
-        positions
+pub(crate) use contact_gestures::{Contacts as TouchGestures, Intent as TouchGesture};
+impl TouchPolicy {
+    pub fn logical(scale: f32) -> Self {
+        let policy = contact_gestures::Policy::logical(scale);
+        Self { slop: policy.slop, tap_ms: policy.tap_ms }
     }
 }
-
-struct TouchScrub {
-    origins: [[f32; 2]; 3],
-    axis: Option<[f32; 2]>,
-    extremes: [f32; 3],
-    legs: u8,
-    failed: bool,
+impl From<TouchPolicy> for contact_gestures::Policy {
+    fn from(policy: TouchPolicy) -> Self { Self { tap_ms: policy.tap_ms, slop: policy.slop } }
 }
-impl TouchScrub {
-    fn new(origins: [[f32; 2]; 3]) -> Self {
-        Self { origins, axis: None, extremes: [0.; 3], legs: 0, failed: false }
-    }
-
-    fn update(&mut self, positions: [[f32; 2]; 3], distance: f32) -> bool {
-        if self.failed { return false; }
-        let offsets: [[f32; 2]; 3] = std::array::from_fn(|i| [positions[i][0] - self.origins[i][0], positions[i][1] - self.origins[i][1]]);
-        let axis = if let Some(axis) = self.axis { axis } else {
-            let center = offsets.iter().fold([0.; 2], |sum, p| [sum[0] + p[0] / 3., sum[1] + p[1] / 3.]);
-            let length = center[0].hypot(center[1]);
-            if length < distance { return false; }
-            [center[0] / length, center[1] / length]
-        };
-        if offsets.iter().any(|p| (p[0] * axis[1] - p[1] * axis[0]).abs() > distance) {
-            self.failed = true;
-            return false;
-        }
-        let projected = offsets.map(|p| p[0] * axis[0] + p[1] * axis[1]);
-        if self.legs == 0 {
-            if projected.iter().all(|p| *p >= distance) {
-                self.axis = Some(axis);
-                self.extremes = projected;
-                self.legs = 1;
-            }
-        } else {
-            let direction = if self.legs == 1 { 1. } else { -1. };
-            for (extreme, current) in self.extremes.iter_mut().zip(projected) {
-                if (current - *extreme) * direction > 0. { *extreme = current; }
-            }
-            if projected.iter().zip(self.extremes).all(|(current, extreme)| (extreme - current) * direction >= distance) {
-                self.extremes = projected;
-                self.legs += 1;
-            }
-        }
-        self.legs == 3
-    }
+impl From<ContactPhase> for contact_gestures::Phase {
+    fn from(phase: ContactPhase) -> Self { match phase {
+        ContactPhase::Down => Self::Down, ContactPhase::Move => Self::Move,
+        ContactPhase::Up => Self::Up, ContactPhase::Cancel => Self::Cancel,
+    } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,7 +208,6 @@ pub enum UiInput {
         zoom: f32,
     },
     CursorLeave,
-    ColorPickerHold { id: u64, position: [f32; 2], offset: f32 },
     ReleaseKeys,
     /// Focus loss/unmap cancels canvas ownership; the host queues its last raw
     /// pen sample as Cancel when `cancel_paint` is returned.
@@ -477,7 +306,7 @@ pub(crate) struct Interaction {
     /// The current and previous tools the artist chose, ignoring holds.
     pub tools: [Option<(crate::LayerCanvasTool, u32)>; 2],
     pub applying_hold: bool,
-    pub gestures: TouchGestures,
+    pub gesture_camera: Option<crate::Camera>,
     pub touch_policy: TouchPolicy,
     pub axes: NavigationAxes,
 }

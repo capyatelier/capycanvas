@@ -1,14 +1,13 @@
-//! GTK picker controls, native hold recognition and double-press timing.
+//! GTK picker controls, double-press timing.
 use crate::workspace::Workspace;
 use gtk::{glib, prelude::*};
 use layer_ui::{
-    ColorPickerAction, ContactPhase, DrawerAnchor, ToolbarControl,
-    UiAction, UiInput, UiState,
+    ColorPickerAction, DrawerAnchor, ToolbarControl,
+    UiAction, UiState,
 };
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
-    time::Duration,
 };
 
 type Choices = (Vec<std::sync::Arc<str>>, Vec<std::sync::Arc<str>>);
@@ -190,76 +189,6 @@ pub fn bind_button(
     ));
 }
 
-#[derive(Default)]
-pub struct Hold {
-    pending: RefCell<Option<(u64, [f32; 2], glib::SourceId)>>,
-}
-impl Hold {
-    pub fn cancel(&self) {
-        if let Some((_, _, timer)) = self.pending.borrow_mut().take() {
-            timer.remove();
-        }
-    }
-    pub fn input(
-        self: &Rc<Self>,
-        w: &Rc<Workspace>,
-        id: u64,
-        phase: ContactPhase,
-        position: [f32; 2],
-        contacts: usize,
-    ) {
-        // Shared Rust checks ownership when the timer fires; this collector
-        // only recognizes native timing, slop, and the contact's lifetime.
-        if contacts > 1 || matches!(phase, ContactPhase::Up | ContactPhase::Cancel) {
-            self.cancel();
-            return;
-        }
-        if phase == ContactPhase::Move {
-            let drifted = self
-                .pending
-                .borrow()
-                .as_ref()
-                .is_some_and(|(contact, p, _)| {
-                    *contact == id
-                        && w.area.drag_check_threshold(
-                            p[0] as i32,
-                            p[1] as i32,
-                            position[0] as i32,
-                            position[1] as i32,
-                        )
-                });
-            if drifted {
-                self.cancel();
-            }
-            return;
-        }
-        if phase != ContactPhase::Down {
-            return;
-        }
-        self.cancel();
-        let delay = gtk::Settings::for_display(&w.area.display()).gtk_long_press_time();
-        let timer = glib::timeout_add_local_once(
-            Duration::from_millis(delay.into()),
-            glib::clone!(
-                #[weak]
-                w,
-                #[weak(rename_to = hold)]
-                self,
-                move || {
-                    hold.pending.borrow_mut().take();
-                    let scale = w.area.scale_factor() as f32;
-                    let offset = finger_offset(&w);
-                    w.interact(UiInput::ColorPickerHold {
-                        id,
-                        position: position.map(|v| v * scale),
-                        offset,
-                    });
-                }
-            ),
-        );
-        *self.pending.borrow_mut() = Some((id, position, timer));
-    }
-}
 pub(crate) fn finger_offset(w: &Workspace) -> f32 {
     let scale = w.area.scale_factor() as f32;
     let monitor = w

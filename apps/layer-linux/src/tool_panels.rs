@@ -1097,13 +1097,11 @@ mod wheel {
     }
     impl WidgetImpl for Wheel {
         fn contains(&self, x: f64, y: f64) -> bool {
-            let (size, [left, top]) = self.obj().drawing_bounds();
-            let radius = size * 0.5;
-            (x as f32 - left - radius).hypot(y as f32 - top - radius) <= radius
-                || self.hdr.get() && {
-                    let (stage, origin) = self.obj().stage_bounds();
-                    layer_ui::HdrIntensityArc::new(stage).is_some_and(|arc| arc.contains([x as f32 - origin[0], y as f32 - origin[1]]))
-                }
+            let wheel = self.obj();
+            let (size, [left, top]) = wheel.drawing_bounds();
+            let (stage, origin) = wheel.stage_bounds();
+            layer_ui::ColorStageContact::owns_point([left-origin[0], top-origin[1], size, size], stage,
+                self.hdr.get(), [x as f32-origin[0], y as f32-origin[1]])
         }
         fn request_mode(&self) -> gtk::SizeRequestMode {
             gtk::SizeRequestMode::HeightForWidth
@@ -1362,7 +1360,7 @@ impl ColorWheel {
         self.add_controller(drag);
     }
     fn connect_history(&self, workspace: &Rc<Workspace>) {
-        let touches = Rc::new(crate::color_touch::ColorTouches::default());
+        let touches = Rc::new(crate::panel_touch::PanelTouches::default());
         let pressed = Rc::new(RefCell::new(None::<Option<gtk::gdk::EventSequence>>));
         let owner = Rc::downgrade(workspace);
         let contact = |owner: &std::rc::Weak<Workspace>, phase| {
@@ -1378,7 +1376,7 @@ impl ColorWheel {
                 let at = event.position().and_then(|(x, y)| crate::input::widget_point(&wheel, x, y)).map(|p| [p.x(), p.y()]);
                 let inside = at.is_some_and(|[x, y]| wheel.owns_point(x as f64, y as f64));
                 let primary = event.downcast_ref::<gtk::gdk::ButtonEvent>().is_some_and(|b| b.button() == gtk::gdk::BUTTON_PRIMARY);
-                let touch = crate::color_touch::ColorTouches::phase(event).map(|phase| (phase, event.event_sequence()));
+                let touch = crate::panel_touch::PanelTouches::phase(event).map(|phase| (phase, event.event_sequence()));
                 let opened = pressed.borrow().clone();
                 let finger_down = touch.as_ref().is_some_and(|(phase, _)| *phase == layer_ui::ContactPhase::Down);
                 match (event.event_type(), touch, opened) {
@@ -1402,7 +1400,7 @@ impl ColorWheel {
                     }
                     _ => {}
                 }
-                if !touches.forward(&w, wheel.upcast_ref(), event, at, inside) {
+                if !touches.forward(&w, wheel.upcast_ref(), event, at, || inside.then_some(crate::panel_touch::Surface::Color)) {
                     return glib::Propagation::Proceed;
                 }
                 if finger_down {

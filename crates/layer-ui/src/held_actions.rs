@@ -33,6 +33,7 @@ pub(super) fn merge_change(a: UiChange, b: UiChange) -> UiChange {
         regions: a.regions | b.regions,
         canvas_wake: a.canvas_wake || b.canvas_wake,
         presentation_wake: a.presentation_wake || b.presentation_wake,
+        cancel_finger: b.cancel_finger.or(a.cancel_finger),
     }
 }
 

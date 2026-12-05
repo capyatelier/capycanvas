@@ -4,11 +4,8 @@ use super::*;
 struct ActiveEdge {
     id: u64,
     target: EdgeTarget,
-    grab: EdgeGrab,
+    motion: EdgeMotion,
     viewport: [f32; 2],
-    point: [f32; 2],
-    start_ns: Option<u64>,
-    settled: bool,
 }
 
 #[derive(Default)]
@@ -33,35 +30,15 @@ fn edge_action(target: EdgeTarget, phase: ContactPhase, position: [f32; 2], view
     }
 }
 
-fn elapsed_ms(start_ns: Option<u64>, now_ns: u64) -> f32 {
-    start_ns.map_or(0., |start| now_ns.saturating_sub(start) as f32 / 1_000_000.)
-}
-
 impl<R: CanvasRenderer> UiSession<R> {
     pub fn edge_workspace_revision(&self) -> u64 {
-        CapturedEdge::workspace_revision(self.managed_workspace.as_ref().map(|w| w.id.as_str()), self.workspace_layout_generation().unwrap_or(0))
+        EdgeGrab::workspace_revision(self.managed_workspace.as_ref().map(|w| w.id.as_str()), self.workspace_layout_generation().unwrap_or(0))
     }
 
     fn canvas_owns_edge(&self, layout: &ResolvedLayout, point: [f32; 2], kind: PointerKind) -> bool {
         if kind != PointerKind::Touch || !layout.work_area.contains(point[0], point[1]) { return false; }
         let scale = self.logical_viewport.map_or(1., |v| (self.state.camera.viewport[0] as f32 / v[0]).max(f32::EPSILON));
         self.object_touch_hit(point.map(|n| n * scale))
-    }
-
-    pub fn admit_edge_touch(&mut self, id: u64, origin: [f32; 2], viewport: [f32; 2], grant: CapturedEdge) -> InputReply {
-        if self.workspace_read_only || self.workspace_transition || self.edge_workspace_revision() != grant.revision
-            || self.edge_contacts.active.is_some() || self.edge_contacts.pending.is_some() { return InputReply::default(); }
-        let layout = self.layout(viewport);
-        if self.canvas_owns_edge(&layout, origin, PointerKind::Touch) { return InputReply::default(); }
-        let contact = grant.contact;
-        let Some(grab) = layout.edge_grab_at(origin, PointerKind::Touch, contact) else { return InputReply::default() };
-        let mut check = grab;
-        if let EdgeGrabProgress::Claimed(target) = check.track(grant.claim_point)
-            && target == grant.target && check.anchor(grant.claim_point) == grant.anchor {
-            self.edge_contacts.pending = Some(PendingEdge { id, kind: PointerKind::Touch, contact, grab, revision: grant.revision });
-            return InputReply { edge_pending: true, ..InputReply::default() };
-        }
-        InputReply::default()
     }
 
     pub fn canvas_touch(&mut self, id: u64, phase: ContactPhase, position: [f32; 2],
@@ -88,7 +65,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn edge_catching_up(&self) -> bool {
-        self.edge_contacts.active.is_some_and(|active| !active.settled)
+        self.edge_contacts.active.is_some_and(|active| active.motion.moving())
     }
 
     pub(crate) fn edge_contact_input(&mut self, input: UiInput) -> Result<InputReply, String> {
@@ -111,17 +88,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         if phase == ContactPhase::Down && let Some(active) = self.edge_contacts.active.filter(|active| active.id == id) {
             self.edge_contacts.active = None;
-            reply.change = self.dispatch(edge_action(active.target, ContactPhase::Cancel, active.point, active.viewport))?;
+            reply.change = self.dispatch(edge_action(active.target, ContactPhase::Cancel, active.motion.point, active.viewport))?;
         }
         if let Some(mut active) = self.edge_contacts.active.filter(|active| active.id == id) {
-            active.point = position;
+            active.motion.point = position;
             reply.handled = true;
             reply.edge_cursor = Some(active.target.cursor());
             reply.change = if matches!(phase, ContactPhase::Up | ContactPhase::Cancel) {
                 self.edge_contacts.active = None;
                 self.dispatch(edge_action(active.target, phase, position, active.viewport))?
             } else {
-                let point = active.grab.position(position, elapsed_ms(active.start_ns, time_ns));
+                let point = active.motion.sample(time_ns);
                 self.edge_contacts.active = Some(active);
                 self.dispatch(edge_action(active.target, ContactPhase::Move, point, active.viewport))?
             };
@@ -167,11 +144,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.edge_contacts.active = Some(ActiveEdge {
                             id,
                             target,
-                            grab: pending.grab,
+                            motion: EdgeMotion::new(pending.grab, position, time_ns),
                             viewport,
-                            point: position,
-                            start_ns: (time_ns > 0).then_some(time_ns),
-                            settled: false,
                         });
                         reply.handled = true;
                         reply.change.canvas_wake = true;
@@ -187,13 +161,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn advance_edge_contact(&mut self, now_ns: u64) -> Result<UiChange, String> {
-        let Some(mut active) = self.edge_contacts.active.filter(|active| !active.settled) else {
+        let Some(mut active) = self.edge_contacts.active.filter(|active| active.motion.moving()) else {
             return Ok(UiChange::default());
         };
-        let start = *active.start_ns.get_or_insert(now_ns);
-        let elapsed = elapsed_ms(Some(start), now_ns);
-        let point = active.grab.position(active.point, elapsed);
-        active.settled = elapsed >= EDGE_GRAB_CATCH_UP_MS;
+        let point = active.motion.sample(now_ns);
         self.edge_contacts.active = Some(active);
         self.dispatch(edge_action(active.target, ContactPhase::Move, point, active.viewport))
     }
@@ -201,7 +172,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn cancel_edge_contact(&mut self) -> Result<UiChange, String> {
         self.edge_contacts.pending = None;
         if let Some(active) = self.edge_contacts.active.take() {
-            return self.dispatch(edge_action(active.target, ContactPhase::Cancel, active.point, active.viewport));
+            return self.dispatch(edge_action(active.target, ContactPhase::Cancel, active.motion.point, active.viewport));
         }
         Ok(UiChange::default())
     }

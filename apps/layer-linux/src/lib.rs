@@ -26,7 +26,7 @@ mod glass;
 mod histogram;
 mod color_editor;
 mod color_picker;
-mod color_touch;
+mod panel_touch;
 mod color_preview_raster;
 mod color_readout;
 mod fill_gesture;

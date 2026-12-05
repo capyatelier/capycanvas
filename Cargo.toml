@@ -8,6 +8,7 @@ members = [
     "crates/layer-bench",
     "crates/layer-ui",
     "crates/display-geometry",
+    "crates/contact-gestures",
     "crates/ctk-scene",
     "crates/ctk-render",
     "crates/ctk",

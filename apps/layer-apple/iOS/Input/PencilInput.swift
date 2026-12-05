@@ -63,12 +63,6 @@ extension CanvasView: UIScribbleInteractionDelegate {
     func scribbleInteraction(_ interaction: UIScribbleInteraction, shouldBeginAt location: CGPoint) -> Bool { false }
 }
 
-struct PickerHold {
-    let key: ObjectIdentifier
-    let start: CGPoint
-    let work: DispatchWorkItem
-}
-
 struct PencilContact {
     let id: UInt64
     let tool: UInt32
@@ -139,7 +133,6 @@ extension CanvasView {
             if phase == 2, touch.type == .direct, window?.gestureRecognizers?.contains(where: {
                 ($0 as? EdgeReachRecognizer)?.defersMotion(for: touch) == true
             }) == true {
-                cancelPickerHold()
                 continue
             }
             if phase == 1 {
@@ -155,11 +148,6 @@ extension CanvasView {
                 let roll = tool == 0 && touch.estimatedProperties.union(touch.estimatedPropertiesExpectingUpdates).contains(.roll)
                 contacts[key] = PencilContact(id: nextContact, tool: tool, button: button,
                     deviceFlags: roll ? UInt32(CAPY_APPLE_BARREL_TWIST) : 0)
-                cancelPickerHold()
-                if tool == 3 && contacts.count == 1 { armPickerHold(key, id: nextContact, at: touch.preciseLocation(in: self)) }
-            } else if let hold = pickerHold, hold.key == key {
-                let point = touch.preciseLocation(in: self)
-                if phase >= 3 || hypot(point.x - hold.start.x, point.y - hold.start.y) > 10 { cancelPickerHold() }
             }
             guard var contact = contacts[key] else { continue }
             let history = event?.coalescedTouches(for: touch) ?? []
@@ -265,26 +253,9 @@ extension CanvasView {
         send(contact, records: terminal, predicted: false)
         estimates.cancel(contact: contact.id)
         ignoredContacts.insert(key)
-        cancelPickerHold()
         wake()
     }
-    private func armPickerHold(_ key: ObjectIdentifier, id: UInt64, at start: CGPoint) {
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, pickerHold?.key == key, let contact = contacts[key], contact.last.count == 9 else { return }
-            pickerHold = nil
-            store.input(["type": "color_picker_hold", "id": id, "position": [contact.last[0], contact.last[1]],
-                "offset": DialogUI.resolve(["kind": "finger_loupe_offset", "scale": Double(contentScaleFactor)]).number])
-            wake()
-        }
-        pickerHold = PickerHold(key: key, start: start, work: work)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
-    }
-    func cancelPickerHold() {
-        pickerHold?.work.cancel()
-        pickerHold = nil
-    }
     func interruptContacts() {
-        cancelPickerHold()
         finishEstimates()
         ignoredContacts.formUnion(contacts.keys)
         contacts.removeAll(); indirectGestures.removeAll()

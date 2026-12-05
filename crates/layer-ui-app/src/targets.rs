@@ -55,6 +55,36 @@ enum Part<'a> {
 
 #[derive(Clone, Default)]
 pub(crate) struct ScenePartTables(pub(crate) ctk::MountedParts<MountedParts>);
+impl crate::host::LayoutTree {
+    pub(crate) fn panel_gesture(&self, mount: MountId, target: LocalHit, event: &ctk::ContactGesture<'_, LocalHit, ComponentKey>) -> Option<layer_ui::UiAction> {
+        use ctk::{GestureIntent, PointerPhase};
+        use layer_ui::{LayerGesture, UiAction};
+        let commit = if event.intent == GestureIntent::Hold { event.first && event.phase == PointerPhase::Move } else { event.phase == PointerPhase::Up };
+        if !commit { return None; }
+        match self.parts.resolve(target)? {
+            Part::Panel(Panel::Color, PanelPart::ColorWheelStage { context: Some(context), .. }) => {
+                let GestureIntent::Tap(fingers) = event.intent else { return None };
+                let action = self.snapshot.as_ref()?.settings.settings.color_history_tap(fingers)?;
+                Some(UiAction::ColorEdit { context: *context, action })
+            }
+            Part::Panel(Panel::Layers, _) => {
+                let [first, second] = event.original_pair()?.map(|mut path| path.find_map(|hit| {
+                    if hit.mount != mount { return None; }
+                    match self.parts.resolve(*hit)? {
+                        Part::Panel(Panel::Layers, PanelPart::LayerRow { document, id, .. }) => Some((*document, *id)),
+                        _ => None,
+                    }
+                }));
+                let ((document_epoch, first), (other, last)) = (first?, second?);
+                if document_epoch != other { return None; }
+                let gesture = LayerGesture::recognized([first, last], event.intent, event.pair, event.policy.slop)?;
+                Some(UiAction::LayerGesture { document_epoch, surface: ctk::hash_key(mount), gesture })
+            }
+            _ => None,
+        }
+    }
+}
+
 impl ScenePartTables {
     fn resolve(&self, hit: LocalHit) -> Option<Part<'_>> {
         match self.0.get(&hit.mount)?.as_ref() {
@@ -86,6 +116,7 @@ impl ScenePartTables {
             _ => None,
         }
     }
+    pub(crate) fn contains(&self, hit: LocalHit) -> bool { self.resolve(hit).is_some() }
     pub(crate) fn scroll_key(&self, hit: LocalHit) -> Option<ScrollAreaKey> {
         match self.resolve(hit)? { Part::Panel(_, PanelPart::ScrollArea { key, .. }) => Some(*key), _ => None }
     }

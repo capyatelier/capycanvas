@@ -72,7 +72,7 @@ private:
     void QueueWorkspaceTrace();
     std::vector<std::wstring> launchFiles;
     void SendLaunchFiles(winrt::Windows::Data::Json::JsonObject const& model);
-    struct Size { uint32_t width=1, height=1; float scale=1; };
+    struct Size { uint32_t width=1, height=1; float scale=1, verticalDpi=0; };
     winrt::Microsoft::UI::Xaml::Window window;
     std::shared_ptr<CapyUi::NativeInputQuery> testInputQuery;
     winrt::Microsoft::UI::Content::ContentCoordinateConverter inputCoordinates{nullptr};
@@ -140,7 +140,6 @@ private:
         std::optional<uint32_t> contact;
         std::set<uint32_t> contacts;
     } canvasTouch,xamlCanvasTouch;
-    std::optional<uint32_t> holdContact;
     std::set<uint32_t> contacts;
     std::set<uint32_t> xamlContacts;
     // Captured together under mutex; never pair a new DPI with an old camera.
@@ -315,6 +314,5 @@ private:
     void CanvasTouch(CanvasTouchGesture&,winrt::Microsoft::UI::Input::PointerPoint const&,PointerPoints const&,uint32_t phase);
     void StartCanvasTouch(CanvasTouchGesture&);
     void CancelCanvasTouch(CanvasTouchGesture&);
-    void TrackContact(uint32_t id,uint32_t phase,bool touch);
-    float PickerOffset(float scale)const;
+    void TrackContact(uint32_t id,uint32_t phase);
 };

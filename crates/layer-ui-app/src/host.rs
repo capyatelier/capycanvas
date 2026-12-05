@@ -90,26 +90,6 @@ impl ctk::pointer::ContentGestureRegion for LayoutTree {
         self.resolved.as_ref()?.edge_grab_at(point, layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free)
             .map(|grab| grab.source_revision(revision))
     }
-    fn competing_gesture(&self, point: [f32; 2], offsets: &[(ScrollAreaKey, f32)]) -> Option<ctk::pointer::CompetingTouch> {
-        use crate::workspace::WorkspacePart as W;
-        use layer_ui::EdgeContact;
-        let mut scrolls = Vec::new();
-        self.scroll_hit_offsets(None, Some(offsets), &mut scrolls);
-        let (_, _, hit, hit_box) = self.hits.hit_test_owned_scrolled(point, &scrolls)?;
-        let (contact, yields_to_hold) = match self.parts.workspace(*hit) {
-            Some(W::GroupBody { .. } | W::CollapsedColumnBody { .. }) => (EdgeContact::Free, false),
-            Some(W::CollapsedColumnIcon { .. }) => (EdgeContact::Free, true),
-            Some(W::PanelTab { .. } | W::TabStripDrag { .. }) => (EdgeContact::Pickup, true),
-            None => self.parts.with_panel(*hit, |_, part| match part {
-                PanelPart::ScrollArea { .. } => Some((EdgeContact::Free, false)),
-                PanelPart::LayerRow { geometry, .. } if !geometry.at_body(hit_box).grip.is_some_and(|r| r.contains(point)) => Some((EdgeContact::Pickup, true)),
-                _ => None,
-            })??,
-            _ => return None,
-        };
-        layer_ui_kit::components::dock::competing_edge_touch(self.resolved.as_deref()?, point, contact,
-            self.snapshot.as_ref()?.edge_workspace_revision, yields_to_hold)
-    }
 }
 impl LayoutTree {
     pub(crate) fn find_header_rect(&self, pred: impl Fn(&HeaderPart) -> bool) -> Option<Rect> {
@@ -564,14 +544,35 @@ impl WorkspaceHost {
     pub fn set_window_chrome(&mut self, chrome: WindowChromeState) -> bool {
         self.state.set_window_chrome(&mut self.components, chrome)
     }
-    pub fn dismiss_panel_transient(&mut self, generation: u64) -> bool {
-        self.state.panels.dismiss_transient(Some(generation))
+    pub fn dismiss_panel_transient(&mut self, generation: Option<u64>) -> UiEventOutcome {
+        let mut changed = self.state.panels.dismiss_transient(generation);
+        let mut out = UiEventOutcome::default();
+        if let Some(snapshot) = self.state.snapshot.as_deref()
+            && let Some(receipt) = crate::panels::layers::opacity_receipt(snapshot)
+            && generation.map_or_else(|| {
+                let layout = self.latest_layout();
+                layout.hits.iter().any(|(_, hit)| matches!(layout.parts.panel(*hit),
+                    Some((Panel::Layers, crate::panels::PanelPart::Local { key })) if key == receipt))
+            }, |g| g == receipt)
+        {
+            let generation = Some(snapshot.document.layer_tools.opacity_generation);
+            out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::Layer { action: LayerAction::CloseOpacity { generation } })));
+            changed = true;
+        }
+        out.consumed = changed;
+        out.needs_rebuild = changed;
+        out.a11y_changed = changed;
+        out
     }
-    pub fn dismiss_all_popups(&mut self) -> bool {
-        let changed = self.state.dismiss_all_popups(&mut self.components)
-            | self.state.panels.dismiss_transient(None);
-        if changed { self.reconcile_closed_menu(&mut WindowOutcome::default()); }
-        changed
+    pub fn dismiss_all_popups(&mut self, out: &mut UiEventOutcome) {
+        if self.state.dismiss_all_popups(&mut self.components) {
+            self.reconcile_closed_menu(&mut WindowOutcome::default());
+            out.needs_rebuild = true;
+            out.a11y_changed = true;
+        }
+        let transient = self.dismiss_panel_transient(None);
+        out.merge_changes(&transient);
+        out.ops.extend(transient.ops);
     }
     pub fn close_menu_popup(&mut self) -> bool {
         close_menu_in(&mut self.components, &mut self.state, 0, &mut WindowOutcome::default())
@@ -732,9 +733,9 @@ impl WorkspaceHost {
     pub fn popup_scroll(&mut self, pos: [f32; 2], delta_y: f32) -> bool {
         self.state.popups.scroll_menu(pos, delta_y)
     }
-    pub fn popup_touch(&mut self, id: u64, phase: PointerPhase, pos: [f32; 2], now_ns: u64) -> UiEventOutcome {
+    pub fn popup_touch(&mut self, id: u64, phase: PointerPhase, pos: [f32; 2], device_ns: u64) -> UiEventOutcome {
         let before = self.state.popups.content_rev();
-        if let Some(click) = self.state.popups.touch_menu(id, phase, pos, now_ns) { return self.popup_pointer_click(click); }
+        if let Some(click) = self.state.popups.touch_menu(id, phase, pos, device_ns) { return self.popup_pointer_click(click); }
         let changed = before != self.state.popups.content_rev();
         UiEventOutcome { consumed: true, popup_changed: changed, a11y_changed: changed, ..Default::default() }
     }
@@ -811,13 +812,13 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
 
-    fn dispatch_focused_input(&mut self, key: &ComponentKey, input: ComponentInput<'_>, now_ns: u64) -> WindowOutcome<AppIntent> {
+    fn dispatch_focused_input(&mut self, key: &ComponentKey, input: ComponentInput<'_, LocalHit, ComponentKey>, now_ns: u64) -> WindowOutcome<AppIntent> {
         let layout = self.presented_input_layout();
         self.dispatch_input_in_layout(key, None, input, now_ns, layout)
     }
     fn dispatch_input_in_layout(
         &mut self, key: &ComponentKey, hit: Option<(RoutedHit<LocalHit, ComponentKey>, Rect)>,
-        input: ComponentInput<'_>, now_ns: u64, layout: Arc<LayoutTree>,
+        input: ComponentInput<'_, LocalHit, ComponentKey>, now_ns: u64, layout: Arc<LayoutTree>,
     ) -> WindowOutcome<AppIntent> {
         let focused = self.components.focused_node();
         let focused_hit = self.components.focus().focused_entry().filter(|e| self.components.mounts().key_of(e.mount) == Some(key))
@@ -874,10 +875,11 @@ impl WorkspaceHost {
         if escape {
             if let Some(owner) = focused && !priority.contains(&focused) && self.focused_panel_editor().is_some()
                 && let Some(out) = self.route_key(owner, key, phase, now_ns) { return out; }
-            let opener = self.state.panels.transient_opener();
-            if self.state.panels.dismiss_transient(None) {
+            let opener = self.state.panels.transient_opener(self.state.snapshot.as_deref());
+            let dismissed = self.dismiss_panel_transient(None);
+            if dismissed.consumed {
                 if opener.is_some() { self.set_focused_a11y_node_keyboard(opener); }
-                return UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() };
+                return dismissed;
             }
         }
         if let Some(owner) = focused && !priority.contains(&focused)
@@ -1039,7 +1041,7 @@ impl WorkspaceHost {
         let workspace_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.layout.workspace_id != next.layout.workspace_id);
         let toolbar_context_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.brush.toolbar_context != next.brush.toolbar_context);
         let captured = self.components.captured_owner();
-        let cancel_workspace = workspace_changed && matches!(captured, Some(ComponentKey::Workspace));
+        let cancel_workspace = workspace_changed && (self.components.has_mounted_contact() || matches!(captured, Some(ComponentKey::Workspace)));
         let cancel_toolbar = toolbar_context_changed && captured.and_then(|key| self.components.mount_id(&key))
             .is_some_and(|mount| self.state.panels.has_toolbar_brush_contact(mount));
         let mut toolbar_changed = false;

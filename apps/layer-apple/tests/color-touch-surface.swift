@@ -19,6 +19,8 @@ final class Owner {}
         precondition(sent.isEmpty, "untracked contacts are not forwarded")
         surface.contact(ObjectIdentifier(a), phase: "down", position: CGPoint(x: 20, y: 30), timestamp: 1.5)
         precondition(!surface.claimed && retired == 0)
+        surface.contact(ObjectIdentifier(a), phase: "down", position: CGPoint(x: 99, y: 99), timestamp: 1.51)
+        precondition(sent.count == 1, "a repeated native down cannot replace the original contact id")
         surface.contact(ObjectIdentifier(b), phase: "down", position: CGPoint(x: 60, y: 30), timestamp: 1.52)
         precondition(surface.claimed && retired == 2, "the second finger retires each single-finger pick once")
         surface.contact(ObjectIdentifier(c), phase: "down", position: CGPoint(x: 40, y: 70), timestamp: 1.53)

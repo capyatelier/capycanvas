@@ -99,11 +99,16 @@ impl SeatServer {
     }
 }
 
-struct Contacts(mpsc::Sender<PointerPhase>);
+struct Contacts(mpsc::Sender<PointerPhase>, mpsc::Sender<InputTimestamp>);
 impl ContentEventSink for Contacts {
     fn on_content_event(&self, event: RoutedContentEvent) {
-        if let RoutedContentEvent::Pointer { phase, .. } | RoutedContentEvent::Touch { phase, .. } = event {
-            self.0.send(phase).unwrap();
+        match event {
+            RoutedContentEvent::Touch { phase, time, .. } => {
+                self.1.send(time).unwrap();
+                self.0.send(phase).unwrap();
+            }
+            RoutedContentEvent::Pointer { phase, .. } => self.0.send(phase).unwrap(),
+            _ => {}
         }
     }
 }
@@ -114,11 +119,12 @@ fn readded_seat_capabilities_restore_native_input_after_cancelling_contacts() {
     let conn = Connection::from_socket(client).unwrap();
     let mut server = SeatServer::new(server);
     let (content_tx, content_rx) = mpsc::channel();
+    let (time_tx, time_rx) = mpsc::channel();
     let (ui_tx, ui_rx) = mpsc::channel();
     let (comp_tx, _comp_rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
     let (bind_tx, bind_rx) = mpsc::channel();
-    bind_tx.send(Arc::new(Contacts(content_tx)) as Arc<dyn ContentEventSink>).unwrap();
+    bind_tx.send(Arc::new(Contacts(content_tx, time_tx)) as Arc<dyn ContentEventSink>).unwrap();
     let shell = std::thread::spawn(move || run_shell(conn, ShellLaunchConfig {
         app_id: "ctk.seat-test".into(), title: String::new(), initial_size: [600, 500], min_size: [200, 200],
     }, Arc::new(RuntimeCore::default()), CompSender::new(comp_tx, Arc::new(EventFdLoopWaker::new().unwrap())),
@@ -150,11 +156,17 @@ fn readded_seat_capabilities_restore_native_input_after_cancelling_contacts() {
     server.event(server.devices[0], wl_pointer::EVT_FRAME_OPCODE, &[]);
     server.event(server.devices[1], wl_keyboard::EVT_ENTER_OPCODE, &[53, server.surface, 0]);
     server.event(server.devices[1], wl_keyboard::EVT_KEY_OPCODE, &[53, 102, 1, 1]);
-    server.event(server.devices[2], wl_touch::EVT_DOWN_OPCODE, &[54, 103, server.surface, 3, 100 << 8, 100 << 8]);
-    server.event(server.devices[2], wl_touch::EVT_UP_OPCODE, &[55, 104, 3]);
+    let foreign_epoch = (monotonic_ns() / 1_000_000) as u32 ^ (1 << 31);
+    server.event(server.devices[2], wl_touch::EVT_DOWN_OPCODE, &[54, foreign_epoch, server.surface, 3, 100 << 8, 100 << 8]);
+    server.roundtrip(56);
+    server.event(server.devices[2], wl_touch::EVT_UP_OPCODE, &[55, foreign_epoch, 3]);
     server.event(server.devices[2], wl_touch::EVT_FRAME_OPCODE, &[]);
     server.roundtrip(60);
     assert_eq!(content_rx.try_iter().collect::<Vec<_>>(), [PointerPhase::Down, PointerPhase::Up, PointerPhase::Down, PointerPhase::Up]);
+    let times: Vec<_> = time_rx.try_iter().collect();
+    assert_eq!(times.len(), 2);
+    assert!(times[1].receipt_ns > times[0].receipt_ns);
+    assert_eq!(times[1].event_ns, times[0].event_ns, "two seat records in one device millisecond");
     assert!(ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::Key {
         key: ctk::KeyEvent::Press { key: KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, .. }, .. }, ..
     })));

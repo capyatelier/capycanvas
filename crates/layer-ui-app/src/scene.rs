@@ -68,6 +68,52 @@ impl Component for CapyComponent {
     type Target = LocalHit;
     type Msg = AppIntent;
 
+    fn directional_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &ctk::PointerEvent) -> Option<ctk::DirectionalClaim<Self>> {
+        workspace::WorkspaceController::directional_claim(ctx, leaf, rect, ev)
+    }
+    fn gesture_offers(ctx: &CapyEventCtx<'_>, hit: &LocalHit, ev: &ctk::PointerEvent, rect: Rect) -> Option<ctk::GestureOffers> {
+        use ctk::GestureOffers as G;
+        use crate::panels::PanelPart as P;
+        use workspace::WorkspacePart as W;
+        if matches!(ev.source, ctk::PointerSource::Mouse { button } if button != ctk::MouseButton::Primary) { return None; }
+        let layout = ctx.layout();
+        if !ctx.state().layout.parts.contains(*hit) { return None; }
+        if let Some(part) = layout.parts.workspace(*hit) {
+            return match part {
+                W::CollapsedColumnIcon { .. } => Some(G::TAP | G::HOLD_DRAG),
+                W::CollapsedColumnBody { .. } if ctk::allows_long_press(ev.source) => Some(G::TAP | G::HOLD),
+                W::GroupBody { .. } | W::DrawerBody { id: DrawerId::Column { .. }, .. } => Some(G::DRAG),
+                _ => None,
+            };
+        }
+        layout.parts.with_panel(*hit, |panel, part| {
+            let axis = |vertical| if vertical { G::VERTICAL } else { G::HORIZONTAL };
+            let direct_touch = ev.source.is_touch();
+            let single = match part {
+                P::NumericLabel { .. } => G::TAP,
+                P::ScrollArea { max_scroll_y, .. } => if *max_scroll_y > 0. && ctk::allows_drag_scroll(ev.source) { G::SCROLL } else { G::NONE },
+                P::Slider { vertical, surface: crate::panels::SliderSurface::Track, .. } if direct_touch => G::TAP | axis(*vertical),
+                P::LayerRow { geometry, .. } if direct_touch || ev.source.is_pen() => {
+                    let grip = geometry.at_body(rect).grip.is_some_and(|r| r.contains(ev.pos));
+                    G::TAP | G::HOLD | if grip { G::DRAG } else { G::HORIZONTAL }
+                }
+                P::LayerSwipeAction { .. } if direct_touch || ev.source.is_pen() => G::TAP | G::HORIZONTAL,
+                P::ColorWheelStage { wheel, stage_size, hdr_range, context, .. } if direct_touch => {
+                    if context.is_some() && layer_ui::ColorStageContact::owns_point(wheel.to_array(), *stage_size,
+                        hdr_range.is_some(), [ev.pos[0] - rect.x, ev.pos[1] - rect.y]) {
+                        G::TAP | G::DRAG | G::MULTI_TAP
+                    } else { G::NONE }
+                }
+                P::PaletteSwatch { .. } => G::TAP | G::HOLD | G::DRAG,
+                P::ToolChoice { .. } => G::TAP | G::DRAG_OR_SCROLL,
+                p if p.is_button() && direct_touch => G::TAP_IN_SCROLL,
+                _ => return None,
+            };
+            Some(if panel == Panel::Layers && matches!(part, P::LayerRow { .. } | P::ScrollArea { .. }) {
+                single | G::MULTI_TAP | G::MULTI_HOLD | G::TRANSFORM | G::QUICK_PINCH
+            } else { single })
+        }).flatten()
+    }
     fn target_mount(target: &LocalHit) -> Option<ctk::MountId> { Some(target.mount) }
     fn key(&self) -> ComponentKey {
         use ComponentKey as K;
@@ -137,7 +183,7 @@ impl Component for CapyComponent {
 
     fn handle(
         &mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<&RoutedHit<LocalHit, ComponentKey>>,
-        hit_rect: Rect, input: ComponentInput<'_>,
+        hit_rect: Rect, input: ComponentInput<'_, LocalHit, ComponentKey>,
     ) -> Update<AppIntent> {
         use ComponentInput as I;
         let hit_target = hit.map(|h| h.target);
@@ -153,12 +199,6 @@ impl Component for CapyComponent {
                     action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,
                 }).unwrap_or_else(Update::ignored)
             }
-            (component @ (Self::Group(..) | Self::Drawer(..)), I::Pointer(..)) => {
-                use workspace::WorkspacePart as P;
-                if matches!((component, down_hit.and_then(|h| ctx.layout().parts.workspace(h))),
-                    (Self::Group(..), Some(P::GroupBody { .. })) | (Self::Drawer(..), Some(P::DrawerBody { .. })))
-                { Update::consumed() } else { Update::ignored() }
-            }
             (Self::Workspace, I::SecondaryClick(ctk::SecondaryClickEvent { pos, .. }) | I::LongPress(ctk::LongPressEvent { pos, .. })) => {
                 use crate::popup::{AppPopupKey, MenuSource};
                 use workspace::WorkspacePart as P;
@@ -172,7 +212,7 @@ impl Component for CapyComponent {
                 let key = AppPopupKey::CollapsedColumn { workspace: snap.layout.workspace_id.clone(), column, panel };
                 Update::intent(MenuSource::Published(key).open(Rect::new(pos[0], pos[1], 1.0, 1.0), Some((hit.mount, opener))))
             }
-            (Self::Workspace, I::Pointer(ev, _)) => {
+            (Self::Workspace | Self::Group(..) | Self::Drawer(..), I::Pointer(ev, _)) => {
                 { let layout = ctx.layout_arc(); WorkspaceController::handle_pointer_in(ctx.state_mut(), &layout, ev, down_hit) }
             }
             (Self::Bubble(_), I::Pointer(ev, _)) => {
@@ -192,6 +232,8 @@ impl Component for CapyComponent {
                 else { return Update::ignored() };
                 let part = |h: Option<LocalHit>| h.and_then(|x| ctx.parts().panel_for_mount(mount, x));
                 match input {
+                    I::ContactGesture(event) => hit_target.and_then(|hit| ctx.layout().panel_gesture(mount, hit, event))
+                        .map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action))),
                     I::Pointer(ev, interaction) => {
                         let over = interaction.is_hovered();
                         let p = if ev.phase == PointerPhase::Up && over {
@@ -376,6 +418,7 @@ pub(crate) fn build_scene_inner(
 
     let (dark, colors_fp) = (theme.palette.dark, theme.colors_fingerprint());
     components.sync_transition_theme(colors_fp);
+    let edge_move = snapshot.as_deref().and_then(|s| state.workspace.advance_edge(now_ns, viewport, &s.layout_input, &state.layout.tabs));
     let opt_layout = state.workspace.optimistic_layout().cloned();
     let (mut header_geom, mut resolved_owned, mut optimistic_sdr) = (None, None, None);
 
@@ -521,6 +564,7 @@ pub(crate) fn build_scene_inner(
         _ => header,
     });
     let (mut actions, mut effects) = (Vec::new(), Vec::new());
+    actions.extend(edge_move);
     if let (Some(header), Some(snap)) = (&header_geom, snapshot.as_deref()) {
         let model = &snap.layout.workspace.layout;
         let same_source = previous.snapshot.as_deref().is_some_and(|old| {

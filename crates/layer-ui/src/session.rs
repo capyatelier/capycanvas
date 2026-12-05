@@ -1217,7 +1217,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(reply) => reply,
             None => self.route_input(input)?,
         };
-        self.finger.finish_input();
+        if !self.touch.contacts.active() { self.finger.withdrawn = false; }
         if self.canvas_bar_presentation().map(|value| value.hold) != self.state.canvas_bar.as_ref().map(|_| self.canvas_bar_hold()) {
             reply.change = merge_change(reply.change, self.changed(0, false));
         }
@@ -1246,8 +1246,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let UiInput::Pointer {id,kind,phase,position,..}=&mut input
             && !position.iter().all(|v|v.is_finite()) {
             let previous=self.interaction.pointer.filter(|p|p.id==*id && p.kind==*kind).map(|p|p.position)
-                .or_else(||(*kind==PointerKind::Touch).then(||self.touch.contact_position(*id)
-                    .or_else(||self.interaction.gestures.contact_position(*id))).flatten())
+                .or_else(||(*kind==PointerKind::Touch).then(||self.touch.contacts.contact_position(*id)).flatten())
                 .or_else(||self.eyedropper.picking.consumed.contains(&(*kind,*id))
                     .then(||self.eyedropper.picking.position.unwrap_or([0.;2])));
             if matches!(phase,ContactPhase::Up|ContactPhase::Cancel) && let Some(previous)=previous {
@@ -1256,15 +1255,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(InputReply::default());
             }
         }
-        self.engine.backend_mut().shader_input();
-        // Tool routing and UI transitions may consume terminal events, but
-        // must never keep their contacts alive in the camera gesture.
-        if let UiInput::Pointer {
-            id, kind: PointerKind::Touch,
-            phase: ContactPhase::Up | ContactPhase::Cancel, ..
-        } = &input {
-            self.touch.release(*id);
+        let touch_scope = match &input {
+            UiInput::Pointer { kind: PointerKind::Touch, phase, .. } => Some((0, *phase)),
+            UiInput::TrackpadTouch { phase, .. } => Some((1, *phase)),
+            _ => None,
+        };
+        if let Some((surface, phase)) = touch_scope && !self.touch.contacts.in_scope(surface, phase.into()) {
+            return Ok(InputReply::default());
         }
+        self.engine.backend_mut().shader_input();
         let mut reply = InputReply::default();
         if self.finger_input(&input, &mut reply)? { return Ok(reply); }
         let gesture = self.recognize_touch_gesture(&input);
@@ -1277,7 +1276,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             && matches!(
                 &input,
                 UiInput::Key { pressed: true, .. }
-                    | UiInput::ColorPickerHold { .. }
                     | UiInput::Pointer {
                         phase: ContactPhase::Down,
                         ..
@@ -1313,7 +1311,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.cursor_input(None);
                 reply.change = self.changed(if preview { regions::COLOR_PREVIEW } else { 0 }, true);
             }
-            UiInput::ColorPickerHold { .. } => (),
             UiInput::LayerTouch { .. } | UiInput::ColorTouch { .. } | UiInput::EdgeContact { .. } | UiInput::EdgeDoublePress { .. } => unreachable!(),
             UiInput::Chrome {
                 event,
@@ -1754,7 +1751,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiInput::Axes { pan, zoom } => self.navigation_axes(pan, zoom, &mut reply)?,
             UiInput::TrackpadTouch { position, .. } => {
                 if !position.into_iter().all(f32::is_finite) { return Err("Invalid trackpad position".into()); }
-                reply.handled = self.interaction.gestures.suspends_navigation();
+                reply.handled = self.touch.contacts.suspends_navigation();
             }
             UiInput::Pointer {
                 id,
@@ -1773,10 +1770,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     spring.used = true;
                 }
                 if kind == PointerKind::Touch && phase == ContactPhase::Down
-                    && let Some(pointer) = self.interaction.pointer.filter(|p| p.kind == PointerKind::Touch && p.id != id && p.navigation.is_some())
+                    && self.interaction.pointer.is_some_and(|p| p.kind == PointerKind::Touch && p.id != id && p.navigation.is_some())
                 {
                     self.interaction.pointer = None;
-                    self.touch(pointer.id, PenPhase::Down, pointer.position);
                 }
                 let finger_pan = kind == PointerKind::Touch && self.finger_mode() == FingerDrawing::MoveCanvas;
                 let navigation_contact = kind == PointerKind::Touch && !finger_pan
@@ -1789,13 +1785,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                             && !self.touch.is_active() && !finger_pan && self.object_touch_hit(position)));
                 let finger_contact = kind == PointerKind::Touch && self.finger.owns(id);
                 if kind == PointerKind::Touch && !transform_contact && !navigation_contact && !finger_contact {
-                    if self.interaction.gestures.scrubbed {
+                    if self.touch.contacts.decided() == Some(contact_gestures::Intent::Scrub) {
                         reply.handled = true;
                     } else if self.interaction.pointer.is_none() && !self.state.settings_open {
                         reply.change = if self.edge_swipe(id, phase, position) {
                             self.changed(regions::LAYOUT, false)
                         } else {
-                            self.touch(id, pen_phase(phase), position)
+                            self.touch_navigation(phase, None)
                         };
                         reply.handled = true;
                     }
@@ -3855,6 +3851,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     (DOCUMENT | BRUSH, true)
                 }
             }
+            UiAction::LayerGesture { document_epoch, surface, gesture } => {
+                return self.perform_layer_gesture(document_epoch, surface, gesture);
+            }
+            UiAction::Layer { action: LayerAction::CloseOpacity { generation: Some(generation) } }
+                if self.state.layer_tools.opacity_generation != generation => return Ok(UiChange::default()),
             UiAction::Layer { action } => {
                 self.require_idle()?;
                 let host = matches!(action, LayerAction::RepairSourceProfile { .. } | LayerAction::RasterizeSource { .. });
@@ -5096,21 +5097,22 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn touch(&mut self, id: u64, phase: PenPhase, position: [f32; 2]) -> UiChange {
+        let phase = match phase {
+            PenPhase::Down => ContactPhase::Down, PenPhase::Move => ContactPhase::Move,
+            PenPhase::Up => ContactPhase::Up, PenPhase::Cancel => ContactPhase::Cancel,
+            PenPhase::Hover => return self.changed(0, false),
+        };
+        self.touch_navigation(phase, Some((id, position)))
+    }
+    fn touch_navigation(&mut self, phase: ContactPhase, raw: Option<(u64, [f32; 2])>) -> UiChange {
         self.storage_activity.touch();
-        if !self.navigation_idle() {
-            self.touch.clear();
-            return self.changed(0, false);
+        if !self.navigation_idle() { self.touch.clear(); return self.changed(0, false); }
+        if !self.touch.is_active() && phase == ContactPhase::Down { self.remember_view(); }
+        if let Some((id, point)) = raw {
+            self.touch.sample(id, phase, point, 0, self.interaction.touch_policy, true);
         }
-        if !self.touch.is_active() && phase == PenPhase::Down { self.remember_view(); }
         let single_pan = self.layer_interaction.tool == LayerCanvasTool::Hand || self.finger_mode() == FingerDrawing::MoveCanvas;
-        if self.touch.update(
-            &mut self.state.camera,
-            id,
-            phase,
-            position,
-            single_pan,
-            &self.state.settings,
-        ) {
+        if self.touch.apply(&mut self.state.camera, single_pan, &self.state.settings) {
             self.finish_fill_reveal();
             self.initial_fit = false;
             self.sync_camera();
@@ -5188,7 +5190,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         &mut self, from: [f32; 2], to: [f32; 2], scale: f32, rotation: f32, snapping: bool,
     ) -> Result<UiChange, String> {
         self.finish_fill_reveal();
-        if !self.navigation_idle() || self.interaction.gestures.suspends_navigation() {
+        if !self.navigation_idle() || self.touch.contacts.suspends_navigation() {
             return Ok(self.changed(0, false));
         }
         self.state.camera.rotation_gesture(from, to, scale, rotation,
@@ -5340,7 +5342,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn ui_work_demand(&self) -> FrameDemand {
         if self.ui_work_pending() { return FrameDemand::Work; }
-        let timers = [self.touch_repeat_pending().then(|| self.interaction.gestures.repeat_deadline()),
+        let timers = [self.touch_repeat_pending().then(|| self.touch.contacts.repeat_deadline()),
             self.layer_interaction.touches.pending().then(|| self.layer_interaction.touches.hold_deadline())];
         timers.into_iter().flatten().fold(FrameDemand::Wait, |demand, deadline| demand.sooner(self.deadline(deadline)))
     }
@@ -5529,7 +5531,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         changed |= settled.regions;
         changed |= std::mem::take(&mut self.interaction.hold_regions);
         changed |= self.advance_axes(now_ns)?;
-        changed |= self.advance_touch_gestures(now_ns)?;
+        let gestured = self.advance_touch_gestures(now_ns)?;
+        changed |= gestured.regions;
         changed |= self.advance_layer_touches(now_ns)?;
         let tonal_changed = std::mem::take(&mut self.tonal_tools.changed)
             | std::mem::take(&mut self.selection_masks.refine_changed);
@@ -5550,6 +5553,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 || matches!(self.frame_demand(), FrameDemand::Animate | FrameDemand::Work),
         ));
         change.presentation_wake |= transition_changed;
+        change.cancel_finger = gestured.cancel_finger;
         Ok(change)
     }
 
@@ -7044,6 +7048,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             canvas_wake: canvas_wake || self.engine.backend().shaders_need_update(
                 self.engine.document(), self.engine.brush(), self.engine.transform_preview().is_some()),
             presentation_wake,
+            cancel_finger: None,
         }
     }
     pub(crate) fn prepare_shader_context(&mut self) {

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 mod column_stacks;
 #[path = "edge_grab.rs"]
 mod edge_grab;
-pub use edge_grab::{CapturedEdge, EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeTarget, EDGE_GRAB_CATCH_UP_MS, EDGE_GRAB_DISTANCE};
+pub use edge_grab::{EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeMotion, EdgeTarget, EDGE_GRAB_CATCH_UP_MS, EDGE_GRAB_DISTANCE};
 #[path = "layout_columns.rs"]
 mod columns;
 #[path = "notice_placement.rs"]

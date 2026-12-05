@@ -528,6 +528,9 @@ void CanvasWindow::Resize() {
     float scale=panel.CompositionScaleX();
     Size next{uint32_t(std::max(1L, std::lround(panel.ActualWidth()*scale))),
               uint32_t(std::max(1L, std::lround(panel.ActualHeight()*scale))),scale};
+    UINT dpiX = 0, dpiY = 0;
+    if (SUCCEEDED(GetDpiForMonitor(MonitorFromWindow(Handle(), MONITOR_DEFAULTTONEAREST), MDT_RAW_DPI, &dpiX, &dpiY)))
+        next.verticalDpi = float(dpiY);
     // Physical-pixel drag regions leave the app controls and system caption buttons interactive.
     auto titlebar=window.AppWindow().TitleBar();
     bool caption=window.AppWindow().Presenter().Kind()==AppWindowPresenterKind::Overlapped;
@@ -578,7 +581,7 @@ void CanvasWindow::Resize() {
     }
     {
         std::lock_guard lock(mutex);
-        bool changed=next.width!=desired.width||next.height!=desired.height||next.scale!=desired.scale;
+        bool changed=next.width!=desired.width||next.height!=desired.height||next.scale!=desired.scale||next.verticalDpi!=desired.verticalDpi;
         desired=next;if(host&&!closing&&changed)resize=true;
     }
     wake.notify_one();
@@ -667,7 +670,7 @@ bool CanvasWindow::StartPrepared(CapyLaunch  prepared) {
     LayoutLaunchCover();
     ArmLaunchCaption();
     Resize();
-    host=capy_create(desired.width,desired.height,desired.scale,prepared);
+    host=capy_create(desired.width,desired.height,desired.scale,desired.verticalDpi,prepared);
     if(!host) {OutputDebugStringA(NativeString(capy_error()).get());status.Text(CapyUi::str(bootstrap,L"canvas_init_failed"));HideLaunchCover(false);return false;}
     surfaceHandle=capy_surface_handle(host);if(!surfaceHandle)throw hresult_error(E_FAIL);
     surfaceState.Reset(capy_surface_generation(host));
@@ -1021,17 +1024,9 @@ void CanvasWindow::StartInput() {
     } catch(hresult_error const& error) {Fail(to_string(error.message()));}
 }
 
-float CanvasWindow::PickerOffset(float scale)const{
-    UINT dpiX=0,dpiY=0;
-    auto monitor=MonitorFromWindow(Handle(),MONITOR_DEFAULTTONEAREST);
-    float logical=44;
-    if(monitor&&SUCCEEDED(GetDpiForMonitor(monitor,MDT_RAW_DPI,&dpiX,&dpiY))&&dpiY>0)
-        logical=std::clamp(float(dpiY)*10.f/25.4f/std::max(scale,.01f),36.f,64.f);
-    return logical*scale;
-}
 void CanvasWindow::StartCanvasTouch(CanvasTouchGesture& gesture){
     using namespace Microsoft::UI::Input;
-    gesture.recognizer=GestureRecognizer();gesture.recognizer.GestureSettings(GestureSettings::Hold|GestureSettings::Tap|GestureSettings::DoubleTap);
+    gesture.recognizer=GestureRecognizer();gesture.recognizer.GestureSettings(GestureSettings::Tap|GestureSettings::DoubleTap);
     gesture.recognizer.Tapped([weak=weak_from_this()](auto&&,TappedEventArgs const& e){
         auto self=weak.lock();if(!self||self->closing||!self->inputDispatcher||e.TapCount()!=2)return;
         auto at=e.Position();Size size;{std::lock_guard lock(self->mutex);size=self->desired;}
@@ -1041,30 +1036,17 @@ void CanvasWindow::StartCanvasTouch(CanvasTouchGesture& gesture){
         self->inputDispatcher.TryEnqueue([weak,text=std::string(json)]{if(auto self=weak.lock();self&&!self->closing)
             self->SendIndependent(CanvasCommand{CanvasCommandKind::Input,text});});
     });
-    gesture.recognizer.Holding([weak=weak_from_this(),state=&gesture](auto&&,HoldingEventArgs const& e){
-        auto self=weak.lock();if(!self||self->closing||!self->inputDispatcher||e.HoldingState()!=HoldingState::Started||!state->contact)return;
-        auto id=*state->contact;auto at=e.Position();float scale;{std::lock_guard lock(self->mutex);scale=self->inputScale;}
-        at.X*=scale;at.Y*=scale;auto offset=self->PickerOffset(scale);
-        self->inputDispatcher.TryEnqueue([weak,id,at,offset]{
-            auto self=weak.lock();if(!self||self->closing||self->holdContact!=id||self->contacts.size()!=1)return;
-            char json[160];
-            std::snprintf(json,sizeof json,R"({"type":"color_picker_hold","id":%u,"position":[%.3f,%.3f],"offset":%.3f})",
-                id,at.X,at.Y,offset);
-            self->SendIndependent(CanvasCommand{CanvasCommandKind::Input,json});
-        });
-    });
+
 }
 void CanvasWindow::CancelCanvasTouch(CanvasTouchGesture& gesture){
     if(gesture.recognizer)gesture.recognizer.CompleteGesture();
     gesture.contact.reset();
 }
-void CanvasWindow::TrackContact(uint32_t id,uint32_t phase,bool touch){
+void CanvasWindow::TrackContact(uint32_t id,uint32_t phase){
     if(phase==1){
         bool first=contacts.empty();contacts.insert(id);
-        holdContact=first&&touch?std::optional(id):std::nullopt;
         if(first){OrderKeys(true);dispatcher.TryEnqueue([weak=weak_from_this()]{if(auto self=weak.lock();self&&!self->closing&&self->workspace)self->workspace->CanvasContact(true);});}
     }else if(phase==3||phase==4){
-        if(holdContact==id)holdContact.reset();
         if(contacts.erase(id)&&contacts.empty()){
             OrderKeys(false);
             dispatcher.TryEnqueue([weak=weak_from_this()]{if(auto self=weak.lock();self&&!self->closing&&self->workspace)self->workspace->CanvasContact(false);});
@@ -1209,8 +1191,8 @@ bool CanvasWindow::Pointer(std::vector<CapyPointer> samples,Windows::System::Vir
         auto end=std::min(samples.size(),at+CanvasWorkBuffer::PointerBatch);
         if(!SendIndependent(std::vector<CapyPointer>(samples.begin()+at,samples.begin()+end)))return false;
     }
-    if(ends)TrackContact(id,3,touch);
-    if(starts)TrackContact(id,1,touch);
+    if(ends)TrackContact(id,3);
+    if(starts)TrackContact(id,1);
     return true;
 }
 void CanvasWindow::Wheel(Microsoft::UI::Input::PointerEventArgs const& e){
@@ -1475,7 +1457,7 @@ void CanvasWindow::Run() {
                 if(resize) {
                     auto next=desired;resize=false;probeReady=false;
                     lock.unlock();
-                    auto result=capy_resize(host,next.width,next.height,next.scale);
+                    auto result=capy_resize(host,next.width,next.height,next.scale,next.verticalDpi);
                     if(result<0){if(capy_device_lost(host))continue;throw std::runtime_error(NativeString(capy_error()).get());}
                     {std::lock_guard geometryLock(mutex);capy_view(host,&inputView);inputScale=next.scale;}
                     dirty=true;resized=true;lock.lock();
@@ -1689,7 +1671,7 @@ void CanvasWindow::SaveAfterGpuFailure(std::string const& reason) {
             servicesReady=false;
             if(resize){
                 auto next=desired;resize=false;lock.unlock();
-                if(capy_resize(host,next.width,next.height,next.scale)<0)throw std::runtime_error(NativeString(capy_error()).get());
+                if(capy_resize(host,next.width,next.height,next.scale,next.verticalDpi)<0)throw std::runtime_error(NativeString(capy_error()).get());
                 lock.lock();capy_view(host,&inputView);inputScale=next.scale;
             }
             pending=work.Take();query=previewWork.Take();
@@ -1793,7 +1775,7 @@ void CanvasWindow::Stop() {
     if(inputController) {
         inputDispatcher.TryEnqueue([weak=weak_from_this()]{
             if(auto self=weak.lock()) {
-                self->CancelCanvasTouch(self->canvasTouch);self->canvasTouch.recognizer=nullptr;self->canvasTouch.contacts.clear();self->holdContact.reset();self->contacts.clear();
+                self->CancelCanvasTouch(self->canvasTouch);self->canvasTouch.recognizer=nullptr;self->canvasTouch.contacts.clear();self->contacts.clear();
                 if(self->pointerPredictor){self->pointerPredictor.Close();self->pointerPredictor=nullptr;}
                 self->OrderKeys(false);
                 if(self->orderedKeys){PostMessageW(self->orderedKeys,WM_CLOSE,0,0);self->orderedKeys=nullptr;}

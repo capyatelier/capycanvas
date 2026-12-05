@@ -27,6 +27,7 @@ harness = false
 release-identity = ["layer-linux-common/release-identity"]
 
 [dependencies]
+contact-gestures = { path = "../../crates/contact-gestures" }
 layer-core = { path = "../../crates/layer-core" }
 layer-color = { path = "../../crates/layer-color" }
 layer-render = { path = "../../crates/layer-render" }

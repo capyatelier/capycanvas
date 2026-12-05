@@ -47,8 +47,12 @@ pub struct ScrollScope {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HitParent(Option<usize>);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollGuard {
     pub scope: ScrollScope,
+    previous_hit_parent: Option<usize>,
     prev_tx: TransformId, prev_clip: Option<ClipId>, prev_scroll: Option<ActiveScroll>,
 }
 
@@ -67,6 +71,7 @@ pub struct GlassArcSpec {
 }
 
 pub struct OverlayScope {
+    previous_hit_parent: Option<usize>,
     start: PaintPosition,
     clip: Option<ClipId>,
 }
@@ -329,11 +334,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn begin_overlay(&mut self) -> OverlayScope {
-        OverlayScope { start: self.paint_position(), clip: self.clip.take() }
+        OverlayScope { start: self.paint_position(), clip: self.clip.take(), previous_hit_parent: self.out.hits.active_parent.take() }
     }
 
     pub fn end_overlay(&mut self, scope: OverlayScope) {
         self.clip = scope.clip;
+        self.out.hits.active_parent = scope.previous_hit_parent;
         let end = self.paint_position();
         if scope.start == end { return; }
         while self.out.overlays.last().is_some_and(|r| r.start.commands >= scope.start.commands && r.start.hits >= scope.start.hits) {
@@ -413,9 +419,11 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             viewport_size: extent.viewport,
             transform: scroll_tx,
         });
+        let previous_hit_parent = self.out.hits.active_parent;
         if self.interactive {
             let target = viewport_target(scroll_tx, max_scroll_y);
             self.out.hits.push_scroll_viewport(viewport, scroll_id, target);
+            self.out.hits.active_parent = Some(self.out.hits.len() - 1);
         }
         let prev_tx = std::mem::replace(&mut self.transform, scroll_tx);
         let prev_clip = self.clip.replace(scroll_clip);
@@ -423,13 +431,14 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         let scope = ScrollScope {
             scroll_id, transform: scroll_tx, clip: scroll_clip, offset_y, max_scroll_y,
         };
-        ScrollGuard { scope, prev_tx, prev_clip, prev_scroll }
+        ScrollGuard { scope, prev_tx, prev_clip, prev_scroll, previous_hit_parent }
     }
 
     pub fn end_scroll(&mut self, guard: ScrollGuard) {
         self.transform = guard.prev_tx;
         self.clip = guard.prev_clip;
         self.scroll = guard.prev_scroll;
+        self.out.hits.active_parent = guard.previous_hit_parent;
     }
 
     pub fn end_scroll_with_bar<C: Copy, Th: ScrollbarCatalog<Class = C>>(
@@ -540,9 +549,25 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         radii: Radii,
         cursor: CursorIcon,
         target: T,
-    ) {
+    ) -> ctk_scene::NodeId {
         self.last_control_key = None;
-        self.out.hits.push_shaped(rect, shape, radii, cursor, true, None, target);
+        self.out.hits.push_shaped(rect, shape, radii, cursor, true, None, target)
+    }
+
+    pub fn begin_hit_children(&mut self, target: &T) -> HitParent where T: PartialEq {
+        let previous = self.out.hits.active_parent;
+        if let Some(parent) = self.out.hits.last_index_for(target) { self.out.hits.active_parent = Some(parent); }
+        HitParent(previous)
+    }
+
+    pub fn end_hit_children(&mut self, previous: HitParent) { self.out.hits.active_parent = previous.0; }
+
+    pub fn with_hit_parent<R>(&mut self, parent: Option<ctk_scene::NodeId>, paint: impl FnOnce(&mut Self) -> R) -> R {
+        let index = parent.and_then(|node| self.out.hits.index_of(node));
+        let previous = std::mem::replace(&mut self.out.hits.active_parent, index);
+        let result = paint(self);
+        self.out.hits.active_parent = previous;
+        result
     }
 
     pub fn hit_raw(&mut self, rect: Rect, scroll_id: Option<ScrollId>, target: T) {

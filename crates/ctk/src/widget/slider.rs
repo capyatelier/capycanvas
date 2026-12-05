@@ -33,6 +33,11 @@ pub struct LabeledSliderLayout {
 }
 
 impl LabeledSliderLayout {
+    pub fn row_track_hit(self, row: Rect) -> Rect {
+        let h = GTK_TRACK_BAND_H.min(row.height);
+        Rect::new(self.track_rect.x, row.max_y() - h, self.track_rect.width, h).intersect(row)
+    }
+
     pub fn row(rect: Rect, label_line_height: f32, track_h: f32, readout_width: Option<f32>) -> Self {
         let header_h = GTK_HEADER_H.min(rect.height);
         let wide = rect.width >= GTK_ROW_MIN_W;

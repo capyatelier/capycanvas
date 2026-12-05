@@ -1,5 +1,5 @@
 import {createBubbleInput} from './bubble-input.js';
-import {colorTouchInput} from './color-touch.js';
+import {colorTouchInput,panelTouchSurface} from './panel-touch.js';
 import {createLayerInspector} from './layer-inspector.js';
 import {wheelPainter,hueStopCache,rgba,json} from './color-wheel.js';
 import {createLayerThumbnails} from './layers.js';
@@ -53,7 +53,7 @@ export function createBubbles({app,workspace,element,button,icon,state,dispatch,
     const halo=svg('svg',{'class':'bubble-halo',overflow:'visible'});body.prepend(halo);
     const chooser=element('div','bubble-chooser'),beads=element('div','bubble-beads color-wheel-control');body.append(chooser,beads);
     const readout=element('div','bubble-readout bubble-surface');readout.append(element('span'));body.append(readout);
-    const r={root:n,body,face,halo,chooser,beads,readout,packet,view:v,center:[0,0],boxes:[],arcs:[],retiring:[],transitions:new Map(),items:new Map(),beadNodes:new Map(),ringNodes:new Map(),fade:1,fadeTarget:1,pinch:1,scale:1};
+    const r={colorSurface:{surface:panelTouchSurface()},root:n,body,face,halo,chooser,beads,readout,packet,view:v,center:[0,0],boxes:[],arcs:[],retiring:[],transitions:new Map(),items:new Map(),beadNodes:new Map(),ringNodes:new Map(),fade:1,fadeTarget:1,pinch:1,scale:1};
     r.mark=(part,pressed)=>{
       const key=json([part,pressed]);if(r.markKey===key)return;r.markKey=key;
       for(const node of [face,...r.items.values()].map(x=>x.node??x).concat(r.halves||[])) {

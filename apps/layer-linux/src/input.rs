@@ -362,9 +362,8 @@ pub struct Input {
     touches: RefCell<HashMap<gdk::EventSequence, (u64, [f32; 2])>>,
     next_touch: Cell<u64>,
     touchpad: Cell<Option<([f32; 2], f32)>>,
-    clock: Cell<Option<(u32, u64)>>,
+    clock: contact_gestures::DeviceMillisClock,
     tablets: tablet::TabletDevices,
-    picker_hold: Rc<crate::color_picker::Hold>,
 }
 
 pub fn install(workspace: &Rc<Workspace>) {
@@ -556,7 +555,6 @@ pub fn install(workspace: &Rc<Workspace>) {
                 event.event_sequence(), phase, located, chrome) else {
                 return glib::Propagation::Stop;
             };
-            input.picker_hold.input(&workspace, id, contact_phase(phase), position, input.touches.borrow().len());
             let scale = workspace.area.scale_factor() as f32;
             if phase == PenPhase::Down {
                 let settings = gtk::Settings::for_display(&workspace.area.display());
@@ -574,7 +572,7 @@ pub fn install(workspace: &Rc<Workspace>) {
                 position: position.map(|v| v * scale),
                 time_ns,
             });
-            input.cancel_paint(&workspace, &reply);
+            input.cancel_paint(&workspace, reply.cancel_paint);
             if reply.paint {
                 input.touch_pen(&workspace, id, phase, position, time_ns);
             }
@@ -889,28 +887,12 @@ impl Input {
     pub(crate) fn contact(&self) -> bool {
         self.last.get().is_some_and(|event| matches!(event.phase, PenPhase::Down | PenPhase::Move)) || !self.touches.borrow().is_empty()
     }
-    fn timestamp(&self, ms: u32) -> u64 {
+    pub(crate) fn timestamp(&self, ms: u32) -> u64 {
         self.timestamp_at(ms, glib::monotonic_time().max(0) as u64 * 1000)
     }
     fn timestamp_at(&self, ms: u32, received_ns: u64) -> u64 {
         if ms == gdk::CURRENT_TIME { return received_ns; }
-        let (previous, previous_ns) = self.clock.get().unwrap_or((ms, received_ns));
-        let delta = ms.wrapping_sub(previous) as i32 as i64 * 1_000_000;
-        let mapped = previous_ns.saturating_add_signed(delta);
-        if delta >= 0 {
-            // Wayland's timestamp origin is unspecified. Receipt is an upper
-            // bound on sample time, so refine the offset with the minimum
-            // observed delivery delay instead of freezing the first latency.
-            // New receipts are monotonic: this can shorten a calibration-time
-            // interval, but cannot put a new sample before the preceding one.
-            let ns = mapped.min(received_ns);
-            self.clock.set(Some((ms, ns)));
-            ns
-        } else {
-            // Older history uses the current batch's mapping and does not train
-            // clock alignment from its deliberately delayed delivery.
-            mapped
-        }
+        self.clock.timestamp_ns(ms, received_ns, None)
     }
     fn sample(
         &self,
@@ -1043,7 +1025,7 @@ impl Input {
             } else {PointerButton::Primary},
             position:[routing.surface_position.x,routing.surface_position.y],time_ns:routing.timestamp_ns,
         });
-        self.cancel_paint(workspace, &reply);
+        self.cancel_paint(workspace, reply.cancel_paint);
         #[cfg(test)]
         if let Some(gpu)=workspace.gpu.borrow().as_ref() {
             gpu.session.engine().backend().stats.lock().unwrap().pen_routes.push((event.timestamp_ns,
@@ -1167,7 +1149,6 @@ impl Input {
     }
     pub(crate) fn cancel_touch(&self, workspace: &Rc<Workspace>, sequence: &gdk::EventSequence, time: u32) {
         let Some((id, position)) = self.touches.borrow_mut().remove(sequence) else { return };
-        self.picker_hold.input(workspace, id, ContactPhase::Cancel, position, self.touches.borrow().len());
         let reply = workspace.interact(UiInput::Pointer {
             id,
             phase: ContactPhase::Cancel,
@@ -1176,16 +1157,19 @@ impl Input {
             position: position.map(|p| p * workspace.area.scale_factor() as f32),
             time_ns: self.timestamp(time),
         });
-        self.cancel_paint(workspace, &reply);
+        self.cancel_paint(workspace, reply.cancel_paint);
     }
     fn cancel(&self, workspace: &Rc<Workspace>) {
-        self.picker_hold.cancel();
         let reply = workspace.interact(UiInput::Blur);
-        self.cancel_paint(workspace, &reply);
+        self.cancel_paint(workspace, reply.cancel_paint);
         self.touches.borrow_mut().clear();
     }
-    fn cancel_paint(&self, workspace: &Rc<Workspace>, reply: &layer_ui::InputReply) {
-        if reply.cancel_paint
+    pub(crate) fn cancel_finger(&self, workspace: &Rc<Workspace>, id: u64) {
+        let captured = self.last.get().is_some_and(|p| p.tool == ToolKind::Finger && p.device_id == (TOUCH_DEVICES | id));
+        self.cancel_paint(workspace, captured);
+    }
+    fn cancel_paint(&self, workspace: &Rc<Workspace>, cancel: bool) {
+        if cancel
             && let Some(event) = self.last.get()
         {
             self.send(
@@ -1327,7 +1311,7 @@ mod tests {
     #[test]
     fn native_clock_preserves_history_and_u32_wrap() {
         let input = Input::default();
-        input.clock.set(Some((u32::MAX - 2, 1_000_000_000)));
+        assert_eq!(input.timestamp_at(u32::MAX - 2, 1_000_000_000), 1_000_000_000);
         assert_eq!(input.timestamp_at(1, 1_004_000_000), 1_004_000_000);
         assert_eq!(input.timestamp_at(u32::MAX, 1_006_000_000), 1_002_000_000);
         assert_eq!(input.timestamp_at(1, 1_006_000_000), 1_004_000_000);

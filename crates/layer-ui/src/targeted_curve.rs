@@ -53,7 +53,6 @@ impl<R:CanvasRenderer> UiSession<R> {
         match *input {
             UiInput::Blur=>{self.cancel_picker();return Ok(None);},
             UiInput::Key {ref key,pressed:true,editing:false,..} if key.eq_ignore_ascii_case("escape")=>{self.cancel_picker();},
-            UiInput::ColorPickerHold {..}=>(),
             UiInput::Pointer {id,kind,phase,button,position,..}=> {
                 if position.iter().any(|v|!v.is_finite()) {return Ok(Some(UiChange::default()));}
                 let Some(mode)=&self.targeted_curve else {return Ok(None);};

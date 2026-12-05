@@ -59,15 +59,6 @@ impl CanvasTouch {
         let Self { id, phase, position_physical, time, route } = self;
         let time_ns = time.event_ns;
         match route {
-            ContentTouchRoute::ClaimedGesture(grant) => {
-                let point = position_physical.map(|p| p / scale);
-                if phase == ContactPhase::Down {
-                    return Ok(grant.get::<layer_ui::CapturedEdge>().map_or_else(Default::default, |edge|
-                        session.admit_edge_touch(id, point, viewport, *edge)));
-                }
-                session.input(layer_ui::UiInput::EdgeContact { id, phase, kind: layer_ui::PointerKind::Touch,
-                    contact: layer_ui::EdgeContact::Free, position: point, viewport, time_ns })
-            }
             ContentTouchRoute::SingleGesture(revision) => {
                 let admitted = phase != ContactPhase::Down || session.layout(viewport)
                     .edge_grab_at(position_physical.map(|p| p / scale), layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free)

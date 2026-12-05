@@ -910,22 +910,13 @@ impl CtkApp for CapyCtkApp {
                 modifiers,
                 press_grant,
                 presentation,
-                input_ns: _,
+                input_ns,
                 now_ns,
             } => {
-                let ev = match source {
-                    ctk::PointerSource::Mouse { button } => {
-                        PointerEvent::mouse(button, phase, pos, viewport, now_ns)
-                    }
-                    ctk::PointerSource::Touch { id } => {
-                        PointerEvent::touch(id, phase, pos, viewport, now_ns)
-                    }
-                    ctk::PointerSource::Pen { tool_id } => {
-                        PointerEvent::pen(tool_id, phase, pos, viewport, now_ns)
-                    }
-                }
-                .with_modifiers(modifiers)
-                .with_press_grant(press_grant);
+                let ev = PointerEvent::from_source(source, phase, pos, viewport, now_ns)
+                    .with_device_ns(input_ns)
+                    .with_modifiers(modifiers)
+                    .with_press_grant(press_grant);
                 let (scene_seq, captured) = input_geometry(presentation.as_deref());
                 let out = self.host.dispatch_pointer_for_scene(ev, scene_seq, captured);
                 self.convert_outcome(out, now_ns)
@@ -953,22 +944,6 @@ impl CtkApp for CapyCtkApp {
             }
             AppInput::PointerHover { pos, source, modifiers, input_ns: _, now_ns } => {
                 let out = self.host.pointer_hover_with(pos, source, modifiers, now_ns);
-                self.convert_outcome(out, now_ns)
-            }
-            AppInput::Touch {
-                id,
-                phase,
-                pos,
-                viewport,
-                press_grant,
-                presentation,
-                input_ns: _,
-                now_ns,
-            } => {
-                let ev = PointerEvent::touch(id, phase, pos, viewport, now_ns)
-                    .with_press_grant(press_grant);
-                let (scene_seq, captured) = input_geometry(presentation.as_deref());
-                let out = self.host.dispatch_pointer_for_scene(ev, scene_seq, captured);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::Scroll { pos, delta, modifiers, presentation, input_ns: _, now_ns } => {
@@ -1012,12 +987,12 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.ime_event(&ime, now_ns);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::PopupGesture { surface, gesture, now_ns } if surface.slot == PopupSlot::Menu => {
+            AppInput::PopupGesture { surface, gesture, input_ns, now_ns } if surface.slot == PopupSlot::Menu => {
                 match gesture {
                     ctk_runtime::state::PopupGesture::Scroll { pos, delta_y } =>
                         AppDirty { a11y: self.host.popup_scroll(pos, delta_y), ..Default::default() }.into(),
                     ctk_runtime::state::PopupGesture::Touch { id, phase, pos } => {
-                        let out = self.host.popup_touch(id, phase, pos, now_ns);
+                        let out = self.host.popup_touch(id, phase, pos, input_ns);
                         self.convert_outcome(out, now_ns)
                     }
                 }
@@ -1042,9 +1017,9 @@ impl CtkApp for CapyCtkApp {
                 };
                 AppDirty { rebuild: changed && slot == PopupSlot::Menu, a11y: changed }.into()
             }
-            AppInput::TransientDismissed { generation, .. } => {
-                let changed = self.host.dismiss_panel_transient(generation);
-                AppDirty { rebuild: changed, a11y: changed }.into()
+            AppInput::TransientDismissed { generation, now_ns } => {
+                let out = self.host.dismiss_panel_transient(Some(generation));
+                self.convert_outcome(out, now_ns)
             }
             AppInput::ContentFocus { now_ns } => {
                 let out = self.host.focus_canvas(now_ns);
@@ -1052,7 +1027,7 @@ impl CtkApp for CapyCtkApp {
             }
             AppInput::WindowFocus { focused: false, now_ns } => {
                 let mut out = self.host.end_key(ctk::KeyEnd::Cancel, now_ns);
-                if self.host.dismiss_all_popups() { out.needs_rebuild = true; out.a11y_changed = true; }
+                self.host.dismiss_all_popups(&mut out);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::WindowFocus { focused: true, .. } => InputOutcome::default(),
@@ -2230,7 +2205,6 @@ mod tests {
                 samples.push((contact, reply));
             }
         }
-        assert_eq!(samples.iter().map(|(c, _)| c.phase).collect::<Vec<_>>(), [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up]);
         samples
     }
 
@@ -2311,24 +2285,19 @@ mod tests {
         sync_only();
         let canvas = session.layout(viewport).work_area;
         let ink = [canvas.x + 16., canvas.y + canvas.height * 0.5];
-        let px = canvas.x - 24.;
-        let background = ((canvas.y + 40.) as i32..(canvas.y + canvas.height - 40.) as i32).find_map(|y| {
-            let p = [px, y as f32];
-            let hit = shared.ui.presented_hits();
-            if !hit.regions.opaque_at(p) { return None; }
-            let mut claim = hit.content_gesture.as_ref()?.competing_gesture(p, &hit.scroll_offsets)?;
-            matches!(claim.track([px + 48., p[1]], 20_000_000), ctk::pointer::TouchClaim::Accept(_)).then_some(p)
-        }).expect("presented panel background next to a resizable column");
-        let samples = mounted_edge_gesture(&mut router, &mut session, viewport, background);
-        assert!(samples.iter().all(|(c, r)| matches!(c.route, ctk_runtime::router::ContentTouchRoute::ClaimedGesture(_)) && !r.paint));
-        assert!(samples[0].1.edge_pending && samples[1].1.handled, "a presented panel border admits the original target");
+        let panel = [canvas.x - 24., canvas.y + 40.];
+        assert!(shared.ui.presented_hits().regions.opaque_at(panel));
+        let from_chrome = mounted_edge_gesture(&mut router, &mut session, viewport, panel);
+        assert!(from_chrome.is_empty(), "panel contact escaped to the canvas channel");
+        assert_eq!(session.layout(viewport).work_area, canvas);
+        let samples = mounted_edge_gesture(&mut router, &mut session, viewport, ink);
+        assert_eq!(samples.iter().map(|(contact, _)| contact.phase).collect::<Vec<_>>(), [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up]);
+        assert_eq!(samples[1].1.edge_cursor, Some("col-resize"));
         assert!(session.layout(viewport).work_area.x > canvas.x + 20.);
         session.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).unwrap();
-        for point in [background, ink] {
-            let stale = mounted_edge_gesture(&mut router, &mut session, viewport, point);
-            assert!(stale.iter().all(|(_, r)| r.edge_cursor.is_none() && !r.edge_pending), "obsolete frame must not claim a dock target");
-            assert_eq!(session.layout(viewport).work_area, canvas);
-        }
+        let stale = mounted_edge_gesture(&mut router, &mut session, viewport, ink);
+        assert!(stale.iter().all(|(_, reply)| reply.edge_cursor.is_none() && !reply.edge_pending));
+        assert_eq!(session.layout(viewport).work_area, canvas);
         seq += 1;
         let all = layer_ui::UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
         snap = snap.publish_session(&mut session, all, seq);

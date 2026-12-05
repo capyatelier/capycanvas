@@ -771,6 +771,28 @@ fn measure_column_drawers_action_enables_column_drawer_drag() {
     host.update_snapshot(snap, 0);
     let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 400_000_000);
 
+    let layout = host.latest_layout();
+    let drawer = |target| matches!(layout.parts.workspace(target), Some(crate::workspace::WorkspacePart::DrawerBody {
+        id: DrawerId::Column { group, .. }, ..
+    }) if group == layers_group);
+    let (rect, _) = layout.hits.iter().find(|(_, hit)| drawer(**hit)).unwrap();
+    let gutter = (8..rect.height as usize).step_by(4).find_map(|dy| {
+        let point = [rect.x + 3., rect.y + dy as f32];
+        layout.hits.hit_path(point, &[]).next().is_some_and(|(hit,_)| drawer(hit.target)).then_some(point)
+    }).expect("unused drawer gutter");
+    let vp = [1600., 1000.];
+    let to = [gutter[0] - 30., gutter[1]];
+    let down = host.touch_event(8, ContactPhase::Down, gutter, vp, 401_000_000);
+    assert!(down.ui_actions().next().is_none());
+    let moved = host.touch_event(8, ContactPhase::Move, to, vp, 405_000_000);
+    assert!(moved.ui_actions().any(|a| matches!(a, UiAction::DragWorkspace {
+        item: DockItem::Group { group }, phase: ContactPhase::Down, ..
+    } if *group == layers_group)));
+    let cancel = host.touch_event(8, ContactPhase::Cancel, to, vp, 406_000_000);
+    assert_eq!(cancel.ui_actions().filter(|a| matches!(a, UiAction::DragWorkspace { phase: ContactPhase::Cancel, .. })).count(), 1);
+    assert!(!host.has_pointer_capture());
+    assert!(host.touch_event(8, ContactPhase::Up, to, vp, 407_000_000).ui_actions().next().is_none());
+
     let grip = host.target_arr(TargetQuery::DrawerGrip(Panel::Layers)).expect("drawer:layers");
     let start = [grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5];
     let center = [800.0, 500.0];
@@ -1390,6 +1412,44 @@ fn mounted_pen_dynamics_distinguish_active_inputs_from_the_add_affordance() {
 }
 
 #[test]
+fn mounted_tool_setting_drag_uses_original_leaf_axis_and_panel_ancestors() {
+    let viewport = [1440., 900.];
+    for (start_role, delta) in [("caption", [44., 0.]), ("trough margin", [44., 0.]), ("trough", [44., 0.])] {
+        let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Illustrator);
+        let layout = host.latest_layout();
+        let part_rect = |label| layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit)? {
+            (Panel::ToolSettings, PanelPart::NumericLabel { id: crate::SliderId::ToolSetting("size"), .. }) if label => Some(*rect),
+            (Panel::ToolSettings, PanelPart::Slider { id: crate::SliderId::ToolSetting("size"), .. }) if !label => Some(*rect),
+            _ => None,
+        }).unwrap();
+        let label = part_rect(true);
+        let track = part_rect(false);
+        let y = track.y + track.height / 2.;
+        let start = match start_role {
+            "caption" => [label.x + 2., label.y + label.height / 2.],
+            "trough margin" => [label.x + 2., y],
+            _ => [track.x + track.width * 0.3, y],
+        };
+        let path: Vec<_> = layout.hits.hit_path(start, &[]).map(|(hit,_)| hit.target).collect();
+        assert!(path.iter().any(|hit| matches!(layout.parts.workspace(*hit),
+            Some(crate::workspace::WorkspacePart::GroupBody { panel: Panel::ToolSettings, .. }))), "{start_role}: {path:?}");
+        if start_role == "trough margin" {
+            assert!(track.x > start[0] && !matches!(layout.parts.panel(path[0]), Some((_, PanelPart::Slider { .. }))));
+        }
+        let pos = [start[0] + delta[0], start[1] + delta[1]];
+        let down = host.touch_event(1, ContactPhase::Down, start, viewport, 1_000_000);
+        assert!(down.ui_actions().next().is_none(), "before direction: {start_role}");
+        let moved = host.touch_event(1, ContactPhase::Move, pos, viewport, 11_000_000);
+        let actions: Vec<_> = moved.ui_actions().collect();
+        let dragged = actions.iter().any(|a| matches!(a, UiAction::DragWorkspace { item: DockItem::Group { .. }, phase: ContactPhase::Down, .. }));
+        assert_eq!(dragged, start_role != "trough", "{start_role}: {actions:?}");
+        assert_eq!(actions.iter().any(|a| matches!(a, UiAction::ToolSettingContact { .. })), start_role == "trough", "{start_role}: {actions:?}");
+        let released = host.touch_event(1, ContactPhase::Up, pos, viewport, 21_000_000);
+        assert!(!host.has_pointer_capture() && released.consumed, "{start_role} did not release");
+    }
+}
+
+#[test]
 fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     let (mut session, mut host, inv) = drawing_panel_fixture(WorkspacePreset::Illustrator);
     let panel = &inv.panels["ToolSettings"];
@@ -1461,8 +1521,8 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     assert!(a11y_action(&mut host, accesskit::Action::Click, opener, None, 16).consumed);
     let second = host.build_scene(viewport, 1., Some(true), 17).scene.hit_regions.1.unwrap();
     assert_ne!(first.generation, second.generation);
-    assert!(!host.dismiss_panel_transient(first.generation));
-    assert!(host.dismiss_panel_transient(second.generation));
+    assert!(!host.dismiss_panel_transient(Some(first.generation)).consumed);
+    assert!(host.dismiss_panel_transient(Some(second.generation)).consumed);
 }
 
 #[test]
@@ -2023,6 +2083,185 @@ fn mounted_hdr_intensity_accessibility_edits_the_live_float_document_and_retires
                 }
             }
         }
+    }
+}
+
+#[test]
+fn mounted_touch_chords_use_the_wheel_and_layer_histories_at_their_down_origins() {
+    use layer_ui::{ColorAction, CommandId};
+    let vp = [1600., 1000.];
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let original = session.state().colors.foreground;
+    session.dispatch(UiAction::Color { action: ColorAction::QuickColor { white: true } }).unwrap();
+    let white = session.state().colors.foreground;
+    assert_ne!(original, white);
+    let layers = session.state().layers.len();
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(apply_host_measurements(&mut session, vp, 1., 0), 0);
+    host.build_scene(vp, 1., Some(false), 0);
+    let wheel = host.target_rect(TargetQuery::ColorWheel).unwrap();
+    let color_points = [0.42, 0.53, 0.6].map(|x| [wheel.x + x * wheel.width, wheel.y + 0.48 * wheel.height]);
+    let stage_corner = [[0.1, 0.1], [0.9, 0.1], [0.1, 0.9], [0.9, 0.9]]
+        .map(|[x, y]| [wheel.x + wheel.width * x, wheel.y + wheel.height * y])
+        .into_iter().find(|point| host.latest_layout().hits.hit_test(*point).is_some_and(|(_, hit, _)|
+            matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Color, PanelPart::ColorWheelStage { .. })))))
+        .expect("uncovered stage corner outside the wheel disk");
+    let layer = session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+    let row = host.target_rect(TargetQuery::LayerRow(layer)).unwrap();
+    let row_points = [0.43, 0.57].map(|x| [row.x + x * row.width, row.y + row.height * 0.5]);
+    let mut ms = 100;
+    let mut chord = |session: &mut UiSession<DummyRenderer>, points: &[[f32; 2]]| {
+        for phase in [ContactPhase::Down, ContactPhase::Up] {
+            for (i, &point) in points.iter().enumerate() {
+                ms += 10;
+                for action in host.touch_event(i as u64 + 1, phase, point, vp, ms * 1_000_000).into_ui_actions() {
+                    session.dispatch(action).unwrap();
+                }
+            }
+        }
+        ms += 900;
+    };
+    chord(&mut session, &color_points[..2]);
+    assert_eq!(session.state().colors.foreground, original, "two fingers undo the wheel edit");
+    chord(&mut session, &color_points);
+    assert_eq!(session.state().colors.foreground, white, "three fingers redo the wheel edit");
+    chord(&mut session, &[color_points[0], stage_corner]);
+    assert_eq!(session.state().colors.foreground, white, "a stage corner cannot join a wheel tap or commit the first pick");
+    chord(&mut session, &[color_points[0], row_points[0]]);
+    assert_eq!(session.state().colors.foreground, white);
+    assert_eq!(session.state().layer_tools.opacity_popup, None);
+    chord(&mut session, &row_points);
+    assert_eq!(session.state().layer_tools.opacity_popup, Some(layer));
+    assert_eq!(session.state().layers.len(), layers, "panel chords do not change drawing history");
+}
+
+impl A11yHarness {
+    fn touch_sync(&mut self, id: u64, phase: ContactPhase, point: [f32; 2]) {
+        let out = self.touch(id, phase, point);
+        if out.ui_actions().next().is_some() { self.sync(out.into_ui_actions()); }
+    }
+
+    fn layer_point(&self, id: u64, fraction: f32) -> [f32; 2] {
+        let row = self.host.target_rect(TargetQuery::LayerRow(id)).unwrap();
+        [row.x + fraction * row.width, row.y + row.height * 0.5]
+    }
+}
+
+#[test]
+fn mounted_touch_chords_merge_the_down_rows_after_both_fingers_move_off_them() {
+    use ContactPhase::{Down, Move, Up};
+    let mut h = A11yHarness::windows();
+    h.sync([UiAction::Invoke { command: CommandId::AddLayer }, UiAction::Invoke { command: CommandId::AddLayer }]);
+    let rows = &h.session.state().layers;
+    let count = rows.len();
+    let outer = [rows[0].id, rows[2].id];
+    let [first, last] = outer.map(|row| h.layer_point(row, 0.5));
+    h.touch_sync(1, Down, first);
+    h.touch_sync(2, Down, last);
+    let center = (first[1] + last[1]) * 0.5;
+    let nearer = [[first[0], center - 3.], [last[0], center + 3.]];
+    for (index, point) in nearer.into_iter().enumerate() { h.touch_sync(index as u64 + 1, Move, point); }
+    h.touch_sync(1, Up, nearer[0]);
+    assert_eq!(h.session.state().layers.len(), count);
+    h.touch_sync(2, Up, nearer[1]);
+    assert_eq!(h.session.state().layers.len(), count - 2, "the pinch merges the full original range");
+    assert!(h.session.state().layer_tools.opacity_popup.is_none());
+}
+
+#[test]
+fn mounted_touch_chords_hold_loads_saved_contents_once_without_tapping_on_release() {
+    use ContactPhase::{Down, Up};
+    let mut h = A11yHarness::windows();
+    h.sync([CommandId::SelectAll, CommandId::SaveSelectionLayer, CommandId::ReturnToArtwork, CommandId::Deselect]
+        .map(|command| UiAction::Invoke { command }));
+    h.sync([UiAction::Layer { action: LayerAction::CancelRename }]);
+    let row = h.session.state().layers.iter().find(|row| row.selection_layer).unwrap().id;
+    assert!(!h.session.state().layer_tools.has_selection);
+    let points = [0.48, 0.59].map(|x| h.layer_point(row, x));
+    h.touch_sync(1, Down, points[0]);
+    h.touch_sync(2, Down, points[1]);
+    let due = h.host.next_timer_ns().expect("two held contacts must arm the timer");
+    let out = h.host.tick_timers(due);
+    assert!(out.ui_actions().any(|a| matches!(a, UiAction::LayerGesture { gesture: layer_ui::LayerGesture::Contents(id), .. } if *id == row)));
+    h.time_ns = due;
+    h.sync(out.into_ui_actions());
+    assert!(h.session.state().layer_tools.has_selection);
+    h.sync([UiAction::Invoke { command: CommandId::Deselect }]);
+    for (index, point) in points.into_iter().enumerate() { h.touch_sync(index as u64 + 1, Up, point); }
+    assert!(!h.session.state().layer_tools.has_selection);
+    assert!(h.session.state().layer_tools.opacity_popup.is_none());
+}
+
+#[test]
+fn mounted_touch_chords_on_nested_visibility_and_title_keep_the_single_tap_on_the_button() {
+    use ContactPhase::{Down, Up};
+    let mut h = A11yHarness::windows();
+    let id = h.session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+    let row = h.layer_point(id, 0.55);
+    let eye = rect_center(non_empty_bounds(h.tree().req(&format!("layer-{id}-visibility")).1));
+    let visible = |h: &A11yHarness| h.session.state().layers.iter().find(|l| l.id == id).unwrap().visible;
+    assert!(visible(&h));
+    h.touch_sync(1, Down, eye);
+    h.touch_sync(2, Down, row);
+    h.touch_sync(1, Up, eye);
+    h.touch_sync(2, Up, row);
+    assert!(visible(&h), "the first contact must relinquish the visibility button");
+    assert_eq!(h.session.state().layer_tools.opacity_popup, Some(id));
+    h.sync([UiAction::Layer { action: LayerAction::CloseOpacity { generation: None } }]);
+    h.time_ns += 1_000_000_000;
+    h.touch_sync(3, Down, eye);
+    h.touch_sync(3, Up, eye);
+    assert!(!visible(&h), "a single physical tap still operates the nested button");
+}
+
+#[test]
+fn mounted_touch_chords_already_accepted_by_a_row_cannot_open_opacity_in_the_next_drawing() {
+    use ContactPhase::{Down, Up};
+    let mut h = A11yHarness::windows();
+    let id = h.session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+    let [first, last] = [0.44, 0.59].map(|x| h.layer_point(id, x));
+    h.touch_sync(1, Down, first);
+    h.touch_sync(2, Down, last);
+    h.touch_sync(1, Up, first);
+    let accepted = h.touch(2, Up, last);
+    assert!(accepted.ui_actions().any(|a| matches!(a, UiAction::LayerGesture { gesture: layer_ui::LayerGesture::Opacity(row), .. } if *row == id)));
+    let mut next = test_session_for(Platform::Windows);
+    next.inherit_window_state(&h.session).unwrap();
+    assert!(next.state().layers.iter().any(|l| l.id == id), "the same row ID is live in the replacement drawing");
+    assert_ne!(next.state().document_file.epoch, h.session.state().document_file.epoch);
+    for action in accepted.into_ui_actions() { next.dispatch(action).unwrap(); }
+    assert!(next.state().layer_tools.opacity_popup.is_none());
+}
+
+#[test]
+fn mounted_touch_chords_cannot_undo_color_in_a_replacement_paint_slot() {
+    use layer_ui::{ColorAction, ColorSlot};
+    use ContactPhase::{Down, Up};
+    for change_before_release in [false, true] {
+        let mut h = A11yHarness::windows();
+        let color = |action| UiAction::Color { action };
+        h.sync([color(ColorAction::QuickColor { white: true })]);
+        let wheel = h.host.target_rect(TargetQuery::ColorWheel).unwrap();
+        let [first, last] = [0.42, 0.57].map(|x| [wheel.x + wheel.width * x, wheel.y + wheel.height * 0.48]);
+        h.touch_sync(1, Down, first);
+        h.touch_sync(2, Down, last);
+        h.touch_sync(1, Up, first);
+        let switch = color(ColorAction::Select { slot: ColorSlot::Background });
+        if change_before_release { h.sync([switch.clone()]); }
+        let accepted = h.touch(2, Up, last);
+        if change_before_release {
+            assert!(!accepted.ui_actions().any(|a| matches!(a, UiAction::ColorEdit { .. })));
+        } else {
+            assert!(accepted.ui_actions().any(|a| matches!(a, UiAction::ColorEdit { action: ColorAction::Undo, .. })));
+            h.sync([switch]);
+        }
+        h.sync([color(ColorAction::QuickColor { white: false })]);
+        let active = h.session.state().colors.clone();
+        h.sync(accepted.into_ui_actions());
+        assert_eq!(h.session.state().colors, active, "an old touch must leave the replacement slot's history alone");
+        h.sync([color(ColorAction::Undo)]);
+        assert_ne!(h.session.state().colors.background, active.background, "the replacement slot had its own undoable edit");
     }
 }
 
@@ -3799,7 +4038,9 @@ fn layer_row_undecided_drag_updates_scroll_and_swipe_geometry() {
 
     let _ = host.touch_event(1, ContactPhase::Move, [start[0], start[1] - 24.0], viewport, 2_000_000);
     assert!(host.scroll_offset(crate::panel_ctx::scroll_keys::LAYERS) > 0.0);
-    let _ = host.touch_event(1, ContactPhase::Up, [start[0], start[1] - 24.0], viewport, 3_000_000);
+    let up = host.touch_event(1, ContactPhase::Up, [start[0], start[1] - 24.0], viewport, 3_000_000);
+    assert!(up.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(Effect::StartFling(fling))
+        if fling.velocity_y > 0.)));
     assert!(!host.has_active_drag());
 
     let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
@@ -7605,6 +7846,15 @@ fn opacity_slider_drag_shares_unchanged_mount_parts_and_skips_a11y_bindings_when
     assert_eq!(host.a11y_bindings_len(&layers_key), 0);
     assert!(with_at.a11y_len(receipt.mount) > 0, "rebuild must not mutate retained earlier declarations");
     assert!(with_at.panel(receipt).is_some());
+    host.dispatch_pointer_for_scene(pointer(ctk::PointerPhase::Up, p0, 32_000_000), 2, None);
+    let touch = |phase, pos, ns| ctk::PointerEvent::touch(17, phase, pos, viewport, ns);
+    let down = host.dispatch_pointer_for_scene(touch(ctk::PointerPhase::Down, p0, 40_000_000), 2, None);
+    assert!(down.consumed && down.ui_actions().next().is_none());
+    let drag = host.dispatch_pointer_for_scene(touch(ctk::PointerPhase::Move, p1, 48_000_000), 2, None);
+    assert!(drag.ui_actions().any(|a| matches!(a, UiAction::Effect { action: layer_ui::EffectAction::Gesture { action, .. } }
+        if matches!(action.as_ref(), layer_ui::EffectAction::LayerOpacity { .. }))));
+    host.dispatch_pointer_for_scene(touch(ctk::PointerPhase::Up, p1, 52_000_000), 2, None);
+    assert!(!host.has_pointer_capture());
 }
 
 #[test]
@@ -8725,6 +8975,52 @@ fn p6_proof_pending_print_and_external_off_follow_shared_mode() {
     host.update_snapshot(snap_from(&mut session, Some(&next), 3), 1_000_000);
     let (_, inv) = host.build_scene_with_inventory(vp, 1.0, Some(true), 1_000_000);
     assert!(!inv.panels["Proof"].elements.iter().any(|e| e.text.as_deref() == Some(copy.profile.as_ref()) || e.text.as_deref() == Some(copy.sdr_unavailable.as_ref())));
+}
+
+#[test]
+fn layer_opacity_popover_binds_only_the_current_mount_layer_and_owner_receipt() {
+    let vp = [1440., 900.];
+    let (mut session, mut host, _) = drawing_panel_fixture(WorkspacePreset::Illustrator);
+    let mut snap = (*apply_host_measurements(&mut session, vp, 1., 1)).clone();
+    let layer = snap.document.layer_tools.editing_layer.as_ref().unwrap().id;
+    let mount = host.latest_layout().hits.iter().find_map(|(_, hit)|
+        matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Layers, PanelPart::LayerRow { id, .. })) if id == layer).then_some(hit.mount)).unwrap();
+    let publish = |host: &mut WorkspaceHost, snap: &mut UiSnapshot, surface, time| {
+        let doc = Arc::make_mut(&mut snap.document);
+        doc.layer_tools.opacity_popup = Some(layer);
+        doc.layer_tools.opacity_surface = surface;
+        doc.layer_tools.opacity_generation = time;
+        host.update_snapshot(Arc::new(snap.clone()), time);
+        host.build_scene(vp, 1., Some(false), time).scene.hit_regions.1
+    };
+    assert!(publish(&mut host, &mut snap, 0, 1).is_none());
+    assert!(!host.dismiss_panel_transient(None).consumed);
+    let receipt = publish(&mut host, &mut snap, ctk::hash_key(mount), 2).expect("matching mounted layer opens its opacity number");
+    let tree = host.build_accessibility_tree();
+    let in_popup = |name| tree.nodes.iter().filter(move |(_, node)| node.author_id() == Some(name)
+        && node.bounds().is_some_and(|r| receipt.bounds.contains([((r.x0+r.x1)*0.5) as f32, ((r.y0+r.y1)*0.5) as f32])));
+    assert_eq!(in_popup("layer-opacity").count(), 1);
+    let slider = in_popup("layer-opacity-slider").next().unwrap().0;
+    let mut parts = 0;
+    for (rect, hit) in host.latest_layout().hits.iter().filter(|(_, hit)| hit.mount == mount) {
+        if matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::Slider { id: crate::SliderId::LayerOpacity(id), .. }
+            | PanelPart::NumericReadout { id: crate::SliderId::LayerOpacity(id), .. })) if id == layer) {
+            assert!(receipt.bounds.contains([rect.x+rect.width*0.5, rect.y+rect.height*0.5]));
+            parts += 1;
+        }
+    }
+    assert_eq!(parts, 2, "one live slider and one live readout on this mount");
+    let value = a11y_action(&mut host, accesskit::Action::SetValue, slider, Some(accesskit::ActionData::NumericValue(0.37)), 3);
+    assert!(value.ui_actions().any(|a| matches!(a, UiAction::SetLayerOpacity { id: Some(id), opacity } if *id == layer && (*opacity-0.37).abs()<0.001)));
+    let next = publish(&mut host, &mut snap, ctk::hash_key(mount), 4).unwrap();
+    assert_ne!(receipt.generation, next.generation);
+    assert!(!host.dismiss_panel_transient(Some(receipt.generation)).consumed);
+    assert!(host.dismiss_panel_transient(Some(next.generation)).ui_actions().any(|a|
+        matches!(a, UiAction::Layer { action: LayerAction::CloseOpacity { generation: Some(4) } })));
+    let escape = KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() };
+    let closed = host.key_event(&escape, 5);
+    assert!(closed.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::CloseOpacity { generation: Some(4) } })));
+    assert_eq!(host.focused_a11y_node(), Some(crate::a11y::layer_row_node_id(mount, snap.document.document_file.epoch, layer)));
 }
 
 #[test]

@@ -5,6 +5,7 @@ final class CanvasView: UIView {}
 
 private final class SuppliedTouch: UITouch {
     let target: UIView
+    override var timestamp: TimeInterval { 1.75 }
     var point: CGPoint
     init(_ target: UIView, at point: CGPoint) { self.target = target; self.point = point; super.init() }
     override var view: UIView? { target }
@@ -65,6 +66,20 @@ private final class SuppliedTouch: UITouch {
             guard tracked.remove(touch) != nil else { return }
             if cancelled { recognizer.touchesCancelled([touch], with: UIEvent()) } else { recognizer.touchesEnded([touch], with: UIEvent()) }
         }
+        let color = ColorTouchSurface()
+        var packets: [[String: Any]] = []
+        color.send = { packets.append($0) }
+        guard let wheel = PanelTouchRecognizer.attach(nil, to: chrome, surface: color, retire: {}),
+              let arc = PanelTouchRecognizer.attach(nil, to: root, surface: color, retire: {}) else { throw Failure(description: "Missing panel capture") }
+        let first = SuppliedTouch(chrome, at: CGPoint(x: 5, y: 7)), second = SuppliedTouch(chrome, at: CGPoint(x: 12, y: 8))
+        wheel.touchesBegan([first], with: UIEvent()); arc.touchesBegan([second], with: UIEvent())
+        wheel.touchesEnded([first], with: UIEvent())
+        try require(arc.canPrevent(wheel), "A staggered lift keeps the second contact captured")
+        _ = PanelTouchRecognizer.attach(arc, to: root, surface: nil, retire: {})
+        let at = second.location(in: nil), scale = root.window?.screen.scale ?? 1
+        try require(packets.map { $0["phase"] as? String } == ["down", "down", "up", "cancel"]
+            && packets.last?["position"] as? [Double] == [Double(at.x * scale), Double(at.y * scale)]
+            && packets.last?["time_ns"] as? UInt64 == 1_750_000_000, "Detaching must retire the original touch at its native sample")
         let pen = SuppliedTouch(canvas, at: CGPoint(x: 100, y: 100))
         try require(!admitted(pen), "The window chrome observer refuses a canvas contact at admission")
         begin(pen); end(pen)

@@ -209,7 +209,7 @@ mod imp {
         pub(super) tween: RefCell<Option<super::Tween>>,
         pub(super) ticking: Cell<bool>,
         pub(super) fingers: RefCell<Vec<(usize, [f32; 2])>>,
-        pub(super) color_touches: crate::color_touch::ColorTouches,
+        pub(super) color_touches: crate::panel_touch::PanelTouches,
         pub(super) pair: Cell<Option<super::Pair>>,
         pub(super) press: RefCell<Option<super::Press>>,
     }
@@ -1487,7 +1487,7 @@ impl Bubble {
             let color = bubble.imp().view.borrow().as_ref().filter(|v| v.kind == BubbleKind::Color)
                 .map(|v| point.is_some_and(|at| v.hit(bubble.local(at)).is_some()));
             if let Some(inside) = color {
-                bubble.imp().color_touches.forward(&w, bubble.upcast_ref(), event, point, inside);
+                bubble.imp().color_touches.forward(&w, bubble.upcast_ref(), event, point, || inside.then_some(crate::panel_touch::Surface::Color));
             }
             let Some(at) = point else { return glib::Propagation::Proceed };
             bubble.mark_parts(event, at);

@@ -11,7 +11,7 @@ use ctk::{
 use ctk_scene::{CursorIcon, EffectId, GlassMode, Radii, Rect, TransformId};
 use layer_ui::{
     Axis, Bounds, CollapsedColumnPlacement, CommandId, ContactPhase, CustomizationAction, DockItem,
-    DividerDrag, DockLayout, LayoutResolveInput, DrawerDismissal, EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeTarget, GroupPlacement, MessageId, Panel, PointerKind,
+    DividerDrag, DockLayout, LayoutResolveInput, DrawerDismissal, EdgeContact, EdgeGrabProgress, EdgeMotion, EdgeTarget, GroupPlacement, MessageId, Panel, PointerKind,
     ResizeEdge, ResolvedLayout, TabHit, UiAction, UiSnapshot, WorkspaceDragPresentation,
 };
 use layer_ui_kit::components::surface::{
@@ -114,16 +114,15 @@ impl WorkspaceDrag {
             .then(|| Box::new((**original).clone()));
         Self { contact, original, preview }
     }
-    fn action(&self, phase: ContactPhase, ev: &PointerEvent, tabs: &DockTabSnapshot) -> AppIntent {
+    fn action(&self, phase: ContactPhase, position: [f32;2], viewport: [f32;2], tabs: &DockTabSnapshot) -> UiAction {
         use UiAction as U;
-        let (position, viewport) = (ev.pos, ev.viewport);
         use WorkspaceDragKind as D;
-        AppIntent::from(match self.contact {
+        match self.contact {
             D::Divider { id, .. } => U::DragDivider { id, phase, position, viewport },
             D::WorkspaceItem { item, .. } => U::DragWorkspace { item, phase, position, viewport, tabs: tabs.hits() },
             D::FloatingResize { group, edge, .. } => U::ResizeFloating { group, edge, phase, position, viewport },
             D::Cancelled => unreachable!("cancelled gesture has already emitted its terminal action"),
-        })
+        }
     }
     fn update_layout(&mut self, pos: [f32; 2], delta: [f32; 2], viewport: [f32; 2], resolver: &LayoutResolveInput<'_>) {
         let Some(layout) = self.preview.as_mut() else { return; };
@@ -146,14 +145,11 @@ impl WorkspaceDrag {
 enum WorkspaceClickTarget { Divider(u32), Group(u32), CollapsedColumn(u32) }
 
 #[derive(Clone, Debug)]
-struct RailContact {
-    group: u32, panel: Panel, origin: [f32; 2], pressed_ns: u64,
-    original: Arc<LayoutResolveInput<'static>>, edge: Option<EdgeGrab>, moved: bool,
-}
+struct EdgeDrag { target: EdgeTarget, anchor: [f32;2], motion: Option<EdgeMotion> }
 
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceController {
-    rail_contact: Option<RailContact>,
+    edge_drag: Option<EdgeDrag>,
     drag: Option<OptimisticDrag<WorkspaceDrag>>,
     last_click: DoubleClickTracker<WorkspaceClickTarget>,
     canvas_view_info_pressed: bool,
@@ -163,7 +159,17 @@ pub struct WorkspaceController {
 }
 impl WorkspaceController {
     pub fn new() -> Self { Self::default() }
-    pub(crate) fn has_size_transition(&self) -> bool { self.size_transitions.is_active() }
+    pub(crate) fn has_size_transition(&self) -> bool {
+        self.size_transitions.is_active() || self.edge_drag.as_ref().and_then(|e| e.motion.as_ref()).is_some_and(EdgeMotion::moving)
+    }
+    pub(crate) fn advance_edge(&mut self, now_ns: u64, viewport: [f32;2], resolver: &LayoutResolveInput<'_>, tabs: &DockTabSnapshot) -> Option<UiAction> {
+        let motion = self.edge_drag.as_mut()?.motion.as_mut().filter(|m| m.moving())?;
+        let point = motion.sample(now_ns);
+        let drag = self.drag.as_mut().filter(|d| !d.is_released() && d.current != point)?;
+        let delta = drag.move_to(point);
+        drag.kind.update_layout(point, delta, viewport, resolver);
+        Some(drag.kind.action(ContactPhase::Move, point, viewport, tabs))
+    }
     pub(crate) fn animating_surfaces(&self) -> impl Iterator<Item = GlassSurfaceId> + '_ {
         self.size_transitions.active().filter_map(|key| match key {
             DockMotionId::Group(id) => Some(GlassSurfaceId::Group(id)),
@@ -228,6 +234,66 @@ impl WorkspaceController {
             .map(|g| g.id)
     }
 
+    pub(crate) fn directional_claim(ctx: &crate::host::CapyEventCtx<'_>, leaf: &ctk::RoutedHit<LocalHit, ComponentKey>,
+        rect: Rect, ev: &PointerEvent) -> Option<ctk::DirectionalClaim<crate::scene::CapyComponent>> {
+        use ctk::ClaimProgress as P;
+        use WorkspacePart as W;
+        let layout = ctx.layout();
+        let resolved = layout.resolved.as_ref()?;
+        let snapshot = layout.snapshot.as_ref()?;
+        let origin = ev.pos;
+        let kind = match ev.source {
+            ctk::PointerSource::Touch { .. } => PointerKind::Touch,
+            ctk::PointerSource::Pen { .. } => PointerKind::Pen,
+            ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary } => PointerKind::Mouse,
+            _ => return None,
+        };
+        if !ctx.state().layout.parts.contains(leaf.target) || !ctx.state().snapshot.as_ref().is_some_and(|s| s.layout.workspace_id == snapshot.layout.workspace_id) { return None; }
+        let ws = layout.parts.workspace(leaf.target);
+        if !ev.source.is_touch() && !matches!(ws, Some(W::CollapsedColumnIcon { .. })) { return None; }
+        let contact = match ws {
+            Some(W::GroupBody { .. } | W::CollapsedColumnBody { .. } | W::CollapsedColumnIcon { .. }) => EdgeContact::Free,
+            Some(W::PanelTab { .. } | W::TabStripDrag { .. }) => EdgeContact::Pickup,
+            None => layout.parts.with_panel(leaf.target, |_, part| match part {
+                crate::panels::PanelPart::ScrollArea { .. } => Some(EdgeContact::Free),
+                crate::panels::PanelPart::LayerRow { geometry, .. } if !geometry.at_body(rect).grip.is_some_and(|r| r.contains(origin)) => Some(EdgeContact::Pickup),
+                _ => None,
+            })??,
+            _ => return None,
+        };
+        let owner = match leaf.owner {
+            ComponentKey::Panel(crate::hit::PanelSlot::Group(id), _) => ComponentKey::Group(id),
+            ComponentKey::Panel(crate::hit::PanelSlot::Drawer(id), _) => ComponentKey::Drawer(id),
+            other => other,
+        };
+        let inward = if let Some(W::CollapsedColumnIcon { column, .. }) = ws && snapshot.layout.workspace.layout.column_stack(column).drawers {
+            Some((resolved.work_area.x + resolved.work_area.width * 0.5 - origin[0]).signum())
+        } else { None };
+        let rail = matches!(ws, Some(W::CollapsedColumnIcon { .. }));
+        let pressed = leaf.target;
+        let revision = snapshot.edge_workspace_revision;
+        let mut edge = resolved.edge_grab_at(origin, kind, contact);
+        if edge.is_none() && inward.is_none() { return None; }
+        Some(ctk::DirectionalClaim { owner, track: Box::new(move |ctx, ev, axis| {
+            if !ctx.state().snapshot.as_ref().is_some_and(|s| s.edge_workspace_revision == revision) { return P::Cancelled; }
+            let dx = ev.pos[0] - origin[0];
+            if axis == ctk::GestureAxis::Horizontal && inward == Some(dx.signum()) {
+                return if ctx.state().layout.hits.iter().any(|(r, h)| *h == pressed && *r == rect) { P::Accepted } else { P::Cancelled };
+            }
+            let Some(grab) = edge.as_mut() else { return P::Declined };
+            match grab.track(ev.pos) {
+                EdgeGrabProgress::Pending => P::Pending,
+                EdgeGrabProgress::Abandoned => P::Declined,
+                EdgeGrabProgress::Claimed(target) => {
+                    let current = ctx.state().layout.resolved.as_ref().and_then(|r| r.edge_grab_at(origin, kind, contact));
+                    if !current.is_some_and(|live| live.source_revision(revision) == grab.source_revision(revision)) { return P::Cancelled; }
+                    ctx.state_mut().workspace.edge_drag = Some(EdgeDrag { target, anchor: grab.anchor(ev.pos),
+                        motion: (!rail).then(|| EdgeMotion::new(*grab, ev.pos, ev.now_ns)) });
+                    P::Accepted
+                }
+            }
+        }) })
+    }
     pub(crate) fn handle_pointer_in(
         state: &mut HostState, layout: &crate::host::LayoutTree, ev: &PointerEvent, hit: Option<LocalHit>,
     ) -> Update<AppIntent> {
@@ -247,21 +313,11 @@ impl WorkspaceController {
                 None => snapshot.layout_input.clone(),
             })
         };
-        let start_drag = |st: &mut HostState, contact: D, original, down: &PointerEvent| {
+        let start_drag = |st: &mut HostState, contact: D, original, origin| {
             let kind = WorkspaceDrag::new(contact, original);
-            let intent = kind.action(C::Down, down, &layout.tabs);
-            st.workspace.drag = Some(OptimisticDrag::start(kind, down.pos));
+            let intent = AppIntent::from(kind.action(C::Down, origin, vp, &layout.tabs));
+            st.workspace.drag = Some(OptimisticDrag::start(kind, origin));
             intent
-        };
-        let promote_rail_drag = |st: &mut HostState, kind: D, original, anchor, cursor| {
-            let down = PointerEvent::from_source(ev.source, PointerPhase::Down, anchor, vp, ev.now_ns);
-            let begin = start_drag(st, kind, original, &down);
-            let drag = st.workspace.drag.as_mut().expect("started rail drag");
-            let delta = drag.move_to(ev.pos);
-            if let Some(snap) = st.snapshot.as_ref() { drag.kind.update_layout(ev.pos, delta, vp, &snap.layout_input); }
-            let mv = drag.kind.action(C::Move, ev, &layout.tabs);
-            st.shell.set_capture_cursor(Some(cursor));
-            Update::intent(begin).with_intent(mv).with_rebuild()
         };
         let start_group_drag = |st: &mut HostState, group: u32, item: DockItem| {
             let tabs = layout.tabs.clone();
@@ -279,22 +335,31 @@ impl WorkspaceController {
             let kind = D::WorkspaceItem {
                 item, group_id: Some(group), move_group, pending_tab, origin_bounds, started_seq: st.shell.next_action_seq(),
             };
-            Some(start_drag(st, kind, original, ev))
+            Some(start_drag(st, kind, original, ev.pos))
         };
+        let pos = state.workspace.edge_drag.as_mut().map_or(ev.pos, |edge| match ev.phase {
+            PointerPhase::Down => edge.anchor,
+            PointerPhase::Move if let Some(motion) = &mut edge.motion => { motion.point = ev.pos; motion.sample(ev.now_ns) }
+            _ => ev.pos,
+        });
+        let target = state.workspace.edge_drag.as_ref().map(|e| match e.target {
+            EdgeTarget::Divider { id, axis } => P::Divider { id, axis, band: false },
+            EdgeTarget::Floating { group, edge } => P::FloatingResize { group, edge },
+        }).or_else(|| hit.and_then(|h| layout.parts.workspace(h)));
         match ev.phase {
-            PointerPhase::Down => match hit.and_then(|h| layout.parts.workspace(h)) {
+            PointerPhase::Down => match target {
                 Some(P::Divider { id, .. }) => {
                     let resettable = layout.resolved.as_ref().is_some_and(|r| r.dividers.iter().any(|d| d.id == id && d.owner_side.is_some() && d.axis == Axis::Horizontal));
-                    if resettable && state.workspace.last_click.record(CT::Divider(id), ev.pos, ev.now_ns) {
+                    if state.workspace.edge_drag.is_none() && resettable && state.workspace.last_click.record(CT::Divider(id), ev.pos, ev.now_ns) {
                         return ui(UiAction::ResetColumnWidth { id, viewport: vp });
                     }
                     let Some(original) = presented_resolver() else { return Update::consumed() };
-                    let Ok(drag) = original.begin_divider_drag(id, ev.pos, vp) else { return Update::consumed() };
+                    let Ok(drag) = original.begin_divider_drag(id, pos, vp) else { return Update::consumed() };
                     if let Some(res) = layout.resolved.as_ref() {
                         for g in &res.groups { state.shell.glass.mark_moving(GlassSurfaceId::Group(g.id)); }
                     }
                     let kind = D::Divider { id, drag };
-                    Update::intent(start_drag(state, kind, original, ev)).with_capture()
+                    Update::intent(start_drag(state, kind, original, pos)).with_capture()
                 }
                 Some(P::GroupGrip { group, .. } | P::TabStripDrag { group }) => {
                     if state.workspace.last_click.record(CT::Group(group), ev.pos, ev.now_ns) {
@@ -316,7 +381,7 @@ impl WorkspaceController {
                     state.glass.mark_moving(GlassSurfaceId::Group(group));
                     let Some(original) = presented_resolver() else { return Update::consumed() };
                     let kind = D::FloatingResize { group, edge, start_bounds };
-                    Update::intent(start_drag(state, kind, original, ev)).with_capture()
+                    Update::intent(start_drag(state, kind, original, pos)).with_capture()
                 }
                 Some(part @ (P::CollapsedColumnGrip { column, .. } | P::CollapsedColumnBody { column, .. })) => {
                     let column_placement = || layout.resolved.as_ref()
@@ -336,60 +401,33 @@ impl WorkspaceController {
                         item: DockItem::Column { column }, group_id: None, move_group: true,
                         pending_tab: None, origin_bounds, started_seq: state.shell.next_action_seq(),
                     };
-                    Update::intent(start_drag(state, kind, original, ev)).with_capture()
+                    Update::intent(start_drag(state, kind, original, pos)).with_capture()
                 }
-                Some(P::CollapsedColumnIcon { group, panel, .. }) => {
-                    let Some(original) = presented_resolver() else { return Update::consumed() };
-                    let edge = layout.resolved.as_ref().filter(|_| !ev.source.is_touch()).and_then(|r| {
-                        let kind = if ev.source.is_pen() { PointerKind::Pen } else { PointerKind::Mouse };
-                        r.edge_grab_at(ev.pos, kind, EdgeContact::Free)
-                    });
-                    state.workspace.rail_contact = Some(RailContact { group, panel, origin: ev.pos, pressed_ns: ev.now_ns, original, edge, moved: false });
-                    Update::consumed().with_capture()
+                Some(P::CollapsedColumnIcon { column, group, panel }) => {
+                    if matches!(ev.gesture, Some(ctk::GestureIntent::Drag(_))) && state.snapshot.as_ref()
+                        .and_then(|snap| crate::drawers::find_drawer(snap, crate::hit::DrawerId::Column {column, group}))
+                        .is_some_and(|drawer| drawer.columns.iter().flatten().any(|shown| *shown == panel) && drawer.tabs.as_ref().is_none_or(|t| t.active == panel))
+                    { return Update::consumed(); }
+                    if ev.gesture == Some(ctk::GestureIntent::Hold) {
+                        let Some(original) = presented_resolver() else { return Update::consumed() };
+                        let kind = D::WorkspaceItem { item: DockItem::Panel { panel }, group_id: Some(group), move_group: false,
+                            pending_tab: None, origin_bounds: Bounds::default(), started_seq: state.shell.next_action_seq() };
+                        return Update::intent(start_drag(state, kind, original, pos)).with_capture();
+                    }
+                    cust(CA::ToggleColumnDrawer { group, panel })
                 }
                 Some(P::CanvasViewInfo) => {
                     state.workspace.canvas_view_info_pressed = true;
                     Update::consumed().with_capture()
                 }
                 Some(P::DrawerBackdrop) => cust(CA::CloseExpanded),
+                Some(P::GroupBody { group, .. } | P::DrawerBody { id: crate::hit::DrawerId::Column { group, .. }, .. }) if matches!(ev.gesture, Some(ctk::GestureIntent::Drag(_))) => {
+                    start_group_drag(state, group, DockItem::Group { group }).map_or_else(Update::consumed, |intent| Update::intent(intent).with_capture())
+                }
                 Some(P::GroupBody { .. } | P::DrawerBody { .. }) => Update::consumed(),
                 None => Update::ignored(),
             },
             PointerPhase::Move | PointerPhase::Up => {
-                if let Some(mut rail) = state.workspace.rail_contact.take() {
-                    let travel = (ev.pos[0] - rail.origin[0]).hypot(ev.pos[1] - rail.origin[1]);
-                    if ev.phase == PointerPhase::Up {
-                        let same_icon = layout.hits.hit_test_owned(ev.pos).is_some_and(|(_, _, h, _)|
-                            matches!(layout.parts.workspace(*h), Some(P::CollapsedColumnIcon { group, panel, .. }) if group == rail.group && panel == rail.panel));
-                        return if !rail.moved && travel < ctk::LONG_PRESS_SLOP && same_icon
-                            && ev.now_ns.saturating_sub(rail.pressed_ns) < ctk::LONG_PRESS_NS {
-                            cust(CA::ToggleColumnDrawer { group: rail.group, panel: rail.panel }).with_release()
-                        } else { Update::consumed().with_release() };
-                    }
-                    let held = !rail.moved && ev.now_ns.saturating_sub(rail.pressed_ns) >= ctk::LONG_PRESS_NS;
-                    if held && travel >= POLICY_TAB_DRAG_THRESHOLD {
-                        let item = DockItem::Panel { panel: rail.panel };
-                        let kind = D::WorkspaceItem { item, group_id: Some(rail.group), move_group: false, pending_tab: None,
-                            origin_bounds: Bounds::default(), started_seq: state.shell.next_action_seq() };
-                        return promote_rail_drag(state, kind, rail.original, rail.origin, CursorIcon::Grabbing);
-                    }
-                    if !held && let Some(mut edge) = rail.edge {
-                        match edge.track(ev.pos) {
-                            EdgeGrabProgress::Claimed(EdgeTarget::Divider { id, axis }) => {
-                                let anchor = edge.anchor(ev.pos);
-                                let Ok(reducer) = rail.original.begin_divider_drag(id, anchor, vp) else { return Update::consumed().with_release() };
-                                let kind = D::Divider { id, drag: reducer };
-                                let cursor = if axis == Axis::Horizontal { CursorIcon::EwResize } else { CursorIcon::NsResize };
-                                return promote_rail_drag(state, kind, rail.original, anchor, cursor);
-                            }
-                            EdgeGrabProgress::Pending => rail.edge = Some(edge),
-                            _ => rail.edge = None,
-                        }
-                    }
-                    rail.moved |= travel >= ctk::LONG_PRESS_SLOP;
-                    state.workspace.rail_contact = Some(rail);
-                    return Update::consumed();
-                }
                 if state.workspace.canvas_view_info_pressed {
                     if ev.phase == PointerPhase::Move {
                         return Update::consumed();
@@ -400,14 +438,15 @@ impl WorkspaceController {
                     }
                     return Update::consumed().with_release();
                 }
+                if ev.phase == PointerPhase::Up { state.workspace.edge_drag = None; }
                 let Some(drag) = state.workspace.drag.as_mut().filter(|d| !d.is_released()) else {
                     return Update::ignored();
                 };
                 let up = ev.phase == PointerPhase::Up;
                 let (phase, delta) = if up {
-                    drag.release(ev.pos, state.shell.next_action_seq());
+                    drag.release(pos, state.shell.next_action_seq());
                     (C::Up, drag.delta())
-                } else { (C::Move, drag.move_to(ev.pos)) };
+                } else { (C::Move, drag.move_to(pos)) };
                 let mut update = Update::consumed();
                 if !up && drag.distance() >= POLICY_TAB_DRAG_THRESHOLD
                     && let D::WorkspaceItem { pending_tab, .. } = &mut drag.kind.contact
@@ -417,15 +456,15 @@ impl WorkspaceController {
                     }
                     state.shell.set_capture_cursor(Some(CursorIcon::Grabbing));
                 }
-                if let Some(snap) = state.snapshot.as_ref() { drag.kind.update_layout(ev.pos, delta, vp, &snap.layout_input); }
-                update.push_intent(drag.kind.action(phase, ev, &layout.tabs));
+                if let Some(snap) = state.snapshot.as_ref() { drag.kind.update_layout(pos, delta, vp, &snap.layout_input); }
+                update.push_intent(drag.kind.action(phase, pos, vp, &layout.tabs).into());
                 if up {
                     update = update.with_release();
                 }
                 update.with_rebuild()
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
-                if state.workspace.rail_contact.take().is_some() { return Update::consumed().with_release(); }
+                state.workspace.edge_drag = None;
                 if state.workspace.canvas_view_info_pressed {
                     state.workspace.canvas_view_info_pressed = false;
                     return Update::consumed().with_release();
@@ -436,12 +475,13 @@ impl WorkspaceController {
     }
 
     fn cancel_interaction(&mut self, event: &PointerEvent, tabs: &DockTabSnapshot, seq: u64) -> Update<AppIntent> {
+        self.edge_drag = None;
         self.canvas_view_info_pressed = false;
         let Some(drag) = self.drag.as_mut().filter(|d| !d.is_released()) else { return Update::ignored() };
-        let intent = drag.kind.action(ContactPhase::Cancel, event, tabs);
+        let intent = drag.kind.action(ContactPhase::Cancel, event.pos, event.viewport, tabs);
         drag.kind.cancel();
         drag.release(drag.origin, seq);
-        Update::intent(intent).with_release().with_rebuild()
+        Update::intent(intent.into()).with_release().with_rebuild()
     }
 }
 
@@ -618,10 +658,9 @@ impl SurfaceMount {
     }
     pub(crate) fn bind_body(&mut self, out: &mut CapyPaintCtx<'_>, rect: Rect, radii: Radii,
         part: Option<WorkspacePart>, node: PanelShellNode<'_>,
-    ) -> Option<LocalHit> {
+    ) -> Option<(LocalHit, ctk_scene::NodeId)> {
         let hit = part.map(|p| self.register(p));
-        bind_panel_shell(out, rect, radii, hit, self.key, Some(node));
-        hit
+        hit.zip(bind_panel_shell(out, rect, radii, hit, self.key, Some(node)))
     }
 }
 
@@ -693,10 +732,10 @@ impl MountedDockSurface {
         let cutout = f.bridges.group_cutout(gid);
         compose_surface(out, s, ComponentKey::Group(gid), PropertyTarget::Group(gid), effect, |out, surface| {
             let body = dock_panel_shell(out, theme, cls, (rect, radii), glass, g.tabs_visible, cutout);
-            surface.bind_body(out, rect, radii, interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }), PanelShellNode {
+            let body_hit = surface.bind_body(out, rect, radii, interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }), PanelShellNode {
                 parent: a11y::WORKSPACE_CONTAINER_NODE_ID, node: group_node_id, author: format!("workspace-group-{gid}"), label: active.localized_label(loc).as_ref(),
             });
-            out.with_clip(rect, radii, |out| out.with_interactive(interactive, |out| {
+            out.with_hit_parent(body_hit.map(|(_, region)| region), |out| out.with_clip(rect, radii, |out| out.with_interactive(interactive, |out| {
                 if g.tabs_visible {
                     let tab_drag = drag_pres.and_then(|d| d.tab.as_ref()).filter(|t| t.group == gid);
                     let grip = surface.grip(gid, active);
@@ -726,7 +765,7 @@ impl MountedDockSurface {
                     out.hit_cursor(grip, CursorIcon::Grab, surface.grip(gid, active));
                 }
                 out.stamp_owner(ComponentKey::Workspace);
-            }));
+            })));
             if interactive && g.floating {
                 let projected = (rect_to_bounds(rect) != g.bounds).then(|| ResizeEdge::handles(rect_to_bounds(rect)));
                 for handle in projected.as_deref().unwrap_or(&g.resize_handles) {
@@ -1123,6 +1162,96 @@ mod tests {
         assert!(!session.layout(vp).collapsed.iter().any(|c| c.id == column));
         let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, q, vp, 90_000_000);
         for action in up.into_ui_actions() { session.dispatch(action).unwrap(); }
+    }
+
+    #[test]
+    fn inward_touch_on_collapsed_icon_opens_its_drawer_while_the_contact_is_held() {
+        use ctk::{PointerEvent, PointerPhase as Phase};
+        let viewport = [1600., 1000.];
+        let mut session = make_session();
+        let panel = Panel::Layers;
+        let group = session.state().workspace.layout.panel_group(panel).unwrap();
+        let column = session.state().workspace.layout.column_for_group(group).unwrap();
+        for action in [CustomizationAction::SetColumnDrawers { column, drawers: true },
+            CustomizationAction::SetColumnCollapsed { group: column, collapsed: true }] {
+            session.dispatch(UiAction::Customize { action }).unwrap();
+        }
+        let mut host = WorkspaceHost::new();
+        let mut snapshot = snap(&mut session, None, 1);
+        let id = crate::hit::DrawerId::Column { column, group };
+        assert!(crate::drawers::find_drawer(&snapshot, id).is_none());
+        host.set_reduced_motion(true);
+        for sequence in 1..=2 {
+            host.update_snapshot(snapshot.clone(), sequence);
+            host.build_scene(viewport, 1.5, Some(true), sequence);
+            host.record_submitted_scene(sequence);
+            host.ack_scene_presented(sequence);
+            let rect = host.target_rect(TargetQuery::Collapsed(panel)).unwrap();
+            let from = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            let canvas = host.resolved_layout().unwrap().work_area;
+            let to = [from[0] + (canvas.x + canvas.width * 0.5 - from[0]).signum() * 32., from[1]];
+            let event = |phase, pos, t| PointerEvent::touch(13, phase, pos, viewport, sequence * 100_000_000 + t);
+            let down = host.dispatch_pointer_for_scene(event(Phase::Down, from, 1), sequence, None);
+            assert!(down.consumed && down.ui_actions().next().is_none());
+            let held = host.dispatch_pointer_for_scene(event(Phase::Move, to, 16_000_000), sequence, None);
+            let mut actions = held.into_ui_actions();
+            if sequence == 1 {
+                let open = actions.next().expect("inward swipe opens the drawer before release");
+                assert!(matches!(&open, UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group: g, panel: p } } if *g == group && *p == panel));
+                session.dispatch(open).unwrap();
+            }
+            assert!(actions.next().is_none());
+            let up = host.dispatch_pointer_for_scene(event(Phase::Up, to, 19_000_000), sequence, None);
+            assert!(up.ui_actions().next().is_none() && !host.has_pointer_capture());
+            snapshot = snap(&mut session, Some(&snapshot), sequence + 1);
+            assert!(crate::drawers::find_drawer(&snapshot, id).is_some_and(|d| d.columns.iter().flatten().any(|&p| p == panel)));
+        }
+    }
+
+    #[test]
+    fn held_touch_from_the_presented_tab_strip_moves_the_edge_then_reaches_quiet() {
+        use ctk::{PointerEvent, PointerPhase as Phase};
+        let viewport = [1600., 1000.];
+        let mut session = make_session();
+        adopt_preset(&mut session, WorkspacePreset::Illustrator, "builtin:workspace:illustrator");
+        let mut host = WorkspaceHost::new();
+        let snapshot = snap(&mut session, None, 1);
+        host.update_snapshot(snapshot, 1);
+        host.build_scene(viewport, 1.5, Some(true), 1);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+        let resolved = host.resolved_layout().unwrap();
+        let brushes = resolved.groups.iter().find(|g| g.panels.contains(&Panel::Brushes)).unwrap().bounds;
+        let gap = resolved.dividers.iter().find(|d| !d.band && d.axis == layer_ui::Axis::Vertical &&
+            (d.bounds.y - brushes.y - brushes.height).abs() < 0.5).unwrap();
+        let id = gap.id;
+        let start = [gap.bounds.x + gap.bounds.width * 0.5, gap.bounds.y + gap.bounds.height + 3.];
+        let held = [start[0], start[1] + 30.];
+        let contact = |phase, point, ns| PointerEvent::touch(19, phase, point, viewport, ns);
+        let down = host.dispatch_pointer_for_scene(contact(Phase::Down, start, 1), 1, None);
+        assert!(down.consumed && down.ui_actions().next().is_none());
+        let pending = host.dispatch_pointer_for_scene(contact(Phase::Move, [held[0], start[1]+9.], 10_000_000), 1, None);
+        assert!(pending.ui_actions().next().is_none());
+        let claim = host.dispatch_pointer_for_scene(contact(Phase::Move, held, 20_000_000), 1, None);
+        let anchor = claim.ui_actions().find_map(|action| match action {
+            UiAction::DragDivider { id: edge, phase: ContactPhase::Down, position, .. } if *edge == id => Some(position[1]),
+            _ => None,
+        }).expect("vertical drag claims the original tab strip's adjacent edge");
+        assert!(anchor < start[1]);
+        assert!(claim.ui_actions().all(|a| matches!(a, UiAction::DragDivider { .. })));
+        let positions = [95_000_000, 190_000_000, 220_000_000].map(|ns| {
+            let frame = host.build_scene(viewport, 1.5, Some(true), ns);
+            frame.actions.iter().find_map(|a| match a {
+                UiAction::DragDivider { id: edge, phase: ContactPhase::Move, position, .. } if *edge == id => Some(position[1]),
+                _ => None,
+            })
+        });
+        assert!(positions[0].is_some_and(|y| y > anchor && y < held[1]));
+        assert_eq!(positions[1], Some(held[1]));
+        assert_eq!(positions[2], None);
+        let up = host.dispatch_pointer_for_scene(contact(Phase::Up, held, 230_000_000), 1, None);
+        assert!(up.ui_actions().any(|a| matches!(a, UiAction::DragDivider { id: edge, phase: ContactPhase::Up, .. } if *edge == id)));
+        assert!(!host.has_pointer_capture());
     }
 
     #[test]

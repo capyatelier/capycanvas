@@ -95,8 +95,8 @@ struct ParameterInput: UIViewRepresentable {
         var nudge: ((String, UInt32, [Double]) -> Void)?
         var selected: UInt32 = 1
         var keyActive = false
-        private var touchInput: ColorTouchRecognizer?
-        var touchesClaimed: Bool { touchInput?.surface?.claimed == true }
+        private var touchInput: PanelTouchRecognizer?
+        var touchesClaimed: Bool { touchInput?.sharesClaim == true }
         override var canBecomeFirstResponder: Bool { true }
         var size: CGFloat { bounds.width }
         override init(frame: CGRect) { super.init(frame: frame); isOpaque = false; backgroundColor = .clear; addGestureRecognizer(contact) }
@@ -104,12 +104,7 @@ struct ParameterInput: UIViewRepresentable {
         func hit(_ p: CGPoint) -> UInt32 { enabled ? region.hit(p, in: bounds) : 0 }
         override func point(inside p: CGPoint, with event: UIEvent?) -> Bool { hit(p) != 0 }
         func attach(_ surface: ColorTouchSurface?) {
-            guard touchInput?.surface !== surface else { return }
-            if let touchInput { removeGestureRecognizer(touchInput); touchInput.surface?.remove(self); self.touchInput = nil }
-            guard let surface else { return }
-            let recognizer = ColorTouchRecognizer(surface: surface)
-            addGestureRecognizer(recognizer); touchInput = recognizer
-            surface.onClaim(self) { [weak self] in self?.cancel() }
+            touchInput = PanelTouchRecognizer.attach(touchInput, to: self, surface: surface) { [weak self] in self?.cancel() }
         }
         override func didMoveToWindow() { super.didMoveToWindow(); if window == nil { cancel() } }
         override func resignFirstResponder() -> Bool { cancel(); return super.resignFirstResponder() }

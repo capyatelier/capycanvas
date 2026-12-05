@@ -67,6 +67,7 @@ pub use asset_store::{AssetWriter,AssetStore,AssetResolver,AssetBinding,AssetRes
 pub use import_policy::{AssetWriteFuture,AssetWriteFn,FileDropRefusal, ImageImportBatch, PreparedImages, ImportIntent, ImportSource, ImportOutcome, ImportedDocument, photo_decode_limits, photo_name, read_import,read_import_backing,read_import_with_decoder};
 
 pub mod recovery;
+pub use session::layer_gestures::LayerGesture;
 pub use session::session_recovery;
 pub use session::session_destination::{DestinationExpectation,FingerprintWriter};
 pub use session_recovery::{SessionCapture,SessionRestore,SessionDocumentState,SessionStamp,SessionCamera,SessionManifest,SessionDrawing,SessionRestoreAttempt,SessionRecovery,RecoveryStep,RestoreChoice,RestoreCause,RestoreTicket,DestinationFingerprint,CHECKPOINT_INTERVAL_MS,MAX_SESSION_DRAWING_ID};
@@ -209,7 +210,7 @@ pub use interaction::{
 pub use layout::{
     Axis, Bounds, CollapsedColumn, CollapsedColumnPlacement, CollapsedGroup, OpenColumn,
     ColumnIcon, ColumnStack, Divider, DockBand, DockItem,
-    DividerDrag, DockLayout, DockNode, DockTarget, LayoutResolveInput, Edge, EdgeAlignment, CapturedEdge, EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeTarget, EDGE_GRAB_CATCH_UP_MS,
+    DividerDrag, DockLayout, DockNode, DockTarget, LayoutResolveInput, Edge, EdgeAlignment, EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeMotion, EdgeTarget, EDGE_GRAB_CATCH_UP_MS,
     EDGE_GRAB_DISTANCE, FloatingGroup, FloatingResizeHandle,
     FloatingToolbarLayout, GroupPlacement, PANEL_CONFIGURATION_WIDTH, PANEL_EXPANSION_MS, Panel,
     NoticePlacement, PanelExpansion, PanelMeasurement, PanelScrollMeasurement, ResizeEdge, ResolvedLayout,
@@ -1754,6 +1755,7 @@ pub enum UiAction {
     ColorSlotMenu { slot: ColorSlot, library: bool },
     LayerContextMenu { request: u64, target: LayerContextTarget },
     LayerDropPreview { probe: LayerDropProbe },
+    LayerGesture { document_epoch: u64, surface: u64, gesture: LayerGesture },
     PropertyColorMenu { target: PropertyColorTarget },
     PropertyColorValue { target: PropertyColorTarget, color: layer_core::color::RgbColor },
     GradientColorMenu { target: GradientColorTarget },
@@ -2135,6 +2137,7 @@ pub struct UiChange {
     pub regions: u32,
     pub canvas_wake: bool,
     pub presentation_wake: bool,
+    pub cancel_finger: Option<u64>,
 }
 impl UiChange {
     pub fn needs_present(&self) -> bool { self.canvas_wake || self.presentation_wake }
@@ -2142,7 +2145,8 @@ impl UiChange {
 impl Serialize for UiChange {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut change = serializer.serialize_struct("UiChange", 3)?;
+        let mut change = serializer.serialize_struct("UiChange", 3 + usize::from(self.cancel_finger.is_some()))?;
+        if let Some(id) = self.cancel_finger { change.serialize_field("cancel_finger", &id)?; }
         change.serialize_field("revision", &self.revision)?;
         change.serialize_field("regions", &self.regions)?;
         change.serialize_field("canvas_wake", &self.needs_present())?;
@@ -2157,7 +2161,7 @@ mod ui_change_tests {
         for (canvas_wake, presentation_wake, wake) in [
             (false, false, false), (true, false, true), (false, true, true), (true, true, true),
         ] {
-            let change = UiChange { revision: 7, regions: regions::SETTINGS, canvas_wake, presentation_wake };
+            let change = UiChange { revision: 7, regions: regions::SETTINGS, canvas_wake, presentation_wake, ..Default::default() };
             assert_eq!(change.needs_present(), wake);
             assert_eq!(serde_json::to_value(change).unwrap(), serde_json::json!({
                 "revision": 7, "regions": regions::SETTINGS, "canvas_wake": wake,

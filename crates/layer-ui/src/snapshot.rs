@@ -324,7 +324,7 @@ impl UiSnapshot {
     pub fn from_state(state: &UiState, change: UiChange, acked_action_seq: u64) -> Self {
         Self {
             revision: state.revision,
-            edge_workspace_revision: crate::CapturedEdge::workspace_revision(None, 0),
+            edge_workspace_revision: crate::EdgeGrab::workspace_revision(None, 0),
             change,
             acked_action_seq,
             workspace_ready: state.workspace_ready,

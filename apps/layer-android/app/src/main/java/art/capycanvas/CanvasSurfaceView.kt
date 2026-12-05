@@ -12,10 +12,8 @@ import android.view.MotionPredictor
 import android.view.PointerIcon
 import android.view.Surface
 import android.view.SurfaceHolder
-import android.view.ViewConfiguration
 import android.view.SurfaceView
 import androidx.core.util.size
-import org.json.JSONArray
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
@@ -36,7 +34,6 @@ class CanvasSurfaceView(context: Context, private val host: CanvasHost,
     private fun cancelContact(index: Int, time: Long) {
         val id = contacts.keyAt(index)
         val contact = contacts.valueAt(index)
-        if (pickerContact == id) cancelPickerHold()
         contacts.removeAt(index)
         val samples = host.pointerBuffer(9)
         samples.fill(0.0, 0, 9)
@@ -47,30 +44,6 @@ class CanvasSurfaceView(context: Context, private val host: CanvasHost,
     private fun cancelContacts(time: Long = SystemClock.uptimeMillis() * 1_000_000L) {
         while (contacts.size > 0) cancelContact(contacts.size - 1, time)
         predictor = null; predictionDevice = null
-    }
-    private var pickerHold: Runnable? = null
-    private var pickerContact = -1L
-    private var pickerX=0f
-    private var pickerY=0f
-    private fun cancelPickerHold() { pickerHold?.let(::removeCallbacks);pickerHold=null;pickerContact=-1L }
-    private fun pickerTouch(id: Long, phase: Int, x: Float, y: Float, directFinger: Boolean) {
-        if (phase == 1) {
-            cancelPickerHold()
-            if (!directFinger || contacts.size != 1) return
-            pickerContact = id; pickerX = x; pickerY = y
-            val metrics=resources.displayMetrics
-            val physical = metrics.ydpi.takeIf { it.isFinite() && it > 0f }?.let {
-                JSONArray(listOf(metrics.heightPixels / metrics.density, metrics.heightPixels * 25.4f / it))
-            }
-            val offset=(org.json.JSONTokener(Native.dialogUi(obj("kind" to "finger_loupe_offset", "display" to physical, "scale" to metrics.density).toString())).nextValue() as Number).toFloat()
-            pickerHold=Runnable {
-                pickerHold=null
-                host.input(obj("type" to "color_picker_hold","id" to id,"position" to JSONArray(listOf(pickerX,pickerY)),"offset" to offset))
-            }.also { postDelayed(it,ViewConfiguration.getLongPressTimeout().toLong()) }
-        } else if (pickerContact == id && (phase == 3 || phase == 4 ||
-            phase == 2 && kotlin.math.hypot(x - pickerX, y - pickerY) > ViewConfiguration.get(context).scaledTouchSlop)) {
-            cancelPickerHold()
-        }
     }
     private var attached = false
     private var predictor: MotionPredictor? = null
@@ -286,7 +259,6 @@ class CanvasSurfaceView(context: Context, private val host: CanvasHost,
                 2 -> contacts[id]?.let { it.x = x; it.y = y }
                 3, 4 -> contacts.remove(id)
             }
-            pickerTouch(id, phase, x.toFloat(), y.toFloat(), tool == 3 && !indirect)
         }
         val deviceFlags = pointerDeviceFlags(event, index, twist)
         host.pointer(id, tool, button, samples, used, predicted, deviceFlags)
@@ -308,7 +280,7 @@ internal fun pointerDeviceFlags(event: MotionEvent, index: Int, barrelTwist: Boo
     val pen = event.getToolType(index) == MotionEvent.TOOL_TYPE_STYLUS || event.getToolType(index) == MotionEvent.TOOL_TYPE_ERASER
     val indirect = event.isFromSource(InputDevice.SOURCE_MOUSE) || event.isFromSource(InputDevice.SOURCE_TOUCHPAD)
     return (if (event.getToolType(index) == MotionEvent.TOOL_TYPE_UNKNOWN && !indirect) 0x04 else 0) or
-        (if (pen && indirect) 0x40 else 0) or (if (barrelTwist) 0x80 else 0)
+        (if (indirect && (pen || event.getToolType(index) == MotionEvent.TOOL_TYPE_FINGER)) 0x40 else 0) or (if (barrelTwist) 0x80 else 0)
 }
 
 internal fun pointerContactId(event: MotionEvent, index: Int) =

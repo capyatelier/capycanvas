@@ -27,6 +27,7 @@ while read -r name source extra; do
 done <<'FIXTURES'
 json-lookup Shared/Bridge/JSON.swift
 reorder-contact Shared/Bridge/ReorderContact.swift
+color-touch-surface Shared/Bridge/ColorTouchSurface.swift
 estimated-input Shared/Bridge/EstimatedInput.swift
 pen-response-input Shared/Bridge/JSON.swift Shared/Bridge/StylusTilt.swift
 frame-trace Shared/Bridge/FrameTrace.swift

@@ -130,7 +130,7 @@ internal class LayerSwipe {
         }
     }
     val bounds = remember { mutableMapOf<Long, Rect>() }
-    val touchSurface = remember { layerTouchSurfaces.incrementAndGet() }
+    val touchSurface = remember { PanelTouchTarget.nextSurface() }
     var listOrigin by remember { mutableStateOf(Offset.Zero) }
     val thumbnails = remember { mutableStateMapOf<Long, LayerThumbnail>() }
     var dragGeneration by remember { mutableIntStateOf(0) }

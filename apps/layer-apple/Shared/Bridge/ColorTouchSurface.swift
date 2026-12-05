@@ -13,7 +13,10 @@ import Foundation
     func remove(_ owner: AnyObject) { retirements.removeValue(forKey: ObjectIdentifier(owner)) }
     func tracks(_ key: ObjectIdentifier) -> Bool { contacts[key] != nil }
     func contact(_ key: ObjectIdentifier, phase: String, position: CGPoint, timestamp: TimeInterval) {
-        if phase == "down" { nextID &+= 1; contacts[key] = nextID }
+        if phase == "down" {
+            guard contacts[key] == nil else { return }
+            nextID &+= 1; contacts[key] = nextID
+        }
         guard let id = contacts[key] else { return }
         if phase == "up" || phase == "cancel" { contacts.removeValue(forKey: key) }
         send(Self.input(surface: surface, id: id, phase: phase, position: position, timestamp: timestamp))

@@ -695,7 +695,7 @@ where
     let before = components.interaction_snapshot();
     let (upd, transition) = {
         let mut ctx = make_ctx(state);
-        components.tick_long_press(&mut ctx, now_ns)
+        components.tick_gesture(&mut ctx, now_ns)
     };
     let shell = state.as_mut();
     shell.apply_capture_transition(transition, None, &mut out);
@@ -805,7 +805,7 @@ where
     let (source, phase) = (event.source, event.phase);
     let (upd, transition) = {
         let mut ctx = make_ctx(state, scrolls);
-        components.route_pointer_with_hit_tracked(&mut ctx, event, hit)
+        components.route_mounted_pointer(&mut ctx, hits, scrolls, event, hit)
     };
     let shell = state.as_mut();
     let follow = matches!(shell.capture_cursor, Some(CaptureCursor::UnderPointer(owner)) if owner.matches_continuation(source));
@@ -868,7 +868,7 @@ pub fn dispatch_component_input<C, S, PK, PM, G>(
     state: &mut S,
     target_key: &C::Key,
     hit: Option<ComponentHit<C>>,
-    input: ComponentInput<'_>,
+    input: ComponentInput<'_, C::Target, C::Key>,
     scrolls: &[ScrollHitOffset],
     make_ctx: impl for<'a> FnOnce(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
 ) -> WindowOutcome<C::Msg>

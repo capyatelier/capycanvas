@@ -404,18 +404,22 @@ impl<R:CanvasRenderer> UiSession<R> {
     pub(in crate::session) fn finish_fill_reveal(&mut self) {
         self.region_tools.reveal=None;self.engine.set_fill_reveal(None);
     }
-    pub(in crate::session) fn fill_touch_input(&mut self,input:&UiInput) {
-        let view_revision=self.state.camera.revision;
-        let event=|id,phase,position:[f32;2],time_ns|PenEvent {device_id:id,sequence:0,timestamp_ns:time_ns,view_revision,
-            surface_position:Point {x:position[0],y:position[1]},pressure:1.,tilt_radians:[0.;2],twist_radians:0.,distance:0.,phase,
-            tool:ToolKind::Finger,flags:layer_engine::SampleFlags::PRIMARY};
-        if let UiInput::ColorPickerHold {id,position,..}=*input && self.region_tools.finger==Some(id) {
-            let cancel=event(id,PenPhase::Cancel,position,self.region_tools.now_ns);self.admit_pen(cancel);self.region_tools.finger=None;return;
+    fn fill_finger_event(&self, id: u64, phase: PenPhase, position: [f32; 2], time_ns: u64) -> PenEvent {
+        PenEvent { device_id: id, sequence: 0, timestamp_ns: time_ns, view_revision: self.state.camera.revision,
+            surface_position: Point { x: position[0], y: position[1] }, pressure: 1., tilt_radians: [0.; 2], twist_radians: 0.,
+            distance: 0., phase, tool: ToolKind::Finger, flags: layer_engine::SampleFlags::PRIMARY }
+    }
+    pub(in crate::session) fn cancel_fill_finger(&mut self, id: u64, position: [f32; 2], time_ns: u64) {
+        if self.region_tools.finger == Some(id) {
+            self.admit_pen(self.fill_finger_event(id, PenPhase::Cancel, position, time_ns));
+            self.region_tools.finger = None;
         }
+    }
+    pub(in crate::session) fn fill_touch_input(&mut self,input:&UiInput) {
         let UiInput::Pointer {id,kind,phase,position,time_ns,..}=*input else{return;};
         if phase==ContactPhase::Down {
             if let Some(finger)=self.region_tools.finger && (kind!=PointerKind::Touch || finger!=id) {
-                let cancel=event(finger,PenPhase::Cancel,position,time_ns);self.admit_pen(cancel);self.region_tools.finger=None;return;
+                self.cancel_fill_finger(finger,position,time_ns);return;
             }
             if self.region_tools.gesture.as_ref().is_some_and(|gesture|!gesture.released && gesture.touch.is_none()
                 && (kind==PointerKind::Touch || gesture.device!=id)) {
@@ -427,9 +431,9 @@ impl<R:CanvasRenderer> UiSession<R> {
             self.region_tools.finger=None;return;
         }
         if phase==ContactPhase::Down && !self.touch.is_active() && self.interaction.pointer.is_none() && !self.state.settings_open {
-            self.region_tools.finger=Some(id);let down=event(id,PenPhase::Down,position,time_ns);self.admit_pen(down);
+            self.region_tools.finger=Some(id);let down=self.fill_finger_event(id,PenPhase::Down,position,time_ns);self.admit_pen(down);
         }else if self.region_tools.finger==Some(id) {
-            let pen=event(id,pen_phase(phase),position,time_ns);self.admit_pen(pen);
+            let pen=self.fill_finger_event(id,pen_phase(phase),position,time_ns);self.admit_pen(pen);
             if matches!(phase,ContactPhase::Up|ContactPhase::Cancel){self.region_tools.finger=None;}
         }
     }

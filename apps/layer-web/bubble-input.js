@@ -223,7 +223,10 @@ export function createBubbleInput({app, workspace, records, send, wake, menu, di
   window.addEventListener('keydown',e=>{if(e.key==='Escape'&&(contact||source)){end(null,true);consume(e);}},true);
   return {
     handle(e) {
-      if(e.pointerType==='touch'&&!e.bubbleNativeCancel){const r=e.type==='pointerdown'&&!native(e)?target(point(e)):null;colorTouch.route(e,r?.view.kind==='color');}
+      if(e.pointerType==='touch'&&!e.bubbleNativeCancel&&(e.type!=='lostpointercapture'||e.target===workspace)){
+        const r=e.type==='pointerdown'&&!native(e)?target(point(e)):null;
+        colorTouch.route(e,r?.view.kind==='color',r?.colorSurface);
+      }
       if(e.type==='pointerdown')return down(e);
       if(e.type==='pointermove')return move(e);
       if(e.type==='pointerup')return end(e);

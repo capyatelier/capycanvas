@@ -147,6 +147,10 @@ pub enum ColorStageContact {
 }
 
 impl ColorStageContact {
+    pub fn owns_point(wheel: [f32; 4], stage: f32, hdr: bool, point: [f32; 2]) -> bool {
+        ColorPanelLayout::circle_contains(wheel, point)
+            || hdr && HdrIntensityArc::new(stage).is_some_and(|arc| arc.contains(point))
+    }
     pub fn hit(origin: [f32; 2], size: f32, wheel: [f32; 4], shape: ColorShape,
         hdr_range: Option<[f32; 2]>, hdr_sensitive: bool, point: [f32; 2]) -> Option<Self> {
         let wheel_origin = [origin[0] + wheel[0], origin[1] + wheel[1]];

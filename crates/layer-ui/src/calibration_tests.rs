@@ -211,7 +211,7 @@ fn calibration_touch_loupe_samples_released_contact_without_changing_paint_color
     arm_calibration(&mut s);
     picker_pointer(&mut s, 8, ContactPhase::Down, PointerKind::Touch, [400., 400.]);
     assert!(s.eyedropper.calibration.is_some());
-    s.input(UiInput::ColorPickerHold { id: 8, position: [400., 400.], offset: 44. }).unwrap();
+    picker_hold_frame(&mut s);
     assert_eq!(s.color_picker_overlay().unwrap().center, [400., 356.]);
     assert_eq!(s.color_picker_overlay().unwrap().sample, [400., 400.]);
     picker_pointer(&mut s, 8, ContactPhase::Move, PointerKind::Touch, [420., 430.]);
@@ -229,7 +229,7 @@ fn calibration_touch_loupe_samples_released_contact_without_changing_paint_color
 fn calibration_touch_hold(s: &mut UiSession<Recorder>) {
     arm_calibration(s);
     picker_pointer(s, 8, ContactPhase::Down, PointerKind::Touch, [400., 400.]);
-    s.input(UiInput::ColorPickerHold { id: 8, position: [400., 400.], offset: 44. }).unwrap();
+    picker_hold_frame(s);
     s.frame(2, 2).unwrap();
 }
 fn last_calibration_request(s: &UiSession<Recorder>) -> &layer_core::ArtworkSampleRequest {

@@ -96,6 +96,7 @@ pub fn rect_bits(r: Rect) -> [u32; 4] {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpliceOffsets {
+    hit_base: usize,
     pub(crate) clip: ClipOffset,
     pub scroll: ScrollOffset,
 }
@@ -500,7 +501,7 @@ impl<T, O> RetainedSubtree<T, O> {
         }
         let clip = target.clips.splice(&self.clips);
         let scroll = target.scrolls.splice(&self.scrolls);
-        let offsets = SpliceOffsets { clip, scroll };
+        let offsets = SpliceOffsets { clip, scroll, hit_base: target.hits.len() };
         let mut start = PaintPosition::default();
         let mut fallback_owner = fallback_owner;
         for range in &self.overlays {
@@ -533,7 +534,14 @@ impl<T, O> RetainedSubtree<T, O> {
             target.list.push(rebase_draw_cmd_clip(cmd, offsets.clip));
         }
         let hits = items.start.hits..items.end.hits;
-        target.hits.splice_entries(&self.hits[hits.clone()], &self.hit_owners[hits], translation, offsets.scroll, fallback_owner);
+        let run = target.hits.len();
+        let parent_index = |parent| {
+            if parent >= hits.start { return run + (parent - hits.start); }
+            let skipped: usize = self.overlays.iter().take_while(|r| r.end.hits <= parent)
+                .map(|r| r.end.hits - r.start.hits).sum();
+            offsets.hit_base + parent - skipped
+        };
+        target.hits.splice_entries(&self.hits[hits.clone()], &self.hit_owners[hits.clone()], parent_index, translation, offsets.scroll, fallback_owner);
     }
 }
 

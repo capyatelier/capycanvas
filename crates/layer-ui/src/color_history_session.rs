@@ -8,7 +8,6 @@ pub(crate) struct ColorHistories {
     mask: ColorHistory,
     contact: Option<ColorHistoryContact>,
     touches: TouchGestures,
-    surface: u64,
     claimed: bool,
 }
 
@@ -185,16 +184,17 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn color_touch_input(&mut self, input: UiInput) -> Result<InputReply, String> {
         let UiInput::ColorTouch { surface, id, phase, position, time_ns } = input else { return Ok(InputReply::default()) };
-        if phase == ContactPhase::Down && (!self.color_history.touches.active() || surface != self.color_history.surface) {
-            self.forget_color_touches();
-            self.color_history.surface = surface;
+        if phase == ContactPhase::Down && !self.color_history.touches.active() {
+            self.color_history.claimed = false;
         }
-        let eligible = surface == self.color_history.surface
-            && !self.rendering_suspended
+        if !self.color_history.touches.in_scope(surface, phase.into()) || (phase != ContactPhase::Down && self.color_history.touches.contact_position(id).is_none()) {
+            return Ok(InputReply::default());
+        }
+        let eligible = !self.rendering_suspended
             && !self.workspace_transition
             && !self.workspace_read_only
             && !self.state.settings_open;
-        let gesture = self.color_history.touches.contact(id, phase, position, time_ns, self.interaction.touch_policy, eligible);
+        let gesture = self.color_history.touches.contact(id, phase.into(), Some(position), time_ns, self.interaction.touch_policy.into(), eligible);
         let mut change = UiChange::default();
         if !self.color_history.claimed && self.color_history.touches.repeat_fingers() >= 2 {
             self.color_history.claimed = true;
@@ -203,24 +203,28 @@ impl<R: CanvasRenderer> UiSession<R> {
                 None => self.dispatch(UiAction::ColorContact { phase: ContactPhase::Cancel })?,
             };
         }
-        if let Some(TouchGesture::Tap(fingers @ 2..=3)) = gesture {
-            let redo = match self.state.settings.gesture_binding(if fingers == 2 { "touch.tap.2" } else { "touch.tap.3" }) {
-                "command.Undo" => Some(false),
-                "command.Redo" => Some(true),
-                _ => None,
-            };
-            if let Some(redo) = redo {
-                let step = self.dispatch(UiAction::Color { action: if redo { ColorAction::Redo } else { ColorAction::Undo } })?;
-                change = held_actions::merge_change(change, step);
-            }
+        if let Some(TouchGesture::Tap(fingers)) = gesture
+            && let Some(action) = self.state.settings.color_history_tap(fingers) {
+            change = held_actions::merge_change(change, self.dispatch(UiAction::Color { action })?);
         }
         Ok(InputReply { handled: self.color_history.claimed, change, ..Default::default() })
     }
     pub(super) fn forget_color_touches(&mut self) {
-        self.color_history.touches = TouchGestures::default();
+        self.color_history.touches.clear();
         self.color_history.claimed = false;
     }
 
+}
+
+impl Settings {
+    pub fn color_history_tap(&self, fingers: u8) -> Option<ColorAction> {
+        let trigger = match fingers { 2 => "touch.tap.2", 3 => "touch.tap.3", _ => return None };
+        match self.gesture_binding(trigger) {
+            "command.Undo" => Some(ColorAction::Undo),
+            "command.Redo" => Some(ColorAction::Redo),
+            _ => None,
+        }
+    }
 }
 
 impl ColorSlot {

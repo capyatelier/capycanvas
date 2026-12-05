@@ -18,7 +18,6 @@ struct Contact {
 #[derive(Default)]
 pub(super) struct FingerInput {
     pub(super) device: DeviceClass,
-    touches: BTreeSet<u64>,
     rejected: BTreeSet<u64>,
     pen: Option<u64>,
     contact: Option<Contact>,
@@ -32,9 +31,6 @@ impl FingerInput {
     }
     pub fn owns(&self, id: u64) -> bool { self.contact.as_ref().is_some_and(|contact| contact.id == id) }
     pub fn recognizing(&self) -> bool { self.contact.is_some() || self.withdrawn }
-    pub fn finish_input(&mut self) {
-        if self.touches.is_empty() { self.withdrawn = false; }
-    }
 }
 impl<R: CanvasRenderer> UiSession<R> {
     pub fn set_device_class(&mut self, device: DeviceClass) -> UiChange {
@@ -67,7 +63,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn release_finger_cursor(&mut self) {
         if self.cursor.event.is_some_and(|event| event.tool == layer_engine::ToolKind::Finger) { self.cursor.place(None); }
     }
-    fn withdraw_finger(&mut self, reply: &mut InputReply) -> Result<(), String> {
+    pub(super) fn withdraw_finger(&mut self, reply: &mut InputReply) -> Result<(), String> {
         let contact = self.finger.contact.take();
         let pointer = self.interaction.pointer.filter(|pointer| pointer.kind == PointerKind::Touch);
         let raw = self.finger.raw.take();
@@ -108,7 +104,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiInput::Pointer { id, phase, kind: PointerKind::Touch, position, time_ns, .. } => {
                 let rejected = self.finger.rejected.contains(&id);
                 if matches!(phase, ContactPhase::Up | ContactPhase::Cancel) {
-                    self.finger.touches.remove(&id);
                     self.finger.rejected.remove(&id);
                 }
                 if rejected {
@@ -116,7 +111,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(true);
                 }
                 if phase == ContactPhase::Down {
-                    self.finger.touches.insert(id);
                     if self.finger.pen.is_some() {
                         self.finger.rejected.insert(id);
                         reply.handled = true;
@@ -137,22 +131,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                         && !self.workspace_transition && !self.workspace_read_only && !self.state.settings_open
                         && !self.interaction.facts.popup_open && self.state.command_search.is_none()
                         && self.eyedropper.picking.previous.is_none()
-                        && self.finger.touches.iter().all(|other| *other == id || self.finger.rejected.contains(other)) {
+                        && !self.touch.contacts.active() {
                         self.finger.contact = Some(Contact { id, time_ns, camera: self.state.camera.clone(), draft: None });
                     }
                 }
                 if self.finger.owns(id) {
                     if phase == ContactPhase::Cancel { self.withdraw_finger(reply)?; }
                     else if phase == ContactPhase::Up { self.finger.contact = None; self.release_finger_cursor(); }
-                    else { self.touch.update(&mut self.state.camera, id, pen_phase(phase), position, false, &self.state.settings); }
                 }
             }
             UiInput::Pointer { id, phase, kind, .. } if kind != PointerKind::Touch => {
                 if phase == ContactPhase::Down {
                     self.withdraw_finger(reply)?;
                     self.finger.withdrawn = false;
-                    self.finger.rejected.extend(self.finger.touches.iter().copied());
-                    self.interaction.gestures = Default::default();
+                    self.finger.rejected.extend(self.touch.contacts.ids());
                     if kind == PointerKind::Pen {
                         self.finger.pen = Some(id);
                     }
@@ -161,10 +153,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.finger.pen = None;
                 }
             }
-            UiInput::ColorPickerHold { id, .. } if self.finger.owns(id) => self.withdraw_finger(reply)?,
             UiInput::Blur => {
                 self.withdraw_finger(reply)?;
-                self.finger.touches.clear();
                 self.finger.rejected.clear();
                 self.finger.pen = None;
             }

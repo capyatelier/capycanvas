@@ -2235,6 +2235,9 @@ impl OwnerRuntime {
         let refresh = self.session.engine().backend().clock.refresh();
         self.session.set_display_period(refresh);
         let mut changed = self.session.frame(now_ns, presentation_ns)?;
+        if let Some(position) = changed.cancel_finger.and_then(|id| self.touch_points.remove(&id)) {
+            self.emit_pointer_pen(ContactPhase::Cancel, position, now_ns, ToolKind::Finger);
+        }
         self.session
             .renderer_mut()
             .present_chrome()
@@ -2678,11 +2681,8 @@ impl OwnerRuntime {
 
     fn handle_touch(&mut self, contact: crate::owner_state::CanvasTouch) {
         let crate::owner_state::CanvasTouch { id, phase, position_physical, time, .. } = contact;
-        if phase == ContactPhase::Down && !matches!(contact.route, ctk_runtime::router::ContentTouchRoute::ClaimedGesture(_)) {
-            let _ = self.session.set_touch_policy(TouchPolicy {
-                tap_ms: 500,
-                slop: 8.0 * self.scale.factor(),
-            });
+        if phase == ContactPhase::Down {
+            let _ = self.session.set_touch_policy(TouchPolicy::logical(self.scale.factor()));
         }
         let viewport = self.logical_size.map(|size| size.max(1) as f32);
         let Ok(reply) = contact.apply(&mut self.session, viewport, self.scale.factor()) else { return };
@@ -3334,7 +3334,7 @@ impl ModelApp for OwnerLoopState {
             match msg {
                 OwnerMsg::Pen { .. } => self.handle_pen_msg(msg, &mut pen_down_arrived, &mut immediate_expedite),
                 OwnerMsg::Touch(contact) => {
-                    if contact.phase == ContactPhase::Down && !matches!(contact.route, ctk_runtime::router::ContentTouchRoute::ClaimedGesture(_)) {
+                    if contact.phase == ContactPhase::Down {
                         self.rt.focus_canvas_if_needed();
                     }
                     self.rt.handle_touch(contact);

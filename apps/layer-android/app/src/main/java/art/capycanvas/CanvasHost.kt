@@ -865,7 +865,8 @@ class CanvasHost @JvmOverloads constructor(application: Application, screen: JSO
     private var activeSurfaceGeneration = 0 // Render Looper only.
     private fun touchPolicy() {
         val configuration = android.view.ViewConfiguration.get(getApplication<Application>())
-        Native.touchPolicy(handle, android.view.ViewConfiguration.getLongPressTimeout(), configuration.scaledTouchSlop.toFloat())
+        val metrics = getApplication<Application>().resources.displayMetrics
+        Native.touchPolicy(handle, android.view.ViewConfiguration.getLongPressTimeout(), configuration.scaledTouchSlop.toFloat(), metrics.ydpi)
     }
     fun resize(width: Int, height: Int, density: Float) = post {
         logicalWidth = width / density; logicalHeight = height / density; surfaceDensity = density

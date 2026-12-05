@@ -259,14 +259,13 @@ pub struct PanelShellNode<'a> { pub parent: NodeId, pub node: NodeId, pub author
 pub fn bind_panel_shell<T, O: Clone>(
     ctx: &mut PaintCtx<'_, T, O>, rect: Rect, radii: Radii, hit: Option<T>,
     owner: O, node: Option<PanelShellNode<'_>>,
-) {
+) -> Option<ctk_scene::NodeId> {
     if let Some(node) = node {
         ctx.a11y(Some(node.parent), node.node, || labeled_node(Role::Group, node.author, node.label, Some(rect)));
     }
-    if let Some(hit) = hit {
-        ctx.hit_unconditional_shaped(rect, ShapeKind::Squircle, radii, CursorIcon::Default, hit);
-        ctx.stamp_owner(owner);
-    }
+    let node = ctx.hit_unconditional_shaped(rect, ShapeKind::Squircle, radii, CursorIcon::Default, hit?);
+    ctx.stamp_owner(owner);
+    Some(node)
 }
 
 pub fn header_pill<T, O>(

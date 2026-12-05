@@ -83,6 +83,14 @@ pub struct SecondaryClickEvent {
     pub now_ns: u64,
 }
 
+pub trait ContentGestureRegion: Send + Sync {
+    fn content_revision(&self, point: [f32; 2]) -> Option<u64>;
+}
+
+impl std::fmt::Debug for dyn ContentGestureRegion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ContentGestureRegion") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,38 +154,4 @@ mod tests {
         assert!(allows_long_press(touch));
         assert!(allows_long_press(pen));
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct TouchGrant(std::sync::Arc<dyn std::any::Any + Send + Sync>);
-
-impl TouchGrant {
-    pub fn new<T: Send + Sync + 'static>(payload: T) -> Self { Self(std::sync::Arc::new(payload)) }
-    pub fn get<T: 'static>(&self) -> Option<&T> { self.0.downcast_ref() }
-}
-
-impl PartialEq for TouchGrant {
-    fn eq(&self, other: &Self) -> bool { std::sync::Arc::ptr_eq(&self.0, &other.0) }
-}
-
-pub enum TouchClaim { Pending, Accept(TouchGrant), Reject }
-
-pub struct CompetingTouch {
-    pub yields_to_hold: bool,
-    pub update: Box<dyn FnMut([f32; 2]) -> TouchClaim + Send>,
-}
-
-impl CompetingTouch {
-    pub fn track(&mut self, point: [f32; 2], elapsed_ns: u64) -> TouchClaim {
-        if self.yields_to_hold && elapsed_ns >= crate::LONG_PRESS_NS { TouchClaim::Reject } else { (self.update)(point) }
-    }
-}
-
-pub trait ContentGestureRegion: Send + Sync {
-    fn content_revision(&self, point: [f32; 2]) -> Option<u64>;
-    fn competing_gesture(&self, _point: [f32; 2], _scroll_offsets: &[(crate::ScrollAreaKey, f32)]) -> Option<CompetingTouch> { None }
-}
-
-impl std::fmt::Debug for dyn ContentGestureRegion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ContentGestureRegion") }
 }

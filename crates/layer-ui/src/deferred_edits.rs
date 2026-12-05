@@ -110,7 +110,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
             LayerAction::Flatten | LayerAction::Clear { .. } | LayerAction::RasterizeSource { .. } | LayerAction::ColorMode { .. }
                 | LayerAction::ApplyMask { .. } | LayerAction::FillSelection | LayerAction::RepairSourceProfile { .. }
                 | LayerAction::DeleteSelected | LayerAction::Delete { .. } => Some(Writes),
-            LayerAction::CloseOpacity | LayerAction::New { .. } | LayerAction::NewVector | LayerAction::NewBelow
+            LayerAction::CloseOpacity { .. } | LayerAction::New { .. } | LayerAction::NewVector | LayerAction::NewBelow
                 | LayerAction::Select { .. } | LayerAction::SelectRow { .. } | LayerAction::ToggleSelection { .. } | LayerAction::Context { .. }
                 | LayerAction::BeginRename { .. } | LayerAction::CancelRename | LayerAction::SelectAllLayers { .. } | LayerAction::GroupSelected
                 | LayerAction::Ungroup { .. } | LayerAction::Visibility { .. } | LayerAction::ShowParents { .. }

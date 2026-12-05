@@ -76,7 +76,6 @@ impl WebApp {
         serialize(&notice.above(serde_wasm_bindgen::from_value(bar).map_err(js)?))
     }
     pub fn touch_hold_ms(&self) -> u32 { self.session.touch_policy().tap_ms }
-    pub fn finger_loupe_offset(&self, scale: f32) -> f32 { layer_ui::finger_loupe_offset(None, scale) }
     pub fn phone_bar_contact(&self, x: f32, y: f32) -> Option<WebBarContact> {
         layer_ui::phone_bar_begin(&self.session.phone_layout()?, self.session.state().workspace.layout.phone.as_deref().unwrap_or_default(), [x,y]).map(|contact| WebBarContact { contact })
     }

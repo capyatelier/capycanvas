@@ -54,13 +54,15 @@ def main():
                "Shared/Bridge/NativeReorderModel.swift", "Shared/Bridge/AppleContextMenu.swift",
                "Shared/Bridge/AppleContextMenuRequest.swift",
                "Shared/Editor/WorkspaceRowInteraction.swift",
+               "Shared/Bridge/ColorTouchSurface.swift", "iOS/Platform/ColorTouchInput.swift",
                "iOS/Platform/NativeReorderInput.swift",
                "tests/" + fixture]
     if args.fixture == "scroll":
         sources = ["Shared/Bridge/NativeInputGate.swift", "Shared/Editor/EditorScrollView.swift", "iOS/Platform/NativeScrollObservation.swift",
                    "iOS/Platform/NativePenScroll.swift", "tests/" + fixture]
     if args.fixture == "chrome":
-        sources = ["iOS/Platform/ChromeContact.swift", "tests/" + fixture]
+        sources = ["iOS/Platform/ChromeContact.swift", "Shared/Bridge/ColorTouchSurface.swift",
+                   "iOS/Platform/ColorTouchInput.swift", "tests/" + fixture]
     if args.fixture == "tools":
         sources = ["Shared/Bridge/JSON.swift", "Shared/Editor/ToolActivation.swift", "tests/" + fixture]
     if args.fixture == "sheets":

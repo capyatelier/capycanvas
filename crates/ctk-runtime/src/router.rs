@@ -221,32 +221,8 @@ pub enum RouterAction {
     },
 }
 
-enum TouchGesture {
-    None,
-    Content { id: u64, revision: u64 },
-    Competing { id: u64, origin: [f32; 2], time: InputTimestamp, claim: ctk::pointer::CompetingTouch },
-    Claimed(u64, ctk::pointer::TouchGrant),
-}
-
-impl TouchGesture {
-    fn yield_pending(&mut self) { if !matches!(self, Self::Claimed(..)) { *self = Self::None; } }
-    fn finish(&mut self, id: u64) {
-        match self {
-            Self::Content { id: active, .. } | Self::Claimed(active, _) | Self::Competing { id: active, .. } if *active == id => *self = Self::None,
-            _ => {}
-        }
-    }
-    fn route(&self, id: u64) -> ContentTouchRoute {
-        match self {
-            Self::Content { id: active, revision } if *active == id => ContentTouchRoute::SingleGesture(*revision),
-            Self::Claimed(active, grant) if *active == id => ContentTouchRoute::ClaimedGesture(grant.clone()),
-            _ => ContentTouchRoute::Direct,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum ContentTouchRoute { Direct, SingleGesture(u64), ClaimedGesture(ctk::pointer::TouchGrant) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentTouchRoute { Direct, SingleGesture(u64) }
 
 const MOUSE_HOVER: PointerSource = PointerSource::Mouse { button: MouseButton::Primary };
 
@@ -261,7 +237,7 @@ pub struct InputRouter {
     content_hover: Option<PointerSource>,
     touch_contacts: HashMap<i32, (u64, [f32; 2], CaptureTarget)>,
     next_touch_id: u64,
-    touch_gesture: TouchGesture,
+    content_touch_candidate: Option<(u64, u64)>,
     pen_captures: HashMap<u64, ([f32; 2], CaptureTarget)>,
     pen_over_chrome: bool,
     pinch_scale: Option<f32>,
@@ -287,7 +263,7 @@ impl InputRouter {
             content_hover: None,
             touch_contacts: HashMap::new(),
             next_touch_id: 1,
-            touch_gesture: TouchGesture::None,
+            content_touch_candidate: None,
             pen_captures: HashMap::new(),
             pen_over_chrome: false,
             pinch_scale: None,
@@ -429,17 +405,8 @@ impl InputRouter {
             .collect();
         for &slot in &ui_touch_slots {
             if let Some((contact_id, pos, _)) = self.touch_contacts.remove(&slot) {
-                self.touch_gesture.finish(contact_id);
-                let input_seq = self.shared.shell.alloc_input_seq();
-                self.ui_tx.send(ShellUiMsg::Touch {
-                    id: contact_id,
-                    phase: PointerPhase::Cancel,
-                    position_logical: pos,
-                    press_grant: None,
-                    presentation: None,
-                    input_ns,
-                    input_seq,
-                });
+                self.deliver_ui_pointer(PointerPhase::Cancel, PointerSource::Touch { id: contact_id },
+                    pos, KeyModifiers::default(), None, None, input_ns);
             }
         }
         let pen_entries: Vec<(u64, [f32; 2])> = self
@@ -467,7 +434,7 @@ impl InputRouter {
     }
 
     pub fn set_popup_generation(&mut self, slot: PopupSlot, generation: Option<u64>) {
-        if slot == PopupSlot::Menu && generation.is_some() { self.touch_gesture.yield_pending(); }
+        if slot == PopupSlot::Menu && generation.is_some() { self.content_touch_candidate = None; }
         match slot {
             PopupSlot::Menu => self.menu_generation = generation,
             PopupSlot::Tooltip => self.tooltip_generation = generation,
@@ -559,21 +526,15 @@ impl InputRouter {
         emit: &mut impl FnMut(RouterAction),
     ) {
         match target {
-            CaptureTarget::Ui => {
-                self.note_ui_input(time.event_ns);
-                let input_seq = self.shared.shell.alloc_input_seq();
-                self.ui_tx.send(ShellUiMsg::Touch {
-                    id,
-                    phase,
-                    position_logical,
-                    press_grant,
-                    presentation,
-                    input_ns: time.event_ns,
-                    input_seq,
-                });
-            }
+            CaptureTarget::Ui => self.deliver_ui_pointer(
+                phase, PointerSource::Touch { id }, position_logical, KeyModifiers::default(),
+                press_grant, presentation, time.event_ns,
+            ),
             CaptureTarget::Content => emit(RouterAction::ContentTouch {
-                route: self.touch_gesture.route(id),
+                route: match self.content_touch_candidate {
+                    Some((active, revision)) if active == id => ContentTouchRoute::SingleGesture(revision),
+                    _ => ContentTouchRoute::Direct,
+                },
                 id,
                 phase,
                 position_physical: Point::<WindowLogical>::from_array(position_logical)
@@ -736,7 +697,7 @@ impl InputRouter {
                 press_grant,
                 time,
             } => {
-                if pressed { self.touch_gesture.yield_pending(); }
+                if pressed { self.content_touch_candidate = None; }
                 if let Some((active_target, active_button)) = self.pointer_capture {
                     if pressed || button != active_button {
                         return;
@@ -917,7 +878,7 @@ impl InputRouter {
                     self.shared.shell.remember_hover(None);
                     let contact_id = self.next_touch_id;
                     self.next_touch_id += 1;
-                    self.touch_gesture.yield_pending();
+                    self.content_touch_candidate = None;
                     if let Some(ps) = surface {
                         let target = if ps.slot == PopupSlot::Menu && self.matches_popup(ps) { CaptureTarget::Popup(ps) }
                             else { CaptureTarget::PopupDismissal };
@@ -937,14 +898,9 @@ impl InputRouter {
                     let single = self.touch_contacts.is_empty() && self.pointer_capture.is_none() && self.pen_captures.is_empty();
                     let (target, presentation) = match self.shared.ui.route_presented_scene_at(pos, |scene|
                         scene.content_gesture.as_ref().filter(|_| single).and_then(|region| region.content_revision(pos))) {
-                        Ok(receipt) => {
-                            if single && let Some(claim) = receipt.content_gesture.as_ref().and_then(|region| region.competing_gesture(pos, &receipt.scroll_offsets)) {
-                                self.touch_gesture = TouchGesture::Competing { id: contact_id, origin: pos, time, claim };
-                            }
-                            (CaptureTarget::Ui, Some(receipt))
-                        },
-                        Err(candidate) => {
-                            if let Some(revision) = candidate { self.touch_gesture = TouchGesture::Content { id: contact_id, revision }; }
+                        Ok(receipt) => (CaptureTarget::Ui, Some(receipt)),
+                        Err(revision) => {
+                            self.content_touch_candidate = revision.map(|revision| (contact_id, revision));
                             (CaptureTarget::Content, None)
                         }
                     };
@@ -962,7 +918,6 @@ impl InputRouter {
                             time,
                             &mut emit,
                         );
-                        self.touch_gesture.finish(stale_id);
                     }
                     self.deliver_touch(
                         target,
@@ -982,22 +937,7 @@ impl InputRouter {
                         return;
                     };
                     *stored_pos = pos;
-                    let (id, mut target) = (*contact_id, *target);
-                    if let TouchGesture::Competing { id: pending, origin, time: down, claim } = &mut self.touch_gesture && *pending == id {
-                        use ctk::pointer::TouchClaim;
-                        match claim.track(pos, time.event_ns.saturating_sub(down.event_ns)) {
-                            TouchClaim::Pending => {}
-                            TouchClaim::Reject => self.touch_gesture = TouchGesture::None,
-                            TouchClaim::Accept(grant) => {
-                                let (origin, down_time) = (*origin, *down);
-                                self.deliver_touch(target, id, PointerPhase::Cancel, pos, scale, None, None, time, &mut emit);
-                                target = CaptureTarget::Content;
-                                self.touch_contacts.insert(slot, (id, pos, target));
-                                self.touch_gesture = TouchGesture::Claimed(id, grant);
-                                self.deliver_touch(target, id, PointerPhase::Down, origin, scale, None, None, down_time, &mut emit);
-                            }
-                        }
-                    }
+                    let (id, target) = (*contact_id, *target);
                     self.deliver_touch(
                         target,
                         id,
@@ -1019,7 +959,7 @@ impl InputRouter {
                     self.deliver_touch(
                         target, contact_id, phase, pos, scale, None, None, time, &mut emit,
                     );
-                    self.touch_gesture.finish(contact_id);
+                    self.content_touch_candidate = None;
                 }
                 _ => {}
             },
@@ -1038,7 +978,7 @@ impl InputRouter {
                         &mut emit,
                     );
                 }
-                self.touch_gesture = TouchGesture::None;
+                self.content_touch_candidate = None;
             }
             RouterInput::Pinch {
                 phase,
@@ -1164,7 +1104,7 @@ impl InputRouter {
                 false
             }
             PenContactPhase::Down => {
-                self.touch_gesture.yield_pending();
+                self.content_touch_candidate = None;
                 self.shared.shell.remember_hover(None);
                 if let Some(ps) = surface {
                     self.withdraw_content_hover(&mut emit);
@@ -1471,7 +1411,7 @@ mod tests {
                 });
                 let timestamp = if ui {
                     assert!(actions.is_empty());
-                    let ShellUiMsg::Touch { phase: received, input_ns, .. } = f.ui_rx.try_recv().unwrap()
+                    let ShellUiMsg::Pointer { source: PointerSource::Touch { .. }, phase: received, input_ns, .. } = f.ui_rx.try_recv().unwrap()
                         else { panic!("expected UI touch") };
                     assert_eq!(received, phase);
                     input_ns
@@ -1846,13 +1786,13 @@ mod tests {
             .is_empty()
         );
         let ui_touch_id = match f.ui_rx.try_recv().unwrap() {
-            ShellUiMsg::Touch {
-                id,
+            ShellUiMsg::Pointer {
+                source: PointerSource::Touch { id },
                 phase: PointerPhase::Down,
                 press_grant: Some(ref g),
                 ..
             } if g.serial() == Some(51) => id,
-            _ => panic!("expected ShellUiMsg::Touch Down with grant"),
+            _ => panic!("expected touch pointer Down with grant"),
         };
         let content_down = f.send(RouterInput::Touch {
             slot: 1,
@@ -1890,8 +1830,8 @@ mod tests {
         );
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::Touch {
-                id,
+            ShellUiMsg::Pointer {
+                source: PointerSource::Touch { id },
                 phase: PointerPhase::Move,
                 position_logical: [600.0, 600.0],
                 ..
@@ -1914,8 +1854,8 @@ mod tests {
         );
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
-            ShellUiMsg::Touch {
-                id,
+            ShellUiMsg::Pointer {
+                source: PointerSource::Touch { id },
                 phase: PointerPhase::Cancel,
                 position_logical: [600.0, 600.0],
                 ..

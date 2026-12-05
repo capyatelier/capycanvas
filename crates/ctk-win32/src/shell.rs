@@ -76,7 +76,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use crate::a11y::{WM_APP_A11Y, Win32A11yHub, Win32AccessibilityBridge, Win32ShellA11y};
 use crate::clock::{
-    WaitableTimerLoopWaker, Win32Clock, qpc_count_to_ns, qpc_now_ns, thread_cpu_ms,
+    WaitableTimerLoopWaker, Win32Clock, pointer_timestamp, qpc_count_to_ns, qpc_now_ns, thread_cpu_ms,
 };
 use crate::dcomp::{DCompTree, VisualRole};
 use crate::keys::make_key_press;
@@ -1494,11 +1494,7 @@ impl ShellState {
         let pos_phys = self.screen_to_client_phys(touch.pointerInfo.ptPixelLocation);
         let scale = self.scale.max(0.5) as f32;
         let pos_logical = [pos_phys[0] / scale, pos_phys[1] / scale];
-        let ts = if touch.pointerInfo.PerformanceCount > 0 {
-            qpc_count_to_ns(touch.pointerInfo.PerformanceCount as i64)
-        } else {
-            qpc_now_ns()
-        };
+        let time = pointer_timestamp(&touch.pointerInfo);
         let canceled = (touch.pointerInfo.pointerFlags & POINTER_FLAG_CANCELED).0 != 0;
         let phase = match msg {
             WM_POINTERDOWN => PointerPhase::Down,
@@ -1539,7 +1535,7 @@ impl ShellState {
             position_logical: routed_pos,
             scale,
             press_grant,
-            time: InputTimestamp::same(ts),
+            time,
         });
     }
 

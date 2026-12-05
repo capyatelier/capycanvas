@@ -1,7 +1,7 @@
+import {browserDragThreshold} from './pen-scroll.js';
 import {nativeScreenEvents} from './native-input-fixture.mjs';
 import {observePenInput,paintToolKind,browserDeviceClass} from './pen-input.js';
 import {observeButtonFeedback} from './button-feedback.js';
-import {browserDragThreshold} from './pen-scroll.js';
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
@@ -194,17 +194,13 @@ function harness({ raw = false, prediction = false, paint: allowPaint = true, pa
       addEventListener: (name, fn) => listen(listeners, name, fn),
     },
     lastPenEvent: null, pending: [], notice: null, state: { camera: { revision: 1 }, settings: { feedback: prediction, platform_prediction: prediction } },
-    holdRequests:[],holdScales:[],browserDragThreshold,
+    launchPresentation:false,launchCover:{pending:false},scheduleFrameTimer(){},
     app: { pen(batch) { records.push(...batch); return batch.length / 11; },
-      touch_hold_ms:()=>467,finger_loupe_offset(scale){context.holdScales.push(scale);return 71;} },
+      language_pending:()=>false },
     input(event) {
       if (event.type === "pen_button") {
         buttons.push(event);
         return { paint: false, handled: true };
-      }
-      if(event.type==='color_picker_hold'){
-        context.holdRequests.push(event);contact=null;
-        return {cancel_paint:true,paint:false,handled:true,change:{}};
       }
       phases.push(event);
       if (context.cancelPaint) { contact = null; return { cancel_paint: true, paint: false, handled: true }; }
@@ -552,31 +548,16 @@ test('a shared cancellation reply retires the active paint once through the comm
   assert.equal(h.context.lastPenEvent,null);
 });
 
-test('a native picker hold uses shared timing and offset and consumes the cancellation reply',()=>{
+test('a frame cancellation retires just the captured painting finger once',()=>{
   const h=harness({paintTouch:true});
-  h.context.canvas.width=1600;h.context.canvas.height=1200;
   h.send('pointerdown',{pointerType:'touch',pointerId:9,isPrimary:false});
-  assert.deepEqual(h.timerDelays(),[467]);
-  h.flushTimers();
-  const request=h.context.holdRequests[0];
-  assert.equal(request.type,'color_picker_hold');assert.equal(request.id,9);
-  assert.deepEqual(Array.from(request.position),[80,100]);assert.equal(request.offset,71);
-  assert.deepEqual(h.context.holdScales,[2]);
+  assert.deepEqual(h.timerDelays(),[]);
+  runInNewContext(source.slice(source.indexOf('function applyChange(change)'),source.indexOf('let frameTimer =')),h.context);
+  h.context.applyChange({cancel_finger:10n,regions:0});
+  assert.deepEqual(h.samples().map(s=>[s[1],s[10]]),[[1,3]]);
+  h.context.applyChange({cancel_finger:9n,regions:0});
+  h.context.applyChange({cancel_finger:9n,regions:0});
   assert.deepEqual(h.samples().map(s=>[s[1],s[10]]),[[1,3],[4,3]]);
-  h.flushTimers();h.send('pointerup',{pointerType:'touch',pointerId:9,buttons:0});
-  assert.equal(h.context.holdRequests.length,1);
-  assert.equal(h.samples().filter(s=>s[1]===4).length,1);
-});
-
-test('native hold lifetime cancels before shared picker admission',()=>{
-  for(const ending of ['pointerup','pointercancel','lostpointercapture','blur','slop','pen']){
-    const h=harness();h.send('pointerdown',{pointerType:'touch',pointerId:3});
-    if(ending==='slop')h.send('pointermove',{pointerType:'touch',pointerId:3,clientX:40+browserDragThreshold+1});
-    else if(ending==='pen')h.send('pointerdown',{pointerType:'pen',pointerId:4});
-    else if(ending==='blur')h.chrome('blur');
-    else h.send(ending,{pointerType:'touch',pointerId:3,buttons:0});
-    h.flushTimers();assert.equal(h.context.holdRequests.length,0,ending);
-  }
 });
 
 test('physical browser device facts classify primary pointer and screen independently of viewport',()=>{

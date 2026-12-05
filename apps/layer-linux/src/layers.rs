@@ -77,6 +77,7 @@ pub struct LayerPanel {
     pub list: gtk::ScrolledWindow,
     pub opacity: NumberControl,
     opacity_popup: gtk::Popover,
+    opacity_generation: Rc<Cell<Option<u64>>>,
     opacity_editor: NumberControl,
     model: gio::ListStore,
     blend: gtk::MenuButton,
@@ -1087,6 +1088,7 @@ impl LayerPanel {
             connections,
             opacity,
             opacity_popup,
+            opacity_generation: Rc::default(),
             opacity_editor,
             model,
             blend,
@@ -1165,10 +1167,11 @@ impl LayerPanel {
         *self.owner.borrow_mut() = Rc::downgrade(w);
         w.watch_popover(self.context.upcast_ref());
         w.watch_popover(self.opacity_popup.upcast_ref());
-        let surface = self.list.as_ptr() as usize as u64;
+        let presented = self.opacity_generation.clone();
         self.opacity_popup.connect_closed(glib::clone!(#[weak] w, move |_| {
-            let open = w.gpu.borrow().as_ref().is_some_and(|g| g.session.state().layer_tools.opacity_popup.is_some() && g.session.state().layer_tools.opacity_surface == surface);
-            if open { w.dispatch(UiAction::Layer { action: A::CloseOpacity }); }
+            if let Some(generation) = presented.take() {
+                w.dispatch(UiAction::Layer { action: A::CloseOpacity { generation: Some(generation) } });
+            }
         }));
         self.opacity_editor.connect_value_changed(glib::clone!(#[weak] w, move |control| {
             let id = w.gpu.borrow().as_ref().and_then(|g| g.session.state().layer_tools.opacity_popup);
@@ -1467,6 +1470,7 @@ impl LayerPanel {
         if let Some(l) = &state.layer_tools.editing_layer {
             self.opacity.set_value(l.opacity as f64);
             if state.layer_tools.opacity_popup == Some(l.id) && state.layer_tools.opacity_surface == self.list.as_ptr() as usize as u64 && self.root.is_mapped() {
+                self.opacity_generation.set(Some(state.layer_tools.opacity_generation));
                 self.opacity_editor.set_value(l.opacity as f64);
                 if !self.opacity_popup.is_visible() { self.opacity_popup.popup(); }
             } else { self.opacity_popup.popdown(); }

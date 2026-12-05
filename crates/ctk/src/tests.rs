@@ -26,12 +26,10 @@ enum Owner {
 fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     let mut disp: InputDispatcher<Owner> = InputDispatcher::new();
     let mut cancelled = Vec::new();
-    let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
 
     let down_a = PointerEvent::touch(1, PointerPhase::Down, [20.0, 20.0], [800.0, 600.0], 1_000_000);
-    let (r1, tr1) = disp.dispatch_pointer::<&str, _, _>(
-        down_a,
-        |_| Some((Owner::PanelA, None, rect)),
+    let (r1, tr1) = disp.dispatch_pointer::<&str>(
+        &down_a, Some(Owner::PanelA),
         |owner, ev| {
             assert_eq!(owner, Owner::PanelA);
             assert_eq!(ev.phase, PointerPhase::Down);
@@ -45,9 +43,8 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
 
     let second_touch =
         PointerEvent::touch(2, PointerPhase::Down, [200.0, 20.0], [800.0, 600.0], 2_000_000);
-    let (r_ignored, tr_ign) = disp.dispatch_pointer::<&str, _, _>(
-        second_touch,
-        |_| Some((Owner::PanelB, None, rect)),
+    let (r_ignored, tr_ign) = disp.dispatch_pointer::<&str>(
+        &second_touch, Some(Owner::PanelB),
         |_, _| panic!("secondary touch must not steal active touch capture"),
     );
     assert!(!r_ignored.consumed);
@@ -56,9 +53,8 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
 
     let second_up =
         PointerEvent::touch(2, PointerPhase::Up, [200.0, 20.0], [800.0, 600.0], 2_500_000);
-    let (r_up2, tr_up2) = disp.dispatch_pointer::<&str, _, _>(
-        second_up,
-        |_| None,
+    let (r_up2, tr_up2) = disp.dispatch_pointer::<&str>(
+        &second_up, None,
         |_, _| panic!("second finger Up must not reach active touch owner"),
     );
     assert!(!r_up2.consumed);
@@ -67,9 +63,8 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
 
     let cancel_a =
         PointerEvent::touch(1, PointerPhase::Cancel, [30.0, 20.0], [800.0, 600.0], 3_000_000);
-    let (_, tr_c) = disp.dispatch_pointer::<&str, _, _>(
-        cancel_a,
-        |_| None,
+    let (_, tr_c) = disp.dispatch_pointer::<&str>(
+        &cancel_a, None,
         |owner, ev| {
             cancelled.push((owner, ev.phase, ev.source));
             Update::consumed()
@@ -83,9 +78,8 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     );
 
     let down_b = PointerEvent::touch(3, PointerPhase::Down, [200.0, 20.0], [800.0, 600.0], 4_000_000);
-    let (r_b, _) = disp.dispatch_pointer::<&str, _, _>(
-        down_b,
-        |_| Some((Owner::PanelB, None, rect)),
+    let (r_b, _) = disp.dispatch_pointer::<&str>(
+        &down_b, Some(Owner::PanelB),
         |owner, _| {
             assert_eq!(owner, Owner::PanelB);
             Update::consumed().with_capture()
@@ -95,9 +89,8 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
     assert_eq!(disp.captured_owner(), Some(Owner::PanelB));
 
     let leave = PointerEvent::touch(3, PointerPhase::Leave, [0.0, 0.0], [800.0, 600.0], 5_000_000);
-    let _ = disp.dispatch_pointer::<&str, _, _>(
-        leave,
-        |_| None,
+    let _ = disp.dispatch_pointer::<&str>(
+        &leave, None,
         |owner, ev| {
             cancelled.push((owner, ev.phase, ev.source));
             Update::ignored()
@@ -116,9 +109,8 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
         [800.0, 600.0],
         6_000_000,
     );
-    let _ = disp.dispatch_pointer::<&str, _, _>(
-        down_mouse,
-        |_| Some((Owner::PanelA, None, rect)),
+    let _ = disp.dispatch_pointer::<&str>(
+        &down_mouse, Some(Owner::PanelA),
         |_, _| Update::consumed().with_capture(),
     );
     assert!(disp.has_capture());
@@ -130,9 +122,8 @@ fn input_dispatcher_releases_capture_on_cancel_leave_and_popup_open() {
         [800.0, 600.0],
         6_500_000,
     );
-    let (_, tr_mid) = disp.dispatch_pointer::<&str, _, _>(
-        middle_up,
-        |_| None,
+    let (_, tr_mid) = disp.dispatch_pointer::<&str>(
+        &middle_up, None,
         |_, _| panic!("middle mouse Up must not terminate primary mouse capture"),
     );
     assert_eq!(tr_mid, crate::CaptureTransition::Unchanged);
@@ -211,14 +202,14 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
     assert!(down.consumed);
     let small = scroll.move_drag::<()>([50.0, 98.0], 5_000_000);
     assert!(small.effects_vec().is_empty());
-    let up = scroll.end_drag(10_000_000, Some("tap"));
-    assert_eq!(up.intents_vec(), vec!["tap"]);
+    let up = scroll.end_drag::<()>(10_000_000);
+    assert!(up.intents_vec().is_empty());
     assert!(!up.effects_iter().any(|e| matches!(e, Effect::StartFling(_))));
 
     let _ = scroll.begin_drag::<()>(sid, Some(tx), 400.0, [50.0, 200.0], 20_000_000);
     let mv = scroll.move_drag::<()>([50.0, 140.0], 36_000_000);
     assert_eq!(mv.effects_vec(), vec![Effect::ScrollTo(area, 60.0)]);
-    let up_fling = scroll.end_drag(40_000_000, Some("tap"));
+    let up_fling = scroll.end_drag::<()>(40_000_000);
     assert!(up_fling.intents_vec().is_empty());
     let Some(Effect::StartFling(fling)) = up_fling.effects_iter().last().copied() else { panic!("scroll fling") };
     assert_eq!(fling.key, area);
@@ -346,18 +337,15 @@ fn slider_group_and_scroll_view_handle_pointer_and_cancel_cleanly() {
         viewport_size: Size::new(200.0, 200.0),
         transform: scroll_tx,
     });
-    let mouse_bg = scroll.handle_pointer::<()>(&down_ev, Some((scroll_id, scroll_tx, 200.0)), None);
+    let mouse_bg = scroll.handle_pointer::<()>(&down_ev, Some((scroll_id, scroll_tx, 200.0)));
     assert!(!mouse_bg.consumed && !scroll.has_active_drag());
-    let mouse_tap = scroll.handle_pointer(&down_ev, Some((scroll_id, scroll_tx, 200.0)), Some(42));
-    assert!(!mouse_tap.consumed);
-    assert!(!scroll.has_active_drag());
 
     let pen_down = PointerEvent::pen(7, PointerPhase::Down, [120.0, 24.0], [400.0, 400.0], 1_000_000);
-    let tap_down = scroll.handle_pointer::<()>(&pen_down, Some((scroll_id, scroll_tx, 200.0)), None);
+    let tap_down = scroll.handle_pointer::<()>(&pen_down, Some((scroll_id, scroll_tx, 200.0)));
     assert!(tap_down.requests_capture());
-    let tap_up = scroll.handle_pointer(&pen_down.with_phase(PointerPhase::Up), None, Some(42));
+    let tap_up = scroll.handle_pointer::<()>(&pen_down.with_phase(PointerPhase::Up), None);
     assert_eq!(tap_up.capture, CaptureAction::Release);
-    assert_eq!(tap_up.intents_vec(), vec![42]);
+    assert!(tap_up.intents_vec().is_empty());
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -413,6 +401,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
 
     let entries = vec![
         HitEntry {
+            parent: None,
             rect: Rect::new(0.0, 0.0, 100.0, 80.0),
             radii: Radii::ZERO,
             mask: None,
@@ -424,6 +413,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
             target: ToyHit::ScrollViewport,
         },
         HitEntry {
+            parent: None,
             rect: Rect::new(5.0, 50.0, 90.0, 20.0),
             radii: Radii::ZERO,
             mask: None,
@@ -438,6 +428,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
     hits.splice_entries(
         &entries,
         &[Owner::PanelA],
+        |parent| parent,
         [200.0, 100.0],
         scroll_offset,
         |_| Owner::PanelB,
@@ -942,7 +933,7 @@ impl crate::Component for ToyComponent {
         ctx: &mut ToyCtx<'_>,
         hit: Option<&crate::RoutedHit<ToyTarget, ToyKey>>,
         _hit_rect: Rect,
-        input: crate::ComponentInput<'_>,
+        input: crate::ComponentInput<'_, Self::Target, Self::Key>,
     ) -> Update<ToyMsg> {
         let crate::ComponentInput::Pointer(ev, _) = input else {
             return Update::ignored();
@@ -2201,15 +2192,27 @@ fn retained_overlays_paint_and_hit_above_later_siblings() {
         type EventCtx<'a> = ();
         fn key(&self) -> u8 { self.0 }
         fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
-            let panel = Rect::new(0., 0., 80., 40.);
+            let panel = if self.0 == 1 { Rect::new(0.,0.,80.,40.) } else { Rect::new(40.,0.,40.,40.) };
+            out.declare(panel).fill(ctk_scene::Color::rgba(0., 0., 0., 1.)).hit(self.0).finish();
             if self.0 == 1 {
+                let body = out.begin_hit_children(&1);
                 out.with_clip(Rect::new(0., 0., 5., 5.), Radii::ZERO, |out| {
                     let scope = out.begin_overlay();
                     out.declare(Rect::new(20., 0., 20., 40.)).fill(ctk_scene::Color::WHITE).hit(3).finish();
+                    let inside = out.begin_hit_children(&3);
+                    out.hit_raw(Rect::new(21., 0., 5., 40.), None, 5);
+                    out.end_hit_children(inside);
                     out.end_overlay(scope);
                 });
+                out.hit_raw(Rect::new(4., 4., 12., 12.), None, 6);
+                let inner = out.begin_hit_children(&6);
+                let scope = out.begin_overlay();
+                out.hit_raw(Rect::new(32., 20., 2., 2.), None, 8);
+                out.end_overlay(scope);
+                out.hit_raw(Rect::new(7., 7., 3., 3.), None, 7);
+                out.end_hit_children(inner);
+                out.end_hit_children(body);
             }
-            out.declare(panel).fill(ctk_scene::Color::rgba(0., 0., 0., 1.)).hit(self.0).finish();
         }
     }
     let mut components = crate::Components::new();
@@ -2223,6 +2226,10 @@ fn retained_overlays_paint_and_hit_above_later_siblings() {
         let hit = |point| assembly.hits.hit_test_owned(point).map(|(_, owner, target, _)| (owner, *target));
         assert_eq!(hit([30., 20.]), Some((1, 3)));
         assert_eq!(hit([70., 20.]), Some((2, 2)));
+        let path = |point| assembly.hits.hit_path(point, &[]).map(|(r,_)| r.target).collect::<Vec<_>>();
+        assert_eq!(path([22.,20.]), [5,3]);
+        assert_eq!(path([32.,21.]), [8]);
+        assert_eq!(path([8.,8.]), [7,6,1]);
     }
 }
 
@@ -2306,7 +2313,7 @@ fn pointer_press_rebuilds_only_interactive_component() {
         }
         fn handle(
             &mut self, _: &mut (), _: Option<&crate::RoutedHit<u8, PressKey>>, _: Rect,
-            input: crate::ComponentInput<'_>,
+            input: crate::ComponentInput<'_, Self::Target, Self::Key>,
         ) -> crate::Update<()> {
             match input {
                 crate::ComponentInput::Pointer(event, _) => match event.phase {
@@ -2588,7 +2595,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
             _: &mut (),
             hit: Option<&RoutedHit<Part, Key>>,
             _: Rect,
-            input: ComponentInput<'_>,
+            input: ComponentInput<'_, Self::Target, Self::Key>,
         ) -> Update<Msg> {
             match input {
                 ComponentInput::Pointer(ev, _) => match ev.phase {
@@ -2655,7 +2662,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         &mut comps,
         &hits, &mut shell,
         &[],
-        PointerEvent::pen(7, PointerPhase::Down, [20.0, 20.0], vp, 100),
+        PointerEvent::pen(7, PointerPhase::Down, [20.0, 20.0], vp, 100_000_100).with_device_ns(100),
         |_, _, _, _, _| false,
         |_, _| (),
     );
@@ -2853,7 +2860,7 @@ fn ignored_long_press_preserves_original_capture_through_physical_up() {
             _: &mut (),
             _: Option<&RoutedHit<Part, Key>>,
             _: Rect,
-            input: ComponentInput<'_>,
+            input: ComponentInput<'_, Self::Target, Self::Key>,
         ) -> Update<Msg> {
             match input {
                 ComponentInput::Pointer(ev, _) => match ev.phase {
@@ -2939,4 +2946,62 @@ fn input_layouts_keep_the_published_contact_origin_across_eviction() {
     assert!(std::sync::Arc::ptr_eq(frames.at(1).unwrap(), &down));
     frames.release();
     assert!(frames.at(1).is_none());
+}
+
+#[test]
+fn pending_directional_claim_drains_each_contact_before_the_next_tap() {
+    use crate::{ClaimProgress, Component, ComponentInput, Components, DirectionalClaim, GestureOffers};
+
+    struct Edge;
+    impl Component for Edge {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = usize;
+
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
+        fn gesture_offers(_: &usize, _: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
+            Some(GestureOffers::TAP | GestureOffers::DRAG)
+        }
+        fn directional_claim(_: &usize, _: &RoutedHit<u8, u8>, _: Rect, _: &PointerEvent) -> Option<DirectionalClaim<Self>> {
+            Some(DirectionalClaim { owner: 1, track: Box::new(|_, _, _| ClaimProgress::Pending) })
+        }
+        fn handle(&mut self, activations: &mut usize, _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
+            match input {
+                ComponentInput::Pointer(event, _) if event.phase == PointerPhase::Down => Update::consumed().with_capture(),
+                ComponentInput::Pointer(event, _) if event.phase == PointerPhase::Up => {
+                    *activations += 1;
+                    Update::consumed().with_release()
+                }
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let mut components = Components::new();
+    components.push(Edge);
+    let mut hits = OwnedHits::new();
+    hits.push(Rect::new(0., 0., 200., 100.), true, None, 1, 1);
+    let mut activations = 0;
+    let route = |components: &mut Components<Edge>, activations: &mut usize, id, phase, x, time| {
+        let event = PointerEvent::touch(id, phase, [x, 25.], [200., 100.], time);
+        let hit = hits.routed_hit_scrolled(event.pos, &[]);
+        let _ = components.route_mounted_pointer(activations, &hits, &[], event, hit);
+    };
+
+    route(&mut components, &mut activations, 1, PointerPhase::Down, 20., 1_000_000);
+    route(&mut components, &mut activations, 1, PointerPhase::Move, 30., 2_000_000);
+    route(&mut components, &mut activations, 2, PointerPhase::Down, 40., 3_000_000);
+    route(&mut components, &mut activations, 1, PointerPhase::Up, 30., 4_000_000);
+    assert!(components.has_capture(), "second contact is still down");
+    route(&mut components, &mut activations, 2, PointerPhase::Up, 40., 5_000_000);
+    assert!(!components.has_capture());
+    assert_eq!(activations, 0);
+
+    route(&mut components, &mut activations, 2, PointerPhase::Down, 40., 6_000_000);
+    route(&mut components, &mut activations, 2, PointerPhase::Up, 40., 7_000_000);
+    assert_eq!(activations, 1);
+    assert!(!components.has_capture());
 }

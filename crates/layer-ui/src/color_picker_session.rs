@@ -1,5 +1,4 @@
 //! Shared color-picking ownership, reversible previews and tool restoration.
-//! Hosts recognize a hold; no clocks, GTK widgets or display captures live here.
 use super::*;
 use layer_core::Point;
 use layer_render::{ColorPickerOverlay, ColorSampleSource};
@@ -34,8 +33,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.cancel_layer_gesture()?;
         // Contacts already resting on the canvas must not resume navigation
         // after picking. This also invalidates their pending native holds.
-        self.touch.clear();
-        self.interaction.gestures.fail();
+        self.touch.cancel_navigation();
         self.eyedropper.cancel();
         self.eyedropper.preview_only = true;
         let previous = self.layer_interaction.tool;
@@ -221,6 +219,29 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    pub(super) fn hold_finger_picker(&mut self, id: u64, position: [f32; 2], time_ns: u64) -> Result<UiChange, String> {
+        if self.targeted_curve.is_some() || self.eyedropper.picking.previous.is_some() && self.eyedropper.calibration.is_none()
+            || self.eyedropper.calibration.is_some() && self.eyedropper.picking.consumed.as_slice() != [(PointerKind::Touch, id)] {
+            return Ok(UiChange::default());
+        }
+        let mut reply = InputReply::default();
+        if self.finger.owns(id) { self.withdraw_finger(&mut reply)?; }
+        reply.change.cancel_finger = reply.cancel_paint.then_some(id);
+        self.cancel_fill_finger(id, position, time_ns);
+        if self.interaction.pointer.is_none() && self.require_idle().is_ok() {
+            if self.eyedropper.calibration.is_none() {
+                self.start_picker()?;
+                self.eyedropper.picking.consumed.push((PointerKind::Touch, id));
+            }
+            self.eyedropper.picking.touch = Some(id);
+            self.eyedropper.picking.touch_offset = self.eyedropper.finger_offset.unwrap_or_else(|| crate::finger_loupe_offset(None, self.surface_scale()));
+            self.picker_position(position);
+            let change = self.changed(regions::COLOR_PREVIEW | regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION, true);
+            reply.change = merge_change(reply.change, change);
+        }
+        Ok(reply.change)
+    }
+
     pub(super) fn color_picker_input(
         &mut self,
         input: &UiInput,
@@ -228,29 +249,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.targeted_curve.is_some() {return self.targeted_curve_input(input);}
         let mut changed = regions::COLOR_PREVIEW;
         match *input {
-            UiInput::ColorPickerHold {
-                id,
-                position,
-                offset,
-            } => {
-                if !offset.is_finite()
-                    || offset < 0.
-                    || !position.into_iter().all(f32::is_finite)
-                    || (self.eyedropper.calibration.is_none() && (self.eyedropper.picking.previous.is_some() || !self.touch.is_only_contact(id)))
-                    || (self.eyedropper.calibration.is_some() && self.eyedropper.picking.consumed.as_slice() != [(PointerKind::Touch, id)])
-                    || self.interaction.pointer.is_some()
-                    || self.state.settings_open
-                    || self.require_idle().is_err()
-                {
-                    return Ok(None);
-                }
-                if self.eyedropper.calibration.is_none() { self.start_picker()?; }
-                self.eyedropper.picking.touch = Some(id);
-                self.eyedropper.picking.touch_offset = offset;
-                self.eyedropper.picking.consumed.push((PointerKind::Touch, id));
-                self.picker_position(position);
-                changed |= regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION;
-            }
             UiInput::Blur => {
                 self.eyedropper.picking.consumed.clear();
                 // Continue the ordinary blur route to release navigation and keys.

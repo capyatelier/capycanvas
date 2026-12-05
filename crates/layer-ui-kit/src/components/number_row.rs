@@ -241,6 +241,26 @@ impl<'a> PenDynamicsButton<'a> {
     }
 }
 
+pub struct PanelPopover { pub outline: ctk_scene::PopupOutline, pub content: Rect }
+
+impl PanelPopover {
+    fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect, width: f32, height: f32) -> Self {
+        let menu = theme.popup_menu_style(crate::CapyMenu::Button, None);
+        let inset = theme.metrics.spacing.panel_inset + menu.surface_border.width;
+        let surface = ctk::PopoverSurface::place(opener, ctk_scene::Size::new(width + inset*2., height + inset*2.),
+            viewport, theme.metrics.spacing.panel_inset, &menu);
+        ctx.record_damage(surface.ink_bounds(&menu).intersect(viewport));
+        surface.paint(ctx, &menu);
+        Self { outline: surface.outline, content: surface.outline.rect.expand(-inset) }
+    }
+
+    pub fn number<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect) -> Self {
+        let mut p = Self::paint(ctx, theme, opener, viewport, 220. + 24., NUMBER_ROW_HEIGHT + 24.);
+        p.content = p.content.expand(-12.);
+        p
+    }
+}
+
 pub struct PenDynamicsPopover {
     pub outline: ctk_scene::PopupOutline,
     first: Rect,
@@ -249,17 +269,12 @@ pub struct PenDynamicsPopover {
 impl PenDynamicsPopover {
     pub fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect,
         title: &str, setting: &layer_ui::ToolSetting) -> Self {
-        let menu = theme.popup_menu_style(crate::CapyMenu::Button, None);
         let m = &theme.metrics;
         let pitch = m.control_height + m.spacing.sm;
         let header = m.typography.header.line_height + m.spacing.sm + m.typography.caption.line_height + m.spacing.md;
-        let inset = m.spacing.panel_inset + menu.surface_border.width;
-        let height = inset * 2. + 10. + header + setting.details.dynamics.len() as f32 * pitch - m.spacing.sm + 12.;
-        let surface = ctk::PopoverSurface::place(opener, ctk_scene::Size::new(280. + (12. + inset) * 2., height), viewport, m.spacing.panel_inset, &menu);
-        let bounds = surface.outline.rect;
-        ctx.record_damage(surface.ink_bounds(&menu).intersect(viewport));
-        surface.paint(ctx, &menu);
-        let content = bounds.expand(-inset);
+        let height = 10. + header + setting.details.dynamics.len() as f32 * pitch - m.spacing.sm + 12.;
+        let surface = PanelPopover::paint(ctx, theme, opener, viewport, 280. + 24., height);
+        let content = surface.content;
         let line = |y, height| Rect::new(content.x + 12., y, (content.width - 24.).max(0.), height);
         let heading = line(content.y + 10., m.typography.header.line_height);
         let sub = line(heading.max_y() + m.spacing.sm, m.typography.caption.line_height);
@@ -299,10 +314,9 @@ impl NumberRowLayout {
         if kind == NumericKind::Slider {
             let layout = ctk::LabeledSliderLayout::row(rect, m.typography.body.line_height, 4.0, Some(readout_w));
             let tr = layout.track_rect;
-            let top = tr.y - m.spacing.md;
             let label_rect = Rect { width: (layout.readout_rect.x - rect.x).max(0.), ..layout.label_rect };
             return Self { label_rect, readout_rect: layout.readout_rect, track_rect: Some(tr), dial_rect: None,
-                hit_rect: Rect::new(rect.x, top, (layout.readout_rect.x - rect.x).max(tr.width), rect.max_y() - top) };
+                hit_rect: layout.row_track_hit(rect) };
         }
         let is_dial = kind == NumericKind::Dial;
         let header_h = NUMBER_HEADER_HEIGHT.min(rect.height);

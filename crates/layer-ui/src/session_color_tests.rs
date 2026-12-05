@@ -1469,3 +1469,20 @@ fn scoped_transparent_wheel_keeps_remembered_paint_and_rolls_back_its_own_contac
         assert_eq!(s.state.display_colors(), &original);
     }
 }
+
+#[test]
+fn history_chords_stay_on_the_pressed_color_surface() {
+    let mut s = session(Platform::Gtk);
+    let original = s.state.colors.foreground;
+    wheel_drag(&mut s, &[[150., 90.]]);
+    let edited = s.state.colors.foreground;
+    assert_ne!(edited, original);
+    for (phase, surface, id) in [(ContactPhase::Down, 7, 1), (ContactPhase::Down, 8, 2),
+        (ContactPhase::Up, 7, 1), (ContactPhase::Up, 8, 2)] {
+        s.input(UiInput::ColorTouch { surface, id, phase, position: [40. * id as f32, 20.], time_ns: 10_000_000 + id }).unwrap();
+    }
+    assert_eq!(s.state.colors.foreground, edited);
+    assert!(color_tap(&mut s, 2, 0.));
+    assert_eq!(s.state.colors.foreground, original);
+    assert!(!color_touch(&mut s, 1, ContactPhase::Up, [40., 0.], 90).handled);
+}

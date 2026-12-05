@@ -4,7 +4,6 @@
 use layer_engine::{PenPhase, ViewTransform};
 use layer_render::ViewState;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 pub const MIN_ZOOM: f32 = 0.01;
 pub const MAX_ZOOM: f32 = 16.0;
@@ -265,106 +264,51 @@ impl Camera {
     }
 }
 
-/// A single finger never paints or pans. Adding/removing fingers rebases the
-/// two-touch gesture, so changing pointer identities cannot jump the canvas.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Navigation { #[default] Available, Active, Blocked }
+
 #[derive(Default)]
 pub struct TouchGesture {
-    points: BTreeMap<u64, [f32; 2]>,
+    pub(crate) contacts: contact_gestures::Contacts,
     rotation: layer_core::RotationSnap,
+    navigation: Navigation,
 }
 impl TouchGesture {
-    pub fn is_active(&self) -> bool {
-        !self.points.is_empty()
-    }
-    pub fn clear(&mut self) {
-        self.points.clear();
+    pub fn is_active(&self) -> bool { self.navigation == Navigation::Active && self.contacts.active() }
+    pub fn clear(&mut self) { self.contacts.clear(); self.navigation = Navigation::Available; self.reset_rotation(); }
+    pub(crate) fn cancel_navigation(&mut self) {
+        self.contacts.cancel();
+        self.navigation = Navigation::Blocked;
         self.reset_rotation();
     }
-
     pub(crate) fn reset_rotation(&mut self) { self.rotation.reset(); }
-
-    pub(crate) fn is_only_contact(&self, id: u64) -> bool {
-        self.points.len() == 1 && self.points.contains_key(&id)
+    pub(crate) fn sample(&mut self, id: u64, phase: crate::ContactPhase, position: [f32;2], time_ns: u64, policy: crate::TouchPolicy, eligible: bool) -> Option<contact_gestures::Intent> {
+        if !self.contacts.active() { self.navigation = Navigation::Available; }
+        if phase != crate::ContactPhase::Move { self.reset_rotation(); }
+        let intent = self.contacts.contact(id, phase.into(), Some(position), time_ns, policy.into(), eligible);
+        if !self.contacts.active() { self.navigation = Navigation::Available; }
+        intent
     }
-
-    pub(crate) fn contact_position(&self,id:u64)->Option<[f32;2]> {self.points.get(&id).copied()}
-
-    pub(crate) fn release(&mut self, id: u64) {
-        if self.points.remove(&id).is_some() { self.reset_rotation(); }
-    }
-
-    pub fn update(
-        &mut self,
-        camera: &mut Camera,
-        id: u64,
-        phase: PenPhase,
-        point: [f32; 2],
-        single_pan: bool,
-        settings: &crate::Settings,
-    ) -> bool {
-        // Cancellation may have no usable coordinates. Retire the contact
-        // before validating positions or interpreting any camera movement.
-        if matches!(phase, PenPhase::Up | PenPhase::Cancel) {
-            self.release(id);
-            return false;
-        }
-        if !point.into_iter().all(f32::is_finite) {
-            return false;
-        }
-        let before = self.pair();
-        let previous = self.points.get(&id).copied();
-        match phase {
-            PenPhase::Down => {
-                self.points.insert(id, point);
-                self.reset_rotation();
-            }
-            PenPhase::Move => {
-                if let Some(value) = self.points.get_mut(&id) {
-                    *value = point;
-                } else {
-                    return false;
-                }
-            }
-            PenPhase::Up | PenPhase::Cancel | PenPhase::Hover => return false,
-        }
-        if phase != PenPhase::Move {
-            return false;
-        }
-        if single_pan
-            && self.points.len() == 1
-            && let Some(previous) = previous
-        {
-            return camera.gesture(previous, point, 1.0, 0.0).is_ok();
-        }
-        let (Some([a, b]), Some([c, d])) = (before, self.pair()) else {
+    pub(crate) fn apply(&mut self, camera: &mut Camera, single_pan: bool, settings: &crate::Settings) -> bool {
+        if !self.contacts.active() || self.navigation == Navigation::Blocked { return false; }
+        self.navigation = Navigation::Active;
+        let Some(motion) = self.contacts.transform() else {
+            if self.contacts.decided() == Some(contact_gestures::Intent::Transform) { self.reset_rotation(); }
             return false;
         };
-        let before_length = (b[0] - a[0]).hypot(b[1] - a[1]);
-        let after_length = (d[0] - c[0]).hypot(d[1] - c[1]);
-        if before_length < 4.0 || after_length < 4.0 {
-            self.reset_rotation();
-            return false;
-        }
-        let center = |a: [f32; 2], b: [f32; 2]| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
-        let rotation = (d[1] - c[1]).atan2(d[0] - c[0]) - (b[1] - a[1]).atan2(b[0] - a[0]);
-        camera
-            .rotation_gesture(
-                center(a, b),
-                center(c, d),
-                after_length / before_length,
-                if settings.rotate_with_two_fingers {rotation} else {0.},
-                settings.rotate_with_two_fingers && settings.snap_rotation,
-                &mut self.rotation,
-            )
-            .is_ok()
+        if self.contacts.repeat_fingers() == 1 { return single_pan && camera.gesture(motion.from, motion.to, 1., 0.).is_ok(); }
+        camera.rotation_gesture(motion.from, motion.to, motion.scale,
+            if settings.rotate_with_two_fingers { motion.rotation } else { 0. },
+            settings.rotate_with_two_fingers && settings.snap_rotation, &mut self.rotation).is_ok()
     }
-
-    fn pair(&self) -> Option<[[f32; 2]; 2]> {
-        if self.points.len() != 2 {
-            return None;
-        }
-        let mut values = self.points.values();
-        Some([*values.next()?, *values.next()?])
+    pub fn update(&mut self, camera: &mut Camera, id: u64, phase: PenPhase, point: [f32; 2], single_pan: bool, settings: &crate::Settings) -> bool {
+        let phase = match phase {
+            PenPhase::Down => crate::ContactPhase::Down, PenPhase::Move => crate::ContactPhase::Move,
+            PenPhase::Up => crate::ContactPhase::Up, PenPhase::Cancel => crate::ContactPhase::Cancel,
+            PenPhase::Hover => return false,
+        };
+        self.sample(id, phase, point, 0, crate::TouchPolicy { slop: f32::EPSILON, ..Default::default() }, true);
+        self.apply(camera, single_pan, settings)
     }
 }
 

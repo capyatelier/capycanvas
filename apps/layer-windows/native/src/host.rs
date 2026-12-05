@@ -732,11 +732,15 @@ pub unsafe extern "C" fn capy_create(
     width: u32,
     height: u32,
     scale: f32,
+    vertical_dpi: f32,
     launch: u64,
 ) -> u64 {
     match catch_unwind(AssertUnwindSafe(|| unsafe {
         let mut launch=borrow::<CapyLaunch>(launch)?;
-        CapyHost::new(width,height,scale,&mut launch)
+        CapyHost::new(width,height,scale,&mut launch).map(|mut host| {
+            host.native.finger_dpi = vertical_dpi;
+            host
+        })
     })) {
         Ok(Ok(host)) => match handles::insert(host) {Ok(handle)=>handle.raw(),Err(error)=> {fail(error);0}},
         Ok(Err(e)) => {
@@ -958,6 +962,7 @@ pub unsafe extern "C" fn capy_resize(
     width: u32,
     height: u32,
     scale: f32,
+    vertical_dpi: f32,
 ) -> i32 {
     guard(host, |host| {
         if width == 0 || height == 0 || !scale.is_finite() || scale <= 0.0 {
@@ -965,6 +970,7 @@ pub unsafe extern "C" fn capy_resize(
         }
         host.target = None;
         host.scale = scale;
+        host.native.finger_dpi = vertical_dpi;
         host.native.resize(width, height, scale)?;
         host.native.session.set_touch_policy(touch_policy(scale))?;
         if let Some(config) = &mut host.config {
@@ -2469,7 +2475,7 @@ mod handle_tests {
         for scale in [1., 1.5, 2., 1.] {
             for (drift, tap) in [(0., true), (6., true), (10., false)] {
                 let owner = Owner::new(1600, 1000);
-                assert_eq!(unsafe { capy_resize(owner.0, 1600, 1000, scale) }, 0);
+                assert_eq!(unsafe { capy_resize(owner.0, 1600, 1000, scale, 96.) }, 0);
                 let row = borrow::<CapyHost>(owner.0).unwrap().native.session.state().layers.iter().find(|row| row.editing).unwrap().id;
                 let dx = drift * scale;
                 for (phase, dx, ms) in [("down", 0., 0), ("move", dx, 30), ("up", dx, 60)] {
@@ -2708,7 +2714,7 @@ mod handle_tests {
                 assert_eq!(capy_query(raw,std::ptr::null()),0);
                 assert_eq!(capy_launch_view(raw),0);
                 assert_eq!(capy_launch_localization(raw),0);
-                assert_eq!(capy_create(0,0,1.,raw),0);
+                assert_eq!(capy_create(0,0,1.,96.,raw),0);
                 capy_destroy(raw);capy_launch_free(raw);
             }
         }

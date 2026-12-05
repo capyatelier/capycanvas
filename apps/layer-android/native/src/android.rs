@@ -1238,8 +1238,10 @@ pub extern "system" fn Java_art_capycanvas_Native_touchPolicy(
     handle: jlong,
     tap_ms: jint,
     slop: jfloat,
+    vertical_dpi: jfloat,
 ) {
     crate::jni_entry!(env, handle, capy_app, {
+    capy_app.host.finger_dpi = vertical_dpi;
     let result = capy_app.host.session.set_touch_policy(layer_ui::TouchPolicy {
         tap_ms: tap_ms.max(0) as u32,
         slop,

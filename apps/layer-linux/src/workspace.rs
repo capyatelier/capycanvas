@@ -2168,7 +2168,7 @@ impl Workspace {
 
     pub fn interact(self: &Rc<Self>, input: UiInput) -> InputReply {
         if let Some(dialog) = self.visible_dialog()
-            && (matches!(input, UiInput::Pointer { phase: ContactPhase::Down | ContactPhase::Move, .. } | UiInput::ColorPickerHold { .. })
+            && (matches!(input, UiInput::Pointer { phase: ContactPhase::Down | ContactPhase::Move, .. })
                 || (dialog != self.preferences.dialog && !self.preferences.recording() && matches!(input, UiInput::Key { pressed: true, .. }))) {
             return InputReply { handled: true, ..Default::default() };
         }
@@ -2281,10 +2281,9 @@ impl Workspace {
     }
 
     pub fn set_touch_policy(&self, policy: layer_ui::TouchPolicy) {
-        if let Some(gpu) = self.gpu.borrow_mut().as_mut()
-            && let Err(error) = gpu.session.set_touch_policy(policy)
-        {
-            eprintln!("{error}");
+        if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
+            gpu.session.set_finger_loupe_offset(crate::color_picker::finger_offset(self));
+            if let Err(error) = gpu.session.set_touch_policy(policy) { eprintln!("{error}"); }
         }
     }
 
@@ -2785,7 +2784,10 @@ impl Workspace {
                         g.render(area, now, scheduled, interaction)
                     });
                     match result {
-                        Some(Ok(change)) => this.changed(Ok(change)),
+                        Some(Ok(change)) => {
+                            if let Some(id) = change.cancel_finger { this.input.cancel_finger(&this, id); }
+                            this.changed(Ok(change));
+                        }
                         Some(Err(error)) => {
                             this.gpu_error(&error);
                             this.frame_timer.borrow_mut().take();

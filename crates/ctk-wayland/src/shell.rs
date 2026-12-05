@@ -1,5 +1,5 @@
 use crate::a11y::AccessibilityBridge;
-use crate::clock::{EventFdLoopWaker, LinuxClock, monotonic_ns, thread_cpu_ms, wayland_event_bucket_ns};
+use crate::clock::{EventFdLoopWaker, LinuxClock, monotonic_ns, thread_cpu_ms, WaylandEventClock};
 use crate::tablet::{TabletRegistry, TabletSurface};
 use calloop::channel::Event as ChannelEvent;
 use calloop::{EventLoop, LoopHandle, LoopSignal};
@@ -1707,6 +1707,9 @@ struct ShellState {
     ui_tx: ShellUiSender,
     router: InputRouter,
     content_sink: Option<Arc<dyn ContentEventSink>>,
+    pointer_clock: WaylandEventClock,
+    touch_clock: WaylandEventClock,
+    keyboard_clock: WaylandEventClock,
     qh: QueueHandle<ShellState>,
     wl_compositor: WlCompositor,
     shm: Option<WlShm>,
@@ -2357,6 +2360,9 @@ fn run_shell(
         comp_tx,
         ui_tx,
         router,
+        pointer_clock: Default::default(),
+        touch_clock: Default::default(),
+        keyboard_clock: Default::default(),
         content_sink: None,
         qh: qh.clone(),
         wl_compositor,
@@ -2964,6 +2970,7 @@ impl Dispatch<WlSeat, ()> for ShellState {
         {
             let now = monotonic_ns();
             if !caps.contains(wl_seat::Capability::Pointer) && let Some(pointer) = state.pointer.take() {
+                state.pointer_clock = Default::default();
                 if let Some(pinch) = state.pinch.take() {
                     pinch.destroy();
                 }
@@ -2980,11 +2987,13 @@ impl Dispatch<WlSeat, ()> for ShellState {
                 release_seat_device(pointer, wl_pointer::REQ_RELEASE_SINCE, WlPointer::release, conn);
             }
             if !caps.contains(wl_seat::Capability::Touch) && let Some(touch) = state.touch.take() {
+                state.touch_clock = Default::default();
                 state.serials.clear_all_touches();
                 state.route_input(RouterInput::TouchCancelAll { scale: state.scale as f32, time: InputTimestamp::same(now) }, conn);
                 release_seat_device(touch, wl_touch::REQ_RELEASE_SINCE, WlTouch::release, conn);
             }
             if !caps.contains(wl_seat::Capability::Keyboard) && let Some(keyboard) = state.keyboard.take() {
+                state.keyboard_clock = Default::default();
                 state.xkb_state = None;
                 state.key_repeat = None;
                 state.cached_modifiers = KeyModifiers::default();
@@ -3075,7 +3084,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 surface_y,
             } => {
                 let now = monotonic_ns();
-                let event_ns = wayland_event_bucket_ns(now, time);
+                let event_ns = state.pointer_clock.timestamp_ns(time, now);
                 let position_logical = [surface_x as f32, surface_y as f32];
                 if state.router.pointer_surface().is_none()
                     && (state.pending_resizing || state.resize_edge_at(position_logical).is_some())
@@ -3116,7 +3125,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 state: WEnum::Value(btn_state),
             } => {
                 let now = monotonic_ns();
-                let event_ns = wayland_event_bucket_ns(now, time);
+                let event_ns = state.pointer_clock.timestamp_ns(time, now);
                 let pressed = btn_state == wl_pointer::ButtonState::Pressed;
                 let modifiers = state.current_modifiers();
                 if pressed {
@@ -3182,7 +3191,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 value,
             } => {
                 let now = monotonic_ns();
-                let event_ns = wayland_event_bucket_ns(now, time);
+                let event_ns = state.pointer_clock.timestamp_ns(time, now);
                 let delta_logical = match axis {
                     wl_pointer::Axis::VerticalScroll => [0.0, value as f32],
                     wl_pointer::Axis::HorizontalScroll => [value as f32, 0.0],
@@ -3219,7 +3228,7 @@ impl Dispatch<WlTouch, ()> for ShellState {
         let scale = state.scale as f32;
         match event {
             wl_touch::Event::Down { serial, time, surface, id, x, y } => {
-                let event_ns = wayland_event_bucket_ns(now, time);
+                let event_ns = state.touch_clock.timestamp_ns(time, now);
                 let pos = [x as f32, y as f32];
                 let popup_surface = state.classify_popup_surface(&surface);
                 let mut press_grant = None;
@@ -3251,7 +3260,7 @@ impl Dispatch<WlTouch, ()> for ShellState {
                 );
             }
             wl_touch::Event::Motion { time, id, x, y } => {
-                let event_ns = wayland_event_bucket_ns(now, time);
+                let event_ns = state.touch_clock.timestamp_ns(time, now);
                 state.route_input(
                     RouterInput::Touch {
                         slot: id,
@@ -3267,7 +3276,7 @@ impl Dispatch<WlTouch, ()> for ShellState {
             }
             wl_touch::Event::Up { time, id, .. } => {
                 state.serials.clear_touch_down(id);
-                let event_ns = wayland_event_bucket_ns(now, time);
+                let event_ns = state.touch_clock.timestamp_ns(time, now);
                 state.route_input(
                     RouterInput::Touch {
                         slot: id,
@@ -3361,7 +3370,7 @@ impl Dispatch<WlKeyboard, ()> for ShellState {
                     wl_keyboard::KeyState::Released => ctk::KeyEvent::End(ctk::KeyEnd::Released(keysym)),
                     _ => return,
                 };
-                state.route_input(RouterInput::Key { key, time_ns: wayland_event_bucket_ns(monotonic_ns(), time) }, conn);
+                state.route_input(RouterInput::Key { key, time_ns: state.keyboard_clock.timestamp_ns(time, monotonic_ns()) }, conn);
             }
             _ => {}
         }

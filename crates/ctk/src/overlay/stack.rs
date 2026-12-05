@@ -3,7 +3,8 @@ use std::hash::Hash;
 use accesskit::{Action, HasPopup, Node, NodeId, Role};
 use ctk_scene::{IconId, PopupOutline, PopupPointer, Radii, Rect, SceneTransaction, Size, TextMeasureRequest, TextStyle};
 
-use crate::{DEFAULT_DRAG_SLOP, GestureArbiter, GestureDecision, PointerPhase, PointerSource, ScrollExtent};
+use crate::{PointerPhase, ScrollExtent};
+use contact_gestures::{Axis, Contacts, Intent, Phase, Policy};
 use crate::a11y::{FocusPriority, TreeBuilder, ak_rect, set_click_enabled, toggled};
 use crate::mount::{MountId, MountRegistry};
 use crate::overlay::menu::MenuPopup;
@@ -485,11 +486,11 @@ pub enum MenuKeyOutcome<A> {
     Activated { action: Option<A>, keep_open: bool },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct MenuTouch {
-    contact: u64,
+    origin_y: f32,
     target: Option<MenuTouchTarget>,
-    gesture: GestureArbiter,
+    contacts: Contacts,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -834,38 +835,41 @@ impl<M, A> PopupStack<M, A> {
         self.scroll_pane_to(level, self.menus[level].scroll_y + delta_y)
     }
 
-    pub fn touch_menu(&mut self, contact: u64, phase: PointerPhase, pos: [f32; 2], now_ns: u64) -> Option<[f32; 2]> {
+    pub fn touch_menu(&mut self, contact: u64, phase: PointerPhase, pos: [f32; 2], device_ns: u64) -> Option<[f32; 2]> {
         let bounds = self.menu_bounds()?;
         let world = [pos[0] + bounds.x, pos[1] + bounds.y];
+        let policy = Policy::logical(1.);
         if phase == PointerPhase::Down {
             if self.touch.is_none() {
                 let target = self.hit_pane(pos).map(|(level, row)| {
                     let pane = &self.menus[level];
                     MenuTouchTarget { pane: pane.id, rows_id: pane.rows_id, row, start_scroll: pane.scroll_y }
                 });
-                self.touch = Some(MenuTouch { contact, target, gesture: GestureArbiter::new(world, now_ns, DEFAULT_DRAG_SLOP) });
+                let mut contacts = Contacts::default();
+                contacts.contact(contact, Phase::Down, Some(world), device_ns, policy, true);
+                self.touch = Some(MenuTouch { origin_y: world[1], target, contacts });
             }
             return None;
         }
-        if self.touch.as_ref()?.contact != contact { return None; }
+        if !self.touch.as_ref()?.contacts.only(contact) { return None; }
         let mut touch = self.touch.take()?;
         if matches!(phase, PointerPhase::Cancel | PointerPhase::Leave) { return None; }
         let pane = match touch.target {
             Some(target) => {
-                let (level, model) = self.visible_menus().find(|(_, p)| p.id == target.pane && p.rows_id == target.rows_id)?;
-                Some((level, target, model.logical_size[1] < model.natural_size[1]))
+                let (level, _) = self.visible_menus().find(|(_, p)| p.id == target.pane && p.rows_id == target.rows_id)?;
+                Some((level, target))
             }
             None => None,
         };
-        let decision = touch.gesture.arbitrate(world, PointerSource::Touch { id: contact },
-            false, false, pane.is_some_and(|(_, _, scrollable)| scrollable), false);
-        if decision == GestureDecision::VerticalScroll && let Some((level, target, _)) = pane {
-            self.scroll_pane_to(level, target.start_scroll + touch.gesture.origin[1] - world[1]);
+        let phase = if phase == PointerPhase::Move { Phase::Move } else { Phase::Up };
+        touch.contacts.contact(contact, phase, Some(world), device_ns, policy, true);
+        if touch.contacts.decided() == Some(Intent::Drag(Axis::Vertical)) && let Some((level, target)) = pane {
+            self.scroll_pane_to(level, target.start_scroll + touch.origin_y - world[1]);
         }
-        if phase == PointerPhase::Move {
+        if phase == Phase::Move {
             self.touch = Some(touch);
-        } else if decision == GestureDecision::Undecided {
-            let initial_hit = pane.map(|(level, target, _)| (level, target.row));
+        } else if touch.contacts.stationary() {
+            let initial_hit = pane.map(|(level, target)| (level, target.row));
             if self.hit_pane(pos) == initial_hit { return Some(pos); }
         }
         None
@@ -1425,6 +1429,36 @@ mod tests {
             let spans = |pt| { let mut covered = false; surface.outline.input_rects(|r| covered |= r.contains(pt)); covered };
             assert!(spans(point) && !spans([body.x + 0.5, body.y + 0.5]));
         }
+    }
+
+    #[test]
+    fn popup_touch_keeps_its_first_axis_until_release() {
+        let viewport = Rect::new(0., 0., 320., 240.);
+        let style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let mut stack = PopupStack::new();
+        stack.set_viewport(viewport);
+        let rows = (0..40).map(|n| PopupItemSpec::command(format!("Row {n}"), Some(n))).collect();
+        stack.open_menu((), "Menu".into(), vec![rows], Rect::new(0., 0., 20., 20.), &style, 1);
+        let pane = stack.root_menu().unwrap();
+        assert!(pane.logical_size[1] < pane.natural_size[1]);
+        let row = pane.items[2].rect;
+        let at = pane.placement(viewport).rect;
+        let surface = stack.menu_bounds().unwrap();
+        let start = [at.x - surface.x + row.x + 10., at.y - surface.y + row.y + row.height / 2.];
+        assert_eq!(stack.hit_pane(start), Some((0, Some(2))));
+        stack.touch_menu(7, PointerPhase::Down, start, 1);
+        let horizontal = [start[0] + 30., start[1] - 8.];
+        stack.touch_menu(7, PointerPhase::Move, horizontal, 2);
+        let turn = [start[0], start[1] - 32.];
+        stack.touch_menu(7, PointerPhase::Move, turn, 3);
+        assert_eq!(stack.root_menu().unwrap().scroll_y, 0.);
+        assert_eq!(stack.touch_menu(7, PointerPhase::Up, start, 4), None);
+        stack.touch_menu(7, PointerPhase::Down, start, 5);
+        stack.touch_menu(7, PointerPhase::Move, turn, 6);
+        assert_eq!(stack.root_menu().unwrap().scroll_y, 32.);
+        assert_eq!(stack.touch_menu(7, PointerPhase::Up, turn, 7), None);
+        stack.touch_menu(7, PointerPhase::Down, start, 8);
+        assert_eq!(stack.touch_menu(7, PointerPhase::Up, start, 1_000_000_008), Some(start));
     }
 
     #[test]

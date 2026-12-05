@@ -21,4 +21,5 @@ pub(crate) enum PropertyTarget {
     Bubble(u32),
     Scroll(ScrollAreaKey),
     SliderThumb(MountId, SliderId),
+    SliderMirror(MountId, SliderId),
 }

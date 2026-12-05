@@ -701,6 +701,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
+name = "contact-gestures"
+version = "1.1.0"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -782,6 +786,7 @@ name = "ctk"
 version = "1.1.0"
 dependencies = [
  "accesskit",
+ "contact-gestures",
  "ctk-scene",
  "display-geometry",
  "parley",
@@ -840,6 +845,7 @@ dependencies = [
  "accesskit_unix",
  "calloop",
  "calloop-wayland-source",
+ "contact-gestures",
  "ctk",
  "ctk-runtime",
  "ctk-scene",
@@ -2127,6 +2133,7 @@ dependencies = [
 name = "layer-linux"
 version = "1.1.0"
 dependencies = [
+ "contact-gestures",
  "glib",
  "glib-unix",
  "gtk4",
@@ -2240,6 +2247,7 @@ dependencies = [
 name = "layer-ui"
 version = "1.1.0"
 dependencies = [
+ "contact-gestures",
  "fasteval",
  "flate2",
  "fluent-bundle",

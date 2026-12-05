@@ -75,16 +75,6 @@ pub enum AppInput {
         input_ns: u64,
         now_ns: u64,
     },
-    Touch {
-        id: u64,
-        phase: PointerPhase,
-        pos: [f32; 2],
-        viewport: [f32; 2],
-        press_grant: Option<PressGrant>,
-        presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
-        input_ns: u64,
-        now_ns: u64,
-    },
     Scroll {
         presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         pos: [f32; 2],
@@ -103,7 +93,7 @@ pub enum AppInput {
         input_ns: u64,
         now_ns: u64,
     },
-    PopupGesture { surface: PopupSurface, gesture: PopupGesture, now_ns: u64 },
+    PopupGesture { surface: PopupSurface, gesture: PopupGesture, input_ns: u64, now_ns: u64 },
     PopupMotion {
         slot: PopupSlot,
         generation: u64,
@@ -370,7 +360,6 @@ pub enum UiCoalesceKey {
     PointerMove(PointerSource),
     PointerHover,
     PopupMotion(PopupSlot, u64),
-    TouchMove(u64),
     Scroll(usize, [u32; 2], u8),
     ScrollSync(ScrollAreaKey),
 }
@@ -393,7 +382,6 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> ModelMsg for UiMsg<S, Q> {
             UiMsg::PopupPointerMotion { slot, generation, .. } => {
                 UiCoalesceKey::PopupMotion(*slot, *generation)
             }
-            UiMsg::Touch { id, phase: PointerPhase::Move, .. } => UiCoalesceKey::TouchMove(*id),
             UiMsg::Scroll { presentation, position_logical, modifiers, .. } => {
                 let identity = presentation.as_ref().map_or(0, |receipt| Arc::as_ptr(receipt) as usize);
                 UiCoalesceKey::Scroll(identity, position_logical.map(f32::to_bits), modifier_bits(*modifiers))
@@ -417,14 +405,6 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> ModelMsg for UiMsg<S, Q> {
             ) => {
                 *position_logical = pos;
                 *modifiers = mods;
-                *input_ns = (*input_ns).max(ns);
-                *input_seq = (*input_seq).max(seq);
-            }
-            (
-                UiMsg::Touch { position_logical, input_ns, input_seq, .. },
-                UiMsg::Touch { position_logical: pos, input_ns: ns, input_seq: seq, .. },
-            ) => {
-                *position_logical = pos;
                 *input_ns = (*input_ns).max(ns);
                 *input_seq = (*input_seq).max(seq);
             }
@@ -850,7 +830,7 @@ impl<App: CtkApp> UiLoop<App> {
             UiMsg::PopupGesture { surface, gesture, input_ns } => {
                 if !self.popup_generation_live(surface.slot, surface.generation) { return; }
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
-                DispatchedMsg::input(AppInput::PopupGesture { surface, gesture, now_ns: now }, input_ns)
+                DispatchedMsg::input(AppInput::PopupGesture { surface, gesture, input_ns, now_ns: now }, input_ns)
             }
             UiMsg::PopupPointerMotion { slot, generation, position_logical: pos } => {
                 if !self.popup_generation_live(slot, generation) {
@@ -899,34 +879,6 @@ impl<App: CtkApp> UiLoop<App> {
             UiMsg::ContentFocus => DispatchedMsg::input(AppInput::ContentFocus { now_ns: now }, 0),
             UiMsg::AccessibilityAction(request) => {
                 DispatchedMsg::input(AppInput::AccessibilityAction { request, now_ns: now }, now)
-            }
-            UiMsg::Touch {
-                id,
-                phase,
-                position_logical: pos,
-                press_grant,
-                presentation,
-                input_ns,
-                input_seq,
-            } => {
-                let scene_seq = presentation.as_ref().map_or(0, |receipt| receipt.scene_seq);
-                self.latest_input_ns = self.latest_input_ns.max(input_ns);
-                DispatchedMsg::Input {
-                    input: AppInput::Touch {
-                        id,
-                        phase,
-                        pos,
-                        viewport: vp,
-                        press_grant,
-                        presentation,
-                        input_ns,
-                        now_ns: now,
-                    },
-                    input_ns,
-                    input_seq,
-                    pinned_scene_seq: (phase == PointerPhase::Down && scene_seq != 0)
-                        .then_some((scene_seq, 1)),
-                }
             }
             UiMsg::Scroll {
                 presentation,
@@ -1272,9 +1224,6 @@ mod tests {
             UiMsg::PopupPointerMotion { slot, generation, position_logical } => {
                 format!("popup {slot:?} {generation} {position_logical:?}")
             }
-            UiMsg::Touch { id, phase, position_logical, input_ns, input_seq, .. } => {
-                format!("touch {id} {phase:?} {position_logical:?} {input_ns} {input_seq}")
-            }
             UiMsg::Scroll { position_logical, delta_logical, input_ns, input_seq, .. } => {
                 format!("scroll {position_logical:?} {delta_logical:?} {input_ns} {input_seq}")
             }
@@ -1322,15 +1271,7 @@ mod tests {
             input_ns: ns,
             input_seq: ns,
         };
-        let touch_move = |id, x, ns| UiMsg::Touch {
-            id,
-            phase: PointerPhase::Move,
-            position_logical: [x, 0.0],
-            press_grant: None,
-            presentation: None,
-            input_ns: ns,
-            input_seq: ns,
-        };
+        let touch_move = |id, x, ns| pointer(PointerPhase::Move, PointerSource::Touch { id }, x, ns);
         let scroll = |dy, ns| UiMsg::Scroll {
             presentation: None,
             pins: 0,
@@ -1393,9 +1334,9 @@ mod tests {
                 "snapshot 2",
                 "viewport [10, 20] 2",
                 "snapshot 3",
-                "touch 1 Move [1.0, 0.0] 10 10",
-                "touch 2 Move [2.0, 0.0] 11 11",
-                "touch 1 Move [4.0, 0.0] 12 12",
+                "pointer Move Touch { id: 1 } [1.0, 0.0] 10 10",
+                "pointer Move Touch { id: 2 } [2.0, 0.0] 11 11",
+                "pointer Move Touch { id: 1 } [4.0, 0.0] 12 12",
                 "hover None 20",
                 "popup Menu 1 [1.0, 1.0]",
                 "popup Menu 2 [3.0, 3.0]",
@@ -1618,6 +1559,7 @@ mod tests {
 
         fn handle_input(&mut self, input: AppInput) -> InputOutcome<&'static str> {
             let (tag, out) = match input {
+                AppInput::Pointer { source: PointerSource::Touch { .. }, .. } => ("touch", InputOutcome::default()),
                 AppInput::Pointer { phase: PointerPhase::Down, .. } => {
                     (
                         "pointer",
@@ -1650,7 +1592,6 @@ mod tests {
                     self.tooltip_anchor = pos.map(|p| Rect::new(p[0], p[1], 40., 20.));
                     ("hover", InputOutcome::default())
                 },
-                AppInput::Touch { .. } => ("touch", InputOutcome::default()),
                 AppInput::Scroll { delta, .. } => {
                     self.scroll_offset = (self.scroll_offset + delta[1]).clamp(0.0, 80.0);
                     (
@@ -1973,8 +1914,9 @@ mod tests {
                 modifiers: KeyModifiers::default(),
                 input_ns: 140,
             },
-            UiMsg::Touch {
-                id: 7,
+            UiMsg::Pointer {
+                source: PointerSource::Touch { id: 7 },
+                modifiers: KeyModifiers::default(),
                 phase: PointerPhase::Down,
                 position_logical: [15.0, 25.0],
                 press_grant: None,

@@ -22,8 +22,8 @@ struct ColorWheelInput: UIViewRepresentable {
         var pick: (UInt32, CGPoint, CGFloat) -> Void = { _, _, _ in }
         var phase: (String) -> Void = { _ in }
         let contact = Contact()
-        private var touchInput: ColorTouchRecognizer?
-        var touchesClaimed: Bool { touchInput?.surface?.claimed == true }
+        private var touchInput: PanelTouchRecognizer?
+        var touchesClaimed: Bool { touchInput?.sharesClaim == true }
         var size: CGFloat { min(bounds.width, bounds.height) }
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -36,12 +36,7 @@ struct ColorWheelInput: UIViewRepresentable {
             touchInput == nil ? hit(point) != 0 : hypot(point.x - bounds.midX, point.y - bounds.midY) <= size / 2
         }
         func attach(_ surface: ColorTouchSurface?) {
-            guard touchInput?.surface !== surface else { return }
-            if let touchInput { removeGestureRecognizer(touchInput); touchInput.surface?.remove(self); self.touchInput = nil }
-            guard let surface else { return }
-            let recognizer = ColorTouchRecognizer(surface: surface)
-            addGestureRecognizer(recognizer); touchInput = recognizer
-            surface.onClaim(self) { [weak self] in self?.contact.cancel() }
+            touchInput = PanelTouchRecognizer.attach(touchInput, to: self, surface: surface) { [weak self] in self?.contact.cancel() }
         }
         func hit(_ point: CGPoint) -> UInt32 {
             capy_apple_color_hit(Float(point.x), Float(point.y), Float(size), shape)

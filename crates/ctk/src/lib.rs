@@ -27,9 +27,10 @@ pub mod widget;
 pub mod window_chrome;
 
 pub use a11y::{FocusPriority, TreeBuilder};
+pub use contact_gestures::{Axis as GestureAxis, Intent as GestureIntent, Policy as GesturePolicy};
 pub use anim::{AnimProp, Curve, Transition};
 pub use component::{
-    BuildInputs, Component, ComponentInput, Components, ScrollController, ScrollView, SliderController,
+    BuildInputs, Component, ComponentInput, Components, ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers, ScrollController, ScrollView, SliderController,
     SliderGroup, SliderHit, controls_revision,
 };
 pub use coords::{
@@ -37,7 +38,7 @@ pub use coords::{
 };
 pub use dispatch::{
     CaptureCursorPolicy, CaptureTransition, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DEFAULT_DRAG_SLOP,
-    DoubleClickTracker, Effect, GestureArbiter, GestureDecision, MouseButton, OptimisticDrag,
+    DoubleClickTracker, Effect, MouseButton, OptimisticDrag,
     PointerEvent, PointerPhase, PointerSource, ScrollInput, button_pointer_update, click_button_pointer,
 };
 pub use epoch::{

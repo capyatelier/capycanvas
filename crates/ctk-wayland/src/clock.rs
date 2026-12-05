@@ -17,20 +17,19 @@ pub(crate) fn monotonic_ns() -> u64 {
         .saturating_add(time.tv_nsec.max(0) as u64)
 }
 
-pub(crate) fn wayland_event_bucket_ns(now_ns: u64, wl_time_ms: u32) -> u64 {
-    if wl_time_ms == 0 || now_ns < 1_000_000 {
-        return now_ns;
+#[derive(Default)]
+pub(crate) struct WaylandEventClock(contact_gestures::DeviceMillisClock);
+
+impl WaylandEventClock {
+    pub(crate) fn timestamp_ns(&self, ms: u32, receipt_ns: u64) -> u64 {
+        let receipt_ms = receipt_ns / 1_000_000;
+        let age_ms = (receipt_ms as u32).wrapping_sub(ms);
+        let bucket = (age_ms < 10_000 && u64::from(age_ms) <= receipt_ms).then(|| {
+            let start_ns = (receipt_ms - u64::from(age_ms)) * 1_000_000;
+            start_ns.saturating_add(999_999).min(receipt_ns)
+        });
+        self.0.timestamp_ns(ms, receipt_ns, bucket)
     }
-    let now_ms = (now_ns / 1_000_000) as u32;
-    let age_ms = now_ms.wrapping_sub(wl_time_ms);
-    if age_ms >= 10_000 {
-        return now_ns;
-    }
-    let event_ms = (now_ns / 1_000_000).saturating_sub(u64::from(age_ms));
-    event_ms
-        .saturating_mul(1_000_000)
-        .saturating_add(999_999)
-        .min(now_ns)
 }
 
 pub(crate) fn thread_cpu_ms() -> f64 {

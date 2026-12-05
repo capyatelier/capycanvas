@@ -29,8 +29,12 @@ fn picker_pointer(
     kind: PointerKind,
     p: [f32; 2],
 ) -> InputReply {
-    s.input(pointer_input(id, phase, kind, PointerButton::Primary, p, 0))
+    s.input(pointer_input(id, phase, kind, PointerButton::Primary, p, 1))
     .unwrap()
+}
+fn picker_hold_frame(s: &mut UiSession<Recorder>) -> UiChange {
+    let due = 1 + u64::from(s.touch_policy().tap_ms) * 1_000_000;
+    s.frame(due, due).unwrap()
 }
 fn picker_reply(s: &mut UiSession<Recorder>, rgba: [f32; 4]) {
     let request = *s.renderer_mut().sample_requests.last().unwrap();
@@ -324,12 +328,7 @@ fn color_picker_touch_tracks_one_contact_toggles_source_and_commits_on_lift() {
     let original = s.state.colors.clone();
     let camera = s.state.camera.clone();
     picker_pointer(&mut s, 8, ContactPhase::Down, PointerKind::Touch, [250., 300.]);
-    s.input(UiInput::ColorPickerHold {
-        id: 8,
-        position: [250., 300.],
-        offset: 44.,
-    })
-    .unwrap();
+    picker_hold_frame(&mut s);
     let ring = s.color_picker_overlay().unwrap();
     assert_eq!(ring.center, [250., 256.]);
     assert_eq!(ring.sample, [250., 300.]);
@@ -441,7 +440,7 @@ fn color_picker_touch_samples_the_contact_under_an_edge_clamped_loupe() {
         let mut s = session(Platform::Gtk);
         s.dispatch(UiAction::SetZoom { zoom: 4. }).unwrap();
         picker_pointer(&mut s, 8, ContactPhase::Down, PointerKind::Touch, contact);
-        s.input(UiInput::ColorPickerHold { id: 8, position: contact, offset: 44. }).unwrap();
+        picker_hold_frame(&mut s);
         let ring = s.color_picker_overlay().unwrap();
         assert_eq!((ring.center, ring.sample), (center, contact));
         assert_eq!((s.state.color_picker.sample_point, s.state.color_picker.loupe_point), (Some(contact), Some(center)));
@@ -449,6 +448,14 @@ fn color_picker_touch_samples_the_contact_under_an_edge_clamped_loupe() {
         let aim = s.state.camera.input_transform().map(layer_core::Point { x: contact[0], y: contact[1] });
         assert_eq!(s.renderer_mut().sample_requests.last().unwrap().position, [aim.x.floor() as u32, aim.y.floor() as u32]);
     }
+}
+
+#[test]
+fn a_missing_input_clock_does_not_open_a_loupe_on_the_next_frame() {
+    let mut s = session(Platform::Gtk);
+    s.input(pointer_input(8, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, [250., 300.], 0)).unwrap();
+    assert_eq!(s.frame(10_000_000_000, 10_000_000_000).unwrap().cancel_finger, None);
+    assert!(s.color_picker_overlay().is_none());
 }
 
 #[test]
@@ -475,10 +482,8 @@ fn color_picker_hold_requires_a_live_unclaimed_single_touch() {
             }
         }
         let tool = s.state.layer_tools.tool;
-        for id in [8, 9] {
-            s.input(UiInput::ColorPickerHold { id, position: [250., 300.], offset: 44. }).unwrap();
-            assert_eq!(s.state.layer_tools.tool, tool, "{interruption}/{id}");
-        }
+        picker_hold_frame(&mut s);
+        assert_eq!(s.state.layer_tools.tool, tool, "{interruption}");
         if interruption == "picker" {
             s.picker_position([250., 300.]);
             assert_eq!(s.color_picker_overlay().unwrap().sample, [250., 300.]);
@@ -517,7 +522,7 @@ fn touch_release_cleans_up_even_when_normal_routing_is_blocked() {
             let reply = s.input(pointer_input(1, terminal, PointerKind::Touch, PointerButton::Primary, if blocked == "invalid position" { [f32::NAN; 2] } else { [200., 200.] }, 0));
             reply.unwrap();
             assert!(!s.touch.is_active(), "{blocked}/{terminal:?}");
-            assert!(!s.interaction.gestures.active(), "{blocked}/{terminal:?}");
+            assert!(!s.touch.contacts.active(), "{blocked}/{terminal:?}");
         }
     }
 }

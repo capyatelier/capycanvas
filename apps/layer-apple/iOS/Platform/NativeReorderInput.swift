@@ -33,7 +33,7 @@ final class ReorderInputView: UIView, UIGestureRecognizerDelegate, UIPointerInte
     private var secondary: UITapGestureRecognizer!
     private var edgeDoublePress: UITapGestureRecognizer?
     private var edgeDoubleDevice = ReorderDevice.touch
-    private var layerTouches: LayerTouchRecognizer?
+    private var layerTouches: PanelTouchRecognizer?
     private var link: CADisplayLink?
     private var lastTrack: CFTimeInterval?
     private var observer: NSObjectProtocol?
@@ -82,7 +82,7 @@ final class ReorderInputView: UIView, UIGestureRecognizerDelegate, UIPointerInte
         detach(); attached = window
         attachPhoneContacts()
         if let layer = model?.layerTouchModel {
-            let recognizer = LayerTouchRecognizer(marker: self, model: layer)
+            let recognizer = layerRecognizer(layer)
             layerTouches = recognizer; attached?.addGestureRecognizer(recognizer)
         }
         attached?.addGestureRecognizer(pan); attached?.addGestureRecognizer(press); attached?.addGestureRecognizer(secondary)
@@ -109,7 +109,7 @@ final class ReorderInputView: UIView, UIGestureRecognizerDelegate, UIPointerInte
     }
     func validate() {
         if layerTouches == nil, let layer = model?.layerTouchModel, attached != nil {
-            let recognizer = LayerTouchRecognizer(marker: self, model: layer)
+            let recognizer = layerRecognizer(layer)
             layerTouches = recognizer; attached?.addGestureRecognizer(recognizer)
         }
         updateViewport(); attachPhoneContacts(); attachEdges(); attachBubbles()
@@ -265,12 +265,20 @@ final class ReorderInputView: UIView, UIGestureRecognizerDelegate, UIPointerInte
         while let view = node { if let scroll = view as? UIScrollView { return scroll }; node = view.superview }
         return nil
     }
-    fileprivate func layerTouchRow(_ incoming: UITouch) -> (CGPoint, UInt64)? {
-        guard incoming.type == .direct, let model = model?.layerTouchModel,
-              let scroll, incoming.view?.isDescendant(of: scroll) == true else { return nil }
-        updateViewport()
-        let point = incoming.location(in: self)
-        return model.touchRow(at: point).map { (point, $0) }
+    private func layerRecognizer(_ layer: any NativeLayerTouchModel) -> PanelTouchRecognizer {
+        var nextID: UInt64 = 0
+        return PanelTouchRecognizer(begin: { [weak self, weak layer] touch in
+            guard let self, let scroll, touch.view?.isDescendant(of: scroll) == true else { return nil }
+            updateViewport()
+            guard let row = layer?.touchRow(at: touch.location(in: self)) else { return nil }
+            nextID &+= 1
+            let id = nextID
+            return { [weak self, weak layer] phase in
+                guard let self else { return }
+                layer?.layerTouch(id, phase: phase, point: touch.location(in: self), row: row,
+                    timestamp: touch.timestamp, scale: window?.screen.scale ?? 1)
+            }
+        }, retire: { [weak layer] in layer?.cancel() })
     }
     fileprivate func scrollAt(_ point: CGPoint) -> UIScrollView? {
         var node = window?.hitTest(convert(point, to: window), with: nil)
@@ -682,52 +690,4 @@ final class EdgeReachRecognizer: UIGestureRecognizer {
         else if state == .possible { state = .failed }
     }
     override func reset() { cancel(); super.reset() }
-}
-
-private final class LayerTouchRecognizer: UIGestureRecognizer {
-    private weak var marker: ReorderInputView?
-    private weak var model: (any NativeLayerTouchModel)?
-    private struct Contact { let touch: UITouch; let id: UInt64; let row: UInt64 }
-    private var contacts: [ObjectIdentifier: Contact] = [:]
-    private var nextID: UInt64 = 0
-    init(marker: ReorderInputView, model: any NativeLayerTouchModel) {
-        self.marker = marker; self.model = model
-        super.init(target: nil, action: nil)
-        allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        cancelsTouchesInView = true; delaysTouchesBegan = false; delaysTouchesEnded = false
-    }
-    private func send(_ contact: Contact, phase: String, timestamp: TimeInterval) {
-        guard let marker else { return }
-        model?.layerTouch(contact.id, phase: phase, point: contact.touch.location(in: marker), row: contact.row,
-            timestamp: timestamp, scale: marker.window?.screen.scale ?? 1)
-    }
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        for touch in touches {
-            guard let (_, row) = marker?.layerTouchRow(touch) else { continue }
-            nextID &+= 1
-            let contact = Contact(touch: touch, id: nextID, row: row)
-            contacts[ObjectIdentifier(touch)] = contact; send(contact, phase: "down", timestamp: event.timestamp)
-        }
-        if contacts.count >= 2 && state == .possible { model?.cancel(); state = .began }
-        else if contacts.isEmpty { state = .failed }
-    }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        for touch in touches { if let contact = contacts[ObjectIdentifier(touch)] { send(contact, phase: "move", timestamp: event.timestamp) } }
-        if state == .began || state == .changed { state = .changed }
-    }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        let claimed = state == .began || state == .changed
-        for touch in touches { if let contact = contacts.removeValue(forKey: ObjectIdentifier(touch)) { send(contact, phase: "up", timestamp: event.timestamp) } }
-        if contacts.isEmpty { state = claimed ? .ended : .failed }
-    }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        cancelContacts(); state = .cancelled
-    }
-    private func cancelContacts() {
-        for contact in contacts.values { send(contact, phase: "cancel", timestamp: ProcessInfo.processInfo.systemUptime) }
-        contacts.removeAll()
-    }
-    override func reset() { cancelContacts(); super.reset() }
-    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { contacts.count >= 2 }
-    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { contacts.count < 2 }
 }

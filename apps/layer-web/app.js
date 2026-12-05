@@ -45,7 +45,7 @@ import { createLayerPanel } from "./layers.js";
 import { createPalettes } from "./palettes.js";
 import { createEffectPanels } from "./effects.js";
 import { installTooltips } from "./tooltips.js";
-import { installPenScrolling, browserDragThreshold } from "./pen-scroll.js";
+import { installPenScrolling } from "./pen-scroll.js";
 import { bindCopy, liveCopy, refreshBindings, refreshCopy } from "./localization.js";
 
 // The static packager fills this map with fingerprinted resource filenames.
@@ -335,6 +335,7 @@ function publishLanguage(patch) {
   return true;
 }
 function applyChange(change) {
+  if (change.cancel_finger != null) cancelFingerPaint(change.cancel_finger);
   if (launchPresentation || launchCover.pending) refreshStartup();
   if (app.language_pending()) queueLanguage();
   if (change.regions & 512) {
@@ -1588,6 +1589,9 @@ function position(e, rect = canvas.getBoundingClientRect()) {
 }
 // DOM IDs are signed 32-bit (Safari can use negative IDs). Preserve their bits
 // at the unsigned Rust boundary; DOM pointer capture keeps the original ID.
+function cancelFingerPaint(id) {
+  if (lastPenEvent?.pointerType === "touch" && corePointerId(lastPenEvent) === Number(id)) queuePen(lastPenEvent, 4);
+}
 function corePointerId(e) {
   return e.pointerId >>> 0;
 }
@@ -1649,23 +1653,6 @@ function queuePen(e, stage, predictionsOnly = false) {
 // actual raw delivery, so browsers/devices without it still paint via moves.
 let rawPenPointer = null;
 const canvasPenContacts = new Set();
-let pickerHold=null;
-function cancelPickerHold(){if(pickerHold)clearTimeout(pickerHold.timer);pickerHold=null;}
-window.addEventListener('blur',cancelPickerHold);
-function pickerTouch(e,stage){
-  if(stage===1){
-    cancelPickerHold();
-    if(e.pointerType==='touch'){
-      pickerHold={id:e.pointerId,x:e.clientX,y:e.clientY,timer:setTimeout(()=>{
-        pickerHold=null;
-        const scale=canvas.width/canvas.getBoundingClientRect().width;
-        input({type:'color_picker_hold',id:corePointerId(e),position:position(e),offset:app.finger_loupe_offset(scale)});
-      },app.touch_hold_ms())};
-    }
-  } else if(stage===2&&pickerHold?.id===e.pointerId&&Math.hypot(e.clientX-pickerHold.x,e.clientY-pickerHold.y)>browserDragThreshold)cancelPickerHold();
-  else if(stage===3||stage===4)cancelPickerHold();
-}
-
 const penSideButtons = new Map();
 window.addEventListener("blur", () => penSideButtons.clear());
 function penButtons(e) {
@@ -1678,7 +1665,6 @@ function penButtons(e) {
 }
 function canvasPointer(e, stage) {
   penButtons(e);
-  pickerTouch(e,stage);
   if (e.cancelable) e.preventDefault();
   if (e.pointerType === "pen") {
     const active = canvasPenContacts.has(e.pointerId), touching = !!(e.buttons & 33);

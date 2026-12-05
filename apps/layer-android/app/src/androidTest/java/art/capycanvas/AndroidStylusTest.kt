@@ -39,7 +39,7 @@ class AndroidStylusTest {
                 val event = MotionEvent.obtain(100, 100, MotionEvent.ACTION_MOVE, 1, properties,
                     arrayOf(coordinates(.5f)), 0, 0, 1f, 1f, 0, 0, source, 0)
                 try {
-                    val expected = if (indirect && tool in listOf(MotionEvent.TOOL_TYPE_STYLUS, MotionEvent.TOOL_TYPE_ERASER)) 0x40
+                    val expected = if (indirect && tool in listOf(MotionEvent.TOOL_TYPE_STYLUS, MotionEvent.TOOL_TYPE_ERASER, MotionEvent.TOOL_TYPE_FINGER)) 0x40
                         else if (!indirect && tool == MotionEvent.TOOL_TYPE_UNKNOWN) 0x04 else 0
                     assertEquals(expected, pointerDeviceFlags(event, 0, false))
                     assertEquals(expected or 0x80, pointerDeviceFlags(event, 0, true))

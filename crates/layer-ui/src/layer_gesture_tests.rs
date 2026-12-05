@@ -15,9 +15,9 @@ fn layer_two_finger_gestures_distinguish_actions_from_swipes() {
         let expected = match case {
             0 => Some(LayerGesture::Opacity(10)),
             1 => {
-                assert!(t.advance(1, TouchPolicy::default()).is_none());
-                assert_eq!(t.advance(500_000_001, TouchPolicy::default()), Some(LayerGesture::Contents(10)));
-                assert!(t.advance(900_000_001, TouchPolicy::default()).is_none());
+                assert!(t.advance(1).is_none());
+                assert_eq!(t.advance(1_510_000_000), Some(LayerGesture::Contents(10)));
+                assert!(t.advance(1_900_000_000).is_none());
                 contact(&mut t, 1, ContactPhase::Up, [50., 50.], 10, 700);
                 assert!(contact(&mut t, 2, ContactPhase::Up, [100., 50.], row, 710).1.is_none());
                 continue;
@@ -53,8 +53,8 @@ fn layer_gestures_reject_cancel_extra_contacts_surfaces_and_drag_pickup() {
             3 => { t.contact(&UiInput::LayerTouch { surface: 1, id: 2, phase: ContactPhase::Move, position: [100., 50.], row: Some(10), time_ns: 1_020_000_000 }, 2, TouchPolicy::default()); }
             _ => (),
         }
-        assert!(t.advance(1, TouchPolicy::default()).is_none());
-        assert!(t.advance(1_000_000_001, TouchPolicy::default()).is_none());
+        assert!(t.advance(1).is_none());
+        assert!(t.advance(1_000_000_001).is_none());
         assert!(contact(&mut t, 1, ContactPhase::Up, [50., 50.], 10, 100).1.is_none());
         assert!(contact(&mut t, 2, ContactPhase::Up, [100., 50.], 10, 110).1.is_none());
     }
@@ -74,7 +74,7 @@ fn layer_tap_opens_opacity_and_two_finger_swipes_leave_layers_unchanged_on_every
         for (finger, x) in [(1, 50.), (2, 100.)] { input(&mut s, finger, ContactPhase::Up, [x, 50.], id, 100 + finger * 10); }
         assert_eq!(s.state.layer_tools.opacity_popup, Some(id), "{platform:?}");
         assert_eq!(s.engine.document().revision, revision);
-        layer(&mut s, LayerAction::CloseOpacity);
+        layer(&mut s, LayerAction::CloseOpacity { generation: None });
         for start in [500, 1000] {
             layer(&mut s, LayerAction::ToggleSelection { id });
             let selected = s.state.layers.iter().find(|l| l.id == id).unwrap().selected;
@@ -118,4 +118,23 @@ fn coalesced_layer_contacts_validate_time_per_finger() {
         assert_eq!(contact(&mut t, 2, ContactPhase::Up, [100., 50.], 10, 160).1,
             (!reversed).then_some(LayerGesture::Opacity(10)));
     }
+}
+
+#[test]
+fn mounted_layer_gestures_reject_an_old_document_and_an_old_opacity_close() {
+    let mut s = session(Platform::Gtk);
+    let id = s.state.layers.iter().find(|layer| layer.editing).unwrap().id;
+    let epoch = s.state.document_file.epoch;
+    let open = |document_epoch| UiAction::LayerGesture { document_epoch, surface: 7, gesture: LayerGesture::Opacity(id) };
+    s.dispatch(open(epoch.wrapping_add(1))).unwrap();
+    assert!(s.state.layer_tools.opacity_popup.is_none());
+    s.dispatch(open(epoch)).unwrap();
+    let first = s.state.layer_tools.opacity_generation;
+    s.dispatch(open(epoch)).unwrap();
+    let current = s.state.layer_tools.opacity_generation;
+    assert_ne!(first, current);
+    layer(&mut s, LayerAction::CloseOpacity { generation: Some(first) });
+    assert_eq!(s.state.layer_tools.opacity_popup, Some(id));
+    layer(&mut s, LayerAction::CloseOpacity { generation: Some(current) });
+    assert!(s.state.layer_tools.opacity_popup.is_none());
 }

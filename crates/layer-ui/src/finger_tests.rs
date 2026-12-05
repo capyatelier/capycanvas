@@ -182,9 +182,12 @@ fn finger_hold_withdraws_the_stroke_before_starting_the_picker() {
                 let checkpoint = s.engine.checkpoint();
                 finger_sample(&mut s, 1, ContactPhase::Down, [250., 300.], 10);
                 if rendered { finger_frames(&mut s, 12); }
-                let reply = s.input(UiInput::ColorPickerHold { id: 1, position: [250., 300.], offset: 44. }).unwrap();
-                assert!(reply.handled, "{mode:?}, ready={ready}, rendered={rendered}");
-                assert_eq!(reply.cancel_paint, mode == FingerDrawing::On, "{mode:?}, ready={ready}, rendered={rendered}");
+                let due = 1_010_000_000 + u64::from(s.touch_policy().tap_ms) * 1_000_000;
+                s.frame(due - 1, due - 1).unwrap();
+                assert!(s.color_picker_overlay().is_none());
+                let change = s.frame(due, due).unwrap();
+                assert_eq!(change.cancel_finger, (mode == FingerDrawing::On).then_some(1), "{mode:?}, ready={ready}, rendered={rendered}");
+                assert_eq!(s.frame(due + 1, due + 1).unwrap().cancel_finger, None);
                 assert!(s.color_picker_overlay().is_some(), "{mode:?}, ready={ready}, rendered={rendered}");
                 finger_sample(&mut s, 1, ContactPhase::Up, [250., 300.], 600);
                 s.renderer_mut().painting_unready = false;
@@ -206,8 +209,9 @@ fn withdrawn_finger_raw_samples_cannot_operate_the_held_picker() {
             surface_position: Point { x: position[0], y: position[1] }, ..event(&s, 1, PenPhase::Down, 1.) };
         assert!(s.input(pointer_input(1, ContactPhase::Down, PointerKind::Touch, PointerButton::Primary, position, raw.timestamp_ns)).unwrap().paint);
         if delivered { s.pen(raw); finger_frames(&mut s, 12); }
-        let reply = s.input(UiInput::ColorPickerHold { id: 1, position, offset: 44. }).unwrap();
-        assert!(reply.cancel_paint && s.color_picker_overlay().is_some());
+        let due = raw.timestamp_ns + u64::from(s.touch_policy().tap_ms) * 1_000_000;
+        assert_eq!(s.frame(due, due).unwrap().cancel_finger, Some(1));
+        assert!(s.color_picker_overlay().is_some());
         for phase in [PenPhase::Move, PenPhase::Up, PenPhase::Cancel] {
             assert!(s.filter_pen(PenEvent { phase, ..raw }).is_some());
         }

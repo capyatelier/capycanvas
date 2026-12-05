@@ -69,6 +69,7 @@ pub(crate) struct Picking {
 
 #[derive(Default)]
 pub(crate) struct Eyedropper {
+    pub finger_offset: Option<f32>,
     pub calibration: Option<crate::session::calibration::Calibration>,
     pub editor: bool,
     pub layer: bool,

@@ -24,9 +24,13 @@ use crate::text_edit::{ImeEvent, KeyPress};
 use crate::update::Update;
 use crate::widget::scrollbar::{ScrollAreaKey, ScrollBinding, ScrollbarTrack};
 
+mod gestures;
+pub use gestures::{ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers};
+
 #[derive(Clone, Copy, Debug)]
-pub enum ComponentInput<'a> {
+pub enum ComponentInput<'a, T = crate::LocalHit, K = crate::MountId> {
     Pointer(&'a PointerEvent, Interaction),
+    ContactGesture(&'a ContactGesture<'a, T, K>),
     SecondaryClick(SecondaryClickEvent),
     LongPress(LongPressEvent),
     Scroll(&'a ScrollInput),
@@ -111,6 +115,12 @@ pub trait Component: Sized {
 
     fn key(&self) -> Self::Key;
     fn target_mount(_target: &Self::Target) -> Option<MountId> { None }
+    fn directional_claim(_ctx: &Self::EventCtx<'_>, _target: &RoutedHit<Self::Target, Self::Key>, _rect: Rect,
+        _event: &PointerEvent) -> Option<DirectionalClaim<Self>> { None }
+    fn gesture_offers(_ctx: &Self::EventCtx<'_>, _target: &Self::Target, _event: &PointerEvent, _rect: Rect) -> Option<GestureOffers> { None }
+    fn gesture_policy(_ctx: &Self::EventCtx<'_>) -> contact_gestures::Policy {
+        contact_gestures::Policy::logical(1.)
+    }
     fn can_reuse(&self) -> bool { true }
     fn visible(&self, _ctx: &Self::BuildCtx<'_>) -> bool { true }
     fn translation(&self, _ctx: &Self::BuildCtx<'_>) -> [f32; 2] { [0.0, 0.0] }
@@ -124,7 +134,7 @@ pub trait Component: Sized {
         _ctx: &mut Self::EventCtx<'_>,
         _hit: Option<&RoutedHit<Self::Target, Self::Key>>,
         _hit_rect: Rect,
-        _input: ComponentInput<'_>,
+        _input: ComponentInput<'_, Self::Target, Self::Key>,
     ) -> Update<Self::Msg> {
         Update::ignored()
     }
@@ -226,16 +236,6 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
         self.take_pressed().map(|(owner, target)| RoutedHit { owner, target })
     }
 
-    fn pressed_routed(&self) -> Option<RoutedHit<T, K>>
-    where
-        T: Clone,
-        K: Clone,
-    {
-        self.pressed
-            .as_ref()
-            .map(|(owner, target)| RoutedHit { owner: owner.clone(), target: target.clone() })
-    }
-
     fn snapshot(&self, focus: &FocusManager, show_press: bool) -> InteractionSnapshot<K, T>
     where
         T: Clone,
@@ -280,6 +280,7 @@ pub struct Components<C: Component> {
     fallback_focus: Option<NodeId>,
     pruned_focus_owner: Option<(C::Key, NodeId)>,
     dispatcher: InputDispatcher<C::Key>,
+    gestures: Option<gestures::MountedContacts<C>>,
     interaction: InteractionState<C::Key, C::Target>,
     transitions: RefCell<ControlTransitions<C::Key>>,
     a11y_owners: RefCell<Arc<NodeOwners<C::Key>>>,
@@ -296,7 +297,7 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gestures: None, interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true,
         }
@@ -413,29 +414,15 @@ impl<C: Component> Components<C> {
     }
 
     pub fn next_timer_ns(&self) -> Option<u64> {
-        self.dispatcher.next_long_press_deadline_ns()
+        self.gestures.as_ref().and_then(|g| g.deadline())
     }
 
     pub fn reconcile_long_press_target(&mut self, hits: &OwnedHits<C::Target, C::Key>) -> bool
-    where
-        C::Target: PartialEq,
-    {
-        if self.dispatcher.next_long_press_deadline_ns().is_none() {
-            return false;
-        }
-        let mount_live = self
-            .dispatcher
-            .captured_mount_id()
-            .is_none_or(|id| self.mounts.is_live(id));
-        let target_live = self
-            .interaction
-            .pressed
-            .as_ref()
-            .is_some_and(|(owner, target)| hits.contains_owned_target(owner, target));
-        if !mount_live || !target_live {
-            return self.dispatcher.cancel_long_press();
-        }
-        false
+    where C::Target: PartialEq {
+        let Some(g) = self.gestures.as_mut() else { return false };
+        let armed = g.deadline().is_some();
+        g.reconcile(hits);
+        armed && g.deadline().is_none()
     }
 
     pub fn get(&self, key: &C::Key) -> Option<&C> { self.index.get(key).map(|&i| &self.entries[i]) }
@@ -447,7 +434,8 @@ impl<C: Component> Components<C> {
         self.interaction.take_pressed();
         self.dispatcher.take_capture_source().map_or(CaptureTransition::Unchanged, CaptureTransition::Released)
     }
-    pub fn has_capture(&self) -> bool { self.dispatcher.has_capture() }
+    pub fn has_mounted_contact(&self) -> bool { self.gestures.as_ref().is_some_and(|g| !g.direct) }
+    pub fn has_capture(&self) -> bool { self.has_mounted_contact() || self.dispatcher.has_capture() }
     pub fn captured_owner(&self) -> Option<C::Key> { self.dispatcher.captured_owner() }
     pub fn a11y_owner_of(&self, node: NodeId) -> Option<C::Key> {
         self.a11y_owners.borrow().owner_of(node)
@@ -861,12 +849,13 @@ impl<C: Component> Components<C> {
         if event.phase == PointerPhase::Leave { self.interaction.clear_hovered(); }
         let entries = &mut self.entries;
         let index = &self.index;
-        let mounts = &self.mounts;
         let interaction = &mut self.interaction;
         let hit_ref = hit.as_ref();
+        if gestures::observe_direct(&mut self.gestures, &event) {
+            return (Update::consumed(), CaptureTransition::Unchanged);
+        }
         let (resp, transition) = self.dispatcher.dispatch_pointer(
-            event,
-            |_| hit_ref.map(|(routed, rect)| (routed.owner.clone(), mounts.get(&routed.owner), *rect)),
+            &event, hit_owner.clone(),
             |owner, ev| {
                 let Some(&idx) = index.get(&owner) else { return Update::ignored() };
                 let is_touch = ev.source.is_touch();
@@ -913,6 +902,10 @@ impl<C: Component> Components<C> {
                 }
             },
         );
+        if is_down && resp.long_press && resp.requests_capture() && event.gesture.is_none() && crate::allows_long_press(event.source)
+            && let Some(hit) = hit {
+            self.gestures = Some(gestures::MountedContacts::hold_after_down(event, hit, C::gesture_policy(ctx)));
+        }
         if !self.dispatcher.has_capture() { self.interaction.take_pressed(); }
         let mut combined = Update::ignored();
         if let Some(node) = resp.last_focus() {
@@ -944,75 +937,9 @@ impl<C: Component> Components<C> {
         (combined, transition)
     }
 
-    pub fn tick_long_press<'p>(
-        &mut self,
-        ctx: &mut C::EventCtx<'p>,
-        now_ns: u64,
-    ) -> (Update<C::Msg>, CaptureTransition)
-    where
-        C::Target: Clone,
-    {
-        let Some(due) = self.dispatcher.disarm_due_long_press(now_ns) else {
-            return (Update::ignored(), CaptureTransition::Unchanged);
-        };
-        if due.mount_id.is_some_and(|id| !self.mounts.is_live(id)) {
-            self.interaction.take_pressed();
-            let transition = self
-                .dispatcher
-                .take_capture_source()
-                .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled);
-            return (Update::ignored(), transition);
-        }
-        let Some(&idx) = self.index.get(&due.owner) else {
-            self.interaction.take_pressed();
-            let transition = self
-                .dispatcher
-                .take_capture_source()
-                .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled);
-            return (Update::ignored(), transition);
-        };
-        let routed = self.interaction.pressed_routed();
-        let lp_ev = LongPressEvent {
-            source: due.source,
-            pos: due.pos,
-            modifiers: due.modifiers,
-            now_ns,
-        };
-        let lp_upd = self.entries[idx].handle(
-            ctx,
-            routed.as_ref(),
-            due.hit_rect,
-            ComponentInput::LongPress(lp_ev),
-        );
-        if !lp_upd.consumed && lp_upd.ops.is_empty() {
-            return (Update::ignored(), CaptureTransition::Unchanged);
-        }
-        let Some(cap) = self.dispatcher.commit_long_press() else {
-            return (lp_upd, CaptureTransition::Unchanged);
-        };
-        let pressed = self.interaction.take_pressed_routed();
-        let cancel_ev = cap.cancel_event(now_ns);
-        let mut combined = self.entries[idx].handle(
-            ctx,
-            pressed.as_ref(),
-            Rect::ZERO,
-            ComponentInput::Pointer(&cancel_ev, Interaction::PRESSED),
-        );
-        combined.merge(lp_upd);
-        if let Some(node) = combined.last_focus() {
-            let (_, lost) = self.transition_focus(ctx, Some(node), FocusModality::Pointer);
-            if lost.consumed || !lost.ops.is_empty() {
-                let mut ordered = lost;
-                ordered.merge(combined);
-                combined = ordered;
-            }
-        }
-        (combined, CaptureTransition::Cancelled(cap.source))
-    }
-
     pub fn route_input<'p>(
         &mut self, key: &C::Key, ctx: &mut C::EventCtx<'p>,
-        hit: Option<&RoutedHit<C::Target, C::Key>>, hit_rect: Rect, input: ComponentInput<'_>,
+        hit: Option<&RoutedHit<C::Target, C::Key>>, hit_rect: Rect, input: ComponentInput<'_, C::Target, C::Key>,
     ) -> Update<C::Msg> {
         let Some(&idx) = self.index.get(key) else { return Update::ignored() };
         let modality = if matches!(input, ComponentInput::Key(..)) {
@@ -1050,7 +977,8 @@ impl<C: Component> Components<C> {
         let entries = &mut self.entries;
         let index = &self.index;
         let interaction = &mut self.interaction;
-        let (resp, transition) = self.dispatcher.cancel_active(now_ns, |owner, cancel_ev| {
+        let mounted = self.gestures.take();
+        let (mut resp, mut transition) = self.dispatcher.cancel_active(now_ns, |owner, cancel_ev| {
             let Some(&idx) = index.get(&owner) else { return Update::ignored() };
             let routed = interaction.take_pressed_routed();
             entries[idx].handle(
@@ -1060,6 +988,11 @@ impl<C: Component> Components<C> {
                 ComponentInput::Pointer(cancel_ev, Interaction::PRESSED),
             )
         });
+        if let Some(mounted) = mounted {
+            resp.merge(mounted.cancel(ctx, &mut self.entries, &self.index));
+            resp.consumed = true;
+            if transition == CaptureTransition::Unchanged { transition = CaptureTransition::Cancelled(mounted.source); }
+        }
         if transition != CaptureTransition::Unchanged {
             self.interaction.take_pressed();
         }
@@ -1553,17 +1486,18 @@ impl ScrollView {
         &mut self,
         event: &PointerEvent,
         area: Option<(ScrollId, TransformId, f32)>,
-        released_action: Option<Msg>,
     ) -> Update<Msg> {
         match event.phase {
             PointerPhase::Down => match area {
                 Some((sid, tx, max)) if allows_drag_scroll(event.source) && max > 0.0 => {
-                    self.begin_drag(sid, Some(tx), max, event.pos, event.now_ns)
+                    let update = self.begin_drag(sid, Some(tx), max, event.pos, event.now_ns);
+                    if event.gesture.is_some() && let Some(drag) = self.drag.as_mut() { drag.moved = true; }
+                    update
                 }
                 _ => Update::ignored(),
             },
             PointerPhase::Move => self.move_drag(event.pos, event.now_ns),
-            PointerPhase::Up => self.end_drag(event.now_ns, released_action),
+            PointerPhase::Up => self.end_drag(event.now_ns),
             PointerPhase::Cancel | PointerPhase::Leave => self.cancel_drag(),
         }
     }
@@ -1670,7 +1604,7 @@ impl ScrollView {
         resp
     }
 
-    pub(crate) fn end_drag<Msg>(&mut self, now_ns: u64, released_action: Option<Msg>) -> Update<Msg> {
+    pub(crate) fn end_drag<Msg>(&mut self, now_ns: u64) -> Update<Msg> {
         if self.thumb_drag.take().is_some() {
             self.revision = self.revision.wrapping_add(1);
             return Update::consumed()
@@ -1680,12 +1614,7 @@ impl ScrollView {
         let Some(drag) = self.drag.take() else { return Update::ignored() };
         let mut resp = Update::consumed()
             .with_release();
-        if !drag.moved {
-            if let Some(msg) = released_action {
-                resp.push_intent(msg);
-                resp.rebuild = true;
-            }
-        } else {
+        if drag.moved {
             self.maybe_start_fling(
                 drag.scroll_id,
                 drag.transform_id,

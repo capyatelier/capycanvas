@@ -94,6 +94,7 @@ impl<T> ScrollBindings<T> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HitEntry<T> {
+    pub(crate) parent: Option<usize>,
     pub(crate) rect: Rect,
     pub(crate) shape: ShapeKind,
     pub(crate) radii: Radii,
@@ -111,6 +112,8 @@ pub struct HitRegistry<T> {
     cursors: Vec<crate::HoverCursors>,
     scroll_viewports: Vec<bool>,
     targets: Vec<T>,
+    parents: Vec<Option<usize>>,
+    pub(crate) active_parent: Option<usize>,
 }
 
 impl<T> Default for HitRegistry<T> {
@@ -120,6 +123,8 @@ impl<T> Default for HitRegistry<T> {
             cursors: Vec::new(),
             scroll_viewports: Vec::new(),
             targets: Vec::new(),
+            parents: Vec::new(),
+            active_parent: None,
         }
     }
 }
@@ -134,6 +139,14 @@ impl<T> HitRegistry<T> {
         self.cursors.clear();
         self.scroll_viewports.clear();
         self.targets.clear();
+        self.parents.clear();
+        self.active_parent = None;
+    }
+
+    pub(crate) fn index_of(&self, node: NodeId) -> Option<usize> { self.regions.index_of(node) }
+
+    pub(crate) fn last_index_for(&self, target: &T) -> Option<usize> where T: PartialEq {
+        self.targets.last().filter(|t| *t == target).map(|_| self.targets.len() - 1)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -223,6 +236,7 @@ impl<T> HitRegistry<T> {
         let id = self.regions.push_shaped(rect, shape, radii, opaque, scroll_id);
         self.cursors.push(cursor.into());
         self.scroll_viewports.push(scroll_viewport);
+        self.parents.push(self.active_parent);
         self.targets.push(target);
         id
     }
@@ -232,12 +246,14 @@ impl<T> HitRegistry<T> {
         let cursors = std::mem::take(&mut self.cursors);
         let scroll_viewports = std::mem::take(&mut self.scroll_viewports);
         let targets = std::mem::take(&mut self.targets);
+        let parents = std::mem::take(&mut self.parents);
         regions
             .into_iter()
             .zip(cursors)
             .zip(scroll_viewports)
-            .zip(targets)
-            .map(|(((r, cursor), scroll_viewport), target)| HitEntry {
+            .zip(targets).zip(parents)
+            .map(|((((r, cursor), scroll_viewport), target), parent)| HitEntry {
+                parent,
                 rect: r.rect,
                 shape: r.shape,
                 radii: r.radii,
@@ -452,6 +468,7 @@ impl<T, O> OwnedHits<T, O> {
         &mut self,
         entries: &[HitEntry<T>],
         owners: &[O],
+        parent_index: impl Fn(usize) -> usize,
         offset: [f32; 2],
         scroll_offset: ScrollOffset,
         mut fallback_owner: impl FnMut(&T) -> O,
@@ -476,8 +493,26 @@ impl<T, O> OwnedHits<T, O> {
                 entry.scroll_viewport,
                 routed,
             );
+            let index = self.inner.len() - 1;
+            self.inner.parents[index] = entry.parent.map(&parent_index);
             if let Some(mask) = entry.mask { self.inner.regions.set_mask(id, mask); }
         }
+    }
+
+    pub fn hit_path<'a>(&'a self, point: [f32; 2], scrolls: &'a [ScrollHitOffset]) -> impl Iterator<Item = (&'a RoutedHit<T, O>, Rect)> + 'a {
+        let mut next = self.inner.hit_test_scrolled_with(point, scrolls, |id, _, rect, _, _| Some((self.inner.regions.index_of(id)?, rect)));
+        std::iter::from_fn(move || {
+            let (index, rect) = next.take()?;
+            if let Some(parent_index) = self.inner.parents[index] {
+                let region = self.inner.regions.iter().as_slice()[parent_index];
+                let bounds = region.scroll_id
+                    .filter(|_| !self.inner.scroll_viewports[parent_index])
+                    .and_then(|id| scrolls.iter().find(|offset| offset.scroll_id == id))
+                    .map_or(region.rect, |offset| region.rect.translate(0., offset.delta_y));
+                next = Some((parent_index, bounds));
+            }
+            Some((&self.inner.targets[index], rect))
+        })
     }
 
     pub fn hit_test_owned(&self, point: [f32; 2]) -> Option<(NodeId, O, &T, Rect)>
