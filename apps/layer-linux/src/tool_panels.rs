@@ -1125,10 +1125,8 @@ mod wheel {
                 } else { (fit.size.ceil() as i32, fit.size.ceil() as i32, -1, -1) };
             }
             if orientation == gtk::Orientation::Vertical {
-                let height = |size: i32| if self.hdr.get() {
-                    ColorPanelLayout::with_hdr(size as f32).unwrap().height().ceil() as i32
-                } else { ColorPanelLayout::new(size as f32).unwrap().height().ceil() as i32 };
-                (height(128), height(if for_size < 0 { 226 } else { for_size.max(128) }), -1, -1)
+                let height = ColorPanelLayout::height_for_width(if for_size < 0 { 226. } else { for_size as f32 }, self.hdr.get());
+                (height.minimum as i32, height.natural as i32, -1, -1)
             } else {
                 (128, 226, -1, -1)
             }

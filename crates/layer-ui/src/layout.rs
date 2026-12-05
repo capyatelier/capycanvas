@@ -1081,13 +1081,14 @@ pub struct PanelMeasurement {
     /// Natural body height including all scroll content and fixed controls, but
     /// excluding the workspace tab bar/footer grip. Zero means not yet measured.
     pub content_height: f32,
-    /// None means the content should keep its natural height, e.g. a square picker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_height: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll: Option<PanelScrollMeasurement>,
 }
 impl PanelMeasurement {
     fn minimum_content_height(&self) -> f32 {
-        self.content_height_for_rows(1.)
+        self.minimum_height.unwrap_or_else(|| self.content_height_for_rows(1.))
     }
     fn content_height_for_rows(&self, rows: f32) -> f32 {
         self.scroll.map_or(self.content_height, |m| {
@@ -1217,7 +1218,14 @@ impl<'a> LayoutResolveInput<'a> {
             cache.request(identity,width)
         }).collect()
     }
-    pub(crate) fn measured_layout(&self,viewport:[f32;2])->DockLayout {
+    pub(crate) fn measured_layout(&self, viewport: [f32; 2]) -> DockLayout {
+        let mut layout = self.sized_layout(viewport);
+        if let Some(cache) = &self.cache {
+            layout.measurements.retain(|measurement| cache.has_report(measurement));
+        }
+        layout
+    }
+    pub(crate) fn sized_layout(&self,viewport:[f32;2])->DockLayout {
         let mut layout=self.layout.as_ref().clone();
         if let Some(cache)=self.cache.as_ref().filter(|cache|cache.context.is_some()) {
             layout.layout_grid=cache.context.as_ref().unwrap().layout_grid;
@@ -1234,7 +1242,7 @@ impl<'a> LayoutResolveInput<'a> {
                 vector_surfaces: Vec::new(), measurement_requests: Vec::new(), tab_bar_height: TAB_BAR_HEIGHT,
                 status: Bounds::default(), groups: Vec::new(), collapsed: Vec::new(), dividers: Vec::new() };
         }
-        let mut result=if self.cache.is_some(){self.measured_layout(viewport).resolved(viewport)}else{self.layout.resolved(viewport)};
+        let mut result=if self.cache.is_some(){self.sized_layout(viewport).resolved(viewport)}else{self.layout.resolved(viewport)};
         if let Some(cache)=&self.cache {
             result.measurement_requests=self.requests(cache,&result).into_iter().filter(|request|request.width>0.).collect();
         }
@@ -5185,7 +5193,7 @@ mod tests {
             (Panel::Properties, 240., Some(PanelScrollMeasurement { fixed_height: 0., unit_height: 0. })),
             (Panel::Layers, 500., Some(PanelScrollMeasurement { fixed_height: 92., unit_height: 40. })),
         ].into_iter().map(|(panel, content_height, scroll)| PanelMeasurement {
-            panel, tab_widths: [0.; 2], content_height, scroll,
+            minimum_height: None, panel, tab_widths: [0.; 2], content_height, scroll,
         }).collect();
         layout
     }
@@ -5619,7 +5627,7 @@ mod tests {
                 let mut initial = DockLayout::default();
                 initial.set_panel_visible(panel, true).unwrap();
                 initial.panel_mut(panel).unwrap().hide_tab = footer;
-                initial.measurements = vec![PanelMeasurement { panel, tab_widths:[0.;2], content_height: natural, scroll: measurement }];
+                initial.measurements = vec![PanelMeasurement { minimum_height: None, panel, tab_widths:[0.;2], content_height: natural, scroll: measurement }];
                 initial.move_panel(viewport, panel, DockTarget::Float { position: [400., 100.] }).unwrap();
                 let id = initial.panel_group(panel).unwrap();
                 let placement = |l: &DockLayout| l.resolved(viewport).groups.into_iter().find(|g| g.id == id).unwrap();
@@ -5862,7 +5870,7 @@ mod tests {
         };
         layout.fit_tabs(103);
         layout.measurements.push(PanelMeasurement {
-            panel: Panel::Sizes,
+            minimum_height: None, panel: Panel::Sizes,
             tab_widths:[80.0,36.],
             content_height: 100.0,
             scroll: None,
@@ -6691,7 +6699,7 @@ mod tests {
             let default_height = height(&layout);
             assert!(default_height > TAB_BAR_HEIGHT);
             layout.measurements.push(PanelMeasurement {
-                panel,
+                minimum_height: None, panel,
                 tab_widths:[140.0,36.],
                 content_height: 0.0,
                 scroll: None,
@@ -6711,13 +6719,13 @@ mod tests {
         let mut layout = DockLayout {
             measurements: vec![
                 PanelMeasurement {
-                    panel: Panel::Brushes,
+                    minimum_height: None, panel: Panel::Brushes,
                     tab_widths:[200.0,36.],
                     content_height: 1000.0,
                     scroll: None,
                 },
                 PanelMeasurement {
-                    panel: Panel::Layers,
+                    minimum_height: None, panel: Panel::Layers,
                     tab_widths:[140.0,36.],
                     content_height: 100.0,
                     scroll: None,
@@ -6876,7 +6884,7 @@ mod tests {
                 (Panel::Adjustments, 240.),
                 (Panel::Layers, 220.),
             ].into_iter().map(|(panel, width)| PanelMeasurement {
-                panel,
+                minimum_height: None, panel,
                 tab_widths:[width * text_scale,36.],
                 content_height: 200.,
                 scroll: None,
@@ -6923,7 +6931,7 @@ mod tests {
         for scale in [1., 1.5] {
             layout.measurements = [(Panel::Color, 70.), (Panel::Palettes, 95.), (Panel::Navigator, 140.)]
                 .into_iter().map(|(panel, width)| PanelMeasurement {
-                    panel, tab_widths:[width * scale,36.], content_height: 200., scroll: None,
+                    minimum_height: None, panel, tab_widths:[width * scale,36.], content_height: 200., scroll: None,
                 }).collect();
             let saved = serde_json::to_value(&layout).unwrap();
             for reversed in [false, true] {
@@ -6975,13 +6983,13 @@ mod tests {
         assert!(matches!(hint.target, DockTarget::Tab { .. }));
         layout.measurements = vec![
             PanelMeasurement {
-                panel: Panel::Brushes,
+                minimum_height: None, panel: Panel::Brushes,
                 tab_widths:[150.0,36.],
                 content_height: 200.0,
                 scroll: None,
             },
             PanelMeasurement {
-                panel: Panel::Layers,
+                minimum_height: None, panel: Panel::Layers,
                 tab_widths:[180.0,36.],
                 content_height: 200.0,
                 scroll: None,

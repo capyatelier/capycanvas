@@ -67,7 +67,7 @@ impl LayoutResolveInput<'_> {
             return Err("Invalid drawer measurements".into());
         }
         let drawer=request.model.drawer();
-        let layout=self.measured_layout(viewport);
+        let layout=self.sized_layout(viewport);
         let mut customization=CustomizationState {column_drawers:request.column_drawers.into_iter().map(Geometry::drawer).collect(),..Default::default()};
         customization.measure_drawer_tiles(&layout,request.tiles)?;
         let input=LayoutResolveInput::new(&layout,None).with_phone(self.phone_state());

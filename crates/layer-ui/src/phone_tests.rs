@@ -632,7 +632,7 @@ fn retained_presentation_borrows_published_measurements_without_requesting_them_
     let viewport = [1600., 1000.];
     let mut s = phone_session(viewport.map(|v| v as u32));
     s.dispatch(UiAction::MeasurePanels { measurements: measured_batch(&s, viewport, vec![PanelMeasurement {
-        panel: Panel::Layers, tab_widths: [140., 40.], content_height: 700., scroll: None,
+        minimum_height: None, panel: Panel::Layers, tab_widths: [140., 40.], content_height: 700., scroll: None,
     }]) }).unwrap();
     let input = s.layout_presentation_input();
     assert!(std::ptr::eq(&*input, &s.state.workspace.layout));

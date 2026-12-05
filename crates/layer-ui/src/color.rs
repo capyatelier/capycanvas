@@ -1371,6 +1371,12 @@ impl BareColorWheel {
 }
 
 impl ColorPanelLayout {
+    pub fn height_for_width(width: f32, hdr: bool) -> crate::HeightRequest {
+        let height = |stage| Self::fit(stage, None, 0., hdr).map(|fit| fit.natural_height.ceil());
+        let minimum = height(128.).unwrap_or(128.);
+        let natural = if width > 128. && width.is_finite() { height(width).unwrap_or(minimum) } else { minimum };
+        crate::HeightRequest { minimum, natural }
+    }
     pub fn fit(width: f32, height: Option<f32>, fixed_height: f32, hdr: bool) -> Option<ColorPanelFit> {
         Self::fit_minimum(width, height, fixed_height, hdr, 128.)
     }

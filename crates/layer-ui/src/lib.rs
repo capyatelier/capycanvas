@@ -157,7 +157,7 @@ mod panel_measurements;
 #[cfg(test)]
 mod tab_measurement_tests;
 mod measurement_shape;
-pub use panel_measurements::{PanelMeasurementIdentity,PanelMeasurementRequest,PanelMetricContext,PanelBodyMeasurement,PanelMeasurementReport,PanelMeasurementBatch};
+pub use panel_measurements::{HeightRequest,PanelHeightForWidth,PanelMeasurementIdentity,PanelMeasurementRequest,PanelMetricContext,PanelBodyMeasurement,PanelMeasurementReport,PanelMeasurementBatch};
 mod tab_drag;
 pub use tab_drag::{TabDragOffset, TabDragOffsets, TabDragPreview};
 mod numeric;

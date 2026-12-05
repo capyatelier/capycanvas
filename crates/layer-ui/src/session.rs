@@ -13892,7 +13892,7 @@ mod tests {
         // header or resize the live preview (including its retained handles).
         app.dispatch(UiAction::MeasurePanels {
             measurements: measured_batch(&app,viewport,vec![PanelMeasurement {
-                panel: Panel::Brushes,
+                minimum_height: None, panel: Panel::Brushes,
                 tab_widths:[120.,36.],
                 content_height: 1800.,
                 scroll: None,
@@ -13937,7 +13937,7 @@ mod tests {
         let group = app.state.workspace.layout.panel_group(Panel::Histogram).unwrap();
         app.state.workspace.layout.move_panel(viewport, Panel::Layers, DockTarget::Tab { group, index: None }).unwrap();
         app.state.workspace.layout.move_panel(viewport, Panel::Proof, DockTarget::Tab { group, index: None }).unwrap();
-        let measurement = |panel, content_height| PanelMeasurement { panel, tab_widths:[100.,36.], content_height, scroll: None };
+        let measurement = |panel, content_height| PanelMeasurement { minimum_height: None, panel, tab_widths:[100.,36.], content_height, scroll: None };
         app.dispatch(UiAction::MeasurePanels { measurements: measured_batch(&app,viewport,vec![
             measurement(Panel::Histogram, 320.), measurement(Panel::Waveform, 0.),
             measurement(Panel::Layers, 0.), measurement(Panel::Proof, 0.),
@@ -13995,7 +13995,7 @@ mod tests {
             let group = app.state.workspace.layout.panel_group(panel).unwrap();
             app.dispatch(UiAction::MeasurePanels {
                 measurements: measured_batch(&app,viewport,vec![PanelMeasurement {
-                    panel,
+                    minimum_height: None, panel,
                     tab_widths:[120.,36.],
                     content_height: 1800.,
                     scroll: None,
@@ -15617,7 +15617,7 @@ mod tests {
                         t.drag(ContactPhase::Move, 36.);
                         if cycle == 0 {
                             let measurements=measured_batch(&t.session,t.viewport,vec![crate::PanelMeasurement {
-                                panel: Panel::Brushes,
+                                minimum_height: None, panel: Panel::Brushes,
                                 tab_widths:[120.,36.],
                                 content_height: 200.,
                                 scroll: None,

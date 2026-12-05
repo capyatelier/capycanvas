@@ -68,7 +68,12 @@ pub(crate) fn identities(state:&UiState)->Vec<PanelMeasurementIdentity> {
         let tab=key(&(panel.title_localized(&state.localization),panel.icon(),style));
         let (body,cacheable)=body(state,panel.id);
         let body=key(&(&panel.content,panel.tile_style,style,body));
-        PanelMeasurementIdentity {panel:panel.id,tab,body,cacheable}
+        let height_for_width = match &panel.content {
+            PanelContent::Controls { visible } if visible.as_slice() == [PanelControl::ColorWheel] =>
+                Some(PanelHeightForWidth::ColorWheel { hdr: state.display_colors().has_hdr_picker() }),
+            _ => None,
+        };
+        PanelMeasurementIdentity {panel:panel.id,tab,body,cacheable,height_for_width}
     }).collect()
 }
 
@@ -103,6 +108,19 @@ mod tests {
             assert_eq!(initial,identities(session.state()));
         }
     }
+    #[test]
+    fn declared_color_height_requires_the_wheel_to_own_the_body() {
+        let mut state = state();
+        let panel = Panel::Color;
+        assert_eq!(identity(&state, panel).height_for_width, Some(PanelHeightForWidth::ColorWheel { hdr: false }));
+        state.colors.set_document_depth(layer_core::color::SampleDepth::F16).unwrap();
+        assert_eq!(identity(&state, panel).height_for_width, Some(PanelHeightForWidth::ColorWheel { hdr: true }));
+        for visible in [vec![], vec![PanelControl::ColorWheel, PanelControl::BrushSize]] {
+            state.workspace.layout.panel_mut(panel).unwrap().content = PanelContent::Controls { visible };
+            assert_eq!(identity(&state, panel).height_for_width, None);
+        }
+    }
+
     #[test]
     fn palette_detail_keys_track_hdr_suffix_presence_without_hashing_values() {
         let mut state=state();

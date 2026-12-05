@@ -1666,12 +1666,10 @@ fn paint_left_stack_fits_actual_palette_and_color_body_at_native_capture_size() 
     let mut session = test_session();
     assert_eq!(session.state().color_library.active_palette().swatches.len(), 17);
     let snap = apply_host_measurements(&mut session, viewport, 1., 1);
-    let batch = measure_panel_batch(&snap, viewport, 1., true, 2);
-    let reports: Vec<_> = batch.reports.iter()
-        .filter(|r| matches!(r.request.identity.panel, Panel::Color | Panel::Palettes))
-        .map(|r| (r.request.identity.panel, r.body)).collect();
-    assert_eq!(reports.iter().map(|(p, body)| (*p, body.unwrap().content_height)).collect::<Vec<_>>(),
-        [(Panel::Color, 242.), (Panel::Palettes, 231.)]);
+    let reports: Vec<_> = session.state().workspace.layout.measurements.iter()
+        .filter(|m| matches!(m.panel, Panel::Color | Panel::Palettes))
+        .map(|m| (m.panel, m.content_height)).collect();
+    assert_eq!(reports, [(Panel::Color, 242.), (Panel::Palettes, 231.)]);
     let mut host = WorkspaceHost::new();
     host.update_snapshot(snap, 0);
     let (_, inventory) = host.build_scene_with_inventory(viewport, 1., Some(true), 0);
@@ -3604,7 +3602,9 @@ fn measure_panel_batch_derives_platform_style_from_snapshot_and_covers_all_regis
         p6_show_panel(&mut session, expected);
         let snap = snap_from(&mut session, None, 0);
         let batch = measure_panel_batch(&snap, viewport, 1.0, true, 1);
-        assert!(batch.reports.iter().any(|r| r.request.identity.panel == expected && r.body.is_some()), "missing mounted measurement for {expected:?}");
+        let report = batch.reports.iter().find(|r| r.request.identity.panel == expected).unwrap();
+        assert_eq!(report.body.is_some(), expected != Panel::Color);
+        assert_eq!(report.request.identity.height_for_width.is_some(), expected == Panel::Color);
     }
 }
 

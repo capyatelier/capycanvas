@@ -27,7 +27,7 @@ fn metrics(panel:Panel,russian:bool)->[f32;2] {
 fn cache(layout:&DockLayout)->PanelMeasurementCache {
     let mut cache=PanelMeasurementCache::default();
     cache.identities=layout.panels.iter().map(|p|PanelMeasurementIdentity {
-        panel:p.id,tab:format!("{:?}",p.id),body:format!("body-{:?}",p.id),cacheable:true,
+        height_for_width: None, panel:p.id,tab:format!("{:?}",p.id),body:format!("body-{:?}",p.id),cacheable:true,
     }).collect();cache
 }
 

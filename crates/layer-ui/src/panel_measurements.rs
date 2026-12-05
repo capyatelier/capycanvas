@@ -1,12 +1,36 @@
 use crate::{Panel,PanelMeasurement,PanelScrollMeasurement};
 use serde::{Deserialize,Serialize};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeightRequest {
+    pub minimum: f32,
+    pub natural: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelHeightForWidth {
+    ColorWheel { hdr: bool },
+}
+
+impl PanelHeightForWidth {
+    fn measure(self, width: f32) -> HeightRequest {
+        let inset = 2. * crate::PANEL_CONTENT_INSET;
+        let size = match self {
+            Self::ColorWheel { hdr } => crate::ColorPanelLayout::height_for_width(width - inset, hdr),
+        };
+        HeightRequest { minimum: size.minimum + inset, natural: size.natural + inset }
+    }
+}
+
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub struct PanelMeasurementIdentity {
     pub panel:Panel,
     pub tab:String,
     pub body:String,
     pub cacheable:bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_for_width: Option<PanelHeightForWidth>,
 }
 
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
@@ -70,8 +94,14 @@ impl PanelMeasurementBatch {
     ) -> Self {
         let reports = requests.into_iter().filter_map(|request| {
             let panel = request.identity.panel;
-            let body = body(panel, request.width)?;
-            Some(PanelMeasurementReport { request, context: context.clone(), tab_widths: tabs(panel), body: Some(body) })
+            let tab_widths = tabs(panel);
+            let body = match request.identity.height_for_width {
+                Some(_) => None,
+                None => Some(body(panel, request.width)?),
+            };
+            (tab_widths.is_some() || body.is_some()).then(|| PanelMeasurementReport {
+                request, context: context.clone(), tab_widths, body,
+            })
         }).collect();
         Self { context, reports }
     }
@@ -158,7 +188,10 @@ impl PanelMeasurementCache {
     pub fn request(&self,identity:&PanelMeasurementIdentity,width:f32)->PanelMeasurementRequest {
         let mut request=PanelMeasurementRequest {identity:identity.clone(),width:panel_measurement_width(width),
             tab_measured:false,body_measured:false};
-        request.tab_measured=self.tab(&request).is_some();request.body_measured=self.body_entry(&request,Some(request.width)).is_some_and(|entry|identity.cacheable||entry.verified);request
+        request.tab_measured = self.tab(&request).is_some();
+        request.body_measured = identity.height_for_width.is_some() || self.body_entry(&request, Some(request.width))
+            .is_some_and(|entry| identity.cacheable || entry.verified);
+        request
     }
     fn tab(&self,request:&PanelMeasurementRequest)->Option<[f32;2]> {
         let context=self.context.as_ref()?;
@@ -175,13 +208,27 @@ impl PanelMeasurementCache {
             &&entry.key==request.identity.body&&width.is_none_or(|width|entry.width==width)
             &&entry.context.same_metrics(context))
     }
-    fn body(&self,request:&PanelMeasurementRequest)->Option<PanelBodyMeasurement> {Some(self.body_entry(request,Some(request.width)).or_else(||self.body_entry(request,None))?.body)}
+    pub fn has_report(&self, measurement: &PanelMeasurement) -> bool {
+        measurement.tab_widths[0] > 0. || self.identities.iter().find(|id| id.panel == measurement.panel)
+            .is_some_and(|id| self.bodies.iter().any(|entry| entry.panel == id.panel && entry.key == id.body))
+    }
     pub fn project(&self,requests:&[PanelMeasurementRequest])->Vec<PanelMeasurement> {
         requests.iter().filter_map(|request| {
-            let body=self.body(request);let tab=self.tab(request);
-            if body.is_none()&&tab.is_none(){return None;}
-            Some(PanelMeasurement {panel:request.identity.panel,tab_widths:tab.unwrap_or([0.;2]),
-                content_height:body.map_or(0.,|b|b.content_height),scroll:body.and_then(|b|b.scroll)})
+            let tab = self.tab(request);
+            let exact = self.body_entry(request, Some(request.width));
+            let (content_height, minimum_height, scroll) = if let Some(size) = request.identity.height_for_width {
+                let height = size.measure(request.width);
+                let natural = exact.map_or(height.natural, |entry| entry.body.content_height);
+                (natural, Some(height.minimum.min(natural)), None)
+            } else if let Some(entry) = exact.or_else(|| self.body_entry(request, None)) {
+                (entry.body.content_height, None, entry.body.scroll)
+            } else if tab.is_some() {
+                (0., None, None)
+            } else {
+                return None;
+            };
+            Some(PanelMeasurement { panel: request.identity.panel, tab_widths: tab.unwrap_or([0.; 2]),
+                content_height, minimum_height, scroll })
         }).collect()
     }
 }
@@ -190,7 +237,7 @@ impl PanelMeasurementCache {
 mod tests {
     use super::*;
     fn cache()->PanelMeasurementCache {
-        PanelMeasurementCache {identities:vec![PanelMeasurementIdentity {panel:Panel::Histogram,tab:"tab".into(),body:"scope".into(),cacheable:true}],..Default::default()}
+        PanelMeasurementCache {identities:vec![PanelMeasurementIdentity {panel:Panel::Histogram,tab:"tab".into(),body:"scope".into(),cacheable:true,height_for_width:None}],..Default::default()}
     }
     fn request(cache:&PanelMeasurementCache,width:f32)->PanelMeasurementRequest {cache.request(&cache.identities[0],width)}
     fn report(cache:&PanelMeasurementCache,width:f32,height:f32)->PanelMeasurementReport {
@@ -238,6 +285,41 @@ mod tests {
             assert!(resolved.measurement_requests.iter().find(|request|request.identity.panel==Panel::Histogram).unwrap().body_measured);
             let roundtrip:crate::LayoutResolveInput=serde_json::from_value(serde_json::to_value(&input).unwrap()).unwrap();
             assert_eq!(serde_json::to_value(roundtrip.resolve(viewport)).unwrap(),serde_json::to_value(input.resolve(viewport)).unwrap());
+        }
+    }
+
+    #[test]
+    fn projected_color_height_handles_hdr_constraints_and_manual_floats() {
+        use crate::{ColorPanelLayout, DockTarget, LayoutResolveInput, Platform, WorkspacePreset, PANEL_CONTENT_INSET};
+        let vp = [1440., 1000.];
+        let inset = 2. * PANEL_CONTENT_INSET;
+        for hdr in [false, true] {
+            let mut layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+            let context = report(&cache(), 200., 300.).context;
+            let mut cache = cache().with_context(context).unwrap();
+            cache.identities[0].panel = Panel::Color;
+            cache.identities[0].height_for_width = Some(PanelHeightForWidth::ColorWheel { hdr });
+            let docked = |layout: &crate::DockLayout, viewport| LayoutResolveInput::new(layout, None)
+                .with_cache(cache.clone()).resolve(viewport).groups.into_iter().find(|g| g.panels.contains(&Panel::Color)).unwrap();
+            let full = docked(&layout, vp);
+            let short = docked(&layout, [vp[0], 360.]);
+            assert!(short.body().height < full.body().height);
+            layout.select_tab(full.id, Panel::Palettes).unwrap();
+            assert_eq!(docked(&layout, vp).body(), full.body());
+
+            layout.move_panel(vp, Panel::Color, DockTarget::Float { position: [600., 200.] }).unwrap();
+            for width in [242., 320., 180.] {
+                layout.floating[0].width = width;
+                for manual in [None, Some(175.)] {
+                    layout.floating[0].height = manual;
+                    let input = LayoutResolveInput::new(&layout, None).with_cache(cache.clone());
+                    let resolved = input.resolve(vp);
+                    let group = resolved.groups.iter().find(|g| g.panels.contains(&Panel::Color)).unwrap();
+                    let intrinsic = |w| ColorPanelLayout::fit(w, None, 0., hdr).unwrap().height.ceil() + inset;
+                    assert_eq!(group.min_body_height, intrinsic(128.));
+                    assert_eq!(group.body().height, manual.map_or(intrinsic(group.bounds.width - inset), |height| height - crate::TAB_BAR_HEIGHT));
+                }
+            }
         }
     }
 

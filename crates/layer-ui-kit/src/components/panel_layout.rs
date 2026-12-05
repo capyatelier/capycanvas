@@ -40,9 +40,6 @@ pub struct ColorPanelStage {
 }
 
 impl ColorPanelStage {
-    pub fn measure(width: f32, hdr: bool, m: &CapyMetrics) -> f32 {
-        layer_ui::ColorPanelLayout::fit(width, None, 0.0, hdr).map_or(width, |fit| fit.height.ceil()) + 2.0 * m.spacing.panel_inset
-    }
     pub fn fit(body: Rect, hdr: bool, m: &CapyMetrics) -> Option<Self> {
         let min = crate::metrics::color::MIN_BODY_SIZE;
         if body.width < min || body.height < min { return None; }

@@ -152,7 +152,7 @@ impl PanelPart {
 fn measure_panel(snap: &UiSnapshot, panel: Panel, width: f32, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
     use layer_ui_kit::components::{
         charts::{AdjustmentsLayout, BrushSizeGrid, PalettePanelRects, ScopePanelRects, proof_measured_height, stats_content_height},
-        controls::ToolSetLayout, panel_layout::{ColorPanelStage, ListPanel},
+        controls::ToolSetLayout, panel_layout::ListPanel,
     };
     let padded = |height: f32| height + 2. * m.spacing.panel_inset;
     let natural = |height| (height, Some(PanelScrollMeasurement { fixed_height: 0., unit_height: 0. }));
@@ -166,7 +166,7 @@ fn measure_panel(snap: &UiSnapshot, panel: Panel, width: f32, m: &CapyMetrics) -
             natural(padded(ToolSetLayout::measure_shared(&view, width, m).content_height()))
         }
         Panel::ToolSettings => natural(tool_settings::content_height(snap, width, m)),
-        Panel::Color => (ColorPanelStage::measure(width, snap.is_float_document, m), None),
+        Panel::Color => (0., None),
         Panel::Palettes => {
             let grid = PalettePanelRects::grid(padded(width), m);
             let (height, scroll) = PalettePanelRects::measured_height(grid, snap.brush.color_library.active_palette().swatches.len() + 1, m);

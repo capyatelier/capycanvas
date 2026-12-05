@@ -47,7 +47,7 @@ fn drop_panel(
         TAB_BAR_HEIGHT
     };
     layout.measurements = vec![PanelMeasurement {
-        panel,
+        minimum_height: None, panel,
         tab_widths:[100.,36.],
         content_height: natural - chrome,
         scroll: scroll.then_some(PanelScrollMeasurement {
@@ -178,9 +178,9 @@ fn footer_anchor_and_small_viewports_are_fitted() {
 #[test]
 fn group_drop_fits_every_tab_whichever_is_active() {
     let viewport = [1200., 1000.];
-    let compact = |panel, content_height| PanelMeasurement { panel, tab_widths:[100.,36.], content_height, scroll: None };
+    let compact = |panel, content_height| PanelMeasurement { minimum_height: None, panel, tab_widths:[100.,36.], content_height, scroll: None };
     let layers = PanelMeasurement {
-        panel: Panel::Layers,
+        minimum_height: None, panel: Panel::Layers,
         tab_widths:[100.,36.],
         content_height: 900.,
         scroll: Some(PanelScrollMeasurement { fixed_height: 72., unit_height: 40. }),

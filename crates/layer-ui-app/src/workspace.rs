@@ -1090,6 +1090,51 @@ mod tests {
     }
 
     #[test]
+    fn held_paint_column_resize_refits_color_before_owner_ack() {
+        let vp = [1440., 1200.];
+        for (narrow, end) in [(false, ContactPhase::Up), (true, ContactPhase::Up), (true, ContactPhase::Cancel)] {
+            let mut session = make_session();
+            adopt_preset(&mut session, WorkspacePreset::Illustrator, "builtin:workspace:illustrator");
+            session.set_viewport(vp, [1440, 1200]).unwrap();
+            if narrow {
+                for panel in [Panel::ToolSettings, Panel::Palettes, Panel::Stats, Panel::Sizes] {
+                    session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel, visible: false } }).unwrap();
+                }
+            }
+            let initial = snap(&mut session, None, 1);
+            let measurements = crate::measure_panel_batch(&initial, vp, 1., false, 1);
+            session.dispatch(UiAction::MeasurePanels { measurements }).unwrap();
+            let snapshot = snap(&mut session, Some(&initial), 2);
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(snapshot, 0);
+            host.build_scene(vp, 1., Some(false), 0);
+            let color = |layout: &ResolvedLayout| {
+                layout.groups.iter().find(|group| group.panels.contains(&Panel::Color)).unwrap().body()
+            };
+            let layout = host.resolved_layout().unwrap();
+            let original = color(layout);
+            let divider = layout.dividers.iter().find(|d| d.band && d.bounds.x == original.x + original.width).unwrap();
+            let start = [divider.bounds.x + divider.bounds.width * 0.5, original.y + original.height * 0.5];
+            let small = if narrow { 180. } else { layer_ui::PANEL_MIN_WIDTH };
+            for (index, (phase, width)) in [(ContactPhase::Down, original.width), (ContactPhase::Move, 242.),
+                (ContactPhase::Move, 320.), (ContactPhase::Move, small), (ContactPhase::Move, 242.), (end, 242.)].into_iter().enumerate() {
+                let time = (index as u64 + 1) * 10_000_000;
+                let point = [start[0] + width - original.width, start[1]];
+                let update = host.pointer_event(phase, PointerButton::Primary, point, vp, time);
+                for action in update.into_ui_actions() { session.dispatch(action).unwrap(); }
+                host.build_scene(vp, 1., Some(false), time + 1);
+                let body = color(host.resolved_layout().unwrap());
+                let allocated = if phase == ContactPhase::Cancel { original.width } else { width };
+                assert_eq!(body.width, allocated, "{phase:?} column width");
+                if phase != ContactPhase::Down {
+                    assert_eq!(body.height, allocated, "{phase:?} SDR Color at {allocated}");
+                }
+                assert_eq!(body, color(&session.layout(vp)), "{phase:?} owner");
+            }
+        }
+    }
+
+    #[test]
     fn mounted_divider_held_reversal_and_cancel_match_owner_geometry_before_ack() {
         let vp = [1600.0, 1000.0];
         let mut session = make_session();

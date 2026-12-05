@@ -1428,7 +1428,7 @@ mod tests {
         // Measured tab minimums can exceed the normal starting width.
         layout.fit_tab_groups.push(44);
         layout.measurements.push(PanelMeasurement {
-            panel: Panel::Brushes,
+            minimum_height: None, panel: Panel::Brushes,
             tab_widths:[600.,36.],
             content_height: 0.,
             scroll: None,
@@ -1544,7 +1544,7 @@ mod tests {
         let mut layout = DockLayout::default();
         layout.fit_tab_groups.push(5);
         layout.measurements.push(PanelMeasurement {
-            panel: Panel::Brushes,
+            minimum_height: None, panel: Panel::Brushes,
             tab_widths:[300.,36.],
             content_height: 0.,
             scroll: None,
