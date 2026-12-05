@@ -275,9 +275,11 @@ impl<'a> CapyEventCtx<'a> {
             return Some(ctk::Update::ignored());
         }
         if let PanelPart::ToolbarTile { tile_id, control } = part {
-            let current = self.state.snapshot.as_ref()?.layout.workspace.layout.panel(panel).ok()?.tiles();
-            return current.iter().any(|tile| tile.id == tile_id && tile.control == control).then(||
-                ctk::Update::intent(AppIntent::from(UiAction::ActivateTile { panel, tile: tile_id })));
+            let view = self.state.snapshot.as_ref()?.toolbar_tile(panel, tile_id, control)?;
+            if !view.enabled && !view.has_variants { return None; }
+            if control.slider().is_none() {
+                return Some(ctk::Update::intent(AppIntent::from(UiAction::ActivateTile { panel, tile: tile_id })));
+            }
         }
         self.activate_panel_part(hit.mount, &part, rect)
     }
@@ -297,7 +299,7 @@ impl<'a> CapyEventCtx<'a> {
                     MenuSource::Published(key).open(rect, Some((mount, Some(*node))))
                 ).with_focus(*node))
             }
-            PanelPart::LocalButton { .. } | PanelPart::LayerFooterMore { .. } | PanelPart::LayerSwipeAction { .. } | PanelPart::PaletteName { .. } | PanelPart::PaletteSwatch { .. } => Some(self.with_panel(mount, |v, ctx| v.event(
+            PanelPart::ToolbarTile { .. } | PanelPart::LocalButton { .. } | PanelPart::LayerFooterMore { .. } | PanelPart::LayerSwipeAction { .. } | PanelPart::PaletteName { .. } | PanelPart::PaletteSwatch { .. } => Some(self.with_panel(mount, |v, ctx| v.event(
                 crate::panels::PanelEvent::Activate { part, hit_rect: rect, ctx }
             ))),
             PanelPart::ProofMode { mode } => Some(ctk::Update::intent(AppIntent::from(ProofAction::Mode { mode: *mode }))),

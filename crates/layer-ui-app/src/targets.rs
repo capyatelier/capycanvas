@@ -11,7 +11,7 @@ use layer_ui::{
 use crate::{
     SliderId, bubbles::BubblePart, header::HeaderPart,
     hit::{ComponentKey, SceneHits, TargetQuery}, host::{HostState, LayoutTree}, overlays::OverlayPart,
-    panel_ctx::scroll_keys, panels::{PanelPart, PanelPartKey, toolbar::toolbar_tile_tooltip},
+    panel_ctx::scroll_keys, panels::{PanelPart, PanelPartKey},
     workspace::WorkspacePart,
 };
 
@@ -173,10 +173,8 @@ pub(crate) fn tooltip_for(
             HeaderPart::Item { item: HeaderItem::Settings, .. } => Some(loc.text(MessageId::WORKSPACE_HEADER_SETTINGS).to_string()),
             HeaderPart::Item { item: HeaderItem::Fullscreen, .. } => Some(loc.text(MessageId::WORKSPACE_HEADER_FULLSCREEN).to_string()),
             HeaderPart::Item { item: HeaderItem::Workspaces, .. } => Some(loc.text(MessageId::WORKSPACE_WORKSPACES).to_string()),
-            HeaderPart::Item { id, item: HeaderItem::Tool { control } } => {
-                snap.map(|s| s.header_items.iter().find(|view| view.id == *id)
-                    .map_or_else(|| toolbar_tile_tooltip(*control, s, loc), |view| view.disabled_reason.as_deref().unwrap_or(&view.label).to_owned()))
-            }
+            HeaderPart::Item { id, item: item @ HeaderItem::Tool { .. } } => Some(snap?.header_items.iter().find(|view| view.id == *id)
+                .map_or_else(|| item.localized_label(loc), |view| view.disabled_reason.as_deref().unwrap_or(&view.label).to_owned())),
             HeaderPart::DrawingTab { id } => snap
                 .and_then(|s| s.document.tabs.iter().find(|t| t.id == *id))
                 .map(|t| layer_ui::DocumentTabLabel::tooltip_text(&t.title, &t.location)),
@@ -199,7 +197,8 @@ pub(crate) fn tooltip_for(
                 .actions.iter().find(|action| action.id == *action_id)?.reason.clone(),
             _ => None,
         },
-        Part::Panel(_, PanelPart::ToolbarTile { control, .. }) => Some(toolbar_tile_tooltip(*control, snap?, loc)),
+        Part::Panel(panel, PanelPart::ToolbarTile { control, tile_id }) => snap?.toolbar_tile(panel, *tile_id, *control)
+            .map(|view| view.disabled_reason.as_deref().unwrap_or(&view.tooltip).to_owned()),
         _ => None,
     }
 }

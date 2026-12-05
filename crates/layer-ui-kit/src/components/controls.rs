@@ -14,7 +14,7 @@ use layer_ui::{
     DrawerAnchor, Edge, Localizer, PANEL_CONTROL_METRICS, Panel, PropertyControl,
     TOOL_PREVIEW_METRICS, TOOLBAR_DIVIDER_INSET, TRANSPARENCY_CHECKER_CELL, ToolActionGroup,
     ToolActionRow, ToolOption, ToolOptionsStyle, ToolSetItem, ToolSetPresentation, ToolSetting,
-    ToolSettingAction, ToolSlotId, ToolVariant, ToolbarControl, tool_choice_localized,
+    ToolSettingAction, ToolbarControl,
     tool_set_columns,
 };
 
@@ -250,25 +250,24 @@ pub struct ToolbarButton {
 
 impl ToolbarButton {
     pub fn paint<T, O>(
-        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, control: ToolbarControl,
-        colors: ColorPair, label: Option<&str>, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, choice: &layer_ui::ToolChoice,
+        colors: ColorPair, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
     ) {
         use super::ElementKind;
         paint_tile_surface(ctx, theme, self.rect, self.style.tile_corner_radius, self.state, self.drawer_edge);
-        if control == ToolbarControl::Color {
+        if choice.control == ToolbarControl::Color {
             let pair = colors.paint(ctx, theme, self.rect, self.style.tile_icon_size as f32, self.state);
             record(ElementKind::Button, self.rect, Some("color"));
             record(ElementKind::CustomDrawing, pair, None);
             return;
         }
-        let icon = control.icon();
-        record(ElementKind::Button, self.rect, Some(icon));
-        self.paint_icon(ctx, theme, icon, label, control.has_variants(), record);
+        record(ElementKind::Button, self.rect, Some(&choice.label));
+        self.paint_icon(ctx, theme, choice.icon, &choice.label, choice.control.has_variants(), record);
     }
 
     fn paint_icon<T, O>(
         &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, icon: &'static str,
-        label: Option<&str>, has_variants: bool, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
+        label: &str, has_variants: bool, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
     ) {
         use super::ElementKind;
         let (m, c) = (&theme.metrics, &theme.palette);
@@ -278,7 +277,7 @@ impl ToolbarButton {
             .min(self.rect.width - m.spacing.lg)
             .min(self.rect.height - m.spacing.lg)
             .max(m.icon.xs);
-        if let Some(label) = label && self.style.tile_label_lines > 0 {
+        if self.style.tile_label_lines > 0 {
             let pad = m.spacing.lg;
             let icon_r = Rect::new(
                 self.rect.x + pad,
@@ -329,7 +328,6 @@ impl ToolbarButton {
             record(ElementKind::Icon, tri_r, Some("layer-tool-group-symbolic"));
         }
     }
-
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1721,82 +1719,6 @@ pub fn toolbar_open_drawer_edge(
     })
 }
 
-fn command_label_from(cmd: CommandId, commands: &[CommandState], loc: &Localizer) -> String {
-    commands
-        .iter()
-        .find(|c| c.id == cmd)
-        .map(|c| c.label.to_string())
-        .unwrap_or_else(|| cmd.localized_label(loc).to_string())
-}
-
-fn command_tooltip_from(cmd: CommandId, commands: &[CommandState], loc: &Localizer) -> String {
-    if let Some(c) = commands.iter().find(|c| c.id == cmd) {
-        if !c.tooltip.is_empty() {
-            return c.tooltip.clone();
-        }
-        if !c.shortcut.is_empty() {
-            return format!("{} ({})", c.label, c.shortcut);
-        }
-        return c.label.to_string();
-    }
-    cmd.localized_label(loc).to_string()
-}
-
-fn active_slot_variant_from(
-    slot: ToolSlotId,
-    preset: u32,
-    commands: &[CommandState],
-) -> ToolVariant {
-    let variants = slot.variants();
-    variants
-        .iter()
-        .copied()
-        .find(|&v| match v {
-            ToolVariant::BrushPreset { id } => preset == id,
-            ToolVariant::Command { command } => {
-                commands.iter().any(|c| c.id == command && c.selected)
-            }
-            _ => false,
-        })
-        .unwrap_or(variants[0])
-}
-
-pub fn toolbar_control_label(
-    ctrl: ToolbarControl,
-    preset: u32,
-    commands: &[CommandState],
-    loc: &Localizer,
-) -> String {
-    match ctrl {
-        ToolbarControl::Command { command } => command_label_from(command, commands, loc),
-        ToolbarControl::ToolSlot { slot } => match active_slot_variant_from(slot, preset, commands) {
-            ToolVariant::Command { command } => command_label_from(command, commands, loc),
-            ToolVariant::BrushGroup { group } => group.localized_label(loc).to_string(),
-            ToolVariant::BrushPreset { id } => {
-                tool_choice_localized(ToolbarControl::Brush { id }, loc).label
-            }
-            v => v.command().localized_label(loc).to_string(),
-        },
-        other => tool_choice_localized(other, loc).label,
-    }
-}
-
-pub fn toolbar_control_tooltip(
-    ctrl: ToolbarControl,
-    preset: u32,
-    commands: &[CommandState],
-    loc: &Localizer,
-) -> String {
-    match ctrl {
-        ToolbarControl::Command { command } => command_tooltip_from(command, commands, loc),
-        ToolbarControl::ToolSlot { slot } => match active_slot_variant_from(slot, preset, commands) {
-            ToolVariant::Command { command } => command_tooltip_from(command, commands, loc),
-            _ => toolbar_control_label(ctrl, preset, commands, loc),
-        },
-        other => toolbar_control_label(other, preset, commands, loc),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1847,7 +1769,7 @@ mod tests {
                 let slot = if background_active { layer_ui::ColorSlot::Background } else { layer_ui::ColorSlot::Foreground };
                 colors.apply(layer_ui::ColorAction::Select { slot }).unwrap();
                 let colors = ColorPair::new(&colors, headroom, Default::default());
-                pair.paint(ctx, &theme, ToolbarControl::Color, colors, None, |_, _, _| {});
+                pair.paint(ctx, &theme, &layer_ui::canonical_tool_choice(ToolbarControl::Color), colors, |_, _, _| {});
             })
             .1
         };
@@ -1936,7 +1858,7 @@ mod tests {
                 style: layer_ui::TilePresentation { tile_corner_radius: 27.0, tile_icon_size: 20,
                     tile_label_bold: true, tile_label_lines: 1, ..layer_ui::TileStyle::Labeled.into() },
                 state: Interaction::DISABLED, drawer_edge: Some(Edge::Right) };
-            button.paint(ctx, &theme, ToolbarControl::Command { command: CommandId::Brush }, ColorPair::new(&Default::default(), 0., Default::default()), Some("Brush"), |_, _, _| {});
+            button.paint(ctx, &theme, &layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Brush }), ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
         });
         assert!(tile_cmds.iter().any(|c| matches!(
             c,

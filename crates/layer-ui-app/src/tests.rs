@@ -2065,23 +2065,28 @@ fn mounted_toolbar_tile_activates_only_inside_and_rejects_a_retired_presented_ti
 fn retained_toolbar_reacts_to_published_command_availability_without_rebuilding_equal_snapshot() {
     let viewport = [1600.0, 1000.0];
     let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
     let before = apply_host_measurements(&mut session, viewport, 1.0, 1);
     let mut host = WorkspaceHost::new();
     host.update_snapshot(Arc::clone(&before), 0);
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
-    let (panel, tile_id, command) = host.latest_layout().hits.iter().find_map(|(_, hit)| match host.latest_layout().parts.panel(*hit) {
-        Some((panel, PanelPart::ToolbarTile { tile_id, control: control @ layer_ui::ToolbarControl::Command { command } }))
-            if !control.has_variants() && before.commands.iter().any(|c| c.id == command && c.enabled) => Some((panel, tile_id, command)),
+    let (panel, tile_id, rect) = host.latest_layout().hits.iter().find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+        Some((panel, PanelPart::ToolbarTile { tile_id, control: layer_ui::ToolbarControl::Command { command: CommandId::Undo } })) => Some((panel, tile_id, *rect)),
         _ => None,
-    }).expect("visible command tile without a variants menu");
+    }).expect("enabled Undo after adding a layer");
     let group = before.layout.workspace.layout.panel_group(panel).expect("toolbar group");
     let initial = host.group_revision(group).unwrap();
-    let mut next = (*before).clone();
-    let disabled = Arc::make_mut(&mut next.commands).iter_mut().find(|c| c.id == command).unwrap();
-    disabled.enabled = false;
-    disabled.disabled_reason = Some("Unavailable".into());
-    let next = Arc::new(next);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let position = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+    let mouse = |phase, time| ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, position, viewport, time);
+    host.dispatch_pointer_for_scene(mouse(ctk::PointerPhase::Down, 1), 1, None);
+    let change = session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    assert!(!session.command(CommandId::Undo).enabled);
+    let next = Arc::new(before.publish_session(&mut session, change, 3));
     host.update_snapshot(Arc::clone(&next), 1_000_000);
+    let release = host.dispatch_pointer_for_scene(mouse(ctk::PointerPhase::Up, 1_000_000), 1, None);
+    assert!(release.ui_actions().next().is_none(), "releasing the presented Undo must respect its new disabled state");
     let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
     assert!(host.group_revision(group).unwrap() > initial);
     assert!(!host.latest_layout().hits.iter().any(|(_, hit)| matches!(host.latest_layout().parts.panel(*hit),
@@ -2089,8 +2094,7 @@ fn retained_toolbar_reacts_to_published_command_availability_without_rebuilding_
         "disabled command must retire the previously clickable tile hit");
 
     let settled = host.group_revision(group).unwrap();
-    let mut equal = (*next).clone();
-    equal.commands = Arc::from(next.commands.to_vec());
+    let equal = next.publish_session(&mut session, UiChange { regions: regions::COMMANDS, ..next.change }, 4);
     host.update_snapshot(Arc::new(equal), 2_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
     assert_eq!(host.group_revision(group).unwrap(), settled,

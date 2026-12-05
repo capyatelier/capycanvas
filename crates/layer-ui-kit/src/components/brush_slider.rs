@@ -33,41 +33,38 @@ pub struct BrushSliderGeometry {
     pub scale: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum BrushSliderMount { Tile, Standalone }
+
 impl BrushSliderGeometry {
     pub fn compute(
         rect: Rect,
         axis: Axis,
         tile_style: TileStyle,
         slider_style: ToolbarSliderStyle,
-        grip: bool,
+        mount: BrushSliderMount,
     ) -> Self {
         let vertical = axis == Axis::Vertical;
         let cross = if vertical { rect.width } else { rect.height };
-        let scale = toolbar_slider_scale(cross);
+        let (grip, scale) = match mount {
+            BrushSliderMount::Tile => (true, 1.0),
+            BrushSliderMount::Standalone => (false, toolbar_slider_scale(cross)),
+        };
         let layout =
             toolbar_slider_styled_layout(rect.width, rect.height, axis, tile_style, slider_style, grip);
         let cap_rect = bounds_to_rect(layout.cap).translate(rect.x, rect.y);
-        let track_rect = bounds_to_rect(layout.track).translate(rect.x, rect.y);
-        let end_inset = (TOOLBAR_SLIDER_PAINT.thumb[0] * 0.5 + TOOLBAR_SLIDER_PAINT.inset) * scale;
-        let travel_rect = if vertical {
-            let max_inset = (track_rect.height * 0.5 - 2.0).max(0.0);
-            let inset = end_inset.min(max_inset);
-            Rect::new(
-                track_rect.x,
-                track_rect.y + inset,
-                track_rect.width,
-                (track_rect.height - inset * 2.0).max(4.0),
-            )
-        } else {
-            let max_inset = (track_rect.width * 0.5 - 2.0).max(0.0);
-            let inset = end_inset.min(max_inset);
-            Rect::new(
-                track_rect.x + inset,
-                track_rect.y,
-                (track_rect.width - inset * 2.0).max(4.0),
-                track_rect.height,
-            )
+        let inset_along = |r: Rect, margin: f32| {
+            let len = if vertical { r.height } else { r.width };
+            let inset = margin.min((len * 0.5 - 2.).max(0.));
+            if vertical {
+                Rect::new(r.x, r.y + inset, r.width, (len - 2. * inset).max(0.))
+            } else {
+                Rect::new(r.x + inset, r.y, (len - 2. * inset).max(0.), r.height)
+            }
         };
+        let allocated = bounds_to_rect(layout.track).translate(rect.x, rect.y);
+        let track_rect = inset_along(allocated, if grip { TOOLBAR_SLIDER_PAINT.inset } else { 0. });
+        let travel_rect = inset_along(track_rect, TOOLBAR_SLIDER_PAINT.thumb[0] * scale * 0.5);
         Self {
             cap_rect,
             track_rect,
@@ -79,7 +76,7 @@ impl BrushSliderGeometry {
         }
     }
 
-    pub fn for_hit(hit_rect: Rect, travel_rect: Rect, vertical: bool) -> Self {
+    pub fn for_tile_hit(hit_rect: Rect, travel_rect: Rect, vertical: bool) -> Self {
         let cross = if vertical { hit_rect.width } else { hit_rect.height };
         Self {
             cap_rect: Rect::ZERO,
@@ -88,7 +85,7 @@ impl BrushSliderGeometry {
             show_value: false,
             stretch_distance: cross * 4.0,
             vertical,
-            scale: toolbar_slider_scale(cross),
+            scale: 1.0,
         }
     }
 
@@ -269,8 +266,8 @@ impl BrushWedgeSlider<'_> {
         let paint = TOOLBAR_SLIDER_PAINT;
         let tr = geom.travel_rect;
 
-        if geom.show_value && !geom.cap_rect.is_empty() {
-            self.paint_cap_readout(ctx, theme, geom.cap_rect, disabled);
+        if !geom.cap_rect.is_empty() {
+            self.paint_cap(ctx, theme, geom.cap_rect, disabled);
         }
 
         match self.binding {
@@ -374,7 +371,7 @@ impl BrushWedgeSlider<'_> {
         geom
     }
 
-    fn paint_cap_readout<T, O>(
+    fn paint_cap<T, O>(
         &self,
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &CapyTheme,
@@ -382,7 +379,6 @@ impl BrushWedgeSlider<'_> {
         disabled: bool,
     ) {
         let (m, c) = (&theme.metrics, &theme.palette);
-        let readout_metrics = toolbar_slider_readout_metrics(self.tile_style, if self.geom.vertical { Axis::Vertical } else { Axis::Horizontal }, self.value_text);
         let cap_fill = if disabled {
             Color::TRANSPARENT
         } else {
@@ -394,6 +390,8 @@ impl BrushWedgeSlider<'_> {
                 .fill(cap_fill)
                 .finish();
         }
+        if !self.geom.show_value { return; }
+        let readout_metrics = toolbar_slider_readout_metrics(self.tile_style, if self.geom.vertical { Axis::Vertical } else { Axis::Horizontal }, self.value_text);
         let alpha = if disabled { DISABLED_ALPHA } else { 1.0 };
         let val_color = c.text.with_alpha(alpha);
         let unit_color = c.text.with_alpha(UNIT_ALPHA * alpha);
@@ -677,6 +675,19 @@ mod tests {
     }
 
     #[test]
+    fn only_standalone_brush_sliders_fit_the_cross_axis() {
+        let rect = Rect::new(0., 0., 72., 200.);
+        let geometry = |mount| BrushSliderGeometry::compute(rect, Axis::Vertical, TileStyle::Small,
+            ToolbarSliderStyle::default(), mount);
+        let native = TOOLBAR_SLIDER_PAINT.thumb;
+        assert_eq!(geometry(BrushSliderMount::Tile).thumb_size(), [native[1], native[0]]);
+        assert_eq!(geometry(BrushSliderMount::Tile).cap_rect.height, 8.);
+        assert!(geometry(BrushSliderMount::Standalone).cap_rect.is_empty());
+        let scale = toolbar_slider_scale(rect.width);
+        assert_eq!(geometry(BrushSliderMount::Standalone).thumb_size(), [native[1] * scale, native[0] * scale]);
+    }
+
+    #[test]
     fn brush_slider_slop_off_axis_stretch_and_bookmark_tap_snap() {
         let rect = Rect::new(8.0, 100.0, 36.0, 220.0);
         let strip = Rect::new(0.0, 0.0, 48.0, 600.0);
@@ -685,7 +696,7 @@ mod tests {
             Axis::Vertical,
             TileStyle::Small,
             ToolbarSliderStyle { show_value: true, expand: false },
-            true,
+            BrushSliderMount::Tile,
         );
         let loc = Localizer::shared(UiLanguage::English);
         let mut state = BrushSliderState::new();
@@ -738,7 +749,7 @@ mod tests {
         let (geom, size_cmds) = capture([400.0, 400.0], |ctx| {
             BrushWedgeSlider {
                 binding: ToolbarNumericBinding::BrushSize,
-                geom: BrushSliderGeometry::compute(rect, Axis::Vertical, TileStyle::Small, ToolbarSliderStyle { show_value: true, expand: false }, true),
+                geom: BrushSliderGeometry::compute(rect, Axis::Vertical, TileStyle::Small, ToolbarSliderStyle { show_value: true, expand: false }, BrushSliderMount::Tile),
                 tile_style: TileStyle::Small,
                 value_text: "24",
                 unit: "px",
@@ -757,7 +768,7 @@ mod tests {
         let (_, op_cmds) = capture([400.0, 400.0], |ctx| {
             BrushWedgeSlider {
                 binding: ToolbarNumericBinding::BrushStrength,
-                geom: BrushSliderGeometry::compute(Rect::new(0.0, 0.0, 220.0, 36.0), Axis::Horizontal, TileStyle::Small, ToolbarSliderStyle { show_value: true, expand: false }, true),
+                geom: BrushSliderGeometry::compute(Rect::new(0.0, 0.0, 220.0, 36.0), Axis::Horizontal, TileStyle::Small, ToolbarSliderStyle { show_value: true, expand: false }, BrushSliderMount::Tile),
                 tile_style: TileStyle::Small,
                 value_text: "80",
                 unit: "%",

@@ -10,6 +10,8 @@ use crate::{
 };
 use std::sync::Arc;
 
+type ToolbarTiles = std::collections::HashMap<(crate::Panel, u32), crate::TileView>;
+
 #[derive(Clone, Debug)]
 pub struct LayoutSnapshot {
     pub workspace: WorkspaceState,
@@ -170,6 +172,7 @@ pub struct UiSnapshot {
     pub stats: Arc<Option<crate::StatsView>>,
     pub application_menus: Arc<[(crate::ApplicationMenu, crate::ContextMenu)]>,
     pub header_items: Arc<[crate::HeaderItemView]>,
+    toolbar_tiles: Arc<ToolbarTiles>,
     pub workspace_switcher_menu: Option<Arc<crate::ContextMenu>>,
     pub workspace_switcher_options: Option<Arc<crate::ContextMenu>>,
     pub drawing_selector_menu: Option<Arc<crate::ContextMenu>>,
@@ -210,9 +213,8 @@ impl UiSnapshot {
         self.canvas_bar_menus.iter().find_map(|(key, menu)| (*key == id).then_some(menu))
     }
 
-    pub fn collapsed_rail_menu(&self, column: u32, panel: Option<crate::Panel>) -> Option<crate::ContextMenu> {
+    pub fn workspace_layout_menu(&self, target: crate::ContextTarget) -> Option<crate::ContextMenu> {
         let (layout, settings) = (&self.layout.workspace.layout, &self.settings);
-        let target = panel.map_or(crate::ContextTarget::Column { column }, |panel| crate::ContextTarget::Panel { panel });
         let mut menu = layout.context_menu_localized_on(target, settings.platform, &settings.localization).ok()?;
         if self.layout.workspace_id.is_some() { menu.bind_managed_workspace(target, layout, &settings.localization); }
         Some(menu.with_shortcuts_localized(&settings.settings, settings.platform, &settings.localization))
@@ -236,6 +238,19 @@ impl UiSnapshot {
         self.application_menus
             .iter()
             .find_map(|(id, model)| (*id == menu).then_some(model))
+    }
+
+    fn resolve_toolbar_tiles(state: &UiState) -> Arc<ToolbarTiles> {
+        Arc::new(state.workspace.layout.panels.iter().flat_map(|panel| {
+            panel.tiles().iter().map(move |tile| {
+                let (choice, tooltip) = crate::customization::tile_copy(state, tile.control);
+                ((panel.id, tile.id), crate::customization::tile_view(state, tile, choice, &tooltip))
+            })
+        }).collect())
+    }
+
+    pub fn toolbar_tile(&self, panel: crate::Panel, id: u32, control: crate::ToolbarControl) -> Option<&crate::TileView> {
+        self.toolbar_tiles.get(&(panel, id)).filter(|tile| tile.choice.control == control)
     }
 
     pub fn from_state(state: &UiState, change: UiChange, acked_action_seq: u64) -> Self {
@@ -347,6 +362,7 @@ impl UiSnapshot {
             stats: Arc::new(None),
             application_menus: Arc::from([]),
             header_items: Arc::from([]),
+            toolbar_tiles: Self::resolve_toolbar_tiles(state),
             workspace_switcher_menu: None,
             workspace_switcher_options: None,
             drawing_selector_menu: None,
@@ -374,8 +390,8 @@ impl UiSnapshot {
         let layout_dirty = has(regions::LAYOUT | regions::BUBBLES)
             || self.workspace_ready != state.workspace_ready
             || self.fullscreen != state.fullscreen;
-        let brush_dirty = has(regions::BRUSH | regions::COLOR_PREVIEW)
-            || self.toolbar_context_generation != state.toolbar_context_generation;
+        let toolbar_context_changed = self.toolbar_context_generation != state.toolbar_context_generation;
+        let brush_dirty = has(regions::BRUSH | regions::COLOR_PREVIEW) || toolbar_context_changed;
         let doc_dirty =
             has(regions::DOCUMENT) || self.filter_catalog_revision != state.filter_catalog_revision;
         let host_dirty = has(regions::HOST)
@@ -545,6 +561,9 @@ impl UiSnapshot {
             stats: Arc::clone(&self.stats),
             application_menus: Arc::clone(&self.application_menus),
             header_items: self.header_items.clone(),
+            toolbar_tiles: if toolbar_context_changed || has(regions::LAYOUT | regions::COMMANDS | regions::BRUSH | regions::SETTINGS | regions::CUSTOMIZATION) {
+                Self::resolve_toolbar_tiles(state)
+            } else { self.toolbar_tiles.clone() },
             workspace_switcher_menu: self.workspace_switcher_menu.clone(),
             workspace_switcher_options: self.workspace_switcher_options.clone(),
             drawing_selector_menu: self.drawing_selector_menu.clone(),
@@ -711,6 +730,9 @@ mod tests {
         assert!(Arc::ptr_eq(&initial.brush, &camera_only.brush));
         assert!(Arc::ptr_eq(&initial.document, &camera_only.document));
         assert!(Arc::ptr_eq(&initial.commands, &camera_only.commands));
+        assert!(Arc::ptr_eq(&initial.toolbar_tiles, &camera_only.toolbar_tiles));
+        let sample = camera_only.publish_delta(session.state(), UiChange { regions: regions::COLOR_PREVIEW, ..Default::default() }, 2);
+        assert!(Arc::ptr_eq(&initial.toolbar_tiles, &sample.toolbar_tiles));
         assert!(Arc::ptr_eq(&initial.settings, &camera_only.settings));
         assert!(Arc::ptr_eq(&initial.host, &camera_only.host));
         assert!(Arc::ptr_eq(&initial.customization, &camera_only.customization));

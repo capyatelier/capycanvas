@@ -1719,11 +1719,8 @@ impl PanelCopy {
                 .with_shortcuts_localized(&state.settings, state.platform, localization).sections
         } else { Vec::new() };
         let tiles = config.tiles().iter().map(|tile| {
-            let choice = tool_choice_localized(tile.control, localization);
-            let tooltip = if matches!(tile.control, ToolbarControl::Command { .. }) { choice.label.clone() }
-                else { tile.control.action().map_or_else(|| choice.label.clone(), |action|
-                    state.settings.action_tooltip_localized(&choice.label, &action, state.platform, localization)) };
-            (tile.id, choice, std::sync::Arc::from(tooltip))
+            let (choice, tooltip) = tile_copy(state, tile.control);
+            (tile.id, choice, tooltip.into())
         }).collect();
         Self {
             content: config.content.clone(), tile_style: config.tile_style,
@@ -1732,6 +1729,14 @@ impl PanelCopy {
             toolbar_options, tiles,
         }
     }
+}
+
+pub(crate) fn tile_copy(state: &UiState, control: ToolbarControl) -> (ToolChoice, String) {
+    let choice = tool_choice_localized(control, &state.localization);
+    let tooltip = if matches!(control, ToolbarControl::Command { .. }) { choice.label.clone() }
+        else { control.action().map_or_else(|| choice.label.clone(), |action|
+            state.settings.action_tooltip_localized(&choice.label, &action, state.platform, &state.localization)) };
+    (choice, tooltip)
 }
 
 pub(crate) fn tile_view(state: &UiState, tile: &ToolbarTile, choice: ToolChoice, tooltip: &str) -> TileView {

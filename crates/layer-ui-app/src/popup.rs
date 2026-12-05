@@ -7,6 +7,7 @@ pub enum AppPopupKey {
     Application(ApplicationMenu),
     LayerBlend { document_id: Option<Arc<str>>, layer_id: u64, opener_mount: MountId },
     CollapsedColumn { workspace: Option<String>, column: u32, panel: Option<layer_ui::Panel> },
+    ToolbarSlider { workspace: Option<String>, panel: layer_ui::Panel, tile: u32, control: layer_ui::ToolbarControl },
     WorkspaceSwitcher,
     WorkspaceOptions,
     DrawingSelector,
@@ -37,9 +38,14 @@ impl AppPopupKey {
         }
     }
     pub(crate) fn model<'a>(&self, snap: &'a UiSnapshot, previous: Option<&UiSnapshot>) -> Option<Cow<'a, ContextMenu>> {
-        if let Self::CollapsedColumn { column, panel, .. } = self {
+        let layout_target = match *self {
+            Self::CollapsedColumn { column, panel, .. } => Some(panel.map_or(layer_ui::ContextTarget::Column { column }, |panel| layer_ui::ContextTarget::Panel { panel })),
+            Self::ToolbarSlider { panel, tile, .. } => Some(layer_ui::ContextTarget::Tile { panel, tile }),
+            _ => None,
+        };
+        if let Some(target) = layout_target {
             if previous.is_some_and(|old| Arc::ptr_eq(&old.layout, &snap.layout) && Arc::ptr_eq(&old.settings, &snap.settings)) { return None; }
-            return snap.collapsed_rail_menu(*column, *panel).map(Cow::Owned);
+            return snap.workspace_layout_menu(target).map(Cow::Owned);
         }
         if let Self::ColorContext { target, .. } = self {
             if previous.is_some_and(|old| !snap.color_menu_changed(old)) { return None; }

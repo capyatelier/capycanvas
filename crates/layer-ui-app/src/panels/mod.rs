@@ -361,9 +361,10 @@ pub(crate) fn bind_button_target(
     ctx: &mut PanelContentContext<'_>, rect: Rect, part: PanelPart, node: NodeId, label: &str, options: PanelButtonOptions<'_>,
 ) {
     let key = part.key();
-    let snapshot = ctx.snapshot;
+    let (snapshot, panel) = (ctx.snapshot, ctx.panel);
     let semantics = |world| {
         let author = options.author_id.map(str::to_owned).unwrap_or_else(|| match key {
+            PanelPartKey::ToolbarTile(id) => format!("tile-{}-{id}", crate::a11y::panel_slug(panel)),
             PanelPartKey::Action(key) | PanelPartKey::CircleAction(key) | PanelPartKey::Local(key) => format!("panel-action-{key}"),
             PanelPartKey::Menu(key) => format!("panel-menu-{key}"),
             _ => format!("panel-action-{}", node.0),

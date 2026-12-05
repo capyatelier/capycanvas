@@ -293,6 +293,8 @@ fn menu_is_live(
             snap.layout.workspace_id == *workspace && !snap.layout.workspace.zen_mode && layout.is_collapsed(*column)
                 && panel.is_none_or(|p| layout.panel_group(p).and_then(|g| layout.collapsed_column_for_group(g)) == Some(*column))
         }
+        AppPopupKey::ToolbarSlider { workspace, panel, tile, control } => snap.layout.workspace_id == *workspace
+            && !snap.layout.workspace.zen_mode && snap.toolbar_tile(*panel, *tile, *control).is_some(),
         AppPopupKey::WorkspaceSwitcher => snap.workspace_switcher_menu.is_some() &&
             opener_live(&|p: &H| matches!(p, H::WorkspaceCompact)),
         AppPopupKey::WorkspaceOptions => snap.workspace_switcher_options.is_some() &&
