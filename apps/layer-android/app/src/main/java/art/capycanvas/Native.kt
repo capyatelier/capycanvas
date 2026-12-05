@@ -119,23 +119,27 @@ internal object Native {
     @JvmStatic external fun sessionPrepareRetirement(stores:Long,key:String)
     @JvmStatic external fun sessionRetireCopy(stores:Long,key:String)
     @JvmStatic external fun sessionCommit(task: Long, store: Long,id:Long)
-    @JvmStatic external fun sessionRestoreTask(handle: Long, stamp: String = "null"): Long
-    @JvmStatic external fun sessionReserveIdentities(handle: Long, identities: String)
-    @JvmStatic external fun sessionRequireEmptyRetry(handle: Long)
+    @JvmStatic external fun sessionRecoveryClaim(path: String, placeholder: Long, stamp: String): Long
+    @JvmStatic external fun sessionRecoveryFree(recovery: Long)
+    @JvmStatic external fun sessionRecoveryNext(recovery: Long, live: String): String
+    @JvmStatic external fun sessionRecoveryBegin(recovery: Long, key: String): Long
+    @JvmStatic external fun sessionRecoveryEnd(recovery: Long, ticket: Long, live: Long, cause: String?): String
+    @JvmStatic external fun sessionRecoveryChoose(recovery: Long, key: String, choice: String): String
+    @JvmStatic external fun sessionRecoveryStage(recovery: Long, live: String, active: Long): String
+    @JvmStatic external fun sessionRecoveryCheckpoint(recovery: Long, live: String, active: Long, cleanExit: Boolean): String
+    @JvmStatic external fun sessionRecoveryClose(recovery: Long, key: String): String
+    @JvmStatic external fun sessionRecoveryLive(handle: Long, recovery: Long): String
+    @JvmStatic external fun sessionRestoreTask(handle: Long): Long
     @JvmStatic external fun sessionFailure(handle: Long, detail: String, recovery: Boolean): String
-    @JvmStatic external fun sessionRead(task: Long, store: Long,id:Long,key:String,recovered: Boolean): String
+    @JvmStatic external fun sessionRead(task: Long, store: Long, recovery: Long, key: String): String
     @JvmStatic external fun sessionObserve(task: Long, fd: Int): String
-    @JvmStatic external fun sessionPrepare(task: Long, id: Long, observed: String)
-    @JvmStatic external fun sessionAdopt(handle: Long, task: Long, active: Long, reserved: String): String
-    @JvmStatic external fun sessionHydrate(handle: Long, task: Long, id: Long): Long
+    @JvmStatic external fun sessionPrepare(task: Long, observed: String)
+    @JvmStatic external fun sessionAdopt(handle: Long, task: Long, recovery: Long, ticket: Long): String
     @JvmStatic external fun documentPrepareClose(handle: Long): Long
     @JvmStatic external fun documentCommitClose(handle: Long, job: Long): Long
     @JvmStatic external fun documentReleasePreparedClose(handle: Long, job: Long)
     @JvmStatic external fun sessionFree(task: Long)
-    @JvmStatic external fun sessionManifestRead(path: String): String
     @JvmStatic external fun sessionManifestClaim(path: String): String
-    @JvmStatic external fun sessionManifestWrite(path: String, value: String): String
-    @JvmStatic external fun sessionManifestUpdate(state: String, event: String): String
     @JvmStatic external fun sessionCollect(directory: String, keys: String)
     @JvmStatic external fun sessionClose(handle: Long)
     @JvmStatic external fun sessionFingerprint(fd: Int): String

@@ -18,6 +18,10 @@ import java.io.File
 
 class AndroidSessionRestartTest {
     @get:Rule val device = CapyDeviceRule(nativeFileJobs = true)
+    private fun uncleanExit(manifest: File) {
+        val current = JSONObject(manifest.readText())
+        manifest.writeText(current.put("generation",current.getLong("generation")+1).put("clean_exit",false).toString())
+    }
     @Test fun processRestartRetainsSavedAndUnsavedHistory() {
         val arguments = InstrumentationRegistry.getArguments()
         val phase = arguments.getString("restartPhase")
@@ -61,28 +65,24 @@ class AndroidSessionRestartTest {
                     repeat(2) {
                         scenario.moveToState(Lifecycle.State.CREATED)
                         assertTrue(flush())
-                        val before = Native.sessionManifestRead(manifest.absolutePath)
+                        val before = manifest.readText()
                         assertTrue(JSONObject(before).getBoolean("clean_exit"))
                         android.os.SystemClock.sleep(4500)
-                        assertEquals("The background poll preserves a clean checkpoint",before,Native.sessionManifestRead(manifest.absolutePath))
+                        assertEquals("The background poll preserves a clean checkpoint",before,manifest.readText())
                         if(it == 0) {
                             scenario.moveToState(Lifecycle.State.RESUMED)
                             host.awaitMain("foreground marks the live session",30_000) {
-                                !JSONObject(Native.sessionManifestRead(manifest.absolutePath)).getBoolean("clean_exit")
+                                !JSONObject(manifest.readText()).getBoolean("clean_exit")
                             }
                         }
                     }
-                } else {
-                    val original = Native.sessionManifestRead(manifest.absolutePath)
-                    val current = JSONObject(original)
-                    Native.sessionManifestWrite(manifest.absolutePath,Native.sessionManifestUpdate(original,obj("type" to "stage","drawings" to current.getJSONArray("drawings"),"active" to current.getLong("active")).toString()))
-                }
+                } else uncleanExit(manifest)
                 println("RESTART_PREPARED ${device.root.name}")
                 android.os.Process.killProcess(android.os.Process.myPid())
             } else {
                 val expected = JSONObject(File(device.root,"expected.json").readText())
                 host.awaitMain("all private drawings restored",120_000) {!host.recovery.working&&host.recovery.ready}
-                assertNull(host.recovery.candidate)
+                assertNull(host.recovery.choice)
                 assertEquals(listOf(expected.getLong("first"),expected.getLong("second")),tabs().array("tabs").objects().map {it.getLong("id")})
                 assertEquals(expected.getLong("second"),tabs().getLong("selected"))
                 assertEquals(expected.getDouble("zoom"),state().getJSONObject("camera").getDouble("zoom"),1e-9)
@@ -162,9 +162,7 @@ class AndroidSessionRestartTest {
                 File(device.root,"expected.json").writeText(obj("edited" to JSONObject(edited.mapValues {it.value.toString()}),"undone" to JSONObject(undone.mapValues {it.value.toString()}),
                     "layers" to state().array("layers").length()).toString())
                 val manifest = device.recovery.walkTopDown().first {it.name == "session.json"}
-                val original = Native.sessionManifestRead(manifest.absolutePath)
-                val current = JSONObject(original)
-                Native.sessionManifestWrite(manifest.absolutePath,Native.sessionManifestUpdate(original,obj("type" to "stage","drawings" to current.getJSONArray("drawings"),"active" to current.getLong("active")).toString()))
+                uncleanExit(manifest)
                 println("RESTART_PREPARED ${device.root.name}")
                 android.os.Process.killProcess(android.os.Process.myPid())
             } else {
@@ -172,7 +170,7 @@ class AndroidSessionRestartTest {
                 fun expectedPoses(key:String) = expected.getJSONObject(key).let {poses -> poses.keys().asSequence().associateWith {poses.getString(it)}}
                 fun current() = poses().mapValues {it.value.toString()}
                 host.awaitMain("private drawings restored",120_000) {!host.recovery.working&&host.recovery.ready}
-                assertNull(host.recovery.candidate)
+                assertNull(host.recovery.choice)
                 assertTrue(state().getJSONObject("document_file").getBoolean("recovered"))
                 assertEquals(expected.getInt("layers"),state().array("layers").length())
                 assertEquals("Restart keeps the undone binary64 poses and shared images",expectedPoses("undone"),current())

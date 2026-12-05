@@ -141,22 +141,22 @@ iPad without multiple-window support reports that limitation.
   of failing. Lifecycle barriers wait for the latest observed checkpoint and
   report failure after a bounded wait. Encoding,
   decoding, GPU preparation, storage and durability waits stay on workers.
-- Startup restores drawing candidates through the shared GPU admission path,
-  prepares the active drawing first, parks each inactive candidate and releases
-  its GPU before preparing the next, then installs validated membership atomically.
-  Apple currently waits for all tab candidates before showing the first restored
-  canvas; it keeps at most the active GPU and one scratch GPU during preparation.
-  Ordinary restart has no chooser. Abnormal restart uses the shared recovered tab
-  title until a manual save. Input arriving during preparation cannot overwrite
-  the live drawing through stale adoption.
-- Restore attempts are recorded before decoding each drawing. An interrupted or
-  failed attempt preserves its data and exposes Retry, Later and per-drawing
-  Discard. Discard publishes removal of that failed identity before cleaning
-  unused recovery files; other drawings and failed copies remain intact. Markers
-  remain pending until actual owner adoption, including the worker-to-owner
-  transfer. Retry uses the retained original session; a failed restore never
-  publishes a blank session over it. An unreadable whole index is preserved
-  separately because it cannot identify individual drawings to discard.
+- Startup claims the session, then restores one drawing at a time through the
+  shared `SessionRecovery` owner and GPU admission path, active drawing first.
+  Each drawing is read and prepared on a restore worker without the session
+  storage lock, then committed on the owner: the first one replaces the startup
+  drawing while that is untouched; every other one is added as a parked tab.
+  Editing, input and checkpoints continue while drawings restore. Ordinary
+  restart has no chooser. Abnormal restart uses the shared recovered tab title
+  until a manual save.
+- Each attempt is published before its drawing is read and ended on every path.
+  A failed drawing keeps its data and its place in the session, is offered with
+  its cause, Retry, Later and Discard, and is attempted again at the next start.
+  Only a drawing whose restore was running when the app stopped waits for Retry.
+  Discard publishes removal of that drawing before cleaning unused recovery
+  files; other drawings and failed copies remain intact. An unreadable whole
+  index is preserved separately because it cannot identify individual drawings
+  to discard.
 - Before adoption, the file worker resolves the original's saved grant, attempts
   a security-scoped, coordinated read of each original and passes its fingerprint
   to shared Rust.
@@ -204,7 +204,9 @@ The portable `tests::session` bridge journeys cover both Apple policies, exact
 pixels, selection, Undo/Redo after restart, orderly restart, explicit removal,
 failed peer checkpoint publication, stale adoption and new windows adopting
 unrestored sessions. Per-entry discard checks retain other failed copies and
-the live drawing's exact pixels and history. Native tab checks cover window-close
+the live drawing's exact pixels and history. Closing a window keeps a failed
+drawing, and the next window attempts it again; closing during a restore ends it
+without quarantine, and a startup checkpoint keeps its own store. Native tab checks cover window-close
 approval, veto, failed publication, retry and restart, plus explicitly closing the
 last drawing without resurrecting its retired membership. The XCTest `testArtworkRecoveryAfterRestart` journey expects
 immediate restored editing without a chooser. macOS/iPadOS builds, light/dark UI,

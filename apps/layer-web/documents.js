@@ -496,7 +496,7 @@ export function createDocuments({app,bootstrap,delivery,state,canvas,canvasReady
     await openBatch(files.map(value=>value.file?value:{file:value}));
   }
   const handleStore=createFileHandleStore();
-  async function restoreSession(key,recovered,initial,activate,identity) {
+  async function restoreSession(key,recovered,initial,replace,identity) {
     const observe=async location=>{
       const handle=location?.uri?await handleStore.read(location.uri):null;
       if(!handle)return null;
@@ -506,13 +506,11 @@ export function createDocuments({app,bootstrap,delivery,state,canvas,canvasReady
       } catch {return null;}
     };
     let candidate=await app.prepare_session_restart(key,recovered,observe);
-    if(!candidate)return null;
     try {
-      while(closing||changing)await new Promise(resolve=>setTimeout(resolve,50));
-      const replace=activate&&app.session_can_replace_startup(initial);
-      let adopted;
-      const publish=()=>{const prepared=candidate;candidate=null;adopted=app.adopt_session_restart(prepared,initial,BigInt(identity),activate);applyChange(adopted.change);};
-      if(replace)await transition(publish);else publish();
+      const permitted=replace()&&!changing,prepared=candidate;candidate=null;
+      const adopted=app.adopt_session_restart(prepared,initial,BigInt(identity),permitted);applyChange(adopted.change);
+      if(adopted.replaced){await resumeCanvas();trim().catch(message);}
+      tabs.refresh(true);pruneHandles();wake();
       const state=app.session_stamp_for(BigInt(adopted.id)).state;
       for(const uri of new Set([state.location?.uri,state.last_export?.location.uri])) {
         if(uri){const handle=await handleStore.read(uri);if(handle)handles.set(uri,handle);}
@@ -527,7 +525,8 @@ export function createDocuments({app,bootstrap,delivery,state,canvas,canvasReady
       footer.append(later,button(()=>bootstrap.recovery.discard,()=>finish('discard')),retry);form.append(footer);return {cancel:later,primary:retry};
     },bootstrap.recovery.dialog),
     handles:id=>{const state=app.session_stamp_for(BigInt(id)).state;return [...new Set([state.location?.uri,state.last_export?.location.uri])].flatMap(uri=>{const handle=handles.get(uri);return typeof FileSystemFileHandle!=='undefined'&&handle instanceof FileSystemFileHandle?[{uri,handle}]:[];});},order:order=>applyChange(app.restore_session_order(order)),
-    canOffer:()=>canvasReady()&&!document.hidden&&!active.size&&!batching&&!changing&&!closing&&!hasModalDialog()&&app.document_park_ready()});
+    ready:()=>canvasReady()&&!document.hidden&&app.canvas_presented(),canAsk:()=>!document.hidden&&!hasModalDialog(),
+    canCheckpoint:()=>canvasReady()&&!document.hidden&&!active.size&&!batching&&!changing&&!closing&&app.document_park_ready()});
   const tabs=createDrawingTabs({app,element,button,icon,applyChange,select,close,openFiles,message,busy:()=>changing||batching||closing,showMenu});
   return {title:tabs.root,key(event,send){
     if(!event.altKey&&((event.ctrlKey||event.metaKey)&&app.shortcut_key_is(event.key,latinKey(event),'v')
@@ -551,7 +550,7 @@ export function createDocuments({app,bootstrap,delivery,state,canvas,canvasReady
     if(closing||changing||!published.document_file.close_ready)return;
     closing=true;
     const id=app.document_tabs(0).selected;
-    transition(async()=>{let prepared=app.prepare_document_close(screenInfo());try{await recovery.retire(id,true);const close=prepared;prepared=null;applyChange(app.commit_document_close(close));}finally{prepared?.free();}},()=>applyChange(app.cancel_document_close()))
+    transition(async()=>{let prepared=app.prepare_document_close(screenInfo());try{await recovery.retire(id,()=>{const close=prepared;prepared=null;applyChange(app.commit_document_close(close));});}finally{prepared?.free();}},()=>applyChange(app.cancel_document_close()))
       .catch(message)
       .finally(()=>{closing=false;tabs.refresh(true);pruneHandles();});
   }};

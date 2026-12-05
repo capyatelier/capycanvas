@@ -1,7 +1,7 @@
 use super::*;
 use layer_core::package::{store_io::{self,DirectoryEntry,FileAccess,FileFuture,FileTransport,StoreFile},session_store::{SessionStore,StoreOpener}};
 use layer_core::tile_io::{ReadCache,RangeReader,ReadCompletion};
-use std::{cell::RefCell,collections::BTreeMap,path::Path,sync::{Arc,Weak}};
+use std::{cell::RefCell,collections::BTreeMap,path::Path,sync::{Arc,Weak,atomic::{AtomicBool,Ordering}}};
 use wasm_bindgen_futures::{JsFuture,spawn_local};
 
 struct TransferBuffers {owner:layer_core::MemoryOwner,bytes:std::sync::Mutex<(u64,u64)>}
@@ -53,10 +53,16 @@ fn begin_call(operation:&str,metadata:serde_json::Value,bytes:Option<&[u8]>)->Re
     let transport=TRANSPORT.with_borrow(Clone::clone).ok_or("Drawing storage unavailable")?;
     transport.call1(&JsValue::NULL,&request).map_err(error)?.dyn_into::<js_sys::Promise>().map_err(error)
 }
-pub(super) async fn call(operation:&str,metadata:serde_json::Value,bytes:Option<&[u8]>)->Result<JsValue,String> {
+pub(super) async fn call(operation:&str,metadata:serde_json::Value,bytes:Option<&[u8]>)->Result<JsValue,String> {observed(operation,metadata,bytes,None).await}
+fn damaged(value:&JsValue)->bool {
+    matches!(js_sys::Reflect::get(value,&js("name")).ok().and_then(|name|name.as_string()).as_deref(),Some("NotFoundError"|"DataError"))
+}
+async fn observed(operation:&str,metadata:serde_json::Value,bytes:Option<&[u8]>,transient:Option<&AtomicBool>)->Result<JsValue,String> {
     let transfer_bytes=bytes.map_or_else(||if matches!(operation,"read_source"|"read_at"|"copy_read_at"|"legacy-range") {metadata["length"].as_u64().unwrap_or(0)}else {0},|bytes|bytes.len() as u64);
     let _transfer=BufferUse::new(transfer_bytes);
-    JsFuture::from(begin_call(operation,metadata,bytes)?).await.map_err(error)
+    let mark=||if let Some(transient)=transient {transient.store(true,Ordering::Relaxed);};
+    let promise=begin_call(operation,metadata,bytes).inspect_err(|_|mark())?;
+    JsFuture::from(promise).await.map_err(|value|{if !damaged(&value) {mark();}error(value)})
 }
 
 pub(super) async fn offer_sources(references:&[layer_core::package::transfer::BackingReference])->Result<Option<String>,String> {
@@ -154,6 +160,7 @@ impl Drop for Lease {
         }
     }
 }
+pub(super) const DRAWING_IN_USE:&str="Recovery drawing is already open";
 pub(crate) fn wake() {if let Some(wake)=WAKE.with_borrow(Clone::clone) {let _=wake.call0(&JsValue::NULL);}}
 pub(super) fn coordinator()->layer_host::session_stores::SessionStores {
     layer_host::session_stores::SessionStores::with_opener("drawings".into(),Arc::new(BrowserStoreOpener),
@@ -173,11 +180,12 @@ async fn lease(name:&str,legacy:Option<&'static str>)->Result<Option<Arc<Lease>>
 pub(super) async fn legacy_lock(kind:&'static str,name:&str)->Result<Option<Arc<dyn Send+Sync>>,String> {
     Ok(lease(name,Some(kind)).await?.map(|lease|lease as Arc<dyn Send+Sync>))
 }
-pub(super) async fn transport(name:&str)->Result<Option<Arc<dyn FileTransport>>,String> {
-    Ok(lease(name,None).await?.map(|lease|Arc::new(BrowserTransport {lease}) as Arc<dyn FileTransport>))
+pub(super) async fn transport(name:&str)->Result<Option<Arc<dyn FileTransport>>,String> {observed_transport(name,None).await}
+pub(super) async fn observed_transport(name:&str,transient:Option<Arc<AtomicBool>>)->Result<Option<Arc<dyn FileTransport>>,String> {
+    Ok(lease(name,None).await?.map(|lease|Arc::new(BrowserTransport {lease,transient}) as Arc<dyn FileTransport>))
 }
 pub(super) async fn collect_unreferenced(name:&str) {
-    if let Ok(Some(lease))=lease(name,None).await {SessionStore::collect_unreferenced_transport(name.into(),Arc::new(BrowserTransport {lease:lease.clone()}),lease).await;}
+    if let Ok(Some(lease))=lease(name,None).await {SessionStore::collect_unreferenced_transport(name.into(),Arc::new(BrowserTransport {lease:lease.clone(),transient:None}),lease).await;}
 }
 #[derive(Deserialize)]struct Entry {name:String,directory:bool}
 fn entries(value:JsValue)->Result<Vec<DirectoryEntry>,String> {
@@ -200,8 +208,8 @@ impl StoreOpener for BrowserStoreOpener {
     fn open<'a>(&'a self,path:&'a Path,retirement:bool)->FileFuture<'a,Option<SessionStore>> {
         Box::pin(async move {
             let name=path.to_str().ok_or("Invalid drawing store path")?;
-            let lease=lease(name,None).await?.ok_or("Recovery drawing is already open")?;
-            let transport=Arc::new(BrowserTransport {lease:lease.clone()});
+            let lease=lease(name,None).await?.ok_or(DRAWING_IN_USE)?;
+            let transport=Arc::new(BrowserTransport {lease:lease.clone(),transient:None});
             if retirement {
                 if transport.list("").await?.is_empty() {return Ok(None);}
                 SessionStore::retirement_transport(path.into(),transport,lease).await
@@ -209,7 +217,7 @@ impl StoreOpener for BrowserStoreOpener {
         })
     }
 }
-struct BrowserTransport {lease:Arc<Lease>}
+struct BrowserTransport {lease:Arc<Lease>,transient:Option<Arc<AtomicBool>>}
 impl BrowserTransport {
     fn name(&self,member:&str)->Result<String,String> {store_io::check_member(member)?;Ok(format!("{}/{member}",self.lease.name))}
 }
@@ -219,27 +227,27 @@ impl FileTransport for BrowserTransport {
         Box::pin(async move {
             let name=self.name(name)?;
             let value=match access {FileAccess::Read=>"read",FileAccess::Write=>"write",FileAccess::Create=>"create"};
-            call("open",serde_json::json!({"name":name,"access":value}),None).await?;
-            Ok(Arc::new(BrowserFile {name,_lease:self.lease.clone(),writable:access!=FileAccess::Read}) as Arc<dyn StoreFile>)
+            observed("open",serde_json::json!({"name":name,"access":value}),None,self.transient.as_deref()).await?;
+            Ok(Arc::new(BrowserFile {name,_lease:self.lease.clone(),writable:access!=FileAccess::Read,transient:self.transient.clone()}) as Arc<dyn StoreFile>)
         })
     }
     fn list<'a>(&'a self,directory:&'a str)->FileFuture<'a,Vec<DirectoryEntry>> {
         Box::pin(async move {
             let name=if directory.is_empty() {self.lease.name.clone()}else {self.name(directory)?};
-            entries(call("list",serde_json::json!({"name":name}),None).await?)
+            entries(observed("list",serde_json::json!({"name":name}),None,self.transient.as_deref()).await?)
         })
     }
     fn remove<'a>(&'a self,name:&'a str)->FileFuture<'a,store_io::Removal> {
-        Box::pin(async move {serde_wasm_bindgen::from_value(call("remove",serde_json::json!({"name":self.name(name)?}),None).await?).map_err(|error|error.to_string())})
+        Box::pin(async move {serde_wasm_bindgen::from_value(observed("remove",serde_json::json!({"name":self.name(name)?}),None,self.transient.as_deref()).await?).map_err(|error|error.to_string())})
     }
 }
 #[derive(Clone)]
-struct BrowserFile {name:String,_lease:Arc<Lease>,writable:bool}
+struct BrowserFile {name:String,_lease:Arc<Lease>,writable:bool,transient:Option<Arc<AtomicBool>>}
 impl BrowserFile {
     async fn range(&self,offset:u64,length:usize,crc:Option<u32>)->Result<Arc<[u8]>,String> {self.range_using("read_at",offset,length,crc).await}
     async fn range_using(&self,operation:&str,offset:u64,length:usize,crc:Option<u32>)->Result<Arc<[u8]>,String> {
         store_io::check_range(offset,length)?;
-        let response=call(operation,serde_json::json!({"name":self.name,"offset":offset,"length":length,"crc":crc}),None).await?;
+        let response=observed(operation,serde_json::json!({"name":self.name,"offset":offset,"length":length,"crc":crc}),None,self.transient.as_deref()).await?;
         let buffers=js_sys::Reflect::get(&response,&js("buffers")).map_err(error)?.dyn_into::<js_sys::Array>().map_err(error)?;
         let bytes=buffers.get(0).dyn_into::<js_sys::Uint8Array>().map_err(error)?;
         if buffers.length()!=1 || bytes.length() as usize!=length {return Err("Incomplete drawing store range".into());}
@@ -255,7 +263,7 @@ impl RangeReader for BrowserFile {
 impl StoreFile for BrowserFile {
     fn len(&self)->FileFuture<'_,u64> {
         Box::pin(async move {
-            let length=call("len",serde_json::json!({"name":self.name}),None).await?.as_f64().ok_or("Invalid drawing store length")?;
+            let length=observed("len",serde_json::json!({"name":self.name}),None,self.transient.as_deref()).await?.as_f64().ok_or("Invalid drawing store length")?;
             if length<0. || length.fract()!=0. || length>9_007_199_254_740_991. {return Err("Invalid drawing store length".into());}Ok(length as u64)
         })
     }
@@ -264,10 +272,10 @@ impl StoreFile for BrowserFile {
     fn write_at<'a>(&'a self,offset:u64,bytes:&'a [u8])->FileFuture<'a,()> {
         Box::pin(async move {
             if !self.writable {return Err("Drawing store file is read only".into());}store_io::check_range(offset,bytes.len())?;
-            call("write_at",serde_json::json!({"name":self.name,"offset":offset}),Some(bytes)).await?;Ok(())
+            observed("write_at",serde_json::json!({"name":self.name,"offset":offset}),Some(bytes),self.transient.as_deref()).await?;Ok(())
         })
     }
     fn flush(&self)->FileFuture<'_,()> {
-        Box::pin(async move {call("flush",serde_json::json!({"name":self.name}),None).await?;Ok(())})
+        Box::pin(async move {observed("flush",serde_json::json!({"name":self.name}),None,self.transient.as_deref()).await?;Ok(())})
     }
 }

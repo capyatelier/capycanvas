@@ -945,7 +945,7 @@ fn native_session_restart() {
     assert!(windows.borrow().is_empty());
     drop(w);pump(100);
     crate::open_workspace(&app,&windows,None);
-    until(||windows.borrow().first().is_some_and(|w|!w.restart.is_restoring()&&!w.documents.changing.get()),"session restored automatically");
+    until(||windows.borrow().first().is_some_and(|w|!w.restart.is_restoring(w)&&!w.documents.changing.get()),"session restored automatically");
     let w=windows.borrow()[0].clone();new_photo::ready(&w);
     assert_eq!(w.documents.len(),2);
     assert!(w.window.visible_dialog().is_none());
@@ -971,6 +971,117 @@ fn native_session_restart() {
     assert!(!state(&w).document_file.modified);
     w.documents.select(&w,2,true);
     until(||!w.window.is_visible()&&windows.borrow().is_empty(),"last explicitly closed drawing exits");
+}
+
+fn saved_session(root:&std::path::Path,key:&str)->Option<layer_ui::session_recovery::SessionManifest> {
+    std::fs::read_dir(root).unwrap().map(|entry|entry.unwrap().path()).filter(|path|path.is_file()&&path.extension().is_some_and(|extension|extension=="json"))
+        .filter_map(|path|layer_ui::session_recovery::SessionManifest::read(&path).ok().flatten()).find(|manifest|manifest.drawings.iter().any(|drawing|drawing.key==key))
+}
+fn make_fifo(path:&std::path::Path) {
+    assert!(std::process::Command::new("mkfifo").arg(path).status().unwrap().success());
+}
+
+#[test]
+#[ignore = "isolated Wayland and private session directory"]
+fn native_session_restart_offers_unreadable_drawings_once_and_restores_them_next_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let (app,windows)=crate::application("art.capycanvas.SessionTransientFailure");
+    let app=NativeTestApp(app);app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    crate::open_workspace(&app,&windows,Some((new_drawing(256,256,&layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap(),None)));
+    until(||windows.borrow().first().is_some_and(|w|w.window.is_mapped()),"initial window mapped");
+    let w=windows.borrow()[0].clone();new_photo::ready(&w);apply_fixture_theme(&w);
+    new_photo::invoke(&w,CommandId::AddLayer);
+    let layers=ui_session(&w).engine().document().scene().order().len();
+    glib::MainContext::default().block_on(w.documents.open(&w,(new_drawing(128,96,&w.localization()).unwrap(),None))).unwrap();
+    new_photo::ready(&w);
+    let stores=std::iter::once(w.recovery().published_path()).chain(w.documents.model.borrow().parked().map(|(_,parked)|parked.owner.recovery.published_path())).collect::<Vec<_>>();
+    let root=stores[0].parent().unwrap().to_path_buf();
+    let keys=stores.iter().map(|path|path.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+    w.window.close();
+    until(||!w.window.is_visible()&&windows.borrow().is_empty(),"quit keeps both drawings");
+    drop(w);pump(100);
+    let mode=std::fs::metadata(&stores[0]).unwrap().permissions().mode();
+    let readable=|readable:bool| for path in &stores {std::fs::set_permissions(path,std::fs::Permissions::from_mode(if readable {mode} else {0})).unwrap();};
+    let saved=||saved_session(&root,&keys[0]).unwrap();
+    readable(false);
+    crate::open_workspace(&app,&windows,None);
+    until(||windows.borrow().first().is_some_and(|w|w.window.visible_dialog().is_some()),"unreadable drawings are offered");
+    let w=windows.borrow()[0].clone();
+    let placeholder=w.documents.selected();
+    let startup=w.recovery().published_path().file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(w.documents.len(),1);
+    let pointer=|phase,time_ns| {ui_session_mut(&w).input(UiInput::Pointer {id:1,phase,kind:PointerKind::Mouse,button:PointerButton::Pan,position:[200.,200.],time_ns}).unwrap();};
+    pointer(ContactPhase::Down,1);
+    until(||{w.restart.request(&w);saved().drawings.iter().any(|drawing|drawing.key==startup)},"a held pointer lets checkpoints keep the startup drawing during restore");
+    pointer(ContactPhase::Cancel,2);
+    readable(true);
+    new_photo::response(&w,"retry");
+    until(||w.documents.len()==2&&w.window.visible_dialog().is_some(),"a retried drawing opens beside the kept startup drawing");
+    assert_eq!(w.documents.selected(),placeholder,"a checkpointed startup drawing is never replaced");
+    new_photo::response(&w,"later");
+    until(||!w.restart.is_restoring(&w)&&w.window.visible_dialog().is_none(),"Later finishes this launch's restore");
+    pump(500);
+    assert!(w.window.visible_dialog().is_none(),"a failed drawing is offered once per launch");
+    let manifest=saved();
+    assert!(manifest.blocked.is_empty()&&manifest.restoring.is_empty(),"a caught failure is not quarantined");
+    assert!(keys.iter().chain([&startup]).all(|key|manifest.drawings.iter().any(|drawing|&drawing.key==key)));
+    w.window.close();
+    until(||!w.window.is_visible()&&windows.borrow().is_empty(),"quit keeps all three drawings");
+    drop(w);pump(100);
+    crate::open_workspace(&app,&windows,None);
+    until(||windows.borrow().first().is_some_and(|w|w.documents.len()==3&&!w.restart.is_restoring(w)&&!w.documents.changing.get()),"the drawing left for later restores automatically");
+    let w=windows.borrow()[0].clone();new_photo::ready(&w);
+    assert!(w.window.visible_dialog().is_none());
+    let model=w.documents.model.borrow();
+    let sizes=model.parked().map(|(_,parked)|parked.owner.canvas.session.engine().document().composition().size).collect::<Vec<_>>();
+    assert!(sizes.contains(&[256,256])&&sizes.contains(&[128,96]),"{sizes:?}");
+    assert!(model.parked().any(|(_,parked)|parked.owner.canvas.session.engine().document().scene().order().len()==layers));
+    drop(model);
+    w.window.close();
+    until(||windows.borrow().is_empty(),"restored window closes");
+}
+
+#[test]
+#[ignore = "isolated Wayland and private session directory"]
+fn native_session_restart_close_does_not_wait_for_a_stalled_restore() {
+    let (app,windows)=crate::application("art.capycanvas.SessionStalledRestoreClose");
+    let app=NativeTestApp(app);app.register(None::<&gtk::gio::Cancellable>).unwrap();
+    let origin=crate::storage::roots().unwrap().data.join("originals").join("stalled.capy");
+    std::fs::create_dir_all(origin.parent().unwrap()).unwrap();
+    crate::open_workspace(&app,&windows,Some((new_drawing(128,96,&layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap(),None)));
+    until(||windows.borrow().first().is_some_and(|w|w.window.is_mapped()),"saved-origin window mapped");
+    let w=windows.borrow()[0].clone();new_photo::ready(&w);apply_fixture_theme(&w);
+    new_photo::invoke(&w,CommandId::AddLayer);
+    crate::files::choose_next_save(origin.clone());
+    new_photo::invoke(&w,CommandId::SaveDocument);
+    until(||state(&w).document_file.location.is_some()&&!state(&w).document_file.busy&&!w.servicing.get(),"saved origin acknowledged");
+    let root=w.recovery().published_path().parent().unwrap().to_path_buf();
+    let key=w.recovery().published_path().file_name().unwrap().to_string_lossy().into_owned();
+    w.window.close();
+    until(||!w.window.is_visible()&&windows.borrow().is_empty(),"saved drawing quits without prompting");
+    drop(w);pump(100);
+    std::fs::remove_file(&origin).unwrap();
+    make_fifo(&origin);
+    crate::open_workspace(&app,&windows,None);
+    until(||saved_session(&root,&key).is_some_and(|manifest|!manifest.restoring.is_empty()),"the saved drawing's restore begins");
+    pump(1000);
+    let w=windows.borrow()[0].clone();
+    let window=Rc::downgrade(&w);
+    w.window.close();
+    until(||windows.borrow().is_empty(),"closing does not wait for a restore stalled on its saved origin");
+    drop(w);
+    let manifest=saved_session(&root,&key).unwrap();
+    assert!(manifest.clean_exit&&manifest.restoring.is_empty()&&manifest.blocked.is_empty(),"the interrupted drawing stays a member for the next start");
+    drop(std::fs::OpenOptions::new().write(true).open(&origin).unwrap());
+    until(||window.upgrade().is_none(),"the stalled restore releases its window once the read returns");
+    std::fs::remove_file(&origin).unwrap();
+    crate::open_workspace(&app,&windows,None);
+    until(||windows.borrow().first().is_some_and(|w|w.documents.len()==1&&!w.restart.is_restoring(w)&&!w.documents.changing.get()),"the interrupted drawing restores at the next start");
+    let w=windows.borrow()[0].clone();new_photo::ready(&w);
+    assert!(w.window.visible_dialog().is_none());
+    assert_eq!(w.recovery().published_path().file_name().unwrap().to_string_lossy(),key);
+    w.window.close();
+    until(||windows.borrow().is_empty(),"restored window closes");
 }
 
 #[test]
@@ -1002,7 +1113,7 @@ fn native_closing_one_of_two_windows_closes_its_drawings() {
     assert!(second.window.visible_dialog().is_none());
     drop(first);drop(second);pump(100);
     crate::open_workspace(&app,&windows,None);
-    until(||windows.borrow().first().is_some_and(|w|!w.restart.is_restoring()&&!w.documents.changing.get()),"last window restored");
+    until(||windows.borrow().first().is_some_and(|w|!w.restart.is_restoring(w)&&!w.documents.changing.get()),"last window restored");
     pump(500);
     assert_eq!(windows.borrow().len(),1,"a window closed while another stayed open does not reopen");
     let w=windows.borrow()[0].clone();new_photo::ready(&w);
@@ -1081,7 +1192,7 @@ fn native_session_restart_saved_origins() {
     std::fs::remove_file(&paths[1]).unwrap();
     let mut external=std::fs::read(&paths[2]).unwrap();external[0]^=1;std::fs::write(&paths[2],&external).unwrap();
     crate::open_workspace(&app,&windows,None);
-    until(||windows.borrow().first().is_some_and(|w|!w.restart.is_restoring()&&!w.documents.changing.get()),"saved origins automatically restored");
+    until(||windows.borrow().first().is_some_and(|w|!w.restart.is_restoring(w)&&!w.documents.changing.get()),"saved origins automatically restored");
     let w=windows.borrow()[0].clone();new_photo::ready(&w);
     assert_eq!(w.documents.len(),3);
     assert_eq!(w.documents.selected(),1);assert!(w.window.visible_dialog().is_none());

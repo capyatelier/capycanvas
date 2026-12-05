@@ -426,14 +426,14 @@ internal class DocumentController(private val host: CanvasHost, private val appl
     val recovery = host.recovery
     val recoveryCopy = host.bootstrap!!.getJSONObject("recovery")
     val common = host.bootstrap!!.getJSONObject("common")
-    if(recovery.candidate!=null) {
-        val close={if(!recovery.working)recovery.dismiss()}
+    recovery.choice?.let {choice ->
+        val close={if(!recovery.working)recovery.choose(choice.key,"later")}
         DialogShell(host,if(recovery.working)host.bootstrap!!.getJSONObject("progress_dialog") else recoveryCopy.getJSONObject("dialog"),recoveryCopy.getString("title"),
             onCancel=close,tag="drawing-recovery",responses=listOf(
                 DialogResponse(recoveryCopy.getString("later"),"recovery-later",enabled=!recovery.working,action=close),
-                DialogResponse(recoveryCopy.getString("discard"),"discard-recovery",enabled=!recovery.working,destructive=true,action={recovery.discard()}),
-                DialogResponse(recoveryCopy.getString("restore"),"recover-drawing",accent=true,enabled=!recovery.working,action={recovery.recover()})),
-            body={Text(recoveryCopy.getString(if(recovery.working)"restoring" else "explanation"))})
+                DialogResponse(recoveryCopy.getString("discard"),"discard-recovery",enabled=!recovery.working,destructive=true,action={recovery.choose(choice.key,"discard")}),
+                DialogResponse(recoveryCopy.getString("restore"),"recover-drawing",accent=true,enabled=!recovery.working,action={recovery.choose(choice.key,"retry")})),
+            body={Text(if(recovery.working)recoveryCopy.getString("restoring") else listOf(recoveryCopy.getString("explanation"),choice.cause).filter {it.isNotEmpty()}.joinToString("\n\n"))})
     }
     val controller = host.documents
     if(controller.packagePrompt==null) {

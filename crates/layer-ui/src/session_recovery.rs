@@ -2,7 +2,7 @@ use super::*;
 use layer_core::{authored::ArtworkCapture, package::{ImmutableBacking, session::{EditorCapture, OpenSession, SessionMetadata}}, PortableId, ProjectLimits};
 #[path="session_import.rs"]
 pub mod import;
-use std::{collections::BTreeSet, sync::atomic::AtomicBool};
+use std::{collections::{BTreeMap, BTreeSet}, sync::atomic::{AtomicBool, AtomicU64, Ordering}};
 
 pub const CHECKPOINT_INTERVAL_MS: u64 = 2_000;
 pub const MAX_SESSION_DRAWINGS: usize = 1024;
@@ -362,22 +362,26 @@ impl SessionManifest {
     }
     pub fn checkpoint(&self,mut drawings:Vec<SessionDrawing>,active:u64,clean_exit:bool)->Result<Self,String> {
         for drawing in &self.drawings {
-            if self.blocked.contains(&drawing.id) && !drawings.iter().any(|live|live.id==drawing.id) {
-                drawings.push(drawing.clone());
-            }
+            if !drawings.iter().any(|live|live.id==drawing.id) {drawings.push(drawing.clone());}
         }
         let active=if active==0 {drawings.first().map_or(0,|drawing|drawing.id)} else {active};
         self.reconcile(drawings,active,clean_exit)
     }
-    pub fn reserve_live_identities(&self,live:&[u64])->Result<Self,String> {
+    pub fn bind_live(&self,live:&[SessionDrawing],taken:&BTreeSet<u64>)->Result<Self,String> {
         self.validate()?;
-        let mut used:BTreeSet<_>=self.drawings.iter().map(|drawing|drawing.id).chain(live.iter().copied()).collect();
+        let mut used:BTreeSet<_>=self.drawings.iter().map(|drawing|drawing.id).chain(live.iter().map(|drawing|drawing.id)).chain(taken.iter().copied()).collect();
         let mut next=1;
         let mut mapping=Vec::new();
         for drawing in &self.drawings {
-            if !live.contains(&drawing.id) {continue;}
-            while used.contains(&next) {next=next.checked_add(1).filter(|id|*id<=MAX_SESSION_DRAWING_ID).ok_or("Drawing identities are exhausted")?;}
-            mapping.push((drawing.id,next));used.insert(next);
+            let target=match live.iter().find(|open|open.key==drawing.key) {
+                Some(open)=>open.id,
+                None if live.iter().any(|open|open.id==drawing.id)=>{
+                    while used.contains(&next) {next=next.checked_add(1).filter(|id|*id<=MAX_SESSION_DRAWING_ID).ok_or("Drawing identities are exhausted")?;}
+                    used.insert(next);next
+                },
+                None=>continue,
+            };
+            if target!=drawing.id {mapping.push((drawing.id,target));}
         }
         self.remap(&mapping)
     }
@@ -415,14 +419,14 @@ impl SessionManifest {
         if self.restoring.iter().any(|attempt|attempt.id==id) || self.blocked.contains(&id) || !self.drawings.iter().any(|drawing|drawing.id==id) {return Err("Drawing cannot be restored automatically".into());}
         let mut next=self.next()?;next.restoring.push(SessionRestoreAttempt{id,generation:next.generation});next.validate()?;Ok(next)
     }
-    pub fn finish_restore(&self,attempt:SessionRestoreAttempt,success:bool)->Result<Self,String> {
+    pub fn finish_restore(&self,attempt:SessionRestoreAttempt)->Result<Self,String> {
         if !self.restoring.contains(&attempt) {return Err("Stale session restore completion".into());}
         let mut next=self.next()?;next.restoring.retain(|pending|*pending!=attempt);
-        if !success && !next.blocked.contains(&attempt.id) {next.blocked.push(attempt.id);}
         next.validate()?;Ok(next)
     }
-    pub fn retry_restore(&self,id:u64)->Result<Self,String> {
-        let mut next=self.clone();next.blocked.retain(|blocked|*blocked!=id);next.begin_restore(id)
+    fn unblock(&self,id:u64)->Result<Self,String> {
+        if !self.blocked.contains(&id) {return Ok(self.clone());}
+        let mut next=self.next()?;next.blocked.retain(|blocked|*blocked!=id);next.validate()?;Ok(next)
     }
     #[cfg(not(target_arch="wasm32"))]
     pub fn read(path:&std::path::Path)->Result<Option<Self>,SessionReadError> {
@@ -461,6 +465,127 @@ impl SessionManifest {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreChoice {Retry,Discard,Later}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreCause {Failed(String),Interrupted {previous:Option<String>}}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryStep {Busy,Attempt(SessionDrawing),Choose(Vec<(SessionDrawing,RestoreCause)>),Done}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreTicket {owner:u64,key:String,generation:u64}
+impl RestoreTicket {
+    pub fn key(&self)->&str {&self.key}
+}
+
+static CLAIMS:AtomicU64=AtomicU64::new(1);
+
+#[derive(Clone, Debug, Default)]
+pub struct SessionRecovery {
+    claim:u64,
+    manifest:SessionManifest,
+    plan:Vec<String>,
+    placeholder:Option<u64>,
+    previous:BTreeMap<String,String>,
+    attempted:BTreeSet<String>,
+    failed:BTreeMap<String,String>,
+    later:BTreeSet<String>,
+    armed:Option<u64>,
+    taken:BTreeSet<u64>,
+}
+impl SessionRecovery {
+    pub fn claim(saved:SessionManifest,previous:BTreeMap<String,String>,placeholder:Option<u64>)->Result<Self,String> {
+        let manifest=saved.recover_interrupted()?;
+        let mut plan:Vec<_>=manifest.drawings.iter().filter(|drawing|drawing.id==manifest.active).map(|drawing|drawing.key.clone()).collect();
+        plan.extend(manifest.drawings.iter().filter(|drawing|drawing.id!=manifest.active).map(|drawing|drawing.key.clone()));
+        Ok(Self {claim:CLAIMS.fetch_add(1,Ordering::Relaxed),manifest,plan,placeholder,previous,taken:placeholder.into_iter().collect(),..Default::default()})
+    }
+    pub fn manifest(&self)->&SessionManifest {&self.manifest}
+    pub fn replaceable(&self,id:u64)->bool {self.placeholder==Some(id)}
+    fn member(&self,key:&str)->Result<&SessionDrawing,String> {
+        self.manifest.drawings.iter().find(|drawing|drawing.key==key).ok_or_else(||"The drawing is not part of this editing session".into())
+    }
+    fn open(&self,ticket:&RestoreTicket)->Result<SessionRestoreAttempt,String> {
+        if ticket.owner!=self.claim {return Err("This restore belongs to another window".into());}
+        self.manifest.restoring.iter().copied().find(|attempt|attempt.generation==ticket.generation
+            && self.manifest.drawings.iter().any(|drawing|drawing.id==attempt.id && drawing.key==ticket.key)).ok_or_else(||"This restore already ended".into())
+    }
+    pub fn next(&self,live:&[&str])->RecoveryStep {
+        if !self.manifest.restoring.is_empty() {return RecoveryStep::Busy;}
+        let waiting=|drawing:&&SessionDrawing|!live.contains(&drawing.key.as_str()) && !self.later.contains(&drawing.key);
+        let blocked=|drawing:&SessionDrawing|self.manifest.blocked.contains(&drawing.id);
+        if let Some(drawing)=self.plan.iter().filter_map(|key|self.member(key).ok()).filter(waiting)
+            .find(|drawing|!blocked(drawing) && !self.attempted.contains(&drawing.key)) {
+            return RecoveryStep::Attempt(drawing.clone());
+        }
+        let choices:Vec<_>=self.manifest.drawings.iter().filter(waiting).filter_map(|drawing|{
+            let cause=match self.failed.get(&drawing.key) {
+                Some(cause)=>RestoreCause::Failed(cause.clone()),
+                None if blocked(drawing)=>RestoreCause::Interrupted{previous:self.previous.get(&drawing.key).cloned()},
+                None=>return None,
+            };
+            Some((drawing.clone(),cause))
+        }).collect();
+        if choices.is_empty() {RecoveryStep::Done} else {RecoveryStep::Choose(choices)}
+    }
+    pub fn begin(&mut self,key:&str)->Result<(RestoreTicket,SessionManifest),String> {
+        let id=self.member(key)?.id;
+        if !self.manifest.restoring.is_empty() {return Err("Another drawing is being restored".into());}
+        self.manifest=self.manifest.begin_restore(id)?;self.failed.remove(key);self.attempted.insert(key.to_owned());
+        Ok((RestoreTicket{owner:self.claim,key:key.to_owned(),generation:self.manifest.generation},self.manifest.clone()))
+    }
+    pub fn arm(&mut self,ticket:&RestoreTicket)->Result<SessionDrawing,String> {
+        self.open(ticket)?;self.armed=Some(ticket.generation);self.member(&ticket.key).cloned()
+    }
+    pub fn armed(&self,ticket:&RestoreTicket)->bool {self.armed==Some(ticket.generation) && self.open(ticket).is_ok()}
+    pub fn end(&mut self,ticket:&RestoreTicket,result:Result<u64,String>)->Result<SessionManifest,String> {
+        let attempt=self.open(ticket)?;
+        let mut manifest=self.manifest.finish_restore(attempt)?;
+        self.armed=None;
+        match result {
+            Ok(live)=>{self.taken.insert(live);manifest=manifest.bind_live(&[SessionDrawing {id:live,key:ticket.key.clone()}],&self.taken)?;},
+            Err(cause)=>{self.failed.insert(ticket.key.clone(),cause);},
+        }
+        self.manifest=manifest;Ok(self.manifest.clone())
+    }
+    pub fn choose(&mut self,key:&str,choice:RestoreChoice)->Result<Option<SessionManifest>,String> {
+        let id=self.member(key)?.id;
+        match choice {
+            RestoreChoice::Retry=>{
+                self.manifest=self.manifest.unblock(id)?;
+                for set in [&mut self.attempted,&mut self.later] {set.remove(key);}
+                self.failed.remove(key);Ok(None)
+            },
+            RestoreChoice::Later=>{self.later.insert(key.to_owned());Ok(None)},
+            RestoreChoice::Discard=>self.close(key).map(Some),
+        }
+    }
+    fn admit(&mut self,live:&[SessionDrawing],active:u64)->Result<u64,String> {
+        self.taken.extend(live.iter().map(|drawing|drawing.id));
+        self.manifest=self.manifest.bind_live(live,&self.taken)?;
+        if live.iter().any(|drawing|Some(drawing.id)==self.placeholder) {self.placeholder=None;}
+        Ok(if live.iter().any(|drawing|drawing.id==active) {active} else {0})
+    }
+    pub fn stage(&mut self,live:Vec<SessionDrawing>,active:u64)->Result<SessionManifest,String> {
+        let active=self.admit(&live,active)?;
+        self.manifest=self.manifest.stage(live,active)?;Ok(self.manifest.clone())
+    }
+    pub fn checkpoint(&mut self,live:Vec<SessionDrawing>,active:u64,clean_exit:bool)->Result<SessionManifest,String> {
+        let active=self.admit(&live,active)?;
+        let staged=self.manifest.stage(live.clone(),active)?;
+        let active=if active==0 {staged.active} else {active};
+        self.manifest=staged.checkpoint(live,active,clean_exit)?;Ok(self.manifest.clone())
+    }
+    pub fn close(&mut self,key:&str)->Result<SessionManifest,String> {
+        let Ok(id)=self.member(key).map(|drawing|drawing.id) else {return Ok(self.manifest.clone());};
+        if self.manifest.restoring.iter().any(|attempt|attempt.id==id) {return Err("Finish restoring this drawing before closing it".into());}
+        self.manifest=self.manifest.remove(id)?;self.failed.remove(key);self.later.remove(key);
+        Ok(self.manifest.clone())
+    }
+}
+
 #[cfg(not(target_arch="wasm32"))]
 #[derive(Debug)]
 pub enum SessionReadError { Io(std::io::Error), Invalid(String) }
@@ -474,32 +599,6 @@ impl std::fmt::Display for SessionReadError {
 }
 #[cfg(not(target_arch="wasm32"))]
 impl From<SessionReadError> for String {fn from(error:SessionReadError)->Self {error.to_string()}}
-
-#[derive(Deserialize)]
-#[serde(tag="type",rename_all="snake_case")]
-pub enum SessionManifestEvent {
-    Stage {drawings:Vec<SessionDrawing>,active:u64},
-    Remap {mapping:Vec<(u64,u64)>},
-    Reconcile {drawings:Vec<SessionDrawing>,active:u64,clean_exit:bool},
-    Remove {id:u64},
-    Interrupted,
-    BeginRestore {id:u64},
-    FinishRestore {attempt:SessionRestoreAttempt,success:bool},
-    RetryRestore {id:u64},
-}
-pub fn session_manifest_update(state:&str,event:SessionManifestEvent)->Result<SessionManifest,String> {
-    let manifest=if state.is_empty(){SessionManifest::default()}else{SessionManifest::parse(state.as_bytes())?};
-    match event {
-        SessionManifestEvent::Stage{drawings,active}=>manifest.stage(drawings,active),
-        SessionManifestEvent::Remap{mapping}=>manifest.remap(&mapping),
-        SessionManifestEvent::Reconcile{drawings,active,clean_exit}=>manifest.reconcile(drawings,active,clean_exit),
-        SessionManifestEvent::Remove{id}=>manifest.remove(id),
-        SessionManifestEvent::Interrupted=>manifest.recover_interrupted(),
-        SessionManifestEvent::BeginRestore{id}=>manifest.begin_restore(id),
-        SessionManifestEvent::FinishRestore{attempt,success}=>manifest.finish_restore(attempt,success),
-        SessionManifestEvent::RetryRestore{id}=>manifest.retry_restore(id),
-    }
-}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -809,19 +908,19 @@ pub(crate) mod tests {
         let original=manifest();let pending=original.begin_restore(7).unwrap();
         let interrupted=SessionManifest::parse(&serde_json::to_vec(&pending).unwrap()).unwrap().recover_interrupted().unwrap();
         assert_eq!(interrupted.blocked,vec![7]);assert!(interrupted.begin_restore(7).is_err());
-        let next=interrupted.begin_restore(2).unwrap();assert!(next.finish_restore(attempt(&pending,7),true).is_err());
-        let failed=next.finish_restore(attempt(&next,2),false).unwrap();assert_eq!(failed.blocked,vec![7,2]);assert_eq!(failed.drawings,original.drawings);
-        let retried=failed.retry_restore(7).unwrap();assert!(retried.finish_restore(attempt(&pending,7),true).is_err());
-        let retried=retried.finish_restore(attempt(&retried,7),true).unwrap();assert_eq!(retried.blocked,vec![2]);
-        assert_eq!(retried.remove(2).unwrap().blocked,Vec::<u64>::new());
+        let next=interrupted.begin_restore(2).unwrap();assert!(next.finish_restore(attempt(&pending,7)).is_err());
+        let finished=next.finish_restore(attempt(&next,2)).unwrap();assert_eq!(finished.blocked,vec![7]);assert_eq!(finished.drawings,original.drawings);
+        let retried=finished.unblock(7).unwrap().begin_restore(7).unwrap();assert!(retried.finish_restore(attempt(&pending,7)).is_err());
+        let retried=retried.finish_restore(attempt(&retried,7)).unwrap();assert!(retried.blocked.is_empty());
+        assert_eq!(interrupted.remove(7).unwrap().blocked,Vec::<u64>::new());
     }
     #[test]
-    fn batch_restore_remains_pending_until_each_owner_adopts() {
+    fn released_batch_restores_quarantine_every_unfinished_attempt() {
         let pending=manifest().begin_restore(7).unwrap().begin_restore(2).unwrap();
         assert!(pending.begin_restore(7).is_err());
         let interrupted=pending.recover_interrupted().unwrap();
         assert_eq!(interrupted.blocked,vec![7,2]);assert!(interrupted.restoring.is_empty());
-        let adopted=pending.finish_restore(attempt(&pending,2),true).unwrap().recover_interrupted().unwrap();
+        let adopted=pending.finish_restore(attempt(&pending,2)).unwrap().recover_interrupted().unwrap();
         assert_eq!(adopted.blocked,vec![7]);
         assert_eq!(adopted.drawings,pending.drawings);
     }
@@ -837,32 +936,154 @@ pub(crate) mod tests {
         assert!(staged.stage(vec![SessionDrawing{id:7,key:"different".into()}],7).is_err());
     }
     #[test]
-    fn checkpoints_preserve_failed_drawings_without_reusing_live_identities() {
+    fn checkpoints_keep_every_drawing_that_is_not_open_without_reusing_live_identities() {
         let original=manifest();
-        let pending=original.begin_restore(7).unwrap();
-        let failed=pending.finish_restore(attempt(&pending,7),false).unwrap();
         let live=vec![original.drawings[1].clone()];
-        let saved=failed.checkpoint(live.clone(),2,true).unwrap();
-        assert_eq!(saved.blocked,vec![7]);assert_eq!(saved.drawings[1],original.drawings[0]);
-        assert!(saved.checkpoint(Vec::new(),0,true).is_err());
+        let saved=original.checkpoint(live.clone(),2,true).unwrap();
+        assert_eq!(saved.drawings,vec![original.drawings[1].clone(),original.drawings[0].clone()]);
+        assert_eq!(saved.checkpoint(Vec::new(),0,true).unwrap().drawings,saved.drawings);
         let closed=saved.remove(2).unwrap().checkpoint(Vec::new(),0,true).unwrap();
         assert_eq!(closed.active,7);assert_eq!(closed.drawings,vec![original.drawings[0].clone()]);
-        let reserved=closed.reserve_live_identities(&[7,1,2]).unwrap();
+        let blocked=closed.begin_restore(7).unwrap().recover_interrupted().unwrap();
+        let live=[SessionDrawing{id:7,key:"startup".into()}];
+        let reserved=blocked.bind_live(&live,&[1,2].into()).unwrap();
         assert_eq!(reserved.drawings[0].id,3);assert_eq!(reserved.drawings[0].key,original.drawings[0].key);
         assert_eq!(reserved.blocked,vec![3]);assert_eq!(reserved.active,3);
-        assert_eq!(reserved.reserve_live_identities(&[7,1,2]).unwrap(),reserved);
-        assert!(failed.checkpoint(vec![SessionDrawing{id:7,key:"replacement".into()}],7,false).is_err());
+        assert_eq!(reserved.bind_live(&live,&[1,2].into()).unwrap(),reserved);
+        assert!(original.checkpoint(vec![SessionDrawing{id:7,key:"replacement".into()}],7,false).is_err());
     }
     #[test]
-    fn restored_identity_remapping_preserves_keys_and_pending_failures() {
+    fn restored_identity_remapping_preserves_keys_and_quarantine() {
         let pending=manifest().begin_restore(7).unwrap().begin_restore(2).unwrap();
-        let original=pending.finish_restore(attempt(&pending,2),false).unwrap();
+        let original=pending.finish_restore(attempt(&pending,7)).unwrap().recover_interrupted().unwrap().begin_restore(7).unwrap();
         let remapped=original.remap(&[(7,2),(2,7)]).unwrap();
         assert_eq!(remapped.drawings[0].id,2);assert_eq!(remapped.drawings[0].key,original.drawings[0].key);
         assert_eq!(remapped.active,7);assert_eq!(remapped.blocked,vec![7]);assert_eq!(remapped.restoring,vec![SessionRestoreAttempt{id:2,generation:attempt(&original,7).generation}]);
         assert!(original.remap(&[(7,2)]).is_err());assert!(original.remap(&[(7,9),(2,9)]).is_err());
         assert!(original.remap(&[(7,9),(7,10)]).is_err());assert!(original.remap(&[(12,3)]).is_err());
         assert_eq!(original.remap(&[(7,7)]).unwrap(),original);
+    }
+    fn three()->SessionManifest {
+        SessionManifest::default().reconcile(["a","b","c"].iter().zip(1..).map(|(key,id)|SessionDrawing{id,key:format!("drawing-{key}")}).collect(),2,false).unwrap()
+    }
+    fn claim(saved:SessionManifest)->SessionRecovery {SessionRecovery::claim(saved,BTreeMap::new(),None).unwrap()}
+    fn restore_next(recovery:&mut SessionRecovery,live:&mut Vec<String>,result:Result<u64,String>)->SessionDrawing {
+        let RecoveryStep::Attempt(drawing)=recovery.next(&live.iter().map(String::as_str).collect::<Vec<_>>()) else {panic!("expected an attempt")};
+        let (ticket,begun)=recovery.begin(&drawing.key).unwrap();
+        assert_eq!(begun.restoring.len(),1);assert!(!recovery.armed(&ticket));
+        assert_eq!(recovery.arm(&ticket).unwrap(),drawing);assert!(recovery.armed(&ticket));
+        if result.is_ok() {live.push(drawing.key.clone());}
+        let ended=recovery.end(&ticket,result).unwrap();assert!(ended.restoring.is_empty());assert!(!recovery.armed(&ticket));
+        drawing
+    }
+    #[test]
+    fn a_failed_restore_is_offered_once_and_attempted_again_at_the_next_start() {
+        let mut recovery=claim(three());let mut live=Vec::new();
+        assert_eq!(restore_next(&mut recovery,&mut live,Ok(2)).key,"drawing-b");
+        assert_eq!(restore_next(&mut recovery,&mut live,Err("Finish the canvas interaction first".into())).key,"drawing-a");
+        assert_eq!(restore_next(&mut recovery,&mut live,Ok(3)).key,"drawing-c");
+        let failed=recovery.manifest().drawings[0].clone();
+        assert_eq!(recovery.next(&["drawing-b","drawing-c"]),RecoveryStep::Choose(vec![(failed.clone(),RestoreCause::Failed("Finish the canvas interaction first".into()))]));
+        assert_eq!(recovery.choose(&failed.key,RestoreChoice::Later).unwrap(),None);
+        assert_eq!(recovery.next(&["drawing-b","drawing-c"]),RecoveryStep::Done);
+        let saved=recovery.checkpoint(vec![SessionDrawing{id:2,key:"drawing-b".into()},SessionDrawing{id:3,key:"drawing-c".into()}],2,true).unwrap();
+        assert!(saved.blocked.is_empty() && saved.restoring.is_empty());assert!(saved.drawings.contains(&failed));
+        let mut next=claim(saved);
+        assert_eq!(next.next(&[]),RecoveryStep::Attempt(SessionDrawing{id:2,key:"drawing-b".into()}));
+        let mut live=vec!["drawing-b".to_owned(),"drawing-c".to_owned()];
+        assert_eq!(restore_next(&mut next,&mut live,Ok(1)).key,"drawing-a");
+    }
+    #[test]
+    fn only_the_drawing_being_restored_when_the_process_ends_is_quarantined() {
+        let mut recovery=claim(three());
+        restore_next(&mut recovery,&mut Vec::new(),Err("The GPU changed during recovery; try again.".into()));
+        let RecoveryStep::Attempt(next)=recovery.next(&[]) else {panic!()};
+        let (_,crashed)=recovery.begin(&next.key).unwrap();
+        assert_eq!(crashed.restoring.len(),1);assert!(recovery.begin("drawing-c").is_err());
+        assert_eq!(recovery.next(&[]),RecoveryStep::Busy);
+        let mut relaunched=SessionRecovery::claim(crashed,BTreeMap::from([(next.key.clone(),"Decoding stopped".to_owned())]),None).unwrap();
+        assert_eq!(relaunched.manifest().blocked,vec![next.id]);
+        assert_eq!(restore_next(&mut relaunched,&mut Vec::new(),Ok(2)).key,"drawing-b");
+        let mut live=vec!["drawing-b".to_owned()];
+        assert_eq!(restore_next(&mut relaunched,&mut live,Ok(3)).key,"drawing-c");
+        assert_eq!(relaunched.next(&["drawing-b","drawing-c"]),RecoveryStep::Choose(vec![(next.clone(),RestoreCause::Interrupted{previous:Some("Decoding stopped".into())})]));
+        assert!(relaunched.begin(&next.key).is_err());
+        assert_eq!(relaunched.choose(&next.key,RestoreChoice::Retry).unwrap(),None);
+        assert_eq!(restore_next(&mut relaunched,&mut live,Ok(1)),next);
+        assert!(relaunched.manifest().blocked.is_empty());
+    }
+    #[test]
+    fn a_restore_is_armed_and_ended_only_through_its_own_ticket() {
+        let mut recovery=claim(three());
+        let (first,_)=recovery.begin("drawing-b").unwrap();
+        recovery.end(&first,Err("Saving the session failed".into())).unwrap();
+        assert!(recovery.arm(&first).is_err());assert!(recovery.end(&first,Ok(2)).is_err());
+        assert_eq!(recovery.choose("drawing-b",RestoreChoice::Retry).unwrap(),None);
+        let (retried,_)=recovery.begin("drawing-b").unwrap();
+        assert!(recovery.end(&first,Err("late".into())).is_err());assert!(recovery.arm(&first).is_err());
+        assert!(recovery.close("drawing-b").is_err());assert!(recovery.begin("drawing-a").is_err());
+        recovery.checkpoint(vec![SessionDrawing{id:2,key:"drawing-new".into()}],2,false).unwrap();
+        let moved=recovery.manifest().drawings.iter().find(|drawing|drawing.key=="drawing-b").unwrap().id;
+        assert_ne!(moved,2);assert_eq!(recovery.manifest().restoring[0].id,moved);
+        assert_eq!(recovery.arm(&retried).unwrap().key,"drawing-b");
+        recovery.end(&retried,Ok(moved)).unwrap();assert!(recovery.manifest().restoring.is_empty());
+    }
+    #[test]
+    fn adoption_under_a_different_identity_moves_the_saved_row_without_disturbing_others() {
+        let mut recovery=claim(three());
+        let (ticket,_)=recovery.begin("drawing-b").unwrap();recovery.arm(&ticket).unwrap();
+        let saved=recovery.end(&ticket,Ok(1)).unwrap();
+        let ids:BTreeMap<_,_>=saved.drawings.iter().map(|drawing|(drawing.key.as_str(),drawing.id)).collect();
+        assert_eq!(ids["drawing-b"],1);assert_eq!(saved.active,1);
+        assert_eq!(ids["drawing-a"],4);assert_eq!(ids["drawing-c"],3);
+    }
+    #[test]
+    fn a_ticket_ends_only_the_attempt_of_the_owner_that_began_it() {
+        let (mut first,mut second)=(claim(three()),claim(three()));
+        let (theirs,_)=first.begin("drawing-b").unwrap();
+        let (ours,_)=second.begin("drawing-b").unwrap();
+        assert_eq!((theirs.key(),theirs.generation),(ours.key(),ours.generation));
+        assert!(second.arm(&theirs).is_err());assert!(second.end(&theirs,Ok(2)).is_err());
+        assert!(!second.manifest().restoring.is_empty());
+        second.arm(&ours).unwrap();assert!(second.end(&ours,Ok(2)).unwrap().restoring.is_empty());
+    }
+    #[test]
+    fn a_saved_drawing_never_moves_onto_another_open_tab() {
+        let mut recovery=SessionRecovery::claim(three(),BTreeMap::new(),Some(1)).unwrap();
+        let live=vec![SessionDrawing{id:1,key:"startup".into()},SessionDrawing{id:4,key:"new".into()}];
+        let first=recovery.checkpoint(live.clone(),1,false).unwrap();
+        let ids:BTreeMap<_,_>=first.drawings.iter().map(|drawing|(drawing.key.as_str(),drawing.id)).collect();
+        assert_eq!(ids["startup"],1);assert_eq!(ids["new"],4);assert_eq!(ids["drawing-a"],5);
+        assert_eq!(recovery.checkpoint(live,1,false).unwrap().drawings,first.drawings);
+    }
+    #[test]
+    fn a_restored_tab_checkpointed_before_its_attempt_ends_keeps_one_row() {
+        let mut recovery=claim(three());
+        let (ticket,_)=recovery.begin("drawing-b").unwrap();recovery.arm(&ticket).unwrap();
+        let live=vec![SessionDrawing{id:6,key:"drawing-b".into()}];
+        let staged=recovery.checkpoint(live.clone(),6,false).unwrap();
+        assert_eq!(staged.drawings.iter().filter(|drawing|drawing.key=="drawing-b").map(|drawing|drawing.id).collect::<Vec<_>>(),vec![6]);
+        assert!(recovery.armed(&ticket));
+        let ended=recovery.end(&ticket,Ok(6)).unwrap();
+        assert!(ended.restoring.is_empty());assert!(ended.blocked.is_empty());
+        assert_eq!(recovery.checkpoint(live,6,false).unwrap().drawings.len(),3);
+    }
+    #[test]
+    fn a_startup_drawing_is_replaceable_only_until_it_is_saved() {
+        let mut recovery=SessionRecovery::claim(three(),BTreeMap::new(),Some(9)).unwrap();
+        assert!(recovery.replaceable(9));
+        recovery.checkpoint(Vec::new(),9,false).unwrap();assert!(recovery.replaceable(9));assert_eq!(recovery.manifest().active,2);
+        recovery.checkpoint(vec![SessionDrawing{id:9,key:"drawing-new".into()}],9,false).unwrap();
+        assert!(!recovery.replaceable(9));assert_eq!(recovery.manifest().active,9);
+    }
+    #[test]
+    fn discard_removes_one_drawing_and_keeps_the_rest_of_the_session() {
+        let mut recovery=claim(three());
+        restore_next(&mut recovery,&mut Vec::new(),Err("damaged".into()));
+        assert!(recovery.choose("drawing-b",RestoreChoice::Discard).unwrap().unwrap().drawings.iter().all(|drawing|drawing.key!="drawing-b"));
+        assert!(recovery.choose("drawing-b",RestoreChoice::Later).is_err());
+        assert_eq!(recovery.manifest().drawings.len(),2);
+        assert_eq!(recovery.next(&[]),RecoveryStep::Attempt(SessionDrawing{id:1,key:"drawing-a".into()}));
     }
     #[test]
     fn startup_stamp_distinguishes_new_empty_documents_without_replacement_policy() {

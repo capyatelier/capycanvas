@@ -76,7 +76,6 @@ impl DocumentService {
     }
     fn drawings_changing(&self, host: &NativeHost) -> bool {
         self.close_window || self.closing_drawings || host.session.state().document_file.close_ready
-            || self.recovery.as_ref().is_some_and(crate::recovery::Service::restoring)
     }
     fn idle(&self) -> bool {
         self.pending_tab.is_none() && self.work_idle()
@@ -88,7 +87,6 @@ impl DocumentService {
             && !self.activating
             && self.deferred_action.is_none()
             && self.package.as_ref().is_none_or(|package| package.writing.is_none())
-            && self.recovery.as_ref().is_none_or(|r| !r.restoring())
     }
     fn document_retired(&mut self, host: &mut NativeHost, closing: bool) -> Result<(), String> {
         self.tone.clear();
@@ -198,34 +196,28 @@ impl DocumentService {
             }
         }
     }
-    fn adopt_recovery(
-        &mut self,
-        host: &mut NativeHost,
-        restored: crate::recovery::Restored,
-    ) -> Result<(), String> {
-        let crate::recovery::Restored { mut candidates, active, stamp } = restored;
-        let recovery=self.recovery.as_mut().unwrap();
-        let order=recovery.restore_order().into_iter().filter(|id|candidates.iter().any(|(candidate,_)|candidate==id)).collect::<Vec<_>>();
-        let retained=recovery.retained_ids();
-        let result=if !candidates.is_empty()&&self.window.documents.order().len()==1&&host.session.can_replace_startup_session(&stamp){
-            self.window.restore_sessions(host,&mut candidates,active,stamp,|session|Parked{session}).and_then(|retired|{self.window.documents.restore_order(&order,active)?;self.window.documents.reserve_identities(&retained)?;Ok(retired)})
-        }else{
-            (||{
-                let mut used=recovery.restore_order().into_iter().chain(self.window.documents.order().iter().copied()).collect::<std::collections::BTreeSet<_>>();
-                let mut mapping=Vec::new();let mut reserved=Vec::new();
-                for id in retained {
-                    let target=if self.window.documents.order().contains(&id) {(1..=layer_ui::MAX_SESSION_DRAWING_ID).find(|id|!used.contains(id)).ok_or("No drawing identity is available")?} else {id};
-                    used.insert(target);reserved.push(target);if target!=id {mapping.push((id,target));}
-                }
-                self.window.documents.reserve_identities(&reserved)?;
-                let retired=if candidates.is_empty() {Vec::new()} else {let (appended,retired)=self.window.append_restored_sessions(host,&mut candidates,|session|Parked{session})?;mapping.extend(appended);retired};
-                recovery.remap_restored(mapping)?;
-                Ok(retired)
-            })()
+    fn commit_restore(&mut self, host: &mut NativeHost, prepared: crate::recovery::Prepared) -> Result<(), String> {
+        let crate::recovery::Prepared { id, candidate, attempt } = prepared;
+        let replace = self.idle() && self.window.documents.order().len() == 1 && candidate.engine().backend().0.is_some()
+            && self.recovery.as_ref().is_some_and(|recovery| recovery.replaces(self.window.documents.selected(), host));
+        let result = if replace {
+            let stamp = host.session.session_stamp();
+            let mut candidates = vec![(id, candidate)];
+            let replaced = self.window.restore_sessions(host, &mut candidates, id, stamp, |session| Parked { session });
+            for (_, candidate) in candidates { self.worker.retire(candidate); }
+            replaced.map(|retired| { for renderer in retired { self.worker.retire_renderer(Renderer(Some(renderer))); } id })
+        } else {
+            let mut candidate = Some(candidate);
+            let hydrated = self.window.hydrate_restored(host, &mut candidate, id, |session| Parked { session });
+            if let Some(candidate) = candidate { self.worker.retire(candidate); }
+            hydrated.map(|(id, retired)| { self.worker.retire_renderer(Renderer(retired)); id })
         };
-        match result {
-            Ok(retired)=>{for renderer in retired{self.worker.retire_renderer(Renderer(Some(renderer)));}self.document_retired(host, false)?;self.recovery.as_mut().unwrap().complete_restore(Ok(()))?;},
-            Err(error)=>{for (_,candidate) in candidates{self.worker.retire(candidate);}self.recovery.as_mut().unwrap().complete_restore(Err(error))?;}
+        let recovery = self.recovery.as_mut().ok_or("Session recovery is unavailable")?;
+        recovery.end(attempt, result.clone());
+        if result.is_ok() {
+            let order = recovery.saved_order(self.window.documents.order());
+            if order != self.window.documents.order() { self.window.documents.restore_order(&order, self.window.documents.selected())?; }
+            if replace { self.document_retired(host, false)?; }
         }
         host.invalidate_snapshot();
         Ok(())
@@ -341,19 +333,11 @@ impl DocumentService {
         if self.prepared_close.is_some() && (!host.session.state().document_file.close_ready || self.recovery.as_ref().is_some_and(|recovery|recovery.failed())) {
             let prepared=self.prepared_close.take().unwrap();self.window.cancel_close(host,prepared)?;
         }
-        if !self.activating && self.active.is_none() && host.session.can_park_document()
-            && let Some(restored) = self.recovery.as_mut().and_then(|r| r.take_restored()) {
-            self.adopt_recovery(host, restored)?;
+        if let Some(prepared) = self.recovery.as_mut().and_then(crate::recovery::Service::take_prepared) {
+            self.commit_restore(host, prepared)?;
         }
-        if !self.activating && self.active.is_none() && host.session.can_park_document()
-            && let Some((id, attempt, candidate)) = self.recovery.as_mut().and_then(|r| r.take_restored_drawing()) {
-            let mut candidate = Some(candidate);
-            let restored = match self.window.hydrate_restored(host, &mut candidate, id, |session| Parked { session }) {
-                Ok((restored, retired)) => {self.worker.retire_renderer(Renderer(retired));Ok(restored)}
-                Err(error) => {if let Some(candidate) = candidate {self.worker.retire(candidate);}host.error = Some(layer_ui::document_recovery_unavailable(host.session.localization(), &error));Err(error)}
-            };
-            self.recovery.as_mut().unwrap().complete_drawing(attempt, restored)?;
-            host.invalidate_snapshot();
+        if let Some(identities) = self.recovery.as_mut().and_then(crate::recovery::Service::identities) {
+            self.window.documents.reserve_identities(&identities)?;
         }
         if self.recovery.as_mut().is_some_and(|r| r.publish_errors(host)) {
             host.invalidate_snapshot();

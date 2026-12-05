@@ -13,10 +13,11 @@ channel.port1.onmessage=()=>drain();
 const crcTable=Uint32Array.from({length:256},(_,index)=>{
   let crc=index;for(let bit=0;bit<8;bit++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);return crc>>>0;
 });
+const damaged=message=>Object.assign(Error(message),{name:'DataError'});
 function verify(bytes,expected) {
   let crc=0xffffffff;
   for(const byte of bytes)crc=(crc>>>8)^crcTable[(crc^byte)&255];
-  if(((crc^0xffffffff)>>>0)!==expected)throw Error('Recovery resource checksum failed');
+  if(((crc^0xffffffff)>>>0)!==expected)throw damaged('Recovery resource checksum failed');
 }
 
 function parts(name,empty=false) {
@@ -79,7 +80,7 @@ async function execute(request,owner,accepted) {
     case 'copy_read_at':
     case 'read_at': {
       range(meta.offset,meta.length);const bytes=new Uint8Array(meta.length);
-      if((await file(meta.name)).read(bytes,{at:meta.offset})!==bytes.length)throw Error('Incomplete drawing store read');
+      if((await file(meta.name)).read(bytes,{at:meta.offset})!==bytes.length)throw damaged('Incomplete drawing store read');
       if(meta.crc!==undefined&&meta.crc!==null)verify(bytes,meta.crc);
       return {buffers:[bytes]};
     }

@@ -58,10 +58,7 @@ function install() {
   }
   async function windows() {
     const result=[];
-    for(const key of await layerApp.app.session_windows()) {
-      const store=await layerApp.app.open_session_window(key);if(!store)throw Error('Test window storage is busy');
-      try{result.push({key,manifest:JSON.parse(JSON.stringify(await store.read(),(_,value)=>typeof value==='bigint'?Number(value):value))});}finally{store.free();}
-    }
+    for(const key of await layerApp.app.session_windows())result.push({key,manifest:(await index(`windows/${key}`))?.current.metadata??null});
     return result;
   }
   async function copy(source,target) {

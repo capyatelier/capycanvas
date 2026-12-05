@@ -233,7 +233,7 @@ import UIKit
     }
     func submitExternalOpen() {
         guard externalOpen?.submitted == false, let store,
-            store.workspaces?.ready != false, !store.recovery.restoring, store.snapshot["canvas_ready"].bool,
+            store.workspaces?.ready != false, !store.recovery.claiming, store.snapshot["canvas_ready"].bool,
             store.command("open_document")["enabled"].bool else { return }
         externalOpen?.submitted = true
         // Admission and command dispatch share the serial owner. A New/Open

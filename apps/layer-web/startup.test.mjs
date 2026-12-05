@@ -654,7 +654,7 @@ async function checkRecoveryGpuLoss({call,evaluate,waitFor,settle}, suspensionTh
     const tabs=layerApp.app.document_tabs(0),identity=Math.max(...tabs.tabs.map(tab=>Number(tab.id)))+1024;
     await sessionStoreFixture.copy(layerApp.app.session_binding(tabs.selected,null),key);
     const store=await layerApp.app.open_session_window(origin);if(!store)throw Error('Private fixture window is busy');
-    try{await store.publish({generation:1,drawings:[{id:identity,key}],active:identity,clean_exit:false,restoring:[],blocked:[]});}finally{store.free();}
+    try{await store.claim(undefined);await store.stage([{id:BigInt(identity),key}],BigInt(identity));}finally{store.free();}
     return {key,origin,identity,record:await sessionStoreFixture.snapshot(key),files:await sessionStoreFixture.files(key),resources:await sessionStoreFixture.files(key,true),prior};
   })()`);
   const {identifier} = await call('Page.addScriptToEvaluateOnNewDocument',{source:`${sessionStoreFixtureSource};(()=>{
@@ -679,17 +679,17 @@ async function checkRecoveryGpuLoss({call,evaluate,waitFor,settle}, suspensionTh
     const previous = await evaluate('performance.timeOrigin');
     await call('Page.reload',{ignoreCache:true});
     const recoveryDeadline=Date.now()+90000;
+    await waitFor(`performance.timeOrigin!==${previous} && window.recoveryGpuLoss && recoveryGpuLoss.attempts===1`,Math.max(1,recoveryDeadline-Date.now()));
     let skipped=0;
     for(;;) {
-      await waitFor(`performance.timeOrigin!==${previous} && window.recoveryGpuLoss && (recoveryGpuLoss.attempts===1 || !!document.querySelector('dialog[open]'))`,Math.max(1,recoveryDeadline-Date.now()));
-      if(await evaluate('recoveryGpuLoss.attempts===1'))break;
+      await waitFor("!!document.querySelector('dialog[open]')",Math.max(1,recoveryDeadline-Date.now()));
+      const text=await evaluate("document.querySelector('dialog[open]').textContent");
+      if(/capy-test: transient recovery open failure/.test(text))break;
       assert.ok(skipped++<seed.prior.length,'Only known interrupted fixture entries may be left for later');
-      assert.match(await evaluate("document.querySelector('dialog[open]').textContent"),/Recovery storage needs attention/);
+      assert.match(text,/Recovery storage needs attention/);
       await click("[...document.querySelectorAll('dialog[open] footer button')].find(button=>button.textContent==='Later')");
       await waitFor("!document.querySelector('dialog[open]')",Math.max(1,recoveryDeadline-Date.now()));
     }
-    await waitFor("!!document.querySelector('dialog[open]')");
-    assert.match(await evaluate("document.querySelector('dialog[open]').textContent"),/capy-test: transient recovery open failure/);
     assert.ok(await evaluate("[...document.querySelectorAll('dialog[open] footer button')].length===3 && [...document.querySelectorAll('dialog[open] footer button')].every(button=>!button.disabled)"));
     await evaluate("layerApp.app.gpu_failure=()=> 'capy-test: GPU stopped during recovery'");
     if(suspensionThrows)await evaluate("layerApp.app.suspend_gpu=()=>{throw Error('capy-test: secondary recovery suspension failure')}");
@@ -721,7 +721,7 @@ async function checkRecoveryGpuLoss({call,evaluate,waitFor,settle}, suspensionTh
     await evaluate('layerApp.documents.startRecovery()');
     await waitFor(`layerApp.app.document_tabs(0).tabs.some(tab=>String(tab.id)===${JSON.stringify(String(seed.identity))}) && layerApp.app.document_park_ready()`,90000);
     await evaluate(`layerApp.documents.select(BigInt(${JSON.stringify(String(seed.identity))}))`);
-    await waitFor('layerApp.app.brush_ready() && layerApp.app.document_park_ready() && !layerApp.app.canvas_work_pending()',90000);
+    await waitFor('layerApp.app.brush_ready() && layerApp.app.document_park_ready() && layerApp.app.canvas_settled()',90000);
     await settle();
     assert.deepEqual(await evaluate("layerApp.state().layers.map(({label})=>label)"),expectedLayers,'Successful Retry adopts the actual saved layer stack');
     assert.deepEqual(await presentedPixels(),expectedPixels,'Successful Retry presents the original filled drawing pixels exactly');

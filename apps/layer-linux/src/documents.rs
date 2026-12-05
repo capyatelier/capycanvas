@@ -243,6 +243,7 @@ impl Documents {
     pub fn selected(&self) -> u64 {
         self.model.borrow().selected()
     }
+    #[cfg(test)]
     pub fn has_pending_open(&self) -> bool {
         self.draining.get() || !self.pending.borrow().is_empty()
     }
@@ -609,7 +610,7 @@ impl Documents {
             async move {
                 let prepared = w.documents.pending.borrow_mut().pop_front();
                 if let Some(queued) = prepared
-                    && let Err(error) = w.documents.open_prepared(&w, queued.prepared, queued.imported, false, None, None).await {
+                    && let Err(error) = w.documents.open_prepared(&w, queued.prepared, queued.imported, false, None).await {
                         w.changed(Err(error));
                     }
                 w.documents.draining.set(false);
@@ -782,7 +783,7 @@ impl Documents {
         Ok(())
     }
     pub async fn open_imported(&self, w: &Rc<Workspace>, imported: layer_ui::ImportedDocument, location: Option<DocumentLocation>) -> Result<(), String> {
-        self.open_prepared(w, (imported.project.clone(), location), Some(imported), false, None, None).await
+        self.open_prepared(w, (imported.project.clone(), location), Some(imported), false, None).await
     }
     pub async fn open_initial_imported(&self, w: &Rc<Workspace>, imported: layer_ui::ImportedDocument, location: Option<DocumentLocation>) -> Result<(), String> {
         if self.changing.replace(true) {
@@ -800,15 +801,9 @@ impl Documents {
             }
         }.await;
         self.changing.set(false);
-        self.open_prepared(w, (imported.project.clone(), location), Some(imported), true, None, Some(startup?)).await
+        self.open_prepared(w, (imported.project.clone(), location), Some(imported), true, Some(startup?)).await
     }
-    pub async fn open_restored(&self,w:&Rc<Workspace>,restored:layer_ui::session_recovery::SessionRestore,recovery:Rc<Recovery>,observed:Option<layer_ui::DestinationFingerprint>,startup:layer_ui::SessionStamp,id:u64)->Result<u64,String> {
-        let project=restored.document().clone();
-        self.open_prepared(w,(project,None),None,true,Some((restored,recovery,observed)),Some(startup)).await?;
-        if !self.model.borrow().order().contains(&id)||self.selected()==id {self.model.borrow_mut().restore_identity(id)?;}
-        Ok(self.selected())
-    }
-    pub async fn restore_inactive(&self,w:&Rc<Workspace>,restored:layer_ui::SessionRestore,recovery:Rc<Recovery>,observed:Option<layer_ui::DestinationFingerprint>,id:u64)->Result<(),String> {
+    pub async fn prepare_restored(&self,w:&Rc<Workspace>,restored:layer_ui::SessionRestore,recovery:&Rc<Recovery>,observed:Option<layer_ui::DestinationFingerprint>,id:u64)->Result<GpuCanvas,String> {
         let project=restored.document().clone();
         let active=w.gpu.borrow().as_ref().map(|gpu|gpu.session.retained_document_tiles()).unwrap_or_default();
         self.model.borrow().admit(&active,&project).map_err(|reason|reason.message(&w.localization()))?;
@@ -829,21 +824,49 @@ impl Documents {
         recovery.capture_session(w, id, &candidate.session);
         recovery.flush().await?;
         candidate.session.park_document()?;
-        let tiles=candidate.session.retained_document_tiles();
         candidate.session.renderer_mut().stop().await;
-        self.model.borrow_mut().append_parked_with_id(id,Parked {canvas:candidate,recovery},tiles,&w.localization()).map_err(|(error,_)|error)?;
+        Ok(candidate)
+    }
+    pub async fn adopt_restored(&self,w:&Rc<Workspace>,mut candidate:GpuCanvas,recovery:Rc<Recovery>,id:u64,saved:u64)->Result<u64,String> {
+        if !w.window.is_visible()||self.closing_window.get() {return Err(layer_ui::bootstrap_view(&w.localization()).editor_closed.to_string());}
+        let active=w.gpu.borrow().as_ref().map(|gpu|gpu.session.retained_document_tiles()).unwrap_or_default();
+        self.model.borrow().admit(&active,candidate.session.engine().document()).map_err(|reason|reason.message(&w.localization()))?;
+        let startup=w.restart.startup_stamp(self.selected());
+        let immediate=!self.changing.get()&&!w.servicing.get()&&w.window.visible_dialog().is_none()&&!w.proof.running()&&!w.local_tone.running();
+        if immediate&&startup.is_some_and(|stamp|w.gpu.borrow().as_ref().is_some_and(|gpu|gpu.session.can_replace_startup_session(&stamp))) && let Some(mut previous)=self.park(w) {
+            w.proof.pause().await;w.local_tone.pause().await;
+            let transition=crate::render_thread::CanvasTransition::new(previous.session.state().camera.viewport);
+            drop(previous.session.renderer_mut().stop_for_switch(transition.clone()));
+            let error=candidate.session.inherit_window_state(&previous.session).err()
+                .or_else(||candidate.reattach_with_transition(&w.area,Some(transition)).err());
+            w.recovery().discard();
+            drop(previous);
+            *w.gpu.borrow_mut()=Some(candidate);
+            *w.recovery.borrow_mut()=recovery;
+            let saved_free=!self.model.borrow().order().contains(&saved);
+            let identity=if saved_free {self.model.borrow_mut().restore_identity(saved).err()} else {None};
+            self.watch_storage(w);
+            self.finish_switch(w,error.or(identity));
+            return Ok(self.selected());
+        }
+        let tiles=candidate.session.retained_document_tiles();
+        let parked=Parked {canvas:candidate,recovery};
+        let taken=self.model.borrow().order().contains(&id);
+        let id=if taken {self.model.borrow_mut().append_parked(parked,tiles,&w.localization())} else {
+            self.model.borrow_mut().append_parked_with_id(id,parked,tiles,&w.localization()).map_err(|(error,_)|error)?;id
+        };
         self.watch_storage(w);
         self.refresh(w);
-        Ok(())
+        Ok(id)
     }
-    async fn open_prepared(&self, w: &Rc<Workspace>, (project, location): Prepared, imported: Option<layer_ui::ImportedDocument>, replace_initial: bool, restored: Option<(layer_ui::session_recovery::SessionRestore,Rc<Recovery>,Option<layer_ui::DestinationFingerprint>)>, startup:Option<layer_ui::SessionStamp>) -> Result<(), String> {
+    async fn open_prepared(&self, w: &Rc<Workspace>, (project, location): Prepared, imported: Option<layer_ui::ImportedDocument>, replace_initial: bool, startup:Option<layer_ui::SessionStamp>) -> Result<(), String> {
         let original = location.as_ref().and_then(|location| gio::File::for_uri(&location.uri).path());
         let destination=if let (Some(imported),Some(location))=(imported.as_ref(),location.clone()) {
             let imported=imported.clone();
             gio::spawn_blocking(move || imported.destination_fingerprint(&std::sync::atomic::AtomicBool::new(false)).map(|fingerprint|fingerprint.map(|fingerprint|(location,fingerprint))))
                 .await.map_err(|_|"Saved drawing verification stopped".to_string())??
         } else {None};
-        if imported.is_some() || restored.is_some() {
+        if imported.is_some() {
             let deadline = Instant::now() + Duration::from_secs(120);
             while w.gpu.borrow().is_none() {
                 if !w.window.is_visible() || self.closing_window.get() || self.cancel_open.get() { return Err("Opening cancelled".into()); }
@@ -880,7 +903,7 @@ impl Documents {
         }
         let candidate = GpuCanvas::with_project_transition(&w.area, Some((project, location)), w.localization(), Some(previous.session.state().settings.clone()), Some(transition.clone())).map(Box::new);
         let candidate = match candidate {
-            Ok(mut next) if imported.is_some() || restored.is_some() => match next.prepare_import(|| !w.window.is_visible() || self.closing_window.get() || self.cancel_open.get()).await {
+            Ok(mut next) if imported.is_some() => match next.prepare_import(|| !w.window.is_visible() || self.closing_window.get() || self.cancel_open.get()).await {
                 Ok(()) => Ok(next), Err(error) => {
                     transition = crate::render_thread::CanvasTransition::new(next.session.state().camera.viewport);
                     let retirement = next.session.renderer_mut().stop_for_switch(transition.clone());
@@ -902,24 +925,9 @@ impl Documents {
         };
         replace_initial&=startup.as_ref().is_some_and(|stamp|previous.session.can_replace_startup_session(stamp));
         next.session.inherit_new_drawing_name(&previous.session);
-        let error = if restored.is_some() { next.session.inherit_restored_window_state(&previous.session).err() }
-            else { next.session.inherit_window_state(&previous.session).err()
-                .or_else(|| next.session.inherit_initial_drawing_tools(&previous.session).err()) };
-        let recovery = if let Some((restored,recovery,observed))=restored {
-            if let Err(error)=next.session.restore_session(restored,recovery.recovered.get(),observed) {
-                transition = crate::render_thread::CanvasTransition::new(next.session.state().camera.viewport);
-                let retirement = next.session.renderer_mut().stop_for_switch(transition.clone());
-                drop(next);
-                retirement.await;
-                let restart_error=previous.reattach_with_transition(&w.area, Some(transition.clone())).err();
-                *w.gpu.borrow_mut()=Some(*previous);
-                self.finish_switch(w,restart_error);
-                return Err(error);
-            }
-            recovery
-        } else {
-            Rc::new(Recovery::for_document(next.session.engine().document()))
-        };
+        let error = next.session.inherit_window_state(&previous.session).err()
+            .or_else(|| next.session.inherit_initial_drawing_tools(&previous.session).err());
+        let recovery = Rc::new(Recovery::for_document(next.session.engine().document()));
         if let Some((location,fingerprint))=destination {next.session.record_destination_fingerprint(&location,fingerprint)?;}
         if replace_initial {
             w.recovery().discard();
@@ -989,7 +997,7 @@ impl Documents {
         if self.len() == 1 {
             if self.exit_flushing.replace(true) {return;}
             glib::spawn_future_local(glib::clone!(#[weak] w, async move {
-                let result=async {w.recovery().prepare_retirement().await?;w.restart.remove(&w,w.documents.selected()).await}.await;
+                let result=async {w.recovery().prepare_retirement().await?;w.restart.remove(&w).await}.await;
                 if let Err(error)=result {
                     w.documents.exit_flushing.set(false);w.documents.closing_tab.set(false);w.documents.closing_window.set(false);
                     if let Some(gpu)=w.gpu.borrow_mut().as_mut() {gpu.session.reset_document_close();}
@@ -1016,7 +1024,7 @@ impl Documents {
                     w.changed(Err(error));return;
                     }
                 };
-                let removal=async {w.recovery().prepare_retirement().await?;w.restart.remove(&w,w.documents.selected()).await}.await;
+                let removal=async {w.recovery().prepare_retirement().await?;w.restart.remove(&w).await}.await;
                 if let Err(error)=removal {
                     let resume=w.gpu.borrow_mut().as_mut().and_then(|gpu| {gpu.session.reset_document_close();gpu.reattach_with_transition(&w.area, Some(transition.clone())).err()});
                     w.documents.closing_tab.set(false);w.documents.closing_window.set(false);
@@ -1070,6 +1078,6 @@ impl Documents {
         w: &Rc<Workspace>,
         prepared: Prepared,
     ) -> Result<(), String> {
-        self.open_prepared(w, prepared, None, false, None, None).await
+        self.open_prepared(w, prepared, None, false, None).await
     }
 }

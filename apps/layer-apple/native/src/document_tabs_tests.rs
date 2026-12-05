@@ -91,11 +91,10 @@ fn apple_tabs_preserve_history_pixels_and_disk_parking() {
         app.draw_until_idle();
         let root=std::env::temp_dir().join(format!("capy-apple-tabs-{}",layer_core::PortableId::random()));
         let path=CString::new(root.to_str().unwrap()).unwrap();
-        let session=unsafe {capy_apple_session_open(app.0,path.as_ptr(),c"tabs".as_ptr(),false,false)};
+        let session=unsafe {capy_apple_session_open(app.0,path.as_ptr(),c"tabs".as_ptr(),false)};
         assert_ne!(session,0);
         assert_eq!(unsafe {capy_session_work(session,None,std::ptr::null_mut())},0);
         assert_eq!(unsafe {capy_apple_session_adopt(app.0,session)},0,"{:?}",app.borrow().error);
-        assert_eq!(unsafe {capy_session_restore_finished(session)},0);
         unsafe {capy_session_free(session)};
         app.stroke();
         app.draw_until_idle();

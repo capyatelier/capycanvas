@@ -175,6 +175,31 @@ test('worker close_tree closes only the released drawing handles before its ackn
   const stillOpen=await run(5,'len','drawing-other/head.1');assert.equal(stillOpen.message.result,12);
 });
 
+test('worker replies name missing and truncated store data as damage and keep storage failure names for retry',async()=>{
+  const timers=[],replies=[],failure=name=>Object.assign(Error(name),{name}),members={'head.0':Uint8Array.of(1,2,3),'head.1':Uint8Array.of(4)};let busy=false;
+  const directory={async *entries(){},async getDirectoryHandle(){return this;},async getFileHandle(name){
+    if(!(name in members))throw failure('NotFoundError');
+    return {async createSyncAccessHandle(){
+      if(busy)throw failure('NoModificationAllowedError');const bytes=members[name];
+      return {getSize:()=>bytes.length,read(target,{at}){const part=bytes.subarray(at,at+target.length);target.set(part);return part.length;},close(){}};
+    }};
+  }};
+  const scope={navigator:{storage:{async getDirectory(){return directory;}}},MessageChannel:channels(timers),
+    self:{postMessage:message=>replies.push(message)},Uint8Array,Number,createLegacyRestartReader,createFileHandleStore,createSourceRegistry};
+  runInNewContext(readFileSync(new URL('./store-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,''),scope);
+  async function run(operation,metadata){scope.self.onmessage({data:{id:replies.length+1,request:request(operation,metadata)}});await timers.shift()();return replies.at(-1);}
+  const missing=await run('open',{name:'windows/w/generations/gone.json',access:'read'});
+  assert.equal(missing.errorName,'NotFoundError');
+  assert.equal((await run('open',{name:'windows/w/head.0',access:'read'})).error,undefined);
+  const truncated=await run('read_at',{name:'windows/w/head.0',offset:0,length:8});
+  assert.deepEqual([truncated.error,truncated.errorName],['Incomplete drawing store read','DataError']);
+  const corrupt=await run('read_at',{name:'windows/w/head.0',offset:0,length:3,crc:0});
+  assert.deepEqual([corrupt.error,corrupt.errorName],['Recovery resource checksum failed','DataError']);
+  busy=true;
+  const transient=await run('open',{name:'windows/w/head.1',access:'read'});
+  assert.equal(transient.errorName,'NoModificationAllowedError');
+});
+
 test('queued source reads precede writes and each channel task completes one bounded operation',async()=>{
   const tasks=[],replies=[],pixels=Uint8Array.of(1,2,3),handle={
     read(target,{at}){target.set(pixels.subarray(at,at+target.length));return target.length;},

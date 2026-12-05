@@ -73,6 +73,9 @@ impl ProofView {
             copy_language:Cell::new(None),
         })
     }
+    pub fn running(&self) -> bool {
+        self.running.get()
+    }
     pub async fn pause(&self) {
         self.paused.set(true);
         if let Some(cancelled) = self.cancelled.borrow().as_ref() {

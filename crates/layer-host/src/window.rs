@@ -674,61 +674,6 @@ impl<P: Parked> DocumentWindow<P> {
         Ok(retired)
     }
 
-    pub fn append_restored_sessions(
-        &mut self,
-        host: &mut NativeHost,
-        candidates: &mut Vec<(u64, Box<UiSession<Renderer>>)>,
-        mut park: impl FnMut(Box<UiSession<Renderer>>) -> P,
-    ) -> Result<(SessionIdentityMap, Vec<Box<WgpuRasterizer>>), String> {
-        host.require_document_owner()?;
-        if !host.session.can_park_document() || self.documents.selected() == 0 {
-            return Err(layer_ui::DocumentTransportRefusal::RestoreOperation.message(host.session.localization()).to_string());
-        }
-        let mut metadata = host.session.retained_document_tiles().metadata_bytes;
-        for (_, existing) in self.documents.parked() { metadata = metadata.saturating_add(existing.tiles.metadata_bytes); }
-        let mut identities = DocumentSessions::<()>::localized(host.session.localization());
-        let mut unique = std::collections::BTreeSet::new();
-        for (id, candidate) in candidates.iter() {
-            identities.restore_identity(*id)?;
-            if !unique.insert(*id) { return Err("The restored drawing membership is invalid".into()); }
-            if device(candidate) != device(&host.session) {
-                return Err(layer_ui::DocumentTransportRefusal::RecoveryGpuChanged.message(host.session.localization()).to_string());
-            }
-            let tiles = candidate.retained_document_tiles();
-            if !candidate.can_park_document() || tiles.try_blobs()?.is_none() {
-                return Err(layer_ui::DocumentTransportRefusal::RestoreOperation.message(host.session.localization()).to_string());
-            }
-            self.documents.admit(&host.session.retained_document_tiles(), candidate.engine().document())
-                .map_err(|reason| reason.message(host.session.localization()))?;
-            metadata = metadata.saturating_add(tiles.metadata_bytes);
-        }
-        if metadata > self.documents.budget.metadata {
-            return Err(layer_ui::DocumentSessionError::MetadataBudgetExceeded.message(host.session.localization()));
-        }
-        for (_, candidate) in candidates.iter_mut() {
-            candidate.set_document_replacement(false);
-            candidate.park_document()?;
-            candidate.inherit_restored_window_state(&host.session)?;
-        }
-        let mut mapping = Vec::with_capacity(candidates.len());
-        let mut retired = Vec::with_capacity(candidates.len());
-        self.documents.reserve_identities(&candidates.iter().map(|(id, _)| *id).collect::<Vec<_>>())?;
-        for (old, mut candidate) in candidates.drain(..) {
-            let tiles = candidate.retained_document_tiles();
-            if let Some(renderer) = candidate.renderer_mut().0.take() { retired.push(renderer); }
-            let id = if self.documents.order().contains(&old) {
-                self.documents.append_parked(park(candidate), tiles, host.session.localization())
-            } else {
-                self.documents.append_parked_with_id(old, park(candidate), tiles, host.session.localization())
-                    .unwrap_or_else(|_| unreachable!("validated restored identity"));
-                old
-            };
-            mapping.push((old, id));
-        }
-        self.changed(host);
-        Ok((mapping, retired))
-    }
-
     pub fn hydrate_restored(
         &mut self,
         host: &mut NativeHost,
@@ -2006,39 +1951,6 @@ mod tests {
         assert!(parked.state().document_file.modified);
         assert!(parked.engine().can_undo());
         assert_eq!(retired.len(), 2);
-        drop(retired);
-        finish(host, window);
-    }
-
-    #[test]
-    fn restored_append_preserves_live_edits_selection_and_renderer() {
-        let mut host = host();
-        let mut window = Window::default();
-        host.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
-        host.dispatch(UiAction::SetZoom { zoom: 1.5 }).unwrap();
-        settle(&mut host);
-        let stamp = host.session.session_stamp();
-        let document = host.session.engine().document().clone();
-        let renderer = std::ptr::from_ref(host.session.engine().backend().0.as_ref().unwrap().as_ref());
-        let mut candidates: Vec<_> = [1, 2, 9].into_iter().map(|id| {
-            let mut next = candidate(&window, &host).unwrap();
-            settle_candidate(&mut next);
-            (id, next)
-        }).collect();
-        window.documents.budget.metadata = 1;
-        assert!(window.append_restored_sessions(&mut host, &mut candidates, |s| s).is_err());
-        assert_eq!(candidates.len(), 3);
-        assert_eq!(window.documents.order(), [1]);
-        window.documents.budget = Default::default();
-        let (mapping, retired) = window.append_restored_sessions(&mut host, &mut candidates, |s| s).unwrap();
-        assert_eq!(mapping, [(1, 3), (2, 2), (9, 9)]);
-        assert_eq!(window.documents.order(), [1, 3, 2, 9]);
-        assert_eq!(window.documents.selected(), 1);
-        assert_eq!(host.session.session_stamp(), stamp);
-        assert_eq!(host.session.engine().document(), &document);
-        assert_eq!(std::ptr::from_ref(host.session.engine().backend().0.as_ref().unwrap().as_ref()), renderer);
-        assert!(window.documents.parked_owner_mut(2).unwrap().rendering_suspended());
-        assert_eq!(retired.len(), 3);
         drop(retired);
         finish(host, window);
     }

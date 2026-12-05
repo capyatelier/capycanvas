@@ -43,11 +43,8 @@ internal class DrawingTabsController(private val host: CanvasHost) {
         val pending=inspections.toMap(); pending.keys.forEach(Native::captureCancel); pending.values.forEach { it.join() }
     }
     private fun resume() { host.filterPreviewCache.resume(); host.proof.resume(); host.hdr.resume(); host.documentChanged(); refresh() }
-    suspend fun waitReady(close: Boolean = false, settle: () -> Boolean = {false}) = withTimeout(30_000) {
-        while (!JSONObject(query(obj("op" to "ready"))).optBoolean(if (close) "close" else "park")) {
-            if(settle())host.withNative {Native.sessionSettle(it,System.nanoTime())} else host.documentChanged()
-            delay(16)
-        }
+    suspend fun waitReady(close: Boolean = false) = withTimeout(30_000) {
+        while (!JSONObject(query(obj("op" to "ready"))).optBoolean(if (close) "close" else "park")) { host.documentChanged(); delay(16) }
     }
     private suspend fun awaitStorage() {
         val task=host.withNative {Native.documentStorageWait(it)}
@@ -65,14 +62,7 @@ internal class DrawingTabsController(private val host: CanvasHost) {
             withTimeout(30_000) { while (!ready()) { host.documentChanged(); delay(16) } }
         } catch(e:Exception) { afterAdopt(); throw e }
     }
-    suspend fun beforeSessionAdopt(settle: () -> Boolean = {false}) {
-        check(!switching) { "Another drawing transition is active" }
-        transition(true)
-        try { drain(); waitReady(settle=settle) } catch(e:Exception) { afterAdopt(); throw e }
-    }
-    suspend fun selectRestored(id: Long) {
-        drain(); waitReady(); activate(id); refresh(); resume()
-    }
+    fun restored(replaced: Boolean) { if(replaced&&!switching) resume() else host.documentChanged() }
     suspend fun afterAdopt() {transition(false);host.recovery.capture();if(currentCoroutineContext().isActive)resume()}
     private suspend fun activate(id: Long, close: Boolean = false) {
         var task=0L

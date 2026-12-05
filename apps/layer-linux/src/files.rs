@@ -71,6 +71,7 @@ impl Workspace {
                     Some(Ok(_))=>{},
                 }
                 w.documents.exit_flushing.set(true);
+                w.restart.interrupt(&w);
                 glib::spawn_future_local(glib::clone!(#[weak] w, async move {
                     while w.restart.busy() || w.gpu.borrow().as_ref().is_some_and(|gpu|gpu.session.capture_waiting()) {glib::timeout_future(std::time::Duration::from_millis(10)).await;}
                     let result=w.restart.checkpoint(&w,true).await;

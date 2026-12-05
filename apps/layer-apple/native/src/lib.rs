@@ -46,7 +46,7 @@ pub struct CapyApple {
     metal: metal::MetalHost,
     host: NativeHost,
     window: document_tabs::Window,
-    session_disk: Option<std::sync::Arc<std::sync::Mutex<session::WindowDisk>>>,
+    session_disk: Option<std::sync::Arc<session::WindowDisk>>,
     session_capture_sequence: u64,
     paper_directory: Option<std::path::PathBuf>,
     error: Option<CString>,

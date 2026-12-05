@@ -55,28 +55,23 @@ impl ImportLedger {
 pub fn merge_window(previous:&super::SessionManifest,source:&super::SessionManifest,bindings:&BTreeMap<u64,String>)->Result<super::SessionManifest,String> {
     previous.validate()?;source.validate()?;
     let mut used:std::collections::BTreeSet<_>=previous.drawings.iter().map(|drawing|drawing.id).chain(source.drawings.iter().map(|drawing|drawing.id)).collect();
-    let mut next=1;let mut imported=Vec::new();let mut mapping=BTreeMap::new();
+    let mut next=1;let mut imported=Vec::new();let mut mapping=BTreeMap::new();let mut added=BTreeSet::new();
     for drawing in &source.drawings {
         let Some(key)=bindings.get(&drawing.id) else {continue;};check_store_key(key)?;
         let id=if let Some(existing)=previous.drawings.iter().find(|existing|existing.key==*key) {existing.id}
             else if previous.drawings.iter().any(|existing|existing.id==drawing.id) {
                 while used.contains(&next) {next=next.checked_add(1).ok_or("Drawing identities are exhausted")?;}used.insert(next);next
             }else {drawing.id};
+        if !previous.drawings.iter().any(|existing|existing.key==*key) {added.insert(id);}
         mapping.insert(drawing.id,id);imported.push(super::SessionDrawing {id,key:key.clone()});
     }
     let active=mapping.get(&source.active).copied().filter(|id|*id!=0).or_else(||(previous.active!=0).then_some(previous.active)).or_else(||imported.first().map(|drawing|drawing.id)).unwrap_or(0);
     let mut result=previous.stage(imported,active)?;
     for id in source.blocked.iter().copied().chain(source.restoring.iter().map(|attempt|attempt.id)) {
-        if let Some(id)=mapping.get(&id) && !result.blocked.contains(id) {result.restoring.retain(|attempt|attempt.id!=*id);result.blocked.push(*id);}
+        if let Some(id)=mapping.get(&id) && added.contains(id) && !result.blocked.contains(id) {result.restoring.retain(|attempt|attempt.id!=*id);result.blocked.push(*id);}
     }
     if result.blocked!=previous.blocked && result.generation==previous.generation {result=result.next()?;}
     result.validate()?;Ok(result)
-}
-pub fn block_copy(previous:&super::SessionManifest,key:&str)->Result<super::SessionManifest,String> {
-    let id=previous.drawings.iter().find(|drawing|drawing.key==key).ok_or("Missing imported drawing")?.id;
-    if previous.blocked.contains(&id) {return Ok(previous.clone());}
-    let pending=if previous.restoring.iter().any(|attempt|attempt.id==id) {previous.clone()}else {previous.begin_restore(id)?};
-    let attempt=*pending.restoring.iter().find(|attempt|attempt.id==id).unwrap();pending.finish_restore(attempt,false)
 }
 
 #[cfg(test)]
@@ -124,17 +119,18 @@ mod tests {
         ledger.unreadable.insert("not a key".into());assert!(ledger.validate().is_err());
     }
     #[test]
-    fn importing_one_drawing_preserves_other_branches_and_blocks_only_the_failed_copy() {
+    fn importing_one_drawing_preserves_other_branches_and_inherits_quarantine_only_once() {
         use super::super::{SessionManifest,SessionDrawing};
-        let source=SessionManifest::default().stage(vec![SessionDrawing {id:1,key:"released".into()},SessionDrawing {id:2,key:"closed".into()}],2).unwrap();
+        let source=SessionManifest::default().stage(vec![SessionDrawing {id:1,key:"released".into()},SessionDrawing {id:2,key:"closed".into()}],2).unwrap().begin_restore(1).unwrap();
         let previous=SessionManifest::default().stage(vec![SessionDrawing {id:1,key:"edited".into()}],1).unwrap();
         let bindings=[(1,"copy".into())].into_iter().collect();
         let merged=merge_window(&previous,&source,&bindings).unwrap();
         assert_eq!(merged.drawings.len(),2);assert!(merged.drawings.contains(&previous.drawings[0]));
         let copy=merged.drawings.iter().find(|drawing|drawing.key=="copy").unwrap();assert_ne!(copy.id,1);
         assert!(merged.drawings.iter().all(|drawing|drawing.key!="closed"));
-        let failed=block_copy(&merged,"copy").unwrap();assert_eq!(failed.blocked,vec![copy.id]);
-        assert!(failed.restoring.is_empty());assert_eq!(block_copy(&failed,"copy").unwrap(),failed);
-        let repeated=merge_window(&failed,&source,&bindings).unwrap();assert_eq!(repeated.drawings,failed.drawings);
+        assert_eq!(merged.blocked,vec![copy.id]);assert!(merged.restoring.is_empty());
+        let mut retried=merged.clone();retried.blocked.clear();
+        let repeated=merge_window(&retried,&source,&bindings).unwrap();
+        assert_eq!(repeated.drawings,merged.drawings);assert!(repeated.blocked.is_empty());
     }
 }

@@ -5,11 +5,11 @@ struct RecoveryPresentation: ViewModifier {
     @ObservedObject var recovery: ArtworkRecovery
     private var phone: Bool { !store.snapshot["layout"]["phone"].isNull }
     private var working: Bool { recovery.restoring || recovery.visibleError != nil && recovery.saving }
-    private var responses: [EditorAlertResponse] {
+    private func responses(_ keys: [String]? = nil) -> [EditorAlertResponse] {
         [EditorAlertResponse(label: recovery.copy["retry"].string, identifier: "recovery-retry", accent: true,
-            enabled: !working, action: { recovery.retry() }),
+            enabled: !working, action: { recovery.retry(keys) }),
          EditorAlertResponse(label: recovery.copy["later"].string, identifier: "recovery-later", cancel: true,
-            action: { recovery.later() })]
+            action: { recovery.later(keys) })]
     }
     private var recoveryBody: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -19,7 +19,7 @@ struct RecoveryPresentation: ViewModifier {
                 ForEach(recovery.failedDrawings, id: \.failedDrawingID) { drawing in
                     VStack(alignment: .leading, spacing: 8) {
                         Text(drawing["error"].string).textSelection(.enabled)
-                        Button(recovery.copy["discard"].string, role: .destructive) { recovery.discard(drawing["id"].uint) }
+                        Button(recovery.copy["discard"].string, role: .destructive) { recovery.discard(drawing["key"].string) }
                             .disabled(working)
                             .accessibilityIdentifier("recovery-discard-\(drawing["id"].uint)")
                     }
@@ -63,14 +63,14 @@ struct RecoveryPresentation: ViewModifier {
                                 if recovery.error == nil && !recovery.failedDrawings.isEmpty {
                                     ForEach(recovery.failedDrawings, id: \.failedDrawingID) { drawing in
                                         EditorNotice(message: drawing["error"].string, minTextWidth: minTextWidth, working: working) {
-                                            recoveryActions
-                                            Button(recovery.copy["discard"].string, role: .destructive) { recovery.discard(drawing["id"].uint) }
+                                            recoveryActions([drawing["key"].string])
+                                            Button(recovery.copy["discard"].string, role: .destructive) { recovery.discard(drawing["key"].string) }
                                                 .disabled(working)
                                                 .accessibilityIdentifier("recovery-discard-\(drawing["id"].uint)")
                                         }
                                     }
                                 } else {
-                                    EditorNotice(message: error, minTextWidth: minTextWidth, working: working) { recoveryActions }
+                                    EditorNotice(message: error, minTextWidth: minTextWidth, working: working) { recoveryActions() }
                                 }
                             }
                         }
@@ -89,11 +89,11 @@ struct RecoveryPresentation: ViewModifier {
                 }
             }.editorAlert(store: store, intent: recovery.copy["dialog"], title: recovery.copy["title"].string,
                 isPresented: Binding(get: { phone && recovery.visibleError != nil }, set: { if !$0 { recovery.later() } }),
-                responses: responses, bodyContent: AnyView(recoveryBody))
+                responses: responses(), bodyContent: AnyView(recoveryBody))
             .modifier(HostSurfacePresence(store: store, shown: recovery.visibleError != nil))
     }
-    private var recoveryActions: some View {
-        ForEach(responses) { response in
+    private func recoveryActions(_ keys: [String]? = nil) -> some View {
+        ForEach(responses(keys)) { response in
             Button(response.label, action: response.action).disabled(!response.enabled).accessibilityIdentifier(response.identifier)
         }
     }
@@ -147,12 +147,5 @@ private struct EditorNoticeRow: Layout {
         let layout = arrangement(ProposedViewSize(bounds.size), subviews: subviews)
         var layoutCache = layout.makeCache(subviews: subviews)
         layout.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &layoutCache)
-    }
-}
-
-struct RecoveryInteraction: ViewModifier {
-    @ObservedObject var recovery: ArtworkRecovery
-    func body(content: Content) -> some View {
-        content.disabled(recovery.restoring).allowsHitTesting(!recovery.restoring)
     }
 }

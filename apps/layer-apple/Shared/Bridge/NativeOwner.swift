@@ -53,10 +53,6 @@ private final class SessionJob: @unchecked Sendable {
         }, Unmanaged.passUnretained(self).toOpaque())
         return result < 0 ? diagnostic ?? failure : nil
     }
-    var failures: [JSON] {
-        guard let text = takeNativeText(capy_session_failures(nativeValue(handle))) else { return [] }
-        return (try? JSON.decode(text))?.array ?? []
-    }
     var diagnostic: String? {
         guard let text = takeNativeText(capy_session_error(nativeValue(handle))) else { return nil }
 
@@ -106,6 +102,7 @@ final class NativeOwner: @unchecked Sendable {
     private let queue: RenderOwnerQueue
     private let sliderInput = LatestOwnerInput<JSON>()
     private let drawingWorker = DispatchQueue(label: "art.capycanvas.drawing-activation", qos: .userInitiated)
+    private let restoreWorker = DispatchQueue(label: "art.capycanvas.session-restore", qos: .userInitiated)
     private let languageWorker = DispatchQueue(label: "art.capycanvas.language", qos: .userInitiated)
     private var languageReady = false
     private var languagePollScheduled = false
@@ -639,37 +636,56 @@ final class NativeOwner: @unchecked Sendable {
             } catch { completion(error.localizedDescription) }
         }
     }
-    func restoreSession(sessions: URL, scene: String, adopt: Bool, retry: Bool = false,
-        completion: @escaping @Sendable (String?, Bool, [JSON]) -> Void) {
+    func claimSession(sessions: URL, scene: String, adopt: Bool, completion: @escaping @Sendable (String?, Bool) -> Void) {
         queue.async { [self] in
             let opened = sessions.path.withCString { sessions in
-                scene.withCString { nativeHandle(capy_apple_session_open(nativeValue(handle), sessions, $0, adopt, retry)) }
+                scene.withCString { nativeHandle(capy_apple_session_open(nativeValue(handle), sessions, $0, adopt)) }
             }
             guard let pointer = opened else {
                 launchSessionPending = false
-                completion(takeNativeText(capy_apple_error(nativeValue(handle))) ?? documentDeliveryCopy["open_operation"].string, false, []); return
+                completion(takeNativeText(capy_apple_error(nativeValue(handle))) ?? documentDeliveryCopy["open_operation"].string, false); return
             }
             let task = SessionJob(pointer, failure: documentDeliveryCopy["change_in_progress"].string, access: ProjectFileAccess(state: persistence.locations?.state))
             NativeProjectTask.io.async { [self] in
-                if let failure = task.work() { queue.async { [self] in launchSessionPending = false; completion(failure, false, []) }; return }
+                if let failure = task.work() { queue.async { [self] in launchSessionPending = false; completion(failure, false) }; return }
                 queue.async { [self] in
                     do { try check(capy_apple_session_adopt(nativeValue(handle),nativeValue(task.handle))) }
-                    catch { launchSessionPending = false; completion(error.localizedDescription, false, []); return }
+                    catch { launchSessionPending = false; completion(error.localizedDescription, false); return }
                     do { try publish() } catch { receive(nil, error.localizedDescription) }
-                    NativeProjectTask.io.async { [self] in
+                    completion(task.diagnostic, true)
+                }
+            }
+        }
+    }
+    func restoreDrawing(completion: @escaping @Sendable (String?, [JSON]?) -> Void) {
+        queue.async { [self] in
+            guard let pointer = nativeHandle(capy_apple_session_restore_next(nativeValue(handle))) else {
+                launchSessionPending = false
+                let failure = takeNativeText(capy_apple_error(nativeValue(handle)))
+                let choices = takeNativeText(capy_apple_session_choices(nativeValue(handle))).flatMap { try? JSON.decode($0) }?.array ?? []
+                completion(failure, choices); return
+            }
+            let task = SessionJob(pointer, failure: documentDeliveryCopy["change_in_progress"].string, access: ProjectFileAccess(state: persistence.locations?.state))
+            restoreWorker.async { [self] in
+                let prepared = task.work() == nil
+                queue.async { [self] in
+                    if prepared && capy_apple_session_adopt(nativeValue(handle), nativeValue(task.handle)) == 0 {
+                        do { try publish() } catch { receive(nil, error.localizedDescription) }
+                    }
+                    NativeProjectTask.io.async {
                         _ = capy_session_restore_finished(nativeValue(task.handle))
-                        let failure = task.diagnostic
-                        let failures = task.failures
-                        queue.async { [self] in
-                            launchSessionPending = false
-                            completion(failure, true, failures)
-                        }
+                        completion(nil, nil)
                     }
                 }
             }
         }
     }
-    func checkpointSession(exclusion: UInt64 = 0, cleanExit: Bool = false, waits: Bool,
+    func chooseRestore(_ keys: [String], later: Bool) {
+        queue.async { [self] in
+            for key in keys { _ = key.withCString { capy_apple_session_choose(nativeValue(handle), $0, later) } }
+        }
+    }
+    func checkpointSession(exclusion: UInt64 = 0, discard: String? = nil, cleanExit: Bool = false, waits: Bool,
         completion: @escaping @Sendable (String?, Bool) -> Void) {
         let deadline = DispatchTime.now() + .seconds(30)
         @Sendable func poll() {
@@ -683,13 +699,14 @@ final class NativeOwner: @unchecked Sendable {
                 else { completion(documentDeliveryCopy["change_in_progress"].string, false) }
                 return
             }
-            guard ready == 0, let pointer = nativeHandle(capy_apple_session_capture(nativeValue(handle), exclusion, cleanExit, waits || cleanExit || exclusion != 0)) else {
+            guard ready == 0, let pointer = nativeHandle(discard.map { key in key.withCString { capy_apple_session_discard(nativeValue(handle), $0) } }
+                ?? capy_apple_session_capture(nativeValue(handle), exclusion, cleanExit, waits || cleanExit || exclusion != 0)) else {
                 completion(takeNativeText(capy_apple_error(nativeValue(handle))) ?? documentDeliveryCopy["change_in_progress"].string, false); return
             }
             let task = SessionJob(pointer, failure: documentDeliveryCopy["change_in_progress"].string, access: ProjectFileAccess(state: persistence.locations?.state))
             NativeProjectTask.io.async { let failure = task.work(); completion(failure ?? task.diagnostic, capy_session_committed(nativeValue(task.handle))) }
         }
-        if cleanExit || exclusion != 0 {
+        if cleanExit || exclusion != 0 || discard != nil {
             waitForDocumentStorage { [self] error in
                 if let error { completion(error, false) }
                 else { queue.async(execute: poll) }
@@ -1093,7 +1110,7 @@ final class NativeOwner: @unchecked Sendable {
     }
     func penInput(_ device: NativePenDevice, sample: [Double]? = nil) {
         perform { [self] in
-            guard !launchSessionPending && !launchVisible else { return }
+            guard !launchVisible else { return }
             if let sample {
                 _ = try request(0, device.action(sample: sample)); penDevice = device
             } else { try registerPenDevice(device) }
@@ -1105,7 +1122,7 @@ final class NativeOwner: @unchecked Sendable {
         let observation = trace.flatMap { $0.isRecording ? $0 : nil }
         let queued = observation == nil ? 0 : FrameTrace.now()
         perform { [self] in
-            guard !launchSessionPending && !launchVisible else { return }
+            guard !launchVisible else { return }
             if let device { try registerPenDevice(device) }
             let start = observation == nil ? 0 : FrameTrace.now()
             var succeeded = false

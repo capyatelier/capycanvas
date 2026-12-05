@@ -292,6 +292,9 @@ impl WebApp {
     pub fn canvas_work_pending(&self) -> bool {
         self.session.engine().frame_demand() != layer_render::FrameDemand::Wait
     }
+    pub fn canvas_settled(&self) -> bool {
+        !self.canvas_work_pending() && self.session.engine().backend().0.as_ref().is_some_and(|gpu| gpu.settled())
+    }
     pub fn next_frame_ms(&self) -> f64 {
         layer_host::frame_delay(self.session.frame_demand()).map_or(-1., |delay| delay.as_millis() as f64)
     }

@@ -75,6 +75,9 @@ impl LocalToneView {
     pub fn resume(&self) {
         self.closed.set(false);
     }
+    pub fn running(&self) -> bool {
+        self.running.get()
+    }
     pub async fn pause(&self) {
         self.suspend();
         while self.running.get() {

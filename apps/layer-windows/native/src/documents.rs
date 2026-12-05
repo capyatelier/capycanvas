@@ -545,7 +545,7 @@ impl DocumentService {
     fn open_idle(&self, host: &NativeHost) -> bool {
         let state = host.session.state();
         self.package.is_none() && self.active.is_none() && self.workflow_control.is_none() && !self.activating
-            && self.opening.is_none() && self.recovery.as_ref().is_none_or(|r| !r.restoring())
+            && self.opening.is_none()
             && !state.document_file.busy && !state.document_file.close_ready
             && !state.requests.iter().any(|r| matches!(r.kind, HostRequestKind::Document { .. }))
             && host.session.engine().backend().0.is_some()

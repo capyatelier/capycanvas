@@ -1367,13 +1367,13 @@ fn w9_failed_drawing_recovery() {
     capture(&mut d, "failed-drawing-recovery");
     let later = find_button(&frame, &copy.later).unwrap();
     d.click(later.upcast_ref());
-    until(|| !w.restart.is_restoring() && w.window.visible_dialog().is_none(), "Later completes restoration without discarding the failed drawing");
+    until(|| !w.restart.is_restoring(&w) && w.window.visible_dialog().is_none(), "Later completes restoration without discarding the failed drawing");
     super::new_photo::ready(&w);
     assert!(w.window.is_visible() && w.documents.len() > 0, "the live placeholder remains available");
     glib::MainContext::default().block_on(gtk::gio::spawn_blocking(move || {
         let manifest = SessionManifest::read(&manifest_path).unwrap().unwrap();
         let retained = manifest.drawings.iter().find(|drawing| drawing.key == key).expect("Later retains the failed checkpoint identity");
-        assert!(manifest.blocked.contains(&retained.id), "Later keeps the failed checkpoint blocked for an explicit retry");
+        assert!(!manifest.blocked.contains(&retained.id), "Later keeps the failed checkpoint for another attempt at the next start");
     })).unwrap();
     d.finish();
 }

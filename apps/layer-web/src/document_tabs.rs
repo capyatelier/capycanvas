@@ -21,9 +21,6 @@ impl WebApp {
     pub fn session_stamp_for(&self,id:u64)->Result<JsValue,JsValue> {
         serialize(&self.document_session(id)?.session_stamp())
     }
-    pub fn session_manifest_update(&self,state:&str,event:JsValue)->Result<JsValue,JsValue> {
-        serialize(&layer_ui::session_manifest_update(state,serde_wasm_bindgen::from_value(event).map_err(js)?).map_err(js)?)
-    }
     pub fn session_checkpoint_interval(&self)->u32 {layer_ui::CHECKPOINT_INTERVAL_MS as u32}
     pub fn session_can_replace_startup(&self,stamp:JsValue)->Result<bool,JsValue> {
         let stamp=serde_wasm_bindgen::from_value(stamp).map_err(js)?;
@@ -215,6 +212,7 @@ impl WebApp {
     }
     pub fn commit_document_close(&mut self,prepared:WebDocumentClose)->Result<JsValue,JsValue> {
         self.retire_document_gpu();
+        self.stores.release_binding(self.documents.selected());
         if let Some((next,documents))=prepared.blank {
             self.documents=documents;self.session=next;
         }else{self.session=self.documents.close_selected().expect("Prepared next drawing");}

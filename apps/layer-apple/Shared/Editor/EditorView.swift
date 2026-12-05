@@ -64,8 +64,7 @@ struct EditorView<Canvas: View>: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 .padding(12).placed(store.snapshot["layout"]["work_area"])
             }
-            }.modifier(RecoveryInteraction(recovery: store.recovery))
-                .modifier(OptionalWorkspaceInteraction(store: store))
+            }.modifier(OptionalWorkspaceInteraction(store: store))
                 .allowsHitTesting(!store.launchVisible)
                 .accessibilityHidden(store.launchVisible)
                 .disabled(store.launchVisible)

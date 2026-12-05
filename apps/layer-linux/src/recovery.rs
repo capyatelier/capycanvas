@@ -3,7 +3,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use layer_core::{package::session_store::{DrawingStore, OwnerLock}, ProjectLimits};
 use layer_host::session_stores::{SessionStores,StoreResult};
-use layer_ui::{recovery::{RecoveryState, RecoveryEvent, RecoveryWork, RecoveryWorkKind}, session_recovery::{ClaimedManifest, SessionCapture, SessionRestore, SessionManifest, SessionDrawing}};
+use layer_ui::{recovery::{RecoveryState, RecoveryEvent, RecoveryWork, RecoveryWorkKind}, session_recovery::{ClaimedManifest, RecoveryStep, RestoreCause, RestoreChoice, RestoreTicket, SessionCapture, SessionDrawing, SessionManifest, SessionRecovery, SessionRestore, SessionStamp}};
 use std::{cell::{Cell, RefCell}, path::PathBuf, rc::Rc, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
 
 fn directory() -> PathBuf {
@@ -41,13 +41,12 @@ pub(crate) struct Recovery {
     current: Cell<bool>,
     error: RefCell<Option<String>>,
     window: RefCell<std::rc::Weak<Workspace>>,
-    registered: Cell<bool>,
 }
 impl Default for Recovery {
     fn default() -> Self {
         let mut policy = RecoveryState::default();
         policy.event(RecoveryEvent::Ownership { owned: true }).unwrap();
-        Self { recovered: Cell::new(false), binding: DrawingStore::new(&directory(),None).unwrap(), stores:Default::default(), policy: RefCell::new(policy), discarded: Arc::new(AtomicBool::new(false)), snapshot: Default::default(), running: Cell::new(false), current: Cell::new(false), error: Default::default(), window: Default::default(), registered: Cell::new(false) }
+        Self { recovered: Cell::new(false), binding: DrawingStore::new(&directory(),None).unwrap(), stores:Default::default(), policy: RefCell::new(policy), discarded: Arc::new(AtomicBool::new(false)), snapshot: Default::default(), running: Cell::new(false), current: Cell::new(false), error: Default::default(), window: Default::default() }
     }
 }
 impl Recovery {
@@ -124,14 +123,11 @@ impl Recovery {
             while let Some(work) = next {
                 let result = match work.kind {
                     RecoveryWorkKind::Capture => {
-                        let staged=if recovery.registered.get() {Ok(())} else {
-                            let window=recovery.window.borrow().upgrade();
-                            match window {
-                                Some(w)=>w.restart.stage(&w).await,
-                                None=>Err("The drawing's window closed before session membership was published".into()),
-                            }
+                        let window=recovery.window.borrow().upgrade();
+                        let staged=match window {
+                            Some(w)=>w.restart.stage(&w,recovery.binding.key()).await,
+                            None=>Err("The drawing's window closed before session membership was published".into()),
                         };
-                        if staged.is_ok() {recovery.registered.set(true);}
                         let snapshot = staged.and_then(|_|captured.take().ok_or_else(|| "Drawing snapshot unavailable".to_string()));
                         match snapshot {
                             Ok((snapshot, context,stamp)) => {
@@ -164,48 +160,54 @@ pub(crate) struct Restart {
     path: RefCell<PathBuf>,
     lease: Arc<Mutex<Option<OwnerLock>>>,
     last: RefCell<Option<SessionManifest>>,
+    owner: RefCell<SessionRecovery>,
+    startup: RefCell<Option<SessionStamp>>,
+    ticket: RefCell<Option<RestoreTicket>>,
     running: Cell<bool>,
-    restoring: Cell<bool>,
-    retained: RefCell<Vec<SessionDrawing>>,
+    claiming: Cell<bool>,
     collect_due: Cell<bool>,
     publishing: Cell<bool>,
     durable: Cell<bool>,
     pub(crate) stores:SessionStores,
 }
 impl Default for Restart {
-    fn default() -> Self { Self { path: RefCell::new(directory().join(format!("{}.json",key()))), lease: Default::default(), last: Default::default(), running: Cell::new(false), restoring: Cell::new(false), retained: Default::default(), collect_due: Cell::new(true), publishing: Cell::new(false), durable:Cell::new(true), stores:SessionStores::native(directory(),Arc::new(||{})) } }
+    fn default() -> Self { Self { path: RefCell::new(directory().join(format!("{}.json",key()))), lease: Default::default(), last: Default::default(), owner: Default::default(), startup: Default::default(), ticket: Default::default(), running: Cell::new(false), claiming: Cell::new(false), collect_due: Cell::new(true), publishing: Cell::new(false), durable:Cell::new(true), stores:SessionStores::native(directory(),Arc::new(||{})) } }
 }
 impl Restart {
-    pub fn is_restoring(&self)->bool {self.restoring.get()}
-    fn manifest(&self, w: &Workspace, clean_exit: bool) -> SessionManifest {
-        let selected = w.documents.selected();
-        let model = w.documents.model.borrow();
-        let mut drawings: Vec<SessionDrawing> = model.order().iter().filter_map(|&id| {
-            let recovery = if id == selected { w.recovery() } else { model.parked().find(|(key,_)| **key == id)?.1.owner.recovery.clone() };
-            Some(SessionDrawing { id, key: recovery.binding.path().file_name()?.to_string_lossy().into_owned() })
-        }).collect();
-        drawings.extend(self.retained.borrow().iter().cloned());
-        SessionManifest { blocked: self.last.borrow().as_ref().map_or_else(Vec::new,|manifest|manifest.blocked.clone()), generation: 0, drawings, active: selected, clean_exit, restoring: Vec::new() }
+    fn tabs(w:&Workspace)->Vec<SessionDrawing> {
+        let selected=w.documents.selected();
+        let model=w.documents.model.borrow();
+        model.order().iter().filter_map(|&id| {
+            let recovery=if id==selected {w.recovery()} else {model.parked().find(|(key,_)|**key==id)?.1.owner.recovery.clone()};
+            Some(SessionDrawing {id,key:recovery.binding.key().to_owned()})
+        }).collect()
     }
-    async fn update(&self,change:impl FnOnce(SessionManifest)->Result<SessionManifest,String>)->Result<(),String> {
-        self.update_checked(change,false).await.map(|_|())
+    pub(crate) fn startup_stamp(&self,id:u64)->Option<SessionStamp> {
+        self.startup.borrow().clone().filter(|_|self.owner.borrow().replaceable(id))
     }
-    async fn update_checked(&self,change:impl FnOnce(SessionManifest)->Result<SessionManifest,String>,accept_published:bool)->Result<Option<String>,String> {
-        while self.publishing.get() {glib::timeout_future(Duration::from_millis(5)).await;}
+    fn placeholder(&self,w:&Workspace)->Option<u64> {
+        let selected=w.documents.selected();
+        let gpu=w.gpu.borrow();
+        let session=&gpu.as_ref()?.session;
+        let stamp=self.startup.borrow().clone().unwrap_or_else(||session.session_stamp());
+        (self.owner.borrow().replaceable(selected)&&session.can_replace_startup_session(&stamp)).then_some(selected)
+    }
+    fn live(&self,w:&Workspace,keep:Option<&str>)->Vec<SessionDrawing> {
+        let placeholder=self.placeholder(w);
+        Self::tabs(w).into_iter().filter(|drawing|Some(drawing.id)!=placeholder||keep==Some(drawing.key.as_str())).collect()
+    }
+    fn change<T>(&self,w:&Workspace,change:impl FnOnce(&mut SessionRecovery)->Result<T,String>)->Result<T,String> {
+        let result=change(&mut self.owner.borrow_mut())?;
+        let ids=self.owner.borrow().manifest().drawings.iter().map(|drawing|drawing.id).collect::<Vec<_>>();
+        w.documents.model.borrow_mut().reserve_identities(&ids)?;
+        Ok(result)
+    }
+    async fn publish(&self,accept_published:bool)->Result<Option<String>,String> {
+        while self.publishing.get()||self.claiming.get() {glib::timeout_future(Duration::from_millis(5)).await;}
         self.publishing.set(true);
-        let previous=self.last.borrow().clone().unwrap_or_default();
-        let result=match change(previous) {Ok(manifest)=>self.publish_inner(manifest,accept_published).await,Err(error)=>Err(error)};
+        let manifest=self.owner.borrow().manifest().clone();
+        let result=self.publish_inner(manifest,accept_published).await;
         self.publishing.set(false);result
-    }
-    async fn begin_restore(&self,id:u64,retry:bool)->Result<layer_ui::SessionRestoreAttempt,String> {
-        let mut ticket=None;
-        self.update(|previous| {
-            let mut next=if retry {previous.retry_restore(id)?} else {previous.begin_restore(id)?};
-            next.clean_exit=false;
-            ticket=next.restoring.iter().find(|attempt|attempt.id==id).copied();
-            Ok(next)
-        }).await?;
-        ticket.ok_or_else(||"Missing restore attempt".into())
     }
     async fn publish_inner(&self, manifest: SessionManifest,accept_published:bool) -> Result<Option<String>,String> {
         if self.durable.get()&&self.last.borrow().as_ref().is_some_and(|last| {
@@ -229,13 +231,23 @@ impl Restart {
             }
         }
     }
-    async fn stage(&self,w:&Workspace)->Result<(),String> {
-        self.update(|previous| {
-            let desired=self.manifest(w,false);
-            previous.stage(desired.drawings,desired.active)
-        }).await
+    async fn stage(&self,w:&Workspace,key:&str)->Result<(),String> {
+        if self.durable.get()&&self.last.borrow().as_ref().is_some_and(|last|last.drawings.iter().any(|drawing|drawing.key==key)) {return Ok(());}
+        let live=self.live(w,Some(key));
+        self.change(w,|owner|owner.stage(live,w.documents.selected()))?;
+        self.publish(false).await.map(|_|())
     }
-    pub fn busy(&self)->bool {self.running.get()||self.restoring.get()}
+    pub fn busy(&self)->bool {self.running.get()}
+    pub fn interrupt(&self,w:&Rc<Workspace>) {
+        let Some(ticket)=self.ticket.take() else {return};
+        let cause=layer_ui::bootstrap_view(&w.localization()).editor_closed.to_string();
+        if let Err(error)=self.change(w,|owner|owner.end(&ticket,Err(cause))) {w.changed(Err(error));}
+    }
+    #[cfg(test)]
+    pub fn is_restoring(&self,w:&Workspace)->bool {
+        let tabs=Self::tabs(w);
+        self.claiming.get()||self.owner.borrow().next(&tabs.iter().map(|drawing|drawing.key.as_str()).collect::<Vec<_>>())!=RecoveryStep::Done
+    }
     pub async fn checkpoint(&self, w: &Rc<Workspace>, clean_exit: bool) -> Result<(),String> {
         if !enabled() { return Ok(()); }
         if self.running.replace(true) { return Err("Session checkpoint is still being written".into()); }
@@ -244,7 +256,6 @@ impl Restart {
         result
     }
     async fn checkpoint_inner(&self,w:&Rc<Workspace>,clean_exit:bool,force:bool)->Result<(),String> {
-        if self.restoring.get() { return Err("Drawings are still being restored".into()); }
         let mut owners = Vec::new();
         {
             let model = w.documents.model.borrow();
@@ -254,14 +265,15 @@ impl Restart {
                 owners.push(owner);
             }
         }
-        let active = w.recovery();
-        if let Some(gpu)=w.gpu.borrow().as_ref() {active.capture_at(w,w.documents.selected(),&gpu.session,force);}
-        owners.push(active);
+        if self.placeholder(w).is_none() {
+            let active = w.recovery();
+            if let Some(gpu)=w.gpu.borrow().as_ref() {active.capture_at(w,w.documents.selected(),&gpu.session,force);}
+            owners.push(active);
+        }
         for owner in owners { owner.flush().await?; }
-        self.update(|previous| {
-            let desired=self.manifest(w,clean_exit);
-            previous.reconcile(desired.drawings,desired.active,clean_exit)
-        }).await?;
+        let live=self.live(w,None);
+        self.change(w,|owner|owner.checkpoint(live,w.documents.selected(),clean_exit))?;
+        self.publish(false).await?;
         if !clean_exit&&self.collect_due.replace(false) {let _=gio::spawn_blocking(collect_stores).await;}
         Ok(())
     }
@@ -270,21 +282,18 @@ impl Restart {
         let result=self.checkpoint_inner(w,false,false).await;self.running.set(false);result
     }
     pub fn request(&self, w: &Rc<Workspace>) {
-        if !enabled() || self.busy() { return; }
+        if !enabled() || self.running.get() { return; }
         let w = w.clone();
         glib::spawn_future_local(async move {
             if let Err(error) = w.restart.checkpoint(&w, false).await { w.changed(Err(error)); }
         });
     }
-    pub async fn remove(&self,w:&Rc<Workspace>,id:u64)->Result<(),String> {
+    pub async fn remove(&self,w:&Rc<Workspace>)->Result<(),String> {
         if !enabled() {return Ok(());}
         while self.running.get() { glib::timeout_future(Duration::from_millis(5)).await; }
         self.running.set(true);
-        let result=self.update_checked(|previous| {
-            let removed=previous.remove(id)?;
-            let active=w.documents.model.borrow().after_close().filter(|id|removed.drawings.iter().any(|drawing|drawing.id==*id)).unwrap_or(removed.active);
-            removed.reconcile(removed.drawings.clone(),active,false)
-        },true).await;
+        let key=w.recovery().binding.key().to_owned();
+        let result=match self.change(w,|owner|owner.close(&key)) {Ok(_)=>self.publish(true).await,Err(error)=>Err(error)};
         if let Ok(warning)=&result {self.collect_due.set(true);if let Some(warning)=warning {w.changed(Err(warning.clone()));}}
         self.running.set(false);
         result.map(|_|())
@@ -301,7 +310,7 @@ pub(crate) fn install(w:&Rc<Workspace>) {
     let weak=Rc::downgrade(w);
     glib::timeout_add_local(Duration::from_millis(SessionStores::checkpoint_interval_ms()),move || {
         let Some(w)=weak.upgrade() else {return glib::ControlFlow::Break;};
-        if !w.restart.running.get() && !w.documents.closing_window.get() && !w.documents.changing.get() && !w.restart.is_restoring() && !w.restart_busy() {
+        if !w.restart.running.get() && !w.documents.closing_window.get() && !w.documents.changing.get() && !w.restart_busy() {
             glib::spawn_future_local(async move {
                 if let Err(error)=w.restart.periodic(&w).await { w.changed(Err(error)); }
             });
@@ -333,14 +342,14 @@ fn abandoned() -> Result<(Vec<ClaimedWindow>,Vec<String>),String> {
 }
 pub(crate) fn restore_stale(w:&Rc<Workspace>,app:&adw::Application,active:&Rc<RefCell<Vec<Rc<Workspace>>>>) {
     if !enabled() {return;}
-    w.restart.restoring.set(true);
+    w.restart.claiming.set(true);
     let w=w.clone(); let app=app.clone(); let active=active.clone();
     glib::spawn_future_local(async move {
         while w.gpu.borrow().is_none() {
-            if !w.window.is_visible() {w.restart.restoring.set(false);return;}
+            if !w.window.is_visible() {w.restart.claiming.set(false);return;}
             glib::timeout_future(Duration::from_millis(5)).await;
         }
-        let startup=w.gpu.borrow().as_ref().map(|gpu|gpu.session.session_stamp());
+        w.restart.startup.replace(w.gpu.borrow().as_ref().map(|gpu|gpu.session.session_stamp()));
         let result=gio::spawn_blocking(abandoned).await.map_err(|e|format!("Session reader stopped: {e:?}")).and_then(|r|r);
         match result {
             Ok((claims,notices))=>{
@@ -350,101 +359,101 @@ pub(crate) fn restore_stale(w:&Rc<Workspace>,app:&adw::Application,active:&Rc<Re
                         crate::open_workspace_ready(&app,&active,None,None,w.localization());
                         active.borrow().last().unwrap().clone()
                     };
-                    window.restart.restoring.set(true);
-                    if let Err(error)=restore_window(&window,claim,if index==0 {startup.clone()} else {None}).await {window.changed(Err(error));}
-                    window.restart.restoring.set(false);
+                    if let Err(error)=adopt_claim(&window,claim) {window.changed(Err(error));}
                 }
             }
             Err(error)=>w.changed(Err(error)),
         }
-        w.restart.restoring.set(false);
+        w.restart.claiming.set(false);
     });
 }
-async fn restore_window(w:&Rc<Workspace>,claim:ClaimedWindow,startup:Option<layer_ui::session_recovery::SessionStamp>)->Result<(),String> {
-    *w.restart.path.borrow_mut()=claim.path;
-    *w.restart.lease.lock().map_err(|e|e.to_string())?=Some(claim.lease);
+fn adopt_claim(w:&Rc<Workspace>,claim:ClaimedWindow)->Result<(),String> {
+    let owner=SessionRecovery::claim(claim.manifest.clone(),Default::default(),Some(w.documents.selected()))?;
+    let order=claim.manifest.drawings.iter().map(|drawing|drawing.key.clone()).collect();
     let abnormal=!claim.manifest.clean_exit;
-    let mut original=claim.manifest.clone();
-    original=original.recover_interrupted()?;
-    w.restart.last.replace(Some(original.clone()));
+    *w.restart.lease.lock().map_err(|e|e.to_string())?=Some(claim.lease);
+    *w.restart.path.borrow_mut()=claim.path;
+    w.restart.last.replace(Some(claim.manifest));w.restart.durable.set(true);
+    w.restart.change(w,|current|{*current=owner;Ok(())})?;
+    glib::spawn_future_local(restore_window(w.clone(),order,abnormal));
+    Ok(())
+}
+async fn restore_window(w:Rc<Workspace>,order:Vec<String>,abnormal:bool) {
+    if let Err(error)=w.restart.publish(false).await {w.changed(Err(error));}
     while w.gpu.borrow().is_none() {
-        if !w.window.is_visible() {return Err("Session window closed before restoration".into());}
+        if !w.window.is_visible() {return;}
         glib::timeout_future(Duration::from_millis(5)).await;
     }
-    let reserved=original.drawings.iter().map(|drawing|drawing.id).collect::<Vec<_>>();
-    w.documents.model.borrow_mut().reserve_identities(&reserved)?;
-    *w.restart.retained.borrow_mut()=original.drawings.clone();
-    let mut drawings=original.drawings.clone();
-    drawings.sort_by_key(|drawing|drawing.id!=original.active);
-    let mut restored_ids=Vec::new();
-    let mut identity=std::collections::BTreeMap::new();
-    let mut replace_initial=true;
-    let mut launch_stamp=startup;
-    let mut protected_placeholder=false;
-    for drawing in drawings {
-        if original.blocked.contains(&drawing.id) {continue;}
-        while w.gpu.borrow().is_none() || w.documents.changing.get() || w.documents.has_pending_open() || w.servicing.get() {
-            if !w.window.is_visible() || w.documents.closing_window.get() {return Err("Restoration cancelled; saved drawings were kept".into());}
-            glib::timeout_future(Duration::from_millis(10)).await;
+    if w.restart.startup.borrow().is_none() {w.restart.startup.replace(w.gpu.borrow().as_ref().map(|gpu|gpu.session.session_stamp()));}
+    while w.window.is_visible()&&!w.documents.closing_window.get() {
+        let tabs=Restart::tabs(&w);
+        let step=w.restart.owner.borrow().next(&tabs.iter().map(|drawing|drawing.key.as_str()).collect::<Vec<_>>());
+        match step {
+            RecoveryStep::Attempt(drawing)=>if let Err(error)=attempt(&w,&drawing.key,&order,abnormal).await {w.changed(Err(error));break;},
+            RecoveryStep::Choose(mut choices)=>{let (drawing,cause)=choices.remove(0);offer(&w,&drawing.key,cause).await;},
+            RecoveryStep::Busy=>glib::timeout_future(Duration::from_millis(5)).await,
+            RecoveryStep::Done=>break,
         }
-        if launch_stamp.is_none() {launch_stamp=w.gpu.borrow().as_ref().map(|gpu|gpu.session.session_stamp());}
-        let attempt=w.restart.begin_restore(drawing.id,false).await?;
-        let binding=w.restart.stores.adopt(drawing.id,&drawing.key)?;
-        let result=async {
-            let StoreResult::Restored {session,recovered_previous}=w.restart.stores.restore_bound(&binding,ProjectLimits::for_import())?.await? else {return Err("Unexpected drawing storage reply".into());};
-            let restored=*session.ok_or("Saved drawing has no complete checkpoint")?;
-            let (restored,observed)=gio::spawn_blocking(move || {let observed=observed_destination(&restored);(restored,observed)}).await.map_err(|error|format!("Destination reader stopped: {error:?}"))?;
-            Ok::<_,String>((restored,observed,recovered_previous))
-        }.await;
-        let (restored,observed,recovered_previous)=match result {Ok(result)=>result,Err(error)=>{
-            w.restart.update(|manifest|manifest.finish_restore(attempt,false)).await?;
-            w.changed(Err(error));continue;
-        }};
-        let recovered=abnormal||recovered_previous;
-        let recovery=Rc::new(Recovery {binding,stores:RefCell::new(Some(w.restart.stores.clone())),registered:Cell::new(true),..Default::default()});
-        recovery.recovered.set(recovered);
-        let pristine=w.gpu.borrow().as_ref().is_some_and(|gpu|launch_stamp.as_ref().is_some_and(|stamp|gpu.session.can_replace_startup_session(stamp)));
-        if replace_initial&&!pristine {protected_placeholder=true;}
-        let mut desired=if w.documents.model.borrow().order().contains(&drawing.id) && !(replace_initial&&pristine&&w.documents.len()==1) {
-            let used=original.drawings.iter().map(|drawing|drawing.id).chain(w.documents.model.borrow().order().iter().copied()).collect::<std::collections::BTreeSet<_>>();
-            (1..=layer_ui::MAX_SESSION_DRAWING_ID).find(|id|!used.contains(id)).ok_or("No drawing identity is available")?
-        } else {drawing.id};
-        let result=if replace_initial&&pristine&&w.documents.len()==1 {
-            match w.documents.open_restored(w,restored,recovery,observed,launch_stamp.clone().ok_or("Missing startup drawing stamp")?,desired).await {Ok(id)=>{desired=id;Ok(())},Err(error)=>Err(error)}
-        } else {w.documents.restore_inactive(w,restored,recovery,observed,desired).await};
-        if let Err(error)=result {
-            w.restart.update(|manifest|manifest.finish_restore(attempt,false)).await?;w.changed(Err(error));continue;
-        }
-        identity.insert(drawing.id,desired);
-        restored_ids.push(drawing.id);
-        w.restart.retained.borrow_mut().retain(|entry|entry.id!=drawing.id);
-        replace_initial=false;
-        w.restart.update(|manifest| {
-            let manifest=manifest.finish_restore(attempt,true)?;
-            if desired!=drawing.id {manifest.remap(&[(drawing.id,desired)])} else {Ok(manifest)}
-        }).await?;
     }
-    if !protected_placeholder&& let Some(&id)=identity.get(&original.active) {w.documents.activate(w,id).await?;}
-    let mut order=original.drawings.iter().filter(|drawing|restored_ids.contains(&drawing.id)).map(|drawing|identity[&drawing.id]).collect::<Vec<_>>();
-    for &id in w.documents.model.borrow().order() {if !order.contains(&id) {order.push(id);}}
+}
+
+struct Attempt {w:Rc<Workspace>}
+impl Attempt {
+    async fn end(self,result:Result<u64,String>)->Result<(),String> {
+        let Some(ticket)=self.w.restart.ticket.take() else {return Ok(())};
+        self.w.restart.change(&self.w,|owner|owner.end(&ticket,result))?;
+        if let Err(error)=self.w.restart.publish(false).await {self.w.changed(Err(error));}
+        Ok(())
+    }
+}
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        let Some(ticket)=self.w.restart.ticket.take() else {return};
+        let w=self.w.clone();
+        let cause=layer_ui::bootstrap_view(&w.localization()).editor_closed.to_string();
+        glib::spawn_future_local(async move {
+            if w.restart.change(&w,|owner|owner.end(&ticket,Err(cause))).is_ok() && let Err(error)=w.restart.publish(false).await {w.changed(Err(error));}
+        });
+    }
+}
+async fn attempt(w:&Rc<Workspace>,key:&str,order:&[String],abnormal:bool)->Result<(),String> {
+    let (ticket,_)=w.restart.change(w,|owner|owner.begin(key))?;
+    w.restart.ticket.replace(Some(ticket.clone()));
+    let attempt=Attempt {w:w.clone()};
+    match w.restart.publish(true).await {Ok(warning)=>if let Some(warning)=warning {w.changed(Err(warning));},Err(error)=>return attempt.end(Err(error)).await}
+    let armed=w.restart.ticket.borrow().is_some().then(||w.restart.owner.borrow_mut().arm(&ticket)).transpose()?;
+    let Some(drawing)=armed else {return Ok(())};
+    let result=restore_drawing(w,&drawing,order,abnormal).await;
+    attempt.end(result).await
+}
+async fn restore_drawing(w:&Rc<Workspace>,drawing:&SessionDrawing,order:&[String],abnormal:bool)->Result<u64,String> {
+    let live=w.documents.model.borrow().order().contains(&drawing.id);
+    let id=if live {w.documents.model.borrow().upcoming_id()} else {drawing.id};
+    w.documents.model.borrow_mut().reserve_identities(&[id])?;
+    let binding=w.restart.stores.adopt(id,&drawing.key)?;
+    let result=async {
+        let StoreResult::Restored {session,recovered_previous}=w.restart.stores.restore_bound(&binding,ProjectLimits::for_import())?.await? else {return Err("Unexpected drawing storage reply".into());};
+        let restored=*session.ok_or("Saved drawing has no complete checkpoint")?;
+        let (restored,observed)=gio::spawn_blocking(move || {let observed=observed_destination(&restored);(restored,observed)}).await.map_err(|error|format!("Destination reader stopped: {error:?}"))?;
+        let recovery=Rc::new(Recovery {binding:binding.clone(),stores:RefCell::new(Some(w.restart.stores.clone())),..Default::default()});
+        recovery.recovered.set(abnormal||recovered_previous);
+        let candidate=w.documents.prepare_restored(w,restored,&recovery,observed,id).await?;
+        let id=w.documents.adopt_restored(w,candidate,recovery,id,drawing.id).await?;
+        arrange(w,order);
+        Ok(id)
+    }.await;
+    if result.is_err() {w.restart.stores.release_binding(id);}
+    result
+}
+fn arrange(w:&Rc<Workspace>,claimed:&[String]) {
+    if w.documents.drag_active() {return;}
+    let tabs=Restart::tabs(w);
+    let (mut order,others):(Vec<_>,Vec<_>)=tabs.iter().partition(|drawing|claimed.contains(&drawing.key));
+    order.sort_by_key(|drawing|claimed.iter().position(|key|key==&drawing.key));
+    let order=order.into_iter().chain(others).map(|drawing|drawing.id).collect::<Vec<_>>();
+    let current=w.documents.model.borrow().order().to_vec();
     let selected=w.documents.selected();
-    w.documents.model.borrow_mut().restore_order(&order,selected)?;
-    let mut retained=w.restart.retained.borrow().clone();
-    let mut used=original.drawings.iter().map(|drawing|drawing.id).chain(order.iter().copied()).collect::<std::collections::BTreeSet<_>>();
-    let mut mapping=Vec::new();
-    for drawing in &mut retained {
-        if order.contains(&drawing.id) {
-            let id=(1..=layer_ui::MAX_SESSION_DRAWING_ID).find(|id|!used.contains(id)).ok_or("No drawing identity is available")?;
-            used.insert(id);mapping.push((drawing.id,id));drawing.id=id;
-        }
-    }
-    if !mapping.is_empty() {
-        w.restart.update(|manifest|manifest.remap(&mapping)).await?;w.restart.retained.replace(retained);
-    }
-    let reserved=w.restart.retained.borrow().iter().map(|drawing|drawing.id).collect::<Vec<_>>();
-    w.documents.model.borrow_mut().reserve_identities(&reserved)?;
-    w.documents.refresh(w);
-    failed_drawings(w).await
+    if current!=order && w.documents.model.borrow_mut().restore_order(&order,selected).is_ok() {w.documents.refresh(w);}
 }
 
 fn observed_destination(restored:&SessionRestore)->Option<layer_ui::DestinationFingerprint> {
@@ -453,49 +462,33 @@ fn observed_destination(restored:&SessionRestore)->Option<layer_ui::DestinationF
     layer_ui::DestinationFingerprint::observe_path(&path,restored.state.destination.as_ref())
 }
 
-async fn failed_drawings(w:&Rc<Workspace>)->Result<(),String> {
-    let drawings=w.restart.retained.borrow().clone();
-    for drawing in drawings {
-        if !w.window.is_visible()||w.documents.closing_window.get() {break;}
-        let copy=layer_ui::bootstrap_view(&w.localization()).recovery;
-        let dialog=adw::AlertDialog::builder().heading(copy.title.as_ref()).body(copy.explanation.as_ref()).build();
-        dialog.add_responses(&[("later",copy.later.as_ref()),("discard",copy.discard.as_ref()),("retry",copy.retry.as_ref())]);
-        w.on_localization(glib::clone!(#[weak] dialog,#[upgrade_or] false,move |localization| {
-            let copy=layer_ui::bootstrap_view(localization).recovery;
-            dialog.set_heading(Some(&copy.title));dialog.set_body(&copy.explanation);
-            dialog.set_response_label("later",&copy.later);dialog.set_response_label("discard",&copy.discard);dialog.set_response_label("retry",&copy.retry);true
-        }));
-        dialog.set_close_response("later");dialog.set_default_response(Some("later"));
-        dialog.set_response_appearance("discard",adw::ResponseAppearance::Destructive);
-        let response=crate::alert::choose_intent(dialog,&w.window,copy.dialog,Some("retry"),&["discard"]).await;
-        if response=="discard" {
-            w.restart.stores.prepare_retirement(&drawing.key)?.await?;
-            if let Some(warning)=w.restart.update_checked(|manifest|manifest.remove(drawing.id),true).await? {w.changed(Err(warning));}
-            w.restart.retained.borrow_mut().retain(|entry|entry.id!=drawing.id);
-            let result=async {w.restart.stores.retire_copy(&drawing.key)?.await}.await;
-            let _=gio::spawn_blocking(collect_stores).await;
-            if let Err(error)=result {w.changed(Err(error));}
-        } else if response=="retry" {
-            let attempt=w.restart.begin_restore(drawing.id,true).await?;
-            let binding=w.restart.stores.adopt(drawing.id,&drawing.key)?;
-            let result=async {
-                let StoreResult::Restored {session,..}=w.restart.stores.restore_bound(&binding,ProjectLimits::for_import())?.await? else {return Err("Unexpected drawing storage reply".into());};
-                let restored=*session.ok_or("No complete drawing checkpoint")?;
-                gio::spawn_blocking(move || {let observed=observed_destination(&restored);(restored,observed)}).await.map_err(|error|format!("Destination reader stopped: {error:?}"))
-            }.await;
-            let result=match result {
-                Ok((restore,observed))=>{
-                    let recovery=Rc::new(Recovery {binding,stores:RefCell::new(Some(w.restart.stores.clone())),registered:Cell::new(true),..Default::default()});
-                    recovery.recovered.set(true);
-                    w.documents.restore_inactive(w,restore,recovery,observed,drawing.id).await
-                },
-                Err(error)=>Err(error),
-            };
-            w.restart.update(|manifest|manifest.finish_restore(attempt,result.is_ok())).await?;
-            if result.is_ok() {w.restart.retained.borrow_mut().retain(|entry|entry.id!=drawing.id);} else if let Err(error)=result {w.changed(Err(error));}
-        }
+async fn offer(w:&Rc<Workspace>,key:&str,cause:RestoreCause) {
+    let cause=match cause {RestoreCause::Failed(cause)=>Some(cause),RestoreCause::Interrupted {previous}=>previous};
+    let cause=cause.map(|cause|format!("\n\n{cause}")).unwrap_or_default();
+    let copy=layer_ui::bootstrap_view(&w.localization()).recovery;
+    let dialog=adw::AlertDialog::builder().heading(copy.title.as_ref()).body(format!("{}{cause}",copy.explanation)).build();
+    dialog.add_responses(&[("later",copy.later.as_ref()),("discard",copy.discard.as_ref()),("retry",copy.retry.as_ref())]);
+    w.on_localization(glib::clone!(#[weak] dialog,#[upgrade_or] false,move |localization| {
+        let copy=layer_ui::bootstrap_view(localization).recovery;
+        dialog.set_heading(Some(&copy.title));dialog.set_body(&format!("{}{cause}",copy.explanation));
+        dialog.set_response_label("later",&copy.later);dialog.set_response_label("discard",&copy.discard);dialog.set_response_label("retry",&copy.retry);true
+    }));
+    dialog.set_close_response("later");dialog.set_default_response(Some("later"));
+    dialog.set_response_appearance("discard",adw::ResponseAppearance::Destructive);
+    let response=crate::alert::choose_intent(dialog,&w.window,copy.dialog,Some("retry"),&["discard"]).await;
+    let choice=match response.as_str() {"discard"=>RestoreChoice::Discard,"retry"=>RestoreChoice::Retry,_=>RestoreChoice::Later};
+    if let Err(error)=choose(w,key,choice).await {
+        let _=w.restart.change(w,|owner|owner.choose(key,RestoreChoice::Later));
+        w.changed(Err(error));
     }
-    Ok(())
+}
+async fn choose(w:&Rc<Workspace>,key:&str,choice:RestoreChoice)->Result<(),String> {
+    if choice==RestoreChoice::Discard {w.restart.stores.prepare_retirement(key)?.await?;}
+    if w.restart.change(w,|owner|owner.choose(key,choice))?.is_none() {return Ok(());}
+    if let Some(warning)=w.restart.publish(true).await? {w.changed(Err(warning));}
+    let result=async {w.restart.stores.retire_copy(key)?.await}.await;
+    let _=gio::spawn_blocking(collect_stores).await;
+    result.map(|_|())
 }
 
 #[cfg(test)]

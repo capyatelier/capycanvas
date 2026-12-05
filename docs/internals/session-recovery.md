@@ -13,12 +13,13 @@ changes the saved checkpoint; it does not remove the drawing from the session.
 Drawings restored after an interrupted session or from a previous checkpoint have
 “(recovered)” in their tabs until a successful manual save, including clean drawings.
 Orderly restarts preserve ordinary titles.
-Unreadable drawings remain stored and require an explicit retry or discard.
-Other drawings can reopen and continue checkpointing. If none can reopen, the
-new drawing uses a different session identity; its checkpoints and explicit close
-preserve the failed copies. Recovery never substitutes an empty drawing for a
-failed restore. Retrying a failed drawing appends it without replacing work begun
-since launch.
+A drawing that fails to open stays stored and in the session. That start offers
+it once with its cause (Retry, Discard or Later), and the next start tries it
+again on its own. A drawing whose restore was still running when the app stopped
+is not tried again on its own; it is offered until the painter retries or
+discards it. Other drawings reopen and continue checkpointing. Recovery never
+substitutes an empty drawing for a failed restore, and a restored drawing
+replaces the startup drawing only while that drawing is untouched.
 
 A drawing list that can't be parsed or validated is set aside by the window that
 claims it, once: native hosts rename it to `preserved-<id>` beside it and the web
@@ -314,17 +315,24 @@ Browser unload cannot guarantee an asynchronous flush; pending work keeps the
 browser's leave warning enabled. On the web, so does a changed drawing never saved to a
 file while the browser has not agreed to keep the site's storage.
 
-Before decoding a drawing, publish its unfinished restore marker. Each attempt
-carries its publication generation, so a late completion cannot finish a later
-retry of the same drawing. Clear the marker only after the live owner adopts it.
-A crash quarantines all unfinished attempts;
-explicit retry clears that drawing's blocked state. Failures keep the stored data.
-Browser retries recheck renderer readiness after closing the recovery dialog.
-The previous attempt's diagnostic stays visible in that dialog; a stopped GPU's
-own notice remains reachable while recovery waits for renderer replacement.
-Startup adoption verifies the original blank session stamp. If the user has already
-opened or edited a drawing, restored drawings append without replacing that work.
-Inactive drawings are parked and admission checks apply before publication.
+[`SessionRecovery`](../../crates/layer-ui/src/session_recovery.rs) derives every
+manifest during restore; hosts publish its snapshots and do the reading,
+preparation, adoption and dialogs. One attempt runs at a time. `begin` returns a
+ticket and a manifest with the drawing's restore marker; the host reads only after
+that publication replaced the file (`arm`), and ends the ticket on every path. The
+marker carries its publication generation, so a late completion cannot end a
+later retry of the same drawing. A start that finds unfinished markers
+quarantines those drawings. Caught failures are kept in memory only, so they never
+block a later start. Failures keep the stored data.
+
+Checkpoints never wait for restore and never remove a drawing that isn't open:
+rows leave only through close, Discard or a web origin transfer. A saved drawing
+never takes the identity of another open tab. Adoption replaces the startup
+drawing only while its original blank stamp still holds; otherwise the restored
+drawing opens parked beside it, and admission checks apply before publication.
+The recovery dialog shows each drawing's cause, including a diagnostic saved by
+the previous start; a stopped GPU's own notice remains reachable while recovery
+waits for renderer replacement.
 
 Explicit close prepares fallible owner changes before durable membership removal.
 While a close is prepared, the closing drawing refuses edits and ignores late

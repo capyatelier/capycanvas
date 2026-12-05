@@ -1,6 +1,6 @@
 use super::*;
 use layer_core::package::session_store::{NativeStoreOpener, OwnerLock, SessionStore, collect_unreferenced_stores, import_session_directories, packed_sessions};
-use layer_ui::{Localizer, UiLanguage, document_recovery_unavailable, session_recovery::{ClaimedManifest, SessionDrawing, SessionManifest}};
+use layer_ui::{Localizer, UiLanguage, document_recovery_unavailable, session_recovery::{ClaimedManifest, RecoveryStep, RestoreChoice, SessionDrawing, SessionManifest, SessionRecovery}};
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
 #[derive(Clone, Copy, Debug)]
@@ -99,9 +99,6 @@ fn seed(root: &Path, layout: Layout, saved: Saved) -> Option<&'static [u8]> {
     }
     None
 }
-fn blocked(manifest: &SessionManifest, blocked: bool) -> Vec<SessionDrawing> {
-    manifest.drawings.iter().filter(|drawing| manifest.blocked.contains(&drawing.id) == blocked).cloned().collect()
-}
 fn reply(reply: Result<StoreReply, String>) -> Result<StoreResult, String> { reply?.try_take().ok_or("Drawing storage reply is pending")? }
 fn start(root: &Path, layout: Layout) -> Start {
     let mut start = Start::default();
@@ -116,24 +113,31 @@ fn start(root: &Path, layout: Layout) -> Start {
             Err(error) => { start.errors.push(error); continue; }
         };
         let stores = SessionStores::with_opener(directory.clone(), Arc::new(NativeStoreOpener), Arc::new(|work: StoreWork| work.run()), Arc::new(|| {}), native_now_ms, CompactionActivity::default());
-        let mut manifest = saved.recover_interrupted().unwrap();
-        manifest.publish(&path).unwrap();
-        for drawing in blocked(&manifest, false) {
-            manifest = manifest.begin_restore(drawing.id).unwrap(); manifest.publish(&path).unwrap();
-            let attempt = *manifest.restoring.iter().find(|attempt| attempt.id == drawing.id).unwrap();
-            let restored = stores.adopt(drawing.id, &drawing.key).and_then(|_| reply(stores.restore(drawing.id, ProjectLimits::for_import())));
-            manifest = manifest.finish_restore(attempt, matches!(restored, Ok(StoreResult::Restored { session: Some(_), .. }))).unwrap(); manifest.publish(&path).unwrap();
+        let mut recovery = SessionRecovery::claim(saved, BTreeMap::new(), None).unwrap();
+        recovery.manifest().publish(&path).unwrap();
+        let mut live = Vec::new();
+        loop {
+            match recovery.next(&live.iter().map(|drawing: &SessionDrawing| drawing.key.as_str()).collect::<Vec<_>>()) {
+                RecoveryStep::Attempt(drawing) => {
+                    let (ticket, begun) = recovery.begin(&drawing.key).unwrap(); begun.publish(&path).unwrap(); recovery.arm(&ticket).unwrap();
+                    let restored = stores.adopt(drawing.id, &drawing.key).and_then(|_| reply(stores.restore(drawing.id, ProjectLimits::for_import())));
+                    let result = match restored { Ok(StoreResult::Restored { session: Some(_), .. }) => { live.push(drawing.clone()); Ok(drawing.id) }, Ok(_) => Err("No complete session copy".to_owned()), Err(error) => Err(error) };
+                    recovery.end(&ticket, result).unwrap().publish(&path).unwrap();
+                }
+                RecoveryStep::Choose(choices) => for (drawing, _) in choices {
+                    start.prompts.push(drawing.key.clone());
+                    let discarded = reply(stores.prepare_retirement(&drawing.key)).and_then(|_| {
+                        recovery.choose(&drawing.key, RestoreChoice::Discard)?.ok_or("Discard did not change the session")?.publish(&path)?;
+                        reply(stores.retire_copy(&drawing.key))
+                    });
+                    if let Err(error) = discarded { start.errors.push(error); recovery.choose(&drawing.key, RestoreChoice::Later).unwrap(); }
+                },
+                RecoveryStep::Busy | RecoveryStep::Done => break,
+            }
         }
-        for drawing in blocked(&manifest, true) {
-            start.prompts.push(drawing.key.clone());
-            let discarded = reply(stores.prepare_retirement(&drawing.key)).and_then(|_| {
-                manifest = manifest.remove(drawing.id)?; manifest.publish(&path)?;
-                reply(stores.retire_copy(&drawing.key))
-            });
-            if let Err(error) = discarded { start.errors.push(error); }
-        }
+        let active = recovery.manifest().active;
         for _ in 0..2 {
-            manifest = manifest.reconcile(manifest.drawings.clone(), manifest.active, false).unwrap(); manifest.publish(&path).unwrap();
+            let manifest = recovery.checkpoint(live.clone(), active, false).unwrap(); manifest.publish(&path).unwrap();
             let lists = match layout {
                 Layout::Flat => layout.windows(&packed).into_iter().map(|(path, ..)| SessionManifest::read(&path).ok().flatten()).collect(),
                 Layout::Window => Some(vec![manifest.clone()]),

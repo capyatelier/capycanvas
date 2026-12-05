@@ -1114,7 +1114,7 @@ fn native_own_brushes_restart() {
     drop(w);
     pump(100);
     crate::open_workspace(&app, &windows, None);
-    until(|| windows.borrow().first().is_some_and(|w| !w.restart.is_restoring() && !w.documents.changing.get()), "the session restores");
+    until(|| windows.borrow().first().is_some_and(|w| !w.restart.is_restoring(w) && !w.documents.changing.get()), "the session restores");
     let w = windows.borrow()[0].clone();
     ready(&w);
     assert_eq!(state(&w).brush.preset, copy, "the own brush stays selected after a restart");

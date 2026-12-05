@@ -675,8 +675,8 @@ struct DocumentView::Impl : std::enable_shared_from_this<Impl> {
         auto lifetime=shared_from_this();showing=true;changed();hstring action=L"later";
         try{
             dialog=ContentDialog();dialog.XamlRoot(window.Content().XamlRoot());dialogSurface(data,dialog);dialogLayout(data,dialog);
-            auto text=label(data,L"");text.MaxWidth(420);text.TextWrapping(TextWrapping::Wrap);dialog.Content(text);
-            presentationChanged=[this,text]{dialog.Title(box_value(recovery(L"title")));dialog.PrimaryButtonText(recovery(L"retry"));dialog.SecondaryButtonText(recovery(L"discard"));dialog.CloseButtonText(recovery(L"later"));text.Text(recovery(L"explanation"));};
+            auto text=label(data,L"");text.MaxWidth(420);text.TextWrapping(TextWrapping::Wrap);dialog.Content(text);auto cause=str(object(model,L"windows_recovery"),L"cause");
+            presentationChanged=[this,text,cause]{dialog.Title(box_value(recovery(L"title")));dialog.PrimaryButtonText(recovery(L"retry"));dialog.SecondaryButtonText(recovery(L"discard"));dialog.CloseButtonText(recovery(L"later"));text.Text(cause.empty()?recovery(L"explanation"):recovery(L"explanation")+L"\n\n"+cause);};
             presentationChanged();dialog.DefaultButton(ContentDialogButton::Close);
             auto result=co_await dialog.ShowAsync();
             if(result==ContentDialogResult::Primary)action=L"restore_drawing";else if(result==ContentDialogResult::Secondary)action=L"discard";

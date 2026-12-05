@@ -271,7 +271,7 @@ class AndroidDrawingTabsUiTest {
         assertTrue(runBlocking {kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {host.recovery.flush()}})
         SystemClock.sleep(500)
         val storeDirectories = device.recovery.walkTopDown().filter {it.name == "session.json"}.flatMap {index ->
-            JSONObject(Native.sessionManifestRead(index.absolutePath)).array("drawings").objects().map {File(index.parentFile,it.getString("key"))}.asSequence()
+            JSONObject(index.readText()).array("drawings").objects().map {File(index.parentFile,it.getString("key"))}.asSequence()
         }.toList()
         assertTrue(storeDirectories.isNotEmpty())
         try {
@@ -306,7 +306,7 @@ class AndroidDrawingTabsUiTest {
         ready()
         assertEquals(listOf(blank,intact,changed,missing),ids())
         assertEquals(listOf(false,false,true,true),tabs().array("tabs").objects().map {it.getBoolean("modified")})
-        assertNull(ui {host.recovery.candidate});assertNull(point(tag("recover-drawing")))
+        assertNull(ui {host.recovery.choice});assertNull(point(tag("recover-drawing")))
         closeTab(intact);closed(intact,3)
         assertNull(point(tag("document-close-discard")))
         assertTrue(intactBytes.contentEquals(intactFile.readBytes()))
@@ -359,7 +359,7 @@ class AndroidDrawingTabsUiTest {
         assertEquals(listOf(first,second,third),expected);assertEquals(expected,ids())
         assertEquals(third,tabs().getLong("selected"))
         assertEquals(listOf(true,true,false),tabs().array("tabs").objects().map {it.getBoolean("modified")})
-        assertNull(ui {host.recovery.candidate})
+        assertNull(ui {host.recovery.choice})
         assertNull(point(tag("document-close-discard")));assertNull(point(tag("recover-drawing")))
     }
 }

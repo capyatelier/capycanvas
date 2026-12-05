@@ -1,7 +1,7 @@
 use super::*;
 use layer_core::{PortableId,ProjectLimits,package::{ImmutableBacking,session_store::{ImportFailure,MetadataStore}},tile_io::{ReadCache,RangeReader,ReadCompletion}};
 use layer_host::session_stores::{SessionStores,StoreResult};
-use layer_ui::session_recovery::{SessionManifest,import::{ImportLedger,ImportRecord,SourceVersion,merge_window,block_copy}};
+use layer_ui::session_recovery::{SessionManifest,import::{ImportLedger,ImportRecord,SourceVersion,merge_window}};
 use std::{collections::BTreeMap,sync::Arc};
 use wasm_bindgen_futures::spawn_local;
 
@@ -136,10 +136,7 @@ async fn import_drawing(stores:&SessionStores,index:&MetadataStore,ledger:&mut I
             let id=staged.drawings.iter().find(|drawing|drawing.key==record.drawing).ok_or("Missing imported drawing")?.id;
             staged.remove(id)?.publish_index(&window).await?;set_aside(index,ledger,key,detail).await
         },
-        Err(error)=>{
-            let failed=block_copy(&staged,&record.drawing)?;failed.publish_index(&window).await?;
-            Err(error.message())
-        },
+        Err(error)=>Err(error.message()),
     }
 }
 async fn import_sources(stores:&SessionStores,only:Option<&str>)->Result<Vec<String>,String> {

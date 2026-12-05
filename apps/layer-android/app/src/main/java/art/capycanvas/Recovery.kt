@@ -6,111 +6,142 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.UUID
+import org.json.JSONArray
 import org.json.JSONObject
+
+internal class RecoveryChoice(val key: String, val cause: String)
 
 internal class RecoveryController(private val host: CanvasHost) {
     private val directory get() = File(host.storage.sessions, "packed")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val storage = Mutex()
-    private val publication = Mutex()
     private class Owner(val key: String)
     private val owners = mutableMapOf<Long, Owner>()
     private var held: SessionOwners.Held? = null
-    private val retained = mutableListOf<SessionOwners.Held>()
-    private val stores = mutableMapOf<String, Long>()
-    private var manifest = ""
-    private var publicationPending = false
+    private var stores = 0L
+    var handle = 0L; private set
+    private var order = emptyList<String>()
     private class PublicationFailure(val published: Boolean, message: String): IllegalStateException(message)
     private var polling: Job? = null
     private var checkpoint: Job? = null
+    private var restoring: Job? = null
     private var started = false
     private var closed = false
     private var backgrounded = false
-    private var restoring = false
-    private var startupStamp = "null"
-    var candidate by mutableStateOf<File?>(null); private set
+    private val open = java.util.concurrent.atomic.AtomicLong()
+    var choice by mutableStateOf<RecoveryChoice?>(null); private set
     var working by mutableStateOf(false); private set
     var ready by mutableStateOf(false); private set
     private suspend fun reportFailure(error: Exception, recovery: Boolean = false) {
-        host.reportActionError(host.withNative {Native.sessionFailure(it,error.message.orEmpty(),recovery)})
+        if(!closed)host.reportActionError(host.withNative {Native.sessionFailure(it,error.message.orEmpty(),recovery)})
     }
     private fun claim(path: File) = SessionOwners.claim(path)
-    private fun keys(manifest: String) = org.json.JSONArray(JSONObject(manifest).array("drawings").objects().map {it.getString("key")}).toString()
-    private suspend fun writeManifest(event: JSONObject) = publication.withLock {
-        val next = Native.sessionManifestUpdate(manifest, event.toString())
-        if(next == manifest&&!publicationPending)return@withLock
-        val result = withContext(Dispatchers.IO) {JSONObject(Native.sessionManifestWrite(File(checkNotNull(held).path,"session.json").absolutePath,next))}
-        if(result.getBoolean("published"))manifest = next
-        publicationPending = !result.isNull("error")
-        if(publicationPending)throw PublicationFailure(result.getBoolean("published"),result.getString("error"))
-        manifest = next
-        if(event.getString("type") == "reconcile")withContext(Dispatchers.IO) {Native.sessionCollect(checkNotNull(held).path.absolutePath,keys(manifest))}
+    private fun published(result: String) {
+        val publication = JSONObject(result)
+        if(!publication.isNull("error"))throw PublicationFailure(publication.getBoolean("published"),publication.getString("error"))
     }
-    suspend fun storeCoordinator(root:File? = null):Long = withContext(NonCancellable+Dispatchers.Main.immediate) {
-        val path=(root ?: checkNotNull(held).path).absolutePath
-        val stores=stores[path] ?: Native.sessionStoresOpen(path).also {stores[path]=it}
-        if(path == held?.path?.absolutePath)host.withNative {Native.sessionWatchPressure(it,stores)}
+    private suspend fun publish(update: () -> String) = published(withContext(Dispatchers.IO) {update()})
+    suspend fun storeCoordinator():Long = withContext(NonCancellable+Dispatchers.Main.immediate) {
+        if(stores == 0L)stores = Native.sessionStoresOpen(checkNotNull(held).path.absolutePath)
+        host.withNative {Native.sessionWatchPressure(it,stores)}
         stores
     }
-    private suspend fun bind(id:Long,key:String? = null):String = Native.sessionBind(storeCoordinator(),id,key)
+    private suspend fun bind(id:Long):String = Native.sessionBind(storeCoordinator(),id)
     fun start() {
         if (started || closed) return
         started = true
-        scope.launch {
+        restoring = scope.launch {
             try {
-                restoring = true
-                startupStamp = host.withNative {Native.sessionStamp(it,host.drawingTabs.selected)}
+                val (placeholder, stamp) = host.withNative {h ->
+                    val id = JSONObject(Native.documentTabs(h,obj("op" to "view").toString())).getLong("selected")
+                    id to Native.sessionStamp(h,id)
+                }
                 val setAside = mutableListOf<String>()
-                val abandoned = withContext(NonCancellable) {withContext(Dispatchers.IO) {
+                handle = withContext(NonCancellable+Dispatchers.IO) {
                     Native.sessionImport(host.storage.sessions.absolutePath)
                     var selected: SessionOwners.Held? = null
                     for(path in directory.listFiles().orEmpty().filter {it.isDirectory&&File(it,"session.json").isFile}
                         .sortedByDescending {File(it,"session.json").lastModified()}) {
                         val owner = claim(path) ?: continue
-                        val claimed = runCatching {JSONObject(Native.sessionManifestClaim(File(path,"session.json").absolutePath))}.getOrNull()
-                        if(claimed?.has("set_aside") == true) {setAside.add(claimed.getString("set_aside"));owner.close();continue}
-                        val saved = claimed?.optJSONObject("manifest")?.toString()
-                        val empty = saved != null&&JSONObject(saved).array("drawings").length() == 0
-                        if(empty)try {Native.sessionCollect(path.absolutePath,keys(checkNotNull(saved)))}finally {owner.close()}
-                        else if(selected == null)selected = owner else owner.close()
+                        val claimed = try {JSONObject(Native.sessionManifestClaim(File(path,"session.json").absolutePath))}
+                            catch(e: Exception) {setAside.add(e.message.orEmpty());owner.close();continue}
+                        if(claimed.has("set_aside")) {setAside.add(claimed.getString("set_aside"));owner.close();continue}
+                        val saved = claimed.optJSONObject("manifest")
+                        val keys = saved?.array("drawings")?.objects()?.map {it.getString("key")}.orEmpty()
+                        if(saved != null&&keys.isEmpty())try {Native.sessionCollect(path.absolutePath,"[]")}finally {owner.close()}
+                        else if(selected == null) {selected = owner;order = keys} else owner.close()
                     }
-                    selected
-                }.also {held=it}}
+                    fun recover(source: SessionOwners.Held) = Native.sessionRecoveryClaim(File(source.path,"session.json").absolutePath,placeholder,stamp).also {held = source}
+                    selected?.let {source -> try {recover(source)} catch(e: Exception) {setAside.add(e.message.orEmpty());source.close();order = emptyList();null}}
+                        ?: recover(checkNotNull(claim(File(directory,UUID.randomUUID().toString()))))
+                }
+                host.withNative {Native.sessionRecoveryLive(it,handle)}
                 for(detail in setAside)reportFailure(IllegalStateException(detail),true)
-                if(abandoned == null)withContext(NonCancellable) {
-                    held = withContext(Dispatchers.IO) {checkNotNull(claim(File(directory,UUID.randomUUID().toString())))}
-                }
-                if (abandoned != null) {
-                    try {
-                        manifest = withContext(Dispatchers.IO) { Native.sessionManifestRead(File(abandoned.path, "session.json").absolutePath) }
-                        restoreAll()
-                    } catch(e:CancellationException) { throw e }
-                    catch(e:Exception) { preserveFailed(abandoned);reportFailure(e,true) }
-                }
-                restoring = false
-                capture()?.join()
-                ready = true
+                try {publish {Native.sessionRecoveryStage(handle,"[]",0)}} catch(e: PublicationFailure) {reportFailure(e)}
+                capture()
                 if(!closed)polling = scope.launch {while (!closed) { delay(Native.sessionCheckpointInterval()); capture(false)?.join() }}
+                restore()
+                arrange()
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { restoring = false; ready = true; reportFailure(e) }
-            finally {restoring=false}
+            catch (e: Exception) { reportFailure(e) }
+            finally { ready = true }
         }
     }
-    private suspend fun preserveFailed(source: SessionOwners.Held) {
-        candidate = source.path
-        if(source !in retained)retained.add(source)
-        held = withContext(Dispatchers.IO) { checkNotNull(claim(File(directory, UUID.randomUUID().toString()))) }
-        manifest = ""; owners.clear()
+    private suspend fun restore() = try {
+        while(!closed) {
+            val step = JSONObject(Native.sessionRecoveryNext(handle,JSONArray(owners.values.map {it.key}).toString()))
+            if(step.getString("type") != "attempt") {
+                choice = step.array("choices").objects().firstOrNull()?.let {RecoveryChoice(it.getString("key"),if(it.isNull("cause")) "" else it.getString("cause"))}
+                break
+            }
+            attempt(step.getString("key"))
+        }
+    } catch(e: CancellationException) {throw e}
+    catch(e: Exception) {reportFailure(e,true)}
+    private suspend fun end(ticket: Long, live: Long, cause: String?) {
+        if(ticket == 0L||!open.compareAndSet(ticket,0L))return
+        try {published(withContext(NonCancellable+Dispatchers.IO) {Native.sessionRecoveryEnd(handle,ticket,live,cause)})}
+        catch(e: Exception) {reportFailure(e,true)}
+    }
+    private suspend fun attempt(key: String) {
+        val ticket = withContext(NonCancellable+Dispatchers.IO) {Native.sessionRecoveryBegin(handle,key).also(open::set)}
+        if(ticket == 0L)return
+        var task = 0L
+        var adopted: JSONObject? = null
+        var cause: String? = ""
+        try {
+            task = withContext(NonCancellable) {host.withNative {Native.sessionRestoreTask(it)}}
+            val backing = storeCoordinator()
+            withContext(Dispatchers.IO) {
+                val location = Native.sessionRead(task,backing,handle,key)
+                val observed = host.documents.observeDestination(location.takeUnless {it == "null"}?.let {JSONObject(it).getString("uri")},task)
+                Native.sessionPrepare(task,observed)
+            }
+            adopted = JSONObject(withContext(NonCancellable) {host.withNative {Native.sessionAdopt(it,task,handle,ticket)}})
+            owners[adopted.getLong("id")] = Owner(key)
+            cause = null
+        } catch(e: Exception) {
+            cause = e.message.orEmpty()
+            if(e is CancellationException)throw e
+        } finally {
+            withContext(NonCancellable) {
+                try {end(ticket,adopted?.getLong("id") ?: 0L,cause)}
+                finally {withContext(Dispatchers.IO) {Native.sessionFree(task)}}
+            }
+        }
+        adopted?.let {host.drawingTabs.restored(it.getBoolean("replaced"))}
+    }
+    private suspend fun arrange() {
+        val ids = order.mapNotNull {key -> owners.entries.firstOrNull {it.value.key == key}?.key}
+        if(ids.isNotEmpty())host.drawingTabs.query(obj("op" to "restore_order","ids" to JSONArray(ids)))
     }
     private suspend fun save(cleanExit: Boolean,force:Boolean = true): Boolean = storage.withLock {
-        val view = JSONObject(host.drawingTabs.query(obj("op" to "view")))
-        val drawings = org.json.JSONArray(view.array("tabs").objects().map {
-            val id = it.getLong("id")
-            obj("id" to id, "key" to bind(id).also {key ->owners.getOrPut(id) {Owner(key)}})
-        })
-        writeManifest(obj("type" to "stage", "drawings" to drawings, "active" to view.getLong("selected")))
-        for (tab in view.array("tabs").objects()) {
-            val id = tab.getLong("id")
+        val view = JSONObject(host.withNative {Native.sessionRecoveryLive(it,handle)})
+        val live = view.array("tabs").values().map {(it as Number).toLong()}.map {id -> id to bind(id)}
+        live.forEach {(id,key) -> owners.getOrPut(id) {Owner(key)}}
+        val drawings = JSONArray(live.map {(id,key) -> obj("id" to id,"key" to key)}).toString()
+        publish {Native.sessionRecoveryStage(handle,drawings,view.getLong("selected"))}
+        for ((id,_) in live) {
             val stamp = host.withNative { Native.sessionStamp(it, id) }
             if(!Native.sessionCheckpointNeeded(storeCoordinator(),id,stamp,force))continue
             val task = host.withNative { Native.sessionCapture(it, id) }
@@ -118,15 +149,12 @@ internal class RecoveryController(private val host: CanvasHost) {
             try { val backing = storeCoordinator(); withContext(Dispatchers.IO) { Native.sessionCommit(task, backing,id) } }
             finally { withContext(NonCancellable + Dispatchers.IO) { Native.sessionFree(task) } }
         }
-        val members = JSONObject(manifest).array("drawings")
-        val complete = members.length() == drawings.length()
-        writeManifest(obj("type" to "reconcile", "drawings" to if(complete)drawings else members,
-            "active" to view.getLong("selected"), "clean_exit" to cleanExit))
+        publish {Native.sessionRecoveryCheckpoint(handle,drawings,view.getLong("selected"),cleanExit)}
         true
     }
     fun capture(force:Boolean = true): Job? {
         checkpoint?.takeIf { it.isActive }?.let { return it }
-        if (!started || closed || backgrounded || restoring || held == null || host.drawingTabs.switching) return null
+        if (!started || closed || backgrounded || handle == 0L || host.drawingTabs.switching) return null
         return scope.launch {
             try { save(false,force) }
             catch (e: CancellationException) { throw e }
@@ -143,8 +171,8 @@ internal class RecoveryController(private val host: CanvasHost) {
     private suspend fun protect(cleanExit: Boolean): Boolean {
         if (!started || closed) return false
         return try {
-            while (restoring&&!closed) delay(20)
-            if(closed)return false
+            while (handle == 0L&&!ready&&!closed) delay(20)
+            if(closed||handle == 0L)return false
             checkpoint?.join()
             withTimeout(30_000) { while(!save(cleanExit)) { host.documentChanged(); delay(16) } }
             true
@@ -152,8 +180,9 @@ internal class RecoveryController(private val host: CanvasHost) {
         catch (e: Exception) {reportFailure(e);false}
     }
     suspend fun remove(id: Long): Unit = storage.withLock {
-        if(owners.containsKey(id))withContext(Dispatchers.IO) {Native.sessionStorePrepareRetirement(storeCoordinator(),id)}
-        try {writeManifest(obj("type" to "remove", "id" to id))}
+        val key = owners[id]?.key ?: return@withLock
+        withContext(Dispatchers.IO) {Native.sessionStorePrepareRetirement(storeCoordinator(),id)}
+        try {publish {Native.sessionRecoveryClose(handle,key)}}
         catch(e:PublicationFailure) {
             if(!e.published)throw e
             reportFailure(e)
@@ -165,184 +194,41 @@ internal class RecoveryController(private val host: CanvasHost) {
         catch(e:Exception) {reportFailure(e)}
         Unit
     }
-    private suspend fun restoreAll(retry: Boolean = false): Boolean {
-        val source = checkNotNull(held)
-        if(retry) {
-            val mapping = JSONObject(manifest).array("drawings").objects().mapNotNull {row ->
-                owners.entries.firstOrNull {it.value.key == row.getString("key")}
-                    ?.takeIf {it.key != row.getLong("id")}
-                    ?.let {org.json.JSONArray(listOf(row.getLong("id"),it.key))}
-            }
-            if(mapping.isNotEmpty())writeManifest(obj("type" to "remap","mapping" to org.json.JSONArray(mapping)))
-        }
-        val original = JSONObject(manifest)
-        val allRows = original.array("drawings").objects()
-        val liveSource = retry && owners.values.any {owner -> allRows.any {it.getString("key") == owner.key}}
-        val retryIds = original.array("blocked").values().map {it.toString().toLong()}
-        val rows = if(liveSource)allRows.filter {it.getLong("id") in retryIds} else allRows
-        val active = original.getLong("active")
-        var adopted = liveSource
-        var appended = false
-        val ids = mutableMapOf<Long,Long>()
-        val pendingPoll = scope.launch {
-            while(!closed) { delay(Native.sessionCheckpointInterval()); capture(false)?.join() }
-        }
+    fun choose(key: String, decision: String) {
+        if(working||closed||restoring?.isActive == true)return
         working = true
-        try {
-            writeManifest(obj("type" to "interrupted"))
-            val blocked = JSONObject(manifest).array("blocked").values().map { it.toString().toLong() }
-            for(row in rows.sortedBy {if(it.getLong("id") == active)0 else 1}) {
-                val id = row.getLong("id")
-                if(id in blocked && !retry) {candidate = source.path;continue}
-                var task = 0L;var transition = false;var attempt: JSONObject? = null
-                try {
-                    writeManifest(obj("type" to if(id in blocked) "retry_restore" else "begin_restore","id" to id))
-                    attempt = JSONObject(manifest).array("restoring").objects().first {it.getLong("id") == id}.copy()
-                    if(!adopted)host.drawingTabs.waitReady(settle={closed})
-                    task = withContext(NonCancellable) {host.withNative {Native.sessionRestoreTask(it,if(retry)"null" else startupStamp)}}
-                    val backing = storeCoordinator()
-                    withContext(Dispatchers.IO) {
-                        val location = Native.sessionRead(task,backing,id,row.getString("key"),!original.getBoolean("clean_exit"))
-                        val observed = host.documents.observeDestination(location.takeUnless {it == "null"}?.let {JSONObject(it).getString("uri")},task)
-                        Native.sessionPrepare(task,id,observed)
-                    }
-                    if(!adopted) {
-                        host.drawingTabs.beforeSessionAdopt(settle={closed});transition = true
-                        val result = JSONObject(host.withNative {Native.sessionAdopt(it,task,id,org.json.JSONArray(allRows.map {it.getLong("id")}).toString())})
-                        appended = result.getBoolean("preserved")
-                        ids[id] = result.getJSONObject("ids").getLong(id.toString())
-                        adopted = true
-                    } else ids[id] = host.withNative {Native.sessionHydrate(it,task,id)}
-                    bind(ids.getValue(id),row.getString("key"))
-                    owners[ids.getValue(id)] = Owner(row.getString("key"))
-                    writeManifest(obj("type" to "finish_restore","attempt" to attempt,"success" to true))
-                    if(!appended) {restoring = false;ready = true}
-                    host.documentChanged()
-                } catch(e:CancellationException) {throw e}
-                catch(e:Exception) {
-                    if(attempt != null)writeManifest(obj("type" to "finish_restore","attempt" to attempt,"success" to false))
-                    candidate = source.path
-                    reportFailure(e,true)
-                } finally {
-                    withContext(NonCancellable+Dispatchers.IO) {if(task != 0L)Native.sessionFree(task)}
-                    if(transition)host.drawingTabs.afterAdopt()
-                }
-            }
-            if(!adopted) {
-                val live = JSONObject(host.drawingTabs.query(obj("op" to "view"))).array("tabs").objects().map {it.getLong("id")}.toSet()
-                var next = (allRows.map {it.getLong("id")}+live).maxOrNull() ?: 0L
-                val mapping = allRows.filter {it.getLong("id") in live}.map {row ->
-                    check(next < Long.MAX_VALUE) {"Drawing identities are exhausted"}
-                    org.json.JSONArray(listOf(row.getLong("id"),++next))
-                }
-                if(mapping.isNotEmpty())writeManifest(obj("type" to "remap","mapping" to org.json.JSONArray(mapping)))
-                val reserved = JSONObject(manifest).array("drawings").objects().map {it.getLong("id")}
-                host.withNative {Native.sessionReserveIdentities(it,org.json.JSONArray(reserved).toString())}
-                candidate = source.path
-                return false
-            }
-            host.drawingTabs.query(obj("op" to "restore_order","ids" to org.json.JSONArray(rows.mapNotNull {ids[it.getLong("id")]})))
-            if(appended) {
-                val mapping = ids.filter {it.key != it.value}.map {org.json.JSONArray(listOf(it.key,it.value))}
-                if(mapping.isNotEmpty())writeManifest(obj("type" to "remap","mapping" to org.json.JSONArray(mapping)))
-            }
-            return candidate == null
-        } finally {pendingPoll.cancel();working = false}
-    }
-    fun recover() {
-        val path = candidate ?: return
-        if(working||closed)return
-        working = true
-        scope.launch {
-            storage.withLock {
-                restoring = true
-                val current = checkNotNull(held)
-                val preserved = if(current.path == path)current else retained.firstOrNull { it.path == path }
-                    ?: run {restoring=false;working=false;return@withLock}
-                var previous = manifest
-                val previousOwners = owners.toMap()
-                var ownsSource = current === preserved
-                try {
-                    if(current !== preserved) {
-                        host.drawingTabs.waitReady()
-                        host.withNative {Native.sessionRequireEmptyRetry(it)}
-                        for(id in JSONObject(manifest).array("drawings").objects().map {it.getLong("id")}) {
-                            if(owners.containsKey(id))withContext(Dispatchers.IO) {Native.sessionStorePrepareRetirement(storeCoordinator(),id)}
-                            writeManifest(obj("type" to "remove","id" to id))
-                        }
-                        previous = manifest
-                    }
-                    candidate = null
-                    held = preserved
-                    manifest = withContext(Dispatchers.IO) { Native.sessionManifestRead(File(path,"session.json").absolutePath) }
-                    ownsSource = true
-                    if(current !== preserved) {
-                        retained.remove(preserved)
-                        if(current !in retained)retained.add(current)
-                    }
-                    if(restoreAll(true)) {
-                        if(held === preserved)retained.remove(preserved)
-                        candidate = null
-                    }
-                } catch(e:CancellationException) {throw e}
-                catch(e:Exception) {reportFailure(e,true);candidate = path}
-                finally {
-                    if(candidate != null&&!ownsSource) {
-                        if(held !== current && held !== preserved)withContext(Dispatchers.IO) {held?.close()}
-                        held = current; manifest = previous;owners.clear();owners.putAll(previousOwners)
-                    }
-                    restoring = false
-                    working = false
-                }
-            }
-            capture()?.join()
-        }
-    }
-    fun discard() {
-        val path = candidate ?: return
-        if(working||closed)return
-        working = true
-        scope.launch {
+        restoring = scope.launch {
             try {
-                storage.withLock {
-                    val current = path == held?.path
-                    val preserved = retained.firstOrNull {it.path == path}.takeUnless {current}
-                    if(!current&&preserved == null)return@withLock
-                    val rows = if(current) JSONObject(manifest).array("drawings").objects().filter {row -> owners.values.none {it.key == row.getString("key")}} else emptyList()
-                    val backing=storeCoordinator(path)
-                    val copies=if(current)rows.map {it.getString("key")} else withContext(Dispatchers.IO) {path.listFiles().orEmpty().filter {it.isDirectory}.map {it.name}}
-                    withContext(Dispatchers.IO) {
-                        for(key in copies)Native.sessionPrepareRetirement(backing,key)
-                    }
-                    for(row in rows)writeManifest(obj("type" to "remove","id" to row.getLong("id")))
-                    withContext(Dispatchers.IO) {
-                        for(key in copies)Native.sessionRetireCopy(backing,key)
-                        Native.sessionCollect(path.absolutePath,if(current)keys(manifest) else "[]")
-                        if(preserved != null)java.nio.file.Files.deleteIfExists(File(path,"session.json").toPath())
-                    }
-                    preserved?.let {retained.remove(it);withContext(Dispatchers.IO) {it.close()}}
-                    candidate = null
-                }
+                if(decision == "discard")storage.withLock {
+                    val backing = storeCoordinator()
+                    withContext(Dispatchers.IO) {Native.sessionPrepareRetirement(backing,key)}
+                    publish {Native.sessionRecoveryChoose(handle,key,decision)}
+                    withContext(Dispatchers.IO) {Native.sessionRetireCopy(backing,key)}
+                } else publish {Native.sessionRecoveryChoose(handle,key,decision)}
+                restore()
             } catch(e:CancellationException) {throw e}
             catch(e:Exception) {reportFailure(e,true)}
             finally {working = false}
         }
     }
-    fun dismiss() { candidate = null }
     fun close(after: () -> Unit) {
-        closed = true; polling?.cancel()
+        closed = true; polling?.cancel(); restoring?.cancel()
         val accepted = scope.coroutineContext.job.children.toList()
         scope.launch {
             try {
-                accepted.joinAll()
-                if(started&&held!=null)try {
-                    withTimeout(30_000) {while(!save(true)) {host.withNative {Native.sessionSettle(it,System.nanoTime())};delay(16)}}
-                } catch(e:Exception) {reportFailure(e)}
-            } finally {
-                try {withContext(NonCancellable) {storage.withLock {withContext(Dispatchers.IO) {
-                    try {stores.values.forEach(Native::sessionStoresFree)}
-                    finally {try {held?.close()}finally {retained.forEach {it.close()}}}
-                }}}} finally {try {after()}finally {scope.cancel()}}
+                end(open.get(),0L,host.bootstrap?.optString("editor_closed").orEmpty())
+                if(handle != 0L)withTimeout(30_000) {while(!save(true)) {host.withNative {Native.sessionSettle(it,System.nanoTime())};delay(16)}}
+            } catch(e:Exception) {reportFailure(e)}
+            finally {
+                try {after()} finally {
+                    try {withContext(NonCancellable) {
+                        accepted.joinAll()
+                        storage.withLock {withContext(Dispatchers.IO) {
+                            try {if(stores != 0L)Native.sessionStoresFree(stores)}
+                            finally {try {held?.close()}finally {if(handle != 0L)Native.sessionRecoveryFree(handle)}}
+                        }}
+                    }} finally {scope.cancel()}
+                }
             }
         }
     }

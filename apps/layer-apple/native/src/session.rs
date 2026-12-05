@@ -1,38 +1,46 @@
 use super::*;
-use layer_core::package::session_store::{SessionLease, collect_unreferenced_stores, preserve, restore_error, set_restore_error, sync_directory};
-use layer_host::{open::OpenEnvironment,session_stores::{SessionStores,StoreResult}};
-use layer_ui::session_recovery::{ClaimedManifest, SessionCapture, SessionDrawing, SessionManifest, SessionReadError, SessionRestore};
-use std::{collections::BTreeMap, path::{Component, Path, PathBuf}, sync::{Arc, Mutex, atomic::AtomicBool}};
+use layer_core::package::session_store::{AtomicReplaceError, DrawingStore, SessionLease, collect_unreferenced_stores, preserve, restore_error, set_restore_error, sync_directory};
+use layer_host::{Renderer, open::OpenEnvironment, session_stores::{SessionStores, StoreResult}};
+use layer_ui::{UiSession, session_recovery::{ClaimedManifest, RecoveryStep, RestoreCause, RestoreChoice, RestoreTicket, SessionCapture, SessionDrawing, SessionManifest, SessionReadError, SessionRecovery}};
+use std::{collections::BTreeMap, path::{Component, Path, PathBuf}, sync::{Arc, Mutex, MutexGuard, atomic::AtomicBool}};
+
+const PREPARING: u64 = layer_ui::MAX_SESSION_DRAWING_ID + 1;
+const INTERRUPTED: &str = "Restore was interrupted.";
 
 pub(crate) struct WindowDisk {
     path: PathBuf,
     _owner: SessionLease,
     stores: SessionStores,
-    manifest: SessionManifest,
-    unpublished: Option<SessionManifest>,
-    published_sequence: u64,
+    startup: Mutex<Option<layer_ui::SessionStamp>>,
+    recovered: bool,
+    recovery: Mutex<SessionRecovery>,
+    attempt: Mutex<Option<RestoreTicket>>,
+    published_sequence: Mutex<u64>,
 }
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> { mutex.lock().unwrap_or_else(|e| e.into_inner()) }
 impl WindowDisk {
-    fn finish_restore(&mut self) -> Result<(), String> {
-        let Some(previous) = &self.unpublished else { return Ok(()); };
-        let path = self.path.join("window.json");
-        let stored = SessionManifest::read(&path)?.unwrap_or_default();
-        if stored != *previous && stored != self.manifest { return Err("The saved editing session changed unexpectedly".into()); }
-        let mut next = self.manifest.clone();
-        for attempt in next.restoring.clone() { next = next.finish_restore(attempt, true)?; }
-        match next.publish_checked(&path) {
-            Ok(()) => {
-                for drawing in &next.drawings {
-                    if !next.blocked.contains(&drawing.id) { let _ = set_restore_error(&self.path.join(&drawing.key), None); }
-                }
-                self.manifest = next; self.unpublished = None; Ok(())
-            }
-            Err(error) => {
-                if error.published { self.manifest = next.clone(); self.unpublished = Some(next); }
-                Err(error.error)
-            }
-        }
+    fn recovery(&self) -> MutexGuard<'_, SessionRecovery> { lock(&self.recovery) }
+    fn publisher(&self) -> MutexGuard<'_, u64> { lock(&self.published_sequence) }
+    fn startup(&self, a: &CapyApple) -> Option<layer_ui::SessionStamp> {
+        let selected = a.window.documents.selected();
+        let stamp = lock(&self.startup).clone()?;
+        (a.window.documents.order() == [selected] && self.recovery().replaceable(selected) && a.host.session.can_replace_startup_session(&stamp)).then_some(stamp)
     }
+    fn end(&self, ticket: Option<&RestoreTicket>, result: Result<u64, String>) -> Result<bool, String> {
+        let mut open = lock(&self.attempt);
+        let Some(current) = open.as_ref().filter(|current| ticket.is_none_or(|ticket| ticket == *current)) else { return Ok(false) };
+        self.recovery().end(current, result)?;
+        *open = None;
+        Ok(true)
+    }
+    fn publish(&self, _publisher: &MutexGuard<'_, u64>) -> Result<SessionManifest, AtomicReplaceError> {
+        let manifest = self.recovery().manifest().clone();
+        manifest.publish_checked(&self.path.join("window.json")).map(|()| manifest)
+    }
+    fn live_keys(&self, ids: &[u64]) -> Vec<String> {
+        self.stores.bindings().into_iter().filter(|(id, _)| ids.contains(id)).map(|(_, binding)| binding.key().to_owned()).collect()
+    }
+    fn member_ids(&self) -> Vec<u64> { self.recovery().manifest().drawings.iter().map(|drawing| drawing.id).collect() }
 }
 pub struct CapySessionTask(Mutex<SessionJob>);
 pub struct CapySessionDestination(layer_ui::DestinationFingerprint);
@@ -86,198 +94,244 @@ fn record_failure(path: &Path, error: String) -> String {
         Err(diagnostic) => format!("{error}\nCould not record the restore failure: {diagnostic}"),
     }
 }
-struct SessionJob {
+fn cause_text(cause: RestoreCause) -> String {
+    match cause {
+        RestoreCause::Failed(error) => error,
+        RestoreCause::Interrupted { previous: Some(error) } => format!("{INTERRUPTED} Previous failure: {error}"),
+        RestoreCause::Interrupted { previous: None } => "A drawing interrupted the previous restart. Its saved session has been preserved.".into(),
+    }
+}
+struct Claim {
     open: Option<SessionOpen>,
-    disk: Option<Arc<Mutex<WindowDisk>>>,
-    environment: Option<OpenEnvironment>,
-    captures: Option<Vec<(u64, SessionCapture,layer_ui::SessionStamp)>>,
-    candidates: Vec<(u64, Box<layer_ui::UiSession<layer_host::Renderer>>)>,
+    placeholder: Option<u64>,
+    startup: Option<layer_ui::SessionStamp>,
+    writer: layer_ui::AssetWriter,
+    disk: Option<Arc<WindowDisk>>,
+    warning: Option<String>,
+    adopted: bool,
+}
+impl Claim {
+    fn work(&mut self) -> Result<(), String> {
+        let (path, owner, warning) = claim(self.open.take().ok_or("Session storage is unavailable")?)?;
+        let saved = SessionManifest::read(&path.join("window.json"))?;
+        let causes: BTreeMap<_, _> = saved.iter().flat_map(|manifest| &manifest.drawings).filter_map(|drawing| {
+            match restore_error(&path.join(&drawing.key)) {
+                Ok(cause) => cause.map(|cause| (drawing.key.clone(), cause)),
+                Err(error) => Some((drawing.key.clone(), format!("Could not read the saved failure: {error}"))),
+            }
+        }).collect();
+        let recovery = SessionRecovery::claim(saved.clone().unwrap_or_default(), causes, self.placeholder)?;
+        let disk = WindowDisk { stores: SessionStores::native(path.clone(), Arc::new(|| {})), path, _owner: owner, startup: Mutex::new(self.startup.take()),
+            recovered: saved.as_ref().is_some_and(|manifest| !manifest.clean_exit), recovery: Mutex::new(recovery), attempt: Mutex::new(None), published_sequence: Mutex::new(0) };
+        let published = if saved.is_some() { disk.publish(&disk.publisher()).err().map(|failure| failure.error) } else { None };
+        self.warning = warning.into_iter().chain(published).reduce(|first, second| format!("{first}\n\n{second}"));
+        self.disk = Some(Arc::new(disk));
+        Ok(())
+    }
+    fn adopt(&mut self, a: &mut CapyApple) -> Result<(), String> {
+        if a.session_disk.is_some() { return Err("This editing session is already open".into()); }
+        let disk = self.disk.clone().ok_or("The editing session is unavailable")?;
+        a.window.documents.reserve_identities(&disk.member_ids())?;
+        disk.stores.set_wake(a.host.wake_callback());
+        disk.stores.attach_window(&a.window, &a.host)?;
+        a.session_disk = Some(disk);
+        self.adopted = true;
+        a.host.invalidate_snapshot();
+        Ok(())
+    }
+}
+struct Attempt {
+    disk: Arc<WindowDisk>,
+    ticket: Option<RestoreTicket>,
+    key: String,
+    outcome: Option<Result<u64, String>>,
+    environment: OpenEnvironment,
+    candidate: Option<Box<UiSession<Renderer>>>,
+    unadopted: Vec<Box<UiSession<Renderer>>>,
+    retired: Vec<Box<layer_render_wgpu::WgpuRasterizer>>,
+}
+impl Drop for Attempt {
+    fn drop(&mut self) { let _ = self.end(Err(INTERRUPTED.into())); }
+}
+impl Attempt {
+    fn end(&mut self, result: Result<u64, String>) -> Result<(), String> {
+        let Some(ticket) = self.ticket.take() else { return Ok(()) };
+        self.disk.stores.release_binding(PREPARING);
+        if self.disk.end(Some(&ticket), result.clone())? { self.outcome = Some(result); }
+        Ok(())
+    }
+    fn work(&mut self, observe: Option<SessionDestinationObserver>, context: *mut std::ffi::c_void) -> Result<(), String> {
+        let result = self.arm().and_then(|()| self.prepare(observe, context));
+        match result {
+            Ok(candidate) => { self.candidate = Some(candidate); Ok(()) }
+            Err(error) => { self.end(Err(error.clone()))?; Err(error) }
+        }
+    }
+    fn arm(&self) -> Result<(), String> {
+        let ticket = self.ticket.as_ref().ok_or("This restore already ended")?;
+        if let Err(failure) = self.disk.publish(&self.disk.publisher()) && !failure.published { return Err(failure.error); }
+        self.disk.recovery().arm(ticket).map(drop)
+    }
+    fn prepare(&mut self, observe: Option<SessionDestinationObserver>, context: *mut std::ffi::c_void) -> Result<Box<UiSession<Renderer>>, String> {
+        let stores = self.disk.stores.clone();
+        stores.adopt(PREPARING, &self.key)?;
+        let StoreResult::Restored { session, recovered_previous } = stores.restore(PREPARING, self.environment.limits())?.wait_on_worker()? else {
+            return Err("Unexpected drawing storage reply".into());
+        };
+        let restore = *session.ok_or("A saved drawing is missing; its editing session has been preserved")?;
+        self.environment.admit_sessions(std::iter::once(&restore.editor))?;
+        let observed = restore.state.location.as_ref().and_then(|location| {
+            let uri = CString::new(location.uri.as_str()).ok()?;
+            let fingerprint = unsafe { observe?(uri.as_ptr(), context) };
+            handles::take::<CapySessionDestination>(fingerprint).map(|fingerprint| fingerprint.0)
+        });
+        self.environment.use_store(&stores, PREPARING)?;
+        let mut candidate = self.environment.prepare(restore.document().clone(), || false)?;
+        candidate.restore_session(restore, self.disk.recovered || recovered_previous, observed)?;
+        candidate.set_document_replacement(false);
+        let deadline = std::time::Instant::now() + layer_host::open::PREPARE_DEADLINE;
+        loop {
+            candidate.frame(0, 0)?;
+            if candidate.can_park_document() && candidate.retained_document_tiles().try_blobs()?.is_some() { return Ok(candidate); }
+            if std::time::Instant::now() >= deadline { return Err("The saved drawing could not finish preparing".into()); }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    fn adopt(&mut self, a: &mut CapyApple) -> Result<(), String> {
+        if let Err(error) = self.commit(a) { self.end(Err(error.clone()))?; return Err(error); }
+        a.host.invalidate_snapshot();
+        a.window.documents.reserve_identities(&self.disk.member_ids())?;
+        self.disk.stores.attach_window(&a.window, &a.host).map(drop)
+    }
+    fn commit(&mut self, a: &mut CapyApple) -> Result<(), String> {
+        let ticket = self.ticket.clone().ok_or("This restore already ended")?;
+        let candidate = self.candidate.take().ok_or("The saved drawing is not prepared")?;
+        let selected = a.window.documents.selected();
+        let saved = {
+            let recovery = self.disk.recovery();
+            recovery.manifest().drawings.iter().find(|drawing| drawing.key == self.key).map(|drawing| drawing.id).filter(|_| recovery.armed(&ticket))
+        };
+        let Some(saved) = saved else { self.unadopted.push(candidate); return Err("This restore already ended".into()) };
+        let id = if let Some(startup) = self.disk.startup(a) {
+            let mut candidates = vec![(saved, candidate)];
+            match a.window.restore_sessions(&mut a.host, &mut candidates, saved, startup, |session| session) {
+                Ok(retired) => self.retired = retired,
+                Err(error) => { self.unadopted.extend(candidates.into_iter().map(|(_, candidate)| candidate)); return Err(error); }
+            }
+            self.disk.stores.release_binding(selected);
+            a.document_retired();
+            saved
+        } else {
+            let mut candidate = Some(candidate);
+            match a.window.hydrate_restored(&mut a.host, &mut candidate, saved, |session| session) {
+                Ok((id, retired)) => { self.retired.extend(retired); id }
+                Err(error) => { self.unadopted.extend(candidate); return Err(error); }
+            }
+        };
+        *lock(&self.disk.startup) = None;
+        self.disk.stores.remap(&[(PREPARING, id)]);
+        self.end(Ok(id))
+    }
+    fn finish(&mut self) -> Result<(), String> {
+        self.end(Err(INTERRUPTED.into()))?;
+        let published = self.disk.publish(&self.disk.publisher());
+        let path = self.disk.path.join(&self.key);
+        match &self.outcome {
+            Some(Err(error)) => { record_failure(&path, error.clone()); }
+            Some(Ok(_)) if published.is_ok() => { let _ = set_restore_error(&path, None); }
+            _ => {}
+        }
+        published.map(drop).map_err(|failure| failure.error)
+    }
+}
+struct Capture {
+    disk: Arc<WindowDisk>,
+    drawings: Vec<SessionDrawing>,
+    captures: Vec<(DrawingStore, SessionCapture, layer_ui::SessionStamp)>,
+    closing: Vec<String>,
+    collect: bool,
     active: u64,
     clean_exit: bool,
     force: bool,
-    retry: bool,
-    append: bool,
-    stamp: layer_ui::SessionStamp,
-    retired: Vec<Box<layer_render_wgpu::WgpuRasterizer>>,
-    error: Option<CString>,
-    warning: Option<CString>,
-    failures: BTreeMap<String, String>,
-    restored: bool,
-    adopted: bool,
+    deferred: bool,
     sequence: u64,
-    exclusion: u64,
     committed: bool,
+}
+impl Capture {
+    fn write(&mut self) -> Result<(), String> {
+        let disk = self.disk.clone();
+        let mut published = disk.publisher();
+        if self.sequence <= *published { return Err("A newer editing session was already saved".into()); }
+        let members: Vec<_> = disk.recovery().manifest().drawings.iter().map(|drawing| drawing.key.clone()).collect();
+        for key in self.closing.iter().filter(|key| members.contains(key)) {
+            disk.stores.prepare_retirement(key)?.wait_on_worker()?;
+        }
+        disk.recovery().stage(self.drawings.clone(), self.active)?;
+        disk.publish(&published).map_err(|failure| failure.error)?;
+        *published = self.sequence;
+        for (binding, capture, stamp) in std::mem::take(&mut self.captures) {
+            disk.stores.checkpoint_bound(&binding, capture, stamp, self.force, None)?.wait_on_worker()?;
+        }
+        {
+            let mut recovery = disk.recovery();
+            for key in &self.closing { recovery.close(key)?; }
+            recovery.checkpoint(self.drawings.clone(), self.active, self.clean_exit)?;
+        }
+        let manifest = match disk.publish(&published) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                self.committed = error.published && !self.closing.is_empty();
+                return Err(error.error);
+            }
+        };
+        self.committed = !self.deferred;
+        for key in &self.closing {
+            if let Ok(reply) = disk.stores.retire_copy(key) { let _ = reply.wait_on_worker(); }
+        }
+        if !self.collect { return Ok(()); }
+        let reachable = manifest.drawings.iter().map(|drawing| drawing.key.clone())
+            .chain(disk.stores.bindings().into_iter().map(|(_, binding)| binding.key().to_owned())).collect();
+        pollster::block_on(collect_unreferenced_stores(&disk.path, &reachable, &AtomicBool::new(false)));
+        Ok(())
+    }
+}
+enum SessionWork {
+    Claim(Claim),
+    Attempt(Attempt),
+    Capture(Capture),
+}
+struct SessionJob {
+    work: SessionWork,
+    error: Option<CString>,
 }
 impl Drop for SessionJob {
     fn drop(&mut self) {
-        if !self.adopted && let Some(environment)=&self.environment {
-            environment.storage_failed(self.error.as_ref().map_or_else(||"Drawing storage owner closed".into(),|error|error.to_string_lossy().into_owned()));
+        if let SessionWork::Claim(claim) = &self.work && !claim.adopted {
+            claim.writer.storage_failed(self.error.as_ref().map_or_else(||"Drawing storage owner closed".into(),|error|error.to_string_lossy().into_owned()));
         }
     }
 }
-impl SessionJob {
-    fn manifest_path(&self) -> Result<PathBuf, String> {
-        self.disk.as_ref().map(|disk| disk.lock().unwrap_or_else(|e| e.into_inner()).path.join("window.json"))
-            .ok_or_else(|| "The editing session is unavailable".into())
-    }
-    fn load(&mut self, observe: Option<SessionDestinationObserver>, context: *mut std::ffi::c_void) -> Result<(), String> {
-        let open = self.open.take().ok_or("Session storage is unavailable")?;
-        if self.disk.is_none() {
-            let (path, owner, warning) = claim(open)?;
-            self.warning = warning.and_then(|text| CString::new(text.replace('\0', " ")).ok());
-            self.disk = Some(Arc::new(Mutex::new(WindowDisk { stores:SessionStores::native(path.clone(),Arc::new(||{})), path, _owner: owner, manifest: SessionManifest::default(), unpublished: None, published_sequence: 0 })));
+fn session_task(work: SessionWork) -> u64 { handles::store(CapySessionTask(Mutex::new(SessionJob { work, error: None }))) }
+impl CapyApple {
+    fn session_capture(&mut self, disk: Arc<WindowDisk>, closing_tabs: &[u64], mut closing: Vec<String>, collect: bool, clean_exit: bool, force: bool) -> Result<u64, String> {
+        self.session_capture_sequence = self.session_capture_sequence.checked_add(1).ok_or("Editing session capture sequence exhausted")?;
+        if clean_exit { disk.end(None, Err(layer_ui::bootstrap_view(self.host.session.localization()).editor_closed.to_string()))?; }
+        let selected = self.window.documents.selected();
+        let startup = disk.startup(self).is_some();
+        if !startup { *lock(&disk.startup) = None; }
+        let order: Vec<_> = self.window.documents.order().iter().copied().filter(|id| !closing_tabs.contains(id) && !(startup && *id == selected)).collect();
+        let active = if order.contains(&selected) { selected } else { order.first().copied().unwrap_or(0) };
+        closing.extend(disk.live_keys(closing_tabs));
+        let (mut drawings, mut captures, mut deferred) = (Vec::new(), Vec::new(), false);
+        for id in order {
+            let (session, binding) = (self.window.session(&self.host, id)?, disk.stores.bind(id, None)?);
+            let stamp = session.session_stamp();
+            drawings.push(SessionDrawing { id, key: binding.key().to_owned() });
+            if disk.stores.checkpoint_due(id, stamp.clone(), force)? { captures.push((binding, session.capture_session()?, stamp)); }
+            else { deferred |= !disk.stores.is_current(id, &stamp); }
         }
-        self.disk.as_ref().unwrap().lock().unwrap_or_else(|e| e.into_inner()).finish_restore()?;
-        let manifest_path = self.manifest_path()?;
-        let Some(mut manifest) = SessionManifest::read(&manifest_path)? else { return Ok(()) };
-        let interrupted: Vec<_> = manifest.restoring.iter().map(|attempt| attempt.id).collect();
-        if !interrupted.is_empty() {
-            manifest = manifest.recover_interrupted()?;
-            manifest.publish(&manifest_path)?;
-        }
-        let recovered = !manifest.clean_exit;
-        self.active = manifest.active;
-        let environment = self.environment.as_mut().ok_or("The canvas is unavailable")?;
-        let disk = self.disk.as_ref().unwrap();
-        let mut disk = disk.lock().unwrap_or_else(|e| e.into_inner());
-        disk.manifest = manifest.clone();
-        let mut drawings = manifest.drawings.clone();
-        if self.append { drawings.retain(|drawing| manifest.blocked.contains(&drawing.id)); }
-        drawings.sort_by_key(|drawing| drawing.id != manifest.active);
-        let mut restored = Vec::with_capacity(drawings.len());
-        let mut failures = BTreeMap::new();
-        for drawing in drawings {
-            let path = disk.path.join(&drawing.key);
-            if manifest.blocked.contains(&drawing.id) && !self.retry {
-                let error = match restore_error(&path).unwrap_or_else(|error| Some(format!("Could not read the saved failure: {error}"))) {
-                    Some(error) if interrupted.contains(&drawing.id) => format!("Restore was interrupted. Previous failure: {error}"),
-                    Some(error) => error,
-                    None => "A drawing interrupted the previous restart. Its saved session has been preserved.".into(),
-                };
-                failures.insert(drawing.key, error);
-                continue;
-            }
-            manifest = if self.retry { manifest.retry_restore(drawing.id)? } else { manifest.begin_restore(drawing.id)? };
-            manifest.publish(&manifest_path)?;
-            let result = (|| -> Result<_, String> {
-                disk.stores.adopt(drawing.id,&drawing.key)?;
-                let StoreResult::Restored {session,recovered_previous}=disk.stores.restore(drawing.id,environment.limits())?.wait_on_worker()? else {return Err("Unexpected drawing storage reply".into());};
-                let restore = *session.ok_or("A saved drawing is missing; its editing session has been preserved")?;
-                environment.admit_sessions(restored.iter().map(|(_, restore, _): &(_, SessionRestore, _)| &restore.editor).chain(std::iter::once(&restore.editor)))?;
-                let recovered = recovered || recovered_previous;
-                Ok((drawing.id, restore, recovered))
-            })();
-            match result {
-                Ok(restore) => restored.push(restore),
-                Err(error) => {
-                    let error = record_failure(&path, error);
-                    let attempt = *manifest.restoring.iter().find(|attempt| attempt.id == drawing.id).unwrap();
-                    manifest = manifest.finish_restore(attempt, false)?;
-                    manifest.publish(&manifest_path)?;
-                    failures.insert(drawing.key, error);
-                }
-            }
-        }
-        for (id, restore, recovered) in restored {
-            let result = (|| -> Result<_, String> {
-                let observed = restore.state.location.as_ref().and_then(|location| {
-                    let uri = CString::new(location.uri.as_str()).ok()?;
-                    let fingerprint = unsafe { observe?(uri.as_ptr(), context) };
-                    handles::take::<CapySessionDestination>(fingerprint).map(|fingerprint|fingerprint.0)
-                });
-                environment.use_store(&disk.stores,id)?;
-                let mut candidate = environment.prepare(restore.document().clone(), || false)?;
-                candidate.restore_session(restore, recovered, observed)?;
-                candidate.set_document_replacement(false);
-                let deadline = std::time::Instant::now() + layer_host::open::PREPARE_DEADLINE;
-                loop {
-                    candidate.frame(0, 0)?;
-                    if candidate.can_park_document() && candidate.retained_document_tiles().try_blobs()?.is_some() { break; }
-                    if std::time::Instant::now() >= deadline { return Err("The saved drawing could not finish preparing".into()); }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                Ok(candidate)
-            })();
-            match result {
-                Ok(candidate) => self.candidates.push((id, candidate)),
-                Err(error) => {
-                    let key = manifest.drawings.iter().find(|drawing| drawing.id == id).unwrap().key.clone();
-                    let error = record_failure(&disk.path.join(&key), error);
-                    let attempt = *manifest.restoring.iter().find(|attempt| attempt.id == id).unwrap();
-                    manifest = manifest.finish_restore(attempt, false)?;
-                    manifest.publish(&manifest_path)?;
-                    failures.insert(key, error);
-                }
-            }
-        }
-        self.restored = !self.candidates.is_empty();
-        if !self.append
-            && !self.candidates.iter().any(|(id, _)| *id == self.active) {
-                self.active = self.candidates.first().map_or(0, |(id, _)| *id);
-            }
-        self.failures = failures;
-        let warnings: Vec<_> = self.failures.iter().map(|(key, error)| format!("Drawing {key}: {error}")).collect();
-        self.warning = if warnings.is_empty() { None } else { CString::new(warnings.join("\n\n").replace('\0', " ")).ok() };
-        manifest = manifest.reconcile(manifest.drawings.clone(), manifest.active, false)?;
-        self.candidates.sort_by_key(|(id, _)| manifest.drawings.iter().position(|drawing| drawing.id == *id).unwrap());
-        manifest.publish(&manifest_path)?;
-        disk.manifest = manifest.clone();
-        Ok(())
-    }
-    fn write(&mut self) -> Result<(), String> {
-        let captures = self.captures.take().ok_or("The editing session was already written")?;
-        let disk = self.disk.as_ref().ok_or("The editing session is unavailable")?;
-        let mut disk = disk.lock().unwrap_or_else(|e| e.into_inner());
-        disk.finish_restore()?;
-        if self.sequence <= disk.published_sequence { return Err("A newer editing session was already saved".into()); }
-        match SessionManifest::read(&disk.path.join("window.json"))? {
-            Some(manifest) if manifest.generation >= disk.manifest.generation => disk.manifest = manifest,
-            Some(_) => return Err("The saved editing session changed unexpectedly".into()),
-            None if disk.manifest.generation != 0 => return Err("The saved editing session is missing; its drawings have been preserved".into()),
-            None => {},
-        }
-        let cancel = AtomicBool::new(false);
-        let drawings = captures.iter().map(|(id,_,_)|Ok(SessionDrawing {id:*id,key:disk.stores.bind(*id,None)?.key().to_owned()})).collect::<Result<Vec<_>,String>>()?;
-        let mut manifest = disk.manifest.clone();
-        for id in manifest.restoring.clone() { manifest = manifest.finish_restore(id, true)?; }
-        let retiring: Vec<_> = disk.manifest.drawings.iter().filter(|drawing| drawing.id==self.exclusion
-            || self.exclusion==u64::MAX && !disk.manifest.blocked.contains(&drawing.id)).map(|drawing|drawing.key.clone()).collect();
-        for key in retiring {
-            disk.stores.prepare_retirement(&key)?.wait_on_worker()?;
-        }
-        manifest = manifest.stage(drawings.clone(), self.active)?;
-        manifest.publish(&disk.path.join("window.json"))?;
-        disk.manifest = manifest;
-        disk.published_sequence = self.sequence;
-        let mut deferred = false;
-        for (id, capture,stamp) in captures {
-            if disk.stores.checkpoint_due(id,stamp.clone(),self.force)? {disk.stores.checkpoint(id,capture,stamp,self.force)?.wait_on_worker()?;}
-            else {deferred |= !disk.stores.is_current(id,&stamp);}
-        }
-        let mut manifest = disk.manifest.clone();
-        if self.exclusion == u64::MAX {
-            for id in manifest.drawings.iter().filter(|drawing| !manifest.blocked.contains(&drawing.id)).map(|drawing| drawing.id).collect::<Vec<_>>() { manifest = manifest.remove(id)?; }
-        } else if self.exclusion != 0 { manifest = manifest.remove(self.exclusion)?; }
-        let manifest = manifest.checkpoint(drawings, self.active, self.clean_exit)?;
-        if self.exclusion != 0 {
-            if let Err(error) = manifest.publish_checked(&disk.path.join("window.json")) {
-                if error.published {
-                    disk.manifest = manifest;
-                    disk.published_sequence = self.sequence;
-                    self.committed = true;
-                }
-                return Err(error.error);
-            }
-        } else { manifest.publish(&disk.path.join("window.json"))?; }
-        disk.manifest = manifest.clone();
-        disk.published_sequence = self.sequence;
-        self.committed = !deferred;
-        if self.exclusion != 0 && self.exclusion != u64::MAX { return Ok(()); }
-        for (_, binding) in disk.stores.bindings().into_iter().filter(|(id, _)| !manifest.drawings.iter().any(|drawing| drawing.id == *id)) {
-            if let Ok(reply) = disk.stores.retire_copy(binding.key()) { let _ = reply.wait_on_worker(); }
-        }
-        pollster::block_on(collect_unreferenced_stores(&disk.path, &manifest.drawings.iter().map(|drawing| drawing.key.clone()).collect(), &cancel));
-        Ok(())
+        Ok(session_task(SessionWork::Capture(Capture { disk, drawings, captures, closing, collect, active, clean_exit, force, deferred,
+            sequence: self.session_capture_sequence, committed: false })))
     }
 }
 
@@ -286,47 +340,103 @@ impl SessionJob {
 /// the file worker. `adopt` lets a scene without drawings take over another
 /// unlocked session that has some.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn capy_apple_session_open(app: u64, sessions: *const c_char, scene: *const c_char,
-    adopt: bool, retry: bool) -> u64 {
+pub unsafe extern "C" fn capy_apple_session_open(app: u64, sessions: *const c_char, scene: *const c_char, adopt: bool) -> u64 {
     let Some(mut lease_a)=handles::app(app) else { return 0; };
     let a=&mut *lease_a;
     let opened=a.perform(|a| {
+        if a.session_disk.is_some() { return Err("This editing session is already open".into()); }
         let open = SessionOpen { sessions: PathBuf::from(unsafe { project::read_title(sessions) }?),
             scene: unsafe { project::read_title(scene) }?.to_owned(), adopt };
-        let environment = OpenEnvironment::capture(&a.host.session,
-            a.window.documents.admission(&a.host.session.retained_document_tiles()), a.host.renderer_options())?;
-        Ok(handles::store(CapySessionTask(Mutex::new(SessionJob {
-            open: Some(open), disk: if retry { a.session_disk.clone() } else { None }, environment: Some(environment), captures: None,
-            candidates: Vec::new(), active: 0, clean_exit: false, force: false, retry, stamp: a.host.session.session_stamp(), retired: Vec::new(), error: None, restored: false, adopted: false, sequence: 0, exclusion: 0, committed: false,
-            warning: None, failures: Default::default(), append: retry && a.session_disk.is_some(),
-        }))))
+        let (selected, stamp) = (a.window.documents.selected(), a.host.session.session_stamp());
+        let startup = (a.window.documents.order() == [selected] && a.host.session.can_replace_startup_session(&stamp)).then_some(stamp);
+        Ok(session_task(SessionWork::Claim(Claim { open: Some(open), placeholder: startup.is_some().then_some(selected), startup, writer: a.host.session.asset_writer(),
+            disk: None, warning: None, adopted: false })))
     });
     if opened.is_none() && let Some(error)=&a.error {a.host.session.storage_failed(error.to_string_lossy().into_owned());}
     opened.unwrap_or(0)
 }
 /// # Safety
-/// Serial owner after recovery preparation; exclusion 0 retains all drawings,
-/// u64::MAX removes the window, otherwise it removes one explicitly closed tab.
+/// Serial owner after the session opened. Returns the next drawing to restore,
+/// or zero when none remains (read the choices) or on error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capy_apple_session_restore_next(app: u64) -> u64 {
+    let Some(mut lease_a)=handles::app(app) else { return 0; };
+    let a=&mut *lease_a;
+    a.perform(|a| {
+        let Some(disk) = a.session_disk.clone() else { return Ok(0) };
+        let live = disk.live_keys(a.window.documents.order());
+        let RecoveryStep::Attempt(drawing) = disk.recovery().next(&live.iter().map(String::as_str).collect::<Vec<_>>()) else { return Ok(0) };
+        a.window.documents.reserve_identities(&disk.member_ids())?;
+        let environment = OpenEnvironment::capture(&a.host.session,
+            a.window.documents.admission(&a.host.session.retained_document_tiles()), a.host.renderer_options())?;
+        let (ticket, _) = disk.recovery().begin(&drawing.key)?;
+        *lock(&disk.attempt) = Some(ticket.clone());
+        Ok(session_task(SessionWork::Attempt(Attempt { disk, ticket: Some(ticket), key: drawing.key, outcome: None, environment,
+            candidate: None, unadopted: Vec::new(), retired: Vec::new() })))
+    }).unwrap_or(0)
+}
+/// # Safety
+/// Serial owner. Owned JSON array of `{id, key, error}` for drawings the painter
+/// must choose for; empty when restoring is finished.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capy_apple_session_choices(app: u64) -> u64 {
+    let Some(mut lease_a)=handles::app(app) else { return 0; };
+    let a=&mut *lease_a;
+    a.perform(|a| {
+        let choices = match &a.session_disk {
+            Some(disk) => match disk.recovery().next(&disk.live_keys(a.window.documents.order()).iter().map(String::as_str).collect::<Vec<_>>()) {
+                RecoveryStep::Choose(choices) => choices,
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        let choices: Vec<_> = choices.into_iter().map(|(drawing, cause)| serde_json::json!({"id": drawing.id, "key": drawing.key, "error": cause_text(cause)})).collect();
+        CString::new(serde_json::to_string(&choices).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    }).map_or(0, handles::text)
+}
+/// # Safety
+/// Serial owner; key names a drawing from capy_apple_session_choices. `later`
+/// stops offering it until the next start; otherwise it is attempted again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capy_apple_session_choose(app: u64, key: *const c_char, later: bool) -> i32 {
+    let Some(mut lease_a)=handles::app(app) else { return -1; };
+    let a=&mut *lease_a;
+    a.perform(|a| {
+        let disk = a.session_disk.clone().ok_or("The editing session is not open")?;
+        let key = unsafe { project::read_title(key) }?;
+        disk.recovery().choose(&key, if later { RestoreChoice::Later } else { RestoreChoice::Retry }).map(drop)
+    }).map_or(-1, |_| 0)
+}
+/// # Safety
+/// Serial owner after the session opened; exclusion 0 retains all drawings,
+/// u64::MAX closes every open drawing of the window, otherwise it closes one tab.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn capy_apple_session_capture(app: u64, exclusion: u64, clean_exit: bool, force: bool) -> u64 {
     let Some(mut lease_a)=handles::app(app) else { return 0; };
     let a=&mut *lease_a;
     a.perform(|a| {
-        let disk = a.session_disk.clone().ok_or("The editing session has not finished restoring")?;
-        a.session_capture_sequence = a.session_capture_sequence.checked_add(1).ok_or("Editing session capture sequence exhausted")?;
-        let order: Vec<_> = a.window.documents.order().iter().copied().filter(|id| exclusion != u64::MAX && *id != exclusion).collect();
-        let active = if order.contains(&a.window.documents.selected()) { a.window.documents.selected() } else { order.first().copied().unwrap_or(0) };
-        let captures = order.into_iter().map(|id| {let session=a.window.session(&a.host,id)?;Ok((id,session.capture_session()?,session.session_stamp()))}).collect::<Result<Vec<_>,String>>()?;
-        Ok(handles::store(CapySessionTask(Mutex::new(SessionJob {
-            open: None, disk: Some(disk), environment: None, captures: Some(captures), candidates: Vec::new(), active, clean_exit, force, retry: false,
-            stamp: a.host.session.session_stamp(), retired: Vec::new(), error: None, restored: false, adopted: false, sequence: a.session_capture_sequence, exclusion, committed: false,
-            warning: None, failures: Default::default(), append: false,
-        }))))
+        let disk = a.session_disk.clone().ok_or("The editing session is not open")?;
+        let closing = match exclusion { 0 => Vec::new(), u64::MAX => a.window.documents.order().to_vec(), id => vec![id] };
+        a.session_capture(disk, &closing, Vec::new(), exclusion == 0 || exclusion == u64::MAX, clean_exit, force)
     }).unwrap_or(0)
 }
 /// # Safety
-/// File worker only; no concurrent calls use this task. The observer transfers
-/// a fingerprint handle from capy_session_destination_read or returns zero.
+/// Serial owner; key names a drawing from capy_apple_session_choices. The job
+/// checkpoints the open drawings and removes that drawing from the session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn capy_apple_session_discard(app: u64, key: *const c_char) -> u64 {
+    let Some(mut lease_a)=handles::app(app) else { return 0; };
+    let a=&mut *lease_a;
+    a.perform(|a| {
+        let disk = a.session_disk.clone().ok_or("The editing session is not open")?;
+        let key = unsafe { project::read_title(key) }?;
+        a.session_capture(disk, &[], vec![key], false, false, true)
+    }).unwrap_or(0)
+}
+/// # Safety
+/// Open and capture jobs run on the file worker, restore jobs on a separate
+/// worker; no concurrent calls use this task. The observer transfers a
+/// fingerprint handle from capy_session_destination_read or returns zero.
 /// Its context remains valid until this call returns, including on the worker.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn capy_session_work(task: u64, observe: Option<SessionDestinationObserver>, context: *mut std::ffi::c_void) -> i32 {
@@ -335,12 +445,15 @@ pub unsafe extern "C" fn capy_session_work(task: u64, observe: Option<SessionDes
     let context = context as usize;
     on_large_stack("capy-session", || {
         let mut job = task.0.lock().unwrap_or_else(|e| e.into_inner());
-        let result = catch_unwind(AssertUnwindSafe(|| if job.open.is_some() { job.load(observe, context as *mut std::ffi::c_void) } else { job.write() }));
+        let result = catch_unwind(AssertUnwindSafe(|| match &mut job.work {
+            SessionWork::Claim(claim) => claim.work(),
+            SessionWork::Attempt(attempt) => attempt.work(observe, context as *mut std::ffi::c_void),
+            SessionWork::Capture(capture) => capture.write(),
+        })).unwrap_or_else(|payload| Err(layer_host::panic_diagnostic(&*payload)));
         match result {
-            Ok(Ok(())) => 0,
-            error => {
-                let message = match error { Ok(Err(e)) => e, Err(payload) => layer_host::panic_diagnostic(&*payload), Ok(Ok(())) => unreachable!() };
-                if let Some(environment)=&job.environment {environment.storage_failed(message.clone());}
+            Ok(()) => 0,
+            Err(message) => {
+                if let SessionWork::Attempt(attempt) = &mut job.work { let _ = attempt.end(Err(message.clone())); }
                 job.error = CString::new(message.replace('\0', " ")).ok(); -1
             }
         }
@@ -367,68 +480,34 @@ pub unsafe extern "C" fn capy_session_destination_free(fingerprint: u64) {
     handles::free::<CapySessionDestination>(fingerprint);
 }
 /// # Safety
-/// Serial owner after successful file work; no input may replace the launch drawing.
+/// Serial owner after successful work: installs an opened session, or adds a
+/// prepared drawing, replacing the untouched startup drawing when it still can.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn capy_apple_session_adopt(app: u64, task: u64) -> i32 {
     let (Some(mut lease_a),Some(lease_task))=(handles::app(app),handles::shared::<CapySessionTask>(task)) else { return -1; };
     let (a,task)=(&mut *lease_a,&*lease_task);
     a.perform(|a| {
         let mut job = task.0.lock().unwrap_or_else(|e| e.into_inner());
-        if job.adopted { return Ok(()); }
         if let Some(error) = &job.error { return Err(error.to_string_lossy().into_owned()); }
-        let disk = job.disk.clone().ok_or("The editing session is unavailable")?;
-        let original = disk.lock().unwrap_or_else(|e| e.into_inner()).manifest.clone();
-        let replace = !job.append && a.window.documents.order().len() == 1
-            && a.host.session.can_replace_startup_session(&job.stamp);
-        let live: Vec<_> = a.window.documents.order().iter().copied().filter(|id| !job.append
-            || !original.drawings.iter().any(|drawing| drawing.id == *id)
-            || original.blocked.contains(id) || job.candidates.iter().any(|(candidate, _)| candidate == id)).collect();
-        let manifest = if replace && job.restored { original.clone() }
-            else { original.reserve_live_identities(&live)? };
-        let mapping: BTreeMap<_, _> = original.drawings.iter().zip(&manifest.drawings).map(|(old, new)| (old.id, new.id)).collect();
-        for (id, _) in &mut job.candidates { *id = mapping[id]; }
-        let reserved: Vec<_> = manifest.drawings.iter().map(|drawing| drawing.id).collect();
-        a.window.documents.reserve_identities(&reserved)?;
-        if job.restored {
-            if !replace {
-                let (_, retired) = a.window.append_restored_sessions(&mut a.host, &mut job.candidates, |session| session)?;
-                job.retired = retired;
-            } else {
-                let active = job.active;
-                let stamp = job.stamp.clone();
-                job.retired = a.window.restore_sessions(&mut a.host, &mut job.candidates, active, stamp, |session| session)?;
-            }
-            a.document_retired();
-            a.metal.document_changed();
+        match &mut job.work {
+            SessionWork::Claim(claim) => claim.adopt(a),
+            SessionWork::Attempt(attempt) => attempt.adopt(a),
+            SessionWork::Capture(_) => Err("A checkpoint has nothing to adopt".into()),
         }
-        a.window.documents.reserve_identities(&reserved)?;
-        {
-            let mut disk = disk.lock().unwrap_or_else(|e| e.into_inner());
-            disk.stores.remap(&mapping.iter().map(|(&old,&new)|(old,new)).collect::<Vec<_>>());
-            disk.unpublished = (manifest != original || !manifest.restoring.is_empty()).then_some(original);
-            disk.manifest = manifest;
-            disk.stores.set_wake(a.host.wake_callback());
-            disk.stores.attach_window(&a.window,&a.host)?;
-        }
-        a.session_disk = Some(disk);
-        job.adopted = true;
-        a.host.invalidate_snapshot();
-        Ok(())
     }).map_or(-1, |_| 0)
 }
 /// # Safety
-/// File worker after successful adoption; leaves failed publication retryable.
+/// File worker after a restore job's work and adoption, including failed ones:
+/// ends the attempt if adoption never ran and publishes its outcome.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn capy_session_restore_finished(task: u64) -> i32 {
     let Some(lease_task)=handles::shared::<CapySessionTask>(task) else { return -1; };
     let task=&*lease_task;
     let mut job = task.0.lock().unwrap_or_else(|e| e.into_inner());
-    let result = (|| -> Result<(),String> {
-        if !job.adopted { return Err("The editing session was not adopted".into()); }
-        let mut disk = job.disk.as_ref().ok_or("The editing session is unavailable")?.lock().unwrap_or_else(|e| e.into_inner());
-        disk.finish_restore()?;
-        Ok(())
-    })();
+    let result = match &mut job.work {
+        SessionWork::Attempt(attempt) => attempt.finish(),
+        _ => Err("The editing session job is not a restore".into()),
+    };
     match result { Ok(()) => 0, Err(error) => { job.error = CString::new(error.replace('\0', " ")).ok(); -1 } }
 }
 /// # Safety
@@ -437,27 +516,18 @@ pub unsafe extern "C" fn capy_session_restore_finished(task: u64) -> i32 {
 pub unsafe extern "C" fn capy_session_error(task: u64) -> u64 {
     handles::shared::<CapySessionTask>(task).and_then(|task| {
         let job = task.0.lock().unwrap_or_else(|e| e.into_inner());
-        job.error.clone().or_else(|| job.warning.clone())
+        job.error.clone().or_else(|| match &job.work {
+            SessionWork::Claim(claim) => claim.warning.as_ref().and_then(|text| CString::new(text.replace('\0', " ")).ok()),
+            _ => None,
+        })
     })
         .map_or(0, handles::text)
-}
-/// # Safety
-/// Worker completion must precede this read. Release the owned JSON string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn capy_session_failures(task: u64) -> u64 {
-    handles::shared::<CapySessionTask>(task).and_then(|task| {
-        let job = task.0.lock().unwrap_or_else(|e| e.into_inner());
-        let disk = job.disk.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
-        let failures: Vec<_> = disk.manifest.drawings.iter().filter(|drawing| disk.manifest.blocked.contains(&drawing.id))
-            .filter_map(|drawing| job.failures.get(&drawing.key).map(|error| serde_json::json!({"id": drawing.id, "error": error}))).collect();
-        serde_json::to_string(&failures).ok().and_then(|json| CString::new(json).ok())
-    }).map_or(0, handles::text)
 }
 /// # Safety
 /// Worker completion must precede this read.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn capy_session_committed(task: u64) -> bool {
-    handles::shared::<CapySessionTask>(task).is_some_and(|task| task.0.lock().unwrap_or_else(|e| e.into_inner()).committed)
+    handles::shared::<CapySessionTask>(task).is_some_and(|task| matches!(&task.0.lock().unwrap_or_else(|e| e.into_inner()).work, SessionWork::Capture(capture) if capture.committed))
 }
 /// # Safety
 /// No outstanding task calls. Free on the file worker.

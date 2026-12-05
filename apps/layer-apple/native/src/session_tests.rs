@@ -14,16 +14,42 @@ impl SessionJob {
 
         Some(error)
     }
-    fn failures(&self) -> Vec<serde_json::Value> {
-        let text = unsafe { capy_session_failures(self.0) };
-        assert_ne!(text, 0);
-        serde_json::from_slice(handles::take_text(text).to_bytes()).unwrap()
-    }
 }
 fn open(app: &App, path: &Path, adopt: bool) -> SessionJob {
     let sessions = CString::new(path.parent().unwrap().parent().unwrap().to_str().unwrap()).unwrap();
     let scene = CString::new(path.file_name().unwrap().to_str().unwrap()).unwrap();
-    SessionJob(unsafe { capy_apple_session_open(app.0, sessions.as_ptr(), scene.as_ptr(), adopt, false) })
+    SessionJob(unsafe { capy_apple_session_open(app.0, sessions.as_ptr(), scene.as_ptr(), adopt) })
+}
+fn claim(app: &App, path: &Path, adopt: bool) -> Option<String> {
+    let task = open(app, path, adopt);
+    assert_ne!(task.0, 0, "{:?}", app.borrow().error);
+    task.run();
+    assert_eq!(unsafe { capy_apple_session_adopt(app.0, task.0) }, 0, "{:?}", app.borrow().error);
+    task.error()
+}
+fn restore(app: &App, path: &Path, observe: Option<SessionDestinationObserver>, context: *mut std::ffi::c_void) -> Vec<String> {
+    let index = path.join("window.json");
+    let restoring = || layer_ui::SessionManifest::read(&index).unwrap().unwrap().restoring.len();
+    let mut errors = Vec::new();
+    loop {
+        let task = SessionJob(unsafe { capy_apple_session_restore_next(app.0) });
+        if task.0 == 0 { assert_eq!(app.borrow().error, None); return errors; }
+        let prepared = unsafe { capy_session_work(task.0, observe, context) } == 0;
+        assert_eq!(restoring(), 1, "The attempt must be published before its drawing is read");
+        if prepared { assert_eq!(unsafe { capy_apple_session_adopt(app.0, task.0) }, 0, "{:?}", app.borrow().error); }
+        else { errors.push(task.error().unwrap()); }
+        assert_eq!(unsafe { capy_session_restore_finished(task.0) }, 0, "{:?}", task.error());
+        assert_eq!(restoring(), 0);
+    }
+}
+fn choices(app: &App) -> Vec<serde_json::Value> {
+    let text = unsafe { capy_apple_session_choices(app.0) };
+    assert_ne!(text, 0, "{:?}", app.borrow().error);
+    serde_json::from_slice(handles::take_text(text).to_bytes()).unwrap()
+}
+fn choose(app: &App, key: &str, later: bool) {
+    let key = CString::new(key).unwrap();
+    assert_eq!(unsafe { capy_apple_session_choose(app.0, key.as_ptr(), later) }, 0, "{:?}", app.borrow().error);
 }
 fn stored_files(path: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
     fn visit(root: &Path, path: &Path, files: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>) {
@@ -68,22 +94,14 @@ fn launch_with_observer_context(platform: u32, path: &Path, observe: Option<Sess
     let app = App::unbound(platform);
     app.borrow().host.session.renderer_mut().0 = Some(native_renderer());
     app.draw_until_idle();
-    let task = open(&app, path, adopt);
-    assert_ne!(task.0, 0, "{:?}", app.borrow().error);
-    assert_eq!(unsafe { capy_session_work(task.0, observe, context) }, 0, "{:?}", task.error());
-    let index = path.join("window.json");
-    let pending = layer_ui::SessionManifest::read(&index).unwrap().map(|manifest| manifest.restoring).unwrap_or_default();
-    assert_eq!(unsafe { capy_apple_session_adopt(app.0, task.0) }, 0, "{:?}", app.borrow().error);
-    assert_eq!(layer_ui::SessionManifest::read(&index).unwrap().map(|manifest| manifest.restoring).unwrap_or_default(), pending);
-    assert_eq!(unsafe { capy_session_restore_finished(task.0) }, 0);
-    assert!(layer_ui::SessionManifest::read(&index).unwrap().is_none_or(|manifest| manifest.restoring.is_empty()));
-    let failures = task.failures();
-    let blocked = layer_ui::SessionManifest::read(&index).unwrap().map(|manifest| manifest.blocked).unwrap_or_default();
-    assert_eq!(failures.len(), blocked.len());
-    assert_eq!(failures.iter().map(|failure| failure["id"].as_u64().unwrap()).collect::<std::collections::BTreeSet<_>>(), blocked.into_iter().collect());
+    let warning = claim(&app, path, adopt);
+    let errors = restore(&app, path, observe, context);
+    let failures = choices(&app);
     assert!(failures.iter().all(|failure| failure["error"].as_str().is_some_and(|error| !error.is_empty())));
+    assert!(errors.iter().all(|error| failures.iter().any(|failure| failure["error"] == error.as_str())));
     app.draw_until_idle();
-    (app, task.error(), failures)
+    let report = warning.into_iter().chain(failures.iter().map(|failure| failure["error"].as_str().unwrap().to_owned())).reduce(|first, next| format!("{first}\n\n{next}"));
+    (app, report, failures)
 }
 #[derive(Default)]
 struct OriginalObservation {
@@ -143,6 +161,7 @@ fn apple_saved_session_checks_original_before_clean_close() {
         assert_eq!(unavailable.pixels(), pixels);
         assert_eq!(unavailable.state()["document_file"]["modified"], true);
         assert_eq!(unavailable.state()["document_file"]["location"]["uri"], uri.to_str().unwrap());
+        checkpoint(&unavailable, 0, false);
         drop(unavailable);
         let mut bytes = std::fs::read(&original).unwrap();
         bytes[0] ^= 1;
@@ -160,7 +179,7 @@ fn apple_saved_session_checks_original_before_clean_close() {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
-fn checkpoint(app: &App, exclusion: u64, clean: bool) -> SessionJob {
+fn capture(app: &App, exclusion: u64, clean: bool) -> SessionJob {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while unsafe { capy_apple_prepare_recovery(app.0, 2_000_000_000) } == 1 {
         assert!(std::time::Instant::now() < deadline);
@@ -168,9 +187,113 @@ fn checkpoint(app: &App, exclusion: u64, clean: bool) -> SessionJob {
     }
     let task = SessionJob(unsafe { capy_apple_session_capture(app.0, exclusion, clean, true) });
     assert!(!(task.0==0), "{:?}", app.borrow().error);
+    task
+}
+fn checkpoint(app: &App, exclusion: u64, clean: bool) -> SessionJob {
+    let task = capture(app, exclusion, clean);
     task.run();
     assert!(unsafe { capy_session_committed(task.0) });
     task
+}
+fn painted_session(name: &str) -> (std::path::PathBuf, Vec<u8>) {
+    let path = std::env::temp_dir().join(format!("capy-apple-{name}-{}", layer_core::PortableId::random())).join("packed").join("scene");
+    let app = launch(1, &path);
+    app.stroke(); app.draw_until_idle();
+    let painted = app.pixels();
+    checkpoint(&app, 0, true);
+    (path, painted)
+}
+fn claimed(path: &Path) -> App {
+    let app = App::unbound(1);
+    app.borrow().host.session.renderer_mut().0 = Some(native_renderer());
+    app.draw_until_idle();
+    assert_eq!(claim(&app, path, false), None);
+    app
+}
+fn new_drawing(app: &App) -> ProjectJob {
+    app.invoke("new_document");
+    let project = ProjectJob::create(app, [96, 64]);
+    assert_eq!(unsafe { capy_apple_project_adopt(app.0, project.0, c"Untitled".as_ptr(), c"".as_ptr()) }, 0);
+    app.draw_until_idle();
+    project
+}
+fn restore_one(app: &App) -> SessionJob {
+    let attempt = SessionJob(unsafe { capy_apple_session_restore_next(app.0) });
+    assert_ne!(attempt.0, 0, "{:?}", app.borrow().error);
+    attempt.run();
+    assert_eq!(unsafe { capy_apple_session_adopt(app.0, attempt.0) }, 0, "{:?}", app.borrow().error);
+    assert_eq!(unsafe { capy_session_restore_finished(attempt.0) }, 0, "{:?}", attempt.error());
+    attempt
+}
+fn header_editing(app: &App, editing: bool) {
+    app.action(json!({"type":"customize","action":{"type":"header","action":{"type":"edit","editing":editing}}}));
+    app.draw_until_idle();
+}
+#[test]
+fn apple_startup_capture_keeps_its_own_store_when_a_later_restore_could_reuse_its_id() {
+    let (path, painted) = painted_session("startup-capture");
+    let index = path.join("window.json");
+    let key = layer_ui::SessionManifest::read(&index).unwrap().unwrap().drawings[0].key.clone();
+    let app = claimed(&path);
+    header_editing(&app, true);
+    let delayed = capture(&app, 0, false);
+    header_editing(&app, false);
+    let attempt = restore_one(&app);
+    assert_eq!(app.borrow().window.documents.order().len(), 2, "A captured startup drawing is no longer replaceable");
+    delayed.run();
+    drop((attempt, delayed, app));
+    let reopened = launch(1, &path);
+    let restored = layer_ui::SessionManifest::read(&index).unwrap().unwrap().drawings.iter().find(|drawing| drawing.key == key).unwrap().id;
+    super::document_tabs::switch(&reopened, restored, false);
+    assert_eq!(reopened.pixels(), painted);
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+}
+#[test]
+fn apple_frozen_collection_keeps_a_drawing_opened_after_its_capture() {
+    let (path, _) = painted_session("frozen-collection");
+    let app = claimed(&path);
+    let frozen = capture(&app, 0, false);
+    let project = new_drawing(&app);
+    app.stroke(); app.draw_until_idle();
+    let painted = app.pixels();
+    let attempt = restore_one(&app);
+    frozen.run();
+    checkpoint(&app, 0, true);
+    drop((attempt, frozen, project, app));
+    let manifest = layer_ui::SessionManifest::read(&path.join("window.json")).unwrap().unwrap();
+    let opened = &manifest.drawings.iter().find(|drawing| drawing.id == manifest.active).unwrap().key;
+    assert!(!path.join(opened).join(".retired").exists(), "Only an explicit removal retires a drawing's copy");
+    let reopened = launch(1, &path);
+    assert_eq!(reopened.borrow().window.documents.order().len(), 3);
+    assert_eq!(reopened.pixels(), painted);
+    drop(reopened);
+    std::fs::remove_dir_all(path).unwrap();
+}
+#[test]
+fn apple_orderly_close_ends_an_open_restore_and_the_next_start_attempts_it_again() {
+    for prepared_first in [false, true] {
+        let (path, painted) = painted_session("close-during-restore");
+        let index = path.join("window.json");
+        let app = claimed(&path);
+        let attempt = SessionJob(unsafe { capy_apple_session_restore_next(app.0) });
+        assert_ne!(attempt.0, 0, "{:?}", app.borrow().error);
+        if prepared_first { attempt.run(); }
+        checkpoint(&app, 0, true);
+        let closed = layer_ui::SessionManifest::read(&index).unwrap().unwrap();
+        assert!(closed.restoring.is_empty() && closed.blocked.is_empty() && closed.clean_exit);
+        if prepared_first { assert_eq!(unsafe { capy_apple_session_adopt(app.0, attempt.0) }, -1); }
+        else { assert_eq!(unsafe { capy_session_work(attempt.0, None, std::ptr::null_mut()) }, -1); }
+        assert_eq!(unsafe { capy_session_restore_finished(attempt.0) }, 0, "{:?}", attempt.error());
+        assert_eq!(layer_ui::SessionManifest::read(&index).unwrap().unwrap(), closed);
+        assert_eq!(app.borrow().window.documents.order().len(), 1);
+        drop((attempt, app));
+        let (reopened, warning, failures) = launch_with_failures(1, &path, None, false);
+        assert_eq!((warning, failures), (None, Vec::new()));
+        assert_eq!(reopened.pixels(), painted);
+        drop(reopened);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }
 
 #[test]
@@ -193,10 +316,7 @@ fn apple_timed_checkpoint_defers_pending_package_tiles_until_forced() {
         let project = ProjectJob::new(&app, true);
         assert_eq!(unsafe { capy_project_read(project.0, file.as_raw_fd(), c"Drawing.capy".as_ptr()) }, 0, "{:?}", project.error());
         assert_eq!(unsafe { capy_apple_project_adopt(app.0, project.0, c"Drawing.capy".as_ptr(), c"".as_ptr()) }, 0, "{:?}", app.borrow().error);
-        let session = open(&app, &path, false);
-        session.run();
-        assert_eq!(unsafe { capy_apple_session_adopt(app.0, session.0) }, 0, "{:?}", app.borrow().error);
-        assert_eq!(unsafe { capy_session_restore_finished(session.0) }, 0);
+        assert_eq!(claim(&app, &path, false), None);
         assert!(app.document().memory().package_pending());
         let timed = SessionJob(unsafe { capy_apple_session_capture(app.0, 0, false, false) });
         assert_ne!(timed.0, 0, "{:?}", app.borrow().error);
@@ -206,7 +326,7 @@ fn apple_timed_checkpoint_defers_pending_package_tiles_until_forced() {
         assert_ne!(forced.0, 0, "{:?}", app.borrow().error);
         forced.run();
         assert!(unsafe { capy_session_committed(forced.0) });
-        drop((forced, timed, session, project, app, stores, save, source));
+        drop((forced, timed, project, app, stores, save, source));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -304,10 +424,8 @@ fn apple_fill_selection_survives_background_checkpoint_undo_redo_and_restart() {
         let now = first_presented.frame_time(2_000_000_000);
         first_presented.borrow().host.prepare_canvas_frame(now, now, true).unwrap();
         assert!(!first_presented.borrow().host.startup.complete);
-        let task = open(&first_presented, &path, false);
-        task.run();
-        assert_eq!(unsafe { capy_apple_session_adopt(first_presented.0, task.0) }, 0);
-        assert_eq!(unsafe { capy_session_restore_finished(task.0) }, 0);
+        assert_eq!(claim(&first_presented, &path, false), None);
+        assert_eq!(restore(&first_presented, &path, None, std::ptr::null_mut()), Vec::<String>::new());
         let prepared = first_presented.pixels();
         assert!(prepared == painted, "platform {platform}: adopted prepared drawing is not blue");
         let before = presented_pixel(&first_presented);
@@ -324,7 +442,7 @@ fn apple_fill_selection_survives_background_checkpoint_undo_redo_and_restart() {
         let presented = first_presented.pixels();
         assert!(presented == painted,
             "platform {platform}: first presented frame expected {:?}, restored {:?}", sample(&painted), sample(&presented));
-        drop((task, first_presented));
+        drop(first_presented);
         std::fs::remove_dir_all(path).unwrap();
     }
 }
@@ -364,16 +482,18 @@ fn apple_unreadable_sessions_preserve_copies_and_allow_editing_checkpointing_and
             std::fs::write(&metadata_path, &incompatible).unwrap();
             for name in ["head.0", "head.1"] {let file = drawing_path.join(name);if file.exists() {std::fs::remove_file(file).unwrap();}}
             std::fs::write(&head_path, &incompatible_head).unwrap();
-            let (app, initial_failure) = launch_report(platform, &path, None, false);
+            let (app, initial_failure, failures) = launch_with_failures(platform, &path, None, false);
             assert!(initial_failure.as_ref().is_some_and(|error| error.contains("view_origin")));
+            assert_eq!(failures.iter().map(|failure| failure["key"].as_str().unwrap()).collect::<Vec<_>>(), vec![drawing.key.as_str()]);
             let failed = layer_ui::SessionManifest::read(&index).unwrap().unwrap();
-            assert_eq!(failed.blocked.len(), 1);
-            assert_eq!(failed.drawings.iter().find(|row| failed.blocked.contains(&row.id)).unwrap().key, drawing.key);
+            assert!(failed.blocked.is_empty());
+            assert!(failed.drawings.iter().any(|row| row.key == drawing.key));
             assert_eq!(app.borrow().window.documents.order().len(), 1);
-            assert!(!failed.blocked.contains(&app.borrow().window.documents.selected()));
             app.invoke("add_layer"); app.draw_until_idle();
             let live = app.document().with_memory(Default::default());
             checkpoint(&app, 0, true);
+            let saved = layer_ui::SessionManifest::read(&index).unwrap().unwrap();
+            assert_ne!(saved.drawings.iter().find(|row| row.key == drawing.key).unwrap().id, app.borrow().window.documents.selected());
             assert_eq!(std::fs::read(&metadata_path).unwrap(), incompatible);
             assert_eq!(std::fs::read(&head_path).unwrap(), incompatible_head);
             drop(app);
@@ -381,22 +501,17 @@ fn apple_unreadable_sessions_preserve_copies_and_allow_editing_checkpointing_and
             assert_eq!(restarted_failure, initial_failure, "A known drawing failure must not become an unexplained interrupted restart");
             assert_saved_document(&app.document(), &live);
             checkpoint(&app, 0, false);
-            let sessions = CString::new(path.parent().unwrap().parent().unwrap().to_str().unwrap()).unwrap();
-            let scene = CString::new(path.file_name().unwrap().to_str().unwrap()).unwrap();
-            let retry = || SessionJob(unsafe { capy_apple_session_open(app.0, sessions.as_ptr(), scene.as_ptr(), false, true) });
-            let failed_retry = retry(); failed_retry.run();
-            assert!(failed_retry.error().unwrap().contains("view_origin"));
-            assert_eq!(unsafe { capy_apple_session_adopt(app.0, failed_retry.0) }, 0);
-            assert_eq!(unsafe { capy_session_restore_finished(failed_retry.0) }, 0);
+            choose(&app, &drawing.key, false);
+            let failed_retry = restore(&app, &path, None, std::ptr::null_mut());
+            assert!(failed_retry.len() == 1 && failed_retry[0].contains("view_origin"));
+            assert_eq!(choices(&app).len(), 1);
             checkpoint(&app, 0, false);
-            drop(failed_retry);
             std::fs::write(&metadata_path, &original_metadata).unwrap();
             std::fs::remove_file(&head_path).unwrap();
             for (name, bytes) in ["head.0", "head.1"].into_iter().zip(original_heads) {if let Some(bytes) = bytes {std::fs::write(drawing_path.join(name), bytes).unwrap();}}
-            let repaired = retry(); repaired.run();
-            assert_eq!(repaired.error(), None);
-            assert_eq!(unsafe { capy_apple_session_adopt(app.0, repaired.0) }, 0, "{:?}", app.borrow().error);
-            assert_eq!(unsafe { capy_session_restore_finished(repaired.0) }, 0, "{:?}", repaired.error());
+            choose(&app, &drawing.key, false);
+            assert_eq!(restore(&app, &path, None, std::ptr::null_mut()), Vec::<String>::new());
+            assert!(choices(&app).is_empty());
             app.draw_until_idle();
             assert_saved_document(&app.document(), &live);
             assert_eq!(app.borrow().window.documents.order().len(), 2);
@@ -404,7 +519,7 @@ fn apple_unreadable_sessions_preserve_copies_and_allow_editing_checkpointing_and
             let recovered = *app.borrow().window.documents.order().last().unwrap();
             assert_ne!(recovered, app.borrow().window.documents.selected());
             checkpoint(&app, 0, true);
-            drop((repaired, app));
+            drop(app);
             let restored = launch(platform, &path);
             assert_eq!(restored.borrow().window.documents.order().len(), 2);
             super::document_tabs::switch(&restored, recovered, false);
@@ -424,9 +539,7 @@ fn apple_closing_new_work_keeps_unrestored_session_copies() {
         let head = path.join("preserved/head.json");
         std::fs::write(&head, b"unsupported head").unwrap();
         let manifest = layer_ui::SessionManifest::default().stage(vec![layer_ui::SessionDrawing { id: 1, key: "preserved".into() }], 1).unwrap();
-        let pending = manifest.begin_restore(1).unwrap();
-        let manifest = pending.finish_restore(pending.restoring[0], false).unwrap();
-        manifest.publish(&path.join("window.json")).unwrap();
+        manifest.begin_restore(1).unwrap().publish(&path.join("window.json")).unwrap();
         let app = launch(platform, &path);
         app.stroke(); app.draw_until_idle();
         checkpoint(&app, 0, false);
@@ -439,10 +552,53 @@ fn apple_closing_new_work_keeps_unrestored_session_copies() {
         drop(app);
         let app = launch(platform, &path);
         checkpoint(&app, 0, true);
+        assert_eq!(layer_ui::SessionManifest::read(&path.join("window.json")).unwrap().unwrap().drawings.len(), 1);
+        app.stroke(); app.draw_until_idle();
+        checkpoint(&app, 0, true);
         assert_eq!(layer_ui::SessionManifest::read(&path.join("window.json")).unwrap().unwrap().drawings.len(), 2);
         assert_eq!(std::fs::read(&head).unwrap(), b"unsupported head");
         drop(app);
         std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
+fn apple_closing_window_keeps_failed_drawing_and_next_start_attempts_it_again() {
+    for platform in [0, 1] {
+        let sessions = std::env::temp_dir().join(format!("capy-apple-failed-close-{}", layer_core::PortableId::random())).join("packed");
+        let path = sessions.join("closed");
+        let app = launch(platform, &path);
+        app.stroke(); app.draw_until_idle();
+        let painted = app.pixels();
+        checkpoint(&app, 0, true);
+        drop(app);
+        let index = path.join("window.json");
+        let key = layer_ui::SessionManifest::read(&index).unwrap().unwrap().drawings[0].key.clone();
+        let store = path.join(&key);
+        let heads = ["head.0", "head.1"].map(|name| std::fs::read(store.join(name)).ok());
+        for name in ["head.0", "head.1"] { let _ = std::fs::remove_file(store.join(name)); }
+        std::fs::write(store.join("head.json"), b"{}").unwrap();
+        let (app, _, failures) = launch_with_failures(platform, &path, None, false);
+        assert_eq!(failures.iter().map(|failure| failure["key"].as_str().unwrap()).collect::<Vec<_>>(), vec![key.as_str()]);
+        app.stroke(); app.draw_until_idle();
+        checkpoint(&app, 0, false);
+        assert_eq!(layer_ui::SessionManifest::read(&index).unwrap().unwrap().drawings.len(), 2);
+        let failed_files = stored_files(&store);
+        checkpoint(&app, u64::MAX, true);
+        let closed = layer_ui::SessionManifest::read(&index).unwrap().unwrap();
+        assert_eq!(closed.drawings.iter().map(|drawing| drawing.key.as_str()).collect::<Vec<_>>(), vec![key.as_str()]);
+        assert_eq!(stored_files(&store), failed_files);
+        drop(app);
+        std::fs::remove_file(store.join("head.json")).unwrap();
+        for (name, bytes) in ["head.0", "head.1"].into_iter().zip(heads) { if let Some(bytes) = bytes { std::fs::write(store.join(name), bytes).unwrap(); } }
+        let (next, warning, failures) = launch_with_failures(platform, &sessions.join("next"), None, true);
+        assert_eq!((warning, failures), (None, Vec::new()));
+        assert!(!path.exists());
+        assert_eq!(next.borrow().window.documents.order().len(), 1);
+        assert_eq!(next.pixels(), painted);
+        assert!(next.borrow().host.session.engine().can_undo());
+        drop(next);
+        std::fs::remove_dir_all(sessions).unwrap();
     }
 }
 
@@ -478,13 +634,19 @@ fn apple_explicit_failed_entry_discard_preserves_live_history_and_other_failed_c
         assert_eq!(failures.iter().map(|failure| failure["id"].as_u64().unwrap()).collect::<Vec<_>>(), vec![discarded, retained]);
         let retained_failure = failures.iter().find(|failure| failure["id"] == retained).unwrap().clone();
         let failed = layer_ui::SessionManifest::read(&index).unwrap().unwrap();
-        assert_eq!(failed.blocked, vec![discarded, retained]);
+        assert!(failed.blocked.is_empty());
         assert_eq!(app.borrow().window.documents.order(), &[live]);
         let retained_files = stored_files(&path.join("retained-failed"));
-        checkpoint(&app, discarded, true);
+        let key = c"discarded-failed";
+        let discard = SessionJob(unsafe { capy_apple_session_discard(app.0, key.as_ptr()) });
+        assert_ne!(discard.0, 0, "{:?}", app.borrow().error);
+        discard.run();
+        assert!(unsafe { capy_session_committed(discard.0) });
+        drop(discard);
+        assert_eq!(choices(&app), vec![retained_failure.clone()]);
         let committed = layer_ui::SessionManifest::read(&index).unwrap().unwrap();
         assert_eq!(committed.active, live);
-        assert_eq!(committed.blocked, vec![retained]);
+        assert!(committed.blocked.is_empty());
         assert_eq!(committed.drawings.iter().map(|drawing| drawing.id).collect::<Vec<_>>(), vec![live, retained]);
         assert_eq!(stored_files(&path.join("retained-failed")), retained_files);
         assert_saved_document(app.borrow().host.session.engine().document(), &document);
@@ -501,7 +663,7 @@ fn apple_explicit_failed_entry_discard_preserves_live_history_and_other_failed_c
         assert_eq!(failures, vec![retained_failure]);
         let reopened_manifest = layer_ui::SessionManifest::read(&index).unwrap().unwrap();
         assert_eq!(reopened_manifest.drawings, committed.drawings);
-        assert_eq!(reopened_manifest.blocked, vec![retained]);
+        assert!(reopened_manifest.blocked.is_empty());
         assert_eq!(reopened_manifest.active, live);
         assert_eq!(stored_files(&path.join("retained-failed")), retained_files);
         assert_eq!(reopened.pixels(), painted);
@@ -630,6 +792,7 @@ fn apple_session_restart_preserves_pixels_history_selection_and_close_membership
         drop((save, recovered));
         let fresh = launch(platform, &path);
         assert!(!fresh.borrow().host.session.engine().can_undo());
+        fresh.stroke(); fresh.draw_until_idle();
         checkpoint(&fresh, 0, true);
         assert_ne!(layer_ui::SessionManifest::read(&path.join("window.json")).unwrap().unwrap().drawings[0].key, first_key);
         drop(fresh);
@@ -658,18 +821,23 @@ fn apple_session_stale_startup_appends_without_overwriting_new_input() {
         let current = app.document().with_memory(Default::default());
         task.run();
         assert_eq!(unsafe { capy_apple_session_adopt(app.0, task.0) }, 0, "{:?}", app.borrow().error);
+        let attempt = SessionJob(unsafe { capy_apple_session_restore_next(app.0) });
+        assert_ne!(attempt.0, 0, "{:?}", app.borrow().error);
+        attempt.run();
+        assert_eq!(unsafe { capy_apple_session_adopt(app.0, attempt.0) }, 0, "{:?}", app.borrow().error);
         if interrupted_publication {
             let index = path.join("window.json");
             let held = path.join("held-window.json");
             std::fs::rename(&index, &held).unwrap();
             std::fs::create_dir(&index).unwrap();
-            assert_eq!(unsafe { capy_session_restore_finished(task.0) }, -1);
-            assert!(task.error().is_some());
+            assert_eq!(unsafe { capy_session_restore_finished(attempt.0) }, -1);
+            assert!(attempt.error().is_some());
             std::fs::remove_dir(&index).unwrap();
             std::fs::rename(&held, &index).unwrap();
         } else {
-            assert_eq!(unsafe { capy_session_restore_finished(task.0) }, 0, "{:?}", task.error());
+            assert_eq!(unsafe { capy_session_restore_finished(attempt.0) }, 0, "{:?}", attempt.error());
         }
+        assert_eq!(unsafe { capy_apple_session_restore_next(app.0) }, 0);
         assert_eq!(app.borrow().window.documents.selected(), selected);
         assert_eq!(app.borrow().window.documents.order().len(), 2);
         assert_project_document(&app.document(), &current);
@@ -681,7 +849,7 @@ fn apple_session_stale_startup_appends_without_overwriting_new_input() {
         assert_saved_document(&app.document(), &saved);
         super::document_tabs::switch(&app, selected, false);
         checkpoint(&app, 0, true);
-        drop((task, app));
+        drop((attempt, task, app));
         let reopened = launch(platform, &path);
         assert_eq!(reopened.borrow().window.documents.selected(), selected);
         assert_eq!(reopened.borrow().window.documents.order().len(), 2);
@@ -730,6 +898,7 @@ fn apple_new_window_adopts_the_newest_unlocked_session_with_drawings() {
     let sessions = std::env::temp_dir().join(format!("capy-apple-sessions-{}", layer_core::PortableId::random())).join("packed");
     let pause = || std::thread::sleep(std::time::Duration::from_millis(20));
     let older = launch(1, &sessions.join("older"));
+    older.stroke(); older.draw_until_idle();
     checkpoint(&older, 0, false);
     drop(older);
     pause();
@@ -854,15 +1023,14 @@ fn apple_recovery_reports_each_known_failure_separately_from_interrupted_attempt
         let drawings = vec![layer_ui::SessionDrawing { id: 1, key: "invalid-json".into() },
             layer_ui::SessionDrawing { id: 2, key: "missing-head-field".into() }];
         layer_ui::SessionManifest::default().stage(drawings, 1).unwrap().publish(&path.join("window.json")).unwrap();
-        let (app, failure) = launch_report(platform, &path, None, false);
-        let failure = failure.unwrap();
-        assert!(failure.contains("expected ident"), "Missing first drawing's exact decode error: {failure}");
-        assert!(failure.contains("missing field"), "Missing second drawing's exact decode error: {failure}");
-        assert!(failure.contains("invalid-json") && failure.contains("missing-head-field"), "Failure details must identify both preserved drawings: {failure}");
+        let (app, _, failures) = launch_with_failures(platform, &path, None, false);
+        let error = |key: &str| failures.iter().find(|failure| failure["key"] == key).unwrap()["error"].as_str().unwrap().to_owned();
+        assert!(error("invalid-json").contains("expected ident"), "Missing first drawing's exact decode error: {failures:?}");
+        assert!(error("missing-head-field").contains("missing field"), "Missing second drawing's exact decode error: {failures:?}");
         checkpoint(&app, 0, true);
         drop(app);
-        let (app, reopened_failure) = launch_report(platform, &path, None, false);
-        assert_eq!(reopened_failure.as_deref(), Some(failure.as_str()));
+        let (app, _, reopened) = launch_with_failures(platform, &path, None, false);
+        assert_eq!(reopened, failures);
         drop(app);
         let interrupted = sessions.join("interrupted");
         std::fs::create_dir_all(&interrupted).unwrap();
@@ -899,7 +1067,7 @@ fn apple_restored_window_reserves_failed_ids_before_creating_another_drawing() {
         checkpoint(&app, 0, true);
         assert_eq!(std::fs::read(&head).unwrap(), b"{}");
         let saved = layer_ui::SessionManifest::read(&index).unwrap().unwrap();
-        assert!(saved.blocked.contains(&failed));
+        assert!(saved.drawings.contains(&layer_ui::SessionDrawing { id: failed, key: "failed-drawing".into() }));
         assert_eq!(saved.drawings.len(), 3);
         drop((project, app));
         std::fs::remove_dir_all(path).unwrap();

@@ -1,11 +1,54 @@
 use crate::android::{error, fail, or_throw, read};
 use jni::{JNIEnv, JavaVM, objects::{GlobalRef, JClass, JString, JValue}, sys::{jboolean, jlong}};
+use layer_core::package::session_store::DrawingStore;
 use layer_host::{Renderer, open::OpenEnvironment,session_stores::{SessionStores,StoreResult}};
-use layer_ui::{UiSession, session_recovery::{ClaimedManifest, SessionCapture, SessionManifest, SessionRestore}};
-use std::{path::Path, sync::atomic::AtomicBool};
+use layer_ui::{UiSession, session_recovery::{ClaimedManifest, RecoveryStep, RestoreCause, RestoreChoice, RestoreTicket, SessionCapture, SessionDrawing, SessionManifest, SessionRecovery, SessionRestore}};
+use std::{path::{Path, PathBuf}, sync::{Mutex, MutexGuard, atomic::AtomicBool}};
 use std::time::{Duration, Instant};
 use std::{fs::File, os::fd::FromRawFd};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+const ATTEMPT_ALIAS: u64 = u64::MAX;
+
+struct AttemptStore { stores: SessionStores, binding: DrawingStore }
+impl Drop for AttemptStore {
+    fn drop(&mut self) { self.stores.release_binding(ATTEMPT_ALIAS); }
+}
+
+pub(crate) struct Recovery {
+    path: PathBuf,
+    stamp: layer_ui::SessionStamp,
+    recovered: bool,
+    owner: Mutex<SessionRecovery>,
+    published: Mutex<Option<SessionManifest>>,
+}
+struct Publication { replaced: bool, written: bool, error: Option<String> }
+impl Publication {
+    fn json(&self) -> String { serde_json::json!({"published": self.replaced, "error": self.error}).to_string() }
+}
+impl Recovery {
+    fn owner(&self) -> Result<MutexGuard<'_, SessionRecovery>, String> { self.owner.lock().map_err(error) }
+    fn publish(&self, published: &mut Option<SessionManifest>) -> Result<Publication, String> {
+        let manifest = self.owner()?.manifest().clone();
+        if published.as_ref() == Some(&manifest) { return Ok(Publication { replaced: true, written: false, error: None }); }
+        Ok(match manifest.publish_checked(&self.path) {
+            Ok(()) => { *published = Some(manifest); Publication { replaced: true, written: true, error: None } }
+            Err(failure) => { *published = None; Publication { replaced: failure.published, written: failure.published, error: Some(failure.error) } }
+        })
+    }
+    fn update<T>(&self, change: impl FnOnce(&mut SessionRecovery) -> Result<T, String>) -> Result<(T, Publication), String> {
+        let mut published = self.published.lock().map_err(error)?;
+        let value = change(&mut *self.owner()?)?;
+        Ok((value, self.publish(&mut published)?))
+    }
+    fn placeholder(&self, owner: &SessionRecovery, app: &crate::app::App) -> Option<u64> {
+        let selected = app.window.documents.selected();
+        (owner.replaceable(selected) && app.window.documents.order().len() == 1 && app.host.session.can_replace_startup_session(&self.stamp)).then_some(selected)
+    }
+    fn reserve(&self, owner: &SessionRecovery, app: &mut crate::app::App) -> Result<(), String> {
+        app.window.documents.reserve_identities(&owner.manifest().drawings.iter().map(|drawing| drawing.id).collect::<Vec<_>>())
+    }
+}
 
 struct SessionOwner { object: GlobalRef, vm: Arc<JavaVM>, failure: Rc<RefCell<Option<String>>> }
 impl Drop for SessionOwner {
@@ -22,7 +65,7 @@ impl Drop for SessionOwner {
 
 enum Work {
     Capture {capture:Option<Box<SessionCapture>>,stamp:Box<layer_ui::SessionStamp>},
-    Restore { environment: Box<OpenEnvironment>, candidates: Vec<(u64, Box<UiSession<Renderer>>)>, stamp: Box<layer_ui::SessionStamp>, pending: Option<Box<(SessionRestore,bool)>> },
+    Restore { environment: Box<OpenEnvironment>, pending: Option<Box<(SessionRestore,bool)>>, candidate: Option<Box<UiSession<Renderer>>>, storage: Option<AttemptStore> },
     Retired { _renderers: Vec<Box<layer_render_wgpu::WgpuRasterizer>> },
 }
 struct Task { generation: u64, work: Work }
@@ -170,52 +213,84 @@ pub extern "system" fn Java_art_capycanvas_Native_sessionCommit(mut env: JNIEnv,
 pub extern "system" fn Java_art_capycanvas_Native_sessionFailure(mut env: JNIEnv, _: JClass, handle: jlong, detail: JString, recovery: jboolean) -> jni::sys::jstring {
     crate::jni_entry!(env, handle, capy_app, {
     let result = read(&mut env,&detail).map(|detail| {
+        if recovery != 0 {return layer_ui::document_recovery_unavailable(capy_app.host.session.localization(),&detail);}
         capy_app.host.session.storage_failed(detail.clone());
-        let localization = capy_app.host.session.localization();
-        if recovery != 0 {layer_ui::document_recovery_unavailable(localization,&detail)}
-        else {layer_ui::document_storage_retained(localization,&detail)}
+        layer_ui::document_storage_retained(capy_app.host.session.localization(),&detail)
     });
     crate::android::string(&mut env,result)
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_art_capycanvas_Native_sessionRequireEmptyRetry(mut env: JNIEnv, _: JClass, handle: jlong) {
-    crate::jni_entry!(env, handle, capy_app, {
-    let result = {
-        let a = &mut *capy_app;
-        if a.window.documents.order().len() == 1 && a.host.session.can_replace_startup_session(&a.host.session.session_stamp()) {Ok(())}
-        else {Err(layer_ui::DocumentSessionError::DrawingsStillOpen.message(a.host.session.localization()))}
-    };
-    fail(&mut env,result)
-    })
+fn publication(env: &mut JNIEnv, result: Result<Publication, String>) -> jni::sys::jstring {
+    crate::android::string(env, result.map(|publication| publication.json()))
+}
+
+fn drawings(env: &mut JNIEnv, value: &JString) -> Result<Vec<SessionDrawing>, String> {
+    serde_json::from_str(&read(env, value)?).map_err(error)
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_art_capycanvas_Native_sessionReserveIdentities(mut env: JNIEnv, _: JClass, handle: jlong, identities: JString) {
-    crate::jni_entry!(env, handle, capy_app, {
+pub extern "system" fn Java_art_capycanvas_Native_sessionRecoveryClaim(mut env: JNIEnv, _: JClass, path: JString, placeholder: jlong, stamp: JString) -> jlong {
+    crate::jni_entry!(env, {
     let result = (|| {
-        let identities: Vec<u64> = serde_json::from_str(&read(&mut env,&identities)?).map_err(error)?;
-        capy_app.window.documents.reserve_identities(&identities)
+        let path = PathBuf::from(read(&mut env, &path)?);
+        let stamp = serde_json::from_str(&read(&mut env, &stamp)?).map_err(error)?;
+        let saved = match SessionManifest::read_claimed(&path)? {
+            ClaimedManifest::Ready(manifest) => manifest,
+            ClaimedManifest::Missing => SessionManifest::default(),
+            ClaimedManifest::SetAside { error, .. } => return Err(error),
+        };
+        let recovered = !saved.clean_exit;
+        let owner = SessionRecovery::claim(saved, Default::default(), (placeholder != 0).then_some(placeholder as u64))?;
+        crate::inspection::shared_owned(Recovery { path, stamp, recovered, owner: Mutex::new(owner), published: Mutex::new(None) })
     })();
-    fail(&mut env,result)
+    or_throw(&mut env, result, 0)
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_art_capycanvas_Native_sessionRestoreTask(mut env: JNIEnv, _: JClass, handle: jlong, stamp: JString) -> jlong {
-    crate::jni_entry!(env, handle, capy_app, {
+pub extern "system" fn Java_art_capycanvas_Native_sessionRecoveryFree(mut env: JNIEnv, _: JClass, recovery: jlong) {
+    crate::jni_entry!(env, {
+    crate::inspection::release::<Recovery>(recovery)?;
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_sessionRecoveryNext(mut env: JNIEnv, _: JClass, recovery: jlong, live: JString) -> jni::sys::jstring {
+    crate::jni_entry!(env, {
     let result = (|| {
-        let stamp: Option<layer_ui::SessionStamp> = serde_json::from_str(&read(&mut env, &stamp)?).map_err(error)?;
-        let a = &mut *capy_app;
-        let session = &a.host.session;
-        session.require_document_idle()?;
-        let environment = OpenEnvironment::capture(session,
-            a.window.documents.admission(&session.retained_document_tiles()),
-            a.host.renderer_options())?;
-        crate::inspection::owned(Task {
-            generation: a.gpu_generation,
-            work: Work::Restore { environment:Box::new(environment), candidates: Vec::new(), stamp: Box::new(stamp.unwrap_or_else(||session.session_stamp())), pending: None },
+        let live: Vec<String> = serde_json::from_str(&read(&mut env, &live)?).map_err(error)?;
+        let step = crate::inspection::shared::<Recovery>(recovery)?.owner()?.next(&live.iter().map(String::as_str).collect::<Vec<_>>());
+        Ok(match step {
+            RecoveryStep::Busy => serde_json::json!({"type": "busy"}),
+            RecoveryStep::Done => serde_json::json!({"type": "done"}),
+            RecoveryStep::Attempt(drawing) => serde_json::json!({"type": "attempt", "key": drawing.key}),
+            RecoveryStep::Choose(choices) => serde_json::json!({"type": "choose", "choices": choices.into_iter().map(|(drawing, cause)| serde_json::json!({
+                "key": drawing.key,
+                "cause": match cause {RestoreCause::Failed(cause) => Some(cause), RestoreCause::Interrupted {previous} => previous},
+            })).collect::<Vec<_>>()}),
+        }.to_string())
+    })();
+    crate::android::string(&mut env, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_sessionRecoveryBegin(mut env: JNIEnv, _: JClass, recovery: jlong, key: JString) -> jlong {
+    crate::jni_entry!(env, {
+    let result = (|| {
+        let key = read(&mut env, &key)?;
+        let recovery = crate::inspection::shared::<Recovery>(recovery)?;
+        let mut published = recovery.published.lock().map_err(error)?;
+        let (ticket, _) = recovery.owner()?.begin(&key)?;
+        let armed = recovery.publish(&mut published).and_then(|publication| {
+            if !publication.replaced { return Err(publication.error.unwrap_or_default()); }
+            recovery.owner()?.arm(&ticket)?;
+            crate::inspection::shared_owned(ticket.clone())
+        });
+        armed.or_else(|cause| {
+            recovery.owner()?.end(&ticket, Err(cause))?;
+            recovery.publish(&mut published).map(|_| 0)
         })
     })();
     or_throw(&mut env, result, 0)
@@ -223,19 +298,118 @@ pub extern "system" fn Java_art_capycanvas_Native_sessionRestoreTask(mut env: JN
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_art_capycanvas_Native_sessionRead(mut env: JNIEnv, _: JClass, task: jlong, store: jlong,id:jlong,key:JString,recovered: jboolean) -> jni::sys::jstring {
+pub extern "system" fn Java_art_capycanvas_Native_sessionRecoveryEnd(mut env: JNIEnv, _: JClass, recovery: jlong, ticket: jlong, live: jlong, cause: JString) -> jni::sys::jstring {
+    crate::jni_entry!(env, {
+    let result = (|| {
+        let outcome = if cause.is_null() {Ok(live as u64)} else {Err(read(&mut env, &cause)?)};
+        let ticket = crate::inspection::shared::<RestoreTicket>(ticket).and_then(|shared| crate::inspection::release::<RestoreTicket>(ticket).map(|()| shared))?;
+        crate::inspection::shared::<Recovery>(recovery)?.update(|owner| owner.end(&ticket, outcome)).map(|(_, publication)| publication)
+    })();
+    publication(&mut env, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_sessionRecoveryChoose(mut env: JNIEnv, _: JClass, recovery: jlong, key: JString, choice: JString) -> jni::sys::jstring {
+    crate::jni_entry!(env, {
+    let result = (|| {
+        let key = read(&mut env, &key)?;
+        let choice = match read(&mut env, &choice)?.as_str() {
+            "retry" => RestoreChoice::Retry, "discard" => RestoreChoice::Discard, "later" => RestoreChoice::Later,
+            other => return Err(format!("Unknown restore choice {other}")),
+        };
+        crate::inspection::shared::<Recovery>(recovery)?.update(|owner| owner.choose(&key, choice)).map(|(_, publication)| publication)
+    })();
+    publication(&mut env, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_sessionRecoveryStage(mut env: JNIEnv, _: JClass, recovery: jlong, live: JString, active: jlong) -> jni::sys::jstring {
+    crate::jni_entry!(env, {
+    let result = drawings(&mut env, &live).and_then(|live| crate::inspection::shared::<Recovery>(recovery)?
+        .update(|owner| owner.stage(live, active as u64)).map(|(_, publication)| publication));
+    publication(&mut env, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_sessionRecoveryCheckpoint(mut env: JNIEnv, _: JClass, recovery: jlong, live: JString, active: jlong, clean_exit: jboolean) -> jni::sys::jstring {
+    crate::jni_entry!(env, {
+    let result = (|| {
+        let live = drawings(&mut env, &live)?;
+        let recovery = crate::inspection::shared::<Recovery>(recovery)?;
+        let (manifest, publication) = recovery.update(|owner| owner.checkpoint(live, active as u64, clean_exit != 0))?;
+        if publication.written && publication.error.is_none() && let Some(directory) = recovery.path.parent() {
+            let reachable = manifest.drawings.into_iter().map(|drawing| drawing.key).collect();
+            pollster::block_on(layer_core::package::session_store::collect_unreferenced_stores(directory, &reachable, &AtomicBool::new(false)));
+        }
+        Ok(publication)
+    })();
+    publication(&mut env, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_sessionRecoveryClose(mut env: JNIEnv, _: JClass, recovery: jlong, key: JString) -> jni::sys::jstring {
+    crate::jni_entry!(env, {
+    let result = read(&mut env, &key).and_then(|key| crate::inspection::shared::<Recovery>(recovery)?
+        .update(|owner| owner.close(&key)).map(|(_, publication)| publication));
+    publication(&mut env, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_sessionRecoveryLive(mut env: JNIEnv, _: JClass, handle: jlong, recovery: jlong) -> jni::sys::jstring {
+    crate::jni_entry!(env, handle, capy_app, {
+    let result = (|| {
+        let a = &mut *capy_app;
+        let recovery = crate::inspection::shared::<Recovery>(recovery)?;
+        let owner = recovery.owner()?;
+        recovery.reserve(&owner, a)?;
+        let placeholder = recovery.placeholder(&owner, a);
+        let tabs: Vec<u64> = a.window.documents.order().iter().copied().filter(|id| Some(*id) != placeholder).collect();
+        Ok(serde_json::json!({"tabs": tabs, "selected": a.window.documents.selected()}).to_string())
+    })();
+    crate::android::string(&mut env, result)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_sessionRestoreTask(mut env: JNIEnv, _: JClass, handle: jlong) -> jlong {
+    crate::jni_entry!(env, handle, capy_app, {
+    let result = (|| {
+        let a = &mut *capy_app;
+        let session = &a.host.session;
+        let environment = OpenEnvironment::capture(session,
+            a.window.documents.admission(&session.retained_document_tiles()),
+            a.host.renderer_options())?;
+        crate::inspection::owned(Task {
+            generation: a.gpu_generation,
+            work: Work::Restore { environment: Box::new(environment), pending: None, candidate: None, storage: None },
+        })
+    })();
+    or_throw(&mut env, result, 0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_Native_sessionRead(mut env: JNIEnv, _: JClass, task: jlong, store: jlong, recovery: jlong, key: JString) -> jni::sys::jstring {
     crate::jni_entry!(env, {
     let mut task_owner = crate::inspection::borrow::<Task>(task)?;let task=&mut *task_owner;
     let stores=crate::inspection::borrow::<SessionStores>(store)?.clone();let key=read(&mut env,&key)?;
+    let recovered = crate::inspection::shared::<Recovery>(recovery)?.recovered;
     let result = crate::inspection::on_worker("capy-session-read", "Session worker failed", move || {
-        let Work::Restore { environment, pending, .. } = &mut task.work else { return Err("Not a session restore".into()); };
+        let Work::Restore { environment, pending, storage, .. } = &mut task.work else { return Err("Not a session restore".into()); };
         if pending.is_some() {return Err("Session restore already read".into());}
-        stores.adopt(id as u64,&key)?;
-        environment.use_store(&stores,id as u64)?;
-        let StoreResult::Restored {session,recovered_previous}=stores.restore(id as u64,environment.limits())?.wait_on_worker()? else {return Err("Unexpected drawing storage reply".into());};
+        let binding = stores.adopt(ATTEMPT_ALIAS, &key)?;
+        let attempt = AttemptStore { stores: stores.clone(), binding: binding.clone() };
+        environment.use_store(&stores, ATTEMPT_ALIAS)?;
+        let StoreResult::Restored {session,recovered_previous}=stores.restore_bound(&binding,environment.limits())?.wait_on_worker()? else {return Err("Unexpected drawing storage reply".into());};
         let restored = *session.ok_or("The drawing has no complete session copy")?;
         let location = serde_json::to_string(&restored.state.location.as_ref().filter(|_|restored.state.destination.is_some())).map_err(error)?;
-        *pending = Some(Box::new((restored,recovered != 0 || recovered_previous)));
+        *pending = Some(Box::new((restored, recovered || recovered_previous)));
+        *storage = Some(attempt);
         Ok(location)
     });
     crate::android::string(&mut env,result)
@@ -258,13 +432,13 @@ pub extern "system" fn Java_art_capycanvas_Native_sessionObserve(mut env: JNIEnv
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_art_capycanvas_Native_sessionPrepare(mut env: JNIEnv, _: JClass, task: jlong, id: jlong, observed: JString) {
+pub extern "system" fn Java_art_capycanvas_Native_sessionPrepare(mut env: JNIEnv, _: JClass, task: jlong, observed: JString) {
     crate::jni_entry!(env, {
     let result = (|| {
         let observed: Option<layer_ui::DestinationFingerprint> = serde_json::from_str(&read(&mut env,&observed)?).map_err(error)?;
         let mut task_owner = crate::inspection::borrow::<Task>(task)?;let task=&mut *task_owner;
         crate::inspection::on_worker("capy-session-open", "Session worker failed", move || {
-            let Work::Restore { environment, candidates, pending, .. } = &mut task.work else { return Err("Not a session restore".into()); };
+            let Work::Restore { environment, pending, candidate, .. } = &mut task.work else { return Err("Not a session restore".into()); };
             let (restored,recovered) = *pending.take().ok_or("Session restore is not read")?;
             let mut prepared = environment.prepare(restored.document().clone(), || false)?;
             prepared.restore_session(restored, recovered, observed)?;
@@ -275,7 +449,7 @@ pub extern "system" fn Java_art_capycanvas_Native_sessionPrepare(mut env: JNIEnv
                 if Instant::now() >= deadline { return Err("Session canvas preparation timed out".into()); }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            candidates.push((id as u64, prepared));
+            *candidate = Some(prepared);
             Ok(())
         })
     })();
@@ -284,49 +458,39 @@ pub extern "system" fn Java_art_capycanvas_Native_sessionPrepare(mut env: JNIEnv
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_art_capycanvas_Native_sessionAdopt(mut env: JNIEnv, _: JClass, handle: jlong, task: jlong, active: jlong, reserved: JString) -> jni::sys::jstring {
+pub extern "system" fn Java_art_capycanvas_Native_sessionAdopt(mut env: JNIEnv, _: JClass, handle: jlong, task: jlong, recovery: jlong, ticket: jlong) -> jni::sys::jstring {
     crate::jni_entry!(env, handle, capy_app, {
     let result = (|| {
-        let reserved: Vec<u64> = serde_json::from_str(&read(&mut env,&reserved)?).map_err(error)?;
         let a = &mut *capy_app;
+        let recovery = crate::inspection::shared::<Recovery>(recovery)?;
+        let ticket = crate::inspection::shared::<RestoreTicket>(ticket)?;
         let mut task_owner = crate::inspection::borrow::<Task>(task)?;let task=&mut *task_owner;
         if task.generation != a.gpu_generation { return Err("The canvas changed while restoring".into()); }
-        let Work::Restore { candidates, stamp, .. } = &mut task.work else { return Err("Session restore is not prepared".into()); };
-        let mut ids = std::collections::BTreeMap::new();
-        let replace = a.window.documents.order().len() == 1 && a.host.session.can_replace_startup_session(stamp);
-        let retired = if replace {
-            for(id,_)in candidates.iter() { ids.insert(*id,*id); }
-            a.window.restore_sessions(&mut a.host, candidates, active as u64, stamp.as_ref().clone(), |s| s)?
-        } else {
-            let (mapping, retired) = a.window.append_restored_sessions(&mut a.host, candidates, |s| s)?;
-            ids.extend(mapping);
-            retired
+        let Work::Restore { candidate, storage, .. } = &mut task.work else { return Err("Session restore is not prepared".into()); };
+        let (id, replace) = {
+            let owner = recovery.owner()?;
+            if !owner.armed(&ticket) { return Err("This restore already ended".into()); }
+            let id = owner.manifest().drawings.iter().find(|drawing| drawing.key == ticket.key()).ok_or("The drawing is not part of this editing session")?.id;
+            (id, recovery.placeholder(&owner, a).is_some())
         };
-        a.window.documents.reserve_identities(&reserved)?;
+        let (live, retired) = if replace {
+            let mut candidates = vec![(id, candidate.take().ok_or("Session restore is not prepared")?)];
+            let restored = a.window.restore_sessions(&mut a.host, &mut candidates, id, recovery.stamp.clone(), |s| s);
+            *candidate = candidates.pop().map(|(_, unused)| unused);
+            let retired = restored?;
+            a.document_retired();a.project_adopted();
+            (id, retired)
+        } else {
+            let (live, retired) = a.window.hydrate_restored(&mut a.host, candidate, id, |s| s)?;
+            (live, retired.into_iter().collect())
+        };
+        let attempt = storage.take().ok_or("Session restore is not read")?;
         task.work = Work::Retired { _renderers: retired };
-        if replace {a.document_retired();a.project_adopted();}
-        serde_json::to_string(&serde_json::json!({"ids":ids,"preserved":!replace})).map_err(error)
+        attempt.stores.adopt_binding(live, attempt.binding.clone())?;
+        recovery.reserve(&*recovery.owner()?, a)?;
+        Ok(serde_json::json!({"id": live, "replaced": replace}).to_string())
     })();
     crate::android::string(&mut env, result)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_art_capycanvas_Native_sessionHydrate(mut env: JNIEnv, _: JClass, handle: jlong, task: jlong, id: jlong) -> jlong {
-    crate::jni_entry!(env, handle, capy_app, {
-    let result = (|| {
-        let a = &mut *capy_app;
-        let mut task_owner = crate::inspection::borrow::<Task>(task)?;let task=&mut *task_owner;
-        if task.generation != a.gpu_generation { return Err("The canvas changed while restoring".into()); }
-        let Work::Restore {candidates,..} = &mut task.work else {return Err("Session restore is not prepared".into());};
-        if candidates.len()!=1 {return Err("Expected one restored drawing".into());}
-        let (_,candidate)=candidates.pop().unwrap();
-        let mut candidate=Some(candidate);
-        let (restored,retired)=a.window.hydrate_restored(&mut a.host,&mut candidate,id as u64,|s|s)?;
-        task.work=Work::Retired {_renderers:retired.into_iter().collect()};
-        Ok(restored as jlong)
-    })();
-    or_throw(&mut env,result,0)
     })
 }
 
@@ -338,15 +502,6 @@ pub extern "system" fn Java_art_capycanvas_Native_sessionFree(mut env: JNIEnv, _
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_art_capycanvas_Native_sessionManifestRead(mut env: JNIEnv, _: JClass, path: JString) -> jni::sys::jstring {
-    crate::jni_entry!(env, {
-    let result = read(&mut env, &path).and_then(|path| SessionManifest::read(Path::new(&path)).map_err(error))
-        .and_then(|manifest| serde_json::to_string(&manifest).map_err(error));
-    crate::android::string(&mut env, result)
-    })
-}
-
-#[unsafe(no_mangle)]
 pub extern "system" fn Java_art_capycanvas_Native_sessionManifestClaim(mut env: JNIEnv, _: JClass, path: JString) -> jni::sys::jstring {
     crate::jni_entry!(env, {
     let result = read(&mut env, &path).and_then(|path| SessionManifest::read_claimed(Path::new(&path))).and_then(|claimed| serde_json::to_string(&match claimed {
@@ -354,21 +509,6 @@ pub extern "system" fn Java_art_capycanvas_Native_sessionManifestClaim(mut env: 
         ClaimedManifest::SetAside { error, .. } => serde_json::json!({"set_aside": error}),
         ClaimedManifest::Missing => serde_json::json!({}),
     }).map_err(error));
-    crate::android::string(&mut env, result)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_art_capycanvas_Native_sessionManifestWrite(mut env: JNIEnv, _: JClass, path: JString, value: JString) -> jni::sys::jstring {
-    crate::jni_entry!(env, {
-    let result = (|| {
-        let path = read(&mut env, &path)?;
-        let manifest: SessionManifest = serde_json::from_str(&read(&mut env, &value)?).map_err(error)?;
-        let (published,diagnostic) = match manifest.publish_checked(Path::new(&path)) {
-            Ok(()) => (true,None),Err(failure) => (failure.published,Some(failure.error)),
-        };
-        serde_json::to_string(&serde_json::json!({"published":published,"error":diagnostic})).map_err(error)
-    })();
     crate::android::string(&mut env, result)
     })
 }
@@ -399,19 +539,6 @@ pub extern "system" fn Java_art_capycanvas_Native_sessionCollect(mut env: JNIEnv
         Ok(())
     })();
     fail(&mut env, result)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_art_capycanvas_Native_sessionManifestUpdate(mut env: JNIEnv, _: JClass, state: JString, event: JString) -> jni::sys::jstring {
-    crate::jni_entry!(env, {
-    let result = (|| {
-        let state = read(&mut env, &state)?;
-        let event = serde_json::from_str(&read(&mut env, &event)?).map_err(error)?;
-        let next = layer_ui::session_recovery::session_manifest_update(&state, event)?;
-        serde_json::to_string(&next).map_err(error)
-    })();
-    crate::android::string(&mut env, result)
     })
 }
 

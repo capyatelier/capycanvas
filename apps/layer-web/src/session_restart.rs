@@ -12,7 +12,7 @@ impl Drop for PendingBinding {fn drop(&mut self) {if let Some(id)=self.id.take()
 #[wasm_bindgen]
 pub struct WebSessionProject {session:Option<Box<UiSession<AttachedRenderer>>>,lost:Arc<std::sync::Mutex<Option<String>>>,binding:PendingBinding}
 #[derive(Serialize)]
-struct SessionAdoption {id:u64,change:layer_ui::UiChange}
+struct SessionAdoption {id:u64,replaced:bool,change:layer_ui::UiChange}
 
 #[wasm_bindgen]
 impl WebApp {
@@ -29,9 +29,9 @@ impl WebApp {
         let id=self.documents.upcoming_id();self.documents.reserve_identities(&[id]).map_err(js)?;
         let binding=PendingBinding {stores:self.stores.clone(),id:Some(id)};
         Ok(future_to_promise(async move {
-            let Some(key)=legacy_import::ensure_copy(&binding.stores,&key).await.map_err(js)? else {return Ok(JsValue::NULL);};
+            let key=legacy_import::ensure_copy(&binding.stores,&key).await.map_err(js)?.ok_or_else(||js(store_transport::DRAWING_IN_USE))?;
             binding.stores.bind(id,Some(&key)).map_err(js)?;
-            let Some(_ownership)=store_transport::transport(&format!("drawings/{key}")).await.map_err(js)? else {return Ok(JsValue::NULL);};
+            let _ownership=store_transport::transport(&format!("drawings/{key}")).await.map_err(js)?.ok_or_else(||js(store_transport::DRAWING_IN_USE))?;
             let reply=binding.stores.restore(id,layer_core::ProjectLimits::for_import()).map_err(js)?;
             let StoreResult::Restored {session,recovered_previous}=reply.await.map_err(js)? else {return Err(js("Invalid restore completion"));};
             let restore=*session.ok_or_else(||js("The saved drawing is missing"))?;
@@ -44,23 +44,24 @@ impl WebApp {
             Ok(WebSessionProject {session:Some(Box::new(candidate)),lost,binding}.into())
         }))
     }
-    pub fn adopt_session_restart(&mut self,mut project:WebSessionProject,initial:JsValue,identity:u64,activate:bool)->Result<JsValue,JsValue> {
+    pub fn adopt_session_restart(&mut self,mut project:WebSessionProject,initial:JsValue,identity:u64,replace:bool)->Result<JsValue,JsValue> {
         let lost=self.gpu_owner().ok_or_else(||js("Canvas unavailable"))?;
         if !Arc::ptr_eq(&lost,&project.lost)||lost.lock().unwrap().is_some(){return Err(js("The canvas changed while restoring the drawing"));}
+        if self.session.state().document_file.close_ready {return Err(js(layer_ui::DocumentTransportRefusal::RestoreOperation.message(self.session.localization())));}
         self.documents.reserve_identities(&[identity]).map_err(js)?;
         let initial=serde_wasm_bindgen::from_value(initial).map_err(js)?;
-        let replace=self.documents.order().len()==1&&self.session.can_replace_startup_session(&initial);
+        let replace=replace&&self.documents.order().len()==1&&self.session.can_replace_startup_session(&initial)&&self.document_park_ready()?;
         let mut candidate=*project.session.take().ok_or_else(||js("Drawing checkpoint was already adopted"))?;
         candidate.set_document_replacement(false);candidate.inherit_restored_window_state(&self.session).map_err(js)?;
         let config=&self.surface.as_ref().ok_or_else(||js("Canvas unavailable"))?.config;
         candidate.renderer_mut().resize_surface(config.width,config.height).map_err(js)?;
-        if !activate || !replace {
+        if !replace {
             let tiles=candidate.park_document().map_err(js)?;candidate.renderer_mut().0.take();
             let id=if self.documents.order().contains(&identity){self.documents.append_parked(candidate,tiles,self.session.localization())}else{
                 self.documents.append_parked_with_id(identity,candidate,tiles,self.session.localization()).map_err(|(reason,_)|js(reason))?;identity
             };
             project.binding.adopt(id);
-            return serialize(&SessionAdoption{id,change:layer_ui::UiChange{revision:self.session.state().revision,regions:layer_ui::regions::DOCUMENT,..Default::default()}});
+            return serialize(&SessionAdoption{id,replaced:false,change:layer_ui::UiChange{revision:self.session.state().revision,regions:layer_ui::regions::DOCUMENT,..Default::default()}});
         }
         self.session.park_document().map_err(js)?;
         self.session.renderer_mut().0.take();
@@ -69,7 +70,7 @@ impl WebApp {
         if let Some(control)=self.tone.pending.take(){control.cancel();}
         self.tone=Default::default();self.proof=Default::default();self.startup = Default::default();
         project.binding.adopt(identity);
-        serialize(&SessionAdoption{id:identity,change:layer_ui::UiChange{revision:self.session.state().revision,regions:layer_ui::regions::ALL,canvas_wake:true,..Default::default()}})
+        serialize(&SessionAdoption{id:identity,replaced:true,change:layer_ui::UiChange{revision:self.session.state().revision,regions:layer_ui::regions::ALL,canvas_wake:true,..Default::default()}})
     }
     pub fn restore_session_order(&mut self,order:JsValue)->Result<JsValue,JsValue> {
         let order:Vec<u64>=serde_wasm_bindgen::from_value(order).map_err(js)?;

@@ -69,7 +69,7 @@ pub use import_policy::{AssetWriteFuture,AssetWriteFn,FileDropRefusal, ImageImpo
 pub mod recovery;
 pub use session::session_recovery;
 pub use session::session_destination::{DestinationExpectation,FingerprintWriter};
-pub use session_recovery::{SessionCapture,SessionRestore,SessionDocumentState,SessionStamp,SessionCamera,SessionManifest,SessionDrawing,SessionRestoreAttempt,SessionManifestEvent,DestinationFingerprint,session_manifest_update,CHECKPOINT_INTERVAL_MS,MAX_SESSION_DRAWING_ID};
+pub use session_recovery::{SessionCapture,SessionRestore,SessionDocumentState,SessionStamp,SessionCamera,SessionManifest,SessionDrawing,SessionRestoreAttempt,SessionRecovery,RecoveryStep,RestoreChoice,RestoreCause,RestoreTicket,DestinationFingerprint,CHECKPOINT_INTERVAL_MS,MAX_SESSION_DRAWING_ID};
 mod workspace_update;
 pub use workspace_update::*;
 mod eyedropper;

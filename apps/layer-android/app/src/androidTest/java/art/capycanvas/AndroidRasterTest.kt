@@ -397,7 +397,7 @@ class AndroidRasterTest {
         val selected=tabs().getLong("selected")
         val key=Native.sessionBind(stores,selected)
         val window=device.recovery.walkTopDown().single {file ->
-            file.name == "session.json" && JSONObject(Native.sessionManifestRead(file.absolutePath)).array("drawings").objects()
+            file.name == "session.json" && JSONObject(file.readText()).array("drawings").objects()
                 .any {it.getLong("id") == selected && it.getString("key") == key}
         }
         assertNotEquals("Recovery copy has its own drawing key",key,name)
@@ -413,24 +413,32 @@ class AndroidRasterTest {
             finally {Native.sessionStoresFree(stores)}
         } finally {Native.sessionFree(capture)}
     }
-    private fun restoreSessionTask(directory: File, id: Long = 1): Long {
-        val task = native {Native.sessionRestoreTask(it)}
+    private fun restoreSession(directory: File, beforeAdopt: () -> Unit = {}) {
+        val recovery = host.recovery.handle
+        val member = JSONObject(File(directory.parentFile,"session.json").readText()).array("drawings").objects().firstOrNull {it.getString("key") == directory.name}
+        val row = obj("id" to (member?.getLong("id") ?: tabs().getLong("upcoming_id")),"key" to directory.name)
+        val staged = JSONObject(Native.sessionRecoveryStage(recovery,org.json.JSONArray(listOf(row)).toString(),0))
+        assertTrue("Copy staged: $staged",staged.isNull("error"))
+        val ticket = Native.sessionRecoveryBegin(recovery,directory.name)
+        assertNotEquals("Restore attempt began",0L,ticket)
+        var task = 0L
+        var live = 0L
         try {
-            val stores = Native.sessionStoresOpen(checkNotNull(directory.parentFile).absolutePath)
-            try {
-                val key=Native.sessionBind(stores,id,directory.name)
-                val location=Native.sessionRead(task,stores,id,key,true)
-                val observed=host.documents.observeDestination(location.takeUnless {it=="null"}?.let {JSONObject(it).getString("uri")},task)
-                Native.sessionPrepare(task,id,observed)
-            } finally {Native.sessionStoresFree(stores)}
-        } catch(e:Exception) {Native.sessionFree(task);throw e}
-        return task
-    }
-    private fun adoptSession(task: Long, id: Long = 1) {
-        compose.waitUntil(120_000) {tick();native {JSONObject(Native.documentTabs(it,obj("op" to "ready").toString())).getBoolean("park")}}
-        val result = native {JSONObject(Native.sessionAdopt(it,task,id,"[]"))}
-        val selected = result.getJSONObject("ids").getLong(id.toString())
-        if(result.getBoolean("preserved"))runBlocking {kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {host.drawingTabs.selectRestored(selected)}}
+            task = native {Native.sessionRestoreTask(it)}
+            val stores = runBlocking {kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {host.recovery.storeCoordinator()}}
+            val location = Native.sessionRead(task,stores,recovery,directory.name)
+            val observed = host.documents.observeDestination(location.takeUnless {it=="null"}?.let {JSONObject(it).getString("uri")},task)
+            Native.sessionPrepare(task,observed)
+            beforeAdopt()
+            live = native {JSONObject(Native.sessionAdopt(it,task,recovery,ticket))}.getLong("id")
+        } finally {
+            try {assertTrue(JSONObject(Native.sessionRecoveryEnd(recovery,ticket,live,if(live == 0L) "Test restore stopped" else null)).isNull("error"))}
+            finally {if(task != 0L)Native.sessionFree(task)}
+        }
+        if(tabs().getLong("selected") != live) {
+            compose.runOnUiThread {host.drawingTabs.select(live)}
+            compose.waitUntil(120_000) {!host.drawingTabs.switching&&tabs().getLong("selected") == live}
+        }
         compose.runOnUiThread {host.documentChanged()}
     }
     private fun saveTask(name: String): Pair<Long,Int> {
@@ -1082,10 +1090,7 @@ class AndroidRasterTest {
         }
         val activation=native {Native.documentSwitch(it,0,true)}
         if(activation!=0L) try {Native.documentResumeWork(activation);native {Native.documentResume(it,activation)}} finally {Native.documentResumeFree(activation)}
-        val restore=restoreSessionTask(recovery)
-        try {
-            adoptSession(restore)
-        } finally {Native.sessionFree(restore)}
+        restoreSession(recovery)
         compose.waitUntil(60_000) {!tick()}
         assertTrue("Recovery restores the 61 MP mask",native {state(it).getJSONObject("layer_tools").getBoolean("has_selection")})
         assertNull(host.actionError);assertNull(host.failure)
@@ -1656,8 +1661,7 @@ class AndroidRasterTest {
         compose.runOnUiThread{host.restartCanvas()};compose.waitUntil(60_000){host.surfaceReady&&host.snapshot?.optBoolean("brush_ready")==true};ready()
         assertEquals(original,histogram());assertEquals(changed,form().getJSONObject("rendition").toString());assertEquals(hash(sdr),hash(png("hdr-recovered-sdr.png")))
         save("hdr-after-gpu-recovery.capy")
-        val restore=restoreSessionTask(recovery)
-        try{adoptSession(restore)}finally{Native.sessionFree(restore)}
+        restoreSession(recovery)
         refresh();ready();assertEquals(original,histogram());assertTrue(native{state(it).getJSONObject("document_file").getBoolean("modified")})
         scenario.recreate();scenario.onActivity{activity=it};compose.waitUntil(60_000){host.surfaceReady};refresh();ready();assertEquals(original,histogram())
         open(File(files,"hdr-exact.exr"));refresh();ready();val exact=JSONObject(histogram());assertEquals("F32",exact.getJSONObject("color").getString("depth"));assertTrue(exact.getJSONArray("channels").objects().any{it.getLong("below")>0})
@@ -2986,8 +2990,7 @@ class AndroidRasterTest {
         println("PASS hidden attached animation is idle")
         val recovery = recoveryDirectory("attached-motion-blur-session")
         captureSession(recovery)
-        val restore = restoreSessionTask(recovery)
-        try { adoptSession(restore) } finally { Native.sessionFree(restore) }
+        restoreSession(recovery)
         assertEquals(owner, row(blur).getJSONObject("relationship").getLong("target"))
         invoke("redo"); assertEquals("Renamed owner", row(owner).getString("label"))
         invoke("undo"); assertEquals("Clipped owner", row(owner).getString("label"))
@@ -4321,8 +4324,7 @@ class AndroidRasterTest {
             assertEquals(undone, poses())
             val recovery = recoveryDirectory("$theme-objects-session")
             captureSession(recovery)
-            val restore = restoreSessionTask(recovery)
-            try { adoptSession(restore) } finally { Native.sessionFree(restore) }
+            restoreSession(recovery)
             assertEquals("Recovery keeps the undone state", undone, poses())
             invoke("redo"); assertEquals("Recovered Redo restores the edit", edited, poses())
             assertSamePixels("$theme: recovered pixels", editedPixels, png("$theme-recovered.png"))
@@ -5054,8 +5056,7 @@ class AndroidRasterTest {
         invoke("undo"); assertEquals(original, poses())
         val recovery = recoveryDirectory("objects-history-session")
         captureSession(recovery)
-        val restore = restoreSessionTask(recovery)
-        try { adoptSession(restore) } finally { Native.sessionFree(restore) }
+        restoreSession(recovery)
         sharedSources(); assertEquals(original, poses())
         invoke("redo"); assertEquals(edited, poses())
         assertEquals(editedPixels, hash(png("objects-recovered.png")))
@@ -5178,19 +5179,16 @@ class AndroidRasterTest {
         val recovery=recoveryDirectory("atomic-recovery-session")
         val capturedFile=native {state(it).getJSONObject("document_file")}
         captureSession(recovery)
-        val stale=restoreSessionTask(recovery)
         try {
-            compose.runOnUiThread {host.restartCanvas()}
-            try { compose.waitUntil(15_000) {host.surfaceReady && host.snapshot?.optBoolean("brush_ready")==true} }
-            catch(e: Exception) { throw AssertionError("Restart: surface=${host.surfaceReady}; brush=${host.snapshot?.optBoolean("brush_ready")}; failure=${host.failure}; activity=${scenario.state}; focus=${activity.hasWindowFocus()}", e) }
-            try {native {Native.sessionAdopt(it,stale,1,"[]")};fail("Candidate from the retired device was adopted")}
-            catch(e: IllegalStateException) {assertTrue(e.message.orEmpty().contains("canvas changed"))}
-            assertEquals(hash(firstPng),hash(png("stale-candidate-retained.png")))
-        } finally {Native.sessionFree(stale)}
-        val restore=restoreSessionTask(recovery)
-        try {
-            adoptSession(restore)
-        } finally {Native.sessionFree(restore)}
+            restoreSession(recovery) {
+                compose.runOnUiThread {host.restartCanvas()}
+                try { compose.waitUntil(15_000) {host.surfaceReady && host.snapshot?.optBoolean("brush_ready")==true} }
+                catch(e: Exception) { throw AssertionError("Restart: surface=${host.surfaceReady}; brush=${host.snapshot?.optBoolean("brush_ready")}; failure=${host.failure}; activity=${scenario.state}; focus=${activity.hasWindowFocus()}", e) }
+            }
+            fail("Candidate from the retired device was adopted")
+        } catch(e: IllegalStateException) {assertTrue(e.message.orEmpty().contains("canvas changed"))}
+        assertEquals(hash(firstPng),hash(png("stale-candidate-retained.png")))
+        restoreSession(recovery)
         tick()
         assertEquals(hash(firstPng),hash(png("recovered.png")))
         assertTrue(selectionVisible())
@@ -5212,7 +5210,7 @@ class AndroidRasterTest {
         scenario.close(); launch()
         compose.waitUntil(120_000) {host.recovery.ready && !host.recovery.working}
         assertNotSame(retained,host)
-        assertNull(host.recovery.candidate); assertNull(host.actionError)
+        assertNull(host.recovery.choice); assertNull(host.actionError)
         assertEquals(expectedTabs,tabs().array("tabs").objects().map {it.getString("title")})
         assertEquals(expectedSelected,tabs().getLong("selected"))
         assertEquals(hash(firstPng),hash(png("controller-restored.png")))
@@ -5316,7 +5314,7 @@ class AndroidRasterTest {
         assertNull(host.actionError)
         scenario.close();launch()
         compose.waitUntil(120_000){host.recovery.ready&&!host.recovery.working}
-        assertNull(host.failure);assertNull(host.actionError);assertNull(host.recovery.candidate)
+        assertNull(host.failure);assertNull(host.actionError);assertNull(host.recovery.choice)
         compose.onNodeWithTag("recover-drawing").assertDoesNotExist()
         assertEquals(expected,tabs().array("tabs").objects().map{it.getLong("id")})
         assertEquals(second,tabs().getLong("selected"))
@@ -5337,40 +5335,48 @@ class AndroidRasterTest {
         activity.getExternalFilesDir(null)!!.resolve("drawing-tabs-recovery.txt").writeText("PASS automatic multiple-tab restore, order, active drawing, independent bounded undo/redo and modified state")
     }
 
-    @Test fun failedInactiveSessionRetriesWithoutLosingNewDrawing() {
+    @Test fun failedInactiveSessionIsOfferedThenAttemptedAgainAtNextStart() {
         compose.waitUntil(120_000) {host.recovery.ready}
         fun command(name:String) {native {Native.dispatch(it,obj("type" to "invoke","command" to name).toString())};tick()}
+        fun flush() = assertTrue(runBlocking {kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {host.recovery.flush()}})
+        fun relaunch() {launch();compose.waitUntil(120_000) {host.recovery.ready&&!host.recovery.working}}
         command("add_layer")
         val first = tabs().getLong("selected")
         host.newDocument(640,480);refresh();command("add_layer");command("add_layer")
         val failed = tabs().getLong("selected")
         val failedLayers = native {state(it).array("layers").length()}
-        assertTrue(runBlocking {kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {host.recovery.flush()}})
-        scenario.close()
+        flush();scenario.close()
         val session = device.recovery.walkTopDown().first {it.name == "session.json"}
         awaitSessionRelease(session)
-        val row = JSONObject(Native.sessionManifestRead(session.absolutePath)).array("drawings").objects().first {it.getLong("id") == failed}
+        val row = JSONObject(session.readText()).array("drawings").objects().first {it.getLong("id") == failed}
         val generations = File(session.parentFile,row.getString("key")+"/generations").listFiles().orEmpty().filter {it.extension == "json"}.associateWith {it.readBytes()}
         assertTrue(generations.isNotEmpty())
         generations.keys.forEach {it.writeText("broken checkpoint")}
-        launch();compose.waitUntil(120_000) {host.recovery.ready&&!host.recovery.working}
-        assertNotNull(host.recovery.candidate);assertNotNull(host.actionError)
-        compose.runOnUiThread {host.clearActionError()}
+        relaunch()
+        val offered = checkNotNull(host.recovery.choice)
+        assertEquals(row.getString("key"),offered.key);assertTrue(offered.cause.isNotEmpty());assertNull(host.actionError)
         assertEquals(listOf(first),ids())
+        compose.onNodeWithTag("recovery-later").performClick()
+        compose.waitUntil(120_000) {!host.recovery.working&&host.recovery.choice == null}
         host.newDocument(320,240);refresh();command("add_layer")
         val added = tabs().getLong("selected")
         assertNotEquals(failed,added)
+        flush();scenario.close();awaitSessionRelease(session)
+        assertEquals(0,JSONObject(session.readText()).array("blocked").length())
+        relaunch()
+        assertEquals("The failed drawing is attempted again at the next start",row.getString("key"),host.recovery.choice?.key)
+        assertTrue(checkNotNull(host.recovery.choice).cause.isNotEmpty());assertNull(host.actionError)
+        assertEquals(setOf(first,added),ids().toSet())
         val before = native {state(it).getJSONObject("document_file").getLong("revision")}
         generations.forEach {(file,bytes)->file.writeBytes(bytes)}
-        compose.runOnUiThread {host.recovery.recover()}
-        compose.waitUntil(120_000) {!host.recovery.working&&host.recovery.candidate == null&&failed in ids()}
+        compose.onNodeWithTag("recover-drawing").performClick()
+        compose.waitUntil(120_000) {!host.recovery.working&&host.recovery.choice == null&&failed in ids()}
         assertNull(host.failure);assertNull(host.actionError)
         assertEquals(added,tabs().getLong("selected"))
         assertEquals(before,native {state(it).getJSONObject("document_file").getLong("revision")})
         assertEquals(setOf(first,failed,added),ids().toSet())
-        assertTrue(runBlocking {kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {host.recovery.flush()}})
-        scenario.close();launch();compose.waitUntil(120_000) {host.recovery.ready&&!host.recovery.working}
-        assertNull(host.recovery.candidate);assertEquals(setOf(first,failed,added),ids().toSet())
+        flush();scenario.close();relaunch()
+        assertNull(host.recovery.choice);assertEquals(setOf(first,failed,added),ids().toSet())
         assertEquals(added,tabs().getLong("selected"))
         compose.runOnUiThread {host.drawingTabs.select(failed)}
         compose.waitUntil(120_000) {!host.drawingTabs.switching&&tabs().getLong("selected") == failed}
@@ -5389,141 +5395,102 @@ class AndroidRasterTest {
         scenario.close()
         val session = device.recovery.walkTopDown().first {it.name == "session.json"}
         awaitSessionRelease(session)
-        val copies = JSONObject(Native.sessionManifestRead(session.absolutePath)).array("drawings").objects().associate {it.getLong("id") to File(session.parentFile,it.getString("key"))}
+        val copies = JSONObject(session.readText()).array("drawings").objects().associate {it.getLong("id") to File(session.parentFile,it.getString("key"))}
         File(copies.getValue(failed),"generations").listFiles().orEmpty().filter {it.extension == "json"}.forEach {it.writeText("broken checkpoint")}
         launch();compose.waitUntil(120_000) {host.recovery.ready&&!host.recovery.working}
-        assertNotNull(host.recovery.candidate);assertNotNull(host.actionError)
-        compose.runOnUiThread {host.clearActionError()}
+        assertNotNull(host.recovery.choice);assertNull(host.actionError)
         compose.onNodeWithTag("discard-recovery").performClick()
-        compose.waitUntil(120_000) {!host.recovery.working&&host.recovery.candidate == null}
+        compose.waitUntil(120_000) {!host.recovery.working&&host.recovery.choice == null}
         assertNull(host.actionError)
         assertTrue(sessionHeads(copies.getValue(failed)).none {it.exists()})
         assertTrue(sessionHeads(copies.getValue(first)).any {it.isFile})
-        assertEquals(listOf(copies.getValue(first).name),JSONObject(Native.sessionManifestRead(session.absolutePath)).array("drawings").objects().map {it.getString("key")})
+        assertEquals(listOf(copies.getValue(first).name),JSONObject(session.readText()).array("drawings").objects().map {it.getString("key")})
         assertTrue(runBlocking {kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {host.recovery.flush()}})
         scenario.close();launch();compose.waitUntil(120_000) {host.recovery.ready&&!host.recovery.working}
-        assertNull(host.recovery.candidate);assertNull(host.actionError);assertEquals(listOf(first),ids())
+        assertNull(host.recovery.choice);assertNull(host.actionError);assertEquals(listOf(first),ids())
     }
 
-    @Test fun unreadableWindowSessionDiscardRetiresItsCopies() {
+    @Test fun closingWithStalledRestoreSavesWithoutWaiting() {
         compose.waitUntil(120_000) {host.recovery.ready}
-        native {Native.dispatch(it,obj("type" to "invoke","command" to "add_layer").toString())};tick()
+        val destination = File(files,"stalled.capy").apply {delete()}
+        host.newDocument(640,480);refresh()
+        val stalled = tabs().getLong("selected")
+        val saved = save(destination.name)
         assertTrue(runBlocking {kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {host.recovery.flush()}})
         scenario.close()
         val session = device.recovery.walkTopDown().first {it.name == "session.json"}
         awaitSessionRelease(session)
-        val copies = session.parentFile!!.listFiles().orEmpty().filter {it.isDirectory}
-        assertTrue(copies.all {sessionHeads(it).any {head -> head.isFile}}&&copies.isNotEmpty())
-        session.writeText("broken window metadata")
+        val key = JSONObject(session.readText()).array("drawings").objects().first {it.getLong("id") == stalled}.getString("key")
+        val generations = File(session.parentFile,"$key/generations").listFiles().orEmpty().filter {it.extension == "json"}.associateWith {it.readBytes()}
+        generations.keys.forEach {it.writeText("broken checkpoint")}
         launch();compose.waitUntil(120_000) {host.recovery.ready&&!host.recovery.working}
-        assertNotNull(host.recovery.candidate);assertNotNull(host.actionError)
-        compose.runOnUiThread {host.clearActionError()}
-        compose.onNodeWithTag("discard-recovery").performClick()
-        compose.waitUntil(120_000) {!host.recovery.working&&host.recovery.candidate == null}
-        assertNull(host.actionError);assertFalse(session.exists())
-        assertTrue(copies.all {sessionHeads(it).none {head -> head.exists()}})
-        assertTrue(runBlocking {kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {host.recovery.flush()}})
-        scenario.close();launch();compose.waitUntil(120_000) {host.recovery.ready&&!host.recovery.working}
-        assertNull(host.recovery.candidate);assertNull(host.actionError)
+        assertEquals(key,host.recovery.choice?.key)
+        generations.forEach {(file,bytes) -> file.writeBytes(bytes)}
+        destination.delete();android.system.Os.mkfifo(destination.path,"600".toInt(8))
+        compose.onNodeWithTag("recover-drawing").performClick()
+        compose.waitUntil(30_000) {JSONObject(session.readText()).array("restoring").length() == 1}
+        SystemClock.sleep(1_000);assertTrue(host.recovery.working)
+        scenario.close()
+        compose.waitUntil(30_000) {JSONObject(session.readText()).let {it.getBoolean("clean_exit")&&it.array("restoring").length() == 0}}
+        assertFalse(released(session))
+        android.system.Os.close(android.system.Os.open(destination.path,android.system.OsConstants.O_WRONLY or android.system.OsConstants.O_NONBLOCK,0))
+        awaitSessionRelease(session)
+        destination.delete();destination.writeBytes(saved)
+        launch();compose.waitUntil(120_000) {host.recovery.ready&&!host.recovery.working}
+        assertNull(host.recovery.choice);assertNull(host.actionError);assertEquals(2,ids().size)
     }
 
     private fun sessionHeads(copy:File) = listOf("head.0","head.1","head.json").map {File(copy,it)}
 
-    private fun awaitSessionRelease(session:File) {
-        compose.waitUntil(30_000) {
-            runCatching {
-                java.nio.channels.FileChannel.open(File(session.parentFile,"owner.lock").toPath(),java.nio.file.StandardOpenOption.WRITE).use {channel ->
-                    channel.tryLock()?.let {it.release();true} ?: false
-                }
-            }.getOrDefault(false)
+    private fun released(session:File) = runCatching {
+        java.nio.channels.FileChannel.open(File(session.parentFile,"owner.lock").toPath(),java.nio.file.StandardOpenOption.WRITE).use {channel ->
+            channel.tryLock()?.let {it.release();true} ?: false
         }
-    }
-    private fun wholeManifestRetry(liveWork:Boolean) {
-        fun artwork(): String {
-            val selected = tabs().getLong("selected")
-            return native {JSONObject(Native.sessionStamp(it,selected)).getString("artwork")}
-        }
+    }.getOrDefault(false)
+    private fun awaitSessionRelease(session:File) = compose.waitUntil(30_000) {released(session)}
+    @Test fun penStrokeDuringStartupRestoreKeepsBothDrawings() {
         compose.waitUntil(120_000) {host.recovery.ready}
-        native {Native.dispatch(it,obj("type" to "invoke","command" to "add_layer").toString())};tick()
-        val originalLayers = native {state(it).array("layers").length()}
-        val originalArtwork = artwork()
-        assertTrue(runBlocking {kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {host.recovery.flush()}})
-        scenario.close()
-        val session = device.recovery.walkTopDown().first {it.name == "session.json"}
-        awaitSessionRelease(session)
-        val original = session.readBytes();session.writeText("broken window metadata")
-        launch();compose.waitUntil(120_000) {host.recovery.ready&&!host.recovery.working}
-        assertNotNull(host.recovery.candidate);assertNotNull(host.actionError)
-        compose.runOnUiThread {host.clearActionError()}
-        if(liveWork) {native {Native.dispatch(it,obj("type" to "invoke","command" to "add_layer").toString())};tick()}
-        val currentArtwork = artwork()
-        val currentLayers = native {state(it).array("layers").length()}
-        session.writeBytes(original)
-        compose.runOnUiThread {host.recovery.recover()}
-        compose.waitUntil(120_000) {!host.recovery.working}
-        if(liveWork) {
-            assertNotNull(host.recovery.candidate);assertNotNull(host.actionError)
-            assertEquals(currentArtwork,artwork())
-            assertEquals(currentLayers,native {state(it).array("layers").length()})
-            assertArrayEquals(original,session.readBytes())
-            compose.runOnUiThread {host.clearActionError()}
-        } else {
-            assertNull(host.recovery.candidate);assertNull(host.actionError)
-            assertEquals(originalArtwork,artwork())
-            assertEquals(originalLayers,native {state(it).array("layers").length()})
-        }
-        assertTrue(runBlocking {kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {host.recovery.flush()}})
-    }
-    @Test fun repairedWindowManifestRefusesToReplaceLiveDrawing() = wholeManifestRetry(true)
-    @Test fun repairedWindowManifestAdoptsIntoPristineBlank() = wholeManifestRetry(false)
-
-    @Test fun stoppedStartupReleasesSessionAndRetainsDrawing() {
-        compose.waitUntil(120_000) {host.recovery.ready}
+        fun artwork(id:Long) = native {JSONObject(Native.sessionStamp(it,id)).getString("artwork")}
+        fun flush() = assertTrue(runBlocking {kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {host.recovery.flush()}})
         native {Native.dispatch(it,obj("type" to "invoke","command" to "add_layer").toString())};tick()
         val layers = native {state(it).array("layers").length()}
-        val selected = tabs().getLong("selected")
-        val artwork = native {JSONObject(Native.sessionStamp(it,selected)).getString("artwork")}
-        assertTrue(runBlocking {kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {host.recovery.flush()}})
-        scenario.close()
+        val saved = artwork(tabs().getLong("selected"))
+        host.newDocument(320,240);refresh()
+        flush();scenario.close()
         val session = device.recovery.walkTopDown().first {it.name == "session.json"}
         awaitSessionRelease(session)
-        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val control = Native.captureControl()
-        val monitor = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
-        val callback = androidx.test.runner.lifecycle.ActivityLifecycleCallback {created,stage ->
-            if(created is MainActivity&&stage==androidx.test.runner.lifecycle.Stage.CREATED)
-                created.host.drawingTabs.registerInspection(control,created.host.viewModelScope.launch {gate.await()})
-        }
-        var liveArtwork = "";var liveLayers = 0
-        instrumentation.runOnMainSync {monitor.addLifecycleCallback(callback)}
-        try {
-            scenario = ActivityScenario.launch(MainActivity::class.java)
-            scenario.onActivity {activity=it;it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)}
-            compose.waitUntil(120_000) {JSONObject(Native.sessionManifestRead(session.absolutePath)).array("restoring").length()>0}
-            val liveId = tabs().getLong("selected")
-            liveArtwork = native {JSONObject(Native.sessionStamp(it,liveId)).getString("artwork")}
-            assertNotEquals("The edit precedes restored owner adoption",artwork,liveArtwork)
-            native {Native.dispatch(it,obj("type" to "invoke","command" to "add_layer").toString())}
-            liveLayers = native {state(it).array("layers").length()}
-            scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
-            scenario.close()
-            awaitSessionRelease(session)
-        } finally {
-            gate.complete(Unit)
-            instrumentation.runOnMainSync {monitor.removeLifecycleCallback(callback);host.drawingTabs.releaseInspection(control)}
-            Native.captureFree(control)
-        }
-        launch();compose.waitUntil(120_000) {host.recovery.ready&&!host.recovery.working}
-        val saved = tabs().array("tabs").objects().single {row ->native {JSONObject(Native.sessionStamp(it,row.getLong("id"))).getString("artwork")} == artwork}.getLong("id")
-        assertEquals(2,tabs().array("tabs").length())
-        compose.runOnUiThread {host.drawingTabs.select(saved)}
-        compose.waitUntil(120_000) {!host.drawingTabs.switching&&tabs().getLong("selected")==saved}
+        scenario = ActivityScenario.launch(MainActivity::class.java)
+        scenario.onActivity {activity=it;it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)}
+        compose.waitUntil(60_000) {host.snapshot?.optBoolean("brush_ready")==true}
+        point(1,0.0,0.0)
+        val startup = tabs().getLong("selected")
+        val blank = artwork(startup)
+        val revision = native {state(it).getJSONObject("document_file").getLong("revision")}
+        assertNotEquals("The stroke starts before the saved drawing is restored",saved,blank)
+        compose.waitUntil(120_000) {host.recovery.ready&&!host.recovery.working}
+        assertEquals(3,ids().size);assertEquals(startup,tabs().getLong("selected"))
+        for(i in 1..6) {SystemClock.sleep(10);point(2,i*15.0,0.0)}
+        point(3,90.0,0.0)
+        assertTrue("The stroke lands on the live drawing",native {state(it).getJSONObject("document_file").getLong("revision")}>revision)
+        val stroked = histogram().toString()
+        val restored = ids().single {artwork(it) == saved}
+        host.newDocument(320,240);refresh()
+        flush();flush()
+        val manifest = JSONObject(session.readText())
+        assertEquals(0,manifest.array("restoring").length());assertEquals(0,manifest.array("blocked").length())
+        assertEquals(4,ids().toSet().size)
+        assertEquals(ids().sorted(),manifest.array("drawings").objects().map {it.getLong("id")}.sorted())
+        compose.runOnUiThread {host.drawingTabs.select(restored)}
+        compose.waitUntil(120_000) {!host.drawingTabs.switching&&tabs().getLong("selected") == restored}
         assertEquals(layers,native {state(it).array("layers").length()})
-        val live = tabs().array("tabs").objects().single {row ->native {JSONObject(Native.sessionStamp(it,row.getLong("id"))).getString("artwork")} == liveArtwork}.getLong("id")
+        assertNull(host.recovery.choice);assertNull(host.failure);assertNull(host.actionError)
+        flush();scenario.close();launch();compose.waitUntil(120_000) {host.recovery.ready&&!host.recovery.working}
+        assertNull(host.recovery.choice);assertNull(host.actionError)
+        assertEquals(4,ids().size);assertTrue(ids().map {artwork(it)}.containsAll(listOf(blank,saved)))
+        val live = ids().single {artwork(it) == blank}
         compose.runOnUiThread {host.drawingTabs.select(live)}
-        compose.waitUntil(120_000) {!host.drawingTabs.switching&&tabs().getLong("selected")==live}
-        assertEquals(liveLayers,native {state(it).array("layers").length()})
-        assertNull(host.recovery.candidate);assertNull(host.failure)
+        compose.waitUntil(120_000) {!host.drawingTabs.switching&&tabs().getLong("selected") == live}
+        assertEquals(stroked,histogram().toString())
     }
 
     @Test fun drawingTabsNativePointerReorder() {
