@@ -17,7 +17,7 @@ impl PanelContentContext<'_> {
         let bounds = world.intersect(self.visible_clip());
         if bounds.is_empty() { return; }
         let node = self.scoped_node(accesskit::NodeId(base));
-        self.declare(None, node, || ctk::a11y::labeled_node(accesskit::Role::Label, author(), status, Some(bounds)));
+        self.declare(None, node, || ctk::a11y::label_node(author(), status, bounds));
     }
 }
 

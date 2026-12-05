@@ -8343,6 +8343,7 @@ fn mounted_color_readout_exposes_each_complete_reading_once() {
         for (id, text) in ["color-readout-caption", "color-readout-0", "color-readout-1", "color-readout-2"].into_iter().zip(expected) {
             let (_, node) = labels.iter().copied().find(|(_, n)| n.author_id() == Some(id)).unwrap();
             assert_eq!(node.label(), Some(text));
+            assert_eq!(node.value(), Some(text));
         }
         let color = &inventory.panels["Color"];
         let mut observed: Vec<_> = color.elements.iter().filter(|el| el.kind == crate::inventory::ElementKind::TextRun
