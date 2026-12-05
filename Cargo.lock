@@ -2315,6 +2315,7 @@ dependencies = [
  "layer-ui",
  "pollster",
  "proc-macro2",
+ "resvg",
  "serde",
  "wgpu",
 ]

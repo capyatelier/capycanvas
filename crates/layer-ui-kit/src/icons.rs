@@ -54,6 +54,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn symbolic_strokes_paint_at_the_native_weight() {
+        let icons = capy_icons();
+        for (name, start, step, width) in [
+            ("layer-lasso-symbolic", (0, 11), (1, 0), 3.5),
+            ("layer-minus-symbolic", (14, 10), (0, 1), 2.625),
+        ] {
+            let svg = icons.svg(name).unwrap().replace("currentColor", "#ffffff");
+            let tree = resvg::usvg::Tree::from_str(&svg, &Default::default()).unwrap();
+            let mut pixels = resvg::tiny_skia::Pixmap::new(28, 28).unwrap();
+            let scale = resvg::tiny_skia::Transform::from_scale(1.75, 1.75);
+            resvg::render(&tree, scale, &mut pixels.as_mut());
+            let coverage: f32 = (0..8).map(|i| {
+                let pixel = pixels.pixel(start.0 + i * step.0, start.1 + i * step.1).unwrap();
+                f32::from(pixel.alpha()) / 255.0
+            }).sum();
+            assert!((coverage - width).abs() < 0.15, "{name} stroke covers {coverage} px, expected {width}");
+        }
+    }
+
+    #[test]
     fn editing_a_color_uses_the_document_edit_glyph() {
         let icons = capy_icons();
         let edit = icons.svg("document-edit-symbolic").unwrap();

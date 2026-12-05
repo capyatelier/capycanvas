@@ -19,7 +19,7 @@ pub const TOOL_CURSOR_ICONS: &[(&str, &str)] = &[
     ("transform", "5c27906aa92c60fc396f3ced05e02b439c9faa7c75990bc2913ecad6021cabd4"),
     ("edit-points", "536463709211ac677b37a1bbd675e85ac8cb7c0b67c0be714a55bc7846c459d5"),
     ("crop", "5fdd8ee68a1eebd4cd1aea0f6c7502f75975bf058216bd406f6206ab49e29957"),
-    ("lasso", "e623236322bb908bfe368b59fda2ad99c049315c5c529b8bd1757f7d6688b925"),
+    ("lasso", "d8355d5132e886eff3b400567c3fd665c27fd389b8c7768b64433c101c4265de"),
     ("rectangle-select", "272f8969c86ab6d5661d57a60b6bbf47c2c56b02f642ba9ca9ecbbef2154cd11"),
     ("ellipse-select", "273bb5a9245e42774f773352ee8e000640bad6e1bf77964f300b4bb6075c3d1e"),
     ("polygon-select", "11bac21c45de1322f0812e966a1ed8b7b7f983080dbc52688433a02657e87579"),

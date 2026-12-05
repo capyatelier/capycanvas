@@ -20,4 +20,5 @@ serde = { version = "1", features = ["derive"] }
 pollster = "0.4"
 
 [dev-dependencies]
+resvg = { version = "0.50", default-features = false }
 proc-macro2 = { version = "1", features = ["span-locations"] }
