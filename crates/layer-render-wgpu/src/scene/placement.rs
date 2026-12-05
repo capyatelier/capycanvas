@@ -392,13 +392,12 @@ impl Scene {
         r: &WgpuRasterizer,
         packet: FramePacket<'_>,
         handle: OccurrenceHandle,
+        material: Option<&PaintLayer>,
         c: [u32; 2],
      accepted:&mut sources::AcceptedInputs) -> Result<usize, GpuRasterError> {
-        let target = packet.scene.source_target(handle).unwrap();
         let out = self.alloc(r, wgpu::Color::TRANSPARENT)?;
         let held = self.own(out);
-        let stored = r.paint_layers.iter().find(|l| l.id == target);
-        self.paint_page(r, packet, handle, stored, c, out, [0., 0., 256., 256.], Convert::None, accepted)?;
+        self.paint_page(r, packet, handle, material, c, out, [0., 0., 256., 256.], Convert::None, accepted)?;
         Ok(self.keep(held))
     }
 }

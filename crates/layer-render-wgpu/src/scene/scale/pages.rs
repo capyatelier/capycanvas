@@ -4862,7 +4862,7 @@ mod freshness_tests {
             Declared::default()).unwrap())
     }
     fn key(target:SourceTarget)->Key {
-        Key {source:None,expression:Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],[0;2]),extent:[1024,512],outside:0}),
+        Key {source:None,expression:Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],[0;2]),extent:[1024,512],outside:0,pigment_only:false}),
             extent:[1024,512],color:Default::default(),blend_space:layer_core::BlendSpace::Linear,level:0,coordinate:[0;2],format:wgpu::TextureFormat::Rgba32Float}
     }
     fn accepted(store:&Store,key:&Key)->Recorded {
@@ -5219,7 +5219,7 @@ mod stage2_tests {
         assert!(!store.pages[&key_32f].matches(None,PixelRect::EMPTY,0));
 
         let target=document.working.target.unwrap();
-        let paint_expression=Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],[0;2]),extent,outside:0});
+        let paint_expression=Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],[0;2]),extent,outside:0,pigment_only:false});
         let p16=Key {expression:paint_expression.clone(),..key_16f.clone()};
         let p32=Key {format:wgpu::TextureFormat::Rgba32Float,..p16.clone()};
         commit_page(&mut r,&mut store,&p16,Accuracy::Exact);

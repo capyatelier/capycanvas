@@ -82,9 +82,9 @@ impl Capture {
             && self.source.view().target_extent(self.preview.target)==scene.target_extent(self.preview.target)
             && self.source.view().color_mode(self.preview.target)==scene.color_mode(self.preview.target)
     }
-    fn authored_content(&self)->ContentVersion {
+    fn authored_content(&self,pigment_only:bool)->ContentVersion {
         let plane=source_plane(self.preview.target);let mut inputs=vec![self.authored.clone(),self.versions.root(plane)];
-        if plane==RasterPlane::Color {inputs.push(self.versions.root(RasterPlane::WatercolorWetness));}
+        if !pigment_only && plane==RasterPlane::Color {inputs.push(self.versions.root(RasterPlane::WatercolorWetness));}
         ContentVersion::derive(0x63617074757265,&inputs)
     }
     pub fn source_versions(&self)->&raster::contents::Versions {&self.versions}
@@ -93,10 +93,10 @@ impl Capture {
     pub fn version(&self,plane:RasterPlane,region:DocRect,taps:u32)->Result<ContentVersion,GpuRasterError> {
         Ok(ContentVersion::derive(recipe(&(taps,raster::contents::index(plane))),&[self.region_version(plane,region.translated(self.source.view().target_offset(self.preview.target)),false)?]))
     }
-    fn content(&self,region:DocRect,global:bool)->Result<ContentVersion,GpuRasterError> {
+    fn content(&self,region:DocRect,global:bool,pigment_only:bool)->Result<ContentVersion,GpuRasterError> {
         let plane=source_plane(self.preview.target);
         let mut inputs=vec![self.region_version(plane,region,global)?];
-        if plane==RasterPlane::Color {inputs.push(self.region_version(RasterPlane::WatercolorWetness,region,global)?);}
+        if !pigment_only && plane==RasterPlane::Color {inputs.push(self.region_version(RasterPlane::WatercolorWetness,region,global)?);}
         Ok(ContentVersion::derive(recipe(&self.taps),&inputs))
     }
     fn region_version(&self,plane:RasterPlane,region:DocRect,global:bool)->Result<ContentVersion,GpuRasterError> {
@@ -469,15 +469,16 @@ impl Prepared {
     fn source_versions(&self,id:SourceTarget)->Result<&raster::contents::Versions,GpuRasterError> {
         self.snapshot.effective_versions(id).ok_or(if self.snapshot.scene.view().source_owner(id).is_some() {GpuRasterError::NotReady}else {GpuRasterError::StaleExpression})
     }
-    fn source_version(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],region:DocRect,input_level:u32,global:bool)->Result<(ContentVersion,PixelRect),GpuRasterError> {
+    fn source_version(&self,id:SourceTarget,frame:SourceFrame,extent:[u32;2],request:&Request,pigment_only:bool)->Result<(ContentVersion,PixelRect),GpuRasterError> {
+        let (region,input_level,global)=(request.region(),request.input_level,request.global);
         let s=&self.snapshot;let scene=s.scene.view();let mut inputs=Vec::new();let mut name=Recipe::new();name.add(&(id,frame,extent,scene.color_mode(id)));
         if let SourceTarget::Coverage(coverage)=id && let Some((use_,source))=scene.source_owner(id).and_then(|owner|scene.mask(owner)).filter(|(use_,_)|use_.source==coverage) {
             name.add(&(use_.inverted,source.default_coverage.to_bits()));
         }
-        let moving=s.moving==scene.source_owner(id);let level=s.source_level(id,frame,extent,(!global).then_some(region),input_level,moving);name.add(&level);
-        let halo=if frame.aligned() && !moving {0}else {1<<level};let watercolor=s.watercolor.get(&id).copied();name.watercolor(watercolor);
+        let moving=!pigment_only && s.moving==scene.source_owner(id);let level=s.source_level(id,frame,extent,(!global).then_some(region),input_level,moving);name.add(&level);
+        let halo=if frame.aligned() && !moving {0}else {1<<level};let watercolor=s.watercolor.get(&id).copied().filter(|_|!pigment_only);name.watercolor(watercolor);
         let local=if global {PixelRect::full(extent)}else {source_footprint(region,frame,extent,level,halo+watercolor.map_or(0,|style|style.radius()))};
-        if let Some(capture)=s.captures.get(&id) {inputs.push(capture.content(region,global)?);}
+        if let Some(capture)=s.captures.get(&id) {inputs.push(capture.content(region,global,pigment_only)?);}
         else {
             if local.is_empty() {return Ok((ContentVersion::derive(name.0,&[]),local));}
             let versions=self.source_versions(id)?;let plane=source_plane(id);
@@ -513,7 +514,7 @@ impl Prepared {
         if !source_chunk {name.add(&self.selected_placement(node)?);}
         match node.as_ref() {
             E::Color(color)=>name.add(&(0,color)),
-            E::Source {id,frame,extent,outside}=>{name.add(&(1,outside));let frame=if source_chunk {SourceFrame {phase:frame.phase,shift:[0;2]}}else {*frame};let (version,local)=self.source_version(*id,frame,*extent,region,input_level,global)?;inputs.push(version);read=Some((*id,local));},
+            E::Source {id,frame,extent,outside,pigment_only}=>{name.add(&(1,outside,pigment_only));let frame=if source_chunk {SourceFrame {phase:frame.phase,shift:[0;2]}}else {*frame};let (version,local)=self.source_version(*id,frame,*extent,request,*pigment_only)?;inputs.push(version);read=Some((*id,local));},
             E::Objects {content,preview}=>{
                 let owner=content.owner();name.add(&(2,owner,preview,scene.visible(owner)));
                 let keys=if global {content.keys().to_vec()}else {content.query_at(region,input_level)};
@@ -558,12 +559,13 @@ impl Prepared {
         let mut child=|node:&graph::Node,inputs:&mut Vec<ContentVersion>|->Result<(),GpuRasterError> {let child=self.authored_entry(node)?;read_together(&mut reads,&child.reads);inputs.push(child.version);Ok(())};
         match node.as_ref() {
             E::Color(color)=>name.add(&(0,color)),
-            E::Source {id,outside,..}=>{
+            E::Source {id,outside,pigment_only,..}=>{
                 reads=Arc::from([*id]);
-                name.add(&(1,id,outside,scene.color_mode(*id)));name.watercolor(s.watercolor.get(id).copied());
-                if let Some(capture)=s.captures.get(id) {inputs.push(capture.authored_content());}else {
+                let watercolor=s.watercolor.get(id).copied().filter(|_|!*pigment_only);
+                name.add(&(1,id,outside,pigment_only,scene.color_mode(*id)));name.watercolor(watercolor);
+                if let Some(capture)=s.captures.get(id) {inputs.push(capture.authored_content(*pigment_only));}else {
                     let versions=self.source_versions(*id)?;inputs.push(versions.root(source_plane(*id)));
-                    if s.watercolor.contains_key(id) {inputs.push(versions.root(RasterPlane::WatercolorWetness));}
+                    if watercolor.is_some() {inputs.push(versions.root(RasterPlane::WatercolorWetness));}
                 }
                 if let Some(preview)=&s.preview && preview.target()==*id {inputs.push(preview.authored_version()?);}
             },
@@ -1165,7 +1167,7 @@ pub(super) mod tests {
         document.artwork.paint.get_mut(handle).unwrap().raster=RasterRevision::backed(data);
     }
     fn source(target:SourceTarget)->graph::Node {
-        Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],[0;2]),extent:[1024,512],outside:0})
+        Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],[0;2]),extent:[1024,512],outside:0,pigment_only:false})
     }
     fn prepared(document:&Document)->Prepared {Prepared::from_scene(packet(document.scene(),document.composition().size),Declared::default()).unwrap()}
     fn version(prepared:&Prepared,node:&graph::Node)->ContentVersion {prepared.expected(node,PixelRect::new(0,0,256,256).into(),0,0).unwrap()}
@@ -1392,7 +1394,7 @@ pub(super) mod tests {
     fn authored_witness_ignores_camera_quality_and_source_realization_but_tracks_edit_and_undo() {
         let (mut document,target)=document();let mut data=RasterData::default();let key=TileKey {plane:RasterPlane::Color,coordinate:[0;2]};data.tiles.insert(key,tile());install(&mut document,target,data.clone());
         let before=prepared(&document);let root=source(target);let witness=before.authored_revision(&root).unwrap();
-        let coarse=Arc::new(graph::Expression::Source {id:target,frame:SourceFrame {phase:[31,7],shift:[-31,-7]},extent:[1024,512],outside:0});
+        let coarse=Arc::new(graph::Expression::Source {id:target,frame:SourceFrame {phase:[31,7],shift:[-31,-7]},extent:[1024,512],outside:0,pigment_only:false});
         before.expected(&root,PixelRect::new(0,0,256,256).into(),0,0).unwrap();
         before.expected(&coarse,PixelRect::new(0,0,512,512).into(),3,2).unwrap();
         assert_eq!(witness,before.authored_revision(&coarse).unwrap());
@@ -1408,7 +1410,7 @@ pub(super) mod tests {
         for phase in [[17,0],[0,29],[17,29]] {
             let (mut document,target)=document();let mut data=RasterData::default();
             let at=if phase[0]!=0 {[0,1]}else {[1,0]};let key=TileKey {plane:RasterPlane::Color,coordinate:at};data.tiles.insert(key,tile());install(&mut document,target,data.clone());
-            let node=Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],phase),extent:[1024,512],outside:0});
+            let node=Arc::new(graph::Expression::Source {id:target,frame:SourceFrame::at([0;2],phase),extent:[1024,512],outside:0,pigment_only:false});
             let region=PixelRect::new(256,256,512,512).into();let before=prepared(&document);
             let chunk=before.expected_source(&node,region,1,0).unwrap();let display_node=source(target);let display=before.expected(&display_node,region,1,0).unwrap();
             data.tiles.insert(key,tile());install(&mut document,target,data);let after=prepared(&document);

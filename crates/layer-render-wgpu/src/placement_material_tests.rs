@@ -594,7 +594,7 @@ fn moving_watercolor_crosses_identity_without_rebuilding_the_photo_source() {
             ..packet(scene, extent)
         };
         crate::test_support::submit_published(&mut moving, frame(original.scene()));
-        let (texture, updates, level) = crate::scene::scale::tests::source_cache_info(&moving,target(&original),None).unwrap();
+        let (texture, updates, level) = crate::scene::scale::tests::source_cache_info(&moving,target(&original),Some(2)).unwrap();
         if let Some((first_texture, previous_updates, first_level)) = &mut prepared {
             assert_eq!(&texture, first_texture, "crossing identity keeps the raw photo LOD allocation");
             assert_eq!(level, *first_level);
@@ -655,12 +655,12 @@ fn accepted_photo_keeps_raw_lod_for_sparse_watercolor_and_transform_reopen() {
     cached.prepare_moving_layer(Some(occurrence_id(&photo)));
     submit(&mut cached, &photo);
     let raw_level = 2;
-    let (raw_texture, _, _) = crate::scene::scale::tests::source_cache_info(&cached,target(&photo),Some(raw_level)).unwrap();
+    let (raw_texture, _) = crate::scene::scale::tests::linear_pigment_pages(&cached,target(&photo),raw_level);
+    assert_eq!(raw_texture.len(), 4);
     let raw_pixels = raw_texture.iter().map(|texture|crate::test_support::float_pixels(&cached,texture)).collect::<Vec<_>>();
     cached.prepare_moving_layer(None);
     submit(&mut cached, &photo);
-    let (accepted_texture, _, accepted_level) = crate::scene::scale::tests::source_cache_info(&cached,target(&photo),Some(raw_level)).unwrap();
-    assert_eq!(accepted_level, raw_level);
+    let (accepted_texture, _) = crate::scene::scale::tests::linear_pigment_pages(&cached,target(&photo),raw_level);
     assert_eq!(accepted_texture, raw_texture);
     assert_eq!(raw_texture.iter().map(|texture|crate::test_support::float_pixels(&cached,texture)).collect::<Vec<_>>(), raw_pixels,
         "accepting a photo must preserve its prepared raw finer pixels");
@@ -668,12 +668,11 @@ fn accepted_photo_keeps_raw_lod_for_sparse_watercolor_and_transform_reopen() {
     paint_mut(&mut photo).raster = RasterRevision::backed(fixture(Affine::IDENTITY, 16.));
     submit(&mut cached, &photo);
     parity(&cached, &photo, false);
-    let (_, before_reopen, _) = crate::scene::scale::tests::source_cache_info(&cached,target(&photo),Some(raw_level)).unwrap();
+    let (_, before_reopen) = crate::scene::scale::tests::linear_pigment_pages(&cached,target(&photo),raw_level);
     cached.prepare_moving_layer(Some(occurrence_id(&photo)));
     submit(&mut cached, &photo);
-    let (reopened_texture, updates, level) = crate::scene::scale::tests::source_cache_info(&cached,target(&photo),Some(raw_level)).unwrap();
+    let (reopened_texture, updates) = crate::scene::scale::tests::linear_pigment_pages(&cached,target(&photo),raw_level);
     assert_eq!(reopened_texture, raw_texture);
-    assert_eq!(level, raw_level);
     assert!(updates - before_reopen <= 16,
         "reopening Transform repairs sparse dirty pages, not the 64-page photo: {}", updates - before_reopen);
     parity(&cached, &photo, true);
@@ -719,13 +718,11 @@ fn accepted_photo_keeps_raw_lod_for_sparse_watercolor_and_transform_reopen() {
     frame.blend_space = layer_core::BlendSpace::Linear;
     frame.view.document_to_surface = [0.125, 0., 0., 0.125, 64., 48.];
     crate::test_support::submit_published(&mut appearance, frame);
-    let (_, _, appearance_level) = crate::scene::scale::tests::source_cache_info(&appearance,target(&photo),None).unwrap();
-    assert!(!crate::scene::scale::tests::source_copy_ready(&appearance,photo.scene(),target(&photo),extent,appearance_level),
+    assert!(!crate::scene::scale::tests::source_copy_ready(&appearance,photo.scene(),target(&photo),extent,raw_level),
         "linear watercolor appearance must never become the transform's original raw pigment");
     appearance.prepare_moving_layer(Some(occurrence_id(&photo)));
     crate::test_support::submit_published(&mut appearance, frame);
-    let (_, _, pigment_level) = crate::scene::scale::tests::source_cache_info(&appearance,target(&photo),None).unwrap();
-    assert!(crate::scene::scale::tests::source_copy_ready(&appearance,photo.scene(),target(&photo),extent,pigment_level),
+    assert!(crate::scene::scale::tests::source_copy_ready(&appearance,photo.scene(),target(&photo),extent,raw_level),
         "a complete raw pigment LOD remains eligible for reduced transforms");
 }
 

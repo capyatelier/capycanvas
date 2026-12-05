@@ -33,8 +33,8 @@ pub(super) struct Source {
 }
 
 impl Source {
-    fn node(id:SourceTarget,extent:[u32;2],phase:[u32;2])->graph::Node {
-        Arc::new(graph::Expression::Source {id,frame:SourceFrame::at([0;2],phase),extent,outside:0f32.to_bits()})
+    fn node(id:SourceTarget,extent:[u32;2],phase:[u32;2],pigment_only:bool)->graph::Node {
+        Arc::new(graph::Expression::Source {id,frame:SourceFrame::at([0;2],phase),extent,outside:0f32.to_bits(),pigment_only})
     }
     pub(super) fn levels_extent(&self) -> [u32; 2] { [self.extent[0] + self.phase[0], self.extent[1] + self.phase[1]] }
     /// The pixels of the levels that texels of `level` average: those in the
@@ -85,8 +85,7 @@ impl Sources {
                 if wanted.insert(id) { self.update(r, packet, handle, false); }
                 let source = self.entries.get_mut(&id).unwrap();
                 source.raster = packet.scene.paint_source(handle).unwrap().raster.identity();
-                let watercolor = r.watercolor_style(id);
-                source.watercolor = watercolor;
+                let watercolor = source.watercolor;
                 source.damage=Damage::from_regions(packet.dab_batches.iter().zip(batch_tiles).filter(|(batch,_)|batch.target==id).flat_map(|(batch,tiles)|tiles.iter()
                     .filter(move |tile|batch.kind!=DabBatchKind::Preview || !r.liquify.as_ref().is_some_and(|liquify|liquify.preview_unchanged(id,tile.coordinate))).map(Damage::tile_region))
                     .chain(r.stamp_frame_damage_regions(id)))
@@ -104,7 +103,9 @@ impl Sources {
         } else { (scene.source_target(handle).unwrap(), scene.paint_source(handle).unwrap().base.as_ref().map(|base| base.image.storage().clone()), None) };
         let base = scene.paint_source(handle).filter(|_| !is_mask).and_then(|paint| paint.base.as_ref()).map(|base| (base.offset, base.policy));
         let extent = scene.target_extent(id);
-        let raw_material = !is_mask && mapped_material(r, packet, id);
+        let watercolor = if is_mask { None } else { r.watercolor_style(id) };
+        let raw_material = watercolor.is_some() && r.moving_layer == scene.source_owner(id);
+        let pigment_only = !is_mask && (watercolor.is_none() || raw_material);
         let blend_space = if is_mask || r.moving_layer == Some(handle) || raw_material {
             layer_core::BlendSpace::Linear
         } else { packet.blend_space };
@@ -113,12 +114,16 @@ impl Sources {
         let window = |phase: [u32; 2]| Some(std::array::from_fn(|i| (i64::from(packet.document_extent[i]) - origin[i] + i64::from(phase[i])).clamp(0, i64::from(u32::MAX)) as u32));
         let moving = r.moving_layer.is_some_and(|layer| std::iter::successors(Some(handle), |h| scene.parent(*h)).any(|h| h == layer));
         let source = self.entries.entry(id).or_insert_with(|| Source {
-            extent, phase: settled, window: window(settled), updates: 0, blend_space, raster: 0, watercolor: None, raw_material, source: None, base: None, mask: None,
-            node: Source::node(id, extent, settled), damage: Damage::EMPTY,
+            extent, phase: settled, window: window(settled), updates: 0, blend_space, raster: 0, watercolor, raw_material, source: None, base: None, mask: None,
+            node: Source::node(id, extent, settled, pigment_only), damage: Damage::EMPTY,
         });
         let (phase, window) = if raw_material { ([0; 2], None) } else if moving { (source.phase, None) } else { (settled, window(settled)) };
-        if source.extent!=extent || source.phase!=phase {source.node=Source::node(id,extent,phase);}
+        let was_pigment_only = !is_mask && (source.watercolor.is_none() || source.raw_material);
+        if source.extent!=extent || source.phase!=phase || was_pigment_only!=pigment_only {
+            source.node=Source::node(id,extent,phase,pigment_only);
+        }
         source.extent=extent;source.phase=phase;source.window=window;
+        source.watercolor = watercolor;
         source.raw_material = raw_material;
         source.blend_space = blend_space;
         source.source = image;
@@ -743,7 +748,8 @@ impl Scene {
         let Some(source)=self.scale_sources.entries.get(&id) else {return false;};
         let Some(paint)=scene.source_owner(id).and_then(|owner|scene.paint_source(owner)) else {return false;};
         if source.blend_space!=layer_core::BlendSpace::Linear || source.extent!=extent || source.raster!=paint.raster.identity()
-            || self.scale_pages.lock().unwrap().expected().is_none_or(|frame|frame.preview_for(id).is_some()) || source.watercolor.is_some() || source.phase!=crate::scene::page_phase(scene.target_offset(id))
+            || self.scale_pages.lock().unwrap().expected().is_none_or(|frame|frame.preview_for(id).is_some() || frame.capture_for(id).is_some())
+            || (source.watercolor.is_some() && !source.raw_material) || source.phase!=crate::scene::page_phase(scene.target_offset(id))
             || source.base!=paint.base.as_ref().map(|base|(base.offset,base.policy))
             || !match (&source.source,paint.base.as_ref().map(|base|base.image.storage())) {(Some(a),Some(b))=>Arc::ptr_eq(a,b),(None,None)=>true,_=>false} {return false;}
         let Some(cache)=r.scale_display.as_ref() else {return false;};
@@ -791,8 +797,10 @@ impl Scene {
             }
             let entry = &self.scale_sources.entries[&id];
             let mut scratch = [None; 2];
-            let wet_nearby = entry.watercolor.is_some() && !entry.raw_material
-                && Self::watercolor_nearby(r, packet, id, r.paint_layers.iter().find(|layer| layer.id == id), tile);
+            let material = if entry.watercolor.is_some() && !entry.raw_material {
+                r.paint_layers.iter().find(|layer| layer.id == id)
+            } else { None };
+            let wet_nearby = Self::watercolor_nearby(r, packet, id, material, tile);
             let stamp_touches = r.stamp_overlay_touches(id, tile);
             let valid = page_rect(tile).intersect(PixelRect::full(extent));
             let side = 1u32 << level;
@@ -884,7 +892,7 @@ impl Scene {
                     None if phase != [0; 2] && r.watercolor_style(id).is_some() =>
                         (self.paint_tile(r, phased, handle, geometry, tile, accepted)?, None, r.empty_view.clone()),
                     None if phase != [0; 2] => { let (color, flow) = self.placed_color(r, packet.scene, id, geometry, tile, accepted)?; (color, flow, r.empty_view.clone()) }
-                    None => (self.local_color_tile(r, packet, handle, tile, accepted)?, None, r.empty_view.clone()),
+                    None => (self.local_color_tile(r, packet, handle, material, tile, accepted)?, None, r.empty_view.clone()),
                 };
                 scratch = [Some(color), flow];
                 match flow {

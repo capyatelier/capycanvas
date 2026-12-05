@@ -242,7 +242,7 @@ mod tests {
         let (doc, threshold, _, unattached) = build(layer_core::authored::Attachment::None);
         assert_eq!(unattached, [BTreeSet::new(), BTreeSet::from([ink, behind, mask])], "the effect's scope and mask are read on its native grid");
         let scene = doc.scene();
-        let source = Arc::new(Expression::Source { id: ink, frame: source_frame(None, scene, ink), extent: scene.target_extent(ink), outside: 0 });
+        let source = Arc::new(Expression::Source { id: ink, frame: source_frame(None, scene, ink), extent: scene.target_extent(ink), outside: 0, pigment_only: false });
         let converted = Arc::new(Expression::Effect { input: source.clone(), chain: vec![(threshold, 0, 0)], masks: vec![None], radius: Some(0) });
         let both = Expression::Combine { front: converted, back: source, blend: layer_core::LayerBlend::Multiply as u32, flags: 0 };
         assert_eq!(Footprint::of(&both, scene, PixelRect::full(extent), extent, 1, true).domains(), [BTreeSet::from([ink]), BTreeSet::from([ink])]);

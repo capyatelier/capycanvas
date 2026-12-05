@@ -72,6 +72,15 @@ pub(crate) fn source_cache_info(r:&WgpuRasterizer,id:SourceTarget,level:Option<u
     (!textures.is_empty()).then_some((textures,source.updates,level))
 }
 
+pub(crate) fn linear_pigment_pages(r:&WgpuRasterizer,id:SourceTarget,level:u32)->(Vec<wgpu::Texture>,u64) {
+    let cache=r.scale_display.as_ref().unwrap();
+    let mut pages=cache.pages.lock().unwrap().retained_pages().into_iter().filter(|page|
+        page.key.source==Some(id) && page.key.level==level && page.key.blend_space==layer_core::BlendSpace::Linear
+            && matches!(&*page.key.expression,graph::Expression::Source {pigment_only:true,..}) && !page.current.is_empty()).collect::<Vec<_>>();
+    pages.sort_by_key(|page|page.key.coordinate);
+    (pages.into_iter().map(|page|page.texture).collect(),r.scene.as_ref().unwrap().scale_sources.entries[&id].updates)
+}
+
 fn source_image(r:&WgpuRasterizer,cache:&Cache,source:&sources::Source,id:SourceTarget,plan:display_mips::Plan)->Image {
     let mut store=cache.pages.lock().unwrap();
     let inputs=page_coordinates(plan.bounds).map(|coordinate| {

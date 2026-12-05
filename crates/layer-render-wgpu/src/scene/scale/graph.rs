@@ -11,7 +11,7 @@ pub(super) enum Expression {
     Vector { owner: OccurrenceHandle, offset: [u64; 2], moving: Option<Moving> },
     VectorPreview { owner: OccurrenceHandle },
     VectorMotion { owner: OccurrenceHandle },
-    Source { id: SourceTarget, frame: SourceFrame, extent: [u32; 2], outside: u32 },
+    Source { id: SourceTarget, frame: SourceFrame, extent: [u32; 2], outside: u32, pigment_only: bool },
     Opacity { input: Node, opacity: u32 },
     Combine { front: Node, back: Node, blend: u32, flags: u32 },
     Effect { input: Node, chain: Vec<(OccurrenceHandle, u64, u32)>, masks: Vec<Option<Node>>, radius: Option<u32> },
@@ -365,7 +365,7 @@ impl Builder<'_> {
         let id = if mask { SourceTarget::Coverage(scene.mask(handle).unwrap().0.source) } else { scene.source_target(handle).unwrap() };
         if self.sources.is_some_and(|sources| !sources.entries.contains_key(&id)) { return Expression::color([0.; 4]); }
         let outside = scene.mask(handle).filter(|_| mask).map_or(0., |(use_, source)| if use_.inverted { 1. - source.default_coverage } else { source.default_coverage });
-        Arc::new(Expression::Source { id, frame: source_frame(self.sources, scene, id), extent: scene.target_extent(id), outside: outside.to_bits() })
+        Arc::new(Expression::Source { id, frame: source_frame(self.sources, scene, id), extent: scene.target_extent(id), outside: outside.to_bits(), pigment_only: false })
     }
 
 }
@@ -551,7 +551,7 @@ impl Evaluator<'_> {
             Expression::Vector {owner,moving,..}=>{let append=output.as_ref().is_some_and(|output|self.repaints(node,*owner,output));self.vector(*owner,moving.as_ref(),output,append)},
             Expression::VectorPreview {owner}=>self.vector_preview(*owner,output),
             Expression::VectorMotion {owner}=>self.vector_motion(*owner,output),
-            Expression::Source {id,frame,extent,outside}=>self.source(*id,*frame,*extent,f32::from_bits(*outside)),
+            Expression::Source {id,frame,extent,outside,..}=>self.source(*id,*frame,*extent,f32::from_bits(*outside)),
             Expression::Opacity {input,opacity}=>self.evaluate(input).map(|value|value.with_opacity(f32::from_bits(*opacity))),
             Expression::Combine {front,back,blend,flags}=>self.combine(front,back,*blend,*flags,output),
             Expression::Effect {input,chain,masks,..}=>self.effect(input,chain,masks,output),
