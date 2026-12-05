@@ -1,58 +1,64 @@
-use super::Rate;
-
 pub(crate) const MAX_STEPS_PER_FRAME: u64 = 2;
+const REFERENCE_RATE: u64 = 60;
 const SECOND_NS: u64 = 1_000_000_000;
 const PAPER_UNITS_PER_SECOND: u64 = 360;
+const STEP_UNITS: u64 = PAPER_UNITS_PER_SECOND / REFERENCE_RATE;
 const GROWTH_UNITS: u64 = PAPER_UNITS_PER_SECOND / 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Tick {
-    pub rate: Rate,
     pub grow: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) struct Timeline {
-    rate: Rate,
     paper: u64,
     growth: u64,
     anchor: Option<(u64, u64)>,
-}
-
-impl Default for Timeline {
-    fn default() -> Self { Self { rate: Rate::Sixty, paper: 0, growth: 0, anchor: None } }
+    pace: u32,
 }
 
 impl Timeline {
-    pub(crate) fn rate(&self) -> Rate { self.rate }
     pub(crate) fn paper(&self) -> u64 { self.paper }
     #[cfg(test)]
     pub(crate) fn age(&mut self, units: u64) { self.paper += units; }
     pub(crate) fn start(&mut self, contact_ns: u64) { self.anchor.get_or_insert((contact_ns, 0)); }
-    pub(crate) fn switch_rate(&mut self, rate: Rate) {
-        if rate == self.rate { return; }
-        self.anchor = self.seal().map(|seal| (seal, 0));
-        self.rate = rate;
-    }
     pub(crate) fn stop(&mut self) { self.anchor = None; }
-    pub(crate) fn running(&self) -> bool { self.anchor.is_some() }
+    #[cfg(test)]
     fn boundary(&self, ahead: u64) -> Option<u64> {
-        self.anchor.map(|(base, count)| base + ((count + ahead) * SECOND_NS).div_ceil(u64::from(self.rate.per_second())))
+        self.anchor.map(|(base, count)| base + ((count + ahead) * SECOND_NS).div_ceil(REFERENCE_RATE))
     }
+    #[cfg(test)]
     pub(crate) fn seal(&self) -> Option<u64> { self.boundary(0) }
     #[cfg(test)]
     pub(crate) fn next_due(&self) -> Option<u64> { self.boundary(1) }
-    pub(crate) fn tick(&self) -> Tick { Tick { rate: self.rate, grow: self.paper >= self.growth } }
+    pub(crate) fn tick(&self) -> Tick { Tick { grow: self.paper >= self.growth } }
+    #[cfg(test)]
     pub(crate) fn due(&mut self, present_ns: u64) -> u64 {
+        self.due_paced(present_ns, 0, MAX_STEPS_PER_FRAME)
+    }
+    pub(crate) fn due_paced(&mut self, present_ns: u64, strain: u8, max_steps: u64) -> u64 {
         let Some((base, count)) = self.anchor else { return 0 };
-        let interval_steps = (present_ns.saturating_sub(base) * u64::from(self.rate.per_second()) / SECOND_NS).saturating_sub(count);
-        let dropped = interval_steps.saturating_sub(MAX_STEPS_PER_FRAME);
+        let interval_steps = (present_ns.saturating_sub(base) * REFERENCE_RATE / SECOND_NS).saturating_sub(count);
+        let capped = interval_steps.min(max_steps);
+        let run = if strain == 0 {
+            capped
+        } else {
+            let period = if strain == 1 { 4 } else { 2 };
+            let mut kept = 0;
+            for _ in 0..capped {
+                self.pace = (self.pace + 1) % period;
+                if self.pace != 0 { kept += 1; }
+            }
+            kept
+        };
+        let dropped = interval_steps - run;
         self.anchor = Some((base, count + dropped));
-        interval_steps - dropped
+        run
     }
     pub(crate) fn advance(&mut self) {
         if let Some((_, count)) = self.anchor.as_mut() { *count += 1; }
         if self.paper >= self.growth { self.growth += GROWTH_UNITS; }
-        self.paper += PAPER_UNITS_PER_SECOND / u64::from(self.rate.per_second());
+        self.paper += STEP_UNITS;
     }
 }

@@ -1,5 +1,4 @@
 use super::wet::{Gpu, Timing, Watermark, EPSILON, STALEST};
-use super::Rate;
 use crate::layer_tests::{batch, dab, placement::{paint, paint_document, paint_mut, set_source, target}};
 use crate::test_support::{float_pixels, packet, submit_ready};
 use crate::WgpuRasterizer;
@@ -75,7 +74,7 @@ fn current(r: &WgpuRasterizer, target: SourceTarget) -> usize {
     r.wet.target(target).map_or(0, |wet| wet.layer.tiles().filter(|tile| wet.current(*tile)).count())
 }
 
-fn groups(r: &WgpuRasterizer, target: SourceTarget) -> std::collections::BTreeSet<(super::Entry, usize, usize)> {
+fn groups(r: &WgpuRasterizer, target: SourceTarget) -> std::collections::BTreeSet<(super::Entry, usize, usize, usize)> {
     r.wet.target(target).unwrap().layer.groups.keys().copied().collect()
 }
 
@@ -238,11 +237,11 @@ fn a_frame_is_timed_from_its_ready_turn_through_its_submission_and_not_while_par
 fn a_frame_without_a_gpu_sample_changes_neither_rate_streak() {
     let mut wet = super::Wet::default();
     wet.set_display_rate(90);
-    let mut frames = |gpus: Vec<Gpu>| -> Vec<Rate> { gpus.into_iter().map(|gpu| { wet.stepped(5_000_000); wet.timed(5_000_000, gpu); wet.rate() }).collect() };
+    let mut frames = |gpus: Vec<Gpu>| -> Vec<u8> { gpus.into_iter().map(|gpu| { wet.stepped(5_000_000); wet.timed(5_000_000, gpu); wet.strain() }).collect() };
     let late = frames([Gpu::Elapsed(9_500_000); 7].into_iter().chain([Gpu::Missing, Gpu::Elapsed(9_500_000)]).collect());
-    assert_eq!(late[7..], [Rate::Ninety, Rate::Sixty], "a missing sample neither ends nor extends eight late frames: {late:?}");
+    assert_eq!(late[7..], [0, 1], "a missing sample neither ends nor extends eight late frames: {late:?}");
     let spare = frames([Gpu::Elapsed(5_500_000); 7].into_iter().chain([Gpu::Missing, Gpu::Elapsed(5_500_000)]).collect());
-    assert_eq!(spare[7..], [Rate::Sixty, Rate::Ninety], "a missing sample neither ends nor extends eight spare frames: {spare:?}");
+    assert_eq!(spare[7..], [1, 0], "a missing sample neither ends nor extends eight spare frames: {spare:?}");
 }
 
 #[test]
@@ -272,8 +271,8 @@ fn a_valid_sample_delivered_many_frames_later_still_judges_its_frame() {
         let delivered = submission.checked_sub(10).filter(|frame| frame % 5 == 1);
         wet.observe(delivered.map(|frame| (frame, Some(15_000_000))).into_iter().collect(), Instant::now());
     }
-    assert_eq!((wet.budget(), wet.rate()), (2, Rate::FortyFive),
-        "eight 15 ms samples, each delivered ten submissions later between unsampled frames, halve the budget and step the 60 Hz solver down");
+    assert_eq!((wet.budget(), wet.strain()), (2, 1),
+        "eight 15 ms samples, each delivered ten submissions later between unsampled frames, halve the budget and engage tick dropping");
 }
 
 #[test]
@@ -300,11 +299,11 @@ fn without_gpu_timestamps_cpu_headroom_raises_the_budget_only_while_completions_
 fn only_work_completed_within_its_share_lets_the_solver_recover() {
     let mut wet = super::Wet::default();
     wet.set_display_rate(120);
-    let mut frames = |cpu_ms: u64, on_time: bool| -> Vec<Rate> { (0..8).map(|_| { wet.timed(cpu_ms * 1_000_000, Gpu::Paced(on_time)); wet.rate() }).collect() };
-    assert_eq!(frames(9, false).last(), Some(&Rate::Ninety), "eight frames over 0.8 of the period step down");
+    let mut frames = |cpu_ms: u64, on_time: bool| -> Vec<u8> { (0..8).map(|_| { wet.timed(cpu_ms * 1_000_000, Gpu::Paced(on_time)); wet.strain() }).collect() };
+    assert_eq!(frames(9, false).last(), Some(&1), "eight frames over 0.8 of the period engage strain");
     let late = frames(2, false);
-    assert!(late.iter().all(|rate| *rate == Rate::Ninety), "cheap frames whose work completes late do not raise the solver: {late:?}");
-    assert_eq!(frames(2, true).last(), Some(&Rate::OneTwenty), "eight cheap frames whose work completes within its share return to the display rate");
+    assert!(late.iter().all(|s| *s == 1), "cheap frames whose work completes late do not clear strain: {late:?}");
+    assert_eq!(frames(2, true).last(), Some(&0), "eight cheap frames whose work completes within its share restore full pace");
 }
 
 #[test]
@@ -315,31 +314,31 @@ fn a_step_that_fits_in_its_frame_keeps_the_display_rate() {
         wet.stepped(5_000_000);
         wet.timed(5_000_000, Gpu::Elapsed(7_000_000));
     }
-    assert_eq!(wet.rate(), Rate::Ninety, "a 5 ms step whose 7 ms GPU and 5 ms CPU frame fits an 11.1 ms period keeps 90 Hz");
+    assert_eq!((wet.display_rate(), wet.strain()), (90, 0), "a 5 ms step whose 7 ms GPU and 5 ms CPU frame fits an 11.1 ms period keeps full pace");
 }
 
 #[test]
 fn the_wash_steps_at_the_display_rate_and_one_rate_lower_under_load() {
     let mut wet = super::Wet::default();
-    for (hertz, rate) in [(120, Rate::OneTwenty), (45, Rate::FortyFive), (90, Rate::Ninety)] {
+    for hertz in [120, 45, 90] {
         wet.set_display_rate(hertz);
-        assert_eq!(wet.rate(), rate, "{hertz} Hz");
+        assert_eq!(wet.display_rate(), hertz, "{hertz} Hz");
     }
-    let load = |wet: &mut super::Wet, frames: usize, step_ms: f64, gpu_ms: f64, cpu_ms: f64| -> Vec<Rate> {
-        (0..frames).map(|_| { wet.stepped((step_ms * 1e6) as u64); wet.timed((cpu_ms * 1e6) as u64, Gpu::Elapsed((gpu_ms * 1e6) as u64)); wet.rate() }).collect()
+    let load = |wet: &mut super::Wet, frames: usize, step_ms: f64, gpu_ms: f64, cpu_ms: f64| -> Vec<u8> {
+        (0..frames).map(|_| { wet.stepped((step_ms * 1e6) as u64); wet.timed((cpu_ms * 1e6) as u64, Gpu::Elapsed((gpu_ms * 1e6) as u64)); wet.strain() }).collect()
     };
-    assert!(load(&mut wet, 30, 5., 7., 5.).iter().all(|rate| *rate == Rate::Ninety), "a 5 ms step in a 7 ms frame keeps 90 Hz on an 11.1 ms period");
+    assert!(load(&mut wet, 30, 5., 7., 5.).iter().all(|s| *s == 0), "a 5 ms step in a 7 ms frame keeps full pace on an 11.1 ms period");
     let late = load(&mut wet, 8, 5., 9.5, 5.);
-    assert!(late[..7].iter().all(|rate| *rate == Rate::Ninety) && late[7] == Rate::Sixty, "eight frames over 0.8 of the period step down: {late:?}");
-    assert!(load(&mut wet, 30, 5., 7.5, 5.).iter().all(|rate| *rate == Rate::Sixty), "a frame that would pass 0.7 of the period with the higher rate's extra steps holds the lower rate");
+    assert!(late[..7].iter().all(|s| *s == 0) && late[7] == 1, "eight frames over 0.8 of the period engage strain: {late:?}");
+    assert!(load(&mut wet, 30, 5., 7.5, 5.).iter().all(|s| *s == 1), "a frame that would pass 0.7 of the period with recovered ticks stays strained");
     let spare = load(&mut wet, 8, 5., 5.5, 5.);
-    assert!(spare[..7].iter().all(|rate| *rate == Rate::Sixty) && spare[7] == Rate::Ninety, "eight frames with room for the extra steps return to the display rate: {spare:?}");
-    assert!(load(&mut wet, 30, 0.5, 1., 1.).iter().all(|rate| *rate == Rate::Ninety), "no load steps above the display rate");
-    assert_eq!(load(&mut wet, 8, 0.5, 1., 9.5).last(), Some(&Rate::Sixty), "render-thread time over 0.8 of the period also steps down");
+    assert!(spare[..7].iter().all(|s| *s == 1) && spare[7] == 0, "eight frames with room restore full pace: {spare:?}");
+    assert!(load(&mut wet, 30, 0.5, 1., 1.).iter().all(|s| *s == 0), "no load goes below zero strain");
+    assert_eq!(load(&mut wet, 8, 0.5, 1., 9.5).last(), Some(&1), "render-thread time over 0.8 of the period also engages strain");
     let mut attached = crate::AttachedRenderer(Some(Box::new(WgpuRasterizer::new_native_headless(Default::default()).unwrap())));
     attached.set_display_rate(120);
     let r = attached.0.as_deref_mut().unwrap();
-    assert_eq!(r.wet.rate(), Rate::OneTwenty, "the attached renderer forwards the display rate");
+    assert_eq!(r.wet.display_rate(), 120, "the attached renderer forwards the display rate");
     let mut layer = paint_document(EXTENT, "timed steps");
     draw(r, &mut layer, wash(), 1, blue([200., 200.], 60.), false);
     until(r, &layer, "the wash times its steps", |r| r.wet.step_costs() > 0);
@@ -356,7 +355,7 @@ fn a_frame_is_judged_under_the_display_mode_it_was_submitted_in() {
     assert_eq!(wet.budget(), 13, "an 8 ms frame submitted at 60 Hz fits its own period after the display switches to 120 Hz");
     for _ in 0..7 { wet.timed(9_000_000, Gpu::Elapsed(9_000_000)); }
     wet.observe(vec![(2, Some(15_000_000))], Instant::now());
-    assert_eq!(wet.rate(), Rate::OneTwenty, "a late frame submitted at 60 Hz does not complete eight late frames at 120 Hz");
+    assert_eq!(wet.strain(), 0, "a late frame submitted at 60 Hz does not complete eight late frames at 120 Hz");
 }
 
 #[test]
@@ -370,34 +369,31 @@ fn a_discarded_frame_keeps_the_rate_its_turn_chose() {
     r.test.discard_frame = true;
     submit_ready(&mut r, packet(layer.scene(), EXTENT)).unwrap();
     assert!(!r.test.discard_frame, "the frame's encoder is dropped");
-    assert_eq!(r.wet.rate(), Rate::FortyFive, "the eighth late frame steps the solver down although the next frame is discarded");
+    assert_eq!(r.wet.strain(), 1, "the eighth late frame engages strain although the next frame is discarded");
 }
 
 #[test]
-fn a_mode_change_mid_flow_clamps_the_solver_at_its_next_step_and_a_higher_ceiling_waits_for_room() {
+fn a_mode_change_mid_flow_preserves_paper_time_and_growth_phase() {
     let mut wet = super::Wet::default();
     wet.set_display_rate(120);
     wet.timeline_mut().start(0);
-    for frame in 1..=5 {
+    for frame in 1..=6 {
         let timeline = wet.timeline_mut();
         for _ in 0..timeline.due(frame * 8_333_334) { timeline.advance(); }
     }
     let before = *wet.timeline_mut();
     wet.set_display_rate(60);
     let after = *wet.timeline_mut();
-    assert_eq!((after.rate(), after.paper(), after.tick().grow), (Rate::Sixty, before.paper(), before.tick().grow),
-        "a lower mode takes effect at once and keeps paper time and the growth phase");
-    assert_eq!((after.seal(), after.next_due()), (before.seal(), before.seal().map(|seal| seal + 16_666_667)), "the next step is the first at the new rate");
+    assert_eq!(after, before, "display-rate switches keep the fixed 60 Hz clock, paper time and growth phase");
+    wet.set_display_rate(30);
+    assert_eq!(*wet.timeline_mut(), before);
     wet.set_display_rate(120);
-    assert_eq!(wet.rate(), Rate::Sixty, "a higher mode mid-flow does not raise the solver by itself");
-    let rates: Vec<_> = (0..16).map(|_| { wet.stepped(500_000); wet.timed(1_000_000, Gpu::Elapsed(1_000_000)); wet.rate() }).collect();
-    assert_eq!((rates[7], rates[15]), (Rate::Ninety, Rate::OneTwenty), "frames with room climb to the new ceiling: {rates:?}");
-    wet.set_display_rate(90);
-    wet.timeline_mut().stop();
-    wet.set_display_rate(60);
-    assert_eq!(wet.rate(), Rate::Sixty, "a stopped solver takes the display rate");
-    wet.set_display_rate(120);
-    assert_eq!(wet.rate(), Rate::OneTwenty, "a stopped solver takes a higher display rate too");
+    assert_eq!(*wet.timeline_mut(), before);
+    assert_eq!(after.next_due(), before.seal().map(|seal| seal + 16_666_667));
+    for _ in 0..8 { wet.timed(9_000_000, Gpu::Elapsed(9_000_000)); }
+    assert_eq!(wet.strain(), 1, "strain engages at 120 Hz");
+    let strains: Vec<_> = (0..8).map(|_| { wet.stepped(500_000); wet.timed(1_000_000, Gpu::Elapsed(1_000_000)); wet.strain() }).collect();
+    assert_eq!(strains[7], 0, "eight spare frames restore full pace: {strains:?}");
 }
 
 #[test]
@@ -418,20 +414,21 @@ fn steady_flow_frames_create_no_bind_groups_or_textures() {
 }
 
 #[test]
-fn a_solver_rate_switch_keeps_the_steps_bind_groups() {
+fn a_display_rate_switch_keeps_the_steps_bind_groups() {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut layer = paint_document(EXTENT, "rate switch");
     draw(&mut r, &mut layer, wash(), 1, blue([256., 256.], 60.), false);
     let target = target(&layer);
     let frame = |r: &mut WgpuRasterizer| { std::thread::sleep(Duration::from_millis(16)); idle(r, &layer); };
     for _ in 0..20 { frame(&mut r); }
-    let (before, kept, switched) = (crate::test_support::PassCounts::snapshot(), groups(&r, target), r.wet.rate().lower());
-    r.wet.timeline_mut().switch_rate(switched);
-    let stepped: Vec<_> = (0..20).map(|_| { frame(&mut r); r.wet.target(target).unwrap().layer.stepping.map(|(rate, _)| rate) }).collect();
-    assert!(stepped.contains(&Some(switched)), "the wash steps at the switched rate: {stepped:?}");
+    let (before, kept) = (crate::test_support::PassCounts::snapshot(), groups(&r, target));
+    r.wet.set_display_rate(120);
+    for _ in 0..10 { frame(&mut r); }
+    r.wet.set_display_rate(30);
+    for _ in 0..10 { frame(&mut r); }
     let first_used = groups(&r, target).difference(&kept).count() as u64;
     assert_eq!(crate::test_support::PassCounts::snapshot().delta(before).bind_groups, first_used,
-        "a solver rate switch rebuilds no bind group; it creates only those of parities the old rate never reached");
+        "display rate switches rebuild no step bind groups");
 }
 
 fn settled_wash(r: &mut WgpuRasterizer, name: &str, mode: LayerColorMode) -> (Document, SourceTarget) {
@@ -1136,13 +1133,18 @@ fn a_selection_keeps_the_wash_inside_it() {
 #[test]
 fn cells_with_unselected_centres_still_exchange_water() {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let mut layer = paint_document(EXTENT, "selection off the cell grid");
+    let layer = paint_document(EXTENT, "selection off the cell grid");
     let mut style = wash();
     style.selection = Some(std::sync::Arc::new(Selection::polygon(vec![Point { x: 199., y: 0. }, Point { x: 202., y: 0. }, Point { x: 202., y: 512. }, Point { x: 199., y: 512. }]).unwrap()));
     let mut water = ink([200., 200.], 60., [1., 1., 1., 1.]);
     water.radii = [8., 60.];
-    draw(&mut r, &mut layer, style.clone(), 1, water, false);
-    draw(&mut r, &mut layer, style, 2, ink([200., 150.], 8., [0.05, 0.05, 0.6, 1.]), false);
+    let water_dabs = [water; 4];
+    let water_stroke = DabBatch { stroke_id: StrokeId(1), style: style.clone(), dab_count: 4, damage: water.bounds(), ..batch(target(&layer)) };
+    submit_ready(&mut r, FramePacket { dabs: &water_dabs, dab_batches: &[water_stroke], ..packet(layer.scene(), EXTENT) }).unwrap();
+    let dye = ink([200., 150.], 8., [0.05, 0.05, 0.6, 1.]);
+    let dye_dabs = [dye; 4];
+    let dye_stroke = DabBatch { stroke_id: StrokeId(2), style, dab_count: 4, damage: dye.bounds(), ..batch(target(&layer)) };
+    submit_ready(&mut r, FramePacket { dabs: &dye_dabs, dab_batches: &[dye_stroke], ..packet(layer.scene(), EXTENT) }).unwrap();
     let target = target(&layer);
     assert_eq!(at(&live_pixels(&r, target, [0, 0]), [200, 180])[3], 0., "the strip starts with clear water");
     until(&mut r, &layer, "pigment flows along a strip of cells whose centres are unselected", |r| at(&live_pixels(r, target, [0, 0]), [200, 180])[3] > 0.);
@@ -1535,4 +1537,252 @@ fn a_fill_preview_whose_edges_take_fresh_ink_reads_them_again() {
     idle(&mut r, &layer);
     assert!(r.fill_lease.as_ref().is_some_and(|lease| !lease.cancelled()), "the preview leases its layers again");
     until(&mut r, &layer, "the preview is shown again", |r| layer_render::CanvasRenderer::fill_preview_ready(r).is_some());
+}
+
+#[test]
+fn wet_admission_accounts_for_uniform_dispatch_lists() {
+    let single = [256, 256];
+    let layer = paint_document(single, "dispatch admission");
+    let target = target(&layer);
+    let contact = blue([128., 128.], 20.);
+    let stroke = stroke_of(&layer, wash(), 1, &contact);
+    let dispatch_lists = 3 * super::DISPATCH_BYTES as u64;
+    let corrected = super::WetLayer::atlas_bytes(1) + super::wet::PAGE_BYTES;
+    let old = corrected - dispatch_lists;
+
+    let try_reserve = |room: u64| {
+        let mut r = crate::memory::memory_tests::renderer(
+            layer.composition().color,
+            layer_core::DeviceMemoryFacts { budget_bytes: Some(1 << 30), ..Default::default() },
+        ).unwrap();
+        let _display = r.scene_tiers.display.charge(r.scene_tiers.display.limit().saturating_sub(r.scene_tiers.display.used()));
+        r.publish_memory();
+        r.factory.memory_budget().flush_reports();
+        r.refresh_memory_limits();
+        let available = r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used());
+        let _hold = r.raster_tiers.paint.charge(available.saturating_sub(room));
+        assert_eq!(r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used()), room);
+        let frame = FramePacket { dabs: &[contact], dab_batches: std::slice::from_ref(&stroke), ..packet(layer.scene(), single) };
+        r.wet_plan = r.plan_wet(frame, false);
+        assert_eq!(r.wet_plan.bytes, corrected);
+        r.reserve_wet()
+    };
+
+    assert!(!try_reserve(old), "the old one-tile limit without all three 16 KiB dispatch lists must be refused");
+    assert!(try_reserve(corrected), "the corrected one-tile limit including all three 16 KiB dispatch lists must be admitted");
+
+    let mut tight = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let available = tight.raster_tiers.raster.limit().saturating_sub(tight.raster_tiers.raster.used());
+    let _hold = tight.raster_tiers.paint.charge(available.saturating_sub(corrected + super::wet::PAGE_BYTES));
+    assert_eq!(tight.raster_tiers.raster.limit().saturating_sub(tight.raster_tiers.raster.used()), corrected + super::wet::PAGE_BYTES);
+    let frame = FramePacket { dabs: &[contact], dab_batches: std::slice::from_ref(&stroke), ..packet(layer.scene(), single) };
+    tight.test.discard_frame = true;
+    submit_ready(&mut tight, frame).unwrap();
+    assert!(!tight.test.discard_frame, "first attempt at tight grant was discarded");
+    submit_ready(&mut tight, frame).unwrap();
+
+    let second = ink([136., 128.], 16., [0.9, 0.1, 0.1, 1.]);
+    let stroke2 = stroke_of(&layer, wash(), 2, &second);
+    let remaining = tight.raster_tiers.raster.limit().saturating_sub(tight.raster_tiers.raster.used());
+    let _zero_room = tight.raster_tiers.paint.charge(remaining);
+    assert_eq!(tight.raster_tiers.raster.limit().saturating_sub(tight.raster_tiers.raster.used()), 0);
+    let frame2 = FramePacket { dabs: &[second], dab_batches: std::slice::from_ref(&stroke2), ..packet(layer.scene(), single) };
+    tight.test.discard_frame = true;
+    submit_ready(&mut tight, frame2).unwrap();
+    assert!(!tight.test.discard_frame, "second inject at zero free room was discarded");
+    submit_ready(&mut tight, frame2).unwrap();
+
+    let wet = tight.wet.target(target).unwrap();
+    assert_eq!(wet.layer.resident.bytes() + wet.layer.growing.list.bytes() + wet.layer.inject_list.bytes(), dispatch_lists);
+    assert_eq!(wet.layer.bytes(), super::WetLayer::atlas_bytes(1));
+    assert_eq!(wet.charge.bytes(), wet.bytes());
+    assert!(wet.charge.bytes() >= super::WetLayer::atlas_bytes(1));
+    assert_eq!(wet.layer.growth_bytes(1), 0);
+    assert_eq!(wet.layer.growth_bytes(33), 2 * super::WetLayer::ROW_BYTES);
+    let chunk_jump = super::WetLayer::atlas_bytes(super::DISPATCH_SLOTS + 1) - super::WetLayer::atlas_bytes(super::DISPATCH_SLOTS);
+    assert_eq!(chunk_jump, 128 * super::WetLayer::ROW_BYTES + dispatch_lists);
+}
+
+#[test]
+fn stationary_painted_neighbour_matches_forced_bake_after_border_strip_update() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut layer = paint_document(EXTENT, "stationary neighbour freshness");
+    let target = target(&layer);
+    let style = drying();
+    draw(&mut r, &mut layer, style.clone(), 1, blue([264., 264.], 24.), false);
+    until(&mut r, &layer, "initial cross-seam wash settles", |r| settled(r, target));
+    let before_east = live_pixels(&r, target, [1, 0]);
+    let before_diag = live_pixels(&r, target, [1, 1]);
+
+    draw(&mut r, &mut layer, wash(), 2, ink([244., 244.], 8., [0.9, 0.1, 0.1, 1.]), false);
+    let after_inject_east = live_pixels(&r, target, [1, 0]);
+    let after_inject_diag = live_pixels(&r, target, [1, 1]);
+    let bake_forced = |r: &WgpuRasterizer, tile: [u32; 2]| {
+        let mut probe = r.wet.target(target).unwrap().layer.clone();
+        let out = crate::test_support::page_texture(r, wgpu::TextureFormat::Rgba32Float);
+        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        let mut uploads = crate::Uploads::new(&r.device, 4096);
+        let base = r.wet.target(target).unwrap().bases.get(&tile).and_then(Option::as_ref);
+        probe.bake(&mut encoder, &mut uploads, tile, base, &out.create_view(&Default::default()), super::Finish::default()).unwrap();
+        uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        crate::test_support::complete_device(&r.device);
+        float_pixels(r, &out)
+    };
+    let forced_east = bake_forced(&r, [1, 0]);
+    let forced_diag = bake_forced(&r, [1, 1]);
+    assert!(after_inject_east != before_east || after_inject_diag != before_diag, "inner border strip dab changes neighbouring silhouette");
+    assert_eq!(after_inject_east, forced_east, "east neighbour matches forced bake immediately after inner border injection");
+    assert_eq!(after_inject_diag, forced_diag, "diagonal neighbour matches forced bake immediately after inner border injection");
+
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(16));
+        idle(&mut r, &layer);
+    }
+    let settled_east = live_pixels(&r, target, [1, 0]);
+    let settled_diag = live_pixels(&r, target, [1, 1]);
+    assert_eq!(settled_east, bake_forced(&r, [1, 0]), "east neighbour matches forced bake after flow steps");
+    assert_eq!(settled_diag, bake_forced(&r, [1, 1]), "diagonal neighbour matches forced bake after flow steps");
+}
+
+#[test]
+fn discarded_step_frame_reuploads_parameters_on_retry() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut layer = paint_document(EXTENT, "step param rollback");
+    let target = target(&layer);
+    draw(&mut r, &mut layer, wash(), 1, blue([128., 128.], 40.), false);
+    until(&mut r, &layer, "first step uploads parameters", |r| r.wet.target(target).is_some_and(|w| w.layer.steps() > 0));
+    assert!(r.wet.target(target).unwrap().layer.stepping.is_some());
+    r.wet.target_mut(target).unwrap().look = super::Look { drying: 0., rewet_lift: 0., pin: 0.7 };
+    std::thread::sleep(Duration::from_millis(20));
+    r.test.discard_frame = true;
+    idle(&mut r, &layer);
+    assert!(!r.test.discard_frame, "the frame encoder was discarded");
+    assert_eq!(r.wet.target(target).unwrap().layer.stepping, None, "Step::undo clears the cached parameter key so retry re-uploads");
+    let before = r.wet.target(target).unwrap().layer.steps();
+    std::thread::sleep(Duration::from_millis(20));
+    idle(&mut r, &layer);
+    let wet = r.wet.target(target).unwrap();
+    assert!(wet.layer.steps() > before, "retried frame stepped");
+    assert_eq!(wet.layer.stepping, Some(super::Look { drying: 0., rewet_lift: 0., pin: 0.7 }), "retried frame uploaded the new parameters");
+}
+
+#[test]
+fn consecutive_same_style_watercolor_batches_coalesce_into_one_inject_and_match_split() {
+    let mut coalesced = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut split = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let layer = paint_document(EXTENT, "coalesced inject");
+    let target = target(&layer);
+    let style = wash();
+    let dabs: Vec<_> = (0..5).map(|i| blue([120. + i as f32 * 18., 128.], 24.)).collect();
+    let batches: Vec<_> = (0..5).map(|i| DabBatch {
+        stroke_id: StrokeId(1), style: style.clone(), first_dab: i as u32, dab_count: 1, first_stroke_dab: i as u64, stroke_end: false, damage: dabs[i].bounds(),
+        ..batch(target)
+    }).chain([DabBatch {
+        stroke_id: StrokeId(1), style: style.clone(), first_dab: 5, dab_count: 0, first_stroke_dab: 5, stroke_end: true, damage: layer_core::Rect::EMPTY,
+        ..batch(target)
+    }]).collect();
+    let frame = FramePacket { dabs: &dabs, dab_batches: &batches, commit_rasters: false, ..packet(layer.scene(), EXTENT) };
+    let plan = coalesced.plan_wet(frame, false);
+    assert_eq!(plan.ops.len(), 1, "five same-style batches plus trailing empty Up coalesce into one Op::Inject");
+    assert!(matches!(plan.ops[0], (5, super::Op::Inject(ref items)) if items.len() == 6));
+    submit_ready(&mut coalesced, frame).unwrap();
+    assert_eq!(coalesced.wet.watermark(target), Some(Watermark { stroke: StrokeId(1), accepted: 5, closed: true }));
+
+    for (i, b) in batches.iter().enumerate() {
+        let single = FramePacket { dabs: &dabs, dab_batches: std::slice::from_ref(b), commit_rasters: false, ..packet(layer.scene(), EXTENT) };
+        submit_ready(&mut split, single).unwrap();
+        if i == 5 {
+            assert_eq!(split.wet.watermark(target), Some(Watermark { stroke: StrokeId(1), accepted: 5, closed: true }));
+        }
+    }
+    let a = live_pixels(&coalesced, target, [0, 0]);
+    let b = live_pixels(&split, target, [0, 0]);
+    let worst = a.iter().zip(&b).flat_map(|(p, q)| (0..4).map(move |c| (p[c] - q[c]).abs())).fold(0f32, f32::max);
+    assert!(worst < 1e-5, "coalesced inject matches split batches: worst pixel diff {worst}");
+
+    let mixed_dabs = [blue([128., 128.], 20.), blue([160., 128.], 20.)];
+    let dry_batch = DabBatch {
+        stroke_id: StrokeId(2), style: dry(), first_dab: 0, dab_count: 1, first_stroke_dab: 0, stroke_end: true, damage: mixed_dabs[0].bounds(),
+        ..batch(target)
+    };
+    let wc_after = DabBatch {
+        stroke_id: StrokeId(3), style: style.clone(), first_dab: 1, dab_count: 1, first_stroke_dab: 0, stroke_end: true, damage: mixed_dabs[1].bounds(),
+        ..batch(target)
+    };
+    let mixed = FramePacket { dabs: &mixed_dabs, dab_batches: &[dry_batch, wc_after], ..packet(layer.scene(), EXTENT) };
+    let mixed_plan = coalesced.plan_wet(mixed, false);
+    assert!(mixed_plan.ops.iter().any(|(_, op)| matches!(op, super::Op::Backstop(t) if *t == target)), "intervening dry batch is never coalesced across");
+}
+
+#[test]
+fn strained_frames_cap_at_one_tick_per_frame_and_slow_paper_time() {
+    let mut wet = super::Wet::default();
+    wet.set_display_rate(60);
+    wet.timeline_mut().start(0);
+    wet.stepped(1_000_000);
+    wet.timed(2_000_000, Gpu::Elapsed(4_000_000));
+    let mut now_ns = 34_000_000u64;
+    let due_fast = wet.due_for(now_ns);
+    assert_eq!(due_fast, 2, "a real gap with headroom keeps two-tick catch-up");
+    for _ in 0..due_fast { wet.timeline_mut().advance(); }
+    assert_eq!(wet.timeline_mut().paper(), 12);
+
+    wet.timed(2_000_000, Gpu::Elapsed(14_000_000));
+    for frame in 0..5 {
+        now_ns += 40_000_000;
+        let due = wet.due_for(now_ns);
+        assert!(due <= 1, "frame {frame} behind budget must run at most one tick, got {due}");
+        for _ in 0..due { wet.timeline_mut().advance(); }
+    }
+    assert_eq!(wet.timeline_mut().paper(), 12 + 5 * 6, "five slow frames advance paper time by five ticks");
+
+    wet.timed(2_000_000, Gpu::Elapsed(4_000_000));
+    for _ in 0..8 { wet.stepped(5_500_000); }
+    for frame in 0..4 {
+        now_ns += 40_000_000;
+        let due = wet.due_for(now_ns);
+        assert!(due <= 1, "high step cost frame {frame} must run at most one tick, got {due}");
+        for _ in 0..due { wet.timeline_mut().advance(); }
+    }
+    assert_eq!(wet.timeline_mut().paper(), 12 + 9 * 6, "high step cost slows paper time without queuing debt");
+
+    for _ in 0..32 { wet.stepped(1_000_000); }
+    wet.timed(2_000_000, Gpu::Elapsed(4_000_000));
+    now_ns += 34_000_000;
+    let recovered = wet.due_for(now_ns);
+    assert_eq!(recovered, 2, "once headroom and step cost recover, two-tick catch-up resumes");
+}
+
+#[test]
+fn slow_cpu_frame_with_missing_gpu_sample_revokes_catchup_headroom() {
+    let mut wet = super::Wet::default();
+    wet.timeline_mut().start(0);
+    let mut now_ns = 34_000_000u64;
+    let unproven = wet.due_for(now_ns);
+    assert_eq!(unproven, 1, "headroom starts unproven and caps at one tick");
+    wet.timeline_mut().advance();
+    assert_eq!(wet.timeline_mut().paper(), 6);
+
+    wet.stepped(1_000_000);
+    wet.timed(2_000_000, Gpu::Elapsed(4_000_000));
+    now_ns += 34_000_000;
+    assert_eq!(wet.due_for(now_ns), 2, "proven headroom enables two-tick catch-up");
+    for _ in 0..2 { wet.timeline_mut().advance(); }
+    assert_eq!(wet.timeline_mut().paper(), 18);
+
+    wet.set_display_rate(60);
+    now_ns += 34_000_000;
+    assert_eq!(wet.due_for(now_ns), 1, "a display mode change clears headroom until proven");
+    wet.timeline_mut().advance();
+    assert_eq!(wet.timeline_mut().paper(), 24);
+
+    wet.timed(2_000_000, Gpu::Elapsed(4_000_000));
+    wet.timed(20_000_000, Gpu::Missing);
+    now_ns += 34_000_000;
+    let due = wet.due_for(now_ns);
+    assert_eq!(due, 1, "a 20 ms CPU frame with a missing GPU sample must revoke catch-up headroom");
+    wet.timeline_mut().advance();
+    assert_eq!(wet.timeline_mut().paper(), 30, "one tick advances six paper units");
+    assert_eq!(wet.due_for(now_ns), 0, "excess wall-time debt is retired");
 }

@@ -20,43 +20,39 @@ pub(crate) const CELL_PIXELS: u32 = 4;
 pub(crate) const TILE_PIXELS: u32 = SLOT_CELLS * CELL_PIXELS;
 const ATLAS_SLOTS: u32 = 32;
 const PITCH: u32 = SLOT_CELLS + 2;
+const COARSE_FACTOR: u32 = 4;
+const COARSE_CELLS: u32 = SLOT_CELLS / COARSE_FACTOR;
+const COARSE_PITCH: u32 = COARSE_CELLS + 2;
+const DISPATCH_SLOTS: usize = 4096;
+const DISPATCH_BYTES: usize = DISPATCH_SLOTS * 4;
+const BRUSH_SLOTS: u32 = 8;
+const BRUSH_RECORD_BYTES: u64 = BRUSH_SLOTS as u64 * 128;
+const BRUSH_DELTA_BYTES: u64 = BRUSH_SLOTS as u64 * 32;
+const BAKE_BATCH: usize = 12;
+const REACH_COLS: u32 = 4;
+const REACH_ROWS: u32 = SLOT_CELLS + 10;
+const REACH_H_BYTES: u64 = (PITCH * REACH_ROWS * BAKE_BATCH as u32 * 4) as u64;
+const REACH_CHUNKS: usize = 32;
+const REACH_STRIDE: u64 = 256;
+const REACH_SLOTS_BYTES: u64 = REACH_CHUNKS as u64 * REACH_STRIDE;
+const FIXED_BYTES: u64 = BRUSH_RECORD_BYTES + BRUSH_DELTA_BYTES + REACH_H_BYTES + REACH_SLOTS_BYTES;
 const RING: u32 = 4 * SLOT_CELLS + 4;
 const PAPER_WIDTH: u32 = ATLAS_SLOTS * SLOT_CELLS * CELL_PIXELS;
 const ACTIVITY_BYTES: u64 = 16;
+const REACH_DIRTY_BYTES: u64 = 4;
 const SLOT_BYTES: usize = 48;
 const MISSING: u32 = u32::MAX;
 pub(crate) const SAMPLES: usize = 4;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub(crate) enum Rate { Thirty, FortyFive, Sixty, Ninety, OneTwenty }
-const RATES: [Rate; 5] = [Rate::Thirty, Rate::FortyFive, Rate::Sixty, Rate::Ninety, Rate::OneTwenty];
-impl Rate {
-    pub(crate) fn per_second(self) -> u32 {
-        match self { Rate::Thirty => 30, Rate::FortyFive => 45, Rate::Sixty => 60, Rate::Ninety => 90, Rate::OneTwenty => 120 }
-    }
-    pub(crate) fn blocking(self) -> f32 {
-        match self { Rate::Thirty => 0.55, Rate::FortyFive => 0.70, Rate::Sixty => 0.75, Rate::Ninety => 0.84, Rate::OneTwenty => 0.88 }
-    }
-    pub(crate) fn of(hertz: u32) -> Self { RATES.into_iter().find(|rate| rate.per_second() == hertz).unwrap_or(Rate::Sixty) }
-    fn by(self, offset: isize) -> Self { RATES[(self as isize + offset).clamp(0, RATES.len() as isize - 1) as usize] }
-    pub(crate) fn lower(self) -> Self { self.by(-1) }
-    pub(crate) fn higher(self) -> Self { self.by(1) }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Look {
-    pub spread: f32,
     pub drying: f32,
-    pub deposit: f32,
-    pub wet_edge: f32,
-    pub rim_seconds: f32,
     pub rewet_lift: f32,
     pub pin: f32,
-    pub wick: f32,
 }
 impl Default for Look {
     fn default() -> Self {
-        Self { spread: 1., drying: 1., deposit: 1., wet_edge: 4., rim_seconds: 1. / 120., rewet_lift: 6., pin: 0.05, wick: 0.02 }
+        Self { drying: 1., rewet_lift: 1., pin: 0.7 }
     }
 }
 
@@ -94,45 +90,57 @@ impl Default for Finish {
 }
 
 #[derive(Default)]
-struct Params { dt: f32, blocking: f32, evaporation: f32, deposit: f32, wet_edge: f32, rim_decay: f32, lift: f32, pin: f32, wick: f32, spread: f32, finish: Finish }
+struct Params {
+    evaporation: f32,
+    relift: f32,
+    pin: f32,
+    finish: Finish,
+}
 impl Params {
-    fn bytes(&self, extent: [u32; 2], grain: Grain) -> [u8; 128] {
+    fn bytes(&self, extent: [u32; 2], grain: Grain) -> [u8; 96] {
         let Finish { mode, threshold, alpha_locked, luma: [r, g, b] } = self.finish;
-        let words = [self.dt, self.blocking, self.evaporation, self.deposit, self.wet_edge, self.rim_decay, self.lift, self.pin, self.wick]
+        let words = [self.evaporation, self.relift, self.pin]
             .map(f32::to_bits).into_iter()
-            .chain([0, extent[0], extent[1], self.spread.to_bits(), 0, 0, 0])
+            .chain([0, extent[0], extent[1], 0, 0])
             .chain(grain.tile.iter().chain(&grain.axes).map(|v| v.to_bits()))
             .chain([mode, threshold, f32::from(u8::from(alpha_locked)), 0., r, g, b, 0.].map(f32::to_bits));
-        let mut bytes = [0; 128];
+        let mut bytes = [0; 96];
         for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) { chunk.copy_from_slice(&word.to_le_bytes()); }
         bytes
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Entry { FillPaper, Links, Step, Grow, Inject, Bake, BorderValues, HaloValues, BorderWords, HaloWords, Spare }
-const ENTRIES: [(&str, &[Binding], bool); 11] = [
+enum Entry { FillPaper, Links, Step, Grow, Spare, Inject, ReachH, ReachV, ClearReachDirty, Bake, BorderValues, HaloValues, BorderWords, HaloWords }
+const ENTRIES: [(&str, &[Binding], bool); 14] = [
     ("fill_paper", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::PaperOut, Binding::PaperSource, Binding::PaperSampler], false),
     ("links", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::Paper, Binding::LinkOut], true),
     ("step", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Deposit, Binding::Words,
-        Binding::Link, Binding::StateOut, Binding::PopsOut, Binding::DepositOut, Binding::Activity, Binding::GatherSampler], false),
+        Binding::Link, Binding::StateOut, Binding::PopsOut, Binding::DepositOut, Binding::Activity, Binding::ReachDirty], false),
     ("grow", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Words, Binding::Link, Binding::Paper, Binding::WordsOut,
-        Binding::Activity], true),
-    ("inject", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Words, Binding::Paper,
-        Binding::StateOut, Binding::PopsOut, Binding::WordsOut, Binding::Dabs], true),
-    ("bake", &[Binding::Slots, Binding::Params, Binding::State, Binding::Deposit, Binding::Words, Binding::Link, Binding::Paper, Binding::GatherSampler], false),
+        Binding::Activity, Binding::GatherSampler], true),
+    ("spare", &[Binding::Slots, Binding::Dispatch, Binding::State, Binding::Pops, Binding::Words, Binding::StateOut, Binding::PopsOut, Binding::WordsOut,
+        Binding::Dabs], false),
+    ("inject", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Deposit, Binding::Words, Binding::Link,
+        Binding::Paper, Binding::StateOut, Binding::PopsOut, Binding::WordsOut, Binding::Dabs, Binding::ReachDirty], true),
+    ("reach_h", &[Binding::Slots, Binding::Params, Binding::State, Binding::Deposit, Binding::Link, Binding::ReachHOut, Binding::ReachSlots,
+        Binding::ReachDirtyRo], false),
+    ("reach_v", &[Binding::Slots, Binding::Params, Binding::ReachH, Binding::ReachOut, Binding::ReachSlots, Binding::ReachDirtyRo], false),
+    ("clear_reach_dirty", &[Binding::ReachSlots, Binding::ReachDirty], false),
+    ("bake", &[Binding::Slots, Binding::Params, Binding::State, Binding::Deposit, Binding::Words, Binding::Link, Binding::Paper, Binding::Reach,
+        Binding::PaperSource, Binding::PaperSampler], false),
     ("border_values", &[Binding::Slots, Binding::Dispatch, Binding::State, Binding::StateOut], false),
     ("halo_values", &[Binding::Dispatch, Binding::State, Binding::StateOut], false),
     ("border_words", &[Binding::Slots, Binding::Dispatch, Binding::Words, Binding::WordsOut], false),
     ("halo_words", &[Binding::Dispatch, Binding::Words, Binding::WordsOut], false),
-    ("spare", &[Binding::Dispatch, Binding::State, Binding::Pops, Binding::Words, Binding::StateOut, Binding::PopsOut, Binding::WordsOut], false),
 ];
 const PAGE: [Binding; 3] = [Binding::Base, Binding::PaintOut, Binding::Baked];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Binding {
     Slots, Dispatch, Params, State, Pops, Deposit, Words, Link, Paper, StateOut, PopsOut, DepositOut, WordsOut, LinkOut, PaperOut,
-    Activity, Dabs, Base, PaintOut, PaperSource, PaperSampler, GatherSampler, Baked,
+    Activity, Dabs, Base, PaintOut, PaperSource, PaperSampler, GatherSampler, Baked, ReachH, Reach, ReachHOut, ReachOut, ReachSlots,
+    ReachDirty, ReachDirtyRo,
 }
 impl Binding {
     fn entry(self) -> wgpu::BindGroupLayoutEntry {
@@ -141,16 +149,18 @@ impl Binding {
         let n = self as u32;
         let write = |format| storage_texture(n, stage, format, wgpu::StorageTextureAccess::WriteOnly);
         match self {
-            Binding::Slots | Binding::Dispatch | Binding::Dabs => buffer(n, stage, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
-            Binding::Params | Binding::Baked => buffer(n, stage, wgpu::BufferBindingType::Uniform, false, None),
-            Binding::Activity => buffer(n, stage, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
-            Binding::State | Binding::Pops | Binding::Deposit | Binding::Paper | Binding::Base => texture(n, stage, false),
-            Binding::Words | Binding::Link => texture_of(n, stage, wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2),
+            Binding::Slots | Binding::Dabs | Binding::ReachDirtyRo => buffer(n, stage, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
+            Binding::Dispatch | Binding::Params | Binding::Baked => buffer(n, stage, wgpu::BufferBindingType::Uniform, false, None),
+            Binding::ReachSlots => buffer(n, stage, wgpu::BufferBindingType::Uniform, true, wgpu::BufferSize::new(64)),
+            Binding::Activity | Binding::ReachDirty => buffer(n, stage, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
+            Binding::State | Binding::Pops | Binding::Deposit | Binding::Paper | Binding::Base | Binding::Reach => texture(n, stage, false),
+            Binding::Words | Binding::Link | Binding::ReachH => texture_of(n, stage, wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2),
             Binding::PaperSource => texture(n, stage, true),
             Binding::PaperSampler => sampler(n, stage, wgpu::SamplerBindingType::Filtering),
             Binding::GatherSampler => sampler(n, stage, wgpu::SamplerBindingType::NonFiltering),
             Binding::StateOut | Binding::PopsOut | Binding::DepositOut => write(wgpu::TextureFormat::Rgba32Float),
-            Binding::WordsOut | Binding::LinkOut => write(wgpu::TextureFormat::R32Uint),
+            Binding::ReachHOut | Binding::WordsOut | Binding::LinkOut => write(wgpu::TextureFormat::R32Uint),
+            Binding::ReachOut => write(wgpu::TextureFormat::R32Float),
             Binding::PaperOut => write(wgpu::TextureFormat::Rgba8Unorm),
             Binding::PaintOut => write(wgpu::TextureFormat::Rgba32Float),
         }
@@ -170,7 +180,7 @@ pub(crate) struct Pipelines {
 impl Pipelines {
     fn new(device: &PipelineDevice, step: [u32; 2]) -> Self { Self::with_sim(device, step, include_str!("sim.wgsl")) }
     fn with_sim(device: &PipelineDevice, step: [u32; 2], sim: &str) -> Self {
-        let stride = format!("const PITCH: i32 = {PITCH};");
+        let stride = format!("const PITCH: i32 = {PITCH};\nconst COARSE_PITCH: i32 = {COARSE_PITCH};");
         let source = crate::compose_wgsl(&[&stride, include_str!("../paper_sample.wgsl"), include_str!("../selection_clip.wgsl"),
             include_str!("../native_tiles/color_mode.wgsl"), sim]);
         let module = Deferred::wgsl(device, "Watercolor simulation", source);
@@ -183,7 +193,11 @@ impl Pipelines {
             let groups = [Some(&layout), second];
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(name),
                 bind_group_layouts: &groups[..1 + usize::from(second.is_some())], immediate_size: 0 });
-            let constants = if index == Entry::Step as usize { vec![("STEP_X", f64::from(step[0])), ("STEP_Y", f64::from(step[1]))] } else { Vec::new() };
+            let constants = if index == Entry::Step as usize {
+                vec![("STEP_X", f64::from(step[0])), ("STEP_Y", f64::from(step[1]))]
+            } else {
+                Vec::new()
+            };
             (layout, Deferred::specialized(device, name, &pipeline_layout, &module, name, constants))
         }).unzip();
         let unselected = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor without selection"),
@@ -243,25 +257,33 @@ impl Fields {
 }
 
 #[derive(Clone)]
-struct Atlas { rows: u32, fields: [Fields; 2], link: Plane, paper: Plane, borders: [Plane; 2] }
+struct Atlas { rows: u32, fields: [Fields; 2], link: Plane, paper: Plane, reach: Plane, borders: [Plane; 2], coarse_meta: Plane, coarse_u: [Plane; 2] }
 impl Atlas {
     fn new(device: &PipelineDevice, rows: u32) -> Self {
         let cells = [ATLAS_SLOTS * PITCH, rows * PITCH];
+        let coarse = [ATLAS_SLOTS * COARSE_PITCH, rows * COARSE_PITCH];
         let borders = [RING, rows * ATLAS_SLOTS];
         Self {
             rows,
             fields: [Fields::new(device, cells), Fields::new(device, cells)],
             link: Plane::new(device, "Watercolor links", cells, wgpu::TextureFormat::R32Uint),
             paper: Plane::new(device, "Watercolor paper", [PAPER_WIDTH, rows * SLOT_CELLS], wgpu::TextureFormat::Rgba8Unorm),
+            reach: Plane::new(device, "Watercolor reach", cells, wgpu::TextureFormat::R32Float),
             borders: [Plane::new(device, "Watercolor border values", borders, wgpu::TextureFormat::Rgba32Float),
                 Plane::new(device, "Watercolor border words", borders, wgpu::TextureFormat::R32Uint)],
+            coarse_meta: Plane::new(device, "Watercolor coarse meta", coarse, wgpu::TextureFormat::Rgba16Float),
+            coarse_u: [Plane::new(device, "Watercolor coarse velocity A", coarse, wgpu::TextureFormat::Rgba16Float),
+                Plane::new(device, "Watercolor coarse velocity B", coarse, wgpu::TextureFormat::Rgba16Float)],
         }
     }
     fn capacity(&self) -> u32 { self.rows * ATLAS_SLOTS }
-    fn planes(&self) -> impl Iterator<Item = &Plane> { self.fields.iter().flat_map(Fields::planes).chain([&self.link, &self.paper]).chain(&self.borders) }
+    fn planes(&self) -> impl Iterator<Item = &Plane> {
+        self.fields.iter().flat_map(Fields::planes).chain([&self.link, &self.paper, &self.reach]).chain(&self.borders).chain([&self.coarse_meta]).chain(&self.coarse_u)
+    }
 }
 
 pub(crate) fn slot_origin(index: u32) -> [u32; 2] { [index % ATLAS_SLOTS * PITCH + 1, index / ATLAS_SLOTS * PITCH + 1] }
+fn coarse_slot_origin(index: u32) -> [u32; 2] { [index % ATLAS_SLOTS * COARSE_PITCH, index / ATLAS_SLOTS * COARSE_PITCH] }
 
 const AXIS: [[i32; 2]; 4] = [[1, 0], [0, 1], [-1, 0], [0, -1]];
 const DIAGONAL: [[i32; 2]; 4] = [[1, 1], [-1, 1], [-1, -1], [1, -1]];
@@ -270,7 +292,7 @@ const DIAGONAL: [[i32; 2]; 4] = [[1, 1], [-1, 1], [-1, -1], [1, -1]];
 struct Page { generation: u32, base: Option<wgpu::TextureView>, out: wgpu::TextureView, group: wgpu::BindGroup }
 
 #[derive(Clone)]
-pub(crate) struct Phase { parity: usize, word_parity: usize, topology_changed: bool, fresh: BTreeSet<u32>, sampled: usize, dryness: Dryness }
+pub(crate) struct Phase { parity: usize, word_parity: usize, topology_changed: bool, reach_needs_water: bool, reach_reset: bool, fresh: BTreeSet<u32>, sampled: usize, dryness: Dryness }
 
 #[derive(Clone, Default)]
 struct Dryness { steps: u64, relaid: u64, taken: Option<u64>, inked: Vec<u64>, still: Vec<bool>, mirrored: Vec<bool> }
@@ -282,14 +304,52 @@ impl Dryness {
 }
 
 #[derive(Clone)]
-struct Growing { buffer: wgpu::Buffer, receipt: Option<Submission>, slots: Vec<u32>, count: usize }
+struct DispatchList { buffers: Vec<wgpu::Buffer>, counts: Vec<u32> }
+
+impl DispatchList {
+    fn chunks_for(capacity: usize) -> usize { capacity.div_ceil(DISPATCH_SLOTS).max(1) }
+    fn bytes_for(capacity: usize) -> u64 { Self::chunks_for(capacity) as u64 * DISPATCH_BYTES as u64 }
+    fn new(device: &PipelineDevice, label: &str, capacity: usize) -> Self {
+        let mut list = Self { buffers: Vec::new(), counts: Vec::new() };
+        list.reserve(device, label, capacity);
+        list
+    }
+    fn reserve(&mut self, device: &PipelineDevice, label: &str, capacity: usize) {
+        let need = Self::chunks_for(capacity);
+        while self.buffers.len() < need {
+            self.buffers.push(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label), size: DISPATCH_BYTES as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            }));
+        }
+    }
+    fn bytes(&self) -> u64 { self.buffers.iter().map(wgpu::Buffer::size).sum() }
+    fn write(&mut self, commands: &mut wgpu::CommandEncoder, uploads: &mut Uploads, slots: &[u32]) -> Result<(), GpuRasterError> {
+        self.counts.clear();
+        assert!(slots.len() <= self.buffers.len() * DISPATCH_SLOTS);
+        for (chunk, buffer) in slots.chunks(DISPATCH_SLOTS).zip(&self.buffers) {
+            uploads.write_mapped(commands, buffer, 0, 4 * chunk.len() as u64, |mapped| crate::vector::fill_words(mapped, 0, chunk.iter().copied()))?;
+            self.counts.push(chunk.len() as u32);
+        }
+        Ok(())
+    }
+    fn chunks(&self) -> impl Iterator<Item = (&wgpu::Buffer, u32)> + '_ {
+        self.buffers.iter().zip(self.counts.iter().copied())
+    }
+}
+
+#[derive(Clone)]
+struct Growing { list: DispatchList, receipt: Option<Submission>, slots: Vec<u32>, count: usize }
 
 impl Growing {
     fn new(device: &PipelineDevice, capacity: u32) -> Self {
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor growth"), size: u64::from(capacity) * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Self { buffer, receipt: None, slots: vec![0; capacity as usize], count: 0 }
+        Self { list: DispatchList::new(device, "Watercolor growth", capacity as usize), receipt: None, slots: vec![0; capacity as usize], count: 0 }
     }
+    fn resize(&mut self, device: &PipelineDevice, capacity: u32) {
+        self.list.reserve(device, "Watercolor growth", capacity as usize);
+        self.slots.resize(capacity as usize, 0);
+    }
+    #[cfg(test)]
     fn listed(&self) -> &[u32] { &self.slots[..self.count] }
 }
 
@@ -309,20 +369,33 @@ pub(crate) struct WetLayer {
     word_parity: usize,
     slots: wgpu::Buffer,
     activity: wgpu::Buffer,
+    brush_record: wgpu::Buffer,
+    brush_delta: wgpu::Buffer,
+    reach_h: Plane,
+    reach_slots: wgpu::Buffer,
+    reach_dirty: wgpu::Buffer,
+    reach_ones: wgpu::Buffer,
+    reach_receipt: Option<Submission>,
+    reach_cursor: usize,
+    reach_needs_water: bool,
+    reach_reset: bool,
     readbacks: Vec<wgpu::Buffer>,
     sampled: usize,
     zeros: wgpu::Buffer,
     topology_changed: bool,
     fresh: BTreeSet<u32>,
     selection: wgpu::BindGroup,
-    resident: wgpu::Buffer,
+    resident: DispatchList,
     around: Vec<[u32; 8]>,
     growing: Growing,
+    inject_list: DispatchList,
+    inject_receipt: Option<Submission>,
     dryness: Dryness,
-    stepping: Option<(Rate, Look)>,
+    stepping: Option<Look>,
     step_params: wgpu::Buffer,
+    step_params_receipt: Option<Submission>,
     finished: Option<(Finish, wgpu::Buffer)>,
-    groups: BTreeMap<(Entry, usize, usize), wgpu::BindGroup>,
+    groups: BTreeMap<(Entry, usize, usize, usize), wgpu::BindGroup>,
     pages: BTreeMap<u32, Page>,
 }
 
@@ -343,6 +416,29 @@ impl WetLayer {
             max_rows: limit / PITCH,
             slots: Self::slot_buffer(device, capacity),
             activity: Self::activity_buffer(device, capacity),
+            brush_record: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Watercolor brush record"), size: BRUSH_RECORD_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            }),
+            brush_delta: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Watercolor brush delta"), size: BRUSH_DELTA_BYTES,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            }),
+            reach_h: Plane::new(device, "Watercolor reach horizontal", [PITCH * REACH_COLS, REACH_ROWS * (BAKE_BATCH as u32 / REACH_COLS)], wgpu::TextureFormat::R32Uint),
+            reach_slots: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Watercolor reach slots"), size: REACH_SLOTS_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            }),
+            reach_dirty: Self::reach_dirty_buffer(device, capacity),
+            reach_ones: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Watercolor reach ones"),
+                contents: &[1u32; ATLAS_SLOTS as usize].map(u32::to_le_bytes).concat(),
+                usage: wgpu::BufferUsages::COPY_SRC,
+            }),
+            reach_receipt: None,
+            reach_cursor: 0,
+            reach_needs_water: true,
+            reach_reset: false,
             readbacks: Self::readback_ring(device, capacity),
             sampled: 0,
             zeros: device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor clear"), size: u64::from(SLOT_CELLS * SLOT_CELLS * 16),
@@ -355,13 +451,16 @@ impl WetLayer {
             word_parity: 0,
             topology_changed: false,
             fresh: Default::default(),
-            resident: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor dispatch"), contents: &[0; 4], usage: wgpu::BufferUsages::STORAGE }),
+            resident: DispatchList::new(device, "Watercolor resident", capacity as usize),
             around: Vec::new(),
             growing: Growing::new(device, capacity),
+            inject_list: DispatchList::new(device, "Watercolor inject", capacity as usize),
+            inject_receipt: None,
             dryness,
             stepping: None,
             step_params: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor step parameters"),
                 contents: &Params::default().bytes(extent, grain), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST }),
+            step_params_receipt: None,
             finished: None,
             groups: BTreeMap::new(),
             pages: BTreeMap::new(),
@@ -375,17 +474,20 @@ impl WetLayer {
     pub(crate) fn select(&mut self, selection: Option<&wgpu::Buffer>) {
         self.selection = Self::selection_group(&self.device, &self.pipelines, selection.unwrap_or(&self.pipelines.unselected));
         self.topology_changed = true;
+        self.reach_reset = true;
         self.fresh.extend(self.tiles.values());
     }
     pub(crate) fn extent(&self) -> [u32; 2] { self.extent }
     pub(crate) fn phase(&self) -> Phase {
         Phase {
-            parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, fresh: self.fresh.clone(), sampled: self.sampled,
-            dryness: self.dryness.clone(),
+            parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, reach_needs_water: self.reach_needs_water,
+            reach_reset: self.reach_reset, fresh: self.fresh.clone(), sampled: self.sampled, dryness: self.dryness.clone(),
         }
     }
     pub(crate) fn set_phase(&mut self, phase: Phase) {
-        Phase { parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, fresh: self.fresh, sampled: self.sampled, dryness: self.dryness } = phase;
+        Phase { parity: self.parity, word_parity: self.word_parity, topology_changed: self.topology_changed, reach_needs_water: self.reach_needs_water,
+            reach_reset: self.reach_reset, fresh: self.fresh, sampled: self.sampled, dryness: self.dryness } = phase;
+        self.stepping = None;
     }
     pub(crate) fn steps(&self) -> u64 { self.dryness.steps }
     pub(crate) fn observe(&mut self, taken: u64) {
@@ -408,26 +510,41 @@ impl WetLayer {
                 growing.count += 1;
             }
         }
-        if growing.count == 0 { return Ok(0); }
+        if growing.count == 0 {
+            growing.list.counts.clear();
+            return Ok(0);
+        }
         let receipt = encoder.submission();
         let first = !growing.receipt.as_ref().is_some_and(|held| held.same(&receipt));
         growing.receipt = Some(receipt);
         let commands = if first { encoder.prologue() } else { &mut **encoder };
-        uploads.write_mapped(commands, &growing.buffer, 0, 4 * growing.count as u64, |mapped| crate::vector::fill_words(mapped, 0, growing.listed().iter().copied()))?;
+        growing.list.write(commands, uploads, &growing.slots[..growing.count])?;
         Ok(growing.count as u32)
     }
-    const ROW_BYTES: u64 = (ATLAS_SLOTS * PITCH * PITCH) as u64 * 108 + (PAPER_WIDTH * SLOT_CELLS * 4) as u64 + (ATLAS_SLOTS * RING) as u64 * 20
-        + ATLAS_SLOTS as u64 * (ACTIVITY_BYTES * (1 + SAMPLES as u64) + SLOT_BYTES as u64);
-    pub(crate) fn atlas_bytes(tiles: usize) -> u64 { u64::from(tiles.div_ceil(ATLAS_SLOTS as usize).max(1).next_power_of_two() as u32) * Self::ROW_BYTES }
+    const ROW_BYTES: u64 = (ATLAS_SLOTS * PITCH * PITCH) as u64 * 112
+        + (ATLAS_SLOTS * COARSE_PITCH * COARSE_PITCH) as u64 * 24
+        + (PAPER_WIDTH * SLOT_CELLS * 4) as u64 + (ATLAS_SLOTS * RING) as u64 * 20
+        + ATLAS_SLOTS as u64 * (ACTIVITY_BYTES * (1 + SAMPLES as u64) + SLOT_BYTES as u64 + REACH_DIRTY_BYTES);
+    fn dispatch_bytes(rows: u32) -> u64 { DispatchList::bytes_for((rows * ATLAS_SLOTS) as usize) * 3 }
+    pub(crate) fn atlas_bytes(tiles: usize) -> u64 {
+        let rows = tiles.div_ceil(ATLAS_SLOTS as usize).max(1).next_power_of_two() as u32;
+        u64::from(rows) * Self::ROW_BYTES + Self::dispatch_bytes(rows) + FIXED_BYTES
+    }
     pub(crate) fn bytes(&self) -> u64 {
-        self.atlas.planes().map(|plane| crate::texture_bytes(&plane.texture)).sum::<u64>() + self.activity.size() * (1 + SAMPLES as u64) + self.slots.size()
+        self.atlas.planes().map(|plane| crate::texture_bytes(&plane.texture)).sum::<u64>()
+            + self.activity.size() * (1 + SAMPLES as u64) + self.slots.size() + self.reach_dirty.size()
+            + self.resident.bytes() + self.growing.list.bytes() + self.inject_list.bytes()
+            + self.brush_record.size() + self.brush_delta.size() + crate::texture_bytes(&self.reach_h.texture) + self.reach_slots.size()
     }
     pub(crate) fn growth_bytes(&self, tiles: usize) -> u64 {
         let free = self.occupants.iter().filter(|occupant| occupant.is_none()).count();
         if tiles <= free { return 0; }
         let mut rows = self.atlas.rows;
         while ((rows * ATLAS_SLOTS) as usize) < self.tiles.len() + tiles { rows *= 2; }
-        self.bytes() / u64::from(self.atlas.rows) * u64::from(rows.min(self.max_rows))
+        let next = rows.min(self.max_rows);
+        let dispatch = self.resident.bytes() + self.growing.list.bytes() + self.inject_list.bytes();
+        let row_bytes = (self.bytes() - FIXED_BYTES - dispatch) / u64::from(self.atlas.rows);
+        row_bytes * u64::from(next) + Self::dispatch_bytes(next).saturating_sub(dispatch)
     }
     fn slot_buffer(device: &PipelineDevice, capacity: u32) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor slots"), size: u64::from(capacity) * SLOT_BYTES as u64,
@@ -436,6 +553,13 @@ impl WetLayer {
     fn activity_buffer(device: &PipelineDevice, capacity: u32) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor activity"), size: u64::from(capacity) * ACTIVITY_BYTES,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+    }
+    fn reach_dirty_buffer(device: &PipelineDevice, capacity: u32) -> wgpu::Buffer {
+        let bytes: Vec<u8> = std::iter::repeat_n(1u32.to_le_bytes(), capacity as usize).flatten().collect();
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Watercolor reach dirty"), contents: &bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        })
     }
     pub(crate) fn slot(&self, tile: [u32; 2]) -> Option<u32> { self.tiles.get(&tile).copied() }
     fn readback_ring(device: &PipelineDevice, capacity: u32) -> Vec<wgpu::Buffer> {
@@ -470,7 +594,11 @@ impl WetLayer {
         for plane in self.atlas.fields.iter().flat_map(Fields::planes).chain([&self.atlas.link]) {
             clear_slot(encoder, &self.zeros, &plane.texture, slot);
         }
+        for plane in [&self.atlas.coarse_meta, &self.atlas.coarse_u[0], &self.atlas.coarse_u[1]] {
+            clear_coarse_slot(encoder, &self.zeros, &plane.texture, slot);
+        }
         encoder.clear_buffer(&self.activity, u64::from(slot) * ACTIVITY_BYTES, Some(ACTIVITY_BYTES));
+        encoder.copy_buffer_to_buffer(&self.reach_ones, 0, &self.reach_dirty, u64::from(slot) * REACH_DIRTY_BYTES, REACH_DIRTY_BYTES);
         self.fresh.insert(slot);
         self.topology_changed = true;
         Some(slot)
@@ -482,6 +610,7 @@ impl WetLayer {
             self.pages.remove(&slot);
             self.fresh.remove(&slot);
             self.topology_changed = true;
+            self.reach_reset = true;
         }
     }
     fn grow_atlas(&mut self, encoder: &mut CommandEncoder) -> Option<()> {
@@ -494,14 +623,19 @@ impl WetLayer {
         let capacity = atlas.capacity();
         let activity = Self::activity_buffer(&self.device, capacity);
         encoder.copy_buffer_to_buffer(&self.activity, 0, &activity, 0, self.activity.size());
+        let reach_dirty = Self::reach_dirty_buffer(&self.device, capacity);
+        encoder.copy_buffer_to_buffer(&self.reach_dirty, 0, &reach_dirty, 0, self.reach_dirty.size());
         self.atlas = atlas;
         self.activity = activity;
+        self.reach_dirty = reach_dirty;
         self.readbacks = Self::readback_ring(&self.device, capacity);
         self.slots = Self::slot_buffer(&self.device, capacity);
         self.occupants.resize(capacity as usize, None);
         self.generations.resize(capacity as usize, 0);
         self.dryness.resize(capacity as usize);
-        self.growing = Growing::new(&self.device, capacity);
+        self.resident.reserve(&self.device, "Watercolor resident", capacity as usize);
+        self.growing.resize(&self.device, capacity);
+        self.inject_list.reserve(&self.device, "Watercolor inject", capacity as usize);
         self.groups.clear();
         self.topology_changed = true;
         Some(())
@@ -512,8 +646,8 @@ impl WetLayer {
         if x < 0 || y < 0 { return MISSING; }
         self.tiles.get(&[x as u32, y as u32]).copied().unwrap_or(MISSING)
     }
-    pub(crate) fn prepare(&mut self, encoder: &mut CommandEncoder) {
-        if !self.topology_changed { return; }
+    pub(crate) fn prepare(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads) -> Result<(), GpuRasterError> {
+        if !self.topology_changed { return Ok(()); }
         let mut bytes = vec![0u8; self.atlas.capacity() as usize * SLOT_BYTES];
         let mut around = vec![[MISSING; 8]; self.atlas.capacity() as usize];
         for (&tile, &slot) in &self.tiles {
@@ -527,6 +661,14 @@ impl WetLayer {
         let staging = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor slot upload"), contents: &bytes, usage: wgpu::BufferUsages::COPY_SRC });
         encoder.copy_buffer_to_buffer(&staging, 0, &self.slots, 0, bytes.len() as u64);
         self.topology_changed = false;
+        self.reach_needs_water = true;
+        if self.reach_reset {
+            let row_bytes = u64::from(ATLAS_SLOTS) * REACH_DIRTY_BYTES;
+            for row in 0..self.atlas.rows {
+                encoder.copy_buffer_to_buffer(&self.reach_ones, 0, &self.reach_dirty, u64::from(row) * row_bytes, row_bytes);
+            }
+            self.reach_reset = false;
+        }
         self.around = around;
         self.dryness.relaid = self.dryness.steps;
         self.dryness.mirrored.fill(false);
@@ -536,35 +678,42 @@ impl WetLayer {
             AXIS.iter().map(move |&offset| (tile, offset))
         }).map(|(tile, offset)| self.neighbour(tile, offset)).filter(|&slot| slot != MISSING).chain(fresh.iter().copied()).collect();
         let params = self.params(Params::default());
-        let fresh_list = self.list(&fresh);
-        self.dispatch(encoder, Entry::FillPaper, &[
-            self.slots.as_entire_binding(), fresh_list.as_entire_binding(), params.as_entire_binding(), self.atlas.paper.resource(),
-            wgpu::BindingResource::TextureView(&self.paper), wgpu::BindingResource::Sampler(&self.pipelines.sampler),
-        ], [TILE_PIXELS / 16, SLOT_CELLS / 16, fresh.len() as u32]);
+        if !fresh.is_empty() {
+            self.growing.receipt = Some(encoder.submission());
+            self.growing.list.write(encoder, uploads, &fresh)?;
+            for (fresh_list, count) in self.growing.list.chunks() {
+                self.dispatch(encoder, Entry::FillPaper, &[
+                    self.slots.as_entire_binding(), fresh_list.as_entire_binding(), params.as_entire_binding(), self.atlas.paper.resource(),
+                    wgpu::BindingResource::TextureView(&self.paper), wgpu::BindingResource::Sampler(&self.pipelines.sampler),
+                ], [TILE_PIXELS / 16, SLOT_CELLS / 16, count]);
+            }
+        }
         let relinked: Vec<u32> = relinked.into_iter().collect();
-        let relinked_list = self.list(&relinked);
-        self.dispatch(encoder, Entry::Links, &[
-            self.slots.as_entire_binding(), relinked_list.as_entire_binding(), params.as_entire_binding(), self.atlas.paper.resource(), self.atlas.link.resource(),
-        ], [SLOT_CELLS / 16, SLOT_CELLS / 16, relinked.len() as u32]);
+        if !relinked.is_empty() {
+            self.growing.receipt = Some(encoder.submission());
+            self.growing.list.write(encoder, uploads, &relinked)?;
+            for (relinked_list, count) in self.growing.list.chunks() {
+                self.dispatch(encoder, Entry::Links, &[
+                    self.slots.as_entire_binding(), relinked_list.as_entire_binding(), params.as_entire_binding(), self.atlas.paper.resource(), self.atlas.link.resource(),
+                ], [SLOT_CELLS / 16, SLOT_CELLS / 16, count]);
+            }
+        }
         let resident: Vec<u32> = self.tiles.values().copied().collect();
-        let resident_list = self.list(&resident);
+        self.resident.write(encoder, uploads, &resident)?;
         let current = &self.atlas.fields[self.parity];
         for haloed in [&current.state, &current.pops, &current.deposit, &self.atlas.fields[self.word_parity].words, &self.atlas.link] {
             let (border, gather, fill) = match haloed.texture.format() {
                 wgpu::TextureFormat::R32Uint => (&self.atlas.borders[1], Entry::BorderWords, Entry::HaloWords),
                 _ => (&self.atlas.borders[0], Entry::BorderValues, Entry::HaloValues),
             };
-            let groups = [RING.div_ceil(64), 1, resident.len() as u32];
-            self.dispatch(encoder, gather, &[self.slots.as_entire_binding(), resident_list.as_entire_binding(), haloed.resource(), border.resource()], groups);
-            self.dispatch(encoder, fill, &[resident_list.as_entire_binding(), border.resource(), haloed.resource()], groups);
+            for (resident_list, count) in self.resident.chunks() {
+                let groups = [RING.div_ceil(64), 1, count];
+                self.dispatch(encoder, gather, &[self.slots.as_entire_binding(), resident_list.as_entire_binding(), haloed.resource(), border.resource()], groups);
+                self.dispatch(encoder, fill, &[resident_list.as_entire_binding(), border.resource(), haloed.resource()], groups);
+            }
         }
-        self.resident = resident_list;
-        self.groups.retain(|&(entry, ..), _| entry == Entry::Bake);
-    }
-    fn list(&self, slots: &[u32]) -> wgpu::Buffer {
-        let bytes: Vec<u8> = slots.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let contents = if bytes.is_empty() { &[0; 4][..] } else { &bytes };
-        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor dispatch"), contents, usage: wgpu::BufferUsages::STORAGE })
+        self.groups.retain(|&(entry, ..), _| matches!(entry, Entry::Bake | Entry::ReachH | Entry::ReachV | Entry::ClearReachDirty));
+        Ok(())
     }
     fn params(&self, params: Params) -> wgpu::Buffer {
         self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor parameters"),
@@ -577,8 +726,8 @@ impl WetLayer {
             .map(|(&binding, resource)| wgpu::BindGroupEntry { binding: binding as u32, resource: resource.clone() }).collect();
         self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(name), layout, entries: &entries })
     }
-    fn cached(&mut self, entry: Entry, resources: impl FnOnce(&Self) -> wgpu::BindGroup) -> wgpu::BindGroup {
-        let key = (entry, self.parity, self.word_parity);
+    fn cached(&mut self, entry: Entry, chunk: usize, resources: impl FnOnce(&Self) -> wgpu::BindGroup) -> wgpu::BindGroup {
+        let key = (entry, self.parity, self.word_parity, chunk);
         if !self.groups.contains_key(&key) { self.groups.insert(key, resources(self)); }
         self.groups[&key].clone()
     }
@@ -586,11 +735,14 @@ impl WetLayer {
         let (name, bindings, _) = ENTRIES[entry as usize];
         self.bind(&self.pipelines.layouts[entry as usize], name, bindings, resources)
     }
-    fn run(&self, encoder: &mut CommandEncoder, entry: Entry, groups: &[&wgpu::BindGroup], workgroups: [u32; 3]) {
+    fn run_offset(&self, encoder: &mut CommandEncoder, entry: Entry, groups: &[&wgpu::BindGroup], offsets: &[u32], workgroups: [u32; 3]) {
         let pass = encoder.compute_pass();
         pass.set_pipeline(self.pipelines.pipelines[entry as usize].compile());
-        for (index, group) in groups.iter().enumerate() { pass.set_bind_group(index as u32, *group, &[]); }
+        for (index, group) in groups.iter().enumerate() { pass.set_bind_group(index as u32, *group, if index == 0 { offsets } else { &[] }); }
         pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
+    }
+    fn run(&self, encoder: &mut CommandEncoder, entry: Entry, groups: &[&wgpu::BindGroup], workgroups: [u32; 3]) {
+        self.run_offset(encoder, entry, groups, &[], workgroups);
     }
 
     fn dispatch(&self, encoder: &mut CommandEncoder, entry: Entry, resources: &[wgpu::BindingResource<'_>], groups: [u32; 3]) {
@@ -599,10 +751,10 @@ impl WetLayer {
         self.run(encoder, entry, &[&group, &self.selection][..1 + usize::from(ENTRIES[entry as usize].2)], groups);
     }
 
-    pub(crate) fn inject(&mut self, encoder: &mut CommandEncoder, dabs: &[Dab]) {
-        self.prepare(encoder);
+    pub(crate) fn inject(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, dabs: &[Dab]) -> Result<(), GpuRasterError> {
+        self.prepare(encoder, uploads)?;
         let touched = self.touched(dabs);
-        if touched.is_empty() { return; }
+        if touched.is_empty() { return Ok(()); }
         for &slot in &touched {
             self.dryness.inked[slot as usize] = self.dryness.steps;
             self.dryness.still[slot as usize] = false;
@@ -610,19 +762,33 @@ impl WetLayer {
         }
         let words: Vec<u8> = dabs.iter().flat_map(Dab::words).flat_map(f32::to_le_bytes).collect();
         let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor dabs"), contents: &words, usage: wgpu::BufferUsages::STORAGE });
-        let list = self.list(&touched);
         let params = self.params(Params::default());
+        let receipt = encoder.submission();
+        let first = !self.inject_receipt.as_ref().is_some_and(|held| held.same(&receipt));
+        self.inject_receipt = Some(receipt);
+        let commands = if first { encoder.prologue() } else { &mut **encoder };
+        self.inject_list.write(commands, uploads, &touched)?;
         let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
         let (words, spare_words) = (&self.atlas.fields[self.word_parity].words, &self.atlas.fields[1 - self.word_parity].words);
-        self.dispatch(encoder, Entry::Spare, &[
-            list.as_entire_binding(), current.state.resource(), current.pops.resource(), words.resource(), spare.state.resource(), spare.pops.resource(),
-            spare_words.resource(),
-        ], [SLOT_CELLS / 16, SLOT_CELLS / 16, touched.len() as u32]);
-        self.dispatch(encoder, Entry::Inject, &[
-            self.slots.as_entire_binding(), list.as_entire_binding(), params.as_entire_binding(), spare.state.resource(), spare.pops.resource(),
-            spare_words.resource(), self.atlas.paper.resource(), current.state.resource(), current.pops.resource(),
-            words.resource(), buffer.as_entire_binding(),
-        ], [SLOT_CELLS / 16, SLOT_CELLS / 16, touched.len() as u32]);
+        for chunk in 0..self.inject_list.counts.len() {
+            let list = &self.inject_list.buffers[chunk];
+            let count = self.inject_list.counts[chunk];
+            self.dispatch(encoder, Entry::Spare, &[
+                self.slots.as_entire_binding(), list.as_entire_binding(), current.state.resource(), current.pops.resource(), words.resource(),
+                spare.state.resource(), spare.pops.resource(), spare_words.resource(), buffer.as_entire_binding(),
+            ], [SLOT_CELLS / 16, SLOT_CELLS / 16, count]);
+        }
+        for chunk in 0..self.inject_list.counts.len() {
+            let list = &self.inject_list.buffers[chunk];
+            let count = self.inject_list.counts[chunk];
+            self.dispatch(encoder, Entry::Inject, &[
+                self.slots.as_entire_binding(), list.as_entire_binding(), params.as_entire_binding(), spare.state.resource(), spare.pops.resource(),
+                current.deposit.resource(), spare_words.resource(), self.atlas.link.resource(), self.atlas.paper.resource(),
+                current.state.resource(), current.pops.resource(), words.resource(), buffer.as_entire_binding(), self.reach_dirty.as_entire_binding(),
+            ], [SLOT_CELLS / 16, SLOT_CELLS / 16, count]);
+        }
+        self.reach_needs_water = true;
+        Ok(())
     }
     fn touched(&self, dabs: &[Dab]) -> Vec<u32> {
         let tile = |v: f32| (v / TILE_PIXELS as f32).floor().max(0.) as u32;
@@ -631,7 +797,9 @@ impl WetLayer {
             let reach = dab.reach();
             for y in tile(dab.center[1] - reach)..=tile(dab.center[1] + reach) {
                 for x in tile(dab.center[0] - reach)..=tile(dab.center[0] + reach) {
-                    touched.extend(self.slot([x, y]));
+                    if wet::tile_hits_circle([x, y], dab.center, reach, 0.) {
+                        touched.extend(self.slot([x, y]));
+                    }
                 }
             }
         }
@@ -639,71 +807,128 @@ impl WetLayer {
     }
 
     pub(crate) fn step(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tick: Tick, look: Look) -> Result<(), GpuRasterError> {
-        self.prepare(encoder);
+        self.prepare(encoder, uploads)?;
         if self.tiles.is_empty() { return Ok(()); }
-        if self.stepping != Some((tick.rate, look)) {
-            let dt = 1. / tick.rate.per_second() as f32;
+        if self.stepping != Some(look) {
             let params = Params {
-                dt,
-                blocking: tick.rate.blocking(),
-                spread: look.spread,
                 evaporation: look.drying,
-                deposit: look.deposit,
-                wet_edge: look.wet_edge,
-                rim_decay: 1. - (-dt / look.rim_seconds.max(1. / 120.)).exp(),
-                lift: look.rewet_lift,
+                relift: look.rewet_lift * 0.00798,
                 pin: look.pin,
-                wick: look.wick,
                 finish: Finish::default(),
             };
             let staging = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("Watercolor step parameter upload"),
                 contents: &params.bytes(self.extent, self.grain), usage: wgpu::BufferUsages::COPY_SRC });
-            encoder.copy_buffer_to_buffer(&staging, 0, &self.step_params, 0, staging.size());
-            self.stepping = Some((tick.rate, look));
+            let receipt = encoder.submission();
+            let first = !self.step_params_receipt.as_ref().is_some_and(|held| held.same(&receipt));
+            self.step_params_receipt = Some(receipt);
+            let commands = if first { encoder.prologue() } else { &mut **encoder };
+            commands.copy_buffer_to_buffer(&staging, 0, &self.step_params, 0, staging.size());
+            self.stepping = Some(look);
         }
-        let groups = [SLOT_CELLS / self.pipelines.step[0], SLOT_CELLS / self.pipelines.step[1], self.tiles.len() as u32];
         let (input, output) = (self.parity, 1 - self.parity);
         let growing = if tick.grow { self.grow_list(encoder, uploads)? } else { 0 };
         if growing != 0 {
-            let group = self.cached(Entry::Grow, |layer| {
+            for chunk in 0..self.growing.list.counts.len() {
+                let count = self.growing.list.counts[chunk];
+                let group = self.cached(Entry::Grow, chunk, |layer| {
+                    let fields = &layer.atlas.fields;
+                    layer.bound(Entry::Grow, &[
+                        layer.slots.as_entire_binding(), layer.growing.list.buffers[chunk].as_entire_binding(), layer.step_params.as_entire_binding(),
+                        fields[input].state.resource(), fields[layer.word_parity].words.resource(), layer.atlas.link.resource(), layer.atlas.paper.resource(),
+                        fields[1 - layer.word_parity].words.resource(), layer.activity.as_entire_binding(),
+                        wgpu::BindingResource::Sampler(&layer.pipelines.gather),
+                    ])
+                });
+                self.run(encoder, Entry::Grow, &[&group, &self.selection], [SLOT_CELLS / 16, SLOT_CELLS / 16, count]);
+            }
+        }
+        for chunk in 0..self.resident.counts.len() {
+            let count = self.resident.counts[chunk];
+            let group = self.cached(Entry::Step, chunk, |layer| {
                 let fields = &layer.atlas.fields;
-                layer.bound(Entry::Grow, &[
-                    layer.slots.as_entire_binding(), layer.growing.buffer.as_entire_binding(), layer.step_params.as_entire_binding(),
-                    fields[input].state.resource(), fields[layer.word_parity].words.resource(), layer.atlas.link.resource(), layer.atlas.paper.resource(),
-                    fields[1 - layer.word_parity].words.resource(), layer.activity.as_entire_binding(),
+                layer.bound(Entry::Step, &[
+                    layer.slots.as_entire_binding(), layer.resident.buffers[chunk].as_entire_binding(), layer.step_params.as_entire_binding(),
+                    fields[input].state.resource(), fields[input].pops.resource(), fields[input].deposit.resource(), fields[layer.word_parity].words.resource(),
+                    layer.atlas.link.resource(), fields[output].state.resource(), fields[output].pops.resource(),
+                    fields[output].deposit.resource(), layer.activity.as_entire_binding(), layer.reach_dirty.as_entire_binding(),
                 ])
             });
-            self.run(encoder, Entry::Grow, &[&group, &self.selection], [SLOT_CELLS / 16, SLOT_CELLS / 16, growing]);
+            self.run(encoder, Entry::Step, &[&group], [SLOT_CELLS / self.pipelines.step[0], SLOT_CELLS / self.pipelines.step[1], count]);
         }
-        let group = self.cached(Entry::Step, |layer| {
-            let fields = &layer.atlas.fields;
-            layer.bound(Entry::Step, &[
-                layer.slots.as_entire_binding(), layer.resident.as_entire_binding(), layer.step_params.as_entire_binding(),
-                fields[input].state.resource(), fields[input].pops.resource(), fields[input].deposit.resource(), fields[layer.word_parity].words.resource(),
-                layer.atlas.link.resource(), fields[output].state.resource(), fields[output].pops.resource(), fields[output].deposit.resource(),
-                layer.activity.as_entire_binding(), wgpu::BindingResource::Sampler(&layer.pipelines.gather),
-            ])
-        });
-        self.run(encoder, Entry::Step, &[&group], groups);
         self.parity = output;
         if tick.grow { self.word_parity = 1 - self.word_parity; }
+        self.reach_needs_water = false;
         self.dryness.steps += 1;
         Ok(())
     }
 
-    pub(crate) fn bake(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish) {
-        self.prepare(encoder);
-        let Some(slot) = self.slot(tile) else { return };
+    pub(crate) fn prepare_reach(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tiles: &[[u32; 2]]) -> Result<(), GpuRasterError> {
+        self.prepare(encoder, uploads)?;
+        let mut seen = BTreeSet::new();
+        let slots: Vec<u32> = tiles.iter().filter_map(|&tile| self.slot(tile)).filter(|&slot| seen.insert(slot)).collect();
+        if slots.is_empty() { return Ok(()); }
+        let receipt = encoder.submission();
+        if !self.reach_receipt.as_ref().is_some_and(|held| held.same(&receipt)) {
+            self.reach_receipt = Some(receipt);
+            self.reach_cursor = 0;
+        }
+        let reach_h = self.cached(Entry::ReachH, 0, |layer| {
+            let fields = &layer.atlas.fields[layer.parity];
+            let list = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &layer.reach_slots, offset: 0, size: wgpu::BufferSize::new(64),
+            });
+            layer.bound(Entry::ReachH, &[
+                layer.slots.as_entire_binding(), layer.step_params.as_entire_binding(), fields.state.resource(), fields.deposit.resource(),
+                layer.atlas.link.resource(), layer.reach_h.resource(), list, layer.reach_dirty.as_entire_binding(),
+            ])
+        });
+        let reach_v = self.cached(Entry::ReachV, 0, |layer| {
+            let list = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &layer.reach_slots, offset: 0, size: wgpu::BufferSize::new(64),
+            });
+            layer.bound(Entry::ReachV, &[
+                layer.slots.as_entire_binding(), layer.step_params.as_entire_binding(), layer.reach_h.resource(), layer.atlas.reach.resource(),
+                list, layer.reach_dirty.as_entire_binding(),
+            ])
+        });
+        let clear_reach = self.cached(Entry::ClearReachDirty, 0, |layer| {
+            let list = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &layer.reach_slots, offset: 0, size: wgpu::BufferSize::new(64),
+            });
+            layer.bound(Entry::ClearReachDirty, &[list, layer.reach_dirty.as_entire_binding()])
+        });
+        for chunk in slots.chunks(BAKE_BATCH) {
+            let wrapped = self.reach_cursor >= REACH_CHUNKS;
+            let slot_idx = if wrapped { self.reach_cursor % REACH_CHUNKS } else { self.reach_cursor };
+            self.reach_cursor += 1;
+            let offset = slot_idx as u64 * REACH_STRIDE;
+            let commands = if wrapped { &mut **encoder } else { encoder.prologue() };
+            let count = chunk.len() as u32;
+            let mut packed = [0u32; 16];
+            packed[..chunk.len()].copy_from_slice(chunk);
+            packed[14] = count;
+            packed[15] = u32::from(self.reach_needs_water);
+            uploads.write_mapped(commands, &self.reach_slots, offset, 64, |mapped| crate::vector::fill_words(mapped, 0, packed.into_iter()))?;
+            let dyn_offset = [offset as u32];
+            self.run_offset(encoder, Entry::ReachH, &[&reach_h], &dyn_offset, [1, REACH_ROWS, count]);
+            self.run_offset(encoder, Entry::ReachV, &[&reach_v], &dyn_offset, [PITCH, 1, count]);
+            self.run_offset(encoder, Entry::ClearReachDirty, &[&clear_reach], &dyn_offset, [1, 1, 1]);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bake_prepared(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish) -> Result<(), GpuRasterError> {
+        let Some(slot) = self.slot(tile) else { return Ok(()) };
         if self.finished.as_ref().is_none_or(|(finished, _)| *finished != finish) {
             self.finished = Some((finish, self.params(Params { finish, ..Default::default() })));
             self.groups.retain(|&(entry, ..), _| entry != Entry::Bake);
         }
-        let fields = self.cached(Entry::Bake, |layer| {
+        let fields = self.cached(Entry::Bake, 0, |layer| {
             let fields = &layer.atlas.fields[layer.parity];
             layer.bound(Entry::Bake, &[
                 layer.slots.as_entire_binding(), layer.finished.as_ref().unwrap().1.as_entire_binding(), fields.state.resource(), fields.deposit.resource(),
-                layer.atlas.fields[layer.word_parity].words.resource(), layer.atlas.link.resource(), layer.atlas.paper.resource(),
-                wgpu::BindingResource::Sampler(&layer.pipelines.gather),
+                layer.atlas.fields[layer.word_parity].words.resource(), layer.atlas.link.resource(), layer.atlas.paper.resource(), layer.atlas.reach.resource(),
+                wgpu::BindingResource::TextureView(&layer.paper), wgpu::BindingResource::Sampler(&layer.pipelines.sampler),
             ])
         });
         let generation = self.generations[slot as usize];
@@ -716,6 +941,13 @@ impl WetLayer {
             self.pages.insert(slot, Page { generation, base: base.cloned(), out: out.clone(), group });
         }
         self.run(encoder, Entry::Bake, &[&fields, &self.pages[&slot].group], [TILE_PIXELS / 16, TILE_PIXELS / 16, 1]);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bake(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish) -> Result<(), GpuRasterError> {
+        self.prepare_reach(encoder, uploads, &[tile])?;
+        self.bake_prepared(encoder, tile, base, out, finish)
     }
 
     #[cfg(test)]
@@ -723,7 +955,9 @@ impl WetLayer {
         let [x, y] = [slot % ATLAS_SLOTS * TILE_PIXELS, slot / ATLAS_SLOTS * SLOT_CELLS];
         let paper = wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x, y, z: 0 }, ..self.atlas.paper.texture.as_image_copy() };
         self.atlas.fields.iter().flat_map(Fields::planes).chain([&self.atlas.link]).map(|plane| (slot_copy(&plane.texture, slot), SLOT_EXTENT))
-            .chain([(paper, wgpu::Extent3d { width: TILE_PIXELS, ..SLOT_EXTENT })]).collect()
+            .chain([(paper, wgpu::Extent3d { width: TILE_PIXELS, ..SLOT_EXTENT })])
+            .chain([&self.atlas.coarse_meta, &self.atlas.coarse_u[0], &self.atlas.coarse_u[1]].map(|plane| (coarse_slot_copy(&plane.texture, slot), COARSE_EXTENT)))
+            .collect()
     }
 
     #[cfg(test)]
@@ -737,11 +971,24 @@ fn slot_copy(texture: &wgpu::Texture, slot: u32) -> wgpu::TexelCopyTextureInfo<'
     let [x, y] = slot_origin(slot);
     wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All }
 }
+fn coarse_slot_copy(texture: &wgpu::Texture, slot: u32) -> wgpu::TexelCopyTextureInfo<'_> {
+    let [x, y] = coarse_slot_origin(slot);
+    wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All }
+}
 const SLOT_EXTENT: wgpu::Extent3d = wgpu::Extent3d { width: SLOT_CELLS, height: SLOT_CELLS, depth_or_array_layers: 1 };
+const COARSE_EXTENT: wgpu::Extent3d = wgpu::Extent3d { width: COARSE_PITCH, height: COARSE_PITCH, depth_or_array_layers: 1 };
 
 fn clear_slot(encoder: &mut CommandEncoder, zeros: &wgpu::Buffer, texture: &wgpu::Texture, slot: u32) {
     let row = SLOT_CELLS * texture.format().block_copy_size(None).unwrap();
     encoder.copy_buffer_to_texture(
         wgpu::TexelCopyBufferInfo { buffer: zeros, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(SLOT_CELLS) } },
         slot_copy(texture, slot), SLOT_EXTENT);
+}
+
+fn clear_coarse_slot(encoder: &mut CommandEncoder, zeros: &wgpu::Buffer, texture: &wgpu::Texture, slot: u32) {
+    let row = COARSE_PITCH * texture.format().block_copy_size(None).unwrap();
+    let stride = row.div_ceil(256) * 256;
+    encoder.copy_buffer_to_texture(
+        wgpu::TexelCopyBufferInfo { buffer: zeros, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(COARSE_PITCH) } },
+        coarse_slot_copy(texture, slot), COARSE_EXTENT);
 }

@@ -1,17 +1,17 @@
-use super::{Dab, Look, Phase, Rate, Timeline, WetLayer, SAMPLES, TILE_PIXELS};
+use super::{Dab, Look, Phase, Timeline, WetLayer, SAMPLES, TILE_PIXELS};
 use crate::{frame_demand::{Input, Outstanding}, submission::CommandEncoder, GpuRasterError, PipelineDevice};
 use layer_core::{paper::PaperBinding, raster::{RasterIdentity, RasterRevision}, BrushExecution, Selection, SourceTarget, StrokeId};
 use layer_render::{DabBatch, DabBatchKind, DabMode, DabStyle, FramePacket, WetStatus};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, OnceLock, Weak};
 
-const SETTLE: f32 = 0.012;
+const SETTLE: f32 = 0.05;
 const SETTLED_PAPER: u64 = 180;
 const FORCED_PAPER: u64 = 20 * 360;
 const LOOKAHEAD_NS: u64 = 4_000_000;
 const QUIET_REPEAT: std::time::Duration = std::time::Duration::from_secs(2);
 const BORDERS: [[i64; 2]; 8] = [[1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, 1], [-1, -1], [1, -1]];
-pub(crate) const EPSILON: f32 = 1. / 4096.;
+pub(crate) const EPSILON: f32 = 1. / 512.;
 pub(crate) const STALEST: u64 = 8;
 const FIRST_BUDGET: usize = 12;
 const FEWEST_WRITES: usize = 2;
@@ -19,6 +19,7 @@ const MOST_WRITES: usize = 36;
 const LOAD_FRAMES: usize = 30;
 const RATE_FRAMES: u32 = 8;
 const TIMED_FRAMES: usize = 8;
+const STEP_SAMPLE_INTERVAL: u64 = 8;
 pub(crate) const PAGE_BYTES: u64 = (TILE_PIXELS * TILE_PIXELS * 16) as u64;
 
 pub(crate) fn simulates(style: &DabStyle) -> bool { style.execution == BrushExecution::Watercolor && style.mode == DabMode::Paint }
@@ -35,22 +36,6 @@ fn transport(style: &DabStyle) -> [f32; 4] {
     style.transport.as_ref().map_or([0.52, 0.16, 13., 0.86], |t| [t.wet_flow, t.dry_flow, t.distance, t.water_load])
 }
 
-impl Look {
-    pub(crate) fn of(style: &DabStyle) -> Self {
-        let [wet_flow, dry_flow, distance, _] = transport(style);
-        Self {
-            spread: 2f32.powf(2. * (wet_flow - 0.5)),
-            drying: 2f32.powf((27. - distance) / 24.),
-            deposit: 1.,
-            wet_edge: 5.5 * style.rendering.wet_edge,
-            rim_seconds: (style.rendering.edge_width / 1200.).max(1. / 120.),
-            rewet_lift: 33. * style.rendering.burnt_edge,
-            pin: 0.3125 * dry_flow,
-            wick: 0.125 * dry_flow,
-        }
-    }
-}
-
 impl Dab {
     pub(crate) fn of(dab: &layer_render::Dab, style: &DabStyle) -> Self {
         let [r, g, b, alpha] = dab.color_rgba_linear;
@@ -60,7 +45,7 @@ impl Dab {
             radii: dab.radii,
             rotation: dab.rotation,
             hardness: dab.hardness,
-            water: 0.25 + 0.5 * transport(style)[3],
+            water: 0.55 + 1.15 * transport(style)[3],
             absorbance: [r, g, b].map(|c| -c.clamp((-5f32).exp(), 1.).ln() * load),
             pickup: 1. - (1. - style.wet_mix.pull).powf(style.spacing.min(1.)),
             flow: dab.flow,
@@ -80,7 +65,33 @@ pub(crate) fn tile_grid(extent: [u32; 2]) -> [u32; 2] { extent.map(|n| n.div_cei
 
 pub(crate) use layer_render::watercolor_footprint as footprint;
 
-pub(crate) enum Op { Drop(SourceTarget), Disown(SourceTarget), Close(SourceTarget), Backstop(SourceTarget), Settle(Box<crate::scene::Settlement>), Inject { batch: usize, skip: usize } }
+const BAKE_MARGIN: f32 = 20.;
+
+pub(crate) fn tile_hits_circle(tile: [u32; 2], center: [f32; 2], radius: f32, expand: f32) -> bool {
+    let side = TILE_PIXELS as f32;
+    let [x0, y0] = [tile[0] as f32 * side - expand, tile[1] as f32 * side - expand];
+    let [x1, y1] = [(tile[0] + 1) as f32 * side + expand, (tile[1] + 1) as f32 * side + expand];
+    let dx = (x0 - center[0]).max(0.).max(center[0] - x1);
+    let dy = (y0 - center[1]).max(0.).max(center[1] - y1);
+    dx * dx + dy * dy <= radius * radius
+}
+
+pub(crate) fn bake_footprint(dabs: &[layer_render::Dab], tiles: [u32; 2]) -> impl Iterator<Item = [u32; 2]> + '_ {
+    let side = TILE_PIXELS as f32;
+    dabs.iter().filter(|dab| dab.flow > 0.).flat_map(move |dab| {
+        let radius = dab.radii[0].max(dab.radii[1]) * 1.07 + 4.;
+        let reach = radius + BAKE_MARGIN;
+        let span = |center: f32, tiles: u32| {
+            let [first, last] = [center - reach, center + reach].map(|v| (v / side).floor());
+            first.max(0.) as u32..(last + 1.).clamp(0., tiles as f32) as u32
+        };
+        let [columns, rows] = [span(dab.center.x, tiles[0]), span(dab.center.y, tiles[1])];
+        let center = [dab.center.x, dab.center.y];
+        rows.flat_map(move |y| columns.clone().filter(move |&x| tile_hits_circle([x, y], center, radius, BAKE_MARGIN)).map(move |x| [x, y]))
+    })
+}
+
+pub(crate) enum Op { Drop(SourceTarget), Disown(SourceTarget), Close(SourceTarget), Backstop(SourceTarget), Settle(Box<crate::scene::Settlement>), Inject(Vec<(usize, usize)>) }
 
 #[derive(Default)]
 pub(crate) struct Writes { pub tiles: BTreeSet<[u32; 2]>, pub capture: Option<RasterRevision>, pub reset: bool, pub growth: Vec<[u32; 2]> }
@@ -255,10 +266,10 @@ pub(crate) enum Timing { Awaiting(u64), Elapsed(Option<u64>), Absent, Completion
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gpu { Elapsed(u64), Missing, Paced(bool) }
 
-struct Observed { cpu_ns: u64, submitted: web_time::Instant, timing: Timing, display: Rate }
+struct Observed { cpu_ns: u64, submitted: web_time::Instant, timing: Timing, display_hz: u32 }
 
 fn over(ns: u64, period_ns: u64) -> bool { ns * 5 > period_ns * 4 }
-fn period_ns(display: Rate) -> u64 { 1_000_000_000 / u64::from(display.per_second()) }
+fn period_ns(display_hz: u32) -> u64 { 1_000_000_000 / u64::from(display_hz.max(1)) }
 
 pub(crate) struct Wet {
     state: WetState,
@@ -275,7 +286,10 @@ pub(crate) struct Wet {
     writes: u64,
     frames: u64,
     budget: usize,
-    display: Rate,
+    display_hz: u32,
+    strain: u8,
+    headroom: bool,
+    step_samples: u64,
     timer: Option<StepTimer>,
     costs: VecDeque<u64>,
     strained: u32,
@@ -291,8 +305,8 @@ impl Default for Wet {
         let (sender, receiver) = mpsc::channel();
         Self { state: WetState::default(), staged: None, origin: web_time::Instant::now(), tickets: 0, flat_paper: None,
             sender, receiver, dropped: Vec::new(), unowned: Vec::new(), quiet: BTreeMap::new(), leases: Default::default(), writes: 0, frames: 0,
-            budget: FIRST_BUDGET, display: Rate::Sixty, timer: None, costs: VecDeque::new(), strained: 0, spare: 0, observed: VecDeque::new(),
-            changes: Vec::new() }
+            budget: FIRST_BUDGET, display_hz: 60, strain: 0, headroom: false, step_samples: 0, timer: None, costs: VecDeque::new(), strained: 0,
+            spare: 0, observed: VecDeque::new(), changes: Vec::new() }
     }
 }
 
@@ -413,12 +427,14 @@ impl Wet {
     pub(crate) fn writes(&self) -> u64 { self.writes }
     pub(crate) fn frames(&self) -> u64 { self.frames }
     pub(crate) fn budget(&self) -> usize { self.budget }
-    pub(crate) fn rate(&self) -> Rate { self.state.timeline.rate() }
+    #[cfg(test)]
+    pub(crate) fn display_rate(&self) -> u32 { self.display_hz }
+    #[cfg(test)]
+    pub(crate) fn strain(&self) -> u8 { self.strain }
     pub(crate) fn set_display_rate(&mut self, hertz: u32) {
-        self.display = Rate::of(hertz);
+        self.display_hz = if hertz == 0 { 60 } else { hertz };
+        self.headroom = false;
         (self.strained, self.spare) = (0, 0);
-        let timeline = &mut self.state.timeline;
-        if !timeline.running() || timeline.rate() > self.display { timeline.switch_rate(self.display); }
     }
     pub(crate) fn stepped(&mut self, step_ns: u64) {
         if self.costs.len() == LOAD_FRAMES { self.costs.pop_front(); }
@@ -430,7 +446,7 @@ impl Wet {
     pub(crate) fn newest_cpu_ns(&self) -> Option<u64> { self.observed.back().map(|observed| observed.cpu_ns) }
     pub(crate) fn submitted_frame(&mut self, begun: web_time::Instant, timing: Timing) {
         let submitted = web_time::Instant::now();
-        self.observed.push_back(Observed { cpu_ns: submitted.saturating_duration_since(begun).as_nanos() as u64, submitted, timing, display: self.display });
+        self.observed.push_back(Observed { cpu_ns: submitted.saturating_duration_since(begun).as_nanos() as u64, submitted, timing, display_hz: self.display_hz });
     }
     pub(crate) fn observe(&mut self, samples: Vec<(u64, Option<u64>)>, now: web_time::Instant) {
         for (frame, elapsed) in samples {
@@ -438,7 +454,7 @@ impl Wet {
             if let Some(observed) = awaiting { observed.timing = Timing::Elapsed(elapsed); }
         }
         while let Some(front) = self.observed.front() {
-            let (overdue, period_ns) = (self.observed.len() > TIMED_FRAMES, period_ns(front.display));
+            let (overdue, period_ns) = (self.observed.len() > TIMED_FRAMES, period_ns(front.display_hz));
             let lag = |done: web_time::Instant| done.saturating_duration_since(front.submitted).as_nanos() as u64;
             let gpu = match &front.timing {
                 Timing::Elapsed(Some(ns)) => Gpu::Elapsed(*ns),
@@ -450,29 +466,48 @@ impl Wet {
                     None => break,
                 },
             };
-            let Observed { cpu_ns, display, .. } = self.observed.pop_front().unwrap();
-            self.judge(cpu_ns, gpu, display);
+            let Observed { cpu_ns, display_hz, .. } = self.observed.pop_front().unwrap();
+            self.judge(cpu_ns, gpu, display_hz);
+        }
+    }
+    fn max_steps(&self) -> u64 {
+        let step_ns = self.costs.iter().sum::<u64>().checked_div(self.costs.len() as u64).unwrap_or(0);
+        let period = period_ns(self.display_hz);
+        if self.strain > 0 || self.strained > 0 || !self.headroom || step_ns * 2 > period / 2 {
+            1
+        } else {
+            super::timeline::MAX_STEPS_PER_FRAME
         }
     }
     #[cfg(test)]
-    pub(crate) fn timed(&mut self, cpu_ns: u64, gpu: Gpu) { self.judge(cpu_ns, gpu, self.display) }
-    fn judge(&mut self, cpu_ns: u64, gpu: Gpu, mode: Rate) {
-        let period_ns = period_ns(mode);
+    pub(crate) fn due_for(&mut self, present_ns: u64) -> u64 {
+        let limit = self.max_steps();
+        self.state.timeline.due_paced(present_ns, self.strain, limit)
+    }
+    #[cfg(test)]
+    pub(crate) fn timed(&mut self, cpu_ns: u64, gpu: Gpu) { self.judge(cpu_ns, gpu, self.display_hz) }
+    fn judge(&mut self, cpu_ns: u64, gpu: Gpu, mode_hz: u32) {
+        let period_ns = period_ns(mode_hz);
+        let within = |ns: u64| ns * 10 < period_ns * 7;
         let late = over(cpu_ns, period_ns) || matches!(gpu, Gpu::Elapsed(ns) if over(ns, period_ns));
         if late { self.budget = self.budget.div_ceil(2).max(FEWEST_WRITES); }
         else if matches!(gpu, Gpu::Elapsed(_) | Gpu::Paced(true)) { self.budget = (self.budget + 1).min(MOST_WRITES); }
-        if gpu == Gpu::Missing || mode != self.display { return; }
-        let (rate, display) = (self.rate(), self.display.per_second());
-        let higher = rate.higher();
+        if mode_hz != self.display_hz { return; }
+        if !within(cpu_ns) { self.headroom = false; }
+        if gpu == Gpu::Missing { return; }
         let step_ns = self.costs.iter().sum::<u64>().checked_div(self.costs.len() as u64).unwrap_or(0);
-        let extra = step_ns * u64::from(higher.per_second() - rate.per_second()) / u64::from(display);
-        let within = |ns: u64| ns * 10 < period_ns * 7;
-        let fits = rate < self.display && within(cpu_ns) && match gpu { Gpu::Elapsed(ns) => within(ns + extra), gpu => gpu == Gpu::Paced(true) };
+        let extra = step_ns * 15 / u64::from(mode_hz.max(1));
+        self.headroom = !late && within(cpu_ns) && match gpu { Gpu::Elapsed(ns) => within(ns), gpu => gpu == Gpu::Paced(true) };
+        let fits = self.strain > 0 && self.headroom && match gpu { Gpu::Elapsed(ns) => within(ns + extra), gpu => gpu == Gpu::Paced(true) };
         self.strained = if late { self.strained + 1 } else { 0 };
         self.spare = if fits { self.spare + 1 } else { 0 };
-        let next = if self.strained >= RATE_FRAMES { rate.lower() } else if self.spare >= RATE_FRAMES { higher } else { return };
-        (self.strained, self.spare) = (0, 0);
-        if next != rate { self.state.timeline.switch_rate(next); }
+        if self.strained >= RATE_FRAMES {
+            self.strain = (self.strain + 1).min(2);
+            (self.strained, self.spare) = (0, 0);
+        } else if self.spare >= RATE_FRAMES {
+            self.strain = self.strain.saturating_sub(1);
+            (self.strained, self.spare) = (0, 0);
+        }
     }
     #[cfg(test)]
     pub(crate) fn timeline_mut(&mut self) -> &mut Timeline { &mut self.state.timeline }
@@ -584,27 +619,38 @@ impl Wet {
         })
     }
 
-    pub(crate) fn inject(&mut self, encoder: &mut CommandEncoder, batch: &DabBatch, skip: usize, source: &[layer_render::Dab], now: web_time::Instant)
+    pub(crate) fn inject_batches(&mut self, encoder: &mut CommandEncoder, uploads: &mut crate::Uploads, batches: &[(&DabBatch, usize, &[layer_render::Dab])], now: web_time::Instant)
         -> Result<(), GpuRasterError> {
-        let (_, mark) = Watermark::admit(self.watermark(batch.target), batch)?;
-        self.mark(batch.target, Some(mark));
-        let source = source.get(skip..).unwrap_or_default();
-        if source.is_empty() { return Ok(()); }
+        let mut active = Vec::new();
+        for &(batch, skip, source) in batches {
+            let (_, mark) = Watermark::admit(self.watermark(batch.target), batch)?;
+            self.mark(batch.target, Some(mark));
+            let slice = source.get(skip..).unwrap_or_default();
+            if !slice.is_empty() { active.push((batch, slice)); }
+        }
+        if active.is_empty() { return Ok(()); }
+        let target = active[0].0.target;
         let paper = self.state.timeline.paper();
-        let wet = self.target_mut(batch.target).ok_or(GpuRasterError::Invariant("a watercolor target has no wet layer"))?;
+        let wet = self.target_mut(target).ok_or(GpuRasterError::Invariant("a watercolor target has no wet layer"))?;
         let grid = wet.tiles();
-        wet.allocate(encoder, footprint(source, true, grid).collect::<Vec<_>>())?;
-        let fresh: Vec<_> = footprint(source, false, grid).filter(|tile| wet.layer.slot(*tile).is_some()).collect();
-        wet.fresh.extend(fresh);
-        let dabs: Vec<_> = source.iter().map(|dab| Dab::of(dab, &batch.style)).collect();
-        wet.layer.inject(encoder, &dabs);
-        wet.look = Look::of(&batch.style);
-        wet.stroke = wet.stroke.max(batch.stroke_id);
+        let mut allocated = BTreeSet::new();
+        let mut dabs = Vec::new();
+        for &(batch, slice) in &active {
+            allocated.extend(footprint(slice, true, grid));
+            dabs.extend(slice.iter().map(|dab| Dab::of(dab, &batch.style)));
+        }
+        wet.allocate(encoder, allocated)?;
+        for &(_, slice) in &active {
+            let fresh: Vec<_> = bake_footprint(slice, grid).filter(|tile| wet.layer.slot(*tile).is_some()).collect();
+            wet.fresh.extend(fresh);
+        }
+        wet.layer.inject(encoder, uploads, &dabs)?;
+        for &(batch, _) in &active { wet.stroke = wet.stroke.max(batch.stroke_id); }
         wet.frozen = false;
         wet.dry_since = None;
         wet.epoch += 1;
         wet.inked = paper;
-        self.changed(batch.target);
+        self.changed(target);
         self.state.timeline.start(now.saturating_duration_since(self.origin).as_nanos() as u64);
         Ok(())
     }
@@ -622,7 +668,15 @@ impl Wet {
             self.timer = Some(StepTimer { timer: crate::frame_timing::GpuFrameTimer::with_device(device, queue), steps: BTreeMap::new(), next: 0, begun: false });
         }
         let Some(timer) = &mut self.timer else { return false };
-        timer.timer.resolve_completed(encoder.diagnostics());
+        if timer.timer.has_completed() {
+            timer.timer.resolve_completed(encoder.prologue());
+        }
+        let sample = self.costs.is_empty() || self.step_samples.is_multiple_of(STEP_SAMPLE_INTERVAL);
+        self.step_samples += 1;
+        if !sample {
+            timer.begun = false;
+            return false;
+        }
         timer.next += 1;
         timer.begun = timer.timer.begin_encoded(encoder.diagnostics(), timer.next);
         if timer.begun { timer.steps.insert(timer.next, steps); }
@@ -631,12 +685,13 @@ impl Wet {
     }
 
     pub(crate) fn step(&mut self, device: &PipelineDevice, queue: &wgpu::Queue, uploads: &mut crate::Uploads, encoder: &mut CommandEncoder, now: web_time::Instant)
-        -> Result<(), GpuRasterError> {
+        -> Result<Vec<SourceTarget>, GpuRasterError> {
         let stepping: Vec<_> = self.state.targets.iter().filter(|(_, wet)| !wet.frozen && !wet.ended).map(|(&target, _)| target).collect();
         let due = if stepping.is_empty() { 0 } else {
-            self.state.timeline.due(now.saturating_duration_since(self.origin).as_nanos() as u64 + LOOKAHEAD_NS)
+            let max_steps = self.max_steps();
+            self.state.timeline.due_paced(now.saturating_duration_since(self.origin).as_nanos() as u64 + LOOKAHEAD_NS, self.strain, max_steps)
         };
-        if due == 0 { self.stop_when_dry(); return Ok(()); }
+        if due == 0 { self.stop_when_dry(); return Ok(Vec::new()); }
         let timed = self.time_steps(device, queue, encoder, due);
         for &target in &stepping { self.touch_step(target); }
         for _ in 0..due {
@@ -651,12 +706,20 @@ impl Wet {
         }
         if let Some(timer) = self.timer.as_mut().filter(|_| timed) { timer.timer.end_encoded(encoder.diagnostics()); }
         let paper = self.state.timeline.paper();
-        for target in stepping {
+        for &target in &stepping {
             let wet = self.state.targets.get_mut(&target).unwrap();
             if paper.saturating_sub(wet.inked) >= FORCED_PAPER { freeze(wet, &mut self.state.freezes); }
-            if self.state.targets[&target].samples.len() < SAMPLES { self.read_activity(device, encoder, target, paper); }
         }
-        Ok(())
+        Ok(stepping)
+    }
+
+    pub(crate) fn sample_activity(&mut self, device: &PipelineDevice, encoder: &mut CommandEncoder, targets: &[SourceTarget]) {
+        let paper = self.state.timeline.paper();
+        for &target in targets {
+            if self.state.targets.get(&target).is_some_and(|wet| wet.samples.len() < SAMPLES) {
+                self.read_activity(device, encoder, target, paper);
+            }
+        }
     }
 
     fn read_activity(&mut self, device: &PipelineDevice, encoder: &mut CommandEncoder, target: SourceTarget, paper: u64) {

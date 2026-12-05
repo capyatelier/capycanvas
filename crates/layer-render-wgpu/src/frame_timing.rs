@@ -282,8 +282,11 @@ impl GpuFrameTimer {
     /// Resolve only after the marker submission has completed. On Metal,
     /// resolving counters in the marker's command buffer returned stale values.
     /// This state machine never waits and retains the slot until mapped/drained.
+    pub(crate) fn has_completed(&self) -> bool {
+        self.slots.iter().any(|slot| slot.awaiting_resolve.is_some() && slot.gpu_done.load(Ordering::Acquire))
+    }
     pub fn poll(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if !self.slots.iter().any(|slot|slot.awaiting_resolve.is_some() && slot.gpu_done.load(Ordering::Acquire)) {return;}
+        if !self.has_completed() {return;}
         let mut encoder=device.create_command_encoder(&wgpu::CommandEncoderDescriptor {label:Some("completed frame timestamps")});
         self.resolve_completed(&mut encoder);self.device.submit_for_present(queue,[encoder.finish()]);
     }
