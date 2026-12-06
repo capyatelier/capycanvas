@@ -11591,3 +11591,55 @@ fn source_dialog_offers_profiles_and_enables_apply_once_the_comparison_is_ready(
     let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 4_000_000);
     assert!(escaped.ui_actions().any(|a| *a == UiAction::SourceDialog { id: 9, action: SourceDialogAction::Cancel }));
 }
+
+#[test]
+fn mounted_panel_controls_claim_only_their_own_drag_and_a_finger_moves_the_panel_from_anywhere_else() {
+    let viewport = [1440., 900.];
+    let mut checked = std::collections::BTreeSet::new();
+    for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], preset);
+        session.dispatch(UiAction::Invoke { command: CommandId::Pen }).unwrap();
+        let snap = apply_host_measurements(&mut session, viewport, 1., 1);
+        let fresh = || {
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.update_snapshot(snap.clone(), 0);
+            host.build_scene(viewport, 1., Some(true), 0);
+            host
+        };
+        let probe = fresh();
+        let layout = probe.latest_layout();
+        let controls: Vec<_> = layout.hits.iter().filter_map(|(rect, hit)| {
+            let (panel, part) = layout.parts.panel(*hit)?;
+            let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            (layout.hits.hit_test(center)?.1 == hit).then_some((panel, part, center))
+        }).collect();
+        for (panel, part, at) in controls {
+            let (kind, unclaimed) = match &part {
+                PanelPart::Menu { .. } => ("menu", [44., 0.]),
+                PanelPart::CircleAction { .. } => ("circle button", [44., 0.]),
+                PanelPart::LocalButton { .. } => ("local button", [44., 0.]),
+                PanelPart::LayerBlendButton { .. } => ("blend button", [44., 0.]),
+                PanelPart::NumericReadout { .. } => ("readout", [44., 0.]),
+                PanelPart::Slider { vertical: false, surface: crate::panels::SliderSurface::Track, .. } => ("slider", [0., 44.]),
+                _ => continue,
+            };
+            let mut host = fresh();
+            let actions: Vec<_> = [(ContactPhase::Down, [0., 0.]), (ContactPhase::Move, unclaimed.map(|d| d * 0.5)), (ContactPhase::Move, unclaimed), (ContactPhase::Up, unclaimed)]
+                .into_iter().enumerate().flat_map(|(step, (phase, [dx, dy]))|
+                    host.touch_event(1, phase, [at[0] + dx, at[1] + dy], viewport, (step as u64 + 1) * 10_000_000).into_ui_actions().collect::<Vec<_>>())
+                .collect();
+            assert!(actions.iter().all(|a| matches!(a, UiAction::DragWorkspace { .. })), "{preset:?} {panel:?} {kind}: {actions:?}");
+            if unclaimed[0] != 0. {
+                assert!(actions.iter().any(|a| matches!(a, UiAction::DragWorkspace { phase: ContactPhase::Down, .. })), "{preset:?} {panel:?} {kind} moves its panel");
+            }
+            if kind == "menu" {
+                let mut host = fresh();
+                host.touch_event(1, ContactPhase::Down, at, viewport, 10_000_000);
+                host.touch_event(1, ContactPhase::Up, at, viewport, 20_000_000);
+                assert!(host.active_menu_popup().is_some(), "{preset:?} {panel:?}: a tap still opens the menu");
+            }
+            checked.insert(kind);
+        }
+    }
+    assert_eq!(checked.len(), 6, "{checked:?}");
+}

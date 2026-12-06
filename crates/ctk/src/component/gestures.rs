@@ -27,12 +27,13 @@ impl GestureOffers {
     pub const QUICK_PINCH: Self = Self(128);
     pub const SCRUB: Self = Self(256);
     pub const SCROLL: Self = Self(Self::VERTICAL.0 | Self::SCROLL_VIEWPORT);
-    pub const TAP_IN_SCROLL: Self = Self(Self::TAP.0 | Self::NEEDS_COMPETITOR);
+    pub const TAP_YIELDING_DRAGS: Self = Self(Self::TAP.0 | Self::NEEDS_COMPETITOR);
     pub const DRAG_OR_SCROLL: Self = Self(Self::DRAG.0 | Self::PREFER_SCROLL);
     fn offered<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, rect: Rect) -> Option<Self> {
         let hold = crate::allows_long_press(event.source) && C::holds_for_context(ctx, target);
         C::gesture_offers(ctx, target, event, rect).map(|offers| if hold { offers | Self::HOLD_DRAG } else { offers })
     }
+    fn competes_with_tap(self) -> bool { self.0 & (Self::DRAG.0 | Self::MULTI_TAP.0) != 0 }
     fn yields_to_scroll(self, intent: Intent) -> bool {
         intent == Intent::Drag(Axis::Vertical) && self.0 & Self::PREFER_SCROLL != 0
     }
@@ -215,7 +216,7 @@ impl<C: Component> Components<C> {
             let mut path = MountedContacts::<C>::path_at(ctx, hits, scrolls, &event);
             if ordinary.is_none() && let Some(first) = path.first_mut() { first.1 = GestureOffers::TAP | GestureOffers::DRAG; }
             if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0) &&
-                !path.iter().any(|(_, offers)| offers.0 & (GestureOffers::SCROLL_VIEWPORT | GestureOffers::MULTI_TAP.0) != 0) {
+                !path.iter().any(|(_, offers)| offers.competes_with_tap()) {
                 return self.route_pointer_with_hit_tracked(ctx, event, current);
             }
             let mut group = MountedContacts::new(event.source, C::gesture_policy(ctx));

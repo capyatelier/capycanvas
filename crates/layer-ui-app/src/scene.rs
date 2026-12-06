@@ -107,6 +107,7 @@ impl Component for CapyComponent {
                 P::NumericLabel { .. } => G::TAP,
                 P::ScrollArea { max_scroll_y, .. } => if *max_scroll_y > 0. && ctk::allows_drag_scroll(ev.source) { G::SCROLL } else { G::NONE },
                 P::Slider { vertical, surface: crate::panels::SliderSurface::Track, .. } if direct_touch => G::TAP | axis(*vertical),
+                P::NumericReadout { .. } if direct_touch => G::TAP | G::VERTICAL,
                 P::LayerRow { geometry, .. } if direct_touch || ev.source.is_pen() => {
                     let grip = geometry.at_body(rect).grip.is_some_and(|r| r.contains(ev.pos));
                     G::TAP | G::HOLD | if grip { G::DRAG } else { G::HORIZONTAL }
@@ -121,7 +122,7 @@ impl Component for CapyComponent {
                 P::PaletteSwatch { .. } => G::TAP | G::HOLD | G::DRAG,
                 P::ToolbarTile { control, .. } if control.slider().is_none() => ctk::Pickup::Hold.offers(),
                 P::ToolChoice { .. } => G::TAP | G::DRAG_OR_SCROLL,
-                p if p.is_button() && direct_touch => G::TAP_IN_SCROLL,
+                p if (p.is_button() || matches!(p, P::Menu { .. })) && direct_touch => G::TAP_YIELDING_DRAGS,
                 _ => return None,
             };
             Some(if panel == Panel::Layers && matches!(part, P::LayerRow { .. } | P::ScrollArea { .. }) {
