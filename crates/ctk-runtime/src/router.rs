@@ -1901,7 +1901,26 @@ mod tests {
         });
         let other_touch = TouchInput { slot: 2, surface: None, phase: PointerPhase::Down, position_logical: Some([600.0, 500.0]), press_grant: None, time };
         let menu = PopupSurface { slot: PopupSlot::Menu, generation: 9 };
+        let sideways = ScrollMotion::pixels(ScrollSource::Wheel, [12.0, 0.0]);
+        let button = |button, pressed| RouterInput::PointerButton { button, pressed, scale: 1.0, modifiers, press_grant: None, time };
+        let held: Vec<(&str, RouterInput)> = vec![
+            ("a middle release the primary capture ignores", button(MouseButton::Middle, false)),
+            ("a secondary press the primary capture ignores", button(MouseButton::Secondary, true)),
+        ];
+        for (name, input) in held {
+            let mut f = RouterFixture::new();
+            f.send(RouterInput::PointerMove { position_logical: [500.0, 500.0], scale: 1.0, modifiers, time });
+            f.send(button(MouseButton::Primary, true));
+            let down = TouchInput { slot: 1, surface: None, phase: PointerPhase::Down, position_logical: Some([400.0, 500.0]), press_grant: None, time: InputTimestamp::same(10) };
+            f.send(RouterInput::TouchSample { scale: 1.0, contact: down });
+            assert!(!f.send(input).iter().any(|action| matches!(action, RouterAction::ContentTouch(_))), "{name} keeps the held touch frame");
+            f.send(RouterInput::TouchCancelAll { scale: 1.0, time });
+            assert!(f.send(RouterInput::TouchFrame).is_empty(), "{name}: the cancel in the same batch drops the held tap");
+        }
         let cases: Vec<(&str, bool, RouterInput, bool)> = vec![
+            ("a sideways wheel on a live menu", true, RouterInput::Scroll {
+                surface: Some(menu), position_logical: Some([5.0, 5.0]), scale: 1.0, motion: sideways, modifiers, time_ns: 30,
+            }, false),
             ("pen contact", false, pen(PenPhase::Down), true),
             ("pen leave", false, RouterInput::ContactLeave { contact: 9, time_ns: 30 }, false),
             ("pointer enter", false, RouterInput::PointerEnter { surface: None, position_logical: [500.0, 500.0] }, false),

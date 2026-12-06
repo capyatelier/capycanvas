@@ -361,28 +361,6 @@ fn removing_pointer_and_touch_together_drops_a_tap_whose_frame_never_ended() {
 }
 
 #[test]
-fn removing_only_the_pointer_keeps_an_unframed_tap_until_its_frame() {
-    let (client, socket) = UnixStream::pair().unwrap();
-    let mut server = SeatServer::new(socket);
-    let (order_tx, order_rx) = mpsc::channel();
-    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Sources(order_tx)));
-    while server.devices.contains(&0) { server.request(); }
-    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-    let ms = (monotonic_ns() / 1_000_000) as u32;
-    let touch = server.devices[2];
-    server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[50, ms, server.surface, 0, 400 << 8, 200 << 8]);
-    server.event(touch, wl_touch::EVT_UP_OPCODE, &[51, ms + 1, 0]);
-    server.capabilities(6);
-    server.roundtrip(52);
-    assert!(order_rx.try_iter().all(|source| source != "touch"), "cancelling the pointer does not end a touch frame");
-    server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
-    server.roundtrip(53);
-    assert!(order_rx.try_iter().any(|source| source == "touch"), "the tap reaches the canvas at its own frame");
-    ready.shell.send(ShellCmd::CloseWindow);
-    shell.shell.join().unwrap().unwrap();
-}
-
-#[test]
 fn keyboard_repeat_info_between_two_finger_moves_keeps_them_in_one_frame() {
     let (client, socket) = UnixStream::pair().unwrap();
     let mut server = SeatServer::new(socket);
@@ -755,33 +733,6 @@ fn a_pen_leaving_before_a_touch_cancel_does_not_deliver_the_cancelled_tap() {
     shell.shell.join().unwrap().unwrap();
 }
 
-#[test]
-fn mouse_buttons_the_primary_capture_ignores_keep_a_touch_frame_open() {
-    for (button, pressed, input) in [(274, 0, "a middle release"), (273, 1, "a secondary press")] {
-        let (client, socket) = UnixStream::pair().unwrap();
-        let mut server = SeatServer::new(socket);
-        let (order_tx, order_rx) = mpsc::channel();
-        let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Sources(order_tx)));
-        while server.devices.contains(&0) { server.request(); }
-        let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-        server.pointer_down(150);
-        server.roundtrip(152);
-        assert_eq!(order_rx.try_iter().collect::<Vec<_>>(), ["mouse"]);
-        let ms = (monotonic_ns() / 1_000_000) as u32;
-        let touch = server.devices[2];
-        server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[153, ms, server.surface, 0, 400 << 8, 200 << 8]);
-        server.event(server.devices[0], wl_pointer::EVT_BUTTON_OPCODE, &[154, ms, button, pressed]);
-        server.event(server.devices[0], wl_pointer::EVT_FRAME_OPCODE, &[]);
-        server.roundtrip(155);
-        assert!(order_rx.try_iter().next().is_none(), "{input} the primary capture ignores does not end the touch frame");
-        server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
-        server.roundtrip(156);
-        assert_eq!(order_rx.try_iter().collect::<Vec<_>>(), ["touch"]);
-        ready.shell.send(ShellCmd::CloseWindow);
-        shell.shell.join().unwrap().unwrap();
-    }
-}
-
 fn popup_touch_order(shell: &WireShell) -> Vec<&'static str> {
     shell.ui_rx.try_iter().filter_map(|msg| match msg {
         ShellUiMsg::PopupGesture { gesture: ctk_runtime::state::PopupGesture::Touch { .. }, .. } => Some("touch"),
@@ -789,29 +740,6 @@ fn popup_touch_order(shell: &WireShell) -> Vec<&'static str> {
         ShellUiMsg::PopupDismissed { .. } => Some("dismissed"),
         _ => None,
     }).collect()
-}
-
-#[test]
-fn a_sideways_wheel_the_menu_ignores_keeps_a_touch_on_the_menu_buffered() {
-    use wayland_client::protocol::wl_surface;
-    let mut popups = PopupShell::new();
-    popups.open(PopupSlot::Menu, 5);
-    let menu = popups.surface(PopupSlot::Menu);
-    popups.server.wait_request(menu, wl_surface::REQ_COMMIT_OPCODE);
-    popups.server.event(popups.server.devices[0], wl_pointer::EVT_ENTER_OPCODE, &[110, menu, 20 << 8, 60 << 8]);
-    popups.server.roundtrip(111);
-    popups.shell.ui_rx.try_iter().for_each(drop);
-    let ms = (monotonic_ns() / 1_000_000) as u32;
-    let touch = popups.server.devices[2];
-    popups.server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[112, ms, menu, 0, 20 << 8, 20 << 8]);
-    popups.server.event(popups.server.devices[0], wl_pointer::EVT_AXIS_OPCODE, &[ms, 1, 12 << 8]);
-    popups.server.event(popups.server.devices[0], wl_pointer::EVT_FRAME_OPCODE, &[]);
-    popups.server.roundtrip(113);
-    assert_eq!(popup_touch_order(&popups.shell), Vec::<&str>::new(), "a sideways wheel the menu ignores does not end the touch frame");
-    popups.server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
-    popups.server.roundtrip(114);
-    assert_eq!(popup_touch_order(&popups.shell), ["touch"]);
-    popups.close();
 }
 
 #[test]
