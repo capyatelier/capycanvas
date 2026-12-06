@@ -78,6 +78,7 @@ pub(super) struct MountedContacts<C: Component> {
     winner: Option<(ComponentHit<C>, Intent)>,
     directional: Option<DirectionalClaim<C>>,
     hold_drag: bool,
+    held: bool,
     suppressed: bool,
     pub(super) direct: bool,
 }
@@ -85,7 +86,7 @@ pub(super) struct MountedContacts<C: Component> {
 impl<C: Component> MountedContacts<C> {
     fn new(source: PointerSource, policy: Policy) -> Self {
         Self { recognizer: Contacts::default(), policy, source, down: None, paths: Vec::new(),
-            winner: None, directional: None, hold_drag: false, suppressed: false, direct: false }
+            winner: None, directional: None, hold_drag: false, held: false, suppressed: false, direct: false }
     }
     pub(super) fn hold_after_down(event: PointerEvent, hit: ComponentHit<C>, policy: Policy) -> Self {
         let mut group = Self::new(event.source, policy);
@@ -95,6 +96,7 @@ impl<C: Component> MountedContacts<C> {
         group.add(event, vec![(hit, GestureOffers::HOLD)]);
         group
     }
+    pub(super) fn held_for_drag(&self) -> bool { self.held }
     pub(super) fn deadline(&self) -> Option<u64> {
         (!self.suppressed && self.winner.is_none() && (crate::allows_long_press(self.source) || self.paths.first()?.iter().any(|(_, o)| o.0 & GestureOffers::DRAG_AFTER_HOLD != 0)) &&
             self.paths.first()?.iter().any(|(_, offers)| offers.admits(Intent::Hold, self.paths.len())))
@@ -169,7 +171,7 @@ impl<C: Component> Components<C> {
         if g.deadline().is_some() && let Some(intent) = g.recognizer.advance(now_ns) {
             let first = g.winner.is_none();
             if first { g.select(intent); }
-            if !g.hold_drag && let Some(((hit, rect), _)) = &g.winner && self.target_is_live(&hit.target) {
+            if (!g.hold_drag || crate::allows_long_press(g.source)) && let Some(((hit, rect), _)) = &g.winner && self.target_is_live(&hit.target) {
                 let ev = g.event(intent, PointerPhase::Move, first);
                 let input = if g.paths.len() == 1 && let Some(down) = &g.down {
                     let pos = g.recognizer.contact_position(contact_id(g.source)).unwrap_or(down.pos);
@@ -180,6 +182,7 @@ impl<C: Component> Components<C> {
                     if !update.consumed && update.ops.is_empty() { return out; }
                     out = self.cancel_capture_now(ctx, now_ns);
                 }
+                g.held = g.hold_drag && update.consumed;
                 out.0.merge(update);
             }
         }
@@ -283,7 +286,7 @@ impl<C: Component> Components<C> {
                     if let Some(mut down) = g.down.take() {
                         down.gesture = Some(*intent);
                         let (begin, change) = self.route_pointer_with_hit_tracked(ctx, down, Some((hit.clone(),*rect)));
-                        out.merge(begin); transition = change;
+                        out.merge(if g.held { begin.with_menu_dismissal() } else { begin }); transition = change;
                     }
                     let (update, change) = self.route_pointer_with_hit_tracked(ctx, event, current);
                     out.merge(update);

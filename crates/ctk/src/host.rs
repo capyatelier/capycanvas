@@ -417,6 +417,11 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         if upd.rebuild {
             out.needs_rebuild = true;
         }
+        if upd.dismiss_menu && self.popups.close_menu() {
+            components.clear_hover_for(&self.popup_key);
+            self.hovered_cursor = None;
+            (out.popup_changed, out.a11y_changed, out.cursor_changed) = (true, true, true);
+        }
         if upd.ime_changed {
             out.ime_changed = true;
             out.a11y_changed = true;
@@ -563,7 +568,7 @@ where
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
-    cancel_active_capture(components, state, input_ns, out, make_ctx);
+    if !components.holds_for_drag() { cancel_active_capture(components, state, input_ns, out, make_ctx); }
     let shell = state.as_mut();
     let had_menu = shell.popups.top_menu().is_some();
     shell.popups.open_menu(key, title, sections, anchor, style, input_ns);

@@ -436,6 +436,7 @@ impl<C: Component> Components<C> {
         self.dispatcher.take_capture_source().map_or(CaptureTransition::Unchanged, CaptureTransition::Released)
     }
     pub fn has_mounted_contact(&self) -> bool { self.gestures.as_ref().is_some_and(|g| !g.direct) }
+    pub fn holds_for_drag(&self) -> bool { self.gestures.as_ref().is_some_and(|g| g.held_for_drag()) }
     pub fn has_capture(&self) -> bool { self.has_mounted_contact() || self.dispatcher.has_capture() }
     pub fn captured_owner(&self) -> Option<C::Key> { self.dispatcher.captured_owner() }
     pub fn a11y_owner_of(&self, node: NodeId) -> Option<C::Key> {

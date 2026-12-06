@@ -95,6 +95,7 @@ pub struct Update<I = ()> {
     pub ime_changed: bool,
     pub(crate) capture: CaptureAction,
     pub(crate) long_press: bool,
+    pub(crate) dismiss_menu: bool,
 }
 
 impl<I> Default for Update<I> {
@@ -112,6 +113,7 @@ impl<I> Update<I> {
             ime_changed: false,
             capture: CaptureAction::None,
             long_press: false,
+            dismiss_menu: false,
         }
     }
 
@@ -123,6 +125,7 @@ impl<I> Update<I> {
             ime_changed: false,
             capture: CaptureAction::None,
             long_press: false,
+            dismiss_menu: false,
         }
     }
 
@@ -188,6 +191,11 @@ impl<I> Update<I> {
 
     pub fn with_long_press(mut self) -> Self {
         self.long_press = true;
+        self
+    }
+
+    pub(crate) fn with_menu_dismissal(mut self) -> Self {
+        self.dismiss_menu = true;
         self
     }
 
@@ -296,13 +304,14 @@ impl<I> Update<I> {
             ime_changed: self.ime_changed,
             capture: self.capture,
             long_press: self.long_press,
+            dismiss_menu: self.dismiss_menu,
         }
     }
 
     pub fn flat_map<J>(self, mut f: impl FnMut(I) -> Update<J>) -> Update<J> {
         let mut out = Update {
             ops: Vec::with_capacity(self.ops.len()), consumed: self.consumed, rebuild: self.rebuild,
-            ime_changed: self.ime_changed, capture: self.capture, long_press: self.long_press,
+            ime_changed: self.ime_changed, capture: self.capture, long_press: self.long_press, dismiss_menu: self.dismiss_menu,
         };
         for op in self.ops {
             match op {
@@ -321,6 +330,7 @@ impl<I> Update<I> {
         self.rebuild |= other.rebuild;
         self.ime_changed |= other.ime_changed;
         self.long_press |= other.long_press;
+        self.dismiss_menu |= other.dismiss_menu;
         if other.capture != CaptureAction::None {
             self.capture = other.capture;
         }
