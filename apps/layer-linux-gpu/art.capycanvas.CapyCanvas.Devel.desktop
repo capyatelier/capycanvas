@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Capy Canvas Development
+Comment=Sketch, paint and edit photos
+Exec=layer-linux-gpu %F
+Icon=art.capycanvas.CapyCanvas
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;
+StartupNotify=true
+StartupWMClass=art.capycanvas.CapyCanvas.Devel
+MimeType=application/vnd.capycanvas;image/jpeg;image/png;image/tiff;image/webp;image/bmp;image/gif;image/heif;image/heic;image/avif;image/x-exr;

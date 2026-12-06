@@ -16,6 +16,18 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+pub fn launch_files<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> Vec<PathBuf> {
+    let mut positional = false;
+    args.into_iter().filter_map(|arg| {
+        let value = arg.as_ref();
+        if !positional && value == "--" {
+            positional = true;
+            return None;
+        }
+        (!value.is_empty() && (positional || !value.starts_with("--"))).then(|| PathBuf::from(value))
+    }).collect()
+}
+
 static GPU_LIFECYCLE: Mutex<usize> = Mutex::new(0);
 
 struct LaunchLease(bool);
@@ -216,6 +228,12 @@ impl GpuApp {
         self.owner.send(OwnerMsg::OpenPath(path, tx));
         rx.recv()
             .map_err(|_| "capy-owner stopped during open_photo".to_string())?
+    }
+
+    pub fn open_files(&self, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            self.owner.send(OwnerMsg::OpenFiles(paths.into_iter().map(ctk_runtime::services::FileHandle::local).collect()));
+        }
     }
 
     pub fn query_owner(&self) -> Result<OwnerQuery, String> {
@@ -433,5 +451,14 @@ mod status_tests {
         });
         assert_eq!(samples, 2);
         assert_eq!(published.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn launch_files_collects_paths_and_ignores_flags() {
+        assert_eq!(super::launch_files(["--verbose", "heavy.capy", "", "--", "--literal.capy"]),
+            [std::path::PathBuf::from("heavy.capy"), std::path::PathBuf::from("--literal.capy")]);
     }
 }

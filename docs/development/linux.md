@@ -117,6 +117,7 @@ use a private folder for tests. The [compatibility runner](testing.md#saved-data
 checks copies instead.
 
 To run or test the development GPU UI client directly on Wayland, use `cargo run --locked --profile dev-perf -p layer-linux-gpu` and `cargo test --locked -p layer-ui-driver --test headless_journeys`.
+A second launch hands its files to the running GPU window. To open files from the file manager, put `layer-linux-gpu` on your `PATH` and install `apps/layer-linux-gpu/art.capycanvas.CapyCanvas.Devel.desktop` with `desktop-file-install --dir ~/.local/share/applications`.
 
 External photo import decodes in `capy-photo-reader`, a confined helper that
 requires seccomp and `/proc`; without confinement the import is refused. The

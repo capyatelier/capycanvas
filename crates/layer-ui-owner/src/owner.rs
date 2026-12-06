@@ -567,6 +567,7 @@ struct OwnerRuntime {
     workspace_wake_pending: Arc<AtomicBool>,
     close_state: WindowCloseState,
     window_close_queued: bool,
+    queued_opens: std::collections::VecDeque<Vec<ctk_runtime::services::FileHandle>>,
     snapshot: UiSnapshot,
     cursor: CanvasCursor,
     cursor_dirty: bool,
@@ -1803,10 +1804,10 @@ impl OwnerRuntime {
                 self.batch_regions |= change.regions;
                 self.batch_force_notify = true;
                 self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
-                if self.session.state().document_file.close_ready || self.window_close_queued {
+                if self.session.state().document_file.close_ready || self.has_queued_requests() {
                     self.flush_batch_snapshot();
                     self.service_document_close(inbox);
-                    self.drain_queued_window_close();
+                    self.drain_queued_requests();
                 }
             }
             Err(error) => {
@@ -1916,15 +1917,26 @@ impl OwnerRuntime {
         }
     }
 
-    fn drain_queued_window_close(&mut self) {
-        if self.window_close_queued
-            && self.close_state == WindowCloseState::Open
-            && !self.has_pending_document_request() && !self.requests.busy()
-        {
-            self.window_close_queued = false;
+    fn drain_queued_requests(&mut self) {
+        if self.close_state != WindowCloseState::Open || self.has_pending_document_request() || self.requests.busy() {
+            return;
+        }
+        if std::mem::take(&mut self.window_close_queued) {
+            self.queued_opens.clear();
             self.request_window_close();
+        } else if let Some(files) = self.queued_opens.pop_front() {
+            match self.session.request_file_drop(layer_ui::ImportIntent::Open) {
+                Ok((request, change)) => {
+                    self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, files, None);
+                    self.action_seq += 1;
+                    self.publish_snapshot(change, SnapshotSource::Action);
+                }
+                Err(error) => self.surface_host_error(error),
+            }
         }
     }
+
+    fn has_queued_requests(&self) -> bool { self.window_close_queued || !self.queued_opens.is_empty() }
 
     fn service_document_close(
         &mut self,
@@ -1970,7 +1982,7 @@ impl OwnerRuntime {
         self.action_seq += 1;
         self.publish_snapshot(change, SnapshotSource::Action);
         self.service_document_close(inbox);
-        self.drain_queued_window_close();
+        self.drain_queued_requests();
         Ok(())
     }
 
@@ -2297,9 +2309,9 @@ impl OwnerRuntime {
         }
         self.observe_workspace_regions(change.regions);
         self.publish_snapshot(change, SnapshotSource::Action);
-        if self.session.state().document_file.close_ready || self.window_close_queued {
+        if self.session.state().document_file.close_ready || self.has_queued_requests() {
             self.service_document_close(inbox);
-            self.drain_queued_window_close();
+            self.drain_queued_requests();
         }
         change.needs_present() || (change.regions & layer_ui::regions::CAMERA) != 0
     }
@@ -2786,6 +2798,7 @@ impl OwnerRuntime {
             workspace_wake_pending,
             close_state: WindowCloseState::Open,
             window_close_queued: false,
+            queued_opens: std::collections::VecDeque::new(),
             snapshot: initial_snapshot,
             cursor: CanvasCursor::default(),
             cursor_dirty: false,
@@ -3121,7 +3134,7 @@ impl OwnerLoopState {
                         }
                         self.rt.publish_snapshot(change, SnapshotSource::Action);
                         self.rt.service_document_close(inbox);
-                        self.rt.drain_queued_window_close();
+                        self.rt.drain_queued_requests();
                         Ok(())
                     }
                     Err(err) => {
@@ -3147,7 +3160,7 @@ impl OwnerLoopState {
                     Ok(None) => self.rt.publish_progress(),
                     Err(error) => self.rt.surface_host_error(error),
                 }
-                self.rt.drain_queued_window_close();
+                self.rt.drain_queued_requests();
             }
             OwnerMsg::SystemStatus(status) => self.rt.pending_system_status = Some(status),
             OwnerMsg::WindowControlOrder(order) => self.rt.pending_window_control_order = Some(order),
@@ -3241,6 +3254,11 @@ impl OwnerLoopState {
                     let _ = reply.send(Err(layer_ui::DocumentTransportRefusal::CloseOperation.message(&self.rt.localization).to_string()));
                 }
             }
+            OwnerMsg::OpenFiles(files) => {
+                self.rt.queued_opens.push_back(files);
+                self.rt.drain_queued_requests();
+                *immediate_expedite = true;
+            }
             OwnerMsg::FileDrop { files, position_logical } => {
                 let scale = self.rt.scale.factor();
                 let center = position_logical.map(|[x, y]| layer_core::Point { x: x * scale, y: y * scale });
@@ -3268,7 +3286,7 @@ impl OwnerLoopState {
                             Ok(None) => self.rt.publish_progress(),
                             Err(error) => self.rt.surface_host_error(error),
                         }
-                        self.rt.drain_queued_window_close();
+                        self.rt.drain_queued_requests();
                         *immediate_expedite = true;
                         return;
                     }
@@ -3295,7 +3313,7 @@ impl OwnerLoopState {
                     Ok(None) => self.rt.publish_progress(),
                     Err(error) => self.rt.surface_host_error(error),
                 }
-                self.rt.drain_queued_window_close();
+                self.rt.drain_queued_requests();
                 *immediate_expedite = true;
             }
             OwnerMsg::Query(reply) => self.rt.reply_query(reply),

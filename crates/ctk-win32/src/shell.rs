@@ -409,7 +409,7 @@ pub struct Win32EmbeddedSurface {
 
 unsafe impl Send for Win32EmbeddedSurface {}
 
-pub type OpenFileHandler = Arc<dyn Fn(PathBuf) + Send + Sync>;
+pub type OpenFileHandler = Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>;
 
 pub struct Win32RuntimePlatform {
     instance: Option<SingleInstance>,
@@ -1891,8 +1891,8 @@ unsafe extern "system" fn wnd_proc(
                 };
                 (decode_open_paths_payload(slice), cb)
             };
-            for path in paths {
-                cb(path);
+            if !paths.is_empty() {
+                cb(paths);
             }
             return LRESULT(1);
         }

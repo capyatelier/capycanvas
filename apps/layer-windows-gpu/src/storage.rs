@@ -61,30 +61,6 @@ pub fn write_probe_file(dir: &Path, probe: &LaunchProbeInfo, window_id: u64) -> 
     Ok(destination)
 }
 
-pub fn parse_cli_paths<I, S>(args: I) -> Vec<PathBuf>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut paths = Vec::new();
-    let mut positional_only = false;
-    for arg in args {
-        let value = arg.as_ref();
-        if value.is_empty() {
-            continue;
-        }
-        if !positional_only && value == "--" {
-            positional_only = true;
-            continue;
-        }
-        if !positional_only && value.starts_with("--") {
-            continue;
-        }
-        paths.push(PathBuf::from(value));
-    }
-    paths
-}
-
 pub const OPEN_PATHS_TAG: usize = 0x4341_5059;
 
 pub fn instance_window_class(instance_key: &str) -> String {
@@ -161,23 +137,5 @@ mod tests {
         assert_eq!(a, instance_window_class(r"C:\temp\run-1"));
         assert_ne!(a, b);
         assert!(a.starts_with("CapyCanvasGpu_"));
-    }
-
-    #[test]
-    fn parse_cli_paths_collects_paths_and_ignores_flags() {
-        let parsed = parse_cli_paths([
-            "--verbose",
-            r"C:\bench\heavy.capy",
-            "",
-            "--",
-            "--literal.capy",
-        ]);
-        assert_eq!(
-            parsed,
-            vec![
-                PathBuf::from(r"C:\bench\heavy.capy"),
-                PathBuf::from("--literal.capy"),
-            ]
-        );
     }
 }

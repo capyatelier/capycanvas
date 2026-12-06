@@ -153,7 +153,7 @@ mod host {
     }
 
     pub fn run() -> Result<(), String> {
-        let cli_paths = storage::parse_cli_paths(std::env::args().skip(1));
+        let cli_paths = layer_ui_owner::launch_files(std::env::args().skip(1));
         let storage = storage::storage()?;
         let name = storage.instance_name();
         let instance = SingleInstance {
@@ -168,26 +168,17 @@ mod host {
             return Ok(());
         }
 
-        let (open_tx, open_rx) = mpsc::channel::<PathBuf>();
-        let open_handler = Arc::new(move |path| {
-            let _ = open_tx.send(path);
+        let (open_tx, open_rx) = mpsc::channel::<Vec<PathBuf>>();
+        let open_handler = Arc::new(move |paths| {
+            let _ = open_tx.send(paths);
         });
         let app = launch_app_with_options(APP_ID, DEFAULT_INITIAL_SIZE, instance, open_handler)?;
         let _ = app.wait_configured(Duration::from_secs(10));
-
-        for path in cli_paths {
-            if let Err(err) = app.open_photo(path) {
-                eprintln!("layer-windows-gpu open error: {err}");
-            }
-        }
+        app.open_files(cli_paths);
 
         while app.is_open() {
             match open_rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(path) => {
-                    if let Err(err) = app.open_photo(path) {
-                        eprintln!("layer-windows-gpu open error: {err}");
-                    }
-                }
+                Ok(paths) => app.open_files(paths),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }

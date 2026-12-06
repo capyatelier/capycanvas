@@ -1530,6 +1530,32 @@ fn dropped_photos_become_layers_and_dropped_drawings_open_in_a_new_tab() {
 }
 
 #[test]
+fn launched_files_open_as_tabs_in_order_after_the_current_request() {
+    let directory = unique_workspaces_dir("launched-files");
+    let drawing = include_bytes!("../../layer-core/tests/compat/1.0.15/app-preview.capy");
+    let [first, photo, second] = ["Launched drawing.capy", "Launched photo.png", "Second drawing.capy"].map(|name| directory.join(name));
+    std::fs::write(&first, drawing).unwrap();
+    std::fs::write(&photo, include_bytes!("../../layer-render-wgpu/src/fixtures/fill-pencil-references.png")).unwrap();
+    std::fs::write(&second, drawing).unwrap();
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()).unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    app.open_files(vec![first, photo]);
+    app.open_files(vec![second]);
+    assert!(wait_until(Duration::from_secs(30), || {
+        headless.advance_frame();
+        app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| {
+            s.document.tabs.len() == 3 && s.host.requests.is_empty() && !s.document.document_file.busy && s.host.host_error.is_none()
+        })
+    }), "both launches open every file without an error");
+    let tabs = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().document.tabs.clone();
+    assert_eq!(tabs.iter().map(|tab| tab.title.as_str()).collect::<Vec<_>>(), ["Launched drawing.capy", "Launched photo", "Second drawing.capy"],
+        "the first file replaces the untouched startup drawing and the second launch waits for the first");
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn workspace_manager_opens_creates_a_named_workspace_and_closes() {
     use layer_ui::{ManagerAction, ManagerPage, WorkspaceCommand, WorkspaceInput, workspace_input_action};
     let workspaces_dir = unique_workspaces_dir("workspace-manager");
