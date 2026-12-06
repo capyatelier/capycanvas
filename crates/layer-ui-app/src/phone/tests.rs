@@ -478,3 +478,29 @@ fn phone_tiles_are_customised_from_their_held_menus_and_a_mouse_hold_only_lifts(
     assert!(!phone.session.state().workspace.layout.phone.as_ref().unwrap().iter().any(|tile| tile.id == tiles[0].id));
     assert_eq!(phone.session.state().workspace.layout.panels, desktop, "phone editing leaves the desktop arrangement alone");
 }
+
+#[test]
+fn compact_desktop_windows_present_small_toolbar_tiles_and_keep_every_control_inside() {
+    for (viewport, style) in [([960., 600.], Some(layer_ui::TileStyle::Small)), ([1400., 950.], Some(layer_ui::TileStyle::Medium)), ([480., 800.], None), ([600., 800.], None)] {
+        let mut session = test_session_with_preset(Platform::Gtk, viewport.map(|v| v as u32), WorkspacePreset::Painter);
+        let snap = apply_host_measurements(&mut session, viewport, 1., 1);
+        assert!(session.phone_layout().is_none(), "{viewport:?} is a desktop window");
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap, 0);
+        host.build_scene(viewport, 1., Some(false), 0);
+        let tree = host.latest_layout();
+        let resolved = tree.resolved.as_ref().unwrap();
+        let presented: Vec<_> = resolved.groups.iter().filter_map(|g| g.tiles.as_ref()).map(|t| t.presentation.tile_style).collect();
+        assert!(style.is_none_or(|style| presented.contains(&style)), "{viewport:?}: {presented:?}");
+        let tiles: Vec<_> = tree.hits.iter().filter_map(|(rect, hit)| match tree.parts.panel(*hit) {
+            Some((_, crate::panels::PanelPart::ToolbarTile { control, .. })) if control.slider().is_none() => Some(*rect),
+            _ => None,
+        }).collect();
+        assert!(!tiles.is_empty());
+        for rect in tiles {
+            assert!(rect.x >= -0.5 && rect.y >= -0.5 && rect.max_x() <= viewport[0] + 0.5 && rect.max_y() <= viewport[1] + 0.5, "{viewport:?}: {rect:?}");
+        }
+        let overflow = tree.hits.iter().any(|(_, hit)| matches!(tree.parts.header(*hit), Some(crate::header::HeaderPart::Overflow { .. })));
+        assert!(host.target_rect(crate::TargetQuery::MainMenu).is_some() || overflow, "{viewport:?}: the title bar reaches its main menu directly or through its overflow");
+    }
+}
