@@ -10,7 +10,6 @@ impl Workspace {
 #[derive(Clone, Copy)]
 enum Child { Chip(usize), Title, NativeGroup(usize), NativeButton(usize), Tool(usize, bool), Slider(usize), Settings }
 
-type ReportedPhoneLayout = ([f32; 2], [u32; 2], bool);
 
 pub(super) struct Phone {
     pub root: drawers::Columns,
@@ -26,7 +25,6 @@ pub(super) struct Phone {
     native: [gtk::WindowControls; 2],
     buttons: RefCell<Vec<(usize, gtk::WindowControls)>>,
     decoration: RefCell<String>,
-    reported: Cell<Option<ReportedPhoneLayout>>,
     loans: RefCell<Vec<(gtk::Widget, gtk::Widget, gtk::Box)>>,
 }
 impl Phone {
@@ -41,7 +39,7 @@ impl Phone {
         Self { root, contact: RefCell::default(), held_menu: Cell::default(), last_point: Cell::default(), origin_point: Cell::default(), tools: RefCell::default(), sliders: RefCell::default(), settings: RefCell::default(), title,
             children: RefCell::default(),
             native: [gtk::WindowControls::new(gtk::PackType::Start), gtk::WindowControls::new(gtk::PackType::End)],
-            buttons: RefCell::default(), decoration: RefCell::default(), reported: Cell::new(None),
+            buttons: RefCell::default(), decoration: RefCell::default(),
             loans: RefCell::default() }
     }
     pub fn bind(&self, w: &Rc<Workspace>) {
@@ -394,8 +392,7 @@ impl Phone {
             let native = self.native.each_ref().map(|group| if group.is_empty() { 0. } else { group.measure(gtk::Orientation::Horizontal, -1).1 as f32 });
             let native_counts = [0, 1].map(|side| self.buttons.borrow().iter().filter(|(s, b)| *s == side && !b.is_empty()).count() as u32);
             let movable = !w.window.is_fullscreen();
-            if (native, native_counts, movable) != (state.phone.native, state.phone.native_counts, state.phone.movable)
-                && self.reported.replace(Some((native, native_counts, movable))) != Some((native, native_counts, movable)) {
+            if (native, native_counts, movable) != (state.phone.native, state.phone.native_counts, state.phone.movable) {
                 glib::idle_add_local_once(glib::clone!(#[weak] w, move || w.dispatch(UiAction::Phone { action: PhoneAction::Metrics { keyboard: 0., corners: [0.; 4], safe_area: [0.; 4], native, native_counts, insets: [0.; 4], movable } })));
             }
         }

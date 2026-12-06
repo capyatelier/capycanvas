@@ -948,6 +948,18 @@ impl ChromeWindowMotion {
     }
 }
 
+fn admitted_during_transition(action: &UiAction, transitioning: bool) -> bool {
+    !transitioning || action.is_host_report()
+}
+
+#[test]
+fn host_reports_reach_the_session_while_the_workspace_starts_or_a_document_opens() {
+    let metrics = UiAction::Phone { action: layer_ui::PhoneAction::Metrics { native: [0., 24.], native_counts: [0, 1], insets: [0.; 4], corners: [0.; 4], safe_area: [0.; 4], movable: true, keyboard: 0. } };
+    assert!(admitted_during_transition(&metrics, true));
+    assert!(!admitted_during_transition(&UiAction::Phone { action: layer_ui::PhoneAction::Capy }, true));
+    assert!(admitted_during_transition(&UiAction::Phone { action: layer_ui::PhoneAction::Capy }, false));
+}
+
 #[cfg(test)]
 mod chrome_window_motion_tests {
     use super::ChromeWindowMotion;
@@ -2398,9 +2410,7 @@ impl Workspace {
     }
 
     pub fn dispatch(self: &Rc<Self>, action: UiAction) {
-        if self.documents.changing.get() && !matches!(&action,
-            UiAction::CompleteRequest { .. } | UiAction::RestoreSettings { .. }
-            | UiAction::SystemThemeChanged { .. } | UiAction::SystemMotionChanged { .. } | UiAction::SystemContrastChanged { .. } | UiAction::WindowFullscreen { .. }) { return; }
+        if !admitted_during_transition(&action, self.workspaces.starting() || self.documents.changing.get()) { return; }
         if self.refreshing.get() {
             return;
         }
@@ -2411,21 +2421,6 @@ impl Workspace {
             }
         self.remember_command_focus();
         if !action.admitted_while_workspace_busy() && !self.workspaces.accepts_input(self) {
-            return;
-        }
-        if self.workspaces.starting()
-            && !matches!(
-                &action,
-                UiAction::MeasureColumnDrawers { .. }
-                    | UiAction::MeasureDrawerTiles { .. }
-                    | UiAction::MeasureColumnScroll { .. }
-                    | UiAction::MeasurePanels { .. }
-                    | UiAction::MeasureTitlebar { .. }
-                    | UiAction::SystemThemeChanged { .. } | UiAction::SystemMotionChanged { .. } | UiAction::SystemContrastChanged { .. }
-                    | UiAction::RestoreSettings { .. }
-                    | UiAction::WindowFullscreen { .. }
-            )
-        {
             return;
         }
         let animate = if let UiAction::DoubleClickPanelHandle { group, .. } = action {
