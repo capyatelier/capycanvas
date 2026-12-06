@@ -3097,4 +3097,12 @@ fn held_reorder_drag_lifts_after_the_hold_drops_once_and_cancels_without_droppin
         assert!(!components.has_capture());
         assert!(components.iter().next().unwrap().drag.is_some_and(|d| d.drag.is_acknowledged(if cancel { 0 } else { 7 })));
     }
+
+    let list = Rect::new(0., 100., 200., 300.);
+    let at = |y: f32| PointerEvent::touch(1, PointerPhase::Move, [50., y], [400., 600.], 0);
+    let mut drag = ReorderDrag::pickup(0u8, &PointerEvent::touch(1, PointerPhase::Down, [50., 200.], [400., 600.], 0), tile);
+    for (y, now, expected) in [(390., 100_000_000, 12.0), (105., 150_000_000, -12.0), (250., 200_000_000, 0.0), (90., 400_000_000, -12.0)] {
+        let _ = drag.track(&at(y), || 0);
+        assert!((drag.edge_scroll(list, now) - expected).abs() < 0.01, "{y}");
+    }
 }

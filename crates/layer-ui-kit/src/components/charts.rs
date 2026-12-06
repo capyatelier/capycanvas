@@ -362,6 +362,9 @@ impl PaletteSwatchGeometry {
         self.built_offset -= offsets.iter().find(|o| o.scroll_id == self.scroll_id).map_or(0., |o| o.delta_y);
         self
     }
+    pub fn max_scroll(self) -> f32 {
+        (self.grid.height_for_rows(self.grid.rows_for_cells(self.swatch_count + 1)) as f32 - self.viewport.height).max(0.0)
+    }
     pub fn slot_at(self, pos: [f32; 2]) -> Option<usize> {
         if !self.viewport.contains(pos) { return None; }
         let point = [pos[0] - self.viewport.x, pos[1] - self.viewport.y + self.built_offset];
