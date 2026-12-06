@@ -1832,7 +1832,6 @@ struct ShellState {
     pointer_clock: WaylandEventClock,
     scroll_frame: ScrollFrame,
     touch_clock: WaylandEventClock,
-    touch_frame: Vec<TouchInput>,
     keyboard_clock: WaylandEventClock,
     qh: QueueHandle<ShellState>,
     wl_compositor: WlCompositor,
@@ -2065,10 +2064,10 @@ impl ShellState {
         true
     }
 
-    fn route_input(&mut self, input: RouterInput, conn: &Connection) {
+    fn with_router<R>(&mut self, conn: &Connection, route: impl FnOnce(&mut InputRouter, &mut dyn FnMut(RouterAction)) -> R) -> R {
         let mut dismiss = None;
         let sink = self.content_sink.as_ref();
-        self.router.handle(input, |action| {
+        let result = route(&mut self.router, &mut |action| {
             if let Some(surface) = dispatch_content_action(sink, action) {
                 dismiss = Some(surface);
             }
@@ -2076,6 +2075,15 @@ impl ShellState {
         if let Some(surface) = dismiss {
             self.close_popup_if_generation(surface.slot, Some(surface.generation), conn, false);
         }
+        result
+    }
+
+    fn route_input(&mut self, input: RouterInput, conn: &Connection) {
+        self.with_router(conn, |router, emit| router.handle(input, emit));
+    }
+
+    pub(crate) fn end_touch_frame(&mut self, conn: &Connection) {
+        self.route_input(RouterInput::TouchFrame, conn);
     }
 
     fn try_secondary_click(
@@ -2086,19 +2094,7 @@ impl ShellState {
         input_ns: u64,
         conn: &Connection,
     ) -> bool {
-        let mut dismiss = None;
-        let sink = self.content_sink.as_ref();
-        let handled = self
-            .router
-            .try_secondary_click(source, position_logical, modifiers, input_ns, |action| {
-                if let Some(surface) = dispatch_content_action(sink, action) {
-                    dismiss = Some(surface);
-                }
-            });
-        if let Some(surface) = dismiss {
-            self.close_popup_if_generation(surface.slot, Some(surface.generation), conn, false);
-        }
-        handled
+        self.with_router(conn, |router, emit| router.try_secondary_click(source, position_logical, modifiers, input_ns, emit))
     }
 
     fn update_layout(&self, configured: bool, advance: bool) {
@@ -2552,7 +2548,6 @@ fn run_shell(
         pointer_clock: Default::default(),
         scroll_frame: ScrollFrame::default(),
         touch_clock: Default::default(),
-        touch_frame: Vec::new(),
         keyboard_clock: Default::default(),
         content_sink: None,
         qh: qh.clone(),
@@ -3177,6 +3172,12 @@ impl Dispatch<WlSeat, ()> for ShellState {
         } = event
         {
             let now = monotonic_ns();
+            if !caps.contains(wl_seat::Capability::Touch) && let Some(touch) = state.touch.take() {
+                state.touch_clock = Default::default();
+                state.serials.clear_all_touches();
+                state.route_input(RouterInput::TouchCancelAll { scale: state.scale as f32, time: InputTimestamp::same(now) }, conn);
+                release_seat_device(touch, wl_touch::REQ_RELEASE_SINCE, WlTouch::release, conn);
+            }
             if !caps.contains(wl_seat::Capability::Pointer) && let Some(pointer) = state.pointer.take() {
                 state.pointer_clock = Default::default();
                 if let Some(pinch) = state.pinch.take() {
@@ -3193,13 +3194,6 @@ impl Dispatch<WlSeat, ()> for ShellState {
                 state.route_input(RouterInput::PointerCancel { scale: state.scale as f32, time: InputTimestamp::same(now) }, conn);
                 state.route_input(RouterInput::PointerLeave { time_ns: now }, conn);
                 release_seat_device(pointer, wl_pointer::REQ_RELEASE_SINCE, WlPointer::release, conn);
-            }
-            if !caps.contains(wl_seat::Capability::Touch) && let Some(touch) = state.touch.take() {
-                state.touch_clock = Default::default();
-                state.touch_frame.clear();
-                state.serials.clear_all_touches();
-                state.route_input(RouterInput::TouchCancelAll { scale: state.scale as f32, time: InputTimestamp::same(now) }, conn);
-                release_seat_device(touch, wl_touch::REQ_RELEASE_SINCE, WlTouch::release, conn);
             }
             if !caps.contains(wl_seat::Capability::Keyboard) && let Some(keyboard) = state.keyboard.take() {
                 state.keyboard_clock = Default::default();
@@ -3342,6 +3336,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 if state.router.pointer_surface().is_none() && pressed {
                     if button == 272 {
                         if let Some(edge) = state.resize_edge_at(state.router.pointer_logical()) {
+                            state.end_touch_frame(conn);
                             if state.popups.is_menu_open() {
                                 state.close_popup(PopupSlot::Menu, conn, true);
                             }
@@ -3349,7 +3344,8 @@ impl Dispatch<WlPointer, ()> for ShellState {
                                 return;
                             }
                         }
-                        if state.router.hits_ui(state.router.pointer_logical())
+                        if state.with_router(conn, |router, emit| router.begin_mouse_press(emit))
+                            && state.router.hits_ui(state.router.pointer_logical())
                             && state.router.popup_generation(PopupSlot::Menu).is_none()
                         {
                             let seat_id = state.seat_id();
@@ -3438,6 +3434,7 @@ impl Dispatch<WlTouch, ()> for ShellState {
                 let mut press_grant = None;
                 if popup_surface.is_none() {
                     if let Some(edge) = state.resize_edge_at(pos) {
+                        state.end_touch_frame(conn);
                         if state.popups.is_menu_open() {
                             state.close_popup(PopupSlot::Menu, conn, true);
                         }
@@ -3450,45 +3447,40 @@ impl Dispatch<WlTouch, ()> for ShellState {
                         press_grant = Some(state.serials.record_touch_down(seat_id, id, serial));
                     }
                 }
-                state.touch_frame.push(TouchInput {
+                state.route_input(RouterInput::TouchSample { scale, contact: TouchInput {
                     slot: id,
                     surface: popup_surface,
                     phase: PointerPhase::Down,
                     position_logical: Some(pos),
                     press_grant,
                     time: InputTimestamp::new(event_ns, now),
-                });
+                } }, conn);
             }
             wl_touch::Event::Motion { time, id, x, y } => {
                 let event_ns = state.touch_clock.timestamp_ns(time, now);
-                state.touch_frame.push(TouchInput {
+                state.route_input(RouterInput::TouchSample { scale, contact: TouchInput {
                     slot: id,
                     surface: None,
                     phase: PointerPhase::Move,
                     position_logical: Some([x as f32, y as f32]),
                     press_grant: None,
                     time: InputTimestamp::new(event_ns, now),
-                });
+                } }, conn);
             }
             wl_touch::Event::Up { time, id, .. } => {
                 state.serials.clear_touch_down(id);
                 let event_ns = state.touch_clock.timestamp_ns(time, now);
-                state.touch_frame.push(TouchInput {
+                state.route_input(RouterInput::TouchSample { scale, contact: TouchInput {
                     slot: id,
                     surface: None,
                     phase: PointerPhase::Up,
                     position_logical: None,
                     press_grant: None,
                     time: InputTimestamp::new(event_ns, now),
-                });
+                } }, conn);
             }
-            wl_touch::Event::Frame => {
-                if let Some(frame) = RouterInput::touch_frame(scale, std::mem::take(&mut state.touch_frame)) {
-                    state.route_input(frame, conn);
-                }
-            }
+            wl_touch::Event::Frame => state.route_input(RouterInput::TouchFrame, conn),
             wl_touch::Event::Cancel => {
-                state.touch_frame.clear();
                 state.serials.clear_all_touches();
                 state.route_input(
                     RouterInput::TouchCancelAll { scale, time: InputTimestamp::same(now) },
@@ -3944,6 +3936,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                             (pressed && (btn == 332 || btn == 273)).then_some(serial)
                         });
                     if let Some(batch) = committed.batch {
+                        state.end_touch_frame(conn);
                         let phase = batch.last().phase;
                         let popup_surface = committed.surface.popup();
                         if phase == PenPhase::Down

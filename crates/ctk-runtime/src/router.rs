@@ -183,6 +183,11 @@ pub enum RouterInput {
         scale: f32,
         contacts: Vec<TouchInput>,
     },
+    TouchSample {
+        scale: f32,
+        contact: TouchInput,
+    },
+    TouchFrame,
     TouchCancelAll {
         scale: f32,
         time: InputTimestamp,
@@ -276,6 +281,8 @@ pub struct InputRouter {
     content_hover: Option<PointerSource>,
     touch_contacts: HashMap<i32, (u64, [f32; 2], CaptureTarget)>,
     next_touch_id: u64,
+    pending_touch: Vec<TouchInput>,
+    pending_touch_scale: f32,
     content_touch_candidate: Option<(u64, u64)>,
     pen_captures: HashMap<u64, ([f32; 2], CaptureTarget)>,
     pen_over_chrome: bool,
@@ -303,6 +310,8 @@ impl InputRouter {
             content_hover: None,
             touch_contacts: HashMap::new(),
             next_touch_id: 1,
+            pending_touch: Vec::new(),
+            pending_touch_scale: 1.0,
             content_touch_candidate: None,
             pen_captures: HashMap::new(),
             pen_over_chrome: false,
@@ -334,6 +343,14 @@ impl InputRouter {
 
     pub fn has_pointer_capture(&self) -> bool {
         self.pointer_capture.is_some()
+    }
+
+    pub fn begin_mouse_press(&mut self, mut emit: impl FnMut(RouterAction)) -> bool {
+        let accepted = self.pointer_capture.is_none();
+        if accepted {
+            self.flush_touch(&mut emit);
+        }
+        accepted
     }
 
     pub fn pointer_captured_by_ui(&self) -> bool {
@@ -408,6 +425,7 @@ impl InputRouter {
         if matches!(source, PointerSource::Mouse { .. }) && self.pointer_capture.is_some() {
             return false;
         }
+        self.flush_touch(&mut emit);
         let pos = position_logical.unwrap_or(self.pointer_logical);
         self.dismiss_nonmodal_outside(pos, input_ns);
         let Some(presentation) = self.hit_ui_scene(pos) else {
@@ -482,9 +500,6 @@ impl InputRouter {
             PopupSlot::Tooltip => self.tooltip_generation = generation,
         }
         let retired = |surface: PopupSurface| surface.slot == slot && Some(surface.generation) != generation;
-        if self.pointer_surface.is_some_and(retired) {
-            self.pointer_surface = None;
-        }
         if let Some((CaptureTarget::Popup(surface), _)) = self.pointer_capture && retired(surface) {
             self.pointer_capture = None;
         }
@@ -690,6 +705,27 @@ impl InputRouter {
 
     pub fn handle(&mut self, input: RouterInput, mut emit: impl FnMut(RouterAction)) {
         match input {
+            RouterInput::TouchSample { scale, contact } => {
+                self.pending_touch_scale = scale;
+                self.pending_touch.push(contact);
+            }
+            RouterInput::TouchFrame => self.flush_touch(&mut emit),
+            RouterInput::TouchCancelAll { .. } => {
+                self.pending_touch.clear();
+                self.dispatch(input, &mut emit);
+            }
+            input => self.dispatch(input, &mut emit),
+        }
+    }
+
+    fn flush_touch(&mut self, emit: &mut dyn FnMut(RouterAction)) {
+        if let Some(frame) = RouterInput::touch_frame(self.pending_touch_scale, std::mem::take(&mut self.pending_touch)) {
+            self.dispatch(frame, emit);
+        }
+    }
+
+    fn dispatch(&mut self, input: RouterInput, mut emit: impl FnMut(RouterAction)) {
+        match input {
             RouterInput::Contact(contact) => self.route_contact(contact, &mut emit),
             RouterInput::ContactLeave { contact, time_ns } => self.pen_leave(contact, time_ns, &mut emit),
             RouterInput::PointerEnter {
@@ -700,6 +736,7 @@ impl InputRouter {
                 self.pointer_logical = position_logical;
                 if let Some(ps) = surface {
                     if self.matches_popup(ps) {
+                        self.flush_touch(&mut emit);
                         self.withdraw_content_hover(&mut emit);
                         self.shared.shell.clear_hover_source(MOUSE_HOVER);
                         self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
@@ -724,6 +761,7 @@ impl InputRouter {
                 self.pointer_logical = position_logical;
                 if let Some((CaptureTarget::Popup(ps), _)) = self.pointer_capture {
                     if self.pointer_surface == Some(ps) && self.matches_popup(ps) {
+                        self.flush_touch(&mut emit);
                         self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
                             slot: ps.slot,
                             generation: ps.generation,
@@ -737,6 +775,7 @@ impl InputRouter {
                 }
                 if let Some(ps) = self.pointer_surface {
                     if self.matches_popup(ps) {
+                        self.flush_touch(&mut emit);
                         self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
                             slot: ps.slot,
                             generation: ps.generation,
@@ -745,6 +784,7 @@ impl InputRouter {
                     }
                     return;
                 }
+                self.flush_touch(&mut emit);
                 *self.shared.telemetry.observed_pointer.lock().unwrap() = Some(position_logical);
                 if self.pointer_capture.is_none() || matches!(self.pointer_capture, Some((CaptureTarget::Ui, _))) {
                     self.remember_hover(position_logical, PointerSource::Mouse { button: MouseButton::Primary }, modifiers);
@@ -836,11 +876,11 @@ impl InputRouter {
                 press_grant,
                 time,
             } => {
-                if pressed { self.content_touch_candidate = None; }
                 if let Some((active_target, active_button)) = self.pointer_capture {
                     if pressed || button != active_button {
                         return;
                     }
+                    self.flush_touch(&mut emit);
                     self.pointer_capture = None;
                     let pos = self.pointer_logical;
                     if matches!(active_target, CaptureTarget::Ui | CaptureTarget::Content) && self.pointer_surface.is_none() {
@@ -864,6 +904,8 @@ impl InputRouter {
                 if !pressed {
                     return;
                 }
+                self.flush_touch(&mut emit);
+                self.content_touch_candidate = None;
                 self.shared.shell.remember_hover(None);
                 if let Some(ps) = self.pointer_surface {
                     if button == MouseButton::Primary && self.matches_popup(ps) {
@@ -930,6 +972,7 @@ impl InputRouter {
                 position_logical,
             } => {
                 if self.matches_popup(PopupSurface { slot, generation }) {
+                    self.flush_touch(&mut emit);
                     self.withdraw_content_hover(&mut emit);
                     self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
                         slot,
@@ -946,6 +989,7 @@ impl InputRouter {
                 time_ns,
             } => {
                 if self.matches_popup(PopupSurface { slot, generation }) {
+                    self.flush_touch(&mut emit);
                     self.withdraw_content_hover(&mut emit);
                     self.note_ui_input(time_ns);
                     self.ui_tx.send(ShellUiMsg::PopupPointerClick {
@@ -967,6 +1011,7 @@ impl InputRouter {
                 let delta_logical = motion.ui_delta_logical(None);
                 if let Some(surface) = surface {
                     if self.matches_popup(surface) && surface.slot == PopupSlot::Menu && delta_logical[1].is_finite() && delta_logical[1] != 0.0 {
+                        self.flush_touch(&mut emit);
                         self.note_ui_input(time_ns);
                         self.ui_tx.send(ShellUiMsg::PopupGesture { surface,
                             gesture: PopupGesture::Scroll { pos, delta_y: delta_logical[1] }, input_ns: time_ns });
@@ -976,6 +1021,7 @@ impl InputRouter {
                 if self.menu_generation.is_some() {
                     return;
                 }
+                self.flush_touch(&mut emit);
                 let to_content = !self.pointer_captured_by_ui();
                 let content = ContentScroll {
                     position_physical: Point::<WindowLogical>::from_array(pos).to_physical(OutputScale::new(scale)).to_array(),
@@ -1022,6 +1068,7 @@ impl InputRouter {
                 });
             }
             RouterInput::Touch { scale, contacts } => {
+                self.flush_touch(&mut emit);
                 let mut content = Vec::new();
                 for contact in contacts {
                     self.route_touch(contact, scale, &mut content, &mut emit);
@@ -1030,6 +1077,7 @@ impl InputRouter {
                     emit(RouterAction::ContentTouch(content));
                 }
             }
+            RouterInput::TouchSample { .. } | RouterInput::TouchFrame => {}
             RouterInput::TouchCancelAll { scale, time } => {
                 let mut content = Vec::new();
                 let drained: Vec<_> = self.touch_contacts.drain().collect();
@@ -1050,12 +1098,14 @@ impl InputRouter {
                 rotation_radians,
             } => {
                 if phase == GesturePhase::Begin {
+                    self.flush_touch(&mut emit);
                     self.pinch_over_ui = self.hits_ui(origin_logical.unwrap_or(self.pointer_logical));
                 }
                 if self.pinch_over_ui {
                     self.pinch_over_ui = phase != GesturePhase::End;
                     return;
                 }
+                self.flush_touch(&mut emit);
                 let orig = match phase {
                     GesturePhase::End => origin_logical.unwrap_or([0.0, 0.0]),
                     GesturePhase::Begin | GesturePhase::Update => {
@@ -1081,6 +1131,9 @@ impl InputRouter {
                 });
             }
             RouterInput::Key { key, time_ns } => {
+                if matches!(key, ctk::KeyEvent::Press { .. } | ctk::KeyEvent::End(ctk::KeyEnd::Released(_))) {
+                    self.flush_touch(&mut emit);
+                }
                 self.note_ui_input(time_ns);
                 self.ui_tx.send(ShellUiMsg::Key {
                     key,
@@ -1088,6 +1141,7 @@ impl InputRouter {
                 });
             }
             RouterInput::Ime { ime, time_ns } => {
+                self.flush_touch(&mut emit);
                 self.note_ui_input(time_ns);
                 self.ui_tx.send(ShellUiMsg::Ime {
                     ime,
@@ -1095,6 +1149,9 @@ impl InputRouter {
                 });
             }
             RouterInput::Drop(input) => {
+                if input.phase != DropPhase::Leave {
+                    self.flush_touch(&mut emit);
+                }
                 let presentation = (input.phase != DropPhase::Leave && input.surface.is_none())
                     .then(|| self.hit_ui_scene(input.position_logical)).flatten();
                 self.ui_tx.send(ShellUiMsg::Drop { input, presentation });
@@ -1114,6 +1171,7 @@ impl InputRouter {
         let (first, last) = (*batch.first(), *batch.last());
         let deliver = match batch.kind {
             BatchKind::Real => {
+                self.flush_touch(&mut *emit);
                 let mut deliver = true;
                 if first.phase == PenPhase::Down {
                     deliver = self.route_pen(tool_id, surface, PenPhase::Down, logical(&first), modifiers, press_grant, first.time_ns, &mut *emit);
@@ -1124,7 +1182,11 @@ impl InputRouter {
                 }
                 deliver
             }
-            BatchKind::Predicted | BatchKind::Correction => surface.is_none() && !self.pen_captures.contains_key(&tool_id),
+            BatchKind::Predicted | BatchKind::Correction => {
+                let deliver = surface.is_none() && !self.pen_captures.contains_key(&tool_id);
+                if deliver { self.flush_touch(&mut *emit); }
+                deliver
+            }
         };
         if !deliver {
             if batch.kind == BatchKind::Real && surface.is_none() && self.shared.ui.presented_hits.load().regions.pen_surface_at(logical(&last)) {
@@ -1714,6 +1776,91 @@ mod tests {
         assert!(f.send(popup_move(8)).is_empty());
         assert_eq!(f.send(popup_move(9)), [RouterAction::ContentPointerHover(None)]);
         assert!(f.send(popup_move(9)).is_empty());
+    }
+
+    #[test]
+    fn a_buffered_touch_frame_routes_before_a_later_input_from_another_source() {
+        let mut f = RouterFixture::new();
+        let (canvas, modifiers) = ([500.0, 500.0], KeyModifiers::default());
+        f.send(RouterInput::PointerMove { position_logical: canvas, scale: 1.0, modifiers, time: InputTimestamp::same(5) });
+        f.router.set_popup_generation(PopupSlot::Menu, Some(9));
+        let down = TouchInput { slot: 1, surface: None, phase: PointerPhase::Down, position_logical: Some(canvas), press_grant: None, time: InputTimestamp::same(10) };
+        assert!(f.send(RouterInput::TouchSample { scale: 1.0, contact: down }).is_empty(), "a touch sample waits for its frame");
+        let press = f.send(RouterInput::PointerButton {
+            button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(20),
+        });
+        let order: Vec<_> = press.iter().filter_map(|action| match action {
+            RouterAction::DismissPopup { .. } => Some("dismiss"),
+            RouterAction::ContentTouch(_) => Some("touch"),
+            RouterAction::ContentPointer { phase: PointerPhase::Down, .. } => Some("mouse"),
+            _ => None,
+        }).collect();
+        assert_eq!(order, ["dismiss", "mouse"], "the earlier touch dismisses the menu and the later mouse press reaches the canvas");
+        assert!(f.send(RouterInput::TouchFrame).is_empty(), "the frame was already delivered");
+    }
+
+    #[test]
+    fn a_buffered_touch_frame_ends_before_the_router_hit_tests_or_acts_on_a_later_input() {
+        use crate::services::{DataKinds, DropFeedback};
+        let modifiers = KeyModifiers::default();
+        let time = InputTimestamp::same(30);
+        let key = |key| RouterInput::Key { key, time_ns: 30 };
+        let press = ctk::KeyEvent::Press { key: ctk::KeyPress { keysym: 0x61, utf8: "a".into(), modifiers }, phase: ctk::KeyPhase::Down(None) };
+        let drop = |phase| RouterInput::Drop(DropInput {
+            phase, surface: None, position_logical: [500.0, 500.0], kinds: DataKinds::FILES, payload: None, feedback: DropFeedback::default(), time_ns: 30,
+        });
+        let pen = |phase| RouterInput::Contact(ContactInput {
+            surface: None, batch: test_batch(9, BatchKind::Real, &[test_sample(phase, [500.0, 500.0], 30)]), scale: 1.0, modifiers, press_grant: None,
+        });
+        let other_touch = TouchInput { slot: 2, surface: None, phase: PointerPhase::Down, position_logical: Some([600.0, 500.0]), press_grant: None, time };
+        let menu = PopupSurface { slot: PopupSlot::Menu, generation: 9 };
+        let cases: Vec<(&str, bool, RouterInput, bool)> = vec![
+            ("pen contact", false, pen(PenPhase::Down), true),
+            ("pen leave", false, RouterInput::ContactLeave { contact: 9, time_ns: 30 }, false),
+            ("pointer enter", false, RouterInput::PointerEnter { surface: None, position_logical: [500.0, 500.0] }, false),
+            ("pointer enter on a live menu", true, RouterInput::PointerEnter { surface: Some(menu), position_logical: [5.0, 5.0] }, true),
+            ("pointer motion", false, RouterInput::PointerMove { position_logical: [500.0, 500.0], scale: 1.0, modifiers, time }, true),
+            ("pointer leave", false, RouterInput::PointerLeave { time_ns: 30 }, false),
+            ("pointer cancel", false, RouterInput::PointerCancel { scale: 1.0, time }, false),
+            ("pointer button", false, RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers, press_grant: None, time }, true),
+            ("motion on a closed menu", false, RouterInput::PopupPointerMotion { slot: PopupSlot::Menu, generation: 9, position_logical: [5.0, 5.0] }, false),
+            ("motion on a live menu", true, RouterInput::PopupPointerMotion { slot: PopupSlot::Menu, generation: 9, position_logical: [5.0, 5.0] }, true),
+            ("click on a live menu", true, RouterInput::PopupPointerClick {
+                slot: PopupSlot::Menu, generation: 9, source: PointerSource::Mouse { button: MouseButton::Primary }, position_logical: [5.0, 5.0], time_ns: 30,
+            }, true),
+            ("scroll", false, RouterInput::Scroll {
+                surface: None, position_logical: Some([500.0, 500.0]), scale: 1.0, motion: ScrollMotion::pixels(ScrollSource::Wheel, [0.0, 10.0]), modifiers, time_ns: 30,
+            }, true),
+            ("unbuffered touch", false, RouterInput::Touch { scale: 1.0, contacts: vec![other_touch] }, true),
+            ("touch frame", false, RouterInput::TouchFrame, true),
+            ("pinch", false, RouterInput::Pinch {
+                phase: GesturePhase::Begin, origin_logical: Some([500.0, 500.0]), delta_logical: [0.0; 2], scale_factor: 1.0, gesture_scale: Some(1.0), rotation_radians: 0.0,
+            }, true),
+            ("key press", false, key(press), true),
+            ("key release", false, key(ctk::KeyEvent::End(ctk::KeyEnd::Released(0x61))), true),
+            ("keyboard leave", false, key(ctk::KeyEvent::End(ctk::KeyEnd::Cancel)), false),
+            ("modifiers", false, key(ctk::KeyEvent::Modifiers(KeyModifiers { shift: true, ..modifiers })), false),
+            ("text input", false, RouterInput::Ime { ime: ImeEvent { commit: Some("a".into()), ..ImeEvent::default() }, time_ns: 30 }, true),
+            ("drag enter", false, drop(DropPhase::Enter), true),
+            ("drag motion", false, drop(DropPhase::Move), true),
+            ("drop", false, drop(DropPhase::Drop), true),
+            ("drag leave", false, drop(DropPhase::Leave), false),
+        ];
+        for (name, live_menu, input, ends) in cases {
+            let mut f = RouterFixture::new();
+            if live_menu { f.router.set_popup_generation(PopupSlot::Menu, Some(9)); }
+            let down = TouchInput { slot: 1, surface: None, phase: PointerPhase::Down, position_logical: Some([400.0, 500.0]), press_grant: None, time: InputTimestamp::same(10) };
+            f.send(RouterInput::TouchSample { scale: 1.0, contact: down });
+            f.send(input);
+            assert_eq!(f.send(RouterInput::TouchFrame).is_empty(), ends, "{name} {} the held touch frame", if ends { "ends" } else { "keeps" });
+        }
+        let mut f = RouterFixture::new();
+        let down = TouchInput { slot: 1, surface: None, phase: PointerPhase::Down, position_logical: Some([400.0, 500.0]), press_grant: None, time: InputTimestamp::same(10) };
+        f.send(RouterInput::TouchSample { scale: 1.0, contact: down });
+        let cancelled = f.send(RouterInput::TouchCancelAll { scale: 1.0, time });
+        assert!(!cancelled.iter().any(|action| matches!(action, RouterAction::ContentTouch(contacts) if contacts.iter().any(|c| c.phase == PointerPhase::Down))),
+            "touch cancellation never delivers the held down");
+        assert!(f.send(RouterInput::TouchFrame).is_empty(), "touch cancellation drops the held samples");
     }
 
     #[test]
