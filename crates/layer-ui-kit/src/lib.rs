@@ -388,6 +388,15 @@ mod tests {
     }
 
     #[test]
+    fn canvas_panel_sheets_are_alerts_without_a_scrim() {
+        let theme = CapyTheme::light_default();
+        let [alert, sheet] = [CapyDialog::Alert, CapyDialog::Sheet].map(|class| theme.dialog_style(class, SurfaceTone::Opaque, Interaction::NONE));
+        assert_eq!((sheet.radius, sheet.response_height, sheet.heading, sheet.body, sheet.heading_color, sheet.body_color),
+            (alert.radius, alert.response_height, alert.heading, alert.body, alert.heading_color, alert.body_color));
+        assert_eq!(sheet.scrim, ctk_scene::Color::TRANSPARENT);
+    }
+
+    #[test]
     fn dialog_entries_are_borderless_pills_in_the_button_fills() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let entry = |class| theme.text_input_style(class, ctk::TextFieldKind::Text, SurfaceTone::Opaque, Interaction::NONE);

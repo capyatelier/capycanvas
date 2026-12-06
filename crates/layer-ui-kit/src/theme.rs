@@ -1561,8 +1561,9 @@ impl DialogCatalog for CapyTheme {
         let shade = |alpha: f32| Color::rgba(0.0, 0.0, 6.0 / 255.0, alpha);
         s.surface_fill = self.palette.settings;
         s.surface_border = self.high_contrast_border();
-        s.radius = if class == CapyDialog::Alert { ALERT_RADIUS } else { self.metrics.form.dialog_radius };
-        if class == CapyDialog::Alert {
+        let alert = matches!(class, CapyDialog::Alert | CapyDialog::Sheet);
+        s.radius = if alert { ALERT_RADIUS } else { self.metrics.form.dialog_radius };
+        if alert {
             s.response_height = self.metrics.form.response_height;
             let t = &self.metrics.typography;
             s.heading = t.header;
