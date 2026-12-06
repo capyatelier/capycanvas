@@ -456,6 +456,15 @@ class A11yAndMetricTests(unittest.TestCase):
         self.assertTrue(parity_a11y.select_node(nodes, "drawer-setting-on@1323.5,681")["found"])
         self.assertFalse(parity_a11y.select_node(nodes, "drawer-setting-off@nan,636")["found"])
 
+    def test_menuitem_query_finds_a_named_menu_item(self):
+        visible = ["showing", "visible"]
+        nodes = [
+            dict(role="push button", name="New or import palette", path=[0, 1], window_bounds=[900, 400, 28, 28], states=visible),
+            dict(role="menu item", name="New Palette…", path=[0, 2, 0], window_bounds=[880, 430, 160, 30], states=visible),
+        ]
+        self.assertEqual(parity_a11y.select_node(nodes, "menuitem:New Palette…")["bounds"], [880, 430, 160, 30])
+        self.assertFalse(parity_a11y.select_node(nodes, "menuitem:New or import palette")["found"])
+
     def test_row_query_finds_page_rows_inside_the_dialog_only(self):
         visible = ["showing", "visible"]
         nodes = [

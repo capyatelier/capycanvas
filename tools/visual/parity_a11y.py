@@ -251,6 +251,10 @@ def select_node(nodes, query_kind):
             if node is not None:
                 break
         return _node_result(node) if node else {"found": False}
+    if query_kind.startswith("menuitem:"):
+        name = query_kind.split(":", 1)[1]
+        node = next((n for n in visible if normalize_role(n.get("role")) == "menuitem" and _named(n, name)), None)
+        return _node_result(node) if node else {"found": False}
     if query_kind.startswith("author-id:"):
         author_id = query_kind.split(":", 1)[1]
         matches = [node for node in visible if node.get("id") == author_id]
