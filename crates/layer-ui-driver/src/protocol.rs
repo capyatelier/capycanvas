@@ -123,7 +123,7 @@ pub fn wait_owner_idle(app: &GpuApp, timeout: Duration, settled: impl Fn(&OwnerQ
         if let Some(error) = &query.host_error {
             return Err(error.clone());
         }
-        if query.frames_idle && !query.pending_document_edits && !query.workspace_busy && settled(&query) {
+        if query.frames_idle && !query.pending_document_edits && !query.workspace_busy && !query.navigator_resize_pending && settled(&query) {
             return Ok(query);
         }
         if Instant::now() >= deadline {

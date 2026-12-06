@@ -188,6 +188,7 @@ pub struct OwnerQuery {
     pub frames_drawn: bool,
     pub region_cache_prepared: bool,
     pub compiling_shaders: bool,
+    pub navigator_resize_pending: bool,
     pub pending_document_edits: bool,
     pub document_revision: u64,
     pub camera_revision: u64,

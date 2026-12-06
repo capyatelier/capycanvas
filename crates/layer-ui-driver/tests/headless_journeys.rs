@@ -686,8 +686,8 @@ fn released_column_edge_reaches_quiet() {
         let q = app.query_owner().unwrap();
         let gate = &app.shared.canvas_geometry;
         let epoch = gate.requested();
-        q.frames_idle && !q.pending_document_edits && !q.workspace_images_pending &&
-            !q.workspace_busy && gate.can_commit(epoch) && !gate.requires_commit(epoch) && app.ui_settled()
+        q.frames_idle && !q.pending_document_edits && !q.workspace_images_pending && !q.workspace_busy
+            && !q.navigator_resize_pending && gate.can_commit(epoch) && !gate.requires_commit(epoch) && app.ui_settled()
     };
     let timeout = Duration::from_secs(15);
     assert!(wait_until(timeout, || { headless.tick_vblank(); settled() }));

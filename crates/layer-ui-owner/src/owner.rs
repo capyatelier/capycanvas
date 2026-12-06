@@ -2636,6 +2636,7 @@ impl OwnerRuntime {
             frames_drawn: engine.backend().frames_drawn(),
             region_cache_prepared: engine.backend().region_cache_prepared(),
             compiling_shaders: engine.backend().compiling_shaders(),
+            navigator_resize_pending: self.navigator.deadline().is_some(),
             pending_document_edits: engine.has_pending_input() || engine.has_pending_document_edits(),
             document_revision: state.document_file.revision,
             camera_revision: state.camera.revision,

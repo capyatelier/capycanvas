@@ -886,7 +886,6 @@ struct CompositorLoop<App: CtkApp> {
     outgoing_scene: Option<SceneTransaction>,
     latest_frame: Option<Arc<crate::state::Frame>>,
     backdrop_source: Option<Arc<dyn BackdropSource>>,
-    host_textures: Option<Arc<dyn crate::platform::HostTextureSource>>,
     host_texture_revisions: HashMap<u64, (u64, wgpu::Texture)>,
     motion: CompositorMotionState,
     scroll_order: ScrollInputOrder,
@@ -1025,7 +1024,6 @@ impl<App: CtkApp> CompositorLoop<App> {
             outgoing_scene: None,
             latest_frame: None,
             backdrop_source: None,
-            host_textures: None,
             host_texture_revisions: HashMap::new(),
             motion: CompositorMotionState::new(),
             scroll_order: ScrollInputOrder::default(),
@@ -1065,15 +1063,18 @@ impl<App: CtkApp> CompositorLoop<App> {
     }
 
     fn sync_host_textures(&mut self) {
-        let Some(source) = &self.host_textures else { return };
-        let mut changed = Vec::new();
+        let Some(source) = self.shared.telemetry.host_textures.lock().unwrap().clone() else { return };
+        let (mut changed, mut synced) = (Vec::new(), Vec::new());
         for texture in source.latest() {
+            synced.push((texture.id, texture.revision));
             let current = (texture.revision, texture.texture.clone());
             if self.host_texture_revisions.insert(texture.id, current.clone()) == Some(current) { continue; }
             let view = texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
             self.driver.renderer.register_texture(&self.device, texture.id, &view);
             changed.push(texture.id);
         }
+        if !changed.is_empty() { self.shared.telemetry.settled_scene_seq.store(0, Ordering::Release); }
+        self.shared.telemetry.synced_host_textures.lock().unwrap().extend(synced);
         let Some(scene) = self.latest_frame.as_ref().map(|frame| &frame.scene).filter(|_| !changed.is_empty()) else { return };
         let window = ctk_scene::Rect::new(0.0, 0.0, scene.display_list.viewport.width, scene.display_list.viewport.height);
         let damage = scene.display_list.commands.iter()
@@ -1187,7 +1188,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                 self.backdrop_source = Some(source);
             }
             CompMsg::SetHostTextures(source) => {
-                self.host_textures = Some(source);
+                *self.shared.telemetry.host_textures.lock().unwrap() = Some(source);
                 self.sync_host_textures();
             }
             CompMsg::HostTexturesChanged => self.sync_host_textures(),
