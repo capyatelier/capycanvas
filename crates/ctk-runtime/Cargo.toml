@@ -16,3 +16,6 @@ wgpu.workspace = true
 arc-swap = "1.9"
 serde = { version = "1", features = ["derive"] }
 accesskit = "0.25"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"

@@ -1,5 +1,6 @@
 use crate::a11y::AccessibilityBridge;
-use crate::clock::{EventFdLoopWaker, LinuxClock, monotonic_ns, thread_cpu_ms, WaylandEventClock};
+use crate::clock::WaylandEventClock;
+use ctk_runtime::linux::{EventFdLoopWaker, MonotonicClock, monotonic_ns, thread_cpu_ms};
 use crate::tablet::{TabletRegistry, TabletSurface};
 use calloop::channel::Event as ChannelEvent;
 use calloop::{EventLoop, LoopHandle, LoopSignal};
@@ -1670,7 +1671,7 @@ pub struct WaylandRuntimePlatform;
 
 impl RuntimePlatform<WaylandEmbeddedSurface> for WaylandRuntimePlatform {
     fn clock(&self) -> Arc<dyn RuntimeClock> {
-        Arc::new(LinuxClock)
+        Arc::new(MonotonicClock)
     }
 
     fn thread_cpu_ms(&self) -> f64 {

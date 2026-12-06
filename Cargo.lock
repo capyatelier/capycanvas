@@ -829,6 +829,7 @@ dependencies = [
  "ctk",
  "ctk-render",
  "ctk-scene",
+ "libc",
  "serde",
  "wgpu",
 ]
