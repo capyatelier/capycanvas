@@ -430,10 +430,11 @@ pub(super) struct DocumentFiles {
     pending_export: Option<(u64, u64, ExportRepeat)>,
     export_dialog: Option<(u32, ExportDialogState)>,
     properties: Option<(u32, crate::InspectedDocumentInfo)>,
+    import_prompt: Option<crate::import_prompt::ImportPrompt>,
 }
 impl DocumentFiles {
     pub(super) fn session_state(&self,file:&DocumentFileState,camera:super::session_recovery::SessionCamera)->super::session_recovery::SessionDocumentState {
-        let Self {startup:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
+        let Self {startup:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
         let DocumentFileState {epoch:_,revision:_,location,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
         super::session_recovery::SessionDocumentState {camera,location:location.clone(),unsaved_name:unsaved_name.clone(),saved_checkpoint:*saved_checkpoint,
             unpublished:*unpublished,recovered:*recovered,destination:destination.clone(),last_export:last_export.as_ref().map(super::session_recovery::detach_export),
@@ -827,6 +828,28 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.properties = Some((id, info));
         Ok(UiChange { revision: self.state.revision, regions: regions::HOST, ..Default::default() })
     }
+    pub fn prompt_interpretation(&mut self, id: u32, source: &layer_core::color::source::SourceImage) -> Result<UiChange, String> {
+        self.document_request(id)?;
+        self.files.import_prompt = Some(crate::import_prompt::ImportPrompt::interpret(id, source, self.localization()));
+        Ok(UiChange { revision: self.state.revision, regions: regions::HOST, ..Default::default() })
+    }
+    pub fn prompt_package(&mut self, id: u32, view: crate::PackageView) -> Result<UiChange, String> {
+        self.document_request(id)?;
+        self.files.import_prompt = Some(crate::import_prompt::ImportPrompt::Package { request: id, view, decision: None });
+        Ok(UiChange { revision: self.state.revision, regions: regions::HOST, ..Default::default() })
+    }
+    pub fn import_prompt(&self) -> Option<crate::ImportPromptView> {
+        self.files.import_prompt.as_ref().filter(|prompt| !prompt.decided()).map(|prompt| prompt.view(self.localization()))
+    }
+    pub fn take_import_decision(&mut self, id: u32) -> Option<crate::ImportDecision> {
+        let decision = self.files.import_prompt.as_mut().filter(|prompt| prompt.request() == id)?.take_decision()?;
+        self.files.import_prompt = None;
+        Some(decision)
+    }
+    pub(super) fn import_prompt_action(&mut self, id: u32, action: crate::ImportPromptAction) -> Result<u32, String> {
+        self.files.import_prompt.as_mut().filter(|prompt| prompt.request() == id).ok_or("No import choice is open")?.act(action)?;
+        Ok(regions::HOST)
+    }
     pub fn document_properties(&self) -> Option<crate::DocumentPropertiesPublished> {
         let (id, info) = self.files.properties.as_ref()?;
         Some(crate::DocumentPropertiesPublished { id: *id, view: crate::document_properties(info, self.localization()) })
@@ -939,6 +962,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let captured = self.files.captured_rasters.take();
         self.files.export_dialog=None;
         self.files.properties = None;
+        self.files.import_prompt = None;
         self.files.pending_copy = None;
         self.state.requests.retain(|r| r.id != id);
         let success = result == Ok(true);

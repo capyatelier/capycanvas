@@ -120,6 +120,7 @@ pub enum FormBlock<'a, I> {
     Swatches { id: I, chips: Vec<FormChip<'a>>, add: Option<&'a str> },
     Picker { id: I, stage: ColorStage<'a> },
     Curve { id: I, curve: CurveEditor<'a>, square: bool, readouts: Option<[FormField<'a, I>; 2]>, reset: &'a str },
+    Image { texture: Option<u64>, aspect: f32 },
 }
 
 pub struct Form<'a, I> { pub blocks: Vec<FormBlock<'a, I>> }
@@ -248,6 +249,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormBlock::Picker { stage, .. } => ColorPanelStage::bare_height(width, stage.hdr_range.is_some()) + m.gap,
             FormBlock::Curve { curve, square, readouts, .. } => curve.height(width, *square) + m.gap + m.control + m.gap
                 + if readouts.is_some() { m.control + m.gap } else { 0.0 },
+            FormBlock::Image { .. } => layer_ui::comparison_layout(width).height * 2.0 + m.gap,
         }
     }
 
@@ -375,12 +377,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let label = Rect::new(cell.x, cell.y, cell.width, m.label.line_height);
                         ctx.declare(label).text(labels[index], m.detail, m.muted, TextAlign::Center).max_lines(Some(1)).finish();
                         let stage = Rect::new(cell.x, label.max_y(), cell.width, cell.height - label.height);
-                        ctx.declare(stage).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.palette.paper_tile_fill).finish();
-                        let fit = (stage.width / aspect.max(0.01)).min(stage.height);
-                        let image = Rect::new(stage.x + (stage.width - fit * aspect) * 0.5, stage.y + (stage.height - fit) * 0.5, fit * aspect, fit);
-                        if let Some(textures) = textures {
-                            ctx.declare(image).image(textures[index], [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
-                        }
+                        paint_stage(ctx, theme, stage, textures.map(|textures| textures[index]), *aspect);
                     }
                 }
                 FormBlock::Swatches { id, chips, add } => {
@@ -436,6 +433,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Surface }, surface, true, MountedFocus::Button,
                         |r| labeled_node(Role::ColorWell, "", stage.label, Some(r)));
                 }
+                FormBlock::Image { texture, aspect } => paint_stage(ctx, theme, Rect::new(area.x, area.y, area.width, area.height - m.gap), *texture, *aspect),
             }
         }
     }
@@ -602,6 +600,15 @@ fn paint_field<O: Copy + Eq + Hash, I>(
     TextFieldView { class: CapyClass, field, rect: input, state, placeholder: Some(placeholder), invalid: false }.paint(ctx, theme);
     if ctx.declares_a11y() {
         ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, input, binding.clip, || field.accessibility("", entry.name, input, false));
+    }
+}
+
+fn paint_stage<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, stage: Rect, texture: Option<u64>, aspect: f32) {
+    ctx.declare(stage).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.palette.paper_tile_fill).finish();
+    let fit = (stage.width / aspect.max(0.01)).min(stage.height);
+    let image = Rect::new(stage.x + (stage.width - fit * aspect) * 0.5, stage.y + (stage.height - fit) * 0.5, fit * aspect, fit);
+    if let Some(texture) = texture {
+        ctx.declare(image).image(texture, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
     }
 }
 

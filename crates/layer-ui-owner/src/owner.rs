@@ -3244,7 +3244,27 @@ impl OwnerLoopState {
             OwnerMsg::OpenedPath(opened) => {
                 let admitted = opened.admitted(self.rt.drawing_tabs.selected(), &self.rt.session);
                 let OpenedPath { result, origin } = *opened;
-                let result = result.and_then(|(project, location, fingerprint)| {
+                let cancelled = self.rt.requests.cancelled(&origin);
+                let result = match result {
+                    Ok(requests::Opened::Drawing(drawing)) => Ok(Some(drawing)),
+                    Ok(prompt) if !cancelled => {
+                        match self.rt.requests.prompt(&mut self.rt.drawing_tabs, &mut self.rt.session, origin, prompt) {
+                            Ok(Some(change)) => {
+                                self.rt.action_seq += 1;
+                                self.rt.publish_snapshot(change, SnapshotSource::Action);
+                            }
+                            Ok(None) => self.rt.publish_progress(),
+                            Err(error) => self.rt.surface_host_error(error),
+                        }
+                        self.rt.drain_queued_window_close();
+                        *immediate_expedite = true;
+                        return;
+                    }
+                    Ok(_) => Ok(None),
+                    Err(error) => Err(error),
+                };
+                let result = result.and_then(|drawing| {
+                    let Some((project, location, fingerprint)) = drawing.filter(|_| !cancelled) else { return Ok([0, 0]) };
                     if !admitted {
                         return Err(layer_ui::DocumentTransportRefusal::SwitchOperation.message(&self.rt.localization).to_string());
                     }
@@ -3936,7 +3956,7 @@ pub fn clear_frame_pace(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::requests::{is_capy_package, open_capy_package};
+    use super::requests::{Opened, read_open};
     use ctk_runtime::services::FileHandle;
     use layer_ui::Platform;
 
@@ -4846,11 +4866,9 @@ mod tests {
         let png_path = dir.join("not-a-package.png");
         std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
 
-        assert!(is_capy_package(&FileHandle::local(&capy_path)));
-        assert!(!is_capy_package(&FileHandle::local(png_path)));
-
-        let (opened, location, fingerprint) =
-            open_capy_package(&FileHandle::local(capy_path), Default::default(), &localization).unwrap();
+        assert!(read_open(FileHandle::local(png_path), None, Default::default(), &localization, &AtomicBool::new(false), true).is_err());
+        let Ok(Opened::Drawing((opened, location, fingerprint))) =
+            read_open(FileHandle::local(capy_path), None, Default::default(), &localization, &AtomicBool::new(false), true) else { panic!("an editable drawing") };
         assert_eq!(opened.composition().size, [320, 240]);
         assert_eq!(location.as_ref().map(|l| l.name.as_str()), Some("sample.capy"));
         assert!(fingerprint.is_some());

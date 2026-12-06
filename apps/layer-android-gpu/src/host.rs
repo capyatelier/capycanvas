@@ -45,14 +45,6 @@ impl HostServices for AndroidHostServices {
         Ok(Some(self.roots.clone()))
     }
 
-    fn import_photo(
-        &self,
-        _file: &layer_ui_owner::FileHandle,
-        _policy: layer_ui::PhotoOpenPolicy,
-        _localization: &layer_ui::Localizer,
-    ) -> Result<(layer_core::Document, Option<DocumentLocation>), String> {
-        Err("Opening files is not available yet".into())
-    }
 }
 
 fn pen_device_info(descriptor: &InputDevice) -> Arc<PenDeviceInfo> {

@@ -4,7 +4,7 @@ use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
     CanvasSizeAction, CanvasSizeView, ChoicePresentation, ColorAction, ColorEditorAction, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorRoute,
     ColorLibraryAction, FrequencySeparationAction, FrequencySeparationView, NumericControl, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
-    DialogHeaderAction, DialogPresentation, DocumentPropertiesPublished, ExportChoice, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
+    DialogHeaderAction, DialogPresentation, DocumentPropertiesPublished, ExportChoice, ImportPromptAction, ImportPromptView, PackageAction, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
     ExportDialogPublished, ExportDraftAction, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView,
     Orientation, PreferenceAction,
     PreferenceKind, PreferenceValue, PreferencesLayout, PreferencesView, ToolPickerView, ToolbarManagerView, UiAction, UiSnapshot, WorkspaceView,
@@ -33,7 +33,7 @@ pub enum DialogItem {
     ExportOutput, ExportFormat, ExportFlatten, ExportQuality, ExportMetadata, ExportRemoveLocation, ExportRendition, ExportClip,
     ExportPage(u8), ExportFit, ExportWidth, ExportHeight, ExportEnlarge, ExportResolution, ExportPpi,
     ExportProfile, ExportDepth, ExportBackground, ExportDither, ExportIntent, ExportPreset, ExportPresetOperation(u8), ExportPresetName,
-    PropertyRow, PropertiesAppearance,
+    PropertyRow, PropertiesAppearance, InterpretProfile, PackageCopy, PackageExport,
     WorkspaceTabs, WorkspaceSearch, WorkspaceRows, NewWorkspace, DeleteWorkspace, NewToolbar, DetailAction(u8), DetailMore,
     PromptName, PromptDescription, PromptChoice,
     ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, ShortcutGroup(u16), ShortcutModifiers,
@@ -72,6 +72,7 @@ pub(crate) enum OpenDialog<'a> {
     ColorEditor(&'a ColorEditorDialogView, (f32, SdrRendition)),
     Refine(&'a SelectionRefineView),
     Separation(&'a FrequencySeparationView),
+    ImportPrompt(&'a ImportPromptView),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -116,6 +117,7 @@ impl<'a> OpenDialog<'a> {
             .or_else(|| snap.workspace_manager.as_deref().filter(|view| view.dialog_open()).map(Self::Workspace))
             .or_else(|| snap.document.layer_tools.selection_resize.as_ref().map(Self::Refine))
             .or_else(|| snap.document.layer_tools.frequency_separation.as_ref().map(Self::Separation))
+            .or_else(|| snap.import_prompt.as_deref().map(Self::ImportPrompt))
     }
 
     pub(crate) fn subpage(&self, single_pane: bool) -> bool {
@@ -125,7 +127,7 @@ impl<'a> OpenDialog<'a> {
                 view.page_requested).subpage,
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) => false,
             Self::Export(export) => export.view.page != ExportDialogPage::Root,
-            Self::Properties(_) => false,
+            Self::Properties(_) | Self::ImportPrompt(_) => false,
             Self::Workspace(view) => workspace::subpage(view, single_pane),
             Self::ColorEditor(view, _) => view.editor.route == ColorEditorRoute::Swatches,
         }
@@ -147,6 +149,7 @@ impl<'a> OpenDialog<'a> {
             Self::ColorEditor(..) => ctk::hash_key(("color-editor", self.subpage(single_pane))),
             Self::Refine(_) => ctk::hash_key("selection-refine"),
             Self::Separation(_) => ctk::hash_key("frequency-separation"),
+            Self::ImportPrompt(prompt) => ctk::hash_key(("import-prompt", prompt.id(), matches!(prompt, ImportPromptView::Package { .. }))),
         }
     }
 
@@ -195,7 +198,7 @@ impl<'a> OpenDialog<'a> {
                     ExportDialogPage::Color | ExportDialogPage::Presets => Vec::new(),
                 }
             }
-            Self::Properties(_) => Vec::new(),
+            Self::Properties(_) | Self::ImportPrompt(_) => Vec::new(),
             Self::Workspace(view) => workspace::field_values(view),
             Self::ColorEditor(view, _) if self.subpage(false) => vec![(DialogItem::ColorSearch, FormValue::Search(&view.editor.search))],
             Self::ColorEditor(view, _) => std::iter::once((DialogItem::ColorHex, FormValue::Text(&view.editor.hex)))
@@ -212,7 +215,7 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(_) => Some(DialogItem::Search),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
             Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) => None,
-            Self::Export(_) | Self::Properties(_) => None,
+            Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) => None,
             Self::Workspace(view) => return Some(workspace::escape(view, single_pane, focused)),
             Self::ColorEditor(..) => Some(DialogItem::ColorSearch),
         };
@@ -233,6 +236,7 @@ impl<'a> OpenDialog<'a> {
             (Self::ColorEditor(..), DialogEscape::ClearSearch) => Some(color(ColorEditorAction::Search { text: String::new() })),
             (Self::ColorEditor(..), DialogEscape::Back) => Some(color(ColorEditorAction::Back)),
             (Self::ColorEditor(..), DialogEscape::Cancel) => Some(color_dialog(ColorEditorDialogAction::Cancel)),
+            (Self::ImportPrompt(_), _) => self.header(DialogHeaderAction::Cancel, single_pane),
         }
     }
 
@@ -277,6 +281,8 @@ impl<'a> OpenDialog<'a> {
             (Self::Refine(_), _) => Some(refine(SelectionAction::CancelResize)),
             (Self::Separation(_), DialogHeaderAction::Primary) => Some(separation(FrequencySeparationAction::Apply)),
             (Self::Separation(_), _) => Some(separation(FrequencySeparationAction::Cancel)),
+            (Self::ImportPrompt(prompt), DialogHeaderAction::Primary) => Some(UiAction::ImportPrompt { id: prompt.id(), action: ImportPromptAction::Use }),
+            (Self::ImportPrompt(prompt), _) => Some(UiAction::ImportPrompt { id: prompt.id(), action: ImportPromptAction::Cancel }),
         }
     }
 
@@ -394,6 +400,12 @@ impl<'a> OpenDialog<'a> {
                     _ => None,
                 }
             }
+            (Self::ImportPrompt(ImportPromptView::Interpret { id, label, choices, selected, .. }), D::InterpretProfile, _) =>
+                Some(menu(label, choices.iter().enumerate().map(|(index, name)| (index, name.clone(), true)), *selected,
+                    |index| UiAction::ImportPrompt { id: *id, action: ImportPromptAction::Pick { index } })),
+            (Self::ImportPrompt(prompt @ ImportPromptView::Package { .. }), D::PackageCopy | D::PackageExport, _) => Some(Activation::Action(UiAction::ImportPrompt {
+                id: prompt.id(), action: ImportPromptAction::Package { action: if part.item == D::PackageCopy { PackageAction::CopyOriginal } else { PackageAction::ExportPreview } },
+            })),
             _ => None,
         }
     }
@@ -504,6 +516,7 @@ impl<'a> OpenDialog<'a> {
             }
             Self::Refine(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
             Self::Separation(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
+            Self::ImportPrompt(prompt) => import_prompt_form(prompt),
         };
         let mut header = intent.header(self.subpage(single_pane));
         if let Self::Export(export) = self && !matches!(export.view.page, ExportDialogPage::Root | ExportDialogPage::SavePreset) { header.end = None; }
@@ -563,6 +576,9 @@ impl<'a> OpenDialog<'a> {
             (Self::ColorEditor(view, _), _) => (&view.copy.use_color, true, CapyButton::Accent),
             (Self::Refine(_) | Self::Separation(_), DialogHeaderAction::Primary) => (apply, true, CapyButton::Accent),
             (Self::Refine(_) | Self::Separation(_), _) => (cancel, true, CapyButton::Standard),
+            (Self::ImportPrompt(ImportPromptView::Interpret { confirm, .. }), DialogHeaderAction::Primary) => (confirm, true, CapyButton::Accent),
+            (Self::ImportPrompt(ImportPromptView::Interpret { cancel, .. }), _) => (cancel, true, CapyButton::Standard),
+            (Self::ImportPrompt(ImportPromptView::Package { summary, .. }), _) => (&summary.close, true, CapyButton::Standard),
         }
     }
 }
@@ -603,6 +619,22 @@ fn export_activation(export: &ExportDialogPublished, item: DialogItem, target: F
 
 fn property_row((title, detail): &(String, String)) -> FormBlock<'_, DialogItem> {
     FormBlock::Row(FormRow { id: DialogItem::PropertyRow, label: title, description: detail, control: FormControl::Value(""), enabled: true })
+}
+
+fn import_prompt_form(prompt: &ImportPromptView) -> (layer_ui::DialogIntent, &str, [f32; 2], Option<Form<'_, DialogItem>>, Form<'_, DialogItem>) {
+    match prompt {
+        ImportPromptView::Interpret { dialog, title, help, label, choices, selected, .. } => (*dialog, title, [0.0; 2], None, Form { blocks: vec![
+            FormBlock::Note(help),
+            row(DialogItem::InterpretProfile, label, FormControl::Menu(choices.get(*selected).map_or("", String::as_str))),
+        ] }),
+        ImportPromptView::Package { summary, preview, .. } => {
+            let image = preview.map(|[width, height]| FormBlock::Image { texture: Some(crate::TextureNamespace::Comparison.texture(2)), aspect: width as f32 / height.max(1) as f32 });
+            let blocks = summary.body.as_deref().map(FormBlock::Note).into_iter().chain(image)
+                .chain([row(DialogItem::PackageCopy, "", FormControl::Action(&summary.copy_original))])
+                .chain(summary.capabilities.export.then(|| row(DialogItem::PackageExport, "", FormControl::Action(&summary.export_preview)))).collect();
+            (summary.dialog, &summary.status, [0.0; 2], None, Form { blocks })
+        }
+    }
 }
 
 fn properties_form(view: &layer_ui::DocumentPropertiesView) -> Form<'_, DialogItem> {

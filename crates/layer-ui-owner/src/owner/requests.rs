@@ -33,6 +33,7 @@ enum ResultKind {
     Clip(clipboard::ClipResult),
     Dropped(Vec<FileHandle>, Option<layer_core::Point>),
     ExportSource(Result<(DocumentExport, ExportPresets), String>),
+    PackageSaved(Result<(), String>),
     Exported(Result<(), String>, Result<(), ColorFeatureError>),
     Preset(Result<ExportDialogPresetWrite, ColorFeatureError>),
     Preview(u64, Result<(Option<Pixels>, Pixels, ExportDialogPreview), ColorFeatureError>),
@@ -205,6 +206,18 @@ pub struct HostCompletion {
 }
 
 type OpenedDrawing = (layer_core::Document, Option<DocumentLocation>, Option<DestinationFingerprint>);
+
+pub(super) enum Opened {
+    Drawing(OpenedDrawing),
+    Interpret(Box<layer_ui::ImportedDocument>, Option<DocumentLocation>),
+    Package(layer_ui::PackageView, FileHandle),
+}
+
+enum Parked {
+    Open { imported: Box<layer_ui::ImportedDocument>, location: Option<DocumentLocation>, batch: OpenBatch, job: CaptureControl },
+    Package { view: layer_ui::PackageView, original: FileHandle, batch: OpenBatch, job: CaptureControl, saving: Option<layer_ui::PackageAction> },
+    Images { images: Box<layer_ui::ImageImportBatch>, rest: Vec<clipboard::ImageSource>, context: layer_ui::ImagePlacementContext, job: CaptureControl },
+}
 type OpenReply = std::sync::mpsc::Sender<Result<[u32; 2], String>>;
 
 #[derive(Clone)]
@@ -232,7 +245,7 @@ impl OpenOrigin {
 }
 
 pub struct OpenedPath {
-    pub(super) result: Result<OpenedDrawing, String>,
+    pub(super) result: Result<Opened, String>,
     pub(super) origin: OpenOrigin,
 }
 
@@ -261,6 +274,7 @@ pub(super) struct HostRequests {
     progress: HashMap<RequestId, Arc<RequestProgress>>,
     dialogs: HashSet<RequestId>,
     exports: HashMap<RequestId, ExportOrder>,
+    parked: HashMap<RequestId, Parked>,
     preview: Option<PreviewJob>,
     before: Option<(RequestId, Option<bool>)>,
     next_job: u64,
@@ -271,7 +285,7 @@ pub(super) struct HostRequests {
 impl HostRequests {
     pub(super) fn new(owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>, platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
         Ok(Self { worker: SerialWorker::new("capy-file-requests")?, previews: SerialWorker::new("capy-export-previews")?, owner, comp, services, platform,
-            running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), preview: None, before: None,
+            running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), preview: None, before: None,
             next_job: 0, drops: HashMap::new(), opening: 0 })
     }
 
@@ -301,22 +315,128 @@ impl HostRequests {
     }
 
     fn open(&mut self, file: FileHandle, policy: PhotoOpenPolicy, localization: Arc<Localizer>, origin: OpenOrigin) {
-        self.load(origin, move |services| if is_capy_package(&file) {
-            open_capy_package(&file, policy, &localization)
-        } else {
-            services.import_photo(&file, policy, &localization).map(|(drawing, location)| (drawing, location, None))
-        });
+        let ask = matches!(origin, OpenOrigin::Request(_));
+        self.load(origin, move |services, cancelled| read_open(file, services.photo_decoder(), policy, &localization, cancelled, ask));
     }
 
-    fn load(&mut self, origin: OpenOrigin, job: impl FnOnce(&dyn HostServices) -> Result<OpenedDrawing, String> + Send + 'static) {
+    fn load(&mut self, origin: OpenOrigin, job: impl FnOnce(&dyn HostServices, &AtomicBool) -> Result<Opened, String> + Send + 'static) {
         let (owner, services, fallback) = (self.owner.clone(), self.services.clone(), origin.clone());
+        let control = match &origin { OpenOrigin::Request(batch) => self.running.get(&batch.id).cloned().unwrap_or_default(), OpenOrigin::External(_) => CaptureControl::default() };
         self.opening += 1;
         if !self.worker.submit(move || {
-            let result = job(services.as_ref());
+            let result = job(services.as_ref(), control.cancellation_flag());
             owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin })));
         }) {
             self.owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result: Err("File worker stopped".into()), origin: fallback })));
         }
+    }
+
+    pub(super) fn cancelled(&self, origin: &OpenOrigin) -> bool {
+        matches!(origin, OpenOrigin::Request(batch) if self.running.get(&batch.id).is_some_and(CaptureControl::is_cancelled))
+    }
+
+    pub(super) fn prompt(&mut self, tabs: &mut Tabs, active: &mut Session, origin: OpenOrigin, opened: Opened) -> Result<Option<UiChange>, String> {
+        self.opening -= 1;
+        let OpenOrigin::Request(batch) = origin else { return Ok(None) };
+        let id = batch.id;
+        self.progress.remove(&id);
+        let job = self.running.remove(&id).unwrap_or_default();
+        let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
+        let change = match opened {
+            Opened::Interpret(imported, location) => {
+                let policy = session.state().settings.photo_open;
+                let change = session.prompt_interpretation(id.request, imported.interpretation_required(policy).ok_or("No interpretation is needed")?)?;
+                self.parked.insert(id, Parked::Open { imported, location, batch, job });
+                change
+            }
+            Opened::Package(view, original) => {
+                if let Some(preview) = view.preview() {
+                    let [width, height] = preview.size();
+                    let mut rgba = preview.pixels().to_vec();
+                    crate::pixel_work::premultiply_rgba8(&mut rgba);
+                    let texture_id = layer_ui_app::TextureNamespace::Comparison.texture(2);
+                    let _ = self.comp.send(CompMsg::UploadTexture { key: TextureKey { namespace: layer_ui_app::TextureNamespace::Comparison.id(), id: texture_id,
+                        sub_id: u64::from(id.request), revision: 0 }, pool: TexturePoolSpec::Direct { texture_id }, width, height, rgba });
+                }
+                let change = session.prompt_package(id.request, view.clone())?;
+                self.parked.insert(id, Parked::Package { view, original, batch, job, saving: None });
+                change
+            }
+            Opened::Drawing(_) => return Err("A drawing needs no choice".into()),
+        };
+        Ok(selected.then_some(change))
+    }
+
+    fn resume(&mut self, id: RequestId, decision: layer_ui::ImportDecision, session: &mut Session) -> Result<u32, String> {
+        use layer_ui::{ImportDecision as D, PackageAction as P};
+        match (self.parked.remove(&id), decision) {
+            (Some(Parked::Open { imported, location, batch, job }), D::Interpret(profile)) => {
+                self.running.insert(id, job);
+                self.track(id, session);
+                self.load(OpenOrigin::Request(batch), move |_, cancelled| {
+                    let mut imported = *imported;
+                    imported.interpret(profile)?;
+                    let fingerprint = imported.destination_fingerprint(cancelled)?;
+                    Ok(Opened::Drawing((imported.project, location, fingerprint)))
+                });
+                Ok(0)
+            }
+            (Some(Parked::Package { view, original, batch, job, .. }), D::Package(action @ (P::CopyOriginal | P::ExportPreview))) => {
+                let summary = view.summary(session.localization());
+                let (title, name, extension) = if action == P::ExportPreview { (summary.export_preview, "Preview.png", "png") } else { (summary.copy_original, "Copy.capy", "capy") };
+                let chooser = FileChooserRequest { mode: FileChooserMode::Save { name: name.into() }, title: title.clone(),
+                    accept_label: session.localization().text(layer_ui::MessageId::COMMON_SAVE), filters: vec![FileFilter { name: title, extensions: vec![extension] }],
+                    folder: document_folder(session) };
+                self.parked.insert(id, Parked::Package { view, original, batch, job, saving: Some(action) });
+                self.running.insert(id, CaptureControl::default());
+                self.choose(id, chooser);
+                Ok(0)
+            }
+            (Some(Parked::Images { mut images, rest, context, job }), D::Interpret(profile)) => {
+                self.running.insert(id, job.clone());
+                self.track(id, session);
+                self.submit(id, move || {
+                    let images = images.interpret(profile, job.is_cancelled()).and_then(|()| clipboard::read_images(*images, rest, job.cancellation_flag()));
+                    ResultKind::Clip(clipboard::ClipResult::Imported(images, context))
+                });
+                Ok(0)
+            }
+            (Some(Parked::Images { .. }), _) => Ok(session.complete_document_request(id.request, Ok(false))?.regions),
+            (Some(Parked::Open { mut batch, job, .. } | Parked::Package { mut batch, job, .. }), _) => match batch.rest.next() {
+                Some(file) => {
+                    self.running.insert(id, job);
+                    self.track(id, session);
+                    self.open(file, session.state().settings.photo_open, session.localization().clone(), OpenOrigin::Request(batch));
+                    Ok(0)
+                }
+                None => Ok(session.complete_document_request(id.request, batch.error.map_or(Ok(false), Err))?.regions),
+            },
+            (None, _) => Ok(0),
+        }
+    }
+
+    fn save_package(&mut self, id: RequestId, session: &mut Session, choice: Result<FileChoice, ServiceError>) -> Result<UiChange, String> {
+        let Some(Parked::Package { view, original, saving: Some(action), .. }) = self.parked.get(&id) else { return Err("No package choice is open".into()) };
+        match choice.map(FileChoice::first) {
+            Ok(Some(file)) => {
+                let (view, original, preview) = (view.clone(), original.clone(), *action == layer_ui::PackageAction::ExportPreview);
+                let refusal = view.summary(session.localization()).destination_error.to_string();
+                self.running.insert(id, CaptureControl::default());
+                self.submit(id, move || ResultKind::PackageSaved(write_package(&view, &original, &file, preview, &refusal)));
+                Ok(UiChange::default())
+            }
+            Ok(None) => self.reprompt_package(id, session),
+            Err(error) => {
+                session.set_host_error(Some(String::from(error)));
+                self.reprompt_package(id, session)
+            }
+        }
+    }
+
+    fn reprompt_package(&mut self, id: RequestId, session: &mut Session) -> Result<UiChange, String> {
+        let Some(Parked::Package { view, saving, .. }) = self.parked.get_mut(&id) else { return Err("No package choice is open".into()) };
+        *saving = None;
+        session.prompt_package(id.request, view.clone())
     }
 
     pub(super) fn opened(&mut self, tabs: &mut Tabs, active: &mut Session, origin: OpenOrigin, result: Result<[u32; 2], String>,
@@ -485,10 +605,15 @@ impl HostRequests {
     ) -> Result<u32, String> {
         let mut regions = super::service_fullscreen_requests(session, shell)?;
         let drawing = session.engine().document().owner;
-        let (mut new, mut copies, mut exports, mut colors, mut proofs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut new, mut copies, mut exports, mut colors, mut proofs, mut parked) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        self.parked.retain(|id, _| id.tab != tab || id.drawing != drawing || session.state().requests.iter().any(|req| req.id == id.request));
         for req in &session.state().requests {
             let id = RequestId { tab, drawing, request: req.id };
             if self.running.contains_key(&id) { continue; }
+            if self.parked.contains_key(&id) {
+                parked.push(id);
+                continue;
+            }
             let services = self.services.clone();
             match &req.kind {
                 HostRequestKind::SaveSettings { settings } => {
@@ -556,6 +681,9 @@ impl HostRequests {
             }
         }
         for id in copies { self.copy(session, id); }
+        for id in parked {
+            if let Some(decision) = session.take_import_decision(id.request) { regions |= self.resume(id, decision, session)?; }
+        }
         for id in proofs {
             regions |= layer_ui::proof_panel::reveal(session)?.regions | session.dispatch(UiAction::CompleteRequest { id, error: None })?.regions;
         }
@@ -567,7 +695,7 @@ impl HostRequests {
         let localization = session.localization().clone();
         self.running.insert(id, CaptureControl::default());
         let batch = OpenBatch { id, rest: Vec::new().into_iter(), error: None, name: Some(order.name.clone()) };
-        self.load(OpenOrigin::Request(batch), move |_| order.project(order.paper.fallback(), &localization).map(|drawing| (drawing, None, None)));
+        self.load(OpenOrigin::Request(batch), move |_, _| order.project(order.paper.fallback(), &localization).map(|drawing| Opened::Drawing((drawing, None, None))));
         Ok(0)
     }
 
@@ -633,10 +761,23 @@ impl HostRequests {
             }?;
             return Ok(selected.then_some(change));
         }
+        let packaging = matches!(self.parked.get(&id), Some(Parked::Package { saving: Some(_), .. }));
         let exporting = matches!(session.document_request(id.request), Ok(DocumentRequest::Export { .. }));
         let saving = matches!(session.document_request(id.request), Ok(DocumentRequest::Save { .. }));
         let placing = matches!(session.document_request(id.request), Ok(DocumentRequest::Place));
         let result = match completion {
+            ResultKind::Picked(choice) if packaging => self.save_package(id, session, choice),
+            ResultKind::Clip(clipboard::ClipResult::Imported(Ok(clipboard::Imported::Ask(images, rest)), context)) if !cancelled => {
+                self.progress.remove(&id);
+                let source = images.pending_source().ok_or("No image needs a profile")?.clone();
+                let change = session.prompt_interpretation(id.request, &source);
+                self.parked.insert(id, Parked::Images { images, rest, context, job });
+                change
+            }
+            ResultKind::PackageSaved(saved) => {
+                if let Err(error) = saved { session.set_host_error(Some(error)); }
+                self.reprompt_package(id, session)
+            }
             ResultKind::Reused(Some(destination), _) if exporting && !cancelled => match self.begin_export(id, session, destination, job) {
                 Ok(()) => return Ok(None),
                 Err(error) => session.complete_document_request(id.request, Err(error)),
@@ -807,47 +948,33 @@ fn finish_export(session: &mut Session, id: u32, result: Result<(), String>, job
     }
 }
 
-pub(super) fn is_capy_package(file: &FileHandle) -> bool {
-    let Ok(mut reader) = file.read() else {
-        return false;
-    };
-    let mut header = [0u8; 4];
-    use std::io::Read;
-    reader.read_exact(&mut header).is_ok() && &header == b"PK\x03\x04"
+pub(super) fn read_open(file: FileHandle, decoder: Option<layer_host::photo_reader::Decoder>, policy: PhotoOpenPolicy, localization: &Localizer,
+    cancelled: &AtomicBool, ask: bool,
+) -> Result<Opened, String> {
+    let name = if file.name().is_empty() { "Drawing.capy" } else { file.name() };
+    let unavailable = || layer_ui::file_open_failure(localization, file.name());
+    let outcome = layer_ui::read_import_with_decoder(file.read().map_err(|e| e.to_string())?, layer_ui::ImportIntent::Open, policy,
+        layer_ui::photo_name(name, localization), Default::default(), layer_ui::photo_decode_limits(), cancelled,
+        |mut input, limits, cancelled| decoder.ok_or_else(unavailable)?(&mut input, limits, cancelled))?;
+    match outcome {
+        layer_ui::ImportOutcome::Package(outcome) => {
+            let view = layer_ui::PackageView::new(outcome)?;
+            if ask { Ok(Opened::Package(view, file)) } else { Err(view.reason().to_owned()) }
+        }
+        layer_ui::ImportOutcome::Editable(imported) => {
+            let location = imported.source.adoption_location(native_location(&file, localization).ok());
+            if ask && imported.interpretation_required(policy).is_some() { return Ok(Opened::Interpret(Box::new(imported), location)); }
+            let fingerprint = imported.destination_fingerprint(cancelled)?;
+            Ok(Opened::Drawing((imported.project, location, fingerprint)))
+        }
+    }
 }
 
-pub(super) fn open_capy_package(
-    file: &FileHandle,
-    policy: layer_ui::PhotoOpenPolicy,
-    localization: &Localizer,
-) -> Result<
-    (
-        layer_core::Document,
-        Option<DocumentLocation>,
-        Option<layer_ui::DestinationFingerprint>,
-    ),
-    String,
-> {
-    let reader = file.read().map_err(|e| e.to_string())?;
-    let file_name = if file.name().is_empty() { "Drawing.capy" } else { file.name() };
+fn write_package(view: &layer_ui::PackageView, original: &FileHandle, destination: &FileHandle, preview: bool, refusal: &str) -> Result<(), String> {
+    let path = destination.local_path().ok_or(refusal)?;
+    let same = |source: &Path| source == path || source.canonicalize().ok().zip(path.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+    if original.local_path().is_some_and(same) { return Err(refusal.to_owned()); }
     let cancelled = AtomicBool::new(false);
-    let outcome = layer_ui::read_import_with_decoder(
-        reader,
-        layer_ui::ImportIntent::Open,
-        policy,
-        layer_ui::photo_name(file_name, localization),
-        Default::default(),
-        layer_ui::photo_decode_limits(),
-        &cancelled,
-        |_, _, _| Err("Unexpected photo decode for package".into()),
-    )?;
-    let imported = match outcome {
-        layer_ui::ImportOutcome::Editable(imported) => imported,
-        layer_ui::ImportOutcome::Package(outcome) => {
-            return Err(layer_ui::PackageView::new(outcome)?.reason().to_owned());
-        }
-    };
-    let fingerprint = imported.destination_fingerprint(&cancelled)?;
-    let location = imported.source.adoption_location(Some(native_location(file, localization)?));
-    Ok((imported.project, location, fingerprint))
+    layer_core::package::session_store::atomic_publish(path, |file| if preview { view.export_preview(file, &cancelled) } else { view.copy_original(file, &cancelled) },
+        || Ok(()))
 }

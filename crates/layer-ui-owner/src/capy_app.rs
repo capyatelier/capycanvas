@@ -23,7 +23,7 @@ use layer_core::{Point, TiltAxes};
 use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
 use layer_render_wgpu::BackdropRegion;
 use layer_ui::{
-    CommandId, ContactPhase, DocumentLocation, KeyChord, Localizer, PenDeviceInfo,
+    CommandId, ContactPhase, KeyChord, Localizer, PenDeviceInfo,
     Platform, PointerButton, Settings, UiAction, UiLanguage, UiSnapshot, shortcut_key,
 };
 use layer_ui_kit::components::{charts::NavigatorOverviewSpec, header::{SystemStatus, ids::{DRAWING_TABS_NODE_ID, ROOT_NODE_ID, drawing_tab_node_id}}};
@@ -288,12 +288,7 @@ pub trait HostServices: Send + Sync + 'static {
     }
     fn on_launch_probe(&self, _probe: LaunchProbeInfo) {}
     fn on_latency_trace(&self, _trace: &layer_canvas_host::latency_trace::LatencyTrace) {}
-    fn import_photo(
-        &self,
-        file: &ctk_runtime::services::FileHandle,
-        policy: layer_ui::PhotoOpenPolicy,
-        localization: &layer_ui::Localizer,
-    ) -> Result<(layer_core::Document, Option<DocumentLocation>), String>;
+    fn photo_decoder(&self) -> Option<layer_host::photo_reader::Decoder> { None }
 }
 
 pub struct FrameClockAdapter(pub Arc<FrameClock>);

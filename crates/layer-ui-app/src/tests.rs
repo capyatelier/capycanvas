@@ -11465,3 +11465,42 @@ fn brush_settings_colour_row_edits_the_brush_colour_in_the_colour_editor() {
         .find(|color| color.id == "secondary_color").unwrap().clone();
     assert!(color.changed, "applying writes the brush colour");
 }
+
+#[test]
+fn import_prompts_use_the_chosen_profile_and_offer_package_copies() {
+    use crate::dialogs::DialogItem as D;
+    use layer_core::color::{ColorProfile, SampleDepth, source::{SourceBuilder, SourceChannels, SourceInterpretation}};
+    use layer_ui::{DialogHeaderAction, ImportDecision, ImportPromptAction, PackageAction};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap();
+    let id = session.state().requests.last().unwrap().id;
+    let interpretation = SourceInterpretation { channels: SourceChannels::Rgb, depth: SampleDepth::U8, profile: ColorProfile::default(), profile_assumed: true };
+    let mut source = SourceBuilder::new([1, 1], interpretation, 1024).unwrap();
+    source.push_row(&[10, 20, 30]).unwrap();
+    session.prompt_interpretation(id, &source.finish().unwrap()).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    assert!(host.build_accessibility_tree().nodes.iter().any(|(node, _)| *node == dialog_node(D::InterpretProfile, T::Activate)));
+    let at = node_center(&host, dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate));
+    let used = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
+    assert!(used.ui_actions().any(|a| *a == UiAction::ImportPrompt { id, action: ImportPromptAction::Use }));
+    publish_dialog(&mut host, &mut session, used, &mut snap, 2_000_000);
+    assert!(snap.import_prompt.is_none());
+    assert_eq!(session.take_import_decision(id), Some(ImportDecision::Interpret(ColorProfile::default())));
+
+    let backing = layer_core::package::ImmutableBacking::new(std::sync::Arc::new(
+        layer_core::package::transport::ChunkedBytes::new(vec![std::sync::Arc::from(b"retained".as_slice())]).unwrap())).unwrap();
+    let preview = layer_core::package::preview::Preview::from_rgba([1, 1], std::sync::Arc::from([10, 20, 30, 255])).unwrap();
+    let view = layer_ui::PackageView::new(layer_core::package::codec::OpenOutcome::Preserved {
+        source: backing, preview: Some(preview), outputs: Vec::new(), reason: "unsupported".into() }).unwrap();
+    session.prompt_package(id, view).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_000_000);
+    let at = node_center(&host, dialog_node(D::PackageExport, T::Activate));
+    let exported = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 4_000_000);
+    publish_dialog(&mut host, &mut session, exported, &mut snap, 5_000_000);
+    assert_eq!(session.take_import_decision(id), Some(ImportDecision::Package(PackageAction::ExportPreview)));
+}

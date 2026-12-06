@@ -11,10 +11,10 @@ use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::FrameFeedback;
 use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
 use layer_color::screen::ScreenColor;
-use layer_ui::{ContactPhase, DocumentLocation, ScreenInfo};
+use layer_ui::{ContactPhase, ScreenInfo};
 use layer_ui_app::TargetQuery;
 use layer_ui_owner::{
-    CanvasHostInit, FileHandle, GpuApp, HostServices, OwnerQuery, headless_pen_device_info,
+    CanvasHostInit, GpuApp, HostServices, OwnerQuery, headless_pen_device_info,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -322,13 +322,8 @@ impl HostServices for HeadlessHostServices {
         self.workspaces_dir.clone()
     }
 
-    fn import_photo(
-        &self,
-        file: &FileHandle,
-        _policy: layer_ui::PhotoOpenPolicy,
-        _localization: &layer_ui::Localizer,
-    ) -> Result<(layer_core::Document, Option<DocumentLocation>), String> {
-        Err(format!("headless host services does not run external photo decoder for {}", file.uri()))
+    fn photo_decoder(&self) -> Option<layer_ui_owner::PhotoDecoder> {
+        Some(|input, limits, cancelled| layer_color::photo::read_photo_reserved(std::io::BufReader::new(input), limits, cancelled, &layer_core::MemoryBudget::process()))
     }
 }
 

@@ -12,7 +12,12 @@ pub(super) enum ClipResult {
     Published(Result<(PixelClip, u64), ServiceError>),
     Read(Result<Option<DataPayload>, ServiceError>),
     Converted(Result<PixelClip, String>, ImagePlacementContext),
-    Imported(Result<PreparedImages, String>, ImagePlacementContext),
+    Imported(Result<Imported, String>, ImagePlacementContext),
+}
+
+pub(super) enum Imported {
+    Ready(PreparedImages),
+    Ask(Box<layer_ui::ImageImportBatch>, Vec<ImageSource>),
 }
 
 pub(super) enum ImageSource {
@@ -28,9 +33,9 @@ fn encode_limit() -> usize {
     layer_color::photo::PhotoMemoryBudget::from_limit(layer_core::MemoryBudget::process().import_headroom_bytes()).encode_bytes
 }
 
-fn read_images(sources: Vec<ImageSource>, working: layer_core::color::RgbSpace, cancelled: &AtomicBool) -> Result<PreparedImages, String> {
-    let mut images = layer_ui::ImageImportBatch::new(Default::default(), working, layer_ui::photo_decode_limits());
-    for source in sources {
+pub(super) fn read_images(mut images: layer_ui::ImageImportBatch, sources: Vec<ImageSource>, cancelled: &AtomicBool) -> Result<Imported, String> {
+    let mut sources = sources.into_iter();
+    while let Some(source) = sources.next() {
         match source {
             ImageSource::File(file) => {
                 let name = std::path::Path::new(file.name()).file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
@@ -38,8 +43,9 @@ fn read_images(sources: Vec<ImageSource>, working: layer_core::color::RgbSpace, 
             }
             ImageSource::Png(bytes) => images.read(std::io::Cursor::new(bytes), "Clipboard image", cancelled)?,
         }
+        if images.pending_source().is_some() { return Ok(Imported::Ask(Box::new(images), sources.collect())); }
     }
-    images.take_sources(cancelled.load(Ordering::Relaxed))
+    images.take_sources(cancelled.load(Ordering::Relaxed)).map(Imported::Ready)
 }
 
 impl HostRequests {
@@ -66,9 +72,10 @@ impl HostRequests {
 
     pub(super) fn import_images(&mut self, id: RequestId, sources: Vec<ImageSource>, session: &Session, context: ImagePlacementContext) {
         self.track(id, session);
-        let working = session.engine().document().composition().color.space;
+        let images = layer_ui::ImageImportBatch::new(session.state().settings.photo_open, session.engine().document().composition().color.space,
+            layer_ui::photo_decode_limits());
         let cancelled = self.running.get(&id).cloned().unwrap_or_default();
-        self.submit(id, move || ResultKind::Clip(ClipResult::Imported(read_images(sources, working, cancelled.cancellation_flag()), context)));
+        self.submit(id, move || ResultKind::Clip(ClipResult::Imported(read_images(images, sources, cancelled.cancellation_flag()), context)));
     }
 
     pub(super) fn finish_clip(&mut self, session: &mut Session, id: RequestId, result: ClipResult, job: CaptureControl) -> Option<Result<bool, String>> {
@@ -117,12 +124,12 @@ impl HostRequests {
                 Ok(Some(true))
             }
             ClipResult::Imported(images, context) => {
-                let images = images?;
+                let Imported::Ready(images) = images? else { return Err("An image still needs its profile".into()) };
                 match session.document_request(id.request)? {
                     DocumentRequest::Paste { mode: PasteMode::NewImage } => {
                         let (policy, localization) = (session.state().settings.photo_open, session.localization().clone());
                         self.load(OpenOrigin::Request(OpenBatch::single(id)),
-                            move |_| layer_ui::clipboard_document(images, policy, &localization).map(|document| (document, None, None)));
+                            move |_, _| layer_ui::clipboard_document(images, policy, &localization).map(|document| super::Opened::Drawing((document, None, None))));
                         return Ok(None);
                     }
                     DocumentRequest::Paste { .. } => session.paste_layer_sources(images, mode, &context)?,
@@ -147,7 +154,7 @@ impl HostRequests {
         };
         if mode == PasteMode::NewImage {
             let localization = session.localization().clone();
-            self.load(OpenOrigin::Request(OpenBatch::single(id)), move |_| clip.document(&localization).map(|document| (document, None, None)));
+            self.load(OpenOrigin::Request(OpenBatch::single(id)), move |_, _| clip.document(&localization).map(|document| super::Opened::Drawing((document, None, None))));
             return Ok(None);
         }
         let color = session.engine().document().composition().color;

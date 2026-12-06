@@ -4698,6 +4698,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (HOST, false)
             }
             UiAction::RespondExportDialog { id, export } => (self.respond_export_dialog(id, export)?, false),
+            UiAction::ImportPrompt { id, action } => (self.import_prompt_action(id, action)?, false),
             UiAction::RespondDocumentProperties { id, appearance } => {
                 let mut regions = self.complete_document_request(id, Ok(true))?.regions;
                 if appearance { regions |= self.dispatch(UiAction::Invoke { command: CommandId::SoftProofSetup })?.regions; }

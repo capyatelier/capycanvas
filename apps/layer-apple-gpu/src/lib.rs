@@ -62,14 +62,6 @@ mod host {
             storage().map(|roots| Some(roots.clone()))
         }
 
-        fn import_photo(
-            &self,
-            _file: &layer_ui_owner::FileHandle,
-            _policy: layer_ui::PhotoOpenPolicy,
-            _localization: &layer_ui::Localizer,
-        ) -> Result<(layer_core::Document, Option<layer_ui::DocumentLocation>), String> {
-            Err("Opening photos is not available in this build yet".into())
-        }
     }
 
     #[cfg(target_os = "ios")]

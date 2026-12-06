@@ -53,6 +53,8 @@ pub use document_workflow::{CandidateIdentity, ColorWorkflow, ColorPreparation, 
 
 pub mod paper_library;
 pub mod profile_library;
+mod import_prompt;
+pub use import_prompt::{ImportDecision, ImportPromptAction, ImportPromptView};
 pub mod proof_workflow;
 pub mod proof_panel;
 pub mod color_management;
@@ -2068,6 +2070,7 @@ pub enum UiAction {
     ExportDialog { id: u32, action: ExportDialogAction },
     RespondExportDialog { id: u32, export: bool },
     RespondDocumentProperties { id: u32, appearance: bool },
+    ImportPrompt { id: u32, action: ImportPromptAction },
     CompleteRequest {
         id: u32,
         error: Option<String>,

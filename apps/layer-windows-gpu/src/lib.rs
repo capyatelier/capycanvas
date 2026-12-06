@@ -111,34 +111,8 @@ mod host {
             }
         }
 
-        fn import_photo(
-            &self,
-            file: &FileHandle,
-            policy: layer_ui::PhotoOpenPolicy,
-            localization: &layer_ui::Localizer,
-        ) -> Result<(layer_core::Document, Option<DocumentLocation>), String> {
-            let cancelled = AtomicBool::new(false);
-            let outcome = layer_ui::read_import_with_decoder(
-                file.read().map_err(|e| e.to_string())?,
-                ImportIntent::Open,
-                policy,
-                layer_ui::photo_name(file.name(), localization),
-                Default::default(),
-                layer_ui::photo_decode_limits(),
-                &cancelled,
-                |mut input, limits, cancelled| photo_reader::read(&mut input, limits, cancelled),
-            )?;
-            let imported = match outcome {
-                ImportOutcome::Editable(imported) => imported,
-                ImportOutcome::Package(_) => {
-                    return Err("Unsupported preserved package".into());
-                }
-            };
-            let location = imported.source.adoption_location(Some(DocumentLocation {
-                uri: file.uri().to_owned(),
-                name: file.name().to_owned(),
-            }));
-            Ok((imported.project, location))
+        fn photo_decoder(&self) -> Option<layer_host::photo_reader::Decoder> {
+            Some(photo_reader::read)
         }
     }
 

@@ -1619,6 +1619,66 @@ fn place_image_asks_for_several_images_and_places_each_chosen_one() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+fn untagged_jpeg(path: &std::path::Path) {
+    use layer_core::color::{ColorProfile, SampleDepth, source::{SourceBuilder, SourceChannels, SourceInterpretation}};
+    let interpretation = SourceInterpretation { channels: SourceChannels::Rgb, depth: SampleDepth::U8, profile: ColorProfile::default(), profile_assumed: true };
+    let mut builder = SourceBuilder::new([3, 1], interpretation, 1024).unwrap();
+    builder.push_row(&[230, 75, 100, 245, 180, 100, 25, 190, 110]).unwrap();
+    let mut jpeg = Vec::new();
+    layer_color::photo::write_jpeg(&mut jpeg, &builder.finish().unwrap(),
+        layer_color::photo::JpegEncodeOptions::from_memory_budget(95, layer_color::photo::PhotoMemoryBudget::from_limit(1 << 30))).unwrap();
+    let mut untagged = jpeg[..2].to_vec();
+    let mut at = 2;
+    while jpeg[at + 1] != 0xda {
+        let len = usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]])) + 2;
+        if jpeg[at + 1] != 0xe2 { untagged.extend_from_slice(&jpeg[at..at + len]); }
+        at += len;
+    }
+    untagged.extend_from_slice(&jpeg[at..]);
+    std::fs::write(path, untagged).unwrap();
+}
+
+#[test]
+fn opening_an_untagged_photo_asks_for_its_profile_when_settings_ask() {
+    use ctk_runtime::services::FileChoice;
+    use layer_ui::{ImportPromptAction, ImportPromptView};
+    use layer_ui_owner::FileHandle;
+    let directory = unique_workspaces_dir("interpret");
+    let photo = directory.join("Untagged.jpg");
+    untagged_jpeg(&photo);
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()).unwrap();
+    let chooser = headless.services();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let snapshot = || app.shared.model.snapshot.load_full().as_ref().clone().unwrap();
+    let mut settings = snapshot().settings.settings.clone();
+    settings.photo_open.missing_profile = layer_ui::MissingProfilePolicy::Ask;
+    app.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(20), || {
+        headless.advance_frame();
+        app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
+    });
+    chooser.answer(FileChoice::Selected(vec![FileHandle::local(&photo)]));
+    app.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap();
+    assert!(settled(&|s| matches!(s.import_prompt.as_deref(), Some(ImportPromptView::Interpret { .. })) && s.progress.is_none()),
+        "an untagged photo asks for its profile before it opens");
+    let id = snapshot().import_prompt.as_ref().unwrap().id();
+    app.dispatch(UiAction::ImportPrompt { id, action: ImportPromptAction::Use }).unwrap();
+    assert!(settled(&|s| s.import_prompt.is_none() && s.document.tabs.iter().any(|tab| tab.title.starts_with("Untagged"))
+        && s.host.requests.is_empty() && s.host.host_error.is_none()), "Use opens the photo with the chosen profile");
+
+    let layers = snapshot().document.layers.len();
+    chooser.answer(FileChoice::Selected(vec![FileHandle::local(&photo)]));
+    app.dispatch(UiAction::Invoke { command: CommandId::ImportImage }).unwrap();
+    assert!(settled(&|s| s.import_prompt.is_some() && s.progress.is_none()), "placing an untagged photo asks too");
+    let id = snapshot().import_prompt.as_ref().unwrap().id();
+    app.dispatch(UiAction::ImportPrompt { id, action: ImportPromptAction::Use }).unwrap();
+    assert!(settled(&|s| s.import_prompt.is_none() && s.document.layers.len() == layers + 1 && s.host.requests.is_empty() && s.host.host_error.is_none()),
+        "Use places the photo with the chosen profile");
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
     let workspaces_dir = unique_workspaces_dir("close-drawing");
