@@ -541,8 +541,8 @@ impl WorkspaceHost {
     pub fn set_window_chrome(&mut self, chrome: WindowChromeState) -> bool {
         self.state.set_window_chrome(&mut self.components, chrome)
     }
-    pub fn dismiss_panel_transient(&mut self, generation: Option<u64>) -> UiEventOutcome {
-        let mut changed = self.state.panels.dismiss_transient(generation);
+    pub fn dismiss_transient(&mut self, generation: Option<u64>) -> UiEventOutcome {
+        let mut changed = self.state.panels.dismiss_transient(generation) | self.state.workspace.zoom.dismiss(generation);
         let mut out = UiEventOutcome::default();
         if let Some(snapshot) = self.state.snapshot.as_deref()
             && let Some(receipt) = crate::panels::layers::opacity_receipt(snapshot)
@@ -567,7 +567,7 @@ impl WorkspaceHost {
             out.needs_rebuild = true;
             out.a11y_changed = true;
         }
-        let transient = self.dismiss_panel_transient(None);
+        let transient = self.dismiss_transient(None);
         out.merge_changes(&transient);
         out.ops.extend(transient.ops);
     }
@@ -870,8 +870,9 @@ impl WorkspaceHost {
         if escape {
             if let Some(owner) = focused && !priority.contains(&focused) && self.focused_panel_editor().is_some()
                 && let Some(out) = self.route_key(owner, key, phase, now_ns) { return out; }
-            let opener = self.state.panels.transient_opener(self.state.snapshot.as_deref());
-            let dismissed = self.dismiss_panel_transient(None);
+            let opener = self.state.panels.transient_opener(self.state.snapshot.as_deref())
+                .or_else(|| self.state.workspace.zoom.is_open().then_some(a11y::CANVAS_VIEW_INFO_NODE_ID));
+            let dismissed = self.dismiss_transient(None);
             if dismissed.consumed {
                 if opener.is_some() { self.set_focused_a11y_node_keyboard(opener); }
                 return dismissed;
@@ -1193,7 +1194,7 @@ impl WorkspaceHost {
     pub fn dismiss_native_menu(&mut self, surface_id: u64) -> UiEventOutcome {
         if self.state.popups.menu_surface_id() != surface_id { return UiEventOutcome::default(); }
         if let Some(generation) = self.state.popups.mounted_surface_generation() {
-            return self.dismiss_panel_transient(Some(generation));
+            return self.dismiss_transient(Some(generation));
         }
         let changed = self.close_menu_popup();
         UiEventOutcome { consumed: changed, needs_rebuild: changed, popup_changed: changed, a11y_changed: changed, ..Default::default() }

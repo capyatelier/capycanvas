@@ -10,7 +10,7 @@ use ctk::{
 };
 use ctk_scene::{CursorIcon, EffectId, GlassMode, Radii, Rect, TransformId};
 use layer_ui::{
-    Axis, Bounds, CollapsedColumnPlacement, CommandId, ContactPhase, CustomizationAction, DockItem,
+    Axis, Bounds, CollapsedColumnPlacement, ContactPhase, CustomizationAction, DockItem,
     DividerDrag, DockLayout, LayoutResolveInput, DrawerDismissal, EdgeContact, EdgeGrabProgress, EdgeMotion, EdgeTarget, GroupPlacement, MessageId, Panel, PointerKind,
     ResizeEdge, ResolvedLayout, TabHit, UiAction, UiSnapshot, WorkspaceDragPresentation,
 };
@@ -58,6 +58,10 @@ pub enum WorkspacePart {
     DrawerBody { id: crate::hit::DrawerId, transform_id: TransformId },
     DrawerBackdrop,
     CanvasViewInfo,
+    ZoomSurface,
+    ZoomItem(usize),
+    ZoomField(crate::zoom::CameraField),
+    ZoomButton(usize),
 }
 impl WorkspacePart {
     pub fn part_key(&self) -> u64 {
@@ -74,6 +78,10 @@ impl WorkspacePart {
             Self::DrawerBackdrop => hash_key(9u8),
             Self::CanvasViewInfo => hash_key(10u8),
             Self::DrawerBody { id, .. } => hash_key((11u8, *id)),
+            Self::ZoomSurface => hash_key(13u8),
+            Self::ZoomItem(index) => hash_key((14u8, *index)),
+            Self::ZoomField(field) => hash_key((15u8, *field)),
+            Self::ZoomButton(index) => hash_key((16u8, *index)),
         }
     }
 }
@@ -153,6 +161,7 @@ pub struct WorkspaceController {
     drag: Option<OptimisticDrag<WorkspaceDrag>>,
     last_click: DoubleClickTracker<WorkspaceClickTarget>,
     canvas_view_info_pressed: bool,
+    pub(crate) zoom: crate::zoom::ZoomPopoverState,
     pub(crate) tabs: DockTabScroll,
     size_transitions: DockLayoutMotion,
     resize_start: Option<(u32, Bounds, u64)>,
@@ -193,7 +202,7 @@ impl WorkspaceController {
     }
     pub fn has_active_interaction(&self) -> bool {
         self.drag.as_ref().is_some_and(|drag| !matches!(drag.kind.contact, WorkspaceDragKind::Cancelled))
-            || self.canvas_view_info_pressed
+            || self.canvas_view_info_pressed || self.zoom.has_active_interaction()
     }
     pub fn reconcile(&mut self, acked_action_seq: u64) -> bool {
         OptimisticDrag::reconcile(&mut self.drag, acked_action_seq)
@@ -348,6 +357,15 @@ impl WorkspaceController {
             _ => ev.pos,
         });
         let target = hit.and_then(|h| layout.parts.workspace(h));
+        if let Some(snap) = state.snapshot.clone() {
+            let rect = hit.and_then(|h| layout.hits.iter().find_map(|(r, x)| (*x == h).then_some(*r)));
+            let part = if ev.phase == PointerPhase::Up {
+                layout.hits.hit_test_owned(ev.pos).and_then(|(_, _, h, _)| layout.parts.workspace(*h))
+            } else { target };
+            if let Some(update) = state.workspace.zoom.handle_pointer(ev, part, rect, &snap, || state.shell.next_action_seq()) {
+                return update;
+            }
+        }
         match ev.phase {
             PointerPhase::Down => match target {
                 Some(P::Divider { id, .. }) => {
@@ -425,7 +443,7 @@ impl WorkspaceController {
                     if matches!(ev.gesture, Some(ctk::GestureIntent::Drag(_) | ctk::GestureIntent::Hold)) => {
                     start_group_drag(state, group, DockItem::Group { group }).map_or_else(Update::consumed, |intent| Update::intent(intent).with_capture())
                 }
-                Some(P::GroupBody { .. } | P::DrawerBody { .. }) => Update::consumed(),
+                Some(P::GroupBody { .. } | P::DrawerBody { .. } | P::ZoomSurface | P::ZoomItem(_) | P::ZoomField(_) | P::ZoomButton(_)) => Update::consumed(),
                 None => Update::ignored(),
             },
             PointerPhase::Move | PointerPhase::Up => {
@@ -435,7 +453,7 @@ impl WorkspaceController {
                     }
                     state.workspace.canvas_view_info_pressed = false;
                     if layout.hits.hit_test_owned(ev.pos).is_some_and(|(_, _, h, _)| matches!(layout.parts.workspace(*h), Some(P::CanvasViewInfo))) {
-                        return ui(UiAction::Invoke { command: CommandId::FitCanvas }).with_release();
+                        return state.workspace.zoom.toggle().with_release();
                     }
                     return Update::consumed().with_release();
                 }
@@ -834,8 +852,12 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
                 out.hit_unconditional(pill_rect, hit);
                 let owner = ComponentKey::Canvas;
                 let label = inputs.read(|ctx| ctx.frame().snapshot.map(|s| s.settings.localization.text(MessageId::COMMAND_ZOOM)).unwrap_or_default());
+                let expanded = inputs.read(|ctx| ctx.state().workspace.zoom.is_open());
                 out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::CANVAS_VIEW_INFO_NODE_ID, owner, || {
-                    labeled_button("canvas-view-info", label.as_ref(), pill_rect)
+                    let mut node = labeled_button("canvas-view-info", label.as_ref(), pill_rect);
+                    node.set_has_popup(accesskit::HasPopup::Menu);
+                    node.set_expanded(expanded);
+                    node
                 });
                 out.a11y_owned(Some(a11y::CANVAS_VIEW_INFO_NODE_ID), a11y::CANVAS_CAMERA_NODE_ID, owner, || {
                     a11y::label_node("canvas-camera", &readout, pill_rect)
@@ -843,6 +865,9 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
             }
         });
         out.set_base_rect(pill_rect, false);
+        if !zen_mode && inputs.read(|ctx| ctx.state().workspace.zoom.is_open()) {
+            crate::zoom::build(inputs.current_frame(), out, &mut table, mount, pill_rect);
+        }
     }
     if inputs.read(|ctx| ctx.frame().snapshot.is_some_and(|s| all_drawers(s).any(|d| d.dismissal == DrawerDismissal::OutsideContact))) {
         let viewport = inputs.read(|ctx| ctx.frame().viewport);
@@ -873,7 +898,7 @@ mod tests {
 
     use ctk_scene::{CursorIcon, DrawCmd};
     use layer_ui::{
-        CommandId, ContactPhase, CustomizationAction, DockItem, Localizer, Panel, Platform,
+        ContactPhase, CustomizationAction, DockItem, Localizer, Panel, Platform,
         PointerButton, PreparedWorkspace, ResizeEdge, ResolvedLayout, UiAction, UiChange, UiLanguage, UiSession,
         UiSnapshot, WorkspaceCapture, WorkspacePreset, regions,
     };
@@ -1812,7 +1837,7 @@ mod tests {
     }
 
     #[test]
-    fn visible_status_pill_matches_canvas_view_info_a11y_rect_clicks_fit_and_stays_idle() {
+    fn visible_status_pill_matches_canvas_view_info_a11y_rect_opens_zoom_menu_and_stays_idle() {
         let vp = [1600.0, 1000.0];
         let mut session = make_session();
         let mut host = WorkspaceHost::new();
@@ -1843,7 +1868,7 @@ mod tests {
         let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, pill_center, vp, 10_000_000);
         assert!(down.consumed);
         let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, pill_center, vp, 20_000_000);
-        assert!(up.ui_actions().any(|a| matches!(a, UiAction::Invoke { command: CommandId::FitCanvas })));
+        assert!(up.ui_actions().next().is_none() && up.needs_rebuild);
 
         let _ = host.pointer_hover(None, 30_000_000);
         let _ = host.build_scene(vp, 1.0, Some(true), 30_000_000);

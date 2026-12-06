@@ -341,6 +341,8 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 
     pub fn end_overlay(&mut self, scope: OverlayScope) { self.close_overlay(scope, None); }
 
+    pub fn nonmodal(&mut self, receipt: ctk_scene::NonmodalTransient) { self.out.transient = Some(receipt); }
+
     pub fn end_surface_overlay(&mut self, scope: OverlayScope, generation: u64) {
         self.close_overlay(scope, Some(generation));
     }

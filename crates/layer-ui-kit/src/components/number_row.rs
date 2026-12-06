@@ -151,6 +151,17 @@ pub struct NumberRowLayout {
     pub dial_rect: Option<Rect>,
 }
 
+pub fn paint_inline_slider<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, numeric: &NumericControl, value: f32, state: Interaction,
+    thumb: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect, f32) -> TransformId,
+) -> NumberRowLayout {
+    let (fill, readout) = resolve_slider_fill_and_text(numeric, value);
+    let layout = NumberRowLayout::for_control(ctx, theme, ToolNumberStyle::Inline, rect, numeric, ("", Some(&readout)), state);
+    let thumb_transform = thumb(ctx, layout.track_rect.unwrap_or(layout.hit_rect), fill);
+    NumberRow { layout, label: "", readout: &readout, mode: NumberRowMode::Slider { fill, thumb_transform },
+        row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme)
+}
+
 #[derive(Clone, Copy)]
 pub struct NumberRow<'a> {
     pub layout: NumberRowLayout,

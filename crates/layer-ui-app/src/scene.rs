@@ -571,7 +571,7 @@ pub(crate) fn build_scene_inner(
     );
     if let Some(inv) = inventory { inv.record_text_runs(&scene); }
     if !scene.full_redraw { scene.dirty_rects.extend(scroll_damage); }
-    scene.hit_regions.1 = output.panel_transient;
+    scene.hit_regions.1 = components.nonmodal_transient();
     let previous = &state.layout;
     let header_geom = header_geom.map(|header| match &previous.header_geometry {
         Some(last) if last == &header => last.clone(),

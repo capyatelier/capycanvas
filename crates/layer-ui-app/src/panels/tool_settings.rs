@@ -53,8 +53,7 @@ pub(crate) fn tool_choice_menu<'a>(label: &str, items: impl Iterator<Item = Tool
 const DYNAMICS_SURFACE: u64 = 0x7072_6573_7375_7265;
 
 pub struct ToolSettingsPanel {
-    dynamics: Option<&'static str>,
-    dynamics_serial: u64,
+    dynamics: ctk::Popover<&'static str>,
     pub(crate) sliders: AppSliderGroup,
     pub(crate) scroll: ScrollView,
     controls: NumericPanelControls,
@@ -64,7 +63,7 @@ pub struct ToolSettingsPanel {
 impl ToolSettingsPanel {
     pub fn new(scroll_key: ScrollAreaKey, secondary: Option<ctk::MountId>) -> Self {
         Self {
-            dynamics: None, dynamics_serial: 0,
+            dynamics: ctk::Popover::default(),
             sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::ToolSetting(_) | SliderId::GradientPosition { target: layer_ui::GradientDestination::Tool { .. }, .. })).with_hold_precision(),
             scroll: ScrollView::new(scroll_key),
             controls: NumericPanelControls::new(Panel::ToolSettings, secondary), gradient: Default::default(),
@@ -72,20 +71,18 @@ impl ToolSettingsPanel {
     }
 
     pub(super) fn dynamics_opener(&self, mount: ctk::MountId, primary: bool) -> Option<accesskit::NodeId> {
-        let key = PanelPartKey::Local(hash_key(("tool-setting-inputs", SliderId::ToolSetting(self.dynamics?))));
+        let key = PanelPartKey::Local(hash_key(("tool-setting-inputs", SliderId::ToolSetting(self.dynamics.open_key()?))));
         let node = crate::panel_ctx::panel_button_base_node(Panel::ToolSettings, &key)?;
         Some(crate::panel_ctx::scoped_panel_node((!primary).then_some(mount), node))
     }
 
-    fn generation(&self, mount: ctk::MountId) -> u64 { hash_key((mount, self.dynamics_serial)) }
-
     pub(super) fn dismiss_dynamics(&mut self, mount: ctk::MountId, generation: Option<u64>) -> bool {
-        generation.is_none_or(|g| g == self.generation(mount)) && self.close_dynamics()
+        self.dynamics.dismiss(mount, generation) && self.cancel_dynamics_edit()
     }
 
-    fn close_dynamics(&mut self) -> bool {
-        if self.dynamics.take().is_none() { return false; }
-        self.dynamics_serial = self.dynamics_serial.wrapping_add(1);
+    fn close_dynamics(&mut self) -> bool { self.dynamics.close() && self.cancel_dynamics_edit() }
+
+    fn cancel_dynamics_edit(&mut self) -> bool {
         let _ = self.controls.state.cancel();
         true
     }
@@ -103,7 +100,7 @@ pub(super) fn content_height(snapshot: &layer_ui::UiSnapshot, width: f32, metric
 }
 
 impl PanelModule for ToolSettingsPanel {
-    fn extra_revision(&self) -> u64 { self.controls.revision.wrapping_add(self.dynamics_serial) }
+    fn extra_revision(&self) -> u64 { self.controls.revision.wrapping_add(self.dynamics.revision()) }
     fn has_extra_interaction(&self) -> bool { self.controls.state.has_active_drag() || self.gradient.dragging() }
     fn held_key(&self, node: accesskit::NodeId) -> Option<&ctk::HeldKey> { self.gradient.held_key(node) }
     fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::TextField> { self.controls.active_editor(node) }
@@ -131,7 +128,7 @@ impl PanelModule for ToolSettingsPanel {
             let mut opener = None;
             rows.fields(viewport, scope.offset_y, &m, brush_changed, |idx, r, field| {
                 if let Some((id, anchor)) = self.controls.paint_field(ctx, None, idx, r, field, Some(&self.gradient))
-                    && Some(id) == self.dynamics {
+                    && Some(id) == self.dynamics.open_key() {
                     let anchor = anchor.translate(0., -scope.offset_y);
                     if !anchor.intersect(viewport).is_empty() { opener = Some((id, anchor)); }
                 }
@@ -141,7 +138,7 @@ impl PanelModule for ToolSettingsPanel {
         if let Some((id, anchor)) = opener && let Some(setting) = ctx.snapshot.brush.tool_panel_settings().find(|s| s.id == id) {
             let loc = &ctx.snapshot.settings.localization;
             let vp = Rect::from_size(ctx.viewport);
-            let generation = self.generation(ctx.panel_mount);
+            let generation = self.dynamics.generation(ctx.panel_mount);
             ctx.with_overlay(Some(generation), |ctx| {
                 let title = loc.text(layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS);
                 let popup = layer_ui_kit::components::number_row::PenDynamicsPopover::paint(&mut ctx.paint, ctx.theme, anchor, vp, &title, setting);
@@ -158,19 +155,16 @@ impl PanelModule for ToolSettingsPanel {
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
-        if let PanelEvent::Reconcile { snapshot, .. } = &event && self.dynamics.is_some_and(|id|
+        if let PanelEvent::Reconcile { snapshot, .. } = &event && self.dynamics.open_key().is_some_and(|id|
             !snapshot.brush.tool_panel_settings().any(|s| s.id == id && !s.details.dynamics.is_empty())) {
             self.close_dynamics();
         }
         if let PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } = &event
             && let Some(setting) = ctx.snapshot.and_then(|s| s.brush.tool_panel_settings().find(|setting|
                 !setting.details.dynamics.is_empty() && hash_key(("tool-setting-inputs", SliderId::ToolSetting(setting.id))) == *key)) {
-            let same = self.dynamics == Some(setting.id);
+            let same = self.dynamics.open_key() == Some(setting.id);
             self.close_dynamics();
-            if !same {
-                self.dynamics = Some(setting.id);
-                self.dynamics_serial = self.dynamics_serial.wrapping_add(1);
-            }
+            if !same { self.dynamics.open(setting.id); }
             return Update::consumed().with_rebuild();
         }
         self.controls.dispatch(&mut self.sliders, Some(&mut self.scroll), event, |_, e| match e {

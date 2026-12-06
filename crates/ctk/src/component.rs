@@ -274,6 +274,7 @@ impl<K: Eq + Hash + Clone> SemanticLayout<K> {
 pub struct Components<C: Component> {
     entries: Vec<C>,
     surface_ranges: Vec<(u64, std::ops::Range<usize>)>,
+    transient: Option<ctk_scene::NonmodalTransient>,
     index: HashMap<C::Key, usize>,
     caches: HashMap<C::Key, ComponentCache<C>>,
     mounts: MountRegistry<C::Key>,
@@ -296,7 +297,7 @@ impl<C: Component> Default for Components<C> {
 impl<C: Component> Components<C> {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(), surface_ranges: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
+            entries: Vec::new(), surface_ranges: Vec::new(), transient: None, index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), gestures: None, interaction: InteractionState::default(),
@@ -698,6 +699,7 @@ impl<C: Component> Components<C> {
             VERIFY.get_or_init(|| std::env::var_os("CTK_VERIFY_RETAINED").is_some())
         };
         self.surface_ranges.clear();
+        self.transient = None;
         let mut overlays = Vec::new();
         let mut modal = None;
         for component in &mut self.entries {
@@ -755,6 +757,7 @@ impl<C: Component> Components<C> {
                 focus_owners.insert(entry.node, (key.clone(), event_owner));
             });
             let offsets = subtree.splice_into(translation, target, |_| key.clone());
+            if let Some(receipt) = subtree.transient { self.transient = Some(receipt.translated(translation[0], translation[1])); }
             if !subtree.overlays.is_empty() { overlays.push((key, translation, offsets)); }
             on_spliced(&*component, subtree, translation);
         }
@@ -783,6 +786,8 @@ impl<C: Component> Components<C> {
             }
         }
     }
+
+    pub fn nonmodal_transient(&self) -> Option<ctk_scene::NonmodalTransient> { self.transient }
 
     pub fn take_overlay_surface(&mut self, generation: u64, scene: &mut ctk_scene::SceneTransaction) -> Option<(Rect, ctk_scene::SceneTransaction)> {
         let mut ranges = self.surface_ranges.iter().filter(|(id, _)| *id == generation);

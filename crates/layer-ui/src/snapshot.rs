@@ -184,6 +184,7 @@ pub struct UiSnapshot {
     stats_revision: u64,
     pub recording_button: RecordingButton,
     pub application_menus: Arc<[(crate::ApplicationMenu, crate::ContextMenu)]>,
+    pub zoom_menu: Option<Arc<crate::ZoomMenu>>,
     pub header_items: Arc<[crate::HeaderItemView]>,
     toolbar_tiles: Arc<ToolbarTiles>,
     pub workspace_switcher_menu: Option<Arc<crate::ContextMenu>>,
@@ -445,6 +446,7 @@ impl UiSnapshot {
             stats: Arc::new(None), stats_observation: None, stats_revision: 0,
             recording_button: RecordingButton::default(),
             application_menus: Arc::from([]),
+            zoom_menu: None,
             header_items: Arc::from([]),
             toolbar_tiles: Self::resolve_toolbar_tiles(state),
             workspace_switcher_menu: None,
@@ -648,6 +650,7 @@ impl UiSnapshot {
             stats: Arc::clone(&self.stats), stats_observation: self.stats_observation, stats_revision: self.stats_revision,
             recording_button: self.recording_button,
             application_menus: Arc::clone(&self.application_menus),
+            zoom_menu: self.zoom_menu.clone(),
             header_items: self.header_items.clone(),
             toolbar_tiles: if toolbar_context_changed || has(regions::LAYOUT | regions::COMMANDS | regions::BRUSH | regions::SETTINGS | regions::CUSTOMIZATION) {
                 Self::resolve_toolbar_tiles(state)
@@ -760,6 +763,10 @@ impl UiSnapshot {
                 session.application_menu(crate::ApplicationMenu::Primary),
             ));
             next.application_menus = Arc::from(menus);
+        }
+        let locks = |camera: &crate::Camera| (camera.zoom_locked, camera.rotation_locked);
+        if next.zoom_menu.is_none() || (mask & (regions::COMMANDS | regions::SETTINGS)) != 0 || locks(&self.camera) != locks(&next.camera) {
+            next.zoom_menu = Some(Arc::new(session.zoom_menu()));
         }
         if self.header_items.is_empty() || (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::BRUSH | regions::SETTINGS)) != 0 {
             next.header_items = session.header_view_with(None).items.into();

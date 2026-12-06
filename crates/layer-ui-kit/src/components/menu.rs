@@ -1,6 +1,8 @@
-use ctk::{PopupItemSpec, ChoiceIndicator};
-use ctk_scene::IconId;
-use layer_ui::{ContextMenuItem, Localizer, Platform};
+use ctk::{ChoiceIndicator, Interaction, PaintCtx, PopoverBlock, PopoverMenu, PopupItemSpec};
+use ctk_scene::{IconId, Rect};
+use layer_ui::{CommandId, ContextMenuItem, Localizer, Platform, ZoomMenu};
+
+use crate::{CapyMenu, CapyTheme};
 
 pub fn menu_sections<A>(
     sections: &[Vec<ContextMenuItem>], platform: Platform, loc: &Localizer,
@@ -25,5 +27,41 @@ pub fn menu_anchor(presentation: layer_ui::MenuPresentation, widget: ctk_scene::
     match (presentation.anchor, contact) {
         (layer_ui::MenuAnchor::Contact, Some(point)) => ctk::overlay::pointer_anchor(point),
         _ => widget,
+    }
+}
+
+const ZOOM_FIELD_WIDTH: f32 = 220.;
+
+pub struct ZoomPopover<A> {
+    pub menu: PopoverMenu<A>,
+    pub fields: [Rect; 2],
+    pub buttons: Vec<(CommandId, Rect)>,
+    pub style: ctk::MenuStyle,
+}
+
+impl<A> ZoomPopover<A> {
+    pub fn place(
+        zoom: &ZoomMenu, platform: Platform, loc: &Localizer, theme: &CapyTheme, opener: Rect, viewport: Rect,
+        bind: impl Fn(&ContextMenuItem) -> Option<A> + Copy,
+    ) -> Self {
+        let presentation = layer_ui::MenuTarget::ZoomReadout.presentation();
+        let style = theme.popup_menu_style(CapyMenu::Context, Some(presentation));
+        let mut head = menu_sections(&zoom.menu.sections, platform, loc, bind);
+        let rotation = head.split_off(zoom.rotation_section.min(head.len()));
+        let row = theme.metrics.control_height + theme.metrics.spacing.sm * 2.;
+        let blocks = vec![PopoverBlock::Content(row), PopoverBlock::Items(head), PopoverBlock::Content(row),
+            PopoverBlock::Items(rotation), PopoverBlock::Content(row)];
+        let anchor = menu_anchor(presentation, opener, Some([opener.x + opener.width * 0.5, opener.y]));
+        let menu = PopoverMenu::place(blocks, ZOOM_FIELD_WIDTH, anchor, viewport, theme.metrics.spacing.panel_inset, &style);
+        let [zoom_field, rotation_field, strip] = [0, 1, 2].map(|i| menu.content[i].expand(-theme.metrics.spacing.sm).intersect(menu.content[i]));
+        let size = theme.metrics.control_height.min(strip.height);
+        let gap = ((strip.width - size * zoom.buttons.len() as f32) / (zoom.buttons.len() + 1) as f32).max(0.);
+        let buttons = zoom.buttons.iter().enumerate().map(|(i, button)| (button.id,
+            Rect::new(strip.x + gap + i as f32 * (size + gap), strip.y + (strip.height - size) * 0.5, size, size))).collect();
+        Self { menu, fields: [zoom_field, rotation_field], buttons, style }
+    }
+
+    pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row_state: impl Fn(usize) -> Interaction) {
+        self.menu.paint(ctx, theme, CapyMenu::Context, &self.style, row_state);
     }
 }

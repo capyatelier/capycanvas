@@ -63,7 +63,6 @@ pub struct PanelRenderOutput {
     pub requested_thumbnails: Vec<(u64, u64, bool)>,
     pub requested_brush_swatches: Vec<u32>,
     pub requested_toolbar_stamp: bool,
-    pub(crate) panel_transient: Option<ctk_scene::NonmodalTransient>,
     pub requested_filter_previews: Vec<std::sync::Arc<str>>,
     pub waveform_request: Option<layer_ui::snapshot::WaveformRequest>,
     pub navigator_overviews: Vec<NavigatorOverviewSpec>,
@@ -82,7 +81,6 @@ impl PanelRenderOutput {
         self.requested_thumbnails.extend_from_slice(&other.requested_thumbnails);
         self.requested_brush_swatches.extend_from_slice(&other.requested_brush_swatches);
         self.requested_toolbar_stamp |= other.requested_toolbar_stamp;
-        if let Some(receipt) = other.panel_transient { self.panel_transient = Some(receipt.translated(dx, dy)); }
         for id in &other.requested_filter_previews {
             if !self.requested_filter_previews.contains(id) { self.requested_filter_previews.push(id.clone()); }
         }
@@ -371,7 +369,7 @@ impl<'a> PanelContentContext<'a> {
         self.paint.active_scroll().map_or(self.panel_clip, |scroll| scroll.viewport)
     }
     pub fn bind_popover(&mut self, outline: ctk_scene::PopupOutline, opener: Rect, generation: u64, key: u64) {
-        self.output.panel_transient = Some(ctk_scene::NonmodalTransient { generation, opener, bounds: outline });
+        self.paint.nonmodal(ctk_scene::NonmodalTransient { generation, opener, bounds: outline });
         let hit = self.register_part(PanelPart::Local { key });
         outline.input_rects(|rect| self.paint.hit_raw_cursor(rect, None, CursorIcon::Default, hit));
     }

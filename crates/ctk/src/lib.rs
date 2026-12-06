@@ -72,7 +72,7 @@ pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountReg
 pub use overlay::{
     AlertContent, AlertWidths, ChoiceIndicator, DialogAlign, DialogFrame, DialogKey, DialogLayout,
     DialogResponse, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, PopupA11yIds,
-    PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopoverSurface, PopupStack,
+    PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack,
     SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, TOOLTIP_DELAY_NS,
     ToastBanner, TooltipPhase, TooltipPopup, dialog_key, toast_banner_rect,
 };

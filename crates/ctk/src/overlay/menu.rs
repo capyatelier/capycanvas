@@ -78,7 +78,7 @@ impl<C: Copy, M, A> MenuPopup<'_, C, M, A> {
 }
 
 
-fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
+pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
     ctx: &mut PaintCtx<'_, T, O>,
     class: C,
     item: &PopupItemLayout<A>,

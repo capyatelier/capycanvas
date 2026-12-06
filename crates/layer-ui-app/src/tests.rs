@@ -670,6 +670,55 @@ fn holding_a_panel_tab_or_grip_opens_its_menu_and_dragging_on_closes_it_and_move
 }
 
 #[test]
+fn zoom_readout_popover_runs_shared_items_fields_and_navigation_until_escape() {
+    use crate::{workspace::WorkspacePart as W, zoom::CameraField};
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    let viewport = [1440.0, 900.0];
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let center = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    let click = |host: &mut WorkspaceHost, point, t| {
+        host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, t);
+        host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 1)
+    };
+    let part = |host: &WorkspaceHost, wanted: W| host.latest_layout().hits.iter()
+        .find_map(|(rect, hit)| (host.latest_layout().parts.workspace(*hit) == Some(wanted)).then_some(*rect));
+    let readout = host.target_rect(TargetQuery::CanvasViewInfo).unwrap();
+    let menu = session.zoom_menu();
+
+    assert!(click(&mut host, center(readout), 1).ui_actions().next().is_none());
+    let receipt = host.build_scene(viewport, 1.0, Some(true), 3).scene.hit_regions.1.expect("zoom popover receipt");
+    assert!(receipt.bounds.rect.max_y() <= readout.y && receipt.bounds.pointer.is_some());
+    let level = menu.menu.sections.iter().flatten().position(|i| i.action == Some(UiAction::SetZoom { zoom: 2.0 })).unwrap();
+    let row = center(part(&host, W::ZoomItem(level)).unwrap());
+    assert!(click(&mut host, row, 4).ui_actions().any(|a| *a == UiAction::SetZoom { zoom: 2.0 }));
+    assert!(host.build_scene(viewport, 1.0, Some(true), 6).scene.hit_regions.1.is_none());
+
+    click(&mut host, center(readout), 7);
+    host.build_scene(viewport, 1.0, Some(true), 9);
+    let field = part(&host, W::ZoomField(CameraField::Zoom)).expect("zoom field");
+    let at = [field.x + field.width * 0.25, field.y + field.height * 0.5];
+    host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 10);
+    let dragged = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, viewport, 11);
+    let expected = layer_ui::NumericControl::zoom().resolve_position(1.0, 0.25) as f32;
+    let action = dragged.into_ui_actions().find(|a| matches!(a, UiAction::SetZoom { .. })).expect("zoom field release");
+    assert!(matches!(action, UiAction::SetZoom { zoom } if (zoom - expected).abs() < 1e-4));
+    session.dispatch(action).unwrap();
+    assert!((session.state().camera.zoom - expected).abs() < 1e-4);
+
+    let rotate = menu.buttons.iter().position(|b| b.id == CommandId::RotateRight).unwrap();
+    let button = center(part(&host, W::ZoomButton(rotate)).unwrap());
+    let pressed = click(&mut host, button, 12);
+    assert!(pressed.ui_actions().any(|a| *a == UiAction::Invoke { command: CommandId::RotateRight }));
+    assert!(host.build_scene(viewport, 1.0, Some(true), 14).scene.hit_regions.1.is_some());
+    let escape = KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
+    assert!(host.key_event(&escape, 15).consumed);
+    assert!(host.build_scene(viewport, 1.0, Some(true), 16).scene.hit_regions.1.is_none());
+    assert_eq!(host.focused_a11y_node(), Some(crate::a11y::CANVAS_VIEW_INFO_NODE_ID));
+}
+
+#[test]
 fn collapsed_column_drawer_opens_with_animation_and_settles() {
     let mut session = test_session();
     let layers_group = collapse_layers_column(&mut session);
@@ -1604,7 +1653,7 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     let restored = host.popup_surface(ctk::PopupSlot::Menu, Some(true), 1.25).unwrap();
     assert!(!restored.grab && restored.id > menu.id);
     assert!(!host.dismiss_native_menu(menu.id).consumed);
-    assert!(!host.dismiss_panel_transient(Some(first.generation)).consumed);
+    assert!(!host.dismiss_transient(Some(first.generation)).consumed);
     assert!(host.dismiss_native_menu(restored.id).consumed);
 }
 
@@ -5428,7 +5477,7 @@ fn canvas_view_info_accessibility_retires_when_zen_hides_the_hit() {
         assert_eq!(item.bounds(), Some(ctk::a11y::ak_rect(bounds)));
         let req = accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None };
         let clicked = host.apply_accessibility_action(req.clone(), 1_000_000);
-        assert!(clicked.ui_actions().any(|a| matches!(a, UiAction::Invoke { command: CommandId::FitCanvas })));
+        assert!(clicked.consumed && clicked.ui_actions().next().is_none());
 
         session.dispatch(UiAction::Invoke { command: CommandId::ZenMode }).unwrap();
         let after = snap_from(&mut session, Some(&before), 2);
@@ -9201,7 +9250,7 @@ fn layer_opacity_popover_binds_only_the_current_mount_layer_and_owner_receipt() 
         host.build_native_scene(vp, 1., Some(false), time).scene.hit_regions.1
     };
     assert!(publish(&mut host, &mut snap, 0, 1).is_none());
-    assert!(!host.dismiss_panel_transient(None).consumed);
+    assert!(!host.dismiss_transient(None).consumed);
     let receipt = publish(&mut host, &mut snap, ctk::hash_key(mount), 2).expect("matching mounted layer opens its opacity number");
     let native = host.popup_surface(ctk::PopupSlot::Menu, Some(false), 1.).unwrap();
     assert!(!native.grab && host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.).unwrap().hit_regions == Default::default());
@@ -9224,8 +9273,8 @@ fn layer_opacity_popover_binds_only_the_current_mount_layer_and_owner_receipt() 
     let next = publish(&mut host, &mut snap, ctk::hash_key(mount), 4).unwrap();
     assert_ne!(receipt.generation, next.generation);
     assert!(!host.dismiss_native_menu(native.id).consumed);
-    assert!(!host.dismiss_panel_transient(Some(receipt.generation)).consumed);
-    assert!(host.dismiss_panel_transient(Some(next.generation)).ui_actions().any(|a|
+    assert!(!host.dismiss_transient(Some(receipt.generation)).consumed);
+    assert!(host.dismiss_transient(Some(next.generation)).ui_actions().any(|a|
         matches!(a, UiAction::Layer { action: LayerAction::CloseOpacity { generation: Some(4) } })));
     let escape = KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() };
     let closed = host.key_event(&escape, 5);

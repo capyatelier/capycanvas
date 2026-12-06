@@ -1,7 +1,7 @@
 use accesskit::{Action, ActionRequest, Role};
 use ctk::Update;
 use ctk::a11y::{TreeBuilder, labeled_node, viewport_ak_rect};
-use layer_ui::{CommandId, UiAction, UiSnapshot};
+use layer_ui::UiSnapshot;
 
 use crate::hit::ComponentKey;
 use crate::host::{CapyCtx, CapyEventCtx};
@@ -39,8 +39,13 @@ pub(crate) fn format_camera_readout(z: i32, deg: i32) -> String {
 pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
     if req.action != Action::Click { return None; }
     if req.target_node == CANVAS_VIEW_INFO_NODE_ID {
-        return crate::targets::target_rect(ctx.state(), ctx.layout(), crate::TargetQuery::CanvasViewInfo)
-            .map(|_| Update::intent(AppIntent::from(UiAction::Invoke { command: CommandId::FitCanvas })));
+        crate::targets::target_rect(ctx.state(), ctx.layout(), crate::TargetQuery::CanvasViewInfo)?;
+        return Some(ctx.state_mut().workspace.zoom.toggle());
+    }
+    let layout = ctx.layout_arc();
+    if let Some(part) = layout.hits.iter().find_map(|(_, hit)| layout.parts.workspace(*hit).filter(|part| crate::zoom::node(*part) == Some(req.target_node))) {
+        let snap = ctx.state().snapshot.clone()?;
+        return Some(ctx.state_mut().workspace.zoom.activate(part, &snap).unwrap_or_else(Update::consumed));
     }
     crate::overlays::overlay_click(ctx, req.target_node)
 }

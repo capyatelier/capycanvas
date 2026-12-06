@@ -953,7 +953,7 @@ impl CtkApp for CapyCtkApp {
                 AppDirty { a11y: self.host.close_tooltip_popup(), ..Default::default() }.into()
             }
             AppInput::TransientDismissed { generation, now_ns } => {
-                let out = self.host.dismiss_panel_transient(Some(generation));
+                let out = self.host.dismiss_transient(Some(generation));
                 self.convert_outcome(out, now_ns)
             }
             AppInput::ContentFocus { now_ns } => {

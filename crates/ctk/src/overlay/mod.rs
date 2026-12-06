@@ -1,5 +1,6 @@
 pub mod dialog;
 pub mod menu;
+pub mod popover;
 pub mod stack;
 pub mod toast;
 pub mod tooltip;
@@ -16,6 +17,7 @@ pub use dialog::{
     dialog_key,
 };
 pub use menu::MenuPopup;
+pub use popover::{Popover, PopoverBlock, PopoverMenu};
 pub use stack::{
     MenuKeyOutcome, PopupA11yIds, PopupItemLayout, PopupItemSpec, ChoiceIndicator, PopupKind, PopupModel,
     PopoverSurface, PopupStack, TOOLTIP_DELAY_NS, TooltipPhase,
