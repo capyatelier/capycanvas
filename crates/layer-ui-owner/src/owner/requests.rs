@@ -5,14 +5,16 @@ use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, Fil
 use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
 use layer_render::CanvasRenderer;
+use layer_host::ExportPresetStore;
+use layer_host::delivery::{Comparison, Pixels};
 use layer_host::papers::PaperTask;
 use layer_ui::paper_library::{PaperRequest, PaperResult};
-use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu, SnapshotPreview};
+use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu};
 use layer_ui::{ChooserFolder, ColorAction, ColorEditorDialogAction, ColorLibrary, ColorLibraryAction, PaletteCommand, PalettePromptAction, ColorFeatureError, DestinationExpectation, DestinationFingerprint, DocumentExport, DocumentHostErrorCopy, DocumentLocation,
     DocumentRequest, ExportDialogAction, ImageLayerDestination, ExportDialogCapabilities, ExportDialogContext, ExportDialogPresetWrite, ExportDialogPreview,
     ExportFormat, ExportPresets, ExportRecipe, ExportRepeat, HostRequestKind, Localizer, NewDrawingAction, PhotoOpenPolicy, ScreenInfo,
     UiAction, UiChange, UiSession, snapshot::RequestProgress};
-use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::{collections::{HashMap, HashSet}, future::Future, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 mod clipboard;
 mod color;
@@ -45,7 +47,7 @@ enum ResultKind {
     Profiles(profiles::ProfileResult),
     Exported(Result<(), String>, Result<(), ColorFeatureError>),
     Preset(Result<ExportDialogPresetWrite, ColorFeatureError>),
-    Preview(u64, Result<(Option<Pixels>, Pixels, ExportDialogPreview), ColorFeatureError>),
+    Preview(u64, Result<Comparison, ColorFeatureError>),
     Properties(Result<layer_ui::InspectedDocumentInfo, String>),
     Keymap(Result<Option<String>, String>),
     Palette(Result<Option<ColorLibraryAction>, String>),
@@ -55,7 +57,6 @@ enum ResultKind {
     Lookup(Result<Arc<layer_core::Lut3d>, String>),
 }
 
-type Pixels = ([u32; 2], Vec<u8>);
 pub(super) type Dropped = (Vec<FileHandle>, Option<layer_core::Point>, Option<ImageLayerDestination>);
 
 struct ExportOrder {
@@ -78,25 +79,14 @@ struct SourceEdit {
     rasterize: bool,
 }
 
-fn prepare_source(mut workflow: layer_ui::SourceWorkflow, context: Option<ContextCapture>, profile: Option<layer_core::color::ColorProfile>,
+async fn prepare_source(mut workflow: layer_ui::SourceWorkflow, context: Option<ContextCapture>, profile: Option<layer_core::color::ColorProfile>,
     cancelled: &AtomicBool,
 ) -> Result<SourcePrepared, String> {
-    if let Some(context) = context { workflow.context = pollster::block_on(context.resolve())?; }
+    if let Some(context) = context { workflow.context = context.resolve().await?; }
     let description = layer_color::profile_description_optional(&workflow.original.interpretation.profile)?;
     let profile = workflow.resolve_profile(profile)?;
     let (image, clipped) = workflow.prepare(profile, layer_color::photo::PhotoMemoryBudget::conversion_encode_limit(), || cancelled.load(Ordering::Relaxed))?;
     Ok(SourcePrepared { workflow: Box::new(workflow), description, image, clipped })
-}
-
-fn compare_documents(gpu: &SnapshotGpu, documents: [&layer_core::Document; 2], context: &layer_core::authored::EvaluationContext, control: &CaptureControl,
-) -> Result<(Pixels, Pixels), String> {
-    let [before, after] = documents.map(|document| {
-        let mut renderer = gpu.capture(layer_host::tasks::capture_document_at(document, context.clone()), control.clone()).map_err(|e| e.to_string())?;
-        let (preview, _) = renderer.preview_document_with_coverage(layer_ui::color_comparison::RASTER_BOUNDS, layer_core::color::RgbSpace::Srgb, 1.)
-            .map_err(|e| e.to_string())?;
-        Ok::<_, String>(comparison_rgba(&preview))
-    });
-    Ok((before?, after?))
 }
 
 struct PreviewJob {
@@ -210,47 +200,24 @@ fn export_chooser(recipe: &ExportRecipe, name: &str, session: &Session) -> Choos
     } }
 }
 
-fn presets_path(services: &dyn HostServices) -> Result<Option<PathBuf>, String> {
-    services.storage_roots().map(|roots| roots.map(|roots| roots.export_presets()))
+fn preset_store(services: &dyn HostServices, localization: &Localizer) -> Result<ExportPresetStore, ColorFeatureError> {
+    services.export_presets()?.ok_or_else(|| ColorFeatureError::Diagnostic(localization.text(layer_ui::MessageId::COMMON_ACTION_FAILED).to_string()))
 }
 
-fn comparison_rgba(preview: &SnapshotPreview) -> Pixels {
-    let checker = layer_ui::TRANSPARENCY_CHECKER.map(|gray| gray.linear()[0]);
-    let width = preview.extent[0].max(1);
-    let rgba = preview.pixels.iter().enumerate().flat_map(|(i, pixel)| {
-        let rgb = layer_ui::color_comparison::over_checker(*pixel, [i as u32 % width, i as u32 / width], checker);
-        let [r, g, b] = rgb.map(|v| (preview.space.encode(v).clamp(0., 1.) * 255.).round() as u8);
-        [r, g, b, 255]
-    }).collect();
-    (preview.extent, rgba)
-}
-
-fn render_comparison(gpu: &SnapshotGpu, capture: layer_core::ArtworkCapture, recipe: &ExportRecipe, control: &CaptureControl, before: bool,
-) -> Result<(Option<Pixels>, Option<bool>, layer_host::export::RecipePreview), ColorFeatureError> {
-    let space = layer_core::color::RgbSpace::Srgb;
-    let bounds = layer_ui::color_comparison::RASTER_BOUNDS;
-    let before = before.then(|| {
-        let mut renderer = gpu.capture(capture.clone(), control.clone()).map_err(|e| e.to_string())?;
-        let (preview, transparent) = renderer.preview_document_with_coverage(bounds, space, 1.)?;
-        Ok::<_, ColorFeatureError>((comparison_rgba(&preview), transparent))
-    }).transpose()?;
-    let mut renderer = gpu.capture(capture, control.clone()).map_err(|e| e.to_string())?;
-    let after = layer_host::export::preview_recipe(&mut renderer, bounds, space, 1., recipe)?;
-    let (pixels, transparent) = before.unzip();
-    Ok((pixels, transparent, after))
-}
-
-fn write_export(gpu: &SnapshotGpu, order: ExportOrder, path: &Path, control: CaptureControl, presets: Option<PathBuf>, localization: &Localizer,
+async fn write_export(gpu: SnapshotGpu, order: ExportOrder, path: PathBuf, control: CaptureControl, presets: Option<ExportPresetStore>, localization: Arc<Localizer>,
 ) -> ResultKind {
     let ExportOrder { mut source, context, recipe, remember } = order;
     let cancel = localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string();
-    let result = context.map_or(Ok(()), |context| context.install(&mut source.capture)).and_then(|()| {
-        let publish = || if control.is_cancelled() { Err(cancel) } else { Ok(()) };
-        layer_host::export::write_capture(gpu, source.capture, &recipe, path, control.clone(), publish)
-            .map(drop).map_err(|reason| reason.message(localization))
-    });
+    let result = match context.map_or(Ok(()), |context| context.install(&mut source.capture)) {
+        Ok(()) => {
+            let publish = || if control.is_cancelled() { Err(cancel) } else { Ok(()) };
+            layer_host::delivery::deliver(gpu, source.capture, recipe, path, control.clone(), publish).await
+                .map(drop).map_err(|reason| reason.message(&localization))
+        }
+        Err(error) => Err(error),
+    };
     let remembered = match (&result, remember, presets) {
-        (Ok(()), Some((expected, next)), Some(path)) if expected != next => layer_host::export::write_presets(&path, &expected, &next),
+        (Ok(()), Some((expected, next)), Some(store)) if expected != next => store.replace(&expected, &next).await,
         _ => Ok(()),
     };
     ResultKind::Exported(result, remembered)
@@ -486,7 +453,7 @@ impl HostRequests {
             self.sources.insert(id, SourceEdit { workflow: Box::new(workflow.clone()), gpu: session.engine().backend().snapshot_gpu()?, rasterize });
             let job = CaptureControl::default();
             self.running.insert(id, job.clone());
-            self.submit(id, move || ResultKind::SourcePrepared(prepare_source(workflow, Some(context), None, job.cancellation_flag())));
+            self.submit_async(id, move || async move { ResultKind::SourcePrepared(prepare_source(workflow, Some(context), None, job.cancellation_flag()).await) });
             return Ok(0);
         };
         match session.take_source_decision(id.request) {
@@ -494,7 +461,7 @@ impl HostRequests {
                 let workflow = (*edit.workflow).clone();
                 let job = CaptureControl::default();
                 self.running.insert(id, job.clone());
-                self.submit(id, move || ResultKind::SourcePrepared(prepare_source(workflow, None, Some(profile), job.cancellation_flag())));
+                self.submit_async(id, move || async move { ResultKind::SourcePrepared(prepare_source(workflow, None, Some(profile), job.cancellation_flag()).await) });
                 Ok(0)
             }
             Some(layer_ui::SourceDecision::Apply) => {
@@ -523,7 +490,9 @@ impl HostRequests {
         let (gpu, project, context) = (edit.gpu.clone(), workflow.project.clone(), workflow.context.clone());
         edit.workflow = workflow;
         self.running.insert(id, job.clone());
-        self.submit(id, move || ResultKind::SourceCompared(compare_documents(&gpu, [&project, &candidate], &context, &job), clipped));
+        self.submit_async(id, move || async move {
+            ResultKind::SourceCompared(layer_host::delivery::compare_documents(gpu, [project, candidate], context, job).await, clipped)
+        });
         Ok(change)
     }
 
@@ -638,11 +607,14 @@ impl HostRequests {
             self.choose_export(id, session, order, None)
         } else if self.dialogs.contains(&id) {
             if let Some(write) = session.take_export_preset_request(request) {
-                let path = presets_path(services.as_ref());
-                self.submit(id, move || ResultKind::Preset(write.and_then(|write| match path? {
-                    Some(path) => layer_host::export::write_presets(&path, &write.expected, &write.next).map(|()| write),
-                    None => Ok(write),
-                })));
+                let store = preset_store(services.as_ref(), session.localization());
+                self.submit_async(id, move || async move {
+                    let written = match (write, store) {
+                        (Ok(write), Ok(store)) => store.replace(&write.expected, &write.next).await.map(|()| write),
+                        (Err(error), _) | (_, Err(error)) => Err(error),
+                    };
+                    ResultKind::Preset(written)
+                });
             }
             self.request_preview(id, session);
             Ok(0)
@@ -656,11 +628,17 @@ impl HostRequests {
             let color = source.composition().color;
             let localization = session.localization().clone();
             self.running.insert(id, CaptureControl::default());
-            self.submit(id, move || ResultKind::ExportSource(context.install(&mut source.capture).and_then(|()| {
-                let presets = presets_path(services.as_ref())?.map_or(Ok(ExportPresets::default()), |path| layer_host::export::read_presets(&path))?;
-                presets.validate_profiles(color).map_err(|error| error.preset_message(&localization))?;
-                Ok((source, presets))
-            })));
+            self.submit_async(id, move || async move {
+                let presets = match services.export_presets() {
+                    Ok(Some(store)) => store.read().await,
+                    Ok(None) => Ok(ExportPresets::default()),
+                    Err(error) => Err(error),
+                };
+                ResultKind::ExportSource(context.install(&mut source.capture).and(presets).and_then(|presets| {
+                    presets.validate_profiles(color).map_err(|error| error.preset_message(&localization))?;
+                    Ok((source, presets))
+                }))
+            });
             Ok(0)
         }
     }
@@ -699,22 +677,22 @@ impl HostRequests {
         self.preview = Some(PreviewJob { id, revision, control: control.clone() });
         let owner = self.owner.clone();
         let cancel = control.clone();
-        self.previews.request(move || cancel.is_cancelled(), move || {
-            render_comparison(&gpu, source.capture, &recipe, &control, before.is_none()).map(|(pixels, transparent, after)| {
-                let preview = ExportDialogPreview { ready: !after.range_blocked, transparent: transparent.or(before.flatten()), range_exceeded: after.range_blocked };
-                (pixels, comparison_rgba(after.sdr_base.as_ref().unwrap_or(&after.after)), preview)
-            })
-        }, move |outcome| {
-            if let Outcome::Done(images) = outcome {
-                owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Preview(revision, images) }));
-            }
+        self.previews.request_async(move || cancel.is_cancelled(), move || layer_host::delivery::compare(gpu, source.capture, recipe, control, before), move |outcome| {
+            let images = match outcome {
+                Outcome::Done(images) => images,
+                Outcome::Failed(error) => Err(error.into()),
+                Outcome::Cancelled => return,
+            };
+            owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Preview(revision, images) }));
         });
     }
 
-    fn show_preview(&mut self, id: RequestId, revision: u64, images: Result<(Option<Pixels>, Pixels, ExportDialogPreview), ColorFeatureError>,
-    ) -> Option<ExportDialogPreview> {
+    fn show_preview(&mut self, id: RequestId, revision: u64, images: Result<Comparison, ColorFeatureError>) -> Option<ExportDialogPreview> {
         if self.preview.as_ref().is_none_or(|job| job.id != id || job.revision != revision || job.control.is_cancelled()) { return None; }
-        let (before, after, preview) = images.ok()?;
+        let Ok(Comparison { before, after, preview }) = images else {
+            self.preview = None;
+            return None;
+        };
         if before.is_some() { self.before = Some((id, preview.transparent)); }
         self.upload_comparison(id, revision, before.map(|before| (0, before)).into_iter().chain([(1, after)]));
         Some(preview)
@@ -740,25 +718,35 @@ impl HostRequests {
         }
         session.prepare_export(id.request, owner, order.recipe.clone(), destination.location.clone())?;
         let gpu = session.engine().backend().snapshot_gpu()?;
-        let presets = presets_path(self.services.as_ref())?;
+        let presets = self.services.export_presets()?;
         let localization = session.localization().clone();
         self.running.insert(id, job.clone());
         self.track(id, session);
-        self.submit(id, move || write_export(&gpu, order, &destination.path, job, presets, &localization));
+        self.submit_async(id, move || write_export(gpu, order, destination.path, job, presets, localization));
         Ok(())
     }
 
     fn submit(&self, id: RequestId, job: impl FnOnce() -> ResultKind + MaybeSend + 'static) {
+        let (cancelled, done) = self.completion(id);
+        self.worker.request(cancelled, job, done);
+    }
+
+    fn submit_async<F: Future<Output = ResultKind> + 'static>(&self, id: RequestId, job: impl FnOnce() -> F + MaybeSend + 'static) {
+        let (cancelled, done) = self.completion(id);
+        self.worker.request_async(cancelled, job, done);
+    }
+
+    fn completion(&self, id: RequestId) -> (impl Fn() -> bool + MaybeSend + 'static, impl FnOnce(Outcome<ResultKind>) + MaybeSend + 'static) {
         let owner = self.owner.clone();
         let control = self.running.get(&id).cloned();
-        self.worker.request(move || control.as_ref().is_some_and(CaptureControl::is_cancelled), job, move |outcome| {
+        (move || control.as_ref().is_some_and(CaptureControl::is_cancelled), move |outcome| {
             let result = match outcome {
                 Outcome::Done(result) => result,
                 Outcome::Cancelled => ResultKind::Cancelled,
                 Outcome::Failed(error) => ResultKind::Failed(error),
             };
             owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result }));
-        });
+        })
     }
 
     pub(super) fn dispatch(&mut self, tab: u64, session: &mut Session, shell: &dyn ShellHandle, screen: Option<ScreenInfo>, untitled: u64,

@@ -1,5 +1,6 @@
-use super::{HostCompletion, HostRequests, OpenBatch, OpenOrigin, Opened, Pixels, RequestId, ResultKind, Session, Tabs, compare_documents, requester};
+use super::{HostCompletion, HostRequests, OpenBatch, OpenOrigin, Opened, Pixels, RequestId, ResultKind, Session, Tabs, requester};
 use crate::OwnerMsg;
+use ctk_runtime::platform::Outcome;
 use layer_core::{Document, authored::EvaluationContext};
 use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu};
 use layer_ui::{ColorChangeChoice, ColorChangeDecision, ColorWorkflow, UiChange};
@@ -30,14 +31,6 @@ impl ColorEdit {
     }
 }
 
-fn compare(gpu: &SnapshotGpu, workflow: (Document, EvaluationContext, layer_ui::ColorPreparation), control: &CaptureControl,
-) -> Result<Box<Compared>, String> {
-    let (original, context, plan) = workflow;
-    let prepared = layer_host::tasks::prepare_color(gpu, &original, &context, plan, control)?.ok_or("Color candidate is missing")?;
-    let (before, after) = compare_documents(gpu, [&original, &prepared.document], &context, control)?;
-    Ok(Box::new((prepared.document, prepared.statistics.clipped_channels > 0, [before, after])))
-}
-
 impl HostRequests {
     pub(super) fn color_step(&mut self, id: RequestId, session: &mut Session) -> Result<u32, String> {
         let Some(edit) = self.colors.get_mut(&id) else {
@@ -62,8 +55,15 @@ impl HostRequests {
                 edit.job = Some((revision, control.clone()));
                 let (gpu, job) = (edit.gpu.clone(), (edit.workflow.original.clone(), edit.workflow.context.clone(), plan));
                 let owner = self.owner.clone();
-                let _ = self.previews.run(move || {
-                    let result = compare(&gpu, job, &control);
+                let ((original, context, plan), cancel) = (job, control.clone());
+                self.previews.request_async(move || cancel.is_cancelled(), move || async move {
+                    layer_host::delivery::compare_color(gpu, original, context, plan, control).await.map(Box::new)
+                }, move |outcome| {
+                    let result = match outcome {
+                        Outcome::Done(result) => result,
+                        Outcome::Cancelled => return,
+                        Outcome::Failed(error) => Err(error),
+                    };
                     owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Color(ColorResult::Compared(revision, result)) }));
                 });
                 Ok(0)

@@ -22,7 +22,6 @@ mod model_update;
 pub use model_update::{ModelLayout, ModelUpdates};
 #[cfg(not(target_arch="wasm32"))]
 pub mod open;
-#[cfg(not(target_arch="wasm32"))]
 pub mod papers;
 pub mod photo_reader;
 pub mod preparation;
@@ -30,6 +29,9 @@ pub mod profiles;
 pub use preparation::PreparationWake;
 #[cfg(not(target_arch="wasm32"))]
 pub mod scene;
+pub mod delivery;
+pub mod export_presets;
+pub use export_presets::ExportPresetStore;
 pub mod saved_settings;
 pub use saved_settings::SettingsStore;
 pub mod session_stores;

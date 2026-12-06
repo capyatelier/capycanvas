@@ -283,6 +283,7 @@ impl PaperTask {
     pub fn adopt<R: layer_render::CanvasRenderer>(&self, session: &mut layer_ui::UiSession<R>, result: Result<PaperResult, String>, cancelled: bool) -> Result<Option<layer_ui::UiChange>, String> {
         session.adopt_paper(&self.capture, result, cancelled)
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn apply(&self, host: &mut crate::NativeHost, result: Result<PaperResult, String>, cancelled: bool) -> Result<(), String> {
         let previous = host.session.state().revision;
         if let Some(change) = self.adopt(&mut host.session, result, cancelled)? { host.apply_change(previous, change); }

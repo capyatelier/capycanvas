@@ -2240,6 +2240,7 @@ name = "layer-host"
 version = "1.1.0"
 dependencies = [
  "futures-util",
+ "js-sys",
  "layer-color",
  "layer-core",
  "layer-engine",
@@ -2250,6 +2251,8 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
  "web-time",
  "wgpu",

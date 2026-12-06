@@ -231,8 +231,52 @@ pub type Job = Box<dyn FnOnce() + Send>;
 #[cfg(target_arch = "wasm32")]
 pub type Job = Box<dyn FnOnce()>;
 
+pub type LocalFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type AsyncJob = Box<dyn FnOnce() -> LocalFuture + Send>;
+#[cfg(target_arch = "wasm32")]
+pub type AsyncJob = Box<dyn FnOnce() -> LocalFuture>;
+
 pub trait JobRunner: MaybeSend + MaybeSync + 'static {
     fn submit(&self, job: Job) -> bool;
+
+    fn spawn(&self, job: AsyncJob) -> bool {
+        self.submit(Box::new(move || block_on(job())))
+    }
+}
+
+pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    let waker = Arc::new(CondvarWaker::new(Arc::new(StdMonotonicClock)));
+    let task = task_waker(waker.clone());
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut std::task::Context::from_waker(&task)) {
+            return value;
+        }
+        waker.wait_until(None);
+    }
+}
+
+fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .unwrap_or_else(|| "The job panicked".into())
+}
+
+struct CatchUnwind<F>(std::pin::Pin<Box<F>>);
+
+impl<F: std::future::Future> std::future::Future for CatchUnwind<F> {
+    type Output = Result<F::Output, String>;
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.0.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(Ok),
+            Err(panic) => std::task::Poll::Ready(Err(panic_message(panic))),
+        }
+    }
 }
 
 pub type JobLane = Arc<dyn JobRunner>;
@@ -278,19 +322,29 @@ impl dyn JobRunner {
             let outcome = if cancelled() {
                 Outcome::Cancelled
             } else {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
-                    Ok(value) => Outcome::Done(value),
-                    Err(panic) => Outcome::Failed(
-                        panic
-                            .downcast_ref::<String>()
-                            .cloned()
-                            .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
-                            .unwrap_or_else(|| "The job panicked".into()),
-                    ),
-                }
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).map_or_else(|panic| Outcome::Failed(panic_message(panic)), Outcome::Done)
             };
             completion.finish(outcome);
         });
+    }
+
+    pub fn request_async<T: 'static, F: std::future::Future<Output = T> + 'static>(
+        &self,
+        cancelled: impl Fn() -> bool + MaybeSend + 'static,
+        job: impl FnOnce() -> F + MaybeSend + 'static,
+        done: impl FnOnce(Outcome<T>) + MaybeSend + 'static,
+    ) {
+        let completion = Completion(Some(done), std::marker::PhantomData);
+        self.spawn(Box::new(move || {
+            Box::pin(async move {
+                let outcome = if cancelled() {
+                    Outcome::Cancelled
+                } else {
+                    CatchUnwind(Box::pin(job())).await.map_or_else(Outcome::Failed, Outcome::Done)
+                };
+                completion.finish(outcome);
+            })
+        }));
     }
 }
 
@@ -594,6 +648,29 @@ mod tests {
         }
         (&Closed as &dyn JobRunner).request(|| false, || 1, report(&tx));
         assert!(matches!(rx.try_recv(), Ok(Outcome::Failed(_))));
+    }
+
+    #[test]
+    fn async_requests_run_on_the_lane_and_report_each_outcome_once() {
+        let lane = ThreadLoopHost::default().job_lane("async-test").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let report = |tx: &mpsc::Sender<Outcome<u32>>| {
+            let tx = tx.clone();
+            move |outcome| tx.send(outcome).unwrap()
+        };
+        let worker = ThreadLoopHost::default().worker_lane("async-test-worker").unwrap();
+        lane.request_async(|| false, move || async move {
+            match worker.call(|input| Ok(input.into_iter().rev().collect()), vec![1, 2]).await {
+                Outcome::Done(output) => u32::from(output[0]),
+                _ => 0,
+            }
+        }, report(&tx));
+        lane.request_async(|| true, || async { unreachable!() }, report(&tx));
+        lane.request_async(|| false, || async { panic!("broken future") }, report(&tx));
+        let wait = Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Outcome::Done(2));
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Outcome::Cancelled);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Outcome::Failed("broken future".into()));
     }
 
     #[test]
