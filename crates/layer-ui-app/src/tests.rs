@@ -12963,3 +12963,26 @@ fn l3_every_overlay_and_panel_scroll_area_has_its_own_key() {
     let distinct: std::collections::HashSet<_> = keys.iter().collect();
     assert_eq!(distinct.len(), keys.len(), "each scroll area keeps its own transform and fling: {keys:?}");
 }
+
+#[test]
+fn l4_the_calibration_panel_first_draws_where_the_session_places_its_measured_extent() {
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+    let mut snap = snap_from(&mut session, None, 1);
+    session.dispatch(UiAction::Invoke { command: CommandId::PenPressure }).unwrap();
+    snap = snap_from(&mut session, Some(&snap), 2);
+    host.update_snapshot(snap.clone(), 2);
+    let unplaced = snap.pressure_calibration.as_ref().as_ref().unwrap().bounds;
+    let first = host.build_scene(viewport, 1.0, Some(true), 2);
+    assert!(!first.scene.hit_regions.pen_surface_at([unplaced.x + 4.0, unplaced.y + 4.0]), "nothing is drawn before the session places the measured panel");
+    let measured: Vec<_> = first.actions.into_iter().filter(|a| matches!(a, UiAction::PressureCalibration { action: layer_ui::PressureCalibrationAction::Measure { .. } })).collect();
+    assert_eq!(measured.len(), 1, "the host reports the unplaced panel's natural extent once");
+    for action in measured { session.dispatch(action).unwrap(); }
+    snap = snap_from(&mut session, Some(&snap), 3);
+    host.update_snapshot(snap.clone(), 3);
+    let placed = snap.pressure_calibration.as_ref().as_ref().unwrap().bounds;
+    let second = host.build_scene(viewport, 1.0, Some(true), 3);
+    assert!(second.scene.hit_regions.pen_surface_at([placed.x + 4.0, placed.y + 4.0]), "the first drawn frame uses the placed bounds");
+    assert!(!second.actions.iter().any(|a| matches!(a, UiAction::PressureCalibration { .. })), "an unchanged measurement is not reported again");
+}

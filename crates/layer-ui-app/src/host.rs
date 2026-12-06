@@ -25,6 +25,7 @@ use layer_ui::{
     ResolvedLayout, Theme, UiAction, UiLanguage, UiSnapshot, pending_close_confirm,
 };
 use layer_ui_kit::{CapyClass, CapyTheme, default_platform};
+use layer_ui_kit::components::header::ids::FloatingPanelId;
 
 use crate::SliderId;
 use crate::a11y;
@@ -68,6 +69,34 @@ pub struct BuiltScene {
     pub a11y_changed: bool,
     pub animating: bool,
     pub actions: Vec<UiAction>, pub effects: Vec<Effect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MeasuredSurface { Floating(FloatingPanelId), BrushPad, Phone, CanvasBar }
+
+#[derive(Default)]
+pub(crate) struct MeasuredSurfaces {
+    natural: RefCell<HashMap<FloatingPanelId, f32>>,
+    reported: HashMap<MeasuredSurface, UiAction>,
+}
+
+impl MeasuredSurfaces {
+    pub(crate) fn publish_natural(&self, panel: FloatingPanelId, height: f32) {
+        self.natural.borrow_mut().insert(panel, height);
+    }
+
+    pub(crate) fn natural(&self, panel: FloatingPanelId) -> Option<f32> {
+        self.natural.borrow().get(&panel).copied()
+    }
+
+    pub(crate) fn report(&mut self, surface: MeasuredSurface, measure: Option<UiAction>) -> Option<UiAction> {
+        let Some(measure) = measure else {
+            self.reported.remove(&surface);
+            if let MeasuredSurface::Floating(panel) = surface { self.natural.get_mut().remove(&panel); }
+            return None;
+        };
+        (self.reported.insert(surface, measure.clone()).as_ref() != Some(&measure)).then_some(measure)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -135,8 +164,7 @@ pub(crate) struct HostState {
     pub(crate) reduced_motion_override: Option<bool>,
     pub(crate) system_status: SystemStatus,
     pub(crate) window_control_order: ctk::WindowControlOrder,
-    pub(crate) last_canvas_bar_measure: Option<layer_ui::CanvasBarMeasure>,
-    pub(crate) phone_metrics: Option<UiAction>,
+    pub(crate) measured: MeasuredSurfaces,
     canvas_bar_reveal: Option<(layer_ui::CanvasBarContext, u32, u64)>,
     notice_deadline: Option<(u64, u64)>,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
@@ -186,7 +214,7 @@ impl HostState {
             reduced_motion_override: None,
             system_status: SystemStatus::default(),
             window_control_order: ctk::WindowControlOrder::default(),
-            last_canvas_bar_measure: None, phone_metrics: None, canvas_bar_reveal: None, notice_deadline: None,
+            measured: MeasuredSurfaces::default(), canvas_bar_reveal: None, notice_deadline: None,
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
         }

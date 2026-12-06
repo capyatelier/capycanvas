@@ -1,6 +1,7 @@
 pub mod dialog;
 mod fade;
 pub mod group;
+pub mod inline_nav;
 pub mod menu;
 pub mod popover;
 pub mod stack;
@@ -19,6 +20,7 @@ pub use dialog::{
     dialog_key,
 };
 pub use group::{PopupGroup, PopupTrigger};
+pub use inline_nav::{InlineMenuKey, InlineMenuNav, InlineMenuRelease, InlineMenuSample};
 pub use menu::MenuPopup;
 pub use popover::{InlineMenu, PageReveal, Popover, PopoverBlock, PopoverMenu};
 pub use stack::{

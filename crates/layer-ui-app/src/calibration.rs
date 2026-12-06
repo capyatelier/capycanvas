@@ -26,8 +26,6 @@ pub enum CalibrationItem { Grip, Close, Curve, Sensitivity, Axes, Cancel, Apply 
 #[derive(Default)]
 pub(crate) struct CalibrationHost {
     form: FormHost<DialogItem>,
-    measured: Option<(bool, [f32; 2], [f32; 2])>,
-    natural: std::cell::Cell<Option<f32>>,
     dragging: bool,
     points: usize,
 }
@@ -119,25 +117,25 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         footer: vec![button(CalibrationItem::Cancel, &panel.cancel, CapyButton::Standard, true),
             button(CalibrationItem::Apply, &panel.apply, CapyButton::Accent, calibration.tilt().is_none_or(|tilt| tilt.ready))],
     };
-    out.pen_surface(floating.bounds);
     let natural = floating.natural_height(out, &frame.theme);
+    if !panel.placed {
+        inputs.publish(natural, |ctx, natural| ctx.state().measured.publish_natural(FloatingPanelId::Calibration, natural));
+        return;
+    }
+    out.pen_surface(floating.bounds);
     let parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, &frame.theme, frame.viewport, &floating);
     inputs.publish((mount, parts, natural), |ctx, (mount, parts, natural)| {
-        ctx.state().calibration.natural.set(Some(natural));
+        ctx.state().measured.publish_natural(FloatingPanelId::Calibration, natural);
         ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
     });
 }
 
-pub(crate) fn measure(state: &mut HostState, snap: Option<&UiSnapshot>, viewport: [f32; 2]) -> Option<UiAction> {
-    let Some(calibration) = Calibration::of(snap) else {
-        state.calibration.measured = None;
-        state.calibration.natural.set(None);
-        return None;
-    };
+pub(crate) fn measure(state: &HostState, snap: Option<&UiSnapshot>, viewport: [f32; 2]) -> Option<UiAction> {
+    let calibration = Calibration::of(snap)?;
     let width = layer_ui::calibration_extent(viewport, [0.0; 2])[0];
-    let extent = layer_ui::calibration_extent(viewport, [width, state.calibration.natural.get().unwrap_or(0.0)]);
-    let key = (calibration.tilt().is_some(), extent, viewport);
-    (state.calibration.measured.replace(key) != Some(key)).then(|| calibration.action(PressureCalibrationAction::Measure { extent, viewport }))
+    let natural = state.measured.natural(FloatingPanelId::Calibration).unwrap_or(0.0);
+    let extent = layer_ui::calibration_extent(viewport, [width, natural]);
+    Some(calibration.action(PressureCalibrationAction::Measure { extent, viewport }))
 }
 
 fn activate(calibration: Calibration<'_>, part: FormPart<DialogItem>) -> Option<UiAction> {

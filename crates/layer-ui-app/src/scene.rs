@@ -20,7 +20,8 @@ use crate::drawers::{
 use crate::glass::GlassSurfaceId;
 use crate::header::{self, HeaderComponent, resolve_header_geometry_with_order};
 use crate::hit::{ComponentKey, DrawerId, PanelSlot};
-use crate::host::{BuildFrameCtx, BuiltScene, CapyCtx, CapyEventCtx, HostState, ZEN_FADE_DURATION_NS};
+use crate::host::{BuildFrameCtx, BuiltScene, CapyCtx, CapyEventCtx, HostState, MeasuredSurface, ZEN_FADE_DURATION_NS};
+use layer_ui_kit::components::header::ids::FloatingPanelId;
 use crate::inventory::WorkspaceInventory;
 use crate::overlays::{
     build_canvas_overlay, build_popups_overlay, canvas_overlay_visible,
@@ -688,15 +689,16 @@ pub(crate) fn build_scene_inner(
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
     if let Some(action) = state.bubbles.measure_card(snapshot.as_deref(), &theme.metrics) { actions.push(action); }
-    if let Some(action) = snapshot.as_deref().and_then(|snap| crate::phone::metrics(state, snap)) { actions.push(action); }
-    actions.extend(crate::brush_settings::measure(state, snapshot.as_deref(), viewport, scale, &theme));
-    actions.extend(crate::calibration::measure(state, snapshot.as_deref(), viewport));
-    let measure = snapshot.as_deref().and_then(|snap| snap.canvas_bar.as_ref().as_ref()
-        .map(|bar| layer_ui_kit::components::header::canvas_bar_measure(bar, &theme)));
-    if measure != state.last_canvas_bar_measure {
-        if let Some(measure) = &measure { actions.push(layer_ui::UiAction::MeasureCanvasBar { measure: measure.clone() }); }
-        state.last_canvas_bar_measure = measure;
-    }
+    let snap = snapshot.as_deref();
+    let measured = [
+        (MeasuredSurface::Phone, snap.and_then(|snap| crate::phone::metrics(state, snap))),
+        (MeasuredSurface::Floating(FloatingPanelId::BrushSettings), crate::brush_settings::measure(snap, viewport, &theme)),
+        (MeasuredSurface::BrushPad, crate::brush_settings::pad_size(snap, scale, &theme)),
+        (MeasuredSurface::Floating(FloatingPanelId::Calibration), crate::calibration::measure(state, snap, viewport)),
+        (MeasuredSurface::CanvasBar, snap.and_then(|snap| snap.canvas_bar.as_ref().as_ref()).map(|bar|
+            layer_ui::UiAction::MeasureCanvasBar { measure: layer_ui_kit::components::header::canvas_bar_measure(bar, &theme) })),
+    ];
+    actions.extend(measured.into_iter().filter_map(|(surface, measure)| state.measured.report(surface, measure)));
     for op in unmount_out.ops {
         match op {
             ctk::UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(a))) => actions.push(a),

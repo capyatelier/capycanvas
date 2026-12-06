@@ -18,6 +18,7 @@ pub enum PressureCalibrationAction {
 pub struct PressureCalibrationView {
     pub dialog: crate::DialogIntent,
     pub bounds: Bounds,
+    pub placed: bool,
     pub axis_gutter:String,
     pub graph_minimum: [f32; 2],
     pub title: String,
@@ -98,7 +99,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             PressureCalibrationAction::Drag { phase, position, viewport } => { let area = self.response_calibration_area(viewport); self.pressure_calibration.drag(phase,position,area); },
         }
         if placement_only {
-            if let (Some(view), Some(bounds)) = (&mut self.state.pressure_calibration, self.pressure_calibration.frame.bounds) { view.bounds = bounds; }
+            if let (Some(view), Some(bounds)) = (&mut self.state.pressure_calibration, self.pressure_calibration.frame.bounds) { (view.bounds, view.placed) = (bounds, true); }
         } else { self.refresh_pressure_calibration(); }
         save
     }

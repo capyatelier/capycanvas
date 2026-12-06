@@ -216,7 +216,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             },
         }
         if placement_only {
-            if let (Some(view),Some(bounds))=(&mut self.state.tilt_calibration,self.tilt_calibration.editor.frame.bounds){view.panel.bounds=bounds;}
+            if let (Some(view),Some(bounds))=(&mut self.state.tilt_calibration,self.tilt_calibration.editor.frame.bounds){(view.panel.bounds,view.panel.placed)=(bounds,true);}
         } else {self.refresh_tilt_calibration();}save
     }
 }

@@ -36,8 +36,6 @@ pub(crate) struct BrushSettingsHost {
     pub(crate) pad: Option<u64>,
     dynamics: ctk::Popover<&'static str>,
     dynamics_anchor: Rect,
-    measured: Option<([f32; 2], [f32; 2], bool)>,
-    pad_size: Option<([f32; 2], f32)>,
     dragging: bool,
 }
 
@@ -277,24 +275,21 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
 }
 
-pub(crate) fn measure(state: &mut HostState, snap: Option<&UiSnapshot>, viewport: [f32; 2], scale: f32, theme: &layer_ui_kit::CapyTheme) -> Vec<UiAction> {
-    let Some(view) = view(snap) else {
-        state.brush_settings.measured = None;
-        state.brush_settings.pad_size = None;
-        return Vec::new();
-    };
-    let pad = view.available.then(|| FloatingPanel::<DialogItem, PropertyTarget>::pad_rect(theme, layer_ui_kit::bounds_to_rect(view.bounds)))
-        .map(|rect| ([rect.width, rect.height], scale)).filter(|(size, _)| size.iter().all(|v| *v > 0.0));
-    let pad = pad.filter(|pad| state.brush_settings.pad_size.replace(*pad) != Some(*pad))
-        .map(|(size, scale)| brush(BrushSettingsAction::PadSize { size, scale }));
+pub(crate) fn measure(snap: Option<&UiSnapshot>, viewport: [f32; 2], theme: &layer_ui_kit::CapyTheme) -> Option<UiAction> {
+    let view = view(snap)?;
     let extent = if view.available {
         [layer_ui::BRUSH_SETTINGS_WIDTH, layer_ui::BRUSH_SETTINGS_HEIGHT]
     } else {
         FloatingPanel::<DialogItem, PropertyTarget>::collapsed_extent(theme, view.bounds.width)
     };
-    let key = (extent, viewport, view.available);
-    let measure = (state.brush_settings.measured.replace(key) != Some(key)).then(|| brush(BrushSettingsAction::Measure { extent, viewport }));
-    measure.into_iter().chain(pad).collect()
+    Some(brush(BrushSettingsAction::Measure { extent, viewport }))
+}
+
+pub(crate) fn pad_size(snap: Option<&UiSnapshot>, scale: f32, theme: &layer_ui_kit::CapyTheme) -> Option<UiAction> {
+    let view = view(snap).filter(|view| view.available)?;
+    let rect = FloatingPanel::<DialogItem, PropertyTarget>::pad_rect(theme, layer_ui_kit::bounds_to_rect(view.bounds));
+    let size = [rect.width, rect.height];
+    size.iter().all(|v| *v > 0.0).then(|| brush(BrushSettingsAction::PadSize { size, scale }))
 }
 
 fn context(snap: &UiSnapshot) -> ToolbarContext { snap.brush.toolbar_context }
