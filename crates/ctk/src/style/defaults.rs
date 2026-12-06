@@ -12,6 +12,7 @@ use crate::style::{
     SliderCatalog, SliderStyle, SurfaceCatalog, SurfaceTone, TabBarCatalog, TabBarStyle,
     TextInputCatalog, TextInputStyle, ToastCatalog, ToastStyle, ToggleCatalog, ToggleStyle,
     Tokens, TooltipCatalog, TooltipStyle, TypeStyle, WindowControlsCatalog, WindowControlsStyle,
+    ReorderCatalog, ReorderStyle,
 };
 
 const HOVER_TR: Transition =
@@ -433,6 +434,18 @@ impl DialogCatalog for DefaultTheme {
             row_selected_fill: c.selection, row_selected_border: self.std_border(c.accent),
             row_text: Self::regular_sized(13.0, 18.0),
             row_text_color: c.text, row_disabled_color: c.secondary_text,
+        }
+    }
+}
+
+impl ReorderCatalog for DefaultTheme {
+    fn reorder_style(&self, _: SurfaceTone) -> ReorderStyle {
+        let c = &self.tokens.color;
+        ReorderStyle {
+            ghost_fill: c.surface.with_alpha(1.0), ghost_shadow: self.tokens.shadow(true), ghost_border: 2.0, corner_fit: 1.0,
+            shape: self.tokens.radius.corner_shape,
+            accent: c.accent, remove: c.destructive,
+            indicator: c.accent.with_alpha(0.95), indicator_fill: c.accent.with_alpha(0.25), indicator_border: 2.0, indicator_radius: 6.0,
         }
     }
 }

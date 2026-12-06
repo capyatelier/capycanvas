@@ -8,7 +8,7 @@ use ctk::{
     AnimProp, Border, BorderTokens, ButtonCatalog, ButtonStyle,
     CheckboxCatalog, CheckboxStyle, ColorTokens, Curve, DialogCatalog, DialogStyle,
     ElevationTokens, FocusRing, GlassSurfaceStyle, IconNames, IconRole, IconTokens, Interaction,
-    MenuButtonCatalog, MenuButtonStyle, MenuCatalog, MenuStyle, MotionTokens, RadiusTokens,
+    MenuButtonCatalog, MenuButtonStyle, MenuCatalog, MenuStyle, MotionTokens, RadiusTokens, ReorderCatalog, ReorderStyle,
     ScrollbarCatalog, ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog,
     SeparatorStyle, Shadow, SliderCatalog, SliderStyle, SpacingTokens, SurfaceCatalog, SurfaceTone,
     TabBarCatalog, TabBarStyle, TextFieldKind, TextInputCatalog, TextInputStyle, ToastCatalog, ToastStyle,
@@ -1323,6 +1323,19 @@ impl DialogCatalog for CapyTheme {
         s.surface_border = self.std_border(self.palette.popover_border);
         if class == CapyDialog::Search { s.radius = layer_ui::COMMAND_SEARCH_STYLE.radius as f32; }
         s
+    }
+}
+
+impl ReorderCatalog for CapyTheme {
+    fn reorder_style(&self, _: SurfaceTone) -> ReorderStyle {
+        let (m, c) = (&self.metrics, &self.palette);
+        ReorderStyle {
+            ghost_fill: c.popup_surface.with_alpha(1.0), ghost_shadow: self.shadow(true), ghost_border: 2.0, corner_fit: 1.0,
+            shape: m.radius.corner_shape,
+            accent: c.accent, remove: c.destructive,
+            indicator: c.drop_hint_border, indicator_fill: c.drop_hint_body,
+            indicator_border: m.drop_hint_border, indicator_radius: m.drop_hint_radius,
+        }
     }
 }
 

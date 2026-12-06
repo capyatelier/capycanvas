@@ -18,6 +18,7 @@ pub mod overlay;
 pub mod paint;
 pub mod placement;
 pub mod pointer;
+pub mod reorder;
 pub mod retained;
 pub mod style;
 pub mod text_edit;
@@ -85,6 +86,7 @@ pub use pointer::{
     CursorRole, HoverCursors, LONG_PRESS_NS, LONG_PRESS_SLOP, LongPressEvent, SecondaryClickEvent, allows_drag_scroll,
     allows_hover, allows_long_press, resolve_cursor,
 };
+pub use reorder::{DropIndicator, Pickup, PickupGhost, ReorderDrag, ReorderStep};
 pub use retained::{
     RetainedSubtree, SceneAssembly, SpliceOffsets, SubtreeBuilder,
     SubtreeSpliceTarget, SubtreeTransform, rect_bits,
@@ -96,7 +98,7 @@ pub use style::{
     DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,
     DefaultWindowControlClass, DialogCatalog, DialogStyle, ElevationTokens, FocusRing,
     GlassSurfaceStyle, IconNames, IconRole, IconTokens, Lerp, MenuButtonCatalog, MenuButtonMetrics, MenuButtonStyle,
-    MenuCatalog, MenuStyle, MotionTokens, ParleyTextMeasurer, RadiusTokens, ScrollbarCatalog,
+    MenuCatalog, MenuStyle, MotionTokens, ParleyTextMeasurer, RadiusTokens, ReorderCatalog, ReorderStyle, ScrollbarCatalog,
     ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow,
     SliderCatalog, SliderStyle, SpacingTokens, StyleTweens, SurfaceCatalog, SurfaceTone,
     TabBarCatalog, TabBarStyle, TextInputCatalog, TextInputStyle, TextMeasureCache, ToastCatalog,

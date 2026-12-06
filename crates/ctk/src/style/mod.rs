@@ -391,6 +391,17 @@ pub trait DialogCatalog {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReorderStyle {
+    pub ghost_fill: Color, pub ghost_shadow: Shadow, pub ghost_border: f32, pub corner_fit: f32, pub shape: ShapeKind,
+    pub accent: Color, pub remove: Color,
+    pub indicator: Color, pub indicator_fill: Color, pub indicator_border: f32, pub indicator_radius: f32,
+}
+
+pub trait ReorderCatalog {
+    fn reorder_style(&self, tone: SurfaceTone) -> ReorderStyle;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ToastStyle { pub fill: Color, pub border: Border, pub radius: f32, pub text_color: Color, pub text: TypeStyle }
 
 pub trait ToastCatalog {

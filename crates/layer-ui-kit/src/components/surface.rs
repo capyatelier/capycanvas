@@ -2,7 +2,7 @@ use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, focusable_node, labeled_tab, labeled_button, labeled_node};
 use ctk::glass::{SignedGlass, backdrop_radii};
 use ctk::widget::tab_bar::{DockGripIcon, DockTabAllocation, TAB_FOOT_RADIUS, TabSlideTracker};
-use ctk::{Border, DockTabBar, DockTabItem, IconButton, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
+use ctk::{DockTabBar, DockTabItem, IconButton, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
 use ctk_scene::{
     ClipId, Color, CursorIcon, GlassMode, Radii, Rect, ShadowCutout, ShapeKind, TextAlign, TransformId,
 };
@@ -180,7 +180,6 @@ pub fn canvas_view_info_rect<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, 
 const STATUS_PILL_CORNER_RADIUS: f32 = 12.0 * 0.54;
 const STATUS_PILL_PAD_X: f32 = 10.0;
 const STATUS_PILL_PAD_Y: f32 = 3.0;
-const DROP_HINT_LINE_MAX_THICKNESS: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlassState {
@@ -621,21 +620,6 @@ pub fn panel_grip<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: R
     TAB_GRIP_ICON.paint(ctx, rect, tab_grip_color(theme), rotated);
 }
 
-pub fn drop_hint_overlay<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
-    let (m, c) = (&theme.metrics, &theme.palette);
-    let is_line = rect.width <= DROP_HINT_LINE_MAX_THICKNESS
-        || rect.height <= DROP_HINT_LINE_MAX_THICKNESS;
-    if is_line {
-        ctx.declare(rect).radii(Radii::ZERO).fill(c.drop_hint_border).finish();
-    } else {
-        ctx.declare(rect)
-            .radii(Radii::uniform(m.drop_hint_radius))
-            .fill(c.drop_hint_body)
-            .border(Border::new(c.drop_hint_border, m.drop_hint_border))
-            .finish();
-    }
-}
-
 pub fn status_bubble_pill<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -783,8 +767,8 @@ mod tests {
                 && *rotation == ctk_scene::Rotation::degrees(90.))));
 
         let (_, hint_cmds) = capture([200.0, 200.0], |ctx| {
-            drop_hint_overlay(ctx, &theme, Rect::new(10.0, 10.0, 120.0, 80.0));
-            drop_hint_overlay(ctx, &theme, Rect::new(10.0, 100.0, 120.0, 3.0));
+            ctk::DropIndicator { rect: Rect::new(10.0, 10.0, 120.0, 80.0) }.paint(ctx, &theme);
+            ctk::DropIndicator { rect: Rect::new(10.0, 100.0, 120.0, 3.0) }.paint(ctx, &theme);
         });
         assert!(matches!(
             hint_cmds[0],

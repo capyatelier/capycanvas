@@ -15,7 +15,7 @@ use layer_ui::{
     ResizeEdge, ResolvedLayout, TabHit, UiAction, UiSnapshot, WorkspaceDragPresentation,
 };
 use layer_ui_kit::components::surface::{
-    GlassState, DockTabFrame, DockTabNodes, CollapsedRailFrame, RailIconBinding, paint_collapsed_rail, drop_hint_overlay,
+    GlassState, DockTabFrame, DockTabNodes, CollapsedRailFrame, RailIconBinding, paint_collapsed_rail,
     bind_panel_shell, declare_group_grip, dock_panel_shell, group_grip_rects, PanelShellNode, panel_bridge_surface, panel_grip, status_bubble_pill,
 };
 use layer_ui_kit::components::dock::{DockTabSnapshot, DockTabScroll, DockTabInput, MountedDockTabStrip, DockLayoutMotion, DockMotionId};
@@ -886,7 +886,7 @@ pub(crate) fn drop_hint_visible(ctx: &CapyCtx<'_>) -> bool { drop_hint_rect(ctx)
 pub(crate) fn build_drop_hint(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let Some(rect) = inputs.read(drop_hint_rect) else { return };
     let theme = inputs.read(|ctx| ctx.frame().theme);
-    drop_hint_overlay(out, &theme, rect);
+    ctk::DropIndicator { rect }.paint(out, &theme);
     out.set_base_rect(rect, false);
 }
 

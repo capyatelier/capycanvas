@@ -1,0 +1,122 @@
+use ctk_scene::{Radii, Rect};
+
+use crate::component::GestureOffers;
+use crate::dispatch::{OptimisticDrag, PointerEvent, PointerPhase, PointerSource};
+use crate::paint::PaintCtx;
+use crate::style::{Border, ReorderCatalog};
+use crate::update::Update;
+
+const EDGE_SCROLL_BAND: f32 = 20.0;
+const EDGE_SCROLL_OUTSIDE: f32 = 12.0;
+const EDGE_SCROLL_SPEED: f32 = 240.0;
+const EDGE_SCROLL_MAX_STEP_NS: u64 = 50_000_000;
+const INDICATOR_LINE_MAX_THICKNESS: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pickup { Immediate, Hold }
+
+impl Pickup {
+    pub fn offers(self) -> GestureOffers {
+        match self {
+            Self::Immediate => GestureOffers::TAP | GestureOffers::DRAG,
+            Self::Hold => GestureOffers::TAP | GestureOffers::HOLD_DRAG,
+        }
+    }
+
+    pub fn lifts(self, event: &PointerEvent) -> bool {
+        event.phase == PointerPhase::Down && match self {
+            Self::Immediate => matches!(event.gesture, Some(contact_gestures::Intent::Drag(_))),
+            Self::Hold => event.gesture == Some(contact_gestures::Intent::Hold),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReorderStep { Moved([f32; 2]), Dropped([f32; 2]), Cancelled }
+
+#[derive(Clone, Copy, Debug)]
+pub struct ReorderDrag<S> {
+    pub drag: OptimisticDrag<S>,
+    pub grab: Rect,
+    contact: PointerSource,
+    moved_ns: u64,
+}
+
+impl<S> ReorderDrag<S> {
+    pub fn pickup(source: S, event: &PointerEvent, grab: Rect) -> Self {
+        Self { drag: OptimisticDrag::start(source, event.pos), grab, contact: event.source, moved_ns: event.now_ns }
+    }
+
+    pub fn source(&self) -> &S { &self.drag.kind }
+    pub fn press(&self) -> [f32; 2] { self.drag.origin }
+    pub fn point(&self) -> [f32; 2] { self.drag.current }
+    pub fn is_released(&self) -> bool { self.drag.is_released() }
+
+    pub fn ghost(&self) -> Rect {
+        let [dx, dy] = self.drag.delta();
+        self.grab.translate(dx, dy)
+    }
+
+    pub fn track(&mut self, event: &PointerEvent, seq: impl FnOnce() -> u64) -> Update<ReorderStep> {
+        let terminal = matches!(event.phase, PointerPhase::Cancel | PointerPhase::Leave);
+        if self.drag.is_released() || !(terminal || self.contact == event.source) { return Update::ignored(); }
+        match event.phase {
+            PointerPhase::Down => Update::consumed(),
+            PointerPhase::Move => {
+                self.drag.move_to(event.pos);
+                Update::intent(ReorderStep::Moved(event.pos)).with_rebuild()
+            }
+            PointerPhase::Up => {
+                self.drag.release(event.pos, seq());
+                Update::intent(ReorderStep::Dropped(event.pos)).with_release().with_rebuild()
+            }
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                self.drag.release(self.drag.origin, 0);
+                Update::intent(ReorderStep::Cancelled).with_release().with_rebuild()
+            }
+        }
+    }
+
+    pub fn edge_scroll(&mut self, viewport: Rect, now_ns: u64) -> f32 {
+        let elapsed = now_ns.saturating_sub(std::mem::replace(&mut self.moved_ns, now_ns)).min(EDGE_SCROLL_MAX_STEP_NS);
+        let [x, y] = self.drag.current;
+        if self.drag.is_released() || x < viewport.x || x > viewport.max_x() { return 0.0; }
+        let direction = if (viewport.y - EDGE_SCROLL_OUTSIDE..viewport.y + EDGE_SCROLL_BAND).contains(&y) { -1.0 }
+            else if (viewport.max_y() - EDGE_SCROLL_BAND..=viewport.max_y() + EDGE_SCROLL_OUTSIDE).contains(&y) { 1.0 }
+            else { 0.0 };
+        direction * EDGE_SCROLL_SPEED * elapsed as f32 * 1e-9
+    }
+}
+
+pub struct PickupGhost { pub rect: Rect, pub removing: bool }
+
+impl PickupGhost {
+    pub fn paint<T, O, Th: ReorderCatalog>(
+        self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect),
+    ) {
+        let style = theme.reorder_style(ctx.tone);
+        let radii = Radii::uniform(self.rect.width.min(self.rect.height) * 0.5 * style.corner_fit);
+        let overlay = ctx.begin_overlay();
+        ctx.with_interactive(false, |ctx| {
+            ctx.declare(self.rect).shape(style.shape).radii(radii).fill(style.ghost_fill).shadow(style.ghost_shadow).finish();
+            content(ctx, self.rect);
+            let color = if self.removing { style.remove } else { style.accent };
+            ctx.declare(self.rect).shape(style.shape).radii(radii).border(Border::new(color, style.ghost_border)).finish();
+        });
+        ctx.end_overlay(overlay);
+    }
+}
+
+pub struct DropIndicator { pub rect: Rect }
+
+impl DropIndicator {
+    pub fn paint<T, O, Th: ReorderCatalog>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th) {
+        let style = theme.reorder_style(ctx.tone);
+        if self.rect.width <= INDICATOR_LINE_MAX_THICKNESS || self.rect.height <= INDICATOR_LINE_MAX_THICKNESS {
+            ctx.declare(self.rect).radii(Radii::ZERO).fill(style.indicator).finish();
+        } else {
+            ctx.declare(self.rect).shape(style.shape).radius(style.indicator_radius).fill(style.indicator_fill)
+                .border(Border::new(style.indicator, style.indicator_border)).finish();
+        }
+    }
+}

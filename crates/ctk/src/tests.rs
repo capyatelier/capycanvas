@@ -3030,3 +3030,71 @@ fn pending_directional_claim_drains_each_contact_before_the_next_tap() {
     assert_eq!(activations, 1);
     assert!(!components.has_capture());
 }
+
+#[test]
+fn held_reorder_drag_lifts_after_the_hold_drops_once_and_cancels_without_dropping() {
+    use crate::{Component, ComponentInput, Components, GestureOffers, Pickup, ReorderDrag, ReorderStep};
+
+    #[derive(Default)]
+    struct Tiles { drag: Option<ReorderDrag<u8>>, steps: Vec<ReorderStep>, ghost: Option<Rect> }
+    impl Component for Tiles {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ReorderStep;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> { Some(Pickup::Hold.offers()) }
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, rect: Rect, input: ComponentInput<'_, u8, u8>) -> Update<ReorderStep> {
+            let ComponentInput::Pointer(event, _) = input else { return Update::ignored() };
+            if Pickup::Hold.lifts(event) {
+                self.drag = Some(ReorderDrag::pickup(hit.map_or(0, |h| h.target), event, rect));
+                return Update::consumed().with_capture();
+            }
+            let Some(drag) = self.drag.as_mut() else { return Update::ignored() };
+            let update = drag.track(event, || 7);
+            self.ghost = Some(drag.ghost());
+            self.steps.extend(update.intents_iter().copied());
+            update
+        }
+    }
+
+    let tile = Rect::new(0., 0., 40., 40.);
+    let mut hits = OwnedHits::new();
+    hits.push(tile, true, None, 1, 3);
+    let route = |components: &mut Components<Tiles>, phase, x: f32, time| {
+        let event = PointerEvent::mouse(MouseButton::Primary, phase, [x, 20.], [400., 100.], time);
+        let hit = hits.routed_hit_scrolled(event.pos, &[]);
+        let _ = components.route_mounted_pointer(&mut (), &hits, &[], event, hit);
+    };
+    let tiles = |components: &Components<Tiles>| -> (Vec<ReorderStep>, Option<Rect>) {
+        let tiles = components.iter().next().unwrap();
+        (tiles.steps.clone(), tiles.ghost)
+    };
+
+    let mut components = Components::new();
+    components.push(Tiles::default());
+    route(&mut components, PointerPhase::Down, 20., 1_000_000);
+    route(&mut components, PointerPhase::Move, 60., 2_000_000);
+    route(&mut components, PointerPhase::Up, 60., 3_000_000);
+    assert!(tiles(&components).0.is_empty(), "movement before the hold never lifts the tile");
+
+    for cancel in [false, true] {
+        let mut components = Components::new();
+        components.push(Tiles::default());
+        route(&mut components, PointerPhase::Down, 20., 10_000_000);
+        let _ = components.tick_gesture(&mut (), 10_000_000 + crate::LONG_PRESS_NS);
+        assert!(tiles(&components).0.is_empty(), "a hold arms pickup without moving anything");
+        route(&mut components, PointerPhase::Move, 120., 600_000_000);
+        assert!(components.has_capture());
+        route(&mut components, if cancel { PointerPhase::Cancel } else { PointerPhase::Up }, 150., 700_000_000);
+        let (steps, ghost) = tiles(&components);
+        let end = if cancel { ReorderStep::Cancelled } else { ReorderStep::Dropped([150., 20.]) };
+        assert_eq!(steps, [ReorderStep::Moved([120., 20.]), end]);
+        assert_eq!(ghost, Some(if cancel { tile } else { tile.translate(130., 0.) }));
+        assert!(!components.has_capture());
+        assert!(components.iter().next().unwrap().drag.is_some_and(|d| d.drag.is_acknowledged(if cancel { 0 } else { 7 })));
+    }
+}
